@@ -2391,14 +2391,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             + "\(App.tmux) has-session -t \(shellQuote("=" + session)) 2>/dev/null || printf '\(App.freshMark)'; "
             // a server started here inherits this shell's open-file limit (a Mac app's is 256): tmux_server.NOFILE, never lowered
             + "[ \"$(ulimit -n)\" -lt 8192 ] 2>/dev/null && ulimit -Sn 8192 2>/dev/null; "
-            // the pane's own cd has $PWD in single quotes: a folder with a ' in it (one you cd'd into, inheritCd) is escaped, or its shell dies
-            + #"q=$(printf %s "$PWD" | sed "s/'/'\\\\''/g" && printf x); q=${q%x}; "#
+            // tmux passes a shell command, so paths inserted inside its single quotes need their own escaping. A folder
+            // with a quote can also put one in $f (the long-run file under $TMPDIR).
+            + #"q=$(printf %s "$PWD" | sed "s/'/'\\\\''/g" && printf x); q=${q%x}; h=$(printf %s "$f" | sed "s/'/'\\\\''/g" && printf x); h=${h%x}; "#
             + "exec \(App.tmux) start-server \\; "
             + (App.tmuxOpts + App.paneRecorderHooks(for: hooksHost ?? host)).joined(separator: " \\; ")
             + " \\; new-session -A -s \(shellQuote(session)) -c \"$PWD\" -e \(shellQuote("GREENLIGHT_SESSION=" + session)) -e \(shellQuote("GREENLIGHT_TMUX_SOCKET=" + tmuxSocketName))"
             // the pane cds itself, as `-c` is skipped once the server's own cwd is gone (term_bridge._in_dir); -A onto a live session: tmux ignores it
             + " " + shellQuote("cd '") + "\"$q\"" + shellQuote("' 2>/dev/null || cd; ")
-            + (run.isEmpty ? shellQuote("exec $SHELL -l") : shellQuote(go("$(command cat \"$1\" 2>/dev/null && command rm -f \"$1\")") + "'") + "\"$f\"" + shellQuote("'"))
+            + (run.isEmpty ? shellQuote("exec $SHELL -l") : shellQuote(go("$(command cat \"$1\" 2>/dev/null && command rm -f \"$1\")") + "'") + "\"$h\"" + shellQuote("'"))
         if host.isEmpty || host == "local" { return inner }
         return "exec ssh -qt -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=15 \((devSsh(host) + ["--", host]).map(shellQuote).joined(separator: " ")) \(shellQuote("exec sh -c " + shellQuote(inner)))"
     }
