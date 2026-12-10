@@ -1095,6 +1095,77 @@ test("drag a tab along the strip to reorder it (issue 331): the sidebar, ⌘1–
   await again.close(); await page.close();
 });
 
+test("drag a tab off the strip onto a pane: the half under the pointer lights up and the tab splits in there, layout and running terminals and all; a pane's header back to the strip makes it a tab again", async page => {
+  page = await boot(page.context().browser(), null, "?side=1");
+  await page.evaluate(() => { newTab("/w/fix-login"); cur.name = "a1"; newTab(); cur.name = "a2"; newTab("/w/fix-login"); cur.name = "a3"; split(cur.focus, false); show(tabs.find(t => t.name === "a2")); render();
+    window.__ids = Object.fromEntries(tabs.filter(t => t.name).map(t => [t.name, paneOf(t).map(p => { p.box.__keep = true; return p.id })])) });
+  const ids = await page.evaluate(() => window.__ids), opened = async () => (await posts(page, "open")).length, closed = async () => (await posts(page, "close")).length;
+  const o0 = await opened(), c0 = await closed();
+  const names = () => page.$$eval("#tabs .tab .nm", n => n.map(e => e.textContent));
+  const tabAt = async name => { const r = await (await page.$(`#tabs .tab:has(.nm:text-is("${name}"))`)).boundingBox(); return [r.x + r.width / 2, r.y + r.height / 2] };
+  const stage = await (await page.$("#stage")).boundingBox();
+  const layout = () => page.evaluate(() => { const ser = n => n.classList.contains("pane") ? n._p.id : {col: n.classList.contains("col"), kids: [ser(n.children[0]), ser(n.children[2])]}; return ser(cur.r.firstElementChild) });
+  // a1 dragged down over a2's pane, toward its left edge: the stage shows a2, its left half lights up; nothing moves until the drop
+  let [fx, fy] = await tabAt("a1");
+  await page.mouse.move(fx, fy); await page.mouse.down(); await page.mouse.move(fx, fy + 10, {steps: 3});
+  await page.mouse.move(stage.x + 60, stage.y + stage.height / 2, {steps: 10});
+  assert.deepEqual(await page.evaluate(() => ({on: cur.name, hint: !$("sph").hidden && $("sph").dataset.side, tabs: tabs.filter(t => t.name).length})), {on: "a2", hint: "left", tabs: 3},
+    "off the strip: the tab it would go into shows, the pane's left half is lit, nothing has moved");
+  const lit = await page.evaluate(() => { const h = $("sph").getBoundingClientRect(), b = cur.focus.box.getBoundingClientRect(); return Math.abs(h.width - b.width / 2) < 1 && Math.abs(h.left - b.left) < 1 && Math.abs(h.height - b.height) < 1 });
+  assert.ok(lit, "the lit area is the pane's left half");
+  await page.mouse.move(stage.x + stage.width / 2, stage.y + 40, {steps: 4});
+  assert.equal(await page.$eval("#sph", h => h.dataset.side), "up", "toward the top edge: the top half");
+  await page.mouse.move(stage.x + 60, stage.y + stage.height / 2, {steps: 4}); await page.mouse.up(); await page.waitForTimeout(200);
+  assert.deepEqual(await names(), ["a2", "a3"], "a1 went into a2: its tab is gone");
+  assert.deepEqual(await layout(), {col: false, kids: [ids.a1[0], ids.a2[0]]}, "a1's pane on the left, a2's on the right");
+  assert.equal(await page.evaluate(() => $("sph").hidden), true, "the hint goes");
+  assert.deepEqual([await opened() - o0, await closed() - c0], [0, 0], "no session closed or opened: the terminals kept running");
+  assert.ok(await page.evaluate(id => panes.get(id).box.__keep && panes.get(id).tab === cur && cur.focus.id === id, ids.a1[0]), "the very same pane (DOM and terminal), now a2's and focused");
+  // a3, already split, dragged onto the top half of a2's right pane: its whole layout goes in above it
+  [fx, fy] = await tabAt("a3");
+  await page.mouse.move(fx, fy); await page.mouse.down(); await page.mouse.move(fx, fy + 10, {steps: 3});
+  const right = await page.evaluate(id => panes.get(id).box.getBoundingClientRect().toJSON(), ids.a2[0]);
+  await page.mouse.move(right.x + right.width / 2, right.y + 30, {steps: 10});
+  assert.equal(await page.$eval("#sph", h => h.dataset.side), "up"); await page.mouse.up(); await page.waitForTimeout(200);
+  assert.deepEqual(await names(), ["a2"]);
+  assert.deepEqual(await layout(), {col: false, kids: [ids.a1[0], {col: true, kids: [{col: false, kids: ids.a3}, ids.a2[0]]}]}, "a3's split above a2's pane, as it was");
+  assert.deepEqual([await opened() - o0, await closed() - c0], [0, 0], "still no session closed or opened");
+  const st = await lastSave(page);
+  assert.equal(st.tabs.filter(t => t.name).length, 1, "the layout saves one tab");
+  const again = await boot(page.context().browser(), st);
+  await again.evaluate(() => show(tabs.find(t => t.name === "a2")));
+  assert.equal(await again.evaluate(() => paneOf(cur).length), 4, "restored: all four panes in a2");
+  assert.deepEqual(await again.evaluate(() => { const ser = n => n.classList.contains("pane") ? "p" : [n.classList.contains("col"), ser(n.children[0]), ser(n.children[2])]; return ser(cur.r.firstElementChild) }),
+    [false, "p", [true, [false, "p", "p"], "p"]], "restored with the same splits");
+  assert.deepEqual(again._errs, []); await again.close();
+  // a pane's header dragged to the strip's front: its own tab again, first; the pane is the same one
+  const head = await (await page.evaluate(id => { const r = panes.get(id).head.getBoundingClientRect(); return [r.x + 40, r.y + r.height / 2] }, ids.a3[1]));
+  const front = await (await page.$("#tabs .tab")).boundingBox();
+  await page.mouse.move(...head); await page.mouse.down(); await page.mouse.move(head[0] + 10, head[1] - 10, {steps: 3});
+  assert.ok(await page.evaluate(id => panes.get(id).box.classList.contains("lift"), ids.a3[1]), "the dragged pane dims");
+  await page.mouse.move(front.x + 6, front.y + front.height / 2, {steps: 10});
+  assert.ok(await page.evaluate(() => $("tabs").classList.contains("pdrop") && parseFloat($("tabs").style.getPropertyValue("--drop-x")) === $("tabs").querySelector(".tab").offsetLeft), "a bar marks its place: before the first tab");
+  await page.mouse.up(); await page.waitForTimeout(200);
+  assert.equal(await page.evaluate(() => tabs.filter(t => t.ws === "/w/fix-login").length), 2, "a new tab");
+  assert.deepEqual(await page.evaluate(id => { const p = panes.get(id); return {first: setTabs(p.tab)[0] === p.tab, on: cur === p.tab, kept: !!p.box.__keep, only: paneOf(p.tab).length, back: paneOf(tabs.find(t => t.name === "a2")).length} }, ids.a3[1]),
+    {first: true, on: true, kept: true, only: 1, back: 3}, "the pane is the new first tab, open, the same pane; a2 keeps the other three");
+  assert.deepEqual([await opened() - o0, await closed() - c0], [0, 0], "no session closed or opened");
+  assert.equal(await page.evaluate(() => !!$("tabs").classList.contains("pdrop") || !!document.querySelector(".pane.lift")), false, "nothing stays marked");
+  // a header dragged anywhere but the strip, or Esc: nothing moves
+  await page.evaluate(() => show(tabs.find(t => t.name === "a2")));
+  const h2 = await page.evaluate(id => { const r = panes.get(id).head.getBoundingClientRect(); return [r.x + 40, r.y + r.height / 2] }, ids.a2[0]);
+  await page.mouse.move(...h2); await page.mouse.down(); await page.mouse.move(h2[0] + 100, h2[1] + 100, {steps: 6}); await page.mouse.up();
+  assert.equal(await page.evaluate(() => paneOf(cur).length), 3, "dropped on the terminals: nothing moves");
+  await page.mouse.move(...h2); await page.mouse.down(); await page.mouse.move(front.x + 6, front.y + front.height / 2, {steps: 6}); await page.keyboard.press("Escape"); await page.mouse.up();
+  assert.equal(await page.evaluate(() => paneOf(cur).length), 3, "Esc on the strip: nothing moves");
+  // never across workspaces (the strip is one set, so the drag can't offer it; the move itself refuses too)
+  assert.equal(await page.evaluate(() => { newTab("/w/sidebar"); const s = cur; return mergeTab(s, tabs.find(t => t.name === "a2").focus, "left") }), false, "a tab never goes into another workspace's tab");
+  // a lone tab in its set has nowhere to go: pulled down it stays a strip drag, no hint
+  const [sx, sy] = await tabAt((await names())[0]);
+  await page.mouse.move(sx, sy); await page.mouse.down(); await page.mouse.move(sx, sy + 200, {steps: 8});
+  assert.equal(await page.evaluate(() => !$("sph") || $("sph").hidden), true, "no other tab in its set: no pane to light"); await page.mouse.up();
+  assert.deepEqual(page._errs, []); await page.close();
+});
 // the sidebar's own drag (as issue 331's strip): a press on a row and a real mouse drag up or down
 const sideRowAt = async (page, name, sel = ".tm:has(.wn:text-is(\"N\")), .grp.win:has(.gn:text-is(\"N\"))") => { const r = await (await page.$(`#tree :is(${sel.replaceAll("N", name)})`)).boundingBox(); return [r.x + r.width / 2, r.y + r.height / 2, r] };
 const sideDragTo = async (page, from, y, mid, sel) => { const [fx, fy] = await sideRowAt(page, from, sel); await page.mouse.move(fx, fy); await page.mouse.down();

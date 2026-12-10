@@ -247,6 +247,10 @@ body.gl-hidden *,body.paused *{animation-play-state:paused !important}
 .pane{position:relative;display:flex;flex-direction:column;flex:1 1 0;min-width:0;min-height:0;overflow:hidden}
 .ph{display:none;align-items:center;gap:8px;height:24px;flex-shrink:0;padding:0 4px 0 12px;background:var(--strip);box-shadow:inset 0 -1px 0 var(--hair);color:var(--faint);font:500 var(--fs-lbl)/16px var(--font);-webkit-user-select:none;user-select:none}
 .multi .ph{display:flex}
+/* a tab dragged off the strip onto a pane: the half it will take (§10.6); a pane dragged by its header to the strip: it dims, a bar marks its place among the tabs */
+#sph{position:fixed;z-index:5;pointer-events:none;border-radius:var(--r-sm);background:var(--fill-a);box-shadow:inset 0 0 0 2px var(--focus)} #sph[hidden]{display:none}
+.multi .ph{cursor:grab} body.pdrag,body.pdrag *{cursor:grabbing} .pane.lift{opacity:.5}
+#tabs.pdrop::after{content:"";position:absolute;top:8px;left:-3px;width:2px;height:28px;border-radius:var(--r-full);background:var(--focus);translate:var(--drop-x) 0}
 .ph .pn{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ph .ib{width:24px;height:24px;visibility:hidden}
 .multi .pane.on::after{content:"";position:absolute;inset:0;pointer-events:none;box-shadow:inset 0 0 0 1px var(--focus)}  /* one pane: no frame, it is always the focused one */
@@ -1057,6 +1061,7 @@ function newPane(tab, cmd, session = sid()){
   const p = {id, session, t, fit, box, head, tab, title: "", bell: false, dec: new TextDecoder()};
   panes.set(id, p); (tab._panes ||= []).push(p); box._p = p;
   box.addEventListener("mousedown", () => { if (p.tab.focus !== p) focusPane(p) });
+  head.addEventListener("mousedown", e => paneDrag(e, p));  // a split pane by its header to the strip: its own tab again
   return {p, mount(){
     t.open(host); ownBlocks(t); edgeScroll(t); dragCursor(p); fit.fit(); fit.observeResize(); idleOffscreen(p, host); if (tab.r.hidden) drawLoop(p, false);  // the app's split into a tab not on screen
     t.attachCustomKeyEventHandler(e => { const s = e.metaKey || e.isComposing ? null : ghostKey(t, e); if (s) t.input(s, true); return typeof s === "string" });
@@ -1976,8 +1981,8 @@ function patchKeyed(parent, next){
 let dragTab = null;  // the tab being dragged: it wears .drag across renders
 function tabDrag(e, x){
   if (e.button || e.ctrlKey || editing || e.target.closest(".ib, input")) return;
-  const bar = $("tabs"), x0 = e.clientX, s0 = bar.scrollLeft;
-  let lastX = x0, raf = 0, g = null, to = 0;  // g: the strip as it stood when the drag began
+  const bar = $("tabs"), x0 = e.clientX, s0 = bar.scrollLeft, prev = cur;
+  let lastX = x0, raf = 0, g = null, to = 0, pm = null;  // g: the strip as it stood when the drag began; pm: off the strip, over a pane ({host, p, side})
   const live = () => tabs.includes(x) && !editing && $("dlg").hidden && $("pal").hidden && $("menu").hidden;
   const nodes = () => [...bar.querySelectorAll(".tab")];
   const begin = () => {
@@ -1988,6 +1993,27 @@ function tabDrag(e, x){
     g = {st, all, i, box, el: all[i], gap: box.length > 1 ? box[1][0] - box[0][0] - box[0][1] : 0};
     to = i; g.el.classList.add("drag"); bar.classList.add("dragging");
     bar.style.setProperty("--well-w", box[i][1] + "px");
+    // the tab it can go into, beside one of its panes: the one you were on, else the set's last used; same set, so same workspace or host
+    g.host = prev !== x && prev?.set === x.set && tabs.includes(prev) ? prev : st.filter(t => t !== x).sort((a, b) => b.used - a.used)[0];
+  };
+  // pulled down off the strip over the terminals: the stage shows the tab it would go into, and the half of the pane under the pointer
+  // it would take lights up; back on the strip, it's a reorder again
+  const onto = m => {
+    const host = g.host && tabs.includes(g.host) && g.host.set === x.set ? g.host : null;
+    if (m.clientY < bar.getBoundingClientRect().bottom + 16 || !host) {
+      if (pm) { pm = null; splitHint(null); bar.classList.add("dragging"); if (cur !== x) show(x) }
+      return false;
+    }
+    if (!pm) { pm = {host}; to = g.i; g.all.forEach(t => { t.style.translate = "" }); bar.classList.remove("dragging") }
+    if (cur !== host) show(host);
+    const q = document.elementFromPoint(m.clientX, m.clientY)?.closest?.(".pane")?._p;
+    pm.p = q?.tab === host ? q : null; pm.side = null;
+    if (pm.p) {
+      const b = pm.p.box.getBoundingClientRect(), dx = (m.clientX - b.left) / b.width - .5, dy = (m.clientY - b.top) / b.height - .5;
+      pm.side = Math.abs(dx) > Math.abs(dy) ? (dx < 0 ? "left" : "right") : (dy < 0 ? "up" : "down");
+    }
+    splitHint(pm.p?.box.getBoundingClientRect(), pm.side);
+    return true;
   };
   const place = () => {
     const {box, i, all, gap} = g, [left, w] = box[i], end = box.at(-1);
@@ -2003,7 +2029,7 @@ function tabDrag(e, x){
   const edgeScroll = () => {
     raf = 0;
     if (!g || dragTab !== x || !live()) return up();
-    if (bar.scrollWidth <= bar.clientWidth) return;
+    if (pm || bar.scrollWidth <= bar.clientWidth) return;
     const br = bar.getBoundingClientRect(), edge = 28;
     // only toward the edge the pointer moved to: a tab pressed inside the zone and nudged away from it stays put
     const dx = lastX < br.left + edge && lastX < x0 ? -Math.min(18, Math.max(4, (br.left + edge - lastX) / 2))
@@ -2019,6 +2045,7 @@ function tabDrag(e, x){
     if (!g && Math.abs(lastX - x0) < 4) return;  // under 4 px it's a click
     if (!g) { begin(); if (!g) return }
     if (x.set !== cur?.set || !g.el.isConnected) return up();  // another set took the strip
+    if (onto(m)) return;
     place();
     if (!raf) raf = requestAnimationFrame(edgeScroll);
   };
@@ -2027,7 +2054,8 @@ function tabDrag(e, x){
     removeEventListener("mousemove", move); removeEventListener("mouseup", up); removeEventListener("blur", up); removeEventListener("keydown", esc, true);
     if (!g) return;
     const {st, i, el} = g, old = new Map(g.all.map(t => [t, t.getBoundingClientRect().left]));
-    g = null;
+    const into = ev?.type === "mouseup" && pm?.p && pm.side && live() ? pm : null, wasOff = !!pm;
+    g = null; pm = null; splitHint(null);
     // only a mouseup drops it; Esc, blur or an overlay puts it back. A set that changed under the drag isn't reordered.
     if (ev?.type === "mouseup" && to !== i && st.every(t => tabs.includes(t)) && setTabs(x).length === st.length) {
       const slots = st.map(t => tabs.indexOf(t)), next = st.filter(t => t !== x); next.splice(to, 0, x);
@@ -2042,8 +2070,74 @@ function tabDrag(e, x){
     void bar.offsetWidth;
     all.forEach(t => { t.style.transition = ""; t.style.translate = "" });
     dragTab = null; el.classList.remove("drag");
+    if (into) return void mergeTab(x, into.p, into.side);
+    if (wasOff && cur !== x && tabs.includes(x)) show(x);  // let go off any pane, or Esc: back on the dragged tab
     if (ev?.type === "mouseup" && live() && $("find").hidden) cur.focus?.t?.focus();  // find stays outside live(): ⌘F mustn't cancel a drag, but a drop mustn't steal its focus
   };
+  addEventListener("mousemove", move); addEventListener("mouseup", up); addEventListener("blur", up); addEventListener("keydown", esc, true);
+}
+// where a tab dragged onto a pane will go: the pane's half nearest the pointer (left, right, up, down), lit; null: nowhere
+function splitHint(b, side){
+  let h = $("sph");
+  if (!b || !side) { if (h) h.hidden = true; return }
+  if (!h) { h = el("div"); h.id = "sph"; document.body.append(h) }
+  const [l, t, w, ht] = {left: [0, 0, .5, 1], right: [.5, 0, .5, 1], up: [0, 0, 1, .5], down: [0, .5, 1, .5]}[side];
+  Object.assign(h.style, {left: b.left + l * b.width + "px", top: b.top + t * b.height + "px", width: w * b.width + "px", height: ht * b.height + "px"});
+  h.dataset.side = side; h.hidden = false;
+}
+// a tab's whole layout into another tab of its workspace, beside pane p (side: left, right, up, down). The panes move as they are, DOM and
+// all: no pty closes or opens, so what runs in them keeps running. The emptied tab goes; its panes are the other tab's now.
+function mergeTab(x, p, side){
+  const T = p.tab, node = x.r.firstElementChild;
+  if (x === T || x.ws !== T.ws || !tabs.includes(x) || !tabs.includes(T) || !panes.has(p.id) || !node) return false;
+  const down = side === "up" || side === "down", first = side === "left" || side === "up", wrap = el("div", "split" + (down ? " col" : ""));
+  T.r.classList.remove("zoom"); x.r.classList.remove("zoom");
+  wrap.style.flex = p.box.style.flex; p.box.style.flex = ""; node.style.flex = "";
+  p.box.replaceWith(wrap); wrap.append(first ? node : p.box, divider(down), first ? p.box : node);
+  const moved = paneOf(x), f = moved.includes(x.focus) ? x.focus : moved[0];
+  moved.forEach(q => { q.tab = T; T._panes.push(q) }); x._panes = [];
+  clearTimeout(x.quiet); clearTimeout(x.retry); tabs.splice(tabs.indexOf(x), 1); x.r.remove(); histDrop(x);
+  if (cur !== T) show(T);
+  focusPane(f); refit(T);
+  return true;
+}
+// a split pane out to a tab of its own, at place `at` among its set's tabs (the strip's order); the pane moves as it is, its pty untouched
+function detachPane(p, at){
+  const A = p.tab, parent = p.box.parentElement;
+  if (!tabs.includes(A) || paneOf(A).length < 2 || !panes.has(p.id) || !parent?.classList.contains("split")) return null;
+  p.box.remove(); parent.querySelector(":scope > .dv").remove();  // the sibling takes the split's place, as closePane
+  const kid = parent.firstElementChild; kid.style.flex = parent.style.flex; parent.replaceWith(kid);
+  A.r.classList.remove("zoom"); A._panes.splice(A._panes.indexOf(p), 1);
+  if (A.focus === p) A.focus = A._panes.at(-1);
+  const N = mkTab(A.ws, {set: A.set});
+  p.tab = N; N._panes.push(p); N.focus = p; p.box.style.flex = ""; N.r.append(p.box);
+  const st = setTabs(A), slots = st.map(t => tabs.indexOf(t)), next = st.filter(t => t !== N);  // only the set's own slots in tabs move, as the strip's drag
+  next.splice(Math.max(0, Math.min(at, next.length)), 0, N); slots.forEach((i, j) => { tabs[i] = next[j] });
+  show(N); refit(A); refit(N);
+  return N;
+}
+// a split pane dragged by its header: onto the strip it's its own tab again, at the place the bar marks; anywhere else, or Esc, nothing moves
+function paneDrag(e, p){
+  if (e.button || e.ctrlKey || e.metaKey || editing || e.target.closest(".ib, input") || paneOf(p.tab).length < 2) return;
+  const bar = $("tabs"), x0 = e.clientX, y0 = e.clientY;
+  let on = false, at = -1;
+  const live = () => panes.has(p.id) && p.tab === cur && paneOf(p.tab).length > 1 && !editing && $("dlg").hidden && $("pal").hidden && $("menu").hidden;
+  const move = m => {
+    if (!live()) return up();
+    if (!on && Math.hypot(m.clientX - x0, m.clientY - y0) < 4) return;  // under 4 px it's a click
+    if (!on) { on = true; p.box.classList.add("lift"); document.body.classList.add("pdrag") }
+    const r = bar.getBoundingClientRect(), all = [...bar.querySelectorAll(".tab")];
+    at = m.clientY >= r.top - 8 && m.clientY <= r.bottom + 8 && m.clientX >= r.left && m.clientX <= r.right && all.length
+      ? all.filter(t => { const b = t.getBoundingClientRect(); return b.left + b.width / 2 < m.clientX }).length : -1;
+    if (at >= 0) bar.style.setProperty("--drop-x", (at < all.length ? all[at].offsetLeft : all.at(-1).offsetLeft + all.at(-1).offsetWidth + 4) + "px");
+    bar.classList.toggle("pdrop", at >= 0);
+  };
+  const esc = k => { if (k.key === "Escape" && on) { k.preventDefault(); k.stopPropagation(); at = -1; up() } };
+  function up(ev){
+    removeEventListener("mousemove", move); removeEventListener("mouseup", up); removeEventListener("blur", up); removeEventListener("keydown", esc, true);
+    p.box.classList.remove("lift"); document.body.classList.remove("pdrag"); bar.classList.remove("pdrop");
+    if (on && ev?.type === "mouseup" && at >= 0 && live()) detachPane(p, at);
+  }
   addEventListener("mousemove", move); addEventListener("mouseup", up); addEventListener("blur", up); addEventListener("keydown", esc, true);
 }
 function buildTab(x, i, prev){
