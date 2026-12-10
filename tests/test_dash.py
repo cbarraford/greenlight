@@ -272,6 +272,9 @@ with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.obje
         mock.patch.dict(dash.greenlight.CONFIG, {"agents": ["claude", "codex", "agy"]}):
     _res = dash.run("ws", "", kind="verify", saved=True)
     assert _res.get("agent") == "agy", (_res, [a[3] for a in _launches])
+    _launches.clear()  # asked for during threads, where the scan handed claude (the builder) the threads work: not a verifier pick
+    with mock.patch.object(dash, "_scanned_row_for", return_value={**_vrow, "next": {"step": "threads", "agent": "claude"}}):
+        assert dash.run("ws", "", kind="verify", saved=True).get("agent") == "agy", [a[3] for a in _launches]
 _launches.clear()  # a full-send member's saved fix runs on the full-send model, ahead of the prompt's pick
 with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.object(dash, "_scanned_row_for", return_value={**_vrow, "next": {"step": "threads"}}), \
         mock.patch.object(dash.greenlight, "orca", side_effect=lambda *a: _launches.append(a)), mock.patch.object(dash.ws_state, "record_attempt"), \

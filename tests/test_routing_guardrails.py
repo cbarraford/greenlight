@@ -701,8 +701,11 @@ def test_last_builder_reads_each_dispatch_role(cfg):
     rereview = {"activity": [{"kind": "rereview", "step": "verified", "agent": "agy", "role": "build"}]}
     assert orchestrate.last_builder(_verify_row("d"), rereview, agents) == "agy"
     mine = _verify_row("e", agent={"state": "done", "type": "claude", "last": ""})
+    legacy = {"activity": [{"kind": "attempt", "step": "ci_green", "summary": "Started ci green (codex via center)"},
+                           {"kind": "dispatch", "step": "mr_open", "agent": "claude"}]}  # its agent only in its summary
+    assert orchestrate.last_builder(mine, legacy, agents) == "codex"
     for who in (None, "agent"):  # a dashboard launch that doesn't name its agent: who built it is unknown, so the row's
-        old = {"activity": [{"kind": "attempt", "step": "ci_green", "summary": "Started ci green (? via basement)", "agent": who},
+        old = {"activity": [{"kind": "attempt", "step": "ci_green", "summary": "Started ci green (agent via basement)", "agent": who},
                             {"kind": "dispatch", "step": "mr_open", "agent": "codex"}]}
         assert orchestrate.last_builder(mine, old, agents) == "claude"
     ws_state.record_attempt("bb", step="ci_green", agent="codex", source="basement")
@@ -716,10 +719,12 @@ def test_last_builder_reads_each_dispatch_role(cfg):
 
 def test_record_attempt_stamps_a_verifier_launch(cfg):
     ws_state.record_attempt("ra", step="verified", agent="agy", kind="verify", sha="abc")
-    ws_state.record_attempt("ra", step="verified", agent="codex", kind="fix", sha="abc")
+    ws_state.record_attempt("ra", step="verified", agent="codex", sig="verified-fix@abc", sha="abc")  # a console fix of a verdict
+    ws_state.record_attempt("ra", step="verified", agent="claude", sha="abc")  # unsaid: as before roles
     c = ws_state.load("ra")
-    assert [(d["agent"], d.get("role")) for d in c["dispatches"]] == [("codex", None), ("agy", "verify")]
-    assert [(e.get("agent"), e.get("role")) for e in c["activity"][:2]] == [("codex", None), ("agy", "verify")]
+    assert [(d["agent"], d.get("role")) for d in c["dispatches"]] == [("claude", None), ("codex", "build"), ("agy", "verify")]
+    assert [(e.get("agent"), e.get("role")) for e in c["activity"][:3]] == [("claude", None), ("codex", "build"), ("agy", "verify")]
+    assert orchestrate.last_builder(_verify_row("ra"), {"activity": c["activity"]}, ["agy", "claude", "codex"]) == "codex"
 
 
 def test_stalled_fresh_verifier_hands_off_past_the_builder(cfg):
@@ -728,8 +733,13 @@ def test_stalled_fresh_verifier_hands_off_past_the_builder(cfg):
             "activity": [{"kind": "dispatch", "step": "ci_green", "agent": "claude"}]}
     verdict = {"choice": orchestrate.FORK[1]}
     assert orchestrate._dispatch_handoff(_verify_row("v"), {"why": "stuck"}, card, verdict)[0] == "codex"
+    codex_stalled = {**card, "dispatches": [{"agent": "codex", "step": "verified", "sig": "verified@abc", "role": "verify"}]}
+    assert orchestrate._dispatch_handoff(_verify_row("v"), {"why": "stuck"}, codex_stalled, verdict)[0] == "agy"  # not round to claude
     ci = row("c", "ci_green")  # any other step: the next agent in turn, as before
     assert orchestrate._dispatch_handoff(ci, {"why": "stuck"}, card, verdict)[0] == "claude"
+    alone = {**codex_stalled, "activity": [{"kind": "dispatch", "step": "ci_green", "agent": "agy"}]}  # agy built it
+    greenlight.CONFIG["agents"] = ["agy", "codex"]
+    assert orchestrate._dispatch_handoff(_verify_row("v"), {"why": "stuck"}, alone, verdict)[0] == "agy"  # none other left
 
 
 def test_builder_turns_drop_the_verifiers_agent(cfg):

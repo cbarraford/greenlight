@@ -698,6 +698,9 @@ def fresh_verifier(r):
     return r.get("next", {}).get("step") == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") != "fix"
 
 
+STARTED_RE = re.compile(r"Started .+ \((\S+) via \S+\)$")  # ws_state.record_attempt's activity line
+
+
 def _verifier_entry(e):
     """A fresh verifier's dispatch or launch: its stamped role, else (an entry from before roles) one at the `verified` step
     that isn't a builder fixing a verdict (sig verified-fix@…)."""
@@ -716,11 +719,12 @@ def last_builder(r, card, agents):
         if d.get("agent") in agents and not _verifier_entry(d):
             return d["agent"]
     for e in card.get("activity") or []:
-        launch = e.get("kind") == "attempt" and str(e.get("summary") or "").startswith("Started ")  # record_attempt's
-        if launch and e.get("agent") in (None, "", "agent"):  # a launch whose agent isn't known: who built it isn't either
+        m = STARTED_RE.match(str(e.get("summary") or "")) if e.get("kind") == "attempt" else None  # record_attempt's launch
+        launch, agent = bool(m), e.get("agent") or (m[1] if m else None)  # an older one names its agent only in its summary
+        if launch and agent == "agent":  # a launch by an unnamed agent: who built it isn't known
             break
-        if (launch or e.get("kind") in ("dispatch", "rereview")) and e.get("agent") in agents and not _verifier_entry(e):
-            return e["agent"]
+        if (launch or e.get("kind") in ("dispatch", "rereview")) and agent in agents and not _verifier_entry(e):
+            return agent
     own = (r.get("agent") or {}).get("type")
     return own if own in agents else None
 
@@ -2380,9 +2384,10 @@ def _dispatch_handoff(r, a, card, v):
     if v and v["choice"] == FORK[1]:
         routed_names = list(dict.fromkeys(ag for ag, _ in guardrails.candidates(r)[0]))
         order = routed_names if len(routed_names) >= 2 else (greenlight.CONFIG.get("agents") or routed_names)
-        order = builder_last(r, card, order)  # a stalled fresh verifier hands off to another agent than the builder's
         prev = (card["dispatches"][0]["agent"] if card["dispatches"] else (r.get("agent") or {}).get("type")) or (order[0] if order else None)
-        first = (order[(order.index(prev) + 1) % len(order)] if prev in order else order[0]) if order else None
+        i = order.index(prev) + 1 if prev in order else 0
+        turn = [a for a in order[i:] + order[:i] if a != prev] or order  # the next in turn: on a stalled fresh verifier's turn
+        first = builder_last(r, card, turn)[0] if order else None       # the builder's agent only when no other is left
         return first, f"You take over from {prev}, whose attempt didn't move the step. Its card below says what was tried."
     if v:
         return None, f"An earlier attempt didn't move the step ({a['why']}): read the failed approaches below and try something else."

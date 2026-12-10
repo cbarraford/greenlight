@@ -1514,9 +1514,8 @@ def record_attempt(card_key, *, step, sig="", agent="agent", source="center", ki
         "mr_iid": mr_iid,
         "pending": False,
     }
-    role = "verify" if kind == "verify" else ""  # a fresh verifier's launch: orchestrate.last_builder skips it
-    if role:
-        entry["role"] = role
+    if role := "verify" if kind == "verify" else "build" if entry["sig"].startswith("verified-fix") else "":
+        entry["role"] = role  # a fresh verifier's launch, or a builder fixing its verdict (orchestrate.last_builder)
     with lock():
         c = load(card_key)
         kept = [d for d in c.get("dispatches") or []

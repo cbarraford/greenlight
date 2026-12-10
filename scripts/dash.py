@@ -2342,15 +2342,13 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
             prompt = f"{prompt}\n\n{note}"
     pick = fullsend.route() if saved and kind != "verify" and fullsend.is_member(row) else \
         prompt_agent(row["project"].rsplit("/", 1)[-1], kind) if kind in KINDS and row.get("project") else None  # full send: its model first (orchestrate.route_order)
-    agent = (pick or (None,))[0] or (row.get("next") or {}).get("agent") or greenlight.CONFIG["agents"][0]  # the prompt's own pick first
-    rest = greenlight.CONFIG["agents"]  # a usage limit falls through these
+    rest, scan_pick = greenlight.CONFIG["agents"], (row.get("next") or {}).get("agent")  # a usage limit falls through rest
     if saved and kind == "verify":  # as orchestrate.route_order: a fresh verifier on another agent than the builder's
         import orchestrate  # noqa: PLC0415
         verifying = {**row, "next": {**(row.get("next") or {}), "step": "verified"}}  # also when you ask for one before that step
-        card = ws_state.load(card_key)
-        if not pick and not (row.get("next") or {}).get("agent"):
-            agent = orchestrate._cross_model_verifier(verifying, card, rest) or agent
-        rest = orchestrate.builder_last(verifying, card, rest)  # out of tokens: the builder's agent only when none other is left
+        rest = orchestrate.builder_last(verifying, ws_state.load(card_key), rest)  # the builder's agent only when none other is left
+        scan_pick = scan_pick if (row.get("next") or {}).get("step") == "verified" else None  # another step's pick isn't a verifier's
+    agent = (pick or (None,))[0] or scan_pick or rest[0]  # the prompt's own pick first
     # ponytail: always a new agent tab; reusing the idle one needs greenlight's empty-input-box check first
     def launch(engine, model, effort, *, retry):
         if retry:
