@@ -1095,6 +1095,91 @@ test("drag a tab along the strip to reorder it (issue 331): the sidebar, ⌘1–
   await again.close(); await page.close();
 });
 
+// the sidebar's own drag (as issue 331's strip): a press on a row and a real mouse drag up or down
+const sideRowAt = async (page, name, sel = ".tm:has(.wn:text-is(\"N\")), .grp.win:has(.gn:text-is(\"N\"))") => { const r = await (await page.$(`#tree :is(${sel.replaceAll("N", name)})`)).boundingBox(); return [r.x + r.width / 2, r.y + r.height / 2, r] };
+const sideDragTo = async (page, from, y, mid, sel) => { const [fx, fy] = await sideRowAt(page, from, sel); await page.mouse.move(fx, fy); await page.mouse.down();
+  await page.mouse.move(fx, y, {steps: 12}); if (mid) await mid(); await page.mouse.up(); await page.waitForTimeout(250) };
+test("drag a terminal up or down the sidebar under its workspace: a tab within its set, past another set the whole set; never out of its workspace; it saves", async page => {
+  page = await boot(page.context().browser(), null, "?side=1");
+  await page.evaluate(() => {  // fix-login: set A (a1 a2) then set B (b1 b2), with sidebar's s1 between them in tabs
+    newTab("/w/fix-login"); cur.name = "a1"; newTab(); cur.name = "a2"; newTab("/w/sidebar"); cur.name = "s1";
+    newTab("/w/fix-login", undefined, true); cur.name = "b1"; newTab(); cur.name = "b2"; render() });
+  const side = () => page.$$eval("#tree .tm .wn", n => n.map(e => e.textContent).filter(t => /^[abs]\d$/.test(t)));
+  const order = () => page.evaluate(() => tabs.map(t => t.name).filter(Boolean));
+  assert.deepEqual(await side(), ["s1", "a1", "a2", "b1", "b2"]);
+  const [, , a1] = await sideRowAt(page, "a1");
+  // a2 up over a1: within its set. Mid-drag nothing moves in tabs, a2 is lifted, a1 slides down; a render keeps it so
+  await sideDragTo(page, "a2", a1.y + 4, async () => {
+    const mid = await page.evaluate(() => { const r = n => [...$("tree").querySelectorAll(".tm")].find(e => e.querySelector(".wn")?.textContent === n);
+      return {lifted: [...$("tree").querySelectorAll(".drag .wn")].map(e => e.textContent), a1: parseFloat(r("a1").style.translate.split(" ")[1]), b1: r("b1").style.translate} });
+    assert.deepEqual(mid, {lifted: ["a2"], a1: 28, b1: ""}, "a2 lifts; a1 slides down to open its place; the other set stays");
+    assert.deepEqual(await order(), ["a1", "a2", "s1", "b1", "b2"], "nothing moves until the drop");
+    await page.evaluate(() => render());
+    assert.deepEqual(await page.$$eval("#tree .drag .wn", n => n.map(e => e.textContent)), ["a2"], "a render mid-drag keeps it lifted");
+    assert.ok(await page.evaluate(() => [...$("tree").querySelectorAll(".tm")].some(e => e.style.translate.includes("28px"))), "and the others aside");
+  });
+  assert.deepEqual(await side(), ["s1", "a2", "a1", "b1", "b2"], "a2 dropped above a1");
+  assert.deepEqual(await order(), ["a2", "a1", "s1", "b1", "b2"], "only fix-login's slots in tabs changed: s1 keeps its place");
+  assert.equal(await page.$$eval("#tree .drag", n => n.length), 0, "dropped: nothing stays lifted");
+  await page.evaluate(() => show(tabs.find(t => t.name === "a1")));
+  assert.deepEqual(await page.$$eval("#tabs .tab .nm", n => n.map(e => e.textContent)), ["a2", "a1"], "the strip follows");
+  await page.keyboard.press("Meta+1"); assert.equal(await page.evaluate(() => cur.name), "a2", "⌘1 is the new first tab");
+  // b2 dragged up past set A: the whole set B moves, b1 with it
+  const [, , top] = await sideRowAt(page, "a2");
+  await sideDragTo(page, "b2", top.y - 30, async () => {
+    assert.deepEqual(await page.$$eval("#tree .drag .wn", n => n.map(e => e.textContent)), ["b1", "b2"], "out past its set, the whole set rides");
+  });
+  assert.deepEqual(await side(), ["s1", "b1", "b2", "a2", "a1"], "set B moved above set A, its own order kept");
+  assert.deepEqual(await order(), ["b1", "b2", "s1", "a2", "a1"]);
+  // dragged far down, past the workspace's end: it stays in fix-login, last
+  await sideDragTo(page, "b1", 790);
+  assert.deepEqual(await side(), ["s1", "a2", "a1", "b1", "b2"], "set B at the end of fix-login, not in another workspace (sidebar, listed above it)");
+  // Esc mid-drag puts it back; a press that barely moves is a click; double-click still renames
+  const [x0, y0] = await sideRowAt(page, "a1");
+  await page.mouse.move(x0, y0); await page.mouse.down(); await page.mouse.move(x0, y0 - 40, {steps: 6}); await page.keyboard.press("Escape"); await page.mouse.up();
+  assert.deepEqual(await side(), ["s1", "a2", "a1", "b1", "b2"], "Esc: nothing moves");
+  assert.deepEqual(await page.evaluate(() => ({drag: !!$("tree").querySelector(".drag"), moved: [...$("tree").querySelectorAll(".tm")].some(t => t.style.translate)})), {drag: false, moved: false}, "and nothing stays aside");
+  await page.mouse.move(x0, y0); await page.mouse.down(); await page.mouse.move(x0, y0 + 2); await page.mouse.up();
+  assert.equal(await page.evaluate(() => cur.name), "a1", "a press that barely moves is a click: it opens the terminal");
+  await page.dblclick(`#tree .tm:has(.wn:text-is("b2"))`);
+  assert.ok(await page.$("#tree .tm input"), "double-click still renames"); await page.keyboard.press("Escape");
+  const st = await lastSave(page);
+  assert.deepEqual(st.tabs.map(t => t.name).filter(Boolean), ["a2", "a1", "s1", "b1", "b2"], "the layout saves the order");
+  const again = await boot(page.context().browser(), st);
+  assert.deepEqual(await again.$$eval("#tree .tm .wn", n => n.map(e => e.textContent).filter(t => /^[abs]\d$/.test(t))), ["s1", "a2", "a1", "b1", "b2"], "restored in that order");
+  assert.deepEqual(again._errs, []); await again.close();
+  assert.deepEqual(page._errs, []); await page.close();
+});
+test("drag a terminal up or down under a host: a window with its tabs, or a lone tab, among the others; a window's tab within its window", async page => {
+  page = await boot(page.context().browser(), null, "?host=devbox&hosts=" + encodeURIComponent(JSON.stringify(["mini", "devbox"])));
+  const card = () => page.$$eval("#tree .hc[data-k='hc:@mini'] :is(.grp.win .gn, .tm .wn)", e => e.map(x => (x.closest(".grp") ? "W:" : "") + x.textContent));
+  await page.click("#tree .hchip:has-text('mini')"); await page.evaluate(() => { cur.name = "w1" });
+  await page.keyboard.press("Meta+t"); await page.evaluate(() => { cur.name = "w2" }); await page.keyboard.press("Meta+t"); await page.evaluate(() => { cur.name = "w3"; render() });
+  await page.hover("#tree .hc .ws:has-text('mini')"); await page.click("#tree .hc .ws:has-text('mini') .ib"); await page.evaluate(() => { cur.name = "lone"; render() });
+  assert.deepEqual(await card(), ["W:w3", "w1", "w2", "w3", "lone"]);
+  // the lone tab above the window
+  const [, , w] = await sideRowAt(page, "w3");
+  await sideDragTo(page, "lone", w.y - 4, async () => {
+    assert.deepEqual(await page.$$eval("#tree .hc .grp.win", g => g.map(x => parseFloat(x.style.translate.split(" ")[1]) > 0)), [true], "the window slides down to open its place");
+  });
+  assert.deepEqual(await card(), ["lone", "W:w3", "w1", "w2", "w3"], "the lone tab is first");
+  // the window by its row, down below the lone tab: its tabs ride with it; the drop isn't a click (it doesn't fold)
+  await sideDragTo(page, "w3", (await sideRowAt(page, "w3"))[2].y + 140, async () => {
+    assert.deepEqual(await page.$$eval("#tree .hc .drag", n => n.length), 4, "the window's row and its three tabs ride together");
+  });
+  assert.deepEqual(await card(), ["lone", "W:w3", "w1", "w2", "w3"], "the window is last, its tabs with it");
+  assert.equal(await page.$eval("#tree .hc .grp.win", g => g.getAttribute("aria-expanded")), "true", "the drop didn't fold the window");
+  // a window's tab moves within its window; pulled far up it stays in it
+  await sideDragTo(page, "w3", 20, null, '.tm:has(.wn:text-is("N"))');
+  assert.deepEqual(await card(), ["lone", "W:w3", "w3", "w1", "w2"], "w3 first in its window, not out of it");
+  assert.deepEqual(await page.evaluate(() => setTabs(tabs.find(t => t.name === "w1")).map(t => t.name)), ["w3", "w1", "w2"], "the strip's order is the window's");
+  // folded, the window moves as its one row
+  await page.click("#tree .hc .grp.win");
+  assert.deepEqual(await card(), ["lone", "W:w3"]);
+  await sideDragTo(page, "w3", (await sideRowAt(page, "lone"))[2].y);
+  assert.deepEqual(await card(), ["W:w3", "lone"], "a folded window moves too, and stays folded");
+  assert.deepEqual(page._errs, []); await page.close();
+});
 test("the layout saves (splits by session) and a fresh page restores the same sessions", async page => {
   await page.click("#tree .ws:has-text('sidebar')");
   await page.keyboard.press("Meta+d");

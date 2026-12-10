@@ -112,6 +112,10 @@ body.gl-hidden *,body.paused *{animation-play-state:paused !important}
 /* a host's window (a set of 2+ tabs): a row with a chevron, its tabs indented under it; one tab stays a plain row. 24 − chevron 11 − gap 4: its icon sits in the shells' icon column */
 .hc .grp.win{padding-left:calc(24px - 11px - 4px);font:inherit;color:var(--fg)} .hc .grp.win .gn{margin-left:4px} .hc .grp.win.ns{margin-top:4px} .grp.win.on{background:var(--fill-a)}
 .hc .tm.in{padding-left:40px}
+/* §10.6 a terminal dragged up or down the sidebar (as the strip's tabs): its row (a window: its row and its tabs) lifts and rides under the pointer, the rows it passes slide aside */
+#tree :is(.tm,.grp.win){transition:translate var(--t-fast) var(--ease)}
+#tree :is(.tm,.grp.win).drag{position:relative;z-index:2;background:var(--surface);color:var(--fg);box-shadow:var(--e2);transition:none}
+#tree.sdrag,#tree.sdrag *{cursor:grabbing}
 .ca{display:none;height:24px;margin:-4px 0;padding:0 8px;border:0;border-radius:var(--r-sm);background:none;color:var(--dim);font:500 var(--fs-lbl)/16px var(--font)}
 .ws:hover .ca,.ws:focus-within .ca,.ws:focus .ca{display:block} .ca:hover{background:var(--fill-h);color:var(--fg)}
 .hchips{display:flex;flex-wrap:wrap;gap:4px;padding:4px 4px 0}
@@ -2982,13 +2986,121 @@ function reveal(ws){
 const made = new Map();  // workspaces New workspace just made → their repo: a bare row (by its tab) in the repo's project until the ADE lists it; revealed both times
 const sideOrder = () => sideGroups().flatMap(([k, , m]) => isShut("§" + k) ? [] : [...m].flatMap(([p, ws]) => isShut(k + "/" + p) ? [] : ws.map(w => w.path)));
 const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+// a workspace's or host's terminals as the sidebar lists them: tabs' order, a set's tabs together, the sets by their first tab
+const sideRun = ts => { const first = new Map(); ts.forEach((x, i) => first.has(x.set) || first.set(x.set, i)); return ts.slice().sort((a, b) => first.get(a.set) - first.get(b.set)) };
+// drag a terminal up or down the sidebar, as the strip's drag (issue 331, §10.6): the row lifts and rides under the pointer, the rows it
+// passes slide aside, and nothing moves in tabs until the drop, so a render mid-drag (renderSide calls paint()) leaves every row where it is.
+// It never leaves its own host or workspace. Under a host a window (its row and its tabs) or a lone tab moves among the others, and a
+// window's tab among its window's. Under a workspace a tab moves within its set; dragged out past the set's own rows it takes the whole set
+// along (renderSide keeps a set's tabs together, so a tab can't sit among another set's). The drop rewrites only that workspace's slots
+// in tabs, so the strip, ⌘1–9 and the saved layout follow it and other workspaces keep their places.
+let sideDrag = null;  // the drag under way: {paint}
+function sideRows(ws){  // the rows a workspace's or host's terminals draw, in order: [{k, t (null: a window's own row), set}]
+  const host = !ws || ws[0] === "@", out = [], L = sideRun(wsTabs(ws));
+  L.forEach((x, i) => {
+    const win = host && L.filter(y => y.set === x.set).length > 1;
+    if (win && (!i || L[i - 1].set !== x.set)) out.push({k: "gwin:" + x.set, t: null, set: x.set});
+    if (!win || !isShut("win:" + x.set)) out.push({k: "t" + x.key, t: x, set: x.set});
+  });
+  return out;
+}
+function sideDragStart(e){
+  const row = e.target.closest?.(".tm, .grp.win");
+  if (!row || e.button || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || editing || e.target.closest(".ib, .ca, input")) return;
+  const k = row.dataset.k || "", head = k.startsWith("gwin:");
+  const x = head ? tabs.find(t => "gwin:" + t.set === k) : tabs.find(t => "t" + t.key === k);
+  if (!x) return;
+  const ws = x.ws, host = !ws || ws[0] === "@", tree = $("tree"), y0 = e.clientY, s0 = tree.scrollTop;
+  const keyOf = rs => rs.map(r => r.k).join(" ");
+  let rows = sideRows(ws), sig = keyOf(rows), lastY = y0, g = null, to = null;  // g: the rows as they stood when the drag began
+  const live = () => tabs.includes(x) && !editing && !document.body.classList.contains("noside") && $("dlg").hidden && $("pal").hidden && $("menu").hidden;
+  const els = () => { const m = new Map([...tree.querySelectorAll(".tm[data-k], .grp.win[data-k]")].map(n => [n.dataset.k, n])); return rows.map(r => m.get(r.k)) };
+  const begin = () => {
+    const all = els(); if (all.some(n => !n)) return;  // a row of it isn't drawn (a section folded): no drag
+    const top = all.map(n => n.getBoundingClientRect().top + tree.scrollTop), h = all.map(n => n.offsetHeight);
+    const gi = rows.findIndex(r => r.k === k), blocks = [];
+    rows.forEach((r, i) => { if (!i || rows[i - 1].set !== r.set) blocks.push({set: r.set, idx: []}); blocks.at(-1).idx.push(i) });
+    const ob = blocks.findIndex(b => b.set === x.set), own = blocks[ob].idx, mine = own.filter(i => rows[i].t);
+    const sep = blocks.length > 1 ? top[blocks[1].idx[0]] - top[blocks[0].idx.at(-1)] - h[blocks[0].idx.at(-1)] : 0;
+    g = {all, top, h, gi, blocks, ob, own, mine, sep};
+    sideDrag = {paint}; tree.classList.add("sdrag");
+  };
+  // where it lands: {mode: "tab", to} within its set, or {mode: "set", to} among the other sets; measured before the drag, so rows never shift under it
+  const where = dy => {
+    const {top, h, gi, blocks, ob, own, mine} = g, mid = j => top[j] + h[j] / 2;
+    const spanTop = top[own[0]], spanBot = top[own.at(-1)] + h[own.at(-1)], m = mid(gi) + dy;
+    const tabMode = !head && mine.length > 1 && (host || (m >= spanTop && m <= spanBot));
+    if (tabMode) return {mode: "tab", to: mine.filter(j => j !== gi && mid(j) < m).length};
+    const c = (spanTop + spanBot) / 2 + dy;
+    return {mode: "set", to: blocks.filter((b, j) => j !== ob && (top[b.idx[0]] + top[b.idx.at(-1)] + h[b.idx.at(-1)]) / 2 < c).length};
+  };
+  function paint(){
+    if (!g) return;
+    if (keyOf(sideRows(ws)) !== sig || !live()) return up();  // a terminal opened, closed or folded under it, or an overlay opened: put it back
+    const fresh = els(); if (fresh.some(n => !n)) return up();
+    g.all = fresh;
+    const {all, top, h, gi, blocks, ob, own, mine, sep} = g, dy = lastY - y0 + tree.scrollTop - s0;
+    to = where(dy);
+    const ride = new Set(to.mode === "tab" ? [gi] : own), shift = new Map();
+    if (to.mode === "tab") {
+      const i = mine.indexOf(gi), pitch = mine.length > 1 ? top[mine[1]] - top[mine[0]] : h[gi];
+      mine.forEach((j, p) => { if (p > i && p <= to.to) shift.set(j, -pitch); else if (p < i && p >= to.to) shift.set(j, pitch) });
+    } else {
+      const H = top[own.at(-1)] + h[own.at(-1)] - top[own[0]] + sep, others = blocks.filter((b, j) => j !== ob);
+      others.forEach((b, p) => { const d = p >= ob && p < to.to ? -H : p < ob && p >= to.to ? H : 0; if (d) b.idx.forEach(j => shift.set(j, d)) });
+    }
+    all.forEach((n, j) => {
+      n.classList.toggle("drag", ride.has(j));
+      const t = ride.has(j) ? `0 ${dy}px` : shift.has(j) ? `0 ${shift.get(j)}px` : "";
+      if (n.style.translate !== t) n.style.translate = t;
+    });
+  }
+  const move = m => {
+    lastY = m.clientY;
+    if (!live()) return up();
+    if (!g && Math.abs(lastY - y0) < 4) return;  // under 4 px it's a click
+    if (!g) { begin(); if (!g) return up() }
+    paint();
+  };
+  const esc = kk => { if (kk.key === "Escape" && g) { kk.preventDefault(); kk.stopPropagation(); up() } };
+  const scrolled = () => { if (g) paint() };
+  function up(ev){
+    removeEventListener("mousemove", move); removeEventListener("mouseup", up); removeEventListener("blur", up); removeEventListener("keydown", esc, true); tree.removeEventListener("scroll", scrolled);
+    if (!g) return;
+    const was = g, land = to, old = new Map([...tree.querySelectorAll(".tm, .grp.win")].map(n => [n, n.getBoundingClientRect().top]));
+    g = null; sideDrag = null; tree.classList.remove("sdrag");
+    was.all.forEach(n => n?.classList.remove("drag"));
+    // only a mouseup drops it; Esc, blur, an overlay or a change under it puts it back
+    if (ev?.type === "mouseup") {
+      const swallow = c => { c.stopPropagation(); c.preventDefault() };  // the drop isn't a click: no fold, no switch
+      addEventListener("click", swallow, {capture: true, once: true}); setTimeout(() => removeEventListener("click", swallow, true), 0);
+    }
+    if (ev?.type === "mouseup" && land && keyOf(sideRows(ws)) === sig) {
+      const L = sideRun(wsTabs(ws)), sets = [];
+      L.forEach((t, i) => { if (!i || L[i - 1].set !== t.set) sets.push([]); sets.at(-1).push(t) });
+      const ob = sets.findIndex(s => s[0].set === x.set);
+      if (land.mode === "tab") { const s = sets[ob].filter(t => t !== x); s.splice(land.to, 0, x); sets[ob] = s }
+      else { const [s] = sets.splice(ob, 1); sets.splice(land.to, 0, s) }
+      const next = sets.flat();
+      if (next.some((t, i) => t !== L[i])) tabs.map((t, i) => t.ws === ws ? i : -1).filter(i => i >= 0).forEach((at, j) => { tabs[at] = next[j] });
+    }
+    render();
+    // FLIP: each row starts where it was drawn and glides to its place (reduced motion: a cut)
+    const now = [...tree.querySelectorAll(".tm, .grp.win")];
+    now.forEach(n => { n.style.transition = "none"; n.style.translate = "" });
+    now.forEach(n => { const o = old.get(n); if (o !== undefined && Math.abs(o - n.getBoundingClientRect().top) > 0.5) n.style.translate = `0 ${o - n.getBoundingClientRect().top}px` });
+    void tree.offsetHeight;
+    now.forEach(n => { n.style.transition = ""; n.style.translate = "" });
+  }
+  addEventListener("mousemove", move); addEventListener("mouseup", up); addEventListener("blur", up); addEventListener("keydown", esc, true); tree.addEventListener("scroll", scrolled);
+}
+$("tree").addEventListener("mousedown", sideDragStart);
 function renderSide(){
   const ades = new Set(trees.map(w => w.ade)).size > 1, rows = [];
   const byWs = new Map();
   for (const x of tabs) { let a = byWs.get(x.ws); if (!a) byWs.set(x.ws, a = []); a.push(x) }
   const wsTabsFast = ws => byWs.get(ws) || [];
-  const tmRows = ws => { const ts = wsTabsFast(ws).slice(), first = new Map();
-    ts.forEach((x, i) => first.has(x.set) || first.set(x.set, i)); ts.sort((a, b) => first.get(a.set) - first.get(b.set));  // a set's tabs together
+  const tmRows = ws => { const ts = sideRun(wsTabsFast(ws));  // a set's tabs together
     const host = !ws || ws[0] === "@", out = [];
     ts.forEach((x, i) => {
       const ns = i && x.set !== ts[i - 1].set, st = host ? ts.filter(y => y.set === x.set) : [x], win = st.length > 1, k = "win:" + x.set;
@@ -3101,6 +3213,7 @@ function renderSide(){
   items.forEach(x => { const ti = x === at ? "0" : "-1"; if (x.getAttribute("tabindex") !== ti) x.setAttribute("tabindex", ti) });
   if (back && at && document.activeElement !== at) at.focus({preventScroll: true});
   if (curWs !== lastScrollWs) { lastScrollWs = curWs; $("tree").querySelector(".ws.on")?.scrollIntoView({block: "nearest"}) }
+  sideDrag?.paint();  // a drag under way: its rows stay lifted and aside
 }
 // the tree from the keyboard (DESIGN.md §10.8): one tab stop; ↑↓ walk the rows, ← folds or goes to the parent, → unfolds, ↵ or space opens,
 // ⇧F10 or the menu key opens the row's menu. Row actions show on focus too (CSS)
