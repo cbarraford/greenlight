@@ -66,6 +66,7 @@ def test_membership_identity_and_prune(gl_home: Path, tmp_path: Path) -> None:
     assert fullsend.member(str(wt))["id"] == "wt-NEW"
     row = {**me, "id": "wt-NEW", "mr": {"state": "opened"}}
     assert fullsend.prune([row]) == [] and fullsend.prune([]) == []  # in the scan, or still on disk: kept
+    assert fullsend.prune([{**row, "next": {"owner": "done"}}]) == []  # an approved review can be done while its PR is open
     assert fullsend.prune([{**row, "mr": {"state": "merged"}}]) == [str(wt)]  # merged (cleanup may keep the folder): out
 
 
@@ -80,6 +81,18 @@ def test_prune_never_drops_another_hosts_member_for_one_missed_scan(gl_home: Pat
     fullsend.set_member(str(local), "ws-8", "ws-8", True, wid="wt-8")
     local.rmdir()
     assert fullsend.prune([]) == [str(local)]  # this Mac's folder gone: cleaned up after merging
+
+
+def test_remove_if_same_preserves_a_rejoined_member(gl_home: Path, tmp_path: Path) -> None:
+    path = str(tmp_path / "review")
+    old, _ = fullsend.set_member(path, "review", "review", True, wid="id-1", branch="source")
+    fullsend.set_member(path, "review", "review", False)
+    fullsend.set_member(path, "review", "review", True, wid="id-1", branch="source")
+    assert not fullsend.remove_if_same(path, old)
+    new = fullsend.member(path)
+    assert new and new["branch"] == "source" and new["generation"] != old["generation"]
+    assert fullsend.remove_if_same(path, new)
+    assert fullsend.member(path) is None
 
 
 def test_malformed_members_file_is_no_member(gl_home: Path) -> None:
