@@ -2950,6 +2950,41 @@ test("a drag in Greenlight's tmux is tmux's: press, drag and release reports; th
   assert.equal(await t("t.hasSelection()"), true);
 });
 
+test("a stationary cursor only repaints its row when the blink, its visibility, or terminal output changes", async page => {
+  const {id} = await selPane(page);
+  const paints = await page.evaluate(id => {
+    const t = panes.get(id).t, r = t.renderer;
+    r.stopCursorBlink();  // control the blink phase inside this task
+    const feed = text => term.feed(id, btoa(text));
+    const draw = () => r.render(t.wasmTerm);
+    feed("\x1b[5;5H");
+    draw();
+    let rows = 0, cursors = 0;
+    const line = r.renderLine.bind(r), cursor = r.renderCursor.bind(r);
+    r.renderLine = (...args) => { rows++; line(...args) };
+    r.renderCursor = (...args) => { cursors++; cursor(...args) };
+    const frame = () => { rows = cursors = 0; draw(); return {rows, cursors} };
+    const idle = frame();
+    r.cursorVisible = false;
+    const blinkOff = frame();
+    r.cursorVisible = true;
+    const blinkOn = frame();
+    feed("\x1b[?25l");
+    const hide = frame();
+    feed("\x1b[?25h");
+    const show = frame();
+    feed("x\b");
+    const echo = frame();
+    return {idle, blinkOff, blinkOn, hide, show, echo};
+  }, id);
+  assert.deepEqual(paints.idle, {rows: 0, cursors: 0}, "an unchanged frame leaves the canvas alone");
+  assert.deepEqual(paints.blinkOff, {rows: 1, cursors: 0}, "the row erases the cursor on the off phase");
+  assert.deepEqual(paints.blinkOn, {rows: 1, cursors: 1}, "the row and cursor return on the on phase");
+  assert.ok(paints.hide.rows > 0 && paints.hide.cursors === 0, "a terminal hide erases a stationary cursor");
+  assert.ok(paints.show.rows > 0 && paints.show.cursors === 1, "a terminal show restores it");
+  assert.ok(paints.echo.rows > 0 && paints.echo.cursors === 1, "output on the cursor row redraws both");
+});
+
 test("#459: a drag that's tmux's draws no cursor over the text it reported, nor while the selection is kept, late redraws after a key too, till tmux's cancel; a click keeps it", async page => {
   const {feed, ins, at, t} = await selPane(page);
   await feed("\x1b]6973;greenlight-tmux\x07\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[7;1H$ x\x1b[5;1Halpha bravo charlie delta\x1b[5;14H");

@@ -1181,14 +1181,17 @@ function tmuxDrag(p, e){
 // off every cell the drag reported till it has been on one and left (tmux's cancel), 2 s at most. Should tmux leave copy-mode on its
 // own (ade_basement.send, another client attaching), the page learns at your next click, key or pane: the cursor waits till then.
 function dragCursor(p){
-  const r = p.t.renderer, own = r?.renderCursor?.bind(r);
-  if (!own) return;
-  r.renderCursor = (x, y) => {  // 0-based; the cursor's row is drawn again every frame (cursorBlink), so no block is left behind
+  const r = p.t.renderer;
+  if (!r) return;
+  r.shouldRenderCursor = (x, y) => {
     const h = p.noCursor;
-    if (h === true) return;
-    if (h && Date.now() < h.until) { if (h.cells.has(`${x + 1};${y + 1}`)) return void (h.seen = true); if (h.seen) p.noCursor = null }
+    if (h === true) return false;
+    if (h && Date.now() < h.until) {
+      if (h.cells.has(`${x + 1};${y + 1}`)) { h.seen = true; return false }
+      if (h.seen) p.noCursor = null;
+    }
     else p.noCursor = null;
-    own(x, y);
+    return true;
   };
 }
 // a kept selection goes, copy-mode with it: HIST_EXIT before what's sent next (d) when the pane may be in copy-mode
@@ -1484,8 +1487,7 @@ function histGo(d){
   try { show(t) } finally { hist.nav = false }
   return true;
 }
-// only the tab on screen draws. ghostty-web's rAF loop redraws a terminal's cursor row every frame (cursorBlink), hidden or not:
-// with many tabs that kept the page's main thread busy. A write to a paused pane still lands in its buffer; on show it's all drawn.
+// Only the tab on screen draws. A write to a paused pane still lands in its buffer; on show it's all drawn.
 function showOnly(tab){ tabs.forEach(x => { x.r.hidden = x !== tab; if (x !== tab) paneOf(x).forEach(p => drawLoop(p, false)) }) }  // show() wakes the shown one's
 function drawLoop(p, on){
   const t = p.t;

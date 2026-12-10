@@ -786,7 +786,7 @@ final class TermFeedBatcher {
 
     static let flushInterval: TimeInterval = 0.006  // 6ms (~166Hz ceiling, well inside a 16ms frame)
     static let immediateEchoGap: TimeInterval = 0.008  // idle for >=8ms: small interactive echoes flush immediately
-    static let immediateEchoMaxB64 = 684  // ~512 raw bytes
+    static let immediateEchoMaxB64 = 10_924  // 8 KiB raw: a wide terminal's redraw can be several KiB
     static let maxBatchB64Bytes = 44_000  // ~32KB raw bytes
 
     private var entries = [ObjectIdentifier: Entry]()

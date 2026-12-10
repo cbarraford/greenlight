@@ -248,9 +248,10 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         batcher.now = { clock }
         batcher.dispatch = { _, chunks in batches.append(chunks) }
 
-        // Idle >= 8ms + small chunk -> immediate dispatch (0ms latency)
-        batcher.enqueue(web: web, tid: 1, b64: "YWJj")
-        let immediateOk = batches.count == 1 && batches[0].count == 1 && batches[0][0].0 == 1 && batches[0][0].1 == "YWJj"
+        // A wide pane's idle key echo dispatches immediately even when it spans several KiB.
+        let redraw = Data(repeating: 0x61, count: 4096).base64EncodedString()
+        batcher.enqueue(web: web, tid: 1, b64: redraw)
+        let immediateOk = batches.count == 1 && batches[0].count == 1 && batches[0][0].0 == 1 && batches[0][0].1 == redraw
 
         // Rapid burst within 2ms -> buffered, not immediately dispatched, coalesced on flush
         clock += 0.002
