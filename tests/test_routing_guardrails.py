@@ -705,7 +705,7 @@ def test_verifier_order_reads_an_aliased_out_of_tokens_note(cfg):
     ws_state.record_activity("al", "Dispatched claude for ci_green", kind="dispatch", step="ci_green", agent="claude", role="build")
     r = _verify_row("al", card="al", nxt={"agent": "codex"})
     r["next"]["action"] += " [antigravity out of tokens: dispatch with codex]"
-    assert orchestrate.verifier_order(r, ws_state.load("al"), greenlight.CONFIG["agents"]) == ["codex", "claude", "agy"]
+    assert orchestrate.verifier_order(r, ws_state.load("al"), greenlight.CONFIG["agents"]) == ["codex", "agy", "claude"]
     greenlight.verifier_not_builder([r])
     assert r["next"]["agent"] == "codex", r["next"]
 
@@ -817,7 +817,7 @@ def test_verifier_skips_the_trailer_builder_over_a_launch_that_pushed_nothing(cf
     r = _verify_row("own", card="own", path=str(repo), nxt=nxt, agent={"state": "done", "type": "agy", "last": ""})
     r["mr"]["sha"] = head
     assert orchestrate.last_builder(r, card, agents) == "claude"
-    assert orchestrate.verifier_order(r, card, agents) == ["codex", "claude", "agy"]
+    assert orchestrate.verifier_order(r, card, agents) == ["codex", "agy", "claude"]
     greenlight.verifier_not_builder([r])  # the scan's pick and its note
     assert r["next"]["agent"] == "codex" and "[agy out of tokens: dispatch with codex]" in r["next"]["action"]
     assert [a for a, _ in orchestrate.route_order(r, card, exhausted={"agy"})][0] == "codex"

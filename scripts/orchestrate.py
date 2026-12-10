@@ -823,11 +823,13 @@ def builder_last(r, card, agents):
 def verifier_order(r, card, agents):
     """agents in order for a Verify you ask for (the dashboard's or the Basement's) or the scan's own verifier pick, as a fresh
     verifier's turn, read from the card now (a scan's pick goes stale once a newer build lands): the last builder's agent
-    behind the others, then the one the scan saw out of tokens. Config aliases (antigravity) as the card names them."""
+    behind the others, with the one the scan saw out of tokens behind the other non-builders. Config aliases
+    (antigravity) as the card names them."""
     m = greenlight.OUT_OF_TOKENS_RE.search((r.get("next") or {}).get("action") or "")
     tired = harness.canonical(m[1]) if m else None
     order = builder_last(as_fresh_verifier(r), card, list(dict.fromkeys(harness.canonical(a) for a in agents)))
-    return [a for a in order if a != tired] + [a for a in order if a == tired]
+    builder = harness.canonical(last_builder(as_fresh_verifier(r), card, agents))
+    return sorted(order, key=lambda a: (a == builder, a == tired))
 
 
 def _cross_model_verifier(r, card, agents):

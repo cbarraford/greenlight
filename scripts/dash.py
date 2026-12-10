@@ -1603,12 +1603,14 @@ def local_twin(w, twins):
     return next((x for x in twins if greenlight.is_local(x) and same(x)), w)
 
 
-def _launch_available(launch, agent, pick=None, fallback_order=None):
+def _launch_available(launch, agent, pick=None, fallback_order=None, defer_agent=None):
     """Start a workspace agent on a configured model with quota left."""
     chain = workspace_chain(pick or (agent, None, None))
     if fallback_order:
         ranks = {name: i for i, name in enumerate(fallback_order)}
-        chain = [chain[0], *sorted(chain[1:], key=lambda item: ranks.get(item[0], len(ranks)))]
+        ordered = sorted(chain[1:] if pick else chain,
+                         key=lambda item: (item[0] == defer_agent, ranks.get(item[0], len(ranks))))
+        chain = [chain[0], *ordered] if pick else ordered  # a saved pick leads; after its failure the builder is last
     ready = harness.available_fallbacks(chain)
     error = "All configured workspace models are at their usage limits."
     for i, (engine, model, effort) in enumerate(ready):
@@ -2365,9 +2367,13 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
     pick = fullsend.route() if saved and kind != "verify" and fullsend.is_member(row) else \
         prompt_agent(row["project"].rsplit("/", 1)[-1], kind) if kind in KINDS and row.get("project") else None  # full send: its model first (orchestrate.route_order)
     rest, scan_pick = greenlight.CONFIG["agents"], (row.get("next") or {}).get("agent")  # a usage limit falls through rest
+    builder = None
     if kind == "verify":  # a fresh verifier on another agent than the builder's, saved or not, also before that step or over a
         import orchestrate  # noqa: PLC0415 - failed verdict; the builder's only when none is left, the one out of tokens last
-        rest, scan_pick = orchestrate.verifier_order(row, ws_state.load(card_key), rest), None  # the card now: a scan's pick goes stale
+        card = ws_state.load(card_key)
+        rest, scan_pick = orchestrate.verifier_order(row, card, rest), None  # the card now: a scan's pick goes stale
+        builder = harness.canonical(orchestrate.last_builder(orchestrate.as_fresh_verifier(row), card,
+                                                             {*harness.H, *greenlight.CONFIG["agents"]}))
     agent = (pick or (None,))[0] or scan_pick or rest[0]  # the prompt's own pick first
     # ponytail: always a new agent tab; reusing the idle one needs greenlight's empty-input-box check first
     def launch(engine, model, effort, *, retry):
@@ -2379,7 +2385,8 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
                 raise RuntimeError("The workspace changed before the fallback could start")
         return greenlight.orca("agent", "launch", "--agent", engine, "--worktree", f"id:{w['worktreeId']}",
                                "--prompt", prompt + PUSH_RULE, *launch_flags((engine, model, effort)))
-    a, result = _launch_available(launch, agent, pick, fallback_order=rest if saved and kind == "verify" else None)
+    a, result = _launch_available(launch, agent, pick, fallback_order=rest if kind == "verify" else None,
+                                  defer_agent=builder)
     if a is None:
         return result
     if step := _attempt_step(row, kind, saved):

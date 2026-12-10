@@ -272,9 +272,11 @@ with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.obje
         mock.patch.dict(dash.greenlight.CONFIG, {"agents": ["claude", "codex", "agy"]}):
     _res = dash.run("ws", "", kind="verify", saved=True)
     assert _res.get("agent") == "agy", (_res, [a[3] for a in _launches])
+    dash.harness.clear_limit("codex")
     _launches.clear()  # asked for during threads, where the scan handed claude (the builder) the threads work: not a verifier pick
     with mock.patch.object(dash, "_scanned_row_for", return_value={**_vrow, "next": {"step": "threads", "agent": "claude"}}):
         assert dash.run("ws", "", kind="verify", saved=True).get("agent") == "agy", [a[3] for a in _launches]
+    dash.harness.clear_limit("codex")
 # the dashboard's Verify button runs it unsaved, and over a failed verdict (the builder's fix turn) too: never the builder's
 # agent, nor the scan's pick for the builder's turn; recorded as a fresh verifier's try (verified@…), never a verified-fix@…
 _fx = {**_vrow, "next": {"step": "verified", "owner": "agent", "agent": "claude"}, "mr": {**_vrow["mr"], "sha": "abc", "verify": {"phase": "fix"}}}
@@ -300,6 +302,23 @@ with mock.patch.dict(dash.greenlight.CONFIG, {"agents": ["claude", "codex"]}):
     assert _vm["agent"] == "codex", _vm["agent"]
     _vm = next(m for m in dash.moves(_vrow, card={"dispatches": [{"agent": "codex", "step": "ci_green"}]}) if m["kind"] == "verify")
     assert _vm["agent"] == "claude", _vm["agent"]
+# A picked verifier whose model is capped uses an explicit dispatch fallback before the builder, even when that
+# fallback is outside the default agents list. The dashboard and Basement share this ordering.
+with mock.patch.dict(dash.greenlight.CONFIG, {"agents": ["claude", "codex"], "model_fallbacks": {"dispatch": ["agy:gemini-3-pro"]}}), \
+        mock.patch.object(dash.harness, "is_capped", side_effect=lambda agent, model, now=None: "cooldown" if agent == "codex" else None):
+    _pick = ("codex", None, None)
+    assert dash.move_launch(_vrow, _pick, "codex", ["codex", "claude"], "claude")[0] == "agy"
+    _tried = []
+    assert dash._launch_available(lambda engine, model, effort, *, retry: _tried.append(engine), "codex", _pick,
+                                  fallback_order=["codex", "claude"], defer_agent="claude")[0] == "agy"
+    assert _tried == ["agy"]
+with mock.patch.dict(dash.greenlight.CONFIG, {"agents": ["claude", "codex"], "model_fallbacks": {"dispatch": ["agy:gemini-3-pro"]}}), \
+        mock.patch.object(dash.harness, "is_capped", side_effect=lambda agent, model, now=None: "cooldown" if agent == "claude" else None):
+    assert dash.move_launch(_vrow, None, "claude", ["claude", "codex"], "agy")[0] == "codex"
+    _vm = next(m for m in dash.moves(_vrow, card={"dispatches": [{"agent": "agy", "step": "ci_green"}]}) if m["kind"] == "verify")
+    assert _vm["agent"] == "codex", _vm
+with mock.patch.dict(dash.greenlight.CONFIG, {"agents": ["claude", "codex"], "model_fallbacks": {"dispatch": ["agy:gemini-3-pro"]}}):
+    assert dash.move_launch(_vrow, ("claude", None, None), "codex", ["codex", "claude"], "claude")[0] == "claude"
 # a scan frozen while a newer build lands (#505's verify): codex out of tokens, claude built it, so the scan picked agy; then agy
 # fixes threads from the Basement (a real card, a real tree_attempt). Saved Verify and the Verify move both read the card now: claude
 _frow = {**_vrow, "card": "ws-frozen", "path": "/w1", "next": {"step": "verified", "owner": "agent", "agent": "agy",

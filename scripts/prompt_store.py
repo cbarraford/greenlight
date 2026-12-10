@@ -79,7 +79,7 @@ def workspace_chain(pick=None):
     return chain
 
 
-def move_launch(r, pick, default=None, order=None):
+def move_launch(r, pick, default=None, order=None, defer_agent=None):
     """(agent, flags, available) for a Basement move, using its prompt pick or the supplied default. The flags are what
     orchestrate's own launch gives that agent (harness.interactive): its permission args, its trust in this worktree,
     claude's Stop-ask hook (harness.ask_hook), then the pick's model and effort. Model and effort alone once started agy
@@ -87,7 +87,9 @@ def move_launch(r, pick, default=None, order=None):
     chain = workspace_chain(pick or ((default, None, None) if default else None))
     if order:
         ranks = {name: i for i, name in enumerate(order)}
-        chain = sorted(chain, key=lambda item: ranks.get(item[0], len(ranks)))
+        ordered = sorted(chain[1:] if pick else chain,
+                         key=lambda item: (item[0] == defer_agent, ranks.get(item[0], len(ranks))))
+        chain = [chain[0], *ordered] if pick else ordered  # a saved pick leads; after its limit the builder is last
     ready, _ = harness.order_by_availability(chain)
     agent, model, effort = (ready or chain)[0]
     return agent, harness.interactive(agent, None, cwd=r.get("path"), model=model, effort=effort)[1:], bool(ready)
@@ -320,10 +322,12 @@ def moves(r, blk=None, card=None, attempts=None, full_send=False):
                         "jobs": lifestage.failed_job_names(mr)})
             pick = pick_of(picks.get(kind))
             order = None
-            if kind == "verify" and not pick:
+            if kind == "verify":
                 import orchestrate  # noqa: PLC0415
                 order = orchestrate.verifier_order(r, card or {}, greenlight.CONFIG.get("agents") or ["claude"])
-            agent, flags, available = move_launch(r, pick, order[0] if order else None, order)
+            builder = orchestrate.last_builder(orchestrate.as_fresh_verifier(r), card or {},
+                                               {*harness.H, *(greenlight.CONFIG.get("agents") or [])}) if order else None
+            agent, flags, available = move_launch(r, pick, order[0] if order else None, order, harness.canonical(builder))
             out[-1].update(agent=agent, flags=flags)
             if not available:
                 out[-1]["quota"] = True
