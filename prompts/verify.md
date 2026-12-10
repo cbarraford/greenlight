@@ -15,6 +15,7 @@ Diff-triggered reliability checklist (run every item whose trigger matches the d
 2. Setup & automated try-out runner.
    - If pre-baked try-out evidence (`bundle.json` / screenshot paths) for `{sha}` is already attached in your brief with all required hard gates green, do NOT re-run those already-passed gates — inspect the bundle/screenshots and jump straight to step 3 (Drive) and step 5 (Grade, passing `--grade-file <bundle.json>`).
    - Otherwise run `python3 ~/.claude/skills/greenlight/scripts/tryout.py run --base origin/{target} --reuse-ci [--host mini] [--screenshots] [--fuzz] --json` to execute (or reuse from tree cache / green CI checks) the diff-matched hard gates and macOS Swift/WebKit/UI checks on `mini`, collecting the raw evidence bundle.
+   - `--screenshots` shoots the dashboard at 480, 900 and 1280 wide in light and dark, plus Increase Contrast in light and dark at 1280 (`dashboard-<theme>[-contrast]-<w>x<h>.png`). That part of `brand/DESIGN.md` §13's matrix is provable with it: don't mark it a rig gap.
    - Boot the real app, service, or CLI cleanly using the repo's verification scripts or shortcuts.
    - If a required tool, remote Mac host (`mini`), browser engine, or integration identity is missing, record the exact gap under `--unproven` rather than silently downgrading to a unit test or claiming pass.
 

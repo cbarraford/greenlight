@@ -580,6 +580,8 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
             return subprocess.CompletedProcess(argv, 0, json.dumps({"jsErrors": []}), "")
         if "resize" in argv:  # the window takes the width asked for
             return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "width": int(argv[argv.index("--width") + 1])}), "")
+        if "eval" in argv:  # the page's contrast rules applied (only an Increase Contrast shot reads it)
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "result": 3}), "")
         return subprocess.CompletedProcess(argv, 0, "{}", "")
 
     def fake_group(argv, timeout=None, **kw):
@@ -589,7 +591,7 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
     with (mock.patch.object(tryout.sys, "platform", "darwin"), mock.patch("subprocess.run", side_effect=fake_mac_sub),
           mock.patch("run_py_tests.run_in_group", side_effect=fake_group)):
         shots, tel, unp = tryout._capture_uitest_shots(repo, shot_out)
-    assert len(shots) == 3 and tel["page_errors"] == 0 and not unp
+    assert len(shots) == len(tryout.SHOT_MATRIX) and tel["page_errors"] == 0 and not unp, unp
 
     # a `start` past its timeout is stopped through its group (SIGTERM first, so it cuts what it began); a failed stop is said
     def hung_start(argv, timeout=None, **kw):
@@ -633,7 +635,7 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
     with (mock.patch.object(tryout.sys, "platform", "darwin"), mock.patch("subprocess.run", side_effect=killed_mid_stop),
           mock.patch("run_py_tests.run_in_group", side_effect=fake_group)):
         shots, _, unp = tryout._capture_uitest_shots(repo, shot_out)
-    assert len(shots) == 3 and not unp and signal.getsignal(signal.SIGTERM) is before
+    assert len(shots) == len(tryout.SHOT_MATRIX) and not unp and signal.getsignal(signal.SIGTERM) is before
 
     # killed after `start` exited but before its stdout was read: the session it wrote to GREENLIGHT_UITEST_START_OUT
     # is stopped, with kills held off; one whose tempdir is gone (a killed `start` cut it) isn't stopped again
@@ -890,9 +892,14 @@ def test_theme_shots_wait_for_center_and_never_mislabel_a_clamped_width(tmp_path
             chat_out = toggles and any("toggleChat" in c for c in calls)
             w = int(cmd[cmd.index("--width") + 1])
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "width": max(w, 480 if chat_out else 801)}), "")
+        if verb == "eval":
+            applied = contrast_rules if "return css.length" in cmd[-1] and "if (!true)" in cmd[-1] else 0
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "result": applied}), "")
         if verb == "screenshot":
             Path(cmd[cmd.index("--out") + 1]).write_bytes(b"png")
         return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+    contrast_rules = 3
 
     def capture(**kw):
         calls.clear()
@@ -904,16 +911,40 @@ def test_theme_shots_wait_for_center_and_never_mislabel_a_clamped_width(tmp_path
     assert [c[1] for c in calls] == ["wait"], "a resize or shot before Center's first snapshot"
 
     shots, _tel, unp = capture()
-    assert [Path(s).name for s in shots] == ["dashboard-light-1280x820.png", "dashboard-dark-1280x820.png", "dashboard-dark-480x760.png"]
+    # brand/DESIGN.md §13's dashboard matrix: 480/900/1280 in light and dark, and Increase Contrast in both at 1280
+    assert [Path(s).name for s in shots] == [
+        "dashboard-light-1280x820.png", "dashboard-dark-1280x820.png",
+        "dashboard-light-contrast-1280x820.png", "dashboard-dark-contrast-1280x820.png",
+        "dashboard-light-900x820.png", "dashboard-dark-900x820.png",
+        "dashboard-light-480x760.png", "dashboard-dark-480x760.png",
+    ]
     assert unp == [], unp
     assert calls[0][1] == "wait" and calls[0][-3] == tryout.CENTER_SNAP_JS
-    assert sum("toggleChat" in c for c in calls) == 1, "the chat goes out once, for the narrow shot only"
-    # the predicate names the page's own binding: a top-level const isn't on window, so window.ui would never be true
+    toggle_at = next(i for i, c in enumerate(calls) if "toggleChat" in c)
+    widths = [int(c[c.index("--width") + 1]) for c in calls if "--width" in c]
+    assert sum("toggleChat" in c for c in calls) == 1, "the chat goes out once, for the narrow shots only"
+    assert all(int(c[c.index("--width") + 1]) >= tryout.CENTER_CHAT_IN_MIN for c in calls[:toggle_at] if "--width" in c)
+    assert widths[-2:] == [480, 480], "narrow shots come last: the chat never comes back in"
+    # each shot sets its whole look: a plain shot after a contrast one drops the copied contrast rules and sets its theme
+    evals = [c[-1] for c in calls if c[1] == "eval"]
+    assert len(evals) == 8 and all("getElementById('gl-shot-contrast')?.remove()" in js for js in evals)
+    assert [("if (!true)" in js, 'appearance = "dark"' in js) for js in evals] == [
+        (False, False), (False, True), (True, False), (True, True), (False, False), (False, True), (False, False), (False, True)]
+    # the page's own Increase Contrast rules, keyed on the theme the shot sets, are what the contrast shots copy
     page = (Path(__file__).resolve().parent.parent / "app" / "dashboard.html").read_text()
+    assert re.search(r'@media \(prefers-contrast: more\)\{:root\[data-appearance="dark"\]\{--ds-fg-muted:', page)
+    # the predicate names the page's own binding: a top-level const isn't on window, so window.ui would never be true
     assert re.search(r"^const ui = ", page, re.M) and "window.ui" not in tryout.CENTER_SNAP_JS
 
     shots, _tel, unp = capture(toggles=False)  # the chat wouldn't go out: the window stays 801 wide
-    assert len(shots) == 2 and unp == ["screenshot dark-480x760: the window stayed 801 wide"], unp
+    assert len(shots) == 6 and unp == ["screenshot light-480x760: the window stayed 801 wide",
+                                       "screenshot dark-480x760: the window stayed 801 wide"], unp
+
+    contrast_rules = 0  # no contrast rules on the page: a "contrast" shot would be the plain one again
+    shots, _tel, unp = capture()
+    assert len(shots) == 6 and not any("contrast" in Path(s).name for s in shots)
+    assert unp == ["screenshot light-contrast-1280x820: no Increase Contrast rules applied",
+                   "screenshot dark-contrast-1280x820: no Increase Contrast rules applied"], unp
 
 
 def test_run_require_fails_unproven_persists_bundle_and_allows_cache(isolated_env, tmp_path, monkeypatch, capsys):
