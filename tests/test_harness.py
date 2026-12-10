@@ -481,14 +481,14 @@ def test_agy_other_windows_cap_claude_models_only(harness_env, gl_home, monkeypa
     now = 2_000_000_000.0
     scope = "Claude and GPT models"
     agy = {"id": "agy", "state": "ok", "at": int(now - 30),
-           "windows": [{"label": "Gemini", "pct": 25.0, "resets": int(now + 250_000)}],
-           "other": [{"label": "5h", "pct": 0.0, "resets": None, "scope": scope},
+           "windows": ["junk", {"label": "Gemini", "pct": 25.0, "resets": int(now + 250_000)}],
+           "other": [None, {"label": "5h", "pct": 0.0, "resets": None, "scope": scope},
                      {"label": "Week", "pct": 100.0, "resets": int(now + 52_000), "scope": scope}]}
     (gl_home / "usage.json").write_text(json.dumps({"p": {"agy": agy}}))
     assert harness_limits._capped_usage_reset("agy", "claude-opus-5-5-high", now) == (True, now + 52_000)
     assert harness.is_capped("agy", "gemini-4-neon-high", now=now) is None
     # the Gemini pool spent too: a Gemini model waits for the Gemini reset (days), not the Claude week's
-    agy["windows"][0]["pct"] = 100.0
+    agy["windows"][1]["pct"] = 100.0
     (gl_home / "usage.json").write_text(json.dumps({"p": {"agy": agy}}))
     assert harness_limits._capped_usage_reset("agy", "gemini-4-neon-high", now) == (True, now + 250_000)
     assert harness_limits._capped_usage_reset("agy", "claude-sonnet-5-5-low", now) == (True, now + 52_000)

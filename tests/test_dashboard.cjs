@@ -3331,6 +3331,12 @@ test("usage meters: of two windows at the same %, the meter and the popover's he
   await page.click("#foot .um[data-id=claude]");
   assert.equal(await page.textContent("#umpop .urow[data-id=claude] .urr"), "Resets in 2d 21h");
   await page.keyboard.press("Escape");
+  // "the same %" is the shown %: 99.6 reads 100%, so its later reset still wins, whichever of the two is the 99.6
+  for (const [a, b] of [[100, 99.6], [99.6, 100]]) {
+    const v = USAGE(); v[0] = {...v[0], windows: [{label: "Week", pct: a, resets: NOW_S() + 14 * 3600 + 1800}, {label: "Opus", pct: b, resets: NOW_S() + 2 * 86400 + 21 * 3600 + 30}]};
+    await page.evaluate(v => mc.update({ts: Date.now() / 1000, scanned: 2 + v[0].windows[0].pct, pucks: [], usage: v}), v);
+    assert.match((await meters(page))[0].text, /^100%2d 21h$/, `Week ${a}%, Opus ${b}%`);
+  }
 });
 
 test("usage meters: a window whose reset has passed reads — (no new reading) and stops being the tightest; Esc elsewhere isn't taken", async page => {

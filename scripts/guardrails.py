@@ -37,6 +37,7 @@ import ade_common  # noqa: E402
 import diag  # noqa: E402
 import greenlight  # noqa: E402
 import harness  # noqa: E402
+import harness_limits  # noqa: E402
 import ws_state  # noqa: E402
 
 SETTLE = 120  # a launch this recent may not show as working yet: it counts against the fleet cap
@@ -156,20 +157,18 @@ def thresholds(agent, cfg):
 
 
 def windows(agent):
-    """(note, [window]) from usage.py's cache (no network); ("", []) when it isn't readable."""
+    """(note, [window]) from usage.py's cache, raw (no network; usage.current's view drops agy's `other`, which routing
+    needs), the same read harness.is_capped makes; ("", []) when it isn't readable."""
     try:
-        import usage  # noqa: PLC0415 - its imports are the dashboard's; only a throttling tick needs them
-        entry = next(iter(usage.current([agent], refresh_ok=False)), None)
+        entry = harness_limits._usage_entry(harness.canonical(agent))  # noqa: SLF001 - one cache read for both guards
     except Exception:  # noqa: BLE001 - no reading is no throttle, never a blocked dispatch
         return "", []
-    if not isinstance(entry, dict) or not isinstance(entry.get("windows"), list):
+    if not entry:
         return "", []
-    at = entry.get("at")
-    if not isinstance(at, (int, float)) or isinstance(at, bool) or time.time() - at > USAGE_STALE:
+    wins, at = harness_limits.usage_windows(entry), entry.get("at")
+    if wins is None or not isinstance(at, (int, float)) or isinstance(at, bool) or time.time() - at > USAGE_STALE:
         return "", []
-    other = entry.get("other")  # agy: the Claude and GPT windows its card leaves out, each with its `scope`
-    wins = entry["windows"] + (other if isinstance(other, list) else [])
-    return str(entry.get("note") or ""), [w for w in wins if isinstance(w, dict)]
+    return str(entry.get("note") or ""), wins
 
 
 def _limit_for(th, key):

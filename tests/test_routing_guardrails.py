@@ -254,30 +254,44 @@ def test_throttled_windows(gl_home, monkeypatch):
     assert guardrails.throttled("claude", None, 80) is None  # reset since the reading
 
 
+def _usage_json(gl_home, monkeypatch, entries):
+    """Write usage.json the way usage.py does and let the guards read it (the tests' GREENLIGHT_USAGE=off reads nothing)."""
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    (gl_home / "usage.json").write_text(json.dumps({"p": entries}))
+
+
 def test_windows_reads_usage_cache_and_no_ops(gl_home, monkeypatch):
-    import usage
-    monkeypatch.setattr(usage, "current", lambda agents=None, refresh_ok=True, **k: (
-        [] if refresh_ok else [{"id": agents[0], "windows": [{"label": "5h", "pct": 50, "resets": None}], "at": time.time()}]))
-    assert guardrails.windows("claude")[1] == [{"label": "5h", "pct": 50, "resets": None}]
-    monkeypatch.setattr(usage, "current", lambda *a, **k: [{"id": "claude", "windows": [{"label": "5h", "pct": 99}], "at": 1}])
+    fresh = {"claude": {"id": "claude", "state": "ok", "windows": ["junk", {"label": "5h", "pct": 50, "resets": None}], "at": time.time()}}
+    _usage_json(gl_home, monkeypatch, fresh)
+    assert guardrails.windows("claude")[1] == [{"label": "5h", "pct": 50, "resets": None}]  # a window that isn't one is dropped
+    assert guardrails.windows("Claude Code")[1] == guardrails.windows("claude")[1]  # an alias reads its agent's entry
+    monkeypatch.setenv("GREENLIGHT_USAGE", "off")  # the tests' switch: a fresh reading on disk, and nothing read
+    assert guardrails.windows("claude") == ("", [])
+    _usage_json(gl_home, monkeypatch, {"claude": {"id": "claude", "windows": [{"label": "5h", "pct": 99}], "at": 1}})
     assert guardrails.windows("claude") == ("", [])  # a day-old reading says nothing about now
-    monkeypatch.setattr(usage, "current", mock.Mock(side_effect=OSError("boom")))
+    _usage_json(gl_home, monkeypatch, {"claude": {"id": "claude", "windows": "junk", "at": time.time()}})
+    assert guardrails.windows("claude") == ("", [])
+    (gl_home / "usage.json").write_text("{not json")
+    assert guardrails.windows("claude") == ("", [])
+    monkeypatch.setattr(guardrails.harness_limits, "_usage_entry", mock.Mock(side_effect=OSError("boom")))
     assert guardrails.windows("claude") == ("", [])
 
 
 def test_agy_other_windows_throttle_claude_models_only(gl_home, monkeypatch):
-    """agy's card keeps only Gemini in `windows`; its Claude and GPT windows sit in `other`, and still throttle those models."""
+    """agy's card keeps only Gemini in `windows`; its Claude and GPT windows sit in `other`, and still throttle those models.
+    Read from the usage.json usage.py writes: usage.current()'s view (the page's) has no `other`."""
     import usage
     now = time.time()
-    agy = {"id": "agy", "at": now, "windows": [{"label": "Gemini", "pct": 20, "resets": now + 250_000}],
-           "other": [{"label": "5h", "pct": 0, "resets": None, "scope": "Claude and GPT models"},
+    agy = {"id": "agy", "state": "ok", "at": now, "windows": [{"label": "Gemini", "pct": 20, "resets": now + 250_000}],
+           "other": [None, {"label": "5h", "pct": 0, "resets": None, "scope": "Claude and GPT models"},
                      {"label": "Week", "pct": 95, "resets": now + 52_000, "scope": "Claude and GPT models"}]}
-    monkeypatch.setattr(usage, "current", lambda agents=None, refresh_ok=True, **k: [agy])
+    _usage_json(gl_home, monkeypatch, {"agy": agy})
+    assert "other" not in usage.current(["agy"], refresh_ok=False)[0]
     assert [w["label"] for w in guardrails.windows("agy")[1]] == ["Gemini", "5h", "Week"]
     assert guardrails.throttled("agy", "claude-opus-5-5-high", {"week": 90}) == "week"
     assert guardrails.throttled("agy", "gpt-6-luna", {"week": 90}) == "week"
     assert guardrails.throttled("agy", "gemini-4-pro", {"week": 90}) is None  # the Claude week doesn't hold Gemini
-    agy["other"] = "junk"
+    _usage_json(gl_home, monkeypatch, {"agy": {**agy, "other": "junk"}})
     assert guardrails.throttled("agy", "claude-opus-5-5-high", {"week": 90}) is None
 
 
