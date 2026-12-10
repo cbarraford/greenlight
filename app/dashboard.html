@@ -1757,7 +1757,7 @@ function fsPucks(){  // Chief's workspaces, each once: a workspace on both hosts
   }
   return [...rows.values()];
 }
-const fsAny = p => arr(ui.snap?.pucks).some(q => fsTwin(q) === fsTwin(p) && isFS(q));  // any twin of p's workspace is Chief's
+const fsOn = p => isFS(fsWorker(p));  // the page's toggle: its hand-over's twin (a parked page's working twin) is Chief's
 function fsWorker(row){  // the twin a hand-over goes to: the copy working on the PR. The one clicked unless it's parked and a twin isn't
   return row && isParked(row) && arr(ui.snap?.pucks).find(p => fsTwin(p) === fsTwin(row) && !isParked(p)) || row;
 }
@@ -2673,11 +2673,13 @@ const repoOf = p => String(p.repo || p.project || "").split("/").pop();
 const fsWhere = p => [p.mr && p.mr.iid ? mrRef(p.mr) : null, repoOf(p)].filter(Boolean).join(" · ");
 const toView = v => { ui.page = null; ui.view = v; localSet("view", v); render() };
 function fullSend(names, on, rows = []){  // hand to Chief (on) or back to the board; optimistic until the app answers (mc.fullsend) and a snapshot agrees. rows: the pucks clicked (an on's twin, a back's twins)
-  const sent = [];  // the names it posted: an on whose working twin is already Chief's has nothing to send
-  for (const n of names) {
+  const sent = [], done = new Set();  // sent: the names it posted (an on whose working twin is already Chief's has nothing to send)
+  for (const [i, n] of names.entries()) {
     // back to the board: each host's twin of its row goes back on its own host (a name alone reaches one, and the other's row would come back)
     // on: the twin working on the PR, on its own host (by name alone the app picks the Mac's copy, maybe a parked one)
-    const clicked = rows.find(p => p.name === n), w = on ? fsWorker(clicked) : null, row = on ? w : clicked, k = row ? fsTwin(row) : "";
+    const clicked = rows[i]?.name === n ? rows[i] : rows.find(p => p.name === n), w = on ? fsWorker(clicked) : null, row = on ? w : clicked, k = row ? fsTwin(row) : "";
+    if (k && done.has(k)) continue;  // an MR's stack holds both twins: one workspace, sent once
+    if (k) done.add(k);
     if (on && w !== clicked && isFS(w)) continue;  // a parked twin clicked, its working twin already in full send: the workspace is Chief's
     sent.push(n);
     const hosts = on ? (w && w._runHost ? [w._runHost] : [])
@@ -3140,8 +3142,8 @@ function pageBar(p){
         onclick: () => { pg.goal = pg.goal ? null : {draft: pageGoal(p), saving: false}; render(); if (pg.goal) document.getElementById("wp-goaltext")?.focus() }}, icon("edit", 13), "Edit goal"),
       tog("wp-steward", p.steward, "flag", "Steward", open ? (p.steward ? "Turn off steward mode" : "Watch this MR to merge") : "Steward watches an open MR to merge",
         () => post({cmd: "steward", op: p.steward ? "off" : "on", name: p.name}), !open && !p.steward),
-      tog("wp-fullsend", fsAny(p), "bolt", fsAny(p) ? "In full send" : "Full send", fsAny(p) ? "Return to the board: you drive it again" : "Full send: hand it to Chief to drive to merge",
-        () => fullSend([p.name], !fsAny(p), [p])),  // fsAny: the page may be a parked twin's, its working twin the one handed over
+      tog("wp-fullsend", fsOn(p), "bolt", fsOn(p) ? "In full send" : "Full send", fsOn(p) ? "Return to the board: you drive it again" : "Full send: hand it to Chief to drive to merge",
+        () => fullSend([p.name], !fsOn(p), [p])),
       p.auto_parked ? tog("wp-park", true, "pause", "Parked automatically", `${p.action || "It waits"}. It comes back on its own.`, null, true)
         : tog("wp-park", parked, "pause", parked ? "Parked" : "Park", parked ? "Unpark: greenlight works on it again" : "Park: greenlight leaves it alone, and it's hidden", () => park([p.name], !parked)),
       tog("wp-hold", held, "lock", held ? "Held" : "Hold", held ? "Release the hold: greenlight may merge it" : "Hold: greenlight never merges it",
@@ -5219,7 +5221,7 @@ document.addEventListener("pointerdown", e => {
     if (!d) return;
     ui.drag = null; d.ghost.remove(); document.body.classList.remove("dragging", "dockhot", "parkhot", "fsdrag", "fshot");
     addEventListener("click", eat, true); setTimeout(() => removeEventListener("click", eat, true), 0);
-    if (d.fshot) { renderDock(); renderPark(); const ms = d.it.members || [d.it]; return fullSend(ms.map(p => p.name), true, ms) }  // to Chief: one per workspace, a stack's each
+    if (d.fshot) { renderDock(); renderPark(); return fsSent(d.it) }  // to Chief: one per workspace, a stack's each
     if (d.phot && !d.unpark && !d.auto) park((d.it.members || [d.it]).map(p => p.name), true);
     else if (!d.phot && !d.hot && d.unpark) park([d.unpark], false);  // onto the context dock: it joins the chat, still parked
     if (d.hot && !d.out && !ui.dock.some(x => x.key === d.it.name)) ui.dock.push({key: d.it.name, item: d.it});
@@ -5299,10 +5301,13 @@ document.addEventListener("click", e => {  // on a board hex, stack or row: ⌘-
   e.preventDefault(); e.stopPropagation();
   if (e.altKey) return dockToggle(it);
   if (e.detail > 1) return;  // a double-click's second: the first already sent it, and what's under the pointer now is a neighbour that slid in
-  const ms = it.members || [it], names = ms.map(p => p.name);  // a stack: every member, as a drop on the Full send box
-  if (!fullSend(names, true, ms).length) return note("Already in Full send", `${it.name}: Chief drives its working copy. Return it from Full send.`);
-  note("Sent to Full send", `${it.members ? `${names.length} workspaces` : it.name}: Chief drives it to merge. Return it from Full send.`);
+  fsSent(it);
 }, true);
+function fsSent(it){  // a hex, row or stack to Chief (a ⌘-click, a drop on the Full send box), and a word on what went
+  const ms = it.members || [it], sent = fullSend(ms.map(p => p.name), true, ms), who = it.members ? stackTitle(it) : it.name;  // a stack: every member
+  if (!sent.length) return note("Already in Full send", `${who}: Chief drives its working copy. Return it from Full send.`);
+  note("Sent to Full send", `${sent.length > 1 ? `${sent.length} workspaces` : sent[0]}: Chief drives it to merge. Return it from Full send.`);
+}
 
 /* ---------- New task: describe it, attach files, pick the project; a fresh workspace and its agent start on it at once ---------- */
 ui.task = {sheet: null, repos: null, busy: false, err: "", done: null, fresh: null, t: 0, ask: null, pending: null};  // ask: preflight's questions on the goal ({qs, ans, p}), before it starts

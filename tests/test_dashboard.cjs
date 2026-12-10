@@ -1292,7 +1292,7 @@ test("full send: a workspace on both hosts is one row; returning it gives back e
   assert.deepEqual(await page.evaluate(() => ui.fsing), {}, "another repo's same-named workspace held the flag");
   assert.deepEqual(page._errs, []);
 });
-test("full send twins: a hand-over goes to the copy working on the PR, never a parked twin, and the row shows the working copy", async page => {
+test("full send twins: a hand-over goes to the copy working on the PR, never a parked twin, once per workspace; the row is a twin in full send, the working one first", async page => {
   const parkedMac = {hidden: true, step: "parked", state: "working"}, rows = () => page.locator(".fsrow[data-fs='plan-c']").count();
   // the bug: the Mac's copy parked, the server's working. A hand-over by name went to the Mac's (the app's name index is last-wins)
   await page.evaluate(s => mc.update(s), twins(false, false, "", parkedMac));
@@ -1314,7 +1314,7 @@ test("full send twins: a hand-over goes to the copy working on the PR, never a p
   assert.deepEqual(await by({}, parkedMac, "local"), ["devbox"], "a click on the parked Mac twin handed over the parked copy");
   assert.deepEqual(await by({}, {}, "local"), ["local"], "a click on a working twin went to another working twin");
   assert.deepEqual(await by({hidden: true}, parkedMac, "local"), ["local"], "both parked: the clicked one isn't the one handed over");
-  assert.deepEqual(await by({}, {}, null), [undefined], "no row: the name alone isn't what it was");
+  assert.deepEqual(await by({}, {}, null), [undefined], "a hand-over with no row named a host");
   // both twins working, each its own hex (one name, one ui.dk slot): a ⌘-click hands over the hex clicked, not whichever rendered last
   await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; window.__posts = []; mc.update(s); render() }, twins(false, false));  // render: the snapshot is the last one's
   assert.equal(await page.locator(".cell[data-name='plan-c']").count(), 2);
@@ -1326,7 +1326,7 @@ test("full send twins: a hand-over goes to the copy working on the PR, never a p
   await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; window.__posts = []; ui.showParked = true; mc.update(s) }, twins(true, false, "", parkedMac));
   await page.click(".cell[data-name='plan-c'][data-host='local']", {modifiers: ["Meta"]});
   assert.deepEqual(await posts(page, "fullsend"), [], "a hand-over went to a twin already in full send");
-  assert.match(await page.textContent(".toast"), /Already in Full send/, "the toast said it was sent");
+  assert.match(await page.textContent(".toast"), /Already in Full send/, "no word that it was already Chief's");
   await page.evaluate(() => { ui.showParked = false; render() });
   // a page opened on a parked twin (puckOf finds the server's first): its toggle hands over the Mac's working copy, then reads on and returns it
   await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; window.__posts = []; mc.update(s); openPage("plan-c") }, twins(false, false, "", {}));
@@ -1335,6 +1335,20 @@ test("full send twins: a hand-over goes to the copy working on the PR, never a p
   assert.equal(await page.getAttribute("#wp-fullsend", "aria-pressed"), "true", "the page's toggle didn't flip after its hand-over");
   await page.click("#wp-fullsend");
   assert.deepEqual((await posts(page, "fullsend")).map(m => [m.op, m.host]), [["on", "local"], ["off", "local"]], "a second click sent the hand-over again");
+  await page.evaluate(() => closePage());
+  // real twins share an MR: one stack. A ⌘-click on it, or a drop of it on the Full send box, hands the workspace over once
+  const oneMR = s => { s.pucks.find(p => p._runHost === "local").mr = {iid: 441, ref: "#441", title: "Gamma"}; return s };
+  for (const how of ["click", "drop"]) {
+    await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; window.__posts = []; s.scanned = 3; mc.update(s); render() }, oneMR(twins(false, false)));
+    if (how === "click") await page.click("#main .fan .hub", {modifiers: ["Meta"]}); else { await fsDrag(page, "#main .fan .hub"); await page.mouse.up() }
+    assert.equal((await posts(page, "fullsend")).length, 1, `a ${how} on the twins' stack handed the workspace over twice`);
+    assert.match(await page.textContent(".toast"), /Sent to Full send.*plan-c/, `the ${how}'s word counts the twins as two workspaces`);
+  }
+  // the page of the working twin, its parked Mac twin in full send: the toggle reads off, and hands over the copy it's on
+  await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; window.__posts = []; mc.update(s); openPage("plan-c") }, twins(false, true, "", parkedMac));
+  assert.equal(await page.getAttribute("#wp-fullsend", "aria-pressed"), "false", "the working copy's page reads in full send");
+  await page.click("#wp-fullsend");
+  assert.deepEqual((await posts(page, "fullsend")).map(m => [m.op, m.host]), [["on", "devbox"]], "the working copy's page returned the parked one");
   await page.evaluate(() => closePage());
   // the state from before the fix: the parked Mac twin in full send, the server's working outside it. The row is the twin in full send
   // (its own log, its own age) and the working copy stays on the board, once
@@ -1346,9 +1360,13 @@ test("full send twins: a hand-over goes to the copy working on the PR, never a p
   await page.click("#fs-pret");
   assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c", host: "local"}], "Return missed the twin actually in full send");
   // the server's copy outside full send asks you, the Mac's in it: one question, counted once
-  const count = async (mac) => { await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; s.scanned = Math.random(); mc.update(s) }, (() => {
-    const s = twins(false, mac); s.pucks.find(p => p._runHost === "devbox").state = "needs"; return s })()); return page.textContent("#bar .title .count") };
-  assert.equal(await count(true), await count(false), "the board's question was counted again from the Full send row");
+  let scan = 10;
+  const count = async (mac) => { await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; mc.update(s) }, (() => {
+    const s = twins(false, mac); s.scanned = ++scan; s.pucks.find(p => p._runHost === "devbox").state = "needs"; return s })()); return page.textContent("#bar .title .count") };
+  const alone = await count(false);
+  assert.equal(await count(true), alone, "the board's question was counted again from the Full send row");
+  await page.evaluate(s => mc.update(s), twins(false, false));
+  assert.equal(Number(alone), Number(await page.textContent("#bar .title .count")) + 1, "the question on the board isn't counted at all");
   // both twins in full send, the server's parked: the Mac's working copy is the row
   await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; const p = s.pucks.find(x => x._runHost === "devbox"); p.hidden = true; p.step = "parked"; mc.update(s) }, twins(true, true));
   assert.doesNotMatch(await page.textContent(".fsrow[data-fs='plan-c']"), /#441/, "the parked server twin is the row over the Mac's working one");
