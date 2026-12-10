@@ -1118,7 +1118,12 @@ def test_done_note_falls_back_to_the_full_rescan(tmp_path, monkeypatch):
     # an MR stacked on the merged workspace: its child moved too
     _done_rows(tmp_path, monkeypatch, ("parent", "feat", "octo/app", "main", True), ("child", "feat-2", "octo/app", "feat", True))
     note = chat.done_note(done)
-    assert _full_first(note) and "child is stacked on" in note and chat.SCAN_ONE not in note, note
+    assert _full_first(note) and "child shares an MR or a branch with, or is stacked on" in note and chat.SCAN_ONE not in note, note
+    # two workspaces on one MR: a hold or merge on one is the other's too
+    _done_rows(tmp_path / "2", monkeypatch, ("parent", "feat", "octo/app", "main", True), ("twin", "feat", "octo/app", "main", True))
+    assert _full_first(chat.done_note(done)) and chat.SCAN_ONE not in chat.done_note(done)
+    _done_rows(tmp_path / "3", monkeypatch, ("parent", "feat", "octo/app", "main", True), ("twin", "feat", "octo/api", "main", True))
+    assert not _full_first(chat.done_note(done))  # the same branch name in another project rides on nothing
 
 
 def test_done_note_full_rescan_when_a_line_names_no_one_workspace(tmp_path, monkeypatch):
@@ -1131,12 +1136,15 @@ def test_done_note_full_rescan_when_a_line_names_no_one_workspace(tmp_path, monk
     assert _full_first(note) and chat.SCAN_ONE not in note, note
 
 
-def test_done_note_a_deleted_workspace_needs_no_scan(tmp_path, monkeypatch):
+def test_done_note_a_workspace_with_no_worktree_needs_no_scan(tmp_path, monkeypatch):
     gone, kept = _done_rows(tmp_path, monkeypatch, ("old", "o", "octo/app", "main", False), ("kept", "k", "octo/app", "main", True))
+    gone_note = "old has no worktree on disk: a finished delete just leaves the board, anything else there needs `" + chat.RESCAN + "`"
     note = chat.done_note("- delete the workspace on old (#1): done")
-    assert "old is deleted: it leaves the board by itself" in note and chat.SCAN_ONE not in note and not _full_first(note), note
+    assert gone_note in note and chat.SCAN_ONE not in note and not _full_first(note), note
     note = chat.done_note("- delete the workspace on old (#1): done\n- merge on kept (#2): done")
-    assert "old is deleted" in note and _scans_first(note, kept) and gone not in note.split("before you say")[0].split("run `")[1], note
+    assert gone_note in note and _scans_first(note, kept) and gone not in note, note
+    note = chat.done_note("- park on old (#1): done")  # no worktree, but not a delete: the note sends that one to the full rescan
+    assert gone_note in note and chat.SCAN_ONE not in note, note
 
 
 def test_board_context_uses_current_card_identity(tmp_path, monkeypatch):

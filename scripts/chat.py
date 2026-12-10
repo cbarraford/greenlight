@@ -597,38 +597,41 @@ def done_workspaces(lines, rows):
     return list(hits.values())
 
 
-def stacked_on(row, rows):
-    """Names of the rows whose MR targets this workspace's branch in its project: a button here (a merge) moves them too."""
-    branch = row.get("branch")
-    return [r.get("name") or r["path"] for r in rows if branch and r is not row and r.get("project") == row.get("project")
-            and (r.get("mr") or {}).get("target_branch") == branch]
+def rides_on(row, rows):
+    """Names of the other rows in this workspace's project a button here moves too: an MR stacked on its branch, or the same
+    MR or branch (a hold or a merge on one is the others' too)."""
+    branch, ref = row.get("branch"), (row.get("mr") or {}).get("ref")
+    return [r.get("name") or r["path"] for r in rows if r is not row and r.get("project") == row.get("project") and (
+        branch and ((r.get("mr") or {}).get("target_branch") == branch or r.get("branch") == branch)
+        or ref and (r.get("mr") or {}).get("ref") == ref)]
 
 
 def done_refresh(lines):
     """done_note's refresh: a one-workspace scan (SCAN_ONE) of each workspace the buttons touched, or RESCAN, with why, when a
-    line names no one scanned workspace, another's MR is stacked on one, or more than DONE_SCAN_MAX of them need a scan."""
+    line names no one scanned workspace, another workspace rides on one (rides_on), or more than DONE_SCAN_MAX need a scan."""
     full = "The BOARD you have may lag behind a button: run `" + RESCAN + "` before you say where these stand."
     rows = _last_rows()
     touched = done_workspaces(lines, rows) if rows else None
     if not touched:
         return full
-    stacked = sorted({n for r in touched for n in stacked_on(r, rows)})
-    if stacked:
-        return (f"{', '.join(stacked[:5])} {'is' if len(stacked) == 1 else 'are'} stacked on a workspace these buttons touched, "
-                "so they may have moved more than one. " + full)
+    riders = sorted({n for r in touched for n in rides_on(r, rows)})
+    if riders:
+        one = len(riders) == 1
+        return (f"{', '.join(riders[:5])} {'shares' if one else 'share'} an MR or a branch with, or {'is' if one else 'are'} stacked on, "
+                "a workspace these buttons touched, so they may have moved more than one. " + full)
     live = [r for r in touched if os.path.isdir(r["path"])]
     gone = [r.get("name") or r["path"] for r in touched if r not in live]
     if len(live) > DONE_SCAN_MAX:
         return full
-    note = (f"{', '.join(gone)} {'is deleted: it leaves' if len(gone) == 1 else 'are deleted: they leave'} the board by itself. "
-            if gone else "")
+    note = (f"{', '.join(gone)} {'has' if len(gone) == 1 else 'have'} no worktree on disk: a finished delete just leaves the board, "
+            "anything else there needs `" + RESCAN + "`. " if gone else "")
     if not live:
         return note.strip()
     cmds = "; ".join(f"{SCAN_ONE} {shlex.quote(r['path'])}" for r in live)
     return (note + "The BOARD you have may lag behind a button: run `" + cmds + "` before you say where these stand (it rescans "
-            "just " + ("that workspace and prints its" if len(live) == 1 else "those workspaces and prints each") + " fresh row: owner, step, MR, "
-            "name, next action). A merge can also put others in its repo behind or in conflict: when the user asks about those "
-            "or the whole board, run `" + RESCAN + "`.")
+            "just " + ("that workspace and prints its" if len(live) == 1 else "those workspaces and prints each") + " fresh row: "
+            "owner, step, MR, name, next action). A merge or a saved repo config can also move others in its repo (behind, in "
+            "conflict, other steps): when the user asks about those or the whole board, run `" + RESCAN + "`.")
 
 
 def done_note(lines):
