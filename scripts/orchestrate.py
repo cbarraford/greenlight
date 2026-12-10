@@ -711,14 +711,15 @@ def last_builder(r, card, agents):
     verifier's: a builder fixing a verdict or a failed gate, a dashboard launch, a re-review fix. A step change clears the
     dispatches, so then the newest such line in the card's activity; else the row's own agent; None when unknown."""
     for d in card.get("dispatches") or []:
+        if d.get("agent") == "agent":  # record_attempt's launch by an unnamed agent: the activity below stops at it too
+            break
         if d.get("agent") in agents and not _verifier_entry(d):
             return d["agent"]
     for e in card.get("activity") or []:
-        if e.get("kind") not in ("dispatch", "attempt", "rereview"):
-            continue
-        if not e.get("agent"):  # a launch from before activity named its agent: who built it is unknown from here on
+        launch = e.get("kind") == "attempt" and str(e.get("summary") or "").startswith("Started ")  # record_attempt's
+        if launch and e.get("agent") in (None, "", "agent"):  # a launch whose agent isn't known: who built it isn't either
             break
-        if e["agent"] in agents and not _verifier_entry(e):
+        if (launch or e.get("kind") in ("dispatch", "rereview")) and e.get("agent") in agents and not _verifier_entry(e):
             return e["agent"]
     own = (r.get("agent") or {}).get("type")
     return own if own in agents else None

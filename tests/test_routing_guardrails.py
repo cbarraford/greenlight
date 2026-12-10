@@ -694,14 +694,24 @@ def test_last_builder_reads_each_dispatch_role(cfg):
                           {"kind": "dispatch", "step": "verified", "agent": "codex", "role": "build"},  # a verdict fix
                           {"kind": "dispatch", "step": "ci_green", "agent": "claude", "role": "build"}]}
     assert orchestrate.last_builder(_verify_row("b"), moved, agents) == "codex"
-    dash_run = {"activity": [{"kind": "attempt", "step": "ci_green", "agent": "claude"},  # a dashboard launch
+    dash_run = {"activity": [{"kind": "attempt", "step": "ci_green", "agent": "claude",  # a dashboard launch
+                             "summary": "Started ci green (claude via center)"},
                              {"kind": "dispatch", "step": "mr_open", "agent": "codex"}]}
     assert orchestrate.last_builder(_verify_row("c"), dash_run, agents) == "claude"
     rereview = {"activity": [{"kind": "rereview", "step": "verified", "agent": "agy", "role": "build"}]}
     assert orchestrate.last_builder(_verify_row("d"), rereview, agents) == "agy"
-    old = {"activity": [{"kind": "attempt", "step": "ci_green"}, {"kind": "dispatch", "step": "mr_open", "agent": "codex"}]}
-    mine = _verify_row("e", agent={"state": "done", "type": "claude", "last": ""})  # an old line names no agent: the row's
-    assert orchestrate.last_builder(mine, old, agents) == "claude"
+    mine = _verify_row("e", agent={"state": "done", "type": "claude", "last": ""})
+    for who in (None, "agent"):  # a dashboard launch that doesn't name its agent: who built it is unknown, so the row's
+        old = {"activity": [{"kind": "attempt", "step": "ci_green", "summary": "Started ci green (? via basement)", "agent": who},
+                            {"kind": "dispatch", "step": "mr_open", "agent": "codex"}]}
+        assert orchestrate.last_builder(mine, old, agents) == "claude"
+    ws_state.record_attempt("bb", step="ci_green", agent="codex", source="basement")
+    ws_state.record_attempt("bb", step="ci_green", source="basement")  # Basement didn't say which agent: "agent"
+    assert orchestrate.last_builder(mine, ws_state.load("bb"), agents) == "claude"
+    held = {"activity": [{"kind": "rereview", "step": "verified", "summary": "Diff re-review held at abc (fail-closed)"},
+                         {"kind": "attempt", "step": "", "summary": "Reset stage attempts"},  # neither is a launch
+                         {"kind": "dispatch", "step": "ci_green", "agent": "codex"}]}
+    assert orchestrate.last_builder(mine, held, agents) == "codex"
 
 
 def test_record_attempt_stamps_a_verifier_launch(cfg):
