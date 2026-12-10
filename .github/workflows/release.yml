@@ -25,8 +25,8 @@ jobs:
     # Stable: every vX.Y.Z tag. Main: only once the repo variable RELEASE_MAIN is true (set it after the secrets, so main's
     # pushes don't fail while there's no key to sign with).
     if: github.repository == 'cbarraford/greenlight' && (startsWith(github.ref, 'refs/tags/') || vars.RELEASE_MAIN == 'true')
-    # A fresh GitHub-hosted VM for every run, never the self-hosted macOS runner: that one also runs PR and nightly jobs,
-    # and anything left on it by one of them could tamper with the next signed release. xcode-27: macOS 27 with Xcode 27
+    # Use a fresh GitHub-hosted VM for every signed release. The self-hosted Mac also runs PR code.
+    # xcode-27 provides macOS 27 with Xcode 27
     # (macos-latest has only Xcode 26, whose Swift < 6.4 drops AudioCore.swift's macOS 27 paths).
     runs-on: xcode-27
     timeout-minutes: 60
@@ -45,7 +45,7 @@ jobs:
 
       - name: Select Xcode 27.2
         # app/release.sh builds with /Applications/Xcode.app, which on this image is its default Xcode (27.1): point it, and
-        # xcode-select, at the pinned one, the Xcode the self-hosted Mac tests the app with (tests.yml's macos-swift). Missing
+        # xcode-select, at the Xcode version pinned by the hosted Swift checks in tests.yml. Missing
         # (the image dropped it): fail, never fall back to another toolchain or to the Command Line Tools, so a release is
         # never built with something else. Bump it with the test Mac's Xcode, from the image's readme.
         env:

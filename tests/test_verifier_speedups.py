@@ -175,6 +175,15 @@ def test_tryout_ci_reuse_clean_only_and_custom_map(isolated, tmp_path):
     assert tryout.fetch_green_ci_checks(repo, sha) == set()
 
 
+def test_reuse_of_split_mac_checks_follows_the_suite(isolated):
+    _, tryout, *_ = isolated
+    native_ui, swift = "macos-swift (native-ui)", "macos-swift (swift)"
+
+    assert tryout.ci_reusable_gates({native_ui}) == {"test-ui": native_ui}
+    assert tryout.ci_reusable_gates({swift}) == {"typecheck": swift, "test-swift": swift}
+    assert tryout.ci_reusable_gates({"macos-swift"})["test-ui"] == "macos-swift"
+
+
 # ---- 2. Unthrottled local execution (tryout.py & run_py_tests.py) ----
 
 def test_local_slots_default_jobs_batching_and_multislot_lock(isolated, tmp_path, monkeypatch):
