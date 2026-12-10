@@ -232,6 +232,8 @@ def test_tty_of_names_a_device_as_ps_did():
     assert external._tty_of("??", names) is None  # no terminal
     assert external._tty_of("16/5", names) is None  # not in /dev (closed since): no out_at, so it counts as at work
     assert external._tty_of("16", names) is None and external._tty_of("a/b", names) is None and external._tty_of("", names) is None
+    if os.path.exists("/dev/tty"):  # the one tty every system has: /dev's st_rdev, by name
+        assert external._tty_names()[os.stat("/dev/tty").st_rdev] == "/dev/tty"
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS ptys are /dev/ttys*")
