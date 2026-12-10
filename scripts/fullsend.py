@@ -138,7 +138,9 @@ def prune(rows):
     def over(k, v):
         r = by_path.get(k)
         if r is not None:
-            return (r.get("mr") or {}).get("state") in ("merged", "closed") or not _same(v, r.get("id"), _branch(r))
+            return ((r.get("mr") or {}).get("state") in ("merged", "closed")
+                    or (r.get("next") or {}).get("owner") == "done"
+                    or not _same(v, r.get("id"), _branch(r)))
         return bool(v.get("local", True)) and not os.path.exists(k)
 
     with _lock():

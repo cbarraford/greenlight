@@ -440,7 +440,8 @@ def evaluate(wt, repo, busy):
                 return "keep", f"no MR/PR, revisit scheduled for {m_rev.group(1)}"
         if not is_ancestor(path, tip, repo.base):
             return "keep", "no MR/PR, branch not merged"
-        if not pushed_as_self and (idle_h := (NOW_MS - idle_since_ms(wt)) / 3.6e6) < FRESH_HOURS:
+        if (not greenlight.GOAL_MET_RE.match(comment) and not pushed_as_self
+                and (idle_h := (NOW_MS - idle_since_ms(wt)) / 3.6e6) < FRESH_HOURS):
             return "keep", f"no MR/PR, tip in {repo.base} but never pushed and idle only {idle_h:.0f}h (fresh branch?)"
         reason = f"no MR/PR, branch merged into {repo.base}"
 

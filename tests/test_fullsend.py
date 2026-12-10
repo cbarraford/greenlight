@@ -67,6 +67,8 @@ def test_membership_identity_and_prune(gl_home: Path, tmp_path: Path) -> None:
     row = {**me, "id": "wt-NEW", "mr": {"state": "opened"}}
     assert fullsend.prune([row]) == [] and fullsend.prune([]) == []  # in the scan, or still on disk: kept
     assert fullsend.prune([{**row, "mr": {"state": "merged"}}]) == [str(wt)]  # merged (cleanup may keep the folder): out
+    fullsend.set_member(str(wt), "ws-7", "ws-7", True, wid="wt-NEW", branch="b7")
+    assert fullsend.prune([{**me, "id": "wt-NEW", "next": {"owner": "done"}}]) == [str(wt)]
 
 
 def test_prune_never_drops_another_hosts_member_for_one_missed_scan(gl_home: Path, tmp_path: Path) -> None:

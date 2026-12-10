@@ -271,6 +271,16 @@ def test_safety_guards_dirty_unpushed_busy_pinned_main_and_detached(gl_home):
     assert _evaluate(world, {"path": "/nl/dev", "branch": "refs/heads/develop"}, nl) == ("keep", "default branch")
 
 
+def test_goal_met_branch_skips_fresh_age_only_when_already_on_main(gl_home):
+    world = World()
+    world.tree("/w/issue", tip="base")
+    wt = {"path": "/w/issue", "branch": "refs/heads/issue", "comment": "Goal met: issue filed"}
+    assert _evaluate(world, wt) == ("candidate", "no MR/PR, branch merged into origin/develop")
+    assert _evaluate(world, {**wt, "comment": "File an issue"})[0] == "keep"
+    world.tree("/w/issue", tip="unmerged")
+    assert _evaluate(world, wt) == ("keep", "no MR/PR, branch not merged")
+
+
 def test_post_merge_lifecycle_steps(gl_home):
     # steps after the merge: a lifecycle with `deploy` keeps a merged workspace until it's signed off
     world = World([_mr(31, "merged", "old-deploy", sha="h31")])
