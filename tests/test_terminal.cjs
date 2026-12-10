@@ -73,8 +73,13 @@ test("footer: live, the last scan with ↻ (a click asks the app, then spins unt
   await page.setViewportSize({width: 560, height: 800});  // narrow: the bar sheds the meters' detail and the scan age, never its width
   await page.waitForTimeout(100);  // the resize handler refits it
   assert.ok(await page.$eval("#bfoot", e => e.scrollWidth <= e.clientWidth), "never past its width");
-  assert.deepEqual((await fitAt(100))[0], "tight tighter tightest", "narrower than any real sidebar");
+  assert.deepEqual(await fitAt(200), ["tight tighter", true]);  // the needs-you count in its short words: the room the tightest step needs, measured (it's font-dependent)
+  const askW = await page.$eval("#sfoot", f => { const s = getComputedStyle(f); return Math.ceil(f.querySelector(".fst.ask").getBoundingClientRect().width + parseFloat(s.paddingLeft) + parseFloat(s.paddingRight)) + 1 });
+  assert.ok(askW < 200, `the needs-you count alone fits in less than the narrowest sidebar: ${askW}px`);
+  assert.deepEqual(await fitAt(askW), ["tight tighter tightest", true], `narrower than any real sidebar (${askW}px)`);
   assert.deepEqual(await vis(), [["Needs you", "1 need you"]], "the count that needs you stays, in its short words");
+  assert.deepEqual(await fitAt(askW - 12), ["tight tighter tightest bare", true], "narrower still: the last step");
+  assert.deepEqual(await vis(), [["Needs you", "1"]], "its hex and number, the label on hover");
   await page.evaluate(() => toggleSide()); await page.waitForTimeout(400);
   assert.equal(await page.$eval("#bfoot", e => getComputedStyle(e).display), "none", "the Pipe has no footer");
   assert.equal(await page.$eval("#sfoot", e => e.getClientRects().length), 0, "nor the sidebar's counts");
