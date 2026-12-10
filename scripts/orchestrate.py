@@ -2636,24 +2636,25 @@ AUTH_FIX = {"jev": "check the TypeSafe key (`decide.py key`)",
 
 
 def phase_auth(now=None):
-    """System One's model failing its login on this host (decide.auth_outage): one ping, resolved once a call answers again.
-    "pinged", "resolved" or None. A new outage gets a new key, so the ping path's 24 h flap guard never swallows it."""
+    """System One's model failing its login on this host (decide.auth_outage): one ping per run, keyed by its start, so the
+    ping path's 24 h flap guard never swallows a new one. Every other open key resolves: its run answered, went quiet for
+    AUTH_GAP_SECS (System One switched off, say) or gave way to a new run. "pinged", "resolved" or None."""
     import decide  # noqa: PLC0415 - lazy, as decide_choice
     import socket  # noqa: PLC0415
-    open_keys = [k for k in greenlight.pinged() if k.startswith(decide.AUTH_KEY + ":")]
-    run = decide.auth_state()
-    if not run:
-        for k in open_keys:
-            greenlight.resolve(k, "System One answers again")
-        return "resolved" if open_keys else None
-    if open_keys or not (run := decide.auth_outage(now)):
-        return None
-    mins = int(((now or time.time()) - run["since"]) // 60)
+    run = decide.auth_outage(now)
+    cur = run and f"{decide.AUTH_KEY}:{int(run['since'])}"
+    gone = [k for k in greenlight.pinged() if k.startswith(decide.AUTH_KEY + ":") and k != cur]
+    for k in gone:
+        greenlight.resolve(k, "System One answers again, or has had no login failure for 2 h")
+    if not run or cur in greenlight.pinged():
+        return "resolved" if gone else None
+    mins = int((run["last"] - run["since"]) // 60)
     fix = AUTH_FIX.get(run.get("provider"), "fix its login there")
     sent = greenlight.ping(f"System One's model ({run.get('provider')}) on {socket.gethostname()} has failed its login for {mins} min: "
                     f"greenlight's judgment calls fall back to local rules (they ask you instead of deciding). To fix it, {fix}; "
-                    f"`decide.py test` there shows which provider fails. This clears itself once a call answers again.\n"
-                    f"Options: Done | Leave it", key=f"{decide.AUTH_KEY}:{int(run['since'])}", kind="auth-outage")
+                    f"`decide.py test` there shows which provider fails. This clears itself once a call answers again "
+                    f"(`decide.py test` counts), or after 2 h with no failure.\n"
+                    f"Options: Done | Leave it", key=cur, kind="auth-outage")
     return "pinged" if sent else None
 
 

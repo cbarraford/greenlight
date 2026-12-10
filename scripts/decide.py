@@ -41,6 +41,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -372,19 +373,28 @@ def haiku(state, qs, c):
     except ValueError:
         err_text = f"{p.stderr}\n{p.stdout}"
         if harness.fallback_reason(err_text):
-            if harness.is_limit_error(err_text):
-                harness.record_limit("claude", err_text, model=api_model)
-            return agent_answer(h, model, text, schema, qs, keys, c, exclude=("claude",))
+            return _claude_off(harness, err_text, api_model, lambda: agent_answer(h, model, text, schema, qs, keys, c, exclude=("claude",)))
         raise RuntimeError(f"haiku via claude -p: exit {p.returncode} {(p.stderr or p.stdout)[:200]}") from None
     if d.get("is_error") or not isinstance(d.get("structured_output"), dict):
         err_text = str(d.get("result") or d.get("subtype") or "")
         if harness.fallback_reason(err_text):
-            if harness.is_limit_error(err_text):
-                harness.record_limit("claude", err_text, model=api_model)
-            return agent_answer(h, model, text, schema, qs, keys, c, exclude=("claude",))
+            return _claude_off(harness, err_text, api_model, lambda: agent_answer(h, model, text, schema, qs, keys, c, exclude=("claude",)))
         raise RuntimeError(f"haiku via claude -p: {err_text[:200]}")
     harness.clear_limit("claude")
     return haiku_parse(qs, keys, d["structured_output"])
+
+
+def _claude_off(harness, err_text, api_model, retry):
+    """claude -p hit a limit or failed its login: retry() asks the next harness. When that can't answer either, a login failure
+    keeps claude's own words, so batch still reads it as one (_login_failed) instead of the next harness's empty reply."""
+    if harness.is_limit_error(err_text):
+        harness.record_limit("claude", err_text, model=api_model)
+    try:
+        return retry()
+    except RuntimeError as e:
+        if harness.fallback_reason(err_text) == "auth":
+            raise RuntimeError(f"{e}; claude -p: {err_text.strip()[:200]}") from None
+        raise
 
 
 def agent_answer(h, model, text, schema, qs, keys, c, exclude=()):
@@ -470,12 +480,19 @@ def _cache_put(k, answers):
 
 # ---- a login outage ----
 
-AUTH_OUTAGE_SECS = 900  # a model provider failing its login this long, with nothing answering in between: the user hears once
+AUTH_OUTAGE_SECS = 900  # login failures this far apart, with nothing answering in between: the user hears once
+AUTH_GAP_SECS = 7200  # no failure for this long ends the run: over 2 of the 30-min ticks that check it, so a quiet fleet still pings
 AUTH_KEY = "@auth-outage"
 
 
 def _auth_file():
     return HOME / "decide-auth.json"
+
+
+def _login_failed(msg):
+    """A provider's login or key failing, not anything diag's broad `auth` class takes (max_tokens, a 403 on a scope)."""
+    import harness_limits  # noqa: PLC0415 - lazy, as harness in haiku
+    return builtins.bool(harness_limits.AUTH_ERR_RE.search(msg) or re.search(r"\bHTTP 401\b", msg))
 
 
 def auth_state():
@@ -489,12 +506,13 @@ def auth_state():
 
 
 def _auth_note(provider, ok):
-    """Record an answer (ok: the run ends) or a login failure (it starts or goes on). Many processes call decide at once:
-    the read-modify-write holds decide-auth.lock, and an answer with no run open costs one stat, no lock."""
+    """Record an answer (ok: the run ends) or a login failure (it starts or goes on; a new one after AUTH_GAP_SECS of quiet).
+    Many processes call decide at once: the read-modify-write holds decide-auth.lock, and an answer with no run open costs
+    one stat, no lock."""
     f = _auth_file()
-    if ok and not f.exists():
-        return
     try:
+        if ok and not f.exists():
+            return
         f.parent.mkdir(parents=True, exist_ok=True)
         with f.with_name("decide-auth.lock").open("a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -502,20 +520,26 @@ def _auth_note(provider, ok):
                 f.unlink(missing_ok=True)
                 return
             now = int(time.time())
-            run = auth_state() or {"since": now}
+            run = auth_state()
+            if not run or now - run["last"] >= AUTH_GAP_SECS:
+                run = {"since": now}
             tmp = f.with_name(f"{f.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-            tmp.write_text(json.dumps({"since": run["since"], "last": now, "provider": provider}))
-            os.replace(tmp, f)
+            try:
+                tmp.write_text(json.dumps({"since": run["since"], "last": now, "provider": provider}))
+                os.replace(tmp, f)
+            finally:
+                tmp.unlink(missing_ok=True)
     except OSError:
         pass  # a note that can't be written only delays the ping
 
 
 def auth_outage(now=None):
-    """The open login-failure run once it has lasted AUTH_OUTAGE_SECS and is still failing (a recent failure), else None.
+    """The open run once its failures span AUTH_OUTAGE_SECS and the last is under AUTH_GAP_SECS old, else None. The span, not
+    the time to now: a 30-min tick checks before its own calls, so its last failure is always nearly a tick old.
     The orchestrator's tick pings it (orchestrate.phase_auth): never decide itself, which runs inside the ping's own path."""
     now = now or time.time()
     s = auth_state()
-    return s if s and now - s["since"] >= AUTH_OUTAGE_SECS and now - s["last"] < AUTH_OUTAGE_SECS else None
+    return s if s and s["last"] - s["since"] >= AUTH_OUTAGE_SECS and now - s["last"] < AUTH_GAP_SECS else None
 
 
 # ---- the API ----
@@ -544,9 +568,8 @@ def batch(state, questions, timeout=None, model=None):
             out = BACKENDS[p](state, qs, c)
         except Exception as e:  # any failure (network, key, a malformed reply) moves on: a decision never crashes its caller
             errors.append(f"{p}: {str(e)[:200]}")
-            fail = diag.failure(e)
-            diag.event("decide", provider=p, secs=time.monotonic() - t, **fail)
-            if fail["msg_class"] == "auth":
+            diag.event("decide", provider=p, secs=time.monotonic() - t, **diag.failure(e))
+            if _login_failed(str(e)):
                 _auth_note(p, ok=False)
             continue
         _auth_note(p, ok=True)
@@ -594,6 +617,7 @@ def test():
         try:
             res = {n: BACKENDS[p](TESTS[n][0], {n: qs[n]}, c)[n] for n in TESTS}
             good = all(TESTS[n][2](res[n]) for n in TESTS)
+            _auth_note(p, ok=True)  # it answered: a login fixed and tested here clears the outage ping at the next tick
             rows.append({"provider": p, "ok": good, "ms": int((time.time() - t0) * 1000), "answers": res})
             ok_any |= good
         except Exception as e:

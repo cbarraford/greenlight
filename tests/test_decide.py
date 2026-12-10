@@ -841,23 +841,37 @@ def test_haiku_cli_respects_deadline_cap(decide_env, monkeypatch):
     assert seen_timeouts == [12.0]
 
 
-def test_a_login_outage_pings_once_after_15_minutes_and_clears_on_an_answer(gl_home, monkeypatch):
+LOGGED_OUT = json.dumps({"type": "result", "is_error": True, "api_error": "no_credential",  # claude 2.1.341 -p, logged out
+                         "result": "Not logged in \u00b7 Please run /login"})
+
+
+@pytest.fixture()
+def outage(decide_env, monkeypatch):
+    """The real decide.batch -> haiku() -> `claude -p` path on a fake clock, claude's reply set by `reply`, no other harness
+    to fall back to (harness.ask answers ""), and the ping path recorded instead of sent."""
     import orchestrate
-    clock = [1_000_000.0]
+    decide_env.configure(provider="haiku", haiku_model="claude-haiku-5-5")
+    clock, reply = [1_000_000.0], {"out": LOGGED_OUT}
     monkeypatch.setattr(decide.time, "time", lambda: clock[0])
-    monkeypatch.setattr(decide, "chain", lambda c=None: ["haiku", "local"])
-    answer: dict = {"fail": RuntimeError("haiku via claude -p: exit 1 Invalid API key · Please run /login")}
+    def run(cmd, **kw):
+        if reply["out"] != "ok":
+            return subprocess.CompletedProcess(cmd, 1, reply["out"], "")
+        props = json.loads(cmd[cmd.index("--json-schema") + 1])["properties"]  # an answer to every question asked, as FAKE_CLAUDE_SCRIPT
+        out = {k: {"p_yes": 0.9} if "p_yes" in v["properties"] else {o: 1 / len(v["properties"]) for o in v["properties"]}
+               for k, v in props.items()}
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"is_error": False, "structured_output": out}), "")
 
-    def fake_haiku(state, qs, c):
-        if answer["fail"]:
-            raise answer["fail"]
-        return {n: {"value": True, "prob": 0.9, "provider": "haiku"} for n in qs}
-
-    monkeypatch.setitem(decide.BACKENDS, "haiku", fake_haiku)
+    monkeypatch.setattr(decide.subprocess, "run", run)
+    monkeypatch.setattr(harness, "ask", lambda *a, **k: "")
     sent, resolved, open_keys = [], [], {}
+
+    def ping(text, key=None, ws=(), kind=None, **kw):
+        sent.append((key, kind, text))
+        open_keys[key] = 1
+        return {"asked": 1}
+
     monkeypatch.setattr(greenlight, "pinged", lambda update=None: dict(open_keys))
-    monkeypatch.setattr(greenlight, "ping", lambda text, key=None, ws=(), kind=None, **kw: (sent.append((key, kind, text)),
-                                                                                       open_keys.update({key: 1}), {"asked": 1})[-1])
+    monkeypatch.setattr(greenlight, "ping", ping)
     monkeypatch.setattr(greenlight, "resolve", lambda key, why: (resolved.append(key), open_keys.pop(key, None)))
     n = [0]
 
@@ -865,33 +879,89 @@ def test_a_login_outage_pings_once_after_15_minutes_and_clears_on_an_answer(gl_h
         n[0] += 1
         return decide.bool(f"state {n[0]}", "ok?")  # a new state each time: never a cache hit
 
-    # a failure that isn't the login's never opens a run
-    answer["fail"] = RuntimeError("haiku via claude -p: connection reset by peer")
-    assert ask()["provider"] == "local" and decide.auth_state() is None
-    answer["fail"] = RuntimeError("haiku via claude -p: exit 1 Invalid API key · Please run /login")
-    since = clock[0]
-    assert ask()["provider"] == "local" and decide.auth_state()["since"] == since
-    clock[0] += 600
-    ask()  # still failing 10 min in: the run keeps its start
-    assert decide.auth_state() == {"since": since, "last": clock[0], "provider": "haiku"}
-    assert orchestrate.phase_auth(clock[0]) is None and not sent  # under 15 min: nothing yet
-    clock[0] += 300
-    ask()
-    assert orchestrate.phase_auth(clock[0]) == "pinged"
-    assert [(k, kind) for k, kind, _ in sent] == [(f"@auth-outage:{int(since)}", "auth-outage")] and "/login" in sent[0][2]
-    clock[0] += 1800
-    ask()
-    assert orchestrate.phase_auth(clock[0]) is None and len(sent) == 1  # one ping per outage, not one per tick
-    answer["fail"] = None
-    assert ask()["provider"] == "haiku" and decide.auth_state() is None
-    assert orchestrate.phase_auth(clock[0]) == "resolved" and resolved == [f"@auth-outage:{int(since)}"] and not open_keys
-    assert orchestrate.phase_auth(clock[0]) is None and len(sent) == 1
+    return types.SimpleNamespace(clock=clock, reply=reply, sent=sent, resolved=resolved, open_keys=open_keys, ask=ask,
+                                 tick=lambda: orchestrate.phase_auth(clock[0]))
+
+
+def test_a_login_outage_pings_once_after_15_minutes_and_clears_on_an_answer(outage):
+    o = outage
+    since = o.clock[0]
+    assert o.ask()["provider"] == "local" and decide.auth_state()["since"] == since  # claude's own words survive the fallback
+    o.clock[0] += 600
+    o.ask()  # still failing 10 min in: the run keeps its start
+    assert decide.auth_state() == {"since": since, "last": o.clock[0], "provider": "haiku"}
+    assert o.tick() is None and not o.sent  # under 15 min: nothing yet
+    o.clock[0] += 300
+    o.ask()
+    assert o.tick() == "pinged"
+    assert [(k, kind) for k, kind, _ in o.sent] == [(f"@auth-outage:{int(since)}", "auth-outage")] and "/login" in o.sent[0][2]
+    o.clock[0] += 1800
+    o.ask()
+    assert o.tick() is None and len(o.sent) == 1  # one ping per outage, not one per tick
+    o.reply["out"] = "ok"
+    assert o.ask()["provider"] == "haiku" and decide.auth_state() is None
+    assert o.tick() == "resolved" and o.resolved == [f"@auth-outage:{int(since)}"] and not o.open_keys
+    assert o.tick() is None and len(o.sent) == 1
+
+
+def test_a_30_minute_tick_pings_an_outage_whose_calls_come_after_its_check(outage):
+    # phase_auth runs first in a tick, before that tick's own calls: its last failure is always nearly a tick old
+    o = outage
+    results = []
+    for _ in range(3):
+        results.append(o.tick())
+        o.clock[0] += 60
+        o.ask()
+        o.clock[0] += 1740
+    assert results == [None, None, "pinged"]  # by the 3rd check, the run's two failures are 30 min apart
+    assert "failed its login for 30 min" in o.sent[0][2]
+
+
+def test_only_a_login_failure_opens_a_run(outage):
+    for out in ("max_tokens", json.dumps({"is_error": True, "result": "prompt is too long: 210000 tokens > 200000 maximum"}),
+                json.dumps({"is_error": True, "result": "API Error: 403 permission_error forbidden"})):
+        outage.reply["out"] = out
+        assert outage.ask()["provider"] == "local" and decide.auth_state() is None, out
+
+
+def test_a_new_run_after_a_quiet_gap_and_the_old_ping_resolves(outage):
+    o = outage
+    o.ask(); o.clock[0] += 900; o.ask()
+    assert o.tick() == "pinged"
+    first = o.sent[0][0]
+    o.clock[0] += decide.AUTH_GAP_SECS  # System One switched off, say: no call, no answer, for 2 h
+    assert o.tick() == "resolved" and o.resolved == [first]
+    o.ask()  # one failure after the gap starts a new run: no instant ping for the old one's age
+    assert decide.auth_state()["since"] == o.clock[0] and o.tick() is None and len(o.sent) == 1
+    o.clock[0] += 900; o.ask()
+    assert o.tick() == "pinged" and o.sent[1][0] == f"@auth-outage:{int(o.clock[0] - 900)}" != first
+
+
+def test_a_recovery_between_ticks_resolves_the_old_ping_and_pings_the_new_outage(outage):
+    o = outage
+    o.ask(); o.clock[0] += 900; o.ask()
+    assert o.tick() == "pinged"
+    o.reply["out"] = "ok"
+    o.ask()  # answered, between ticks
+    o.reply["out"] = LOGGED_OUT
+    o.clock[0] += 60; o.ask()  # and failing again before the next tick
+    assert o.tick() == "resolved" and o.resolved == [o.sent[0][0]]
+    o.clock[0] += 900; o.ask()
+    assert o.tick() == "pinged" and len(o.sent) == 2 and o.sent[1][0] != o.sent[0][0]
+
+
+def test_decide_test_answering_clears_the_run(outage, capsys):
+    outage.ask()
+    assert decide.auth_state()
+    outage.reply["out"] = "ok"
+    decide.test()
+    assert decide.auth_state() is None
 
 
 def test_a_stale_login_failure_never_pings(gl_home, monkeypatch):
     import orchestrate
-    (gl_home / "decide-auth.json").write_text(json.dumps({"since": 1000, "last": 1000, "provider": "haiku"}))
+    (gl_home / "decide-auth.json").write_text(json.dumps({"since": 1000, "last": 1900, "provider": "haiku"}))
     monkeypatch.setattr(greenlight, "pinged", lambda update=None: {})
-    monkeypatch.setattr(greenlight, "ping", lambda *a, **k: pytest.fail("pinged on a failure nobody has repeated since"))
-    assert decide.auth_outage(1000 + 3600) is None and orchestrate.phase_auth(1000 + 3600) is None  # nothing called decide for an hour
-    assert decide.auth_outage(1000 + 900) is None  # the boundary: 15 min since the start, but the last failure is 15 min old too
+    monkeypatch.setattr(greenlight, "ping", lambda *a, **k: pytest.fail("pinged on a failure nobody has repeated for 2 h"))
+    assert decide.auth_outage(1900 + decide.AUTH_GAP_SECS) is None and orchestrate.phase_auth(1900 + decide.AUTH_GAP_SECS) is None
+    assert decide.auth_outage(1900 + decide.AUTH_GAP_SECS - 1)  # the boundary
