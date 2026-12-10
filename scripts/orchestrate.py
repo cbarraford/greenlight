@@ -739,6 +739,46 @@ def as_listed(agent, agents):
     return next((a for a in agents if harness.canonical(a) == c), c)
 
 
+TRAILER_VENDORS = {"openai": ("codex",), "chatgpt": ("codex",), "gpt": ("codex",), "gemini": ("gemini", "agy")}  # a trailer's
+# first word that isn't a harness name (claude, codex, agy) or its alias (antigravity)
+_COMMIT_TRAILERS: dict[tuple[str, str], tuple[int, list[str]]] = {}  # (path, head sha): its newest own commit's (time, names)
+
+
+def _head_commit(r):
+    """(commit time, Co-Authored-By names) of the PR head's newest own commit (first parent, no merges: main merged in isn't
+    its work), read from the workspace's checkout; None when git can't tell (no checkout, sha not fetched: not cached)."""
+    path, sha = r.get("path"), str((r.get("mr") or {}).get("sha") or "")
+    if not path or not re.fullmatch(r"[0-9a-f]{7,40}", sha) or not os.path.isdir(path):
+        return None
+    if (path, sha) not in _COMMIT_TRAILERS:
+        try:
+            out = greenlight.run(["git", "-C", path, "log", "-1", "--no-merges", "--first-parent",
+                                  "--format=%ct%x1f%(trailers:key=Co-authored-by,valueonly,separator=%x1f)", sha, "--"], timeout=10)
+        except (RuntimeError, OSError):
+            return None
+        ts, *names = (str(out or "").strip() or "0").split("\x1f")
+        if len(_COMMIT_TRAILERS) > 256:
+            _COMMIT_TRAILERS.clear()
+        _COMMIT_TRAILERS[(path, sha)] = (int(ts) if ts.isdigit() else 0, [n.strip() for n in names if n.strip()])
+    return _COMMIT_TRAILERS[(path, sha)]
+
+
+def commit_builder(r, agents):
+    """(agent, commit time) for the agent the PR head's newest own commit names as its co-author (Co-Authored-By: Claude …),
+    as `agents` spells it, a configured agent first (a Gemini trailer is config's agy, not the gemini harness); else
+    (None, 0). The code's own evidence of who built it, which a launch that pushed nothing or a push from a session the
+    card never recorded can't hide."""
+    ts, names = _head_commit(r) or (0, [])
+    configured = {harness.canonical(a) for a in greenlight.CONFIG.get("agents") or []}
+    for name in names:
+        word = (re.match(r"[A-Za-z]+", name) or [""])[0].lower()
+        listed = [as_listed(h, agents) for h in TRAILER_VENDORS.get(harness.canonical(word), (harness.canonical(word),))]
+        listed = sorted((a for a in listed if a in agents), key=lambda a: harness.canonical(a) not in configured)
+        if listed:
+            return listed[0], ts
+    return None, 0
+
+
 def _newest_build(entries, agents, launches=False):
     """The newest entry (a list runs newest first) that built the MR, or a launch by an unnamed agent, which stops the
     search (who built it isn't known): (entry, agent), agent "agent" for such a stop; (None, None) for none."""
@@ -757,10 +797,16 @@ def last_builder(r, card, agents):
     """The agent that last built this MR: the newest dispatch or activity line (each lists newest first; a step change
     clears the dispatches, not the activity, where a fix run beside Verify leaves its only line) that wasn't a fresh
     verifier's or a push: a builder fixing a verdict or a failed gate, a dashboard launch, a re-review fix. Else the
-    row's own agent (also when a launch by an unnamed agent is newest); None when unknown."""
+    row's own agent (also when a launch by an unnamed agent is newest); None when unknown. A head commit made after that
+    build names its own builder in a Co-Authored-By trailer (commit_builder): it wins, so a newest launch that pushed
+    nothing, or code pushed from a session the card never recorded, doesn't hide who built it; a build still running
+    (or recorded over a stale scan) has no newer commit and keeps it."""
     d, da = _newest_build(card.get("dispatches") or [], agents)
     e, ea = _newest_build(card.get("activity") or [], agents, launches=True)
-    hit = ea if e and (not d or int(e.get("ts") or 0) > int(d.get("ts") or 0)) else da
+    newest, hit = (e, ea) if e and (not d or int(e.get("ts") or 0) > int(d.get("ts") or 0)) else (d, da)
+    committer, committed = commit_builder(r, agents)
+    if committer and committed > int((newest or {}).get("ts") or 0):
+        return committer
     if hit and hit != "agent":
         return hit
     own = as_listed((r.get("agent") or {}).get("type"), agents)  # also after a launch by an unnamed agent, as before

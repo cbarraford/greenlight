@@ -1,5 +1,7 @@
 """Per-step model routing, the fleet concurrency cap, quota-headroom throttling and the stall watchdog (guardrails.py)."""
 import json
+import os
+import subprocess
 import time
 from unittest import mock
 
@@ -793,6 +795,75 @@ def test_orchestrators_verifier_skips_a_basement_build_under_a_config_alias(cfg)
     assert [a for a, _ in orchestrate.route_order(tired, {}, exhausted={"agy"})] == ["codex", "claude"]
     both = ["antigravity", "agy", "claude"]  # one harness listed under both names: neither verifies its build
     assert orchestrate._cross_model_verifier(r, card, both) == "claude"
+
+
+def _commit(repo, msg, when):
+    """A commit on repo's current branch at unix time `when` (author and committer); its sha."""
+    env = {**os.environ, "GIT_AUTHOR_DATE": f"@{when} +0000", "GIT_COMMITTER_DATE": f"@{when} +0000"}
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "--allow-empty", "-m", msg], check=True, env=env)
+    return subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def test_verifier_skips_the_trailer_builder_over_a_launch_that_pushed_nothing(cfg, git_repo):
+    """#505's own card: agy's ci launch hit its quota and pushed nothing, then claude pushed every commit from a session the
+    card never recorded (each with a Claude trailer). The fresh verifier goes to codex, not claude, while codex is left."""
+    repo, now = git_repo("wt"), int(time.time())
+    old = _commit(repo, "first fix\n\nCo-Authored-By: Claude Opus 5.5", now - 1000)
+    ws_state.record_attempt("own", step="ci_green", agent="agy", kind="ci", source="autorun", sha=old)  # quota-dead
+    head = _commit(repo, "review fixes\n\nCo-Authored-By: Claude Opus 5.5", now + 100)  # from an unrecorded session
+    card, agents = ws_state.load("own"), ["claude", "codex", "agy"]
+    greenlight.CONFIG["agents"] = agents
+    nxt = {"agent": "claude", "action": "Re-verify after fixes (round 2/3) [agy out of tokens: dispatch with claude]"}
+    r = _verify_row("own", card="own", path=str(repo), nxt=nxt, agent={"state": "done", "type": "agy", "last": ""})
+    r["mr"]["sha"] = head
+    assert orchestrate.last_builder(r, card, agents) == "claude"
+    assert orchestrate.verifier_order(r, card, agents) == ["codex", "claude", "agy"]
+    greenlight.verifier_not_builder([r])  # the scan's pick and its note
+    assert r["next"]["agent"] == "codex" and "[agy out of tokens: dispatch with codex]" in r["next"]["action"]
+    assert [a for a, _ in orchestrate.route_order(r, card, exhausted={"agy"})][0] == "codex"
+    gone = {**r, "path": str(repo.parent / "missing")}  # no checkout (or the sha not fetched): the card, as before
+    assert orchestrate.last_builder(gone, card, agents) == "agy"
+
+
+def test_a_build_newer_than_the_head_commit_keeps_its_builder(cfg, git_repo):
+    """A build still running, or one recorded over a stale scan row (it pushed Y, the row still says X): no commit is newer
+    than its launch, so the card's builder stands over the older commit's trailer. A merge of main isn't the PR's work."""
+    repo, now, agents = git_repo("wt"), int(time.time()), ["claude", "codex", "agy"]
+    greenlight.CONFIG["agents"] = agents
+    x = _commit(repo, "claude's fix\n\nCo-Authored-By: Claude Opus 5.5", now - 1000)
+    ws_state.record_attempt("run", step="threads", agent="codex", kind="threads", source="basement", sha=x)
+    r = _verify_row("run", card="run", path=str(repo))
+    r["mr"]["sha"] = x
+    assert orchestrate.last_builder(r, ws_state.load("run"), agents) == "codex"
+    assert orchestrate.verifier_order(r, ws_state.load("run"), agents)[0] != "codex"
+    # main merged in with an agy commit on it: the branch's own newest commit (claude's, after the launch) decides
+    branch = subprocess.run(["git", "-C", str(repo), "branch", "--show-current"], capture_output=True, text=True).stdout.strip()
+    subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "side"], check=True)
+    _commit(repo, "main's work\n\nCo-authored-by: Antigravity", now + 200)
+    subprocess.run(["git", "-C", str(repo), "checkout", "-q", branch], check=True)
+    _commit(repo, "more\n\nCo-Authored-By: Claude Opus 5.5", now + 100)
+    subprocess.run(["git", "-C", str(repo), "merge", "-q", "--no-edit", "side"], check=True,
+                   env={**os.environ, "GIT_COMMITTER_DATE": f"@{now + 300} +0000"})
+    r["mr"]["sha"] = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    assert orchestrate.last_builder(r, ws_state.load("run"), agents) == "claude"
+
+
+def test_commit_builder_reads_each_agents_trailer(cfg, git_repo):
+    repo, now = git_repo("wt"), int(time.time())
+    for i, (msg, agents, want) in enumerate((("Co-Authored-By: Codex", ["claude", "codex"], "codex"),
+                                             ("Co-authored-by: Gemini 4", ["claude", "antigravity"], "antigravity"),
+                                             ("Co-authored-by: Gemini 4", ["gemini", "agy"], "gemini"),
+                                             ("Co-Authored-By: Claude Fable 5.2", ["codex", "agy"], None),  # not listed
+                                             ("Co-authored-by: ci", ["claude", "codex"], None))):
+        greenlight.CONFIG["agents"] = agents
+        r = _verify_row("t", path=str(repo))
+        r["mr"]["sha"] = _commit(repo, f"x{i}\n\n{msg}", now + i)
+        assert orchestrate.commit_builder(r, agents)[0] == want, msg
+    # the orchestrator reads it over every harness (gemini among them): config's antigravity is still the builder
+    greenlight.CONFIG["agents"] = ["antigravity", "claude"]
+    r = _verify_row("g", path=str(repo))
+    r["mr"]["sha"] = _commit(repo, "g\n\nCo-authored-by: Gemini 4", now + 50)
+    assert [a for a, _ in orchestrate.route_order(r, {})] == ["claude", "antigravity"]
 
 
 def test_builder_turns_drop_the_verifiers_agent(cfg):
