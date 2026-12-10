@@ -2489,9 +2489,9 @@ def _live_ask(ag, tail):
     return ask
 
 
-def _hooks_key(ask, digit):
+def _hooks_key(ask, digit, handle, started, tail):
     """Bind a Hooks button to the verified prompt, not a bare menu digit that could select Trust all later."""
-    identity = json.dumps([ask.get("text"), ask.get("count"), ask.get("options")], ensure_ascii=True)
+    identity = json.dumps([handle, started, tail, ask.get("text"), ask.get("count"), ask.get("options")], ensure_ascii=True)
     return f"hooks:{hashlib.sha1(identity.encode()).hexdigest()[:12]}:{digit}"
 
 
@@ -2515,7 +2515,8 @@ def ask_user(name, model=None, effort="low", fallbacks=None, suggest=False):
     if plan:  # a plan's own numbered steps sit above its approval menu: only the rows under the question are options
         i = max((i for i, x in enumerate(tail) if (m := MENU_RE.match(ade_common.plain(str(x)))) and m[1] == "1"), default=0)
         tail = ["─" * rule_width(tail)] + tail[i:]  # from its own "1.", the last one; the rule keeps the pane's width (a wrapped label)
-    opts = [(_hooks_key(asking, i), label) for i, label in enumerate(asking["options"], 1)] if hooks else menu(tail)
+    started = ag.get("stateStartedAt")
+    opts = [(_hooks_key(asking, i, h, started, tail), label) for i, label in enumerate(asking["options"], 1)] if hooks and started else ([] if hooks else menu(tail))
     if opts:  # "Type something." (2.1.339: "Type something else") needs a second, typed step in the picker; that one is answered in the workspace
         pq, det = ("", {}) if hooks else picker(tail)
         key = chat_key(opts)  # not an answer: the page offers it as a chat about the question (answer(chat=True)),
@@ -2764,10 +2765,14 @@ def answer(name, text, chat=False, pick=False):
     asking = _live_ask(ag, tail)
     hooks = isinstance(asking, dict) and asking.get("kind") == "hooks"
     if pick and hooks:
-        keys = {_hooks_key(asking, i): str(i) for i in range(1, 4)}
+        started = ag.get("stateStartedAt")
+        keys = {_hooks_key(asking, i, h, started, tail): str(i) for i in range(1, 4)} if started else {}
         if text not in keys:
             return {"error": "the hooks choice changed; open the question again"}
         text = keys[text]
+        greenlight.orca("terminal", "send", "--terminal", h, "--text", text)
+        _note_answer(name, "answered the agent", text)
+        return {"ok": True, "since": started}
     elif pick and text.startswith("hooks:"):
         return {"error": "the hooks menu is no longer on screen; open the question again"}
     if pick and isinstance(ag.get("asking"), dict) and ag["asking"].get("kind") == "hooks" and not (

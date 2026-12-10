@@ -147,7 +147,7 @@ def test_codex_hooks_prompt_names_risk_and_offers_only_manual_choices():
                    "options": ["Review hooks", "Trust all and continue", "Continue without trusting (hooks won't run)"]}
     seen = ade_common.screen_state(CODEX_HOOKS)
     assert seen["state"] == "waiting_for_user" and seen["ask"] == ask
-    ag = {"state": "waiting", "asking": ask}
+    ag = {"state": "waiting", "stateStartedAt": 1000, "asking": ask}
     message = greenlight.prompt_text(ag)
     assert message == ("Codex wants you to trust 3 new or changed hooks before it starts. Options: "
                        "1. Review hooks | 2. Trust all and continue | 3. Continue without trusting (hooks won't run)")
@@ -160,13 +160,13 @@ def test_codex_hooks_prompt_names_risk_and_offers_only_manual_choices():
         sheet = dash.ask_user("ws")
     assert sheet["kind"] == "menu" and sheet["question"] == message
     assert [(o["key"], o["label"]) for o in sheet["options"]] == [
-        (dash._hooks_key(ask, i), label) for i, label in enumerate(ask["options"], 1)]
+        (dash._hooks_key(ask, i, "%7", 1000, CODEX_HOOKS), label) for i, label in enumerate(ask["options"], 1)]
     assert "suggest" not in sheet and "choice" not in sheet
     older_list = ["• Ran earlier command", "  1. Earlier result", "  2. Another result", ""] + CODEX_HOOKS
     with mock.patch.object(dash, "waiting_term", return_value=({"path": ""}, ag, "%7", {"tail": older_list})):
         sheet = dash.ask_user("ws")
     assert [(o["key"], o["label"]) for o in sheet["options"]] == [
-        (dash._hooks_key(ask, i), label) for i, label in enumerate(ask["options"], 1)]
+        (dash._hooks_key(ask, i, "%7", 1000, older_list), label) for i, label in enumerate(ask["options"], 1)]
 
 
 def test_codex_hooks_menu_survives_wrapped_choice():
@@ -203,7 +203,7 @@ def test_hooks_choice_only_selects_the_matching_live_menu():
     older = ["1. Older choice", "2. Older choice", "› earlier user request", *CODEX_HOOKS]
     assert dash.menu(older) == [("1", "Review hooks"), ("2", "Trust all and continue"),
                                 ("3", "Continue without trusting (hooks won't run)")]
-    current = {"state": "waiting", "asking": ask}
+    current = {"state": "waiting", "stateStartedAt": 1000, "asking": ask}
     with (mock.patch.object(dash, "waiting_term", return_value=({"path": ""}, current, "%7", {"draft": "", "tail": older})),
           mock.patch.object(dash.greenlight, "orca") as send,
           mock.patch.object(dash, "_note_answer")):
@@ -220,6 +220,27 @@ def test_hooks_choice_only_selects_the_matching_live_menu():
     with (mock.patch.object(dash, "waiting_term", return_value=({"path": ""}, current, "%7", {"draft": "", "tail": other_count})),
           mock.patch.object(dash.greenlight, "orca") as send):
         assert dash.answer("ws", key, pick=True).get("error")
+        send.assert_not_called()
+    later = {"state": "waiting", "stateStartedAt": 2000, "asking": ask}
+    with (mock.patch.object(dash, "waiting_term", return_value=({"path": ""}, later, "%7", {"draft": "", "tail": older})),
+          mock.patch.object(dash.greenlight, "orca") as send):
+        assert dash.answer("ws", key, pick=True).get("error")
+        send.assert_not_called()
+    boxed = ["Hooks need review", "3 hooks are new or changed.", "| 1. Review hooks |",
+             "| 2. Trust all and continue |", "| 3. Continue without trusting (hooks won't run) |",
+             "enter confirm · esc skip"]
+    assert ade_common.prompt_ask(boxed)["kind"] == "hooks" and dash.menu(boxed) == []
+    with (mock.patch.object(dash, "waiting_term", return_value=({"path": ""}, current, "%7", {"draft": "", "tail": boxed})),
+          mock.patch.object(dash.greenlight, "orca") as send,
+          mock.patch.object(dash, "_note_answer")):
+        boxed_key = dash.ask_user("ws")["options"][1]["key"]
+        assert dash.answer("ws", boxed_key, pick=True)["ok"]
+        send.assert_called_once_with("terminal", "send", "--terminal", "%7", "--text", "2")
+    no_stamp = {"state": "waiting", "asking": ask}
+    with (mock.patch.object(dash, "waiting_term", return_value=({"path": ""}, no_stamp, "%7", {"draft": "", "tail": boxed})),
+          mock.patch.object(dash.greenlight, "orca") as send):
+        assert dash.ask_user("ws")["options"] == []
+        assert dash.answer("ws", boxed_key, pick=True).get("error")
         send.assert_not_called()
 
 
