@@ -159,6 +159,18 @@ def test_an_agent_turn_or_owner_change_keeps_the_layout(gl_home, over):
     assert calls == 0 and "stale" not in out and ev["op"] == "hit" and "result" not in ev
 
 
+def test_an_mr_only_move_is_a_quick_hit(gl_home):
+    """The page's facts-only refetch (dashboard.html factsOf): CI failing as the agent takes it from CI, a push, an approval,
+    a thread, conflicts. None is in the layout's key, so the quick ask the page sends for it never runs the model."""
+    mr = {"state": "opened", "verify": {"verdict": "fail", "stale": False, "round": 1}, "pipeline": "running", "sha": "aaa111",
+          "threads": 0, "approvals": 0, "conflicts": False}
+    _page(_puck(owner="ci", state="working", mr=mr))
+    for over in ({"pipeline": "failed"}, {"pipeline": "running", "sha": "bbb222"}, {"approvals": 1}, {"threads": 2}, {"conflicts": True}):
+        mr = mr | over
+        out, calls, ev = _page(_puck(owner="agent", state="queued", mr=mr), quick=True)
+        assert calls == 0 and "stale" not in out and ev["op"] == "hit", over
+
+
 def test_redesigns_over_agent_turns_only_on_a_step(gl_home):
     """A run of agent turns (working, idle, working, raised to me, back) then one step: one design for the first open, one
     for the step; the turns between cost nothing."""
