@@ -1033,7 +1033,8 @@ function ownBlocks(t){
 // a pane out of sight stops drawing too, not only a hidden tab's (showOnly): ⌘⇧↵ zoom hides a tab's other panes, and puts them
 // back, with no show(). ghostty-web would draw them every frame anyway, and each keystroke and its echo queued behind it. The
 // observer switches the loop through drawLoop, so a pane back in sight redraws every row, what was written meanwhile too. It
-// reports after a frame's layout, a frame too late for a tab you switch to: show() switches its panes' loops itself.
+// reports after a frame's layout, a frame too late for a tab you switch to, and only on a change (a zoomed tab's other panes,
+// hidden all along, give none on its show): show() switches its panes' loops itself.
 const offscreen = new IntersectionObserver(es => es.forEach(({target: {_p: p}, isIntersecting: on}) => drawLoop(p, on)));
 function idleOffscreen(p, host){ host._p = p; offscreen.observe(host) }
 
@@ -1454,7 +1455,8 @@ function show(tab, fitted = false){
   cur = tab; curWs = tab.ws; tab.used = Date.now();
   if (pvOpen && curWs !== prevWs) previewAction("status");
   showOnly(tab);
-  paneOf(tab).forEach(p => { p.bell = false; if (!fitted) p.fit.fit(); drawLoop(p, true) });  // after the fit: the first frame is at its final size
+  const zoomed = tab.r.classList.contains("zoom");  // ⌘⇧↵: only the focused pane is in sight
+  paneOf(tab).forEach(p => { p.bell = false; if (!fitted) p.fit.fit(); drawLoop(p, !zoomed || p === tab.focus) });  // after the fit: the first frame is at its final size
   render({foot: false}); tab.focus.t.focus();
   if (restored) {
     clearTimeout(focusWsT);

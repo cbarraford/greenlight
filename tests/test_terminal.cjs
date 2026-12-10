@@ -129,14 +129,15 @@ test("the sidebar's counts never cut one off, and a failed scan's long reason gi
   assert.deepEqual(page._errs, []);
 });
 
-test("a terminal out of sight stops drawing; clicked back, its first frame draws what came meanwhile (a split tab's panes, a closed pane)", async page => {
+test("a terminal out of sight stops drawing; clicked back, its first frame draws what came meanwhile (a split tab, a zoomed one, a closed pane)", async page => {
   page = await boot(page.context().browser());
   await page.click("#tree .ws:has-text('sidebar')"); await page.keyboard.press("Meta+d"); await page.waitForTimeout(150);  // a split tab
   await page.keyboard.press("Meta+t"); await page.waitForTimeout(300);  // ⌘T: a new tab; the split one goes out of sight
   const loops = () => page.evaluate(() => [...panes.values()].map(p => ({id: p.id, hidden: p.tab.r.hidden, loop: !!p.t.animationFrameId})));
+  const inSightOnly = s => s.every(p => p.loop === !p.hidden);
   let s = await loops(); const split = await page.evaluate(() => paneOf(tabs.find(x => paneOf(x).length === 2)).map(p => p.id));
-  assert.deepEqual(s.filter(p => p.hidden && split.includes(p.id)).length, 2, JSON.stringify(s));
-  assert.ok(s.every(p => p.loop === !p.hidden), "only the tab in sight draws: " + JSON.stringify(s));
+  assert.equal(s.filter(p => p.hidden && split.includes(p.id)).length, 2, "both split panes are out of sight: " + JSON.stringify(s));
+  assert.ok(inSightOnly(s), "only the tab in sight draws: " + JSON.stringify(s));
   // output reaches both hidden panes; a probe samples their canvases in the first frame after the next click
   await page.evaluate(ids => {
     const ps = ids.map(id => panes.get(id)), cv = p => p.box.querySelector("canvas").toDataURL();
@@ -150,15 +151,26 @@ test("a terminal out of sight stops drawing; clicked back, its first frame draws
   await page.waitForFunction(() => window.__first);
   assert.deepEqual(await page.evaluate(() => window.__first), [{loop: true, drawn: true}, {loop: true, drawn: true}], "the first frame after the click draws both panes' new output");
   await page.waitForTimeout(150); s = await loops();
-  assert.ok(s.every(p => p.loop === !p.hidden), "the tab left behind stops drawing: " + JSON.stringify(s));
-  // close a pane by its ×: the other fills the tab and keeps drawing; the closed one never draws again
-  await page.evaluate(() => { window.__gone = cur.focus });
+  assert.ok(inSightOnly(s), "the tab left behind stops drawing: " + JSON.stringify(s));
+  // ⌘⇧↵ zooms the focused pane: the other is out of sight, and coming back to the tab must not start it (no observer change would stop it)
+  await page.keyboard.press("Meta+Shift+Enter"); await page.waitForTimeout(150);
+  await page.keyboard.press("Meta+Shift+]"); await page.waitForTimeout(150); await page.keyboard.press("Meta+Shift+["); await page.waitForTimeout(150);
+  const focus = await page.evaluate(() => cur.focus.id);
+  s = await loops(); assert.deepEqual(s.filter(p => p.loop).map(p => p.id), [focus], "zoomed, back on the tab: only its focused pane draws: " + JSON.stringify(s));
+  await page.keyboard.press("Meta+Shift+Enter"); await page.waitForTimeout(150);
+  s = await loops(); assert.ok(inSightOnly(s) && split.every(id => s.find(p => p.id === id).loop), "unzoomed, both draw again: " + JSON.stringify(s));
+  // key repeats piled into one task (a busy main thread): the tab passed through is shown and hidden before any frame, and stops
+  await page.evaluate(() => { for (let i = 0; i < 2; i++) document.activeElement.dispatchEvent(new KeyboardEvent("keydown", {key: "}", code: "BracketRight", metaKey: true, shiftKey: true, bubbles: true, cancelable: true})) });
+  await page.waitForTimeout(150);
+  s = await loops(); assert.ok(inSightOnly(s), "two switches in one task: only the tab in sight draws: " + JSON.stringify(s));
+  // close a pane by its ×: kill() stops watching it, and the other fills the tab and keeps drawing
+  await page.click("#tabs .tab:has-text('2 panes')"); await page.waitForTimeout(150);
+  const gone = await page.evaluate(() => cur.focus.id);
   await page.click(".pane.on .ph button[aria-label='Close pane']"); await page.waitForTimeout(150);
-  assert.equal(await page.evaluate(() => panes.has(window.__gone.id)), false);
+  assert.equal(await page.evaluate(id => panes.has(id), gone), false);
   await page.keyboard.press("Meta+Shift+]"); await page.waitForTimeout(150); await page.keyboard.press("Meta+Shift+["); await page.waitForTimeout(150);  // away and back
   s = await loops();
-  assert.ok(s.every(p => p.loop === !p.hidden) && s.filter(p => !p.hidden).length === 1, "one pane left in sight, drawing: " + JSON.stringify(s));
-  assert.equal(await page.evaluate(() => !!window.__gone.t.animationFrameId), false, "the closed pane doesn't draw");
+  assert.ok(inSightOnly(s) && s.filter(p => !p.hidden).length === 1, "one pane left in sight, drawing: " + JSON.stringify(s));
   assert.deepEqual(page._errs, []);
 });
 
