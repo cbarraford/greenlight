@@ -211,7 +211,7 @@ def test_prune_keeps_derived_data_of_live_worktree_with_a_stale_stored_slug(gl_h
     ws.mkdir()
     real = ios.workspace_slug(ws)
     old = "ws-" + real.rsplit("-", 1)[1]
-    ios.save_workspace_record(ws, {"slug": old})
+    assert ios.save_workspace_record(ws, {"slug": old})["slug"] == old != real
     dd = ios.derived_dir(ws)
     dd.mkdir(parents=True)
     pruned = ios.prune_orphans()
