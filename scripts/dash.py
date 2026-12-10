@@ -2404,11 +2404,16 @@ def waiting_term(name, done_ok=False):
 def menu(tail):
     """An agent question menu on screen: [(digit, label)], or [] when the agent waits at its normal prompt."""
     lines = [str(x).rstrip() for x in tail][-30:]
-    if any(re.fullmatch(r"(?:[│┃|]\s*)?[❯›>](?:\s*[│┃|])?", x.strip())
-           or re.match(r"^[❯›>]\s*(?!\d\.)\S", x.strip()) for x in lines):  # composer below an old menu, including its placeholder
+    def composer(x):
+        return bool(re.fullmatch(r"(?:[│┃|]\s*)?[❯›>](?:\s*[│┃|])?", x.strip())
+                    or re.match(r"^[❯›>]\s*(?!\d\.)\S", x.strip()))
+    last = max((i for i, x in enumerate(lines) if MENU_RE.match(x)), default=-1)
+    if any(composer(x) for x in lines[last + 1:]):  # composer below the current menu
         return []
+    start = max((i + 1 for i, x in enumerate(lines[:last]) if composer(x)), default=0)
     w = rule_width(tail)
-    opts = [(m[1], m[2].strip() + (" " + lines[i + 1].strip() if wraps(lines, i, w) else "")) for i, x in enumerate(lines) if (m := MENU_RE.match(x))]
+    opts = [(m[1], m[2].strip() + (" " + lines[i + 1].strip() if wraps(lines, i, w) else ""))
+            for i, x in enumerate(lines) if i >= start and (m := MENU_RE.match(x))]
     return opts if len(opts) >= 2 else []
 
 
@@ -2484,6 +2489,12 @@ def _live_ask(ag, tail):
     return ask
 
 
+def _hooks_key(ask, digit):
+    """Bind a Hooks button to the verified prompt, not a bare menu digit that could select Trust all later."""
+    identity = json.dumps([ask.get("text"), ask.get("count"), ask.get("options")], ensure_ascii=True)
+    return f"hooks:{hashlib.sha1(identity.encode()).hexdigest()[:12]}:{digit}"
+
+
 def ask_user(name, model=None, effort="low", fallbacks=None, suggest=False):
     """The waiting agent's question for the answer sheet. A reply suggestion needs a model call, so it never comes with the
     first answer: that says "suggest": True and the sheet asks again with suggest=True, already showing the message."""
@@ -2504,7 +2515,7 @@ def ask_user(name, model=None, effort="low", fallbacks=None, suggest=False):
     if plan:  # a plan's own numbered steps sit above its approval menu: only the rows under the question are options
         i = max((i for i, x in enumerate(tail) if (m := MENU_RE.match(ade_common.plain(str(x)))) and m[1] == "1"), default=0)
         tail = ["─" * rule_width(tail)] + tail[i:]  # from its own "1.", the last one; the rule keeps the pane's width (a wrapped label)
-    opts = [(str(i), label) for i, label in enumerate(asking["options"], 1)] if hooks else menu(tail)
+    opts = [(_hooks_key(asking, i), label) for i, label in enumerate(asking["options"], 1)] if hooks else menu(tail)
     if opts:  # "Type something." (2.1.339: "Type something else") needs a second, typed step in the picker; that one is answered in the workspace
         pq, det = ("", {}) if hooks else picker(tail)
         key = chat_key(opts)  # not an answer: the page offers it as a chat about the question (answer(chat=True)),
@@ -2751,8 +2762,16 @@ def answer(name, text, chat=False, pick=False):
         return {"error": "there's unsent text in that agent's input box; answer it in its workspace"}
     tail = rd.get("tail") or []
     asking = _live_ask(ag, tail)
+    hooks = isinstance(asking, dict) and asking.get("kind") == "hooks"
+    if pick and hooks:
+        keys = {_hooks_key(asking, i): str(i) for i in range(1, 4)}
+        if text not in keys:
+            return {"error": "the hooks choice changed; open the question again"}
+        text = keys[text]
+    elif pick and text.startswith("hooks:"):
+        return {"error": "the hooks menu is no longer on screen; open the question again"}
     if pick and isinstance(ag.get("asking"), dict) and ag["asking"].get("kind") == "hooks" and not (
-        isinstance(asking, dict) and asking.get("kind") == "hooks"
+        hooks
     ):
         return {"error": "the hooks menu is no longer on screen; answer it in its workspace"}
     if isinstance(asking, dict) and asking.get("kind") == "trust":

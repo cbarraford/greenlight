@@ -401,8 +401,9 @@ def _hook_menu(rows, start):
         expected = HOOK_OPTIONS[number - 1] if 1 <= number <= len(HOOK_OPTIONS) else ""
         j = i + 1
         while expected.startswith(label) and label != expected and j < len(rows) and not OPTION_RE.match(rows[j]):
-            joined = f"{label} {rows[j]}"
-            if not expected.startswith(joined):
+            joined = next((candidate for candidate in (f"{label} {rows[j]}", f"{label}{rows[j]}")
+                           if expected.startswith(candidate)), "")
+            if not joined:
                 break
             label, j = joined, j + 1
         numbered.append((number, label))
