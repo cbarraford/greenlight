@@ -160,8 +160,8 @@ def test_page_designer_failure_keeps_the_layout_and_is_timed(gl_home):
 
 
 def test_page_change_without_a_layout_is_a_miss(gl_home):
-    parts = dash.sig_parts(_puck())
-    assert dash.page_change({}, parts) == ("miss", "none")
-    assert dash.page_change({"v": dash.PAGE_V, "sig": dash.sig(_puck())}, parts) == ("hit", None)  # a match needs no layout check
-    assert dash.page_change({"v": dash.PAGE_V, "sig": "x", "layout": "junk"}, parts) == ("miss", "none")
-    assert dash.page_change({"v": dash.PAGE_V, "sig": "x", "layout": LAYOUT, "parts": parts}, parts) == ("stale", "unknown")
+    s, parts = dash.sig(_puck()), dash.sig_parts(_puck())
+    assert dash.page_change({}, s, parts) == ("miss", "none")
+    assert dash.page_change({"v": dash.PAGE_V, "sig": s}, s, parts) == ("hit", None)  # a match needs no layout check
+    assert dash.page_change({"v": dash.PAGE_V, "sig": "x", "layout": "junk"}, s, parts) == ("miss", "none")
+    assert dash.page_change({"v": dash.PAGE_V, "sig": "x", "layout": LAYOUT, "parts": parts}, s, parts) == ("stale", "unknown")

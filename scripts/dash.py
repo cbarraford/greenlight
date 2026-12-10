@@ -2765,11 +2765,10 @@ def cached_page(name):
     return _read_cached_json_file(DASH / "pages" / f"{safe(name)}.json") or {}
 
 
-def page_change(cached, parts, fresh=False):
+def page_change(cached, s, parts, fresh=False):
     """Why page() would design again, as (op, changed): ("hit", None) when the cached layout is current; ("miss", "none") with
     no layout cached; else ("stale", what moved): the sig's fields that did, joined by + in SIG_FIELDS order, "v" for a new
-    PAGE_V, "fresh" when asked to, "unknown" for an entry from before `parts` was kept."""
-    s = hashlib.sha1(json.dumps(parts).encode()).hexdigest()[:12]
+    PAGE_V, "fresh" when asked to, "unknown" for an entry from before `parts` was kept. s: sig() of the puck parts is of."""
     if not fresh and cached.get("sig") == s and cached.get("v") == PAGE_V:
         return "hit", None
     if not isinstance(cached.get("layout"), dict):
@@ -2796,12 +2795,12 @@ def page(name, fresh=False, **designer):
         cached = cached_page(name)
         if not isinstance(cached, dict):
             cached = {}
-        parts = sig_parts(f["puck"])
-        sp["op"], sp["changed"] = page_change(cached, parts, fresh)
+        s, parts = sig(f["puck"]), sig_parts(f["puck"])
+        sp["op"], sp["changed"] = page_change(cached, s, parts, fresh)
         if sp["op"] != "hit":
             t = time.monotonic()
             try:
-                cached = {"v": PAGE_V, "sig": sig(f["puck"]), "parts": parts, "designed": int(time.time()), "layout": design(f, **designer)}
+                cached = {"v": PAGE_V, "sig": s, "parts": parts, "designed": int(time.time()), "layout": design(f, **designer)}
                 _write_json(cache, cached)
             except Exception as e:  # designer down / out of tokens: keep the old layout, say why
                 sp["result"] = "failed"

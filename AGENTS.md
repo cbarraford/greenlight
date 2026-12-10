@@ -37,7 +37,7 @@ the host: the checkout is `~/.claude/skills/greenlight`.
 - `run` is a correlation id: one tick's `auto` → `orchestrate` → `adopt` / `greenlight` / `cleanup` share it. `tail --run ID` follows one.
 - Spans (`cmd`, `scan`, `audit`, `chat_turn`, `decide`) carry `secs` and either `ok: true` or `err` (exception type),
   `msg_class` (`auth`, `rate_limit`, `timeout`, `network`, `not_found`, …) and `where` (`file.py:line:func`, our frames only).
-- `dash.py` (`ask`/`answer`) and `local_gates.py` (`local_gate`) emit spans too; see their `diag.span` calls for fields.
+- `dash.py` (`ask`/`answer`, `page`) and `local_gates.py` (`local_gate`) emit spans too; see their `diag.span` calls for fields.
 - Point events: `script` and `phase` (orchestrator steps), `orch` / `adopt` / `cleanup` (what a tick did), `guard` (`guard`: `routing`,
   `concurrency`, `quota` or `watchdog`; `did`: what it did), `automation`,
   `ping`, `dash_error`, and `uncaught` (a script's crash, with `err` and `where`).
