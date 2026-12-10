@@ -2404,7 +2404,8 @@ def waiting_term(name, done_ok=False):
 def menu(tail):
     """An agent question menu on screen: [(digit, label)], or [] when the agent waits at its normal prompt."""
     lines = [str(x).rstrip() for x in tail][-30:]
-    if any(re.fullmatch(r"(?:[│┃|]\s*)?[❯›>](?:\s*[│┃|])?", x.strip()) for x in lines):  # empty input box: plain end-of-turn question
+    if any(re.fullmatch(r"(?:[│┃|]\s*)?[❯›>](?:\s*[│┃|])?", x.strip())
+           or re.match(r"^[❯›>]\s*(?!\d\.)\S", x.strip()) for x in lines):  # composer below an old menu, including its placeholder
         return []
     w = rule_width(tail)
     opts = [(m[1], m[2].strip() + (" " + lines[i + 1].strip() if wraps(lines, i, w) else "")) for i, x in enumerate(lines) if (m := MENU_RE.match(x))]
@@ -2475,7 +2476,9 @@ def picker(tail):
 def _live_ask(ag, tail):
     """The prompt dict for a live waiting agent: live screen reading first, falling back to cached ag['asking'].
     A "done" agent has no prompt, except a trust prompt still on screen: Enter there would accept it."""
-    ask = ade_common.prompt_ask(tail) or (ag.get("asking") if isinstance(ag.get("asking"), dict) else None)
+    live = ade_common.prompt_ask(tail)
+    cached = ag.get("asking") if isinstance(ag.get("asking"), dict) else None
+    ask = live or (cached if cached and cached.get("kind") != "hooks" else None)
     if ag.get("state") == "done":
         return ask if isinstance(ask, dict) and ask.get("kind") == "trust" else None
     return ask
@@ -2748,6 +2751,10 @@ def answer(name, text, chat=False, pick=False):
         return {"error": "there's unsent text in that agent's input box; answer it in its workspace"}
     tail = rd.get("tail") or []
     asking = _live_ask(ag, tail)
+    if pick and isinstance(ag.get("asking"), dict) and ag["asking"].get("kind") == "hooks" and not (
+        isinstance(asking, dict) and asking.get("kind") == "hooks"
+    ):
+        return {"error": "the hooks menu is no longer on screen; answer it in its workspace"}
     if isinstance(asking, dict) and asking.get("kind") == "trust":
         return {"error": "confirm or decline this trust prompt in the workspace terminal"}
     opts = [] if ag.get("state") == "done" else menu(tail)  # at its prompt, a numbered list in its reply isn't a picker

@@ -179,6 +179,21 @@ def test_codex_hooks_menu_survives_wrapped_choice():
     assert "3 new or changed hooks" in greenlight.prompt_text({"asking": ade_common.prompt_ask(wrapped_count)})
 
 
+def test_cached_codex_hooks_menu_cannot_answer_a_returned_composer():
+    ag = {"state": "waiting", "asking": ade_common.prompt_ask(CODEX_HOOKS)}
+    tail = CODEX_HOOKS + ["› Ask Codex to do anything"]
+    assert ade_common.prompt_ask(tail) is None
+    assert dash._live_ask(ag, tail) is None
+    assert dash.menu(tail) == []
+    with (mock.patch.object(dash, "waiting_term", return_value=({"path": ""}, ag, "%7", {"draft": "", "tail": tail})),
+          mock.patch.object(dash.greenlight, "orca") as send):
+        sheet = dash.ask_user("ws")
+        assert sheet["kind"] != "menu" and sheet["options"] == []
+        assert "Trust all" not in sheet["question"]
+        assert "error" in dash.answer("ws", "2", pick=True)
+        send.assert_not_called()
+
+
 def test_answered_or_unrelated_screens_are_not_prompts():
     assert ade_common.prompt_ask(CODEX_ANSWERED) is None
     assert ade_common.prompt_ask(CODEX_HOOKS + ["› Ask Codex to do anything"]) is None
