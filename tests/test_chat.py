@@ -1510,7 +1510,7 @@ def test_failed_model_done_is_error_and_not_published_twice(tmp_path, monkeypatc
     events = []
     monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
     code = 'import json; print(json.dumps({"type":"result","is_error":True,"result":"model failed","session_id":"s1"}))'
-    _, err = chat.run([sys.executable, "-c", code], "claude", "yes", norm, defer_done=True)
+    _, err = chat.run([sys.executable, "-c", code], "claude", "yes" * 100_000, norm, defer_done=True)
     assert err == "model failed" and norm.pending_done["ok"] is False
     assert not any(e["e"] == "done" for e in events)
 

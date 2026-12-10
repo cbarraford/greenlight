@@ -51,6 +51,7 @@ from harness_limits import (
     _window_applies as _window_applies,
     clear_limit as clear_limit,
     emit_fallback as emit_fallback,
+    effective_model as effective_model,
     fallback_reason as fallback_reason,
     is_capped as is_capped,
     is_limit_error as is_limit_error,
@@ -427,17 +428,19 @@ def answer(h, out, timed=False):
         return "" if d.get("is_error") or not isinstance(d.get("result"), str) else d["result"]
     if h != "agy":
         return out
+    result = _agy_result(out) or {}
+    return result.get("response", "") if result.get("status") == "SUCCESS" else ""
+
+
+def _agy_result(out):
     for line in reversed(out.splitlines()):
         try:
             event = json.loads(line)
         except ValueError:
             continue
-        if isinstance(event, dict) and event.get("event") == "result":
-            result = event.get("result") or {}
-            return result.get("response", "") if result.get("status") == "SUCCESS" else ""
-    return ""
-
-
+        if isinstance(event, dict) and event.get("event") == "result" and isinstance(result := event.get("result"), dict):
+            return result
+    return None
 
 def _parse_config_group(raw: Any) -> list[tuple[str, str | None]]:
     out: list[tuple[str, str | None]] = []
@@ -487,6 +490,9 @@ def _route_compat(model: str | None, default: str) -> tuple[str, str | None]:
     return route(model) if default == "claude" else route(model, default)
 
 
+Candidate = tuple[str, str | None, str | None]
+
+
 def fallback_chain(
     model: str | None,
     effort: str | None = None,
@@ -495,53 +501,61 @@ def fallback_chain(
     slot: str | None = None,
     allowed: Collection[str] | None = None,
     exclude: Collection[str] = (),
-) -> list[tuple[str, str | None, str | None]]:
-    """Ordered [(harness, model_id, effort)] starting with the primary, then at most one fallback per other provider.
-    When `fallbacks` is explicitly supplied (including `[]`), only those providers are used after primary;
+    agents: Sequence[str] | None = None,
+) -> list[Candidate]:
+    """Primary, explicitly configured models, then a default per remaining provider.
+    When `fallbacks` is explicitly supplied (including `[]`), only those models are used after primary;
     when `fallbacks` is None, config `model_fallbacks` and remaining installed `agents`/`harnesses` auto-fill."""
     h0, m0 = _route_compat(model or (HAIKU if default == "claude" else default), default)
-    chain: list[tuple[str, str | None, str | None]] = [] if h0 in exclude else [(h0, m0, effort)]
-    seen = {h0, *exclude}
+    chain: list[Candidate] = [] if h0 in exclude else [(h0, m0, effort)]
+    seen = {(h0, effective_model(h0, m0))}
     explicit = [p for item in fallbacks if (p := parse_fallback_spec(item))] if fallbacks is not None else _config_fallbacks(slot)
     for fb_m, fb_e in explicit:
         fh, fm = _route_compat(fb_m, default)
-        if fh in seen or (allowed is not None and fh not in allowed) or not installed(fh):
+        key = fh, effective_model(fh, fm)
+        if key in seen or fh in exclude or (allowed is not None and fh not in allowed) or (agents is None and not installed(fh)):
             continue
         if fh == "pi" and conf("pi").get("bypass") is not True:
             continue
-        seen.add(fh)
+        seen.add(key)
         chain.append((fh, fm, fb_e if fb_e is not None else effort))
     if fallbacks is not None:
         return chain
-    configured = dict.fromkeys([*(CONFIG.get("agents") or ("claude", "codex")), *(CONFIG.get("harnesses") or {}), default])
+    configured = agents if agents is not None else [*(CONFIG.get("agents") or ("claude", "codex")), *(CONFIG.get("harnesses") or {}), default]
+    used = {h for h, _ in seen} | set(exclude)
     for raw_h in configured:
         fh = canonical(raw_h)
-        if fh not in H or fh in seen or (allowed is not None and fh not in allowed) or not installed(fh):
+        if fh not in H or fh in used or (allowed is not None and fh not in allowed) or (agents is None and not installed(fh)):
             continue
         if fh == "pi" and conf("pi").get("bypass") is not True:
             continue
         dm, de = default_model_for(fh, slot)
-        seen.add(fh)
+        used.add(fh)
         chain.append((fh, dm, de if de is not None else effort))
     return chain
 
 
 def order_by_availability(
-    chain: Sequence[tuple[str, str | None, str | None]],
+    chain: Sequence[Candidate],
     now: float | None = None,
-) -> tuple[list[tuple[str, str | None, str | None]], dict[str, str]]:
-    """Put uncapped providers first (preserving order) and append capped ones last so we never falsely block."""
-    ready: list[tuple[str, str | None, str | None]] = []
-    capped: list[tuple[str, str | None, str | None]] = []
-    reasons: dict[str, str] = {}
+) -> tuple[list[Candidate], dict[Candidate, str]]:
+    """Keep available candidates in order, reporting skipped models and accounts."""
+    ready: list[Candidate] = []
+    reasons: dict[Candidate, str] = {}
     for entry in chain:
         why = is_capped(entry[0], entry[1], now=now)
         if why:
-            capped.append(entry)
-            reasons[entry[0]] = why
+            reasons[entry] = why
         else:
             ready.append(entry)
-    return ready + capped, reasons
+    return ready, reasons
+
+
+def available_fallbacks(chain: Sequence[Candidate]) -> list[Candidate]:
+    ready, skipped = order_by_availability(chain)
+    if ready and chain[0] in skipped:
+        _emit_fallback(chain[0][0], ready[0][0], ready[0][1], skipped[chain[0]])
+    return ready
 
 
 
@@ -567,7 +581,10 @@ def failure_text(h, p, timed=False):
     d = _claude_result(p.stdout) if h == "claude" and timed else None
     if d is not None and isinstance(d.get("result"), str):
         return f"{p.stderr}\n{d['result']}"
-    return f"{p.stderr}\n{p.stdout}"
+    if h == "agy" and (result := _agy_result(p.stdout or "")) is not None:
+        details = "\n".join(str(result[k]) for k in ("response", "error", "message", "status") if result.get(k))
+        return f"{p.stderr or ''}\n{details}"
+    return f"{p.stderr or ''}\n{p.stdout or ''}"
 
 
 def timed_argv(h, cmd):
@@ -593,28 +610,26 @@ def record_timing(timing, h, out, wall):
             timing["out_tokens"] = u["output_tokens"]
 
 
-def _run_toolless(h, cmd, text, timeout, cwd, timing):
-    """One toolless run. A timed one (timing: a dict) asks claude for its JSON result and records the run's stages."""
+def _run_toolless(h, cmd, text, timeout, cwd, timing, env=None):
+    """One toolless run. Claude's JSON result distinguishes its reply from a provider error."""
     t0 = time.monotonic()
-    p = subprocess.run(cmd if timing is None else timed_argv(h, cmd), input=text, capture_output=True, text=True,
-                       timeout=timeout, cwd=cwd)
+    p = subprocess.run(timed_argv(h, cmd), input=text, capture_output=True, text=True,
+                       timeout=timeout, cwd=cwd, **({"env": env} if env is not None else {}))
     if timing is not None:
         record_timing(timing, h, p.stdout, time.monotonic() - t0)
     return p
 
 
 def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None, fallbacks=None, slot=None, exclude=(),
-        timing=None):
+        timing=None, deadline=None, env=None):
     """One toolless headless answer from whichever harness runs `model` (no model: `default` with its cheap default).
     Proactively skips providers known to be at their 5h/weekly cap or in cooldown, and falls back across configured
     providers on usage/rate limits, auth errors, or missing binaries. "" when it fails.
     timing: a dict to fill with the run's stages (record_timing), for the caller's diag span."""
     chain = fallback_chain(model, effort, fallbacks=fallbacks, default=default, slot=slot, exclude=exclude)
-    if not chain:
+    ordered = available_fallbacks(chain)
+    if not ordered:
         return ""
-    ordered, skipped = order_by_availability(chain)
-    if ordered[0][0] != chain[0][0]:
-        _emit_fallback(chain[0][0], ordered[0][0], ordered[0][1], skipped.get(chain[0][0], "usage_cap"))
     tmp_dir = greenlight.STATE / "tmp"
     tmp_root: Path | None = tmp_dir
     try:
@@ -624,6 +639,7 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
         tmp_root = None
     with tempfile.TemporaryDirectory(prefix="greenlight-llm-", dir=tmp_root) as empty:
         for idx, (h, m, eff) in enumerate(ordered):
+            started = time.time()
             has_next = idx + 1 < len(ordered)
             try:
                 cmd, text = argv(h, prompt, model=m, effort=eff, tools=False)
@@ -634,23 +650,27 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
                 raise
             # Harnesses without a native tool-disable flag always run in an isolated empty tempdir.
             run_cwd = empty if h in _TOOLLESS_ISOLATE_CWD else (cwd or empty)
+            remaining = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+            if remaining <= 0:
+                return ""
             try:
-                p = _run_toolless(h, cmd, text, timeout, run_cwd, timing)
+                p = _run_toolless(h, cmd, text, remaining, run_cwd, timing, env)
             except FileNotFoundError:
                 if has_next:
                     _emit_fallback(h, ordered[idx + 1][0], ordered[idx + 1][1], "missing")
                     continue
                 raise
             if p.returncode == 0:
-                ans = answer(h, p.stdout, timed=timing is not None)
+                ans = answer(h, p.stdout, timed=True)
                 if ans:
-                    clear_limit(h)
+                    clear_limit(h, m, started=started)
                     return ans
-            combined = failure_text(h, p, timed=timing is not None)
+            combined = failure_text(h, p, timed=True)
             why = fallback_reason(combined)
             if why == "rate_limit":
                 record_limit(h, combined, model=m)
-            if why and has_next:
+                ordered[idx + 1:], _ = order_by_availability(ordered[idx + 1:])
+            if why and idx + 1 < len(ordered):
                 _emit_fallback(h, ordered[idx + 1][0], ordered[idx + 1][1], why)
                 continue
             return ""
@@ -668,7 +688,7 @@ if __name__ == "__main__":
     elif sys.argv[1:3] == ["limits", "--clear"] and len(sys.argv) == 4 and (h := canonical(sys.argv[3])) in harness_limits.KNOWN_HARNESSES:
         clear_limit(h)
         st = limits_status()[h]
-        cleared = harness_limits.recorded_until(h) is None  # an unwritable home leaves it recorded
+        cleared = harness_limits.recorded_until(h, all_models=True) is None  # an unwritable home leaves it recorded
         print(json.dumps({"harness": h, "cleared": cleared, **st,
                           **({"note": "usage.json still shows a window full; it lifts at its reset"} if st["reason"] == "usage_cap" else {})}))
         sys.exit(0 if cleared else 1)

@@ -835,10 +835,44 @@ def test_haiku_cli_respects_deadline_cap(decide_env, monkeypatch):
         seen_timeouts.append(timeout)
         return subprocess.CompletedProcess(cmd, 0, json.dumps({"structured_output": {"q0": {"p_yes": 0.9}}}), "")
 
-    with mock.patch.object(decide.subprocess, "run", side_effect=fake_run):
+    with mock.patch.object(decide, "time", wraps=decide.time, monotonic=lambda: 100.0), \
+            mock.patch.object(decide.subprocess, "run", side_effect=fake_run):
         res = decide.batch("state-dl", {"q": {"type": "bool", "question": "ok?"}}, timeout=12)
     assert res["q"]["provider"] == "haiku" and res["q"]["value"] is True
     assert seen_timeouts == [12.0]
+
+
+def test_audit_keeps_working_across_api_and_subscription_limits(decide_env, monkeypatch):
+    import audit
+
+    monkeypatch.setenv("TYPESAFE_API_KEY", "jev-test")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "claude-test")
+    decide_env.configure(provider="jev", fallback="haiku")
+    decide_env.reply["fn"] = lambda _path, _body: (429, {"error": {"type": "rate_limit_error"}})
+    monkeypatch.setitem(harness.CONFIG, "agents", ["claude", "agy", "codex"])
+    monkeypatch.setattr(harness, "installed", lambda _: True)
+    monkeypatch.setattr(harness, "binary", lambda h: h)
+    calls = []
+
+    def cli(cmd, *, input, **kw):  # noqa: A002 - subprocess.run's named stdin argument
+        calls.append(cmd[0])
+        if cmd[0] == "claude":
+            assert "ANTHROPIC_API_KEY" not in kw["env"]
+            return subprocess.CompletedProcess(cmd, 1, "", "You've hit your usage limit")
+        if cmd[0] == "agy":
+            result = {"status": "ERROR", "response": "You have exhausted your daily quota"}
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"event": "result", "result": result}), "")
+        schema = json.loads(input.split("no code fence:\n", 1)[1].split("\n\n", 1)[0])
+        out = {k: {"p_yes": 0.9} for k in schema["properties"]}
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(out), "")
+
+    monkeypatch.setattr(harness.subprocess, "run", cli)
+    questions = {"checked": {"type": "bool", "question": "Did the check pass?"}}
+    assert audit.ask("first", questions)["checked"]["prob"] == 0.9
+    assert [call["path"] for call in decide_env.seen] == ["/v1/systemone", "/v1/messages"]
+    assert calls == ["claude", "agy", "codex"]
+    assert audit.ask("second", questions)["checked"]["prob"] == 0.9
+    assert len(decide_env.seen) == 2 and calls == ["claude", "agy", "codex", "codex"]
 
 
 LOGGED_OUT = json.dumps({"type": "result", "is_error": True, "api_error": "no_credential",  # claude 2.1.341 -p, logged out

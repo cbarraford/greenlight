@@ -711,7 +711,7 @@ final class Voice: NSObject, ObservableObject {
             self.js("stage.status", [line])
         }
         if activity.isEmpty { return done(nil) }
-        statusSpec(r.spoken ? String(r.question.prefix(300)) : "", activity, shown: shown, done: done)  // what was said, never a typed paste
+        statusSpec(r.spoken ? String(r.question.prefix(300)) : "", activity, shown: shown, core: core, done: done)  // what was said, never a typed paste
     }
     /// Something was said, or the turn or voice mode ended: the strip goes, and the quiet clock starts again.
     func clearStatus() {

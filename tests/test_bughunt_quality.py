@@ -139,7 +139,6 @@ def test_pick_cross_model_reviewer_falls_back_when_single_or_unavailable(monkeyp
 
 def test_is_harness_ready_checks_install_cap_and_auth(monkeypatch, tmp_path, gl_home):
     monkeypatch.setattr(harness, "installed", lambda eng: eng in ("codex", "claude"))
-    monkeypatch.setattr(harness, "is_capped", lambda eng: "cooldown" if eng == "claude" else None)
     codex_home = tmp_path / "codex"
     codex_home.mkdir()
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
@@ -147,7 +146,18 @@ def test_is_harness_ready_checks_install_cap_and_auth(monkeypatch, tmp_path, gl_
     assert bq._is_harness_ready("codex") is False
     (codex_home / "auth.json").write_text('{"token":"ok"}')
     assert bq._is_harness_ready("codex") is True
-    assert bq._is_harness_ready("claude") is False  # capped
+    assert bq._is_harness_ready("agy") is False  # not installed in this test
+
+
+def test_review_uses_an_uncapped_model_on_the_same_harness(monkeypatch, gl_home):
+    monkeypatch.setattr(harness, "installed", lambda eng: eng in ("codex", "claude"))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture")
+    monkeypatch.setitem(harness.CONFIG, "harnesses", {"claude": {"model": "opus"}})
+    harness.record_limit("claude", "You have exhausted your daily quota on this model.", model="opus")
+    assert bq._is_harness_ready("claude") is True
+    assert bq.pick_cross_model_reviewer("codex", ["codex", "claude"]) == ("codex", False)
+    monkeypatch.setitem(harness.CONFIG, "model_fallbacks", {"review": ["claude:sonnet"]})
+    assert bq.pick_cross_model_reviewer("codex", ["codex", "claude"]) == ("claude", True)
 
 
 # ---------------------------------------------------------------------------
@@ -200,10 +210,31 @@ def test_review_and_grade_patch_passes_cross_model(git_repo, monkeypatch, gl_hom
     assert res["cross_model"] is True
     assert res["gates_failed"] == 0
     assert "cross-model vs `claude`" in res["summary_md"]
-    assert seen_calls and seen_calls[0]["agents"] == ["codex"] and seen_calls[0]["mode"] == "review"
+    assert seen_calls and seen_calls[0]["agents"] == ["codex", "claude"] and seen_calls[0]["mode"] == "review"
     assert seen_calls[0]["cwd"] != wt and seen_calls[0]["cwd_exists"] is True and seen_calls[0]["cwd_entries"] == []
     assert "/Users/alice" not in seen_calls[0]["prompt"]
     assert "/home/bob" not in seen_calls[0]["prompt"]
+
+
+def test_review_falls_back_across_multiple_subscription_caps(monkeypatch, tmp_path, gl_home):
+    import bughunt
+
+    engines = []
+
+    def run(cmd, **kwargs):
+        engines.append(cmd[0])
+        if cmd[0] == "codex":
+            return subprocess.CompletedProcess(cmd, 1, "You've hit your weekly usage limit")
+        if cmd[0] == "agy":
+            result = {"status": "ERROR", "response": "You have exhausted your daily quota"}
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"event": "result", "result": result}))
+        return subprocess.CompletedProcess(cmd, 0, "Review complete")
+
+    monkeypatch.setattr(harness, "binary", lambda h: h)
+    monkeypatch.setattr(bughunt.subprocess, "run", run)
+    reviewed = bughunt.run_agent_with_fallback("Review this patch", tmp_path, agents=["codex", "agy", "gemini", "claude"], mode="review")
+    assert reviewed == ("Review complete", 0, "gemini")
+    assert engines == ["codex", "agy", "gemini"]
 
 
 def test_review_and_grade_patch_app_requires_ux_craft(git_repo, monkeypatch, gl_home):

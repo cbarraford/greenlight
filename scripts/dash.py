@@ -295,6 +295,7 @@ from prompt_store import (
     prompt_agents as prompt_agents,
     prompt_of as prompt_of,
     prompt_vals as prompt_vals,
+    workspace_chain,
 )
 
 def _live_goal_guard(path, r):
@@ -1121,6 +1122,7 @@ def trees(failed=None, listings=None):
     app isn't running raises, and is skipped (its name appended to `failed`: the listing is incomplete).
     listings: {ade: its `worktree ps` rows} already in hand (the stream's, shared with Center's snapshot)."""
     out, seen = [], set()
+    default_agent = harness.canonical((greenlight.CONFIG.get("agents") or ["claude"])[0])
     _shared = _current_shared()
     local_cache = _shared["local_work"] if isinstance(_shared, dict) and "local_work" in _shared else {}
     try:  # greenlight's last scan: the MR, CI, threads and "needs you" for the workspaces it tracks (no API calls here)
@@ -1140,6 +1142,7 @@ def trees(failed=None, listings=None):
                 continue
             seen.add(w["path"])
             ag = greenlight.primary_agent(w.get("agents"))
+            launch_agent, flags, _ = move_launch(w, None)
             out.append({"ade": name, "project": w.get("repo") or "", "name": w.get("displayName") or Path(w["path"]).name,
                         "path": w["path"], "branch": (w.get("branch") or "").removeprefix("refs/heads/"),
                         "main": bool(w.get("isMainWorktree")), "agent": ag.get("state") or "none",
@@ -1149,7 +1152,8 @@ def trees(failed=None, listings=None):
                         **({"parked": True} if greenlight.PARKED_RE.search(w.get("comment") or "") else {}),  # Center's `hidden`
                         "since": ag.get("runStartedAt") or ag.get("stateStartedAt"), "created": None if w.get("isMainWorktree") else created(w["path"]),
                         **({"nativeHost": False} if w.get("hostId") not in (None, "", "local") else {}),
-                        "flags": move_launch(w, None)[1]})  # the default agent's launch args, for the Basement's own buttons
+                        **({"launch_agent": launch_agent} if launch_agent != default_agent else {}),
+                        "flags": flags})  # the Basement's own buttons
             if out[-1]["main"] and (c := repo_cfg(w["path"])):
                 out[-1]["cfg"] = c
             if not w.get("isMainWorktree") and not greenlight.on_base(w, bases) and (r := scan.get(w["path"])):
@@ -1599,6 +1603,29 @@ def local_twin(w, twins):
     return next((x for x in twins if greenlight.is_local(x) and same(x)), w)
 
 
+def _launch_available(launch, agent, pick=None):
+    """Start a workspace agent on a configured model with quota left."""
+    ready = harness.available_fallbacks(workspace_chain(pick or (agent, None, None)))
+    error = "All configured workspace models are at their usage limits."
+    for i, (engine, model, effort) in enumerate(ready):
+        try:
+            result = launch(engine, model, effort, retry=i > 0)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
+            error = str(e)[:300]
+            failure = str(e).removeprefix("orca agent launch: ")
+            why = harness.fallback_reason(failure, missing=isinstance(e, FileNotFoundError))
+            if why == "rate_limit":
+                harness.record_limit(engine, failure, model=model)
+                ready[i + 1:], _ = harness.order_by_availability(ready[i + 1:])
+            if not why or i + 1 == len(ready):
+                break
+            next_engine, next_model, _ = ready[i + 1]
+            harness.emit_fallback(engine, next_engine, next_model, why)
+        else:
+            return engine, result
+    return None, {"error": error}
+
+
 def _tree_new_launch(call, w, new, wid, goal, gate):
     """Start the default harness for tree_new: in Basement's tmux for local worktrees (even under Orca), else via the ADE."""
     agent = (greenlight.CONFIG.get("agents") or ["claude"])[0]
@@ -1606,21 +1633,21 @@ def _tree_new_launch(call, w, new, wid, goal, gate):
               + f"\n\nIf you implement code, run its tests with `python3 {Path(lifestage.__file__).resolve()} selftest -- <the test command>` "
                 "in this worktree before opening a draft PR, so the self-test is on record.") if goal else ""
     if greenlight.is_local(w):
-        try:
-            return importlib.import_module("ade_basement").launch(new, agent, prompt)
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
-            return {"error": str(e)}
+        def launch(engine, model, effort, **_):
+            return importlib.import_module("ade_basement").launch(
+                new, engine, prompt, **{k: v for k, v in (("model", model), ("effort", effort)) if v},
+            )
+        return _launch_available(launch, agent)[1]
     if not wid:
         found: dict = next((x for x in call("worktree", "ps", "--limit", "10000")["worktrees"]
                             if x.get("path") == new and x.get("repoId") == w["repoId"]), {})
         wid = found.get("worktreeId") or found.get("id")
     if not wid:
         return {"warn": "The workspace was made, but its ID couldn't be found; no agent started"}
-    try:
-        return call("agent", "launch", "--agent", agent, "--worktree", f"id:{wid}",
-                    *(["--prompt", prompt] if goal else []))
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
-        return {"error": str(e)}
+    def launch_remote(engine, model, effort, **_):
+        return call("agent", "launch", "--agent", engine, "--worktree", f"id:{wid}",
+                    *(["--prompt", prompt] if goal else []), *launch_flags((engine, model, effort)))
+    return _launch_available(launch_remote, agent)[1]
 
 
 def tree_new(path, o):
@@ -2317,15 +2344,18 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
         verifying = {**row, "next": {**(row.get("next") or {}), "step": "verified"}}  # also when you ask for one before that step
         agent = orchestrate._cross_model_verifier(verifying, ws_state.load(card_key), greenlight.CONFIG["agents"]) or agent
     # ponytail: always a new agent tab; reusing the idle one needs greenlight's empty-input-box check first
-    order = harness.uncapped_first(list(dict.fromkeys([agent, *greenlight.CONFIG["agents"]])))  # out of quota: last
-    for a in order:
-        try:  # a usage-limit fallback gets its own default model: never another harness's model id
-            greenlight.orca("agent", "launch", "--agent", a, "--worktree", f"id:{w['worktreeId']}", "--prompt", prompt + PUSH_RULE,
-                            *(launch_flags(pick) if pick and a == pick[0] else []))
-            break
-        except RuntimeError as e:
-            if a == order[-1] or not greenlight.LIMIT_RE.search(str(e)):
-                return {"error": str(e)[:300]}
+    def launch(engine, model, effort, *, retry):
+        if retry:
+            fresh, active = next(((item, worker) for item, worker in live_agents().values()
+                                  if item["worktreeId"] == w["worktreeId"]), (None, None))
+            if (not fresh or any(fresh.get(k) != w.get(k) for k in ("branch", "comment", "linkedPR", "linkedGitLabMR"))
+                    or (active or {}).get("state") in ("working", "waiting")):
+                raise RuntimeError("The workspace changed before the fallback could start")
+        return greenlight.orca("agent", "launch", "--agent", engine, "--worktree", f"id:{w['worktreeId']}",
+                               "--prompt", prompt + PUSH_RULE, *launch_flags((engine, model, effort)))
+    a, result = _launch_available(launch, agent, pick)
+    if a is None:
+        return result
     if step := _attempt_step(row, kind, saved):
         mr_row = row.get("mr") or {}
         ws_state.record_attempt(card_key, step=step, sig=ws_state.attempt_sig(row), agent=a,

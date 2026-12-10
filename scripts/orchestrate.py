@@ -798,10 +798,15 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
             launch(a, r["id"], brief(r, card, handoff), **({"model": model} if model else {}), **({"effort": effort} if effort else {}))
         except Exception as e:  # noqa: BLE001 - a timeout or an adapter's error is a failed launch too
             err = str(e)[:300] or type(e).__name__
-            why_fail = harness.fallback_reason(err) or harness.fallback_reason(err.removeprefix("orca agent launch: "))
+            failure = str(e).removeprefix("orca agent launch: ")
+            why_fail = harness.fallback_reason(failure)
+            if why_fail == "rate_limit":
+                harness.record_limit(harness.canonical(a), failure, model=model)
+                order[i + 1:], _ = harness.split_capped(order[i + 1:])
             fs_pair = fs is not None and (a, model) == fs[:2]  # the full-send model failing to launch: the routed agents still can
             if i == len(order) - 1 or (why_fail not in ("rate_limit", "auth") and not fs_pair):
                 return None, err
+            harness.emit_fallback(a, order[i + 1][0], order[i + 1][1], why_fail or "unavailable")
             note = "hit an auth error" if why_fail == "auth" else "hit its usage limit" if why_fail else "failed to launch"
             try:
                 card = ws_state.update(r["card"], if_situation=assignment,
@@ -1129,9 +1134,13 @@ def exhausted_of(r):
     """The agent the scan's handoff says ran out of tokens, unless the limit recorded for it has lapsed since. Its pane
     keeps the limit line after the reset: once the limit lapses it's a candidate again, so a row never waits on the
     others' resets. With no limit recorded, the screen is what's known."""
-    a = (r.get("agent") or {}).get("type")
+    agent = r.get("agent") or {}
+    a, model = agent.get("type"), agent.get("model")
     try:
-        lapsed = harness.limit_lapsed(harness.canonical(a))
+        name = harness.canonical(a)
+        if model and harness.is_capped(name, model):
+            return set()  # the candidate filter can skip the capped model or account at the right scope
+        lapsed = harness.limit_lapsed(name, model=model)
     except Exception:  # noqa: BLE001 - an unreadable limit: trust the screen
         lapsed = False
     return set() if lapsed else {a}

@@ -2264,21 +2264,18 @@ def _augment_agent_cmd(
     return [*cmd, *extra]
 
 
-def _agent_candidates(agents: list[str] | None) -> list[tuple[str, str | None, str | None]]:
-    """Resolve ordered [(harness, model, effort)] via harness.fallback_chain + order_by_availability."""
-    if agents:
-        chain: list[tuple[str, str | None, str | None]] = [(e, None, None) for e in agents]
-    else:
-        configured = list(CONFIG.get("agents") or ["claude", "codex"])
-        primary = configured[0] if configured else "claude"
-        if harness and hasattr(harness, "fallback_chain"):
-            chain = harness.fallback_chain(primary, default=primary)
-        else:
-            chain = [(e, None, None) for e in configured]
-    if harness and hasattr(harness, "order_by_availability") and chain:
-        ordered, _ = harness.order_by_availability(chain)
-        return ordered
-    return chain
+def agent_candidates(agents: list[str] | None, mode: str) -> list[tuple[str, str | None, str | None]]:
+    configured = agents or list(CONFIG.get("agents") or ["claude", "codex"])
+    if not hasattr(harness, "fallback_chain"):
+        return [(e, None, None) for e in configured]
+    primary = configured[0]
+    slot = "review" if mode == "review" else "bughunt"
+    chain = harness.fallback_chain(primary, default=primary, slot=slot, allowed=agents, agents=agents)
+    if mode == "review" and agents and len(agents) > 1:
+        # The patch author's harness is last even if review fallbacks list one of its models.
+        author = agents[-1]
+        chain.sort(key=lambda entry: entry[0] == author)
+    return harness.available_fallbacks(chain)
 
 
 def _agent_fallback_why(out: str, rc: int) -> str | None:
@@ -2302,11 +2299,12 @@ def run_agent_with_fallback(
     """Run an agent prompt across configured harnesses, falling back on auth, missing binary, or usage limits."""
     if harness is None:
         return "harness module unavailable", 127, "none"
-    candidates = _agent_candidates(agents)
-    last_out, last_rc, last_eng = "", 127, candidates[0][0] if candidates else "none"
+    candidates = agent_candidates(agents, mode)
+    last_out, last_rc, last_eng = "All configured models are at their usage limits.", 1, "none"
     use_tools = mode != "review"
     for idx, (eng, model, effort) in enumerate(candidates):
         last_eng = eng
+        started = time.time()
         has_next = idx + 1 < len(candidates)
         try:
             argv_kw: dict[str, Any] = {"stream": False, "tools": use_tools}
@@ -2339,18 +2337,22 @@ def run_agent_with_fallback(
                 reason = "unavailable" if isinstance(e, ValueError) else "missing"
                 harness.emit_fallback(eng, candidates[idx + 1][0], candidates[idx + 1][1], reason)
             continue
+        if eng == "agy" and hasattr(harness, "answer") and '"event"' in last_out and last_rc != 124:
+            unwrapped = harness.answer("agy", last_out) if last_rc == 0 else ""
+            if unwrapped:
+                last_out = unwrapped
+            else:
+                last_out = harness.failure_text(eng, p)
+                last_rc = last_rc or 1
         if last_rc == 0:
-            if eng == "agy" and hasattr(harness, "answer"):
-                unwrapped = harness.answer("agy", last_out)
-                if unwrapped or '"event"' in last_out:
-                    last_out = unwrapped
             if hasattr(harness, "clear_limit"):
-                harness.clear_limit(eng)
+                harness.clear_limit(eng, model, started=started)
             return last_out, 0, eng
         why = _agent_fallback_why(last_out, last_rc)
         if why == "rate_limit" and hasattr(harness, "record_limit"):
             harness.record_limit(eng, last_out, model=model)
-        if why and has_next:
+            candidates[idx + 1:], _ = harness.order_by_availability(candidates[idx + 1:])
+        if why and idx + 1 < len(candidates):
             if hasattr(harness, "emit_fallback"):
                 harness.emit_fallback(eng, candidates[idx + 1][0], candidates[idx + 1][1], why)
             continue

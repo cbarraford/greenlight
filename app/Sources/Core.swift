@@ -386,9 +386,9 @@ final class Core: ObservableObject {
     var activeNextFallbacks: [ModelFallback] { activeFallbacks(for: .next, saved: nextFallbacks, primary: nextModel) }
     var activeTermNameFallbacks: [ModelFallback] { activeFallbacks(for: .termName, saved: termNameFallbacks, primary: termNameModel) }
     /// Providers currently flagged at 100% in usage.py's snapshot or cooling down after a local limit error (for claudeP).
-    var usageCappedHarnesses = Set<String>()
+    private var usageSnapshot: [[String: Any]]?
     var localLimitUntil = [String: Date]()
-    func updateUsageCaps(_ usage: [[String: Any]]?) { usageCappedHarnesses = cappedHarnessesFromUsage(usage) }
+    func updateUsageCaps(_ usage: [[String: Any]]?) { usageSnapshot = usage }
     /// Live host resource readings keyed by host name (`"local"` or SSH host), from dash.py / term_bridge.py.
     @Published var hostMetrics: [String: HostMetricsSnapshot] = [:]
     func updateHostMetrics(_ raw: Any?, defaultHost: String = host) {
@@ -398,12 +398,15 @@ final class Core: ObservableObject {
         for (k, v) in parsed { next[k] = v }
         if next != hostMetrics { hostMetrics = next }
     }
-    func isLocallyCapped(_ harness: String, now: Date = Date()) -> Bool {
+    func isLocallyCapped(_ harness: String, model: String? = nil, now: Date = Date()) -> Bool {
         if let until = localLimitUntil[harness], until > now { return true }
-        return usageCappedHarnesses.contains(harness)
+        if let model, let until = localLimitUntil["\(harness):\(model)"], until > now { return true }
+        return cappedHarnessesFromUsage(usageSnapshot, now: now.timeIntervalSince1970).contains(harness)
     }
-    func recordLocalLimit(_ harness: String, now: Date = Date()) { localLimitUntil[harness] = now.addingTimeInterval(300) }
-    func clearLocalLimit(_ harness: String) { localLimitUntil.removeValue(forKey: harness) }
+    func recordLocalLimit(_ harness: String, model: String? = nil, now: Date = Date()) {
+        localLimitUntil = localLimitUntil.filter { $0.value > now }
+        localLimitUntil[model.map { "\(harness):\($0)" } ?? harness] = now.addingTimeInterval(300)
+    }
     @Published var designParallel = ud.object(forKey: "designParallel") as? Int ?? 3 { didSet { ud.set(designParallel, forKey: "designParallel") } }
     @Published var context = 0 { didSet { ud.set(context, forKey: meterKeys.context) } }  // init reads this chat's
     @Published var window = 0 { didSet { ud.set(window, forKey: meterKeys.window) } }  // 0: unknown, the meter shows tokens only

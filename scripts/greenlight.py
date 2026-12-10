@@ -100,7 +100,7 @@ DEFAULTS = {
     "bins": {},                       # CLI paths when they're off the PATH greenlight runs with, e.g. {"wt": "~/tools/wt"}; see bins.py
                                       # (an agent's harnesses.<h>.bin wins over bins.<h>)
     "harnesses": {},                  # per agent: {"bypass": true} for full access, {"bin": path}, {"model": id} its default model; see harness.py
-    "model_fallbacks": {},            # per slot (chat/page/suggest/auto/decide) or per harness fallback model+effort specs; see harness.py
+    "model_fallbacks": {},            # per slot (chat/page/suggest/auto/decide/dispatch/bughunt/review) or per harness; see harness.py
     "llm_harness": "claude",          # runs the dashboard's own LLM calls (design, suggestions)
     "merge_method": "merge",          # merge | squash | rebase
     "auto_stack": False,              # a stacked MR whose parent merged: greenlight retargets it and dispatches its rebase (stacks.py);
@@ -3057,7 +3057,8 @@ def screen(ws, terminals):
             seen["idle_complete"] = bool(idle_prompt and completed)
     ws["agent"]["screen"] = {k: seen[k] for k in ("state", "prob", "provider")}
     if seen["state"] == "rate_limited" and seen["prob"] >= SURE:
-        note_limit(agent_type or terms[0].get("agentIdentity"), [str(x) for x in lines], terms[0].get("lastOutputAt"), terms[0].get("handle") or "")
+        note_limit(agent_type or terms[0].get("agentIdentity"), lines, terms[0].get("lastOutputAt"),
+                   terms[0].get("handle") or "", model=ws["agent"].get("model"))
     if seen.get("ask"):
         ws["agent"]["asking"] = seen["ask"]
     else:
@@ -3065,7 +3066,7 @@ def screen(ws, terminals):
     return seen
 
 
-def note_limit(agent, lines, out_ms=None, pane=""):
+def note_limit(agent, lines, out_ms=None, pane="", *, model=None):
     """An agent's screen says it is out of quota: record it (harness_limits), so every pick skips it until the reset the
     screen names (agy's "Resets in 58h32m9s"), not only this workspace's handoff. Reading the same screen again each scan
     never pushes the reset back (harness_limits.note_screen_limit, which reads only the limit line and what follows)."""
@@ -3075,7 +3076,7 @@ def note_limit(agent, lines, out_ms=None, pane=""):
         return
     secs = out_ms / 1000 if isinstance(out_ms, int | float) and not isinstance(out_ms, bool) else 0
     with contextlib.suppress(Exception):  # an unwritable limits file never fails a scan
-        harness.note_screen_limit(agent, "\n".join(lines), printed=secs if 0 < secs <= time.time() else None, pane=pane)
+        harness.note_screen_limit(agent, "\n".join(lines), printed=secs if 0 < secs <= time.time() else None, pane=pane, model=model)
 
 
 def handoff_agent(now):
@@ -3814,6 +3815,7 @@ def workspace_row(w, branch, forge, project, backfills):
         "comment": comment,
         "pinned": w.get("isPinned"), "linked_mr": linked,
         "agent": {"state": ag.get("state", "none"), "type": canonical_agent(ag.get("agentType")),
+                  **({"model": ag["model"]} if isinstance(ag.get("model"), str) and ag["model"] else {}),
                   # any outside agent, even behind our own (an auto-merge must not land under it)
                   **({"external": True, "since": ext.get("stateStartedAt"), "ext_type": canonical_agent(ext.get("agentType"))}
                      if (ext := next((a for a in w.get("agents") or [] if a.get("external")), None)) else {}),

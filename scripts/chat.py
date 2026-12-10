@@ -1368,6 +1368,13 @@ def _finalize_run(p, sid, state, engine, norm, defer_done, stderr_buf):
         if not scope_current_unlocked():
             return sid, "Stopped"
     done = state["done"]
+    cli_error = "\n".join(filter(None, (str(norm.error or ""), "".join(stderr_buf).strip())))
+    if not done and p.returncode in (-15, 143):  # SIGTERM from `chat.py stop`
+        return sid, "Stopped"
+    if not done and harness.fallback_reason(cli_error):  # some harnesses omit the final event or exit 0 after a provider error
+        return sid, cli_error
+    if not done and not p.returncode and state.get("input_closed"):
+        return sid, "model closed its input before reading the prompt"
     if not done and not p.returncode:  # opencode has no final event: its clean exit is the done
         if sid:
             session(engine, sid)
@@ -1378,10 +1385,9 @@ def _finalize_run(p, sid, state, engine, norm, defer_done, stderr_buf):
             emit(**event)
         done, norm.reply = True, norm.text
     if not done and p.returncode:
-        if p.returncode in (-15, 143):  # SIGTERM from `chat.py stop`
-            return sid, "Stopped"
-        return sid, "".join(stderr_buf).strip() or f"exit {p.returncode}"
+        return sid, cli_error or f"exit {p.returncode}"
     if state["failed_done"]:
+        norm.error = cli_error
         return sid, "model failed"
     return (None if done else sid), None  # done: its session is saved already
 
@@ -1467,10 +1473,15 @@ def run(cmd, engine, text, norm, check=False, guard=None, defer_done=False):
 
     old_handlers = _install_run_signals(_kill_child)
     assert p.stdin is not None and p.stdout is not None
+    input_closed = False
     try:
         try:
             p.stdin.write(text)
             p.stdin.close()
+        except BrokenPipeError:  # a CLI can report its quota and exit before it reads the prompt
+            input_closed = True
+            with contextlib.suppress(OSError):
+                p.stdin.close()
         except (OSError, ValueError):  # Clear may terminate the registered child before it reads the prompt
             with contextlib.suppress(OSError):
                 p.stdin.close()
@@ -1478,6 +1489,7 @@ def run(cmd, engine, text, norm, check=False, guard=None, defer_done=False):
             return None, "Stopped"
         _start_scope_watcher(p, _kill_child)
         sid, state, early = _stream_run_stdout(p, engine, norm, check, guard, defer_done, _kill_child)
+        state["input_closed"] = input_closed
         if early is not None:
             return sid, early
         p.wait()
@@ -1886,7 +1898,7 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind)
 
 def _attempt_err_text(err, norm):
     if err == "model failed" and isinstance(getattr(norm, "pending_done", None), dict):
-        return str(norm.pending_done.get("text") or "")
+        return "\n".join(filter(None, (str(norm.pending_done.get("text") or ""), str(norm.error or ""))))
     return str(err or "")
 
 
@@ -1951,15 +1963,15 @@ def _run_chat_attempt(
 def _chat_candidates(model, effort, compact):
     primary_engine, primary_model = harness.route(model)
     if compact or TURN.get("allow"):  # approvals are scoped to Claude; never fail over to another provider
-        return [(primary_engine, primary_model, None if compact else effort)], {}, False
+        return [(primary_engine, primary_model, None if compact else effort)], False
     chain = harness.fallback_chain(model, effort, fallbacks=TURN.get("fallbacks"), slot="chat")
     ordered, skipped = harness.order_by_availability(chain)
-    proactive = ordered[0][0] != chain[0][0]
+    proactive = bool(ordered and chain[0] in skipped)
     if proactive:
-        why = skipped.get(chain[0][0], "usage_cap")
+        why = skipped[chain[0]]
         emit(e="fallback", **{"from": chain[0][0]}, engine=ordered[0][0], model=ordered[0][1] or "default", reason=why)
         harness._emit_fallback(chain[0][0], ordered[0][0], ordered[0][1], why)
-    return ordered, skipped, proactive
+    return ordered, proactive
 
 
 def _reset_stream_for_fallback(norm):
@@ -1980,25 +1992,28 @@ def _run_chat_candidates(ordered, proactive, text, msg, prompt, compact, verbose
         TURN.update(harness=engine, model=cand_model, t=time.monotonic())
         if reservation and not reservation_current(*reservation):
             return engine, None, None, norm, None, {"e": "done", "ok": False, "text": "Stopped", "context": 0, "window": None, "ms": None}
+        started = time.time()
         sid = session(engine)
         key = f"{engine}:{sid or 'new'}"
         seen = seen_load(key) if not compact else None
-        handoff = "(Primary provider reached its usage cap; you are answering as the configured fallback.)\n\n" if (idx > 0 or proactive) and not compact else ""
+        handoff = ("(You are continuing this turn as the configured fallback. Check current workspace state "
+                   "before repeating any actions from an earlier attempt.)\n\n") if idx > 0 or proactive else ""
         cand_text = text if compact else wrap(done_note(TURN.get("done")) + stale_note + handoff + board_note(msg, key, seen, request_snapshot))
         new_sid, err, norm, seen_override, missing_bin, unusable = _run_chat_attempt(
             engine, cand_model, cand_effort, sid, cand_text, prompt, compact, verbose, stored, guard, wrap, msg, request_snapshot, stale_note, handoff)
         if seen_override is not None:
             seen = seen_override
         if not err:
-            harness.clear_limit(engine)
+            harness.clear_limit(engine, cand_model, started=started)
             return engine, new_sid, None, norm, seen, None
         if err == "another turn running":
             return engine, new_sid, err, norm, seen, dict(e="done", ok=False, text="Another message is still running in this chat.", context=0, window=None, ms=None)
         err_text = _attempt_err_text(err, norm)
-        why = harness.fallback_reason(err_text, missing=missing_bin) or ("unavailable" if unusable and idx > 0 else None)
+        why = harness.fallback_reason(err_text, missing=missing_bin) or ("unavailable" if unusable else None)
         if why == "rate_limit":
             harness.record_limit(engine, err_text, model=cand_model)
-        if why and idx + 1 < len(ordered):
+            ordered[idx + 1:], _ = harness.order_by_availability(ordered[idx + 1:])
+        if why and not norm.shells and idx + 1 < len(ordered):
             _reset_stream_for_fallback(norm)
             nxt_engine, nxt_model, _ = ordered[idx + 1]
             emit(e="fallback", **{"from": engine}, engine=nxt_engine, model=nxt_model or "default", reason=why)
@@ -2012,7 +2027,10 @@ def _run_chat_candidates(ordered, proactive, text, msg, prompt, compact, verbose
 
 def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, files=None, reservation=None):
     stale_note = str(TURN.pop("stale_note", "") or "")
-    ordered, _, proactive_switch = _chat_candidates(model, effort, compact)
+    ordered, proactive_switch = _chat_candidates(model, effort, compact)
+    if not ordered:
+        return {"e": "done", "ok": False, "text": "All configured chat models are at their usage limits.",
+                "context": 0, "window": None, "ms": None}
     engine, model, _ = ordered[0]
     TURN.update(harness=engine, model=model, t=time.monotonic())
     stored = []
