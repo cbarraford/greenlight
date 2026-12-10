@@ -289,7 +289,8 @@ def test_a_held_lock_keeps_the_cached_layout_after_the_wait(gl_home, monkeypatch
     with dash._page_lock("ws") as held:  # another run is designing this workspace
         assert held is True
         out, calls, ev = _page(_puck(step="review"))
-    assert calls == 0 and out["layout"] == LAYOUT and "stale" not in out and "error" not in out
+    # stale: the page shows "updating…" and asks again, not the old layout as if it were the new one's
+    assert calls == 0 and out["layout"] == LAYOUT and out["stale"] is True and "error" not in out
     assert (ev["op"], ev["result"]) == ("stale", "busy") and isinstance(ev["lock_secs"], int | float)
     _, calls, _ = _page(_puck(step="review"))  # released: the next run designs
     assert calls == 1

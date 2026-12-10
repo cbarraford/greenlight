@@ -4403,7 +4403,7 @@ test("a page opens quick: a stale reply paints the cached layout and asks the de
   assert.deepEqual([(await posts(page, "page")).at(-1).quick, (await posts(page, "page")).at(-1).fresh], [false, true]);
 });
 
-test("page-sig-too-broad: an agent turn, an owner or a state lift neither refetches nor redesigns an open page; a step, an MR state, a verdict or an attempt does", async page => {
+test("page-sig-too-broad: an agent turn, an owner or a state lift refetches an open page's facts quick (Activity follows) but never redesigns it; a step, an MR state, a verdict or an attempt does", async page => {
   const base = puck("plan-a", "Alpha", "idle");
   const snapWith = over => ({...SNAP, pucks: [{...base, ...over}, SNAP.pucks[1]]});
   await page.evaluate(s => window.mc.update(s), snapWith({}));
@@ -4411,12 +4411,22 @@ test("page-sig-too-broad: an agent turn, an owner or a state lift neither refetc
   let sent = await posts(page, "page");
   await page.evaluate(r => window.mc.page({name: "plan-a", req: r, designed: 1, facts: {history: []}, layout: {tiles: []}}), sent.at(-1).req);
   const n = sent.length;
-  for (const over of [{agent: {...base.agent, state: "working"}, state: "working"}, {owner: "me", state: "raised"},
-                      {agent: {...base.agent, state: "waiting"}, state: "needs", was: "working"}, {owner: "ci", agent: {...base.agent, state: "idle"}}]) {
-    await page.evaluate(s => window.mc.update(s), snapWith(over));
-    assert.equal((await posts(page, "page")).length, n, `no refetch for ${JSON.stringify(over)}`);
-  }
   let i = n;
+  const moves = [{agent: {...base.agent, state: "working"}, state: "working"}, {owner: "me", state: "raised"},
+                 {agent: {...base.agent, state: "waiting"}, state: "needs", was: "working"}, {owner: "ci", agent: {...base.agent, state: "idle"}}];
+  for (const [k, over] of moves.entries()) {
+    await page.evaluate(s => window.mc.update(s), snapWith(over));
+    sent = await posts(page, "page");
+    assert.equal(sent.length, ++i, `a facts refetch for ${JSON.stringify(over)}`);
+    assert.deepEqual([sent.at(-1).quick, sent.at(-1).fresh], [true, false], "quick: no designer");
+    const commits = [{ts: 100 + k, subject: `local commit ${k}`}];
+    await page.evaluate(([r, c]) => window.mc.page({name: "plan-a", req: r, designed: 1, facts: {history: [], git: {commits: c}}, layout: {tiles: []}}), [sent.at(-1).req, commits]);
+    assert.equal((await posts(page, "page")).length, i, "a hit asks the designer nothing");
+    assert.match(await page.textContent("#main"), new RegExp(`local commit ${k}`), "Activity shows the agent's newest commit");
+  }
+  // the same snapshot again asks nothing
+  await page.evaluate(s => window.mc.update(s), snapWith(moves.at(-1)));
+  assert.equal((await posts(page, "page")).length, i);
   for (const over of [{step: "review"}, {step: "review", mr: {state: "opened", iid: 1}}, {step: "review", mr: {state: "opened", iid: 1, verify: {verdict: "pass", round: 1}}},
                       {step: "review", mr: {state: "opened", iid: 1, verify: {verdict: "pass", round: 1}}, attempts: {count: 2}}]) {
     await page.evaluate(s => window.mc.update(s), snapWith(over));
@@ -4454,11 +4464,16 @@ test("an open page's MR facts follow the snapshot: CI failing as the agent takes
   assert.equal((await posts(page, "page")).length, n + 1, "a hit asks the designer nothing");
   assert.equal(await page.evaluate(() => ui.page.loading), false);
   assert.match(await page.textContent("#main"), /1 failed/);
-  // the same snapshot again (an agent turn on top) asks nothing more
-  await page.evaluate(s => window.mc.update(s), snapWith({owner: "agent", state: "working", agent: {...base.agent, state: "working"}, mr: {pipeline: "failed"}}));
+  // the same snapshot again asks nothing more
+  await page.evaluate(s => window.mc.update(s), snapWith({owner: "agent", state: "queued", mr: {pipeline: "failed"}}));
   assert.equal((await posts(page, "page")).length, n + 1);
+  // the agent's turn on top asks for the facts once, quick (its commits and history)
+  await page.evaluate(s => window.mc.update(s), snapWith({owner: "agent", state: "working", agent: {...base.agent, state: "working"}, mr: {pipeline: "failed"}}));
+  sent = await posts(page, "page");
+  assert.deepEqual([sent.length, sent.at(-1).quick], [n + 2, true]);
+  await page.evaluate(([r, f]) => window.mc.page({name: "plan-a", req: r, designed: 1, facts: f, layout: {tiles: []}}), [sent.at(-1).req, jobs("failed")]);
   // a push, an approval, a new thread, conflicts: each asks for the facts once
-  let i = n + 1, at = {pipeline: "failed"};
+  let i = n + 2, at = {pipeline: "failed"};
   for (const m of [{sha: "bbb222", pipeline: "running"}, {approvals: 1}, {threads: 1, threads_total: 3}, {conflicts: true}]) {
     at = {...at, ...m};
     await page.evaluate(s => window.mc.update(s), snapWith({owner: "agent", state: "working", mr: at}));
