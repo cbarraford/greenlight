@@ -292,3 +292,50 @@ def test_ws_state_activity_cap_used_consistently():
     assert isinstance(ws_state.CAPS.get("activity"), int) and ws_state.CAPS["activity"] >= 40
     dash_src = _read("scripts/dash.py")
     assert 'ws_state.CAPS["activity"]' in dash_src
+
+
+# Every place that lists *all* harnesses, so adding one to harness.H fails here with each site it still misses
+# (the harness skill, .claude/skills/harness/SKILL.md, walks through them). Lists that hold a subset by design
+# (bughunt's review-safe set, session_reaper.TRANSCRIPTS, llmInvocation's three, ...) are not here.
+_HARNESS_LIST_SITES = [  # (file, regex whose group 1 holds the list, names it may leave out)
+    ("scripts/harness.py", r"perms = \{(.*?)\}\[name\]", ()),  # argv's toolless permissions
+    ("scripts/dash.py", r"agent_label = \{(.*?)\}", ()),
+    ("scripts/ade_basement.py", r"osc_app in \((.*?)\)", ()),
+    ("scripts/uitest.py", r"stub_harnesses = .*? in \((.*?)\)\}", ()),
+    ("app/Sources/App.swift", r'd\["harness"\] as\? String, \[(.*?)\]\.contains', ()),
+    ("app/Sources/ModelCatalog.swift", r"^let models = \[(.*?)\]$", ("claude",)),  # each harness's "default" entry
+    ("app/Sources/ModelCatalog.swift", r"let knownHarnesses: Set<String> = \[(.*?)\]", ()),
+    ("app/Sources/ModelCatalog.swift", r"let harnessFallbackOrder = \[(.*?)\]", ()),
+    ("app/Sources/ModelCatalog.swift", r"func harnessDisplayName\((.*?)^\}", ()),
+    ("app/dashboard.html", r"const HARNESS = \{(.*?)\};", ()),
+    ("app/terminal.html", r"const KNOWN_AGENTS = new Set\(\[(.*?)\]\)", ()),
+    ("app/terminal.html", r"const RESUME_ALLOW = new Set\(\[(.*?)\]\)", ()),
+]
+
+
+def test_every_harness_list_names_every_harness():
+    import ade_basement
+    import external
+    import greenlight
+    import harness
+    import harness_limits
+    import last_agent
+    import orchestrate
+    import osc
+    import usage
+
+    names = set(harness.H)
+    missing = []
+    for label, have in [("harness.CONTINUE", harness.CONTINUE), ("harness_limits.KNOWN_HARNESSES", harness_limits.KNOWN_HARNESSES),
+                        ("last_agent.HARNESSES", last_agent.HARNESSES), ("last_agent.CMDS", last_agent.CMDS),
+                        ("orchestrate.AGENT_TOKENS", orchestrate.AGENT_TOKENS), ("greenlight._KNOWN_AGENTS", greenlight._KNOWN_AGENTS),
+                        ("external.AGENTS", external.AGENTS), ("osc.RESUME_ALLOWLIST", osc.RESUME_ALLOWLIST),
+                        ("diag._AGENT_CLIS", diag._AGENT_CLIS), ("usage.NAMES", usage.NAMES), ("usage.SOURCES", usage.SOURCES)]:
+        missing += [f"{label}: {h}" for h in sorted(names - set(have))]
+    missing += [f"ade_basement.agent_type: {h}" for h in sorted(names) if ade_basement.agent_type("", h) != h]
+    for rel, pattern, skip in _HARNESS_LIST_SITES:
+        m = re.search(pattern, _read(rel), re.S | re.M)
+        assert m, f"{rel}: anchor {pattern!r} no longer matches; point _HARNESS_LIST_SITES at the list's new spot"
+        missing += [f"{rel} /{pattern}/: {h}" for h in sorted(names - set(skip))
+                    if not re.search(rf"(?<![\w-]){re.escape(h)}(?![\w-])", m.group(1))]
+    assert not missing, "harness lists missing a harness:\n  " + "\n  ".join(missing)

@@ -430,7 +430,7 @@ def config_shape():
         elif k in ("merge_method", "llm_harness") and isinstance(v, str) and token(v):
             shape[k] = v
         elif k == "agents" and isinstance(v, list):
-            shape[k] = [a for a in v if a in ("claude", "codex", "opencode", "pi", "gemini", "agy")]
+            shape[k] = [a for a in v if a in _AGENT_CLIS]
         else:
             shape[k] = type(v).__name__
     return shape
@@ -488,7 +488,7 @@ def crashes(after, n=5):
     return out
 
 
-_AGENT_CLIS = frozenset({"claude", "codex", "opencode", "pi", "gemini", "agy"})
+_AGENT_CLIS = ("claude", "codex", "opencode", "pi", "gemini", "agy")  # harness.H's names (tests/test_contracts.py checks)
 
 
 def _harness_bin_override(name):
@@ -559,7 +559,7 @@ def doctor(quick=False):
     except (OSError, ValueError, AttributeError):
         agents = ["claude"]
     for a in agents if isinstance(agents, list) else []:
-        if a in ("claude", "codex", "opencode", "pi", "gemini", "agy"):
+        if a in _AGENT_CLIS:
             add(f"agent_{a}", _cli(a))
     with contextlib.suppress(OSError):
         free = shutil.disk_usage(home() if home().exists() else Path.home()).free / 1e9
@@ -772,7 +772,7 @@ def summary(after, events=None):
         "env": {"os": platform.system(), "os_release": platform.release(), "python": platform.python_version(),
                 "ade": ade_name(),
                 "clis": {c: _cli(c)
-                         for c in ("glab", "gh", "wt", "claude", "codex", "opencode", "pi", "gemini", "agy")}},
+                         for c in ("glab", "gh", "wt", *_AGENT_CLIS)}},
         "config": config_shape(),
         "events": len(events),
         "errors_1h": sum(failed(e) for e in events if e.get("ts", 0) > now - 3600),
