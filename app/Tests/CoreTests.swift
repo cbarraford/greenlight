@@ -2153,6 +2153,11 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           && attach.contains("set -g status off") && !attach.contains("attach -r"))
     check("pane: a plain shell cds itself into the folder, as tmux skips -c once its server's own cwd is gone",
           attach.hasSuffix(" " + shellQuote("cd '") + "\"$PWD\"" + shellQuote("' 2>/dev/null || cd; ") + shellQuote("exec $SHELL -l")))
+    let beside = delegate.paneCmd(session: "mc-new", cwd: "/w/agent", on: "local", from: "mc-src")
+    check("pane: a new tab or split beside a pane (from) asks tmux for that pane's folder after the workspace's cd, before tmux starts; a bad name asks nothing",
+          beside.contains("cd '/w/agent' 2>/dev/null || cd; d=$(\(App.tmux) display-message -p -t '=mc-src:' '#{pane_current_path}' 2>/dev/null)")
+          && beside.components(separatedBy: "display-message").count == 2 && !attach.contains("display-message")
+          && App.inheritCd(from: "") == "" && App.inheritCd(from: "x; rm -rf ~") == "" && App.inheritCd(from: "mc-a b") == "")
     check("pane: closing a tab ends its own tmux session, never an agent's it attached (keep) nor one another pane shows",
           App.closeEnds(["cmd": "close"], session: "mc-shell", held: { _ in false })
           && !App.closeEnds(["cmd": "close", "keep": true], session: "mc-agent", held: { _ in false })
@@ -2217,6 +2222,16 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             _ = login("\(sock) run-shell 'ulimit -n' > \(shellQuote(dir + "/lim"))")
             let lim = (try? String(contentsOfFile: dir + "/lim", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             check("pane: the tmux server a pane starts gets at least 8192 open files (got \(lim))", lim == "unlimited" || (Int(lim) ?? 0) >= 8192)
+            // ⌘T / ⌘D beside a pane that cd'd away: the new shell starts in that pane's live folder; an unknown session, the workspace's
+            let deep = dir + "/deep"; try? FileManager.default.createDirectory(atPath: deep, withIntermediateDirectories: true)
+            _ = login("\(sock) new-session -d -s mc-unit-src -c \(shellQuote(deep))")
+            let at = { (from: String) -> String in
+                _ = login("cd \(shellQuote(dir)); " + App.inheritCd(from: from).replacingOccurrences(of: App.tmux, with: sock) + "pwd > \(shellQuote(dir + "/at"))")
+                return (try? String(contentsOfFile: dir + "/at", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            }
+            let inherited = at("mc-unit-src"), fallback = at("mc-unit-gone")
+            check("pane: beside a pane in another folder the new shell starts there (\(inherited)); beside a session this host lacks, in the workspace's (\(fallback))",
+                  inherited.hasSuffix("/gl-unit-run-\(getpid())/deep") && fallback.hasSuffix("/gl-unit-run-\(getpid())"))
         }
         _ = login("\(sock) kill-server 2>/dev/null")
         check("pane: the long-run check's tmux server is gone", [1, 127].contains(login("\(sock) has-session 2>/dev/null")))  // not -1: couldn't ask

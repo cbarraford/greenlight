@@ -1063,7 +1063,7 @@ const offscreen = new IntersectionObserver(es => es.forEach(({target: {_p: p}, i
 function idleOffscreen(p, host){ host._p = p; offscreen.observe(host) }
 
 // a pane: one terminal on one pty, with a header that shows once its tab is split
-function newPane(tab, cmd, session = sid()){
+function newPane(tab, cmd, session = sid(), from){  // from: the pane whose live folder a new shell starts in (inheritFrom)
   const id = ++seq, box = el("div", "pane"), head = el("div", "ph"), host = el("div", "t");
   box.append(head, host);
   const t = new GhosttyWeb.Terminal({fontSize: px,
@@ -1074,7 +1074,7 @@ function newPane(tab, cmd, session = sid()){
   t.focus = () => { if (!t.element) return; t.element.focus(); const was = document.activeElement; setTimeout(() => { if ([was, document.body].includes(document.activeElement)) t.element?.focus() }) };
   const fit = new GhosttyWeb.FitAddon();
   t.loadAddon(fit);
-  const p = {id, session, t, fit, box, head, tab, title: "", bell: false, dec: new TextDecoder()};
+  const p = {id, session, t, fit, box, head, tab, title: "", bell: false, dec: new TextDecoder(), ...from ? {from} : {}};
   panes.set(id, p); (tab._panes ||= []).push(p); box._p = p;
   box.addEventListener("mousedown", () => { if (p.tab.focus !== p) focusPane(p) });
   head.addEventListener("mousedown", e => paneDrag(e, p));  // a split pane by its header to the strip: its own tab again
@@ -1105,7 +1105,7 @@ function newPane(tab, cmd, session = sid()){
     // macOS holds 1024 bytes and drops the rest, Enter too. Longer (an agent's brief): the pane's session runs it (paneCmd's run),
     // sent again by a reconnect until paneCmd says it has it (RUN_MARK).
     if (cmd && new TextEncoder().encode(cmd).length > 1000) p.run = cmd;
-    post(openMsg(p));
+    post(openMsg(p)); delete p.from;  // only its first open: a reconnect or restore attaches its own session
     if (cmd && !p.run) post({cmd: "in", id, d: cmd + "\r"});
   }};
 }
@@ -1367,12 +1367,17 @@ function reconnect(p, manual){
   p.aliveT = setTimeout(() => { if (panes.has(p.id) && !p.dead) p.reconnN = 0 }, 5000);  // stable connection resets backoff (not ssh stderr)
   post(openMsg(p));
 }
-function openMsg(p){ return {cmd: "open", id: p.id, session: p.session, ws: p.tab.ws, cols: p.t.cols, rows: p.t.rows, ...p.run ? {run: p.run} : {}} }
+function openMsg(p){ return {cmd: "open", id: p.id, session: p.session, ws: p.tab.ws, cols: p.t.cols, rows: p.t.rows, ...p.run ? {run: p.run} : {}, ...p.from ? {from: p.from} : {}} }
+// a new shell (⌘T, ⌘D, the + and split buttons, the menus, the palette) in the workspace you're in starts in the folder its pane
+// is in now (the host asks tmux for that session's pane_current_path; none, or another host: the workspace's own folder, as before).
+// Another workspace's tab, an agent's command or an attach to a running session starts where it always has.
+const inheritFrom = (ws, p = cur?.focus) => p && !p.dead && p.tab.ws === ws && SESSION_OK(p.session) ? p.session : undefined;
 function newTab(ws = curWs || acct()?.dir || "", cmd, fresh, session){  // session: attach to one already running (a Basement-made agent)  // a project window's home tab: its default folder. fresh: its own set of tabs (the sidebar's +)
   if (HOMES.includes(ws)) uses[ws] = (uses[ws] || 0) + 1;
+  const from = cmd || session ? undefined : inheritFrom(ws);
   const tab = mkTab(ws, {set: fresh ? undefined : cur?.ws === ws ? cur.set : wsTabs(ws).sort((a, b) => b.used - a.used)[0]?.set});
   shut.delete("win:" + tab.set);  // a new tab never lands in a collapsed window
-  const {p, mount} = newPane(tab, cmd, session);
+  const {p, mount} = newPane(tab, cmd, session, from);
   tab.r.append(p.box); tab.focus = p;
   showOnly(tab);  // lay out at final geometry before mount() so fit() runs once
   mount(); show(tab, true);
@@ -1399,7 +1404,7 @@ function unsplit(p){
 // next, a reordering of some of list's items, into those items' own places: everything else keeps its place (tabs, hostOrder)
 const reslot = (list, next) => { const mine = new Set(next); let k = 0; list.forEach((t, i) => { if (mine.has(t)) list[i] = next[k++] }) };
 function split(p, down, session, {focus = true} = {}){
-  const {p: n, mount} = newPane(p.tab, undefined, session);
+  const {p: n, mount} = newPane(p.tab, undefined, session, session ? undefined : inheritFrom(p.tab.ws, p));
   wrapPane(p, n.box, down, false); mount();
   if (focus) focusPane(n); else { render(); inSight(p.tab) }  // the split ends a zoom: the panes it hid draw in the next frame
   if (p.tab === cur) refit(p.tab);

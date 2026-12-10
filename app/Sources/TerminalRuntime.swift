@@ -637,7 +637,7 @@ final class TermBridgePool {
     }
 
     func open(id: String, host targetHost: String, session: String, cwd: String, cols: Int, rows: Int, run: String,
-              hooks: PaneHooks) -> Bool {
+              from: String = "", hooks: PaneHooks) -> Bool {
         let key = Self.hostKey(targetHost)
         guard let b = bridges[key], b.ready else {
             ensure(targetHost)
@@ -645,7 +645,7 @@ final class TermBridgePool {
         }
         b.panes[id] = hooks
         paneBridge[id] = b
-        b.send(["op": "open", "id": id, "session": session, "cwd": cwd, "cols": cols, "rows": rows, "run": run])
+        b.send(["op": "open", "id": id, "session": session, "cwd": cwd, "cols": cols, "rows": rows, "run": run, "from": from])
         return true
     }
 

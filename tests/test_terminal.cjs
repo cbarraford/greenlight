@@ -348,6 +348,37 @@ test("⌘W, ⌘Q, ⌘M… reach the app's menu: the terminal doesn't swallow the
   assert.deepEqual(eat, []); assert.deepEqual(page._errs, []);
 });
 
+test("a new tab or split starts in the active pane's folder: every way of making one names that pane's session (from); another workspace, an agent or a reconnect doesn't", async page => {
+  page = await boot(page.context().browser());
+  const open = async () => (await posts(page, "open")).pop(), focused = () => page.evaluate(() => cur.focus.session);
+  const made = async (how, go) => { const was = await focused(), n = (await posts(page, "open")).length; await go(); await page.waitForTimeout(150);
+    const o = await open(); assert.equal((await posts(page, "open")).length, n + 1, how + ": one pane opened");
+    assert.equal(o.from, was, how + ": starts where the pane it came from is"); assert.equal(o.ws, "/w/fix-login", how); assert.notEqual(o.session, was, how); return o };
+  await page.evaluate(() => [...document.querySelectorAll(".ws")].find(r => r._ws === "/w/fix-login").click()); await page.waitForTimeout(150);
+  assert.equal((await open()).from, undefined, "the workspace's first tab: no pane to start from");
+  await made("⌘T", () => page.keyboard.press("Meta+t"));
+  await made("⌘D", () => page.keyboard.press("Meta+d"));
+  await made("⌘⇧D", () => page.keyboard.press("Meta+Shift+d"));
+  await made("the strip's +", () => page.click("#newtab"));
+  await made("the toolbar's split", () => page.click('#tools [title="Split right  ⌘D"]'));
+  await made("a pane head's split down", () => page.evaluate(() => cur.focus.head.querySelector('[title="Split down  ⌘⇧D"]').click()));
+  await made("the tab menu's Split right", async () => { await page.click("#tabs .tab.on", {button: "right"}); await page.click("#menu button:has-text('Split right')") });
+  await made("the workspace card's Terminal", async () => { await page.click("#tree .ws:has-text('fix-login')", {button: "right"}); await page.click("#card button:has-text('Terminal')") });
+  for (const id of ["newTab", "newSet", "splitRight", "splitDown"]) await made("the app's " + id, () => page.evaluate(id => term.runPaletteAction(id), id));
+  const first = await page.evaluate(() => paneOf(cur)[0].session);
+  const r = await page.evaluate(() => paneOf(cur)[0].box.querySelector(".t").getBoundingClientRect().toJSON());
+  await page.mouse.click(r.x + r.width / 2, r.y + r.height / 2); assert.equal(await focused(), first, "a click focuses another pane");
+  const o = await made("a split of the pane you clicked", () => page.keyboard.press("Meta+d"));
+  // a reconnect attaches its own session: no from again
+  await page.evaluate(id => term.exited(id, 255), o.id); await page.evaluate(() => cur.focus.t.input("x", true)); await page.waitForTimeout(100);
+  const again = (await posts(page, "open")).filter(m => m.id === o.id).pop(); assert.equal(again.from, undefined, "a reconnect: no from");
+  // another workspace's tab starts in its own folder, even with a pane open here
+  await page.evaluate(() => [...document.querySelectorAll(".ws")].find(r => r._ws === "/w/widgets").querySelector('[title="New set of tabs here"]').click()); await page.waitForTimeout(150);
+  let x = await open(); assert.equal(x.ws, "/w/widgets"); assert.equal(x.from, undefined, "another workspace: its own folder");
+  await page.evaluate(() => newTab(curWs, "claude")); x = await open(); assert.equal(x.from, undefined, "an agent's command starts at the workspace's folder");
+  assert.deepEqual(page._errs, []);
+});
+
 test("a workspace's + starts its own set of tabs; ⌘T adds to the set you're in; the layout keeps the sets", async page => {
   page = await boot(page.context().browser());
   const plus = () => page.evaluate(() => [...document.querySelectorAll(".ws")].find(r => r._ws === "/w/fix-login").querySelector('[title="New set of tabs here"]').click());

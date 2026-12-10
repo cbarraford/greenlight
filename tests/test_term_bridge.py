@@ -1046,3 +1046,71 @@ def test_new_terminals_open_in_their_dir_when_the_servers_own_cwd_is_gone(tmp_pa
             proc.terminate()
             proc.wait(timeout=3)
         subprocess.run([*tmux, "kill-server"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _open_and_wait(proc: subprocess.Popen[bytes], msg: dict[str, Any]) -> None:
+    _send_cmd(proc, {"op": "open", "cols": 80, "rows": 24, **msg})
+    while True:
+        ev = _read_event(proc)
+        assert ev is not None, f"no opened for {msg['id']}"
+        if ev.get("e") == "opened" and ev.get("id") == msg["id"]:
+            return
+
+
+def _pane_path(sock: str, session: str) -> str:
+    deadline = time.monotonic() + 4.0
+    out = ""
+    while time.monotonic() < deadline:
+        r = subprocess.run(["tmux", "-L", sock, "display-message", "-p", "-t", f"={session}:", "#{pane_current_path}"],
+                           capture_output=True, text=True, timeout=5)
+        out = r.stdout.strip()
+        if out:
+            return os.path.realpath(out)
+        time.sleep(0.05)
+    return out
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="no tmux")
+def test_open_from_a_pane_starts_in_its_live_folder(tmp_path):
+    """A new tab/split (`from`: the active pane's session) starts where that pane's shell has cd'd to; an unknown session,
+    a folder that's gone, or none falls back to the workspace's own folder; the warm standby stays at the workspace's."""
+    sock = f"gl-tb-from-{os.getpid()}"
+    ws = tmp_path / "ws"
+    sub = ws / "deep" / "er"
+    sub.mkdir(parents=True)
+    env = os.environ.copy()
+    env.update(GREENLIGHT_HOME=str(tmp_path / "gl-home"), GREENLIGHT_TMUX_SOCKET=sock, SHELL="/bin/sh", PS1="$ ", ENV="/dev/null")
+    proc = subprocess.Popen([sys.executable, str(ROOT / "scripts/term_bridge.py")],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    try:
+        assert (_read_event(proc) or {}).get("tmux") is True
+        _send_cmd(proc, {"op": "config", "tmux_opts": ["set -g status off"], "hooks": []})
+        _open_and_wait(proc, {"id": "0:1", "session": "mc-src", "cwd": str(ws)})
+        assert _pane_path(sock, "mc-src") == os.path.realpath(ws)
+        _send_cmd(proc, {"op": "in", "id": "0:1", "d": base64.b64encode(f"cd {shlex.quote(str(sub))}\r".encode()).decode()})
+        deadline = time.monotonic() + 4.0
+        while _pane_path(sock, "mc-src") != os.path.realpath(sub) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert _pane_path(sock, "mc-src") == os.path.realpath(sub)
+
+        _open_and_wait(proc, {"id": "0:2", "session": "mc-new", "cwd": str(ws), "from": "mc-src"})
+        assert _pane_path(sock, "mc-new") == os.path.realpath(sub), "a new pane starts in the active pane's live folder"
+        _open_and_wait(proc, {"id": "0:3", "session": "mc-other", "cwd": str(ws), "from": "mc-nothere"})
+        assert _pane_path(sock, "mc-other") == os.path.realpath(ws), "no such session on this host: the workspace's folder"
+        _open_and_wait(proc, {"id": "0:4", "session": "mc-bad", "cwd": str(ws), "from": "x; rm -rf /"})
+        assert _pane_path(sock, "mc-bad") == os.path.realpath(ws), "an invalid from is ignored"
+        deadline = time.monotonic() + 3.0
+        while not any(s.startswith("gl-warm-") for s in _tmux_sessions(sock)) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        warm = [s for s in _tmux_sessions(sock) if s.startswith("gl-warm-")]
+        assert warm and _pane_path(sock, warm[0]) == os.path.realpath(ws), "the standby waits in the workspace's folder, not the inherited one"
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=3)
+        subprocess.run(["tmux", "-L", sock, "kill-server"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def test_pane_cwd_without_tmux_or_session_is_empty():
+    pool = term_bridge.StandbyPool(None, "gl-none", {})
+    assert pool.pane_cwd("mc-x") == "" and pool.pane_cwd("") == ""

@@ -282,6 +282,23 @@ class StandbyPool:
         except (OSError, subprocess.SubprocessError):
             return 1
 
+    def pane_cwd(self, session: str) -> str:
+        """The live folder of `session`'s pane (tmux's pane_current_path), or "" when tmux has no such session here."""
+        if not session or not self.tmux_bin:
+            return ""
+        try:
+            r = subprocess.run(
+                [self.tmux_bin, "-L", self.socket, "display-message", "-p", "-t", f"={session}:", "#{pane_current_path}"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=self.env,
+                timeout=2.0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return r.stdout.strip() if r.returncode == 0 else ""
+
     def _list_sessions(self) -> list[str]:
         if not self.tmux_bin:
             return []
@@ -886,7 +903,11 @@ class TermBridge:
             return
         self.pool.wait_pending_kills(session=session, timeout=2.0)
         self._drop_pane(pane_id, emit_exit=False)
-        cwd = resolve_cwd(msg.get("cwd"))
+        home = resolve_cwd(msg.get("cwd"))
+        # a new shell beside a pane (`from`, its session) starts in that pane's live folder; none here or gone: the workspace's
+        src = valid_session(msg.get("from"))
+        live_dir = self.pool.pane_cwd(src) if src and src != session else ""
+        cwd = resolve_cwd(live_dir) if live_dir else home
         cols, rows = clamp_size(msg.get("cols"), msg.get("rows"))
         self.pool.set_size(cols, rows)
         run = sanitize_text(msg.get("run"))
@@ -898,7 +919,7 @@ class TermBridge:
                 self._emit_out(pane_id, mark, mark=True)
             self.send({"e": "opened", "id": pane_id, "warm": warm})
             if not run:
-                self.pool.warm(cwd)
+                self.pool.warm(home)  # the next plain tab opens in the workspace's folder
         except (OSError, ValueError):
             if tmp_file:
                 with contextlib.suppress(OSError):
