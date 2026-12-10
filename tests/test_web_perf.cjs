@@ -103,12 +103,16 @@ test("dashboard: multi-host halves rev short-circuit and body.paused animation p
   const page = await bootDash(browser);
   const p1 = mkPuck("srv-1", { _runHost: "server" });
   const p2 = mkPuck("mac-1", { _runHost: "local", state: "raised", mr: { iid: 21, ref: "!21", state: "opened", title: "Mac" } });
-  const snap = { ts: 3000, scanned: 3000, halves: [{ host: "server", label: "server", ts: 3000, scanned: 3000, rev: 5 }, { host: "local", label: "Mac", ts: 3000, scanned: 3000, rev: 2 }], pucks: [p1, p2] };
+  const snap = { ts: 3000, scanned: 3000, halves: [{ host: "server", label: "server", ts: 3000, scanned: 3000, rev: "a1.f:5" }, { host: "local", label: "Mac", ts: 3000, scanned: 3000, rev: "b2.f:2" }], pucks: [p1, p2] };
   await page.evaluate(s => mc.update(s), snap);
   await page.evaluate(() => { document.querySelector(".cell[data-name='srv-1']").__keep = true });
   // Identical halves revs must short-circuit full render().
   await page.evaluate(s => mc.update({ ...s, ts: 3005, halves: s.halves.map(h => ({ ...h, ts: 3005 })) }), snap);
   assert.equal(await page.evaluate(() => document.querySelector(".cell[data-name='srv-1']")?.__keep === true), true);
+  assert.equal(await page.evaluate(() => ui.lastSnapSig), "halves:server:a1.f:5,local:b2.f:2");
+  // an older host's integer rev restarts at 1 with its stream, so it never stands for the board: the whole snapshot does
+  await page.evaluate(s => mc.update({ ...s, halves: s.halves.map(h => ({ ...h, rev: 5 })) }), snap);
+  assert.equal(await page.evaluate(() => ui.lastSnapSig.startsWith("{")), true);
 
   // body.paused pauses infinite working spinners.
   await page.evaluate(() => document.body.classList.add("paused"));

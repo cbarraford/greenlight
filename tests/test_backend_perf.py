@@ -102,24 +102,28 @@ def test_dash_delta_stream_protocol_and_thumbs_hash(isolated_home, monkeypatch):
     emitted = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
     assert len(emitted) == 7
 
-    assert emitted[0]["kind"] == "full" and emitted[0]["seq"] == 1 and emitted[0]["rev"] == 1 and emitted[0]["basement_rev"] == 1
+    # rev is "<stream process>:<n>": one prefix for the whole stream, n bumped when the board changes
+    boots = {str(f.get("rev", "")).rpartition(":")[0] for f in emitted if "rev" in f}
+    assert len(boots) == 1 and all(boots), boots
+    rev_n = lambda f: int(str(f["rev"]).rpartition(":")[2])  # noqa: E731
+    assert emitted[0]["kind"] == "full" and emitted[0]["seq"] == 1 and rev_n(emitted[0]) == 1 and emitted[0]["basement_rev"] == 1
     assert emitted[0]["pucks"][0]["mr"]["verify"]["thumbs_hash"] == "h1"
     assert "thumbs" in emitted[0]["pucks"][0]["mr"]["verify"]
 
-    assert emitted[1]["kind"] == "heartbeat" and emitted[1]["seq"] == 2 and emitted[1]["rev"] == 1 and emitted[1]["basement_rev"] == 1
+    assert emitted[1]["kind"] == "heartbeat" and emitted[1]["seq"] == 2 and rev_n(emitted[1]) == 1 and emitted[1]["basement_rev"] == 1
     assert "pucks" not in emitted[1] and "basement" not in emitted[1]
     assert emitted[1]["hostMetrics"] == {"cpu": 42}
     assert emitted[1]["pane_events"] == [{"op": "split"}]
 
-    assert emitted[2]["kind"] == "delta" and emitted[2]["seq"] == 3 and emitted[2]["base_seq"] == 2 and emitted[2]["rev"] == 2 and emitted[2]["basement_rev"] == 1
+    assert emitted[2]["kind"] == "delta" and emitted[2]["seq"] == 3 and emitted[2]["base_seq"] == 2 and rev_n(emitted[2]) == 2 and emitted[2]["basement_rev"] == 1
     assert "basement" not in emitted[2]
     assert emitted[2]["pucks"][0]["mr"]["verify"]["thumbs_hash"] == "h1"
     assert "thumbs" not in emitted[2]["pucks"][0]["mr"]["verify"]
 
-    assert emitted[3]["kind"] == "delta" and emitted[3]["seq"] == 4 and emitted[3]["rev"] == 3
+    assert emitted[3]["kind"] == "delta" and emitted[3]["seq"] == 4 and rev_n(emitted[3]) == 3
     assert emitted[3]["pucks"][0]["mr"]["verify"]["thumbs"][0]["data_uri"].endswith("BBBB")
 
-    assert emitted[4]["kind"] == "delta" and emitted[4]["seq"] == 5 and emitted[4]["rev"] == 3 and emitted[4]["basement_rev"] == 2
+    assert emitted[4]["kind"] == "delta" and emitted[4]["seq"] == 5 and rev_n(emitted[4]) == 3 and emitted[4]["basement_rev"] == 2
     assert "pucks" not in emitted[4] and "basement" in emitted[4]
 
     assert "error" in emitted[5]
