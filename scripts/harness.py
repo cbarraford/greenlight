@@ -21,6 +21,9 @@ A model id picks its harness everywhere greenlight takes one (chat, automations,
   <harness>:<model>             that harness, that model: agy:claude-opus-5-5-high, codex:gpt-6-luna, opencode:p/m
   <harness>                     that harness's own default model
 `harness.py models` lists what each installed harness offers, as JSON.
+`harness.py limits` shows each harness's known usage limit; `harness.py limits --clear <harness>` lifts a recorded one
+(say, agy's Claude-model quota out for days while its Gemini one is free), as a successful call would. A full window in
+usage.json isn't recorded, so it stays until its reset (the output says so); a model it doesn't cover still routes.
 """
 import json
 import os
@@ -39,6 +42,7 @@ from typing import Any
 import bins
 import diag
 import greenlight
+import harness_limits
 import worktree_trust
 from greenlight import CONFIG
 from harness_limits import (
@@ -51,10 +55,13 @@ from harness_limits import (
     is_capped as is_capped,
     is_limit_error as is_limit_error,
     is_unavailable_error as is_unavailable_error,
+    limit_lapsed as limit_lapsed,
     limits_status as limits_status,
+    note_screen_limit as note_screen_limit,
     parse_fallback_flags as parse_fallback_flags,
     parse_fallback_spec as parse_fallback_spec,
     record_limit as record_limit,
+    until_text as until_text,
 )
 from worktree_trust import (
     _REVIEW_BRANCH_RE as _REVIEW_BRANCH_RE,
@@ -100,6 +107,16 @@ def canonical(name):
         return name
     low = name.strip().lower()
     return ALIASES.get(low, low) if low in ALIASES or low in H else name
+
+
+def split_capped(order, now=None):
+    """harness_limits.split_capped with Orca's agent names mapped to harness names (antigravity → agy)."""
+    return harness_limits.split_capped(order, now, canonical)
+
+
+def uncapped_first(agents, now=None):
+    """harness_limits.uncapped_first with Orca's agent names mapped to harness names (antigravity → agy)."""
+    return harness_limits.uncapped_first(agents, now, canonical)
 
 
 def harness_of(model):
@@ -648,6 +665,13 @@ if __name__ == "__main__":
         print(json.dumps(route(sys.argv[2])))
     elif sys.argv[1:] == ["limits"]:
         print(json.dumps(limits_status()))
+    elif sys.argv[1:3] == ["limits", "--clear"] and len(sys.argv) == 4 and (h := canonical(sys.argv[3])) in harness_limits.KNOWN_HARNESSES:
+        clear_limit(h)
+        st = limits_status()[h]
+        cleared = harness_limits.recorded_until(h) is None  # an unwritable home leaves it recorded
+        print(json.dumps({"harness": h, "cleared": cleared, **st,
+                          **({"note": "usage.json still shows a window full; it lifts at its reset"} if st["reason"] == "usage_cap" else {})}))
+        sys.exit(0 if cleared else 1)
     else:
         print(__doc__, file=sys.stderr)
         sys.exit(2)

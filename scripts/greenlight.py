@@ -3056,11 +3056,36 @@ def screen(ws, terminals):
                                  r"(?:The (?:fix|changes|work|task)|Everything) (?:is|are) (?:in place|done|complete|ready))\b", visible[-2].strip(), re.I)
             seen["idle_complete"] = bool(idle_prompt and completed)
     ws["agent"]["screen"] = {k: seen[k] for k in ("state", "prob", "provider")}
+    if seen["state"] == "rate_limited" and seen["prob"] >= SURE:
+        note_limit(agent_type or terms[0].get("agentIdentity"), [str(x) for x in lines], terms[0].get("lastOutputAt"), terms[0].get("handle") or "")
     if seen.get("ask"):
         ws["agent"]["asking"] = seen["ask"]
     else:
         ws["agent"].pop("asking", None)
     return seen
+
+
+def note_limit(agent, lines, out_ms=None, pane=""):
+    """An agent's screen says it is out of quota: record it (harness_limits), so every pick skips it until the reset the
+    screen names (agy's "Resets in 58h32m9s"), not only this workspace's handoff. Reading the same screen again each scan
+    never pushes the reset back (harness_limits.note_screen_limit, which reads only the limit line and what follows)."""
+    import harness  # noqa: PLC0415 - it imports this module
+    agent = harness.canonical(agent)
+    if not agent or not isinstance(agent, str):
+        return
+    secs = out_ms / 1000 if isinstance(out_ms, int | float) and not isinstance(out_ms, bool) else 0
+    with contextlib.suppress(Exception):  # an unwritable limits file never fails a scan
+        harness.note_screen_limit(agent, "\n".join(lines), printed=secs if 0 < secs <= time.time() else None, pane=pane)
+
+
+def handoff_agent(now):
+    """The configured agent that takes over from `now` (out of quota): the first other one no known limit holds, else
+    the first other one (the orchestrator waits while every candidate is capped). None when `now` is the only one."""
+    others = [a for a in CONFIG["agents"] if a != now]
+    if not others:
+        return None
+    import harness  # noqa: PLC0415 - it imports this module
+    return harness.uncapped_first(others)[0]
 
 
 def prompt_text(ag):
@@ -3285,9 +3310,8 @@ def agent_overlay(ws, terminals):
     elif seen["state"] == "rate_limited":
         cur_type = canonical_agent(ag.get("type"))
         now = cur_type if cur_type in CONFIG["agents"] else (CONFIG["agents"][0] if CONFIG["agents"] else "agent")
-        others = [a for a in CONFIG["agents"] if a != now]
-        if others:
-            nxt["agent"] = others[0]
+        if nxt_agent := handoff_agent(now):
+            nxt["agent"] = nxt_agent
             nxt["action"] += f" [{now} out of tokens: dispatch with {nxt['agent']}]"
         else:
             nxt.update(owner="me", action=f"{now} out of tokens in {h}: wait for reset or configure another agent")

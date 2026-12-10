@@ -1393,6 +1393,22 @@ def attempt_sig(row, sha=None):
     return f"{step}@{s or ''}"
 
 
+def died_on_quota(d, row, dispatches=None):
+    """Whether dispatch d ended on its agent's usage limit, not on the work: a tick saw it and marked it (`quota`, set
+    in orchestrate.phase_cards, so it holds after the reset), or the scan's handoff names its agent as out of tokens
+    now and d is that agent's latest dispatch in `dispatches` (newest first; older runs failed on their own). Such a run
+    proved nothing, so the stall guards don't count it."""
+    if d.get("quota"):
+        return True
+    import harness  # noqa: PLC0415 - harness imports greenlight, which loads before this module's callers need it
+    agent = harness.canonical(d.get("agent"))
+    nxt = row.get("next") or {}
+    if not (agent and isinstance(agent, str) and "out of tokens" in (nxt.get("action") or "")
+            and agent == harness.canonical((row.get("agent") or {}).get("type"))):
+        return False
+    return dispatches is None or next((x for x in dispatches if harness.canonical(x.get("agent")) == agent), None) is d
+
+
 def moved_on(d, row, dispatches=()):
     """A `verified` dispatch that moved the verify -> fix -> re-verify loop on, so it's no repeat: a verifier whose verdict was
     recorded after it was sent, with no other verifier sent to its commit between (the receipt, or its `checked` history, has a
@@ -1562,8 +1578,10 @@ def stage_attempts(card, row, *, check_local=False, local_cache=None):
     if not failed:
         return None
     count = len(failed)
-    same_sha = sum(1 for d in failed if d.get("sig") == cur_sig or (sha and d.get("sha") == sha))
-    stuck = bool(same_sha >= 1 or count >= 2)
+    here = [d.get("sig") == cur_sig or bool(sha and d.get("sha") == sha) for d in failed]
+    same_sha = sum(here)
+    counted_here = [h for d, h in zip(failed, here, strict=True) if not died_on_quota(d, row, card.get("dispatches") or [])]  # listed, but a quota death never makes it stuck
+    stuck = bool(any(counted_here) or len(counted_here) >= 2)
     nxt_agent = nxt.get("agent")
     if stuck and count == 1 and "out of tokens" in (nxt.get("action") or "") and nxt_agent and nxt_agent not in {d.get("agent") for d in failed}:
         stuck = False

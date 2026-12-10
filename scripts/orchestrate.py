@@ -350,13 +350,15 @@ def fork(r, card):
     s, step = sig(r), r["next"]["step"]
     ci = ci_mark(r).get("ci")
     # a CI fix that re-ran its jobs keeps the head: a re-run that failed again is new, not a repeat (MAX_SAME_STEP still bounds it)
-    same = [d for d in card["dispatches"] if d.get("sig") == s and not (ci and d.get("ci") and d["ci"] != ci)]
+    same = [d for d in card["dispatches"] if d.get("sig") == s and not (ci and d.get("ci") and d["ci"] != ci)
+            and not ws_state.died_on_quota(d, r, card["dispatches"])]  # a run that ran out of quota proved nothing about the situation
     nxt_agent = r["next"].get("agent")
     if same and "out of tokens" in r["next"]["action"] and nxt_agent and nxt_agent not in {d["agent"] for d in same}:
         return None  # the agent we sent hit its limit mid-task: the next one takes it (SKILL.md), no judgment needed
     if same:
         return f"a {same[0]['agent']} dispatch for this same situation ({s}) didn't move it"
-    if sum(d.get("step") == step and not ws_state.moved_on(d, r, card["dispatches"]) for d in card["dispatches"]) >= MAX_SAME_STEP - 1:
+    if sum(d.get("step") == step and not ws_state.moved_on(d, r, card["dispatches"]) and not ws_state.died_on_quota(d, r, card["dispatches"])
+           for d in card["dispatches"]) >= MAX_SAME_STEP - 1:
         return f"{MAX_SAME_STEP - 1} dispatches for step {step} haven't passed it"
     return None
 
@@ -725,12 +727,17 @@ LAST_LAUNCH: dict[str, str] = {}  # the model and effort the last dispatch() lau
 
 def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(), peers=()):
     """Launch an agent; on a usage limit the next routed candidate takes the task, with the card and a handoff note. A
-    candidate over its quota_throttle_pct headroom is skipped. Returns (agent or None, error)."""
+    candidate a known limit holds (provider-limits.json, usage.json) or over its quota_throttle_pct headroom is skipped;
+    with none left it's rejected. Returns (agent or None, error)."""
     LAST_LAUNCH.clear()
     order = route_order(r, card, first, exhausted)
     pick = prompt_pick(r)
     if not order:
         return None, "rejected: all configured agents are exhausted"
+    order, capped = harness.split_capped(order)
+    guardrails.emit_quota([(a, m, "cap") for a, m, _ in capped], r["next"].get("step"))
+    if not order:
+        return None, "rejected: " + out_of_quota(capped)
     order, held_back = guardrails.split_throttled(order, OPTS.get("quota_throttle_pct"), r["next"].get("step"))
     if not order:
         return None, "rejected: quota throttle: " + ", ".join(f"{a} over its {w} threshold" for a, _, w in held_back)
@@ -1118,10 +1125,44 @@ def dispatch_cap(rows, cards):
     return tick, f"dispatch cap ({tick}) reached this tick"
 
 
-def throttle_hold(r, card, exhausted=()):
+def exhausted_of(r):
+    """The agent the scan's handoff says ran out of tokens, unless the limit recorded for it has lapsed since. Its pane
+    keeps the limit line after the reset: once the limit lapses it's a candidate again, so a row never waits on the
+    others' resets. With no limit recorded, the screen is what's known."""
+    a = (r.get("agent") or {}).get("type")
+    try:
+        lapsed = harness.limit_lapsed(harness.canonical(a))
+    except Exception:  # noqa: BLE001 - an unreadable limit: trust the screen
+        lapsed = False
+    return set() if lapsed else {a}
+
+
+def out_of_quota(capped):
+    """The wait line for candidates a known limit holds: 'out of quota: agy until 12-12 15:04, …'."""
+    return "out of quota: " + ", ".join(f"{_label((a, m))} {harness.until_text(u)}" for a, m, u in capped)
+
+
+def quota_hold(r, card, exhausted=(), order=None):
+    """Why every candidate for this launch is out of quota until a known reset (it waits, asking no one), else None."""
+    order = route_order(r, card, exhausted=exhausted) if order is None else order
+    ready, capped = harness.split_capped(order)
+    if not order or ready:
+        return None
+    guardrails.emit_quota([(a, m, "cap") for a, m, _ in capped], r["next"].get("step"), did="defer")
+    return out_of_quota(capped) + ": waits for the first reset"
+
+
+def launch_hold(r, card, exhausted=()):
+    """Why this launch waits: every candidate out of quota, or over its quota_throttle_pct headroom; else None."""
+    order = route_order(r, card, exhausted=exhausted)
+    ready = harness.split_capped(order)[0]  # as dispatch: capped candidates are dropped before the throttle
+    return quota_hold(r, card, order=order) or throttle_hold(r, card, order=ready)
+
+
+def throttle_hold(r, card, exhausted=(), order=None):
     """Why every candidate for this launch is over its quota_throttle_pct headroom (it waits), else None."""
     cfg = OPTS.get("quota_throttle_pct")
-    order = route_order(r, card, exhausted=exhausted) if cfg else []
+    order = (route_order(r, card, exhausted=exhausted) if order is None else order) if cfg else []
     ready, held_back = guardrails.split_throttled(order, cfg, r["next"].get("step"), did=None)
     if not order or ready:
         return None
@@ -1820,6 +1861,8 @@ def phase_cards(rows):
                     c["failed_approaches"] = ws_state.push(c["failed_approaches"], f"{d['agent']} dispatch for {d['step']} "
                                                            f"({time.strftime('%m-%d %H:%M', time.localtime(d['ts']))}) ended with the step unchanged: {r['next']['action'][:160]}")
                     latest["judged"] = True
+                    if ws_state.died_on_quota(latest, r, c["dispatches"]):
+                        latest["quota"] = True  # kept: after the reset its run still proved nothing about the situation
                     ws_state.save(c)
         if t:
             moved.append(f"{r['name']}: {t[0] or '(new)'} → {t[1]}")
@@ -2088,8 +2131,8 @@ def act(rows, cards, acts):
         if launch_action and launches >= cap:
             done.append(f"left {name}: {cap_why}")
             continue
-        exhausted = {(r.get("agent") or {}).get("type")} if r["next"].get("agent") and "out of tokens" in r["next"]["action"] else ()
-        if launch_action and (hold := throttle_hold(r, cards.get(r["card"]) or ws_state.load(r["card"]), exhausted=exhausted)):
+        exhausted = exhausted_of(r) if r["next"].get("agent") and "out of tokens" in r["next"]["action"] else ()
+        if launch_action and (hold := launch_hold(r, cards.get(r["card"]) or ws_state.load(r["card"]), exhausted=exhausted)):
             done.append(f"left {name}: {hold}")
             continue
         if launch_action and request:
@@ -2513,7 +2556,7 @@ def _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, r
     assignment = record_dispatch(r, a["sig"], expected=ws_state.situation_token(card))
     if assignment is False:
         return [f"left {name}: card assignment changed before launch"]
-    exhausted = {(r.get("agent") or {}).get("type")} if rate_limit_handoff else set()
+    exhausted = exhausted_of(r) if rate_limit_handoff else set()
     agent, err = dispatch(r, card, first, handoff, assignment, exhausted, peers)
     if agent:
         return _record_dispatch_success(r, name, a, key, ref, agent, v, assignment, gate, tryout_failed, supersede_peers)
