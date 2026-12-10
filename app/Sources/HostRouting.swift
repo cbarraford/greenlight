@@ -369,6 +369,16 @@ func afterFetch(_ cur: [String: Any]?, got: [String: Any]?, frameNewer: Bool) ->
     if !frameNewer { c?["listOk"] = false }
     return c
 }
+/// The listing a stream frame re-delivers after a one-off `dash.py trees` fetch (`fetched`) replaced or staled the host's payload:
+/// a frame that says its listing is unchanged (`fresh`: a heartbeat, or a delta without a basement) carries no basement, so the
+/// fetch's answer, or a failed fetch's listOk false, would stand while every frame since is a heartbeat. The stream's last listing,
+/// stamped with the time the frame listed it (dash.py's `listedAt`; its pane events already delivered); nil when there's nothing to re-take.
+func streamTreesToRetake(_ last: [String: Any]?, fetched: Bool, fresh: Bool, listedAt: Any?) -> [String: Any]? {
+    guard fetched, fresh, var b = last, let t = listedAt as? NSNumber else { return nil }  // an older host's frame says no listedAt
+    b["pane_events"] = nil
+    b["listedAt"] = t
+    return b
+}
 /// A host's next trees payload: `b`, unless it was listed before the one it would replace (`listedAt`, on that host's clock: a slow
 /// frame landing after a newer fetch, whose missing new workspace would close its tab and end its session); then the current
 /// one, with `b`'s splits (drained, so nothing else would deliver them).

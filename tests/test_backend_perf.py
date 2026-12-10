@@ -147,6 +147,23 @@ def test_dash_delta_stream_protocol_and_thumbs_hash(isolated_home, monkeypatch):
     )
     assert f3["kind"] == "heartbeat" and f3["basement_error"] is True and "hostMetrics" not in f3
 
+    # #482 review: a frame whose listing is unchanged says when it listed it (listedAt), so the app can put the stream's
+    # listing back over a stale one-off fetch; a frame with a new basement carries its own
+    st = {
+        "seq": 0, "rev": 0, "basement_rev": 0, "last_digest": "", "last_basement_digest": "",
+        "sent_full": False, "sent_thumbs": {}, "sent_keys": set(), "had_host_metrics": False,
+    }
+    bt = {"trees": [{"path": "/w/a"}], "listOk": True}
+    frame = lambda ts, pucks, b: dash._encode_delta_frame(  # noqa: E731
+        {"ts": ts, "scanned": 1, "pucks": pucks, "trees": [], "usage": [], "basement": b}, st, with_trees=True)
+    assert frame(1, [puck_base], bt | {"listedAt": 1.5})["kind"] == "full"
+    hb = frame(2, [puck_base], bt | {"listedAt": 2.5})
+    assert hb["kind"] == "heartbeat" and hb["listedAt"] == 2.5
+    dl = frame(3, [], bt | {"listedAt": 3.5})
+    assert dl["kind"] == "delta" and "basement" not in dl and dl["listedAt"] == 3.5
+    nb = frame(4, [], {"trees": [], "listOk": True, "listedAt": 4.5})
+    assert nb["kind"] == "delta" and nb["basement"]["listedAt"] == 4.5 and "listedAt" not in nb
+
     # _load_last_json shallow clone isolates row/agent/next mutations from cache
     last_f = isolated_home / "last.json"
     last_f.write_text(json.dumps({"ts": 1, "rows": [{"id": "w1", "name": "a", "agent": {"state": "done"}, "next": {"step": "merge"}}]}))
@@ -193,6 +210,30 @@ def test_dash_caches_record_skip_and_untracked_diff(isolated_home, tmp_path):
     assert dash._untracked_diff(tmp_path, "bin.dat", True)[:2] == ("-", "-")
     ah, dh, ph = dash._untracked_diff(tmp_path, "huge.txt", True)
     assert int(ah) > 100000 and dh == "0" and "exceeds diff size limit" in ph
+
+
+def test_untracked_diff_matches_git_no_index(tmp_path):
+    """#482 review: the pure-Python diff followed symlinks (showing a file outside the worktree), split on \\f and \\r,
+    and always said 100644. Each case must match `git diff --no-index` byte for byte, header lines past `index` included."""
+    outside = tmp_path / "secret.txt"
+    outside.write_text("do not show\n")
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / "link").symlink_to(outside)
+    (wt / "run.sh").write_text("#!/bin/sh\necho hi\n")
+    (wt / "run.sh").chmod(0o755)
+    (wt / "ff.c").write_bytes(b"a\x0cb\nc\r\nd\u2028e".replace(b"\\u2028", "\u2028".encode()))
+    (wt / "one.txt").write_text("x\n")
+    for rel in ("link", "run.sh", "ff.c", "one.txt"):
+        git = subprocess.run(["git", "diff", "--no-index", "--numstat", "--", "/dev/null", rel], cwd=wt,
+                             capture_output=True, text=True).stdout.split("\t")[:2]
+        patch = subprocess.run(["git", "diff", "--no-index", "--", "/dev/null", rel], cwd=wt, capture_output=True).stdout
+        want = [ln for ln in patch.decode().splitlines(keepends=True) if not ln.startswith("index ")]
+        want[0] = f"diff --git a/{rel} b/{rel}\n"  # git names the /dev/null side a/<rel> too, but spell it out
+        a, d, got = dash._untracked_diff(wt, rel, True)
+        assert [a, d] == git, (rel, a, d, git)
+        assert got == "".join(want), (rel, got, want)
+    assert "do not show" not in dash._untracked_diff(wt, "link", True)[2]
 
 
 def test_ws_state_cache_invalidation_concurrency_and_git_v2(isolated_home, tmp_path):
@@ -470,3 +511,52 @@ def test_review_regressions_pane_log_term_bridge_ws_state_ios(isolated_home, tmp
     assert ios.is_ios_project(app_dir) is True
     assert ios.inspect_project(app_dir)["is_ios"] is True
 
+
+
+def test_fast_cli_turn_shares_turn(isolated_home, capsys, monkeypatch):
+    """#482 review: `dash.py turn`'s fast path was a copy of turn(); it now calls it, so both answer alike."""
+    import ade_basement
+    import ade_common
+
+    calls = []
+
+    def tmux(*a):
+        calls.append(a[0])
+        if a[0] == "capture-pane":
+            return "screen\n"
+        return "codex\tnode"
+
+    monkeypatch.setattr(ade_basement, "tmux", tmux)
+    monkeypatch.setattr(ade_basement, "agent_type", lambda title, cmd: "codex")
+    seen = {}
+    monkeypatch.setattr(ade_common, "agent_state", lambda lines, label: seen.setdefault("r", {"provider": "local", "state": "done", "prob": 0.9, "label": label}))
+    assert dash._fast_cli_turn(["turn", "mc-abc"]) is True
+    assert json.loads(capsys.readouterr().out) == {"session": "mc-abc", "state": "done", "prob": 0.9}
+    assert seen["r"]["label"] == "Codex" and dash.turn("mc-abc") == {"state": "done", "prob": 0.9}
+    monkeypatch.setattr(ade_basement, "tmux", lambda *a: "")
+    assert dash._fast_cli_turn(["turn", "mc-abc"]) is True
+    assert json.loads(capsys.readouterr().out) == {"session": "mc-abc", "state": "gone", "prob": 1.0}
+    assert dash._fast_cli_turn(["turn", "not-a-session"]) is False
+
+
+def test_transcript_files_keeps_resumed_and_subagent_codex_rollouts(isolated_home, tmp_path, monkeypatch):
+    """#482 review: the transcript list pruned old day dirs by the dir's mtime (a resumed rollout, appended to, left it
+    old) and dropped subagent rollouts; it lists both again, while the latest-session pick still skips subagents."""
+    ws = str(tmp_path / "ws")
+    sess = tmp_path / "codex" / "sessions"
+    old_day, new_day = sess / "2020" / "01" / "02", sess / time.strftime("%Y/%m/%d", time.gmtime())
+    old_day.mkdir(parents=True)
+    new_day.mkdir(parents=True)
+    resumed = old_day / "rollout-2020-01-02T00-00-00-11111111-1111-1111-1111-111111111111.jsonl"
+    resumed.write_text(json.dumps({"payload": {"cwd": ws, "id": "11111111-1111-1111-1111-111111111111"}}) + "\n")
+    sub = new_day / "rollout-sub-22222222-2222-2222-2222-222222222222.jsonl"
+    sub.write_text(json.dumps({"payload": {"cwd": ws, "source": {"subagent": "review"}}}) + "\n")
+    long_ago = time.time() - 400 * 86400
+    os.utime(old_day, (long_ago, long_ago))  # the dir: untouched since its day; the file: appended to just now
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    monkeypatch.setattr(dash.ade_common, "claude_projects", lambda: tmp_path / "no-claude")
+    monkeypatch.setenv("AGY_HOME", str(tmp_path / "no-agy"))
+    found = {f.name for f, kind in dash.transcript_files(ws) if kind == "codex"}
+    assert found == {resumed.name, sub.name}, found
+    st = sub.stat()
+    assert agent_sessions._codex_rollout_head(sub, st.st_ino, st.st_size) == ("", "", "")  # the latest-session pick: still skipped

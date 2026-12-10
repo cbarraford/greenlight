@@ -5828,12 +5828,6 @@ addEventListener("keydown", e => {
   else if (!e.shiftKey && k === "j") { e.preventDefault(); post({cmd: "palette", mode: "jump"}) }
   else if (e.shiftKey && k === "p") { e.preventDefault(); post({cmd: "palette", mode: "actions"}) }
 });
-function requestResync(force = false){
-  const now = Date.now();
-  if (!force && ui.lastResyncAt && now - ui.lastResyncAt < 2000) return;
-  ui.lastResyncAt = now;
-  post({cmd: "ready"});
-}
 window.mc = {
   paletteAction(id, arg){
     if (id === "view" && VIEWS.includes(arg)) { ui.page = null; ui.view = arg; localSet("view", arg); render(); return true }
@@ -5960,72 +5954,9 @@ window.mc = {
     }
     footer();
   },
-  patch(delta){
-    if (!delta || typeof delta !== "object") return;
-    if (delta.kind === "heartbeat") return window.mc.update(delta);
-    const revMismatch = delta.base_rev != null && delta.base_rev !== ui.rev;
-    const seqMismatch = delta.base_seq != null && delta.base_seq !== ui.seq;
-    if (!ui.raw || revMismatch || seqMismatch) { requestResync(); return }
-    const next = Object.assign({}, ui.raw);
-    for (const k of ["ts", "scanned", "scan_started", "scan_error", "usage", "hostMetrics", "trees", "halves", "full_send", "rev", "seq"]) {
-      if (k in delta) {
-        if (delta[k] === null && ["scan_error", "scan_started", "hostMetrics", "usage", "full_send", "halves"].includes(k)) delete next[k];
-        else next[k] = delta[k];
-      }
-    }
-    if (Array.isArray(delta.pucks)) {
-      next.pucks = delta.pucks;
-    } else {
-      let ps = arr(ui.raw.pucks).slice();
-      if (Array.isArray(delta.remove) && delta.remove.length) {
-        const drop = new Set(delta.remove);
-        ps = ps.filter(p => !drop.has(p.name));
-      }
-      if (Array.isArray(delta.upsert) && delta.upsert.length) {
-        for (const u of delta.upsert) {
-          const idx = ps.findIndex(p => p.name === u.name && (p._runHost || "") === (u._runHost || ""));
-          if (idx >= 0) ps[idx] = u; else ps.push(u);
-        }
-      }
-      next.pucks = ps;
-    }
-    window.mc.update(next);
-  },
   update(snap){
     if (!snap || snap.error) return;
-    if (snap.kind === "delta" || snap.delta === true) return window.mc.patch(snap);
-    if (snap.kind === "heartbeat") {
-      clearTimeout(CONN.t); clearTimeout(CONN.t5); CONN.failed = CONN.refocus = false;
-      if (!ui.raw) { requestResync(); return }
-      const revBad = snap.rev != null && ui.rev != null && snap.rev !== ui.rev;
-      const seqBad = snap.seq != null && ui.seq != null && snap.seq !== ui.seq && snap.seq !== ui.seq + 1;
-      if (revBad || seqBad) { requestResync(); return }
-      if (snap.ts) { ui.raw.ts = snap.ts; ui.snap.ts = snap.ts; ui.skew = Date.now() / 1000 - snap.ts }
-      if ("usage" in snap) { ui.raw.usage = snap.usage; ui.snap.usage = snap.usage }
-      if ("hostMetrics" in snap) { ui.raw.hostMetrics = snap.hostMetrics; ui.snap.hostMetrics = snap.hostMetrics }
-      if (Number.isInteger(snap.seq)) ui.seq = snap.seq;
-      footer();
-      return;
-    }
     clearTimeout(CONN.t); clearTimeout(CONN.t5); CONN.failed = CONN.refocus = false;
-    const thumbsCache = ui.thumbsCache || (ui.thumbsCache = new Map());
-    const missingHashes = [];
-    for (const p of arr(snap.pucks)) {
-      const v = p && p.mr && p.mr.verify;
-      if (!v || !v.thumbs_hash) continue;
-      if (Array.isArray(v.thumbs)) {
-        if (thumbsCache.size > 128) thumbsCache.delete(thumbsCache.keys().next().value);
-        thumbsCache.set(v.thumbs_hash, v.thumbs);
-      } else if (thumbsCache.has(v.thumbs_hash)) {
-        v.thumbs = thumbsCache.get(v.thumbs_hash);
-      } else {
-        missingHashes.push(v.thumbs_hash);
-      }
-    }
-    if (missingHashes.length) {
-      const mk = `${snap.rev ?? ""}:${missingHashes.join(",")}`;
-      if (ui.thumbResyncKey !== mk) { ui.thumbResyncKey = mk; requestResync(true) }
-    } else ui.thumbResyncKey = null;
     const recv = Date.now() / 1000;
     if (snap.ts) ui.skew = recv - snap.ts;
     if (snap.halves) {
@@ -6046,8 +5977,6 @@ window.mc = {
     const prevRescan = ui.rescan, prevRescanErr = ui.rescanErr;
     const prevPagePuck = ui.page ? JSON.stringify(puckOf(ui.page.name) || null) : null;
     ui.raw = snap;
-    if (Number.isInteger(snap.rev)) ui.rev = snap.rev;
-    if (Number.isInteger(snap.seq)) ui.seq = snap.seq;
     relift(); dropGone(snap);
     for (const p of snap.pucks) {  // next steps written ahead (dash.py suggest's cache) for the puck's current state
       const sg = ui.sug[p.name], k = skey(p), old = !p.suggestion && p.suggestion_stale;

@@ -980,8 +980,8 @@ def _is_repo_untrusted(main):
 
 
 def _lifecycle_cache_key(project):
-    # ponytail: keyed on the files only; a repo whose origin changes mid-process (its _base_id) keeps its old restamps
-    # until one of them changes or the process restarts. Add _base_id to the key if that ever shows up.
+    # Every input lifecycle_doc reads: the files, trust's allowlist, and origin as _base_id knows it (its own TTL: a new
+    # remote, or git answering again after a failure, is seen within it).
     own = _own_lifecycle(project)
     names = _lifecycle_names(project)
     default_lc = ROOT / "lifecycles" / "default.md"
@@ -992,12 +992,12 @@ def _lifecycle_cache_key(project):
         return None
     repo_lc = Path(main) / trust_mod.LIFECYCLE if main else None
     repo_cfg = Path(main) / ".greenlight.json" if main else None
-    trust_file = STATE / "trust.json"
     return (
         str(STATE), str(ROOT), str(project or ""),
         _file_stat_key(own), _file_stat_key(bundled), _file_stat_key(default_lc),
         str(main or ""), _file_stat_key(repo_lc), _file_stat_key(repo_cfg),
-        _prompts_stat_key(main), _file_stat_key(trust_file),
+        _base_id(project, "repo") if main else None,
+        _prompts_stat_key(main), _file_stat_key(trust_mod.STORE),
         id(trust_mod.trusted),
     )
 

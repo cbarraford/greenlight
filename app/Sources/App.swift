@@ -736,6 +736,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         case let .heartbeat(usage, hostMetrics, paneEvents, basementFresh):
             if server { serverFrameAt = Date(); if basementFresh { streamTreesAt = Date() } }
             else { localFrameAt = Date(); if basementFresh { localStreamTreesAt = Date() } }
+            retakeStreamTrees(server: server, fresh: basementFresh, listedAt: obj["listedAt"])
             // the board is unchanged, but its ts (the footer's Live), usage and host metrics move: republish like a full frame did
             var snap = server ? serverSnapObj : localSnapObj
             if snap != nil {
@@ -768,9 +769,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
         case let .update(snap, basement, snapChanged, basementChanged, basementFresh, paneEvents):
             if server { serverFrameAt = Date() } else { localFrameAt = Date() }
-            if basementChanged, let b = basement { takeTrees(b, server: server) }
+            if basementChanged, let b = basement { takeTrees(b, server: server); if server { serverTreesFetched = false } else { localTreesFetched = false } }
             else {
                 if basementFresh { if server { streamTreesAt = Date() } else { localStreamTreesAt = Date() } }
+                retakeStreamTrees(server: server, fresh: basementFresh, listedAt: obj["listedAt"])
                 if let paneEvents, !paneEvents.isEmpty {
                     var b = (server ? serverTreesObj : localTreesObj) ?? [:]
                     b["pane_events"] = paneEvents
@@ -1806,8 +1808,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     let termBridge = TermBridgePool()
     let termFeedBatcher = TermFeedBatcher()
     private var lastSavedTermStateData = [Int: Data]()
-    private var termSaveWork = [Int: DispatchWorkItem]()
-    private let termSaveQ = DispatchQueue(label: "greenlight.termsave", qos: .utility)
+    var termSaveWork = [Int: DispatchWorkItem]()  // internal for PerfTests: a held save's work item
+    let termSaveQ = DispatchQueue(label: "greenlight.termsave", qos: .utility)  // the one queue every layout write and delete goes through, in order
+    var termSaveImmediate = unittest  // --unittest writes on the spot; PerfTests turns it off to drive the queued path
 
     /// Persists a terminal window's layout off MainActor (deduplicated + coalesced per window, flushed synchronously on quit / `--unittest`).
     func saveTermState(wid: Int, state: Any) {
@@ -1815,7 +1818,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if lastSavedTermStateData[wid] == data { return }
         lastSavedTermStateData[wid] = data
         let url = termState(wid)
-        if unittest {
+        if termSaveImmediate {
             try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
             try? data.write(to: url, options: .atomic)
             return
@@ -1841,15 +1844,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// the file is the one source, so a layout written there by anything else since is what a reloaded page restores.
     func termStateOnDisk(_ wid: Int) -> Any? {
         writeHeldTermState(wid)
-        termSaveQ.sync {}
         return (try? Data(contentsOf: termState(wid))).flatMap { try? JSONSerialization.jsonObject(with: $0) }
     }
+    /// Writes a held save now, on termSaveQ behind any write already queued, so the newest layout lands last; returns once
+    /// every queued write (held or not) is on disk.
     private func writeHeldTermState(_ wid: Int) {
-        guard let work = termSaveWork.removeValue(forKey: wid) else { return }
-        work.cancel()
-        if let d = lastSavedTermStateData[wid] {
+        let work = termSaveWork.removeValue(forKey: wid)
+        work?.cancel()
+        let held = work == nil ? nil : lastSavedTermStateData[wid]
+        let url = termState(wid)
+        termSaveQ.sync {
+            guard let held else { return }
             try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-            try? d.write(to: termState(wid), options: .atomic)
+            try? held.write(to: url, options: .atomic)
         }
     }
     func stopPty(_ id: String, killSession: Bool = false, keepPendingIn: Bool = false) {
@@ -2018,7 +2025,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             self.paintedWebs.remove(ObjectIdentifier(web)); self.termWins[wid] = nil; self.paneReplay.forget(wid, open: Set(self.termWins.keys)); self.pendingTermLaunch[wid] = nil; self.pendingFloor[wid] = nil; self.floors[wid] = nil; self.floorGo[ObjectIdentifier(w)] = nil; self.termBadges[wid] = nil
             let n = self.termBadges.values.reduce(0, +); NSApp.dockTile.badgeLabel = n > 0 ? "\(n)" : nil
             ud.set((ud.array(forKey: "termWindows") as? [[String: Any]] ?? []).filter { $0["id"] as? Int != wid }, forKey: "termWindows")
-            try? FileManager.default.removeItem(at: self.termState(wid))
+            let url = self.termState(wid)
+            self.termSaveQ.sync { try? FileManager.default.removeItem(at: url) }  // behind a write already queued, never before it
             web.configuration.userContentController.removeScriptMessageHandler(forName: "term")  // it holds the app, not the page, but the page would linger
             w.setFrameAutosaveName(""); NSWindow.removeFrame(usingName: "terminal-\(wid)"); w.close()  // the next New window may reuse this id
         }
@@ -2537,7 +2545,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         wakeWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
     }
-    var termLoaded = false, treesAgain = false, treesProc: Process?, localTreesProc: Process?, serverTreesObj: [String: Any]?, localTreesObj: [String: Any]?, treesAt = Date.distantPast, localTreesAt = Date.distantPast, localTreesAgain = false, streamTreesAt = Date.distantPast, localStreamTreesAt = Date.distantPast, serverPokedAt = Date.distantPast, localPokedAt = Date.distantPast, treesSkips = [0, 0], metricsAt = Date.distantPast, metricsAsks = 0, termBadges: [Int: Int] = [:], tunnels: [String: Process] = [:], bridgeHostMetrics: [String: [String: Any]] = [:]
+    var termLoaded = false, treesAgain = false, treesProc: Process?, localTreesProc: Process?, serverTreesObj: [String: Any]?, localTreesObj: [String: Any]?, treesAt = Date.distantPast, localTreesAt = Date.distantPast, localTreesAgain = false, streamTreesAt = Date.distantPast, localStreamTreesAt = Date.distantPast, serverTreesFetched = false, localTreesFetched = false, serverPokedAt = Date.distantPast, localPokedAt = Date.distantPast, treesSkips = [0, 0], metricsAt = Date.distantPast, metricsAsks = 0, termBadges: [Int: Int] = [:], tunnels: [String: Process] = [:], bridgeHostMetrics: [String: [String: Any]] = [:]
     /// Open in editor's app: Zed, Cursor or VS Code, whichever is installed first (cached with 60s TTL to avoid repeated LaunchServices IPC).
     private var editorAppCache: (at: Date, val: (bid: String, url: URL, name: String)?)?
     func editorApp() -> (bid: String, url: URL, name: String)? {
@@ -2578,6 +2586,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
     }
 
+    /// A frame said the stream's listing is unchanged since it last sent one: if a one-off fetch has replaced or staled the
+    /// sidebar since, put the stream's listing back (newerTrees still keeps a fetch listed after this frame).
+    private func retakeStreamTrees(server: Bool, fresh: Bool, listedAt: Any?) {
+        let last = server ? serverStreamState.lastBasement : localStreamState.lastBasement
+        guard let b = streamTreesToRetake(last, fetched: server ? serverTreesFetched : localTreesFetched, fresh: fresh, listedAt: listedAt) else { return }
+        takeTrees(b, server: server)
+        // done once the stream's listing is the one shown; a fetch listed after this frame keeps it pending for the next one
+        let now = server ? serverTreesObj : localTreesObj
+        if (now?["listedAt"] as? NSNumber) == (b["listedAt"] as? NSNumber) { if server { serverTreesFetched = false } else { localTreesFetched = false } }
+    }
     /// One feed: a stream frame's `basement` (dash.py stream --trees) is the sidebar, built from the same listing as Center's pucks,
     /// every 5 s. A fresh one keeps the tick's `dash.py trees` away; that fetch stays for a tree op, ↻, and a stream that's down
     /// or an older host's that sends none.
@@ -2691,6 +2709,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             self.treesProc = nil
             self.initialServerTreesDone = true
             self.serverTreesObj = afterFetch(self.serverTreesObj, got: parsedTrees(out), frameNewer: self.streamTreesAt > started)
+            self.serverTreesFetched = true
             self.publishTrees()
             if self.treesAgain { self.treesAgain = false; self.pushTrees(server: true, local: false) }
         })
@@ -2706,6 +2725,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             let got = parsedTrees(localOut)
             guard got != nil || self.serverTreesObj != nil else { return }  // no trees from either host: nothing to publish
             self.localTreesObj = afterFetch(self.localTreesObj, got: got, frameNewer: self.localStreamTreesAt > started)  // as the server's
+            self.localTreesFetched = true
             self.publishTrees()  // a failed one: the server's payload again, its own listOk now (localPending over)
         })
     }

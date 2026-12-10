@@ -173,6 +173,25 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         check("perf: App.dashFrame honors basement_error/missing basement without replaying events and delivers delta pane_events",
               afterErrAt == staleDate && afterHbErrAt == staleDate && afterDeltaErrAt == staleDate && replayedEvents.isEmpty && deltaDelivered)
 
+        // A one-off trees fetch that failed (listOk false) or answered while the stream only heartbeats: the next frame that says
+        // its listing is unchanged puts the stream's listing back, unless the fetch listed after that frame (a new worktree).
+        let rApp = App()
+        rApp.dashFrame(#"{"kind":"full","seq":1,"rev":1,"basement_rev":1,"ts":100,"pucks":[],"basement":{"trees":[{"path":"/w/a"}],"listOk":true,"listedAt":100}}"#, server: true)
+        rApp.serverTreesObj = afterFetch(rApp.serverTreesObj, got: nil, frameNewer: false)  // what fetchServerTrees does on a failed fetch
+        rApp.serverTreesFetched = true
+        let staled = rApp.serverTreesObj?["listOk"] as? Bool == false
+        rApp.dashFrame(#"{"kind":"heartbeat","seq":2,"rev":1,"basement_rev":1,"ts":105,"listedAt":105}"#, server: true)
+        let healed = rApp.serverTreesObj?["listOk"] as? Bool == true && (rApp.serverTreesObj?["trees"] as? [Any])?.count == 1 && !rApp.serverTreesFetched
+        let newer: [String: Any] = ["trees": [["path": "/w/a"], ["path": "/w/b"]], "listOk": true, "listedAt": 112]
+        rApp.serverTreesObj = afterFetch(rApp.serverTreesObj, got: newer, frameNewer: false)
+        rApp.serverTreesFetched = true
+        rApp.dashFrame(#"{"kind":"heartbeat","seq":3,"rev":1,"basement_rev":1,"ts":112,"listedAt":110}"#, server: true)
+        let keptNewer = (rApp.serverTreesObj?["trees"] as? [Any])?.count == 2 && rApp.serverTreesFetched
+        rApp.dashFrame(#"{"kind":"delta","seq":4,"base_seq":3,"rev":2,"basement_rev":1,"ts":116,"listedAt":115,"pucks":[]}"#, server: true)
+        let laterFrameWins = (rApp.serverTreesObj?["trees"] as? [Any])?.count == 1 && !rApp.serverTreesFetched
+        check("perf: a stream frame with an unchanged listing undoes a stale one-off trees fetch, never a newer one",
+              staled && healed && keptNewer && laterFrameWins)
+
         // Bounded thumbsCache eviction past DashStreamState.thumbsCacheLimit (200)
         var evictSt = DashStreamState()
         let count = DashStreamState.thumbsCacheLimit + 5
@@ -387,6 +406,24 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
             && app.isCurrentRPC("1:tree:diff:/w/b", token: tDiffB)
         check("perf: cancelable RPC tokens stay isolated per key/path/cursor, invalidate superseded calls, and survive finish-before-check",
               unrelatedSafe && superseded && afterFinish && transcriptSeparate && perPathSeparate)
+    }
+
+    // 8b. Terminal layout writes land in order: a held (newer) save written on reload/quit lands after an older one still queued
+    do {
+        let app = App()
+        app.termSaveImmediate = false
+        let wid = 48_201
+        let gate = DispatchSemaphore(value: 0)
+        app.termSaveQ.async { gate.wait() }  // the queue is busy, so save A's write waits behind it
+        app.saveTermState(wid: wid, state: ["v": "A"])
+        let fireA = app.termSaveWork[wid]
+        fireA?.perform()  // A's 0.15 s timer fires: its write is queued, not yet on disk
+        fireA?.cancel()  // and never fires a second time from the real timer
+        app.saveTermState(wid: wid, state: ["v": "B"])  // B is held
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { gate.signal() }
+        let got = (app.termStateOnDisk(wid) as? [String: Any])?["v"] as? String
+        try? FileManager.default.removeItem(at: app.termState(wid))
+        check("perf: a held terminal layout write lands after an older queued one (got \(got ?? "nil"), want B)", got == "B")
     }
 
     // 9. App.tick() re-pushes bell & decisions when pushedBell/pushedDecisions are cleared on consecutive ticks

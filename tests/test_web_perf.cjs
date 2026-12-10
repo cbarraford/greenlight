@@ -13,7 +13,6 @@ const termDir = fs.mkdtempSync(path.join(os.tmpdir(), "term-perf-"));
 fs.copyFileSync(path.join(APP, "terminal.html"), path.join(termDir, "terminal.html"));
 fs.copyFileSync(path.join(APP, "vendor", "ghostty-web.js"), path.join(termDir, "ghostty-web.js"));
 const TERM = "file://" + path.join(termDir, "terminal.html");
-const TINY_PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
 const mkPuck = (name, o = {}) => ({
   name, path: "/w/" + name, project: "acme/app", goal: "Goal " + name, state: "working",
@@ -54,20 +53,22 @@ async function bootTerm(browser) {
   return page;
 }
 
-test("dashboard: mc.patch delta upsert/remove, heartbeat no-rebuild, and rev-mismatch resync", async browser => {
+// The app hands the page whole snapshots only (Swift's DashStreamState folds the stream's deltas and heartbeats), so this
+// drives mc.update with full snapshots the way publishDashSnap does.
+test("dashboard: a full mc.update keeps unchanged cells and #q, drops removed pucks, and repaints a changed ring", async browser => {
   const page = await bootDash(browser);
   const p1 = mkPuck("alpha", { state: "raised", step: "merge" });
   const p2 = mkPuck("beta", { state: "working", mr: { iid: 11, ref: "!11", state: "opened", pipeline: "running", title: "Beta" } });
-  await page.evaluate(s => mc.update(s), { ts: 1000, scanned: 1000, rev: 1, seq: 1, pucks: [p1, p2] });
+  await page.evaluate(s => mc.update(s), { ts: 1000, scanned: 1000, pucks: [p1, p2] });
 
-  // Tag existing DOM nodes so we can prove node reuse across heartbeat and partial delta updates.
+  // Tag existing DOM nodes so we can prove node reuse across updates.
   await page.evaluate(() => {
     document.getElementById("q").__keepQ = true;
     document.querySelector(".cell[data-name='alpha']").__keepAlpha = true;
   });
 
-  // Heartbeat updates ts without tearing down main hexes or #q.
-  await page.evaluate(() => mc.update({ kind: "heartbeat", seq: 2, rev: 1, ts: 1005, usage: [] }));
+  // Same board, newer ts (a heartbeat, folded by the app): nothing torn down.
+  await page.evaluate(s => mc.update(s), { ts: 1005, scanned: 1000, pucks: [p1, p2], usage: [] });
   const afterHb = await page.evaluate(() => ({
     sameQ: document.getElementById("q").__keepQ === true,
     sameAlpha: document.querySelector(".cell[data-name='alpha']")?.__keepAlpha === true,
@@ -75,85 +76,25 @@ test("dashboard: mc.patch delta upsert/remove, heartbeat no-rebuild, and rev-mis
   }));
   assert.deepEqual(afterHb, { sameQ: true, sameAlpha: true, ts: 1005 });
 
-  // Delta upsert + remove updates changed pucks while keeping unchanged alpha cell & #q alive.
+  // A puck added and one gone: the unchanged alpha cell and #q stay alive.
   const p3 = mkPuck("gamma", { state: "needs", mr: { iid: 12, ref: "!12", state: "opened", pipeline: "failed", title: "Gamma" } });
-  await page.evaluate(d => mc.patch(d), { base_rev: 1, base_seq: 2, rev: 2, seq: 3, ts: 1010, upsert: [p3], remove: ["beta"] });
+  await page.evaluate(s => mc.update(s), { ts: 1010, scanned: 1010, pucks: [p1, p3] });
   const afterDelta = await page.evaluate(() => ({
     sameQ: document.getElementById("q").__keepQ === true,
+    sameAlpha: document.querySelector(".cell[data-name='alpha']")?.__keepAlpha === true,
     names: [...document.querySelectorAll(".cell[data-name]")].map(e => e.dataset.name).sort(),
-    rev: ui.rev,
-    seq: ui.seq,
   }));
-  assert.deepEqual(afterDelta, { sameQ: true, names: ["alpha", "gamma"], rev: 2, seq: 3 });
-
-  // Sequence/rev gap triggers full resync via ready, and cooldown throttles immediate duplicates.
-  const readyBefore = await page.evaluate(() => window.__posts.filter(m => m.cmd === "ready").length);
-  await page.evaluate(() => mc.update({ kind: "delta", base_rev: 99, rev: 100, upsert: [] }));
-  await page.evaluate(() => mc.update({ kind: "heartbeat", seq: 99, rev: 2, ts: 1015 }));
-  const afterGap = await page.evaluate(() => ({
-    readyCount: window.__posts.filter(m => m.cmd === "ready").length,
-    seq: ui.seq,
-    rev: ui.rev,
-  }));
-  assert.equal(afterGap.readyCount, readyBefore + 1, "rev/seq mismatch must request resync with cooldown");
-  assert.equal(afterGap.seq, 3, "gapped heartbeat must not advance ui.seq");
-
-  // Heartbeat with rev mismatch (after clearing cooldown) requests resync and does not advance seq.
-  await page.evaluate(() => { ui.lastResyncAt = 0; mc.update({ kind: "heartbeat", seq: 4, rev: 99, ts: 1020 }) });
-  assert.equal(await page.evaluate(() => window.__posts.filter(m => m.cmd === "ready").length), readyBefore + 2, "heartbeat rev mismatch must request resync");
-  assert.equal(await page.evaluate(() => ui.seq), 3, "rev-mismatched heartbeat must not advance ui.seq");
-
-  // mc.patch propagates scan_started, hostMetrics, and deletes null-cleared optional keys like scan_error.
-  await page.evaluate(() => mc.patch({ base_rev: 2, base_seq: 3, rev: 3, seq: 4, ts: 1025, scan_error: "oops", scan_started: 1024, hostMetrics: { server: { level: "warn" } }, upsert: [] }));
-  assert.deepEqual(await page.evaluate(() => ({ err: ui.raw.scan_error, started: ui.raw.scan_started, lvl: ui.raw.hostMetrics?.server?.level })), { err: "oops", started: 1024, lvl: "warn" });
-  await page.evaluate(() => mc.patch({ base_rev: 3, base_seq: 4, rev: 4, seq: 5, ts: 1030, scan_error: null, upsert: [] }));
-  assert.equal(await page.evaluate(() => "scan_error" in ui.raw), false, "null scan_error in delta must delete key");
+  assert.deepEqual(afterDelta, { sameQ: true, sameAlpha: true, names: ["alpha", "gamma"] });
 
   // honey() preserves exact largest fitting R across non-monotonic aspect transitions.
   assert.equal(await page.evaluate(() => honey(5, 938, 260).R), 96, "honey(5, 938, 260) must keep R=96");
 
   // cellSig invalidates when steps.length changes.
-  await page.evaluate(u => mc.patch(u), { base_rev: 4, base_seq: 5, rev: 5, seq: 6, ts: 1035, upsert: [mkPuck("alpha", { state: "raised", step: "merge", steps: ["mr_open", "ci_green", "merge", "deploy"] })] });
+  const p1b = mkPuck("alpha", { state: "raised", step: "merge", steps: ["mr_open", "ci_green", "merge", "deploy"] });
+  await page.evaluate(s => mc.update(s), { ts: 1015, scanned: 1015, pucks: [p1b, p3] });
   assert.equal(await page.evaluate(() => document.querySelector(".cell[data-name='alpha'] polygon.prog")?.getAttribute("pathLength")), "4", "steps.length change must repaint cell progress ring");
-  assert.deepEqual(page._errs, []);
-  await page.close();
-});
-
-test("dashboard: verify thumbs_hash cache hydrates omitted thumbs and requests resync on unknown hash", async browser => {
-  const page = await bootDash(browser);
-  const withThumb = mkPuck("v-app", {
-    state: "raised",
-    mr: {
-      iid: 20, ref: "!20", state: "opened", title: "Verify UI",
-      verify: { phase: "pass", verdict: "pass", thumbs_hash: "h-abc", thumbs: [{ label: "home", data_uri: TINY_PNG }] },
-    },
-  });
-  await page.evaluate(s => mc.update(s), { ts: 2000, scanned: 2000, rev: 10, pucks: [withThumb] });
-
-  // Next frame omits thumbs payload but sends matching thumbs_hash.
-  const omittedThumb = mkPuck("v-app", {
-    state: "raised",
-    mr: {
-      iid: 20, ref: "!20", state: "opened", title: "Verify UI",
-      verify: { phase: "pass", verdict: "pass", thumbs_hash: "h-abc" },
-    },
-  });
-  await page.evaluate(s => mc.update(s), { ts: 2005, scanned: 2000, rev: 11, pucks: [omittedThumb] });
-  const hydrated = await page.evaluate(() => puckOf("v-app")?.mr?.verify?.thumbs?.[0]?.label);
-  assert.equal(hydrated, "home", "cached thumbs should hydrate when thumbs_hash matches");
-
-  // Unknown thumbs_hash triggers ready resync once (including on multi-host snaps where snap.rev is undefined).
-  const readyBefore = await page.evaluate(() => window.__posts.filter(m => m.cmd === "ready").length);
-  const unknownThumb = mkPuck("v-app", {
-    state: "raised",
-    mr: { iid: 20, ref: "!20", state: "opened", title: "Verify UI", verify: { phase: "pass", verdict: "pass", thumbs_hash: "h-missing" } },
-  });
-  await page.evaluate(s => mc.update(s), { ts: 2010, scanned: 2000, halves: [{ host: "server", rev: 12 }], pucks: [unknownThumb] });
-  const readyAfter = await page.evaluate(() => window.__posts.filter(m => m.cmd === "ready").length);
-  assert.equal(readyAfter, readyBefore + 1, "unknown thumbs_hash must request full resync even when snap.rev is undefined");
-  // Same missing hash does not re-trigger resync.
-  await page.evaluate(s => mc.update(s), { ts: 2012, scanned: 2000, halves: [{ host: "server", rev: 13 }], pucks: [unknownThumb] });
-  assert.equal(await page.evaluate(() => window.__posts.filter(m => m.cmd === "ready").length), readyBefore + 1);
+  // the page posts no resync of its own: a whole snapshot is all it ever gets
+  assert.equal(await page.evaluate(() => typeof mc.patch), "undefined");
   assert.deepEqual(page._errs, []);
   await page.close();
 });

@@ -593,3 +593,36 @@ def test_review_regressions_nested_worktree_trust_prompts_and_batch_mock(gl_home
     info = greenlight._batch_repo_branch_info([{"repo_id": "r1", "path": str(parent)}])
     upstreams, gone = info["r1"]
     assert upstreams == {} and gone.get("feat/nested") is False
+
+
+def test_lifecycle_cache_sees_trust_revoke_and_origin_change(gl_home, tmp_path, monkeypatch):
+    """#482 review: the lifecycle cache keyed a trust file nobody writes, and not origin; a revoke or a new remote served stale."""
+    import greenlight
+    import trust
+
+    repo = _init_repo(tmp_path / "rv-repo")
+    (repo / ".greenlight").mkdir()
+    (repo / ".greenlight" / "lifecycle.md").write_text("# pb\n\n1. `ci_green` — CI.\n2. `merge` — Merge.\n\n## Rules\n\nRepo rule.\n")
+    _git(repo, "remote", "add", "origin", "https://github.com/acme/rv-repo.git")
+    proj = "acme/rv-repo"
+    greenlight.clear_caches()
+    greenlight.UNTRUSTED.clear()
+    greenlight.REPO_IDS.clear()
+    greenlight.REPO_MAIN[proj] = (time.time(), str(repo))
+    trust.allow(str(repo))
+    try:
+        assert greenlight.lifecycle_doc(proj)["source"] == "repo"
+        key1 = greenlight._lifecycle_cache_key(proj)
+        # A new origin is a new key once _base_id re-asks git (its TTL; cleared here)
+        _git(repo, "remote", "set-url", "origin", "https://github.com/other/rv-fork.git")
+        greenlight.REPO_IDS.clear()
+        assert greenlight._lifecycle_cache_key(proj) != key1
+        # Revoking the playbook (only trust.STORE changes) must stop serving the cached repo lifecycle
+        assert greenlight.lifecycle_doc(proj)["source"] == "repo"
+        trust.revoke(str(repo))
+        assert greenlight.lifecycle_doc(proj)["source"] != "repo"
+    finally:
+        greenlight.UNTRUSTED.clear()
+        greenlight.REPO_MAIN.pop(proj, None)
+        greenlight.REPO_IDS.clear()
+        greenlight.clear_caches()

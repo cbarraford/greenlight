@@ -57,6 +57,7 @@ import select
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -68,46 +69,53 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
+def turn(session):
+    """How a Basement pane's agent ended its turn, read off its screen the way greenlight reads any agent's: ade_common.agent_state
+    (System One when set up, else the patterns). The page asks once the agent's spinner has stayed gone a few seconds, so its
+    "Finished" means finished, not a question in prose, a loop, a usage limit or a logout. Imports its own modules: the
+    `dash.py turn` fast path calls it before the rest of dash.py loads."""
+    import ade_basement  # noqa: PLC0415 - here: its tmux socket is the app's (GREENLIGHT_TMUX_SOCKET)
+    import ade_common  # noqa: PLC0415
+    import diag  # noqa: PLC0415
+    try:
+        raw = ade_basement.tmux("capture-pane", "-p", "-e", "-t", f"={session}:")  # -e: a dim prompt suggestion isn't a draft
+    except RuntimeError as e:
+        if not ade_basement.is_target_gone(e):
+            raise
+        raw = ""
+    if not raw:  # pane/session closed mid-read or tmux server exited
+        with diag.span("turn") as sp:
+            sp["provider"], sp["state"] = "local", "gone"
+        return {"state": "gone", "prob": 1.0}
+    lines = raw.splitlines()
+    agent_label = "Claude Code"
+    with contextlib.suppress(Exception):
+        meta = ade_basement.tmux("display-message", "-p", "-t", f"={session}:", "#{pane_title}\t#{pane_current_command}").strip()
+        title, _, cmd = meta.partition("\t")
+        kind = ade_basement.agent_type(title, cmd)
+        agent_label = {"claude": "Claude Code", "codex": "Codex", "agy": "Antigravity",
+                       "gemini": "Gemini CLI", "opencode": "opencode", "pi": "pi"}.get(kind or "", "Claude Code")
+    with diag.span("turn") as sp:
+        r = ade_common.agent_state(lines, agent_label)
+        sp["provider"], sp["state"] = r["provider"], r["state"]
+    return {"state": r["state"], "prob": r["prob"]}
+
+
 def _fast_cli_turn(argv: list[str]) -> bool:
     """Fast-path `dash.py turn <mc-session>` before importing greenlight and 15+ heavy modules."""
     if len(argv) != 2 or argv[0] != "turn" or not re.fullmatch(r"mc-[\w-]{1,64}", argv[1]):
         return False
-    import ade_basement  # noqa: PLC0415
-    import ade_common  # noqa: PLC0415
     import diag  # noqa: PLC0415
 
     diag.install("dash")
     session = argv[1]
     try:
-        try:
-            raw = ade_basement.tmux("capture-pane", "-p", "-e", "-t", f"={session}:")
-        except RuntimeError as e:
-            if not ade_basement.is_target_gone(e):
-                raise
-            raw = ""
-        if not raw:
-            with diag.span("turn") as sp:
-                sp["provider"], sp["state"] = "local", "gone"
-            out = {"session": session, "state": "gone", "prob": 1.0}
-        else:
-            lines = raw.splitlines()
-            agent_label = "Claude Code"
-            with contextlib.suppress(Exception):
-                meta = ade_basement.tmux("display-message", "-p", "-t", f"={session}:", "#{pane_title}\t#{pane_current_command}").strip()
-                title, _, cmd = meta.partition("\t")
-                kind = ade_basement.agent_type(title, cmd)
-                agent_label = {"claude": "Claude Code", "codex": "Codex", "agy": "Antigravity",
-                               "gemini": "Gemini CLI", "opencode": "opencode", "pi": "pi"}.get(kind or "", "Claude Code")
-            with diag.span("turn") as sp:
-                r = ade_common.agent_state(lines, agent_label)
-                sp["provider"], sp["state"] = r["provider"], r["state"]
-            out = {"session": session, "state": r["state"], "prob": r["prob"]}
-        print(json.dumps(out, separators=(",", ":")))
+        out = {"session": session, **turn(session)}
     except Exception as e:  # noqa: BLE001
         diag.event("dash_error", op="turn", sub=None, **diag.failure(e))
-        print(json.dumps({"session": session, "error": str(e)[:200]}, separators=(",", ":")))
+        out = {"session": session, "error": str(e)[:200]}
+    print(json.dumps(out, separators=(",", ":")))
     return True
-
 
 if __name__ == "__main__" and _fast_cli_turn(sys.argv[1:]):
     sys.exit(0)
@@ -1245,37 +1253,6 @@ def tree(path, every=False):
     raise LookupError(f"no workspace at {path}{peers.hint(path)}")
 
 
-def turn(session):
-    """How a Basement pane's agent ended its turn, read off its screen the way greenlight reads any agent's: ade_common.agent_state
-    (System One when set up, else the patterns). The page asks once the agent's spinner has stayed gone a few seconds, so its
-    "Finished" means finished, not a question in prose, a loop, a usage limit or a logout."""
-    import ade_basement  # here: its tmux socket is the app's (GREENLIGHT_TMUX_SOCKET)
-    try:
-        raw = ade_basement.tmux("capture-pane", "-p", "-e", "-t", f"={session}:")  # -e: a dim prompt suggestion isn't a draft
-    except RuntimeError as e:
-        if not ade_basement.is_target_gone(e):
-            raise
-        raw = ""
-    if not raw:  # pane/session closed mid-read or tmux server exited
-        with diag.span("turn") as sp:
-            sp["provider"], sp["state"] = "local", "gone"
-        return {"state": "gone", "prob": 1.0}
-    lines = raw.splitlines()
-    agent_label = "Claude Code"
-    try:
-        meta = ade_basement.tmux("display-message", "-p", "-t", f"={session}:", "#{pane_title}\t#{pane_current_command}").strip()
-        title, _, cmd = meta.partition("\t")
-        kind = ade_basement.agent_type(title, cmd)
-        agent_label = {"claude": "Claude Code", "codex": "Codex", "agy": "Antigravity",
-                       "gemini": "Gemini CLI", "opencode": "opencode", "pi": "pi"}.get(kind or "", "Claude Code")
-    except Exception:
-        pass
-    with diag.span("turn") as sp:
-        r = ade_common.agent_state(lines, agent_label)
-        sp["provider"], sp["state"] = r["provider"], r["state"]
-    return {"state": r["state"], "prob": r["prob"]}
-
-
 def _tree_info_shortstat(git_fn):
     base = git_fn("merge-base", "HEAD", "origin/HEAD").stdout.strip() or "HEAD"
     return git_fn("diff", "--shortstat", base).stdout
@@ -1655,22 +1632,40 @@ def tree_new(path, o):
 DIFF_CAP = 300_000  # chars of patch: the answer is one JSON line back over ssh
 
 
+def _untracked_patch(rel: str, mode: str, raw: bytes) -> tuple[int, str]:
+    """git diff --no-index's text patch for a new file: lines split on \n only (a \r or \f stays in its line)."""
+    lines = raw.split(b"\n")
+    if raw.endswith(b"\n"):
+        lines.pop()
+    n = len(lines)
+    body = "".join(f"+{ln.decode('utf-8', errors='replace')}\n" for ln in lines)
+    no_nl = "\\ No newline at end of file\n" if not raw.endswith(b"\n") else ""
+    rng = "1" if n == 1 else f"1,{n}"
+    return n, f"diff --git a/{rel} b/{rel}\nnew file mode {mode}\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +{rng} @@\n{body}{no_nl}"
+
+
 def _untracked_diff(root: Path, rel: str, want_patch: bool) -> tuple[str, str, str]:
-    """Compute numstat (add, del) and optional unified diff for one untracked file in pure Python (zero git forks)."""
+    """Compute numstat (add, del) and optional unified diff for one untracked file in pure Python (zero git forks), as
+    git diff --no-index shows it: a symlink is its target path (mode 120000, never followed), an executable is 100755."""
     fp = root / rel
     try:
-        st = fp.stat()
+        st = fp.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            n, patch = _untracked_patch(rel, "120000", os.fsencode(os.readlink(fp)))
+            return str(n), "0", patch if want_patch else ""
         size = st.st_size
     except OSError:
         return "0", "0", ""
     if size == 0:
         return "0", "0", ""
+    mode = "100755" if st.st_mode & 0o111 else "100644"
+    binary = f"diff --git a/{rel} b/{rel}\nnew file mode {mode}\nBinary files /dev/null and b/{rel} differ\n" if want_patch else ""
     if size > DIFF_CAP:
         try:
             with fp.open("rb") as fh:
                 head = fh.read(8192)
                 if b"\x00" in head:
-                    return "-", "-", f"diff --git a/{rel} b/{rel}\nnew file mode 100644\nBinary files /dev/null and b/{rel} differ\n" if want_patch else ""
+                    return "-", "-", binary
                 lines = head.count(b"\n")
                 last = head[-1:]
                 while chunk := fh.read(65536):
@@ -1686,16 +1681,9 @@ def _untracked_diff(root: Path, rel: str, want_patch: bool) -> tuple[str, str, s
     except OSError:
         return "0", "0", ""
     if b"\x00" in raw[:8192]:
-        return "-", "-", f"diff --git a/{rel} b/{rel}\nnew file mode 100644\nBinary files /dev/null and b/{rel} differ\n" if want_patch else ""
-    text = raw.decode("utf-8", errors="replace")
-    lines_list = text.splitlines()
-    nlines = len(lines_list)
-    if not want_patch:
-        return str(nlines), "0", ""
-    body = "".join(f"+{ln}\n" for ln in lines_list)
-    no_nl = "\\ No newline at end of file\n" if raw and not raw.endswith(b"\n") else ""
-    hdr = f"diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{nlines} @@\n"
-    return str(nlines), "0", hdr + body + no_nl
+        return "-", "-", binary
+    n, patch = _untracked_patch(rel, mode, raw)
+    return str(n), "0", patch if want_patch else ""
 
 
 def tree_diff(path, mode):
@@ -2978,7 +2966,7 @@ def transcript_files(path):
     cutoff = time.time() - 30 * 86400
     codex_root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
     want_path = path.rstrip("/") or "/"
-    for day_dir in _codex_day_dirs(codex_root, cutoff):
+    for day_dir in _codex_day_dirs(codex_root, cutoff, prune=False):  # by file mtime, below: a resumed rollout's day dir is old
         try:
             ents = list(os.scandir(day_dir))
         except OSError:
@@ -2993,7 +2981,7 @@ def transcript_files(path):
             if st.st_mtime <= cutoff or st.st_size <= 0:
                 continue
             ep = Path(ent.path)
-            cwd, _, _ = _codex_rollout_head(ep, st.st_ino, st.st_size)
+            cwd, _, _ = _codex_rollout_head(ep, st.st_ino, st.st_size, subagents=True)
             if cwd == want_path:
                 fs.append((st.st_mtime, ep, "codex"))
     fs.extend(_agy_transcript_files(path, cutoff))
@@ -3867,9 +3855,12 @@ def _encode_delta_frame(s: dict, st: dict, *, with_trees: bool = False) -> dict:
     pane_evs = (s.get("basement") or {}).get("pane_events") or []
     hm_field = {"hostMetrics": s["hostMetrics"]} if "hostMetrics" in s else ({"hostMetrics": None} if st.get("had_host_metrics") else {})
     st["had_host_metrics"] = "hostMetrics" in s
+    # listedAt: when this frame listed the worktrees it says are unchanged, so the app can put that listing back over a one-off
+    # fetch's older answer (or a failed fetch's listOk false), and never over a newer one
+    listed = {"listedAt": s["basement"]["listedAt"]} if not basement_changed and "listedAt" in (s.get("basement") or {}) else {}
     if not center_changed and not basement_changed:
-        return {"kind": "heartbeat", **meta, "ts": s["ts"], "usage": s.get("usage", []), **hm_field, **b_err, "pane_events": pane_evs}
-    out: dict = {"kind": "delta", "base_seq": st["seq"] - 1, **meta, "ts": s["ts"], "usage": s.get("usage", []), **hm_field, **b_err}
+        return {"kind": "heartbeat", **meta, "ts": s["ts"], "usage": s.get("usage", []), **hm_field, **b_err, **listed, "pane_events": pane_evs}
+    out: dict = {"kind": "delta", "base_seq": st["seq"] - 1, **meta, "ts": s["ts"], "usage": s.get("usage", []), **hm_field, **b_err, **listed}
     if center_changed:
         for k in st.get("sent_keys", set()) - cur_center_keys:
             out[k] = None

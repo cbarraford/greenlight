@@ -73,7 +73,7 @@ def agent_sessions(panes, paths):
 
 
 _CACHE_LOCK = threading.Lock()
-_CODEX_HEAD_CACHE: dict[tuple[str, int, int], tuple[str, str, str]] = {}
+_CODEX_HEAD_CACHE: dict[tuple[str, int, int], tuple[str, str, str, bool]] = {}  # (cwd, real cwd, id, subagent)
 _AGY_DB_CACHE: dict[str, tuple[tuple, list[tuple[str, list[str], float]]]] = {}
 _OPENCODE_DB_CACHE: dict[str, tuple[tuple, list[tuple[str, str, float]]]] = {}
 _UUID_TAIL_RE = re.compile(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$")
@@ -151,24 +151,31 @@ def _claude_latest_session(path: str, cutoff: float) -> tuple[float, str] | None
     return best
 
 
-def _codex_rollout_head(path: Path, ino: int, size: int) -> tuple[str, str, str]:
+def _codex_rollout_head(path: Path, ino: int, size: int, subagents: bool = False) -> tuple[str, str, str]:
+    """A rollout's (cwd, real cwd, session id) off its first line; all "" for none, and for a subagent's rollout unless
+    `subagents` (the latest-session pick skips them; the transcript list shows them, as it always has)."""
     if size <= 0:
         return "", "", ""
     key = (str(path), ino, size)
     with _CACHE_LOCK:
-        if key in _CODEX_HEAD_CACHE:
-            return _CODEX_HEAD_CACHE[key]
-    cwd, real_cwd, sid = "", "", ""
+        hit = _CODEX_HEAD_CACHE.get(key)
+    if hit is None:
+        hit = _read_codex_rollout_head(path)
+        with _CACHE_LOCK:
+            _CODEX_HEAD_CACHE[key] = hit
+    cwd, real_cwd, sid, sub = hit
+    return ("", "", "") if sub and not subagents else (cwd, real_cwd, sid)
+
+
+def _read_codex_rollout_head(path: Path) -> tuple[str, str, str, bool]:
+    cwd, real_cwd, sid, sub = "", "", "", False
     try:
         with path.open(errors="replace") as fh:
             first = fh.readline()
         payload = (json.loads(first).get("payload") or {}) if first else {}
         if isinstance(payload, dict):
             src = payload.get("source")
-            if isinstance(src, dict) and "subagent" in src:
-                with _CACHE_LOCK:
-                    _CODEX_HEAD_CACHE[key] = ("", "", "")
-                return "", "", ""
+            sub = isinstance(src, dict) and "subagent" in src
             raw_cwd = str(payload.get("cwd") or "")
             cwd = (raw_cwd.rstrip("/") or "/") if raw_cwd else ""
             sid = _valid_session_id(payload.get("id") or payload.get("session_id")) or ""
@@ -178,10 +185,7 @@ def _codex_rollout_head(path: Path, ino: int, size: int) -> tuple[str, str, str]
         sid = m.group(1)
     if cwd:
         real_cwd = external.real(cwd).rstrip("/") or "/"
-    res = (cwd, real_cwd, sid) if cwd else ("", "", "")
-    with _CACHE_LOCK:
-        _CODEX_HEAD_CACHE[key] = res
-    return res
+    return (cwd, real_cwd, sid, sub) if cwd else ("", "", "", sub)
 
 
 def _safe_subdirs(p: Path) -> list[Path]:
@@ -191,7 +195,9 @@ def _safe_subdirs(p: Path) -> list[Path]:
         return []
 
 
-def _codex_day_dirs(root: Path, cutoff: float) -> list[Path]:
+def _codex_day_dirs(root: Path, cutoff: float, prune: bool = True) -> list[Path]:
+    """Codex's sessions/Y/M/D dirs. prune: skip a day older than cutoff whose dir hasn't changed since (a rollout appended
+    to, as a resumed session's, leaves its dir's mtime alone: a caller that must see those passes prune=False)."""
     out: list[Path] = []
     try:
         if not root.is_dir():
@@ -203,7 +209,7 @@ def _codex_day_dirs(root: Path, cutoff: float) -> list[Path]:
             for d in _safe_subdirs(m):
                 with contextlib.suppress(OSError):
                     dt = _parse_day_dir(y.name, m.name, d.name)
-                    if dt is not None and dt < cutoff - 86400 and d.stat().st_mtime < cutoff - 86400:
+                    if prune and dt is not None and dt < cutoff - 86400 and d.stat().st_mtime < cutoff - 86400:
                         continue
                     out.append(d)
     return out
