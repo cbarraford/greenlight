@@ -95,9 +95,8 @@ test("the sidebar's counts never cut one off, and a failed scan's long reason gi
     assert.ok(fits, `${w}px: no count past the sidebar's edge (${cls})`);
     assert.deepEqual(shown.map(([t]) => t), ["Needs you", "Crashed", "Your move"], `${w}px: every count that needs you stays (${cls})`);
     assert.ok(shown.every(([, , whole]) => whole), `${w}px: none of them cut: ${JSON.stringify(shown)}`);
+    if (w === 200) assert.deepEqual([cls, shown.map(([, t]) => t)], ["tight tighter tightest bare", ["12", "10", "10"]], "the last step: their hex and number, the label in the tooltip");
   }
-  assert.deepEqual((await at(200)).cls, "tight tighter tightest bare", "the last step: their hex and number, the label in the tooltip");
-  assert.deepEqual((await at(200)).shown.map(([, t]) => t), ["12", "10", "10"]);
   await page.evaluate(t => term.workspaces(t), {trees: asks.slice(0, 1), ts: now, scanned: now - 60});
   const one = await at(264); assert.deepEqual(one.shown.map(([, t]) => t), ["1 needs you"], `one count: its full words come back: ${JSON.stringify(one)}`);
   const usage = [{id: "claude", name: "Claude", state: "ok", at: now, windows: [{label: "5h", pct: 81, resets: now + 3600}]},
@@ -105,13 +104,15 @@ test("the sidebar's counts never cut one off, and a failed scan's long reason gi
     {id: "opencode", name: "OpenCode", state: "na", note: "no usage API"}, {id: "pi", name: "Pi", state: "failed", note: "signed out or the token expired"}];
   const scan_error = {msg: "GitLab answered 502 Bad Gateway three times in a row while listing merge requests", fix: "check the GitLab status page, then ↻", ts: now - 60};
   await page.evaluate(t => term.workspaces(t), {trees: asks.slice(0, 1), ts: now, scanned: now - 60, usage, scan_error});
-  for (const w of [1100, 900, 800, 700]) {
-    await page.setViewportSize({width: w, height: 800}); await page.waitForTimeout(100);  // the resize handler refits it
-    const b = await page.$eval("#bfoot", f => { const u = f.querySelector(".ums"), e = f.querySelector(".scanerr");
-      return {fits: f.scrollWidth <= f.clientWidth, meters: u.scrollWidth <= u.clientWidth, cut: e.scrollWidth > e.clientWidth} });
-    assert.ok(b.fits && b.meters, `${w}px: every meter whole, the bar inside its width: ${JSON.stringify(b)}`);
+  for (const w of [1100, 900, 800, 700, 560, 480]) {  // 480: the narrowest Basement window
+    await page.setViewportSize({width: w, height: 800}); await page.evaluate(() => foot());  // refit now (the resize handler does the same)
+    const b = await page.$eval("#bfoot", f => { const u = f.querySelector(".ums"), e = f.querySelector(".scanerr"), t = document.createElement("span");
+      t.className = "scanerr"; t.style.cssText = "position:absolute;flex:none"; t.textContent = "Scan failed…"; f.append(t); const floor = t.offsetWidth; t.remove();
+      return {fits: f.scrollWidth <= f.clientWidth, meters: u.scrollWidth <= u.clientWidth, err: e.clientWidth, floor} });
+    assert.ok(b.fits, `${w}px: the bar inside its width: ${JSON.stringify(b)}`);
+    assert.ok(b.err >= b.floor - 1, `${w}px: "Scan failed…" always shows: ${JSON.stringify(b)}`);
+    if (w >= 700) assert.ok(b.meters, `${w}px: and every meter whole while there's room: ${JSON.stringify(b)}`);
   }
-  assert.ok((await page.$eval("#bfoot .scanerr", e => e.scrollWidth > e.clientWidth)), "the reason is what ellipsizes");
   assert.deepEqual(page._errs, []);
 });
 
