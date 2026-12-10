@@ -181,6 +181,12 @@ def auto_prompt(kind, g, prompt):
     return f"{AUTO_HEAD}{AUTO[kind][1][g][1]} {audit.brief(kind, g)}".rstrip() + f"\n\n{prompt}"
 
 
+def _in_full_send(r):
+    """The row is in full send (scripts/fullsend.py): read only when Auto-run would mark a move, so most rows skip the file."""
+    import fullsend  # noqa: PLC0415 - lazy: only for rows Auto-run would mark
+    return fullsend.is_member(r)
+
+
 def _attach_auto(out, r, mr, mine, on_auto, stuck):
     """Mark moves that Settings › Repositories › Auto-run will run unattended."""
     for m in out:
@@ -279,6 +285,8 @@ def moves(r, blk=None, card=None, attempts=None, full_send=False):
         or nxt.get("owner") == "parked" or "goal says hold" in (nxt.get("action") or "").lower()
     )
     on_auto = {} if held_or_parked or r.get("_stale_forge") else {**_effective_autorun().get(repo, {}), **(FULL_SEND_AUTO if full_send else {})}
+    if on_auto and not full_send and _in_full_send(r):
+        on_auto = {k: g for k, g in on_auto.items() if k not in FULL_SEND_AUTO}  # the orchestrator drives a member's fixes: two drivers launched twice on one commit; merge and review stay Auto-run's
     vals = prompt_vals(r, ci=on["ci"])
     retry_note = ws_state.retry_context(card or {}, attempts) if attempts else ""
     picks = prompt_agents(repo)
