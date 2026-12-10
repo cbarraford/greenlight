@@ -4551,8 +4551,49 @@ def grouped_moot(names, asked, rows):
     return True
 
 
+def stuck_moot(key, rec, row):
+    """Why an agent-stuck question (`@stuck:`, orchestrate's fork 'ask the user') no longer applies, or "". It was asked about
+    an idle agent at one step@sha (its decision record's); once this scan's row has moved on, the dashboard would otherwise
+    keep reading "Needs you" while nothing waits (2026-12-10: three rows, their agents re-dispatched and working). Moved on:
+    a new head or step, an agent working on it again, or a dispatch since it was asked. A forge blip (an error row) says
+    nothing; a dirty-ahead question is about the tree, which orchestrate rechecks, so only a new head or step closes it."""
+    since, nxt = rec.get("ts"), (row or {}).get("next") or {}
+    if not row or not _is_num(since) or row.get("_stale_forge") or nxt.get("step") == "error":
+        return ""
+    sha = (row.get("mr") or {}).get("sha")
+    if rec.get("sha") and sha and sha != rec["sha"]:
+        return f"situation changed: new head {sha[:12]}"
+    if rec.get("step") and nxt.get("step") and nxt["step"] != rec["step"]:
+        return f"situation changed: {nxt['step']}"
+    if key.endswith(":dirty-ahead"):
+        return ""
+    if (row.get("agent") or {}).get("state") == "working":  # asked only while its agent sat idle: someone set it going again
+        return "an agent is working on it again"
+    import ws_state  # noqa: PLC0415
+    card = ws_state.load(row["card"]) if row.get("card") and ws_state.path(row["card"]).exists() else {}
+    if any(isinstance(d, dict) and _is_num(d.get("ts")) and d["ts"] > since for d in card.get("dispatches") or []):
+        return "dispatched again since it was asked"
+    return ""
+
+
+def drop_asked_fork(row, key):
+    """The card's 'ask the user' verdict that asked `key`: dropped with its question, so the row isn't held as the user's
+    (asking_holds) on a question that's gone, and the tick judges the step afresh if the agent stops on it again."""
+    if not row.get("card"):
+        return
+    import orchestrate  # noqa: PLC0415
+    import ws_state  # noqa: PLC0415
+    with contextlib.suppress(Exception), ws_state.lock():
+        card = ws_state.load(row["card"])
+        forks = card.get("forks") if isinstance(card.get("forks"), dict) else {}
+        drop = [s for s, v in forks.items() if isinstance(v, dict) and v.get("ping_key") == key and v.get("choice") == orchestrate.FORK[-1]]
+        if drop:
+            card["forks"] = {s: v for s, v in forks.items() if s not in drop}
+            ws_state.save(card)
+
+
 def close_stale(rows):
-    """Questions about a workspace close once it's gone or no longer waiting on me."""
+    """Questions about a workspace close once it's gone or no longer waiting on me (an agent-stuck one: stuck_moot)."""
     open_pings = pinged()
     if not open_pings:
         return
@@ -4573,14 +4614,19 @@ def close_stale(rows):
     for r in all_decs if group_ws else ():
         if r.get("key") in group_ws:
             asked[r["key"]] = [t for t in r.get("workspaces") or [r] if t.get("workspace")]  # several: their own situations, not the shared fields
+    stuck_recs = {}
     if need_stuck:
         stuck_ids = {r.get("key"): [t.get("worktree_id") for t in [r] + (r.get("workspaces") or []) if t.get("worktree_id")]
                      for r in all_decs if str(r.get("key", "")).startswith(ws_prefixes)}
+        stuck_recs = {r["key"]: r for r in all_decs if str(r.get("key", "")).startswith("@stuck:")}  # the latest record wins
     for key in open_pings:
         if key.startswith(ws_prefixes):
             names = stuck_ids.get(key) or stuck_ws.get(key, [])
             if names and not any(name in by_key for name in names):
                 resolve(key, "workspace removed")
+            elif (rec := stuck_recs.get(key)) and (why := stuck_moot(key, rec, by_key.get(rec.get("worktree_id")))):
+                resolve(key, why)
+                drop_asked_fork(by_key[rec["worktree_id"]], key)
             continue
         if key.startswith("@undo:"):
             names = undo_ws.get(key, [])

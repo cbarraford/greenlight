@@ -441,6 +441,67 @@ assert not greenlight.grouped_moot(["w"], [{"workspace": "w", "worktree_id": "re
 del os.environ["ORCA_ENVIRONMENT"]
 for k in ("@grp-done", "@grp-again", "@grp-auto", "@grp-skip", "@grp-pair"):
     greenlight.resolve(k, "test over")
+
+# an agent-stuck question closes once its workspace moves on: a new head or step, its agent working again, or a dispatch since
+# (2026-12-10: three Full send rows read "Needs you" for hours while their re-dispatched agents worked). Its 'ask the user'
+# verdict goes with it, so asking_holds doesn't keep the row the user's on a question that's gone.
+import ws_state, orchestrate
+def stuck_row(name, step="ci_green", sha="a" * 40, agent="done", owner="agent"):
+    return {"id": f"/wt/{name}", "name": name, "card": name, "project": "o/r", "forge": "github", "branch": name, "goal": "Fix it",
+            "mr": {"ref": "#7", "iid": 7, "sha": sha, "target_branch": "main", "state": "opened"},
+            "next": {"step": step, "owner": owner, "action": "Fix CI"}, "agent": {"state": agent}}
+def ask_stuck(name, tail="q1", **kw):
+    r = stuck_row(name, **kw)
+    last_json.write_text(json.dumps({"rows": [r]}))  # the record takes its situation (step, sha) from the last scan
+    key = f"@stuck:{name}:{tail}"
+    greenlight.ping(f"{name}: greenlight won't continue on its own\nOptions: dispatch again | leave it", key, ws=[r["id"]], kind="agent-stuck")
+    rec = next(d for d in reversed(greenlight.decisions.load()) if d.get("key") == key)
+    with ws_state.lock():
+        card = ws_state.load(name)
+        card["forks"] = {f"ci_green@{'a' * 40}": {"choice": orchestrate.FORK[-1], "done": True, "ping_key": key, "ts": rec["ts"]},
+                         "other@sig": {"choice": orchestrate.FORK[0], "done": True}}
+        card["dispatches"] = [{"ts": rec["ts"] - 60, "sig": f"ci_green@{'a' * 40}", "step": "ci_green", "judged": True}]
+        ws_state.save(card)
+    return key, rec
+def closed_why(key):
+    return next((e.get("why") for e in reversed(greenlight.outbox_events()) if e.get("resolve") == key), None)
+key, rec = ask_stuck("st-idle")
+greenlight.close_stale([stuck_row("st-idle")])  # nothing moved: still the user's, and still held as theirs
+assert key in greenlight.pinged() and ws_state.load("st-idle")["forks"][f"ci_green@{'a' * 40}"]["ping_key"] == key
+held = [stuck_row("st-idle") | {"card": "st-idle"}]
+greenlight.asking_holds(held)
+assert held[0]["next"]["owner"] == "me" and held[0]["next"]["asked"] == key
+greenlight.close_stale([stuck_row("st-idle", step="error", sha="b" * 40)])  # a forge blip's error row says nothing
+greenlight.close_stale([stuck_row("st-idle") | {"_stale_forge": True, "agent": {"state": "working"}}])
+assert key in greenlight.pinged()
+greenlight.close_stale([stuck_row("st-idle", agent="working", owner="working")])  # re-dispatched: its agent works again
+assert key not in greenlight.pinged() and closed_why(key) == "an agent is working on it again"
+assert set(ws_state.load("st-idle")["forks"]) == {"other@sig"}  # only the verdict that asked it
+held = [stuck_row("st-idle")]
+greenlight.asking_holds(held)  # its agent stopped again: the tick's, not a question nobody can answer
+assert held[0]["next"]["owner"] == "agent" and "asked" not in held[0]["next"]
+key, _ = ask_stuck("st-head")
+greenlight.close_stale([stuck_row("st-head", sha="b" * 40)])
+assert key not in greenlight.pinged() and closed_why(key) == f"situation changed: new head {'b' * 12}"
+key, _ = ask_stuck("st-step")
+greenlight.close_stale([stuck_row("st-step", step="reviewed")])
+assert key not in greenlight.pinged() and closed_why(key) == "situation changed: reviewed"
+key, rec = ask_stuck("st-disp")
+with ws_state.lock():
+    card = ws_state.load("st-disp")
+    card["dispatches"] = [{"ts": rec["ts"] + 5, "sig": f"ci_green@{'a' * 40}", "step": "ci_green"}] + card["dispatches"]
+    ws_state.save(card)
+greenlight.close_stale([stuck_row("st-disp")])  # sent again (the inbox, Chief, a hand-over) and already stopped
+assert key not in greenlight.pinged() and closed_why(key) == "dispatched again since it was asked"
+key, _ = ask_stuck("st-dirty", tail="dirty-ahead")  # about the tree: an agent at work doesn't settle it, a push does
+greenlight.close_stale([stuck_row("st-dirty", agent="working", owner="working")])
+assert key in greenlight.pinged()
+greenlight.close_stale([stuck_row("st-dirty", sha="c" * 40)])
+assert key not in greenlight.pinged()
+key, _ = ask_stuck("st-gone")
+greenlight.close_stale([])
+assert closed_why(key) == "workspace removed"
+last_json.write_text(kept_scan)
 with (greenlight.STATE / "outbox.jsonl").open("ab") as interrupted:
     interrupted.write(b'{"text":"incomplete"')
 greenlight.outbox({"text": "after partial append"})
