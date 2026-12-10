@@ -184,6 +184,13 @@ def release(x: int, y: int) -> bytes:
     return f"\x1b[<0;{x};{y}m".encode()
 
 
+def let_go(pane: Pane) -> None:
+    """A released drag's selection is held in copy-mode; the page's next click or key sends HIST_EXIT, which leaves it."""
+    assert pane.fmt("#{pane_in_mode} #{selection_present}") == "1 1", "released: the selection is held"
+    pane.send(EXIT)
+    assert pane.fmt("#{pane_in_mode}") == "0", "a click or a key lets it go"
+
+
 def copied(pane: Pane) -> str:
     m = re.findall(rb"\x1b\]52;[^;]*;([A-Za-z0-9+/=]*)(?:\x07|\x1b\\)", pane.out)
     assert m, "the copy reached the page as OSC 52"
@@ -196,7 +203,7 @@ def test_a_drag_selects_in_tmux_history_and_its_end_copies_to_the_page(pane):
     pane.send(press(1, 5) + drag(3, 6) + drag(3, 8))
     assert pane.fmt("#{pane_in_mode} #{selection_present}") == "1 1", "a drag starts a copy-mode selection"
     pane.send(release(3, 8))
-    assert pane.fmt("#{pane_in_mode}") == "0", "the drag's end copies and leaves: nothing waits in copy-mode for the next key"
+    assert pane.fmt("#{pane_in_mode} #{selection_present}") == "1 1", "the drag's end copies and holds the selection"
     got = copied(pane).split("\n")
     assert got[:3] == rows[4:7] and got[3] in (rows[7][:2], rows[7][:3]), "from the press to the release (vi's includes its cell)"
 
@@ -227,12 +234,13 @@ def test_the_wheel_mid_drag_and_the_edges_extend_the_selection_into_history(pane
     pane.send(drag(2, 11))
     pane.send(release(2, 11))
     assert len(copied(pane).splitlines()) > 15, "the wheel extended it into the history"
+    let_go(pane)
     pane.out = b""
     pane.send(press(1, 10) + drag(2, 10) + drag(2, 1), 1.0)  # dragged up to the top row: tmux scrolls on its own
     assert int(pane.fmt("#{scroll_position}")) > 5
     pane.send(release(2, 1))
     assert len(copied(pane).splitlines()) > 15
-    assert pane.fmt("#{pane_in_mode}") == "0"
+    let_go(pane)
 
 
 def test_a_press_in_an_edge_row_nudged_inward_scrolls_nothing(pane):
@@ -245,6 +253,7 @@ def test_a_press_in_an_edge_row_nudged_inward_scrolls_nothing(pane):
         pane.send(press(5, y) + drag(7, inward), 1.0)
         assert pane.fmt("#{scroll_position}") == "3", f"row {y}: only a move to the edge scrolls"
         pane.send(release(7, inward))
+        let_go(pane)
 
 
 def test_a_drag_selects_even_when_the_app_asked_for_the_mouse(pane, tmp_path):
@@ -253,6 +262,7 @@ def test_a_drag_selects_even_when_the_app_asked_for_the_mouse(pane, tmp_path):
     pane.send(press(1, 5) + drag(3, 6))
     pane.send(release(3, 6))  # the page posts each report as the mouse moves: never all in one read
     assert copied(pane).removesuffix("\n") == "12\n13", "the selection is tmux's (3.4's vi adds the newline; the page drops it)"
+    let_go(pane)  # else copy-mode eats the ^D and od never writes
     pane.send(b"\x04", 0.8)
     assert "[" not in got.read_text().replace("0000000", ""), "the app saw no clicks or drags"
 
@@ -265,7 +275,7 @@ def test_the_wheel_down_mid_drag_keeps_a_selection_begun_in_history(pane):
     pane.send(b"\x1b[<65;3;8M" * 8)
     assert pane.fmt("#{pane_in_mode} #{selection_present} #{scroll_position}") == "1 1 1"
     pane.send(release(3, 8))
-    assert pane.fmt("#{pane_in_mode}") == "0"
+    let_go(pane)
     assert len(copied(pane).splitlines()) == 8, "from the press to the release, 5 lines further down for the wheel"
 
 
@@ -276,12 +286,67 @@ def test_a_press_in_an_edge_row_then_the_wheel_scrolls_with_the_wheel(pane):
     assert pane.fmt("#{pane_in_mode} #{scroll_position}") == "1 10", "bottom row, wheel up: up it stays"
     pane.send(release(6, 24))
     assert len(copied(pane).splitlines()) > 10
+    let_go(pane)
     pane.out = b""
     pane.send(UP * 6 + DOWN * 2)
     pane.send(press(5, 1) + drag(5, 2) + b"\x1b[<65;5;1M" * 2 + drag(6, 2), 1.5)
     assert pane.fmt("#{scroll_position}") == "1", "top row, wheel down: down it stays"
     pane.send(release(6, 1))
+    let_go(pane)
+
+
+def test_a_released_selection_stays_till_a_click_or_a_key_and_the_wheel_leaves_it_alone(pane):
+    # the release copies without clearing (MouseDragEnd1Pane copy-pipe-no-clear, stop-selection): the text stays selected
+    pane.send(b"clear; seq 1 300\r", 1.0)
+    sel = "#{pane_in_mode} #{selection_present} #{selection_start_y} #{selection_end_y}"
+    pane.send(press(1, 5) + drag(3, 6) + drag(3, 8))
+    pane.send(release(3, 8))
+    held = pane.fmt(sel)
+    assert held.startswith("1 1 "), "released: still tmux's copy-mode, the selection drawn"
+    assert len(copied(pane).splitlines()) == 4, "and copied"
+    pane.send(UP * 3 + DOWN * 1)
+    assert pane.fmt("#{scroll_position}") == "2", "the wheel scrolls (3 up, 1 down)"
+    assert pane.fmt(sel) == held, "the selection's end stays put (stopped)"
+    pane.out = b""
+    pane.send(press(1, 10) + drag(4, 11))
+    pane.send(release(4, 11))
+    assert pane.fmt("#{pane_in_mode} #{selection_present}") == "1 1" and pane.fmt(sel) != held, "a new drag selects anew"
+    assert len(copied(pane).splitlines()) == 2
+    pane.send(EXIT + b"echo hi\r", 1.0)  # terminal.html's key (or click) after a drag: HIST_EXIT first
     assert pane.fmt("#{pane_in_mode}") == "0"
+    assert pane.tmux("capture-pane", "-p", "-t", "s1").splitlines()[-2:] == ["hi", "$"], "the key reached the shell"
+
+
+def test_greenlight_s_own_send_gets_through_a_kept_selection(pane, tmp_path, monkeypatch):
+    # copy-mode's keys would eat ade_basement.send's Enter (emacs: unbound; vi: copy-pipe-and-cancel) or a menu pick
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import ade_basement
+
+    monkeypatch.setattr(ade_basement, "TMUX_SOCKET", pane.sock)
+    handle = pane.fmt("#{pane_id}")
+    for text, enter in (("echo sent-brief", True), ("x", False)):
+        pane.send(b"clear; seq 1 300\r", 1.0)
+        pane.send(press(1, 5) + drag(3, 6) + drag(3, 8))
+        pane.send(release(3, 8))
+        assert pane.fmt("#{pane_in_mode} #{selection_present}") == "1 1", "kept"
+        ade_basement.send(handle, text, enter)
+        pane.pump(0.8)
+        assert pane.fmt("#{pane_in_mode}") == "0", "the send left copy-mode first"
+        shown = pane.tmux("capture-pane", "-p", "-t", "s1")
+        assert ("sent-brief\n$" in shown) if enter else shown.rstrip().endswith("$ x"), shown[-200:]
+        pane.send(b"\x15")  # ⌃U: a clean line for the next pass
+    # to another agent's pane, scrolled up in copy-mode, while this one keeps a selection: the cancel is the other's alone
+    # (a command `if -t` runs goes to the server's current pane: here this one, its client attached)
+    pane.tmux("new-session", "-d", "-s", "other", "sh")
+    pane.tmux("copy-mode", "-t", "other")
+    pane.send(press(1, 5) + drag(3, 6) + drag(3, 8))
+    pane.send(release(3, 8))
+    ade_basement.send(pane.tmux("display", "-p", "-t", "other", "#{pane_id}"), "echo to-other", True)
+    pane.pump(0.8)
+    assert pane.tmux("display", "-p", "-t", "other", "#{pane_in_mode}") == "0", "the other left copy-mode"
+    assert pane.fmt("#{pane_in_mode} #{selection_present}") == "1 1", "this one's selection is still kept"
+    assert "to-other" in pane.tmux("capture-pane", "-p", "-t", "other")
 
 
 BADGE = re.compile(rb"\[\d+/\d+\]")  # copy-mode's position indicator, top right
@@ -296,7 +361,7 @@ def test_a_drag_shows_no_position_badge_and_the_wheel_still_does(pane):
     assert b"\x1b[7m" in pane.out, "the selection was drawn (mode-style reverse), so the badge had its chance"
     assert not BADGE.search(pane.out), "a held drag draws no position badge"
     pane.send(release(3, 8))
-    assert pane.fmt("#{pane_in_mode}") == "0"
+    let_go(pane)
     pane.out = b""
     pane.send(UP * 5)
     assert pane.fmt("#{pane_in_mode} #{scroll_position}") == "1 4"
