@@ -2678,8 +2678,9 @@ function fullSend(names, on, rows = []){  // hand to Chief (on) or back to the b
     // back to the board: each host's twin of its row goes back on its own host (a name alone reaches one, and the other's row would come back)
     // on: the twin working on the PR, on its own host (by name alone the app picks the Mac's copy, maybe a parked one)
     const clicked = rows[i], w = on ? fsWorker(clicked) : null, row = on ? w : clicked, k = row ? fsTwin(row) : "";
-    // an MR's stack holds both twins: each working copy goes on its own host; a parked one's working twin is already held on (or was before)
-    if (on && w !== clicked && isFS(w)) continue;  // a parked twin clicked, its working twin already in full send: the workspace is Chief's
+    // the copy it goes to is already Chief's: in full send before the click, or held on by an earlier pass here (an MR's stack
+    // holds both twins, and a parked one before its working one sends that one). Two working twins: each its own host, once
+    if (on && w && isFS(w)) continue;
     if (!k || !ws.has(k)) sent.push(n);  // the word is of workspaces, not twins
     if (k) ws.add(k);
     const hosts = on ? (w && w._runHost ? [w._runHost] : [])

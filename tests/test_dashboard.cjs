@@ -1338,12 +1338,13 @@ test("full send twins: a hand-over goes to the copy working on the PR, never a p
   await page.evaluate(() => closePage());
   // real twins share an MR: one stack. A ⌘-click on it, or a drop of it on the Full send box, hands each working copy over once
   // (both twins working: both hosts; one parked, shown: only the working one's), and the word is of one workspace
-  const oneMR = (s, mac = {}) => { Object.assign(s.pucks.find(p => p._runHost === "local"), {mr: {iid: 441, ref: "#441", title: "Gamma"}}, mac); return s };
-  let scans = 3;
-  for (const [how, mac, want] of [["click", {}, ["devbox", "local"]], ["drop", {}, ["devbox", "local"]], ["click", parkedMac, ["devbox"]], ["drop", parkedMac, ["devbox"]]]) {
-    await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; ui.task.done = null; window.__posts = []; ui.showParked = true; mc.update(s); render() }, {...oneMR(twins(false, false), mac), scanned: ++scans});
+  let scans = 3;  // each pass a new scan: mc.update skips a snapshot the same as the last
+  const parkedFirst = {...parkedMac, state: "needs"};  // the stack sorts the more urgent first: the parked twin before its working one
+  for (const [how, mac, want] of [["click", {}, ["devbox", "local"]], ["drop", {}, ["devbox", "local"]], ["click", parkedMac, ["devbox"]], ["drop", parkedMac, ["devbox"]],
+    ["click", parkedFirst, ["devbox"]], ["drop", parkedFirst, ["devbox"]]]) {
+    await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; ui.task.done = null; window.__posts = []; ui.showParked = true; mc.update(s); render() }, {...twins(false, false, "", {mr: {iid: 441, ref: "#441", title: "Gamma"}, ...mac}), scanned: ++scans});
     if (how === "click") await page.click("#main .fan .hub", {modifiers: ["Meta"]}); else { await fsDrag(page, "#main .fan .hub"); await page.mouse.up() }
-    assert.deepEqual((await posts(page, "fullsend")).map(m => m.host).sort(), want, `a ${how} on the twins' stack (${mac.hidden ? "one parked" : "both working"}) went to the wrong copies`);
+    assert.deepEqual((await posts(page, "fullsend")).map(m => m.host).sort(), want, `a ${how} on the twins' stack (${mac.hidden ? `one parked, ${mac.state}` : "both working"}) went to the wrong copies`);
     assert.equal(await page.locator(".cell[data-name='plan-c'],.fp[data-name='plan-c']").count(), mac.hidden ? 1 : 0, `a ${how} on the twins' stack left the wrong copies on the board`);
     assert.match(await page.textContent(".toast"), /Sent to Full send.*plan-c: Chief/, `the ${how}'s word counts the twins as two workspaces`);
   }
