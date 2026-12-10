@@ -7,8 +7,9 @@
                                     the same decisions from the last scan, nothing run (no adopt, scan, cleanup or decide calls)
 
 Each phase is the same step SKILL.md describes, done the same way:
-  auth       System One's model failing its login for 15 min (decide.auth_outage): one `@auth-outage:` ping, resolved
-             once a call answers again (phase_auth)
+  auth       System One's model failing its login for 15 min (decide.auth_outage), checked first and again at the end:
+             one `@auth-outage:` ping, resolved once a call answers again (`decide.py test` counts) or after 2 h with no
+             failure (phase_auth)
   adopt      `adopt.py apply` (workspaces for open MRs that have none)
   intake     with config intake.enabled: `intake.py poll` (workspaces for allowlisted, tagged tracker issues) before the scan,
              `intake.py sync` (the ticket hears its MR opened / merged, once each) after it
@@ -2632,7 +2633,7 @@ def cleanup_ran_lately(secs=300):
 
 
 AUTH_FIX = {"jev": "check the TypeSafe key (`decide.py key`)",
-            "haiku": "log the model's CLI in again there (for Claude: run `claude`, then `/login`) or set ANTHROPIC_API_KEY"}
+            "haiku": "log Claude in again there (run `claude`, then `/login`) or set ANTHROPIC_API_KEY"}
 
 
 def phase_auth(now=None):
@@ -2643,10 +2644,11 @@ def phase_auth(now=None):
     import socket  # noqa: PLC0415
     run = decide.auth_outage(now)
     cur = run and f"{decide.AUTH_KEY}:{int(run['since'])}"
-    gone = [k for k in greenlight.pinged() if k.startswith(decide.AUTH_KEY + ":") and k != cur]
+    open_keys = [k for k in greenlight.pinged() if k.startswith(decide.AUTH_KEY + ":")]
+    gone = [k for k in open_keys if k != cur]
     for k in gone:
         greenlight.resolve(k, "System One answers again, or has had no login failure for 2 h")
-    if not run or cur in greenlight.pinged():
+    if not run or cur in open_keys:
         return "resolved" if gone else None
     mins = int((run["last"] - run["since"]) // 60)
     fix = AUTH_FIX.get(run.get("provider"), "fix its login there")
@@ -2740,6 +2742,17 @@ def tick(workspace=None):
     return out
 
 
+def tick_and_auth(workspace=None):
+    """tick(), then phase_auth again with the tick's own decide calls in: a quiet 30-min tick pings 30 min in, not 60."""
+    out = tick(workspace)
+    try:
+        out["phases"]["auth_end"] = {"ok": True, "did": phase_auth()}
+    except Exception as e:  # noqa: BLE001 - an outage ping that can't be sent never stops the tick
+        out["phases"]["auth_end"] = {"ok": False, "error": str(e)[:200]}
+    diag.event("phase", phase="auth_end", ok=out["phases"]["auth_end"]["ok"])
+    return out
+
+
 def show(out):
     lines = [f"report: file://{greenlight.STATE / 'report.html'}",
              "owners: " + ", ".join(f"{k} {v}" for k, v in sorted((out.get("owners") or {}).items(), key=lambda kv: greenlight.OWNERS.index(kv[0]) if kv[0] in greenlight.OWNERS else 99))]
@@ -2800,7 +2813,7 @@ def main():
                 sys.exit(LOCK_BUSY if workspace else 0)
             TICK_LOCK_FD = lk.fileno()
             try:
-                out = tick(workspace)
+                out = tick_and_auth(workspace)
             finally:
                 TICK_LOCK_FD = None
         print(json.dumps(out, indent=1) if "--json" in sys.argv else "", end="")

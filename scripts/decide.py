@@ -22,9 +22,9 @@ Providers, from config.json's "system_one" ({"provider": "jev"|"haiku"|"local", 
   local  No model: every answer is uninformative (bool 0.5, uniform choice, score 0.5) and says provider "local", so callers
          keep their own deterministic rules. It's the default, and what any failure falls back to.
 Answers from a model are cached in $GREENLIGHT_HOME/decide-cache.json (same state + questions → no new call for a day).
-A login failure (_login_failed) opens a run in $GREENLIGHT_HOME/decide-auth.json and an answer closes it; the
-orchestrator's tick pings the user once a run has lasted AUTH_OUTAGE_SECS (orchestrate.phase_auth). Full send's
-model= calls leave the run alone: they say nothing about the configured chain.
+A login failure (_login_failed: a revoked or missing login or key, an HTTP 401) opens a run in $GREENLIGHT_HOME/decide-auth.json
+and an answer closes it (a full send's own model= call does neither); the orchestrator's tick pings the user once the run's
+failures span AUTH_OUTAGE_SECS (orchestrate.phase_auth).
 
     decide.py bool <question> [--context C] [--state S]           (state from stdin when --state is left out)
     decide.py choice <question> <option>... [--context C] [--state S]
@@ -363,40 +363,48 @@ def haiku(state, qs, c):
     cli_timeout = max(c["timeout"], 60)
     if c.get("_deadline") is not None:
         cli_timeout = min(cli_timeout, max(c["_deadline"], 1.0))
+    def retry():
+        return agent_answer(h, model, text, schema, qs, keys, c, exclude=("claude",))
     try:
         p = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=cli_timeout, cwd=str(HOME) if HOME.is_dir() else None)
     except FileNotFoundError:
-        return agent_answer(h, model, text, schema, qs, keys, c, exclude=("claude",))
+        return retry()
     except (OSError, subprocess.SubprocessError) as e:
         raise RuntimeError(f"haiku via claude -p: {e}") from None
     try:
         d = json.loads(p.stdout)
     except ValueError:
-        err_text = f"{p.stderr}\n{p.stdout}"
-        if harness.fallback_reason(err_text):
-            return _claude_off(harness, err_text, api_model, lambda: agent_answer(h, model, text, schema, qs, keys, c, exclude=("claude",)))
-        raise RuntimeError(f"haiku via claude -p: exit {p.returncode} {(p.stderr or p.stdout)[:200]}") from None
-    if d.get("is_error") or not isinstance(d.get("structured_output"), dict):
-        err_text = str(d.get("result") or d.get("subtype") or "")
-        if harness.fallback_reason(err_text):
-            return _claude_off(harness, err_text, api_model, lambda: agent_answer(h, model, text, schema, qs, keys, c, exclude=("claude",)))
-        raise RuntimeError(f"haiku via claude -p: {err_text[:200]}")
-    harness.clear_limit("claude")
-    return haiku_parse(qs, keys, d["structured_output"])
+        d = None
+    if isinstance(d, dict) and not d.get("is_error"):
+        if isinstance(d.get("structured_output"), dict):
+            harness.clear_limit("claude")
+            return haiku_parse(qs, keys, d["structured_output"])
+        # an answer in prose: never a login or a limit, whatever 401 or logout it quotes from a pane
+        raise RuntimeError(f"haiku via claude -p: no structured output ({d.get('subtype')})")
+    err_text = str(d.get("result") or d.get("subtype") or "") if isinstance(d, dict) else f"{p.stderr}\n{p.stdout}"
+    if harness.is_limit_error(err_text) or _login_failed(err_text):  # _login_failed: fallback_reason's logins, and claude's own 401
+        return _claude_off(harness, err_text, api_model, retry)
+    raise RuntimeError(f"haiku via claude -p: {'' if isinstance(d, dict) else f'exit {p.returncode} '}{_login_line(err_text)}")
 
 
 def _claude_off(harness, err_text, api_model, retry):
-    """claude -p hit a limit or failed its login: retry() asks the next harness. When that can't answer either, a login failure
-    keeps claude's own words, so batch still reads it as one (_login_failed) instead of the next harness's empty reply."""
+    """claude -p hit a limit or failed its login (its own 401 too, which fallback_reason doesn't know): retry() asks the next
+    harness. When that can't answer either, a login failure keeps claude's own words, so batch still reads it as one
+    (_login_failed) instead of the next harness's empty reply."""
     if harness.is_limit_error(err_text):
         harness.record_limit("claude", err_text, model=api_model)
     try:
         return retry()
-    except RuntimeError as e:
-        if harness.fallback_reason(err_text) == "auth":  # its login line, not the first 200 chars: stderr noise can come first
-            words = next((ln.strip() for ln in err_text.splitlines() if _login_failed(ln)), err_text.strip())
-            raise RuntimeError(f"{e}; claude -p: {words[:200]}") from None
+    except Exception as e:  # a reply that parses but won't validate (ValueError) as well: claude's logout still counts
+        if _login_failed(err_text):
+            raise RuntimeError(f"{e}; claude -p: {_login_line(err_text)}") from None
         raise
+
+
+def _login_line(err_text):
+    """claude's error for batch to read: its login line when it has one, not the first 200 chars (stderr noise can come
+    first, a 401 deep in a long result), so _login_failed still sees it."""
+    return next((ln.strip() for ln in err_text.splitlines() if _login_failed(ln)), err_text.strip())[:200]
 
 
 def agent_answer(h, model, text, schema, qs, keys, c, exclude=()):
@@ -483,7 +491,7 @@ def _cache_put(k, answers):
 # ---- a login outage ----
 
 AUTH_OUTAGE_SECS = 900  # login failures this far apart, with nothing answering in between: the user hears once
-AUTH_GAP_SECS = 7200  # no failure for this long ends the run: over 2 of the 30-min ticks that check it, so a quiet fleet still pings
+AUTH_GAP_SECS = 7200  # no failure for this long ends the run: 2 h, 4 of the 30-min ticks, so a quiet fleet's run still spans 15 min
 AUTH_KEY = "@auth-outage"
 
 
@@ -492,9 +500,10 @@ def _auth_file():
 
 
 def _login_failed(msg):
-    """A provider's login or key failing, not anything diag's broad `auth` class takes (max_tokens, a 403 on a scope)."""
+    """A provider's login or key failing (the match, or None), not anything diag's broad `auth` class takes (max_tokens,
+    a 403 on a scope). `HTTP 401` is post()'s, `API Error: 401` claude -p's own."""
     import harness_limits  # noqa: PLC0415 - lazy, as harness in haiku
-    return builtins.bool(harness_limits.AUTH_ERR_RE.search(msg) or re.search(r"\bHTTP 401\b", msg))
+    return harness_limits.AUTH_ERR_RE.search(msg) or re.search(r"\b(?:HTTP|API Error:) 401\b", msg)
 
 
 def auth_state():
@@ -537,7 +546,8 @@ def _auth_note(provider, ok):
 
 def auth_outage(now=None):
     """The open run once its failures span AUTH_OUTAGE_SECS and the last is under AUTH_GAP_SECS old, else None. The span, not
-    the time to now: a 30-min tick checks before its own calls, so its last failure is always nearly a tick old.
+    the time to now: a tick's first check comes before its own calls, so its last failure is nearly a tick old (the
+    check at its end sees them: a quiet 30-min tick pings 30 min in).
     The orchestrator's tick pings it (orchestrate.phase_auth): never decide itself, which runs inside the ping's own path."""
     now = now or time.time()
     s = auth_state()
@@ -618,12 +628,16 @@ def test():
     for p in chain(c)[:-1]:
         t0 = time.time()
         try:
-            res = {n: BACKENDS[p](TESTS[n][0], {n: qs[n]}, c)[n] for n in TESTS}
+            res = {}
+            for n in TESTS:
+                res[n] = BACKENDS[p](TESTS[n][0], {n: qs[n]}, c)[n]
+                _auth_note(p, ok=True)  # it answered: a login fixed and tested here clears the outage ping at the next tick
             good = all(TESTS[n][2](res[n]) for n in TESTS)
-            _auth_note(p, ok=True)  # it answered: a login fixed and tested here clears the outage ping at the next tick
             rows.append({"provider": p, "ok": good, "ms": int((time.time() - t0) * 1000), "answers": res})
             ok_any |= good
         except Exception as e:
+            if _login_failed(str(e)):  # as batch: a login failing after an answer opens a new run
+                _auth_note(p, ok=False)
             rows.append({"provider": p, "ok": False, "ms": int((time.time() - t0) * 1000), "error": str(e)[:300]})
     print(json.dumps({"configured": chain(c)[0], "chain": chain(c), "results": rows}, indent=1))
     return 0 if ok_any or chain(c) == ["local"] else 1

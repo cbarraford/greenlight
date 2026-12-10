@@ -906,17 +906,83 @@ def test_a_login_outage_pings_once_after_15_minutes_and_clears_on_an_answer(outa
     assert o.tick() is None and len(o.sent) == 1
 
 
-def test_a_30_minute_tick_pings_an_outage_whose_calls_come_after_its_check(outage):
-    # phase_auth runs first in a tick, before that tick's own calls: its last failure is always nearly a tick old
+def test_a_30_minute_tick_pings_30_minutes_into_an_outage(outage, monkeypatch):
+    # the tick's first check comes before its own calls; the one at its end sees them, even when its scan fails
+    import orchestrate
     o = outage
+
+    def script(name, *a):
+        if name == "greenlight.py":
+            o.ask()  # this tick's own decide call
+            return 1, "scan failed"
+        return 0, ""
+
+    monkeypatch.setattr(orchestrate, "script", script)
     results = []
-    for _ in range(3):
-        results.append(o.tick())
-        o.clock[0] += 60
-        o.ask()
-        o.clock[0] += 1740
-    assert results == [None, None, "pinged"]  # by the 3rd check, the run's two failures are 30 min apart
+    for _ in range(2):
+        out = orchestrate.tick_and_auth()
+        results.append((out["phases"]["auth"]["did"], out["phases"]["auth_end"]["did"]))
+        o.clock[0] += 1800
+    assert results == [(None, None), (None, "pinged")]  # the 2nd tick's own failure makes the run span 30 min
     assert "failed its login for 30 min" in o.sent[0][2]
+
+
+@pytest.mark.parametrize("out", [
+    json.dumps({"is_error": True, "api_error_status": 401, "result": "Failed to authenticate. API Error: 401 Unauthorized"}),
+    json.dumps({"is_error": True, "result": "x" * 210 + "\nFailed to authenticate. API Error: 401 Unauthorized"}),
+    ("Failed to authenticate. API Error: 401 Unauthorized", "(node:1) Warning: something took too long\n"),
+])
+def test_claude_s_own_401_opens_a_run(outage, out):  # claude -p 2.1.341 on a 401 body that isn't Anthropic-shaped
+    outage.reply["out"] = out
+    assert outage.ask()["provider"] == "local" and decide.auth_state(), out
+
+
+@pytest.mark.parametrize("out", [
+    json.dumps({"is_error": True, "api_error_status": 401, "result": "Failed to authenticate. API Error: 401 Unauthorized"}),
+    ("", "Failed to authenticate. API Error: 401 Unauthorized\n"),  # stdout that isn't JSON
+    ("[]", "Failed to authenticate. API Error: 401 Unauthorized\n"),  # JSON, but not an object: no .get to crash on
+])
+def test_claude_s_own_401_asks_the_next_harness(outage, monkeypatch, out):  # as its "Please run /login" does
+    asked = []
+    monkeypatch.setattr(harness, "ask", lambda *a, **k: asked.append(k.get("exclude")) or '{"q0": {"p_yes": 0.9}}')
+    outage.reply["out"] = out
+    assert outage.ask()["provider"] == "haiku" and asked == [("claude",)] and not decide.auth_state()
+
+
+@pytest.mark.parametrize("prose", ["The pane says:\nAPI Error: 401 Unauthorized\nso its agent is logged out.",
+                                   "Not logged in \u00b7 Please run /login, the pane says"])
+def test_a_reply_without_its_structured_output_is_no_login_failure(outage, monkeypatch, prose):
+    # the model answered in prose: a 401 or logout it quotes from the state is the pane's, not System One's
+    asked = []
+    monkeypatch.setattr(harness, "ask", lambda *a, **k: asked.append(1) or "")
+    reply = json.dumps({"is_error": False, "subtype": "success", "result": prose})
+    monkeypatch.setattr(decide.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, reply, ""))
+    assert outage.ask()["provider"] == "local" and not decide.auth_state() and not asked
+
+
+def test_the_tick_command_checks_the_outage_again_at_its_end(outage, monkeypatch, capsys):
+    import orchestrate
+    o = outage
+    o.ask()  # the last tick's failure
+    o.clock[0] += 1800
+
+    def script(name, *a):
+        if name == "greenlight.py":
+            o.ask()  # this tick's own, after its first check
+            return 1, "scan failed"
+        return 0, ""
+
+    monkeypatch.setattr(orchestrate, "script", script)
+    monkeypatch.setattr(sys, "argv", ["orchestrate.py", "tick", "--json"])
+    with pytest.raises(SystemExit):
+        orchestrate.main()
+    phases = json.loads(capsys.readouterr().out)["phases"]
+    assert phases["auth"]["did"] is None and phases["auth_end"]["did"] == "pinged" and len(o.sent) == 1
+
+
+def test_a_logout_survives_a_fallback_reply_that_wont_validate(outage, monkeypatch):
+    monkeypatch.setattr(harness, "ask", lambda *a, **k: '{"q0": {"p_yes": 1e999}}')  # parses, then fails validation
+    assert outage.ask()["provider"] == "local" and decide.auth_state()
 
 
 def test_only_a_login_failure_opens_a_run(outage):
@@ -950,6 +1016,26 @@ def test_a_recovery_between_ticks_resolves_the_old_ping_and_pings_the_new_outage
     assert o.tick() == "resolved" and o.resolved == [o.sent[0][0]]
     o.clock[0] += 900; o.ask()
     assert o.tick() == "pinged" and len(o.sent) == 2 and o.sent[1][0] != o.sent[0][0]
+
+
+@pytest.mark.parametrize("then,run_after", [(TimeoutError("timed out"), False),
+                                           (RuntimeError("haiku: HTTP 401: invalid x-api-key"), True)])
+def test_decide_test_clears_the_run_when_one_probe_answers(outage, monkeypatch, capsys, then, run_after):
+    outage.ask()
+    since = decide.auth_state()["since"]
+    outage.clock[0] += 60
+    calls = []
+
+    def first_answers(state, qs, c):
+        calls.append(1)
+        if len(calls) > 1:
+            raise then
+        return {n: {"value": True, "prob": 0.9, "provider": "haiku"} for n in qs}
+
+    monkeypatch.setitem(decide.BACKENDS, "haiku", first_answers)
+    decide.test()
+    run = decide.auth_state()
+    assert (run is not None) == run_after and (not run or run["since"] > since)  # an answer ends the old run either way
 
 
 def test_decide_test_answering_clears_the_run(outage, capsys):
