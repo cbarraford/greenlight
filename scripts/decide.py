@@ -22,8 +22,9 @@ Providers, from config.json's "system_one" ({"provider": "jev"|"haiku"|"local", 
   local  No model: every answer is uninformative (bool 0.5, uniform choice, score 0.5) and says provider "local", so callers
          keep their own deterministic rules. It's the default, and what any failure falls back to.
 Answers from a model are cached in $GREENLIGHT_HOME/decide-cache.json (same state + questions → no new call for a day).
-A login failure (diag msg_class auth) opens a run in $GREENLIGHT_HOME/decide-auth.json and an answer closes it; the
-orchestrator's tick pings the user once a run has lasted AUTH_OUTAGE_SECS (orchestrate.phase_auth).
+A login failure (_login_failed) opens a run in $GREENLIGHT_HOME/decide-auth.json and an answer closes it; the
+orchestrator's tick pings the user once a run has lasted AUTH_OUTAGE_SECS (orchestrate.phase_auth). Full send's
+model= calls leave the run alone: they say nothing about the configured chain.
 
     decide.py bool <question> [--context C] [--state S]           (state from stdin when --state is left out)
     decide.py choice <question> <option>... [--context C] [--state S]
@@ -392,8 +393,9 @@ def _claude_off(harness, err_text, api_model, retry):
     try:
         return retry()
     except RuntimeError as e:
-        if harness.fallback_reason(err_text) == "auth":
-            raise RuntimeError(f"{e}; claude -p: {err_text.strip()[:200]}") from None
+        if harness.fallback_reason(err_text) == "auth":  # its login line, not the first 200 chars: stderr noise can come first
+            words = next((ln.strip() for ln in err_text.splitlines() if _login_failed(ln)), err_text.strip())
+            raise RuntimeError(f"{e}; claude -p: {words[:200]}") from None
         raise
 
 
@@ -569,10 +571,11 @@ def batch(state, questions, timeout=None, model=None):
         except Exception as e:  # any failure (network, key, a malformed reply) moves on: a decision never crashes its caller
             errors.append(f"{p}: {str(e)[:200]}")
             diag.event("decide", provider=p, secs=time.monotonic() - t, **diag.failure(e))
-            if _login_failed(str(e)):
+            if not model and _login_failed(str(e)):  # full send's own model says nothing about the configured chain
                 _auth_note(p, ok=False)
             continue
-        _auth_note(p, ok=True)
+        if not model:
+            _auth_note(p, ok=True)
         _cache_put(k, out)
         diag.event("decide", provider=p, ok=True, cache_hit=False, n=len(qs), fallback=len(errors), secs=time.monotonic() - t)
         return out

@@ -854,6 +854,8 @@ def outage(decide_env, monkeypatch):
     clock, reply = [1_000_000.0], {"out": LOGGED_OUT}
     monkeypatch.setattr(decide.time, "time", lambda: clock[0])
     def run(cmd, **kw):
+        if isinstance(reply["out"], tuple):  # (stdout, stderr)
+            return subprocess.CompletedProcess(cmd, 1, *reply["out"])
         if reply["out"] != "ok":
             return subprocess.CompletedProcess(cmd, 1, reply["out"], "")
         props = json.loads(cmd[cmd.index("--json-schema") + 1])["properties"]  # an answer to every question asked, as FAKE_CLAUDE_SCRIPT
@@ -965,3 +967,22 @@ def test_a_stale_login_failure_never_pings(gl_home, monkeypatch):
     monkeypatch.setattr(greenlight, "ping", lambda *a, **k: pytest.fail("pinged on a failure nobody has repeated for 2 h"))
     assert decide.auth_outage(1900 + decide.AUTH_GAP_SECS) is None and orchestrate.phase_auth(1900 + decide.AUTH_GAP_SECS) is None
     assert decide.auth_outage(1900 + decide.AUTH_GAP_SECS - 1)  # the boundary
+
+
+def test_full_sends_own_model_neither_opens_nor_closes_the_run(outage):
+    # decide.choice(model=X) asks full send's model, not the configured chain: its login says nothing about that chain's
+    o = outage
+    full_send = lambda: decide.choice(f"fs {o.clock[0]}", "which?", ["a", "b"], model="claude-sonnet-5-5")
+    assert full_send()["provider"] == "local" and decide.auth_state() is None  # a logged-out full-send model opens no run
+    o.ask()
+    since = decide.auth_state()["since"]
+    o.reply["out"] = "ok"
+    o.clock[0] += 600
+    assert full_send()["provider"] == "haiku" and decide.auth_state()["since"] == since  # nor does its answer close one
+
+
+def test_a_login_line_after_long_stderr_noise_still_opens_a_run(outage):
+    # stdout that isn't JSON: claude's stderr comes first, and warnings ahead of the login line once hid it past 200 chars
+    noise = "\n".join(f"(node:4242) Warning: MCP server {i} took too long to start, skipping" for i in range(6))
+    outage.reply["out"] = ("", f"{noise}\nInvalid API key \u00b7 Please run /login\n")
+    assert len(noise) > 200 and outage.ask()["provider"] == "local" and decide.auth_state()

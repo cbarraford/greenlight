@@ -167,7 +167,7 @@ Support differs by harness:
 - `haiku`: Claude Haiku 5.5 with structured output, over the Messages API when `ANTHROPIC_API_KEY` is set, else through `claude -p`.
 - `local` (the default): no model. Every answer comes back uninformative (provider `local`), so Greenlight's own patterns decide, as before. Any failure falls back to this.
 
-When the model's login fails across 15 minutes with no answer in between (an expired `claude` login, a revoked key), the orchestrator's tick pings you once (`@auth-outage:`): until then every call quietly fell back to `local`. A call that answers again (`decide.py test` counts) resolves the ping, as do 2 hours without a login failure.
+When the model's login fails across 15 minutes with no answer in between (an expired `claude` login, a revoked key), the orchestrator's tick pings you once (`@auth-outage:`, within a tick or two): until then every call quietly fell back to `local`. A call that answers again (`decide.py test` counts) resolves the ping, as do 2 hours without a login failure.
 
 A model can only add to what the patterns find: it can add a hold or a draft but never remove one, and it parks a workspace only at P ≥ 0.85. `decide.py test` asks each configured model a question with a known answer.
 
