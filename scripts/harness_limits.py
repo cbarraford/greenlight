@@ -178,13 +178,24 @@ def _usage_entry(name: str) -> dict[str, Any] | None:
     return dict(entry) if isinstance(entry, dict) else None
 
 
+def usage_windows(entry: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """A usage.json entry's windows for routing: the card's plus agy's `other` (windows its card doesn't show: the Claude and
+    GPT ones, and the last summary windows while the summary call fails); a summary window names its models in `scope`.
+    None when the entry has no window list."""
+    windows = entry.get("windows")
+    if not isinstance(windows, list):
+        return None
+    other = entry.get("other")
+    return [w for w in windows + (other if isinstance(other, list) else []) if isinstance(w, dict)]
+
+
 def _capped_usage_reset(name: str, model: str | None, now: float) -> tuple[bool, float | None]:
     """Return (is_capped, reset_epoch_or_None) from cached usage.json (no network I/O)."""
     entry = _usage_entry(name)
     if not entry:
         return False, None
-    windows = entry.get("windows")
-    if not isinstance(windows, list):
+    windows = usage_windows(entry)
+    if windows is None:
         return False, None
     note = str(entry.get("note") or "")
     at = entry.get("at")
@@ -192,12 +203,10 @@ def _capped_usage_reset(name: str, model: str | None, now: float) -> tuple[bool,
     best_reset: float | None = None
     capped = False
     for win in windows:
-        if not isinstance(win, dict):
-            continue
         pct = win.get("pct")
         if not isinstance(pct, int | float) or isinstance(pct, bool) or pct < 99.5:
             continue
-        if not _window_applies(name, str(win.get("label") or ""), note, model):
+        if not _window_applies(name, str(win.get("label") or ""), str(win.get("scope") or note), model):
             continue
         resets = win.get("resets")
         if isinstance(resets, int | float) and not isinstance(resets, bool):

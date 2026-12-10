@@ -190,10 +190,13 @@ def test_agy_summary_pools_plan_and_failures(provider_home, monkeypatch):
     monkeypatch.setattr(usage, "_get", get)
     a = usage.fetch("agy")
     assert a["state"] == "ok" and a["plan"] == "Google AI Ultra" and a["src"] == "api"
-    # 5h before Week; the Claude and GPT buckets are the summary's group, not a pool of their own; the tab models are left out
-    assert [(w["label"], w["pct"]) for w in a["windows"]] == [("5h", 0.0), ("Week", 25.0), ("Gemini", 12.5)]
-    assert a["windows"][0]["resets"] is None and a["windows"][2]["resets"] == int(datetime(2026, 11, 25, 18, 40, 40, tzinfo=UTC).timestamp())
-    assert a["note"] == "5h and Week: Claude and GPT models"
+    # the card is the Gemini pool alone: no Claude or GPT row, no note about them; the tab models are left out
+    assert [(w["label"], w["pct"]) for w in a["windows"]] == [("Gemini", 12.5)] and "note" not in a
+    assert a["windows"][0]["resets"] == int(datetime(2026, 11, 25, 18, 40, 40, tzinfo=UTC).timestamp())
+    # the summary's 5h and Week count only the Claude and GPT models: kept (with their scope) for routing, 5h before Week
+    scope = "Claude and GPT models Models within this group: Claude Opus 5.5, Claude Sonnet 5.5, GPT-OSS 120B"
+    assert [(w["label"], w["pct"], w["scope"]) for w in a["other"]] == [("5h", 0.0, scope), ("Week", 25.0, scope)]
+    assert a["other"][0]["resets"] is None and "other" not in usage.view(a)
     assert all(c[2] is not None and c[1]["Authorization"] == "Bearer tok-g" and "antigravity" in c[1]["User-Agent"] for c in calls)
 
     # the summary fails: every pool from the per-model buckets; the plan's call failing only drops the plan
@@ -201,7 +204,18 @@ def test_agy_summary_pools_plan_and_failures(provider_home, monkeypatch):
     monkeypatch.setattr(usage, "_get", get)
     a = usage.fetch("agy")
     assert a["state"] == "ok" and "plan" not in a and "note" not in a
-    assert [(w["label"], w["pct"]) for w in a["windows"]] == [("Claude", 0.0), ("Gemini", 12.5)]
+    assert [(w["label"], w["pct"]) for w in a["windows"]] == [("Gemini", 12.5)]
+    assert [(w["label"], w["pct"]) for w in a["other"]] == [("Claude", 0.0)]
+
+    # the per-model quota fails, the summary answers: a failed refresh (the card is the Gemini pools), which keeps the last ones
+    good = a
+    get, _ = _answers({s: AGY_SUMMARY, q: usage.Failed("rate limited", "rate_limit", usage.RATE_WAIT), lca: GOOGLE_LCA})
+    monkeypatch.setattr(usage, "_get", get)
+    f = usage.fetch("agy")
+    assert f["state"] == "failed" and f["note"] == "rate limited" and "windows" not in f
+    kept = usage.merge(good, f)
+    assert kept["state"] == "failed" and kept["windows"] == good["windows"] and kept["other"] == good["other"]
+    assert [w["label"] for w in kept["windows"]] == ["Gemini"]
 
     # both fail: the first failure, with its backoff
     get, _ = _answers({s: usage.Failed("rate limited", "rate_limit", usage.RATE_WAIT), q: usage.Failed("y", "http"), lca: GOOGLE_LCA})
@@ -253,11 +267,117 @@ def test_google_summary_with_several_groups():
         {"displayName": "Gemini models", "buckets": [{"window": "daily", "remainingFraction": 0.2}, {"window": "odd", "remainingFraction": 1}, "junk"]},
         "junk",
     ]}
-    wins, covered, note = usage.google_summary(d)
+    wins, covered = usage.google_summary(d)
     assert [(w["label"], w["pct"]) for w in wins] == [("Claude Week", 50.0), ("Gemini Day", 80.0), ("Gemini Limit", 0.0)]
-    assert covered == {"Claude", "GPT", "Gemini"} and note is None
+    assert covered == {"Claude", "GPT", "Gemini"}
     assert usage.google_pools(AGY_QUOTA["buckets"], covered) == []
-    assert usage.google_summary({"groups": None}) == ([], set(), None)
+    assert usage.google_summary({"groups": None}) == ([], set())
+    # a Gemini group of its own would be on the card; the Claude and GPT one never is
+    assert [w["label"] for w in wins if usage.counts_gemini(w)] == ["Gemini Day", "Gemini Limit"]
+
+
+def _routing_reads(entries):
+    """usage.json where harness_limits reads it (greenlight.STATE now: another test file may have moved it after usage imported it)."""
+    import harness_limits
+    (harness_limits.greenlight.STATE / "usage.json").write_text(json.dumps({"p": entries}))
+
+
+def test_agy_summary_group_scope_routes_and_stays_off_the_page(provider_home, monkeypatch):
+    """A summary group's windows keep its scope (name and description) in usage.json: a group that names its models only in
+    the description stays off the card, and a lone Gemini group's 5h is on the card yet holds Gemini models alone."""
+    import harness_limits
+    _agy_token(provider_home)
+    q, s, lca = (usage.AGY_URL + m for m in ("retrieveUserQuota", "retrieveUserQuotaSummary", "loadCodeAssist"))
+    buckets = [{"window": "5h", "remainingFraction": 0}]
+    for name in ("Premium models", ""):  # the families only in the description
+        group = {"displayName": name, "description": "Models within this group: Claude Opus 5.5, GPT-OSS 120B", "buckets": buckets}
+        monkeypatch.setattr(usage, "_get", _answers({s: {"groups": [group]}, q: AGY_QUOTA, lca: GOOGLE_LCA})[0])
+        a = usage.fetch("agy")
+        assert [w["label"] for w in a["windows"]] == ["Gemini"] and [w["label"] for w in a["other"]] == ["5h"], name
+    group = {"displayName": "Gemini models", "buckets": [{"window": "5h", "remainingFraction": 0, "resetTime": "2099-01-01T00:00:00Z"}]}
+    monkeypatch.setattr(usage, "_get", _answers({s: {"groups": [group]}, q: {"buckets": []}, lca: GOOGLE_LCA})[0])
+    a = usage.fetch("agy")
+    assert [(w["label"], w["pct"], w["scope"]) for w in a["windows"]] == [("5h", 100.0, "Gemini models")] and a["other"] == []
+    assert usage.view(a)["windows"] == [{"label": "5h", "pct": 100.0, "resets": a["windows"][0]["resets"]}]  # the page gets no scope
+    _routing_reads({"agy": a})
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    now = time.time()
+    assert harness_limits._capped_usage_reset("agy", "gemini-3-flash", now)[0]
+    assert harness_limits._capped_usage_reset("agy", "claude-opus-5-5-high", now) == (False, None)
+
+
+def test_agy_summary_failing_keeps_the_last_claude_week_for_routing(provider_home, monkeypatch):
+    """The per-model Claude pool reads full while the summary's Claude and GPT week is spent (12-09): a refresh whose summary
+    call fails keeps the last summary windows that haven't reset, beside the fresh pools, and the card stays fresh."""
+    import harness_limits
+    _agy_token(provider_home)
+    q, s, lca = (usage.AGY_URL + m for m in ("retrieveUserQuota", "retrieveUserQuotaSummary", "loadCodeAssist"))
+    week_end = "2099-01-01T00:00:00Z"
+    summary = {"groups": [{"displayName": "Claude and GPT models", "buckets": [
+        {"window": "weekly", "resetTime": week_end, "remainingFraction": 0}, {"window": "5h", "remainingFraction": 1}]}]}
+    quota = {"buckets": [{"modelId": "claude-opus-5-5-high", "remainingFraction": 1, "resetTime": "2099-01-01T06:00:00Z"},
+                         {"modelId": "gemini-3-flash", "remainingFraction": 0.5, "resetTime": "2099-01-03T00:00:00Z"}]}
+    monkeypatch.setattr(usage, "_get", _answers({s: summary, q: quota, lca: GOOGLE_LCA})[0])
+    good = usage.merge(None, usage.fetch("agy"))
+    assert [(w["label"], w["pct"]) for w in good["other"]] == [("5h", 0.0), ("Week", 100.0)] and "_no_summary" not in good
+    old = {**good, "other": [*good["other"], {"label": "Week", "pct": 100.0, "resets": 1, "scope": "Claude and GPT models"}]}
+    quota["buckets"][1]["remainingFraction"] = 0.25
+    monkeypatch.setattr(usage, "_get", _answers({s: usage.Failed("rate limited", "rate_limit", usage.RATE_WAIT), q: quota, lca: GOOGLE_LCA})[0])
+    new = usage.fetch("agy")
+    assert new["state"] == "ok" and [w["label"] for w in new["other"]] == ["Claude"]
+    e = usage.merge(old, new)
+    # the spent week stays (5h has no reset to outlive, the reset one is gone); the Claude pool beside it; the card is fresh
+    assert [(w["label"], w["pct"]) for w in e["other"]] == [("Week", 100.0), ("Claude", 0.0)] and "_no_summary" not in e
+    assert e["state"] == "ok" and [(w["label"], w["pct"]) for w in e["windows"]] == [("Flash", 75.0)]
+    _routing_reads({"agy": e})
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    assert harness_limits._capped_usage_reset("agy", "claude-opus-5-5-high", time.time())[0]
+    assert harness_limits._capped_usage_reset("agy", "gemini-3-flash", time.time()) == (False, None)
+    # with no earlier reading there's nothing to keep: the fresh pools alone; a broken one keeps nothing and doesn't crash
+    assert [w["label"] for w in usage.merge(None, new)["other"]] == ["Claude"]
+    for junk in (5, [None, "x"], [{"label": "Week", "pct": 100, "resets": "soon", "scope": "Claude and GPT models"}]):
+        assert [w["label"] for w in usage.merge({**old, "other": junk}, new)["other"]] == ["Claude"]
+    # the summary answers again: its windows replace the kept ones, nothing piles up
+    monkeypatch.setattr(usage, "_get", _answers({s: summary, q: quota, lca: GOOGLE_LCA})[0])
+    back = usage.merge(e, usage.fetch("agy"))
+    assert [(w["label"], w["pct"]) for w in back["other"]] == [("5h", 0.0), ("Week", 100.0)]
+    # a group naming Gemini sits on the card: a summary failure keeps its spent window for routing too (never on the card)
+    gem = {"groups": [{"displayName": "Gemini models", "buckets": [{"window": "weekly", "resetTime": week_end, "remainingFraction": 0}]}]}
+    monkeypatch.setattr(usage, "_get", _answers({s: gem, q: quota, lca: GOOGLE_LCA})[0])
+    g = usage.merge(None, usage.fetch("agy"))
+    assert [(w["label"], w["pct"]) for w in g["windows"]] == [("Week", 100.0)]
+    monkeypatch.setattr(usage, "_get", _answers({s: usage.Failed("x", "http"), q: quota, lca: GOOGLE_LCA})[0])
+    g2 = usage.merge(g, usage.fetch("agy"))
+    assert [w["label"] for w in g2["windows"]] == ["Flash"] and [(w["label"], w["pct"]) for w in g2["other"]] == [("Week", 100.0), ("Claude", 0.0)]
+    _routing_reads({"agy": g2})
+    assert harness_limits._capped_usage_reset("agy", "gemini-3-flash", time.time())[0]
+    assert harness_limits._capped_usage_reset("agy", "claude-opus-5-5-high", time.time()) == (False, None)
+
+
+def test_agy_card_is_the_gemini_quota_when_claude_week_is_spent(provider_home, monkeypatch):
+    """The live shape of 2026-12-09: the Claude and GPT weekly limit spent (its 5h disabled), every Gemini model's pool spent
+    until days later. The card shows that one Gemini pool, so its header's reset is the Gemini one, not the Claude week's."""
+    _agy_token(provider_home)
+    week_end, gemini_end = "2026-12-10T15:45:22Z", "2026-12-12T22:34:38Z"
+    summary = {"groups": [{"displayName": "Claude and GPT models", "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+                           "buckets": [{"window": "weekly", "resetTime": week_end, "remainingFraction": 0},
+                                       {"window": "5h", "disabled": True, "remainingFraction": 1}]}]}
+    quota = {"buckets": [
+        *({"resetTime": "2026-12-10T06:14:03Z", "modelId": f"claude-{m}", "remainingFraction": 1} for m in ("opus-5-5-high", "sonnet-5-5-low")),
+        *({"resetTime": gemini_end, "modelId": m, "remainingFraction": 0} for m in ("gemini-2.5-flash", "gemini-3-flash", "gemini-4-hydrogen-sonar")),
+        {"modelId": "tab_flash_lite_preview", "remainingFraction": 1},
+    ]}
+    q, s, lca = (usage.AGY_URL + m for m in ("retrieveUserQuota", "retrieveUserQuotaSummary", "loadCodeAssist"))
+    monkeypatch.setattr(usage, "_get", _answers({s: summary, q: quota, lca: GOOGLE_LCA})[0])
+    a = usage.fetch("agy")
+    ts = lambda t: int(datetime.fromisoformat(t).timestamp())  # noqa: E731
+    assert [(w["label"], w["pct"], w["resets"]) for w in a["windows"]] == [("Gemini", 100.0, ts(gemini_end))]
+    assert [(w["label"], w["pct"]) for w in a["other"]] == [("5h", 0.0), ("Week", 100.0)] and "note" not in a
+    # a failed refresh keeps both the card and the routing windows
+    kept = usage.merge(a, {**a, "state": "failed", "note": "rate limited", "windows": [], "other": []})
+    assert kept["windows"] == a["windows"] and kept["other"] == a["other"]
+    no_card = usage.merge({**a, "windows": []}, {"id": "agy", "state": "failed", "note": "timeout"})
+    assert no_card["other"] == a["other"] and no_card["windows"] == []
 
 
 def test_get_posts_json_bodies(monkeypatch):

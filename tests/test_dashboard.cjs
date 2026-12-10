@@ -3442,6 +3442,21 @@ test("usage meters: at the limit is red; a failed refresh keeps its last windows
   assert.match(await page.textContent(".urow[data-id=pi] .unote"), /As of 2h ago: from the last session instead/);
 });
 
+test("usage meters: of two windows at the same %, the meter and the popover's header give the later reset", async page => {
+  const u = USAGE(); u[0] = {...u[0], windows: [{label: "Week", pct: 100, resets: NOW_S() + 14 * 3600 + 1800}, {label: "Opus", pct: 100, resets: NOW_S() + 2 * 86400 + 21 * 3600 + 30}]};
+  await page.evaluate(u => mc.update({ts: Date.now() / 1000, scanned: 1, pucks: [], usage: u}), u);
+  assert.match((await meters(page))[0].text, /^100%2d 21h$/, "blocked until the later one resets");
+  await page.click("#foot .um[data-id=claude]");
+  assert.equal(await page.textContent("#umpop .urow[data-id=claude] .urr"), "Resets in 2d 21h");
+  await page.keyboard.press("Escape");
+  // "the same %" is the shown %: 99.6 reads 100%, so its later reset still wins, whichever of the two is the 99.6
+  for (const [a, b] of [[100, 99.6], [99.6, 100]]) {
+    const v = USAGE(); v[0] = {...v[0], windows: [{label: "Week", pct: a, resets: NOW_S() + 14 * 3600 + 1800}, {label: "Opus", pct: b, resets: NOW_S() + 2 * 86400 + 21 * 3600 + 30}]};
+    await page.evaluate(v => mc.update({ts: Date.now() / 1000, scanned: 2 + v[0].windows[0].pct, pucks: [], usage: v}), v);
+    assert.match((await meters(page))[0].text, /^100%2d 21h$/, `Week ${a}%, Opus ${b}%`);
+  }
+});
+
 test("usage meters: a window whose reset has passed reads — (no new reading) and stops being the tightest; Esc elsewhere isn't taken", async page => {
   const u = USAGE(); u[0] = {...u[0], state: "failed", note: "token expired", at: NOW_S() - 36000,
     windows: [{label: "5h", pct: 95, resets: NOW_S() - 30000}, {label: "Week", pct: 40, resets: NOW_S() + 86400}]};
