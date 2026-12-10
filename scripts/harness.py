@@ -212,13 +212,19 @@ def trust(name, cwd, *, trusted=None):
     return worktree_trust.trust_args(canon, cwd, bypass=conf(canon).get("bypass") is True, trusted=trusted)
 
 def ask_hook(name):
-    """claude's --settings for a Stop hook that sends a plain-text question back to AskUserQuestion (agent_hook.py
-    --claude-stop-ask), so the app can answer it. Interactive launches only: headless runs (chat.py) have no such tool."""
+    """claude's one --settings for an interactive launch (none for other agents): a Stop hook that sends a plain-text
+    question back to AskUserQuestion (agent_hook.py --claude-stop-ask), so the app can answer it, and with
+    harnesses.claude.bypass on, skipDangerousModePermissionPrompt, so bypass mode's one-time warning can't stall a launch.
+    Both hold for this session only (never written to settings.json). One --settings, not two, so neither can replace the
+    other. Interactive launches only: headless runs (chat.py) have no such tool, and -p shows no warning."""
     if name != "claude":
         return []
     # fail open: a stale agent_hook.py without the flag exits 2, which a Stop hook reads as "keep going"
     cmd = shlex.join(["python3", str(Path(__file__).resolve().parent / "agent_hook.py"), "--claude-stop-ask"]) + " || true"
-    return ["--settings", json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": cmd}]}]}})]
+    settings: dict[str, Any] = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": cmd}]}]}}
+    if conf(name).get("bypass") is True:
+        settings["skipDangerousModePermissionPrompt"] = True
+    return ["--settings", json.dumps(settings)]
 
 
 def model_args(name, model=None, effort=None):
@@ -245,8 +251,8 @@ def interactive(name, prompt, cwd=None, model=None, effort=None, trust_cwd=None)
         raise ValueError(f"invalid model {model!r}")
     b = binary(name)
     perms = list(permissions(name) or [])  # pi has no gate: it runs as it always has, with you watching its terminal
-    if name == "gemini" and (trust_cwd is False or cwd):
-        perms = [a for a in perms if a != "--skip-trust"]
+    if name == "gemini" and (trust_cwd is False or cwd or conf(name).get("bypass") is not True):
+        perms = [a for a in perms if a != "--skip-trust"]  # trust() adds it back for a folder it trusts; no folder: bypass only
     base = [b, *perms, *trust(name, cwd, trusted=trust_cwd), *ask_hook(name), *model_args(name, model, effort)]
     if not prompt:
         return base

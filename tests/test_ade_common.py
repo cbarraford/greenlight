@@ -925,6 +925,40 @@ def test_worktree_trust_prompts_read_as_trust_never_a_draft():
         assert ade_common.screen_state(screen)["state"] == "waiting_for_user"  # ask_user and answer: the dash trust test's loops
 
 
+# Claude Code 2.1.341's one-time warning for `--permission-mode bypassPermissions` (until settings.json has
+# skipDangerousModePermissionPrompt), captured live at 160 columns: unnumbered, and the cursor starts on "No, exit".
+CLAUDE_REAL_BYPASS_WARNING = """\
+──────────────────────────────────────────────────────────────────────────────────────────
+  WARNING: Claude Code running in Bypass Permissions mode
+
+  In Bypass Permissions mode, Claude Code will not ask for your approval before running potentially dangerous commands.
+  This mode should only be used in a sandboxed container/VM that has restricted internet access and can easily be restored if damaged.
+
+  By proceeding, you accept all responsibility for actions taken while running in Bypass Permissions mode.
+
+  https://code.claude.com/docs/en/security
+
+  ❯ No, exit
+    Yes, I accept
+
+  enter to confirm · esc to cancel
+""".splitlines()
+
+
+def test_bypass_mode_warning_waits_on_the_user_like_a_trust_prompt():
+    """Claude's bypass-mode warning stops a fresh launch until someone answers it in the terminal. It read as an unsent
+    draft (`❯ No, exit` looked typed), so the board called the agent done and a chat's Enter would pick "No, exit"."""
+    ask = {"agent": "claude", "kind": "trust", "text": "WARNING: Claude Code running in Bypass Permissions mode", "cmd": ""}
+    yes = [x.replace("❯ No", "  No").replace("  Yes, I accept", "❯ Yes, I accept") for x in CLAUDE_REAL_BYPASS_WARNING]
+    for screen in (CLAUDE_REAL_BYPASS_WARNING, yes):
+        assert ade_common.prompt_ask(screen) == ask, ade_common.prompt_ask(screen)
+        assert ade_common.draft(screen) == "", ade_common.draft(screen)
+        assert ade_common.screen_state(screen)["state"] == "waiting_for_user"
+    # answered: the session's own banner and prompt, with the warning's text long gone, is no prompt
+    started = ["  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents", "─" * 40, "❯ ", "─" * 40]
+    assert ade_common.prompt_ask(started) is None
+
+
 def test_trust_prompt_variants_wrapping_draft_and_scrollback_fps():
     # Newer Claude Code and Gemini CLI trust prompts (with trailing prose trimmed and 2-line wraps)
     claude_new = [

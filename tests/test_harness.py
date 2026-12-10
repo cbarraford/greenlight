@@ -74,11 +74,28 @@ def test_claude_interactive_sends_plain_text_questions_to_ask_tool(harness_env):
     assert "--settings" not in harness.argv("claude", "x")[0]  # headless (chat.py) has no AskUserQuestion
 
 
+def test_claude_bypass_skips_its_one_time_warning_for_the_session_only(harness_env, tmp_path):
+    # issue 251: bypass mode's warning stalls a fresh launch until someone answers it. With bypass on, the one --settings
+    # (merged with the Stop hook: a second --settings could replace the first) says skipDangerousModePermissionPrompt,
+    # Claude's own key, so nothing is written to the user's settings.json. Safe mode never carries it.
+    assert "skipDangerousModePermissionPrompt" not in json.loads(harness.ask_hook("claude")[1])
+    harness_env.update(claude={"bypass": True})
+    for cmd in (harness.interactive("claude", "go", cwd=str(tmp_path)), harness.interactive("claude", None)):
+        assert cmd.count("--settings") == 1, cmd
+        got = json.loads(cmd[cmd.index("--settings") + 1])
+        assert got["skipDangerousModePermissionPrompt"] is True and got["hooks"]["Stop"], got
+    assert harness.ask_hook("codex") == [] and "--settings" not in harness.argv("claude", "x")[0]  # -p shows no warning
+    harness_env.update(claude={"bypass": "yes"})  # strict True only, as the permission args
+    assert "skipDangerousModePermissionPrompt" not in json.loads(harness.ask_hook("claude")[1])
+
+
 def test_interactive_carries_headless_permissions(harness_env):
     # a terminal launch gets the same safe/bypass args as a headless run (agy once launched with neither and stopped on
     # every command); with bypass on, agy and codex also trust the worktree for that session so their trust dialogs can't stall it
     for name in ("claude", "codex", "agy", "gemini", "opencode"):
-        assert harness.interactive(name, "go")[1:1 + len(harness.H[name]["safe"])] == harness.H[name]["safe"], name
+        safe = [a for a in harness.H[name]["safe"] if a != "--skip-trust"]  # no folder named: safe gemini trusts none
+        assert harness.interactive(name, "go")[1:1 + len(safe)] == safe, name
+    assert "--skip-trust" not in harness.interactive("gemini", "go")
     harness_env.update(claude={"bypass": True}, codex={"bypass": True}, agy={"bypass": True, "model": "gemini-4-neon-high"})
     assert harness.interactive("claude", "go") == ["claude", "--permission-mode", "bypassPermissions", *harness.ask_hook("claude"), "--", "go"]
     assert harness.interactive("codex", "go") == ["codex", "--dangerously-bypass-approvals-and-sandbox", "--", "go"]

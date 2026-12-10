@@ -194,6 +194,8 @@ PROMPTS = (
     ("agy", "command", r"Run this command\?"),
     ("claude", "trust", r"Do you trust the files in this folder\?"),
     ("claude", "trust", r"(?:Quick safety check:\s*)?Is this a project you created or one you trust\?"),
+    # the one-time bypass-mode warning (Enter picks "No, exit"): answered in the terminal like a trust prompt
+    ("claude", "trust", r"WARNING:\s*Claude Code running in Bypass Permissions mode"),
     ("claude", "permission", r"Do you want to (?:proceed|make this edit|create|allow|run)\b.*\?"),
     ("claude", "plan", r"(?:Claude has written up a plan\b.*)?Would you like to proceed\?"),  # ExitPlanMode's approval
     ("gemini", "trust", r"Do you trust this folder\?"),
@@ -204,7 +206,7 @@ PROMPT_RES = [(h, k, re.compile(r"^\s*(?:[^\w\s]{1,3}\s*)?" + rx, re.I)) for h, 
 PROMPT_SPAN, PROMPT_TAIL = 21, 5
 OPTION_RE = re.compile(r"^\s*(?:[❯›●▸>]\s*)?(\d+)\.\s+\S")
 _TRUST_OPT_BODY = (
-    r"(?:Yes(?:,\s*(?:I\s+trust(?:\s+this)?\s+(?:folder|project|workspace|directory)(?:\s+and\s+its\s+repository)?"  # a linked worktree's
+    r"(?:Yes(?:,\s*(?:I\s+accept|I\s+trust(?:\s+this)?\s+(?:folder|project|workspace|directory)(?:\s+and\s+its\s+repository)?"  # a linked worktree's
     r"|trust(?:\s+this)?\s+(?:folder|project|workspace|directory)|proceed))?"
     r"|No(?:,\s*(?:exit|don't trust(?:\s+(?:this\s+)?(?:folder|project|workspace|directory))?|do not trust|cancel|quit))?"
     r"|Trust(?:\s+(?:this|parent))?\s+(?:folder|project|workspace|directory|and continue)"
