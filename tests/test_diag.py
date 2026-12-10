@@ -450,7 +450,9 @@ def test_app_health_summary(diag_env, monkeypatch):
     assert smp["n"] == 2 and smp["page"] == {"terminal": 1}, smp
     assert smp["rss_mb"] == {"n": 2, "p50": 170, "p95": 170} and smp["wc_mb"] == {"n": 1, "p50": 3100, "p95": 3100}, smp
     assert smp["gpu_cpu_pct"] == {"n": 1, "p50": 17.0, "p95": 17.0} and "dropped" not in smp, smp
-    assert s["spans"]["ssh_exit"]["n"] == 2 and s["spans"]["hang"]["n"] == 4, s["spans"]  # spans don't split on verb
+    # the app's ssh_exit spans split by verb, dash.tree by its op, so the tail can be told apart
+    assert s["spans"]["ssh_exit.dash.tree.rm"]["n"] == 1 and s["spans"]["ssh_exit.dash.trees"]["n"] == 1, s["spans"]
+    assert "ssh_exit" not in s["spans"] and s["spans"]["hang"]["n"] == 4, s["spans"]
     assert diag.app_health([]) == {"sample": {"n": 0, "page": {}},
                                    "hang": {"n": 0, "slept": 0, "screen_off": 0, "inactive": 0, "op": {}, "no_op": 0, "last": {}}}
 
