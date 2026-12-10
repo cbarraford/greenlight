@@ -56,6 +56,7 @@ import bins  # noqa: E402
 import blocking  # noqa: E402
 import diag  # noqa: E402
 import external  # noqa: E402
+import fullsend  # noqa: E402
 import greenlight  # noqa: E402
 
 ACTIVE_MINUTES = 30
@@ -537,7 +538,8 @@ def scan():
             verdict, reason = "skip", f"error: {e}"
         return {"id": w["id"], "ids": w.get("ids") or [w["id"]], "name": w.get("displayName") or Path(w["path"]).name,
                 "path": w["path"], "tip": tip, "branch": (w.get("branch") or "").removeprefix("refs/heads/"),
-                "verdict": verdict, "reason": reason, "merged_at": ew.get("merged_at")}
+                "verdict": verdict, "reason": reason, "merged_at": ew.get("merged_at"),
+                "goal_met": bool(greenlight.GOAL_MET_RE.match((w.get("comment") or "").strip())) and reason.startswith("no MR/PR")}
 
     if not wts:
         return []
@@ -586,6 +588,16 @@ def still_busy(r):
     if draft and not r["reason"].endswith(DRAFT_NOTE):  # merged, in_use's rule alone (evaluate's): the log says the text went
         r["reason"] += DRAFT_NOTE
     return False
+
+
+def goal_met_still_candidate(r):
+    """Recheck a fresh no-PR Goal met workspace's goal, pin and live forge state before removing it."""
+    trees = dedupe(orca("worktree", "list", "--limit", "10000")["worktrees"])
+    wt = next((w for w in trees if os.path.normpath(w["path"]) == os.path.normpath(r["path"])), None)
+    if not wt or wt["id"] not in r.get("ids", [r["id"]]) or not greenlight.GOAL_MET_RE.match((wt.get("comment") or "").strip()):
+        return False
+    verdict, _ = evaluate(wt, Repo(wt["path"]), busy_terminals()[0])
+    return verdict == "candidate"
 
 
 CHIEF_KEY = "@cleanup"
@@ -695,6 +707,8 @@ def main():
         for r in cands:
             try:
                 # Re-verify worktree state immediately before deletion to close the scan→apply TOCTOU window.
+                if r.get("goal_met") and not goal_met_still_candidate(r):
+                    raise RuntimeError("Goal met workspace changed since scan")
                 if os.path.isdir(r["path"]):
                     cur_tip = git(r["path"], "rev-parse", "HEAD")
                     if r.get("tip") and cur_tip and cur_tip != r["tip"]:
@@ -705,7 +719,12 @@ def main():
                         raise RuntimeError("terminal became active since scan")
                     if outside_agent(r["path"], fresh=True, quiet=ACTIVE_MINUTES * 60):
                         raise RuntimeError("an agent outside Greenlight started in it since scan")
+                member_before = fullsend.member(r["path"], wid=r["id"])
                 orca("worktree", "rm", "--worktree", f"id:{r['id']}")
+                try:
+                    fullsend.remove_if_same(r["path"], member_before)
+                except Exception as e:  # workspace is already gone: report membership failure separately and finish teardown
+                    r["member_error"] = str(e)[-300:]
                 with contextlib.suppress(Exception):
                     _record_campaign_cleanup(r)
                 for mod_name in ("ios", "macos_app", "web_env"):
@@ -714,7 +733,9 @@ def main():
                 r["removed"] = True
             except Exception as e:
                 r["removed"], r["error"] = False, str(e)[-300:]
-            log({k: r[k] for k in ("name", "path", "branch", "reason", "removed")} | ({"error": r["error"]} if not r["removed"] else {}))
+            log({k: r[k] for k in ("name", "path", "branch", "reason", "removed")}
+                | ({"error": r["error"]} if not r["removed"] else {})
+                | ({"member_error": r["member_error"]} if r.get("member_error") else {}))
         try:
             ask_chief(rows)
         except Exception as e:  # noqa: BLE001 - the question is a courtesy; the removals stand

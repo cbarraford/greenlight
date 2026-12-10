@@ -94,7 +94,7 @@ def _evaluate(world, wt, rp=None, busy=()):
         return cleanup.evaluate(wt, rp or _repo(), set(busy))
 
 
-def _scan(world, wts, busy=(), rp=None):
+def _scan(world, wts, busy=(), rp=None, raw=False):
     """Full scan() on a canned `orca worktree list`, so the per-path dedupe runs too."""
     rp = rp or _repo()
     now = cleanup.NOW_MS
@@ -109,7 +109,8 @@ def _scan(world, wts, busy=(), rp=None):
         mock.patch.object(cleanup, "run", side_effect=world.run),
         mock.patch.object(cleanup.os.path, "isdir", return_value=True),
     ):
-        return {r["path"]: (r["verdict"], r["reason"], r["id"]) for r in cleanup.scan()}
+        rows = cleanup.scan()
+        return rows if raw else {r["path"]: (r["verdict"], r["reason"], r["id"]) for r in rows}
 
 
 def test_scan_marks_a_busy_shell(gl_home):
@@ -281,6 +282,35 @@ def test_goal_met_branch_skips_fresh_age_only_when_already_on_main(gl_home):
     assert _evaluate(world, wt) == ("keep", "no MR/PR, branch not merged")
 
 
+def test_goal_met_rechecks_goal_pin_and_forge_before_removal(gl_home):
+    world = World()
+    world.tree("/w/issue", tip="base")
+    wt = {"id": "/w/issue", "path": "/w/issue", "branch": "refs/heads/issue", "comment": "  Goal met: issue filed"}
+    row = {"id": wt["id"], "ids": [wt["id"]], "path": wt["path"]}
+    with (mock.patch.object(cleanup, "orca", return_value={"worktrees": [wt]}),
+          mock.patch.object(cleanup, "Repo", return_value=_repo()),
+          mock.patch.object(cleanup, "busy_terminals", return_value=(set(), set())),
+          mock.patch.object(cleanup, "run", side_effect=world.run),
+          mock.patch.object(cleanup.os.path, "isdir", return_value=True)):
+        assert cleanup.goal_met_still_candidate(row)
+        wt["comment"] = "File an issue"
+        assert not cleanup.goal_met_still_candidate(row)
+        wt["comment"], wt["isPinned"] = "  Goal met: issue filed", True
+        assert not cleanup.goal_met_still_candidate(row)
+        wt["isPinned"] = False
+        world.mrs[25] = _mr(25, "opened", "issue")
+        assert not cleanup.goal_met_still_candidate(row)
+
+
+def test_scan_marks_whitespace_goal_met_for_apply_recheck(gl_home):
+    world = World()
+    world.tree("/w/issue", tip="base")
+    wt = {"id": "/w/issue", "repoId": "r", "path": "/w/issue", "branch": "refs/heads/issue",
+          "comment": "  Goal met: issue filed"}
+    row = _scan(world, [wt], raw=True)[0]
+    assert row["verdict"] == "candidate" and row["goal_met"] is True
+
+
 def test_post_merge_lifecycle_steps(gl_home):
     # steps after the merge: a lifecycle with `deploy` keeps a merged workspace until it's signed off
     world = World([_mr(31, "merged", "old-deploy", sha="h31")])
@@ -411,6 +441,10 @@ def test_scan_log_and_cli_toctou_fail_closed(gl_home, tmp_path, monkeypatch, cap
     wt_giterr = tmp_path / "wt-giterr"
     for d in (wt_ok, wt_dirty, wt_moved, wt_busy, wt_giterr):
         d.mkdir()
+    cleanup.fullsend.set_member(str(wt_ok), "ok", "ok", True, wid="w-ok", branch="review-source")
+    members = cleanup.fullsend.load()
+    members["members"][str(wt_ok)]["local"] = False  # a remote member must leave after confirmed removal too
+    cleanup.fullsend._write(cleanup.fullsend.FILE, members)
 
     def make_rows():
         return [
@@ -464,6 +498,7 @@ def test_scan_log_and_cli_toctou_fail_closed(gl_home, tmp_path, monkeypatch, cap
     cleanup.main()
     res = {r["id"]: r for r in json.loads(capsys.readouterr().out)}
     assert res["w-ok"]["removed"] is True and removed_ids == ["id:w-ok"]
+    assert cleanup.fullsend.member(str(wt_ok)) is None
     assert res["w-dirty"]["removed"] is False and "uncommitted" in res["w-dirty"]["error"]
     assert res["w-moved"]["removed"] is False and "HEAD changed" in res["w-moved"]["error"]
     assert res["w-busy"]["removed"] is False and "terminal became active" in res["w-busy"]["error"]
@@ -485,6 +520,30 @@ def test_precheck_scan_error_exits_2(gl_home, monkeypatch, capsys):
 
     assert ex.value.code == 2
     assert capsys.readouterr().err == "scan failed: connection refused\n"
+
+
+def test_member_write_failure_does_not_relabel_removed_worktree(gl_home, tmp_path, monkeypatch, capsys):
+    import sys
+
+    wt = tmp_path / "done"
+    wt.mkdir()
+    row = {"id": "wt-id", "ids": ["wt-id"], "name": "done", "path": str(wt), "tip": "tip", "branch": "b",
+           "verdict": "candidate", "reason": "MR #1 merged"}
+    removed = []
+    monkeypatch.setattr(cleanup, "scan", lambda: [row])
+    monkeypatch.setattr(cleanup, "git", lambda _path, *args, **kw: "tip" if args[0] == "rev-parse" else "")
+    monkeypatch.setattr(cleanup, "still_busy", lambda _row: False)
+    monkeypatch.setattr(cleanup, "outside_agent", lambda *a, **kw: None)
+    monkeypatch.setattr(cleanup.fullsend, "member", lambda *a, **kw: {"id": "wt-id"})
+    monkeypatch.setattr(cleanup.fullsend, "remove_if_same", mock.Mock(side_effect=OSError("membership write failed")))
+    monkeypatch.setattr(cleanup, "orca", lambda *args: removed.append(args) or {})
+    monkeypatch.setattr(cleanup, "ask_chief", lambda _rows: None)
+    monkeypatch.setattr(cleanup, "_reap_open_sessions", list)
+    monkeypatch.setattr(sys, "argv", ["cleanup.py", "apply", "--json"])
+    cleanup.main()
+    result = json.loads(capsys.readouterr().out)[0]
+    assert result["removed"] is True and "membership write failed" in result["member_error"]
+    assert removed == [("worktree", "rm", "--worktree", "id:wt-id")]
 
 
 def test_rescan_apply_backs_off_from_a_tick_and_holds_its_lock(gl_home, tmp_path, monkeypatch, capsys):

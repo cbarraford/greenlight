@@ -25,6 +25,7 @@ import os
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -119,7 +120,8 @@ def set_member(path, name, card, on, prev_steward=False, wid="", branch=""):
             if cur:  # a stale entry (a re-created worktree or another branch at this path): replaced
                 del m[key]
             cur = m[norm(path)] = {"name": name, "card": card or name, "id": wid, "branch": branch, "since": int(time.time()),
-                                   "prev_steward": bool(prev_steward), "local": os.path.isdir(norm(path))}
+                                   "prev_steward": bool(prev_steward), "local": os.path.isdir(norm(path)),
+                                   "generation": uuid.uuid4().hex}
         else:
             if not cur:
                 return None, False
@@ -127,6 +129,21 @@ def set_member(path, name, card, on, prev_steward=False, wid="", branch=""):
         _write(FILE, data)
     diag.event("full_send", did="on" if on else "off", ws_h=diag.h(name))
     return cur, True
+
+
+def remove_if_same(path, expected):
+    """Remove only the member captured before a worktree deletion; preserve a replacement at the same path."""
+    if not expected:
+        return False
+    with _lock():
+        data = load()
+        key = norm(path)
+        if data["members"].get(key) != expected:
+            return False
+        del data["members"][key]
+        _write(FILE, data)
+    diag.event("full_send", did="off", ws_h=diag.h(expected.get("name")))
+    return True
 
 
 def prune(rows):
@@ -138,9 +155,7 @@ def prune(rows):
     def over(k, v):
         r = by_path.get(k)
         if r is not None:
-            return ((r.get("mr") or {}).get("state") in ("merged", "closed")
-                    or (r.get("next") or {}).get("owner") == "done"
-                    or not _same(v, r.get("id"), _branch(r)))
+            return (r.get("mr") or {}).get("state") in ("merged", "closed") or not _same(v, r.get("id"), _branch(r))
         return bool(v.get("local", True)) and not os.path.exists(k)
 
     with _lock():
