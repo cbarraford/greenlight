@@ -620,6 +620,7 @@ def emit(**e):
     if e.get("e") == "done":  # one chat_turn per answered message: harness, timing, tokens, cost; never the text
         # prep: the turn's start to the model's spawn (board, scope checks, approvals); first: spawn to its first stream line;
         # post: the model's exit to this done. None for a part the turn never reached (no model ran, or it printed nothing).
+        # They don't sum to secs: that runs from the last provider attempt's start (_run_chat_candidates), prep from turn().
         spawned = TURN.get("spawned")
         diag.event("chat_turn", ok=bool(e.get("ok")), harness=TURN.get("harness"), model=TURN.get("model"),
                    context=e.get("context") if isinstance(e.get("context"), int) else None, ms=e.get("ms"),
