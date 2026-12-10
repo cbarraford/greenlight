@@ -142,5 +142,12 @@ _home = tempfile.mkdtemp()  # HOME=/tmp/x (a repro, a container): its worktrees 
 with mock.patch.dict(os.environ, {"HOME": _home, "XDG_CACHE_HOME": _home}):
     assert not ade_common.scratch_path(os.path.join(_home, ".worktrees", "repo", "feat"))
     assert ade_common.scratch_path(os.path.join(_home, ".cache", "tool", "tree"))
+# a home reached through a symlinked root (macOS: /var/folders -> /private/var/folders): the unresolved root holds it too
+_real = os.path.realpath(tempfile.mkdtemp())
+os.symlink(_real, _link := os.path.join(tempfile.mkdtemp(), "link"))
+os.mkdir(os.path.join(_real, "home"))
+with mock.patch.dict(os.environ, {"HOME": os.path.join(_link, "home"), "XDG_CACHE_HOME": _link}):
+    assert not ade_common.scratch_path(os.path.join(_link, "home", ".worktrees", "repo", "feat")), ade_common.scratch_roots()
+    assert ade_common.scratch_path("/var/tmp/tool/tree")  # a root that does not hold home still hides
 ade_common.SCRATCH_ROOTS = _roots
 print("review fixes ok")

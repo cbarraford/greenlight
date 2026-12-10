@@ -69,9 +69,11 @@ def scratch_roots():
     home = Path.home()  # S108: paths matched against, never written to
     roots = {tempfile.gettempdir(), "/tmp", "/var/tmp", "/var/folders", os.environ.get("XDG_CACHE_HOME") or "",  # noqa: S108
              str(home / ".cache"), str(home / "Library" / "Caches")}
-    mine = os.path.realpath(home).rstrip("/") + "/"  # a root holding your home (HOME=/tmp/x, TMPDIR=$HOME) would hide them all
+    # a root holding your home (HOME=/tmp/x, TMPDIR=$HOME) would hide them all: check both spellings of home, as roots carry
+    # both (macOS: /var/folders/… resolves to /private/var/folders/…)
+    mine = {os.path.realpath(home).rstrip("/") + "/", os.path.normpath(home).rstrip("/") + "/"}
     return tuple(sorted(r for r in {os.path.realpath(r) for r in roots if r} | {os.path.normpath(r) for r in roots if r}
-                        if not mine.startswith(r.rstrip("/") + "/")))
+                        if not any(m.startswith(r.rstrip("/") + "/") for m in mine)))
 
 
 def scratch_path(path):
