@@ -157,36 +157,38 @@ test("a terminal out of sight stops drawing; clicked back, its first frame draws
     return page.evaluate(() => window.__first);
   };
   const key = k => () => page.keyboard.press(k), focused = () => page.evaluate(() => cur.focus.id);
-  const drawn = [{loop: true, drawn: true}];
+  const drew = n => Array(n).fill({loop: true, drawn: true});
   // clicked back: the first frame after the click draws both split panes' new output, and nothing was drawn out of sight before it
   assert.deepEqual(await firstFrame(async () => {
     await page.waitForTimeout(150);
     assert.ok(await page.evaluate(() => __same()), "nothing drawn out of sight");
     await page.click("#tabs .tab:has-text('2 panes')");
-  }, {ids: split, ev: "click"}), [...drawn, ...drawn], "the first frame after the click draws both panes' new output");
+  }, {ids: split, ev: "click"}), drew(2), "the first frame after the click draws both panes' new output");
   await page.waitForTimeout(150); s = await loops();
   assert.ok(inSightOnly(s), "the tab left behind stops drawing: " + JSON.stringify(s));
   // ⌘⇧↵ zooms the focused pane: the other is out of sight and stops there and then, in the first frame, not a frame later
   assert.deepEqual((await firstFrame(key("Meta+Shift+Enter"))).map(x => x.loop), [false], "zoomed in place: the pane out of sight stops in the first frame");
   s = await loops(); assert.deepEqual(s.filter(p => p.loop).map(p => p.id), [await focused()], "zoomed in place: only the focused pane draws: " + JSON.stringify(s));
   // a pane back in sight with no tab switch draws what came meanwhile in its first frame: ⌘] moves the focus under zoom
-  assert.deepEqual(await firstFrame(key("Meta+]")), drawn, "⌘] under zoom: the pane brought into sight draws in its first frame");
+  assert.deepEqual(await firstFrame(key("Meta+]")), drew(1), "⌘] under zoom: the pane brought into sight draws in its first frame");
   s = await loops(); assert.deepEqual(s.filter(p => p.loop).map(p => p.id), [await focused()], "⌘] under zoom: the pane it left stops: " + JSON.stringify(s));
   // coming back to the zoomed tab must not start its other pane (no observer change would stop it)
   await page.keyboard.press("Meta+Shift+]"); await page.waitForTimeout(150); await page.keyboard.press("Meta+Shift+["); await page.waitForTimeout(150);
   s = await loops(); assert.deepEqual(s.filter(p => p.loop).map(p => p.id), [await focused()], "zoomed, back on the tab: only its focused pane draws: " + JSON.stringify(s));
   // a banner clicked mid-rename (the app's term.showPane) moves the focus under zoom while render() is held: the pane it shows is
-  // the one that draws, never a hidden one while the pane in sight sits stopped
+  // the one that draws, never a hidden one while the pane in sight sits stopped; and the rename it ends keeps no other pane's title
+  await page.evaluate(() => paneOf(cur).forEach(p => term.feed(p.id, btoa(`\x1b]2;title-${p.id}\x07`)))); await page.waitForTimeout(100);
   await page.dblclick("#tabs .tab:has-text('2 panes')"); await page.waitForTimeout(100);
   assert.ok(await page.evaluate(() => Boolean(editing) && document.activeElement?.tagName === "INPUT"), "the tab's rename is open");
   const other = await page.evaluate(() => paneOf(cur).find(p => p !== cur.focus).id);
   const sight = () => page.evaluate(() => paneOf(cur).map(p => ({id: p.id, seen: p.box.getClientRects().length > 0, loop: !!p.t.animationFrameId})));
   await page.evaluate(id => term.showPane(id), other);
   s = await sight(); assert.ok(s.every(p => p.loop === p.seen) && s.find(p => p.id === other).seen, "a banner mid-rename: the pane it shows is in sight and draws: " + JSON.stringify(s));
-  await page.keyboard.press("Escape"); await page.waitForTimeout(150);
+  await page.waitForTimeout(150);
+  assert.deepEqual(await page.evaluate(() => [Boolean(editing), cur.name, cur.manual]), [false, "", false], "the rename the banner ended, untouched, names nothing");
   s = await sight(); assert.ok(s.every(p => p.loop === p.seen) && s.filter(p => p.seen).length === 1, "after the rename: one pane in sight, drawing: " + JSON.stringify(s));
   // ⌘⇧↵ again unzooms: the other pane draws in its first frame
-  assert.deepEqual(await firstFrame(key("Meta+Shift+Enter")), drawn, "unzoomed: the other pane draws in its first frame");
+  assert.deepEqual(await firstFrame(key("Meta+Shift+Enter")), drew(1), "unzoomed: the other pane draws in its first frame");
   await page.waitForTimeout(150);
   s = await loops(); assert.ok(inSightOnly(s) && split.every(id => s.find(p => p.id === id).loop), "unzoomed, both draw again: " + JSON.stringify(s));
   // key repeats piled into one task (a busy main thread): the tab passed through is shown and hidden before any frame, and stops
@@ -197,20 +199,20 @@ test("a terminal out of sight stops drawing; clicked back, its first frame draws
   await page.click("#tabs .tab:has-text('2 panes')"); await page.waitForTimeout(150);
   await page.keyboard.press("Meta+Shift+Enter"); await page.waitForTimeout(150);
   const gone = await focused();
-  assert.deepEqual(await firstFrame(() => page.click(".pane.on .ph button[aria-label='Close pane']"), {ev: "click"}), drawn, "closed under zoom: the pane left draws in its first frame");
+  assert.deepEqual(await firstFrame(() => page.click(".pane.on .ph button[aria-label='Close pane']"), {ev: "click"}), drew(1), "closed under zoom: the pane left draws in its first frame");
   assert.equal(await page.evaluate(id => panes.has(id), gone), false);
   await page.keyboard.press("Meta+Shift+]"); await page.waitForTimeout(150); await page.keyboard.press("Meta+Shift+["); await page.waitForTimeout(150);  // away and back
   s = await loops();
   assert.ok(inSightOnly(s) && s.filter(p => !p.hidden).length === 1, "one pane left in sight, drawing: " + JSON.stringify(s));
   // ⌘D while zoomed ends the zoom: the pane it hid draws in its first frame
   await page.keyboard.press("Meta+d"); await page.waitForTimeout(150); await page.keyboard.press("Meta+Shift+Enter"); await page.waitForTimeout(150);
-  assert.deepEqual(await firstFrame(key("Meta+d")), drawn, "split under zoom: the pane it hid draws in its first frame");
+  assert.deepEqual(await firstFrame(key("Meta+d")), drew(1), "split under zoom: the pane it hid draws in its first frame");
   await page.waitForTimeout(150); s = await loops();
   assert.ok(inSightOnly(s) && s.filter(p => !p.hidden).length === 3, "three panes in sight, all drawing: " + JSON.stringify(s));
   // the app's split (an agent's pane event) into a zoomed tab ends the zoom without moving the focus: the panes it hid draw in its first frame
   await page.keyboard.press("Meta+Shift+Enter"); await page.waitForTimeout(150);
   assert.deepEqual(await firstFrame(() => page.evaluate(t => { term.workspaces({...t, pane_events: [{op: "split", target: cur.focus.session, session: "mc-zoomsplit", direction: "right", ts: Date.now()}]}); __snap() }, TREES), {ev: null}),
-    [...drawn, ...drawn], "the app's split under zoom: the panes it hid draw in its first frame");
+    drew(2), "the app's split under zoom: the panes it hid draw in its first frame");
   assert.deepEqual(page._errs, []);
 });
 

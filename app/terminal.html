@@ -1032,8 +1032,9 @@ function ownBlocks(t){
 
 // a pane out of sight stops drawing too, not only a hidden tab's (showOnly): ⌘⇧↵ zoom hides a tab's other panes, and ghostty-web
 // would draw them every frame anyway, each keystroke and its echo queued behind it. The page's own changes switch the loops
-// themselves (inSight), so a pane back in sight draws in the next frame. This observer is the catch-all for a way in or out of
-// sight that doesn't: it reports a frame late and only on a change, but a pane hidden and missed would otherwise draw forever.
+// themselves (inSight, showOnly), so a pane back in sight draws in the next frame. This observer is the catch-all for a way in
+// or out of sight that doesn't: it reports a frame late and only on a change, but a pane hidden and missed would otherwise draw
+// forever.
 const offscreen = new IntersectionObserver(es => es.forEach(({target: {_p: p}, isIntersecting: on}) => drawLoop(p, on)));
 function idleOffscreen(p, host){ host._p = p; offscreen.observe(host) }
 
@@ -1446,10 +1447,9 @@ function drawLoop(p, on){
   t.renderer.render(t.wasmTerm, true, t.viewportY, t, t.scrollbarOpacity);  // every row: what was written while hidden, a new size or theme
   t.startRenderLoop();
 }
-// match a tab's loops to what's in sight now, so a pane back in sight draws in the very next frame. Every change that moves a pane
-// in or out of sight calls it: a tab switch (show), ⌘⇧↵ (zoomPane), a focus move under zoom (focusPane: ⌘], a banner, closing
-// the zoomed pane), a split that ends a zoom. It sets the focused pane's `on` itself, which the zoom CSS shows: render() skips
-// that mid-rename, and a stale one would leave the pane in sight stopped and the one drawn hidden.
+// match a tab's loops to what's in sight now, so a pane back in sight draws in the very next frame: every change to a tab's focus
+// or its zoom ends here (show, focusPane, zoomPane, split). It sets the focused pane's `on` itself, which the zoom CSS shows:
+// render() skips that mid-rename, and a stale one would leave the pane in sight stopped and the one drawn hidden.
 function inSight(tab){
   const z = tab.r.classList.contains("zoom");
   paneOf(tab).forEach(p => { p.box.classList.toggle("on", p === tab.focus); drawLoop(p, !tab.r.hidden && (!z || p === tab.focus)) });
@@ -1880,9 +1880,10 @@ function rename(tab, side = false){
 }
 // the inline name field (tab bar or sidebar row): a name you type is manual, so nothing auto-names over it again
 function nameField(x, into){
-  const inp = el("input"); inp.value = x.name || paneTitle(x.focus); inp.setAttribute("aria-label", "Tab name"); inp.placeholder = "Tab name";
+  const was = x.name || paneTitle(x.focus);  // a commit compares with what it opened with: the focus (a banner, ⌘W) or its title can change while it's open
+  const inp = el("input"); inp.value = was; inp.setAttribute("aria-label", "Tab name"); inp.placeholder = "Tab name";
   let done = false;
-  const commit = keep => { if (done) return; done = true; if (keep && inp.value.trim() !== (x.name || paneTitle(x.focus))) { x.name = inp.value.trim(); x.manual = !!x.name } editing = null; render(); x.focus.t.focus() };
+  const commit = keep => { if (done) return; done = true; if (keep && inp.value.trim() !== was.trim()) { x.name = inp.value.trim(); x.manual = !!x.name } editing = null; render(); x.focus.t.focus() };
   inp.onkeydown = e => { e.stopPropagation(); if (e.key === "Enter") commit(true); else if (e.key === "Escape") commit(false) };
   inp.onblur = () => setTimeout(() => commit(true), 0);
   inp.onmousedown = inp.onclick = e => e.stopPropagation();
