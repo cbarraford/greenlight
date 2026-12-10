@@ -1292,6 +1292,18 @@ test("full send: a workspace on both hosts is one row; returning it gives back e
   assert.deepEqual(await page.evaluate(() => ui.fsing), {}, "another repo's same-named workspace held the flag");
   assert.deepEqual(page._errs, []);
 });
+test("full send twins: a board redraw whose only twin moved hosts redraws its hex, so a ⌘-click names the new host", async page => {
+  // the board reuses a hex whose content didn't change (cellSig, keyed by name); twins share a name, so the host must be in it
+  const one = hide => { const s = twins(false, false); s.pucks.find(p => p._runHost === "devbox").mr = s.pucks.find(p => p._runHost === "local").mr;
+    for (const p of s.pucks.filter(p => p.name === "plan-c")) Object.assign(p, {state: "working", step: "mr_open", path: "/w/plan-c", hidden: p._runHost === hide});
+    return s };
+  await page.evaluate(s => mc.update(s), one("local"));
+  assert.equal(await page.locator(".cell[data-name='plan-c'][data-host='devbox']").count(), 1);
+  await page.evaluate(s => mc.update(s), one("devbox"));
+  assert.equal(await page.locator(".cell[data-name='plan-c'][data-host='local']").count(), 1, "the reused hex kept the other twin's host");
+  await page.click(".cell[data-name='plan-c']", {modifiers: ["Meta"]});
+  assert.deepEqual((await posts(page, "fullsend")).map(m => m.host), ["local"], "the ⌘-click handed over the twin that left the board");
+});
 test("full send twins: a hand-over goes to the copy working on the PR, never a parked twin, once per workspace; the row is a twin in full send, the working one first", async page => {
   const parkedMac = {hidden: true, step: "parked", state: "working"}, rows = () => page.locator(".fsrow[data-fs='plan-c']").count();
   // the bug: the Mac's copy parked, the server's working. A hand-over by name went to the Mac's (the app's name index is last-wins)
