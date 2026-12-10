@@ -121,3 +121,10 @@ The gates in `AGENTS.md`: `make lint test-py typecheck check-diff`, plus `make t
 gates (`tryout.py run --gates test-ui,test-webkit --screenshots`) if `app/` changed. Then run the real CLI once through
 `harness.py` (a headless `chat.py` turn on a scratch `CHAT_DIR`, and an interactive Basement launch) so you see its real
 stream and prompts, not just argv in a test.
+
+## Reviewing a harness or model change
+
+`lifecycles/greenlight.md`'s `## Checklist` has a trigger for changes to `scripts/harness.py`, `ModelCatalog.swift`
+and `usage.py` that points here, so the PR reviewers, the verifier and the nightly bug hunt each walk this skill against the
+diff. As a reviewer: go through every section above, and flag anything missing that the change doesn't explain away.
+A behaviour gap (a fall-through branch, no `Norm`, a usage source that never says signed out) is a finding even when every test passes.
