@@ -411,6 +411,13 @@ test("drag the hosts into your own order: a pill among the pills, a card by its 
   assert.deepEqual(st.hostOrder, ["@local", "@mini", ""], "the order saves with the layout");
   const again = await boot(page.context().browser(), st, q);
   assert.deepEqual(await viewOf(again), {cards: ["mini"], chips: ["Local", "devbox"]}, "restored in your order");
+  // a project window that shows only some hosts: a drag there keeps the hidden ones' places in the order
+  await again.hover("#tree .hc .ws:has-text('mini')"); await again.click("#tree .hc .ws:has-text('mini') .ca");
+  await again.evaluate(() => { acctCfg.hosts = ["devbox"]; render() });
+  assert.deepEqual(await viewOf(again), {cards: [], chips: ["Local", "devbox"]}, "mini hidden");
+  { const d = await (await again.$("#tree .hchip:has-text('devbox')")).boundingBox(), l = await (await again.$("#tree .hchip:has-text('Local')")).boundingBox();
+    await again.mouse.move(d.x + d.width / 2, d.y + d.height / 2); await again.mouse.down(); await again.mouse.move(l.x + 4, d.y + d.height / 2, {steps: 8}); await again.mouse.up() }
+  assert.deepEqual(await again.evaluate(() => hostOrder), ["", "@mini", "@local"], "devbox and Local swap places; mini keeps its own");
   assert.deepEqual(again._errs, []); await again.close();
   assert.deepEqual(page._errs, []); await page.close();
 });
@@ -1205,6 +1212,26 @@ test("drag a tab off the strip onto a pane: the half under the pointer lights up
   assert.equal(await page.evaluate(() => paneOf(cur).length), 3, "Esc on the strip: nothing moves");
   // never across workspaces (the strip is one set, so the drag can't offer it; the move itself refuses too)
   assert.equal(await page.evaluate(() => { newTab("/w/sidebar"); const s = cur; return mergeTab(s, tabs.find(t => t.name === "a2").focus, "left") }), false, "a tab never goes into another workspace's tab");
+  // an auto-run's tab is never merged into or out of (autoRun closes it, panes and all, when its move is done); a hand-started job carries over
+  const autoT = await page.evaluate(() => { const a2 = tabs.find(t => t.name === "a2"); newTab("/w/fix-login"); const t = cur; t.name = "au"; t.auto = {kind: "ci"}; split(t.focus, false);
+    return {into: mergeTab(t, a2.focus, "left"), from: mergeTab(a2, t.focus, "left"), out: !!detachPane(t.focus, 0)} });
+  assert.deepEqual(autoT, {into: false, from: false, out: false}, "an auto-run's tab stays whole");
+  await page.evaluate(() => show(tabs.find(t => t.name === "a2")));
+  const [ax, ay] = await tabAt("au");  // the auto-run's own tab pulled down: no pane lights, the stage stays on it
+  await page.mouse.move(ax, ay); await page.mouse.down(); await page.mouse.move(ax, ay + 10, {steps: 3}); await page.mouse.move(stage.x + 60, stage.y + stage.height / 2, {steps: 8});
+  assert.deepEqual(await page.evaluate(() => ({on: cur.name, hint: !!$("sph") && !$("sph").hidden})), {on: "au", hint: false}, "an auto-run's tab never goes into another");
+  await page.mouse.up();
+  assert.deepEqual(await page.evaluate(() => { const a2 = tabs.find(t => t.name === "a2"); newTab("/w/fix-login"); const j = cur; j.job = "ci"; show(a2); return mergeTab(j, a2.focus, "down") && a2.job }), "ci", "a hand-started move's job goes with its panes");
+  // a peek at the host while off the strip isn't a visit: Back / Forward and the tabs' last use stay as they were
+  await page.evaluate(() => { newTab("/w/fix-login"); cur.name = "pk"; show(tabs.find(t => t.name === "a2")) });
+  const h0 = await page.evaluate(() => ({back: hist.back.length, used: tabs.map(t => t.used)}));
+  const [px, py] = await tabAt("pk");
+  await page.mouse.move(px, py); await page.mouse.down(); await page.mouse.move(px, py + 10, {steps: 3}); await page.mouse.move(stage.x + 60, stage.y + stage.height / 2, {steps: 8});
+  assert.equal(await page.evaluate(() => cur.name), "a2", "off the strip: a2 shows");
+  await page.keyboard.press("Escape"); await page.mouse.up();
+  const h1 = await page.evaluate(() => ({on: cur.name, back: hist.back.length, used: tabs.map(t => t.used)}));
+  assert.equal(h1.on, "pk", "Esc: back on the dragged tab");
+  assert.equal(h1.back, h0.back + 1, "one visit (the press on pk), not the peek at a2 and back");
   // a lone tab in its set has nowhere to go: pulled down it stays a strip drag, no hint
   const [sx, sy] = await tabAt((await names())[0]);
   await page.mouse.move(sx, sy); await page.mouse.down(); await page.mouse.move(sx, sy + 200, {steps: 8});
@@ -1227,8 +1254,8 @@ test("drag a terminal up or down the sidebar under its workspace: a tab within i
   // a2 up over a1: within its set. Mid-drag nothing moves in tabs, a2 is lifted, a1 slides down; a render keeps it so
   await sideDragTo(page, "a2", a1.y + 4, async () => {
     const mid = await page.evaluate(() => { const r = n => [...$("tree").querySelectorAll(".tm")].find(e => e.querySelector(".wn")?.textContent === n);
-      return {lifted: [...$("tree").querySelectorAll(".drag .wn")].map(e => e.textContent), a1: parseFloat(r("a1").style.translate.split(" ")[1]), b1: r("b1").style.translate} });
-    assert.deepEqual(mid, {lifted: ["a2"], a1: 28, b1: ""}, "a2 lifts; a1 slides down to open its place; the other set stays");
+      return {lifted: [...$("tree").querySelectorAll(".drag .wn")].map(e => e.textContent), a1: parseFloat(r("a1").style.translate.split(" ")[1]) === r("a2").offsetTop - r("a1").offsetTop, b1: r("b1").style.translate} });
+    assert.deepEqual(mid, {lifted: ["a2"], a1: true, b1: ""}, "a2 lifts; a1 slides down to open its place; the other set stays");
     assert.deepEqual(await order(), ["a1", "a2", "s1", "b1", "b2"], "nothing moves until the drop");
     await page.evaluate(() => render());
     assert.deepEqual(await page.$$eval("#tree .drag .wn", n => n.map(e => e.textContent)), ["a2"], "a render mid-drag keeps it lifted");
@@ -1248,7 +1275,7 @@ test("drag a terminal up or down the sidebar under its workspace: a tab within i
   assert.deepEqual(await side(), ["s1", "b1", "b2", "a2", "a1"], "set B moved above set A, its own order kept");
   assert.deepEqual(await order(), ["b1", "b2", "s1", "a2", "a1"]);
   // dragged far down, past the workspace's end: it stays in fix-login, last
-  await sideDragTo(page, "b1", 790);
+  await sideDragTo(page, "b1", (await sideRowAt(page, "b2"))[2].y + 300);
   assert.deepEqual(await side(), ["s1", "a2", "a1", "b1", "b2"], "set B at the end of fix-login, not in another workspace (sidebar, listed above it)");
   // Esc mid-drag puts it back; a press that barely moves is a click; double-click still renames
   const [x0, y0] = await sideRowAt(page, "a1");
@@ -1257,6 +1284,9 @@ test("drag a terminal up or down the sidebar under its workspace: a tab within i
   assert.deepEqual(await page.evaluate(() => ({drag: !!$("tree").querySelector(".drag"), moved: [...$("tree").querySelectorAll(".tm")].some(t => t.style.translate)})), {drag: false, moved: false}, "and nothing stays aside");
   await page.mouse.move(x0, y0); await page.mouse.down(); await page.mouse.move(x0, y0 + 2); await page.mouse.up();
   assert.equal(await page.evaluate(() => cur.name), "a1", "a press that barely moves is a click: it opens the terminal");
+  await page.mouse.move(x0, y0); await page.mouse.down(); await page.mouse.move(x0, y0 - 40, {steps: 6}); await page.keyboard.press("Meta+j"); await page.mouse.up();
+  assert.deepEqual(await side(), ["s1", "a2", "a1", "b1", "b2"], "an overlay opened mid-drag (⌘J): the drop doesn't land");
+  await page.keyboard.press("Escape");
   await page.dblclick(`#tree .tm:has(.wn:text-is("b2"))`);
   assert.ok(await page.$("#tree .tm input"), "double-click still renames"); await page.keyboard.press("Escape");
   const st = await lastSave(page);
@@ -1286,7 +1316,7 @@ test("drag a terminal up or down under a host: a window with its tabs, or a lone
   assert.deepEqual(await card(), ["lone", "W:w3", "w1", "w2", "w3"], "the window is last, its tabs with it");
   assert.equal(await page.$eval("#tree .hc .grp.win", g => g.getAttribute("aria-expanded")), "true", "the drop didn't fold the window");
   // a window's tab moves within its window; pulled far up it stays in it
-  await sideDragTo(page, "w3", 20, null, '.tm:has(.wn:text-is("N"))');
+  await sideDragTo(page, "w3", (await sideRowAt(page, "lone"))[2].y - 200, null, '.tm:has(.wn:text-is("N"))');
   assert.deepEqual(await card(), ["lone", "W:w3", "w3", "w1", "w2"], "w3 first in its window, not out of it");
   assert.deepEqual(await page.evaluate(() => setTabs(tabs.find(t => t.name === "w1")).map(t => t.name)), ["w3", "w1", "w2"], "the strip's order is the window's");
   // folded, the window moves as its one row

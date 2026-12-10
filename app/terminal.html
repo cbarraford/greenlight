@@ -1369,12 +1369,24 @@ function mkTab(ws, o = {}){
 }
 const divider = down => { const dv = el("div", "dv"); dv.setAttribute("role", "separator"); dv.setAttribute("aria-orientation", down ? "horizontal" : "vertical"); dv.onmousedown = e => drag(e, dv, down); return dv };
 // a split is always two children with a divider between; dragging the divider trades size between them
-function split(p, down, session, {focus = true} = {}){
+// node (a pane's box, or a whole tab's layout) beside pane p in a new split: down, one above the other; first, node before p
+function wrapPane(p, node, down, first){
   const wrap = el("div", "split" + (down ? " col" : "")); p.tab.r.classList.remove("zoom");
-  wrap.style.flex = p.box.style.flex; p.box.style.flex = "";
-  p.box.replaceWith(wrap);
-  const {p: n, mount} = newPane(p.tab, undefined, session), dv = divider(down);
-  wrap.append(p.box, dv, n.box); mount();
+  wrap.style.flex = p.box.style.flex; p.box.style.flex = ""; node.style.flex = "";
+  p.box.replaceWith(wrap); wrap.append(first ? node : p.box, divider(down), first ? p.box : node);
+}
+// a pane out of its tab's layout: in a split, its sibling takes the split's place
+function unsplit(p){
+  const parent = p.box.parentElement; p.box.remove();
+  if (!parent?.classList.contains("split")) return;
+  parent.querySelector(":scope > .dv").remove();
+  const kid = parent.firstElementChild; kid.style.flex = parent.style.flex; parent.replaceWith(kid);
+}
+// next, a reordering of some of list's items, into those items' own places: everything else keeps its place (tabs, hostOrder)
+const reslot = (list, next) => { const mine = new Set(next); let k = 0; list.forEach((t, i) => { if (mine.has(t)) list[i] = next[k++] }) };
+function split(p, down, session, {focus = true} = {}){
+  const {p: n, mount} = newPane(p.tab, undefined, session);
+  wrapPane(p, n.box, down, false); mount();
   if (focus) focusPane(n); else { render(); inSight(p.tab) }  // the split ends a zoom: the panes it hid draw in the next frame
   if (p.tab === cur) refit(p.tab);
   return n;
@@ -1412,11 +1424,7 @@ const keeps = (p, end) => !end && !!p.keep && (!treesIn || !listOk || hostsPendi
 function kill(p, end){ if (cm.on && cm.p === p) exitCopyMode(); clearTimeout(p.scanT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); pinged.delete(p.id); post({cmd: "close", id: p.id, session: p.session, ws: p.tab.ws, ...keeps(p, end) ? {keep: true} : {}}); panes.delete(p.id); if (p.tab._panes) { const pi = p.tab._panes.indexOf(p); if (pi >= 0) p.tab._panes.splice(pi, 1) } offscreen.unobserve(p.box.querySelector(".t")); p.t.dispose && p.t.dispose() }
 function closePane(p){
   kill(p);
-  const tab = p.tab, parent = p.box.parentElement;
-  if (parent.classList.contains("split")) {  // the sibling takes the split's place
-    p.box.remove(); parent.querySelector(":scope > .dv").remove();
-    const kid = parent.firstElementChild; kid.style.flex = parent.style.flex; parent.replaceWith(kid);
-  } else p.box.remove();
+  const tab = p.tab; unsplit(p);
   const left = paneOf(tab);
   if (!left.length) return dropTab(tab);
   if (tab.focus === p) focusPane(left[left.length - 1]); else render();
@@ -1986,7 +1994,7 @@ function patchKeyed(parent, next){
 let dragTab = null;  // the tab being dragged: it wears .drag across renders
 function tabDrag(e, x){
   if (e.button || e.ctrlKey || editing || e.target.closest(".ib, input")) return;
-  const bar = $("tabs"), x0 = e.clientX, s0 = bar.scrollLeft, prev = cur;
+  const bar = $("tabs"), x0 = e.clientX, s0 = bar.scrollLeft, was = cur;
   let lastX = x0, raf = 0, g = null, to = 0, pm = null;  // g: the strip as it stood when the drag began; pm: off the strip, over a pane ({host, p, side})
   const live = () => tabs.includes(x) && !editing && $("dlg").hidden && $("pal").hidden && $("menu").hidden;
   const nodes = () => [...bar.querySelectorAll(".tab")];
@@ -1998,19 +2006,23 @@ function tabDrag(e, x){
     g = {st, all, i, box, el: all[i], gap: box.length > 1 ? box[1][0] - box[0][0] - box[0][1] : 0};
     to = i; g.el.classList.add("drag"); bar.classList.add("dragging");
     bar.style.setProperty("--well-w", box[i][1] + "px");
-    // the tab it can go into, beside one of its panes: the one you were on, else the set's last used; same set, so same workspace or host
-    g.host = prev !== x && prev?.set === x.set && tabs.includes(prev) ? prev : st.filter(t => t !== x).sort((a, b) => b.used - a.used)[0];
+    // the tab it can go into, beside one of its panes: the one you were on, else the set's last used; same set, so same workspace or host.
+    // An auto-run's tab is neither: it closes, panes and all, once its move is done (autoRun)
+    const ok = t => t !== x && !t.auto && tabs.includes(t);
+    g.host = x.auto ? null : was?.set === x.set && ok(was) ? was : st.filter(ok).sort((a, b) => b.used - a.used)[0];
+    g.used = new Map(st.map(t => [t, t.used]));  // a peek at the host isn't a visit: put back what show() stamps
   };
+  const peek = t => { hist.nav = true; try { show(t) } finally { hist.nav = false } };  // nor does it go in Back / Forward
   // pulled down off the strip over the terminals: the stage shows the tab it would go into, and the half of the pane under the pointer
   // it would take lights up; back on the strip, it's a reorder again
   const onto = m => {
     const host = g.host && tabs.includes(g.host) && g.host.set === x.set ? g.host : null;
     if (m.clientY < bar.getBoundingClientRect().bottom + 16 || !host) {
-      if (pm) { pm = null; splitHint(null); bar.classList.add("dragging"); if (cur !== x) show(x) }
+      if (pm) { pm = null; splitHint(null); bar.classList.add("dragging"); if (cur !== x) peek(x) }
       return false;
     }
     if (!pm) { pm = {host}; to = g.i; g.all.forEach(t => { t.style.translate = "" }); bar.classList.remove("dragging") }
-    if (cur !== host) show(host);
+    if (cur !== host) peek(host);
     const q = document.elementFromPoint(m.clientX, m.clientY)?.closest?.(".pane")?._p;
     pm.p = q?.tab === host ? q : null; pm.side = null;
     if (pm.p) {
@@ -2058,13 +2070,12 @@ function tabDrag(e, x){
   const up = ev => { if (raf) { cancelAnimationFrame(raf); raf = 0 }
     removeEventListener("mousemove", move); removeEventListener("mouseup", up); removeEventListener("blur", up); removeEventListener("keydown", esc, true);
     if (!g) return;
-    const {st, i, el} = g, old = new Map(g.all.map(t => [t, t.getBoundingClientRect().left]));
+    const {st, i, el, used} = g, old = new Map(g.all.map(t => [t, t.getBoundingClientRect().left]));
     const into = ev?.type === "mouseup" && pm?.p && pm.side && live() ? pm : null, wasOff = !!pm;
     g = null; pm = null; splitHint(null);
     // only a mouseup drops it; Esc, blur or an overlay puts it back. A set that changed under the drag isn't reordered.
     if (ev?.type === "mouseup" && to !== i && st.every(t => tabs.includes(t)) && setTabs(x).length === st.length) {
-      const slots = st.map(t => tabs.indexOf(t)), next = st.filter(t => t !== x); next.splice(to, 0, x);
-      slots.forEach((at, j) => { tabs[at] = next[j] });
+      const next = st.filter(t => t !== x); next.splice(to, 0, x); reslot(tabs, next);
     }
     bar.classList.remove("dragging");
     render();
@@ -2075,8 +2086,8 @@ function tabDrag(e, x){
     void bar.offsetWidth;
     all.forEach(t => { t.style.transition = ""; t.style.translate = "" });
     dragTab = null; el.classList.remove("drag");
-    if (into) return void mergeTab(x, into.p, into.side);
-    if (wasOff && cur !== x && tabs.includes(x)) show(x);  // let go off any pane, or Esc: back on the dragged tab
+    if (into && mergeTab(x, into.p, into.side)) return;
+    if (wasOff) { if (cur !== x && tabs.includes(x)) peek(x); used.forEach((u, t) => { t.used = u }) }  // let go off any pane, or Esc: back on the dragged tab, as if never off it
     if (ev?.type === "mouseup" && live() && $("find").hidden) cur.focus?.t?.focus();  // find stays outside live(): ⌘F mustn't cancel a drag, but a drop mustn't steal its focus
   };
   addEventListener("mousemove", move); addEventListener("mouseup", up); addEventListener("blur", up); addEventListener("keydown", esc, true);
@@ -2094,36 +2105,32 @@ function splitHint(b, side){
 // all: no pty closes or opens, so what runs in them keeps running. The emptied tab goes; its panes are the other tab's now.
 function mergeTab(x, p, side){
   const T = p.tab, node = x.r.firstElementChild;
-  if (x === T || x.ws !== T.ws || !tabs.includes(x) || !tabs.includes(T) || !panes.has(p.id) || !node) return false;
-  const down = side === "up" || side === "down", first = side === "left" || side === "up", wrap = el("div", "split" + (down ? " col" : ""));
-  T.r.classList.remove("zoom"); x.r.classList.remove("zoom");
-  wrap.style.flex = p.box.style.flex; p.box.style.flex = ""; node.style.flex = "";
-  p.box.replaceWith(wrap); wrap.append(first ? node : p.box, divider(down), first ? p.box : node);
+  // an auto-run's tab, either side, stays as it is: autoRun closes it, panes and all, when its move is done
+  if (x === T || x.ws !== T.ws || x.auto || T.auto || !tabs.includes(x) || !tabs.includes(T) || !panes.has(p.id) || !node) return false;
+  x.r.classList.remove("zoom"); wrapPane(p, node, side === "up" || side === "down", side === "left" || side === "up");
   const moved = paneOf(x), f = moved.includes(x.focus) ? x.focus : moved[0];
   moved.forEach(q => { q.tab = T; T._panes.push(q) }); x._panes = [];
-  clearTimeout(x.quiet); clearTimeout(x.retry); tabs.splice(tabs.indexOf(x), 1); x.r.remove(); histDrop(x);
+  T.job ||= x.job;  // a move you started by hand still runs here: autoRun mustn't start a second
   if (cur !== T) show(T);
-  focusPane(f); refit(T);
+  dropTab(x); focusPane(f); refit(T);
   return true;
 }
 // a split pane out to a tab of its own, at place `at` among its set's tabs (the strip's order); the pane moves as it is, its pty untouched
 function detachPane(p, at){
-  const A = p.tab, parent = p.box.parentElement;
-  if (!tabs.includes(A) || paneOf(A).length < 2 || !panes.has(p.id) || !parent?.classList.contains("split")) return null;
-  p.box.remove(); parent.querySelector(":scope > .dv").remove();  // the sibling takes the split's place, as closePane
-  const kid = parent.firstElementChild; kid.style.flex = parent.style.flex; parent.replaceWith(kid);
-  A.r.classList.remove("zoom"); A._panes.splice(A._panes.indexOf(p), 1);
+  const A = p.tab;
+  if (!tabs.includes(A) || A.auto || paneOf(A).length < 2 || !panes.has(p.id)) return null;  // an auto-run's tab stays whole, as mergeTab
+  unsplit(p); A.r.classList.remove("zoom"); A._panes.splice(A._panes.indexOf(p), 1);
   if (A.focus === p) A.focus = A._panes.at(-1);
   const N = mkTab(A.ws, {set: A.set});
   p.tab = N; N._panes.push(p); N.focus = p; p.box.style.flex = ""; N.r.append(p.box);
-  const st = setTabs(A), slots = st.map(t => tabs.indexOf(t)), next = st.filter(t => t !== N);  // only the set's own slots in tabs move, as the strip's drag
-  next.splice(Math.max(0, Math.min(at, next.length)), 0, N); slots.forEach((i, j) => { tabs[i] = next[j] });
+  const next = setTabs(A).filter(t => t !== N);  // only the set's own slots in tabs move, as the strip's drag
+  next.splice(Math.max(0, Math.min(at, next.length)), 0, N); reslot(tabs, next);
   show(N); refit(A); refit(N);
   return N;
 }
 // a split pane dragged by its header: onto the strip it's its own tab again, at the place the bar marks; anywhere else, or Esc, nothing moves
 function paneDrag(e, p){
-  if (e.button || e.ctrlKey || e.metaKey || editing || e.target.closest(".ib, input") || paneOf(p.tab).length < 2) return;
+  if (e.button || e.ctrlKey || e.metaKey || editing || e.target.closest(".ib, input") || paneOf(p.tab).length < 2 || p.tab.auto) return;
   const bar = $("tabs"), x0 = e.clientX, y0 = e.clientY;
   let on = false, at = -1;
   const live = () => panes.has(p.id) && p.tab === cur && paneOf(p.tab).length > 1 && !editing && $("dlg").hidden && $("pal").hidden && $("menu").hidden;
@@ -3157,10 +3164,11 @@ function hostDrag(e, it){
     const swallow = c => { c.stopPropagation(); c.preventDefault() };  // the drop isn't a click: no new shell
     addEventListener("click", swallow, {capture: true, once: true}); setTimeout(() => removeEventListener("click", swallow, true), 0);
     const block = was.sig.split("\n");
-    if (to >= 0 && to !== was.i && peers().map(keyOf).join("\n") === was.sig) {
+    if (to >= 0 && to !== was.i && live() && peers().map(keyOf).join("\n") === was.sig) {
       const next = block.filter(x => x !== h); next.splice(to, 0, h);
-      const mine = new Set(block); let k = 0;
-      hostOrder = homes().map(x => mine.has(x) ? next[k++] : x);  // the other block keeps its places
+      // the other block keeps its places, and so do hosts this window doesn't show (a project's .greenlight.json "hosts")
+      const shown = homes(), base = [...hostOrder, ...shown.filter(x => !hostOrder.includes(x))];
+      reslot(base, next); hostOrder = base;
     }
     render();
   }
@@ -3239,14 +3247,14 @@ function sideDragStart(e){
       const swallow = c => { c.stopPropagation(); c.preventDefault() };  // the drop isn't a click: no fold, no switch
       addEventListener("click", swallow, {capture: true, once: true}); setTimeout(() => removeEventListener("click", swallow, true), 0);
     }
-    if (ev?.type === "mouseup" && land && keyOf(sideRows(ws)) === sig) {
+    if (ev?.type === "mouseup" && land && live() && keyOf(sideRows(ws)) === sig) {
       const L = sideRun(wsTabs(ws)), sets = [];
       L.forEach((t, i) => { if (!i || L[i - 1].set !== t.set) sets.push([]); sets.at(-1).push(t) });
       const ob = sets.findIndex(s => s[0].set === x.set);
       if (land.mode === "tab") { const s = sets[ob].filter(t => t !== x); s.splice(land.to, 0, x); sets[ob] = s }
       else { const [s] = sets.splice(ob, 1); sets.splice(land.to, 0, s) }
       const next = sets.flat();
-      if (next.some((t, i) => t !== L[i])) tabs.map((t, i) => t.ws === ws ? i : -1).filter(i => i >= 0).forEach((at, j) => { tabs[at] = next[j] });
+      if (next.some((t, i) => t !== L[i])) reslot(tabs, next);
     }
     render();
     // FLIP: each row starts where it was drawn and glides to its place (reduced motion: a cut)
