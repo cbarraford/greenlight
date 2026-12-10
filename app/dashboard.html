@@ -105,7 +105,8 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .qwrap{position:relative;display:flex;flex:0 4 200px;min-width:110px}.qwrap .search{width:100%;min-width:0}.qwrap .ic{position:absolute;left:var(--sp-2);top:6px;color:var(--faint);pointer-events:none}.qwrap .search{padding-left:28px}
 .seg.wait button,.seg.wait button[aria-pressed=true]{background:none;box-shadow:none;color:var(--faint);cursor:default}
 @media (max-width:640px){.bar{gap:var(--sp-2)} .qwrap{min-width:32px}}
-.qnote{display:inline-flex;align-items:center;gap:var(--sp-1);font-size:var(--fs-2);color:var(--text3);font-variant-numeric:tabular-nums} .qnote .btn.sm{margin-block:calc(var(--sp-1) * -1)}  /* §10.2's 24 tall, in the heading's line: a search never moves the board */
+.qnote{display:inline-flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1);min-width:0;font-size:var(--fs-2);color:var(--text3);font-variant-numeric:tabular-nums;white-space:nowrap}  /* a heading row too narrow for it: the note takes its own line, then folds its buttons under the count; no label ever breaks */
+.whead .qnote{margin-block:calc(var(--sp-1) * -1)}  /* §10.2's 24 tall, in the heading's line: a search never moves the board */
 .qwrap.wait .search{background:none;border-color:var(--hair);cursor:default} .qwrap.wait .search::placeholder{color:var(--faint);opacity:1}
 
 /* buttons: primary (one per view), secondary, quiet, icon (DESIGN.md §10.2) */
@@ -519,10 +520,10 @@ body.fshot #fsbox{border-style:solid}
 main.fsmode{overflow:hidden}
 .fsv{display:flex;flex-direction:column;height:100%;min-height:0}  /* the rows on top, Chief's moves in a panel along the bottom */
 .fsmain{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;gap:var(--sp-4);padding:var(--sp-4) var(--sp-5) var(--sp-5)}
-.fshead{display:flex;align-items:center;gap:var(--sp-3);min-height:28px}
+.fshead{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2) var(--sp-3);min-height:28px;white-space:nowrap}  /* narrow: the search note, then the model chip, go under (the chip at the same end); the rows give up the height, never the heading */
 .fshead h2{margin:0;font:var(--ds-type-title);color:var(--ds-fg-default)}
 .fshead .muted{font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
-.fshead .sp{flex-grow:1}
+.fshead .sp{flex-grow:1} .fshead .fschip{margin-left:auto}
 .fstw{min-height:0;overflow:auto;display:flex;flex-direction:column;gap:var(--sp-4)}
 .fssec{display:flex;flex-direction:column;gap:2px}
 .fssec h3{margin:0 0 var(--sp-1) var(--sp-2);font:var(--ds-type-label);color:var(--ds-fg-muted)} .fssec h3 span{margin-left:var(--sp-1);font-variant-numeric:tabular-nums}
@@ -741,7 +742,7 @@ body.gl-hidden *,body.paused *{animation-play-state:paused !important}
 .list{padding:var(--sp-3) var(--sp-4) var(--sp-5);display:flex;flex-direction:column;gap:2px}
 .lsum{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--ds-space-8);margin:0 0 var(--ds-space-8)}  /* one row: filters left, grouping right */
 .lchips{display:flex;flex-wrap:nowrap;align-items:center;gap:6px;overflow-x:auto;scrollbar-width:none}
-.lgrp{display:flex;align-items:center;gap:var(--sp-2);font-size:var(--fs-2);color:var(--text3)}
+.lgrp{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);min-width:0;font-size:var(--fs-2);color:var(--text3);white-space:nowrap}  /* narrow: the count or the search note goes under the grouping */
 .lchip{flex:none;display:flex;align-items:center;gap:6px;height:24px;padding:0 var(--sp-2);border:0;border-radius:var(--r-1);background:var(--fill);color:var(--text2);font:inherit;font-size:var(--fs-2);font-weight:500}
 .lchip:hover{background:var(--fill-hover)}
 .lchip[aria-pressed=true]{background:var(--accent-subtle);color:var(--accent-fg)} .lchip b{color:var(--text);font-weight:600;font-variant-numeric:tabular-nums} .lchip[aria-pressed=true] b{color:inherit}

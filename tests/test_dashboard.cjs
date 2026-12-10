@@ -3059,6 +3059,70 @@ test("search: a workspace changed in place (steward on, a goal saved) is found w
   assert.deepEqual(page._errs, []);
 });
 
+const FIT_PS = n => [  // n of each kind the note counts: 1 is the least it says, 12 its two-digit labels
+  puck("center-search-fuzzy", "Make the Center search fuzzy", "working"),
+  {...puck("login-retry", "Retry the login after a token expires", "working"), mr: {iid: 412, ref: "#412", forge: "github", state: "opened", title: "Retry login on 401"}},
+  {...puck("zz-done-login", "Login done", "working"), state: "done"},
+  ...Array.from({length: n}, (_, i) => [puck(`ask-login-${i}`, "Login question", "waiting"), {...puck(`parked-login-${i}`, "Login later", "working"), hidden: true},
+    {...puck(`fs-login-${i}`, "Login by Chief", i ? "working" : "waiting"), full_send: true}]).flat(),
+];
+const noteFit = page => page.evaluate(() => {  // the heading row the note sits in: every label on one line, every button whole and clickable, nothing past the edge
+  const q = document.querySelector("#main .qnote"); if (!q) return {head: "no note"};
+  const main = document.getElementById("main"), row = q.parentElement, broken = [], off = [];
+  row.scrollIntoView({block: "center"});  // under a tall Agents strip the board's heading starts below the fold
+  const box = row.getBoundingClientRect();
+  const tw = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+  for (let n = tw.nextNode(); n; n = tw.nextNode()) {
+    const r = document.createRange(); r.selectNodeContents(n);
+    if (new Set([...r.getClientRects()].filter(b => b.width).map(b => Math.round(b.top))).size > 1) broken.push(n.textContent);
+  }
+  for (const c of [...q.children, ...row.querySelectorAll("button")]) {
+    const b = c.getBoundingClientRect(), at = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+    if (b.right > box.right + .5 || b.left < box.left - .5 || b.top < box.top - 4.5 || b.bottom > box.bottom + 4.5 || !at || !(at === c || c.contains(at))) off.push(c.textContent);  // 4: a 24 button in the board heading's 16 line
+  }
+  const was = main.scrollLeft; main.scrollLeft = 999; const sideways = main.scrollLeft; main.scrollLeft = was;
+  return {head: row.className, note: q.children.length, broken, off, sideways: sideways + Math.max(0, row.scrollWidth - row.clientWidth)};
+});
+test("search: at 480, 560 and 640 wide the note fits its heading row in Overview, List with a chip on and Full send, light and dark: no label breaks, no button is cut off, nothing scrolls sideways", async page => {
+  const heads = new Set(), resize = async width => {
+    await page.evaluate(() => { window.__rz = new Promise(r => addEventListener("resize", () => setTimeout(r, 61), {once: true})) });
+    await page.setViewportSize({width, height: 760}); await page.evaluate(() => window.__rz);  // wait out the 60 ms resize re-render
+  };
+  const check = async (what, head, note) => {
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({colorScheme});
+      const m = await noteFit(page);
+      assert.deepEqual(m, {head, note, broken: [], off: [], sideways: 0}, `${what}, ${colorScheme}: ${JSON.stringify(m)}`);
+    }
+    heads.add(head);
+  };
+  for (const wide of [false, true]) {  // again with every glyph wider: another machine's fonts must not bring the break back
+    if (wide) await page.addStyleTag({content: "body,button,input{letter-spacing:.4px}"});
+    for (const n of [1, 12]) {
+      await page.evaluate(ps => { ui.q = ""; mc.update({ts: Date.now(), scanned: 2, pucks: ps}) }, FIT_PS(n));
+      for (const width of [640, 560, 480]) {
+        const at = `${width}px${wide ? ", wider glyphs" : ""}, ${n} of each`;
+        await resize(width);
+        await page.click("#bar .seg button[data-view=overview]");
+        await page.click("#q"); await page.keyboard.press("ControlOrMeta+a"); await page.keyboard.type("login");
+        await check(`${at}: Overview`, width > 600 ? "whead" : "lgrp", 3);  // under 560 of main the Overview is the narrow list
+        await page.click("#bar .seg button[data-view=list]");
+        await page.click(".lchip:has-text('Working')");  // a chip on: the note carries all three buttons
+        await check(`${at}: List, Working only`, "lgrp", 4);
+        await page.click(".lchip:has-text('Working')");
+        await page.click("#bar .seg button[data-view=fullsend]");
+        await check(`${at}: Full send`, "fshead", 2);
+      }
+    }
+  }
+  assert.deepEqual([...heads].sort(), ["fshead", "lgrp", "whead"], "each heading row was measured");
+  await page.click("#q"); await page.keyboard.press("ControlOrMeta+a"); await page.keyboard.press("Backspace");
+  await page.click("#bar .seg button[data-view=list]"); await page.click(".lchip:has-text('Working')");
+  assert.equal(await page.textContent("#lshow"), `2 of ${3 + 12}`, "no search: the row's own count is back");
+  assert.equal(await page.evaluate(() => { const g = document.querySelector(".lgrp"); return g.scrollWidth <= g.clientWidth && main.scrollWidth <= main.clientWidth }), true, "and it fits at 480 too");
+  assert.deepEqual(page._errs, []);
+});
+
 test("workspace page: Branch row shows p.branch (not p.name) and long h1 wraps inside its column", async page => {
   const longName = "ws-" + "x".repeat(120);
   const p = {...puck(longName, "Long title check", "idle"), mr: null, branch: "feat/real-branch-name"};
