@@ -276,6 +276,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         cfg.userContentController.add(self, name: "mc")  // dashboard.html → app: ready, page
         UITestServer.installErrorCollector(cfg)
         let v = CenterWeb(frame: .zero, configuration: cfg)
+        Diag.track(v)
         v.navigationDelegate = self
         // The canvas, not white or black, while the page repaints during a divider drag or resize (§10.1).
         v.setValue(false, forKey: "drawsBackground")
@@ -1943,6 +1944,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         cfg.userContentController.add(self, name: "term")
         UITestServer.installErrorCollector(cfg)
         let web = WKWebView(frame: .zero, configuration: cfg)
+        Diag.track(web)
         web.navigationDelegate = self
         web.setValue(false, forKey: "drawsBackground")
         w.contentView = web

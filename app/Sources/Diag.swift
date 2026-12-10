@@ -66,7 +66,7 @@ enum Diag {
             else if !(x is NSNull) { dropped += 1 }
         }
         if dropped > 0 { e["dropped"] = dropped }
-        if let t = crumb(kind, f) { look.crumb(t, at: uptimeNs()) }
+        if let t = crumb(kind, f) { look.crumb(t, at: uptimeNs(), main: Thread.isMainThread) }
         let rec = e
         q.async {
             guard JSONSerialization.isValidJSONObject(rec),
@@ -183,20 +183,22 @@ enum Diag {
         default: return nil
         }
     }
-    /// The last few breadcrumbs, oldest first, each with the uptime (ns) it happened at.
+    /// The last few breadcrumbs, oldest first, each with the uptime (ns) it happened at and whether main recorded it.
     struct Crumbs {
         static let cap = 3
-        private(set) var items: [(token: String, at: UInt64)] = []
-        mutating func add(_ token: String, at: UInt64) {
-            items.append((token, at))
+        private(set) var items: [(token: String, at: UInt64, main: Bool)] = []
+        mutating func add(_ token: String, at: UInt64, main: Bool) {
+            items.append((token, at, main))
             if items.count > Crumbs.cap { items.removeFirst(items.count - Crumbs.cap) }
         }
-        /// A hang's fields: `op` the newest, `op2` and `op3` older, and `op_ago` the seconds from `op` to the ping that
-        /// found the hang (negative: it came after, from a background thread).
+        /// A hang's fields: `op` the newest, `op2` and `op3` older, and `op_ago` the seconds from `op` to the ping that found
+        /// the hang (negative: main recorded it after the ping went out, so it's the work in flight). A crumb from another
+        /// thread after the ping (an RPC exiting while main was stuck) can't be the cause, so it's left out.
         func fields(hangAt: UInt64) -> [String: Any] {
+            let before = items.filter { $0.main || $0.at <= hangAt }
             var f = [String: Any]()
-            for (i, c) in items.reversed().enumerated() { f[i == 0 ? "op" : "op\(i + 1)"] = c.token }
-            if let last = items.last { f["op_ago"] = (Double(Int64(bitPattern: hangAt &- last.at)) / 1e8).rounded() / 10 }
+            for (i, c) in before.reversed().enumerated() { f[i == 0 ? "op" : "op\(i + 1)"] = c.token }
+            if let last = before.last { f["op_ago"] = (Double(Int64(bitPattern: hangAt &- last.at)) / 1e8).rounded() / 10 }
             return f
         }
     }
@@ -205,7 +207,7 @@ enum Diag {
     final class Look: @unchecked Sendable {
         private let lock = NSLock()
         private var crumbs = Crumbs(), active = false, visible = false, screenOn = true, web: WebPids?
-        func crumb(_ t: String, at: UInt64) { lock.withLock { crumbs.add(t, at: at) } }
+        func crumb(_ t: String, at: UInt64, main: Bool) { lock.withLock { crumbs.add(t, at: at, main: main) } }
         func seen(active a: Bool, visible v: Bool, web w: WebPids?) {
             lock.withLock { active = a; visible = v; if let w { web = w } }
         }
@@ -228,14 +230,17 @@ enum Diag {
     /// `_gpuProcessIdentifier` (SPI, so asked only when the view answers to them; without them the sample has no helper fields).
     struct WebPids { var web: [Int32: String] = [:]; var gpu: Int32? }
     @MainActor static func webPids() -> WebPids {
-        var out = WebPids(), stack = NSApp.windows.compactMap(\.contentView)
-        while let v = stack.popLast() {
-            guard let w = v as? WKWebView else { stack += v.subviews; continue }
+        var out = WebPids()
+        for w in webs.allObjects {
             if let pid = spiPid(w, "_webProcessIdentifier"), out.web[pid] == nil { out.web[pid] = page(w.url) }
             if out.gpu == nil { out.gpu = spiPid(w, "_gpuProcessIdentifier") }
         }
         return out
     }
+    /// Every web view the app made (dashboard, terminal, stage), held weakly: one hidden or out of its window still has a
+    /// WebContent. Main thread only.
+    nonisolated(unsafe) static let webs = NSHashTable<WKWebView>.weakObjects()
+    static func track(_ w: WKWebView) { webs.add(w) }
     @MainActor static func spiPid(_ w: WKWebView, _ key: String) -> Int32? {
         guard w.responds(to: NSSelectorFromString(key)), let n = w.value(forKey: key) as? NSNumber, n.int32Value > 0 else { return nil }
         return n.int32Value

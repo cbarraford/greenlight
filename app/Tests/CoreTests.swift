@@ -3,6 +3,7 @@ import Carbon
 import Foundation
 import Security
 import SwiftUI
+import WebKit
 
 // MARK: core, config, inbox, and keychain unit tests
 
@@ -755,12 +756,17 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && skew["wall_secs"] as? Double == 2.5 && skew["slept"] as? Bool == false)
         var ring = Diag.Crumbs()
         let empty = ring.fields(hangAt: 10)
-        for (i, t) in ["action:palette", "rpc:dash.trees", "floor:basement", "rpc:dash.tree.info"].enumerated() { ring.add(t, at: UInt64(i + 1) * 1_000_000_000) }
-        let f = ring.fields(hangAt: 6_500_000_000), late = ring.fields(hangAt: 3_000_000_000)
+        for (i, t) in ["action:palette", "rpc:dash.trees", "floor:basement", "rpc:dash.tree.info"].enumerated() {
+            ring.add(t, at: UInt64(i + 1) * 1_000_000_000, main: t.hasPrefix("floor"))  // RPC exits land off main
+        }
+        let f = ring.fields(hangAt: 6_500_000_000), late = ring.fields(hangAt: 2_500_000_000)
         check("diag: the breadcrumb ring keeps the newest 3; op is the newest, op_ago its seconds before the hang",
               empty.isEmpty && ring.items.map(\.token) == ["rpc:dash.trees", "floor:basement", "rpc:dash.tree.info"]
               && f["op"] as? String == "rpc:dash.tree.info" && f["op2"] as? String == "floor:basement"
-              && f["op3"] as? String == "rpc:dash.trees" && f["op_ago"] as? Double == 2.5 && late["op_ago"] as? Double == -1.0)
+              && f["op3"] as? String == "rpc:dash.trees" && f["op_ago"] as? Double == 2.5)
+        check("diag: after the ping, main's crumb is the work in flight (negative op_ago); another thread's can't be the cause",
+              late["op"] as? String == "floor:basement" && late["op_ago"] as? Double == -0.5
+              && late["op2"] as? String == "rpc:dash.trees" && late["op3"] == nil)
         check("diag: crumbs come from actions, RPC exits and floor moves only",
               Diag.crumb("action", ["cmd": "palette"]) == "action:palette" && Diag.crumb("ssh_exit", ["verb": "dash.trees", "rc": 0]) == "rpc:dash.trees"
               && Diag.crumb("floor", ["to": "basement"]) == "floor:basement" && Diag.crumb("sample", ["rss_mb": 1]) == nil
@@ -785,6 +791,14 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         check("diag: readProc reads this process's footprint and CPU in ns; a dead pid reads nil",
               (me?.footprint ?? 0) > 1 << 20 && (me?.cpuNs ?? 0) > 0 && Diag.readProc(-1) == nil
               && Diag.readHelpers(nil).isEmpty && Diag.readHelpers(Diag.WebPids(web: [getpid(): "other"], gpu: nil)).first?.pid == getpid())
+        let had = Diag.webs.allObjects.count
+        var tracked = false
+        autoreleasepool {
+            let w = WKWebView(frame: .zero)
+            Diag.track(w)
+            tracked = Diag.webs.allObjects.contains { $0 === w } && Diag.webs.allObjects.count == had + 1
+        }
+        check("diag: the web view registry holds views weakly", tracked && Diag.webs.allObjects.count == had)
     }
     do {
         var lines = [String](), exitCode: Int32?
