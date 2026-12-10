@@ -460,8 +460,8 @@ def stuck_row(name, step="ci_green", sha="a" * 40, agent=None, owner="agent"):
     return {"id": f"/wt/{name}", "name": name, "card": name, "project": "o/r", "forge": "github", "branch": name, "goal": "Fix it",
             "mr": {"ref": "#7", "iid": 7, "sha": sha, "target_branch": "main", "state": "opened"},
             "next": {"step": step, "owner": owner, "action": "Fix CI"}, "agent": agent or {"state": "done"}}
-def ask_stuck(name, tail="q1", fork=True):
-    r = stuck_row(name)
+def ask_stuck(name, tail="q1", fork=True, row=None):
+    r = row or stuck_row(name)
     last_json.write_text(json.dumps({"rows": [r]}))  # the record takes its situation (step, sha) from the last scan
     key = f"@stuck:{name}:{tail}"
     greenlight.ping(f"{name}: greenlight won't continue on its own\nOptions: dispatch again | leave it", key, ws=[r["id"]], kind="agent-stuck")
@@ -489,7 +489,7 @@ greenlight.asking_holds(held)
 assert held[0]["next"]["owner"] == "me" and held[0]["next"]["asked"] == key
 close(stuck_row("st-idle", step="error", sha="b" * 40))  # a forge blip's error row says nothing
 close(stuck_row("st-idle", agent=WORKING) | {"_stale_forge": True}, )
-close(stuck_row("st-idle", step="reviewed") | {"mr": {}})  # an MR missing for a moment: no head to compare
+close(stuck_row("st-idle", step="reviewed") | {"mr": {}})  # no MR head (a moment's miss, or none yet): no situation to compare
 close(stuck_row("st-idle", step="reviewed") | {"_mr_inconclusive": True})
 close(stuck_row("st-idle", agent={"state": "working"}))  # Orca's flag alone: the screen didn't prove it
 close(stuck_row("st-idle", agent={"state": "working", "screen": {"state": "working", "prob": 0.4}}))
@@ -526,6 +526,12 @@ close(stuck_row("st-dirty", step="reviewed"))
 assert key in greenlight.pinged()
 close(stuck_row("st-dirty", sha="c" * 40))  # a push does
 assert key not in greenlight.pinged()
+key, rec = ask_stuck("st-nomr", fork=False, row=stuck_row("st-nomr", step="freeform") | {"mr": None})  # no MR yet (a free-form goal)
+assert rec.get("sha") is None and rec["step"] == "freeform"
+close(stuck_row("st-nomr", step="freeform") | {"mr": None})  # nothing to compare: it stays
+assert key in greenlight.pinged()
+close(stuck_row("st-nomr", step="freeform", agent=WORKING, owner="working") | {"mr": None})  # its agent at work again closes it
+closed(key, "st-nomr", "an agent is working on it again")
 key, _ = ask_stuck("st-gone")
 close()
 assert closed_why(key) == "workspace removed"

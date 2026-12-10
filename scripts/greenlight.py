@@ -4573,17 +4573,19 @@ def stuck_moot(key, rec, row, card):
     its decision record's. Once this scan's row has moved on, the dashboard would otherwise keep reading "Needs you" while
     nothing waits (2026-12-10: three rows, their agents re-dispatched and working). Moved on: a new head or step, its agent
     working again (the screen proves it, as remember_ask needs), or a launch since it was asked. A row whose facts a blip left
-    unread says nothing; a dirty-ahead question is about the tree, which orchestrate rechecks, so only a new head closes it."""
+    unread says nothing; a dirty-ahead question is about the tree, which orchestrate rechecks, so only a new head closes it.
+    A row with no MR head (none yet, a free-form goal) has no situation to compare, so only its agent or a launch can."""
     since, nxt, mr = rec.get("ts"), (row or {}).get("next") or {}, (row or {}).get("mr") or {}
-    if not row or not _is_num(since) or row.get("_stale_forge") or row.get("_mr_inconclusive") or nxt.get("step") == "error" \
-            or not mr.get("sha"):
+    if not row or not _is_num(since) or row.get("_stale_forge") or row.get("_mr_inconclusive") or nxt.get("step") == "error":
         return ""
-    fork_sig, _ = _asked_fork(card, key)
-    if fork_sig and "@" in fork_sig:
-        import orchestrate  # noqa: PLC0415
-        moved = _moved_to(fork_sig, orchestrate.sig(row))
-    else:
-        moved = _moved_to(f"{rec.get('step') or ''}@{rec.get('sha') or ''}", f"{nxt.get('step') or ''}@{mr['sha']}")
+    moved = ""
+    if mr.get("sha"):
+        fork_sig, _ = _asked_fork(card, key)
+        if fork_sig and "@" in fork_sig:
+            import orchestrate  # noqa: PLC0415
+            moved = _moved_to(fork_sig, orchestrate.sig(row))
+        else:
+            moved = _moved_to(f"{rec.get('step') or ''}@{rec.get('sha') or ''}", f"{nxt.get('step') or ''}@{mr['sha']}")
     if key.endswith(":dirty-ahead"):
         return moved if "new head" in moved else ""
     if moved:
