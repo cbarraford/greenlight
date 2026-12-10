@@ -273,6 +273,25 @@ def test_missing_command_and_bad_quoting_fail_closed(branch):
     assert res["failed"]["rc"] == 2 and "bad command" in res["failed"]["tail"]
 
 
+def test_missing_command_with_a_locked_path_dir_is_still_not_found(branch, monkeypatch):
+    """A PATH dir the user can't enter makes exec report EACCES, not ENOENT (a CI runner had one): still 127, not 126."""
+    locked, bins = branch.parent / "locked", branch.parent / "bins"
+    locked.mkdir()
+    bins.mkdir()
+    (bins / "noexec-tool-xyz").write_text("#!/bin/sh\n")  # on PATH but not executable: a real "can't run"
+    locked.chmod(0)
+    try:
+        monkeypatch.setenv("PATH", f"{locked}:{bins}:/usr/bin:/bin")
+        if subprocess.run(["ls", str(locked)], capture_output=True).returncode == 0:
+            pytest.skip("running as root: a mode-0 dir is still readable")
+        res = local_gates.run(str(branch), target="main", gates=[_gate("nope", cmd="definitely-not-a-command-xyz")])
+        assert res["failed"]["rc"] == 127 and "command not found" in res["failed"]["tail"]
+        res = local_gates.run(str(branch), target="main", gates=[_gate("noexec", cmd="noexec-tool-xyz")])
+        assert res["failed"]["rc"] == 126 and "can't run noexec-tool-xyz" in res["failed"]["tail"]
+    finally:
+        locked.chmod(0o700)
+
+
 def test_commands_run_as_argv_not_through_a_shell(branch):
     res = local_gates.run(str(branch), target="main", gates=[_gate("sh", cmd="true && touch shell-ran")])
     assert not (branch / "shell-ran").exists() and res["ran"]  # `true` got the args; nothing parsed the &&
