@@ -189,6 +189,15 @@ def test_cli_subcommands(tmp_path, monkeypatch, capsys):
             ("key", "--socket", str(sock), "tab", "--shift"),
             ("ndrag", "--socket", str(sock), "--dy", "-40", "--hold", "#grip"),
             ("ndrag", "--socket", str(sock), "--dy", "30"),
+            ("ndrag", "--socket", str(sock), "--dy", "20", "--mod", "shift", "#grip"),
+            ("nclick", "--socket", str(sock), "--focus", "#btn2"),
+            ("key", "--socket", str(sock), "a", "--ctrl", "--focus"),
+            ("nhover", "--socket", str(sock), "#card"),
+            ("nhover", "--socket", str(sock), "--dx", "5", "--dy", "-3", "--mod", "alt", "#card"),
+            ("nhover", "--socket", str(sock), "--target", "terminal", "--leave"),
+            ("nwheel", "--socket", str(sock), "--dy", "120", "#list"),
+            ("nwheel", "--socket", str(sock), "--dx", "-40", "--mod", "shift", "#list"),
+            ("focus", "--socket", str(sock), "--target", "terminal"),
             ("screenshot", "--socket", str(sock), "--out", str(tmp_path / "s.png")),
             ("wait", "--socket", str(sock), "true", "--timeout", "1"),
             ("stop", "--socket", str(sock)),
@@ -205,6 +214,17 @@ def test_cli_subcommands(tmp_path, monkeypatch, capsys):
         assert {"cmd": "nativeKey", "target": "dashboard", "key": "tab", "shift": True} in sent
         assert {"cmd": "nativeDrag", "target": "dashboard", "dy": -40.0, "hold": True, "selector": "#grip"} in sent
         assert {"cmd": "nativeDrag", "target": "dashboard", "dy": 30.0, "hold": False} in sent, "no selector carries on the held press"
+        assert {"cmd": "nativeDrag", "target": "dashboard", "dy": 20.0, "hold": False, "selector": "#grip", "mods": ["shift"]} in sent
+        assert {"cmd": "nativeClick", "target": "dashboard", "selector": "#btn2", "right": False, "focus": True} in sent
+        assert {"cmd": "nativeKey", "target": "dashboard", "key": "a", "shift": False, "ctrl": True, "focus": True} in sent
+        assert {"cmd": "nativeHover", "target": "dashboard", "selector": "#card"} in sent, "a plain hover: no offset, mods or focus"
+        assert {"cmd": "nativeHover", "target": "dashboard", "selector": "#card", "dx": 5.0, "dy": -3.0, "mods": ["alt"]} in sent
+        assert {"cmd": "nativeHover", "target": "terminal", "leave": True} in sent
+        assert {"cmd": "nativeWheel", "target": "dashboard", "selector": "#list", "dx": 0.0, "dy": 120.0} in sent
+        assert {"cmd": "nativeWheel", "target": "dashboard", "selector": "#list", "dx": -40.0, "dy": 0.0, "mods": ["shift"]} in sent
+        assert {"cmd": "focus", "target": "terminal"} in sent
+        with pytest.raises(SystemExit):  # a hover needs somewhere to go
+            run("nhover", "--socket", str(sock))
 
     # wait timeout returns 1
     with mock.patch.object(uitest, "rpc", return_value={"ok": True, "result": False}):
@@ -286,6 +306,38 @@ def test_session_native_drag_holds_then_carries_on():
         {"cmd": "nativeDrag", "target": "dashboard", "dy": 30, "hold": False},
     ]
     assert [t["op"] for t in sess.trace] == ["ndrag", "ndrag"]
+    with mock.patch.object(uitest, "rpc", return_value={"ok": True}) as m_rpc:
+        sess.native_drag("dashboard", "#row", 30, mods=("shift",))  # a ⇧-drag: held from the press to the release
+    assert m_rpc.call_args.args[1]["mods"] == ["shift"] and sess.trace[-1]["args"]["mods"] == ["shift"]
+
+
+def test_session_hover_wheel_focus_and_ctrl_key():
+    sess = uitest.UITestSession.__new__(uitest.UITestSession)
+    sess.socket_path, sess.record_trace, sess.trace = "s.sock", True, []
+    with mock.patch.object(uitest, "rpc", return_value={"ok": True}) as m_rpc:
+        sess.native_hover("dashboard", "#card")
+        sess.native_hover("dashboard", "#card", dx=4, dy=-2, mods=("cmd",))
+        sess.native_hover("terminal", leave=True)
+        sess.native_wheel("dashboard", "#list", dy=90)
+        sess.native_wheel("dashboard", "#list", dx=-30, mods=("shift",))
+        sess.focus("terminal")
+        sess.key("dashboard", "c", ctrl=True, focus=True)
+        sess.native_click("dashboard", "#go", focus=True)
+        sess.key("dashboard", "escape")
+    assert [c.args[1] for c in m_rpc.call_args_list[:6]] == [
+        {"cmd": "nativeHover", "target": "dashboard", "selector": "#card"},
+        {"cmd": "nativeHover", "target": "dashboard", "selector": "#card", "dx": 4, "dy": -2, "mods": ["cmd"]},
+        {"cmd": "nativeHover", "target": "terminal", "leave": True},
+        {"cmd": "nativeWheel", "target": "dashboard", "selector": "#list", "dx": 0, "dy": 90},
+        {"cmd": "nativeWheel", "target": "dashboard", "selector": "#list", "dx": -30, "dy": 0, "mods": ["shift"]},
+        {"cmd": "focus", "target": "terminal"},
+    ]
+    ctrl_key, click, plain = (c.args[1] for c in m_rpc.call_args_list[6:])
+    assert (ctrl_key["cmd"], ctrl_key["ctrl"], ctrl_key["focus"]) == ("nativeKey", True, True)
+    assert click["focus"] is True
+    assert "ctrl" not in plain and "focus" not in plain, "a plain key's request is as before: background, no ⌃"
+    assert [t["op"] for t in sess.trace] == ["nhover", "nhover", "nhover", "nwheel", "nwheel", "focus", "key", "nclick", "key"]
+    assert sess.trace[1]["args"] == {"target": "dashboard", "selector": "#card", "dx": 4, "dy": -2, "mods": ["cmd"]}
 
 
 def test_make_fixture_resolves_symlinked_root_for_native_worktrees(tmp_path):

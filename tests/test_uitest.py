@@ -2336,6 +2336,99 @@ def verify_two_host_inbox(ui: uitest.UITestSession) -> None:
 RIDE = ["-rideTime", "<real>0.15</real>"]  # typed: a bare 0.15 is a string, which `as? Double` drops
 
 
+PROBE_JS = """(() => {
+  document.getElementById('uitest-probe')?.remove();
+  const box = document.createElement('div'), log = window.__probe = [];
+  box.id = 'uitest-probe';
+  box.style.cssText = 'position:fixed;left:40px;top:140px;z-index:99999;display:flex;gap:20px';
+  for (const id of ['up-a', 'up-b', 'up-s']) {
+    const el = box.appendChild(document.createElement('div'));
+    el.id = id;
+    el.style.cssText = 'width:100px;height:100px;background:#8888;overflow:auto';
+    if (id === 'up-s') el.appendChild(document.createElement('div')).style.cssText = 'width:400px;height:1000px';
+    for (const t of ['pointerover', 'pointerout', 'mouseenter', 'mouseleave', 'wheel', 'mousedown', 'mousemove', 'mouseup', 'click', 'dragstart'])
+      el.addEventListener(t, e => log.push({id, t, shift: e.shiftKey, b: e.buttons, dx: e.deltaX || 0, dy: e.deltaY || 0, x: e.clientX, y: e.clientY}));
+  }
+  document.body.appendChild(box);
+  return true;
+})()"""
+
+
+def probe_seen(ui: uitest.UITestSession, pred: str, what: str) -> list:
+    """Wait for a probe event matching pred (a JS expression over e: {id, t, shift, dx, dy, x, y}); the matching events."""
+    try:
+        return ui.wait_for("dashboard", f"(() => {{ const m = window.__probe.filter(e => {pred}); return m.length ? m : null }})()", timeout=5)
+    except TimeoutError:
+        raise AssertionError(f"{what}: no probe event ({pred}); saw {ui.eval('dashboard', 'JSON.stringify(window.__probe)')['result']}") from None
+
+
+def verify_native_pointer(ui: uitest.UITestSession) -> None:
+    """The background harness's hover, wheel, modifier drag and ⌃ key reach WebKit as the user's would, the window never key:
+    nativeHover's move gives :hover and pointerover with no button down, no press, click or drag (and, moved off by dx,
+    pointerout; leave, mouseleave); nativeWheel's wheel event lands on the element under the selector's centre with the
+    page's deltas (dy > 0: down) and scrolls it; a ⇧ nativeDrag holds shiftKey from the press to the release (a plain one
+    doesn't); nativeKey's ctrl gives ctrlKey."""
+    hover = "(id) => document.getElementById(id).matches(':hover')"
+    assert ui.eval("dashboard", PROBE_JS)["result"] is True
+    try:
+        assert ui.native_hover("dashboard", "#up-a")["ok"]
+        probe_seen(ui, "e.id === 'up-a' && e.t === 'pointerover'", "a hover onto #up-a")
+        ui.wait_for("dashboard", f"({hover})('up-a')", timeout=5)
+        pressed = ui.eval("dashboard", "JSON.stringify(window.__probe.filter(e => e.b || /^(mousedown|mouseup|click|dragstart)$/.test(e.t)))")["result"]
+        assert pressed == "[]", f"a hover pressed the button: {pressed}"
+        print("ok  nativeHover: pointerover and :hover on the element under the pointer, no button, in the background")
+        assert ui.native_hover("dashboard", "#up-a", dx=120)["ok"]  # 100 wide, a 20 gap: #up-b's centre
+        probe_seen(ui, "e.id === 'up-a' && e.t === 'pointerout'", "moved off #up-a by dx")
+        ui.wait_for("dashboard", f"({hover})('up-b') && !({hover})('up-a')", timeout=5)
+        assert ui.native_hover("dashboard", leave=True)["ok"]
+        probe_seen(ui, "e.id === 'up-b' && e.t === 'mouseleave'", "--leave off the page")
+        ui.wait_for("dashboard", f"!({hover})('up-b')", timeout=5)
+        print("ok  nativeHover dx moves it off onto its neighbour (pointerout); leave takes it off the page (mouseleave)")
+
+        r = ui.native_wheel("dashboard", "#up-s", dy=120)
+        assert r["ok"], r
+        down = probe_seen(ui, "e.id === 'up-s' && e.t === 'wheel'", "a wheel over #up-s")
+        assert all(e["dy"] > 0 and e["dx"] == 0 for e in down), f"dy 120 should scroll down: {down}"
+        assert abs(down[0]["x"] - r["x"]) <= 1 and abs(down[0]["y"] - r["y"]) <= 1, f"the wheel landed off the selector's centre: {down[0]} vs {r}"
+        ui.wait_for("dashboard", "document.getElementById('up-s').scrollTop > 0", timeout=5)
+        assert ui.native_wheel("dashboard", "#up-s", dx=-40, mods=("shift",))["ok"]
+        left = probe_seen(ui, "e.id === 'up-s' && e.t === 'wheel' && e.dx < 0", "a ⇧ wheel left over #up-s")
+        assert all(e["shift"] for e in left), f"⇧ not held on the wheel: {left}"
+        print(f"ok  nativeWheel: wheel at the selector's centre, deltaY {down[0]['dy']} for dy 120 (it scrolls), ⇧ and deltaX < 0 for dx -40")
+
+        for mods, shift in (((), False), (("shift",), True)):
+            ui.eval("dashboard", "(() => { window.__probe.length = 0; return true })()")
+            assert ui.native_drag("dashboard", "#up-a", 30, mods=mods)["ok"]
+            ups = probe_seen(ui, "e.id === 'up-a' && e.t === 'mouseup'", f"a {mods} drag's release")
+            seen = ui.eval("dashboard", "window.__probe.filter(e => /^mouse(down|move|up)$/.test(e.t)).map(e => [e.t, e.shift])")["result"]
+            assert ups and seen and all(s is shift for _, s in seen), f"a {mods} drag: shiftKey not {shift} throughout: {seen}"
+        print("ok  nativeDrag mods: ⇧ held on the press, the moves and the release (a plain drag none)")
+
+        ui.eval("dashboard", "(() => { addEventListener('keydown', window.__probeKey = e => window.__probe.push({t: 'key', key: e.key, ctrl: e.ctrlKey}), true); return true })()")
+        k = ui.key("dashboard", "x", ctrl=True)
+        assert k["ok"] and k["ctrl"] and "active" not in k, k
+        probe_seen(ui, "e.t === 'key' && e.key === 'x' && e.ctrl", "a ⌃x key")
+        print("ok  nativeKey ctrl: ctrlKey on the page's keydown, in the background")
+    finally:
+        ui.eval("dashboard", "(() => { document.getElementById('uitest-probe')?.remove(); removeEventListener('keydown', window.__probeKey, true); return true })()")
+
+
+def verify_native_focus(ui: uitest.UITestSession) -> None:
+    """Background is the default (document.hasFocus() false); the focus RPC, opt-in, makes the app active and the window key,
+    so the page has focus. Run last: it steals focus from every other app, other --uitest slots too, and leaves the app
+    a regular one."""
+    assert ui.eval("dashboard", "document.hasFocus()")["result"] is False, "a --uitest window had focus before it was asked to"
+    r = ui.focus("dashboard")
+    assert r["ok"], r
+    if not (r["active"] and r["key"]):
+        print(f"skip focus: macOS didn't make the app active (a locked screen?): {r}")  # UNPROVEN
+        return
+    ui.wait_for("dashboard", "document.hasFocus()", timeout=5)
+    k = ui.key("dashboard", "escape", focus=True)
+    assert k["ok"] and k["active"] and k["key"], k
+    print("ok  focus: the app active, Center's window key, document.hasFocus() true; a key with focus: true reports both")
+
+
 def main() -> None:
     if sys.platform != "darwin":
         print("skip test_uitest.py (macOS only)")
@@ -2463,6 +2556,8 @@ def main() -> None:
     with uitest.UITestSession(fixture="stack", binary=binary, args=RIDE) as ui4:
         assert ui4.action("floor", to="center")["ok"]
         verify_board_click_edges(ui4, shot_dir)
+        verify_native_pointer(ui4)
+        verify_native_focus(ui4)  # last: it makes the app active
         assert_clean_web(ui4, "ui4")
     print("all uitest checks passed")
 

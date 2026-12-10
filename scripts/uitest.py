@@ -14,8 +14,17 @@ CLI usage:
     python3 scripts/uitest.py eval       --socket SOCK --target dashboard|terminal|stage "<js>"
     python3 scripts/uitest.py click      --socket SOCK --target dashboard|terminal "<css-selector>"
     python3 scripts/uitest.py type       --socket SOCK --target dashboard|terminal "<css-selector>" "<text>"
-    python3 scripts/uitest.py nclick     --socket SOCK --target dashboard|terminal "<css-selector>" [--right] [--count 2] [--mod cmd|alt|shift|ctrl ...]   (a real AppKit click)
-    python3 scripts/uitest.py key        --socket SOCK --target dashboard|terminal tab|escape|return|space|<char> [--shift]
+    python3 scripts/uitest.py nclick     --socket SOCK --target dashboard|terminal "<css-selector>" [--right] [--count 2] [--mod cmd|alt|shift|ctrl ...] [--focus]   (a real AppKit click)
+    python3 scripts/uitest.py ndrag      --socket SOCK --target dashboard|terminal --dy N ["<css-selector>"] [--hold] [--mod ...]   (a real drag; mods held throughout)
+    python3 scripts/uitest.py key        --socket SOCK --target dashboard|terminal tab|escape|return|space|<char> [--shift] [--ctrl] [--focus]
+    python3 scripts/uitest.py nhover     --socket SOCK --target dashboard|terminal "<css-selector>" [--dx N] [--dy N] | --leave [--mod ...]   (:hover, pointerover)
+    python3 scripts/uitest.py nwheel     --socket SOCK --target dashboard|terminal "<css-selector>" [--dx N] [--dy N] [--mod ...]   (a real wheel; dy > 0 scrolls down)
+    python3 scripts/uitest.py focus      --socket SOCK --target dashboard|terminal   (the app active, the window key: document.hasFocus())
+
+Native events stay in the background by default: several --uitest apps run side by side on one Mac, and an active one
+steals focus from the others (nhover and nwheel work there too). `focus` (and --focus on nclick/key) is opt-in per call:
+it makes the app active and the target's window key, as a user's click would, and so steals focus from every other app
+and slot. macOS refuses it on a locked screen: the reply's "active" and "key" say whether it took.
     python3 scripts/uitest.py screenshot --socket SOCK --window dashboard|terminal|settings|active|titlebar:<window> --out FILE.png
     python3 scripts/uitest.py wait       --socket SOCK --target dashboard|terminal "<js-predicate>" [--timeout 10]
     python3 scripts/uitest.py stop       --socket SOCK
@@ -98,15 +107,37 @@ def _swift_module_cache() -> Path:
     return cache
 
 
-def click_req(target, selector, right, count=1, mods=()):
-    """nativeClick's request: a count only past one click, mods only when held."""
+def _opt(mods=(), focus=False):
+    """The optional fields a native request carries only when set: mods held, focus taken first."""
+    return {**({"mods": list(mods)} if mods else {}), **({"focus": True} if focus else {})}
+
+
+def click_req(target, selector, right, count=1, mods=(), focus=False):
+    """nativeClick's request: a count only past one click, mods only when held, focus only when asked (it steals focus)."""
     return {"cmd": "nativeClick", "target": target, "selector": selector, "right": right,
-            **({"count": count} if count > 1 else {}), **({"mods": list(mods)} if mods else {})}
+            **({"count": count} if count > 1 else {}), **_opt(mods, focus)}
 
 
-def drag_req(target, selector, dy, hold):
-    """nativeDrag's request: no selector carries on the held press."""
-    return {"cmd": "nativeDrag", "target": target, "dy": dy, "hold": hold, **({"selector": selector} if selector else {})}
+def drag_req(target, selector, dy, hold, mods=()):
+    """nativeDrag's request: no selector carries on the held press (and its mods)."""
+    return {"cmd": "nativeDrag", "target": target, "dy": dy, "hold": hold, **({"selector": selector} if selector else {}), **_opt(mods)}
+
+
+def key_req(target, key, shift=False, ctrl=False, focus=False):
+    """The CLI's nativeKey request: ctrl and focus only when set."""
+    return {"cmd": "nativeKey", "target": target, "key": key, "shift": shift, **({"ctrl": True} if ctrl else {}), **_opt(focus=focus)}
+
+
+def hover_req(target, selector, dx=0, dy=0, leave=False, mods=()):
+    """nativeHover's request: the pointer onto selector's centre (dx/dy points off it), or leave: off the page."""
+    if leave:
+        return {"cmd": "nativeHover", "target": target, "leave": True, **_opt(mods)}
+    return {"cmd": "nativeHover", "target": target, "selector": selector, **({"dx": dx} if dx else {}), **({"dy": dy} if dy else {}), **_opt(mods)}
+
+
+def wheel_req(target, selector, dx=0, dy=0, mods=()):
+    """nativeWheel's request: dx/dy pixels in the page's terms (dy > 0 scrolls down)."""
+    return {"cmd": "nativeWheel", "target": target, "selector": selector, "dx": dx, "dy": dy, **_opt(mods)}
 
 
 def build_test_binary():
@@ -1677,28 +1708,47 @@ class UITestSession:
         self._record("type", {"target": target, "selector": selector, "text": text}, res, time.monotonic() - t0)
         return res
 
-    def native_click(self, target, selector, right=False, count=1, mods=()):
-        """A real AppKit mouse click (trusted, with WebKit's own focus rules), unlike click()'s el.click(); right: a right click;
-        count 2: a double click; mods: modifiers held on the event ("cmd", "alt", "shift", "ctrl")."""
+    def _native(self, op, req):
+        """Send a native request and record it as op (its fields but the command)."""
         t0 = time.monotonic()
-        req = click_req(target, selector, right, count, mods)
         res = rpc(self.socket_path, req)
-        self._record("nclick", {k: v for k, v in req.items() if k != "cmd"}, res, time.monotonic() - t0)
+        self._record(op, {k: v for k, v in req.items() if k != "cmd"}, res, time.monotonic() - t0)
         return res
 
-    def native_drag(self, target, selector, dy, hold=False):
-        """A real AppKit drag: press on selector's centre, move dy px down (negative: up), release unless hold.
-        selector None: carry on the held press."""
+    def native_click(self, target, selector, right=False, count=1, mods=(), focus=False):
+        """A real AppKit mouse click (trusted, with WebKit's own focus rules), unlike click()'s el.click(); right: a right click;
+        count 2: a double click; mods: modifiers held on the event ("cmd", "alt", "shift", "ctrl"); focus: see focus()."""
+        return self._native("nclick", click_req(target, selector, right, count, mods, focus))
+
+    def native_drag(self, target, selector, dy, hold=False, mods=()):
+        """A real AppKit drag: press on selector's centre, move dy px down (negative: up), release unless hold; mods held
+        throughout. selector None: carry on the held press (with its mods)."""
         t0 = time.monotonic()
-        res = rpc(self.socket_path, drag_req(target, selector, dy, hold))
-        self._record("ndrag", {"target": target, "selector": selector, "dy": dy, "hold": hold}, res, time.monotonic() - t0)
+        res = rpc(self.socket_path, drag_req(target, selector, dy, hold, mods))
+        self._record("ndrag", {"target": target, "selector": selector, "dy": dy, "hold": hold, **_opt(mods)}, res, time.monotonic() - t0)
         return res
 
-    def key(self, target, key, shift=False, cmd=False, option=False, chars=None, equiv=False):
-        """A real key event to the window's web view: one character, or tab/escape/return/space/left/right; cmd adds ⌘, option ⌥
-        (chars: what ⌥ types, e.g. “ for ⌥[). equiv routes it as AppKit does a key equivalent: the page first, then the main menu."""
+    def native_hover(self, target, selector=None, dx=0, dy=0, leave=False, mods=()):
+        """A real AppKit mouse move onto selector's centre (dx/dy points off it), in the background: the page's :hover,
+        pointerover and mouseenter, and pointerout/mouseleave on what it left; leave: the pointer off the page."""
+        return self._native("nhover", hover_req(target, selector, dx, dy, leave, mods))
+
+    def native_wheel(self, target, selector, dx=0, dy=0, mods=()):
+        """A real scroll-wheel turn over selector's centre: dx/dy pixels, dy > 0 scrolls down (the page's deltaY > 0)."""
+        return self._native("nwheel", wheel_req(target, selector, dx, dy, mods))
+
+    def focus(self, target="dashboard"):
+        """Make the app active and target's window key (document.hasFocus() true), as a user's click does. Opt in: it steals
+        focus from every other app, other --uitest slots on the same Mac too; background is the default."""
+        return self._native("focus", {"cmd": "focus", "target": target})
+
+    def key(self, target, key, shift=False, cmd=False, option=False, chars=None, equiv=False, ctrl=False, focus=False):
+        """A real key event to the window's web view: one character, or tab/escape/return/space/left/right; cmd adds ⌘, option ⌥,
+        ctrl ⌃ (chars: what ⌥ types, e.g. “ for ⌥[). equiv routes it as AppKit does a key equivalent: the page first, then the
+        main menu. focus: see focus()."""
         t0 = time.monotonic()
-        req = {"target": target, "key": key, "shift": shift, "meta": cmd, "option": option, "equiv": equiv, **({"chars": chars} if chars else {})}
+        req = {"target": target, "key": key, "shift": shift, "meta": cmd, "option": option, "equiv": equiv, **({"chars": chars} if chars else {}),
+               **({"ctrl": True} if ctrl else {}), **_opt(focus=focus)}
         res = rpc(self.socket_path, {"cmd": "nativeKey", **req})
         self._record("key", req, res, time.monotonic() - t0)
         return res
@@ -1771,6 +1821,75 @@ class UITestSession:
         self.stop()
 
 
+MODS = ("cmd", "alt", "shift", "ctrl")
+FOCUS_HELP = "make the app active and the window key first: steals focus from other apps and --uitest slots"
+
+
+def add_native_parsers(sub):
+    """The CLI's native-event commands: nclick, ndrag, key, nhover, nwheel and focus."""
+    def native(name, help_text=None):
+        sp = sub.add_parser(name, help=help_text)
+        sp.add_argument("--socket", required=True)
+        sp.add_argument("--target", default="dashboard")
+        return sp
+
+    def mod(sp):
+        sp.add_argument("--mod", action="append", choices=MODS, default=[], help="a modifier held (repeat for more)")
+
+    nc = native("nclick")
+    nc.add_argument("--right", action="store_true", help="a right click (the page's contextmenu)")
+    nc.add_argument("--count", type=int, default=1, help="2: a double click")
+    mod(nc)
+    nc.add_argument("--focus", action="store_true", help=FOCUS_HELP)
+    nc.add_argument("selector")
+
+    nd = native("ndrag", "a real AppKit drag; no selector carries on a held one")
+    nd.add_argument("--dy", type=float, required=True, help="points down (negative: up)")
+    nd.add_argument("--hold", action="store_true", help="keep the button pressed at the end")
+    mod(nd)
+    nd.add_argument("selector", nargs="?")
+
+    ky = native("key")
+    ky.add_argument("key")
+    ky.add_argument("--shift", action="store_true")
+    ky.add_argument("--ctrl", action="store_true")
+    ky.add_argument("--focus", action="store_true", help=FOCUS_HELP)
+
+    nh = native("nhover", "a real AppKit mouse move onto a selector's centre (:hover, pointerover)")
+    nh.add_argument("--dx", type=float, default=0, help="points right of the centre")
+    nh.add_argument("--dy", type=float, default=0, help="points below the centre")
+    nh.add_argument("--leave", action="store_true", help="the pointer off the page (no selector needed)")
+    mod(nh)
+    nh.add_argument("selector", nargs="?")
+
+    nw = native("nwheel", "a real scroll-wheel turn over a selector's centre")
+    nw.add_argument("--dx", type=float, default=0, help="pixels right")
+    nw.add_argument("--dy", type=float, default=0, help="pixels down (negative: up)")
+    mod(nw)
+    nw.add_argument("selector")
+
+    native("focus", "make the app active and the target's window key; steals focus from other apps and --uitest slots")
+
+
+def native_cli_req(a):
+    """The RPC request for a native-event CLI command, None for any other command."""
+    if a.cmd == "nclick":
+        return click_req(a.target, a.selector, a.right, a.count, a.mod, a.focus)
+    if a.cmd == "ndrag":
+        return drag_req(a.target, a.selector, a.dy, a.hold, a.mod)
+    if a.cmd == "key":
+        return key_req(a.target, a.key, a.shift, a.ctrl, a.focus)
+    if a.cmd == "nhover":
+        if not a.leave and not a.selector:
+            raise SystemExit("nhover: a selector, or --leave")
+        return hover_req(a.target, a.selector, a.dx, a.dy, a.leave, a.mod)
+    if a.cmd == "nwheel":
+        return wheel_req(a.target, a.selector, a.dx, a.dy, a.mod)
+    if a.cmd == "focus":
+        return {"cmd": "focus", "target": a.target}
+    return None
+
+
 def main():
     p = argparse.ArgumentParser(description="Background Greenlight --uitest driver")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1810,26 +1929,7 @@ def main():
     ty.add_argument("selector")
     ty.add_argument("text")
 
-    nc = sub.add_parser("nclick")
-    nc.add_argument("--socket", required=True)
-    nc.add_argument("--target", default="dashboard")
-    nc.add_argument("--right", action="store_true", help="a right click (the page's contextmenu)")
-    nc.add_argument("--count", type=int, default=1, help="2: a double click")
-    nc.add_argument("--mod", action="append", choices=["cmd", "alt", "shift", "ctrl"], default=[], help="a modifier held (repeat for more)")
-    nc.add_argument("selector")
-
-    nd = sub.add_parser("ndrag", help="a real AppKit drag; no selector carries on a held one")
-    nd.add_argument("--socket", required=True)
-    nd.add_argument("--target", default="dashboard")
-    nd.add_argument("--dy", type=float, required=True, help="points down (negative: up)")
-    nd.add_argument("--hold", action="store_true", help="keep the button pressed at the end")
-    nd.add_argument("selector", nargs="?")
-
-    ky = sub.add_parser("key")
-    ky.add_argument("--socket", required=True)
-    ky.add_argument("--target", default="dashboard")
-    ky.add_argument("key")
-    ky.add_argument("--shift", action="store_true")
+    add_native_parsers(sub)
 
     sh = sub.add_parser("screenshot")
     sh.add_argument("--socket", required=True)
@@ -1889,14 +1989,8 @@ def main():
               f"el.dispatchEvent(new Event('change', {{bubbles: true}})); return true; }})()")
         print(json.dumps(rpc(a.socket, {"cmd": "eval", "target": a.target, "js": js})))
         return 0
-    if a.cmd == "nclick":
-        print(json.dumps(rpc(a.socket, click_req(a.target, a.selector, a.right, a.count, a.mod))))
-        return 0
-    if a.cmd == "ndrag":
-        print(json.dumps(rpc(a.socket, drag_req(a.target, a.selector, a.dy, a.hold))))
-        return 0
-    if a.cmd == "key":
-        print(json.dumps(rpc(a.socket, {"cmd": "nativeKey", "target": a.target, "key": a.key, "shift": a.shift})))
+    if (req := native_cli_req(a)) is not None:
+        print(json.dumps(rpc(a.socket, req)))
         return 0
     if a.cmd == "screenshot":
         print(json.dumps(shoot(a.socket, a.window, a.out)))
