@@ -496,11 +496,16 @@ class SessionTrustTests(unittest.TestCase):
         unreg_wt = self.tmp / "widgets.gem-unreg"
         _git(self.repo, "worktree", "add", "-q", "-b", "gem-unreg", str(unreg_wt), "origin/main")
 
-        # Headless argv() and cwd=None interactive() keep --skip-trust (existing behavior)
+        # Headless argv() keeps --skip-trust (it won't start otherwise); an interactive launch with no folder named
+        # trusts none in safe mode (issue 251): its trust dialog asks, as in any folder Greenlight didn't make
         self.assertIn("--skip-trust", harness.argv("gemini", "hi")[0])
         self.assertIn("--skip-trust", harness.argv("gemini", "hi", tools=False)[0])
-        self.assertIn("--skip-trust", harness.interactive("gemini", "go"))
+        self.assertNotIn("--skip-trust", harness.interactive("gemini", "go"))
         self.assertNotIn("--skip-trust", harness.interactive("gemini", "go", trust_cwd=False))
+        self.cfg["harnesses"] = {"gemini": {"bypass": True}}
+        self.assertEqual(harness.interactive("gemini", "go").count("--skip-trust"), 1)  # bypass on: as before
+        self.assertNotIn("--skip-trust", harness.interactive("gemini", "go", trust_cwd=False))
+        self.cfg["harnesses"] = {}
 
         # Own worktree: single --skip-trust in safe mode; alias gemini-cli works
         own_cmd = harness.interactive("gemini", "go", cwd=own_wt)

@@ -140,6 +140,13 @@ State and config live in `$GREENLIGHT_HOME` (default `~/.greenlight`). `config.j
 | pi | **refuses to run** | no flags (pi has no permission gate or sandbox) |
 | gemini | `--approval-mode auto_edit --skip-trust` (headless Gemini CLI won't start in an untrusted folder; trusting it loads that folder's `.gemini` settings) | `--approval-mode yolo --skip-trust` |
 
+An interactive session (a dispatch, a Basement tab) gets `--skip-trust` only in one of Greenlight's own worktrees, or anywhere with gemini's `bypass` on. Review and fork checkouts never get it, even with `bypass` on. agy and codex follow the same rule: they get a trust override for that one session, never saved to their config.
+
+**Claude's first launch in a repo.** Claude has no flag that trusts a folder for one session, and Greenlight doesn't edit `~/.claude.json` (every running Claude session rewrites that file). So the first Claude that Greenlight starts in a repo's worktree can stop on two one-time screens. Until you answer, the board shows the agent as waiting on a trust prompt, never done. Answer both in the workspace terminal:
+
+- **Folder trust** ("Quick safety check: Is this a project you created or one you trust?"). Claude records trust per repository: a worktree inherits its main checkout's answer, and answering *Yes, I trust this folder and its repository* in any worktree trusts them all. To skip it entirely, run `claude` once in the main checkout and accept. Trusting a parent folder (like `~/.worktrees`) doesn't cover the git repos inside it. Because the answer covers the whole repository, review and fork worktrees of a trusted repo also start without this dialog, and Greenlight can't take that trust away for one worktree.
+- **Bypass mode's warning** ("WARNING: Claude Code running in Bypass Permissions mode"). With `harnesses.claude.bypass: true`, Greenlight passes `skipDangerousModePermissionPrompt` in that session's `--settings`, so Greenlight's launches skip it without writing to your `settings.json`. A `claude` you start yourself shows it once; *Yes, I accept* saves the same key to `~/.claude/settings.json`.
+
 Unattended work (automations, the menubar chat) runs shell commands, so in safe mode some tasks stop at a refused permission. Only set `bypass` on a machine you're comfortable letting an agent drive.
 
 Support differs by harness:
