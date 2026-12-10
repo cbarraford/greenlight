@@ -222,7 +222,7 @@ body.gl-hidden *,body.paused *{animation-play-state:paused !important}
 #bfoot .rescan:disabled{cursor:default} #bfoot .rescan.on svg{animation:spin .9s linear infinite} #bfoot .scan.warn{color:var(--o)} #bfoot .scan.bad,#bfoot .scanerr{color:var(--r)}
 #bfoot .scanerr{flex-shrink:0} #sfoot .fst{display:inline-flex;align-items:center;gap:var(--ds-space-4);white-space:pre} #sfoot .fst svg{color:var(--tn)}
 #sfoot .fst .sh,#sfoot.tight .fst .lbl{display:none} #sfoot.tight .fst .sh{display:inline} #sfoot.tighter .fst:not(.ask) .sh,#sfoot.tightest .fst:not(.ask),#sfoot.bare .fst .sh,#bfoot.tightest .scan,#bfoot.tightest .scanerr .scanfix{display:none}
-#bfoot.tightest .ums{flex-shrink:1;min-width:0;overflow:hidden} #bfoot.tightest .scanerr{flex:1 1 0;min-width:6.5em;overflow:hidden;text-overflow:ellipsis}  /* the error takes the room left over and ellipsizes before a meter is cut, but never past "Scan failed…" */
+#bfoot.tightest .ums{flex-shrink:1;min-width:0;overflow:hidden} #bfoot.tightest .scanerr{flex:1 1 0;min-width:6.5em;overflow:hidden;text-overflow:ellipsis} #bfoot.bare .scanerr{min-width:0}  /* the error takes the room left over and ellipsizes before a meter is cut, but not past "Scan failed…" until the bar has nothing else to give (bare) */
 .root{position:absolute;inset:0;display:flex} .root[hidden]{display:none}
 .root.zoom .pane:not(.on),.root.zoom .dv,.root.zoom .split:not(:has(.pane.on)){display:none}  /* ⌘⇧↵: the focused pane fills the tab */
 #find{position:absolute;top:8px;right:16px;z-index:6;display:flex;align-items:center;gap:2px;padding:4px;border-radius:var(--r-md);background:var(--raised);color:var(--fg);box-shadow:var(--e2);font:400 var(--fs-lbl)/16px var(--font)}
@@ -2337,7 +2337,8 @@ const stepTitle = k => k.replace(/_/g, " ").replace(/^./, c => c.toUpperCase());
 // Shared footer fit (Center + Basement, DESIGN.md §10.11): past its width a status bar sheds detail in steps (tight, tighter, tightest,
 // or the caller's own list), never wrapping. Each page's CSS says what each step hides: on both bottom bars, tight drops the meters' reset
 // times, tighter their bars, tightest the scan age; Center's state counts go to short words, then keep only the counts that need you.
-// The Basement sidebar's counts: short words, then words only on those that need you, then only those, then (bare) their words too.
+// The Basement sidebar's counts: short words, then words only on those that need you, then only those, then (bare) their words too;
+// its bottom bar's last step (bare) lets a failed scan's reason ellipsize past "Scan failed…".
 // It refits only when the bar's contents (its _footSig), width or font size changed since its last fit, or when forced (a font or
 // theme change the size doesn't show): the scrollWidth reads force layout.
 function footFit(f, steps = ["tight", "tighter", "tightest"], force = false){
@@ -3211,7 +3212,7 @@ addEventListener("keydown", e => {
 }, true);
 // usage-meters:end
 let footFitW = -1;  // -1: the next basementFit refits both bars even at the same width and contents (a theme, text size or font change)
-const basementFit = () => { const force = footFitW < 0; footFitW = 0; footFit($("bfoot"), undefined, force); footFit($("sfoot"), ["tight", "tighter", "tightest", "bare"], force) };  // each bar on its own width; the sidebar's counts take a fourth step, bare (footer.js says what each hides)
+const basementFit = () => { const force = footFitW < 0; footFitW = 0; for (const id of ["bfoot", "sfoot"]) footFit($(id), ["tight", "tighter", "tightest", "bare"], force) };  // each bar on its own width, with a fourth step, bare (footer.js says what each hides)
 const basementFoot = list => foot(list || []);  // the trees' usage (none: no meters): each agent's meter, at the footer's right end (foot, below, draws the rest)
 // Pipe (just the terminals) ⇄ Basement (the sidebar): ⌘B, or the window bar's floor indicator (the app's, term.opens)
 // The sidebar slides in from the left edge, or back out, at its own width; the terminals hold theirs and refit once, at the end.

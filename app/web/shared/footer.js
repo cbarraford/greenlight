@@ -1,7 +1,8 @@
 // Shared footer fit (Center + Basement, DESIGN.md §10.11): past its width a status bar sheds detail in steps (tight, tighter, tightest,
 // or the caller's own list), never wrapping. Each page's CSS says what each step hides: on both bottom bars, tight drops the meters' reset
 // times, tighter their bars, tightest the scan age; Center's state counts go to short words, then keep only the counts that need you.
-// The Basement sidebar's counts: short words, then words only on those that need you, then only those, then (bare) their words too.
+// The Basement sidebar's counts: short words, then words only on those that need you, then only those, then (bare) their words too;
+// its bottom bar's last step (bare) lets a failed scan's reason ellipsize past "Scan failed…".
 // It refits only when the bar's contents (its _footSig), width or font size changed since its last fit, or when forced (a font or
 // theme change the size doesn't show): the scrollWidth reads force layout.
 function footFit(f, steps = ["tight", "tighter", "tightest"], force = false){
