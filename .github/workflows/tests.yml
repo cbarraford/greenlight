@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 # A new push to a PR (or `gh pr update-branch`) cancels that PR's older run so it frees runner capacity.
-# Pushes to main group by SHA, so no main run is ever cancelled or dropped from the queue.
+# Pushes to main group by SHA. Only pending native UI jobs coalesce across pushes.
 concurrency:
   group: tests-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -139,26 +139,23 @@ jobs:
           fi
 
   macos-swift:
+    name: macos-swift (swift)
     needs: changes
     if: needs.changes.outputs.app == 'true'
-    # The hosted desktops failed native keyboard/window checks in the pilot.
-    runs-on: ${{ matrix.suite == 'swift' && 'xcode-27' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "macOS"]') || 'macos-latest') }}
+    runs-on: xcode-27
     timeout-minutes: 13
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [native-ui, swift]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - &mac-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Select Xcode 27.2
-        if: matrix.suite == 'swift'
         run: |
           developer="/Applications/Xcode_27.2.app/Contents/Developer"
           test -d "$developer"
           export DEVELOPER_DIR="$developer"
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           xcodebuild -version
-      - name: Ensure tmux
+      - &mac-tmux
+        name: Ensure tmux
         run: |
           if [ "$RUNNER_ENVIRONMENT" = "github-hosted" ] && ! command -v tmux >/dev/null 2>&1; then
             HOMEBREW_NO_AUTO_UPDATE=1 brew install tmux
@@ -166,12 +163,11 @@ jobs:
           command -v tmux >/dev/null 2>&1 || { echo "::error::tmux is not on the runner PATH (actions-runner/.path)"; exit 1; }
           tmux -V
       - name: Typecheck production Swift
-        if: matrix.suite == 'swift'
         run: swiftc "-j$(sysctl -n hw.ncpu)" -typecheck -warnings-as-errors -strict-concurrency=targeted app/Sources/*.swift
-      - name: Compile the Swift test binary
+      - &mac-compile
+        name: Compile the Swift test binary
         run: swiftc "-j$(sysctl -n hw.ncpu)" -Onone -warnings-as-errors -strict-concurrency=targeted -DGREENLIGHT_TESTS app/Sources/*.swift app/Tests/*.swift -o "$RUNNER_TEMP/Greenlight-ci"
       - name: Run Swift --unittest, --vimtest and --attachtest
-        if: matrix.suite == 'swift'
         timeout-minutes: 5
         env:
           GREENLIGHT_HOST: local
@@ -197,24 +193,37 @@ jobs:
           "$RUNNER_TEMP/Greenlight-ci" --unittest
           "$RUNNER_TEMP/Greenlight-ci" --vimtest
           "$RUNNER_TEMP/Greenlight-ci" --attachtest
+
+  macos-native-ui:
+    name: macos-swift (native-ui)
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
+    # The hosted desktops failed native keyboard/window checks in the pilot.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "macOS"]') || 'macos-latest' }}
+    timeout-minutes: 13
+    # Replace only the pending first-attempt main job. Reruns of older commits use their own groups.
+    concurrency:
+      group: ${{ github.event_name == 'push' && github.run_attempt == 1 && 'tests-main-native-ui' || format('tests-native-{0}-{1}', github.run_id, github.run_attempt) }}
+      cancel-in-progress: false
+    steps:
+      - *mac-checkout
+      - *mac-tmux
+      - *mac-compile
       - name: Run parallel background macOS --uitest E2E suite
-        if: matrix.suite == 'native-ui'
         timeout-minutes: 7  # ~4.5 min when healthy
         run: |
           # -u: each "ok" line lands when its check ends, so the log's timestamps show which check is slow
           # exec: a step timeout signals the step's shell only, so the suite gets the signal and stops its tmux servers itself
           UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" exec python3 -u tests/test_uitest.py
       - name: Run macOS --uitest L1 multi-window suite
-        if: matrix.suite == 'native-ui'
         timeout-minutes: 5
         run: UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" exec python3 -u tests/test_uitest_l1.py
       - name: Run macOS --uitest native palette suite
-        if: matrix.suite == 'native-ui'
         timeout-minutes: 5
         run: UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" exec python3 -u tests/test_uitest_palette.py
 
   ci-gate:
-    needs: [changes, python-and-lint, js-playwright, macos-swift]
+    needs: [changes, python-and-lint, js-playwright, macos-swift, macos-native-ui]
     if: always() && !cancelled()
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
@@ -225,17 +234,26 @@ jobs:
           APP: ${{ needs.changes.outputs.app }}
           PY: ${{ needs.python-and-lint.result }}
           JS: ${{ needs.js-playwright.result }}
-          MAC: ${{ needs.macos-swift.result }}
+          SWIFT: ${{ needs.macos-swift.result }}
+          NATIVE_UI: ${{ needs.macos-native-ui.result }}
         run: |
           echo "changes:         $CHANGES (app=$APP)"
           echo "python-and-lint: $PY"
           echo "js-playwright:   $JS"
-          echo "macos-swift:     $MAC"
+          echo "macos-swift:     $SWIFT"
+          echo "macos-native-ui: $NATIVE_UI"
           [ "$CHANGES" = "success" ] || exit 1
           [ "$PY" = "success" ] || exit 1
           [ "$JS" = "success" ] || exit 1
           if [ "$APP" = "true" ]; then
-            [ "$MAC" = "success" ] || exit 1
+            [ "$SWIFT" = "success" ] || exit 1
+            case "$GITHUB_EVENT_NAME:$GITHUB_RUN_ATTEMPT:$NATIVE_UI" in
+              *:success) ;;
+              push:1:cancelled) echo "::notice::A newer main push superseded the pending native UI job" ;;
+              *) exit 1 ;;
+            esac
           else
-            [ "$MAC" = "skipped" ] || [ "$MAC" = "success" ] || exit 1
+            for result in "$SWIFT" "$NATIVE_UI"; do
+              [ "$result" = "skipped" ] || [ "$result" = "success" ] || exit 1
+            done
           fi
