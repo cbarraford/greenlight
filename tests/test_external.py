@@ -1,5 +1,6 @@
 """external.py: agents outside greenlight's tmux, by worktree, and what the scan, cleanup and native rows do with them (#195)."""
 import os
+import sys
 from pathlib import Path
 from unittest import mock
 
@@ -138,8 +139,9 @@ def test_mac_parsers(monkeypatch):
     monkeypatch.setattr(external.time, "time", lambda: 1000000)
     sup = "/opt/Application Support/x/claude"  # spaces in the path (as under ~/Library): whitespace-split args lose it
     out = {"pid=,args=": f" 101 {sup} --resume\n 102 node x\n",
-           "pid=,ppid=,etime=,uid=,tty=,comm=": f" 101  1   01:02:03 {os.getuid()} ttys004 {sup}\n 102 101 2-00:00:05 0 ?? node\nbad line\n",
+           "pid=,ppid=,etime=,uid=,tdev=,comm=": f" 101  1   01:02:03 {os.getuid()} 16/4 {sup}\n 102 101 2-00:00:05 0 ?? node\nbad line\n",
            "lsof": "p101\nfcwd\nn/srv/w/app\np102\nn/srv/w/b\n"}
+    monkeypatch.setattr(external, "_tty_names", lambda: {os.makedev(16, 4): "/dev/ttys004"})  # ps's tdev, by /dev's st_rdev
     monkeypatch.setattr(external.subprocess, "run",
                         lambda cmd, **k: mock.Mock(stdout=out["lsof" if "lsof" in cmd[0] else cmd[-1]], returncode=0))
     assert external._proc_mac() == {101: {"ppid": 1, "argv": [sup, "--resume"], "start": 1000000 - 3723, "other": False, "tty": "/dev/ttys004"},
@@ -224,6 +226,28 @@ def test_cleanup_never_deletes_under_an_external_agent(monkeypatch, tmp_path):
     assert cleanup.evaluate(w, repo, set()) == ("candidate", "MR !4 merged")
 
 
+def test_tty_of_names_a_device_as_ps_did():
+    names = {os.makedev(16, 4): "/dev/ttys004"}
+    assert external._tty_of("16/4", names) == "/dev/ttys004"
+    assert external._tty_of("??", names) is None  # no terminal
+    assert external._tty_of("16/5", names) is None  # not in /dev (closed since): no out_at, so it counts as at work
+    assert external._tty_of("16", names) is None and external._tty_of("a/b", names) is None and external._tty_of("", names) is None
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS ptys are /dev/ttys*")
+def test_tty_names_finds_a_live_pty():
+    import pty
+    main, sub = pty.openpty()
+    try:
+        name, rdev = os.ttyname(sub), os.fstat(sub).st_rdev
+        names = external._tty_names()
+        assert names[rdev] == name and name.startswith("/dev/tty")
+        assert external._tty_of(f"{os.major(rdev)}/{os.minor(rdev)}", names) == name  # what `ps -o tdev=` prints
+    finally:
+        os.close(sub)
+        os.close(main)
+
+
 def test_orchestrate_rechecks_afresh():
     src = (Path(__file__).resolve().parent.parent / "scripts" / "orchestrate.py").read_text()
     main = src[src.index('diag.install("orchestrate")'):]
@@ -251,6 +275,23 @@ def test_basement_delete_warns(monkeypatch, tmp_path):
     listed = []
     monkeypatch.setattr(ab, "worktrees", lambda: listed.append(1) or [])
     assert dash.outside_agent("/srv/w/quiet") is None and listed == []  # nothing near it: no costly listing
+
+
+def test_basement_delete_check_scans_once(monkeypatch):
+    """Delete's check reads the one fresh scan it ran: a second full ps and lsof doubled a burst's (#482 perf)."""
+    import dash
+    monkeypatch.setenv("GREENLIGHT_ADE", "native")
+    ab = dash.importlib.import_module("ade_basement")
+    calls = []
+    monkeypatch.setattr(external, "agents", lambda fresh=False, strict=False: calls.append((fresh, strict)) or
+                        [{"pid": 14, "agent": "codex", "cwd": "/srv/w/x", "pane": "/srv/w/x/.wt/b"}])
+    monkeypatch.setattr(ab, "worktrees", lambda: [{"path": "/srv/w/x"}, {"path": "/srv/w/x/.wt/b"}])
+    assert dash.outside_agent("/srv/w/x") == "codex"
+    assert calls == [(True, True)]  # one scan, fresh (begun after the page asked) and strict
+    monkeypatch.setattr(ab, "worktrees", lambda: [{"path": "/srv/w/x"}])
+    calls.clear()
+    assert dash.outside_agent("/srv/w/x") is None and calls == [(True, True)]  # its own pane's agent: ours, still one scan
+    assert cleanup.outside_agent("/srv/w/x", paths=["/srv/w/x", "/srv/w/x/.wt/b"], found=[]) is None and calls == [(True, True)]
 
 
 def test_dash_marks_rows_any_ade_listed(monkeypatch):

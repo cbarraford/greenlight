@@ -466,16 +466,17 @@ def evaluate(wt, repo, busy):
 ALL_PATHS: list = []  # every worktree this run listed (scan() fills it)
 
 
-def outside_agent(path, fresh=False, paths=None, quiet=None):
+def outside_agent(path, fresh=False, paths=None, quiet=None, found=None):
     """The agent another ADE or a plain terminal runs in path, under the native engine (#195 passive coexistence),
     else None. Orca's own agents are in its terminal list (the busy check). quiet (seconds; a removal passes
     ACTIVE_MINUTES, as for our own terminals): one whose terminal printed nothing for that long sits idle at its
-    prompt and doesn't count, or a finished workspace would stay for as long as its session is left open."""
+    prompt and doesn't count, or a finished workspace would stay for as long as its session is left open.
+    found: a scan the caller already ran (external.agents), read instead of scanning again."""
     if not ade.is_native():
         return None
     try:  # against every worktree: whether one of our agents is in its own pane's worktree depends on the nested ones
         every, p = [*(ALL_PATHS if paths is None else paths), path], external.real(path).rstrip("/")
-        owned = external.by_worktree(every, external.agents(fresh=fresh, strict=True))
+        owned = external.by_worktree(every, external.agents(fresh=fresh, strict=True) if found is None else found)
         # at or under it (resolved: one may be listed through a symlink): removing it removes those nested inside it too
         found = [a for w, v in owned.items() if (r := external.real(w).rstrip("/")) == p or r.startswith(p + "/") for a in v
                  if not (quiet and external.quiet(a, quiet))]

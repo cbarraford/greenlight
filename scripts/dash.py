@@ -1307,7 +1307,8 @@ def outside_agent(path):
         return None
     p = external.real(path).rstrip("/")  # resolved, as the agents' folders are (a worktree may be listed through a symlink)
     try:  # nothing in or under it, of anyone's: no need for the worktree list (it costs git calls per worktree)
-        near = [a for a in external.agents(fresh=True, strict=True)
+        found = external.agents(fresh=True, strict=True)
+        near = [a for a in found
                 if any(x and (x == p or x.startswith(p + "/")) for x in (external.real(a["cwd"]), a.get("pane") and external.real(a["pane"])))]
     except external.Unknown:
         return "an agent (the process check failed, so it can't be ruled out)"
@@ -1317,7 +1318,9 @@ def outside_agent(path):
         paths = [w["path"] for w in importlib.import_module("ade_basement").worktrees()]
     except Exception:  # noqa: BLE001 - without the list it can't be ruled out: say so, Delete asks first
         return "an agent (the worktree list failed, so it can't be ruled out)"
-    return cleanup.outside_agent(path, fresh=True, paths=paths)  # fresh again: the listing above takes a while
+    # the scan above, not a second one: it began after the page asked, and a removal re-checks afresh right before
+    # it deletes (ade_basement.remove → outside(idle_ok=True)); a second full scan here doubled a burst's ps and lsof
+    return cleanup.outside_agent(path, paths=paths, found=found)
 
 
 def tree_rm(path, force=False, teardown=""):

@@ -23,6 +23,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from stat import S_ISCHR
 
 import bins
 
@@ -143,6 +144,30 @@ def _ps(fields):
     return p.stdout.splitlines()
 
 
+def _tty_names():
+    """{device number: /dev/tty… path} for the terminals in /dev. ps's `tty=` column looks each process's name up
+    itself, which costs ~0.25 s and runs one ps at a time across the system (a burst of N scans took N times as long);
+    `tdev=` and one stat of /dev's few hundred tty entries per scan give the same names. Only tty* names, as `tty=`'s
+    "ttys004" was: a console or a vanished pty is None (no out_at: at work)."""
+    out: dict[int, str] = {}
+    with os.scandir("/dev") as it:
+        for e in it:
+            if e.name.startswith("tty"):
+                try:
+                    st = e.stat()
+                except OSError:
+                    continue  # a pty closed mid-walk
+                if S_ISCHR(st.st_mode):
+                    out.setdefault(st.st_rdev, f"/dev/{e.name}")
+    return out
+
+
+def _tty_of(tdev, names):
+    """ps's tdev ("16/4", major/minor; "??": none) as its /dev path, else None."""
+    major, sep, minor = tdev.partition("/")
+    if not (sep and major.isdigit() and minor.isdigit()):
+        return None
+    return names.get(os.makedev(int(major), int(minor)))
 
 
 def _proc_mac():
@@ -150,8 +175,9 @@ def _proc_mac():
     the arguments are what follows it in `args`."""
     with ThreadPoolExecutor(max_workers=2) as ex:
         f_args = ex.submit(_ps, "pid=,args=")
-        f_stat = ex.submit(_ps, "pid=,ppid=,etime=,uid=,tty=,comm=")
+        f_stat = ex.submit(_ps, "pid=,ppid=,etime=,uid=,tdev=,comm=")
         args_lines, stat_lines = f_args.result(), f_stat.result()
+    ttys = _tty_names()  # after ps: every terminal it listed is in /dev by now
     args = {int(p[0]): p[1] if len(p) > 1 else "" for line in args_lines if (p := line.strip().split(None, 1)) and p[0].isdigit()}
     out, now = {}, int(time.time())
     me = str(os.getuid())
@@ -163,7 +189,7 @@ def _proc_mac():
             rest = rest[len(comm):] if comm and rest.startswith(comm) else " ".join(rest.split()[1:])
             out[pid] = {"ppid": int(parts[1]), "argv": [comm, *rest.split()] if comm else rest.split(),
                         "start": now - up if up is not None else None, "other": parts[3] != me,
-                        "tty": f"/dev/{parts[4]}" if parts[4].startswith("tty") else None}  # "??": none
+                        "tty": _tty_of(parts[4], ttys)}
     return out
 
 
