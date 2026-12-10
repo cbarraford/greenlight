@@ -7,15 +7,15 @@ on:
 permissions:
   contents: read
 
-# A new push to a PR (or `gh pr update-branch`) cancels that PR's older run: there is only one macOS runner.
+# A new push to a PR (or `gh pr update-branch`) cancels that PR's older run so it frees runner capacity.
 # Pushes to main group by SHA, so no main run is ever cancelled or dropped from the queue.
 concurrency:
   group: tests-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Trusted runs (pushes to main, PRs from branches in this repo) use the self-hosted runners; PRs from forks
-# use GitHub-hosted ones. This is routing, not a security boundary: a fork PR runs ITS copy of this file and
-# could ask for self-hosted. The gate is the repo setting "Require approval for all outside collaborators":
+# Linux and native UI checks use self-hosted runners for pushes to main and same-repo PRs. Fork PRs and
+# the Swift-only job use GitHub-hosted runners. This is routing, not a security boundary: a fork PR runs its own
+# copy of this file and could ask for self-hosted. The gate is the repo setting "Require approval for all outside collaborators":
 # read a fork PR's .github/ diff before approving its run.
 jobs:
   changes:
@@ -141,18 +141,37 @@ jobs:
   macos-swift:
     needs: changes
     if: needs.changes.outputs.app == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "macOS"]') || 'macos-latest' }}
-    timeout-minutes: 13  # ~8 min when healthy; a hung audio/UI test must not hold the only macOS runner
+    # The hosted desktops failed native keyboard/window checks in the pilot.
+    runs-on: ${{ matrix.suite == 'swift' && 'xcode-27' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "macOS"]') || 'macos-latest') }}
+    timeout-minutes: 13
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [native-ui, swift]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - name: Typecheck & compile Swift sources
-        # The test build's compile is its typecheck too (same flags), and -j uses every core: this step was three
-        # single-core passes (~79 s) on the only macOS runner, the critical path of most PRs
+      - name: Select Xcode 27.2
+        if: matrix.suite == 'swift'
         run: |
-          j="-j$(sysctl -n hw.ncpu)"
-          swiftc "$j" -typecheck -warnings-as-errors -strict-concurrency=targeted app/Sources/*.swift
-          swiftc "$j" -Onone -warnings-as-errors -strict-concurrency=targeted -DGREENLIGHT_TESTS app/Sources/*.swift app/Tests/*.swift -o "$RUNNER_TEMP/Greenlight-ci"
+          developer="/Applications/Xcode_27.2.app/Contents/Developer"
+          test -d "$developer"
+          export DEVELOPER_DIR="$developer"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+      - name: Ensure tmux
+        run: |
+          if [ "$RUNNER_ENVIRONMENT" = "github-hosted" ] && ! command -v tmux >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install tmux
+          fi
+          command -v tmux >/dev/null 2>&1 || { echo "::error::tmux is not on the runner PATH (actions-runner/.path)"; exit 1; }
+          tmux -V
+      - name: Typecheck production Swift
+        if: matrix.suite == 'swift'
+        run: swiftc "-j$(sysctl -n hw.ncpu)" -typecheck -warnings-as-errors -strict-concurrency=targeted app/Sources/*.swift
+      - name: Compile the Swift test binary
+        run: swiftc "-j$(sysctl -n hw.ncpu)" -Onone -warnings-as-errors -strict-concurrency=targeted -DGREENLIGHT_TESTS app/Sources/*.swift app/Tests/*.swift -o "$RUNNER_TEMP/Greenlight-ci"
       - name: Run Swift --unittest, --vimtest and --attachtest
+        if: matrix.suite == 'swift'
         timeout-minutes: 5
         env:
           GREENLIGHT_HOST: local
@@ -179,17 +198,18 @@ jobs:
           "$RUNNER_TEMP/Greenlight-ci" --vimtest
           "$RUNNER_TEMP/Greenlight-ci" --attachtest
       - name: Run parallel background macOS --uitest E2E suite
+        if: matrix.suite == 'native-ui'
         timeout-minutes: 7  # ~4.5 min when healthy
         run: |
-          if [ "$RUNNER_ENVIRONMENT" = "github-hosted" ] && ! command -v tmux >/dev/null 2>&1; then brew install tmux; fi
-          command -v tmux >/dev/null 2>&1 || { echo "::error::tmux is not on the runner PATH (actions-runner/.path); install it on the host, CI does not"; exit 1; }
           # -u: each "ok" line lands when its check ends, so the log's timestamps show which check is slow
           # exec: a step timeout signals the step's shell only, so the suite gets the signal and stops its tmux servers itself
           UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" exec python3 -u tests/test_uitest.py
       - name: Run macOS --uitest L1 multi-window suite
+        if: matrix.suite == 'native-ui'
         timeout-minutes: 5
         run: UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" exec python3 -u tests/test_uitest_l1.py
       - name: Run macOS --uitest native palette suite
+        if: matrix.suite == 'native-ui'
         timeout-minutes: 5
         run: UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" exec python3 -u tests/test_uitest_palette.py
 

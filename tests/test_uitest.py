@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -2500,6 +2501,7 @@ def main() -> None:
     with (
         uitest.UITestSession(fixture="default", binary=binary, args=RIDE) as ui1,
         uitest.UITestSession(fixture="adversarial", binary=binary, args=SAVED_NARROW_SETTINGS + LEGACY_SCROLLERS) as ui2,
+        ThreadPoolExecutor(max_workers=1) as executor,
     ):
         p1, p2 = ui1.ping(), ui2.ping()
         assert p1["ok"] and p2["ok"]
@@ -2550,10 +2552,8 @@ def main() -> None:
         # 4. Viewport resize (small/large) + rescan + Settings open/close
         verify_resize_rescan_and_settings(ui1, shot_dir)
         verify_gemini_settings(ui1, shot_dir)
-        verify_settings_fit(ui1, shot_dir)
-        verify_shared_frame(ui1)
-        if os.environ.get("UITEST_FULLSCREEN"):  # opt in: it takes over the display's Spaces
-            verify_shared_full_screen(ui1)
+        # The two Settings passes use separate app instances and can overlap.
+        primary_settings = executor.submit(verify_settings_fit, ui1, shot_dir)
 
         # 5. Second concurrent instance (adversarial XSS fixture): saved 620pt Settings frame + always-on scroll bars,
         # then real macOS WKWebView stays clean & localStorage is isolated (running Settings first lets dash.py finish before stop)
@@ -2564,6 +2564,10 @@ def main() -> None:
         assert ui2.action("setAppearance", to="system")["ok"]
         assert ui2.action("closeSettings")["ok"]
         print(f"ok  Settings fits at {SETTINGS_MIN_W}pt with always-on scroll bars: every pane and Repositories sub-views, light and dark")
+        primary_settings.result()
+        verify_shared_frame(ui1)
+        if os.environ.get("UITEST_FULLSCREEN"):  # opt in: it takes over the display's Spaces
+            verify_shared_full_screen(ui1)
         ui1.eval("dashboard", "localStorage.setItem('uitest_iso', 'from_ui1')")
         r = ui2.action("floor", to="center")
         assert r["ok"], r
