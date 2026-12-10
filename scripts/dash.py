@@ -2365,10 +2365,9 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
     pick = fullsend.route() if saved and kind != "verify" and fullsend.is_member(row) else \
         prompt_agent(row["project"].rsplit("/", 1)[-1], kind) if kind in KINDS and row.get("project") else None  # full send: its model first (orchestrate.route_order)
     rest, scan_pick = greenlight.CONFIG["agents"], (row.get("next") or {}).get("agent")  # a usage limit falls through rest
-    if kind == "verify":  # as orchestrate.route_order: a fresh verifier on another agent than the builder's, saved or not,
-        import orchestrate  # noqa: PLC0415 - also before that step or over a failed verdict; the builder's only when none is left
-        rest = orchestrate.verifier_order(row, ws_state.load(card_key), rest)
-        scan_pick = scan_pick if orchestrate.fresh_verifier(row) else None  # another turn's pick isn't a verifier's
+    if kind == "verify":  # a fresh verifier on another agent than the builder's, saved or not, also before that step or over a
+        import orchestrate  # noqa: PLC0415 - failed verdict; the builder's only when none is left, the one out of tokens last
+        rest, scan_pick = orchestrate.verifier_order(row, ws_state.load(card_key), rest), None  # the card now: a scan's pick goes stale
     agent = (pick or (None,))[0] or scan_pick or rest[0]  # the prompt's own pick first
     # ponytail: always a new agent tab; reusing the idle one needs greenlight's empty-input-box check first
     def launch(engine, model, effort, *, retry):

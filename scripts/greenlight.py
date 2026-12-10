@@ -3310,7 +3310,8 @@ def agent_overlay(ws, terminals):
         nxt.update(owner="me", action=f"agent logged out: /login in {h}, then greenlight re-dispatches")
     elif seen["state"] == "rate_limited":
         cur_type = canonical_agent(ag.get("type"))
-        now = cur_type if cur_type in CONFIG["agents"] else (CONFIG["agents"][0] if CONFIG["agents"] else "agent")
+        now = next((a for a in CONFIG["agents"] if canonical_agent(a) == cur_type), None) or (  # its config name (antigravity: agy)
+            CONFIG["agents"][0] if CONFIG["agents"] else "agent")
         if nxt_agent := handoff_agent(now):
             nxt["agent"] = nxt_agent
             nxt["action"] += f" [{now} out of tokens: dispatch with {nxt['agent']}]"
@@ -4928,8 +4929,8 @@ def verifier_not_builder(rows):
                 and (m := OUT_OF_TOKENS_RE.search(nxt.get("action") or ""))):
             continue
         with contextlib.suppress(Exception):
-            if agents := [a for a in CONFIG["agents"] if a != m[1]]:
-                nxt["agent"] = pick = orchestrate.builder_last(r, ws_state.load(r["card"]), agents)[0]
+            if (pick := orchestrate.verifier_order(r, ws_state.load(r["card"]), CONFIG["agents"])[0]) != canonical_agent(m[1]):
+                nxt["agent"] = pick
                 nxt["action"] = nxt["action"].replace(m[0], f" [{m[1]} out of tokens: dispatch with {pick}]")
 
 

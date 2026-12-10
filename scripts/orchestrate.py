@@ -711,6 +711,7 @@ def dispatch_role(r):
 
 
 STARTED_RE = re.compile(r"Started .+ \((\S+) via \S+\)$")  # ws_state.record_attempt's activity line
+STARTED_KIND_RE = re.compile(r"Started (\S+) \(")  # its kind (or step)
 
 
 def _verifier_entry(e):
@@ -718,6 +719,9 @@ def _verifier_entry(e):
     that isn't a builder fixing a verdict (sig verified-fix@…)."""
     if e.get("role"):
         return e["role"] == "verify"
+    launched = m[1] if (m := STARTED_KIND_RE.match(str(e.get("summary") or ""))) else e.get("kind")  # a launch's kind
+    if launched == "verify" or launched in ws_state.BUILD_KINDS:  # launched before roles, at any step: a Verify, or a fix
+        return launched == "verify"                                # that pushes code (a build)
     return e.get("step") == "verified" and not str(e.get("sig") or "").startswith("verified-fix")
 
 
@@ -732,6 +736,7 @@ def _newest_build(entries, agents, launches=False):
     for e in entries:
         m = STARTED_RE.match(str(e.get("summary") or "")) if launches and e.get("kind") == "attempt" else None
         agent = e.get("agent") or (m[1] if m else None)  # an older launch line names its agent only in its summary
+        agent = agent if agent in agents else harness.canonical(agent)  # one recorded by its config alias (antigravity: agy)
         if agent == "agent" and (not launches or m):
             return e, agent
         if (not launches or m or e.get("kind") in ("dispatch", "rereview")) and agent in agents and _build_entry(e):
@@ -761,9 +766,13 @@ def builder_last(r, card, agents):
 
 
 def verifier_order(r, card, agents):
-    """agents in order for a Verify you ask for (the dashboard's or the Basement's), as a fresh verifier's turn: the last
-    builder's agent last."""
-    return builder_last(as_fresh_verifier(r), card, agents)
+    """agents in order for a Verify you ask for (the dashboard's or the Basement's) or the scan's own verifier pick, as a fresh
+    verifier's turn, read from the card now (a scan's pick goes stale once a newer build lands): the last builder's agent
+    behind the others, then the one the scan saw out of tokens. Config aliases (antigravity) as the card names them."""
+    m = greenlight.OUT_OF_TOKENS_RE.search((r.get("next") or {}).get("action") or "")
+    tired = harness.canonical(m[1]) if m else None
+    order = builder_last(as_fresh_verifier(r), card, list(dict.fromkeys(harness.canonical(a) for a in agents)))
+    return [a for a in order if a != tired] + [a for a in order if a == tired]
 
 
 def _cross_model_verifier(r, card, agents):

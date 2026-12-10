@@ -685,6 +685,38 @@ def test_scan_sends_an_out_of_tokens_verifier_to_a_non_builder(cfg):
     assert r["next"]["agent"] == "claude"
 
 
+
+def test_scan_keeps_an_older_builder_ahead_when_the_tired_agent_built_last(cfg):
+    """agy built last and ran out of tokens: claude only built before it, so it can verify (not codex for an older build)."""
+    greenlight.CONFIG["agents"] = ["agy", "claude", "codex"]
+    ws_state.record_activity("o", "Dispatched claude for ci_green", kind="dispatch", step="ci_green", agent="claude", role="build", ts=1)
+    ws_state.record_attempt("o", step="verified", agent="agy", kind="threads", sha="abc", mr_iid=1)
+    r = _verify_row("o", card="o", nxt={"agent": "claude"}, agent={"state": "done", "type": "agy", "last": ""})
+    r["next"]["action"] += " [agy out of tokens: dispatch with claude]"
+    greenlight.verifier_not_builder([r])
+    assert r["next"]["agent"] == "claude" and r["next"]["action"].endswith(" [agy out of tokens: dispatch with claude]")
+
+
+def test_verifier_order_reads_an_aliased_out_of_tokens_note(cfg):
+    """The scan's note names the agent as config spells it (antigravity); the order is canonical (agy): still last."""
+    greenlight.CONFIG["agents"] = ["antigravity", "claude", "codex"]
+    ws_state.record_activity("al", "Dispatched claude for ci_green", kind="dispatch", step="ci_green", agent="claude", role="build")
+    r = _verify_row("al", card="al", nxt={"agent": "codex"})
+    r["next"]["action"] += " [antigravity out of tokens: dispatch with codex]"
+    assert orchestrate.verifier_order(r, ws_state.load("al"), greenlight.CONFIG["agents"]) == ["codex", "claude", "agy"]
+    greenlight.verifier_not_builder([r])
+    assert r["next"]["agent"] == "codex", r["next"]
+
+
+def test_last_builder_reads_older_verify_lines_and_aliased_builds(cfg):
+    agents = ["agy", "claude", "codex"]
+    verify = {"activity": [{"kind": "attempt", "step": "threads", "summary": "Started verify (codex via center)"},  # before roles
+                           {"kind": "dispatch", "step": "ci_green", "agent": "claude"}]}
+    assert orchestrate.last_builder(_verify_row("a"), verify, agents) == "claude"  # a Verify asked for off-stage builds nothing
+    aliased = {"dispatches": [{"step": "ci_green", "agent": "antigravity", "role": "build"}]}  # recorded by its config name
+    assert orchestrate.last_builder(_verify_row("a"), aliased, agents) == "agy"
+    assert orchestrate.last_builder(_verify_row("a"), aliased, ["antigravity", "claude"]) == "antigravity"  # as configured
+
 def test_last_builder_reads_each_dispatch_role(cfg):
     agents = ["agy", "claude", "codex"]
     gate_fix = {"dispatches": [{"step": "verified", "agent": "codex", "sig": "verified@abc", "role": "build"},  # a failed gate's fix
@@ -856,3 +888,15 @@ def test_a_handoffs_fallback_keeps_the_builder_last(cfg):
 
 def test_a_row_with_no_next_step_is_no_verifiers_turn(cfg):
     assert not orchestrate.fresh_verifier({"next": None, "mr": None})
+def test_last_builder_reads_a_roleless_fix_at_verified_as_a_build(cfg):
+    """A card from before roles: a threads fix started at `verified` pushed code, so it's the newest build, not a verifier."""
+    agents = ["codex", "claude", "agy"]
+    card = {"dispatches": [{"step": "verified", "agent": "claude", "kind": "threads", "sig": "verified@abc"},
+                           {"step": "verified", "agent": "codex", "sig": "verified-fix@abc"}]}
+    assert orchestrate.last_builder(_verify_row("a"), card, agents) == "claude"
+    moved = {"activity": [{"kind": "attempt", "step": "verified", "summary": "Started threads (claude via basement)"},
+                          {"kind": "dispatch", "step": "ci_green", "agent": "codex"}]}
+    assert orchestrate.last_builder(_verify_row("a"), moved, agents) == "claude"
+    verifier = {"activity": [{"kind": "attempt", "step": "verified", "summary": "Started verify (agy via basement)"},
+                             {"kind": "dispatch", "step": "ci_green", "agent": "codex"}]}
+    assert orchestrate.last_builder(_verify_row("a"), verifier, agents) == "codex"  # a verifier's launch still isn't one

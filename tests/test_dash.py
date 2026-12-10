@@ -300,6 +300,28 @@ with mock.patch.dict(dash.greenlight.CONFIG, {"agents": ["claude", "codex"]}):
     assert _vm["agent"] == "codex", _vm["agent"]
     _vm = next(m for m in dash.moves(_vrow, card={"dispatches": [{"agent": "codex", "step": "ci_green"}]}) if m["kind"] == "verify")
     assert _vm["agent"] == "claude", _vm["agent"]
+# a scan frozen while a newer build lands (#505's verify): codex out of tokens, claude built it, so the scan picked agy; then agy
+# fixes threads from the Basement (a real card, a real tree_attempt). Saved Verify and the Verify move both read the card now: claude
+_frow = {**_vrow, "card": "ws-frozen", "path": "/w1", "next": {"step": "verified", "owner": "agent", "agent": "agy",
+         "action": "Verify changes end to end [codex out of tokens: dispatch with agy]"}}
+dash.ws_state.record_attempt("ws-frozen", step="ci_green", agent="claude", kind="ci")
+_verify_agent = lambda: next(m["agent"] for m in dash.moves(_frow, card=dash.ws_state.load("ws-frozen")) if m["kind"] == "verify")
+with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.object(dash, "_scanned_row_for", return_value=_frow), \
+        mock.patch.object(dash.greenlight, "orca", side_effect=lambda *a: _launches.append(a)), \
+        mock.patch.dict(dash.greenlight.CONFIG, {"agents": ["codex", "claude", "agy"]}):
+    assert _verify_agent() == "agy"  # the scan's fallback: not the builder's (claude), nor codex, out of tokens
+    assert dash.tree_attempt("/w1", json.dumps({"agent": "agy", "kind": "threads"}))["ok"]
+    assert sys.modules["orchestrate"].last_builder(_frow, dash.ws_state.load("ws-frozen"), ["codex", "claude", "agy"]) == "agy"  # a threads fix builds
+    assert _verify_agent() == "claude"
+    _launches.clear()
+    assert dash.run("ws", "", kind="verify", saved=True)["agent"] == "claude", [a[3] for a in _launches]
+# the agent out of tokens built last itself: claude, an older builder, isn't pushed back behind agy for it
+dash.ws_state.record_attempt("ws-tired", step="ci_green", agent="claude", kind="ci")
+dash.ws_state.record_attempt("ws-tired", step="threads", agent="codex", kind="threads")
+assert sys.modules["orchestrate"].verifier_order(_frow, dash.ws_state.load("ws-tired"), ["codex", "claude", "agy"]) == ["claude", "agy", "codex"]
+dash.ws_state.record_attempt("ws-alias", step="ci_green", agent="claude", kind="ci")  # config aliases: the card's names still match
+with mock.patch.dict(dash.greenlight.CONFIG, {"agents": ["codex", "Claude", "antigravity"]}):
+    assert next(m["agent"] for m in dash.moves(_frow, card=dash.ws_state.load("ws-alias")) if m["kind"] == "verify") == "agy"
 _launches.clear()  # a full-send member's saved fix runs on the full-send model, ahead of the prompt's pick
 with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.object(dash, "_scanned_row_for", return_value={**_vrow, "next": {"step": "threads"}}), \
         mock.patch.object(dash.greenlight, "orca", side_effect=lambda *a: _launches.append(a)), mock.patch.object(dash.ws_state, "record_attempt"), \

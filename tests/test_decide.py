@@ -665,6 +665,10 @@ def test_agent_overlay_local_and_model(decide_env, monkeypatch):
     assert w["next"]["agent"] == "claude" and "[codex out of tokens: dispatch with claude]" in w["next"]["action"]
     w = overlay(["You've hit your usage limit.", "❯ "], typ="claude")
     assert w["next"]["agent"] == "codex"
+    greenlight.CONFIG["agents"] = ["claude", "antigravity"]  # the tab's agent by its config name, not config's first agent
+    w = overlay(["You've hit your usage limit.", "❯ "], typ="agy")
+    assert w["next"]["agent"] == "claude" and "[antigravity out of tokens: dispatch with claude]" in w["next"]["action"], w["next"]
+    greenlight.CONFIG["agents"] = ["claude", "codex", "gemini"]
     w = overlay(["• Working (3s • esc to interrupt)"])
     assert w["next"]["owner"] == "working"
     w = overlay(["Not logged in. Run `codex login`.", "› "], state="working")
