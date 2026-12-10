@@ -521,7 +521,13 @@ main.fsmode{overflow:hidden}
 .fshead .fschip{margin-left:auto}
 .fstw{flex:1 0 76px;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:var(--sp-4)}  /* 76: what FS_TOP leaves the rows under a one-line heading. A heading that wraps never takes them under it: from there the log gives up the lines */
 .fssec{display:flex;flex-direction:column;gap:2px}
-.fssec h3{margin:0 0 var(--sp-1) var(--sp-2);font:var(--ds-type-label);color:var(--ds-fg-muted)} .fssec h3 span{margin-left:var(--sp-1);font-variant-numeric:tabular-nums}
+.fssec h3{margin:0 0 var(--sp-1);font:var(--ds-type-label);color:var(--ds-fg-muted)} .fssec.shut h3{margin-bottom:0}
+.fsgb{display:flex;flex-direction:column;gap:2px} .fsgb[hidden]{display:none}
+.fsgt{display:inline-flex;align-items:center;gap:var(--sp-1);max-width:100%;min-width:0;height:var(--ds-layout-control-height-sm);padding:0 var(--sp-2) 0 var(--sp-1);border:0;border-radius:var(--ds-radius-sm);background:none;font:inherit;color:inherit;cursor:default}  /* a section header (§10.8): chevron, label, count */
+.fsgt:hover{background:var(--ds-element-hover)} .fsgt:focus-visible{outline:none;box-shadow:var(--ds-ring)}
+.fsgt .ic{flex-shrink:0} .fsgt b{min-width:0;font-weight:inherit;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fsgc{flex-shrink:0;min-width:16px;height:16px;padding:0 5px;border-radius:var(--ds-radius-full);font:var(--ds-type-label-sm);line-height:16px;font-variant-numeric:tabular-nums;text-align:center;background:var(--ds-element-active);color:var(--ds-fg-default)}  /* a count badge (§10.5): a folded group still says how many */
+.fsgc.asks{background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)}
 .fsrow{display:grid;grid-template-columns:16px minmax(96px,180px) minmax(0,1fr) 112px 32px 128px;gap:var(--sp-4);align-items:center;padding:var(--sp-2);border-radius:var(--ds-radius-sm)}  /* a flat row (§10.8), never a card */
 .fsrow:hover{background:var(--ds-element-rest)} .fsrow.sel{background:var(--ds-element-active)}
 .fsrow:focus-visible{outline:2px solid var(--ds-accent-ring);outline-offset:-2px;box-shadow:none}
@@ -547,12 +553,12 @@ main.fsmode{overflow:hidden}
 .fsmain{container-type:inline-size}  /* the rows answer the list's own width, not the window's */
 @container (max-width:720px){.fsrow{grid-template-columns:16px minmax(0,1fr) 112px 32px 128px;gap:var(--sp-3)} .fsnow{display:none}}
 @container (max-width:480px){.fsrow{grid-template-columns:16px minmax(0,1fr) 72px 128px} .fsage{display:none}}
-.fsgh h3 b{font-weight:inherit} .fscols,.fsghn{display:none}  /* narrow: a group's name alone, each row keeps its bar */
+.fscols,.fsghn{display:none}  /* narrow: a group's name alone, each row keeps its bar */
 @container (min-width:880px){  /* wide: the stage matrix. Each lifecycle's steps are columns; a row's bar becomes a rail with a dot per step */
   .fsrow,.fsgh{grid-template-columns:16px minmax(128px,220px) minmax(min(calc(var(--fsn) * 32px),340px),calc(var(--fsn) * 48px)) minmax(120px,1fr) 32px 128px}
   .fsgh{display:grid;gap:var(--sp-4);align-items:end;padding:0 var(--sp-2) var(--sp-1);position:sticky;top:0;z-index:1;background:var(--ds-bg-canvas)}
   .fssec .fsgh h3{grid-column:1 / 3;display:flex;margin:0;min-width:0}
-  .fsgh h3 b{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}  /* a long list of repos ellipsizes; the count stays */
+  .fssec .fsgh h3 .fsgt{max-width:100%}  /* a long stage name ellipsizes; the count stays */
   .fstw{scroll-padding-top:var(--ds-space-48)}  /* the tallest group head (~34px) plus room: a row focused from below stops under its sticky head, not beneath it */
   .fscols{grid-column:3;display:grid;grid-template-columns:repeat(var(--fsn),minmax(0,1fr))}
   .fscols span{display:flex;flex-direction:column;align-items:center;gap:2px;min-width:0;padding:0 var(--ds-space-2)}
@@ -561,7 +567,7 @@ main.fsmode{overflow:hidden}
   .fsghn{display:block;grid-column:4;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:var(--ds-type-caption);color:var(--ds-fg-muted)}
   .fsrow .fsnow{order:1} .fsrow .fsage{order:2} .fsrow .fsact{order:3}  /* the rail before Now, as the heads read */
   .fslc{position:relative}  /* the hidden label's box stays in its row, inside the scroller: never one that scrolls the view itself */
-  .fsseg + small:not(.off){position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}  /* the column says the step; a screen reader still hears it. Off its lifecycle, the row says it itself */
+  .fssec.mx .fsseg + small:not(.off){position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}  /* the column says the step; a screen reader still hears it. Off its lifecycle, the row says it itself */
   .fssec.fs0 .fsrow,.fssec.fs0 .fsgh{grid-template-columns:16px minmax(128px,220px) minmax(96px,160px) minmax(120px,1fr) 32px 128px}  /* no steps, no columns: the row says its step itself */
   .fsv .fsrow .fsseg{display:grid;grid-template-columns:repeat(var(--fsn),minmax(0,1fr));gap:0;height:24px}
   .fsv .fsrow .fsseg span{position:relative;height:auto;border-radius:0;background:none;display:flex;align-items:center;justify-content:center}
@@ -1519,7 +1525,7 @@ function footFit(f, steps = ["tight", "tighter", "tightest"], force = false){
 // footer-fit:end
 const VIEWS = ["overview", "list", "fullsend"];
 const ui = {view: VIEWS.includes(localGet("view")) ? localGet("view") : "overview",  // a view no longer offered (the old CI view) opens on Overview
-  fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))),  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row and log filter
+  fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))),  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row and log filter
   goaling: null,  // a goal edit on its way (g)
   listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
 const CONN = {tries: 0, last: 0, failed: false, t: 0};  // no snapshot yet: after 15s say so, and offer Retry
@@ -1529,6 +1535,7 @@ function armConn(){ clearTimeout(CONN.t); clearTimeout(CONN.t5); CONN.last = Dat
 
 function localGet(k){ try { return localStorage.getItem(k) } catch { return null } }
 function localSet(k, v){ try { localStorage.setItem(k, v) } catch {} }
+function fsFoldGet(){ try { const v = JSON.parse(localGet("fsFold") || "[]"); return new Set(Array.isArray(v) ? v.filter(k => typeof k === "string") : []) } catch { return new Set() } }  // the Full send groups folded shut, kept across relaunches
 function post(m){ try { webkit.messageHandlers.mc.postMessage(m) } catch {} }
 const unpick = () => { mc.pick([]); post({cmd: "unpick"}) };  // the app clears them in every window
 window.onerror = (m, src, line, col, e) => post({cmd: "error", m: `${m} @${line}`, name: e?.name || "Error", line, col});  // into the app's log (the diag trail keeps name/line/col only)
@@ -2875,15 +2882,51 @@ function fsCur(p){  // where it is on its own lifecycle, never all done unless i
 const FS_COL = {mr_open:"MR", no_conflicts:"Conflicts", reviewed:"Review", review_bot:"Bot", ready:"Undraft", approved:"Approval", tried:"Try out", deploy:"Deploy"};
 const fsCol = k => HEXSUB[k] || FS_COL[k] || cap(String(k).replace(/_/g, " "));  // a matrix column's head: the hex's one word, else a short name
 const fsRank = p => asking(p) || p.state === "needs" || p.state === "raised" ? 0 : p.state === "crashed" ? 1 : p.state === "done" ? 3 : 2;  // asks first, then crashes (fsNeeds counts both), finished last
-function fsGroup(xs, first){  // one lifecycle's rows under its own column heads: who is at which step, and how many are there
-  const {steps, n} = fsCur(xs[0]), at = steps.map(() => 0);
-  for (const p of xs) { const c = fsCur(p); if (!c.done && !c.off && n) at[c.cur]++ }  // a dot off the lifecycle is a guess: it counts nowhere
-  const who = [...new Set(xs.map(repoOf).filter(Boolean))].join(", ") || "Workspaces";
-  return h("section", {class: "fssec" + (n ? "" : " fs0"), "aria-label": n ? `${who}: ${steps.map(fsCol).join(", ")}` : who, style: `--fsn:${n}`},  // its steps tell two groups of one repo apart; the heads are aria-hidden
-    h("div", {class: "fsgh"}, h("h3", {title: who}, h("b", {}, who), h("span", {}, String(xs.length))),
-      n ? h("div", {class: "fscols", "aria-hidden": "true"}, steps.map((k, j) => h("span", {title: STEP_GOALS[k] || fsCol(k)}, h("b", {}, fsCol(k)), h("i", {}, at[j] ? String(at[j]) : "")))) : null,
-      h("span", {class: "fsghn", "aria-hidden": "true"}, "Now")),
-    xs.map(p => fsRow(p, p === first)));
+// the stage groups' order: every row's own lifecycle merged (a step one adds goes after the step before it there), then the usual order for steps
+// no row lists (your review after threads). Rows come from this host and its peers, each on its own lifecycle
+const FS_CANON = ["freeform", "mr_open", "ci_green", "no_conflicts", "verified", "reviewed", "tried", "review_bot", "milestone", "ready", "threads", "review", "approved", "merge", "deploy"];
+function fsStepOrder(ps){
+  const order = [];
+  for (const steps of [...ps.map(p => arr(p.steps)), FS_CANON]) {
+    let at = -1;
+    for (const st of steps) {
+      if (typeof st !== "string" || !st || st === "done") continue;
+      const k = order.indexOf(st);
+      if (k >= 0) at = k; else order.splice(++at, 0, st);
+    }
+  }
+  return order;
+}
+function fsStage(p){  // a row's one group: waiting on you wins over its stage; then done; else the step its dot is at (off its lifecycle, the step it says)
+  if (fsNeeds(p)) return "needs";
+  if (p.state === "done") return "done";
+  const {steps, n, cur, off} = fsCur(p), st = String(p.step || "");
+  return "step:" + (n && (!off || st === "done") ? steps[cur] : st === "done" ? "" : st);  // past its end, not done yet: at its last step
+}
+function fsStages(ps){  // [{key, title, rows}]: needs you on top, then the lifecycle's steps in order, done at the bottom; none empty
+  const by = new Map();
+  for (const p of ps) { const k = fsStage(p); by.has(k) || by.set(k, []); by.get(k).push(p) }
+  const order = fsStepOrder(ps), rank = k => k === "needs" ? -2 : k === "done" ? 1e9 : (i => i >= 0 ? i : order.length)(order.indexOf(k.slice(5)));  // a step nobody lists: after the known ones
+  const name = st => !st ? "Other" : st === "freeform" ? "Goal" : STEP_NAMES[st] || STEP_GOALS[st] || cap(st.replace(/_/g, " "));
+  return [...by.entries()].map(([key, rows], i) => ({key, rows, i, title: key === "needs" ? "Needs you" : key === "done" ? "Done" : name(key.slice(5))}))
+    .sort((a, b) => rank(a.key) - rank(b.key) || a.i - b.i);
+}
+function fsFold(key){  // fold a group shut, or open it again: kept through refreshes and relaunches
+  if (ui.fsFold.has(key)) ui.fsFold.delete(key); else ui.fsFold.add(key);
+  localSet("fsFold", JSON.stringify([...ui.fsFold]));
+  renderMain();  // renderMain gives the header its keys back, by id
+}
+function fsGroup(g, first){  // one stage's rows. One lifecycle among them: its steps head the columns, with how many are at each; mixed, each row says its own step
+  const xs = g.rows, ls = new Set(xs.map(p => arr(p.steps).join(" "))), one = ls.size === 1, n = Math.max(...xs.map(p => arr(p.steps).length));
+  const steps = arr(xs[0].steps), at = steps.map(() => 0), shut = ui.fsFold.has(g.key), id = cssId(g.key), c = xs.length;
+  if (one) for (const p of xs) { const q = fsCur(p); if (!q.done && !q.off && n) at[q.cur]++ }  // a dot off the lifecycle is a guess: it counts nowhere
+  return h("section", {class: "fssec" + (n ? "" : " fs0") + (one && n ? " mx" : "") + (shut ? " shut" : ""), "aria-label": g.title, "data-g": g.key, style: `--fsn:${n}`},
+    h("div", {class: "fsgh"}, h("h3", {}, h("button", {type: "button", id: "fsgt-" + id, class: "fsgt", "aria-expanded": String(!shut), "aria-controls": "fsgb-" + id,
+        title: `${shut ? "Show" : "Hide"} ${g.title}`, onclick: () => fsFold(g.key)},
+      icon(shut ? "chevron-right" : "chevron-down", 14), h("b", {}, g.title), h("span", {class: "fsgc" + (g.key === "needs" ? " asks" : ""), title: `${c} workspace${c === 1 ? "" : "s"}`}, String(c)))),
+      one && n && !shut ? h("div", {class: "fscols", "aria-hidden": "true"}, steps.map((k, j) => h("span", {title: STEP_GOALS[k] || fsCol(k)}, h("b", {}, fsCol(k)), h("i", {}, at[j] ? String(at[j]) : "")))) : null,
+      shut ? null : h("span", {class: "fsghn", "aria-hidden": "true"}, "Now")),
+    h("div", {id: "fsgb-" + id, class: "fsgb", hidden: shut}, shut ? null : xs.map(p => fsRow(p, p === first))));
 }
 function fsRow(p, primary){
   const sel = ui.fsSel === p.name, {steps, n, done, cur, off} = fsCur(p), g = fsGlyph(p), now = fsNow(p);
@@ -2899,7 +2942,7 @@ function fsRow(p, primary){
     h("span", {class: "fsgl s-" + g[1], role: "img", "aria-label": g[2], title: g[2]}, icon(g[0], 16, "")),
     h("div", {class: "fsws"}, h("b", {title: p.name}, p.name), fsWhere(p) ? h("span", {class: "muted"}, fsWhere(p)) : null),
     h("span", {class: "fsnow", title: now}, now),
-    h("div", {class: "fslc"}, n ? h("div", {class: "fsseg", "aria-hidden": "true"}, steps.map((_, k) => h("span", {class: k < cur ? "d" : k === cur ? "c s-" + g[1] : null}))) : null,
+    h("div", {class: "fslc"}, n ? h("div", {class: "fsseg", "aria-hidden": "true", style: `--fsn:${n}`}, steps.map((_, k) => h("span", {class: k < cur ? "d" : k === cur ? "c s-" + g[1] : null}))) : null,
       (t => h("small", {title: t, class: off ? "off" : null}, t))(n && !done ? `${step} · ${cur + 1} of ${n}` : step)),
     h("span", {class: "fsage", title: since ? `In full send for ${since}` : null}, since),
     h("div", {class: "fsact"}, fsGo(p, primary),
@@ -2982,12 +3025,14 @@ function renderFullSend(main){
     h("div", {class: "fsempty"}, icon("bolt", 20, "ehx"), h("h2", {}, "Nothing in full send"),
       h("p", {}, "Drag a workspace onto Full send, or turn it on from its page. Chief drives it to merge and asks you only when it has to."),
       h("button", {type: "button", class: "btn", onclick: () => toView("overview")}, "Go to Overview")))));
-  const order = ps.slice().sort((a, b) => byMatch(a, b) || fsRank(a) - fsRank(b)), groups = new Map(), first = order.find(fsNeeds);  // a stable sort: the snapshot's order within a rank
-  for (const p of order) { const k = arr(p.steps).join(" "); groups.has(k) || groups.set(k, []); groups.get(k).push(p) }  // the group with the first ask leads
-  if (searching() && order.length) SEARCH.top = order[0].name;  // its group leads, and it leads the group
+  const order = ps.slice().sort((a, b) => byMatch(a, b) || fsRank(a) - fsRank(b)), first = order.find(fsNeeds), gs = fsStages(order);  // a stable sort: the snapshot's order within a rank, so asks lead crashes
+  if (searching()) {  // a search: the best match's group first, and first in it; Enter's is the first row a folded group doesn't hide
+    gs.sort((a, b) => order.indexOf(a.rows[0]) - order.indexOf(b.rows[0]));
+    SEARCH.top = gs.find(g => !ui.fsFold.has(g.key))?.rows[0].name || null;
+  }
   main.append(h("div", {class: "fsv", "data-k": `${ui.fsSel || ""}\n${ui.fsFilter}`},
     h("div", {class: "fsmain"}, head, h("div", {class: "fstw"},
-      [...groups.values()].map(xs => fsGroup(xs, first)),  // the first that needs you holds the view's one primary (§10.7)
+      gs.map(g => fsGroup(g, first)),  // the first that needs you holds the view's one primary (§10.7)
       ps.length ? null : h("p", {class: "fsnone"}, "Nothing matches the search"))),
     fsPanel(all)));
 }
