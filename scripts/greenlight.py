@@ -873,14 +873,12 @@ def _repo_prompt_entry(project, kind):
     if not ok:
         UNTRUSTED[snap["repo"]] = snap
         return None
-    text = snap["files"][rel].strip()
-    return (Path(snap["repo"]) / rel, text) if text else None
+    return snap["files"][rel].strip() or None
 
 
 def repo_prompt(project, kind):
     """The main checkout's .greenlight/prompts/<kind>.md when you trust its playbook, else None (behind the same gate)."""
-    found = _repo_prompt_entry(project, kind)
-    return found[1] if found else None
+    return _repo_prompt_entry(project, kind)
 
 
 def warn_untrusted():
