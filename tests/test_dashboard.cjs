@@ -1509,9 +1509,9 @@ test("full send: a step off the lifecycle, or past its end, still shows the pill
   assert.deepEqual(await marks("plan-c"), ["d", "d", "d", "Done", "Done"], "a done one is all done");
   assert.ok(await page.$eval(".fsrow[data-fs='plan-c'] .fslc small", e => e.getBoundingClientRect().width) <= 1, "a done row's all-done rail still repeats Done beside it");
   assert.deepEqual(await page.$$eval(".fssec", es => es.map(e => [e.querySelector("h3").textContent, [...e.querySelectorAll(".fsrow")].map(r => r.dataset.fs)])),
-    [["widgets2", ["plan-b", "plan-c"]]], "one lifecycle isn't one group with the one that needs you first");
+    [["Needs you1", ["plan-b"]], ["Done1", ["plan-c"]]], "the one that needs you isn't on top, or done isn't at the bottom");
 });
-test("full send: rows group by lifecycle under their own column heads; the heads count who is at each step and line up with the rails", async page => {
+test("full send: rows group by stage; a group on one lifecycle keeps its column heads, which count who is at each step and line up with the rails", async page => {
   const A = ["mr_open", "ci_green", "verified", "merge"], s = fsSnap();
   Object.assign(s.pucks[0], {full_send: true, steps: A, step_index: 2, step: "verified"});  // plan-a needs you
   Object.assign(s.pucks[1], {full_send: true, steps: ["mr_open", "ci_green", "merge"], step_index: 1, step: "ci_green", project: "octo/greenlight"});
@@ -1520,21 +1520,24 @@ test("full send: rows group by lifecycle under their own column heads; the heads
   s.pucks.unshift(s.pucks.pop());  // the done one first in the snapshot: it still goes last
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
   const groups = () => page.$$eval(".fssec", es => es.map(e => [e.querySelector("h3").textContent, [...e.querySelectorAll(".fsrow")].map(r => r.dataset.fs)]));
-  assert.deepEqual(await groups(), [["widgets3", ["plan-a", "plan-c", "plan-d"]], ["greenlight1", ["plan-b"]]], "not one group per lifecycle, the ask's first, needs you, working, done");
+  assert.deepEqual(await groups(), [["Needs you1", ["plan-a"]], ["CI pending2", ["plan-b", "plan-c"]], ["Done1", ["plan-d"]]], "not needs you, the stages, then done (the snapshot put done first)");
   assert.ok(await page.isVisible(".fssec .fscols"), "a wide pane draws no column heads");
-  assert.deepEqual(await page.$$eval(".fssec", es => es.map(e => e.getAttribute("aria-label"))), ["widgets: MR, CI, Verify, Merge", "greenlight: MR, CI, Merge"], "a screen reader can't tell one lifecycle's group from another's");
+  assert.deepEqual(await page.$$eval(".fssec", es => es.map(e => e.getAttribute("aria-label"))), ["Needs you", "CI pending", "Done"], "a screen reader can't tell the groups apart");
   const heads = await page.$$eval(".fssec", es => es.map(e => [...e.querySelectorAll(".fscols span")].map(c => [c.querySelector("b").textContent, c.querySelector("i").textContent, c.title])));
-  assert.deepEqual(heads, [[["MR", "", "MR open"], ["CI", "1", "CI green"], ["Verify", "1", "Verified"], ["Merge", "", "Merge"]], [["MR", "", "MR open"], ["CI", "1", "CI green"], ["Merge", "", "Merge"]]], "the heads miscount who is at each step (done counts nowhere)");
+  assert.deepEqual(heads, [[["MR", "", "MR open"], ["CI", "", "CI green"], ["Verify", "1", "Verified"], ["Merge", "", "Merge"]], [],
+    [["MR", "", "MR open"], ["CI", "", "CI green"], ["Verify", "", "Verified"], ["Merge", "", "Merge"]]], "the heads miscount who is at each step (done counts nowhere), or a group of two lifecycles has one's heads");
+  assert.deepEqual(await page.$$eval(".fssec[data-g='step:ci_green'] .fslc small", es => es.map(e => [e.textContent, e.getBoundingClientRect().width > 1])),
+    [["CI pending · 2 of 3", true], ["CI pending · 2 of 4", true]], "two lifecycles under no heads: a row doesn't say its own step");
   assert.match(await page.getAttribute("#fsans-plan-a", "class"), /\bprimary\b/, "the first that needs you lost the view's primary");
   const mid = async q => { const b = await page.locator(q).boundingBox(); return b.x + b.width / 2 };
   assert.ok(Math.abs(await mid(".fssec:first-child .fscols span:nth-child(3)") - await mid(".fsrow[data-fs='plan-a'] .fsseg span:nth-child(3)")) < 1, "the Verify head isn't over plan-a's dot");
-  assert.ok(Math.abs(await mid(".fssec:first-child .fscols span:nth-child(2)") - await mid(".fsrow[data-fs='plan-d'] .fsseg span:nth-child(2)")) < 1, "the rows of a group don't share columns");
+  assert.ok(Math.abs(await mid(".fssec[data-g='done'] .fscols span:nth-child(2)") - await mid(".fsrow[data-fs='plan-d'] .fsseg span:nth-child(2)")) < 1, "the rows of a group don't share columns");
   assert.ok(await page.isVisible(".fsrow[data-fs='plan-a'] .fsgl"), "the row lost its status glyph");
   assert.equal(await page.textContent(".fsrow[data-fs='plan-a'] .fslc small"), "Verify · 3 of 4", "a screen reader lost the step");
   await page.setViewportSize({width: 760, height: 900}); await page.waitForTimeout(120);  // narrow: each row's own bar and step, a group's name alone
   assert.equal(await page.isVisible(".fssec .fscols"), false, "a narrow pane still draws the matrix");
   assert.ok(await page.isVisible(".fsrow[data-fs='plan-a'] .fslc small"), "a narrow row lost its step");
-  assert.deepEqual(await groups(), [["widgets3", ["plan-a", "plan-c", "plan-d"]], ["greenlight1", ["plan-b"]]]);
+  assert.deepEqual(await groups(), [["Needs you1", ["plan-a"]], ["CI pending2", ["plan-b", "plan-c"]], ["Done1", ["plan-d"]]]);
   assert.deepEqual(page._errs || [], []);
 });
 test("full send: stage matrix keeps Now readable on 8-10 step lifecycles, draws clean first/last and selected rails, separates head labels, and titles reviewed", async page => {
@@ -1626,13 +1629,13 @@ test("full send: an ask outranks a crash before it in the snapshot, in its group
   s.pucks = [crash, ...s.pucks];  // the crash first in the snapshot
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
   const rows = () => page.$$eval(".fssec", es => es.map(e => [...e.querySelectorAll(".fsrow")].map(r => r.dataset.fs)));
-  assert.deepEqual(await rows(), [["plan-a", "crash-x", "plan-c"]], "same group: the crash sorts ahead of the ask");
+  assert.deepEqual(await rows(), [["plan-a", "crash-x"], ["plan-c"]], "in Needs you: the crash sorts ahead of the ask");
   assert.match(await page.getAttribute("#fsans-plan-a", "class"), /\bprimary\b/, "the ask lost the view's primary to the crash");
   assert.doesNotMatch(await page.getAttribute("#fsans-crash-x", "class"), /\bprimary\b/, "two primaries");
   s.pucks[1].steps = B; s.pucks[1].step = "verified";  // the ask on its own lifecycle, after the crash's group in the snapshot
   await page.evaluate(s => mc.update({...s, ts: 2}), s);
-  assert.deepEqual(await rows(), [["plan-a"], ["crash-x", "plan-c"]], "across groups: the crash's group leads the ask's");
-  assert.match(await page.getAttribute("#fsans-plan-a", "class"), /\bprimary\b/, "across groups, the ask lost the primary");
+  assert.deepEqual(await rows(), [["plan-a", "crash-x"], ["plan-c"]], "across lifecycles: the ask and the crash left Needs you, or the crash leads");
+  assert.match(await page.getAttribute("#fsans-plan-a", "class"), /\bprimary\b/, "across lifecycles, the ask lost the primary");
   await page.click("#fsans-plan-a");  // its Answer is the one the view leads with, and it goes down to the agent's session (issue 421)
   assert.deepEqual((await posts(page, "basement")).map(m => m.path), ["/w/plan-a"], "Answer didn't go to its Basement session");
   assert.deepEqual(page._errs || [], []);
@@ -1694,15 +1697,17 @@ test("full send: a long matrix keeps the view in place, ↑ never parks a row un
   const off = await page.$eval(".fsrow[data-fs='w24'] .fslc small", e => ({w: e.getBoundingClientRect().width, clip: getComputedStyle(e).clip, text: e.textContent}));
   assert.ok(off.w > 1 && !/rect/.test(off.clip), `a row off its lifecycle hides the only text that says where it is (${JSON.stringify(off)})`);
   assert.match(off.text, /^Threads\b/);
-  assert.deepEqual(await page.$$eval(".fssec:first-child .fscols i", es => es.map(e => e.textContent)), ["5", "6", "6", "6"], "a row off its lifecycle, or past its end, counts at the step its dot guesses");
+  assert.deepEqual(await page.$$eval(".fssec", es => es.map(e => [e.dataset.g, e.querySelectorAll(".fsrow").length, [...e.querySelectorAll(".fscols i")].map(i => i.textContent).join(",")])),
+    [["needs", 1, ",,,"], ["step:mr_open", 5, "5,,,"], ["step:ci_green", 6, ",6,,"], ["step:verified", 6, ",,6,"], ["step:merge", 7, ",,,6"]],
+    "a row past its end isn't at its last step, or its guessed dot counts (the ask's, off its lifecycle, counts nowhere)");
   const past = await page.$eval(".fsrow[data-fs='w20'] .fslc small", e => ({w: e.getBoundingClientRect().width, text: e.textContent}));
   assert.ok(past.w > 1, `a row past its lifecycle's end hides the only text that says where it is (${JSON.stringify(past)})`);
   assert.equal(past.text, "Done · 4 of 4");
   for (const w of ["w0", "w1"]) assert.ok(await page.$eval(`.fsrow[data-fs='${w}'] .fslc small`, e => e.getBoundingClientRect().width) <= 1, `${w}, on its lifecycle, still repeats its column head`);
 
-  const h3 = await page.$eval(".fssec .fsgh h3", e => { const b = e.getBoundingClientRect(), n = e.querySelector("span"), c = n.getBoundingClientRect(); return {right: b.right, cl: c.left, cr: c.right, text: n.textContent} });
-  assert.equal(h3.text, "25");
-  assert.ok(h3.cl >= 0 && h3.cr <= h3.right + 0.5, `a long group head clips its count (${JSON.stringify(h3)})`);
+  const h3s = await page.$$eval(".fssec .fsgh h3", es => es.map(e => { const b = e.getBoundingClientRect(), n = e.querySelector(".fsgc"), c = n.getBoundingClientRect(); return {right: b.right, cl: c.left, cr: c.right, text: n.textContent} }));
+  assert.deepEqual(h3s.map(h => h.text), ["1", "5", "6", "6", "7"]);
+  for (const h3 of h3s) assert.ok(h3.cl >= 0 && h3.cr <= h3.right + 0.5, `a group head clips its count (${JSON.stringify(h3)})`);
 
   await page.locator(".fsrow").last().focus();
   await page.$eval(".fstw", e => { e.scrollTop = e.scrollHeight });
@@ -1738,6 +1743,164 @@ test("full send: a ping lifts only its own host's workspace: a same-named twin o
   await page.click("#bar .seg button[data-view=fullsend]");
   assert.equal(await page.textContent("#fsans-plan-c"), "Answer");
   assert.deepEqual(page._errs || [], []);
+});
+const fsStageSnap = () => {  // nine of Chief's rows from two hosts with their own lifecycles, one per stage and then some
+  const s = fsSnap(), now = Math.floor(Date.now() / 1000);
+  const fs = (name, o) => ({...puck(name, name, "working"), full_send: true, full_send_since: now - 600, sig: name + (o.step || ""), ...o});
+  const box = ["mr_open", "ci_green", "merge"], mac = ["mr_open", "ci_green", "verified", "reviewed", "merge"];  // the peer's lifecycle adds two steps the box's doesn't have
+  s.pucks = [
+    fs("box-merge", {host: "box", steps: box, step: "merge", step_index: 2}),
+    fs("mac-done", {host: "mac", steps: mac, step: "merge", step_index: 5, state: "done"}),
+    fs("box-ci", {host: "box", steps: box, step: "ci_green", step_index: 1}),
+    fs("mac-verify", {host: "mac", steps: mac, step: "verified", step_index: 2}),
+    fs("mac-ask", {host: "mac", steps: mac, step: "reviewed", step_index: 3, agent: {...puck("x", "x", "waiting").agent}}),  // its agent asks: needs you, not Reviewed
+    fs("box-needs", {host: "box", steps: box, step: "ci_green", step_index: 1, state: "needs"}),  // Chief asks
+    fs("mac-ci", {host: "mac", steps: mac, step: "ci_green", step_index: 1}),
+    fs("box-goal", {host: "box", steps: [], step: "freeform"}),
+    fs("mac-odd", {host: "mac", steps: mac, step: "cleanup_ws", step_index: null})];  // a step its lifecycle doesn't list (dash.py sends no index)
+  return s;
+};
+const fsHeads = page => page.$$eval(".fssec", es => es.map(e => [e.querySelector(".fsgt b").textContent, e.querySelector(".fsgc").textContent, [...e.querySelectorAll(".fsrow")].map(r => r.dataset.fs).join(",")]));
+test("full send: rows group by stage: needs you on top, the merged lifecycles' steps in order, done at the bottom, no empty group", async page => {
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, fsStageSnap());
+  assert.deepEqual(await fsHeads(page), [
+    ["Needs you", "2", "mac-ask,box-needs"],  // waiting on you wins over the stage, whichever host
+    ["Goal", "1", "box-goal"],
+    ["CI pending", "2", "box-ci,mac-ci"],  // one group across both hosts
+    ["Verify", "1", "mac-verify"],  // the peer's own step, between the steps around it there
+    ["Merge", "1", "box-merge"],
+    ["Cleanup ws", "1", "mac-odd"],  // off every lifecycle: after the known steps
+    ["Done", "1", "mac-done"]]);
+  assert.equal(await page.locator(".fssec[data-g='step:mr_open'], .fssec[data-g='step:reviewed']").count(), 0, "an empty group shows");
+  assert.equal(await page.getAttribute(".fssec[data-g='needs'] .fsgc", "class"), "fsgc asks", "the needs count isn't the attention badge");
+  assert.match(await page.getAttribute("#fsans-mac-ask", "class"), /\bprimary\b/, "the top row that needs you lost the view's primary");
+  assert.equal(await page.locator(".fsrow .btn.primary").count(), 1);
+  // the merged order doesn't hang on which host's rows come first
+  const r = await page.evaluate(s => { mc.update({...s, ts: 3, pucks: s.pucks.slice().reverse()}); return [...document.querySelectorAll(".fssec .fsgt b")].map(e => e.textContent) }, fsStageSnap());
+  assert.deepEqual(r, ["Needs you", "Goal", "CI pending", "Verify", "Merge", "Cleanup ws", "Done"]);
+  // a stage empties: its group goes; the asking row answered: back to its stage
+  const s2 = fsStageSnap(); s2.pucks = s2.pucks.filter(p => p.name !== "mac-verify"); s2.pucks[3].agent = {...s2.pucks[3].agent, state: "working"}; s2.pucks[3].sig += "w";
+  await page.evaluate(s => mc.update({...s, ts: 4}), s2);
+  assert.deepEqual((await fsHeads(page)).map(g => g[0] + g[1]), ["Needs you1", "Goal1", "CI pending2", "Reviewed1", "Merge1", "Cleanup ws1", "Done1"]);
+  assert.deepEqual(await page.evaluate(() => fsStepOrder([{steps: ["a", "c"]}, {steps: ["a", "b", "c", "d"]}]).filter(k => k.length === 1)), ["a", "b", "c", "d"], "two lifecycles don't merge in order");
+});
+test("full send: a search puts the best match's group first, and Enter skips a folded group's rows", async page => {
+  const s = fsStageSnap(), m = s.pucks.find(p => p.name === "box-merge");
+  Object.assign(m, {name: "kraken-merge", path: "/w/kraken-merge", sig: "kraken"}); s.pucks.find(p => p.name === "mac-ask").goal = "Feed the kraken later";
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  await page.fill("#q", "kraken");
+  assert.deepEqual(await fsHeads(page), [["Merge", "1", "kraken-merge"], ["Needs you", "1", "mac-ask"]], "the name's hit lost the lead to the fixed group order");
+  await page.press("#q", "Enter");
+  assert.equal(await page.evaluate(() => ui.fsSel), "kraken-merge");
+  await page.click("#fsgt-step_3a_merge");  // fold the best match's group: Enter takes the first row it can show
+  await page.focus("#q"); await page.press("#q", "Enter");
+  assert.equal(await page.evaluate(() => ui.fsSel), "mac-ask", "Enter picked a row its folded group hides");
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.fs), "mac-ask");
+  await page.click("#fsgt-needs"); await page.focus("#q"); await page.press("#q", "Enter");
+  assert.equal(await page.evaluate(() => ui.fsSel), "mac-ask", "every group folded: Enter still picked a hidden row");
+  assert.deepEqual(await page.$$eval(".fsgt", bs => bs.map(b => b.getAttribute("aria-expanded"))), ["false", "false"], "every group folded: Enter opened one to pick its row");
+  await page.fill("#q", "");
+  assert.deepEqual((await fsHeads(page)).map(g => g[0]), ["Needs you", "Goal", "CI pending", "Verify", "Merge", "Cleanup ws", "Done"], "the search's order outlived it");
+  assert.deepEqual(page._errs, []);
+});
+test("full send: every group folds from its header, keeps its count shut, and stays folded across a refresh and a relaunch", async page => {
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, fsStageSnap());
+  const tog = "#fsgt-step_3a_ci_5f_green";
+  assert.equal(await page.getAttribute(tog, "aria-expanded"), "true", "open by default");
+  assert.equal(await page.getAttribute(tog, "aria-controls"), "fsgb-step_3a_ci_5f_green");
+  await page.click(tog);
+  assert.equal(await page.getAttribute(tog, "aria-expanded"), "false");
+  assert.equal(await page.locator(".fssec[data-g='step:ci_green'] .fsrow").count(), 0, "a folded group still shows its rows");
+  assert.equal(await page.textContent(".fssec[data-g='step:ci_green'] .fsgc"), "2", "folded, it lost its count");
+  assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage.getItem("fsFold"))), ["step:ci_green"]);
+  assert.equal(await page.evaluate(() => document.activeElement.id), "fsgt-step_3a_ci_5f_green", "the header lost the keys");
+  await page.focus("#fsgt-done"); await page.keyboard.press("Enter");  // the keyboard folds one too, and done can fold
+  assert.equal(await page.getAttribute("#fsgt-done", "aria-expanded"), "false");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "fsgt-done");
+  await page.keyboard.press(" ");  // Space opens it again
+  assert.equal(await page.getAttribute("#fsgt-done", "aria-expanded"), "true", "Space didn't open it");
+  // ↑/↓ skip a folded group's rows
+  await page.focus(".fsrow[data-fs='box-goal']"); await page.keyboard.press("ArrowDown");
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.fs), "mac-verify", "↓ didn't skip the folded group");
+  // a live refresh: still folded, the counts follow the snapshot
+  const s = fsStageSnap(); s.pucks.push({...s.pucks[2], name: "box-ci2", sig: "ci2"});
+  await page.evaluate(s => mc.update({...s, ts: 5}), s);
+  assert.equal(await page.getAttribute(tog, "aria-expanded"), "false", "a refresh opened it");
+  assert.equal(await page.textContent(".fssec[data-g='step:ci_green'] .fsgc"), "3");
+  assert.equal(await page.locator(".fssec[data-g='step:ci_green'] .fsrow").count(), 0);
+  const p2 = await boot(page.context().browser(), {view: "fullsend", fsFold: JSON.stringify(["step:ci_green", "needs", 7])});  // a relaunch; a junk entry is dropped
+  try {
+    await p2.evaluate(s => mc.update(s), fsStageSnap());
+    assert.deepEqual(await p2.$$eval(".fssec", es => es.filter(e => e.classList.contains("shut")).map(e => e.dataset.g)), ["step:ci_green"], "a relaunch opened it, or kept Needs you shut");
+    assert.equal(await p2.locator(".fssec[data-g='needs'] .fsrow").count(), 2, "an old fold hides new asks after a relaunch");  // Needs you folds for the session only
+    await p2.click("#fsgt-needs");
+    assert.deepEqual(JSON.parse(await p2.evaluate(() => localStorage.getItem("fsFold"))), ["step:ci_green", "needs"]);
+    assert.equal(await p2.locator(".fssec[data-g='needs'] .fsrow").count(), 0);
+    assert.deepEqual(p2._errs, []);
+  } finally { await p2.close() }
+  const p3 = await boot(page.context().browser(), {view: "fullsend", fsFold: "{not json"});  // a broken store: every group opens, nothing throws
+  try {
+    await p3.evaluate(s => mc.update(s), fsStageSnap());
+    assert.equal(await p3.locator(".fssec").count(), 7);
+    assert.equal(await p3.locator(".fssec.shut").count(), 0, "a broken store folded a group");
+    assert.deepEqual(p3._errs, []);
+  } finally { await p3.close() }
+});
+test("full send: a row folded away (or its button) keeps the keys on its group's header, Escape from its log too, and picking it from the log opens its group", async page => {
+  const s = fsStageSnap(); s.pucks.find(p => p.name === "box-ci").activity = [{ts: 1, kind: "dispatch", summary: "Sent an agent to fix CI"}];
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  await page.click("#fsgt-needs");  // Needs you shut
+  await page.focus(".fsrow[data-fs='box-ci']");
+  const s2 = structuredClone(s), ci = s2.pucks.find(p => p.name === "box-ci"); ci.state = "needs"; ci.sig += "n";  // Chief asks about the focused row: it moves into the folded group
+  await page.evaluate(s => mc.update({...s, ts: 6}), s2);
+  assert.equal(await page.locator(".fsrow[data-fs='box-ci']").count(), 0);
+  assert.equal(await page.evaluate(() => document.activeElement.id), "fsgt-needs", "a refresh dropped the keys to the page");
+  await page.keyboard.press("Enter");  // the keys still work from there
+  assert.equal(await page.getAttribute("#fsgt-needs", "aria-expanded"), "true");
+  await page.click("#fsgt-needs");  // shut again; pick the row from Chief's moves
+  await page.focus(".fse .fswsl"); await page.keyboard.press("Enter");
+  assert.equal(await page.textContent(".fslog h3"), "box-ci");
+  assert.equal(await page.getAttribute("#fsgt-needs", "aria-expanded"), "true", "the picked row stayed folded away");
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.fs), "box-ci");
+  assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage.getItem("fsFold"))), []);
+  await page.click("#fsgt-needs");  // folded with the row selected: Escape gives the keys to the header
+  await page.focus("#fsgt-needs"); await page.keyboard.press("Escape");
+  assert.equal(await page.textContent(".fslog h3"), "Chief's moves");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "fsgt-needs");
+  await page.focus("#fsret-mac-ci");  // a row's own button had the keys when its row folded away: they go to the header too
+  const s3 = structuredClone(s2), mci = s3.pucks.find(p => p.name === "mac-ci"); mci.state = "needs"; mci.sig += "n";
+  await page.evaluate(s => mc.update({...s, ts: 7}), s3);
+  assert.equal(await page.evaluate(() => document.activeElement.id), "fsgt-needs", "a folded row's button dropped the keys to the page");
+  await page.focus("#fsans-box-merge");  // its Jump goes (no worktree), the row stays: the row takes the keys, not its group's header
+  const s4 = structuredClone(s3); delete s4.pucks.find(p => p.name === "box-merge").path; s4.pucks.find(p => p.name === "box-merge").sig += "p";
+  await page.evaluate(s => mc.update({...s, ts: 8}), s4);
+  assert.equal(await page.evaluate(() => document.activeElement.id), "fs-box-merge", "a button that went handed the keys past its row");
+  await page.keyboard.press("Enter");  // its log open, the keys in the log, then its group folds: Escape gives them to the header
+  assert.equal(await page.textContent(".fslog h3"), "box-merge");
+  await page.click("#fsgt-step_3a_merge");
+  await page.focus("#fsf-all"); await page.keyboard.press("Escape");
+  assert.equal(await page.textContent(".fslog h3"), "Chief's moves");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "fsgt-step_3a_merge", "Escape from a folded row's log dropped the keys");
+});
+test("full send: the stage groups' order holds whoever comes first or asks; a lifecycle with no steps has one Goal group", async page => {
+  const now = Math.floor(Date.now() / 1000), fs = (name, o) => ({...puck(name, name, "working"), full_send: true, full_send_since: now - 600, sig: name, ...o});
+  const g = ["mr_open", "ci_green", "no_conflicts", "reviewed", "verified", "ready", "threads", "merge"], t = ["mr_open", "ci_green", "no_conflicts", "review_bot", "milestone", "ready", "merge"];  // two lifecycles add different steps after no_conflicts
+  const rows = [fs("g-rev", {steps: g, step: "reviewed", step_index: 3}), fs("g-ver", {steps: g, step: "verified", step_index: 4}),
+    fs("t-bot", {steps: t, step: "review_bot", step_index: 3}), fs("t-ms", {steps: t, step: "milestone", step_index: 4}), fs("t-merge", {steps: t, step: "merge", step_index: 6}),
+    fs("g-park", {steps: g, step: "parked", step_index: null}), fs("t-auto", {steps: t, step: "automation", step_index: null}), fs("g-none", {steps: g, step: "", step_index: null})];  // steps no lifecycle lists, and none at all
+  let ts = 10; const heads = ps => page.evaluate(s => { mc.update(s); return [...document.querySelectorAll(".fssec .fsgt b")].map(e => e.textContent) }, {...fsSnap(), ts: ts++, pucks: ps});
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, fsSnap());
+  const want = await heads(rows);
+  assert.deepEqual(await heads(rows.slice().reverse()), want, "the other repo's rows first moved the groups");
+  assert.deepEqual(want.slice(-3), ["Automation", "Parked", "Other"], "steps nobody lists: by name, then Other");
+  const ask = rows.map(p => p.name === "t-merge" ? {...p, agent: {...puck("x", "x", "waiting").agent}, sig: "a"} : p);
+  assert.deepEqual(await heads(ask), ["Needs you", ...want.filter(h => h !== "Merge")], "a row starting to ask moved another repo's groups");
+  const [x, y] = await page.evaluate(([a, b]) => [fsStepOrder([{steps: a}, {steps: b}]), fsStepOrder([{steps: b}, {steps: a}])].map(o => o.join()), [g, t]);
+  assert.equal(x, y, "the two lifecycles' merge depends on their order");
+  const [u, v] = await page.evaluate(() => [fsStepOrder([{steps: ["m", "x", "z"]}, {steps: ["m", "y", "z"]}]), fsStepOrder([{steps: ["m", "y", "z"]}, {steps: ["m", "x", "z"]}])].map(o => o.join()));
+  assert.equal(u, v, "two lifecycles of one length merge by which comes first");
+  // no lifecycle steps: no goal yet, on it, or reached with its agent still working, all one Goal group
+  assert.deepEqual(await heads(["goal", "freeform", "done"].map(st => fs("ff-" + st, {steps: [], step: st, step_index: null}))), ["Goal"]);
 });
 test("full send: Chief's own question (a ping, its agent not waiting) badges the segment, counts in the title, and Answer opens it", async page => {
   await page.evaluate(s => { mc.update(s); mc.bell(1, false, [{id: "q1", text: "Rebase onto main or merge it?", options: ["Rebase", "Merge"], ws: ["plan-c"], ts: 1}]) }, fsSnap());
@@ -2955,6 +3118,32 @@ test("full send: a heading that wraps never squeezes the rows under their least:
   await page.click(".fsrow .btn.primary", {trial: true, timeout: 2000});  // a real click would land: not cut off, nothing over it
   await page.click("#q"); await page.keyboard.press("ControlOrMeta+a"); await page.keyboard.press("Backspace");
   assert.deepEqual(await geo(), g1, "the search cleared: the log has its height back");
+  assert.deepEqual(page._errs, []);
+});
+
+test("full send: wide, with the log dragged to the top, the first group's head and a whole first row still show, whatever the group: mixed, one lifecycle, Goal only, a step off it; ↓ and ↑ keep every row whole", async page => {
+  await resizeTo(page, 1300, 600);
+  let ts = 10; const s = fsStageSnap(), only = (...ns) => ({...s, ts: ++ts, pucks: s.pucks.filter(p => ns.includes(p.name))});
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  const grip = await page.locator("#fs-grip").boundingBox(), x = grip.x + grip.width / 2;
+  await page.mouse.move(x, grip.y + grip.height / 2); await page.mouse.down(); await page.mouse.move(x, 200, {steps: 4}); await page.mouse.move(x, 0, {steps: 4}); await page.mouse.up();
+  for (const [what, snap] of [["mixed lifecycles (Needs you)", s], ["one lifecycle, with its columns", only("box-ci", "box-merge")], ["Goal only", only("box-goal")], ["a step off its lifecycle, under columns", only("mac-odd")]]) {
+    const g = await page.evaluate(s => { mc.update(s); const r = q => document.querySelector(q).getBoundingClientRect(), tw = r(".fstw"), row = r(".fsrow");
+      return {rows: tw.height, head: r(".fsgh").height, row: row.height, over: Math.round(row.bottom - tw.bottom), headTop: r(".fsgh").top - tw.top, under: Math.round(r(".fsgh").bottom - row.top)} }, snap);
+    assert.ok(Math.abs(g.rows - 94) <= .5, `${what}: the drag never took the rows down to their least: ${JSON.stringify(g)}`);
+    assert.ok(g.over <= .5, `${what}: the first row is cut off under the log: ${JSON.stringify(g)}`);
+    assert.ok(g.headTop >= -.5 && g.under <= .5, `${what}: the group's head is hidden or over the first row: ${JSON.stringify(g)}`);
+  }
+  // the keys walk every row down and back up: each one lands whole, under its sticky head and above the log (scroll-padding-top over .fstw's least)
+  await page.evaluate(s => mc.update({...s, ts: 99}), s); await page.focus(".fsrow");
+  const n = await page.locator(".fsrow").count(), seen = [];
+  const at = () => page.evaluate(() => { const r = el => el.getBoundingClientRect(), tw = r(document.querySelector(".fstw")), f = document.activeElement, row = r(f), hd = r(f.closest(".fssec").querySelector(".fsgh"));
+    return {name: f.dataset.fs, over: Math.round(row.bottom - tw.bottom), under: Math.round(Math.max(tw.top, hd.bottom) - row.top)} });
+  for (const k of [...Array(n - 1).fill("ArrowDown"), ...Array(n - 1).fill("ArrowUp")]) {
+    await page.keyboard.press(k); const g = await at(); seen.push(g.name);
+    assert.ok(g.over <= .5 && g.under <= .5, `${k} left ${g.name} cut off: ${JSON.stringify(g)}`);
+  }
+  assert.equal(new Set(seen).size, n, "the keys never reached every row");
   assert.deepEqual(page._errs, []);
 });
 
