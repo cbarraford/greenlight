@@ -183,6 +183,8 @@ def _limit_for(th, key):
 
 def throttled(agent, model, cfg, now=None):
     """The window ('5h', 'week', …) that puts agent over its background threshold, else None."""
+    agent = harness.canonical(agent)
+    model = harness.effective_model(agent, model)
     th = thresholds(agent, cfg)
     if not th:
         return None

@@ -25,9 +25,12 @@ USAGE_STALE = 900  # fallback freshness window (15m) when a usage window has no 
 EXTRA_LIMIT_RE = re.compile(
     r"rate.?limit(?:_error|\s+(?:exceeded|reached|hit))|(?:http(?:/[\d.]+)?|status|error|code)[:\s]+429\b|"
     r"\b429\s+too many requests|\btoo many requests\b|"
-    r"hit your (?:5-?hour|weekly|daily|usage|rate)?\s*limit|overloaded_error|capacity exhausted",
+    r"hit your (?:5-?hour|weekly|daily|usage|rate)?\s*limit|overloaded_error|capacity exhausted|"
+    r"\b(?:usage_limit_reached|quota_exceeded|insufficient_quota|model_capacity_exhausted)\b|"
+    r"credit balance is too low",
     re.I,
 )
+MODEL_LIMIT_RE = re.compile(r"\bon this model\b|\bmodel_capacity_exhausted\b|\bcapacity exhausted\b", re.I)
 AUTH_ERR_RE = re.compile(
     r"(?:OAuth access token has been revoked|Please run /login|not logged in|"
     r"Run `?(?:codex|claude|agy|gemini|opencode|pi) login`?|login expired|"
@@ -136,22 +139,22 @@ def _window_applies(name: str, label: str, note: str, model: str | None) -> bool
     if name in ("claude", "pi"):
         if tokens & _SHARED_WINDOWS or low not in _MODEL_POOLS:
             return True
-        return not model or low in model.lower()
+        return bool(model and low in model.lower())
     if name == "agy":
         fam = _model_family(model)
         if tokens & _SHARED_WINDOWS:
             mentioned = {f for f in ("claude", "gpt", "gemini") if f in f"{low} {note.lower()}"}
-            if mentioned and model:
-                return fam in mentioned or (fam not in ("claude", "gpt") and "gemini" in mentioned)
+            if mentioned:
+                return bool(model and (fam in mentioned or (fam not in ("claude", "gpt") and "gemini" in mentioned)))
             return True
-        if not model or low == "models":
+        if low == "models":
             return True
-        return low == fam or (low == "gemini" and fam not in ("claude", "gpt"))
+        return bool(model and (low == fam or (low == "gemini" and fam not in ("claude", "gpt"))))
     if name == "gemini":
-        if not model or (tokens & _SHARED_WINDOWS) or low == "models":
+        if (tokens & _SHARED_WINDOWS) or low == "models":
             return True
         fam = _model_family(model)
-        return low == fam or low == "gemini" or low in model.lower()
+        return bool(model and (low == fam or low == "gemini" or low in model.lower()))
     return True
 
 
@@ -223,10 +226,20 @@ def _capped_usage_reset(name: str, model: str | None, now: float) -> tuple[bool,
     return capped, best_reset
 
 
+def effective_model(name: str, model: str | None = None) -> str | None:
+    configured = ((greenlight.CONFIG.get("harnesses") or {}).get(name) or {}).get("model")
+    return model or (configured if isinstance(configured, str) else None)
+
+
+def _model_key(name: str, model: str | None) -> str:
+    return f"{name}:{model.lower()}" if model else f"{name}:@default"
+
+
 def is_capped(name: str, model: str | None = None, now: float | None = None) -> str | None:
     """Return 'cooldown' or 'usage_cap' if provider `name` is currently known to be capped, else None."""
     t = time.time() if now is None else now
-    if recorded_until(name, t) is not None:
+    model = effective_model(name, model)
+    if recorded_until(name, t, model=model) is not None:
         return "cooldown"
     capped, _ = _capped_usage_reset(name, model, t)
     return "usage_cap" if capped else None
@@ -287,7 +300,8 @@ def _seen(rec: dict[str, Any]) -> list[str]:
     return [x for x in v if isinstance(x, str)] if isinstance(v, list) else [v] if isinstance(v, str) else []
 
 
-def note_screen_limit(name: str, text: str, printed: float | None = None, now: float | None = None, pane: str = "") -> float:
+def note_screen_limit(name: str, text: str, printed: float | None = None, now: float | None = None, pane: str = "",
+                      *, model: str | None = None) -> float:
     """Record the limit an agent's screen shows (the scan reads the same screen every tick) and return its end. The
     countdown runs from `printed` (the pane's last output, so the line's print time) when known. The screen is
     remembered by a hash of its pane and limit line (the last SEEN_MAX per agent): the same screen read again is the
@@ -299,11 +313,12 @@ def note_screen_limit(name: str, text: str, printed: float | None = None, now: f
     t = time.time() if now is None else now
     base = printed or t
     tail = limit_tail(text) or "\n".join((text or "").splitlines()[-5:])  # the screen reader saw a limit even if no line matched
+    key = _model_key(name, model) if model and MODEL_LIMIT_RE.search(tail.partition("\n")[0]) else name
     seen = hashlib.sha256(f"{pane}\n{tail.partition(chr(10))[0].strip()}".encode()).hexdigest()[:12]
-    until, source = _limit_until(name, text, None, base)
+    until, source = _limit_until(name, text, model, base)
     with contextlib.suppress(OSError), _limits_lock():
         limits = _load_limits(use_cache=False)
-        rec: dict[str, Any] = limits.get(name) or {}
+        rec: dict[str, Any] = limits.get(key) or {}
         old, screens, streak = _until_of(rec, t), _seen(rec), _streak_of(rec)
         if seen in screens:  # a screen read before: its limit is recorded (a redraw moves the output time, not the reset)
             return old
@@ -311,10 +326,10 @@ def note_screen_limit(name: str, text: str, printed: float | None = None, now: f
             if old <= base:  # (another pane during a live limit keeps the step)
                 streak = streak + 1 if old and base - old < 86400 else 0
             until = base + min(LIMIT_COOLDOWN * 2 ** streak, MAX_COOLDOWN)
-        limits[name] = {"until": int(_merged(until, old, t)), "at": int(t), "reason": "rate_limit",
+        limits[key] = {"until": int(_merged(until, old, t)), "at": t, "reason": "rate_limit",
                         "seen": [*screens, seen][-SEEN_MAX:], "streak": streak}
         _save_limits(limits)
-        return float(limits[name]["until"])
+        return float(limits[key]["until"])
     return until
 
 
@@ -324,36 +339,46 @@ def record_limit(name: str, text: str = "", model: str | None = None, now: float
     usage.json's, capped at an hour, which never shortens a limit still holding. The screens and backoff step
     note_screen_limit keeps stay."""
     t = time.time() if now is None else now
+    model = effective_model(name, model)
+    tail = limit_tail(text).partition("\n")[0]
+    key = _model_key(name, model) if MODEL_LIMIT_RE.search(tail) else name
     until, source = _limit_until(name, text, model, t)
     with contextlib.suppress(OSError), _limits_lock():
         limits = _load_limits(use_cache=False)
-        rec: dict[str, Any] = limits.get(name) or {}
+        rec: dict[str, Any] = limits.get(key) or {}
+        if isinstance(at := rec.get("at"), int | float) and at > t:
+            return _until_of(rec, t)
         until = _merged(until, _until_of(rec, t), t, replace=source == "named")
         keep = {"seen": _seen(rec), "streak": _streak_of(rec)}
-        limits[name] = {"until": int(until), "at": int(t), "reason": "rate_limit", **{k: v for k, v in keep.items() if v}}
+        limits[key] = {"until": int(until), "at": t, "reason": "rate_limit", **{k: v for k, v in keep.items() if v}}
         _save_limits(limits)
     return until
 
 
-def recorded_until(name: str, now: float | None = None) -> float | None:
+def recorded_until(name: str, now: float | None = None, *, model: str | None = None, all_models: bool = False) -> float | None:
     """The end of provider `name`'s recorded limit (provider-limits.json) while it holds, else None. A stored end that
     isn't believable (not finite, past MAX_KNOWN_RESET out) holds nothing."""
     t = time.time() if now is None else now
-    rec = _load_limits().get(name)
-    until = _until_of(rec, t) if isinstance(rec, dict) else 0.0
+    limits = _load_limits()
+    keys = [name, _model_key(name, effective_model(name, model))]
+    if all_models:
+        keys.extend(key for key in limits if key.startswith(name + ":"))
+    until = max(_until_of(limits.get(key, {}), t) for key in keys)
     return until if until > t else None
 
 
-def limit_lapsed(name: str, now: float | None = None) -> bool:
+def limit_lapsed(name: str, now: float | None = None, *, model: str | None = None) -> bool:
     """Whether provider `name` had a limit recorded that no longer holds it (its reset passed, or a successful call
     cleared it), and usage.json doesn't cap it either. False when none was ever recorded: then nothing is known."""
-    return name in _load_limits() and cap_until(name, None, now) is None
+    limits = _load_limits()
+    return (name in limits or _model_key(name, effective_model(name, model)) in limits) and cap_until(name, model, now) is None
 
 
 def cap_until(name: str, model: str | None = None, now: float | None = None) -> float | None:
     """When provider `name`'s known limit lifts (0.0 when capped with no known reset), or None when none holds it now."""
     t = time.time() if now is None else now
-    best = recorded_until(name, t)
+    model = effective_model(name, model)
+    best = recorded_until(name, t, model=model)
     capped, reset = _capped_usage_reset(name, model, t)
     if capped:
         best = max(best or 0.0, reset or 0.0)
@@ -389,16 +414,28 @@ def until_text(until: float) -> str:
     return time.strftime("until %m-%d %H:%M", time.localtime(until)) if until else "reset unknown"
 
 
-def clear_limit(name: str) -> None:
-    """Clear any active runtime cooldown for provider `name` after a successful call."""
+def clear_limit(name: str, model: str | None = None, *, started: float | None = None) -> None:
+    """Clear a harness on request, or the successful call's applicable limits from before it started."""
+    all_models = model is None and started is None
+    keys = {name, _model_key(name, effective_model(name, model))}
+    if not all_models and not keys.intersection(_load_limits()):
+        return
     with contextlib.suppress(OSError), _limits_lock():
         limits = _load_limits(use_cache=False)
-        if name in limits:
-            seen = _seen(limits[name])  # kept: an old limit screen still on a pane must not re-arm it
+        if all_models:
+            keys.update(k for k in limits if k.startswith(name + ":"))
+        removed = False
+        for key in keys.intersection(limits):
+            rec = limits[key]
+            if started is not None and isinstance(at := rec.get("at"), int | float) and at > started:
+                continue
+            seen = _seen(rec)  # an old limit screen still on a pane must not re-arm it
             if seen:
-                limits[name] = {"seen": seen}
+                limits[key] = {"seen": seen}
             else:
-                limits.pop(name, None)
+                del limits[key]
+            removed = True
+        if removed:
             _save_limits(limits)
 
 

@@ -69,14 +69,25 @@ def prompt_agent(repo, kind):
     return pick_of(prompt_agents(repo).get(kind))
 
 
+def workspace_chain(pick=None):
+    agents = greenlight.CONFIG.get("agents") or ["claude"]
+    agent, model, effort = pick or (harness.canonical(agents[0]), None, None)
+    agent = agent if agent in harness.H else "claude"
+    primary = f"{agent}:{model}" if model else agent
+    chain = harness.fallback_chain(primary, default=agent, slot="dispatch", agents=agents)
+    chain[0] = (agent, model, effort)
+    return chain
+
+
 def move_launch(r, pick):
     """(agent, flags) a move's Basement tab starts with: its prompt's pick, else the default agent. The flags are what
     orchestrate's own launch gives that agent (harness.interactive): its permission args, its trust in this worktree,
     claude's Stop-ask hook (harness.ask_hook), then the pick's model and effort. Model and effort alone once started agy
     with neither, and it stopped on every command."""
-    agent, model, effort = pick or (harness.canonical((greenlight.CONFIG.get("agents") or ["claude"])[0]), None, None)
-    agent = agent if agent in harness.H else "claude"  # as the Basement's normAgent: an unknown name runs Claude
-    return agent, harness.interactive(agent, None, cwd=r.get("path"), model=model, effort=effort)[1:]
+    chain = workspace_chain(pick)
+    ready, _ = harness.order_by_availability(chain)
+    agent, model, effort = (ready or chain)[0]
+    return agent, harness.interactive(agent, None, cwd=r.get("path"), model=model, effort=effort)[1:], bool(ready)
 
 
 def launch_flags(pick):
@@ -190,7 +201,7 @@ def _in_full_send(r):
 def _attach_auto(out, r, mr, mine, on_auto, stuck):
     """Mark moves that Settings › Repositories › Auto-run will run unattended."""
     for m in out:
-        if stuck and m["kind"] != "merge":
+        if (stuck and m["kind"] != "merge") or m.get("quota"):
             continue  # never auto-retry a stuck stage unattended
         g = on_auto.get(m["kind"]) if m["kind"] not in ("ready", "signoff") and not (m["kind"] == "merge" and len(out) > 1) \
             and (mine or m["kind"] not in ("conflicts", "ci", "threads")) else None  # unattended pushes only to your own branch
@@ -297,8 +308,10 @@ def moves(r, blk=None, card=None, attempts=None, full_send=False):
                 text = f"{text}\n\n{retry_note}"
             out.append({"kind": kind, "prompt": text, "own": own, "repo": repo, "n": len(mr.get("todo_threads") or []),
                         "jobs": lifestage.failed_job_names(mr)})
-            agent, flags = move_launch(r, pick_of(picks.get(kind)))  # agent: the harness the Basement starts; flags: its launch args
+            agent, flags, available = move_launch(r, pick_of(picks.get(kind)))
             out[-1].update(agent=agent, flags=flags)
+            if not available:
+                out[-1]["quota"] = True
     fix = any(m["kind"] not in ("review", "verify") for m in out)  # conflicts, CI or threads: fix those first
     if not fix and not stale_forge and nxt.get("step") == "merge" and (cmd[:1] in (["gh"], ["glab"]) or cmd[2:3] == ["checked-merge"]):
         out.append({"kind": "merge", "how": merge_how(cmd), "target": mr.get("target_branch")})

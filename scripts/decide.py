@@ -249,6 +249,18 @@ def post(url, body, headers, timeout):
         raise RuntimeError(f"unreachable: {getattr(e, 'reason', e)}") from None
 
 
+def _api_post(provider, url, body, headers, timeout):
+    import harness_limits  # noqa: PLC0415 - avoid importing greenlight during decide's initialization
+    if harness_limits.is_capped(provider):
+        raise RuntimeError("usage limit cooldown")
+    try:
+        return post(url, body, headers, timeout)
+    except RuntimeError as e:
+        if harness_limits.is_limit_error(str(e)):
+            harness_limits.record_limit(provider, str(e))
+        raise
+
+
 def jev(state, qs, c):
     key = jev_key()
     if not key:
@@ -266,7 +278,7 @@ def jev(state, qs, c):
     hdr = {"authorization": f"Bearer {key}"}
     if len(state if isinstance(state, str) else json.dumps(state)) > 24000:
         hdr["TypeSafe-Danger-Zone-Long-Context"] = "true"
-    r = post(c["url"], body, hdr, c["timeout"])
+    r = _api_post("jev-api", c["url"], body, hdr, _cli_timeout(c, 0))
     out = {}
     for n, q in qs.items():
         a = (r.get("answers") or {}).get(names[n]) or {}
@@ -341,62 +353,82 @@ def haiku(state, qs, c):
     h, model = harness.route(c.get("haiku_model") or HAIKU)
     api_model = model or HAIKU
     key = os.environ.get("ANTHROPIC_API_KEY", "").strip() or _secret("anthropic")
-    if key and h == "claude" and api_model.startswith("claude-"):  # the Messages API only serves Claude; another model runs on its CLI
-        r = post(c["anthropic_url"], {
+    if c.get("_deadline") is not None and "_deadline_at" not in c:
+        c = {**c, "_deadline_at": time.monotonic() + c["_deadline"]}
+    if key and h == "claude" and api_model.startswith("claude-"):
+        try:
+            return _anthropic_answer(key, api_model, text, schema, qs, keys, c)
+        except RuntimeError as e:
+            if not harness.is_limit_error(str(e)):
+                raise
+            # Messages API billing and the Claude Code subscription can have separate capacity.
+            harness.emit_fallback("anthropic-api", "claude", api_model, "rate_limit")
+            c = {**c, "_cli_env": {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}}
+    return _haiku_cli(h, model, api_model, text, schema, qs, keys, c)
+
+
+def _anthropic_answer(key, api_model, text, schema, qs, keys, c):
+    r = _api_post("anthropic-api", c["anthropic_url"], {
             "model": api_model, "max_tokens": 1024, "thinking": {"type": "disabled"},
             "output_config": {"effort": "low", "format": {"type": "json_schema", "schema": schema}},
             "system": HAIKU_SYSTEM, "messages": [{"role": "user", "content": text}]},
-            {"x-api-key": key, "anthropic-version": "2026-10-21"}, c["timeout"])
-        if r.get("stop_reason") != "end_turn":
-            raise RuntimeError(f"haiku: stopped on {r.get('stop_reason')}")
-        body = next((b.get("text") for b in r.get("content") or [] if b.get("type") == "text"), "")
-        try:
-            return haiku_parse(qs, keys, json.loads(body))
-        except ValueError:
-            raise RuntimeError("haiku: reply wasn't JSON") from None
+            {"x-api-key": key, "anthropic-version": "2026-10-21"}, _cli_timeout(c, 0))
+    if r.get("stop_reason") != "end_turn":
+        raise RuntimeError(f"haiku: stopped on {r.get('stop_reason')}")
+    body = next((b.get("text") for b in r.get("content") or [] if b.get("type") == "text"), "")
+    try:
+        return haiku_parse(qs, keys, json.loads(body))
+    except ValueError:
+        raise RuntimeError("haiku: reply wasn't JSON") from None
+
+
+def _cli_timeout(c, default):
+    timeout = max(c["timeout"], default)
+    if "_deadline_at" in c:
+        timeout = min(timeout, c["_deadline_at"] - time.monotonic())
+    if timeout <= 0:
+        raise RuntimeError("haiku: decision deadline elapsed")
+    return timeout
+
+
+def _haiku_cli(h, model, api_model, text, schema, qs, keys, c):
+    import harness  # noqa: PLC0415
     if c.get("_deadline") is not None and c["_deadline"] < 2.0:
         raise RuntimeError("haiku via claude -p: deadline too short for CLI startup")
     if h != "claude" or harness.is_capped("claude", api_model):
-        return agent_answer(h, model, text, schema, qs, keys, c)
+        return agent_answer(h, api_model if h == "claude" else model, text, schema, qs, keys, c)
     cmd = [harness.binary("claude"), "-p", "--model", api_model, "--output-format", "json", "--json-schema", json.dumps(schema),
            "--tools", "", "--no-session-persistence", "--append-system-prompt", HAIKU_SYSTEM]
-    cli_timeout = max(c["timeout"], 60)
-    if c.get("_deadline") is not None:
-        cli_timeout = min(cli_timeout, max(c["_deadline"], 1.0))
-    def retry():
-        return agent_answer(h, model, text, schema, qs, keys, c, exclude=("claude",))
+    cli_timeout = _cli_timeout(c, 60)
+    started = time.time()
     try:
-        p = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=cli_timeout, cwd=str(HOME) if HOME.is_dir() else None)
+        p = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=cli_timeout, cwd=str(HOME) if HOME.is_dir() else None,
+                           **({"env": c["_cli_env"]} if "_cli_env" in c else {}))
     except FileNotFoundError:
-        return retry()
+        return agent_answer(h, model, text, schema, qs, keys, c, exclude=("claude",))
     except (OSError, subprocess.SubprocessError) as e:
         raise RuntimeError(f"haiku via claude -p: {e}") from None
     try:
         d = json.loads(p.stdout)
     except ValueError:
         d = None
-    if isinstance(d, dict) and not d.get("is_error"):
+    if p.returncode == 0 and isinstance(d, dict) and not d.get("is_error"):
         if isinstance(d.get("structured_output"), dict):
-            harness.clear_limit("claude")
+            harness.clear_limit("claude", api_model, started=started)
             return haiku_parse(qs, keys, d["structured_output"])
         # an answer in prose: never a login or a limit, whatever 401 or logout it quotes from a pane
         raise RuntimeError(f"haiku via claude -p: no structured output ({d.get('subtype')})")
-    err_text = str(d.get("result") or d.get("subtype") or "") if isinstance(d, dict) else f"{p.stderr}\n{p.stdout}"
-    if harness.is_limit_error(err_text) or _login_failed(err_text):  # _login_failed: fallback_reason's logins, and claude's own 401
-        return _claude_off(harness, err_text, api_model, retry)
-    raise RuntimeError(f"haiku via claude -p: {'' if isinstance(d, dict) else f'exit {p.returncode} '}{_login_line(err_text)}")
-
-
-def _claude_off(harness, err_text, api_model, retry):
-    """claude -p hit a limit or failed its login (its own 401 too, which fallback_reason doesn't know): retry() asks the next
-    harness. When that can't answer either, a login failure keeps claude's own words, so batch still reads it as one
-    (_login_failed) instead of the next harness's empty reply."""
-    if harness.is_limit_error(err_text):
+    detail = (d.get("result") or d.get("subtype") or "") if isinstance(d, dict) else p.stdout
+    err_text = f"{p.stderr}\n{detail}".strip()
+    limited, logged_out = harness.is_limit_error(err_text), _login_failed(err_text)
+    if not (limited or logged_out):
+        raise RuntimeError(f"haiku via claude -p: exit {p.returncode} {_login_line(err_text)}")
+    if limited:
         harness.record_limit("claude", err_text, model=api_model)
     try:
-        return retry()
-    except Exception as e:  # a reply that parses but won't validate (ValueError) as well: claude's logout still counts
-        if _login_failed(err_text):
+        return agent_answer(h, api_model, text, schema, qs, keys, c, exclude=("claude",) if logged_out else ())
+    except Exception as e:
+        if logged_out:
             raise RuntimeError(f"{e}; claude -p: {_login_line(err_text)}") from None
         raise
 
@@ -412,11 +444,10 @@ def agent_answer(h, model, text, schema, qs, keys, c, exclude=()):
     import harness
     prompt = (HAIKU_SYSTEM + "\n\nReply with only a JSON object matching this JSON schema, no prose and no code fence:\n"
               + json.dumps(schema) + "\n\n" + text)
-    cli_timeout = max(c["timeout"], 90)
-    if c.get("_deadline") is not None:
-        cli_timeout = min(cli_timeout, max(c["_deadline"], 1.0))
+    cli_timeout = _cli_timeout(c, 90)
     try:
-        out = harness.ask(prompt, model=f"{h}:{model}" if model else h, effort="low", timeout=cli_timeout, slot="decide", exclude=exclude)
+        out = harness.ask(prompt, model=f"{h}:{model}" if model else h, effort="low", timeout=cli_timeout,
+                          slot="decide", exclude=exclude, deadline=c.get("_deadline_at"), env=c.get("_cli_env"))
     except (OSError, subprocess.SubprocessError, ValueError) as e:
         raise RuntimeError(f"haiku via {h}: {e}") from None
     start, end = out.find("{"), out.rfind("}")
@@ -567,7 +598,8 @@ def batch(state, questions, timeout=None, model=None):
     if model:
         c = {**c, "provider": "haiku", "fallback": None, "haiku_model": model, "timeout": max(c["timeout"], 60)}  # a strong model thinks longer
     if timeout is not None:
-        c = {**c, "timeout": min(c["timeout"], float(timeout)), "_deadline": float(timeout)}
+        c = {**c, "timeout": min(c["timeout"], float(timeout)), "_deadline": float(timeout),
+             "_deadline_at": time.monotonic() + float(timeout)}
     for p in chain(c):
         if p == "local":
             break

@@ -14,12 +14,18 @@ struct Staged: Equatable {
     var text: String; var stage: String?; var end = false; var hexes: [String]? = nil; var reset = false; var console: String? = nil; var open: URL? = nil; var screen: String? = nil
     /// A ```stage block still being written (its fence not closed yet): what's in it so far, to draw as soon as it can be read (#208).
     var stageOpen: String? = nil
+    var questionExpired = false
+    static let expiredQuestionNotice = "This question expired. Ask again to check the current state."
+    mutating func applyQuestionStatus(_ status: String?) {
+        questionExpired = status == "expired" || (status == "none" && !parts.options.isEmpty)
+    }
     /// What the transcript shows: the gist, then the detail.
     var shown: String { [text, screen ?? ""].filter { !$0.isEmpty }.joined(separator: "\n\n") }
     /// The finished reply's parts with the Options lines off, whichever part Chief ended with one: what's shown, the gist,
     /// the detail alone, and the options. A gist that asks the options' question goes last in what's shown, over its buttons.
     var parts: (shown: String, gist: String, detail: String?, options: [String]) {
-        let (gist, o1) = splitOptions(text), (more, o2) = splitOptions(screen ?? ""), options = o1 + o2
+        let (gist, o1) = splitOptions(text), (more, o2) = splitOptions(screen ?? "")
+        let options = questionExpired ? [] : o1 + o2
         let order = !options.isEmpty && gist.contains("?") ? [more, gist] : [gist, more]
         return (order.filter { !$0.isEmpty }.joined(separator: "\n\n"), gist, more.isEmpty ? nil : more, options)
     }
@@ -515,7 +521,16 @@ func fallbackSpec(_ text: String) -> [String: Any] {
 
 /// One Claude Haiku 5.5 call (no thinking, low effort, structured output), used for voice mode's status strip while Chief works.
 /// nil when there's no key, or on an error, a refusal or a cut-off reply: the caller keeps what's on screen.
-func haiku(_ system: String, _ user: String, _ schema: [String: Any], done: @escaping ([String: Any]?) -> Void) {
+func haiku(_ system: String, _ user: String, _ schema: [String: Any], core: Core?, done: @escaping ([String: Any]?) -> Void) {
+    let fallback = { [weak core] in
+        guard let core, let app = NSApp.delegate as? App,
+              let data = try? JSONSerialization.data(withJSONObject: schema) else { return done(nil) }
+        let prompt = system + "\n\nRespond with only JSON matching this schema:\n" + String(decoding: data, as: UTF8.self) + "\n\n" + user
+        app.claudeP(prompt, model: core.nextModel, effort: core.nextEffort, fallbacks: core.activeNextFallbacks) { text in
+            done(try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+        }
+    }
+    if core?.isLocallyCapped("anthropic-api") == true { return fallback() }
     guard let key = keychain("anthropic"), !key.isEmpty else { return done(nil) }
     var q = URLRequest(url: URL(string: "https://api.anthropic.com/v1/messages")!)
     q.httpMethod = "POST"
@@ -526,8 +541,17 @@ func haiku(_ system: String, _ user: String, _ schema: [String: Any], done: @esc
         "output_config": ["effort": "low", "format": ["type": "json_schema", "schema": schema]],
         "system": system, "messages": [["role": "user", "content": user]]]
     q.httpBody = try? JSONSerialization.data(withJSONObject: body)
-    URLSession.shared.dataTask(with: q) { d, resp, err in
+    URLSession.shared.dataTask(with: q) { [weak core] d, resp, err in
         let j = d.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        let message = (j?["error"] as? [String: Any])?["message"] as? String ?? ""
+        if status == 429 || isLimitErrorText(message) {
+            DispatchQueue.main.async { [weak core] in
+                core?.recordLocalLimit("anthropic-api")
+                fallback()
+            }
+            return
+        }
         let text = (j?["content"] as? [[String: Any]])?.first { $0["type"] as? String == "text" }?["text"] as? String
         if j?["stop_reason"] as? String != "end_turn" {  // a 400 shouldn't look like "no key": Console.app, process Greenlight
             NSLog("haiku: %@ %@", "\((resp as? HTTPURLResponse)?.statusCode ?? 0)", err?.localizedDescription ?? d.flatMap { String(data: $0.prefix(400), encoding: .utf8) } ?? "")
@@ -596,7 +620,7 @@ func statusFallback(_ r: Run, shown: [String]) -> String? {
 }
 
 /// Haiku writes the strip's line from Chief's activity: one short present-tense sentence, nothing it doesn't see, no repeat.
-func statusSpec(_ heard: String, _ activity: String, shown: [String], done: @escaping (String?) -> Void) {
+func statusSpec(_ heard: String, _ activity: String, shown: [String], core: Core?, done: @escaping (String?) -> Void) {
     let schema: [String: Any] = ["type": "object", "additionalProperties": false, "required": ["line"], "properties": ["line": ["type": "string"]]]
     haiku("A voice assistant is working on the user's request and hasn't spoken for a while. Write the one status line their screen "
             + "shows meanwhile: what it is doing right now, one sentence in the present tense, under \(statusWords) words, no first person, "
@@ -605,7 +629,7 @@ func statusSpec(_ heard: String, _ activity: String, shown: [String], done: @esc
             + "Use only names, numbers and refs from the activity; never invent any. No markdown, no emoji, no commands or paths.",
           (heard.isEmpty ? "" : "The user said: \(heard)\n\n") + "Its activity, newest last:\n\(activity)"
             + (shown.isEmpty ? "" : "\n\nLines already shown (say something new):\n" + shown.map { "- " + $0 }.joined(separator: "\n")),
-          schema) { o in done(o?["line"] as? String) }
+          schema, core: core) { o in done(o?["line"] as? String) }
 }
 
 /// The stage's card for one workspace: its MR, where it is and what's next, from the dashboard's snapshot.

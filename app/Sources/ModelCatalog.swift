@@ -431,8 +431,11 @@ func harnessModelChoices(for harness: String, in rawOptions: [(String, String)],
 }
 
 /// Picks a sensible default fallback model + effort for `harness` matching `tier` (capable for Chat, fast for Pages/Suggestions/Naming).
-func defaultFallbackChoice(for harness: String, in rawOptions: [(String, String)], tier: ModelTier) -> ModelFallback? {
-    let choices = harnessModelChoices(for: harness, in: rawOptions)
+func defaultFallbackChoice(for harness: String, in rawOptions: [(String, String)], tier: ModelTier, excluding primary: String? = nil) -> ModelFallback? {
+    let choices = harnessModelChoices(for: harness, in: rawOptions).filter { choice in
+        guard let primary else { return true }
+        return choice.id != harness && !choice.matches(modelId: primary)
+    }
     guard !choices.isEmpty else { return nil }
     let concrete = choices.filter { !knownHarnesses.contains($0.id) }
     let pool = concrete.isEmpty ? choices : concrete
@@ -465,7 +468,7 @@ func persistModelFallbacks(_ fallbacks: [ModelFallback]?, forKey key: String) {
     }
 }
 
-/// Active ordered fallback chain (at most one per other configured provider) for a primary model selection.
+/// Active ordered fallback chain. Automatic defaults use other providers, and a saved choice can also use another model on the primary provider.
 func resolvedModelFallbacks(
     saved: [ModelFallback]?,
     primaryModel: String,
@@ -484,7 +487,10 @@ func resolvedModelFallbacks(
     }
     var seen = Set<String>()
     var out = [ModelFallback]()
-    for fb in saved where fb.harness != primaryHarness && !fb.model.isEmpty {
+    let primary = routeModel(primaryModel)
+    for fb in saved where !fb.model.isEmpty {
+        let candidate = routeModel(fb.model)
+        if candidate.harness == primary.harness && candidate.id == primary.id { continue }
         if let allowed = allowedHarnesses, !allowed.contains(fb.harness) { continue }
         guard seen.insert(fb.harness).inserted else { continue }
         out.append(fb)
@@ -552,10 +558,12 @@ func cappedHarnessesFromUsage(_ usage: [[String: Any]]?, now: TimeInterval = Dat
     return capped
 }
 
-/// True when CLI output/stderr indicates a rate/quota cap or auth error that should trigger fallback to the next provider.
-func isLimitOrAuthErrorText(_ text: String) -> Bool {
-    guard !text.isEmpty else { return false }
-    let pattern = #"(?:usage limit|limit reached|5-hour limit|weekly limit|out of (?:extra )?usage|exceeded your current quota|insufficient_quota|exhausted your daily quota|quota will reset after|rate.?limit(?:_error|\s+(?:exceeded|reached|hit))|(?:http(?:/[\d.]+)?|status|error|code)[:\s]+429\b|\b429\s+too many requests|\btoo many requests\b|hit your (?:5-?hour|weekly|daily|usage|rate)?\s*limit|overloaded_error|capacity exhausted|not logged in|login expired|invalid api key|authentication_error)"#
+func isLimitErrorText(_ text: String) -> Bool {
+    let pattern = #"(?:usage limit|limit reached|5-hour limit|weekly limit|out of (?:extra )?usage|exceeded your current quota|insufficient_quota|exhausted your daily quota|quota will reset after|rate.?limit(?:_error|\s+(?:exceeded|reached|hit))|(?:http(?:/[\d.]+)?|status|error|code)[:\s]+429\b|\b429\s+too many requests|\btoo many requests\b|hit your (?:5-?hour|weekly|daily|usage|rate)?\s*limit|usage_limit_reached|quota_exceeded|overloaded_error|capacity exhausted|model_capacity_exhausted|credit balance is too low)"#
     return text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
 }
 
+func isAuthErrorText(_ text: String) -> Bool {
+    text.range(of: #"not logged in|login expired|invalid api key|authentication_error|Please run /login"#,
+               options: [.regularExpression, .caseInsensitive]) != nil
+}

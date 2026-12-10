@@ -54,6 +54,7 @@ final class Msg: ObservableObject, Identifiable {
     var steps: [Step] = []
     var duration: TimeInterval = 0
     var options: [String] = []
+    var questionExpired = false
     var failed = false
     var canvas = false  // this reply drew the chat's canvas (#208): "Updated the canvas" under it
     var approvals: [Approval] = []  // calls the turn was denied: each with Approve & run (Core.approve)
@@ -65,13 +66,14 @@ final class Msg: ObservableObject, Identifiable {
 
     struct Saved: Codable {
         let role: Role, text: String, steps: [Step], duration: TimeInterval, options: [String], failed: Bool; var canvas: Bool? = nil
-        var approvals: [Approval]? = nil, decided: String? = nil, host: String? = nil  // optional: transcripts saved before them still load
+        var approvals: [Approval]? = nil, decided: String? = nil, host: String? = nil, questionExpired: Bool? = nil  // optional: transcripts saved before them still load
     }
     var saved: Saved { Saved(role: role, text: text, steps: steps, duration: duration, options: options, failed: failed, canvas: canvas ? true : nil,
-                             approvals: approvals.isEmpty ? nil : approvals, decided: decided, host: host) }
+                             approvals: approvals.isEmpty ? nil : approvals, decided: decided, host: host, questionExpired: questionExpired ? true : nil) }
     convenience init(_ s: Saved) {
         self.init(s.role, s.text)
         steps = s.steps; duration = s.duration; options = s.options; failed = s.failed; canvas = s.canvas ?? false
+        questionExpired = s.questionExpired ?? false
         approvals = s.approvals ?? []; decided = s.decided ?? (approvals.isEmpty ? nil : "expired")  // chat.py's approvals don't outlive a relaunch's hour reliably
         host = s.host
     }

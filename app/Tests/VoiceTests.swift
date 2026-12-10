@@ -191,6 +191,21 @@ func runVoiceOfflineUnitTests(check: (String, Bool) -> Void) {
           loose.allSatisfy { $0.text == "Gist." && $0.screen == "- a" })
     let opts = staged("Merge it?\nOptions: merge | hold\n[screen]\n- CI green").parts, after = staged("Merge it?\n[screen]\n- CI green\nOptions: merge | hold").parts
     let bare = staged("[screen]\n- CI green").parts, plainReply = staged("All green.\nOptions: a | b").parts
+    var expired = staged("Marked ready.\n\nMerge it?\nOptions: merge | hold\n[screen]\n- CI green\nOptions: check | skip")
+    expired.applyQuestionStatus("expired")
+    check("an expired question keeps its reply and detail with no buttons",
+          expired.parts.options.isEmpty && expired.parts.gist == "Marked ready.\n\nMerge it?" && expired.parts.detail == "- CI green")
+    var untracked = staged("Merge it?\nOptions: merge | hold\n\n```stage\nA note.\n```")
+    untracked.applyQuestionStatus(nil)
+    check("older scripts still show the parsed choices", untracked.parts.options == ["merge", "hold"])
+    untracked.applyQuestionStatus("none")
+    check("an untracked option line has no buttons", untracked.questionExpired && untracked.parts.options.isEmpty)
+    var ordinary = staged("Marked ready.")
+    ordinary.applyQuestionStatus("none")
+    check("an ordinary reply has no expiration", !ordinary.questionExpired)
+    let expiredMessage = Msg(.greenlight, expired.parts.shown)
+    expiredMessage.questionExpired = true
+    check("an expired question stays expired in the transcript", Msg(expiredMessage.saved).questionExpired)
     check("voice: the Options line comes off whichever part ends with it; the question goes last, over its buttons",
           opts.options == ["merge", "hold"] && opts.shown == "- CI green\n\nMerge it?" && opts.gist == "Merge it?" && opts.detail == "- CI green"
           && after.options == ["merge", "hold"] && after.detail == "- CI green" && after.shown == "- CI green\n\nMerge it?"

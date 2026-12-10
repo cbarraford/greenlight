@@ -1201,12 +1201,15 @@ with mock.patch.object(orchestrate, "launch", side_effect=lambda agent, *a: (quo
     assert orchestrate.dispatch(quota_handoff, ws_state.load("quota-handoff"), assignment=ws_state.situation_token(ws_state.load("quota-handoff")),
                                  exhausted={"claude"})[0] is None
 assert quota_calls == ["codex"]  # never retry the provider already known to be exhausted
+orchestrate.harness.clear_limit("codex")
+orchestrate.harness.clear_limit("claude")
 quota_calls.clear()
 with mock.patch.object(orchestrate, "launch", side_effect=lambda agent, *a: (quota_calls.append(agent), (_ for _ in ()).throw(RuntimeError("usage limit reached")))[1]), \
         mock.patch.object(orchestrate, "live_worktree", return_value={"comment": "new user goal", "branch": quota_handoff["branch"], "linkedPR": 1, "agents": []}):
     assert "workspace or request changed" in orchestrate.dispatch(quota_handoff, ws_state.load("quota-handoff"), first="claude",
         assignment=ws_state.situation_token(ws_state.load("quota-handoff")))[1]
 assert quota_calls == ["claude"]  # recheck before the fallback launch
+orchestrate.harness.clear_limit("claude")
 quota_peer = row("quota-peer")
 ws_state.observe(quota_peer); quota_peer["card"] = "quota-peer"
 quota_calls.clear()
@@ -1218,6 +1221,7 @@ with mock.patch.object(orchestrate, "launch", side_effect=lambda agent, *a: (quo
     assert "linked workspace active" in orchestrate.dispatch(quota_handoff, ws_state.load("quota-handoff"), first="claude",
         assignment=ws_state.situation_token(ws_state.load("quota-handoff")), peers=[quota_peer])[1]
 assert quota_calls == ["claude"]  # peer started while the first launch failed; no fallback launch
+orchestrate.harness.clear_limit("claude")
 # the step's prompt picked its own agent (Settings › Repositories › Prompts): that harness leads, with its model; a fallback gets none
 import dash
 dash.settings("prompt-agent-set", "app/ci", json.dumps({"model": "codex:gpt-5.5", "effort": "high"}))
@@ -1233,6 +1237,7 @@ with mock.patch.object(orchestrate, "launch", side_effect=_pick_launch), \
     orchestrate.dispatch(picked, ws_state.load("picked-agent"), assignment=ws_state.situation_token(ws_state.load("picked-agent")))
 assert pick_calls[0] == ("codex", "gpt-5.5", "high"), pick_calls
 assert pick_calls[1:] and all(a != "codex" and (m, e) == (None, None) for a, m, e in pick_calls[1:]), pick_calls
+orchestrate.harness.clear_limit("codex")
 assert orchestrate.prompt_pick({**picked, "next": {**picked["next"], "step": "review"}}) is None  # no prompt kind for the step
 dash.settings("prompt-agent-set", "app/ci", "{}")
 pick_calls.clear()
@@ -1248,6 +1253,7 @@ with mock.patch.object(orchestrate, "launch", side_effect=lambda agent, *a: (quo
         mock.patch.object(orchestrate, "branch_has_open_mr", return_value=True):
     assert "new MR opened" in orchestrate.dispatch(free_quota, ws_state.load("free-quota"), first="claude")[1]
 assert quota_calls == ["claude"]
+orchestrate.harness.clear_limit("claude")
 quota_calls.clear()
 with mock.patch.object(orchestrate, "launch", side_effect=lambda agent, *a: (quota_calls.append(agent), (_ for _ in ()).throw(RuntimeError("usage limit reached")))[1]), \
         mock.patch.object(orchestrate, "live_worktree", side_effect=peer_started), \
@@ -1255,6 +1261,7 @@ with mock.patch.object(orchestrate, "launch", side_effect=lambda agent, *a: (quo
                                                                {"worktreeId": "new-unlinked", "branch": quota_handoff["branch"], "agents": [{"state": "working"}]}]}):
     assert "newly linked workspace active" in orchestrate.dispatch(quota_handoff, ws_state.load("quota-handoff"), first="claude")[1]
 assert quota_calls == ["claude"]
+orchestrate.harness.clear_limit("claude")
 greenlight.orca = fake_orca
 orchestrate.OPTS["max_dispatch"] = 2
 real_phase_me = orchestrate.phase_me

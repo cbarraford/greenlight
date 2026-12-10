@@ -1510,7 +1510,7 @@ const agentCmd = (a, prompt, flags) => {  // flags: a move's own model and effor
   return `${c} -- ${ansi(prompt)}`;
 };
 const moveCmd = (x, text = x.prompt) => agentCmd(x.agent || defAgent, text, x.flags);  // a move runs on its prompt's own agent, else the default
-const defCmd = (ws, prompt) => agentCmd(defAgent, prompt, wsInfo(ws)?.flags);  // the default agent with its permission, trust and model args (dash.py trees)
+const defCmd = (ws, prompt) => agentCmd(wsInfo(ws)?.launch_agent || defAgent, prompt, wsInfo(ws)?.flags);
 const paneIcon = (p, w) => isClaude(p) ? I.claude(w) : isCodex(p) ? I.codex(w) : isAgy(p) ? I.agy(w) : I.shell(w);  // ⌬: codex, ◈: agy (tmux set-titles-string)
 const tabName = tab => tab.name || paneTitle(tab.focus);
 const shown = t => t === "~" || t === HOME ? "Session" : /^[~/]\S*\/\S/.test(t) ? t.split("/").filter(Boolean).pop() : t;  // display only: "~" reads as noise, a path by its last folder (the tooltip has it all)
@@ -2295,7 +2295,7 @@ function wsMenu(e, ws, w, into){
   // waiting on you: the one primary goes to its agent to answer; otherwise it's a new default agent here
   const asks = w.agent === "waiting" && wsTabs(ws).length;
   acts.append(asks ? btn("pri", I.shell(16) + "Answer", act(() => openWs(ws))) : btn("", I.shell(16) + "Terminal", act(() => newTab(ws))),
-    btn(asks ? "" : "pri", agentIcon(defAgent, 16) + esc(agentLabel(defAgent)), act(() => newTab(ws, defCmd(ws))), busy),
+    btn(asks ? "" : "pri", agentIcon(w.launch_agent || defAgent, 16) + esc(agentLabel(w.launch_agent || defAgent)), act(() => newTab(ws, defCmd(ws))), busy),
     btn("df", ico("diff", 16) + `Diff<small>${dfn(facts.get(ws))}</small>`, act(() => diffOpen(ws))), btn("", I.edit(16) + esc(EDITOR), act(() => post({cmd: "edit", ws}))));
   const cb = connBtn(ws, w, facts.get(ws)); if (cb) acts.append(cb);  // a hover reopen within 30 s asks no info: the last answer's session
   const ft = el("div", "ft"), tagK = (b, k) => { b.dataset.k = k; return b };

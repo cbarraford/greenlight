@@ -440,10 +440,8 @@ def build_track_b_context(
 # ---------------------------------------------------------------------------
 
 def _is_harness_ready(eng: str) -> bool:
-    """Return True when harness `eng` is installed, uncapped, and appears authenticated."""
+    """Return True when harness `eng` is installed and appears authenticated."""
     if eng not in harness.H or not harness.installed(eng):
-        return False
-    if harness.is_capped(eng):
         return False
     if eng == "codex":
         auth_file = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")) / "auth.json"
@@ -470,8 +468,8 @@ def _probe_claude_auth(binary_path: str) -> bool:
     return p.returncode == 0 and not harness.is_unavailable_error(combined)
 
 
-def pick_cross_model_reviewer(author_engine: str, agents: list[str] | None = None) -> tuple[str, bool]:
-    """Pick an alternate authenticated harness (codex <-> claude preferred), else fall back to author."""
+def _reviewer_order(author_engine: str, agents: list[str] | None) -> list[str]:
+    """Keep independent reviewers ahead of the patch author's harness."""
     author = str(harness.canonical(author_engine or "claude")).strip().lower() or "claude"
     if agents is not None:
         raw_list = list(agents)
@@ -484,10 +482,14 @@ def pick_cross_model_reviewer(author_engine: str, agents: list[str] | None = Non
     if preferred in others:
         others.remove(preferred)
         others.insert(0, preferred)
-    for cand in others:
-        if _is_harness_ready(cand):
-            return cand, True
-    return author, False
+    return [*(cand for cand in others if _is_harness_ready(cand)), author]
+
+
+def pick_cross_model_reviewer(author_engine: str, agents: list[str] | None = None) -> tuple[str, bool]:
+    import bughunt  # noqa: PLC0415 - bughunt also uses this module
+    order = _reviewer_order(author_engine, agents)
+    reviewer = next((name for name, _, _ in bughunt.agent_candidates(order, "review")), order[-1])
+    return reviewer, reviewer != order[-1]
 
 
 # ---------------------------------------------------------------------------
@@ -636,11 +638,11 @@ Respond with a single fenced ```review-json``` block:
 """
 
 
-def _call_runner_in_cwd(runner: Any, prompt: str, review_cwd: Path, reviewer: str) -> Any:
+def _call_runner_in_cwd(runner: Any, prompt: str, review_cwd: Path, reviewers: list[str]) -> Any:
     if runner is None:  # looked up at call time (no import cycle at load, and a mock of bughunt's runner applies)
         import importlib  # noqa: PLC0415
         return importlib.import_module("bughunt").run_agent_with_fallback(
-            prompt, cwd=review_cwd, timeout_mins=8, agents=[reviewer], mode="review",
+            prompt, cwd=review_cwd, timeout_mins=8, agents=reviewers, mode="review",
         )
     try:
         sig = inspect.signature(runner)
@@ -650,7 +652,7 @@ def _call_runner_in_cwd(runner: Any, prompt: str, review_cwd: Path, reviewer: st
     except (TypeError, ValueError):
         has_kw, names, params = False, set(), []
     if has_kw or ("cwd" in names and "agents" in names):
-        kw: dict[str, Any] = {"cwd": review_cwd, "agents": [reviewer]}
+        kw: dict[str, Any] = {"cwd": review_cwd, "agents": reviewers}
         if has_kw or "timeout_mins" in names:
             kw["timeout_mins"] = 8
         if has_kw or "mode" in names:
@@ -661,13 +663,14 @@ def _call_runner_in_cwd(runner: Any, prompt: str, review_cwd: Path, reviewer: st
         return runner(prompt)
     if len(pos) == 2:
         return runner(prompt, review_cwd)
-    return runner(prompt, review_cwd, reviewer)
+    return runner(prompt, review_cwd, reviewers[0])
 
 
-def _invoke_review_runner(runner: Any, prompt: str, reviewer: str) -> tuple[Any, int, str]:
+def _invoke_review_runner(runner: Any, prompt: str, reviewers: list[str]) -> tuple[Any, int, str]:
     """Run the reviewer strictly inside a fresh empty tempdir with `mode='review'` so live `wt_dir` cannot be mutated."""
     with tempfile.TemporaryDirectory(prefix="gl-bq-review-") as empty_dir:
-        raw = _call_runner_in_cwd(runner, prompt, Path(empty_dir), reviewer)
+        raw = _call_runner_in_cwd(runner, prompt, Path(empty_dir), reviewers)
+    reviewer = reviewers[0]
     if isinstance(raw, tuple):
         if len(raw) >= 3:
             return raw[0], int(raw[1]), str(raw[2] or reviewer)
@@ -784,7 +787,8 @@ def review_and_grade_patch(
     """Run audit contracts + fresh-context cross-model review and score via verify_grade.grade_bundle."""
     wt = Path(wt_dir)
     safe_base = _validate_git_ref(base_ref)
-    reviewer, cross_model = pick_cross_model_reviewer(author_engine, agents=agents)
+    reviewers = _reviewer_order(author_engine, agents)
+    reviewer, cross_model = reviewers[0], len(reviewers) > 1
     diff_text = _git_stdout(wt, "diff", f"{safe_base}..HEAD", "--", timeout=30)
     touched = [line.strip() for line in _git_stdout(wt, "diff", "--name-only", f"{safe_base}..HEAD", "--", timeout=15).splitlines() if line.strip()]
     tier_info = verify_grade.classify_diff(touched)
@@ -803,7 +807,8 @@ def review_and_grade_patch(
         }
 
     prompt = _build_review_prompt(finding, diff_text, req_dims, wt_dir=wt)
-    raw_out, rc, actual_reviewer = _invoke_review_runner(runner, prompt, reviewer)
+    raw_out, rc, actual_reviewer = _invoke_review_runner(runner, prompt, reviewers)
+    cross_model = harness.canonical(actual_reviewer) not in ("none", reviewers[-1])
     if rc == 0 and actual_reviewer == "agy" and isinstance(raw_out, str):
         unwrapped = harness.answer("agy", raw_out)
         if unwrapped or '"event"' in raw_out:

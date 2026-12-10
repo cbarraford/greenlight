@@ -14,6 +14,7 @@ from chat import Norm
 @pytest.fixture()
 def harness_env(gl_home, monkeypatch):
     monkeypatch.setattr(harness, "binary", lambda n: n)
+    monkeypatch.setattr(harness.diag, "version", lambda: "deadbeef")
     monkeypatch.setenv("CODEX_HOME", str(gl_home / "codex"))  # no models cache: an effort passes as asked
     return harness.CONFIG.setdefault("harnesses", {})
 
@@ -379,18 +380,21 @@ def test_argv_claude_allows_approved_calls(harness_env):
     assert "--allowedTools" not in harness.argv("codex", "hi", allow=("Bash(x)",))[0]
 
 
-def test_fallback_chain_per_provider_dedupe_and_config(harness_env, monkeypatch):
+def test_fallback_chain_keeps_distinct_models_and_config_order(harness_env, monkeypatch):
     monkeypatch.setattr(harness, "installed", lambda n: n in ("claude", "agy", "codex"))
     monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex", "agy"])
-    # Explicit per-provider list: deduplicates by harness, skips primary harness and uninstalled ones, preserves order & effort
+    # Explicit models are deduplicated across effort changes, with each model's own effort.
     chain = harness.fallback_chain(
         "claude-opus-5-5",
         effort="high",
-        fallbacks=["claude-sonnet-5-5@low", "gemini-4-neon-high", "agy:claude-opus-5-5-high", "gpt-6.2-sol@medium", "gemini"],
+        fallbacks=["claude-sonnet-5-5@low", "gemini-4-neon-high", "agy:claude-opus-5-5-high", "gpt-6.2-sol@medium",
+                   "gemini", "claude-sonnet-5-5@high"],
     )
     assert chain == [
         ("claude", "claude-opus-5-5", "high"),
+        ("claude", "claude-sonnet-5-5", "low"),
         ("agy", "gemini-4-neon-high", "high"),
+        ("agy", "claude-opus-5-5-high", "high"),
         ("codex", "gpt-6.2-sol", "medium"),
     ]
     # Explicit empty list (--no-fallback) disables auto-fill
@@ -468,11 +472,39 @@ def test_proactive_usage_cap_cooldown_and_ordering(harness_env, gl_home, monkeyp
     harness.clear_limit("codex")
     assert harness.is_capped("codex", "gpt-6.2-sol", now=now + 10) is None
 
-    # order_by_availability moves capped providers after ready ones without dropping them
+    # Availability is checked per candidate, including provider-wide caps.
     chain = [("claude", "claude-opus-5-5", "high"), ("agy", "gemini-4-neon-high", "high"), ("codex", "gpt-6.2-sol", "high")]
     ordered, skipped = harness.order_by_availability(chain, now=now)
-    assert [h for h, _, _ in ordered] == ["agy", "codex", "claude"]
-    assert skipped == {"claude": "usage_cap"}
+    assert ordered == chain[1:]
+    assert skipped == {chain[0]: "usage_cap"}
+
+
+def test_ask_recognizes_model_specific_zero_exit_errors_and_keeps_other_models(gl_home, harness_env, monkeypatch):
+    monkeypatch.setattr(harness, "installed", lambda _: True)
+    primary = "agy:gemini-4-neon-high"
+    other = "agy:gemini-3.8-flash-medium"
+    calls = []
+
+    def fake_run(cmd, **_):
+        model = cmd[cmd.index("--model") + 1]
+        calls.append(model)
+        result = ({"status": "ERROR", "response": "You have exhausted your daily quota on this model."}
+                  if model == harness.route(primary)[1] else {"status": "SUCCESS", "response": "OK"})
+        return harness.subprocess.CompletedProcess(cmd, 0, json.dumps({"event": "result", "result": result}), "")
+
+    monkeypatch.setattr(harness.subprocess, "run", fake_run)
+    assert harness.ask("first", model=primary, fallbacks=[other]) == "OK"
+    assert calls == ["gemini-4-neon-high", "gemini-3.8-flash-medium"]
+    harness.clear_limit("agy", "gemini-4-neon-high", started=0)
+    assert harness.is_capped("agy", "gemini-4-neon-high") == "cooldown"
+    assert harness.is_capped("agy", "gemini-3.8-flash-medium") is None
+    assert harness.ask("second", model=primary, fallbacks=[other]) == "OK"
+    assert calls[-2:] == ["gemini-3.8-flash-medium", "gemini-3.8-flash-medium"]
+    assert harness.ask("opted out", model=primary, fallbacks=[]) == ""
+    assert len(calls) == 3
+    harness.record_limit("agy", "You have exhausted your daily quota on this model.")
+    assert harness.is_capped("agy") == "cooldown"
+    assert harness.is_capped("agy", "gemini-3.8-flash-medium") is None
 
 
 def test_agy_other_windows_cap_claude_models_only(harness_env, gl_home, monkeypatch):
@@ -596,6 +628,33 @@ def test_chat_and_decide_and_dash_fallback(harness_env, gl_home, monkeypatch):
     harness.clear_limit("claude")
     chat.TURN.pop("fallbacks", None)
 
+    # A second limit still leaves Codex available on the current turn and the next one.
+    for name in ("claude", "agy"):
+        harness.clear_limit(name)
+    tried.clear()
+    events.clear()
+
+    def two_capped(cmd, engine, text, norm, **kw):
+        if engine == "claude":
+            return fake_chat_run(cmd, engine, text, norm, **kw)
+        tried.append(engine)
+        if engine == "agy":
+            norm.pending_done = dict(e="done", ok=False, text="You've hit your weekly limit", context=0, window=None, ms=10)
+            return None, "model failed"
+        norm.reply = "answered by codex"
+        norm.pending_done = dict(e="done", ok=True, text="answered by codex", context=100, window=None, ms=50)
+        return "conv-codex", None
+
+    monkeypatch.setattr(chat, "run", two_capped)
+    chat.TURN["fallbacks"] = ["gemini-4-neon-high", "gpt-6.2-sol@high"]
+    assert chat._turn_owned("try both?", "claude-opus-5-5", "high")["text"] == "answered by codex"
+    assert tried == ["claude", "agy", "codex"]
+    tried.clear()
+    assert chat._turn_owned("next?", "claude-opus-5-5", "high")["ok"] and tried == ["codex"]
+    harness.clear_limit("claude")
+    harness.clear_limit("agy")
+    chat.TURN.pop("fallbacks", None)
+
     # auto.py uses configured fallback model/effort for fallback provider
     monkeypatch.setitem(greenlight.CONFIG, "model_fallbacks", {"auto": ["gpt-6-luna@low"]})
     monkeypatch.setattr(auto, "FILE", gl_home / "automations.json")
@@ -631,7 +690,8 @@ def test_chat_and_decide_and_dash_fallback(harness_env, gl_home, monkeypatch):
     monkeypatch.setattr(harness, "ask", fake_ask)
     res = decide.haiku("state", {"ok": {"type": "bool", "question": "ready?", "context": ""}}, decide.conf())
     assert res["ok"]["value"] is True and res["ok"]["prob"] == 0.9 and harness.is_capped("claude") == "cooldown"
-    assert ask_kwargs[-1]["exclude"] == ("claude",) and ask_kwargs[-1]["slot"] == "decide"
+    assert ask_kwargs[-1]["slot"] == "decide"
+    assert harness.available_fallbacks([("claude", harness.HAIKU, "low")]) == []  # fallback cannot retry the capped account
 
 
 def test_review_edge_cases(harness_env, gl_home, monkeypatch):

@@ -287,11 +287,13 @@ def test_timed_claude_run_reports_its_stages(gl_home, monkeypatch):
     assert seen[-1][:4] == ["claude", "-p", "--output-format", "json"]
     assert timing["tries"] == 1 and timing["harness"] == "claude" and timing["model_secs"] == 2.0 and timing["turn_secs"] == 2.5
     assert timing["in_tokens"] == 900 and timing["out_tokens"] == 30 and timing["startup_secs"] >= 0 and timing["wall_secs"] >= 0
-    # untimed runs keep the text output
-    assert harness.ask("p", "claude-haiku-5-5", fallbacks=[]) == json.dumps(result) and "--output-format" not in seen[-1]
+    # Untimed runs still decode the result so a provider error can't become a suggestion.
+    assert harness.ask("p", "claude-haiku-5-5", fallbacks=[]) == "Fix lint\nDo it."
+    assert seen[-1][:4] == ["claude", "-p", "--output-format", "json"]
     # an error result is no answer, even on exit 0
     result.update(is_error=True, result="There's an issue with the selected model")
     assert harness.ask("p", "claude-haiku-5-5", fallbacks=[], timing={}) == ""
+    assert harness.ask("p", "claude-haiku-5-5", fallbacks=[]) == ""
 
 
 def test_timing_for_other_harnesses_is_wall_time(gl_home):

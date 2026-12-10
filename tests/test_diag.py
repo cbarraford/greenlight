@@ -11,6 +11,7 @@ from unittest import mock
 
 import pytest
 
+import ade_common
 import auto
 import chat
 import diag
@@ -190,10 +191,11 @@ def test_usage_rollup_and_auto_reply_and_execute(diag_env, monkeypatch):
             },
         ]
     )
-    text, tok = auto.reply("claude", "warning: plain stderr\n42\n" + claude)
+    text, tok, failed = auto.reply("claude", "warning: plain stderr\n42\n" + claude)
     assert text == "warning: plain stderr\n42\nAll green." and tok == {"in_tokens": 100, "out_tokens": 7, "cost_cents": 1.23}, (text, tok)
-    assert auto.reply("claude", "Error: not logged in") == ("Error: not logged in", {})
-    assert auto.reply("codex", '{"type": "item.started", "item": {"type": "command_execution"}}\nboom') == ("boom", {})
+    assert not failed
+    assert auto.reply("claude", "Error: not logged in") == ("Error: not logged in", {}, False)
+    assert auto.reply("codex", '{"type": "item.started", "item": {"type": "command_execution"}}\nboom') == ("boom", {}, False)
 
     # end to end: a fake claude on PATH streams JSON; the run's record, log and event carry tokens, and a limit still falls back
     bin_ = diag_env / "bin"
@@ -345,8 +347,9 @@ def test_review_fixes_and_cmd_retry_span(diag_env, monkeypatch):
             {"type": "turn.failed", "error": {"message": "You've hit your usage limit"}},
         ]
     )
-    txt, _ = auto.reply("codex", codex_limit)
-    assert auto.LIMIT_RE.search(txt), txt
+    txt, _, failed = auto.reply("codex", codex_limit)
+    assert ade_common.LIMIT_RE.search(txt), txt
+    assert failed and auto.harness.is_limit_error(txt), txt
 
     # an empty salt (a crash mid-write) is replaced, not used
     (diag_env / "diag").mkdir(exist_ok=True)

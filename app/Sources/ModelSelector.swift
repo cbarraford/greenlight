@@ -328,9 +328,11 @@ struct ModelSelector: View {
             tier: tier,
             allowedHarnesses: allowedHarnesses
         )
-        let allOthers = configuredHarnesses(in: c.availableModels, where: keep).filter { $0 != primaryHarness }
-        let missing = allOthers.filter { h in !active.contains(where: { $0.harness == h }) }
-        if !allOthers.isEmpty || !active.isEmpty {
+        let choices = configuredHarnesses(in: c.availableModels, where: keep).compactMap { h in
+            defaultFallbackChoice(for: h, in: c.availableModels, tier: tier, excluding: h == primaryHarness ? model.wrappedValue : nil)
+        }
+        let missing = choices.filter { choice in !active.contains(where: { $0.harness == choice.harness }) }
+        if !choices.isEmpty || !active.isEmpty {
             VStack(alignment: .leading, spacing: DS.Space.s8) {
                 HStack(alignment: .firstTextBaseline, spacing: DS.Space.s8) {
                     Text("Fallbacks").font(ds(DS.TypeRole.labelSm)).foregroundColor(dim)
@@ -343,7 +345,7 @@ struct ModelSelector: View {
                             .help("Restore automatic per-provider fallbacks")
                     }
                 }
-                Text("Used in order if \(harnessDisplayName(primaryHarness)) hits a 5-hour or weekly cap.")
+                Text("Used in order when the selected model or subscription reaches its limit.")
                     .font(ds(DS.TypeRole.caption))
                     .foregroundColor(dim)
                     .fixedSize(horizontal: false, vertical: true)
@@ -356,8 +358,8 @@ struct ModelSelector: View {
                 }
                 if !missing.isEmpty {
                     FlowRow(spacing: DS.Space.s8) {
-                        ForEach(missing, id: \.self) { h in
-                            addFallbackChip(harness: h, active: active, primaryHarness: primaryHarness, binding: fbBinding)
+                        ForEach(missing, id: \.harness) { fb in
+                            addFallbackChip(fb, active: active, primaryHarness: primaryHarness, binding: fbBinding)
                         }
                     }
                 }
@@ -367,8 +369,9 @@ struct ModelSelector: View {
     }
 
     private func saveFallbacks(_ updated: [ModelFallback], primaryHarness: String, binding: Binding<[ModelFallback]?>) {
-        let hiddenPrimary = binding.wrappedValue?.first(where: { $0.harness == primaryHarness })
-        binding.wrappedValue = updated + (hiddenPrimary.map { [$0] } ?? [])
+        let primary = routeModel(model.wrappedValue)
+        let hiddenPrimary = binding.wrappedValue?.first(where: { $0.harness == primaryHarness && routeModel($0.model).id == primary.id })
+        binding.wrappedValue = updated + (updated.contains(where: { $0.harness == primaryHarness }) ? [] : hiddenPrimary.map { [$0] } ?? [])
     }
 
     private func fallbackRow(
@@ -379,7 +382,9 @@ struct ModelSelector: View {
         primaryHarness: String,
         binding: Binding<[ModelFallback]?>
     ) -> some View {
-        let choices = harnessModelChoices(for: fb.harness, in: c.availableModels, current: fb.model)
+        let choices = harnessModelChoices(for: fb.harness, in: c.availableModels, current: fb.model).filter {
+            fb.harness != primaryHarness || ($0.id != primaryHarness && !$0.matches(modelId: model.wrappedValue))
+        }
         let selectedChoice = choices.first(where: { $0.matches(modelId: fb.model) }) ?? choices.first
         let currentEffort = selectedChoice.map {
             currentModelEffort(for: $0, modelId: fb.model, storedEffort: fb.effort.isEmpty ? (tier == .fast ? "low" : "medium") : fb.effort)
@@ -492,14 +497,14 @@ struct ModelSelector: View {
     }
 
     private func addFallbackChip(
-        harness: String,
+        _ added: ModelFallback,
         active: [ModelFallback],
         primaryHarness: String,
         binding: Binding<[ModelFallback]?>
     ) -> some View {
         let shape = RoundedRectangle(cornerRadius: DS.Radius.sm)
+        let harness = added.harness
         return Button {
-            guard let added = defaultFallbackChoice(for: harness, in: c.availableModels, tier: tier) else { return }
             saveFallbacks(active + [added], primaryHarness: primaryHarness, binding: binding)
         } label: {
             HStack(spacing: DS.Space.s4) {

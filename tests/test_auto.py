@@ -65,6 +65,26 @@ def test_execute_precheck_failure_is_failed_not_skipped(gl_home, monkeypatch):
     assert len(pings) == 2 and "invalid_grant" in pings[0][0] and pings[0][1] == {"kind": "automation-failed"}
 
 
+def test_automation_uses_same_harness_fallback_after_model_quota(gl_home, monkeypatch):
+    monkeypatch.setitem(auto.CONFIG, "model_fallbacks", {"auto": ["gemini-3.8-flash-medium"]})
+    auto.save({"job": {"schedule": "* * * * *", "prompt": "check", "model": "gemini-4-neon-high"}})
+    models = []
+
+    def run(cmd, **_):
+        model = cmd[cmd.index("--model") + 1]
+        models.append(model)
+        result = ({"status": "ERROR", "response": "You have exhausted your daily quota on this model."}
+                  if model == "gemini-4-neon-high" else {"status": "SUCCESS", "response": "finished"})
+        return auto.subprocess.CompletedProcess(cmd, 0, json.dumps({"event": "result", "result": result}), "")
+
+    monkeypatch.setattr(auto.harness, "binary", lambda h: h)
+    monkeypatch.setattr(auto.subprocess, "run", run)
+    auto.execute("job")
+    record = json.loads((auto.DIR / "runs.jsonl").read_text())
+    assert models == ["gemini-4-neon-high", "gemini-3.8-flash-medium"]
+    assert (record["status"], record["model"]) == ("ok", models[-1])
+
+
 def test_kill_process_tree_and_process_start(gl_home):
     root, phase = 12345, 12346
     (auto.STATE / f"orchestrator-phase-{root}.pid").write_text(str(phase))
@@ -127,9 +147,10 @@ def test_reply_parses_stream_json_and_preserves_plain_lines():
         json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "id": "t1", "input": {"command": "pytest"}}]}}),
         json.dumps({"type": "result", "is_error": False, "result": "All green", "usage": {"input_tokens": 12, "output_tokens": 5}}),
     ])
-    text, tokens = auto.reply("claude", raw)
+    text, tokens, failed = auto.reply("claude", raw)
     assert "plain stderr note" in text and "All green" in text
     assert tokens.get("in_tokens") == 12 and tokens.get("out_tokens") == 5
+    assert not failed
 
 
 def test_orchestrator_success_and_timeout(gl_home):
@@ -180,15 +201,17 @@ def test_spawn_tick_alive_and_auto_candidates(gl_home, monkeypatch, capsys):
     with mock.patch.object(auto.os, "kill", side_effect=ProcessLookupError):
         assert not auto.alive("me")
 
-    # _auto_candidates(): respects provider, appends CONFIG["agents"], skips pi without bypass, reorders capped
+    # The automation chain honors its provider, excludes Pi without bypass and skips capped models.
     monkeypatch.setitem(auto.CONFIG, "agents", ["claude", "codex", "pi"])
     monkeypatch.setitem(auto.CONFIG, "harnesses", {"pi": {"bypass": False}})
+    chain = auto._auto_chain({"model": "claude-opus-5-5", "effort": "high"})
+    assert chain == [("claude", "claude-opus-5-5", "high"), ("codex", None, "high")]
     with mock.patch.object(auto.harness, "is_capped", side_effect=lambda h, *_a, **_kw: "cooldown" if h == "claude" else None):
-        cands = auto._auto_candidates({"model": "claude-opus-5-5", "effort": "high"})
-    assert [h for h, _, _ in cands] == ["codex", "claude"]  # claude moved last; pi excluded without bypass
+        cands = auto.harness.available_fallbacks(chain)
+    assert cands == chain[1:]  # capped Claude is skipped, and Pi still requires bypass
     monkeypatch.setitem(auto.CONFIG, "harnesses", {"pi": {"bypass": True}})
     with mock.patch.object(auto.harness, "is_capped", return_value=None):
-        cands2 = auto._auto_candidates({"provider": "agy", "model": "claude-opus-5-5"})
+        cands2 = auto.harness.available_fallbacks(auto._auto_chain({"provider": "agy", "model": "claude-opus-5-5"}))
     assert cands2[0][0] == "agy" and "pi" in [h for h, _, _ in cands2]
 
     # spawn & tick

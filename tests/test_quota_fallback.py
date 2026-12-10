@@ -202,6 +202,15 @@ greenlight.CONFIG["agents"] = ["agy"]
 assert greenlight.handoff_agent("agy") is None
 greenlight.CONFIG["agents"] = ["agy", "claude", "codex"]
 
+reset()
+# A pane with a known model and a model-specific cap leaves another pool on the same harness eligible.
+scoped = {"id": "w", "agent": {"state": "done", "type": "agy", "model": "gemini-pro", "pane_key": "t:l"}}
+with mock.patch.object(greenlight, "orca", return_value={"terminal": {"tail": ["You have exhausted your daily quota on this model. Resets in 3h."]}}):
+    greenlight.screen(scoped, terms)
+assert harness.is_capped("agy", "gemini-pro") and not harness.is_capped("agy", "claude-sonnet")
+assert not orchestrate.exhausted_of(scoped)
+harness_limits.clear_limit("agy")
+
 # ---- every pick skips a capped agent: the orchestrator's dispatch, the Basement's default agent, dash.py run's order
 reset()
 usage(agy=time.time() + 56 * 3600)  # the 12-10 reading: agy's window full for 56 h, nothing recorded yet
