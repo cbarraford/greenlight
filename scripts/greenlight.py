@@ -951,7 +951,7 @@ def _file_stat_key(path):
         return None
     try:
         st = Path(path).stat()
-        return (str(path), st.st_ino, st.st_mtime_ns, st.st_size)
+        return (str(path), *diag.stat_key(path, st))  # a same-size rewrite in one mtime tick is a new key too
     except OSError:
         return (str(path), 0, 0, -1)
 
@@ -980,6 +980,8 @@ def _is_repo_untrusted(main):
 
 
 def _lifecycle_cache_key(project):
+    # ponytail: keyed on the files only; a repo whose origin changes mid-process (its _base_id) keeps its old restamps
+    # until one of them changes or the process restarts. Add _base_id to the key if that ever shows up.
     own = _own_lifecycle(project)
     names = _lifecycle_names(project)
     default_lc = ROOT / "lifecycles" / "default.md"

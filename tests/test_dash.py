@@ -686,7 +686,12 @@ assert dash.settings("lifecycle-get", "greenlight", "")["checklist"] == ""
 # lands in your file, and they keep following it
 _lb = Path(tempfile.mkdtemp()) / "lc-base.md"
 _lcv = lambda c: f"# lc\n\nWhy.\n\n1. `ci_green` — CI.\n2. `merge` — Merge.\n\n## Local Checks\n\n- `lint`: {c}\n"
-with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_lb, _lb.read_text(), "bundled")):
+# these swap the base (or its id) for stand-ins, not files: the lifecycle's stat-keyed cache, keyed on the files, is off for them
+def _nocache():
+    return mock.patch.object(dash.greenlight, "_lifecycle_cache_key", lambda p: None)
+
+
+with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_lb, _lb.read_text(), "bundled")), _nocache():
     _lb.write_text(_lcv("make lint"))
     _g = dash.settings("lifecycle-get", "lc", "")
     dash.settings("lifecycle-set", "lc", json.dumps({k: _g[k] for k in ("stages", "options", "checklist", "intro")} | {"rules": "Mine."}))
@@ -708,7 +713,7 @@ _app = lambda g: {"stages": [{k: s.get(k, "") for k in ("key", "req", "done", "r
 _echo = lambda g: {k: v for k, v in _app(g).items() if k in g["tracks_base"]} | {"src": g["tracks_src"]}  # RulesStore.got()'s loadedDoc
 _sv = lambda order, rules: "# lc\n\nWhy.\n\n" + "\n".join(f"{i}. `{k}` — {k}." for i, k in enumerate(order, 1)) + f"\n\n## Rules\n\n{rules}\n"
 _keys = lambda g: [s["key"] for s in g["stages"]]
-with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_lb, _lb.read_text(), "bundled")):
+with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_lb, _lb.read_text(), "bundled")), _nocache():
     _lb.write_text(_sv(["ci_green", "verified", "reviewed", "merge"], "r1"))
     dash.settings("lifecycle-reset", "lc", "")
     _g = dash.settings("lifecycle-get", "lc", "")  # no copy yet: every part is the base's
@@ -772,7 +777,7 @@ dash.settings("lifecycle-reset", "lc", "")
 _gone = [False]
 _dflt = dash.greenlight.ROOT / "lifecycles/default.md"
 with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_dflt, _dflt.read_text(), "default") if _gone[0]
-                       else (_lb, _lb.read_text(), "bundled")):
+                       else (_lb, _lb.read_text(), "bundled")), _nocache():
     _lb.write_text(_sv(["ci_green", "merge"], "P0"))
     _g = dash.settings("lifecycle-get", "lc", "")
     dash.settings("lifecycle-set", "lc", json.dumps(_app(_g) | {"intro": "Mine.", "loaded": _echo(_g)}))
@@ -808,7 +813,7 @@ _pb.write_text(_sv(["ci_green", "deploy", "merge"], "Repo rule."))
 _src = ["repo"]
 with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_pb, _pb.read_text(), "repo") if _src[0] == "repo" and repo
                        else (dash.greenlight.ROOT / "lifecycles/default.md", (dash.greenlight.ROOT / "lifecycles/default.md").read_text(), "default")), \
-        mock.patch.object(dash.greenlight, "_base_id", lambda p, kind, f=None: "rid" if kind == "repo" else Path(f).name):
+        mock.patch.object(dash.greenlight, "_base_id", lambda p, kind, f=None: "rid" if kind == "repo" else Path(f).name), _nocache():
     _g = dash.settings("lifecycle-get", "lc", "")
     assert (_g["source"], _g["tracks_src"]) == ("repo", "repo"), _g
     _page, _loaded = _app(_g), _echo(_g)
@@ -821,7 +826,7 @@ with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_p
 dash.settings("lifecycle-reset", "lc", "")
 _rid = ["rid1"]
 with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_pb, _pb.read_text(), "repo")), \
-        mock.patch.object(dash.greenlight, "_base_id", lambda p, kind, f=None: _rid[0] if kind == "repo" else Path(f).name):
+        mock.patch.object(dash.greenlight, "_base_id", lambda p, kind, f=None: _rid[0] if kind == "repo" else Path(f).name), _nocache():
     _pb.write_text(_sv(["ci_green", "merge"], "R1"))
     _g = dash.settings("lifecycle-get", "lc", "")
     dash.settings("lifecycle-set", "lc", json.dumps(_app(_g) | {"intro": "Mine.", "loaded": _echo(_g)}))
