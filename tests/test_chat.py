@@ -3143,8 +3143,6 @@ def test_board_note_reads_last_json_scan_timestamp_end_to_end(tmp_path, monkeypa
     assert seen["scanned"] == full_scan_ts
 
 
-
-
 def test_turn_diag_kind_names_what_started_the_turn():
     assert chat.turn_diag_kind("what's next?") == "typed"
     assert chat.turn_diag_kind("(Greenlight, not typed by the user: they were last in qa.)\nship it") == "typed"  # a focus note
@@ -3182,3 +3180,208 @@ def test_chat_turn_event_splits_prep_first_and_post_from_the_model_run(gl_home, 
     last = [json.loads(x) for x in chat.diag.path().read_text().splitlines()][-1]
     assert last["kind"] == "chat_turn" and last["turn_kind"] == "typed" and last["ok"] is False, last
     assert not {"prep_secs", "first_secs", "post_secs"} & set(last), last
+
+
+def test_head_bound_scopes_the_head_check_to_commit_actions():
+    # 2026-12-09: a push closed "turn full send on for #477 and #482 and start a space?" twice; full send follows new pushes
+    assert not chat.head_bound("Turn full send on for #477 and #482 and start a space to fix the panel?")
+    assert not chat.head_bound("Steward #42?") and not chat.head_bound("Start a new workspace for the flaky test?")
+    for q in ("Merge #42?", "Approve #42?", "Push the fix to #42?", "Delete feature-one?", "Full send #42, then merge it?",
+              "Want me to rebase #42?", "Mark #42 ready?", "Close #42 and start a space for the rest?"):
+        assert chat.head_bound(q), q
+    # unclear: fails closed
+    assert chat.head_bound("") and chat.head_bound("#42?") and chat.head_bound("Should I do it for #42?")
+    # review of #492: synonyms of a merge, undraft, push, revert or delete stay bound beside a free word
+    for q in ("Pause #42 and kill the workspace?", "Watch #42 and tear down feature-one?", "Hold #42 and trash the space?",
+              "Steward #42 and abandon it if CI fails?", "Watch #42 and roll it back?", "Watch #42 and mark it verified?",
+              "Watch #42 and take it out of draft?", "Watch #42 and finish it when green?",
+              "Steward #42 and update the branch from main?", "Start a space to wipe feature-one?"):
+        assert chat.head_bound(q), q
+    # full send explaining itself ("drive it to merge") follows new pushes by definition; another commit word still binds it
+    assert not chat.head_bound("Turn full send on for #477 and #482? It will drive both to merge.")
+    assert not chat.head_bound("Turn full send on for #477?\nOptions: Yes (auto-merges when green) | No")
+    assert chat.head_bound("Watch #42 and drive it to merge?")  # not full send: a merge
+    assert chat.head_bound("Full send #42 and drive it to merge, then delete feature-one?")
+
+
+# verify of #492: unlisted commit actions ("fast-forward", "request changes", "post the review") read as commit-free; now any
+# clause led by an unrecognised verb binds the question, whatever the word
+_UNLISTED_COMMIT_ASKS = (
+    "Watch #42 and fast-forward main?", "Watch #42 and request changes?", "Watch #42 and post the review?",
+    "Steward #42, then fast-forward it?", "Full send #42 but fast-forward main first?", "Hold #42 and resolve the threads?",
+    "Start a space and bump the version on #42?", "Keep an eye on #42 and submit my pending review?",
+    "Fast-forward main now?\n\nI can also watch #42.",  # the ask above the last paragraph still counts
+    "Watch #42?\nOptions: Yes | Fast-forward it",  # and so does an option
+    # reviews of the fix: what follows a free action in its own clause counts too
+    "Watch #42 & fast-forward main?", "Watch #42 + fast-forward main?", "Watch #42 by fast-forwarding main?",
+    "Steward #42 by requesting changes?", "Watch #42 to request changes?", "Watch #42 which lets Chief bring it in?",
+    "Steward #42 into main?", "Steward #42 → main?", "Steward #42 all the way in?", "Watch #42 or greenlight it?",
+    "Watch #42 and +1 it?", "Keep an eye on #42 and the button?", "Watch #42 and the fast-forward?",
+    "Watch #42 and skip the failing checks?", "Start an agent to fast-forward main?", "Start a task to bring #42 into main?",
+    "Launch an agent that requests changes on #42?", "Remind me to fast-forward main?", "Look into fast-forwarding main?",
+    "Start a space and the bot can fast-forward main?", "Fast-forward main next.\n\nOr should I just watch #42?",
+    "Would you like me to fast-forward main.\n\nOr watch #42?",
+    # second review: imperatives made of filler words, an offer beside full send's own wording, a plan stated as prose
+    "Watch #42, then let it in?", "Watch #42 and let it go in?", "Watch #42 and do it?", "Watch #42 and run it in now?",
+    "Hold off on #42, or go ahead?", "Watch #42 and send it?", "Start a space for fast-forwarding main?",
+    "Full send #42, or I can take it to merge now?", "Turn full send on for #42 and take the others to merge now?",
+    "Steward #42. It goes in when green.\n\nOK?", "I can watch #42. It'll fast-forward main once green.\n\nWant that?",
+)
+# the 12-09 question as Chief asked it: prose, an offer, and full send explaining itself
+_INCIDENT_QUESTION = (
+    "The panel is wrong. This host doesn't have `term-idle-render` in full send, although you turned it on. I can't read the "
+    "Mac to confirm that. [#482](https://github.com/octo/app/pull/482) looks to be in the same state.\n\n"
+    "I can turn full send on here for both, which lets Chief drive them through to merge. I can also start a space to fix "
+    "the panel and the button.")
+
+
+def test_head_bound_fails_closed_on_unlisted_commit_actions():
+    for q in _UNLISTED_COMMIT_ASKS:
+        assert chat.head_bound(q), q
+    assert chat.head_bound("Watch #42?", ["Yes", "Fast-forward it"]) and chat.head_bound("Watch #42?", ["Request changes"])
+    assert chat.head_bound("Watch #42?", ["Yes", "Let it in"]) and chat.head_bound("Watch #42?", ["Do it now"])
+    assert chat.head_bound("Fast-forward main?\n\nOr should I watch #42?")
+    # still commit-free: full send, steward, watch, start a space, with targets, conditions and the space's own task
+    for q in ("Turn full send on for #477 and #482 and start a space to fix the panel?", "Steward #42 if CI fails?",
+              "Watch #42 until CI passes?", "Want me to keep an eye on #42?", "Start a space to fix the panel and the button?",
+              "Should I keep watching #42 or leave it?", "Want me to keep an eye on #42 while CI runs?",
+              "Investigate why #42's pipeline is red?", "Pause #42 until CI is green?", "Put #42 in full send?",
+              "Pause full send on #42?", "Keep #42 on hold?", "Start a space to fix the panel spacing?",
+              "Start a space to fix #42's CI and add a test?", "Start a task to fix the flaky test in tests/test_chat.py?",
+              "Want me to keep an eye on #42 and let you know?", "Watch #42 for new comments?", "Do you want me to watch #42?",
+              "Turn full send on for #42 and #482?\n\nBoth are green right now.", _INCIDENT_QUESTION):
+        assert not chat.head_bound(q), q
+    assert not chat.head_bound(_INCIDENT_QUESTION, ["Both", "Just full send here", "Leave it"])
+    assert not chat.head_bound("Turn full send on for #42?", ["Yes, it'll drive it to merge", "No"])
+    assert chat.head_bound(_INCIDENT_QUESTION, ["Both", "Fast-forward main"])
+    assert chat.head_bound(_INCIDENT_QUESTION.replace("I can also start", "I can also fast-forward main and start"))
+
+
+def test_unlisted_commit_action_question_goes_stale_on_a_push(monkeypatch):
+    import dash, decisions, greenlight
+    allowed = dash.BoardAllow({"qa": ("github", "octo/app", "#42", "B", "", "main", "id-qa", "feature", "ci/agent")})
+    monkeypatch.setattr(greenlight, "mr_details", lambda *a: {"sha": "B", "target_branch": "main", "state": "opened"})
+    rec = _full_send_rec()
+    monkeypatch.setattr(decisions, "load", lambda: [rec])
+    for question, options in ((q, ["Yes", "No"]) for q in _UNLISTED_COMMIT_ASKS[:3]):
+        rec["question"], rec["options"] = question, options
+        assert chat.stale_pending_question(("", allowed)) is True, question
+        assert chat.live_question_status(("", allowed)) == "stale", question
+    rec["question"], rec["options"] = "Watch #42?", ["Yes", "Fast-forward it"]  # only the option names it
+    assert chat.live_question_status(("", allowed)) == "stale"
+    rec["question"], rec["options"] = _INCIDENT_QUESTION, ["Both", "Just full send here", "Leave it"]
+    assert chat.stale_pending_question(("", allowed)) is False
+    assert chat.live_question_status(("", allowed)) == "valid"
+
+
+def _full_send_rec(question="Turn full send on for #42 and start a space to fix the panel?"):
+    return {"via": "chat", "chat": chat.chat_identity(), "answer": None, "closed": None, "worktree_id": "id-qa",
+            "repo": "octo/app", "forge": "github", "mr": "#42", "sha": "A", "target_branch": "main",
+            "question": question, "options": ["Both", "Neither"]}
+
+
+def test_commit_free_question_survives_a_push_but_merge_question_does_not(monkeypatch):
+    import dash, decisions, greenlight
+    allowed = dash.BoardAllow({"qa": ("github", "octo/app", "#42", "B", "", "main", "id-qa", "feature", "ci/agent")})
+    rec = _full_send_rec()
+    monkeypatch.setattr(decisions, "load", lambda: [rec])
+    monkeypatch.setattr(greenlight, "mr_details", lambda *a: {"sha": "B", "target_branch": "main", "state": "opened"})
+    assert chat.stale_pending_question(("", allowed)) is False
+    assert chat.live_question_status(("", allowed)) == "valid"
+    monkeypatch.setattr(greenlight, "mr_details", lambda *a: {"sha": "B", "target_branch": "main", "state": "merged"})
+    assert chat.live_question_status(("", allowed)) == "stale"  # merged since: still closes it
+    other = dash.BoardAllow({"qa": ("github", "octo/app", "#43", "B", "", "main", "id-qa", "feature")})
+    assert chat.stale_pending_question(("", other)) is True  # a different MR: still closes it
+    rec["question"], rec["options"] = "Merge #42?", ["Yes", "No"]
+    assert chat.stale_pending_question(("", allowed)) is True
+    monkeypatch.setattr(greenlight, "mr_details", lambda *a: {"sha": "B", "target_branch": "main", "state": "opened"})
+    assert chat.live_question_status(("", allowed)) == "stale"
+    rec["question"], rec["options"] = "Turn full send on for #42?", ["Yes", "Merge it now"]  # an option names a merge
+    assert chat.stale_pending_question(("", allowed)) is True
+
+
+def test_push_while_composing_drops_an_unlisted_commit_question_only(tmp_path, monkeypatch):
+    # the save-time check through a real turn and the real asked_question: a push while the reply was written drops a
+    # fast-forward question (verify of #492) and keeps a full-send one
+    import dash, decisions
+    monkeypatch.setattr(chat, "DIR", str(tmp_path))
+    monkeypatch.setattr(chat, "PIDFILE", str(tmp_path / "pid"))
+    monkeypatch.delenv("GREENLIGHT_ONLY", raising=False)
+    monkeypatch.setattr(decisions, "asked", lambda *a, **kw: None)
+    for question, kept in (("Watch #42 and fast-forward main?", False), ("Steward #42 and request changes?", False),
+                           ("Turn full send on for #42 and start a space to fix the panel?", True)):
+        head = ["A"]
+        monkeypatch.setattr(dash, "board", lambda head=head, **kw: ("- qa", dash.BoardAllow(
+            {"qa": ("github", "octo/app", "#42", head[0], "", "main", "id-qa", "feature", "ci/agent")})))
+        def reply(cmd, engine, text, norm, head=head, question=question, **kw):
+            head[0] = "B"
+            norm.reply = question
+            norm.pending_done = {"e": "done", "ok": True, "text": norm.reply, "context": 0, "window": None, "ms": None}
+            return None, None
+        monkeypatch.setattr(chat, "run", reply)
+        for f in ("asked", chat.QUESTION_DELIVERY):
+            (tmp_path / f).unlink(missing_ok=True)
+        events = []
+        monkeypatch.setattr(chat, "emit", lambda events=events, **e: events.append(e))
+        chat.turn("what about #42", "claude-haiku-5-5", None)
+        assert events[-1]["ok"] is True, question
+        assert (tmp_path / "asked").exists() == kept, question
+        delivery = tmp_path / chat.QUESTION_DELIVERY
+        assert (delivery.exists() and delivery.read_text() == "stale") != kept, question
+
+
+def test_identity_moved_ignores_head_only_for_commit_free_questions():
+    old = ("github", "octo/app", "#42", "A", "", "main", "id-qa", "feature", "review/me")
+    pushed = ("github", "octo/app", "#42", "B", "", "main", "id-qa", "feature", "ci/agent")
+    assert chat._identity_moved(pushed, old, True) and not chat._identity_moved(pushed, old, False)
+    assert chat._identity_moved(pushed[:7] + ("other",) + pushed[8:], old, False)  # branch changed
+    assert chat._identity_moved(pushed[:8] + ("done/done",), old, False)  # finished meanwhile
+    assert chat._identity_moved(None, old, False)
+
+
+def test_answer_to_commit_free_question_after_push_is_heard(tmp_path, monkeypatch):
+    import dash, decisions, greenlight
+    monkeypatch.setattr(chat, "DIR", str(tmp_path))
+    monkeypatch.delenv("GREENLIGHT_ONLY", raising=False)
+    allowed = dash.BoardAllow({"qa": ("github", "octo/app", "#42", "B", "", "main", "id-qa", "feature", "ci/agent")})
+    monkeypatch.setattr(dash, "board", lambda **kw: ("- qa (#42, octo/app): ci", allowed))
+    monkeypatch.setattr(decisions, "load", lambda: [_full_send_rec()])
+    monkeypatch.setattr(greenlight, "mr_details", lambda *a: {"sha": "B", "target_branch": "main", "state": "opened"})
+    monkeypatch.setattr(decisions, "forget_chat", lambda **kw: (_ for _ in ()).throw(AssertionError("question closed")))
+    heard = []
+    monkeypatch.setattr(decisions, "quiet", lambda *a, **kw: heard.append(a))
+    (tmp_path / "asked").write_text("Turn full send on for #42 and start a space to fix the panel?")
+    captured, events = [], []
+    _stub_run(monkeypatch, captured)
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    chat.turn("Both", "claude-haiku-5-5", None)
+    assert events[-1]["ok"] is True and captured and "STALE QUESTION" not in captured[0]["text"]
+    assert ("heard", "Both") in heard and captured[0]["req"].endswith("Both")
+
+
+def test_new_instruction_replaces_stale_notice_only_when_commit_free(tmp_path, monkeypatch):
+    import dash, decisions
+    monkeypatch.setattr(chat, "DIR", str(tmp_path))
+    monkeypatch.delenv("GREENLIGHT_ONLY", raising=False)
+    allowed = dash.BoardAllow({"qa": ("github", "octo/app", "#42", "B", "", "main", "id-qa", "feature", "ci/agent")})
+    monkeypatch.setattr(dash, "board", lambda **kw: ("- qa (#42, octo/app): ci", allowed))
+    monkeypatch.setattr(decisions, "forget_chat", lambda **kw: None)
+    monkeypatch.setattr(decisions, "quiet", lambda *a, **kw: None)
+    for message, stale in (("Turn full send on for #42 and start a space to fix the panel", False),
+                           ("Both", True), ("yes do it now", True), ("Merge #42 and start a space for the panel", True),
+                           # review of #492: a reply that leads with an answer is answering the closed merge question
+                           ("yes go ahead, then keep an eye on it", True), ("Do it and keep an eye on CI", True),
+                           ("Both, and start a space for the panel", True), ('"sure", then watch it', True),
+                           # verify of #492: an unlisted commit action keeps the notice
+                           ("Watch #42 and fast-forward main onto it", True), ("Keep an eye on #42 and request changes", True),
+                           ("Steward #42 and post the review when CI passes", True),
+                           ("Turn full send on for #42 and let it in", True), ("Full send #42 or take it to merge now", True)):
+        rec = _full_send_rec("Merge #42?")
+        monkeypatch.setattr(decisions, "load", lambda rec=rec: [rec])
+        captured = []
+        _stub_run(monkeypatch, captured)
+        monkeypatch.setattr(chat, "emit", lambda **e: None)
+        chat.turn(message, "claude-haiku-5-5", None)
+        assert captured and ("STALE QUESTION" in captured[0]["text"]) == stale, message
+        assert (chat.NEW_INSTRUCTION_NOTICE in captured[0]["text"]) != stale, message
+        assert "approval for" in captured[0]["text"], message  # either notice keeps the old question's commit unapproved

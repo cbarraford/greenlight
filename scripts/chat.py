@@ -849,10 +849,169 @@ def _stage_done(stage):
     return step == "done" or owner == "done"
 
 
-def _target_stale(target, identity, backfilled):
+# A chat question binds to the request head only when its action is commit-specific (#477/#482, 2026-12-09: a push between
+# "turn full send on for #477 and #482?" and "Both" closed it twice, though full send is meant to follow new pushes).
+# Safety: an answer may only act on the commit it was asked about when the action consumes that commit, so a merge, approval,
+# push, delete (and their kin below) keeps the head and target-branch check. Fail closed: a question is released from it only
+# when it names a recognised commit-independent action AND no commit-bound word at all ("full send … then merge" stays bound).
+# The MR, branch, goal, open/closed and done checks apply to every question.
+COMMIT_ACTION_RE = re.compile(
+    r"\b(merg\w*|approv\w*|lgtm|sign[- ]?off|accept\w*|land\w*|ship\w*|(force[- ]?)?push\w*|delet\w*|remov\w*|rm|prune\w*|"
+    r"clean[- ]?up\w*|clos\w*|reopen\w*|archiv\w*|discard\w*|drop\w*|reset\w*|revert\w*|rebas\w*|squash\w*|cherry[- ]?pick\w*|"
+    r"commit\w*|undraft\w*|draft\w*|ready|automerge\w*|release\w*|deploy\w*|tag\w*|publish\w*|finish\w*|verif\w*|"
+    r"kill\w*|trash\w*|nuke\w*|wip(e|es|ed|ing)|destroy\w*|tear(s|ing)? ?down|teardown|abandon\w*|"
+    r"roll\w*( (it|them|this|that|those|these))?[- ]?back|amend\w*|retarget\w*|update (the |its |their )?branch\w*)\b")
+FREE_ACTION_RE = re.compile(
+    r"\b(full[- ]?send|steward\w*|watch\w*|keep an eye|look (into|at)|investigat\w*|check on|nudg\w*|remind\w*|hold|pause\w*|"
+    r"(start|spin up|open|create|make|kick off|launch)( (a|an|another|one|the))?( new)? (space|workspace|worktree|task|agent)s?)\b")
+# What full send is ("it will drive them to merge", "auto-merges when green") follows every new push by definition, so a
+# full-send question that explains itself isn't bound by those words. Only said of full send, it or Chief, and never "now":
+# an offer to take something to merge ("or I can take it to merge now") still binds, as does any other commit word.
+FULL_SEND_MERGE_RE = re.compile(
+    r"\b(it|it'll|that|that'll|this|which|full send|chief)( will| would| lets chief| let chief| has chief)? "
+    r"(drive|drives|take|takes|carry|carries)( (it|them|both|each|all))?( all the way| through)? to (a )?merge\b"
+    r"(?! (now|right away|immediately|today|tonight))|"
+    r"\bauto-?merg\w*( (it|them|both|each))?( once| when| as soon as) (it'?s |they'?re |it is |they are )?(green|passing)\b")
+
+
+# Fail closed on phrasing too (verify of #492: "watch #42 and fast-forward main?", "… and request changes?" and "… and post
+# the review?" named no listed word). Every clause of the ask must be filler or a target, a recognised commit-free action
+# with only a target as its object (full send, steward, watch, hold, …), or one that takes a description (a new space,
+# investigate) whose description is a noun phrase or "to <build verb> …"; right after such a description, a short noun
+# phrase carries it on ("start a space to fix the panel and the button"). Anything else (an unlisted verb, "into main", "by
+# fast-forwarding it") binds the question, so an action nobody listed stays head-bound instead of needing a new word above.
+_FREE_TARGET_HEAD_RE = re.compile(
+    r"((turn|switch|put|set|leave|keep)( \S+)?( on| off)? |(enable|disable|start|stop|pause|resume|try|use) )?full[- ]?send|"
+    r"(put|add|move|set) (#\d+|it|them|both|all|each|the \w+) (in|into|to|on) full[- ]?send|steward\w*|(keep )?watch\w*|"
+    r"keep an eye( on)?|check on|nudg\w*|remind\w*|keep (#\d+|it|them|both|all) on hold|hold|pause\w*|"
+    r"let (you|me) know|ping|notify|tell (you|me)")
+_FREE_DESCRIBED_HEAD_RE = re.compile(
+    r"look (into|at)|investigat\w*|"
+    r"(start|spin up|open|create|make|kick off|launch)( (a|an|another|one|the))?( new)? (space|workspace|worktree|task|agent)s?")
+_LEAD_WORDS = frozenset((
+    "i", "we", "you", "me", "us", "it", "they", "them", "can", "could", "would", "will", "shall", "should", "may", "might",
+    "also", "just", "only", "then", "now", "please", "want", "wanna", "like", "to", "does", "ok",
+    "okay", "yes", "no", "sure", "i'd", "i'll", "we'll", "let's", "both", "either", "neither", "all", "each", "this",
+    "these", "those", "so", "here", "there", "it'll", "they'll", "options", "option", "recommend", "suggest", "rather", "instead",
+))
+_BENIGN_WORDS = _LEAD_WORDS | frozenset((
+    "the", "a", "an", "its", "their", "one", "ones", "for", "on", "off", "in", "of", "at", "about", "pr", "prs", "mr",
+    "mrs", "ci", "pipeline", "pipelines", "checks", "tests", "green", "red", "passes", "passing", "fails",
+    "failing", "runs", "running", "pending", "queued", "done", "is", "are", "it's", "they're", "be", "not", "later",
+    "again", "tomorrow", "today", "nothing", "leave", "rest", "other", "others", "same", "too", "as", "well", "why",
+    "what", "how", "lets", "chief", "new", "comments", "updates", "activity", "right",
+))
+_NOUN_LEAD = frozenset((
+    "the", "a", "an", "its", "their", "his", "her", "my", "our", "your",
+))
+_BUILD_VERBS = frozenset((
+    "fix", "add", "build", "implement", "write", "debug", "diagnose", "find", "figure", "work", "design", "prototype",
+    "test", "improve", "refactor", "rework", "tidy", "polish", "document", "explain", "research", "reproduce", "repro",
+    "handle", "cover", "support", "track", "sort", "fixing", "adding", "building", "implementing", "writing", "debugging",
+    "diagnosing", "finding", "designing", "prototyping", "testing", "improving", "refactoring", "reworking", "documenting",
+    "researching", "reproducing", "handling", "make", "making", "speed", "clarify", "rename", "split", "simplify",
+))
+_QUESTION_OPENER_RE = re.compile(r"^((do|would|could|can|shall|should|will) (you|i|we)( (want|like))?( me| us)?( to)?|let (me|us))\b ?")
+# a statement (prose the question stands on) still counts as an ask when it says what will happen: "It goes in when green."
+_STATEMENT_PLAN_RE = re.compile(r"\b(will|'ll|would|'d|going to|goes|gets|can(?!'t|not)|could|should|shall|then)\b")
+_BINDING_PREPS = frozenset(("into", "onto", "through", "toward", "towards", "in-to"))
+_TARGET_RE = re.compile(r"[#!]?\d+('s)?")
+_CLAUSE_SPLIT_RE = re.compile(
+    r"[,;:|()\[\]{}—–&]+|\s[-+]\s|→|=>|\b(?:and|then|or|plus|also|but|after|before|once|when|whenever|if|unless|otherwise|"
+    r"so|until|till|while|afterwards|next|meanwhile|with|without|via|by|which|who|that|where|because|since|although|though)\b")
+# the sentences that ask or offer: any with a `?`, a first-person offer ("I can …", "want me to …"), the last paragraph, and
+# any that doesn't open like a statement (an imperative: "Fast-forward main first.")
+_OFFER_RE = re.compile(r"\b(i|we)( (can|could|would|will|should|might|may|recommend|suggest|propose|plan)|'d|'ll)\b(?!'t|n't| not)|"
+                       r"\b(want|shall|should|can) (me|i|we)\b|\b(would|do) you (like|want) me\b|\blet me\b")
+_STATEMENT_LEAD_RE = re.compile(r"[\"'“]|(the|this|that|these|those|it|its|it's|they|they're|there|i|i'm|we|you|he|she|a|an|"
+                                r"my|your|our|their|nothing|both|neither|[#!]?\d+\S*)\b")
+
+
+def _words(clause):
+    return [w.strip("'\"“”‘") for w in re.findall(r"[^\s,.?!;:()\"“”]+", clause) if w.strip("'\"“”‘")]
+
+
+def _object_ok(words, described):
+    """The rest of a clause after a commit-free action: only targets and filler, or for a description a noun phrase or
+    "to <build verb> …", never an -ing verb outside those or a "into/onto main" that carries a change somewhere."""
+    if not described:
+        return all(w in _BENIGN_WORDS or _TARGET_RE.fullmatch(w) for w in words)
+    for i, w in enumerate(words):
+        verb_place = i == 0 or words[i - 1] in ("to", "for", "about", "on", "at", "by")
+        if w in _BINDING_PREPS or (w == "to" and (i + 1 == len(words) or words[i + 1] not in _BUILD_VERBS)) or \
+                (verb_place and w.endswith("ing") and w not in _BENIGN_WORDS and w not in _BUILD_VERBS):
+            return False
+    return True
+
+
+def _clause_free(clause, after_description):
+    """'filler', 'action', 'described' (an action with a description) or None (binds) for one clause of an ask."""
+    words = _words(_QUESTION_OPENER_RE.sub("", (clause or "").strip()))
+    rest = words[next((i for i, w in enumerate(words) if w not in _LEAD_WORDS), len(words)):]
+    if all(w in _BENIGN_WORDS or _TARGET_RE.fullmatch(w) for w in rest):
+        return "filler"
+    joined = " ".join(rest)
+    for head_re, described in ((_FREE_DESCRIBED_HEAD_RE, True), (_FREE_TARGET_HEAD_RE, False)):
+        m = head_re.match(joined)
+        if m and (m.end() == len(joined) or joined[m.end()] == " "):
+            ok = _object_ok(joined[m.end():].split(), described)
+            return ("described" if described else "action") if ok else None
+    if after_description and ((rest[0] in _NOUN_LEAD and len(rest) <= 3) or rest[0] in _BUILD_VERBS) and \
+            _object_ok(rest[1:], True):  # "… to fix the panel and the button", "… and add a test"
+        return "described"
+    return None
+
+
+def _sentence_free(sentence):
+    after_description = False
+    for clause in _CLAUSE_SPLIT_RE.split(sentence):
+        kind = _clause_free(clause or "", after_description)
+        if kind is None:
+            return False
+        after_description = kind == "described" or (after_description and kind == "filler")
+    return True
+
+
+def _ask_sentences(text):
+    """The question's asks, lowercased: its options, and the sentences with a `?`, a first-person offer or an imperative's
+    opening or a plan ("it'll go in when green"), and every sentence of its last paragraph."""
+    text = re.sub(r"\[([^\]\n]*)\]\([^)\s]*\)", r"\1", (text or "").lower().replace("\u2019", "'"))
+    text = re.sub(r"[`*_]", "", text)
+    paras = [p for p in re.split(r"\n\s*\n", text) if p.strip()]
+    asks: list[str] = []
+    for n, para in enumerate(paras):
+        for line in para.split("\n"):
+            line = line.strip().lstrip("-•> ").strip()
+            if line.startswith("options:"):
+                asks += line[8:].split("|")
+                continue
+            asks += [s for s in re.split(r"(?<=[.?!])\s+", line) if s and (
+                n == len(paras) - 1 or "?" in s or _OFFER_RE.search(s) or not _STATEMENT_LEAD_RE.match(s) or
+                _STATEMENT_PLAN_RE.search(s))]
+    return asks
+
+
+def head_bound(text, options=()):
+    """True when a question (or message) may act on a specific commit: anything but a recognised commit-free action, asked
+    in clauses that each read as one (or as its target), with no commit-bound word anywhere in it or its options."""
+    opts = [str(o) for o in options or ()]
+    flat = " ".join(" ".join([text or "", *opts]).lower().split())
+    if not FREE_ACTION_RE.search(flat):
+        return True
+    asks = _ask_sentences(text) + [o.lower() for o in opts]
+    if re.search(r"\bfull[- ]?send\b", flat):
+        flat, asks = FULL_SEND_MERGE_RE.sub(" ", flat), [FULL_SEND_MERGE_RE.sub(" ", a) for a in asks]
+    return bool(COMMIT_ACTION_RE.search(flat)) or not all(_sentence_free(a) for a in asks)
+
+
+def _rec_head_bound(rec):
+    return head_bound(rec.get("question") or "", rec.get("options") or [])
+
+
+def _target_stale(target, identity, backfilled, bound=True):
     if identity is None or (target.get("mr") or "") != identity[2] or \
-            (target.get("sha") or "") != identity[3] or \
-            (target.get("target_branch") or "") != identity[5] or \
+            (bound and (target.get("sha") or "") != identity[3]) or \
+            (bound and (target.get("target_branch") or "") != identity[5]) or \
             target.get("repo") not in (None, identity[1]) or target.get("forge") not in (None, identity[0]) or \
             (target.get("goal") is not None and target.get("goal") != identity[4] and
              not (target.get("goal") == "" and target.get("worktree_id") in backfilled)) or \
@@ -889,10 +1048,11 @@ def stale_pending_question(snapshot):
     for rec in decisions.load():
         if rec.get("via") != "chat" or rec.get("chat") != chat_identity() or not decisions.is_open(rec):
             continue
+        bound = _rec_head_bound(rec)
         for target in [rec] + (rec.get("workspaces") or []):
             if not target.get("worktree_id"):
                 continue
-            if _target_stale(target, current.get(target.get("worktree_id")), backfilled):
+            if _target_stale(target, current.get(target.get("worktree_id")), backfilled, bound):
                 return True
     return False
 
@@ -919,6 +1079,30 @@ def stale_question_notice(reason):
         "If they are answering that old question, explain what changed and ask again; "
         "if they moved on to a new topic, answer it normally.\n\n"
     )
+
+
+NEW_INSTRUCTION_NOTICE = (
+    "NOTE: Your previous pending question has been closed. The user's message below is a complete new instruction, not an "
+    "answer to it: act on it as a fresh request, checking the live state as usual. It is NOT approval for anything that old "
+    "question proposed, or for the commit, target branch, branch or goal it named.\n\n"
+)
+# a reply that leads with an answer ("yes, and watch it", "do it, then keep an eye on CI") is answering the closed question
+_ANSWER_LEAD_RE = re.compile(
+    r"(yes|yeah|yep|yup|y|ok|okay|k|sure|do|go|both|neither|either|all|none|that|this|these|those|please|fine|alright|"
+    r"sounds|approved?|confirm\w*|agreed?|correct|right|absolutely|definitely|proceed|no|nope|nah|option|first|second)\b",
+    re.IGNORECASE)
+
+
+def new_instruction(message):
+    """A message that stands on its own as a commit-free instruction ("turn full send on for #477 and start a space to fix
+    the panel"), so a closed question's STALE notice shouldn't make the model ask again. Fail closed: a short reply ("Both",
+    "yes do it"), one that leads with an answer ("yes, and watch it"), a quoted answer, or anything naming a commit-bound
+    action (merge, approve, push, delete, …) keeps the notice."""
+    flat = " ".join((message or "").split())
+    if len(flat.split()) < 4 or flat.startswith(tuple(decisions.REPLY.values())) or decisions.turn_kind(flat) or \
+            _ANSWER_LEAD_RE.match(flat.lstrip("\"'([*-> ")):
+        return False
+    return not head_bound(flat)
 
 
 def question_targets(question, allow):
@@ -988,8 +1172,8 @@ def live_question_status(snapshot):
             done_reopened = is_open and asked_done and (
                 target.get("role") != "review" or ("_approved_by" in live and greenlight.ME not in live["_approved_by"])
             )
-            if live.get("sha") != target["sha"] or (live.get("target_branch") or "") != (target.get("target_branch") or "") or \
-                    (not is_open and not asked_done) or done_reopened:
+            moved = live.get("sha") != target["sha"] or (live.get("target_branch") or "") != (target.get("target_branch") or "")
+            if (moved and _rec_head_bound(rec)) or (not is_open and not asked_done) or done_reopened:
                 return "stale"
     return "valid"
 
@@ -1597,6 +1781,19 @@ def _mark_question_stale_unlocked():
         df.write("stale")
 
 
+def _free_key(identity):
+    """The parts of a card's identity a commit-free question binds to: all but its head SHA (3) and target branch (5); its
+    step may move with the push (review → CI), so only done-ness counts, as in _target_stale."""
+    return identity[:3] + identity[4:5] + identity[6:8] + tuple(_stage_done(s) for s in identity[8:9]) + identity[9:]
+
+
+def _identity_moved(fresh, identity, bound):
+    """A named card changed while the reply was composed; a commit-free question ignores its head SHA and target branch."""
+    if bound or not isinstance(fresh, tuple) or not isinstance(identity, tuple) or len(fresh) != len(identity) or len(identity) < 6:
+        return fresh != identity
+    return _free_key(fresh) != _free_key(identity)
+
+
 def _save_reply_question_unlocked(question, request_snapshot, reservation, kind):
     """Persist a fresh pending question if its named targets haven't moved; never wipe the chat session."""
     asked = asked_path()
@@ -1609,8 +1806,8 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind)
         import dash
         fresh = dash.board(with_ids=True)
         pool, fresh_pool = _allow_identities(request_snapshot[1]), _allow_identities(fresh[1])
-        targets = question_targets(question, pool)
-        if any(fresh_pool.get(name) != identity for name, identity in targets.items()):
+        targets, bound = question_targets(question, pool), head_bound(question)
+        if any(_identity_moved(fresh_pool.get(name), identity, bound) for name, identity in targets.items()):
             with contextlib.suppress(OSError):
                 os.remove(asked)
             _mark_question_stale_unlocked()
@@ -1862,6 +2059,8 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
                     question_context = af.read()
             else:
                 question_context = None
+        if stale_note and new_instruction(text):
+            stale_note = NEW_INSTRUCTION_NOTICE
         # the turn's tools inherit it: `greenlight.py ade worktree create` refuses a read-only one. An answer to the
         # chat's own question ("prod or staging?" → "prod") is judged with the request it answers.
         req_val = question_context + ANSWER + text if question_context else text
