@@ -2887,81 +2887,175 @@ const SEARCH_PS = () => [
   {...puck("center-search-fuzzy", "Make the Center search fuzzy", "working")},
   {...puck("login-retry", "Retry the login after a token expires", "working"), mr: {iid: 412, ref: "#412", forge: "github", state: "opened", title: "Retry login on 401", labels: ["auth"], milestone: {title: "v9"}, source_branch: "fix/login-401", target_branch: "main"}},
   {...puck("dock-hover", "Dock hover cards", "waiting"), host: "minibox", agent: {...puck("x", "", "waiting").agent, type: "codex", asking: {text: "Should I use the accent token?"}}},
-  {...puck("old-thing", "Old work", "working"), state: "done", activity: [{ts: "2026-12-01 10:00", text: "Merged after the flaky webkit test passed"}]},
+  {...puck("old-thing", "Old work on the quarantined jobs", "working"), state: "done",
+    activity: [{ts: 1765000000, kind: "event", summary: "Merged after the flaky webkit test passed", detail: "rebased onto main", ok: true}]},  // ws_state's shape, as dash.py sends it
 ];
+const CRASH_PS = () => [{...puck("boom", "", "working"), state: "crashed"}, puck("crash-fix", "Fix the crash on startup", "working"),
+  {...puck("log-says", "", "working"), agent: {...puck("x", "", "working").agent, last: "The webkit runner crashed, retrying"}}, puck("cached-tok", "Refresh the cached token", "working")];
 test("search: typos, partial and out-of-order words, initials; MR numbers exact; every field; junk matches nothing", async page => {
   await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), SEARCH_PS());
   const found = q => page.evaluate(q => { ui.q = q; return ui.snap.pucks.filter(matches).sort(byMatch).map(p => p.name) }, q);
   assert.deepEqual(await found("serch"), ["center-search-fuzzy"], "a typo");
+  assert.deepEqual(await found("fzuzy"), ["center-search-fuzzy"], "two letters swapped: one edit");
+  assert.deepEqual(await found("quarnt"), ["old-thing"], "a typo in the start of a longer word");
   assert.deepEqual(await found("fuzzy center"), ["center-search-fuzzy"], "words in any order");
   assert.deepEqual(await found("cent fuz"), ["center-search-fuzzy"], "word starts");
   assert.deepEqual(await found("csf"), ["center-search-fuzzy"], "a name's initials");
+  assert.deepEqual(await found("rt"), [], "only a name's initials: not the goal's \"Retry the…\"");
   assert.deepEqual(await found("logn retyr"), ["login-retry"], "a typo in each word");
   assert.deepEqual(await found("412"), ["login-retry"], "the PR number");
   assert.deepEqual(await found("#412"), ["login-retry"], "its ref");
   assert.deepEqual(await found("413"), [], "a number never fuzzes");
   for (const [q, n, why] of [["401", "login-retry", "MR title"], ["auth", "login-retry", "label"], ["v9", "login-retry", "milestone"], ["github", "login-retry", "forge"],
-    ["fix/login", "login-retry", "source branch"], ["minibox", "dock-hover", "host"], ["codex", "dock-hover", "agent"], ["accent token", "dock-hover", "its question"],
-    ["acent", "dock-hover", "a typo in its question"], ["flaky webkit", "old-thing", "history"], ["done", "old-thing", "state"]])
+    ["fix/login", "login-retry", "source branch"], ["minibox", "dock-hover", "host"], ["codex", "dock-hover", "agent"], ["openai", "dock-hover", "agent's other name"],
+    ["accent token", "dock-hover", "its question"], ["acent", "dock-hover", "a typo in its question"], ["flaky webkit", "old-thing", "history"],
+    ["rebased", "old-thing", "history's detail"], ["done", "old-thing", "state"]])
     assert.deepEqual(await found(q), [n], `${why}: ${q}`);
   assert.deepEqual(await found("zzz-nothing"), [], "junk");
   assert.deepEqual(await found("qqqq"), [], "a typo needs the first letter right");
+  await page.evaluate(ps => mc.update({ts: 3, scanned: 3, pucks: ps}), [puck("fixture-a", "", "working"), puck("prefix-fix", "", "working")]);
+  assert.deepEqual(await found("fix"), ["prefix-fix", "fixture-a"], "a whole word anywhere in a field beats a word's start");
+  await page.evaluate(ps => mc.update({ts: 5, scanned: 5, pucks: ps}), [puck("a-split", "Login page and the retry button", "working"), puck("b-together", "Page with a login retry flow", "working")]);
+  assert.deepEqual(await found("login retry"), ["b-together", "a-split"], "the words together, as typed, lead");
+  await page.evaluate(ps => mc.update({ts: 4, scanned: 4, pucks: ps}), CRASH_PS());
+  assert.deepEqual(await found("Crashed"), ["boom"], "a state's name is that state");
   assert.deepEqual(page._errs, []);
 });
 
-test("search: the list puts the best match first and opens the done group it finds; the note counts and clears", async page => {
-  await page.evaluate(ps => { mc.update({ts: 2, scanned: 2, pucks: ps}); ui.view = "list"; render() }, SEARCH_PS());
-  await page.fill("#q", "retry");
+test("search: the agents' Crashed chip lists the crashed only; typed words rank the cards", async page => {
+  await page.evaluate(ps => { mc.update({ts: 2, scanned: 2, pucks: ps}); ui.agentsFolded = false; ui.q = ""; render() }, CRASH_PS());
+  const cards = () => page.$$eval(".agents .acard", es => es.map(e => e.dataset.name));
+  await page.click(".agents .crash");
+  assert.deepEqual(await cards(), ["boom"], "only the crashed workspace's card");
+  assert.deepEqual(await page.$$eval("#main .cell:not(.dim)", es => es.map(e => e.dataset.name)), ["boom"], "and only its hex lit");
+  await page.fill("#q", "crash");
+  assert.deepEqual(await cards(), ["crash-fix", "boom", "log-says"], "a typed word: the best card first (its goal, then the state, then the log)");
+  assert.deepEqual(page._errs, []);
+});
+
+const LIST_PS = () => [
+  {...puck("aa-log", "First", "waiting"), activity: [{ts: 1765000000, kind: "event", summary: "kraken sighted"}]},  // needs: the state order's first group, a log's hit
+  {...puck("ab-log", "Second", "working"), activity: [{ts: 1765000000, kind: "event", summary: "kraken again"}], agent: {...puck("x", "", "working").agent, idle_h: 5}},  // idle longer: first without the search
+  puck("zz-kraken", "Third", "working"),  // the name's hit, last in the snapshot
+  {...puck("tie-a", "Tie", "working"), agent: {...puck("x", "", "working").agent, idle_h: 1}},
+  {...puck("tie-b", "Tie", "working"), agent: {...puck("x", "", "working").agent, idle_h: 9}},
+  {...puck("kraken-parked", "Parked", "working"), hidden: true},
+  {...puck("old-thing", "Old work", "working"), state: "done"},
+];
+test("search: the list puts the best match's group and row first; Enter opens the row on top; the note sees past the chip", async page => {
+  await page.evaluate(ps => { mc.update({ts: 2, scanned: 2, pucks: ps}); ui.view = "list"; render() }, LIST_PS());
   const rows = () => page.$$eval(".lrow[data-name]", es => es.map(e => e.dataset.name));
-  assert.deepEqual(await rows(), ["login-retry"]);
-  assert.equal(await page.textContent(".list .qnote span"), "1 match");
+  const note = () => page.$$eval(".list .qnote > *", es => es.map(e => e.textContent));
+  await page.fill("#q", "kraken");
+  assert.deepEqual(await rows(), ["zz-kraken", "ab-log", "aa-log"], "the name's hit first, its group first; the logs' hits after it");
+  assert.deepEqual(await note(), ["3 matches", "Show 1 parked"]);
+  await page.press("#q", "Enter");
+  assert.equal(await page.evaluate(() => ui.page && ui.page.name), "zz-kraken", "Enter opens the top row");
+  await page.evaluate(() => { ui.page = null; render() });
+  await page.fill("#q", "tie");
+  assert.deepEqual(await rows(), ["tie-b", "tie-a"], "equal scores keep the list's own order (longest idle first)");
+  await page.press("#q", "Enter");
+  assert.equal(await page.evaluate(() => ui.page && ui.page.name), "tie-b", "and Enter opens the one on top, not the snapshot's first");
+  await page.evaluate(() => { ui.page = null; render() });
   await page.fill("#q", "old");
   assert.deepEqual(await rows(), ["old-thing"], "a done match shows, never folded away");
-  await page.fill("#q", "the");  // in every goal or log: the name's whole word first, a log's last
-  const r = await rows();
-  assert.equal(r[r.length - 1], "old-thing", "a log's hit ranks last");
+  await page.fill("#q", "");
+  await page.click(".lchip:has-text('Needs you')");
+  await page.fill("#q", "kraken");
+  assert.deepEqual(await rows(), ["aa-log"], "the chip still filters");
+  assert.deepEqual(await note(), ["1 match", "2 past the filter"], "the note says the chip hides two, and offers no parked one the chip would hide too");
+  await page.click(".list .qnote button:has-text('past the filter')");
+  assert.deepEqual(await rows(), ["zz-kraken", "ab-log", "aa-log"], "the button lifts the chip");
   await page.fill("#q", "zzz-nothing");
-  assert.equal(await page.textContent(".list .qnote span"), "No matches");
-  await page.click(".list .qnote button:has-text('Clear')");
-  assert.equal(await page.inputValue("#q"), "");
+  assert.deepEqual(await note(), ["No matches"]);
+  await page.press("#q", "Escape");
+  assert.equal(await page.inputValue("#q"), "", "Esc clears");
   assert.equal(await page.locator(".list .qnote").count(), 0, "no note without a search");
   assert.deepEqual(page._errs, []);
 });
 
-test("search: Esc clears, then leaves the field, never backs out of a stack; Enter opens the best match", async page => {
-  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), SEARCH_PS());
-  await page.evaluate(() => { ui.drill = "stack-x" });
-  await page.fill("#q", "logn");
+test("search: Esc clears, then leaves the field, never backs out of a stack; Enter opens only what's on screen", async page => {
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [...["s-1", "s-2", "s-3"].map(n => puck(n, "Stack work " + n, "working")), puck("login-board", "Login", "waiting")]);
+  await page.click("#main .fan .hub");  // into the stack (or open it: then drill in as its breadcrumb would)
+  if (!(await page.evaluate(() => ui.drill))) await page.evaluate(() => drill(stackUp(shown()).find(p => p.members).name));
+  const d = await page.evaluate(() => ui.drill);
+  assert.ok(d, "no drill to keep");
+  await page.fill("#q", "s-2");
   await page.press("#q", "Escape");
   assert.equal(await page.inputValue("#q"), "", "the first Esc clears");
-  assert.equal(await page.evaluate(() => [ui.q, document.activeElement.id]).then(x => x.join()), ",q", "and keeps the field");
+  assert.equal(await page.evaluate(() => [ui.q, document.activeElement.id, ui.drill].join()), `,q,${d}`, "keeps the field, and the stack");
   await page.press("#q", "Escape");
   assert.notEqual(await page.evaluate(() => document.activeElement.id), "q", "the second leaves it");
-  await page.fill("#q", "dock hovr");
+  assert.equal(await page.evaluate(() => ui.drill), d, "still in the stack");
+  await page.fill("#q", "login");
+  assert.deepEqual(await page.$$eval(".whead .qnote > *", es => es.map(e => e.textContent)), ["No matches", "1 outside this stack"]);
   await page.press("#q", "Enter");
-  assert.equal(await page.evaluate(() => ui.page && ui.page.name), "dock-hover", "Enter opens the best match");
+  assert.equal(await page.evaluate(() => ui.page), null, "Enter opens nothing the stack doesn't show");
+  await page.click(".whead .qnote button:has-text('outside this stack')");
+  assert.equal(await page.evaluate(() => ui.drill), null, "the button backs out to the board");
+  await page.press("#q", "Enter");
+  assert.equal(await page.evaluate(() => ui.page && ui.page.name), "login-board", "where Enter finds it");
+  await page.evaluate(() => { ui.page = null; render() });
+  await page.fill("#q", "");
+  await page.click("#bar .seg button[data-view=list]");
+  await page.click(".lchip:has-text('Working')");
+  await page.click("#bar .seg button[data-view=overview]");
+  await page.fill("#q", "login");
+  await page.press("#q", "Enter");
+  assert.equal(await page.evaluate(() => ui.page && ui.page.name), "login-board", "the list's chip, left on, doesn't hide the Overview's match from Enter");
   assert.deepEqual(page._errs, []);
 });
 
 test("search: the overview says what it found and where the rest are: parked, in Full send; shelf matches lead", async page => {
-  const ps = [...SEARCH_PS(), {...puck("parked-login", "Login later", "working"), hidden: true}, {...puck("fs-login", "Login by Chief", "working"), full_send: true},
+  const ps = [...SEARCH_PS(), {...puck("parked-login", "Login later", "working"), hidden: true, step: "ci_green"}, {...puck("fs-login", "Login by Chief", "working"), full_send: true},
     ...Array.from({length: 40}, (_, i) => ({...puck(`done-${String(i).padStart(2, "0")}`, "Done", "working"), state: "done"})),
     {...puck("zz-done-login", "Login done", "working"), state: "done"}];
   await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), ps);
   await page.fill("#q", "login");
   assert.equal(await page.textContent(".whead .qnote span"), "2 matches");
-  assert.deepEqual(await page.$$eval(".whead .qnote button", es => es.map(e => e.textContent)), ["Show 1 parked", "1 in Full send", "Clear"]);
+  assert.deepEqual(await page.$$eval(".whead .qnote button", es => es.map(e => e.textContent)), ["Show 1 parked", "1 in Full send"]);
+  assert.deepEqual(await page.$$eval(".whead .qnote button", es => es.map(e => e.getBoundingClientRect().height)), [24, 24], "§10.2's small buttons");
   assert.equal(await page.$eval(".shrow .chips .chip", e => e.textContent.startsWith("zz-done-login")), true, "a done match leads its row, not behind +N more");
   assert.deepEqual(await page.$$eval("#park .dslot.full", es => es.map(e => [e.dataset.name, e.classList.contains("dim")])), [["parked-login", false]], "the park column lights its match");
   await page.fill("#q", "dock");
   assert.deepEqual(await page.$$eval("#park .dslot.full", es => es.map(e => e.classList.contains("dim"))), [true], "and dims the rest");
   await page.fill("#q", "login");
   await page.click(".whead .qnote button:has-text('parked')");
-  assert.equal(await page.evaluate(() => shown().some(p => p.name === "parked-login") && matches(puckOf("parked-login"))), true, "Show parked puts it on the board");
-  assert.deepEqual(await page.$$eval(".whead .qnote button", es => es.map(e => e.textContent)), ["1 in Full send", "Clear"], "and the note stops offering it");
+  assert.equal(await page.locator("#main .cell[data-name='parked-login']:not(.dim)").count(), 1, "Show parked puts it on the board, lit");
+  assert.deepEqual(await page.$$eval(".whead .qnote button", es => es.map(e => e.textContent)), ["1 in Full send"], "and the note stops offering it");
   await page.click(".whead .qnote button:has-text('Full send')");
-  assert.deepEqual(await page.$$eval(".fsv [id^='fs-']", es => es.map(e => e.id)).then(x => x.filter(i => /fs-login/.test(i)).length > 0), true, "and the Full send view lists Chief's");
+  assert.equal(await page.locator(".fsrow[data-fs='fs-login']").count(), 1, "the Full send view lists Chief's");
   assert.equal(await page.inputValue("#q"), "login", "the search carries across views");
+  assert.deepEqual(page._errs, []);
+});
+
+test("search: Full send puts the best match first and Enter selects the row on top", async page => {
+  const fs = (n, goal, st) => ({...puck(n, goal, st), full_send: true});
+  await page.evaluate(ps => { mc.update({ts: 2, scanned: 2, pucks: ps}); ui.view = "fullsend"; render() },
+    [fs("fs-a", "Login flow", "working"), fs("fs-login", "Other", "working"), fs("fs-c", "Chief two", "working"), fs("fs-d", "Chief two", "waiting")]);
+  const rows = () => page.$$eval(".fsrow[data-fs]", es => es.map(e => e.dataset.fs));
+  await page.fill("#q", "login");
+  assert.deepEqual(await rows(), ["fs-login", "fs-a"], "the name's hit before the goal's, whatever the snapshot's order");
+  await page.press("#q", "Enter");
+  assert.equal(await page.evaluate(() => ui.fsSel), "fs-login");
+  await page.fill("#q", "chief two");
+  assert.deepEqual(await rows(), ["fs-d", "fs-c"], "equal scores keep Full send's order: the one asking first");
+  await page.focus("#q"); await page.press("#q", "Enter");
+  assert.equal(await page.evaluate(() => ui.fsSel), "fs-d", "Enter selects the row on top");
+  assert.deepEqual(page._errs, []);
+});
+
+test("search: a workspace changed in place (steward on, a goal saved) is found without waiting for the next snapshot", async page => {
+  await page.evaluate(ps => { mc.update({ts: 2, scanned: 2, pucks: ps}); ui.view = "list"; render() }, SEARCH_PS());
+  await page.fill("#q", "steward");
+  assert.deepEqual(await page.$$eval(".lrow[data-name]", es => es.map(e => e.dataset.name)), []);
+  await page.evaluate(() => mc.steward({name: "login-retry", steward: true, activity: [{ts: 1765000000, kind: "event", summary: "steward took the kraken"}]}));
+  assert.deepEqual(await page.$$eval(".lrow[data-name]", es => es.map(e => e.dataset.name)), ["login-retry"]);
+  await page.fill("#q", "kraken");
+  assert.deepEqual(await page.$$eval(".lrow[data-name]", es => es.map(e => e.dataset.name)), ["login-retry"], "its new log too");
+  await page.evaluate(() => { openPage("center-search-fuzzy"); mc.tree({op: "hold", path: "/w/center-search-fuzzy", hold: true, goal: "Make the Center search fuzzy (hold: walrus)"}); ui.page = null; render() });
+  await page.fill("#q", "walrus");
+  assert.deepEqual(await page.$$eval(".lrow[data-name]", es => es.map(e => e.dataset.name)), ["center-search-fuzzy"], "a goal saved from its page");
   assert.deepEqual(page._errs, []);
 });
 

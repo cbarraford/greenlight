@@ -105,7 +105,7 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .qwrap{position:relative;display:flex;flex:0 4 200px;min-width:110px}.qwrap .search{width:100%;min-width:0}.qwrap .ic{position:absolute;left:var(--sp-2);top:6px;color:var(--faint);pointer-events:none}.qwrap .search{padding-left:28px}
 .seg.wait button,.seg.wait button[aria-pressed=true]{background:none;box-shadow:none;color:var(--faint);cursor:default}
 @media (max-width:640px){.bar{gap:var(--sp-2)} .qwrap{min-width:32px}}
-.qnote{display:inline-flex;align-items:center;gap:var(--sp-1);font-size:var(--fs-2);color:var(--text3);font-variant-numeric:tabular-nums} .qnote .btn.sm{height:auto;padding-block:0}  /* in the heading's line: a search never moves the board */
+.qnote{display:inline-flex;align-items:center;gap:var(--sp-1);font-size:var(--fs-2);color:var(--text3);font-variant-numeric:tabular-nums} .qnote .btn.sm{margin-block:calc(var(--sp-1) * -1)}  /* §10.2's 24 tall, in the heading's line: a search never moves the board */
 .qwrap.wait .search{background:none;border-color:var(--hair);cursor:default} .qwrap.wait .search::placeholder{color:var(--faint);opacity:1}
 
 /* buttons: primary (one per view), secondary, quiet, icon (DESIGN.md §10.2) */
@@ -1733,6 +1733,7 @@ function askedHere(q, p){
 }
 function relift(){
   if (!ui.raw) return;
+  searchStale();  // after mc.steward / mc.fullsend change a puck in place
   ui.snap = Object.assign({}, ui.raw, {pucks: ui.raw.pucks.map(lift)});
   const rm = new Map(), sm = new Map(), tm = new Map();
   for (const p of ui.raw.pucks) if (!rm.has(p.name)) rm.set(p.name, p);
@@ -1776,33 +1777,35 @@ function isParked(p){ return p.name in ui.parking ? ui.parking[p.name] : !!p.hid
 /* ---------- the bar's search: fuzzy, over everything the snapshot says about a workspace ----------
    Every word of the query must land in some field, in any order. A word scores by how it lands: a whole word, a word's start, inside
    a word, a typo (1 edit from 4 letters, 2 from 7; only in the short fields, never in logs) or a name's initials, times its field's weight.
-   Numbers and refs (!12, #7) never fuzz: "12" is not "13". The index is built once per puck object (a snapshot brings new ones),
-   the score once per puck per query, so typing re-ranks hundreds of workspaces without re-reading them. */
-const SEARCH = {q: null, terms: [], scores: new WeakMap(), index: new WeakMap()};
+   Numbers and refs (!12, #7) never fuzz: "12" is not "13". A query that is a state's name ("crashed", the agents' chip) is that state, exactly.
+   The index is built once per puck object (a snapshot brings new ones; searchStale() when one changes in place), the score once per puck
+   per query, so typing re-ranks hundreds of workspaces without re-reading them. top: the match the view on screen shows first, Enter's. */
+const SEARCH = {q: null, terms: [], state: null, scores: new WeakMap(), index: new WeakMap(), top: null};
+function searchStale(){ SEARCH.index = new WeakMap(); SEARCH.q = null }  // a puck changed in place (steward, full send, a goal edit)
 const sWords = t => t.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
 function searchFields(p){  // [weight, fuzzy, text]: what a workspace is called, then what it's doing, then what it said
   const mr = p.mr || {}, a = p.agent || {}, life = p.life || {}, str = x => x == null || x === false ? "" : typeof x === "object" ? Object.values(x).filter(v => typeof v === "string" || typeof v === "number").join(" ") : String(x);
   const st = STATE[p.state], step = p.step && (STEP_NAMES[p.step] || "") + " " + String(p.step).replace(/_/g, " ");
   return [
-    [3, true, p.name], [3, true, mr.title], [3, false, mr.iid ? `${mrRef(mr)} !${mr.iid} #${mr.iid} ${mr.iid}` : ""],
+    [3, true, p.name, true], [3, true, mr.title], [3, false, mr.iid ? `${mrRef(mr)} !${mr.iid} #${mr.iid} ${mr.iid}` : ""],
     [2.5, true, p.goal], [2.5, true, p.goal_live !== p.goal && p.goal_live],
     [2, true, [branchOf(p), p.branch !== branchOf(p) && p.branch, mr.target_branch].filter(Boolean).join(" ")],
     [2, true, String(p.path || "").split("/").slice(-2).join("/")],
     [1.5, true, [p.project, p.repo !== p.project && p.repo, p.host, p._runHost, mr.forge && forgeName(mr)].filter(Boolean).join(" ")],
     [1.5, true, [st && st.label, p.was && STATE[p.was] && STATE[p.was].label, step, (p.hidden || p.auto_parked) && "parked", p.full_send && "full send", mr.draft && "draft", mr.state, p.steward && "steward"].filter(Boolean).join(" ")],
     [1.5, true, [arr(mr.labels).join(" "), str(mr.milestone), str(mr.author), arr(mr.approved_by).map(str).join(" ")].join(" ")],
-    [1.5, true, [a.type, a.type && AGENT_NAMES[a.type], str(p.campaign && p.campaign.title)].filter(Boolean).join(" ")],
+    [1.5, true, [a.type, AGENT_ALSO[a.type], str(p.campaign && p.campaign.title)].filter(Boolean).join(" ")],
     [1.2, true, [p.asked && p.asked.text, a.asking && a.asking.text].filter(Boolean).join(" ")],
     [1, false, [p.why, p.action, life.do, life.why, life.holder, p.blocking, p.advice, p.suggestion && p.suggestion.label, p.suggestion && p.suggestion.advice].filter(Boolean).join(" ")],
-    [.6, false, [a.last, a.task, a.tool, ...arr(p.activity).map(e => e && e.text)].filter(Boolean).join("\n")],
-  ].map(([w, fuzzy, t]) => [w, fuzzy, String(t || "").toLowerCase()]).filter(f => f[2]).map(([w, fuzzy, t]) => {
-    const words = [...new Set(sWords(t))];
-    return {w, fuzzy, t, words, initials: fuzzy && words.length > 1 ? words.map(x => x[0]).join("") : ""};
+    [.6, false, [a.last, a.task, a.tool, ...arr(p.activity).flatMap(e => e ? [e.summary, e.detail] : [])].filter(Boolean).join("\n")],  // the log as dash.py sends it
+  ].map(([w, fuzzy, t, ini]) => [w, fuzzy, String(t || "").toLowerCase(), ini]).filter(f => f[2]).map(([w, fuzzy, t, ini]) => {
+    const all = sWords(t), words = [...new Set(all)];
+    return {w, fuzzy, t, words, initials: ini && all.length > 1 ? all.map(x => x[0]).join("") : ""};  // only the name's: "rt" is no goal's "Retry the…"
   });
 }
-const AGENT_NAMES = {claude: "Claude", codex: "Codex OpenAI GPT", gemini: "Gemini", agy: "Antigravity", opencode: "OpenCode"};
-function editsWithin(a, b, max){  // optimal string alignment distance (a swap is one edit), or max + 1 once it can't come in under
-  if (Math.abs(a.length - b.length) > max) return max + 1;
+const AGENT_ALSO = {codex: "OpenAI GPT", agy: "Antigravity"};  // what else people call an agent, past its type (never HARNESS's "Claude Code": "code" is a typo of "codex")
+function editsWithin(a, b, max, prefix){  // optimal string alignment distance (a swap is one edit), or max + 1 once it can't come in under;
+  if (!prefix && Math.abs(a.length - b.length) > max) return max + 1;  // prefix: to b or any start of it, from one table
   let pp = null, prev = Array.from({length: b.length + 1}, (_, j) => j);
   for (let i = 1; i <= a.length; i++) {
     const cur = [i]; let low = i;
@@ -1814,37 +1817,35 @@ function editsWithin(a, b, max){  // optimal string alignment distance (a swap i
     if (low > max) return max + 1;
     pp = prev; prev = cur;
   }
-  return prev[b.length];
+  return prefix ? Math.min(...prev.slice(Math.max(1, a.length - max), a.length + max + 1)) : prev[b.length];
 }
-function wordScore(part, words){  // one alphanumeric piece of a query word against a field's words: 1 whole word … .45 two typos, 0 none
+function wordScore(part, words, fuzzy){  // one alphanumeric piece of a query word against a field's words: 1 whole word … .45 two typos, 0 none
   let best = 0;
-  const max = /\d/.test(part) ? 0 : part.length >= 7 ? 2 : part.length >= 4 ? 1 : 0;
+  const max = !fuzzy || /\d/.test(part) ? 0 : part.length >= 7 ? 2 : part.length >= 4 ? 1 : 0;
   for (const w of words) {
     if (w === part) return 1;
     if (w.startsWith(part)) best = Math.max(best, .9);
     else if (part.length >= 3 && w.includes(part)) best = Math.max(best, .7);
     else if (max && best < .65 && w[0] === part[0]) {  // a typo past the first letter, in the word or the start of a longer one ("serch" → "search", "dashbord" → "dashboards")
-      let d = editsWithin(part, w, max);
-      for (let k = part.length - max; d && k <= part.length + max; k++) if (k > 0 && k < w.length) d = Math.min(d, editsWithin(part, w.slice(0, k), max));
+      const d = editsWithin(part, w, max, true);
       if (d <= max) best = Math.max(best, .65 - .1 * d);
     }
   }
   return best;
 }
 function termScore(term, f){  // a query word in one field, before its weight
-  const at = f.t.indexOf(term);
-  if (at >= 0) {  // as typed: a whole word, a word's start, or (3+ letters) inside one
+  let typed = 0;
+  for (let at = f.t.indexOf(term); at >= 0 && typed < 1; at = f.t.indexOf(term, at + 1)) {  // as typed: a whole word, a word's start, or (3+ letters) inside one; its best place ("fix" in "prefix-fix" is a word)
     const pre = at === 0 || !/[\p{L}\p{N}]/u.test(f.t[at - 1]), end = at + term.length, post = end >= f.t.length || !/[\p{L}\p{N}]/u.test(f.t[end]);
-    if (pre && post) return 1;
-    if (pre) return .9;
-    if (term.length >= 3) return .7;
+    typed = Math.max(typed, pre && post ? 1 : pre ? .9 : term.length >= 3 ? .7 : 0);
   }
+  if (typed) return typed;
   if (f.initials && term.length >= 2 && /^\p{L}+$/u.test(term) && f.initials.startsWith(term)) return .6;  // "csf" → center-search-fuzzy
   const parts = sWords(term);
   if (!parts.length) return 0;
   let low = 1;
   for (const part of parts) {  // every piece of "fix-logn" lands in this field, a typo only where the field allows
-    const s = f.fuzzy ? wordScore(part, f.words) : f.words.some(w => w.startsWith(part)) ? .9 : part.length >= 3 && f.t.includes(part) ? .7 : 0;
+    const s = wordScore(part, f.words, f.fuzzy);
     if (!s) return 0;
     low = Math.min(low, s);
   }
@@ -1852,8 +1853,9 @@ function termScore(term, f){  // a query word in one field, before its weight
 }
 function searchScore(p){  // 0: no match; else higher is better. An empty query matches everything at 1
   const q = ui.q.trim().toLowerCase();
-  if (q !== SEARCH.q) { SEARCH.q = q; SEARCH.terms = q.split(/\s+/).filter(Boolean); SEARCH.scores = new WeakMap() }
+  if (q !== SEARCH.q) { SEARCH.q = q; SEARCH.terms = q.split(/\s+/).filter(Boolean); SEARCH.state = ORDER.find(k => STATE[k].label.toLowerCase() === q) || null; SEARCH.scores = new WeakMap() }
   if (!SEARCH.terms.length) return 1;
+  if (SEARCH.state) return p.state === SEARCH.state ? 1 : 0;  // the chip's "Crashed" lists the crashed, never a goal that says "crash"
   if (SEARCH.scores.has(p)) return SEARCH.scores.get(p);
   let fs = SEARCH.index.get(p);
   if (!fs) { fs = searchFields(p); SEARCH.index.set(p, fs) }
@@ -1872,27 +1874,22 @@ function matches(p){ return searchScore(p) > 0 }
 const searching = () => !!ui.q.trim();
 const byMatch = (a, b) => searchScore(b) - searchScore(a);  // best first: a stable sort keeps each view's own order among equals
 function setSearch(q){ ui.q = q; const i = document.getElementById("q"); if (i) i.value = q; render() }
-function searchNote(n){  // while searching: what this view found, and the matches it can't show (parked, Chief's, or the board's from Full send)
-  if (!searching() || !ui.snap) return null;
-  const fsv = ui.view === "fullsend", plural = (k, w) => `${k} ${w}${k === 1 ? "" : w.endsWith("h") ? "es" : "s"}`;
-  const parked = fsv || ui.showParked ? 0 : ui.snap.pucks.filter(p => isParked(p) && inView(p) && !isFS(p) && !(p.name in ui.acting) && matches(p)).length;
+function searchNote(n, keep = () => true, aside = null){  // while searching: what this view found, and the matches it can't show (parked, Chief's or the board's,
+  if (!searching() || !ui.snap) return null;  // aside: [count, label, show] the view hides itself: outside the stack, past the list's chip). keep: the view's own filter
+  const fsv = ui.view === "fullsend", quiet = (label, onclick) => h("button", {type: "button", class: "btn quiet sm", onclick}, label);
+  const parked = fsv || ui.showParked ? 0 : ui.snap.pucks.filter(p => isParked(p) && inView(p) && !isFS(p) && !(p.name in ui.acting) && keep(p) && matches(p)).length;
   const other = fsv ? shown().filter(matches).length : fsPucks().filter(matches).length;
-  return h("span", {class: "qnote", role: "status"}, h("span", {}, n ? plural(n, "match") : "No matches"),
-    parked ? h("button", {type: "button", class: "btn quiet sm", onclick: () => { ui.showParked = true; render() }}, `Show ${parked} parked`) : null,
-    other ? h("button", {type: "button", class: "btn quiet sm", onclick: () => toView(fsv ? "overview" : "fullsend")}, fsv ? `${other} on the board` : `${other} in Full send`) : null,
-    h("button", {type: "button", class: "btn quiet sm", onclick: () => setSearch("")}, "Clear"));
+  return h("span", {class: "qnote", role: "status"}, h("span", {}, !n ? "No matches" : n === 1 ? "1 match" : `${n} matches`),
+    aside && aside[0] ? quiet(aside[1], aside[2]) : null,
+    parked ? quiet(`Show ${parked} parked`, () => { ui.showParked = true; render() }) : null,
+    other ? quiet(fsv ? `${other} on the board` : `${other} in Full send`, () => toView(fsv ? "overview" : "fullsend")) : null);  // clearing: the field's own × or Esc (§10.4)
 }
-function bestMatch(){  // the workspace Enter opens: the best match this view can show
-  const ps = ui.view === "fullsend" ? fsPucks() : shown().filter(listKeeps);
-  return ps.filter(matches).sort(byMatch)[0] || null;
-}
-function searchKey(e){  // Esc clears the search, then leaves the field; Enter opens the best match
+function searchKey(e){  // Esc clears the search, then leaves the field; Enter opens the match the view shows first
   if (e.key === "Escape") {
     e.preventDefault(); e.stopPropagation();  // the field's own: never also backs out of a stack or a page
     if (e.target.value) setSearch(""); else e.target.blur();
-  } else if (e.key === "Enter" && !e.isComposing && searching()) {
-    const p = bestMatch();
-    if (p) { e.preventDefault(); ui.view === "fullsend" ? fsSelect(p.name) : openPage(p.name) }
+  } else if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229 && searching() && SEARCH.top) {  // 229: WebKit's Enter that ends an IME composition
+    e.preventDefault(); ui.view === "fullsend" ? fsSelect(SEARCH.top) : openPage(SEARCH.top);
   }
 }
 const SQ3 = Math.sqrt(3);
@@ -2285,6 +2282,7 @@ const agentRank = p => asking(p) ? 0 : p.state === "crashed" && p.agent.state !=
 function agentsStrip(docked){  // docked: the overview's strip, where idle crashed workspaces show only in the "N crashed" chip; every live agent shows, whatever its workspace's state
   const busy = p => p.agent.state === "working" || asking(p), all = shown();
   const cand = all.filter(p => busy(p) || !docked && p.state === "crashed"), live = cand.filter(matches).sort((a, b) => byMatch(a, b) || agentRank(a) - agentRank(b)), hid = live.length < cand.length;  // detached: crashed workspaces show as cards too (docked, idle ones show only in the chip); hid: the search hides some
+  if (!docked && searching() && live.length) SEARCH.top = live[0].name;  // the agents' own window: Enter opens its first card
   const crashed = all.filter(p => p.state === "crashed").length;  // crashed workspaces, as the footer, the hexes and the chip's own filter count them
   const idle = all.filter(p => p.agent.type && !busy(p) && p.state !== "crashed").length;  // as the hover card: an idle agent on a crashed workspace reads "crashed"
   const working = live.filter(p => p.agent.state === "working").length;  // the pills count the cards below them
@@ -2635,7 +2633,9 @@ function renderOverview(main, prevCells){
   if (st) shelf.length = 0;
   const crumbs = st ? [h("button", {class:"crumb", onclick: () => drill(null)}, "Workspaces"), h("span", {class:"sep"}, "›"),
     h("h2", {}, `${stackTitle(st)} · ${STATE[st.state].label}`), h("span", {}, `${st.members.length} workspaces${st.dup ? " on this MR" : ""}`)] : [h("h2", {class:"sect"}, "Workspaces")];
-  crumbs.push(searchNote((st ? st.members : all).filter(matches).length));
+  const found = (st ? st.members : all).filter(matches).sort(byMatch), out = st ? all.filter(p => matches(p) && !st.members.includes(p)).length : 0;
+  SEARCH.top = searching() && found.length ? found[0].name : null;
+  crumbs.push(searchNote(found.length, undefined, [out, `${out} outside this stack`, () => drill(null)]));
   const on = counts();
   const head = h("div", {class:"whead"}, ...crumbs, h("span", {class:"sp"}),
     ...ORDER.filter(k => !SHELF.includes(k) && on[k]).map(k => h("span", {class:"lg"}, stateGlyph(STATE[k]), STATE[k].label, h("b", {}, on[k]))));  // the shelf counts its own
@@ -2788,8 +2788,10 @@ function renderList(main){
       st ? st.label : k, h("b", {}, rows.length), h("span", {class:"rule"}),
       !q && (fold || k === "done" && ui.showDone) ? h("button", {class:"lmore", onclick: () => { ui.showDone = !ui.showDone; renderMain() }}, fold ? "Show" : "Hide") : null));
     if (!fold) rows.forEach(p => list.append(listRow(p)));
+    if (q && !SEARCH.top) SEARCH.top = rows[0].name;  // Enter's: the first row, as sorted here
   }
-  if (q) list.querySelector("#lshow").replaceWith(searchNote(ps.length));  // the matches it found, and where the others are
+  const chipHides = ui.listOnly ? all.filter(p => matches(p) && !listKeeps(p)).length : 0;
+  if (q) list.querySelector("#lshow").replaceWith(searchNote(ps.length, listKeeps, [chipHides, `${chipHides} past the filter`, () => { ui.listOnly = null; renderMain() }]));  // the matches it found, and where the others are
   if (!ps.length) list.append(h("div", {class:"empty", style:"position:static;padding:60px"}, h("b", {}, "Nothing matches")));
   main.append(list);
 }
@@ -3007,6 +3009,7 @@ function renderFullSend(main){
       h("button", {type: "button", class: "btn", onclick: () => toView("overview")}, "Go to Overview")))));
   const order = ps.slice().sort((a, b) => byMatch(a, b) || fsRank(a) - fsRank(b)), groups = new Map(), first = order.find(fsNeeds);  // a stable sort: the snapshot's order within a rank
   for (const p of order) { const k = arr(p.steps).join(" "); groups.has(k) || groups.set(k, []); groups.get(k).push(p) }  // the group with the first ask leads
+  if (searching() && order.length) SEARCH.top = order[0].name;  // its group leads, and it leads the group
   main.append(h("div", {class: "fsv", "data-k": `${ui.fsSel || ""}\n${ui.fsFilter}`},
     h("div", {class: "fsmain"}, head, h("div", {class: "fstw"},
       [...groups.values()].map(xs => fsGroup(xs, first)),  // the first that needs you holds the view's one primary (§10.7)
@@ -3371,7 +3374,7 @@ function sendNotes(p){
 // dash.py tree diff|goal|hold|info|rm|feedback answered (mc.tree): each lands on the page that asked, if it's still open
 function pageTree(o){
   const pg = ui.page, p = pg && puckOf(pg.name), mine = !!p && p.path === o.path, who = (p && p.name) || String(o.path || "").split("/").pop();
-  const setLiveGoal = g => { p.goal_live = g; const raw = puckOf(pg.name, true); if (raw) raw.goal_live = g };
+  const setLiveGoal = g => { p.goal_live = g; const raw = puckOf(pg.name, true); if (raw) raw.goal_live = g; searchStale() };
   if (o.op === "diff") return diffShown(o);
   if (o.op === "edit") return o.error ? note("Didn't open the editor", o.error, true) : undefined;
   if (o.op === "feedback") {
@@ -4736,7 +4739,7 @@ function renderMain(){
   const fsv = main.querySelector(".fsv"), fsKeep = fsv && {tw: fsv.querySelector(".fstw")?.scrollTop || 0}, fsPb = fsv?.querySelector(".fspb:not([hidden])");  // Full send: its table and log, as .w-log
   if (fsPb) ui.fsPb = [fsv.dataset.k, fsPb.scrollTop];  // a folded log keeps the place it was folded at
   const prevCells = !ui.page && shows("hex") && ui.view === "overview" ? new Map([...main.querySelectorAll(".fieldwrap > .cell[data-name]")].map(el => [el.dataset.name, el])) : null;
-  main.replaceChildren(); main.classList.remove("ov", "fsmode"); main.style.overflowY = ""; ui.dk = {};
+  main.replaceChildren(); main.classList.remove("ov", "fsmode"); main.style.overflowY = ""; ui.dk = {}; SEARCH.top = null;  // each view names its first match
   document.body.classList.toggle("nohex", !shows("hex"));
   if (!ui.snap) { main.classList.add("ov"); const bad = CONN.failed, retrying = !bad && CONN.tries > 0;
     const retry = () => { CONN.tries++; CONN.refocus = true; post({cmd: "ready"}); armConn(); renderMain(); footer(); document.querySelector("#main .empty").focus() };  // the page's own hello again: the app answers with the latest update
