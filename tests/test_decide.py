@@ -920,16 +920,21 @@ def test_a_30_minute_tick_pings_30_minutes_into_an_outage(outage, monkeypatch):
     monkeypatch.setattr(orchestrate, "script", script)
     results = []
     for _ in range(2):
-        results.append(orchestrate.tick_and_auth()["phases"]["auth"].get("did"))
+        out = orchestrate.tick_and_auth()
+        results.append((out["phases"]["auth"]["did"], out["phases"]["auth_end"]["did"]))
         o.clock[0] += 1800
-    assert results == [None, "pinged"]  # the 2nd tick's own failure makes the run span 30 min
+    assert results == [(None, None), (None, "pinged")]  # the 2nd tick's own failure makes the run span 30 min
     assert "failed its login for 30 min" in o.sent[0][2]
 
 
-def test_claude_s_own_401_opens_a_run(outage):  # claude -p 2.1.341 on a 401 body that isn't Anthropic-shaped
-    outage.reply["out"] = json.dumps({"is_error": True, "api_error_status": 401,
-                                      "result": "Failed to authenticate. API Error: 401 Unauthorized"})
-    assert outage.ask()["provider"] == "local" and decide.auth_state()
+@pytest.mark.parametrize("out", [
+    json.dumps({"is_error": True, "api_error_status": 401, "result": "Failed to authenticate. API Error: 401 Unauthorized"}),
+    json.dumps({"is_error": True, "result": "x" * 210 + "\nFailed to authenticate. API Error: 401 Unauthorized"}),
+    ("Failed to authenticate. API Error: 401 Unauthorized", "(node:1) Warning: something took too long\n"),
+])
+def test_claude_s_own_401_opens_a_run(outage, out):  # claude -p 2.1.341 on a 401 body that isn't Anthropic-shaped
+    outage.reply["out"] = out
+    assert outage.ask()["provider"] == "local" and decide.auth_state(), out
 
 
 def test_a_logout_survives_a_fallback_reply_that_wont_validate(outage, monkeypatch):
@@ -970,20 +975,24 @@ def test_a_recovery_between_ticks_resolves_the_old_ping_and_pings_the_new_outage
     assert o.tick() == "pinged" and len(o.sent) == 2 and o.sent[1][0] != o.sent[0][0]
 
 
-def test_decide_test_clears_the_run_when_one_probe_answers(outage, monkeypatch, capsys):
+@pytest.mark.parametrize("then,run_after", [(TimeoutError("timed out"), False),
+                                           (RuntimeError("haiku: HTTP 401: invalid x-api-key"), True)])
+def test_decide_test_clears_the_run_when_one_probe_answers(outage, monkeypatch, capsys, then, run_after):
     outage.ask()
-    assert decide.auth_state()
+    since = decide.auth_state()["since"]
+    outage.clock[0] += 60
     calls = []
 
     def first_answers(state, qs, c):
         calls.append(1)
         if len(calls) > 1:
-            raise TimeoutError("timed out")
+            raise then
         return {n: {"value": True, "prob": 0.9, "provider": "haiku"} for n in qs}
 
     monkeypatch.setitem(decide.BACKENDS, "haiku", first_answers)
     decide.test()
-    assert decide.auth_state() is None
+    run = decide.auth_state()
+    assert (run is not None) == run_after and (not run or run["since"] > since)  # an answer ends the old run either way
 
 
 def test_decide_test_answering_clears_the_run(outage, capsys):

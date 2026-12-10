@@ -2746,10 +2746,10 @@ def tick_and_auth(workspace=None):
     """tick(), then phase_auth again with the tick's own decide calls in: a quiet 30-min tick pings 30 min in, not 60."""
     out = tick(workspace)
     try:
-        if did := phase_auth():
-            out["phases"]["auth"] = {"ok": True, "did": did}
+        out["phases"]["auth_end"] = {"ok": True, "did": phase_auth()}
     except Exception as e:  # noqa: BLE001 - an outage ping that can't be sent never stops the tick
-        out["phases"]["auth"] = {"ok": False, "error": str(e)[:200]}
+        out["phases"]["auth_end"] = {"ok": False, "error": str(e)[:200]}
+    diag.event("phase", phase="auth_end", ok=out["phases"]["auth_end"]["ok"])
     return out
 
 

@@ -377,12 +377,12 @@ def haiku(state, qs, c):
         err_text = f"{p.stderr}\n{p.stdout}"
         if harness.fallback_reason(err_text):
             return _claude_off(harness, err_text, api_model, retry)
-        raise RuntimeError(f"haiku via claude -p: exit {p.returncode} {(p.stderr or p.stdout)[:200]}") from None
+        raise RuntimeError(f"haiku via claude -p: exit {p.returncode} {_login_line(err_text)}") from None
     if d.get("is_error") or not isinstance(d.get("structured_output"), dict):
         err_text = str(d.get("result") or d.get("subtype") or "")
         if harness.fallback_reason(err_text):
             return _claude_off(harness, err_text, api_model, retry)
-        raise RuntimeError(f"haiku via claude -p: {err_text[:200]}")
+        raise RuntimeError(f"haiku via claude -p: {_login_line(err_text)}")
     harness.clear_limit("claude")
     return haiku_parse(qs, keys, d["structured_output"])
 
@@ -395,10 +395,15 @@ def _claude_off(harness, err_text, api_model, retry):
     try:
         return retry()
     except Exception as e:  # a reply that parses but won't validate (ValueError) as well: claude's logout still counts
-        if harness.fallback_reason(err_text) == "auth":  # its login line, not the first 200 chars: stderr noise can come first
-            words = next((ln.strip() for ln in err_text.splitlines() if _login_failed(ln)), err_text.strip())
-            raise RuntimeError(f"{e}; claude -p: {words[:200]}") from None
+        if harness.fallback_reason(err_text) == "auth":
+            raise RuntimeError(f"{e}; claude -p: {_login_line(err_text)}") from None
         raise
+
+
+def _login_line(err_text):
+    """claude's error for batch to read: its login line when it has one, not the first 200 chars (stderr noise can come
+    first, a 401 deep in a long result), so _login_failed still sees it."""
+    return next((ln.strip() for ln in err_text.splitlines() if _login_failed(ln)), err_text.strip())[:200]
 
 
 def agent_answer(h, model, text, schema, qs, keys, c, exclude=()):
@@ -630,6 +635,8 @@ def test():
             rows.append({"provider": p, "ok": good, "ms": int((time.time() - t0) * 1000), "answers": res})
             ok_any |= good
         except Exception as e:
+            if _login_failed(str(e)):  # as batch: a login failing after an answer opens a new run
+                _auth_note(p, ok=False)
             rows.append({"provider": p, "ok": False, "ms": int((time.time() - t0) * 1000), "error": str(e)[:300]})
     print(json.dumps({"configured": chain(c)[0], "chain": chain(c), "results": rows}, indent=1))
     return 0 if ok_any or chain(c) == ["local"] else 1
