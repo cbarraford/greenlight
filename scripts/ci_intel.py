@@ -18,9 +18,9 @@ What orchestrate.py does with it, each tick (phase `ci`, between the cards and t
      verified flake whose failing tests don't touch the branch's changed files, or a job that also failed in its
      target branch's latest finished run (one cached forge read per target, `TARGET_TTL`), is retried at most
      `retry_cap` (1-2) times per (sha, job), counted on the workspace card (ws_state `ci_retries`). An aggregate job
-     (`AGGREGATE`: a "ci-gate" that fails whenever a job it needs failed) is left out beside another failed job: it
-     carries no failure of its own, and GitHub re-runs it with the job it needs. Anything else is dispatched as before,
-     with the classification in the card and the Fix CI prompt's {ci_notes}.
+     (`AGGREGATE`: a "ci-gate" that fails whenever a job it needs failed) is left out beside another failed job on GitHub:
+     it carries no failure of its own, and GitHub re-runs it with the job it needs (GitLab wouldn't, so it stays there).
+     Anything else is dispatched as before, with the classification in the card and the Fix CI prompt's {ci_notes}.
 Never on a `verified` or `audit` stage: their failures are always an agent's (or the user's).
 
 The ledger is $GREENLIGHT_HOME/ci_intel.json (bounded, written atomically under a lock); cached logs are under
@@ -352,7 +352,7 @@ def prune(led, now=None):
     led["pending"] = _newest({k: p for k, p in led["pending"].items() if p.get("ts", 0) >= cut}, MAX_PENDING)
     led["jobs"] = _newest({k: j for k, j in led["jobs"].items() if j.get("ts", 0) >= cut}, MAX_JOBS)
     led["deferred"] = _newest({k: d for k, d in led["deferred"].items() if d.get("ts", 0) >= cut}, MAX_PENDING)
-    led["targets"] = _newest({k: t for k, t in (led.get("targets") or {}).items() if t.get("ts", 0) >= now - 86400}, MAX_PENDING)
+    led["targets"] = _newest({k: t for k, t in led["targets"].items() if t.get("ts", 0) >= now - TARGET_TTL}, MAX_PENDING)
     return led
 
 
@@ -758,8 +758,12 @@ def retryable(job, touched):
     return None
 
 
-def signal_jobs(jobs):
-    """The failed jobs that failed on their own: an aggregate job (AGGREGATE) drops out beside any other failed job."""
+def signal_jobs(jobs, forge):
+    """The failed jobs that failed on their own: on GitHub an aggregate job (AGGREGATE) drops out beside any other failed
+    job, as `gh run rerun --job` re-runs it with the job it needs. GitLab's `glab ci retry` leaves a gate that already
+    failed failed, so there it stays, as before."""
+    if forge != "github":
+        return list(jobs)
     own = [j for j in jobs if not AGGREGATE.fullmatch(job_key(j.get("name")))]
     return own or list(jobs)
 
@@ -777,10 +781,11 @@ def _target_key(r, job):
 
 
 def target_red(forge, project, target, workflow, run):
-    """Job keys that failed in `target`'s latest finished run (GitHub: of `workflow`): [] when it passed. Raises on a forge error."""
+    """Job keys that failed in `target`'s latest finished run (GitHub: a push run of `workflow`, never a fork PR's run
+    from a branch of the same name): [] when it passed, None when there's none. Raises on a forge error."""
     if forge == "github":
-        runs = json.loads(run(["gh", "run", "list", "-R", project, "--branch", target, "--workflow", workflow, "--status",
-                               "completed", "--limit", "5", "--json", "databaseId,conclusion"], timeout=30) or "[]")
+        runs = json.loads(run(["gh", "run", "list", "-R", project, "--branch", target, "--workflow", workflow, "--event", "push",
+                               "--status", "completed", "--limit", "5", "--json", "databaseId,conclusion"], timeout=30) or "[]")
         last = next((x for x in runs if x.get("conclusion") in ("success", "failure")), None)
         if not last or last["conclusion"] == "success":
             return [] if last else None
@@ -813,12 +818,12 @@ def _read_target(key, run):
 
 
 def _targets(keys, run, now):
-    """The ledger's target reads, with any stale one among `keys` read again (at most MAX_TARGETS; a refusal stops the rest)."""
-    known: dict = load()["targets"]
+    """The target reads younger than TARGET_TTL, with any stale one among `keys` read again (at most MAX_TARGETS; a
+    refusal stops the rest). A key left unread this tick has no answer: an old read never tags a job."""
+    known = {k: t for k, t in load()["targets"].items() if now - t.get("ts", 0) < TARGET_TTL}
     fresh: dict = {}
     for key in keys:
-        hit = known.get("|".join(key))
-        if hit and now - hit.get("ts", 0) < TARGET_TTL:
+        if "|".join(key) in known:
             continue
         if len(fresh) >= MAX_TARGETS:
             break
@@ -833,11 +838,11 @@ def _targets(keys, run, now):
 
 
 def _mark_target_red(rows, run, now):
-    """Tag each red row's failed job that its target's latest finished run failed too (`red_on`). Only rows nothing else
-    would retry; each (forge, project, target, workflow) is read once per TARGET_TTL, at most MAX_TARGETS reads a tick."""
+    """Tag each red row's failed job that its target's latest finished run failed too (`red_on`). Only rows not held and not
+    already retried as infra; each (forge, project, target, workflow) is read once per TARGET_TTL, at most MAX_TARGETS reads a tick."""
     want: dict[tuple, list] = {}
     for r in rows:
-        jobs = signal_jobs((r.get("_ci") or {}).get("jobs") or [])
+        jobs = signal_jobs((r.get("_ci") or {}).get("jobs") or [], r.get("forge"))
         if not jobs or any("sig" not in j or _protected(j) or j.get("outage") for j in jobs) or all(retryable(j, None) for j in jobs):
             continue
         for j in jobs:
@@ -858,8 +863,8 @@ def retry_key(sha, job):
 
 
 def _held(r, ci, o, now):
-    """The outage hold for a row whose every failed job is in one active outage."""
-    jobs = ci["jobs"]
+    """The outage hold for a row whose every failed job (an aggregate one aside, signal_jobs) is in one active outage."""
+    jobs = signal_jobs(ci["jobs"], r.get("forge"))
     if not jobs or any(not j.get("outage") or _protected(j) for j in jobs):
         return None
     first = min(jobs, key=lambda j: j["sig"])
@@ -879,7 +884,7 @@ def gate(r, card, o=None, now=None):
     o, now = o or opts(), now or time.time()
     if any(_protected(j) for j in ci["jobs"]):
         return None  # a verified/audit stage is never bypassed: the agent (or the user) owns it
-    ci = {**ci, "jobs": signal_jobs(ci["jobs"])}  # the retry, the hold and the cap look at jobs that failed on their own
+    ci = {**ci, "jobs": signal_jobs(ci["jobs"], r.get("forge"))}  # the retry, the hold and the cap look at jobs that failed on their own
     jobs = ci["jobs"]
     if any("sig" not in j for j in jobs):
         since = ci.get("deferred_since")

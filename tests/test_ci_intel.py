@@ -591,8 +591,14 @@ def gh_row(name, sha="a1b2c3d4e5f6a7", gate=True):
 GATE_LOG = "Verify all required checks passed\nmacos-swift:     failure\n##[error]Process completed with exit code 1."
 UITEST = "Traceback (most recent call last):\n  File \"scripts/uitest.py\", line 80, in main\nTimeoutError: app did not answer"
 MAIN_RED = [{"databaseId": 77, "conclusion": "failure"}]
-assert ci_intel.signal_jobs([{"name": "macos-swift"}, {"name": "ci-gate"}]) == [{"name": "macos-swift"}]
-assert ci_intel.signal_jobs([{"name": "ci-gate"}]) == [{"name": "ci-gate"}]  # alone, the gate's failure is its own
+assert ci_intel.signal_jobs([{"name": "macos-swift"}, {"name": "ci-gate"}], "github") == [{"name": "macos-swift"}]
+assert ci_intel.signal_jobs([{"name": "ci-gate"}], "github") == [{"name": "ci-gate"}]  # alone, the gate's failure is its own
+# GitLab's retry leaves an already-failed gate job failed: there it stays a failure of its own
+assert ci_intel.signal_jobs([{"name": "unit"}, {"name": "ci-gate"}], "gitlab") == [{"name": "unit"}, {"name": "ci-gate"}]
+reset()
+glg = row("glgate", jobs=[{"name": "unit", "stage": "test", "url": "u", "id": 101}, {"name": "ci-gate", "stage": "test", "url": "u", "id": 102}])
+ci_intel.phase([glg], run=FakeRun({"101": OOM, "102": GATE_LOG}), cards={})
+assert ci_intel.gate(glg, ws_state.load("glgate")) is None  # an agent's, as before: no retry that leaves the pipeline red
 # the gate job beside an infra failure no longer blocks its retry, and isn't re-run itself (GitHub re-runs it as a dependent)
 reset()
 ag = gh_row("agg")
@@ -605,7 +611,7 @@ fr = gh_forge({"31": UITEST, "32": GATE_LOG}, runs=[{"databaseId": 78, "conclusi
               main_jobs=[{"name": "macos-swift", "conclusion": "failure"}, {"name": "ci-gate", "conclusion": "failure"}])
 rm = gh_row("redmain")
 ci_intel.phase([rm], run=fr)
-assert ["gh", "run", "list", "-R", "octo/app", "--branch", "main", "--workflow", "tests", "--status", "completed", "--limit", "5",
+assert ["gh", "run", "list", "-R", "octo/app", "--branch", "main", "--workflow", "tests", "--event", "push", "--status", "completed", "--limit", "5",
         "--json", "databaseId,conclusion"] in fr.calls and ["gh", "run", "view", "77", "-R", "octo/app", "--json", "jobs"] in fr.calls, fr.calls
 assert rm["_ci"]["jobs"][0]["red_on"] == "main" and "red_on" not in rm["_ci"]["jobs"][1], rm["_ci"]
 assert "it failed in main's latest run too" in ws_state.load("redmain")["ci_intel"][0]
@@ -643,6 +649,24 @@ assert not [c for c in pf.calls if c[:3] == ["gh", "run", "list"]] and ci_intel.
 glr = {"projects/octo%2Fapp/pipelines?ref=main&scope=finished&per_page=5": [{"id": 5, "status": "canceled"}, {"id": 4, "status": "failed"}],
        "projects/octo%2Fapp/pipelines/4/jobs?scope[]=failed&per_page=100": [{"name": "unit 2/4"}, {"name": "lint", "allow_failure": True}]}
 assert ci_intel.target_red("gitlab", "octo/app", "main", "", lambda cmd, timeout=None: json.dumps(glr[cmd[2]])) == ["unit"]
+# an old target read is never an answer: a key left unread this tick (read cap, or after a refusal) tags nothing
+reset()
+st = gh_row("stale")
+with ci_intel.locked() as led:
+    led["targets"]["github|octo/app|main|tests"] = {"ts": time.time() - ci_intel.TARGET_TTL - 5, "red": ["macos-swift"]}
+sf = gh_forge({"31": UITEST, "32": GATE_LOG})
+with mock.patch.object(ci_intel, "MAX_TARGETS", 0):
+    ci_intel.phase([st], run=sf)
+assert "red_on" not in st["_ci"]["jobs"][0] and not [c for c in sf.calls if c[:3] == ["gh", "run", "list"]], st["_ci"]
+assert ci_intel.gate(st, ws_state.load("stale")) is None
+# an outage beside the aggregate gate job: gate() holds the rows, and outage_groups() groups them for the one ping
+reset()
+oh = [gh_row(f"outg{i}", sha=f"{i}1b2c3d4e5f6a7") for i in range(3)]
+ci_intel.phase(oh, run=gh_forge({"31": OOM, "32": GATE_LOG}))
+holds = [ci_intel.gate(r, ws_state.load(r["card"])) for r in oh]
+assert all(h and h["do"] == "ci_hold" for h in holds), holds
+grp = ci_intel.outage_groups(oh)
+assert list(grp) == [holds[0]["group"]] and sorted(grp[holds[0]["group"]]["ws"]) == sorted(r["id"] for r in oh), grp
 
 # privacy: the diag trail carries no names, paths or log text
 ev = (HOME / "diag" / "events.jsonl").read_text() if (HOME / "diag" / "events.jsonl").exists() else ""
