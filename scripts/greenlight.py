@@ -3741,6 +3741,13 @@ def _previous_scan():
     return prev, {r["id"]: r for r in prev.get("rows", []) if isinstance(r, dict) and "id" in r}
 
 
+def scratch_row(r):
+    """An agent's or a tool's scratch checkout (a branch under /tmp or ~/.cache) with no goal, no MR and no agent: not a
+    workspace, so off the board and out of "what's this workspace for?" (ade_common.hidden_scratch). Never removed."""
+    return ade_common.hidden_scratch(r.get("path"), goal=r.get("goal") or "", mr=r.get("mr"),
+                                     agents=(r.get("agent") or {}).get("state") not in (None, "none"))
+
+
 def _evaluate_rows(rows, prev_rows, failed, scanner):
     """Every row's MR and next step: live where its project listed, carried forward (stale) where it didn't."""
     for r in rows:
@@ -3894,6 +3901,8 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
                          lifestage.blocks(), save, prev_rows=prev_rows)  # blocks(): MRs someone is waiting on me for
     scanner.stack_ctx = stack_context(listed, failed, pairs)
     rows = _evaluate_rows(rows, prev_rows, failed, scanner)
+    if only is None:  # an asked-for one-workspace scan keeps its row
+        rows = [r for r in rows if not scratch_row(r)]
     mr_cache.save(prune=only is None, spare=failed)
     if diag_d := getattr(_flight, "span", None):
         diag_d.update(mr_cache_hits=mr_cache.hits, mr_cache_misses=mr_cache.misses, stale_projects=len(failed) or None)
