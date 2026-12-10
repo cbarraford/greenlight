@@ -667,10 +667,14 @@ def test_tryout_budget_deadline_edge_cases(tmp_path: Path, monkeypatch: pytest.M
             out = Path(cmd[cmd.index("--out") + 1])
             if calls["n"] <= 1:
                 out.write_bytes(b"png")
-                return subprocess.CompletedProcess(cmd, 0, "", "")
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True}), "")
             raise subprocess.TimeoutExpired(cmd, 5)
         if "resize" in cmd:  # the window takes the width asked for
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "width": int(cmd[cmd.index("--width") + 1])}), "")
+        if "toggleChat" in cmd:  # the chat goes out
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "chatShown": False}), "")
+        if "eval" in cmd:  # the shot's look is set (a plain shot: no contrast rules)
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "result": 0}), "")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(tryout.subprocess, "run", fake_run)
