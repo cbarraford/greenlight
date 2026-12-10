@@ -3,6 +3,7 @@ import Carbon
 import Foundation
 import Security
 import SwiftUI
+import WebKit
 
 // MARK: core, config, inbox, and keychain unit tests
 
@@ -736,6 +737,88 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && Diag.classify("") == "none" && Diag.classify("weird") == "other"
           && Diag.verb("python3 /x/scripts/dash.py task repos") == "dash.task"
           && Diag.verb("echo hi") == "shell" && Diag.cpu() >= 0 && Diag.rss() > 0)
+    check("diag: verb names dash.py tree's op, only the ops the app sends, never a path",
+          Diag.verb("python3 /x/scripts/dash.py tree info '/w/a b'") == "dash.tree.info"
+          && Diag.verb("python3 /x/scripts/dash.py tree rm '/w/a' --force") == "dash.tree.rm"
+          && Diag.verb("python3 /x/scripts/dash.py tree reset-attempts '/w/a'") == "dash.tree.reset-attempts"
+          && Diag.verb("python3 /x/scripts/dash.py tree secretname '/w/a'") == "dash.tree"
+          && Diag.verb("python3 /x/scripts/dash.py tree infox") == "dash.tree"
+          && Diag.verb("python3 /x/scripts/dash.py tree") == "dash.tree"
+          && Diag.verb("python3 /x/scripts/dash.py trees") == "dash.trees"
+          && Diag.verb("python3 /x/scripts/chat.py send info") == "chat.send")
+    do {
+        let slept = Diag.hangTiming(awakeNs: 3_040_000_000, wallNs: 1_803_000_000_000)
+        let awake = Diag.hangTiming(awakeNs: 2_500_000_000, wallNs: 2_900_000_000)
+        let skew = Diag.hangTiming(awakeNs: 2_500_000_000, wallNs: 2_400_000_000)  // clocks read a hair apart
+        check("diag: a hang's secs are awake time; wall_secs keeps the sleep, slept marks over 1 s of it",
+              slept["secs"] as? Double == 3.0 && slept["wall_secs"] as? Double == 1803.0 && slept["slept"] as? Bool == true
+              && awake["secs"] as? Double == 2.5 && awake["wall_secs"] as? Double == 2.9 && awake["slept"] as? Bool == false
+              && skew["wall_secs"] as? Double == 2.5 && skew["slept"] as? Bool == false)
+        var ring = Diag.Crumbs()
+        let empty = ring.fields(hangAt: 10)
+        for (i, t) in ["action:palette", "rpc:dash.trees", "floor:basement", "rpc:dash.tree.info"].enumerated() {
+            ring.add(t, at: UInt64(i + 1) * 1_000_000_000, main: t.hasPrefix("floor"))  // RPC exits land off main
+        }
+        let f = ring.fields(hangAt: 6_500_000_000), late = ring.fields(hangAt: 2_500_000_000)
+        check("diag: the breadcrumb ring keeps the newest 3; last is the newest, last_ago its seconds before the hang",
+              empty.isEmpty && ring.items.map(\.token) == ["rpc:dash.trees", "floor:basement", "rpc:dash.tree.info"]
+              && f["last"] as? String == "rpc:dash.tree.info" && f["last2"] as? String == "floor:basement"
+              && f["last3"] as? String == "rpc:dash.trees" && f["last_ago"] as? Double == 2.5 && f["op"] == nil)
+        check("diag: after the ping, main's crumb is the work in flight (negative last_ago); another thread's can't be the cause",
+              late["last"] as? String == "floor:basement" && late["last_ago"] as? Double == -0.5
+              && late["last2"] as? String == "rpc:dash.trees" && late["last3"] == nil)
+        var ops = Diag.Ops()
+        let idle = ops.fields(now: 5_000_000_000)
+        ops.push("a", at: 1_000_000_000)
+        ops.push("b", at: 2_000_000_000)
+        let inner = ops.fields(now: 4_500_000_000)
+        ops.pop()
+        let outer = ops.fields(now: 4_500_000_000)
+        ops.pop(); ops.pop()  // one leave too many does nothing
+        let skewed = { var o = Diag.Ops(); o.push("c", at: 9_000_000_000); return o.fields(now: 8_000_000_000) }()
+        check("diag: a hang's op is the innermost handler main is in and op_secs its time in it; leave gives the outer back; none: no op",
+              idle.isEmpty && inner["op"] as? String == "b" && inner["op_secs"] as? Double == 2.5
+              && outer["op"] as? String == "a" && outer["op_secs"] as? Double == 3.5
+              && ops.items.isEmpty && ops.fields(now: 6_000_000_000).isEmpty && skewed["op_secs"] as? Double == 0.0)
+        let base = Diag.look.snapshot().ops.items.count
+        Diag.enter("a"); Diag.enter("b"); Diag.leave()
+        let mid = Diag.look.snapshot().ops
+        Diag.leave()
+        check("diag: Diag.enter/leave on main push and pop the handler stack the watchdog reads",
+              Thread.isMainThread && mid.items.count == base + 1 && mid.items.last?.token == "a" && Diag.look.snapshot().ops.items.count == base)
+        check("diag: crumbs come from actions, RPC exits and floor moves only",
+              Diag.crumb("action", ["cmd": "palette"]) == "action:palette" && Diag.crumb("ssh_exit", ["verb": "dash.trees", "rc": 0]) == "rpc:dash.trees"
+              && Diag.crumb("floor", ["to": "basement"]) == "floor:basement" && Diag.crumb("sample", ["rss_mb": 1]) == nil
+              && Diag.crumb("action", ["page": "terminal"]) == nil)
+        check("diag: a web view's page is the bundled page it shows, else other",
+              Diag.page(URL(fileURLWithPath: "/x/Greenlight.app/Contents/Resources/terminal.html")) == "terminal"
+              && Diag.page(URL(string: "file:///x/dashboard.html?l=1#a")) == "dashboard" && Diag.page(URL(fileURLWithPath: "/x/stage.html")) == "stage"
+              && Diag.page(URL(string: "https://example.com/private-repo")) == "other" && Diag.page(nil) == "other")
+        let mb: UInt64 = 1 << 20
+        let hs = [Diag.Helper(pid: 10, gpu: false, page: "terminal", footprint: 2_000 * mb, cpuNs: 90_000_000_000, start: 5),
+                  Diag.Helper(pid: 11, gpu: false, page: "dashboard", footprint: 300 * mb, cpuNs: 40_000_000_000, start: 5),
+                  Diag.Helper(pid: 12, gpu: false, page: "stage", footprint: 100 * mb, cpuNs: 6_000_000_000, start: 500),  // new since the last sample
+                  Diag.Helper(pid: 13, gpu: false, page: "other", footprint: 50 * mb, cpuNs: 7_000_000_000, start: 5),  // older, unseen: adds none
+                  Diag.Helper(pid: 20, gpu: true, page: "", footprint: 120 * mb, cpuNs: 80_000_000_000, start: 5)]
+        let h = Diag.helperFields(hs, prevCPU: [10: 30_000_000_000, 11: 40_000_000_000, 20: 50_000_000_000], since: 100, awakeSecs: 300)
+        check("diag: the sample's helper fields sum and max WebContent footprint, tag the max's page, and take CPU over awake time",
+              h["wc_n"] as? Int == 4 && h["wc_mb"] as? Int == 2_450 && h["wc_max_mb"] as? Int == 2_000 && h["page"] as? String == "terminal"
+              && h["wc_cpu_pct"] as? Double == 22.0 && h["gpu_mb"] as? Int == 120 && h["gpu_cpu_pct"] as? Double == 10.0
+              && Diag.helperFields([], prevCPU: [:], since: 0, awakeSecs: 300).isEmpty
+              && Diag.helperFields(Array(hs.prefix(1)), prevCPU: [10: 99_000_000_000], since: 100, awakeSecs: 300)["wc_cpu_pct"] as? Double == 0.0)
+        let me = Diag.readProc(getpid())
+        check("diag: readProc reads this process's footprint and CPU in ns; a dead pid reads nil",
+              (me?.footprint ?? 0) > 1 << 20 && (me?.cpuNs ?? 0) > 0 && Diag.readProc(-1) == nil
+              && Diag.readHelpers(nil).isEmpty && Diag.readHelpers(Diag.WebPids(web: [getpid(): "other"], gpu: nil)).first?.pid == getpid())
+        let had = Diag.webs.allObjects.count
+        var tracked = false
+        autoreleasepool {
+            let w = WKWebView(frame: .zero)
+            Diag.track(w)
+            tracked = Diag.webs.allObjects.contains { $0 === w } && Diag.webs.allObjects.count == had + 1
+        }
+        check("diag: the web view registry holds views weakly", tracked && Diag.webs.allObjects.count == had)
+    }
     do {
         var lines = [String](), exitCode: Int32?
         _ = ssh("printf 'hello\\nworld\\n'", on: "local", onLine: { lines.append($0) }, onExit: { exitCode = $0 })
@@ -2308,6 +2391,24 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         check("paneLaunch: remote direct fallback uses ControlPath=none and exec sh -c",
               dirLaunch.exe == "/usr/bin/ssh" && dirLaunch.args.contains("ControlPath=none")
               && dirLaunch.args.contains("ControlMaster=no") && (dirLaunch.args.last ?? "").hasPrefix("exec sh -c "))
+
+        let dArgs = SshMux.directArgs(host: "box", devArgs: ["-o", "ProxyCommand=nc -U x"], remoteCmd: "exec sh -c true")
+        let ctIdx = dArgs.firstIndex(of: "ConnectTimeout=10")
+        check("sshMux: directArgs bounds the connect at 10 s (not macOS's 75 s) and keeps -qt, keepalives and devArgs",
+              dArgs.first == "-qt" && ctIdx != nil && ctIdx.map { dArgs[$0 - 1] == "-o" } == true
+              && dArgs.contains("ServerAliveInterval=15") && dArgs.contains("ServerAliveCountMax=3")
+              && dArgs.contains("ProxyCommand=nc -U x") && Array(dArgs.suffix(3)) == ["--", "box", "exec sh -c true"]
+              && !dArgs.contains("BatchMode=yes"))
+
+        let now = Date()
+        check("termBridge: skipReason names why a pane opens without the bridge",
+              TermBridgePool.skipReason(exists: false, ready: false, cooldownUntil: nil, now: now) == "no_bridge"
+              && TermBridgePool.skipReason(exists: true, ready: false, cooldownUntil: nil, now: now) == "not_ready"
+              && TermBridgePool.skipReason(exists: true, ready: true, cooldownUntil: nil, now: now) == "ready"
+              && TermBridgePool.skipReason(exists: false, ready: false, cooldownUntil: now + 30, now: now) == "cooldown"
+              && TermBridgePool.skipReason(exists: false, ready: false, cooldownUntil: now - 1, now: now) == "no_bridge"
+              && TermBridgePool.skipReason(exists: true, ready: false, cooldownUntil: now + 30, now: now) == "not_ready"
+              && delegate.termBridge.skipReason(on: "box") == "no_bridge")
 
         check("paneRecorderHooks: skips pipe-pane on gl-warm-* standby sessions until claimed",
               hooks.allSatisfy { $0.contains("gl-warm-*") })

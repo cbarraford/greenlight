@@ -1302,6 +1302,70 @@ test("block elements are drawn to the cell, not by the font: ░▒▓ a seamles
   assert.ok(n(7) > 0 && n(7) < W * H / 2, "other text is still the font's");
 });
 
+test("a tab not on screen doesn't draw: its rAF loop stops; shown again, it draws what was written while hidden, on one loop (an app's split into it too)", async page => {
+  const first = (await posts(page, "open"))[0];
+  await page.evaluate(() => newTab()); await page.waitForTimeout(100);
+  // each pane's ghostty-web render() calls, and the page's frames, over ms
+  const renders = ms => page.evaluate(ms => new Promise(ok => { const n = {}, undo = []; let frames = 0, done = false;
+    for (const p of panes.values()) { const r = p.t.renderer, f = r.render; n[p.session] = 0; r.render = function(...a){ n[p.session]++; return f.apply(this, a) }; undo.push(() => r.render = f) }
+    const tick = () => { frames++; if (!done) requestAnimationFrame(tick) }; requestAnimationFrame(tick);
+    setTimeout(() => { done = true; undo.forEach(u => u()); ok({frames, n}) }, ms) }), ms);
+  const second = await page.evaluate(() => cur.focus.session);
+  let r = await renders(300);
+  assert.ok(r.frames > 5, "frames ran");
+  assert.equal(r.n[first.session], 0, "the hidden tab's terminal draws nothing");
+  assert.ok(r.n[second] >= r.frames * 0.8, "the shown one draws every frame");
+  // yellow █ written to the hidden pane: in its buffer, not on its canvas till it's shown
+  const lit = () => page.evaluate(s => { const t = [...panes.values()].find(p => p.session === s).t, r = t.renderer, d = r.devicePixelRatio;
+    const px = r.ctx.getImageData(0, 0, Math.round(r.metrics.width * d), Math.round(r.metrics.height * d)).data; let on = 0;
+    for (let k = 0; k < px.length; k += 4) if (px[k] === 255 && px[k + 1] === 200 && px[k + 2] === 0) on++;
+    return on }, first.session);
+  await page.evaluate(([id, s]) => term.feed(id, btoa(String.fromCharCode(...new TextEncoder().encode(s)))), [first.id, "\x1b[H\x1b[38;2;255;200;0m\u2588\x1b[0m"]);
+  await page.waitForTimeout(100);
+  assert.equal(await lit(), 0, "written while hidden: not drawn yet");
+  // a stale canvas (as one hidden through a resize or a re-theme): no row is dirty for it, so only a full redraw on show repaints it
+  const bg = () => page.evaluate(s => { const r = [...panes.values()].find(p => p.session === s).t.renderer, d = r.devicePixelRatio;
+    const px = r.ctx.getImageData(Math.round(r.metrics.width * d * 10.5), Math.round(r.metrics.height * d * 4.5), 1, 1).data; return [px[0], px[1], px[2]].join() }, first.session);
+  const blank = await bg();
+  await page.evaluate(s => { const c = [...panes.values()].find(p => p.session === s).t.renderer.ctx; c.save(); c.setTransform(1, 0, 0, 1, 0, 0); c.fillStyle = "#ff00ff"; c.fillRect(0, 0, c.canvas.width, c.canvas.height); c.restore() }, first.session);
+  assert.equal(await bg(), "255,0,255");
+  await page.evaluate(() => show(tabs[0]));
+  await page.evaluate(() => new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok))));
+  assert.ok(await lit() > 0, "shown: what was written while hidden is drawn");
+  assert.equal(await bg(), blank, "shown: every row is drawn again, not only the dirty ones");
+  // back and forth: the shown terminal runs one loop (not one per show), the hidden one none
+  await page.evaluate(() => { show(tabs[1]); show(tabs[0]); show(tabs[1]); show(tabs[0]) });
+  r = await renders(300);
+  assert.equal(r.n[second], 0, "hidden again: stopped");
+  assert.ok(r.n[first.session] >= r.frames * 0.8 && r.n[first.session] <= r.frames * 1.2 + 2, `one render a frame, not one per show (${r.n[first.session]} in ${r.frames} frames)`);
+  // the app splits a pane into the tab not on screen: it doesn't draw either, till its tab is shown
+  await page.evaluate(([t, target]) => term.workspaces({...t, pane_events: [{op: "split", target, session: "mc-hidsplit", direction: "right", ts: Date.now()}]}), [TREES, second]);
+  r = await renders(300);
+  assert.equal(r.n["mc-hidsplit"], 0, "a split into a hidden tab: no loop");
+  await page.evaluate(() => show(tabs[1]));
+  r = await renders(300);
+  assert.ok(r.n["mc-hidsplit"] >= r.frames * 0.8 && r.n[second] >= r.frames * 0.8, "shown: both of its panes draw");
+  assert.equal(r.n[first.session], 0);
+});
+
+test("a restored layout: only the shown tab's terminals draw, its split's both; the rest stop as each is restored", async page => {
+  const fresh = await boot(page.context().browser(), {cur: 1, tabs: [
+    {ws: "/w/fix-login", tree: {s: "mc-r0"}},
+    {ws: "/w/fix-login", tree: {col: false, kids: [{s: "mc-r1a"}, {s: "mc-r1b"}]}},
+    {ws: "/w/sidebar", tree: {s: "mc-r2"}}]});
+  try {
+    await fresh.waitForTimeout(150);
+    const r = await fresh.evaluate(() => new Promise(ok => { const n = {}, undo = []; let frames = 0, done = false;
+      for (const p of panes.values()) { const r = p.t.renderer, f = r.render; n[p.session] = 0; r.render = function(...a){ n[p.session]++; return f.apply(this, a) }; undo.push(() => r.render = f) }
+      const tick = () => { frames++; if (!done) requestAnimationFrame(tick) }; requestAnimationFrame(tick);
+      setTimeout(() => { done = true; undo.forEach(u => u()); ok({frames, n}) }, 300) }));
+    assert.ok(r.frames > 5, "frames ran");
+    for (const s of ["mc-r1a", "mc-r1b"]) assert.ok(r.n[s] >= r.frames * 0.8 && r.n[s] <= r.frames * 1.2 + 2, `${s}, shown: one render a frame (${r.n[s]} in ${r.frames})`);
+    for (const s of ["mc-r0", "mc-r2"]) assert.equal(r.n[s], 0, `${s}, hidden: none`);
+    assert.deepEqual(fresh._errs, []);
+  } finally { await fresh.close() }
+});
+
 test("links: hovering one offers Open / Copy through the app; a click or ⌘-click opens it", async page => {
   const id = (await posts(page, "open"))[0].id, url = "https://gitlab.com/acme/widgets/-/merge_requests/5131";
   await page.evaluate(([id, s]) => term.feed(id, btoa(s)), [id, `see ${url} now\r\n`]);

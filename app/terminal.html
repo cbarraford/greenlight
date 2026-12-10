@@ -1044,7 +1044,7 @@ function newPane(tab, cmd, session = sid()){
   panes.set(id, p); (tab._panes ||= []).push(p); box._p = p;
   box.addEventListener("mousedown", () => { if (p.tab.focus !== p) focusPane(p) });
   return {p, mount(){
-    t.open(host); ownBlocks(t); edgeScroll(t); dragCursor(p); fit.fit(); fit.observeResize();
+    t.open(host); ownBlocks(t); edgeScroll(t); dragCursor(p); fit.fit(); fit.observeResize(); if (tab.r.hidden) drawLoop(p, false);  // the app's split into a tab not on screen
     t.attachCustomKeyEventHandler(e => { const s = e.metaKey || e.isComposing ? null : ghostKey(t, e); if (s) t.input(s, true); return typeof s === "string" });
     t.attachCustomWheelEventHandler(e => wheel(p, e));
     host.addEventListener("mousemove", e => { clearTimeout(p.lnkT); p.lnkT = setTimeout(() => linkHover(p, e), 40) });  // after ghostty-web's own 16ms-throttled hover
@@ -1322,7 +1322,7 @@ function newTab(ws = curWs || acct()?.dir || "", cmd, fresh, session){  // sessi
   shut.delete("win:" + tab.set);  // a new tab never lands in a collapsed window
   const {p, mount} = newPane(tab, cmd, session);
   tab.r.append(p.box); tab.focus = p;
-  tabs.forEach(x => x.r.hidden = x !== tab);  // lay out at final geometry before mount() so fit() runs once
+  showOnly(tab);  // lay out at final geometry before mount() so fit() runs once
   mount(); show(tab, true);
 }
 function mkTab(ws, o = {}){
@@ -1426,6 +1426,17 @@ function histGo(d){
   try { show(t) } finally { hist.nav = false }
   return true;
 }
+// only the tab on screen draws. ghostty-web's rAF loop redraws a terminal's cursor row every frame (cursorBlink), hidden or not:
+// with many tabs that kept the page's main thread busy. A write to a paused pane still lands in its buffer; on show it's all drawn.
+function showOnly(tab){ tabs.forEach(x => { x.r.hidden = x !== tab; if (x !== tab) paneOf(x).forEach(p => drawLoop(p, false)) }) }  // show() wakes the shown one's
+function drawLoop(p, on){
+  const t = p.t;
+  if (!t.isOpen || t.isDisposed || on === !p.asleep) return;  // not mounted yet (open() starts its loop), or already so: never a 2nd loop
+  cancelAnimationFrame(t.animationFrameId); t.animationFrameId = undefined; p.asleep = !on;
+  if (!on) return;
+  t.renderer.render(t.wasmTerm, true, t.viewportY, t, t.scrollbarOpacity);  // every row: what was written while hidden, a new size or theme
+  t.startRenderLoop();
+}
 function histDrop(tab){ for (const a of [hist.back, hist.fwd]) a.splice(0, a.length, ...a.filter(t => t !== tab)) }  // a closed tab leaves both lists
 function show(tab, fitted = false){
   if (tab !== cur) { $("find").hidden = true; $("fres").hidden = true; if (cm.on) exitCopyMode() }
@@ -1433,8 +1444,8 @@ function show(tab, fitted = false){
   if (tab !== cur && cur && !hist.nav && tabs.includes(cur)) { histPush(hist.back, cur); hist.back.splice(0, hist.back.length - HIST_MAX); hist.fwd.length = 0 }  // a visit: you can come back to where you were; the redo list goes, as in a browser
   cur = tab; curWs = tab.ws; tab.used = Date.now();
   if (pvOpen && curWs !== prevWs) previewAction("status");
-  tabs.forEach(x => x.r.hidden = x !== tab);
-  paneOf(tab).forEach(p => { p.bell = false; if (!fitted) p.fit.fit() });
+  showOnly(tab);
+  paneOf(tab).forEach(p => { p.bell = false; if (!fitted) p.fit.fit(); drawLoop(p, true) });  // after the fit: the first frame is at its final size
   render({foot: false}); tab.focus.t.focus();
   if (restored) {
     clearTimeout(focusWsT);
@@ -3493,7 +3504,7 @@ function restore(st){
         const dom = build(tab, t.tree, mounts);
         if (!tab.focus) throw new Error("empty tab tree");
         tab.r.append(dom);
-        tabs.forEach(x => x.r.hidden = x !== tab); mounts.forEach(m => m());
+        showOnly(tab); mounts.forEach(m => m());
       } catch (e) {
         for (const p of paneOf(tab)) { panes.delete(p.id); p.t.dispose?.() }
         const idx = tabs.indexOf(tab); if (idx >= 0) tabs.splice(idx, 1);

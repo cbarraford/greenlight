@@ -10,6 +10,7 @@ enum StageWebViewFactory {
         cfg.websiteDataStore = .nonPersistent()
         UITestServer.installErrorCollector(cfg)
         let v = WKWebView(frame: .zero, configuration: cfg)  // no message handlers: nothing on the stage can reach the app
+        Diag.track(v)
         v.navigationDelegate = nav
         v.uiDelegate = nav
         v.setValue(false, forKey: "drawsBackground")

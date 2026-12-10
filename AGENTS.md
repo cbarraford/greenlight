@@ -23,18 +23,21 @@ the host: the checkout is `~/.claude/skills/greenlight`.
 - Backend: `$GREENLIGHT_HOME/diag/events.jsonl` (default `~/.greenlight`), rotated at 5 MB to `.1`–`.3`.
 - The Mac app: `~/Library/Logs/Greenlight/app.jsonl`. `diag.py` merges it in when the app runs on the same machine.
 - The app writes `ssh_exit`, `action`, `floor`, `voice`, `stage`, `app_start`, `js_error` and `prev_crash` (a launch after a crash or a kill),
-  `hang {secs}` (the main thread didn't answer for over 2 s), every 5 min `sample {rss_mb, cpu_pct, up_mins}`, and
+  `hang {secs, wall_secs, slept, active, visible, screen_on, op, op_secs, last, last2, last3, last_ago}` (the main thread didn't
+  answer for over 2 s: `secs` is awake time, `op` the handler it was in, from `Diag.enter`/`leave`, and `op_secs` its time in it;
+  no `op`: stuck outside every wrapped handler; `last`… the last actions/RPC exits/floor moves before it), every 5 min `sample {rss_mb, footprint_mb, cpu_pct, up_mins,
+  wc_n, wc_mb, wc_max_mb, page, wc_cpu_pct, gpu_mb, gpu_cpu_pct}` (the WebKit helpers too; `summary.app` rolls both up), and
   `trees {op, on, did, reason, skips}` (the sidebar's list: each `dash.py trees` fetch, stream poke, or skipped visit or action, by host).
 - `summary.crashes`: the app's macOS crash reports (`~/Library/Logs/DiagnosticReports/Greenlight*.ips`), exception,
   signal and the crashed thread's frames as `image:symbol`. Only when `diag.py` runs on the Mac (not with a remote host).
-- Field lists for `summary.stage`, `summary.usage` and `bench` live in `scripts/diag.py` (`KEYS`) and `scripts/bench.py`.
+- Field lists for `summary.stage`, `summary.app`, `summary.usage` and `bench` live in `scripts/diag.py` (`KEYS`) and `scripts/bench.py`.
 
 **How to read it**
 - Every event has `ts`, `v` (git short SHA), `comp` (the script, or `app`), `run`, `pid` and `kind`.
 - `run` is a correlation id: one tick's `auto` → `orchestrate` → `adopt` / `greenlight` / `cleanup` share it. `tail --run ID` follows one.
 - Spans (`cmd`, `scan`, `audit`, `chat_turn`, `decide`) carry `secs` and either `ok: true` or `err` (exception type),
   `msg_class` (`auth`, `rate_limit`, `timeout`, `network`, `not_found`, …) and `where` (`file.py:line:func`, our frames only).
-- `dash.py` (`ask`/`answer`) and `local_gates.py` (`local_gate`) emit spans too; see their `diag.span` calls for fields.
+- `dash.py` (`ask`/`answer`, `page`) and `local_gates.py` (`local_gate`) emit spans too; see their `diag.span` calls for fields.
 - Point events: `script` and `phase` (orchestrator steps), `orch` / `adopt` / `cleanup` (what a tick did), `guard` (`guard`: `routing`,
   `concurrency`, `quota` or `watchdog`; `did`: what it did), `automation`,
   `ping`, `dash_error`, and `uncaught` (a script's crash, with `err` and `where`).

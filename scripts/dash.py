@@ -1307,7 +1307,8 @@ def outside_agent(path):
         return None
     p = external.real(path).rstrip("/")  # resolved, as the agents' folders are (a worktree may be listed through a symlink)
     try:  # nothing in or under it, of anyone's: no need for the worktree list (it costs git calls per worktree)
-        near = [a for a in external.agents(fresh=True, strict=True)
+        found = external.agents(fresh=True, strict=True)
+        near = [a for a in found
                 if any(x and (x == p or x.startswith(p + "/")) for x in (external.real(a["cwd"]), a.get("pane") and external.real(a["pane"])))]
     except external.Unknown:
         return "an agent (the process check failed, so it can't be ruled out)"
@@ -1317,7 +1318,9 @@ def outside_agent(path):
         paths = [w["path"] for w in importlib.import_module("ade_basement").worktrees()]
     except Exception:  # noqa: BLE001 - without the list it can't be ruled out: say so, Delete asks first
         return "an agent (the worktree list failed, so it can't be ruled out)"
-    return cleanup.outside_agent(path, fresh=True, paths=paths)  # fresh again: the listing above takes a while
+    # the scan above, not a second one: it began after the page asked, and a removal re-checks afresh right before
+    # it deletes (ade_basement.remove → outside(idle_ok=True)); a second full scan here doubled a burst's ps and lsof
+    return cleanup.outside_agent(path, paths=paths, found=found)
 
 
 def tree_rm(path, force=False, teardown=""):
@@ -2743,32 +2746,67 @@ def validate(layout):
             "wide": card(wide) if ok(wide, WIDE) else None}
 
 
-def sig(p):
+# What a page's sig is made of, by name: the `page` span's `changed` says which of them moved since the cached layout.
+SIG_FIELDS = ("state", "step", "owner", "agent", "mr", "verdict", "stale", "round", "attempts", "stuck")
+
+
+def sig_parts(p):
     v = (p.get("mr") or {}).get("verify") or {}  # a new verdict redraws the page
     att = p.get("attempts") or {}
-    return hashlib.sha1(json.dumps([p["state"], p["step"], p["owner"], p["agent"]["state"], (p["mr"] or {}).get("state"),
-                                    v.get("verdict"), v.get("stale"), v.get("round"),
-                                    att.get("count", 0), bool(att.get("stuck"))]).encode()).hexdigest()[:12]
+    return [p["state"], p["step"], p["owner"], p["agent"]["state"], (p["mr"] or {}).get("state"),
+            v.get("verdict"), v.get("stale"), v.get("round"), att.get("count", 0), bool(att.get("stuck"))]
+
+
+def sig(p):
+    return hashlib.sha1(json.dumps(sig_parts(p)).encode()).hexdigest()[:12]
 
 
 def cached_page(name):
     return _read_cached_json_file(DASH / "pages" / f"{safe(name)}.json") or {}
 
 
+def page_change(cached, s, parts, fresh=False):
+    """Why page() would design again, as (op, changed): ("hit", None) when the cached layout is current; ("miss", "none") with
+    no layout cached; else ("stale", what moved): the sig's fields that did, joined by + in SIG_FIELDS order, "v" for a new
+    PAGE_V, "fresh" when asked to, "unknown" for an entry from before `parts` was kept. s: sig() of the puck parts is of."""
+    if not fresh and cached.get("sig") == s and cached.get("v") == PAGE_V:
+        return "hit", None
+    if not isinstance(cached.get("layout"), dict):
+        return "miss", "none"
+    if fresh:
+        return "stale", "fresh"
+    if cached.get("v") != PAGE_V:
+        return "stale", "v"
+    old = cached.get("parts")
+    if not isinstance(old, list) or len(old) != len(SIG_FIELDS):
+        return "stale", "unknown"
+    return "stale", "+".join(k for k, a, b in zip(SIG_FIELDS, old, parts, strict=True) if a != b) or "unknown"
+
+
 def page(name, fresh=False, **designer):
-    f = facts(name)
-    cache = DASH / "pages" / f"{safe(name)}.json"
-    cached = cached_page(name)
-    if not isinstance(cached, dict):
-        cached = {}
-    s = sig(f["puck"])
-    if fresh or cached.get("sig") != s or cached.get("v") != PAGE_V:
-        try:
-            cached = {"v": PAGE_V, "sig": s, "designed": int(time.time()), "layout": design(f, **designer)}
-            _write_json(cache, cached)
-        except Exception as e:  # designer down / out of tokens: keep the old layout, say why
-            cached = cached | {"error": f"designer failed: {str(e)[:200]}"}
-    return {"name": name, "facts": f, **cached}
+    """facts + the page's layout, designed again (a model run) when its sig or PAGE_V moved since the cached one, or when
+    fresh. A `page` span times the facts and any design: op hit (the cached layout), miss (none cached) or stale (a cached
+    one redesigned), and `changed`, what moved (page_change)."""
+    with diag.span("page", ws_h=diag.h(name)) as sp:
+        t = time.monotonic()
+        f = facts(name)
+        sp["facts_secs"] = time.monotonic() - t
+        cache = DASH / "pages" / f"{safe(name)}.json"
+        cached = cached_page(name)
+        if not isinstance(cached, dict):
+            cached = {}
+        s, parts = sig(f["puck"]), sig_parts(f["puck"])
+        sp["op"], sp["changed"] = page_change(cached, s, parts, fresh)
+        if sp["op"] != "hit":
+            t = time.monotonic()
+            try:
+                cached = {"v": PAGE_V, "sig": s, "parts": parts, "designed": int(time.time()), "layout": design(f, **designer)}
+                _write_json(cache, cached)
+            except Exception as e:  # designer down / out of tokens: keep the old layout, say why
+                sp["result"] = "failed"
+                cached = cached | {"error": f"designer failed: {str(e)[:200]}"}
+            sp["design_secs"] = time.monotonic() - t
+        return {"name": name, "facts": f, **{k: v for k, v in cached.items() if k != "parts"}}
 
 
 def _claude_entries_ts(f):
@@ -3691,15 +3729,27 @@ def trees_payload(listings=None, listed_at=None):
             **({"hostMetrics": hm} if hm else {}), **({"pane_events": pe} if pe else {}), **sf}
 
 
+# Puck fields the stream leaves out: no app or page code reads them, and on a busy board the radar's entries were over half
+# of a frame. snapshot() keeps them for the page's and suggest's facts, the board and the scan's own readers.
+_STREAM_DROP = frozenset({"overlaps", "overlap_counts"})
+
+
+def _stream_snapshot(s):
+    """s with its pucks rebuilt without _STREAM_DROP's fields (new dicts: snapshot()'s own are left as they were)."""
+    if isinstance(s, dict) and isinstance(s.get("pucks"), list):
+        s["pucks"] = [{k: v for k, v in p.items() if k not in _STREAM_DROP} if isinstance(p, dict) else p for p in s["pucks"]]
+    return s
+
+
 def _frame(with_trees):
     """One stream line. with_trees: the Basement's payload rides along as `basement`, built from the same worktree listing as
     Center's pucks, so the two floors never disagree about an agent (one feed, one cadence)."""
     if not with_trees:
-        return snapshot()
+        return _stream_snapshot(snapshot())
     at = time.time()
     live = live_agents()
     with _shared_frame_ctx({"local_work": {}}):
-        s = snapshot(live=live)
+        s = _stream_snapshot(snapshot(live=live))
         try:
             native = ADES is None and ade.is_native()
             s["basement"] = trees_payload({"native": [w for w, _ in live.values()]}, at) if native else trees_payload()

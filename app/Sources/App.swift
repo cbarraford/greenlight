@@ -276,6 +276,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         cfg.userContentController.add(self, name: "mc")  // dashboard.html → app: ready, page
         UITestServer.installErrorCollector(cfg)
         let v = CenterWeb(frame: .zero, configuration: cfg)
+        Diag.track(v)
         v.navigationDelegate = self
         // The canvas, not white or black, while the page repaints during a divider drag or resize (§10.1).
         v.setValue(false, forKey: "drawsBackground")
@@ -618,6 +619,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
 
     private func publishDashSnap() {
+        Diag.enter("publishDashSnap"); defer { Diag.leave() }
         let obj: [String: Any]? = (!isLocalHost(host) && localSnapObj != nil)
             ? mergeSnapshots(serverSnapObj, localSnapObj, primaryHost: host, secondaryHost: "local")
             : serverSnapObj ?? localSnapObj
@@ -724,6 +726,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     /// One `dash.py stream --trees` line (full snapshot, compact `heartbeat`, or partial `delta`), from server or local Mac.
     func dashFrame(_ l: String, server: Bool) {
+        Diag.enter("dashFrame"); defer { Diag.leave() }
         guard l.hasPrefix("{"), let d = l.data(using: .utf8), let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
               JSONSerialization.isValidJSONObject(obj) else { return }
         let action = server ? serverStreamState.apply(obj) : localStreamState.apply(obj)
@@ -1943,6 +1946,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         cfg.userContentController.add(self, name: "term")
         UITestServer.installErrorCollector(cfg)
         let web = WKWebView(frame: .zero, configuration: cfg)
+        Diag.track(web)
         web.navigationDelegate = self
         web.setValue(false, forKey: "drawsBackground")
         w.contentView = web
@@ -2391,12 +2395,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         return (sshBin, SshMux.directArgs(host: host, devArgs: devSsh(host), remoteCmd: remote))
     }
     static let muxFirstByteTimeout: TimeInterval = 1.5
-    func openPane(wid: Int, tid: Int, session: String, ws: String, cols: Int, rows: Int, run: String, web: WKWebView?, allowMux: Bool = true, allowBridge: Bool = true, keepPendingIn: Bool = false) {
+    func openPane(wid: Int, tid: Int, session: String, ws: String, cols: Int, rows: Int, run: String, web: WKWebView?, allowMux: Bool = true, allowBridge: Bool = true, keepPendingIn: Bool = false, why: String? = nil) {
+        Diag.enter("openPane"); defer { Diag.leave() }
         guard let at = paneTarget(ws) else { return }
         let id = "\(wid):\(tid)"
         stopPty(id, keepPendingIn: keepPendingIn)
         ptyWs[id] = ws
         let isRemote = !isLocalHost(at.host)
+        // pane_open's `why`: a re-entry's own reason, else the bridge's state now (before warm/open start one)
+        let skip = why ?? (runsScripts(ws) ? termBridge.skipReason(on: at.host) : "no_scripts")
         if allowBridge && runsScripts(ws) && termBridge.isReady(on: at.host) {
             let t0 = Date()
             var gotOpened = false, gotPrompt = false, fellBack = false, warmHit = false
@@ -2414,7 +2421,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                         self?.ptyPendingIn[id] = nil
                         Diag.event("pane_open", ["secs": (Date().timeIntervalSince(t0) * 1000).rounded() / 1000,
                                                  "name": warmHit ? "bridge_warm" : "bridge",
-                                                 "host_kind": isRemote ? "remote" : "local", "fallback": false])
+                                                 "host_kind": isRemote ? "remote" : "local", "fallback": false, "why": "bridge"])
                     }
                     if let web { self?.termFeedBatcher.enqueue(web: web, tid: tid, b64: b64) }
                 },
@@ -2425,7 +2432,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     let sz = self.ptySize[id] ?? (cols: cols, rows: rows)
                     self.ptyCleanup[id] = nil; self.ptySize[id] = nil
                     if !gotPrompt && code != 0 {
-                        self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, web: web, allowMux: allowMux, allowBridge: false, keepPendingIn: true)
+                        self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, web: web, allowMux: allowMux, allowBridge: false, keepPendingIn: true, why: "exit_before_prompt")
                         return
                     }
                     self.ptyPendingIn[id] = nil
@@ -2441,10 +2448,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     if self.termBridge.activePaneCount(on: at.host) > 1 {
                         // Other healthy tabs share this bridge: only fall back this pane without tearing down the host bridge.
                         self.termBridge.close(id: id)
-                        self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, web: web, allowMux: allowMux, allowBridge: false, keepPendingIn: true)
+                        self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, web: web, allowMux: allowMux, allowBridge: false, keepPendingIn: true, why: "wd_fallback")
                     } else {
                         self.termBridge.fail(host: at.host, exceptPane: id)
-                        self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, web: web, allowMux: false, allowBridge: false, keepPendingIn: true)
+                        self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, web: web, allowMux: false, allowBridge: false, keepPendingIn: true, why: "wd_fail")
                     }
                 }
                 watchdog = wd
@@ -2477,7 +2484,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 watchdog?.cancel(); watchdog = nil
                 self?.ptyPendingIn[id] = nil
                 Diag.event("pane_open", ["secs": (Date().timeIntervalSince(t0) * 1000).rounded() / 1000,
-                                         "name": via, "host_kind": isRemote ? "remote" : "local", "fallback": fallback])
+                                         "name": via, "host_kind": isRemote ? "remote" : "local", "fallback": fallback, "why": skip])
             }
             if let web { self?.termFeedBatcher.enqueue(web: web, tid: tid, b64: b64) }
         }
@@ -2488,7 +2495,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if let muxSlot, !gotOutput, code != 0 {
                 self.sshMux.fail(muxSlot)
                 let sz = self.ptySize[id] ?? (cols: cols, rows: rows)
-                self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, web: web, allowMux: false, allowBridge: false, keepPendingIn: true)
+                self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, web: web, allowMux: false, allowBridge: false, keepPendingIn: true, why: skip)
                 return
             }
             self.ptys[id] = nil; self.ptyCleanup[id] = nil; self.ptySize[id] = nil; self.ptyPendingIn[id] = nil
@@ -2501,7 +2508,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 releaseSlot()
                 self.sshMux.fail(muxSlot)
                 let sz = self.ptySize[id] ?? (cols: cols, rows: rows)
-                self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, web: web, allowMux: false, allowBridge: false, keepPendingIn: true)
+                self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, web: web, allowMux: false, allowBridge: false, keepPendingIn: true, why: skip)
             }
             watchdog = wd
             DispatchQueue.main.asyncAfter(deadline: .now() + App.muxFirstByteTimeout, execute: wd)
@@ -2664,6 +2671,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         termBridge.requestMetricsForReady(excluding: Set([TermBridgePool.hostKey(host), "local"]))
     }
     private func publishTrees() {
+        Diag.enter("publishTrees"); defer { Diag.leave() }
         let obj = treesToPublish(server: &serverTreesObj, local: &localTreesObj, merge: !isLocalHost(host), primaryHost: host,
                                  serverPending: !initialServerTreesDone,
                                  localPending: !initialLocalTreesDone && macSide)  // a Mac fetch that failed or never runs: the server's word
@@ -2832,6 +2840,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     /// Periodic UI sync and menubar icon update: idle mark when quiet, lit mark + elapsed while working, idle + count for unread pings.
     func tick() {
+        Diag.enter("tick"); defer { Diag.leave() }
         adjustTickCadence()
         if hintStale { (hintCore ?? greenlight).hint = "" }  // a window hidden or moved mid-hover: drop the hint
         if greenlight.prompting, tab.isVisible != NSApp.isActive { NSApp.isActive ? tab.orderFront(nil) : tab.orderOut(nil) }  // the prompt waits with the recorder

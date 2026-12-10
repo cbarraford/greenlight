@@ -56,7 +56,7 @@ HASH = re.compile(r"[0-9a-f]{10}")
 KEYS = {"kind", "comp", "v", "run", "tool", "sub", "err", "msg_class", "op", "name", "gate", "verdict", "provider",
         "harness", "model", "status", "engine", "did", "reason", "cmd", "page", "to", "forge", "ade", "step", "owner",
         "state", "on", "verb", "host_kind", "macos", "phase", "ping_kind", "role", "check", "outcome", "draw", "by", "card",
-        "source", "tier", "runner", "guard", "result"}
+        "source", "tier", "runner", "guard", "result", "why", "op2", "op3", "last", "last2", "last3", "turn_kind", "changed"}
 # Built-in lifecycle / orchestrator step tokens allowed verbatim under `step`; custom stage names go hashed in `step_h`.
 STEPS = frozenset({"mr_open", "ci_green", "no_conflicts", "verified", "review_bot", "milestone", "ready", "threads",
                    "approved", "merge", "plan", "parked", "automation", "goal", "freeform", "review", "done", "error",
@@ -397,13 +397,19 @@ def pct(xs, p):
     return round(xs[min(len(xs) - 1, int(p * len(xs)))], 3)
 
 
+def unversioned_app(e):
+    """An app event from a build with no CFBundleVersion (Diag.swift's v "unknown"): a dev or scratch launch, not a
+    release. Such launches once made ~88% of a week's chat.send ssh_exits (~4 s each) and, pooled, hid the real p50 (~29 s)."""
+    return e.get("comp") == "app" and e.get("v") == "unknown"
+
+
 def spans(events):
-    """Timing and failure rate per span kind (cmd split by tool, phase by name, audit by gate)."""
+    """Timing and failure rate per span kind (cmd split by tool, phase by name, audit by gate, the app's ssh_exit by verb)."""
     groups: dict = {}
     for e in events:
         if not isinstance(e.get("secs"), (int, float)) or isinstance(e.get("secs"), bool):
             continue
-        label = str(e.get("kind")) + "".join(f".{e[k]}" for k in ("tool", "name", "gate") if k in e)
+        label = str(e.get("kind")) + "".join(f".{e[k]}" for k in ("tool", "name", "gate", "verb") if k in e)
         groups.setdefault(label, []).append(e)
     return {k: {"n": len(v), "p50": pct([e["secs"] for e in v], .5), "p95": pct([e["secs"] for e in v], .95),
                 "fail": round(sum(failed(e) for e in v) / len(v), 3)} for k, v in sorted(groups.items())}
@@ -713,6 +719,40 @@ def stage(events):
     return out
 
 
+SAMPLE_FIELDS = ("rss_mb", "footprint_mb", "cpu_pct", "wc_n", "wc_mb", "wc_max_mb", "wc_cpu_pct", "gpu_mb", "gpu_cpu_pct")
+
+
+def app_health(events):
+    """The Mac app's `sample` (p50/p95 per number, the app's and its WebKit helpers', and which page held the biggest WebContent)
+    and its `hang`s: how many, awake p50/p95, how many spanned a system sleep, began with the screen off or the app in the
+    background, the handler main was stuck in (`op`, with `op_secs` p50/p95; `no_op` counts this build's hangs outside every
+    wrapped handler) and the newest breadcrumb (`last`) before them."""
+    samples = [e for e in events if e.get("kind") == "sample"]
+    hangs = [e for e in events if e.get("kind") == "hang"]
+
+    def nums(xs, k):
+        return [e[k] for e in xs if isinstance(e.get(k), int | float) and not isinstance(e.get(k), bool)]
+
+    def tally(xs, k):
+        out: dict[str, int] = {}
+        for e in xs:
+            if isinstance(e.get(k), str):
+                out[e[k]] = out.get(e[k], 0) + 1
+        return dict(sorted(out.items(), key=lambda kv: -kv[1])[:10])
+
+    sample: dict[str, Any] = {"n": len(samples), "page": tally(samples, "page")}
+    for k in SAMPLE_FIELDS:
+        if v := nums(samples, k):
+            sample[k] = {"n": len(v), "p50": pct(v, .5), "p95": pct(v, .95)}
+    secs, op_secs = nums(hangs, "secs"), nums(hangs, "op_secs")
+    hang = {"n": len(hangs), "slept": sum(e.get("slept") is True for e in hangs),
+            "screen_off": sum(e.get("screen_on") is False for e in hangs), "inactive": sum(e.get("active") is False for e in hangs),
+            "op": tally(hangs, "op"), "no_op": sum("wall_secs" in e and "op" not in e for e in hangs), "last": tally(hangs, "last"),
+            **({"p50": pct(secs, .5), "p95": pct(secs, .95)} if secs else {}),
+            **({"op_secs": {"p50": pct(op_secs, .5), "p95": pct(op_secs, .95)}} if op_secs else {})}
+    return {"sample": sample, "hang": hang}
+
+
 def ade_name():
     """The workspace backend in use (ade.py), or "invalid" when GREENLIGHT_ADE names none."""
     try:
@@ -723,6 +763,8 @@ def ade_name():
 
 
 def summary(after, events=None):
+    """`spans` leaves out unversioned app builds' events (unversioned_app), so ssh_exit.chat.send is real use;
+    `spans_unversioned_app` has theirs on their own."""
     events = read(after) if events is None else events
     now = time.time()
     return {
@@ -736,9 +778,11 @@ def summary(after, events=None):
         "errors_1h": sum(failed(e) for e in events if e.get("ts", 0) > now - 3600),
         "errors_24h": sum(failed(e) for e in events if e.get("ts", 0) > now - 86400),
         "top_errors": errors(events)[:10],
-        "spans": spans(events),
+        "spans": spans([e for e in events if not unversioned_app(e)]),
+        "spans_unversioned_app": spans(list(filter(unversioned_app, events))),
         "usage": usage(events),
         "stage": stage(events),
+        "app": app_health(events),
         "automations": automations(),
         "crashes": crashes(after),
     }

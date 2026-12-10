@@ -66,6 +66,7 @@ nonisolated(unsafe) var sshRpcMux: SshMux?
 func ssh(_ remote: String, on h: String = host, stdin: String = "", mux: Bool = true, keepStdin: Bool = false,
          onLine: @escaping (String) -> Void = { _ in }, onExit: @escaping (Int32) -> Void = { _ in }) -> Process {
     if let over = sshOverride, let p = over(remote, h, stdin, onLine, onExit) { return p }
+    let verb = Diag.verb(remote), op = "rpc:" + verb  // op: the handler token while its onLine/onExit run on main (a hang's op)
     let rpcSlot: SshMux.Slot? = (mux && Thread.isMainThread && !isLocalHost(h)) ? sshRpcMux?.acquire(host: h) : nil
     let p = Process()
     let (exe, args) = remoteArgv(remote, on: h, muxSocket: rpcSlot?.sockPath)
@@ -94,7 +95,7 @@ func ssh(_ remote: String, on h: String = host, stdin: String = "", mux: Bool = 
         if start > buf.s.startIndex { buf.s.removeSubrange(buf.s.startIndex..<start) }
         if !lines.isEmpty {
             buf.sawLine = true
-            DispatchQueue.main.async { for l in lines { onLine(l) } }
+            DispatchQueue.main.async { Diag.enter(op); defer { Diag.leave() }; for l in lines { onLine(l) } }
         }
     }
     p.terminationHandler = { p in
@@ -102,11 +103,11 @@ func ssh(_ remote: String, on h: String = host, stdin: String = "", mux: Bool = 
         if rc != 0 {  // a fast failure's stderr may not have been read yet: drain both pipes, but never wait long on a pipe a daemon kept
             let deadline = DispatchTime.now() + 0.3
             errReader.finish(until: deadline)
-            Diag.event("ssh_exit", ["verb": Diag.verb(remote), "rc": Int(rc), "secs": (Date().timeIntervalSince(t0) * 1000).rounded() / 1000,
+            Diag.event("ssh_exit", ["verb": verb, "rc": Int(rc), "secs": (Date().timeIntervalSince(t0) * 1000).rounded() / 1000,
                                     "msg_class": Diag.classify(String(decoding: tail.s, as: UTF8.self))])
             outReader.finish(until: deadline)
         } else {
-            Diag.event("ssh_exit", ["verb": Diag.verb(remote), "rc": 0, "secs": (Date().timeIntervalSince(t0) * 1000).rounded() / 1000])
+            Diag.event("ssh_exit", ["verb": verb, "rc": 0, "secs": (Date().timeIntervalSince(t0) * 1000).rounded() / 1000])
             errReader.finish(within: 0)
             outReader.finish(within: 0.3)
         }
@@ -117,6 +118,7 @@ func ssh(_ remote: String, on h: String = host, stdin: String = "", mux: Bool = 
         let elapsed = Date().timeIntervalSince(t0)
         let terminatedBySignal = p.terminationReason == .uncaughtSignal
         DispatchQueue.main.async {
+            Diag.enter(op); defer { Diag.leave() }
             if let rpcSlot {
                 sshRpcMux?.release(rpcSlot)
                 if rc == 255 && noOutput && !terminatedBySignal && elapsed < 3.0 {
@@ -137,8 +139,8 @@ func ssh(_ remote: String, on h: String = host, stdin: String = "", mux: Bool = 
         p.terminationHandler = nil
         try? inPipe.fileHandleForWriting.close()
         if let rpcSlot { DispatchQueue.main.async { sshRpcMux?.release(rpcSlot) } }
-        Diag.event("ssh_exit", ["verb": Diag.verb(remote), "rc": -1, "msg_class": "spawn"])
-        DispatchQueue.main.async { onExit(-1) }
+        Diag.event("ssh_exit", ["verb": verb, "rc": -1, "msg_class": "spawn"])
+        DispatchQueue.main.async { Diag.enter(op); defer { Diag.leave() }; onExit(-1) }
         return p
     }
     let w = inPipe.fileHandleForWriting, d = Data(stdin.utf8)

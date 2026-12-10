@@ -54,6 +54,16 @@ def test_free_text_dropped_and_token_fields_kept(diag_env):
     assert diag.event("probe", name_h="not-a-hash") is None and _events()[-1].get("dropped") == 1  # _h keys take only h()'s output
 
 
+def test_app_pane_open_why_and_bridge_lifecycle_fields_survive_clean():
+    # The app's pane_open `why` and `bridge` lifecycle events are re-cleaned when diag.py reads app.jsonl
+    for why in ("bridge", "no_bridge", "not_ready", "cooldown", "no_scripts", "wd_fallback", "wd_fail", "exit_before_prompt"):
+        rec = {"kind": "pane_open", "name": "direct", "host_kind": "remote", "fallback": False, "why": why, "secs": 75.03}
+        assert diag.clean(rec) == rec, why
+    life = {"kind": "bridge", "did": "died", "host_kind": "remote", "reason": "exit", "rc": 255, "up_secs": 4.2,
+            "was_ready": False, "draining": False, "panes": 2}
+    assert diag.clean(life) == life
+    assert diag.clean({"why": "lost the route to some.host"}) == {"dropped": 1}
+
 def test_salted_hashes_and_permissions(diag_env):
     a = diag.h("ws-1")
     assert a == diag.h("ws-1") != diag.h("ws-2")
@@ -409,6 +419,44 @@ def test_stage_summary(diag_env, monkeypatch):
                               "first_draw": {"n": 0}, "last_draw": {"n": 0}}
 
 
+def test_app_health_summary(diag_env, monkeypatch):
+    # the app's sample carries its WebKit helpers, and a hang its awake time, visibility, handler and breadcrumbs: every field survives
+    # the schema (no `dropped`), and the summary rolls them up without changing how spans group the RPCs
+    app = diag_env / "app.jsonl"
+    monkeypatch.setattr(diag, "app_path", lambda: app)
+    hang = {"secs": 3.1, "wall_secs": 1800.4, "slept": True, "active": False, "visible": True, "screen_on": False,
+            "op": "dashFrame", "op_secs": 2.1, "last": "rpc:dash.tree.info", "last2": "action:palette", "last3": "floor:basement",
+            "last_ago": 0.4}
+    sample = {"rss_mb": 160, "footprint_mb": 300, "cpu_pct": 7.5, "wc_n": 3, "wc_mb": 3100, "wc_max_mb": 2800, "page": "terminal",
+              "wc_cpu_pct": 36.2, "gpu_mb": 120, "gpu_cpu_pct": 17.0}
+    assert diag.clean(hang) == hang and diag.clean(sample) == sample
+    assert diag.clean({"op": "term:Fix login for ACME", "last2": "Fix login for ACME users", "last3": "/" + "Users/x"}) == {"dropped": 3}
+    rows = [{"kind": "hang", **hang},
+            {"kind": "hang", "secs": 2.5, "wall_secs": 2.5, "slept": False, "active": True, "visible": True, "screen_on": True,
+             "op": "dashFrame", "op_secs": 2.0, "last": "rpc:dash.tree.info"},
+            {"kind": "hang", "secs": 2.2, "wall_secs": 2.2, "slept": False, "active": True, "visible": True, "screen_on": True,
+             "last": "rpc:dash.trees"},  # stuck outside every wrapped handler
+            {"kind": "hang", "secs": 40.0},  # an older build's: secs only
+            {"kind": "sample", **sample},
+            {"kind": "sample", "rss_mb": 170, "cpu_pct": 9.0},  # without the helper fields (the SPI didn't answer)
+            {"kind": "ssh_exit", "verb": "dash.tree.rm", "rc": 0, "secs": 1.5},
+            {"kind": "ssh_exit", "verb": "dash.trees", "rc": 0, "secs": 0.5}]
+    app.write_text("".join(json.dumps({"ts": 100 + i, "comp": "app", "run": "abcd1234", **r}) + "\n" for i, r in enumerate(rows)))
+    s = diag.summary(0)
+    assert s["app"]["hang"] == {"n": 4, "slept": 1, "screen_off": 1, "inactive": 1, "op": {"dashFrame": 2}, "no_op": 1,
+                                "last": {"rpc:dash.tree.info": 2, "rpc:dash.trees": 1}, "p50": 3.1, "p95": 40.0,
+                                "op_secs": {"p50": 2.1, "p95": 2.1}}, s["app"]["hang"]
+    smp = s["app"]["sample"]
+    assert smp["n"] == 2 and smp["page"] == {"terminal": 1}, smp
+    assert smp["rss_mb"] == {"n": 2, "p50": 170, "p95": 170} and smp["wc_mb"] == {"n": 1, "p50": 3100, "p95": 3100}, smp
+    assert smp["gpu_cpu_pct"] == {"n": 1, "p50": 17.0, "p95": 17.0} and "dropped" not in smp, smp
+    # the app's ssh_exit spans split by verb, dash.tree by its op, so the tail can be told apart
+    assert s["spans"]["ssh_exit.dash.tree.rm"]["n"] == 1 and s["spans"]["ssh_exit.dash.trees"]["n"] == 1, s["spans"]
+    assert "ssh_exit" not in s["spans"] and s["spans"]["hang"]["n"] == 4, s["spans"]
+    assert diag.app_health([]) == {"sample": {"n": 0, "page": {}},
+                                   "hang": {"n": 0, "slept": 0, "screen_off": 0, "inactive": 0, "op": {}, "no_op": 0, "last": {}}}
+
+
 def test_doctor_and_summary_readonly_and_worktrunk_bin(diag_env, monkeypatch):
     cfg = diag_env / "config.json"
     assert not cfg.exists()
@@ -649,3 +697,24 @@ def test_stat_key_sees_a_same_size_rewrite_within_one_mtime_tick(tmp_path):
     old = st.st_mtime_ns - 10_000_000_000  # settled (> 2 s old): the stat alone is the key, no read
     os.utime(f, ns=(old, old))
     assert diag.stat_key(f, f.stat())[3] == 0
+
+
+def test_summary_keeps_unversioned_app_builds_out_of_the_span_timings(diag_env, monkeypatch):
+    # an app with no CFBundleVersion (a dev or scratch launch: v "unknown") once made ~88% of a week's chat.send ssh_exits at
+    # ~4 s each, and pooled with real sends it hid the real p50: summary keeps them apart, and splits ssh_exit by verb
+    app = diag_env / "app.jsonl"
+    monkeypatch.setattr(diag, "app_path", lambda: app)
+    send = {"kind": "ssh_exit", "comp": "app", "verb": "chat.send", "rc": 0}
+    rows = [send | {"ts": 100 + i, "v": "unknown", "secs": 4.0} for i in range(8)]
+    rows += [send | {"ts": 200 + i, "v": "412", "secs": s} for i, s in enumerate((20.0, 30.0, 120.0))]
+    rows += [{"ts": 300, "kind": "ssh_exit", "comp": "app", "v": "412", "verb": "dash.stream", "rc": 0, "secs": 1.0}]
+    app.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    diag.event("chat_turn", ok=True, harness="claude", secs=25.0)  # the backend's v is its git SHA or "unknown": never left out
+    with mock.patch.object(diag, "_ver", "unknown"):
+        diag.event("chat_turn", ok=True, harness="claude", secs=35.0)
+    s = diag.summary(0)
+    assert s["spans"]["ssh_exit.chat.send"] == {"n": 3, "p50": 30.0, "p95": 120.0, "fail": 0.0}, s["spans"]
+    assert s["spans"]["ssh_exit.dash.stream"]["n"] == 1 and "ssh_exit" not in s["spans"]
+    assert s["spans_unversioned_app"] == {"ssh_exit.chat.send": {"n": 8, "p50": 4.0, "p95": 4.0, "fail": 0.0}}
+    assert s["spans"]["chat_turn"]["n"] == 2
+    assert diag.unversioned_app({"comp": "app", "v": "unknown"}) and not diag.unversioned_app({"comp": "chat", "v": "unknown"})
