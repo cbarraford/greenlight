@@ -3,6 +3,19 @@ import Foundation
 import SwiftUI
 import WebKit
 
+/// A floor's window (Center, a Basement). As a full-screen window's guest (joinShare, guestLook) it looks full screen too:
+/// - it keeps the host's whole frame: AppKit holds a titled window below the menu bar on every order-in and setFrame, which on
+///   a display without a notch left the host's top 30 pt showing above it;
+/// - with its title bar hidden, none of it is the title bar's, so its views get no safe-area inset there (a web view's page
+///   would start below an empty band).
+class FloorWindow: NSWindow {
+    var guest = false { didSet { contentView?.needsLayout = true } }
+    override func constrainFrameRect(_ r: NSRect, to s: NSScreen?) -> NSRect { guest ? r : super.constrainFrameRect(r, to: s) }
+    override var contentLayoutRect: NSRect {  // fullSizeContentView: its title bar is hidden (guestLook)
+        guest && styleMask.contains(.fullSizeContentView) ? NSRect(origin: .zero, size: frame.size) : super.contentLayoutRect
+    }
+}
+
 extension App {
     // MARK: One window size for every floor (issue 177): Center, the Basement and the Pipe share a frame and a Space
 
@@ -39,7 +52,45 @@ extension App {
         g.collectionBehavior.remove([.fullScreenPrimary, .fullScreenNone])
         g.collectionBehavior.insert(.fullScreenAuxiliary)  // shown with the full-screen window, in its Space; it can't make another
         zb?.target = self; zb?.action = #selector(exitSharedFullScreen)  // its green button: out of full screen, as the host's would
+        guestLook(g, on: true, bare: mirrorBar(host, g))  // before its frame: from here on, none of its frame changes is held below the menu bar
         g.setFrame(host.frame, display: false)
+    }
+    /// A floor's title-bar views (floorBar's): its floors, top right, and its project chip, centered.
+    func floorViews(_ w: NSWindow) -> (bar: NSHostingView<Floors>, chip: NSHostingView<ProjectChip>)? {
+        guard let bar = w.titlebarAccessoryViewControllers.lazy.compactMap({ $0.view as? NSHostingView<Floors> }).first,
+              let chip = w.standardWindowButton(.closeButton)?.superview?.subviews.lazy.compactMap({ $0 as? NSHostingView<ProjectChip> }).first
+        else { return nil }
+        return (bar, chip)
+    }
+    /// Meanwhile the host's title bar, which macOS slides in at the top edge, is the guest's: its floors, its project chip,
+    /// and a close button that closes the guest as its own did. False when either has no floor bar: the guest keeps its own.
+    func mirrorBar(_ host: NSWindow, _ g: NSWindow) -> Bool {
+        guard let h = floorViews(host), let gv = floorViews(g), let close = host.standardWindowButton(.closeButton) else { return false }
+        hostLook = (h.bar.rootView, h.chip.rootView, (close.target, close.action))
+        h.bar.rootView = gv.bar.rootView; h.chip.rootView = gv.chip.rootView
+        close.target = self; close.action = #selector(closeSharedGuest)
+        return true
+    }
+    func unmirrorBar(_ host: NSWindow) {
+        guard let o = hostLook else { return }
+        hostLook = nil
+        if let h = floorViews(host) { h.bar.rootView = o.bar; h.chip.rootView = o.chip }
+        let close = host.standardWindowButton(.closeButton); close?.target = o.close.0; close?.action = o.close.1
+    }
+    /// Not performClose: windowShouldClose refuses a guest (closeShare does the closing), and performClose beeps at a refusal.
+    @objc func closeSharedGuest() { if let g = fsShare?.guest { _ = closeShare(g) } }
+    /// A guest keeps the host's frame (FloorWindow). `bare` (its floors are in the host's title bar): it looks full screen, as
+    /// its host does, with no title bar of its own and its page up to the top. Off once it's out of sight (unguest): a ride
+    /// takes its picture as it was.
+    func guestLook(_ g: NSWindow, on: Bool, bare: Bool = false) {
+        (g as? FloorWindow)?.guest = on
+        g.standardWindowButton(.closeButton)?.superview?.superview?.isHidden = on && bare  // the title bar's container: dots, floors, chip
+        if on && bare { g.styleMask.insert(.fullSizeContentView) } else { g.styleMask.remove(.fullSizeContentView) }  // no floor window has it of its own
+    }
+    /// The host made key under its guest (a click on the title bar it lends the guest): the keys go back to the guest, on screen.
+    func keepGuestKey(_ w: NSWindow) {
+        guard let sh = fsShare, w === sh.host, sh.guest.isVisible else { return }
+        DispatchQueue.main.async { if self.fsShare?.guest === sh.guest { sh.guest.makeKey() } }
     }
     /// The guest out of the shared Space, a normal window again once it's out of sight: a ride still has to take its
     /// picture, and whoever switched floors orders it out (`stepAside`). Its frame goes back to the floors' own.
@@ -48,11 +99,13 @@ extension App {
         fsShare = nil
         sh.host.removeChildWindow(sh.guest)  // presentWindow's: a window of its own again
         let zb = sh.guest.standardWindowButton(.zoomButton); zb?.target = sh.zoom.0; zb?.action = sh.zoom.1
+        unmirrorBar(sh.host)
         restoreFrames[ObjectIdentifier(sh.guest)] = sh.frame
         if !sh.guest.isVisible { unguest(sh.guest) }
     }
     func unguest(_ w: NSWindow) {
         guard let f = restoreFrames.removeValue(forKey: ObjectIdentifier(w)) else { return }
+        guestLook(w, on: false)
         w.collectionBehavior.remove(.fullScreenAuxiliary)
         w.setFrame(f, display: false)
     }
