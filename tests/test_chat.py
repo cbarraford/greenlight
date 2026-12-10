@@ -4,6 +4,7 @@ import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(
 import os, tempfile; os.environ.update(GREENLIGHT_HOME=tempfile.mkdtemp(), GREENLIGHT_ME="octo")  # before greenlight: never the real ~/.greenlight or glab
 import io, json, os, stat, subprocess, sys, time
 import chat
+import pytest
 from chat import Norm, step_title
 
 
@@ -189,6 +190,7 @@ def test_question_skips_saving_when_head_changed_during_reply_and_keeps_session(
     monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
     chat.turn("review #42", "claude-haiku-5-5", None)
     assert events[-1]["ok"] is True and events[-1]["text"] == "Approve #42?"
+    assert events[-1]["question_status"] == "expired"
     assert not (tmp_path / "asked").exists() and (tmp_path / "session").read_text() == "old-session"
     assert (tmp_path / chat.QUESTION_DELIVERY).read_text() == "stale"
     # Next turn ("yes") must receive STALE QUESTION notice for the dropped question while keeping the session.
@@ -218,6 +220,7 @@ def test_question_store_failure_keeps_reply_and_session(tmp_path, monkeypatch):
     monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
     chat.turn("approve", "claude-haiku-5-5", None)
     assert events[-1]["ok"] is True and events[-1]["text"] == "Approve?"
+    assert events[-1]["question_status"] == "expired"
     assert not (tmp_path / "asked").exists()
     assert (tmp_path / "session").read_text() == "old-session"
     assert (tmp_path / chat.QUESTION_DELIVERY).read_text() == "stale"
@@ -1842,6 +1845,9 @@ def test_asked_question():
     assert "add a cost meter" in chat.asked_question("It cost $12.\n\nI can add a cost meter.\n\nWhere should it go?\n[hexes: a]")
     assert "add a cost meter" in chat.asked_question("I can add a cost meter.\n\nWhich account?\n\nOptions: prod | staging\n[hexes:]")
     assert chat.asked_question("Done: see https://x.test/?q=1\n[hexes:]") is None  # a ? inside isn't a question
+    question = "Merge #42 into main?\nOptions: Yes | Wait"
+    assert chat.asked_question(question + "\n\n```stage\nA note.\n```\n[hexes: qa]") == question
+    assert chat.asked_question(question + "\n[open: [#42](https://github.com/octo/app/pull/42)]\n[hexes: qa]") == question
     assert chat.asked_question("") is None and chat.asked_question(None) is None
 
 
@@ -3330,13 +3336,111 @@ def test_push_while_composing_drops_an_unlisted_commit_question_only(tmp_path, m
         assert (delivery.exists() and delivery.read_text() == "stale") != kept, question
 
 
+@pytest.mark.parametrize("forge_update", ({}, {"sha": "B"}, {"target": "release"}, {"state": "merged"}, None, {"drop_scan": True}))
+def test_merge_confirmation_survives_marking_ready_only_without_forge_drift(gl_home, monkeypatch, forge_update):
+    import dash, decisions, greenlight
+    monkeypatch.delenv("GREENLIGHT_ONLY", raising=False)
+    row = {"id": "id-qa", "name": "qa", "project": "octo/app", "forge": "github",
+           "mr": {"ref": "#42", "sha": "A", "target_branch": "main"}, "next": {"step": "ready", "owner": "me"}}
+    snap = gl_home / "last.json"
+    snap.write_text(json.dumps({"rows": [row]}))
+
+    def board(**kwargs):
+        return "", dash.BoardAllow({"qa": ("github", "octo/app", "#42", "A", "", "main", "id-qa", "",
+                                          row["next"]["step"] + "/me")})
+
+    def mark_ready(cmd, engine, text, norm, **kwargs):
+        row["next"]["step"] = "merge"
+        snap.write_text(json.dumps({"rows": [row]}))
+        norm.reply = "Marked ready.\n\nMerge #42 at A into main?\nOptions: Merge #42 now | Wait"
+        norm.pending_done = {"e": "done", "ok": True, "text": norm.reply}
+        return None, None
+
+    monkeypatch.setattr(dash, "board", board)
+    def forge_state(*args):
+        import fcntl
+        with open(gl_home / "chat" / "conversation.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if forge_update is None:
+            return None
+        if forge_update.get("drop_scan"):
+            snap.write_text(json.dumps({"rows": []}))
+        return {"sha": "A", "target": "main", "state": "opened"} | forge_update
+
+    monkeypatch.setattr(greenlight, "mr_state", forge_state)
+    monkeypatch.setattr(chat, "_check_live_merge", chat._live_merge_matches)
+    monkeypatch.setattr(greenlight, "mr_details", lambda *a: {"sha": "A", "target_branch": "main", "state": "opened"})
+    monkeypatch.setattr(chat, "run", mark_ready)
+    events, captured = [], []
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    chat.turn("Mark ready", "claude-haiku-5-5", None)
+    assert events[-1]["ok"]
+    record, = decisions.load()
+    if forge_update != {}:
+        assert events[-1]["question_status"] == "expired"
+        assert not os.path.exists(chat.asked_path()) and not decisions.is_open(record)
+    else:
+        assert events[-1]["question_status"] == "saved"
+        assert os.path.exists(chat.asked_path()) and decisions.is_open(record) and record["step"] == "merge"
+
+    _stub_run(monkeypatch, captured)
+    chat.turn("Merge #42 now", "claude-haiku-5-5", None)
+    if forge_update != {}:
+        assert "STALE QUESTION" in captured[0]["text"]
+        assert decisions.load()[0]["answer"] is None
+    else:
+        assert "STALE QUESTION" not in captured[0]["text"]
+        assert decisions.load()[0]["answer"] == "Merge #42 now"
+    assert events[-1]["question_status"] == "none"
+
+
+def test_stop_interrupts_live_merge_check(gl_home, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    os.makedirs(chat.DIR)
+    monkeypatch.setattr(chat, "SCOPE_EXPECTED", None)
+    monkeypatch.setattr(chat, "SCOPE_TURN_TOKEN", None)
+    marker = gl_home / "forge-started"
+    fake = gl_home / "gh"
+    fake.write_text('#!/bin/sh\n: > "$GL_TEST_FORGE_STARTED"\nexec sleep 30\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(gl_home) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("GL_TEST_FORGE_STARTED", str(marker))
+    target = ("github", "octo/app", "#42", "A", "", "main", "id-qa", "feature", "merge/me")
+
+    with ThreadPoolExecutor() as pool:
+        check = pool.submit(chat._check_live_merge, {"id-qa": target})
+        deadline = time.monotonic() + 4
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        try:
+            assert marker.exists() and chat.pid_record()
+        finally:
+            chat.stop_chat()
+        assert check.result(timeout=3) is False
+    assert not chat.pid_record()
+
+
 def test_identity_moved_ignores_head_only_for_commit_free_questions():
     old = ("github", "octo/app", "#42", "A", "", "main", "id-qa", "feature", "review/me")
     pushed = ("github", "octo/app", "#42", "B", "", "main", "id-qa", "feature", "ci/agent")
     assert chat._identity_moved(pushed, old, True) and not chat._identity_moved(pushed, old, False)
+    retargeted = old[:5] + ("release",) + old[6:]
+    assert chat._identity_moved(retargeted, old, True) and not chat._identity_moved(retargeted, old, False)
     assert chat._identity_moved(pushed[:7] + ("other",) + pushed[8:], old, False)  # branch changed
     assert chat._identity_moved(pushed[:8] + ("done/done",), old, False)  # finished meanwhile
+    assert chat._identity_moved(old[:8] + ("done/done",), old, True)
     assert chat._identity_moved(None, old, False)
+
+
+def test_only_ready_to_merge_can_change_stage_for_commit_confirmation():
+    ready = ("github", "octo/app", "#42", "A", "", "main", "id-qa", "feature", "draft ready/me")
+    merge = ready[:8] + ("reviewed merge/me",)
+    deploy = ready[:8] + ("merged deploy/me",)
+    assert not chat._identity_moved(merge, ready, True)
+    assert chat._identity_moved(ready, merge, True)
+    assert chat._identity_moved(deploy, merge, True)
+    assert chat._identity_moved(merge[:5] + ("release",) + merge[6:], ready, True)
 
 
 def test_answer_to_commit_free_question_after_push_is_heard(tmp_path, monkeypatch):

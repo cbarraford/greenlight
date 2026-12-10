@@ -1167,6 +1167,17 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           chatMsg?.text == "Done." && chatMsg?.options == ["yes", "no"] && matchedQ != nil
           && mainC.context == 1200 && mainC.window == 200000 && compactMsg.contains("Compacted"))
 
+    let waitingBeforeExpired = mainC.waiting.count
+    responder = { r, _, _ in
+        r.contains("chat.py send") ? ([
+            #"{"e":"done","ok":true,"question_status":"expired","text":"Merge #42?\nOptions: Merge | Wait"}"#,
+        ], 0) : ([], 0)
+    }
+    mainC.send("Ask about PR 42")
+    check("core: expired question event keeps the reply and creates no answer controls or inbox entry",
+          mainC.msgs.last?.text == "Merge #42?" && mainC.msgs.last?.questionExpired == true
+          && mainC.msgs.last?.options.isEmpty == true && mainC.waiting.count == waitingBeforeExpired)
+
     var browsed: [URL] = []
     mainC.browse = { browsed.append($0) }
     responder = { r, _, _ in

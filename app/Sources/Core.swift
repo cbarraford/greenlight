@@ -1568,12 +1568,12 @@ final class Core: ObservableObject {
             var text = j["text"] as? String ?? ""
             if !ok, let note = staleBackendNote(model: r.model, error: text, host: r.runHost, code: hostPaths(for: r.runHost).code) { text = note }
             if r.question == "Compact context" { text = text.isEmpty ? "Compacted. Context is now \(kfmt(context))." : text }
-            finish(r, ok: ok, text: r.stopping ? "Stopped." : text)
+            finish(r, ok: ok, text: r.stopping ? "Stopped." : text, questionStatus: j["question_status"] as? String)
         default: break
         }
     }
 
-    private func finish(_ r: Run, ok: Bool, text: String) {
+    private func finish(_ r: Run, ok: Bool, text: String, questionStatus: String? = nil) {
         ud.removeObject(forKey: pendingKey)
         if !ok { keepDone(r.told + doneSince); r.told = [] }  // Chief may not have heard them: the next turn says them again
         log(.chief, name, ok ? .status : .failed, (ok ? "replied in \(fmt(Date().timeIntervalSince(r.start)))" : "ended: \(text)")
@@ -1594,9 +1594,12 @@ final class Core: ObservableObject {
             fileSays(out.isEmpty ? "Your files are back above the field, to send again."
                      : "Not sent and no room beside the files you added: \(out.joined(separator: ", ")). Attach them again to send them.")
         }
-        let st = staged(text)  // a ```stage block is for the stage, never the transcript
+        var st = staged(text)
+        if ok && !r.stopping { st.applyQuestionStatus(questionStatus) }
         let parts = st.parts, body = st.shown.isEmpty ? "(no reply)" : parts.shown, options = parts.options  // the transcript: the gist, then any [screen] detail
-        if !r.stopping && ok { voice.finished(st, parts.detail == nil ? body : parts.gist, detail: parts.detail) }  // body: "(no reply)" is said too
+        let gist = parts.detail == nil ? body : parts.gist
+        let spoken = st.questionExpired ? [gist, Staged.expiredQuestionNotice].filter { !$0.isEmpty }.joined(separator: "\n\n") : gist
+        if !r.stopping && ok { voice.finished(st, spoken, detail: parts.detail) }
         else if !r.watch && !r.checkIn {  // a failure says the gist, never the detail
             voice.failed(parts.detail == nil ? body : parts.gist.isEmpty ? "It stopped. What it wrote is in the transcript." : parts.gist)
         }
@@ -1605,6 +1608,7 @@ final class Core: ObservableObject {
         m.steps = r.steps.map { var s = $0; if s.end == nil { s.end = Date() }; return s }
         m.duration = Date().timeIntervalSince(r.start)
         m.options = options
+        m.questionExpired = st.questionExpired
         if !onChat { m.host = r.runHost }
         m.approvals = r.stopping ? [] : r.approvals
         if !m.approvals.isEmpty {
@@ -1653,9 +1657,12 @@ final class Core: ObservableObject {
             }
         }
         if !popoverShown() && !r.stopping {
-            let said = parts.detail == nil ? body : [parts.gist, parts.detail ?? ""].filter { !$0.isEmpty }.joined(separator: "\n\n")  // gist first: the question it asks
+            let said = st.questionExpired ? Staged.expiredQuestionNotice :
+                [spoken, parts.detail ?? ""].filter { !$0.isEmpty }.joined(separator: "\n\n")
             missed += 1
-            notify(title: r.checkIn ? "\(name): what to work on next" : r.watch ? "\(name) asks" : "Done: \(r.question.prefix(60))", body: String(said.prefix(240)), subtitle: r.checkIn || r.watch ? nil : fmt(m.duration), questionID: chatQ?.id, freeform: true)
+            let title = r.checkIn ? "\(name): what to work on next" : r.watch ? "\(name) asks" : "Done: \(r.question.prefix(60))"
+            notify(title: title, body: String(said.prefix(240)), subtitle: r.checkIn || r.watch ? nil : fmt(m.duration),
+                   reply: !st.questionExpired, questionID: chatQ?.id, freeform: !st.questionExpired)
         }
         if !doReset && !hasPendingApproval { next() }  // a reset sends it once clear; pending approvals wait for a decision
     }

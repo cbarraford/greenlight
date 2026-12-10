@@ -14,12 +14,18 @@ struct Staged: Equatable {
     var text: String; var stage: String?; var end = false; var hexes: [String]? = nil; var reset = false; var console: String? = nil; var open: URL? = nil; var screen: String? = nil
     /// A ```stage block still being written (its fence not closed yet): what's in it so far, to draw as soon as it can be read (#208).
     var stageOpen: String? = nil
+    var questionExpired = false
+    static let expiredQuestionNotice = "This question expired. Ask again to check the current state."
+    mutating func applyQuestionStatus(_ status: String?) {
+        questionExpired = status == "expired" || (status == "none" && !parts.options.isEmpty)
+    }
     /// What the transcript shows: the gist, then the detail.
     var shown: String { [text, screen ?? ""].filter { !$0.isEmpty }.joined(separator: "\n\n") }
     /// The finished reply's parts with the Options lines off, whichever part Chief ended with one: what's shown, the gist,
     /// the detail alone, and the options. A gist that asks the options' question goes last in what's shown, over its buttons.
     var parts: (shown: String, gist: String, detail: String?, options: [String]) {
-        let (gist, o1) = splitOptions(text), (more, o2) = splitOptions(screen ?? ""), options = o1 + o2
+        let (gist, o1) = splitOptions(text), (more, o2) = splitOptions(screen ?? "")
+        let options = questionExpired ? [] : o1 + o2
         let order = !options.isEmpty && gist.contains("?") ? [more, gist] : [gist, more]
         return (order.filter { !$0.isEmpty }.joined(separator: "\n\n"), gist, more.isEmpty ? nil : more, options)
     }

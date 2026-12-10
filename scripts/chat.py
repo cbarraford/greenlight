@@ -1567,6 +1567,7 @@ def stop_shell(task_id):
     return bool(hits)
 
 
+_STAGE_RE = re.compile(r"```[ \t]*stage(?![A-Za-z0-9]).*?(?:```|\Z)", re.I | re.S)
 _SCREEN_MARK = r"[*_]*\[screen\][*_]*:?[*_]*"
 _SCREEN_RE = re.compile(rf"(?im)^[ \t]*{_SCREEN_MARK}[ \t]*|[ \t]+{_SCREEN_MARK}[ \t]*$|^[ \t]*`\[screen\]:?`:?[ \t]*$")
 
@@ -1582,7 +1583,7 @@ def _split_screen(text):
 def asked_question(reply):
     """The end of a reply that ends on a question (a `?` or the Options line, under the app's [hexes:] lines), else None:
     the question with the offer above it, "I can add a meter.\n\nWhere should it go?"."""
-    text = re.sub(r"(\s*\[[a-z]+:[^\]\n]*\])+\s*\Z", "", reply or "").strip()
+    text = re.sub(r"(?:\s*\[[a-z]+:(?:[^\[\]\n]|\[[^\[\]\n]*\])*\])+\s*\Z", "", _STAGE_RE.sub("", reply or "")).strip()
     gist, detail = _split_screen(text)
     if detail is not None:
         g_body, g_opts = decisions.split_options(gist)
@@ -1834,27 +1835,90 @@ def _mark_question_stale_unlocked():
         df.write("stale")
 
 
-def _free_key(identity):
-    """The parts of a card's identity a commit-free question binds to: all but its head SHA (3) and target branch (5); its
-    step may move with the push (review → CI), so only done-ness counts, as in _target_stale."""
-    return identity[:3] + identity[4:5] + identity[6:8] + tuple(_stage_done(s) for s in identity[8:9]) + identity[9:]
+def _question_key(identity, bound):
+    """Match _target_stale: compare whether the workspace is done, and pin head and target for commit-bound actions."""
+    target = identity[:6] if bound else identity[:3] + identity[4:5]
+    return target + identity[6:8] + tuple(_stage_done(s) for s in identity[8:9]) + identity[9:]
 
 
 def _identity_moved(fresh, identity, bound):
-    """A named card changed while the reply was composed; a commit-free question ignores its head SHA and target branch."""
-    if bound or not isinstance(fresh, tuple) or not isinstance(identity, tuple) or len(fresh) != len(identity) or len(identity) < 6:
+    """A named card changed in a way that invalidates the question while the reply was composed."""
+    if not isinstance(fresh, tuple) or not isinstance(identity, tuple) or len(fresh) != len(identity) or len(identity) < 6:
         return fresh != identity
-    return _free_key(fresh) != _free_key(identity)
+    if bound and fresh[8:9] != identity[8:9]:
+        before, after = _question_step(identity[8]), _question_step(fresh[8])
+        if (before, after) != ("ready", "merge"):
+            return True
+    return _question_key(fresh, bound) != _question_key(identity, bound)
 
 
-def _save_reply_question_unlocked(question, request_snapshot, reservation, kind):
+def _question_step(stage):
+    return (stage or "").rsplit(" ", 1)[-1].partition("/")[0]
+
+
+def _merge_question_targets(question, snapshot):
+    """The open PR identities that need a fresh forge check before offering a merge confirmation."""
+    if not question or snapshot is None or not head_bound(question):
+        return {}
+    return {identity[6]: identity for identity in question_targets(question, _allow_identities(snapshot[1])).values()
+            if isinstance(identity, tuple) and len(identity) > 8 and all(identity[i] for i in (2, 3, 5, 6))
+            and _question_step(identity[8]) in ("ready", "merge")}
+
+
+def _live_merge_matches(targets):
+    """Check outside the conversation lock so Stop and Clear can proceed on a slow forge."""
+    import greenlight
+    for identity in targets.values():
+        forge, project, ref, sha, _, base = identity[:6]
+        if forge not in ("github", "gitlab") or not project or not re.fullmatch(r"[#!]\d+", ref):
+            return False
+        try:
+            status = greenlight.mr_state(forge, project, int(ref[1:]))
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if status is None or (status.get("state"), status.get("sha"), status.get("target")) != ("opened", sha, base):
+            return False
+    return True
+
+
+def _check_live_merge(targets):
+    """Register the bounded forge check as the active child, so Stop and Clear can interrupt it."""
+    if not targets:
+        return True
+    try:
+        p, birth, _ = _spawn_run_proc([sys.executable, os.path.abspath(__file__), "_check_merge"])
+    except OSError:
+        return False
+    if p is None:
+        return False
+
+    def kill_check():
+        with contextlib.suppress(OSError):
+            os.killpg(p.pid, signal.SIGKILL)
+
+    old_handlers = _install_run_signals(kill_check)
+    try:
+        p.communicate(input=json.dumps(targets), timeout=12)
+        return p.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+    finally:
+        _cleanup_run_proc(p, birth, old_handlers, kill_check)
+
+
+def _recorded_worktrees(record_id):
+    rec: dict = next((rec for rec in decisions.load() if rec.get("id") == record_id and decisions.is_open(rec)), {})
+    return {target.get("worktree_id") for target in [rec] + (rec.get("workspaces") or []) if target.get("worktree_id")}
+
+
+def _save_reply_question_unlocked(question, request_snapshot, reservation, kind, forge_current, live_worktrees):
     """Persist a fresh pending question if its named targets haven't moved; never wipe the chat session."""
     asked = asked_path()
     if request_snapshot is None:
         with contextlib.suppress(OSError):
             os.remove(asked)
         _mark_question_stale_unlocked()
-        return
+        return False
     try:
         import dash
         fresh = dash.board(with_ids=True)
@@ -1864,15 +1928,19 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind)
             with contextlib.suppress(OSError):
                 os.remove(asked)
             _mark_question_stale_unlocked()
-            return
+            return False
         _write_private(os.path.join(DIR, QUESTION_DELIVERY + scope_suffix()), reservation[0] if reservation else "pending")
         _write_private(asked, (os.environ.get("GREENLIGHT_REQUEST", "") + ASKED + question)[-16384:])
         target_ids = [identity[6] if isinstance(identity, tuple) and len(identity) > 6 and identity[6] else name
                       for name, identity in targets.items()]
-        decisions.asked(question, via="chat", chat=chat_identity(), kind=kind, ws=target_ids, infer_ws=False)
-        if stale_pending_question(request_snapshot):
+        record_id = decisions.asked(question, via="chat", chat=chat_identity(), kind=kind, ws=target_ids, infer_ws=False)
+        if not forge_current or stale_pending_question(request_snapshot) or (
+            live_worktrees and not live_worktrees <= _recorded_worktrees(record_id)
+        ):
             clear_stale_question_unlocked()
             _mark_question_stale_unlocked()
+            return False
+        return True
     except Exception:
         with contextlib.suppress(OSError):
             os.remove(asked)
@@ -1882,6 +1950,7 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind)
             with open(os.path.join(DIR, RESETTING), "w") as rf:
                 rf.write("question recovery needed")
         _mark_question_stale_unlocked()
+        return False
 
 
 def _attempt_err_text(err, norm):
@@ -2127,6 +2196,9 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
         if err == "model failed" and engine == "claude" and kind != "watch":
             TURN["pending_denials"] = []
         return early
+    question = asked_question(norm.reply) if not compact and not err else None
+    live_targets = _merge_question_targets(question, request_snapshot)
+    forge_current = _check_live_merge(live_targets)
     with scope_lock():
         if reservation and not reservation_current_unlocked(*reservation) or not scope_current_unlocked():
             return {"e": "done", "ok": False, "text": "Stopped",
@@ -2142,11 +2214,15 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
         if not compact and not err:
             if not stale_cleared or answer_text.strip().startswith(tuple(decisions.REPLY.values())):
                 decisions.quiet("heard", answer_text, chat=chat_identity())
-            asked, question = asked_path(), asked_question(norm.reply)
+            asked = asked_path()
+            question_status = "none"
             if question:
-                _save_reply_question_unlocked(question, request_snapshot, reservation, kind)
+                saved = _save_reply_question_unlocked(question, request_snapshot, reservation, kind, forge_current, live_targets.keys())
+                question_status = "saved" if saved else "expired"
             elif os.path.exists(asked):
                 os.remove(asked)
+            if getattr(norm, "pending_done", None) is not None:
+                norm.pending_done["question_status"] = question_status
             silent_watch = kind == "watch" and (norm.reply or "").strip().lower().startswith("(nothing)")
             if engine == "claude" and not silent_watch:
                 TURN["pending_denials"] = list(norm.denials)
@@ -2292,6 +2368,8 @@ def main():
     _ensure_chat_dir()
     args = sys.argv[1:]
     cmd = args[0] if args else "send"
+    if cmd == "_check_merge":
+        sys.exit(0 if _live_merge_matches(json.load(sys.stdin)) else 1)
     if cmd == "_run" and len(args) > 1 and TURN_ID.fullmatch(args[1]):
         return run_turn(args[1], args[2:])
     if cmd == "follow":

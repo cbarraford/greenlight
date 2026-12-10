@@ -30,6 +30,8 @@ Options: `automerge`
 
 ## Checklist
 
+- `scripts/chat.py` or the app's question controls: Mark a PR ready, let Chief offer to merge it in the same turn, and answer once. Repeat with a pushed head or changed target while Chief writes. Also merge it elsewhere into a post-merge step while Chief writes. Only Ready → Merge on the unchanged PR keeps an answerable confirmation across these transitions. Check the expired reply in chat, voice, and the notification banner.
+
 - `app/Sources/*.swift` and `app/terminal.html` (notification pane routing): Close and reuse a terminal window id, and reload a page after closing an earlier pane; an old notification must never select a replacement window or a different session with the same numeric pane id.
 
 - `app/Sources/*.swift` (deferred actions keyed by a window id): Drive the real native palette while its terminal is unrestored, then restore it: each action runs once. Close a window with a held action, reuse its id, and confirm no replay. Palette tests from extra windows include Cmd/Option-Return and keep the main Basement hidden. Floor-return tests hide the main Center first and include a workspace jump downstairs; an already-visible secondary Center alone cannot prove the destination. Hold one past `App.paletteHoldSecs` and then restore: it's dropped, never run late, with the hold counted from the pick (keep the page busy as Return lands). An action that throws after it started on a restored page runs once, never queued again.
