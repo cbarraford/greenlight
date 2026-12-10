@@ -4418,6 +4418,48 @@ test("page-sig-too-broad: an agent turn, an owner or a state lift neither refetc
   assert.doesNotMatch(await page.textContent("#main"), /The start of a long message/);
 });
 
+test("an open page's MR facts follow the snapshot: CI failing as the agent takes over asks once, quick, and a hit asks the designer nothing", async page => {
+  const base = puck("plan-a", "Alpha", "idle");
+  const mr = {iid: 7, state: "opened", pipeline: "running", threads: 0, threads_total: 2, approvals: 0, conflicts: false, sha: "aaa111"};
+  const snapWith = over => ({...SNAP, pucks: [{...base, step: "ci_green", owner: "ci", state: "working", ...over, mr: {...mr, ...(over.mr || {})}}, SNAP.pucks[1]]});
+  const jobs = st => ({history: [], mr_live: {jobs: [{name: "unit", status: "success"}, {name: "e2e", status: st}]}});
+  await page.evaluate(s => window.mc.update(s), snapWith({}));
+  await page.evaluate(() => openPage("plan-a"));
+  let sent = await posts(page, "page");
+  await page.evaluate(([r, f]) => window.mc.page({name: "plan-a", req: r, designed: 1, facts: f, layout: {tiles: []}}), [sent.at(-1).req, jobs("running")]);
+  const n = sent.length;
+  // the pipeline fails and the agent takes it from CI: the layout key (step, MR state, verdict, attempts) stays put
+  await page.evaluate(s => window.mc.update(s), snapWith({owner: "agent", state: "queued", mr: {pipeline: "failed"}}));
+  sent = await posts(page, "page");
+  assert.equal(sent.length, n + 1, "the pipeline's move asks for the facts once");
+  assert.deepEqual([sent.at(-1).quick, sent.at(-1).fresh], [true, false]);
+  await page.evaluate(([r, f]) => window.mc.page({name: "plan-a", req: r, designed: 1, facts: f, layout: {tiles: []}}), [sent.at(-1).req, jobs("failed")]);
+  assert.equal((await posts(page, "page")).length, n + 1, "a hit asks the designer nothing");
+  assert.equal(await page.evaluate(() => ui.page.loading), false);
+  assert.match(await page.textContent("#main"), /1 failed/);
+  // the same snapshot again (an agent turn on top) asks nothing more
+  await page.evaluate(s => window.mc.update(s), snapWith({owner: "agent", state: "working", agent: {...base.agent, state: "working"}, mr: {pipeline: "failed"}}));
+  assert.equal((await posts(page, "page")).length, n + 1);
+  // a push, an approval, a new thread, conflicts: each asks for the facts once
+  let i = n + 1, at = {pipeline: "failed"};
+  for (const m of [{sha: "bbb222", pipeline: "running"}, {approvals: 1}, {threads: 1, threads_total: 3}, {conflicts: true}]) {
+    at = {...at, ...m};
+    await page.evaluate(s => window.mc.update(s), snapWith({owner: "agent", state: "working", mr: at}));
+    sent = await posts(page, "page");
+    assert.equal(sent.length, ++i, `a refetch for ${JSON.stringify(m)}`);
+    assert.equal(sent.at(-1).quick, true);
+    await page.evaluate(r => window.mc.page({name: "plan-a", req: r, designed: 1, facts: {history: []}, layout: {tiles: []}}), sent.at(-1).req);
+  }
+  // while only the designer is out, the pipeline's move still asks for the facts
+  await page.evaluate(() => requestPage(false, false));
+  assert.equal(await page.evaluate(() => ui.page.designing), true);
+  i = (await posts(page, "page")).length;
+  await page.evaluate(s => window.mc.update(s), snapWith({owner: "ci", state: "working", mr: {...at, pipeline: "success"}}));
+  sent = await posts(page, "page");
+  assert.equal(sent.length, i + 1, "a designer out never holds the facts back");
+  assert.equal(sent.at(-1).quick, true);
+});
+
 test("a page's designer follow-up never holds the facts back, its late reply never clobbers a newer page, and a failed one keeps the layout shown", async page => {
   const base = puck("plan-a", "Alpha", "idle");
   const snapWith = over => ({...SNAP, pucks: [{...base, ...over}, SNAP.pucks[1]]});

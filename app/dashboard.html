@@ -4718,6 +4718,13 @@ function sigOf(p){
   const v = (p.mr && p.mr.verify) || {}, att = p.attempts || {};
   return JSON.stringify([p.step, p.mr ? p.mr.state : null, v.verdict, v.stale, v.round, att.count || 0, !!att.stuck]);
 }
+// What the page's facts show and its layout key leaves out: the pipeline, threads, approvals, conflicts and head commit. A move
+// asks for the facts again, quick: the layout key didn't move, so dash.py answers hit with no model run (CI failing while an
+// agent picks it up mustn't leave the Pipeline row "running" for the whole fix).
+function factsOf(p){
+  const mr = p && p.mr; if (!mr) return "";
+  return JSON.stringify([mr.pipeline, mr.threads, mr.threads_total, mr.approvals, mr.conflicts, mr.sha]);
+}
 const PAGE_MEMO = new Map(), PAGE_MEMO_MAX = 24;  // each workspace's last good reply: a reopen paints it while the new one comes
 function pageMemo(resp){ PAGE_MEMO.delete(resp.name); PAGE_MEMO.set(resp.name, resp); if (PAGE_MEMO.size > PAGE_MEMO_MAX) PAGE_MEMO.delete(PAGE_MEMO.keys().next().value) }
 function pageResp(){ return ui.page.resp || ui.page.prev }  // this open's reply, else the workspace's last one (stale until it comes)
@@ -4725,7 +4732,8 @@ function openPage(name){
   if (!shows("hex")) return post({cmd: "openPage", name});  // the workspaces live in another window: open it there
   if (ui.stats) statsOpen(false);
   hideCard();  // ↵ on a ringed hex: its hover card mustn't sit over the page (and eat the first Esc)
-  ui.page = {name, resp: null, prev: PAGE_MEMO.get(name) || null, loading: false, req: 0, sig: sigOf(ui.snap.pucks.find(x => x.name === name)), back: ringNow()};
+  ui.page = {name, resp: null, prev: PAGE_MEMO.get(name) || null, loading: false, req: 0, back: ringNow()};
+  const p = ui.snap.pucks.find(x => x.name === name); ui.page.sig = sigOf(p); ui.page.fk = factsOf(p);
   document.getElementById("main").scrollTop = 0;
   requestPage(false);
 }
@@ -6025,10 +6033,13 @@ window.mc = {
       || ui.picked.size !== prevPick || ui.rescan !== prevRescan || ui.rescanErr !== prevRescanErr;
     ui.lastSnapSig = nextSig;
     if (ui.page) {
-      const sg = sigOf(snap.pucks.find(x => x.name === ui.page.name));
-      // it moved: refresh facts + layout. A designer still out (hung, or slow) never holds the facts back: the newer ask
-      // supersedes its reply, and dash.py lets the design finish into the cache for that ask's follow-up.
-      if (sg && sg !== ui.page.sig && (!ui.page.loading || ui.page.designing)) { ui.page.sig = sg; requestPage(false); outHead(); orphanCard(); return }
+      const pp = snap.pucks.find(x => x.name === ui.page.name), sg = sigOf(pp), fk = factsOf(pp);
+      // it moved: refresh facts + layout (only the facts' MR moved: the quick ask is a hit, no design). A designer still out
+      // (hung, or slow) never holds the facts back: the newer ask supersedes its reply, and dash.py lets the design finish
+      // into the cache for that ask's follow-up.
+      if (sg && (sg !== ui.page.sig || fk !== ui.page.fk) && (!ui.page.loading || ui.page.designing)) {
+        ui.page.sig = sg; ui.page.fk = fk; requestPage(false); outHead(); orphanCard(); return;
+      }
       // Another workspace's tick mustn't tear down this page (e.g. its answer box) while this workspace didn't change.
       if (hadSnap && (!stateChanged || (JSON.stringify(puckOf(ui.page.name) || null) === prevPagePuck
           && Object.keys(ui.acting).join(",") === prevAct && ui.rescan === prevRescan && ui.rescanErr === prevRescanErr))) {
