@@ -2850,7 +2850,7 @@ function fsEntry(e, ws){  // one line of a full-send log: what happened, who did
       meta.length || d ? h("div", {class: "fsm"}, meta.join(" · "), d && meta.length ? " · " : null, d ? h("span", {class: "fsdur"}, `took ${d}`) : null) : null),
     h("span", {class: "fswhen", title: num(e.ts) ? new Date(num(e.ts) * 1000).toLocaleString() : null}, when));
 }
-function fsSelect(name){ const p = fsPucks().find(q => q.name === name), k = p && fsStage(p); if (k && ui.fsFold.delete(k)) localSet("fsFold", JSON.stringify([...ui.fsFold])); ui.fsSel = name; ui.fsLogOpen = true; ui.fsPb = null; localSet("fsLog", ""); renderMain(); document.getElementById("fs-" + cssId(name))?.focus({preventScroll: true}) }  // its log from the top, never a place kept through a fold (an open log's renderMain reads again)
+function fsSelect(name){ const k = fsStageOf(name); if (k && ui.fsFold.delete(k)) fsFoldSave(); ui.fsSel = name; ui.fsLogOpen = true; ui.fsPb = null; localSet("fsLog", ""); renderMain(); document.getElementById("fs-" + cssId(name))?.focus({preventScroll: true}) }  // its log from the top, never a place kept through a fold (an open log's renderMain reads again)
 function fsGlyph(p){  // its state as glyph and colour together (§2.4): [icon, class, label]
   if (asking(p) || p.state === "needs") return ["needs-fill", "needs", "Needs you"];
   if (p.state === "crashed") return ["crashed-fill", "crashed", "Crashed"];
@@ -2884,8 +2884,8 @@ const fsRank = p => p.state === "crashed" && !asking(p) ? 1 : 0;  // in Needs yo
 // no row lists (your review after threads). Rows come from this host and its peers, each on its own lifecycle
 const FS_CANON = ["freeform", "mr_open", "ci_green", "no_conflicts", "reviewed", "verified", "tried", "review_bot", "milestone", "ready", "threads", "review", "approved", "merge", "deploy"];
 function fsStepOrder(ps){
-  const order = [], ls = [...new Set(ps.map(p => JSON.stringify(arr(p.steps))))].map(s => JSON.parse(s))
-    .sort((a, b) => b.length - a.length || (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1));  // each lifecycle once, longest first: the snapshot's order (who asks, which host) never moves a group
+  const order = [], ls = [...new Set(ps.map(p => JSON.stringify(arr(p.steps))))].sort().map(s => JSON.parse(s))
+    .sort((a, b) => b.length - a.length);  // each lifecycle once, longest first: the snapshot's order (who asks, which host) never moves a group
   for (const steps of [...ls, FS_CANON]) {
     let at = -1;
     for (const st of steps) {
@@ -2901,20 +2901,22 @@ function fsStage(p){  // a row's one group: waiting on you wins over its stage; 
   if (p.state === "done") return "done";
   const {steps, n, cur, off} = fsCur(p), st = String(p.step || "");
   if (n && (!off || st === "done")) return "step:" + steps[cur];  // past its end, not done yet: at its last step
-  return "step:" + (!n && ["", "goal", "done"].includes(st) ? "freeform" : st === "done" ? "" : st);  // no lifecycle steps: its goal is its one stage, set or reached
+  return "step:" + (!n && ["", "goal", "done"].includes(st) ? "freeform" : st);  // no lifecycle steps: its goal is its one stage, set or reached
 }
 const fsStepName = k => STEP_NAMES[k] || STEP_GOALS[k] || cap(String(k || "").replace(/_/g, " "));  // a group's head and its rows name a step alike
 function fsStages(ps){  // [{key, title, rows}]: needs you on top, then the lifecycle's steps in order, done at the bottom; none empty
   const by = new Map();
   for (const p of ps) { const k = fsStage(p); by.has(k) || by.set(k, []); by.get(k).push(p) }
-  const order = fsStepOrder(ps), rank = k => k === "needs" ? -2 : k === "done" ? 1e9 : (i => i >= 0 ? i : order.length)(order.indexOf(k.slice(5)));  // a step nobody lists: after the known ones
+  const order = fsStepOrder(ps), rank = k => k === "needs" ? -2 : k === "done" ? 1e9 : k === "step:" ? order.length + 1 : (i => i >= 0 ? i : order.length)(order.indexOf(k.slice(5)));  // a step nobody lists: after the known ones, then Other
   return [...by.entries()].map(([key, rows]) => ({key, rows, title: key === "needs" ? "Needs you" : key === "done" ? "Done" : key === "step:" ? "Other" : fsStepName(key.slice(5))}))
-    .sort((a, b) => rank(a.key) - rank(b.key));  // a stable sort: ties keep the snapshot's order
+    .sort((a, b) => rank(a.key) - rank(b.key) || (a.key < b.key ? -1 : 1));  // steps nobody lists by name: the snapshot's order never moves a group
 }
-function fsFoldedHead(name){ const p = fsPucks().find(q => q.name === name); return p ? document.getElementById("fsgt-" + cssId(fsStage(p))) : null }  // a row folded away: its group's header holds the keys
+function fsStageOf(name){ const p = fsPucks().find(q => q.name === name); return p ? fsStage(p) : "" }
+function fsFoldedHead(name){ const k = fsStageOf(name); return k ? document.getElementById("fsgt-" + cssId(k)) : null }  // a row folded away: its group's header holds the keys
+const fsFoldSave = () => localSet("fsFold", JSON.stringify([...ui.fsFold]));
 function fsFold(key){  // fold a group shut, or open it again: kept through refreshes and relaunches
   if (ui.fsFold.has(key)) ui.fsFold.delete(key); else ui.fsFold.add(key);
-  localSet("fsFold", JSON.stringify([...ui.fsFold]));
+  fsFoldSave();
   renderMain();  // renderMain gives the header its keys back, by id
 }
 function fsGroup(g, first){  // one stage's rows. One lifecycle among them: its steps head the columns, with how many are at each; mixed, each row says its own step
@@ -4756,7 +4758,7 @@ function renderMain(){
   const main = document.getElementById("main");
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
   const fe = document.activeElement, fid = document.hasFocus() && fe && main.contains(fe) && fe.id, fsel = fid && [fe.selectionStart, fe.selectionEnd];
-  const fsName = fid && fe.classList.contains("fsrow") && fe.dataset.fs;  // a Full send row whose group a refresh folds away: the keys go to that group's header
+  const fsName = fid && fe.closest(".fsrow")?.dataset.fs;  // a Full send row (or its button) whose group a refresh folds away: the keys go to that group's header
   const fname = !fid && fe && fe.matches && fe.matches(`#main :is(${NAV})`) && fe.dataset.name;  // j/k's ring: the same workspace after a refresh, focused or not (followUp rings it before Center is up)
   const fsv = main.querySelector(".fsv"), fsKeep = fsv && {tw: fsv.querySelector(".fstw")?.scrollTop || 0}, fsPb = fsv?.querySelector(".fspb:not([hidden])");  // Full send: its table and log, as .w-log
   if (fsPb) ui.fsPb = [fsv.dataset.k, fsPb.scrollTop];  // a folded log keeps the place it was folded at
@@ -4787,7 +4789,7 @@ function renderMain(){
   const fsv2 = fsKeep && main.querySelector(".fsv");
   if (fsv2) { const tw = fsv2.querySelector(".fstw"), pb = fsv2.querySelector(".fspb"); if (tw) tw.scrollTop = fsKeep.tw; if (pb && ui.fsPb && fsv2.dataset.k === ui.fsPb[0]) pb.scrollTop = ui.fsPb[1] }  // ponytail: matched by order; key them if a layout ever reorders logs
   // a Full send row, Retry: never focus() with the keys in the composer; a Connect that now waits hands it to its Copy beside it
-  if (fid) keysHere(() => { let fi = document.getElementById(fid); if (!fi && fsName) fi = fsFoldedHead(fsName); if (fi?.disabled && fi.classList.contains("aconn")) fi = fi.parentElement.querySelector(".asid"); if (fi) { fi.focus({preventScroll: true}); try { fi.setSelectionRange(...fsel) } catch {} } });
+  if (fid) keysHere(() => { let fi = document.getElementById(fid); if (!fi && fsName) fi = document.getElementById("fs-" + cssId(fsName)) || fsFoldedHead(fsName); if (fi?.disabled && fi.classList.contains("aconn")) fi = fi.parentElement.querySelector(".asid"); if (fi) { fi.focus({preventScroll: true}); try { fi.setSelectionRange(...fsel) } catch {} } });
   if (fname && keysAway && navEl(fname)) ringLater = fname;  // the keys are elsewhere: rung once they're back
   else if (ringLater && !navEl(ringLater)) ringLater = "";  // its workspace is gone (or out of view): nothing waits
   else if (fname) ringBack(fname, false);  // the same hex (no card replayed), never scrolled
@@ -6140,7 +6142,7 @@ document.addEventListener("keydown", e => {
   else if (e.key === "Escape" && ui.answering) closeAnswer();
   else if (e.key === "Escape" && ui.page && document.activeElement?.closest?.("#main .gldiff, #main .wgoal")) document.activeElement.blur();  // a note or the goal: Esc leaves the field, not the page
   else if (e.key === "Escape" && ui.page) closePage();
-  else if (e.key === "Escape" && ui.view === "fullsend" && ui.fsSel && !ui.page) { const n = ui.fsSel; ui.fsSel = null; renderMain(); document.getElementById("fs-" + cssId(n))?.focus({preventScroll: true}) }
+  else if (e.key === "Escape" && ui.view === "fullsend" && ui.fsSel && !ui.page) { const n = ui.fsSel; ui.fsSel = null; renderMain(); (document.getElementById("fs-" + cssId(n)) || fsFoldedHead(n))?.focus({preventScroll: true}) }  // folded away: its group's header
   else if (e.key === "Escape" && ui.drill && ui.view !== "fullsend") drill(null);  // the drill is the Overview's: hidden behind Full send, Esc leaves it be
   else if (e.key === "Escape" && navName(document.activeElement)) document.activeElement.blur();  // j/k's ring goes
   else if (e.key === "/" && !ui.page && !ui.stats && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { const i = document.getElementById("q"); if (i) { e.preventDefault(); i.focus() } }

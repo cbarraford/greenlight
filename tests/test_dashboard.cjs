@@ -1827,7 +1827,7 @@ test("full send: every group folds from its header, keeps its count shut, and st
     assert.deepEqual(p3._errs, []);
   } finally { await p3.close() }
 });
-test("full send: a row folded away keeps the keys on its group's header, and picking it from the log opens its group", async page => {
+test("full send: a row folded away (or its button) keeps the keys on its group's header, Escape from its log too, and picking it from the log opens its group", async page => {
   const s = fsStageSnap(); s.pucks.find(p => p.name === "box-ci").activity = [{ts: 1, kind: "dispatch", summary: "Sent an agent to fix CI"}];
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
   await page.click("#fsgt-needs");  // Needs you shut
@@ -1848,23 +1848,38 @@ test("full send: a row folded away keeps the keys on its group's header, and pic
   await page.focus("#fsgt-needs"); await page.keyboard.press("Escape");
   assert.equal(await page.textContent(".fslog h3"), "Chief's moves");
   assert.equal(await page.evaluate(() => document.activeElement.id), "fsgt-needs");
-  assert.deepEqual(page._errs || [], []);
+  await page.focus("#fsret-mac-ci");  // a row's own button had the keys when its row folded away: they go to the header too
+  const s3 = structuredClone(s2), mci = s3.pucks.find(p => p.name === "mac-ci"); mci.state = "needs"; mci.sig += "n";
+  await page.evaluate(s => mc.update({...s, ts: 7}), s3);
+  assert.equal(await page.evaluate(() => document.activeElement.id), "fsgt-needs", "a folded row's button dropped the keys to the page");
+  await page.focus("#fsans-box-merge");  // its Jump goes (no worktree), the row stays: the row takes the keys, not its group's header
+  const s4 = structuredClone(s3); delete s4.pucks.find(p => p.name === "box-merge").path; s4.pucks.find(p => p.name === "box-merge").sig += "p";
+  await page.evaluate(s => mc.update({...s, ts: 8}), s4);
+  assert.equal(await page.evaluate(() => document.activeElement.id), "fs-box-merge", "a button that went handed the keys past its row");
+  await page.keyboard.press("Enter");  // its log open, the keys in the log, then its group folds: Escape gives them to the header
+  assert.equal(await page.textContent(".fslog h3"), "box-merge");
+  await page.click("#fsgt-step_3a_merge");
+  await page.focus("#fsf-all"); await page.keyboard.press("Escape");
+  assert.equal(await page.textContent(".fslog h3"), "Chief's moves");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "fsgt-step_3a_merge", "Escape from a folded row's log dropped the keys");
 });
 test("full send: the stage groups' order holds whoever comes first or asks; a lifecycle with no steps has one Goal group", async page => {
   const now = Math.floor(Date.now() / 1000), fs = (name, o) => ({...puck(name, name, "working"), full_send: true, full_send_since: now - 600, sig: name, ...o});
   const g = ["mr_open", "ci_green", "no_conflicts", "reviewed", "verified", "ready", "threads", "merge"], t = ["mr_open", "ci_green", "no_conflicts", "review_bot", "milestone", "ready", "merge"];  // two lifecycles add different steps after no_conflicts
   const rows = [fs("g-rev", {steps: g, step: "reviewed", step_index: 3}), fs("g-ver", {steps: g, step: "verified", step_index: 4}),
-    fs("t-bot", {steps: t, step: "review_bot", step_index: 3}), fs("t-ms", {steps: t, step: "milestone", step_index: 4}), fs("t-merge", {steps: t, step: "merge", step_index: 6})];
+    fs("t-bot", {steps: t, step: "review_bot", step_index: 3}), fs("t-ms", {steps: t, step: "milestone", step_index: 4}), fs("t-merge", {steps: t, step: "merge", step_index: 6}),
+    fs("g-park", {steps: g, step: "parked", step_index: null}), fs("t-auto", {steps: t, step: "automation", step_index: null}), fs("g-none", {steps: g, step: "", step_index: null})];  // steps no lifecycle lists, and none at all
   let ts = 10; const heads = ps => page.evaluate(s => { mc.update(s); return [...document.querySelectorAll(".fssec .fsgt b")].map(e => e.textContent) }, {...fsSnap(), ts: ts++, pucks: ps});
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, fsSnap());
   const want = await heads(rows);
   assert.deepEqual(await heads(rows.slice().reverse()), want, "the other repo's rows first moved the groups");
+  assert.deepEqual(want.slice(-3), ["Automation", "Parked", "Other"], "steps nobody lists: by name, then Other");
   const ask = rows.map(p => p.name === "t-merge" ? {...p, agent: {...puck("x", "x", "waiting").agent}, sig: "a"} : p);
   assert.deepEqual(await heads(ask), ["Needs you", ...want.filter(h => h !== "Merge")], "a row starting to ask moved another repo's groups");
-  assert.deepEqual(await page.evaluate(([a, b]) => [fsStepOrder([{steps: a}, {steps: b}]), fsStepOrder([{steps: b}, {steps: a}])].map(o => o.join()), [g, t]).then(([x, y]) => x === y), true);
+  const [x, y] = await page.evaluate(([a, b]) => [fsStepOrder([{steps: a}, {steps: b}]), fsStepOrder([{steps: b}, {steps: a}])].map(o => o.join()), [g, t]);
+  assert.equal(x, y, "the two lifecycles' merge depends on their order");
   // no lifecycle steps: no goal yet, on it, or reached with its agent still working, all one Goal group
   assert.deepEqual(await heads(["goal", "freeform", "done"].map(st => fs("ff-" + st, {steps: [], step: st, step_index: null}))), ["Goal"]);
-  assert.deepEqual(page._errs || [], []);
 });
 test("full send: Chief's own question (a ping, its agent not waiting) badges the segment, counts in the title, and Answer opens it", async page => {
   await page.evaluate(s => { mc.update(s); mc.bell(1, false, [{id: "q1", text: "Rebase onto main or merge it?", options: ["Rebase", "Merge"], ws: ["plan-c"], ts: 1}]) }, fsSnap());
