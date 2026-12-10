@@ -1,7 +1,9 @@
 """dash.py's stream leaves the radar's per-puck `overlaps` out (no app or page code reads them), and `dash.py page` times
-its facts and any layout design in a `page` span that says why it designed again."""
+its facts and any layout design in a `page` span that says why it designed again; with `--quick` the page's
+facts never wait on the model, and one workspace's designer runs one at a time."""
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 from pathlib import Path
@@ -113,8 +115,8 @@ def test_sig_is_unchanged_by_naming_its_parts(gl_home):
 
 def test_page_miss_designs_and_keeps_the_sig_parts(gl_home):
     out, calls, ev = _page(_puck())
-    assert calls == 1 and out["layout"] == LAYOUT and "parts" not in out  # the reply is what it was
-    assert json.loads(_cache_file().read_text())["parts"] == dash.sig_parts(_puck())
+    assert calls == 1 and out["layout"] == LAYOUT and "parts" not in out and "at" not in out  # the reply is what it was
+    assert json.loads(_cache_file().read_text())["parts"] == dash.page_parts(_puck())
     assert (ev["op"], ev["changed"], ev["ok"]) == ("miss", "none", True) and "dropped" not in ev and "ws_h" in ev
     assert isinstance(ev["facts_secs"], int | float) and isinstance(ev["design_secs"], int | float)
 
@@ -127,10 +129,11 @@ def test_page_hit_never_designs(gl_home):
 
 
 @pytest.mark.parametrize(("over", "changed"), [
-    ({"state": "working"}, "state"),
-    ({"agent": {"state": "working"}}, "agent"),
-    ({"state": "raised", "owner": "me"}, "state+owner"),
+    ({"step": "review"}, "step"),
+    ({"step": "review", "state": "working"}, "step"),
+    ({"mr": {"state": "merged", "verify": {"verdict": "fail", "stale": False, "round": 1}}}, "mr"),
     ({"mr": {"state": "opened", "verify": {"verdict": "pass", "stale": False, "round": 2}}}, "verdict+round"),
+    ({"mr": {"state": "opened", "verify": {"verdict": "fail", "stale": True, "round": 1}}}, "stale"),
     ({"attempts": {"count": 2, "stuck": True}}, "attempts+stuck"),
 ])
 def test_page_stale_names_what_moved(gl_home, over, changed):
@@ -139,28 +142,316 @@ def test_page_stale_names_what_moved(gl_home, over, changed):
     assert calls == 1 and (ev["op"], ev["changed"]) == ("stale", changed) and "dropped" not in ev
 
 
+@pytest.mark.parametrize("over", [
+    {"state": "working"},
+    {"agent": {"state": "working"}},
+    {"state": "raised", "owner": "me"},
+    {"state": "working", "owner": "working", "agent": {"state": "working"}},
+])
+def test_an_agent_turn_or_owner_change_keeps_the_layout(gl_home, over):
+    """page-sig-too-broad: the agent's working/idle, the owner and the puck state they lift aren't in the layout's key
+    (Insights never show them), so they neither redesign nor mark a quick reply stale. The board's sig still moves."""
+    plain, _, _ = _page(_puck())
+    assert dash.sig(_puck(**over)) != dash.sig(_puck()) and dash.page_key(_puck(**over)) == dash.page_key(_puck())
+    out, calls, ev = _page(_puck(**over))
+    assert calls == 0 and ev["op"] == "hit" and out["layout"] == LAYOUT and out["designed"] == plain["designed"]
+    out, calls, ev = _page(_puck(**over), quick=True)
+    assert calls == 0 and "stale" not in out and ev["op"] == "hit" and "result" not in ev
+
+
+def test_an_mr_only_move_is_a_quick_hit(gl_home):
+    """The page's facts-only refetch (dashboard.html factsOf): CI failing as the agent takes it from CI, a push, an approval,
+    a thread, conflicts. None is in the layout's key, so the quick ask the page sends for it never runs the model."""
+    mr = {"state": "opened", "verify": {"verdict": "fail", "stale": False, "round": 1}, "pipeline": "running", "sha": "aaa111",
+          "threads": 0, "approvals": 0, "conflicts": False}
+    _page(_puck(owner="ci", state="working", mr=mr))
+    for over in ({"pipeline": "failed"}, {"pipeline": "running", "sha": "bbb222"}, {"approvals": 1}, {"threads": 2}, {"conflicts": True}):
+        mr = mr | over
+        out, calls, ev = _page(_puck(owner="agent", state="queued", mr=mr), quick=True)
+        assert calls == 0 and "stale" not in out and ev["op"] == "hit", over
+
+
+def test_redesigns_over_agent_turns_only_on_a_step(gl_home):
+    """A run of agent turns (working, idle, working, raised to me, back) then one step: one design for the first open, one
+    for the step; the turns between cost nothing."""
+    seq = [_puck(), _puck(state="working", owner="working", agent={"state": "working"}), _puck(),
+           _puck(state="working", agent={"state": "working"}), _puck(state="raised", owner="me"), _puck(state="queued"),
+           _puck(step="review"), _puck(step="review", state="working", agent={"state": "working"})]
+    calls = sum(_page(p)[1] for p in seq)
+    assert calls == 2
+
+
 def test_page_stale_on_fresh_a_new_version_or_an_old_entry(gl_home):
     _page(_puck())
     assert _page(_puck(), fresh=True)[2]["changed"] == "fresh"
     c = json.loads(_cache_file().read_text())
     _cache_file().write_text(json.dumps(c | {"v": dash.PAGE_V - 1}))
     assert _page(_puck())[2]["changed"] == "v"
-    _cache_file().write_text(json.dumps({k: v for k, v in c.items() if k != "parts"} | {"sig": "older"}))  # from before `parts`
+    _cache_file().write_text(json.dumps({k: v for k, v in c.items() if k not in ("parts", "key")} | {"sig": "older"}))  # from before `parts`
     _, calls, ev = _page(_puck())
     assert calls == 1 and (ev["op"], ev["changed"]) == ("stale", "unknown")
 
 
 def test_page_designer_failure_keeps_the_layout_and_is_timed(gl_home):
     _page(_puck())
-    out, calls, ev = _page(_puck(state="working"), design=RuntimeError("out of tokens"))
+    out, calls, ev = _page(_puck(step="review"), design=RuntimeError("out of tokens"))
     assert calls == 1 and out["layout"] == LAYOUT and "designer failed" in out["error"] and "parts" not in out
-    assert (ev["op"], ev["changed"], ev["result"]) == ("stale", "state", "failed") and isinstance(ev["design_secs"], int | float)
+    assert (ev["op"], ev["changed"], ev["result"]) == ("stale", "step", "failed") and isinstance(ev["design_secs"], int | float)
     assert not any(isinstance(v, str) and "tokens" in v for v in ev.values())  # no free text
 
 
 def test_page_change_without_a_layout_is_a_miss(gl_home):
-    s, parts = dash.sig(_puck()), dash.sig_parts(_puck())
+    s, parts = dash.page_key(_puck()), dash.page_parts(_puck())
     assert dash.page_change({}, s, parts) == ("miss", "none")
-    assert dash.page_change({"v": dash.PAGE_V, "sig": s}, s, parts) == ("hit", None)  # a match needs no layout check
-    assert dash.page_change({"v": dash.PAGE_V, "sig": "x", "layout": "junk"}, s, parts) == ("miss", "none")
-    assert dash.page_change({"v": dash.PAGE_V, "sig": "x", "layout": LAYOUT, "parts": parts}, s, parts) == ("stale", "unknown")
+    assert dash.page_change({"v": dash.PAGE_V, "key": s}, s, parts) == ("hit", None)  # a match needs no layout check
+    assert dash.page_change({"v": dash.PAGE_V, "key": "x", "layout": "junk"}, s, parts) == ("miss", "none")
+    assert dash.page_change({"v": dash.PAGE_V, "key": "x", "layout": LAYOUT, "parts": parts}, s, parts) == ("stale", "unknown")
+    assert dash.page_change({"v": dash.PAGE_V, "key": "x", "layout": LAYOUT, "parts": parts[:3]}, s, parts) == ("stale", "unknown")
+
+
+def test_a_deployed_entry_with_only_a_sig_stays_current_until_its_puck_moves(gl_home):
+    """Pages cached before `parts` and page_key are {v, sig, designed, layout}: one whose sig still matches the puck's whole
+    sig is a hit (and `built`), so the upgrade redesigns nothing until that workspace moves; then only a layout field moving
+    redesigns it, once, under the new key."""
+    _cache_file().parent.mkdir(parents=True, exist_ok=True)
+    _cache_file().write_text(json.dumps({"v": dash.PAGE_V, "sig": dash.sig(_puck()), "designed": 5, "layout": LAYOUT}))
+    k, parts = dash.page_key(_puck()), dash.page_parts(_puck())
+    assert dash.page_change(dash.cached_page("ws"), k, parts, whole=dash.sig(_puck())) == ("hit", None)
+    assert dash.page_change(dash.cached_page("ws"), k, parts)[0] == "stale"  # no whole sig given: not known current
+    out, calls, ev = _page(_puck())
+    assert calls == 0 and ev["op"] == "hit" and out["designed"] == 5
+    out, calls, ev = _page(_puck(step="review"))
+    assert calls == 1 and (ev["op"], ev["changed"]) == ("stale", "unknown")
+    assert json.loads(_cache_file().read_text())["key"] == dash.page_key(_puck(step="review"))
+    _, calls, _ = _page(_puck(step="review", state="working", agent={"state": "working"}))
+    assert calls == 0
+
+
+def test_an_entry_from_before_the_page_key_is_read_through_its_sig_parts(gl_home):
+    """A layout cached under the whole sig (SIG_FIELDS parts, no key) stays current when only the agent or owner moved since,
+    so the upgrade doesn't redesign every page at once; one whose step moved is stale, and says so."""
+    legacy = {"v": dash.PAGE_V, "sig": dash.sig(_puck()), "parts": dash.sig_parts(_puck()), "designed": 5, "layout": LAYOUT}
+    _cache_file().parent.mkdir(parents=True, exist_ok=True)
+    _cache_file().write_text(json.dumps(legacy))
+    out, calls, ev = _page(_puck(state="working", owner="working", agent={"state": "working"}))
+    assert calls == 0 and ev["op"] == "hit" and out["designed"] == 5
+    out, calls, ev = _page(_puck(step="review"))
+    assert calls == 1 and (ev["op"], ev["changed"]) == ("stale", "step")
+    c = json.loads(_cache_file().read_text())
+    assert c["key"] == dash.page_key(_puck(step="review")) and c["parts"] == dash.page_parts(_puck(step="review"))
+    assert len(c["parts"]) == len(dash.PAGE_FIELDS)
+
+
+# ---- quick (stale-while-revalidate) and the per-workspace single flight
+
+
+def test_quick_stale_returns_the_cached_layout_without_the_model(gl_home):
+    _page(_puck())
+    designed = json.loads(_cache_file().read_text())["designed"]
+    out, calls, ev = _page(_puck(step="review"), quick=True)
+    assert calls == 0 and out["stale"] is True and out["layout"] == LAYOUT and out["designed"] == designed
+    assert out["facts"] == {"puck": _puck(step="review")} and "parts" not in out
+    assert (ev["op"], ev["changed"], ev["result"]) == ("stale", "step", "deferred") and "design_secs" not in ev
+    assert json.loads(_cache_file().read_text())["key"] == dash.page_key(_puck())  # the cache waits for the real designer
+    out, calls, _ = _page(_puck(step="review"))  # the follow-up without quick designs it
+    assert calls == 1 and "stale" not in out
+
+
+def test_quick_miss_has_facts_and_no_layout(gl_home):
+    out, calls, ev = _page(_puck(), quick=True)
+    assert calls == 0 and out["stale"] is True and "layout" not in out and out["facts"] == {"puck": _puck()}
+    assert (ev["op"], ev["result"]) == ("miss", "deferred") and not _cache_file().exists()
+
+
+def test_quick_hit_is_the_plain_reply(gl_home):
+    plain, _, _ = _page(_puck())
+    out, calls, ev = _page(_puck(), quick=True)
+    assert calls == 0 and out == plain and ev["op"] == "hit" and "result" not in ev
+
+
+def test_a_run_that_waited_uses_the_layout_designed_meanwhile(gl_home, monkeypatch):
+    """Another run (the app's background build) designed this sig while this one waited on the lock: no second model run."""
+    @contextlib.contextmanager
+    def other_run_finished(name, wait=None):
+        dash._write_json(_cache_file(), {"v": dash.PAGE_V, "key": dash.page_key(_puck()), "parts": dash.page_parts(_puck()),
+                                         "designed": 7, "layout": LAYOUT})
+        yield True
+    monkeypatch.setattr(dash, "_page_lock", other_run_finished)
+    out, calls, ev = _page(_puck())
+    assert calls == 0 and out["designed"] == 7 and (ev["op"], ev["result"]) == ("miss", "shared") and "design_secs" not in ev
+    _, calls, ev = _page(_puck(), fresh=True)  # the Refresh button asks for a new pick even so
+    assert calls == 1 and "result" not in ev
+
+
+def test_a_held_lock_keeps_the_cached_layout_after_the_wait(gl_home, monkeypatch):
+    _page(_puck())
+    monkeypatch.setattr(dash, "PAGE_LOCK_WAIT", 0)
+    with dash._page_lock("ws") as held:  # another run is designing this workspace
+        assert held is True
+        out, calls, ev = _page(_puck(step="review"))
+    assert calls == 0 and out["layout"] == LAYOUT and "stale" not in out and "error" not in out
+    assert (ev["op"], ev["result"]) == ("stale", "busy") and isinstance(ev["lock_secs"], int | float)
+    _, calls, _ = _page(_puck(step="review"))  # released: the next run designs
+    assert calls == 1
+
+
+def test_page_lock_is_per_workspace_and_released(gl_home):
+    with dash._page_lock("ws", wait=0) as a, dash._page_lock("other", wait=0) as b:
+        assert a is True and b is True
+        with dash._page_lock("ws", wait=0) as c:
+            assert c is False
+    with dash._page_lock("ws", wait=0) as d:
+        assert d is True
+
+
+def test_no_lock_file_still_designs(gl_home, monkeypatch):
+    """A lock file that can't be made (a read-only state dir) never costs the page its facts or its layout."""
+    real_open = dash.Path.open
+
+    def no_lock(self, *a, **k):
+        if self.suffix == ".lock":
+            raise PermissionError("read-only")
+        return real_open(self, *a, **k)
+    monkeypatch.setattr(dash.Path, "open", no_lock)
+    with dash._page_lock("ws", wait=0) as held:
+        assert held is True
+    out, calls, ev = _page(_puck())
+    assert calls == 1 and out["layout"] == LAYOUT and "error" not in out and ev["op"] == "miss" and "result" not in ev
+
+
+def test_cli_passes_quick(gl_home, monkeypatch, capsys):
+    seen = {}
+    monkeypatch.setattr(dash, "page", lambda name, fresh, quick, **kw: seen.update(name=name, fresh=fresh, quick=quick) or {"name": name})
+    dash._cli_named_ws(["page", "ws", "--quick", "--model", "m1"])
+    assert seen == {"name": "ws", "fresh": False, "quick": True}
+    dash._cli_named_ws(["page", "ws"])
+    assert seen == {"name": "ws", "fresh": False, "quick": False}
+
+
+# ---- ordering: an older run never overwrites a newer layout; a real single flight; a cancel doesn't lose the design
+
+
+def test_a_run_with_older_facts_never_overwrites_a_newer_layout(gl_home, monkeypatch):
+    """This run's facts are older than the layout another run wrote while this one waited on the lock (the app's build saw
+    the step move on): it keeps that layout rather than designing from what it saw."""
+    newer = {"v": dash.PAGE_V, "key": dash.page_key(_puck(step="merge")), "parts": dash.page_parts(_puck(step="merge")),
+             "at": dash.time.time() + 60, "designed": 9, "layout": LAYOUT | {"wide": None, "tiles": [{"widget": "note"}]}}
+
+    @contextlib.contextmanager
+    def newer_run_finished(name, wait=None):
+        dash._write_json(_cache_file(), newer)
+        yield True
+    monkeypatch.setattr(dash, "_page_lock", newer_run_finished)
+    out, calls, ev = _page(_puck(step="review"))
+    assert calls == 0 and out["designed"] == 9 and (ev["op"], ev["result"]) == ("miss", "shared")
+    assert json.loads(_cache_file().read_text()) == newer and "at" not in out
+    newer["at"] = 0  # a layout from facts older than this run's: designed again over it
+    _, calls, ev = _page(_puck(step="review"))
+    assert calls == 1 and json.loads(_cache_file().read_text())["key"] == dash.page_key(_puck(step="review"))
+    _, calls, _ = _page(_puck(step="review"), fresh=True)  # the Refresh button designs whatever the cache holds
+    assert calls == 1
+
+
+def test_two_runs_at_once_design_once(gl_home):
+    """The real lock (flock on pages/<ws>.lock), two runs at once (an open page's follow-up and the app's build): one model
+    run, and the other uses its layout."""
+    import threading
+    started, calls = threading.Event(), []
+
+    def slow_design(f, **kw):
+        calls.append(1)
+        started.set()
+        dash.time.sleep(0.6)
+        return LAYOUT
+    outs = []
+    with mock.patch.object(dash, "facts", return_value={"puck": _puck()}), mock.patch.object(dash, "design", side_effect=slow_design):
+        a = threading.Thread(target=lambda: outs.append(dash.page("ws")))
+        a.start()
+        assert started.wait(5)
+        b = threading.Thread(target=lambda: outs.append(dash.page("ws")))
+        b.start()
+        a.join(10)
+        b.join(10)
+    assert len(calls) == 1 and len(outs) == 2 and outs[0]["designed"] == outs[1]["designed"]
+    assert sorted(e.get("result", "-") for e in _events("page")) == ["-", "shared"]
+
+
+_CANCEL_CHILD = """
+import json, sys, time
+from unittest import mock
+sys.path.insert(0, sys.argv[1])
+import dash
+mark = sys.argv[2]
+def design(f, **kw):
+    open(mark, "w").close()
+    time.sleep(1.0)
+    return {"puck": None, "tiles": [], "wide": None}
+with mock.patch.object(dash, "facts", return_value={"puck": json.loads(sys.argv[3])}), mock.patch.object(dash, "design", design):
+    dash._cli_named_ws(["page", "ws"])
+"""
+
+
+def test_a_cancelled_rpc_still_writes_the_layout(gl_home, tmp_path):
+    """The app terminates the page RPC a newer post supersedes (#482): SIGTERM lands on the designing process (a local login
+    shell execs it). The model's answer still reaches the cache, so the next ask is a hit, not another model run."""
+    import os
+    import signal
+    import subprocess
+    mark = tmp_path / "designing"
+    child = subprocess.Popen([sys.executable, "-c", _CANCEL_CHILD, str(ROOT / "scripts"), str(mark), json.dumps(_puck())],
+                             env={**os.environ, "GREENLIGHT_HOME": str(gl_home)}, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        for _ in range(200):
+            if mark.exists() or child.poll() is not None:
+                break
+            dash.time.sleep(0.05)
+        assert mark.exists(), child.stderr.read().decode() if child.poll() is not None else "never designed"
+        child.send_signal(signal.SIGTERM)
+        child.stdout.close()  # the app's end of the pipe goes too
+        rc = child.wait(15)
+    finally:
+        if child.poll() is None:
+            child.kill()
+    assert rc == 0, child.stderr.read().decode()
+    assert json.loads(_cache_file().read_text())["key"] == dash.page_key(_puck())
+    assert not [e for e in _events("dash_error") + _events("uncaught")]  # a gone reader is no error
+
+
+def test_the_design_guard_restores_the_signal_handlers(gl_home):
+    """Held while designing, back after; and the model's CLI (a child) still dies on a stop: SIG_IGN would pass on to it."""
+    import signal
+    import subprocess
+    before = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP)
+    seen = []
+
+    def design(f, **kw):
+        child = subprocess.run([sys.executable, "-c", "import signal; print(int(signal.getsignal(signal.SIGTERM)), int(signal.getsignal(signal.SIGHUP)))"],
+                               capture_output=True, text=True, check=True)
+        seen.append((signal.getsignal(signal.SIGTERM), child.stdout.split()))
+        return LAYOUT
+    _page(_puck(), design=design)
+    assert seen == [(dash._hold_signal, [str(int(signal.SIG_DFL))] * 2)]
+    assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP)) == before
+
+
+def test_snapshot_built_holds_across_an_agent_turn(gl_home):
+    """The app queues a page build for a puck that isn't `built`: an agent's turn leaves a layout current, a step doesn't."""
+    row = {"id": "w1", "name": "ws", "path": "/nonexistent/ws", "project": "o/r", "goal": "g",
+           "next": {"step": "ci_green", "owner": "agent", "action": "x"}, "agent": {"state": "none", "type": None, "last": ""}, "mr": None}
+    (gl_home / "last.json").write_text(json.dumps({"ts": 1, "rows": [row]}))
+    w = {"worktreeId": "w1", "displayName": "ws", "path": row["path"], "repo": "o/r", "branch": "refs/heads/b", "comment": "g",
+         "agents": [{"state": "done", "updatedAt": 1}]}
+
+    def puck(state):
+        return dash.snapshot(live={"w1": (w, {"state": state})})["pucks"][0]
+    idle = puck("done")
+    assert idle["built"] is False
+    dash._write_json(_cache_file(), {"v": dash.PAGE_V, "sig": idle["sig"], "designed": 5, "layout": LAYOUT})  # as deployed
+    assert puck("done")["built"] is True
+    dash._write_json(_cache_file(), {"v": dash.PAGE_V, "key": dash.page_key(idle), "parts": dash.page_parts(idle), "layout": LAYOUT})
+    assert puck("done")["built"] is True
+    busy = puck("working")
+    assert busy["agent"]["state"] == "working" and busy["sig"] != idle["sig"] and busy["built"] is True
+    row["next"]["step"] = "review"
+    (gl_home / "last.json").write_text(json.dumps({"ts": 2, "rows": [row]}))
+    assert puck("done")["built"] is False

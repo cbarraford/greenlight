@@ -123,12 +123,13 @@ extension App {
                 return
             }
             let fresh = b["fresh"] as? Bool == true ? " --fresh" : ""
+            let quick = b["quick"] as? Bool == true ? " --quick" : ""  // facts now, the cached layout marked stale; the page asks again for a new one
             var out = ""
             let h = workspaceHost(name: name, fallback: winHost)
             let fbs = fallbackCLIArgs(greenlight.activeDesignFallbacks, explicit: greenlight.designFallbacks != nil)
             let slotKey = "\(ObjectIdentifier(from).hashValue):page"
             let token = beginCancelableRPC(slotKey)
-            let proc = ssh("\(pyCmd(on: h))/dash.py page \(shellQuote(name))\(fresh) --model \(shellQuote(greenlight.designModel)) --effort \(shellQuote(greenlight.designEffort))\(fbs)", on: h, onLine: { out += $0 }, onExit: { [weak self, weak from] code in
+            let proc = ssh("\(pyCmd(on: h))/dash.py page \(shellQuote(name))\(fresh)\(quick) --model \(shellQuote(greenlight.designModel)) --effort \(shellQuote(greenlight.designEffort))\(fbs)", on: h, onLine: { out += $0 }, onExit: { [weak self, weak from] code in
                 guard let self, self.isCurrentRPC(slotKey, token: token) else { return }
                 self.finishCancelableRPC(slotKey, token: token)
                 var payload: [String: Any]
