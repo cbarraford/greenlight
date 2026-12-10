@@ -593,15 +593,40 @@ from chat_norm import (
 IGNORED = re.compile(r"^\s*(no response requested\.?)?\s*$", re.I)  # empty, or the model answering only a notification
 
 
-TURN: dict[str, Any] = {}  # this process's turn, for its diag event: {harness, model, t, norm}
+TURN: dict[str, Any] = {}  # this process's turn, for its diag event: {harness, model, t, norm, turn_kind, t0, spawned, …}
+CARRY_ON = "not typed by the user: after your [console"  # the app's carry-on turn (Core.carryOn), maybe after the voice note
+
+
+def turn_diag_kind(text, compact=False, approve_ids=()):
+    """chat_turn's turn_kind token, from what started the turn: typed by the user, an approval they gave (send --approve),
+    the app's idle check-in, watch or carry-on, or a Compact. Never the text itself."""
+    if compact:
+        return "compact"
+    if approve_ids:
+        return "approval"
+    head = (text or "").lstrip()[:200]  # decisions.turn_kind's match; _turn_owned calls that itself, once, for the reply's kind
+    asks = next((k for marker, k in decisions.TURNS.items() if marker in head), None)
+    return asks or ("carry-on" if CARRY_ON in (text or "") else "typed")
+
+
+def _since(key, end=None):
+    """Seconds from TURN[key] to end (default now), or None when the turn never got there."""
+    t = TURN.get(key)
+    return None if t is None else (time.monotonic() if end is None else end) - t
 
 
 def emit(**e):
     print(json.dumps(e), flush=True)
     if e.get("e") == "done":  # one chat_turn per answered message: harness, timing, tokens, cost; never the text
+        # prep: the turn's start to the model's spawn (board, scope checks, approvals); first: spawn to its first stream line;
+        # post: the model's exit to this done. None for a part the turn never reached (no model ran, or it printed nothing).
+        spawned = TURN.get("spawned")
         diag.event("chat_turn", ok=bool(e.get("ok")), harness=TURN.get("harness"), model=TURN.get("model"),
                    context=e.get("context") if isinstance(e.get("context"), int) else None, ms=e.get("ms"),
-                   **tokens(TURN.get("norm")), secs=time.monotonic() - TURN["t"] if "t" in TURN else None)
+                   **tokens(TURN.get("norm")), secs=_since("t"), turn_kind=TURN.get("turn_kind"),
+                   prep_secs=None if spawned is None else _since("t0", spawned),
+                   first_secs=None if spawned is None or TURN.get("first") is None else TURN["first"] - spawned,
+                   post_secs=_since("exited"))
 
 
 def tokens(norm):
@@ -1002,6 +1027,7 @@ def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child):
     norm.plan_t0, norm.plan_keys, norm.running = None, None, []
     hiding, needles = guard or watch_for_attachments()
     for line in p.stdout:
+        TURN.setdefault("first", time.monotonic())  # the turn's first stream line: first_secs
         with scope_lock():
             stale = not scope_current_unlocked()
         if stale:
@@ -1120,6 +1146,7 @@ def run(cmd, engine, text, norm, check=False, guard=None, defer_done=False):
     p, birth, spawn_err = _spawn_run_proc(cmd)
     if spawn_err:
         return None, spawn_err
+    TURN.setdefault("spawned", time.monotonic())  # the turn's first model process (a retry or fallback runs another)
     stderr_buf: list[str] = []
     err_thread = _start_stderr_drain(p, stderr_buf)
 
@@ -1145,6 +1172,7 @@ def run(cmd, engine, text, norm, check=False, guard=None, defer_done=False):
         p.wait()
         err_thread.join(timeout=1.0)
     finally:
+        TURN["exited"] = time.monotonic()  # the last model process's exit: post_secs runs from here to the done
         _cleanup_run_proc(p, birth, old_handlers, _kill_child)
     return _finalize_run(p, sid, state, engine, norm, defer_done, stderr_buf)
 
@@ -1383,6 +1411,9 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
     global SCOPE_EXPECTED, SCOPE_DIR, SCOPE_TURN_TOKEN
     path = os.path.join(DIR, ACTIVE_TURN)
     token = uuid.uuid4().hex
+    for k in ("spawned", "first", "exited"):  # this turn's marks (run()), for its chat_turn event
+        TURN.pop(k, None)
+    TURN.update(t0=time.monotonic(), turn_kind=turn_diag_kind(text, compact, approve_ids))
     with scope_lock():
         birth, ready_err = _check_turn_ready_unlocked(path, model, approve_ids)
         if ready_err:

@@ -3064,3 +3064,42 @@ def test_board_note_reads_last_json_scan_timestamp_end_to_end(tmp_path, monkeypa
     assert seen["scanned"] == full_scan_ts
 
 
+
+
+def test_turn_diag_kind_names_what_started_the_turn():
+    assert chat.turn_diag_kind("what's next?") == "typed"
+    assert chat.turn_diag_kind("(Greenlight, not typed by the user: they were last in qa.)\nship it") == "typed"  # a focus note
+    assert chat.turn_diag_kind("(Greenlight's idle check-in, not typed by the user: …) suggest") == "check-in"
+    assert chat.turn_diag_kind("(Greenlight's watch, not typed by the user: these workspaces …)\n- qa") == "watch"
+    carry = "(Greenlight, not typed by the user: after your [console: …] they typed in qa's terminal, and its agent is now done"
+    assert chat.turn_diag_kind(carry) == chat.turn_diag_kind("(Voice mode: talk.) " * 40 + carry) == "carry-on"
+    assert chat.turn_diag_kind("(Greenlight, not typed by the user: they approved …)", approve_ids=("a1",)) == "approval"
+    assert chat.turn_diag_kind("/compact", compact=True) == "compact"
+    assert all(chat.diag.token(k) for k in ("typed", "check-in", "watch", "carry-on", "approval", "compact"))
+    assert "turn_kind" in chat.diag.KEYS
+
+
+def test_chat_turn_event_splits_prep_first_and_post_from_the_model_run(gl_home, tmp_path, monkeypatch, capsys):
+    for k, v in (("DIR", tmp_path), ("PIDFILE", tmp_path / "pid"), ("BGFILE", tmp_path / "bg")):
+        monkeypatch.setattr(chat, k, str(v))
+    harness = "import time; time.sleep(0.3); print('{}', flush=True); time.sleep(0.1)"
+
+    def owned(*a, **kw):  # 0.2 s of prep, the model (0.3 s to its first line), then 0.2 s after it exits
+        chat.TURN.update(harness="claude", model="haiku", t=time.monotonic())
+        time.sleep(0.2)
+        chat.run([sys.executable, "-c", harness], "claude", "", Norm(), defer_done=True)  # as _run_chat_attempt does
+        time.sleep(0.2)
+        return {"e": "done", "ok": True, "text": "ok", "context": 0, "window": None, "ms": None}
+    monkeypatch.setattr(chat, "_turn_owned", owned)
+    chat.turn("(Greenlight's watch, not typed by the user: these workspaces just started needing the user.)\n- qa", "haiku", None)
+    turns = [json.loads(x) for x in chat.diag.path().read_text().splitlines() if json.loads(x)["kind"] == "chat_turn"]
+    assert len(turns) == 1 and turns[0]["turn_kind"] == "watch" and "dropped" not in turns[0], turns
+    t = turns[0]
+    assert 0.2 <= t["prep_secs"] < 5 and 0.3 <= t["first_secs"] < 5 and 0.2 <= t["post_secs"] < 5, t
+    assert t["prep_secs"] + t["first_secs"] + t["post_secs"] <= t["secs"] + 0.05, t
+    # a turn refused before any model ran has no split, and the next turn doesn't inherit the last one's marks
+    (tmp_path / chat.ACTIVE_TURN).write_text(json.dumps({"id": "x", "pid": os.getpid(), "birth": chat.auto.process_start(os.getpid())}))
+    chat.turn("hello", "haiku", None)
+    last = [json.loads(x) for x in chat.diag.path().read_text().splitlines()][-1]
+    assert last["kind"] == "chat_turn" and last["turn_kind"] == "typed" and last["ok"] is False, last
+    assert not {"prep_secs", "first_secs", "post_secs"} & set(last), last
