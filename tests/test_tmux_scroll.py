@@ -262,6 +262,7 @@ def test_a_drag_selects_even_when_the_app_asked_for_the_mouse(pane, tmp_path):
     pane.send(press(1, 5) + drag(3, 6))
     pane.send(release(3, 6))  # the page posts each report as the mouse moves: never all in one read
     assert copied(pane).removesuffix("\n") == "12\n13", "the selection is tmux's (3.4's vi adds the newline; the page drops it)"
+    let_go(pane)  # else copy-mode eats the ^D and od never writes
     pane.send(b"\x04", 0.8)
     assert "[" not in got.read_text().replace("0000000", ""), "the app saw no clicks or drags"
 
@@ -304,6 +305,7 @@ def test_a_released_selection_stays_till_a_click_or_a_key_and_the_wheel_leaves_i
     assert held.startswith("1 1 "), "released: still tmux's copy-mode, the selection drawn"
     assert len(copied(pane).splitlines()) == 4, "and copied"
     pane.send(UP * 3 + DOWN * 1)
+    assert pane.fmt("#{scroll_position}") == "2"
     assert pane.fmt(sel) == held, "the wheel scrolls; the selection's end stays put (stopped)"
     pane.out = b""
     pane.send(press(1, 10) + drag(4, 11))
@@ -333,7 +335,18 @@ def test_greenlight_s_own_send_gets_through_a_kept_selection(pane, tmp_path, mon
         assert pane.fmt("#{pane_in_mode}") == "0", "the send left copy-mode first"
         shown = pane.tmux("capture-pane", "-p", "-t", "s1")
         assert ("sent-brief\n$" in shown) if enter else shown.rstrip().endswith("$ x"), shown[-200:]
-        pane.send(b"\x15")  # ⌃U: the menu pick's x off the line
+        pane.send(b"\x15")  # ⌃U: a clean line for the next pass
+    # to another agent's pane, scrolled up in copy-mode, while this one keeps a selection: the cancel is the other's alone
+    # (a command `if -t` runs goes to the server's current pane: here this one, its client attached)
+    pane.tmux("new-session", "-d", "-s", "other", "sh")
+    pane.tmux("copy-mode", "-t", "other")
+    pane.send(press(1, 5) + drag(3, 6) + drag(3, 8))
+    pane.send(release(3, 8))
+    ade_basement.send(pane.tmux("display", "-p", "-t", "other", "#{pane_id}"), "echo to-other", True)
+    pane.pump(0.8)
+    assert pane.tmux("display", "-p", "-t", "other", "#{pane_in_mode}") == "0", "the other left copy-mode"
+    assert pane.fmt("#{pane_in_mode} #{selection_present}") == "1 1", "this one's selection is still kept"
+    assert "to-other" in pane.tmux("capture-pane", "-p", "-t", "other")
 
 
 BADGE = re.compile(rb"\[\d+/\d+\]")  # copy-mode's position indicator, top right

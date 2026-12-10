@@ -936,6 +936,7 @@ function newPane(tab, cmd, session = sid()){
     });
     t.onData(d => {
       p.restoredResume = null; p.promptAt = null;
+      if (p.kept && d === "\x1b") return dropKept(p);  // Esc clears a kept selection; it doesn't interrupt the app too
       if (!p.dead) return post({cmd: "in", id, d: leaveHist(p, d)});
       reconnect(p, true); render();
     });
@@ -988,7 +989,7 @@ const clampCell = (t, [x, y]) => [Math.max(1, Math.min(t.cols, x)), Math.max(1, 
 function tmuxDrag(p, e){
   const t = p.t; p.dragged = false;
   if (e.button || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || p.dead || !tmuxMouse(p) || t.getViewportY() > 0) {
-    if (!e.button) dropKept(p);  // a ⇧- or ⌘-click is done with it too (a right-click, for a menu, isn't)
+    if (!e.button) dropKept(p);  // any other left click is done with it too (⇧, ⌘, ⌃'s menu); a right-click's menu isn't
     return;
   }
   const [x0, y0] = clampCell(t, cellAt(t, e)), edge = y0 === 1 || y0 === t.rows, send = d => post({cmd: "in", id: p.id, d});

@@ -2395,6 +2395,10 @@ test("a released drag's selection stays: kept in tmux's copy-mode till a click i
   assert.deepEqual((await ins()).slice(n), [EXIT], "a second click: nothing kept, nothing sent");
   await page.keyboard.press("Meta+c");
   assert.equal((await copies()).length, 2, "⌘C with nothing kept or selected copies nothing");
+  await drag(); n = (await ins()).length; await page.keyboard.press("Escape");
+  assert.deepEqual((await ins()).slice(n), [EXIT], "Esc clears it, and only that: a running agent isn't interrupted");
+  await page.keyboard.press("Escape");
+  assert.equal((await ins()).pop(), "\x1b", "nothing kept: Esc is the app's");
   await drag(); await page.evaluate(() => cur.focus.t.input("q", true));
   assert.equal((await ins()).pop(), EXIT + "q", "a key lets it go first, then reaches the app");
   assert.equal(await t("p.kept"), null);
@@ -2422,8 +2426,7 @@ test("a kept selection keeps the cursor off wherever tmux's copy cursor goes (th
   const n = (await ins()).length;
   await page.mouse.click(...at(10, 3));
   assert.deepEqual((await ins()).slice(n), ["\x1b[<93;1;1M"], "a click: done with it");
-  await feed("\x1b[7;3H"); await frame();  // tmux's cancel
-  assert.equal(await t("p.kept === null && p.noCursor !== true"), true, "the cursor is drawn again, off the drag's cells");
+  assert.equal(await t("p.kept === null && p.noCursor !== true"), true, "let go: the cursor is off only the drag's cells now, 2 s at most (#459's test draws it)");
 });
 
 test("tmux's copies: one per release, a late one each; a malformed or empty OSC 52 ahead of one loses nothing", async page => {
