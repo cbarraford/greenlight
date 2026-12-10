@@ -166,7 +166,14 @@ def drag_and_double_click(ui, target):
           const d = cv.getContext('2d').getImageData(Math.round(6 * m.width * k), Math.round({rows[2] - 1} * m.height * k), Math.floor(5 * m.width * k), Math.floor(m.height * k)).data;
           for (let j = 0; j < d.length; j += 4) {{ const c = d[j] + ',' + d[j + 1] + ',' + d[j + 2]; seen[c] = (seen[c] || 0) + 1 }}
           return {{bar: Object.entries(seen).sort((a, b) => b[1] - a[1])[0][0], px: Array.from(d)}} }})()"""
-        return ui.eval(target, js)["result"]
+        diagnostic = "(function () { try { return " + js + """; } catch (error) {
+          const canvas = cur.focus.t.renderer.getCanvas(), rect = canvas.getBoundingClientRect();
+          return {error: String(error), width: canvas.width, height: canvas.height,
+                  cssWidth: rect.width, cssHeight: rect.height, scale: devicePixelRatio};
+        } })()"""
+        result = ui.eval(target, diagnostic)
+        assert result["ok"] and "error" not in result["result"], result
+        return result["result"]
 
     mark(1, rows[1])
     try:
