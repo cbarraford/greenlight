@@ -54,6 +54,16 @@ def test_free_text_dropped_and_token_fields_kept(diag_env):
     assert diag.event("probe", name_h="not-a-hash") is None and _events()[-1].get("dropped") == 1  # _h keys take only h()'s output
 
 
+def test_app_pane_open_why_and_bridge_lifecycle_fields_survive_clean():
+    # The app's pane_open `why` and `bridge` lifecycle events are re-cleaned when diag.py reads app.jsonl
+    for why in ("bridge", "no_bridge", "not_ready", "cooldown", "no_scripts", "wd_fallback", "wd_fail", "exit_before_prompt"):
+        rec = {"kind": "pane_open", "name": "direct", "host_kind": "remote", "fallback": False, "why": why, "secs": 75.03}
+        assert diag.clean(rec) == rec, why
+    life = {"kind": "bridge", "did": "died", "host_kind": "remote", "reason": "exit", "rc": 255, "secs": 4.2,
+            "was_ready": False, "draining": False, "panes": 2}
+    assert diag.clean(life) == life
+    assert diag.clean({"why": "lost the route to some.host"}) == {"dropped": 1}
+
 def test_salted_hashes_and_permissions(diag_env):
     a = diag.h("ws-1")
     assert a == diag.h("ws-1") != diag.h("ws-2")

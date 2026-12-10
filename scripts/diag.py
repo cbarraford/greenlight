@@ -56,7 +56,7 @@ HASH = re.compile(r"[0-9a-f]{10}")
 KEYS = {"kind", "comp", "v", "run", "tool", "sub", "err", "msg_class", "op", "name", "gate", "verdict", "provider",
         "harness", "model", "status", "engine", "did", "reason", "cmd", "page", "to", "forge", "ade", "step", "owner",
         "state", "on", "verb", "host_kind", "macos", "phase", "ping_kind", "role", "check", "outcome", "draw", "by", "card",
-        "source", "tier", "runner", "guard", "result"}
+        "source", "tier", "runner", "guard", "result", "why"}
 # Built-in lifecycle / orchestrator step tokens allowed verbatim under `step`; custom stage names go hashed in `step_h`.
 STEPS = frozenset({"mr_open", "ci_green", "no_conflicts", "verified", "review_bot", "milestone", "ready", "threads",
                    "approved", "merge", "plan", "parked", "automation", "goal", "freeform", "review", "done", "error",

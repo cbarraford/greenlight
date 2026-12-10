@@ -222,8 +222,10 @@ final class SshMux {
          "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30"] + devArgs + ["--", host, remoteCmd]
     }
 
+    /// ConnectTimeout bounds a connect on a dead route (wake, roam) at 10 s instead of macOS's 75 s TCP keepinit,
+    /// so the exit 255 reaches the page's reconnect backoff (terminal.html `exited`), which may land on the bridge.
     static func directArgs(host: String, devArgs: [String], remoteCmd: String) -> [String] {
-        ["-qt", "-o", "ControlMaster=no", "-o", "ControlPath=none",
+        ["-qt", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ConnectTimeout=10",
          "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"] + devArgs + ["--", host, remoteCmd]
     }
 
@@ -417,6 +419,7 @@ final class TermBridgePool {
         let reader: PipeReader
         let writeQ = DispatchQueue(label: "greenlight.termbridge.write")
         var ready = false, wasReady = false, closed = false
+        let startedAt = Date()
         private var qClosed = false
         var panes = [String: PaneHooks]()
         init(host: String, proc: Process, inHandle: FileHandle, reader: PipeReader) {
@@ -457,6 +460,26 @@ final class TermBridgePool {
     var onMetrics: ((String, [String: Any]) -> Void)?
 
     static func hostKey(_ h: String) -> String { isLocalHost(h) ? "local" : h }
+
+    /// A `pane_open` `why` token: why a pane can't open on its host's bridge right now.
+    static func skipReason(exists: Bool, ready: Bool, cooldownUntil: Date?, now: Date) -> String {
+        if exists { return ready ? "ready" : "not_ready" }
+        if let until = cooldownUntil, now < until { return "cooldown" }
+        return "no_bridge"
+    }
+
+    /// Read before `warm` / `open`, which call `ensure()` and would turn `no_bridge` into `not_ready`.
+    func skipReason(on targetHost: String) -> String {
+        let key = Self.hostKey(targetHost)
+        return Self.skipReason(exists: bridges[key] != nil, ready: bridges[key]?.ready == true, cooldownUntil: cooldown[key], now: Date())
+    }
+
+    /// The `bridge` lifecycle event: tokens and numbers only, never the host.
+    private static func lifecycle(_ did: String, key: String, bridge b: Bridge? = nil, _ extra: [String: Any] = [:]) {
+        var f: [String: Any] = ["did": did, "host_kind": key == "local" ? "local" : "remote"]
+        if let b { f["secs"] = (Date().timeIntervalSince(b.startedAt) * 1000).rounded() / 1000 }
+        Diag.event("bridge", f.merging(extra) { cur, _ in cur })
+    }
 
     static func isBase64(_ s: String) -> Bool {
         !s.isEmpty && s.utf8.allSatisfy { b in
@@ -548,6 +571,7 @@ final class TermBridgePool {
                             guard isActive else { continue }
                             b.ready = true; b.wasReady = true
                             self.cooldown[b.host] = nil
+                            Self.lifecycle("ready", key: b.host, bridge: b)
                             b.send(["op": "config", "tmux_opts": App.tmuxOpts, "hooks": App.paneRecorderHooks(for: b.host),
                                     "tmux_mark": "\u{1b}]6973;greenlight-tmux\u{07}", "run_mark": "\u{1b}]6973;greenlight-run\u{07}"])
                             if let cwd = self.lastWarmCwd[b.host] { b.send(["op": "warm", "cwd": cwd]) }
@@ -581,9 +605,11 @@ final class TermBridgePool {
             reader.cancel()
             try? inPipe.fileHandleForWriting.close()
             cooldown[key] = Date().addingTimeInterval(Self.unsupportedCooldown)
+            Self.lifecycle("cooldown", key: key, ["reason": "spawn"])
             return
         }
         bridges[key] = b
+        Self.lifecycle("start", key: key)
     }
 
     func isReady(on targetHost: String) -> Bool {
@@ -665,6 +691,7 @@ final class TermBridgePool {
         let key = Self.hostKey(targetHost)
         guard let b = bridges.removeValue(forKey: key) else { return }
         let active = b.panes
+        Self.lifecycle("fail", key: key, bridge: b, ["panes": active.count])
         b.panes.removeAll()
         for id in active.keys where paneBridge[id] === b { paneBridge[id] = nil }
         b.shutdown()
@@ -681,6 +708,7 @@ final class TermBridgePool {
         var toEnsure = Set<String>()
         for (key, b) in Array(bridges) where key != "local" {
             bridges[key] = nil
+            Self.lifecycle("retire", key: key, bridge: b, ["panes": b.panes.count])
             if b.panes.isEmpty {
                 b.shutdown()
             } else {
@@ -718,6 +746,8 @@ final class TermBridgePool {
         }
         b.shutdown()
         let active = b.panes
+        Self.lifecycle("died", key: b.host, bridge: b,
+                       ["rc": Int(b.proc.terminationStatus), "was_ready": b.wasReady, "draining": !wasActive, "panes": active.count])
         b.panes.removeAll()
         for id in active.keys where paneBridge[id] === b { paneBridge[id] = nil }
         // Unexpected bridge death is always connection-lost (255), never normal exit (0):
@@ -730,6 +760,7 @@ final class TermBridgePool {
             scheduleReconnect(b.host)
         } else {
             cooldown[b.host] = Date().addingTimeInterval(Self.unsupportedCooldown)
+            Self.lifecycle("cooldown", key: b.host, bridge: b, ["reason": "exit"])
         }
     }
 

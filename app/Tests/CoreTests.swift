@@ -2309,6 +2309,24 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               dirLaunch.exe == "/usr/bin/ssh" && dirLaunch.args.contains("ControlPath=none")
               && dirLaunch.args.contains("ControlMaster=no") && (dirLaunch.args.last ?? "").hasPrefix("exec sh -c "))
 
+        let dArgs = SshMux.directArgs(host: "box", devArgs: ["-o", "ProxyCommand=nc -U x"], remoteCmd: "exec sh -c true")
+        let ctIdx = dArgs.firstIndex(of: "ConnectTimeout=10")
+        check("sshMux: directArgs bounds the connect at 10 s (not macOS's 75 s) and keeps -qt, keepalives and devArgs",
+              dArgs.first == "-qt" && ctIdx != nil && ctIdx.map { dArgs[$0 - 1] == "-o" } == true
+              && dArgs.contains("ServerAliveInterval=15") && dArgs.contains("ServerAliveCountMax=3")
+              && dArgs.contains("ProxyCommand=nc -U x") && Array(dArgs.suffix(3)) == ["--", "box", "exec sh -c true"]
+              && !dArgs.contains("BatchMode=yes"))
+
+        let now = Date()
+        check("termBridge: skipReason names why a pane opens without the bridge",
+              TermBridgePool.skipReason(exists: false, ready: false, cooldownUntil: nil, now: now) == "no_bridge"
+              && TermBridgePool.skipReason(exists: true, ready: false, cooldownUntil: nil, now: now) == "not_ready"
+              && TermBridgePool.skipReason(exists: true, ready: true, cooldownUntil: nil, now: now) == "ready"
+              && TermBridgePool.skipReason(exists: false, ready: false, cooldownUntil: now + 30, now: now) == "cooldown"
+              && TermBridgePool.skipReason(exists: false, ready: false, cooldownUntil: now - 1, now: now) == "no_bridge"
+              && TermBridgePool.skipReason(exists: true, ready: false, cooldownUntil: now + 30, now: now) == "not_ready"
+              && delegate.termBridge.skipReason(on: "box") == "no_bridge")
+
         check("paneRecorderHooks: skips pipe-pane on gl-warm-* standby sessions until claimed",
               hooks.allSatisfy { $0.contains("gl-warm-*") })
 
