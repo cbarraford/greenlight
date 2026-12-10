@@ -240,6 +240,30 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && sharedFrame(mainScr, min: NSSize(width: 801, height: 520)) == mainScr
           && sharedFrame(NSRect(x: 1400, y: 30, width: 300, height: 160), min: NSSize(width: 801, height: 520), in: mainScr) == NSRect(x: mainScr.maxX - 801, y: mainScr.minY, width: 801, height: 520)  // grown at a corner: back on its screen
           && sharedFrame(NSRect(x: 1400, y: 30, width: 900, height: 600), min: NSSize(width: 801, height: 520), in: mainScr) == NSRect(x: 1400, y: 30, width: 900, height: 600))  // not grown: left where you put it
+    do {  // two full-screen floors on two monitors, each one's floor switch making a share: the first guest, still up, isn't left bare
+        let app = App(), look = ChromeLook()
+        func floor(_ at: String) -> FloorWindow {
+            let w = FloorWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600), styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                                backing: .buffered, defer: false)
+            w.isReleasedWhenClosed = false
+            let s = FloorState(); s.at = at; s.project = at
+            floorBar(w, Floors(s: s, look: look, go: { _ in })); return w
+        }
+        let hostA = floor("greenlight"), guestA = floor("basement"), hostB = floor("greenlight"), guestB = floor("basement")
+        let bar = { (w: NSWindow) in w.standardWindowButton(.closeButton)?.superview?.superview }
+        let barState = { (w: NSWindow) in app.floorViews(w).map { ($0.bar.rootView.s, $0.chip.rootView.s) } }
+        let hostAOwn = barState(hostA)
+        app.joinShare(guestA, host: hostA); guestA.orderFront(nil)
+        let bareA = guestA.guest && bar(guestA)?.isHidden == true && guestA.styleMask.contains(.fullSizeContentView)
+            && barState(hostA)?.0 === barState(guestA)?.0
+        app.joinShare(guestB, host: hostB)
+        let backA = guestA.isVisible && !guestA.guest && bar(guestA)?.isHidden == false && !guestA.styleMask.contains(.fullSizeContentView)
+            && barState(hostA)?.0 === hostAOwn?.0 && barState(hostA)?.1 === hostAOwn?.1
+        let bareB = guestB.guest && bar(guestB)?.isHidden == true && app.fsShare?.guest === guestB
+        app.leaveShare(); for w in [hostA, guestA, hostB, guestB] { w.orderOut(nil) }
+        check("windows: a share taken over by another monitor's gives its guest, still up, its own title bar back (bare first \(bareA), back \(backA), new one bare \(bareB))",
+              bareA && backA && bareB)
+    }
     check("dwim: only words dwim.py knows leave the Chief path", dwimCandidate("park the two auth ones") && dwimCandidate("Kick off CI fixes on the red ones")
           && dwimCandidate("hold #42") && dwimCandidate("don't merge #42") && dwimCandidate("unpark billing") && dwimCandidate("fix the merge conflicts on search")
           && dwimCandidate("fix for CI #42") && dwimCandidate("put #42 on ice")
