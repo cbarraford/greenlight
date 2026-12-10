@@ -4551,49 +4551,77 @@ def grouped_moot(names, asked, rows):
     return True
 
 
-def stuck_moot(key, rec, row):
+def _asked_fork(card, key):
+    """(sig, verdict) of the card's 'ask the user' fork verdict that asked `key`, or (None, None)."""
+    import orchestrate  # noqa: PLC0415
+    forks = card.get("forks") if isinstance(card.get("forks"), dict) else {}
+    return next(((s, v) for s, v in forks.items()
+                 if isinstance(v, dict) and v.get("ping_key") == key and v.get("choice") == orchestrate.FORK[-1]), (None, None))
+
+
+def _moved_to(asked, now):
+    """Why the situation `now` ("step@sha") isn't the one `asked` was, or ""."""
+    (a_step, _, a_sha), (n_step, _, n_sha) = asked.partition("@"), now.partition("@")
+    if a_sha and n_sha and a_sha != n_sha:
+        return f"situation changed: new head {n_sha[:12]}"
+    return f"situation changed: {n_step}" if a_step and n_step and a_step != n_step else ""
+
+
+def stuck_moot(key, rec, row, card):
     """Why an agent-stuck question (`@stuck:`, orchestrate's fork 'ask the user') no longer applies, or "". It was asked about
-    an idle agent at one step@sha (its decision record's); once this scan's row has moved on, the dashboard would otherwise
-    keep reading "Needs you" while nothing waits (2026-12-10: three rows, their agents re-dispatched and working). Moved on:
-    a new head or step, an agent working on it again, or a dispatch since it was asked. A forge blip (an error row) says
-    nothing; a dirty-ahead question is about the tree, which orchestrate rechecks, so only a new head or step closes it."""
-    since, nxt = rec.get("ts"), (row or {}).get("next") or {}
-    if not row or not _is_num(since) or row.get("_stale_forge") or nxt.get("step") == "error":
+    an idle agent at one situation, step@sha: its fork verdict's sig (orchestrate.sig, the identity the tick asked on), else
+    its decision record's. Once this scan's row has moved on, the dashboard would otherwise keep reading "Needs you" while
+    nothing waits (2026-12-10: three rows, their agents re-dispatched and working). Moved on: a new head or step, its agent
+    working again (the screen proves it, as remember_ask needs), or a launch since it was asked. A row whose facts a blip left
+    unread says nothing; a dirty-ahead question is about the tree, which orchestrate rechecks, so only a new head closes it."""
+    since, nxt, mr = rec.get("ts"), (row or {}).get("next") or {}, (row or {}).get("mr") or {}
+    if not row or not _is_num(since) or row.get("_stale_forge") or row.get("_mr_inconclusive") or nxt.get("step") == "error" \
+            or not mr.get("sha"):
         return ""
-    sha = (row.get("mr") or {}).get("sha")
-    if rec.get("sha") and sha and sha != rec["sha"]:
-        return f"situation changed: new head {sha[:12]}"
-    if rec.get("step") and nxt.get("step") and nxt["step"] != rec["step"]:
-        return f"situation changed: {nxt['step']}"
+    fork_sig, _ = _asked_fork(card, key)
+    if fork_sig and "@" in fork_sig:
+        import orchestrate  # noqa: PLC0415
+        moved = _moved_to(fork_sig, orchestrate.sig(row))
+    else:
+        moved = _moved_to(f"{rec.get('step') or ''}@{rec.get('sha') or ''}", f"{nxt.get('step') or ''}@{mr['sha']}")
     if key.endswith(":dirty-ahead"):
-        return ""
-    if (row.get("agent") or {}).get("state") == "working":  # asked only while its agent sat idle: someone set it going again
-        return "an agent is working on it again"
-    import ws_state  # noqa: PLC0415
-    card = ws_state.load(row["card"]) if row.get("card") and ws_state.path(row["card"]).exists() else {}
-    if any(isinstance(d, dict) and _is_num(d.get("ts")) and d["ts"] > since for d in card.get("dispatches") or []):
+        return moved if "new head" in moved else ""
+    if moved:
+        return moved
+    ag = row.get("agent") or {}
+    screen = ag.get("screen")
+    screen = screen if isinstance(screen, dict) else {}
+    prob = screen.get("prob")
+    if ag.get("state") == "working" and screen.get("state") == "working" and isinstance(prob, (int, float)) and prob >= SURE:
+        return "an agent is working on it again"  # asked only while its agent sat idle: someone set it going again
+    if any(isinstance(d, dict) and not d.get("pending") and _is_num(d.get("ts")) and d["ts"] > since for d in card.get("dispatches") or []):
         return "dispatched again since it was asked"
     return ""
 
 
-def drop_asked_fork(row, key):
-    """The card's 'ask the user' verdict that asked `key`: dropped with its question, so the row isn't held as the user's
-    (asking_holds) on a question that's gone, and the tick judges the step afresh if the agent stops on it again."""
-    if not row.get("card"):
-        return
-    import orchestrate  # noqa: PLC0415
-    import ws_state  # noqa: PLC0415
-    with contextlib.suppress(Exception), ws_state.lock():
-        card = ws_state.load(row["card"])
-        forks = card.get("forks") if isinstance(card.get("forks"), dict) else {}
-        drop = [s for s, v in forks.items() if isinstance(v, dict) and v.get("ping_key") == key and v.get("choice") == orchestrate.FORK[-1]]
-        if drop:
-            card["forks"] = {s: v for s, v in forks.items() if s not in drop}
+def close_moot_stuck(key, rec, row):
+    """Close `key` when stuck_moot says it no longer applies, and drop the card's fork verdict that asked it, so the row isn't
+    held as the user's (asking_holds) on a question that's gone and the tick judges the step afresh if the agent stops on it
+    again. Runs inside keep()/keep_rows(), under their ws_state.lock(): it loads and saves the card without taking it again
+    (a second flock on a new fd would wait on this process forever). Fails open: the question stays as it was."""
+    try:
+        import ws_state  # noqa: PLC0415
+        card = ws_state.load(row["card"]) if row and row.get("card") and ws_state.path(row["card"]).exists() else {}
+        why = stuck_moot(key, rec, row, card)
+        if not why:
+            return
+        if (s := _asked_fork(card, key)[0]) is not None:
+            card["forks"] = {k: v for k, v in card["forks"].items() if k != s}
             ws_state.save(card)
+    except Exception as e:  # noqa: BLE001 - a scan never fails on closing a question
+        diag.event("close_stale", op="stuck", err=type(e).__name__)
+        return
+    resolve(key, why)
 
 
 def close_stale(rows):
-    """Questions about a workspace close once it's gone or no longer waiting on me (an agent-stuck one: stuck_moot)."""
+    """Questions about a workspace close once it's gone or no longer waiting on me (an agent-stuck one: stuck_moot). Called by
+    keep()/keep_rows() under ws_state.lock()."""
     open_pings = pinged()
     if not open_pings:
         return
@@ -4624,9 +4652,8 @@ def close_stale(rows):
             names = stuck_ids.get(key) or stuck_ws.get(key, [])
             if names and not any(name in by_key for name in names):
                 resolve(key, "workspace removed")
-            elif (rec := stuck_recs.get(key)) and (why := stuck_moot(key, rec, by_key.get(rec.get("worktree_id")))):
-                resolve(key, why)
-                drop_asked_fork(by_key[rec["worktree_id"]], key)
+            elif rec := stuck_recs.get(key):
+                close_moot_stuck(key, rec, by_key.get(rec.get("worktree_id")))
             continue
         if key.startswith("@undo:"):
             names = undo_ws.get(key, [])
