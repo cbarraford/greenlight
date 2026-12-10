@@ -1074,7 +1074,7 @@ function newPane(tab, cmd, session = sid(), from){  // from: the pane whose live
   t.focus = () => { if (!t.element) return; t.element.focus(); const was = document.activeElement; setTimeout(() => { if ([was, document.body].includes(document.activeElement)) t.element?.focus() }) };
   const fit = new GhosttyWeb.FitAddon();
   t.loadAddon(fit);
-  const p = {id, session, t, fit, box, head, tab, title: "", bell: false, dec: new TextDecoder(), ...from ? {from} : {}};
+  const p = {id, session, t, fit, box, head, tab, title: "", bell: false, dec: new TextDecoder()};
   panes.set(id, p); (tab._panes ||= []).push(p); box._p = p;
   box.addEventListener("mousedown", () => { if (p.tab.focus !== p) focusPane(p) });
   head.addEventListener("mousedown", e => paneDrag(e, p));  // a split pane by its header to the strip: its own tab again
@@ -1105,7 +1105,7 @@ function newPane(tab, cmd, session = sid(), from){  // from: the pane whose live
     // macOS holds 1024 bytes and drops the rest, Enter too. Longer (an agent's brief): the pane's session runs it (paneCmd's run),
     // sent again by a reconnect until paneCmd says it has it (RUN_MARK).
     if (cmd && new TextEncoder().encode(cmd).length > 1000) p.run = cmd;
-    post(openMsg(p)); delete p.from;  // only its first open: a reconnect or restore attaches its own session
+    post({...openMsg(p), ...from ? {from} : {}});  // only its first open: a reconnect attaches its own session
     if (cmd && !p.run) post({cmd: "in", id, d: cmd + "\r"});
   }};
 }
@@ -1367,7 +1367,7 @@ function reconnect(p, manual){
   p.aliveT = setTimeout(() => { if (panes.has(p.id) && !p.dead) p.reconnN = 0 }, 5000);  // stable connection resets backoff (not ssh stderr)
   post(openMsg(p));
 }
-function openMsg(p){ return {cmd: "open", id: p.id, session: p.session, ws: p.tab.ws, cols: p.t.cols, rows: p.t.rows, ...p.run ? {run: p.run} : {}, ...p.from ? {from: p.from} : {}} }
+function openMsg(p){ return {cmd: "open", id: p.id, session: p.session, ws: p.tab.ws, cols: p.t.cols, rows: p.t.rows, ...p.run ? {run: p.run} : {}} }
 // a new shell (⌘T, ⌘D, the + and split buttons, the menus, the palette) in the workspace you're in starts in the folder its pane
 // is in now (the host asks tmux for that session's pane_current_path; none, or another host: the workspace's own folder, as before).
 // Another workspace's tab, an agent's command or an attach to a running session starts where it always has.

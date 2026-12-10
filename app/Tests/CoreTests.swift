@@ -2152,10 +2152,13 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           attach.contains("unset TMUX; printf") && attach.contains("new-session -A -s 'mc-agent'")
           && attach.contains("set -g status off") && !attach.contains("attach -r"))
     check("pane: a plain shell cds itself into the folder, as tmux skips -c once its server's own cwd is gone",
-          attach.hasSuffix(" " + shellQuote("cd '") + "\"$PWD\"" + shellQuote("' 2>/dev/null || cd; ") + shellQuote("exec $SHELL -l")))
+          attach.hasSuffix(" " + shellQuote("cd '") + "\"$q\"" + shellQuote("' 2>/dev/null || cd; ") + shellQuote("exec $SHELL -l"))
+          && attach.contains(#"q=$(printf %s "$PWD" | sed "s/'/'\\\\''/g"); "#))
     let beside = delegate.paneCmd(session: "mc-new", cwd: "/w/agent", on: "local", from: "mc-src")
-    check("pane: a new tab or split beside a pane (from) asks tmux for that pane's folder after the workspace's cd, before tmux starts; a bad name asks nothing",
-          beside.contains("cd '/w/agent' 2>/dev/null || cd; d=$(\(App.tmux) display-message -p -t '=mc-src:' '#{pane_current_path}' 2>/dev/null)")
+    let ask = beside.range(of: "d=$(\(App.tmux) display-message -p -t '=mc-src:' '#{pane_current_path}' 2>/dev/null)")
+    let guardAt = beside.range(of: "tmux_server.py ensure"), startAt = beside.range(of: "unset TMUX; printf")
+    check("pane: a new tab or split beside a pane (from) asks tmux for that pane's folder past ensure's guard (a deaf server is never asked), before tmux starts; a bad name asks nothing",
+          ask != nil && guardAt != nil && startAt != nil && guardAt!.upperBound < ask!.lowerBound && ask!.upperBound <= startAt!.lowerBound
           && beside.components(separatedBy: "display-message").count == 2 && !attach.contains("display-message")
           && App.inheritCd(from: "") == "" && App.inheritCd(from: "x; rm -rf ~") == "" && App.inheritCd(from: "mc-a b") == "")
     check("pane: closing a tab ends its own tmux session, never an agent's it attached (keep) nor one another pane shows",
@@ -2176,7 +2179,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     // pane's interactive zsh reads an empty ZDOTDIR (a $SHELL that isn't zsh still reads its own rc), not the runner's dotfiles: on the CI Mac oh-my-zsh's due update
     // (prompt mode) took its lock and waited on "update? [Y/n]" in the pane's silent tty, so the run never ran (2026-12-10).
     do {
-        let dir = NSTemporaryDirectory() + "gl-unit-run-\(getpid())", out = dir + "/got", tmp = dir + "/tmp", zdot = dir + "/zdot"
+        let dir = NSTemporaryDirectory() + "gl-unit-run-\(getpid())-it's", out = dir + "/got", tmp = dir + "/tmp", zdot = dir + "/zdot"  // the pane's own cd must escape the quote
         let sock = "tmux -L \(shellQuote("gl-unit-run-\(getpid())")) -f /dev/null"
         let login = { (cmd: String) -> Int32 in
             let p = Process(); p.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh")
@@ -2231,7 +2234,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             }
             let inherited = at("mc-unit-src"), fallback = at("mc-unit-gone")
             check("pane: beside a pane in another folder the new shell starts there (\(inherited)); beside a session this host lacks, in the workspace's (\(fallback))",
-                  inherited.hasSuffix("/gl-unit-run-\(getpid())/deep") && fallback.hasSuffix("/gl-unit-run-\(getpid())"))
+                  inherited.hasSuffix("/gl-unit-run-\(getpid())-it's/deep") && fallback.hasSuffix("/gl-unit-run-\(getpid())-it's"))
         }
         _ = login("\(sock) kill-server 2>/dev/null")
         check("pane: the long-run check's tmux server is gone", [1, 127].contains(login("\(sock) has-session 2>/dev/null")))  // not -1: couldn't ask

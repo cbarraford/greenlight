@@ -1099,6 +1099,9 @@ def test_open_from_a_pane_starts_in_its_live_folder(tmp_path):
         assert _pane_path(sock, "mc-other") == os.path.realpath(ws), "no such session on this host: the workspace's folder"
         _open_and_wait(proc, {"id": "0:4", "session": "mc-bad", "cwd": str(ws), "from": "x; rm -rf /"})
         assert _pane_path(sock, "mc-bad") == os.path.realpath(ws), "an invalid from is ignored"
+        sub.rmdir()  # the source pane's folder is deleted under it (Linux tmux says "<path> (deleted)")
+        _open_and_wait(proc, {"id": "0:5", "session": "mc-gone", "cwd": str(ws), "from": "mc-src"})
+        assert _pane_path(sock, "mc-gone") == os.path.realpath(ws), "a folder that's gone: the workspace's, not ~"
         deadline = time.monotonic() + 3.0
         while not any(s.startswith("gl-warm-") for s in _tmux_sessions(sock)) and time.monotonic() < deadline:
             time.sleep(0.05)

@@ -907,7 +907,7 @@ class TermBridge:
         # a new shell beside a pane (`from`, its session) starts in that pane's live folder; none here or gone: the workspace's
         src = valid_session(msg.get("from"))
         live_dir = self.pool.pane_cwd(src) if src and src != session else ""
-        cwd = resolve_cwd(live_dir) if live_dir else home
+        cwd = resolve_cwd(live_dir) if live_dir and os.path.isdir(live_dir) else home  # deleted: "/x (deleted)"
         cols, rows = clamp_size(msg.get("cols"), msg.get("rows"))
         self.pool.set_size(cols, rows)
         run = sanitize_text(msg.get("run"))
