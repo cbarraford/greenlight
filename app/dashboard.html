@@ -105,7 +105,7 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .qwrap{position:relative;display:flex;flex:0 4 200px;min-width:110px}.qwrap .search{width:100%;min-width:0}.qwrap .ic{position:absolute;left:var(--sp-2);top:6px;color:var(--faint);pointer-events:none}.qwrap .search{padding-left:28px}
 .seg.wait button,.seg.wait button[aria-pressed=true]{background:none;box-shadow:none;color:var(--faint);cursor:default}
 @media (max-width:640px){.bar{gap:var(--sp-2)} .qwrap{min-width:32px}}
-.qnote{display:inline-flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1);min-width:0;font-size:var(--fs-2);color:var(--text3);font-variant-numeric:tabular-nums;white-space:nowrap}  /* a heading row too narrow for it: the note takes its own line, then folds its buttons under the count; no label ever breaks */
+.qnote{display:inline-flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1);font-size:var(--fs-2);color:var(--text3);font-variant-numeric:tabular-nums}  /* a heading row too narrow for it: the note takes its own line, then folds its buttons under the count */
 .whead .qnote{margin-block:calc(var(--sp-1) * -1)}  /* §10.2's 24 tall, in the heading's line: a search never moves the board */
 .qwrap.wait .search{background:none;border-color:var(--hair);cursor:default} .qwrap.wait .search::placeholder{color:var(--faint);opacity:1}
 
@@ -519,12 +519,12 @@ body.fsdrag #fsbox .fsbi{color:var(--ds-accent-fg)}
 body.fshot #fsbox{border-style:solid}
 main.fsmode{overflow:hidden}
 .fsv{display:flex;flex-direction:column;height:100%;min-height:0}  /* the rows on top, Chief's moves in a panel along the bottom */
-.fsmain{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;gap:var(--sp-4);padding:var(--sp-4) var(--sp-5) var(--sp-5)}
-.fshead{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2) var(--sp-3);min-height:28px;white-space:nowrap}  /* narrow: the search note, then the model chip, go under (the chip at the same end); the rows give up the height, never the heading */
+.fsmain{flex:1 0 auto;min-width:0;display:flex;flex-direction:column;gap:var(--sp-4);padding:var(--sp-4) var(--sp-5) var(--sp-5)}
+.fshead{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2) var(--sp-3);min-height:28px}  /* narrow: the model chip goes under (still at the right end), then the search note */
 .fshead h2{margin:0;font:var(--ds-type-title);color:var(--ds-fg-default)}
 .fshead .muted{font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
-.fshead .sp{flex-grow:1} .fshead .fschip{margin-left:auto}
-.fstw{min-height:0;overflow:auto;display:flex;flex-direction:column;gap:var(--sp-4)}
+.fshead .fschip{margin-left:auto}
+.fstw{flex:1 0 76px;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:var(--sp-4)}  /* 76: what FS_TOP leaves the rows under a one-line heading. A heading that wraps never takes them under it: from there the log gives up the lines */
 .fssec{display:flex;flex-direction:column;gap:2px}
 .fssec h3{margin:0 0 var(--sp-1) var(--sp-2);font:var(--ds-type-label);color:var(--ds-fg-muted)} .fssec h3 span{margin-left:var(--sp-1);font-variant-numeric:tabular-nums}
 .fsrow{display:grid;grid-template-columns:16px minmax(96px,180px) minmax(0,1fr) 112px 32px 128px;gap:var(--sp-4);align-items:center;padding:var(--sp-2);border-radius:var(--ds-radius-sm)}  /* a flat row (§10.8), never a card */
@@ -589,8 +589,8 @@ main.fsmode{overflow:hidden}
 .fsempty h2{margin:0;font:var(--ds-type-title-sm);color:var(--ds-fg-default)}
 .fsempty p{margin:0;max-width:44ch;font:var(--ds-type-body-copy);color:var(--ds-fg-muted)}
 .fsempty .btn{margin-top:var(--sp-2)}
-.fslog{position:relative;flex-shrink:0;height:clamp(120px,var(--fs-h,clamp(200px,50%,560px)),max(120px,calc(100% - 160px)));min-height:0;display:flex;flex-direction:column;background:var(--ds-bg-surface);border-top:1px solid var(--ds-border-subtle)}  /* --fs-h: the height dragged to; the clamp keeps 120 of log and 160 of rows above, however the window shrinks (FS_MIN, FS_TOP) */
-.fslog:has(> .fspb[hidden]){height:auto} .fslog:has(> .fspb[hidden]) > .fsgrip{display:none}  /* folded: its header bar alone */
+.fslog{position:relative;flex-shrink:1;height:clamp(120px,var(--fs-h,clamp(200px,50%,560px)),max(120px,calc(100% - 160px)));min-height:120px;display:flex;flex-direction:column;background:var(--ds-bg-surface);border-top:1px solid var(--ds-border-subtle)}  /* --fs-h: the height dragged to; the clamp keeps 120 of log and 160 of rows above, however the window shrinks (FS_MIN, FS_TOP) */
+.fslog:has(> .fspb[hidden]){height:auto;min-height:0} .fslog:has(> .fspb[hidden]) > .fsgrip{display:none}  /* folded: its header bar alone */
 .fsgrip{position:absolute;left:0;right:0;top:-3px;height:6px;z-index:1;cursor:row-resize} .fsgrip:focus-visible{outline:none;box-shadow:var(--ds-ring)}  /* a divider's 6px hit area over the top border, no line of its own */
 body.fsrsz,body.fsrsz *{cursor:row-resize;-webkit-user-select:none;user-select:none}  /* mid-drag, whatever the pointer crosses */
 .fsph{display:flex;align-items:center;gap:var(--sp-2);min-height:var(--ds-layout-bar-height);padding:0 var(--sp-2) 0 var(--sp-3)} .fsph>.btn{flex-shrink:0}  /* narrow, the name gives way: the actions keep their size */
@@ -742,7 +742,7 @@ body.gl-hidden *,body.paused *{animation-play-state:paused !important}
 .list{padding:var(--sp-3) var(--sp-4) var(--sp-5);display:flex;flex-direction:column;gap:2px}
 .lsum{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--ds-space-8);margin:0 0 var(--ds-space-8)}  /* one row: filters left, grouping right */
 .lchips{display:flex;flex-wrap:nowrap;align-items:center;gap:6px;overflow-x:auto;scrollbar-width:none}
-.lgrp{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);min-width:0;font-size:var(--fs-2);color:var(--text3);white-space:nowrap}  /* narrow: the count or the search note goes under the grouping */
+.lgrp{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);font-size:var(--fs-2);color:var(--text3)}  /* narrow: the count or the search note goes under the grouping */
 .lchip{flex:none;display:flex;align-items:center;gap:6px;height:24px;padding:0 var(--sp-2);border:0;border-radius:var(--r-1);background:var(--fill);color:var(--text2);font:inherit;font-size:var(--fs-2);font-weight:500}
 .lchip:hover{background:var(--fill-hover)}
 .lchip[aria-pressed=true]{background:var(--accent-subtle);color:var(--accent-fg)} .lchip b{color:var(--text);font-weight:600;font-variant-numeric:tabular-nums} .lchip[aria-pressed=true] b{color:inherit}
@@ -3001,7 +3001,7 @@ function renderFullSend(main){
   if (ui.fsSel && !all.some(p => p.name === ui.fsSel)) ui.fsSel = null;
   main.classList.add("fsmode");
   const head = h("div", {class: "fshead"}, h("h2", {}, "Full send"),
-    h("span", {class: "muted"}, all.length ? `${all.length} driving` + (merged ? ` · ${merged} merged today` : "") : "None driving"), all.length ? searchNote(ps.length) : null, h("span", {class: "sp"}),
+    h("span", {class: "muted"}, all.length ? `${all.length} driving` + (merged ? ` · ${merged} merged today` : "") : "None driving"), all.length ? searchNote(ps.length) : null,
     h("button", {type: "button", id: "fs-model", class: "btn quiet sm fschip", title: "The model Chief drives full send with. Change it in Settings", onclick: () => post({cmd: "fullsend", op: "settings"})},
       icon("spark", 14), h("span", {}, String(conf.label || FS_DEFAULT.label))));
   if (!all.length) return main.append(h("div", {class: "fsv"}, h("div", {class: "fsmain"}, head,

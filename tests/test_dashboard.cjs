@@ -3070,56 +3070,79 @@ const noteFit = page => page.evaluate(() => {  // the heading row the note sits 
   const q = document.querySelector("#main .qnote"); if (!q) return {head: "no note"};
   const main = document.getElementById("main"), row = q.parentElement, broken = [], off = [];
   row.scrollIntoView({block: "center"});  // under a tall Agents strip the board's heading starts below the fold
-  const box = row.getBoundingClientRect();
+  const box = row.getBoundingClientRect(), up = row.matches(".whead") ? 4.5 : .5;  // 4: a 24 button in the board heading's 16 line
   const tw = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
   for (let n = tw.nextNode(); n; n = tw.nextNode()) {
     const r = document.createRange(); r.selectNodeContents(n);
     if (new Set([...r.getClientRects()].filter(b => b.width).map(b => Math.round(b.top))).size > 1) broken.push(n.textContent);
   }
-  for (const c of [...q.children, ...row.querySelectorAll("button")]) {
+  for (const c of [q.firstElementChild, ...row.querySelectorAll("button")]) {
     const b = c.getBoundingClientRect(), at = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
-    if (b.right > box.right + .5 || b.left < box.left - .5 || b.top < box.top - 4.5 || b.bottom > box.bottom + 4.5 || !at || !(at === c || c.contains(at))) off.push(c.textContent);  // 4: a 24 button in the board heading's 16 line
+    if (b.right > box.right + .5 || b.left < box.left - .5 || b.top < box.top - up || b.bottom > box.bottom + up || !at || !(at === c || c.contains(at))) off.push(c.textContent);
   }
-  const was = main.scrollLeft; main.scrollLeft = 999; const sideways = main.scrollLeft; main.scrollLeft = was;
-  return {head: row.className, note: q.children.length, broken, off, sideways: sideways + Math.max(0, row.scrollWidth - row.clientWidth)};
+  return {head: row.className, note: q.children.length, broken, off, sideways: main.scrollWidth - main.clientWidth + row.scrollWidth - row.clientWidth};
 });
+const resizeTo = async (page, width, height) => {
+  await page.evaluate(() => { window.__rz = new Promise(r => addEventListener("resize", () => setTimeout(r, 61), {once: true})) });
+  await page.setViewportSize({width, height}); await page.evaluate(() => window.__rz);  // wait out the 60 ms resize re-render
+};
 test("search: at 480, 560 and 640 wide the note fits its heading row in Overview, List with a chip on and Full send, light and dark: no label breaks, no button is cut off, nothing scrolls sideways", async page => {
-  const heads = new Set(), resize = async width => {
-    await page.evaluate(() => { window.__rz = new Promise(r => addEventListener("resize", () => setTimeout(r, 61), {once: true})) });
-    await page.setViewportSize({width, height: 760}); await page.evaluate(() => window.__rz);  // wait out the 60 ms resize re-render
-  };
   const check = async (what, head, note) => {
     for (const colorScheme of ["light", "dark"]) {
       await page.emulateMedia({colorScheme});
       const m = await noteFit(page);
       assert.deepEqual(m, {head, note, broken: [], off: [], sideways: 0}, `${what}, ${colorScheme}: ${JSON.stringify(m)}`);
     }
-    heads.add(head);
   };
-  for (const wide of [false, true]) {  // again with every glyph wider: another machine's fonts must not bring the break back
+  const headH = () => page.$eval(".whead", e => e.getBoundingClientRect().height);
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), FIT_PS(1));
+  const h0 = await headH();
+  await page.click("#q"); await page.keyboard.type("login");
+  assert.equal(await page.locator(".whead .qnote button").count(), 2);
+  assert.equal(await headH(), h0, "wide: the note's buttons sit in the board heading's own line, a search never moves the hexes");
+  for (const [wide, n] of [[false, 1], [true, 12]]) {  // the least the note says; then its two-digit labels with every glyph wider (another machine's fonts must not bring the break back)
     if (wide) await page.addStyleTag({content: "body,button,input{letter-spacing:.4px}"});
-    for (const n of [1, 12]) {
-      await page.evaluate(ps => { ui.q = ""; mc.update({ts: Date.now(), scanned: 2, pucks: ps}) }, FIT_PS(n));
-      for (const width of [640, 560, 480]) {
-        const at = `${width}px${wide ? ", wider glyphs" : ""}, ${n} of each`;
-        await resize(width);
-        await page.click("#bar .seg button[data-view=overview]");
-        await page.click("#q"); await page.keyboard.press("ControlOrMeta+a"); await page.keyboard.type("login");
-        await check(`${at}: Overview`, width > 600 ? "whead" : "lgrp", 3);  // under 560 of main the Overview is the narrow list
-        await page.click("#bar .seg button[data-view=list]");
-        await page.click(".lchip:has-text('Working')");  // a chip on: the note carries all three buttons
-        await check(`${at}: List, Working only`, "lgrp", 4);
-        await page.click(".lchip:has-text('Working')");
-        await page.click("#bar .seg button[data-view=fullsend]");
-        await check(`${at}: Full send`, "fshead", 2);
-      }
+    await page.evaluate(ps => mc.update({ts: Date.now(), scanned: 2, pucks: ps}), FIT_PS(n));
+    for (const width of [640, 560, 480]) {
+      const at = `${width}px${wide ? ", wider glyphs" : ""}, ${n} of each`;
+      await resizeTo(page, width, 760);
+      await page.click("#bar .seg button[data-view=overview]");
+      await page.click("#q"); await page.keyboard.press("ControlOrMeta+a"); await page.keyboard.type("login");
+      await check(`${at}: Overview`, width > 600 ? "whead" : "lgrp", 3);  // under 560 of main the Overview is the narrow list
+      await page.click("#bar .seg button[data-view=list]");
+      await page.click(".lchip:has-text('Working')");  // a chip on: the note carries all three buttons
+      await check(`${at}: List, Working only`, "lgrp", 4);
+      await page.click(".lchip:has-text('Working')");
+      await page.click("#bar .seg button[data-view=fullsend]");
+      await check(`${at}: Full send`, "fshead", 2);
+      assert.ok(await page.evaluate(() => Math.abs(document.getElementById("fs-model").getBoundingClientRect().right - document.querySelector(".fshead").getBoundingClientRect().right) <= 1),
+        `${at}: Full send's model chip left the heading's right end`);
     }
   }
-  assert.deepEqual([...heads].sort(), ["fshead", "lgrp", "whead"], "each heading row was measured");
   await page.click("#q"); await page.keyboard.press("ControlOrMeta+a"); await page.keyboard.press("Backspace");
   await page.click("#bar .seg button[data-view=list]"); await page.click(".lchip:has-text('Working')");
   assert.equal(await page.textContent("#lshow"), `2 of ${3 + 12}`, "no search: the row's own count is back");
   assert.equal(await page.evaluate(() => { const g = document.querySelector(".lgrp"); return g.scrollWidth <= g.clientWidth && main.scrollWidth <= main.clientWidth }), true, "and it fits at 480 too");
+  assert.deepEqual(page._errs, []);
+});
+test("full send: a heading that wraps never squeezes the rows under their least: with the log dragged to the top the log gives up the lines, and a whole row and its button still show", async page => {
+  await resizeTo(page, 480, 760);
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), FIT_PS(12));
+  await page.click("#bar .seg button[data-view=fullsend]");
+  const geo = () => page.evaluate(() => { const r = q => document.querySelector(q).getBoundingClientRect(), tw = r(".fstw"), row = r(".fsrow");
+    return {head: r(".fshead").height, log: r(".fslog").height, rows: tw.height, whole: row.top >= tw.top - .5 && row.bottom <= tw.bottom + .5} });
+  const g0 = await geo(), grip = await page.locator("#fs-grip").boundingBox(), x = grip.x + grip.width / 2;
+  await page.mouse.move(x, grip.y + grip.height / 2); await page.mouse.down(); await page.mouse.move(x, 200, {steps: 4}); await page.mouse.move(x, 0, {steps: 4}); await page.mouse.up();
+  const g1 = await geo();
+  assert.ok(g1.log > g0.log && g1.whole, `the log at its tallest: ${JSON.stringify(g1)}`);
+  await page.click("#q"); await page.keyboard.type("login");
+  const g2 = await geo();
+  assert.ok(g2.head > g0.head, `the note didn't wrap the heading: nothing tried (${JSON.stringify(g2)})`);
+  assert.ok(g2.whole && g2.rows >= g1.rows - .5, `the heading's second line came out of rows already at their least: ${JSON.stringify(g2)}`);
+  assert.ok(g2.log >= 119 && g2.log < g1.log, `and not out of the log, which had it to give: ${JSON.stringify(g2)}`);
+  await page.click(".fsrow .btn.primary", {trial: true, timeout: 2000});  // a real click would land: not cut off, nothing over it
+  await page.click("#q"); await page.keyboard.press("ControlOrMeta+a"); await page.keyboard.press("Backspace");
+  assert.deepEqual(await geo(), g1, "the search cleared: the log has its height back");
   assert.deepEqual(page._errs, []);
 });
 
