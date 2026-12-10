@@ -2394,19 +2394,22 @@ def verify_native_pointer(ui: uitest.UITestSession) -> None:
         assert ui.native_wheel("dashboard", "#up-s", dx=-40, mods=("shift",))["ok"]
         left = probe_seen(ui, "e.id === 'up-s' && e.t === 'wheel' && e.dx < 0", "a ⇧ wheel left over #up-s")
         assert all(e["shift"] for e in left), f"⇧ not held on the wheel: {left}"
-        print(f"ok  nativeWheel: wheel at the selector's centre, deltaY {down[0]['dy']} for dy 120 (it scrolls), ⇧ and deltaX < 0 for dx -40")
+        tiny = ui.native_wheel("dashboard", "#up-s", dy=0.25)
+        assert not tiny["ok"] and "no wheel turn" in tiny["error"], f"a sub-pixel wheel rounds to no turn: refused, not ok: {tiny}"
+        print(f"ok  nativeWheel: wheel at the selector's centre, deltaY {down[0]['dy']} for dy 120 (it scrolls), ⇧ and deltaX < 0 for dx -40; dy 0.25 refused")
 
         for mods, shift in (((), False), (("shift",), True)):
             ui.eval("dashboard", "(() => { window.__probe.length = 0; return true })()")
             assert ui.native_drag("dashboard", "#up-a", 30, mods=mods)["ok"]
             ups = probe_seen(ui, "e.id === 'up-a' && e.t === 'mouseup'", f"a {mods} drag's release")
             seen = ui.eval("dashboard", "window.__probe.filter(e => /^mouse(down|move|up)$/.test(e.t)).map(e => [e.t, e.shift])")["result"]
-            assert ups and seen and all(s is shift for _, s in seen), f"a {mods} drag: shiftKey not {shift} throughout: {seen}"
+            assert ups and {"mousedown", "mousemove", "mouseup"} <= {t for t, _ in seen}, f"a {mods} drag: a press, a move and a release: {seen}"
+            assert all(s is shift for _, s in seen), f"a {mods} drag: shiftKey not {shift} throughout: {seen}"
         print("ok  nativeDrag mods: ⇧ held on the press, the moves and the release (a plain drag none)")
 
         ui.eval("dashboard", "(() => { addEventListener('keydown', window.__probeKey = e => window.__probe.push({t: 'key', key: e.key, ctrl: e.ctrlKey}), true); return true })()")
         k = ui.key("dashboard", "x", ctrl=True)
-        assert k["ok"] and k["ctrl"] and "active" not in k, k
+        assert k["ok"] and k["ctrl"] and "focus" not in k, k
         probe_seen(ui, "e.t === 'key' && e.key === 'x' && e.ctrl", "a ⌃x key")
         print("ok  nativeKey ctrl: ctrlKey on the page's keydown, in the background")
     finally:
@@ -2414,19 +2417,20 @@ def verify_native_pointer(ui: uitest.UITestSession) -> None:
 
 
 def verify_native_focus(ui: uitest.UITestSession) -> None:
-    """Background is the default (document.hasFocus() false); the focus RPC, opt-in, makes the app active and the window key,
-    so the page has focus. Run last: it steals focus from every other app, other --uitest slots too, and leaves the app
-    a regular one."""
+    """Background is the default (document.hasFocus() false); a key with focus: true, opt-in, first makes the app active and
+    the window key from the background, so the page has focus, and its reply's "focus" says so; the focus RPC reports the
+    same. Run last: it steals focus from every other app, other --uitest slots too, and leaves the app a regular one."""
     assert ui.eval("dashboard", "document.hasFocus()")["result"] is False, "a --uitest window had focus before it was asked to"
-    r = ui.focus("dashboard")
-    assert r["ok"], r
-    if not (r["active"] and r["key"]):
-        print(f"skip focus: macOS didn't make the app active (a locked screen?): {r}")  # UNPROVEN
-        return
-    ui.wait_for("dashboard", "document.hasFocus()", timeout=5)
     k = ui.key("dashboard", "escape", focus=True)
-    assert k["ok"] and k["active"] and k["key"], k
-    print("ok  focus: the app active, Center's window key, document.hasFocus() true; a key with focus: true reports both")
+    assert k["ok"] and k["key"] == "escape" and set(k["focus"]) == {"active", "key"}, k
+    if not k["focus"]["active"]:
+        print(f"skip focus: macOS didn't make the app active (a locked screen?): {k}")  # UNPROVEN
+        return
+    assert k["focus"]["key"] is True, f"the app went active but Center's window isn't key: {k}"
+    ui.wait_for("dashboard", "document.hasFocus()", timeout=5)
+    r = ui.focus("dashboard")
+    assert r["ok"] and r["active"] is True and r["key"] is True, r
+    print("ok  focus: a key with focus: true makes the app active and Center's window key from the background (document.hasFocus()); the focus RPC reports both")
 
 
 def main() -> None:

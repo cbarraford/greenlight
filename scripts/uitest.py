@@ -18,16 +18,17 @@ CLI usage:
     python3 scripts/uitest.py ndrag      --socket SOCK --target dashboard|terminal --dy N ["<css-selector>"] [--hold] [--mod ...]   (a real drag; mods held throughout)
     python3 scripts/uitest.py key        --socket SOCK --target dashboard|terminal tab|escape|return|space|<char> [--shift] [--ctrl] [--focus]
     python3 scripts/uitest.py nhover     --socket SOCK --target dashboard|terminal "<css-selector>" [--dx N] [--dy N] | --leave [--mod ...]   (:hover, pointerover)
-    python3 scripts/uitest.py nwheel     --socket SOCK --target dashboard|terminal "<css-selector>" [--dx N] [--dy N] [--mod ...]   (a real wheel; dy > 0 scrolls down)
+    python3 scripts/uitest.py nwheel     --socket SOCK --target dashboard|terminal "<css-selector>" [--dx N] [--dy N] [--mod ...]   (a real wheel, whole pixels; dy > 0 scrolls down)
     python3 scripts/uitest.py focus      --socket SOCK --target dashboard|terminal   (the app active, the window key: document.hasFocus())
+    python3 scripts/uitest.py screenshot --socket SOCK --window dashboard|terminal|settings|active|titlebar:<window> --out FILE.png
+    python3 scripts/uitest.py wait       --socket SOCK --target dashboard|terminal "<js-predicate>" [--timeout 10]
+    python3 scripts/uitest.py stop       --socket SOCK
 
 Native events stay in the background by default: several --uitest apps run side by side on one Mac, and an active one
 steals focus from the others (nhover and nwheel work there too). `focus` (and --focus on nclick/key) is opt-in per call:
 it makes the app active and the target's window key, as a user's click would, and so steals focus from every other app
-and slot. macOS refuses it on a locked screen: the reply's "active" and "key" say whether it took.
-    python3 scripts/uitest.py screenshot --socket SOCK --window dashboard|terminal|settings|active|titlebar:<window> --out FILE.png
-    python3 scripts/uitest.py wait       --socket SOCK --target dashboard|terminal "<js-predicate>" [--timeout 10]
-    python3 scripts/uitest.py stop       --socket SOCK
+and slot. macOS refuses it on a locked screen: the reply's "active" and "key" (nclick's and key's
+"focus": {"active", "key"}) say whether it took.
 """
 import argparse
 import contextlib
@@ -1723,10 +1724,7 @@ class UITestSession:
     def native_drag(self, target, selector, dy, hold=False, mods=()):
         """A real AppKit drag: press on selector's centre, move dy px down (negative: up), release unless hold; mods held
         throughout. selector None: carry on the held press (with its mods)."""
-        t0 = time.monotonic()
-        res = rpc(self.socket_path, drag_req(target, selector, dy, hold, mods))
-        self._record("ndrag", {"target": target, "selector": selector, "dy": dy, "hold": hold, **_opt(mods)}, res, time.monotonic() - t0)
-        return res
+        return self._native("ndrag", drag_req(target, selector, dy, hold, mods))
 
     def native_hover(self, target, selector=None, dx=0, dy=0, leave=False, mods=()):
         """A real AppKit mouse move onto selector's centre (dx/dy points off it), in the background: the page's :hover,
@@ -1746,12 +1744,8 @@ class UITestSession:
         """A real key event to the window's web view: one character, or tab/escape/return/space/left/right; cmd adds ⌘, option ⌥,
         ctrl ⌃ (chars: what ⌥ types, e.g. “ for ⌥[). equiv routes it as AppKit does a key equivalent: the page first, then the
         main menu. focus: see focus()."""
-        t0 = time.monotonic()
-        req = {"target": target, "key": key, "shift": shift, "meta": cmd, "option": option, "equiv": equiv, **({"chars": chars} if chars else {}),
-               **({"ctrl": True} if ctrl else {}), **_opt(focus=focus)}
-        res = rpc(self.socket_path, {"cmd": "nativeKey", **req})
-        self._record("key", req, res, time.monotonic() - t0)
-        return res
+        return self._native("key", {"cmd": "nativeKey", "target": target, "key": key, "shift": shift, "meta": cmd, "option": option, "equiv": equiv,
+                                    **({"chars": chars} if chars else {}), **({"ctrl": True} if ctrl else {}), **_opt(focus=focus)})
 
     def screenshot(self, out_path, window="active"):
         return shoot(self.socket_path, window, out_path)

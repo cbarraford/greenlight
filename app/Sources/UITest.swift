@@ -329,10 +329,11 @@ final class UITestServer {
         }
         check(30)
     }
-    /// "focus": true: bringForward first, its result for the reply; else nothing, the window left in the background.
+    /// "focus": true: bringForward first, its result for the reply as "focus": {"active", "key"} (nested: nativeKey's own "key" is
+    /// the key's name); else nothing, the window left in the background.
     private func maybeFocus(_ req: [String: Any], _ win: NSWindow, _ web: NSView, then: @escaping ([String: Any]) -> Void) {
         guard req["focus"] as? Bool ?? false else { return then([:]) }
-        bringForward(win, web) { then(["active": $0, "key": $1]) }
+        bringForward(win, web) { then(["focus": ["active": $0, "key": $1]]) }
     }
     /// A window by its uitest target name: dashboard, terminal, l1:<id>, l1:<id>:basement, terminal:<id>, else other.
     static func name(_ w: NSWindow, _ app: App) -> String {
@@ -394,7 +395,7 @@ final class UITestServer {
         // Native events stay in the background by default: several --uitest apps run side by side on one Mac. "focus": true (on
         // nativeClick and nativeKey), or the focus cmd, first makes the app active and the target's window key, as a user's click
         // would (document.hasFocus() true): it steals focus from every other app, other uitest slots too. macOS refuses it on a
-        // locked screen: the reply's "active" and "key" say whether it took.
+        // locked screen: the reply's "active" and "key" (nativeClick's and nativeKey's "focus": {"active", "key"}) say whether it took.
         case "nativeClick":  // a real AppKit mouse click on a selector's centre, delivered in-process: no Accessibility grant ("right": a right click; "count": 2 a double click; "mods": ["cmd", "alt", "shift", "ctrl"] held)
             nativeClick(req, app: app, done: done)
         case "nativeDrag":  // a real AppKit drag: press on a selector's centre, move dy points down (negative: up) in steps, release
@@ -403,7 +404,7 @@ final class UITestServer {
             nativeKey(req, app: app, done: done)
         case "nativeHover":  // a real AppKit mouse move onto a selector's centre (+ "dx"/"dy" points): :hover, pointerover, mouseenter; "leave": off the page (in the background too)
             nativeHover(req, app: app, done: done)
-        case "nativeWheel":  // a real scroll-wheel turn over a selector's centre: "dx"/"dy" pixels in the page's terms (dy > 0 scrolls down), "mods" held
+        case "nativeWheel":  // a real scroll-wheel turn over a selector's centre: "dx"/"dy" whole pixels in the page's terms (dy > 0 scrolls down), "mods" held
             nativeWheel(req, app: app, done: done)
         case "focus":  // opt in: the app active, the target's window key, its page first responder (see above: it steals focus)
             guard let web = webView(for: req["target"] as? String ?? "dashboard", app: app), let win = web.window else { return done(["ok": false, "error": "invalid target"]) }
@@ -904,7 +905,8 @@ final class UITestServer {
     /// mouseleave on what it left. Onto a selector's centre, dx/dy points off it (dy down); "leave": just off the page's top-left.
     /// A buttonless leftMouseDragged, not a mouseMoved: WebKit hit-tests a mouseMoved only for an active page (a key window) and a
     /// background --uitest one never is, but a move with a button always. No press went before it (nor pressed(true)), so the
-    /// page sees a plain move: buttons 0, no click or drag.
+    /// page sees a plain move: buttons 0, no click or drag. (After an AppKit drag session, WebKit drops mouseDragged until the next
+    /// mouseDown: a hover then needs a click first. No --uitest page starts one: no draggable elements.)
     private func nativeHover(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
         let target = req["target"] as? String ?? "dashboard", leave = req["leave"] as? Bool ?? false
         guard let web = webView(for: target, app: app), let win = web.window, leave || req["selector"] is String else {
@@ -921,6 +923,8 @@ final class UITestServer {
         }
         if leave { return move(web.convert(NSPoint(x: -1, y: web.isFlipped ? -1 : web.bounds.height + 1), to: nil), ["ok": true, "left": true]) }
         centre(of: req["selector"] as? String ?? "", in: web, done: done) { xy, p in
+            // again here: another request may have pressed while the lookup ran, and a move then would drag it
+            guard self.held == nil else { return done(["ok": false, "error": "a drag is held: carry it on, or release it, first"]) }
             move(NSPoint(x: p.x + dx, y: p.y - dy), ["ok": true, "x": xy[0] + dx, "y": xy[1] + dy])
         }
     }
@@ -933,6 +937,7 @@ final class UITestServer {
             return done(["ok": false, "error": "invalid target or missing selector"])
         }
         guard let flags = UITestServer.mods(req, done), let (dx, dy) = UITestServer.offset(req, done) else { return }
+        guard dx.rounded() != 0 || dy.rounded() != 0 else { return done(["ok": false, "error": "dx/dy round to no wheel turn (whole pixels)"]) }
         centre(of: sel, in: web, done: done) { xy, p in
             guard let e = UITestServer.wheel(dx: dx, dy: dy, flags: flags, at: p, in: win) else {
                 return done(["ok": false, "error": "no wheel event at the selector's point"])
@@ -972,9 +977,9 @@ final class UITestServer {
     /// hardware would: synthesized events never press it. "hold": keep it pressed, for a snapshot to land mid-drag. "mods": held
     /// from the press to the release (a carried-on drag keeps its press's).
     private func nativeDrag(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
-        let dy = (req["dy"] as? NSNumber)?.doubleValue ?? 0, hold = req["hold"] as? Bool ?? false
+        let hold = req["hold"] as? Bool ?? false
         // a bound before the press: past Int.max the step count traps, and a huge one blocks the main thread
-        guard dy.isFinite, abs(dy) <= 10_000 else { return done(["ok": false, "error": "dy out of range (±10000)"]) }
+        guard let (_, dy) = UITestServer.offset(req, done) else { return }
         var flags = held?.flags ?? []
         func ev(_ type: NSEvent.EventType, _ at: NSPoint, _ win: NSWindow) -> NSEvent? {
             NSEvent.mouseEvent(with: type, location: at, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
