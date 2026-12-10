@@ -305,8 +305,8 @@ def test_a_released_selection_stays_till_a_click_or_a_key_and_the_wheel_leaves_i
     assert held.startswith("1 1 "), "released: still tmux's copy-mode, the selection drawn"
     assert len(copied(pane).splitlines()) == 4, "and copied"
     pane.send(UP * 3 + DOWN * 1)
-    assert pane.fmt("#{scroll_position}") == "2"
-    assert pane.fmt(sel) == held, "the wheel scrolls; the selection's end stays put (stopped)"
+    assert pane.fmt("#{scroll_position}") == "2", "the wheel scrolls (3 up, 1 down)"
+    assert pane.fmt(sel) == held, "the selection's end stays put (stopped)"
     pane.out = b""
     pane.send(press(1, 10) + drag(4, 11))
     pane.send(release(4, 11))

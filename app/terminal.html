@@ -936,7 +936,7 @@ function newPane(tab, cmd, session = sid()){
     });
     t.onData(d => {
       p.restoredResume = null; p.promptAt = null;
-      if (p.kept && d === "\x1b") return dropKept(p);  // Esc clears a kept selection; it doesn't interrupt the app too
+      if (p.kept && !p.dead && d === "\x1b") return dropKept(p);  // Esc clears a kept selection; it doesn't interrupt the app too
       if (!p.dead) return post({cmd: "in", id, d: leaveHist(p, d)});
       reconnect(p, true); render();
     });

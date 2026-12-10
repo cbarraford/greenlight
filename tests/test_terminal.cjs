@@ -2426,7 +2426,7 @@ test("a kept selection keeps the cursor off wherever tmux's copy cursor goes (th
   const n = (await ins()).length;
   await page.mouse.click(...at(10, 3));
   assert.deepEqual((await ins()).slice(n), ["\x1b[<93;1;1M"], "a click: done with it");
-  assert.equal(await t("p.kept === null && p.noCursor !== true"), true, "let go: the cursor is off only the drag's cells now, 2 s at most (#459's test draws it)");
+  assert.equal(await t("p.kept === null && p.noCursor !== true"), true, "let go: the cursor isn't kept off wherever tmux's copy cursor goes (#459's test draws it)");
 });
 
 test("tmux's copies: one per release, a late one each; a malformed or empty OSC 52 ahead of one loses nothing", async page => {
