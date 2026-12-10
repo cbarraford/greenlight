@@ -105,6 +105,7 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .qwrap{position:relative;display:flex;flex:0 4 200px;min-width:110px}.qwrap .search{width:100%;min-width:0}.qwrap .ic{position:absolute;left:var(--sp-2);top:6px;color:var(--faint);pointer-events:none}.qwrap .search{padding-left:28px}
 .seg.wait button,.seg.wait button[aria-pressed=true]{background:none;box-shadow:none;color:var(--faint);cursor:default}
 @media (max-width:640px){.bar{gap:var(--sp-2)} .qwrap{min-width:32px}}
+.qnote{display:inline-flex;align-items:center;gap:var(--sp-1);font-size:var(--fs-2);color:var(--text3);font-variant-numeric:tabular-nums} .qnote .btn.sm{height:auto;padding-block:0}  /* in the heading's line: a search never moves the board */
 .qwrap.wait .search{background:none;border-color:var(--hair);cursor:default} .qwrap.wait .search::placeholder{color:var(--faint);opacity:1}
 
 /* buttons: primary (one per view), secondary, quiet, icon (DESIGN.md §10.2) */
@@ -475,6 +476,7 @@ button.aline:hover .aexp,button.aline:focus-visible .aexp{opacity:1}
 #dock[hidden],#park[hidden]{display:none}
 .dslot{position:relative;flex-shrink:0}
 button.dslot{border:0;padding:0;background:none;color:inherit;font:inherit;border-radius:var(--r-1)}
+#park .dslot.dim{opacity:.35}
 .dslot.full{display:flex;flex-direction:column;align-items:center;gap:2px;width:100%;padding:0 var(--sp-1)}
 .dopen{position:relative;display:flex;flex-direction:column;align-items:center;gap:2px;width:100%;border:0;padding:0;background:none;color:inherit;font:inherit;border-radius:var(--r-1)}
 .dx{position:absolute;top:-2px;right:2px;width:18px;height:18px;display:grid;place-items:center;border:0;border-radius:var(--r-full);padding:0;background:var(--sheet);box-shadow:var(--shadow-sm);color:var(--text2);opacity:0;transition:opacity var(--t-fast) ease}
@@ -1771,9 +1773,127 @@ function fsPucks(){  // Chief's workspaces, each once: a twin keeps the first (a
   return [...rows.values()];
 }
 function isParked(p){ return p.name in ui.parking ? ui.parking[p.name] : !!p.hidden }  // parking: sent from the dock, not yet in a snapshot
-function matches(p){
+/* ---------- the bar's search: fuzzy, over everything the snapshot says about a workspace ----------
+   Every word of the query must land in some field, in any order. A word scores by how it lands: a whole word, a word's start, inside
+   a word, a typo (1 edit from 4 letters, 2 from 7; only in the short fields, never in logs) or a name's initials, times its field's weight.
+   Numbers and refs (!12, #7) never fuzz: "12" is not "13". The index is built once per puck object (a snapshot brings new ones),
+   the score once per puck per query, so typing re-ranks hundreds of workspaces without re-reading them. */
+const SEARCH = {q: null, terms: [], scores: new WeakMap(), index: new WeakMap()};
+const sWords = t => t.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+function searchFields(p){  // [weight, fuzzy, text]: what a workspace is called, then what it's doing, then what it said
+  const mr = p.mr || {}, a = p.agent || {}, life = p.life || {}, str = x => x == null || x === false ? "" : typeof x === "object" ? Object.values(x).filter(v => typeof v === "string" || typeof v === "number").join(" ") : String(x);
+  const st = STATE[p.state], step = p.step && (STEP_NAMES[p.step] || "") + " " + String(p.step).replace(/_/g, " ");
+  return [
+    [3, true, p.name], [3, true, mr.title], [3, false, mr.iid ? `${mrRef(mr)} !${mr.iid} #${mr.iid} ${mr.iid}` : ""],
+    [2.5, true, p.goal], [2.5, true, p.goal_live !== p.goal && p.goal_live],
+    [2, true, [branchOf(p), p.branch !== branchOf(p) && p.branch, mr.target_branch].filter(Boolean).join(" ")],
+    [2, true, String(p.path || "").split("/").slice(-2).join("/")],
+    [1.5, true, [p.project, p.repo !== p.project && p.repo, p.host, p._runHost, mr.forge && forgeName(mr)].filter(Boolean).join(" ")],
+    [1.5, true, [st && st.label, p.was && STATE[p.was] && STATE[p.was].label, step, (p.hidden || p.auto_parked) && "parked", p.full_send && "full send", mr.draft && "draft", mr.state, p.steward && "steward"].filter(Boolean).join(" ")],
+    [1.5, true, [arr(mr.labels).join(" "), str(mr.milestone), str(mr.author), arr(mr.approved_by).map(str).join(" ")].join(" ")],
+    [1.5, true, [a.type, a.type && AGENT_NAMES[a.type], str(p.campaign && p.campaign.title)].filter(Boolean).join(" ")],
+    [1.2, true, [p.asked && p.asked.text, a.asking && a.asking.text].filter(Boolean).join(" ")],
+    [1, false, [p.why, p.action, life.do, life.why, life.holder, p.blocking, p.advice, p.suggestion && p.suggestion.label, p.suggestion && p.suggestion.advice].filter(Boolean).join(" ")],
+    [.6, false, [a.last, a.task, a.tool, ...arr(p.activity).map(e => e && e.text)].filter(Boolean).join("\n")],
+  ].map(([w, fuzzy, t]) => [w, fuzzy, String(t || "").toLowerCase()]).filter(f => f[2]).map(([w, fuzzy, t]) => {
+    const words = [...new Set(sWords(t))];
+    return {w, fuzzy, t, words, initials: fuzzy && words.length > 1 ? words.map(x => x[0]).join("") : ""};
+  });
+}
+const AGENT_NAMES = {claude: "Claude", codex: "Codex OpenAI GPT", gemini: "Gemini", agy: "Antigravity", opencode: "OpenCode"};
+function editsWithin(a, b, max){  // optimal string alignment distance (a swap is one edit), or max + 1 once it can't come in under
+  if (Math.abs(a.length - b.length) > max) return max + 1;
+  let pp = null, prev = Array.from({length: b.length + 1}, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i]; let low = i;
+    for (let j = 1; j <= b.length; j++) {
+      let v = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      if (pp && i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) v = Math.min(v, pp[j - 2] + 1);
+      cur.push(v); low = Math.min(low, v);
+    }
+    if (low > max) return max + 1;
+    pp = prev; prev = cur;
+  }
+  return prev[b.length];
+}
+function wordScore(part, words){  // one alphanumeric piece of a query word against a field's words: 1 whole word … .45 two typos, 0 none
+  let best = 0;
+  const max = /\d/.test(part) ? 0 : part.length >= 7 ? 2 : part.length >= 4 ? 1 : 0;
+  for (const w of words) {
+    if (w === part) return 1;
+    if (w.startsWith(part)) best = Math.max(best, .9);
+    else if (part.length >= 3 && w.includes(part)) best = Math.max(best, .7);
+    else if (max && best < .65 && w[0] === part[0]) {  // a typo past the first letter, in the word or the start of a longer one ("serch" → "search", "dashbord" → "dashboards")
+      let d = editsWithin(part, w, max);
+      for (let k = part.length - max; d && k <= part.length + max; k++) if (k > 0 && k < w.length) d = Math.min(d, editsWithin(part, w.slice(0, k), max));
+      if (d <= max) best = Math.max(best, .65 - .1 * d);
+    }
+  }
+  return best;
+}
+function termScore(term, f){  // a query word in one field, before its weight
+  const at = f.t.indexOf(term);
+  if (at >= 0) {  // as typed: a whole word, a word's start, or (3+ letters) inside one
+    const pre = at === 0 || !/[\p{L}\p{N}]/u.test(f.t[at - 1]), end = at + term.length, post = end >= f.t.length || !/[\p{L}\p{N}]/u.test(f.t[end]);
+    if (pre && post) return 1;
+    if (pre) return .9;
+    if (term.length >= 3) return .7;
+  }
+  if (f.initials && term.length >= 2 && /^\p{L}+$/u.test(term) && f.initials.startsWith(term)) return .6;  // "csf" → center-search-fuzzy
+  const parts = sWords(term);
+  if (!parts.length) return 0;
+  let low = 1;
+  for (const part of parts) {  // every piece of "fix-logn" lands in this field, a typo only where the field allows
+    const s = f.fuzzy ? wordScore(part, f.words) : f.words.some(w => w.startsWith(part)) ? .9 : part.length >= 3 && f.t.includes(part) ? .7 : 0;
+    if (!s) return 0;
+    low = Math.min(low, s);
+  }
+  return low * .95;
+}
+function searchScore(p){  // 0: no match; else higher is better. An empty query matches everything at 1
   const q = ui.q.trim().toLowerCase();
-  return !q || [p.name, p.goal, p.project, branchOf(p), p.mr && p.mr.iid && mrRef(p.mr), STATE[p.state].label].join(" ").toLowerCase().includes(q);
+  if (q !== SEARCH.q) { SEARCH.q = q; SEARCH.terms = q.split(/\s+/).filter(Boolean); SEARCH.scores = new WeakMap() }
+  if (!SEARCH.terms.length) return 1;
+  if (SEARCH.scores.has(p)) return SEARCH.scores.get(p);
+  let fs = SEARCH.index.get(p);
+  if (!fs) { fs = searchFields(p); SEARCH.index.set(p, fs) }
+  let total = 0;
+  for (const term of SEARCH.terms) {
+    let best = 0;
+    for (const f of fs) if (f.w > best) best = Math.max(best, f.w * termScore(term, f));  // no field can beat the best so far: skipped
+    if (!best) { total = 0; break }
+    total += best;
+  }
+  if (total && SEARCH.terms.length > 1 && fs.some(f => f.t.includes(q))) total += 1;  // the words together, as typed
+  SEARCH.scores.set(p, total);
+  return total;
+}
+function matches(p){ return searchScore(p) > 0 }
+const searching = () => !!ui.q.trim();
+const byMatch = (a, b) => searchScore(b) - searchScore(a);  // best first: a stable sort keeps each view's own order among equals
+function setSearch(q){ ui.q = q; const i = document.getElementById("q"); if (i) i.value = q; render() }
+function searchNote(n){  // while searching: what this view found, and the matches it can't show (parked, Chief's, or the board's from Full send)
+  if (!searching() || !ui.snap) return null;
+  const fsv = ui.view === "fullsend", plural = (k, w) => `${k} ${w}${k === 1 ? "" : w.endsWith("h") ? "es" : "s"}`;
+  const parked = fsv || ui.showParked ? 0 : ui.snap.pucks.filter(p => isParked(p) && inView(p) && !isFS(p) && !(p.name in ui.acting) && matches(p)).length;
+  const other = fsv ? shown().filter(matches).length : fsPucks().filter(matches).length;
+  return h("span", {class: "qnote", role: "status"}, h("span", {}, n ? plural(n, "match") : "No matches"),
+    parked ? h("button", {type: "button", class: "btn quiet sm", onclick: () => { ui.showParked = true; render() }}, `Show ${parked} parked`) : null,
+    other ? h("button", {type: "button", class: "btn quiet sm", onclick: () => toView(fsv ? "overview" : "fullsend")}, fsv ? `${other} on the board` : `${other} in Full send`) : null,
+    h("button", {type: "button", class: "btn quiet sm", onclick: () => setSearch("")}, "Clear"));
+}
+function bestMatch(){  // the workspace Enter opens: the best match this view can show
+  const ps = ui.view === "fullsend" ? fsPucks() : shown().filter(listKeeps);
+  return ps.filter(matches).sort(byMatch)[0] || null;
+}
+function searchKey(e){  // Esc clears the search, then leaves the field; Enter opens the best match
+  if (e.key === "Escape") {
+    e.preventDefault(); e.stopPropagation();  // the field's own: never also backs out of a stack or a page
+    if (e.target.value) setSearch(""); else e.target.blur();
+  } else if (e.key === "Enter" && !e.isComposing && searching()) {
+    const p = bestMatch();
+    if (p) { e.preventDefault(); ui.view === "fullsend" ? fsSelect(p.name) : openPage(p.name) }
+  }
 }
 const SQ3 = Math.sqrt(3);
 function hpts(r){ return [0, 1, 2, 3, 4, 5].map(i => { const a = (-90 + 60 * i) * Math.PI / 180; return [r * Math.cos(a), r * Math.sin(a)] }) }
@@ -2164,7 +2284,7 @@ const askLabel = p => asking(p) ? (trustAsking(p) ? "Open workspace" : "Answer")
 const agentRank = p => asking(p) ? 0 : p.state === "crashed" && p.agent.state !== "working" ? 1 : 2;  // urgency order: needs you, crashed, working
 function agentsStrip(docked){  // docked: the overview's strip, where idle crashed workspaces show only in the "N crashed" chip; every live agent shows, whatever its workspace's state
   const busy = p => p.agent.state === "working" || asking(p), all = shown();
-  const cand = all.filter(p => busy(p) || !docked && p.state === "crashed"), live = cand.filter(matches).sort((a, b) => agentRank(a) - agentRank(b)), hid = live.length < cand.length;  // detached: crashed workspaces show as cards too (docked, idle ones show only in the chip); hid: the search hides some
+  const cand = all.filter(p => busy(p) || !docked && p.state === "crashed"), live = cand.filter(matches).sort((a, b) => byMatch(a, b) || agentRank(a) - agentRank(b)), hid = live.length < cand.length;  // detached: crashed workspaces show as cards too (docked, idle ones show only in the chip); hid: the search hides some
   const crashed = all.filter(p => p.state === "crashed").length;  // crashed workspaces, as the footer, the hexes and the chip's own filter count them
   const idle = all.filter(p => p.agent.type && !busy(p) && p.state !== "crashed").length;  // as the hover card: an idle agent on a crashed workspace reads "crashed"
   const working = live.filter(p => p.agent.state === "working").length;  // the pills count the cards below them
@@ -2245,7 +2365,7 @@ function topBar(){
       segBtns.set(v, b); return b;
     }));
     const qInp = h("input", {class:"search", id:"q", type:"search", placeholder:"Search", "aria-label":"Search workspaces",
-      oninput: e => { ui.q = e.target.value; renderMain() }});
+      oninput: e => { ui.q = e.target.value; renderMain(); renderPark(true) }, onkeydown: searchKey});
     const qWrap = h("span", {class:"qwrap"}, icon("search"), qInp);
     const newTask = h("button", {class:"btn newtask", id:"newtask", title:"New task  N", "aria-label":"New task", "aria-keyshortcuts":"N", onclick: taskSheet}, PLUS.cloneNode(true), h("span", {class:"lbl"}, "New task"));
     const tailEl = h("span", {class:"bartail", style:"display:contents"});
@@ -2515,11 +2635,12 @@ function renderOverview(main, prevCells){
   if (st) shelf.length = 0;
   const crumbs = st ? [h("button", {class:"crumb", onclick: () => drill(null)}, "Workspaces"), h("span", {class:"sep"}, "›"),
     h("h2", {}, `${stackTitle(st)} · ${STATE[st.state].label}`), h("span", {}, `${st.members.length} workspaces${st.dup ? " on this MR" : ""}`)] : [h("h2", {class:"sect"}, "Workspaces")];
+  crumbs.push(searchNote((st ? st.members : all).filter(matches).length));
   const on = counts();
   const head = h("div", {class:"whead"}, ...crumbs, h("span", {class:"sp"}),
     ...ORDER.filter(k => !SHELF.includes(k) && on[k]).map(k => h("span", {class:"lg"}, stateGlyph(STATE[k]), STATE[k].label, h("b", {}, on[k]))));  // the shelf counts its own
   main.append(head);
-  const rows = SHELF.map(k => [k, shelf.filter(p => p.state === k)]).filter(([, ps]) => ps.length);
+  const rows = SHELF.map(k => [k, shelf.filter(p => p.state === k).sort(byMatch)]).filter(([, ps]) => ps.length);  // a search: its matches lead the row, never behind "+N more"
   const shelfEl = rows.length ? main.appendChild(h("div", {class:"shelf" + (ui.shelfAll ? " all" : "")}, rows.map(([k, ps]) => h("div", {class:"shrow"},
     h("span", {class:"slab"}, stateGlyph(STATE[k]), STATE[k].label, h("b", {}, ps.length)),
     h("div", {class:"chips"}, ps.map(p => h("button", {class:"chip" + (matches(p) ? "" : " dim"), onclick: () => openPage(p.name), title: `${p.name}\n${p.action || p.why}`},
@@ -2655,19 +2776,20 @@ function renderList(main){
         h("button", {"aria-pressed": String(by === k), onclick: () => { ui.listBy = k; localSet("listBy", k); renderMain() }}, t))),
       h("span", {id:"lshow"}))));
   list.append(h("div", {class:"lrow lhead", "aria-hidden":"true"}, h("span"), h("span", {}, "Merge request"), h("span", {}, "Lifecycle"), h("span", {}, "Signals"), h("span", {}, "Agent · next"), h("span", {style:"text-align:right"}, "Age")));
-  const ps = all.filter(p => matches(p) && listKeeps(p)), groups = new Map();
+  const ps = all.filter(p => matches(p) && listKeeps(p)).sort(byMatch), groups = new Map(), q = searching();  // a search: the best match's group first, and first in it
   if (ps.length < all.length) list.querySelector("#lshow").textContent = `${ps.length} of ${all.length}`;  // only when a filter hides some
-  if (by === "state") ORDER.forEach(k => groups.set(k, []));
+  if (by === "state" && !q) ORDER.forEach(k => groups.set(k, []));
   for (const p of ps) { const k = LGROUP[by](p); groups.has(k) || groups.set(k, []); groups.get(k).push(p) }
   for (const [k, rows] of groups) {
     if (!rows.length) continue;
-    const st = by === "state" && STATE[k], fold = st && k === "done" && !ui.listOnly && !ui.showDone;
-    rows.sort((a, b) => ORDER.indexOf(a.state) - ORDER.indexOf(b.state) || asking(b) - asking(a) || (b.agent.idle_h || 0) - (a.agent.idle_h || 0));  // a blocked question first, as on the overview
+    const st = by === "state" && STATE[k], fold = st && k === "done" && !ui.listOnly && !ui.showDone && !q;  // a search shows the done ones it finds
+    rows.sort((a, b) => byMatch(a, b) || ORDER.indexOf(a.state) - ORDER.indexOf(b.state) || asking(b) - asking(a) || (b.agent.idle_h || 0) - (a.agent.idle_h || 0));  // a blocked question first, as on the overview
     list.append(h("h2", {class:"lsec"}, st ? stateGlyph(st) : null,
       st ? st.label : k, h("b", {}, rows.length), h("span", {class:"rule"}),
-      fold || k === "done" && ui.showDone ? h("button", {class:"lmore", onclick: () => { ui.showDone = !ui.showDone; renderMain() }}, fold ? "Show" : "Hide") : null));
+      !q && (fold || k === "done" && ui.showDone) ? h("button", {class:"lmore", onclick: () => { ui.showDone = !ui.showDone; renderMain() }}, fold ? "Show" : "Hide") : null));
     if (!fold) rows.forEach(p => list.append(listRow(p)));
   }
+  if (q) list.querySelector("#lshow").replaceWith(searchNote(ps.length));  // the matches it found, and where the others are
   if (!ps.length) list.append(h("div", {class:"empty", style:"position:static;padding:60px"}, h("b", {}, "Nothing matches")));
   main.append(list);
 }
@@ -2876,14 +2998,14 @@ function renderFullSend(main){
   if (ui.fsSel && !all.some(p => p.name === ui.fsSel)) ui.fsSel = null;
   main.classList.add("fsmode");
   const head = h("div", {class: "fshead"}, h("h2", {}, "Full send"),
-    h("span", {class: "muted"}, all.length ? `${all.length} driving` + (merged ? ` · ${merged} merged today` : "") : "None driving"), h("span", {class: "sp"}),
+    h("span", {class: "muted"}, all.length ? `${all.length} driving` + (merged ? ` · ${merged} merged today` : "") : "None driving"), all.length ? searchNote(ps.length) : null, h("span", {class: "sp"}),
     h("button", {type: "button", id: "fs-model", class: "btn quiet sm fschip", title: "The model Chief drives full send with. Change it in Settings", onclick: () => post({cmd: "fullsend", op: "settings"})},
       icon("spark", 14), h("span", {}, String(conf.label || FS_DEFAULT.label))));
   if (!all.length) return main.append(h("div", {class: "fsv"}, h("div", {class: "fsmain"}, head,
     h("div", {class: "fsempty"}, icon("bolt", 20, "ehx"), h("h2", {}, "Nothing in full send"),
       h("p", {}, "Drag a workspace onto Full send, or turn it on from its page. Chief drives it to merge and asks you only when it has to."),
       h("button", {type: "button", class: "btn", onclick: () => toView("overview")}, "Go to Overview")))));
-  const order = ps.slice().sort((a, b) => fsRank(a) - fsRank(b)), groups = new Map(), first = order.find(fsNeeds);  // a stable sort: the snapshot's order within a rank
+  const order = ps.slice().sort((a, b) => byMatch(a, b) || fsRank(a) - fsRank(b)), groups = new Map(), first = order.find(fsNeeds);  // a stable sort: the snapshot's order within a rank
   for (const p of order) { const k = arr(p.steps).join(" "); groups.has(k) || groups.set(k, []); groups.get(k).push(p) }  // the group with the first ask leads
   main.append(h("div", {class: "fsv", "data-k": `${ui.fsSel || ""}\n${ui.fsFilter}`},
     h("div", {class: "fsmain"}, head, h("div", {class: "fstw"},
@@ -5174,11 +5296,11 @@ function renderPark(fromRender){
   d.hidden = !(ps.length || dr);
   if (!fromRender && flip && ui.snap) renderMain();  // the field lays out in the width that's left
   if (d.hidden) { d._parkSig = ""; return d.replaceChildren() }
-  const parkSig = `${dr ? (dr.unpark || dr.auto ? "u" : "i") : ""}|${more}|${all.length}|${ps.map(p => `${p.name}:${p.state}:${p.mr?.iid || ""}:${p.mr?.ref || ""}:${p.auto_parked ? 1 : 0}:${p.action || ""}`).join(",")}`;
+  const parkSig = `${dr ? (dr.unpark || dr.auto ? "u" : "i") : ""}|${more}|${all.length}|${ps.map(p => `${p.name}:${p.state}:${p.mr?.iid || ""}:${p.mr?.ref || ""}:${p.auto_parked ? 1 : 0}:${p.action || ""}:${matches(p) ? 1 : 0}`).join(",")}`;  // a search dims the ones it misses
   if (d._parkSig === parkSig) return;
   d._parkSig = parkSig;
   d.replaceChildren(h("div", {class: "dhint"}, dr ? [h("span", {class: "idle"}, "Park"), h("span", {class: "hot"}, "Release to park")] : "Parked"),
-    ...ps.map(p => h("button", {type: "button", class: "dslot full", ...(p.auto_parked ? {"data-auto": p.name} : {"data-unpark": p.name}), "data-name": p.name,  // auto-parked: it comes back when its wait ends; a drag only takes it to chat
+    ...ps.map(p => h("button", {type: "button", class: "dslot full" + (matches(p) ? "" : " dim"), ...(p.auto_parked ? {"data-auto": p.name} : {"data-unpark": p.name}), "data-name": p.name,  // auto-parked: it comes back when its wait ends; a drag only takes it to chat
       "aria-label": `${p.name}, parked${p.auto_parked ? " automatically" : ""}`,
       title: p.auto_parked ? `${p.name}\nParked automatically: ${p.action || "it waits"}. Click to open, drag to chat.` : `${p.name}\nParked. Click to open, drag out to unpark.`,
       onclick: () => openPage(p.name)},
