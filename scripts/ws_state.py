@@ -49,10 +49,14 @@ import shlex
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from urllib.parse import quote
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import diag  # noqa: E402
 
 STATE = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
 DIR = STATE / "state"
@@ -67,6 +71,81 @@ STOP = set("the a an and or of to in on for is are was be it its this that with 
            "will any all there here about just".split())  # chat filler: "what next?" names no workspace
 FLOOR = 0.3  # a hit scoring under this share of the best one isn't relevant, only nearby
 TOKEN_RE = re.compile(r"[a-z0-9_]{2,}")
+
+
+_CACHE_LOCK = threading.Lock()
+_CARD_CACHE: dict[str, tuple[tuple[int, ...], str, str | None]] = {}
+_OWNER_CACHE: dict[str, tuple[tuple[int, ...], dict]] = {}
+_CACHE_MAX = 512
+_UNSET = object()
+
+
+def clear_caches():
+    """Clear in-process stat caches (used by tests and explicit resets)."""
+    with _CACHE_LOCK:
+        _CARD_CACHE.clear()
+        _OWNER_CACHE.clear()
+
+
+def _stat_key(p: Path) -> tuple[int, ...] | None:
+    try:
+        return diag.stat_key(p, p.stat())
+    except OSError:
+        return None
+
+
+def _read_cached_card_entry(p: Path) -> tuple[str, str | None] | None:
+    """Return (raw_json_text, card_id) cached by (path, ino, mtime_ns, size). Avoids slow copy.deepcopy."""
+    skey = _stat_key(p)
+    if skey is None:
+        return None
+    pk = str(p)
+    with _CACHE_LOCK:
+        hit = _CARD_CACHE.get(pk)
+        if hit and hit[0] == skey:
+            return hit[1], hit[2]
+    try:
+        text = p.read_text()
+        raw = json.loads(text)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    cid = raw.get("id")
+    cid_str = cid if isinstance(cid, str) else None
+    with _CACHE_LOCK:
+        if len(_CARD_CACHE) >= _CACHE_MAX:
+            _CARD_CACHE.clear()
+        _CARD_CACHE[pk] = (skey, text, cid_str)
+    return text, cid_str
+
+
+def _card_id(name: str) -> tuple[bool, str | None]:
+    """Return (exists_and_valid, card_id) without parsing/cloning the full card on cache hit."""
+    ent = _read_cached_card_entry(path(name))
+    return (True, ent[1]) if ent is not None else (False, None)
+
+
+def _read_cached_json(p: Path, cache: dict[str, tuple[tuple[int, ...], dict]]) -> dict | None:
+    skey = _stat_key(p)
+    if skey is None:
+        return None
+    pk = str(p)
+    with _CACHE_LOCK:
+        hit = cache.get(pk)
+        if hit and hit[0] == skey:
+            return hit[1]
+    try:
+        raw = json.loads(p.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    with _CACHE_LOCK:
+        if len(cache) >= _CACHE_MAX:
+            cache.clear()
+        cache[pk] = (skey, raw)
+    return raw
 
 
 def safe(name):
@@ -85,28 +164,29 @@ def owner_keys(ids, migrate=True):
     """Resolve IDs in O(N), migrating legacy cards once across all future scans."""
     owners, missing = {}, set()
     for wid in ids:
-        try:
-            record = json.loads(owner_file(wid).read_text())
-            if record.get("id") == wid:
-                owners[wid] = record["card"]
-                continue
-        except (OSError, ValueError, KeyError):
-            pass
+        record = _read_cached_json(owner_file(wid), _OWNER_CACHE)
+        if record and record.get("id") == wid and "card" in record:
+            owners[wid] = record["card"]
+            continue
         missing.add(wid)
     if missing and not (DIR / ".owners-migrated").exists() and not migrate:
         # Preview callers still need legacy ownership, but must not create pointers.
         for card_file in DIR.glob("*.json"):
-            with contextlib.suppress(OSError, ValueError):
-                card = json.loads(card_file.read_text())
-                if isinstance(card, dict) and card.get("id") in missing and card.get("ws"):
+            ent = _read_cached_card_entry(card_file)
+            if ent and ent[1] in missing:
+                card = json.loads(ent[0])
+                if card.get("ws"):
                     owners[card["id"]] = card["ws"]
     if missing and not (DIR / ".owners-migrated").exists() and migrate:
         with index_write_lock():
             if not (DIR / ".owners-migrated").exists():
                 for card_file in DIR.glob("*.json"):
-                    with contextlib.suppress(OSError, ValueError):
-                        card = json.loads(card_file.read_text())
-                        if isinstance(card, dict) and card.get("id") and card.get("ws"):
+                    ent = _read_cached_card_entry(card_file)
+                    if not ent or not ent[1]:
+                        continue
+                    card = json.loads(ent[0])
+                    if card.get("id") and card.get("ws"):
+                        with contextlib.suppress(OSError):
                             record = {"id": card["id"], "card": card["ws"]}
                             of = owner_file(card["id"])
                             tmp = of.with_name(f".{of.name}.{os.getpid()}.tmp")
@@ -116,10 +196,9 @@ def owner_keys(ids, migrate=True):
                                 owners[card["id"]] = card["ws"]
                 (DIR / ".owners-migrated").touch()
     for wid in missing - owners.keys():
-        with contextlib.suppress(OSError, ValueError, KeyError):
-            record = json.loads(owner_file(wid).read_text())
-            if record.get("id") == wid:
-                owners[wid] = record["card"]
+        record = _read_cached_json(owner_file(wid), _OWNER_CACHE)
+        if record and record.get("id") == wid and "card" in record:
+            owners[wid] = record["card"]
     return owners
 
 
@@ -133,21 +212,24 @@ def keyed(rows, migrate=True):
         requested = r.get("card")
         if not requested:
             requested = owners.get(r["id"])
-        if requested and requested not in assigned and (not path(requested).exists() or load(requested).get("id") in (None, r["id"])):
-            r["card"] = requested
-            assigned.add(requested)
-            continue
+        if requested and requested not in assigned:
+            req_exists, req_id = _card_id(requested)
+            if not req_exists or req_id in (None, r["id"]):
+                r["card"] = requested
+                assigned.add(requested)
+                continue
         name = r["name"]
         base = f"{name}@id-{digest(r['id'])}"
         qualified, suffix = base, 2
-        while (qualified in assigned or qualified in literal_names and qualified != name or
-               path(qualified).exists() and load(qualified).get("id") not in (None, r["id"])):
+        while True:
+            q_exists, q_id = _card_id(qualified)
+            if not (qualified in assigned or qualified in literal_names and qualified != name or q_exists and q_id not in (None, r["id"])):
+                break
             qualified, suffix = f"{base}~{suffix}", suffix + 1
-        bare_exists = path(name).exists()
-        bare_id = load(name).get("id") if bare_exists else None
+        bare_exists, bare_id = _card_id(name)
         owned_bare = bare_exists and bare_id == r["id"]
         free_bare = not bare_exists or bare_id is None
-        if path(qualified).exists():
+        if q_exists:
             r["card"] = qualified
         elif name not in assigned and (owned_bare or free_bare and name not in claimed_bare):
             r["card"] = name
@@ -167,10 +249,10 @@ def blank(name):
 
 
 def load(name):
-    try:
-        return blank(name) | json.loads(path(name).read_text())
-    except (OSError, ValueError):
+    ent = _read_cached_card_entry(path(name))
+    if ent is None:
         return blank(name)
+    return blank(name) | json.loads(ent[0])
 
 
 @contextlib.contextmanager
@@ -934,7 +1016,17 @@ def _detect_card_changes(c, row, old_situation, new_situation, stage, source):
     return flags, old_mr, old_key, new_key, new_target
 
 
-def observe(row, contract=None, recs=None):
+def _resolve_observe_touch(row, touch_prior, same_files_scope, precomputed):
+    if precomputed is not _UNSET:
+        return precomputed
+    return touched(
+        row, touch_prior["touched_files"] if same_files_scope else [],
+        touch_prior.get("touched_dirty", []) if same_files_scope else [],
+        touch_prior.get("touched_committed") if same_files_scope else [], with_dirty=True,
+    )
+
+
+def observe(row, contract=None, recs=None, _precomputed_touch=_UNSET):
     """Refresh one card from a scan row. Returns (card, transition) where transition is (old stage, new stage) or None."""
     name, published_key = row["name"], row.get("card")
     touch_key = published_key or name
@@ -945,11 +1037,7 @@ def observe(row, contract=None, recs=None):
         and touch_prior.get("branch") == row.get("branch")
         and touch_prior.get("target_branch") == (row.get("mr") or {}).get("target_branch")
     )
-    touch = touched(
-        row, touch_prior["touched_files"] if same_files_scope else [],
-        touch_prior.get("touched_dirty", []) if same_files_scope else [],
-        touch_prior.get("touched_committed") if same_files_scope else [], with_dirty=True,
-    )
+    touch = _resolve_observe_touch(row, touch_prior, same_files_scope, _precomputed_touch)
     with lock():
         _verify_scan_current(row)
         key = keyed([row])[0]["card"]
@@ -1089,8 +1177,10 @@ def text_of(c):
 @contextlib.contextmanager
 def index(db_path=None):
     DIR.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(db_path or DIR / "index.sqlite", timeout=10)
+    target = Path(db_path) if db_path is not None else DIR / "index.sqlite"
+    db = sqlite3.connect(target, timeout=10)
     try:
+        db.execute("PRAGMA synchronous=NORMAL")
         db.executescript("CREATE TABLE IF NOT EXISTS docs (id TEXT PRIMARY KEY, kind TEXT, len INTEGER, stamp TEXT);"
                          "CREATE TABLE IF NOT EXISTS postings (term TEXT, doc TEXT, tf INTEGER, PRIMARY KEY (term, doc)) WITHOUT ROWID;"
                          "CREATE INDEX IF NOT EXISTS postings_doc ON postings (doc);"
@@ -1161,6 +1251,7 @@ def sync_memory(db):
 
 def reindex():
     fresh = DIR / f"index.{uuid.uuid4().hex}.sqlite"
+    target = DIR / "index.sqlite"
     try:
         with index(fresh) as db:
             for f in sorted(DIR.glob("*.json")):
@@ -1169,10 +1260,16 @@ def reindex():
                     put(db, "card:" + c["ws"], "card", text_of(c))
             sync_memory(db)
             count = stats(db)[0]
-        os.replace(fresh, DIR / "index.sqlite")
+        for suffix in ("-wal", "-shm"):
+            Path(f"{target}{suffix}").unlink(missing_ok=True)
+        os.replace(fresh, target)
+        for suffix in ("-wal", "-shm"):
+            Path(f"{target}{suffix}").unlink(missing_ok=True)
         return count
     finally:
         fresh.unlink(missing_ok=True)
+        for suffix in ("-wal", "-shm"):
+            Path(f"{fresh}{suffix}").unlink(missing_ok=True)
 
 
 def search(db, query, k=5, kinds=("card", "note"), allow=None):
@@ -1182,17 +1279,46 @@ def search(db, query, k=5, kinds=("card", "note"), allow=None):
     if not terms or not n:
         return []
     avg = total / n or 1
-    df = {t: db.execute("SELECT count(*) FROM postings WHERE term = ?", (t,)).fetchone()[0] for t in terms}  # O(log P + p_t) each
-    useful = ([t for t in terms if df[t]] if allow is not None else
-              [t for t in terms if df[t] and df[t] <= n / 2] or [t for t in terms if df[t]])  # scoped matches come first
+    ph = ",".join("?" * len(terms))
+    df = dict(db.execute(f"SELECT term, count(*) FROM postings WHERE term IN ({ph}) GROUP BY term", terms).fetchall())  # noqa: S608
+    useful = ([t for t in terms if df.get(t)] if allow is not None else
+              [t for t in terms if df.get(t) and df[t] <= n / 2] or [t for t in terms if df.get(t)])  # scoped matches come first
+    if not useful:
+        return []
+    idfs = {t: math.log(1 + (n - df[t] + 0.5) / (df[t] + 0.5)) for t in useful}
+    uph = ",".join("?" * len(useful))
     scores: dict = {}
-    for t in useful:
-        idf = math.log(1 + (n - df[t] + 0.5) / (df[t] + 0.5))
-        for doc, tf, ln, kind in db.execute("SELECT p.doc, p.tf, d.len, d.kind FROM postings p JOIN docs d ON d.id = p.doc WHERE p.term = ?", (t,)):
-            if kind not in kinds or allow is not None and kind == "card" and doc[5:] not in allow:
-                continue
-            scores[doc] = scores.get(doc, 0) + idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * ln / avg))  # BM25, k1=1.2 b=0.75
+    sql = f"SELECT p.term, p.doc, p.tf, d.len, d.kind FROM postings p JOIN docs d ON d.id = p.doc WHERE p.term IN ({uph})"  # noqa: S608
+    for term, doc, tf, ln, kind in db.execute(sql, useful):
+        if kind not in kinds or allow is not None and kind == "card" and doc[5:] not in allow:
+            continue
+        scores[doc] = scores.get(doc, 0) + idfs[term] * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * ln / avg))  # BM25, k1=1.2 b=0.75
     return heapq.nlargest(k, ((s, d) for d, s in scores.items()))
+
+
+def _top_search(db, query, k, kinds, allow):
+    if "note" in kinds:
+        sync_memory(db)
+    limit = k * 5 if isinstance(allow, dict) else k
+    cards = {}
+    while True:
+        candidates = search(db, query, limit, kinds, allow)
+        hits = []
+        for score, doc in candidates:
+            if doc.startswith("card:") and isinstance(allow, dict):
+                name = doc[5:]
+                if name not in cards:
+                    cards[name] = load(name)
+                card = cards[name]
+                identity = (card.get("forge") or "", card.get("project") or "", card.get("mr_ref") or "",
+                            card.get("sha") or "", card.get("goal_source") or "", card.get("target_branch") or "",
+                            card.get("id") or "", card.get("branch") or "", card.get("last_stage") or "")
+                if identity != allow.get(name):
+                    continue
+            hits.append((score, doc))
+        if not isinstance(allow, dict) or len(hits) >= k or len(candidates) < limit:
+            return hits, cards
+        limit *= 2
 
 
 def top(query, k=5, kinds=("card", "note"), allow=None):
@@ -1201,10 +1327,15 @@ def top(query, k=5, kinds=("card", "note"), allow=None):
         marker = DIR / ".index-dirty"
         if not (DIR / "index.sqlite").exists() and any(DIR.glob("*.json")):
             marker.write_text(uuid.uuid4().hex)  # survive a kill after schema creation but before rebuilding
+        hits, cards = [], {}
+        rebuild = False
+        dirty = None
         try:
             with index() as db:
                 dirty = marker.read_text() if marker.exists() else None
                 rebuild = dirty is not None or not db.execute("SELECT 1 FROM docs WHERE kind = 'card' LIMIT 1").fetchone() and any(DIR.glob("*.json"))
+                if not rebuild:
+                    hits, cards = _top_search(db, query, k, kinds, allow)
         except sqlite3.DatabaseError:
             dirty = marker.read_text() if marker.exists() else None
             rebuild = True
@@ -1212,29 +1343,8 @@ def top(query, k=5, kinds=("card", "note"), allow=None):
             reindex()  # cards from before the index (or a deleted index): built once
             if dirty is not None and marker.exists() and marker.read_text() == dirty:
                 marker.unlink()
-        with index() as db:
-            if "note" in kinds:
-                sync_memory(db)
-            limit = k * 5 if isinstance(allow, dict) else k
-            cards = {}
-            while True:
-                candidates = search(db, query, limit, kinds, allow)
-                hits = []
-                for score, doc in candidates:
-                    if doc.startswith("card:") and isinstance(allow, dict):
-                        name = doc[5:]
-                        if name not in cards:
-                            cards[name] = load(name)
-                        card = cards[name]
-                        identity = (card.get("forge") or "", card.get("project") or "", card.get("mr_ref") or "",
-                                    card.get("sha") or "", card.get("goal_source") or "", card.get("target_branch") or "",
-                                    card.get("id") or "", card.get("branch") or "", card.get("last_stage") or "")
-                        if identity != allow.get(name):
-                            continue
-                    hits.append((score, doc))
-                if not isinstance(allow, dict) or len(hits) >= k or len(candidates) < limit:
-                    break
-                limit *= 2
+            with index() as db:
+                hits, cards = _top_search(db, query, k, kinds, allow)
     hits = [h for h in hits if h[0] >= FLOOR * hits[0][0]] if hits else []
     out = []
     for score, doc in hits:
@@ -1305,27 +1415,62 @@ def moved_on(d, row, dispatches=()):
     return False
 
 
-def local_work(path, mr_sha=""):
-    """Check whether a worktree has uncommitted files or unpushed local commits."""
-    if not path:
+
+
+def _git_dir_stamp(p: str) -> tuple[int, ...]:
+    """Cheap stat fingerprint of a worktree's .git/index and HEAD for short-TTL local_work caching."""
+    gp = Path(p) / ".git"
+    try:
+        st = gp.stat()
+        if gp.is_file():
+            line = gp.read_text(errors="replace").strip()
+            if line.startswith("gitdir:"):
+                gd = Path(line.split(":", 1)[1].strip())
+                gp = gd if gd.is_absolute() else (Path(p) / gd)
+        parts = [st.st_mtime_ns]
+        for name in ("HEAD", "index"):
+            with contextlib.suppress(OSError):
+                fst = (gp / name).stat()
+                parts.extend(diag.stat_key(gp / name, fst))
+        return tuple(parts)
+    except OSError:
+        return ()
+
+
+def _local_work_v2(path: str, mr_sha: str) -> dict:
+    """Single-fork fast path using `git status --porcelain=v2 --branch`."""
+    out = git(path, "status", "--porcelain=v2", "--branch")
+    if out is None:
         return {}
-    st = git(path, "status", "--porcelain")
-    dirty = len([ln for ln in (st or "").splitlines() if ln.strip()]) if st is not None else 0
+    dirty, head, ab_ahead = 0, "", None
+    for ln in out.splitlines():
+        if ln.startswith("# branch.oid "):
+            oid = ln[13:].strip()
+            head = "" if oid == "(initial)" else oid
+        elif ln.startswith("# branch.ab "):
+            parts = ln[12:].split()
+            if parts and parts[0].startswith("+") and parts[0][1:].isdigit():
+                ab_ahead = int(parts[0][1:])
+        elif ln and not ln.startswith("#"):
+            dirty += 1
     ahead = 0
     if mr_sha:
-        head = (git(path, "rev-parse", "HEAD") or "").strip()
         if head and head != mr_sha:
             cnt = (git(path, "rev-list", "--count", f"{mr_sha}..HEAD") or "").strip()
             if cnt and cnt.isdigit():
                 ahead = int(cnt)
             else:
-                up = (git(path, "rev-list", "--count", "@{u}..HEAD") or "").strip()
-                ahead = int(up) if up and up.isdigit() else 1
-    else:
-        up = (git(path, "rev-list", "--count", "@{u}..HEAD") or "").strip()
-        if up and up.isdigit():
-            ahead = int(up)
+                ahead = ab_ahead if ab_ahead is not None else 1
+    elif ab_ahead is not None:
+        ahead = ab_ahead
     return {"dirty": dirty, "ahead": ahead} if (dirty or ahead) else {}
+
+
+def local_work(path, mr_sha=""):
+    """Check whether a worktree has uncommitted files or unpushed local commits."""
+    if not path:
+        return {}
+    return _local_work_v2(path, mr_sha or "")
 
 
 def local_summary(local):
@@ -1401,7 +1546,7 @@ def _attempt_reason(count, same_sha, local):
     return f"Failed {count}× on this step"
 
 
-def stage_attempts(card, row, *, check_local=False):
+def stage_attempts(card, row, *, check_local=False, local_cache=None):
     """Completed attempts for row's current stage, and whether it is stuck (1 on same commit or 2 on same step)."""
     nxt = row.get("next") or {}
     step = nxt.get("step") or ""
@@ -1422,7 +1567,16 @@ def stage_attempts(card, row, *, check_local=False):
     nxt_agent = nxt.get("agent")
     if stuck and count == 1 and "out of tokens" in (nxt.get("action") or "") and nxt_agent and nxt_agent not in {d.get("agent") for d in failed}:
         stuck = False
-    local = local_work(row.get("path"), sha) if (check_local and row.get("path")) else {}
+    if check_local and row.get("path"):
+        lkey = (row["path"], sha)
+        if local_cache is not None and lkey in local_cache:
+            local = local_cache[lkey]
+        else:
+            local = local_work(row.get("path"), sha)
+            if local_cache is not None:
+                local_cache[lkey] = local
+    else:
+        local = {}
     last = failed[0]
     summary_text = ((card.get("failed_approaches") or [""])[0] or card.get("current_hypothesis") or (row.get("agent") or {}).get("last") or "")
     summary_text = " ".join(str(summary_text).split())[:160]
@@ -1469,6 +1623,21 @@ def current_key(name):
     return matches[0]["card"] if matches else name
 
 
+def _prefetch_touch(row):
+    touch_prior = load(row.get("card") or row["name"])
+    same_scope = (
+        touch_prior.get("forge") == row.get("forge") and touch_prior.get("project") == row.get("project")
+        and touch_prior.get("mr_ref") == (row.get("mr") or {}).get("ref", "")
+        and touch_prior.get("branch") == row.get("branch")
+        and touch_prior.get("target_branch") == (row.get("mr") or {}).get("target_branch")
+    )
+    return touched(
+        row, touch_prior["touched_files"] if same_scope else [],
+        touch_prior.get("touched_dirty", []) if same_scope else [],
+        touch_prior.get("touched_committed") if same_scope else [], with_dirty=True,
+    )
+
+
 def observe_all(scan=None):
     """Refresh from live facts so an old last.json cannot undo a generated goal."""
     if scan is None:
@@ -1476,9 +1645,14 @@ def observe_all(scan=None):
         scan = greenlight.scan
     rows = keyed(scan(save=True)["rows"])
     recs = decision_records()
+    pre_touches: list = [_UNSET] * len(rows)
+    if len(rows) > 1:
+        from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+        with ThreadPoolExecutor(max_workers=min(6, len(rows))) as pool:
+            pre_touches = list(pool.map(_prefetch_touch, rows))
     moves = []
-    for r in rows:
-        _, moved = observe(r, contract(r), recs=recs)
+    for r, pt in zip(rows, pre_touches):
+        _, moved = observe(r, contract(r), recs=recs, _precomputed_touch=pt)
         if moved:
             moves.append((r["name"], moved))
     return moves

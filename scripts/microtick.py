@@ -40,6 +40,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -58,6 +59,7 @@ CHAIN_MAX = 6  # CHAINED: a step that went through (or went stale, or greenlight
 POLL_FORGET = 600  # s: agent states older than this (the poll off, the machine asleep, the ADE down) are first sight again
 LOCK_BUSY = 75  # orchestrate.py's exit when another tick holds orchestrate.lock
 KEEP_SECS = 7 * 86400  # an idle entry (no trigger for a week) is pruned on drain
+_CFG_LOCK = threading.Lock()
 _cfg_cache: tuple[tuple[str, int, int, int], dict[str, Any]] | None = None
 
 
@@ -77,17 +79,20 @@ def config() -> dict[str, Any]:
         st = f.stat()
         mt = (str(f), st.st_ino, st.st_mtime_ns, st.st_size)
     except OSError:
-        _cfg_cache = None
+        with _CFG_LOCK:
+            _cfg_cache = None
         return dict(DEFAULTS)
-    if _cfg_cache and _cfg_cache[0] == mt:
-        return dict(_cfg_cache[1])
+    with _CFG_LOCK:
+        if _cfg_cache and _cfg_cache[0] == mt:
+            return dict(_cfg_cache[1])
     try:
         with open(f, encoding="utf-8") as fh:
             raw = json.load(fh).get("microticks") or {}
     except (OSError, ValueError, AttributeError):
         raw = {}
     out = dict(DEFAULTS) | (raw if isinstance(raw, dict) else {})
-    _cfg_cache = (mt, out)
+    with _CFG_LOCK:
+        _cfg_cache = (mt, out)
     return dict(out)
 
 
@@ -327,15 +332,29 @@ def _prune(rec: dict[str, Any], now: float) -> None:
                 (qdir() / f"{rec['key']}.json").unlink(missing_ok=True)
 
 
+def _has_queue_files() -> bool:
+    d = qdir()
+    if not d.is_dir() or d.is_symlink():
+        return False
+    try:
+        with os.scandir(d) as it:
+            return any(not ent.name.startswith(".") and ent.name.endswith(".json") for ent in it)
+    except OSError:
+        return False
+
+
 def run_due(now: float | None = None, runner=None) -> list[dict[str, Any]]:
     """Run every due micro-tick, oldest due first, one at a time. [{key, rc, reason, n}] for each one tried.
     Returns [] at once when another drainer is at it."""
+    if not _has_queue_files():
+        return []
     runner = runner or run_tick
     cfg, done = config(), []
     with _locked("drain", blocking=False, tries=1) as got:
         if not got:
             return []
-        for rec in sorted(entries(), key=lambda e: float(e.get("due") or 0)):
+        ordered = sorted(entries(), key=lambda e: float(e.get("due") or 0))
+        for rec in ordered:
             t = time.time() if now is None else now
             if not rec.get("pending"):
                 _prune(rec, t)
@@ -450,17 +469,32 @@ def _agent_edges(rows: dict[str, Any], states: dict[str, set[str]], prev: dict[s
     return out, working, {p: t for p, t in idle.items() if p not in due}
 
 
+def _check_one_ci(item: tuple[str, dict[str, Any]], settled) -> tuple[str, str | None, Exception | None]:
+    p, r = item
+    try:
+        return p, settled(r), None
+    except Exception as e:  # noqa: BLE001 - one forge hiccup never stops the others
+        return p, None, e
+
+
 def _ci_edges(rows: dict[str, Any], prev: dict[str, Any], settled) -> tuple[list[tuple[str, str]], dict[str, str]]:
     """([(path, "ci")] for each `ci`-owned row whose pipeline finished at a head not queued for yet, {path: that head})."""
     fired, out = {p: s for p, s in (prev.get("ci") or {}).items() if p in rows}, []
+    ci_items: list[tuple[str, dict[str, Any]]] = []
     for p, r in rows.items():
         if (r.get("next") or {}).get("owner") != "ci":
             fired.pop(p, None)  # not waiting on CI now: when it is again (a retry at the same head), its finish queues
-            continue
-        try:
-            sha = settled(r)
-        except Exception as e:  # noqa: BLE001 - one forge hiccup never stops the others
-            diag.event("microtick", op="poll", **diag.failure(e))
+        else:
+            ci_items.append((p, r))
+    if len(ci_items) > 1:
+        from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+        with ThreadPoolExecutor(max_workers=min(4, len(ci_items))) as pool:
+            results = list(pool.map(lambda it: _check_one_ci(it, settled), ci_items))
+    else:
+        results = [_check_one_ci(it, settled) for it in ci_items]
+    for p, sha, err in results:
+        if err is not None:
+            diag.event("microtick", op="poll", **diag.failure(err))
             continue
         if not sha:
             fired.pop(p, None)  # running (again): a re-run at the same head queues once more when it finishes

@@ -25,6 +25,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -70,6 +71,20 @@ CSI_RE = re.compile(r"\x1b\[([0-?]*[ -/]*)([@-~])")
 ESC_RE = re.compile(r"\x1b(?:[()#%*+\-./][0-9A-Za-z]|[@-Z\\\-_])")
 RAW_CTRL_RE = re.compile(r"[\x00-\x07\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f]")
 STRAY_ESC_RE = re.compile(r"\x1b")
+_CTRL_FIND_RE = re.compile(r"[\r\n\x08\x1e]")
+_CACHE_LOCK = threading.Lock()
+_HEADER_CACHE: dict[str, tuple[tuple[int, ...], dict[str, Any]]] = {}
+_PARSE_CACHE: dict[tuple[str, int, bool], tuple[int, int, bytes, bytes, int, int, Any, list[dict[str, Any]]]] = {}
+_HEADER_CACHE_MAX = 256
+_PARSE_CACHE_MAX = 32
+_ANCHOR_BYTES = 64
+
+
+def clear_caches() -> None:
+    """Clear in-process header and incremental parser caches."""
+    with _CACHE_LOCK:
+        _HEADER_CACHE.clear()
+        _PARSE_CACHE.clear()
 # Pure CSI mode-set / modifyOtherKeys keepalives (e.g. agy re-arming bracketed paste `\x1b[?2004h\x1b[>4;2m` every ~2s):
 # complete sequences only, excluding standalone SGR (`\x1b[...m`) and alt-screen toggles (`?47`/`?1047`/`?1049`).
 KEEPALIVE_ESC_RE = re.compile(
@@ -169,16 +184,33 @@ def _is_session_locked(d: Path, session: str) -> bool:
 
 
 def _read_header(path: Path) -> dict[str, Any]:
-    if not path.is_file() or path.is_symlink():
+    if path.is_symlink():
         return {}
+    try:
+        st = path.stat()
+    except OSError:
+        return {}
+    if not stat.S_ISREG(st.st_mode):
+        return {}
+    skey = diag.stat_key(path, st)
+    pk = str(path)
+    with _CACHE_LOCK:
+        hit = _HEADER_CACHE.get(pk)
+        if hit and hit[0] == skey:
+            return dict(hit[1])
     try:
         with path.open(encoding="utf-8", errors="replace") as fh:
             first = fh.readline(8192)
         obj = json.loads(first) if first else None
         meta = obj.get("meta") if isinstance(obj, dict) else None
-        return meta if isinstance(meta, dict) else {}
+        res = meta if isinstance(meta, dict) else {}
     except (OSError, ValueError):
         return {}
+    with _CACHE_LOCK:
+        if len(_HEADER_CACHE) >= _HEADER_CACHE_MAX:
+            _HEADER_CACHE.clear()
+        _HEADER_CACHE[pk] = (skey, res)
+    return dict(res)
 
 
 def _file_has_data(path: Path) -> bool:
@@ -267,9 +299,9 @@ def prune_stale(
     ordered = sorted(_collect_session_files(d).items(), key=lambda kv: kv[1][0], reverse=True)
     removed = 0
     for idx, (stem, (mt, files)) in enumerate(ordered):
-        if stem in keep or _is_session_locked(d, stem):
+        if stem in keep:
             continue
-        if (ts_now - mt) > max_age or idx >= max_sessions:
+        if ((ts_now - mt) > max_age or idx >= max_sessions) and not _is_session_locked(d, stem):
             for f in files:
                 with contextlib.suppress(OSError):
                     f.unlink()
@@ -542,6 +574,8 @@ def _csi_sub(match: re.Match[str]) -> str:
 
 
 def _clean_chunk(text: str) -> str:
+    if "\x1b" not in text:
+        return RAW_CTRL_RE.sub("", text)
     s = OSC_RE.sub("", text)
     s = DCS_RE.sub("", s)
     s = RAW_CTRL_RE.sub("", s)
@@ -576,6 +610,15 @@ class _LineBuilder:
         self.lines.append({"id": f"{self.session}.g{self.gen}:{self.idx}", "role": "line", "text": text, "ts": ts, "kind": "pane"})
         self.idx += 1
 
+    def _backspace(self) -> None:
+        if not self.cur:
+            return
+        last = self.cur[-1]
+        if len(last) > 1:
+            self.cur[-1] = last[:-1]
+        else:
+            self.cur.pop()
+
     def _step(self, ch: str, ts: int) -> None:
         if ch == UP_MARK:
             self.cur.clear()
@@ -586,8 +629,7 @@ class _LineBuilder:
             self._emit(self.cur_ts or ts)
             self.cur_ts = ts
         elif ch == "\x08":
-            if self.cur:
-                self.cur.pop()
+            self._backspace()
         else:
             if not self.cur:
                 self.cur_ts = ts
@@ -597,31 +639,81 @@ class _LineBuilder:
         buf, self.pending_esc = _split_incomplete_esc(self.pending_esc + raw)
         cleaned = _clean_chunk(buf)
         i, n = 0, len(cleaned)
-        while i < n:
-            ch = cleaned[i]
-            if self.pending_cr:
-                self.pending_cr = False
-                if ch == "\n":
-                    self._emit(self.cur_ts or self.pending_cr_ts)
-                    self.cur_ts = ts
-                    i += 1
-                    continue
+        if not n:
+            return
+        if self.pending_cr:
+            self.pending_cr = False
+            if cleaned[0] == "\n":
+                self._emit(self.cur_ts or self.pending_cr_ts)
+                self.cur_ts = ts
+                i = 1
+            else:
                 self.cur.clear()
                 self.cur_ts = self.pending_cr_ts
+        while i < n:
+            m = _CTRL_FIND_RE.search(cleaned, i)
+            if m is None:
+                if not self.cur:
+                    self.cur_ts = ts
+                self.cur.append(cleaned[i:])
+                break
+            pos = m.start()
+            if pos > i:
+                if not self.cur:
+                    self.cur_ts = ts
+                self.cur.append(cleaned[i:pos])
+            ch = cleaned[pos]
             if ch == "\r":
-                if i + 1 < n and cleaned[i + 1] == "\n":
+                if pos + 1 < n and cleaned[pos + 1] == "\n":
                     self._emit(self.cur_ts or ts)
                     self.cur_ts = ts
-                    i += 2
+                    i = pos + 2
                     continue
-                if i + 1 == n:
+                if pos + 1 == n:
                     self.pending_cr, self.pending_cr_ts = True, ts
                 else:
                     self.cur.clear()
                     self.cur_ts = ts
             else:
                 self._step(ch, ts)
-            i += 1
+            i = pos + 1
+
+    def clone(self) -> _LineBuilder:
+        b = _LineBuilder(self.session, self.gen)
+        b.lines = [dict(e) for e in self.lines]
+        b.cur = list(self.cur)
+        b.cur_ts = self.cur_ts
+        b.idx = self.idx
+        b.pending_esc = self.pending_esc
+        b.pending_cr = self.pending_cr
+        b.pending_cr_ts = self.pending_cr_ts
+        return b
+
+    def snapshot_lines(
+        self, last_ts: int, final: bool = False, extra: tuple[int, str] | None = None
+    ) -> list[dict[str, Any]]:
+        """Return finalized lines without mutating incremental builder state."""
+        if extra is not None:
+            tmp = self.clone()
+            tmp.feed(extra[0], extra[1])
+            return tmp.snapshot_lines(max(last_ts, extra[0]), final=final)
+        out = [dict(e) for e in self.lines]
+        tail_text = "".join(self.cur).rstrip()[:MAX_LINE_LEN]
+        if tail_text:
+            tail_ts = self.cur_ts or last_ts
+            if out and out[-1]["text"] == tail_text and abs(tail_ts - out[-1]["ts"]) < 2000:
+                out[-1]["ts"] = tail_ts
+            elif final:
+                out.append({"id": f"{self.session}.g{self.gen}:{self.idx}", "role": "line", "text": tail_text, "ts": tail_ts, "kind": "pane"})
+            else:
+                out.append({
+                    "id": f"{self.session}.g{self.gen}:tail", "role": "line", "text": tail_text,
+                    "ts": tail_ts, "kind": "pane", "partial": True,
+                })
+        else:
+            while out and not out[-1]["text"]:
+                out.pop()
+        return out
 
     def finish(self, last_ts: int, final: bool = False) -> list[dict[str, Any]]:
         tail_text = "".join(self.cur).rstrip()[:MAX_LINE_LEN]
@@ -656,35 +748,91 @@ def parse_chunks(chunks: list[tuple[int, str]], session: str, gen: int = 0, fina
     return builder.finish(chunks[-1][0] if chunks else 0, final=final)
 
 
+def _feed_jsonl_lines(fh: Any, builder: _LineBuilder, max_ts: int) -> tuple[int, int, tuple[int, str] | None]:
+    """Feed complete newline-terminated JSONL records from binary `fh`; never mutates `builder` on unterminated trailing line."""
+    offset = fh.tell()
+    trailing: tuple[int, str] | None = None
+    while True:
+        raw_line = fh.readline()
+        if not raw_line:
+            break
+        if not raw_line.endswith(b"\n"):
+            with contextlib.suppress(ValueError):
+                obj = json.loads(raw_line.decode("utf-8", errors="replace"))
+                if isinstance(obj, dict) and isinstance(obj.get("d"), str) and isinstance(obj.get("ts"), int | float):
+                    trailing = (int(obj["ts"]), obj["d"])
+            break
+        offset = fh.tell()
+        try:
+            obj = json.loads(raw_line.decode("utf-8", errors="replace"))
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        meta = obj.get("meta")
+        if isinstance(meta, dict) and isinstance(meta.get("gen"), int):
+            builder.gen = meta["gen"]
+            continue
+        ts, d = obj.get("ts"), obj.get("d")
+        if isinstance(d, str) and isinstance(ts, int | float):
+            its = int(ts)
+            if its > max_ts:
+                max_ts = its
+            builder.feed(its, d)
+    return offset, max_ts, trailing
+
+
+def _read_anchors(fd: int, offset: int) -> tuple[bytes, bytes]:
+    if offset <= 0:
+        return b"", b""
+    head = os.pread(fd, min(_ANCHOR_BYTES, offset), 0)
+    tail_len = min(_ANCHOR_BYTES, offset)
+    tail = os.pread(fd, tail_len, offset - tail_len)
+    return head, tail
+
+
 def _load_file_entries(path: Path, session: str, final: bool = False) -> tuple[list[dict[str, Any]], int, int]:
-    if not path.is_file() or path.is_symlink():
+    if path.is_symlink():
         return [], 0, -1
-    chunks: list[tuple[int, str]] = []
-    gen = 0
-    max_ts = 0
     try:
-        with path.open(encoding="utf-8", errors="replace") as fh:
-            for raw_line in fh:
-                try:
-                    obj = json.loads(raw_line)
-                except ValueError:
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                meta = obj.get("meta")
-                if isinstance(meta, dict) and isinstance(meta.get("gen"), int):
-                    gen = meta["gen"]
-                    continue
-                ts = obj.get("ts")
-                d = obj.get("d")
-                if isinstance(d, str) and isinstance(ts, (int, float)):
-                    its = int(ts)
-                    if its > max_ts:
-                        max_ts = its
-                    chunks.append((its, d))
+        st = path.stat()
     except OSError:
         return [], 0, -1
-    return parse_chunks(chunks, session, gen, final=final), max_ts, gen
+    if not stat.S_ISREG(st.st_mode):
+        return [], 0, -1
+    ckey = (str(path), st.st_ino, final)
+    cached_hit: tuple[list[dict[str, Any]], int, int] | None = None
+    resume: tuple[int, bytes, bytes, int, _LineBuilder] | None = None
+    with _CACHE_LOCK:
+        cached = _PARSE_CACHE.get(ckey)
+        if cached and cached[0] == st.st_size and cached[1] == st.st_mtime_ns:
+            cached_hit = (cached[7], cached[5], cached[4])
+        elif cached and 0 < cached[0] < st.st_size:
+            resume = (cached[0], cached[2], cached[3], cached[5], cached[6])
+            _PARSE_CACHE.pop(ckey, None)  # exclusive ownership while advancing
+    if cached_hit is not None:
+        return [dict(e) for e in cached_hit[0]], cached_hit[1], cached_hit[2]
+    offset, max_ts, builder = 0, 0, _LineBuilder(session, 0)
+    try:
+        with path.open("rb") as fh:
+            fd = fh.fileno()
+            if resume is not None:
+                c_off, c_head, c_tail, c_ts, c_builder = resume
+                if _read_anchors(fd, c_off) == (c_head, c_tail):
+                    offset, max_ts, builder = c_off, c_ts, c_builder
+                    fh.seek(offset)
+            new_offset, max_ts, trailing = _feed_jsonl_lines(fh, builder, max_ts)
+            head_b, tail_b = _read_anchors(fd, new_offset)
+    except OSError:
+        return [], 0, -1
+    out = builder.snapshot_lines(max_ts, final=final, extra=trailing)
+    eff_ts = max(max_ts, trailing[0]) if trailing is not None else max_ts
+    if trailing is None:
+        with _CACHE_LOCK:
+            if len(_PARSE_CACHE) >= _PARSE_CACHE_MAX:
+                _PARSE_CACHE.clear()
+            _PARSE_CACHE[ckey] = (new_offset, st.st_mtime_ns, head_b, tail_b, builder.gen, eff_ts, builder, out)
+    return [dict(e) for e in out], eff_ts, builder.gen
 
 
 def detect_tool(entries: list[dict[str, Any]]) -> tuple[str, str]:
@@ -941,13 +1089,13 @@ def _under_path(cwd: str, root: str) -> bool:
     return a == b or a.startswith(b + "/")
 
 
-def _path_owned(cwd: str, root: str, worktree_paths: list[str] | None = None) -> bool:
+def _path_owned(cwd: str, root: str, worktree_paths: list[str] | None = None, *, _candidates: list[str] | None = None) -> bool:
     if not _under_path(cwd, root):
         return False
-    if not worktree_paths:
+    if not worktree_paths and _candidates is None:
         return True
     target = root.rstrip("/")
-    candidates = sorted({p.rstrip("/") for p in worktree_paths if p} | {target}, key=len, reverse=True)
+    candidates = _candidates if _candidates is not None else sorted({p.rstrip("/") for p in (worktree_paths or []) if p} | {target}, key=len, reverse=True)
     owner = next((w for w in candidates if _under_path(cwd, w)), None)
     return owner == target
 
@@ -979,31 +1127,50 @@ def workspace_sessions(
             live_panes = ade_basement.panes()
         except Exception:
             live_panes = []
+    target = path.rstrip("/")
+    candidates = sorted({p.rstrip("/") for p in worktree_paths if p} | {target}, key=len, reverse=True) if worktree_paths else None
     headers: dict[str, dict[str, Any]] = {}
+    mtimes: dict[str, float] = {}
     matched: set[str] = set()
-    for f in d.glob("*.jsonl"):
-        if f.is_symlink():
+    try:
+        entries = list(os.scandir(d))
+    except OSError:
+        return []
+    for ent in entries:
+        if ent.is_symlink():
             continue
-        with contextlib.suppress(ValueError):
-            stem = valid_session(f.stem)
-            meta = _read_header(f)
-            headers[stem] = meta
-            if _path_owned(str(meta.get("cwd") or ""), path, worktree_paths):
-                matched.add(stem)
+        name = ent.name
+        if name.endswith(".jsonl.1"):
+            stem_raw, is_cur = name[:-8], False
+        elif name.endswith(".jsonl"):
+            stem_raw, is_cur = name[:-6], True
+        else:
+            continue
+        with contextlib.suppress(ValueError, OSError):
+            stem = valid_session(stem_raw)
+            st = ent.stat()
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            mtimes[stem] = max(mtimes.get(stem, 0.0), st.st_mtime)
+            if is_cur:
+                meta = _read_header(Path(ent.path))
+                headers[stem] = meta
+                if _path_owned(str(meta.get("cwd") or ""), path, _candidates=candidates):
+                    matched.add(stem)
     for p in live_panes:
         s = p.get("session") or ""
-        if not s or not _path_owned(p.get("cwd") or "", path, worktree_paths):
+        if not s or not _path_owned(p.get("cwd") or "", path, _candidates=candidates):
             continue
         with contextlib.suppress(ValueError):
             stem = valid_session(s)
             meta_cwd = str(headers.get(stem, {}).get("cwd") or "")
             # Allow live cwd matching only when the session didn't originate in another workspace.
-            if not meta_cwd or _path_owned(meta_cwd, path, worktree_paths) or _under_path(path, meta_cwd):
+            if not meta_cwd or _path_owned(meta_cwd, path, _candidates=candidates) or _under_path(path, meta_cwd):
                 matched.add(stem)
     if agent_sessions is not None:
         matched = {s for s in matched if s in agent_sessions or bool(headers.get(s, {}).get("agent"))}
-    existing = [s for s in matched if (d / f"{s}.jsonl").is_file() or (d / f"{s}.jsonl.1").is_file()]
-    return sorted(existing, key=lambda s: _session_mtime(d, s), reverse=True)
+    existing = [s for s in matched if s in mtimes]
+    return sorted(existing, key=lambda s: mtimes.get(s, 0.0), reverse=True)
 
 
 def read_workspace(

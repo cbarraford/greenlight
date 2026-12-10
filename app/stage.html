@@ -249,6 +249,7 @@ body.past #s.frame::before{padding:var(--ds-space-8) var(--ds-space-24) 0}
 #status svg.tone{flex:none;margin:0;color:var(--now)}
 .now svg.tone,#status svg.tone,svg[data-icon="working"]{animation:spin .9s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
+body.gl-hidden *,body.paused *{animation-play-state:paused !important}
 body.status #s{padding-bottom:calc(var(--ds-space-24) + var(--ds-space-32))}
 body.status #s.frame,[data-look] body.status #s.frame{height:calc(100% - var(--ds-space-32) - 1px);min-height:0;padding-bottom:0}  /* Chief's own page ends above it */
 [data-look=phosphor] #status{border-top-style:dashed}
@@ -634,12 +635,21 @@ const VISUALS = (() => {
   // 01: florets at the golden angle (r ∝ √i), turning slowly, with a ripple of size and ink running out from the centre.
   function phyllotaxis(w, h){
     const R = Math.min(w, h) * .44, N = Math.round(clip(R * R / 60, 120, 1100)), c = R / Math.sqrt(N), GA = Math.PI * (3 - Math.sqrt(5));
+    const rads = new Float32Array(N), qs = new Float32Array(N), angs = new Float32Array(N);
+    for (let i = 1; i < N; i++) { const r = c * Math.sqrt(i); rads[i] = r; qs[i] = r / R; angs[i] = i * GA; }
+    const LEVELS = 12, xs = new Float32Array(N), ys = new Float32Array(N), sz = new Float32Array(N), lv = new Uint8Array(N);
     return (g, t, a) => {
       const cx = w / 2, cy = h / 2, spin = t * .06;
       for (let i = 1; i < N; i++) {
-        const r = c * Math.sqrt(i), q = r / R, wave = .5 + .5 * Math.sin(q * 10 - t * 2.4);
-        g.globalAlpha = a * (.1 + .55 * wave) * (1 - q * .55);
-        g.beginPath(); g.arc(cx + r * Math.cos(i * GA + spin), cy + r * Math.sin(i * GA + spin), Math.max(.6, c * (.16 + .2 * wave)), 0, TAU); g.fill();
+        const r = rads[i], q = qs[i], ang = angs[i] + spin, wave = .5 + .5 * Math.sin(q * 10 - t * 2.4);
+        xs[i] = cx + r * Math.cos(ang); ys[i] = cy + r * Math.sin(ang);
+        sz[i] = Math.max(.6, c * (.16 + .2 * wave));
+        lv[i] = Math.min(LEVELS, Math.max(1, Math.round(LEVELS * (.1 + .55 * wave) * (1 - q * .55))));
+      }
+      for (let l = 1; l <= LEVELS; l++) {
+        g.globalAlpha = a * (l / LEVELS); g.beginPath();
+        for (let i = 1; i < N; i++) if (lv[i] === l) { const x = xs[i], y = ys[i], rr = sz[i]; g.moveTo(x + rr, y); g.arc(x, y, rr, 0, TAU); }
+        g.fill();
       }
     };
   }
@@ -682,15 +692,20 @@ const VISUALS = (() => {
     const ox = (w - (cols - 1) * pit) / 2, oy = (h - (rows - 1) * pit) / 2, at = new Float32Array(N).fill(-1), sweeps = [];
     let steps = 0;
     for (let p = 2; p * p < N + 2; p++) if (at[p - 2] < 0) { sweeps.push([steps, p]); for (let m = p * p; m < N + 2; m += p) if (at[m - 2] < 0) at[m - 2] = steps++; }
-    const RUN = 9, HOLD = 2.5, rate = Math.max(1, steps) / RUN, sz = pit * .34;
+    const RUN = 9, HOLD = 2.5, rate = Math.max(1, steps) / RUN, sz = pit * .34, half = sz / 2, lv = new Uint8Array(N), LEVELS = 16;
     return (g, t, a) => {
       const u = t % (RUN + HOLD), now = u * rate, done = u >= RUN;
       let cur = 0; for (const [s0, p] of sweeps) if (s0 <= now) cur = p;
       for (let k = 0; k < N; k++) {
-        const x = ox + (k % cols) * pit, y = oy + Math.floor(k / cols) * pit, hit = at[k] >= 0 && at[k] <= now;
+        const hit = at[k] >= 0 && at[k] <= now;
         const fresh = hit ? clip(1 - (now - at[k]) / (rate * .35), 0, 1) : 0;
-        g.globalAlpha = a * (k + 2 === cur && !done ? .9 : hit ? .06 + .6 * fresh : at[k] < 0 && (done || k + 2 < cur) ? .62 : .2);
-        g.fillRect(x - sz / 2, y - sz / 2, sz, sz);
+        const al = k + 2 === cur && !done ? .9 : hit ? .06 + .6 * fresh : at[k] < 0 && (done || k + 2 < cur) ? .62 : .2;
+        lv[k] = Math.min(LEVELS, Math.max(1, Math.round(al * LEVELS)));
+      }
+      for (let l = 1; l <= LEVELS; l++) {
+        g.globalAlpha = a * (l / LEVELS); g.beginPath();
+        for (let k = 0; k < N; k++) if (lv[k] === l) g.rect(ox + (k % cols) * pit - half, oy + Math.floor(k / cols) * pit - half, sz, sz);
+        g.fill();
       }
     };
   }
@@ -763,7 +778,17 @@ const fx = (() => {
   let mode = "off", vState = "off", vEnergy = 0, sEnergy = 0, n = 0, cols = 1, rows = 1, pit = 20, w = 0, h = 0, ox = 0, oy = 0;
   let th, nx, om, zone, lockT, seg, lev, used, aimAt = null, ink = "", t0 = 0, last = 0, raf = 0, vis = 0, v0 = 1, born = null;
   let frontierY = 0, targetFrontierY = 0, floorY = 0, pulseT = -1e9, words = [], useVz = false, vz = null, vzKey = "", vt = 0;
-  const on = () => !matchMedia("(prefers-reduced-motion: reduce)").matches && document.documentElement.dataset.motion !== "off";
+  let histRect = null, scrollRaf = 0;
+  const rmMql = matchMedia("(prefers-reduced-motion: reduce)"), csMql = matchMedia("(prefers-color-scheme: dark)");
+  let rmMatches = rmMql.matches;
+  rmMql.addEventListener("change", e => { rmMatches = e.matches; });
+  const readInk = () => { ink = getComputedStyle(document.body).color; };
+  readInk();
+  csMql.addEventListener("change", readInk);
+  new MutationObserver(readInk).observe(document.documentElement, {attributes: true, attributeFilter: ["data-appearance", "data-look", "data-accent", "style"]});
+  const on = () => !(rmMatches = matchMedia("(prefers-reduced-motion: reduce)").matches) && document.documentElement.dataset.motion !== "off";
+  const onFast = () => !rmMatches && document.documentElement.dataset.motion !== "off";
+  const isPaused = () => document.hidden || document.body.classList.contains("paused");
   const isCanvas = () => document.body.dataset.surface === "canvas";
   const thinking = () => mode === "think" || mode === "scatter" || mode === "frontier" || mode === "reveal";
   // Every visible line box under `root` (and bar tracks / chart bar tops); an iframe gets clean horizontal guide bands.
@@ -821,9 +846,10 @@ const fx = (() => {
   // Also softly clears a halo around #hist when visible so needles never clip sharply against its box.
   function histMask(){
     const el = document.getElementById("hist");
-    if (!el || el.hidden) return;
+    if (!el || el.hidden) { histRect = null; return; }
     const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return;
+    if (r.width <= 0 || r.height <= 0) { histRect = null; return; }
+    histRect = {left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height};
     for (let i = 0; i < n; i++) {
       const x = ox + (i % cols) * pit, y = oy + Math.floor(i / cols) * pit;
       const d = Math.hypot(Math.max(r.left - x, 0, x - r.right), Math.max(r.top - y, 0, y - r.bottom));
@@ -977,18 +1003,18 @@ const fx = (() => {
     if (mode === "frontier") cut(-20, -20, w + 40, frontierY + 40);
     else if (floorY > 0) cut(-20, -20, w + 40, floorY - 4);
     for (const l of words) cut(l.x, l.y - l.hh, l.w, l.hh * 2);
-    const hb = document.getElementById("hist");
-    if (hb && !hb.hidden) { const r = hb.getBoundingClientRect(); if (r.width > 0) cut(r.left, r.top, r.width, r.height); }
+    if (histRect && histRect.width > 0) cut(histRect.left, histRect.top, histRect.width, histRect.height);
     g.globalCompositeOperation = "source-over"; g.globalAlpha = 1;
   }
-  const canAmbient = el => on() && !isCanvas() && (vState === "listen" || vState === "speak") && contentFloor(el) < h - 24;
+  const canAmbient = el => on() && !isCanvas() && (vState === "listen" || vState === "speak") && contentFloor(el) < (h || innerHeight) - 24;
   const land = () => { if (born) { born.classList.remove("born"); animEl(born, "emerge"); born = null; } };
   function clearOut(){ if (raf) { cancelAnimationFrame(raf); raf = 0; } mode = "off"; vis = 0; aimAt = null; g.clearRect(0, 0, w, h); delete document.body.dataset.fx; }
   function frame(now){
     raf = 0;
-    if (mode !== "off" && !on()) return stop();
+    if (mode !== "off" && !onFast()) return stop();
+    if (isPaused()) { last = 0; return; }
     const dt = Math.min(40, now - (last || now)), e = now - t0; last = now;
-    ink = getComputedStyle(document.body).color;  // every frame: appearance can flip mid-thought
+    if (!ink) readInk();
     sEnergy += (vEnergy - sEnergy) * Math.min(1, dt / 110);
     if (mode === "scatter" && e >= SCATTER) { mode = "think"; aimAt = null; document.body.dataset.fx = "think"; }
     if (mode === "frontier") frontierY += (targetFrontierY - frontierY) * Math.min(1, dt / 90);
@@ -1015,7 +1041,7 @@ const fx = (() => {
     else { step(dt, lock, now, baseK, pull); draw(lock, q, e, now); }
     raf = requestAnimationFrame(frame);
   }
-  const kick = () => { if (!raf) { last = 0; raf = requestAnimationFrame(frame); } };
+  const kick = () => { if (!raf && !isPaused()) { last = 0; raf = requestAnimationFrame(frame); } };
   function ambient(el = document.getElementById("s")){
     if (thinking()) return;
     if (!canAmbient(el)) { if (mode === "ambient") { mode = "off"; kick(); } return; }
@@ -1044,7 +1070,7 @@ const fx = (() => {
     if (!ls.length) return think();
     aim(ls);
     for (let i = 0; i < n; i++) if (aimAt[i * 4 + 2] >= 0) th[i] = 0;
-    zone.fill(1); floorY = 0; words = []; mode = "scatter"; t0 = performance.now(); vis = Math.max(vis, .85);
+    zone.fill(1); floorY = 0; words = []; histMask(); mode = "scatter"; t0 = performance.now(); vis = Math.max(vis, .85);
     document.body.dataset.fx = "scatter"; kick();
   }
   function think(){
@@ -1087,14 +1113,19 @@ const fx = (() => {
   }
   function voice(st, energy){
     if (isCanvas()) return;
+    const prev = vState;
     vState = ["listen", "speak", "think", "muted", "off"].includes(st) ? st : "off";
     vEnergy = clamp(+energy || 0);
-    if (!thinking()) ambient(document.getElementById("s"));
+    if (!thinking()) {
+      if (mode === "ambient" && vState === prev) { kick(); return; }
+      ambient(document.getElementById("s"));
+    }
   }
   function pulse(){ if (mode === "think" || mode === "scatter" || mode === "frontier") pulseT = performance.now(); }
   function reclear(){
     if (mode === "think" || mode === "ambient") syncZone(document.getElementById("s"));
     else if (mode === "frontier") { zone.fill(1); histMask(); }
+    else histMask();
   }
   addEventListener("resize", () => {
     if (mode === "off") return;
@@ -1102,11 +1133,24 @@ const fx = (() => {
     const cur = document.getElementById("s");
     if (mode === "think") syncZone(cur);
     else if (mode === "ambient") { if (canAmbient(cur)) syncZone(cur); else { mode = "off"; kick(); } }
-    else if (mode === "frontier") targetFrontierY = contentBottom(cur);
-    else if (mode === "reveal") aim(lines(born || cur));
+    else if (mode === "frontier") { targetFrontierY = contentBottom(cur); histMask(); }
+    else if (mode === "reveal") { aim(lines(born || cur)); histMask(); }
     else if (mode === "scatter") { mode = "think"; aimAt = null; document.body.dataset.fx = "think"; syncZone(cur); }
   });
-  addEventListener("scroll", () => { if (mode === "ambient" || mode === "frontier") reclear(); }, { passive: true });
+  addEventListener("scroll", () => {
+    if ((mode === "ambient" || mode === "frontier") && !scrollRaf) {
+      scrollRaf = requestAnimationFrame(() => { scrollRaf = 0; if (mode === "ambient" || mode === "frontier") reclear(); });
+    }
+  }, { passive: true });
+  const syncPause = () => {
+    if (isPaused()) { if (raf) { cancelAnimationFrame(raf); raf = 0; } last = 0; }
+    else if (mode !== "off" || vis > 0) kick();
+  };
+  document.addEventListener("visibilitychange", () => {
+    document.body.classList.toggle("gl-hidden", document.hidden);
+    syncPause();
+  });
+  new MutationObserver(syncPause).observe(document.body, {attributes: true, attributeFilter: ["class"]});
   return {enabled: on, thinking, visible: () => vis >= .08, scatter, think, reveal, frontier, settle, voice, ambient, pulse, reclear, stop};
 })();
 // The snapshot's MR chips by ref ({"!12": {tone, label}}), and where a ref sits in text: not inside a word, a path or code.
@@ -1147,13 +1191,17 @@ function chipify(nodes, seen = new Set()){
 // of the width, so a status change moves nothing else. Not while text streams: its last table is still growing.
 function freeze(s){
   if (s.classList.contains("streaming")) return;
+  const plan = [];
   s.querySelectorAll("table.grid").forEach(t => {
     if (t.querySelector(":scope > colgroup")) return;
     const w = t.getBoundingClientRect().width, ths = [...(t.tHead?.rows[0]?.cells || [])];
     if (!w || !ths.length) return;
-    const cg = $("colgroup"); ths.forEach(th => { const c = $("col"); c.style.width = (th.getBoundingClientRect().width / w * 100).toFixed(3) + "%"; cg.append(c); });
-    t.prepend(cg);  // the table's own attributes stay as drawn: morph() still knows it
+    plan.push([t, ths.map(th => (th.getBoundingClientRect().width / w * 100).toFixed(3) + "%")]);
   });
+  for (const [t, ws] of plan) {
+    const cg = $("colgroup"); ws.forEach(wt => { const c = $("col"); c.style.width = wt; cg.append(c); });
+    t.prepend(cg);  // the table's own attributes stay as drawn: morph() still knows it
+  }
 }
 // A card brought up to date in place (issue 208): the same element keeps its place and only what differs changes, so a card
 // that comes again with the same kind and title doesn't redraw or move.
@@ -1372,7 +1420,10 @@ function preview(id){
   const cv = document.getElementById("fx"), g = cv.getContext("2d");
   const rm = matchMedia("(prefers-reduced-motion: reduce)"), cs = matchMedia("(prefers-color-scheme: dark)");
   const still = () => /^#preview=\w+&still=1$/.test(location.hash) || rm.matches || document.documentElement.dataset.motion === "off";
-  let draw, w = 0, h = 0, t = 0, last = 0, raf = 0;
+  let draw, w = 0, h = 0, t = 0, last = 0, raf = 0, ink = "";
+  const readInk = () => { ink = getComputedStyle(document.body).color; };
+  readInk();
+  new MutationObserver(readInk).observe(document.documentElement, {attributes: true, attributeFilter: ["data-appearance", "data-look", "data-accent", "style"]});
   const stopRaf = () => { if (raf) { cancelAnimationFrame(raf); raf = 0; } last = 0; };
   const fit = () => {
     const d = Math.min(2, devicePixelRatio || 1); w = innerWidth; h = innerHeight;
@@ -1383,7 +1434,7 @@ function preview(id){
   const paint = dt => {
     if (!draw || w <= 0 || h <= 0) return;
     t += dt; g.clearRect(0, 0, w, h); g.lineCap = "round"; g.lineWidth = 1;
-    g.strokeStyle = g.fillStyle = getComputedStyle(document.body).color; draw(g, t, 1);
+    g.strokeStyle = g.fillStyle = ink || (readInk(), ink); draw(g, t, 1);
   };
   const tick = now => {
     raf = 0;
@@ -1394,7 +1445,12 @@ function preview(id){
   const sync = () => {
     stopRaf();
     if (document.hidden || !draw || w <= 0 || h <= 0) return;
-    if (still()) { if (t === 0) for (let i = 0; i < 150; i++) paint(1 / 30); else paint(0); }  // a still frame 5 s in
+    if (still()) {
+      if (t === 0) {
+        if (id === "murmuration" || id === "flow") { for (let i = 0; i < 150; i++) paint(1 / 30); }
+        else paint(5);
+      } else paint(0);
+    }  // a still frame 5 s in
     else raf = requestAnimationFrame(tick);
   };
   const start = () => { t = 0; fit(); sync(); };
@@ -1403,7 +1459,7 @@ function preview(id){
   addEventListener("hashchange", sync);
   document.addEventListener("visibilitychange", sync);
   rm.addEventListener("change", sync);
-  cs.addEventListener("change", () => { if (!document.hidden && draw && w > 0 && h > 0) paint(0); });
+  cs.addEventListener("change", () => { readInk(); if (!document.hidden && draw && w > 0 && h > 0) paint(0); });
 }
 const previewId = /^#preview=(\w+)(?:&still=1)?$/.exec(location.hash)?.[1];
 if (previewId) preview(previewId); else stage.wait("Listening", "Say something, or “goodbye” to stop.");

@@ -33,7 +33,7 @@ struct LevelFace: View {
 final class FloorState: ObservableObject { @Published var at = "pipe"; @Published var project = ""; @Published var colors = [String]() }  // project: the window's, centered in the title bar; colors: its projects' (none: All projects)
 struct Floors: View {
     @ObservedObject var s: FloorState
-    @ObservedObject var c: Core  // its look bumps when the appearance changes
+    @ObservedObject var look: ChromeLook  // bumps only when appearance/theme/font changes (never on chat keystrokes/ticks)
     var pick: () -> Void = {}  // the project chip: a terminal window's Open projects, L1's menu
     let go: (String) -> Void
     /// (floor, name, glyph): center = the mark, basement = terminal, pipe = a single pane.
@@ -44,7 +44,7 @@ struct Floors: View {
         [.font: NSFont.systemFont(ofSize: DS.TypeRole.label.size * textSizes.upperBound / 13, weight: .medium)]).width)
         + FloorSegment.padOn * 2 + FloorSegment.glyph + FloorSegment.gap + FloorSegment.minWidth * 2 + DS.Space.s2 * 2
     var body: some View {
-        let _ = c.look
+        let _ = look.look
         HStack(spacing: DS.Space.s8) {
             if let devName {  // a dev copy: a "Dev" tag with the debug glyph, whose workspace in its help
                 Label { Text("Dev") } icon: { Image(ds: "hammer", size: iconSize(DS.TypeRole.labelSm.size, scaled: false)) }
@@ -97,10 +97,10 @@ struct FloorSegment: View {
 /// title bar; a click opens the picker. All projects shows the grid glyph in place of a monogram.
 struct ProjectChip: View {
     @ObservedObject var s: FloorState
-    @ObservedObject var c: Core
+    @ObservedObject var look: ChromeLook
     let pick: () -> Void
     var body: some View {
-        let _ = c.look
+        let _ = look.look
         if !s.project.isEmpty && s.at != "pipe" {  // the Pipe is just the terminals: no project chip there
             Button(action: pick) {
                 HStack(spacing: DS.Space.s4) {
@@ -123,7 +123,7 @@ func floorBar(_ w: NSWindow, _ f: Floors) {
     a.view = h; a.layoutAttribute = .trailing
     w.addTitlebarAccessoryViewController(a)
     guard let tb = w.standardWindowButton(.closeButton)?.superview else { return }  // the title bar itself: no accessory slot is centered
-    let p = NSHostingView(rootView: ProjectChip(s: f.s, c: f.c, pick: f.pick)); p.translatesAutoresizingMaskIntoConstraints = false
+    let p = NSHostingView(rootView: ProjectChip(s: f.s, look: f.look, pick: f.pick)); p.translatesAutoresizingMaskIntoConstraints = false
     tb.addSubview(p)
     let mid = p.centerXAnchor.constraint(equalTo: tb.centerXAnchor); mid.priority = .defaultHigh  // centered, unless the floors are in the way
     NSLayoutConstraint.activate([mid, p.centerYAnchor.constraint(equalTo: tb.centerYAnchor),

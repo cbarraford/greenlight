@@ -17,10 +17,8 @@ extension App {
             // ponytail: a reattach shows tmux's current screen only (older scrollback stays in tmux), and sessions a crash
             // orphaned before a save stay on the socket; reap ones not in the saved layout here if they pile up
             termLoaded = true
-            func jsonFile(_ u: URL) -> Any? {
-                (try? Data(contentsOf: u)).flatMap { try? JSONSerialization.jsonObject(with: $0) }
-            }
             if let web {
+                termFeedBatcher.clear(web: web)
                 termTheme(web)
                 var boot: [String: Any] = [
                     "asked": askedWorkspaces.sorted(),
@@ -29,7 +27,8 @@ extension App {
                 ]
                 // the floor and the trees before the layout (issue 196): the sidebar is out before the first frame, and a one-project window
                 // has its host and folder at restore, so its first shell doesn't wait on dash.py trees
-                if let projs = jsonFile(projectsFile) { boot["projects"] = projs }
+                let projs = savedProjects
+                if !projs.isEmpty { boot["projects"] = projs }
                 // every ready marks its window loaded, a payload or not (none held then: holding needs a published one)
                 let held = paneReplay.takeHeld(for: wid, open: Set(termWins.keys))
                 if var obj = paneReplay.replay(lastTreesObj) {
@@ -44,10 +43,12 @@ extension App {
                 if let launch = pendingTermLaunch.removeValue(forKey: wid) {
                     boot["launch"] = ["path": launch.path, "resume": launch.resume]
                 }
-                if let st = jsonFile(termState(wid)) { boot["restore"] = st }
+                if let st = termStateOnDisk(wid) { boot["restore"] = st }
                 web.callJS("window.term && term.bootstrap", [boot])
             }
             flushPalette(web)  // palette actions it missed
+            // a page's first load: a fetch publishes every host's pane states to it (a live stream's unchanged frames don't, and the
+            // boot's replay drops states over 5 s old)
             if lastTreesObj == nil || Date().timeIntervalSince(treesFreshAt) > 5 { pushTrees() }
         case "painted": break  // its restored layout has drawn: userContentController reveals the window
         case "open":
@@ -70,6 +71,7 @@ extension App {
             ptySize[id] = (cols, rows)
             if !termBridge.resize(id: id, cols: cols, rows: rows) { ptys[id]?.resize(cols: cols, rows: rows) }
         case "close":  // you closed it: the session goes too, but an agent's own (keep) only detaches, as quitting the app does
+            if let web { termFeedBatcher.clear(web: web, tid: tid) }
             let kill = App.closeEnds(b, session: session) { self.heldElsewhere($0, except: { $0 == id }) }
             let wasBridged = termBridge.hasPane(id)
             stopPty(id, killSession: kill); ptySession[id] = nil
@@ -97,15 +99,20 @@ extension App {
             claudeP(text, model: "claude-sonnet-5-5", fallbacks: lookFallbacks) { [weak web] out in web?.callJS("term.looked", [String(out.prefix(4000))]) }
         case "band":  // the tab strip's computed color, so the title band matches it
             if let color = parseCSSColor(b["color"] as? String ?? "") { web?.window?.backgroundColor = color }
-        case "trees": pushTrees()
+        case "trees": pushTrees()  // the sidebar's ↻: a fetch (its spinner stops on the list it publishes, which a poke's unchanged frame never does)
         case "rescan": rescan()  // the Basement footer's ↻, as Greenlight Center's
         case "turn":  // a Claude pane's spinner stayed gone: dash.py turn reads its screen (greenlight's agent_state), answered with term.turn
             guard let session, let ws = b["ws"] as? String, runsScripts(ws), let at = paneTarget(ws) else { return }  // @host shells: no scripts there; @local: this Mac's own
+            let rpcKey = "turn:\(id)"
+            let token = beginCancelableRPC(rpcKey)
             var out = ""
-            ssh("\(pyCmd(on: at.host))/dash.py turn \(shellQuote(session))", on: at.host, onLine: { out += $0 }, onExit: { [weak web] code in
+            let proc = ssh("\(pyCmd(on: at.host))/dash.py turn \(shellQuote(session))", on: at.host, onLine: { out += $0 }, onExit: { [weak self, weak web] code in
+                self?.finishCancelableRPC(rpcKey, token: token)
+                guard self?.isCurrentRPC(rpcKey, token: token) ?? true else { return }
                 let o = out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? ["session": session, "error": "exit \(code)"]
                 web?.callJS("window.term && term.turn", [o])
             })
+            trackCancelableRPC(rpcKey, token: token, proc: proc)
         case "history":  // ⌘F History: capture newest 2 MB of unwrapped tmux scrollback for unified search
             guard let session, let at = paneTarget(b["ws"] as? String ?? "") else { return }
             historyProcs.removeValue(forKey: id)?.terminate()
@@ -121,15 +128,23 @@ extension App {
         case "tree":  // the sidebar's workspace menu: dash.py tree info|rm|goal|cfg|merge|new|diff|feedback|hold <path>, answered with term.tree(json)
             guard let op = b["op"] as? String, sidebarOps.contains(op), (b["text"] as? String)?.count ?? 0 <= 20000, let path = b["path"] as? String,
                   isValidPosixPath(path) else { return }
+            let isReadOnly = op == "info" || op == "diff" || op == "preview"
+            let rpcKey = "term-tree:\(wid):\(op):\(path)"
+            let token = isReadOnly ? beginCancelableRPC(rpcKey) : 0
             var out = ""
             let h = workspaceHost(path: path, fallback: greenlight.chatHost)
-            ssh("\(pyCmd(on: h))/dash.py tree \(op) \(shellQuote(path))\(b["force"] as? Bool == true ? " --force" : "")", on: h, stdin: b["text"] as? String ?? "",
+            let proc = ssh("\(pyCmd(on: h))/dash.py tree \(op) \(shellQuote(path))\(b["force"] as? Bool == true ? " --force" : "")", on: h, stdin: b["text"] as? String ?? "",
                 onLine: { out += $0 }, onExit: { [weak self, weak web] code in
+                if isReadOnly {
+                    self?.finishCancelableRPC(rpcKey, token: token)
+                    guard self?.isCurrentRPC(rpcKey, token: token) ?? true else { return }
+                }
                 let js = safeJSONPayload(out, fallback: ["op": op, "path": path, "error": noAnswer(h, code)])
                 web?.callJSRawJSON("window.term && term.tree", js)
-                if op != "info" && op != "diff" && op != "preview" { self?.pushTrees() }
+                if !isReadOnly { self?.wantTrees(.action, only: treesSide(of: h)) }
                 if let what = actedVerb[op], let c = self?.greenlight { c.acted(op == "new" ? c.made(out) ?? c.wsName(path: path) : c.wsName(path: path), what, code, out) }
             })
+            if isReadOnly { trackCancelableRPC(rpcKey, token: token, proc: proc) }
         case "palette":
             openPalette(actionsMode: (b["mode"] as? String) == "actions", from: web?.window)
         case "dwim":  // ⌘J's palette, typed with nothing to jump to: a board command (dwim.py), else a question for Chief in the chat
@@ -174,9 +189,8 @@ extension App {
         case "copy":
             if let s = b["text"] as? String { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(s, forType: .string) }
         case "save":
-            if let st = b["state"], JSONSerialization.isValidJSONObject(st), let d = try? JSONSerialization.data(withJSONObject: st) {
-                try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-                try? d.write(to: termState(wid), options: .atomic)
+            if let st = b["state"], JSONSerialization.isValidJSONObject(st) {
+                saveTermState(wid: wid, state: st)
             }
         case "name":
             let tab = b["tab"] as? Int ?? 0, auto = b["auto"] as? Bool ?? false
@@ -187,14 +201,18 @@ extension App {
             termBadges[wid] = max(0, b["n"] as? Int ?? 0)
             let n = termBadges.values.reduce(0, +); NSApp.dockTile.badgeLabel = n > 0 ? "\(n)" : nil
         case "file":  // a dropped or pasted file: written where the pane's shell runs (uid-private 0700 dir, 0600 file), its path goes back to be pasted
-            guard let at = paneTarget(b["ws"] as? String ?? ""), let data = b["data"] as? String, data.count <= 14_000_000,
-                  data.range(of: #"^[A-Za-z0-9+/=]*$"#, options: .regularExpression) != nil else { return }
+            guard let at = paneTarget(b["ws"] as? String ?? ""), let data = b["data"] as? String, data.count <= 14_000_000 else { return }
             let fname = droppedFileName(b["name"] as? String ?? "")
-            var writtenPath = ""
-            ssh("umask 077; d=\"${XDG_RUNTIME_DIR:-/tmp}/greenlight-$(id -u)\"; [ ! -L \"$d\" ] && mkdir -p \"$d\" && chmod 700 \"$d\" && [ -O \"$d\" ] && p=\"$d/\"\(shellQuote(fname)) && base64 -d > \"$p\" && printf '%s\\n' \"$p\"",
-                on: at.host, stdin: data, onLine: { writtenPath = $0 }, onExit: { [weak web] code in
-                web?.callJS("window.term && term.filed", [tid, code == 0 && !writtenPath.isEmpty ? writtenPath : ""])
-            })
+            DispatchQueue.global(qos: .userInitiated).async { [weak web] in
+                guard TermBridgePool.isBase64(data) else { return }
+                DispatchQueue.main.async {
+                    var writtenPath = ""
+                    ssh("umask 077; d=\"${XDG_RUNTIME_DIR:-/tmp}/greenlight-$(id -u)\"; [ ! -L \"$d\" ] && mkdir -p \"$d\" && chmod 700 \"$d\" && [ -O \"$d\" ] && p=\"$d/\"\(shellQuote(fname)) && base64 -d > \"$p\" && printf '%s\\n' \"$p\"",
+                        on: at.host, stdin: data, onLine: { writtenPath = $0 }, onExit: { [weak web] code in
+                        web?.callJS("window.term && term.filed", [tid, code == 0 && !writtenPath.isEmpty ? writtenPath : ""])
+                    })
+                }
+            }
         case "port":  // a dev-server port chip: localhost here, else through an ssh tunnel to the pane's host first; its state goes back to every window
             guard let port = b["port"] as? Int, (1024...65535).contains(port), let at = paneTarget(b["ws"] as? String ?? ""),
                   let u = URL(string: "http://localhost:\(port)") else { return }

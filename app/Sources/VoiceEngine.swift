@@ -202,6 +202,7 @@ final class Voice: NSObject, ObservableObject {
     /// Phosphor always wears dark; Default follows its window (nil), so the stage flips with the app.
     var stageAppearance: NSAppearance? { look.id == "phosphor" ? NSAppearance(named: .darkAqua) : nil }
     private var stageNav: StageNav?
+    private var lastStageTheme = ""
     private(set) var stageWebLoaded = false
     /// Returns `stageWeb` only if already instantiated, so passive probes never force-create a hidden WebView.
     var loadedStageWeb: WKWebView? { stageWebLoaded ? stageWeb : nil }
@@ -211,7 +212,7 @@ final class Voice: NSObject, ObservableObject {
         let nav = StageNav(u); stageNav = nav
         nav.option = { [weak self] i in self?.pickOption(i) }
         nav.ws = { [weak self] a, i in guard let self, self.on else { return }; self.core?.stageAct(a, self.targets.name(i)) }
-        nav.loaded = { [weak self] in guard let self else { return }; if self.stageNav?.flushedQueue != true { self.targets = StageTargets() }; self.targetsSent = nil; self.refsSent = nil; if let c = self.core { self.refs(c.pucks) }; if self.on { self.pushVoiceFX(force: true) } }  // the chips and reactive state again (#208)
+        nav.loaded = { [weak self] in guard let self else { return }; self.lastStageTheme = ""; if self.stageNav?.flushedQueue != true { self.targets = StageTargets() }; self.targetsSent = nil; self.refsSent = nil; if let c = self.core { self.refs(c.pucks) }; if self.on { self.pushVoiceFX(force: true) } }  // the chips and reactive state again (#208)
         return StageWebViewFactory.make(url: u, nav: nav, appearance: stageAppearance)
     }()
     func js(_ f: String, _ args: [Any]) {
@@ -219,7 +220,10 @@ final class Voice: NSObject, ObservableObject {
         let theme = stageThemeScript(themeVars: delegate.themeVars(), look: look, motionVars: motionVars)
         _ = stageWeb
         if stageNav?.ready == true {
-            stageWeb.evaluateJavaScript(theme)  // safety-ok: app-generated theme CSS variable statements only
+            if theme != lastStageTheme {
+                lastStageTheme = theme
+                stageWeb.evaluateJavaScript(theme)  // safety-ok: app-generated theme CSS variable statements only
+            }
             stageWeb.callJS(f, args)
         } else {
             stageNav?.queued.append(.call(theme: theme, fn: f, args: args))  // every call waits for the page, in order: the MR chips' map too (#208)
@@ -518,6 +522,30 @@ final class Voice: NSObject, ObservableObject {
         let ch = micTail > 0 && inFormat.channelCount > micTail ? inFormat.channelCount - micTail : 0
         if inFormat.channelCount > 1 { conv?.channelMap = [NSNumber(value: ch)]; lconv?.channelMap = [NSNumber(value: ch)] }
         input.removeTap(onBus: 0)
+        final class MeterThrottle: @unchecked Sendable {
+            private let lock = NSLock()
+            private var lastYou: TimeInterval = 0
+            private var lastChief: TimeInterval = 0
+            private var chiefZeroed = true
+            func shouldEmitYou(now: TimeInterval) -> Bool {
+                lock.lock(); defer { lock.unlock() }
+                guard now - lastYou >= 0.04 else { return false }
+                lastYou = now
+                return true
+            }
+            func shouldEmitChief(now: TimeInterval, active: Bool) -> Bool {
+                lock.lock(); defer { lock.unlock() }
+                if !active && chiefZeroed { return false }
+                guard now - lastChief >= 0.04 else { return false }
+                lastChief = now
+                if active { chiefZeroed = false }
+                return true
+            }
+            func markChiefZeroed() {
+                lock.lock(); chiefZeroed = true; lock.unlock()
+            }
+        }
+        let throttle = MeterThrottle()
         try input.tap(onBus: 0, bufferSize: 1024, format: inFormat) { [weak self] b, _ in
             guard let self else { return }
             self.lock.lock(); let r = self.request, off = self.micOff, out = self.voiceOut; self.lock.unlock()
@@ -528,13 +556,26 @@ final class Voice: NSObject, ObservableObject {
             if let lconv { convert(b, lconv, self.live.fmt).map { self.live.mic($0, silent: off || echoes && out) } }
             guard !off, let conv, let m = convert(b, conv, self.micFormat) else { return }  // muted: nothing for Apple's recognizer or the meter
             r?.append(m)
+            guard throttle.shouldEmitYou(now: ProcessInfo.processInfo.systemUptime) else { return }  // ~25Hz UI meter cadence (cuts ~46Hz main-thread spam)
             let l = level(m)
             DispatchQueue.main.async { self.meter.you = Array(self.meter.you.dropFirst()) + [l]; self.pushVoiceFX() }
         }
         inputTapped = true
         try engine.mainMixerNode.tap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] b, _ in
+            guard let self else { return }
+            self.lock.lock(); let out = self.voiceOut; self.lock.unlock()
+            guard throttle.shouldEmitChief(now: ProcessInfo.processInfo.systemUptime, active: out) else { return }
+            if !out {
+                DispatchQueue.main.async {
+                    var next = Array(self.meter.chief.dropFirst()) + [0]
+                    if next.allSatisfy({ $0 == 0 }) { throttle.markChiefZeroed(); next = [Float](repeating: 0, count: next.count) }
+                    self.meter.chief = next
+                    self.pushVoiceFX()
+                }
+                return
+            }
             let l = level(b)
-            DispatchQueue.main.async { guard let self else { return }; self.meter.chief = Array(self.meter.chief.dropFirst()) + [self.speaking > 0 ? l : 0]; self.pushVoiceFX() }
+            DispatchQueue.main.async { self.meter.chief = Array(self.meter.chief.dropFirst()) + [self.speaking > 0 ? l : 0]; self.pushVoiceFX() }
         }
         mixerTapped = true
         engine.prepare()

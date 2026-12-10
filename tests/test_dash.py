@@ -539,11 +539,11 @@ with _run(1, _err):
 with _run(0, "Mark ready\nMark #23 ready.\n"):
     assert dash.ask("p", "claude-haiku-5-5", "low") == "Mark ready\nMark #23 ready.\n"
 (dash.DASH / "suggest" / "ws-gh.json").unlink()
-with mock.patch.object(dash, "snapshot", return_value={"pucks": [pk]}), mock.patch.object(dash, "facts", return_value={}), _run(1, _err):
+with mock.patch.object(dash, "snapshot", return_value={"pucks": [pk]}), mock.patch.object(dash, "suggest_facts", return_value={}), _run(1, _err):
     _s = dash.suggest("ws-gh", model="claude-gone-1")
 assert "prompt" not in _s and "no answer" in _s["error"] and "issue" not in json.dumps(_s) and not (dash.DASH / "suggest" / "ws-gh.json").exists(), _s  # nothing cached: asked again next time
 # a one-line reply (no label line) is cached and answers the next call without asking again
-with mock.patch.object(dash, "snapshot", return_value={"pucks": [pk]}), mock.patch.object(dash, "facts", return_value={}), _run(0, "Mark #23 ready.\n"):
+with mock.patch.object(dash, "snapshot", return_value={"pucks": [pk]}), mock.patch.object(dash, "suggest_facts", return_value={}), _run(0, "Mark #23 ready.\n"):
     assert dash.suggest("ws-gh")["prompt"] == "Mark #23 ready."
 with mock.patch.object(dash, "snapshot", return_value={"pucks": [pk]}), mock.patch.object(dash, "ask", side_effect=AssertionError("asked again for a cached one-line reply")):
     assert dash.suggest("ws-gh")["prompt"] == "Mark #23 ready."
@@ -619,6 +619,8 @@ for _x in _t:
 _mr = _t[-1].pop("mr")
 assert [m["kind"] for m in _t[-1].pop("moves")] == ["ci"]  # its pipeline failed: Fix CI, though the MR isn't yours
 assert _mr["ref"] == "!7" and _mr["threads"] == 2 and _mr["rebase"] and "author" not in _mr and _mr["by"] == {"name": "x", "avatar": "u"}, _mr  # the card byline
+# the card's next step is cached under Center's key (dash.suggest_key, the same inputs as the puck's)
+assert len(_t[-1].pop("suggest_key")) == 12 and "suggestion_stale" not in _t[-1]
 # the live agent (working) wins over the scan's (waiting): not "needs you"
 assert _t[-1] == {"ade": "cmux", "project": "r", "name": "a", "path": "/r/a", "branch": "x", "main": False, "agent": "working",
                   "goal": "", "pinned": False, "active": None, "since": None, "created": None,
@@ -684,7 +686,12 @@ assert dash.settings("lifecycle-get", "greenlight", "")["checklist"] == ""
 # lands in your file, and they keep following it
 _lb = Path(tempfile.mkdtemp()) / "lc-base.md"
 _lcv = lambda c: f"# lc\n\nWhy.\n\n1. `ci_green` — CI.\n2. `merge` — Merge.\n\n## Local Checks\n\n- `lint`: {c}\n"
-with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_lb, _lb.read_text(), "bundled")):
+# these swap the base (or its id) for stand-ins, not files: the lifecycle's stat-keyed cache, keyed on the files, is off for them
+def _nocache():
+    return mock.patch.object(dash.greenlight, "_lifecycle_cache_key", lambda p: None)
+
+
+with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_lb, _lb.read_text(), "bundled")), _nocache():
     _lb.write_text(_lcv("make lint"))
     _g = dash.settings("lifecycle-get", "lc", "")
     dash.settings("lifecycle-set", "lc", json.dumps({k: _g[k] for k in ("stages", "options", "checklist", "intro")} | {"rules": "Mine."}))
@@ -706,7 +713,7 @@ _app = lambda g: {"stages": [{k: s.get(k, "") for k in ("key", "req", "done", "r
 _echo = lambda g: {k: v for k, v in _app(g).items() if k in g["tracks_base"]} | {"src": g["tracks_src"]}  # RulesStore.got()'s loadedDoc
 _sv = lambda order, rules: "# lc\n\nWhy.\n\n" + "\n".join(f"{i}. `{k}` — {k}." for i, k in enumerate(order, 1)) + f"\n\n## Rules\n\n{rules}\n"
 _keys = lambda g: [s["key"] for s in g["stages"]]
-with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_lb, _lb.read_text(), "bundled")):
+with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_lb, _lb.read_text(), "bundled")), _nocache():
     _lb.write_text(_sv(["ci_green", "verified", "reviewed", "merge"], "r1"))
     dash.settings("lifecycle-reset", "lc", "")
     _g = dash.settings("lifecycle-get", "lc", "")  # no copy yet: every part is the base's
@@ -770,7 +777,7 @@ dash.settings("lifecycle-reset", "lc", "")
 _gone = [False]
 _dflt = dash.greenlight.ROOT / "lifecycles/default.md"
 with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_dflt, _dflt.read_text(), "default") if _gone[0]
-                       else (_lb, _lb.read_text(), "bundled")):
+                       else (_lb, _lb.read_text(), "bundled")), _nocache():
     _lb.write_text(_sv(["ci_green", "merge"], "P0"))
     _g = dash.settings("lifecycle-get", "lc", "")
     dash.settings("lifecycle-set", "lc", json.dumps(_app(_g) | {"intro": "Mine.", "loaded": _echo(_g)}))
@@ -806,7 +813,7 @@ _pb.write_text(_sv(["ci_green", "deploy", "merge"], "Repo rule."))
 _src = ["repo"]
 with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_pb, _pb.read_text(), "repo") if _src[0] == "repo" and repo
                        else (dash.greenlight.ROOT / "lifecycles/default.md", (dash.greenlight.ROOT / "lifecycles/default.md").read_text(), "default")), \
-        mock.patch.object(dash.greenlight, "_base_id", lambda p, kind, f=None: "rid" if kind == "repo" else Path(f).name):
+        mock.patch.object(dash.greenlight, "_base_id", lambda p, kind, f=None: "rid" if kind == "repo" else Path(f).name), _nocache():
     _g = dash.settings("lifecycle-get", "lc", "")
     assert (_g["source"], _g["tracks_src"]) == ("repo", "repo"), _g
     _page, _loaded = _app(_g), _echo(_g)
@@ -819,7 +826,7 @@ with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_p
 dash.settings("lifecycle-reset", "lc", "")
 _rid = ["rid1"]
 with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_pb, _pb.read_text(), "repo")), \
-        mock.patch.object(dash.greenlight, "_base_id", lambda p, kind, f=None: _rid[0] if kind == "repo" else Path(f).name):
+        mock.patch.object(dash.greenlight, "_base_id", lambda p, kind, f=None: _rid[0] if kind == "repo" else Path(f).name), _nocache():
     _pb.write_text(_sv(["ci_green", "merge"], "R1"))
     _g = dash.settings("lifecycle-get", "lc", "")
     dash.settings("lifecycle-set", "lc", json.dumps(_app(_g) | {"intro": "Mine.", "loaded": _echo(_g)}))
@@ -1180,7 +1187,7 @@ _out = _io.StringIO()
 with mock.patch.object(dash, "snapshot", return_value={"pucks": [_p1]}), \
      mock.patch.object(dash, "record", side_effect=OSError("disk full")), \
      mock.patch.object(dash, "oops") as _oops, \
-     mock.patch.object(dash.time, "sleep", side_effect=StopIteration), \
+     mock.patch.object(dash, "_nap", side_effect=StopIteration), \
      mock.patch.object(sys, "stdout", _out), \
      _cl.suppress(StopIteration):
     dash._stream(1)
@@ -1188,7 +1195,7 @@ assert json.loads(_out.getvalue().strip()) == {"pucks": [_p1]} and _oops.call_co
 _out2 = _io.StringIO()
 with mock.patch.object(dash, "snapshot", side_effect=RuntimeError("boom")), \
      mock.patch.object(dash, "oops") as _oops2, \
-     mock.patch.object(dash.time, "sleep", side_effect=StopIteration), \
+     mock.patch.object(dash, "_nap", side_effect=StopIteration), \
      mock.patch.object(sys, "stdout", _out2), \
      _cl.suppress(StopIteration):
     dash._stream(1)
@@ -1236,6 +1243,44 @@ assert _new[0] != _old[-1]  # first frame of a new stream: a new signature even 
 _moved = _revs([_fa, _fb])
 assert _moved[0] != _moved[1]
 print("stream rev ok")
+# the app's poke: a line on the stream's stdin (moved off fd 0) ends the nap at once; its EOF (every app before pokes closed
+# stdin) ends the watch, never a spin, and the nap runs its full length
+_pr, _pw = os.pipe()
+dash._POKE_FD = _pr
+try:
+    os.write(_pw, b"\n")
+    _t6 = time.monotonic()
+    dash._nap(30)
+    assert time.monotonic() - _t6 < 2 and _pr == dash._POKE_FD, "a line on stdin didn't end the nap"
+    _t6 = time.monotonic()
+    dash._nap(0.3)  # control: nothing written, the full nap
+    assert time.monotonic() - _t6 >= 0.3 and _pr == dash._POKE_FD
+    os.close(_pw)
+    _t6 = time.monotonic()
+    dash._nap(0.3)
+    assert time.monotonic() - _t6 >= 0.3 and dash._POKE_FD is None, "stdin's EOF ended the nap early or kept being watched"
+finally:
+    dash._POKE_FD = None
+    os.close(_pr)
+# the stream takes its stdin off fd 0 (its children get /dev/null, never the app's pipe) and gives it back when it ends
+_fd0 = os.fstat(0)
+_null = os.stat(os.devnull)
+_seen0 = []
+
+
+def _frame_fd0(*_a):
+    st = os.fstat(0)
+    _seen0.append((st.st_dev, st.st_ino, st.st_rdev))
+    return {"pucks": []}
+
+
+with mock.patch.object(dash, "_frame", side_effect=_frame_fd0), mock.patch.object(dash, "record"), \
+     mock.patch.object(dash, "_nap", side_effect=StopIteration), mock.patch.object(sys, "stdout", _io.StringIO()), \
+     _cl.suppress(StopIteration):
+    dash._stream(1)
+assert _seen0 == [(_null.st_dev, _null.st_ino, _null.st_rdev)], (_seen0, _null)
+assert (os.fstat(0).st_dev, os.fstat(0).st_ino) == (_fd0.st_dev, _fd0.st_ino) and dash._POKE_FD is None, "stdin not given back"
+print("stream stdin poke ok")
 
 # one feed: `dash.py stream 5 --trees`, through main() and the real snapshot/trees code, with only the ADE's `worktree ps` faked:
 # one listing a frame, and Center's puck and the Basement's row agree about the agent
@@ -1258,7 +1303,7 @@ _last_keep = (dash.greenlight.STATE / "last.json").read_text()
 (dash.greenlight.STATE / "last.json").write_text(json.dumps({"ts": 1, "rows": []}))
 _out5, _t5 = _io.StringIO(), time.time()
 with mock.patch.object(dash.ade.get("native"), "call", side_effect=_fake_ade), mock.patch.object(dash, "ADES", None), \
-     mock.patch.object(sys, "argv", ["dash.py", "stream", "5", "--trees"]), mock.patch.object(dash.time, "sleep", side_effect=_OneFrame), \
+     mock.patch.object(sys, "argv", ["dash.py", "stream", "5", "--trees"]), mock.patch.object(dash, "_nap", side_effect=_OneFrame), \
      mock.patch.object(sys, "stdout", _out5), _cl.suppress(_OneFrame):
     dash.main()
 _n_ps = len(_ps)

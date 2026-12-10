@@ -447,9 +447,29 @@ func droppedFileName(_ raw: String, tag: String = String(UUID().uuidString.prefi
 
 func kfmt(_ n: Int) -> String { n >= 1_000_000 ? String(format: "%.1fM", Double(n) / 1e6) : n >= 1000 ? "\(n / 1000)k" : "\(n)" }
 
-/// Greenlight's markdown → AttributedString, with bare URLs made clickable.
+/// Greenlight's markdown → AttributedString, with bare URLs made clickable (bounded NSCache avoids re-running regex
+/// and markdown parsing across up to 300 chat messages on every keystroke/tick).
+private final class MDAttrBox { let value: AttributedString; init(_ v: AttributedString) { value = v } }
+private let mdLinkRegex = try! NSRegularExpression(pattern: #"(?<![(<\[])(https?://[^\s)>\]]+)"#)
+nonisolated(unsafe) private let mdCache: NSCache<NSString, MDAttrBox> = {
+    let c = NSCache<NSString, MDAttrBox>()
+    c.countLimit = 512
+    return c
+}()
+
 func md(_ s: String) -> AttributedString {
-    let linked = s.replacingOccurrences(of: #"(?<![(<\[])(https?://[^\s)>\]]+)"#, with: "<$1>", options: .regularExpression)
-    return (try? AttributedString(markdown: linked, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
+    if s.isEmpty { return AttributedString() }
+    let key = s as NSString
+    if let hit = mdCache.object(forKey: key) { return hit.value }
+    let linked: String
+    if s.contains("http://") || s.contains("https://") {
+        let range = NSRange(s.startIndex..., in: s)
+        linked = mdLinkRegex.stringByReplacingMatches(in: s, range: range, withTemplate: "<$1>")
+    } else {
+        linked = s
+    }
+    let out = (try? AttributedString(markdown: linked, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
+    if s.utf8.count <= 16_384 { mdCache.setObject(MDAttrBox(out), forKey: key) }
+    return out
 }
 

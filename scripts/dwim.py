@@ -114,7 +114,18 @@ def _local(questions):
     return out
 
 
-_pool = cf.ThreadPoolExecutor(max_workers=MAX_BULK + 1)
+_pool_lock = threading.Lock()
+_pool: cf.ThreadPoolExecutor | None = None
+
+
+def _get_pool() -> cf.ThreadPoolExecutor:
+    global _pool
+    if _pool is not None:
+        return _pool
+    with _pool_lock:
+        if _pool is None:
+            _pool = cf.ThreadPoolExecutor(max_workers=MAX_BULK + 1)
+        return _pool
 
 
 def ask(state, questions, deadline=DEADLINE):
@@ -131,7 +142,7 @@ def ask(state, questions, deadline=DEADLINE):
                 return decide.batch(state, questions, timeout=deadline)
             except TypeError:
                 return decide.batch(state, questions)
-        f = _pool.submit(_call)
+        f = _get_pool().submit(_call)
         try:
             got = f.result(timeout=deadline) or {}
             provider = str(next((a.get("provider") for a in got.values() if isinstance(a, dict) and a.get("provider")), "decide"))
@@ -488,6 +499,21 @@ def apply(o):
         except OSError as e:
             return {"ok": False, "undo": None, "done": [], "unchanged": [], "errors": [f"can't record Undo: {e}"], "ms": round((time.monotonic() - t0) * 1000)}
 
+    snap_lock = threading.Lock()
+    snap_state: dict[str, Any] = {"loaded": False, "pucks": None, "err": None}
+
+    def _pucks_once():
+        with snap_lock:
+            if not snap_state["loaded"]:
+                try:
+                    snap_state["pucks"] = dash.snapshot()["pucks"]
+                except (OSError, KeyError) as e:
+                    snap_state["err"] = e
+                snap_state["loaded"] = True
+            if snap_state["err"] is not None:
+                raise snap_state["err"]
+            return snap_state["pucks"]
+
     def current_puck(a, w):
         if a.get("branch") and (w.get("branch") or "").removeprefix("refs/heads/") != a["branch"]:
             return None
@@ -495,7 +521,7 @@ def apply(o):
         if linked and a.get("ref") and str(linked) != re.sub(r"\D", "", a["ref"]):
             return None
         try:
-            pucks = dash.snapshot()["pucks"]
+            pucks = _pucks_once()
         except (OSError, KeyError):
             return {} if not a.get("ref") and a["verb"] not in LAUNCH else None  # a fresh scratch home has no board cache
         if not a.get("path"):
@@ -581,7 +607,7 @@ def apply(o):
                 log({"op": "history_error", "ws": a["ws"], "error": str(e)[:200]})
             return {"ws": a["ws"], "id": w["worktreeId"], "before": before, "after": after}
 
-    out = list(_pool.map(lambda a: _safe(one, a), acts))
+    out = list(_get_pool().map(lambda a: _safe(one, a), acts))
     done = [r for r in out if not r.get("error") and not r.get("unchanged")]
     unchanged = [r["ws"] for r in out if r.get("unchanged")]
     if journal and not record["edits"]:

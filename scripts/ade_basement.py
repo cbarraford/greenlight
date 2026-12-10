@@ -14,7 +14,9 @@ import secrets
 import shlex
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from _gl import state_io, tmux_screen
@@ -674,6 +676,74 @@ def _owner_of(cwd, paths):
     return _match_prefix(os.path.realpath(ncwd), real)
 
 
+def _map_bounded(fn, items, max_workers=8):
+    """Run fn over items in order, skipping ThreadPoolExecutor overhead for 0-1 items."""
+    seq = list(items)
+    if len(seq) <= 1:
+        return [fn(x) for x in seq]
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(seq))) as ex:
+        return list(ex.map(fn, seq))
+
+
+def _repo_worktree_paths(repo):
+    return [
+        line[9:]
+        for line in git(repo, "worktree", "list", "--porcelain").splitlines()
+        if line.startswith("worktree ") and not agent_worktree(line[9:])
+    ]
+
+
+def _collect_repo_paths(ps):
+    """Discover all tracked worktree paths from saved() + pane cwds, reusing git_info results."""
+    unique_cwds = list(dict.fromkeys(p["cwd"] for p in ps if p.get("cwd")))
+    cwd_infos = dict(zip(unique_cwds, _map_bounded(git_info, unique_cwds)))
+    repos = list(dict.fromkeys([
+        *saved(),
+        *(info["repoId"] for info in cwd_infos.values() if info.get("repoId")),
+    ]))
+    repo_lists = _map_bounded(_repo_worktree_paths, [r for r in repos if r])
+    paths = list(dict.fromkeys(p for group in repo_lists for p in group))
+    return paths, cwd_infos
+
+
+def _build_worktree_agents(path, mine, status_by_handle, osc_states, ext_list, before, run_before,
+                           now_ms, kept, working, seen_runs, gone_handles):
+    """Assemble agent dicts for one worktree from precomputed pane statuses and external agents."""
+    live_mine, ags = [], []
+    for p in mine:
+        detected, det_s, ask, shells, gone = status_by_handle[p["handle"]]
+        if gone:
+            gone_handles.add(p["handle"])
+            continue
+        live_mine.append(p)
+        osc_st, osc_app, _ = _osc_status_for(p.get("session", ""), osc_states, cmd=p.get("cmd", ""), detected_agent=detected)
+        # Never promote a bare interactive shell into worktrees()["agents"] via a stale/spoofed OSC 7501 sidecar
+        kind = detected or (osc_app if osc_app in ("claude", "codex", "agy", "gemini", "opencode", "pi") else None)
+        s = osc_st or det_s
+        if shells and s == "done":
+            s = "working"
+        if kind and s:
+            at_ms = int(p["at"] or 0) * 1000
+            key = f"{p.get('session')}:{p['handle']}"
+            ag = {"state": s, "agentType": kind, "updatedAt": at_ms, "createdAt": int(p.get("created") or 0) * 1000 or None,
+                  "stateStartedAt": _since(before, kept, key, s, at_ms),
+                  "runStartedAt": _run_since(run_before, key, s, at_ms, now_ms),
+                  "handle": p["handle"], "session": p.get("session"), "paneKey": f"basement:{p['handle']}",
+                  **({"asking": ask} if ask else {}), **({"shells": True} if shells else {})}
+            if kind == "claude" and s in ("waiting", "done") and (said := ade_common.claude_turn(path, since_ms=ag["createdAt"])[1]):
+                ag["said"] = said[-4000:]
+            ags.append(ag)
+            seen_runs.setdefault(key, (s, at_ms, []))[2].append(ag)
+            if s == "working":
+                working.setdefault(key, (at_ms, []))[1].append(ag)
+    for e in ext_list:
+        ext_state = "done" if external.quiet(e, EXTERNAL_BUSY_S) else "working"
+        ext_start = e["start"] * 1000 if e.get("start") else None
+        ags.append({"state": ext_state, "agentType": e["agent"], "external": True, "pid": e["pid"], "updatedAt": 0,
+                    "stateStartedAt": ext_start, "runStartedAt": ext_start if ext_state == "working" else None})
+    return ags, live_mine
+
+
 def worktrees():
     import importers  # here: importers imports this module
     importers.first_run()  # the first listing on this install brings the other ADEs' repos and goals in (and retries a
@@ -684,63 +754,42 @@ def worktrees():
         start = None
     before, run_before = _load_starts(), _load_run_starts()
     ps, g = panes(), goals()
-    repos = dict.fromkeys([*saved(), *(git_info(p["cwd"])["repoId"] for p in {p["cwd"]: p for p in ps}.values())])
-    paths = [l[9:] for repo in filter(None, repos)
-             for l in git(repo, "worktree", "list", "--porcelain").splitlines()
-             if l.startswith("worktree ") and not agent_worktree(l[9:])]
+    paths, cwd_infos = _collect_repo_paths(ps)
     pm = _path_map(paths)
     owned: dict[str, list] = {}
+    owned_panes: list[tuple[dict, str]] = []
     for p in ps:
         if (owner := _owner_of(p["cwd"], pm)) is not None:
             owned.setdefault(owner, []).append(p)
-    out, ext, osc_states = [], external.by_worktree_safe(paths), osc.load_all_states(HOME)  # agents another ADE or a plain terminal runs in these worktrees
+            owned_panes.append((p, owner))
     global _KIDS
     if external.TTL == 0:
-        _KIDS = (0.0, {})
+        with _KIDS_LOCK:
+            _KIDS = (0.0, {})
     recs, now_ms = _load_recs(), int(time.time() * 1000)
-    kept: dict[str, int] = {}
-    working: dict[str, tuple[int, list[dict]]] = {}
-    seen_runs: dict[str, tuple[str, int, list[dict]]] = {}
-    gone_handles: set[str] = set()
-    for path in dict.fromkeys(paths):
-        mine = owned.get(path, [])
-        live_mine = []
-        ags = []
-        for p in mine:
-            detected, det_s, ask, shells, gone = _pane_agent_status(p, path, recs, now_ms)
-            if gone:
-                gone_handles.add(p["handle"])
-                continue
-            live_mine.append(p)
-            osc_st, osc_app, _ = _osc_status_for(p.get("session", ""), osc_states, cmd=p.get("cmd", ""), detected_agent=detected)
-            # Never promote a bare interactive shell into worktrees()["agents"] via a stale/spoofed OSC 7501 sidecar
-            kind = detected or (osc_app if osc_app in ("claude", "codex", "agy", "gemini", "opencode", "pi") else None)
-            s = osc_st or det_s
-            if shells and s == "done":
-                s = "working"
-            if kind and s:
-                at_ms = int(p["at"] or 0) * 1000
-                key = f"{p.get('session')}:{p['handle']}"
-                ag = {"state": s, "agentType": kind, "updatedAt": at_ms, "createdAt": int(p.get("created") or 0) * 1000 or None,
-                      "stateStartedAt": _since(before, kept, key, s, at_ms),
-                      "runStartedAt": _run_since(run_before, key, s, at_ms, now_ms),
-                      "handle": p["handle"], "session": p.get("session"), "paneKey": f"basement:{p['handle']}",
-                      **({"asking": ask} if ask else {}), **({"shells": True} if shells else {})}
-                if kind == "claude" and s in ("waiting", "done") and (said := ade_common.claude_turn(path, since_ms=ag["createdAt"])[1]):
-                    ag["said"] = said[-4000:]  # its last reply (no ADE here reports one): ponytail: the worktree's newest transcript
-                    # since the pane opened (a fresh session writes none until its first message); a claude restarted in an old pane can still read its predecessor's
-                ags.append(ag)
-                seen_runs.setdefault(key, (s, at_ms, []))[2].append(ag)
-                if s == "working":
-                    working.setdefault(key, (at_ms, []))[1].append(ag)
-        # passive coexistence: not ours to drive. Working while its terminal prints; idle at its prompt it's done (no
-        # spinner, no Agents card). updatedAt 0: an agent of ours here that's active still comes first
-        for e in ext.get(path, []):
-            ext_state = "done" if external.quiet(e, EXTERNAL_BUSY_S) else "working"
-            ext_start = e["start"] * 1000 if e.get("start") else None
-            ags.append({"state": ext_state, "agentType": e["agent"], "external": True, "pid": e["pid"], "updatedAt": 0,
-                        "stateStartedAt": ext_start, "runStartedAt": ext_start if ext_state == "working" else None})
-        out.append({**git_info(path), "id": path, "worktreeId": path, "displayName": Path(path).name, "comment": g.get(path, ""),
+    osc_states = osc.load_all_states(HOME)
+    missing_git = [p for p in paths if p not in cwd_infos]
+    if len(missing_git) + len(owned_panes) > 0:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            ext_fut = ex.submit(external.by_worktree_safe, paths)
+            git_futs = {p: ex.submit(git_info, p) for p in missing_git}
+            pane_futs = {p["handle"]: ex.submit(_pane_agent_status, p, owner, recs, now_ms) for p, owner in owned_panes}
+            ext = ext_fut.result()
+            infos = cwd_infos | {p: f.result() for p, f in git_futs.items()}
+            status_by_handle = {h: f.result() for h, f in pane_futs.items()}
+    else:
+        ext, infos, status_by_handle = external.by_worktree_safe(paths), cwd_infos, {}
+    kept: dict = {}
+    working: dict = {}
+    seen_runs: dict = {}
+    gone_handles: set = set()
+    out = []
+    for path in paths:
+        ags, live_mine = _build_worktree_agents(
+            path, owned.get(path, []), status_by_handle, osc_states, ext.get(path, []),
+            before, run_before, now_ms, kept, working, seen_runs, gone_handles,
+        )
+        out.append({**infos[path], "id": path, "worktreeId": path, "displayName": Path(path).name, "comment": g.get(path, ""),
                     "isPinned": False, "linkedGitLabMR": None, "agents": ags,
                     "lastOutputAt": max((int(p["at"] or 0) * 1000 for p in live_mine), default=None)})
     _sync_starts(before, working)
@@ -748,6 +797,51 @@ def worktrees():
     with contextlib.suppress(OSError):
         _note_live(start, [p for p in ps if p["handle"] not in gone_handles], pm, recs)
     return out
+
+
+def show(worktree_id):
+    """Targeted live refresh for a single native worktree, avoiding a fleet-wide worktrees() scan."""
+    if not worktree_id:
+        return None
+    info = git_info(worktree_id)
+    repo_id = info.get("repoId")
+    if not repo_id:
+        return None
+    repo_paths = _repo_worktree_paths(repo_id)
+    norm_id = os.path.normpath(worktree_id)
+    real_id = os.path.realpath(norm_id)
+    target = next((p for p in repo_paths if p == worktree_id or os.path.normpath(p) == norm_id or os.path.realpath(p) == real_id), None)
+    if target is None:
+        return None
+    ps, g = panes(), goals()
+    pm = _path_map(repo_paths)
+    mine = [p for p in ps if _owner_of(p["cwd"], pm) == target]
+    global _KIDS
+    if external.TTL == 0:
+        with _KIDS_LOCK:
+            _KIDS = (0.0, {})
+    recs, now_ms = _load_recs(), int(time.time() * 1000)
+    osc_states = osc.load_all_states(HOME)
+    before, run_before = _load_starts(), _load_run_starts()
+    if mine:
+        with ThreadPoolExecutor(max_workers=min(8, len(mine) + 1)) as ex:
+            ext_fut = ex.submit(external.by_worktree_safe, repo_paths)
+            pane_futs = {p["handle"]: ex.submit(_pane_agent_status, p, target, recs, now_ms) for p in mine}
+            ext = ext_fut.result()
+            status_by_handle = {h: f.result() for h, f in pane_futs.items()}
+    else:
+        ext, status_by_handle = external.by_worktree_safe(repo_paths), {}
+    kept: dict = {}
+    working: dict = {}
+    seen_runs: dict = {}
+    gone_handles: set = set()
+    ags, live_mine = _build_worktree_agents(
+        target, mine, status_by_handle, osc_states, ext.get(target.rstrip("/"), []),
+        before, run_before, now_ms, kept, working, seen_runs, gone_handles,
+    )
+    return {**info, "path": target, "id": target, "worktreeId": target, "displayName": Path(target).name, "comment": g.get(target, ""),
+            "isPinned": False, "linkedGitLabMR": None, "agents": ags,
+            "lastOutputAt": max((int(p["at"] or 0) * 1000 for p in live_mine), default=None)}
 
 
 def read(handle, limit):
@@ -857,18 +951,20 @@ _SNAPSHOT_SHELL = "/shell-snapshots/snapshot-"  # Claude runs each Bash call as 
 
 
 _KIDS: tuple[float, dict[int, list[tuple[int, str, str]]]] = (0.0, {})
+_KIDS_LOCK = threading.Lock()
 
 
 def _kids(fresh=False):
     """pid -> [(child pid, etime, args)], read once per listing: ps costs ~60 ms, a listing checks every idle Claude pane."""
     global _KIDS
-    if fresh or time.monotonic() - _KIDS[0] > 2:
-        kids: dict[int, list[tuple[int, str, str]]] = {}
-        for line in external._ps("pid=,ppid=,etime=,args="):
-            if len(r := line.split(None, 3)) == 4 and r[0].isdigit() and r[1].isdigit():
-                kids.setdefault(int(r[1]), []).append((int(r[0]), r[2], r[3]))
-        _KIDS = (time.monotonic(), kids)
-    return _KIDS[1]
+    with _KIDS_LOCK:
+        if fresh or time.monotonic() - _KIDS[0] > 2:
+            kids: dict[int, list[tuple[int, str, str]]] = {}
+            for line in external._ps("pid=,ppid=,etime=,args="):
+                if len(r := line.split(None, 3)) == 4 and r[0].isdigit() and r[1].isdigit():
+                    kids.setdefault(int(r[1]), []).append((int(r[0]), r[2], r[3]))
+            _KIDS = (time.monotonic(), kids)
+        return _KIDS[1]
 
 
 def _live_shells(handle, pid=None):
@@ -1118,12 +1214,30 @@ def revive():
     return start
 
 
-def terminals():
-    pm = _path_map([w["path"] for w in worktrees()])
+def terminals(paths=None, *, worktree=None):
+    ps = panes()
+    target_keys: set[str] | None = None
+    if worktree is not None:
+        repo_id = git_info(worktree).get("repoId")
+        if repo_id:
+            paths = _repo_worktree_paths(repo_id)
+            if worktree not in paths:
+                paths = [*paths, worktree]
+        elif paths is None:
+            paths, _ = _collect_repo_paths(ps)
+        norm_w = os.path.normpath(worktree)
+        target_keys = {worktree, norm_w, os.path.realpath(norm_w)}
+    elif paths is None:
+        paths, _ = _collect_repo_paths(ps)
+    pm = _path_map(paths)
     recs, now_ms = _load_recs(), int(time.time() * 1000)
     out = []
-    for p in panes():
+    for p in ps:
         owner = _owner_of(p["cwd"], pm)
+        if target_keys is not None and (
+            not owner or not ({owner, os.path.normpath(owner), os.path.realpath(owner)} & target_keys)
+        ):
+            continue
         kind = _pane_kind(p, owner, recs, now_ms)
         out.append({"handle": p["handle"], "title": p["title"], "lastOutputAt": int(p["at"] or 0) * 1000,
                     "agentIdentity": kind, "worktreeId": owner, "tabId": "basement",
@@ -1317,7 +1431,16 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True)
 
 
 def repos():
-    return repo_list(worktrees())
+    ps = panes()
+    unique_cwds = list(dict.fromkeys(p["cwd"] for p in ps if p.get("cwd")))
+    cwd_infos = dict(zip(unique_cwds, _map_bounded(git_info, unique_cwds)))
+    repo_roots = list(dict.fromkeys([
+        *saved(),
+        *(info["repoId"] for info in cwd_infos.values() if info.get("repoId")),
+    ]))
+    missing = [r for r in repo_roots if r and r not in cwd_infos]
+    infos = cwd_infos | dict(zip(missing, _map_bounded(git_info, missing)))
+    return repo_list([infos[r] for r in repo_roots if r and r in infos])
 
 
 def call(*args):

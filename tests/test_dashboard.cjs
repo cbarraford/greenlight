@@ -735,6 +735,41 @@ test("hover card button: a step written ahead (the snapshot's suggestion) is rea
   assert.equal(await cardNext(page), "Fix lint job");
 });
 
+test("hover card button: a step written for an earlier state shows greyed under Updating…, never runs, and the new one replaces it", async page => {
+  const snap = await page.evaluate(() => JSON.parse(JSON.stringify(ui.raw)));
+  Object.assign(snap.pucks[0], {sig: "plan-aidle", suggest_key: "k1", suggestion: null,
+    suggestion_stale: {label: "Address review threads", prompt: "Reply to the 2 open threads on !12 and push the fixes."}});
+  snap.pucks[0].agent.state = "idle";
+  await page.evaluate(s => window.mc.update(s), snap);
+  await page.hover(".cell[data-dock='plan-a']");
+  assert.equal(await cardNext(page), "Address review threads", "the last step stays up instead of Please wait…");
+  const btn = () => page.$eval("#hcard .btn.nx", b => ({disabled: b.disabled, old: b.classList.contains("old"), busy: b.getAttribute("aria-busy"),
+    title: b.title, cap: getComputedStyle(b, "::before").content}));
+  const st = await btn();
+  assert.ok(st.disabled && st.old && st.busy === "true", JSON.stringify(st));
+  assert.match(st.cap, /Updating/); assert.match(st.title, /^Out of date, updating: Reply to the 2 open threads/);
+  assert.equal((await posts(page, "suggest")).length, 1, "the card asks for the current one (the app joins its background run)");
+  // Next step's own path (a click while it was Please wait…) never sends the old prompt: it waits for the current one and runs that
+  await page.evaluate(() => nextStep("plan-a"));
+  assert.equal((await posts(page, "run")).length, 0, "ran a step written for an earlier state");
+  // a later snapshot still without the new one leaves it as it is (no churn, no second ask)
+  await page.evaluate(s => window.mc.update(s), snap);
+  assert.equal(await cardNext(page), "Address review threads");
+  assert.equal((await posts(page, "suggest")).length, 1);
+  await page.evaluate(() => window.mc.suggest({name: "plan-a", sig: "plan-aidle", key: "k1", label: "Fix lint job", prompt: "Fix the lint job."}));
+  assert.deepEqual((await posts(page, "run")).map(m => m.prompt), ["Fix the lint job."], "the click ran the current step once it landed");
+  await page.evaluate(() => window.mc.ran({name: "plan-a", ok: true}));
+  // its agent comes and goes (sig moves) but the step is the same (suggest_key): the snapshot's step stands and nothing is asked
+  Object.assign(snap.pucks[0], {sig: "plan-adone", suggestion: {label: "Fix lint job", prompt: "Fix the lint job."}, suggestion_stale: undefined});
+  snap.pucks[0].agent.state = "done";
+  await page.evaluate(s => window.mc.update(s), snap);
+  await page.evaluate(() => { hideCard(); document.body.append(hoverCard(puckOf("plan-a"))) });
+  assert.equal(await cardNext(page), "Fix lint job");
+  const fresh = await btn();
+  assert.ok(!fresh.disabled && !fresh.old && fresh.busy === null && !/Updating/.test(fresh.cap), JSON.stringify(fresh));
+  assert.equal((await posts(page, "suggest")).length, 1, "asked again for a step its key already has");
+});
+
 test("hover card: the recommendation shows when it's on you; the steps bar opens a checklist with what's after merge", async page => {
   await page.evaluate(() => { const p = puckOf("plan-a"); Object.assign(p, {agent: {...p.agent, state: "idle"}, owner: "me", step: "deploy", step_index: 2,
     steps: ["mr_open", "merge", "deploy"], advice: "Once it's true, sign off deploy in the chat."}); hideCard(); document.body.append(hoverCard(p)) });

@@ -30,6 +30,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -287,16 +288,48 @@ def _find_xcode_containers(root: Path) -> dict[str, Any]:
     }
 
 
+_CACHE_LOCK = threading.Lock()
+_XCODEBUILD_LIST_CACHE: dict[tuple[str, str], tuple[tuple[int, ...], list[str]]] = {}
+
+
+def clear_caches() -> None:
+    """Clear in-process stat-keyed iOS project discovery caches."""
+    with _CACHE_LOCK:
+        _XCODEBUILD_LIST_CACHE.clear()
+
+
+
+
+def _xcode_container_stamp(cpath: Path) -> tuple[int, ...] | None:
+    parts: list[int] = []
+    for probe in (cpath, cpath / "project.pbxproj", cpath / "contents.xcworkspacedata", cpath / "xcshareddata" / "xcschemes"):
+        try:
+            st = probe.stat()
+            parts.extend(diag.stat_key(probe, st))
+        except OSError:
+            parts.extend((0, 0, 0, 0))
+    return tuple(parts) if any(parts) else None
+
+
 def _xcodebuild_list(root: Path, workspace: str | None, project: str | None) -> list[str]:
     if sys.platform != "darwin":
         return []
     argv = ["xcodebuild", "-list", "-json"]
+    target_rel = workspace or project
     if workspace:
         argv.extend(["-workspace", workspace])
     elif project:
         argv.extend(["-project", project])
     else:
         return []
+    use_cache = target_rel is not None
+    ckey = (str(root), target_rel or "")
+    stamp = _xcode_container_stamp(root / target_rel) if (use_cache and target_rel) else None
+    if use_cache and stamp is not None:
+        with _CACHE_LOCK:
+            hit = _XCODEBUILD_LIST_CACHE.get(ckey)
+            if hit and hit[0] == stamp:
+                return list(hit[1])
     p = _run(argv, cwd=root, timeout=30)
     if p.returncode != 0:
         return []
@@ -306,7 +339,13 @@ def _xcodebuild_list(root: Path, workspace: str | None, project: str | None) -> 
         return []
     container = doc.get("workspace") or doc.get("project") or {}
     raw = container.get("schemes") or []
-    return [str(s) for s in raw if isinstance(s, str)]
+    res = [str(s) for s in raw if isinstance(s, str)]
+    if use_cache and stamp is not None:
+        with _CACHE_LOCK:
+            if len(_XCODEBUILD_LIST_CACHE) >= 64:
+                _XCODEBUILD_LIST_CACHE.clear()
+            _XCODEBUILD_LIST_CACHE[ckey] = (stamp, list(res))
+    return res
 
 
 def _is_macos_only_yml(root: Path) -> bool:
@@ -351,18 +390,45 @@ def is_ios_project(ws_path: str | Path) -> bool:
     return False
 
 
-def inspect_project(ws_path: str | Path = ".") -> dict[str, Any]:
+def _is_ios_from_parts(root: Path, local_gl: dict[str, Any], main_gl: dict[str, Any], found: dict[str, Any], pkg: Path) -> bool:
+    if not root.is_dir():
+        return False
+    if isinstance(local_gl.get("ios"), dict) or isinstance(main_gl.get("ios"), dict):
+        return True
+    if isinstance(local_gl.get("macos"), dict) and not isinstance(local_gl.get("ios"), dict):
+        return False
+    if _is_macos_only_yml(root):
+        return False
+    if found["workspaces"] or found["projects"] or found["generator"]:
+        return True
+    if pkg.is_file():
+        return bool(re.search(r"\.iOS\s*\(", pkg.read_text(errors="ignore")[:8192]))
+    return False
+
+
+def inspect_project(ws_path: str | Path = ".", *, include_all_schemes: bool = True) -> dict[str, Any]:
     """Discover native Swift iOS project structure, schemes, bundle ID, config overrides, and isolation state."""
     root = Path(canonical_ws_path(ws_path))
-    cfg = load_ios_config(root)
-    local_ios = _repo_local_ios_cfg(root)
+    local_gl = _read_greenlight_json(root)
+    main = _git_main_checkout(root)
+    main_gl = _read_greenlight_json(main) if main and main.resolve() != root else {}
+    global_cfg = _load_json(gl_home() / "config.json", {})
+    cfg: dict[str, Any] = {}
+    if isinstance(global_cfg, dict) and isinstance(global_cfg.get("ios"), dict):
+        cfg.update(global_cfg["ios"])
+    if isinstance(main_gl.get("ios"), dict):
+        cfg.update(main_gl["ios"])
+    if isinstance(local_gl.get("ios"), dict):
+        cfg.update(local_gl["ios"])
+    if env_host := os.environ.get("GREENLIGHT_IOS_HOST", "").strip():
+        cfg["mac_host"] = env_host
     found = _find_xcode_containers(root)
     workspace = cfg.get("workspace") or (found["workspaces"][0] if found["workspaces"] else None)
     project = cfg.get("project") or (found["projects"][0] if found["projects"] else None)
     pkg = root / "Package.swift"
     has_spm = pkg.is_file()
     yml_info = _parse_project_yml(root / "project.yml") if (root / "project.yml").is_file() else {}
-    live_schemes = _xcodebuild_list(root, workspace, project)
+    live_schemes = _xcodebuild_list(root, workspace, project) if (include_all_schemes or not cfg.get("scheme")) else []
     schemes = list(dict.fromkeys([
         *([cfg["scheme"]] if cfg.get("scheme") else []),
         *live_schemes,
@@ -376,7 +442,7 @@ def inspect_project(ws_path: str | Path = ".") -> dict[str, Any]:
     return {
         "path": str(root),
         "slug": workspace_slug(root),
-        "is_ios": bool(local_ios or is_ios_project(root)),
+        "is_ios": _is_ios_from_parts(root, local_gl, main_gl, found, pkg),
         "workspace": workspace,
         "project": project,
         "package_swift": str(pkg.relative_to(root)) if has_spm else None,
@@ -812,11 +878,11 @@ def _pick_base_device(devices: list[dict[str, Any]], preferred: str) -> dict[str
     return pool[0]
 
 
-def ensure_simulator(ws_path: str | Path = ".", device: str = "") -> dict[str, Any]:
+def ensure_simulator(ws_path: str | Path = ".", device: str = "", *, info: dict[str, Any] | None = None) -> dict[str, Any]:
     """Ensure this worktree has a dedicated cloned Simulator (`gl-<slug>`), serialized across concurrent worktrees."""
     root = Path(canonical_ws_path(ws_path))
     norm = str(root)
-    info = inspect_project(root)
+    info = inspect_project(root) if info is None else info
     preferred = device.strip() or info["device"] or DEFAULT_DEVICE
     dd = derived_dir(root)
     with _state_lock():
@@ -1170,7 +1236,7 @@ def build_app(
             bootstrap_worktree(root)
             info = inspect_project(root)
         chosen_scheme = scheme.strip() or str(info["scheme"])
-        sim = ensure_simulator(root, device=device)
+        sim = ensure_simulator(root, device=device, info=info)
         argv = [*_xcodebuild_base_argv(info, chosen_scheme, sim["udid"], configuration), "build"]
         t0 = time.monotonic()
         p = _run(argv, cwd=root, timeout=900)
@@ -1214,7 +1280,7 @@ def test_app(
             bootstrap_worktree(root)
             info = inspect_project(root)
         chosen_scheme = scheme.strip() or str(info["scheme"])
-        sim = ensure_simulator(root, device=device)
+        sim = ensure_simulator(root, device=device, info=info)
         result_bundle = logs_dir() / f"{workspace_slug(root)}-{int(time.time())}.xcresult"
         result_bundle.parent.mkdir(parents=True, exist_ok=True)
         argv = [*_xcodebuild_base_argv(info, chosen_scheme, sim["udid"]), "-resultBundlePath", str(result_bundle)]
@@ -1443,6 +1509,9 @@ def ui_action(
     ws_path: str | Path = ".",
     args: dict[str, Any] | None = None,
     mac_host: str = "",
+    *,
+    sim: dict[str, Any] | None = None,
+    info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Drive the worktree's cloned simulator via simctl or gl-sim AX helper."""
     a = args or {}
@@ -1452,14 +1521,14 @@ def ui_action(
     if subcmd == "ax-check":
         return _ui_ax_action(subcmd, "", a)
     root = Path(canonical_ws_path(ws_path))
-    sim = ensure_simulator(root)
+    sim = ensure_simulator(root, info=info) if sim is None else sim
     udid = sim["udid"]
     if subcmd in ("tree", "tap", "type"):
         _run(["/usr/bin/open", "-g", "-a", "Simulator", "--args", "-CurrentDeviceUDID", udid], timeout=15)
         return _ui_ax_action(subcmd, str(sim.get("name") or ""), a)
     if (basic := _ui_simctl_basic(subcmd, root, udid, a)) is not None:
         return basic
-    info = inspect_project(root)
+    info = inspect_project(root) if info is None else info
     bundle_id = str(a.get("bundle_id") or info.get("bundle_id") or "")
     return _ui_simctl_app(subcmd, info, udid, bundle_id, a)
 
@@ -1515,23 +1584,23 @@ def snap_matrix(
         return remote
     root = Path(ws_path).resolve()
     info = inspect_project(root)
-    sim = ensure_simulator(root)
+    sim = ensure_simulator(root, info=info)
     boot_simulator(sim["udid"])
     dest = Path(out_dir).expanduser().resolve() if out_dir else verify_ios_dir(root)
     dest.mkdir(parents=True, exist_ok=True)
     if status_bar:
-        ui_action("status-bar", root, {})
+        ui_action("status-bar", root, {}, sim=sim, info=info)
     shots: list[dict[str, str]] = []
     for variant in chosen:
         safe_var = re.sub(r"[^A-Za-z0-9._-]+", "-", variant).strip(".-") or "default"
         if safe_var in ("light", "dark"):
-            ui_action("appearance", root, {"mode": safe_var})
+            ui_action("appearance", root, {"mode": safe_var}, sim=sim, info=info)
             time.sleep(0.3)
         safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip(".-") or "screen"
         shot_path = (dest / f"{safe_name}-{safe_var}.png").resolve()
         if not shot_path.is_relative_to(dest.resolve()):
             raise ValueError(f"unsafe screenshot path for variant {variant!r}")
-        res = ui_action("screenshot", root, {"out": str(shot_path)})
+        res = ui_action("screenshot", root, {"out": str(shot_path)}, sim=sim, info=info)
         if not res.get("ok"):
             return {"ok": False, "error": res.get("error") or f"screenshot failed for {safe_var}", "shots": shots}
         shots.append({"label": f"{name} ({safe_var})", "variant": safe_var, "path": str(shot_path)})
@@ -1547,17 +1616,28 @@ def snap_matrix(
 # ---- Crash report extraction
 
 
-def _parse_ips_file(path: Path) -> dict[str, Any] | None:
+def _parse_ips_file(path: Path, *, target_bid: str = "", target_proc: str = "") -> dict[str, Any] | None:
     try:
-        raw = path.read_text(errors="ignore")
-    except OSError:
+        with path.open("r", encoding="utf-8", errors="ignore") as fh:
+            first = fh.readline()
+            if not first:
+                return None
+            header = json.loads(first)
+            if not isinstance(header, dict):
+                return None
+            hdr_bid = str(header.get("bundleID") or "")
+            hdr_app = str(header.get("app_name") or "")
+            if target_bid and hdr_bid and hdr_bid != target_bid:
+                return None
+            if not target_bid and target_proc and hdr_app and hdr_app.lower() != target_proc.lower():
+                return None
+            rest = fh.read()
+    except (OSError, ValueError):
         return None
-    parts = raw.split("\n", 1)
-    if len(parts) < 2:
+    if not rest:
         return None
     try:
-        header = json.loads(parts[0])
-        body = json.loads(parts[1])
+        body = json.loads(rest)
     except ValueError:
         return None
     exc = body.get("exception") or {}
@@ -1588,21 +1668,29 @@ def find_crashes(ws_path: str | Path = ".", bundle_id: str = "", since_mins: int
             extra = [*(["--bundle-id", bundle_id] if bundle_id else []), "--since-mins", str(since_mins)]
             if remote := _maybe_delegate_mac("crashes", ws_path, host, extra):
                 return remote
-    root = Path(canonical_ws_path(ws_path))
-    info = inspect_project(root)
-    target_bid = bundle_id.strip() or str(info.get("bundle_id") or "")
-    target_proc = str(info.get("scheme") or "")
+    target_bid = bundle_id.strip()
+    target_proc = ""
+    if not target_bid:
+        root = Path(canonical_ws_path(ws_path))
+        info = inspect_project(root)
+        target_bid = str(info.get("bundle_id") or "")
+        target_proc = str(info.get("scheme") or "")
     cdir = crash_reports_dir()
     cutoff = time.time() - max(1, since_mins) * 60
     matches: list[dict[str, Any]] = []
     if cdir.is_dir():
-        for p in sorted(cdir.glob("*.ips"), key=lambda x: x.stat().st_mtime, reverse=True):
-            try:
-                if p.stat().st_mtime < cutoff:
+        recent: list[tuple[float, Path]] = []
+        with contextlib.suppress(OSError), os.scandir(cdir) as it:
+            for ent in it:
+                if not ent.name.endswith(".ips"):
                     continue
-            except OSError:
-                continue
-            parsed = _parse_ips_file(p)
+                with contextlib.suppress(OSError):
+                    mt = ent.stat().st_mtime
+                    if mt >= cutoff:
+                        recent.append((mt, Path(ent.path)))
+        recent.sort(key=lambda x: x[0], reverse=True)
+        for _, p in recent:
+            parsed = _parse_ips_file(p, target_bid=target_bid, target_proc=target_proc)
             if not parsed:
                 continue
             matched = parsed["bundle_id"] == target_bid if target_bid else bool(target_proc and parsed["app_name"].lower() == target_proc.lower())

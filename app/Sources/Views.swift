@@ -522,25 +522,41 @@ struct MDText: View, Looked {
         }
         return max(n, 1)
     }
+    private static let listMarkRegex = try! NSRegularExpression(pattern: #"^ *([-*+•]|\d+[.)]) +"#)
+    private final class BlocksBox {
+        let blocks: [(mark: String?, indent: Int, text: String, gap: Bool)]
+        init(_ b: [(mark: String?, indent: Int, text: String, gap: Bool)]) { blocks = b }
+    }
+    nonisolated(unsafe) private static let blocksCache: NSCache<NSString, BlocksBox> = {
+        let c = NSCache<NSString, BlocksBox>()
+        c.countLimit = 512
+        return c
+    }()
     /// gap: a list item that starts a list (paragraph spacing above) rather than continuing one.
     var blocks: [(mark: String?, indent: Int, text: String, gap: Bool)] {
+        let key = text as NSString
+        if let hit = Self.blocksCache.object(forKey: key) { return hit.blocks }
         var out: [(mark: String?, indent: Int, text: String, gap: Bool)] = [], para: [String] = [], fence = false
         func flush() { if !para.isEmpty { out.append((nil, 0, para.joined(separator: "\n"), true)); para = [] } }
         for line in text.components(separatedBy: "\n") {
-            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") { fence.toggle(); para.append(line); continue }
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") { fence.toggle(); para.append(line); continue }
             if fence { para.append(line); continue }
-            if let r = line.range(of: #"^ *([-*+•]|\d+[.)]) +"#, options: .regularExpression) {
+            let ns = line as NSString
+            if let m = Self.listMarkRegex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)),
+               let r = Range(m.range, in: line) {
                 let gap = !para.isEmpty || out.last?.mark == nil
                 flush()
                 let mark = line[r].trimmingCharacters(in: .whitespaces)
                 out.append((mark.first?.isNumber == true ? mark : "•", line.prefix { $0 == " " }.count / 2, String(line[r.upperBound...]), gap))
-            } else if line.trimmingCharacters(in: .whitespaces).isEmpty {
+            } else if trimmed.isEmpty {
                 flush()
             } else if para.isEmpty, line.hasPrefix("  "), let last = out.last, last.mark != nil {
-                out[out.count - 1].text += " " + line.trimmingCharacters(in: .whitespaces)  // a wrapped item's continuation
+                out[out.count - 1].text += " " + trimmed  // a wrapped item's continuation
             } else { para.append(line) }
         }
         flush()
+        if text.utf8.count <= 16_384 { Self.blocksCache.setObject(BlocksBox(out), forKey: key) }
         return out
     }
 }
@@ -575,7 +591,7 @@ struct ChatView: View, Looked {
             CanvasPanel(cv: c.canvas)  // a typed reply's table or ```stage block, over the transcript (#208)
             ScrollViewReader { sv in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: DS.Space.s12) {  // 12 inside a turn, 24 between turns
+                    LazyVStack(alignment: .leading, spacing: DS.Space.s12) {  // 12 inside a turn, 24 between turns
                         ForEach(shown) { m in
                             MsgView(m: m, c: c, name: c.name, ask: c.question(for: m), busy: c.run != nil || c.clearingCount(on: m.host ?? c.chatHost) > 0, isClaude: c.isClaude).padding(.top, m.role == .you && m.id != shown.first?.id ? DS.Space.s12 : 0)
                         }

@@ -53,9 +53,10 @@ func localBackendPrefix(server: String = host, serverCode: String = greenlightCo
     """
 }
 
-func pyCmd(on targetHost: String = host) -> String {
+func pyCmd(on targetHost: String = host, env: String = "") -> String {
     let p = hostPaths(for: targetHost)
-    return "GREENLIGHT_HOME=\(shellPath(p.home)) GREENLIGHT_TMUX_SOCKET=\(shellQuote(tmuxSocketName)) python3 \(shellPath(p.code))/scripts"
+    let extra = env.isEmpty ? "" : "\(env) "
+    return "GREENLIGHT_HOME=\(shellPath(p.home)) GREENLIGHT_TMUX_SOCKET=\(shellQuote(tmuxSocketName)) \(extra)python3 \(shellPath(p.code))/scripts"
 }
 
 func chatCmdFor(session: Int, on targetHost: String = host) -> String {
@@ -207,6 +208,7 @@ func mergeSnapshots(_ primary: [String: Any]?, _ secondary: [String: Any]?, prim
         guard let s else { return nil }
         var m: [String: Any] = ["host": h, "label": hostBadgeName(h, defaultHost: primaryHost), "ts": s["ts"] as? Int ?? 0, "scanned": s["scanned"] as? Int ?? 0]
         m["scan_started"] = s["scan_started"] as? Int  // greenlight.py writes an int; null (an older dash.py) leaves it out
+        m["rev"] = s["rev"] as? String  // the host's board signature ("<stream>:<n>"); an older dash.py's integer rev can't be one
         return m
     }
     return out
@@ -280,8 +282,78 @@ func mergeTreesPayload(_ primary: [String: Any]?, _ secondary: [String: Any]?, p
     return out
 }
 /// When the sidebar was last fresh: the last trees fetch's start, or the oldest stream frame among the hosts it lists (needsLocal:
-/// the Mac's too, when greenlight runs on a server).
-func treesFresh(fetch: Date, server: Date, local: Date, needsLocal: Bool) -> Date { max(fetch, needsLocal ? min(server, local) : server) }
+/// the Mac's too, when greenlight runs on a server). localFetch: the Mac's own last fetch, when it's fetched apart from the server's.
+func treesFresh(fetch: Date, server: Date, local: Date, needsLocal: Bool, localFetch: Date? = nil) -> Date {
+    let s = max(fetch, server)
+    return needsLocal ? min(s, max(localFetch ?? fetch, local)) : s
+}
+
+// MARK: the sidebar's trees: a live stream's frames, a poke for the next one, or a `dash.py trees` fetch
+
+/// Why the sidebar's trees are wanted.
+enum TreesAsk: Equatable {
+    case tick(every: TimeInterval)  // the timer: a refresh every `every` s, only while a host's stream isn't live
+    case visit  // going down to the Basement: the list as Center has it
+    case action  // a workspace op, a rescan or a cleanup changed what a host lists: its result, as soon as a fetch's
+    var token: String {
+        switch self { case .tick: "tick"; case .visit: "visit"; case .action: "action" }
+    }
+}
+/// The sidebar's two sources: the host greenlight runs on, and this Mac's own when that's a server.
+enum TreesSide { case server, mac }
+/// The source a host's op changes: this Mac's own when greenlight runs on a server (macSide) and the op ran here; else the
+/// server's (a third host's op: the server's stream is the one poked, as its fetch was the one refreshed).
+func treesSide(of h: String, macSide: Bool = macSide) -> TreesSide { macSide && isLocalHost(h) ? .mac : .server }
+/// One host's side of the sidebar.
+struct TreesHost {
+    var up: Bool  // its `dash.py stream --trees` is running
+    var frameAt: Date  // its last frame with current trees (a heartbeat's too: an unchanged list is still current)
+    var fetchAt: Date  // its last `dash.py trees` fetch's start
+    var pokedAt = Date.distantPast  // its stream's last poke
+    var listed = true  // it has its own list, by a frame or a fetch (a first load fetches)
+    var shown = false  // the sidebar shows a list already (the other host's): the tick's retry of an unlisted host keeps to `every`
+}
+/// What to do for one host: fetch (why: first, down, stale, unanswered), poke its stream, or nothing (why: live, fresh, waiting;
+/// busy, from App.wantTrees: a fetch already in flight and queued).
+enum TreesCall: Equatable {
+    case fetch(String), poke, skip(String)
+    var did: String {
+        switch self { case .fetch: "fetch"; case .poke: "poke"; case .skip: "skip" }
+    }
+    var why: String {
+        switch self { case let .fetch(w), let .skip(w): w; case .poke: "live" }
+    }
+}
+enum TreesPolicy {
+    static let streamEvery: TimeInterval = 5  // `dash.py stream 5 --trees`
+    static let staleAfter = 3 * streamEvery  // no current frame in 3 intervals: the stream is stale, fetch as if it were down
+    static let pokeWait: TimeInterval = 6  // a poke no frame answered by then (an older host's dash.py, a stream stuck mid-frame): fetch
+    static let firstRetry: TimeInterval = 10  // a host that never listed, the sidebar empty: the tick asks again this often
+    static let visitFresh: TimeInterval = 5  // going down, with no live stream: a list this fresh is kept
+}
+/// Whether one host's trees need a `dash.py trees` fetch now. Never while its stream is live (running, a current frame within
+/// staleAfter): the stream's next frame carries any change, and an action pokes it for that frame at once. A fetch only for a
+/// first load, a stream that's down or stale (the tick's fallback, every `every` s, as before the stream), or a poke left
+/// unanswered past pokeWait (one fetch, then the stream again). A host that never listed is retried every firstRetry s only
+/// while the sidebar shows nothing; once it shows the other host's list, on `every` (an offline server can't churn ssh).
+func treesCall(_ ask: TreesAsk, _ h: TreesHost, now: Date) -> TreesCall {
+    let age = { now.timeIntervalSince($0) }
+    let live = h.up && age(h.frameAt) <= TreesPolicy.staleAfter, why = h.up ? "stale" : "down"
+    var tick = false
+    if case .tick = ask { tick = true }
+    if !h.listed && !(tick && h.shown) {
+        if tick, age(h.fetchAt) <= TreesPolicy.firstRetry { return .skip("waiting") }
+        return .fetch("first")
+    }
+    switch ask {
+    case .action: return live ? .poke : .fetch(why)
+    case .visit: return live ? .skip("live") : age(max(h.fetchAt, h.frameAt)) > TreesPolicy.visitFresh ? .fetch(why) : .skip("fresh")
+    case let .tick(every):
+        if h.pokedAt > max(h.frameAt, h.fetchAt), age(h.pokedAt) > TreesPolicy.pokeWait { return .fetch("unanswered") }
+        if live { return .skip("live") }
+        return age(max(h.fetchAt, h.frameAt)) > every ? .fetch(why) : .skip("fresh")
+    }
+}
 /// A `dash.py trees` answer as its payload: nil unless it's one JSON object (the fetch failed).
 func parsedTrees(_ out: String) -> [String: Any]? {
     guard out.hasPrefix("{"), let d = out.data(using: .utf8), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
@@ -297,6 +369,16 @@ func afterFetch(_ cur: [String: Any]?, got: [String: Any]?, frameNewer: Bool) ->
     var c = cur
     if !frameNewer { c?["listOk"] = false }
     return c
+}
+/// The listing a stream frame re-delivers after a one-off `dash.py trees` fetch (`fetched`) replaced or staled the host's payload:
+/// a frame that says its listing is unchanged (`fresh`: a heartbeat, or a delta without a basement) carries no basement, so the
+/// fetch's answer, or a failed fetch's listOk false, would stand while every frame since is a heartbeat. The stream's last listing,
+/// stamped with the time the frame listed it (dash.py's `listedAt`; its pane events already delivered); nil when there's nothing to re-take.
+func streamTreesToRetake(_ last: [String: Any]?, fetched: Bool, fresh: Bool, listedAt: Any?) -> [String: Any]? {
+    guard fetched, fresh, var b = last, let t = listedAt as? NSNumber else { return nil }  // an older host's frame says no listedAt
+    b["pane_events"] = nil
+    b["listedAt"] = t
+    return b
 }
 /// A host's next trees payload: `b`, unless it was listed before the one it would replace (`listedAt`, on that host's clock: a slow
 /// frame landing after a newer fetch, whose missing new workspace would close its tab and end its session); then the current
@@ -533,5 +615,154 @@ struct PaneReplay {
         let fresh = held.filter { (($0["ts"] as? NSNumber)?.doubleValue ?? 0) >= cutoff }
         if open.isSubset(of: readied) { held = [] }
         return fresh
+    }
+}
+
+// MARK: dash.py stream delta / heartbeat state machine (GREENLIGHT_STREAM_DELTA=1)
+
+/// Per-host stream state for `dash.py stream --trees` under `GREENLIGHT_STREAM_DELTA=1`.
+/// Handles legacy full snapshots (no `kind`), compact `heartbeat` frames, and partial `delta` frames
+/// with `mr.verify.thumbs_hash` caching, strict `seq` validation, and automatic fallback to full resync.
+struct DashStreamState {
+    enum Action {
+        case update(snap: [String: Any]?, basement: [String: Any]?, snapChanged: Bool, basementChanged: Bool, basementFresh: Bool, paneEvents: [[String: Any]]?)
+        case heartbeat(usage: [[String: Any]]?, hostMetrics: Any?, paneEvents: [[String: Any]]?, basementFresh: Bool)
+        case error([String: Any], basement: [String: Any]?)
+        case resyncNeeded
+    }
+
+    static let thumbsCacheLimit = 200
+    private(set) var lastSeq: Int?
+    private(set) var lastRev: String?
+    private(set) var lastBasementRev: String?
+    private(set) var lastSnap: [String: Any]?
+    private(set) var lastBasement: [String: Any]?
+    private var thumbsCache = [String: Any]()
+    private var thumbsOrder = [String]()
+
+    mutating func reset() {
+        lastSeq = nil
+        lastRev = nil
+        lastBasementRev = nil
+        lastSnap = nil
+        lastBasement = nil
+    }
+
+    private mutating func cacheThumb(hash: String, thumbs: Any) {
+        // least recently used goes first: a hash still on the board is touched every frame, so it is never evicted (a miss forces a resync)
+        if thumbsCache[hash] != nil, let at = thumbsOrder.firstIndex(of: hash) { thumbsOrder.remove(at: at) }
+        thumbsOrder.append(hash)
+        if thumbsOrder.count > Self.thumbsCacheLimit { thumbsCache.removeValue(forKey: thumbsOrder.removeFirst()) }
+        thumbsCache[hash] = thumbs
+    }
+
+    /// Caches `mr.verify.thumbs` keyed by `thumbs_hash` and restores omitted `thumbs` from cache.
+    /// Returns `false` if a puck omitted `thumbs` with an unknown `thumbs_hash` (caller must resync).
+    private mutating func hydrateThumbs(in pucks: inout [[String: Any]]) -> Bool {
+        for i in pucks.indices {
+            guard var mr = pucks[i]["mr"] as? [String: Any],
+                  var verify = mr["verify"] as? [String: Any],
+                  let hash = verify["thumbs_hash"] as? String, !hash.isEmpty else { continue }
+            if let thumbs = verify["thumbs"] {
+                cacheThumb(hash: hash, thumbs: thumbs)
+            } else if let cached = thumbsCache[hash] {
+                cacheThumb(hash: hash, thumbs: cached)
+                verify["thumbs"] = cached
+                mr["verify"] = verify
+                pucks[i]["mr"] = mr
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func revToken(_ v: Any?) -> String? {
+        if let s = v as? String { return s }
+        if let i = v as? Int { return String(i) }
+        return nil
+    }
+
+    mutating func apply(_ rawFrame: [String: Any]) -> Action {
+        var frame = rawFrame
+        let kind = frame["kind"] as? String
+        let seq = frame["seq"] as? Int
+        let basementError = (frame["basement_error"] as? Bool) == true
+
+        if kind == "heartbeat" {
+            if let seq, let prev = lastSeq, seq != prev + 1 { return .resyncNeeded }
+            guard lastSnap != nil else { return .resyncNeeded }
+            if let seq { lastSeq = seq }
+            if let rev = Self.revToken(frame["rev"]) { lastRev = rev }
+            if let brev = Self.revToken(frame["basement_rev"]) { lastBasementRev = brev }
+            if let ts = frame["ts"] {
+                lastSnap?["ts"] = ts
+                lastBasement?["ts"] = ts
+            }
+            let usage = frame["usage"] as? [[String: Any]]
+            if let usage { lastSnap?["usage"] = usage; lastBasement?["usage"] = usage }
+            let hm = frame["hostMetrics"]
+            if let hm { let v: Any? = (hm is NSNull) ? nil : hm; lastSnap?["hostMetrics"] = v; lastBasement?["hostMetrics"] = v }  // null: the host stopped reporting
+            let pe = (frame["pane_events"] as? [[String: Any]]).flatMap { $0.isEmpty ? nil : $0 }
+            return .heartbeat(usage: usage, hostMetrics: (hm is NSNull) ? nil : hm, paneEvents: pe, basementFresh: !basementError)
+        }
+
+        if kind == "delta" {
+            guard var snap = lastSnap else { return .resyncNeeded }
+            if let baseSeq = frame["base_seq"] as? Int {
+                guard lastSeq == baseSeq else { return .resyncNeeded }
+            } else if let seq, let prev = lastSeq, seq != prev + 1 {
+                return .resyncNeeded
+            }
+            var snapChanged = false
+            var basementChanged = false
+            let basementObj = frame.removeValue(forKey: "basement") as? [String: Any]
+            if let basementObj {
+                lastBasement = basementObj
+                basementChanged = true
+            }
+            if var pucks = frame["pucks"] as? [[String: Any]] {
+                guard hydrateThumbs(in: &pucks) else { return .resyncNeeded }
+                snap["pucks"] = pucks
+                snapChanged = true
+            }
+            for k in ["trees", "ts", "scanned", "scan_started", "scan_error", "usage", "full_send", "hostMetrics", "rev", "seq"] {
+                if let v = frame[k] {
+                    if v is NSNull {
+                        if snap.removeValue(forKey: k) != nil { snapChanged = true }
+                    } else {
+                        snap[k] = v
+                        if k != "ts" && k != "seq" { snapChanged = true }
+                    }
+                }
+            }
+            let pe = (frame["pane_events"] as? [[String: Any]]).flatMap { $0.isEmpty ? nil : $0 }
+            if let seq { lastSeq = seq }
+            if let rev = Self.revToken(frame["rev"]) { lastRev = rev }
+            if let brev = Self.revToken(frame["basement_rev"]) { lastBasementRev = brev }
+            lastSnap = snap
+            return .update(snap: snapChanged ? snap : nil, basement: basementChanged ? lastBasement : nil,
+                           snapChanged: snapChanged, basementChanged: basementChanged,
+                           basementFresh: basementChanged || !basementError, paneEvents: pe)
+        }
+
+        // Full snapshot (either legacy frame without `kind`, or explicit `kind == "full"`).
+        let basementObj = frame.removeValue(forKey: "basement") as? [String: Any]
+        if frame["error"] != nil {
+            if let basementObj { lastBasement = basementObj }
+            return .error(frame, basement: basementObj)
+        }
+        if var pucks = frame["pucks"] as? [[String: Any]] {
+            guard hydrateThumbs(in: &pucks) else { return .resyncNeeded }
+            frame["pucks"] = pucks
+        }
+        if let seq { lastSeq = seq }
+        if let rev = Self.revToken(frame["rev"]) { lastRev = rev }
+        if let brev = Self.revToken(frame["basement_rev"]) { lastBasementRev = brev }
+        lastSnap = frame
+        if let basementObj { lastBasement = basementObj }
+        return .update(snap: frame, basement: basementObj, snapChanged: true,
+                       basementChanged: basementObj != nil, basementFresh: basementObj != nil && !basementError,
+                       paneEvents: nil)
     }
 }

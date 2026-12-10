@@ -896,16 +896,19 @@ with mock.patch.object(greenlight, "_base_source", lambda p, repo=True: _base())
 _own.unlink()
 # a playbook committed with CRLF line endings (trust reads its raw bytes) parses as read_text reads any other lifecycle: its
 # multi-line parts still follow, and a bare CR is a line break in the copy-less reading and in your copy's alike
-_raw = []
+_raw = []  # the playbook's text lives here, not in a file: each change must drop the stat-keyed lifecycle cache by hand
 _trusted = lambda m: ({"repo": str(greenlight.STATE), "files": {greenlight.trust.LIFECYCLE: _raw[-1]}}, True)
 with mock.patch.object(greenlight, "repo_main", lambda p: "/srv/crlf"), mock.patch.object(greenlight.trust, "trusted", _trusted), \
         mock.patch.object(greenlight, "_base_id", lambda p, k, f=None: "idc"):
     _raw.append(_v(["ci_green", "merge"], "Rule one.\nRule two.").replace("\n", "\r\n"))
+    greenlight.clear_caches()
     _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**greenlight.lifecycle_doc("acme/follow"), "options": {"solo": ""}}))
     _raw.append(_v(["ci_green", "merge"], "Rule one.\nRule two.\nRule three.").replace("\n", "\r\n"))
+    greenlight.clear_caches()
     _d = greenlight.lifecycle_doc("acme/follow")
     assert (_d["rules"], _d["follows_base"]) == ("Rule one.\nRule two.\nRule three.", ["rules"]), _d
     _raw.append(_raw[-1].replace("Why.", "Why.\r1. `merge` — see below."))  # the playbook now reads with merge twice
+    greenlight.clear_caches()
     _own.unlink()
     assert [s["key"] for s in greenlight.lifecycle_doc("acme/follow")["stages"]] == ["merge", "ci_green", "merge"]
     _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**_d, "intro": "Mine."}))  # your copy keeps its own steps
@@ -1180,10 +1183,8 @@ for bad_meta in [
 with mock.patch.object(greenlight, "gl", side_effect=[
     {"iid": 9, "state": "opened", "head_pipeline": {"id": 77, "status": "success"}, "detailed_merge_status": "mergeable"},
     {"approved_by": [], "approvals_required": 0, "approvals_left": 0, "user_can_approve": True},
-]), mock.patch.object(greenlight, "gl_all", side_effect=[
-    [],
-    [{"name": "e2e-suite", "stage": "test", "status": "success"}],
-]):
+]), mock.patch.object(greenlight, "gl_all", side_effect=lambda path, *a, **kw:  # keyed: discussions and jobs are fetched in parallel
+        [{"name": "e2e-suite", "stage": "test", "status": "success"}] if "/jobs" in path else []):
     gl_mr = greenlight.mr_details("org-a/api", 9, "gitlab")
     assert gl_mr["_checks"] == [{"name": "e2e-suite", "stage": "test", "status": "success"}], gl_mr["_checks"]
 # my newest diff note gives the review prompt both the head I last reviewed and its merge-base with the target

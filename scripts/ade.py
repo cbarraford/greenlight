@@ -142,6 +142,8 @@ def dispatch(b, *args):
     wid = str(f.get("worktree", "")).removeprefix("id:")
     if noun == "worktree" and verb in ("ps", "list"):
         return {"worktrees": b.worktrees()}
+    if noun == "worktree" and verb == "show" and hasattr(b, "show"):
+        return {"worktree": b.show(wid)}
     if noun == "terminal" and verb == "list":
         return {"terminals": b.terminals()}
     if noun == "terminal" and verb == "read":

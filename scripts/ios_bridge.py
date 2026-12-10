@@ -181,6 +181,44 @@ def _pull_file(mac_host: str, remote_path: str, local_path: Path) -> bool:
     return True
 
 
+
+
+def _pull_files_batch(mac_host: str, pairs: list[tuple[str, Path]]) -> dict[str, bool]:
+    """Pull multiple remote files in a single SSH tar round-trip (falls back per-file if tar fails)."""
+    valid = [(rp, lp) for rp, lp in pairs if rp and rp.startswith("/")]
+    if len(valid) <= 1:
+        return {rp: _pull_file(mac_host, rp, lp) for rp, lp in valid}
+    by_dir: dict[str, list[tuple[str, Path]]] = {}
+    for rp, lp in valid:
+        by_dir.setdefault(os.path.dirname(rp), []).append((rp, lp))
+    if len(by_dir) != 1:
+        return {rp: _pull_file(mac_host, rp, lp) for rp, lp in valid}
+    parent_dir, items = next(iter(by_dir.items()))
+    names = [os.path.basename(rp) for rp, _ in items]
+    cmd = f"tar -C {shlex.quote(parent_dir)} -chf - -- " + " ".join(shlex.quote(n) for n in names)
+    p = _ssh_run(mac_host, cmd, timeout=90)
+    if p.returncode != 0 or not p.stdout:
+        return {rp: _pull_file(mac_host, rp, lp) for rp, lp in valid}
+    by_name = {os.path.basename(rp): (rp, lp) for rp, lp in items}
+    ok_map: dict[str, bool] = {}
+    try:
+        with tarfile.open(fileobj=io.BytesIO(p.stdout), mode="r:") as tf:
+            for member in tf.getmembers():
+                base = os.path.basename(member.name)
+                if not member.isfile() or base not in by_name:
+                    continue
+                rp, lp = by_name[base]
+                ef = tf.extractfile(member)
+                if ef is not None:
+                    with ef:
+                        lp.parent.mkdir(parents=True, exist_ok=True)
+                        lp.write_bytes(ef.read())
+                    ok_map[rp] = True
+    except (tarfile.TarError, OSError, EOFError):
+        return {rp: _pull_file(mac_host, rp, lp) for rp, lp in valid}
+    return {rp: ok_map.get(rp, False) for rp, _ in valid}
+
+
 def _pull_result_artifacts(mac_host: str, ws_path: Path, res: dict[str, Any], script: str = "ios.py") -> dict[str, Any]:
     """Pull remote screenshots/evidence files back into the local verify/{ios,macos} dir and rewrite paths locally."""
     is_mac = script == "macos_app.py"
@@ -192,20 +230,25 @@ def _pull_result_artifacts(mac_host: str, ws_path: Path, res: dict[str, Any], sc
         dest = ios.verify_ios_dir(ws_path)
     out = dict(res)
     if isinstance(out.get("shots"), list) and out["shots"]:
-        pulled_shots: list[dict[str, str]] = []
-        for s in out["shots"]:
-            if not isinstance(s, dict) or not s.get("path"):
-                continue
-            local_img = dest / Path(str(s["path"])).name
-            if _pull_file(mac_host, str(s["path"]), local_img):
-                pulled_shots.append({**s, "path": str(local_img)})
+        valid_shots = [s for s in out["shots"] if isinstance(s, dict) and s.get("path")]
+        pairs = [(str(s["path"]), dest / Path(str(s["path"])).name) for s in valid_shots]
+        pulled_ok = _pull_files_batch(mac_host, pairs)
+        pulled_shots: list[dict[str, str]] = [
+            {**s, "path": str(local_img)}
+            for s, (rp, local_img) in zip(valid_shots, pairs)
+            if pulled_ok.get(rp)
+        ]
         if not pulled_shots:
             return {**out, "ok": False, "error": f"failed to pull screenshots from {mac_host}"}
         out["shots"] = pulled_shots
-        info = ios.inspect_project(ws_path)
-        title = f"macOS Visual Evidence: {info['scheme']}" if is_mac else f"iOS Visual Evidence: {info['scheme']}"
-        device = "macOS Desktop" if is_mac else info["device"]
-        ev = ios.render_evidence_html(title, pulled_shots, {"ts": int(time.time()), "device": device, "scheme": info["scheme"]}, dest / "evidence.html")
+        scheme = str(out.get("scheme") or "")
+        device = "macOS Desktop" if is_mac else str(out.get("device") or "")
+        if not scheme or not device:
+            info = ios.inspect_project(ws_path)
+            scheme = scheme or info["scheme"]
+            device = device or info["device"]
+        title = f"macOS Visual Evidence: {scheme}" if is_mac else f"iOS Visual Evidence: {scheme}"
+        ev = ios.render_evidence_html(title, pulled_shots, {"ts": int(time.time()), "device": device, "scheme": scheme}, dest / "evidence.html")
         out["evidence"] = str(ev)
     elif isinstance(out.get("path"), str) and out["path"].endswith(".png"):
         local_img = dest / Path(out["path"]).name

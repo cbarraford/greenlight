@@ -2,13 +2,17 @@ import AppKit
 import CryptoKit
 import Foundation
 import Network
+import WebKit
 
 /// A pseudo-terminal child process, for the T orb's terminal.
 final class Pty {
     private(set) var pid: pid_t = 0, exe = ""  // exe: what it runs (--uitest's state: never a real ssh in a fixture)
     private var fd: Int32 = -1, src: DispatchSourceRead?
     private let writeQ = DispatchQueue(label: "greenlight.pty.write")
+    private let readQ = DispatchQueue(label: "greenlight.pty.read", qos: .userInteractive)
     var onOutput: (Data) -> Void = { _ in }
+    /// Optional off-main base64 callback invoked on MainActor with already-encoded PTY output (skips MainActor base64 work).
+    var onOutputBase64: ((String) -> Void)?
     var onExit: (Int32) -> Void = { _ in }  // the exit status: 255 is ssh's "couldn't connect / connection lost"
 
     /// Environment for PTY children and SSH mux masters: ensures Homebrew/local/Nix bins are on PATH without spawning a login shell.
@@ -48,22 +52,47 @@ final class Pty {
         let fl = fcntl(master, F_GETFL)
         if fl >= 0 { _ = fcntl(master, F_SETFL, fl | O_NONBLOCK) }
         pid = p; fd = master
-        let s = DispatchSource.makeReadSource(fileDescriptor: master, queue: .main)
+        let s = DispatchSource.makeReadSource(fileDescriptor: master, queue: readQ)
         s.setEventHandler { [weak self] in
             guard let self else { return }
-            var buf = [UInt8](repeating: 0, count: 65536)
-            let n = read(self.fd, &buf, buf.count)
-            if n > 0 { self.onOutput(Data(buf[0..<n])); return }
-            if n < 0 && (errno == EINTR || errno == EAGAIN) { return }
-            // EIO/EOF: reap child off the main thread so a lingering process never blocks AppKit.
-            let child = self.pid
-            self.pid = 0; self.src?.cancel(); self.src = nil; self.fd = -1
-            DispatchQueue.global(qos: .utility).async {
-                var st: Int32 = 0
-                var r: pid_t = -1
-                repeat { r = waitpid(child, &st, 0) } while r < 0 && errno == EINTR
-                let code: Int32 = r == child ? ((st & 0x7f) == 0 ? (st >> 8) & 0xff : 128 + (st & 0x7f)) : -1
-                DispatchQueue.main.async { self.onExit(code) }
+            var combined = Data()
+            var buf = [UInt8](repeating: 0, count: 16384)
+            var eof = false
+            while combined.count < 65536 {
+                let n = Darwin.read(master, &buf, buf.count)
+                if n > 0 {
+                    combined.append(contentsOf: buf[0..<n])
+                    if n < buf.count { break }
+                    continue
+                }
+                if n < 0 && errno == EINTR { continue }
+                if n < 0 && errno == EAGAIN { break }
+                eof = true
+                break
+            }
+            if !combined.isEmpty {
+                let data = combined
+                let b64: String? = self.onOutputBase64 != nil ? data.base64EncodedString() : nil
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    if let b64, let cb = self.onOutputBase64 { cb(b64) } else { self.onOutput(data) }
+                }
+                if !eof { return }
+            }
+            guard eof else { return }
+            s.cancel()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.fd == master else { return }
+                let child = self.pid
+                self.pid = 0; self.src = nil; self.fd = -1
+                guard child > 0 else { return }
+                DispatchQueue.global(qos: .utility).async {
+                    var st: Int32 = 0
+                    var r: pid_t = -1
+                    repeat { r = waitpid(child, &st, 0) } while r < 0 && errno == EINTR
+                    let code: Int32 = r == child ? ((st & 0x7f) == 0 ? (st >> 8) & 0xff : 128 + (st & 0x7f)) : -1
+                    DispatchQueue.main.async { self.onExit(code) }
+                }
             }
         }
         s.setCancelHandler { [writeQ] in writeQ.async { close(master) } }
@@ -185,6 +214,12 @@ final class SshMux {
     static func slaveArgs(host: String, sockPath: String, devArgs: [String] = [], remoteCmd: String) -> [String] {
         ["-qt", "-S", sockPath, "-o", "ControlMaster=no", "-o", "ControlPersist=no",
          "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"] + devArgs + ["--", host, remoteCmd]
+    }
+
+    /// Non-TTY slave args for short-lived `ssh()` RPCs over a warm ControlMaster.
+    static func rpcArgs(host: String, sockPath: String, devArgs: [String] = [], remoteCmd: String) -> [String] {
+        ["-T", "-S", sockPath, "-o", "ControlMaster=no", "-o", "ControlPersist=no",
+         "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30"] + devArgs + ["--", host, remoteCmd]
     }
 
     static func directArgs(host: String, devArgs: [String], remoteCmd: String) -> [String] {
@@ -465,21 +500,72 @@ final class TermBridgePool {
         proc.standardInput = inPipe
         proc.standardOutput = outPipe
         proc.standardError = FileHandle.nullDevice
+        enum ParsedEvent {
+            case ready
+            case opened(id: String, warm: Bool)
+            case out(id: String, d: String, mark: Bool)
+            case exit(id: String, code: Int32)
+            case metrics([String: Any])
+        }
         final class LineBuf { var data = Data() }
         final class BridgeBox { weak var b: Bridge? }
         let buf = LineBuf(), box = BridgeBox(), ioQ = DispatchQueue(label: "greenlight.termbridge.io")
         let reader = PipeReader(outPipe.fileHandleForReading, on: ioQ) { [weak self] chunk in
             buf.data.append(chunk)
-            var lines = [Data]()
-            while let nl = buf.data.firstIndex(of: 10) {
-                lines.append(Data(buf.data[buf.data.startIndex..<nl]))
-                buf.data.removeSubrange(buf.data.startIndex...nl)
+            var parsed = [ParsedEvent]()
+            var start = buf.data.startIndex
+            while let nl = buf.data[start...].firstIndex(of: 10) {
+                let line = Data(buf.data[start..<nl])
+                start = buf.data.index(after: nl)
+                guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                      let event = obj["e"] as? String else { continue }
+                switch event {
+                case "ready": parsed.append(.ready)
+                case "opened":
+                    if let id = obj["id"] as? String { parsed.append(.opened(id: id, warm: obj["warm"] as? Bool ?? false)) }
+                case "out":
+                    if let id = obj["id"] as? String, let d = obj["d"] as? String, Self.isBase64(d) {
+                        parsed.append(.out(id: id, d: d, mark: obj["mark"] as? Bool ?? false))
+                    }
+                case "exit":
+                    if let id = obj["id"] as? String { parsed.append(.exit(id: id, code: Int32(obj["code"] as? Int ?? 0))) }
+                case "metrics":
+                    if let m = obj["metrics"] as? [String: Any] { parsed.append(.metrics(m)) }
+                default: break
+                }
             }
-            if !lines.isEmpty {
-                let batch = lines
+            if start > buf.data.startIndex { buf.data.removeSubrange(buf.data.startIndex..<start) }
+            if !parsed.isEmpty {
+                let batch = parsed
                 DispatchQueue.main.async { [weak self] in
                     guard let self, let b = box.b else { return }
-                    for line in batch { self.handleLine(line, from: b) }
+                    let isActive = self.bridges[b.host] === b
+                    let isDraining = !isActive && self.draining.contains { $0 === b }
+                    guard isActive || isDraining else { return }
+                    for ev in batch {
+                        switch ev {
+                        case .ready:
+                            guard isActive else { continue }
+                            b.ready = true; b.wasReady = true
+                            self.cooldown[b.host] = nil
+                            b.send(["op": "config", "tmux_opts": App.tmuxOpts, "hooks": App.paneRecorderHooks(for: b.host),
+                                    "tmux_mark": "\u{1b}]6973;greenlight-tmux\u{07}", "run_mark": "\u{1b}]6973;greenlight-run\u{07}"])
+                            if let cwd = self.lastWarmCwd[b.host] { b.send(["op": "warm", "cwd": cwd]) }
+                            b.send(["op": "metrics"])
+                        case let .opened(id, warm):
+                            b.panes[id]?.onOpened(warm)
+                        case let .out(id, d, mark):
+                            b.panes[id]?.onOutput(d, mark)
+                        case let .exit(id, code):
+                            if let hooks = b.panes.removeValue(forKey: id) {
+                                if self.paneBridge[id] === b { self.paneBridge[id] = nil }
+                                hooks.onExit(code)
+                                self.pruneIfDrained(b)
+                            }
+                        case let .metrics(m):
+                            self.onMetrics?(b.host, m)
+                        }
+                    }
                 }
             }
         }
@@ -621,42 +707,6 @@ final class TermBridgePool {
         b.shutdown()
     }
 
-    private func handleLine(_ line: Data, from b: Bridge) {
-        let isActive = bridges[b.host] === b
-        let isDraining = !isActive && draining.contains { $0 === b }
-        guard isActive || isDraining,
-              let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-              let event = obj["e"] as? String else { return }
-        switch event {
-        case "ready":
-            guard isActive else { return }
-            b.ready = true; b.wasReady = true
-            cooldown[b.host] = nil
-            b.send(["op": "config", "tmux_opts": App.tmuxOpts, "hooks": App.paneRecorderHooks(for: b.host),
-                    "tmux_mark": "\u{1b}]6973;greenlight-tmux\u{07}", "run_mark": "\u{1b}]6973;greenlight-run\u{07}"])
-            if let cwd = lastWarmCwd[b.host] { b.send(["op": "warm", "cwd": cwd]) }
-            b.send(["op": "metrics"])
-        case "opened":
-            if let id = obj["id"] as? String, let hooks = b.panes[id] {
-                hooks.onOpened(obj["warm"] as? Bool ?? false)
-            }
-        case "out":
-            if let id = obj["id"] as? String, let d = obj["d"] as? String, Self.isBase64(d),
-               let hooks = b.panes[id] {
-                hooks.onOutput(d, obj["mark"] as? Bool ?? false)
-            }
-        case "exit":
-            if let id = obj["id"] as? String, let hooks = b.panes.removeValue(forKey: id) {
-                if paneBridge[id] === b { paneBridge[id] = nil }
-                hooks.onExit(Int32(obj["code"] as? Int ?? 0))
-                pruneIfDrained(b)
-            }
-        case "metrics":
-            if let m = obj["metrics"] as? [String: Any] { onMetrics?(b.host, m) }
-        default: break
-        }
-    }
-
     private func bridgeExited(_ b: Bridge) {
         let wasActive = bridges[b.host] === b
         if wasActive {
@@ -688,6 +738,95 @@ final class TermBridgePool {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.reconnectDelay) { [weak self] in
             self?.ensure(key)
         }
+    }
+}
+
+/// Coalesces terminal PTY/bridge output per WKWebView to cut WebContent IPC calls during bursts while keeping
+/// interactive keystroke echo latency at ~0ms (main-thread only).
+final class TermFeedBatcher {
+    struct Entry {
+        weak var web: WKWebView?
+        var chunks: [(Int, String)] = []
+        var bytes: Int = 0
+        var lastFlushAt: TimeInterval = 0
+        var work: DispatchWorkItem?
+    }
+
+    static let flushInterval: TimeInterval = 0.006  // 6ms (~166Hz ceiling, well inside a 16ms frame)
+    static let immediateEchoGap: TimeInterval = 0.008  // idle for >=8ms: small interactive echoes flush immediately
+    static let immediateEchoMaxB64 = 684  // ~512 raw bytes
+    static let maxBatchB64Bytes = 44_000  // ~32KB raw bytes
+
+    private var entries = [ObjectIdentifier: Entry]()
+    /// Test/injection seam for dispatching a flushed batch; production defaults to `web.callJSTermFeedBatch`.
+    var dispatch: (WKWebView, [(Int, String)]) -> Void = { web, chunks in web.callJSTermFeedBatch(chunks) }
+    var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+
+    func enqueue(web: WKWebView, tid: Int, b64: String) {
+        guard !b64.isEmpty else { return }
+        let key = ObjectIdentifier(web)
+        let t = now()
+        var e = entries[key] ?? Entry(web: web)
+        e.web = web
+        if e.chunks.isEmpty && b64.utf8.count <= Self.immediateEchoMaxB64 && (t - e.lastFlushAt) >= Self.immediateEchoGap {
+            e.lastFlushAt = t
+            entries[key] = e
+            dispatch(web, [(tid, b64)])
+            return
+        }
+        e.chunks.append((tid, b64))
+        e.bytes += b64.utf8.count
+        if e.bytes >= Self.maxBatchB64Bytes {
+            e.work?.cancel(); e.work = nil
+            let batch = e.chunks
+            e.chunks = []; e.bytes = 0; e.lastFlushAt = t
+            entries[key] = e
+            dispatch(web, batch)
+            return
+        }
+        if e.work == nil {
+            let item = DispatchWorkItem { [weak self] in self?.flush(key: key) }
+            e.work = item
+            entries[key] = e
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.flushInterval, execute: item)
+        } else {
+            entries[key] = e
+        }
+    }
+
+    /// Flushes all pending chunks for `web` immediately (e.g., before delivering `term.exited`).
+    func flush(web: WKWebView) {
+        flush(key: ObjectIdentifier(web))
+    }
+
+    private func flush(key: ObjectIdentifier) {
+        guard var e = entries[key] else { return }
+        e.work?.cancel(); e.work = nil
+        let batch = e.chunks
+        e.chunks = []; e.bytes = 0; e.lastFlushAt = now()
+        if let web = e.web {
+            entries[key] = e
+            if !batch.isEmpty { dispatch(web, batch) }
+        } else {
+            entries.removeValue(forKey: key)
+        }
+    }
+
+    /// Drops buffered chunks for one closed pane without affecting sibling panes in the same window.
+    func clear(web: WKWebView, tid: Int) {
+        let key = ObjectIdentifier(web)
+        guard var e = entries[key] else { return }
+        e.chunks.removeAll { $0.0 == tid }
+        e.bytes = e.chunks.reduce(0) { $0 + $1.1.utf8.count }
+        if e.chunks.isEmpty { e.work?.cancel(); e.work = nil }
+        entries[key] = e
+    }
+
+    /// Drops all buffered chunks for a reloading or closing webview.
+    func clear(web: WKWebView) {
+        let key = ObjectIdentifier(web)
+        entries[key]?.work?.cancel()
+        entries.removeValue(forKey: key)
     }
 }
 

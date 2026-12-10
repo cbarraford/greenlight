@@ -661,7 +661,7 @@ body.parkhot #park .dslot.target .sock polygon{fill:var(--fill-hover)}
 #hcard .hacts .btn:not(.go):not(.ans){background:var(--fill);color:var(--text)}
 #hcard .btn.nx{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;row-gap:2px;width:100%;height:auto;padding:var(--sp-2) var(--sp-3);border:0;background:var(--fill);color:var(--text);font-weight:500;text-align:left}
 #hcard .btn.nx::before{content:"Next step";grid-row:1;grid-column:1;font-size:var(--fs-1);font-weight:500;color:var(--text3)} #hcard .btn.nx::after{content:"›";grid-row:1/3;grid-column:2;color:var(--text3)} #hcard .btn.nx:hover:not(:disabled){background:var(--fill-hover)}
-#hcard .btn.nx:disabled{color:var(--text3)}
+#hcard .btn.nx:disabled{color:var(--text3)} #hcard .btn.nx.old::before{content:"Next step · Updating…"} #hcard .btn.nx.old::after{visibility:hidden}
 /* moves: the most urgent is the view's primary; the rest sit under "Also" */
 #hcard .mvs{display:flex;flex-direction:column;gap:var(--sp-2)}
 #hcard .mv{display:flex;border-radius:var(--r-1)} #hcard .mv button{border:0;font:inherit;background:var(--accent-solid);color:var(--on-accent)}
@@ -722,6 +722,7 @@ body.hasdock:not(.nohex) .empty{right:var(--dock-w)}
 .empty .etry{min-height:16px;font-size:var(--fs-2);line-height:var(--lh-2);font-variant-numeric:tabular-nums;color:var(--text3)} .empty .etry .mono{font-size:var(--fs-2)}
 @keyframes spin{to{transform:rotate(360deg)}}
 svg[data-icon="working"]{animation:spin .9s linear infinite}
+body.gl-hidden *,body.paused *{animation-play-state:paused !important}
 .rescan{margin-left:calc(-1 * var(--sp-2));border:0;background:none;color:inherit;font:inherit;padding:0 var(--sp-1);border-radius:var(--r-0);opacity:.8}
 .rescan:hover{opacity:1;background:var(--fill)}.rescan.on{animation:spin .9s linear infinite;cursor:default}
 
@@ -1169,7 +1170,7 @@ const GLDiff = (() => {
   function parse(o){
     const files = [], by = new Map(), list = Array.isArray(o.files) ? o.files : [];
     list.forEach(([raw, a, d], i) => {
-      const path = renamed(raw), f = {path, label: raw, add: a, del: d, status: (o.status || [])[i] || "M", hunks: [], note: "", text: ""};
+      const path = renamed(raw), f = {path, label: raw, add: a, del: d, status: (o.status || [])[i] || "M", hunks: [], note: "", text: "", _parts: []};
       files.push(f); by.set(path, f); by.set(raw, f);
     });
     let f = null, hk = null, on = 0, nn = 0;
@@ -1177,15 +1178,20 @@ const GLDiff = (() => {
       if (l.startsWith("diff --git ")) {
         const dm = l.match(/^diff --git (?:"a\/.*?"|a\/.*) (?:"b\/(.*)"|b\/(.*))$/);
         const path = dm ? (dm[1] ?? dm[2]) : l.replace(/^diff --git a\/.* b\//, "");
-        f = by.get(path); if (!f) { f = {path, label: path, add: "", del: "", status: "M", hunks: [], note: "", text: ""}; files.push(f); by.set(path, f) }
+        f = by.get(path); if (!f) { f = {path, label: path, add: "", del: "", status: "M", hunks: [], note: "", text: "", _parts: []}; files.push(f); by.set(path, f) }
         hk = null; continue;
       }
       if (!f || !l || l[0] === "\\" || SKIP.test(l)) continue;
       const m = l.match(HUNK);
-      if (m) { on = +m[1]; nn = +m[2]; hk = {head: l, lines: []}; f.hunks.push(hk); f.text += l + "\n"; continue }
+      if (m) { on = +m[1]; nn = +m[2]; hk = {head: l, lines: []}; f.hunks.push(hk); f._parts.push(l); continue }
       if (!hk || !" +-".includes(l[0])) { f.note = (f.note ? f.note + " " : "") + l; continue }  // "(file exceeds diff size limit)"
       hk.lines.push({k: l[0], t: l.slice(1), o: l[0] === "+" ? null : on++, n: l[0] === "-" ? null : nn++});
-      f.text += l + "\n";
+      f._parts.push(l);
+    }
+    for (const x of files) {
+      x.text = x._parts.length ? x._parts.join("\n") + "\n" : "";
+      x.hash = hash(x.text + x.note);
+      delete x._parts;
     }
     return files;
   }
@@ -1226,29 +1232,29 @@ const GLDiff = (() => {
     const root = el("div", "gldiff" + (opts.page ? " page" : "")), bar = el("div", "dtb"), body = el("div", "dfb"), nav = el("nav"), view = el("section", "dfv");
     nav.setAttribute("aria-label", "Changed files"); view.setAttribute("aria-label", "Changes"); body.append(nav, view); root.append(bar, body);
     view.addEventListener("scroll", () => { st.top = view.scrollTop }); nav.addEventListener("scroll", () => { st.nav = nav.scrollTop });
-    const isViewed = f => viewed[f.path] === hash(f.text + f.note);
-    const nn = new Map(), heads = new Map();
+    const isViewed = f => viewed[f.path] === f.hash;
+    const nn = new Map(), heads = new Map(), fileRecs = new Map();
     const add = files.reduce((n, f) => n + num(f.add), 0), del = files.reduce((n, f) => n + num(f.del), 0);
 
     // the toolbar: Unified | Split, the viewed badge, and whether viewed files fold away
     const seg = el("div", "seg"); seg.setAttribute("role", "radiogroup"); seg.setAttribute("aria-label", "Layout");
-    const lay = [["Unified", "unified"], ["Split", "split"]].map(([t, m]) => { const b = btn("", t, () => { layout = m; set(PREF.layout, m); draw() }); b.setAttribute("role", "radio"); b.dataset.layout = m; seg.append(b); return b });
-    const badge = el("span", "dvw"), fold = btn("lite dfold", "Collapse viewed", () => { collapse = !collapse; set(PREF.collapse, collapse ? "1" : "0"); st.open.clear(); draw() });
+    const lay = [["Unified", "unified"], ["Split", "split"]].map(([t, m]) => { const b = btn("", t, () => { if (layout === m) return; layout = m; set(PREF.layout, m); draw() }); b.setAttribute("role", "radio"); b.dataset.layout = m; seg.append(b); return b });
+    const badge = el("span", "dvw"), fold = btn("lite dfold", "Collapse viewed", () => { collapse = !collapse; set(PREF.collapse, collapse ? "1" : "0"); st.open.clear(); syncFoldAll() });
     badge.setAttribute("role", "status"); bar.append(seg, el("span", "gap"), badge, fold);
 
     const sum = el("div", "dsum"); sum.append(`${files.length} file${files.length === 1 ? "" : "s"} · `, el("span", "pl", `+${add}`), " ", el("span", "mi", `−${del}`)); nav.append(sum);
     const rows = new Map();  // `${f}|${side}|${line}` → its row, where a note goes
     const count = () => {
-      const k = notes.filter(n => String(n.text || "").trim()).length, v = files.filter(isViewed).length;
-      nn.forEach((x, p) => { const m = notes.filter(n => n.f === p).length; x.textContent = m || ""; x.hidden = !m });
+      let k = 0, v = 0; const perFile = new Map();
+      for (const n of notes) {
+        if (String(n.text || "").trim()) k++;
+        perFile.set(n.f, (perFile.get(n.f) || 0) + 1);
+      }
+      for (const f of files) if (isViewed(f)) v++;
+      nn.forEach((x, p) => { const m = perFile.get(p) || 0; x.textContent = m || ""; x.hidden = !m });
       badge.textContent = `${v} / ${files.length} viewed`; badge.classList.toggle("all", !!files.length && v === files.length);
       opts.onChange?.(k);
       return k;
-    };
-    const toggleViewed = (f, on) => {
-      if (on) viewed[f.path] = hash(f.text + f.note); else delete viewed[f.path];
-      st.open.delete(f.path); viewedSave(vkey, viewed); draw();
-      if (on && collapse) heads.get(f.path)?.scrollIntoView?.({block: "nearest"});
     };
     const noteBox = (r, n) => {
       const box = el("div", "dn"), col = el("div"), lb = el("span", "lb"), ta = el("textarea"), id = "dn-" + (n.id ||= ++uid);
@@ -1267,6 +1273,7 @@ const GLDiff = (() => {
     // a click on a line opens (or focuses) its note; shift-click another line of the same file and side: one note on the range
     const pick = (e, f, side, at) => {
       const r = rowOf(f, side, at);
+      if (!r) return;
       if (e.shiftKey && last && last.f === f && last.side === side && last.at !== at) {
         const lo = Math.min(last.at, at), hi = Math.max(last.at, at), n = {f, at: lo, end: hi, side, text: ""};
         const was = notes.find(x => x.f === f && x.side === side && x.at === last.at && x.end == null && !String(x.text || "").trim());  // the click that started the range: its empty note becomes the range's
@@ -1278,6 +1285,15 @@ const GLDiff = (() => {
       if (open) { const ta = root.querySelector(`.dn[data-note="${open.id}"] textarea`); if (ta) return ta.focus() }
       const n = {f, at, side, text: ""}; notes.push(n); noteBox(r, n).focus(); count();
     };
+    view.addEventListener("click", e => {
+      const r = e.target.closest?.(".dl[data-at]"); if (!r) return;
+      const sec = r.closest(".dff"); if (!sec) return;
+      pick(e, sec.dataset.path, r.dataset.s, +r.dataset.at);
+    });
+    view.addEventListener("mouseover", e => {
+      const r = e.target.closest?.(".dl[data-at]");
+      if (r && !r.title) r.title = `Leave ${who()} a note on this line · Shift-click another for a range`;
+    });
     const mark = n => {
       const hi = n.end ?? n.at;
       if (hi - n.at <= 2000) { for (let i = n.at; i <= hi; i++) rowOf(n.f, n.side, i)?.classList.add("sel"); return }
@@ -1288,57 +1304,165 @@ const GLDiff = (() => {
       const r = el("div", "dl" + (x ? x.k === "+" ? " ad" : x.k === "-" ? " rm" : "" : " nil"));
       if (!x) return r;
       const s = x.k === "-" ? "old" : "new", at = s === "old" ? x.o : x.n, numAt = (side || s) === "old" ? x.o : x.n;  // context lines anchor to "new" on both sides of Split so notes survive layout switches
-      r.append(el("i", "", String(numAt ?? "")), (x.k === " " ? " " : x.k === "-" ? "−" : "+") + x.t);
-      r.title = `Leave ${who()} a note on this line · Shift-click another for a range`;
-      r.onclick = e => pick(e, f.path, s, at);
+      const gi = document.createElement("i"); gi.textContent = String(numAt ?? "");
+      r.append(gi, (x.k === " " ? " " : x.k === "-" ? "−" : "+") + x.t);
+      r.dataset.s = s; r.dataset.at = String(at);
       if (side !== "old" || x.k === "-") rows.set(`${f.path}|${s}|${at}`, r);
       return r;
     };
+    const attachFileNotes = f => {
+      for (const n of notes) if (n.f === f.path) {
+        const r = rowOf(n.f, n.side || "new", n.end ?? n.at);
+        if (r) { if (n.end != null) mark(n); noteBox(r, n) }
+      }
+    };
+    const clearFileRows = f => {
+      const pre = `${f.path}|`;
+      for (const k of [...rows.keys()]) if (k.startsWith(pre)) rows.delete(k);
+    };
+    const fillFileBody = rec => {
+      if (rec.bodyBuilt) return 0;
+      rec.bodyBuilt = true;
+      const {f, sec} = rec, frag = document.createDocumentFragment();
+      let rendered = 0;
+      for (const hk of f.hunks) {
+        frag.append(el("div", "dl hk", hk.head));
+        if (layout === "split") {
+          for (const [a, b] of pairs(hk.lines)) { const r = el("div", "dl2"); r.append(line(f, a, "old"), line(f, b, "new")); frag.append(r); rendered++ }
+        } else {
+          for (const x of hk.lines) { frag.append(line(f, x)); rendered++ }
+        }
+      }
+      if (f.note) frag.append(el("div", "dcut", f.note));
+      else if (!f.hunks.length) frag.append(el("div", "dcut", f.add === "-" ? "Binary file: not shown." : o.cut ? "Past the cut: open it in your editor." : "No line changes."));
+      sec.append(frag);
+      attachFileNotes(f);
+      return rendered;
+    };
+    const clearFileBody = rec => {
+      if (!rec.bodyBuilt) return;
+      rec.bodyBuilt = false;
+      clearFileRows(rec.f);
+      while (rec.sec.lastChild && rec.sec.lastChild !== rec.hd) rec.sec.lastChild.remove();
+    };
+    const syncFileChrome = rec => {
+      const {f, sec, chev, cb, lbl, navBtn} = rec, v = isViewed(f), shut = v && collapse && !st.open.has(f.path);
+      sec.classList.toggle("vw", v);
+      chev.replaceChildren(ico(shut ? "chevron-right" : "chevron-down", 14));
+      chev.setAttribute("aria-label", shut ? `Show ${f.path}` : `${f.path}`);
+      chev.setAttribute("aria-expanded", String(!shut));
+      chev.disabled = !v;
+      cb.checked = v;
+      lbl.title = v ? "Viewed at this commit" : "Mark viewed: it folds away";
+      navBtn.classList.toggle("vw", v);
+      navBtn.title = `${STATUS[f.status] || f.status}${v ? " · viewed" : ""}`;
+      const ck = v ? ico("check", 12) : el("span", "ck");
+      rec.navCk.replaceWith(ck); rec.navCk = ck;
+      if (shut) clearFileBody(rec); else fillFileBody(rec);
+    };
+    const toggleViewed = (f, on) => {
+      if (on) viewed[f.path] = f.hash; else delete viewed[f.path];
+      st.open.delete(f.path); viewedSave(vkey, viewed);
+      const rec = fileRecs.get(f.path);
+      if (rec) syncFileChrome(rec);
+      count();
+      if (on && collapse) heads.get(f.path)?.scrollIntoView?.({block: "nearest"});
+    };
+    const syncFoldAll = () => {
+      fold.setAttribute("aria-pressed", String(collapse));
+      for (const rec of fileRecs.values()) if (isViewed(rec.f)) syncFileChrome(rec);
+    };
+    let drawGen = 0, chunkRaf = 0;
+    const cancelChunk = () => { drawGen++; if (chunkRaf) { cancelAnimationFrame(chunkRaf); chunkRaf = 0 } };
     function draw(){
-      rows.clear(); nn.clear(); heads.clear(); view.replaceChildren(); nav.querySelectorAll("button").forEach(b => b.remove());
+      cancelChunk();
+      const gen = drawGen;
+      rows.clear(); nn.clear(); heads.clear(); fileRecs.clear();
+      view.replaceChildren(); nav.querySelectorAll("button").forEach(b => b.remove());
       lay.forEach(b => b.setAttribute("aria-checked", String(b.dataset.layout === layout)));
       fold.setAttribute("aria-pressed", String(collapse)); root.classList.toggle("split", layout === "split");
+      const vFrag = document.createDocumentFragment(), nFrag = document.createDocumentFragment(), pending = [], orderedRecs = [];
+      const notedFiles = new Set(notes.map(n => n.f));
+      let syncLines = 0;
+      const SYNC_BUDGET = 260;
       for (const f of files) {
         const v = isViewed(f), shut = v && collapse && !st.open.has(f.path), sec = el("div", "dff" + (v ? " vw" : "")), hd = el("div", "dfh");
-        const chev = btn("dch", "", () => { if (shut) st.open.add(f.path); else if (v) st.open.delete(f.path); else return; draw() }, shut ? "chevron-right" : "chevron-down");
+        sec.dataset.path = f.path;
+        const chev = btn("dch", "", () => {
+          const isV = isViewed(f), isShut = isV && collapse && !st.open.has(f.path);
+          if (isShut) st.open.add(f.path); else if (isV) st.open.delete(f.path); else return;
+          syncFileChrome(rec);
+        }, shut ? "chevron-right" : "chevron-down");
         chev.setAttribute("aria-label", shut ? `Show ${f.path}` : `${f.path}`); chev.setAttribute("aria-expanded", String(!shut)); chev.disabled = !v;
         const k = f.status, stv = el("span", `st ${/^[A-Z]$/.test(k) ? k : "M"}`, k); stv.title = STATUS[k] || k;
         const cb = el("input"); cb.type = "checkbox"; cb.checked = v; cb.onchange = () => toggleViewed(f, cb.checked);
         const lbl = el("label", "dvc"); lbl.append(cb, "Viewed"); lbl.title = v ? "Viewed at this commit" : "Mark viewed: it folds away";
         hd.append(chev, stv, el("span", "fp", f.label || f.path), el("span", "pl", num(f.add) ? "+" + f.add : ""), el("span", "mi", num(f.del) ? "−" + f.del : ""), lbl);
         sec.append(hd); heads.set(f.path, hd);
-        if (!shut) {
-          for (const hk of f.hunks) {
-            const hr = el("div", "dl hk", hk.head); sec.append(hr);
-            if (layout === "split") for (const [a, b] of pairs(hk.lines)) { const r = el("div", "dl2"); r.append(line(f, a, "old"), line(f, b, "new")); sec.append(r) }
-            else for (const x of hk.lines) sec.append(line(f, x));
-          }
-          if (f.note) sec.append(el("div", "dcut", f.note));
-          else if (!f.hunks.length) sec.append(el("div", "dcut", f.add === "-" ? "Binary file: not shown." : o.cut ? "Past the cut: open it in your editor." : "No line changes."));
-        }
-        view.append(sec);
         const b = el("button", v ? "vw" : ""); b.type = "button"; b.title = `${STATUS[k] || k}${v ? " · viewed" : ""}`;
         b.append(el("span", `st ${/^[A-Z]$/.test(k) ? k : "M"}`, k), el("span", "", f.label || f.path), el("span", "pl", num(f.add) ? "+" + f.add : ""), el("span", "mi", num(f.del) ? "−" + f.del : ""));
-        const c = el("span", "nn"); c.hidden = true; nn.set(f.path, c); b.append(c, v ? ico("check", 12) : el("span", "ck"));
-        b.onclick = () => { hd.scrollIntoView({block: "start"}); hd.querySelector("button")?.focus({preventScroll: true}) }; nav.append(b);
+        const c = el("span", "nn"); c.hidden = true; nn.set(f.path, c);
+        const ck = v ? ico("check", 12) : el("span", "ck");
+        b.append(c, ck);
+        const fi = orderedRecs.length, rec = {f, sec, hd, chev, cb, lbl, navBtn: b, navCk: ck, bodyBuilt: false};
+        orderedRecs.push(rec);
+        fileRecs.set(f.path, rec);
+        b.onclick = () => {
+          for (let j = 0; j <= fi; j++) {
+            const r = orderedRecs[j], rv = isViewed(r.f), rShut = rv && collapse && !st.open.has(r.f.path);
+            if (!rShut && !r.bodyBuilt) fillFileBody(r);
+          }
+          hd.scrollIntoView({block: "start"}); hd.querySelector("button")?.focus({preventScroll: true});
+        };
+        if (!shut) {
+          if (syncLines < SYNC_BUDGET || notedFiles.has(f.path)) syncLines += fillFileBody(rec);
+          else pending.push(rec);
+        }
+        vFrag.append(sec); nFrag.append(b);
       }
       if (o.cut) {
         const c = el("div", "dcut big"); c.append(el("span", "", "The rest is cut (over 300 KB): open it in your editor."));
         if (opts.onEditor) c.append(btn("btn sm", `Open in ${opts.editor || "editor"}`, opts.onEditor, "external"));
-        view.append(c);
+        vFrag.append(c);
       }
-      if (!files.length) view.append(el("div", "dcut", o.mode === "head" ? "Nothing uncommitted." : `No changes from ${o.base || "its base"}.`));
-      for (const n of notes) { const r = rowOf(n.f, n.side || "new", n.end ?? n.at); if (r) { if (n.end != null) mark(n); noteBox(r, n) } }  // notes written before a switch or a reopen
+      if (!files.length) vFrag.append(el("div", "dcut", o.mode === "head" ? "Nothing uncommitted." : `No changes from ${o.base || "its base"}.`));
+      view.append(vFrag); nav.append(nFrag);
       count();
+      if (pending.length) {
+        let idx = 0;
+        const pump = () => {
+          chunkRaf = 0;
+          if (gen !== drawGen) return;
+          let budget = 350;
+          const viewTop = view.scrollTop > 0 ? view.getBoundingClientRect().top : 0;
+          while (idx < pending.length && budget > 0) {
+            const rec = pending[idx++];
+            const v = isViewed(rec.f), shut = v && collapse && !st.open.has(rec.f.path);
+            if (!shut && !rec.bodyBuilt) {
+              const keepScroll = view.scrollTop > 0 && rec.sec.getBoundingClientRect().top < viewTop;
+              const h0 = keepScroll ? view.scrollHeight : 0;
+              budget -= Math.max(1, fillFileBody(rec));
+              if (keepScroll) view.scrollTop += view.scrollHeight - h0;
+            }
+          }
+          if (idx < pending.length) chunkRaf = requestAnimationFrame(pump);
+        };
+        chunkRaf = requestAnimationFrame(pump);
+      }
     }
     for (const n of notes) n.side ||= "new";
     draw();
     return {
       el: root, notes, count, files,
       payload: () => payload(notes, o),
-      clear(){ notes.length = 0; draw() },
+      clear(){
+        notes.length = 0;
+        root.querySelectorAll(".dn").forEach(e => e.remove());
+        root.querySelectorAll(".dl.sel").forEach(e => e.classList.remove("sel"));
+        count();
+      },
       reattach(){ view.scrollTop = st.top; nav.scrollTop = st.nav },  // a page re-render moves the node: its scroll comes back
-      set layout(m){ layout = m === "split" ? "split" : "unified"; set(PREF.layout, layout); draw() },
+      set layout(m){ const next = m === "split" ? "split" : "unified"; if (layout === next) return; layout = next; set(PREF.layout, layout); draw() },
     };
   }
   /* tokens only (brand/DESIGN.md §10.16: code on bg.sunken, diff.add / diff.remove, hunk heads label fg.muted) */
@@ -1370,7 +1494,7 @@ const GLDiff = (() => {
 .gldiff .dch{display:inline-flex;border:0;background:none;color:var(--ds-fg-muted);padding:var(--ds-space-2);border-radius:var(--ds-radius-xs);cursor:pointer} .gldiff .dch:disabled{cursor:default;opacity:.4}
 .gldiff .dvc{display:inline-flex;align-items:center;gap:var(--ds-space-4);cursor:pointer;color:var(--ds-fg-muted);font:var(--ds-type-label-sm)} .gldiff .dvc input{margin:0}
 .gldiff .dl{white-space:pre;padding-right:var(--ds-space-12);min-height:18px} .gldiff .dl i{display:inline-block;width:44px;padding-right:var(--ds-space-8);text-align:right;color:var(--ds-fg-faint);font-style:normal;user-select:none}
-.gldiff .dl[title]{cursor:pointer} .gldiff .dl[title]:hover,.gldiff .dl.sel{box-shadow:inset 2px 0 0 var(--ds-accent-ring)} .gldiff .dl.sel{background:var(--ds-element-hover)}
+.gldiff .dl[data-at],.gldiff .dl[title]{cursor:pointer} .gldiff .dl[data-at]:hover,.gldiff .dl[title]:hover,.gldiff .dl.sel{box-shadow:inset 2px 0 0 var(--ds-accent-ring)} .gldiff .dl.sel{background:var(--ds-element-hover)}
 .gldiff .dl.ad{background:var(--ds-diff-add-bg);color:var(--ds-diff-add-fg)} .gldiff .dl.rm{background:var(--ds-diff-remove-bg);color:var(--ds-diff-remove-fg)}
 .gldiff .dl.hk{color:var(--ds-fg-muted);font:var(--ds-type-label);padding:var(--ds-space-4) var(--ds-space-12)}
 .gldiff .dl2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr)} .gldiff .dl2 .dl{overflow:hidden;text-overflow:ellipsis} .gldiff .dl2 .dl+.dl{box-shadow:inset 1px 0 0 var(--ds-border-subtle)}
@@ -1457,7 +1581,13 @@ function short(t, n){ t = String(t || "").replace(/\s+/g, " ").trim(); return t.
 function num(v){ const n = Number(v); return isFinite(n) ? n : 0 }
 function arr(v){ return Array.isArray(v) ? v : [] }
 // icons come from brand/icons through the generated ds-icons block; `ic` is the dashboard's inline-icon class
-function icon(name, px = 16, cls = "ic"){ return dsIcon(name, px, {cls}) }
+const ICON_TPL = new Map();
+function icon(name, px = 16, cls = "ic"){
+  const k = `${name}|${px}|${cls}`;
+  let tpl = ICON_TPL.get(k);
+  if (!tpl) ICON_TPL.set(k, tpl = dsIcon(name, px, {cls}));
+  return tpl.cloneNode(true);
+}
 function agentMeta(type){
   const s = String(type || "");
   if (/codex/i.test(s)) return {id:"codex", cls:"codex", name:"Codex", icon:"openai", tag:"Codex"};
@@ -1583,16 +1713,24 @@ function lift(p){
 function askedHere(q, p){
   return !q.host || (p._runHost ? p._runHost === q.host : q.primary !== false);
 }
-function relift(){ if (ui.raw) ui.snap = Object.assign({}, ui.raw, {pucks: ui.raw.pucks.map(lift)}) }
+function relift(){
+  if (!ui.raw) return;
+  ui.snap = Object.assign({}, ui.raw, {pucks: ui.raw.pucks.map(lift)});
+  const rm = new Map(), sm = new Map(), tm = new Map();
+  for (const p of ui.raw.pucks) if (!rm.has(p.name)) rm.set(p.name, p);
+  for (const p of ui.snap.pucks) if (!sm.has(p.name)) sm.set(p.name, p);
+  for (const w of arr(ui.raw.trees)) if (w && w.path && !tm.has(w.path)) tm.set(w.path, w.project || "");
+  ui.rawPuckMap = rm; ui.puckMap = sm; ui.treeRepoByPath = tm;
+}
 function sayOf(p){ return p.asked ? p.why : p.action || p.why }
 function bellSvg(px, fill){ return icon(fill ? "bell-fill" : "bell", px, "") }  // the inbox bell; filled while questions wait
 // the worktrees of the projects picked: the paths the app sent, plus the snapshot's own pucks and trees in the picked repos (a puck's project is its
 // forge path, its repo and a tree's project the ADE's repo name). The app's paths are only as new as the terminal page's last trees, which a hidden
 // terminal never refreshes, so a workspace created since (`ade worktree create`) is matched by its repo; null: all
-const inRepos = w => !!ui.repos && !!w.repo && ui.repos.includes(w.repo);
+const inRepos = w => !!(ui.repoSet && w.repo && ui.repoSet.has(w.repo));
 const viewPaths = () => ui.paths && [...new Set([...ui.paths, ...arr(ui.snap?.pucks).filter(inRepos).map(p => p.path),
   ...arr(ui.snap?.trees).filter(w => inRepos({repo: w.project})).map(w => w.path)])];
-const inView = p => !ui.paths || ui.paths.includes(p.path) || inRepos(p) || arr(ui.snap?.trees).some(w => w.path === p.path && inRepos({repo: w.project}));
+const inView = p => !ui.paths || (ui.pathSet && ui.pathSet.has(p.path)) || inRepos(p) || (ui.repoSet && ui.treeRepoByPath && ui.repoSet.has(ui.treeRepoByPath.get(p.path)));
 function shown(){  // the workspaces in the picked project (all of them when none is picked), minus "(parked)" ones unless shown
   return ui.snap.pucks.filter(p => inView(p) && (ui.showParked || !isParked(p)) && !(p.name in ui.acting) && !isFS(p));  // acting: a card action is on it; full send: Chief has it, in its own view
 }
@@ -1623,7 +1761,13 @@ function matches(p){
 }
 const SQ3 = Math.sqrt(3);
 function hpts(r){ return [0, 1, 2, 3, 4, 5].map(i => { const a = (-90 + 60 * i) * Math.PI / 180; return [r * Math.cos(a), r * Math.sin(a)] }) }
-function hpoly(r){ return hpts(r).map(p => p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" ") }
+const HPOLY_CACHE = new Map();
+function hpoly(r){
+  const k = Math.round(r * 10);
+  let v = HPOLY_CACHE.get(k);
+  if (!v) HPOLY_CACHE.set(k, v = hpts(r).map(p => p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" "));
+  return v;
+}
 function stepsOf(p){
   const n = p.steps && p.steps.length || 9, i = p.state === "done" ? n : p.step_index != null ? p.step_index : Math.round((p.progress || 0) * n);
   return {n, i};
@@ -1675,24 +1819,41 @@ function hexEl(p, R, opts = {}){
 }
 
 /* honeycomb: urgent in the middle, filling an ellipse stretched to the pane; past R=40 it fills the width and scrolls */
-function honey(n, W, H, minR = 40, maxA = 3){  // maxA: how far the ellipse may stretch sideways
-  for (let R = 96; ; R -= 4) {  // the biggest hexes whose real layout fits the pane (16px to spare); past minR it scrolls
-    const cw = R * SQ3 * 1.06, ch = R * 1.5 * 1.06;
-    const cols = Math.max(1, Math.floor((W - 32) / cw - .5)), rows = Math.ceil(n * 1.3 / cols) + 2;
-    const M = Math.max(cols, rows) + 2;
-    for (let a = Math.max(.5, Math.min(maxA, W / Math.max(H, rows * ch))); ; a *= 1.5) {  // too tall at this size: stretch the ellipse wider before shrinking the hexes
-      const cells = [];
-      for (let r = -M; r <= M; r++) for (let q = -M - Math.ceil(r / 2); q <= M - Math.floor(r / 2); q++) {
-        const x = cw * (q + r / 2), y = ch * r;
-        cells.push({x, y, d: Math.hypot(x / Math.sqrt(a), y * Math.sqrt(a)) + Math.atan2(y, x) * .01});
+const HONEY_CACHE = new Map();
+function honeyTry(n, W, H, R, maxA){
+  const cw = R * SQ3 * 1.06, ch = R * 1.5 * 1.06;
+  const cols = Math.max(1, Math.floor((W - 32) / cw - .5)), rows = Math.ceil(n * 1.3 / cols) + 2;
+  const M = Math.max(cols, rows) + 2;
+  for (let a = Math.max(.5, Math.min(maxA, W / Math.max(H, rows * ch))); ; a *= 1.5) {
+    const sa = Math.sqrt(a), cells = [];
+    for (let r = -M; r <= M; r++) {
+      const y = ch * r, q0 = -M - Math.ceil(r / 2), q1 = M - Math.floor(r / 2);
+      for (let q = q0; q <= q1; q++) {
+        const x = cw * (q + r / 2);
+        cells.push({x, y, d: Math.hypot(x / sa, y * sa) + Math.atan2(y, x) * .01});
       }
-      const pick = cells.sort((u, v) => u.d - v.d).slice(0, n);
-      const x0 = Math.min(...pick.map(p => p.x)) - R, y0 = Math.min(...pick.map(p => p.y)) - R;
-      const out = {R, pos: pick.map(p => ({x: p.x - x0, y: p.y - y0})), w: Math.max(...pick.map(p => p.x)) - x0 + R, h: Math.max(...pick.map(p => p.y)) - y0 + R};
-      if (out.h + 16 <= H && out.w + 32 <= W) return out;
-      if (a * 1.5 > maxA) { if (R <= minR) return out; break }
     }
+    const pick = cells.sort((u, v) => u.d - v.d).slice(0, n);
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const p of pick) { if (p.x < minX) minX = p.x; if (p.y < minY) minY = p.y; if (p.x > maxX) maxX = p.x; if (p.y > maxY) maxY = p.y }
+    const x0 = minX - R, y0 = minY - R;
+    const out = {R, pos: pick.map(p => ({x: p.x - x0, y: p.y - y0})), w: maxX - x0 + R, h: maxY - y0 + R};
+    if (out.h + 16 <= H && out.w + 32 <= W) return {fit: true, out};
+    if (a * 1.5 > maxA) return {fit: false, out};
   }
+}
+function honey(n, W, H, minR = 40, maxA = 3){  // maxA: how far the ellipse may stretch sideways
+  const ck = `${n}|${Math.round(W)}|${Math.round(H)}|${minR}|${maxA}`;
+  const hit = HONEY_CACHE.get(ck);
+  if (hit) return hit;
+  let out = null;
+  for (let R = 96; ; R -= 4) {  // top-down: preserves exact largest fitting R across non-monotonic aspect transitions
+    const res = honeyTry(n, W, H, R, maxA);
+    if (res.fit || R <= minR) { out = res.out; break }
+  }
+  if (HONEY_CACHE.size >= 48) HONEY_CACHE.delete(HONEY_CACHE.keys().next().value);
+  HONEY_CACHE.set(ck, out);
+  return out;
 }
 
 /* one hex per MR: two or more workspaces on the same MR fold into one stack led by the most urgent of them (its state, step and MR);
@@ -2005,8 +2166,11 @@ function agentsStrip(docked){  // docked: the overview's strip, where idle crash
     live.length && !(ui.agentsFolded && !ui.only) ? h("div", {class:"acards"}, live.map(agentCard)) : emptyBody);
 }
 setInterval(() => {
-  if (document.hidden) return;
-  document.querySelectorAll("[data-since]").forEach(e => e.textContent = clock(Number(e.dataset.since) || null));
+  if (document.hidden || document.body.classList.contains("paused")) return;
+  document.querySelectorAll("[data-since]").forEach(e => {
+    const v = clock(Number(e.dataset.since) || null);
+    if (e.textContent !== v) e.textContent = v;
+  });
   if (ui.out) {
     const now = Date.now();
     document.querySelectorAll("#aout [data-ts]").forEach(e => {
@@ -2021,10 +2185,12 @@ function counts(){
   const n = {}; for (const p of shown()) n[p.state] = (n[p.state] || 0) + 1; return n;
 }
 function topBar(){
-  const bar = document.getElementById("bar"); bar.replaceChildren();
+  const bar = document.getElementById("bar");
   bar.style.display = !ui.page && !shows("hex") ? "none" : "";
   if (ui.page) {
-    const p = ui.snap && ui.snap.pucks.find(x => x.name === ui.page.name), mr = p && p.mr || {};
+    bar._mode = "page"; bar._board = null;
+    bar.replaceChildren();
+    const p = puckOf(ui.page.name), mr = p && p.mr || {};
     bar.append(h("button", {class:"btn back", onclick: closePage}, icon("chevron-left"), "Workspaces"),
       h("span", {class:"muted", "aria-hidden":"true"}, "›"), h("span", {class:"mono bcrumb", title: ui.page.name}, ui.page.name),
       h("span", {style:"flex-grow:1"}));
@@ -2041,20 +2207,72 @@ function topBar(){
   for (const p of ui.snap ? fsPucks().filter(p => MINE.includes(p.state)) : []) n[p.state] = (n[p.state] || 0) + 1;  // Chief's workspaces that need you count too
   const att = (n.needs || 0) + (n.raised || 0) + (n.crashed || 0);
   const attn = att && `${att} need${att > 1 ? "" : "s"} attention`;
-  bar.append(h("div", {class:"title"}, h("b", {}, "Spaces"),
-      att ? h("i", {class:"count" + (n.crashed && !n.needs ? " crashed" : ""), role:"img", title: attn, "aria-label": attn}, String(att)) : null),
-    h("div", {class:"seg" + (live ? "" : " wait"), role:"group", "aria-label":"View"}, VIEWS.map(v => h("button", {"aria-pressed": String(ui.view === v), disabled: !live, "data-view": v, "aria-label": v === "fullsend" ? fsSegName() : null,
-      onclick: () => { ui.view = v; localSet("view", v); render() }}, v === "fullsend" ? fsSegLabel() : h("span", {class:"sl"}, v === "overview" ? "Overview" : "List")))),
-    h("span", {class:"qwrap" + (live ? "" : " wait")}, icon("search"), h("input", {class:"search", id:"q", type:"search", readonly: !live, "aria-disabled": live ? null : "true", placeholder:"Search", value: ui.q, "aria-label":"Search workspaces",
-      oninput: e => { ui.q = e.target.value; renderMain() }})),
-    h("button", {class:"btn newtask", id:"newtask", title:"New task  N", "aria-label":"New task", "aria-keyshortcuts":"N", onclick: taskSheet}, PLUS.cloneNode(true), h("span", {class:"lbl"}, "New task")),  // always here, whatever the count
-    ...barTail().filter(Boolean));
-
+  const crashedOnly = !!(n.crashed && !n.needs);
+  const fsAll = fsPucks(), fsN = fsAll.length, fsW = fsAll.filter(fsNeeds).length;
+  const dqN = dqCount();
+  if (bar._mode !== "board" || !bar._board) {
+    bar.replaceChildren();
+    const titleEl = h("div", {class:"title"}, h("b", {}, "Spaces"));
+    const segBtns = new Map();
+    const segEl = h("div", {class:"seg", role:"group", "aria-label":"View"}, VIEWS.map(v => {
+      const b = h("button", {"data-view": v, onclick: () => { ui.view = v; localSet("view", v); render() }},
+        v === "fullsend" ? [icon("bolt", 14), h("span", {class:"sl"}, "Full send")] : h("span", {class:"sl"}, v === "overview" ? "Overview" : "List"));
+      segBtns.set(v, b); return b;
+    }));
+    const qInp = h("input", {class:"search", id:"q", type:"search", placeholder:"Search", "aria-label":"Search workspaces",
+      oninput: e => { ui.q = e.target.value; renderMain() }});
+    const qWrap = h("span", {class:"qwrap"}, icon("search"), qInp);
+    const newTask = h("button", {class:"btn newtask", id:"newtask", title:"New task  N", "aria-label":"New task", "aria-keyshortcuts":"N", onclick: taskSheet}, PLUS.cloneNode(true), h("span", {class:"lbl"}, "New task"));
+    const tailEl = h("span", {class:"bartail", style:"display:contents"});
+    bar.append(titleEl, segEl, qWrap, newTask, tailEl);
+    bar._mode = "board";
+    bar._board = {titleEl, segEl, segBtns, qWrap, qInp, tailEl, tailSig: "", attSig: "", fsSig: ""};
+  }
+  const B = bar._board;
+  const attSig = `${att}|${crashedOnly}`;
+  if (B.attSig !== attSig) {
+    B.attSig = attSig;
+    const oldI = B.titleEl.querySelector("i.count");
+    if (!att) { if (oldI) oldI.remove() }
+    else {
+      const ni = h("i", {class:"count" + (crashedOnly ? " crashed" : ""), role:"img", title: attn, "aria-label": attn}, String(att));
+      if (oldI) oldI.replaceWith(ni); else B.titleEl.append(ni);
+    }
+  }
+  B.segEl.className = "seg" + (live ? "" : " wait");
+  for (const v of VIEWS) {
+    const b = B.segBtns.get(v);
+    b.setAttribute("aria-pressed", String(ui.view === v));
+    b.disabled = !live;
+    if (v === "fullsend") {
+      const al = (fsN ? `Full send, ${fsN} driving` : "Full send") + (fsW ? `, ${fsW} need${fsW === 1 ? "s" : ""} you` : "");
+      if (b.getAttribute("aria-label") !== al) b.setAttribute("aria-label", al);
+      const fsSig = `${fsN}|${fsW}`;
+      if (B.fsSig !== fsSig) {
+        B.fsSig = fsSig;
+        const oldF = b.querySelector(".fsn");
+        if (!fsN) { if (oldF) oldF.remove() }
+        else {
+          const nf = h("span", {class: "fsn" + (fsW ? " asks" : ""), title: fsW ? `${fsW} need${fsW === 1 ? "s" : ""} you` : null}, String(fsW || fsN));
+          if (oldF) oldF.replaceWith(nf); else b.append(nf);
+        }
+      }
+    }
+  }
+  B.qWrap.className = "qwrap" + (live ? "" : " wait");
+  B.qInp.readOnly = !live;
+  if (live) B.qInp.removeAttribute("aria-disabled"); else B.qInp.setAttribute("aria-disabled", "true");
+  if (B.qInp.value !== ui.q) B.qInp.value = ui.q;
+  const tailSig = `${dqN}|${ui.dq.open}|${ui.only || ""}|${ui.chat.open}|${ui.chat.n}`;
+  if (B.tailSig !== tailSig) {
+    B.tailSig = tailSig;
+    B.tailEl.replaceChildren(...barTail().filter(Boolean));
+  }
 }
-function fsSegName(){ const n = fsPucks().length, w = fsPucks().filter(fsNeeds).length; return (n ? `Full send, ${n} driving` : "Full send") + (w ? `, ${w} need${w === 1 ? "s" : ""} you` : "") }  // its name when narrow hides the word
-function fsSegLabel(){  // the Full send segment: its bolt, its name and how many Chief is driving
-  const n = fsPucks().length, w = fsPucks().filter(fsNeeds).length;  // one asking you: the count turns into the needs badge, as the title's
-  return [icon("bolt", 14), h("span", {class:"sl"}, "Full send"), n ? h("span", {class: "fsn" + (w ? " asks" : ""), title: w ? `${w} need${w === 1 ? "s" : ""} you` : null}, String(w || n)) : null];
+function setPathFilter(r, repos){
+  ui.paths = r; ui.repos = r && arr(repos);
+  ui.pathSet = Array.isArray(r) ? new Set(r) : null;
+  ui.repoSet = Array.isArray(ui.repos) ? new Set(ui.repos) : null;
 }
 function palButton(){
   const b = h("button", {type:"button", id:"pal-btn", class:"pal-btn", title:"Command Palette  ⌘J", "aria-label":"Command Palette"});
@@ -2248,13 +2466,24 @@ function footer(){
     h("span", {class:"fst" + (["needs", "raised", "crashed"].includes(k) ? " ask" : ""), title: STATE[k].label}, h("span", {style:`color:${c(STATE[k].color)};display:flex`}, icon("hex", 12)), `${fn[k]}`, h("span", {class:"lbl"}, " " + STATE[k].label.toLowerCase()), h("span", {class:"sh"}, " " + (FOOT_SHORT[k] || STATE[k].label.toLowerCase())))));
   if (um) kids.push(um);
   const fSig = kids.map(k => typeof k === "string" ? k : k.outerHTML).join("");
-  if (f._footSig !== fSig) { f._footSig = fSig; f.replaceChildren(...kids); if (um) umRestoreFocus(f, fid) }
-  f.classList.remove("tight", "tighter", "tightest"); if (f.scrollWidth > f.clientWidth) f.classList.add("tight");  // past the width: short words, never bare numbers
-  if (f.scrollWidth > f.clientWidth) f.classList.add("tighter");  // still past it: only the counts that need you stay
-  if (f.scrollWidth > f.clientWidth) f.classList.add("tightest");  // and last, the scan age
+  const changed = f._footSig !== fSig;
+  if (changed) { f._footSig = fSig; f.replaceChildren(...kids); if (um) umRestoreFocus(f, fid) }
+  const fw = f.clientWidth, fs = getComputedStyle(f).fontSize;
+  if (changed || f._footW !== fw || f._footFS !== fs) {
+    f._footW = fw; f._footFS = fs;
+    f.classList.remove("tight", "tighter", "tightest"); if (f.scrollWidth > f.clientWidth) f.classList.add("tight");  // past the width: short words, never bare numbers
+    if (f.scrollWidth > f.clientWidth) f.classList.add("tighter");  // still past it: only the counts that need you stay
+    if (f.scrollWidth > f.clientWidth) f.classList.add("tightest");  // and last, the scan age
+  }
   umPlace();
 }
-function renderOverview(main){
+function cellSig(p, R, who){
+  const mr = p.mr;
+  return [p.state, p.step || "", p.step_index ?? "", p.steps ? p.steps.length : 0, p.progress ?? "", mr ? mr.iid || "" : "", mr ? mr.ref || "" : "", mr ? mr.pipeline || "" : "",
+    p.asked ? `${p.asked.id}:${p.why || ""}` : "", p.steward ? 1 : 0, p.steward_drift ? 1 : 0, p.agent ? p.agent.state || "" : "",
+    trustAsking(p) ? 1 : 0, p.action || "", p.why || "", R, who ? 1 : 0].join("\u0000");
+}
+function renderOverview(main, prevCells){
   const all = shown(), SHELF = ["quiet", "done"];
   main.classList.add("ov");
   const strip = shows("agents") ? main.appendChild(agentsStrip(true)) : null, cards = strip && strip.querySelector(".acards"), CARDS = 240;  // §10.7: the board sizes as if the cards stood at most this tall
@@ -2281,12 +2510,28 @@ function renderOverview(main){
     const kids = [...row.children];
     if (kids.some(k => k.offsetTop > kids[0].offsetTop)) row.append(h("button", {class:"chip more", "aria-expanded":"true", onclick: () => { ui.shelfAll = false; render() }}, "Show less"));
   });
-  else main.querySelectorAll(".shrow .chips").forEach(row => {  // whole chips only; the ones that don't fit sit behind "+N more"
-    const kids = [...row.children], y = kids[0].offsetTop; let i = kids.findIndex(k => k.offsetTop > y);
-    if (i < 0) return;
-    const more = h("button", {class:"chip more", "aria-expanded":"false", onclick: () => { ui.shelfAll = true; render() }});
-    do { more.textContent = `+${kids.length - i} more`; row.insertBefore(more, kids[i]) } while (more.offsetTop > y && i-- > 0);  // no room for one chip: just the count
-  });
+  else {
+    const shRows = [...main.querySelectorAll(".shrow .chips")];
+    const measured = shRows.map(row => {
+      const kids = [...row.children], y = kids[0].offsetTop;
+      const tops = kids.map(k => k.offsetTop);
+      const i = tops.findIndex(t => t > y);
+      if (i < 0) return null;
+      return {row, kids, y, i, lefts: kids.slice(0, i).map(k => k.offsetLeft), widths: kids.slice(0, i).map(k => k.offsetWidth), rowRight: row.offsetLeft + row.clientWidth};
+    }).filter(Boolean);
+    for (const m of measured) {
+      let i = m.i;
+      const more = h("button", {class:"chip more", "aria-expanded":"false", onclick: () => { ui.shelfAll = true; render() }}, `+${m.kids.length - i} more`);
+      m.row.insertBefore(more, m.kids[i]);
+      if (more.offsetTop > m.y) {
+        const mw = more.offsetWidth + 6;
+        while (i > 0 && m.lefts[i - 1] + m.widths[i - 1] + mw > m.rowRight) i--;
+        more.textContent = `+${m.kids.length - i} more`;
+        m.row.insertBefore(more, m.kids[i]);
+        while (more.offsetTop > m.y && i-- > 0) { more.textContent = `+${m.kids.length - i} more`; m.row.insertBefore(more, m.kids[i]) }
+      }
+    }
+  }
   const stripH = strip ? strip.offsetHeight - (cards ? Math.max(0, cards.offsetHeight - CARDS) : 0) : 0;  // more agents push the board down the page, never shrink it
   const H0 = Math.max(260, main.clientHeight - stripH - head.offsetHeight - (shelfEl ? shelfEl.offsetHeight : 0));  // the shelf measured, never sliced by the drawer
   if (!items.some(p => p.name === ui.openStack)) ui.openStack = null;
@@ -2294,18 +2539,34 @@ function renderOverview(main){
     const {R, pos, w, h: ht} = honey(items.length, W0, H0, 40, 3);
     const WW = Math.max(W0, w + 32), HH = Math.max(H0, ht + 32), ml = (WW - w) / 2, mt = (HH - ht) / 2;
     const wrap = h("div", {class:"fieldwrap" + (ui.openStack ? " stackopen" : "") + (items.some(p => ui.picked.has(p.name) || (p.members || []).some(m => ui.picked.has(m.name))) ? " picking" : ""), style:`width:${WW}px;height:${HH}px`});
+    const whoFlag = !!(st && st.dup && R < 50);
     items.forEach((p, k) => {
       const x = ml + pos[k].x, y = mt + pos[k].y;
       if (p.members) { wrap.append(stackFan(p, x, y, R, WW, HH)); return }
-      wrap.append(h("div", {class:`cell${matches(p) ? "" : " dim"}${ui.picked.has(p.name) ? " picked" : ""}${inDock(p) ? " indock" : ""}`, "data-name": p.name,
+      const cls = `cell${matches(p) ? "" : " dim"}${ui.picked.has(p.name) ? " picked" : ""}${inDock(p) ? " indock" : ""}`;
+      const sig = cellSig(p, R, whoFlag), cached = prevCells && prevCells.get(p.name);
+      if (cached && cached._cellSig === sig) {
+        dockable(p);
+        if (cached.className !== cls) cached.className = cls;
+        cached.style.left = `${x - R}px`; cached.style.top = `${y - R}px`;
+        wrap.append(cached);
+        return;
+      }
+      const el = h("div", {class: cls, "data-name": p.name,
  "data-dock": dockable(p), style:`left:${x - R}px;top:${y - R}px`,
         "aria-label": p.asked ? `${p.name}, ${p.why}` : `${p.name}, ${STATE[p.state].label}: ${p.action || p.why}`, onclick: () => { if (ui.picked.has(p.name)) unpick(); openPage(p.name) }, role:"button", tabindex:"0",
         onmouseenter: () => hl(p.name, true), onmouseleave: () => hl(p.name, false),
-        onkeydown: e => e.key === "Enter" && openPage(p.name)}, hexEl(p, R, st && st.dup && R < 50 ? {who: true} : {})));  // an MR's hexes too small to name themselves all read its number
+        onkeydown: e => e.key === "Enter" && openPage(p.name)}, hexEl(p, R, whoFlag ? {who: true} : {}));  // an MR's hexes too small to name themselves all read its number
+      el._cellSig = sig;
+      wrap.append(el);
     });
     main.insertBefore(wrap, shelfEl);
   }
-  if (main.clientWidth < cw && !main.style.overflowY) { main.style.overflowY = "scroll"; main.replaceChildren(); renderOverview(main) }  // the board itself overflowed (its 260 floor, a tall honeycomb): lay out once more inside the classic scrollbar
+  if (main.clientWidth < cw && !main.style.overflowY) {
+    const nextPrev = new Map();
+    main.querySelectorAll(".fieldwrap > .cell[data-name]").forEach(el => nextPrev.set(el.dataset.name, el));
+    main.style.overflowY = "scroll"; main.replaceChildren(); renderOverview(main, nextPrev);
+  }  // the board itself overflowed (its 260 floor, a tall honeycomb): lay out once more inside the classic scrollbar
 }
 
 /* list: one row per workspace carrying what its hex says: number, state, lifecycle, MR signals, agent */
@@ -3457,7 +3718,7 @@ function saveOutLooked(o){
 }
 function openOut(name){
   closeOut(false);
-  ui.out = {name, entries: [], ids: new Set(), tip: {}, main: null, more: null, loaded: false, older: false, olderErr: null, err: null,
+  ui.out = {name, entries: [], ids: new Set(), byId: new Map(), elById: new Map(), tip: {}, main: null, more: null, loaded: false, older: false, olderErr: null, err: null,
     unseen: 0, follow: true, inflight: false, timer: 0, source: null, lastOutputTs: null, tool: "", toolInput: "",
     lastLooked: getLastLooked(name), seenTs: null, tail: null,
     q: "", hits: [], hitSet: null, hit: -1, filter: "all", folds: new Set(), unfolds: new Set(), info: new Map(), heads: new Map(),
@@ -3568,7 +3829,7 @@ function syncLookedDivider(){
   const firstNew = o.entries.find(e => typeof e.ts === "number" && isFinite(e.ts) && e.ts > o.lastLooked)
     || (o.tail && typeof o.tail.ts === "number" && isFinite(o.tail.ts) && o.tail.ts > o.lastLooked ? o.tail : null);
   if (!firstNew) { if (old) old.remove(); return }
-  const target = list.querySelector(`[data-id="${CSS.escape(firstNew.id)}"]`);
+  const target = o.elById?.get(firstNew.id) || list.querySelector(`[data-id="${CSS.escape(firstNew.id)}"]`);
   if (!target) { if (old) old.remove(); return }
   if (old && old.nextElementSibling === target) return;
   if (old) old.remove();
@@ -3582,8 +3843,8 @@ function gotOut(r){  // mc.transcript: a refresh (no before) or an earlier page 
     if (r.error) { o.olderErr = r.error; outMore(); return }
     const log = document.getElementById("aout-log"), h0 = log.scrollHeight, t0 = log.scrollTop;
     const add = arr(r.entries).filter(e => !e.partial && !o.ids.has(e.id));
-    add.forEach(e => { o.ids.add(e.id); if (!(stemOf(e) in o.tip) || idxOf(e) > o.tip[stemOf(e)]) o.tip[stemOf(e)] = idxOf(e) }); o.entries = add.concat(o.entries); o.more = r.more || null;
-    document.getElementById("aout-list").prepend(...add.map(e => outEntry(e)));
+    add.forEach(e => { o.ids.add(e.id); o.byId.set(e.id, e); if (!(stemOf(e) in o.tip) || idxOf(e) > o.tip[stemOf(e)]) o.tip[stemOf(e)] = idxOf(e) }); o.entries = add.concat(o.entries); o.more = r.more || null;
+    document.getElementById("aout-list").prepend(...add.map(e => { const el = outEntry(e); o.elById.set(e.id, el); return el }));
     syncLookedDivider(); outRefine();
     log.scrollTop = t0 + log.scrollHeight - h0;  // what you were reading stays put
     outMore(); return;
@@ -3606,10 +3867,10 @@ function gotOut(r){  // mc.transcript: a refresh (no before) or an earlier page 
       const list = document.getElementById("aout-list");
       for (const e of page) {
         if (e.role !== "line" || !o.ids.has(e.id)) continue;
-        const cur = o.entries.find(x => x.id === e.id);
+        const cur = o.byId.get(e.id);
         if (cur && (cur.text !== e.text || cur.ts !== e.ts)) {
-          cur.text = e.text; cur.ts = e.ts; updated = true;
-          if (list) syncEntryDom(list.querySelector(`[data-id="${CSS.escape(e.id)}"]`), cur);
+          cur.text = e.text; cur.ts = e.ts; delete cur._k; updated = true;
+          if (list) syncEntryDom(o.elById.get(e.id) || list.querySelector(`[data-id="${CSS.escape(e.id)}"]`), cur);
         }
       }
     }
@@ -3623,7 +3884,7 @@ function gotOut(r){  // mc.transcript: a refresh (no before) or an earlier page 
     if (o.main && add.some(e => stemOf(e) === o.main)) o.mainAt = Date.now();
     else if (newest && (first || !o.main || Date.now() - o.mainAt > OUT_QUIET)) { o.main = newest; o.mainAt = Date.now() }  // main: the newest, once the old main has been quiet a while (two busy sessions keep their labels)
     for (const e of add) e.other = !!o.main && stemOf(e) !== o.main && (rec.includes(e) || !first);  // the first page's older sessions are history, not "another"
-    add.forEach(e => { o.ids.add(e.id); o.tip[stemOf(e)] = Math.max(o.tip[stemOf(e)] ?? -1, idxOf(e)) }); o.entries.push(...add); o.loaded = true;
+    add.forEach(e => { o.ids.add(e.id); o.byId.set(e.id, e); o.tip[stemOf(e)] = Math.max(o.tip[stemOf(e)] ?? -1, idxOf(e)) }); o.entries.push(...add); o.loaded = true;
     if (first) {
       const hasNew = o.lastLooked != null && (o.entries.some(e => typeof e.ts === "number" && isFinite(e.ts) && e.ts > o.lastLooked)
         || (o.tail && typeof o.tail.ts === "number" && isFinite(o.tail.ts) && o.tail.ts > o.lastLooked));
@@ -3636,15 +3897,17 @@ function gotOut(r){  // mc.transcript: a refresh (no before) or an earlier page 
         if (note) note.remove();  // "No output yet" was true until now
         list.querySelector("[data-tail='1']")?.remove();
         if (gap) list.append(h("div", {class:"aosep gap"}, "More output arrived than one refresh holds: some may be skipped here"));
-        list.append(...add.map(e => outEntry(e, e.other)));
+        list.append(...add.map(e => { const el = outEntry(e, e.other); o.elById.set(e.id, el); return el }));
         const cap = o.source === "pane" ? 1000 : 500;
         if (o.follow && o.entries.length > cap) {
           const drop = o.entries.splice(0, o.entries.length - cap);
           let droppedNew = false;
           for (const e of drop) {
-            o.ids.delete(e.id);
+            o.ids.delete(e.id); o.byId.delete(e.id);
             if (o.lastLooked != null && typeof e.ts === "number" && isFinite(e.ts) && e.ts > o.lastLooked) droppedNew = true;
-            list.querySelector(`[data-id="${CSS.escape(e.id)}"]`)?.remove();
+            const dEl = o.elById.get(e.id) || list.querySelector(`[data-id="${CSS.escape(e.id)}"]`);
+            if (dEl) dEl.remove();
+            o.elById.delete(e.id);
           }
           if (droppedNew) o.lastLooked = null;
           const firstCur = o.entries.find(e => idxOf(e) >= 0);
@@ -3665,6 +3928,14 @@ function tsEl(ts){
   if (typeof ts !== "number" || !isFinite(ts)) return null;
   return h("span", {class:"aots", "data-ts": String(ts), title: new Date(ts).toLocaleString()}, relTime(ts));
 }
+const toolOverflowQ = [];
+let toolOverflowRaf = 0;
+function flushToolOverflow(){
+  toolOverflowRaf = 0;
+  const batch = toolOverflowQ.splice(0), hits = [];
+  for (const [el, probe] of batch) if (el.isConnected && probe.scrollHeight > probe.clientHeight + 1) hits.push(el);
+  for (const el of hits) { el.setAttribute("tabindex", "0"); el.setAttribute("role", "button"); el.setAttribute("aria-expanded", "false"); el.setAttribute("title", "Show all of it") }
+}
 function outEntry(e, other){  // other: a line of another session running alongside the main one
   const p = ui.out && puckOf(ui.out.name), who = agentMeta(e.kind || (p && p.agent.type)).name;  // the session that wrote it
   const stamp = tsEl(e.ts);
@@ -3681,8 +3952,7 @@ function outEntry(e, other){  // other: a line of another session running alongs
       onclick: ev => { if (!String(getSelection())) open(ev.currentTarget) },  // not while selecting text in it
       onkeydown: ev => { if ((ev.key === "Enter" || ev.key === " ") && ev.currentTarget.getAttribute("role")) { ev.preventDefault(); open(ev.currentTarget) } }},
       ...(stamp ? [stamp, box] : [e.text]));
-    if (!long) requestAnimationFrame(() => { const probe = box || el; if (el.isConnected && probe.scrollHeight > probe.clientHeight + 1)  // a narrow window folds a shorter one too
-      Object.entries({tabindex:"0", role:"button", "aria-expanded":"false", title:"Show all of it"}).forEach(([k, v]) => el.setAttribute(k, v)) });
+    if (!long) { toolOverflowQ.push([el, box || el]); if (!toolOverflowRaf) toolOverflowRaf = requestAnimationFrame(flushToolOverflow) }
     return el }
   return h("div", {class:"aoe " + (e.role === "user" ? "you" : "said"), "data-id": e.id},
     h("div", {class:"aow"}, (e.role === "user" ? "Prompt" : who) + (other ? " · another session" : ""), stamp), h("div", {class:"aotx"}, e.text));
@@ -3691,7 +3961,8 @@ const stemOf = e => String(e.id).replace(/:[^:]*$/, "");
 const idxOf = e => { const n = Number(String(e.id).replace(/^.*:/, "")); return isFinite(n) ? n : -1 };  // "<session>:start" is before its first line
 function outPaint(){  // the first page
   const o = ui.out, list = document.getElementById("aout-list"); if (!o || !list) return;
-  list.replaceChildren(...o.entries.map(e => outEntry(e, e.other)));
+  o.elById.clear();
+  list.replaceChildren(...o.entries.map(e => { const el = outEntry(e, e.other); o.elById.set(e.id, el); return el }));
   syncOutTail(list, o.tail);
   if (o.loaded && !o.entries.length && !o.tail) list.append(h("div", {class:"aonote"}, "No output from this workspace's agents yet."));
   syncLookedDivider(); outRefine();
@@ -3803,18 +4074,24 @@ const STATUS_LINE = new RegExp([  // Claude Code's and Codex's spinner, hooks li
 ].map(r => r.source).join("|"));
 const TICK_LINE = /^[✻✽✶✳✢·*●•◦⏺]$/;  // a spinner glyph alone: nothing to read (with a digit it may be a reply, "⏺ 3")
 function outKind(e){
-  if (e.role === "user") return "prompt";
-  if (e.role === "tool") return "tool";
-  if (e.role === "sep") return "sep";
-  const t = e.text || "";
-  if (e.role === "line" && TOOL_LINE.test(t)) return "tool";
-  if (e.role === "line" && PROMPT_LINE.test(t)) return "prompt";
-  if (e.role === "line" && (!t.trim() || TICK_LINE.test(t))) return "blank";
-  if (e.role === "line" && STATUS_LINE.test(t)) return "status";  // before said (Codex's spinner starts with a bullet); its label ("Fixing 3 failed tests…") isn't an error
-  if (e.role === "line" && /^[✻✽✶✳✢·*◦] \d+$/.test(t)) return "frag";  // a spinner glyph and its counter ("● 3" and "• 3" may be a reply: said)
-  if (e.role === "line" && SAID_LINE.test(t)) return "said";
-  if (e.role === "line" && ERR_LINE.test(t)) return "err";
-  return e.role === "line" && /^\S/.test(t) && (t.replace(/\s+/g, "").length <= 3 || /^[A-Z][a-z]+…(?: \d+)?$/.test(t)) ? "frag" : "out";  // frag: maybe a spinner's stray letters or its bare word
+  if (e._k) return e._k;
+  let k;
+  if (e.role === "user") k = "prompt";
+  else if (e.role === "tool") k = "tool";
+  else if (e.role === "sep") k = "sep";
+  else {
+    const t = e.text || "";
+    if (e.role === "line" && TOOL_LINE.test(t)) k = "tool";
+    else if (e.role === "line" && PROMPT_LINE.test(t)) k = "prompt";
+    else if (e.role === "line" && (!t.trim() || TICK_LINE.test(t))) k = "blank";
+    else if (e.role === "line" && STATUS_LINE.test(t)) k = "status";  // before said (Codex's spinner starts with a bullet); its label ("Fixing 3 failed tests…") isn't an error
+    else if (e.role === "line" && /^[✻✽✶✳✢·*◦] \d+$/.test(t)) k = "frag";  // a spinner glyph and its counter ("● 3" and "• 3" may be a reply: said)
+    else if (e.role === "line" && SAID_LINE.test(t)) k = "said";
+    else if (e.role === "line" && ERR_LINE.test(t)) k = "err";
+    else k = e.role === "line" && /^\S/.test(t) && (t.replace(/\s+/g, "").length <= 3 || /^[A-Z][a-z]+…(?: \d+)?$/.test(t)) ? "frag" : "out";  // frag: maybe a spinner's stray letters or its bare word
+  }
+  e._k = k;
+  return k;
 }
 function outAll(o){ return o.tail ? o.entries.concat(o.tail) : o.entries }
 function outShown(o){ let n = 0; if (o.info) for (const f of o.info.values()) if (f.k !== "sep" && !f.hide) n++; return n }
@@ -4032,8 +4309,10 @@ function outMarkEl(el, e){
 }
 function outMarks(){
   const o = ui.out, list = document.getElementById("aout-list"); if (!o || !list) return;
-  const byId = new Map(outAll(o).map(e => [e.id, e]));
-  for (const el of list.querySelectorAll(":scope > [data-id]")) { const e = byId.get(el.dataset.id); if (e && (o.hitSet?.has(e.id) || el.querySelector("mark"))) outMarkEl(el, e) }
+  for (const el of list.querySelectorAll(":scope > [data-id]")) {
+    const id = el.dataset.id, e = o.byId.get(id) || (o.tail && o.tail.id === id ? o.tail : null);
+    if (e && (o.hitSet?.has(id) || el.dataset.mk)) outMarkEl(el, e);
+  }
 }
 /* Jump to: since you last looked, errors, tool calls, prompts, the latest */
 function outJumpMenu(open, refocus = true){
@@ -4269,7 +4548,10 @@ function outShareRender(first){
   const f = first ? document.getElementById(`aout-r-${sh.range}`) : had && document.getElementById(had);
   if (f) f.focus(); else if (!box.contains(document.activeElement)) document.getElementById(`aout-r-${sh.range}`)?.focus();
 }
-document.addEventListener("visibilitychange", () => { if (document.hidden && ui.out) saveOutLooked(ui.out) });
+document.addEventListener("visibilitychange", () => {
+  document.body.classList.toggle("gl-hidden", document.hidden);
+  if (document.hidden && ui.out) saveOutLooked(ui.out);
+});
 window.addEventListener("pagehide", () => { if (ui.out) saveOutLooked(ui.out) });
 function renderNone(main){  // no workspaces at all: start one; all hidden by the project or parked filter: clear them
   const none = !ui.snap.pucks.length, busy = !none && ui.snap.pucks.some(p => p.name in ui.acting && inView(p));
@@ -4285,7 +4567,7 @@ function renderNone(main){  // no workspaces at all: start one; all hidden by th
     h("h2", {class:"eh"}, none ? "No workspaces yet" : "No workspaces in this view"),
     h("p", {class:"ep"}, none ? "Start a task and an agent will open a workspace for it. Workspaces appear here as hexes." : "The project or parked filter hides every workspace."),
     none ? h("button", {class:"btn primary", onclick: taskSheet}, PLUS.cloneNode(true), "New task")
-      : h("button", {class:"btn primary", onclick: () => { ui.paths = ui.repos = null; post({cmd: "project", only: null}); ui.showParked = true; render() }}, "Clear filters")));
+      : h("button", {class:"btn primary", onclick: () => { setPathFilter(null, null); post({cmd: "project", only: null}); ui.showParked = true; render() }}, "Clear filters")));
 }
 // The page's keys went to the window's other controls (the chat composer) or another window, and came back: hasFocus()
 // can't tell, as it stays false while Center's window isn't key (behind a ride, --uitest) even when the page has the keys.
@@ -4310,6 +4592,7 @@ function renderMain(){
   const fname = !fid && fe && fe.matches && fe.matches(`#main :is(${NAV})`) && fe.dataset.name;  // j/k's ring: the same workspace after a refresh, focused or not (followUp rings it before Center is up)
   const fsv = main.querySelector(".fsv"), fsKeep = fsv && {tw: fsv.querySelector(".fstw")?.scrollTop || 0}, fsPb = fsv?.querySelector(".fspb:not([hidden])");  // Full send: its table and log, as .w-log
   if (fsPb) ui.fsPb = [fsv.dataset.k, fsPb.scrollTop];  // a folded log keeps the place it was folded at
+  const prevCells = !ui.page && shows("hex") && ui.view === "overview" ? new Map([...main.querySelectorAll(".fieldwrap > .cell[data-name]")].map(el => [el.dataset.name, el])) : null;
   main.replaceChildren(); main.classList.remove("ov", "fsmode"); main.style.overflowY = ""; ui.dk = {};
   document.body.classList.toggle("nohex", !shows("hex"));
   if (!ui.snap) { main.classList.add("ov"); const bad = CONN.failed, retrying = !bad && CONN.tries > 0;
@@ -4327,7 +4610,7 @@ function renderMain(){
   else if (ui.view === "fullsend") renderFullSend(main);  // its own empty state; never the list's narrow fallback
   else if (!shown().length) renderNone(main);  // one empty state for every view
   else if (ui.view === "list" || main.clientWidth < 560) renderList(main);
-  else renderOverview(main);
+  else renderOverview(main, prevCells);
   if (ui.snap && !ui.page && shows("hex") && ui.view !== "fullsend" && main.scrollHeight > main.clientHeight) main.append(h("div", {class: "fsgap", "aria-hidden": "true"}));  // scrolled to the end, nothing stays under the Full send box
   main.scrollTop = keep;
   const newAcards = main.querySelector(".acards");
@@ -4415,10 +4698,13 @@ function render(){
   syncSheet();
   syncQueue();
   if (ui.task.fresh) hl(ui.task.fresh, true);  // the task just started: ring its card and hex until the toast goes
-  if (q) keysHere(() => { const i = document.getElementById(q); if (i && document.activeElement !== i) {  // the search field, a reply: the same wait for the keys
-    if (i.tagName === "TEXTAREA") grow(i);
-    i.focus(); try { if (sel && sel[0] != null) { i.setSelectionRange(sel[0], sel[1]); i.scrollTop = sel[2] }
-    else i.setSelectionRange(i.value.length, i.value.length) } catch {} } });
+  if (q) {
+    if (keysAway && ae && ae.isConnected) ae.blur();
+    keysHere(() => { const i = document.getElementById(q); if (i && document.activeElement !== i) {  // the search field, a reply: the same wait for the keys
+      if (i.tagName === "TEXTAREA") grow(i);
+      i.focus(); try { if (sel && sel[0] != null) { i.setSelectionRange(sel[0], sel[1]); i.scrollTop = sel[2] }
+      else i.setSelectionRange(i.value.length, i.value.length) } catch {} } });
+  }
 }
 
 /* ---------- pages ---------- */
@@ -4545,7 +4831,7 @@ function hoverCard(p, tab = "overview"){
 // the recommendation: dash.py's rule (p.advice), or when no rule covers the step (null) the suggestion's advice line
 function recEl(p){
   if (p.advice === "" || p.advice === undefined) return null;
-  const sg = (ui.sug[p.name] || {}).sig === p.sig ? ui.sug[p.name] : {}, say = p.advice || sg.advice;  // an older step's advice is stale
+  const s0 = ui.sug[p.name] || {}, sg = s0.sig === skey(p) && !s0.stale ? s0 : {}, say = p.advice || sg.advice;  // an older step's advice is stale
   if (!say && !sg.prompt && !sg.error) suggestCon(p.name);  // normally written ahead with the next step
   if (!say && (sg.prompt || sg.error)) return null;  // the model had nothing to add: the next-step button stands
   return h("div", {class: "rec" + (say ? "" : " wait"), role: "note"}, h("span", {class: "hk"}, "Recommended"), say || "Working one out…");
@@ -4666,22 +4952,26 @@ function lifeLine(p){
 }
 // the button names the step in 1-4 words (dash.py suggest's label: what the prompt a click sends will do; the full prompt on hover).
 // The app writes it ahead, whenever the puck's state moves, and the snapshot carries it; until it's there the button is greyed
-// out and says the lifecycle's move (lifestage.py's p.life.suggestion) rather than just "Please wait…"
+// out and says the lifecycle's move (lifestage.py's p.life.suggestion) rather than just "Please wait…". A step written for an
+// earlier state (sg.stale: the snapshot's suggestion_stale) shows its label greyed out under "Updating…": a click sends at once,
+// so it never runs a step the workspace has moved past; the new one replaces it when it lands
 function nextBtn(p){
   suggestCon(p.name);  // normally already written or on its way; the app never asks twice at once
-  const sg = ui.sug[p.name] || {}, ready = !!(sg.prompt || sg.error), mv = p.life && p.life.suggestion || {};
+  const sg = ui.sug[p.name] || {}, ready = !sg.stale && !!(sg.prompt || sg.error), mv = p.life && p.life.suggestion || {};
   const att = p.attempts || null;
   if (att && att.stuck) {
-    const label = sg.label || mv.label || stepTitle(p.step || "next step");
+    const label = (!sg.stale && sg.label) || mv.label || stepTitle(p.step || "next step");
     return h("div", {class: "mvs nx"},
       h("div", {class: "mv or stuck"},
         h("button", {class: "go", title: `Ask Chief why ${label} hasn't progressed (${att.reason})`, onclick: () => askChiefStuck(p, label, att)},
           icon("chat", 20, ""),
           h("span", {}, h("b", {}, "Ask Chief"), h("small", {}, `${label} · ${att.reason}`)))),
       h("div", {class: "also"}, h("span", {}, "Also"),
-        h("button", {class: "btn sm", title: sg.prompt || "", disabled: !ready, onclick: () => { act(p, "The agent didn't start"); nextStep(p.name) }}, "Retry anyway"),
+        h("button", {class: "btn sm", title: ready ? sg.prompt || "" : "", disabled: !ready, onclick: () => { act(p, "The agent didn't start"); nextStep(p.name) }}, "Retry anyway"),
         h("button", {class: "btn sm", title: "Clear recorded failures for this stage", onclick: () => resetAttemptsFor(p)}, "Reset")));
   }
+  if (sg.stale) return h("button", {class: "btn sm go nx old", title: `Out of date, updating: ${sg.prompt || ""}`, disabled: true, "aria-busy": "true"},
+    sg.label || mv.label || "Please wait…");
   return h("button", {class: "btn sm go nx", title: sg.prompt || "", disabled: !ready, "aria-busy": ready ? null : "true",
     onclick: () => { act(p, "The agent didn't start"); nextStep(p.name) }},
     sg.prompt ? sg.label || mv.label || "Run next step" : sg.error ? mv.label || "Run next step" : mv.label || "Please wait…");
@@ -4695,7 +4985,7 @@ function relabelCard(name){  // the open card's button now says what it will sen
 // the hover card's Next step: greenlight's suggested next step for this workspace, run in the background as soon as it's written 
 function nextStep(name){
   const sg = ui.sug[name];
-  if (sg && sg.prompt) runFor(name, sg.prompt); else { if (sg && sg.error) delete ui.sug[name]; ui.autorun.add(name); suggestCon(name) }
+  if (sg && sg.prompt && !sg.stale) runFor(name, sg.prompt); else { if (sg && sg.error) delete ui.sug[name]; ui.autorun.add(name); suggestCon(name) }
 }
 // When the card comes and goes. The first one waits for the pointer to settle on a hex (open); once a card is up, or just went, the next hex's
 // swaps in at once (warm). A pointer heading for the open card (inside the triangle from where it left its hex to the card's near edge) may cross
@@ -4809,7 +5099,10 @@ function renderDock(fromRender){
   document.body.classList.toggle("hasdock", gut);
   d.hidden = !on;
   if (!fromRender && flip && ui.snap) renderMain();  // the field lays out in the width that's left
-  if (!on) return d.replaceChildren();
+  if (!on) { d._dockSig = ""; return d.replaceChildren() }
+  const dockSig = `${dr ? (dr.out ? "o" : "i") : ""}|${ui.dock.map(k => { const it = k.item; return `${k.key}:${it.state}:${it.mr?.iid || ""}:${it.mr?.ref || ""}:${it.members?.length || 0}` }).join(",")}`;
+  if (d._dockSig === dockSig) return;
+  d._dockSig = dockSig;
   const n = dr ? ui.dock.length + 1 : Math.max(1, ui.dock.length);  // one socket mid-drag: where it lands
   d.replaceChildren(h("div", {class: "dhint"}, dr ? [h("span", {class: "idle"}, "Add to chat"), h("span", {class: "hot"}, "Release to add")] : ui.dock.length ? "In chat" : "Context"),
     ...Array.from({length: n}, (_, i) => {
@@ -4841,7 +5134,10 @@ function renderPark(fromRender){
   document.body.classList.toggle("haspark", gut);  // as the dock: the gutter follows the column, after the drop
   d.hidden = !(ps.length || dr);
   if (!fromRender && flip && ui.snap) renderMain();  // the field lays out in the width that's left
-  if (d.hidden) return d.replaceChildren();
+  if (d.hidden) { d._parkSig = ""; return d.replaceChildren() }
+  const parkSig = `${dr ? (dr.unpark || dr.auto ? "u" : "i") : ""}|${more}|${all.length}|${ps.map(p => `${p.name}:${p.state}:${p.mr?.iid || ""}:${p.mr?.ref || ""}:${p.auto_parked ? 1 : 0}:${p.action || ""}`).join(",")}`;
+  if (d._parkSig === parkSig) return;
+  d._parkSig = parkSig;
   d.replaceChildren(h("div", {class: "dhint"}, dr ? [h("span", {class: "idle"}, "Park"), h("span", {class: "hot"}, "Release to park")] : "Parked"),
     ...ps.map(p => h("button", {type: "button", class: "dslot full", ...(p.auto_parked ? {"data-auto": p.name} : {"data-unpark": p.name}), "data-name": p.name,  // auto-parked: it comes back when its wait ends; a drag only takes it to chat
       "aria-label": `${p.name}, parked${p.auto_parked ? " automatically" : ""}`,
@@ -4928,12 +5224,19 @@ function basementTip(p){
 }
 const UP = dsIconHTML("arrow-up", 14);
 const svg = s => { const t = document.createElement("template"); t.innerHTML = s; return t.content.firstChild };
-function puckOf(name, raw){ const sn = raw ? ui.raw : ui.snap; return sn && sn.pucks.find(p => p.name === name) }
+function puckOf(name, raw){
+  const m = raw ? ui.rawPuckMap : ui.puckMap;
+  if (m) return m.get(name);
+  const sn = raw ? ui.raw : ui.snap;
+  return sn && sn.pucks.find(p => p.name === name);
+}
 const pathOf = t => !t ? null : t[0] === "/" ? t : (puckOf(t) || {}).path || null;  // a tab is a puck's name or a worktree's path
+// a puck's suggestion key: what its next step is written from (dash.py suggest_key), or a host's older dash.py's sig
+const skey = p => p.suggest_key || p.sig;
 function suggestCon(name){
   const p = puckOf(name), sg = ui.sug[name];
-  if (!p || (sg && (sg.loading || sg.sig === p.sig))) return;
-  ui.sug[name] = {loading: true, sig: p.sig};
+  if (!p || (sg && (sg.loading || sg.sig === skey(p)))) return;
+  ui.sug[name] = {...(sg && sg.prompt ? {label: sg.label, prompt: sg.prompt, stale: true} : {}), loading: true, sig: skey(p)};  // the last one stays up, greyed, meanwhile
   post({cmd: "suggest", name});
 }
 const cap = t => String(t || "").replace(/^./, m => m.toUpperCase());
@@ -5547,7 +5850,7 @@ window.mc = {
     const card = document.getElementById("hcard");
     if (on.length === 1 && open !== false) showCard(...on[0]); else if (card && was.has(card.dataset.name)) hideCard();
   },
-  paths(r, repos){ ui.paths = r; ui.repos = r && arr(repos); render() },  // the projects picked: their worktrees' paths and their repos, or null for all
+  paths(r, repos){ setPathFilter(r, repos); render() },  // the projects picked: their worktrees' paths and their repos, or null for all
   pickProjects,  // L1's project chip
   bell(n, open, asked){  // asked: waiting pings that name workspaces [{id, text, options, ts, ws}]
     ui.bell = {n, open, asked: arr(asked)};
@@ -5576,7 +5879,7 @@ window.mc = {
   undock(key){ ui.dock = ui.dock.filter(d => d.key !== key); renderDock(); if (ui.snap) renderMain() },  // × on the chat's chip
   dock(name){ const p = puckOf(name); if (!p || inDock(p)) return; ui.dock = [...ui.dock, {key: p.name, item: ui.dk[p.name] || p}]; dockSync() },  // the stage's attach link (#14)
   builds(b){ ui.builds = b; footer() },
-  suggest(r){ ui.sug[r.name] = r.error ? {error: r.error, sig: (puckOf(r.name) || {}).sig} : r;
+  suggest(r){ const p = puckOf(r.name); ui.sug[r.name] = r.error ? {error: r.error, sig: p ? skey(p) : undefined} : {...r, sig: r.key || r.sig};
     if (ui.autorun.delete(r.name)) { if (r.prompt) runFor(r.name, r.prompt); else acted(r.name, r.error || "greenlight found no next step") }  // the hover card's Next step was waiting on it
     relabelCard(r.name) },
   merged(o){ merged(o) },
@@ -5652,7 +5955,7 @@ window.mc = {
     footer();
   },
   update(snap){
-    if (snap.error) return;
+    if (!snap || snap.error) return;
     clearTimeout(CONN.t); clearTimeout(CONN.t5); CONN.failed = CONN.refocus = false;
     const recv = Date.now() / 1000;
     if (snap.ts) ui.skew = recv - snap.ts;
@@ -5673,10 +5976,15 @@ window.mc = {
     const prevAct = Object.keys(ui.acting).join(","), prevPark = Object.keys(ui.parking).join(","), prevPick = ui.picked.size, prevFs = Object.keys(ui.fsing).join(",");
     const prevRescan = ui.rescan, prevRescanErr = ui.rescanErr;
     const prevPagePuck = ui.page ? JSON.stringify(puckOf(ui.page.name) || null) : null;
-    ui.raw = snap; relift(); dropGone(snap);
+    ui.raw = snap;
+    relift(); dropGone(snap);
     for (const p of snap.pucks) {  // next steps written ahead (dash.py suggest's cache) for the puck's current state
-      const sg = ui.sug[p.name];
-      if (p.suggestion && (!sg || sg.sig !== p.sig || !sg.prompt)) { ui.sug[p.name] = {name: p.name, sig: p.sig, ...p.suggestion}; relabelCard(p.name) }
+      const sg = ui.sug[p.name], k = skey(p), old = !p.suggestion && p.suggestion_stale;
+      if (p.suggestion && (!sg || sg.sig !== k || !sg.prompt || sg.stale)) { ui.sug[p.name] = {name: p.name, sig: k, ...p.suggestion}; relabelCard(p.name) }
+      else if (old && old.prompt && !(sg && sg.sig === k && !sg.stale && (sg.prompt || sg.error)) && !(sg && sg.stale && sg.prompt === old.prompt)) {
+        ui.sug[p.name] = {name: p.name, label: old.label, prompt: old.prompt, stale: true, ...(sg && sg.loading ? {loading: true, sig: sg.sig} : {})};  // the last step, greyed until the new one lands
+        relabelCard(p.name);
+      }
     }
     for (const p of snap.pucks) if (ui.parking[p.name] === !!p.hidden) delete ui.parking[p.name];  // the snapshot caught up
     for (const n in ui.fsing) {  // full send too; a workspace gone takes its flag. By name, one in full send settles an on and none an off; per host, each twin its own
@@ -5692,8 +6000,12 @@ window.mc = {
     for (const p of ui.snap.pucks.filter(p => p.agent.state === "waiting" && !ui.acting[p.name] && !ui.ask[p.name]).slice(0, 4)) {  // fetched as it starts waiting: the sheet opens on its options
       askState(p);
     }
-    const nextSig = typeof snap.rev === "string" && !snap.halves  // rev = "<stream process>:<n>", bumped when the board changes
+    // rev = "<stream process>:<n>", bumped when the board changes (a string only: an older host's integer rev restarts at 1
+    // with its stream, so it can't stand for the board); halves: each host's own rev
+    const halvesRev = Array.isArray(snap.halves) && snap.halves.length > 0 && snap.halves.every(x => x && typeof x.rev === "string");
+    const nextSig = typeof snap.rev === "string" && !snap.halves
       ? `rev:${snap.rev}`
+      : halvesRev ? "halves:" + snap.halves.map(x => `${x.host || ""}:${x.rev}`).join(",")
       : JSON.stringify({...snap, ts: 0, usage: null, halves: null, rev: 0});  // halves: a ts per frame, read by the footer only
     const stateChanged = !hadSnap || nextSig !== ui.lastSnapSig
       || Object.keys(ui.acting).join(",") !== prevAct || Object.keys(ui.parking).join(",") !== prevPark || Object.keys(ui.fsing).join(",") !== prevFs
@@ -5780,7 +6092,7 @@ document.addEventListener("keydown", e => {
   else if (e.key === "/" && !ui.page && !ui.stats && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { const i = document.getElementById("q"); if (i) { e.preventDefault(); i.focus() } }
 });
 let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => { renderMain(); footer() }, 60) });
-setInterval(() => { if (!document.hidden) footer() }, 5000);
+setInterval(() => { if (!document.hidden && !document.body.classList.contains("paused")) footer() }, 5000);
 armConn(); render(); renderDock(); renderPark();  // armed first: the Waiting clock starts at 0:00, not at the epoch
 post({cmd: "ready"});
 </script>

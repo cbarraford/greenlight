@@ -58,18 +58,23 @@ func noAnswer(_ h: String, _ code: Int32) -> String {
         : "\(hostDisplayName(h)) didn't answer (exit \(code))"
 }
 
+/// Dedicated ControlMaster pool for short-lived remote RPCs (`dash.py`, `dwim.py`, `autonomy.py`, etc.),
+/// kept separate from terminal panes' `sshMux` so RPC bursts never starve interactive tabs. Main-thread only.
+nonisolated(unsafe) var sshRpcMux: SshMux?
+
 @discardableResult
-func ssh(_ remote: String, on h: String = host, stdin: String = "", onLine: @escaping (String) -> Void = { _ in },
-         onExit: @escaping (Int32) -> Void = { _ in }) -> Process {
+func ssh(_ remote: String, on h: String = host, stdin: String = "", mux: Bool = true, keepStdin: Bool = false,
+         onLine: @escaping (String) -> Void = { _ in }, onExit: @escaping (Int32) -> Void = { _ in }) -> Process {
     if let over = sshOverride, let p = over(remote, h, stdin, onLine, onExit) { return p }
+    let rpcSlot: SshMux.Slot? = (mux && Thread.isMainThread && !isLocalHost(h)) ? sshRpcMux?.acquire(host: h) : nil
     let p = Process()
-    let (exe, args) = remoteArgv(remote, on: h)
+    let (exe, args) = remoteArgv(remote, on: h, muxSocket: rpcSlot?.sockPath)
     p.executableURL = URL(fileURLWithPath: exe)
     p.arguments = args
     let inPipe = Pipe(), out = Pipe()
     p.standardInput = inPipe
     p.standardOutput = out
-    final class Buf { var s = Data() }  // only mutated on serial ioQ, then read after finish()
+    final class Buf { var s = Data(); var sawLine = false }  // only mutated on serial ioQ, then read after finish()
     let ioQ = DispatchQueue(label: "greenlight.ssh.io")
     let buf = Buf(), err = Pipe(), tail = Buf(), t0 = Date()
     // stderr's last 4 KB, in memory only: classified into the diag trail, never written
@@ -81,11 +86,16 @@ func ssh(_ remote: String, on h: String = host, stdin: String = "", onLine: @esc
     let outReader = PipeReader(out.fileHandleForReading, on: ioQ) { d in
         var lines = [String]()
         buf.s.append(d)
-        while let nl = buf.s.firstIndex(of: 10) {
-            lines.append(String(decoding: buf.s[buf.s.startIndex..<nl], as: UTF8.self))
-            buf.s.removeSubrange(buf.s.startIndex...nl)
+        var start = buf.s.startIndex
+        while let nl = buf.s[start...].firstIndex(of: 10) {
+            lines.append(String(decoding: buf.s[start..<nl], as: UTF8.self))
+            start = buf.s.index(after: nl)
         }
-        if !lines.isEmpty { DispatchQueue.main.async { for l in lines { onLine(l) } } }
+        if start > buf.s.startIndex { buf.s.removeSubrange(buf.s.startIndex..<start) }
+        if !lines.isEmpty {
+            buf.sawLine = true
+            DispatchQueue.main.async { for l in lines { onLine(l) } }
+        }
     }
     p.terminationHandler = { p in
         let rc = p.terminationStatus
@@ -101,9 +111,21 @@ func ssh(_ remote: String, on h: String = host, stdin: String = "", onLine: @esc
             outReader.finish(within: 0.3)
         }
         let leftover = buf.s; buf.s.removeAll()
+        let noOutput = !buf.sawLine && leftover.isEmpty
         // dash.py lists its commands ("    dash.py snapshot …") only when it doesn't know the one it was given
         let usage = rc == 1 && String(decoding: tail.s, as: UTF8.self).contains("\n    dash.py ")
+        let elapsed = Date().timeIntervalSince(t0)
+        let terminatedBySignal = p.terminationReason == .uncaughtSignal
         DispatchQueue.main.async {
+            if let rpcSlot {
+                sshRpcMux?.release(rpcSlot)
+                if rc == 255 && noOutput && !terminatedBySignal && elapsed < 3.0 {
+                    // Multiplexed slave failed fast before producing output (stale/wedged master): mark failed & fall back directly once.
+                    sshRpcMux?.fail(rpcSlot)
+                    _ = ssh(remote, on: h, stdin: stdin, mux: false, onLine: onLine, onExit: onExit)
+                    return
+                }
+            }
             for l in String(decoding: leftover, as: UTF8.self).split(separator: "\n") { onLine(String(l)) }
             sshUsageExit = usage
             onExit(rc)
@@ -114,6 +136,7 @@ func ssh(_ remote: String, on h: String = host, stdin: String = "", onLine: @esc
         outReader.cancel(); errReader.cancel()
         p.terminationHandler = nil
         try? inPipe.fileHandleForWriting.close()
+        if let rpcSlot { DispatchQueue.main.async { sshRpcMux?.release(rpcSlot) } }
         Diag.event("ssh_exit", ["verb": Diag.verb(remote), "rc": -1, "msg_class": "spawn"])
         DispatchQueue.main.async { onExit(-1) }
         return p
@@ -121,7 +144,9 @@ func ssh(_ remote: String, on h: String = host, stdin: String = "", onLine: @esc
     let w = inPipe.fileHandleForWriting, d = Data(stdin.utf8)
     // off the main thread: a pipe holds 16 KB, and ssh reads stdin only once it's connected (attached files are MBs).
     // The throwing write: a dead ssh's EPIPE isn't a crash
-    DispatchQueue.global(qos: .userInitiated).async { try? w.write(contentsOf: d); try? w.close() }
+    // keepStdin: left open for the caller to write to later (a stream's pokes, App.pokeStream); it closes with the Process
+    if keepStdin && d.isEmpty { return p }
+    DispatchQueue.global(qos: .userInitiated).async { try? w.write(contentsOf: d); if !keepStdin { try? w.close() } }
     return p
 }
 

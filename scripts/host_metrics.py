@@ -17,7 +17,9 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -43,7 +45,10 @@ DEFAULT_THRESHOLDS: dict[str, float] = {
     "swap_crit_pct": 80.0,
 }
 
+_CACHE_LOCK = threading.Lock()
 _CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+_THRESH_CACHE: tuple[tuple[str, int, int, int, int] | None, dict[str, float]] = (None, {})
+_MEMSIZE_BYTES: int | None = None
 _GIB = float(1024 ** 3)
 _MIB_KB = float(1024 ** 2)
 _SWAP_UNITS = {"B": 1.0 / _GIB, "K": 1024.0 / _GIB, "M": 1.0 / 1024.0, "G": 1.0, "T": 1024.0}
@@ -65,10 +70,18 @@ def _num(val: Any) -> float | None:
 
 def load_thresholds(overrides: dict[str, Any] | None = None) -> dict[str, float]:
     """Return effective threshold dict, merging config.json['host_metrics'] and optional overrides."""
-    t = dict(DEFAULT_THRESHOLDS)
-    raw: dict[str, Any] = {}
+    global _THRESH_CACHE
     if overrides is None:
         cfg_path = _state_dir() / "config.json"
+        try:
+            st = cfg_path.stat()
+            key = (str(cfg_path), *diag.stat_key(cfg_path, st))
+        except OSError:
+            return dict(DEFAULT_THRESHOLDS)
+        with _CACHE_LOCK:
+            if _THRESH_CACHE[0] == key:
+                return dict(_THRESH_CACHE[1])
+        raw: dict[str, Any] = {}
         try:
             with open(cfg_path, encoding="utf-8") as fh:
                 cfg = json.load(fh)
@@ -76,9 +89,13 @@ def load_thresholds(overrides: dict[str, Any] | None = None) -> dict[str, float]
                 raw = cfg["host_metrics"]
         except (OSError, ValueError):
             raw = {}
-    else:
-        raw = overrides
-    _apply_threshold_overrides(t, raw)
+        t = dict(DEFAULT_THRESHOLDS)
+        _apply_threshold_overrides(t, raw)
+        with _CACHE_LOCK:
+            _THRESH_CACHE = (key, dict(t))
+        return t
+    t = dict(DEFAULT_THRESHOLDS)
+    _apply_threshold_overrides(t, overrides)
     return t
 
 
@@ -347,6 +364,8 @@ def _run_cmd(argv: list[str], timeout: float = 1.0) -> str | None:
         return None
 
 
+
+
 def _collect_cpu(system: str, now: float, thresholds: dict[str, float]) -> dict[str, Any] | None:
     cores = os.cpu_count() or 1
     load1: float | None = None
@@ -383,14 +402,26 @@ def _collect_mem_swap(system: str, thresholds: dict[str, float]) -> tuple[dict[s
         except OSError:
             return None, None
     elif system == "Darwin":
-        size_out = _run_cmd(["sysctl", "-n", "hw.memsize"])
-        vm_out = _run_cmd(["vm_stat"])
-        if size_out and vm_out:
-            try:
-                mem_raw = parse_vm_stat(vm_out, int(size_out.strip()))
-            except ValueError:
-                mem_raw = None
-        swap_out = _run_cmd(["sysctl", "-n", "vm.swapusage"])
+        global _MEMSIZE_BYTES
+        with _CACHE_LOCK:
+            total_bytes = _MEMSIZE_BYTES
+        with ThreadPoolExecutor(max_workers=3 if total_bytes is None else 2) as ex:
+            f_size = ex.submit(_run_cmd, ["sysctl", "-n", "hw.memsize"]) if total_bytes is None else None
+            f_vm = ex.submit(_run_cmd, ["vm_stat"])
+            f_swap = ex.submit(_run_cmd, ["sysctl", "-n", "vm.swapusage"])
+            vm_out = f_vm.result()
+            swap_out = f_swap.result()
+            if f_size is not None:
+                size_out = f_size.result()
+                if size_out:
+                    try:
+                        total_bytes = int(size_out.strip())
+                        with _CACHE_LOCK:
+                            _MEMSIZE_BYTES = total_bytes
+                    except ValueError:
+                        total_bytes = None
+        if total_bytes and vm_out:
+            mem_raw = parse_vm_stat(vm_out, total_bytes)
         if swap_out:
             swap_raw = parse_macos_swap(swap_out)
     mem = {**mem_raw, "level": classify_mem(mem_raw["pct"], thresholds)} if mem_raw else None
@@ -422,8 +453,11 @@ def _collect_disk(path: str, thresholds: dict[str, float]) -> dict[str, Any] | N
 
 def clear_cache() -> None:
     """Reset the in-process TTL cache (for tests)."""
-    _CACHE["ts"] = 0.0
-    _CACHE["data"] = None
+    global _THRESH_CACHE
+    with _CACHE_LOCK:
+        _CACHE["ts"] = 0.0
+        _CACHE["data"] = None
+        _THRESH_CACHE = (None, {})
 
 
 def collect(
@@ -436,9 +470,11 @@ def collect(
     """Collect local host CPU, RAM, swap, and disk metrics with optional TTL caching."""
     now = time.time()
     use_cache = not force and ttl > 0 and thresholds is None and disk_path is None
-    cached = _CACHE.get("data")
-    if use_cache and isinstance(cached, dict) and (now - float(_CACHE.get("ts", 0.0))) < ttl:
-        return dict(cached)
+    if use_cache:
+        with _CACHE_LOCK:
+            cached = _CACHE.get("data")
+            if isinstance(cached, dict) and (now - float(_CACHE.get("ts", 0.0))) < ttl:
+                return dict(cached)
     eff = load_thresholds(thresholds)
     system = platform.system()
     cpu = _collect_cpu(system, now, eff)
@@ -463,8 +499,9 @@ def collect(
     if disk is not None:
         out["disk"] = disk
     if use_cache:
-        _CACHE["ts"] = now
-        _CACHE["data"] = dict(out)
+        with _CACHE_LOCK:
+            _CACHE["ts"] = now
+            _CACHE["data"] = dict(out)
     return out
 
 

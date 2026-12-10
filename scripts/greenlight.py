@@ -39,7 +39,6 @@ State and config live in $GREENLIGHT_HOME (default ~/.greenlight). config.json t
 """
 
 import fcntl
-import html
 import json
 import contextlib
 import hashlib
@@ -54,7 +53,6 @@ import threading
 import uuid
 import time
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -62,13 +60,34 @@ import bins  # noqa: E402
 import ade  # noqa: E402
 import ade_common  # noqa: E402
 import diag  # noqa: E402
-import decide  # noqa: E402
-import autonomy  # noqa: E402
-import decisions  # noqa: E402
-import lifestage  # noqa: E402
-import trust  # noqa: E402
-import stacks  # noqa: E402
-import campaigns  # noqa: E402
+
+_LAZY_MODS = frozenset({"decide", "autonomy", "decisions", "lifestage", "trust", "stacks", "campaigns"})
+
+
+def _mod(name):
+    """A sibling module, imported on first use and kept in globals() (an already-bound name is used as is)."""
+    if name in globals():
+        return globals()[name]
+    mod = __import__(name)
+    globals()[name] = mod
+    return mod
+
+
+def _me():
+    """Lazily resolve ME (avoiding import-time forge subprocesses) while respecting greenlight.ME overrides."""
+    if "ME" in globals():
+        return globals()["ME"]
+    val = os.environ.get("GREENLIGHT_ME") or CONFIG["me"] or whoami()
+    globals()["ME"] = val
+    return val
+
+
+def __getattr__(name):
+    if name == "ME":
+        return _me()
+    if name in _LAZY_MODS:
+        return _mod(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent  # the skill dir: lifecycles/, prompts/, examples/, memory/
@@ -416,9 +435,6 @@ def whoami():
     return ""
 
 
-ME = os.environ.get("GREENLIGHT_ME") or CONFIG["me"] or whoami()
-
-
 def orca(*args, timeout=120):
     """An Orca-shaped compatibility call answered by Greenlight's native backend."""
     return ade.call(*args)
@@ -451,12 +467,16 @@ def _repo_default_branch(path):
 def base_branches(wts):
     """{repoId: branch} of each repo's base branch (origin/HEAD when readable locally, else the main checkout's branch):
     a second worktree on that branch is a copy of the base, not a workspace."""
+    mains = [(w.get("repoId"), w) for w in wts if w.get("repoId") and w.get("isMainWorktree")]
+    if len(mains) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(8, len(mains))) as ex:
+            defaults = list(ex.map(lambda item: _repo_default_branch(item[1].get("path")), mains))
+    else:
+        defaults = [_repo_default_branch(w.get("path")) for _, w in mains]
     out = {}
-    for w in wts:
-        rid = w.get("repoId")
-        if not rid or not w.get("isMainWorktree"):
-            continue
-        br = _repo_default_branch(w.get("path")) or _branch_name(w)
+    for (rid, w), d in zip(mains, defaults):
+        br = d or _branch_name(w)
         if br:
             out[rid] = br
     return out
@@ -748,8 +768,9 @@ def repo_main(project):
     p = str(project or "").strip()
     if not p:
         return None
+    trust_mod = _mod("trust")
     if p.startswith(("/", "~")):
-        return trust.main_of(p)
+        return trust_mod.main_of(p)
     hit = REPO_MAIN.get(p)
     if hit and time.monotonic() - hit[0] < REPO_MAIN_TTL:
         return hit[1] or None
@@ -757,7 +778,7 @@ def repo_main(project):
     with contextlib.suppress(Exception):  # an ambiguous or unreadable registry: no in-repo playbook, fail closed
         import ade_basement
         main = ade_basement.resolve_saved(p, forge_path=p if "/" in p else None)
-    main = trust.main_of(main) if main else None
+    main = trust_mod.main_of(main) if main else None
     REPO_MAIN[p] = (time.monotonic(), main or "")
     return main
 
@@ -765,13 +786,14 @@ def repo_main(project):
 def seed_mains(projects):
     """The scan's {repoId: (forge, project)}: each local repo's main checkout, for repo_main (git's word, not the row's)."""
     now = time.monotonic()
+    trust_mod = _mod("trust")
     for rid, fp in projects.items():
         if not str(rid).startswith("/"):
             continue
         hit = REPO_MAIN.get(fp[1])
         if hit and hit[1] and now - hit[0] < REPO_MAIN_TTL:
             continue
-        main = trust.main_of(rid) or ""
+        main = trust_mod.main_of(rid) or ""
         if main or not hit or now - hit[0] >= REPO_MAIN_TTL:
             REPO_MAIN[fp[1]] = (now, main)
 
@@ -792,17 +814,18 @@ def _lifecycle_names(project):
 def _repo_lifecycle(project):
     """(path, text) of the main checkout's .greenlight/lifecycle.md when you trust it, else None. One you don't (or
     that changed since) is noted in UNTRUSTED and never read: none of its Run: commands or automerge apply."""
+    trust_mod = _mod("trust")
     main = repo_main(project)
-    snap, ok = trust.trusted(main) if main else (None, False)
+    snap, ok = trust_mod.trusted(main) if main else (None, False)
     if not snap or not snap["files"]:
         return None
     if not ok:
         UNTRUSTED[snap["repo"]] = snap
         return None
-    if trust.LIFECYCLE not in snap["files"]:
+    if trust_mod.LIFECYCLE not in snap["files"]:
         return None
     # trust reads its raw bytes: line endings as read_text gives every other lifecycle (and your copy), so all parse alike
-    return Path(snap["repo"]) / trust.LIFECYCLE, snap["files"][trust.LIFECYCLE].replace("\r\n", "\n").replace("\r", "\n")
+    return Path(snap["repo"]) / trust_mod.LIFECYCLE, snap["files"][trust_mod.LIFECYCLE].replace("\r\n", "\n").replace("\r", "\n")
 
 
 def lifecycle_source(project):
@@ -841,9 +864,10 @@ def lifecycle_file(project):
 
 
 def _repo_prompt_entry(project, kind):
+    trust_mod = _mod("trust")
     main = repo_main(project) if re.fullmatch(r"[\w-]{1,64}", str(kind or "")) else None
-    snap, ok = trust.trusted(main) if main else (None, False)
-    rel = f"{trust.PROMPTS}/{kind}.md"
+    snap, ok = trust_mod.trusted(main) if main else (None, False)
+    rel = f"{trust_mod.PROMPTS}/{kind}.md"
     if not snap or rel not in snap["files"]:
         return None
     if not ok:
@@ -867,8 +891,9 @@ def repo_prompt_file(project, kind):
 
 def warn_untrusted():
     """Ping once per repo whose committed playbook was held back this run (trust.warn dedups across runs)."""
+    trust_mod = _mod("trust")
     for snap in list(UNTRUSTED.values()):
-        trust.warn(snap, "playbook")
+        trust_mod.warn(snap, "playbook")
     UNTRUSTED.clear()
 
 
@@ -887,6 +912,96 @@ PHASE_RE = re.compile(r"\s*Phase:\s*`(define|build|verify|review|land)`")
 SECTION_RE = re.compile(r"^##[ \t]+(Rules|Checklist|Local Checks)\b[^\n]*$", re.M)
 
 
+_CACHE_LOCK = threading.Lock()
+_LIFECYCLE_CACHE: dict[tuple, tuple] = {}  # key -> (doc, [(file it was built from, its stat key)]): re-checked on every hit
+_JSON_FILE_CACHE: dict[str, tuple[tuple[str, int, int, int, int], str]] = {}
+_SCAN_CLOCK_ID: str | None = None
+
+
+def _clone_lifecycle_doc(doc):
+    out = dict(doc)
+    out["stages"] = [dict(s) for s in doc["stages"]]
+    out["options"] = dict(doc["options"])
+    for k in ("follows_base", "tracks_base"):
+        if k in doc:
+            out[k] = list(doc[k])
+    if isinstance(doc.get("base"), dict):
+        out["base"] = dict(doc["base"])
+    if isinstance(doc.get("saved"), dict):
+        saved = dict(doc["saved"])
+        if isinstance(saved.get("stages"), list):
+            saved["stages"] = [dict(s) for s in saved["stages"]]
+        if isinstance(saved.get("options"), dict):
+            saved["options"] = dict(saved["options"])
+        out["saved"] = saved
+    return out
+
+
+def clear_caches():
+    """Reset in-process stat-keyed caches (for tests and explicit invalidation)."""
+    global _SCAN_CLOCK_ID
+    with _CACHE_LOCK:
+        _LIFECYCLE_CACHE.clear()
+        _JSON_FILE_CACHE.clear()
+        _SCAN_CLOCK_ID = None
+
+
+def _file_stat_key(path):
+    if not path:
+        return None
+    try:
+        st = Path(path).stat()
+        return (str(path), *diag.stat_key(path, st))  # a same-size rewrite in one mtime tick is a new key too
+    except OSError:
+        return (str(path), 0, 0, -1)
+
+
+def _prompts_stat_key(main):
+    if not main:
+        return None
+    pdir = Path(main) / ".greenlight" / "prompts"
+    try:
+        if not pdir.is_dir():
+            return ()
+        return (_file_stat_key(pdir), tuple((f.name, _file_stat_key(f)) for f in sorted(pdir.iterdir())))
+    except OSError:
+        return None
+
+
+def _is_repo_untrusted(main):
+    if not main or not UNTRUSTED:
+        return False
+    if main in UNTRUSTED:
+        return True
+    try:
+        return str(Path(main).resolve()) in UNTRUSTED
+    except OSError:
+        return False
+
+
+def _lifecycle_cache_key(project):
+    # Every input lifecycle_doc reads: the files, trust's allowlist, and origin as _base_id knows it (its own TTL: a new
+    # remote, or git answering again after a failure, is seen within it).
+    own = _own_lifecycle(project)
+    names = _lifecycle_names(project)
+    default_lc = ROOT / "lifecycles" / "default.md"
+    bundled = next((f for f in (ROOT / "lifecycles" / n for n in names) if f.exists()), default_lc)
+    trust_mod = _mod("trust")
+    main = repo_main(project)
+    if _is_repo_untrusted(main):
+        return None
+    repo_lc = Path(main) / trust_mod.LIFECYCLE if main else None
+    repo_cfg = Path(main) / ".greenlight.json" if main else None
+    return (
+        str(STATE), str(ROOT), str(project or ""),
+        _file_stat_key(own), _file_stat_key(bundled), _file_stat_key(default_lc),
+        str(main or ""), _file_stat_key(repo_lc), _file_stat_key(repo_cfg),
+        _base_id(project, "repo") if main else None,
+        _prompts_stat_key(main), _file_stat_key(trust_mod.STORE),
+        id(trust_mod.trusted),
+    )
+
+
 def lifecycle_doc(project):
     """The lifecycle as data: {stages: [{key, req, done, run, owner?, phase?}], options, rules, checklist, local_checks, intro, file, source,
     tracks_base, tracks_src, follows_base?, base?}. A custom stage passes on `Done: `signoff``, `Done: `label=x``, or `Done: `check=x``,
@@ -894,14 +1009,29 @@ def lifecycle_doc(project):
     copy; of your copy, each still equal to its stamp), and tracks_src that base's kind (repo, bundled, default; "" for a copy
     without a stamp); restamps: its stamp's base can't be followed now and a save won't keep the stamp, so none of them follows. follows_base: those
     of them taken from its base ({file, source}) instead, because it changed since (saved: your file's own text of each)."""
+    ck = _lifecycle_cache_key(project)
+    if ck is not None:
+        with _CACHE_LOCK:
+            hit = _LIFECYCLE_CACHE.get(ck)
+        if hit is not None and all(_file_stat_key(f) == k for f, k in hit[1]):  # every file it was built from is unchanged
+            return _clone_lifecycle_doc(hit[0])
+    untrusted_before = len(UNTRUSTED)
     f, text, source = lifecycle_source(project)
     doc = _parse_lifecycle(f, text, source)
+    followed = None
     if source != "yours":
-        return doc | {"tracks_base": list(BASE_PARTS), "tracks_src": source}
-    stamp = _stamp(text)
-    doc.update(tracks_base=[], tracks_src=stamp.get("src", ""))
-    if stamp:
-        _follow_base(project, doc, stamp)
+        doc |= {"tracks_base": list(BASE_PARTS), "tracks_src": source}
+    else:
+        stamp = _stamp(text)
+        doc.update(tracks_base=[], tracks_src=stamp.get("src", ""))
+        if stamp:
+            followed = _follow_base(project, doc, stamp)
+    main = repo_main(project)
+    if ck is not None and len(UNTRUSTED) == untrusted_before and not _is_repo_untrusted(main):
+        with _CACHE_LOCK:
+            if len(_LIFECYCLE_CACHE) > 256:
+                _LIFECYCLE_CACHE.clear()
+            _LIFECYCLE_CACHE[ck] = (_clone_lifecycle_doc(doc), [(x, _file_stat_key(x)) for x in (f, followed) if x])
     return doc
 
 
@@ -1014,12 +1144,13 @@ def _follow_base(project, doc, stamp):
     if found[2] != src or stamp.get("id") != _base_id(project, found[2], found[0]):
         if src != "repo":  # a bundled file is gone
             doc["restamps"] = True
-        return  # another base: the playbook awaits your approval (the stamp is kept), or a bundled file is gone
+        return found[0]  # another base: the playbook awaits your approval (the stamp is kept), or a bundled file is gone
     base, refused = _as_saved(project, *found)  # as the stamp hashed it, so a base a save would tidy isn't "followed" unchanged
     if moved := [k for k in same if k not in refused and stamp[k] != _part_hash(base, k)]:  # the base moved since the stamp
         doc["saved"] = {k: doc[k] for k in moved}  # your file's own text of each
         doc.update({k: base[k] for k in moved}, follows_base=moved)
         doc["base"] = {"file": base["file"], "source": base["source"]}
+    return found[0]
 
 
 def stamped_lifecycle_md(project, doc, unsent=()):
@@ -1185,7 +1316,8 @@ def lifecycle_md(repo, doc):
 
 
 def lifecycle(project):
-    return Path(lifecycle_doc(project)["file"]).name, [s["key"] for s in lifecycle_doc(project)["stages"]]
+    doc = lifecycle_doc(project)
+    return Path(doc["file"]).name, [s["key"] for s in doc["stages"]]
 
 
 def split_merge(steps):
@@ -1357,12 +1489,31 @@ def resolve_repo_host(project, path=None, opts=None, check_mac=True):
     return {"mode": mode, "target": target, "needs_mac": mac, "reason": reason or ""}
 
 
-def signoffs():
-    f = STATE / "signoffs.json"
+def _read_json_dict_cached(f, kind):
     try:
-        return json.loads(f.read_text()) if f.exists() else {}
+        st = f.stat()
+    except OSError:
+        return {}
+    key = (str(f), *diag.stat_key(f, st))
+    with _CACHE_LOCK:
+        hit = _JSON_FILE_CACHE.get(kind)
+        raw = hit[1] if hit and hit[0] == key else None
+    if raw is not None:
+        return json.loads(raw)
+    try:
+        raw = f.read_text()
+        data = json.loads(raw)
     except (OSError, ValueError):
         return {}
+    if not isinstance(data, dict):
+        return {}
+    with _CACHE_LOCK:
+        _JSON_FILE_CACHE[kind] = (key, raw)
+    return data
+
+
+def signoffs():
+    return _read_json_dict_cached(STATE / "signoffs.json", "signoffs")
 
 
 VERIFY_MAX_ROUNDS = 3  # verifier fails this many times in a row on an MR: it goes to the user
@@ -1370,12 +1521,7 @@ VERIFY_MAX_ROUNDS = 3  # verifier fails this many times in a row on an MR: it go
 
 def verifications():
     """SHA-pinned verification receipts per MR: {"project#iid": {sha, verdict, round, ts, summary, evidence, defects, unproven}}."""
-    f = STATE / "verify.json"
-    try:
-        vs = json.loads(f.read_text()) if f.exists() else {}
-    except (OSError, ValueError):
-        return {}
-    return vs if isinstance(vs, dict) else {}  # torn or foreign: none, rather than a scan that dies on every MR
+    return _read_json_dict_cached(STATE / "verify.json", "verify")
 
 
 def verify_phase(verdict, stale, rnd, rec=None):
@@ -1832,31 +1978,63 @@ def release_milestone(project, forge="gitlab"):
     return ms[0]
 
 
+def _gl_mr_subfetches(project, base, mr):
+    """Fetch independent GitLab MR details (discussions, approvals, jobs, blocks), in parallel."""
+    pl = mr.get("head_pipeline") or {}
+    need_failed = pl.get("status") == "failed" and bool(pl.get("id"))
+    need_checks = bool(pl.get("id") and any(s["done"].startswith("check=") for s in lifecycle_doc(project)["stages"]))
+    need_blocks = mr.get("detailed_merge_status") == "merge_request_blocked"
+    tasks: dict[str, tuple] = {
+        "discussions": (gl_all, f"{base}/discussions"),
+        "approvals": (gl, f"{base}/approvals"),
+    }
+    if need_checks:
+        tasks["jobs"] = (gl_all, f"projects/{pid(project)}/pipelines/{pl['id']}/jobs")
+    elif need_failed:
+        tasks["failed_jobs"] = (gl_all, f"projects/{pid(project)}/pipelines/{pl['id']}/jobs?scope[]=failed")
+    if need_blocks:
+        tasks["blocks"] = (gl, f"{base}/blocks")
+    use_pool = len(tasks) > 1
+    if use_pool:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=len(tasks)) as ex:
+            futs = {k: ex.submit(fn, arg) for k, (fn, arg) in tasks.items()}
+            res = {k: f.result() for k, f in futs.items()}
+    else:
+        res = {k: fn(arg) for k, (fn, arg) in tasks.items()}
+    return res, need_failed, need_checks
+
+
 def mr_details(project, iid, forge="gitlab"):
     if forge == "github":
         return gh_pr(project, iid)
     base = f"projects/{pid(project)}/merge_requests/{iid}"
     mr = gl(base)
     if mr["state"] == "opened":
-        mr["_discussions"] = gl_all(f"{base}/discussions")
-        ap = gl(f"{base}/approvals")
+        res, need_failed, need_checks = _gl_mr_subfetches(project, base, mr)
+        mr["_discussions"] = res["discussions"]
+        ap = res["approvals"]
         mr["_approved_by"] = [a["user"]["username"] for a in ap.get("approved_by", [])]
         mr["_approvals_required"] = ap.get("approvals_required") or 0
         mr["_approvals_left"] = ap.get("approvals_left") or 0
         mr["_can_approve"] = ap.get("user_can_approve", True)  # False when my commits are in it
-        mine = [n for d in mr["_discussions"] for n in d["notes"] if n["author"]["username"] == ME and (n.get("position") or {}).get("head_sha")]
+        me = _me()
+        mine = [n for d in mr["_discussions"] for n in d["notes"] if n["author"]["username"] == me and (n.get("position") or {}).get("head_sha")]
         # ponytail: the head your newest diff comment saw, and its merge-base with the target; an approval or a plain comment carries no sha
         pos = max(mine, key=lambda n: n["created_at"])["position"] if mine else {}
         mr["_reviewed_sha"], mr["_reviewed_base"] = pos.get("head_sha"), pos.get("base_sha")
-        pl = mr.get("head_pipeline") or {}
-        if pl.get("status") == "failed":  # the Fix CI prompt's {failed_jobs}
+        if "jobs" in res:
+            all_jobs = res["jobs"]
+            if need_failed:
+                mr["_failed_jobs"] = [{"name": j["name"], "stage": j["stage"], "url": j["web_url"], "id": j.get("id")}
+                                      for j in all_jobs if j.get("status") == "failed" and not j.get("allow_failure")]
+            if need_checks:
+                mr["_checks"] = [{"name": j["name"], "stage": j.get("stage") or "", "status": j["status"]} for j in all_jobs]
+        elif "failed_jobs" in res:
             mr["_failed_jobs"] = [{"name": j["name"], "stage": j["stage"], "url": j["web_url"], "id": j.get("id")}
-                                  for j in gl_all(f"projects/{pid(project)}/pipelines/{pl['id']}/jobs?scope[]=failed") if not j.get("allow_failure")]
-        if pl.get("id") and any(s["done"].startswith("check=") for s in lifecycle_doc(project)["stages"]):
-            mr["_checks"] = [{"name": j["name"], "stage": j.get("stage") or "", "status": j["status"]}
-                             for j in gl_all(f"projects/{pid(project)}/pipelines/{pl['id']}/jobs")]
-        if mr.get("detailed_merge_status") == "merge_request_blocked":  # depends on other MRs: name the open ones
-            mr["_blocked_by"] = [b["blocking_merge_request"]["iid"] for b in gl(f"{base}/blocks")
+                                  for j in res["failed_jobs"] if not j.get("allow_failure")]
+        if "blocks" in res:  # depends on other MRs: name the open ones
+            mr["_blocked_by"] = [b["blocking_merge_request"]["iid"] for b in res["blocks"]
                                  if b["blocking_merge_request"]["state"] == "opened"]
     return mr
 
@@ -2066,11 +2244,12 @@ def branch_exists(forge, project, branch):
 def cascade_of(r, mr, ctx):
     """My open MR's place in a stack: mr["_cascade"] (stacks.py's phase, for stack_step) and r["stack"] (the row's rollup).
     ctx: this scan's stack graph and helpers (scan() builds it); a cascade's start or end goes in ctx["changes"]."""
+    stacks_mod = _mod("stacks")
     forge, proj, default, base = r["forge"], r["project"], mr.get("_default_branch"), mr.get("target_branch")
-    k = stacks.key(forge, proj, mr["iid"])
+    k = stacks_mod.key(forge, proj, mr["iid"])
     edge = ctx["edges"].get(k)
     lookup = lambda n: mr_state(forge, proj, n)
-    got, change = stacks.phase(mr, edge, stacks.cycle_of(ctx["graph"], k) if k in ctx["cycles"] else None, lookup)
+    got, change = stacks_mod.phase(mr, edge, stacks_mod.cycle_of(ctx["graph"], k) if k in ctx["cycles"] else None, lookup)
     if got is None and change is False and default and base and base != default and not mr.get("_base_mr"):
         # it targets a branch no open MR comes from: the parent we remember left, or (its branch deleted) the newest MR
         # from that branch did. A long-lived branch someone once merged from (develop) is never taken for a parent.
@@ -2078,13 +2257,13 @@ def cascade_of(r, mr, ctx):
         alive = branch_exists(forge, proj, base)
         parent = edge["parent"] if known else ctx["by_branch"](r, base) if alive is False else None
         hit = lookup(parent) if parent and parent != mr["iid"] else None
-        target = hit and hit.get("state") == "merged" and stacks.resolve_target(
+        target = hit and hit.get("state") == "merged" and stacks_mod.resolve_target(
             hit.get("target") or (edge or {}).get("parent_target") or default, default, lambda b: (proj, b) in ctx["open"],
             lambda b: (n := ctx["by_branch"](r, b)) and lookup(n))
-        got, change = stacks.stranded(mr, edge, parent, hit, target or default)
+        got, change = stacks_mod.stranded(mr, edge, parent, hit, target or default)
         if got:
             got["branch_alive"] = alive is not False
-    if got and got["phase"] == "rebase" and not stacks.needs_rebase(mr, repo_merge_method(proj)):
+    if got and got["phase"] == "rebase" and not stacks_mod.needs_rebase(mr, repo_merge_method(proj)):
         got, change = None, None  # a plain merge kept the parent's commits: nothing to drop
     if change is not False:
         ctx["changes"].append((k, change))
@@ -2123,7 +2302,7 @@ def stack_step(ws, mr):
     if not auto:
         return None  # rebase phase without auto_stack: the lifecycle as usual (a conflict still asks for a rebase)
     rebase = ["gh", "pr", "update-branch", str(iid), "-R", proj, "--rebase"] if github else ["glab", "mr", "rebase", str(iid), "-R", proj]
-    if hold := stacks.human_hold(mr, ME, repo_bot(proj)):
+    if hold := _mod("stacks").human_hold(mr, _me(), repo_bot(proj)):
         return "me", (f"{pref} merged and this now targets {target}: the cascade rebase force-pushes, which resets {hold}. "
                       "Rebase it now?"), rebase
     onto = f"git rebase --onto origin/{target} {c['parent_sha'][:12]}" if c.get("parent_sha") else f"git rebase origin/{target}"
@@ -2208,7 +2387,8 @@ def gh_pr(project, number):
     d = json.loads(run(["gh", "api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"n={number}",
                         "-f", f"query={GH_PR_QUERY}"], timeout=45, tries=3))["data"]
     me, repo, p = d["viewer"]["login"], d["repository"], d["repository"]["pullRequest"]
-    user = lambda u: {"username": ME if (u or {}).get("login") == me else (u or {}).get("login") or "ghost",
+    gl_me = _me()
+    user = lambda u: {"username": gl_me if (u or {}).get("login") == me else (u or {}).get("login") or "ghost",
                       "login": (u or {}).get("login") or "ghost", "avatar_url": (u or {}).get("avatarUrl")}
     roll = ((p["commits"]["nodes"] or [{}])[0].get("commit") or {}).get("statusCheckRollup")
     pipeline = roll and GH_ROLLUP.get(roll["state"], "failed")
@@ -2277,7 +2457,7 @@ def unresolved(mr):
 def awaiting_me(d):
     """An unresolved thread whose last word isn't mine: whoever spoke last, a person or the review bot,
     waits on a fix or a reply. Only my note (a reply, or GitLab's note for my push to the line) hands it back."""
-    return d["notes"][-1]["author"]["username"] != ME
+    return d["notes"][-1]["author"]["username"] != _me()
 
 
 def thread_line(d):
@@ -2416,7 +2596,8 @@ def intents(ws, mr=None):
     text = said(ws, mr or {})
     out = {"is_held": bool(HOLD_RE.search(text)), "stay_draft": bool(KEEP_DRAFT_RE.search(text)),
            "is_parked": bool(PARKED_RE.search(text)), "revisit_date": (m := REVISIT_RE.search(text)) and m[1]}
-    model_on = decide.configured() != "local"
+    decide_mod = _mod("decide")
+    model_on = decide_mod.configured() != "local"
     prior = ws.get("_revisit") or {}
     if model_on and not out["revisit_date"] and prior.get("text") == text:
         out["revisit_date"] = prior.get("date")
@@ -2425,7 +2606,7 @@ def intents(ws, mr=None):
     if text.strip() and model_on:
         asked = {k: {"type": "bool", "question": q, "context": "The goal a user wrote for a coding workspace; a PR/MR title in it is a name, not an instruction."}
                  for k, (q, _) in INTENTS.items() if not out.get("revisit_date" if k == "revisit" else k)}
-        got = decide.batch(text, asked) if asked else {}
+        got = decide_mod.batch(text, asked) if asked else {}
         for k, a in got.items():
             if a["provider"] != "local" and a["prob"] >= INTENTS[k][1]:
                 if k == "revisit":
@@ -2471,8 +2652,9 @@ def _full_send_may_merge(ws, mr, proj, checks):
     if not default or mr.get("target_branch") != default:
         return False
     main = repo_main(proj)
-    snap, ok = trust.trusted(main) if main else (None, False)
-    return not (snap and not ok and trust.LIFECYCLE in (snap.get("files") or {}))
+    trust_mod = _mod("trust")
+    snap, ok = trust_mod.trusted(main) if main else (None, False)
+    return not (snap and not ok and trust_mod.LIFECYCLE in (snap.get("files") or {}))
 
 
 def _check_custom(step, mr, ws):
@@ -2604,7 +2786,7 @@ def check(step, mr, ws, milestone):
         auto_approval = "automerge" in opts and bool(checks)
         bot = repo_bot(proj)
         via = ""  # " (full send)" when the merge is greenlight's only because the workspace is in full send (guard_merge rechecks it)
-        if st == "mergeable" and repo_human_approval(opts) and not set(mr.get("_approved_by", [])) - {ME, bot}:
+        if st == "mergeable" and repo_human_approval(opts) and not set(mr.get("_approved_by", [])) - {_me(), bot}:
             full = _full_send_may_merge(ws, mr, proj, checks)
             if not auto_approval:
                 # require_human_approval means "a human signs off": a reviewer where the forge requires one, else you, by
@@ -2684,16 +2866,17 @@ def evaluate(ws, mr, milestone):
                     return _step_result(ws["project"], step, hit, name)
         return {"step": "freeform", "owner": "agent", "action": f"work toward goal: {ws['goal']}"}
     pre, post = split_merge(steps)
-    if mr["state"] == "merged" and mr["author"]["username"] == ME:
+    me = _me()
+    if mr["state"] == "merged" and mr["author"]["username"] == me:
         for step in post:  # your own steps after the merge (deploy, verify): signoff/label/check only, the MR is done
             if step not in BUILTIN and (hit := check(step, mr, ws, milestone)):
                 return _step_result(ws["project"], step, hit, name)
     if mr["state"] in ("merged", "closed"):
         return {"step": "done", "owner": "done", "action": f"MR {mr['state']}: cleanup.py removes it"}
-    if mr["author"]["username"] != ME:
-        if ME in mr.get("_approved_by", []):
+    if mr["author"]["username"] != me:
+        if me in mr.get("_approved_by", []):
             return {"step": "done", "owner": "done", "action": "approved by me: remove workspace"}
-        mine = [d for d in unresolved(mr) if d["notes"][0]["author"]["username"] == ME]
+        mine = [d for d in unresolved(mr) if d["notes"][0]["author"]["username"] == me]
         if not mine and not mr.get("_can_approve", True):
             return {"step": "review", "owner": "reviewers", "action": "your commits are in it: you can't approve, waiting on others"}
         if not mine:
@@ -2710,11 +2893,66 @@ def evaluate(ws, mr, milestone):
             "lifecycle": name}
 
 
+_SCAN_BRANCH_INFO = threading.local()
+
+
+def _batch_repo_branch_info(rows):
+    """Per-repo batched git config + for-each-ref for lookup_branch() and upstream_gone() during a scan."""
+    repo_sample: dict[str, str] = {}
+    for r in rows:
+        rid, path = r.get("repo_id"), r.get("path") or ""
+        if rid and path and rid not in repo_sample and os.path.isdir(path):
+            repo_sample[rid] = path
+    if not repo_sample:
+        return {}
+
+    def _one_repo(item):
+        rid, path = item
+        upstreams: dict[str, str] = {}
+        gone: dict[str, bool] = {}
+        try:
+            cfg = subprocess.run(
+                ["git", "-C", path, "config", "--get-regexp", r"^branch\..*\.merge$"],
+                capture_output=True, text=True, timeout=15,
+            )
+            if cfg.returncode in (0, 1):
+                for line in cfg.stdout.splitlines():
+                    k, _, v = line.partition(" ")
+                    if k.startswith("branch.") and k.endswith(".merge"):
+                        upstreams[k[7:-6]] = v.strip().removeprefix("refs/heads/")
+            refs = subprocess.run(
+                ["git", "-C", path, "for-each-ref", "--format=%(refname:short)\t%(upstream:track)", "refs/heads/"],
+                capture_output=True, text=True, timeout=15,
+            )
+            if refs.returncode == 0:
+                for line in refs.stdout.splitlines():
+                    br, _, track = line.partition("\t")
+                    if br:
+                        gone[br] = track.strip() == "[gone]"
+        except (OSError, subprocess.SubprocessError):
+            return rid, None
+        return rid, (upstreams, gone)
+
+    items = list(repo_sample.items())
+    if len(items) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(8, len(items))) as ex:
+            results = list(ex.map(_one_repo, items))
+    else:
+        results = [_one_repo(items[0])]
+    return {rid: data for rid, data in results if data is not None}
+
+
 def upstream_gone(r):
     """The branch was pushed and its remote branch has since been deleted (as of the checkout's last `fetch --prune`,
     which cleanup.py runs). Merged or abandoned on the forge: either way the change is over."""
     if not os.path.isdir(r["path"]):
         return False
+    cache = getattr(_SCAN_BRANCH_INFO, "by_repo", None)
+    if cache and (entry := cache.get(r.get("repo_id"))):
+        gone_map = entry[1]
+        if r["branch"] in gone_map:
+            return gone_map[r["branch"]]
     p = subprocess.run(["git", "-C", r["path"], "for-each-ref", "--format=%(upstream:track)", f"refs/heads/{r['branch']}"],
                        capture_output=True, text=True)
     return p.stdout.strip() == "[gone]"
@@ -2727,7 +2965,11 @@ def lookup_branch(r):
     commits). No upstream, or not local: its own name, trusted as always."""
     if not os.path.isdir(r.get("path") or ""):
         return r["branch"], True
-    upstream = ade_common.git(r["path"], "config", f"branch.{r['branch']}.merge").removeprefix("refs/heads/")
+    cache = getattr(_SCAN_BRANCH_INFO, "by_repo", None)
+    if cache and (entry := cache.get(r.get("repo_id"))):
+        upstream = entry[0].get(r["branch"], "")
+    else:
+        upstream = ade_common.git(r["path"], "config", f"branch.{r['branch']}.merge").removeprefix("refs/heads/")
     if upstream and upstream in (r.get("_base_branch") or _repo_default_branch(r["path"]), "main", "master"):
         return r["branch"], upstream == r["branch"]
     return upstream or r["branch"], True  # no upstream (or not a checkout git can read): its own name, as always
@@ -2892,7 +3134,7 @@ def optional_offer(said):
     list can't see ("As a bonus, I can add a chart or a table. Which would you prefer?"); no answer keeps the hold. Real Haiku
     (verify of 1ebc9df5): such offers 0.85-0.94, choices the work waits on 0.04-0.40 over four draws of the weighed essay."""
     try:
-        r = decide.bool(said[-1000:], REPLY_OPTIONAL_Q)
+        r = _mod("decide").bool(said[-1000:], REPLY_OPTIONAL_Q)
     except Exception:
         return False
     return r.get("provider") != "local" and r.get("prob", 0) >= SURE
@@ -2912,7 +3154,7 @@ def reply_ask(ag):
         # says (real Haiku read a long weighed "either works" ending "milliseconds or seconds?" as no, 0.40); an optional
         # extra after finished work goes on to REPLY_Q, so it holds only on that yes
     try:
-        r = decide.bool(said[-1000:], REPLY_Q)  # its end: 3000 chars of a weighed "either works" read as no (0.04) where 1000 read yes (0.85)
+        r = _mod("decide").bool(said[-1000:], REPLY_Q)  # its end: 3000 chars of a weighed "either works" read as no (0.04) where 1000 read yes (0.85)
     except Exception:  # no model answer: the reply stays a plain "done", as before
         return ""
     # a reply that ends on a question needs only the model's yes (a long one scored 0.65 while it waited on a choice);
@@ -3207,41 +3449,66 @@ def _outage_class(classes):
     return "auth" if "auth" in classes else next(c for c in classes if c in FORGE_OUTAGE_CLASSES)
 
 
+def _list_one_project(pair):
+    forge, proj = pair
+    open_by_branch: dict = {}
+    closes: dict = {}
+    listed: dict = {}
+    try:
+        if forge == "github":
+            for pr in gh_open_prs(proj):
+                open_by_branch[(proj, pr["headRefName"])] = pr["number"]
+                listed[(proj, pr["number"])] = pr
+                for i in pr.get("closingIssuesReferences") or []:
+                    closes.setdefault((proj, i["number"]), pr["number"])
+        else:
+            for m in gl_all(f"projects/{pid(proj)}/merge_requests?state=opened"):
+                open_by_branch[(proj, m["source_branch"])] = m["iid"]
+                listed[(proj, m["iid"])] = m
+    except Exception as e:  # noqa: BLE001 - one project's outage must not blank every other project's rows
+        cls = getattr(e, "_gl_class", None) or ("timeout" if isinstance(e, subprocess.TimeoutExpired) else
+                                                "other" if getattr(e, "_gl_tool", None) in FORGE_TOOLS else
+                                                "local")  # a code bug or bad output here: asked at once
+        return pair, open_by_branch, closes, listed, None, cls, e
+    try:
+        milestone = release_milestone(proj, forge) if "milestone" in lifecycle(proj)[1] else None
+    except Exception:
+        milestone = None
+    return pair, open_by_branch, closes, listed, milestone, None, None
+
+
 def list_projects(pairs, notify=False, strict=False):
     """One open-MR/PR listing per (forge, project), plus each one's release milestone. A project whose listing fails is
     recorded in `failed` ({(forge, project): class}), not fatal: the scan keeps going and that project's rows keep their last
     good state, flagged `_stale_forge` (or, for a lasting failure, an error row). When every listing fails it raises if the
     forge looks down (an outage class: auth, network, 429, 5xx, timeout, missing tool) or when `strict` (a one-workspace
     scan, e.g. the push gate's); a full scan where every repo 404s shows per-row errors instead."""
+    ordered = sorted(pairs)
+    use_pool = len(ordered) > 1
+    if use_pool:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(8, len(ordered))) as ex:
+            results = list(ex.map(_list_one_project, ordered))
+    else:
+        results = [_list_one_project(p) for p in ordered]
     open_by_branch: dict = {}
     closes: dict = {}
     milestones: dict = {}
     listed: dict = {}
     failed: dict = {}
     errors: dict = {}
-    for forge, proj in sorted(pairs):
-        try:
-            if forge == "github":
-                for pr in gh_open_prs(proj):
-                    open_by_branch[(proj, pr["headRefName"])] = pr["number"]
-                    listed[(proj, pr["number"])] = pr
-                    for i in pr.get("closingIssuesReferences") or []:
-                        closes.setdefault((proj, i["number"]), pr["number"])
-            else:
-                for m in gl_all(f"projects/{pid(proj)}/merge_requests?state=opened"):
-                    open_by_branch[(proj, m["source_branch"])] = m["iid"]
-                    listed[(proj, m["iid"])] = m
-        except Exception as e:  # noqa: BLE001 - one project's outage must not blank every other project's rows
-            failed[(forge, proj)] = getattr(e, "_gl_class", None) or ("timeout" if isinstance(e, subprocess.TimeoutExpired) else
-                                                                      "other" if getattr(e, "_gl_tool", None) in FORGE_TOOLS else
-                                                                      "local")  # a code bug or bad output here: asked at once
-            errors[(forge, proj)] = e
-            diag.event("forge_listing", forge=forge, ok=False, msg_class=failed[(forge, proj)])
+    for pair, ob, cl, ls, ms, fail_cls, err in results:
+        forge, proj = pair
+        if fail_cls is not None:
+            failed[pair] = fail_cls
+            errors[pair] = err
+            diag.event("forge_listing", forge=forge, ok=False, msg_class=fail_cls)
             continue
-        try:
-            milestones[proj] = release_milestone(proj, forge) if "milestone" in lifecycle(proj)[1] else None
-        except Exception:
-            milestones[proj] = None
+        open_by_branch.update(ob)
+        for ck, cv in cl.items():
+            closes.setdefault(ck, cv)
+        listed.update(ls)
+        milestones[proj] = ms
     if notify and pairs:
         _sync_forge_outage_pings(pairs, failed)
     down = [c for c in failed.values() if c in FORGE_OUTAGE_CLASSES]
@@ -3274,8 +3541,9 @@ def stale_forge_row(r, prev, cls, roster=None, reason=None, since=None, down=Fal
         action = reason or f"greenlight couldn't list this repo's {what}" + (
             f" ({cls})" if cls not in STALE_CLOCK_CLASSES else "") + "; it tries again on the next scan"
         out["next"] = {"step": "error", "owner": "me", "action": action}
-        out["life"] = lifestage.now(lifestage.place(out), r["agent"]["state"], False, lifestage.block_of(out, roster or {}),
-                                    r["agent"].get("asking"))
+        ls = _mod("lifestage")
+        out["life"] = ls.now(ls.place(out), r["agent"]["state"], False, ls.block_of(out, roster or {}),
+                             r["agent"].get("asking"))
     now = int(time.time())
     out["_stale_since"] = since or now
     out["_stale_seen"] = now  # the scan that last saw it failing (an idle gap restarts the clock)
@@ -3498,9 +3766,18 @@ def scan(save=True, workspace=None, reuse=True, _backfill_retries=0, flight_wait
 def _scan_inputs():
     """Orca's live worktrees, the forge project of each repo, and each worktree's terminals."""
     wts = orca("worktree", "ps", "--limit", "10000")["worktrees"]
-    full = {w["id"]: w for w in orca("worktree", "list", "--limit", "10000")["worktrees"]}
+    native = ade.is_native()
+    if native and all("id" in w and "projectId" in w for w in wts):
+        full = {w["id"]: w for w in wts}
+    else:
+        full = {w["id"]: w for w in orca("worktree", "list", "--limit", "10000")["worktrees"]}
     terminals: dict = {}
-    for t in orca("terminal", "list", "--limit", "10000")["terminals"]:
+    if native:
+        import ade_basement
+        term_list = ade_basement.terminals(paths=[w["path"] for w in wts if w.get("path")])
+    else:
+        term_list = orca("terminal", "list", "--limit", "10000")["terminals"]
+    for t in term_list:
         terminals.setdefault(t["worktreeId"], []).append(t)
     projects = {w["repoId"]: fp for w in full.values() if (fp := forge_project(w.get("projectId")))}
     seed_mains(projects)
@@ -3588,7 +3865,7 @@ def mr_summary(r, mr):
     """last.json's projection of a forge MR (the raw `_discussions` etc. stay out of it)."""
     return {k: mr.get(k) for k in ("iid", "web_url", "title", "state", "draft", "updated_at")} | {
         "ref": ref(r["forge"], mr["iid"]), "forge": r["forge"],
-        "author": mr["author"].get("login") or mr["author"]["username"], "role": "author" if mr["author"]["username"] == ME else "review",
+        "author": mr["author"].get("login") or mr["author"]["username"], "role": "author" if mr["author"]["username"] == _me() else "review",
         "fork": bool(mr.get("fork")) or (bool(mr.get("source_project_id")) and bool(mr.get("target_project_id"))
                                          and mr["source_project_id"] != mr["target_project_id"]),
         # Basement card byline: forge avatars, username on hover
@@ -3627,10 +3904,12 @@ class RowScanner:
         """After keep() accepted this scan: only an accepted scan moves the stack graph and the campaigns on (a stale one
         never re-pins a cascade)."""
         if ctx := self.stack_ctx:
-            stacks.update(lambda d: stacks.observe(stacks.apply(d, ctx["changes"]), ctx["listing"], ctx["scanned"]))
+            stacks_mod = _mod("stacks")
+            stacks_mod.update(lambda d: stacks_mod.observe(stacks_mod.apply(d, ctx["changes"]), ctx["listing"], ctx["scanned"]))
         if self.campaigns and self.campaigns[0]["campaigns"]:
             _, rows, prev_list = self.campaigns
-            campaigns.update(lambda d: campaigns.sync_closed(campaigns.mark_merged(d, self.newly_merged), rows, prev_list))
+            camps_mod = _mod("campaigns")
+            camps_mod.update(lambda d: camps_mod.sync_closed(camps_mod.mark_merged(d, self.newly_merged), rows, prev_list))
 
     def closing(self, r, issue):
         """The open MR/PR that closes issue N ("Merge MR for #N")."""
@@ -3672,11 +3951,12 @@ class RowScanner:
             return None  # an older finished PR from a reused branch name, not this workspace's work
         if mr.get("_default_branch") and mr.get("target_branch") != mr["_default_branch"]:
             mr["_base_mr"] = self.open_by_branch.get((r["project"], mr["target_branch"]))  # stacked: the PR its base comes from
-        if self.stack_ctx and mr.get("state") == "opened" and mr["author"]["username"] == ME:
+        if self.stack_ctx and mr.get("state") == "opened" and mr["author"]["username"] == _me():
             cascade_of(r, mr, self.stack_ctx | {"by_branch": self.by_branch})
         return mr
 
     def one(self, r):
+        ls = _mod("lifestage")
         try:
             mr = self.find_mr(r)
             if not r.get("_base_branch") and (mr or {}).get("_default_branch"):
@@ -3691,7 +3971,7 @@ class RowScanner:
             r["branch_gone"] = not mr and upstream_gone(r)
             r["next"] = evaluate(r, mr, self.milestones.get(r["project"]))
             r["_base_next"] = r["next"].copy()  # agent overlay may append failover instructions to the visible action
-            life = lifestage.place(r)  # before the overlay: who the step itself is waiting on
+            life = ls.place(r)  # before the overlay: who the step itself is waiting on
             agent_overlay(r, self.terminals)
         except Exception as e:
             retryable, cls = _retryable_forge_error(e)
@@ -3708,24 +3988,25 @@ class RowScanner:
             r["mr"], r["next"] = None, {"step": "error", "owner": "me",
                                         "action": f"greenlight couldn't evaluate{f' ({kind})' if kind else ''}: {why}"[:300]}
             r["_stale_lasting"] = True  # won't clear by itself: asked even when the card had an MR (_mr_inconclusive)
-            life = lifestage.place(r)
-        r["life"] = lifestage.now(life, r["agent"]["state"], "logged out" in r["next"].get("action", ""), lifestage.block_of(r, self.roster),
-                                   r["agent"].get("asking"))
+            life = ls.place(r)
+        r["life"] = ls.now(life, r["agent"]["state"], "logged out" in r["next"].get("action", ""), ls.block_of(r, self.roster),
+                           r["agent"].get("asking"))
         return r
 
 
 def stack_context(listed, failed, pairs):
     """This scan's stack graph from the open listings (listed: {(project, iid): PR/MR}); a project whose listing failed
     is left out of `scanned`, so its remembered edges are never pruned on a blip."""
+    stacks_mod = _mod("stacks")
     listing: list[dict] = []
     for (proj, iid), m in listed.items():
         gh_pr = "headRefName" in m
         listing.append({"forge": "github" if gh_pr else "gitlab", "project": proj, "iid": iid,
                         "source": m.get("headRefName" if gh_pr else "source_branch"),
                         "target": m.get("baseRefName" if gh_pr else "target_branch"), "sha": m.get("headRefOid" if gh_pr else "sha")})
-    graph = stacks.parents(listing)
-    _, depth, cycles = stacks.order(graph)
-    return {"graph": graph, "depth": depth, "cycles": cycles, "edges": stacks.load()["edges"], "listing": listing,
+    graph = stacks_mod.parents(listing)
+    _, depth, cycles = stacks_mod.order(graph)
+    return {"graph": graph, "depth": depth, "cycles": cycles, "edges": stacks_mod.load()["edges"], "listing": listing,
             "open": {(m["project"], m["source"]) for m in listing}, "changes": [],
             "scanned": {(forge, proj) for forge, proj in pairs if (forge, proj) not in failed}}
 
@@ -3748,17 +4029,33 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
         if p and p.get("goal") == r["goal"] and p.get("comment") == r["comment"] and p.get("_revisit"):
             r["_revisit"] = p["_revisit"]
     prev_list = list(prev_rows.values())
-    camps = campaigns.load()
-    campaigns.annotate(rows, camps, prev_list)  # r["_campaign"]: a member's merge waits on its upstream ones
+    camps_mod = _mod("campaigns")
+    camps = camps_mod.load()
+    camps_mod.annotate(rows, camps, prev_list)  # r["_campaign"]: a member's merge waits on its upstream ones
     down = down_forges({(r["forge"], r["project"]) for r in rows}, failed)
     stale = [stale_forge_row(r, _carry_forward(p, cls, d), cls, scanner.roster, since=_alone_since(p, d), down=d)
              for r in rows if (cls := failed.get((r["forge"], r["project"])))
              for p, d in [(prev_rows.get(r["id"]), r["forge"] in down)]]
-    with ThreadPoolExecutor(8) as ex:
-        rows = list(ex.map(scanner.one, [r for r in rows if (r["forge"], r["project"]) not in failed])) + stale
+    live_rows = [r for r in rows if (r["forge"], r["project"]) not in failed]
+    branch_cache = _batch_repo_branch_info(live_rows) if len(live_rows) > 1 else {}
+
+    def _eval_one(r):
+        prev_cache = getattr(_SCAN_BRANCH_INFO, "by_repo", None)
+        _SCAN_BRANCH_INFO.by_repo = branch_cache
+        try:
+            return scanner.one(r)
+        finally:
+            _SCAN_BRANCH_INFO.by_repo = prev_cache
+
+    if len(live_rows) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(min(8, len(live_rows))) as ex:
+            rows = list(ex.map(_eval_one, live_rows)) + stale
+    else:
+        rows = [_eval_one(r) for r in live_rows] + stale
     after_holds(rows, prev_list)  # a one-workspace scan (a micro-tick) sees #N in the last full scan's rows
     asking_holds(rows)
-    scanner.newly_merged = campaigns.rollup(rows, camps, prev_list)  # r["campaign"]: its campaign's progress and its place in it
+    scanner.newly_merged = camps_mod.rollup(rows, camps, prev_list)  # r["campaign"]: its campaign's progress and its place in it
     scanner.campaigns = (camps, rows, prev_list)
     return rows
 
@@ -3891,7 +4188,7 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
     mr_cache = MrCache(full_scan=only is None, force_refresh=fresh or only is not None)
     prev, prev_rows = _previous_scan()
     scanner = RowScanner((open_by_branch, closes, milestones, listed), mr_cache, backfills, terminals,
-                         lifestage.blocks(), save, prev_rows=prev_rows)  # blocks(): MRs someone is waiting on me for
+                         _mod("lifestage").blocks(), save, prev_rows=prev_rows)  # blocks(): MRs someone is waiting on me for
     scanner.stack_ctx = stack_context(listed, failed, pairs)
     rows = _evaluate_rows(rows, prev_rows, failed, scanner)
     mr_cache.save(prune=only is None, spare=failed)
@@ -3932,20 +4229,29 @@ def save_followups(rows, prune_candidates):
                 backfills_write_unlocked(current)
     for r in rows:
         if r.get("_goal_backfill") and (r.get("mr") or {}).get("ref"):
-            decisions.backfilled_goal(r["id"], r["mr"]["ref"], r["goal"], r.get("project"), r.get("forge"))
+            _mod("decisions").backfilled_goal(r["id"], r["mr"]["ref"], r["goal"], r.get("project"), r.get("forge"))
     warn_untrusted()  # a committed playbook held back for want of your approval: ask once
 
 
 def scan_clock_id():
     """Identify a boot so monotonic scan starts are comparable across processes, not across reboots."""
-    try:
-        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-    except OSError:
+    global _SCAN_CLOCK_ID
+    if _SCAN_CLOCK_ID is not None:
+        return _SCAN_CLOCK_ID
+    with _CACHE_LOCK:
+        if _SCAN_CLOCK_ID is not None:
+            return _SCAN_CLOCK_ID
         try:
-            return subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True, text=True,
-                                  timeout=2, check=True).stdout.strip() or "unknown"
-        except (OSError, subprocess.SubprocessError):
-            return "unknown"
+            cid = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        except OSError:
+            try:
+                cid = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True, text=True,
+                                     timeout=2, check=True).stdout.strip() or "unknown"
+            except (OSError, subprocess.SubprocessError):
+                cid = "unknown"
+        if cid != "unknown":
+            _SCAN_CLOCK_ID = cid
+        return cid
 
 
 def keep(result, expected_backfill_revision=ANY_BACKFILL_REVISION):
@@ -3981,7 +4287,7 @@ def keep(result, expected_backfill_revision=ANY_BACKFILL_REVISION):
                         merged["mr"] = mr | {"state": "merged"}
                         if "next" in patch["row"]:
                             merged["next"] = patch["row"]["next"]
-                        merged["life"] = lifestage.place(merged) if patch.get("request") else patch["row"].get("life", merged.get("life"))
+                        merged["life"] = _mod("lifestage").place(merged) if patch.get("request") else patch["row"].get("life", merged.get("life"))
                         rows[i] = merged
             result = result | {"rows": rows, "scan_started_ns": previous_started, "dashboard_merges": patches,
                                "dashboard_base_started_ns": previous.get("dashboard_base_started_ns", previous_started),
@@ -4060,10 +4366,11 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False):
     A kind autonomy.py knows gets its proposal (tier 1: answered for you and returned as {"auto": option, "id": audit id};
     tier 2: preselected in the app). proactive: only when autonomy.gate() lets it interrupt; held: returns {"held": gate}.
     ask: always ask, no proposal (an undo asking again)."""
+    decisions_mod, autonomy_mod = _mod("decisions"), _mod("autonomy")
     if not ask and key:
         # Recover a committed auto answer whose outbox append failed, without making another decision.
-        records = {r["id"]: r for r in decisions.load()}
-        for a in reversed(autonomy.audit_log()):
+        records = {r["id"]: r for r in decisions_mod.load()}
+        for a in reversed(autonomy_mod.audit_log()):
             r = records.get(a.get("record"))
             if (a.get("act") == "auto" and not a.get("undone") and not a.get("cancelled") and a.get("key") == key and a.get("text") == text
                     and a.get("ts", 0) > time.time() - FLAP and r and r.get("answer_via") == "auto"):
@@ -4086,27 +4393,27 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False):
     mine = [names.get(key, key)] if key and not key.startswith("@") else []
     display_ws = list(dict.fromkeys(mine + [names.get(w, w) for w in raw_ws]))
     decision_ws = list(dict.fromkeys(([key] if key and not key.startswith("@") else []) + raw_ws))
-    slug = decisions.slug(kind) if kind else None
+    slug = decisions_mod.slug(kind) if kind else None
     if proactive and not slug:
         kind = slug = "proactive"
-    if proactive or slug in autonomy.PROACTIVE:
+    if proactive or slug in autonomy_mod.PROACTIVE:
         try:
-            g = autonomy.gate(slug or "proactive", text)
+            g = autonomy_mod.gate(slug or "proactive", text)
         except Exception as e:  # a broken gate never swallows a question
             print(f"autonomy: {e}", file=sys.stderr)
             g = {"ok": True}
         if not g["ok"]:
-            autonomy.audit({"act": "held", "kind": g["kind"], "score": g["score"], "threshold": g["threshold"], "text": text, "key": key})
+            autonomy_mod.audit({"act": "held", "kind": g["kind"], "score": g["score"], "threshold": g["threshold"], "text": text, "key": key})
             print(f"held: {g['kind']} scores {g['score']} < {g['threshold']} (acted on {g['acted']}, dismissed {g['dismissed']}, "
                   f"{g['waiting']} waiting); nothing sent")
             return {"held": g}
     fs = _full_send_of(decision_ws) if slug and not ask else None
-    prop = None if ask or not slug else autonomy.quiet_propose(slug, text, full_send=fs and fs[1])
+    prop = None if ask or not slug else autonomy_mod.quiet_propose(slug, text, full_send=fs and fs[1])
     ev = {"text": text} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {})
     if prop and prop["tier"] == 1:
-        rid = decisions.asked(text, "ping", key, decision_ws, kind, proposal=prop)
+        rid = decisions_mod.asked(text, "ping", key, decision_ws, kind, proposal=prop)
         try:
-            a = autonomy.act(rid, prop, text, key, display_ws)
+            a = autonomy_mod.act(rid, prop, text, key, display_ws)
         except Exception as e:  # couldn't log it: ask instead
             print(f"autonomy: {e}", file=sys.stderr)
         else:
@@ -4120,12 +4427,12 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False):
         ev["suggest"] = {f: prop[f] for f in ("choice", "index", "prob", "count", "agree")}
     if ask:
         # Undo must be able to link the user's eventual answer before the app sees this re-ask.
-        rid = decisions.asked(text, "ping", key, decision_ws, kind)
+        rid = decisions_mod.asked(text, "ping", key, decision_ws, kind)
         outbox({"record": rid} | ev)
         if key:
             pinged(pinged() | {key: int(time.time())})
         return {"asked": rid}
-    rid = decisions.asked(text, "ping", key, decision_ws, kind, proposal=prop)
+    rid = decisions_mod.asked(text, "ping", key, decision_ws, kind, proposal=prop)
     if key and not key.startswith("@") and any(e.get("record") == rid and e.get("key") == key and e.get("text") == text and
                                                    e.get("ts", 0) > time.time() - FLAP for e in outbox_events()):
         pinged(pinged() | {key: int(time.time())})  # recover a crash after this exact decision was already delivered
@@ -4192,7 +4499,7 @@ def resolve(key, why):
     with (STATE / "ping.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         outbox({"resolve": key, "why": why})
-        decisions.quiet("resolve", key, why)
+        _mod("decisions").quiet("resolve", key, why)
         pinged({k: t for k, t in pinged().items() if k != key})
 
 
@@ -4234,12 +4541,14 @@ def close_stale(rows):
                 stuck_ws[k] = e["ws"]
             elif k.startswith("@") and k in open_pings and "text" in e:
                 group_ws[k] = e.get("ws") or []  # the latest ask: one re-asked with no --ws is closed by hand again
-    for r in decisions.load() if group_ws else []:
+    need_stuck = any(k.startswith(ws_prefixes) for k in open_pings)
+    all_decs = _mod("decisions").load() if (group_ws or need_stuck) else []
+    for r in all_decs if group_ws else ():
         if r.get("key") in group_ws:
             asked[r["key"]] = [t for t in r.get("workspaces") or [r] if t.get("workspace")]  # several: their own situations, not the shared fields
-    if any(k.startswith(ws_prefixes) for k in open_pings):
+    if need_stuck:
         stuck_ids = {r.get("key"): [t.get("worktree_id") for t in [r] + (r.get("workspaces") or []) if t.get("worktree_id")]
-                     for r in decisions.load() if str(r.get("key", "")).startswith(ws_prefixes)}
+                     for r in all_decs if str(r.get("key", "")).startswith(ws_prefixes)}
     for key in open_pings:
         if key.startswith(ws_prefixes):
             names = stuck_ids.get(key) or stuck_ws.get(key, [])
@@ -4263,6 +4572,7 @@ def close_stale(rows):
 
 
 def report(res):
+    import html
     rows = [r for r in res["rows"] if not r["next"].get("hidden")]
     counts = {o: sum(r["next"]["owner"] == o for r in rows) for o in OWNERS}
     label = {"me": "Needs you", "greenlight": "Greenlight will do", "agent": "Idle — needs an agent",

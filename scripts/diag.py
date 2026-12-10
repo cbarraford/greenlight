@@ -37,6 +37,7 @@ import subprocess
 import sys
 import time
 import traceback
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -159,6 +160,16 @@ def salt():
     finally:
         tmp.unlink(missing_ok=True)
     return f.read_bytes()
+
+
+def stat_key(path, st):
+    """A file cache's key: (ino, mtime_ns, size, tag). Like git's racy-clean rule, a file changed in the last 2 s also keys on
+    a checksum of its head: a same-size rewrite in place within one mtime tick (coarse on Linux) leaves the stat as it was."""
+    tag = 0  # ponytail: checksums the first 64 KB only; a same-size in-place rewrite past that within one tick still hits
+    if time.time_ns() - st.st_mtime_ns < 2_000_000_000:
+        with contextlib.suppress(OSError), open(path, "rb") as fh:
+            tag = zlib.crc32(fh.read(65536)) | 1 << 32  # never 0: a fresh entry never matches the settled key
+    return (st.st_ino, st.st_mtime_ns, st.st_size, tag)
 
 
 def h(value):

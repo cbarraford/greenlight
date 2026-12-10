@@ -35,7 +35,8 @@ extension App {
             if canShowDash(for: from) {
                 waitingDash.remove(id); readyDash.insert(id)
                 pushPaths(to: from)
-                if let snap = dashSnapObj { from.callJS("window.mc && mc.update", [snap]) }
+                if let js = dashSnapJSON { from.callJSRawJSON("window.mc && mc.update", js) }
+                else if let snap = dashSnapObj { from.callJS("window.mc && mc.update", [snap]) }
             } else {
                 readyDash.remove(id); waitingDash.insert(id)
                 if treesProc == nil { pushTrees() }
@@ -124,7 +125,11 @@ extension App {
             var out = ""
             let h = workspaceHost(name: name, fallback: winHost)
             let fbs = fallbackCLIArgs(greenlight.activeDesignFallbacks, explicit: greenlight.designFallbacks != nil)
-            ssh("\(pyCmd(on: h))/dash.py page \(shellQuote(name))\(fresh) --model \(shellQuote(greenlight.designModel)) --effort \(shellQuote(greenlight.designEffort))\(fbs)", on: h, onLine: { out += $0 }, onExit: { code in
+            let slotKey = "\(ObjectIdentifier(from).hashValue):page"
+            let token = beginCancelableRPC(slotKey)
+            let proc = ssh("\(pyCmd(on: h))/dash.py page \(shellQuote(name))\(fresh) --model \(shellQuote(greenlight.designModel)) --effort \(shellQuote(greenlight.designEffort))\(fbs)", on: h, onLine: { out += $0 }, onExit: { [weak self, weak from] code in
+                guard let self, self.isCurrentRPC(slotKey, token: token) else { return }
+                self.finishCancelableRPC(slotKey, token: token)
                 var payload: [String: Any]
                 if out.hasPrefix("{"), let d = out.data(using: .utf8),
                    let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
@@ -134,8 +139,9 @@ extension App {
                     payload = ["name": name, "error": "couldn't load this page from \(hostDisplayName(h)) (exit \(code))"]
                 }
                 if let req { payload["req"] = req }
-                from.callJS("window.mc && mc.page", [payload])
+                from?.callJS("window.mc && mc.page", [payload])
             })
+            trackCancelableRPC(slotKey, token: token, proc: proc)
         }
         // The agent card's All output: a page of the workspace's agent conversation (newest, or the one before a cursor), polled while it's open.
         if cmd == "transcript", let name = b["name"] as? String {
@@ -148,10 +154,15 @@ extension App {
             }
             var out = ""
             let h = workspaceHost(name: name, fallback: winHost)
-            ssh("\(pyCmd(on: h))/dash.py transcript \(shellQuote(name))\(before.isEmpty ? "" : " --before \(shellQuote(before))")", on: h, onLine: { out += $0 }, onExit: { code in
+            let slotKey = "\(ObjectIdentifier(from).hashValue):transcript:\(before.isEmpty ? "new" : "older:\(name):\(before)")"
+            let token = beginCancelableRPC(slotKey)
+            let proc = ssh("\(pyCmd(on: h))/dash.py transcript \(shellQuote(name))\(before.isEmpty ? "" : " --before \(shellQuote(before))")", on: h, onLine: { out += $0 }, onExit: { [weak self, weak from] code in
+                guard let self, self.isCurrentRPC(slotKey, token: token) else { return }
+                self.finishCancelableRPC(slotKey, token: token)
                 let js = safeJSONPayload(out, fallback: ["name": name, "before": before.isEmpty ? NSNull() : before, "error": noAnswer(h, code)])
-                from.callJSRawJSON("window.mc && mc.transcript", js)
+                from?.callJSRawJSON("window.mc && mc.transcript", js)
             })
+            trackCancelableRPC(slotKey, token: token, proc: proc)
         }
         // All output's extras: the sessions' tokens and cost, the files touched (logextras); a redacted copy of the log to share (logshare).
         if cmd == "logextras" || cmd == "logshare", let name = b["name"] as? String {
@@ -169,10 +180,15 @@ extension App {
         if cmd == "stats" {
             let window = (b["window"] as? String) == "30d" ? "30d" : "7d"  // an allowlist: nothing the page sends reaches the shell
             var out = ""
-            ssh("\(pyCmd(on: winHost))/dash.py stats --since \(window)", on: winHost, onLine: { out += $0 }, onExit: { code in
+            let slotKey = "\(ObjectIdentifier(from).hashValue):stats"
+            let token = beginCancelableRPC(slotKey)
+            let proc = ssh("\(pyCmd(on: winHost))/dash.py stats --since \(window)", on: winHost, onLine: { out += $0 }, onExit: { [weak self, weak from] code in
+                guard let self, self.isCurrentRPC(slotKey, token: token) else { return }
+                self.finishCancelableRPC(slotKey, token: token)
                 let js = safeJSONPayload(out, fallback: ["window": window, "error": noAnswer(winHost, code)])
-                from.callJSRawJSON("window.mc && mc.stats", js)
+                from?.callJSRawJSON("window.mc && mc.stats", js)
             })
+            trackCancelableRPC(slotKey, token: token, proc: proc)
         }
         // Share log…'s Copy and Save as file…: text the page already redacted (logshare).
         if cmd == "copyText", let text = b["text"] as? String {
@@ -233,7 +249,7 @@ extension App {
                 var o = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any] ?? ["error": noAnswer(h, code)]
                 o["path"] = path
                 from.callJS("window.mc && mc.goaled", [o])
-                self?.pushTrees()
+                self?.wantTrees(.action, only: treesSide(of: h))
             })
         }
         // Steward mode & drift confirmation on a workspace card: dash.py steward on|off|confirm <name>
@@ -303,14 +319,22 @@ extension App {
            let path = b["path"] as? String, isValidPosixPath(path) {
             var out = ""
             let who = greenlight.wsName(path: path), h = workspaceHost(path: path, fallback: winHost)
-            if op != "info" && op != "diff" { greenlight.log(.greenlight, who, .action, actedVerb[op] ?? op) }
-            ssh("\(pyCmd(on: h))/dash.py tree \(op) \(shellQuote(path))\(b["force"] as? Bool == true ? " --force" : "")", on: h, stdin: b["text"] as? String ?? "",
+            let isReadOnly = op == "info" || op == "diff"
+            if !isReadOnly { greenlight.log(.greenlight, who, .action, actedVerb[op] ?? op) }
+            let slotKey = isReadOnly ? "\(ObjectIdentifier(from).hashValue):tree:\(op):\(path)" : nil
+            let token = slotKey.map { beginCancelableRPC($0) }
+            let proc = ssh("\(pyCmd(on: h))/dash.py tree \(op) \(shellQuote(path))\(b["force"] as? Bool == true ? " --force" : "")", on: h, stdin: b["text"] as? String ?? "",
                 onLine: { out += $0 }, onExit: { [weak self, weak from] code in
-                if op != "info" && op != "diff" { chief.acted(who, actedVerb[op] ?? op, code, out); self?.pushTrees() }
+                if let slotKey, let token {
+                    guard let self, self.isCurrentRPC(slotKey, token: token) else { return }
+                    self.finishCancelableRPC(slotKey, token: token)
+                }
+                if !isReadOnly { chief.acted(who, actedVerb[op] ?? op, code, out); self?.wantTrees(.action, only: treesSide(of: h)) }
                 let obj = (out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
                     ?? ["op": op, "path": path, "error": noAnswer(h, code)]
                 from?.callJS("window.mc && mc.tree", [obj])
             })
+            if let slotKey, let token { trackCancelableRPC(slotKey, token: token, proc: proc) }
         }
         // The workspace page's Diff past its cut: Open in editor (Zed, Cursor or VS Code), on the workspace's host, as the Basement's
         if cmd == "edit", let path = b["path"] as? String, isValidPosixPath(path) {
@@ -335,7 +359,7 @@ extension App {
         if cmd == "resetAttempts", let path = b["path"] as? String, isValidPosixPath(path) {
             let h = workspaceHost(path: path, fallback: winHost)
             ssh("\(pyCmd(on: h))/dash.py tree reset-attempts \(shellQuote(path))", on: h, onExit: { [weak self] _ in
-                self?.pushTrees()
+                self?.wantTrees(.action, only: treesSide(of: h))
             })
         }
         if cmd == "run", let name = b["name"] as? String {

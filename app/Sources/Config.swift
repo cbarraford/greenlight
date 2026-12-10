@@ -122,7 +122,10 @@ func page(_ name: String) -> URL? {
 }
 
 /// A JSON object string already validated and re-serialized by `safeJSON(_:fallback:)`.
-struct ValidatedJSON { fileprivate let raw: String }
+struct ValidatedJSON {
+    fileprivate let raw: String
+    var text: String { raw }  // read-only: only this file can mint one
+}
 
 /// Validates a backend stdout string as a single JSON object (re-serialized cleanly), or serializes `fallback`.
 func safeJSON(_ out: String, fallback: [String: Any] = [:]) -> String {
@@ -140,6 +143,14 @@ func safeJSON(_ out: String, fallback: [String: Any] = [:]) -> String {
 /// Validates a backend stdout string as a `ValidatedJSON` payload (avoids redundant main-thread re-parsing in `callJSRawJSON`).
 func safeJSONPayload(_ out: String, fallback: [String: Any] = [:]) -> ValidatedJSON {
     ValidatedJSON(raw: safeJSON(out, fallback: fallback))
+}
+
+/// Encodes a validated Foundation JSON object/array once, as a `ValidatedJSON` payload for multi-webview broadcasts.
+func encodeJSONLiteral(_ obj: Any) -> ValidatedJSON? {
+    guard JSONSerialization.isValidJSONObject(obj),
+          let data = try? JSONSerialization.data(withJSONObject: obj),
+          let json = String(data: data, encoding: .utf8) else { return nil }
+    return ValidatedJSON(raw: json)
 }
 
 extension WKWebView {
@@ -165,28 +176,78 @@ extension WKWebView {
               let json = String(data: clean, encoding: .utf8) else { return }
         callJSRawJSON(fn, ValidatedJSON(raw: json), done: done)
     }
+
+    /// Dispatches one or more validated `(tid, base64)` terminal output chunks in a single IPC call.
+    /// Uses `term.feedBatch` when available with transparent fallback to `term.feed`.
+    func callJSTermFeedBatch(_ chunks: [(Int, String)]) {
+        let valid = chunks.filter { TermBridgePool.isBase64($0.1) }
+        guard !valid.isEmpty else { return }
+        if valid.count == 1 {
+            let c = valid[0]
+            evaluateJavaScript("window.term && term.feed(\(c.0),'\(c.1)')")  // safety-ok: Int tid + validated base64 alphabet only
+            return
+        }
+        let body = valid.map { "[\($0.0),'\($0.1)']" }.joined(separator: ",")
+        evaluateJavaScript("(() => { if (!window.term) return; const b = [\(body)]; if (term.feedBatch) term.feedBatch(b); else for (const [t, d] of b) term.feed(t, d); })()")  // safety-ok: Int tid + validated base64 alphabet only
+    }
 }
 
-/// The process that runs a command where greenlight lives: a login shell here (so PATH has glab/gh/orca), or ssh.
-/// Under --uitest/--selftest/--attachtest on local host, use /bin/sh -c so login profile path_helper cannot reorder stub or Homebrew binaries on PATH.
-func remoteArgv(_ remote: String, on host: String = host) -> (String, [String]) {
+/// The process that runs a command where greenlight lives: a login shell here (so PATH and the user's exported tokens reach
+/// glab/gh/orca and the agents), or ssh (via ControlMaster when `muxSocket` is ready).
+/// Under --uitest/--selftest/--attachtest on local host, use plain `/bin/sh -c` so profile path_helper cannot reorder stub or Homebrew binaries on PATH.
+func remoteArgv(_ remote: String, on host: String = host, muxSocket: String? = nil) -> (String, [String]) {
     if host.isEmpty || host == "local" {
         if uitest || selftest { return ("/bin/sh", ["-c", remote]) }
         return (ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh", ["-lc", localBackendPrefix() + remote])
     }
+    if let muxSocket {
+        return (sshBin, SshMux.rpcArgs(host: host, sockPath: muxSocket, devArgs: devSsh(host), remoteCmd: remote))
+    }
     return (sshBin, ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30"] + devSsh(host) + ["--", host, remote])
 }
 
+private let sshHostsLock = NSLock()
+private struct SshHostsCache {
+    var path = ""
+    var key: (ino: UInt64, mtimeSec: Int, mtimeNsec: Int, size: Int64)?
+    var hosts: [String] = []
+    var loaded = false
+}
+nonisolated(unsafe) private var sshHostsCache = SshHostsCache()
+
+func fileStatKey(_ path: String) -> (ino: UInt64, mtimeSec: Int, mtimeNsec: Int, size: Int64)? {
+    var st = stat()
+    guard stat(path, &st) == 0 else { return nil }
+    return (st.st_ino, st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec, st.st_size)
+}
+
+func invalidateSshHostsCache() {
+    sshHostsLock.lock(); sshHostsCache = SshHostsCache(); sshHostsLock.unlock()
+}
+
 /// The terminal sidebar's Hosts: ~/.ssh/config's Host names, minus wildcards, git hosts and the -ts (Tailscale) twin of a listed host.
-func sshHosts() -> [String] {
-    let cfg = (try? String(contentsOfFile: NSHomeDirectory() + "/.ssh/config", encoding: .utf8)) ?? ""  // ponytail: Include files aren't followed
+/// Cached in memory keyed on `(path, ino, mtime_ns, size)` to avoid repeated synchronous disk reads on MainActor.
+func sshHosts(configPath: String = NSHomeDirectory() + "/.ssh/config") -> [String] {
+    let curKey = fileStatKey(configPath)
+    sshHostsLock.lock()
+    if sshHostsCache.loaded && sshHostsCache.path == configPath && sshHostsCache.key.map({ k in curKey.map { $0 == k } ?? false }) ?? (curKey == nil) {
+        let hit = sshHostsCache.hosts
+        sshHostsLock.unlock()
+        return hit
+    }
+    sshHostsLock.unlock()
+    let cfg = (try? String(contentsOfFile: configPath, encoding: .utf8)) ?? ""  // ponytail: Include files aren't followed
     var names = [String]()
     for l in cfg.split(separator: "\n") {
         let w = l.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
         guard w.first?.lowercased() == "host" else { continue }
         for n in w.dropFirst() where !names.contains(n) && !n.hasPrefix("git") && n.range(of: #"^\w[\w.-]{0,63}$"#, options: .regularExpression) != nil { names.append(n) }
     }
-    return names.filter { !($0.hasSuffix("-ts") && names.contains(String($0.dropLast(3)))) }
+    let result = names.filter { !($0.hasSuffix("-ts") && names.contains(String($0.dropLast(3)))) }
+    sshHostsLock.lock()
+    sshHostsCache = SshHostsCache(path: configPath, key: curKey, hosts: result, loaded: true)
+    sshHostsLock.unlock()
+    return result
 }
 /// Whether a Basement tab's home runs greenlight's scripts (dash.py turn can read its pane there): a workspace or the home on
 /// the scripts' host (also as @<host>, a tab saved before GREENLIGHT_HOST moved there), and @local (this Mac). Another @host has none. terminal.html's scriptsOn is the same rule.

@@ -259,6 +259,15 @@ struct AnswerChip: View {
 }
 final class Flag: ObservableObject { @Published var on = false }
 
+/// Reusable hover-tooltip state so `App.showTab` updates one panel in place without allocating an NSHostingView per hover.
+final class HintState: ObservableObject {
+    @Published var text = ""
+}
+struct HintTabView: View {
+    @ObservedObject var state: HintState
+    var body: some View { HintTab(text: state.text) }
+}
+
 /// The hover hint, by the cursor (App.showTab).
 struct HintTab: View {
     let text: String
@@ -273,9 +282,20 @@ struct HintTab: View {
     }
 }
 /// The hint's size: its one line, or wrapped at 480 pt (a long name), so it never runs off screen.
+/// Measured directly with NSFont/CoreText instead of allocating a throwaway NSHostingController on every hover.
 func hintSize(_ text: String) -> NSSize {
-    let s = NSHostingController(rootView: HintTab(text: text)).sizeThatFits(in: NSSize(width: 480, height: 1000))
-    return NSSize(width: ceil(s.width), height: ceil(s.height))
+    let pt = DS.TypeRole.caption.size * fontSize / 13
+    let font = NSFont.systemFont(ofSize: pt, weight: .regular)
+    let maxTextW: CGFloat = 480 - (DS.Space.s12 * 2 + 6 + DS.Space.s8)
+    let maxH = ceil(font.ascender - font.descender + font.leading) * 3 + 2
+    let rect = (text as NSString).boundingRect(
+        with: NSSize(width: maxTextW, height: maxH),
+        options: [.usesLineFragmentOrigin, .usesFontLeading],
+        attributes: [.font: font]
+    )
+    let w = ceil(rect.width) + DS.Space.s12 * 2 + 6 + DS.Space.s8 + 2
+    let h = ceil(min(rect.height, maxH)) + (DS.Space.s4 + 2) * 2 + 2
+    return NSSize(width: min(480, max(44, w)), height: max(22, h))
 }
 /// Where the hint goes: just below and right of the cursor (clear of the arrow), as a tooltip does; above it near the
 /// screen's bottom (high enough to clear most of a control the cursor is in), and shifted left near its right edge, so it's never off screen.
@@ -291,15 +311,17 @@ func hintFrame(_ size: NSSize, mouse m: NSPoint, screen v: NSRect) -> NSRect {
 struct InboxOverlay: View {
     @ObservedObject var c: Core
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            Color.clear.contentShape(Rectangle()).onTapGesture { c.inboxOpen = false }  // no scrim: the dashboard stays readable
-            VStack(spacing: 0) { Inbox(c: c); Spacer(minLength: 0) }.frame(width: 400).padding(.top, DS.Layout.barHeight + DS.Space.s8).padding(.trailing, DS.Space.s16).padding(.bottom, DS.Space.s16)
-            Button("") { c.inboxOpen = false }.keyboardShortcut(.cancelAction).opacity(0).frame(width: 0, height: 0)
+        if c.inboxOpen {
+            ZStack(alignment: .topTrailing) {
+                Color.clear.contentShape(Rectangle()).onTapGesture { c.inboxOpen = false }  // no scrim: the dashboard stays readable
+                VStack(spacing: 0) { Inbox(c: c); Spacer(minLength: 0) }.frame(width: 400).padding(.top, DS.Layout.barHeight + DS.Space.s8).padding(.trailing, DS.Space.s16).padding(.bottom, DS.Space.s16)
+                Button("") { c.inboxOpen = false }.keyboardShortcut(.cancelAction).opacity(0).frame(width: 0, height: 0)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .foregroundColor(fg)
+            .preferredColorScheme(isDark ? .dark : .light)
+            .font(sys(size: DS.TypeRole.body.size))
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .foregroundColor(fg)
-        .preferredColorScheme(isDark ? .dark : .light)
-        .font(sys(size: DS.TypeRole.body.size))
     }
 }
 

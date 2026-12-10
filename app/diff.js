@@ -24,7 +24,7 @@ const GLDiff = (() => {
   function parse(o){
     const files = [], by = new Map(), list = Array.isArray(o.files) ? o.files : [];
     list.forEach(([raw, a, d], i) => {
-      const path = renamed(raw), f = {path, label: raw, add: a, del: d, status: (o.status || [])[i] || "M", hunks: [], note: "", text: ""};
+      const path = renamed(raw), f = {path, label: raw, add: a, del: d, status: (o.status || [])[i] || "M", hunks: [], note: "", text: "", _parts: []};
       files.push(f); by.set(path, f); by.set(raw, f);
     });
     let f = null, hk = null, on = 0, nn = 0;
@@ -32,15 +32,20 @@ const GLDiff = (() => {
       if (l.startsWith("diff --git ")) {
         const dm = l.match(/^diff --git (?:"a\/.*?"|a\/.*) (?:"b\/(.*)"|b\/(.*))$/);
         const path = dm ? (dm[1] ?? dm[2]) : l.replace(/^diff --git a\/.* b\//, "");
-        f = by.get(path); if (!f) { f = {path, label: path, add: "", del: "", status: "M", hunks: [], note: "", text: ""}; files.push(f); by.set(path, f) }
+        f = by.get(path); if (!f) { f = {path, label: path, add: "", del: "", status: "M", hunks: [], note: "", text: "", _parts: []}; files.push(f); by.set(path, f) }
         hk = null; continue;
       }
       if (!f || !l || l[0] === "\\" || SKIP.test(l)) continue;
       const m = l.match(HUNK);
-      if (m) { on = +m[1]; nn = +m[2]; hk = {head: l, lines: []}; f.hunks.push(hk); f.text += l + "\n"; continue }
+      if (m) { on = +m[1]; nn = +m[2]; hk = {head: l, lines: []}; f.hunks.push(hk); f._parts.push(l); continue }
       if (!hk || !" +-".includes(l[0])) { f.note = (f.note ? f.note + " " : "") + l; continue }  // "(file exceeds diff size limit)"
       hk.lines.push({k: l[0], t: l.slice(1), o: l[0] === "+" ? null : on++, n: l[0] === "-" ? null : nn++});
-      f.text += l + "\n";
+      f._parts.push(l);
+    }
+    for (const x of files) {
+      x.text = x._parts.length ? x._parts.join("\n") + "\n" : "";
+      x.hash = hash(x.text + x.note);
+      delete x._parts;
     }
     return files;
   }
@@ -81,29 +86,29 @@ const GLDiff = (() => {
     const root = el("div", "gldiff" + (opts.page ? " page" : "")), bar = el("div", "dtb"), body = el("div", "dfb"), nav = el("nav"), view = el("section", "dfv");
     nav.setAttribute("aria-label", "Changed files"); view.setAttribute("aria-label", "Changes"); body.append(nav, view); root.append(bar, body);
     view.addEventListener("scroll", () => { st.top = view.scrollTop }); nav.addEventListener("scroll", () => { st.nav = nav.scrollTop });
-    const isViewed = f => viewed[f.path] === hash(f.text + f.note);
-    const nn = new Map(), heads = new Map();
+    const isViewed = f => viewed[f.path] === f.hash;
+    const nn = new Map(), heads = new Map(), fileRecs = new Map();
     const add = files.reduce((n, f) => n + num(f.add), 0), del = files.reduce((n, f) => n + num(f.del), 0);
 
     // the toolbar: Unified | Split, the viewed badge, and whether viewed files fold away
     const seg = el("div", "seg"); seg.setAttribute("role", "radiogroup"); seg.setAttribute("aria-label", "Layout");
-    const lay = [["Unified", "unified"], ["Split", "split"]].map(([t, m]) => { const b = btn("", t, () => { layout = m; set(PREF.layout, m); draw() }); b.setAttribute("role", "radio"); b.dataset.layout = m; seg.append(b); return b });
-    const badge = el("span", "dvw"), fold = btn("lite dfold", "Collapse viewed", () => { collapse = !collapse; set(PREF.collapse, collapse ? "1" : "0"); st.open.clear(); draw() });
+    const lay = [["Unified", "unified"], ["Split", "split"]].map(([t, m]) => { const b = btn("", t, () => { if (layout === m) return; layout = m; set(PREF.layout, m); draw() }); b.setAttribute("role", "radio"); b.dataset.layout = m; seg.append(b); return b });
+    const badge = el("span", "dvw"), fold = btn("lite dfold", "Collapse viewed", () => { collapse = !collapse; set(PREF.collapse, collapse ? "1" : "0"); st.open.clear(); syncFoldAll() });
     badge.setAttribute("role", "status"); bar.append(seg, el("span", "gap"), badge, fold);
 
     const sum = el("div", "dsum"); sum.append(`${files.length} file${files.length === 1 ? "" : "s"} · `, el("span", "pl", `+${add}`), " ", el("span", "mi", `−${del}`)); nav.append(sum);
     const rows = new Map();  // `${f}|${side}|${line}` → its row, where a note goes
     const count = () => {
-      const k = notes.filter(n => String(n.text || "").trim()).length, v = files.filter(isViewed).length;
-      nn.forEach((x, p) => { const m = notes.filter(n => n.f === p).length; x.textContent = m || ""; x.hidden = !m });
+      let k = 0, v = 0; const perFile = new Map();
+      for (const n of notes) {
+        if (String(n.text || "").trim()) k++;
+        perFile.set(n.f, (perFile.get(n.f) || 0) + 1);
+      }
+      for (const f of files) if (isViewed(f)) v++;
+      nn.forEach((x, p) => { const m = perFile.get(p) || 0; x.textContent = m || ""; x.hidden = !m });
       badge.textContent = `${v} / ${files.length} viewed`; badge.classList.toggle("all", !!files.length && v === files.length);
       opts.onChange?.(k);
       return k;
-    };
-    const toggleViewed = (f, on) => {
-      if (on) viewed[f.path] = hash(f.text + f.note); else delete viewed[f.path];
-      st.open.delete(f.path); viewedSave(vkey, viewed); draw();
-      if (on && collapse) heads.get(f.path)?.scrollIntoView?.({block: "nearest"});
     };
     const noteBox = (r, n) => {
       const box = el("div", "dn"), col = el("div"), lb = el("span", "lb"), ta = el("textarea"), id = "dn-" + (n.id ||= ++uid);
@@ -122,6 +127,7 @@ const GLDiff = (() => {
     // a click on a line opens (or focuses) its note; shift-click another line of the same file and side: one note on the range
     const pick = (e, f, side, at) => {
       const r = rowOf(f, side, at);
+      if (!r) return;
       if (e.shiftKey && last && last.f === f && last.side === side && last.at !== at) {
         const lo = Math.min(last.at, at), hi = Math.max(last.at, at), n = {f, at: lo, end: hi, side, text: ""};
         const was = notes.find(x => x.f === f && x.side === side && x.at === last.at && x.end == null && !String(x.text || "").trim());  // the click that started the range: its empty note becomes the range's
@@ -133,6 +139,15 @@ const GLDiff = (() => {
       if (open) { const ta = root.querySelector(`.dn[data-note="${open.id}"] textarea`); if (ta) return ta.focus() }
       const n = {f, at, side, text: ""}; notes.push(n); noteBox(r, n).focus(); count();
     };
+    view.addEventListener("click", e => {
+      const r = e.target.closest?.(".dl[data-at]"); if (!r) return;
+      const sec = r.closest(".dff"); if (!sec) return;
+      pick(e, sec.dataset.path, r.dataset.s, +r.dataset.at);
+    });
+    view.addEventListener("mouseover", e => {
+      const r = e.target.closest?.(".dl[data-at]");
+      if (r && !r.title) r.title = `Leave ${who()} a note on this line · Shift-click another for a range`;
+    });
     const mark = n => {
       const hi = n.end ?? n.at;
       if (hi - n.at <= 2000) { for (let i = n.at; i <= hi; i++) rowOf(n.f, n.side, i)?.classList.add("sel"); return }
@@ -143,57 +158,165 @@ const GLDiff = (() => {
       const r = el("div", "dl" + (x ? x.k === "+" ? " ad" : x.k === "-" ? " rm" : "" : " nil"));
       if (!x) return r;
       const s = x.k === "-" ? "old" : "new", at = s === "old" ? x.o : x.n, numAt = (side || s) === "old" ? x.o : x.n;  // context lines anchor to "new" on both sides of Split so notes survive layout switches
-      r.append(el("i", "", String(numAt ?? "")), (x.k === " " ? " " : x.k === "-" ? "−" : "+") + x.t);
-      r.title = `Leave ${who()} a note on this line · Shift-click another for a range`;
-      r.onclick = e => pick(e, f.path, s, at);
+      const gi = document.createElement("i"); gi.textContent = String(numAt ?? "");
+      r.append(gi, (x.k === " " ? " " : x.k === "-" ? "−" : "+") + x.t);
+      r.dataset.s = s; r.dataset.at = String(at);
       if (side !== "old" || x.k === "-") rows.set(`${f.path}|${s}|${at}`, r);
       return r;
     };
+    const attachFileNotes = f => {
+      for (const n of notes) if (n.f === f.path) {
+        const r = rowOf(n.f, n.side || "new", n.end ?? n.at);
+        if (r) { if (n.end != null) mark(n); noteBox(r, n) }
+      }
+    };
+    const clearFileRows = f => {
+      const pre = `${f.path}|`;
+      for (const k of [...rows.keys()]) if (k.startsWith(pre)) rows.delete(k);
+    };
+    const fillFileBody = rec => {
+      if (rec.bodyBuilt) return 0;
+      rec.bodyBuilt = true;
+      const {f, sec} = rec, frag = document.createDocumentFragment();
+      let rendered = 0;
+      for (const hk of f.hunks) {
+        frag.append(el("div", "dl hk", hk.head));
+        if (layout === "split") {
+          for (const [a, b] of pairs(hk.lines)) { const r = el("div", "dl2"); r.append(line(f, a, "old"), line(f, b, "new")); frag.append(r); rendered++ }
+        } else {
+          for (const x of hk.lines) { frag.append(line(f, x)); rendered++ }
+        }
+      }
+      if (f.note) frag.append(el("div", "dcut", f.note));
+      else if (!f.hunks.length) frag.append(el("div", "dcut", f.add === "-" ? "Binary file: not shown." : o.cut ? "Past the cut: open it in your editor." : "No line changes."));
+      sec.append(frag);
+      attachFileNotes(f);
+      return rendered;
+    };
+    const clearFileBody = rec => {
+      if (!rec.bodyBuilt) return;
+      rec.bodyBuilt = false;
+      clearFileRows(rec.f);
+      while (rec.sec.lastChild && rec.sec.lastChild !== rec.hd) rec.sec.lastChild.remove();
+    };
+    const syncFileChrome = rec => {
+      const {f, sec, chev, cb, lbl, navBtn} = rec, v = isViewed(f), shut = v && collapse && !st.open.has(f.path);
+      sec.classList.toggle("vw", v);
+      chev.replaceChildren(ico(shut ? "chevron-right" : "chevron-down", 14));
+      chev.setAttribute("aria-label", shut ? `Show ${f.path}` : `${f.path}`);
+      chev.setAttribute("aria-expanded", String(!shut));
+      chev.disabled = !v;
+      cb.checked = v;
+      lbl.title = v ? "Viewed at this commit" : "Mark viewed: it folds away";
+      navBtn.classList.toggle("vw", v);
+      navBtn.title = `${STATUS[f.status] || f.status}${v ? " · viewed" : ""}`;
+      const ck = v ? ico("check", 12) : el("span", "ck");
+      rec.navCk.replaceWith(ck); rec.navCk = ck;
+      if (shut) clearFileBody(rec); else fillFileBody(rec);
+    };
+    const toggleViewed = (f, on) => {
+      if (on) viewed[f.path] = f.hash; else delete viewed[f.path];
+      st.open.delete(f.path); viewedSave(vkey, viewed);
+      const rec = fileRecs.get(f.path);
+      if (rec) syncFileChrome(rec);
+      count();
+      if (on && collapse) heads.get(f.path)?.scrollIntoView?.({block: "nearest"});
+    };
+    const syncFoldAll = () => {
+      fold.setAttribute("aria-pressed", String(collapse));
+      for (const rec of fileRecs.values()) if (isViewed(rec.f)) syncFileChrome(rec);
+    };
+    let drawGen = 0, chunkRaf = 0;
+    const cancelChunk = () => { drawGen++; if (chunkRaf) { cancelAnimationFrame(chunkRaf); chunkRaf = 0 } };
     function draw(){
-      rows.clear(); nn.clear(); heads.clear(); view.replaceChildren(); nav.querySelectorAll("button").forEach(b => b.remove());
+      cancelChunk();
+      const gen = drawGen;
+      rows.clear(); nn.clear(); heads.clear(); fileRecs.clear();
+      view.replaceChildren(); nav.querySelectorAll("button").forEach(b => b.remove());
       lay.forEach(b => b.setAttribute("aria-checked", String(b.dataset.layout === layout)));
       fold.setAttribute("aria-pressed", String(collapse)); root.classList.toggle("split", layout === "split");
+      const vFrag = document.createDocumentFragment(), nFrag = document.createDocumentFragment(), pending = [], orderedRecs = [];
+      const notedFiles = new Set(notes.map(n => n.f));
+      let syncLines = 0;
+      const SYNC_BUDGET = 260;
       for (const f of files) {
         const v = isViewed(f), shut = v && collapse && !st.open.has(f.path), sec = el("div", "dff" + (v ? " vw" : "")), hd = el("div", "dfh");
-        const chev = btn("dch", "", () => { if (shut) st.open.add(f.path); else if (v) st.open.delete(f.path); else return; draw() }, shut ? "chevron-right" : "chevron-down");
+        sec.dataset.path = f.path;
+        const chev = btn("dch", "", () => {
+          const isV = isViewed(f), isShut = isV && collapse && !st.open.has(f.path);
+          if (isShut) st.open.add(f.path); else if (isV) st.open.delete(f.path); else return;
+          syncFileChrome(rec);
+        }, shut ? "chevron-right" : "chevron-down");
         chev.setAttribute("aria-label", shut ? `Show ${f.path}` : `${f.path}`); chev.setAttribute("aria-expanded", String(!shut)); chev.disabled = !v;
         const k = f.status, stv = el("span", `st ${/^[A-Z]$/.test(k) ? k : "M"}`, k); stv.title = STATUS[k] || k;
         const cb = el("input"); cb.type = "checkbox"; cb.checked = v; cb.onchange = () => toggleViewed(f, cb.checked);
         const lbl = el("label", "dvc"); lbl.append(cb, "Viewed"); lbl.title = v ? "Viewed at this commit" : "Mark viewed: it folds away";
         hd.append(chev, stv, el("span", "fp", f.label || f.path), el("span", "pl", num(f.add) ? "+" + f.add : ""), el("span", "mi", num(f.del) ? "−" + f.del : ""), lbl);
         sec.append(hd); heads.set(f.path, hd);
-        if (!shut) {
-          for (const hk of f.hunks) {
-            const hr = el("div", "dl hk", hk.head); sec.append(hr);
-            if (layout === "split") for (const [a, b] of pairs(hk.lines)) { const r = el("div", "dl2"); r.append(line(f, a, "old"), line(f, b, "new")); sec.append(r) }
-            else for (const x of hk.lines) sec.append(line(f, x));
-          }
-          if (f.note) sec.append(el("div", "dcut", f.note));
-          else if (!f.hunks.length) sec.append(el("div", "dcut", f.add === "-" ? "Binary file: not shown." : o.cut ? "Past the cut: open it in your editor." : "No line changes."));
-        }
-        view.append(sec);
         const b = el("button", v ? "vw" : ""); b.type = "button"; b.title = `${STATUS[k] || k}${v ? " · viewed" : ""}`;
         b.append(el("span", `st ${/^[A-Z]$/.test(k) ? k : "M"}`, k), el("span", "", f.label || f.path), el("span", "pl", num(f.add) ? "+" + f.add : ""), el("span", "mi", num(f.del) ? "−" + f.del : ""));
-        const c = el("span", "nn"); c.hidden = true; nn.set(f.path, c); b.append(c, v ? ico("check", 12) : el("span", "ck"));
-        b.onclick = () => { hd.scrollIntoView({block: "start"}); hd.querySelector("button")?.focus({preventScroll: true}) }; nav.append(b);
+        const c = el("span", "nn"); c.hidden = true; nn.set(f.path, c);
+        const ck = v ? ico("check", 12) : el("span", "ck");
+        b.append(c, ck);
+        const fi = orderedRecs.length, rec = {f, sec, hd, chev, cb, lbl, navBtn: b, navCk: ck, bodyBuilt: false};
+        orderedRecs.push(rec);
+        fileRecs.set(f.path, rec);
+        b.onclick = () => {
+          for (let j = 0; j <= fi; j++) {
+            const r = orderedRecs[j], rv = isViewed(r.f), rShut = rv && collapse && !st.open.has(r.f.path);
+            if (!rShut && !r.bodyBuilt) fillFileBody(r);
+          }
+          hd.scrollIntoView({block: "start"}); hd.querySelector("button")?.focus({preventScroll: true});
+        };
+        if (!shut) {
+          if (syncLines < SYNC_BUDGET || notedFiles.has(f.path)) syncLines += fillFileBody(rec);
+          else pending.push(rec);
+        }
+        vFrag.append(sec); nFrag.append(b);
       }
       if (o.cut) {
         const c = el("div", "dcut big"); c.append(el("span", "", "The rest is cut (over 300 KB): open it in your editor."));
         if (opts.onEditor) c.append(btn("btn sm", `Open in ${opts.editor || "editor"}`, opts.onEditor, "external"));
-        view.append(c);
+        vFrag.append(c);
       }
-      if (!files.length) view.append(el("div", "dcut", o.mode === "head" ? "Nothing uncommitted." : `No changes from ${o.base || "its base"}.`));
-      for (const n of notes) { const r = rowOf(n.f, n.side || "new", n.end ?? n.at); if (r) { if (n.end != null) mark(n); noteBox(r, n) } }  // notes written before a switch or a reopen
+      if (!files.length) vFrag.append(el("div", "dcut", o.mode === "head" ? "Nothing uncommitted." : `No changes from ${o.base || "its base"}.`));
+      view.append(vFrag); nav.append(nFrag);
       count();
+      if (pending.length) {
+        let idx = 0;
+        const pump = () => {
+          chunkRaf = 0;
+          if (gen !== drawGen) return;
+          let budget = 350;
+          const viewTop = view.scrollTop > 0 ? view.getBoundingClientRect().top : 0;
+          while (idx < pending.length && budget > 0) {
+            const rec = pending[idx++];
+            const v = isViewed(rec.f), shut = v && collapse && !st.open.has(rec.f.path);
+            if (!shut && !rec.bodyBuilt) {
+              const keepScroll = view.scrollTop > 0 && rec.sec.getBoundingClientRect().top < viewTop;
+              const h0 = keepScroll ? view.scrollHeight : 0;
+              budget -= Math.max(1, fillFileBody(rec));
+              if (keepScroll) view.scrollTop += view.scrollHeight - h0;
+            }
+          }
+          if (idx < pending.length) chunkRaf = requestAnimationFrame(pump);
+        };
+        chunkRaf = requestAnimationFrame(pump);
+      }
     }
     for (const n of notes) n.side ||= "new";
     draw();
     return {
       el: root, notes, count, files,
       payload: () => payload(notes, o),
-      clear(){ notes.length = 0; draw() },
+      clear(){
+        notes.length = 0;
+        root.querySelectorAll(".dn").forEach(e => e.remove());
+        root.querySelectorAll(".dl.sel").forEach(e => e.classList.remove("sel"));
+        count();
+      },
       reattach(){ view.scrollTop = st.top; nav.scrollTop = st.nav },  // a page re-render moves the node: its scroll comes back
-      set layout(m){ layout = m === "split" ? "split" : "unified"; set(PREF.layout, layout); draw() },
+      set layout(m){ const next = m === "split" ? "split" : "unified"; if (layout === next) return; layout = next; set(PREF.layout, layout); draw() },
     };
   }
   /* tokens only (brand/DESIGN.md §10.16: code on bg.sunken, diff.add / diff.remove, hunk heads label fg.muted) */
@@ -225,7 +348,7 @@ const GLDiff = (() => {
 .gldiff .dch{display:inline-flex;border:0;background:none;color:var(--ds-fg-muted);padding:var(--ds-space-2);border-radius:var(--ds-radius-xs);cursor:pointer} .gldiff .dch:disabled{cursor:default;opacity:.4}
 .gldiff .dvc{display:inline-flex;align-items:center;gap:var(--ds-space-4);cursor:pointer;color:var(--ds-fg-muted);font:var(--ds-type-label-sm)} .gldiff .dvc input{margin:0}
 .gldiff .dl{white-space:pre;padding-right:var(--ds-space-12);min-height:18px} .gldiff .dl i{display:inline-block;width:44px;padding-right:var(--ds-space-8);text-align:right;color:var(--ds-fg-faint);font-style:normal;user-select:none}
-.gldiff .dl[title]{cursor:pointer} .gldiff .dl[title]:hover,.gldiff .dl.sel{box-shadow:inset 2px 0 0 var(--ds-accent-ring)} .gldiff .dl.sel{background:var(--ds-element-hover)}
+.gldiff .dl[data-at],.gldiff .dl[title]{cursor:pointer} .gldiff .dl[data-at]:hover,.gldiff .dl[title]:hover,.gldiff .dl.sel{box-shadow:inset 2px 0 0 var(--ds-accent-ring)} .gldiff .dl.sel{background:var(--ds-element-hover)}
 .gldiff .dl.ad{background:var(--ds-diff-add-bg);color:var(--ds-diff-add-fg)} .gldiff .dl.rm{background:var(--ds-diff-remove-bg);color:var(--ds-diff-remove-fg)}
 .gldiff .dl.hk{color:var(--ds-fg-muted);font:var(--ds-type-label);padding:var(--ds-space-4) var(--ds-space-12)}
 .gldiff .dl2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr)} .gldiff .dl2 .dl{overflow:hidden;text-overflow:ellipsis} .gldiff .dl2 .dl+.dl{box-shadow:inset 1px 0 0 var(--ds-border-subtle)}

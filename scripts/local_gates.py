@@ -52,6 +52,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -237,7 +238,20 @@ def _cacheable(rec):
     return rec["result"] == "pass" or (rec["result"] == "fail" and rec.get("rc") not in (126, 127) and not rec.get("edited"))
 
 
-def _prune():
+_PRUNE_LOCK = threading.Lock()
+_LAST_PRUNE_BY_DIR: dict[str, float] = {}
+_PRUNE_INTERVAL = 60.0
+
+
+def _prune(*, force=False):
+    key = str(CACHE)
+    now = time.monotonic()
+    with _PRUNE_LOCK:
+        if not force and now - _LAST_PRUNE_BY_DIR.get(key, 0.0) < _PRUNE_INTERVAL:
+            return
+        if len(_LAST_PRUNE_BY_DIR) >= 128:
+            _LAST_PRUNE_BY_DIR.clear()
+        _LAST_PRUNE_BY_DIR[key] = now
     cutoff = time.time() - PRUNE_DAYS * 86400
     for f in CACHE.glob("gate-*.json"):
         with contextlib.suppress(OSError):
@@ -361,6 +375,9 @@ def execute(gate, path):
 def tracked_tree(path):
     """The tree of the tracked files as they are on disk (HEAD plus edits and deletions, never untracked files, so an
     unreadable lock file a gate leaves can't break it), or None if git can't say."""
+    status = _git(path, "status", "--porcelain", "--untracked-files=no")
+    if status == "":
+        return (_git(path, "rev-parse", "HEAD^{tree}") or "").strip() or None
     with tempfile.TemporaryDirectory() as d:
         env = os.environ | {"GIT_INDEX_FILE": os.path.join(d, "index")}
         for a in (("read-tree", "HEAD"), ("add", "-u", "--", ":/"), ("write-tree",)):

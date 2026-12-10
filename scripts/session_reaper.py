@@ -33,7 +33,9 @@ import re
 import stat
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -81,6 +83,49 @@ TIMING_FOOTER_RE = re.compile(
 OPENCODE_MODE_RE = re.compile(r"^┃\s*(?:Build|Plan)\s*(?:·|\s{2,})\S+", re.I)
 SEP = _tmux_screen.SEP
 _UNSET_LISTENERS: Any = object()
+
+
+class _ProcIndex:
+    """Precomputed children, TTY, and session-ID indices for a `procs` snapshot."""
+
+    __slots__ = ("children", "by_tty", "by_sid")
+
+    def __init__(self, procs: dict[int, dict[str, Any]]) -> None:
+        children: dict[int, list[int]] = {}
+        by_tty: dict[str, list[int]] = {}
+        by_sid: dict[int, list[int]] = {}
+        for pid, info in procs.items():
+            children.setdefault(int(info.get("ppid") or 0), []).append(pid)
+            if not _is_zombie(info):
+                tty = info.get("tty")
+                if tty:
+                    by_tty.setdefault(str(tty), []).append(pid)
+                sid = int(info.get("sid") or 0)
+                if sid > 0:
+                    by_sid.setdefault(sid, []).append(pid)
+        self.children = children
+        self.by_tty = by_tty
+        self.by_sid = by_sid
+
+
+class _LazyListeners:
+    """Thread-safe one-shot wrapper around `listening_pids()` so idle scans skip `lsof`."""
+
+    __slots__ = ("_lock", "_loaded", "_value")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._loaded = False
+        self._value: set[int] | None = None
+
+    def get(self) -> set[int] | None:
+        if self._loaded:
+            return self._value
+        with self._lock:
+            if not self._loaded:
+                self._value = listening_pids()
+                self._loaded = True
+            return self._value
 
 
 _to_int = _tmux_screen.to_int
@@ -169,17 +214,21 @@ def _read_procs_linux() -> dict[int, dict[str, Any]]:
 
 
 def _read_procs_ps() -> dict[int, dict[str, Any]]:
-    args_p = subprocess.run(["ps", "-axww", "-o", "pid=,args="], capture_output=True, text=True, errors="replace", timeout=10)
+    args_cmd = ["ps", "-axww", "-o", "pid=,args="]
+    stat_cmd = ["ps", "-axww", "-o", "pid=,ppid=,stat=,tty=,comm="]
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f_args = ex.submit(subprocess.run, args_cmd, capture_output=True, text=True, errors="replace", timeout=10)
+        f_stat = ex.submit(subprocess.run, stat_cmd, capture_output=True, text=True, errors="replace", timeout=10)
+        args_p, p = f_args.result(), f_stat.result()
     if args_p.returncode:
         raise OSError(f"ps args exited {args_p.returncode}")
+    if p.returncode:
+        raise OSError(f"ps stat exited {p.returncode}")
     args_map: dict[int, str] = {}
     for line in args_p.stdout.splitlines():
         parts = line.strip().split(None, 1)
         if parts and parts[0].isdigit():
             args_map[int(parts[0])] = parts[1] if len(parts) > 1 else ""
-    p = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,stat=,tty=,comm="], capture_output=True, text=True, errors="replace", timeout=10)
-    if p.returncode:
-        raise OSError(f"ps stat exited {p.returncode}")
     out: dict[int, dict[str, Any]] = {}
     for line in p.stdout.splitlines():
         parts = line.split(None, 4)
@@ -428,12 +477,22 @@ def _children_map(procs: dict[int, dict[str, Any]]) -> dict[int, list[int]]:
     return children
 
 
-def _is_bare_shell_only(pane_pid: int, procs: dict[int, dict[str, Any]]) -> bool:
+def _is_bare_shell_only(
+    pane_pid: int,
+    procs: dict[int, dict[str, Any]],
+    *,
+    proc_idx: _ProcIndex | None = None,
+) -> bool:
     """True when `pane_pid` is an idle interactive shell with zero live non-zombie children."""
     if not pane_pid or pane_pid not in procs or _is_zombie(procs[pane_pid]):
         return False
     if not _is_interactive_shell(procs[pane_pid]):
         return False
+    if proc_idx is not None:
+        return not any(
+            pid != pane_pid and pid in procs and not _is_zombie(procs[pid])
+            for pid in proc_idx.children.get(pane_pid, ())
+        )
     return not any(
         int(info.get("ppid") or 0) == pane_pid and not _is_zombie(info)
         for pid, info in procs.items()
@@ -441,11 +500,16 @@ def _is_bare_shell_only(pane_pid: int, procs: dict[int, dict[str, Any]]) -> bool
     )
 
 
-def _infer_agent_kind(pane_pid: int, procs: dict[int, dict[str, Any]] | None) -> str | None:
+def _infer_agent_kind(
+    pane_pid: int,
+    procs: dict[int, dict[str, Any]] | None,
+    *,
+    proc_idx: _ProcIndex | None = None,
+) -> str | None:
     """Walk single-child wrapper shells from `pane_pid` and return the live agent kind if present, else None."""
     if not pane_pid or not procs or pane_pid not in procs or _is_zombie(procs[pane_pid]):
         return None
-    children = _children_map(procs)
+    children = proc_idx.children if proc_idx is not None else _children_map(procs)
     cur = pane_pid
     visited = {cur}
     while True:
@@ -493,13 +557,26 @@ def _walk_to_agent_proc(
     return cur, visited, ""
 
 
-def _session_peers(pane_pid: int, desc: set[int], procs: dict[int, dict[str, Any]]) -> list[int]:
+def _session_peers(
+    pane_pid: int,
+    desc: set[int],
+    procs: dict[int, dict[str, Any]],
+    *,
+    proc_idx: _ProcIndex | None = None,
+) -> list[int]:
     """Live non-zombie processes reparented outside `desc` that still share `pane_pid`'s tmux session or controlling TTY."""
     root = procs[pane_pid]
     pane_sid = int(root.get("sid") or 0)
     pane_tty = root.get("tty")
     if not pane_sid and not pane_tty:
         return []
+    if proc_idx is not None:
+        cands: list[int] = []
+        if pane_sid > 0 and pane_sid == pane_pid:
+            cands.extend(proc_idx.by_sid.get(pane_sid, ()))
+        if pane_tty:
+            cands.extend(proc_idx.by_tty.get(str(pane_tty), ()))
+        return list(dict.fromkeys(pid for pid in cands if pid not in desc))
     out: list[int] = []
     for pid, info in procs.items():
         if pid in desc or _is_zombie(info):
@@ -546,6 +623,7 @@ def has_background_tasks(
     *,
     procs: dict[int, dict[str, Any]] | None = None,
     listeners: Any = _UNSET_LISTENERS,
+    proc_idx: _ProcIndex | None = None,
 ) -> tuple[bool, str]:
     """True when `pane_pid` has any running non-helper background child, TTY/session peer, or listening TCP socket. Fails closed."""
     if not pane_pid:
@@ -557,21 +635,28 @@ def has_background_tasks(
             return True, "process table unavailable"
     if pane_pid not in procs:
         return True, "pane pid not in process table"
-    resolved_listeners = listening_pids() if listeners is _UNSET_LISTENERS else listeners
+    if listeners is _UNSET_LISTENERS:
+        resolved_listeners = listening_pids()
+    elif isinstance(listeners, _LazyListeners):
+        resolved_listeners = listeners.get()
+    else:
+        resolved_listeners = listeners
     if resolved_listeners is None:
         return True, "listening ports unavailable"
 
-    children = _children_map(procs)
+    children = proc_idx.children if proc_idx is not None else _children_map(procs)
     cur, visited, block_why = _walk_to_agent_proc(pane_pid, kind, procs, children, resolved_listeners)
     wrapper_argvs = _wrapper_shell_argvs(visited, procs)
     if cur is None:
         if block_why:
             return True, block_why
-        peer_why = _check_peers(_session_peers(pane_pid, visited, procs), procs, children, resolved_listeners, wrapper_argvs)
+        peers = _session_peers(pane_pid, visited, procs, proc_idx=proc_idx)
+        peer_why = _check_peers(peers, procs, children, resolved_listeners, wrapper_argvs)
         return (bool(peer_why), peer_why)
 
     desc = _all_live_descendants(pane_pid, procs, children)
-    if peer_why := _check_peers(_session_peers(pane_pid, desc, procs), procs, children, resolved_listeners, wrapper_argvs):
+    peers = _session_peers(pane_pid, desc, procs, proc_idx=proc_idx)
+    if peer_why := _check_peers(peers, procs, children, resolved_listeners, wrapper_argvs):
         return True, peer_why
 
     if (desc - visited) & resolved_listeners:
@@ -936,17 +1021,24 @@ def _is_superseded(
 
 
 def _workspace_paths(all_panes: list[dict[str, Any]]) -> list[str]:
-    cwds = dict.fromkeys(
+    cwds = list(dict.fromkeys(
         p["cwd"] for p in all_panes if p.get("cwd") and not deleted_cwd(p["cwd"]) and os.path.isdir(p["cwd"])
-    )
-    repos = dict.fromkeys([
-        *ade_basement.saved(),
-        *(ade_common.git_info(c)["repoId"] for c in cwds),
-    ])
+    ))
+    if len(cwds) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, len(cwds))) as ex:
+            cwd_rids = [info["repoId"] for info in ex.map(ade_common.git_info, cwds)]
+    else:
+        cwd_rids = [ade_common.git_info(c)["repoId"] for c in cwds]
+    repos = list(dict.fromkeys(r for r in [*ade_basement.saved(), *cwd_rids] if r))
+    if len(repos) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, len(repos))) as ex:
+            wt_outs = list(ex.map(lambda repo: ade_common.git(repo, "worktree", "list", "--porcelain"), repos))
+    else:
+        wt_outs = [ade_common.git(repo, "worktree", "list", "--porcelain") for repo in repos]
     paths = [
         line[9:]
-        for repo in filter(None, repos)
-        for line in ade_common.git(repo, "worktree", "list", "--porcelain").splitlines()
+        for out in wt_outs
+        for line in out.splitlines()
         if line.startswith("worktree ") and not ade_basement.agent_worktree(line[9:])
     ]
     return list(dict.fromkeys(paths))
@@ -961,19 +1053,20 @@ def _detect_pane_kind(
     now_ms: float,
     *,
     orphan: bool = False,
+    proc_idx: _ProcIndex | None = None,
 ) -> str | None:
     """Resolve a pane's live agent harness via tmux metadata, live process tree, or OSC 7501 app."""
     if pane.get("dead"):
         return None
     if orphan and procs is not None:
-        if inferred := _infer_agent_kind(pane.get("pid", 0), procs):
+        if inferred := _infer_agent_kind(pane.get("pid", 0), procs, proc_idx=proc_idx):
             return inferred
-        if _is_bare_shell_only(pane.get("pid", 0), procs):
+        if _is_bare_shell_only(pane.get("pid", 0), procs, proc_idx=proc_idx):
             return None  # agent exited to `exec $SHELL -l`, leaving only a stale title on an orphaned pane
     kind = ade_basement._pane_kind(pane, owner, recs, int(now_ms))
     if kind:
         return kind
-    if inferred := _infer_agent_kind(pane.get("pid", 0), procs):
+    if inferred := _infer_agent_kind(pane.get("pid", 0), procs, proc_idx=proc_idx):
         return inferred
     _, osc_app, _ = ade_basement._osc_status_for(pane["session"], osc_states, cmd=pane.get("cmd", ""))
     return str(osc_app) if osc_app else None
@@ -983,13 +1076,15 @@ def _is_live_agent_pane(
     pane: dict[str, Any],
     kind: str | None,
     procs: dict[int, dict[str, Any]] | None,
+    *,
+    proc_idx: _ProcIndex | None = None,
 ) -> bool:
     """True when `pane` is not dead and (when `procs` is available) actually has a live agent process under its PID."""
     if not kind or pane.get("dead"):
         return False
     if procs is None:
         return True
-    return _infer_agent_kind(pane.get("pid", 0), procs) is not None
+    return _infer_agent_kind(pane.get("pid", 0), procs, proc_idx=proc_idx) is not None
 
 
 def _pane_category(
@@ -1037,6 +1132,7 @@ def evaluate_pane(
     now_ms: float,
     log_dir: Path | None = None,
     log_summary: dict[str, Any] | None = None,
+    proc_idx: _ProcIndex | None = None,
 ) -> dict[str, Any]:
     """Evaluate one tmux pane for safe reaping. Returns structured row with verdict in ('candidate', 'keep')."""
     base = {
@@ -1066,7 +1162,7 @@ def evaluate_pane(
     if not orphan and (why := _workspace_blocks(owner, pane, last_rows, open_pings, superseded)):
         return {**base, "reason": why}
 
-    has_bg, bg_why = has_background_tasks(pane["pid"], kind, procs=procs, listeners=listeners)
+    has_bg, bg_why = has_background_tasks(pane["pid"], kind, procs=procs, listeners=listeners, proc_idx=proc_idx)
     if has_bg:
         return {**base, "reason": bg_why}
 
@@ -1099,6 +1195,13 @@ def _collect_vis_by_session(
     return vis_by_session, summaries
 
 
+def _read_procs_safe() -> dict[int, dict[str, Any]] | None:
+    try:
+        return read_procs()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def scan(
     cfg: dict[str, Any] | None = None,
     *,
@@ -1114,16 +1217,17 @@ def scan(
         if not all_panes:
             sp["cands"] = 0
             return []
-        pm = ade_basement._path_map(_workspace_paths(all_panes))
-        recs = ade_basement._load_recs()
-        osc_states = osc.load_all_states(Path(os.environ.get("GREENLIGHT_HOME") or ade_basement.HOME))
-        last_rows = _load_last_rows()
-        open_pings = _load_open_pings()
-        try:
-            procs: dict[int, dict[str, Any]] | None = read_procs()
-        except (OSError, subprocess.SubprocessError):
-            procs = None
-        listeners = listening_pids()
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            f_ws = ex.submit(_workspace_paths, all_panes)
+            f_procs = ex.submit(_read_procs_safe)
+            recs = ade_basement._load_recs()
+            osc_states = osc.load_all_states(Path(os.environ.get("GREENLIGHT_HOME") or ade_basement.HOME))
+            last_rows = _load_last_rows()
+            open_pings = _load_open_pings()
+            pm = ade_basement._path_map(f_ws.result())
+            procs = f_procs.result()
+        proc_idx = _ProcIndex(procs) if procs is not None else None
+        listeners = _LazyListeners()  # skips `lsof` completely unless a pane passes age/category/block checks
 
         owners: dict[str, str | None] = {}
         kinds: dict[str, str | None] = {}
@@ -1133,10 +1237,10 @@ def scan(
             raw_own = None if is_trashed_cwd(cwd) else ade_basement._owner_of(_clean_cwd_for_owner(cwd), pm)
             orphan = is_orphan_cwd(cwd, raw_own)
             own = None if orphan else raw_own
-            kind = _detect_pane_kind(p, own, recs, osc_states, procs, now, orphan=orphan)
+            kind = _detect_pane_kind(p, own, recs, osc_states, procs, now, orphan=orphan, proc_idx=proc_idx)
             owners[p["handle"]] = own
             kinds[p["handle"]] = kind
-            if own and LAUNCHED_SESSION_RE.fullmatch(p["session"]) and _is_live_agent_pane(p, kind, procs):
+            if own and LAUNCHED_SESSION_RE.fullmatch(p["session"]) and _is_live_agent_pane(p, kind, procs, proc_idx=proc_idx):
                 ws_agents.setdefault(own, []).append(p)
 
         vis_by_session, cached_summaries = _collect_vis_by_session(ws_agents, log_dir)
@@ -1144,18 +1248,25 @@ def scan(
             own: _primary_session(own, group, recs, vis_by_session=vis_by_session)
             for own, group in ws_agents.items()
         }
-        rows = []
-        for p in all_panes:
+
+        def _eval_one(p: dict[str, Any]) -> dict[str, Any]:
             own = owners[p["handle"]]
             kind = kinds[p["handle"]]
             primary = primary_by_ws.get(own) if own else None
             superseded = bool(own and kind and primary and p["session"] != primary)
-            rows.append(evaluate_pane(
+            return evaluate_pane(
                 p, owner=own, kind=kind, superseded=superseded, cfg=conf,
                 osc_states=osc_states, procs=procs, listeners=listeners,
                 last_rows=last_rows, open_pings=open_pings, now_ms=now,
                 log_dir=log_dir, log_summary=cached_summaries.get(p["session"]),
-            ))
+                proc_idx=proc_idx,
+            )
+
+        if len(all_panes) > 1:
+            with ThreadPoolExecutor(max_workers=min(8, len(all_panes))) as ex:
+                rows = list(ex.map(_eval_one, all_panes))
+        else:
+            rows = [_eval_one(p) for p in all_panes]
         sp["cands"] = sum(r["verdict"] == "candidate" for r in rows)
         return rows
 
@@ -1166,6 +1277,8 @@ def _recheck_superseded(
     procs: dict[int, dict[str, Any]] | None,
     osc_states: dict[str, dict[str, Any]],
     log_dir: Path | None,
+    *,
+    proc_idx: _ProcIndex | None = None,
 ) -> str | None:
     """Confirm at least one non-orphan live agent sibling owns `row['owner']` and `row` is still superseded."""
     owner = row.get("owner")
@@ -1185,8 +1298,8 @@ def _recheck_superseded(
             continue
         if os.path.normpath(raw_own) != owner_norm and os.path.realpath(raw_own) != owner_real:
             continue
-        p_kind = _detect_pane_kind(p, raw_own, recs, osc_states, procs, now_ms)
-        if _is_live_agent_pane(p, p_kind, procs):
+        p_kind = _detect_pane_kind(p, raw_own, recs, osc_states, procs, now_ms, proc_idx=proc_idx)
+        if _is_live_agent_pane(p, p_kind, procs, proc_idx=proc_idx):
             group.append(p)
     siblings = [p for p in group if p["session"] != row["session"]]
     if not siblings:
@@ -1270,13 +1383,11 @@ def _toctou_recheck(row: dict[str, Any], *, log_dir: Path | None = None, scan_no
 
     state_home = Path(os.environ.get("GREENLIGHT_HOME") or ade_basement.HOME)
     osc_states = osc.load_all_states(state_home)
-    try:
-        procs: dict[int, dict[str, Any]] | None = read_procs()
-    except (OSError, subprocess.SubprocessError):
-        procs = None
+    procs = _read_procs_safe()
+    proc_idx = _ProcIndex(procs) if procs is not None else None
 
     if row.get("category") == "superseded":
-        if sup_why := _recheck_superseded(row, live_panes, procs, osc_states, log_dir):
+        if sup_why := _recheck_superseded(row, live_panes, procs, osc_states, log_dir, proc_idx=proc_idx):
             return sup_why
     if row.get("category") != "orphan":
         if blk := _workspace_blocks(row.get("owner"), live, _load_last_rows(), _load_open_pings(), row.get("category") == "superseded"):
@@ -1289,7 +1400,7 @@ def _toctou_recheck(row: dict[str, Any], *, log_dir: Path | None = None, scan_no
     )
     if osc_st in ("working", "waiting"):
         return f"OSC status became {osc_st} since scan"
-    has_bg, bg_why = has_background_tasks(live["pid"], row["harness"], procs=procs, listeners=listening_pids())
+    has_bg, bg_why = has_background_tasks(live["pid"], row["harness"], procs=procs, listeners=listening_pids(), proc_idx=proc_idx)
     if has_bg:
         return f"{bg_why} (recheck)"
     ok_screen, screen_why = screen_safe_to_close(
