@@ -906,17 +906,35 @@ def test_a_login_outage_pings_once_after_15_minutes_and_clears_on_an_answer(outa
     assert o.tick() is None and len(o.sent) == 1
 
 
-def test_a_30_minute_tick_pings_an_outage_whose_calls_come_after_its_check(outage):
-    # phase_auth runs first in a tick, before that tick's own calls: its last failure is always nearly a tick old
+def test_a_30_minute_tick_pings_30_minutes_into_an_outage(outage, monkeypatch):
+    # the tick's first check comes before its own calls; the one at its end sees them, even when its scan fails
+    import orchestrate
     o = outage
+
+    def script(name, *a):
+        if name == "greenlight.py":
+            o.ask()  # this tick's own decide call
+            return 1, "scan failed"
+        return 0, ""
+
+    monkeypatch.setattr(orchestrate, "script", script)
     results = []
-    for _ in range(3):
-        results.append(o.tick())
-        o.clock[0] += 60
-        o.ask()
-        o.clock[0] += 1740
-    assert results == [None, None, "pinged"]  # by the 3rd check, the run's two failures are 30 min apart
+    for _ in range(2):
+        results.append(orchestrate.tick_and_auth()["phases"]["auth"].get("did"))
+        o.clock[0] += 1800
+    assert results == [None, "pinged"]  # the 2nd tick's own failure makes the run span 30 min
     assert "failed its login for 30 min" in o.sent[0][2]
+
+
+def test_claude_s_own_401_opens_a_run(outage):  # claude -p 2.1.341 on a 401 body that isn't Anthropic-shaped
+    outage.reply["out"] = json.dumps({"is_error": True, "api_error_status": 401,
+                                      "result": "Failed to authenticate. API Error: 401 Unauthorized"})
+    assert outage.ask()["provider"] == "local" and decide.auth_state()
+
+
+def test_a_logout_survives_a_fallback_reply_that_wont_validate(outage, monkeypatch):
+    monkeypatch.setattr(harness, "ask", lambda *a, **k: '{"q0": {"p_yes": 1e999}}')  # parses, then fails validation
+    assert outage.ask()["provider"] == "local" and decide.auth_state()
 
 
 def test_only_a_login_failure_opens_a_run(outage):
@@ -950,6 +968,22 @@ def test_a_recovery_between_ticks_resolves_the_old_ping_and_pings_the_new_outage
     assert o.tick() == "resolved" and o.resolved == [o.sent[0][0]]
     o.clock[0] += 900; o.ask()
     assert o.tick() == "pinged" and len(o.sent) == 2 and o.sent[1][0] != o.sent[0][0]
+
+
+def test_decide_test_clears_the_run_when_one_probe_answers(outage, monkeypatch, capsys):
+    outage.ask()
+    assert decide.auth_state()
+    calls = []
+
+    def first_answers(state, qs, c):
+        calls.append(1)
+        if len(calls) > 1:
+            raise TimeoutError("timed out")
+        return {n: {"value": True, "prob": 0.9, "provider": "haiku"} for n in qs}
+
+    monkeypatch.setitem(decide.BACKENDS, "haiku", first_answers)
+    decide.test()
+    assert decide.auth_state() is None
 
 
 def test_decide_test_answering_clears_the_run(outage, capsys):
