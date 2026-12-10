@@ -3012,6 +3012,23 @@ test("hovering an agent whose hex is in a stack highlights the stack hub and mem
   assert.equal(await page.$eval(".acard[data-name='st-2']", e => e.classList.contains("hl")), false, "leaving fanned member clears its agent card highlight");
 });
 
+test("a fanned stack's small hexes say which workspace each is: the words after their shared lead, on one line", async page => {
+  const mk = name => ({...puck(name, "", "idle"), state: "raised", step: "goal", owner: "me", agent: {state: "none"}});
+  const names = ["wt-4265", "wt-5050", "wt-5084", "wt-5179", "wt-5304", "wt-5312"];
+  await page.evaluate(s => window.mc.update(s), {...SNAP, pucks: names.map(mk)});
+  assert.equal(await page.locator("#main .fan .hub").count(), 1, "six goal-less workspaces stack");
+  await page.hover("#main .fan .hub");
+  await page.waitForSelector("#main .fan.open");
+  const labels = await page.$$eval("#main .fan .fp .hname", es => es.map(e => e.textContent));
+  assert.deepEqual([...labels].sort(), ["4265", "5050", "5084", "5179", "5304", "5312"], "the shared \"wt\" lead is dropped: every member reads differently");
+  const fit = await page.$$eval("#main .fan .fp .hname", es => es.map(e => [getComputedStyle(e).whiteSpace, e.getClientRects().length]));
+  assert.ok(fit.every(([ws, n]) => ws === "nowrap" && n === 1), JSON.stringify(fit));
+  assert.deepEqual(await page.evaluate(() => [shortName("fix-login-bug"), shortName("fix-login-bug", 2), shortName("wt", 1),
+    sharedLead(["fix-login", "fix-logout"]), sharedLead(["a-b", "a-b"]), sharedLead(["solo-1"])]),
+  ["fix login bug", "bug", "wt", 1, 1, 0], "never cut to nothing; a lone name keeps every word");
+  assert.deepEqual(page._errs, []);
+});
+
 test("hexes with no MR: needs-you and crashed keep their solid fill, and every label reads at 4.5:1 on its body, light and dark (#155)", async page => {
   const pucks = [{...puck("ask-a", "Alpha", "waiting"), state: "needs"}, {...puck("crash-b", "Beta", "idle"), state: "crashed"},
     {...puck("work-c", "Gamma", "working"), state: "working"}, {...puck("ask-d", "Delta", "waiting"), state: "needs", mr: {iid: 7, ref: "!7", state: "opened", title: "x", web_url: "https://gl/7"}}];

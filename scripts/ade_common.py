@@ -8,6 +8,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -55,6 +56,37 @@ def git_info(path):
             "isMainWorktree": bool(common) and git(path, "rev-parse", "--path-format=absolute", "--git-dir") == common,
             "repoId": repo, "repo": Path(repo).name if repo else "",
             "projectId": common and project_id(git(path, "remote", "get-url", "origin"))}
+
+
+SCRATCH_ROOTS = None  # tests: a tuple in place of scratch_roots()'s
+
+
+def scratch_roots():
+    """Folders whose checkouts are an agent's or a tool's scratch, never the user's workspaces: the temp dirs (an agent's
+    scratchpad under /tmp, macOS's /var/folders) and the caches (~/.cache, ~/Library/Caches)."""
+    if SCRATCH_ROOTS is not None:
+        return SCRATCH_ROOTS
+    home = Path.home()  # S108: paths matched against, never written to
+    roots = {tempfile.gettempdir(), "/tmp", "/var/tmp", "/var/folders", os.environ.get("XDG_CACHE_HOME") or "",  # noqa: S108
+             str(home / ".cache"), str(home / "Library" / "Caches")}
+    mine = os.path.realpath(home).rstrip("/") + "/"  # a root holding your home (HOME=/tmp/x, TMPDIR=$HOME) would hide them all
+    return tuple(sorted(r for r in {os.path.realpath(r) for r in roots if r} | {os.path.normpath(r) for r in roots if r}
+                        if not mine.startswith(r.rstrip("/") + "/")))
+
+
+def scratch_path(path):
+    """A checkout under a temp or cache folder (scratch_roots()), the folder itself excluded."""
+    if not isinstance(path, str) or not path:
+        return False
+    cands = {os.path.normpath(path), os.path.realpath(path)}
+    return any(c.startswith(r.rstrip("/") + "/") for c in cands for r in scratch_roots())
+
+
+def hidden_scratch(path, *, goal="", agents=None, mr=None, main=False):
+    """A scratch checkout (scratch_path) with nothing the user would look for on the board: no goal, no agent in it and
+    no MR. One with any of those stays (an MR worked from /tmp is still yours); this only hides, never removes."""
+    has_goal = isinstance(goal, str) and goal.strip()
+    return not (main or has_goal or agents or mr) and scratch_path(path)
 
 
 VALUE_FLAGS = frozenset({

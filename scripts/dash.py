@@ -792,17 +792,28 @@ def live_agents():
     return out
 
 
+def hidden_tree(w, row=None):
+    """A scratch checkout (an agent's /tmp scratchpad, a tool's ~/.cache tree) with no goal, agent or MR: listed by git,
+    shown nowhere (ade_common.hidden_scratch). row: its scan row, whose MR or goal (a backfill) keeps it. The comment counts
+    as the scan reads it: an old "dispatched <date>" status line is no goal (greenlight.goal_with_backfill)."""
+    c = (w.get("comment") or "").strip()
+    goal = (row or {}).get("goal") or ("" if greenlight.STATUS_LINE_RE.search(c) else c)
+    return ade_common.hidden_scratch(w.get("path"), goal=goal, agents=w.get("agents"),
+                                     mr=(row or {}).get("mr"), main=bool(w.get("isMainWorktree")))
+
+
 def live_rows(rows, live):
     """The scan's rows joined with a live `worktree ps`: workspaces deleted since the scan dropped, and ones it hasn't seen added
     as goal-only rows: those on neither GitLab nor GitHub (greenlight.py skips them), and ones created since the scan (a workspace
     `ade worktree create` just started shows up at once, not at the next scan). Each row gets `repo`, the ADE's repo name: what
     a window's projects are made of."""
     bases = greenlight.base_branches([w for w, _ in live.values()])
-    rows = [r for r in rows if r["id"] in live and not greenlight.on_base(live[r["id"]][0], bases)]  # a scan from before on_base
+    rows = [r for r in rows if r["id"] in live and not greenlight.on_base(live[r["id"]][0], bases)  # a scan from before on_base
+            and not hidden_tree(live[r["id"]][0], r)]  # a scan from before scratch_row
     known = {r["id"] for r in rows}
     for wid, (w, ag) in live.items():  # with an agent or a goal
         if wid in known or w.get("isMainWorktree") or w.get("isArchived") or not w.get("branch") or greenlight.on_base(w, bases) \
-                or not (w.get("agents") or w.get("comment")):
+                or not (w.get("agents") or w.get("comment")) or hidden_tree(w):  # the scan dropped it (scratch_row)
             continue
         rows.append({"id": wid, "name": w["displayName"], "path": w["path"], "project": w.get("repo") or "",
                      "goal": (w.get("comment") or "").strip(), "mr": None,
@@ -974,7 +985,7 @@ def snapshot(full=False, live=None):  # full: the agent's whole last message (pa
                      "branch": (w.get("branch") or "").removeprefix("refs/heads/"), "agent": (ag or {}).get("state") or "none",
                      "host": placement.host_of(w, ms),
                      **({"nativeHost": False} if w.get("hostId") not in (None, "", "local") else {})}
-                    for w, ag in live.values() if w["path"] not in have and not w.get("isArchived")),
+                    for w, ag in live.values() if w["path"] not in have and not w.get("isArchived") and not hidden_tree(w)),
                    key=lambda x: (not x["main"], x["project"], x["name"]))
     hm = host_metrics_now()
     ug = usage_now(since=snap.get("started") or snap.get("ts") or 0)
@@ -1094,7 +1105,7 @@ def trees(failed=None, listings=None):
         ws = _ade_worktrees(name, failed) if ws is None else ws
         bases = greenlight.base_branches(ws)
         for w in ws:
-            if w.get("isArchived") or not w.get("path") or w["path"] in seen:
+            if w.get("isArchived") or not w.get("path") or w["path"] in seen or hidden_tree(w, scan.get(w["path"])):
                 continue
             seen.add(w["path"])
             ag = greenlight.primary_agent(w.get("agents"))
