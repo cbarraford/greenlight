@@ -1846,13 +1846,47 @@ def _identity_moved(fresh, identity, bound):
     if not isinstance(fresh, tuple) or not isinstance(identity, tuple) or len(fresh) != len(identity) or len(identity) < 6:
         return fresh != identity
     if bound and fresh[8:9] != identity[8:9]:
-        before, after = ((stage or "").rsplit(" ", 1)[-1].partition("/")[0] for stage in (identity[8], fresh[8]))
+        before, after = _question_step(identity[8]), _question_step(fresh[8])
         if (before, after) != ("ready", "merge"):
             return True
     return _question_key(fresh, bound) != _question_key(identity, bound)
 
 
-def _save_reply_question_unlocked(question, request_snapshot, reservation, kind):
+def _question_step(stage):
+    return (stage or "").rsplit(" ", 1)[-1].partition("/")[0]
+
+
+def _merge_question_targets(question, snapshot):
+    """The open PR identities that need a fresh forge check before offering a merge confirmation."""
+    if not question or snapshot is None or not head_bound(question):
+        return {}
+    return {identity[6]: identity for identity in question_targets(question, _allow_identities(snapshot[1])).values()
+            if isinstance(identity, tuple) and len(identity) > 8 and all(identity[i] for i in (2, 3, 5, 6))
+            and _question_step(identity[8]) in ("ready", "merge")}
+
+
+def _live_merge_matches(targets):
+    """Check outside the conversation lock so Stop and Clear can proceed on a slow forge."""
+    import greenlight
+    for identity in targets.values():
+        forge, project, ref, sha, _, base = identity[:6]
+        if forge not in ("github", "gitlab") or not project or not re.fullmatch(r"[#!]\d+", ref):
+            return False
+        try:
+            status = greenlight.mr_state(forge, project, int(ref[1:]))
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if status is None or (status.get("state"), status.get("sha"), status.get("target")) != ("opened", sha, base):
+            return False
+    return True
+
+
+def _recorded_worktrees(record_id):
+    rec: dict = next((rec for rec in decisions.load() if rec.get("id") == record_id and decisions.is_open(rec)), {})
+    return {target.get("worktree_id") for target in [rec] + (rec.get("workspaces") or []) if target.get("worktree_id")}
+
+
+def _save_reply_question_unlocked(question, request_snapshot, reservation, kind, forge_current, live_worktrees):
     """Persist a fresh pending question if its named targets haven't moved; never wipe the chat session."""
     asked = asked_path()
     if request_snapshot is None:
@@ -1874,8 +1908,10 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind)
         _write_private(asked, (os.environ.get("GREENLIGHT_REQUEST", "") + ASKED + question)[-16384:])
         target_ids = [identity[6] if isinstance(identity, tuple) and len(identity) > 6 and identity[6] else name
                       for name, identity in targets.items()]
-        decisions.asked(question, via="chat", chat=chat_identity(), kind=kind, ws=target_ids, infer_ws=False)
-        if stale_pending_question(request_snapshot):
+        record_id = decisions.asked(question, via="chat", chat=chat_identity(), kind=kind, ws=target_ids, infer_ws=False)
+        if not forge_current or stale_pending_question(request_snapshot) or (
+            live_worktrees and not live_worktrees <= _recorded_worktrees(record_id)
+        ):
             clear_stale_question_unlocked()
             _mark_question_stale_unlocked()
             return False
@@ -2135,6 +2171,9 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
         if err == "model failed" and engine == "claude" and kind != "watch":
             TURN["pending_denials"] = []
         return early
+    question = asked_question(norm.reply) if not compact and not err else None
+    live_targets = _merge_question_targets(question, request_snapshot)
+    forge_current = not live_targets or _live_merge_matches(live_targets)
     with scope_lock():
         if reservation and not reservation_current_unlocked(*reservation) or not scope_current_unlocked():
             return {"e": "done", "ok": False, "text": "Stopped",
@@ -2150,10 +2189,11 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
         if not compact and not err:
             if not stale_cleared or answer_text.strip().startswith(tuple(decisions.REPLY.values())):
                 decisions.quiet("heard", answer_text, chat=chat_identity())
-            asked, question = asked_path(), asked_question(norm.reply)
+            asked = asked_path()
             question_status = "none"
             if question:
-                question_status = "saved" if _save_reply_question_unlocked(question, request_snapshot, reservation, kind) else "expired"
+                saved = _save_reply_question_unlocked(question, request_snapshot, reservation, kind, forge_current, live_targets.keys())
+                question_status = "saved" if saved else "expired"
             elif os.path.exists(asked):
                 os.remove(asked)
             if getattr(norm, "pending_done", None) is not None:

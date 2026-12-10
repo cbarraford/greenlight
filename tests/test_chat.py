@@ -4,6 +4,7 @@ import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(
 import os, tempfile; os.environ.update(GREENLIGHT_HOME=tempfile.mkdtemp(), GREENLIGHT_ME="octo")  # before greenlight: never the real ~/.greenlight or glab
 import io, json, os, stat, subprocess, sys, time
 import chat
+import pytest
 from chat import Norm, step_title
 
 
@@ -3335,7 +3336,8 @@ def test_push_while_composing_drops_an_unlisted_commit_question_only(tmp_path, m
         assert (delivery.exists() and delivery.read_text() == "stale") != kept, question
 
 
-def test_merge_confirmation_survives_marking_ready(gl_home, monkeypatch):
+@pytest.mark.parametrize("forge_update", ({}, {"sha": "B"}, {"target": "release"}, {"state": "merged"}, None, {"drop_scan": True}))
+def test_merge_confirmation_survives_marking_ready_only_without_forge_drift(gl_home, monkeypatch, forge_update):
     import dash, decisions, greenlight
     monkeypatch.delenv("GREENLIGHT_ONLY", raising=False)
     row = {"id": "id-qa", "name": "qa", "project": "octo/app", "forge": "github",
@@ -3355,21 +3357,39 @@ def test_merge_confirmation_survives_marking_ready(gl_home, monkeypatch):
         return None, None
 
     monkeypatch.setattr(dash, "board", board)
+    def forge_state(*args):
+        import fcntl
+        with open(gl_home / "chat" / "conversation.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if forge_update is None:
+            return None
+        if forge_update.get("drop_scan"):
+            snap.write_text(json.dumps({"rows": []}))
+        return {"sha": "A", "target": "main", "state": "opened"} | forge_update
+
+    monkeypatch.setattr(greenlight, "mr_state", forge_state)
     monkeypatch.setattr(greenlight, "mr_details", lambda *a: {"sha": "A", "target_branch": "main", "state": "opened"})
     monkeypatch.setattr(chat, "run", mark_ready)
     events, captured = [], []
     monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
     chat.turn("Mark ready", "claude-haiku-5-5", None)
     assert events[-1]["ok"]
-    assert os.path.exists(chat.asked_path())
-    assert events[-1]["question_status"] == "saved"
     record, = decisions.load()
-    assert decisions.is_open(record) and record["step"] == "merge"
+    if forge_update != {}:
+        assert events[-1]["question_status"] == "expired"
+        assert not os.path.exists(chat.asked_path()) and not decisions.is_open(record)
+    else:
+        assert events[-1]["question_status"] == "saved"
+        assert os.path.exists(chat.asked_path()) and decisions.is_open(record) and record["step"] == "merge"
 
     _stub_run(monkeypatch, captured)
     chat.turn("Merge #42 now", "claude-haiku-5-5", None)
-    assert "STALE QUESTION" not in captured[0]["text"]
-    assert decisions.load()[0]["answer"] == "Merge #42 now"
+    if forge_update != {}:
+        assert "STALE QUESTION" in captured[0]["text"]
+        assert decisions.load()[0]["answer"] is None
+    else:
+        assert "STALE QUESTION" not in captured[0]["text"]
+        assert decisions.load()[0]["answer"] == "Merge #42 now"
     assert events[-1]["question_status"] == "none"
 
 
