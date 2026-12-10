@@ -46,7 +46,7 @@ Install it and read its `--help` (and its docs for the stream format). Write the
 3. Behaviour the test can't check. Decide for each; most need code:
    - `scripts/chat_norm.py`: `Norm.<name>(event)` maps its stream JSON to the app's events (copy the nearest existing one).
    - `scripts/harness_limits.py`: `_window_applies` (which usage windows cap which models) and `is_limit_error`'s patterns if its quota message is new.
-   - `scripts/usage.py`: a `<name>()` source for its plan usage (return `None` when it has no readable quota).
+   - Plan usage and its footer meter: see [Usage](#usage-plan-quota-and-the-footer-meters) below.
    - `scripts/worktree_trust.py`: `trust_args`, if it has a folder-trust gate greenlight should pre-answer.
    - `scripts/ade_common.py`: prompt patterns (`trust`, `command`, `edit`, …) so the board reads its TUI as waiting on you.
    - `scripts/ade_basement.py`: `agent_type` (title glyph or command name → harness); `scripts/session_reaper.py` if its
@@ -55,7 +55,7 @@ Install it and read its `--help` (and its docs for the stream format). Write the
    - `scripts/agent_sessions.py` / `session_reaper.TRANSCRIPTS`: only if greenlight can read its transcripts.
    - Subsets by design: `bughunt._REVIEW_SAFE_HARNESSES` (only if its toolless mode is truly read-only),
      `llmInvocation` in `ModelCatalog.swift` (the app's own quick calls: claude/codex/agy).
-   - UI: `harnessIcon`/`glanceMark`/`CommandPalette` icon (default `terminal`; a brand mark goes in `brand/icons/marks/`,
+   - UI: `harnessIcon`/`glanceMark`/`umMark`/`CommandPalette` icon (default `terminal`; a brand mark goes in `brand/icons/marks/`,
      then `python3 scripts/icons.py generate`, never an inline SVG), `ModelManufacturer` in `ModelCatalog.swift`,
      `terminal.html`'s interactive launch line, `app/web/shared/sessions.js`'s `RESUME_ID` (another contract test).
    - `scripts/uitest.py`: a stub binary for it beside the others.
@@ -63,6 +63,42 @@ Install it and read its `--help` (and its docs for the stream format). Write the
    chat's system prompt in `scripts/chat.py` (its "Agents:" line).
 5. Tests: add its argv/interactive/resume cases to `tests/test_harness.py`, a `Norm` case to the chat tests, and a usage
    case if you added a source.
+
+## Usage: plan quota and the footer meters
+
+Every harness gets a usage entry, even one that can't report: the footer then says "n/a" and why, instead of leaving the
+agent out silently.
+
+**How the data flows.** `usage.SOURCES[name]()` is called by `usage.fetch`, cached in `$GREENLIGHT_HOME/usage.json`
+(a minute, longer when rate-limited), and returned by `usage.current()` in config `agents` order. From there it goes to three places:
+- **The footer meters** in Greenlight Center and the Basement: `dash.py` serves it, `app/web/shared/usage_meters.js` draws it
+  (a mark, a bar, % used and the tightest window's reset; a click opens every window). That file is a shared block:
+  edit it, then run `python3 scripts/web_build.py generate` to copy it into `dashboard.html` and `terminal.html`.
+- **The menubar glance**: `glanceMeters` in `app/Sources/MenuBarPopover.swift` shows only the windows labelled `5h` and `week`,
+  matched as a whole word. Any other label shows in the footer only.
+- **Routing**: `harness_limits.is_capped` / `_window_applies` and `guardrails`' quota throttle read the raw cache. A window at
+  100% takes that harness, or just the models its label names, out of rotation until it resets.
+
+**Write the source** (`scripts/usage.py`, beside the others; add its line to the module docstring):
+- Return `{"windows": [{"label", "pct" (0–100 used), "resets" (epoch s or None)}], "plan"?, "note"?, "src"?}`.
+- `raise SignedOut()` when it isn't signed in: it's left out of the footer.
+  `raise Unavailable(note, plan)` when it is signed in but has no usage API: it shows n/a with the note. Say where the user can see their usage (see `opencode()`).
+  `raise Failed(note, code)` when the read fails: the meter keeps its last windows. `code` is a diag token such as `expired`, `auth` or `http`.
+- Read credentials where the CLI keeps them (honour its env override for the folder). Never copy them, and never refresh a
+  token: an expired one is `Failed(..., "expired")`, and the CLI renews it on its next run. Use the helpers: `_json`, `_get`
+  (timeout plus the cache's rate-limit wait), `_expired`, and `google_pools` for Google's quota buckets.
+- A harness that signs in through another provider's plan reuses that provider's source (`pi()` → claude's or codex's endpoint).
+- Labels: `5h` and `Week` for rolling windows (the glance needs them). Name per-model pools after the family
+  (`Opus`, `Flash`, `Pro`) so `_window_applies` caps only those models, and extend `_window_applies` when the new
+  harness's labels mean something new.
+- Add the source to `SOURCES` and the display name to `NAMES` (the drift test checks both).
+
+**The meter's mark**: `umMark` in `usage_meters.js` and `glanceMark` in `MenuBarPopover.swift`, both defaulting to `terminal`.
+A new mark goes in `brand/icons/marks/`, then `python3 scripts/icons.py generate`.
+
+**Test it**: add a case to `tests/test_usage.py` (the `provider_home` fixture fakes the CLI's files; stub `_get`). Cover
+signed in, signed out, an expired token and a bad answer. Then run `usage.py --force` against a real sign-in and look at the
+footer: in light and dark, at 0%, near the limit (80%, amber), at the limit (100%, red), n/a and refresh failed.
 
 ## Add or change a model
 
