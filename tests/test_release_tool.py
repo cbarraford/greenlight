@@ -303,6 +303,28 @@ def _step(wf: str, name: str) -> str:
     return wf[start:nxt if nxt > 0 else len(wf)]
 
 
+def test_release_workflow_builds_on_a_hosted_runner_with_its_pinned_xcode():
+    wf = (ROOT / ".github" / "workflows" / "release.yml").read_text()
+    # never the self-hosted Mac, which also runs PR and nightly jobs: every job is on a hosted Xcode image, none in another workflow
+    labels = [lb.split("#")[0].strip() for lb in re.findall(r"^ +runs-on *:(.*)$", wf, re.M)]
+    assert labels and all(re.fullmatch(r"xcode-\d+", lb) for lb in labels), labels
+    assert not re.search(r"^    uses:", wf, re.M)
+    # the pinned Xcode is selected on every run, before anything is checked or built, for xcrun and for app/release.sh (which
+    # builds with /Applications/Xcode.app), and nothing re-points either afterwards
+    assert wf.index("- name: Select Xcode ") < wf.index("- name: Check the tools")
+    pin = _step(wf, "Select Xcode ")
+    name, path = re.match(r"- name: Select Xcode ([\d.]+)", pin), re.search(r"^ +XCODE: /Applications/Xcode_([\d.]+)\.app", pin, re.M)
+    assert name and path and name[1] == path[1], pin.splitlines()[0]
+    assert not re.search(r"^ +(if|continue-on-error):", pin, re.M)
+    for line in ('sudo xcode-select -s "$XCODE/Contents/Developer"', 'sudo ln -sfn "$XCODE" /Applications/Xcode.app'):
+        assert re.search(rf"^ +{re.escape(line)}(  #.*)?$", pin, re.M), line
+    rest = wf[wf.index("- name: Check the tools"):]
+    assert "DEVELOPER_DIR:" not in wf and not re.search(r"xcode-select|/Applications/Xcode|DEVELOPER_DIR|setup-xcode", rest)
+    assert "tc=/Applications/Xcode.app/Contents/Developer" in (ROOT / "app" / "release.sh").read_text()
+    # a missing Xcode stops the job: never another toolchain
+    assert re.search(r'^ +\[ -d "\$XCODE" \] \|\| \{ echo "::error::.*; exit 1; \}(  #.*)?$', pin, re.M) and "XCODE=" not in pin
+
+
 def test_release_workflow_guards_the_key_the_feed_and_reruns():
     wf = (ROOT / ".github" / "workflows" / "release.yml").read_text()
     # the signing key reaches only the step that signs; the rest only learn whether it is set
