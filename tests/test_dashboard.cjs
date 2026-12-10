@@ -4386,6 +4386,84 @@ test("a page opens quick: a stale reply paints the cached layout and asks the de
   assert.deepEqual([(await posts(page, "page")).at(-1).quick, (await posts(page, "page")).at(-1).fresh], [false, true]);
 });
 
+test("page-sig-too-broad: an agent turn, an owner or a state lift neither refetches nor redesigns an open page; a step, an MR state, a verdict or an attempt does", async page => {
+  const base = puck("plan-a", "Alpha", "idle");
+  const snapWith = over => ({...SNAP, pucks: [{...base, ...over}, SNAP.pucks[1]]});
+  await page.evaluate(s => window.mc.update(s), snapWith({}));
+  await page.evaluate(() => openPage("plan-a"));
+  let sent = await posts(page, "page");
+  await page.evaluate(r => window.mc.page({name: "plan-a", req: r, designed: 1, facts: {history: []}, layout: {tiles: []}}), sent.at(-1).req);
+  const n = sent.length;
+  for (const over of [{agent: {...base.agent, state: "working"}, state: "working"}, {owner: "me", state: "raised"},
+                      {agent: {...base.agent, state: "waiting"}, state: "needs", was: "working"}, {owner: "ci", agent: {...base.agent, state: "idle"}}]) {
+    await page.evaluate(s => window.mc.update(s), snapWith(over));
+    assert.equal((await posts(page, "page")).length, n, `no refetch for ${JSON.stringify(over)}`);
+  }
+  let i = n;
+  for (const over of [{step: "review"}, {step: "review", mr: {state: "opened", iid: 1}}, {step: "review", mr: {state: "opened", iid: 1, verify: {verdict: "pass", round: 1}}},
+                      {step: "review", mr: {state: "opened", iid: 1, verify: {verdict: "pass", round: 1}}, attempts: {count: 2}}]) {
+    await page.evaluate(s => window.mc.update(s), snapWith(over));
+    sent = await posts(page, "page");
+    assert.equal(sent.length, ++i, `a refetch for ${JSON.stringify(over)}`);
+    assert.deepEqual([sent.at(-1).quick, sent.at(-1).fresh], [true, false]);
+    await page.evaluate(r => window.mc.page({name: "plan-a", req: r, designed: 2, facts: {history: []}, layout: {tiles: []}}), sent.at(-1).req);
+  }
+  // the agent's newest message shows though the page's facts (fetched at open) have an older one
+  await page.evaluate(s => window.mc.update(s), snapWith({step: "review", mr: {state: "opened", iid: 1, verify: {verdict: "pass", round: 1}}, attempts: {count: 2}, agent: {...base.agent, last: "the tail of it"}}));  // the snapshot keeps the message's last 400 chars
+  await page.evaluate(r => window.mc.page({name: "plan-a", req: r, designed: 2, facts: {history: [], puck: {agent: {last: "The start of a long message, then the tail of it"}}}, layout: {tiles: []}}), (await posts(page, "page")).at(-1).req);
+  assert.match(await page.textContent("#main"), /The start of a long message/, "the facts' whole message while it's the newest");
+  await page.evaluate(s => window.mc.update(s), snapWith({step: "review", mr: {state: "opened", iid: 1, verify: {verdict: "pass", round: 1}}, attempts: {count: 2}, agent: {...base.agent, last: "A newer message"}}));
+  assert.equal((await posts(page, "page")).length, i, "a new message is no refetch");
+  assert.match(await page.textContent("#main"), /A newer message/);
+  assert.doesNotMatch(await page.textContent("#main"), /The start of a long message/);
+});
+
+test("a page's designer follow-up never holds the facts back, its late reply never clobbers a newer page, and a failed one keeps the layout shown", async page => {
+  const base = puck("plan-a", "Alpha", "idle");
+  const snapWith = over => ({...SNAP, pucks: [{...base, ...over}, SNAP.pucks[1]]});
+  const tile = (title, value) => ({tiles: [{widget: "stat", title, props: {value}}]});
+  await page.evaluate(s => window.mc.update(s), snapWith({}));
+  await page.evaluate(() => openPage("plan-a"));
+  let sent = await posts(page, "page");
+  await page.evaluate(([r, L]) => window.mc.page({name: "plan-a", req: r, stale: true, designed: 1000, facts: {history: []}, layout: L}), [sent[0].req, tile("Cached", "OLD")]);
+  sent = await posts(page, "page");
+  const follow = sent.at(-1);
+  assert.deepEqual([sent.length, follow.quick, follow.fresh], [2, false, false]);
+  assert.equal(await page.evaluate(() => ui.page.designing), true);
+  // the step moves while the designer is still out: the facts are asked again right away (a hung designer can't hold them)
+  await page.evaluate(s => window.mc.update(s), snapWith({step: "review"}));
+  sent = await posts(page, "page");
+  assert.equal(sent.length, 3, "a move refetches while only the designer is out");
+  const refetch = sent.at(-1);
+  assert.ok(refetch.req > follow.req && refetch.quick === true);
+  assert.equal(await page.evaluate(() => ui.page.designing), false);
+  // the superseded follow-up's reply (a layout for the old step) is ignored, however late
+  await page.evaluate(([r, L]) => window.mc.page({name: "plan-a", req: r, designed: 2000, facts: {history: [], mark: "late"}, layout: L}), [follow.req, tile("Late", "LATE")]);
+  assert.match(await page.textContent(".ins"), /Cached.*OLD/);
+  assert.doesNotMatch(await page.textContent(".ins"), /Late/);
+  // no second refetch while that quick ask is out
+  await page.evaluate(s => window.mc.update(s), snapWith({step: "merge"}));
+  assert.equal((await posts(page, "page")).length, 3, "a quick ask in flight isn't superseded by the next move");
+  await page.evaluate(([r, L]) => window.mc.page({name: "plan-a", req: r, designed: 3000, facts: {history: [], mark: "newest"}, layout: L}), [refetch.req, tile("Newest", "NEW")]);
+  assert.match(await page.textContent(".ins"), /Newest.*NEW/);
+  await page.evaluate(([r, L]) => window.mc.page({name: "plan-a", req: r, designed: 4000, facts: {history: []}, layout: L}), [follow.req, tile("Late", "LATE")]);
+  assert.match(await page.textContent(".ins"), /Newest.*NEW/, "a late design never clobbers the newer page");
+  assert.equal(await page.evaluate(() => ui.page.resp.facts.mark), "newest");
+
+  // a follow-up that fails outright keeps the layout already on screen, with its error and without "updating…"
+  await page.evaluate(() => { closePage(); openPage("plan-a") });
+  sent = await posts(page, "page");
+  await page.evaluate(([r, L]) => window.mc.page({name: "plan-a", req: r, stale: true, designed: 5000, facts: {history: [], mark: "quick"}, layout: L}), [sent.at(-1).req, tile("Shown", "KEEP")]);
+  sent = await posts(page, "page");
+  await page.evaluate(r => window.mc.page({name: "plan-a", req: r, error: "couldn't load this page (exit 255)"}), sent.at(-1).req);
+  const ins = await page.textContent(".ins");
+  assert.match(ins, /Shown.*KEEP/);
+  assert.match(ins, /couldn't load this page/);
+  assert.doesNotMatch(ins, /updating…/);
+  assert.equal(await page.evaluate(() => ui.page.resp.facts.mark), "quick");
+  assert.equal((await posts(page, "page")).length, sent.length, "an error asks for nothing more");
+});
+
 test("widget renderers (bar, stack, grid, steps, meter, spark) handle normal, zero, NaN, and XSS inputs (TEST-ADD-11)", async page => {
   const xss = '<img src=x onerror="window.__w_xss=1">';
   const res = await page.evaluate(xss => {

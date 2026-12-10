@@ -962,7 +962,8 @@ def snapshot(full=False, live=None):  # full: the agent's whole last message (pa
             pucks[-1]["attempts"] = att
         pucks[-1]["moves"] = moves(r, blk, card=card, attempts=att)  # the hex card's smart button, the same as the Basement card's
         pucks[-1]["sig"] = sig(pucks[-1])
-        pucks[-1]["built"] = page.get("sig") == pucks[-1]["sig"] and page.get("v") == PAGE_V  # its page layout is current; else the app queues a build
+        # its page layout is current (page_key: an agent's turn leaves it so); else the app queues a build
+        pucks[-1]["built"] = page_change(page, page_key(pucks[-1]), page_parts(pucks[-1]))[0] == "hit"
         # the hover card's button, written ahead (the app runs `suggest` for a puck whose state moved); None until then
         pucks[-1]["advice"] = advice(r, attempts=att)  # None: the suggestion's advice line stands in
         pucks[-1].update(suggestion_fields(r["name"], r, att, pucks[-1]["advice"], blk, pucks[-1]["sig"]))
@@ -2749,8 +2750,15 @@ def validate(layout):
             "wide": card(wide) if ok(wide, WIDE) else None}
 
 
-# What a page's sig is made of, by name: the `page` span's `changed` says which of them moved since the cached layout.
+# What a puck's sig is made of, by name. The sig is the board's "this workspace moved" (the decision queue, a move's settle,
+# suggest's fallback key): it stays what it was. The page's layout keys on PAGE_FIELDS, a subset of it.
 SIG_FIELDS = ("state", "step", "owner", "agent", "mr", "verdict", "stale", "round", "attempts", "stuck")
+# What a page's layout is built from: the step, the MR's state, the verify verdict and the attempts. Not the agent's working or
+# idle, the owner or the puck state they lift: the designer never shows them (the page's fixed parts do), so an agent's turn
+# redesigns nothing. Not the head sha or pipeline either: that would redesign on every push. The `page` span's `changed`
+# names which of these moved.
+PAGE_FIELDS = ("step", "mr", "verdict", "stale", "round", "attempts", "stuck")
+_PAGE_OF_SIG = tuple(SIG_FIELDS.index(k) for k in PAGE_FIELDS)
 
 
 def sig_parts(p):
@@ -2764,15 +2772,36 @@ def sig(p):
     return hashlib.sha1(json.dumps(sig_parts(p)).encode()).hexdigest()[:12]
 
 
+def page_parts(p):
+    parts = sig_parts(p)
+    return [parts[i] for i in _PAGE_OF_SIG]
+
+
+def page_key(p):
+    """The cached layout's key: a hash of page_parts (PAGE_FIELDS)."""
+    return hashlib.sha1(json.dumps(page_parts(p)).encode()).hexdigest()[:12]
+
+
 def cached_page(name):
     return _read_cached_json_file(DASH / "pages" / f"{safe(name)}.json") or {}
 
 
-def page_change(cached, s, parts, fresh=False):
+def _cached_parts(cached):
+    """A cached layout's page_parts: as kept, or projected from an entry written before PAGE_FIELDS (keyed on the whole
+    sig, its parts SIG_FIELDS long), so the upgrade redesigns only the pages whose layout fields moved. None when unknown."""
+    old = cached.get("parts")
+    if not isinstance(old, list):
+        return None
+    if "key" in cached:
+        return old if len(old) == len(PAGE_FIELDS) else None
+    return [old[i] for i in _PAGE_OF_SIG] if len(old) == len(SIG_FIELDS) else None
+
+
+def page_change(cached, key, parts, fresh=False):
     """Why page() would design again, as (op, changed): ("hit", None) when the cached layout is current; ("miss", "none") with
-    no layout cached; else ("stale", what moved): the sig's fields that did, joined by + in SIG_FIELDS order, "v" for a new
-    PAGE_V, "fresh" when asked to, "unknown" for an entry from before `parts` was kept. s: sig() of the puck parts is of."""
-    if not fresh and cached.get("sig") == s and cached.get("v") == PAGE_V:
+    no layout cached; else ("stale", what moved): the PAGE_FIELDS that did, joined by + in that order, "v" for a new PAGE_V,
+    "fresh" when asked to, "unknown" for an entry whose parts aren't known. key: page_key() of the puck parts is of."""
+    if not fresh and cached.get("v") == PAGE_V and (cached.get("key") == key if "key" in cached else _cached_parts(cached) == parts):
         return "hit", None
     if not isinstance(cached.get("layout"), dict):
         return "miss", "none"
@@ -2780,10 +2809,10 @@ def page_change(cached, s, parts, fresh=False):
         return "stale", "fresh"
     if cached.get("v") != PAGE_V:
         return "stale", "v"
-    old = cached.get("parts")
-    if not isinstance(old, list) or len(old) != len(SIG_FIELDS):
+    old = _cached_parts(cached)
+    if old is None:
         return "stale", "unknown"
-    return "stale", "+".join(k for k, a, b in zip(SIG_FIELDS, old, parts, strict=True) if a != b) or "unknown"
+    return "stale", "+".join(k for k, a, b in zip(PAGE_FIELDS, old, parts, strict=True) if a != b) or "unknown"
 
 
 PAGE_LOCK_WAIT = 240  # seconds a page run waits for another run designing the same workspace (harness.ask: 180 s per model run)
@@ -2823,9 +2852,28 @@ def _cached_page_dict(name):
     return c if isinstance(c, dict) else {}
 
 
-def _redesign(name, f, s, parts, fresh, sp, designer):
-    """The page's layout designed again, under _page_lock. A run that waited on another one designing this workspace uses its
-    layout when that one is current (result shared); one that gave up waiting keeps the cached layout (result busy)."""
+@contextlib.contextmanager
+def _outlive_cancel():
+    """The design and its cache write outlive the app cancelling this RPC. A newer page post from the same window terminates
+    the one in flight (#482's cancelable RPCs): locally SIGTERM reaches this process (the login shell execs it), and an ssh
+    session's end can hang it up. The model's answer still lands in the cache, for the page's next ask and the next open.
+    Main thread only (signal.signal's rule); the handlers come back after."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    old = {n: signal.signal(n, signal.SIG_IGN) for n in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        yield
+    finally:
+        for n, h in old.items():
+            signal.signal(n, h)
+
+
+def _redesign(name, f, at, fresh, sp, designer):
+    """The page's layout designed again, under _page_lock. f: the facts, gathered at `at` (wall clock). A run that waited on
+    another one designing this workspace uses its layout when that one is current, or was built from facts newer than f
+    (result shared): an older run never overwrites a newer layout. One that gave up waiting keeps the cached layout (busy)."""
+    key, parts = page_key(f["puck"]), page_parts(f["puck"])
     t = time.monotonic()
     with _page_lock(name) as held:
         sp["lock_secs"] = time.monotonic() - t
@@ -2833,13 +2881,15 @@ def _redesign(name, f, s, parts, fresh, sp, designer):
         if not held:
             sp["result"] = "busy"
             return cached
-        if not fresh and page_change(cached, s, parts)[0] == "hit":
+        newer = isinstance(cached.get("at"), int | float) and cached["at"] > at and isinstance(cached.get("layout"), dict)
+        if not fresh and (newer or page_change(cached, key, parts)[0] == "hit"):
             sp["result"] = "shared"
             return cached
         t = time.monotonic()
         try:
-            cached = {"v": PAGE_V, "sig": s, "parts": parts, "designed": int(time.time()), "layout": design(f, **designer)}
-            _write_json(DASH / "pages" / f"{safe(name)}.json", cached)
+            with _outlive_cancel():
+                cached = {"v": PAGE_V, "key": key, "parts": parts, "at": at, "designed": int(time.time()), "layout": design(f, **designer)}
+                _write_json(DASH / "pages" / f"{safe(name)}.json", cached)
         except Exception as e:  # designer down / out of tokens: keep the old layout, say why
             sp["result"] = "failed"
             cached = cached | {"error": f"designer failed: {str(e)[:200]}"}
@@ -2848,24 +2898,23 @@ def _redesign(name, f, s, parts, fresh, sp, designer):
 
 
 def page(name, fresh=False, quick=False, **designer):
-    """facts + the page's layout, designed again (a model run) when its sig or PAGE_V moved since the cached one, or when
-    fresh. quick: never design; a layout that would be is returned as cached (none on a miss) with stale: true, and the page
-    asks again without quick for the new one (stale-while-revalidate: the facts don't wait on the model).
+    """facts + the page's layout, designed again (a model run) when its page_key or PAGE_V moved since the cached one, or
+    when fresh. quick: never design; a layout that would be is returned as cached (none on a miss) with stale: true, and the
+    page asks again without quick for the new one (stale-while-revalidate: the facts don't wait on the model).
     A `page` span times the facts and any design: op hit (the cached layout), miss (none cached) or stale (a cached
     one redesigned), and `changed`, what moved (page_change); result deferred for a quick stale reply."""
     with diag.span("page", ws_h=diag.h(name)) as sp:
-        t = time.monotonic()
+        t, at = time.monotonic(), time.time()
         f = facts(name)
         sp["facts_secs"] = time.monotonic() - t
         cached = _cached_page_dict(name)
-        s, parts = sig(f["puck"]), sig_parts(f["puck"])
-        sp["op"], sp["changed"] = page_change(cached, s, parts, fresh)
+        sp["op"], sp["changed"] = page_change(cached, page_key(f["puck"]), page_parts(f["puck"]), fresh)
         stale = sp["op"] != "hit" and quick
         if stale:
             sp["result"] = "deferred"
         elif sp["op"] != "hit":
-            cached = _redesign(name, f, s, parts, fresh, sp, designer)
-        out = {"name": name, "facts": f, **{k: v for k, v in cached.items() if k != "parts"}}
+            cached = _redesign(name, f, at, fresh, sp, designer)
+        out = {"name": name, "facts": f, **{k: v for k, v in cached.items() if k not in ("parts", "at")}}
         return (out | {"stale": True}) if stale else out
 
 
@@ -4071,10 +4120,21 @@ def _cli_json(a, fn, base=None, cap=200, err_extra=None):
     base = base or {}
     try:
         out = fn()
-        print(json.dumps({**base, **out} if isinstance(out, dict) else out))
+        line = json.dumps({**base, **out} if isinstance(out, dict) else out)
     except Exception as e:
         oops(a, e)
-        print(json.dumps({**base, **(err_extra or {}), "error": str(e)[:cap]}))
+        line = json.dumps({**base, **(err_extra or {}), "error": str(e)[:cap]})
+    _print_answer(line)
+
+
+def _print_answer(line):
+    """An RPC's one JSON line. The app may have cancelled it (a newer ask from the same window): the pipe is gone and nobody
+    reads the answer, so that is no error. stdout goes to /dev/null so the exit's flush doesn't raise again."""
+    try:
+        print(line, flush=True)
+    except BrokenPipeError:
+        with contextlib.suppress(OSError):
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
 
 
 def _cli_run(a):
