@@ -2779,8 +2779,12 @@ def sig_parts(p):
             v.get("verdict"), v.get("stale"), v.get("round"), att.get("count", 0), bool(att.get("stuck"))]
 
 
+def _digest(parts):
+    return hashlib.sha1(json.dumps(parts).encode()).hexdigest()[:12]
+
+
 def sig(p):
-    return hashlib.sha1(json.dumps(sig_parts(p)).encode()).hexdigest()[:12]
+    return _digest(sig_parts(p))
 
 
 def page_parts(p):
@@ -2790,7 +2794,14 @@ def page_parts(p):
 
 def page_key(p):
     """The cached layout's key: a hash of page_parts (PAGE_FIELDS)."""
-    return hashlib.sha1(json.dumps(page_parts(p)).encode()).hexdigest()[:12]
+    return _digest(page_parts(p))
+
+
+def page_sigs(p):
+    """(page_key, page_parts, sig) of puck p, from one sig_parts(): what page() and _redesign() check a cached layout with."""
+    whole = sig_parts(p)
+    parts = [whole[i] for i in _PAGE_OF_SIG]
+    return _digest(parts), parts, _digest(whole)
 
 
 def cached_page(name):
@@ -2818,8 +2829,8 @@ def _legacy_hit(cached, parts, whole):
 def page_change(cached, key, parts, fresh=False, whole=None):
     """Why page() would design again, as (op, changed): ("hit", None) when the cached layout is current; ("miss", "none") with
     no layout cached; else ("stale", what moved): the PAGE_FIELDS that did, joined by + in that order, "v" for a new PAGE_V,
-    "fresh" when asked to, "unknown" for an entry whose parts aren't known. key: page_key() of the puck parts is of; whole:
-    its sig(), for an entry from before page_key (_legacy_hit)."""
+    "fresh" when asked to, "unknown" for an entry whose parts aren't known. parts: the puck's page_parts(), key: their
+    page_key(); whole: the puck's sig(), for an entry from before page_key (_legacy_hit)."""
     if not fresh and cached.get("v") == PAGE_V and (cached.get("key") == key if "key" in cached else _legacy_hit(cached, parts, whole)):
         return "hit", None
     if not isinstance(cached.get("layout"), dict):
@@ -2893,7 +2904,7 @@ def _redesign(name, f, at, fresh, sp, designer):
     another one designing this workspace uses its layout when that one is current, or was built from facts newer than f
     (result shared): an older run never overwrites a newer layout. One that gave up waiting returns the cached layout stale
     (busy), so the page asks again."""
-    key, parts = page_key(f["puck"]), page_parts(f["puck"])
+    key, parts, whole = page_sigs(f["puck"])
     t = time.monotonic()
     with _page_lock(name) as held:
         sp["lock_secs"] = time.monotonic() - t
@@ -2902,7 +2913,7 @@ def _redesign(name, f, at, fresh, sp, designer):
             sp["result"] = "busy"
             return cached | {"stale": True}
         newer = isinstance(cached.get("at"), int | float) and cached["at"] > at and isinstance(cached.get("layout"), dict)
-        if not fresh and (newer or page_change(cached, key, parts, whole=sig(f["puck"]))[0] == "hit"):
+        if not fresh and (newer or page_change(cached, key, parts, whole=whole)[0] == "hit"):
             sp["result"] = "shared"
             return cached
         t = time.monotonic()
@@ -2928,7 +2939,8 @@ def page(name, fresh=False, quick=False, **designer):
         f = facts(name)
         sp["facts_secs"] = time.monotonic() - t
         cached = cached_page(name)
-        sp["op"], sp["changed"] = page_change(cached, page_key(f["puck"]), page_parts(f["puck"]), fresh, whole=sig(f["puck"]))
+        key, parts, whole = page_sigs(f["puck"])
+        sp["op"], sp["changed"] = page_change(cached, key, parts, fresh, whole=whole)
         stale = sp["op"] != "hit" and quick
         if stale:
             sp["result"] = "deferred"
