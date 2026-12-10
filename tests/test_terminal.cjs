@@ -4,7 +4,7 @@
 //
 // The browser is $CHROME, else Playwright's own. No ptys: the app's side is a stub that records what the page posts.
 const fs = require("fs"), path = require("path"), os = require("os"), assert = require("assert");
-const { launchBrowser, shard } = require("./js_harness.cjs");
+const { launchBrowser, shard, ENGINE } = require("./js_harness.cjs");
 
 // the page loads ghostty-web.js beside it, as the app bundle has it
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "term-"));
@@ -84,6 +84,131 @@ test("footer: live, the last scan with ↻ (a click asks the app, then spins unt
   assert.equal(await page.$eval("#bfoot", e => getComputedStyle(e).display), "none", "the Pipe has no footer");
   assert.equal(await page.$eval("#sfoot", e => e.getClientRects().length), 0, "nor the sidebar's counts");
   assert.deepEqual(page._errs, []);
+});
+
+test("a sidebar count opens its workspaces as a usage meter opens its windows: repo, MR, step, who it's on and why; a row opens the workspace, ↗ its MR", async page => {
+  const now = Math.floor(Date.now() / 1000), w = (name, o) => ({ade: "orca", project: "octo/greenlight", name, path: `/w/${name}`, branch: name, main: false, agent: "none", ...o});
+  const trees = [  // a project's main checkout first, as dash.py sends it
+    {ade: "orca", project: "octo/greenlight", name: "greenlight", path: "/w/greenlight", branch: "main", main: true, agent: "waiting"},  // a main checkout: no scan, no state, why or step
+    w("sidebar", {agent: "waiting", state: "needs", why: "agent is waiting on your answer: which port?", step: "mr_open", owner: "agent",
+      mr: {ref: "#51", title: "Sidebar fix", web_url: "https://example.invalid/pr/51", pipeline: "failed"}}),
+    w("blocking", {state: "needs", why: "You're blocking: review requested", step: "reviewed", owner: "reviewers"}),
+    w("ci-red", {state: "raised", why: "your move", step: "ci_green", owner: "me", mr: {ref: "#52", pipeline: "failed"}}),
+    w("busy", {agent: "working", state: "working", why: "agent working", step: "threads", owner: "me"}),
+    w("review", {state: "quiet", why: "waiting on reviewers", step: "reviewed", owner: "reviewers"}),
+    w("parked", {state: "raised", parked: true, why: "your move", step: "threads", owner: "me"}),
+    w("shipped", {state: "done", why: "goal reached", step: "done", owner: "done", mr: {ref: "#40", state: "merged"}}),
+    w("asked", {puck: "asked", state: "quiet", why: "waiting on reviewers", step: "reviewed", owner: "reviewers"})];  // greenlight asks about it (term.asked)
+  const usage = [{id: "claude", name: "Claude", state: "ok", at: now, windows: [{label: "5h", pct: 30, resets: now + 3600}]}];
+  page = await boot(page.context().browser(), null, "", {trees, usage, ts: now, scanned: now - 60});
+  await page.evaluate(() => term.asked(["asked"]));
+  await page.evaluate(() => { $("side").style.width = "480px"; foot() });
+  assert.deepEqual(await page.$$eval("#sfoot .fst", es => es.map(e => [e.tagName, e.dataset.k, e.getAttribute("aria-expanded")])),
+    [["BUTTON", "needs", "false"], ["BUTTON", "raised", "false"], ["BUTTON", "working", "false"], ["BUTTON", "quiet", "false"], ["BUTTON", "done", "false"]], "every count is a button that opens a popover");
+  await page.click("#sfoot .fst[data-k=needs]");
+  assert.equal(await page.$eval("#sfoot .fst[data-k=needs]", e => e.getAttribute("aria-expanded")), "true");
+  const rows = () => page.$$eval("#fspop .fsrow", rs => rs.map(r => [r.dataset.ws, ...[...r.querySelector(".fsgo").childNodes].map(c => c.textContent)]));
+  assert.match(await page.textContent("#fspop .fshd"), /Needs you\s*4/);
+  assert.deepEqual(await rows(), [["/w/greenlight", "greenlight", "on you · octo/greenlight", "agent is waiting on your answer"],
+    ["/w/sidebar", "sidebar#51", "Open MR · on you · octo/greenlight", "agent is waiting on your answer: which port?"],
+    ["/w/blocking", "blocking", "Reviewed · on you · octo/greenlight", "You're blocking: review requested"],
+    ["/w/asked", "asked", "Reviewed · on you · octo/greenlight", "greenlight is asking about it"]], "lifted into Needs you: the row says so, not its scan's owner; nothing reads null");
+  assert.equal(await page.$eval("#fspop .fsrow[data-ws='/w/sidebar'] .fsgo", b => b.title), "Open sidebar\nOpen MR · on you · octo/greenlight\nSidebar fix\nagent is waiting on your answer: which port?",
+    "its tooltip says the whole of it, the line a long repo ellipsizes too");
+  const tone = await page.$eval("#sfoot .fst[data-k=needs]", e => [getComputedStyle(e).color, getComputedStyle(e).getPropertyValue("--tn").trim(), getComputedStyle(e.querySelector("svg")).color]);
+  assert.ok(tone[1], "the count has its tone"); assert.equal(tone[0], tone[2], `the count's words keep its tone, as its hex: ${tone}`);
+  assert.equal(await page.evaluate(() => document.activeElement.id), "fspop", "focus goes into the popover, as a meter's");
+  const box = await page.evaluate(() => { const p = $("fspop").getBoundingClientRect(), c = document.querySelector("#sfoot .fst[data-k=needs]").getBoundingClientRect(); return [innerHeight - parseFloat($("fspop").style.bottom), c.top, parseFloat($("fspop").style.left), c.left] });  // its style: the opening scale moves its box
+  assert.ok(box[0] <= box[1] - 7 && Math.abs(box[2] - Math.max(8, box[3])) < 1, `above its count, from its left edge: ${box}`);
+  assert.deepEqual(await page.$eval("#fspop", p => p.className), "umpop fspop", "the usage popover's look");
+  await page.click("#fspop .fsurl");
+  assert.deepEqual((await posts(page, "url")).map(m => m.url), ["https://example.invalid/pr/51"], "↗ opens the MR");
+  await page.click("#sfoot .fst[data-k=raised]");  // another count: its own list in the same popover
+  assert.deepEqual(await rows(), [["/w/ci-red", "ci-red#52", "Fix CI · on you · octo/greenlight", "your move"]], "a parked workspace counts under waiting, not here");
+  await page.click("#sfoot .fst[data-k=quiet]");
+  assert.deepEqual(await rows(), [["/w/review", "review", "Reviewed · on reviewers · octo/greenlight", "waiting on reviewers"],
+    ["/w/parked", "parked", "Threads · parked · octo/greenlight"]], "a parked row waits: not its scan's \"on you\"");
+  await page.click("#sfoot .fst[data-k=working]");
+  assert.deepEqual(await rows(), [["/w/busy", "busy", "Threads · on an agent, working · octo/greenlight", "agent working"]], "working: on its agent, not the scan's \"on you\"");
+  await page.click("#sfoot .fst[data-k=quiet]");
+  await page.click("#sfoot .fst[data-k=quiet]");
+  assert.equal(await page.$("#fspop"), null, "its count again closes it");
+  await page.click("#sfoot .fst[data-k=done]");
+  assert.deepEqual(await rows(), [["/w/shipped", "shipped#40", "Done · octo/greenlight", "goal reached"]], "done: the step, no owner");
+  await page.mouse.click(700, 300);
+  assert.equal(await page.$("#fspop"), null, "a click outside closes it");
+  await page.focus("#sfoot .fst[data-k=quiet]"); await page.keyboard.press("Enter");
+  await page.keyboard.press("ArrowDown"); await page.keyboard.press("ArrowDown");
+  assert.equal(await page.evaluate(() => document.activeElement.closest(".fsrow")?.dataset.ws), "/w/parked", "↓ walks the rows");
+  await page.evaluate(t => term.workspaces(t), {trees: trees.map(x => x.name === "review" ? {...x, why: "waiting on bob"} : x), ts: now, scanned: now - 60});
+  assert.equal(await page.textContent("#fspop .fsrow .fswhy"), "waiting on bob", "the list follows the trees while open");
+  assert.equal(await page.evaluate(() => document.activeElement.closest(".fsrow")?.dataset.ws), "/w/parked", "and keeps the row you're on");
+  await page.evaluate(() => { $("card").hidden = false });  // a sidebar row's hover card up meanwhile
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$("#fspop"), null, "Esc closes it, even with a hover card up");
+  assert.equal(await page.$eval("#card", c => c.hidden), false, "the card is the next Esc's"); await page.evaluate(() => { $("card").hidden = true });
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.k), "quiet", "and gives focus back to its count");
+  await page.evaluate(t => term.workspaces(t), {trees: trees.filter(x => x.name !== "shipped"), usage, ts: now, scanned: now - 60});
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.k), "quiet", "the counts redrawn: focus stays on its count");
+  await page.keyboard.press("Enter"); assert.ok(await page.$("#fspop"));
+  await page.focus("#bfoot .um[data-id=claude]"); await page.keyboard.press("Enter");
+  assert.deepEqual([!!await page.$("#umpop"), !!await page.$("#fspop")], [true, false], "↵ on a usage meter: its popover takes the count's place");
+  await page.focus("#sfoot .fst[data-k=quiet]"); await page.keyboard.press("Enter");
+  assert.deepEqual([!!await page.$("#umpop"), !!await page.$("#fspop")], [false, true], "↵ on a count: its list takes the meter's place");
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => find(true)); await page.click("#sfoot .fst[data-k=quiet]"); await page.keyboard.press("Escape");
+  assert.deepEqual([!!await page.$("#fspop"), await page.$eval("#find", f => f.hidden)], [false, false], "with the find bar open: Esc closes the list first");
+  await page.evaluate(() => find(false));
+  await page.click("#sfoot .fst[data-k=quiet]"); await page.evaluate(() => cur.focus.t.focus());
+  assert.equal(await page.$("#fspop"), null, "focus leaving for a terminal (a dialog, Tab) closes it");
+  // Tab off the last row: the keys go nowhere (body). WebKit's Tab skips buttons (no full keyboard access), so there a blur puts them where Tab would
+  const tabOffLast = () => ENGINE !== "webkit" ? page.keyboard.press("Tab") : page.evaluate(() => document.activeElement.blur());
+  await page.click("#sfoot .fst[data-k=quiet]"); await page.keyboard.press("ArrowUp"); await tabOffLast();
+  assert.ok(await page.$("#fspop"), "Tab off the last row: the keys are nowhere (body), the list still theirs");
+  await page.evaluate(() => { $("card").hidden = false }); await page.keyboard.press("Escape");
+  assert.deepEqual([!!await page.$("#fspop"), await page.$eval("#card", c => c.hidden)], [false, false], "keys nowhere: Esc is the list's before the card's");
+  await page.evaluate(() => { $("card").hidden = true });
+  await page.evaluate(() => find(true)); await page.click("#sfoot .fst[data-k=quiet]"); await page.keyboard.press("ArrowUp"); await tabOffLast(); await page.keyboard.press("Escape");
+  assert.deepEqual([!!await page.$("#fspop"), await page.$eval("#find", f => f.hidden)], [false, false], "keys nowhere: Esc is the list's before the find bar's");
+  await page.evaluate(() => find(false));
+  if (ENGINE !== "webkit") {  // Tab on round the page (WebKit's Tab never reaches it)
+    await page.click("#sfoot .fst[data-k=quiet]"); await page.keyboard.press("ArrowUp"); await page.keyboard.press("Tab"); await page.keyboard.press("Tab");
+    assert.equal(await page.$("#fspop"), null, "Tab on round the page: focus lands outside it and it closes");
+  }
+  await page.evaluate(() => enterCopyMode(cur.focus)); await page.click("#sfoot .fst[data-k=quiet]"); await page.keyboard.press("ArrowDown"); await page.keyboard.press("ArrowDown");
+  assert.deepEqual([await page.evaluate(() => document.activeElement.closest(".fsrow")?.dataset.ws), await page.evaluate(() => cm.on)], ["/w/parked", true], "in a terminal's copy mode the list keeps its keys");
+  await page.keyboard.press("Escape");
+  assert.deepEqual([!!await page.$("#fspop"), await page.evaluate(() => cm.on)], [false, true], "its Esc closes the list, not copy mode");
+  await page.click("#sfoot .fst[data-k=quiet]"); await page.keyboard.press("ArrowUp"); await tabOffLast(); await page.keyboard.press("Escape");
+  assert.deepEqual([!!await page.$("#fspop"), await page.evaluate(() => cm.on)], [false, true], "keys nowhere: the same");
+  await page.evaluate(() => exitCopyMode());
+  await page.evaluate(() => new Promise(r => cur.focus.t.write("\x1b[2J\x1b[Hhello world foo\r\n", r)));
+  await page.evaluate(() => enterCopyMode(cur.focus));
+  for (const k of ["0", "v", "l", "l", "l", "l"]) await page.keyboard.press(k);
+  await page.click("#sfoot .fst[data-k=quiet]"); await page.keyboard.press("Escape"); await page.keyboard.press("y");
+  assert.equal((await posts(page, "copy")).pop()?.text, "hello", "a copy-mode selection survives a count's list: y copies it, not the line");
+  await page.evaluate(() => enterCopyMode(cur.focus)); for (const k of ["0", "v", "l", "l"]) await page.keyboard.press(k);
+  await page.click("#sfoot .fst[data-k=quiet]"); await page.click("#sfoot .fst[data-k=quiet]"); await page.waitForTimeout(50);  // its count's click closes it
+  await page.evaluate(() => cur.focus.t.focus()); await page.keyboard.press("y");
+  assert.equal((await posts(page, "copy")).pop()?.text, "hel", "closed by its count's click: the selection still");
+  await page.evaluate(() => new Promise(r => cur.focus.t.write([...Array(200)].map((_, i) => `line ${i}`).join("\r\n") + "\r\n", r)));
+  await page.evaluate(() => enterCopyMode(cur.focus)); await page.click("#sfoot .fst[data-k=quiet]");
+  const back = await page.evaluate(() => { cur.focus.t.scrollToLine(40); return Math.floor(cur.focus.t.viewportY) });
+  await page.keyboard.press("Escape");
+  assert.deepEqual([back > 0, await page.evaluate(() => Math.floor(cur.focus.t.viewportY))], [true, back], "closing the list leaves a scrolled-back view where it is");
+  await page.evaluate(() => exitCopyMode());
+  await page.click("#sfoot .fst[data-k=needs]");
+  await page.click("#fspop .fsrow[data-ws='/w/sidebar'] .fsgo");
+  assert.equal(await page.$("#fspop"), null, "a row opens its workspace and closes the list");
+  assert.equal(await page.evaluate(() => curWs), "/w/sidebar");
+  await page.evaluate(t => term.workspaces(t), {trees, usage, ts: now, scanned: now - 60});
+  await page.click("#sfoot .fst[data-k=done]");
+  await page.evaluate(() => toggleSide()); await page.waitForTimeout(450);
+  assert.equal(await page.$("#fspop"), null, "the Pipe closes it");
+  await page.evaluate(() => toggleSide()); await page.waitForTimeout(450);
+  await page.click("#sfoot .fst[data-k=done]");
+  await page.evaluate(t => term.workspaces(t), {trees: trees.filter(x => x.state !== "done"), ts: now, scanned: now - 60});
+  assert.equal(await page.$("#fspop"), null, "its state emptied: it closes");
 });
 
 test("the sidebar's counts never cut one off, and a failed scan's long reason gives up its room before any usage meter does", async page => {
