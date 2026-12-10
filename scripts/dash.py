@@ -642,8 +642,11 @@ def live_agents():
 
 def hidden_tree(w, row=None):
     """A scratch checkout (an agent's /tmp scratchpad, a tool's ~/.cache tree) with no goal, agent or MR: listed by git,
-    shown nowhere (ade_common.hidden_scratch). row: its scan row, whose MR keeps it."""
-    return ade_common.hidden_scratch(w.get("path"), goal=w.get("comment") or "", agents=w.get("agents"),
+    shown nowhere (ade_common.hidden_scratch). row: its scan row, whose MR or goal (a backfill) keeps it. The comment counts
+    as the scan reads it: an old "dispatched <date>" status line is no goal (greenlight.goal_with_backfill)."""
+    c = (w.get("comment") or "").strip()
+    goal = (row or {}).get("goal") or ("" if greenlight.STATUS_LINE_RE.search(c) else c)
+    return ade_common.hidden_scratch(w.get("path"), goal=goal, agents=w.get("agents"),
                                      mr=(row or {}).get("mr"), main=bool(w.get("isMainWorktree")))
 
 
@@ -658,7 +661,7 @@ def live_rows(rows, live):
     known = {r["id"] for r in rows}
     for wid, (w, ag) in live.items():  # with an agent or a goal
         if wid in known or w.get("isMainWorktree") or w.get("isArchived") or not w.get("branch") or greenlight.on_base(w, bases) \
-                or not (w.get("agents") or w.get("comment")):
+                or not (w.get("agents") or w.get("comment")) or hidden_tree(w):  # the scan dropped it (scratch_row)
             continue
         rows.append({"id": wid, "name": w["displayName"], "path": w["path"], "project": w.get("repo") or "",
                      "goal": (w.get("comment") or "").strip(), "mr": None,

@@ -3901,13 +3901,15 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
                          lifestage.blocks(), save, prev_rows=prev_rows)  # blocks(): MRs someone is waiting on me for
     scanner.stack_ctx = stack_context(listed, failed, pairs)
     rows = _evaluate_rows(rows, prev_rows, failed, scanner)
+    hid = set()  # scratch rows hidden, not removed: never "removed" in the report
     if only is None:  # an asked-for one-workspace scan keeps its row
-        rows = [r for r in rows if not scratch_row(r)]
+        hid = {r["id"] for r in rows if scratch_row(r)}
+        rows = [r for r in rows if r["id"] not in hid]
     mr_cache.save(prune=only is None, spare=failed)
     if diag_d := getattr(_flight, "span", None):
         diag_d.update(mr_cache_hits=mr_cache.hits, mr_cache_misses=mr_cache.misses, stale_projects=len(failed) or None)
     rows = _finish_rows(rows, prev_rows, only, save)
-    gone = [] if only is not None else [p["name"] for i, p in prev_rows.items() if i not in {r["id"] for r in rows}]
+    gone = [] if only is not None else [p["name"] for i, p in prev_rows.items() if i not in {r["id"] for r in rows} | hid]
     scan_id = uuid.uuid4().hex
     if save:
         for r in rows:

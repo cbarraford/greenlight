@@ -127,3 +127,20 @@ DETACHED["comment"] = "rsi landing tree"  # a goal set on a detached scratch tre
 with mock.patch.object(dash, "host_metrics_now", return_value=None), mock.patch.object(dash, "usage_now", return_value=[]):
     assert "land-L1" in {t["name"] for t in dash.snapshot(live=live)["trees"]}
 print("scratch pages ok")
+
+# ---- review fixes: the dash reads the goal as the scan does, a hidden row is never "removed", a home under /tmp hides nothing
+row = {"id": "id-wt-4265", "name": "wt-4265", "path": WTS[0]["path"], "goal": "land it (backfilled)", "mr": None}
+assert "wt-4265" in {r["name"] for r in dash.live_rows([row], live)}  # a backfilled goal on the scan row keeps it
+WTS[0]["comment"] = "dispatched 2026-12-01"  # an old status line is no goal on either side: not re-added as a goal-only puck
+assert "wt-4265" not in {r["name"] for r in dash.live_rows([], live)}
+with forge():
+    res = greenlight.scan(save=True, reuse=False)  # last.json still has the stale wt-4265 row from above
+assert "wt-4265" not in {r["name"] for r in res["rows"]} and "wt-4265" not in res["gone"], res["gone"]
+WTS[0]["comment"] = ""
+_roots, ade_common.SCRATCH_ROOTS = ade_common.SCRATCH_ROOTS, None
+_home = tempfile.mkdtemp()  # HOME=/tmp/x (a repro, a container): its worktrees are yours, not scratch
+with mock.patch.dict(os.environ, {"HOME": _home, "XDG_CACHE_HOME": _home}):
+    assert not ade_common.scratch_path(os.path.join(_home, ".worktrees", "repo", "feat"))
+    assert ade_common.scratch_path(os.path.join(_home, ".cache", "tool", "tree"))
+ade_common.SCRATCH_ROOTS = _roots
+print("review fixes ok")
