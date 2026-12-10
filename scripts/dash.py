@@ -2866,11 +2866,6 @@ def _page_lock(name, wait=None):
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
-def _cached_page_dict(name):
-    c = cached_page(name)
-    return c if isinstance(c, dict) else {}
-
-
 def _hold_signal(signum, frame):
     """_outlive_cancel's handler: drops the signal. A handler, not SIG_IGN: an ignored signal stays ignored
     across exec, so the model's CLI would outlive a real stop; a caught one goes back to the default in the child."""
@@ -2896,15 +2891,16 @@ def _outlive_cancel():
 def _redesign(name, f, at, fresh, sp, designer):
     """The page's layout designed again, under _page_lock. f: the facts, gathered at `at` (wall clock). A run that waited on
     another one designing this workspace uses its layout when that one is current, or was built from facts newer than f
-    (result shared): an older run never overwrites a newer layout. One that gave up waiting keeps the cached layout (busy)."""
+    (result shared): an older run never overwrites a newer layout. One that gave up waiting returns the cached layout stale
+    (busy), so the page asks again."""
     key, parts = page_key(f["puck"]), page_parts(f["puck"])
     t = time.monotonic()
     with _page_lock(name) as held:
         sp["lock_secs"] = time.monotonic() - t
-        cached = _cached_page_dict(name)
-        if not held:
+        cached = cached_page(name)
+        if not held:  # stale: the page keeps "updating…" and asks again, for the layout the run holding the lock writes
             sp["result"] = "busy"
-            return cached
+            return cached | {"stale": True}
         newer = isinstance(cached.get("at"), int | float) and cached["at"] > at and isinstance(cached.get("layout"), dict)
         if not fresh and (newer or page_change(cached, key, parts, whole=sig(f["puck"]))[0] == "hit"):
             sp["result"] = "shared"
@@ -2931,7 +2927,7 @@ def page(name, fresh=False, quick=False, **designer):
         t, at = time.monotonic(), time.time()
         f = facts(name)
         sp["facts_secs"] = time.monotonic() - t
-        cached = _cached_page_dict(name)
+        cached = cached_page(name)
         sp["op"], sp["changed"] = page_change(cached, page_key(f["puck"]), page_parts(f["puck"]), fresh, whole=sig(f["puck"]))
         stale = sp["op"] != "hit" and quick
         if stale:

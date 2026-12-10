@@ -2967,8 +2967,8 @@ function lifecycle(p, ml){
 }
 function agentPanel(p){
   const a = p.agent, r = ui.page.resp, agType = a.type || a.session_harness, ag = agentMeta(agType), t0 = a.state === "working" || asking(p) ? agentSince(p) : null, sessEl = sessionControls(p, "wp");
-  // the page's facts carry the whole message while it is still the newest: the page isn't refetched per agent turn, so a newer
-  // one (the snapshot keeps its last 400 chars) wins over it
+  // the page's facts carry the whole message while it is still the newest: they're refetched when the agent's turn changes,
+  // not per line of its message, so a newer one (the snapshot keeps its last 400 chars) wins over it
   const full = String((r && r.facts.puck && r.facts.puck.agent.last) || ""), now = String(a.last || "");
   const last = (full && full.trimEnd().endsWith(now.trimEnd()) ? full : now || full).trim();
   if (!a.type && !last && !sessEl) return null;
@@ -4749,18 +4749,21 @@ function render(){
 
 /* ---------- pages ---------- */
 // What the page's layout is built from (dash.py's PAGE_FIELDS): the step, the MR's state, the verify verdict, the attempts. Not
-// the agent's working/idle, the owner or the state they lift: an agent's turn neither refetches the page nor redesigns it.
+// the agent's working/idle, the owner or the state they lift: an agent's turn refetches the facts (factsOf) but never redesigns.
 function sigOf(p){
   if (!p) return "";
   const v = (p.mr && p.mr.verify) || {}, att = p.attempts || {};
   return JSON.stringify([p.step, p.mr ? p.mr.state : null, v.verdict, v.stale, v.round, att.count || 0, !!att.stuck]);
 }
-// What the page's facts show and its layout key leaves out: the pipeline, threads, approvals, conflicts and head commit. A move
-// asks for the facts again, quick: the layout key didn't move, so dash.py answers hit with no model run (CI failing while an
-// agent picks it up mustn't leave the Pipeline row "running" for the whole fix).
+// What the page's facts show and its layout key leaves out: the pipeline, threads, approvals, conflicts and head commit, and
+// the state, owner and agent's turn (Activity: the history's moves, an agent's unpushed commits). A move asks for the facts
+// again, quick: the layout key didn't move, so dash.py answers hit with no model run (CI failing while an agent picks it up
+// mustn't leave the Pipeline row "running" for the whole fix).
 function factsOf(p){
-  const mr = p && p.mr; if (!mr) return "";
-  return JSON.stringify([mr.pipeline, mr.threads, mr.threads_total, mr.approvals, mr.conflicts, mr.sha]);
+  if (!p) return "";
+  const mr = p.mr || {};
+  return JSON.stringify([p.was || p.state, p.owner, p.agent ? p.agent.state : null,
+    mr.pipeline, mr.threads, mr.threads_total, mr.approvals, mr.conflicts, mr.sha]);
 }
 const PAGE_MEMO = new Map(), PAGE_MEMO_MAX = 24;  // each workspace's last good reply: a reopen paints it while the new one comes
 function pageMemo(resp){ PAGE_MEMO.delete(resp.name); PAGE_MEMO.set(resp.name, resp); if (PAGE_MEMO.size > PAGE_MEMO_MAX) PAGE_MEMO.delete(PAGE_MEMO.keys().next().value) }
@@ -6078,9 +6081,9 @@ window.mc = {
     ui.lastSnapSig = nextSig;
     if (ui.page) {
       const pp = snap.pucks.find(x => x.name === ui.page.name), sg = sigOf(pp), fk = factsOf(pp);
-      // it moved: refresh facts + layout (only the facts' MR moved: the quick ask is a hit, no design). A designer still out
-      // (hung, or slow) never holds the facts back: the newer ask supersedes its reply, and dash.py lets the design finish
-      // into the cache for that ask's follow-up.
+      // it moved: refresh facts + layout (only the facts moved, the MR, state, owner or agent's turn: the quick ask is a hit,
+      // no design). A designer still out (hung, or slow) never holds the facts back: the newer ask supersedes its reply, and
+      // dash.py lets the design finish into the cache for that ask's follow-up.
       if (sg && (sg !== ui.page.sig || fk !== ui.page.fk) && (!ui.page.loading || ui.page.designing)) {
         ui.page.sig = sg; ui.page.fk = fk; requestPage(false); outHead(); orphanCard(); return;
       }
