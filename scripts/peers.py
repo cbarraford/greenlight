@@ -23,6 +23,8 @@ import sys
 import time
 from pathlib import Path
 
+import window_scope
+
 PEERS_TTL = 120  # seconds a listing is reused; dash.board refreshes it in the background past that
 HINT_MAX_AGE = 86400  # a day-old listing still says where a workspace lives; older ones say nothing
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
@@ -96,9 +98,15 @@ def _write_cache(c):
     os.replace(tmp, f)
 
 
+SCOPED_RUNS = {("dash.py", "board")}  # what reads the chat window's pick there too
+
+
 def remote(script, args):
-    """The shell line ssh hands the peer: every argument quoted; only $HOME and $PATH expand there."""
-    return REMOTE_PATH + " ".join(["python3", f"{REMOTE_SCRIPTS}/{script}", *map(shlex.quote, args)])
+    """The shell line ssh hands the peer: every argument quoted; only $HOME and $PATH expand there. A read the chat window
+    scopes here (SCOPED_RUNS) carries the window's pick ($GREENLIGHT_ONLY), quoted, so the peer keeps to it too."""
+    only = os.environ.get("GREENLIGHT_ONLY") if (script, args[0] if args else "") in SCOPED_RUNS else None
+    env = f"GREENLIGHT_ONLY={shlex.quote(only)} " if only else ""
+    return REMOTE_PATH + env + " ".join(["python3", f"{REMOTE_SCRIPTS}/{script}", *map(shlex.quote, args)])
 
 
 def _rows(data):
@@ -168,6 +176,12 @@ def refresh_later():
         pass
 
 
+def cached_rows():
+    """Every configured peer's rows from its last listing (no ssh): what a chat window's projects are checked against."""
+    cache = read_cache()["peers"]
+    return [r for p in peers() if isinstance(cache.get(p), dict) for r in cache[p].get("rows") or [] if isinstance(r, dict)]
+
+
 def board_lines(only=None):
     """The board's lines for other hosts' workspaces, from the cache only (no ssh): each like a local line, ending
     `· lives on <peer>`, then one `(<peer> unreachable: …)` line per peer that didn't answer. only: the window's scope,
@@ -177,8 +191,7 @@ def board_lines(only=None):
         return []
     refresh_later()
     cache = read_cache()["peers"]
-    if only is not None:
-        paths, repos = (only, []) if isinstance(only, list) else (only.get("paths") or [], only.get("repos") or [])
+    scope = window_scope.window_only(only) if only is not None else None
     lines = []
     for p in ps:
         got = cache.get(p)
@@ -189,7 +202,7 @@ def board_lines(only=None):
             lines.append(f"({p} {'unreachable' if got['err'] != 'old' else 'runs an older greenlight'}: its workspaces aren't listed)")
             continue
         for r in got.get("rows") or []:
-            if only is not None and r["path"] not in paths and not (r["repo"] and r["repo"] in repos):
+            if scope is not None and not window_scope.in_window(r, scope):
                 continue
             ref = f"[{r['ref']}]({r['url']})" if r["ref"] and r["url"].startswith("https://") else r["ref"] or "no MR"
             lines.append(f"- {r['name']} ({ref}, {r['project']}): {r['step']} · on {r['owner']} · {r['detail'][:110]}"
@@ -256,15 +269,17 @@ def run(peer, script, args):
 
 
 def _print_boards(got, every=False):
-    """The listing as text; in a chat window ($GREENLIGHT_ONLY) only its workspaces, unless `every` (--all)."""
-    only = None if every or not os.environ.get("GREENLIGHT_ONLY") else json.loads(os.environ["GREENLIGHT_ONLY"])
-    if only is not None:
-        paths, repos = (only, []) if isinstance(only, list) else (only.get("paths") or [], only.get("repos") or [])
+    """The listing as text; in a chat window ($GREENLIGHT_ONLY) only its workspaces, unless `every` (--all). A malformed
+    pick lists every one, as before there was a window here."""
+    try:
+        scope = window_scope.window_only(False if every else None)
+    except ValueError:
+        scope = None
     for p, b in got.items():
         if b.get("err"):
             print(f"{p}: {b['err']}")
             continue
-        rows = [r for r in b["rows"] if only is None or r["path"] in paths or (r.get("repo") and r["repo"] in repos)]
+        rows = [r for r in b["rows"] if scope is None or window_scope.in_window(r, scope)]
         hidden = len(b["rows"]) - len(rows)
         print(f"{p} ({len(rows)} unfinished" + (f"; {hidden} outside this window: --all lists them" if hidden else "") + "):")
         for r in rows:

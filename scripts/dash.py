@@ -72,6 +72,7 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from window_scope import in_window, project_in, window_only, window_projects  # noqa: E402
 
 
 def turn(session):
@@ -446,39 +447,18 @@ class BoardAllow(dict):
     outside: list | None = None
 
 
-def window_only(only=None):
-    """The window the chat is in as {"paths", "repos"}: `only` as given, else $GREENLIGHT_ONLY (JSON the chat sets; a bare
-    list is paths only). None: every project (no window, or False: `--all`, the user asked past it)."""
-    if only is False:
+def window_scope_projects(only=None):
+    """(inside, outside) project names for the chat window (window_scope.window_projects over this host's last scan and the
+    peers' cached listings; no ssh, no ADE call), or None with no window. Raises ValueError on a malformed pick."""
+    scope = window_only(only)
+    if scope is None:
         return None
-    if only is None:
-        raw = os.environ.get("GREENLIGHT_ONLY")
-        if not raw:
-            return None
-        only = json.loads(raw)
-    if isinstance(only, list):
-        return {"paths": only, "repos": []}
-    if isinstance(only, dict):
-        return {"paths": only.get("paths") or [], "repos": only.get("repos") or []}
-    raise ValueError("GREENLIGHT_ONLY must be a JSON list or object")
-
-
-def in_window(r, scope):
-    """A row (a scan's or a peer's) in the window: one of its worktrees, or in one of its repos (made after it listed them)."""
-    return r.get("path") in scope["paths"] or bool(r.get("repo")) and r["repo"] in scope["repos"]
-
-
-def project_in(project, inside):
-    """A forge project (`group/sub/repo`) in the window's projects: by its path, or its last part against a bare repo name."""
-    return bool(project) and (project in inside or project.rsplit("/", 1)[-1] in inside)
-
-
-def window_projects(rows, scope):
-    """(inside, outside), sorted: the forge projects of the window's workspaces plus its repos' names, and every other
-    project the scan knows (what the chat must keep out of a scoped window: notes, forge lists)."""
-    inside = {r["project"] for r in rows if r.get("project") and in_window(r, scope)} | {x for x in scope["repos"] if x}
-    outside = {r["project"] for r in rows if r.get("project") and not project_in(r["project"], inside)}
-    return sorted(inside), sorted(outside)
+    try:
+        rows = json.loads((greenlight.STATE / "last.json").read_text())["rows"]
+    except (OSError, ValueError, KeyError, TypeError):
+        rows = []
+    import peers  # noqa: PLC0415
+    return window_projects([*rows, *peers.cached_rows()], scope)
 
 
 def board(only=None, with_ids=False):
@@ -489,14 +469,15 @@ def board(only=None, with_ids=False):
     A workspace in one of its repos counts even when the window listed its worktrees before that one existed.
     Like the dashboard, the scan is joined with a live `worktree ps`: a workspace created since the scan is on the board at once."""
     only = window_only(only)
-    rows, blk, scanned = _board_rows()
+    rows, blk, scanned = _board_rows(unscanned_ok=only is not None)  # a window with no scan yet still gets its header
     identity_counts: dict = {}
     for r in rows:
         ident = (r["name"], (r.get("mr") or {}).get("ref"), r["project"])
         identity_counts[ident] = identity_counts.get(ident, 0) + 1
     lines, done, allowed = [], 0, BoardAllow()
     if only is not None:
-        allowed.projects, allowed.outside = window_projects(rows, only)
+        import peers  # noqa: PLC0415
+        allowed.projects, allowed.outside = window_projects([*rows, *peers.cached_rows()], only)
         rows = [r for r in rows if in_window(r, only)]
     allowed.members = []
     allowed.done = {}
@@ -674,15 +655,10 @@ def forge(repo=None, only=None):
 
 def _forge_in_window(items, only=None):
     """(the items in the chat window's projects, how many others) for forge(); every item, 0 with no window."""
-    scope = window_only(only)
-    if scope is None:
+    projects = window_scope_projects(only)
+    if projects is None:
         return items, 0
-    try:
-        rows = _board_rows(unscanned_ok=True)[0]
-    except (OSError, ValueError, KeyError):
-        rows = []
-    inside, _ = window_projects(rows, scope)
-    kept = [i for i in items if project_in(re.sub(r"[#!]\d+$", "", i["ref"]), inside)]
+    kept = [i for i in items if project_in(re.sub(r"[#!]\d+$", "", i["ref"]), projects[0])]
     return kept, len(items) - len(kept)
 
 

@@ -276,17 +276,16 @@ PROMPT = (
     "looks stale, the user asks about everything, or a change crosses workspaces (an MR stacked on the one you merged, a base branch "
     "that moved), `" + RESCAN + "` rescans every workspace, "
     "updates the user's dashboard and prints the fresh board (in a window, `dash.py board` is scoped to that window; "
-    "`dash.py board --all` prints every workspace on this host, only when the user asks past the window). "
+    "`dash.py board --all` prints every workspace on this host). "
     "A board line ending `· lives on <host>` is a workspace on another host greenlight runs on (config `peers`): this host's "
     "scripts can't see or act on it, so a `no workspace` error for it is expected. Act on it there with `python3 " + SCRIPTS + "/peers.py "
     "run <host> -- greenlight.py ade worktree rm|set|ps / ade agent launch / ade terminal read|send / history / note … / dash.py run <ws> --kind K --saved` (no stdin reaches a peer, so no extra context there; the same "
     "arguments as here; it says what it allows); `peers.py boards --refresh` lists every host's workspaces now (in a window, "
-    "its own; `--all` every one, only when the user asks past it). "
+    "its own; `--all` every one). "
     "To see the user's GitHub and GitLab work beyond the workspaces (asked what to pick up, what's waiting on them, about an issue "
     "or MR, or when the board is thin): `python3 " + SCRIPTS + "/dash.py forge` lists the open MRs/PRs they're asked to review, "
     "their own, and the issues assigned to them, each with its status (draft, conflicts, CI, approvals, threads), how stale it is, "
-    "and the workspace already on it (in a window, only its projects'; `dash.py forge --all` every project, only when the user "
-    "asks past the window); `dash.py forge <owner/repo>` lists everything open in one repo. Suggest from the statuses: "
+    "and the workspace already on it (in a window, only its projects'; `dash.py forge --all` every project); `dash.py forge <owner/repo>` lists everything open in one repo. Suggest from the statuses: "
     "reviews others wait on first, then their MRs one step from merge (fix CI, a rebase, conflicts, threads), then issues with no "
     "MR yet; say why and the next action, and offer to start a workspace for one that has none. "
     "Name only real merge blockers (failing or running CI, conflicts, unresolved threads, draft, a needed rebase, requested changes): "
@@ -357,7 +356,7 @@ def focus(board, query, hits=()):
                 keep.add(i)
     shown = [l for i, l in enumerate(rows) if i in keep]
     more = len(rows) - len(shown)
-    every = " (`--all` goes past this window: only when the user asks)" if os.environ.get("GREENLIGHT_ONLY") else ""
+    every = " (`--all`: past this window)" if os.environ.get("GREENLIGHT_ONLY") else ""
     return "\n".join(shown + [f"({more} more unfinished: `python3 {SCRIPTS}/dash.py board` prints them all{every})"] * bool(more) + tail)
 
 
@@ -428,41 +427,48 @@ def window_allow(board):
 
 def window_header(projects):
     """The scoped BOARD header's tail: the window's projects, which scope the conversation (PROMPT)."""
-    names = ", ".join(projects[:12]) + (f" and {len(projects) - 12} more" if len(projects) > 12 else "") if projects else "none listed yet"
-    return (f", only the window the user is in; its projects: {names}. Keep to them unless the user explicitly asks past "
-            "this window (`dash.py board --all` prints every workspace)")
+    if not projects:
+        names = "none listed yet"
+    else:
+        names = ", ".join(projects[:12]) + (f" and {len(projects) - 12} more" if len(projects) > 12 else "")
+    return f", only the window the user is in; its projects: {names}"
 
 
-def _project_words(projects):
-    """A project's names as they'd appear in a note: its forge path and its repo's name (under 3 characters: too common)."""
-    return {w.lower() for p in projects for w in (p, p.rsplit("/", 1)[-1]) if len(w) >= 3}
+NAME_MIN = 5  # a repo's bare name shorter than this (app, api, web, docs) is too common a word to say a note is about it
 
 
-def _mentions(text, words):
-    low = text.lower()
-    return any(re.search(rf"(?<![\w/-]){re.escape(w)}(?![\w-])", low) for w in words)
+def _named(text, project, bare_min=3):
+    """Does text name the project: its forge path, or its repo's bare name (at least bare_min long) as a word of its own,
+    not part of a path or a file name (`app/Sources`, `app.swift`)?"""
+    low, p = text.lower(), project.lower()
+    if "/" in p and re.search(rf"(?<![\w/.-]){re.escape(p)}(?![\w-])", low):
+        return True
+    bare = p.rsplit("/", 1)[-1]
+    return len(bare) >= bare_min and bool(re.search(rf"(?<![\w/.-]){re.escape(bare)}(?![\w/-]|\.\w)", low))
 
 
 def window_terms(allow):
-    """(inside, outside) project names for a scoped window, from the board's allow (dash.BoardAllow) or a fresh look; None
-    when the chat isn't in a window, or nothing tells (then nothing is filtered)."""
+    """(inside, outside) project names for a scoped window, from the board's allow (dash.BoardAllow) or a fresh look
+    (dash.window_scope_projects); None when the chat isn't in a window, or nothing tells (then nothing is filtered)."""
     if not os.environ.get("GREENLIGHT_ONLY"):
         return None
-    if getattr(allow, "outside", None) is not None:
+    if isinstance(getattr(allow, "outside", None), list):
         return allow.projects or [], allow.outside
     try:
         import dash
-        return dash.window_projects(dash._board_rows(unscanned_ok=True)[0], dash.window_only())
-    except Exception:  # ponytail: no scan or a bad scope: notes go unfiltered, as before
+        return dash.window_scope_projects()
+    except Exception:  # ponytail: a bad pick: notes go unfiltered, as before
         return None
 
 
-def in_window_note(text, terms):
-    """A memory note belongs in a scoped window unless it names another project and none of the window's."""
+def in_window_note(text, terms, query=""):
+    """A memory note belongs in a scoped window unless it names another project and none of the window's. A project the
+    user's message names is asked about, so its notes come too."""
     if not terms:
         return True
-    inside, outside = (_project_words(t) for t in terms)
-    return not _mentions(text, outside - inside) or _mentions(text, inside)
+    inside, outside = terms
+    others = [p for p in outside if not _named(query, p, NAME_MIN)]
+    return not any(_named(text, p, NAME_MIN) for p in others) or any(_named(text, p) for p in inside)
 
 
 def context_k():
@@ -480,7 +486,7 @@ def context_note(query, board="", seen=None, allow=None):
     except Exception:  # ponytail: no index yet, or it's locked: the chat goes on without it
         return ""
     terms = window_terms(allow)
-    hits = [h for h in hits if h["kind"] != "note" or in_window_note(h["text"] + " " + h["name"], terms)]  # another project's note: not in this window
+    hits = [h for h in hits if h["kind"] != "note" or in_window_note(h["text"] + " " + h["name"], terms, query)]  # another project's note: not in this window
     own = seen is None
     seen = seen_load("") if own else seen
     fresh = [h for h in hits if seen["context"].get(h["id"]) != ws_state.digest(h["text"])]
@@ -545,7 +551,7 @@ def board_note(query="", key="", seen=None, snapshot=None):
     except Exception:
         hits = set()
     import ws_state
-    projects = getattr(allow, "projects", None) or []
+    projects = getattr(allow, "projects", None) or []  # dash.BoardAllow's, in a window
     scope_key = ws_state.digest(json.dumps([sorted((allow or {}).keys()), projects])) if os.environ.get("GREENLIGHT_ONLY") else "all"
     if seen.get("scope") not in (None, scope_key):
         seen.update(board=None, lines={}, context={}, heads={}, scanned=None)
