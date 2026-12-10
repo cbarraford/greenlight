@@ -60,8 +60,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         for n in [NSWindow.willEnterFullScreenNotification, NSWindow.didEnterFullScreenNotification, NSWindow.willExitFullScreenNotification, NSWindow.didExitFullScreenNotification] {  // the main window has no delegate
             NotificationCenter.default.addObserver(forName: n, object: nil, queue: .main) { [weak self] in ($0.object as? NSWindow).map { w in self?.fullScreen(n, w) } }
         }
+        NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: nil, queue: .main) { [weak self] in  // Center has no delegate
+            // a guest dragged by an edge, or fitted to a desktop's visible frame (widen): it's its host's (FloorWindow lets it stay)
+            if let sh = self?.fsShare, $0.object as? NSWindow === sh.guest, sh.guest.frame != sh.host.frame { sh.guest.setFrame(sh.host.frame, display: true) }
+        }
         for n in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {  // resign: the tab you were on as you went to the chat
-            NotificationCenter.default.addObserver(forName: n, object: nil, queue: .main) { [weak self] in ($0.object as? NSWindow).map { self?.noteFocus($0) } }
+            NotificationCenter.default.addObserver(forName: n, object: nil, queue: .main) { [weak self] in
+                ($0.object as? NSWindow).map { self?.noteFocus($0); if n == NSWindow.didBecomeKeyNotification { self?.keepGuestKey($0) } }
+            }
         }
         greenlight.scope = { [weak self] in self?.pickScope }
         if !uitest {
@@ -2760,7 +2766,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     // MARK: Floor navigation & full-screen Space sharing state (methods in FloorNavigator.swift)
     var fsShare: (host: NSWindow, guest: NSWindow, frame: NSRect, zoom: (AnyObject?, Selector?))?
     var preFullScreen = [ObjectIdentifier: NSRect](), fsClosing = false
-    var hostLook: (bar: Floors, chip: ProjectChip, close: (AnyObject?, Selector?))?  // a share's host's own title bar, while it shows the guest's (shareLook)
+    var hostLook: (bar: Floors, chip: ProjectChip, close: (AnyObject?, Selector?))?  // a share's host's own title bar, while it shows the guest's (mirrorBar)
     var restoreFrames = [ObjectIdentifier: NSRect]()  // per window: a guest left on another monitor's Space keeps its own
     var stayOn: (w: NSWindow, closing: Bool, host: NSWindow)?
     var rideTo: NSWindow?  // the level a ride is bringing in (it sets that one's alpha to 1 at its end)
