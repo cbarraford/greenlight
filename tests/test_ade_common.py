@@ -50,6 +50,16 @@ CODEX_UPDATE = """\
   Press enter to continue
 """.splitlines()
 
+CODEX_HOOKS = """\
+  Hooks need review
+  3 hooks are new or changed.
+  Hooks can run outside the sandbox after you trust them.
+› 1. Review hooks
+  2. Trust all and continue
+  3. Continue without trusting (hooks won't run)
+  enter confirm · esc skip
+""".splitlines()
+
 AGY_RUN = """\
 ● Ran 3 commands (git fetch: failed · git rev-parse · git status) (ctrl+o to expand)
 Command
@@ -131,12 +141,36 @@ def test_known_prompts_are_read_with_what_they_ask():
         assert seen["state"] == "waiting_for_user" and seen["prob"] >= greenlight.SURE and seen["ask"] == got, seen
 
 
+def test_codex_hooks_prompt_names_risk_and_offers_only_manual_choices():
+    ask = ade_common.prompt_ask(CODEX_HOOKS)
+    assert ask == {"agent": "codex", "kind": "hooks", "text": "Hooks need review", "cmd": "", "count": 3,
+                   "options": ["Review hooks", "Trust all and continue", "Continue without trusting (hooks won't run)"]}
+    seen = ade_common.screen_state(CODEX_HOOKS)
+    assert seen["state"] == "waiting_for_user" and seen["ask"] == ask
+    ag = {"state": "waiting", "asking": ask}
+    message = greenlight.prompt_text(ag)
+    assert message == ("Codex wants you to trust 3 new or changed hooks before it starts. Options: "
+                       "1. Review hooks | 2. Trust all and continue | 3. Continue without trusting (hooks won't run)")
+    assert message in greenlight.waiting_action(ag)
+    row = {"agent": ag, "next": {"step": "reviewed", "owner": "me", "action": "x"}}
+    assert message in dash.state_of(row)[1]
+    assert message[:300] in lifestage.now(lifestage.place({**row, "goal": "g", "mr": None}),
+                                          "waiting", asking=ask)["do"]
+    with mock.patch.object(dash, "waiting_term", return_value=({"path": ""}, ag, "%7", {"tail": CODEX_HOOKS})):
+        sheet = dash.ask_user("ws")
+    assert sheet["kind"] == "menu" and sheet["question"] == message
+    assert [(o["key"], o["label"]) for o in sheet["options"]] == list(zip(("1", "2", "3"), ask["options"]))
+    assert "suggest" not in sheet and "choice" not in sheet
+
+
 def test_answered_or_unrelated_screens_are_not_prompts():
     assert ade_common.prompt_ask(CODEX_ANSWERED) is None
+    assert ade_common.prompt_ask(CODEX_HOOKS + ["› Ask Codex to do anything"]) is None
     assert ade_common.screen_state(CODEX_ANSWERED)["state"] == "finished"
     assert ade_common.prompt_ask(CODEX_RUN + ["• Working (3s • esc to interrupt)"]) is None  # answered: running it now
     assert ade_common.prompt_ask(CLAUDE_BASH[:-1] + ["❯ fix the tests please"]) is None  # a draft under the menu
     assert ade_common.prompt_ask(["Pick one", "1. alpha", "2. beta"]) is None  # a numbered list, no known prompt
+    assert ade_common.prompt_ask(CODEX_HOOKS[:5] + ["3. Trust all and continue"]) is None
     assert ade_common.prompt_ask([]) is None and ade_common.prompt_ask(["› "]) is None
     # far below the question: another menu's rows, not this prompt's
     assert ade_common.prompt_ask(["Would you like to run the following command?"] + ["output"] * 20 + ["1. a", "2. b"]) is None

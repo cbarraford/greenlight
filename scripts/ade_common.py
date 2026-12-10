@@ -223,6 +223,7 @@ PROMPTS = (
     ("codex", "trust", r"Trust this folder\?"),
     ("codex", "approval", r"Press enter to confirm or esc to cancel"),
     ("codex", "update", r"Update available!(?:\s+\S+\s*->\s*\S+|\s*$)"),
+    ("codex", "hooks", r"Hooks need review"),
     ("agy", "trust", r"Do you trust the contents of this (?:project|folder|workspace|directory)\?"),
     ("agy", "command", r"Requesting permission for:?"),
     ("agy", "command", r"Run this command\?"),
@@ -238,7 +239,7 @@ PROMPTS = (
 )
 PROMPT_RES = [(h, k, re.compile(r"^\s*(?:[^\w\s]{1,3}\s*)?" + rx, re.I)) for h, k, rx in PROMPTS]
 PROMPT_SPAN, PROMPT_TAIL = 21, 5
-OPTION_RE = re.compile(r"^\s*(?:[❯›●▸>]\s*)?(\d+)\.\s+\S")
+OPTION_RE = re.compile(r"^\s*(?:[❯›●▸>]\s*)?(\d+)\.\s+(\S.*)")
 _TRUST_OPT_BODY = (
     r"(?:Yes(?:,\s*(?:I\s+accept|I\s+trust(?:\s+this)?\s+(?:folder|project|workspace|directory)(?:\s+and\s+its\s+repository)?"  # a linked worktree's
     r"|trust(?:\s+this)?\s+(?:folder|project|workspace|directory)|proceed))?"
@@ -257,7 +258,9 @@ RULE_RE = re.compile(r"[\s╌┄┈─━═\-]+")
 CMD_HEAD_RE = re.compile(r"^\s*(?:Requesting permission for:?|Bash command|Command)\s*$", re.I)
 _BOX_UNI_RE = re.compile(r"^[│┃]\s*|\s*[│┃]$")
 _CTRL_RE = re.compile(r"\x1b(?:P.*?\x1b\\|\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|.)|[\x00-\x1f\x7f-\x9f]")
-_NO_CMD_KINDS = frozenset({"edit", "trust", "update", "plan"})
+_NO_CMD_KINDS = frozenset({"edit", "trust", "update", "plan", "hooks"})
+HOOK_COUNT_RE = re.compile(r"^(\d+) hooks? (?:are|is) new or changed\.$", re.I)
+HOOK_OPTIONS = ("Review hooks", "Trust all and continue", "Continue without trusting (hooks won't run)")
 _CLAUDE_NO_CMD_RE = re.compile(r"Do you want to (?:make this edit|create)\b", re.I)
 _GEMINI_CMD_RE = re.compile(r"Allow execution of:?\s*(.+?)\??$", re.I)
 
@@ -286,6 +289,12 @@ def format_prompt_text(asking):
         return ""
     text = clean_prompt_str(asking.get("text"))
     cmd = clean_prompt_str(asking.get("cmd"))
+    if asking.get("agent") == "codex" and asking.get("kind") == "hooks":
+        count = asking.get("count")
+        n = f"{count} new or changed hooks" if isinstance(count, int) and count > 0 else "new or changed hooks"
+        options = asking.get("options")
+        choices = " | ".join(f"{i}. {label}" for i, label in enumerate(options, 1)) if options == list(HOOK_OPTIONS) else ""
+        return f"Codex wants you to trust {n} before it starts" + (f". Options: {choices}" if choices else "")
     if not text and not cmd:
         return ""
     return f"{text} {code_span(cmd)}".strip() if cmd else text
@@ -433,6 +442,12 @@ def prompt_ask(lines):
     top = min((x[0] for x in hits if x[0] > prev_bound), default=start_i)
     text = clean_prompt_str(raw_text)[:200]
     cmd = clean_prompt_str(_prompt_cmd(rows, top, start_i, last, agent, kind, raw_text))[:300]
+    if kind == "hooks":
+        options = [m[2].strip() for j in range(end_i + 1, last + 1) if (m := OPTION_RE.match(rows[j]))]
+        if options != list(HOOK_OPTIONS):
+            return None  # require this exact trust menu; never infer a choice from nearby numbered output
+        count = next((int(m[1]) for row in rows[end_i + 1:last + 1] if (m := HOOK_COUNT_RE.match(row))), None)
+        return {"agent": agent, "kind": kind, "text": text, "cmd": "", "count": count, "options": options}
     return {"agent": agent, "kind": kind, "text": text, "cmd": cmd}
 
 
