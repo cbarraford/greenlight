@@ -129,20 +129,36 @@ test("the sidebar's counts never cut one off, and a failed scan's long reason gi
   assert.deepEqual(page._errs, []);
 });
 
-test("a terminal out of sight stops drawing; shown again, it draws what came meanwhile", async page => {
-  page = await boot(page.context().browser()); await page.evaluate(() => { newTab(); newTab() }); await page.waitForTimeout(300);
-  const r = await page.evaluate(async () => {
-    const wait = ms => new Promise(r => setTimeout(r, ms)), ps = [...panes.values()];
-    const was = ps.find(p => !p.tab.r.hidden), h = ps.find(p => p.tab.r.hidden), c = h.box.querySelector("canvas"), before = c.toDataURL();
-    const hiddenLoops = ps.filter(p => p.tab.r.hidden).map(p => !!p.t.animationFrameId);
-    term.feed(h.id, btoa("from a hidden tab\r\n".repeat(5))); await wait(150);
-    const drawnHidden = c.toDataURL() !== before;
-    show(h.tab); render(); await wait(300);
-    return {hiddenLoops, shownLoop: !!was.t.animationFrameId, drawnHidden, drawnOnShow: c.toDataURL() !== before, back: !!h.t.animationFrameId, leftPaused: !was.t.animationFrameId};
-  });
-  assert.ok(r.hiddenLoops.length && r.hiddenLoops.every(x => !x), "hidden tabs' panes draw no frames");
-  assert.ok(!r.drawnHidden && r.drawnOnShow && r.back, "output to a hidden pane draws once it's shown, and its loop runs again");
-  assert.ok(r.leftPaused, "the tab left behind stops drawing");
+test("a terminal out of sight stops drawing; clicked back, its first frame draws what came meanwhile (a split tab's panes, a closed pane)", async page => {
+  page = await boot(page.context().browser());
+  await page.click("#tree .ws:has-text('sidebar')"); await page.keyboard.press("Meta+d"); await page.waitForTimeout(150);  // a split tab
+  await page.keyboard.press("Meta+t"); await page.waitForTimeout(300);  // ⌘T: a new tab; the split one goes out of sight
+  const loops = () => page.evaluate(() => [...panes.values()].map(p => ({id: p.id, hidden: p.tab.r.hidden, loop: !!p.t.animationFrameId})));
+  let s = await loops(); const split = await page.evaluate(() => paneOf(tabs.find(x => paneOf(x).length === 2)).map(p => p.id));
+  assert.deepEqual(s.filter(p => p.hidden && split.includes(p.id)).length, 2, JSON.stringify(s));
+  assert.ok(s.every(p => p.loop === !p.hidden), "only the tab in sight draws: " + JSON.stringify(s));
+  // output reaches both hidden panes; a probe samples their canvases in the first frame after the next click
+  await page.evaluate(ids => {
+    const ps = ids.map(id => panes.get(id)), cv = p => p.box.querySelector("canvas").toDataURL();
+    window.__before = ps.map(cv); window.__cv = () => ps.map(cv);
+    ps.forEach(p => term.feed(p.id, btoa("from a hidden tab\r\n".repeat(5))));
+    addEventListener("click", () => requestAnimationFrame(() => { window.__first = ps.map((p, i) => ({loop: !!p.t.animationFrameId, drawn: cv(p) !== window.__before[i]})) }), {once: true});
+  }, split);
+  await page.waitForTimeout(150);
+  assert.ok(await page.evaluate(() => window.__cv().every((c, i) => c === window.__before[i])), "nothing drawn out of sight");
+  await page.click("#tabs .tab:has-text('2 panes')");
+  await page.waitForFunction(() => window.__first);
+  assert.deepEqual(await page.evaluate(() => window.__first), [{loop: true, drawn: true}, {loop: true, drawn: true}], "the first frame after the click draws both panes' new output");
+  await page.waitForTimeout(150); s = await loops();
+  assert.ok(s.every(p => p.loop === !p.hidden), "the tab left behind stops drawing: " + JSON.stringify(s));
+  // close a pane by its ×: the other fills the tab and keeps drawing; the closed one never draws again
+  await page.evaluate(() => { window.__gone = cur.focus });
+  await page.click(".pane.on .ph button[aria-label='Close pane']"); await page.waitForTimeout(150);
+  assert.equal(await page.evaluate(() => panes.has(window.__gone.id)), false);
+  await page.keyboard.press("Meta+Shift+]"); await page.waitForTimeout(150); await page.keyboard.press("Meta+Shift+["); await page.waitForTimeout(150);  // away and back
+  s = await loops();
+  assert.ok(s.every(p => p.loop === !p.hidden) && s.filter(p => !p.hidden).length === 1, "one pane left in sight, drawing: " + JSON.stringify(s));
+  assert.equal(await page.evaluate(() => !!window.__gone.t.animationFrameId), false, "the closed pane doesn't draw");
   assert.deepEqual(page._errs, []);
 });
 
