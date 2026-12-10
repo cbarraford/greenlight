@@ -1784,6 +1784,24 @@ test("full send: rows group by stage: needs you on top, the merged lifecycles' s
   assert.deepEqual((await fsHeads(page)).map(g => g[0] + g[1]), ["Needs you1", "Goal1", "CI pending2", "Reviewed1", "Merge1", "Cleanup ws1", "Done1"]);
   assert.deepEqual(await page.evaluate(() => fsStepOrder([{steps: ["a", "c"]}, {steps: ["a", "b", "c", "d"]}]).filter(k => k.length === 1)), ["a", "b", "c", "d"], "two lifecycles don't merge in order");
 });
+test("full send: a search puts the best match's group first, and Enter skips a folded group's rows", async page => {
+  const s = fsStageSnap(), m = s.pucks.find(p => p.name === "box-merge");
+  Object.assign(m, {name: "kraken-merge", path: "/w/kraken-merge", sig: "kraken"}); s.pucks.find(p => p.name === "mac-ask").goal = "Feed the kraken later";
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  await page.fill("#q", "kraken");
+  assert.deepEqual(await fsHeads(page), [["Merge", "1", "kraken-merge"], ["Needs you", "1", "mac-ask"]], "the name's hit lost the lead to the fixed group order");
+  await page.press("#q", "Enter");
+  assert.equal(await page.evaluate(() => ui.fsSel), "kraken-merge");
+  await page.click("#fsgt-step_3a_merge");  // fold the best match's group: Enter takes the first row it can show
+  await page.focus("#q"); await page.press("#q", "Enter");
+  assert.equal(await page.evaluate(() => ui.fsSel), "mac-ask", "Enter picked a row its folded group hides");
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.fs), "mac-ask");
+  await page.click("#fsgt-needs"); await page.focus("#q"); await page.press("#q", "Enter");
+  assert.equal(await page.evaluate(() => ui.fsSel), "mac-ask", "every group folded: Enter still picked a hidden row");
+  await page.fill("#q", "");
+  assert.deepEqual((await fsHeads(page)).map(g => g[0]), ["Needs you", "Goal", "CI pending", "Verify", "Merge", "Cleanup ws", "Done"], "the search's order outlived it");
+  assert.deepEqual(page._errs, []);
+});
 test("full send: every group folds from its header, keeps its count shut, and stays folded across a refresh and a relaunch", async page => {
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, fsStageSnap());
   const tog = "#fsgt-step_3a_ci_5f_green";

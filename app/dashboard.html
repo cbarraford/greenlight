@@ -521,7 +521,7 @@ main.fsmode{overflow:hidden}
 .fshead .fschip{margin-left:auto}
 .fstw{flex:1 0 76px;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:var(--sp-4)}  /* 76: what FS_TOP leaves the rows under a one-line heading. A heading that wraps never takes them under it: from there the log gives up the lines */
 .fssec{display:flex;flex-direction:column;gap:2px}
-.fssec h3{margin:0 0 var(--sp-1);font:var(--ds-type-label);color:var(--ds-fg-muted)} .fssec.shut h3{margin-bottom:0}
+.fssec h3{margin:0;font:var(--ds-type-label);color:var(--ds-fg-muted)}  /* no margin: a head (24) and a whole row (50) fit the rows' least, .fstw's 76 */
 .fsgb{display:flex;flex-direction:column;gap:2px} .fsgb[hidden]{display:none}
 .fsgt{display:inline-flex;align-items:center;gap:var(--sp-1);max-width:100%;min-width:0;height:var(--ds-layout-control-height-sm);padding:0 var(--sp-2) 0 var(--sp-1);border:0;border-radius:var(--ds-radius-sm);background:none;font:inherit;color:inherit;cursor:default}  /* a section header (§10.8): chevron, label, count */
 .fsgt:hover{background:var(--ds-element-hover)} .fsgt:focus-visible{outline:none;box-shadow:var(--ds-ring)}
@@ -3029,8 +3029,8 @@ function renderFullSend(main){
       h("p", {}, "Drag a workspace onto Full send, or turn it on from its page. Chief drives it to merge and asks you only when it has to."),
       h("button", {type: "button", class: "btn", onclick: () => toView("overview")}, "Go to Overview")))));
   const order = ps.slice().sort((a, b) => byMatch(a, b) || fsRank(a) - fsRank(b)), first = order.find(fsNeeds), gs = fsStages(order);  // a stable sort: the snapshot's order within a rank, so asks lead crashes
-  if (searching()) {  // a search: the best match's group first, and first in it; Enter's is the first row a folded group doesn't hide
-    gs.sort((a, b) => order.indexOf(a.rows[0]) - order.indexOf(b.rows[0]));
+  if (searching()) {  // a search: the best match's group first, and first in it (equal scores keep the groups' order); Enter's is the first row a folded group doesn't hide
+    gs.sort((a, b) => byMatch(a.rows[0], b.rows[0]));
     SEARCH.top = gs.find(g => !ui.fsFold.has(g.key))?.rows[0].name || null;
   }
   main.append(h("div", {class: "fsv", "data-k": `${ui.fsSel || ""}\n${ui.fsFilter}`},
