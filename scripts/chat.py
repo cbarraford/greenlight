@@ -864,26 +864,148 @@ COMMIT_ACTION_RE = re.compile(
 FREE_ACTION_RE = re.compile(
     r"\b(full[- ]?send|steward\w*|watch\w*|keep an eye|look (into|at)|investigat\w*|check on|nudg\w*|remind\w*|hold|pause\w*|"
     r"(start|spin up|open|create|make|kick off|launch)( (a|an|another|one|the))?( new)? (space|workspace|worktree|task|agent)s?)\b")
-# What full send is ("drive it to merge", "auto-merges when green") follows every new push by definition, so a full-send
-# question that explains itself isn't bound by those words; any other commit word in it still binds it.
+# What full send is ("it will drive them to merge", "auto-merges when green") follows every new push by definition, so a
+# full-send question that explains itself isn't bound by those words. Only said of full send, it or Chief, and never "now":
+# an offer to take something to merge ("or I can take it to merge now") still binds, as does any other commit word.
 FULL_SEND_MERGE_RE = re.compile(
-    r"\b(drive|drives|driving|take|takes|taking|carry|carries|carrying)( (it|them|both|each|all|the \w+))?( all the way| through)? "
-    r"to (a )?merge\b|\bauto-?merg\w*( (it|them|both|each))?( once| when| as soon as) (it'?s |they'?re |it is |they are )?"
-    r"(green|passing)\b")
+    r"\b(it|it'll|that|that'll|this|which|full send|chief)( will| would| lets chief| let chief| has chief)? "
+    r"(drive|drives|take|takes|carry|carries)( (it|them|both|each|all))?( all the way| through)? to (a )?merge\b"
+    r"(?! (now|right away|immediately|today|tonight))|"
+    r"\bauto-?merg\w*( (it|them|both|each))?( once| when| as soon as) (it'?s |they'?re |it is |they are )?(green|passing)\b")
 
 
-def head_bound(text):
-    """True when a question (or message) may act on a specific commit: anything but a recognised commit-free action."""
-    flat = " ".join((text or "").lower().split())
+# Fail closed on phrasing too (verify of #492: "watch #42 and fast-forward main?", "… and request changes?" and "… and post
+# the review?" named no listed word). Every clause of the ask must be filler or a target, a recognised commit-free action
+# with only a target as its object (full send, steward, watch, hold, …), or one that takes a description (a new space,
+# investigate) whose description is a noun phrase or "to <build verb> …"; right after such a description, a short noun
+# phrase carries it on ("start a space to fix the panel and the button"). Anything else (an unlisted verb, "into main", "by
+# fast-forwarding it") binds the question, so an action nobody listed stays head-bound instead of needing a new word above.
+_FREE_TARGET_HEAD_RE = re.compile(
+    r"((turn|switch|put|set|leave|keep)( \S+)?( on| off)? |(enable|disable|start|stop|pause|resume|try|use) )?full[- ]?send|"
+    r"(put|add|move|set) (#\d+|it|them|both|all|each|the \w+) (in|into|to|on) full[- ]?send|steward\w*|(keep )?watch\w*|"
+    r"keep an eye( on)?|check on|nudg\w*|remind\w*|keep (#\d+|it|them|both|all) on hold|hold|pause\w*|"
+    r"let (you|me) know|ping|notify|tell (you|me)")
+_FREE_DESCRIBED_HEAD_RE = re.compile(
+    r"look (into|at)|investigat\w*|"
+    r"(start|spin up|open|create|make|kick off|launch)( (a|an|another|one|the))?( new)? (space|workspace|worktree|task|agent)s?")
+_LEAD_WORDS = frozenset((
+    "i", "we", "you", "me", "us", "it", "they", "them", "can", "could", "would", "will", "shall", "should", "may", "might",
+    "also", "just", "only", "then", "now", "please", "want", "wanna", "like", "to", "does", "ok",
+    "okay", "yes", "no", "sure", "i'd", "i'll", "we'll", "let's", "both", "either", "neither", "all", "each", "this",
+    "these", "those", "so", "here", "there", "it'll", "they'll", "options", "option", "recommend", "suggest", "rather", "instead",
+))
+_BENIGN_WORDS = _LEAD_WORDS | frozenset((
+    "the", "a", "an", "its", "their", "one", "ones", "for", "on", "off", "in", "of", "at", "about", "pr", "prs", "mr",
+    "mrs", "ci", "pipeline", "pipelines", "checks", "tests", "green", "red", "passes", "passing", "fails",
+    "failing", "runs", "running", "pending", "queued", "done", "is", "are", "it's", "they're", "be", "not", "later",
+    "again", "tomorrow", "today", "nothing", "leave", "rest", "other", "others", "same", "too", "as", "well", "why",
+    "what", "how", "lets", "chief", "new", "comments", "updates", "activity", "right",
+))
+_NOUN_LEAD = frozenset((
+    "the", "a", "an", "its", "their", "his", "her", "my", "our", "your",
+))
+_BUILD_VERBS = frozenset((
+    "fix", "add", "build", "implement", "write", "debug", "diagnose", "find", "figure", "work", "design", "prototype",
+    "test", "improve", "refactor", "rework", "tidy", "polish", "document", "explain", "research", "reproduce", "repro",
+    "handle", "cover", "support", "track", "sort", "fixing", "adding", "building", "implementing", "writing", "debugging",
+    "diagnosing", "finding", "designing", "prototyping", "testing", "improving", "refactoring", "reworking", "documenting",
+    "researching", "reproducing", "handling", "make", "making", "speed", "clarify", "rename", "split", "simplify",
+))
+_QUESTION_OPENER_RE = re.compile(r"^((do|would|could|can|shall|should|will) (you|i|we)( (want|like))?( me| us)?( to)?|let (me|us))\b ?")
+# a statement (prose the question stands on) still counts as an ask when it says what will happen: "It goes in when green."
+_STATEMENT_PLAN_RE = re.compile(r"\b(will|'ll|would|'d|going to|goes|gets|can(?!'t|not)|could|should|shall|then)\b")
+_BINDING_PREPS = frozenset(("into", "onto", "through", "toward", "towards", "in-to"))
+_TARGET_RE = re.compile(r"[#!]?\d+('s)?")
+_CLAUSE_SPLIT_RE = re.compile(
+    r"[,;:|()\[\]{}—–&]+|\s[-+]\s|→|=>|\b(?:and|then|or|plus|also|but|after|before|once|when|whenever|if|unless|otherwise|"
+    r"so|until|till|while|afterwards|next|meanwhile|with|without|via|by|which|who|that|where|because|since|although|though)\b")
+# the sentences that ask or offer: any with a `?`, a first-person offer ("I can …", "want me to …"), the last paragraph, and
+# any that doesn't open like a statement (an imperative: "Fast-forward main first.")
+_OFFER_RE = re.compile(r"\b(i|we)( (can|could|would|will|should|might|may|recommend|suggest|propose|plan)|'d|'ll)\b(?!'t|n't| not)|"
+                       r"\b(want|shall|should|can) (me|i|we)\b|\b(would|do) you (like|want) me\b|\blet me\b")
+_STATEMENT_LEAD_RE = re.compile(r"[\"'“]|(the|this|that|these|those|it|its|it's|they|they're|there|i|i'm|we|you|he|she|a|an|"
+                                r"my|your|our|their|nothing|both|neither|[#!]?\d+\S*)\b")
+
+
+def _words(clause):
+    return [w.strip("'\"“”‘") for w in re.findall(r"[^\s,.?!;:()\"“”]+", clause) if w.strip("'\"“”‘")]
+
+
+def _object_ok(words, described):
+    """The rest of a clause after a commit-free action: only targets and filler, or for a description a noun phrase or
+    "to <build verb> …", never an -ing verb outside those or a "into/onto main" that carries a change somewhere."""
+    if not described:
+        return all(w in _BENIGN_WORDS or _TARGET_RE.fullmatch(w) for w in words)
+    for i, w in enumerate(words):
+        verb_place = i == 0 or words[i - 1] in ("to", "for", "about", "on", "at", "by")
+        if w in _BINDING_PREPS or (w == "to" and (i + 1 == len(words) or words[i + 1] not in _BUILD_VERBS)) or \
+                (verb_place and w.endswith("ing") and w not in _BENIGN_WORDS and w not in _BUILD_VERBS):
+            return False
+    return True
+
+
+def _clause_free(clause, after_description):
+    """'filler', 'action', 'described' (an action with a description) or None (binds) for one clause of an ask."""
+    words = _words(_QUESTION_OPENER_RE.sub("", (clause or "").strip()))
+    rest = words[next((i for i, w in enumerate(words) if w not in _LEAD_WORDS), len(words)):]
+    if all(w in _BENIGN_WORDS or _TARGET_RE.fullmatch(w) for w in rest):
+        return "filler"
+    joined = " ".join(rest)
+    for head_re, described in ((_FREE_DESCRIBED_HEAD_RE, True), (_FREE_TARGET_HEAD_RE, False)):
+        m = head_re.match(joined)
+        if m and (m.end() == len(joined) or joined[m.end()] == " "):
+            ok = _object_ok(joined[m.end():].split(), described)
+            return ("described" if described else "action") if ok else None
+    if after_description and ((rest[0] in _NOUN_LEAD and len(rest) <= 3) or rest[0] in _BUILD_VERBS) and \
+            _object_ok(rest[1:], True):  # "… to fix the panel and the button", "… and add a test"
+        return "described"
+    return None
+
+
+def _sentence_free(sentence):
+    after_description = False
+    for clause in _CLAUSE_SPLIT_RE.split(sentence):
+        kind = _clause_free(clause or "", after_description)
+        if kind is None:
+            return False
+        after_description = kind == "described" or (after_description and kind == "filler")
+    return True
+
+
+def _ask_sentences(text):
+    """The question's asks, lowercased: its options, and the sentences with a `?`, a first-person offer or an imperative's
+    opening or a plan ("it'll go in when green"), and every sentence of its last paragraph."""
+    text = re.sub(r"\[([^\]\n]*)\]\([^)\s]*\)", r"\1", (text or "").lower().replace("\u2019", "'"))
+    text = re.sub(r"[`*_]", "", text)
+    paras = [p for p in re.split(r"\n\s*\n", text) if p.strip()]
+    asks: list[str] = []
+    for n, para in enumerate(paras):
+        for line in para.split("\n"):
+            line = line.strip().lstrip("-•> ").strip()
+            if line.startswith("options:"):
+                asks += line[8:].split("|")
+                continue
+            asks += [s for s in re.split(r"(?<=[.?!])\s+", line) if s and (
+                n == len(paras) - 1 or "?" in s or _OFFER_RE.search(s) or not _STATEMENT_LEAD_RE.match(s) or
+                _STATEMENT_PLAN_RE.search(s))]
+    return asks
+
+
+def head_bound(text, options=()):
+    """True when a question (or message) may act on a specific commit: anything but a recognised commit-free action, asked
+    in clauses that each read as one (or as its target), with no commit-bound word anywhere in it or its options."""
+    opts = [str(o) for o in options or ()]
+    flat = " ".join(" ".join([text or "", *opts]).lower().split())
     if not FREE_ACTION_RE.search(flat):
         return True
+    asks = _ask_sentences(text) + [o.lower() for o in opts]
     if re.search(r"\bfull[- ]?send\b", flat):
-        flat = FULL_SEND_MERGE_RE.sub(" ", flat)
-    return bool(COMMIT_ACTION_RE.search(flat))
+        flat, asks = FULL_SEND_MERGE_RE.sub(" ", flat), [FULL_SEND_MERGE_RE.sub(" ", a) for a in asks]
+    return bool(COMMIT_ACTION_RE.search(flat)) or not all(_sentence_free(a) for a in asks)
 
 
 def _rec_head_bound(rec):
-    return head_bound("\n".join([rec.get("question") or "", *[str(o) for o in rec.get("options") or []]]))
+    return head_bound(rec.get("question") or "", rec.get("options") or [])
 
 
 def _target_stale(target, identity, backfilled, bound=True):
