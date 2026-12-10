@@ -1,0 +1,64 @@
+name: macOS CI pilot
+on:
+  push:
+    branches:
+      - ci/hosted-palette-20261210
+      - ci/native-queue-probe-*
+
+permissions:
+  contents: read
+
+jobs:
+  hosted-palette:
+    if: github.ref_name == 'ci/hosted-palette-20261210'
+    runs-on: xcode-27
+    timeout-minutes: 13
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select Xcode 27.2
+        run: |
+          developer="/Applications/Xcode_27.2.app/Contents/Developer"
+          test -d "$developer"
+          export DEVELOPER_DIR="$developer"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+      - name: Compile the Swift test binary
+        run: swiftc "-j$(sysctl -n hw.ncpu)" -Onone -warnings-as-errors -strict-concurrency=targeted -DGREENLIGHT_TESTS app/Sources/*.swift app/Tests/*.swift -o "$RUNNER_TEMP/Greenlight-ci"
+      - name: Run macOS --uitest native palette suite
+        timeout-minutes: 5
+        run: UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" exec python3 -u tests/test_uitest_palette.py
+
+  probe:
+    if: startsWith(github.ref_name, 'ci/native-queue-probe-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [native-ui, swift]
+    concurrency:
+      group: ${{ github.event_name == 'push' && matrix.suite == 'native-ui' && 'pilot-main-native-ui' || format('pilot-macos-{0}-{1}', github.run_id, matrix.suite) }}
+      cancel-in-progress: false
+    steps:
+      - name: Hold the first native job long enough to queue two successors
+        if: matrix.suite == 'native-ui' && endsWith(github.ref_name, '-1')
+        run: sleep 150
+      - run: echo "probe finished"
+
+  probe-gate:
+    needs: [probe]
+    if: always() && !cancelled() && startsWith(github.ref_name, 'ci/native-queue-probe-')
+    runs-on: ubuntu-latest
+    env:
+      MAC: ${{ needs.probe.result }}
+    steps:
+      - name: Evaluate the same aggregate condition as ci-gate
+        run: |
+          echo "macos-swift result $MAC"
+          test "$MAC" = success
