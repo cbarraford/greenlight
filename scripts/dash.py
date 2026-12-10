@@ -26,7 +26,8 @@
     dash.py tree info|rm|goal|cfg|new|diff|feedback|hold <path> [--force]  the sidebar's workspace menu: git facts and listening ports; remove
                                                     the worktree (refuses a dirty, unpushed or pinned one without --force; stdin: the
                                                     teardown to run); set the goal (stdin); write the main checkout's .greenlight.json
-                                                    (stdin); a new worktree of path's repo (stdin {name, base, goal, agent, setup, answers, force}: as task new);
+                                                    (stdin); a new worktree of path's repo (stdin {name, base, goal, agent, setup, answers, force}: a goal preflight finds ambiguous
+                                                    answers {paused, questions}; send answers {id: text}, or force: true to start anyway);
                                                     the diff (stdin: head | branch); feedback: the Diff's review notes (stdin) to the
                                                     agent's live pane, else a new agent; hold: a merge hold in the goal (stdin: on | off)
     dash.py ask <ws> [--model M] [--effort E]       one JSON line: the waiting agent's question and the answers to offer
@@ -36,10 +37,7 @@
     dash.py park <ws> on|off                        add or drop "(parked)" on that workspace's goal (the left dock)
     dash.py fullsend on|off <ws>                    hand a workspace to Chief (full send) or give it back (scripts/fullsend.py)
     dash.py fullsend config [--model M] [--effort E]  the full-send model, as JSON (Settings › Automation)
-    dash.py task repos -                            one JSON line: the repos a task can go to (New task)
-    dash.py task new <repo> < {text, files}         start a workspace on that repo with an agent working the request; files are data URLs.
-                                                    A goal lifestage.preflight finds ambiguous answers {paused, questions} instead;
-                                                    send it again with answers {id: text}, or force: true to start anyway
+    dash.py task repos -                            one JSON line: Orca's repos with a GitHub/GitLab remote (Settings)
 
 Pucks join ~/.greenlight/last.json (lifecycle, MR, next step from greenlight.py scan, refreshed by every greenlight run; the interval is in Greenlight Settings → Dashboard)
 with live native workspace state (`ade_basement.worktrees()`, agent state, seconds old). Never calls GitLab for the overview.
@@ -57,7 +55,6 @@ import math
 import os
 import re
 import select
-import shutil
 import signal
 import sqlite3
 import stat
@@ -3286,14 +3283,9 @@ def log_extras(name):
     return out
 
 
-# ---------- New task: a request (+ files) becomes a workspace whose agent starts on it at once ----------
-TASKS = greenlight.STATE / "tasks"
-FILE_RE = re.compile(r"^data:[\w.+/-]*(?:;[\w=.-]+)*;base64,([A-Za-z0-9+/=\s]*)$")
-FILES_CAP = 15 << 20  # raw bytes, all files together; stdin is capped at 20 MB of base64
-
-
+# ---------- repos and the new-workspace preflight ----------
 def repos():
-    """Orca repos with a GitHub/GitLab remote: where a task's MR can live."""
+    """Orca repos with a GitHub/GitLab remote: where an MR can live."""
     out = []
     for r in greenlight.local_first(greenlight.orca("repo", "list")["repos"]):  # a name picks this machine's checkout first
         key = (r.get("gitRemoteIdentity") or {}).get("canonicalKey") or ""
@@ -3303,57 +3295,8 @@ def repos():
     return out
 
 
-def task_title(text, cap=120):
-    """A task's title from what was typed: its first non-empty line, cut to its first sentence, or else at a word with …, to fit cap."""
-    line = next((" ".join(l.split()) for l in str(text or "").splitlines() if l.strip()), "")
-    if len(line) <= cap:
-        return line
-    m = re.search(r"[.!?](?=\s|$)", line[:cap + 1])
-    if m and m.end() <= cap:
-        return line[:m.end()]
-    cut = line[:cap].rfind(" ")  # at most cap - 1 chars before it: room for the …
-    return (line[:cut].rstrip() if cut > 0 else line[:cap - 1]) + "…"
-
-
-REQUEST_CAP = 8000  # of the request quoted in the brief: Orca passes it as --prompt argv
-
-
-def _note(name, text):
-    hf = greenlight.history_file(name)
-    hf.parent.mkdir(parents=True, exist_ok=True)
-    with hf.open("a") as h:
-        h.write(f"- {time.strftime('%Y-%m-%d %H:%M')} {text}\n")
-
-
-def _slug(title, n=40):
-    return re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:n].rstrip("-") or "untitled"
-
-
-def _free(base, taken):
-    return next(n for n in (base if i == 1 else f"{base}-{i}" for i in range(1, 100)) if n not in taken)
-
-
-def _files(files):
-    """[(safe basename, bytes)] from [{name, data: data URL}], or an error string. Names are the user's; the bytes stay opaque."""
-    out: list = []
-    seen, total = set(), 0
-    for f in files or []:
-        m = FILE_RE.match(str((f or {}).get("data") or ""))
-        if not m:
-            return f"{(f or {}).get('name') or 'a file'} didn't come through"
-        raw = base64.b64decode(m[1])
-        total += len(raw)
-        if total > FILES_CAP:
-            return "attachments are capped at 15 MB together"
-        name = re.sub(r"[^\w.+-]+", "-", Path(str(f.get("name") or "")).name).lstrip(".-")[:80] or "file"
-        name = name if name not in seen else f"{len(out) + 1}-{name}"
-        seen.add(name)
-        out.append((name, raw))
-    return out
-
-
 def preflight(goal, context, o):
-    """lifestage.preflight on a New task / New workspace payload: its `answers` ({question id: text}) and `force` (start anyway)."""
+    """lifestage.preflight on a New workspace payload: its `answers` ({question id: text}) and `force` (start anyway)."""
     answers = o.get("answers") if isinstance(o.get("answers"), dict) else None
     return lifestage.preflight(goal, context, answers, o.get("force") is True)
 
@@ -3361,80 +3304,6 @@ def preflight(goal, context, o):
 def paused(gate):
     """The reply for a goal preflight wants to ask about first: the questions with their options, and the verdict behind them."""
     return {"paused": True, **{k: gate.get(k) for k in ("questions", "p_ambiguous", "clarity", "provider", "why")}}
-
-
-def task_new(repo_name, payload):
-    """Start a task: a workspace whose goal is the title (greenlight's freeform step) and whose agent gets the whole request and the files."""
-    repo = next((r for r in repos() if r["name"] == repo_name), None)
-    if not repo:
-        return {"error": f"no repo {repo_name} with a GitHub/GitLab remote"}
-    request = str(payload.get("text") or "").strip()
-    title = task_title(request)
-    if not title:
-        return {"error": "describe the task first"}
-    files = _files(payload.get("files"))
-    if isinstance(files, str):
-        return {"error": files}
-    gate = preflight(title, request, payload)
-    if gate["pause"]:  # 1.3: ask before the workspace and its agent exist
-        return paused(gate)
-    name = _free(_slug(title), {w["displayName"] for w, _ in live_agents().values()} | {d.name for d in TASKS.glob("*")})
-    agents = greenlight.CONFIG.get("agents") or []
-    if not agents:
-        return {"error": "no agents configured"}
-    d = TASKS / name
-    (d / "files").mkdir(mode=0o700, parents=True)
-    os.chmod(d, 0o700)
-    os.chmod(d / "files", 0o700)
-    fd = os.open(str(d / "request.md"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as rf:
-        rf.write(request + "\n")
-    for fn, raw in files:
-        fd = os.open(str(d / "files" / fn), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as ff:
-            ff.write(raw)
-    quoted = request if len(request) <= REQUEST_CAP else request[:REQUEST_CAP] + f"\n[… cut here: the rest is in {d}/request.md]"
-    if str(repo.get("id") or "").startswith("/"):
-        greenlight.seed_mains({repo["id"]: (repo.get("host"), repo["path"])})
-    doc, vp = greenlight.lifecycle_doc(repo["path"]), own_prompt(repo["path"].rsplit("/", 1)[-1], "verify")  # as moves() names it
-    verify_path = vp if vp.exists() else (greenlight.repo_prompt_file(repo["path"], "verify") or PROMPTS / "verify.md")
-    standing = (f"\n\nRepo standing rules:\n{doc['rules']}" if doc["rules"] else "") + \
-        (f"\n\nDiff-triggered reliability checklist (run every item whose trigger matches your diff):\n{doc['checklist']}" if doc["checklist"] else "")
-    brief = (f"Your task in {repo['path']}: {title}. My whole request is below (verbatim in {d}/request.md)."
-             + (f" I attached {len(files)} file{'s' * (len(files) > 1)}, in {d}/files: {', '.join(fn for fn, _ in files)}. Read them first."
-                if files else "")
-             + " Follow my request and clarifying answers. If they ask for a plan or investigation first, stop at that deliverable. "
-               "Otherwise implement it in this workspace with tests, then commit, push and open a draft MR (a draft PR on GitHub). If something is unclear, ask me with the "
-               f"AskUserQuestion tool (agy: ask_question; 2-4 options, your recommendation first; in plain text, ending your last message on the question, if you have neither) rather than guess. Before you open the MR, run its tests with "
-               f"`python3 {Path(lifestage.__file__).resolve()} selftest -- <the test command>` in the worktree, so the self-test is on record. "
-               f"Then run a fresh-eyes verification pass (follow {verify_path}: Setup, Drive, Check; exercise the change at the real user surface "
-               "with no JS-eval or mock shortcuts, and run every matching checklist item), and give the draft MR a Verification section: the flows "
-               "you ran at the real surface, concrete evidence, any side-effect defects, and anything you could not prove. "
-               "Don't record a verdict with greenlight.py verify yourself: that's for a fresh verifier."
-              + standing + f"\n\nMy request:\n\n{quoted}{gate['brief']}" + PUSH_RULE)
-    for a in agents:
-        try:
-            res = greenlight.orca("worktree", "create", "--repo", f"id:{repo['id']}", "--name", name, "--setup", "skip",
-                             "--comment", title, "--no-parent", "--agent", a, "--prompt", brief)
-            break
-        except RuntimeError as e:
-            if a == agents[-1] or not greenlight.LIMIT_RE.search(str(e)):
-                shutil.rmtree(d, ignore_errors=True)
-                return {"error": f"couldn't start the workspace: {str(e)[:300]}"}
-    lifestage.save("preflight", name, gate["record"])  # the goal passed preflight, whether or not its agent started
-    if path := (res.get("worktree") or {}).get("path"):
-        lifestage.save("preflight", path, gate["record"])
-    if res.get("error"):  # the workspace and its goal stand (and the request it points at): its agent didn't start
-        _note(name, f"task workspace made, agent didn't start ({a}): {title}")
-        return {"error": res["error"], "name": name}
-    wid = (res.get("worktree") or {}).get("id")
-    if wid:  # keep Orca from prefixing the name; cosmetic, so a failure here doesn't fail the task
-        try:
-            greenlight.orca("worktree", "set", "--worktree", f"id:{wid}", "--display-name", name)
-        except RuntimeError:
-            pass
-    _note(name, f"task started ({a}, {len(files)} file{'s' * (len(files) != 1)}): {title} [preflight: {gate['why']}]")
-    return {"ok": True, "name": name, "repo": repo["name"]}
 
 
 def _ade_name():
@@ -3453,8 +3322,6 @@ def task(op, arg, stdin):
             for r in repos()
         ]
         return {"repos": rows, "registered": ade_basement.saved(), "ade": _ade_name()}
-    if op == "new":
-        return task_new(arg, json.loads(stdin or "{}"))
     return settings(op, arg, stdin)
 
 

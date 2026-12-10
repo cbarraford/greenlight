@@ -304,7 +304,7 @@ def test_local_first_puts_this_machines_checkouts_first(monkeypatch):
     assert greenlight.local_first(repos) == repos  # Orca can't say: as listed
 
 
-def test_new_task_and_adopt_pick_this_machines_checkout(monkeypatch, tmp_path):
+def test_repos_and_adopt_pick_this_machines_checkout(monkeypatch, tmp_path):
     import adopt
     there, here_ = tmp_path / "there", tmp_path / "here"
     there.mkdir(), here_.mkdir()

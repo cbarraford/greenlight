@@ -112,7 +112,6 @@ def _patch_module_paths(home: Path, tmux_socket: str) -> list[tuple[Any, str, An
         ("decisions", "FILE", home / "decisions.jsonl"),
         ("blocking", "FILE", home / "blocks.json"),
         ("dash", "DASH", home / "dash"),
-        ("dash", "TASKS", home / "tasks"),
         ("dash", "MEMORY", home / "memory"),
         ("dwim", "STATE", home),
         ("dwim", "DWIM", home / "dwim"),

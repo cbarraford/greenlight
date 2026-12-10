@@ -1243,7 +1243,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             case "toggleChat": toggleChat(in: centerL1(paletteReturnWindow), active: NSApp.isActive)  // the chat of the Center it opened over
             case "toggleLive": live(in: paletteReturnWindow)
             case "inbox": greenlight.settingsOpen = false; show(); greenlight.inboxOpen = true
-            case "newTask": show(); fluid.callJS("window.mc && mc.paletteAction", ["newTask"])
             case "dashOverview": show(); fluid.callJS("window.mc && mc.paletteAction", ["view", "overview"])
             case "dashList": show(); fluid.callJS("window.mc && mc.paletteAction", ["view", "list"])
             case "rescan": rescan()
@@ -3029,9 +3028,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         case .filter(let k):
             greenlight.inboxOpen = false; greenlight.settingsOpen = false
             show(); web(showing: "hex").callJS("window.mc && mc.glance", [k])
-        case .task:
-            greenlight.inboxOpen = false; greenlight.settingsOpen = false
-            show(); web(showing: "hex").callJS("window.mc && mc.glance", ["task"])
         case .center: goUp()  // as the other ways up: Center rings the tab's workspace; mid-ride it queues
         case .basement: followDown(); basement()
         case .voice:  // the glance's switch is the main chat's voice (a start there stops another window's: Voice.start)

@@ -99,7 +99,6 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .seg button{height:24px;padding:0 var(--sp-3);border:0;border-radius:var(--r-0);background:none;font-size:var(--fs-2);font-weight:500;color:var(--text2)}
 .seg button:hover{color:var(--text)}
 .seg button[aria-pressed=true],.seg button[aria-checked=true]{background:light-dark(var(--sheet),var(--ds-element-active));color:var(--text);box-shadow:var(--shadow-sm)}
-.search.proj{width:auto;max-width:160px;padding:0 var(--sp-2)}
 .search{height:28px;width:180px;border-radius:var(--r-1);border:1px solid var(--line);background:light-dark(var(--ds-bg-surface),var(--ds-element-rest));color:var(--text);padding:0 var(--sp-2);font:inherit;font-size:var(--fs-3)}
 .search:hover{border-color:var(--line-hover)} .search:focus{border-color:var(--accent)} .search::placeholder{color:var(--faint)}
 .qwrap{position:relative;display:flex;flex:0 4 200px;min-width:110px}.qwrap .search{width:100%;min-width:0}.qwrap .ic{position:absolute;left:var(--sp-2);top:6px;color:var(--faint);pointer-events:none}.qwrap .search{padding-left:28px}
@@ -715,7 +714,6 @@ body.hasdock:not(.nohex) .empty{right:var(--dock-w)}
 .empty>.spin{width:20px;height:20px;margin-bottom:var(--sp-1)} .empty>.ehx{color:var(--faint);margin-bottom:var(--sp-1)}
 .empty .eh{margin:0;font-size:var(--fs-4);line-height:var(--lh-4);font-weight:600;color:var(--text)}.empty .eh.sm{font-size:var(--fs-4);line-height:var(--lh-4)}
 .empty .ep{margin:0;max-width:44ch;font-size:var(--fs-3);line-height:var(--lh-3);color:var(--text2)}
-.empty .ep kbd{font:var(--ds-type-caption);color:var(--ds-fg-muted);padding:0 var(--ds-space-4);border:1px solid var(--ds-border-default);border-radius:var(--ds-radius-xs)}
 .empty .btn{margin-top:var(--sp-2);height:32px;padding:0 var(--sp-4);font-size:var(--fs-3)} .empty .ebtns{display:flex;gap:var(--sp-2)}
 .empty .ehex{position:relative;width:44px;height:44px;color:var(--red);display:flex;align-items:center;justify-content:center;margin-bottom:var(--sp-1)}
 .empty .ehex svg{position:absolute;inset:0;fill:var(--red-tint)} .empty .ehex svg path{vector-effect:non-scaling-stroke;stroke-width:1.5} .empty .ehex.wait{color:var(--text2)} .empty .ehex.wait svg{fill:var(--fill)} .empty .ehex .spin{position:relative;width:18px;height:18px} .empty .ehex b{position:relative;font-size:var(--fs-5);font-weight:700;color:var(--red-ink)}
@@ -921,14 +919,10 @@ body.gl-hidden *,body.paused *{animation-play-state:paused !important}
 .pchips button:hover:not(:disabled){background:var(--fill-hover)}
 .pchips button.first,.pchips button[aria-pressed=true]{background:var(--accent-solid);color:var(--on-accent);font-weight:600}
 .pchips button:disabled{opacity:.5}
-.pclar{display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-2) var(--sp-3);border-radius:var(--r-2);border:1px solid var(--card-line);background:var(--card)}
-.pclar .pch{display:flex;align-items:baseline;gap:var(--sp-2);flex-wrap:wrap} .pclar .pq{display:flex;flex-direction:column;gap:6px}
-.pclar .pql{font-size:var(--fs-2);font-weight:600;color:var(--text)}
-.pclar input{height:28px;padding:0 var(--sp-2);border:1px solid var(--line);border-radius:var(--r-1);background:var(--fill);color:var(--text);font:inherit;font-size:var(--fs-3)}
 .areply:has(input){flex-direction:row}
 .areply input{flex-grow:1;min-width:0;height:32px;padding:0 var(--sp-3);border:1px solid var(--line);border-radius:var(--r-1);background:var(--fill);color:var(--text);font:inherit;font-size:var(--fs-3)}
 .areply .btn{height:40px;font-weight:600}
-.areply .btn.primary{height:40px} .areply textarea::placeholder,.areply input::placeholder,.pclar input::placeholder{color:var(--faint);opacity:1}
+.areply .btn.primary{height:40px} .areply textarea::placeholder,.areply input::placeholder{color:var(--faint);opacity:1}
 .ast{font-size:var(--fs-2);color:var(--text3)} .ast.err{color:var(--red-ink)}
 /* the answer sheet, DESIGN.md §10.15: keycaps on every option (§10.5 kbd), a tab per question, Review, one Send answers */
 .abox kbd,.sheet .awaitn kbd{flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 var(--ds-space-4);box-sizing:border-box;border-radius:var(--ds-radius-xs);border:1px solid var(--ds-border-default);font:var(--ds-type-caption);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
@@ -1020,26 +1014,7 @@ pre.dqx{font:var(--ds-type-code);padding:var(--sp-2);border-radius:var(--r-1);ba
 .sheet h2{margin:0;font-size:var(--fs-5);line-height:var(--lh-5);font-weight:600;letter-spacing:var(--ds-type-title-track)}
 .sheet .btn:disabled,.areply .btn:disabled{opacity:1;background:var(--fill);color:var(--faint);cursor:default}
 .sheet .btn kbd{font:inherit;font-size:var(--fs-1);opacity:.7}
-.tdrop.has{align-items:stretch} .tdrop .thd{display:flex;justify-content:space-between;font-size:var(--fs-2);color:var(--text3)} .tdrop .thd b{font-weight:600;color:var(--text2)} .tdrop .thd .bad{color:var(--red-ink)}
-.tfile .fn{display:flex;min-width:0} .tfile .fn .b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.sheet textarea.ptext[aria-invalid="true"]:focus-visible{box-shadow:0 0 0 2px var(--bg),0 0 0 4px var(--red)}
-.perr{display:grid;grid-template-columns:16px minmax(0,1fr);gap:var(--sp-2);align-items:start;padding:var(--sp-2) var(--sp-3);border-radius:var(--r-2);background:var(--red-tint);color:var(--text);font-size:var(--fs-2);line-height:var(--lh-2)}
-.perr .pe{display:flex;flex-direction:column;gap:var(--sp-1);min-width:0}.perr b{color:var(--red-ink)}.perr .lnk{align-self:flex-start;text-decoration:underline;text-underline-offset:2px;font-weight:600;color:var(--accent-fg)}
-.sheet textarea.ptext[aria-invalid="true"]{border-color:var(--red-edge);outline:none;box-shadow:none}
-.perr .pe .mono{font-size:var(--fs-2);font-weight:400;overflow-wrap:anywhere} .perr .pacts{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-3)} .perr .pacts b{font-size:var(--fs-3)} .perr .why{color:var(--text2)}
-.perr .ic{color:var(--red-ink);margin-top:2px}
-.tdrop{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--sp-2);min-height:64px;padding:var(--sp-3);border-radius:var(--r-2);border:1.5px dashed var(--line);font-size:var(--fs-2);line-height:var(--lh-2);color:var(--text3);text-align:center}
-.tdrop .hint{display:flex;align-items:center;gap:var(--sp-2)}
-.tdrop .over{display:none;font-size:var(--fs-4);font-weight:600}
-.sheetbg.drag .tdrop{min-height:168px;border:1.5px dashed var(--accent);background:var(--accent-subtle);color:var(--accent-fg)}
-.sheetbg.drag .tdrop > *{display:none} .sheetbg.drag .tdrop > .over{display:block}
-.tfiles{display:flex;flex-direction:column;gap:var(--sp-1);align-items:stretch;align-self:stretch;max-height:140px;overflow:auto}
-.phelp{font-weight:400;color:var(--text3)} .pfoot{min-width:0;overflow-wrap:anywhere}
-.tfile{display:grid;grid-template-columns:16px minmax(0,1fr) auto 24px;gap:var(--sp-2);align-items:center;height:32px;padding:0 var(--sp-2);border-radius:var(--r-1);background:var(--fill);color:var(--text);text-align:left}
-.tfile>.ic{color:var(--text3)}
-.tfile .mono{font-size:var(--fs-3);overflow:hidden;white-space:nowrap}
-.tfile small{font-size:var(--fs-2);color:var(--text3)} .tfile button{width:24px;height:24px;padding:0;border:0;border-radius:var(--r-1);background:none;color:var(--text3);display:flex;align-items:center;justify-content:center}
-.tfile button:hover{background:var(--fill-hover);color:var(--text)}
+.phelp{font-weight:400;color:var(--text3)}
 .lnk{padding:0;border:0;background:none;color:var(--accent-fg);font:inherit}
 body:has(>main.ov){background:var(--canvas)}
 /* toast: the one inverted surface, so it reads as passing (DESIGN.md §10.14) */
@@ -1075,16 +1050,9 @@ body:has(>main.ov){background:var(--canvas)}
 .kdlg dt{display:flex;gap:var(--sp-1)} .kdlg dd{margin:0;color:var(--text2)}
 .kdlg .kbody{display:flex;flex-direction:column;gap:var(--sp-1)} .kdlg .phelp{font-size:var(--fs-2)}
 .kdlg .kfoot{display:flex;align-items:center;justify-content:flex-end;gap:var(--sp-2)} .kdlg .kerr{flex:1;min-width:0;color:var(--red-ink);font-size:var(--fs-2);overflow-wrap:anywhere}
-/* the New task sheet (n, or ⌘J's New task…) */
-.sheet.plain{width:560px;max-width:calc(100% - 2 * var(--sp-5));padding:var(--sp-5)}
-.sheet.plain h2{font-size:var(--fs-5);line-height:var(--lh-5)}
-.sheet .search{width:100%;height:32px;padding:0 var(--sp-3);font-size:var(--fs-3)} .sheet .search.proj{max-width:none}
 .sheet textarea.ptext{display:block;width:100%;max-height:50vh;height:calc(4 * var(--lh-3) + 2 * var(--sp-3));min-height:calc(3 * var(--lh-3) + 2 * var(--sp-3));resize:vertical;padding:var(--sp-3);border-radius:var(--r-1);border:1px solid var(--line);background:var(--fill);color:var(--text);font:var(--fs-3)/var(--lh-3) var(--font);-webkit-user-select:text;user-select:text}
 .sheet textarea.ptext:hover{border-color:var(--line-hover)} .sheet textarea.ptext:focus{border-color:var(--accent)}
 .sheet textarea.ptext::placeholder{color:var(--faint)}
-.pf{display:flex;flex-direction:column;gap:var(--sp-1);font-size:var(--fs-2);font-weight:500;color:var(--text2)}
-.pf>*{font-weight:400}
-.sfoot{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);justify-content:flex-end;margin-top:var(--sp-1)} .sfoot>span{flex:1 1 220px;font-size:var(--fs-2);line-height:var(--lh-2);color:var(--text3)}
 
 /* Open projects (L1's chip opens it): the same dialog as the Basement's, on the same tokens */
 #pp{--fg:var(--text);--dim:var(--text3);--r:var(--red-ink);z-index:60!important;font:var(--fs-2)/var(--lh-2) var(--font)} #pp .err{color:var(--r)} #pp .err:empty{display:none} #pp label.tile{flex-direction:row;border:0;min-height:0}
@@ -2349,7 +2317,7 @@ function topBar(){
     if (safeHttpUrl(mr.web_url)) bar.append(h("a", {class:"btn pri", href: mr.web_url}, `Open ${mrRef(mr)} in ${forgeName(mr)}`));
     return;
   }
-  const n = ui.snap ? counts() : {}, live = !!ui.snap && ui.snap.pucks.length > 0;  // not live: nothing to switch or search; n starts the first task
+  const n = ui.snap ? counts() : {}, live = !!ui.snap && ui.snap.pucks.length > 0;  // not live: nothing to switch or search; Chief starts the first task
   for (const p of ui.snap ? fsPucks().filter(p => MINE.includes(p.state)) : []) n[p.state] = (n[p.state] || 0) + 1;  // Chief's workspaces that need you count too
   const att = (n.needs || 0) + (n.raised || 0) + (n.crashed || 0);
   const attn = att && `${att} need${att > 1 ? "" : "s"} attention`;
@@ -2419,7 +2387,7 @@ function setPathFilter(r, repos){
   ui.pathSet = Array.isArray(r) ? new Set(r) : null;
   ui.repoSet = Array.isArray(ui.repos) ? new Set(ui.repos) : null;
 }
-function barTail(){  // bell and chat toggle; New task is n or ⌘J's "New task…", the palette ⌘J, Settings ⌘, and the app menu
+function barTail(){  // bell and chat toggle; new tasks start from Chief in the chat, the palette is ⌘J, Settings ⌘, and the app menu
   return [
     (n => h("button", {class:"btn ico dqbtn" + (ui.dq.open ? " on" : ""), "aria-pressed": String(ui.dq.open), "aria-keyshortcuts": "Meta+Shift+U", onclick: () => { ui.dq.t = 0; if (!ui.dq.open) post({cmd: "queue"}); dqToggle() },  // the bell is the Decision Queue: every gate waiting on you
         title: (n ? `${n} decision${n > 1 ? "s" : ""} waiting on you` : "Nothing waiting on you") + "  ⌘⇧U", "aria-label": n ? `Decision queue: ${n} waiting` : "Decision queue: none waiting"},
@@ -4706,7 +4674,7 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden && ui.out) saveOutLooked(ui.out);
 });
 window.addEventListener("pagehide", () => { if (ui.out) saveOutLooked(ui.out) });
-function renderNone(main){  // no workspaces at all: start one; all hidden by the project or parked filter: clear them
+function renderNone(main){  // no workspaces at all: Chief starts one; all hidden by the project or parked filter: clear them
   const none = !ui.snap.pucks.length, busy = !none && ui.snap.pucks.some(p => p.name in ui.acting && inView(p));
   main.classList.add("ov");
   const fs = !none && !busy && ui.snap.pucks.every(isFS) && fsPucks().length;  // every workspace is Chief's (none mid-action, none filtered out): say where they went
@@ -4718,7 +4686,7 @@ function renderNone(main){  // no workspaces at all: start one; all hidden by th
   main.append(h("div", {class:"empty"},
     icon("hex", 56, "ehx"),
     h("h2", {class:"eh"}, none ? "No workspaces yet" : "No workspaces in this view"),
-    none ? h("p", {class:"ep"}, "Press ", h("kbd", {}, "N"), " to start a task and an agent will open a workspace for it. Workspaces appear here as hexes.")
+    none ? h("p", {class:"ep"}, "Ask Chief in the chat to start a task. Its workspace appears here as a hex.")
       : h("p", {class:"ep"}, "The project or parked filter hides every workspace."),
     none ? null : h("button", {class:"btn primary", onclick: () => { setPathFilter(null, null); post({cmd: "project", only: null}); ui.showParked = true; render() }}, "Clear filters")));
 }
@@ -4789,21 +4757,16 @@ function sheetSpec(){
         ui.answerNote ? [ui.answerNote.name, ui.answerNote.state, ui.answerNote.err || ""] : null, waitingQueue().map(x => x.name)])};
     }
   }
-  const sh = ui.task.sheet;
-  if (!sh) return null;
-  const ask = ui.task.ask;
-  return {key: "task", sig: JSON.stringify([sh.repo, sh.fileRev, sh.files.map(f => [f.name, f.size, !!f.data, !!f.error]),
-    ui.task.repos ? ui.task.repos.map(r => [r.name, r.path]) : null, !!ui.task.busy, ui.task.err || "",
-    ask ? [ask.p, ask.rev || 0, ask.qs.map(q => q.id)] : null])};
+  return null;
 }
 function syncSheet(){  // keep the open sheet mounted across renders so .sheet's open animation doesn't replay or drop hover/clicks
   const spec = sheetSpec(), oldBg = document.querySelector("body > .sheetbg:not(#stats)");
   if (!spec) { if (oldBg) oldBg.remove(); return false }
   const ae = document.activeElement, inside = !oldBg ? false : !ae || ae === document.body ? "" : oldBg.contains(ae) ? ae.id : false;  // focus in the sheet (or dropped to the body: WebKit's click takes none) stays in it, so its keys still reach it
-  const own = id => id !== false && !["q", "areply", "preply", "aother"].includes(id) && !/^ps-/.test(id);  // render() puts a text field back itself, caret and all
+  const own = id => id !== false && !["q", "areply", "preply", "aother"].includes(id);  // render() puts a text field back itself, caret and all
   if (oldBg && oldBg.dataset.sheetKey === spec.key) {
     if (oldBg._sheetSig === spec.sig) return false;
-    const fresh = answerSheet() || taskSheetEl();
+    const fresh = answerSheet();
     if (fresh) {
       const oldSh = oldBg.querySelector(".sheet"), newSh = fresh.querySelector(".sheet");
       const sTop = oldSh?.scrollTop || 0, qTop = oldSh?.querySelector(".aq")?.scrollTop || 0, tTop = oldSh?.querySelector(".athread")?.scrollTop || 0;
@@ -4818,7 +4781,7 @@ function syncSheet(){  // keep the open sheet mounted across renders so .sheet's
     }
   }
   if (oldBg) oldBg.remove();
-  const sh = answerSheet() || taskSheetEl();
+  const sh = answerSheet();
   if (sh) {
     sh.dataset.sheetKey = spec.key; sh._sheetSig = spec.sig;
     if (oldBg) { const s2 = sh.querySelector(".sheet"); if (s2) s2.style.animation = "none" }  // on to the next agent: a swap, not a fresh open
@@ -4827,7 +4790,7 @@ function syncSheet(){  // keep the open sheet mounted across renders so .sheet's
   return true;
 }
 function syncToast(){
-  const d = ui.task.done, key = d ? JSON.stringify(d) : "", old = document.querySelector(".toast");
+  const d = ui.toast.done, key = d ? JSON.stringify(d) : "", old = document.querySelector(".toast");
   if (!key) { if (old) old.remove(); return }
   const place = el => { const m = document.getElementById("main").getBoundingClientRect(), half = el.offsetWidth / 2; el.style.bottom = `${innerHeight - m.bottom + 12}px`;
     el.style.left = `${Math.min(Math.max(m.left + m.width / 2, 16 + half), innerWidth - 16 - half)}px` };  // centred on the map, but 16px clear of both window edges: the parked rail moves the map's centre off the window's
@@ -4844,13 +4807,12 @@ function kickSuggest(name){
 function render(){
   if (!ui.answering) ui.answerNote = null;  // the sheet went (its workspace, a page, a menu command): its line goes with it
   kickSuggest(ui.answering); kickSuggest(ui.page && ui.page.name);
-  const ae = document.activeElement, q = document.hasFocus() && ae && (["q", "areply", "preply", "aother"].includes(ae.id) || /^ps-/.test(ae.id)) && ae.id;
+  const ae = document.activeElement, q = document.hasFocus() && ae && ["q", "areply", "preply", "aother"].includes(ae.id) && ae.id;
   const sel = q && [ae.selectionStart, ae.selectionEnd, ae.scrollTop];
   topBar(); renderDock(true); renderPark(true); renderMain(); footer(); renderFsBox();  // the dock first: it sets the gutter the field is laid out in
   syncToast();
   syncSheet();
   syncQueue();
-  if (ui.task.fresh) hl(ui.task.fresh, true);  // the task just started: ring its card and hex until the toast goes
   if (q) {
     if (keysAway && ae && ae.isConnected) ae.blur();
     keysHere(() => { const i = document.getElementById(q); if (i && document.activeElement !== i) {  // the search field, a reply: the same wait for the keys
@@ -5390,7 +5352,7 @@ document.addEventListener("pointerdown", e => {
   addEventListener("pointermove", move); addEventListener("pointerup", up); addEventListener("pointercancel", cancelDrag); addEventListener("blur", cancelDrag); addEventListener("keydown", esc, true);
 });
 
-/* ---------- to the Basement: Basement on a page, Open in Basement after New task ---------- */
+/* ---------- to the Basement: Basement on a page ---------- */
 // B1 opens on the workspace's worktree: its latest tab there, or a new shell in it (App.swift: basement).
 ui.sug = {}; ui.autorun = new Set();  // sug: greenlight's next step per workspace (the hover card's Next step); autorun: ones to run once it's written
 // resume (dash.py add_resume, issue 157): its last agent's tmux session to attach to, or the harness to continue there (terminal.html openWs)
@@ -5468,173 +5430,31 @@ function fsSent(it){  // a hex, row or stack to Chief (a ⌘-click, a drop on th
   note("Sent to Full send", `${sent.length > 1 ? `${sent.length} workspaces` : sent[0]}: Chief drives it to merge. Return it from Full send.`);
 }
 
-/* ---------- New task: describe it, attach files, pick the project; a fresh workspace and its agent start on it at once ---------- */
-ui.task = {sheet: null, repos: null, busy: false, err: "", done: null, fresh: null, t: 0, ask: null, pending: null};  // ask: preflight's questions on the goal ({qs, ans, p}), before it starts
-const TASK_CAP = 15 << 20;  // all files together; dash.py task new refuses more
-function taskSlug(t){ return String(t).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40).replace(/-+$/, "") || "untitled" }  // dash.py _slug
-function closeTask(){ const back = ui.task.back; ui.task.sheet = ui.task.back = null; render(); ringBack(back) }
-function taskSheet(){
-  hideCard(); ui.task.back = ringNow();
-  const repo = localGet("taskRepo") || "";
-  ui.task.sheet = {repo, text: localGet("taskDraft") || "", files: [], fileRev: 0}; ui.task.err = ""; ui.task.ask = null;
-  post({cmd: "task", op: "repos", arg: "-"});  // every open: a repo added to Orca shows up without a relaunch
-  render(); const i = document.getElementById(repo || !ui.task.repos ? "ps-task" : "ps-repo");  // the first thing missing gets the caret
-  if (i) { i.focus(); try { i.setSelectionRange(i.value.length, i.value.length); i.scrollTop = i.scrollHeight } catch {} }
-}
-function attach(files){
-  const sh = ui.task.sheet; if (!sh) return;
-  for (const f of [...(files || [])]) {
-    const entry = {name: f.name || "pasted.png", size: f.size, data: null, error: false};
-    sh.files.push(entry); sh.fileRev++;
-    const r = new FileReader();
-    const current = () => ui.task.sheet === sh && sh.files.includes(entry);
-    r.onload = () => { if (current()) { entry.data = r.result; sh.fileRev++; render() } };
-    r.onerror = () => { if (current()) { entry.error = true; sh.fileRev++; render() } };
-    try { r.readAsDataURL(f) } catch { r.onerror() }
-  }
-  render();
-}
-function taskSheetEl(){
-  const sh = ui.task.sheet; if (!sh) return null;
-  const close = () => closeTask(), busy = ui.task.busy, repos = ui.task.repos;
-  const size = sh.files.reduce((n, f) => n + f.size, 0), big = size > TASK_CAP;
-  const failed = sh.files.filter(f => f.error);
-  const line = () => (String(sh.text).split("\n").find(l => l.trim()) || "").trim();  // live: typing doesn't re-render the sheet
-  const ask = ui.task.ask, answered = () => { const a = ui.task.ask; return !a || a.qs.every(q => (a.ans[q.id] || "").trim()) };  // live: an edit drops the questions without a render
-  const repo = (repos || []).find(r => r.name === sh.repo), ok = force => !busy && !big && sh.files.every(f => !!f.data && !f.error) && repo && line() && !ui.task.err && (force || answered());
-  const syncGo = () => { const b = document.getElementById("ps-go"); if (b) b.disabled = !ok() };
-  const unerr = () => { ui.task.err = ""; ui.task.errAt = null; document.getElementById("ps-err")?.remove(); document.getElementById("ps-task")?.removeAttribute("aria-invalid"); const hp = document.getElementById("ps-help"); if (hp) hp.textContent = HELP; document.getElementById("ps-task")?.setAttribute("aria-describedby", "ps-help") };  // a changed title or project is a fresh try
-  const go = (force = false) => {  // force: Start anyway, past preflight's questions
-    if (!ok(force)) return;
-    ui.task.busy = true; ui.task.err = ""; ui.task.pending = {sheet: sh, text: sh.text.trim(), repo: repo.name, files: sh.files.slice(), fileRev: sh.fileRev};
-    const more = force === true ? {force: true} : ui.task.ask ? {answers: ui.task.ask.ans} : {};
-    post({cmd: "task", op: "new", arg: repo.name, text: JSON.stringify({text: sh.text.trim(), files: sh.files.map(({name, data}) => ({name, data})), ...more})}); render();
-  };
-  const unask = () => { if (!ui.task.ask) return; ui.task.ask = null; document.getElementById("ps-ask")?.remove(); document.getElementById("ps-anyway")?.remove();
-    const b = document.getElementById("ps-go"); if (b) b.firstChild.textContent = "Start task" };  // a changed goal is asked about afresh
-  const HELP = "First line becomes the workspace name. Enter starts · Shift+Enter adds a line.";
-  const kb = n => n < 1024 ? `${n} B` : n < 1 << 20 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;  // one precision: the rows add up to the total
-  const field = (label, ...el) => h("label", {class:"pf"}, label, ...el);
-  const pick = h("input", {type:"file", multiple: true, hidden: true, onchange: e => attach(e.target.files)});
-  const over = h("span", {class:"over"}, "Drop to attach");
-  const drag = (bg, n) => { bg.classList.toggle("drag", n > 0); if (n) over.textContent = `Drop to attach ${n} file${n === 1 ? "" : "s"}` };
-  const isFiles = e => e.dataTransfer && [...e.dataTransfer.types].includes("Files");
-  return h("div", {class:"sheetbg", onclick: e => e.target === e.currentTarget && close(),
-      ondragover: e => { if (!isFiles(e)) return; e.preventDefault(); drag(e.currentTarget, [...e.dataTransfer.items].filter(i => i.kind === "file").length || 1) },
-      ondragleave: e => { if (!e.currentTarget.contains(e.relatedTarget)) drag(e.currentTarget, 0) },
-      ondrop: e => { if (!isFiles(e)) return; e.preventDefault(); drag(e.currentTarget, 0); attach(e.dataTransfer.files) }},
-    h("form", {class:"sheet plain", role:"dialog", "aria-label":"New task", onsubmit: e => { e.preventDefault(); go() }},
-      h("div", {class:"shd"}, h("h2", {style:"flex-grow:1"}, "New task"), h("button", {type:"button", class:"btn ico", "aria-label":"Close", onclick: close}, icon("close", 14))),
-      field("Repository", repos ? h("select", {class:"search proj", id:"ps-repo", "aria-describedby": repo ? null : "ps-rhelp", onchange: e => { sh.repo = e.target.value; localSet("taskRepo", sh.repo); unerr(); render() }},
-          h("option", {value:""}, "Pick a repository…"), ...repos.map(r => h("option", {value: r.name, selected: r.name === sh.repo}, r.path)))
-        : h("span", {class:"ast"}, "Loading repositories…"), repos && !repo ? h("span", {class:"phelp", id:"ps-rhelp"}, "Required to start the task") : null),  // why Start is off, beside the field that fixes it
-      field("What do you want to get done?", h("textarea", {class:"ptext", id:"ps-task", spellcheck:"true", "aria-invalid": /already exists/.test(ui.task.err) ? "true" : null, "aria-describedby": ui.task.err ? "ps-help ps-err" : "ps-help",
-        placeholder:"e.g. Add retry backoff to the outbound queue",
-        oninput: e => { sh.text = e.target.value; grow(e.target); unask(); if (ui.task.err && !(ui.task.errAt && ui.task.errAt === taskSlug(line()))) unerr(); localSet("taskDraft", sh.text); document.getElementById("ps-foot").replaceChildren(...foot()); document.getElementById("ps-go").disabled = !ok() },  // a draft: closing keeps it
-        onkeydown: e => {  // Enter starts it, Shift+Enter is a new line
-          if (e.key !== "Enter" || e.isComposing || e.shiftKey || e.altKey || e.ctrlKey) return;
-          e.preventDefault(); go();
-        }}, sh.text), h("span", {class:"phelp", id:"ps-help"}, /already exists/.test(ui.task.err) ? "Change the first line to use a different workspace name." : HELP)),
-      ui.task.err ? errEl() : null, askEl(),
-      h("div", {class:"tdrop" + (sh.files.length ? " has" : "")}, over,
-        sh.files.length ? h("div", {class:"thd"}, h("b", {}, `Attachments (${sh.files.length})`), h("span", {class:big ? "bad" : ""}, `${kb(size)} of ${kb(TASK_CAP)}`)) : null,
-        sh.files.length ? h("div", {class:"tfiles"}, sh.files.map((f, i) => { const m = /^(.+?)(\.[^.]+)?$/.exec(f.name);  // the stem truncates, the extension stays
-          return h("span", {class:"tfile"}, icon("file"), h("span", {class:"mono fn", title: f.name}, h("span", {class:"b"}, m[1]), m[2] || ""), h("small", {}, f.error ? "Couldn't read" : f.data ? kb(f.size) : "Reading…"),
-          h("button", {type:"button", "aria-label":`Remove ${f.name}`, onclick: () => { sh.files.splice(i, 1); sh.fileRev++; render() }}, icon("close", 12))) })) : null,
-        h("span", {class:"hint"}, icon("attach"), h("button", {type:"button", class:"lnk", onclick: () => pick.click()}, "Add files"), " or drop / paste a screenshot"), pick),
-      big ? h("div", {class:"perr", role:"alert"}, icon("alert"), h("span", {}, `Attachments are capped at 15 MB together (${kb(size)} now)`)) : null,
-      failed.length ? h("div", {class:"perr", role:"alert"}, icon("alert"), h("span", {}, `Couldn't read ${failed.map(f => f.name).join(", ")}. Remove ${failed.length === 1 ? "it" : "them"} and choose ${failed.length === 1 ? "it" : "them"} again.`)) : null,
-      h("div", {class:"sfoot"}, h("span", {id:"ps-foot", class:"pfoot"}, ...foot()),
-        ask && !busy ? h("button", {type:"button", class:"btn ghost", id:"ps-anyway", title:"Start it as written, without answering", onclick: () => go(true)}, "Start anyway") : null,
-        h("button", {type:"button", class:"btn ghost", onclick: close}, "Cancel"),
-        h("button", {type:"submit", class:"btn go", id:"ps-go", disabled: !ok(), title:"Enter starts it · Shift+Enter for a new line"}, busy ? "Starting…" : [ask ? "Start with answers" : "Start task", h("kbd", {"aria-hidden":"true"}, "↵")]))));
-  function askEl(){  // preflight paused it: each question's options as chips, or the user's own words
-    if (!ask) return null;
-    const n = ask.qs.length;
-    return h("div", {class:"pclar", id:"ps-ask", role:"group", "aria-labelledby":"ps-askh"},
-      h("div", {class:"pch"}, h("b", {id:"ps-askh"}, n > 1 ? "Two questions before it starts" : "One question before it starts"),
-        h("span", {class:"ast"}, `The goal reads as ambiguous${ask.p != null ? ` (${Math.round(ask.p * 100)}% sure)` : ""}. The answers go to the agent.`)),
-      ...ask.qs.map(q => { const own = h("input", {type:"text", id:`ps-own-${q.id}`, maxlength:"300", placeholder:"Or in your own words", "aria-label":`${q.q} In your own words`,
-          value: q.options.includes(ask.ans[q.id]) ? "" : ask.ans[q.id] || "",
-          oninput: e => { ask.ans[q.id] = e.target.value; e.target.closest(".pq").querySelectorAll(".pchips button").forEach(b => b.setAttribute("aria-pressed", "false")); syncGo() }});
-        return h("div", {class:"pq"}, h("span", {class:"pql", id:`ps-q-${q.id}`}, q.q),
-          h("div", {class:"pchips", role:"group", "aria-labelledby":`ps-q-${q.id}`}, q.options.map(o =>
-            h("button", {type:"button", "aria-pressed": String(ask.ans[q.id] === o), onclick: () => { ask.ans[q.id] = o; ask.rev = (ask.rev || 0) + 1; render() }}, o))), own) }));
-  }
-  function errEl(){  // right under the field it's about: a taken name is the title's to fix, anything else is worth a retry
-    const taken = /already exists/.test(ui.task.err), name = (ui.task.err.match(/workspace (\S+) already exists/) || [])[1];
-    if (taken && !ui.task.errAt) ui.task.errAt = taskSlug(line());  // the name that's taken: editing the details below it keeps the error
-    const editTitle = () => { const t = document.getElementById("ps-task"), v = t.value, k = v.indexOf(line()); t.focus(); t.setSelectionRange(Math.max(0, k), Math.max(0, k) + line().length) };  // the line that names it, as line() finds it
-    return h("div", {class:"perr", role:"alert", id:"ps-err"}, icon("alert"),
-      h("div", {class:"pe"}, h("span", {class:"pacts"}, h("b", {}, taken ? "Name already in use" : "Couldn't start this task"), h("span", {style:"flex-grow:1"}),
-          taken ? h("button", {type:"button", class:"lnk", onclick: editTitle}, "Edit first line")
-          : h("button", {type:"button", class:"lnk", id:"ps-retry", onclick: () => { unerr(); go() }}, "Retry")),
-        taken && name ? h("span", {class:"mono"}, name) : h("span", {class:"mono"}, ui.task.err)));  // the backend's sentence, as sent
-  }
-  function foot(){
-    return busy ? ["Starting…"] : ui.task.err || !repo ? [] : !line() ? ["Describe the task"]
-      : ["Creates ", h("span", {class:"mono"}, taskSlug(line())), ` in ${repo.name}`];
-  }
-}
-function note(title, detail, bad){  // a card action's outcome, in the toast. A New task error under it is replaced, as one error replaces another
-  const was = ui.task.done?.title && ui.task.done.error ? ui.task.done : null;  // a card's error (New task's have no title: replaced as before)
+/* ---------- the toast: a card action's outcome (new tasks start from Chief, in the chat) ---------- */
+ui.toast = {done: null, t: 0};
+function note(title, detail, bad){  // a card action's outcome, in the toast: one error replaces another's slot and joins it
+  const was = ui.toast.done?.error ? ui.toast.done : null;
   if (bad) detail = detail.length > 600 ? "…" + detail.slice(-600) : detail;  // each error's end (stderr's cause), before any join
   if (!bad && was) return;  // a success doesn't cover an error showing (the hex coming back shows the success)
   if (bad && was) [title, detail] = [`${(was.n || 1) + 1} actions failed`, `${was.n ? "" : was.title + ": "}${was.error}\n${title}: ${detail}`];  // and a second joins it
-  ui.task.done = {title, detail, error: bad ? detail : null, n: bad && was ? (was.n || 1) + 1 : 0}; toastTimer(NOTE_MS); render();
+  ui.toast.done = {title, detail, error: bad ? detail : null, n: bad && was ? (was.n || 1) + 1 : 0}; toastTimer(NOTE_MS); render();
 }
 function toastEl(){
-  const d = ui.task.done; if (!d) return null;
-  if (d.title) return h("div", {class:"toast note" + (d.error ? " bad" : ""), role:"status"},
+  const d = ui.toast.done; if (!d) return null;
+  return h("div", {class:"toast note" + (d.error ? " bad" : ""), role:"status"},  // hovered or focused, toastTimer waits
     h("span", {class:"tbadge"}, icon(d.error ? "alert" : "check", 14)),
     h("span", {class:"tmsg"}, h("b", {}, d.title), d.error ? h("code", {}, d.error)  // cut per error in note(); a long join scrolls
       : d.detail ? h("span", {}, short(d.detail, 160)) : null),
-    h("button", {class:"btn x", "aria-label":"Dismiss", title:"Dismiss", onclick: () => { clearTimeout(ui.task.t); ui.task.done = ui.task.fresh = null; render() }}, icon("close")));  // fresh: a task started under it
-  const x = () => { clearTimeout(ui.task.t); ui.task.done = ui.task.fresh = null; render() };
-  return h("div", {class:"toast" + (d.error ? " bad" : ""), role:"status", title: d.error ? null : `${d.name} · ${d.repo}`},  // hovered or focused, toastTimer waits
-      h("span", {class:"tbadge"}, icon(d.error ? "alert" : "check", 14)),
-    h("span", {class:"tmsg"}, h("b", {}, d.error ? "Task didn't start" : "Task started"), d.error ? h("span", {}, short(d.error, 160)) : h("span", {}, h("span", {class:"mono"}, d.name), ` · ${d.repo}`)),  // the outcome first, then which one
-    d.error ? h("button", {class:"btn", onclick: () => { x(); if (ui.task.sheet) document.getElementById("ps-task")?.focus(); else taskSheet() }}, "Reopen")  // x: the timer and the ring go with the toast
-      : h("button", {class:"btn pri", onclick: () => { x(); toBasement(d.name) }}, "Open in Basement"),
-    h("button", {class:"btn x", "aria-label":"Dismiss", title:"Dismiss", onclick: x}, icon("close")));
+    h("button", {class:"btn x", "aria-label":"Dismiss", title:"Dismiss", onclick: () => { clearTimeout(ui.toast.t); ui.toast.done = null; render() }}, icon("close")));
 }
-function tasked(r){
-  if (r.op === "repos") {
-    ui.task.repos = r.repos || []; if (r.error) ui.task.err = r.error;
-    const sh = ui.task.sheet, here = ui.task.repos.find(x => ui.paths?.includes(x.path));  // no remembered project: the one Build is showing
-    if (sh && !sh.repo && here) sh.repo = here.name;
-    render();
-    if (sh && !sh.repo && !sh.text.trim()) document.getElementById("ps-repo")?.focus();  // nothing picked yet: the repository comes first
-    return;
-  }
-  ui.task.busy = false;
-  const pending = ui.task.pending; ui.task.pending = null;
-  const changed = pending && (!ui.task.sheet || ui.task.sheet !== pending.sheet || ui.task.sheet.text.trim() !== pending.text || ui.task.sheet.repo !== pending.repo || ui.task.sheet.fileRev !== pending.fileRev ||
-    ui.task.sheet.files.length !== pending.files.length || ui.task.sheet.files.some((f, i) => f !== pending.files[i]));
-  if (r.paused) {  // preflight wants answers first: nothing was made yet
-    if (!ui.task.sheet) { ui.task.done = {error: "It has a question about the goal first. Reopen it to answer."}; toastTimer(); return render() }
-    if (changed) return render();
-    ui.task.ask = {qs: r.questions || [], ans: {}, p: r.p_ambiguous}; render();
-    return document.querySelector("#ps-ask .pchips button")?.focus();
-  }
-  if (r.error && ui.task.sheet && !changed) { ui.task.err = r.error; render(); if (/already exists/.test(r.error)) document.querySelector("#ps-err .lnk")?.click(); return }  // a taken name: the caret goes to the line to change
-  if (!r.error) { if (!changed) { ui.task.sheet = null; localSet("taskDraft", "") } ui.task.fresh = r.name }
-  if (r.error || !ui.task.done?.title || !ui.task.done.error) ui.task.done = r.error ? {error: r.error} : {name: r.name, repo: r.repo || r.arg};  // a card's error stays: the new task shows on the map
-  toastTimer(ui.task.done.title ? NOTE_MS : undefined); render();  // the card toast it kept keeps its 5s
-}
-function toastTimer(ms = 12000){  // read at your pace: hovered or focused when it's due, it waits (render() rebuilds the toast, so no leave/blur event can be trusted)
-  clearTimeout(ui.task.t);
-  ui.task.t = setTimeout(function due(held){  // held: it came due while read; once let go it gets its whole time again
-    if (document.querySelector(".toast:hover, .toast:focus-within")) { ui.task.t = setTimeout(() => due(true), 1000); return }
-    if (held) { ui.task.t = setTimeout(() => due(false), ms); return }
-    ui.task.done = ui.task.fresh = null; render() }, ms);
+function toastTimer(ms){  // read at your pace: hovered or focused when it's due, it waits (render() rebuilds the toast, so no leave/blur event can be trusted)
+  clearTimeout(ui.toast.t);
+  ui.toast.t = setTimeout(function due(held){  // held: it came due while read; once let go it gets its whole time again
+    if (document.querySelector(".toast:hover, .toast:focus-within")) { ui.toast.t = setTimeout(() => due(true), 1000); return }
+    if (held) { ui.toast.t = setTimeout(() => due(false), ms); return }
+    ui.toast.done = null; render() }, ms);
 }
 const NOTE_MS = 5000;  // DESIGN.md §10.14: a toast with only its × lasts 5s, paused on hover or focus
-document.addEventListener("paste", e => {  // a pasted screenshot goes into an open New task
-  if (!ui.task.sheet) return;
-  const fs = [...(e.clipboardData ? e.clipboardData.files : [])];
-  if (fs.length) { e.preventDefault(); attach(fs) }
-});
 
 /* ---------- Decision Queue (⌘⇧U): every gate waiting on you, in one keyboard list ----------
    Five sources, grouped by urgency: Chief's denied calls and greenlight's questions (mc.decisions: the app's pings and approvals),
@@ -5947,7 +5767,7 @@ function kdialog(label, body, foot, opts = {}){
 const KEYS = [
   ["J  K  ↓  ↑", "Move between workspaces"], ["↵", "Open the workspace's page"], ["B", "Open it in Basement"], ["A", "Answer its waiting agent"],
   ["⌘-click", "Send it to Full send"], ["⌘⌥-click", "Add it to chat, or take it out"],
-  ["G", "Edit its goal"], ["N", "New task"], ["esc", "Clear the focus, close a dialog"], ["?", "These shortcuts"]];
+  ["G", "Edit its goal"], ["esc", "Clear the focus, close a dialog"], ["?", "These shortcuts"]];
 function keysSheet(){
   if (document.querySelector(".kdlg")) return;
   kdialog("Keyboard shortcuts", h("dl", {class: "keys"}, KEYS.flatMap(([k, t]) => [h("dt", {}, k.split("  ").map(x => h("kbd", {}, x))), h("dd", {}, t)])), null, {toggleKey: "?"});
@@ -5984,13 +5804,12 @@ function navMove(d){
   return true;
 }
 const isTyping = t => !!(t && t.closest && t.closest("input,textarea,select,[contenteditable]:not([contenteditable='false'])"));
-const inDialog = () => !!(ui.out || ui.answering || ui.task.sheet || ui.stats || ui.dq.open || document.querySelector(".kdlg,.vzoom,#pp:not([hidden]),#hcard:focus-within"));
+const inDialog = () => !!(ui.out || ui.answering || ui.stats || ui.dq.open || document.querySelector(".kdlg,.vzoom,#pp:not([hidden]),#hcard:focus-within"));
 function centerKeys(e){  // true: handled
   const k = e.key;
   if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing || isTyping(e.target) || inDialog()) return false;
   const name = focusedWs(), lower = k.length === 1 ? k.toLowerCase() : k;
   if (k === "?") { e.preventDefault(); keysSheet(); return true }
-  if (lower === "n" && !e.shiftKey) { e.preventDefault(); taskSheet(); return true }
   if (!ui.page && (k === "j" || k === "k" || ((k === "ArrowDown" || k === "ArrowUp") && (navName(document.activeElement) || document.activeElement === document.body)))) {
     if (navMove(k === "j" || k === "ArrowDown" ? 1 : -1)) { e.preventDefault(); return true }
     return false;
@@ -6013,7 +5832,6 @@ window.mc = {
     if (id === "view" && VIEWS.includes(arg)) { ui.page = null; ui.view = arg; localSet("view", arg); render(); return true }
     if (id === "openPage" && typeof arg === "string" && arg) { openPage(arg); return true }
     if (id === "closePage") { closePage(); return true }
-    if (id === "newTask") { taskSheet(); return true }
     if (id === "rescan") { ui.rescanFail = 0; ui.rescanErr = null; rescanFor(); footer(); return true }
     if (id === "focusSearch") { const q = document.getElementById("q"); if (q && !q.readOnly) { q.focus(); return true } return false }
     return false;
@@ -6050,10 +5868,9 @@ window.mc = {
     render(); renderDock();
   },
   openPage(name){ openPage(name) },
-  glance(k){  // the menu bar glance: a count opens the list filtered to it; "task" opens New task
-    if (k === "task") { ui.answering = null; ui.out = null; taskSheet(); return }
+  glance(k){  // the menu bar glance: a count opens the list filtered to it
     if (!LIST_GLANCE[k] && !STATE[k]) return;
-    ui.page = null; ui.answering = null; ui.task.sheet = null; ui.out = null; ui.view = "list"; ui.listOnly = k; render();
+    ui.page = null; ui.answering = null; ui.out = null; ui.view = "list"; ui.listOnly = k; render();
   },
   goaled(r){ goaled(r) },  // dash.py tree goal's answer to g
   undock(key){ ui.dock = ui.dock.filter(d => d.key !== key); renderDock(); if (ui.snap) renderMain() },  // × on the chat's chip
@@ -6069,7 +5886,6 @@ window.mc = {
   parked(r){  // the goal is set; the next snapshot carries it. A failure puts the hex back
     if (r.error) { delete ui.parking[r.name]; render() }
   },
-  tasked(r){ tasked(r) },
   fullsend(r){  // the app's answer to a fullsend on/off: the puck's new state and log, or an error that puts it back
     if (!r || typeof r !== "object") return;
     const bad = r.ok === false || !!r.error;
@@ -6275,7 +6091,6 @@ document.addEventListener("keydown", e => {
   if (e.key === "Escape" && ui.stats) statsOpen(false);
   else if (e.key === "Escape" && document.getElementById("hcard")) hideCard();  // the card first: Esc again backs out
   else if (e.key === "Escape" && ui.answering) closeAnswer();
-  else if (e.key === "Escape" && ui.task.sheet) closeTask();
   else if (e.key === "Escape" && ui.page && document.activeElement?.closest?.("#main .gldiff, #main .wgoal")) document.activeElement.blur();  // a note or the goal: Esc leaves the field, not the page
   else if (e.key === "Escape" && ui.page) closePage();
   else if (e.key === "Escape" && ui.view === "fullsend" && ui.fsSel && !ui.page) { const n = ui.fsSel; ui.fsSel = null; renderMain(); document.getElementById("fs-" + cssId(n))?.focus({preventScroll: true}) }

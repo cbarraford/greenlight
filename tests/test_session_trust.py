@@ -173,7 +173,6 @@ class SessionTrustTests(unittest.TestCase):
             mock.patch.object(adopt, "LOG", self.home / "log.jsonl"),
             mock.patch.object(adopt, "ME", "octo"),
             mock.patch.object(dash, "DASH", self.home / "dash"),
-            mock.patch.object(dash, "TASKS", self.home / "tasks"),
             mock.patch.object(dash, "MEMORY", self.home / "memory"),
             mock.patch.object(dash, "add_sessions", lambda *a, **kw: None),
             mock.patch.object(lifestage, "STATE", self.home),

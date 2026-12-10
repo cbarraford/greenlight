@@ -1904,8 +1904,8 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           && resolveProjectHost(only: ["pios", "pgl"], projList: hostProjs, repoHosts: hostMap, defaultHost: "devbox") == "local"
           && resolveProjectHost(only: ["pios", "papi"], projList: hostProjs, repoHosts: hostMap, defaultHost: "devbox") == "devbox"
           && resolveProjectHost(only: ["papi"], projList: hostProjs, repoHosts: hostMap, defaultHost: "local") == "local"
-          && resolveRepoTargetHost("org/greenlight-ios", repoHosts: hostMap, defaultHost: "devbox") == "local"
-          && resolveRepoTargetHost("api", repoHosts: hostMap, defaultHost: "devbox") == "devbox"
+          && lookupRepoHost("org/greenlight-ios", in: hostMap)?.target == "mac"
+          && lookupRepoHost("api", in: hostMap)?.target != "mac"
           && hostBadgeName("local", defaultHost: "devbox") == "Mac"
           && hostBadgeName("devbox", defaultHost: "devbox") == "devbox")
     func scoped(up: Bool = false, shown: Bool = true, narrowed: Bool = true, chief: String = "devbox", _ only: [String]) -> Bool {

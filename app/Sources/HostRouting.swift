@@ -85,11 +85,6 @@ func lookupRepoHost(_ repo: String, in map: [String: RepoHostInfo]) -> RepoHostI
     return base.isEmpty ? nil : map[base]
 }
 
-func resolveRepoTargetHost(_ repo: String, repoHosts: [String: RepoHostInfo], defaultHost: String = host) -> String {
-    if isLocalHost(defaultHost) { return "local" }
-    return lookupRepoHost(repo, in: repoHosts)?.target == "mac" ? "local" : defaultHost
-}
-
 private func combineHostInfo(_ existing: RepoHostInfo?, _ incoming: RepoHostInfo) -> RepoHostInfo {
     let needs = (existing?.needsMac ?? false) || incoming.needsMac
     let reason = !incoming.reason.isEmpty ? incoming.reason : (existing?.reason ?? "")

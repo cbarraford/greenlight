@@ -36,7 +36,7 @@ chores apply. Sub-stages a scan can't tell apart yet aren't reported: 1.2, 1.4, 
 Two sub-stages end on evidence the forge doesn't hold, so greenlight keeps it (~/.greenlight/checks/) and every row carries it
 as `life["checks"]`:
 
-    1.3 Done condition  preflight(): before a new workspace's agent starts (dash.py task_new / tree_new), decide.py says how
+    1.3 Done condition  preflight(): before a new workspace's agent starts (dash.py tree_new), decide.py says how
                         likely the goal is ambiguous and how clear its done condition is. Over AMBIGUOUS it pauses and asks 1-2
                         questions with options; the answers go to the agent. checks.done_condition is that verdict, while the
                         goal is still the one it judged.

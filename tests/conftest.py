@@ -62,7 +62,7 @@ def _patch_loaded_modules(monkeypatch, home: Path) -> None:
         "campaigns": {"STATE": home, "FILE": home / "campaigns.json"},
         "chat": {"DIR": str(home / "chat"), "PIDFILE": str(home / "chat" / "pid"), "CODEX_SESSIONS": str(home / "codex")},
         "cleanup": {"LOG": home / "log.jsonl"},
-        "dash": {"DASH": home / "dash", "TASKS": home / "tasks", "MEMORY": home / "memory"},
+        "dash": {"DASH": home / "dash", "MEMORY": home / "memory"},
         "decide": {"HOME": home},
         "decisions": {"STATE": home},
         "diag": {"_leak": False, "MAX": 5 << 20},

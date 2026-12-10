@@ -1087,7 +1087,6 @@ enum PaletteBuilder {
             appAct("toggleChat", "Center", "Show / Hide Chat", "panel", "⌘⇧C", "Toggles Chief's chat pane on Greenlight Center."),
             appAct("toggleLive", "Center", "Live Voice Chat", "waveform", "⌘⇧L", "Starts or stops live voice conversation with Chief."),
             appAct("inbox", "Center", "Inbox / Questions", "bell", "", "Opens questions waiting for your answer."),
-            appAct("newTask", "Center", "New task…", "plus", "", "Describes a new task to launch a workspace and agent from Center."),
             appAct("dashOverview", "Center", "Switch Center to Overview", "hex", "", "Shows the workspace honeycomb board in Greenlight Center."),
             appAct("dashList", "Center", "Switch Center to List view", "file-text", "", "Shows workspaces in a dense list in Greenlight Center."),
             appAct("rescan", "Center", "Rescan workspaces now", "refresh", "", "Refreshes GitLab, GitHub and workspace states across connected hosts."),

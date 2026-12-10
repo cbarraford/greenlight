@@ -430,7 +430,7 @@ final class Core: ObservableObject {
     }
     /// A worktree's board name (the path itself when the board doesn't have it).
     func wsName(path: String) -> String { pucks.first { $0["path"] as? String == path }?["name"] as? String ?? path }
-    /// The workspace a button made (dash.py's answer: a new task's name, a new worktree's path), else nil.
+    /// The workspace a button made (dash.py's answer: a new worktree's path), else nil.
     func made(_ out: String) -> String? {
         let o = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any]
         guard o?["ok"] as? Bool == true else { return nil }

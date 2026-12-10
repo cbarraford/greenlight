@@ -159,8 +159,7 @@ const DASH_ACTIONS = [
   "open_page",
   "close_page",
   "usage_popover",
-  "new_task_open",
-  "new_task_close",
+  "close_sheet_or_toast",
   "escape_key",
 ];
 
@@ -529,15 +528,6 @@ function makeDashboardSnap(nowSec) {
   };
 }
 
-const DASH_REPOS = {
-  op: "repos",
-  arg: "-",
-  repos: [
-    { name: "widgets", host: "gitlab", path: "acme/widgets" },
-    { name: "greenlight", host: "github", path: "octo/greenlight" },
-  ],
-};
-
 function makeTermTrees(nowSec) {
   return {
     ts: nowSec,
@@ -845,7 +835,7 @@ async function dismissPalette(page) {
 
 async function execDashboardAction(page, action) {
   const hasSheet = await page.$(".sheet");
-  if (hasSheet && action.op !== "new_task_close" && action.op !== "escape_key") {
+  if (hasSheet && action.op !== "close_sheet_or_toast" && action.op !== "escape_key") {
     await page.keyboard.press("Escape");
     await settleFrames(page);
   }
@@ -917,20 +907,7 @@ async function execDashboardAction(page, action) {
       }
       break;
     }
-    case "new_task_open": {
-      if (await page.$("#bar .back")) await page.click("#bar .back");
-      await page.evaluate((repos) => {
-        if (typeof hideCard === "function") hideCard();
-        window.mc.tasked({ op: "new", arg: "widgets", error: "simulated retry" });
-        const reopen = document.querySelector(".toast button");
-        if (reopen && /Reopen/.test(reopen.textContent || "")) reopen.click();
-        window.mc.tasked(repos);
-      }, DASH_REPOS);
-      const taskInput = await page.$("#ps-task");
-      if (taskInput && (await taskInput.isVisible())) await taskInput.fill("Fuzz check task");
-      break;
-    }
-    case "new_task_close": {
+    case "close_sheet_or_toast": {
       if (await page.$(".sheet")) await page.keyboard.press("Escape");
       const dismiss = await page.$(".toast button[aria-label='Dismiss']");
       if (dismiss && (await dismiss.isVisible())) await dismiss.click();
