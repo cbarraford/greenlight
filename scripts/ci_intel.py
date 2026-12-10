@@ -14,9 +14,12 @@ What orchestrate.py does with it, each tick (phase `ci`, between the cards and t
      runner or job timeout, a 502/503/EOF, a registry pull) are classified as `infra`; failing tests as `test`.
   3. gate(): when the same signature fails on >= `min_branches` branches of one repo within `window_hours` (or on its
      base branch), it's an outage (`infra_outage` or `base_broken`): every affected row is held and ONE grouped
-     `@ci-outage:` ping goes out instead of N agents. Otherwise a job whose signature is high-confidence infra, or a
-     verified flake whose failing tests don't touch the branch's changed files, is retried at most `retry_cap` (1-2)
-     times per (sha, job), counted on the workspace card (ws_state `ci_retries`). Anything else is dispatched as before,
+     `@ci-outage:` ping goes out instead of N agents. Otherwise a job whose signature is high-confidence infra, a
+     verified flake whose failing tests don't touch the branch's changed files, or a job that also failed in its
+     target branch's latest finished run (one cached forge read per target, `TARGET_TTL`), is retried at most
+     `retry_cap` (1-2) times per (sha, job), counted on the workspace card (ws_state `ci_retries`). An aggregate job
+     (`AGGREGATE`: a "ci-gate" that fails whenever a job it needs failed) is left out beside another failed job: it
+     carries no failure of its own, and GitHub re-runs it with the job it needs. Anything else is dispatched as before,
      with the classification in the card and the Fix CI prompt's {ci_notes}.
 Never on a `verified` or `audit` stage: their failures are always an agent's (or the user's).
 
@@ -56,6 +59,10 @@ JOBS_PER_ROW = 10
 OUTAGE_PREFIX = "@ci-outage:"
 OUTAGE_OPTIONS = ["Keep holding", "Dispatch agents anyway"]
 PROTECTED = re.compile(r"verif|audit", re.I)  # stages whose failures are never retried or held
+# ponytail: aggregate jobs by name (this repo's `ci-gate`); a config list when another repo's gate is named differently
+AGGREGATE = re.compile(r"(?:ci|merge)[-_ ]?gate|all[-_ ]checks?[-_ ]pass(?:ed)?", re.I)
+TARGET_TTL = 600  # s a target branch's latest run is trusted before it's read again
+MAX_TARGETS = 4  # target reads a tick (each one or two forge calls)
 
 INFRA = (  # (class, pattern): high-confidence infrastructure failures, first match wins
     ("oom", r"out of memory|OOMKilled|\bexit (?:code|status) 137\b|signal: killed|\bSIGKILL\b|"
@@ -308,7 +315,7 @@ def opts():
 
 
 def blank():
-    return {"v": 1, "sigs": {}, "pending": {}, "jobs": {}, "deferred": {}}
+    return {"v": 1, "sigs": {}, "pending": {}, "jobs": {}, "deferred": {}, "targets": {}}
 
 
 def load():
@@ -345,6 +352,7 @@ def prune(led, now=None):
     led["pending"] = _newest({k: p for k, p in led["pending"].items() if p.get("ts", 0) >= cut}, MAX_PENDING)
     led["jobs"] = _newest({k: j for k, j in led["jobs"].items() if j.get("ts", 0) >= cut}, MAX_JOBS)
     led["deferred"] = _newest({k: d for k, d in led["deferred"].items() if d.get("ts", 0) >= cut}, MAX_PENDING)
+    led["targets"] = _newest({k: t for k, t in (led.get("targets") or {}).items() if t.get("ts", 0) >= now - 86400}, MAX_PENDING)
     return led
 
 
@@ -658,6 +666,8 @@ def phase(rows, cards=None, run=None, now=None):
                         j["outage"] = outage(led, r.get("project") or "", j["sig"], o, now)
             groups = outage_groups(rows, o, now)
             d.update(n=red, fetched=budget.used, flakes=flakes, outages=len(groups))
+        if not budget.stopped:  # a rate-limited or logged-out forge: no more calls this tick
+            _mark_target_red(rows, run, now)
     for r in rows:
         _sync_card(r, cards)
     return {"red": red, "fetched": budget.used, "verified": flakes, "outages": sorted(groups), "rate_limited": budget.stopped}
@@ -690,7 +700,8 @@ def notes(r):
         what = (f"infra ({j['infra']})" if j["kind"] == "infra" else
                 f"test failure: {', '.join(j['tests'][:3])}" if j["kind"] == "test" else f"error: {j['line'][:120]}")
         tags = [t for t in (j.get("verified") and "a verified flake: it passed on a retry at the same commit before",
-                            j.get("outage") and f"{j['outage']['class']} across {j['outage']['branches']} branches") if t]
+                            j.get("outage") and f"{j['outage']['class']} across {j['outage']['branches']} branches",
+                            j.get("red_on") and f"it failed in {j['red_on']}'s latest run too") if t]
         out.append(f"{j['name']}: {what} [sig {j['sig']}]" + (f"; {'; '.join(tags)}" if tags else ""))
     return out[:JOBS_PER_ROW]
 
@@ -742,7 +753,104 @@ def retryable(job, touched):
         return f"infra ({job['infra']})"
     if job.get("verified") and job.get("kind") == "test" and job.get("paths") and touched and not touches(job["paths"], touched):
         return "verified flake"
+    if job.get("red_on"):
+        return f"red on {job['red_on']}"
     return None
+
+
+def signal_jobs(jobs):
+    """The failed jobs that failed on their own: an aggregate job (AGGREGATE) drops out beside any other failed job."""
+    own = [j for j in jobs if not AGGREGATE.fullmatch(job_key(j.get("name")))]
+    return own or list(jobs)
+
+
+# ---- the target branch: did its latest finished run fail the same job?
+
+
+def _target_key(r, job):
+    """(forge, project, target, workflow) whose latest run says whether `job` is red there too, or None."""
+    mr, forge = r.get("mr") or {}, r.get("forge") or "gitlab"
+    target = mr.get("target_branch")
+    if not target or target == (mr.get("source_branch") or r.get("branch")) or not retry_cmd(forge, r.get("project") or "", job):
+        return None
+    return forge, r.get("project") or "", target, (job.get("stage") or "") if forge == "github" else ""
+
+
+def target_red(forge, project, target, workflow, run):
+    """Job keys that failed in `target`'s latest finished run (GitHub: of `workflow`): [] when it passed. Raises on a forge error."""
+    if forge == "github":
+        runs = json.loads(run(["gh", "run", "list", "-R", project, "--branch", target, "--workflow", workflow, "--status",
+                               "completed", "--limit", "5", "--json", "databaseId,conclusion"], timeout=30) or "[]")
+        last = next((x for x in runs if x.get("conclusion") in ("success", "failure")), None)
+        if not last or last["conclusion"] == "success":
+            return [] if last else None
+        jobs = json.loads(run(["gh", "run", "view", str(last["databaseId"]), "-R", project, "--json", "jobs"], timeout=30) or "{}")
+        return sorted({job_key(j.get("name")) for j in jobs.get("jobs") or [] if j.get("conclusion") == "failure"})
+    enc = urllib.parse.quote(project, safe="")
+    pls = json.loads(run(["glab", "api", f"projects/{enc}/pipelines?ref={urllib.parse.quote(target, safe='')}&scope=finished&per_page=5"],
+                         timeout=30) or "[]")
+    last = next((p for p in pls if p.get("status") in ("success", "failed")), None)
+    if not last or last["status"] == "success":
+        return [] if last else None
+    jobs = json.loads(run(["glab", "api", f"projects/{enc}/pipelines/{last['id']}/jobs?scope[]=failed&per_page=100"], timeout=30) or "[]")
+    return sorted({job_key(j.get("name")) for j in jobs if not j.get("allow_failure")})
+
+
+def _read_target(key, run):
+    """target_red() in a span: (job keys or None when unreadable, stop: the forge rate-limited or refused us)."""
+    if run is None:
+        import greenlight  # noqa: PLC0415 - as fetch_log
+        run = greenlight.run
+    with diag.span("ci_target", forge=key[0]) as d:
+        try:
+            red = target_red(key[0], key[1], key[2], key[3], run)
+        except Exception as e:  # noqa: BLE001 - an unreadable target retries nothing: an agent takes the row, as before
+            cls = getattr(e, "_gl_class", None) or diag.classify(e)
+            d.update(msg_class=cls, outcome="failed")
+            return None, cls in ("rate_limit", "auth")
+        d.update(outcome="fetched" if red is not None else "none")
+    return red, False
+
+
+def _targets(keys, run, now):
+    """The ledger's target reads, with any stale one among `keys` read again (at most MAX_TARGETS; a refusal stops the rest)."""
+    known: dict = load()["targets"]
+    fresh: dict = {}
+    for key in keys:
+        hit = known.get("|".join(key))
+        if hit and now - hit.get("ts", 0) < TARGET_TTL:
+            continue
+        if len(fresh) >= MAX_TARGETS:
+            break
+        red, stop = _read_target(key, run)
+        fresh["|".join(key)] = {"ts": now, "red": red}
+        if stop:
+            break
+    if fresh:
+        with locked() as led:
+            led["targets"].update(fresh)
+    return {**known, **fresh}
+
+
+def _mark_target_red(rows, run, now):
+    """Tag each red row's failed job that its target's latest finished run failed too (`red_on`). Only rows nothing else
+    would retry; each (forge, project, target, workflow) is read once per TARGET_TTL, at most MAX_TARGETS reads a tick."""
+    want: dict[tuple, list] = {}
+    for r in rows:
+        jobs = signal_jobs((r.get("_ci") or {}).get("jobs") or [])
+        if not jobs or any("sig" not in j or _protected(j) or j.get("outage") for j in jobs) or all(retryable(j, None) for j in jobs):
+            continue
+        for j in jobs:
+            if key := _target_key(r, j):
+                want.setdefault(key, []).append(j)
+    if not want:
+        return
+    known = _targets(list(want), run, now)
+    for key, jobs in want.items():
+        red = (known.get("|".join(key)) or {}).get("red") or []
+        for j in jobs:
+            if job_key(j.get("name")) in red:
+                j["red_on"] = key[2]
 
 
 def retry_key(sha, job):
@@ -769,9 +877,10 @@ def gate(r, card, o=None, now=None):
     if nxt.get("step") != "ci_green" or nxt.get("owner") != "agent" or not ci:
         return None
     o, now = o or opts(), now or time.time()
-    jobs = ci["jobs"]
-    if any(_protected(j) for j in jobs):
+    if any(_protected(j) for j in ci["jobs"]):
         return None  # a verified/audit stage is never bypassed: the agent (or the user) owns it
+    ci = {**ci, "jobs": signal_jobs(ci["jobs"])}  # the retry, the hold and the cap look at jobs that failed on their own
+    jobs = ci["jobs"]
     if any("sig" not in j for j in jobs):
         since = ci.get("deferred_since")
         if since and now - since < o["defer_mins"] * 60:
