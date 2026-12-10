@@ -166,6 +166,14 @@ harness_limits.clear_limit("opencode")
 harness_limits.clear_caches()
 assert harness_limits.recorded_until("opencode") is None and harness.is_capped("opencode") is None and harness_limits.cap_until("opencode") is None
 harness_limits.clear_limit("opencode")
+# round 9: the user's way out of a long screen limit (agy's Claude pool out, its Gemini one free): harness.py limits --clear
+import subprocess
+harness_limits.note_screen_limit("opencode", "⚠ Individual quota reached. Resets in 100h.", pane="cli")
+cli = [sys.executable, str(pathlib.Path(harness.__file__)), "limits", "--clear", "opencode"]
+out = subprocess.run(cli, capture_output=True, text=True, env={**os.environ, "GREENLIGHT_USAGE": "off"}, check=True)
+harness_limits.clear_caches()
+assert json.loads(out.stdout)["opencode"]["capped"] is False and harness_limits.recorded_until("opencode") is None
+assert subprocess.run(cli[:-1] + ["bogus"], capture_output=True, text=True).returncode == 2
 # a record from before this change (seen as one string, no streak) still reads
 (HOME / "provider-limits.json").write_text(json.dumps(json.loads((HOME / "provider-limits.json").read_text())
                                                      | {"pi": {"until": 1, "at": 0, "reason": "rate_limit", "seen": "abc123"}}))

@@ -21,6 +21,8 @@ A model id picks its harness everywhere greenlight takes one (chat, automations,
   <harness>:<model>             that harness, that model: agy:claude-opus-5-5-high, codex:gpt-6-luna, opencode:p/m
   <harness>                     that harness's own default model
 `harness.py models` lists what each installed harness offers, as JSON.
+`harness.py limits` shows each harness's known usage limit; `harness.py limits --clear <harness>` lifts a recorded one
+(say, agy's Claude-model quota out for days while its Gemini one is free), as a successful call would.
 """
 import json
 import os
@@ -661,6 +663,9 @@ if __name__ == "__main__":
     elif sys.argv[1:2] == ["route"] and len(sys.argv) == 3:
         print(json.dumps(route(sys.argv[2])))
     elif sys.argv[1:] == ["limits"]:
+        print(json.dumps(limits_status()))
+    elif sys.argv[1:3] == ["limits", "--clear"] and len(sys.argv) == 4 and canonical(sys.argv[3]) in harness_limits.KNOWN_HARNESSES:
+        clear_limit(canonical(sys.argv[3]))
         print(json.dumps(limits_status()))
     else:
         print(__doc__, file=sys.stderr)
