@@ -1022,7 +1022,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           && actedLine("w", "merge", String(repeating: "x\n", count: 400), nil) == "- merge on w: failed: " + String(repeating: "x ", count: 150)
           && actedLine("w", "merge", nil, ["ref": "", "sha": ""]) == "- merge on w: done"
           && actedLine("n", "new workspace", nil, ["ok": true, "warn": "Setup failed (x); no agent started"]) == "- new workspace on n: done, but: Setup failed (x); no agent started"
-          && mainC.made(#"{"ok":true,"name":"fix-it"}"#) == "fix-it" && mainC.made(#"{"ok":true,"path":"/srv/w/new"}"#) == "/srv/w/new"
+          && mainC.made(#"{"ok":true,"name":"fix-it"}"#) == nil && mainC.made(#"{"ok":true,"path":"/srv/w/new"}"#) == "/srv/w/new"  // tree new answers a path, never a name
           && mainC.made(#"{"error":"no"}"#) == nil
           && sidebarOps.filter { actedVerb[$0] == nil } == ["info", "diff", "preview"])  // a new sidebar op that changes board state needs a verb
     for i in 0..<20 { mainC.acted("ws\(i)", "park", 0, "{}") }
@@ -1904,8 +1904,8 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           && resolveProjectHost(only: ["pios", "pgl"], projList: hostProjs, repoHosts: hostMap, defaultHost: "devbox") == "local"
           && resolveProjectHost(only: ["pios", "papi"], projList: hostProjs, repoHosts: hostMap, defaultHost: "devbox") == "devbox"
           && resolveProjectHost(only: ["papi"], projList: hostProjs, repoHosts: hostMap, defaultHost: "local") == "local"
-          && resolveRepoTargetHost("org/greenlight-ios", repoHosts: hostMap, defaultHost: "devbox") == "local"
-          && resolveRepoTargetHost("api", repoHosts: hostMap, defaultHost: "devbox") == "devbox"
+          && lookupRepoHost("org/greenlight-ios", in: hostMap)?.target == "mac"
+          && lookupRepoHost("api", in: hostMap)?.target != "mac"
           && hostBadgeName("local", defaultHost: "devbox") == "Mac"
           && hostBadgeName("devbox", defaultHost: "devbox") == "devbox")
     func scoped(up: Bool = false, shown: Bool = true, narrowed: Bool = true, chief: String = "devbox", _ only: [String]) -> Bool {

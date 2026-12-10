@@ -222,7 +222,7 @@ def keyboard_floors(ui, a):
 
     walk(by_menu, "Window menu:")
     was = floors_seen(ui)
-    for win, button, key, want in ((f"l1:{a}", "#pal-btn", "T", {**was, a: (False, True)}), (f"l1:{a}:basement", "#jump", "G", was)):
+    for win, button, key, want in ((f"l1:{a}", None, "T", {**was, a: (False, True)}), (f"l1:{a}:basement", "#jump", "G", was)):
         open_palette(ui, win, button)  # the palette panel is the key window
         by_menu("palette", key)
         settle(ui, want, f"Window › {MENU[key]} with the palette over {win} key: that window's floors")
@@ -246,10 +246,10 @@ def palette_center_fresh_l1(ui):
     assert ui.action("floor", to="center")["ok"]
     wait(lambda: floors_seen(ui)["main"] == (True, True, False), what="the main Center up")
     f = ui.action("newL1", only=["pmetrics"])["id"]
-    ui.wait_for(f"l1:{f}", "Boolean(document.querySelector('#pal-btn'))", timeout=15)  # its page drew its palette button
+    ui.wait_for(f"l1:{f}", "Boolean(document.querySelector('#bar .seg'))", timeout=15)  # its page drew its top bar
     assert ui.action("close", window="dashboard")["ok"]
     was = wait(lambda: (s := floors_seen(ui))["main"][1:] == (False, False) and s[f] == (True, False) and s, what="the main Center closed, the new L1 up")
-    palette_jump(ui, f"l1:{f}", "#pal-btn", "action", "Greenlight Center", "appAct:goCenter")
+    palette_jump(ui, f"l1:{f}", None, "action", "Greenlight Center", "appAct:goCenter")
     time.sleep(1)  # the main Center's show() would land in that time
     assert floors_seen(ui) == was, ("the palette's Go to Greenlight Center over a fresh L1 moved another floor", floors_seen(ui), was)
     assert other(l1(ui), f)["basement"] is None, "Go to Greenlight Center made its Basement"
@@ -327,14 +327,20 @@ def chief_console(ui, target, keys):
     assert r["ok"], r
 
 
-def open_palette(ui, target, button):
-    """⌘J by a real click on `target`'s `button`."""
-    assert ui.native_click(target, button)["ok"]
+def open_palette(ui, target, button=None):
+    """⌘J over `target`: a real click on its `button` (a Basement's Jump), or with none (a Center: no palette button since
+    New task went, PR 488) the Window menu's Command Palette… (⌘J) with `target` as the key window."""
+    if button:
+        assert ui.native_click(target, button)["ok"]
+    else:
+        r = ui.action("menuItem", text="Command Palette…", window=target)
+        assert r["ok"] and r["enabled"], (target, r)
     wait(lambda: ui.action("paletteState")["visible"], what=f"⌘J over {target}")
 
 
 def palette_jump(ui, target, button, scope, text, hit, command=False):
-    """⌘J by a real click on `target`'s `button`, Tab to `scope`, `text` typed, Return (⌘ with `command`) on the `hit`."""
+    """⌘J over `target` (`open_palette`: by its `button`, or None for ⌘J's menu item), Tab to `scope`, `text` typed, Return
+    (⌘ with `command`) on the `hit`."""
     open_palette(ui, target, button)
     palette_pick(ui, scope, text, hit, command)
 
@@ -407,7 +413,7 @@ def both_centers_up(ui, a, down_and_up, on_main):
     ui.wait_for("terminal", "document.body.classList.contains('noside')")
     assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
     wait(lambda: on_main(ui.state()), what="up from Pipe to main Center")
-    palette_jump(ui, "dashboard", "#pal-btn", "action", "Basement (Terminal)", "appAct:goBasement")
+    palette_jump(ui, "dashboard", None, "action", "Basement (Terminal)", "appAct:goBasement")
     wait(lambda: ui.state()["windows"]["terminal"]["visible"] and not ui.state()["windows"]["dashboard"]["visible"], what="palette goBasement over main Center")
     ui.wait_for("terminal", "!document.body.classList.contains('noside')", timeout=15)
     assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
@@ -449,7 +455,7 @@ def l1_ways_down(ui, a, ws, on_a):
         assert ui.action("voiceDemo", window=target, to="off")["ok"]
 
     def jump(scope, text, hit, command=False):
-        return lambda: palette_jump(ui, target, "#pal-btn", scope, text, hit, command)
+        return lambda: palette_jump(ui, target, None, scope, text, hit, command)
     via("the palette's Return over it", jump("ws", "fix-auth", "ws:"), at_ws)
     via("the palette's ⌘Return over it", jump("ws", "fix-auth", "ws:", command=True), at_ws)
     via("the palette's Go to Basement over it", jump("action", "Basement (Terminal)", "appAct:goBasement"), "Boolean(window.term)")

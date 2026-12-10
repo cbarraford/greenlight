@@ -776,7 +776,7 @@ def set_goal(path, goal):
 
 
 def repo_list(worktrees):
-    """Orca's `repo list` shape: one entry per repo, named by its folder, keyed by its remote (dash.py's New task)."""
+    """Orca's `repo list` shape: one entry per repo, named by its folder, keyed by its remote (dash.py task repos, for Settings)."""
     out = {}
     for w in worktrees:
         if w["repoId"] and w["repoId"] not in out:

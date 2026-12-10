@@ -254,6 +254,7 @@ final class UITestServer {
         case "chat": return app.chatWindow  // the chat popped out into its own window (popChat)
         case "orb": return app.termOrb  // the floating orb's own panel
         case "palette": return app.palettePanel  // the native Command Palette's panel, while it's up
+        case "glance": return UITestServer.glanceWin  // the glance in its stand-in panel, once the "glance" step opened it
         default:
             if target.hasPrefix("l1:"), target.hasSuffix(":chat"), let id = Int(target.dropFirst(3).dropLast(5)) { return app.l1s[id]?.chatWin }  // an L1's popped-out chat
             return l1(target, app: app)?.w ?? l1Basement(target, app: app) ?? view(target, app: app) ?? termWin(target, app: app) ?? (target.contains(":") ? nil : app.upstairs ? app.window : app.termWindow)
@@ -818,6 +819,13 @@ final class UITestServer {
                 guard let down = ev(.keyDown), let up = ev(.keyUp) else { return done(["ok": false, "error": "no event"]) }
                 NSApp.sendEvent(down); NSApp.sendEvent(up)
                 done(["ok": true])
+            case "glanceControls":  // the glance, opened afresh: its controls in the order SwiftUI made them (GlanceView#n), as window frames
+                openGlance(app)
+                guard let win = UITestServer.glanceWin, let keys = UITestServer.firstView(in: win, named: "GlanceView").map(UITestServer.keyViews) else {
+                    return done(["ok": false, "error": "no glance"])
+                }
+                let fs = keys.map { $0.convert($0.bounds, to: nil) }.map { [Double($0.minX), Double($0.minY), Double($0.width), Double($0.height)] }
+                done(["ok": true, "width": Double(win.contentView?.bounds.width ?? 0), "controls": fs])
             case "l1State":
                 app.tick()  // titles follow the chips on the tick
                 done(["ok": true, "l1": UITestServer.l1State(app)])
@@ -1195,13 +1203,13 @@ extension UITestServer {
         return nil
     }
 
-    /// The steps that name a window (`<what>@<window>`, the window as `window(for:)` reads it, or `glance`): "click:<control>@<window>"
+    /// The steps that name a window (`<what>@<window>`, the window as `window(for:)` reads it, `glance` among them): "click:<control>@<window>"
     /// (a mouse click on it, viewFrame; none: the window's middle, the orb), "key:<c>@<window>" (one key, or return/tab/escape/space/left/right, to whatever has
     /// that window's keys) and "keys@<window>" (its page takes the keys). An error string when it can't be taken.
     private func pressMore(_ step: String, app: App) -> String? {
         guard let at = step.lastIndex(of: "@") else { return "unknown step: \(step)" }
         let what = String(step[..<at]), target = String(step[step.index(after: at)...])
-        guard let win = target == "glance" ? UITestServer.glanceWin : window(for: target, app: app) else { return "no window: \(target)" }
+        guard let win = window(for: target, app: app) else { return "no window: \(target)" }
         if what.hasPrefix("click:") {
             return click(win, String(what.dropFirst(6)))
         } else if what.hasPrefix("key:"), let (code, c) = UITestServer.nativeKeys[String(what.dropFirst(4))] ?? (what.count == 5 ? (0, String(what.suffix(1))) : nil) {
@@ -1245,21 +1253,30 @@ extension UITestServer {
     /// controls come and go: InboxOverlay~-1 the inbox footer's Clear all, ~-2 the last Answered row's Ask again.
     static func viewFrame(_ win: NSWindow, _ spec: String) -> NSRect? {
         let byPlace = spec.contains("~"), parts = spec.split(separator: byPlace ? "~" : "#"), name = String(parts.first ?? "")
+        guard let v = UITestServer.firstView(in: win, named: name) else { return nil }
+        guard parts.count == 2, let n = Int(parts[1]) else { return v.convert(v.bounds, to: nil) }
+        var keys = UITestServer.keyViews(v)
+        if byPlace {  // by centre (within 2 pt: a row's buttons of different heights share it), then left to right
+            let row = { (k: NSView) in (v.isFlipped ? 1 : -1) * k.frame.midY }
+            keys.sort { abs(row($0) - row($1)) > 2 ? row($0) < row($1) : $0.frame.minX < $1.frame.minX }
+        }
+        let i = n < 0 ? keys.count + n : n
+        return keys.indices.contains(i) ? keys[i].convert(keys[i].bounds, to: nil) : nil
+    }
+
+    /// The first view in a window whose class name contains `name`, breadth first from the frame view.
+    static func firstView(in win: NSWindow, named name: String) -> NSView? {
         var todo = [win.contentView?.superview ?? win.contentView].compactMap { $0 }
         while !todo.isEmpty {
             let v = todo.removeFirst()
-            guard String(describing: type(of: v)).contains(name) else { todo += v.subviews; continue }
-            guard parts.count == 2, let n = Int(parts[1]) else { return v.convert(v.bounds, to: nil) }
-            var keys = v.subviews.filter { String(describing: type(of: $0)) == "KeyViewProxy" }
-            if byPlace {  // by centre (within 2 pt: a row's buttons of different heights share it), then left to right
-                let row = { (k: NSView) in (v.isFlipped ? 1 : -1) * k.frame.midY }
-                keys.sort { abs(row($0) - row($1)) > 2 ? row($0) < row($1) : $0.frame.minX < $1.frame.minX }
-            }
-            let i = n < 0 ? keys.count + n : n
-            return keys.indices.contains(i) ? keys[i].convert(keys[i].bounds, to: nil) : nil
+            if String(describing: type(of: v)).contains(name) { return v }
+            todo += v.subviews
         }
         return nil
     }
+
+    /// That view's keyboard-focusable controls (SwiftUI's KeyViewProxy), in the order SwiftUI made them.
+    static func keyViews(_ v: NSView) -> [NSView] { v.subviews.filter { String(describing: type(of: $0)) == "KeyViewProxy" } }
 
     /// The glance as its popover shows it (GlanceView, the app's glanceDid), in a panel ordered back: --uitest has no status item.
     static var glanceWin: NSPanel?

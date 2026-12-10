@@ -138,7 +138,7 @@ final class Glance: ObservableObject {
 }
 
 /// A tap in the glance. The App closes the popover first, then acts (except toggles and inline answers).
-enum GlanceAction: Equatable { case filter(String), center, basement, voice, quiet, task, inbox, open(String), answered, quit }
+enum GlanceAction: Equatable { case filter(String), center, basement, voice, quiet, inbox, open(String), answered, quit }
 
 struct GlanceView: View {
     @ObservedObject var c: Core
@@ -259,7 +259,6 @@ struct GlanceView: View {
             HStack(spacing: DS.Space.s4) {
                 GlanceButton(title: "Center", glyph: "hex", wide: true) { act(.center) }
                 GlanceButton(title: "Basement", glyph: "terminal", wide: true) { act(.basement) }
-                GlanceButton(title: "New task", glyph: "plus", wide: true) { act(.task) }
             }
             HStack(spacing: DS.Space.s16) {
                 GlanceSwitch(title: "Voice", on: v.on || v.starting) { act(.voice) }

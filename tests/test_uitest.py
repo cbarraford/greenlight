@@ -1180,6 +1180,46 @@ def verify_real_clicks(ui1: uitest.UITestSession) -> None:
         print(f"ok  real clicks on {what}: down shows Center's workspace's tab, up rings the tab's workspace")
 
 
+def glance_rows(controls: list) -> list:
+    """The glance's controls (glanceControls: [x, y, w, h] window frames, y up) as rows top to bottom, each its indices in
+    reading order; a control joins a row when its centre is within 2 pt of the row's first (much as viewFrame's ~n reading order)."""
+    rows: list = []
+    for i, (x, y, w, h) in sorted(enumerate(controls), key=lambda c: (-(c[1][1] + c[1][3] / 2), c[1][0])):
+        mid = y + h / 2
+        if rows and abs(rows[-1][0] - mid) <= 2:
+            rows[-1][1].append(i)
+        else:
+            rows.append((mid, [i]))
+    return [r for _, r in rows]
+
+
+def verify_glance_triggers(ui1: uitest.UITestSession, shot_dir: Path) -> None:
+    """The glance's trigger row holds Center and Basement alone, each half the row (New task went: tasks start from Chief,
+    #488). GlanceView#4 and #5 are the ones verify_real_clicks clicks through (Center up, Basement down); this pins that
+    nothing sits beside them, then shoots the glance light and dark."""
+    st = ui1.state()
+    assert st["waitingCount"] == 0, "a waiting question puts its buttons before the triggers"
+    assert "waiting" not in st["agentStates"].values(), "a waiting agent's prompt puts its Answer… before the triggers"
+    r = ui1.action("glanceControls")
+    assert r["ok"], r
+    rows, ctl, width = glance_rows(r["controls"]), r["controls"], r["width"]
+    assert rows and rows[0] == [0, 1, 2, 3], f"the status strip's four chips come first: {rows}"
+    row = next((rw for rw in rows if 4 in rw), None)
+    assert row == [4, 5], f"the trigger row is Center and Basement alone, no New task: {rows} {ctl}"
+    # the glance's only wide buttons (two share a row at half each; a third beside them leaves each a third, and one on
+    # its own row is wide too): Center and Basement
+    wide = [i for i, c in enumerate(ctl) if c[2] > 0.4 * width]
+    assert wide == [4, 5], f"wide controls {wide} of {width:.0f} pt, not Center and Basement alone: {rows} {ctl}"
+    for theme in ("light", "dark"):
+        assert ui1.action("setAppearance", to=theme)["ok"]
+        shot = shot_dir / f"glance-{theme}.png"
+        s = ui1.screenshot(shot, window="glance")
+        assert s["ok"], s
+        assert_png(shot)
+    assert ui1.action("setAppearance", to="system")["ok"]
+    print(f"ok  the glance's trigger row is Center and Basement alone ({len(ctl)} controls in rows {rows}); shot light and dark")
+
+
 def verify_native_keys(ui1: uitest.UITestSession) -> None:
     """A way up hands Center the keys natively (its WKWebView first responder), even out of the chat composer, so a key
     typed next moves the ring, not the composer's text; ⌘⇧U takes them out of the composer for the queue too."""
@@ -2489,6 +2529,7 @@ def main() -> None:
         verify_floor_handoff(ui1)
         verify_floor_ways(ui1)
         verify_real_clicks(ui1)
+        verify_glance_triggers(ui1, shot_dir)
         verify_native_keys(ui1)
         verify_refresh_keys(ui1)
         verify_composer_keeps_keys(ui1)

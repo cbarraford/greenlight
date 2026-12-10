@@ -367,56 +367,7 @@ def test_selftest_cli_freshness_and_undrafting(lifestage_env, tmp_path):
     assert o.returncode == 0 and "counts for nothing" in o.stderr and lifestage.self_test({"path": str(empty)})["fresh"] is False
 
 
-def test_dash_new_task_and_tree_new_preflight_gates(lifestage_env):
-    repo = [{"id": "r1", "name": "widgets", "host": "github", "path": "acme/widgets"}]
-
-    def task(payload, decide_obj):
-        calls = []
-
-        def orca(*a):
-            calls.append(a)
-            return {"worktree": {"id": "w9", "path": "/w/" + a[a.index("--name") + 1]}} if a[:2] == ("worktree", "create") else {}
-
-        with (
-            mock.patch.object(dash, "repos", return_value=repo),
-            mock.patch.object(dash, "live_agents", return_value={}),
-            mock.patch.object(dash.greenlight, "orca", side_effect=orca),
-            mock.patch.dict(sys.modules, {"decide": decide_obj}),
-        ):
-            return dash.task("new", "widgets", json.dumps(payload)), calls
-
-    out, calls = task({"text": "make it better"}, FakeDecide(0.9, clarity=0.2))
-    assert out["paused"] and [q["id"] for q in out["questions"]] == ["done", "scope"] and out["p_ambiguous"] == 0.9 and not calls, out
-    assert not (dash.TASKS / "make-it-better").exists()
-
-    out, calls = task(
-        {"text": "make it better", "answers": {"done": "A working prototype I can try", "scope": "The smallest change that works"}},
-        FakeDecide(0.9, clarity=0.2),
-    )
-    assert out["ok"] and out["name"] == "make-it-better", out
-    brief = next(a for a in calls if a[:2] == ("worktree", "create"))
-    brief = brief[brief.index("--prompt") + 1]
-    assert "- What does done look like? A working prototype I can try\n- How far should it go? The smallest change that works" in brief
-    assert "gate push --execute" in brief and "gate pr <metadata.json> --execute" in brief
-    assert "lifestage.py selftest -- <the test command>" in brief
-    assert "Follow my request and clarifying answers" in brief
-    assert "agy: ask_question" in brief and "in plain text, ending your last message on the question" in brief  # every agent can ask
-    rec = lifestage.record("preflight", {"name": "make-it-better"})
-    assert rec["ok"] and rec["goal"] == "make it better" and len(rec["answers"]) == 2
-    assert lifestage.checks({"name": "renamed", "path": "/w/make-it-better", "goal": "make it better"})["done_condition"]["ok"]
-    assert "[preflight: answered]" in greenlight.history_file("make-it-better").read_text()
-
-    out, calls = task({"text": "make a plan", "answers": {"done": "A written plan first, no code"}}, FakeDecide(0.9, clarity=0.2))
-    brief = next(a for a in calls if a[:2] == ("worktree", "create"))
-    brief = brief[brief.index("--prompt") + 1]
-    assert "If they ask for a plan or investigation first, stop at that deliverable" in brief and "- What does done look like? A written plan first, no code" in brief
-    assert "gate push --execute" in brief and "gate pr <metadata.json> --execute" in brief
-
-    out, calls = task({"text": "Add retry backoff to the outbound queue, done when test_queue passes"}, FakeDecide(0.05))
-    assert out["ok"] and any(a[:2] == ("worktree", "create") for a in calls)
-    out, calls = task({"text": "make it worse", "force": True}, FakeDecide(0.99))
-    assert out["ok"] and lifestage.record("preflight", {"name": "make-it-worse"})["forced"]
-
+def test_tree_new_preflight_gates(lifestage_env):
     # New workspace: asked only when an agent would start on a goal
     import ade_basement
 
@@ -447,6 +398,12 @@ def test_dash_new_task_and_tree_new_preflight_gates(lifestage_env):
         assert launches[0][2].startswith("make it better\n\nBefore you started I answered these:\n- How far should it go? Investigate and report back first")
         assert "lifestage.py selftest -- <the test command>" in launches[0][2]
         assert lifestage.record("preflight", {"path": "/w/new"})["answers"]
+        assert not lifestage.record("preflight", {"path": "/w/new"})["forced"]
+        # Start anyway: force reaches lifestage through dash's preflight(), so the same vague goal starts without asking
+        launches.clear()
+        out = dash.tree_new("/w/repo", {"name": "better", "goal": "make it better", "agent": True, "force": True})
+        assert out["ok"] and len(launches) == 1, out
+        assert lifestage.record("preflight", {"path": "/w/new"})["forced"]
 
 
 def test_tree_new_starts_default_harness_in_basement_preserving_goal_newlines(monkeypatch):

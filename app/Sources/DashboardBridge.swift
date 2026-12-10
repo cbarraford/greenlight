@@ -50,7 +50,7 @@ extension App {
             NSLog("greenlight page error: %@", String(describing: b["m"] ?? ""))
             Diag.event("js_error", ["page": "dashboard", "name": b["name"] ?? NSNull(), "line": b["line"] ?? NSNull(), "col": b["col"] ?? NSNull()])
         } else if cmd != "ready" && cmd != "context" { Diag.event("action", ["cmd": cmd]) }  // the command, never its payload
-        if ["run", "merge", "undraft", "signoff", "ask", "answer", "answerPing", "approve", "deny", "park", "task", "basement", "connectSession", "editPrompt", "steward", "fullsend", "askChief", "resetAttempts", "tree", "goal"].contains(cmd) { greenlight.active() }
+        if ["run", "merge", "undraft", "signoff", "ask", "answer", "answerPing", "approve", "deny", "park", "basement", "connectSession", "editPrompt", "steward", "fullsend", "askChief", "resetAttempts", "tree", "goal"].contains(cmd) { greenlight.active() }
         if cmd == "detach", let v = b["view"] as? String { detach(v) }
         if cmd == "unpick" {  // a click on a lit hex clears them in every window (on its chat's)
             if let gone = b["gone"] as? [String] {  // a refresh dropped these: every window already let go of them, so just forget them, or a reload lights them again
@@ -287,17 +287,6 @@ extension App {
                 for w in self?.webs ?? [] where self?.readyDash.contains(ObjectIdentifier(w)) == true {
                     w.callJS("window.mc && mc.fullsend", [obj])
                 }
-            })
-        }
-        // New task: dash.py task repos | new <repo>; runs on the repo's host (or the window's active Chief host).
-        if cmd == "task", let op = b["op"] as? String, ["repos", "new"].contains(op),
-           let arg = b["arg"] as? String, isWsName(arg) {
-            var out = ""
-            let h = op == "new" ? resolveRepoTargetHost(arg, repoHosts: repoHosts, defaultHost: winHost) : winHost
-            ssh("\(pyCmd(on: h))/dash.py task \(op) \(shellQuote(arg))", on: h, stdin: b["text"] as? String ?? "", onLine: { out += $0 }, onExit: { code in
-                if op == "new" { let made = chief.made(out); chief.acted(made ?? arg, made == nil ? "start a task" : "start a task in \(arg)", code, out) }
-                let js = safeJSONPayload(out, fallback: ["op": op, "arg": arg, "error": noAnswer(h, code)])
-                from.callJSRawJSON("window.mc && mc.tasked", js)
             })
         }
         if cmd == "suggest", let name = b["name"] as? String {

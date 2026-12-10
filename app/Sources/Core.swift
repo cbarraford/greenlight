@@ -423,18 +423,18 @@ final class Core: ObservableObject {
         let o = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any]
         let why = o?["error"] as? String ?? (code == 0 ? nil : "exit \(code)")
         log(.greenlight, who, why == nil ? .action : .failed, "\(what): " + (why ?? "done"))
-        // risks: a Delete that only asked to confirm; paused: a new task's preflight asking first. Neither did anything yet.
+        // risks: a Delete that only asked to confirm; paused: a new workspace's preflight asking first. Neither did anything yet.
         guard tell, o?["risks"] == nil, o?["paused"] == nil else { return }
         let mr = pucks.first { $0["name"] as? String == who || $0["path"] as? String == who }?["mr"] as? [String: Any]  // a failure names no MR
         keepDone(doneSince + [actedLine(who, what, why, o, mr)])
     }
     /// A worktree's board name (the path itself when the board doesn't have it).
     func wsName(path: String) -> String { pucks.first { $0["path"] as? String == path }?["name"] as? String ?? path }
-    /// The workspace a button made (dash.py's answer: a new task's name, a new worktree's path), else nil.
+    /// The workspace a button made (dash.py's answer: a new worktree's path), else nil.
     func made(_ out: String) -> String? {
         let o = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any]
         guard o?["ok"] as? Bool == true else { return nil }
-        return o?["name"] as? String ?? (o?["path"] as? String).map { wsName(path: $0) }
+        return (o?["path"] as? String).map { wsName(path: $0) }
     }
     /// Buttons pressed since Chief's last turn (acted), oldest first. The next turn takes them (start), and gives them back if it fails.
     var doneSince: [String] = []

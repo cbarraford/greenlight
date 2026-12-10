@@ -1,4 +1,4 @@
-// Headless checks for Greenlight Center's keyboard layer (dashboard.html): the bar's New task and n, j/k between workspaces with
+// Headless checks for Greenlight Center's keyboard layer (dashboard.html): no New task (Chief starts tasks; n does nothing), j/k between workspaces with
 // single-key actions (↵ b a g, Esc), the ? shortcuts sheet, and keys staying out of inputs and dialogs. ⌘J / ⌘⇧P are #269's native palette.
 //
 //   NODE_PATH=…/node_modules node tests/test_center_keys.cjs
@@ -34,19 +34,19 @@ const posts = (page, cmd) => page.evaluate(c => window.__posts.filter(m => m.cmd
 const active = page => page.evaluate(() => ({id: document.activeElement.id, name: document.activeElement.dataset?.name || null}));
 const list = async page => { await page.click("#bar .seg button:has-text('List')") };
 const taskOpen = page => page.$(".sheet[aria-label='New task']");
+const bellHasFocus = page => page.evaluate(() => document.activeElement.matches("#bar .dqbtn"));
 
-test("the bar has New task with workspaces on the board; it and n open the sheet, ⌘N is left to the menu's New Window", async page => {
-  const b = await page.$("#bar #newtask");
-  assert.ok(b, "no New task in the bar"); assert.equal(await b.getAttribute("aria-label"), "New task");
-  assert.equal(await b.getAttribute("aria-keyshortcuts"), "N");
-  await b.click(); assert.ok(await taskOpen(page));
-  assert.deepEqual((await posts(page, "task")).map(m => m.op), ["repos"]);
-  await page.keyboard.press("Escape"); assert.equal(await taskOpen(page), null);
-  await page.keyboard.press("Meta+n"); assert.equal(await taskOpen(page), null, "⌘N took New Window's key");
-  await page.keyboard.press("n"); assert.ok(await taskOpen(page), "n didn't open it");
-  await page.keyboard.press("Escape");
+test("no New task anywhere: no bar button, n and ⌘N open nothing (⌘N is the menu's New Window), the empty board points at Chief", async page => {
+  assert.deepEqual(await page.evaluate(() => ["#newtask", "#pal-btn", "#bar button[aria-label='New task']", "#bar button[aria-label='Command Palette']"].filter(s => document.querySelector(s))),
+    [], "the bar still has New task or the ⌘J button");
+  await page.keyboard.press("Meta+n"); await page.keyboard.press("n");
+  assert.deepEqual([!!(await taskOpen(page)), !!(await page.$(".sheetbg")), (await posts(page, "task")).length], [false, false, 0], "n or ⌘N opened something");
   await page.evaluate(s => mc.update({...s, pucks: []}), SNAP);
-  assert.ok(await page.$("#bar #newtask"), "the empty board lost the bar's New task");
+  assert.equal(await page.$("#main .empty button"), null, "the empty board still has a button");
+  assert.match(await page.textContent("#main .empty .ep"), /Ask Chief in the chat to start a task/);
+  await page.keyboard.press("n"); assert.equal(await taskOpen(page), null, "n opened New task on the empty board");
+  await page.keyboard.press("Meta+j");
+  assert.deepEqual((await posts(page, "palette")).map(m => m.mode), ["jump"], "⌘J stopped opening the palette");
 });
 
 test("⌘J and ⌘⇧P stay #269's native palette; ⌘K is not Center's (the Basement keeps it)", async page => {
@@ -171,7 +171,7 @@ test("j/k move a focus ring through the list and the hive; ↵ opens the page; E
   await page.keyboard.press("j"); assert.equal((await active(page)).name, "auth-login", "j moved onto dimmed hexes");
 });
 
-test("j/k reach a stack's members in the hive (fanning it out) and walk them in order; Esc from a page or New task gives the ring back", async page => {
+test("j/k reach a stack's members in the hive (fanning it out) and walk them in order; Esc from a page gives the ring back", async page => {
   const many = ["w1", "w2", "w3", "w4"].map(n => puck(n, "Stacked " + n, "working"));  // 3+ working/freeform/parked fold into one hex
   await page.evaluate(s => mc.update({...s, pucks: [s.pucks[0], ...s.extra]}), {...SNAP, extra: many});
   assert.ok(await page.$("#main .fan .hub"), "the four didn't stack");
@@ -185,11 +185,7 @@ test("j/k reach a stack's members in the hive (fanning it out) and walk them in 
   await page.keyboard.press("Enter"); assert.deepEqual((await posts(page, "page")).map(m => m.name), [on]);
   await page.keyboard.press("Escape");
   assert.equal((await active(page)).name, on, "closing the page lost the ring");
-  await page.keyboard.press("n"); assert.ok(await taskOpen(page));
-  await page.keyboard.press("Escape"); assert.equal(await taskOpen(page), null);
-  assert.equal((await active(page)).name, on, "closing New task lost the ring");
-  await page.keyboard.press("n"); await page.click(".sheet[aria-label='New task'] button[aria-label='Close']");
-  assert.equal((await active(page)).name, on, "New task's × lost the ring");
+  await page.keyboard.press("n"); assert.equal((await active(page)).name, on, "n moved the ring");
 });
 
 test("single keys act on the focused workspace: b Basement, a Answer, g goal (saved through mc.goaled)", async page => {
@@ -227,25 +223,24 @@ test("shortcuts stay out of inputs, textareas, contenteditable and open dialogs"
   await page.evaluate(() => { const d = document.createElement("div"); d.contentEditable = "true"; d.id = "ce"; document.body.append(d) });
   await page.focus("#ce"); await page.keyboard.type("jn?");
   assert.deepEqual([await page.$(".sheetbg"), await page.$(".kdlg")], [null, null], "a key typed in contenteditable acted");
-  await page.click("#newtask");
-  await page.evaluate(() => document.querySelector(".sheet").focus());
-  await page.keyboard.press("j"); await page.keyboard.press("?");
-  assert.equal(await page.$(".kdlg"), null, "? opened over the New task sheet");
-  await page.keyboard.press("Escape");
+  await page.evaluate(() => document.getElementById("ce").remove());
+  // over a dialog on the board the probes are j (moves the ring with none set) and ?: b, a and g act on the ringed workspace,
+  // and a dialog holding the focus leaves none ringed (a workspace page is the next test's case)
+  await page.keyboard.press("?"); assert.ok(await page.$(".kdlg"), "? didn't open the shortcuts sheet");
+  await page.keyboard.press("j");
+  assert.deepEqual([await page.evaluate(() => !!document.activeElement.closest(".kdlg")), await page.evaluate(() => inDialog())], [true, true],
+    "j acted over the shortcuts sheet");
   await page.keyboard.press("?");
-  await page.keyboard.press("n"); assert.equal(await taskOpen(page), null, "n opened New task over the shortcuts sheet");
-  await page.keyboard.press("Escape");
+  assert.equal(await page.$(".kdlg"), null, "? didn't close the shortcuts sheet");
   await page.click("#stats-btn"); assert.ok(await page.$("#stats .sheet"), "the Stats sheet didn't open");  // #285's sheet is a dialog too
-  for (const k of ["?", "n", "j"]) {
+  for (const k of ["?", "j"]) {
     await page.keyboard.press(k);
-    assert.deepEqual([await taskOpen(page), await page.$(".kdlg"), (await active(page)).name], [null, null, null], `${k} acted over Stats`);
+    assert.deepEqual([!!(await page.$(".kdlg")), (await active(page)).name || ""], [false, ""], `${k} acted over Stats`);
   }
+  assert.equal(await page.evaluate(() => inDialog()), true, "open Stats doesn't count as a dialog");
   await page.keyboard.press("Escape"); assert.equal(await page.$("#stats"), null, "Esc didn't close Stats");
   await page.keyboard.press("Meta+Shift+U"); await page.waitForSelector("#dq");  // #281's Decision Queue: its j/k/b are its own
-  for (const k of ["?", "n", "g"]) {
-    await page.keyboard.press(k);
-    assert.deepEqual([await taskOpen(page), await page.$(".kdlg"), (await posts(page, "goal")).length], [null, null, 0], `${k} acted over the Decision Queue`);
-  }
+  await page.keyboard.press("?"); assert.equal(await page.$(".kdlg"), null, "? acted over the Decision Queue");
   assert.equal(await page.evaluate(() => inDialog()), true, "the open queue doesn't count as a dialog");
   await page.keyboard.press("Escape"); assert.equal(await page.$("#dq"), null, "Esc didn't close the queue");
   await page.evaluate(() => mc.pickProjects([{id: "p1", name: "Acme", repos: ["widgets"], color: "#3b82f6"}], null, true));
@@ -253,23 +248,45 @@ test("shortcuts stay out of inputs, textareas, contenteditable and open dialogs"
   await page.keyboard.press("?"); assert.equal(await page.$(".kdlg"), null, "? opened over Open projects");
 });
 
+test("over a workspace page a dialog still keeps b, a and g: they'd act on the page's workspace", async page => {
+  const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+  await page.evaluate(([s, png]) => mc.update({...s, pucks: s.pucks.map((p, i) => i ? p : {...p, mr: {iid: 42, ref: "#42", forge: "github", title: "Login", state: "opened",
+    verify: {verdict: "pass", phase: "pass", summary: "ok", thumbs: [{label: "home", data_uri: png}]}}})}), [SNAP, png]);
+  await list(page); await page.keyboard.press("j"); await page.keyboard.press("Enter");  // auth-login's page: the keys' workspace wherever the focus is
+  assert.equal(await page.evaluate(() => focusedWs()), "auth-login", "Enter didn't open the page");
+  // [Basement posts, a sheet or goal dialog opened, the focus still where the dialog left it: in it, or (dlg null) on the body]
+  const acted = async dlg => [(await posts(page, "basement")).length, !!(await page.$(".sheetbg, #kgoal")),
+    await page.evaluate(d => d ? !!document.activeElement.closest(d) : document.activeElement === document.body, dlg)];
+  await page.click("#main .vthumb"); await page.waitForSelector(".vzoom");  // the page's verification screenshot, zoomed
+  for (const k of ["b", "a", "g"]) { await page.keyboard.press(k); assert.deepEqual(await acted(".vzoom"), [0, false, true], `${k} acted over the screenshot zoom`) }
+  await page.keyboard.press("Escape"); assert.equal(!!(await page.$(".vzoom")), false, "Esc didn't close the zoom");
+  await page.keyboard.press("?"); assert.ok(await page.$(".kdlg"), "? didn't open over the page");
+  for (const k of ["b", "a"]) { await page.keyboard.press(k); assert.deepEqual(await acted(".kdlg"), [0, false, true], `${k} acted over the shortcuts sheet`) }  // g: goalSheet won't open over a .kdlg anyway
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("b"); assert.deepEqual((await posts(page, "basement")).map(m => m.path), ["/w/auth-login"], "b didn't act once the dialogs closed");
+  // Open projects (⌘⇧N) over the page, the focus outside its form (a click on its scrim): only inDialog() holds the keys
+  await page.evaluate(() => mc.pickProjects([{id: "p1", name: "Acme", repos: ["widgets"], color: "#3b82f6"}], null, true));
+  await page.evaluate(() => document.activeElement.blur());
+  for (const k of ["b", "a", "g"]) { await page.keyboard.press(k); assert.deepEqual(await acted(null), [1, false, true], `${k} acted over Open projects`) }
+});
+
 test("? toggles a calm shortcuts sheet: it lists only Center's keys, traps the focus and gives it back", async page => {
-  await page.focus("#newtask");
+  await page.focus("#bar .dqbtn");
   await page.keyboard.press("?");
   const d = await page.$(".kdlg [role=dialog][aria-label='Keyboard shortcuts']");
   assert.ok(d, "? didn't open the sheet");
   const txt = await d.innerText();
-  for (const k of ["Move between workspaces", "Open the workspace's page", "Open it in Basement", "Answer its waiting agent", "Edit its goal", "New task", "These shortcuts"]) assert.ok(txt.includes(k), k);
-  for (const k of ["⌘K", "⌘J", "palette"]) assert.ok(!txt.includes(k), `the sheet still lists ${k}`);
+  for (const k of ["Move between workspaces", "Open the workspace's page", "Open it in Basement", "Answer its waiting agent", "Edit its goal", "These shortcuts"]) assert.ok(txt.includes(k), k);
+  for (const k of ["⌘K", "⌘J", "palette", "New task"]) assert.ok(!txt.includes(k), `the sheet still lists ${k}`);
   assert.equal(await page.evaluate(() => document.activeElement.closest(".kdlg") !== null), true, "the focus isn't in the sheet");
   await page.keyboard.press("Tab"); await page.keyboard.press("Tab");
   assert.equal(await page.evaluate(() => document.activeElement.closest(".kdlg") !== null), true, "Tab left the sheet");
   assert.equal(await page.evaluate(() => document.activeElement.getAttribute("aria-label")), "Close", "Tab skipped the sheet's only control");
   await page.keyboard.press("?");
-  assert.equal(await page.$(".kdlg"), null, "? didn't toggle the sheet closed"); assert.equal((await active(page)).id, "newtask");
+  assert.equal(await page.$(".kdlg"), null, "? didn't toggle the sheet closed"); assert.equal(await bellHasFocus(page), true);
   await page.keyboard.press("?"); assert.ok(await page.$(".kdlg"));
   await page.keyboard.press("Escape");
-  assert.equal(await page.$(".kdlg"), null); assert.equal((await active(page)).id, "newtask");
+  assert.equal(await page.$(".kdlg"), null); assert.equal(await bellHasFocus(page), true);
 });
 
 (async () => {

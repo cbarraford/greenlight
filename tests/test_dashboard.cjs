@@ -1,4 +1,4 @@
-// Headless checks for dashboard.html: New task (the empty page's sheet, files, start), the console opening only when asked, the hover card.
+// Headless checks for dashboard.html: no New task sheet (Chief starts tasks), the console opening only when asked, the hover card.
 //
 //   npm i playwright-core          (anywhere; point NODE_PATH at its node_modules)
 //   NODE_PATH=…/node_modules node tests/test_dashboard.cjs
@@ -18,7 +18,6 @@ const puck = (name, goal, state) => ({name, path: "/w/" + name, project: "acme/w
   agent: {state, type: "claude", last: state === "waiting" ? "Which one?" : "", since: 1700000000000, task: "", tool: "", input: ""},
   mr: null, branch: "b-" + name, puck: null, sig: name + state, built: true});
 const SNAP = {ts: 1, scanned: 1, pucks: [puck("plan-a", "Alpha", "waiting"), puck("plan-b", "Beta", "working")]};
-const REPOS = {op: "repos", arg: "-", repos: [{name: "widgets", host: "gitlab", path: "acme/widgets"}, {name: "greenlight", host: "github", path: "octo/greenlight"}]};
 
 const tests = [];
 const test = (name, fn) => tests.push({name, fn});
@@ -36,13 +35,6 @@ async function boot(browser, store = {}){
   return page;
 }
 const posts = (page, cmd) => page.evaluate(c => window.__posts.filter(m => m.cmd === c), cmd);
-async function newTask(page){  // the empty page's button (the bar's New task and n: tests/test_center_keys.cjs)
-  await page.evaluate(s => window.mc.update({...s, pucks: []}), SNAP);
-  await page.click("#main .empty button:has-text('New task')");
-  await page.evaluate(r => window.mc.tasked(r), REPOS);
-}
-const sheet = page => page.$(".sheet[aria-label='New task']");
-
 test("agent avatars use the OpenAI and Claude logos", async page => {
   await page.evaluate(s => {
     s.pucks[0].state = "working";
@@ -60,277 +52,15 @@ test("agent avatars use the OpenAI and Claude logos", async page => {
   assert.equal(await page.locator(".acard .av").allTextContents().then(xs => xs.join("")), "");
 });
 
-test("the Plan view is gone: Build is the only view; the bar keeps New task, the empty page's opens the sheet", async page => {
+test("the Plan view is gone: Build is the only view; nothing opens a New task sheet (Chief starts tasks)", async page => {
   assert.equal(await page.$(".mode"), null);
   assert.equal(await page.evaluate(() => document.getElementById("main").innerText.includes("Plan")), false);
-  assert.equal((await page.$$("#bar button[aria-label='New task']")).length, 1, "the bar has no New task (or two) with workspaces on the board");
-  await newTask(page);
-  assert.ok(await sheet(page), "the sheet opened");
-  assert.deepEqual((await posts(page, "task")).map(m => m.op), ["repos"]);
-  assert.equal(await page.evaluate(() => document.activeElement.id), "ps-repo", "no repository picked: the caret starts on the repository");
-});
-
-test("Enter starts the task with its project, the whole text and the files; Shift+Enter is a new line", async page => {
-  await newTask(page);
-  await page.selectOption("#ps-repo", "widgets");
-  await page.fill("#ps-task", "Retry stuck txs");
-  await page.press("#ps-task", "Shift+Enter");
-  await page.type("#ps-task", "after a churn");
-  assert.equal((await posts(page, "task")).filter(m => m.op === "new").length, 0, "Shift+Enter sent it");
-  assert.equal(await page.isDisabled("#ps-go"), false, "Start task stayed disabled after typing");
-  await page.setInputFiles(".tdrop input[type=file]", {name: "panic.log", mimeType: "text/plain", buffer: Buffer.from("boom")});
-  await page.waitForSelector(".tfile");
-  await page.waitForFunction(() => !document.getElementById("ps-go").disabled);
-  assert.match(await page.textContent("#ps-foot"), /Creates retry-stuck-txs in widgets/);
-  await page.press("#ps-task", "Enter");
-  const n = (await posts(page, "task")).filter(m => m.op === "new");
-  assert.equal(n.length, 1);
-  assert.equal(n[0].arg, "widgets");
-  const body = JSON.parse(n[0].text);
-  assert.equal(body.text, "Retry stuck txs\nafter a churn");
-  assert.deepEqual(body.files.map(f => [f.name, f.data]), [["panic.log", "data:text/plain;base64," + Buffer.from("boom").toString("base64")]]);
-  assert.equal(await page.evaluate(() => localStorage.getItem("taskRepo")), "widgets");
-});
-
-test("no project or no text: nothing starts", async page => {
-  await newTask(page);
-  await page.fill("#ps-task", "Do a thing");
-  await page.press("#ps-task", "Enter");
-  await page.selectOption("#ps-repo", "widgets");
-  await page.fill("#ps-task", "  \n ");
-  await page.press("#ps-task", "Enter");
-  assert.equal((await posts(page, "task")).filter(m => m.op === "new").length, 0);
-});
-
-test("Escape and ✕ close the sheet and keep the draft; a file chip can be removed", async page => {
-  await newTask(page);
-  await page.fill("#ps-task", "Half a thought");
-  await page.keyboard.press("Escape");
-  assert.equal(await sheet(page), null);
-  await newTask(page);
-  assert.equal(await page.inputValue("#ps-task"), "Half a thought");
-  await page.setInputFiles(".tdrop input[type=file]", [{name: "a.png", mimeType: "image/png", buffer: Buffer.from("a")}, {name: "b.txt", mimeType: "text/plain", buffer: Buffer.from("b")}]);
-  await page.waitForFunction(() => document.querySelectorAll(".tfile").length === 2);
-  await page.click("button[aria-label='Remove a.png']");
-  assert.deepEqual(await page.$$eval(".tfile .mono", e => e.map(x => x.textContent)), ["b.txt"]);
-  await page.click(".shd button[aria-label=Close]");
-  assert.equal(await sheet(page), null);
-});
-
-test("dragging files over lights the drop zone; dropping attaches them", async page => {
-  await newTask(page);
-  await page.evaluate(() => {
-    const dt = new DataTransfer(); dt.items.add(new File(["x"], "one.log")); dt.items.add(new File(["yy"], "two.png", {type: "image/png"}));
-    window.__dt = dt; document.querySelector(".sheet").dispatchEvent(new DragEvent("dragover", {dataTransfer: dt, bubbles: true, cancelable: true}));
-  });
-  assert.ok(await page.$(".sheetbg.drag"));
-  assert.equal(await page.textContent(".tdrop .over"), "Drop to attach 2 files");
-  await page.evaluate(() => document.querySelector(".sheet").dispatchEvent(new DragEvent("drop", {dataTransfer: window.__dt, bubbles: true, cancelable: true})));
-  await page.waitForFunction(() => document.querySelectorAll(".tfile").length === 2);
-  assert.equal(await page.$(".sheetbg.drag"), null);
-});
-
-test("started: the sheet closes, the draft clears, a toast opens it in the Basement; an error keeps the sheet", async page => {
-  await newTask(page);
-  await page.selectOption("#ps-repo", "widgets");
-  await page.fill("#ps-task", "Fix the flake");
-  await page.press("#ps-task", "Enter");
-  await page.evaluate(() => window.mc.tasked({op: "new", arg: "widgets", error: "no space"}));
-  assert.ok(await sheet(page)); assert.match(await page.textContent(".sheet .perr"), /no space/);
-  assert.equal(await page.isDisabled("#ps-go"), true, "Start stayed live under the error");
-  await page.click("#ps-retry");
-  assert.equal((await posts(page, "task")).filter(m => m.op === "new").length, 2, "Retry didn't send the same task again");
-  await page.evaluate(() => window.mc.tasked({op: "new", arg: "widgets", error: "workspace fix-the-flake already exists"}));
-  assert.equal(await page.evaluate(() => document.activeElement.id), "ps-task", "a taken name puts the caret back in the title");
-  await page.click(".sheet .perr button:has-text('Edit first line')");
-  assert.deepEqual(await page.evaluate(() => [document.activeElement.id, document.activeElement.selectionEnd]), ["ps-task", "Fix the flake".length], "Edit first line didn't select the first line");
-  const setTask = v => page.evaluate(v => { const t = document.getElementById("ps-task"); t.value = v; t.dispatchEvent(new Event("input")) }, v);
-  await setTask("Fix the flake\n\nmore detail");
-  assert.ok(await page.$(".sheet .perr"), "editing the details cleared the taken-name error");
-  assert.equal(await page.isDisabled("#ps-go"), true, "Start came back with the same taken name");
-  await setTask("Fix the flake");
-  await page.press("#ps-task", "End");
-  await page.type("#ps-task", " now");
-  assert.equal(await page.$(".sheet .perr"), null, "editing the title kept the stale error");
-  await page.press("#ps-task", "Enter");
-  await page.evaluate(() => window.mc.tasked({op: "new", arg: "widgets", ok: true, name: "plan-b", repo: "widgets"}));
-  assert.equal(await sheet(page), null);
-  assert.equal(await page.evaluate(() => localStorage.getItem("taskDraft")), "");
-  assert.match(await page.textContent(".toast"), /Task started\s*plan-b · widgets/);
-  assert.equal((await posts(page, "basement")).length, 0, "it went to the Basement by itself");
-  await page.evaluate(s => window.mc.update(s), SNAP);  // the next scan brings the new workspace in: before it, the toast's Open in Basement has no path to send (pre-existing gap)
-  await page.click(".toast button:has-text('Open in Basement')");
-  assert.deepEqual((await posts(page, "basement")).map(m => m.path), ["/w/plan-b"]);
-  assert.equal(await page.$(".toast"), null);
-});
-
-test("an ambiguous goal pauses: chips answer preflight's questions, then the same task goes again with them; Start anyway forces it; an edit re-asks", async page => {
-  await newTask(page);
-  await page.selectOption("#ps-repo", "widgets");
-  await page.fill("#ps-task", "make it better");
-  await page.press("#ps-task", "Enter");
-  const Q = {op: "new", arg: "widgets", paused: true, p_ambiguous: 0.9, questions: [
-    {id: "done", q: "What does done look like?", options: ["A draft PR with tests", "A working prototype I can try"]},
-    {id: "scope", q: "How far should it go?", options: ["The smallest change that works", "Investigate and report back first"]}]};
-  await page.evaluate(q => window.mc.tasked(q), Q);
-  assert.ok(await sheet(page), "the sheet closed on a pause");
-  assert.match(await page.textContent("#ps-ask"), /Two questions before it starts.*90% sure/);
-  assert.equal(await page.isDisabled("#ps-go"), true, "Start was live with nothing answered");
-  assert.match(await page.textContent("#ps-go"), /Start with answers/);
-  assert.equal(await page.evaluate(() => document.activeElement.textContent), "A draft PR with tests", "the first chip doesn't have the focus");
-  await page.click("#ps-ask button:has-text('A working prototype I can try')");
-  assert.equal(await page.getAttribute("#ps-ask button:has-text('A working prototype I can try')", "aria-pressed"), "true");
-  assert.equal(await page.isDisabled("#ps-go"), true, "one of two answered is enough");
-  await page.fill("#ps-ask input[aria-label^='How far']", "Only the retry path");
-  await page.click("#ps-go");
-  const n = (await posts(page, "task")).filter(m => m.op === "new");
-  assert.equal(n.length, 2);
-  assert.deepEqual(JSON.parse(n[1].text).answers, {done: "A working prototype I can try", scope: "Only the retry path"});
-  await page.evaluate(q => window.mc.tasked(q), Q);  // asked again (say the other window sent it): Start anyway
-  await page.click("#ps-anyway");
-  const f = (await posts(page, "task")).filter(m => m.op === "new");
-  assert.equal(JSON.parse(f[2].text).force, true); assert.equal(JSON.parse(f[2].text).answers, undefined);
-  await page.evaluate(q => window.mc.tasked(q), Q);
-  await page.type("#ps-task", " now");  // a changed goal: its questions go, and it's judged afresh
-  assert.equal(await page.$("#ps-ask"), null); assert.equal(await page.$("#ps-anyway"), null);
-  assert.match(await page.textContent("#ps-go"), /^Start task/);
-  await page.press("#ps-task", "Enter");
-  const g = (await posts(page, "task")).filter(m => m.op === "new");
-  assert.equal(g.length, 4); assert.equal(JSON.parse(g[3].text).answers, undefined);
-  await page.keyboard.press("Escape");
-  await page.evaluate(q => window.mc.tasked(q), Q);  // the sheet closed before the pause came back: the toast says so
-  assert.match(await page.textContent(".toast"), /question about the goal first/);
+  assert.equal((await page.$$("#bar button[aria-label='New task']")).length, 0, "the bar has a New task button again");
+  await page.evaluate(s => window.mc.update({...s, pucks: []}), SNAP);
+  await page.keyboard.press("n");
+  await page.evaluate(() => window.mc.glance("task"));
+  assert.deepEqual([!!(await page.$(".sheet[aria-label='New task']")), !!(await page.$(".sheetbg")), (await posts(page, "task")).length], [false, false, 0], "something still opens New task");
   assert.deepEqual(page._errs, []);
-});
-
-test("a preflight reply for an edited task cannot clear the new goal", async page => {
-  await newTask(page);
-  await page.selectOption("#ps-repo", "widgets");
-  await page.fill("#ps-task", "make it better");
-  await page.press("#ps-task", "Enter");
-  await page.fill("#ps-task", "build something different");
-  await page.evaluate(() => window.mc.tasked({op: "new", arg: "widgets", paused: true, questions: [
-    {id: "done", q: "What does done look like?", options: ["A draft PR with tests"]}]}));
-  assert.equal(await page.$("#ps-ask"), null);
-  assert.equal(await page.isDisabled("#ps-go"), false);
-  await page.click("#ps-go");
-  const started = (await posts(page, "task")).filter(m => m.op === "new");
-  assert.equal(started.length, 2);
-  assert.equal(JSON.parse(started[1].text).text, "build something different");
-  assert.equal(JSON.parse(started[1].text).answers, undefined);
-});
-
-test("a completed earlier task preserves a newly edited draft and keeps its error off the new goal", async page => {
-  await newTask(page);
-  await page.selectOption("#ps-repo", "widgets");
-  await page.fill("#ps-task", "Task A");
-  await page.press("#ps-task", "Enter");
-  await page.fill("#ps-task", "Task B");
-  await page.evaluate(() => window.mc.tasked({op: "new", arg: "widgets", ok: true, name: "task-a", repo: "widgets"}));
-  assert.ok(await sheet(page));
-  assert.equal(await page.inputValue("#ps-task"), "Task B");
-  assert.equal(await page.evaluate(() => localStorage.getItem("taskDraft")), "Task B");
-  assert.match(await page.textContent(".toast"), /Task started.*task-a/);
-  await page.press("#ps-task", "Enter");
-  await page.fill("#ps-task", "Task C");
-  await page.evaluate(() => window.mc.tasked({op: "new", arg: "widgets", error: "workspace task-b already exists"}));
-  assert.ok(await sheet(page));
-  assert.equal(await page.inputValue("#ps-task"), "Task C");
-  assert.equal(await page.$("#ps-err"), null);
-  assert.equal(await page.isDisabled("#ps-go"), false);
-});
-
-test("a late reply preserves edited attachments, and Reopen keeps the current sheet", async page => {
-  await newTask(page);
-  await page.selectOption("#ps-repo", "widgets");
-  await page.fill("#ps-task", "Task A");
-  await page.press("#ps-task", "Enter");
-  await page.setInputFiles(".tdrop input[type=file]", {name: "later.txt", mimeType: "text/plain", buffer: Buffer.from("later")});
-  await page.waitForSelector(".tfile");
-  await page.evaluate(() => window.mc.tasked({op: "new", arg: "widgets", ok: true, name: "task-a", repo: "widgets"}));
-  assert.ok(await sheet(page));
-  assert.deepEqual(await page.$$eval(".tfile .mono", e => e.map(x => x.textContent)), ["later.txt"]);
-  await page.waitForFunction(() => !document.getElementById("ps-go").disabled);
-  await page.press("#ps-task", "Enter");
-  await page.fill("#ps-task", "Task B");
-  await page.evaluate(() => window.mc.tasked({op: "new", arg: "widgets", error: "old task failed"}));
-  await page.locator(".toast button:has-text('Reopen')").focus();
-  await page.keyboard.press("Enter");
-  assert.ok(await sheet(page));
-  assert.equal(await page.inputValue("#ps-task"), "Task B");
-  assert.deepEqual(await page.$$eval(".tfile .mono", e => e.map(x => x.textContent)), ["later.txt"]);
-});
-
-test("a selected file counts as an edit before its reader finishes", async page => {
-  await newTask(page);
-  await page.selectOption("#ps-repo", "widgets");
-  await page.fill("#ps-task", "Task A");
-  await page.evaluate(() => { window.__reads = []; window.FileReader = class {
-    readAsDataURL(){ this.result = "data:text/plain;base64,bGF0ZXI="; window.__reads.push(this) }
-  } });
-  await page.setInputFiles(".tdrop input[type=file]", {name: "before.txt", mimeType: "text/plain", buffer: Buffer.from("before")});
-  assert.equal(await page.isDisabled("#ps-go"), true, "a pending read was omitted from a submitted task");
-  await page.evaluate(() => window.__reads[0].onload());
-  assert.equal(await page.isDisabled("#ps-go"), false);
-  await page.press("#ps-task", "Enter");
-  await page.setInputFiles(".tdrop input[type=file]", {name: "later.txt", mimeType: "text/plain", buffer: Buffer.from("later")});
-  await page.evaluate(() => window.mc.tasked({op: "new", arg: "widgets", ok: true, name: "task-a", repo: "widgets"}));
-  assert.ok(await sheet(page), "success closed a sheet with a selected file still loading");
-  await page.evaluate(() => window.__reads[1].onload());
-  assert.deepEqual(await page.$$eval(".tfile .mono", e => e.map(x => x.textContent)), ["before.txt", "later.txt"]);
-});
-
-test("a failed file read stays visible until removed and cannot trigger task Retry", async page => {
-  await newTask(page);
-  await page.selectOption("#ps-repo", "widgets");
-  await page.fill("#ps-task", "Task A");
-  await page.evaluate(() => { window.__reads = []; window.FileReader = class {
-    readAsDataURL(){ this.result = "data:text/plain;base64,b2s="; window.__reads.push(this) }
-  } });
-  await page.setInputFiles(".tdrop input[type=file]", {name: "broken.txt", mimeType: "text/plain", buffer: Buffer.from("bad")});
-  await page.evaluate(() => window.__reads[0].onerror());
-  assert.match(await page.textContent(".perr"), /Couldn't read broken.txt.*Remove it and choose it again/);
-  assert.equal(await page.$("#ps-retry"), null);
-  assert.equal(await page.isDisabled("#ps-go"), true);
-  await page.setInputFiles(".tdrop input[type=file]", {name: "replacement.txt", mimeType: "text/plain", buffer: Buffer.from("ok")});
-  assert.match(await page.textContent(".perr"), /broken.txt/);
-  assert.equal(await page.isDisabled("#ps-go"), true);
-  await page.evaluate(() => window.__reads[1].onload());
-  assert.equal(await page.isDisabled("#ps-go"), true, "one replacement silently cleared the failed entry");
-  await page.click("button[aria-label='Remove broken.txt']");
-  assert.equal(await page.isDisabled("#ps-go"), false);
-  assert.deepEqual(await page.$$eval(".tfile .mono", e => e.map(x => x.textContent)), ["replacement.txt"]);
-});
-
-test("multiple failed reads remain visible, and a removed reader cannot revive an error", async page => {
-  await newTask(page);
-  await page.selectOption("#ps-repo", "widgets");
-  await page.fill("#ps-task", "Task A");
-  await page.evaluate(() => { window.__reads = []; window.FileReader = class {
-    readAsDataURL(){ this.result = "data:text/plain;base64,b2s="; window.__reads.push(this) }
-  } });
-  await page.setInputFiles(".tdrop input[type=file]", [
-    {name: "bad-a.txt", mimeType: "text/plain", buffer: Buffer.from("a")},
-    {name: "bad-b.txt", mimeType: "text/plain", buffer: Buffer.from("b")}]);
-  await page.evaluate(() => window.__reads[0].onerror());
-  await page.setInputFiles(".tdrop input[type=file]", {name: "replacement.txt", mimeType: "text/plain", buffer: Buffer.from("ok")});
-  await page.evaluate(() => window.__reads[2].onload());
-  assert.equal(await page.isDisabled("#ps-go"), true);
-  assert.match(await page.textContent(".perr"), /bad-a.txt/);
-  await page.click("button[aria-label='Remove bad-a.txt']");
-  assert.equal(await page.isDisabled("#ps-go"), true, "the second unread file was omitted");
-  await page.click("button[aria-label='Remove bad-b.txt']");
-  await page.evaluate(() => window.__reads[1].onerror());
-  assert.equal(await page.$(".perr"), null);
-  assert.equal(await page.isDisabled("#ps-go"), false);
-  assert.deepEqual(await page.$$eval(".tfile .mono", e => e.map(x => x.textContent)), ["replacement.txt"]);
-});
-
-test("with workspaces on the page, a failed start's Reopen still opens the sheet (the bar has no New task)", async page => {
-  await page.evaluate(() => window.mc.tasked({op: "new", arg: "widgets", error: "no space"}));
-  await page.click(".toast button:has-text('Reopen')");
-  assert.ok(await sheet(page), "Reopen didn't open the sheet");
-  assert.deepEqual((await posts(page, "task")).map(m => m.op), ["repos"]);
 });
 
 test("Basement on a workspace page carries its last agent (issue 157): the tooltip says attach or continue", async page => {
@@ -350,7 +80,7 @@ test("Basement on a workspace page carries its last agent (issue 157): the toolt
 });
 
 test("toast: the dismiss button closes it", async page => {
-  await page.evaluate(() => window.mc.tasked({op: "new", arg: "widgets", ok: true, name: "plan-b", repo: "widgets"}));
+  await page.evaluate(() => note("Merged !12 into main", "Squash"));
   await page.click(".toast button[aria-label='Dismiss']");
   assert.equal(await page.$(".toast"), null);
 });
@@ -620,28 +350,28 @@ test("card actions: errors keep their end, join, and time out at 5s; a late repl
   await page.evaluate(e => window.mc.merged({op: "signoff", path: "/w/plan-a", step: "deploy", error: e}), err);
   const shown = await page.textContent(".toast.bad .tmsg code");
   assert.ok(shown.endsWith("\nError: the real cause") && shown.startsWith("…"), "the error's tail (stderr's cause) was cut: " + shown.slice(-40));
-  await page.evaluate(() => { ui.task.done = null; clearTimeout(ui.task.t); ui.task.t = 0; note("Didn't merge", "y", true) });
-  assert.notEqual(await page.evaluate(() => ui.task.t), 0, "an error toast has no timer (DESIGN.md §10.14: toasts are timed)");
+  await page.evaluate(() => { ui.toast.done = null; clearTimeout(ui.toast.t); ui.toast.t = 0; note("Didn't merge", "y", true) });
+  assert.notEqual(await page.evaluate(() => ui.toast.t), 0, "an error toast has no timer (DESIGN.md §10.14: toasts are timed)");
   await page.evaluate(() => { const st = window.setTimeout; window.__ms = []; window.setTimeout = (f, ms) => { window.__ms.push(ms); return st(f, ms) }; note("Didn't merge", "z", true); window.setTimeout = st });
   assert.ok((await page.evaluate(() => window.__ms)).includes(5000), "a close-only toast isn't 5s (DESIGN.md §10.14)");
   // due while hovered (or focused): it waits; render() rebuilding the toast mustn't strand it either
-  await page.evaluate(() => { ui.task.done = null; note("Didn't merge", "h", true) });
+  await page.evaluate(() => { ui.toast.done = null; note("Didn't merge", "h", true) });
   await page.hover(".toast .tmsg");
   await page.evaluate(() => new Promise(r => { toastTimer(10); render(); setTimeout(r, 120) }));
   assert.equal(await page.textContent(".toast.bad .tmsg b"), "Didn't merge", "the toast went while it was being read");
   await page.mouse.move(5, 5);  // its whole time again once let go: the fake-clock toast test checks that
   await page.waitForFunction(() => !document.querySelector(".toast"), null, {timeout: 3000});
-  await page.evaluate(() => { ui.task.done = null; note("Didn't merge", "y", true) });
+  await page.evaluate(() => { ui.toast.done = null; note("Didn't merge", "y", true) });
   await page.evaluate(() => note("Merged", "Squash"));
   assert.equal(await page.textContent(".toast.bad .tmsg b"), "Didn't merge", "a success covered the error");
   await page.evaluate(() => note("Deploy didn't finish", "exit 2", true));
   assert.equal(await page.textContent(".toast.bad .tmsg b"), "2 actions failed", "a second error replaced the first");
   assert.equal(await page.textContent(".toast.bad .tmsg code"), "Didn't merge: y\nDeploy didn't finish: exit 2");
-  await page.evaluate(() => { ui.task.done = null; act({name: "plan-b", path: "/w/café-ü", sig: "x"}, "f", {cmd: "merge", path: "/w/café-ü"}) });
+  await page.evaluate(() => { ui.toast.done = null; act({name: "plan-b", path: "/w/café-ü", sig: "x"}, "f", {cmd: "merge", path: "/w/café-ü"}) });
   assert.deepEqual(await page.evaluate(() => Object.keys(ui.acting)), ["plan-b"], "a path the app's \\w accepts (Unicode letters) was refused");
   await page.evaluate(() => { delete ui.acting["plan-b"]; render() });
   // a reply after the action was given up on (ACT_LOST): the error still reaches the toast
-  await page.evaluate(() => { ui.task.done = null; window.mc.merged({path: "/w/plan-a", error: "409: already merged"}) });
+  await page.evaluate(() => { ui.toast.done = null; window.mc.merged({path: "/w/plan-a", error: "409: already merged"}) });
   assert.equal(await page.textContent(".toast.bad .tmsg b"), "Didn't merge");
   // the rescan the action asks for fails: settle() waits a minute before asking again
   await page.evaluate(() => { document.body.append(hoverCard(puckOf("plan-a"))) });
@@ -653,36 +383,17 @@ test("card actions: errors keep their end, join, and time out at 5s; a late repl
   assert.equal((await posts(page, "rescan")).length, asked, "a failed rescan is re-asked on every stream update");
   // a move whose prompt rendered empty: the app ignores it (no reply), so its hex mustn't wait on one
   await page.evaluate(() => { delete ui.acting["plan-a"]; const p = puckOf("plan-a"); p.moves = [{kind: "ci", prompt: "", own: true, repo: "widgets"}]; document.body.append(hoverCard(p)) });
-  await page.evaluate(() => { ui.task.done = null; render() });
+  await page.evaluate(() => { ui.toast.done = null; render() });
   await page.click("#hcard .mv .go");
   assert.deepEqual(await page.evaluate(() => Object.keys(ui.acting)), []);
   assert.equal((await posts(page, "run")).length, 0);
   assert.equal(await page.textContent(".toast.bad .tmsg code"), "This step has no prompt yet.", "a dead button: nothing says why");
-  // a New task's success doesn't cover a card's error (the new workspace is ringed on the map anyway)
-  await page.evaluate(() => { ui.task.fresh = null; const st = window.setTimeout; window.__ms = []; window.setTimeout = (f, ms) => { window.__ms.push(ms); return st(f, ms) };
-    tasked({op: "new", name: "t1", repo: "widgets"}); window.setTimeout = st });
-  assert.equal(await page.textContent(".toast.bad .tmsg b"), "The agent didn't start");
-  assert.ok((await page.evaluate(() => window.__ms)).includes(5000) && !(await page.evaluate(() => window.__ms)).includes(12000), "the kept card toast went to 12s");
-  await page.click(".toast .btn.x");
-  assert.equal(await page.evaluate(() => ui.task.fresh), null, "the task's ring outlives the toast it was under");
-  await page.evaluate(() => { ui.task.done = {name: "t2", repo: "widgets"}; ui.task.fresh = "t2"; toastTimer(300); render() });
-  await page.click(".toast .btn.pri");  // Open in Basement: the toast's timer and ring go with it, so the timer can't clear a later task's ring
-  assert.equal(await page.evaluate(() => ui.task.fresh), null, "Open in Basement left the task's ring on");
-  await page.mouse.move(5, 5);
-  await page.evaluate(() => { ui.task.fresh = "t3" });
-  await page.evaluate(() => new Promise(r => setTimeout(r, 1500)));
-  assert.equal(await page.evaluate(() => ui.task.fresh), "t3", "a dismissed toast's timer cleared a later task's ring");
-  // a New task error up: a card's outcome replaces it (as before), never joins it as "undefined: …"
-  await page.evaluate(() => { ui.task.done = {error: "repo gone"}; note("Merged !12 into main", "Squash") });
-  assert.equal(await page.textContent(".toast .tmsg b"), "Merged !12 into main", "a New task error swallowed a card's success");
-  await page.evaluate(() => { ui.task.done = {error: "repo gone"}; note("Didn't merge !12", "405", true) });
-  assert.equal(await page.textContent(".toast.bad .tmsg b"), "Didn't merge !12");
   // joined errors keep each one's title: a long first one is cut to its own end, not cut off by the second
-  await page.evaluate(() => { ui.task.done = null; note("Deploy didn't finish", "x".repeat(900) + " real cause", true); note("Didn't merge !12", "405", true) });
+  await page.evaluate(() => { ui.toast.done = null; note("Deploy didn't finish", "x".repeat(900) + " real cause", true); note("Didn't merge !12", "405", true) });
   const joined = await page.textContent(".toast.bad .tmsg code");
   assert.ok(joined.startsWith("Deploy didn't finish: …") && joined.includes(" real cause\nDidn't merge !12: 405"), joined.slice(0, 40));
   // its state moves while the action runs (the agent stopped): that isn't the result, so the reply's sig is the baseline
-  await page.evaluate(() => { ui.task.done = null; ui.rescanFail = 0; const p = puckOf("plan-a"); p.moves = [{kind: "signoff", step: "deploy", run: "make deploy"}]; hideCard(); document.body.append(hoverCard(p)) });
+  await page.evaluate(() => { ui.toast.done = null; ui.rescanFail = 0; const p = puckOf("plan-a"); p.moves = [{kind: "signoff", step: "deploy", run: "make deploy"}]; hideCard(); document.body.append(hoverCard(p)) });
   await page.click("#hcard .mg .go");
   snap.pucks[0].sig = "e2";
   await page.evaluate(s => window.mc.update({...s, ts: Math.floor(Date.now() / 1000)}), snap);
@@ -1354,7 +1065,7 @@ test("full send twins: a hand-over goes to the copy working on the PR, never a p
   const parkedFirst = {...parkedMac, state: "needs"};  // the stack sorts the more urgent first: the parked twin before its working one
   for (const [how, mac, want] of [["click", {}, ["devbox", "local"]], ["drop", {}, ["devbox", "local"]], ["click", parkedMac, ["devbox"]], ["drop", parkedMac, ["devbox"]],
     ["click", parkedFirst, ["devbox"]], ["drop", parkedFirst, ["devbox"]]]) {
-    await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; ui.task.done = null; window.__posts = []; ui.showParked = true; mc.update(s); render() }, {...twins(false, false, "", {mr: {iid: 441, ref: "#441", title: "Gamma"}, ...mac}), scanned: ++scans});
+    await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; ui.toast.done = null; window.__posts = []; ui.showParked = true; mc.update(s); render() }, {...twins(false, false, "", {mr: {iid: 441, ref: "#441", title: "Gamma"}, ...mac}), scanned: ++scans});
     assert.deepEqual(await page.evaluate(() => dkAt(document.querySelector("#main .fan .hub")).members.map(p => p._runHost)), mac.state === "needs" ? ["local", "devbox"] : ["devbox", "local"], "the stack's order isn't the case's");
     if (how === "click") await page.click("#main .fan .hub", {modifiers: ["Meta"]}); else { await fsDrag(page, "#main .fan .hub"); await page.mouse.up() }
     assert.deepEqual((await posts(page, "fullsend")).map(m => m.host).sort(), want, `a ${how} on the twins' stack (${mac.hidden ? `one parked, ${mac.state}` : "both working"}) went to the wrong copies`);
@@ -2313,7 +2024,7 @@ test("widgets: a small text tile offers More only when its text is cut, and More
 
 test("toast: it floats over the map, which keeps its size", async page => {
   const h0 = await page.evaluate(() => document.getElementById("main").clientHeight);
-  await page.evaluate(() => window.mc.tasked({op: "new", arg: "widgets", ok: true, name: "plan-b", repo: "widgets"}));
+  await page.evaluate(() => note("Merged !12 into main", "Squash"));
   assert.ok(await page.$(".toast"));
   assert.equal(await page.evaluate(() => document.getElementById("main").clientHeight), h0, "the toast took a row from the map");
 });
@@ -2333,16 +2044,16 @@ test("drag: the map stays put, and the drop lands where the dock rail is drawn",
   assert.deepEqual(await page.evaluate(() => ui.dock.map(x => x.key)), ["plan-b"]);
 });
 
-test("toast: hovering it holds the 12s timer, leaving restarts it", async page => {
+test("toast: hovering it holds the 5s timer, leaving restarts it", async page => {
   await page.clock.install();
-  await page.evaluate(() => window.mc.tasked({op: "new", arg: "widgets", ok: true, name: "plan-b", repo: "widgets"}));
+  await page.evaluate(() => note("Merged !12 into main", "Squash"));
   await page.hover(".toast");
   await page.clock.fastForward(20000);
   assert.ok(await page.$(".toast"), "the toast left while hovered");
   await page.mouse.move(5, 300);
-  await page.clock.runFor(2000);  // the 1s re-check sees it let go: it gets its whole 12s again, not dismissal
+  await page.clock.runFor(2000);  // the 1s re-check sees it let go: it gets its whole 5s again, not dismissal
   assert.ok(await page.$(".toast"), "let go after reading, the toast went at the next re-check");
-  await page.clock.runFor(12000);
+  await page.clock.runFor(5000);
   assert.equal(await page.$(".toast"), null);
 });
 
@@ -2381,7 +2092,7 @@ test("list: Enter or Space on a row opens it; Enter on its Answer button doesn't
   assert.notEqual(await page.evaluate(() => ui.page && ui.page.name), "plan-a");
 });
 
-test("menu bar glance: a count opens the list filtered to it, its chip clears it; task opens New task; unknown keys do nothing", async page => {
+test("menu bar glance: a count opens the list filtered to it, its chip clears it; unknown keys (task, gone with New task) do nothing", async page => {
   await page.evaluate(s => {
     const merge = JSON.parse(JSON.stringify(s.pucks[1])); Object.assign(merge, {name: "plan-m", path: "/w/plan-m", state: "raised", step: "merge", sig: "m"});
     merge.agent.state = "idle"; mc.update({...s, pucks: [...s.pucks, merge]});
@@ -2406,19 +2117,19 @@ test("menu bar glance: a count opens the list filtered to it, its chip clears it
   await page.click(".lchip[aria-pressed=true]");
   assert.equal(await page.evaluate(() => ui.listOnly), null, "its chip clears it");
   assert.equal((await rows()).length, 3);
-  await page.evaluate(() => mc.glance("bogus"));
-  assert.equal(await page.evaluate(() => ui.listOnly), null);
-  await page.evaluate(r => { ui.answering = "plan-a"; render(); mc.glance("task"); mc.tasked(r) }, REPOS);
-  assert.ok(await sheet(page), "New task's sheet opens even if an Answer sheet was up");
-  await page.evaluate(() => mc.glance("you"));
-  assert.equal(await sheet(page), null, "a glance filter closes an open New task sheet");
+  for (const k of ["bogus", "task"]) {
+    await page.evaluate(k => mc.glance(k), k);
+    assert.equal(await page.evaluate(() => ui.listOnly), null, k);
+  }
+  assert.equal(await page.$(".sheetbg"), null, "glance(task) opened a sheet");
   assert.deepEqual(page._errs, []);
 });
 
-test("empty: no workspaces at all starts a task; a filter that hides them all offers Clear filters", async page => {
+test("empty: no workspaces at all points at Chief (no button); a filter that hides them all offers Clear filters", async page => {
   await page.evaluate(s => window.mc.update({...s, pucks: []}), SNAP);
   assert.equal(await page.isDisabled("#bar .seg button >> nth=0"), true, "nothing to switch between");
-  assert.equal(await page.isVisible("#main .empty button:has-text('New task')"), true);
+  assert.equal(await page.$("#main .empty button"), null, "the empty page still has a New task button");
+  assert.match(await page.textContent("#main .empty .ep"), /^Ask Chief in the chat to start a task/);
   await page.evaluate(s => { window.mc.update(s); ui.paths = ["/nowhere"]; render() }, SNAP);
   await page.click("#main .empty button:has-text('Clear filters')");
   assert.equal(await page.evaluate(() => ui.paths), null);
@@ -5117,19 +4828,15 @@ test("working rings spin across Center hexes, legends, and pills, and stop under
   assert.ok(reduced.length >= 2 && reduced.every(n => n === "none"), `expected all working rings stopped under reduced motion, got ${reduced}`);
 });
 
-test("Center command palette trigger (#pal-btn), ⌘J / ⌘⇧P forwarding, and mc.paletteAction hooks", async page => {
+test("Center command palette: no bar button, ⌘J / ⌘⇧P forwarding, and mc.paletteAction hooks", async page => {
   await page.evaluate(s => window.mc.update(s), SNAP);
-  const btn = await page.$("#pal-btn");
-  assert.ok(btn, "top bar renders #pal-btn trigger");
-  assert.equal(await page.$eval("#pal-btn", el => el.getAttribute("onclick")), null, "no inline onclick attribute (CSP)");
-  assert.ok(await page.$("#pal-btn svg[data-icon='search']"), "uses dsIconHTML search glyph");
-  assert.match(await page.textContent("#pal-btn"), /⌘J/);
+  assert.equal(await page.$("#pal-btn"), null, "the top bar still has the ⌘J button");
 
-  await page.click("#pal-btn");
   await page.keyboard.press("Meta+j");
   await page.keyboard.press("Meta+Shift+p");
   const palPosts = await posts(page, "palette");
-  assert.deepEqual(palPosts.map(m => m.mode), ["jump", "jump", "actions"], "Center forwards #pal-btn, ⌘J, and ⌘⇧P to Swift");
+  assert.deepEqual(palPosts.map(m => m.mode), ["jump", "actions"], "Center forwards ⌘J and ⌘⇧P to Swift");
+  assert.equal(await page.evaluate(() => window.mc.paletteAction("newTask")), false, "the palette's New task… is gone");
 
   assert.equal(await page.evaluate(() => window.mc.paletteAction("view", "list")), true);
   assert.equal(await page.evaluate(() => ui.view), "list", "paletteAction switches Center to List view");
