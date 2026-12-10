@@ -224,19 +224,25 @@ test("shortcuts stay out of inputs, textareas, contenteditable and open dialogs"
   await page.focus("#ce"); await page.keyboard.type("jn?");
   assert.deepEqual([await page.$(".sheetbg"), await page.$(".kdlg")], [null, null], "a key typed in contenteditable acted");
   await page.evaluate(() => document.getElementById("ce").remove());
+  await page.keyboard.press("j"); assert.equal((await active(page)).name, "auth-login");  // a ringed workspace: a key that leaks past a dialog acts on it
   await page.keyboard.press("?"); assert.ok(await page.$(".kdlg"), "? didn't open the shortcuts sheet");
-  await page.keyboard.press("j"); await page.keyboard.press("?");
+  for (const k of ["j", "b", "g"]) {
+    await page.keyboard.press(k);
+    assert.deepEqual([await page.evaluate(() => !!document.activeElement.closest(".kdlg")), await page.$("#kgoal"), (await posts(page, "basement")).length],
+      [true, null, 0], `${k} acted over the shortcuts sheet`);
+  }
+  await page.keyboard.press("?");
   assert.equal(await page.$(".kdlg"), null, "? didn't close the shortcuts sheet");
   await page.click("#stats-btn"); assert.ok(await page.$("#stats .sheet"), "the Stats sheet didn't open");  // #285's sheet is a dialog too
-  for (const k of ["?", "n", "j"]) {
+  for (const k of ["?", "b", "j"]) {
     await page.keyboard.press(k);
-    assert.deepEqual([await taskOpen(page), await page.$(".kdlg"), (await active(page)).name], [null, null, null], `${k} acted over Stats`);
+    assert.deepEqual([await page.$(".kdlg"), (await active(page)).name, (await posts(page, "basement")).length], [null, null, 0], `${k} acted over Stats`);
   }
   await page.keyboard.press("Escape"); assert.equal(await page.$("#stats"), null, "Esc didn't close Stats");
   await page.keyboard.press("Meta+Shift+U"); await page.waitForSelector("#dq");  // #281's Decision Queue: its j/k/b are its own
-  for (const k of ["?", "n", "g"]) {
+  for (const k of ["?", "g"]) {
     await page.keyboard.press(k);
-    assert.deepEqual([await taskOpen(page), await page.$(".kdlg"), (await posts(page, "goal")).length], [null, null, 0], `${k} acted over the Decision Queue`);
+    assert.deepEqual([await page.$(".kdlg"), await page.$("#kgoal")], [null, null], `${k} acted over the Decision Queue`);
   }
   assert.equal(await page.evaluate(() => inDialog()), true, "the open queue doesn't count as a dialog");
   await page.keyboard.press("Escape"); assert.equal(await page.$("#dq"), null, "Esc didn't close the queue");

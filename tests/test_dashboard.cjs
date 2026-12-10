@@ -58,7 +58,7 @@ test("the Plan view is gone: Build is the only view; nothing opens a New task sh
   assert.equal((await page.$$("#bar button[aria-label='New task']")).length, 0, "the bar has a New task button again");
   await page.evaluate(s => window.mc.update({...s, pucks: []}), SNAP);
   await page.keyboard.press("n");
-  assert.equal(await page.evaluate(() => [window.mc.paletteAction("newTask"), typeof window.mc.tasked, typeof taskSheet]).then(JSON.stringify), JSON.stringify([false, "undefined", "undefined"]));
+  assert.equal(await page.evaluate(() => window.mc.paletteAction("newTask")), false, "the palette's New task… still acts");
   await page.evaluate(() => window.mc.glance("task"));
   assert.deepEqual([await page.$(".sheet[aria-label='New task']"), await page.$(".sheetbg"), (await posts(page, "task")).length], [null, null, 0], "something still opens New task");
   assert.deepEqual(page._errs, []);

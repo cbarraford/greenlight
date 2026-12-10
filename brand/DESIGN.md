@@ -213,7 +213,6 @@ This is everything the redesign touches, taken from a full read of the code. Eac
 | List view | `.list` 380–426 | §10.8 row |
 | Workspace page | `.wp` 475–529: hero, now panel, lifecycle rail, insights tiles, MR facts, activity | §10.10 lifecycle, §10.7 |
 | Answer and ping boxes, answer sheet | 531–571 | §10.15 sheet, §10.4 input |
-| New-task sheet | 572–610 | §10.15 |
 | All-output overlay | `#aout` 171–187 | §10.16 log |
 | Hover card | `#hcard` 294–348 | §10.13 |
 | Context dock and park rail | `#dock`, `#park` 258–293 | §10.9 |

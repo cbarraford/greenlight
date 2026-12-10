@@ -1021,12 +1021,12 @@ body:has(>main.ov){background:var(--canvas)}
 .toast{position:fixed;left:50%;transform:translateX(-50%);z-index:90;display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-2) var(--sp-3);width:max-content;max-width:min(560px,calc(100vw - 32px));padding:var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-3);border-radius:var(--r-2);background:var(--text);color:var(--bg);box-shadow:var(--elev);font-size:var(--fs-3);animation:tin var(--t-base) var(--ease)}
 @keyframes tin{from{opacity:0;translate:0 8px}}
 @media (prefers-reduced-motion: reduce){.toast,.sheet,svg[data-icon="working"],#hcard .hf .gl.working,.spin,.rescan.on{animation:none}}
-.toast .tbadge{width:20px;height:20px;flex-shrink:0;display:flex;align-items:center;justify-content:center;color:inherit} .toast.bad .tbadge{color:inherit}
-.toast .tmsg{display:flex;flex-direction:column;gap:1px;flex:1 1 160px;min-width:0;line-height:var(--lh-2)} .toast .tmsg b{font-weight:600} .toast .tmsg>span{opacity:.75;font-size:var(--fs-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis} .toast.bad .tmsg>span{white-space:normal;overflow-wrap:anywhere} .toast .tmsg .mono{font-size:var(--fs-2)}
+.toast .tbadge{width:20px;height:20px;flex-shrink:0;display:flex;align-items:center;justify-content:center;color:inherit}
+.toast .tmsg{display:flex;flex-direction:column;gap:1px;flex:1 1 160px;min-width:0;line-height:var(--lh-2)} .toast .tmsg b{font-weight:600} .toast .tmsg>span{opacity:.75;font-size:var(--fs-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .toast .btn{flex-shrink:0;background:none;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--bg) 35%,transparent);color:inherit;font-size:var(--fs-2)} .toast .btn:hover:not(:disabled){background:color-mix(in srgb,var(--bg) 14%,transparent)}
 .toast.note .tmsg{flex-basis:auto} .toast.note code{font:var(--fs-2)/var(--lh-2) var(--mono);opacity:.75;white-space:pre-wrap;overflow-wrap:anywhere;max-height:12em;overflow:auto} /* only a ×: a short line must not wrap it under */
 .toast .btn.x{width:28px;padding:0;justify-content:center;box-shadow:none;opacity:.75} .toast .btn.x:hover{opacity:1}
-@media (max-width:520px){.toast .btn.x{order:2;align-self:flex-start} .toast .btn:not(.x){order:3;margin-left:var(--sp-6)}}
+@media (max-width:520px){.toast .btn.x{order:2;align-self:flex-start}}
 .sheet.stats{width:min(760px,100%);gap:var(--sp-4);font-variant-numeric:tabular-nums;outline:0}
 .stats h3{margin:0 0 var(--sp-2);font:var(--ds-type-label);color:var(--text2)} .stats .ssec{display:flex;flex-direction:column;gap:var(--sp-2)}
 .stats .stiles{display:flex;gap:var(--sp-3);flex-wrap:wrap} .stats .stile{flex:1 1 200px;display:flex;flex-direction:column;gap:var(--sp-1);padding:var(--sp-3);border-radius:var(--r-2);background:var(--fill)}
@@ -5808,7 +5808,7 @@ const inDialog = () => !!(ui.out || ui.answering || ui.stats || ui.dq.open || do
 function centerKeys(e){  // true: handled
   const k = e.key;
   if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing || isTyping(e.target) || inDialog()) return false;
-  const name = focusedWs(), lower = k.length === 1 ? k.toLowerCase() : k;
+  const name = focusedWs();
   if (k === "?") { e.preventDefault(); keysSheet(); return true }
   if (!ui.page && (k === "j" || k === "k" || ((k === "ArrowDown" || k === "ArrowUp") && (navName(document.activeElement) || document.activeElement === document.body)))) {
     if (navMove(k === "j" || k === "ArrowDown" ? 1 : -1)) { e.preventDefault(); return true }
@@ -6086,7 +6086,7 @@ window.mc = {
 document.addEventListener("keydown", e => {
   if (e.metaKey && e.shiftKey && e.key.toLowerCase() === "c") { e.preventDefault(); post({cmd: "toggleChat"}); return }  // if the menu's ⌘⇧C doesn't reach us
   if (ui.out) { if (e.key === "Escape") closeOut(true); return }  // All output covers everything: its keys are its own
-  if (centerKeys(e)) return;  // n, j/k, b a g, ?: never while typing or in a dialog (⌘N stays the menu's New Window)
+  if (centerKeys(e)) return;  // j/k, b a g, ?: never while typing or in a dialog (⌘N stays the menu's New Window)
   if (e.key === "Tab" && ui.stats && !ui.dq.open && !document.querySelector(".kdlg,.vzoom,#pp:not([hidden])")) { statsTrap(e); return }
   if (e.key === "Escape" && ui.stats) statsOpen(false);
   else if (e.key === "Escape" && document.getElementById("hcard")) hideCard();  // the card first: Esc again backs out

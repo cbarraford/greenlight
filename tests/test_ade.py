@@ -46,7 +46,7 @@ def test_t3_state_and_timestamp():
 
 
 def test_shim_repo_list_for_dash():
-    # shims answer `repo list` in Orca's shape, so dash.py's New task can list their repos
+    # shims answer `repo list` in Orca's shape, so dash.py task repos (Settings) can list their repos
     worktrees = [
         {"repoId": "/r/widgets", "projectId": "git:gitlab.com/acme/widgets"},
         {"repoId": "/r/widgets", "projectId": "git:gitlab.com/acme/widgets"},

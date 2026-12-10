@@ -652,7 +652,7 @@ def is_local(s):
 
 def local_first(repos):
     """repos (`orca repo list` rows, which carry no host) with this machine's checkouts first, so a pick by name or by
-    project (dash.py's New task, adopt.py) lands here when it can (#160). Unchanged under other ADEs (no hosts), and
+    project (dash.py task repos, adopt.py) lands here when it can (#160). Unchanged under other ADEs (no hosts), and
     when Orca can't say."""
     if not ade.is_orca():
         return list(repos)
@@ -881,12 +881,6 @@ def repo_prompt(project, kind):
     """The main checkout's .greenlight/prompts/<kind>.md when you trust its playbook, else None (behind the same gate)."""
     found = _repo_prompt_entry(project, kind)
     return found[1] if found else None
-
-
-def repo_prompt_file(project, kind):
-    """Path to the main checkout's trusted .greenlight/prompts/<kind>.md when present, else None."""
-    found = _repo_prompt_entry(project, kind)
-    return found[0] if found else None
 
 
 def warn_untrusted():

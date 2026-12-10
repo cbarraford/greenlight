@@ -382,7 +382,7 @@ def test_prompts_only_repo_still_flags_untrusted_on_scan(gl_home, git_repo):
     greenlight.UNTRUSTED.clear()
     assert greenlight.lifecycle_doc(str(only))["source"] == "default"
     assert str(only) not in greenlight.UNTRUSTED
-    assert greenlight.repo_prompt_file(str(only), "ci") == only / ".greenlight" / "prompts" / "ci.md"
+    assert greenlight.repo_prompt(str(only), "ci") == "custom ci"
 
 
 def test_seed_mains_recovers_after_miss_and_settings_prompt_uses_repo_default(repo, worktree):
@@ -398,7 +398,7 @@ def test_seed_mains_recovers_after_miss_and_settings_prompt_uses_repo_default(re
     assert dash.settings("prompt-get", "widgets/ci", "")["default"] == bundled
     trust.allow(str(repo))
     assert dash.settings("prompt-get", "widgets/ci", "")["default"] == "repo ci prompt for {mr}"
-    assert greenlight.repo_prompt_file("widgets", "ci") == repo / ".greenlight" / "prompts" / "ci.md"
+    assert greenlight.repo_prompt("widgets", "ci") == "repo ci prompt for {mr}"
 
 
 def test_saved_dispatch_fills_the_trusted_repo_prompt_from_a_cold_process(repo, worktree):

@@ -398,6 +398,12 @@ def test_tree_new_preflight_gates(lifestage_env):
         assert launches[0][2].startswith("make it better\n\nBefore you started I answered these:\n- How far should it go? Investigate and report back first")
         assert "lifestage.py selftest -- <the test command>" in launches[0][2]
         assert lifestage.record("preflight", {"path": "/w/new"})["answers"]
+        assert not lifestage.record("preflight", {"path": "/w/new"})["forced"]
+        # Start anyway: force reaches lifestage through dash's preflight(), so the same vague goal starts without asking
+        launches.clear()
+        out = dash.tree_new("/w/repo", {"name": "better", "goal": "make it better", "agent": True, "force": True})
+        assert out["ok"] and len(launches) == 1, out
+        assert lifestage.record("preflight", {"path": "/w/new"})["forced"]
 
 
 def test_tree_new_starts_default_harness_in_basement_preserving_goal_newlines(monkeypatch):
