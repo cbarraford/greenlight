@@ -223,9 +223,10 @@ def test_untracked_diff_matches_git_no_index(tmp_path):
     (wt / "ff.c").write_bytes(b"a\x0cb\nc\r\nd\u2028e".replace(b"\\u2028", "\u2028".encode()))
     (wt / "one.txt").write_text("x\n")
     for rel in ("link", "run.sh", "ff.c", "one.txt"):
-        git = subprocess.run(["git", "diff", "--no-index", "--numstat", "--", "/dev/null", rel], cwd=wt,
+        git = subprocess.run(["git", "-c", "core.autocrlf=false", "diff", "--no-index", "--numstat", "--", "/dev/null", rel], cwd=wt,
                              capture_output=True, text=True).stdout.split("\t")[:2]
-        patch = subprocess.run(["git", "diff", "--no-index", "--", "/dev/null", rel], cwd=wt, capture_output=True).stdout
+        patch = subprocess.run(["git", "-c", "core.autocrlf=false", "diff", "--no-index", "--", "/dev/null", rel], cwd=wt, capture_output=True).stdout
+        # core.autocrlf off: a Mac's global `input` would show git's \r\n as \n (the raw bytes are what's compared)
         want = [ln for ln in patch.decode().splitlines(keepends=True) if not ln.startswith("index ")]
         want[0] = f"diff --git a/{rel} b/{rel}\n"  # git names the /dev/null side a/<rel> too, but spell it out
         a, d, got = dash._untracked_diff(wt, rel, True)
