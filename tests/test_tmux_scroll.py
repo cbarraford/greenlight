@@ -315,6 +315,27 @@ def test_a_released_selection_stays_till_a_click_or_a_key_and_the_wheel_leaves_i
     assert pane.tmux("capture-pane", "-p", "-t", "s1").splitlines()[-2:] == ["hi", "$"], "the key reached the shell"
 
 
+def test_greenlight_s_own_send_gets_through_a_kept_selection(pane, tmp_path, monkeypatch):
+    # copy-mode's keys would eat ade_basement.send's Enter (emacs: unbound; vi: copy-pipe-and-cancel) or a menu pick
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import ade_basement
+
+    monkeypatch.setattr(ade_basement, "TMUX_SOCKET", pane.sock)
+    handle = pane.fmt("#{pane_id}")
+    for text, enter in (("echo sent-brief", True), ("x", False)):
+        pane.send(b"clear; seq 1 300\r", 1.0)
+        pane.send(press(1, 5) + drag(3, 6) + drag(3, 8))
+        pane.send(release(3, 8))
+        assert pane.fmt("#{pane_in_mode} #{selection_present}") == "1 1", "kept"
+        ade_basement.send(handle, text, enter)
+        pane.pump(0.8)
+        assert pane.fmt("#{pane_in_mode}") == "0", "the send left copy-mode first"
+        shown = pane.tmux("capture-pane", "-p", "-t", "s1")
+        assert ("sent-brief\n$" in shown) if enter else shown.rstrip().endswith("$ x"), shown[-200:]
+        pane.send(b"\x15")  # ⌃U: the menu pick's x off the line
+
+
 BADGE = re.compile(rb"\[\d+/\d+\]")  # copy-mode's position indicator, top right
 
 

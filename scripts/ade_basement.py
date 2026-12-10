@@ -761,6 +761,8 @@ def read(handle, limit):
 
 
 def send(handle, text, enter):
+    # copy-mode's keys would eat the Enter or a menu pick: a selection the Basement keeps after a drag, or a wheel into the history
+    tmux("if", "-F", "-t", handle, "#{==:#{pane_mode},copy-mode}", "send -X cancel")
     if enter:  # a bracketed paste keeps a multi-line brief one message; then Enter submits it
         buf, exe, override = f"gl-{secrets.token_hex(4)}", tmux_bin(), bins.configured("tmux")
         try:

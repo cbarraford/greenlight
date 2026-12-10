@@ -2096,7 +2096,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         // tmux draws screens, not lines: a fast burst reaches the page as its last screenful, so the history is tmux's. The page's
         // wheel sends SGR wheel events (after paneCmd's tmuxMark): copy-mode (-e: out again at the bottom), a line each; ⌃⌥⇧-wheel
         // down leaves copy-mode before a keystroke, ⌃⌥⇧-wheel up is ⌘K's clear-history. The page sends no clicks, so they stay its own; drags below.
-        // A selection being dragged stops the wheel a line short of the bottom, where -e would leave copy-mode and drop it.
+        // A selection being dragged or kept stops the wheel a line short of the bottom, where -e would leave copy-mode and drop it.
         "set -g mouse on", "bind -T copy-mode WheelUpPane send -X scroll-up", "bind -T copy-mode-vi WheelUpPane send -X scroll-up",
         "bind -T copy-mode WheelDownPane if -F '#{&&:#{selection_present},#{e|<=:#{scroll_position},1}}' '' 'send -X scroll-down'",
         "bind -T copy-mode-vi WheelDownPane if -F '#{&&:#{selection_present},#{e|<=:#{scroll_position},1}}' '' 'send -X scroll-down'",
@@ -2104,7 +2104,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         "bind -n C-M-S-WheelDownPane if -F '#{pane_in_mode}' 'send -X cancel'", "bind -n C-M-S-WheelUpPane clear-history",
         // the page's drags (terminal.html tmuxDrag): copy-mode selects in tmux's history, so output can't move it, the wheel extends it
         // and the top and bottom rows scroll; the drag's end copies (OSC 52 to the page) and keeps the selection, stopped so the wheel
-        // can't move its end, till the page's click or key leaves copy-mode (HIST_EXIT). An app that asked for the mouse
+        // can't move its end, till the page leaves copy-mode (HIST_EXIT: a click, a key, another pane or tab); ade_basement.send
+        // cancels copy-mode before its keys. An app that asked for the mouse
         // gets no clicks or drags, as before; the selection is drawn as ghostty-web draws its own, the screen's colours swapped.
         // -H: the drag's copy-mode draws no position badge ([0/N]), even once the wheel or an edge row scrolls it into the history;
         // a wheel up that starts its own copy-mode still shows it.
