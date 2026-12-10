@@ -598,11 +598,14 @@ def done_workspaces(lines, rows):
 
 
 def rides_on(row, rows):
-    """Names of the other rows in this workspace's project a button here moves too: an MR stacked on its branch, or the same
-    MR or branch (a hold or a merge on one is the others' too)."""
-    branch, ref = row.get("branch"), (row.get("mr") or {}).get("ref")
+    """Names of the other rows in this workspace's project a button here moves too: an MR stacked on its branch, the branch its
+    own MR targets (a merge lands there and moves that row's head, CI and step), or the same MR or branch (a hold or a merge on
+    one is the others' too)."""
+    branch, mr = row.get("branch"), row.get("mr") or {}
+    ref, base = mr.get("ref"), mr.get("target_branch")
     return [r.get("name") or r["path"] for r in rows if r is not row and r.get("project") == row.get("project") and (
         branch and ((r.get("mr") or {}).get("target_branch") == branch or r.get("branch") == branch)
+        or base and r.get("branch") == base
         or ref and (r.get("mr") or {}).get("ref") == ref)]
 
 
@@ -617,7 +620,7 @@ def done_refresh(lines):
     riders = sorted({n for r in touched for n in rides_on(r, rows)})
     if riders:
         one = len(riders) == 1
-        return (f"{', '.join(riders[:5])} {'shares' if one else 'share'} an MR or a branch with, or {'is' if one else 'are'} stacked on, "
+        return (f"{', '.join(riders[:5])} {'shares' if one else 'share'} an MR or a branch with, or {'is' if one else 'are'} stacked on (or under), "
                 "a workspace these buttons touched, so they may have moved more than one. " + full)
     live = [r for r in touched if os.path.isdir(r["path"])]
     gone = [r.get("name") or r["path"] for r in touched if r not in live]

@@ -1119,6 +1119,9 @@ def test_done_note_falls_back_to_the_full_rescan(tmp_path, monkeypatch):
     _done_rows(tmp_path, monkeypatch, ("parent", "feat", "octo/app", "main", True), ("child", "feat-2", "octo/app", "feat", True))
     note = chat.done_note(done)
     assert _full_first(note) and "child shares an MR or a branch with, or is stacked on" in note and chat.SCAN_ONE not in note, note
+    # the other way round: a merge on the child lands on the parent's branch, so the parent moved too
+    note = chat.done_note("- merge on child (#2, head 0123456789ab): done")
+    assert _full_first(note) and "parent shares an MR or a branch with, or is stacked on" in note and chat.SCAN_ONE not in note, note
     # two workspaces on one MR: a hold or merge on one is the other's too
     _done_rows(tmp_path / "2", monkeypatch, ("parent", "feat", "octo/app", "main", True), ("twin", "feat", "octo/app", "main", True))
     assert _full_first(chat.done_note(done)) and chat.SCAN_ONE not in chat.done_note(done)
