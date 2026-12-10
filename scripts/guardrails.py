@@ -203,7 +203,7 @@ def throttled(agent, model, cfg, now=None):
 
 
 def emit_quota(held, step=None, did="skip"):
-    """Emit one `guard` diag event per throttled candidate in `held`."""
+    """Emit one `guard` diag event per held candidate in `held` (throttled, or `cap`: a known limit holds it)."""
     if not did:
         return
     sf = step_fields(step)

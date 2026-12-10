@@ -90,7 +90,17 @@ assert harness_limits.note_screen_limit("pi", AGY_SCREEN[2], now=after) == first
 assert harness_limits.recorded_until("pi", after) is None and harness_limits.cap_until("pi", now=after) is None
 second = harness_limits.note_screen_limit("pi", "⚠ Individual quota reached. Resets in 2h.", now=after)  # a new hit: recorded
 assert abs(second - (after + 7200)) < 2
+# round 3: a redraw moves the pane's output time, not the reset
+redrawn = harness_limits.note_screen_limit("pi", "⚠ Individual quota reached. Resets in 2h.", printed=after + 9000, now=after + 9000)
+assert redrawn == second and harness_limits.cap_until("pi", now=after + 9000) is None, (redrawn, second)
+# a successful call clears it; the old screen still on the pane doesn't put it back
+harness_limits.note_screen_limit("pi", AGY_SCREEN[2], now=after)
 harness_limits.clear_limit("pi")
+assert harness_limits.note_screen_limit("pi", AGY_SCREEN[2], printed=after - 10, now=after) == 0.0 and not harness.is_capped("pi")
+harness_limits.clear_limit("pi")
+# record_limit's other callers (auto, chat, harness) pass raw output: only the limit message's own countdown counts
+assert harness_limits.record_limit("opencode", "notes: the token resets in 3 days\nYou've hit your usage limit.", now=1000.0) == 1000 + harness_limits.LIMIT_COOLDOWN
+harness_limits.clear_limit("opencode")
 assert harness.is_capped("agy") == "cooldown" and harness.is_capped("claude") is None
 usage(claude=time.time() + 3600)  # claude out too: codex takes it
 with mock.patch.object(greenlight, "orca", return_value={"terminal": {"tail": AGY_SCREEN}}):
@@ -138,6 +148,19 @@ with mock.patch.object(orchestrate, "launch", side_effect=lambda a, *x, **k: lau
 assert not launched and not pinged and any("out of quota" in d for d in done), (done, pinged)
 usage(agy=time.time() + 56 * 3600)
 assert orchestrate.quota_hold(r, card) is None  # one agent with quota: it goes
+# round 3: agy's pane still shows its limit line after the reset; it's a candidate again, not waiting on claude's and codex's
+usage(claude=time.time() + 3600, codex=time.time() + 7200)
+lapsed = row("lapsed", action="Fix CI [agy out of tokens: dispatch with claude]", nxt={"agent": "claude"},
+             agent={"state": "done", "type": "agy", "last": "", "pane_key": "t:l"})
+assert orchestrate.exhausted_of(lapsed) == {"agy"}  # no limit recorded for agy: the screen's word stands
+harness_limits.note_screen_limit("agy", AGY_SCREEN[2], printed=time.time() - 60 * 3600)  # printed 60 h ago: lapsed
+assert orchestrate.exhausted_of(lapsed) == set()
+assert orchestrate.launch_hold(lapsed, ws_state.load(lapsed["card"]), exhausted=orchestrate.exhausted_of(lapsed)) is None
+launched.clear()
+with mock.patch.object(orchestrate, "launch", side_effect=lambda a, *x, **k: launched.append(a)):
+    assert orchestrate.dispatch(lapsed, ws_state.load(lapsed["card"]), exhausted=orchestrate.exhausted_of(lapsed))[0] == "agy"
+usage(agy=time.time() + 56 * 3600, claude=time.time() + 3600, codex=time.time() + 7200)
+assert orchestrate.exhausted_of(lapsed) == {"agy"}  # still held: the handoff skips it
 
 # ---- the stall guard: a dispatch that died on quota proved nothing about the situation, before and after the reset
 reset()

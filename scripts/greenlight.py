@@ -3076,16 +3076,14 @@ def screen(ws, terminals):
 def note_limit(agent, lines, out_ms=None):
     """An agent's screen says it is out of quota: record it (harness_limits), so every pick skips it until the reset the
     screen names (agy's "Resets in 58h32m9s"), not only this workspace's handoff. Reading the same screen again each scan
-    never pushes the reset back (harness_limits.note_screen_limit). Only the limit line and what follows it are read: an
-    older "try again in …" in the agent's own output isn't the limit's."""
+    never pushes the reset back (harness_limits.note_screen_limit, which reads only the limit line and what follows)."""
     import harness  # noqa: PLC0415 - it imports this module
     agent = harness.canonical(agent)
     if not agent or not isinstance(agent, str):
         return
-    at = max((i for i, x in enumerate(lines) if ade_common.LIMIT_RE.search(x) or harness.is_limit_error(x)), default=max(0, len(lines) - 5))
     secs = out_ms / 1000 if isinstance(out_ms, int | float) and not isinstance(out_ms, bool) else 0
     with contextlib.suppress(Exception):  # an unwritable limits file never fails a scan
-        harness.note_screen_limit(agent, "\n".join(lines[at:]), printed=secs if 0 < secs <= time.time() else None)
+        harness.note_screen_limit(agent, "\n".join(lines), printed=secs if 0 < secs <= time.time() else None)
 
 
 def handoff_agent(now):

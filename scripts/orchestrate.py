@@ -1124,6 +1124,18 @@ def dispatch_cap(rows, cards):
     return tick, f"dispatch cap ({tick}) reached this tick"
 
 
+def exhausted_of(r):
+    """The agent the scan's handoff says ran out of tokens, unless the limit recorded for it has lapsed since. Its pane
+    keeps the limit line after the reset: once the limit lapses it's a candidate again, so a row never waits on the
+    others' resets. With no limit recorded, the screen is what's known."""
+    a = (r.get("agent") or {}).get("type")
+    try:
+        lapsed = harness.limit_lapsed(harness.canonical(a))
+    except Exception:  # noqa: BLE001 - an unreadable limit: trust the screen
+        lapsed = False
+    return set() if lapsed else {a}
+
+
 def out_of_quota(capped):
     """The wait line for candidates a known limit holds: 'out of quota: agy until 12-12 15:04, …'."""
     return "out of quota: " + ", ".join(f"{_label((a, m))} {harness.until_text(u)}" for a, m, u in capped)
@@ -2117,7 +2129,7 @@ def act(rows, cards, acts):
         if launch_action and launches >= cap:
             done.append(f"left {name}: {cap_why}")
             continue
-        exhausted = {(r.get("agent") or {}).get("type")} if r["next"].get("agent") and "out of tokens" in r["next"]["action"] else ()
+        exhausted = exhausted_of(r) if r["next"].get("agent") and "out of tokens" in r["next"]["action"] else ()
         if launch_action and (hold := launch_hold(r, cards.get(r["card"]) or ws_state.load(r["card"]), exhausted=exhausted)):
             done.append(f"left {name}: {hold}")
             continue
@@ -2542,7 +2554,7 @@ def _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, r
     assignment = record_dispatch(r, a["sig"], expected=ws_state.situation_token(card))
     if assignment is False:
         return [f"left {name}: card assignment changed before launch"]
-    exhausted = {(r.get("agent") or {}).get("type")} if rate_limit_handoff else set()
+    exhausted = exhausted_of(r) if rate_limit_handoff else set()
     agent, err = dispatch(r, card, first, handoff, assignment, exhausted, peers)
     if agent:
         return _record_dispatch_success(r, name, a, key, ref, agent, v, assignment, gate, tryout_failed, supersede_peers)

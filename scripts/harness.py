@@ -52,6 +52,7 @@ from harness_limits import (
     is_capped as is_capped,
     is_limit_error as is_limit_error,
     is_unavailable_error as is_unavailable_error,
+    limit_lapsed as limit_lapsed,
     limits_status as limits_status,
     note_screen_limit as note_screen_limit,
     parse_fallback_flags as parse_fallback_flags,

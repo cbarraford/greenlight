@@ -241,26 +241,34 @@ def parse_reset_in(text: str | None, now: float) -> float | None:
     return now + min(secs, MAX_KNOWN_RESET) if secs > 0 else None
 
 
+def limit_tail(text: str) -> str:
+    """The limit message in an agent's output: its last limit line and what follows (the last 5 lines when none
+    matches). An earlier "try again in 3 days" in the agent's own work isn't the limit's reset."""
+    lines = (text or "").splitlines()
+    at = max((i for i, x in enumerate(lines) if is_limit_error(x)), default=max(0, len(lines) - 5))
+    return "\n".join(lines[at:])
+
+
 def _limit_until(name: str, text: str, model: str | None, t: float) -> float:
     _, reset = _capped_usage_reset(name, model, t)
-    named = parse_reset_in(text, t)
+    named = parse_reset_in(limit_tail(text), t)
     return named if named else min(reset, t + MAX_COOLDOWN) if reset and reset > t else t + LIMIT_COOLDOWN
 
 
 def note_screen_limit(name: str, text: str, printed: float | None = None, now: float | None = None) -> float:
     """Record the limit an agent's screen shows (the scan reads the same screen every tick) and return its end. The
-    countdown runs from `printed` (when the line was output) when known. The screen is remembered by a hash of its
-    limit text: the same screen read again with no output time is the limit already recorded, never a fresh one
-    after its reset. A recorded limit is never shortened (another path may know a later reset)."""
+    countdown runs from `printed` (the pane's last output, so the line's print time) when known. The screen is
+    remembered by a hash of its limit text: the same screen read again is the limit already recorded, never a fresh
+    one after its reset or a redraw. A recorded limit is never shortened (another path may know a later reset)."""
     t = time.time() if now is None else now
-    seen = hashlib.sha256(text.encode()).hexdigest()[:12]
+    seen = hashlib.sha256(limit_tail(text).encode()).hexdigest()[:12]
     until = _limit_until(name, text, None, printed or t)
     with contextlib.suppress(OSError), _limits_lock():
         limits = _load_limits(use_cache=False)
         rec: dict[str, Any] = limits.get(name) or {}
         old = rec.get("until")
         old = float(old) if isinstance(old, int | float) and not isinstance(old, bool) else 0.0
-        if rec.get("seen") == seen and not printed:
+        if rec.get("seen") == seen:  # the same screen: its limit is recorded (a redraw moves the output time, not the reset)
             return old
         limits[name] = {**rec, "until": int(max(until, old if old > t else 0)), "at": int(t), "reason": "rate_limit", "seen": seen}
         _save_limits(limits)
@@ -286,6 +294,12 @@ def recorded_until(name: str, now: float | None = None) -> float | None:
     rec = _load_limits().get(name)
     until = rec.get("until") if isinstance(rec, dict) else None
     return float(until) if isinstance(until, int | float) and not isinstance(until, bool) and until > t else None
+
+
+def limit_lapsed(name: str, now: float | None = None) -> bool:
+    """Whether provider `name` had a limit recorded that no longer holds it (its reset passed, or a successful call
+    cleared it), and usage.json doesn't cap it either. False when none was ever recorded: then nothing is known."""
+    return name in _load_limits() and cap_until(name, None, now) is None
 
 
 def cap_until(name: str, model: str | None = None, now: float | None = None) -> float | None:
@@ -332,7 +346,11 @@ def clear_limit(name: str) -> None:
     with contextlib.suppress(OSError), _limits_lock():
         limits = _load_limits(use_cache=False)
         if name in limits:
-            limits.pop(name, None)
+            seen = limits[name].get("seen")  # kept: the old limit screen still on a pane must not re-arm it
+            if seen:
+                limits[name] = {"seen": seen}
+            else:
+                limits.pop(name, None)
             _save_limits(limits)
 
 
