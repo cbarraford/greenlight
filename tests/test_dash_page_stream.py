@@ -144,8 +144,13 @@ def test_page_stale_names_what_moved(gl_home, over, changed):
 
 def test_page_sigs_is_page_key_page_parts_and_sig_from_one_build():
     """page() and _redesign() take the key, parts and whole sig from one sig_parts(): the same values as the three helpers."""
+    built = mock.Mock(wraps=dash.sig_parts)
     for p in (_puck(), _puck(step="review", agent={"state": "working"}), _puck(mr=None, attempts={"count": 2, "stuck": True})):
-        assert dash.page_sigs(p) == (dash.page_key(p), dash.page_parts(p), dash.sig(p))
+        want = (dash.page_key(p), dash.page_parts(p), dash.sig(p))
+        built.reset_mock()
+        with mock.patch.object(dash, "sig_parts", built):
+            got = dash.page_sigs(p)
+        assert got == want and built.call_count == 1
 
 
 @pytest.mark.parametrize("over", [
