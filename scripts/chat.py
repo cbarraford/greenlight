@@ -849,10 +849,35 @@ def _stage_done(stage):
     return step == "done" or owner == "done"
 
 
-def _target_stale(target, identity, backfilled):
+# A chat question binds to the request head only when its action is commit-specific (#477/#482, 2026-12-09: a push between
+# "turn full send on for #477 and #482?" and "Both" closed it twice, though full send is meant to follow new pushes).
+# Safety: an answer may only act on the commit it was asked about when the action consumes that commit, so a merge, approval,
+# push, delete (and their kin below) keeps the head and target-branch check. Fail closed: a question is released from it only
+# when it names a recognised commit-independent action AND no commit-bound word at all ("full send … then merge" stays bound).
+# The MR, branch, goal, open/closed and done checks apply to every question.
+COMMIT_ACTION_RE = re.compile(
+    r"\b(merg\w*|approv\w*|lgtm|sign[- ]?off|accept\w*|land\w*|ship\w*|(force[- ]?)?push\w*|delet\w*|remov\w*|rm|prune\w*|"
+    r"clean[- ]?up\w*|clos\w*|reopen\w*|archiv\w*|discard\w*|drop\w*|reset\w*|revert\w*|rebas\w*|squash\w*|cherry[- ]?pick\w*|"
+    r"commit\w*|undraft\w*|ready|automerge\w*|release\w*|deploy\w*|tag\w*|publish\w*)\b")
+FREE_ACTION_RE = re.compile(
+    r"\b(full[- ]?send|steward\w*|watch\w*|keep an eye|look (into|at)|investigat\w*|check on|nudg\w*|remind\w*|hold|pause\w*|"
+    r"(start|spin up|open|create|make|kick off|launch)( (a|an|another|one|the))?( new)? (space|workspace|worktree|task|agent)s?)\b")
+
+
+def head_bound(text):
+    """True when a question (or message) may act on a specific commit: anything but a recognised commit-free action."""
+    flat = " ".join((text or "").lower().split())
+    return bool(COMMIT_ACTION_RE.search(flat)) or not FREE_ACTION_RE.search(flat)
+
+
+def _rec_head_bound(rec):
+    return head_bound("\n".join([rec.get("question") or "", *[str(o) for o in rec.get("options") or []]]))
+
+
+def _target_stale(target, identity, backfilled, bound=True):
     if identity is None or (target.get("mr") or "") != identity[2] or \
-            (target.get("sha") or "") != identity[3] or \
-            (target.get("target_branch") or "") != identity[5] or \
+            bound and (target.get("sha") or "") != identity[3] or \
+            bound and (target.get("target_branch") or "") != identity[5] or \
             target.get("repo") not in (None, identity[1]) or target.get("forge") not in (None, identity[0]) or \
             (target.get("goal") is not None and target.get("goal") != identity[4] and
              not (target.get("goal") == "" and target.get("worktree_id") in backfilled)) or \
@@ -889,10 +914,11 @@ def stale_pending_question(snapshot):
     for rec in decisions.load():
         if rec.get("via") != "chat" or rec.get("chat") != chat_identity() or not decisions.is_open(rec):
             continue
+        bound = _rec_head_bound(rec)
         for target in [rec] + (rec.get("workspaces") or []):
             if not target.get("worktree_id"):
                 continue
-            if _target_stale(target, current.get(target.get("worktree_id")), backfilled):
+            if _target_stale(target, current.get(target.get("worktree_id")), backfilled, bound):
                 return True
     return False
 
@@ -919,6 +945,22 @@ def stale_question_notice(reason):
         "If they are answering that old question, explain what changed and ask again; "
         "if they moved on to a new topic, answer it normally.\n\n"
     )
+
+
+NEW_INSTRUCTION_NOTICE = (
+    "NOTE: Your previous pending question was closed because something it named changed. The user's message below is a "
+    "complete new instruction, not an answer to it: act on it as a fresh request, checking the live state as usual.\n\n"
+)
+
+
+def new_instruction(message):
+    """A message that stands on its own as a commit-free instruction ("turn full send on for #477 and start a space to fix
+    the panel"), so a closed question's STALE notice shouldn't make the model ask again. Fail closed: a short reply ("Both",
+    "yes do it"), a quoted answer, or anything naming a commit-bound action (merge, approve, push, delete, …) keeps the notice."""
+    flat = " ".join((message or "").split())
+    if len(flat.split()) < 4 or flat.startswith(tuple(decisions.REPLY.values())) or decisions.turn_kind(flat):
+        return False
+    return not head_bound(flat)
 
 
 def question_targets(question, allow):
@@ -988,8 +1030,8 @@ def live_question_status(snapshot):
             done_reopened = is_open and asked_done and (
                 target.get("role") != "review" or ("_approved_by" in live and greenlight.ME not in live["_approved_by"])
             )
-            if live.get("sha") != target["sha"] or (live.get("target_branch") or "") != (target.get("target_branch") or "") or \
-                    (not is_open and not asked_done) or done_reopened:
+            moved = live.get("sha") != target["sha"] or (live.get("target_branch") or "") != (target.get("target_branch") or "")
+            if moved and _rec_head_bound(rec) or (not is_open and not asked_done) or done_reopened:
                 return "stale"
     return "valid"
 
@@ -1597,6 +1639,15 @@ def _mark_question_stale_unlocked():
         df.write("stale")
 
 
+def _identity_moved(fresh, identity, bound):
+    """A named card changed while the reply was composed; a commit-free question ignores its head SHA and target branch."""
+    if bound or not isinstance(fresh, tuple) or not isinstance(identity, tuple) or len(fresh) != len(identity) or len(identity) < 6:
+        return fresh != identity
+    # its step may move with the push (review → CI); only done-ness counts, as in _target_stale
+    return any(_stage_done(a) != _stage_done(b) if i == 8 else a != b
+               for i, (a, b) in enumerate(zip(fresh, identity)) if i not in (3, 5))
+
+
 def _save_reply_question_unlocked(question, request_snapshot, reservation, kind):
     """Persist a fresh pending question if its named targets haven't moved; never wipe the chat session."""
     asked = asked_path()
@@ -1610,7 +1661,7 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind)
         fresh = dash.board(with_ids=True)
         pool, fresh_pool = _allow_identities(request_snapshot[1]), _allow_identities(fresh[1])
         targets = question_targets(question, pool)
-        if any(fresh_pool.get(name) != identity for name, identity in targets.items()):
+        if any(_identity_moved(fresh_pool.get(name), identity, head_bound(question)) for name, identity in targets.items()):
             with contextlib.suppress(OSError):
                 os.remove(asked)
             _mark_question_stale_unlocked()
@@ -1862,6 +1913,8 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
                     question_context = af.read()
             else:
                 question_context = None
+        if stale_note and new_instruction(text):
+            stale_note = NEW_INSTRUCTION_NOTICE
         # the turn's tools inherit it: `greenlight.py ade worktree create` refuses a read-only one. An answer to the
         # chat's own question ("prod or staging?" → "prod") is judged with the request it answers.
         req_val = question_context + ANSWER + text if question_context else text
