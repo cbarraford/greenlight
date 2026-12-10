@@ -125,6 +125,20 @@ third = harness_limits.note_screen_limit("opencode", "You've hit your usage limi
 assert abs(third - (again + 10 + 4 * harness_limits.LIMIT_COOLDOWN)) < 1
 two_panes = harness_limits.note_screen_limit("opencode", "You've hit your usage limit.", now=again + 20, pane="n4")
 assert two_panes - third < 30 and json.loads((HOME / "provider-limits.json").read_text())["opencode"]["streak"] == 2  # same live limit: no extra step
+# round 6: a headless failure (chat, auto) with no countdown keeps the backoff step and never shortens a longer limit
+harness_limits.record_limit("opencode", "You've hit your usage limit.", now=again + 30)
+rec = json.loads((HOME / "provider-limits.json").read_text())["opencode"]
+assert rec["streak"] == 2 and rec["until"] >= int(two_panes) and rec["seen"], rec
+harness_limits.clear_limit("opencode")
+t3 = time.time()
+long_ = harness_limits.note_screen_limit("opencode", "⚠ Individual quota reached. Resets in 50h.", now=t3, pane="L")
+assert harness_limits.record_limit("opencode", "usage limit reached", now=t3 + 60) == long_  # not cut to 5 min
+harness_limits.clear_limit("opencode")
+# round 6: a pane printed while the limit was live, read after it lapsed, is the same episode (judged at print time)
+t4 = time.time()
+lim = harness_limits.note_screen_limit("opencode", "You've hit your usage limit.", printed=t4, now=t4, pane="a")
+late = harness_limits.note_screen_limit("opencode", "You've hit your usage limit.", printed=t4 + 100, now=t4 + 400, pane="b")
+assert json.loads((HOME / "provider-limits.json").read_text())["opencode"]["streak"] == 0 and late <= t4 + 401, (lim, late)
 harness_limits.clear_limit("opencode")
 # a record from before this change (seen as one string, no streak) still reads
 (HOME / "provider-limits.json").write_text(json.dumps(json.loads((HOME / "provider-limits.json").read_text())

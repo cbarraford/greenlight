@@ -1154,7 +1154,8 @@ def quota_hold(r, card, exhausted=(), order=None):
 def launch_hold(r, card, exhausted=()):
     """Why this launch waits: every candidate out of quota, or over its quota_throttle_pct headroom; else None."""
     order = route_order(r, card, exhausted=exhausted)
-    return quota_hold(r, card, order=order) or throttle_hold(r, card, order=harness.split_capped(order)[0])  # as dispatch: capped ones go first
+    ready = harness.split_capped(order)[0]  # as dispatch: capped candidates are dropped before the throttle
+    return quota_hold(r, card, order=order) or throttle_hold(r, card, order=ready)
 
 
 def throttle_hold(r, card, exhausted=(), order=None):
