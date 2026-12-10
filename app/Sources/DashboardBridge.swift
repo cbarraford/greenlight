@@ -26,6 +26,7 @@ extension App {
             return
         }
         guard let b = m.body as? [String: Any], let cmd = b["cmd"] as? String, let from = m.webView else { return }
+        Diag.enter("dash:" + cmd); defer { Diag.leave() }
         let l = l1(from)  // a second Greenlight Center window: its own projects and chat
         if cmd == "ready", let l { l.pushedRepos = ""; l.pushedChat = ""; l.c.attached = [] }
         if cmd == "ready" {

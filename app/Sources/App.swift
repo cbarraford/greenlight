@@ -619,6 +619,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
 
     private func publishDashSnap() {
+        Diag.enter("publishDashSnap"); defer { Diag.leave() }
         let obj: [String: Any]? = (!isLocalHost(host) && localSnapObj != nil)
             ? mergeSnapshots(serverSnapObj, localSnapObj, primaryHost: host, secondaryHost: "local")
             : serverSnapObj ?? localSnapObj
@@ -725,6 +726,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     /// One `dash.py stream --trees` line (full snapshot, compact `heartbeat`, or partial `delta`), from server or local Mac.
     func dashFrame(_ l: String, server: Bool) {
+        Diag.enter("dashFrame"); defer { Diag.leave() }
         guard l.hasPrefix("{"), let d = l.data(using: .utf8), let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
               JSONSerialization.isValidJSONObject(obj) else { return }
         let action = server ? serverStreamState.apply(obj) : localStreamState.apply(obj)
@@ -2394,6 +2396,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     static let muxFirstByteTimeout: TimeInterval = 1.5
     func openPane(wid: Int, tid: Int, session: String, ws: String, cols: Int, rows: Int, run: String, web: WKWebView?, allowMux: Bool = true, allowBridge: Bool = true, keepPendingIn: Bool = false, why: String? = nil) {
+        Diag.enter("openPane"); defer { Diag.leave() }
         guard let at = paneTarget(ws) else { return }
         let id = "\(wid):\(tid)"
         stopPty(id, keepPendingIn: keepPendingIn)
@@ -2668,6 +2671,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         termBridge.requestMetricsForReady(excluding: Set([TermBridgePool.hostKey(host), "local"]))
     }
     private func publishTrees() {
+        Diag.enter("publishTrees"); defer { Diag.leave() }
         let obj = treesToPublish(server: &serverTreesObj, local: &localTreesObj, merge: !isLocalHost(host), primaryHost: host,
                                  serverPending: !initialServerTreesDone,
                                  localPending: !initialLocalTreesDone && macSide)  // a Mac fetch that failed or never runs: the server's word
@@ -2836,6 +2840,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     /// Periodic UI sync and menubar icon update: idle mark when quiet, lit mark + elapsed while working, idle + count for unread pings.
     func tick() {
+        Diag.enter("tick"); defer { Diag.leave() }
         adjustTickCadence()
         if hintStale { (hintCore ?? greenlight).hint = "" }  // a window hidden or moved mid-hover: drop the hint
         if greenlight.prompting, tab.isVisible != NSApp.isActive { NSApp.isActive ? tab.orderFront(nil) : tab.orderOut(nil) }  // the prompt waits with the recorder

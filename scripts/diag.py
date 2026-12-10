@@ -56,7 +56,7 @@ HASH = re.compile(r"[0-9a-f]{10}")
 KEYS = {"kind", "comp", "v", "run", "tool", "sub", "err", "msg_class", "op", "name", "gate", "verdict", "provider",
         "harness", "model", "status", "engine", "did", "reason", "cmd", "page", "to", "forge", "ade", "step", "owner",
         "state", "on", "verb", "host_kind", "macos", "phase", "ping_kind", "role", "check", "outcome", "draw", "by", "card",
-        "source", "tier", "runner", "guard", "result", "why", "op2", "op3"}
+        "source", "tier", "runner", "guard", "result", "why", "op2", "op3", "last", "last2", "last3"}
 # Built-in lifecycle / orchestrator step tokens allowed verbatim under `step`; custom stage names go hashed in `step_h`.
 STEPS = frozenset({"mr_open", "ci_green", "no_conflicts", "verified", "review_bot", "milestone", "ready", "threads",
                    "approved", "merge", "plan", "parked", "automation", "goal", "freeform", "review", "done", "error",
@@ -719,7 +719,8 @@ SAMPLE_FIELDS = ("rss_mb", "footprint_mb", "cpu_pct", "wc_n", "wc_mb", "wc_max_m
 def app_health(events):
     """The Mac app's `sample` (p50/p95 per number, the app's and its WebKit helpers', and which page held the biggest WebContent)
     and its `hang`s: how many, awake p50/p95, how many spanned a system sleep, began with the screen off or the app in the
-    background, and the newest breadcrumb (`op`) before them."""
+    background, the handler main was stuck in (`op`, with `op_secs` p50/p95; `no_op` counts this build's hangs outside every
+    wrapped handler) and the newest breadcrumb (`last`) before them."""
     samples = [e for e in events if e.get("kind") == "sample"]
     hangs = [e for e in events if e.get("kind") == "hang"]
 
@@ -737,10 +738,12 @@ def app_health(events):
     for k in SAMPLE_FIELDS:
         if v := nums(samples, k):
             sample[k] = {"n": len(v), "p50": pct(v, .5), "p95": pct(v, .95)}
-    secs = nums(hangs, "secs")
+    secs, op_secs = nums(hangs, "secs"), nums(hangs, "op_secs")
     hang = {"n": len(hangs), "slept": sum(e.get("slept") is True for e in hangs),
             "screen_off": sum(e.get("screen_on") is False for e in hangs), "inactive": sum(e.get("active") is False for e in hangs),
-            "op": tally(hangs, "op"), **({"p50": pct(secs, .5), "p95": pct(secs, .95)} if secs else {})}
+            "op": tally(hangs, "op"), "no_op": sum("wall_secs" in e and "op" not in e for e in hangs), "last": tally(hangs, "last"),
+            **({"p50": pct(secs, .5), "p95": pct(secs, .95)} if secs else {}),
+            **({"op_secs": {"p50": pct(op_secs, .5), "p95": pct(op_secs, .95)}} if op_secs else {})}
     return {"sample": sample, "hang": hang}
 
 

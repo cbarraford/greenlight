@@ -148,6 +148,7 @@ extension App {
     /// its snapshot is taken); else where they are. A toggle (⌘⇧T, the orb) reverses this, not the stale `upstairs`.
     var headedUp: Bool { riding ? rideNext ?? (rideTo === window) : upstairs }
     func ride(up: Bool) {
+        Diag.enter("ride"); defer { Diag.leave() }
         if riding { rideNext = up; return }
         guard up != upstairs else { return }
         Diag.event("floor", ["to": up ? "upstairs" : "basement"])

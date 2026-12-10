@@ -760,13 +760,32 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
             ring.add(t, at: UInt64(i + 1) * 1_000_000_000, main: t.hasPrefix("floor"))  // RPC exits land off main
         }
         let f = ring.fields(hangAt: 6_500_000_000), late = ring.fields(hangAt: 2_500_000_000)
-        check("diag: the breadcrumb ring keeps the newest 3; op is the newest, op_ago its seconds before the hang",
+        check("diag: the breadcrumb ring keeps the newest 3; last is the newest, last_ago its seconds before the hang",
               empty.isEmpty && ring.items.map(\.token) == ["rpc:dash.trees", "floor:basement", "rpc:dash.tree.info"]
-              && f["op"] as? String == "rpc:dash.tree.info" && f["op2"] as? String == "floor:basement"
-              && f["op3"] as? String == "rpc:dash.trees" && f["op_ago"] as? Double == 2.5)
-        check("diag: after the ping, main's crumb is the work in flight (negative op_ago); another thread's can't be the cause",
-              late["op"] as? String == "floor:basement" && late["op_ago"] as? Double == -0.5
-              && late["op2"] as? String == "rpc:dash.trees" && late["op3"] == nil)
+              && f["last"] as? String == "rpc:dash.tree.info" && f["last2"] as? String == "floor:basement"
+              && f["last3"] as? String == "rpc:dash.trees" && f["last_ago"] as? Double == 2.5 && f["op"] == nil)
+        check("diag: after the ping, main's crumb is the work in flight (negative last_ago); another thread's can't be the cause",
+              late["last"] as? String == "floor:basement" && late["last_ago"] as? Double == -0.5
+              && late["last2"] as? String == "rpc:dash.trees" && late["last3"] == nil)
+        var ops = Diag.Ops()
+        let idle = ops.fields(now: 5_000_000_000)
+        ops.push("a", at: 1_000_000_000)
+        ops.push("b", at: 2_000_000_000)
+        let inner = ops.fields(now: 4_500_000_000)
+        ops.pop()
+        let outer = ops.fields(now: 4_500_000_000)
+        ops.pop(); ops.pop()  // one leave too many does nothing
+        let skewed = { var o = Diag.Ops(); o.push("c", at: 9_000_000_000); return o.fields(now: 8_000_000_000) }()
+        check("diag: a hang's op is the innermost handler main is in and op_secs its time in it; leave gives the outer back; none: no op",
+              idle.isEmpty && inner["op"] as? String == "b" && inner["op_secs"] as? Double == 2.5
+              && outer["op"] as? String == "a" && outer["op_secs"] as? Double == 3.5
+              && ops.items.isEmpty && ops.fields(now: 6_000_000_000).isEmpty && skewed["op_secs"] as? Double == 0.0)
+        let base = Diag.look.snapshot().ops.items.count
+        Diag.enter("a"); Diag.enter("b"); Diag.leave()
+        let mid = Diag.look.snapshot().ops
+        Diag.leave()
+        check("diag: Diag.enter/leave on main push and pop the handler stack the watchdog reads",
+              Thread.isMainThread && mid.items.count == base + 1 && mid.items.last?.token == "a" && Diag.look.snapshot().ops.items.count == base)
         check("diag: crumbs come from actions, RPC exits and floor moves only",
               Diag.crumb("action", ["cmd": "palette"]) == "action:palette" && Diag.crumb("ssh_exit", ["verb": "dash.trees", "rc": 0]) == "rpc:dash.trees"
               && Diag.crumb("floor", ["to": "basement"]) == "floor:basement" && Diag.crumb("sample", ["rss_mb": 1]) == nil

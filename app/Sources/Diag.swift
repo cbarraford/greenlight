@@ -115,7 +115,8 @@ enum Diag {
     /// Pings the main thread every second: a reply later than 2s is a `hang`, recorded once it's back
     /// (one that never ends is a kill, which the next launch's prev_crash shows). Every 5 min a `sample` of memory and CPU,
     /// the app's and its WebKit helpers'. A hang's `secs` is awake time (`wall_secs` counts system sleep too), and it
-    /// carries what main last said before it: the app active, a window visible, the screen on, and the last breadcrumbs.
+    /// carries what main last said before it (the app active, a window visible, the screen on), the handler main was in when
+    /// the watchdog noticed (`op`, `op_secs`: Diag.enter/leave), and the last breadcrumbs (`last`…).
     static func watch() {
         let t0 = Date()
         var lastCPU = cpu(), lastAt = t0, lastUp = uptimeNs(), lastMach = mach_absolute_time(), helperCPU = [Int32: UInt64](), n = 0
@@ -129,10 +130,12 @@ enum Diag {
                 back.signal()
             }
             if back.wait(timeout: .now() + 2) == .timedOut {
-                let before = look.snapshot()  // now, while main is stuck: once it's back, its own events overwrite the crumbs
+                // now, while main is stuck: once it's back, its handlers have unwound and its own events overwrite the crumbs
+                let before = look.snapshot(), seenAt = uptimeNs()
                 back.wait()
                 var f = hangTiming(awakeNs: uptimeNs() - sentUp, wallNs: monoNs() - sentWall)
                 f.merge(before.crumbs.fields(hangAt: sentUp)) { a, _ in a }
+                f.merge(before.ops.fields(now: seenAt)) { a, _ in a }
                 f.merge(["active": before.active, "visible": before.visible, "screen_on": before.screenOn]) { a, _ in a }
                 event("hang", f)
             }
@@ -191,29 +194,49 @@ enum Diag {
             items.append((token, at, main))
             if items.count > Crumbs.cap { items.removeFirst(items.count - Crumbs.cap) }
         }
-        /// A hang's fields: `op` the newest, `op2` and `op3` older, and `op_ago` the seconds from `op` to the ping that found
-        /// the hang (negative: main recorded it after the ping went out, so it's the work in flight). A crumb from another
+        /// A hang's context: `last` the newest, `last2` and `last3` older, and `last_ago` the seconds from `last` to the ping that
+        /// found the hang (negative: main recorded it after the ping went out, so it's the work in flight). A crumb from another
         /// thread after the ping (an RPC exiting while main was stuck) can't be the cause, so it's left out.
         func fields(hangAt: UInt64) -> [String: Any] {
             let before = items.filter { $0.main || $0.at <= hangAt }
             var f = [String: Any]()
-            for (i, c) in before.reversed().enumerated() { f[i == 0 ? "op" : "op\(i + 1)"] = c.token }
-            if let last = before.last { f["op_ago"] = (Double(Int64(bitPattern: hangAt &- last.at)) / 1e8).rounded() / 10 }
+            for (i, c) in before.reversed().enumerated() { f[i == 0 ? "last" : "last\(i + 1)"] = c.token }
+            if let last = before.last { f["last_ago"] = (Double(Int64(bitPattern: hangAt &- last.at)) / 1e8).rounded() / 10 }
             return f
         }
     }
-    /// What the watchdog reads while main is stuck: the breadcrumbs, and what main said at its last ping (the WebContent pids
+    /// The main-thread handlers running now, outermost first, each with the uptime (ns) it began: Diag.enter pushes, leave pops,
+    /// so a nested one (the stream's onLine → dashFrame) gives the outer back when it returns.
+    struct Ops {
+        private(set) var items: [(token: String, at: UInt64)] = []
+        mutating func push(_ token: String, at: UInt64) { items.append((token, at)) }
+        mutating func pop() { _ = items.popLast() }
+        /// A hang's `op`: the innermost handler when the watchdog noticed, and `op_secs` how long main had been in it by then
+        /// (small: main was busy with many short items, not one stuck call). None running: no `op`, main was stuck elsewhere
+        /// (AppKit, WebKit, an unwrapped callback).
+        func fields(now: UInt64) -> [String: Any] {
+            guard let top = items.last else { return [:] }
+            return ["op": top.token, "op_secs": (Double(now &- min(top.at, now)) / 1e8).rounded() / 10]
+        }
+    }
+    /// Marks main entering a handler (`token`: a short name, a bridge's `cmd`, an RPC's verb) until the matching leave(); use
+    /// `Diag.enter(t); defer { Diag.leave() }`. Main thread only (off main both do nothing, so they stay paired): a lock and a push.
+    static func enter(_ token: String) { if Thread.isMainThread { look.enter(token, at: uptimeNs()) } }
+    static func leave() { if Thread.isMainThread { look.leave() } }
+    /// What the watchdog reads while main is stuck: the handlers main is in, the breadcrumbs, and what main said at its last ping (the WebContent pids
     /// on a sample's round). Lock-guarded: events come from any thread.
     final class Look: @unchecked Sendable {
         private let lock = NSLock()
-        private var crumbs = Crumbs(), active = false, visible = false, screenOn = true, web: WebPids?
+        private var crumbs = Crumbs(), ops = Ops(), active = false, visible = false, screenOn = true, web: WebPids?
         func crumb(_ t: String, at: UInt64, main: Bool) { lock.withLock { crumbs.add(t, at: at, main: main) } }
+        func enter(_ t: String, at: UInt64) { lock.withLock { ops.push(t, at: at) } }
+        func leave() { lock.withLock { ops.pop() } }
         func seen(active a: Bool, visible v: Bool, web w: WebPids?) {
             lock.withLock { active = a; visible = v; if let w { web = w } }
         }
         func screen(on: Bool) { lock.withLock { screenOn = on } }
-        func snapshot() -> (crumbs: Crumbs, active: Bool, visible: Bool, screenOn: Bool, web: WebPids?) {
-            lock.withLock { (crumbs, active, visible, screenOn, web) }
+        func snapshot() -> (crumbs: Crumbs, ops: Ops, active: Bool, visible: Bool, screenOn: Bool, web: WebPids?) {
+            lock.withLock { (crumbs, ops, active, visible, screenOn, web) }
         }
     }
     static let look = Look()

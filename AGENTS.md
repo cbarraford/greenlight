@@ -23,8 +23,9 @@ the host: the checkout is `~/.claude/skills/greenlight`.
 - Backend: `$GREENLIGHT_HOME/diag/events.jsonl` (default `~/.greenlight`), rotated at 5 MB to `.1`–`.3`.
 - The Mac app: `~/Library/Logs/Greenlight/app.jsonl`. `diag.py` merges it in when the app runs on the same machine.
 - The app writes `ssh_exit`, `action`, `floor`, `voice`, `stage`, `app_start`, `js_error` and `prev_crash` (a launch after a crash or a kill),
-  `hang {secs, wall_secs, slept, active, visible, screen_on, op, op2, op3, op_ago}` (the main thread didn't answer for over 2 s:
-  `secs` is awake time, `op`… the last actions/RPC verbs before it), every 5 min `sample {rss_mb, footprint_mb, cpu_pct, up_mins,
+  `hang {secs, wall_secs, slept, active, visible, screen_on, op, op_secs, last, last2, last3, last_ago}` (the main thread didn't
+  answer for over 2 s: `secs` is awake time, `op` the handler it was in, from `Diag.enter`/`leave`, and `op_secs` its time in it;
+  no `op`: stuck outside every wrapped handler; `last`… the last actions/RPC exits/floor moves before it), every 5 min `sample {rss_mb, footprint_mb, cpu_pct, up_mins,
   wc_n, wc_mb, wc_max_mb, page, wc_cpu_pct, gpu_mb, gpu_cpu_pct}` (the WebKit helpers too; `summary.app` rolls both up), and
   `trees {op, on, did, reason, skips}` (the sidebar's list: each `dash.py trees` fetch, stream poke, or skipped visit or action, by host).
 - `summary.crashes`: the app's macOS crash reports (`~/Library/Logs/DiagnosticReports/Greenlight*.ips`), exception,

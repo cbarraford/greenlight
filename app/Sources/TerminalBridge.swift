@@ -4,6 +4,7 @@ import WebKit
 
 extension App {
     func termMessage(_ b: [String: Any], from web: WKWebView?) {
+        Diag.enter("term:" + (b["cmd"] as? String ?? "none")); defer { Diag.leave() }  // a hang's op: the token filter drops a bad cmd
         guard let wid = termId(web) else { return }  // a closed window's page, still flushing
         let tid = b["id"] as? Int ?? 0, id = "\(wid):\(tid)", cols = b["cols"] as? Int ?? 80, rows = b["rows"] as? Int ?? 24
         // ids that reach a shell command: a tmux session name, a worktree path 
