@@ -297,7 +297,7 @@ class StandbyPool:
             )
         except (OSError, subprocess.SubprocessError):
             return ""
-        return r.stdout.strip() if r.returncode == 0 else ""
+        return r.stdout.removesuffix("\n") if r.returncode == 0 else ""
 
     def _list_sessions(self) -> list[str]:
         if not self.tmux_bin:

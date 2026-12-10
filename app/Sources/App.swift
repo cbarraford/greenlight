@@ -2327,7 +2327,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// host. No such session here (another host, no tmux, no server) or a folder that's gone: it stays in the workspace's.
     static func inheritCd(from: String) -> String {
         guard isValidSessionName(from) else { return "" }
-        return "d=$(\(tmux) display-message -p -t \(shellQuote("=" + from + ":")) '#{pane_current_path}' 2>/dev/null) && [ -n \"$d\" ] && cd \"$d\" 2>/dev/null; "
+        return "d=$(\(tmux) display-message -p -t \(shellQuote("=" + from + ":")) '#{pane_current_path}' 2>/dev/null && printf x) && d=${d%x} && d=${d%?} && [ -n \"$d\" ] && cd \"$d\" 2>/dev/null; "
     }
     /// Escape a string as a tmux double-quoted argument (`\`, `"`, and `$`).
     static func tmuxQuote(_ s: String) -> String {
@@ -2392,7 +2392,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             // a server started here inherits this shell's open-file limit (a Mac app's is 256): tmux_server.NOFILE, never lowered
             + "[ \"$(ulimit -n)\" -lt 8192 ] 2>/dev/null && ulimit -Sn 8192 2>/dev/null; "
             // the pane's own cd has $PWD in single quotes: a folder with a ' in it (one you cd'd into, inheritCd) is escaped, or its shell dies
-            + #"q=$(printf %s "$PWD" | sed "s/'/'\\\\''/g"); "#
+            + #"q=$(printf %s "$PWD" | sed "s/'/'\\\\''/g" && printf x); q=${q%x}; "#
             + "exec \(App.tmux) start-server \\; "
             + (App.tmuxOpts + App.paneRecorderHooks(for: hooksHost ?? host)).joined(separator: " \\; ")
             + " \\; new-session -A -s \(shellQuote(session)) -c \"$PWD\" -e \(shellQuote("GREENLIGHT_SESSION=" + session)) -e \(shellQuote("GREENLIGHT_TMUX_SOCKET=" + tmuxSocketName))"

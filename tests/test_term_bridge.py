@@ -1063,7 +1063,7 @@ def _pane_path(sock: str, session: str) -> str:
     while time.monotonic() < deadline:
         r = subprocess.run(["tmux", "-L", sock, "display-message", "-p", "-t", f"={session}:", "#{pane_current_path}"],
                            capture_output=True, text=True, timeout=5)
-        out = r.stdout.strip()
+        out = r.stdout.removesuffix("\n")
         if out:
             return os.path.realpath(out)
         time.sleep(0.05)
@@ -1095,6 +1095,20 @@ def test_open_from_a_pane_starts_in_its_live_folder(tmp_path):
 
         _open_and_wait(proc, {"id": "0:2", "session": "mc-new", "cwd": str(ws), "from": "mc-src"})
         assert _pane_path(sock, "mc-new") == os.path.realpath(sub), "a new pane starts in the active pane's live folder"
+        spaced = ws / "trailing "
+        spaced.mkdir()
+        _send_cmd(proc, {"op": "in", "id": "0:1", "d": base64.b64encode(f"cd {shlex.quote(str(spaced))}\r".encode()).decode()})
+        deadline = time.monotonic() + 4.0
+        while _pane_path(sock, "mc-src") != os.path.realpath(spaced) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert _pane_path(sock, "mc-src") == os.path.realpath(spaced)
+        _open_and_wait(proc, {"id": "0:6", "session": "mc-spaced", "cwd": str(ws), "from": "mc-src"})
+        assert _pane_path(sock, "mc-spaced") == os.path.realpath(spaced), "a folder ending in a space stays intact"
+        _send_cmd(proc, {"op": "in", "id": "0:1", "d": base64.b64encode(f"cd {shlex.quote(str(sub))}\r".encode()).decode()})
+        deadline = time.monotonic() + 4.0
+        while _pane_path(sock, "mc-src") != os.path.realpath(sub) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert _pane_path(sock, "mc-src") == os.path.realpath(sub)
         _open_and_wait(proc, {"id": "0:3", "session": "mc-other", "cwd": str(ws), "from": "mc-nothere"})
         assert _pane_path(sock, "mc-other") == os.path.realpath(ws), "no such session on this host: the workspace's folder"
         _open_and_wait(proc, {"id": "0:4", "session": "mc-bad", "cwd": str(ws), "from": "x; rm -rf /"})

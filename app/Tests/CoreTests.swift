@@ -2153,9 +2153,9 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           && attach.contains("set -g status off") && !attach.contains("attach -r"))
     check("pane: a plain shell cds itself into the folder, as tmux skips -c once its server's own cwd is gone",
           attach.hasSuffix(" " + shellQuote("cd '") + "\"$q\"" + shellQuote("' 2>/dev/null || cd; ") + shellQuote("exec $SHELL -l"))
-          && attach.contains(#"q=$(printf %s "$PWD" | sed "s/'/'\\\\''/g"); "#))
+          && attach.contains(#"q=$(printf %s "$PWD" | sed "s/'/'\\\\''/g" && printf x); q=${q%x}; "#))
     let beside = delegate.paneCmd(session: "mc-new", cwd: "/w/agent", on: "local", from: "mc-src")
-    let ask = beside.range(of: "d=$(\(App.tmux) display-message -p -t '=mc-src:' '#{pane_current_path}' 2>/dev/null)")
+    let ask = beside.range(of: "d=$(\(App.tmux) display-message -p -t '=mc-src:' '#{pane_current_path}' 2>/dev/null && printf x)")
     let guardAt = beside.range(of: "tmux_server.py ensure"), startAt = beside.range(of: "unset TMUX; printf")
     check("pane: a new tab or split beside a pane (from) asks tmux for that pane's folder past ensure's guard (a deaf server is never asked), before tmux starts; a bad name asks nothing",
           ask != nil && guardAt != nil && startAt != nil && guardAt!.upperBound < ask!.lowerBound && ask!.upperBound <= startAt!.lowerBound
@@ -2235,6 +2235,22 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             let inherited = at("mc-unit-src"), fallback = at("mc-unit-gone")
             check("pane: beside a pane in another folder the new shell starts there (\(inherited)); beside a session this host lacks, in the workspace's (\(fallback))",
                   inherited.hasSuffix("/gl-unit-run-\(getpid())-it's/deep") && fallback.hasSuffix("/gl-unit-run-\(getpid())-it's"))
+            let lineDir = dir + "/line\n"; try? FileManager.default.createDirectory(atPath: lineDir, withIntermediateDirectories: true)
+            _ = login("\(sock) new-session -d -s mc-unit-line -c \(shellQuote(lineDir))")
+            _ = login("cd \(shellQuote(dir)); " + App.inheritCd(from: "mc-unit-line").replacingOccurrences(of: App.tmux, with: sock) + "pwd > \(shellQuote(dir + "/at"))")
+            let rawAt = (try? String(contentsOfFile: dir + "/at", encoding: .utf8)) ?? ""
+            check("pane: inherited live folder preserves a trailing newline", rawAt.hasSuffix("/line\n\n"))
+            let lineOut = dir + "/line-got", lineRun = "pwd > \(shellQuote(lineOut))"
+            let lineFull = delegate.paneCmd(session: "gl-unit-line", cwd: lineDir, on: "local", run: lineRun)
+            let lineCmd = lineFull.replacingOccurrences(of: " \\; " + App.paneRecorderHooks().joined(separator: " \\; "), with: "").replacingOccurrences(of: App.tmux, with: sock)
+            let p = Pty(); var lineShown = Data()
+            p.onOutput = { lineShown.append($0) }
+            p.start(cols: 80, rows: 24, cmd: lineCmd)
+            let lineUntil = Date() + 15
+            while !FileManager.default.fileExists(atPath: lineOut) && Date() < lineUntil { RunLoop.main.run(until: Date() + 0.05) }
+            p.stop()
+            let lineGot = (try? String(contentsOfFile: lineOut, encoding: .utf8)) ?? ""
+            check("pane: a new shell preserves a folder ending in newline through its own cd", lineGot.hasSuffix("/line\n\n"))
         }
         _ = login("\(sock) kill-server 2>/dev/null")
         check("pane: the long-run check's tmux server is gone", [1, 127].contains(login("\(sock) has-session 2>/dev/null")))  // not -1: couldn't ask
