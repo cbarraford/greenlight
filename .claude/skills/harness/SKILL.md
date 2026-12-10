@@ -117,8 +117,9 @@ Models route by id, not by a table: `harness.harness_of` (Python) and `harnessOf
 
 ## Verify
 
-The gates in `AGENTS.md`: `make lint test-py typecheck check-diff`, plus `make test-js` if a page changed and the Mac UI
-gates (`tryout.py run --gates test-ui,test-webkit --screenshots`) if `app/` changed. Then run the real CLI once through
+Run all six gates in `AGENTS.md`: `make lint`, `make test-py`, `make test-js`, `make typecheck`, `make check-diff`, and
+`make coverage`. Run `audit.py review` before opening a PR, and the Mac UI gates
+(`tryout.py run --gates test-ui,test-webkit --screenshots`) if `app/` changed. Then run the real CLI once through
 `harness.py` (a headless `chat.py` turn on a scratch `CHAT_DIR`, and an interactive Basement launch) so you see its real
 stream and prompts, not just argv in a test.
 
