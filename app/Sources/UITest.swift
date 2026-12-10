@@ -13,8 +13,8 @@ final class UITestServer {
     private let stateLock = NSLock()
     private var listenFD: Int32 = -1
     private var stopped = false
-    /// nativeDrag's held press (hold: true): the page, and where the pointer is in its window.
-    private var held: (web: WKWebView, at: NSPoint)?
+    /// nativeDrag's held press (hold: true): the page, where the pointer is in its window, and the modifiers held with it.
+    private var held: (web: WKWebView, at: NSPoint, flags: NSEvent.ModifierFlags)?
     /// treesHold's fetches: how many were asked for, how many held ones ended, the one held now.
     /// macDown: the Mac's stream is out (macStream); macAsks: the Mac's own `dash.py trees` fetches beside a server's (never held).
     final class Trees { var asks = 0, ends = 0, hold = false, held: Process?, stream: Process?, macDown = false, macAsks = 0 }
@@ -318,6 +318,23 @@ final class UITestServer {
         if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
         NSApp.activate(ignoringOtherApps: true)
     }
+    /// The app active, win key and (given) web its first responder, as a user's click leaves them; then whether macOS let it,
+    /// which may take a moment, or be refused (a locked screen): up to 3 s. It steals focus from every other app.
+    private func bringForward(_ win: NSWindow, _ web: NSView?, then: @escaping (_ active: Bool, _ key: Bool) -> Void) {
+        activateApp(); win.makeKeyAndOrderFront(nil)
+        if let web, win.firstResponder !== web { win.makeFirstResponder(web) }
+        func check(_ n: Int) {
+            if NSApp.isActive && NSApp.keyWindow === win || n == 0 { return then(NSApp.isActive, NSApp.keyWindow === win) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { check(n - 1) }
+        }
+        check(30)
+    }
+    /// "focus": true: bringForward first, its result for the reply as "focus": {"active", "key"} (nested: nativeKey's own "key" is
+    /// the key's name); else nothing, the window left in the background.
+    private func maybeFocus(_ req: [String: Any], _ win: NSWindow, _ web: NSView, then: @escaping ([String: Any]) -> Void) {
+        guard req["focus"] as? Bool ?? false else { return then([:]) }
+        bringForward(win, web) { then(["focus": ["active": $0, "key": $1]]) }
+    }
     /// A window by its uitest target name: dashboard, terminal, l1:<id>, l1:<id>:basement, terminal:<id>, else other.
     static func name(_ w: NSWindow, _ app: App) -> String {
         if w === app.window { return "dashboard" }
@@ -375,12 +392,23 @@ final class UITestServer {
             dispatchState(app: app, done: done)
         case "eval":
             dispatchEval(req, app: app, done: done)
+        // Native events stay in the background by default: several --uitest apps run side by side on one Mac. "focus": true (on
+        // nativeClick and nativeKey), or the focus cmd, first makes the app active and the target's window key, as a user's click
+        // would (document.hasFocus() true): it steals focus from every other app, other uitest slots too. macOS refuses it on a
+        // locked screen: the reply's "active" and "key" (nativeClick's and nativeKey's "focus": {"active", "key"}) say whether it took.
         case "nativeClick":  // a real AppKit mouse click on a selector's centre, delivered in-process: no Accessibility grant ("right": a right click; "count": 2 a double click; "mods": ["cmd", "alt", "shift", "ctrl"] held)
             nativeClick(req, app: app, done: done)
         case "nativeDrag":  // a real AppKit drag: press on a selector's centre, move dy points down (negative: up) in steps, release
-            nativeDrag(req, app: app, done: done)  // unless "hold"; no selector: carry on the held press from where it is
-        case "nativeKey":  // a real AppKit key press (Tab, Escape, Return, Space, Left, Right or one character; "meta": with ⌘) into the target's page
+            nativeDrag(req, app: app, done: done)  // unless "hold"; no selector: carry on the held press from where it is; "mods" held throughout
+        case "nativeKey":  // a real AppKit key press (Tab, Escape, Return, Space, Left, Right or one character; "meta": ⌘, "option": ⌥, "ctrl": ⌃) into the target's page
             nativeKey(req, app: app, done: done)
+        case "nativeHover":  // a real AppKit mouse move onto a selector's centre (+ "dx"/"dy" points): :hover, pointerover, mouseenter; "leave": off the page (in the background too)
+            nativeHover(req, app: app, done: done)
+        case "nativeWheel":  // a real scroll-wheel turn over a selector's centre: "dx"/"dy" whole pixels in the page's terms (dy > 0 scrolls down), "mods" held
+            nativeWheel(req, app: app, done: done)
+        case "focus":  // opt in: the app active, the target's window key, its page first responder (see above: it steals focus)
+            guard let web = webView(for: req["target"] as? String ?? "dashboard", app: app), let win = web.window else { return done(["ok": false, "error": "invalid target"]) }
+            bringForward(win, web) { done(["ok": true, "active": $0, "key": $1]) }
         case "action":
             dispatchAction(req, app: app, done: done)
         case "setAppearance":
@@ -779,12 +807,7 @@ final class UITestServer {
                 done(["ok": true, "l1": UITestServer.l1State(app)])
             case "activate":  // --window W: the app active with W key, as a click on W leaves it on a desktop (--uitest never is otherwise)
                 guard let win = window(for: req["window"] as? String ?? "", app: app) else { return done(["ok": false, "error": "no window"]) }
-                activateApp(); win.makeKeyAndOrderFront(nil)
-                func check(_ n: Int) {  // macOS may take a moment, or refuse (a locked screen): up to 3 s
-                    if NSApp.isActive && NSApp.keyWindow === win || n == 0 { return done(["ok": true, "active": NSApp.isActive, "key": NSApp.keyWindow === win]) }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { check(n - 1) }
-                }
-                check(30)
+                bringForward(win, nil) { done(["ok": true, "active": $0, "key": $1]) }
             case "keyEquivalent":  // --key t: ⌘T, --key T: ⌘⇧T, as the keyboard sends it: NSApp.sendEvent to the key window, then the main menu
                 guard let k = NSApp.keyWindow, let key = req["key"] as? String, let code = ["t": 17, "g": 5][key.lowercased()] else { return done(["ok": false, "error": "no key window or key"]) }
                 let flags: NSEvent.ModifierFlags = key == key.lowercased() ? .command : [.command, .shift]
@@ -845,11 +868,8 @@ final class UITestServer {
         guard let sel = req["selector"] as? String, let web = webView(for: target, app: app), let win = web.window else {
             return done(["ok": false, "error": "invalid target or missing selector"])
         }
-        let keyed: [String: NSEvent.ModifierFlags] = ["cmd": .command, "alt": .option, "shift": .shift, "ctrl": .control]
-        let names = req["mods"] as? [String] ?? [], mods = names.compactMap { keyed[$0] }
-        guard mods.count == names.count else { return done(["ok": false, "error": "unknown modifier in \(names)"]) }
-        let flags = NSEvent.ModifierFlags(mods)
-        centre(of: sel, in: web, done: done) { xy, p in
+        guard let flags = UITestServer.mods(req, done) else { return }
+        maybeFocus(req, win, web) { focused in self.centre(of: sel, in: web, done: done) { xy, p in
             let t = ProcessInfo.processInfo.systemUptime, right = req["right"] as? Bool ?? false, count = max(1, req["count"] as? Int ?? 1)
             func ev(_ type: NSEvent.EventType, _ n: Int) -> NSEvent? {
                 NSEvent.mouseEvent(with: type, location: p, modifierFlags: flags, timestamp: t, windowNumber: win.windowNumber,
@@ -862,8 +882,87 @@ final class UITestServer {
                 }
                 if right { web.rightMouseDown(with: down); web.rightMouseUp(with: up) } else { web.mouseDown(with: down); web.mouseUp(with: up) }
             }
+            done(focused.merging(["ok": true, "x": xy[0], "y": xy[1]]) { $1 })
+        } }
+    }
+
+    /// The modifiers a native event holds, "mods": ["cmd", "alt", "shift", "ctrl"]; nil (and the error replied) for one it doesn't know.
+    private static func mods(_ req: [String: Any], _ done: ([String: Any]) -> Void) -> NSEvent.ModifierFlags? {
+        let keyed: [String: NSEvent.ModifierFlags] = ["cmd": .command, "alt": .option, "shift": .shift, "ctrl": .control]
+        let names = req["mods"] as? [String] ?? [], mods = names.compactMap { keyed[$0] }
+        guard mods.count == names.count else { done(["ok": false, "error": "unknown modifier in \(names)"]); return nil }
+        return NSEvent.ModifierFlags(mods)
+    }
+
+    /// A request's dx and dy points, refused (nil, the error replied) past ±10000: a huge one traps a conversion or blocks the main thread.
+    private static func offset(_ req: [String: Any], _ done: ([String: Any]) -> Void) -> (dx: Double, dy: Double)? {
+        let dx = (req["dx"] as? NSNumber)?.doubleValue ?? 0, dy = (req["dy"] as? NSNumber)?.doubleValue ?? 0
+        guard dx.isFinite, dy.isFinite, abs(dx) <= 10_000, abs(dy) <= 10_000 else { done(["ok": false, "error": "dx/dy out of range (±10000)"]); return nil }
+        return (dx, dy)
+    }
+
+    /// The pointer moved over the page so WebKit hit-tests it: :hover, pointerover/mouseenter on what's under it, pointerout/
+    /// mouseleave on what it left. Onto a selector's centre, dx/dy points off it (dy down); "leave": just off the page's top-left.
+    /// A buttonless leftMouseDragged, not a mouseMoved: WebKit hit-tests a mouseMoved only for an active page (a key window) and a
+    /// background --uitest one never is, but a move with a button always. No press went before it (nor pressed(true)), so the
+    /// page sees a plain move: buttons 0, no click or drag. (After an AppKit drag session, WebKit drops mouseDragged until the next
+    /// mouseDown: a hover then needs a click first. No --uitest page starts one: no draggable elements.)
+    private func nativeHover(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
+        let target = req["target"] as? String ?? "dashboard", leave = req["leave"] as? Bool ?? false
+        guard let web = webView(for: target, app: app), let win = web.window, leave || req["selector"] is String else {
+            return done(["ok": false, "error": "invalid target or missing selector"])
+        }
+        guard held == nil else { return done(["ok": false, "error": "a drag is held: carry it on, or release it, first"]) }
+        guard !leave || ["selector", "dx", "dy"].allSatisfy({ req[$0] == nil }) else {
+            return done(["ok": false, "error": "leave goes off the page: no selector, dx or dy with it"])
+        }
+        guard let flags = UITestServer.mods(req, done), let (dx, dy) = UITestServer.offset(req, done) else { return }
+        func move(_ at: NSPoint, _ reply: [String: Any]) {
+            guard let e = NSEvent.mouseEvent(with: .leftMouseDragged, location: at, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+                                             windowNumber: win.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0)
+            else { return done(["ok": false, "error": "no event"]) }
+            web.mouseDragged(with: e)
+            done(reply)
+        }
+        if leave { return move(web.convert(NSPoint(x: -1, y: web.isFlipped ? -1 : web.bounds.height + 1), to: nil), ["ok": true, "left": true]) }
+        centre(of: req["selector"] as? String ?? "", in: web, done: done) { xy, p in
+            // again here: another request may have pressed while the lookup ran, and a move then would drag it
+            guard self.held == nil else { return done(["ok": false, "error": "a drag is held: carry it on, or release it, first"]) }
+            move(NSPoint(x: p.x + dx, y: p.y - dy), ["ok": true, "x": xy[0] + dx, "y": xy[1] + dy])
+        }
+    }
+
+    /// A scroll-wheel turn as the window routes one to the WKWebView: a CGEvent in pixels (a trackpad's precise deltas), made an
+    /// NSEvent over the selector's centre in its window. dx/dy in the page's terms: dy > 0 scrolls down, the page's deltaY > 0.
+    private func nativeWheel(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
+        let target = req["target"] as? String ?? "dashboard"
+        guard let sel = req["selector"] as? String, let web = webView(for: target, app: app), let win = web.window else {
+            return done(["ok": false, "error": "invalid target or missing selector"])
+        }
+        guard let flags = UITestServer.mods(req, done), let (dx, dy) = UITestServer.offset(req, done) else { return }
+        guard dx.rounded() != 0 || dy.rounded() != 0 else { return done(["ok": false, "error": "dx/dy round to no wheel turn (whole pixels)"]) }
+        centre(of: sel, in: web, done: done) { xy, p in
+            guard let e = UITestServer.wheel(dx: dx, dy: dy, flags: flags, at: p, in: win) else {
+                return done(["ok": false, "error": "no wheel event at the selector's point"])
+            }
+            web.scrollWheel(with: e)
             done(["ok": true, "x": xy[0], "y": xy[1]])
         }
+    }
+
+    /// The wheel's NSEvent at p in win. NSEvent(cgEvent:) finds its window by the window-under-the-pointer field and p by the event's
+    /// screen location (top-left origin); with no window found, the screen location stands for the window's, so p goes there instead.
+    private static func wheel(dx: Double, dy: Double, flags: NSEvent.ModifierFlags, at p: NSPoint, in win: NSWindow) -> NSEvent? {
+        guard let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: Int32(-dy.rounded()), wheel2: Int32(-dx.rounded()), wheel3: 0) else { return nil }
+        let top = NSScreen.screens.first?.frame.maxY ?? 0, s = win.convertPoint(toScreen: p)
+        cg.flags = CGEventFlags(rawValue: UInt64(flags.rawValue))
+        cg.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(win.windowNumber))
+        cg.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(win.windowNumber))
+        for at in [CGPoint(x: s.x, y: top - s.y), CGPoint(x: p.x, y: top - p.y)] {
+            cg.location = at
+            if let e = NSEvent(cgEvent: cg), abs(e.locationInWindow.x - p.x) < 1, abs(e.locationInWindow.y - p.y) < 1 { return e }
+        }
+        return nil
     }
 
     /// A selector's centre: in the page (scrolled into view first), and in its window's coordinates.
@@ -878,13 +977,15 @@ final class UITestServer {
     /// A drag as the window routes one to the WKWebView: mouseDown, mouseDragged every 4 points (WebKit coalesces a burst: the
     /// page may see one pointermove, at the end), mouseUp. While it's held,
     /// NSEvent.pressedMouseButtons (which WebKit reads for a pointer event's `buttons`) says the left button is down, as the
-    /// hardware would: synthesized events never press it. "hold": keep it pressed, for a snapshot to land mid-drag.
+    /// hardware would: synthesized events never press it. "hold": keep it pressed, for a snapshot to land mid-drag. "mods": held
+    /// from the press to the release (a carried-on drag keeps its press's).
     private func nativeDrag(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
-        let dy = (req["dy"] as? NSNumber)?.doubleValue ?? 0, hold = req["hold"] as? Bool ?? false
-        // a bound before the press: past Int.max the step count traps, and a huge one blocks the main thread
-        guard dy.isFinite, abs(dy) <= 10_000 else { return done(["ok": false, "error": "dy out of range (±10000)"]) }
+        let hold = req["hold"] as? Bool ?? false
+        guard req["dx"] == nil else { return done(["ok": false, "error": "a drag moves dy only: no dx"]) }
+        guard let (_, dy) = UITestServer.offset(req, done) else { return }  // before the press: a huge dy traps the step count or blocks the main thread
+        var flags = held?.flags ?? []
         func ev(_ type: NSEvent.EventType, _ at: NSPoint, _ win: NSWindow) -> NSEvent? {
-            NSEvent.mouseEvent(with: type, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
+            NSEvent.mouseEvent(with: type, location: at, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
                                context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)
         }
         func drag(_ web: WKWebView, from: NSPoint) {
@@ -896,7 +997,7 @@ final class UITestServer {
                 if let e = ev(.leftMouseDragged, at, win) { web.mouseDragged(with: e) }
             }
             if hold {
-                held = (web, at)
+                held = (web, at, flags)
             } else {
                 held = nil
                 UITestServer.pressed(false)  // first: WebKit reads the buttons as it takes the up, and one still down makes it a pointermove
@@ -908,6 +1009,8 @@ final class UITestServer {
             let target = req["target"] as? String ?? "dashboard"
             guard held == nil else { return done(["ok": false, "error": "a drag is held: carry it on, or release it, first"]) }
             guard let web = webView(for: target, app: app), let win = web.window else { return done(["ok": false, "error": "invalid target"]) }
+            guard let mods = UITestServer.mods(req, done) else { return }
+            flags = mods
             centre(of: sel, in: web, done: done) { _, p in
                 // again here: another request may have pressed while the lookup ran (drag() is synchronous, so this holds)
                 guard self.held == nil else { return done(["ok": false, "error": "a drag is held: carry it on, or release it, first"]) }
@@ -917,7 +1020,9 @@ final class UITestServer {
                 web.mouseDown(with: down)
                 drag(web, from: p)
             }
-        } else if let (web, at) = held {
+        } else if let (web, at, _) = held {
+            // the press's mods held on: a carry-on can't change them, so it refuses any rather than drop them unseen
+            guard req["mods"] == nil else { return done(["ok": false, "error": "a held drag keeps its press's mods: give none to carry it on"]) }
             drag(web, from: at)
         } else {
             done(["ok": false, "error": "no drag held: give a selector"])
@@ -960,6 +1065,7 @@ final class UITestServer {
         var flags: NSEvent.ModifierFlags = (req["shift"] as? Bool ?? false) ? .shift : []
         if req["meta"] as? Bool ?? false { flags.insert(.command) }
         if req["option"] as? Bool ?? false { flags.insert(.option) }
+        if req["ctrl"] as? Bool ?? false { flags.insert(.control) }
         let typed = req["chars"] as? String ?? chars  // what the modifiers make of it (⌥[ is “ on a Mac); the key itself stays `chars`
         func ev(_ type: NSEvent.EventType) -> NSEvent? {
             NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
@@ -967,13 +1073,16 @@ final class UITestServer {
                              isARepeat: false, keyCode: code)
         }
         guard let down = ev(.keyDown), let up = ev(.keyUp) else { return done(["ok": false, "error": "no event"]) }
-        if win.firstResponder !== web { win.makeFirstResponder(web) }
-        // "equiv": as AppKit routes a ⌘ key, the window's views (the page) first, then the main menu, else a plain keyDown
-        if req["equiv"] as? Bool ?? false {
-            if !win.performKeyEquivalent(with: down), NSApp.mainMenu?.performKeyEquivalent(with: down) != true { web.keyDown(with: down) }
-        } else { web.keyDown(with: down) }
-        web.keyUp(with: up)
-        done(["ok": true, "key": key, "shift": flags.contains(.shift), "meta": flags.contains(.command), "option": flags.contains(.option)])
+        maybeFocus(req, win, web) { focused in
+            if win.firstResponder !== web { win.makeFirstResponder(web) }
+            // "equiv": as AppKit routes a ⌘ key, the window's views (the page) first, then the main menu, else a plain keyDown
+            if req["equiv"] as? Bool ?? false {
+                if !win.performKeyEquivalent(with: down), NSApp.mainMenu?.performKeyEquivalent(with: down) != true { web.keyDown(with: down) }
+            } else { web.keyDown(with: down) }
+            web.keyUp(with: up)
+            done(focused.merging(["ok": true, "key": key, "shift": flags.contains(.shift), "meta": flags.contains(.command), "option": flags.contains(.option),
+                                  "ctrl": flags.contains(.control)]) { $1 })
+        }
     }
 
     private func applyAppearance(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
