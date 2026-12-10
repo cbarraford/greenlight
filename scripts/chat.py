@@ -1567,6 +1567,7 @@ def stop_shell(task_id):
     return bool(hits)
 
 
+_STAGE_RE = re.compile(r"```[ \t]*stage(?![A-Za-z0-9]).*?(?:```|\Z)", re.I | re.S)
 _SCREEN_MARK = r"[*_]*\[screen\][*_]*:?[*_]*"
 _SCREEN_RE = re.compile(rf"(?im)^[ \t]*{_SCREEN_MARK}[ \t]*|[ \t]+{_SCREEN_MARK}[ \t]*$|^[ \t]*`\[screen\]:?`:?[ \t]*$")
 
@@ -1582,7 +1583,7 @@ def _split_screen(text):
 def asked_question(reply):
     """The end of a reply that ends on a question (a `?` or the Options line, under the app's [hexes:] lines), else None:
     the question with the offer above it, "I can add a meter.\n\nWhere should it go?"."""
-    text = re.sub(r"(\s*\[[a-z]+:[^\]\n]*\])+\s*\Z", "", reply or "").strip()
+    text = re.sub(r"(?:\s*\[[a-z]+:(?:[^\[\]\n]|\[[^\[\]\n]*\])*\])+\s*\Z", "", _STAGE_RE.sub("", reply or "")).strip()
     gist, detail = _split_screen(text)
     if detail is not None:
         g_body, g_opts = decisions.split_options(gist)
@@ -1834,17 +1835,21 @@ def _mark_question_stale_unlocked():
         df.write("stale")
 
 
-def _free_key(identity):
-    """The parts of a card's identity a commit-free question binds to: all but its head SHA (3) and target branch (5); its
-    step may move with the push (review → CI), so only done-ness counts, as in _target_stale."""
-    return identity[:3] + identity[4:5] + identity[6:8] + tuple(_stage_done(s) for s in identity[8:9]) + identity[9:]
+def _question_key(identity, bound):
+    """Match _target_stale: compare whether the workspace is done, and pin head and target for commit-bound actions."""
+    target = identity[:6] if bound else identity[:3] + identity[4:5]
+    return target + identity[6:8] + tuple(_stage_done(s) for s in identity[8:9]) + identity[9:]
 
 
 def _identity_moved(fresh, identity, bound):
-    """A named card changed while the reply was composed; a commit-free question ignores its head SHA and target branch."""
-    if bound or not isinstance(fresh, tuple) or not isinstance(identity, tuple) or len(fresh) != len(identity) or len(identity) < 6:
+    """A named card changed in a way that invalidates the question while the reply was composed."""
+    if not isinstance(fresh, tuple) or not isinstance(identity, tuple) or len(fresh) != len(identity) or len(identity) < 6:
         return fresh != identity
-    return _free_key(fresh) != _free_key(identity)
+    if bound and fresh[8:9] != identity[8:9]:
+        before, after = ((stage or "").rsplit(" ", 1)[-1].partition("/")[0] for stage in (identity[8], fresh[8]))
+        if (before, after) != ("ready", "merge"):
+            return True
+    return _question_key(fresh, bound) != _question_key(identity, bound)
 
 
 def _save_reply_question_unlocked(question, request_snapshot, reservation, kind):
@@ -1854,7 +1859,7 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind)
         with contextlib.suppress(OSError):
             os.remove(asked)
         _mark_question_stale_unlocked()
-        return
+        return False
     try:
         import dash
         fresh = dash.board(with_ids=True)
@@ -1864,7 +1869,7 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind)
             with contextlib.suppress(OSError):
                 os.remove(asked)
             _mark_question_stale_unlocked()
-            return
+            return False
         _write_private(os.path.join(DIR, QUESTION_DELIVERY + scope_suffix()), reservation[0] if reservation else "pending")
         _write_private(asked, (os.environ.get("GREENLIGHT_REQUEST", "") + ASKED + question)[-16384:])
         target_ids = [identity[6] if isinstance(identity, tuple) and len(identity) > 6 and identity[6] else name
@@ -1873,6 +1878,8 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind)
         if stale_pending_question(request_snapshot):
             clear_stale_question_unlocked()
             _mark_question_stale_unlocked()
+            return False
+        return True
     except Exception:
         with contextlib.suppress(OSError):
             os.remove(asked)
@@ -1882,6 +1889,7 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind)
             with open(os.path.join(DIR, RESETTING), "w") as rf:
                 rf.write("question recovery needed")
         _mark_question_stale_unlocked()
+        return False
 
 
 def _attempt_err_text(err, norm):
@@ -2143,10 +2151,13 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
             if not stale_cleared or answer_text.strip().startswith(tuple(decisions.REPLY.values())):
                 decisions.quiet("heard", answer_text, chat=chat_identity())
             asked, question = asked_path(), asked_question(norm.reply)
+            question_status = "none"
             if question:
-                _save_reply_question_unlocked(question, request_snapshot, reservation, kind)
+                question_status = "saved" if _save_reply_question_unlocked(question, request_snapshot, reservation, kind) else "expired"
             elif os.path.exists(asked):
                 os.remove(asked)
+            if getattr(norm, "pending_done", None) is not None:
+                norm.pending_done["question_status"] = question_status
             silent_watch = kind == "watch" and (norm.reply or "").strip().lower().startswith("(nothing)")
             if engine == "claude" and not silent_watch:
                 TURN["pending_denials"] = list(norm.denials)

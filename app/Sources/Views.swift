@@ -307,6 +307,10 @@ struct MsgView: View, Looked {
                     Label { Text("Updated the canvas") } icon: { Image(ds: "panel", size: iconSize(DS.TypeRole.caption.size)) }
                         .font(ui(DS.TypeRole.caption)).foregroundColor(dim)
                 }
+                if m.questionExpired {
+                    Label { Text(Staged.expiredQuestionNotice) } icon: { Image(ds: "close", size: iconSize(DS.TypeRole.caption.size)) }
+                        .font(ui(DS.TypeRole.caption)).foregroundColor(dim)
+                }
                 if !m.options.isEmpty { choices(open, q) }
                 if !m.approvals.isEmpty { approvals }
             }.frame(maxWidth: .infinity, alignment: .leading)
