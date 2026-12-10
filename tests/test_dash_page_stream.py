@@ -1,7 +1,9 @@
 """dash.py's stream leaves the radar's per-puck `overlaps` out (no app or page code reads them), and `dash.py page` times
-its facts and any layout design in a `page` span that says why it designed again."""
+its facts and any layout design in a `page` span that says why it designed again; with `--quick` the page's
+facts never wait on the model, and one workspace's designer runs one at a time."""
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 from pathlib import Path
@@ -164,3 +166,74 @@ def test_page_change_without_a_layout_is_a_miss(gl_home):
     assert dash.page_change({"v": dash.PAGE_V, "sig": s}, s, parts) == ("hit", None)  # a match needs no layout check
     assert dash.page_change({"v": dash.PAGE_V, "sig": "x", "layout": "junk"}, s, parts) == ("miss", "none")
     assert dash.page_change({"v": dash.PAGE_V, "sig": "x", "layout": LAYOUT, "parts": parts}, s, parts) == ("stale", "unknown")
+
+
+# ---- quick (stale-while-revalidate) and the per-workspace single flight
+
+
+def test_quick_stale_returns_the_cached_layout_without_the_model(gl_home):
+    _page(_puck())
+    designed = json.loads(_cache_file().read_text())["designed"]
+    out, calls, ev = _page(_puck(state="working"), quick=True)
+    assert calls == 0 and out["stale"] is True and out["layout"] == LAYOUT and out["designed"] == designed
+    assert out["facts"] == {"puck": _puck(state="working")} and "parts" not in out
+    assert (ev["op"], ev["changed"], ev["result"]) == ("stale", "state", "deferred") and "design_secs" not in ev
+    assert json.loads(_cache_file().read_text())["sig"] == dash.sig(_puck())  # the cache waits for the real designer
+    out, calls, _ = _page(_puck(state="working"))  # the follow-up without quick designs it
+    assert calls == 1 and "stale" not in out
+
+
+def test_quick_miss_has_facts_and_no_layout(gl_home):
+    out, calls, ev = _page(_puck(), quick=True)
+    assert calls == 0 and out["stale"] is True and "layout" not in out and out["facts"] == {"puck": _puck()}
+    assert (ev["op"], ev["result"]) == ("miss", "deferred") and not _cache_file().exists()
+
+
+def test_quick_hit_is_the_plain_reply(gl_home):
+    plain, _, _ = _page(_puck())
+    out, calls, ev = _page(_puck(), quick=True)
+    assert calls == 0 and out == plain and ev["op"] == "hit" and "result" not in ev
+
+
+def test_a_run_that_waited_uses_the_layout_designed_meanwhile(gl_home, monkeypatch):
+    """Another run (the app's background build) designed this sig while this one waited on the lock: no second model run."""
+    @contextlib.contextmanager
+    def other_run_finished(name, wait=None):
+        dash._write_json(_cache_file(), {"v": dash.PAGE_V, "sig": dash.sig(_puck()), "parts": dash.sig_parts(_puck()),
+                                         "designed": 7, "layout": LAYOUT})
+        yield True
+    monkeypatch.setattr(dash, "_page_lock", other_run_finished)
+    out, calls, ev = _page(_puck())
+    assert calls == 0 and out["designed"] == 7 and (ev["op"], ev["result"]) == ("miss", "shared") and "design_secs" not in ev
+    _, calls, ev = _page(_puck(), fresh=True)  # the Refresh button asks for a new pick even so
+    assert calls == 1 and "result" not in ev
+
+
+def test_a_held_lock_keeps_the_cached_layout_after_the_wait(gl_home, monkeypatch):
+    _page(_puck())
+    monkeypatch.setattr(dash, "PAGE_LOCK_WAIT", 0)
+    with dash._page_lock("ws") as held:  # another run is designing this workspace
+        assert held is True
+        out, calls, ev = _page(_puck(state="working"))
+    assert calls == 0 and out["layout"] == LAYOUT and "stale" not in out and "error" not in out
+    assert (ev["op"], ev["result"]) == ("stale", "busy") and isinstance(ev["lock_secs"], int | float)
+    _, calls, _ = _page(_puck(state="working"))  # released: the next run designs
+    assert calls == 1
+
+
+def test_page_lock_is_per_workspace_and_released(gl_home):
+    with dash._page_lock("ws", wait=0) as a, dash._page_lock("other", wait=0) as b:
+        assert a is True and b is True
+        with dash._page_lock("ws", wait=0) as c:
+            assert c is False
+    with dash._page_lock("ws", wait=0) as d:
+        assert d is True
+
+
+def test_cli_passes_quick(gl_home, monkeypatch, capsys):
+    seen = {}
+    monkeypatch.setattr(dash, "page", lambda name, fresh, quick, **kw: seen.update(name=name, fresh=fresh, quick=quick) or {"name": name})
+    dash._cli_named_ws(["page", "ws", "--quick", "--model", "m1"])
+    assert seen == {"name": "ws", "fresh": False, "quick": True}
+    dash._cli_named_ws(["page", "ws"])
+    assert seen == {"name": "ws", "fresh": False, "quick": False}

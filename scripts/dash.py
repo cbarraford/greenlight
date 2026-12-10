@@ -4,7 +4,9 @@
     dash.py snapshot          one JSON line: every workspace as a puck
     dash.py stream [secs] [--trees]  a snapshot every `secs` (default 10); records state changes as history. --trees: each
                               also carries the Basement's `dash.py trees` payload as `basement` (the app's one feed)
-    dash.py page <ws> [--fresh] [--model M] [--effort E]  one JSON line: facts + an AI-designed layout for that workspace's page
+    dash.py page <ws> [--fresh] [--quick] [--model M] [--effort E]  one JSON line: facts + an AI-designed layout for that
+                              workspace's page. --quick: never waits on the model; a layout due for a redesign comes as
+                              cached with stale: true (ask again without --quick for the new one)
     dash.py suggest <ws> [--model M] [--effort E]  one JSON line: the next prompt to give an agent there (the console drawer, the
                                                     hover card's button); cached per state, and snapshots carry it as `suggestion`
     dash.py run <ws> < prompt                       launch an agent in that workspace with the prompt on stdin
@@ -47,6 +49,7 @@ widgets, so a bad layout degrades to fewer cards, never to executed output.
 import base64
 import calendar
 import contextlib
+import fcntl
 import hashlib
 import importlib
 import json
@@ -2783,30 +2786,81 @@ def page_change(cached, s, parts, fresh=False):
     return "stale", "+".join(k for k, a, b in zip(SIG_FIELDS, old, parts, strict=True) if a != b) or "unknown"
 
 
-def page(name, fresh=False, **designer):
+PAGE_LOCK_WAIT = 240  # seconds a page run waits for another run designing the same workspace (harness.ask: 180 s per model run)
+
+
+@contextlib.contextmanager
+def _page_lock(name, wait=None):
+    """Single flight per workspace: the app's background build, an open page's follow-up and a reopen never run the designer
+    for one workspace at once. Yields True once held, False when another run still held it after `wait` seconds."""
+    path = DASH / "pages" / f"{safe(name)}.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    end = time.monotonic() + (PAGE_LOCK_WAIT if wait is None else wait)
+    with path.open("a") as fh:
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    yield False
+                    return
+                time.sleep(0.25)
+        try:
+            yield True
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _cached_page_dict(name):
+    c = cached_page(name)
+    return c if isinstance(c, dict) else {}
+
+
+def _redesign(name, f, s, parts, fresh, sp, designer):
+    """The page's layout designed again, under _page_lock. A run that waited on another one designing this workspace uses its
+    layout when that one is current (result shared); one that gave up waiting keeps the cached layout (result busy)."""
+    t = time.monotonic()
+    with _page_lock(name) as held:
+        sp["lock_secs"] = time.monotonic() - t
+        cached = _cached_page_dict(name)
+        if not held:
+            sp["result"] = "busy"
+            return cached
+        if not fresh and page_change(cached, s, parts)[0] == "hit":
+            sp["result"] = "shared"
+            return cached
+        t = time.monotonic()
+        try:
+            cached = {"v": PAGE_V, "sig": s, "parts": parts, "designed": int(time.time()), "layout": design(f, **designer)}
+            _write_json(DASH / "pages" / f"{safe(name)}.json", cached)
+        except Exception as e:  # designer down / out of tokens: keep the old layout, say why
+            sp["result"] = "failed"
+            cached = cached | {"error": f"designer failed: {str(e)[:200]}"}
+        sp["design_secs"] = time.monotonic() - t
+    return cached
+
+
+def page(name, fresh=False, quick=False, **designer):
     """facts + the page's layout, designed again (a model run) when its sig or PAGE_V moved since the cached one, or when
-    fresh. A `page` span times the facts and any design: op hit (the cached layout), miss (none cached) or stale (a cached
-    one redesigned), and `changed`, what moved (page_change)."""
+    fresh. quick: never design; a layout that would be is returned as cached (none on a miss) with stale: true, and the page
+    asks again without quick for the new one (stale-while-revalidate: the facts don't wait on the model).
+    A `page` span times the facts and any design: op hit (the cached layout), miss (none cached) or stale (a cached
+    one redesigned), and `changed`, what moved (page_change); result deferred for a quick stale reply."""
     with diag.span("page", ws_h=diag.h(name)) as sp:
         t = time.monotonic()
         f = facts(name)
         sp["facts_secs"] = time.monotonic() - t
-        cache = DASH / "pages" / f"{safe(name)}.json"
-        cached = cached_page(name)
-        if not isinstance(cached, dict):
-            cached = {}
+        cached = _cached_page_dict(name)
         s, parts = sig(f["puck"]), sig_parts(f["puck"])
         sp["op"], sp["changed"] = page_change(cached, s, parts, fresh)
-        if sp["op"] != "hit":
-            t = time.monotonic()
-            try:
-                cached = {"v": PAGE_V, "sig": s, "parts": parts, "designed": int(time.time()), "layout": design(f, **designer)}
-                _write_json(cache, cached)
-            except Exception as e:  # designer down / out of tokens: keep the old layout, say why
-                sp["result"] = "failed"
-                cached = cached | {"error": f"designer failed: {str(e)[:200]}"}
-            sp["design_secs"] = time.monotonic() - t
-        return {"name": name, "facts": f, **{k: v for k, v in cached.items() if k != "parts"}}
+        stale = sp["op"] != "hit" and quick
+        if stale:
+            sp["result"] = "deferred"
+        elif sp["op"] != "hit":
+            cached = _redesign(name, f, s, parts, fresh, sp, designer)
+        out = {"name": name, "facts": f, **{k: v for k, v in cached.items() if k != "parts"}}
+        return (out | {"stale": True}) if stale else out
 
 
 def _claude_entries_ts(f):
@@ -4094,7 +4148,7 @@ _TREE_OPS = frozenset({"info", "rm", "goal", "cfg", "merge", "auto-merge", "read
 def _cli_named_ws(a):
     cmd = a[0]
     if cmd == "page":
-        _cli_json(a, lambda: page(a[1], "--fresh" in a, **_model_opts(a)), {"name": a[1]})
+        _cli_json(a, lambda: page(a[1], "--fresh" in a, "--quick" in a, **_model_opts(a)), {"name": a[1]})
     elif cmd == "suggest":
         _cli_json(a, lambda: suggest(a[1], **_model_opts(a)), {"name": a[1]})
     elif cmd == "run":
