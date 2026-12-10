@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Workspaces on the other hosts that run greenlight (#292): Chief sees them on its board and acts on them there.
 
-    peers.py boards [--refresh] [--json]          every peer's unfinished workspaces (cached PEERS_TTL seconds)
+    peers.py boards [--refresh] [--json] [--all]  every peer's unfinished workspaces (cached PEERS_TTL seconds); in a chat
+                                                  window ($GREENLIGHT_ONLY) the text lists only its, --all every one
     peers.py locate <name|path|id>                the peer a workspace lives on (exit 1: none known)
     peers.py run <peer> -- <script> <args…>       an allowlisted greenlight script on the peer, over ssh
 
@@ -254,23 +255,29 @@ def run(peer, script, args):
     return rc
 
 
-def _print_boards(got):
+def _print_boards(got, every=False):
+    """The listing as text; in a chat window ($GREENLIGHT_ONLY) only its workspaces, unless `every` (--all)."""
+    only = None if every or not os.environ.get("GREENLIGHT_ONLY") else json.loads(os.environ["GREENLIGHT_ONLY"])
+    if only is not None:
+        paths, repos = (only, []) if isinstance(only, list) else (only.get("paths") or [], only.get("repos") or [])
     for p, b in got.items():
         if b.get("err"):
             print(f"{p}: {b['err']}")
             continue
-        print(f"{p} ({len(b['rows'])} unfinished):")
-        for r in b["rows"]:
+        rows = [r for r in b["rows"] if only is None or r["path"] in paths or (r.get("repo") and r["repo"] in repos)]
+        hidden = len(b["rows"]) - len(rows)
+        print(f"{p} ({len(rows)} unfinished" + (f"; {hidden} outside this window: --all lists them" if hidden else "") + "):")
+        for r in rows:
             print(f"- {r['name']} ({r['ref'] or 'no MR'}, {r['project']}): {r['step']} · on {r['owner']} · {r['path']}")
 
 
 def main(argv=None):
     a = list(sys.argv[1:] if argv is None else argv)
     cmd = a[0] if a else "boards"
-    if cmd == "boards" and set(a[1:]) <= {"--refresh", "--json", "--quiet"}:
+    if cmd == "boards" and set(a[1:]) <= {"--refresh", "--json", "--quiet", "--all"}:
         got = boards(refresh="--refresh" in a)
         if "--quiet" not in a:
-            print(json.dumps(got, indent=1)) if "--json" in a else _print_boards(got)
+            print(json.dumps(got, indent=1)) if "--json" in a else _print_boards(got, every="--all" in a)
             if not got:
                 print("no peers: add ssh host aliases to config.json `peers`", file=sys.stderr)
         return 0

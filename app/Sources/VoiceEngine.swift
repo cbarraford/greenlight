@@ -291,10 +291,10 @@ final class Voice: NSObject, ObservableObject {
     /// The stage is idle (#208): voice mode's start, before any turn draws. Each snapshot redraws the board in place (the same
     /// card: only what changed moves), or goes to Listening when nothing's left, and back to the board when something is.
     var idleStage = false, boardUp = false
-    func board(_ pucks: [[String: Any]], first: Bool = false) {
+    func board(_ pucks: [[String: Any]], first: Bool = false) {  // the window's projects only (dwimScopedPucks), as Chief's BOARD
         guard on, idleStage, core?.run == nil else { return }
         let listen: [Any] = ["Listening", "Say something, or “goodbye” to stop."]
-        if let b = idleBoard(pucks) { if boardUp { js("stage.spec", [b]) } else { put("stage.spec", [b], by: "app") }; boardUp = true }  // the trail: when it comes, not each snapshot
+        if let b = idleBoard(dwimScopedPucks(pucks, core?.scope())) { if boardUp { js("stage.spec", [b]) } else { put("stage.spec", [b], by: "app") }; boardUp = true }  // the trail: when it comes, not each snapshot
         else if first { put("stage.wait", listen, by: "app") }
         else if boardUp { boardUp = false; js("stage.idle", listen) }  // behind a card you went back to, if you did
     }

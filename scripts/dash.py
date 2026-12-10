@@ -19,6 +19,8 @@
     dash.py logshare <ws> [--req N] < text          one JSON line: {text, removed}: the log text with private details taken out
     dash.py board [--all]                           the chat's BOARD: each unfinished workspace's step, owner and next move;
                                                     in a chat window only that window's (GREENLIGHT_ONLY), --all every one
+    dash.py forge [<owner/repo> | --all]            the user's open MRs/PRs, reviews and issues (in a chat window only its
+                                                    projects', --all every one), or everything open in one repo
     dash.py trees                                   one JSON line: every native Worktrunk workspace, for the terminal's sidebar
                                                     (and `usage`, the footer's plan meters: usage.py)
     dash.py stats [--since 7d|30d]                  one JSON line: the Stats sheet (diag.py bench, with this machine's repo names)
@@ -435,10 +437,48 @@ def tree_signoff(path):
 
 
 class BoardAllow(dict):
-    """Card identities plus displayed worktree IDs, in-scope done targets, and the last full scan's timestamp."""
+    """Card identities plus displayed worktree IDs, in-scope done targets, and the last full scan's timestamp. In a window:
+    `projects`, the window's projects (forge paths and bare repo names), and `outside`, every other project the scan knows."""
     members: list
     done: dict
     scanned: int | None = None
+    projects: list | None = None
+    outside: list | None = None
+
+
+def window_only(only=None):
+    """The window the chat is in as {"paths", "repos"}: `only` as given, else $GREENLIGHT_ONLY (JSON the chat sets; a bare
+    list is paths only). None: every project (no window, or False: `--all`, the user asked past it)."""
+    if only is False:
+        return None
+    if only is None:
+        raw = os.environ.get("GREENLIGHT_ONLY")
+        if not raw:
+            return None
+        only = json.loads(raw)
+    if isinstance(only, list):
+        return {"paths": only, "repos": []}
+    if isinstance(only, dict):
+        return {"paths": only.get("paths") or [], "repos": only.get("repos") or []}
+    raise ValueError("GREENLIGHT_ONLY must be a JSON list or object")
+
+
+def in_window(r, scope):
+    """A row (a scan's or a peer's) in the window: one of its worktrees, or in one of its repos (made after it listed them)."""
+    return r.get("path") in scope["paths"] or bool(r.get("repo")) and r["repo"] in scope["repos"]
+
+
+def project_in(project, inside):
+    """A forge project (`group/sub/repo`) in the window's projects: by its path, or its last part against a bare repo name."""
+    return bool(project) and (project in inside or project.rsplit("/", 1)[-1] in inside)
+
+
+def window_projects(rows, scope):
+    """(inside, outside), sorted: the forge projects of the window's workspaces plus its repos' names, and every other
+    project the scan knows (what the chat must keep out of a scoped window: notes, forge lists)."""
+    inside = {r["project"] for r in rows if r.get("project") and in_window(r, scope)} | {x for x in scope["repos"] if x}
+    outside = {r["project"] for r in rows if r.get("project") and not project_in(r["project"], inside)}
+    return sorted(inside), sorted(outside)
 
 
 def board(only=None, with_ids=False):
@@ -448,21 +488,16 @@ def board(only=None, with_ids=False):
     False (`dash.py board --all`): every workspace on this host, whatever window the chat is in.
     A workspace in one of its repos counts even when the window listed its worktrees before that one existed.
     Like the dashboard, the scan is joined with a live `worktree ps`: a workspace created since the scan is on the board at once."""
-    if only is False:  # `dash.py board --all`: Chief asked past its window
-        only = None
-    elif only is None and os.environ.get("GREENLIGHT_ONLY"):
-        only = json.loads(os.environ["GREENLIGHT_ONLY"])
-        if not isinstance(only, (list, dict)):
-            raise ValueError("GREENLIGHT_ONLY must be a JSON list or object")
+    only = window_only(only)
     rows, blk, scanned = _board_rows()
     identity_counts: dict = {}
     for r in rows:
         ident = (r["name"], (r.get("mr") or {}).get("ref"), r["project"])
         identity_counts[ident] = identity_counts.get(ident, 0) + 1
-    if only is not None:
-        paths, repos = (only, []) if isinstance(only, list) else (only.get("paths") or [], only.get("repos") or [])
-        rows = [r for r in rows if r.get("path") in paths or r.get("repo") and r["repo"] in repos]
     lines, done, allowed = [], 0, BoardAllow()
+    if only is not None:
+        allowed.projects, allowed.outside = window_projects(rows, only)
+        rows = [r for r in rows if in_window(r, only)]
     allowed.members = []
     allowed.done = {}
     allowed.scanned = scanned
@@ -588,9 +623,11 @@ def forge_line(it, ws, now):
             + (f" · workspace: {ws[it['ref']]}" if it["ref"] in ws else ""))
 
 
-def forge(repo=None):
+def forge(repo=None, only=None):
     """Open issues and MRs/PRs with their statuses, for the chat to suggest what to pick up: mine (to review, authored,
-    assigned issues) on both forges, or with repo every open one in that repo. Workspaces already on one are named."""
+    assigned issues) on both forges, or with repo every open one in that repo. Workspaces already on one are named.
+    In a chat window (`only`, else $GREENLIGHT_ONLY; False: `--all`) mine are only the window's projects'; a repo named is
+    asked for, so it lists."""
     try:
         rows = json.loads((greenlight.STATE / "last.json").read_text())["rows"]
     except (OSError, ValueError, KeyError):
@@ -623,13 +660,30 @@ def forge(repo=None):
                 items += fetch()
             except Exception as e:  # noqa: BLE001 - that CLI isn't installed or logged in: the other forge still answers
                 errs.append(f"{name}: {str(e)[:120]}")
+    items, outside = (items, 0) if repo else _forge_in_window(items, only)
     heads = {"review": "Asked to review", "mine": "Your MRs/PRs", "issue": "Issues assigned to you", "open": f"Open in {repo}"}
     out, now = [], time.time()
     for role, head in heads.items():
         group = sorted((i for i in items if i["role"] == role), key=lambda i: i["updated"], reverse=True)
         if group:
             out += [f"{head} ({len(group)}):"] + [forge_line(i, ws, now) for i in group[:40]]
+    if outside:
+        out.append(f"({outside} more in projects outside this window: `dash.py forge --all` lists them, only when the user asks past it)")
     return "\n".join(out + [f"(couldn't ask {e})" for e in errs]) or "Nothing open."
+
+
+def _forge_in_window(items, only=None):
+    """(the items in the chat window's projects, how many others) for forge(); every item, 0 with no window."""
+    scope = window_only(only)
+    if scope is None:
+        return items, 0
+    try:
+        rows = _board_rows(unscanned_ok=True)[0]
+    except (OSError, ValueError, KeyError):
+        rows = []
+    inside, _ = window_projects(rows, scope)
+    kept = [i for i in items if project_in(re.sub(r"[#!]\d+$", "", i["ref"]), inside)]
+    return kept, len(items) - len(kept)
 
 
 def live_state(scanned, ag, w):
@@ -4292,6 +4346,8 @@ def main():
         print(json.dumps(board_json()))
     elif a[:1] == ["board"] and a[1:] in ([], ["--all"]):
         print(board(only=False if a[1:] == ["--all"] else None))
+    elif a[:1] == ["forge"] and a[1:] == ["--all"]:
+        print(forge(only=False))
     elif a[:1] == ["forge"] and (len(a) == 1 or (len(a) == 2 and re.fullmatch(r"[\w.-]+(/[\w.-]+)+", a[1]))):
         print(forge(a[1] if len(a) == 2 else None))
     elif a[:1] == ["stats"] and a[1:] in ([], ["--since", "7d"], ["--since", "30d"]):

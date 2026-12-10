@@ -1253,6 +1253,16 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
         v.took(); v.refs(bp); let answerKept = !v.idleStage && !v.boardUp; v.chiefDrew = false  // a watch turn's answer isn't drawn over
         check("voice: voice mode starts on the board, a snapshot with nothing left goes back to Listening and one with something back to the board, a turn or an answer takes it over (issue 208)",
               boardDrawn && emptied && turnEnds && startsListening && boardReturns && answerKept)
+        // A window with one project picked: voice mode's idle board is that project's, like Chief's BOARD
+        let scoped: [[String: Any]] = [
+            ["name": "g/mine", "path": "/w/mine", "repo": "app", "life": ["pile": "yours"], "mr": ["ref": "!21", "title": "in the window"]],
+            ["name": "g/theirs", "path": "/w/theirs", "repo": "other", "life": ["pile": "yours"], "mr": ["ref": "!22", "title": "another project"]]]
+        let keepScope = c.scope; c.scope = { #"{"paths":["/w/mine"],"repos":["app"]}"# }
+        c.run = nil; c.pucks = scoped; v.hush(); v.listening(); let inWindow = v.stageQueued ?? ""
+        c.scope = { #"{"paths":[],"repos":["none-here"]}"# }; v.hush(); v.listening(); let emptyWindow = v.idleStage && !v.boardUp
+        c.scope = keepScope; c.pucks = []; v.hush()
+        check("voice: the idle board keeps to the window's projects; a window with none of them needing you is Listening",
+              inWindow.contains("!21") && !inWindow.contains("!22") && emptyWindow)
         // issue 208 phase 7: what a typed reply puts on the chat's canvas, and the reply marked for it; collapsing is kept
         let tbl = "Here.\n\n| MR | CI |\n|---|:---:|\n| !12 | passed |\n\nAnd\n\n|a|b|\n|-|-|\n| also | one |\n\n| a pipe-led line, | not a table |"
         let tc = canvasCall(staged(tbl))

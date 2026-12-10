@@ -266,22 +266,27 @@ PROMPT = (
     "A <task-notification> is never the user's message; the text after `USER MESSAGE (reply to this):` is. Always answer it. "
     "Messages may start with a BOARD: every unfinished workspace with its lifecycle step (step i/n), who it waits on, and when "
     "it's on the user what to do. It's greenlight's latest scan; trust it over memory and say where a workspace is in its lifecycle "
-    "when it matters. Asked what to work on (or checked in on), pick 1–3 from it: blocks on the user first (others wait on them), "
+    "when it matters. A BOARD whose header names the window the user is in (its projects) scopes the whole conversation: answer, "
+    "suggest, list and highlight only those projects' workspaces, MRs, issues and notes, leave anything about another project out "
+    "(a forge list, a memory note, an agent, a host), and go past them (`dash.py board --all`, `dash.py forge --all`, another repo) "
+    "only when the user explicitly asks about other projects or everything. Asked what to work on (or checked in on), pick 1–3 from it: blocks on the user first (others wait on them), "
     "then the user's moves closest to merge, then anything whose agent is idle; say why and the one next action for each. "
     "Refresh the workspaces whenever you see fit. After you dispatch to, merge or create one workspace, `" + SCAN_ONE + " <its path>` "
     "rescans just it, updates the user's dashboard and prints its fresh row (owner, step, MR, name, next action). When the board "
     "looks stale, the user asks about everything, or a change crosses workspaces (an MR stacked on the one you merged, a base branch "
     "that moved), `" + RESCAN + "` rescans every workspace, "
     "updates the user's dashboard and prints the fresh board (in a window, `dash.py board` is scoped to that window; "
-    "`dash.py board --all` prints every workspace on this host). "
+    "`dash.py board --all` prints every workspace on this host, only when the user asks past the window). "
     "A board line ending `· lives on <host>` is a workspace on another host greenlight runs on (config `peers`): this host's "
     "scripts can't see or act on it, so a `no workspace` error for it is expected. Act on it there with `python3 " + SCRIPTS + "/peers.py "
     "run <host> -- greenlight.py ade worktree rm|set|ps / ade agent launch / ade terminal read|send / history / note … / dash.py run <ws> --kind K --saved` (no stdin reaches a peer, so no extra context there; the same "
-    "arguments as here; it says what it allows); `peers.py boards --refresh` lists every host's workspaces now. "
+    "arguments as here; it says what it allows); `peers.py boards --refresh` lists every host's workspaces now (in a window, "
+    "its own; `--all` every one, only when the user asks past it). "
     "To see the user's GitHub and GitLab work beyond the workspaces (asked what to pick up, what's waiting on them, about an issue "
     "or MR, or when the board is thin): `python3 " + SCRIPTS + "/dash.py forge` lists the open MRs/PRs they're asked to review, "
     "their own, and the issues assigned to them, each with its status (draft, conflicts, CI, approvals, threads), how stale it is, "
-    "and the workspace already on it; `dash.py forge <owner/repo>` lists everything open in one repo. Suggest from the statuses: "
+    "and the workspace already on it (in a window, only its projects'; `dash.py forge --all` every project, only when the user "
+    "asks past the window); `dash.py forge <owner/repo>` lists everything open in one repo. Suggest from the statuses: "
     "reviews others wait on first, then their MRs one step from merge (fix CI, a rebase, conflicts, threads), then issues with no "
     "MR yet; say why and the next action, and offer to start a workspace for one that has none. "
     "Name only real merge blockers (failing or running CI, conflicts, unresolved threads, draft, a needed rebase, requested changes): "
@@ -352,7 +357,7 @@ def focus(board, query, hits=()):
                 keep.add(i)
     shown = [l for i, l in enumerate(rows) if i in keep]
     more = len(rows) - len(shown)
-    every = " (`--all`: past this window too)" if os.environ.get("GREENLIGHT_ONLY") else ""
+    every = " (`--all` goes past this window: only when the user asks)" if os.environ.get("GREENLIGHT_ONLY") else ""
     return "\n".join(shown + [f"({more} more unfinished: `python3 {SCRIPTS}/dash.py board` prints them all{every})"] * bool(more) + tail)
 
 
@@ -421,6 +426,45 @@ def window_allow(board):
         return {}
 
 
+def window_header(projects):
+    """The scoped BOARD header's tail: the window's projects, which scope the conversation (PROMPT)."""
+    names = ", ".join(projects[:12]) + (f" and {len(projects) - 12} more" if len(projects) > 12 else "") if projects else "none listed yet"
+    return (f", only the window the user is in; its projects: {names}. Keep to them unless the user explicitly asks past "
+            "this window (`dash.py board --all` prints every workspace)")
+
+
+def _project_words(projects):
+    """A project's names as they'd appear in a note: its forge path and its repo's name (under 3 characters: too common)."""
+    return {w.lower() for p in projects for w in (p, p.rsplit("/", 1)[-1]) if len(w) >= 3}
+
+
+def _mentions(text, words):
+    low = text.lower()
+    return any(re.search(rf"(?<![\w/-]){re.escape(w)}(?![\w-])", low) for w in words)
+
+
+def window_terms(allow):
+    """(inside, outside) project names for a scoped window, from the board's allow (dash.BoardAllow) or a fresh look; None
+    when the chat isn't in a window, or nothing tells (then nothing is filtered)."""
+    if not os.environ.get("GREENLIGHT_ONLY"):
+        return None
+    if getattr(allow, "outside", None) is not None:
+        return allow.projects or [], allow.outside
+    try:
+        import dash
+        return dash.window_projects(dash._board_rows(unscanned_ok=True)[0], dash.window_only())
+    except Exception:  # ponytail: no scan or a bad scope: notes go unfiltered, as before
+        return None
+
+
+def in_window_note(text, terms):
+    """A memory note belongs in a scoped window unless it names another project and none of the window's."""
+    if not terms:
+        return True
+    inside, outside = (_project_words(t) for t in terms)
+    return not _mentions(text, outside - inside) or _mentions(text, inside)
+
+
 def context_k():
     return int(chat_config().get("context_k") or CONTEXT_K)
 
@@ -435,6 +479,8 @@ def context_note(query, board="", seen=None, allow=None):
         hits = ws_state.top(query, context_k(), allow=window_allow(board) if allow is None else allow)
     except Exception:  # ponytail: no index yet, or it's locked: the chat goes on without it
         return ""
+    terms = window_terms(allow)
+    hits = [h for h in hits if h["kind"] != "note" or in_window_note(h["text"] + " " + h["name"], terms)]  # another project's note: not in this window
     own = seen is None
     seen = seen_load("") if own else seen
     fresh = [h for h in hits if seen["context"].get(h["id"]) != ws_state.digest(h["text"])]
@@ -499,14 +545,15 @@ def board_note(query="", key="", seen=None, snapshot=None):
     except Exception:
         hits = set()
     import ws_state
-    scope_key = ws_state.digest(json.dumps(sorted((allow or {}).keys()))) if os.environ.get("GREENLIGHT_ONLY") else "all"
+    projects = getattr(allow, "projects", None) or []
+    scope_key = ws_state.digest(json.dumps([sorted((allow or {}).keys()), projects])) if os.environ.get("GREENLIGHT_ONLY") else "all"
     if seen.get("scope") not in (None, scope_key):
         seen.update(board=None, lines={}, context={}, heads={}, scanned=None)
     seen["scope"] = scope_key
     focused = focus(b, query, hits) if b else b
     digest = ws_state.digest(full)
     scanned = getattr(allow, "scanned", None)
-    scope = ", only the workspaces in the window the user is in (`dash.py board --all` prints every one)" if os.environ.get("GREENLIGHT_ONLY") else ""
+    scope = window_header(projects) if os.environ.get("GREENLIGHT_ONLY") else ""
     note = ""
     heads = {name: identity[3] for name, identity in (allow or {}).items() if isinstance(identity, tuple) and len(identity) > 3 and identity[3]}
     changed_heads = [name for name, sha in heads.items() if (seen.get("heads") or {}).get(name) not in (None, sha)]
