@@ -565,11 +565,17 @@ def dirty_ahead(r, name, n):
     return [f"left {name}: unpushed commits beside uncommitted edits; no push or verifier until the tree is clean"]
 
 
+def builder_next(r):
+    """A fresh verifier's next, for the builder's turn it turned into: without the agent the scan picked to verify (an
+    agent other than the builder's), so the builder's work doesn't go to the verifier's pick."""
+    return {k: v for k, v in (r.get("next") or {}).items() if k != "agent"}
+
+
 def as_push_turn(r, n):
     """The row as the builder's turn to push its n committed commits: no verifier runs on a stale PR head."""
     mr = r.get("mr") or {}
     v = {"phase": "fix", "push": n}
-    nxt = {**(r.get("next") or {}), "action": f"Push {n} local commit{'s' * (n != 1)} via the gate (no verifier ran): "
+    nxt = {**builder_next(r), "action": f"Push {n} local commit{'s' * (n != 1)} via the gate (no verifier ran): "
                                               f"the PR head {(mr.get('sha') or '')[:12]} doesn't have {'them' if n != 1 else 'it'}"}
     return {**r, "mr": {**mr, "verify": v}, "next": nxt}
 
@@ -580,7 +586,7 @@ def as_builder_fix(r, res):
     mr = r.get("mr") or {}
     v = {"phase": "fix", "defects": [local_gates.failure_text(res)],
          "evidence": "deterministic local gate before the fresh verifier; no verifier ran"}
-    nxt = {**(r.get("next") or {}), "action": f"Fix the failing local gate `{res['failed']['name']}` (no verifier ran)"}
+    nxt = {**builder_next(r), "action": f"Fix the failing local gate `{res['failed']['name']}` (no verifier ran)"}
     return {**r, "mr": {**mr, "verify": v}, "next": nxt}
 
 
@@ -603,7 +609,7 @@ def as_tryout_builder_fix(r, bundle):
         "grade": {"failed_gates": names, "reason": f"hard gate failed: {', '.join(names[:4])}"},
         "evidence": str(bundle.get("bundle_path") or "deterministic tryout pre-bake before the fresh verifier; no verifier ran"),
     }
-    nxt = {**(r.get("next") or {}), "action": f"Fix failing tryout gate `{names[0]}` (no verifier ran)"}
+    nxt = {**builder_next(r), "action": f"Fix failing tryout gate `{names[0]}` (no verifier ran)"}
     return {**r, "mr": {**mr, "verify": v}, "next": nxt}, names
 
 
@@ -692,15 +698,27 @@ def fresh_verifier(r):
     return r.get("next", {}).get("step") == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") != "fix"
 
 
+def _verifier_entry(e):
+    """A fresh verifier's dispatch or launch: its stamped role, else (an entry from before roles) one at the `verified` step
+    that isn't a builder fixing a verdict (sig verified-fix@…)."""
+    if e.get("role"):
+        return e["role"] == "verify"
+    return e.get("step") == "verified" and not str(e.get("sig") or "").startswith("verified-fix")
+
+
 def last_builder(r, card, agents):
     """The agent that last built this MR: the newest dispatch (a card lists them newest first) that wasn't a fresh
-    verifier's, a builder fixing a verdict (sig verified-fix@…) included. A step change clears the dispatches, so then the
-    newest dispatch line in the card's activity before the `verified` step; else the row's own agent; None when unknown."""
+    verifier's: a builder fixing a verdict or a failed gate, a dashboard launch, a re-review fix. A step change clears the
+    dispatches, so then the newest such line in the card's activity; else the row's own agent; None when unknown."""
     for d in card.get("dispatches") or []:
-        if d.get("agent") in agents and (d.get("step") != "verified" or str(d.get("sig") or "").startswith("verified-fix")):
+        if d.get("agent") in agents and not _verifier_entry(d):
             return d["agent"]
     for e in card.get("activity") or []:
-        if e.get("kind") == "dispatch" and e.get("agent") in agents and e.get("step") != "verified":
+        if e.get("kind") not in ("dispatch", "attempt", "rereview"):
+            continue
+        if not e.get("agent"):  # a launch from before activity named its agent: who built it is unknown from here on
+            break
+        if e["agent"] in agents and not _verifier_entry(e):
             return e["agent"]
     own = (r.get("agent") or {}).get("type")
     return own if own in agents else None
@@ -1075,7 +1093,7 @@ def _rereview_dispatch_fix(r, name, sha, target, summary, peers):
         return _rereview_fail_closed(r, name, sha, target, summary, "Diff re-review still failing after fix")
     if why := _rereview_live_ready(r, peers):
         return [f"left {name}: {why}"]
-    assignment = record_dispatch(r, fix_sig, expected=ws_state.situation_token(card))
+    assignment = record_dispatch(r, fix_sig, expected=ws_state.situation_token(card), role="build")
     if assignment is False:
         return [f"left {name}: card assignment changed before re-review fix launch"]
     handoff = f"Diff re-review at {sha[:8]} found contract issue(s): {summary}. Fix these and push."
@@ -1088,10 +1106,12 @@ def _rereview_dispatch_fix(r, name, sha, target, summary, peers):
             c.update(steward_head=sha, steward_pending_rereview_sha=sha,
                      steward_expecting_from_sha=sha, steward_last_agent_state="working")
             ws_state.append_activity(c, f"Re-review failed at {sha[:8]}; dispatched {agent}", kind="rereview",
-                                     step=r["next"].get("step", ""), sha=sha, target=target, detail=summary, ok=False)
+                                     step=r["next"].get("step", ""), sha=sha, target=target, detail=summary, ok=False,
+                                     agent=agent, model=launched_model(agent), role="build")
             ws_state.save(c)
         _resolve_rereview_ping(key, f"dispatched {agent} to fix contracts")
-        log({"ws": name, "mr": ref, "did": f"dispatched {agent} (rereview)", "ok": True, "step": "review"}, row=r)
+        log({"ws": name, "mr": ref, "did": f"dispatched {agent} (rereview)", "ok": True, "step": "review",
+             "model": launched_model(agent)}, row=r)
         return [f"dispatched {agent} to {name}: re-review fix ({summary[:80]})"]
     if harness.fallback_reason(err) or harness.fallback_reason(err.removeprefix("orca agent launch: ")) or re.search(
             r"rejected|invalid agent|unknown agent|not configured|unsupported agent|no such agent|worktree not found|permission denied", err, re.I):
@@ -1483,7 +1503,9 @@ def failed_dispatches(r, card):
     return d
 
 
-def record_dispatch(r, s, agent=None, verdict=None, expected=None):
+def record_dispatch(r, s, agent=None, verdict=None, expected=None, role=None):
+    """Record a launch on the card: pending (agent None), then the agent that took it. role: "verify" for a fresh
+    verifier, else "build" (last_builder reads it); by default from the row."""
     with ws_state.lock():
         c = ws_state.load(r["card"])
         assignment = ws_state.situation_token(c)
@@ -1494,7 +1516,8 @@ def record_dispatch(r, s, agent=None, verdict=None, expected=None):
             mr = r.get("mr") or {}
             c["dispatches"] = [{"ts": int(time.time()), "agent": "launch pending", "step": r["next"]["step"], "sig": s,
                                 "source": "orchestrate", "sha": mr.get("sha") or "", "mr_iid": mr.get("iid"),
-                                "assignment": assignment, "pending": True, **ci_mark(r)}] + c["dispatches"]
+                                "assignment": assignment, "pending": True, "role": role or ("verify" if fresh_verifier(r) else "build"),
+                                **ci_mark(r)}] + c["dispatches"]
         elif pending:
             if expected and assignment != expected:
                 return False
@@ -2356,6 +2379,7 @@ def _dispatch_handoff(r, a, card, v):
     if v and v["choice"] == FORK[1]:
         routed_names = list(dict.fromkeys(ag for ag, _ in guardrails.candidates(r)[0]))
         order = routed_names if len(routed_names) >= 2 else (greenlight.CONFIG.get("agents") or routed_names)
+        order = builder_last(r, card, order)  # a stalled fresh verifier hands off to another agent than the builder's
         prev = (card["dispatches"][0]["agent"] if card["dispatches"] else (r.get("agent") or {}).get("type")) or (order[0] if order else None)
         first = (order[(order.index(prev) + 1) % len(order)] if prev in order else order[0]) if order else None
         return first, f"You take over from {prev}, whose attempt didn't move the step. Its card below says what was tried."
@@ -2488,7 +2512,7 @@ def _record_dispatch_success(r, name, a, key, ref, agent, v, assignment, gate, t
             step=r["next"]["step"], sha=(r.get("mr") or {}).get("sha") or "",
             target=(r.get("mr") or {}).get("target_branch") or "",
             detail=r["next"]["action"][:160], ok=True, agent=agent,
-            model=model, effort=LAST_LAUNCH.get("effort"),
+            model=model, effort=LAST_LAUNCH.get("effort"), role="verify" if fresh_verifier(r) else "build",
         )
         greenlight.note(name, f"{ref} {r['next']['step']}: {r['next']['action'][:160]} → dispatched {agent} with its state card (orchestrator)")
     except Exception as e:

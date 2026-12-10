@@ -685,12 +685,82 @@ def test_scan_sends_an_out_of_tokens_verifier_to_a_non_builder(cfg):
     assert r["next"]["agent"] == "claude"
 
 
-def test_dispatch_logs_the_model_a_verifier_ran_on(cfg, monkeypatch):
-    launched = []
-    _dispatch_env(monkeypatch, launched)
-    r = row("ws", "mr_open")
-    r["card"] = "ws"
-    assert orchestrate.dispatch(r, ws_state.load("ws")) == ("claude", "")
+def test_last_builder_reads_each_dispatch_role(cfg):
+    agents = ["agy", "claude", "codex"]
+    gate_fix = {"dispatches": [{"step": "verified", "agent": "codex", "sig": "verified@abc", "role": "build"},  # a failed gate's fix
+                               {"step": "ci_green", "agent": "claude", "sig": "ci_green@abc", "role": "build"}]}
+    assert orchestrate.last_builder(_verify_row("a"), gate_fix, agents) == "codex"
+    moved = {"activity": [{"kind": "dispatch", "step": "verified", "agent": "agy", "role": "verify"},
+                          {"kind": "dispatch", "step": "verified", "agent": "codex", "role": "build"},  # a verdict fix
+                          {"kind": "dispatch", "step": "ci_green", "agent": "claude", "role": "build"}]}
+    assert orchestrate.last_builder(_verify_row("b"), moved, agents) == "codex"
+    dash_run = {"activity": [{"kind": "attempt", "step": "ci_green", "agent": "claude"},  # a dashboard launch
+                             {"kind": "dispatch", "step": "mr_open", "agent": "codex"}]}
+    assert orchestrate.last_builder(_verify_row("c"), dash_run, agents) == "claude"
+    rereview = {"activity": [{"kind": "rereview", "step": "verified", "agent": "agy", "role": "build"}]}
+    assert orchestrate.last_builder(_verify_row("d"), rereview, agents) == "agy"
+    old = {"activity": [{"kind": "attempt", "step": "ci_green"}, {"kind": "dispatch", "step": "mr_open", "agent": "codex"}]}
+    mine = _verify_row("e", agent={"state": "done", "type": "claude", "last": ""})  # an old line names no agent: the row's
+    assert orchestrate.last_builder(mine, old, agents) == "claude"
+
+
+def test_record_attempt_stamps_a_verifier_launch(cfg):
+    ws_state.record_attempt("ra", step="verified", agent="agy", kind="verify", sha="abc")
+    ws_state.record_attempt("ra", step="verified", agent="codex", kind="fix", sha="abc")
+    c = ws_state.load("ra")
+    assert [(d["agent"], d.get("role")) for d in c["dispatches"]] == [("codex", None), ("agy", "verify")]
+    assert [(e.get("agent"), e.get("role")) for e in c["activity"][:2]] == [("codex", None), ("agy", "verify")]
+
+
+def test_stalled_fresh_verifier_hands_off_past_the_builder(cfg):
+    greenlight.CONFIG["agents"] = ["agy", "claude", "codex"]
+    card = {"dispatches": [{"agent": "agy", "step": "verified", "sig": "verified@abc", "role": "verify"}],
+            "activity": [{"kind": "dispatch", "step": "ci_green", "agent": "claude"}]}
+    verdict = {"choice": orchestrate.FORK[1]}
+    assert orchestrate._dispatch_handoff(_verify_row("v"), {"why": "stuck"}, card, verdict)[0] == "codex"
+    ci = row("c", "ci_green")  # any other step: the next agent in turn, as before
+    assert orchestrate._dispatch_handoff(ci, {"why": "stuck"}, card, verdict)[0] == "claude"
+
+
+def test_builder_turns_drop_the_verifiers_agent(cfg):
+    tired = _verify_row("v", nxt={"agent": "codex"})  # the scan's out-of-tokens verifier pick: not the builder's work
+    assert "agent" not in orchestrate.as_push_turn(tired, 1)["next"]
+    assert "agent" not in orchestrate.as_tryout_builder_fix(tired, {"gates": [{"name": "lint", "ok": False}]})[0]["next"]
+    res = {"failed": {"name": "lint", "result": "fail", "rc": 1}}
+    assert "agent" not in orchestrate.as_builder_fix(tired, res)["next"]
+
+
+def _recorded_env(monkeypatch):
+    monkeypatch.setattr(greenlight, "note", lambda *a, **k: None)
+    logged = []
+    monkeypatch.setattr(orchestrate, "log", lambda e, row=None: logged.append(e))
+    monkeypatch.setattr(orchestrate, "LAST_LAUNCH", {"model": "opus", "effort": "high"})
+    return logged
+
+
+def test_dispatch_records_its_model_and_role(cfg, monkeypatch):
+    logged = _recorded_env(monkeypatch)
+    for name, r in (("b", row("b", "ci_green", mr=True)), ("v", _verify_row("v"))):
+        r["card"] = name
+        assignment = orchestrate.record_dispatch(r, "s@abc")
+        orchestrate._record_dispatch_success(r, name, {"sig": "s@abc"}, name, "#1", "claude", None, assignment, None, [], [])
+    assert [(e["did"], e["model"]) for e in logged] == [("dispatched claude", "opus")] * 2
+    for name, role in (("b", "build"), ("v", "verify")):
+        c = ws_state.load(name)
+        assert (c["dispatches"][0]["agent"], c["dispatches"][0]["role"]) == ("claude", role)
+        assert (c["activity"][0]["model"], c["activity"][0]["role"]) == ("opus", role)
+    monkeypatch.setattr(orchestrate, "LAST_LAUNCH", {})
     assert orchestrate.launched_model("claude") == "default"  # the harness's own default: said so, not left blank
-    orchestrate.log({"ws": "ws", "did": "dispatched claude", "step": "mr_open", "model": "default"}, row=r)
-    assert any(e.get("kind") == "orch" and e.get("model") == "default" and e.get("harness") == "claude" for e in cfg)
+
+
+def test_rereview_fix_records_its_builder_and_model(cfg, monkeypatch):
+    logged = _recorded_env(monkeypatch)
+    monkeypatch.setattr(orchestrate, "_rereview_live_ready", lambda r, peers: None)
+    monkeypatch.setattr(orchestrate, "dispatch", lambda *a, **k: ("codex", ""))
+    r = _verify_row("rr")
+    r["card"] = "rr"
+    assert orchestrate._rereview_dispatch_fix(r, "rr", "abc", "main", "a contract broke", [])[0].startswith("dispatched codex")
+    assert logged[-1]["did"] == "dispatched codex (rereview)" and logged[-1]["model"] == "opus"
+    c = ws_state.load("rr")
+    assert c["dispatches"][0]["role"] == "build" and c["activity"][0]["agent"] == "codex"
+    assert orchestrate.last_builder(r, {"activity": c["activity"]}, ["claude", "codex"]) == "codex"

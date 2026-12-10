@@ -1603,9 +1603,13 @@ def local_twin(w, twins):
     return next((x for x in twins if greenlight.is_local(x) and same(x)), w)
 
 
-def _launch_available(launch, agent, pick=None):
+def _launch_available(launch, agent, pick=None, fallback_order=None):
     """Start a workspace agent on a configured model with quota left."""
-    ready = harness.available_fallbacks(workspace_chain(pick or (agent, None, None)))
+    chain = workspace_chain(pick or (agent, None, None))
+    if fallback_order:
+        ranks = {name: i for i, name in enumerate(fallback_order)}
+        chain = [chain[0], *sorted(chain[1:], key=lambda item: ranks.get(item[0], len(ranks)))]
+    ready = harness.available_fallbacks(chain)
     error = "All configured workspace models are at their usage limits."
     for i, (engine, model, effort) in enumerate(ready):
         try:
@@ -2339,10 +2343,14 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
     pick = fullsend.route() if saved and kind != "verify" and fullsend.is_member(row) else \
         prompt_agent(row["project"].rsplit("/", 1)[-1], kind) if kind in KINDS and row.get("project") else None  # full send: its model first (orchestrate.route_order)
     agent = (pick or (None,))[0] or (row.get("next") or {}).get("agent") or greenlight.CONFIG["agents"][0]  # the prompt's own pick first
-    if saved and kind == "verify" and not pick and not (row.get("next") or {}).get("agent"):  # as orchestrate.route_order
-        import orchestrate  # noqa: PLC0415 - as its own verifier dispatch: a fresh verifier on another agent than the builder's
+    rest = greenlight.CONFIG["agents"]  # a usage limit falls through these
+    if saved and kind == "verify":  # as orchestrate.route_order: a fresh verifier on another agent than the builder's
+        import orchestrate  # noqa: PLC0415
         verifying = {**row, "next": {**(row.get("next") or {}), "step": "verified"}}  # also when you ask for one before that step
-        agent = orchestrate._cross_model_verifier(verifying, ws_state.load(card_key), greenlight.CONFIG["agents"]) or agent
+        card = ws_state.load(card_key)
+        if not pick and not (row.get("next") or {}).get("agent"):
+            agent = orchestrate._cross_model_verifier(verifying, card, rest) or agent
+        rest = orchestrate.builder_last(verifying, card, rest)  # out of tokens: the builder's agent only when none other is left
     # ponytail: always a new agent tab; reusing the idle one needs greenlight's empty-input-box check first
     def launch(engine, model, effort, *, retry):
         if retry:
@@ -2353,7 +2361,7 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
                 raise RuntimeError("The workspace changed before the fallback could start")
         return greenlight.orca("agent", "launch", "--agent", engine, "--worktree", f"id:{w['worktreeId']}",
                                "--prompt", prompt + PUSH_RULE, *launch_flags((engine, model, effort)))
-    a, result = _launch_available(launch, agent, pick)
+    a, result = _launch_available(launch, agent, pick, fallback_order=rest if saved and kind == "verify" else None)
     if a is None:
         return result
     if step := _attempt_step(row, kind, saved):

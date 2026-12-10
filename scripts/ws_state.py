@@ -378,7 +378,8 @@ def merge(*lists):
     return list(dict.fromkeys(x for lst in lists for x in lst))
 
 
-ACTIVITY_EXTRA = {"secs": int, "agent": str, "model": str, "effort": str, "prob": float}  # the Full send log's timing and who/how
+ACTIVITY_EXTRA = {"secs": int, "agent": str, "model": str, "effort": str, "prob": float,  # the Full send log's timing and who/how
+                  "role": str}  # a dispatch's: "verify" (a fresh verifier) or "build" (orchestrate.last_builder)
 
 
 def append_activity(card, summary, *, kind="event", step="", sha="", target="", detail="", ok=True, **extra):
@@ -1513,13 +1514,17 @@ def record_attempt(card_key, *, step, sig="", agent="agent", source="center", ki
         "mr_iid": mr_iid,
         "pending": False,
     }
+    role = "verify" if kind == "verify" else ""  # a fresh verifier's launch: orchestrate.last_builder skips it
+    if role:
+        entry["role"] = role
     with lock():
         c = load(card_key)
         kept = [d for d in c.get("dispatches") or []
                 if d.get("pending") or (d.get("step") == step and (mr_iid is None or d.get("mr_iid") in (None, mr_iid)))]
         c["dispatches"] = [entry] + kept
         label = kind or step.replace("_", " ")
-        append_activity(c, f"Started {label} ({entry['agent']} via {entry['source']})", kind="attempt", step=step, sha=sha)
+        append_activity(c, f"Started {label} ({entry['agent']} via {entry['source']})", kind="attempt", step=step, sha=sha,
+                        agent=entry["agent"], role=role)
         save(c)
         return c
 

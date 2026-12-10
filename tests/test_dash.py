@@ -261,6 +261,17 @@ with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.obje
             mock.patch.object(dash.ws_state, "record_attempt") as _ra, mock.patch.object(dash.ws_state, "retry_context", return_value="Prior attempt failed X") as _rc:
         assert dash.run("ws", "", kind="verify", saved=True)["agent"] == "codex"  # asked for before the verified step: still not the builder's
         assert not _ra.called and not _rc.called  # no failed `threads` attempt on the card, and no threads failure note for the verifier
+_launches.clear()  # the verifier's pick out of tokens: another agent than the builder's (claude), ahead of it in config
+def _codex_tired(*a):
+    _launches.append(a)
+    if "codex" in a:
+        raise RuntimeError("You've hit your usage limit")
+with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.object(dash, "_scanned_row_for", return_value=_vrow), \
+        mock.patch.object(dash.greenlight, "orca", side_effect=_codex_tired), mock.patch.object(dash.ws_state, "record_attempt"), \
+        mock.patch.object(dash.ws_state, "load", return_value={"dispatches": [{"agent": "claude", "step": "ci_green"}]}), \
+        mock.patch.dict(dash.greenlight.CONFIG, {"agents": ["claude", "codex", "agy"]}):
+    _res = dash.run("ws", "", kind="verify", saved=True)
+    assert _res.get("agent") == "agy", (_res, [a[3] for a in _launches])
 _launches.clear()  # a full-send member's saved fix runs on the full-send model, ahead of the prompt's pick
 with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.object(dash, "_scanned_row_for", return_value={**_vrow, "next": {"step": "threads"}}), \
         mock.patch.object(dash.greenlight, "orca", side_effect=lambda *a: _launches.append(a)), mock.patch.object(dash.ws_state, "record_attempt"), \
