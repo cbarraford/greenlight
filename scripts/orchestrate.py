@@ -730,13 +730,22 @@ def _build_entry(e):
     return e["role"] == "build" if e.get("role") else not _verifier_entry(e)
 
 
+def as_listed(agent, agents):
+    """agent spelled as `agents` spells it: a config alias (antigravity) and its harness name (agy) are one agent, whichever
+    the card or the config uses. Else its harness name."""
+    if agent in agents:
+        return agent
+    c = harness.canonical(agent)
+    return next((a for a in agents if harness.canonical(a) == c), c)
+
+
 def _newest_build(entries, agents, launches=False):
     """The newest entry (a list runs newest first) that built the MR, or a launch by an unnamed agent, which stops the
     search (who built it isn't known): (entry, agent), agent "agent" for such a stop; (None, None) for none."""
     for e in entries:
         m = STARTED_RE.match(str(e.get("summary") or "")) if launches and e.get("kind") == "attempt" else None
         agent = e.get("agent") or (m[1] if m else None)  # an older launch line names its agent only in its summary
-        agent = agent if agent in agents else harness.canonical(agent)  # one recorded by its config alias (antigravity: agy)
+        agent = as_listed(agent, agents)  # one recorded by its config alias, or the config by it (antigravity: agy)
         if agent == "agent" and (not launches or m):
             return e, agent
         if (not launches or m or e.get("kind") in ("dispatch", "rereview")) and agent in agents and _build_entry(e):
@@ -754,15 +763,15 @@ def last_builder(r, card, agents):
     hit = ea if e and (not d or int(e.get("ts") or 0) > int(d.get("ts") or 0)) else da
     if hit and hit != "agent":
         return hit
-    own = (r.get("agent") or {}).get("type")  # also after a launch by an unnamed agent, as before
+    own = as_listed((r.get("agent") or {}).get("type"), agents)  # also after a launch by an unnamed agent, as before
     return own if own in agents else None
 
 
 def builder_last(r, card, agents):
     """agents in order, with the last builder moved to the end on a fresh verifier's turn: it never grades its own work
     while another agent can, and only when none is left. Any other step, or an unknown builder: as given."""
-    b = last_builder(r, card, agents) if fresh_verifier(r) else None
-    return [a for a in agents if a != b] + [a for a in agents if a == b]
+    b = harness.canonical(last_builder(r, card, agents)) if fresh_verifier(r) else None
+    return sorted(agents, key=lambda a: b is not None and harness.canonical(a) == b)  # stable; antigravity is agy
 
 
 def verifier_order(r, card, agents):
@@ -795,14 +804,15 @@ def route_order(r, card, first=None, exhausted=()):
     if pick:  # routing's own (harness, model) entries stay as they are
         seq = [pick[:2] if p == (pick[0], None) else p for p in ([pick[:2]] if lead == pick[0] else []) + seq]
     fresh_verify = fresh_verifier(r)
-    builder = last_builder(r, card, {*harness.H, *(greenlight.CONFIG.get("agents") or [])}) if fresh_verify else None
-    if builder and not (pick and pick[0] == builder):  # the builder's agent last: a verifier whose agent is out of tokens
-        head = [p for p in seq if p[0] == first] if first else []  # falls to another one; a handoff's agent still leads
-        rest = [p for p in seq if p not in head]
-        seq = head + [p for p in rest if p[0] != builder] + [p for p in rest if p[0] == builder]
+    builder = harness.canonical(last_builder(r, card, {*harness.H, *(greenlight.CONFIG.get("agents") or [])})) if fresh_verify else None
+    if builder and not (pick and harness.canonical(pick[0]) == builder):  # the builder's agent (antigravity is agy) last: a
+        head = [p for p in seq if p[0] == first] if first else []  # verifier whose agent is out of tokens falls to another one;
+        rest = [p for p in seq if p not in head]                    # a handoff's agent still leads
+        seq = head + sorted(rest, key=lambda p: harness.canonical(p[0]) == builder)  # stable: the others keep their order
     if fullsend.is_member(r) and not first and not fresh_verify:  # full send: its model runs the agents, ahead of routing and the
         seq = [fullsend.route()[:2], *seq]                          # prompt picks; never the fresh verifier (no self-grading)
-    return [p for p in dict.fromkeys(seq) if p[0] not in exhausted]
+    tired = {harness.canonical(a) for a in exhausted}  # the row's agy is config's antigravity
+    return [p for p in dict.fromkeys(seq) if harness.canonical(p[0]) not in tired]
 
 
 def _label(pair):
@@ -2426,9 +2436,11 @@ def _dispatch_handoff(r, a, card, v):
         routed_names = list(dict.fromkeys(ag for ag, _ in guardrails.candidates(r)[0]))
         order = routed_names if len(routed_names) >= 2 else (greenlight.CONFIG.get("agents") or routed_names)
         prev = (card["dispatches"][0]["agent"] if card["dispatches"] else (r.get("agent") or {}).get("type")) or (order[0] if order else None)
+        prev = as_listed(prev, order)  # the card's agy is the config's antigravity
         i = order.index(prev) + 1 if prev in order else 0
-        turn = [a for a in order[i:] + order[:i] if a != prev] or order  # the next in turn: on a stalled fresh verifier's turn
-        first = builder_last(r, card, turn)[0] if order else None       # the builder's agent only when no other is left
+        turn = [a for a in order[i:] + order[:i] if harness.canonical(a) != harness.canonical(prev)] or order  # the next in turn:
+        b = harness.canonical(last_builder(r, card, order)) if fresh_verifier(r) else None  # on a stalled fresh verifier's turn,
+        first = min(turn, key=lambda a: harness.canonical(a) == b, default=None)  # the builder's agent only when no other is left
         return first, f"You take over from {prev}, whose attempt didn't move the step. Its card below says what was tried."
     if v:
         return None, f"An earlier attempt didn't move the step ({a['why']}): read the failed approaches below and try something else."

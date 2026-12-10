@@ -774,6 +774,27 @@ def test_stalled_fresh_verifier_hands_off_past_the_builder(cfg):
     assert orchestrate._dispatch_handoff(_verify_row("v"), {"why": "stuck"}, alone, verdict)[0] == "agy"  # none other left
 
 
+def test_orchestrators_verifier_skips_a_basement_build_under_a_config_alias(cfg):
+    """Config says antigravity, the Basement records its build as agy: one agent, so the fresh verifier isn't it."""
+    ws_state.record_attempt("al", step="threads", agent="agy", kind="threads", source="basement")
+    card, verdict = ws_state.load("al"), {"choice": orchestrate.FORK[1]}
+    r = _verify_row("al", card="al", agent={"state": "done", "type": "codex", "last": ""})
+    for agents in (["antigravity", "codex", "claude"], ["codex", "antigravity", "claude"]):
+        greenlight.CONFIG["agents"] = agents
+        assert orchestrate.last_builder(r, card, agents) == "antigravity", agents
+        assert orchestrate._cross_model_verifier(r, card, agents) == "codex", agents
+        assert [a for a, _ in orchestrate.route_order(r, card)] == ["codex", "claude", "antigravity"], agents
+    stalled = {**card, "dispatches": [{"agent": "codex", "step": "verified", "role": "verify"}, *card["dispatches"]]}
+    assert orchestrate._dispatch_handoff(r, {"why": "x"}, stalled, verdict)[0] == "claude"  # not round to the builder
+    greenlight.CONFIG["agents"] = ["antigravity", "codex", "claude"]  # the builder's own verifier stalled: the next in turn,
+    mine = {**card, "dispatches": [{"agent": "agy", "step": "verified", "role": "verify"}, *card["dispatches"]]}
+    assert orchestrate._dispatch_handoff(r, {"why": "x"}, mine, verdict)[0] == "codex"  # not the row's agent demoted for it
+    tired = row("t", "ci_green", agent={"state": "done", "type": "agy", "last": ""})  # the row's agy is out of tokens
+    assert [a for a, _ in orchestrate.route_order(tired, {}, exhausted={"agy"})] == ["codex", "claude"]
+    both = ["antigravity", "agy", "claude"]  # one harness listed under both names: neither verifies its build
+    assert orchestrate._cross_model_verifier(r, card, both) == "claude"
+
+
 def test_builder_turns_drop_the_verifiers_agent(cfg):
     tired = _verify_row("v", nxt={"agent": "codex"})  # the scan's out-of-tokens verifier pick: not the builder's work
     assert "agent" not in orchestrate.as_push_turn(tired, 1)["next"]
