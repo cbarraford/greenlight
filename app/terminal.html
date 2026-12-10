@@ -1033,8 +1033,8 @@ function ownBlocks(t){
 // a pane out of sight stops drawing too, not only a hidden tab's (showOnly): ⌘⇧↵ zoom hides a tab's other panes, and puts them
 // back, with no show(). ghostty-web would draw them every frame anyway, and each keystroke and its echo queued behind it. The
 // observer switches the loop through drawLoop, so a pane back in sight redraws every row, what was written meanwhile too. It
-// reports after a frame's layout, a frame too late for a tab you switch to, and only on a change (a zoomed tab's other panes,
-// hidden all along, give none on its show): show() switches its panes' loops itself.
+// reports after a frame's layout, a frame too late, and only on a change: each change we make calls inSight() itself, and the
+// observer is the catch-all for any way in or out of sight that doesn't.
 const offscreen = new IntersectionObserver(es => es.forEach(({target: {_p: p}, isIntersecting: on}) => drawLoop(p, on)));
 function idleOffscreen(p, host){ host._p = p; offscreen.observe(host) }
 
@@ -1347,7 +1347,7 @@ function split(p, down, session, {focus = true} = {}){
   p.box.replaceWith(wrap);
   const {p: n, mount} = newPane(p.tab, undefined, session), dv = divider(down);
   wrap.append(p.box, dv, n.box); mount();
-  if (focus) focusPane(n); else render();
+  if (focus) focusPane(n); else { render(); inSight(p.tab) }  // the split ends a zoom: the panes it hid draw in the next frame
   if (p.tab === cur) refit(p.tab);
   return n;
 }
@@ -1419,7 +1419,7 @@ function focusPane(p){
   if (cm.on && cm.p !== p) exitCopyMode();
   p.tab.focus = p; p.bell = false;
   if (p.tab !== cur) return show(p.tab);
-  render(); p.t.focus();
+  render(); inSight(p.tab); p.t.focus();
 }
 let lastFocusWs = null, focusWsT = 0;
 // ⌘⌥[ / ⌘⌥] (issue 294): back and forward through the terminals you've shown, across workspaces. Every show() that changes the tab is a visit (clicks,
@@ -1447,6 +1447,10 @@ function drawLoop(p, on){
   t.renderer.render(t.wasmTerm, true, t.viewportY, t, t.scrollbarOpacity);  // every row: what was written while hidden, a new size or theme
   t.startRenderLoop();
 }
+// switch a tab's loops in sync with what a change put in or out of sight (a tab switch, ⌘⇧↵, a focus move under zoom, which a
+// close of the zoomed pane or ⌘D makes, the app's split that ends a zoom), so it draws in the very next frame; the observer alone wakes a pane a frame late, and a zoomed tab's others, hidden
+// all along, never report at all on its show
+function inSight(tab){ const z = tab.r.classList.contains("zoom"); paneOf(tab).forEach(p => drawLoop(p, !tab.r.hidden && (!z || p === tab.focus))) }
 function histDrop(tab){ for (const a of [hist.back, hist.fwd]) a.splice(0, a.length, ...a.filter(t => t !== tab)) }  // a closed tab leaves both lists
 function show(tab, fitted = false){
   if (tab !== cur) { $("find").hidden = true; $("fres").hidden = true; if (cm.on) exitCopyMode() }
@@ -1455,8 +1459,7 @@ function show(tab, fitted = false){
   cur = tab; curWs = tab.ws; tab.used = Date.now();
   if (pvOpen && curWs !== prevWs) previewAction("status");
   showOnly(tab);
-  const zoomed = tab.r.classList.contains("zoom");  // ⌘⇧↵: only the focused pane is in sight
-  paneOf(tab).forEach(p => { p.bell = false; if (!fitted) p.fit.fit(); drawLoop(p, !zoomed || p === tab.focus) });  // after the fit: the first frame is at its final size
+  paneOf(tab).forEach(p => { p.bell = false; if (!fitted) p.fit.fit() }); inSight(tab);  // after the fit: the first frame is at its final size
   render({foot: false}); tab.focus.t.focus();
   if (restored) {
     clearTimeout(focusWsT);
@@ -3981,7 +3984,7 @@ function equalize(tab){
   });
   refit(tab); save();
 }
-function zoomPane(tab){ tab.r.classList.toggle("zoom", !tab.r.classList.contains("zoom") && paneOf(tab).length > 1); refit(tab) }
+function zoomPane(tab){ tab.r.classList.toggle("zoom", !tab.r.classList.contains("zoom") && paneOf(tab).length > 1); inSight(tab); refit(tab) }
 // ⌘K: the screen and scrollback go, tmux's history too (App.tmuxOpts' ⌃⌥⇧-wheel up), and ^L has the shell (or the app in it) draw itself again
 function clearPane(p){ p.prompts = []; p.promptAt = null; p.osc8Rows?.clear(); p.t.scrollToBottom(); p.t.write("\x1b[H\x1b[2J\x1b[3J"); if (tmuxMouse(p)) { p.hist = false; post({cmd: "in", id: p.id, d: HIST_EXIT + HIST_CLEAR}) } p.t.input("\x0c", true) }
 // ghostty-web's own selectAll takes just a screenful from the top of the history; Ghostty's takes it all
