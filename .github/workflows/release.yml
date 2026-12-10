@@ -25,7 +25,10 @@ jobs:
     # Stable: every vX.Y.Z tag. Main: only once the repo variable RELEASE_MAIN is true (set it after the secrets, so main's
     # pushes don't fail while there's no key to sign with).
     if: github.repository == 'cbarraford/greenlight' && (startsWith(github.ref, 'refs/tags/') || vars.RELEASE_MAIN == 'true')
-    runs-on: [self-hosted, macOS]
+    # A fresh GitHub-hosted VM for every run, never the self-hosted macOS runner: that one also runs PR and nightly jobs,
+    # and anything left on it by one of them could tamper with the next signed release. xcode-27: macOS 27 with Xcode 27
+    # (macos-latest has only Xcode 26, whose Swift < 6.4 drops AudioCore.swift's macOS 27 paths).
+    runs-on: xcode-27
     timeout-minutes: 60
     env:
       CHANNEL: ${{ startsWith(github.ref, 'refs/tags/') && 'stable' || 'main' }}
@@ -40,9 +43,30 @@ jobs:
         with:
           fetch-depth: 0  # the commit count is the build number, and stable notes need the previous tag
 
+      - name: Select Xcode 27.2
+        # app/release.sh builds with /Applications/Xcode.app, which on this image is its default Xcode (27.1): point it, and
+        # xcode-select, at the pinned one. Missing (the image dropped it): fail, never fall back to another toolchain or to
+        # the Command Line Tools, so a release is never built with something else. Bump it here with the image's readme.
+        env:
+          XCODE: /Applications/Xcode_27.2.app
+        run: |
+          [ -d "$XCODE" ] || { echo "::error::$XCODE isn't on this runner image: pick an Xcode 27 it has (actions/runner-images, xcode-27)"; exit 1; }
+          [ -L /Applications/Xcode.app ] || { echo "::error::/Applications/Xcode.app isn't a symlink on this image: can't re-point it"; exit 1; }
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          sudo ln -sfn "$XCODE" /Applications/Xcode.app
+          dev=/Applications/Xcode.app/Contents/Developer
+          [ -e "$dev/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ] ||
+            { echo "::error::$XCODE has no SwiftUIMacros plugin: app/release.sh would fall back to the Command Line Tools"; exit 1; }
+          sdk=$(env -u SDKROOT DEVELOPER_DIR="$dev" xcrun --sdk macosx --show-sdk-version)
+          case "$sdk" in 27.*) ;; *) echo "::error::$XCODE's macOS SDK is $sdk, not 27.x"; exit 1 ;; esac
+          DEVELOPER_DIR="$dev" xcodebuild -version
+          DEVELOPER_DIR="$dev" swiftc --version
+          echo "macOS SDK $sdk"
+
       - name: Check the tools and what this channel needs
         run: |
           for t in python3 gh swiftc lipo codesign ditto; do command -v "$t" >/dev/null || { echo "::error::$t is not on the runner's PATH"; exit 1; }; done
+          python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || { echo "::error::python3 is older than 3.10"; exit 1; }
           if [ "$CHANNEL" = main ] && [ "$REF_NAME" != main ]; then echo "::error::the main channel builds main only, not $REF_NAME"; exit 1; fi
           if [ "$CHANNEL" = stable ]; then
             git fetch --quiet origin main

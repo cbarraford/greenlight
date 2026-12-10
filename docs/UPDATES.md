@@ -29,7 +29,7 @@ Today the Mac app and the backend (`scripts/`, `SKILL.md`, `lifecycles/`, `promp
 
 Built in step 5; `docs/RELEASING.md` has the setup and how to cut a release.
 
-- **`.github/workflows/release.yml`** runs on the self-hosted macOS runner, and only in this repo.
+- **`.github/workflows/release.yml`** runs on a fresh GitHub-hosted macOS runner (the `xcode-27` image), and only in this repo.
   - **Stable**: a `vX.Y.Z` tag on a commit that's on main.
   - **Main**: every push to main, once the repo variable `RELEASE_MAIN` is on.
 - **`app/release.sh`** builds a universal app for macOS 14 or later, with the backend tarball inside (`Resources/backend.tar.gz`).

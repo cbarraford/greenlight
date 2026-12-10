@@ -159,6 +159,8 @@ def test_backend_holds_tracked_backend_files_only_and_is_reproducible(repo, tmp_
     a = release.backend("main-1-abc1234", tmp_path / "a", root=repo)
     b = release.backend("main-1-abc1234", tmp_path / "b", root=repo)
     assert Path(a["path"]).read_bytes() == Path(b["path"]).read_bytes() and a["sha256"] == b["sha256"]
+    # gzip level 9 (XFL 2) on every Python: 3.15's lower default would change the bytes on a runner with a newer Python
+    assert Path(a["path"]).read_bytes()[8] == 2
     with tarfile.open(a["path"]) as tf:
         members = {m.name: m for m in tf.getmembers()}
         assert sorted(members) == sorted(f"greenlight-main-1-abc1234/{f}" for f in

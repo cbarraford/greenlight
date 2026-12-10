@@ -155,7 +155,8 @@ def backend(ver: str, out: Path, root: Path = ROOT) -> dict[str, Any]:
             tf.addfile(ti, io.BytesIO(data))
     out.mkdir(parents=True, exist_ok=True)
     path = out / f"greenlight-backend-{ver}.tar.gz"
-    with open(path, "wb") as fh, gzip.GzipFile(fileobj=fh, mode="wb", mtime=0, filename="") as gz:
+    # compresslevel: Python 3.15 lowered GzipFile's default from 9, which changes the gzip bytes of the same tar
+    with open(path, "wb") as fh, gzip.GzipFile(fileobj=fh, mode="wb", mtime=0, filename="", compresslevel=9) as gz:
         gz.write(raw.getvalue())
     return {"path": str(path), **asset(path)}
 
