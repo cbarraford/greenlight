@@ -1,6 +1,6 @@
-// Shared footer fit (Center + Basement, DESIGN.md §10.11): past its width a status bar sheds detail in three steps, never wrapping
-// or showing bare numbers. tight: short words (and the meters' reset times); tighter: only the counts that need you (and bare
-// meters); tightest: the scan age. Each page's CSS says what each step hides.
+// Shared footer fit (Center + Basement, DESIGN.md §10.11): past its width a status bar sheds detail in up to three steps, never
+// wrapping. Each page's CSS says what each step hides: on both bottom bars, tight drops the meters' reset times, tighter their bars,
+// tightest the scan age; Center's state counts (and the Basement sidebar's) go to short words, then keep only the counts that need you.
 // It refits only when the bar's contents (its _footSig), width or font size changed since its last fit, or when forced (a font or
 // theme change the size doesn't show): the scrollWidth reads force layout.
 function footFit(f, force = false){
