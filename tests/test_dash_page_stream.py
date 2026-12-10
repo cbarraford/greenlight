@@ -59,8 +59,7 @@ def test_an_overlap_only_change_moves_no_frame_rev(gl_home):
     with mock.patch.object(dash, "snapshot", return_value=_snap(OVERLAPS * 2)):
         b = dash._frame(False)
     assert dash._frame_digest(a) == dash._frame_digest(b)
-    st = {"seq": 0, "rev": 0, "basement_rev": 0, "last_digest": "", "last_basement_digest": "", "sent_full": False,
-          "sent_thumbs": {}, "sent_keys": set(), "had_host_metrics": False}
+    st = dash._stream_state()
     assert dash._encode_delta_frame(a, st)["kind"] == "full"
     assert dash._encode_delta_frame(b, st)["kind"] == "heartbeat"
 
