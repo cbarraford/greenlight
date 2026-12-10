@@ -1,0 +1,61 @@
+name: Native queue review probe
+on:
+  push:
+    branches: [ci/native-review-probe-*]
+
+permissions:
+  contents: read
+
+jobs:
+  macos-swift:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          if [[ "$GITHUB_REF_NAME" == *-3 ]]; then exit 1; fi
+
+  macos-native-ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: ${{ github.event_name == 'push' && github.run_attempt == 1 && 'review-probe-main-native' || format('review-probe-native-{0}-{1}', github.run_id, github.run_attempt) }}
+      cancel-in-progress: false
+    steps:
+      - if: endsWith(github.ref_name, '-1')
+        run: sleep 205
+      - run: echo "native job finished"
+
+  ci-gate:
+    needs: [macos-swift, macos-native-ui]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      CHANGES: success
+      APP: "true"
+      PY: success
+      JS: success
+      SWIFT: ${{ needs.macos-swift.result }}
+      NATIVE_UI: ${{ needs.macos-native-ui.result }}
+    steps:
+      - name: Run the production gate script
+        run: |
+          echo "changes:         $CHANGES (app=$APP)"
+          echo "python-and-lint: $PY"
+          echo "js-playwright:   $JS"
+          echo "macos-swift:     $SWIFT"
+          echo "macos-native-ui: $NATIVE_UI"
+          [ "$CHANGES" = "success" ] || exit 1
+          [ "$PY" = "success" ] || exit 1
+          [ "$JS" = "success" ] || exit 1
+          if [ "$APP" = "true" ]; then
+            [ "$SWIFT" = "success" ] || exit 1
+            case "$GITHUB_EVENT_NAME:$GITHUB_RUN_ATTEMPT:$NATIVE_UI" in
+              *:success) ;;
+              push:1:cancelled) echo "::notice::A newer main push superseded the pending native UI job" ;;
+              *) exit 1 ;;
+            esac
+          else
+            for result in "$SWIFT" "$NATIVE_UI"; do
+              [ "$result" = "skipped" ] || [ "$result" = "success" ] || exit 1
+            done
+          fi
