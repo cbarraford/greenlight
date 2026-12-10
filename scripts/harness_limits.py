@@ -251,8 +251,8 @@ def limit_tail(text: str) -> str:
 
 
 def _limit_until(name: str, text: str, model: str | None, t: float) -> tuple[float, str]:
-    """(end, source): the reset the limit message names ("named": the agent's own word, it replaces what's recorded),
-    else usage.json's capped at an hour ("usage"), else the 5 min default ("")."""
+    """(end, source): the reset the limit message names ("named"), else usage.json's capped at an hour ("usage"),
+    else the 5 min default ("")."""
     _, reset = _capped_usage_reset(name, model, t)
     if named := parse_reset_in(limit_tail(text), t):
         return named, "named"
@@ -272,10 +272,10 @@ def _streak_of(rec: dict[str, Any]) -> int:
     return min(max(v, 0), 8) if isinstance(v, int) and not isinstance(v, bool) else 0
 
 
-def _merged(until: float, source: str, old: float, t: float) -> float:
-    """The end to store: the agent's own named countdown replaces what's recorded (it corrects a wrong one); a guessed
-    one never shortens a limit still holding."""
-    return until if source == "named" else max(until, old if old > t else 0.0)
+def _merged(until: float, old: float, t: float, replace: bool = False) -> float:
+    """The end to store: `replace` (a headless run's own fresh countdown) corrects what's recorded; anything else
+    never shortens a limit still holding (another pane, or another of the agent's model pools, may be out longer)."""
+    return until if replace else max(until, old if old > t else 0.0)
 
 
 SEEN_MAX = 64  # limit screens remembered per agent: one per pane that showed it
@@ -294,8 +294,8 @@ def note_screen_limit(name: str, text: str, printed: float | None = None, now: f
     limit already recorded, never a fresh one after its reset or a redraw (so a repeat in the same pane isn't
     recorded; the next dispatch's new pane is). A hit with no reset known (no countdown, no usage.json reset) within a
     day of the last lapse backs off: 5 min, 10, 20… up to an hour, so an agent out for days is probed at most hourly
-    (another pane during a live limit keeps the step). A named countdown with a print time replaces the record (the
-    agent's own word corrects a wrong one); anything else never shortens it."""
+    (another pane during a live limit keeps the step). A screen never shortens a recorded limit: another pane, or
+    another of the agent's model pools (agy's Gemini and Claude ones), may be out longer."""
     t = time.time() if now is None else now
     base = printed or t
     tail = limit_tail(text) or "\n".join((text or "").splitlines()[-5:])  # the screen reader saw a limit even if no line matched
@@ -311,8 +311,7 @@ def note_screen_limit(name: str, text: str, printed: float | None = None, now: f
             if old <= base:  # (another pane during a live limit keeps the step)
                 streak = streak + 1 if old and base - old < 86400 else 0
             until = base + min(LIMIT_COOLDOWN * 2 ** streak, MAX_COOLDOWN)
-        anchored = source if printed else source and "usage"  # with no print time a countdown can't be placed: a guess
-        limits[name] = {"until": int(_merged(until, anchored, old, t)), "at": int(t), "reason": "rate_limit",
+        limits[name] = {"until": int(_merged(until, old, t)), "at": int(t), "reason": "rate_limit",
                         "seen": [*screens, seen][-SEEN_MAX:], "streak": streak}
         _save_limits(limits)
         return float(limits[name]["until"])
@@ -329,7 +328,7 @@ def record_limit(name: str, text: str = "", model: str | None = None, now: float
     with contextlib.suppress(OSError), _limits_lock():
         limits = _load_limits(use_cache=False)
         rec: dict[str, Any] = limits.get(name) or {}
-        until = _merged(until, source, _until_of(rec, t), t)
+        until = _merged(until, _until_of(rec, t), t, replace=source == "named")
         keep = {"seen": _seen(rec), "streak": _streak_of(rec)}
         limits[name] = {"until": int(until), "at": int(t), "reason": "rate_limit", **{k: v for k, v in keep.items() if v}}
         _save_limits(limits)
@@ -337,11 +336,12 @@ def record_limit(name: str, text: str = "", model: str | None = None, now: float
 
 
 def recorded_until(name: str, now: float | None = None) -> float | None:
-    """The end of provider `name`'s recorded limit (provider-limits.json) while it holds, else None."""
+    """The end of provider `name`'s recorded limit (provider-limits.json) while it holds, else None. A stored end that
+    isn't believable (not finite, past MAX_KNOWN_RESET out) holds nothing."""
     t = time.time() if now is None else now
     rec = _load_limits().get(name)
-    until = rec.get("until") if isinstance(rec, dict) else None
-    return float(until) if isinstance(until, int | float) and not isinstance(until, bool) and until > t else None
+    until = _until_of(rec, t) if isinstance(rec, dict) else 0.0
+    return until if until > t else None
 
 
 def limit_lapsed(name: str, now: float | None = None) -> bool:

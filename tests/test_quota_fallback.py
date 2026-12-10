@@ -156,15 +156,16 @@ harness_limits.clear_limit("opencode")
 assert harness_limits.limit_tail("build notes: try again in 9 days\n> ") == ""
 assert harness_limits.note_screen_limit("opencode", "build notes: try again in 9 days\n> ", now=t5, pane="q") <= t5 + harness_limits.LIMIT_COOLDOWN + 1
 harness_limits.clear_limit("opencode")
-# round 7: the scan seeing the agent at work again lifts its recorded limit (a wrong one included)
-harness_limits.note_screen_limit("pi", "⚠ Individual quota reached. Resets in 100h.", printed=time.time(), pane="z")
-assert harness_limits.recorded_until("pi")
-with mock.patch.object(greenlight, "orca", return_value={"terminal": {"tail": ["✶ Running tests… (40s · esc to interrupt)"]}}):
-    greenlight.agent_overlay({"id": "w", "next": {"owner": "agent", "action": "Fix CI"},
-                              "agent": {"state": "working", "type": "pi", "pane_key": "t:l", "last": ""}}, terms)
-assert harness_limits.recorded_until("pi") is None
-harness_limits.note_screen_limit("pi", "⚠ Individual quota reached. Resets in 100h.", printed=time.time(), pane="z")
-assert harness_limits.recorded_until("pi") is None  # the same old screen doesn't put it back
+# round 8: agy's pools (Gemini, Claude models) are one record: a shorter pane's countdown never cuts a longer one
+t6 = time.time()
+long_ = harness_limits.note_screen_limit("opencode", "⚠ Individual quota reached. Resets in 100h.", printed=t6, now=t6, pane="claude-pool")
+assert harness_limits.note_screen_limit("opencode", "⚠ Individual quota reached. Resets in 2h.", printed=t6, now=t6, pane="gemini-pool") == long_
+harness_limits.clear_limit("opencode")
+# round 8: a stored end past 8 days out (a ms epoch, corrupt) holds nothing
+(HOME / "provider-limits.json").write_text(json.dumps(json.loads((HOME / "provider-limits.json").read_text()) | {"opencode": {"until": 1.7e15}}))
+harness_limits.clear_caches()
+assert harness_limits.recorded_until("opencode") is None and harness.is_capped("opencode") is None and harness_limits.cap_until("opencode") is None
+harness_limits.clear_limit("opencode")
 # a record from before this change (seen as one string, no streak) still reads
 (HOME / "provider-limits.json").write_text(json.dumps(json.loads((HOME / "provider-limits.json").read_text())
                                                      | {"pi": {"until": 1, "at": 0, "reason": "rate_limit", "seen": "abc123"}}))
