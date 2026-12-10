@@ -314,10 +314,6 @@ except FileNotFoundError:
     print("command not found: " + argv[0], flush=True)
     sys.exit(127)
 except OSError as e:
-    # PATH search reports a locked PATH dir's EACCES over ENOENT: a name found nowhere is still "not found"
-    if "/" not in argv[0] and not any(os.path.isfile(os.path.join(d, argv[0])) for d in os.get_exec_path()):
-        print("command not found: " + argv[0], flush=True)
-        sys.exit(127)
     print("can't run " + argv[0] + ": " + str(e.strerror), flush=True)
     sys.exit(126)
 threading.Thread(target=lambda: os.read(r, 1) or os.killpg(0, 9), daemon=True).start()
