@@ -286,7 +286,7 @@ def moves(r, blk=None, card=None, attempts=None, full_send=False):
     )
     on_auto = {} if held_or_parked or r.get("_stale_forge") else {**_effective_autorun().get(repo, {}), **(FULL_SEND_AUTO if full_send else {})}
     if on_auto and not full_send and _in_full_send(r):
-        on_auto = {}  # Auto-run leaves a full-send workspace to the orchestrator: two drivers launched twice on one commit
+        on_auto = {k: g for k, g in on_auto.items() if k not in FULL_SEND_AUTO}  # the orchestrator drives a member's fixes: two drivers launched twice on one commit; merge and review stay Auto-run's
     vals = prompt_vals(r, ci=on["ci"])
     retry_note = ws_state.retry_context(card or {}, attempts) if attempts else ""
     picks = prompt_agents(repo)

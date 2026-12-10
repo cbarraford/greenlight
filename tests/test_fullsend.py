@@ -757,7 +757,7 @@ def test_a_members_fix_brief_runs_unattended(gl_home: Path, tmp_path: Path) -> N
     assert "until I say so" not in auto and "When I say so" not in auto and "Then: run" in auto
 
 
-def test_auto_run_leaves_a_member_to_the_orchestrator(gl_home: Path, tmp_path: Path) -> None:
+def test_auto_run_leaves_a_member_to_the_orchestrator(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Auto-run (autorun.json) and the orchestrator both launched a fix on one red commit of a full-send workspace, and the
     stall guard counted Auto-run's attempt as a dispatch that didn't move it: the dashboard's moves never run a member's fix."""
     wt = tmp_path / "wt7"
@@ -769,6 +769,13 @@ def test_auto_run_leaves_a_member_to_the_orchestrator(gl_home: Path, tmp_path: P
     fullsend.set_member(str(wt), "ws-7", "ws-7", True, wid="wt-7", branch="b7")
     assert not any("auto" in m for m in dash.moves(r)), dash.moves(r)  # a member: the app's Auto-run leaves it alone
     assert "auto" in next(m for m in dash.moves(r, full_send=True) if m["kind"] == "ci")  # the orchestrator's own dispatch still runs it
+    # a merge full send can't take stays the user's, and Auto-run's: the orchestrator never merges it, so nothing else would
+    r["mr"] |= {"pipeline": "success"}
+    r["next"] = {"step": "merge", "owner": "me", "action": "mergeable, nothing blocks it: merge it?", "cmd": ["gh", "pr", "merge", "7"]}
+    dash.settings("autorun-set", "greenlight", json.dumps({"merge": 0}))
+    dash.audit.save(str(wt), "abc1234567", {"ok": True, "failed": []}, dash.audit.ident(r, r["mr"]))
+    monkeypatch.setattr(dash.audit, "same_target", lambda *a: True)
+    assert [m.get("auto") for m in dash.moves(r) if m["kind"] == "merge"] == [True], dash.moves(r)
 
 
 def test_a_members_stacked_base_joins_full_send(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
