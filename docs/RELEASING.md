@@ -80,9 +80,10 @@ main build without them is signed ad hoc, and its feed says so (`"signing": "adh
 
 The release job runs on a GitHub-hosted runner (the `xcode-27` image: macOS 27 with Xcode 27), a fresh VM for every run. Its
 first step points `/Applications/Xcode.app` and `xcode-select` at the pinned Xcode (27.2) and fails if the image no longer has
-it: bump `XCODE` in that step from the image's readme (actions/runner-images). The image has the rest: `swiftc`, `lipo`,
-`codesign`, `xcrun notarytool`, `stapler`, `python3` 3.10 or later, `gh` and `openssl`, which the next step checks for, and
-Apple's Developer ID intermediate certificate. The signing identity goes into a throwaway keychain that the job deletes when
+it. It's the Xcode the self-hosted Mac tests the app with (`tests.yml`'s `macos-swift`): when that one moves, bump `XCODE` in
+that step to match, from the image's readme (actions/runner-images). The image has the rest: `swiftc`, `lipo`, `codesign`,
+`xcrun notarytool`, `stapler`, `python3` 3.10 or later, `gh` and `openssl`, which the next step checks for, and Apple's
+Developer ID intermediate certificate. The signing identity goes into a throwaway keychain that the job deletes when
 it ends, even if it fails. The feed key reaches only the step that signs the feed.
 
 **Why not the self-hosted macOS runner.** It also builds pull requests from this repo's own branches (`tests.yml`) and the

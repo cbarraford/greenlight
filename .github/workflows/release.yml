@@ -45,8 +45,9 @@ jobs:
 
       - name: Select Xcode 27.2
         # app/release.sh builds with /Applications/Xcode.app, which on this image is its default Xcode (27.1): point it, and
-        # xcode-select, at the pinned one. Missing (the image dropped it): fail, never fall back to another toolchain or to
-        # the Command Line Tools, so a release is never built with something else. Bump it here with the image's readme.
+        # xcode-select, at the pinned one, the Xcode the self-hosted Mac tests the app with (tests.yml's macos-swift). Missing
+        # (the image dropped it): fail, never fall back to another toolchain or to the Command Line Tools, so a release is
+        # never built with something else. Bump it with the test Mac's Xcode, from the image's readme.
         env:
           XCODE: /Applications/Xcode_27.2.app
         run: |
@@ -65,7 +66,8 @@ jobs:
 
       - name: Check the tools and what this channel needs
         run: |
-          for t in python3 gh swiftc lipo codesign ditto; do command -v "$t" >/dev/null || { echo "::error::$t is not on the runner's PATH"; exit 1; }; done
+          for t in python3 gh swiftc lipo codesign ditto openssl; do command -v "$t" >/dev/null || { echo "::error::$t is not on the runner's PATH"; exit 1; }; done
+          for t in notarytool stapler; do xcrun --find "$t" >/dev/null || { echo "::error::xcrun can't find $t"; exit 1; }; done
           python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || { echo "::error::python3 is older than 3.10"; exit 1; }
           if [ "$CHANNEL" = main ] && [ "$REF_NAME" != main ]; then echo "::error::the main channel builds main only, not $REF_NAME"; exit 1; fi
           if [ "$CHANNEL" = stable ]; then
