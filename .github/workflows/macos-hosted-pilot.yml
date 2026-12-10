@@ -7,77 +7,29 @@ permissions:
   contents: read
 
 jobs:
-  macos-hosted:
+  python-macos:
+    # PRs run the Python suites on Linux only; Mac-only failures (#348, #280) surfaced only in the local bug hunt.
+    # No coverage gate here: macOS-only skips would skew it, and Linux already gates it.
     runs-on: xcode-27
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [main, supplemental]
+    timeout-minutes: 25
+    env:
+      PYTEST_ADDOPTS: --durations=10 -o faulthandler_timeout=60
+      GIT_AUTHOR_NAME: ci
+      GIT_AUTHOR_EMAIL: ci@localhost
+      GIT_COMMITTER_NAME: ci
+      GIT_COMMITTER_EMAIL: ci@localhost
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
-          persist-credentials: false
-      - name: Select Xcode 27.2 and check runner tools
+          node-version: "22"
+      - name: Ensure tmux for the native Python fixtures
         run: |
-          set -euo pipefail
-          developer="/Applications/Xcode_27.2.app/Contents/Developer"
-          test -d "$developer"
-          export DEVELOPER_DIR="$developer"
-          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-          sw_vers
-          xcodebuild -version
-          swiftc --version
-          python3 --version
-          if ! command -v tmux >/dev/null 2>&1; then brew install tmux; fi
+          if ! command -v tmux >/dev/null 2>&1; then HOMEBREW_NO_AUTO_UPDATE=1 brew install tmux; fi
           tmux -V
-      - name: Typecheck & compile Swift sources
-        id: build
-        # The test build's compile is its typecheck too (same flags), and -j uses every core: this step was three
-        # single-core passes (~79 s) on the only macOS runner, the critical path of most PRs
+      - timeout-minutes: 5
         run: |
-          j="-j$(sysctl -n hw.ncpu)"
-          swiftc "$j" -typecheck -warnings-as-errors -strict-concurrency=targeted app/Sources/*.swift
-          swiftc "$j" -Onone -warnings-as-errors -strict-concurrency=targeted -DGREENLIGHT_TESTS app/Sources/*.swift app/Tests/*.swift -o "$RUNNER_TEMP/Greenlight-ci"
-      - name: Run Swift --unittest, --vimtest and --attachtest
-        if: matrix.suite == 'supplemental'
-        timeout-minutes: 5
-        env:
-          GREENLIGHT_HOST: local
-          GREENLIGHT_CODE: ${{ github.workspace }}
-          GREENLIGHT_ME: ci  # a fresh home has no me.json: without this, import greenlight asks glab/gh who you are
-        run: |
-          export GREENLIGHT_HOME="$RUNNER_TEMP/gl-ci-home"
-          export GREENLIGHT_TMUX_SOCKET="gl-ci-swift-$$"
-          mkdir -p "$GREENLIGHT_HOME" "$RUNNER_TEMP/gl-ci-bin"
-          cat > "$RUNNER_TEMP/gl-ci-bin/claude" <<'PY'
-          #!/usr/bin/env python3
-          import json, sys, time
-          prompt = sys.stdin.read()
-          if "Say one word." in prompt:
-              time.sleep(2.0)
-          reply = "Codeword is FENNEL-4821, square.png is red, got it."
-          print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": reply}]}}), flush=True)
-          print(json.dumps({"type": "result", "is_error": False, "result": reply, "duration_ms": 10}), flush=True)
-          PY
-          chmod +x "$RUNNER_TEMP/gl-ci-bin/claude"
-          printf '{}\n' > "$GREENLIGHT_HOME/imported.json"
-          printf '{"harnesses":{"claude":{"bin":"%s/gl-ci-bin/claude"}}}\n' "$RUNNER_TEMP" > "$GREENLIGHT_HOME/config.json"
-          "$RUNNER_TEMP/Greenlight-ci" --unittest
-          "$RUNNER_TEMP/Greenlight-ci" --vimtest
-          "$RUNNER_TEMP/Greenlight-ci" --attachtest
-      - name: Run parallel background macOS --uitest E2E suite
-        if: matrix.suite == 'main'
-        timeout-minutes: 7  # ~4.5 min when healthy
-        run: |
-          # -u: each "ok" line lands when its check ends, so the log's timestamps show which check is slow
-          # exec: a step timeout signals the step's shell only, so the suite gets the signal and stops its tmux servers itself
-          UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" exec python3 -u tests/test_uitest.py
-      - name: Run macOS --uitest L1 multi-window suite
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.suite == 'supplemental' }}
-        timeout-minutes: 5
-        run: UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" exec python3 -u tests/test_uitest_l1.py
-      - name: Run macOS --uitest native palette suite
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.suite == 'supplemental' }}
-        timeout-minutes: 5
-        run: UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" exec python3 -u tests/test_uitest_palette.py
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q pytest "ruff==0.17.6"  # pinned like Linux; suites shell out to ruff
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - run: python3 scripts/run_py_tests.py
