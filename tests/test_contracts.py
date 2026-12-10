@@ -301,7 +301,11 @@ _HARNESS_LIST_SITES = [  # (file, regex whose group 1 holds the list, names it m
     ("scripts/harness.py", r"perms = \{(.*?)\}\[name\]", ()),  # argv's toolless permissions
     ("scripts/dash.py", r"agent_label = \{(.*?)\}", ()),
     ("scripts/ade_basement.py", r"osc_app in \((.*?)\)", ()),
+    ("scripts/harness.py", r"for h, n in \((.*?)\):\n\s+if installed", ("claude", "codex", "agy")),  # models(): the rest list their own
+    ("scripts/auto.py", r"--provider ([\w|]+)", ()),
+    ("SKILL.md", r"--provider ([\w|]+)", ()),
     ("scripts/uitest.py", r"stub_harnesses = .*? in \((.*?)\)\}", ()),
+    ("scripts/uitest.py", r"for name in \((.*?)\):\n\s+p = bindir / name", ("claude", "codex")),  # those two have their own stubs
     ("app/Sources/App.swift", r'd\["harness"\] as\? String, \[(.*?)\]\.contains', ()),
     ("app/Sources/ModelCatalog.swift", r"^let models = \[(.*?)\]$", ("claude",)),  # each harness's "default" entry
     ("app/Sources/ModelCatalog.swift", r"let knownHarnesses: Set<String> = \[(.*?)\]", ()),
@@ -309,12 +313,15 @@ _HARNESS_LIST_SITES = [  # (file, regex whose group 1 holds the list, names it m
     ("app/Sources/ModelCatalog.swift", r"func harnessDisplayName\((.*?)^\}", ()),
     ("app/dashboard.html", r"const HARNESS = \{(.*?)\};", ()),
     ("app/terminal.html", r"const KNOWN_AGENTS = new Set\(\[(.*?)\]\)", ()),
+    ("app/terminal.html", r"const agentLabel = a => \(\{(.*?)\}\[", ()),
     ("app/terminal.html", r"const RESUME_ALLOW = new Set\(\[(.*?)\]\)", ()),
 ]
 
 
 def test_every_harness_list_names_every_harness():
     import ade_basement
+    import ade_common
+    import bughunt_quality
     import external
     import greenlight
     import harness
@@ -333,9 +340,14 @@ def test_every_harness_list_names_every_harness():
                         ("diag._AGENT_CLIS", diag._AGENT_CLIS), ("usage.NAMES", usage.NAMES), ("usage.SOURCES", usage.SOURCES)]:
         missing += [f"{label}: {h}" for h in sorted(names - set(have))]
     missing += [f"ade_basement.agent_type: {h}" for h in sorted(names) if ade_basement.agent_type("", h) != h]
+    for label, rx in [("harness_limits.AUTH_ERR_RE", harness_limits.AUTH_ERR_RE), ("ade_common.DEAD_RE", ade_common.DEAD_RE)]:
+        missing += [f"{label} (`Run {h} login`): {h}" for h in sorted(names) if not rx.search(f"Run `{h} login`")]
     for rel, pattern, skip in _HARNESS_LIST_SITES:
         m = re.search(pattern, _read(rel), re.S | re.M)
         assert m, f"{rel}: anchor {pattern!r} no longer matches; point _HARNESS_LIST_SITES at the list's new spot"
         missing += [f"{rel} /{pattern}/: {h}" for h in sorted(names - set(skip))
                     if not re.search(rf"(?<![\w-]){re.escape(h)}(?![\w-])", m.group(1))]
     assert not missing, "harness lists missing a harness:\n  " + "\n  ".join(missing)
+    # the lifecycle's checklist trigger that sends reviewers to the skill survives bughunt's cap (first 15, 320 chars each)
+    hits = bughunt_quality._match_lifecycle_checklist(ROOT, {"app/Sources/ModelCatalog.swift", "scripts/harness.py", "scripts/usage.py"})
+    assert any(".claude/skills/harness/SKILL.md" in b for b in hits), hits
