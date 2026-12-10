@@ -205,6 +205,19 @@ def test_doctor_macos_and_linux(gl_home, tmp_path, monkeypatch):
 # ---- Simulator lifecycle, isolation, cleanup & pruning
 
 
+def test_prune_keeps_derived_data_of_live_worktree_with_a_stale_stored_slug(gl_home, tmp_path):
+    """A record saved under #478 stored "ws-<hash>"; DerivedData is named "workspace-<hash>" and must survive prune."""
+    ws = tmp_path / "\u65e5\u672c"
+    ws.mkdir()
+    real = ios.workspace_slug(ws)
+    old = "ws-" + real.rsplit("-", 1)[1]
+    ios.save_workspace_record(ws, {"slug": old})
+    dd = ios.derived_dir(ws)
+    dd.mkdir(parents=True)
+    pruned = ios.prune_orphans()
+    assert pruned["removed_derived"] == [] and dd.is_dir()
+
+
 def test_sim_clone_reuse_actions_and_prune(gl_home, tmp_path, monkeypatch):
     monkeypatch.setattr(ios.sys, "platform", "darwin")
     ws = tmp_path / "app-wt"

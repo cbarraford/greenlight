@@ -924,7 +924,9 @@ def prune_orphans() -> dict[str, Any]:
         stale: list[tuple[str, dict[str, Any]]] = []
         for ws_path, rec in list(workspaces.items()):
             if Path(ws_path).is_dir():
-                live_slugs.add(str(rec.get("slug") or ios.workspace_slug(ws_path)))
+                # Keep the stored slug and the one the folders are named by: a record saved under #478
+                # stored "ws-<hash>" while its folders are "workspace-<hash>".
+                live_slugs.update({str(rec.get("slug") or ""), ios.workspace_slug(ws_path)} - {""})
             else:
                 stale.append((ws_path, rec))
                 workspaces.pop(ws_path, None)
