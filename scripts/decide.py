@@ -22,6 +22,8 @@ Providers, from config.json's "system_one" ({"provider": "jev"|"haiku"|"local", 
   local  No model: every answer is uninformative (bool 0.5, uniform choice, score 0.5) and says provider "local", so callers
          keep their own deterministic rules. It's the default, and what any failure falls back to.
 Answers from a model are cached in $GREENLIGHT_HOME/decide-cache.json (same state + questions → no new call for a day).
+A login failure (diag msg_class auth) opens a run in $GREENLIGHT_HOME/decide-auth.json and an answer closes it; the
+orchestrator's tick pings the user once a run has lasted AUTH_OUTAGE_SECS (orchestrate.phase_auth).
 
     decide.py bool <question> [--context C] [--state S]           (state from stdin when --state is left out)
     decide.py choice <question> <option>... [--context C] [--state S]
@@ -466,6 +468,56 @@ def _cache_put(k, answers):
             pass
 
 
+# ---- a login outage ----
+
+AUTH_OUTAGE_SECS = 900  # a model provider failing its login this long, with nothing answering in between: the user hears once
+AUTH_KEY = "@auth-outage"
+
+
+def _auth_file():
+    return HOME / "decide-auth.json"
+
+
+def auth_state():
+    """{"since", "last", "provider"}: the run of login failures since the last answer, or None while a provider answers."""
+    try:
+        d = json.loads(_auth_file().read_text())
+    except (OSError, ValueError):
+        return None
+    ok = isinstance(d, dict) and all(isinstance(d.get(f), int | float) for f in ("since", "last"))
+    return d if ok else None
+
+
+def _auth_note(provider, ok):
+    """Record an answer (ok: the run ends) or a login failure (it starts or goes on). Many processes call decide at once:
+    the read-modify-write holds decide-auth.lock, and an answer with no run open costs one stat, no lock."""
+    f = _auth_file()
+    if ok and not f.exists():
+        return
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        with f.with_name("decide-auth.lock").open("a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if ok:
+                f.unlink(missing_ok=True)
+                return
+            now = int(time.time())
+            run = auth_state() or {"since": now}
+            tmp = f.with_name(f"{f.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text(json.dumps({"since": run["since"], "last": now, "provider": provider}))
+            os.replace(tmp, f)
+    except OSError:
+        pass  # a note that can't be written only delays the ping
+
+
+def auth_outage(now=None):
+    """The open login-failure run once it has lasted AUTH_OUTAGE_SECS and is still failing (a recent failure), else None.
+    The orchestrator's tick pings it (orchestrate.phase_auth): never decide itself, which runs inside the ping's own path."""
+    now = now or time.time()
+    s = auth_state()
+    return s if s and now - s["since"] >= AUTH_OUTAGE_SECS and now - s["last"] < AUTH_OUTAGE_SECS else None
+
+
 # ---- the API ----
 
 def batch(state, questions, timeout=None, model=None):
@@ -492,8 +544,12 @@ def batch(state, questions, timeout=None, model=None):
             out = BACKENDS[p](state, qs, c)
         except Exception as e:  # any failure (network, key, a malformed reply) moves on: a decision never crashes its caller
             errors.append(f"{p}: {str(e)[:200]}")
-            diag.event("decide", provider=p, secs=time.monotonic() - t, **diag.failure(e))
+            fail = diag.failure(e)
+            diag.event("decide", provider=p, secs=time.monotonic() - t, **fail)
+            if fail["msg_class"] == "auth":
+                _auth_note(p, ok=False)
             continue
+        _auth_note(p, ok=True)
         _cache_put(k, out)
         diag.event("decide", provider=p, ok=True, cache_hit=False, n=len(qs), fallback=len(errors), secs=time.monotonic() - t)
         return out

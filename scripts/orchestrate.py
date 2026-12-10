@@ -7,6 +7,8 @@
                                     the same decisions from the last scan, nothing run (no adopt, scan, cleanup or decide calls)
 
 Each phase is the same step SKILL.md describes, done the same way:
+  auth       System One's model failing its login for 15 min (decide.auth_outage): one `@auth-outage:` ping, resolved
+             once a call answers again (phase_auth)
   adopt      `adopt.py apply` (workspaces for open MRs that have none)
   intake     with config intake.enabled: `intake.py poll` (workspaces for allowlisted, tagged tracker issues) before the scan,
              `intake.py sync` (the ticket hears its MR opened / merged, once each) after it
@@ -2629,6 +2631,32 @@ def cleanup_ran_lately(secs=300):
         return False
 
 
+AUTH_FIX = {"jev": "check the TypeSafe key (`decide.py key`)",
+            "haiku": "log the model's CLI in again there (for Claude: run `claude`, then `/login`) or set ANTHROPIC_API_KEY"}
+
+
+def phase_auth(now=None):
+    """System One's model failing its login on this host (decide.auth_outage): one ping, resolved once a call answers again.
+    "pinged", "resolved" or None. A new outage gets a new key, so the ping path's 24 h flap guard never swallows it."""
+    import decide  # noqa: PLC0415 - lazy, as decide_choice
+    import socket  # noqa: PLC0415
+    open_keys = [k for k in greenlight.pinged() if k.startswith(decide.AUTH_KEY + ":")]
+    run = decide.auth_state()
+    if not run:
+        for k in open_keys:
+            greenlight.resolve(k, "System One answers again")
+        return "resolved" if open_keys else None
+    if open_keys or not (run := decide.auth_outage(now)):
+        return None
+    mins = int(((now or time.time()) - run["since"]) // 60)
+    fix = AUTH_FIX.get(run.get("provider"), "fix its login there")
+    sent = greenlight.ping(f"System One's model ({run.get('provider')}) on {socket.gethostname()} has failed its login for {mins} min: "
+                    f"greenlight's judgment calls fall back to local rules (they ask you instead of deciding). To fix it, {fix}; "
+                    f"`decide.py test` there shows which provider fails. This clears itself once a call answers again.\n"
+                    f"Options: Done | Leave it", key=f"{decide.AUTH_KEY}:{int(run['since'])}", kind="auth-outage")
+    return "pinged" if sent else None
+
+
 def tick(workspace=None):
     """One orchestrator run. workspace=<path>: a micro-tick, acting on that workspace only (no adopt: fleet-wide, it stays
     on the scheduled tick; cleanup only when its scan saw the workspace finished, so a merge doesn't wait for the
@@ -2638,6 +2666,10 @@ def tick(workspace=None):
     out: dict = {"phases": {}}
     if workspace:
         out["workspace"] = True
+    try:  # first, so a failing scan can't hide it
+        out["phases"]["auth"] = {"ok": True, "did": phase_auth()}
+    except Exception as e:  # noqa: BLE001 - an outage ping that can't be sent never stops the tick
+        out["phases"]["auth"] = {"ok": False, "error": str(e)[:200]}
     adopt_failed = False
     if not workspace:
         code, text = script("adopt.py", "apply")
