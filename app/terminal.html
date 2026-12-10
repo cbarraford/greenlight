@@ -1030,6 +1030,14 @@ function ownBlocks(t){
   };
 }
 
+// a pane out of sight stops drawing too, not only a hidden tab's (showOnly): ⌘⇧↵ zoom hides a tab's other panes, and ghostty-web
+// would draw them every frame anyway, each keystroke and its echo queued behind it. The page's own changes switch the loops
+// themselves (inSight, showOnly), so a pane back in sight draws in the next frame. This observer is the catch-all for a way in
+// or out of sight that doesn't: it reports a frame late and only on a change, but a pane hidden and missed would otherwise draw
+// forever.
+const offscreen = new IntersectionObserver(es => es.forEach(({target: {_p: p}, isIntersecting: on}) => drawLoop(p, on)));
+function idleOffscreen(p, host){ host._p = p; offscreen.observe(host) }
+
 // a pane: one terminal on one pty, with a header that shows once its tab is split
 function newPane(tab, cmd, session = sid()){
   const id = ++seq, box = el("div", "pane"), head = el("div", "ph"), host = el("div", "t");
@@ -1046,7 +1054,7 @@ function newPane(tab, cmd, session = sid()){
   panes.set(id, p); (tab._panes ||= []).push(p); box._p = p;
   box.addEventListener("mousedown", () => { if (p.tab.focus !== p) focusPane(p) });
   return {p, mount(){
-    t.open(host); ownBlocks(t); edgeScroll(t); dragCursor(p); fit.fit(); fit.observeResize(); if (tab.r.hidden) drawLoop(p, false);  // the app's split into a tab not on screen
+    t.open(host); ownBlocks(t); edgeScroll(t); dragCursor(p); fit.fit(); fit.observeResize(); idleOffscreen(p, host); if (tab.r.hidden) drawLoop(p, false);  // the app's split into a tab not on screen
     t.attachCustomKeyEventHandler(e => { const s = e.metaKey || e.isComposing ? null : ghostKey(t, e); if (s) t.input(s, true); return typeof s === "string" });
     t.attachCustomWheelEventHandler(e => wheel(p, e));
     host.addEventListener("mousemove", e => { clearTimeout(p.lnkT); p.lnkT = setTimeout(() => linkHover(p, e), 40) });  // after ghostty-web's own 16ms-throttled hover
@@ -1353,7 +1361,7 @@ function split(p, down, session, {focus = true} = {}){
   p.box.replaceWith(wrap);
   const {p: n, mount} = newPane(p.tab, undefined, session), dv = divider(down);
   wrap.append(p.box, dv, n.box); mount();
-  if (focus) focusPane(n); else render();
+  if (focus) focusPane(n); else { render(); inSight(p.tab) }  // the split ends a zoom: the panes it hid draw in the next frame
   if (p.tab === cur) refit(p.tab);
   return n;
 }
@@ -1387,7 +1395,7 @@ function drag(e, dv, down){
 // was deleted (a failed fetch marks its host's trees stale: listOk), its session goes
 const keeps = (p, end) => !end && !!p.keep && (!treesIn || !listOk || hostsPending || !treesSeen.has(p.tab.ws)
   || trees.some(w => w.resume?.session === p.session || w.agentSessions?.includes(p.session)));
-function kill(p, end){ if (cm.on && cm.p === p) exitCopyMode(); clearTimeout(p.scanT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); pinged.delete(p.id); post({cmd: "close", id: p.id, session: p.session, ws: p.tab.ws, ...keeps(p, end) ? {keep: true} : {}}); panes.delete(p.id); if (p.tab._panes) { const pi = p.tab._panes.indexOf(p); if (pi >= 0) p.tab._panes.splice(pi, 1) } p.t.dispose && p.t.dispose() }
+function kill(p, end){ if (cm.on && cm.p === p) exitCopyMode(); clearTimeout(p.scanT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); pinged.delete(p.id); post({cmd: "close", id: p.id, session: p.session, ws: p.tab.ws, ...keeps(p, end) ? {keep: true} : {}}); panes.delete(p.id); if (p.tab._panes) { const pi = p.tab._panes.indexOf(p); if (pi >= 0) p.tab._panes.splice(pi, 1) } offscreen.unobserve(p.box.querySelector(".t")); p.t.dispose && p.t.dispose() }
 function closePane(p){
   kill(p);
   const tab = p.tab, parent = p.box.parentElement;
@@ -1426,7 +1434,7 @@ function focusPane(p){
   if (p.tab.focus !== p) dropKept(p.tab.focus);
   p.tab.focus = p; p.bell = false;
   if (p.tab !== cur) return show(p.tab);
-  render(); p.t.focus();
+  render(); inSight(p.tab); p.t.focus();
 }
 let lastFocusWs = null, focusWsT = 0;
 // ⌘⌥[ / ⌘⌥] (issue 294): back and forward through the terminals you've shown, across workspaces. Every show() that changes the tab is a visit (clicks,
@@ -1454,6 +1462,13 @@ function drawLoop(p, on){
   t.renderer.render(t.wasmTerm, true, t.viewportY, t, t.scrollbarOpacity);  // every row: what was written while hidden, a new size or theme
   t.startRenderLoop();
 }
+// match a tab's loops to what's in sight now, so a pane back in sight draws in the very next frame: every change to a tab's focus
+// or its zoom ends here (show, focusPane, zoomPane, split). It sets the focused pane's `on` itself, which the zoom CSS shows:
+// render() skips that mid-rename, and a stale one would leave the pane in sight stopped and the one drawn hidden.
+function inSight(tab){
+  const z = tab.r.classList.contains("zoom");
+  paneOf(tab).forEach(p => { p.box.classList.toggle("on", p === tab.focus); drawLoop(p, !tab.r.hidden && (!z || p === tab.focus)) });
+}
 function histDrop(tab){ for (const a of [hist.back, hist.fwd]) a.splice(0, a.length, ...a.filter(t => t !== tab)) }  // a closed tab leaves both lists
 function show(tab, fitted = false){
   if (tab !== cur) { $("find").hidden = true; $("fres").hidden = true; if (cm.on) exitCopyMode(); dropKept(cur?.focus) }
@@ -1462,7 +1477,7 @@ function show(tab, fitted = false){
   cur = tab; curWs = tab.ws; tab.used = Date.now();
   if (pvOpen && curWs !== prevWs) previewAction("status");
   showOnly(tab);
-  paneOf(tab).forEach(p => { p.bell = false; if (!fitted) p.fit.fit(); drawLoop(p, true) });  // after the fit: the first frame is at its final size
+  paneOf(tab).forEach(p => { p.bell = false; if (!fitted) p.fit.fit() }); inSight(tab);  // after the fit: the first frame is at its final size
   render({foot: false}); tab.focus.t.focus();
   if (restored) {
     clearTimeout(focusWsT);
@@ -1880,9 +1895,10 @@ function rename(tab, side = false){
 }
 // the inline name field (tab bar or sidebar row): a name you type is manual, so nothing auto-names over it again
 function nameField(x, into){
-  const inp = el("input"); inp.value = x.name || paneTitle(x.focus); inp.setAttribute("aria-label", "Tab name"); inp.placeholder = "Tab name";
+  const was = x.name || paneTitle(x.focus);  // a commit compares with what it opened with: the focus (a banner, ⌘W) or its title can change while it's open
+  const inp = el("input"); inp.value = was; inp.setAttribute("aria-label", "Tab name"); inp.placeholder = "Tab name";
   let done = false;
-  const commit = keep => { if (done) return; done = true; if (keep && inp.value.trim() !== (x.name || paneTitle(x.focus))) { x.name = inp.value.trim(); x.manual = !!x.name } editing = null; render(); x.focus.t.focus() };
+  const commit = keep => { if (done) return; done = true; if (keep && inp.value.trim() !== was.trim()) { x.name = inp.value.trim(); x.manual = !!x.name } editing = null; render(); x.focus.t.focus() };
   inp.onkeydown = e => { e.stopPropagation(); if (e.key === "Enter") commit(true); else if (e.key === "Escape") commit(false) };
   inp.onblur = () => setTimeout(() => commit(true), 0);
   inp.onmousedown = inp.onclick = e => e.stopPropagation();
@@ -3990,7 +4006,7 @@ function equalize(tab){
   });
   refit(tab); save();
 }
-function zoomPane(tab){ tab.r.classList.toggle("zoom", !tab.r.classList.contains("zoom") && paneOf(tab).length > 1); refit(tab) }
+function zoomPane(tab){ tab.r.classList.toggle("zoom", !tab.r.classList.contains("zoom") && paneOf(tab).length > 1); inSight(tab); refit(tab) }
 // ⌘K: the screen and scrollback go, tmux's history too (App.tmuxOpts' ⌃⌥⇧-wheel up), and ^L has the shell (or the app in it) draw itself again
 function clearPane(p){ p.prompts = []; p.promptAt = null; p.osc8Rows?.clear(); p.t.scrollToBottom(); p.t.write("\x1b[H\x1b[2J\x1b[3J"); if (tmuxMouse(p)) { leaveHist(p); post({cmd: "in", id: p.id, d: HIST_EXIT + HIST_CLEAR}) } p.t.input("\x0c", true) }
 // ghostty-web's own selectAll takes just a screenful from the top of the history; Ghostty's takes it all
