@@ -1452,6 +1452,12 @@ def verify_board_click_modifiers(ui: uitest.UITestSession, shot_dir: Path) -> No
     writes fullsend.json, the toast says so, and the next snapshot keeps it off the board. Neither opens the page.
     A stack hub, a double-click and a row's Answer button: verify_board_click_edges, on the `stack` fixture."""
     home = Path(ui.ping()["greenlightHome"])
+    # Settle on a real scan first, as verify_board_click_edges does: last.json's seeded steps put fix-auth in review (raised,
+    # first on the board), and the scan's frame re-derives every step from the stubbed forge (queued), which re-sorts the board.
+    # Landing mid-check, it slid the hex away from the resting pointer, the other hex's hover card opened over it, and the
+    # second ⌘⌥-click hit the card.
+    rescan(ui)
+    ui.wait_for("dashboard", "(ui.raw?.pucks || []).length >= 2 && ui.raw.pucks.every(p => p.step === 'freeform')", timeout=30)
     name = ui.eval("dashboard", "document.querySelector('#main .cell[data-dock]').dataset.dock")["result"]
     hexsel, rowsel = f'#main .cell[data-dock="{name}"]', f'.lrow[data-dock="{name}"] .lmain'
     try:

@@ -3,6 +3,7 @@ timeouts, and the pre-LLM fast-fail in `audit.py gate push` and orchestrate.py's
 import contextlib
 import io
 import json
+import os
 import subprocess
 import sys
 import time
@@ -250,6 +251,19 @@ def test_timeout_kills_the_process_group_and_is_not_cached(branch):
     time.sleep(3.5)
     assert not marker.exists()  # the whole group died, not only the direct child
     assert not local_gates.cached(str(branch), g, res["tree"])  # a timeout runs again next time
+
+
+def test_an_unsearchable_path_entry_still_reads_as_command_not_found(branch, tmp_path, monkeypatch):
+    locked = tmp_path / "locked-bin"
+    locked.mkdir()
+    locked.chmod(0)  # a PATH entry this user can't search: Popen's own lookup raised PermissionError (126) for a missing command
+    monkeypatch.setenv("PATH", f"{locked}{os.pathsep}{os.environ.get('PATH', '')}")
+    try:
+        res = local_gates.run(str(branch), target="main", gates=[_gate("nope", cmd="definitely-not-a-command-xyz")])
+        assert res["failed"]["rc"] == 127 and "command not found" in res["failed"]["tail"]
+        assert local_gates.run(str(branch), target="main", gates=[_gate("ok", cmd="true")])["ok"]  # a real command later on PATH still runs
+    finally:
+        locked.chmod(0o700)
 
 
 def test_missing_command_and_bad_quoting_fail_closed(branch):

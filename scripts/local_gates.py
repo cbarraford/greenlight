@@ -301,10 +301,15 @@ def _kill(p):
 
 # Runs each gate (with -I, so nothing in the worktree or PYTHONPATH loads into it) in its own session, so a timeout kills its whole group; the group leader is this watchdog, which kills
 # the group when the lifeline closes: a caller killed outright (an agent harness's SIGKILL) never leaves a gate running.
-WATCHDOG = """import os, subprocess, sys, threading
+# A bare name resolves with shutil.which, which skips a PATH entry it can't search: Popen's own lookup raises PermissionError
+# (exit 126) for a missing command when any PATH directory is untraversable, so a missing tool would read as a broken one.
+WATCHDOG = """import os, shutil, subprocess, sys, threading
 r, argv = int(sys.argv[1]), sys.argv[2:]
 try:
-    p = subprocess.Popen(argv)
+    exe = argv[0] if os.sep in argv[0] else shutil.which(argv[0])
+    if exe is None:
+        raise FileNotFoundError(argv[0])
+    p = subprocess.Popen(argv, executable=exe)
 except FileNotFoundError:
     print("command not found: " + argv[0], flush=True)
     sys.exit(127)
