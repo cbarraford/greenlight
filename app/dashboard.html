@@ -2672,16 +2672,16 @@ function dur(secs){  // 45s, 4m, 1h 12m
 const repoOf = p => String(p.repo || p.project || "").split("/").pop();
 const fsWhere = p => [p.mr && p.mr.iid ? mrRef(p.mr) : null, repoOf(p)].filter(Boolean).join(" · ");
 const toView = v => { ui.page = null; ui.view = v; localSet("view", v); render() };
-function fullSend(names, on, rows = []){  // hand to Chief (on) or back to the board; optimistic until the app answers (mc.fullsend) and a snapshot agrees. rows: the pucks clicked (an on's twin, a back's twins)
-  const sent = [], done = new Set();  // sent: the names it posted (an on whose working twin is already Chief's has nothing to send)
+function fullSend(names, on, rows = []){  // hand to Chief (on) or back to the board; optimistic until the app answers (mc.fullsend) and a snapshot agrees. rows: names' pucks, in order (an on's twin, a back's twins)
+  const sent = [], ws = new Set();  // sent: a name per workspace posted (an on whose working twin is already Chief's has nothing to send)
   for (const [i, n] of names.entries()) {
     // back to the board: each host's twin of its row goes back on its own host (a name alone reaches one, and the other's row would come back)
     // on: the twin working on the PR, on its own host (by name alone the app picks the Mac's copy, maybe a parked one)
-    const clicked = rows[i]?.name === n ? rows[i] : rows.find(p => p.name === n), w = on ? fsWorker(clicked) : null, row = on ? w : clicked, k = row ? fsTwin(row) : "";
-    if (k && done.has(k)) continue;  // an MR's stack holds both twins: one workspace, sent once
-    if (k) done.add(k);
+    const clicked = rows[i], w = on ? fsWorker(clicked) : null, row = on ? w : clicked, k = row ? fsTwin(row) : "";
+    // an MR's stack holds both twins: each working copy goes on its own host; a parked one's working twin is already held on (or was before)
     if (on && w !== clicked && isFS(w)) continue;  // a parked twin clicked, its working twin already in full send: the workspace is Chief's
-    sent.push(n);
+    if (!k || !ws.has(k)) sent.push(n);  // the word is of workspaces, not twins
+    if (k) ws.add(k);
     const hosts = on ? (w && w._runHost ? [w._runHost] : [])
       : k ? [...new Set(arr(ui.snap?.pucks).filter(p => fsTwin(p) === k && isFS(p) && p._runHost).map(p => p._runHost))] : [];  // isFS: one held on, not yet in a snapshot, too
     ui.fsing[n] = on;
