@@ -265,6 +265,22 @@ def test_windows_reads_usage_cache_and_no_ops(gl_home, monkeypatch):
     assert guardrails.windows("claude") == ("", [])
 
 
+def test_agy_other_windows_throttle_claude_models_only(gl_home, monkeypatch):
+    """agy's card keeps only Gemini in `windows`; its Claude and GPT windows sit in `other`, and still throttle those models."""
+    import usage
+    now = time.time()
+    agy = {"id": "agy", "at": now, "windows": [{"label": "Gemini", "pct": 20, "resets": now + 250_000}],
+           "other": [{"label": "5h", "pct": 0, "resets": None, "scope": "Claude and GPT models"},
+                     {"label": "Week", "pct": 95, "resets": now + 52_000, "scope": "Claude and GPT models"}]}
+    monkeypatch.setattr(usage, "current", lambda agents=None, refresh_ok=True, **k: [agy])
+    assert [w["label"] for w in guardrails.windows("agy")[1]] == ["Gemini", "5h", "Week"]
+    assert guardrails.throttled("agy", "claude-opus-5-5-high", {"week": 90}) == "week"
+    assert guardrails.throttled("agy", "gpt-6-luna", {"week": 90}) == "week"
+    assert guardrails.throttled("agy", "gemini-4-pro", {"week": 90}) is None  # the Claude week doesn't hold Gemini
+    agy["other"] = "junk"
+    assert guardrails.throttled("agy", "claude-opus-5-5-high", {"week": 90}) is None
+
+
 def test_dispatch_fails_over_past_throttled_candidate(cfg, monkeypatch):
     greenlight.CONFIG["routing"] = ROUTING
     monkeypatch.setitem(orchestrate.OPTS, "quota_throttle_pct", {"5h": 80, "week": 90})

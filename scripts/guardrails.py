@@ -167,7 +167,9 @@ def windows(agent):
     at = entry.get("at")
     if not isinstance(at, (int, float)) or isinstance(at, bool) or time.time() - at > USAGE_STALE:
         return "", []
-    return str(entry.get("note") or ""), [w for w in entry["windows"] if isinstance(w, dict)]
+    other = entry.get("other")  # agy: the Claude and GPT windows its card leaves out, each with its `scope`
+    wins = entry["windows"] + (other if isinstance(other, list) else [])
+    return str(entry.get("note") or ""), [w for w in wins if isinstance(w, dict)]
 
 
 def _limit_for(th, key):
@@ -193,7 +195,7 @@ def throttled(agent, model, cfg, now=None):
             continue
         if isinstance(resets, (int, float)) and not isinstance(resets, bool) and resets <= t:
             continue  # the window has reset since the reading
-        if not harness._window_applies(agent, label, note, model):  # noqa: SLF001 - the same rule harness.is_capped uses
+        if not harness._window_applies(agent, label, str(w.get("scope") or note), model):  # noqa: SLF001 - the same rule harness.is_capped uses
             continue
         limit = _limit_for(th, _norm(label))
         if limit is not None and pct >= limit:
