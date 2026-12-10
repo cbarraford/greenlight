@@ -4192,7 +4192,7 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
     scanner.stack_ctx = stack_context(listed, failed, pairs)
     rows = _evaluate_rows(rows, prev_rows, failed, scanner)
     mr_cache.save(prune=only is None, spare=failed)
-    if diag_d := getattr(_flight, "span", None):
+    if (diag_d := getattr(_flight, "span", None)) is not None:  # not truthiness: scan_cli's span dict is still empty here
         diag_d.update(mr_cache_hits=mr_cache.hits, mr_cache_misses=mr_cache.misses, stale_projects=len(failed) or None)
     rows = _finish_rows(rows, prev_rows, only, save)
     gone = [] if only is not None else [p["name"] for i, p in prev_rows.items() if i not in {r["id"] for r in rows}]

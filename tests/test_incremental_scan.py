@@ -432,6 +432,16 @@ assert greenlight.mr_reusable(_failed, "gitlab") and not greenlight.mr_reusable(
 assert greenlight.MrCache(full_scan=False, ttl=0).refresh, "ttl 0 turns the cache off"
 print("mr cache ok")
 
+# ---- a full scan's span records the MR cache's hits and misses (scan_cli's span dict is still empty, so falsy, when _scan fills it)
+reset_state()
+greenlight.diag.path().unlink(missing_ok=True)
+with fake_forge():
+    greenlight.scan_cli("scan")
+    greenlight.scan_cli("scan")
+_scans = [json.loads(x) for x in greenlight.diag.path().read_text().splitlines() if json.loads(x).get("kind") == "scan"]
+assert [(e.get("mr_cache_hits"), e.get("mr_cache_misses")) for e in _scans] == [(0, 3), (3, 0)], _scans
+print("scan span mr cache ok")
+
 # ---- single-workspace scan: only that row is rescanned and merged; scan_id, ts and the other rows stay
 reset_state()
 with fake_forge():
