@@ -34,15 +34,11 @@ def tmux_opts() -> list[str]:
 class Pane:
     def __init__(self, editor: str, sock: str = ""):
         self.sock = sock or f"gl-scroll-test-{os.getpid()}-{editor}"
-        # Supply the pane's prompt directly. The non-interactive launcher drops PS1.
-        cmd = (
-            f"exec tmux -L {self.sock} -f /dev/null start-server \\; "
-            + " \\; ".join(tmux_opts())
-            + " \\; new-session -A -s s1 /usr/bin/env 'PS1=$ ' ENV=/dev/null /bin/sh -i"
-        )
+        cmd = (f"exec tmux -L {self.sock} -f /dev/null start-server \\; "
+               + " \\; ".join(tmux_opts()) + " \\; new-session -A -s s1 'PS1=\"$ \" exec /bin/sh -i'")
         pid, self.fd = pty.fork()
         if pid == 0:
-            os.environ.update(TERM="xterm-256color", SHELL="/bin/sh", EDITOR=editor)
+            os.environ.update(TERM="xterm-256color", PS1="$ ", SHELL="/bin/sh", EDITOR=editor, ENV="/dev/null")
             os.execvp("sh", ["sh", "-c", cmd])
         try:
             fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
