@@ -478,11 +478,11 @@ def outside_agent(path, fresh=False, paths=None, quiet=None, found=None):
         every, p = [*(ALL_PATHS if paths is None else paths), path], external.real(path).rstrip("/")
         owned = external.by_worktree(every, external.agents(fresh=fresh, strict=True) if found is None else found)
         # at or under it (resolved: one may be listed through a symlink): removing it removes those nested inside it too
-        found = [a for w, v in owned.items() if (r := external.real(w).rstrip("/")) == p or r.startswith(p + "/") for a in v
-                 if not (quiet and external.quiet(a, quiet))]
+        hits = [a for w, v in owned.items() if (r := external.real(w).rstrip("/")) == p or r.startswith(p + "/") for a in v
+                if not (quiet and external.quiet(a, quiet))]
     except external.Unknown:
         return "an agent (the process check failed, so it can't be ruled out)"
-    return found[0]["agent"] if found else None
+    return hits[0]["agent"] if hits else None
 
 
 def dedupe(wts):
