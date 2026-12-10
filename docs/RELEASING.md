@@ -78,16 +78,19 @@ main build without them is signed ad hoc, and its feed says so (`"signing": "adh
 4. **Turn on main builds.** Run `gh variable set RELEASE_MAIN --body true`. Until then, pushes to main build nothing; stable tags
    build either way.
 
-The release job runs on the self-hosted macOS runner. It needs the Command Line Tools (`swiftc`, `lipo`, `codesign`, `xcrun
-notarytool`, `stapler`), `python3` 3.10 or later, `gh` and `openssl` on its `PATH`. Its first step checks for them. The
-signing identity goes into a throwaway keychain that the job deletes when it ends, even if it fails. The feed key reaches only
-the step that signs the feed.
+The release job runs on a GitHub-hosted runner (the `xcode-27` image: macOS 27 with Xcode 27), a fresh VM for every run. Its
+first step points `/Applications/Xcode.app` and `xcode-select` at the pinned Xcode (27.2) and fails if the image no longer has
+it. It's the Xcode the self-hosted Mac tests the app with (`tests.yml`'s `macos-swift`): when that one moves, bump `XCODE` in
+that step to match, from the image's readme (actions/runner-images). The image has the rest: `swiftc`, `lipo`, `codesign`,
+`xcrun notarytool`, `stapler`, `python3` 3.10 or later, `gh` and `openssl`, which the next step checks for, and Apple's
+Developer ID intermediate certificate. The signing identity goes into a throwaway keychain that the job deletes when
+it ends, even if it fails. The feed key reaches only the step that signs the feed.
 
-**The runner is the trust boundary.** That runner also builds pull requests from this repo's own branches (`tests.yml`) and the
+**Why not the self-hosted macOS runner.** It also builds pull requests from this repo's own branches (`tests.yml`) and the
 nightly coverage, so anything that can push a branch here could leave something on it (a `PATH` shim, a shell rc) that the
-next release runs with the secrets. Fork PRs never reach it. Only people and agents you'd trust with the secrets should be able
-to push branches; for more than that, give releases their own runner (a separate label or machine), and put the secrets in a
-GitHub Environment limited to `main` and `v*` tags.
+next release would run with the secrets. A hosted VM starts clean and is thrown away. The secrets are still repo-wide,
+though: a workflow on any branch here can ask for them. Only people and agents you'd trust with the secrets should be able to
+push branches; for more than that, put the secrets in a GitHub Environment limited to `main` and `v*` tags.
 
 ## Cutting a stable release
 
