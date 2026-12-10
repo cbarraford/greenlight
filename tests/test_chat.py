@@ -3143,8 +3143,6 @@ def test_board_note_reads_last_json_scan_timestamp_end_to_end(tmp_path, monkeypa
     assert seen["scanned"] == full_scan_ts
 
 
-
-
 def test_turn_diag_kind_names_what_started_the_turn():
     assert chat.turn_diag_kind("what's next?") == "typed"
     assert chat.turn_diag_kind("(Greenlight, not typed by the user: they were last in qa.)\nship it") == "typed"  # a focus note
@@ -3193,6 +3191,17 @@ def test_head_bound_scopes_the_head_check_to_commit_actions():
         assert chat.head_bound(q), q
     # unclear: fails closed
     assert chat.head_bound("") and chat.head_bound("#42?") and chat.head_bound("Should I do it for #42?")
+    # review of #492: synonyms of a merge, undraft, push, revert or delete stay bound beside a free word
+    for q in ("Pause #42 and kill the workspace?", "Watch #42 and tear down feature-one?", "Hold #42 and trash the space?",
+              "Steward #42 and abandon it if CI fails?", "Watch #42 and roll it back?", "Watch #42 and mark it verified?",
+              "Watch #42 and take it out of draft?", "Watch #42 and finish it when green?",
+              "Steward #42 and update the branch from main?", "Start a space to wipe feature-one?"):
+        assert chat.head_bound(q), q
+    # full send explaining itself ("drive it to merge") follows new pushes by definition; another commit word still binds it
+    assert not chat.head_bound("Turn full send on for #477 and #482? It will drive both to merge.")
+    assert not chat.head_bound("Turn full send on for #477?\nOptions: Yes (auto-merges when green) | No")
+    assert chat.head_bound("Watch #42 and drive it to merge?")  # not full send: a merge
+    assert chat.head_bound("Full send #42 and drive it to merge, then delete feature-one?")
 
 
 def _full_send_rec(question="Turn full send on for #42 and start a space to fix the panel?"):
@@ -3259,7 +3268,10 @@ def test_new_instruction_replaces_stale_notice_only_when_commit_free(tmp_path, m
     monkeypatch.setattr(decisions, "forget_chat", lambda **kw: None)
     monkeypatch.setattr(decisions, "quiet", lambda *a, **kw: None)
     for message, stale in (("Turn full send on for #42 and start a space to fix the panel", False),
-                           ("Both", True), ("yes do it now", True), ("Merge #42 and start a space for the panel", True)):
+                           ("Both", True), ("yes do it now", True), ("Merge #42 and start a space for the panel", True),
+                           # review of #492: a reply that leads with an answer is answering the closed merge question
+                           ("yes go ahead, then keep an eye on it", True), ("Do it and keep an eye on CI", True),
+                           ("Both, and start a space for the panel", True), ('"sure", then watch it', True)):
         rec = _full_send_rec("Merge #42?")
         monkeypatch.setattr(decisions, "load", lambda rec=rec: [rec])
         captured = []
@@ -3268,3 +3280,4 @@ def test_new_instruction_replaces_stale_notice_only_when_commit_free(tmp_path, m
         chat.turn(message, "claude-haiku-5-5", None)
         assert captured and ("STALE QUESTION" in captured[0]["text"]) == stale, message
         assert (chat.NEW_INSTRUCTION_NOTICE in captured[0]["text"]) != stale, message
+        assert "approval for" in captured[0]["text"], message  # either notice keeps the old question's commit unapproved

@@ -858,16 +858,28 @@ def _stage_done(stage):
 COMMIT_ACTION_RE = re.compile(
     r"\b(merg\w*|approv\w*|lgtm|sign[- ]?off|accept\w*|land\w*|ship\w*|(force[- ]?)?push\w*|delet\w*|remov\w*|rm|prune\w*|"
     r"clean[- ]?up\w*|clos\w*|reopen\w*|archiv\w*|discard\w*|drop\w*|reset\w*|revert\w*|rebas\w*|squash\w*|cherry[- ]?pick\w*|"
-    r"commit\w*|undraft\w*|ready|automerge\w*|release\w*|deploy\w*|tag\w*|publish\w*)\b")
+    r"commit\w*|undraft\w*|draft\w*|ready|automerge\w*|release\w*|deploy\w*|tag\w*|publish\w*|finish\w*|verif\w*|"
+    r"kill\w*|trash\w*|nuke\w*|wip(e|es|ed|ing)|destroy\w*|tear(s|ing)? ?down|teardown|abandon\w*|"
+    r"roll\w*( (it|them|this|that|those|these))?[- ]?back|amend\w*|retarget\w*|update (the |its |their )?branch\w*)\b")
 FREE_ACTION_RE = re.compile(
     r"\b(full[- ]?send|steward\w*|watch\w*|keep an eye|look (into|at)|investigat\w*|check on|nudg\w*|remind\w*|hold|pause\w*|"
     r"(start|spin up|open|create|make|kick off|launch)( (a|an|another|one|the))?( new)? (space|workspace|worktree|task|agent)s?)\b")
+# What full send is ("drive it to merge", "auto-merges when green") follows every new push by definition, so a full-send
+# question that explains itself isn't bound by those words; any other commit word in it still binds it.
+FULL_SEND_MERGE_RE = re.compile(
+    r"\b(drive|drives|driving|take|takes|taking|carry|carries|carrying)( (it|them|both|each|all|the \w+))?( all the way| through)? "
+    r"to (a )?merge\b|\bauto-?merg\w*( (it|them|both|each))?( once| when| as soon as) (it'?s |they'?re |it is |they are )?"
+    r"(green|passing)\b")
 
 
 def head_bound(text):
     """True when a question (or message) may act on a specific commit: anything but a recognised commit-free action."""
     flat = " ".join((text or "").lower().split())
-    return bool(COMMIT_ACTION_RE.search(flat)) or not FREE_ACTION_RE.search(flat)
+    if not FREE_ACTION_RE.search(flat):
+        return True
+    if re.search(r"\bfull[- ]?send\b", flat):
+        flat = FULL_SEND_MERGE_RE.sub(" ", flat)
+    return bool(COMMIT_ACTION_RE.search(flat))
 
 
 def _rec_head_bound(rec):
@@ -876,8 +888,8 @@ def _rec_head_bound(rec):
 
 def _target_stale(target, identity, backfilled, bound=True):
     if identity is None or (target.get("mr") or "") != identity[2] or \
-            bound and (target.get("sha") or "") != identity[3] or \
-            bound and (target.get("target_branch") or "") != identity[5] or \
+            (bound and (target.get("sha") or "") != identity[3]) or \
+            (bound and (target.get("target_branch") or "") != identity[5]) or \
             target.get("repo") not in (None, identity[1]) or target.get("forge") not in (None, identity[0]) or \
             (target.get("goal") is not None and target.get("goal") != identity[4] and
              not (target.get("goal") == "" and target.get("worktree_id") in backfilled)) or \
@@ -948,17 +960,25 @@ def stale_question_notice(reason):
 
 
 NEW_INSTRUCTION_NOTICE = (
-    "NOTE: Your previous pending question was closed because something it named changed. The user's message below is a "
-    "complete new instruction, not an answer to it: act on it as a fresh request, checking the live state as usual.\n\n"
+    "NOTE: Your previous pending question has been closed. The user's message below is a complete new instruction, not an "
+    "answer to it: act on it as a fresh request, checking the live state as usual. It is NOT approval for anything that old "
+    "question proposed, or for the commit, target branch, branch or goal it named.\n\n"
 )
+# a reply that leads with an answer ("yes, and watch it", "do it, then keep an eye on CI") is answering the closed question
+_ANSWER_LEAD_RE = re.compile(
+    r"(yes|yeah|yep|yup|y|ok|okay|k|sure|do|go|both|neither|either|all|none|that|this|these|those|please|fine|alright|"
+    r"sounds|approved?|confirm\w*|agreed?|correct|right|absolutely|definitely|proceed|no|nope|nah|option|first|second)\b",
+    re.IGNORECASE)
 
 
 def new_instruction(message):
     """A message that stands on its own as a commit-free instruction ("turn full send on for #477 and start a space to fix
     the panel"), so a closed question's STALE notice shouldn't make the model ask again. Fail closed: a short reply ("Both",
-    "yes do it"), a quoted answer, or anything naming a commit-bound action (merge, approve, push, delete, …) keeps the notice."""
+    "yes do it"), one that leads with an answer ("yes, and watch it"), a quoted answer, or anything naming a commit-bound
+    action (merge, approve, push, delete, …) keeps the notice."""
     flat = " ".join((message or "").split())
-    if len(flat.split()) < 4 or flat.startswith(tuple(decisions.REPLY.values())) or decisions.turn_kind(flat):
+    if len(flat.split()) < 4 or flat.startswith(tuple(decisions.REPLY.values())) or decisions.turn_kind(flat) or \
+            _ANSWER_LEAD_RE.match(flat.lstrip("\"'([*-> ")):
         return False
     return not head_bound(flat)
 
@@ -1031,7 +1051,7 @@ def live_question_status(snapshot):
                 target.get("role") != "review" or ("_approved_by" in live and greenlight.ME not in live["_approved_by"])
             )
             moved = live.get("sha") != target["sha"] or (live.get("target_branch") or "") != (target.get("target_branch") or "")
-            if moved and _rec_head_bound(rec) or (not is_open and not asked_done) or done_reopened:
+            if (moved and _rec_head_bound(rec)) or (not is_open and not asked_done) or done_reopened:
                 return "stale"
     return "valid"
 
@@ -1639,13 +1659,17 @@ def _mark_question_stale_unlocked():
         df.write("stale")
 
 
+def _free_key(identity):
+    """The parts of a card's identity a commit-free question binds to: all but its head SHA (3) and target branch (5); its
+    step may move with the push (review → CI), so only done-ness counts, as in _target_stale."""
+    return identity[:3] + identity[4:5] + identity[6:8] + tuple(_stage_done(s) for s in identity[8:9]) + identity[9:]
+
+
 def _identity_moved(fresh, identity, bound):
     """A named card changed while the reply was composed; a commit-free question ignores its head SHA and target branch."""
     if bound or not isinstance(fresh, tuple) or not isinstance(identity, tuple) or len(fresh) != len(identity) or len(identity) < 6:
         return fresh != identity
-    # its step may move with the push (review → CI); only done-ness counts, as in _target_stale
-    return any(_stage_done(a) != _stage_done(b) if i == 8 else a != b
-               for i, (a, b) in enumerate(zip(fresh, identity)) if i not in (3, 5))
+    return _free_key(fresh) != _free_key(identity)
 
 
 def _save_reply_question_unlocked(question, request_snapshot, reservation, kind):
@@ -1660,8 +1684,8 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind)
         import dash
         fresh = dash.board(with_ids=True)
         pool, fresh_pool = _allow_identities(request_snapshot[1]), _allow_identities(fresh[1])
-        targets = question_targets(question, pool)
-        if any(_identity_moved(fresh_pool.get(name), identity, head_bound(question)) for name, identity in targets.items()):
+        targets, bound = question_targets(question, pool), head_bound(question)
+        if any(_identity_moved(fresh_pool.get(name), identity, bound) for name, identity in targets.items()):
             with contextlib.suppress(OSError):
                 os.remove(asked)
             _mark_question_stale_unlocked()
