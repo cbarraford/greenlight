@@ -2103,11 +2103,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         // ⌃⌥⇧ in the root table: copy-mode falls back to it, and an app that asked for the mouse never sees them
         "bind -n C-M-S-WheelDownPane if -F '#{pane_in_mode}' 'send -X cancel'", "bind -n C-M-S-WheelUpPane clear-history",
         // the page's drags (terminal.html tmuxDrag): copy-mode selects in tmux's history, so output can't move it, the wheel extends it
-        // and the top and bottom rows scroll; the drag's end copies (OSC 52 to the page) and leaves. An app that asked for the mouse
+        // and the top and bottom rows scroll; the drag's end copies (OSC 52 to the page) and keeps the selection, stopped so the wheel
+        // can't move its end, till the page's click or key leaves copy-mode (HIST_EXIT). An app that asked for the mouse
         // gets no clicks or drags, as before; the selection is drawn as ghostty-web draws its own, the screen's colours swapped.
         // -H: the drag's copy-mode draws no position badge ([0/N]), even once the wheel or an edge row scrolls it into the history;
         // a wheel up that starts its own copy-mode still shows it.
         "bind -n MouseDown1Pane select-pane -t =", "bind -n MouseDrag1Pane if -F '#{pane_in_mode}' 'send -M' 'copy-mode -MH'",
+        "bind -T copy-mode MouseDragEnd1Pane 'send -X copy-pipe-no-clear; send -X stop-selection'",
+        "bind -T copy-mode-vi MouseDragEnd1Pane 'send -X copy-pipe-no-clear; send -X stop-selection'",
         "set -g mode-style 'fg=default,bg=default,reverse'",
         // a pane keeps copy-mode across a detach (quit, reload): a reattach leaves it, as the new page doesn't know to
         "set-hook -g client-attached 'if -F \"#{pane_in_mode}\" \"send -X cancel\"'",

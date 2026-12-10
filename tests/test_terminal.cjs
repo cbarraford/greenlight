@@ -2289,7 +2289,7 @@ test("a drag in Greenlight's tmux is tmux's: press, drag and release reports; th
   assert.deepEqual((await sent(n)).slice(-1), ["\x1b[<32;6;1M"], "out of the pane: the edge row");
   n = (await ins()).length;
   await page.mouse.up();
-  assert.deepEqual(await sent(n), ["\x1b[<0;6;1m"], "the release: tmux copies and leaves copy-mode");
+  assert.deepEqual(await sent(n), ["\x1b[<0;6;1m"], "the release: tmux copies and holds the selection");
   await feed("\x1b]52;;\x07");
   assert.equal((await posts(page, "copy")).length, 0, "an empty copy leaves the clipboard alone");
   const drag = async () => { await page.mouse.move(...at(3, 5)); await page.mouse.down(); await page.mouse.move(...at(6, 7), {steps: 2}); await page.mouse.up() };
@@ -2327,7 +2327,7 @@ test("a drag in Greenlight's tmux is tmux's: press, drag and release reports; th
   assert.equal(await t("t.hasSelection()"), true);
 });
 
-test("#459: a drag that's tmux's draws no cursor over the text it reported, late redraws after the release too, till tmux's cancel; a click keeps it", async page => {
+test("#459: a drag that's tmux's draws no cursor over the text it reported, held after the release, late redraws after a key too, till tmux's cancel; a click keeps it", async page => {
   const {feed, ins, at, t} = await selPane(page);
   await feed("\x1b]6973;greenlight-tmux\x07\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[7;1H$ x\x1b[5;1Halpha bravo charlie delta\x1b[5;14H");
   // the colours a 1-based cell is drawn in, the blink held on: a block cursor over it is one colour, a character two or more
@@ -2346,14 +2346,17 @@ test("#459: a drag that's tmux's draws no cursor over the text it reported, late
   assert.ok(await ink(3, 7) > 1, "held: no cursor, wherever it is");
   await feed("\x1b[5;14H");  // tmux's copy cursor at the drag's end
   assert.ok(await ink(14, 5) > 1, "held: the h at the drag's end is drawn");
-  await page.mouse.up(); await feed("\x1b[7;3H");  // tmux's cancel
+  const key = () => page.evaluate(() => cur.focus.t.input("x", true));  // a key lets the held selection go: tmux cancels
+  await page.mouse.up(); await feed("\x1b[7;3H");
+  assert.ok(await ink(3, 7) > 1, "released: the selection is held in tmux's copy-mode, still no cursor");
+  await key(); await feed("\x1b[7;3H");  // tmux's cancel
   assert.equal(await ink(3, 7), 1, "after tmux's cancel the cursor is drawn again");
-  // a slow link: the release goes before tmux's redraws of the last moves come back, each moving its copy cursor on
+  // a slow link: the key goes before tmux's redraws of the drag's last moves come back, each moving its copy cursor on
   const n = (await ins()).length;
-  await drag(14, 5); await page.mouse.up();
+  await drag(14, 5); await page.mouse.up(); await key();
   const cols = (await ins()).slice(n).map(d => +d.match(/^\x1b\[<32;(\d+);5M$/)?.[1]).filter(c => c && c < 14);
   assert.ok(cols.length >= 2, "the drag reported cells on its way to the h");
-  assert.equal(await ink(3, 7), 1, "released before tmux has redrawn: the shell's cursor, off the drag's text, is drawn");
+  assert.equal(await ink(3, 7), 1, "let go before tmux has redrawn: the shell's cursor, off the drag's text, is drawn");
   for (const c of cols) { await feed(`\x1b[5;${c}H`); assert.ok(await ink(c, 5) > 1, `a late redraw's copy cursor on col ${c}: hidden`) }
   await feed("\x1b[5;14H");
   assert.ok(await ink(14, 5) > 1, "and on the h at the drag's end");
@@ -2361,10 +2364,38 @@ test("#459: a drag that's tmux's draws no cursor over the text it reported, late
   assert.equal(await ink(3, 7), 1, "tmux's cancel: drawn again");
   await feed("\x1b[5;14H");
   assert.equal(await ink(14, 5), 1, "the hold is gone once the cursor has left the drag's cells: an app's cursor there is drawn");
-  await feed("\x1b[7;3H"); await drag(3, 7); await page.mouse.up();
+  await feed("\x1b[7;3H"); await drag(3, 7); await page.mouse.up(); await key();
   assert.ok(await ink(3, 7) > 1, "a drag that ends on the cursor's own cell: hidden there…");
   await t("p.noCursor.until = 0");
   assert.equal(await ink(3, 7), 1, "…till the hold's 2 s are up, should tmux's cancel leave it there");
+});
+
+test("a released drag's selection stays: held in tmux's copy-mode till a click in the pane or a key; ⌘C copies it meanwhile", async page => {
+  const {feed, ins, at, t} = await selPane(page);
+  await feed("\x1b]6973;greenlight-tmux\x07\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+  const EXIT = "\x1b[<93;1;1M", copies = async () => (await posts(page, "copy")).map(m => m.text);
+  const drag = async () => { await page.mouse.move(...at(3, 5)); await page.mouse.down(); await page.mouse.move(...at(6, 7), {steps: 2}); await page.mouse.up() };
+  await drag(); await feed("\x1b]52;;" + Buffer.from("held text\n").toString("base64") + "\x07");
+  assert.deepEqual(await copies(), ["held text"], "the release copies");
+  assert.equal((await ins()).pop(), "\x1b[<0;6;7m", "the release goes to tmux, and nothing after it: tmux holds the selection (App.tmuxOpts' MouseDragEnd1Pane)");
+  assert.equal(await t("!!p.held && p.held.text"), "held text");
+  await page.keyboard.press("Meta+c");
+  assert.deepEqual(await copies(), ["held text", "held text"], "⌘C copies the held selection again, ghostty-web having none");
+  let n = (await ins()).length;
+  await drag();
+  assert.ok(!(await ins()).slice(n).includes(EXIT), "a new drag over a held selection is tmux's copy-mode's: it starts another, nothing cancels");
+  assert.equal(await t("!!p.held"), true);
+  n = (await ins()).length;
+  await page.mouse.click(...at(10, 3));
+  assert.deepEqual((await ins()).slice(n), [EXIT], "a click in the pane lets it go: tmux leaves copy-mode");
+  assert.equal(await t("p.held"), null);
+  await page.mouse.click(...at(10, 3));
+  assert.deepEqual((await ins()).slice(n), [EXIT], "a second click: nothing held, nothing sent");
+  await page.keyboard.press("Meta+c");
+  assert.equal((await copies()).length, 2, "⌘C with nothing held or selected copies nothing");
+  await drag(); await page.evaluate(() => cur.focus.t.input("q", true));
+  assert.equal((await ins()).pop(), EXIT + "q", "a key lets it go first, then reaches the app");
+  assert.equal(await t("p.held"), null);
 });
 
 test("tmux's copies: one per release, a late one each; a malformed or empty OSC 52 ahead of one loses nothing", async page => {

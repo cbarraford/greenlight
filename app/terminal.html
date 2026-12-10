@@ -936,7 +936,7 @@ function newPane(tab, cmd, session = sid()){
     });
     t.onData(d => {
       p.restoredResume = null; p.promptAt = null;
-      if (!p.dead) { if (p.hist) { p.hist = false; d = HIST_EXIT + d } return post({cmd: "in", id, d}) }
+      if (!p.dead) { letGo(p); if (p.hist) { p.hist = false; d = HIST_EXIT + d } return post({cmd: "in", id, d}) }
       reconnect(p, true); render();
     });
     t.onResize(({cols, rows}) => post({cmd: "size", id, cols, rows}));
@@ -977,7 +977,7 @@ function wheel(p, e){
 }
 // A drag in Greenlight's tmux is tmux's (App.tmuxOpts): copy-mode selects in tmux's history, so output streaming in can't move
 // the selection, the wheel extends it, and the pane's top and bottom rows scroll it on; the release copies (OSC 52: clip52) and
-// leaves copy-mode. It stays ghostty-web's until the pointer leaves the press's cell (a click, a link), and its row when that's the
+// holds it, still tmux's copy-mode, till a click in the pane or a key (letGo); ⌘C copies it again. It stays ghostty-web's until the pointer leaves the press's cell (a click, a link), and its row when that's the
 // top or bottom one, as tmux scrolls a drag that starts there. ⇧-drag, or one over the page's own scrollback, stays ghostty-web's.
 const cellAt = (t, e) => {  // 1-based, raw: outside the screen it's 0 or rows + 1 and beyond
   const r = t.renderer.getCanvas().getBoundingClientRect(), m = t.renderer.getMetrics();
@@ -1003,16 +1003,17 @@ function tmuxDrag(p, e){
   };
   const up = ev => {
     removeEventListener("mousemove", move, true); removeEventListener("mouseup", up, true); p.dragMove = null;
-    if (!p.dragged) return;
+    if (!p.dragged) return void (p.held && (letGo(p), p.hist = false, send(HIST_EXIT)));  // a click: the held selection goes
     p.clips = Date.now() - (p.clipAt || 0) < 5000 ? (p.clips || 0) + 1 : 1; p.clipAt = Date.now(); send(`\x1b[<0;${clampCell(t, cellAt(t, ev)).join(";")}m`);
-    p.noCursor = {cells, until: Date.now() + 2000};  // dragCursor
+    p.held = {cells, text: ""};  // the cursor stays off (dragCursor) while tmux's copy cursor sits at the selection's end
   };
   addEventListener("mousemove", move, true); addEventListener("mouseup", up, true);
 }
 // No cursor while a drag is tmux's (issue 459): tmux's copy-mode cursor sits on the drag's end, and ghostty-web's block is opaque, so
 // the character there went blank (the selection's last with vi's table, the one just past it with emacs'), and a block over emacs'
 // would look selected but isn't copied. After the release, tmux's redraws of the last moves can still be on their way (a slow link):
-// the cursor stays off every cell the drag reported till it has been on one and left (tmux's cancel), 2 s at most.
+// the cursor stays off while the released selection is held, then off every cell the drag reported till it has been on one
+// and left (tmux's cancel), 2 s at most.
 function dragCursor(p){
   const r = p.t.renderer, own = r?.renderCursor?.bind(r);
   if (!own) return;
@@ -1024,6 +1025,8 @@ function dragCursor(p){
     own(x, y);
   };
 }
+// a held selection goes: tmux leaves copy-mode on the HIST_EXIT the caller sends (a click) or puts before the key (onData)
+function letGo(p){ const h = p.held; if (!h) return; p.held = null; p.noCursor = {cells: h.cells, until: Date.now() + 2000} }
 // tmux's copy at a drag's end: an OSC 52 per release, taken only just after the page's own, as allow-passthrough lets an app send one
 function clip52(p, s){
   for (;;) {
@@ -1037,7 +1040,7 @@ function clip52(p, s){
       p.clips--;  // a release's own, an empty one too: a slow link's late copies each land, and the last is the last drag's
       // without the newline tmux 3.4's vi copy takes from a release past a line's end: pasted in a shell, it would run the line
       let text = ""; try { text = new TextDecoder().decode(Uint8Array.from(atob(m[1]), c => c.charCodeAt(0))).replace(/\n$/, "") } catch { /* "?" (a read) or not base64 */ }
-      if (text) post({cmd: "copy", text});  // an empty one (a drag over blank cells) would wipe the clipboard
+      if (text) { post({cmd: "copy", text}); if (p.held) p.held.text = text }  // an empty one (a drag over blank cells) would wipe the clipboard
     }
     if (!s) return;
   }
@@ -1185,7 +1188,7 @@ function reconnect(p, manual){
   clearTimeout(p.reconnT); p.reconnT = 0;
   clearTimeout(p.aliveT); p.aliveT = 0;
   if (manual) p.reconnN = 0;
-  p.dead = p.tmux = p.hist = false; p.t.write("\r\n");  // the new connection may have no tmux: no history mode until it prints the mark
+  p.dead = p.tmux = p.hist = false; p.held = p.noCursor = null; p.t.write("\r\n");  // the new connection may have no tmux: no history mode until it prints the mark
   p.aliveT = setTimeout(() => { if (panes.has(p.id) && !p.dead) p.reconnN = 0 }, 5000);  // stable connection resets backoff (not ssh stderr)
   post(openMsg(p));
 }
@@ -3703,7 +3706,7 @@ addEventListener("keydown", e => {
   else if (inT && !e.altKey && !e.ctrlKey && ["home", "end", "pageup", "pagedown"].includes(k)) k === "home" ? t.scrollToTop() : k === "end" ? t.scrollToBottom() : t.scrollPages(k === "pageup" ? -1 : 1);
   else if (inT && only && k === "k") clearPane(cur.focus);
   else if (inT && only && k === "a") selectAll(t);
-  else if (inT && only && k === "c" && t.hasSelection()) post({cmd: "copy", text: t.getSelection()});
+  else if (inT && only && k === "c" && (t.hasSelection() || cur.focus.held?.text)) post({cmd: "copy", text: t.hasSelection() ? t.getSelection() : cur.focus.held.text});
   else if (e.code === "KeyW" && e.altKey && !e.shiftKey) closeTab(cur);
   else if (e.key === "Enter" && e.shiftKey) zoomPane(cur);
   else if (k === "p" && e.shiftKey) openPalette("actions");
@@ -3764,7 +3767,7 @@ function equalize(tab){
 }
 function zoomPane(tab){ tab.r.classList.toggle("zoom", !tab.r.classList.contains("zoom") && paneOf(tab).length > 1); refit(tab) }
 // ⌘K: the screen and scrollback go, tmux's history too (App.tmuxOpts' ⌃⌥⇧-wheel up), and ^L has the shell (or the app in it) draw itself again
-function clearPane(p){ p.prompts = []; p.promptAt = null; p.osc8Rows?.clear(); p.t.scrollToBottom(); p.t.write("\x1b[H\x1b[2J\x1b[3J"); if (tmuxMouse(p)) { p.hist = false; post({cmd: "in", id: p.id, d: HIST_EXIT + HIST_CLEAR}) } p.t.input("\x0c", true) }
+function clearPane(p){ p.prompts = []; p.promptAt = null; p.osc8Rows?.clear(); p.t.scrollToBottom(); p.t.write("\x1b[H\x1b[2J\x1b[3J"); if (tmuxMouse(p)) { p.hist = false; letGo(p); post({cmd: "in", id: p.id, d: HIST_EXIT + HIST_CLEAR}) } p.t.input("\x0c", true) }
 // ghostty-web's own selectAll takes just a screenful from the top of the history; Ghostty's takes it all
 function selectAll(t){ const sm = t.selectionManager; sm.markCurrentSelectionDirty?.(); sm.selectionStart = {col: 0, absoluteRow: 0}; sm.selectionEnd = {col: t.cols - 1, absoluteRow: t.buffer.active.length - 1}; sm.requestRender() }
 
