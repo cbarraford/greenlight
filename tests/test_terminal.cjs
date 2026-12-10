@@ -369,6 +369,51 @@ test("hosts: live hosts are cards, idle ones chips, most used first; × and Clos
   assert.deepEqual(page._errs, []); await page.close();
 });
 
+test("drag the hosts into your own order: a pill among the pills, a card by its host row among the cards; one order for both, kept as hosts open and close, and across restarts", async page => {
+  const q = "?host=devbox&hosts=" + encodeURIComponent(JSON.stringify(["mini", "devbox"]));
+  page = await boot(page.context().browser(), null, q);
+  const viewOf = p => p.evaluate(() => ({cards: [...document.querySelectorAll("#tree .s-host .hc .ws .wn")].map(x => x.textContent),
+    chips: [...document.querySelectorAll("#tree .s-host .hchip")].map(x => x.textContent)})), view = () => viewOf(page);
+  const box = async sel => { const r = await (await page.$(sel)).boundingBox(); return [r.x + r.width / 2, r.y + r.height / 2, r] };
+  assert.deepEqual(await view(), {cards: ["devbox"], chips: ["Local", "mini"]});
+  // mini's pill dragged before Local's: it rides, a bar marks Local's left edge; nothing moves till the drop
+  const [mx, my] = await box("#tree .hchip:has-text('mini')"), [, , lr] = await box("#tree .hchip:has-text('Local')");
+  await page.mouse.move(mx, my); await page.mouse.down(); await page.mouse.move(lr.x + 4, my, {steps: 10});
+  assert.deepEqual(await page.evaluate(() => ({lift: $("tree").querySelector(".hchip.hdrag")?.textContent, bar: $("tree").querySelector(".hchip.dropb")?.textContent})), {lift: "mini", bar: "Local"});
+  assert.deepEqual((await view()).chips, ["Local", "mini"], "nothing moves until the drop");
+  await page.evaluate(() => render());
+  assert.equal(await page.evaluate(() => $("tree").querySelector(".hchip.hdrag")?.textContent), "mini", "a render mid-drag keeps it lifted");
+  const opens = (await posts(page, "open")).length;
+  await page.mouse.up(); await page.waitForTimeout(100);
+  assert.deepEqual(await view(), {cards: ["devbox"], chips: ["mini", "Local"]}, "mini first");
+  assert.equal((await posts(page, "open")).length, opens, "the drop isn't a click: no shell opened");
+  assert.equal(await page.$$eval("#tree :is(.hdrag,.dropb,.dropa)", n => n.length), 0, "nothing stays marked");
+  // a click still opens a shell; a host keeps its place in the one order when it becomes a card
+  await page.click("#tree .hchip:has-text('Local')");
+  assert.equal((await posts(page, "open")).pop().ws, "@local", "a click on a pill opens a shell there");
+  await page.click("#tree .hchip:has-text('mini')");
+  assert.deepEqual(await view(), {cards: ["mini", "devbox", "Local"], chips: []}, "the cards follow the one order: the pill drop kept devbox's place between them");
+  // Local's card dragged by its host row above mini's
+  const [cx, cy] = await box("#tree .hc .ws:has-text('Local') .wn"), [, , mr] = await box("#tree .hc .ws:has-text('mini')");
+  await page.mouse.move(cx, cy); await page.mouse.down(); await page.mouse.move(cx, mr.y - 6, {steps: 10});
+  assert.equal(await page.evaluate(() => $("tree").querySelector(".hc.dropb .ws .wn")?.textContent), "mini", "a bar above mini's card");
+  await page.mouse.up(); await page.waitForTimeout(100);
+  assert.deepEqual((await view()).cards, ["Local", "mini", "devbox"], "Local's card first");
+  // Close all on Local: back to a pill, and still ahead of the hosts after it
+  await page.hover("#tree .hc .ws:has-text('Local')"); await page.click("#tree .hc .ws:has-text('Local') .ca");
+  await page.hover("#tree .hc .ws:has-text('devbox')"); await page.click("#tree .hc .ws:has-text('devbox') .ca");
+  assert.deepEqual(await view(), {cards: ["mini"], chips: ["Local", "devbox"]}, "closing its last terminal doesn't move it among the pills");
+  // Esc mid-drag: nothing moves
+  const [dx, dy] = await box("#tree .hchip:has-text('devbox')"), [, , l2] = await box("#tree .hchip:has-text('Local')");
+  await page.mouse.move(dx, dy); await page.mouse.down(); await page.mouse.move(l2.x + 4, dy, {steps: 6}); await page.keyboard.press("Escape"); await page.mouse.up();
+  assert.deepEqual(await view(), {cards: ["mini"], chips: ["Local", "devbox"]}, "Esc: nothing moves");
+  const st = await lastSave(page);
+  assert.deepEqual(st.hostOrder, ["@local", "@mini", ""], "the order saves with the layout");
+  const again = await boot(page.context().browser(), st, q);
+  assert.deepEqual(await viewOf(again), {cards: ["mini"], chips: ["Local", "devbox"]}, "restored in your order");
+  assert.deepEqual(again._errs, []); await again.close();
+  assert.deepEqual(page._errs, []); await page.close();
+});
 test("hosts: a window of 2+ tabs is a row with its tabs indented under it; it folds, and stays folded across refreshes and restarts", async page => {
   page = await boot(page.context().browser(), null, "?host=devbox&hosts=" + encodeURIComponent(JSON.stringify(["mini", "devbox"])));
   const rowsOf = p => p.$$eval("#tree .hc[data-k='hc:@mini'] .grp, #tree .hc[data-k='hc:@mini'] .tm", e => e.map(x => x.className.replace(/ on\b/, ""))), card = () => rowsOf(page);

@@ -116,6 +116,11 @@ body.gl-hidden *,body.paused *{animation-play-state:paused !important}
 #tree :is(.tm,.grp.win){transition:translate var(--t-fast) var(--ease)}
 #tree :is(.tm,.grp.win).drag{position:relative;z-index:2;background:var(--surface);color:var(--fg);box-shadow:var(--e2);transition:none}
 #tree.sdrag,#tree.sdrag *{cursor:grabbing}
+/* a host dragged (its pill, or its card by the host's row): it lifts and rides under the pointer; a bar marks where it lands among the pills, or the cards */
+#tree :is(.hchip,.hc).hdrag{position:relative;z-index:2;background:var(--surface);color:var(--fg);box-shadow:var(--e2);border-radius:var(--r-sm)}
+#tree.sdrag :is(.hchip,.hc){position:relative}
+#tree .hchip:is(.dropb,.dropa)::after{content:"";position:absolute;top:2px;bottom:2px;width:2px;border-radius:var(--r-full);background:var(--focus)} #tree .hchip.dropb::after{left:-3px} #tree .hchip.dropa::after{right:-3px}
+#tree .hc:is(.dropb,.dropa)::after{content:"";position:absolute;left:4px;right:4px;height:2px;border-radius:var(--r-full);background:var(--focus)} #tree .hc.dropb::after{top:-2px} #tree .hc.dropa::after{bottom:-2px}
 .ca{display:none;height:24px;margin:-4px 0;padding:0 8px;border:0;border-radius:var(--r-sm);background:none;color:var(--dim);font:500 var(--fs-lbl)/16px var(--font)}
 .ws:hover .ca,.ws:focus-within .ca,.ws:focus .ca{display:block} .ca:hover{background:var(--fill-h);color:var(--fg)}
 .hchips{display:flex;flex-wrap:wrap;gap:4px;padding:4px 4px 0}
@@ -2908,10 +2913,13 @@ const HOMES = ["", ...(HOST !== "local" ? ["@local"] : []), ...JSON.parse(q.get(
 let LOCALNAME = q.get("localname") || "Local";  // this Mac: its hostname unless renamed (Settings › Terminal › Hosts, or Rename here)
 const wsName = ws => !ws || ws[0] === "@" ? (hostOf(ws) === "local" ? LOCALNAME : hostOf(ws)) : wsInfo(ws)?.name || ws.split("/").pop();
 const LOCAL = HOST === "local" ? "" : "@local";
+// the order you dragged the Hosts into (hostDrag), one for pills and cards alike; hosts it doesn't name yet follow it, as below
+let hostOrder = [];
 // Local first, then most used; ties keep GREENLIGHT_HOST, then ~/.ssh/config order. A project window whose .greenlight.json lists "hosts" shows
 // only those (and Local, and any host with shells open)
-const homes = () => { const only = Array.isArray(acctCfg.hosts) ? acctCfg.hosts : null;
-  return HOMES.filter(h => !only || h === LOCAL || only.includes(hostOf(h)) || wsTabs(h).length).sort((a, b) => (b === LOCAL) - (a === LOCAL) || (uses[b] || 0) - (uses[a] || 0)) };
+const homes = () => { const only = Array.isArray(acctCfg.hosts) ? acctCfg.hosts : null, rank = h => { const i = hostOrder.indexOf(h); return i < 0 ? Infinity : i };
+  return HOMES.filter(h => !only || h === LOCAL || only.includes(hostOf(h)) || wsTabs(h).length)
+    .sort((a, b) => (rank(a) - rank(b) || 0) || (b === LOCAL) - (a === LOCAL) || (uses[b] || 0) - (uses[a] || 0)) };
 const hostKey = h => h === HOST ? "" : "@" + h;  // a host's name → its Hosts row
 // where a project window's first shell opens: its .greenlight.json "host" (when it's one of yours), else GREENLIGHT_HOST
 const acctHome = () => acct()?.dir || (typeof acctCfg.host === "string" && HOMES.includes(hostKey(acctCfg.host)) ? hostKey(acctCfg.host) : "");
@@ -3098,7 +3106,69 @@ function sideRows(ws){  // the rows a workspace's or host's terminals draw, in o
   });
   return out;
 }
+// drag a host into place: its pill among the pills, or its card (by the host's own row) among the cards. One order for both (hostOrder):
+// the drop permutes only that block's own places in it, so a host keeps its place among the others when its last terminal closes or its first
+// opens. The pills and the cards stay two blocks, each in that order. Nothing moves until the drop; a click still opens a shell.
+function hostDrag(e, it){
+  const pill = it.classList.contains("hchip"), h = pill ? it.dataset.k.slice(1) : it.closest(".hc")?.dataset.k.slice(3);
+  if (h === undefined || e.button || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || editing || e.target.closest(".ib, .ca, input, button:not(.hchip)")) return;
+  const tree = $("tree"), x0 = e.clientX, y0 = e.clientY, s0 = tree.scrollTop, sel = pill ? ".hchips > .hchip" : ".s-host > .hc";
+  const keyOf = n => pill ? n.dataset.k.slice(1) : n.dataset.k.slice(3), peers = () => [...tree.querySelectorAll(sel)];
+  const live = () => HOMES.includes(h) && !editing && !document.body.classList.contains("noside") && $("dlg").hidden && $("pal").hidden && $("menu").hidden;
+  let g = null, to = -1, lastX = x0, lastY = y0;
+  const begin = () => {
+    const all = peers(), i = all.findIndex(n => keyOf(n) === h);
+    if (i < 0) return;
+    g = {sig: all.map(keyOf).join("\n"), i, box: all.map(n => { const r = n.getBoundingClientRect(); return {l: r.left, r: r.right, t: r.top + tree.scrollTop, b: r.bottom + tree.scrollTop} })};
+    sideDrag = {paint}; tree.classList.add("sdrag");
+  };
+  function paint(){
+    if (!g) return;
+    const all = peers();
+    if (all.map(keyOf).join("\n") !== g.sig || !live()) return up();  // a host came or went under it: put it back
+    const dy = lastY - y0 + tree.scrollTop - s0, px = lastX, py = lastY + tree.scrollTop, me = g.box[g.i];
+    // its place among the others: pills read in rows (a row above, or this row left of the pointer); cards by their midpoints
+    const before = pill ? b => py >= b.b || (py >= b.t && px > (b.l + b.r) / 2) : b => me.t + dy + (me.b - me.t) / 2 > (b.t + b.b) / 2;
+    to = g.box.filter((b, j) => j !== g.i && before(b)).length;
+    const others = all.filter((n, j) => j !== g.i), moved = to !== g.i;
+    all.forEach((n, j) => {
+      n.classList.toggle("hdrag", j === g.i);
+      n.classList.toggle("dropb", moved && to < others.length && n === others[to]);
+      n.classList.toggle("dropa", moved && to === others.length && n === others.at(-1));
+      const t = j === g.i ? (pill ? `${lastX - x0}px ${dy}px` : `0 ${dy}px`) : "";
+      if (n.style.translate !== t) n.style.translate = t;
+    });
+  }
+  const move = m => {
+    lastX = m.clientX; lastY = m.clientY;
+    if (!live()) return up();
+    if (!g && Math.hypot(lastX - x0, lastY - y0) < 4) return;  // under 4 px it's a click
+    if (!g) { begin(); if (!g) return up() }
+    paint();
+  };
+  const esc = k => { if (k.key === "Escape" && g) { k.preventDefault(); k.stopPropagation(); up() } };
+  const scrolled = () => { if (g) paint() };
+  function up(ev){
+    removeEventListener("mousemove", move); removeEventListener("mouseup", up); removeEventListener("blur", up); removeEventListener("keydown", esc, true); tree.removeEventListener("scroll", scrolled);
+    if (!g) return;
+    const was = g; g = null; sideDrag = null; tree.classList.remove("sdrag");
+    peers().forEach(n => { n.classList.remove("hdrag", "dropb", "dropa"); n.style.translate = "" });
+    if (ev?.type !== "mouseup") return render();
+    const swallow = c => { c.stopPropagation(); c.preventDefault() };  // the drop isn't a click: no new shell
+    addEventListener("click", swallow, {capture: true, once: true}); setTimeout(() => removeEventListener("click", swallow, true), 0);
+    const block = was.sig.split("\n");
+    if (to >= 0 && to !== was.i && peers().map(keyOf).join("\n") === was.sig) {
+      const next = block.filter(x => x !== h); next.splice(to, 0, h);
+      const mine = new Set(block); let k = 0;
+      hostOrder = homes().map(x => mine.has(x) ? next[k++] : x);  // the other block keeps its places
+    }
+    render();
+  }
+  addEventListener("mousemove", move); addEventListener("mouseup", up); addEventListener("blur", up); addEventListener("keydown", esc, true); tree.addEventListener("scroll", scrolled);
+}
 function sideDragStart(e){
+  const hp = e.target.closest?.(".hchips > .hchip, .s-host > .hc > .ws");
+  if (hp) return hostDrag(e, hp);
   const row = e.target.closest?.(".tm, .grp.win");
   if (!row || e.button || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || editing || e.target.closest(".ib, .ca, input")) return;
   const k = row.dataset.k || "", head = k.startsWith("gwin:");
@@ -3706,7 +3776,7 @@ const ser = n => n.classList.contains("pane")
   ? {s: n._p.session, ...(n._p.keep ? {keep: true} : {}), ...(n._p.st === "work" ? {st: "work"} : {}), ...(n._p.title && isAgent(n._p) ? {title: normSavedTitle(n._p.title)} : {}), ...(n._p.resume ? {resume: n._p.resume} : {}), ...(agentOf(n._p) ? {agent: agentOf(n._p)} : {})}
   : {col: n.classList.contains("col"), flex: [n.children[0].style.flex, n.children[2].style.flex], kids: [ser(n.children[0]), ser(n.children[2])]};
 let saveT, lastSaved = "";
-const snapObj = () => ({cur: tabs.indexOf(cur), side: sideW, shut: [...shut].filter(k => !k.startsWith("win:") || tabs.some(t => "win:" + t.set === k)), noAskDel, uses, lights, skin, skinLight, skinHist, acct: acctCfg,
+const snapObj = () => ({cur: tabs.indexOf(cur), side: sideW, shut: [...shut].filter(k => !k.startsWith("win:") || tabs.some(t => "win:" + t.set === k)), noAskDel, uses, hostOrder, lights, skin, skinLight, skinHist, acct: acctCfg,
   tabs: tabs.map(x => ({ws: x.ws, set: x.set, name: x.name, manual: x.manual, sig: x.sig, auto: x.auto, job: x.job, listed: listed(x) || undefined, tree: ser(x.r.firstElementChild)})), autoDone});  // shut: a closed window's fold goes with it
 const snap = () => JSON.stringify(snapObj());
 function save(){
@@ -3744,7 +3814,7 @@ function restore(st){
   try {
     if (st?.side && st.side !== 240) { sideW = st.side;  // ponytail: 240 was the old default; drop this once saved layouts have moved on
       $("side").style.width = sideW + "px" }
-    (st?.shut || []).forEach(x => shut.add(x)); noAskDel = !!st?.noAskDel; uses = st?.uses || {}; autoDone = st?.autoDone || [];
+    (st?.shut || []).forEach(x => shut.add(x)); noAskDel = !!st?.noAskDel; uses = st?.uses || {}; hostOrder = Array.isArray(st?.hostOrder) ? st.hostOrder.filter(h => typeof h === "string") : []; autoDone = st?.autoDone || [];
     if (!treesIn && ONLY?.length === 1 && st?.acct && typeof st.acct === "object") acctCfg = st.acct;  // its look and host before the trees come
     skin = skinOk(st?.skin); skinLight = skinOk(st?.skinLight);
     const was = o => ({lights: Object.keys(o).length ? "own" : null, skin: {...localLights(), ...o}});  // ponytail: older layouts kept only your edits over the repo's look
