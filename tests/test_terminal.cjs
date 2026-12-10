@@ -1348,6 +1348,24 @@ test("a tab not on screen doesn't draw: its rAF loop stops; shown again, it draw
   assert.equal(r.n[first.session], 0);
 });
 
+test("a restored layout: only the shown tab's terminals draw, its split's both; the rest stop as each is restored", async page => {
+  const fresh = await boot(page.context().browser(), {cur: 1, tabs: [
+    {ws: "/w/fix-login", tree: {s: "mc-r0"}},
+    {ws: "/w/fix-login", tree: {col: false, kids: [{s: "mc-r1a"}, {s: "mc-r1b"}]}},
+    {ws: "/w/sidebar", tree: {s: "mc-r2"}}]});
+  try {
+    await fresh.waitForTimeout(150);
+    const r = await fresh.evaluate(() => new Promise(ok => { const n = {}, undo = []; let frames = 0, done = false;
+      for (const p of panes.values()) { const r = p.t.renderer, f = r.render; n[p.session] = 0; r.render = function(...a){ n[p.session]++; return f.apply(this, a) }; undo.push(() => r.render = f) }
+      const tick = () => { frames++; if (!done) requestAnimationFrame(tick) }; requestAnimationFrame(tick);
+      setTimeout(() => { done = true; undo.forEach(u => u()); ok({frames, n}) }, 300) }));
+    assert.ok(r.frames > 5, "frames ran");
+    for (const s of ["mc-r1a", "mc-r1b"]) assert.ok(r.n[s] >= r.frames * 0.8 && r.n[s] <= r.frames * 1.2 + 2, `${s}, shown: one render a frame (${r.n[s]} in ${r.frames})`);
+    for (const s of ["mc-r0", "mc-r2"]) assert.equal(r.n[s], 0, `${s}, hidden: none`);
+    assert.deepEqual(fresh._errs, []);
+  } finally { await fresh.close() }
+});
+
 test("links: hovering one offers Open / Copy through the app; a click or ⌘-click opens it", async page => {
   const id = (await posts(page, "open"))[0].id, url = "https://gitlab.com/acme/widgets/-/merge_requests/5131";
   await page.evaluate(([id, s]) => term.feed(id, btoa(s)), [id, `see ${url} now\r\n`]);
