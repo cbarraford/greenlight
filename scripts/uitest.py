@@ -15,7 +15,7 @@ CLI usage:
     python3 scripts/uitest.py click      --socket SOCK --target dashboard|terminal "<css-selector>"
     python3 scripts/uitest.py type       --socket SOCK --target dashboard|terminal "<css-selector>" "<text>"
     python3 scripts/uitest.py nclick     --socket SOCK --target dashboard|terminal "<css-selector>" [--right] [--count 2] [--mod cmd|alt|shift|ctrl ...] [--focus]   (a real AppKit click)
-    python3 scripts/uitest.py ndrag      --socket SOCK --target dashboard|terminal --dy N ["<css-selector>"] [--hold] [--mod ...]   (a real drag; mods held throughout)
+    python3 scripts/uitest.py ndrag      --socket SOCK --target dashboard|terminal --dy N ["<css-selector>"] [--hold] [--mod ...]   (a real drag; mods held throughout, set on the press)
     python3 scripts/uitest.py key        --socket SOCK --target dashboard|terminal tab|escape|return|space|<char> [--shift] [--ctrl] [--focus]
     python3 scripts/uitest.py nhover     --socket SOCK --target dashboard|terminal "<css-selector>" [--dx N] [--dy N] | --leave [--mod ...]   (:hover, pointerover)
     python3 scripts/uitest.py nwheel     --socket SOCK --target dashboard|terminal "<css-selector>" [--dx N] [--dy N] [--mod ...]   (a real wheel, whole pixels; dy > 0 scrolls down)
@@ -120,7 +120,9 @@ def click_req(target, selector, right, count=1, mods=(), focus=False):
 
 
 def drag_req(target, selector, dy, hold, mods=()):
-    """nativeDrag's request: no selector carries on the held press (and its mods)."""
+    """nativeDrag's request: no selector carries on the held press, with its press's mods (so none may be given)."""
+    if mods and not selector:
+        raise ValueError("a held drag keeps its press's mods: give none to carry it on")
     return {"cmd": "nativeDrag", "target": target, "dy": dy, "hold": hold, **({"selector": selector} if selector else {}), **_opt(mods)}
 
 
@@ -131,7 +133,11 @@ def key_req(target, key, shift=False, ctrl=False, focus=False):
 
 def hover_req(target, selector, dx=0, dy=0, leave=False, mods=()):
     """nativeHover's request: the pointer onto selector's centre (dx/dy points off it), or leave: off the page."""
+    if not leave and not selector:
+        raise ValueError("a selector, or --leave")
     if leave:
+        if selector or dx or dy:
+            raise ValueError("leave goes off the page: no selector, dx or dy with it")
         return {"cmd": "nativeHover", "target": target, "leave": True, **_opt(mods)}
     return {"cmd": "nativeHover", "target": target, "selector": selector, **({"dx": dx} if dx else {}), **({"dy": dy} if dy else {}), **_opt(mods)}
 
@@ -1866,7 +1872,14 @@ def add_native_parsers(sub):
 
 
 def native_cli_req(a):
-    """The RPC request for a native-event CLI command, None for any other command."""
+    """The RPC request for a native-event CLI command, None for any other command; a usage error exits."""
+    try:
+        return _native_cli_req(a)
+    except ValueError as e:
+        raise SystemExit(f"{a.cmd}: {e}") from None
+
+
+def _native_cli_req(a):
     if a.cmd == "nclick":
         return click_req(a.target, a.selector, a.right, a.count, a.mod, a.focus)
     if a.cmd == "ndrag":
@@ -1874,8 +1887,6 @@ def native_cli_req(a):
     if a.cmd == "key":
         return key_req(a.target, a.key, a.shift, a.ctrl, a.focus)
     if a.cmd == "nhover":
-        if not a.leave and not a.selector:
-            raise SystemExit("nhover: a selector, or --leave")
         return hover_req(a.target, a.selector, a.dx, a.dy, a.leave, a.mod)
     if a.cmd == "nwheel":
         return wheel_req(a.target, a.selector, a.dx, a.dy, a.mod)

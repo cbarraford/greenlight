@@ -913,6 +913,9 @@ final class UITestServer {
             return done(["ok": false, "error": "invalid target or missing selector"])
         }
         guard held == nil else { return done(["ok": false, "error": "a drag is held: carry it on, or release it, first"]) }
+        guard !leave || ["selector", "dx", "dy"].allSatisfy({ req[$0] == nil }) else {
+            return done(["ok": false, "error": "leave goes off the page: no selector, dx or dy with it"])
+        }
         guard let flags = UITestServer.mods(req, done), let (dx, dy) = UITestServer.offset(req, done) else { return }
         func move(_ at: NSPoint, _ reply: [String: Any]) {
             guard let e = NSEvent.mouseEvent(with: .leftMouseDragged, location: at, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
@@ -978,8 +981,8 @@ final class UITestServer {
     /// from the press to the release (a carried-on drag keeps its press's).
     private func nativeDrag(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
         let hold = req["hold"] as? Bool ?? false
-        // a bound before the press: past Int.max the step count traps, and a huge one blocks the main thread
-        guard let (_, dy) = UITestServer.offset(req, done) else { return }
+        guard req["dx"] == nil else { return done(["ok": false, "error": "a drag moves dy only: no dx"]) }
+        guard let (_, dy) = UITestServer.offset(req, done) else { return }  // before the press: a huge dy traps the step count or blocks the main thread
         var flags = held?.flags ?? []
         func ev(_ type: NSEvent.EventType, _ at: NSPoint, _ win: NSWindow) -> NSEvent? {
             NSEvent.mouseEvent(with: type, location: at, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
@@ -1018,6 +1021,8 @@ final class UITestServer {
                 drag(web, from: p)
             }
         } else if let (web, at, _) = held {
+            // the press's mods held on: a carry-on can't change them, so it refuses any rather than drop them unseen
+            guard req["mods"] == nil else { return done(["ok": false, "error": "a held drag keeps its press's mods: give none to carry it on"]) }
             drag(web, from: at)
         } else {
             done(["ok": false, "error": "no drag held: give a selector"])

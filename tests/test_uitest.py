@@ -2401,11 +2401,23 @@ def verify_native_pointer(ui: uitest.UITestSession) -> None:
         for mods, shift in (((), False), (("shift",), True)):
             ui.eval("dashboard", "(() => { window.__probe.length = 0; return true })()")
             assert ui.native_drag("dashboard", "#up-a", 30, mods=mods)["ok"]
-            ups = probe_seen(ui, "e.id === 'up-a' && e.t === 'mouseup'", f"a {mods} drag's release")
+            probe_seen(ui, "e.id === 'up-a' && e.t === 'mouseup'", f"a {mods} drag's release")
             seen = ui.eval("dashboard", "window.__probe.filter(e => /^mouse(down|move|up)$/.test(e.t)).map(e => [e.t, e.shift])")["result"]
-            assert ups and {"mousedown", "mousemove", "mouseup"} <= {t for t, _ in seen}, f"a {mods} drag: a press, a move and a release: {seen}"
+            assert {"mousedown", "mousemove", "mouseup"} <= {t for t, _ in seen}, f"a {mods} drag: a press, a move and a release: {seen}"
             assert all(s is shift for _, s in seen), f"a {mods} drag: shiftKey not {shift} throughout: {seen}"
         print("ok  nativeDrag mods: ⇧ held on the press, the moves and the release (a plain drag none)")
+        assert ui.native_drag("dashboard", "#up-a", 10, hold=True)["ok"]
+        try:  # raw requests: the Python builders refuse these before they're sent
+            r = uitest.rpc(ui.socket_path, {"cmd": "nativeDrag", "target": "dashboard", "dy": 10, "hold": True, "mods": ["shift"]})
+            assert not r["ok"] and "keeps its press's mods" in r["error"], f"a carry-on's mods were dropped unseen: {r}"
+        finally:
+            released = ui.native_drag("dashboard", None, 0)  # not asserted here: a failure in finally would hide the one above
+        assert released["ok"], f"the held drag released: {released}"
+        r = uitest.rpc(ui.socket_path, {"cmd": "nativeDrag", "target": "dashboard", "selector": "#up-a", "dy": 10, "dx": 5})
+        assert not r["ok"] and "dy only" in r["error"], f"a drag's dx was dropped unseen: {r}"
+        r = uitest.rpc(ui.socket_path, {"cmd": "nativeHover", "target": "dashboard", "leave": True, "selector": "#up-a"})
+        assert not r["ok"] and "leave goes off the page" in r["error"], f"leave dropped its selector unseen: {r}"
+        print("ok  refused, not dropped: mods on a carried-on drag, a drag's dx, a selector with leave")
 
         ui.eval("dashboard", "(() => { addEventListener('keydown', window.__probeKey = e => window.__probe.push({t: 'key', key: e.key, ctrl: e.ctrlKey}), true); return true })()")
         k = ui.key("dashboard", "x", ctrl=True)
@@ -2413,6 +2425,7 @@ def verify_native_pointer(ui: uitest.UITestSession) -> None:
         probe_seen(ui, "e.t === 'key' && e.key === 'x' && e.ctrl", "a ⌃x key")
         print("ok  nativeKey ctrl: ctrlKey on the page's keydown, in the background")
     finally:
+        ui.native_hover("dashboard", leave=True)  # the pointer off the page: nothing left under it takes :hover once the probe goes
         ui.eval("dashboard", "(() => { document.getElementById('uitest-probe')?.remove(); removeEventListener('keydown', window.__probeKey, true); return true })()")
 
 

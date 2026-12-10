@@ -223,8 +223,14 @@ def test_cli_subcommands(tmp_path, monkeypatch, capsys):
         assert {"cmd": "nativeWheel", "target": "dashboard", "selector": "#list", "dx": 0.0, "dy": 120.0} in sent
         assert {"cmd": "nativeWheel", "target": "dashboard", "selector": "#list", "dx": -40.0, "dy": 0.0, "mods": ["shift"]} in sent
         assert {"cmd": "focus", "target": "terminal"} in sent
-        with pytest.raises(SystemExit):  # a hover needs somewhere to go
-            run("nhover", "--socket", str(sock))
+        for bad, why in ((("nhover", "--socket", str(sock)), "a selector, or --leave"),  # a hover needs somewhere to go
+                         (("nhover", "--socket", str(sock), "--leave", "#card"), "leave goes off the page"),
+                         (("nhover", "--socket", str(sock), "--leave", "--dx", "4"), "leave goes off the page"),
+                         (("ndrag", "--socket", str(sock), "--dy", "5", "--mod", "shift"), "keeps its press's mods")):
+            n = m_rpc.call_count
+            with pytest.raises(SystemExit, match=why):  # refused, not dropped unseen
+                run(*bad)
+            assert m_rpc.call_count == n, f"{bad} sent a request"
 
     # wait timeout returns 1
     with mock.patch.object(uitest, "rpc", return_value={"ok": True, "result": False}):
@@ -309,6 +315,9 @@ def test_session_native_drag_holds_then_carries_on():
     with mock.patch.object(uitest, "rpc", return_value={"ok": True}) as m_rpc:
         sess.native_drag("dashboard", "#row", 30, mods=("shift",))  # a ⇧-drag: held from the press to the release
     assert m_rpc.call_args.args[1]["mods"] == ["shift"] and sess.trace[-1]["args"]["mods"] == ["shift"]
+    with mock.patch.object(uitest, "rpc") as m_rpc, pytest.raises(ValueError, match="keeps its press's mods"):
+        sess.native_drag("dashboard", None, 30, mods=("shift",))  # a carry-on keeps its press's mods: none to drop unseen
+    m_rpc.assert_not_called()
 
 
 def test_session_hover_wheel_focus_and_ctrl_key():
@@ -338,6 +347,13 @@ def test_session_hover_wheel_focus_and_ctrl_key():
     assert "ctrl" not in plain and "focus" not in plain, "a plain key's request is as before: background, no ⌃"
     assert [t["op"] for t in sess.trace] == ["nhover", "nhover", "nhover", "nwheel", "nwheel", "focus", "key", "nclick", "key"]
     assert sess.trace[1]["args"] == {"target": "dashboard", "selector": "#card", "dx": 4, "dy": -2, "mods": ["cmd"]}
+    assert sess.trace[6]["args"]["ctrl"] is True and sess.trace[6]["args"]["focus"] is True and "cmd" not in sess.trace[6]["args"]
+    with mock.patch.object(uitest, "rpc") as m_rpc, pytest.raises(ValueError, match="leave goes off the page"):
+        sess.native_hover("dashboard", "#card", leave=True)
+    m_rpc.assert_not_called()
+    with mock.patch.object(uitest, "rpc") as m_rpc, pytest.raises(ValueError, match="a selector, or --leave"):
+        sess.native_hover("dashboard")
+    m_rpc.assert_not_called()
 
 
 def test_make_fixture_resolves_symlinked_root_for_native_worktrees(tmp_path):
