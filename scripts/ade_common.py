@@ -391,6 +391,24 @@ def _menu_restarts(rows, start, end):
     return False
 
 
+def _hook_menu(rows, start):
+    """Numbered hook choices, joining only continuation rows that complete a known choice."""
+    numbered = []
+    for i in range(start, len(rows)):
+        if not (m := OPTION_RE.match(rows[i])):
+            continue
+        number, label = int(m[1]), m[2].strip()
+        expected = HOOK_OPTIONS[number - 1] if 1 <= number <= len(HOOK_OPTIONS) else ""
+        j = i + 1
+        while expected.startswith(label) and label != expected and j < len(rows) and not OPTION_RE.match(rows[j]):
+            joined = f"{label} {rows[j]}"
+            if not expected.startswith(joined):
+                break
+            label, j = joined, j + 1
+        numbered.append((number, label))
+    return numbered
+
+
 def _prompt_cmd(rows, top, i, last, agent, kind="", text=""):
     """The command the prompt at rows[i] (its dialog from rows[top]) asks to run: in the dialog before its first option
     (codex `$ …`, the row after agy's header), else the row after the header above it (Claude's `Bash command`, past its
@@ -443,9 +461,10 @@ def prompt_ask(lines):
     text = clean_prompt_str(raw_text)[:200]
     cmd = clean_prompt_str(_prompt_cmd(rows, top, start_i, last, agent, kind, raw_text))[:300]
     if kind == "hooks":
-        options = [m[2].strip() for j in range(end_i + 1, last + 1) if (m := OPTION_RE.match(rows[j]))]
-        if options != list(HOOK_OPTIONS):
+        numbered = _hook_menu(rows, end_i + 1)
+        if numbered != list(enumerate(HOOK_OPTIONS, 1)):
             return None  # require this exact trust menu; never infer a choice from nearby numbered output
+        options = [label for _, label in numbered]
         count = next((int(m[1]) for row in rows[end_i + 1:last + 1] if (m := HOOK_COUNT_RE.match(row))), None)
         return {"agent": agent, "kind": kind, "text": text, "cmd": "", "count": count, "options": options}
     return {"agent": agent, "kind": kind, "text": text, "cmd": cmd}

@@ -163,6 +163,15 @@ def test_codex_hooks_prompt_names_risk_and_offers_only_manual_choices():
     assert "suggest" not in sheet and "choice" not in sheet
 
 
+def test_codex_hooks_menu_survives_wrapped_choice():
+    narrow = CODEX_HOOKS[:5] + ["  3. Continue without trusting", "     (hooks won't run)", *CODEX_HOOKS[6:]]
+    ask = ade_common.prompt_ask(narrow)
+    assert ask is not None and ask["kind"] == "hooks" and ask["count"] == 3
+    assert ask["options"] == ["Review hooks", "Trust all and continue", "Continue without trusting (hooks won't run)"]
+    assert ade_common.screen_state(narrow)["state"] == "waiting_for_user"
+    assert ade_common.prompt_ask(narrow + ["› Ask Codex to do anything"]) is None
+
+
 def test_answered_or_unrelated_screens_are_not_prompts():
     assert ade_common.prompt_ask(CODEX_ANSWERED) is None
     assert ade_common.prompt_ask(CODEX_HOOKS + ["› Ask Codex to do anything"]) is None
@@ -171,6 +180,8 @@ def test_answered_or_unrelated_screens_are_not_prompts():
     assert ade_common.prompt_ask(CLAUDE_BASH[:-1] + ["❯ fix the tests please"]) is None  # a draft under the menu
     assert ade_common.prompt_ask(["Pick one", "1. alpha", "2. beta"]) is None  # a numbered list, no known prompt
     assert ade_common.prompt_ask(CODEX_HOOKS[:5] + ["3. Trust all and continue"]) is None
+    assert ade_common.prompt_ask([x.replace("1. Review", "4. Review").replace("2. Trust", "5. Trust")
+                                  .replace("3. Continue", "6. Continue") for x in CODEX_HOOKS]) is None
     assert ade_common.prompt_ask([]) is None and ade_common.prompt_ask(["› "]) is None
     # far below the question: another menu's rows, not this prompt's
     assert ade_common.prompt_ask(["Would you like to run the following command?"] + ["output"] * 20 + ["1. a", "2. b"]) is None
