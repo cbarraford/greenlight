@@ -937,11 +937,14 @@ def test_claude_s_own_401_opens_a_run(outage, out):  # claude -p 2.1.341 on a 40
     assert outage.ask()["provider"] == "local" and decide.auth_state(), out
 
 
-def test_claude_s_own_401_asks_the_next_harness(outage, monkeypatch):  # as its "Please run /login" does
+@pytest.mark.parametrize("out", [
+    json.dumps({"is_error": True, "api_error_status": 401, "result": "Failed to authenticate. API Error: 401 Unauthorized"}),
+    ("", "Failed to authenticate. API Error: 401 Unauthorized\n"),  # stdout that isn't JSON
+])
+def test_claude_s_own_401_asks_the_next_harness(outage, monkeypatch, out):  # as its "Please run /login" does
     asked = []
     monkeypatch.setattr(harness, "ask", lambda *a, **k: asked.append(k.get("exclude")) or '{"q0": {"p_yes": 0.9}}')
-    outage.reply["out"] = json.dumps({"is_error": True, "api_error_status": 401,
-                                      "result": "Failed to authenticate. API Error: 401 Unauthorized"})
+    outage.reply["out"] = out
     assert outage.ask()["provider"] == "haiku" and asked == [("claude",)] and not decide.auth_state()
 
 

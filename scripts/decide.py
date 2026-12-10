@@ -374,18 +374,17 @@ def haiku(state, qs, c):
     try:
         d = json.loads(p.stdout)
     except ValueError:
-        err_text = f"{p.stderr}\n{p.stdout}"
-        if harness.fallback_reason(err_text) or _login_failed(err_text):
-            return _claude_off(harness, err_text, api_model, retry)
-        raise RuntimeError(f"haiku via claude -p: exit {p.returncode} {_login_line(err_text)}") from None
-    if d.get("is_error") or not isinstance(d.get("structured_output"), dict):
-        # an answer without its structured output is the model's own prose (a pane's 401 it quotes): never a login or a limit
-        err_text = str(d.get("result") or d.get("subtype") or "") if d.get("is_error") else f"no structured output ({d.get('subtype')})"
-        if harness.fallback_reason(err_text) or _login_failed(err_text):
-            return _claude_off(harness, err_text, api_model, retry)
-        raise RuntimeError(f"haiku via claude -p: {_login_line(err_text)}")
-    harness.clear_limit("claude")
-    return haiku_parse(qs, keys, d["structured_output"])
+        d = None
+    if isinstance(d, dict) and not d.get("is_error"):
+        if isinstance(d.get("structured_output"), dict):
+            harness.clear_limit("claude")
+            return haiku_parse(qs, keys, d["structured_output"])
+        # the model's own prose: never a login or a limit, whatever pane's 401 or logout it quotes
+        raise RuntimeError(f"haiku via claude -p: no structured output ({d.get('subtype')})")
+    err_text = str(d.get("result") or d.get("subtype") or "") if isinstance(d, dict) else f"{p.stderr}\n{p.stdout}"
+    if harness.is_limit_error(err_text) or _login_failed(err_text):  # _login_failed: fallback_reason's logins, and claude's own 401
+        return _claude_off(harness, err_text, api_model, retry)
+    raise RuntimeError(f"haiku via claude -p: {'' if isinstance(d, dict) else f'exit {p.returncode} '}{_login_line(err_text)}")
 
 
 def _claude_off(harness, err_text, api_model, retry):
@@ -397,7 +396,7 @@ def _claude_off(harness, err_text, api_model, retry):
     try:
         return retry()
     except Exception as e:  # a reply that parses but won't validate (ValueError) as well: claude's logout still counts
-        if harness.fallback_reason(err_text) == "auth" or _login_failed(err_text):
+        if _login_failed(err_text):
             raise RuntimeError(f"{e}; claude -p: {_login_line(err_text)}") from None
         raise
 
