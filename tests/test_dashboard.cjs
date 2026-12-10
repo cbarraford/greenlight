@@ -4876,6 +4876,18 @@ test("trust prompt: a stale picker gets no keys and the queue offers only Open w
   assert.match(await page.textContent("#dq .dqft"), /reply/, "a question's item keeps its R reply hint");
 });
 
+test("stream rev: a frame with the same rev keeps the board; a restarted stream's first frame (counter back at 1) renders", async page => {
+  const title = () => page.textContent(".acard[data-name='plan-b'] .at b");
+  const snap = JSON.parse(JSON.stringify(SNAP));
+  await page.evaluate(s => window.mc.update(s), {...snap, rev: "a1.f0:1"});
+  assert.match(await title(), /Beta/);
+  snap.pucks[1].goal = "Gamma";
+  await page.evaluate(s => window.mc.update(s), {...snap, rev: "a1.f0:1"});
+  assert.match(await title(), /Beta/, "the same rev from the same stream is the same board: no render");
+  await page.evaluate(s => window.mc.update(s), {...snap, rev: "b2.f9:1"});
+  assert.match(await title(), /Gamma/, "a new stream process's rev 1 is a new signature");
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

@@ -636,19 +636,8 @@ Respond with a single fenced ```review-json``` block:
 """
 
 
-_DEFAULT_RUNNER: Any = None
-
-
-def set_default_runner(fn: Any) -> None:
-    """Register the default headless agent runner (breaks the bughunt <-> bughunt_quality import cycle)."""
-    global _DEFAULT_RUNNER
-    _DEFAULT_RUNNER = fn
-
-
 def _call_runner_in_cwd(runner: Any, prompt: str, review_cwd: Path, reviewer: str) -> Any:
-    if runner is None:
-        if _DEFAULT_RUNNER is not None:
-            return _DEFAULT_RUNNER(prompt, cwd=review_cwd, timeout_mins=8, agents=[reviewer], mode="review")
+    if runner is None:  # looked up at call time (no import cycle at load, and a mock of bughunt's runner applies)
         import importlib  # noqa: PLC0415
         return importlib.import_module("bughunt").run_agent_with_fallback(
             prompt, cwd=review_cwd, timeout_mins=8, agents=[reviewer], mode="review",

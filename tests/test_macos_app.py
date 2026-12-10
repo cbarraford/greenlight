@@ -214,6 +214,34 @@ def test_swiftpm_and_xcode_build_test_run_snap_stop_cleanup(gl_home, tmp_path, m
     assert "derived/orphan-00000000" in pruned["removed_dirs"]
 
 
+def test_prune_keeps_live_worktree_whose_name_has_no_slug_characters(gl_home, tmp_path):
+    """The store's record slug and the folder names must agree, or prune deletes a live worktree's data."""
+    ws = tmp_path / "\u65e5\u672c"  # sanitizes to an empty name, so the slug uses its fallback word
+    ws.mkdir()
+    rec = macos_app.save_workspace_record(ws, {"bundle_id": "dev.acme.gl.nonlatin"})
+    assert rec["slug"] == ios.workspace_slug(ws) and rec["slug"].startswith("workspace-")
+    data, derived = macos_app.data_dir(ws), macos_app.derived_dir(ws)
+    data.mkdir(parents=True)
+    derived.mkdir(parents=True)
+    pruned = macos_app.prune_orphans()
+    assert pruned["removed_dirs"] == [] and data.is_dir() and derived.is_dir()
+
+
+def test_prune_keeps_live_worktree_whose_stored_slug_predates_the_fallback_fix(gl_home, tmp_path):
+    """A record saved under #478 stored "ws-<hash>"; its folders are "workspace-<hash>" and must survive prune."""
+    ws = tmp_path / "\u65e5\u672c"
+    ws.mkdir()
+    real = ios.workspace_slug(ws)
+    old = "ws-" + real.rsplit("-", 1)[1]
+    rec = macos_app.save_workspace_record(ws, {"bundle_id": "dev.acme.gl.oldslug", "slug": old})
+    assert rec["slug"] == old != real
+    data, derived = macos_app.data_dir(ws), macos_app.derived_dir(ws)
+    data.mkdir(parents=True)
+    derived.mkdir(parents=True)
+    pruned = macos_app.prune_orphans()
+    assert pruned["removed_dirs"] == [] and data.is_dir() and derived.is_dir()
+
+
 def test_audit_entitlements_verify_release_vm_test_and_cli(gl_home, git_repo, tmp_path, monkeypatch, capsys):
     repo = git_repo("ent-app")
     ent = repo / "Desk.entitlements"

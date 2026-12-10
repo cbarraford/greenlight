@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import bughunt  # noqa: E402
 import diag  # noqa: E402
 import uitest  # noqa: E402
+from _gl import state_io  # noqa: E402
 
 # diag reads the git SHA once, through subprocess.run: do it before a test mocks that, or a lone test run
 # (pytest -k) hands the mock an extra git call and a side_effect list runs dry (StopIteration).
@@ -1335,7 +1336,7 @@ def test_phase0_resource_guardrails_replay_shrink_and_ping(tmp_path):
     assert not slot.exists()
     slot.mkdir()
     (slot / "meta.json").write_text(json.dumps({"pid": 999999, "ts": 1, "label": "tryout"}))
-    with mock.patch.object(bughunt, "_pid_alive", return_value=False), bughunt._acquire_slot_lock(slot) as got3:
+    with mock.patch.object(state_io, "pid_alive", return_value=False), bughunt._acquire_slot_lock(slot) as got3:
         assert got3 is True
     assert not slot.exists()
 
@@ -1594,15 +1595,15 @@ def test_phase1_coverage_edge_cases(tmp_path, capsys):
          mock.patch.object(bughunt.Path, "home", return_value=tmp_path / "fakehome"):
         assert bughunt._slot_lock_path() == tryout_locks / "slot-1.lock"
 
-    # 2. _check_disk_free_gb & _pid_alive branches
+    # 2. _check_disk_free_gb & the slot lock's pid_alive branches (bughunt's lock uses _gl.state_io's)
     ok_d, gb_d = bughunt._check_disk_free_gb(tmp_path / "nonexistent" / "child", min_gb=0.0)
     assert ok_d is True and gb_d >= 0.0
-    assert bughunt._pid_alive(0) is False
-    assert bughunt._pid_alive(os.getpid()) is True
-    with mock.patch.object(bughunt.os, "kill", side_effect=PermissionError("EPERM")):
-        assert bughunt._pid_alive(12345) is True
-    with mock.patch.object(bughunt.os, "kill", side_effect=ProcessLookupError("ESRCH")):
-        assert bughunt._pid_alive(12345) is False
+    assert state_io.pid_alive(0) is False
+    assert state_io.pid_alive(os.getpid()) is True
+    with mock.patch.object(state_io.os, "kill", side_effect=PermissionError("EPERM")):
+        assert state_io.pid_alive(12345) is True
+    with mock.patch.object(state_io.os, "kill", side_effect=ProcessLookupError("ESRCH")):
+        assert state_io.pid_alive(12345) is False
 
     # 3. _probe_agent_auth (codex auth.json, claude logged out/in, capped, missing) + non-JSON doctor output
     with mock.patch.object(bughunt.harness, "installed", return_value=False):

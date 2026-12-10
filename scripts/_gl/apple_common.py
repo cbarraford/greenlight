@@ -15,14 +15,16 @@ from _gl import state_io
 
 
 def canonical_ws_path(ws_path: str | Path) -> str:
-    return os.path.realpath(str(ws_path))
+    """Resolve symlinks (e.g. macOS /tmp -> /private/tmp) consistently even if leaf worktree was removed."""
+    return os.path.normpath(os.path.realpath(os.path.abspath(str(ws_path))))
 
 
 def workspace_slug(ws_path: str | Path) -> str:
-    canon = canonical_ws_path(ws_path)
-    base = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(canon).name).strip("-") or "ws"
-    h = hashlib.sha1(canon.encode()).hexdigest()[:8]
-    return f"{base[:36]}-{h}"
+    """The one slug for a worktree: names its data/derived/spm-build folders and simulator, and is the record's `slug`."""
+    norm = canonical_ws_path(ws_path)
+    base = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(norm).name).strip("-") or "workspace"
+    digest = hashlib.sha1(norm.encode()).hexdigest()[:8]
+    return f"{base[:36]}-{digest}"
 
 
 class WorkspaceStore:

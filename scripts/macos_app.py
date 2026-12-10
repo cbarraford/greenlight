@@ -268,10 +268,6 @@ def doctor(ws_path: str | Path = ".") -> dict[str, Any]:
 # ---- Remote Mac delegation helper
 
 
-LOCAL_HOSTS = ssh_util.LOCAL_HOSTS
-_LOOPBACK_RE = ssh_util._LOOPBACK_RE
-
-
 def _names_this_machine(name: str) -> bool:
     return ssh_util.names_this_machine(name, get_hostname=socket.gethostname, get_addrinfo=socket.getaddrinfo)
 
@@ -928,7 +924,9 @@ def prune_orphans() -> dict[str, Any]:
         stale: list[tuple[str, dict[str, Any]]] = []
         for ws_path, rec in list(workspaces.items()):
             if Path(ws_path).is_dir():
-                live_slugs.add(str(rec.get("slug") or ios.workspace_slug(ws_path)))
+                # Keep the stored slug and the one the folders are named by: a record saved under #478
+                # stored "ws-<hash>" while its folders are "workspace-<hash>".
+                live_slugs.update({str(rec.get("slug") or ""), ios.workspace_slug(ws_path)} - {""})
             else:
                 stale.append((ws_path, rec))
                 workspaces.pop(ws_path, None)

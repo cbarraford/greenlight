@@ -100,7 +100,10 @@ def _materialize_staged(root, added):
         src = Path(root) / cfg
         if src.is_file():
             shutil.copy2(src, stage_root / cfg)
-    for rel in sorted(added):
+    # A staged module's packages come along (their staged __init__.py), or mypy maps scripts/_gl/x.py both as
+    # `x` and, through a staged importer's `from _gl import x`, as `_gl.x` ("Source file found twice").
+    inits = {str(Path(*Path(rel).parts[:i]) / "__init__.py") for rel in added for i in range(1, len(Path(rel).parts))}
+    for rel in sorted(set(added) | inits):
         p = subprocess.run(["git", "-C", str(root), "show", f":{rel}"], capture_output=True)
         if p.returncode != 0:
             continue

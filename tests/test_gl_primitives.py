@@ -1,4 +1,4 @@
-"""Unit tests for scripts/_gl/ leaf primitives (redaction, ssh_util, git_util, apple_common) and layering guard."""
+"""Unit tests for scripts/_gl/ leaf primitives (redaction, ssh_util, apple_common) and layering guard."""
 import sys
 from pathlib import Path
 
@@ -6,7 +6,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import check_safety  # noqa: E402
-from _gl import apple_common, git_util, redaction, ssh_util  # noqa: E402
+from _gl import apple_common, redaction, ssh_util  # noqa: E402
 
 
 def test_redaction_primitives():
@@ -48,30 +48,7 @@ def test_ssh_util_validation_and_quoting(tmp_path):
     assert not ssh_util.names_this_machine("remote-box", get_hostname=lambda: "laptop.local", get_addrinfo=lambda *_a: [])
 
 
-def test_git_util_and_apple_store(tmp_path, monkeypatch):
-    import subprocess
-
-    assert git_util.git_stdout(tmp_path, "rev-parse", "HEAD") is None
-    assert git_util.git_toplevel(tmp_path) is None
-    assert git_util.git_main_checkout(tmp_path) is None
-
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    assert git_util.git_run(repo, "init", "-q").returncode == 0
-    assert git_util.git_toplevel(repo) == str(repo.resolve())
-    assert git_util.git_main_checkout(repo) == repo.resolve()
-
-    def _raise_missing(*_a, **_kw):
-        raise FileNotFoundError("git")
-
-    def _raise_timeout(*_a, **_kw):
-        raise subprocess.TimeoutExpired(["git"], 1)
-
-    monkeypatch.setattr(git_util.subprocess, "run", _raise_missing)
-    assert git_util.git_run(repo, "status").returncode == 127
-    monkeypatch.setattr(git_util.subprocess, "run", _raise_timeout)
-    assert git_util.git_run(repo, "status").returncode == 124
-
+def test_apple_store(tmp_path):
     store = apple_common.WorkspaceStore(lambda: tmp_path / "apple")
     ws = tmp_path / "my-ws"
     ws.mkdir()

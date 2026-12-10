@@ -93,16 +93,8 @@ def crash_reports_dir() -> Path:
     return Path.home() / "Library" / "Logs" / "DiagnosticReports"
 
 
-def canonical_ws_path(ws_path: str | Path) -> str:
-    """Resolve symlinks (e.g. macOS /tmp -> /private/tmp) consistently even if leaf worktree was removed."""
-    return os.path.normpath(os.path.realpath(os.path.abspath(str(ws_path))))
-
-
-def workspace_slug(ws_path: str | Path) -> str:
-    norm = canonical_ws_path(ws_path)
-    base = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(norm).name).strip("-") or "workspace"
-    digest = hashlib.sha1(norm.encode()).hexdigest()[:8]
-    return f"{base[:36]}-{digest}"
+canonical_ws_path = apple_common.canonical_ws_path
+workspace_slug = apple_common.workspace_slug  # one copy: the store's record slug must match the folder names prune keeps
 
 
 def _run(
@@ -971,7 +963,9 @@ def prune_orphans() -> dict[str, Any]:
         stale: list[tuple[str, dict[str, Any]]] = []
         for ws_path, rec in list(workspaces.items()):
             if Path(ws_path).is_dir():
-                live_slugs.add(str(rec.get("slug") or workspace_slug(ws_path)))
+                # Keep the stored slug and the one the folders are named by: a record saved under #478
+                # stored "ws-<hash>" while its folders are "workspace-<hash>".
+                live_slugs.update({str(rec.get("slug") or ""), workspace_slug(ws_path)} - {""})
             else:
                 stale.append((ws_path, rec))
                 workspaces.pop(ws_path, None)

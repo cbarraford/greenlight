@@ -293,22 +293,6 @@ def _slot_lock_path(home_dir: Path | None = None) -> Path:
     return Path.home() / ".greenlight-tryout" / "locks" / "slot-1.lock"
 
 
-def _pid_alive(pid: int) -> bool:
-    from _gl import state_io  # noqa: PLC0415
-    return state_io.pid_alive(pid)
-
-
-def _read_lock_pid(lock_dir: Path) -> int | None:
-    from _gl import state_io  # noqa: PLC0415
-    return state_io.read_slot_pid(lock_dir)
-
-
-def _reclaim_slot_if_dead(lock_dir: Path) -> bool:
-    """Reclaim lock_dir only when its owner PID is dead or an empty lock dir is older than 30s."""
-    from _gl import state_io  # noqa: PLC0415
-    return state_io.reclaim_slot_if_dead(lock_dir, orphan_secs=SLOT_EMPTY_GRACE_SECS)
-
-
 @contextlib.contextmanager
 def _acquire_slot_lock(lock_path: Path | None = None):
     """Acquire an atomic directory slot lock (compatible with tryout.py meta.json) with dead-PID reclaim."""
@@ -2351,7 +2335,7 @@ def run_agent_with_fallback(
             last_rc = 124
         except (ValueError, OSError) as e:
             last_out, last_rc = str(e), 127
-            if has_next and hasattr(harness, "_emit_fallback"):
+            if has_next and hasattr(harness, "emit_fallback"):
                 reason = "unavailable" if isinstance(e, ValueError) else "missing"
                 harness.emit_fallback(eng, candidates[idx + 1][0], candidates[idx + 1][1], reason)
             continue
@@ -2367,15 +2351,11 @@ def run_agent_with_fallback(
         if why == "rate_limit" and hasattr(harness, "record_limit"):
             harness.record_limit(eng, last_out, model=model)
         if why and has_next:
-            if hasattr(harness, "_emit_fallback"):
+            if hasattr(harness, "emit_fallback"):
                 harness.emit_fallback(eng, candidates[idx + 1][0], candidates[idx + 1][1], why)
             continue
         return last_out, last_rc, eng
     return last_out, last_rc, last_eng
-
-
-if _bq is not None:
-    _bq.set_default_runner(run_agent_with_fallback)
 
 
 def _is_placeholder_finding(item: dict[str, Any]) -> bool:
