@@ -3,6 +3,17 @@ import Foundation
 import SwiftUI
 import WebKit
 
+/// A floor's window (Center, a Basement). As a full-screen window's guest (shareLook) it looks full screen too:
+/// - it keeps the host's whole frame: AppKit holds a titled window below the menu bar on every order-in and setFrame, which on
+///   a display without a notch left the host's top 30 pt showing above it;
+/// - with its title bar hidden, none of it is the title bar's, so its views get no safe-area inset there (a web view's page
+///   would start below an empty band).
+class FloorWindow: NSWindow {
+    var guest = false { didSet { contentView?.needsLayout = true } }
+    override func constrainFrameRect(_ r: NSRect, to s: NSScreen?) -> NSRect { guest ? r : super.constrainFrameRect(r, to: s) }
+    override var contentLayoutRect: NSRect { guest ? NSRect(origin: .zero, size: frame.size) : super.contentLayoutRect }
+}
+
 extension App {
     // MARK: One window size for every floor (issue 177): Center, the Basement and the Pipe share a frame and a Space
 
@@ -39,7 +50,33 @@ extension App {
         g.collectionBehavior.remove([.fullScreenPrimary, .fullScreenNone])
         g.collectionBehavior.insert(.fullScreenAuxiliary)  // shown with the full-screen window, in its Space; it can't make another
         zb?.target = self; zb?.action = #selector(exitSharedFullScreen)  // its green button: out of full screen, as the host's would
+        shareLook(host, g, on: true)  // first: from here on, no frame change of its is held below the menu bar
         g.setFrame(host.frame, display: false)
+    }
+    /// A floor's title-bar views (floorBar's): its floors, top right, and its project chip, centered.
+    func floorViews(_ w: NSWindow) -> (bar: NSHostingView<Floors>, chip: NSHostingView<ProjectChip>)? {
+        guard let bar = w.titlebarAccessoryViewControllers.lazy.compactMap({ $0.view as? NSHostingView<Floors> }).first,
+              let chip = w.standardWindowButton(.closeButton)?.superview?.subviews.lazy.compactMap({ $0 as? NSHostingView<ProjectChip> }).first
+        else { return nil }
+        return (bar, chip)
+    }
+    /// A guest looks full screen, as its host does: no title bar of its own, its page up to the top. Meanwhile the host's
+    /// title bar, which macOS slides in at the top edge, is the guest's: its floors, its project chip, and a close button
+    /// that closes the guest. `on` false: each window's own again.
+    func shareLook(_ host: NSWindow, _ g: NSWindow, on: Bool) {
+        g.standardWindowButton(.closeButton)?.superview?.superview?.isHidden = on  // the title bar's container: dots, floors, chip
+        (g as? FloorWindow)?.guest = on
+        if on { g.styleMask.insert(.fullSizeContentView) } else { g.styleMask.remove(.fullSizeContentView) }  // no floor window has it of its own
+        guard let h = floorViews(host) else { return }
+        let close = host.standardWindowButton(.closeButton)
+        if on, let gv = floorViews(g) {
+            hostLook = (h.bar.rootView, h.chip.rootView, (close?.target, close?.action))
+            h.bar.rootView = gv.bar.rootView; h.chip.rootView = gv.chip.rootView
+            close?.target = g; close?.action = #selector(NSWindow.performClose(_:))
+        } else if !on, let o = hostLook {
+            h.bar.rootView = o.bar; h.chip.rootView = o.chip; close?.target = o.close.0; close?.action = o.close.1
+            hostLook = nil
+        }
     }
     /// The guest out of the shared Space, a normal window again once it's out of sight: a ride still has to take its
     /// picture, and whoever switched floors orders it out (`stepAside`). Its frame goes back to the floors' own.
@@ -48,6 +85,7 @@ extension App {
         fsShare = nil
         sh.host.removeChildWindow(sh.guest)  // presentWindow's: a window of its own again
         let zb = sh.guest.standardWindowButton(.zoomButton); zb?.target = sh.zoom.0; zb?.action = sh.zoom.1
+        shareLook(sh.host, sh.guest, on: false)
         restoreFrames[ObjectIdentifier(sh.guest)] = sh.frame
         if !sh.guest.isVisible { unguest(sh.guest) }
     }

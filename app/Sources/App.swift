@@ -60,10 +60,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         for n in [NSWindow.willEnterFullScreenNotification, NSWindow.didEnterFullScreenNotification, NSWindow.willExitFullScreenNotification, NSWindow.didExitFullScreenNotification] {  // the main window has no delegate
             NotificationCenter.default.addObserver(forName: n, object: nil, queue: .main) { [weak self] in ($0.object as? NSWindow).map { w in self?.fullScreen(n, w) } }
         }
-        NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: nil, queue: .main) { [weak self] in  // Center has no delegate
-            // ordered in, a guest is kept to the desktop's visible frame (over the Dock), then or once a ride shows it: it's its host's
-            if let sh = self?.fsShare, $0.object as? NSWindow === sh.guest, sh.guest.frame != sh.host.frame { sh.guest.setFrame(sh.host.frame, display: true) }
-        }
         for n in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {  // resign: the tab you were on as you went to the chat
             NotificationCenter.default.addObserver(forName: n, object: nil, queue: .main) { [weak self] in ($0.object as? NSWindow).map { self?.noteFocus($0) } }
         }
@@ -305,7 +301,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// The window of a Center with a chat composer (the main one, an L1): a CenterWeb that hasn't heard the keys left yet
     /// doesn't get them back. WebKit's makeFirstResponder for a focus() made before then would take them from the
     /// composer (refusing in becomeFirstResponder is too late: the composer has resigned, and the window keeps them).
-    final class CenterWindow: NSWindow {
+    final class CenterWindow: FloorWindow {
         override func makeFirstResponder(_ r: NSResponder?) -> Bool {
             if let web = r as? CenterWeb, web.leaving > 0, firstResponder !== web { return false }  // ponytail: a page that never answers keeps it refusing; reset on its reload if that bites
             return super.makeFirstResponder(r)
@@ -1931,8 +1927,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         return true
     }
     func makeTermWindow(_ id: Int, only: [String]?) -> NSWindow {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 460), styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                         backing: .buffered, defer: false)
+        let w = FloorWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 460), styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                            backing: .buffered, defer: false)
         w.title = "Terminal"
         w.titleVisibility = .hidden
         w.titlebarAppearsTransparent = true
@@ -2764,6 +2760,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     // MARK: Floor navigation & full-screen Space sharing state (methods in FloorNavigator.swift)
     var fsShare: (host: NSWindow, guest: NSWindow, frame: NSRect, zoom: (AnyObject?, Selector?))?
     var preFullScreen = [ObjectIdentifier: NSRect](), fsClosing = false
+    var hostLook: (bar: Floors, chip: ProjectChip, close: (AnyObject?, Selector?))?  // a share's host's own title bar, while it shows the guest's (shareLook)
     var restoreFrames = [ObjectIdentifier: NSRect]()  // per window: a guest left on another monitor's Space keeps its own
     var stayOn: (w: NSWindow, closing: Bool, host: NSWindow)?
     var rideTo: NSWindow?  // the level a ride is bringing in (it sets that one's alpha to 1 at its end)
