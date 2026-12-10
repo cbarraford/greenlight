@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -2486,6 +2487,16 @@ def verify_native_focus(ui: uitest.UITestSession) -> None:
     print("ok  focus: a key with focus: true makes the app active and Center's window key from the background (document.hasFocus()); the focus RPC reports both")
 
 
+def verify_adversarial_settings(ui: uitest.UITestSession) -> None:
+    assert ui.action("openSettings")["ok"]  # its frame was saved 620 wide, under the old minimum (#372)
+    assert ui.state()["windows"]["settings"]["width"] == SETTINGS_MIN_W, ui.state()["windows"]["settings"]
+    left = settings_panes_fit(ui, "always-on scroll bars")
+    verify_repo_subviews(ui, left, None, "always-on scroll bars")
+    assert ui.action("setAppearance", to="system")["ok"]
+    assert ui.action("closeSettings")["ok"]
+    print(f"ok  Settings fits at {SETTINGS_MIN_W}pt with always-on scroll bars: every pane and Repositories sub-views, light and dark")
+
+
 def main() -> None:
     if sys.platform != "darwin":
         print("skip test_uitest.py (macOS only)")
@@ -2550,20 +2561,17 @@ def main() -> None:
         # 4. Viewport resize (small/large) + rescan + Settings open/close
         verify_resize_rescan_and_settings(ui1, shot_dir)
         verify_gemini_settings(ui1, shot_dir)
-        verify_settings_fit(ui1, shot_dir)
+        # The adversarial app has its own settings, home, and windows. Overlap
+        # the two layout passes and join before either app is used again.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            adversarial_settings = executor.submit(verify_adversarial_settings, ui2)
+            verify_settings_fit(ui1, shot_dir)
+            adversarial_settings.result()
         verify_shared_frame(ui1)
         if os.environ.get("UITEST_FULLSCREEN"):  # opt in: it takes over the display's Spaces
             verify_shared_full_screen(ui1)
 
-        # 5. Second concurrent instance (adversarial XSS fixture): saved 620pt Settings frame + always-on scroll bars,
-        # then real macOS WKWebView stays clean & localStorage is isolated (running Settings first lets dash.py finish before stop)
-        assert ui2.action("openSettings")["ok"]  # its frame was saved 620 wide, under the old minimum (#372)
-        assert ui2.state()["windows"]["settings"]["width"] == SETTINGS_MIN_W, ui2.state()["windows"]["settings"]
-        left2 = settings_panes_fit(ui2, "always-on scroll bars")
-        verify_repo_subviews(ui2, left2, None, "always-on scroll bars")
-        assert ui2.action("setAppearance", to="system")["ok"]
-        assert ui2.action("closeSettings")["ok"]
-        print(f"ok  Settings fits at {SETTINGS_MIN_W}pt with always-on scroll bars: every pane and Repositories sub-views, light and dark")
+        # 5. The adversarial fixture stays clean in WKWebView and its localStorage is isolated.
         ui1.eval("dashboard", "localStorage.setItem('uitest_iso', 'from_ui1')")
         r = ui2.action("floor", to="center")
         assert r["ok"], r
