@@ -229,7 +229,18 @@ body.gl-hidden *,body.paused *{animation-play-state:paused !important}
 #bfoot .live.off::before{background:var(--ds-status-queued-solid)} #bfoot .live.connecting::before{background:var(--ds-status-working-solid)}
 #bfoot .rescan{display:flex;margin-left:calc(-1 * var(--ds-space-8));padding:2px;border:0;border-radius:var(--r-xs);background:none;color:inherit;cursor:pointer} #bfoot .rescan:hover:not(:disabled){background:var(--ds-element-hover);color:var(--fg)}
 #bfoot .rescan:disabled{cursor:default} #bfoot .rescan.on svg{animation:spin .9s linear infinite} #bfoot .scan.warn{color:var(--o)} #bfoot .scan.bad,#bfoot .scanerr{color:var(--r)}
-#bfoot .scanerr{flex-shrink:0} #sfoot .fst{display:inline-flex;align-items:center;gap:var(--ds-space-4);white-space:pre} #sfoot .fst svg{color:var(--tn)}
+#bfoot .scanerr{flex-shrink:0} #sfoot .fst{display:inline-flex;align-items:center;gap:var(--ds-space-4);height:20px;margin:0 calc(-1 * var(--ds-space-4));padding:0 var(--ds-space-4);border:0;border-radius:var(--ds-radius-xs);background:none;font:inherit;white-space:pre;cursor:default}
+#sfoot .fst svg{color:var(--tn)} #sfoot .fst:hover,#sfoot .fst[aria-expanded="true"]{background:var(--ds-element-hover)} #sfoot .fst:focus-visible{outline:none;box-shadow:var(--ds-ring)}  /* its tone (.k-*) stays its colour, at rest and open */
+/* a count's popover (the usage meters' .umpop): its state, then one row per workspace */
+.fspop{gap:var(--ds-space-8)} .fspop .fshd{display:flex;align-items:center;gap:var(--ds-space-8)} .fspop .fshd b{font:var(--ds-type-strong);color:var(--ds-fg-default)} .fspop .fshd .fsn{margin-left:auto;color:var(--ds-fg-muted);font:var(--ds-type-caption)}
+.fspop .fsrows{display:flex;flex-direction:column;margin:0 calc(-1 * var(--ds-space-8))}
+.fsrow{display:flex;align-items:flex-start;border-radius:var(--ds-radius-sm)} .fsrow:hover{background:var(--ds-element-hover)}
+.fsgo{flex:1;min-width:0;display:flex;flex-direction:column;gap:var(--ds-space-2);padding:var(--ds-space-4) var(--ds-space-8);border:0;border-radius:inherit;background:none;color:var(--ds-fg-default);font:var(--ds-type-caption);text-align:left;cursor:default}
+.fsgo:focus-visible,.fsurl:focus-visible{outline:none;box-shadow:var(--ds-ring)}
+.fsgo .fsh{display:flex;align-items:baseline;gap:var(--ds-space-8);min-width:0} .fsgo .fsh b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:var(--ds-type-strong)}
+.fsgo .fsmr{flex-shrink:0;color:var(--ds-fg-muted)} .fsgo .fssub{color:var(--ds-fg-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fsgo .fswhy{color:var(--ds-fg-faint);display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere}
+.fsurl{flex-shrink:0;display:flex;margin:var(--ds-space-4) var(--ds-space-4) 0 0;padding:var(--ds-space-4);border:0;border-radius:var(--ds-radius-xs);background:none;color:var(--ds-fg-muted);cursor:default} .fsurl:hover{background:var(--ds-element-active);color:var(--ds-fg-default)}
 #sfoot .fst .sh,#sfoot.tight .fst .lbl{display:none} #sfoot.tight .fst .sh{display:inline} #sfoot.tighter .fst:not(.ask) .sh,#sfoot.tightest .fst:not(.ask),#sfoot.bare .fst .sh,#bfoot.tightest .scan,#bfoot.tightest .scanerr .scanfix{display:none}
 #bfoot.tightest .ums{flex-shrink:1;min-width:0;overflow:hidden} #bfoot.tightest .scanerr{flex:1 1 0;min-width:6.5em;overflow:hidden;text-overflow:ellipsis} #bfoot.bare:has(.scanerr) .ums{display:none} #bfoot.bare .scanerr{min-width:0}  /* the error takes the room left over and ellipsizes before a meter is cut, but not past "Scan failed…"; at the last step (bare) the meters go and it has what is left */
 .root{position:absolute;inset:0;display:flex} .root[hidden]{display:none}
@@ -2503,6 +2514,8 @@ function footFit(f, steps = ["tight", "tighter", "tightest"], force = false){
 // footer-fit:end
 let stepsOpen = store("stepsOpen") === "1";
 const stepName = k => STEP_DONE[k] || k.replace(/_/g, " ").replace(/^./, m => m.toUpperCase());
+// the step it's on, in Center's words (STEP_NAMES, "Fix CI"); the card's checklist says what each one is once done
+const stepHere = w => w.state === "done" ? "Done" : w.step === "ci_green" && w.mr?.pipeline === "failed" ? "Fix CI" : STEP_NAMES[w.step] || stepName(w.step || "");
 function lifeEls(w){
   const out = [];
   if (w.advice === null || w.advice) {  // "" or absent: not on you; null: no rule, the model writes it
@@ -2510,8 +2523,7 @@ function lifeEls(w){
     if (w.advice === null) askSugg(r.dataset.pk, false, w.suggest_key);
   }
   const st = w.steps || [], n = st.length; if (!n) return out;  // a goal-only tree has no lifecycle
-  const i = w.state === "done" ? n : w.step_index ?? 0, after = st.indexOf("merge"), here = w.state === "done" ? "Done"  // the step it's on, in Center's words (STEP_NAMES, "Fix CI"); the checklist says what each one is once done
-    : w.step === "ci_green" && w.mr?.pipeline === "failed" ? "Fix CI" : STEP_NAMES[w.step] || stepName(w.step || "");
+  const i = w.state === "done" ? n : w.step_index ?? 0, after = st.indexOf("merge"), here = stepHere(w);
   const bar = el("button", "sbar", `<span class="trk">${st.map((_, k) => `<i${k < i ? ' class="ok"' : k === i ? ' class="cur"' : ""}></i>`).join("")}</span>`
     + `<span class="sl">Step ${Math.min(i + 1, n)} of ${n} · <b>${esc(here)}</b>${w.life?.stage_name ? `<span class="lf">${esc(w.life.stage_name + (w.life.sub_name ? ` › ${w.life.sub_name}` : ""))}</span>` : ""}</span>`);
   bar.type = "button"; bar.onclick = () => {
@@ -3550,7 +3562,7 @@ let slide = .32, sliding, slideTimer;  // seconds: Settings → General → Side
 function toggleSide(cut){
   const b = document.body, s = $("side"), st = $("stage"), sw = st.offsetWidth, from = sliding && getComputedStyle(s).marginLeft;  // a re-toggle mid-slide turns back from where it is
   clearTimeout(slideTimer); slideTimer = 0; sliding?.cancel(); sliding = null;
-  umClose();
+  umClose(); fsClose();
   const open = !b.classList.toggle("noside"); post({cmd: "side", open}); render();
   const end = () => { clearTimeout(slideTimer); slideTimer = 0; sliding = null; b.classList.remove("sliding"); st.style.width = ""; basementFit(); setTimeout(() => cur && paneOf(cur).forEach(p => p.fit.fit()), 0) };
   if (cut || !(slide > 0) || matchMedia("(prefers-reduced-motion: reduce)").matches) return end();
@@ -3773,8 +3785,8 @@ function pickDesign(opts, title = "Pick a design"){
 $("jump").onclick = () => openPalette("jump");
 $("sdv").onmousedown = e => {
   e.preventDefault(); $("sdv").classList.add("drag"); document.body.style.cursor = "col-resize";
-  const move = m => { sideW = Math.max(200, Math.min(520, m.clientX)); $("side").style.width = sideW + "px"; basementFit(); umPlace() };
-  const up = () => { removeEventListener("mousemove", move); removeEventListener("mouseup", up); removeEventListener("blur", up); $("sdv").classList.remove("drag"); document.body.style.cursor = ""; basementFit(); umPlace(); panes.forEach(p => p.fit.fit()); save() };
+  const move = m => { sideW = Math.max(200, Math.min(520, m.clientX)); $("side").style.width = sideW + "px"; basementFit(); umPlace(); fsPlace() };
+  const up = () => { removeEventListener("mousemove", move); removeEventListener("mouseup", up); removeEventListener("blur", up); $("sdv").classList.remove("drag"); document.body.style.cursor = ""; basementFit(); umPlace(); fsPlace(); panes.forEach(p => p.fit.fit()); save() };
   addEventListener("mousemove", move); addEventListener("mouseup", up); addEventListener("blur", up);
 };
 
@@ -4206,15 +4218,15 @@ addEventListener("keydown", e => {
   if (e.key === "Tab" && !mod && !dlg && !$("card").hidden && cardWs && ($("card").contains(document.activeElement)  // a used card's actions that
     || !cardHover && (!document.activeElement || document.activeElement === document.body))) return cycleKeys($("card"), e, e.shiftKey);  // disable or redraw themselves (Merge…) drop focus to body
   if (e.target.closest?.("#card textarea")) return;  // the goal box keeps its own keys (this listener captures)
-  if (e.key === "Escape" && !dlg && (!$("menu").hidden || !$("card").hidden)) {
+  if (e.key === "Escape" && !dlg && (!$("menu").hidden || !$("card").hidden) && !fsOwnsEsc()) {  // a count's list open with the keys: Esc closes the list first (its own listener)
     e.preventDefault(); e.stopPropagation(); clearTimeout(hoverT);
     const c = $("card"), m = !$("menu").hidden; $(m ? "menu" : "card").hidden = true;
     // the keys go back where they were: to the card button that opened its menu, to the sidebar row that opened the card, else the terminal
     const back = m ? !c.hidden && !cardHover && (menuBack?.isConnected && c.contains(menuBack) ? menuBack : c) : $("tree").contains(cardBack) && !document.body.classList.contains("noside") && cardBack.getClientRects().length && cardBack;  // not a row ⌘B hides
     if (!m) cardBack = null; back ? back.focus() : cur && cur.focus.t.focus(); return }
-  if (e.key === "Escape" && !dlg && !$("find").hidden) { e.preventDefault(); e.stopPropagation(); find(false); return }
+  if (e.key === "Escape" && !dlg && !$("find").hidden && !fsOwnsEsc()) { e.preventDefault(); e.stopPropagation(); find(false); return }
   const free = cur && !editing && $("pal").hidden && $("dlg").hidden;
-  if (cm.on && $("find").hidden && $("pal").hidden && $("dlg").hidden && !e.metaKey) { if (copyModeKey(e)) return }
+  if (cm.on && $("find").hidden && $("pal").hidden && $("dlg").hidden && !e.metaKey && !FS.pop) { if (copyModeKey(e)) return }  // a count's list open has the keys (focus is in it, on its count or nowhere)
   if (free && e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && (e.code === "Space" || e.key === " ")) { e.preventDefault(); e.stopPropagation(); cm.on ? exitCopyMode() : enterCopyMode(cur.focus); return }
   if (free && e.key === "Tab" && e.ctrlKey && !e.metaKey && !e.altKey) { const ws = setTabs(cur); show(ws[(ws.indexOf(cur) + (e.shiftKey ? -1 : 1) + ws.length) % ws.length]); e.preventDefault(); e.stopPropagation(); return }
   if (!e.metaKey || !free) return;
@@ -4323,13 +4335,13 @@ function cmPlaceCursor(p, row, col){
   if (!cm.curEl || cm.curEl.parentElement !== host) { cmHideCursor(); cm.curEl = el("div", "cmcur"); host.append(cm.curEl) }
   Object.assign(cm.curEl.style, {left: (col * cw) + "px", top: (vy * ch) + "px", width: cw + "px", height: ch + "px"});
 }
-function cmRender(){
+function cmRender(stay){  // stay: redraw where the view is, never scroll to the copy cursor
   if (!cm.on || !cm.p) return;
   const t = cm.p.t, b = t.buffer.active, sb = t.getScrollbackLength(), sm = t.selectionManager;
   cm.row = Math.max(0, Math.min(b.length - 1, cm.row));
   cm.col = Math.max(0, Math.min(t.cols - 1, cm.col));
   const top = Math.max(0, sb - Math.floor(t.viewportY || 0));
-  if (cm.row < top || cm.row >= top + t.rows) t.scrollToLine(Math.max(0, Math.min(sb, sb - cm.row + (t.rows >> 1))));
+  if (!stay && (cm.row < top || cm.row >= top + t.rows)) t.scrollToLine(Math.max(0, Math.min(sb, sb - cm.row + (t.rows >> 1))));
   sm.markCurrentSelectionDirty?.();
   if (cm.visual === "line") {
     cmHideCursor();
@@ -4696,10 +4708,7 @@ const FOOT = [["needs", "o", "Needs you", "need you"], ["crashed", "r", "Crashed
 const scanFoot = {at: 0, scanned: 0, skew: 0, err: null, rescanning: false, rescanErr: null};  // at: when trees last came; skew: this Mac's clock less greenlight's host's
 function foot(list = UM.list){
   const f = $("bfoot"), fid = umFocusId(f), um = umMeters(list), S = scanFoot, live = S.at && Date.now() - S.at < 90e3, now = Date.now() / 1000 - S.skew, n = {};
-  for (const w of trees) if (inView(w)) {
-    const state = needsYou(w) ? "needs" : w.parked ? "quiet" : w.state;
-    if (state) n[state] = (n[state] || 0) + 1;
-  }
+  for (const w of trees) if (inView(w)) { const state = footState(w); if (state) n[state] = (n[state] || 0) + 1 }
   const st = el("span", "live" + (live ? "" : S.at ? " off" : " connecting")); st.textContent = live ? "Live" : S.at ? `Last update ${ago(S.at)}` : "Connecting…";
   const hrs = S.scanned ? (now - S.scanned) / 3600 : NaN, sc = el("span", "scan" + (hrs > 2 ? " bad" : hrs > .75 ? " warn" : ""));
   sc.textContent = S.rescanning ? "Refreshing…" : !S.scanned ? "Not scanned yet" : `Scanned ${ago((S.scanned + S.skew) * 1000)}`;
@@ -4715,13 +4724,100 @@ function foot(list = UM.list){
     out.push(e);
   }
   const kids = [...out, ...um ? [um] : []], counts = FOOT.filter(([k]) => n[k]).map(([k, tone, label, short]) => {
-    const s = el("span", `fst k-${tone}` + (["needs", "raised", "crashed"].includes(k) ? " ask" : ""), `${g16("hex")}${n[k]}<span class="lbl"> ${label.toLowerCase()}</span><span class="sh"> ${short || label.toLowerCase()}</span>`);
-    s.title = label; return s });
-  const fSig = kids.map(k => k.outerHTML).join(""), sf = $("sfoot"), sSig = counts.map(k => k.outerHTML).join("");
+    const s = el("button", `fst k-${tone}` + (["needs", "raised", "crashed"].includes(k) ? " ask" : ""), `${g16("hex")}${n[k]}<span class="lbl"> ${label.toLowerCase()}</span><span class="sh"> ${short || label.toLowerCase()}</span>`);
+    Object.assign(s, {type: "button", title: label}); s.dataset.k = k; s.setAttribute("aria-label", `${label}: ${n[k]}`);
+    s.setAttribute("aria-haspopup", "dialog"); s.setAttribute("aria-expanded", String(!!FS.pop && FS.at === k));
+    // its own click closing it: the copy-mode selection again once the click has bubbled past ghostty-web's (which clears it after fsClose redrew it)
+    s.addEventListener("click", () => { const shut = !!FS.pop && FS.at === k; fsToggle(k); if (shut && cm.on) setTimeout(() => cmRender(true)) });
+    return s });
+  const fSig = kids.map(k => k.outerHTML).join(""), sf = $("sfoot"), sSig = counts.map(k => k.outerHTML).join(""), sfid = sf.contains(document.activeElement) ? document.activeElement.dataset.k : null;
   if (f._footSig !== fSig) { f._footSig = fSig; f.replaceChildren(...kids); umRestoreFocus(f, fid) }
-  if (sf._footSig !== sSig) { sf._footSig = sSig; sf.replaceChildren(...counts) }
-  basementFit(); umPlace();
+  if (sf._footSig !== sSig) { sf._footSig = sSig; sf.replaceChildren(...counts); if (sfid) fsFind(sfid)?.focus({preventScroll: true}) }
+  basementFit(); umPlace(); fsFill(); fsPlace();
 }
+// the sidebar's counts open as a usage meter does (one popover above its count, the same look; a click outside, Esc or the count again closes it):
+// that state's workspaces in this window, each with its repo, MR, the lifecycle step and who it's on, and why; a click (or ↵) opens it, its MR ↗ the MR
+const FS = {pop: null, at: "", sig: ""};
+const footState = w => needsYou(w) ? "needs" : w.parked ? "quiet" : w.state;  // one rule for the counts and their lists
+// Esc is the list's while the keys are in it, on its count or nowhere (body): before the card's, the menu's or the find bar's
+const fsOwnsEsc = (ae = document.activeElement) => !!FS.pop && (FS.pop.contains(ae) || ae === document.body || !!ae?.closest?.("#sfoot .fst"));
+const fsFind = k => [...$("sfoot").querySelectorAll(".fst")].find(x => x.dataset.k === k);
+function fsSync(){ $("sfoot").querySelectorAll(".fst").forEach(b => b.setAttribute("aria-expanded", String(!!FS.pop && FS.at === b.dataset.k))) }
+function fsClose(){ if (!FS.pop) return; FS.pop.remove(); FS.pop = null; FS.at = FS.sig = ""; fsSync(); if (cm.on) cmRender(true) }  // a copy-mode selection the count's click cleared (ghostty-web clears any on a click off the canvas) comes back, the view left where it is
+
+// who a row is on and why, as its list says it. dash.py's owner is the scan's next owner; state and why are live (state_of). So a parked
+// workspace waits whatever its owner, one that needs you is on you (with the scan's why when it said needs, else why it was lifted: greenlight
+// asks, its agent waits), and a working agent's is on it. The card's checklist keeps the step's owner: who the lifecycle step belongs to
+function fsSays(w){
+  const k = footState(w);
+  if (k === "quiet" && w.parked) return ["parked", ""];
+  if (k === "working" && w.agent === "working") return [`on ${OWNER_SAY.working}`, w.why || ""];  // state_of: a working agent wins over the scan's next owner
+  if (k === "needs") return ["on you", w.state === "needs" ? w.why || "" : w.agent === "waiting" ? "agent is waiting on your answer" : "greenlight is asking about it"];
+  return [OWNER_SAY[w.owner] ? `on ${OWNER_SAY[w.owner]}` : "", w.why || ""];
+}
+function fsRow(w){
+  const r = umEl("div", "fsrow"), go = umEl("button", "fsgo"), nm = w.name || wsName(w.path), step = w.step ? stepHere(w) : "", [who, why] = fsSays(w), m = w.mr || {};
+  // the step and who it's on first: a long repo name ellipsizes, never them
+  const sub = [step && who ? `${step} · ${who}` : step || who, w.project].filter(Boolean).join(" · ") || w.branch || "";
+  go.type = "button"; r.dataset.ws = w.path;
+  go.append(...[umEl("span", "fsh", umEl("b", "", nm), m.ref ? umEl("span", "fsmr", m.ref) : null),
+    umEl("span", "fssub", sub),
+    why ? umEl("span", "fswhy", why) : null].filter(Boolean));
+  go.title = [`Open ${nm}`, sub, m.title, why].filter(Boolean).join("\n");
+  go.addEventListener("click", () => { fsClose(); openWs(w.path) });
+  r.append(go);
+  if (m.web_url) {
+    const u = umEl("button", "fsurl", dsIcon("external", 12)); u.type = "button"; u.title = `Open ${m.ref || "MR"}`; u.setAttribute("aria-label", u.title);
+    u.addEventListener("click", () => post({cmd: "url", url: m.web_url})); r.append(u);
+  }
+  return r;
+}
+function fsFill(pop = FS.pop){
+  if (!pop) return;
+  const f = FOOT.find(([k]) => k === FS.at), ws = trees.filter(w => inView(w) && footState(w) === FS.at);
+  if (!f || !ws.length) return fsClose();
+  const sig = JSON.stringify(ws.map(w => [w.path, w.name, w.project, w.branch, w.step, w.owner, w.state, w.why, w.parked, w.agent, ASKED.has(w.puck), w.mr?.ref, w.mr?.title, w.mr?.web_url, w.mr?.pipeline]));
+  if (sig === FS.sig) return;
+  const [, tone, label] = f, at = pop.contains(document.activeElement) ? document.activeElement : null, atWs = at?.closest(".fsrow")?.dataset.ws, onUrl = !!at?.classList.contains("fsurl");
+  FS.sig = sig; pop.setAttribute("aria-label", `${label}: ${ws.length} workspace${ws.length === 1 ? "" : "s"}`);
+  const head = umEl("div", `fshd k-${tone}`, dsIcon("hex", 16), umEl("b", "", label), umEl("span", "fsn", String(ws.length)));
+  pop.replaceChildren(head, umEl("div", "fsrows", ...ws.map(fsRow)), umEl("div", "ufoot", "Click a workspace to open it."));
+  if (at) ([...pop.querySelectorAll(".fsrow")].find(r => r.dataset.ws === atWs)?.querySelector(onUrl ? ".fsurl" : ".fsgo") || pop).focus({preventScroll: true});
+}
+function fsPlace(){
+  if (!FS.pop) return;
+  const r = fsFind(FS.at)?.getBoundingClientRect();
+  if (!r || (!r.width && !r.height)) return fsClose();  // its count went (a narrower sidebar keeps only the ones that need you) or the Pipe hid the sidebar
+  const left = Math.max(8, Math.min(r.left, innerWidth - FS.pop.offsetWidth - 8));
+  FS.pop.style.left = left + "px"; FS.pop.style.transformOrigin = `${Math.round(r.left + r.width / 2 - left)}px 100%`;  // grows from its count
+  FS.pop.style.bottom = Math.max(8, innerHeight - r.top + 8) + "px";
+}
+function fsToggle(k){
+  if (FS.pop && FS.at === k) return fsClose();
+  umClose(); FS.at = k; FS.sig = "";
+  if (!FS.pop) {
+    const pop = FS.pop = umEl("div", "umpop fspop"); pop.id = "fspop"; pop.tabIndex = -1; pop.setAttribute("role", "dialog");
+    pop.addEventListener("keydown", e => {  // ↑ ↓ walk the rows
+      if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+      const gos = [...pop.querySelectorAll(".fsgo")], i = gos.indexOf(document.activeElement.closest?.(".fsrow")?.querySelector(".fsgo"));
+      e.preventDefault(); gos[i < 0 ? (e.key === "ArrowDown" ? 0 : gos.length - 1) : Math.max(0, Math.min(gos.length - 1, i + (e.key === "ArrowDown" ? 1 : -1)))]?.focus();
+    });
+    document.body.append(pop);
+  }
+  fsFill(); if (!FS.pop) return;
+  fsPlace(); fsSync(); FS.pop.focus({preventScroll: true});
+}
+addEventListener("pointerdown", e => { if (FS.pop && !e.target?.closest?.("#fspop, #sfoot .fst")) fsClose() }, true);
+// focus landing anywhere else (a dialog, a terminal, Tab on past the rows and round the page) closes it, so no key path leaves it open out of reach
+addEventListener("focusin", e => { if (FS.pop && !e.target?.closest?.("#fspop, #sfoot .fst")) fsClose() }, true);
+addEventListener("click", e => { if (FS.pop && e.target?.closest?.(".um")) fsClose() }, true);  // a usage meter's popover takes its place: a scripted click on a meter (the --uitest driver's) moves neither pointer nor focus
+// Esc is the list's per fsOwnsEsc (keys in it, on its count, or nowhere); a terminal or find bar elsewhere keeps its own Esc
+addEventListener("keydown", e => {
+  const ae = document.activeElement;
+  if (e.key !== "Escape" || !fsOwnsEsc(ae)) return;
+  e.stopPropagation(); e.preventDefault();
+  const at = FS.at; fsClose(); fsFind(at)?.focus();
+}, true);
 let footResizeRaf = 0;
 setInterval(() => { if (!document.hidden && !document.body.classList.contains("paused") && !document.body.classList.contains("noside")) foot() }, 5000);
 addEventListener("resize", () => {
