@@ -5510,6 +5510,28 @@ test("stream rev: a frame with the same rev keeps the board; a restarted stream'
   assert.match(await title(), /Gamma/, "a new stream process's rev 1 is a new signature");
 });
 
+test("tryout's Increase Contrast shot sets the page's real Increase Contrast tokens; its plain shot after drops them", async page => {
+  const {execFileSync} = require("child_process");
+  const KEYS = ["--ds-fg-muted", "--ds-border-subtle", "--ds-border-default", "--ds-ring"];
+  const look = (theme, contrast) => execFileSync("python3", ["-c", "import sys; sys.path.insert(0, sys.argv[1]); import tryout; "
+    + "print(tryout._shot_state_js(sys.argv[2], sys.argv[3] == '1'))", path.join(__dirname, "../scripts"), theme, contrast ? "1" : "0"], {encoding: "utf8"});
+  const read = () => page.evaluate(K => { const cs = getComputedStyle(document.documentElement); return K.map(k => cs.getPropertyValue(k).trim()) }, KEYS);
+  for (const sys of ["light", "dark"]) for (const theme of ["light", "dark"]) {
+    const at = `system ${sys}, theme ${theme}`;
+    await page.emulateMedia({colorScheme: sys, contrast: "more"});
+    assert.equal(await page.evaluate(look(theme, false)), -1, at + ": a plain shot on a Mac with Increase Contrast on is flagged");
+    const real = await read();
+    await page.emulateMedia({colorScheme: sys, contrast: "no-preference"});
+    assert.equal(await page.evaluate(look(theme, false)), 0, at);
+    const plain = await read();
+    assert.notDeepEqual(plain, real, at + ": Increase Contrast changes these tokens");
+    assert.ok(await page.evaluate(look(theme, true)) > 0, at);
+    assert.deepEqual(await read(), real, at + ": the copied rules give the real setting's values");
+    await page.evaluate(look(theme, false));
+    assert.deepEqual(await read(), plain, at + ": the next plain shot drops the copy");
+  }
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

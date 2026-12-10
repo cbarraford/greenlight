@@ -575,13 +575,15 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
         if "screenshot" in argv:
             out_p = Path(argv[argv.index("--out") + 1])
             _make_png(out_p, 2, 2, (5, 6, 7))
-            return subprocess.CompletedProcess(argv, 0, "{}", "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True}), "")
         if "state" in argv:
             return subprocess.CompletedProcess(argv, 0, json.dumps({"jsErrors": []}), "")
         if "resize" in argv:  # the window takes the width asked for
             return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "width": int(argv[argv.index("--width") + 1])}), "")
         if "eval" in argv:  # the page's contrast rules applied (only an Increase Contrast shot reads it)
             return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "result": 3}), "")
+        if "toggleChat" in argv:
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "chatShown": False}), "")
         return subprocess.CompletedProcess(argv, 0, "{}", "")
 
     def fake_group(argv, timeout=None, **kw):
@@ -874,35 +876,41 @@ def test_run_tryout_offloads_mac_gates_override_and_self_host(isolated_env, tmp_
 
 
 def test_theme_shots_wait_for_center_and_never_mislabel_a_clamped_width(tmp_path):
-    """No shot before Center's first snapshot (its "Connecting" page proved nothing); the narrow shot is taken with the chat
-    out (Center's minimum with it in is 801), and a width the window still clamped is reported unproven, never saved under the
-    asked-for size (the 480 shot was the 1280 one again)."""
+    """No shot before Center's first snapshot (its "Connecting" page proved nothing); every shot is taken with the chat
+    out (beside it the page is narrower than the window, and Center's minimum is 801), and a shot whose width, look or
+    capture didn't take is reported unproven, never saved under its name."""
     import tryout
     calls: list[list[str]] = []
 
-    def run(cmd, _cwd, _deadline, _to, *, snap=True, toggles=True):
+    def run(cmd, _cwd, _deadline, _to, *, snap=True, toggles=True, eval_ok=lambda js: True, hc=False, cap_ok=True):
         calls.append(cmd)
         verb = cmd[1]
         if verb == "wait":
             return subprocess.CompletedProcess(cmd, 0 if snap else 1, "{}", "")
         if verb == "action" and "toggleChat" in cmd:
-            return subprocess.CompletedProcess(cmd, 0 if toggles else 1, "{}", "")
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "chatShown": not toggles}), "")
         if verb == "action":
             assert cmd[cmd.index("--window") + 1] == "dashboard"
-            chat_out = toggles and any("toggleChat" in c for c in calls)
             w = int(cmd[cmd.index("--width") + 1])
-            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "width": max(w, 480 if chat_out else 801)}), "")
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "width": max(w, 480)}), "")
         if verb == "eval":
-            applied = contrast_rules if "return css.length" in cmd[-1] and "if (!true)" in cmd[-1] else 0
-            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "result": applied}), "")
+            js = cmd[-1]
+            applied = contrast_rules if "if (!true)" in js else (-1 if hc else 0)
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": eval_ok(js), "result": applied}), "")
         if verb == "screenshot":
-            Path(cmd[cmd.index("--out") + 1]).write_bytes(b"png")
+            out = Path(cmd[cmd.index("--out") + 1])
+            assert not out.exists(), "an earlier run's file is gone before the capture"
+            if cap_ok:
+                out.write_bytes(b"png")
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": cap_ok}), "")
         return subprocess.CompletedProcess(cmd, 0, "{}", "")
 
     contrast_rules = 3
 
     def capture(**kw):
         calls.clear()
+        for old in tmp_path.glob("dashboard-*.png"):
+            old.unlink()
         with mock.patch.object(tryout, "_run_shot_cmd", side_effect=lambda *a: run(*a, **kw)):
             return tryout._capture_theme_shots(["uitest"], "sock", tmp_path, tmp_path, None)
 
@@ -920,25 +928,46 @@ def test_theme_shots_wait_for_center_and_never_mislabel_a_clamped_width(tmp_path
     ]
     assert unp == [], unp
     assert calls[0][1] == "wait" and calls[0][-3] == tryout.CENTER_SNAP_JS
-    toggle_at = next(i for i, c in enumerate(calls) if "toggleChat" in c)
-    widths = [int(c[c.index("--width") + 1]) for c in calls if "--width" in c]
-    assert sum("toggleChat" in c for c in calls) == 1, "the chat goes out once, for the narrow shots only"
-    assert all(int(c[c.index("--width") + 1]) >= tryout.CENTER_CHAT_IN_MIN for c in calls[:toggle_at] if "--width" in c)
-    assert widths[-2:] == [480, 480], "narrow shots come last: the chat never comes back in"
+    assert "toggleChat" in calls[1] and sum("toggleChat" in c for c in calls) == 1, "the chat goes out once, before any shot"
     # each shot sets its whole look: a plain shot after a contrast one drops the copied contrast rules and sets its theme
     evals = [c[-1] for c in calls if c[1] == "eval"]
-    assert len(evals) == 8 and all("getElementById('gl-shot-contrast')?.remove()" in js for js in evals)
-    assert [("if (!true)" in js, 'appearance = "dark"' in js) for js in evals] == [
-        (False, False), (False, True), (True, False), (True, True), (False, False), (False, True), (False, False), (False, True)]
+    assert evals == [tryout._shot_state_js(t, c) for t, c, _, _ in tryout.SHOT_MATRIX]
+    assert all("getElementById('gl-shot-contrast')?.remove()" in js for js in evals)
     # the page's own Increase Contrast rules, keyed on the theme the shot sets, are what the contrast shots copy
     page = (Path(__file__).resolve().parent.parent / "app" / "dashboard.html").read_text()
-    assert re.search(r'@media \(prefers-contrast: more\)\{:root\[data-appearance="dark"\]\{--ds-fg-muted:', page)
+    assert re.search(r'@media \(prefers-contrast: more\)\{:root\[data-appearance="dark"\]\{--ds-fg-muted:[^}]*\}'
+                     r':root\[data-appearance="light"\]\{--ds-fg-muted:', page)
     # the predicate names the page's own binding: a top-level const isn't on window, so window.ui would never be true
     assert re.search(r"^const ui = ", page, re.M) and "window.ui" not in tryout.CENTER_SNAP_JS
 
-    shots, _tel, unp = capture(toggles=False)  # the chat wouldn't go out: the window stays 801 wide
-    assert len(shots) == 6 and unp == ["screenshot light-480x760: the window stayed 801 wide",
-                                       "screenshot dark-480x760: the window stayed 801 wide"], unp
+    shots, _tel, unp = capture(toggles=False)  # the chat wouldn't go out: no shot is the page's own width
+    assert shots == [] and not any("--width" in c for c in calls)
+    assert unp == ["screenshots skipped: the chat pane wouldn't go out (a shot would be the page beside it)"], unp
+
+    # a failed look on the plain shot after a contrast one: it would be the dark contrast page under a light name
+    shots, _tel, unp = capture(eval_ok=lambda js: not ('"light"' in js and "if (!false)" in js))
+    assert [Path(s).name for s in shots] == ["dashboard-dark-1280x820.png", "dashboard-light-contrast-1280x820.png",
+                                             "dashboard-dark-contrast-1280x820.png", "dashboard-dark-900x820.png",
+                                             "dashboard-dark-480x760.png"]
+    assert unp == [f"screenshot light-{s}: its look wasn't set" for s in ("1280x820", "900x820", "480x760")], unp
+
+    shots, _tel, unp = capture(hc=True)  # the Mac has Increase Contrast on: every plain shot would be a contrast one
+    assert [Path(s).name for s in shots] == ["dashboard-light-contrast-1280x820.png", "dashboard-dark-contrast-1280x820.png"]
+    assert len(unp) == 6 and all(u.endswith("the Mac has Increase Contrast on (a plain shot would be a contrast one)") for u in unp)
+
+    stale = [tmp_path / "dashboard-light-1280x820.png", tmp_path / "dashboard-light-contrast-1280x820.png"]
+    for old in stale:  # a rerun's files from before, a capture the app failed (its CLI still exits 0) and a shot never taken
+        old.write_bytes(b"old")
+    calls.clear()
+    with mock.patch.object(tryout, "_run_shot_cmd", side_effect=lambda *a: run(*a, toggles=False)):
+        tryout._capture_theme_shots(["uitest"], "sock", tmp_path, tmp_path, None)
+    assert not any(old.exists() for old in stale), "a run that took no shot leaves none of an earlier run's"
+    for old in stale:
+        old.write_bytes(b"old")
+    with mock.patch.object(tryout, "_run_shot_cmd", side_effect=lambda *a: run(*a, cap_ok=False, eval_ok=lambda js: "if (!true)" not in js)):
+        shots, _tel, unp = tryout._capture_theme_shots(["uitest"], "sock", tmp_path, tmp_path, None)
+    assert shots == [] and not any(old.exists() for old in stale) and len(unp) == 8, unp
+    assert unp[0] == "screenshot light-1280x820: the capture failed" and unp[2] == "screenshot light-contrast-1280x820: its look wasn't set"
 
     contrast_rules = 0  # no contrast rules on the page: a "contrast" shot would be the plain one again
     shots, _tel, unp = capture()

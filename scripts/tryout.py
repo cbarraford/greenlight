@@ -458,9 +458,8 @@ def _run_shot_cmd(
 # Center has its first snapshot. `ui` is dashboard.html's top-level const, never window.ui (a ReferenceError before the
 # page loads is a failed eval: the wait goes on).
 CENTER_SNAP_JS = "Boolean(ui.snap)"
-CENTER_CHAT_IN_MIN = 801  # Center's narrowest with its chat in (App.paneMinWidth): a narrower shot is with the chat out
-# brand/DESIGN.md §13's dashboard matrix: (theme, Increase Contrast, width, height). Narrow shots last: the chat goes out
-# once for them and never comes back in.
+# brand/DESIGN.md §13's dashboard matrix: (theme, Increase Contrast, width, height), all with the chat pane out: the
+# page fills the window then, so a shot's width is the page's (beside the chat, a 900 window's page is ~580).
 SHOT_MATRIX = (
     ("light", False, 1280, 820), ("dark", False, 1280, 820), ("light", True, 1280, 820), ("dark", True, 1280, 820),
     ("light", False, 900, 820), ("dark", False, 900, 820), ("light", False, 480, 760), ("dark", False, 480, 760),
@@ -470,13 +469,14 @@ SHOT_MATRIX = (
 def _shot_state_js(theme: str, contrast: bool) -> str:
     """Set one shot's whole look on the dashboard: its theme and, for an Increase Contrast shot, the page's own
     `prefers-contrast: more` token rules copied out of their media query (JS can't flip the system setting); any
-    earlier shot's copy is removed first. Returns how many contrast rules it applied."""
+    earlier shot's copy is removed first. Returns how many contrast rules it applied, or -1 for a plain shot on a Mac
+    with Increase Contrast on (the page's own rules apply then: it would be a contrast shot)."""
     return (
         "(() => { const r = document.documentElement; "
         "for (const p of [...r.style]) if (p.startsWith('--mc-')) r.style.removeProperty(p); "
         f"r.dataset.appearance = {json.dumps(theme)}; "
         "document.getElementById('gl-shot-contrast')?.remove(); "
-        f"if (!{json.dumps(contrast)}) return 0; "
+        f"if (!{json.dumps(contrast)}) return matchMedia('(prefers-contrast: more)').matches ? -1 : 0; "
         "const css = []; "
         "for (const s of document.styleSheets) for (const m of s.cssRules) "
         "if (m.media && /prefers-contrast:\\s*more/.test(m.media.mediaText) && !/prefers-color-scheme/.test(m.media.mediaText)) "
@@ -487,13 +487,29 @@ def _shot_state_js(theme: str, contrast: bool) -> str:
     )
 
 
-def _eval_count(p: subprocess.CompletedProcess[str]) -> int:
+def _reply(p: subprocess.CompletedProcess[str]) -> dict[str, Any]:
+    """A uitest command's JSON reply, {} when it failed (its CLI exits 0 on an app's `ok: false`: read `ok` too)."""
     try:
-        res = json.loads(p.stdout or "{}")
+        res = json.loads(p.stdout or "{}") if p.returncode == 0 else {}
     except ValueError:
-        return 0
-    n = res.get("result") if isinstance(res, dict) else None
-    return n if isinstance(n, int) and not isinstance(n, bool) else 0
+        return {}
+    return res if isinstance(res, dict) else {}
+
+
+def _shot_gap(r1: subprocess.CompletedProcess[str], r2: subprocess.CompletedProcess[str], w: int, contrast: bool) -> str:
+    """Why a shot's resize (r1) and look (r2) don't prove its name, or "" when they do."""
+    got = _reply(r1).get("width")
+    if got != w:  # the window's minimum clamped it: that shot would be another width's
+        return f"the window stayed {got} wide"
+    look = _reply(r2)
+    n = look.get("result")
+    if look.get("ok") is not True or type(n) is not int:  # the last shot's look would still be on
+        return "its look wasn't set"
+    if n < 0:
+        return "the Mac has Increase Contrast on (a plain shot would be a contrast one)"
+    if contrast and n == 0:  # no contrast rules applied: it would be the plain shot again
+        return "no Increase Contrast rules applied"
+    return ""
 
 
 def _capture_theme_shots(
@@ -502,6 +518,8 @@ def _capture_theme_shots(
     shots: list[str] = []
     tel: dict[str, Any] = {}
     unp: list[str] = []
+    for old in shot_dir.glob("dashboard-*.png"):  # a rerun's files are no proof of this run's shots (--compare-base globs them)
+        old.unlink()
     # Center's first snapshot first: a shot of its "Connecting" page proves nothing about the loaded one
     first = _run_shot_cmd([*prefix, "wait", "--socket", sock, "--target", "dashboard", CENTER_SNAP_JS,
                            "--timeout", "30"], cwd, deadline, 40)
@@ -512,29 +530,26 @@ def _capture_theme_shots(
         return shots, tel, ["screenshots skipped: Center never got its first snapshot"]
     chat_out = False
     for theme, contrast, w, h in SHOT_MATRIX:
-        name = f"{theme}-contrast-{w}x{h}" if contrast else f"{theme}-{w}x{h}"
+        name = f"{theme}{'-contrast' if contrast else ''}-{w}x{h}"
         out_png = shot_dir / f"dashboard-{name}.png"
         try:
-            if w < CENTER_CHAT_IN_MIN and not chat_out:  # as a narrow window has it (narrow shots are last: no toggle back)
+            if not chat_out:  # once, before the first shot: the session ends after (no toggle back)
                 t = _run_shot_cmd([*prefix, "action", "--socket", sock, "toggleChat"], cwd, deadline, 20)
-                chat_out = t is not None and t.returncode == 0
-            r1 = _run_shot_cmd([*prefix, "action", "--socket", sock, "resize", "--window", "dashboard", "--width", str(w), "--height", str(h)],
-                               cwd, deadline, 20)
+                if t is not None and _reply(t).get("chatShown") is not False:
+                    unp.append("screenshots skipped: the chat pane wouldn't go out (a shot would be the page beside it)")
+                    break
+                chat_out = t is not None
+            r1 = None if not chat_out else _run_shot_cmd(
+                [*prefix, "action", "--socket", sock, "resize", "--window", "dashboard", "--width", str(w), "--height", str(h)],
+                cwd, deadline, 20)
             r2 = None if r1 is None else _run_shot_cmd(
                 [*prefix, "eval", "--socket", sock, "--target", "dashboard", _shot_state_js(theme, contrast)], cwd, deadline, 20)
             if r1 is None or r2 is None:
                 tel["budget_exceeded"] = True
                 unp.append("screenshots truncated (tryout budget exhausted)")
                 break
-            try:
-                got = json.loads(r1.stdout or "{}").get("width")
-            except ValueError:
-                got = None
-            if got != w:  # the window's minimum clamped it (the chat still in): that shot would be another width's
-                unp.append(f"screenshot {name}: the window stayed {got} wide")
-                continue
-            if contrast and _eval_count(r2) <= 0:  # no contrast rules applied: it would be the plain shot again
-                unp.append(f"screenshot {name}: no Increase Contrast rules applied")
+            if gap := _shot_gap(r1, r2, w, contrast):
+                unp.append(f"screenshot {name}: {gap}")
                 continue
             time.sleep(0.25)
             cap = _run_shot_cmd([*prefix, "screenshot", "--socket", sock, "--window", "dashboard", "--out", str(out_png)], cwd, deadline, 30)
@@ -542,8 +557,10 @@ def _capture_theme_shots(
                 tel["budget_exceeded"] = True
                 unp.append("screenshots truncated (tryout budget exhausted)")
                 break
-            if cap.returncode == 0 and out_png.is_file():
+            if _reply(cap).get("ok") is True and out_png.is_file():
                 shots.append(str(out_png))
+            else:
+                unp.append(f"screenshot {name}: the capture failed")
         except subprocess.TimeoutExpired:
             if deadline is not None:
                 tel["budget_exceeded"] = True
