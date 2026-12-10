@@ -541,6 +541,8 @@ def state_of(r, blk=None):
         return "crashed", nxt.get("action", "")
     if b := block_of(r, blk):
         return "needs", f"You're blocking: {b['why']}"
+    if nxt["owner"] == "done" and (r.get("mr") or {}).get("state") == "merged":
+        return "done", "goal reached"  # merged, nothing left: the shelf, not a hex, even while an agent finishes its turn (cleanup waits on it)
     if ag["state"] == "working" or nxt["owner"] in ("working", "ci"):
         return "working", "agent working" if ag["state"] == "working" else "CI running"
     if nxt["owner"] == "me":

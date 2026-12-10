@@ -24,6 +24,12 @@ assert dash.state_of(blk_row(owner="ci"), BLK) == ("needs", "You're blocking: 2 
 assert dash.state_of(blk_row(state="merged"), BLK)[0] == "quiet" and dash.state_of(blk_row(owner="ci"))[0] == "working"
 assert dash.state_of(blk_row(step="error"), BLK)[0] == "crashed"
 assert dash.state_of(blk_row(agent="waiting"), BLK) == ("needs", "agent is waiting on your answer")  # its answer box stays
+# merged with nothing left: done (the shelf, not a hex) even while its agent is still mid-turn; a question still needs you,
+# and a merged MR with post-merge steps left, or an open one, stays working while its agent works
+assert dash.state_of(blk_row(state="merged", owner="done", step="done", agent="working")) == ("done", "goal reached")
+assert dash.state_of(blk_row(state="merged", owner="done", step="done", agent="waiting"))[0] == "needs"
+assert dash.state_of(blk_row(state="merged", owner="agent", step="deploy", agent="working"))[0] == "working"
+assert dash.state_of(blk_row(owner="done", step="done", agent="working"))[0] == "working"
 
 v = dash.validate({"puck": {"widget": "files", "props": {}},  # files can't sit in a puck
                    "tiles": [{"widget": "stat", "props": {"value": "1"}}, {"widget": "script", "props": {}},
