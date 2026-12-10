@@ -375,12 +375,13 @@ def haiku(state, qs, c):
         d = json.loads(p.stdout)
     except ValueError:
         err_text = f"{p.stderr}\n{p.stdout}"
-        if harness.fallback_reason(err_text):
+        if harness.fallback_reason(err_text) or _login_failed(err_text):
             return _claude_off(harness, err_text, api_model, retry)
         raise RuntimeError(f"haiku via claude -p: exit {p.returncode} {_login_line(err_text)}") from None
     if d.get("is_error") or not isinstance(d.get("structured_output"), dict):
-        err_text = str(d.get("result") or d.get("subtype") or "")
-        if harness.fallback_reason(err_text):
+        # an answer without its structured output is the model's own prose (a pane's 401 it quotes): never a login or a limit
+        err_text = str(d.get("result") or d.get("subtype") or "") if d.get("is_error") else f"no structured output ({d.get('subtype')})"
+        if harness.fallback_reason(err_text) or _login_failed(err_text):
             return _claude_off(harness, err_text, api_model, retry)
         raise RuntimeError(f"haiku via claude -p: {_login_line(err_text)}")
     harness.clear_limit("claude")
@@ -388,14 +389,15 @@ def haiku(state, qs, c):
 
 
 def _claude_off(harness, err_text, api_model, retry):
-    """claude -p hit a limit or failed its login: retry() asks the next harness. When that can't answer either, a login failure
-    keeps claude's own words, so batch still reads it as one (_login_failed) instead of the next harness's empty reply."""
+    """claude -p hit a limit or failed its login (its own 401 too, which fallback_reason doesn't know): retry() asks the next
+    harness. When that can't answer either, a login failure keeps claude's own words, so batch still reads it as one
+    (_login_failed) instead of the next harness's empty reply."""
     if harness.is_limit_error(err_text):
         harness.record_limit("claude", err_text, model=api_model)
     try:
         return retry()
     except Exception as e:  # a reply that parses but won't validate (ValueError) as well: claude's logout still counts
-        if harness.fallback_reason(err_text) == "auth":
+        if harness.fallback_reason(err_text) == "auth" or _login_failed(err_text):
             raise RuntimeError(f"{e}; claude -p: {_login_line(err_text)}") from None
         raise
 

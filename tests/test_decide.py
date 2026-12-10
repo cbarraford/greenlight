@@ -937,6 +937,45 @@ def test_claude_s_own_401_opens_a_run(outage, out):  # claude -p 2.1.341 on a 40
     assert outage.ask()["provider"] == "local" and decide.auth_state(), out
 
 
+def test_claude_s_own_401_asks_the_next_harness(outage, monkeypatch):  # as its "Please run /login" does
+    asked = []
+    monkeypatch.setattr(harness, "ask", lambda *a, **k: asked.append(k.get("exclude")) or '{"q0": {"p_yes": 0.9}}')
+    outage.reply["out"] = json.dumps({"is_error": True, "api_error_status": 401,
+                                      "result": "Failed to authenticate. API Error: 401 Unauthorized"})
+    assert outage.ask()["provider"] == "haiku" and asked == [("claude",)] and not decide.auth_state()
+
+
+@pytest.mark.parametrize("prose", ["The pane says:\nAPI Error: 401 Unauthorized\nso its agent is logged out.",
+                                   "Not logged in \u00b7 Please run /login, the pane says"])
+def test_a_reply_without_its_structured_output_is_no_login_failure(outage, monkeypatch, prose):
+    # the model answered in prose: a 401 or logout it quotes from the state is the pane's, not System One's
+    asked = []
+    monkeypatch.setattr(harness, "ask", lambda *a, **k: asked.append(1) or "")
+    reply = json.dumps({"is_error": False, "subtype": "success", "result": prose})
+    monkeypatch.setattr(decide.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, reply, ""))
+    assert outage.ask()["provider"] == "local" and not decide.auth_state() and not asked
+
+
+def test_the_tick_command_checks_the_outage_again_at_its_end(outage, monkeypatch, capsys):
+    import orchestrate
+    o = outage
+    o.ask()  # the last tick's failure
+    o.clock[0] += 1800
+
+    def script(name, *a):
+        if name == "greenlight.py":
+            o.ask()  # this tick's own, after its first check
+            return 1, "scan failed"
+        return 0, ""
+
+    monkeypatch.setattr(orchestrate, "script", script)
+    monkeypatch.setattr(sys, "argv", ["orchestrate.py", "tick", "--json"])
+    with pytest.raises(SystemExit):
+        orchestrate.main()
+    phases = json.loads(capsys.readouterr().out)["phases"]
+    assert phases["auth"]["did"] is None and phases["auth_end"]["did"] == "pinged" and len(o.sent) == 1
+
+
 def test_a_logout_survives_a_fallback_reply_that_wont_validate(outage, monkeypatch):
     monkeypatch.setattr(harness, "ask", lambda *a, **k: '{"q0": {"p_yes": 1e999}}')  # parses, then fails validation
     assert outage.ask()["provider"] == "local" and decide.auth_state()
