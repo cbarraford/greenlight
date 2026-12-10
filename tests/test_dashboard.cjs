@@ -4331,6 +4331,57 @@ test("requestPage(true) tracks monotonic req IDs across both arrival orders, hun
   assert.deepEqual(await page.evaluate(() => ui.page.resp.facts.history), []);
 });
 
+test("a page opens quick: a stale reply paints the cached layout and asks the designer once; a reopen paints the last reply (stale-while-revalidate)", async page => {
+  await page.evaluate(s => window.mc.update(s), SNAP);
+  const tile = (title, value) => ({tiles: [{widget: "stat", title, props: {value}}]});
+  await page.evaluate(() => openPage("plan-a"));
+  let sent = await posts(page, "page");
+  assert.deepEqual(sent.map(m => [m.quick, m.fresh]), [[true, false]], "an open asks for the facts without the designer");
+  // stale: the facts and the cached layout show at once, and one follow-up without quick goes for the new layout
+  await page.evaluate(r => window.mc.page({name: "plan-a", req: r, stale: true, designed: 1000, facts: {history: [], mark: "quick"}, layout: {tiles: [{widget: "stat", title: "Cached", props: {value: "OLD"}}]}}), sent[0].req);
+  sent = await posts(page, "page");
+  assert.equal(sent.length, 2);
+  assert.deepEqual([sent[1].quick, sent[1].fresh], [false, false]);
+  assert.ok(sent[1].req > sent[0].req);
+  assert.equal(await page.evaluate(() => ui.page.loading), true, "the designer is still running");
+  assert.match(await page.textContent(".ins"), /updating…/);
+  assert.match(await page.textContent(".ins"), /Cached.*OLD/);
+  // the designer's reply replaces it and asks nothing more
+  await page.evaluate(([r, L]) => window.mc.page({name: "plan-a", req: r, designed: 2000, facts: {history: []}, layout: L}), [sent[1].req, tile("Picked", "NEW")]);
+  assert.equal((await posts(page, "page")).length, 2, "a reply that isn't stale asks for nothing");
+  assert.equal(await page.evaluate(() => ui.page.loading), false);
+  assert.match(await page.textContent(".ins"), /Picked.*NEW/);
+  assert.doesNotMatch(await page.textContent(".ins"), /updating…/);
+
+  // a reopen paints the workspace's last reply before any new one comes; the new open's resp is still its own
+  await page.evaluate(() => { closePage(); openPage("plan-a") });
+  assert.equal(await page.evaluate(() => ui.page.resp), null);
+  assert.match(await page.textContent(".ins"), /Picked.*NEW/);
+  // another workspace has no memo: ghost tiles
+  await page.evaluate(() => { closePage(); openPage("plan-b") });
+  assert.equal(await page.$$eval(".ins .tile.ghost", els => els.length), 3);
+
+  // a stale miss (nothing cached): the facts show, the Insights stay ghosts until the designer answers
+  sent = await posts(page, "page");
+  await page.evaluate(r => window.mc.page({name: "plan-b", req: r, stale: true, facts: {history: [], mark: "quick"}}), sent.at(-1).req);
+  assert.equal(await page.$$eval(".ins .tile.ghost", els => els.length), 3);
+  assert.equal(await page.evaluate(() => ui.page.resp.facts.mark), "quick");
+  // the follow-up fails: the facts already shown stay, with the error
+  sent = await posts(page, "page");
+  assert.equal(sent.at(-1).quick, false);
+  await page.evaluate(r => window.mc.page({name: "plan-b", req: r, error: "couldn't load this page"}), sent.at(-1).req);
+  assert.equal(await page.evaluate(() => ui.page.resp.facts.mark), "quick");
+  assert.match(await page.textContent(".ins"), /couldn't load this page/);
+  assert.equal((await posts(page, "page")).length, sent.length, "an error asks for nothing more");
+  // an error reply is never a reopen's memo
+  await page.evaluate(() => { closePage(); openPage("plan-b") });
+  assert.equal(await page.evaluate(() => ui.page.prev && ui.page.prev.error), undefined);
+
+  // the Refresh button asks the designer straight away, as before
+  await page.evaluate(() => requestPage(true));
+  assert.deepEqual([(await posts(page, "page")).at(-1).quick, (await posts(page, "page")).at(-1).fresh], [false, true]);
+});
+
 test("widget renderers (bar, stack, grid, steps, meter, spark) handle normal, zero, NaN, and XSS inputs (TEST-ADD-11)", async page => {
   const xss = '<img src=x onerror="window.__w_xss=1">';
   const res = await page.evaluate(xss => {

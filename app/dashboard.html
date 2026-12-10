@@ -2946,10 +2946,10 @@ function agentPanel(p){
 function insights(r){
   const head = (sub, ...kids) => h("div", {class:"shd"}, h("h2", {class:"sect"}, "Insights"), sub ? h("small", {}, sub) : null, h("span", {style:"flex-grow:1"}), ...kids);
   const redo = h("button", {class:"btn ico", onclick: () => requestPage(true), title:"Ask the designer to pick again", "aria-label":"Refresh insights"}, ui.page.loading ? h("span", {class:"spin", style:"width:11px;height:11px"}) : icon("refresh", 14));
-  if (!r) return h("section", {class:"ins"}, head("picking for this workspace…"), h("div", {class:"tiles"}, [0, 1, 2].map(() => h("article", {class:"tile ghost"}))));
+  if (!r || (r.stale && !r.layout)) return h("section", {class:"ins"}, head("picking for this workspace…"), h("div", {class:"tiles"}, [0, 1, 2].map(() => h("article", {class:"tile ghost"}))));
   const L = r.layout || {}, tiles = arr(L.tiles).map(x => [x, widget(x, false)]).filter(x => x[1]).slice(0, 3), wide = L.wide && widget(L.wide, false);
   const when = r.designed ? "picked " + new Date(r.designed * 1000).toLocaleTimeString([], {hour:"numeric", minute:"2-digit"}) : "";
-  return h("section", {class:"ins"}, head(r.error ? r.error : tiles.length || wide ? when : "nothing worth adding right now", redo),
+  return h("section", {class:"ins"}, head(r.error ? r.error : r.stale ? "updating…" : tiles.length || wide ? when : "nothing worth adding right now", redo),
     tiles.length ? h("div", {class:"tiles"}, tiles.map(([x, el]) => h("article", {class:"tile"}, x.title ? h("h3", {}, short(x.title, 40)) : null, el))) : null,
     wide ? h("article", {class:"tile wide"}, L.wide.title ? h("h3", {}, short(L.wide.title, 40)) : null, wide) : null);
 }
@@ -3063,7 +3063,7 @@ function activity(r){
 function renderPage(main){
   const p = ui.snap.pucks.find(x => x.name === ui.page.name);
   if (!p) { main.append(h("div", {class:"empty"}, "This workspace was deleted or archived.")); return }
-  const r = ui.page.resp, ml = (r && r.facts.mr_live) || {}, st = p.asked ? p.was : p.state, wait = asking(p), box = wait || chatOn(p), mr = p.mr || {};  // box: a chat shows while the agent replies
+  const r = pageResp(), ml = (r && r.facts.mr_live) || {}, st = p.asked ? p.was : p.state, wait = asking(p), box = wait || chatOn(p), mr = p.mr || {};  // box: a chat shows while the agent replies
   const t = mrTitle(p), m = t.match(/^(\w+(?:\([^)]*\))?!?):\s+(.+)$/);
   const pill = wait ? ["Needs you", "wait"] : st === "crashed" ? ["Crashed", "red"] : st === "done" ? ["Done", "green"]
     : p.agent.state === "working" ? [DOING[p.step] || STEP_NAMES[p.step] || p.step, "blue"] : [STATE[st].label, st === "raised" ? "yellow" : st === "quiet" ? "purple" : "blue"];
@@ -4709,21 +4709,24 @@ function render(){
 
 /* ---------- pages ---------- */
 function sigOf(p){ return p ? [p.was || p.state, p.step, p.owner, p.agent.state].join("|") : "" }  // a lift isn't a reason to re-fetch the page
+const PAGE_MEMO = new Map(), PAGE_MEMO_MAX = 24;  // each workspace's last good reply: a reopen paints it while the new one comes
+function pageMemo(resp){ PAGE_MEMO.delete(resp.name); PAGE_MEMO.set(resp.name, resp); if (PAGE_MEMO.size > PAGE_MEMO_MAX) PAGE_MEMO.delete(PAGE_MEMO.keys().next().value) }
+function pageResp(){ return ui.page.resp || ui.page.prev }  // this open's reply, else the workspace's last one (stale until it comes)
 function openPage(name){
   if (!shows("hex")) return post({cmd: "openPage", name});  // the workspaces live in another window: open it there
   if (ui.stats) statsOpen(false);
   hideCard();  // ↵ on a ringed hex: its hover card mustn't sit over the page (and eat the first Esc)
-  ui.page = {name, resp: null, loading: false, req: 0, sig: sigOf(ui.snap.pucks.find(x => x.name === name)), back: ringNow()};
+  ui.page = {name, resp: null, prev: PAGE_MEMO.get(name) || null, loading: false, req: 0, sig: sigOf(ui.snap.pucks.find(x => x.name === name)), back: ringNow()};
   document.getElementById("main").scrollTop = 0;
   requestPage(false);
 }
-function requestPage(fresh){
+function requestPage(fresh, quick = !fresh){  // quick: the facts without waiting on the designer; a stale layout asks again (mc.page)
   if (!ui.page) return;
   const req = requestPage.seq = (requestPage.seq || 0) + 1;
   ui.page.loading = true;
   ui.page.req = req;
-  if (fresh) ui.page.resp = null;
-  post({cmd: "page", name: ui.page.name, fresh, req});
+  if (fresh) ui.page.resp = ui.page.prev = null;
+  post({cmd: "page", name: ui.page.name, fresh, quick, req});
   render();
 }
 function closePage(){ const back = ui.page && ui.page.back; ui.page = null; render(); ringBack(back) }  // Esc from a page opened off the ring: the ring comes back
@@ -6070,8 +6073,10 @@ window.mc = {
       return;
     }
     ui.page.loading = false;
-    if (resp.error && !resp.facts) { ui.page.resp = {facts: {history: []}, error: resp.error}; render(); return }
+    if (resp.error && !resp.facts) { ui.page.resp = {facts: (pageResp() || {}).facts || {history: []}, error: resp.error}; render(); return }  // a failed follow-up keeps the facts already shown
     ui.page.resp = resp;
+    if (!resp.error && resp.facts) pageMemo(resp);
+    if (resp.stale && !resp.error) { requestPage(false, false); return }  // the facts are in; now the designer, behind the cached layout
     render();
   },
 };
