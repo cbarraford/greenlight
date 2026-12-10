@@ -1066,7 +1066,7 @@ test("full send twins: a hand-over goes to the copy working on the PR, never a p
   const parkedFirst = {...parkedMac, state: "needs"};  // the stack sorts the more urgent first: the parked twin before its working one
   for (const [how, mac, want] of [["click", {}, ["devbox", "local"]], ["drop", {}, ["devbox", "local"]], ["click", parkedMac, ["devbox"]], ["drop", parkedMac, ["devbox"]],
     ["click", parkedFirst, ["devbox"]], ["drop", parkedFirst, ["devbox"]]]) {
-    await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; ui.task.done = null; window.__posts = []; ui.showParked = true; mc.update(s); render() }, {...twins(false, false, "", {mr: {iid: 441, ref: "#441", title: "Gamma"}, ...mac}), scanned: ++scans});
+    await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; ui.toast.done = null; window.__posts = []; ui.showParked = true; mc.update(s); render() }, {...twins(false, false, "", {mr: {iid: 441, ref: "#441", title: "Gamma"}, ...mac}), scanned: ++scans});
     assert.deepEqual(await page.evaluate(() => dkAt(document.querySelector("#main .fan .hub")).members.map(p => p._runHost)), mac.state === "needs" ? ["local", "devbox"] : ["devbox", "local"], "the stack's order isn't the case's");
     if (how === "click") await page.click("#main .fan .hub", {modifiers: ["Meta"]}); else { await fsDrag(page, "#main .fan .hub"); await page.mouse.up() }
     assert.deepEqual((await posts(page, "fullsend")).map(m => m.host).sort(), want, `a ${how} on the twins' stack (${mac.hidden ? `one parked, ${mac.state}` : "both working"}) went to the wrong copies`);
