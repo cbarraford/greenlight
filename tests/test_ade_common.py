@@ -161,6 +161,10 @@ def test_codex_hooks_prompt_names_risk_and_offers_only_manual_choices():
     assert sheet["kind"] == "menu" and sheet["question"] == message
     assert [(o["key"], o["label"]) for o in sheet["options"]] == list(zip(("1", "2", "3"), ask["options"]))
     assert "suggest" not in sheet and "choice" not in sheet
+    older_list = ["• Ran earlier command", "  1. Earlier result", "  2. Another result", ""] + CODEX_HOOKS
+    with mock.patch.object(dash, "waiting_term", return_value=({"path": ""}, ag, "%7", {"tail": older_list})):
+        sheet = dash.ask_user("ws")
+    assert [(o["key"], o["label"]) for o in sheet["options"]] == list(zip(("1", "2", "3"), ask["options"]))
 
 
 def test_codex_hooks_menu_survives_wrapped_choice():
@@ -170,6 +174,9 @@ def test_codex_hooks_menu_survives_wrapped_choice():
     assert ask["options"] == ["Review hooks", "Trust all and continue", "Continue without trusting (hooks won't run)"]
     assert ade_common.screen_state(narrow)["state"] == "waiting_for_user"
     assert ade_common.prompt_ask(narrow + ["› Ask Codex to do anything"]) is None
+    wrapped_count = CODEX_HOOKS[:1] + ["  3 hooks are new or", "  changed.", *CODEX_HOOKS[2:]]
+    assert ade_common.prompt_ask(wrapped_count)["count"] == 3
+    assert "3 new or changed hooks" in greenlight.prompt_text({"asking": ade_common.prompt_ask(wrapped_count)})
 
 
 def test_answered_or_unrelated_screens_are_not_prompts():

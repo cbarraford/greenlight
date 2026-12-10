@@ -2497,16 +2497,17 @@ def ask_user(name, model=None, effort="low", fallbacks=None, suggest=False):
     if ag.get("state") == "done":
         return {"name": name, "question": q[-4000:], "kind": "prompt", "options": []}
     plan = isinstance(asking, dict) and asking.get("kind") == "plan"
+    hooks = isinstance(asking, dict) and asking.get("kind") == "hooks" and asking.get("options") == list(ade_common.HOOK_OPTIONS)
     if plan:  # a plan's own numbered steps sit above its approval menu: only the rows under the question are options
         i = max((i for i, x in enumerate(tail) if (m := MENU_RE.match(ade_common.plain(str(x)))) and m[1] == "1"), default=0)
         tail = ["─" * rule_width(tail)] + tail[i:]  # from its own "1.", the last one; the rule keeps the pane's width (a wrapped label)
-    opts = menu(tail)
+    opts = [(str(i), label) for i, label in enumerate(asking["options"], 1)] if hooks else menu(tail)
     if opts:  # "Type something." (2.1.339: "Type something else") needs a second, typed step in the picker; that one is answered in the workspace
-        pq, det = picker(tail)
+        pq, det = ("", {}) if hooks else picker(tail)
         key = chat_key(opts)  # not an answer: the page offers it as a chat about the question (answer(chat=True)),
         chat = key if ag.get("stateStartedAt") and "lastAssistantMessage" in ag else None  # an ADE that says when a turn ends and what was said (not herdr, basement)
         qs = pending_questions(w.get("path") or "", ag.get("agentType"))
-        return {"name": name, "question": (ask_q if plan else pq or ask_q or q)[-4000:], "kind": "menu", "chat": chat, "said": q[-4000:] if chat else "",  # said: in a chat, its reply
+        return {"name": name, "question": (ask_q if plan or hooks else pq or ask_q or q)[-4000:], "kind": "menu", "chat": chat, "said": q[-4000:] if chat else "",  # said: in a chat, its reply
                 "questions": qs if _on_screen(qs, tail) else [],
                 "options": [{"key": k, "label": l[:200], "detail": det.get(k, "")[:400]} for k, l in opts if not TYPE_RE.fullmatch(l) and k != key]}
     if ask_q or not q:  # a permission prompt names its command, never the narration before it (nor replies made from that)
