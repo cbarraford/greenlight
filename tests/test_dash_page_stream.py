@@ -197,6 +197,24 @@ def test_page_change_without_a_layout_is_a_miss(gl_home):
     assert dash.page_change({"v": dash.PAGE_V, "key": "x", "layout": LAYOUT, "parts": parts[:3]}, s, parts) == ("stale", "unknown")
 
 
+def test_a_deployed_entry_with_only_a_sig_stays_current_until_its_puck_moves(gl_home):
+    """Pages cached before `parts` and page_key are {v, sig, designed, layout}: one whose sig still matches the puck's whole
+    sig is a hit (and `built`), so the upgrade redesigns nothing until that workspace moves; then only a layout field moving
+    redesigns it, once, under the new key."""
+    _cache_file().parent.mkdir(parents=True, exist_ok=True)
+    _cache_file().write_text(json.dumps({"v": dash.PAGE_V, "sig": dash.sig(_puck()), "designed": 5, "layout": LAYOUT}))
+    k, parts = dash.page_key(_puck()), dash.page_parts(_puck())
+    assert dash.page_change(dash.cached_page("ws"), k, parts, whole=dash.sig(_puck())) == ("hit", None)
+    assert dash.page_change(dash.cached_page("ws"), k, parts)[0] == "stale"  # no whole sig given: not known current
+    out, calls, ev = _page(_puck())
+    assert calls == 0 and ev["op"] == "hit" and out["designed"] == 5
+    out, calls, ev = _page(_puck(step="review"))
+    assert calls == 1 and (ev["op"], ev["changed"]) == ("stale", "unknown")
+    assert json.loads(_cache_file().read_text())["key"] == dash.page_key(_puck(step="review"))
+    _, calls, _ = _page(_puck(step="review", state="working", agent={"state": "working"}))
+    assert calls == 0
+
+
 def test_an_entry_from_before_the_page_key_is_read_through_its_sig_parts(gl_home):
     """A layout cached under the whole sig (SIG_FIELDS parts, no key) stays current when only the agent or owner moved since,
     so the upgrade doesn't redesign every page at once; one whose step moved is stale, and says so."""
@@ -388,11 +406,20 @@ def test_a_cancelled_rpc_still_writes_the_layout(gl_home, tmp_path):
 
 
 def test_the_design_guard_restores_the_signal_handlers(gl_home):
+    """Held while designing, back after; and the model's CLI (a child) still dies on a stop: SIG_IGN would pass on to it."""
     import signal
+    import subprocess
     before = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP)
     seen = []
-    _page(_puck(), design=lambda f, **kw: seen.append(signal.getsignal(signal.SIGTERM)) or LAYOUT)
-    assert seen == [signal.SIG_IGN] and (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP)) == before
+
+    def design(f, **kw):
+        child = subprocess.run([sys.executable, "-c", "import signal; print(int(signal.getsignal(signal.SIGTERM)), int(signal.getsignal(signal.SIGHUP)))"],
+                               capture_output=True, text=True, check=True)
+        seen.append((signal.getsignal(signal.SIGTERM), child.stdout.split()))
+        return LAYOUT
+    _page(_puck(), design=design)
+    assert seen == [(dash._hold_signal, [str(int(signal.SIG_DFL))] * 2)]
+    assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP)) == before
 
 
 def test_snapshot_built_holds_across_an_agent_turn(gl_home):
@@ -407,6 +434,8 @@ def test_snapshot_built_holds_across_an_agent_turn(gl_home):
         return dash.snapshot(live={"w1": (w, {"state": state})})["pucks"][0]
     idle = puck("done")
     assert idle["built"] is False
+    dash._write_json(_cache_file(), {"v": dash.PAGE_V, "sig": idle["sig"], "designed": 5, "layout": LAYOUT})  # as deployed
+    assert puck("done")["built"] is True
     dash._write_json(_cache_file(), {"v": dash.PAGE_V, "key": dash.page_key(idle), "parts": dash.page_parts(idle), "layout": LAYOUT})
     assert puck("done")["built"] is True
     busy = puck("working")

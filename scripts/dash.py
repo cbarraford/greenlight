@@ -963,7 +963,7 @@ def snapshot(full=False, live=None):  # full: the agent's whole last message (pa
         pucks[-1]["moves"] = moves(r, blk, card=card, attempts=att)  # the hex card's smart button, the same as the Basement card's
         pucks[-1]["sig"] = sig(pucks[-1])
         # its page layout is current (page_key: an agent's turn leaves it so); else the app queues a build
-        pucks[-1]["built"] = page_change(page, page_key(pucks[-1]), page_parts(pucks[-1]))[0] == "hit"
+        pucks[-1]["built"] = page_change(page, page_key(pucks[-1]), page_parts(pucks[-1]), whole=pucks[-1]["sig"])[0] == "hit"
         # the hover card's button, written ahead (the app runs `suggest` for a puck whose state moved); None until then
         pucks[-1]["advice"] = advice(r, attempts=att)  # None: the suggestion's advice line stands in
         pucks[-1].update(suggestion_fields(r["name"], r, att, pucks[-1]["advice"], blk, pucks[-1]["sig"]))
@@ -2797,11 +2797,19 @@ def _cached_parts(cached):
     return [old[i] for i in _PAGE_OF_SIG] if len(old) == len(SIG_FIELDS) else None
 
 
-def page_change(cached, key, parts, fresh=False):
+def _legacy_hit(cached, parts, whole):
+    """An entry from before page_key is current: its parts, projected, are this puck's; or, kept with no parts at all (as
+    every page was before the `page` span), its sig is the puck's whole sig (whole), the rule it was written under."""
+    old = _cached_parts(cached)
+    return old == parts if old is not None else whole is not None and cached.get("sig") == whole
+
+
+def page_change(cached, key, parts, fresh=False, whole=None):
     """Why page() would design again, as (op, changed): ("hit", None) when the cached layout is current; ("miss", "none") with
     no layout cached; else ("stale", what moved): the PAGE_FIELDS that did, joined by + in that order, "v" for a new PAGE_V,
-    "fresh" when asked to, "unknown" for an entry whose parts aren't known. key: page_key() of the puck parts is of."""
-    if not fresh and cached.get("v") == PAGE_V and (cached.get("key") == key if "key" in cached else _cached_parts(cached) == parts):
+    "fresh" when asked to, "unknown" for an entry whose parts aren't known. key: page_key() of the puck parts is of; whole:
+    its sig(), for an entry from before page_key (_legacy_hit)."""
+    if not fresh and cached.get("v") == PAGE_V and (cached.get("key") == key if "key" in cached else _legacy_hit(cached, parts, whole)):
         return "hit", None
     if not isinstance(cached.get("layout"), dict):
         return "miss", "none"
@@ -2852,6 +2860,11 @@ def _cached_page_dict(name):
     return c if isinstance(c, dict) else {}
 
 
+def _hold_signal(signum, frame):
+    """_outlive_cancel's handler: drops the signal. A handler, not SIG_IGN: an ignored signal stays ignored
+    across exec, so the model's CLI would outlive a real stop; a caught one goes back to the default in the child."""
+
+
 @contextlib.contextmanager
 def _outlive_cancel():
     """The design and its cache write outlive the app cancelling this RPC. A newer page post from the same window terminates
@@ -2861,7 +2874,7 @@ def _outlive_cancel():
     if threading.current_thread() is not threading.main_thread():
         yield
         return
-    old = {n: signal.signal(n, signal.SIG_IGN) for n in (signal.SIGTERM, signal.SIGHUP)}
+    old = {n: signal.signal(n, _hold_signal) for n in (signal.SIGTERM, signal.SIGHUP)}
     try:
         yield
     finally:
@@ -2882,7 +2895,7 @@ def _redesign(name, f, at, fresh, sp, designer):
             sp["result"] = "busy"
             return cached
         newer = isinstance(cached.get("at"), int | float) and cached["at"] > at and isinstance(cached.get("layout"), dict)
-        if not fresh and (newer or page_change(cached, key, parts)[0] == "hit"):
+        if not fresh and (newer or page_change(cached, key, parts, whole=sig(f["puck"]))[0] == "hit"):
             sp["result"] = "shared"
             return cached
         t = time.monotonic()
@@ -2908,7 +2921,7 @@ def page(name, fresh=False, quick=False, **designer):
         f = facts(name)
         sp["facts_secs"] = time.monotonic() - t
         cached = _cached_page_dict(name)
-        sp["op"], sp["changed"] = page_change(cached, page_key(f["puck"]), page_parts(f["puck"]), fresh)
+        sp["op"], sp["changed"] = page_change(cached, page_key(f["puck"]), page_parts(f["puck"]), fresh, whole=sig(f["puck"]))
         stale = sp["op"] != "hit" and quick
         if stale:
             sp["result"] = "deferred"
