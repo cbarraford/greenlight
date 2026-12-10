@@ -379,7 +379,7 @@ def haiku(state, qs, c):
         if isinstance(d.get("structured_output"), dict):
             harness.clear_limit("claude")
             return haiku_parse(qs, keys, d["structured_output"])
-        # the model's own prose: never a login or a limit, whatever pane's 401 or logout it quotes
+        # an answer in prose: never a login or a limit, whatever 401 or logout it quotes from a pane
         raise RuntimeError(f"haiku via claude -p: no structured output ({d.get('subtype')})")
     err_text = str(d.get("result") or d.get("subtype") or "") if isinstance(d, dict) else f"{p.stderr}\n{p.stdout}"
     if harness.is_limit_error(err_text) or _login_failed(err_text):  # _login_failed: fallback_reason's logins, and claude's own 401

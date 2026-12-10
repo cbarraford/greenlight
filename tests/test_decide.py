@@ -940,6 +940,7 @@ def test_claude_s_own_401_opens_a_run(outage, out):  # claude -p 2.1.341 on a 40
 @pytest.mark.parametrize("out", [
     json.dumps({"is_error": True, "api_error_status": 401, "result": "Failed to authenticate. API Error: 401 Unauthorized"}),
     ("", "Failed to authenticate. API Error: 401 Unauthorized\n"),  # stdout that isn't JSON
+    ("[]", "Failed to authenticate. API Error: 401 Unauthorized\n"),  # JSON, but not an object: no .get to crash on
 ])
 def test_claude_s_own_401_asks_the_next_harness(outage, monkeypatch, out):  # as its "Please run /login" does
     asked = []
