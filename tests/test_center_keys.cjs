@@ -248,18 +248,26 @@ test("shortcuts stay out of inputs, textareas, contenteditable and open dialogs"
   await page.keyboard.press("?"); assert.equal(await page.$(".kdlg"), null, "? opened over Open projects");
 });
 
-test("over a workspace page a dialog still keeps b and g: they'd act on the page's workspace", async page => {
-  await list(page); await page.keyboard.press("j"); await page.keyboard.press("Enter");  // auth-login's page: the keys' workspace even with focus elsewhere
+test("over a workspace page a dialog still keeps b, a and g: they'd act on the page's workspace", async page => {
+  const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+  await page.evaluate(([s, png]) => mc.update({...s, pucks: s.pucks.map((p, i) => i ? p : {...p, mr: {iid: 42, ref: "#42", forge: "github", title: "Login", state: "opened",
+    verify: {verdict: "pass", phase: "pass", summary: "ok", thumbs: [{label: "home", data_uri: png}]}}})}), [SNAP, png]);
+  await list(page); await page.keyboard.press("j"); await page.keyboard.press("Enter");  // auth-login's page: the keys' workspace wherever the focus is
   assert.equal(await page.evaluate(() => focusedWs()), "auth-login", "Enter didn't open the page");
+  // [Basement posts, a sheet or goal dialog opened, the focus still where the dialog left it: in it, or (dlg null) on the body]
+  const acted = async dlg => [(await posts(page, "basement")).length, !!(await page.$(".sheetbg, #kgoal")),
+    await page.evaluate(d => d ? !!document.activeElement.closest(d) : document.activeElement === document.body, dlg)];
+  await page.click("#main .vthumb"); await page.waitForSelector(".vzoom");  // the page's verification screenshot, zoomed
+  for (const k of ["b", "a", "g"]) { await page.keyboard.press(k); assert.deepEqual(await acted(".vzoom"), [0, false, true], `${k} acted over the screenshot zoom`) }
+  await page.keyboard.press("Escape"); assert.equal(!!(await page.$(".vzoom")), false, "Esc didn't close the zoom");
   await page.keyboard.press("?"); assert.ok(await page.$(".kdlg"), "? didn't open over the page");
-  await page.keyboard.press("b"); await page.keyboard.press("g");
-  assert.deepEqual([(await posts(page, "basement")).length, !!(await page.$("#kgoal"))], [0, false], "b or g acted over the shortcuts sheet");
-  await page.keyboard.press("Escape");
-  await page.evaluate(() => statsOpen(true)); assert.ok(await page.$("#stats .sheet"), "the Stats sheet didn't open");  // the bar's Stats button is the board's
-  await page.keyboard.press("b"); await page.keyboard.press("g");
-  assert.deepEqual([(await posts(page, "basement")).length, !!(await page.$(".kdlg"))], [0, false], "b or g acted over Stats");
+  for (const k of ["b", "a"]) { await page.keyboard.press(k); assert.deepEqual(await acted(".kdlg"), [0, false, true], `${k} acted over the shortcuts sheet`) }  // g: goalSheet won't open over a .kdlg anyway
   await page.keyboard.press("Escape");
   await page.keyboard.press("b"); assert.deepEqual((await posts(page, "basement")).map(m => m.path), ["/w/auth-login"], "b didn't act once the dialogs closed");
+  // Open projects (⌘⇧N) over the page, the focus outside its form (a click on its scrim): only inDialog() holds the keys
+  await page.evaluate(() => mc.pickProjects([{id: "p1", name: "Acme", repos: ["widgets"], color: "#3b82f6"}], null, true));
+  await page.evaluate(() => document.activeElement.blur());
+  for (const k of ["b", "a", "g"]) { await page.keyboard.press(k); assert.deepEqual(await acted(null), [1, false, true], `${k} acted over Open projects`) }
 });
 
 test("? toggles a calm shortcuts sheet: it lists only Center's keys, traps the focus and gives it back", async page => {
