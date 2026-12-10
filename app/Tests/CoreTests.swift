@@ -2167,9 +2167,11 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     // paneCmd's long run, for real: a login shell, then tmux where it's on PATH (else that shell), evals it byte for byte past tmux's
     // 16 KB command line, prints runMark and leaves no temp file; onto the live session again it saves nothing. Its own tmux socket,
     // no pane recorder (its hooks name the real socket and home), killed after through a login shell as the pane found tmux.
-    // paneCmd puts its file in $TMPDIR, or /tmp.
+    // paneCmd puts its file in $TMPDIR, or /tmp: here the check's own, so another run's or the app's files never count. The
+    // pane's interactive zsh reads an empty ZDOTDIR (a $SHELL that isn't zsh still reads its own rc), not the runner's dotfiles: on the CI Mac oh-my-zsh's due update
+    // (prompt mode) took its lock and waited on "update? [Y/n]" in the pane's silent tty, so the run never ran (2026-12-10).
     do {
-        let tmp = ProcessInfo.processInfo.environment["TMPDIR"].map { $0.isEmpty ? "/tmp" : $0 } ?? "/tmp", dir = NSTemporaryDirectory() + "gl-unit-run-\(getpid())", out = dir + "/got"
+        let dir = NSTemporaryDirectory() + "gl-unit-run-\(getpid())", out = dir + "/got", tmp = dir + "/tmp", zdot = dir + "/zdot"
         let sock = "tmux -L \(shellQuote("gl-unit-run-\(getpid())")) -f /dev/null"
         let login = { (cmd: String) -> Int32 in
             let p = Process(); p.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh")
@@ -2181,14 +2183,16 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             return p.terminationStatus
         }
         _ = login("\(sock) kill-server 2>/dev/null"); try? FileManager.default.removeItem(atPath: dir)  // a killed earlier run with this pid
-        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        for d in [tmp, zdot] { try? FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true) }
+        FileManager.default.createFile(atPath: zdot + "/.zshrc", contents: Data())  // none at all: zsh's new-user menu waits on a key
         let prompt = String(repeating: "it's \"q\" $HOME `x` \\ #S #{session_name} → ;\n\t", count: 400)
         let run = "printf %s \(shellQuote(prompt)) > \(shellQuote(out))", mark = "\u{1b}]6973;greenlight-run\u{07}"
         let leftovers = { (try? FileManager.default.contentsOfDirectory(atPath: tmp))?.filter { $0.hasPrefix("greenlight-run.") }.count ?? 0 }
-        let before = leftovers(), hasTmux = login("command -v tmux") == 0
+        let hasTmux = login("command -v tmux") == 0
         let full = delegate.paneCmd(session: "gl-unit-run", cwd: dir, on: "local", run: run)
-        let cmd = full.replacingOccurrences(of: " \\; " + App.paneRecorderHooks().joined(separator: " \\; "), with: "").replacingOccurrences(of: App.tmux, with: sock)
-        let hermetic = !cmd.contains("pane_log.py") && !cmd.contains(App.tmux) && cmd.count < full.count  // else it runs nothing
+        let bare = full.replacingOccurrences(of: " \\; " + App.paneRecorderHooks().joined(separator: " \\; "), with: "").replacingOccurrences(of: App.tmux, with: sock)
+        let cmd = "export TMPDIR=\(shellQuote(tmp)) ZDOTDIR=\(shellQuote(zdot)); " + bare  // this sh (its mktemp), tmux's server and every zsh it starts inherit both
+        let hermetic = !bare.contains("pane_log.py") && !bare.contains(App.tmux) && bare.count < full.count  // else it runs nothing
         check("pane: the long-run check's command has its own tmux socket and no pane recorder", hermetic)
         func launch(until done: @escaping (String) -> Bool) -> String {
             let p = Pty(); var shown = Data()
@@ -2203,12 +2207,12 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         let first = hermetic ? launch { _ in FileManager.default.fileExists(atPath: out) } : "", got = try? String(contentsOfFile: out, encoding: .utf8)
         let viaTmux = first.contains(tmuxMark)
         check("pane: a long run reaches its shell whole (\(prompt.utf8.count) bytes, \(viaTmux ? "via tmux" : "no tmux")), runMark printed, no temp file left",
-              hermetic && viaTmux == hasTmux && got == prompt && first.contains(mark) && leftovers() == before)
+              hermetic && viaTmux == hasTmux && got == prompt && first.contains(mark) && leftovers() == 0)
         if viaTmux {
             try? FileManager.default.removeItem(atPath: out)
             let again = launch { $0.contains(tmuxMark) }  // tmux, not this shell, has it: a broken live branch would exec the brief here
             check("pane: a run onto its live session (a reconnect that raced the mark) is marked, not run again, and saves no file",
-                  again.contains(mark) && again.contains(tmuxMark) && !FileManager.default.fileExists(atPath: out) && leftovers() == before)
+                  again.contains(mark) && again.contains(tmuxMark) && !FileManager.default.fileExists(atPath: out) && leftovers() == 0)
             // the server this pane started has tmux_server.NOFILE open files, not the app's 256 (it never lowers a higher one)
             _ = login("\(sock) run-shell 'ulimit -n' > \(shellQuote(dir + "/lim"))")
             let lim = (try? String(contentsOfFile: dir + "/lim", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -2226,7 +2230,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             RunLoop.main.run(until: Date() + 0.5); p.stop()
             check("pane: a deaf tmux server (ensure rc 3) gets a plain shell that says why: no second server, no tmux or run mark, run not run",
                   deaf != cmd && said() && [1, 127].contains(login("\(sock) has-session 2>/dev/null"))
-                  && !text().contains(tmuxMark) && !text().contains(mark) && !FileManager.default.fileExists(atPath: out) && leftovers() == before)
+                  && !text().contains(tmuxMark) && !text().contains(mark) && !FileManager.default.fileExists(atPath: out) && leftovers() == 0)
             _ = login("\(sock) kill-server 2>/dev/null")
         }
         _ = login("rm -f \"${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/gl-unit-run-\(getpid())\"")  // then its socket, which tmux leaves
