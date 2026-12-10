@@ -1030,11 +1030,10 @@ function ownBlocks(t){
   };
 }
 
-// a pane out of sight stops drawing too, not only a hidden tab's (showOnly): ⌘⇧↵ zoom hides a tab's other panes, and puts them
-// back, with no show(). ghostty-web would draw them every frame anyway, and each keystroke and its echo queued behind it. The
-// observer switches the loop through drawLoop, so a pane back in sight redraws every row, what was written meanwhile too. It
-// reports after a frame's layout, a frame too late, and only on a change: each change we make calls inSight() itself, and the
-// observer is the catch-all for any way in or out of sight that doesn't.
+// a pane out of sight stops drawing too, not only a hidden tab's (showOnly): ⌘⇧↵ zoom hides a tab's other panes, and ghostty-web
+// would draw them every frame anyway, each keystroke and its echo queued behind it. The page's own changes switch the loops
+// themselves (inSight), so a pane back in sight draws in the next frame. This observer is the catch-all for a way in or out of
+// sight that doesn't: it reports a frame late and only on a change, but a pane hidden and missed would otherwise draw forever.
 const offscreen = new IntersectionObserver(es => es.forEach(({target: {_p: p}, isIntersecting: on}) => drawLoop(p, on)));
 function idleOffscreen(p, host){ host._p = p; offscreen.observe(host) }
 
@@ -1447,10 +1446,14 @@ function drawLoop(p, on){
   t.renderer.render(t.wasmTerm, true, t.viewportY, t, t.scrollbarOpacity);  // every row: what was written while hidden, a new size or theme
   t.startRenderLoop();
 }
-// switch a tab's loops in sync with what a change put in or out of sight (a tab switch, ⌘⇧↵, a focus move under zoom, which a
-// close of the zoomed pane or ⌘D makes, the app's split that ends a zoom), so it draws in the very next frame; the observer alone wakes a pane a frame late, and a zoomed tab's others, hidden
-// all along, never report at all on its show
-function inSight(tab){ const z = tab.r.classList.contains("zoom"); paneOf(tab).forEach(p => drawLoop(p, !tab.r.hidden && (!z || p === tab.focus))) }
+// match a tab's loops to what's in sight now, so a pane back in sight draws in the very next frame. Every change that moves a pane
+// in or out of sight calls it: a tab switch (show), ⌘⇧↵ (zoomPane), a focus move under zoom (focusPane: ⌘], a banner, closing
+// the zoomed pane), a split that ends a zoom. It sets the focused pane's `on` itself, which the zoom CSS shows: render() skips
+// that mid-rename, and a stale one would leave the pane in sight stopped and the one drawn hidden.
+function inSight(tab){
+  const z = tab.r.classList.contains("zoom");
+  paneOf(tab).forEach(p => { p.box.classList.toggle("on", p === tab.focus); drawLoop(p, !tab.r.hidden && (!z || p === tab.focus)) });
+}
 function histDrop(tab){ for (const a of [hist.back, hist.fwd]) a.splice(0, a.length, ...a.filter(t => t !== tab)) }  // a closed tab leaves both lists
 function show(tab, fitted = false){
   if (tab !== cur) { $("find").hidden = true; $("fres").hidden = true; if (cm.on) exitCopyMode() }
