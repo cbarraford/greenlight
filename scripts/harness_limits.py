@@ -1,5 +1,6 @@
 """Provider rate-limit cooldowns, usage-cap inspection, and fallback-spec parsing."""
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -224,11 +225,8 @@ def _capped_usage_reset(name: str, model: str | None, now: float) -> tuple[bool,
 def is_capped(name: str, model: str | None = None, now: float | None = None) -> str | None:
     """Return 'cooldown' or 'usage_cap' if provider `name` is currently known to be capped, else None."""
     t = time.time() if now is None else now
-    rec = _load_limits().get(name)
-    if isinstance(rec, dict):
-        until = rec.get("until")
-        if isinstance(until, int | float) and not isinstance(until, bool) and until > t:
-            return "cooldown"
+    if recorded_until(name, t) is not None:
+        return "cooldown"
     capped, _ = _capped_usage_reset(name, model, t)
     return "usage_cap" if capped else None
 
@@ -243,13 +241,38 @@ def parse_reset_in(text: str | None, now: float) -> float | None:
     return now + min(secs, MAX_KNOWN_RESET) if secs > 0 else None
 
 
+def _limit_until(name: str, text: str, model: str | None, t: float) -> float:
+    _, reset = _capped_usage_reset(name, model, t)
+    named = parse_reset_in(text, t)
+    return named if named else min(reset, t + MAX_COOLDOWN) if reset and reset > t else t + LIMIT_COOLDOWN
+
+
+def note_screen_limit(name: str, text: str, printed: float | None = None, now: float | None = None) -> float:
+    """Record the limit an agent's screen shows (the scan reads the same screen every tick) and return its end. The
+    countdown runs from `printed` (when the line was output) when known. The screen is remembered by a hash of its
+    limit text: the same screen read again with no output time is the limit already recorded, never a fresh one
+    after its reset. A recorded limit is never shortened (another path may know a later reset)."""
+    t = time.time() if now is None else now
+    seen = hashlib.sha256(text.encode()).hexdigest()[:12]
+    until = _limit_until(name, text, None, printed or t)
+    with contextlib.suppress(OSError), _limits_lock():
+        limits = _load_limits(use_cache=False)
+        rec: dict[str, Any] = limits.get(name) or {}
+        old = rec.get("until")
+        old = float(old) if isinstance(old, int | float) and not isinstance(old, bool) else 0.0
+        if rec.get("seen") == seen and not printed:
+            return old
+        limits[name] = {**rec, "until": int(max(until, old if old > t else 0)), "at": int(t), "reason": "rate_limit", "seen": seen}
+        _save_limits(limits)
+        return float(limits[name]["until"])
+    return until
+
+
 def record_limit(name: str, text: str = "", model: str | None = None, now: float | None = None) -> float:
     """Record a runtime rate/usage limit cooldown for provider `name` and return its expiry epoch. A reset the message
     names itself holds until then (a quota out for days stays out for days); else usage.json's, capped at an hour."""
     t = time.time() if now is None else now
-    _, reset = _capped_usage_reset(name, model, t)
-    named = parse_reset_in(text, t)
-    until = named if named else min(reset, t + MAX_COOLDOWN) if reset and reset > t else t + LIMIT_COOLDOWN
+    until = _limit_until(name, text, model, t)
     with contextlib.suppress(OSError), _limits_lock():
         limits = _load_limits(use_cache=False)
         limits[name] = {"until": int(until), "at": int(t), "reason": "rate_limit"}
@@ -316,17 +339,11 @@ def clear_limit(name: str) -> None:
 def limits_status(now: float | None = None) -> dict[str, dict[str, Any]]:
     """Current cap/cooldown status per harness (for `harness.py limits`)."""
     t = time.time() if now is None else now
-    stored = _load_limits()
     out: dict[str, dict[str, Any]] = {}
     for name in KNOWN_HARNESSES:
         reason = is_capped(name, now=t)
-        rec = stored.get(name) if isinstance(stored.get(name), dict) else None
-        raw_until = rec.get("until") if rec else None
-        until = int(raw_until) if isinstance(raw_until, int | float) and not isinstance(raw_until, bool) and raw_until > t else None
-        _, usage_reset = _capped_usage_reset(name, None, t)
-        if usage_reset and (until is None or usage_reset > until):
-            until = int(usage_reset)
-        out[name] = {"capped": reason is not None, "reason": reason, "until": until}
+        until = cap_until(name, None, t)
+        out[name] = {"capped": reason is not None, "reason": reason, "until": int(until) if until else None}
     return out
 
 

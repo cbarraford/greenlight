@@ -350,13 +350,13 @@ def fork(r, card):
     ci = ci_mark(r).get("ci")
     # a CI fix that re-ran its jobs keeps the head: a re-run that failed again is new, not a repeat (MAX_SAME_STEP still bounds it)
     same = [d for d in card["dispatches"] if d.get("sig") == s and not (ci and d.get("ci") and d["ci"] != ci)
-            and not ws_state.died_on_quota(d, r)]  # a run that ran out of quota proved nothing about the situation
+            and not ws_state.died_on_quota(d, r, card["dispatches"])]  # a run that ran out of quota proved nothing about the situation
     nxt_agent = r["next"].get("agent")
     if same and "out of tokens" in r["next"]["action"] and nxt_agent and nxt_agent not in {d["agent"] for d in same}:
         return None  # the agent we sent hit its limit mid-task: the next one takes it (SKILL.md), no judgment needed
     if same:
         return f"a {same[0]['agent']} dispatch for this same situation ({s}) didn't move it"
-    if sum(d.get("step") == step and not ws_state.moved_on(d, r, card["dispatches"]) and not ws_state.died_on_quota(d, r)
+    if sum(d.get("step") == step and not ws_state.moved_on(d, r, card["dispatches"]) and not ws_state.died_on_quota(d, r, card["dispatches"])
            for d in card["dispatches"]) >= MAX_SAME_STEP - 1:
         return f"{MAX_SAME_STEP - 1} dispatches for step {step} haven't passed it"
     return None
@@ -726,7 +726,8 @@ LAST_LAUNCH: dict[str, str] = {}  # the model and effort the last dispatch() lau
 
 def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(), peers=()):
     """Launch an agent; on a usage limit the next routed candidate takes the task, with the card and a handoff note. A
-    candidate over its quota_throttle_pct headroom is skipped. Returns (agent or None, error)."""
+    candidate a known limit holds (provider-limits.json, usage.json) or over its quota_throttle_pct headroom is skipped;
+    with none left it's rejected. Returns (agent or None, error)."""
     LAST_LAUNCH.clear()
     order = route_order(r, card, first, exhausted)
     pick = prompt_pick(r)
@@ -1846,7 +1847,7 @@ def phase_cards(rows):
                     c["failed_approaches"] = ws_state.push(c["failed_approaches"], f"{d['agent']} dispatch for {d['step']} "
                                                            f"({time.strftime('%m-%d %H:%M', time.localtime(d['ts']))}) ended with the step unchanged: {r['next']['action'][:160]}")
                     latest["judged"] = True
-                    if ws_state.died_on_quota(latest, r):
+                    if ws_state.died_on_quota(latest, r, c["dispatches"]):
                         latest["quota"] = True  # kept: after the reset its run still proved nothing about the situation
                     ws_state.save(c)
         if t:

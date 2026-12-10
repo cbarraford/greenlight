@@ -75,6 +75,22 @@ assert abs(harness_limits.cap_until("agy") - want) < 2
 greenlight.note_limit("codex", ["try again in 3 days", "", "You've hit your usage limit.", "› "], int(time.time() * 1000))
 assert harness_limits.cap_until("codex") - time.time() < harness_limits.MAX_COOLDOWN + 5  # the old "3 days" above the limit line isn't its reset
 harness_limits.clear_limit("codex")
+# round 2: a screen with no countdown, read long after it was printed, never shortens a live limit another path recorded
+harness_limits.record_limit("claude", "", now=time.time())  # e.g. chat's fallback: 5 min from now
+live = harness_limits.cap_until("claude")
+greenlight.note_limit("claude", ["5-hour limit reached ∙ resets 3pm", "> "], int((time.time() - 1200) * 1000))
+assert harness_limits.cap_until("claude") == live, (harness_limits.cap_until("claude"), live)
+harness_limits.clear_limit("claude")
+# round 2: no output time (herdr, a quiet Basement pane): once its reset passes, the same old screen isn't a fresh limit
+t0 = time.time()
+first = harness_limits.note_screen_limit("pi", AGY_SCREEN[2], now=t0)
+assert abs(first - (t0 + 58 * 3600 + 32 * 60 + 9)) < 2
+after = first + 60
+assert harness_limits.note_screen_limit("pi", AGY_SCREEN[2], now=after) == first  # the same screen: still the old limit
+assert harness_limits.recorded_until("pi", after) is None and harness_limits.cap_until("pi", now=after) is None
+second = harness_limits.note_screen_limit("pi", "⚠ Individual quota reached. Resets in 2h.", now=after)  # a new hit: recorded
+assert abs(second - (after + 7200)) < 2
+harness_limits.clear_limit("pi")
 assert harness.is_capped("agy") == "cooldown" and harness.is_capped("claude") is None
 usage(claude=time.time() + 3600)  # claude out too: codex takes it
 with mock.patch.object(greenlight, "orca", return_value={"terminal": {"tail": AGY_SCREEN}}):
@@ -149,6 +165,16 @@ card["dispatches"] = [{"sig": s, "agent": "agy", "step": "ci_green", "ts": old, 
 usage(agy=time.time() + 56 * 3600)
 assert orchestrate.fork(quiet, card) == f"a agy dispatch for this same situation ({s}) didn't move it"
 assert ws_state.stage_attempts(card, quiet)["stuck"]
+# round 2: while the handoff names agy, only agy's latest run is excused; its older real failures still count
+card["dispatches"] = [{"sig": s, "agent": "agy", "step": "ci_green", "ts": old + 60, "sha": "abc"},
+                      {"sig": s, "agent": "agy", "step": "ci_green", "ts": old, "sha": "abc", "judged": True}]
+reset()
+assert orchestrate.fork(handoff, card) is None  # claude hasn't tried this situation: the handoff goes (the rule before this change)
+assert ws_state.stage_attempts(card, handoff)["stuck"]  # but agy's older real failure is counted
+claude_tried = card["dispatches"] + [{"sig": s, "agent": "claude", "step": "ci_green", "ts": old - 60, "sha": "abc", "judged": True}]
+assert orchestrate.fork(handoff, {**card, "dispatches": claude_tried}) == f"a agy dispatch for this same situation ({s}) didn't move it"
+card["dispatches"] = card["dispatches"][:1]
+assert orchestrate.fork(handoff, card) is None and not ws_state.stage_attempts(card, handoff)["stuck"]
 # MAX_SAME_STEP: quota deaths on earlier commits don't use up the step's tries
 card["dispatches"] = [{"sig": f"ci_green@{c}", "sha": c, "agent": "agy", "step": "ci_green", "ts": i, "quota": True} for i, c in enumerate("xyz")]
 assert orchestrate.fork(quiet, card) is None
