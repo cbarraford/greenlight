@@ -3121,17 +3121,29 @@ test("full send: a heading that wraps never squeezes the rows under their least:
   assert.deepEqual(page._errs, []);
 });
 
-test("full send: wide, with the log dragged to the top, the first group's head and a whole first row still show, whatever the group: mixed, one lifecycle, Goal only, a step off it", async page => {
+test("full send: wide, with the log dragged to the top, the first group's head and a whole first row still show, whatever the group: mixed, one lifecycle, Goal only, a step off it; ↓ and ↑ keep every row whole", async page => {
   await resizeTo(page, 1300, 600);
-  const s = fsStageSnap(), only = (...ns) => ({...s, ts: ++ts, pucks: s.pucks.filter(p => ns.includes(p.name))}); let ts = 10;
+  let ts = 10; const s = fsStageSnap(), only = (...ns) => ({...s, ts: ++ts, pucks: s.pucks.filter(p => ns.includes(p.name))});
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
   const grip = await page.locator("#fs-grip").boundingBox(), x = grip.x + grip.width / 2;
   await page.mouse.move(x, grip.y + grip.height / 2); await page.mouse.down(); await page.mouse.move(x, 200, {steps: 4}); await page.mouse.move(x, 0, {steps: 4}); await page.mouse.up();
   for (const [what, snap] of [["mixed lifecycles (Needs you)", s], ["one lifecycle, with its columns", only("box-ci", "box-merge")], ["Goal only", only("box-goal")], ["a step off its lifecycle, under columns", only("mac-odd")]]) {
     const g = await page.evaluate(s => { mc.update(s); const r = q => document.querySelector(q).getBoundingClientRect(), tw = r(".fstw"), row = r(".fsrow");
-      return {rows: tw.height, head: r(".fsgh").height, row: row.height, over: Math.round(row.bottom - tw.bottom)} }, snap);
+      return {rows: tw.height, head: r(".fsgh").height, row: row.height, over: Math.round(row.bottom - tw.bottom), headTop: r(".fsgh").top - tw.top, under: Math.round(r(".fsgh").bottom - row.top)} }, snap);
+    assert.ok(Math.abs(g.rows - 94) <= .5, `${what}: the drag never took the rows down to their least: ${JSON.stringify(g)}`);
     assert.ok(g.over <= .5, `${what}: the first row is cut off under the log: ${JSON.stringify(g)}`);
+    assert.ok(g.headTop >= -.5 && g.under <= .5, `${what}: the group's head is hidden or over the first row: ${JSON.stringify(g)}`);
   }
+  // the keys walk every row down and back up: each one lands whole, under its sticky head and above the log (scroll-padding-top over .fstw's least)
+  await page.evaluate(s => mc.update({...s, ts: 99}), s); await page.focus(".fsrow");
+  const n = await page.locator(".fsrow").count(), seen = [];
+  const at = () => page.evaluate(() => { const r = el => el.getBoundingClientRect(), tw = r(document.querySelector(".fstw")), f = document.activeElement, row = r(f), hd = r(f.closest(".fssec").querySelector(".fsgh"));
+    return {name: f.dataset.fs, over: Math.round(row.bottom - tw.bottom), under: Math.round(Math.max(tw.top, hd.bottom) - row.top)} });
+  for (const k of [...Array(n - 1).fill("ArrowDown"), ...Array(n - 1).fill("ArrowUp")]) {
+    await page.keyboard.press(k); const g = await at(); seen.push(g.name);
+    assert.ok(g.over <= .5 && g.under <= .5, `${k} left ${g.name} cut off: ${JSON.stringify(g)}`);
+  }
+  assert.equal(new Set(seen).size, n, "the keys never reached every row");
   assert.deepEqual(page._errs, []);
 });
 

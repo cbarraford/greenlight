@@ -521,7 +521,7 @@ main.fsmode{overflow:hidden}
 .fshead .fschip{margin-left:auto}
 .fstw{flex:1 0 94px;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:var(--sp-4)}  /* 94: what FS_TOP leaves the rows under a one-line heading, a group's tallest head (34, wide, with its columns) and its tallest row (58, a step off its lifecycle) with the gap between. A heading that wraps never takes them under it: from there the log gives up the lines */
 .fssec{display:flex;flex-direction:column;gap:2px}
-.fssec h3{margin:0;font:var(--ds-type-label);color:var(--ds-fg-muted)}  /* no margin: a head and a whole row fit the rows' least, .fstw's 94 */
+.fssec h3{margin:0;font:var(--ds-type-label);color:var(--ds-fg-muted)}  /* no margin: counted in .fstw's 94 */
 .fsgb{display:flex;flex-direction:column;gap:2px} .fsgb[hidden]{display:none}
 .fsgt{display:inline-flex;align-items:center;gap:var(--sp-1);max-width:100%;min-width:0;height:var(--ds-layout-control-height-sm);padding:0 var(--sp-2) 0 var(--sp-1);border:0;border-radius:var(--ds-radius-sm);background:none;font:inherit;color:inherit;cursor:default}  /* a section header (§10.8): chevron, label, count */
 .fsgt:hover{background:var(--ds-element-hover)} .fsgt:focus-visible{outline:none;box-shadow:var(--ds-ring)}
@@ -557,7 +557,7 @@ main.fsmode{overflow:hidden}
   .fsrow,.fsgh{grid-template-columns:16px minmax(128px,220px) minmax(min(calc(var(--fsn) * 32px),340px),calc(var(--fsn) * 48px)) minmax(120px,1fr) 32px 128px}
   .fsgh{display:grid;gap:var(--sp-4);align-items:end;padding:0 var(--sp-2) var(--sp-1);position:sticky;top:0;z-index:1;background:var(--ds-bg-canvas)}
   .fssec .fsgh h3{grid-column:1 / 3;display:flex;margin:0;min-width:0}
-  .fstw{scroll-padding-top:var(--ds-space-48)}  /* the tallest group head (~34px) plus room: a row focused from below stops under its sticky head, not beneath it */
+  .fstw{scroll-padding-top:calc(var(--ds-space-32) + var(--ds-space-4))}  /* 36: the tallest group head (34) and the gap. A row focused from below stops under its sticky head, not beneath it, and at .fstw's 94 the tallest row (58) still fits whole under that */
   .fscols{grid-column:3;display:grid;grid-template-columns:repeat(var(--fsn),minmax(0,1fr))}
   .fscols span{display:flex;flex-direction:column;align-items:center;gap:2px;min-width:0;padding:0 var(--ds-space-2)}
   .fscols b{max-width:100%;font:var(--ds-type-caption);color:var(--ds-fg-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -2912,7 +2912,7 @@ function fsStages(ps){  // [{key, title, rows}]: needs you on top, then the life
     .sort((a, b) => rank(a.key) - rank(b.key) || (a.key < b.key ? -1 : 1));  // steps nobody lists by name: the snapshot's order never moves a group
 }
 function fsStageOf(name){ const p = fsPucks().find(q => q.name === name); return p ? fsStage(p) : "" }
-function fsKeysFor(name){ const r = document.getElementById("fs-" + cssId(name)), k = !r && fsStageOf(name); return r || (k ? document.getElementById("fsgt-" + cssId(k)) : null) }  // its row, else (a fold or the search hides it) its group's header
+function fsKeysFor(name){ const r = document.getElementById("fs-" + cssId(name)); if (r) return r; const k = fsStageOf(name); return k ? document.getElementById("fsgt-" + cssId(k)) : null }  // its row, else (a fold or the search hides it) its group's header
 const fsFoldSave = () => localSet("fsFold", JSON.stringify([...ui.fsFold]));
 function fsFold(key){  // fold a group shut, or open it again: kept through refreshes and relaunches
   if (ui.fsFold.has(key)) ui.fsFold.delete(key); else ui.fsFold.add(key);
@@ -2929,7 +2929,7 @@ function fsGroup(g){  // one stage's rows. One lifecycle among them: its steps h
       icon(shut ? "chevron-right" : "chevron-down", 14), h("b", {}, g.title), h("span", {class: "fsgc" + (g.key === "needs" ? " asks" : ""), title: `${c} workspace${c === 1 ? "" : "s"}`}, String(c)))),
       one && n && !shut ? h("div", {class: "fscols", "aria-hidden": "true"}, steps.map((k, j) => h("span", {title: STEP_GOALS[k] || fsCol(k)}, h("b", {}, fsCol(k)), h("i", {}, at[j] ? String(at[j]) : "")))) : null,
       shut ? null : h("span", {class: "fsghn", "aria-hidden": "true"}, "Now")),
-    h("div", {id: "fsgb-" + id, class: "fsgb", hidden: shut}, shut ? null : xs.map((p, i) => fsRow(p, !i && g.key === "needs"))));
+    h("div", {id: "fsgb-" + id, class: "fsgb", hidden: shut}, shut ? null : xs.map((p, i) => fsRow(p, !i && g.key === "needs"))));  // the first that needs you holds the view's one primary (§10.7)
 }
 function fsRow(p, primary){
   const sel = ui.fsSel === p.name, {steps, n, done, cur, off} = fsCur(p), g = fsGlyph(p), now = fsNow(p);
@@ -2960,7 +2960,7 @@ function fsLogToggle(e){  // in place, not a re-render: the button keeps the key
   b.setAttribute("aria-expanded", String(open)); b.title = fsTip(b.querySelector("span").textContent, open); b.querySelector(".ic").replaceWith(icon(open ? "chevron-down" : "chevron-up", 16));
   if (open && ui.fsPb && ui.fsPb[0] === k) pb.scrollTop = ui.fsPb[1];
 }
-const FS_MIN = 120, FS_TOP = 178;  // px: the log's least height, and the rows' least above it (.fslog's clamp says the same)
+const FS_MIN = 120, FS_TOP = 178;  // px: the log's least height, and the rows' least above it: .fsmain's 84 (padding 16, heading 28, gap 16, padding 24) over .fstw's 94 (.fslog's clamp says the same)
 function fsSetH(px){  // the log's height, bounded by the view now; in ui and localStorage, so a refresh mid-drag or a reload keeps it
   const v = document.querySelector(".fsv"), l = v?.querySelector(".fslog"); if (!l) return;
   ui.fsH = Math.round(Math.max(FS_MIN, Math.min(px, v.clientHeight - FS_TOP)));
@@ -3035,7 +3035,7 @@ function renderFullSend(main){
   }
   main.append(h("div", {class: "fsv", "data-k": `${ui.fsSel || ""}\n${ui.fsFilter}`},
     h("div", {class: "fsmain"}, head, h("div", {class: "fstw"},
-      gs.map(fsGroup),  // the first that needs you holds the view's one primary (§10.7)
+      gs.map(g => fsGroup(g)),
       ps.length ? null : h("p", {class: "fsnone"}, "Nothing matches the search"))),
     fsPanel(all)));
 }
@@ -6142,7 +6142,7 @@ document.addEventListener("keydown", e => {
   else if (e.key === "Escape" && ui.answering) closeAnswer();
   else if (e.key === "Escape" && ui.page && document.activeElement?.closest?.("#main .gldiff, #main .wgoal")) document.activeElement.blur();  // a note or the goal: Esc leaves the field, not the page
   else if (e.key === "Escape" && ui.page) closePage();
-  else if (e.key === "Escape" && ui.view === "fullsend" && ui.fsSel && !ui.page) { const n = ui.fsSel; ui.fsSel = null; renderMain(); fsKeysFor(n)?.focus({preventScroll: true}) }  // hidden: its group's header
+  else if (e.key === "Escape" && ui.view === "fullsend" && ui.fsSel && !ui.page) { const n = ui.fsSel; ui.fsSel = null; renderMain(); fsKeysFor(n)?.focus({preventScroll: true}) }  // its row, or its group's header when a fold or the search hides it
   else if (e.key === "Escape" && ui.drill && ui.view !== "fullsend") drill(null);  // the drill is the Overview's: hidden behind Full send, Esc leaves it be
   else if (e.key === "Escape" && navName(document.activeElement)) document.activeElement.blur();  // j/k's ring goes
   else if (e.key === "/" && !ui.page && !ui.stats && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { const i = document.getElementById("q"); if (i) { e.preventDefault(); i.focus() } }
