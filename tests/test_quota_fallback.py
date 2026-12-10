@@ -52,16 +52,29 @@ assert harness_limits.parse_reset_in("Try again in 2 days 3 hours", 0) == 51 * 3
 assert harness_limits.parse_reset_in("resets in 45 minutes", 0) == 45 * 60
 assert harness_limits.parse_reset_in("5-hour limit reached ∙ resets 3pm", 0) is None  # a clock time: usage.json or the 5 min default
 assert harness_limits.parse_reset_in("resets in 400 days", 0) == harness_limits.MAX_KNOWN_RESET
+assert harness_limits.parse_reset_in("Your quota will reset after 2h30m.", 0) == 2.5 * 3600
 
 # ---- the scan records what it saw, and hands off to an agent with quota
 reset()
-terms = {"w": [{"handle": "term-1", "agentIdentity": "agy", "tabId": "t", "leafId": "l", "lastOutputAt": 1}]}
+printed = time.time() - 2 * 3600  # the line came out two hours before this scan
+terms = {"w": [{"handle": "term-1", "agentIdentity": "antigravity", "tabId": "t", "leafId": "l", "lastOutputAt": int(printed * 1000)}]}
 with mock.patch.object(greenlight, "orca", return_value={"terminal": {"tail": AGY_SCREEN}}):
     w = {"id": "w", "next": {"owner": "agent", "action": "Fix CI"}, "agent": {"state": "done", "type": "agy", "pane_key": "t:l", "last": ""}}
     greenlight.agent_overlay(w, terms)
 assert w["next"]["agent"] == "claude" and "[agy out of tokens: dispatch with claude]" in w["next"]["action"], w["next"]
 until = harness_limits.cap_until("agy")
-assert until and abs(until - (time.time() + 58 * 3600 + 32 * 60 + 9)) < 60, until  # the screen's 58h, not the 1 h cap
+want = printed + 58 * 3600 + 32 * 60 + 9  # the screen's 58h from when it was printed: not the 1 h cap, not from the scan
+assert until and abs(until - want) < 2, (until, want)
+for _ in range(3):  # the same screen on later scans: the reset stays put
+    with mock.patch.object(greenlight, "orca", return_value={"terminal": {"tail": AGY_SCREEN}}):
+        greenlight.agent_overlay({"id": "w", "next": {"owner": "agent", "action": "Fix CI"},
+                                  "agent": {"state": "done", "type": "agy", "pane_key": "t:l", "last": ""}}, terms)
+assert abs(harness_limits.cap_until("agy") - want) < 2
+greenlight.note_limit("antigravity", ["⚠ Individual quota reached. Resets in 1h."])  # no output time: the recorded limit is kept
+assert abs(harness_limits.cap_until("agy") - want) < 2
+greenlight.note_limit("codex", ["try again in 3 days", "", "You've hit your usage limit.", "› "], int(time.time() * 1000))
+assert harness_limits.cap_until("codex") - time.time() < harness_limits.MAX_COOLDOWN + 5  # the old "3 days" above the limit line isn't its reset
+harness_limits.clear_limit("codex")
 assert harness.is_capped("agy") == "cooldown" and harness.is_capped("claude") is None
 usage(claude=time.time() + 3600)  # claude out too: codex takes it
 with mock.patch.object(greenlight, "orca", return_value={"terminal": {"tail": AGY_SCREEN}}):
@@ -110,7 +123,7 @@ assert not launched and not pinged and any("out of quota" in d for d in done), (
 usage(agy=time.time() + 56 * 3600)
 assert orchestrate.quota_hold(r, card) is None  # one agent with quota: it goes
 
-# ---- the stall guard: a dispatch that died on quota proved nothing about the situation
+# ---- the stall guard: a dispatch that died on quota proved nothing about the situation, before and after the reset
 reset()
 s = "ci_green@abc"
 handoff = row("handoff", action="Fix CI [agy out of tokens: dispatch with claude]", nxt={"agent": "claude"},
@@ -120,19 +133,26 @@ card["dispatches"] = [{"sig": s, "agent": "agy", "step": "ci_green", "ts": 1}]
 assert orchestrate.fork(handoff, card) is None  # the scan names agy out of tokens: claude takes it, no question
 card["dispatches"] = [{"sig": s, "agent": "agy", "step": "ci_green", "ts": 2}, {"sig": s, "agent": "claude", "step": "ci_green", "ts": 1}]
 assert "a claude dispatch for this same situation" in (orchestrate.fork(handoff, card) or "")  # claude's own run did count
-# the 12-10 shape: agy's pane went back to a plain prompt after its quota error; the known limit still excuses its run
-quiet = row("quiet", agent={"state": "done", "type": "agy", "last": "", "pane_key": "t:l"})
-card = ws_state.load(quiet["card"])
-card["dispatches"] = [{"sig": s, "agent": "agy", "step": "ci_green", "ts": 1}]
-assert orchestrate.fork(quiet, card) == f"a agy dispatch for this same situation ({s}) didn't move it"  # no limit known: a real stall
-assert ws_state.stage_attempts(card, quiet)["stuck"]
-usage(agy=time.time() + 56 * 3600)
+# a tick that sees the handoff marks the dead run on the card, so it still doesn't count once agy's quota is back
+old = int(time.time()) - 600
+card["dispatches"] = [{"sig": s, "agent": "agy", "step": "ci_green", "ts": old, "sha": "abc"}]
+ws_state.save(card)
+orchestrate.phase_cards([handoff])
+card = ws_state.load(handoff["card"])
+assert card["dispatches"][0].get("quota") is True and card["dispatches"][0].get("judged"), card["dispatches"][0]
+quiet = handoff | {"next": handoff["next"] | {"action": "Fix CI (pipeline failed)", "agent": None}}  # reset passed: a plain prompt again
 assert orchestrate.fork(quiet, card) is None
 att = ws_state.stage_attempts(card, quiet)
 assert att["count"] == 1 and not att["stuck"], att  # listed, but not stuck: auto-run and the dashboard carry on
+# a run that failed on the work still counts, even while its agent is capped now
+card["dispatches"] = [{"sig": s, "agent": "agy", "step": "ci_green", "ts": old, "sha": "abc"}]
+usage(agy=time.time() + 56 * 3600)
+assert orchestrate.fork(quiet, card) == f"a agy dispatch for this same situation ({s}) didn't move it"
+assert ws_state.stage_attempts(card, quiet)["stuck"]
 # MAX_SAME_STEP: quota deaths on earlier commits don't use up the step's tries
-card["dispatches"] = [{"sig": f"ci_green@{c}", "sha": c, "agent": "agy", "step": "ci_green", "ts": i} for i, c in enumerate("xyz")]
+card["dispatches"] = [{"sig": f"ci_green@{c}", "sha": c, "agent": "agy", "step": "ci_green", "ts": i, "quota": True} for i, c in enumerate("xyz")]
 assert orchestrate.fork(quiet, card) is None
-reset()
+for d in card["dispatches"]:
+    d.pop("quota")
 assert "dispatches for step ci_green" in (orchestrate.fork(quiet, card) or "")
 print("ok")

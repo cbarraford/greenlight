@@ -17,7 +17,7 @@ from _gl import state_io
 LIMIT_COOLDOWN = 300  # default 5m cooldown after a runtime cap hit when no reset timestamp is known
 MAX_COOLDOWN = 3600  # cap local runtime cooldown at 1h; usage.json tracks longer weekly windows live
 MAX_KNOWN_RESET = 8 * 86400  # a reset the CLI itself names ("Resets in 58h32m9s") is honored up to 8 days out
-RESET_IN_RE = re.compile(r"\b(?:resets?|try again|available again)\s+in\s+((?:\d+\s*(?:d|days?|h|hrs?|hours?|m|mins?|minutes?|s|secs?|seconds?)(?![a-z])[\s,]*(?:and\s+)?)+)", re.I)
+RESET_IN_RE = re.compile(r"\b(?:resets?|try again|available again)\s+(?:in|after)\s+((?:\d+\s*(?:d|days?|h|hrs?|hours?|m|mins?|minutes?|s|secs?|seconds?)(?![a-z])[\s,]*(?:and\s+)?)+)", re.I)
 _UNIT_SECS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
 USAGE_STALE = 900  # fallback freshness window (15m) when a usage window has no reset timestamp
 EXTRA_LIMIT_RE = re.compile(
@@ -257,14 +257,18 @@ def record_limit(name: str, text: str = "", model: str | None = None, now: float
     return until
 
 
+def recorded_until(name: str, now: float | None = None) -> float | None:
+    """The end of provider `name`'s recorded limit (provider-limits.json) while it holds, else None."""
+    t = time.time() if now is None else now
+    rec = _load_limits().get(name)
+    until = rec.get("until") if isinstance(rec, dict) else None
+    return float(until) if isinstance(until, int | float) and not isinstance(until, bool) and until > t else None
+
+
 def cap_until(name: str, model: str | None = None, now: float | None = None) -> float | None:
     """When provider `name`'s known limit lifts (0.0 when capped with no known reset), or None when none holds it now."""
     t = time.time() if now is None else now
-    best: float | None = None
-    rec = _load_limits().get(name)
-    until = rec.get("until") if isinstance(rec, dict) else None
-    if isinstance(until, int | float) and not isinstance(until, bool) and until > t:
-        best = float(until)
+    best = recorded_until(name, t)
     capped, reset = _capped_usage_reset(name, model, t)
     if capped:
         best = max(best or 0.0, reset or 0.0)

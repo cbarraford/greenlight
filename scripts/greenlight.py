@@ -3065,7 +3065,7 @@ def screen(ws, terminals):
             seen["idle_complete"] = bool(idle_prompt and completed)
     ws["agent"]["screen"] = {k: seen[k] for k in ("state", "prob", "provider")}
     if seen["state"] == "rate_limited" and seen["prob"] >= SURE:
-        note_limit(agent_type or canonical_agent(terms[0].get("agentIdentity")), "\n".join(map(str, lines)))
+        note_limit(agent_type or terms[0].get("agentIdentity"), [str(x) for x in lines], terms[0].get("lastOutputAt"))
     if seen.get("ask"):
         ws["agent"]["asking"] = seen["ask"]
     else:
@@ -3073,14 +3073,22 @@ def screen(ws, terminals):
     return seen
 
 
-def note_limit(agent, text):
+def note_limit(agent, lines, out_ms=None):
     """An agent's screen says it is out of quota: record it (harness_limits), so every pick skips it until the reset the
-    screen names (agy's "Resets in 58h32m9s"), not only this workspace's handoff."""
-    if not agent:
+    screen names (agy's "Resets in 58h32m9s"), not only this workspace's handoff. The countdown runs from the pane's last
+    output (when the line was printed), so reading the same screen again each scan never pushes the reset back; with no
+    output time, a limit already recorded is kept. Only the limit line and what follows it are read: an older
+    "try again in …" in the agent's own output isn't the limit's."""
+    import harness  # noqa: PLC0415 - it imports this module
+    agent = harness.canonical(agent)
+    if not agent or not isinstance(agent, str):
         return
-    import harness_limits  # noqa: PLC0415 - it imports this module
+    at = max((i for i, x in enumerate(lines) if ade_common.LIMIT_RE.search(x) or harness.is_limit_error(x)), default=max(0, len(lines) - 5))
+    now = time.time()
+    printed = out_ms / 1000 if isinstance(out_ms, int | float) and not isinstance(out_ms, bool) and 0 < out_ms / 1000 <= now else None
     with contextlib.suppress(Exception):  # an unwritable limits file never fails a scan
-        harness_limits.record_limit(agent, text)
+        if printed or harness.recorded_until(agent) is None:
+            harness.record_limit(agent, "\n".join(lines[at:]), now=printed or now)
 
 
 def handoff_agent(now):

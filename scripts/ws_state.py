@@ -1393,21 +1393,17 @@ def attempt_sig(row, sha=None):
     return f"{step}@{s or ''}"
 
 
-def died_on_quota(d, row, now=None):
-    """Whether dispatch d ended on its agent's usage limit, not on the work: the scan's handoff names its agent as out
-    of tokens, or a known limit (harness_limits: a recorded one or usage.json's) still holds it. Such a run proved
-    nothing, so the stall guards don't count it."""
+def died_on_quota(d, row):
+    """Whether dispatch d ended on its agent's usage limit, not on the work: the scan's handoff names its agent as out of
+    tokens now, or a tick saw that and marked it (`quota`, set in orchestrate.phase_cards, so it still holds after the
+    reset). Such a run proved nothing, so the stall guards don't count it."""
+    if d.get("quota"):
+        return True
     import harness  # noqa: PLC0415 - harness imports greenlight, which loads before this module's callers need it
     agent = harness.canonical(d.get("agent"))
-    if not agent or not isinstance(agent, str):
-        return False
     nxt = row.get("next") or {}
-    if "out of tokens" in (nxt.get("action") or "") and agent == harness.canonical((row.get("agent") or {}).get("type")):
-        return True
-    try:
-        return harness.cap_until(agent, d.get("model") or None, now) is not None
-    except Exception:  # noqa: BLE001 - an unreadable limit counts the run as usual
-        return False
+    return bool(agent and isinstance(agent, str) and "out of tokens" in (nxt.get("action") or "")
+                and agent == harness.canonical((row.get("agent") or {}).get("type")))
 
 
 def moved_on(d, row, dispatches=()):
@@ -1575,14 +1571,14 @@ def stage_attempts(card, row, *, check_local=False, local_cache=None):
     matching = _matching_attempts(card, step, mr_iid, cur_sig)
     ag_state = (row.get("agent") or {}).get("state") or "none"
     # drop the running dispatch first: filtering first would make [1:] drop an older real failure instead
-    failed = [d for d in (matching[1:] if ag_state in ("working", "waiting") else matching)
-              if not moved_on(d, row, card.get("dispatches") or [])]
+    failed = [d for d in (matching[1:] if ag_state in ("working", "waiting") else matching) if not moved_on(d, row, card.get("dispatches") or [])]
     if not failed:
         return None
     count = len(failed)
-    same_sha = sum(1 for d in failed if d.get("sig") == cur_sig or (sha and d.get("sha") == sha))
-    real = [d for d in failed if not died_on_quota(d, row)]  # listed, but a run that ran out of quota never makes it stuck
-    stuck = bool(any(d.get("sig") == cur_sig or (sha and d.get("sha") == sha) for d in real) or len(real) >= 2)
+    here = [d.get("sig") == cur_sig or bool(sha and d.get("sha") == sha) for d in failed]
+    same_sha = sum(here)
+    real = [h for d, h in zip(failed, here, strict=True) if not died_on_quota(d, row)]  # listed, but a quota death never makes it stuck
+    stuck = bool(any(real) or len(real) >= 2)
     nxt_agent = nxt.get("agent")
     if stuck and count == 1 and "out of tokens" in (nxt.get("action") or "") and nxt_agent and nxt_agent not in {d.get("agent") for d in failed}:
         stuck = False

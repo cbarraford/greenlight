@@ -663,11 +663,8 @@ def test_agent_overlay_local_and_model(decide_env, monkeypatch):
 
     w = overlay(["You've hit your usage limit.", "› "])
     assert w["next"]["agent"] == "claude" and "[codex out of tokens: dispatch with claude]" in w["next"]["action"]
-    assert harness.is_capped("codex") == "cooldown"  # the scan recorded it: every pick skips codex till it resets
-    harness.clear_limit("codex")  # each case below starts with no known limit
     w = overlay(["You've hit your usage limit.", "❯ "], typ="claude")
     assert w["next"]["agent"] == "codex"
-    harness.clear_limit("claude")
     w = overlay(["• Working (3s • esc to interrupt)"])
     assert w["next"]["owner"] == "working"
     w = overlay(["Not logged in. Run `codex login`.", "› "], state="working")

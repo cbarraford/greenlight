@@ -1128,9 +1128,9 @@ def out_of_quota(capped):
     return "out of quota: " + ", ".join(f"{_label((a, m))} {harness.until_text(u)}" for a, m, u in capped)
 
 
-def quota_hold(r, card, exhausted=()):
+def quota_hold(r, card, exhausted=(), order=None):
     """Why every candidate for this launch is out of quota until a known reset (it waits, asking no one), else None."""
-    order = route_order(r, card, exhausted=exhausted)
+    order = route_order(r, card, exhausted=exhausted) if order is None else order
     ready, capped = harness.split_capped(order, canon=harness.canonical)
     if not order or ready:
         return None
@@ -1138,10 +1138,16 @@ def quota_hold(r, card, exhausted=()):
     return out_of_quota(capped) + ": waits for the first reset"
 
 
-def throttle_hold(r, card, exhausted=()):
+def launch_hold(r, card, exhausted=()):
+    """Why this launch waits: every candidate out of quota, or over its quota_throttle_pct headroom; else None."""
+    order = route_order(r, card, exhausted=exhausted)
+    return quota_hold(r, card, order=order) or throttle_hold(r, card, order=order)
+
+
+def throttle_hold(r, card, exhausted=(), order=None):
     """Why every candidate for this launch is over its quota_throttle_pct headroom (it waits), else None."""
     cfg = OPTS.get("quota_throttle_pct")
-    order = route_order(r, card, exhausted=exhausted) if cfg else []
+    order = (route_order(r, card, exhausted=exhausted) if order is None else order) if cfg else []
     ready, held_back = guardrails.split_throttled(order, cfg, r["next"].get("step"), did=None)
     if not order or ready:
         return None
@@ -1840,6 +1846,8 @@ def phase_cards(rows):
                     c["failed_approaches"] = ws_state.push(c["failed_approaches"], f"{d['agent']} dispatch for {d['step']} "
                                                            f"({time.strftime('%m-%d %H:%M', time.localtime(d['ts']))}) ended with the step unchanged: {r['next']['action'][:160]}")
                     latest["judged"] = True
+                    if ws_state.died_on_quota(latest, r):
+                        latest["quota"] = True  # kept: after the reset its run still proved nothing about the situation
                     ws_state.save(c)
         if t:
             moved.append(f"{r['name']}: {t[0] or '(new)'} → {t[1]}")
@@ -2109,8 +2117,7 @@ def act(rows, cards, acts):
             done.append(f"left {name}: {cap_why}")
             continue
         exhausted = {(r.get("agent") or {}).get("type")} if r["next"].get("agent") and "out of tokens" in r["next"]["action"] else ()
-        if launch_action and (hold := quota_hold(r, cards.get(r["card"]) or ws_state.load(r["card"]), exhausted=exhausted)
-                              or throttle_hold(r, cards.get(r["card"]) or ws_state.load(r["card"]), exhausted=exhausted)):
+        if launch_action and (hold := launch_hold(r, cards.get(r["card"]) or ws_state.load(r["card"]), exhausted=exhausted)):
             done.append(f"left {name}: {hold}")
             continue
         if launch_action and request:
