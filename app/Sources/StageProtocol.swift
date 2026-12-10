@@ -657,6 +657,16 @@ func resolveHexes(_ said: [String], _ pucks: [[String: Any]]) -> [String] {
     }.reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
 }
 
+/// Chief's [hexes: …] in a window (`scope`, its --only): each name or ref resolved among the window's workspaces first, so another
+/// project's `!21` never lights in place of this one's; a name only another project has (the user asked past the window) still lights.
+func resolveHexes(_ said: [String], _ pucks: [[String: Any]], scope: String?) -> [String] {
+    let inWindow = dwimScopedPucks(pucks, scope)
+    return said.flatMap { w -> [String] in
+        let here = resolveHexes([w], inWindow)
+        return here.isEmpty ? resolveHexes([w], pucks) : here
+    }.reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
+}
+
 /// The model's pick counts only when the reply points at it: its name, its MR number, or two of its title's longer words.
 /// ponytail: without this the small model lights the top of the list for small talk
 func grounded(_ reply: String, _ p: [String: Any]) -> Bool {

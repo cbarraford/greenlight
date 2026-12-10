@@ -1253,6 +1253,23 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
         v.took(); v.refs(bp); let answerKept = !v.idleStage && !v.boardUp; v.chiefDrew = false  // a watch turn's answer isn't drawn over
         check("voice: voice mode starts on the board, a snapshot with nothing left goes back to Listening and one with something back to the board, a turn or an answer takes it over (issue 208)",
               boardDrawn && emptied && turnEnds && startsListening && boardReturns && answerKept)
+        // A window with one project picked: voice mode's idle board is that project's, like Chief's BOARD.
+        // Only `other`'s workspace needs you: the `app` window is Listening; no window, or an `other` window, shows the board.
+        // (boardUp, not stageQueued: once the stage page loads, nothing queues.)
+        let scoped: [[String: Any]] = [
+            ["name": "g/mine", "path": "/w/mine", "repo": "app", "life": ["pile": "waiting"], "mr": ["ref": "!21", "title": "in the window"]],
+            ["name": "g/theirs", "path": "/w/theirs", "repo": "other", "life": ["pile": "yours"], "mr": ["ref": "!22", "title": "another project"]]]
+        let keepScope = c.scope
+        c.run = nil; c.pucks = scoped
+        c.scope = { #"{"paths":["/w/mine"],"repos":["app"]}"# }; v.hush(); v.listening(); let appWindowQuiet = v.idleStage && !v.boardUp
+        c.scope = { nil }; v.hush(); v.listening(); let unscopedBoard = v.boardUp
+        c.scope = { #"{"paths":[],"repos":["other"]}"# }; v.hush(); v.listening(); let otherWindowUp = v.boardUp
+        c.scope = keepScope; c.pucks = []; v.hush()
+        var mineNeeds = scoped; mineNeeds[0]["life"] = ["pile": "yours"]  // a path-only window: its own row is the one shown
+        let shown = ((idleBoard(dwimScopedPucks(mineNeeds, #"{"paths":["/w/mine"]}"#))?["sections"] as? [[String: Any]])?.first?["rows"] as? [[String: String]])?.map { $0["ref"] ?? "" }
+        check("voice: a window's idle board shows its own workspace's row, never another project's", shown == ["!21"])
+        check("voice: the idle board keeps to the window's projects: another project's work leaves this window Listening, not an unscoped one or that project's window",
+              appWindowQuiet && unscopedBoard && otherWindowUp)
         // issue 208 phase 7: what a typed reply puts on the chat's canvas, and the reply marked for it; collapsing is kept
         let tbl = "Here.\n\n| MR | CI |\n|---|:---:|\n| !12 | passed |\n\nAnd\n\n|a|b|\n|-|-|\n| also | one |\n\n| a pipe-led line, | not a table |"
         let tc = canvasCall(staged(tbl))

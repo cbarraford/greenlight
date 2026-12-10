@@ -1625,8 +1625,9 @@ final class Core: ObservableObject {
             picks += 1
             let n = picks
             light([], false)
-            if let h = st.hexes { light(resolveHexes(h, pucks), true) }  // Chief said which: no guessing
-            else { pickHexes(body, pucks, asked: asksToShow(r.question)) { [weak self] names, open in if n == self?.picks { self?.light(names, open) } } }
+            let window = onChat ? scope() : nil  // the scope this turn's Chief had: its window's workspaces first
+            if let h = st.hexes { light(resolveHexes(h, pucks, scope: window), true) }  // Chief said which: no guessing
+            else { pickHexes(body, dwimScopedPucks(pucks, window), asked: asksToShow(r.question)) { [weak self] names, open in if n == self?.picks { self?.light(names, open) } } }
         }
         run = nil
         tps = 0

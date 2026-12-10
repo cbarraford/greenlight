@@ -248,6 +248,13 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     check("dwim: snapshot facts trimmed for dwim.py", dwimPucks([["name": "a", "page": ["big": 1], "agent": ["state": "working", "last": "x"]]]).first.map {
         $0["page"] == nil && ($0["agent"] as? [String: String]) == ["state": "working"] && $0["name"] as? String == "a" } == true)
     check("dwim: scope excludes other projects", dwimScopedPucks([["name": "a", "path": "/a", "repo": "A"], ["name": "b", "path": "/b", "repo": "B"]], #"{"paths":["/a"],"repos":["A"]}"#).count == 1)
+    let twoRefs: [[String: Any]] = [["name": "other-fix", "path": "/o", "repo": "other", "mr": ["ref": "!21"]],
+                                    ["name": "app-fix", "path": "/a", "repo": "app", "mr": ["ref": "!21"]],
+                                    ["name": "other-only", "path": "/p", "repo": "other"]]
+    let appWindow = #"{"paths":["/a"],"repos":["app"]}"#
+    check("hexes: in a window, a ref two projects share lights the window's; a name only another project has still lights; no window: as before",
+          resolveHexes(["!21"], twoRefs, scope: appWindow) == ["app-fix"] && resolveHexes(["other-only"], twoRefs, scope: appWindow) == ["other-only"]
+          && resolveHexes(["!21"], twoRefs, scope: nil) == ["other-fix"])
     check("dwim: queued fallback shows only the user's words", Core.Queued(text: "(routing note)\npark #42", shown: "park #42").display == "park #42")
     let firstToast = DwimToast(text: "Hold A", applying: true), secondToast = DwimToast(text: "Hold B", applying: true)
     var finishedFirst = firstToast; finishedFirst.applying = false; finishedFirst.undo = "undo-a"

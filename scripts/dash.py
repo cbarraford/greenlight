@@ -19,6 +19,8 @@
     dash.py logshare <ws> [--req N] < text          one JSON line: {text, removed}: the log text with private details taken out
     dash.py board [--all]                           the chat's BOARD: each unfinished workspace's step, owner and next move;
                                                     in a chat window only that window's (GREENLIGHT_ONLY), --all every one
+    dash.py forge [<owner/repo> | --all]            the user's open MRs/PRs, reviews and issues (in a chat window only its
+                                                    projects', --all every one), or everything open in one repo
     dash.py trees                                   one JSON line: every native Worktrunk workspace, for the terminal's sidebar
                                                     (and `usage`, the footer's plan meters: usage.py)
     dash.py stats [--since 7d|30d]                  one JSON line: the Stats sheet (diag.py bench, with this machine's repo names)
@@ -67,6 +69,7 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from window_scope import in_window, project_in, window_only, window_projects  # noqa: E402
 
 
 def turn(session):
@@ -432,10 +435,27 @@ def tree_signoff(path):
 
 
 class BoardAllow(dict):
-    """Card identities plus displayed worktree IDs, in-scope done targets, and the last full scan's timestamp."""
+    """Card identities plus displayed worktree IDs, in-scope done targets, and the last full scan's timestamp. In a window:
+    `projects`, the window's projects (forge paths and bare repo names), and `outside`, every other project the scan knows."""
     members: list
     done: dict
     scanned: int | None = None
+    projects: list | None = None
+    outside: list | None = None
+
+
+def window_scope_projects(only=None):
+    """(inside, outside) project names for the chat window (window_scope.window_projects over this host's last scan and the
+    peers' cached listings; no ssh, no ADE call), or None with no window. Raises ValueError on a malformed pick."""
+    scope = window_only(only)
+    if scope is None:
+        return None
+    try:
+        rows = json.loads((greenlight.STATE / "last.json").read_text())["rows"]
+    except (OSError, ValueError, KeyError, TypeError):
+        rows = []
+    import peers  # noqa: PLC0415
+    return window_projects([*rows, *peers.cached_rows()], scope)
 
 
 def board(only=None, with_ids=False):
@@ -445,21 +465,17 @@ def board(only=None, with_ids=False):
     False (`dash.py board --all`): every workspace on this host, whatever window the chat is in.
     A workspace in one of its repos counts even when the window listed its worktrees before that one existed.
     Like the dashboard, the scan is joined with a live `worktree ps`: a workspace created since the scan is on the board at once."""
-    if only is False:  # `dash.py board --all`: Chief asked past its window
-        only = None
-    elif only is None and os.environ.get("GREENLIGHT_ONLY"):
-        only = json.loads(os.environ["GREENLIGHT_ONLY"])
-        if not isinstance(only, (list, dict)):
-            raise ValueError("GREENLIGHT_ONLY must be a JSON list or object")
-    rows, blk, scanned = _board_rows()
+    only = window_only(only)
+    rows, blk, scanned = _board_rows(unscanned_ok=only is not None)  # a window with no scan yet still gets its header
     identity_counts: dict = {}
     for r in rows:
         ident = (r["name"], (r.get("mr") or {}).get("ref"), r["project"])
         identity_counts[ident] = identity_counts.get(ident, 0) + 1
-    if only is not None:
-        paths, repos = (only, []) if isinstance(only, list) else (only.get("paths") or [], only.get("repos") or [])
-        rows = [r for r in rows if r.get("path") in paths or r.get("repo") and r["repo"] in repos]
     lines, done, allowed = [], 0, BoardAllow()
+    if only is not None:
+        import peers  # noqa: PLC0415
+        allowed.projects, allowed.outside = window_projects([*rows, *peers.cached_rows()], only)
+        rows = [r for r in rows if in_window(r, only)]
     allowed.members = []
     allowed.done = {}
     allowed.scanned = scanned
@@ -585,9 +601,11 @@ def forge_line(it, ws, now):
             + (f" · workspace: {ws[it['ref']]}" if it["ref"] in ws else ""))
 
 
-def forge(repo=None):
+def forge(repo=None, only=None):
     """Open issues and MRs/PRs with their statuses, for the chat to suggest what to pick up: mine (to review, authored,
-    assigned issues) on both forges, or with repo every open one in that repo. Workspaces already on one are named."""
+    assigned issues) on both forges, or with repo every open one in that repo. Workspaces already on one are named.
+    In a chat window (`only`, else $GREENLIGHT_ONLY; False: `--all`) mine are only the window's projects'; a repo named is
+    asked for, so it lists."""
     try:
         rows = json.loads((greenlight.STATE / "last.json").read_text())["rows"]
     except (OSError, ValueError, KeyError):
@@ -620,13 +638,25 @@ def forge(repo=None):
                 items += fetch()
             except Exception as e:  # noqa: BLE001 - that CLI isn't installed or logged in: the other forge still answers
                 errs.append(f"{name}: {str(e)[:120]}")
+    items, outside = (items, 0) if repo else _forge_in_window(items, only)
     heads = {"review": "Asked to review", "mine": "Your MRs/PRs", "issue": "Issues assigned to you", "open": f"Open in {repo}"}
     out, now = [], time.time()
     for role, head in heads.items():
         group = sorted((i for i in items if i["role"] == role), key=lambda i: i["updated"], reverse=True)
         if group:
             out += [f"{head} ({len(group)}):"] + [forge_line(i, ws, now) for i in group[:40]]
+    if outside:
+        out.append(f"({outside} more in projects outside this window: `dash.py forge --all` lists them, only when the user asks past it)")
     return "\n".join(out + [f"(couldn't ask {e})" for e in errs]) or "Nothing open."
+
+
+def _forge_in_window(items, only=None):
+    """(the items in the chat window's projects, how many others) for forge(); every item, 0 with no window."""
+    projects = window_scope_projects(only)
+    if projects is None:
+        return items, 0
+    kept = [i for i in items if project_in(re.sub(r"[#!]\d+$", "", i["ref"]), projects[0])]
+    return kept, len(items) - len(kept)
 
 
 def live_state(scanned, ag, w):
@@ -4171,6 +4201,8 @@ def main():
         print(json.dumps(board_json()))
     elif a[:1] == ["board"] and a[1:] in ([], ["--all"]):
         print(board(only=False if a[1:] == ["--all"] else None))
+    elif a[:1] == ["forge"] and a[1:] == ["--all"]:
+        print(forge(only=False))
     elif a[:1] == ["forge"] and (len(a) == 1 or (len(a) == 2 and re.fullmatch(r"[\w.-]+(/[\w.-]+)+", a[1]))):
         print(forge(a[1] if len(a) == 2 else None))
     elif a[:1] == ["stats"] and a[1:] in ([], ["--since", "7d"], ["--since", "30d"]):
