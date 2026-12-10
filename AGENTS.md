@@ -78,6 +78,7 @@ make coverage    # Python tests with combined coverage.xml (PR CI enforces >= 70
 
 ## Working on the code & Security Hygiene
 
+- **Adding a harness or model:** follow [`.claude/skills/harness/SKILL.md`](.claude/skills/harness/SKILL.md); `tests/test_contracts.py` names every list a new harness is missing from.
 - **Python stdlib only (`scripts/`):** New scripts call `diag.install("<name>")` in `__main__` and wrap slow/failing work in `diag.span(...)`. Tests set `GREENLIGHT_HOME` to a tempdir before importing: never touch the real `~/.greenlight`.
 - **Swift ↔ JS bridge:** Never use raw string interpolation inside `evaluateJavaScript(...)`. Always use `WKWebView.callJS(_:_:)` (`app/Sources/Config.swift`), or document genuinely raw expressions with `// safety-ok`.
 - **Swift preferences & shell paths:** Always use `ud` instead of `UserDefaults.standard` (so `--uitest` stays isolated), `shellPath(_:)` for paths that may start with `~`, and `shellQuote(_:)` for arbitrary arguments.

@@ -292,3 +292,77 @@ def test_ws_state_activity_cap_used_consistently():
     assert isinstance(ws_state.CAPS.get("activity"), int) and ws_state.CAPS["activity"] >= 40
     dash_src = _read("scripts/dash.py")
     assert 'ws_state.CAPS["activity"]' in dash_src
+
+
+# Every place that lists *all* harnesses, so adding one to harness.H fails here with each site it still misses
+# (the harness skill, .claude/skills/harness/SKILL.md, walks through them). Lists that hold a subset by design
+# (bughunt's review-safe set, session_reaper.TRANSCRIPTS, llmInvocation's three, ...) are not here.
+_HARNESS_LIST_SITES = [  # (file, regex whose group 1 holds the list, names it may leave out)
+    ("scripts/harness.py", r"perms = \{(.*?)\}\[name\]", ()),  # argv's toolless permissions
+    ("scripts/dash.py", r"agent_label = \{(.*?)\}", ()),
+    ("scripts/ade_basement.py", r"osc_app in \((.*?)\)", ()),
+    ("scripts/harness.py", r"for h, n in \((.*?)\):\n\s+if installed", ("claude", "codex", "agy")),  # models(): the rest list their own
+    ("scripts/chat.py", r'"Agents:.*?\((.*?)\) each run', ()),
+    ("scripts/auto.py", r"--provider ([\w|]+)", ()),
+    ("SKILL.md", r"--provider ([\w|]+)", ()),
+    ("scripts/uitest.py", r"stub_harnesses = .*? in \((.*?)\)\}", ()),
+    ("scripts/uitest.py", r"for name in \((.*?)\):\n\s+p = bindir / name", ("claude", "codex")),  # those two have their own stubs
+    ("app/Sources/App.swift", r'd\["harness"\] as\? String, \[(.*?)\]\.contains', ()),
+    ("app/Sources/ModelCatalog.swift", r"^let models = \[(.*?)\]$", ("claude",)),  # each harness's "default" entry
+    ("app/Sources/ModelCatalog.swift", r"let knownHarnesses: Set<String> = \[(.*?)\]", ()),
+    ("app/Sources/ModelCatalog.swift", r"let harnessFallbackOrder = \[(.*?)\]", ()),
+    ("app/Sources/ModelCatalog.swift", r"func harnessDisplayName\((.*?)^\}", ()),
+    ("app/dashboard.html", r"const HARNESS = \{(.*?)\};", ()),
+    ("app/terminal.html", r"const KNOWN_AGENTS = new Set\(\[(.*?)\]\)", ()),
+    ("app/terminal.html", r"const agentLabel = a => \(\{(.*?)\}\[", ()),
+    ("app/terminal.html", r"const RESUME_ALLOW = new Set\(\[(.*?)\]\)", ()),
+]
+
+
+def _listed_harnesses(body, names):
+    """Names in a captured list, excluding comments that cannot add an entry."""
+    uncommented = re.sub(r"(?m)#.*$|//.*$", "", body)
+    return {h for h in names if re.search(rf"(?<![\w-]){re.escape(h)}(?![\w-])", uncommented, re.I)}
+
+
+def test_harness_list_ignores_comments():
+    source = _read("scripts/harness.py")
+    m = re.search(_HARNESS_LIST_SITES[0][1], source, re.S)
+    assert m
+    without_key = re.sub(r'^\s*"gemini": .*?,$', "", m.group(1), flags=re.M)
+    assert without_key != m.group(1)
+    assert "gemini" not in _listed_harnesses(without_key, {"gemini"})
+
+
+def test_every_harness_list_names_every_harness():
+    import ade_basement
+    import ade_common
+    import bughunt_quality
+    import external
+    import greenlight
+    import harness
+    import harness_limits
+    import last_agent
+    import orchestrate
+    import osc
+    import usage
+
+    names = set(harness.H)
+    missing = []
+    for label, have in [("harness.CONTINUE", harness.CONTINUE), ("harness_limits.KNOWN_HARNESSES", harness_limits.KNOWN_HARNESSES),
+                        ("last_agent.HARNESSES", last_agent.HARNESSES), ("last_agent.CMDS", last_agent.CMDS),
+                        ("orchestrate.AGENT_TOKENS", orchestrate.AGENT_TOKENS), ("greenlight._KNOWN_AGENTS", greenlight._KNOWN_AGENTS),
+                        ("external.AGENTS", external.AGENTS), ("osc.RESUME_ALLOWLIST", osc.RESUME_ALLOWLIST),
+                        ("diag._AGENT_CLIS", diag._AGENT_CLIS), ("usage.NAMES", usage.NAMES), ("usage.SOURCES", usage.SOURCES)]:
+        missing += [f"{label}: {h}" for h in sorted(names - set(have))]
+    missing += [f"ade_basement.agent_type: {h}" for h in sorted(names) if ade_basement.agent_type("", h) != h]
+    for label, rx in [("harness_limits.AUTH_ERR_RE", harness_limits.AUTH_ERR_RE), ("ade_common.DEAD_RE", ade_common.DEAD_RE)]:
+        missing += [f"{label} (`Run {h} login`): {h}" for h in sorted(names) if not rx.search(f"Run `{h} login`")]
+    for rel, pattern, skip in _HARNESS_LIST_SITES:
+        m = re.search(pattern, _read(rel), re.S | re.M)
+        assert m, f"{rel}: anchor {pattern!r} no longer matches; point _HARNESS_LIST_SITES at the list's new spot"
+        missing += [f"{rel} /{pattern}/: {h}" for h in sorted(names - set(skip) - _listed_harnesses(m.group(1), names))]
+    assert not missing, "harness lists missing a harness:\n  " + "\n  ".join(missing)
+    # the lifecycle's checklist trigger that sends reviewers to the skill survives bughunt's cap (first 15, 320 chars each)
+    hits = bughunt_quality._match_lifecycle_checklist(ROOT, {"app/Sources/ModelCatalog.swift", "scripts/harness.py", "scripts/usage.py"})
+    assert any(".claude/skills/harness/SKILL.md" in b for b in hits), hits
