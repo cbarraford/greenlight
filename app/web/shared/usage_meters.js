@@ -12,9 +12,12 @@ function umPct(w){
   return Number.isFinite(w.pct) ? Math.max(0, Math.min(100, w.pct)) : null;
 }
 const umPctText = pct => pct == null ? "—" : `${Math.round(pct)}%`;
-function umTight(p){
+function umTight(p){  // the fullest window; of two that read the same %, the one that resets later (it holds you longer)
   const ws = umWins(p); let best = null, bestPct = -1;
-  for (const w of ws) { const pct = umPct(w); if (pct != null && (best == null || pct > bestPct)) { best = w; bestPct = pct } }
+  for (const w of ws) {
+    const pct = umPct(w), r = Math.round(pct ?? -1), b = Math.round(bestPct);
+    if (pct != null && (best == null || r > b || (r === b && (w.resets || 0) > (best.resets || 0)))) { best = w; bestPct = pct }
+  }
   return best || ws[0] || null;  // every window reset since: the first, shown as "—"
 }
 const umStale = p => p.at > 0 && Date.now() / 1000 - p.at > UM_STALE;

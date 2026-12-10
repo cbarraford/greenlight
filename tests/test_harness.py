@@ -7,6 +7,7 @@ import pytest
 
 import greenlight
 import harness
+import harness_limits
 from chat import Norm
 
 
@@ -472,6 +473,33 @@ def test_proactive_usage_cap_cooldown_and_ordering(harness_env, gl_home, monkeyp
     ordered, skipped = harness.order_by_availability(chain, now=now)
     assert [h for h, _, _ in ordered] == ["agy", "codex", "claude"]
     assert skipped == {"claude": "usage_cap"}
+
+
+def test_agy_other_windows_cap_claude_models_only(harness_env, gl_home, monkeypatch):
+    """usage.py keeps agy's Claude and GPT windows out of the card, in `other` with their scope: routing still reads them."""
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    now = 2_000_000_000.0
+    scope = "Claude and GPT models"
+    agy = {"id": "agy", "state": "ok", "at": int(now - 30),
+           "windows": [{"label": "Gemini", "pct": 25.0, "resets": int(now + 250_000)}],
+           "other": [{"label": "5h", "pct": 0.0, "resets": None, "scope": scope},
+                     {"label": "Week", "pct": 100.0, "resets": int(now + 52_000), "scope": scope}]}
+    (gl_home / "usage.json").write_text(json.dumps({"p": {"agy": agy}}))
+    assert harness_limits._capped_usage_reset("agy", "claude-opus-5-5-high", now) == (True, now + 52_000)
+    assert harness.is_capped("agy", "gemini-4-neon-high", now=now) is None
+    # the Gemini pool spent too: a Gemini model waits for the Gemini reset (days), not the Claude week's
+    agy["windows"][0]["pct"] = 100.0
+    (gl_home / "usage.json").write_text(json.dumps({"p": {"agy": agy}}))
+    assert harness_limits._capped_usage_reset("agy", "gemini-4-neon-high", now) == (True, now + 250_000)
+    assert harness_limits._capped_usage_reset("agy", "claude-sonnet-5-5-low", now) == (True, now + 52_000)
+    # a Claude-only pool (the summary failed) caps Claude models alone
+    agy.update(windows=[{"label": "Gemini", "pct": 10.0, "resets": None}], other=[{"label": "Claude", "pct": 100.0, "resets": int(now + 900)}])
+    (gl_home / "usage.json").write_text(json.dumps({"p": {"agy": agy}}))
+    assert harness.is_capped("agy", "claude-opus-5-5-high", now=now) == "usage_cap"
+    assert harness.is_capped("agy", "gemini-3.8-flash-medium", now=now) is None
+    agy["other"] = "junk"
+    (gl_home / "usage.json").write_text(json.dumps({"p": {"agy": agy}}))
+    assert harness.is_capped("agy", "claude-opus-5-5-high", now=now) is None
 
 
 def test_ask_reactive_multi_provider_and_proactive_fallback(harness_env, gl_home, monkeypatch):

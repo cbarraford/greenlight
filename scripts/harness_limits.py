@@ -186,6 +186,8 @@ def _capped_usage_reset(name: str, model: str | None, now: float) -> tuple[bool,
     windows = entry.get("windows")
     if not isinstance(windows, list):
         return False, None
+    other = entry.get("other")  # agy: the windows its card leaves out (Claude and GPT), each naming its models in `scope`
+    windows = windows + (other if isinstance(other, list) else [])
     note = str(entry.get("note") or "")
     at = entry.get("at")
     fresh = isinstance(at, int | float) and not isinstance(at, bool) and (now - float(at)) < USAGE_STALE
@@ -197,7 +199,7 @@ def _capped_usage_reset(name: str, model: str | None, now: float) -> tuple[bool,
         pct = win.get("pct")
         if not isinstance(pct, int | float) or isinstance(pct, bool) or pct < 99.5:
             continue
-        if not _window_applies(name, str(win.get("label") or ""), note, model):
+        if not _window_applies(name, str(win.get("label") or ""), str(win.get("scope") or note), model):
             continue
         resets = win.get("resets")
         if isinstance(resets, int | float) and not isinstance(resets, bool):

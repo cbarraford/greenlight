@@ -2,6 +2,7 @@
 
   current(agents=None, refresh_ok=True, since=0, force=False) -> [provider], in config `agents` order (installed and signed-in ones only)
   provider: {id, name, state: ok|failed|na, windows: [{label, pct, resets}], plan?, note?, at?, src?}
+    (usage.json alone also keeps agy's `other`: [{label, pct, resets, scope?}], windows for models its card doesn't show)
     pct: 0-100 used; resets: epoch seconds or None; at: when the windows were read (a failed refresh keeps the last ones)
   `usage.py [--force]` prints it as JSON.
 
@@ -15,8 +16,9 @@ that started after the last fetch (the footer's ↻) fetches again, except durin
   opencode  n/a: OpenCode publishes no usage API (OpenCode Go shows it only in its web console)
   pi        its default provider's plan: anthropic OAuth -> claude's endpoint, openai-codex OAuth -> codex's; else n/a
   agy       POST daily-cloudcode-pa.googleapis.com/v1internal (the host agy itself calls; prod answers an unused plan) with
-            ~/.gemini/antigravity-cli/antigravity-oauth-token: retrieveUserQuotaSummary's grouped 5h and weekly windows
-            (Claude and GPT models), retrieveUserQuota's per-model pools for the rest (Gemini), loadCodeAssist's tier as the plan
+            ~/.gemini/antigravity-cli/antigravity-oauth-token: retrieveUserQuota's per-model pools for Gemini (its own quota, no
+            5h or weekly window), loadCodeAssist's tier as the plan. retrieveUserQuotaSummary's grouped 5h and weekly windows
+            count only the Claude and GPT models agy also runs: they go in `other`, for routing (harness.py), never on the card
   gemini    the same methods on cloudcode-pa.googleapis.com with Gemini CLI's ~/.gemini/oauth_creds.json: one window per
             model pool; an API-key or Vertex sign-in is n/a (billed, no plan quota)
   others    n/a: no usage source yet
@@ -397,20 +399,33 @@ def _summary_wins(g, prefix):
     return [w for k, b in bs if (w := _win(prefix + GOOGLE_SPANS.get(k, "Limit"), (1 - b["remainingFraction"]) * 100, b.get("resetTime")))]
 
 
+def _scope_fams(text):
+    return {fam for fam in (*OTHERS, "Gemini") if fam.lower() in text.lower()}
+
+
 def google_summary(d):
-    """retrieveUserQuotaSummary's groups -> (windows, the model families they cover, a note naming what they count).
+    """retrieveUserQuotaSummary's groups -> (windows, the model families they cover). Each window's `scope` names its group.
     One group's windows are 5h and Week; with several, each is prefixed with its group's first word."""
     groups = [g for g in d.get("groups") if isinstance(g, dict)] if isinstance(d.get("groups"), list) else []
-    wins, covered, names = [], set(), []
+    wins, covered = [], set()
     for g in groups:
         name = str(g.get("displayName") or "")
-        if got := _summary_wins(g, f"{name.split()[0]} " if len(groups) > 1 and name.strip() else ""):
-            wins += got
-            names.append(name)
-            text = f"{name} {g.get('description') or ''}".lower()
-            covered |= {fam for fam in (*OTHERS, "Gemini") if fam.lower() in text}
-    note = f"{' and '.join(w['label'] for w in wins)}: {names[0]}" if len(names) == 1 and names[0] else None
-    return wins, covered, note
+        got = _summary_wins(g, f"{name.split()[0]} " if len(groups) > 1 and name.strip() else "")
+        for w in got:
+            if name:
+                w["scope"] = name
+        wins += got
+        if got:
+            covered |= _scope_fams(f"{name} {g.get('description') or ''}")
+    return wins, covered
+
+
+def gemini_only(w):
+    """Whether a window counts Gemini: a summary group naming Gemini (or no family), a pool that isn't Claude or GPT only."""
+    if scope := w.get("scope"):
+        fams = _scope_fams(scope)
+        return not fams or "Gemini" in fams
+    return not w["label"].lower().startswith(tuple(f.lower() for f in OTHERS))  # "Claude", "GPT", or a pool named by its model
 
 
 def _google_plan(lca):
@@ -436,11 +451,14 @@ def agy():
     quota, e2 = _google_try(lambda: _get(AGY_URL + "retrieveUserQuota", hdr, {}))
     if summary is None and quota is None:
         raise e1 or e2 or Failed("no answer from the usage API")
-    wins, covered, note = summary or ([], frozenset(), None)
-    pools = google_pools(quota.get("buckets"), covered) if quota else []
+    wins, covered = summary or ([], frozenset())
+    wins = wins + (google_pools(quota.get("buckets"), covered) if quota else [])
     lca, _ = _google_try(lambda: _get(AGY_URL + "loadCodeAssist", hdr, {"metadata": {**GOOGLE_META, "ideType": "ANTIGRAVITY"}}))
-    note = note if pools else None  # the note says which models the 5h and weekly windows count when other pools sit beside them
-    return {"windows": wins + pools, "src": "api", **_google_plan(lca or {}), **({"note": note} if note else {})}
+    # the card is Antigravity's Gemini quota; the Claude and GPT windows only steer routing (harness.py reads `other`)
+    shown = [w for w in wins if gemini_only(w)]
+    other = [w for w in wins if not gemini_only(w)]
+    return {"windows": [{k: v for k, v in w.items() if k != "scope"} for w in shown], "other": other, "src": "api",
+            **_google_plan(lca or {})}
 
 
 def _gemini_auth(root):
@@ -499,16 +517,19 @@ def fetch(name):
     return {**base, "state": "ok", "at": out.pop("at", now), **out, "next": now + wait, **({"wait": wait} if wait > TTL else {})}
 
 
+KEPT = ("windows", "other", "at", "plan", "src")  # what a failed refresh keeps from the last good one
+
+
 def merge(old, new):
     """A failed refresh keeps the last windows it had (shown with their age). An older rollout fallback never clobbers a fresher reading."""
     fail_note = new.get("_fail")
     clean = {k: v for k, v in new.items() if k != "_fail"}
-    if not (isinstance(old, dict) and old.get("windows")):
+    if not (isinstance(old, dict) and (old.get("windows") or old.get("other"))):
         return clean
     if clean["state"] == "failed":
-        return {**clean, **{k: old[k] for k in ("windows", "at", "plan", "src") if k in old}}
+        return {**clean, **{k: old[k] for k in KEPT if k in old}}
     if clean.get("src") == "rollout" and _num(old.get("at")) and _num(clean.get("at")) and old["at"] > clean["at"]:
-        kept = {**clean, **{k: old[k] for k in ("windows", "at", "plan", "src") if k in old}}
+        kept = {**clean, **{k: old[k] for k in KEPT if k in old}}
         if fail_note:
             kept.update(state="failed", note=fail_note)
         return kept
