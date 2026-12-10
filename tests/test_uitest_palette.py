@@ -176,8 +176,11 @@ def drag_and_double_click(ui, target):
         assert ui.eval(target, "cur.focus.t.hasSelection()")["result"] is False, "no ghostty-web selection under tmux's"
         drag = bravo()
     finally:
-        let_go = ui.native_drag(target, None, 0)  # let go (tmux copies and leaves copy-mode); never hides an error above
+        let_go = ui.native_drag(target, None, 0)  # the release (tmux copies and keeps the selection); never hides an error above
     assert let_go["ok"], let_go
+    assert fmt("#{pane_in_mode}#{selection_present}") == "11", "released: the selection is kept, still tmux's copy-mode"
+    assert ui.eval(target, rev)["result"] is True, "and still drawn on the page"
+    assert ui.native_click(target, "#sel457")["ok"]  # a click in the pane lets it go: the page's HIST_EXIT
     wait(lambda: fmt() == "0", "tmux leaving copy-mode")
     ui.wait_for(target, f"!{rev}", timeout=10)  # tmux's redraw out of copy-mode has reached the page
     mark(9, rows[2])
