@@ -283,7 +283,7 @@ def test_a_run_that_waited_uses_the_layout_designed_meanwhile(gl_home, monkeypat
     assert calls == 1 and "result" not in ev
 
 
-def test_a_held_lock_keeps_the_cached_layout_after_the_wait(gl_home, monkeypatch):
+def test_a_held_lock_returns_the_cached_layout_stale_after_the_wait(gl_home, monkeypatch):
     _page(_puck())
     monkeypatch.setattr(dash, "PAGE_LOCK_WAIT", 0)
     with dash._page_lock("ws") as held:  # another run is designing this workspace
