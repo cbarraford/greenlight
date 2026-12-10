@@ -4080,6 +4080,7 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
         rows = [_eval_one(r) for r in live_rows] + stale
     after_holds(rows, prev_list)  # a one-workspace scan (a micro-tick) sees #N in the last full scan's rows
     asking_holds(rows)
+    verifier_not_builder(rows)
     scanner.newly_merged = camps_mod.rollup(rows, camps, prev_list)  # r["campaign"]: its campaign's progress and its place in it
     scanner.campaigns = (camps, rows, prev_list)
     return rows
@@ -4910,6 +4911,36 @@ def asking_holds(rows):
                 left = any(d.get("key") == v.get("ping_key") and d.get("answered") for d in records if isinstance(d, dict))
                 r["next"] = {**r["next"], "owner": "me", "cmd": None, "asked": v.get("ping_key") or "",
                              "action": f"you left it: {why}" if left else f"waiting on your answer: {why}"}
+
+
+OUT_OF_TOKENS_RE = re.compile(r" \[(\S+) out of tokens: dispatch with (\S+)\]")
+
+
+def verifier_not_builder(rows):
+    """A fresh verifier whose agent ran out of tokens goes to an agent that didn't build the MR (its card knows who did,
+    which agent_overlay can't read), the builder's only when no other is left: next.agent and the action's note follow.
+    Fails open: an unreadable card leaves the row as agent_overlay set it."""
+    import orchestrate  # noqa: PLC0415
+    idx = [i for i, r in enumerate(rows) if (r.get("next") or {}).get("agent") and orchestrate.fresh_verifier(r)
+           and OUT_OF_TOKENS_RE.search(r["next"].get("action") or "")]
+    if not idx:
+        return
+    try:
+        import ws_state  # noqa: PLC0415
+        keys = [r.get("card") for r in rows] if all(r.get("card") for r in rows) else \
+            [k.get("card") for k in ws_state.keyed([dict(r) for r in rows], migrate=False)]  # keys depend on every row's name
+    except Exception:  # noqa: BLE001
+        return
+    for i in idx:
+        with contextlib.suppress(Exception):
+            r, nxt = rows[i], rows[i]["next"]
+            if not (m := OUT_OF_TOKENS_RE.search(nxt["action"])):
+                continue
+            agents = [a for a in CONFIG["agents"] if a != m[1]]
+            pick = orchestrate.builder_last(r, ws_state.load(keys[i]), agents)[0] if keys[i] and agents else nxt["agent"]
+            if pick != nxt["agent"]:
+                nxt["agent"] = pick
+                nxt["action"] = nxt["action"].replace(m[0], f" [{m[1]} out of tokens: dispatch with {pick}]")
 
 
 def _is_num(val):

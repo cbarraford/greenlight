@@ -636,3 +636,61 @@ def test_guardrails_cli_and_show_watchdog(cfg, monkeypatch, capsys):
     capsys.readouterr()
     orchestrate.show({"owners": {"me": 1}, "phases": {"watchdog": {"ok": True, "done": ["escalated stalled agent on ws"]}}})
     assert "escalated stalled agent on ws" in capsys.readouterr().out
+
+
+# ---- a fresh verifier never falls back to the builder's agent while another is left -------------------------------------
+
+def _verify_row(name, **kw):
+    return row(name, "verified", mr=True, action="Verify changes end to end (fresh verifier)", **kw)
+
+
+def test_last_builder_is_the_newest_build_not_the_oldest(cfg):
+    card = {"dispatches": [{"step": "verified", "agent": "agy", "sig": "verified@abc"},  # a fresh verifier: not a build
+                           {"step": "verified", "agent": "codex", "sig": "verified-fix@abc"},  # the newest build (newest first)
+                           {"step": "ci_green", "agent": "claude", "sig": "ci_green@abc"}]}
+    assert orchestrate.last_builder(_verify_row("a"), card, ["agy", "claude", "codex"]) == "codex"
+    assert orchestrate._cross_model_verifier(_verify_row("a"), card, ["agy", "claude", "codex"]) == "agy"
+    # a step change clears the dispatches: the card's activity still names who built it
+    moved = {"dispatches": [{"step": "verified", "agent": "agy", "sig": "verified@abc"}],
+             "activity": [{"kind": "dispatch", "step": "verified", "agent": "agy"},
+                          {"kind": "dispatch", "step": "ci_green", "agent": "claude"},
+                          {"kind": "dispatch", "step": "mr_open", "agent": "codex"}]}
+    assert orchestrate.last_builder(_verify_row("b"), moved, ["agy", "claude", "codex"]) == "claude"
+
+
+def test_route_order_puts_the_builder_last_for_a_fresh_verifier(cfg):
+    greenlight.CONFIG["agents"] = ["agy", "claude", "codex"]
+    card = {"dispatches": [], "activity": [{"kind": "dispatch", "step": "ci_green", "agent": "claude"}]}
+    tired = _verify_row("v", nxt={"agent": "claude"}, agent={"state": "done", "type": "agy", "last": ""})  # agy out of tokens
+    assert orchestrate.route_order(tired, card, exhausted={"agy"}) == [("codex", None), ("claude", None)]
+    assert orchestrate.route_order(tired, card, exhausted={"agy", "codex"}) == [("claude", None)]  # only one left: the builder
+    fix = {**tired, "mr": {**tired["mr"], "verify": {"phase": "fix"}}}  # the builder fixing a verdict stays on its agent
+    assert orchestrate.route_order(fix, card, exhausted={"agy"})[0] == ("claude", None)
+    assert orchestrate.route_order(tired, card, first="claude", exhausted={"agy"})[0] == ("claude", None)  # a handoff leads
+
+
+def test_scan_sends_an_out_of_tokens_verifier_to_a_non_builder(cfg):
+    greenlight.CONFIG["agents"] = ["agy", "claude", "codex"]
+    ws_state.record_activity("v", "Dispatched claude for ci_green", kind="dispatch", step="ci_green", agent="claude")
+    note = " [agy out of tokens: dispatch with claude]"
+    r = _verify_row("v", card="v", nxt={"agent": "claude"}, agent={"state": "done", "type": "agy", "last": ""})
+    r["next"]["action"] += note
+    other = row("w", "ci_green", card="w", nxt={"agent": "claude"}, action="Fix CI" + note)  # not a verifier: as it was
+    greenlight.verifier_not_builder([r, other])
+    assert r["next"]["agent"] == "codex" and r["next"]["action"].endswith(" [agy out of tokens: dispatch with codex]")
+    assert other["next"]["agent"] == "claude" and other["next"]["action"].endswith(note)
+    greenlight.CONFIG["agents"] = ["agy", "claude"]  # no other agent: the builder's after all
+    r["next"].update(agent="claude", action="Verify" + note)
+    greenlight.verifier_not_builder([r])
+    assert r["next"]["agent"] == "claude"
+
+
+def test_dispatch_logs_the_model_a_verifier_ran_on(cfg, monkeypatch):
+    launched = []
+    _dispatch_env(monkeypatch, launched)
+    r = row("ws", "mr_open")
+    r["card"] = "ws"
+    assert orchestrate.dispatch(r, ws_state.load("ws")) == ("claude", "")
+    assert orchestrate.launched_model("claude") == "default"  # the harness's own default: said so, not left blank
+    orchestrate.log({"ws": "ws", "did": "dispatched claude", "step": "mr_open", "model": "default"}, row=r)
+    assert any(e.get("kind") == "orch" and e.get("model") == "default" and e.get("harness") == "claude" for e in cfg)

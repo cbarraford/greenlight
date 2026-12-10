@@ -163,10 +163,11 @@ def _dispatch_diag(entry, row):
     """A dispatch's attribution for diag.py bench: the agent it went to (from `did`), and the row's repo and worktree, hashed."""
     words = str(entry.get("did") or "").split(" ")
     agent = words[1] if len(words) > 1 and words[0] == "dispatched" and words[1] in AGENT_TOKENS else None
+    model = guardrails.model_token(entry.get("model")) if agent else None  # which model it ran on: "default" for the harness's own
     if not row:
-        return {"harness": agent}
+        return {"harness": agent, "model": model}
     path, iid = row.get("path"), (row.get("mr") or {}).get("iid")
-    return {"harness": agent, "repo_h": diag.h(row.get("project")), "wt_h": diag.h(os.path.realpath(path)) if path else None,
+    return {"harness": agent, "model": model, "repo_h": diag.h(row.get("project")), "wt_h": diag.h(os.path.realpath(path)) if path else None,
             "mrid_h": diag.h(f"{row.get('project')}#{iid}") if iid else None}  # as greenlight.py's verify event hashes its MR
 
 
@@ -686,18 +687,37 @@ def prompt_pick(r):
     return prompt_store.prompt_agent(r["project"].rsplit("/", 1)[-1], kind)
 
 
+def fresh_verifier(r):
+    """A fresh verifier's turn: the `verified` step, not the builder fixing a verdict."""
+    return r.get("next", {}).get("step") == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") != "fix"
+
+
+def last_builder(r, card, agents):
+    """The agent that last built this MR: the newest dispatch (a card lists them newest first) that wasn't a fresh
+    verifier's, a builder fixing a verdict (sig verified-fix@…) included. A step change clears the dispatches, so then the
+    newest dispatch line in the card's activity before the `verified` step; else the row's own agent; None when unknown."""
+    for d in card.get("dispatches") or []:
+        if d.get("agent") in agents and (d.get("step") != "verified" or str(d.get("sig") or "").startswith("verified-fix")):
+            return d["agent"]
+    for e in card.get("activity") or []:
+        if e.get("kind") == "dispatch" and e.get("agent") in agents and e.get("step") != "verified":
+            return e["agent"]
+    own = (r.get("agent") or {}).get("type")
+    return own if own in agents else None
+
+
+def builder_last(r, card, agents):
+    """agents in order, with the last builder moved to the end on a fresh verifier's turn: it never grades its own work
+    while another agent can, and only when none is left. Any other step, or an unknown builder: as given."""
+    b = last_builder(r, card, agents) if fresh_verifier(r) else None
+    return [a for a in agents if a != b] + [a for a in agents if a == b]
+
+
 def _cross_model_verifier(r, card, agents):
     """For a fresh `verified` run (not a builder fix), prefer a different agent from the last builder."""
-    if len(agents) < 2 or r.get("next", {}).get("step") != "verified":
+    if len(agents) < 2 or not fresh_verifier(r) or not last_builder(r, card, agents):
         return None
-    if ((r.get("mr") or {}).get("verify") or {}).get("phase") == "fix":
-        return None
-    last_builder = next((d.get("agent") for d in reversed(card.get("dispatches") or [])
-                         if d.get("agent") in agents and d.get("step") != "verified"), None)
-    last_builder = last_builder or ((r.get("agent") or {}).get("type") if (r.get("agent") or {}).get("type") in agents else None)
-    if not last_builder:
-        return None
-    return next((a for a in agents if a != last_builder), None)
+    return builder_last(r, card, agents)[0]
 
 
 def route_order(r, card, first=None, exhausted=()):
@@ -712,7 +732,10 @@ def route_order(r, card, first=None, exhausted=()):
     seq = [*lead_pairs, *routes]
     if pick:  # routing's own (harness, model) entries stay as they are
         seq = [pick[:2] if p == (pick[0], None) else p for p in ([pick[:2]] if lead == pick[0] else []) + seq]
-    fresh_verify = r["next"].get("step") == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") != "fix"
+    fresh_verify = fresh_verifier(r)
+    builder = last_builder(r, card, {*harness.H, *(greenlight.CONFIG.get("agents") or [])}) if fresh_verify else None
+    if builder and not first and not (pick and pick[0] == builder):  # the builder's agent last: a verifier whose agent is out
+        seq = [p for p in seq if p[0] != builder] + [p for p in seq if p[0] == builder]  # of tokens falls to another one
     if fullsend.is_member(r) and not first and not fresh_verify:  # full send: its model runs the agents, ahead of routing and the
         seq = [fullsend.route()[:2], *seq]                          # prompt picks; never the fresh verifier (no self-grading)
     return [p for p in dict.fromkeys(seq) if p[0] not in exhausted]
@@ -723,6 +746,12 @@ def _label(pair):
 
 
 LAST_LAUNCH: dict[str, str] = {}  # the model and effort the last dispatch() launched with, for its activity line
+
+
+def launched_model(agent):
+    """The model the last dispatch ran on: the one it launched with, else the harness's configured default, else "default"
+    (the harness CLI's own, which greenlight can't see). A verifier's line then says which model graded."""
+    return LAST_LAUNCH.get("model") or harness.default_model_for(agent)[0] or "default"
 
 
 def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(), peers=()):
@@ -2452,13 +2481,14 @@ def _record_dispatch_success(r, name, a, key, ref, agent, v, assignment, gate, t
             greenlight.resolve(old, "full send: its model judged it again and acted")
         _log_precheck_failure(name, key, ref, r, gate, tryout_failed)
         _clear_superseded_peers(a["sig"], supersede_peers if (r.get("mr") or {}).get("iid") else [])
-        log({"ws": name, "mr": ref, "did": f"dispatched {agent}", "step": r["next"]["step"]}, row=r)
+        model = launched_model(agent)
+        log({"ws": name, "mr": ref, "did": f"dispatched {agent}", "step": r["next"]["step"], "model": model}, row=r)
         ws_state.record_activity(
             key, f"Dispatched {agent} for {r['next']['step']}", kind="dispatch",
             step=r["next"]["step"], sha=(r.get("mr") or {}).get("sha") or "",
             target=(r.get("mr") or {}).get("target_branch") or "",
             detail=r["next"]["action"][:160], ok=True, agent=agent,
-            model=LAST_LAUNCH.get("model"), effort=LAST_LAUNCH.get("effort"),
+            model=model, effort=LAST_LAUNCH.get("effort"),
         )
         greenlight.note(name, f"{ref} {r['next']['step']}: {r['next']['action'][:160]} → dispatched {agent} with its state card (orchestrator)")
     except Exception as e:
