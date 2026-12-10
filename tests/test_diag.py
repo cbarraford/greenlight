@@ -59,7 +59,7 @@ def test_app_pane_open_why_and_bridge_lifecycle_fields_survive_clean():
     for why in ("bridge", "no_bridge", "not_ready", "cooldown", "no_scripts", "wd_fallback", "wd_fail", "exit_before_prompt"):
         rec = {"kind": "pane_open", "name": "direct", "host_kind": "remote", "fallback": False, "why": why, "secs": 75.03}
         assert diag.clean(rec) == rec, why
-    life = {"kind": "bridge", "did": "died", "host_kind": "remote", "reason": "exit", "rc": 255, "secs": 4.2,
+    life = {"kind": "bridge", "did": "died", "host_kind": "remote", "reason": "exit", "rc": 255, "up_secs": 4.2,
             "was_ready": False, "draining": False, "panes": 2}
     assert diag.clean(life) == life
     assert diag.clean({"why": "lost the route to some.host"}) == {"dropped": 1}

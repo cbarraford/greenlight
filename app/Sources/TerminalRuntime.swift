@@ -474,10 +474,11 @@ final class TermBridgePool {
         return Self.skipReason(exists: bridges[key] != nil, ready: bridges[key]?.ready == true, cooldownUntil: cooldown[key], now: Date())
     }
 
-    /// The `bridge` lifecycle event: tokens and numbers only, never the host.
+    /// The `bridge` lifecycle event: tokens and numbers only, never the host. `secs` (diag.py's p50/p95 per kind) is
+    /// time-to-ready on `ready` only; the other events carry the bridge's age as `up_secs`, so lifetimes don't skew it.
     private static func lifecycle(_ did: String, key: String, bridge b: Bridge? = nil, _ extra: [String: Any] = [:]) {
         var f: [String: Any] = ["did": did, "host_kind": key == "local" ? "local" : "remote"]
-        if let b { f["secs"] = (Date().timeIntervalSince(b.startedAt) * 1000).rounded() / 1000 }
+        if let b { f[did == "ready" ? "secs" : "up_secs"] = (Date().timeIntervalSince(b.startedAt) * 1000).rounded() / 1000 }
         Diag.event("bridge", f.merging(extra) { cur, _ in cur })
     }
 
