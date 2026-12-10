@@ -46,7 +46,6 @@ from harness_limits import (
     LIMIT_COOLDOWN as LIMIT_COOLDOWN,
     USAGE_STALE as USAGE_STALE,
     _window_applies as _window_applies,
-    cap_until as cap_until,
     clear_limit as clear_limit,
     emit_fallback as emit_fallback,
     fallback_reason as fallback_reason,
@@ -59,7 +58,6 @@ from harness_limits import (
     parse_fallback_flags as parse_fallback_flags,
     parse_fallback_spec as parse_fallback_spec,
     record_limit as record_limit,
-    recorded_until as recorded_until,
     until_text as until_text,
 )
 from worktree_trust import (

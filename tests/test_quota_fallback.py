@@ -123,6 +123,8 @@ again = harness_limits.note_screen_limit("opencode", "You've hit your usage limi
 assert abs(again - (first + 10 + 2 * harness_limits.LIMIT_COOLDOWN)) < 1, (again, first)
 third = harness_limits.note_screen_limit("opencode", "You've hit your usage limit.", now=again + 10, pane="n3")
 assert abs(third - (again + 10 + 4 * harness_limits.LIMIT_COOLDOWN)) < 1
+two_panes = harness_limits.note_screen_limit("opencode", "You've hit your usage limit.", now=again + 20, pane="n4")
+assert two_panes - third < 30 and json.loads((HOME / "provider-limits.json").read_text())["opencode"]["streak"] == 2  # same live limit: no extra step
 harness_limits.clear_limit("opencode")
 # a record from before this change (seen as one string, no streak) still reads
 (HOME / "provider-limits.json").write_text(json.dumps(json.loads((HOME / "provider-limits.json").read_text())
