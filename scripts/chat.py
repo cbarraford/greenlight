@@ -16,7 +16,7 @@ Every command streams JSON lines (events, see Norm) for the Greenlight app:
                                      # itself first (--always: and keeps its Always-allow rules), a rule one rides on --allowedTools
   chat.py allow [list] | allow rm <rule>      # the Always-allow rules every window's Chief runs with (chief_perms)
 """
-import contextlib, fcntl, glob, hashlib, io, json, math, os, re, signal, subprocess, sys, threading, time, uuid
+import contextlib, fcntl, glob, hashlib, io, json, math, os, re, shlex, signal, subprocess, sys, threading, time, uuid
 from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -228,6 +228,7 @@ BGFILE = os.path.join(DIR, "bg.json")  # the running turn's background shells
 CODEX_SESSIONS = os.path.join(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex"), "sessions")
 SCRIPTS = os.path.dirname(os.path.realpath(__file__))
 RESCAN = f"python3 {SCRIPTS}/greenlight.py scan >/dev/null; python3 {SCRIPTS}/dash.py board"  # Chief's refresh: PROMPT, done_note
+SCAN_ONE = f"python3 {SCRIPTS}/greenlight.py scan --workspace"  # one workspace's refresh: it prints just that row (PROMPT, done_note)
 PROMPT = (
     "You are greenlight (the user also calls you greenlight), talking with the user through their Mac menubar app. "
     "For anything about workspaces, MRs, agents or automations, follow " + os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "SKILL.md") + " and its memory notes. "
@@ -267,8 +268,10 @@ PROMPT = (
     "it's on the user what to do. It's greenlight's latest scan; trust it over memory and say where a workspace is in its lifecycle "
     "when it matters. Asked what to work on (or checked in on), pick 1–3 from it: blocks on the user first (others wait on them), "
     "then the user's moves closest to merge, then anything whose agent is idle; say why and the one next action for each. "
-    "Refresh the workspaces whenever you see fit (the board looks stale, or you just dispatched, merged, created or cleaned one up): "
-    "`" + RESCAN + "` rescans every workspace, "
+    "Refresh the workspaces whenever you see fit. After you dispatch to, merge or create one workspace, `" + SCAN_ONE + " <its path>` "
+    "rescans just it, updates the user's dashboard and prints its fresh row (owner, step, MR, name, next action). When the board "
+    "looks stale, the user asks about everything, or a change crosses workspaces (an MR stacked on the one you merged, a base branch "
+    "that moved), `" + RESCAN + "` rescans every workspace, "
     "updates the user's dashboard and prints the fresh board (in a window, `dash.py board` is scoped to that window; "
     "`dash.py board --all` prints every workspace on this host). "
     "A board line ending `· lives on <host>` is a workspace on another host greenlight runs on (config `peers`): this host's "
@@ -564,13 +567,77 @@ def board_note(query="", key="", seen=None, snapshot=None):
     return note
 
 
+DONE_SCAN_MAX = 2  # more one-workspace scans than this, one after another, take longer than one full scan (it runs repos in parallel)
+DONE_END = re.compile(r": (?:done|failed)\b")  # where a button's line says how it ended: its error text can say "on <x>" too
+
+
+def _last_rows():
+    """The latest scan's rows (last.json), or None when there's none to read."""
+    try:
+        with open(os.path.join(os.environ.get("GREENLIGHT_HOME") or os.path.expanduser("~/.greenlight"), "last.json")) as fh:
+            rows = json.load(fh)["rows"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return [r for r in rows if isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"]] if isinstance(rows, list) else None
+
+
+def done_workspaces(lines, rows):
+    """The scan rows the buttons' lines are about (`- <what> on <who> (<MR>, head <sha>): <how it ended>`, the app's actedLine:
+    who is a board name or a worktree path), or None when a line doesn't name exactly one row: a workspace made since the scan,
+    a repo, a name two workspaces share. Matched against the rows, not parsed: a verb can end in "on" (`steward on on x`)."""
+    hits: dict = {}
+    for line in lines:
+        m = DONE_END.search(line)
+        head = line[:m.start() + 2] if m else line
+        found = {r["path"]: r for r in rows for who in (r.get("name"), r["path"])
+                 if isinstance(who, str) and who and (f" on {who} (" in head or f" on {who}: " in head)}
+        if len(found) != 1:
+            return None
+        hits.update(found)
+    return list(hits.values())
+
+
+def stacked_on(row, rows):
+    """Names of the rows whose MR targets this workspace's branch in its project: a button here (a merge) moves them too."""
+    branch = row.get("branch")
+    return [r.get("name") or r["path"] for r in rows if branch and r is not row and r.get("project") == row.get("project")
+            and (r.get("mr") or {}).get("target_branch") == branch]
+
+
+def done_refresh(lines):
+    """done_note's refresh: a one-workspace scan (SCAN_ONE) of each workspace the buttons touched, or RESCAN, with why, when a
+    line names no one scanned workspace, another's MR is stacked on one, or more than DONE_SCAN_MAX of them need a scan."""
+    full = "The BOARD you have may lag behind a button: run `" + RESCAN + "` before you say where these stand."
+    rows = _last_rows()
+    touched = done_workspaces(lines, rows) if rows else None
+    if not touched:
+        return full
+    stacked = sorted({n for r in touched for n in stacked_on(r, rows)})
+    if stacked:
+        return (f"{', '.join(stacked[:5])} {'is' if len(stacked) == 1 else 'are'} stacked on a workspace these buttons touched, "
+                "so they may have moved more than one. " + full)
+    live = [r for r in touched if os.path.isdir(r["path"])]
+    gone = [r.get("name") or r["path"] for r in touched if r not in live]
+    if len(live) > DONE_SCAN_MAX:
+        return full
+    note = (f"{', '.join(gone)} {'is deleted: it leaves' if len(gone) == 1 else 'are deleted: they leave'} the board by itself. "
+            if gone else "")
+    if not live:
+        return note.strip()
+    cmds = "; ".join(f"{SCAN_ONE} {shlex.quote(r['path'])}" for r in live)
+    return (note + "The BOARD you have may lag behind a button: run `" + cmds + "` before you say where these stand (it rescans "
+            "just " + ("that workspace and prints its" if len(live) == 1 else "those workspaces and prints each") + " fresh row: owner, step, MR, "
+            "name, next action). A merge can also put others in its repo behind or in conflict: when the user asks about those "
+            "or the whole board, run `" + RESCAN + "`.")
+
+
 def done_note(lines):
     """The dashboard buttons the user pressed since Chief's last turn and how each ended (the app's Core.acted, #175).
     Kept out of the message itself, so decisions.heard / turn_kind and GREENLIGHT_REQUEST still see only what was typed."""
     lines = "\n".join(line for line in (lines or "").splitlines() if line.strip())[:8000]
     return ("(Greenlight, not typed by the user: since your last turn they pressed these dashboard buttons themselves; "
             "each line is how it ended. Don't ask about or redo what's done, and say so if they ask whether you saw it. "
-            "The BOARD you have may lag behind a button: run `" + RESCAN + "` before you say where these stand.)\n"
+            + done_refresh(lines.splitlines()) + ")\n"
             + lines + "\n\n") if lines else ""
 
 

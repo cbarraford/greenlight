@@ -1071,6 +1071,74 @@ def test_buttons_go_ahead_of_the_message_not_into_it(tmp_path, monkeypatch):
     assert sent == [("hi", "- park on a: done")], sent  # the message stays what was typed
 
 
+def _done_rows(tmp_path, monkeypatch, *rows):
+    """A scratch GREENLIGHT_HOME whose last.json holds rows {name, branch, project, target, live}: live ones get a worktree dir."""
+    home = tmp_path / "home"
+    home.mkdir(parents=True)
+    monkeypatch.setenv("GREENLIGHT_HOME", str(home))
+    out = []
+    for i, (name, branch, project, target, live) in enumerate(rows):
+        path = tmp_path / "wt" / f"{name} {i}"  # a space: the command must quote it
+        if live:
+            path.mkdir(parents=True)
+        out.append({"id": f"wt-{i}", "name": name, "path": str(path), "branch": branch, "project": project,
+                    "mr": {"ref": f"#{i + 1}", "target_branch": target} if target else None,
+                    "next": {"step": "review", "owner": "me", "action": "x"}})
+    (home / "last.json").write_text(json.dumps({"rows": out}))
+    return [r["path"] for r in out]
+
+
+def _scans_first(note, *paths):
+    import shlex
+    cmd = "; ".join(f"{chat.SCAN_ONE} {shlex.quote(p)}" for p in paths)
+    return f"run `{cmd}` before you say where these stand" in note
+
+
+def _full_first(note):
+    return f"run `{chat.RESCAN}` before you say where these stand" in note
+
+
+def test_done_note_scans_just_the_workspaces_the_buttons_touched(tmp_path, monkeypatch):
+    # a button acts on one workspace: Chief rescans that one (p50 ~7 s on the Mac), not the fleet (p50 ~12 s, ~29 s remote)
+    a, b, _ = _done_rows(tmp_path, monkeypatch, ("faster-qa", "fq", "octo/app", "main", True),
+                         ("on", "st", "octo/app", "main", True), ("other", "o", "octo/app", "main", True))
+    note = chat.done_note("- merge on faster-qa (#1, head 0123456789ab): failed: blocked on other: done")
+    assert _scans_first(note, a) and not _full_first(note), note  # the error's "on other: done" names nothing
+    assert "prints its fresh row" in note and chat.RESCAN in note  # the whole board / a merge's siblings: still the full scan
+    note = chat.done_note("- steward on on faster-qa (#1): done\n- park on " + b + ": done")  # a verb ending in "on"; a path
+    assert _scans_first(note, a, b) and not _full_first(note), note
+    assert "scan --workspace" in chat.PROMPT and chat.RESCAN in chat.PROMPT  # the PROMPT names both refreshes
+
+
+def test_done_note_falls_back_to_the_full_rescan(tmp_path, monkeypatch):
+    done = "- merge on parent (#1, head 0123456789ab): done"
+    # no scan to read yet: the full rescan
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path / "nothing"))
+    assert _full_first(chat.done_note(done)) and chat.SCAN_ONE not in chat.done_note(done)
+    # an MR stacked on the merged workspace: its child moved too
+    _done_rows(tmp_path, monkeypatch, ("parent", "feat", "octo/app", "main", True), ("child", "feat-2", "octo/app", "feat", True))
+    note = chat.done_note(done)
+    assert _full_first(note) and "child is stacked on" in note and chat.SCAN_ONE not in note, note
+
+
+def test_done_note_full_rescan_when_a_line_names_no_one_workspace(tmp_path, monkeypatch):
+    _done_rows(tmp_path / "1", monkeypatch, ("qa", "q1", "octo/app", "main", True), ("qa", "q2", "octo/api", "main", True))
+    assert _full_first(chat.done_note("- mark ready on qa (#1): done"))  # two workspaces share the name
+    _done_rows(tmp_path / "2", monkeypatch, ("a", "a", "octo/app", "main", True), ("b", "b", "octo/app", "main", True),
+               ("c", "c", "octo/app", "main", True))
+    assert _full_first(chat.done_note("- park on a: done\n- park on b: done\n- new workspace on fresh-one: done"))  # made since the scan
+    note = chat.done_note("- park on a: done\n- park on b: done\n- park on c: done")  # three serial scans outlast one full scan
+    assert _full_first(note) and chat.SCAN_ONE not in note, note
+
+
+def test_done_note_a_deleted_workspace_needs_no_scan(tmp_path, monkeypatch):
+    gone, kept = _done_rows(tmp_path, monkeypatch, ("old", "o", "octo/app", "main", False), ("kept", "k", "octo/app", "main", True))
+    note = chat.done_note("- delete the workspace on old (#1): done")
+    assert "old is deleted: it leaves the board by itself" in note and chat.SCAN_ONE not in note and not _full_first(note), note
+    note = chat.done_note("- delete the workspace on old (#1): done\n- merge on kept (#2): done")
+    assert "old is deleted" in note and _scans_first(note, kept) and gone not in note.split("before you say")[0].split("run `")[1], note
+
+
 def test_board_context_uses_current_card_identity(tmp_path, monkeypatch):
     import dash, ws_state
     monkeypatch.setattr(dash.greenlight, "STATE", tmp_path)
