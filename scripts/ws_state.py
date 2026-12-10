@@ -1580,8 +1580,8 @@ def stage_attempts(card, row, *, check_local=False, local_cache=None):
     count = len(failed)
     here = [d.get("sig") == cur_sig or bool(sha and d.get("sha") == sha) for d in failed]
     same_sha = sum(here)
-    real = [h for d, h in zip(failed, here, strict=True) if not died_on_quota(d, row, card.get("dispatches") or [])]  # listed, but a quota death never makes it stuck
-    stuck = bool(any(real) or len(real) >= 2)
+    counted_here = [h for d, h in zip(failed, here, strict=True) if not died_on_quota(d, row, card.get("dispatches") or [])]  # listed, but a quota death never makes it stuck
+    stuck = bool(any(counted_here) or len(counted_here) >= 2)
     nxt_agent = nxt.get("agent")
     if stuck and count == 1 and "out of tokens" in (nxt.get("action") or "") and nxt_agent and nxt_agent not in {d.get("agent") for d in failed}:
         stuck = False

@@ -733,7 +733,7 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
     pick = prompt_pick(r)
     if not order:
         return None, "rejected: all configured agents are exhausted"
-    order, capped = harness.split_capped(order, canon=harness.canonical)
+    order, capped = harness.split_capped(order)
     guardrails.emit_quota([(a, m, "cap") for a, m, _ in capped], r["next"].get("step"))
     if not order:
         return None, "rejected: " + out_of_quota(capped)
@@ -1144,7 +1144,7 @@ def out_of_quota(capped):
 def quota_hold(r, card, exhausted=(), order=None):
     """Why every candidate for this launch is out of quota until a known reset (it waits, asking no one), else None."""
     order = route_order(r, card, exhausted=exhausted) if order is None else order
-    ready, capped = harness.split_capped(order, canon=harness.canonical)
+    ready, capped = harness.split_capped(order)
     if not order or ready:
         return None
     guardrails.emit_quota([(a, m, "cap") for a, m, _ in capped], r["next"].get("step"), did="defer")

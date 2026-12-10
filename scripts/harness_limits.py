@@ -255,22 +255,39 @@ def _limit_until(name: str, text: str, model: str | None, t: float) -> float:
     return named if named else min(reset, t + MAX_COOLDOWN) if reset and reset > t else t + LIMIT_COOLDOWN
 
 
-def note_screen_limit(name: str, text: str, printed: float | None = None, now: float | None = None) -> float:
+SEEN_MAX = 16  # limit screens remembered per agent: one per pane that showed it
+
+
+def _seen(rec: dict[str, Any]) -> list[str]:
+    """The limit screens a record remembers (a list; one string from before it was a list)."""
+    v = rec.get("seen")
+    return [x for x in v if isinstance(x, str)] if isinstance(v, list) else [v] if isinstance(v, str) else []
+
+
+def note_screen_limit(name: str, text: str, printed: float | None = None, now: float | None = None, pane: str = "") -> float:
     """Record the limit an agent's screen shows (the scan reads the same screen every tick) and return its end. The
     countdown runs from `printed` (the pane's last output, so the line's print time) when known. The screen is
-    remembered by a hash of its limit text: the same screen read again is the limit already recorded, never a fresh
-    one after its reset or a redraw. A recorded limit is never shortened (another path may know a later reset)."""
+    remembered by a hash of its pane and limit line (the last SEEN_MAX per agent): the same screen read again is the limit already recorded, never a
+    fresh one after its reset or a redraw; a new pane's hit (a fresh dispatch ran out again) is always recorded. A hit
+    with no reset known (no countdown, no usage.json reset) right after the last one lapsed backs off: 5 min, 10, 20…
+    up to an hour, so an agent out for days is probed at most hourly. A recorded limit is never shortened."""
     t = time.time() if now is None else now
-    seen = hashlib.sha256(limit_tail(text).encode()).hexdigest()[:12]
-    until = _limit_until(name, text, None, printed or t)
+    base = printed or t
+    seen = hashlib.sha256(f"{pane}\n{limit_tail(text).partition(chr(10))[0].strip()}".encode()).hexdigest()[:12]
+    until = _limit_until(name, text, None, base)
     with contextlib.suppress(OSError), _limits_lock():
         limits = _load_limits(use_cache=False)
         rec: dict[str, Any] = limits.get(name) or {}
         old = rec.get("until")
         old = float(old) if isinstance(old, int | float) and not isinstance(old, bool) else 0.0
-        if rec.get("seen") == seen:  # the same screen: its limit is recorded (a redraw moves the output time, not the reset)
+        screens = _seen(rec)
+        if seen in screens:  # a screen read before: its limit is recorded (a redraw moves the output time, not the reset)
             return old
-        limits[name] = {**rec, "until": int(max(until, old if old > t else 0)), "at": int(t), "reason": "rate_limit", "seen": seen}
+        streak = int(rec.get("streak") or 0) + 1 if old and t - old < 86400 else 0  # out again within a day of the last
+        if until == base + LIMIT_COOLDOWN:  # nothing names the reset: back off
+            until = base + min(LIMIT_COOLDOWN * 2 ** min(streak, 8), MAX_COOLDOWN)
+        limits[name] = {"until": int(max(until, old if old > t else 0)), "at": int(t), "reason": "rate_limit",
+                        "seen": [*screens, seen][-SEEN_MAX:], "streak": streak}
         _save_limits(limits)
         return float(limits[name]["until"])
     return until
@@ -283,7 +300,8 @@ def record_limit(name: str, text: str = "", model: str | None = None, now: float
     until = _limit_until(name, text, model, t)
     with contextlib.suppress(OSError), _limits_lock():
         limits = _load_limits(use_cache=False)
-        limits[name] = {"until": int(until), "at": int(t), "reason": "rate_limit"}
+        limits[name] = {"until": int(until), "at": int(t), "reason": "rate_limit",
+                        **({"seen": _seen(limits[name])} if isinstance(limits.get(name), dict) and _seen(limits[name]) else {})}
         _save_limits(limits)
     return until
 
@@ -346,7 +364,7 @@ def clear_limit(name: str) -> None:
     with contextlib.suppress(OSError), _limits_lock():
         limits = _load_limits(use_cache=False)
         if name in limits:
-            seen = limits[name].get("seen")  # kept: the old limit screen still on a pane must not re-arm it
+            seen = _seen(limits[name])  # kept: an old limit screen still on a pane must not re-arm it
             if seen:
                 limits[name] = {"seen": seen}
             else:

@@ -98,6 +98,38 @@ harness_limits.note_screen_limit("pi", AGY_SCREEN[2], now=after)
 harness_limits.clear_limit("pi")
 assert harness_limits.note_screen_limit("pi", AGY_SCREEN[2], printed=after - 10, now=after) == 0.0 and not harness.is_capped("pi")
 harness_limits.clear_limit("pi")
+# round 4: two panes showing agy's limit, read with no output time: each is recorded once, nothing re-arms after the reset
+t1 = time.time()
+a = harness_limits.note_screen_limit("pi", "⚠ Individual quota reached. Resets in 58h32m9s.", now=t1, pane="p1")
+b = harness_limits.note_screen_limit("pi", "⚠ Individual quota reached. Resets in 40h1m0s.", now=t1 + 60, pane="p2")
+assert b == a  # never shortened
+for k in range(1, 4):  # 70 h steps: both screens still on their panes
+    harness_limits.note_screen_limit("pi", "⚠ Individual quota reached. Resets in 58h32m9s.", now=t1 + 70 * 3600 * k, pane="p1")
+    harness_limits.note_screen_limit("pi", "⚠ Individual quota reached. Resets in 40h1m0s.\n> half-typed draft", now=t1 + 70 * 3600 * k, pane="p2")
+    assert harness_limits.cap_until("pi", now=t1 + 70 * 3600 * k) is None
+harness_limits.clear_limit("pi")
+harness_limits.note_screen_limit("pi", "⚠ Individual quota reached. Resets in 58h32m9s.", now=t1 + 300 * 3600, pane="p1")
+assert harness_limits.cap_until("pi", now=t1 + 300 * 3600) is None  # cleared by a success: the old screen doesn't re-arm it
+harness_limits.record_limit("pi", "", now=t1 + 301 * 3600)  # another path's record keeps the screens it saw
+harness_limits.clear_limit("pi")
+harness_limits.note_screen_limit("pi", "⚠ Individual quota reached. Resets in 40h1m0s.", now=t1 + 302 * 3600, pane="p2")
+assert harness_limits.cap_until("pi", now=t1 + 302 * 3600) is None
+harness_limits.clear_limit("pi")
+# round 4: no reset known and the same text on a new pane (a fresh dispatch ran out again): recorded, backing off
+t2 = time.time()
+first = harness_limits.note_screen_limit("opencode", "You've hit your usage limit.", now=t2, pane="n1")
+assert abs(first - (t2 + harness_limits.LIMIT_COOLDOWN)) < 1
+again = harness_limits.note_screen_limit("opencode", "You've hit your usage limit.", now=first + 10, pane="n2")
+assert abs(again - (first + 10 + 2 * harness_limits.LIMIT_COOLDOWN)) < 1, (again, first)
+third = harness_limits.note_screen_limit("opencode", "You've hit your usage limit.", now=again + 10, pane="n3")
+assert abs(third - (again + 10 + 4 * harness_limits.LIMIT_COOLDOWN)) < 1
+harness_limits.clear_limit("opencode")
+# a record from before this change (seen as one string, no streak) still reads
+(HOME / "provider-limits.json").write_text(json.dumps(json.loads((HOME / "provider-limits.json").read_text())
+                                                     | {"pi": {"until": 1, "at": 0, "reason": "rate_limit", "seen": "abc123"}}))
+harness_limits.clear_caches()
+assert harness_limits.cap_until("pi") is None and harness_limits.note_screen_limit("pi", "You've hit your usage limit.", pane="x") > time.time()
+harness_limits.clear_limit("pi")
 # record_limit's other callers (auto, chat, harness) pass raw output: only the limit message's own countdown counts
 assert harness_limits.record_limit("opencode", "notes: the token resets in 3 days\nYou've hit your usage limit.", now=1000.0) == 1000 + harness_limits.LIMIT_COOLDOWN
 harness_limits.clear_limit("opencode")
@@ -121,10 +153,10 @@ r = row("first-pick")
 with mock.patch.object(orchestrate, "launch", side_effect=lambda a, *x, **k: launched.append(a)):
     agent, err = orchestrate.dispatch(r, ws_state.load(r["card"]))
 assert (agent, err, launched) == ("claude", "", ["claude"]), (agent, err, launched)
-assert harness.uncapped_first(["agy", "claude", "codex"], canon=harness.canonical) == ["claude", "codex", "agy"]
-assert harness.uncapped_first(["antigravity", "claude"], canon=harness.canonical) == ["claude", "antigravity"]  # Orca's name for agy
+assert harness.uncapped_first(["agy", "claude", "codex"]) == ["claude", "codex", "agy"]
+assert harness.uncapped_first(["antigravity", "claude"]) == ["claude", "antigravity"]  # Orca's name for agy
 reset()
-assert harness.uncapped_first(["agy", "claude", "codex"], canon=harness.canonical) == ["agy", "claude", "codex"]  # no limit: config order
+assert harness.uncapped_first(["agy", "claude", "codex"]) == ["agy", "claude", "codex"]  # no limit: config order
 launched.clear()
 with mock.patch.object(orchestrate, "launch", side_effect=lambda a, *x, **k: launched.append(a)):
     assert orchestrate.dispatch(r, ws_state.load(r["card"]))[0] == "agy"  # the reset passed (no limit known): agy is back

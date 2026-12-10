@@ -39,6 +39,7 @@ from typing import Any
 import bins
 import diag
 import greenlight
+import harness_limits
 import worktree_trust
 from greenlight import CONFIG
 from harness_limits import (
@@ -59,8 +60,6 @@ from harness_limits import (
     parse_fallback_spec as parse_fallback_spec,
     record_limit as record_limit,
     recorded_until as recorded_until,
-    split_capped as split_capped,
-    uncapped_first as uncapped_first,
     until_text as until_text,
 )
 from worktree_trust import (
@@ -107,6 +106,16 @@ def canonical(name):
         return name
     low = name.strip().lower()
     return ALIASES.get(low, low) if low in ALIASES or low in H else name
+
+
+def split_capped(order, now=None):
+    """harness_limits.split_capped with Orca's agent names mapped to harness names (antigravity → agy)."""
+    return harness_limits.split_capped(order, now, canonical)
+
+
+def uncapped_first(agents, now=None):
+    """harness_limits.uncapped_first with Orca's agent names mapped to harness names (antigravity → agy)."""
+    return harness_limits.uncapped_first(agents, now, canonical)
 
 
 def harness_of(model):
