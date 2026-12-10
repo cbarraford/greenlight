@@ -45,7 +45,9 @@ extension App {
         if f != to.frame { to.setFrame(f, display: false) }
     }
     func joinShare(_ g: NSWindow, host: NSWindow) {
+        let was = fsShare?.guest
         leaveShare()  // one share at a time: another monitor's full-screen window takes the guest over
+        if let was, was !== g, was.isVisible { guestLook(was, on: false) }  // the other one's guest stays up: its own title bar back (unguest the rest once out of sight)
         restoreFrames[ObjectIdentifier(g)] = nil  // back in before it was out of sight
         let zb = g.standardWindowButton(.zoomButton)
         fsShare = (host, g, preFullScreen[ObjectIdentifier(host)] ?? sharedFrame(g.frame, min: g.minSize), (zb?.target, zb?.action))
