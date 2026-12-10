@@ -397,13 +397,19 @@ def pct(xs, p):
     return round(xs[min(len(xs) - 1, int(p * len(xs)))], 3)
 
 
+def unversioned_app(e):
+    """An app event from a build with no CFBundleVersion (Diag.swift's v "unknown"): a dev or scratch launch, not a
+    release. Such launches once made ~88% of a week's chat.send ssh_exits (~4 s each) and, pooled, hid the real p50 (~29 s)."""
+    return e.get("comp") == "app" and e.get("v") == "unknown"
+
+
 def spans(events):
-    """Timing and failure rate per span kind (cmd split by tool, phase by name, audit by gate)."""
+    """Timing and failure rate per span kind (cmd split by tool, phase by name, audit by gate, the app's ssh_exit by verb)."""
     groups: dict = {}
     for e in events:
         if not isinstance(e.get("secs"), (int, float)) or isinstance(e.get("secs"), bool):
             continue
-        label = str(e.get("kind")) + "".join(f".{e[k]}" for k in ("tool", "name", "gate") if k in e)
+        label = str(e.get("kind")) + "".join(f".{e[k]}" for k in ("tool", "name", "gate", "verb") if k in e)
         groups.setdefault(label, []).append(e)
     return {k: {"n": len(v), "p50": pct([e["secs"] for e in v], .5), "p95": pct([e["secs"] for e in v], .95),
                 "fail": round(sum(failed(e) for e in v) / len(v), 3)} for k, v in sorted(groups.items())}
@@ -757,6 +763,8 @@ def ade_name():
 
 
 def summary(after, events=None):
+    """`spans` leaves out unversioned app builds' events (unversioned_app), so ssh_exit.chat.send is real use;
+    `spans_unversioned_app` has theirs on their own."""
     events = read(after) if events is None else events
     now = time.time()
     return {
@@ -770,7 +778,8 @@ def summary(after, events=None):
         "errors_1h": sum(failed(e) for e in events if e.get("ts", 0) > now - 3600),
         "errors_24h": sum(failed(e) for e in events if e.get("ts", 0) > now - 86400),
         "top_errors": errors(events)[:10],
-        "spans": spans(events),
+        "spans": spans([e for e in events if not unversioned_app(e)]),
+        "spans_unversioned_app": spans(list(filter(unversioned_app, events))),
         "usage": usage(events),
         "stage": stage(events),
         "app": app_health(events),

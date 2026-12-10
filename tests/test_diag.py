@@ -695,3 +695,24 @@ def test_stat_key_sees_a_same_size_rewrite_within_one_mtime_tick(tmp_path):
     old = st.st_mtime_ns - 10_000_000_000  # settled (> 2 s old): the stat alone is the key, no read
     os.utime(f, ns=(old, old))
     assert diag.stat_key(f, f.stat())[3] == 0
+
+
+def test_summary_keeps_unversioned_app_builds_out_of_the_span_timings(diag_env, monkeypatch):
+    # an app with no CFBundleVersion (a dev or scratch launch: v "unknown") once made ~88% of a week's chat.send ssh_exits at
+    # ~4 s each, and pooled with real sends it hid the real p50: summary keeps them apart, and splits ssh_exit by verb
+    app = diag_env / "app.jsonl"
+    monkeypatch.setattr(diag, "app_path", lambda: app)
+    send = {"kind": "ssh_exit", "comp": "app", "verb": "chat.send", "rc": 0}
+    rows = [send | {"ts": 100 + i, "v": "unknown", "secs": 4.0} for i in range(8)]
+    rows += [send | {"ts": 200 + i, "v": "412", "secs": s} for i, s in enumerate((20.0, 30.0, 120.0))]
+    rows += [{"ts": 300, "kind": "ssh_exit", "comp": "app", "v": "412", "verb": "dash.stream", "rc": 0, "secs": 1.0}]
+    app.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    diag.event("chat_turn", ok=True, harness="claude", secs=25.0)  # the backend's v is its git SHA or "unknown": never left out
+    with mock.patch.object(diag, "_ver", "unknown"):
+        diag.event("chat_turn", ok=True, harness="claude", secs=35.0)
+    s = diag.summary(0)
+    assert s["spans"]["ssh_exit.chat.send"] == {"n": 3, "p50": 30.0, "p95": 120.0, "fail": 0.0}, s["spans"]
+    assert s["spans"]["ssh_exit.dash.stream"]["n"] == 1 and "ssh_exit" not in s["spans"]
+    assert s["spans_unversioned_app"] == {"ssh_exit.chat.send": {"n": 8, "p50": 4.0, "p95": 4.0, "fail": 0.0}}
+    assert s["spans"]["chat_turn"]["n"] == 2
+    assert diag.unversioned_app({"comp": "app", "v": "unknown"}) and not diag.unversioned_app({"comp": "chat", "v": "unknown"})
