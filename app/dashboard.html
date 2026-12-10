@@ -124,10 +124,6 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .btn.ico .badge{position:absolute;inset:-6px -6px auto auto;transform:none;min-width:16px;height:16px;padding:0 var(--sp-1);border-radius:var(--r-full);background:var(--fill-active);color:var(--text);
   font-size:var(--fs-1);line-height:16px;font-weight:600;font-style:normal;text-align:center;box-shadow:0 0 0 2px var(--bar)}
 .btn.ico .badge.needs{background:var(--orange);color:var(--on-orange)}
-.pal-btn{display:inline-flex;align-items:center;gap:var(--ds-space-4);height:var(--ds-layout-control-height-md);padding:0 var(--ds-space-8);border:0;border-radius:var(--ds-radius-sm);background:var(--ds-element-rest);color:var(--ds-fg-muted);font:var(--ds-type-label);white-space:nowrap}
-.pal-btn:hover{background:var(--ds-element-hover);color:var(--ds-fg-default)}
-.pal-btn:focus-visible{outline:none;box-shadow:var(--ds-ring)}
-.pal-btn kbd{font:var(--ds-type-caption);color:var(--ds-fg-muted);padding:0 var(--ds-space-4);border:1px solid var(--ds-border-default);border-radius:var(--ds-radius-xs)}
 .back{background:none;color:var(--text2);padding:0 var(--sp-2) 0 var(--sp-1);font-size:var(--fs-3)} .back:hover:not(:disabled){color:var(--text)}
 main{flex-grow:1;position:relative;overflow:auto}
 body.hasdock main{padding-right:var(--dock-w)}
@@ -719,6 +715,7 @@ body.hasdock:not(.nohex) .empty{right:var(--dock-w)}
 .empty>.spin{width:20px;height:20px;margin-bottom:var(--sp-1)} .empty>.ehx{color:var(--faint);margin-bottom:var(--sp-1)}
 .empty .eh{margin:0;font-size:var(--fs-4);line-height:var(--lh-4);font-weight:600;color:var(--text)}.empty .eh.sm{font-size:var(--fs-4);line-height:var(--lh-4)}
 .empty .ep{margin:0;max-width:44ch;font-size:var(--fs-3);line-height:var(--lh-3);color:var(--text2)}
+.empty .ep kbd{font:var(--ds-type-caption);color:var(--ds-fg-muted);padding:0 var(--ds-space-4);border:1px solid var(--ds-border-default);border-radius:var(--ds-radius-xs)}
 .empty .btn{margin-top:var(--sp-2);height:32px;padding:0 var(--sp-4);font-size:var(--fs-3)} .empty .ebtns{display:flex;gap:var(--sp-2)}
 .empty .ehex{position:relative;width:44px;height:44px;color:var(--red);display:flex;align-items:center;justify-content:center;margin-bottom:var(--sp-1)}
 .empty .ehex svg{position:absolute;inset:0;fill:var(--red-tint)} .empty .ehex svg path{vector-effect:non-scaling-stroke;stroke-width:1.5} .empty .ehex.wait{color:var(--text2)} .empty .ehex.wait svg{fill:var(--fill)} .empty .ehex .spin{position:relative;width:18px;height:18px} .empty .ehex b{position:relative;font-size:var(--fs-5);font-weight:700;color:var(--red-ink)}
@@ -1078,9 +1075,7 @@ body:has(>main.ov){background:var(--canvas)}
 .kdlg dt{display:flex;gap:var(--sp-1)} .kdlg dd{margin:0;color:var(--text2)}
 .kdlg .kbody{display:flex;flex-direction:column;gap:var(--sp-1)} .kdlg .phelp{font-size:var(--fs-2)}
 .kdlg .kfoot{display:flex;align-items:center;justify-content:flex-end;gap:var(--sp-2)} .kdlg .kerr{flex:1;min-width:0;color:var(--red-ink);font-size:var(--fs-2);overflow-wrap:anywhere}
-/* the bar's New task: always there */
-#bar .newtask{flex-shrink:0}
-@media (max-width:720px){#bar .newtask .lbl{display:none} #bar .newtask{width:28px;padding:0;justify-content:center}}
+/* the New task sheet (n, or ⌘J's New task…) */
 .sheet.plain{width:560px;max-width:calc(100% - 2 * var(--sp-5));padding:var(--sp-5)}
 .sheet.plain h2{font-size:var(--fs-5);line-height:var(--lh-5)}
 .sheet .search{width:100%;height:32px;padding:0 var(--sp-3);font-size:var(--fs-3)} .sheet .search.proj{max-width:none}
@@ -2354,7 +2349,7 @@ function topBar(){
     if (safeHttpUrl(mr.web_url)) bar.append(h("a", {class:"btn pri", href: mr.web_url}, `Open ${mrRef(mr)} in ${forgeName(mr)}`));
     return;
   }
-  const n = ui.snap ? counts() : {}, live = !!ui.snap && ui.snap.pucks.length > 0;  // not live: nothing to switch or search; the page's own button starts the first task
+  const n = ui.snap ? counts() : {}, live = !!ui.snap && ui.snap.pucks.length > 0;  // not live: nothing to switch or search; n starts the first task
   for (const p of ui.snap ? fsPucks().filter(p => MINE.includes(p.state)) : []) n[p.state] = (n[p.state] || 0) + 1;  // Chief's workspaces that need you count too
   const att = (n.needs || 0) + (n.raised || 0) + (n.crashed || 0);
   const attn = att && `${att} need${att > 1 ? "" : "s"} attention`;
@@ -2373,9 +2368,8 @@ function topBar(){
     const qInp = h("input", {class:"search", id:"q", type:"search", placeholder:"Search", "aria-label":"Search workspaces",
       oninput: e => { ui.q = e.target.value; renderMain(); renderPark(true) }, onkeydown: searchKey});
     const qWrap = h("span", {class:"qwrap"}, icon("search"), qInp);
-    const newTask = h("button", {class:"btn newtask", id:"newtask", title:"New task  N", "aria-label":"New task", "aria-keyshortcuts":"N", onclick: taskSheet}, PLUS.cloneNode(true), h("span", {class:"lbl"}, "New task"));
     const tailEl = h("span", {class:"bartail", style:"display:contents"});
-    bar.append(titleEl, segEl, qWrap, newTask, tailEl);
+    bar.append(titleEl, segEl, qWrap, tailEl);
     bar._mode = "board";
     bar._board = {titleEl, segEl, segBtns, qWrap, qInp, tailEl, tailSig: "", attSig: "", fsSig: ""};
   }
@@ -2425,15 +2419,8 @@ function setPathFilter(r, repos){
   ui.pathSet = Array.isArray(r) ? new Set(r) : null;
   ui.repoSet = Array.isArray(ui.repos) ? new Set(ui.repos) : null;
 }
-function palButton(){
-  const b = h("button", {type:"button", id:"pal-btn", class:"pal-btn", title:"Command Palette  ⌘J", "aria-label":"Command Palette"});
-  b.innerHTML = dsIconHTML("search", 14) + "<kbd>⌘J</kbd>";
-  b.addEventListener("click", () => post({cmd:"palette", mode:"jump"}));
-  return b;
-}
-function barTail(){  // palette trigger, bell and chat toggle; Settings is ⌘, and the app menu
+function barTail(){  // bell and chat toggle; New task is n or ⌘J's "New task…", the palette ⌘J, Settings ⌘, and the app menu
   return [
-    palButton(),
     (n => h("button", {class:"btn ico dqbtn" + (ui.dq.open ? " on" : ""), "aria-pressed": String(ui.dq.open), "aria-keyshortcuts": "Meta+Shift+U", onclick: () => { ui.dq.t = 0; if (!ui.dq.open) post({cmd: "queue"}); dqToggle() },  // the bell is the Decision Queue: every gate waiting on you
         title: (n ? `${n} decision${n > 1 ? "s" : ""} waiting on you` : "Nothing waiting on you") + "  ⌘⇧U", "aria-label": n ? `Decision queue: ${n} waiting` : "Decision queue: none waiting"},
       bellSvg(16, !!n),
@@ -4731,9 +4718,9 @@ function renderNone(main){  // no workspaces at all: start one; all hidden by th
   main.append(h("div", {class:"empty"},
     icon("hex", 56, "ehx"),
     h("h2", {class:"eh"}, none ? "No workspaces yet" : "No workspaces in this view"),
-    h("p", {class:"ep"}, none ? "Start a task and an agent will open a workspace for it. Workspaces appear here as hexes." : "The project or parked filter hides every workspace."),
-    none ? h("button", {class:"btn primary", onclick: taskSheet}, PLUS.cloneNode(true), "New task")
-      : h("button", {class:"btn primary", onclick: () => { setPathFilter(null, null); post({cmd: "project", only: null}); ui.showParked = true; render() }}, "Clear filters")));
+    none ? h("p", {class:"ep"}, "Press ", h("kbd", {}, "N"), " to start a task and an agent will open a workspace for it. Workspaces appear here as hexes.")
+      : h("p", {class:"ep"}, "The project or parked filter hides every workspace."),
+    none ? null : h("button", {class:"btn primary", onclick: () => { setPathFilter(null, null); post({cmd: "project", only: null}); ui.showParked = true; render() }}, "Clear filters")));
 }
 // The page's keys went to the window's other controls (the chat composer) or another window, and came back: hasFocus()
 // can't tell, as it stays false while Center's window isn't key (behind a ride, --uitest) even when the page has the keys.
@@ -5484,7 +5471,6 @@ function fsSent(it){  // a hex, row or stack to Chief (a ⌘-click, a drop on th
 /* ---------- New task: describe it, attach files, pick the project; a fresh workspace and its agent start on it at once ---------- */
 ui.task = {sheet: null, repos: null, busy: false, err: "", done: null, fresh: null, t: 0, ask: null, pending: null};  // ask: preflight's questions on the goal ({qs, ans, p}), before it starts
 const TASK_CAP = 15 << 20;  // all files together; dash.py task new refuses more
-const PLUS = icon("plus", 14, "");
 function taskSlug(t){ return String(t).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40).replace(/-+$/, "") || "untitled" }  // dash.py _slug
 function closeTask(){ const back = ui.task.back; ui.task.sheet = ui.task.back = null; render(); ringBack(back) }
 function taskSheet(){

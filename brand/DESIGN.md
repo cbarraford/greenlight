@@ -219,7 +219,7 @@ This is everything the redesign touches, taken from a full read of the code. Eac
 | Context dock and park rail | `#dock`, `#park` 258–293 | §10.9 |
 | Widgets `W.*` (20 kinds) | 762–852 | §10.10 |
 | Toast, empty states, open-projects dialog | 597, 358, 612 | §10.14, §10.21, §10.15 |
-| Bar's New task (n), shortcuts sheet (?), goal dialog (g), j/k focus ring | `#newtask`, `.kdlg` | §10.2 button, §10.15 sheet, §10.8 row |
+| New task sheet (n), shortcuts sheet (?), goal dialog (g), j/k focus ring | `.sheet.plain`, `.kdlg` | §10.2 button, §10.15 sheet, §10.8 row |
 
 ### terminal.html
 

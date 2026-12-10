@@ -1,4 +1,4 @@
-// Headless checks for Greenlight Center's keyboard layer (dashboard.html): the bar's New task and n, j/k between workspaces with
+// Headless checks for Greenlight Center's keyboard layer (dashboard.html): n for New task (no bar button), j/k between workspaces with
 // single-key actions (↵ b a g, Esc), the ? shortcuts sheet, and keys staying out of inputs and dialogs. ⌘J / ⌘⇧P are #269's native palette.
 //
 //   NODE_PATH=…/node_modules node tests/test_center_keys.cjs
@@ -34,19 +34,23 @@ const posts = (page, cmd) => page.evaluate(c => window.__posts.filter(m => m.cmd
 const active = page => page.evaluate(() => ({id: document.activeElement.id, name: document.activeElement.dataset?.name || null}));
 const list = async page => { await page.click("#bar .seg button:has-text('List')") };
 const taskOpen = page => page.$(".sheet[aria-label='New task']");
+const bellHasFocus = page => page.evaluate(() => document.activeElement.matches("#bar .dqbtn"));
 
-test("the bar has New task with workspaces on the board; it and n open the sheet, ⌘N is left to the menu's New Window", async page => {
-  const b = await page.$("#bar #newtask");
-  assert.ok(b, "no New task in the bar"); assert.equal(await b.getAttribute("aria-label"), "New task");
-  assert.equal(await b.getAttribute("aria-keyshortcuts"), "N");
-  await b.click(); assert.ok(await taskOpen(page));
-  assert.deepEqual((await posts(page, "task")).map(m => m.op), ["repos"]);
-  await page.keyboard.press("Escape"); assert.equal(await taskOpen(page), null);
+test("the bar has no New task or palette button; n opens the sheet (on the empty board too), ⌘N is left to the menu's New Window", async page => {
+  assert.deepEqual([await page.$("#newtask"), await page.$("#pal-btn"), await page.$("#bar button[aria-label='New task']"), await page.$("#bar button[aria-label='Command Palette']")],
+    [null, null, null, null], "the bar still has New task or the ⌘J button");
   await page.keyboard.press("Meta+n"); assert.equal(await taskOpen(page), null, "⌘N took New Window's key");
   await page.keyboard.press("n"); assert.ok(await taskOpen(page), "n didn't open it");
-  await page.keyboard.press("Escape");
+  assert.deepEqual((await posts(page, "task")).map(m => m.op), ["repos"]);
+  await page.keyboard.press("Escape"); assert.equal(await taskOpen(page), null);
   await page.evaluate(s => mc.update({...s, pucks: []}), SNAP);
-  assert.ok(await page.$("#bar #newtask"), "the empty board lost the bar's New task");
+  assert.equal(await page.$("#bar #newtask"), null, "the empty board brought a New task button back");
+  assert.equal(await page.$("#main .empty button"), null, "the empty board still has a button");
+  assert.match(await page.textContent("#main .empty .ep"), /Press N to start a task/);
+  await page.keyboard.press("n"); assert.ok(await taskOpen(page), "n didn't open it on the empty board");
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Meta+j");
+  assert.deepEqual((await posts(page, "palette")).map(m => m.mode), ["jump"], "⌘J stopped opening the palette");
 });
 
 test("⌘J and ⌘⇧P stay #269's native palette; ⌘K is not Center's (the Basement keeps it)", async page => {
@@ -227,7 +231,7 @@ test("shortcuts stay out of inputs, textareas, contenteditable and open dialogs"
   await page.evaluate(() => { const d = document.createElement("div"); d.contentEditable = "true"; d.id = "ce"; document.body.append(d) });
   await page.focus("#ce"); await page.keyboard.type("jn?");
   assert.deepEqual([await page.$(".sheetbg"), await page.$(".kdlg")], [null, null], "a key typed in contenteditable acted");
-  await page.click("#newtask");
+  await page.evaluate(() => document.getElementById("ce").remove()); await page.keyboard.press("n");  // out of the field: n is New task
   await page.evaluate(() => document.querySelector(".sheet").focus());
   await page.keyboard.press("j"); await page.keyboard.press("?");
   assert.equal(await page.$(".kdlg"), null, "? opened over the New task sheet");
@@ -254,7 +258,7 @@ test("shortcuts stay out of inputs, textareas, contenteditable and open dialogs"
 });
 
 test("? toggles a calm shortcuts sheet: it lists only Center's keys, traps the focus and gives it back", async page => {
-  await page.focus("#newtask");
+  await page.focus("#bar .dqbtn");
   await page.keyboard.press("?");
   const d = await page.$(".kdlg [role=dialog][aria-label='Keyboard shortcuts']");
   assert.ok(d, "? didn't open the sheet");
@@ -266,10 +270,10 @@ test("? toggles a calm shortcuts sheet: it lists only Center's keys, traps the f
   assert.equal(await page.evaluate(() => document.activeElement.closest(".kdlg") !== null), true, "Tab left the sheet");
   assert.equal(await page.evaluate(() => document.activeElement.getAttribute("aria-label")), "Close", "Tab skipped the sheet's only control");
   await page.keyboard.press("?");
-  assert.equal(await page.$(".kdlg"), null, "? didn't toggle the sheet closed"); assert.equal((await active(page)).id, "newtask");
+  assert.equal(await page.$(".kdlg"), null, "? didn't toggle the sheet closed"); assert.equal(await bellHasFocus(page), true);
   await page.keyboard.press("?"); assert.ok(await page.$(".kdlg"));
   await page.keyboard.press("Escape");
-  assert.equal(await page.$(".kdlg"), null); assert.equal((await active(page)).id, "newtask");
+  assert.equal(await page.$(".kdlg"), null); assert.equal(await bellHasFocus(page), true);
 });
 
 (async () => {

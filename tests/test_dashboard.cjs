@@ -36,9 +36,9 @@ async function boot(browser, store = {}){
   return page;
 }
 const posts = (page, cmd) => page.evaluate(c => window.__posts.filter(m => m.cmd === c), cmd);
-async function newTask(page){  // the empty page's button (the bar's New task and n: tests/test_center_keys.cjs)
+async function newTask(page){  // n on the empty page (no button for it; n's other cases: tests/test_center_keys.cjs)
   await page.evaluate(s => window.mc.update({...s, pucks: []}), SNAP);
-  await page.click("#main .empty button:has-text('New task')");
+  await page.keyboard.press("n");
   await page.evaluate(r => window.mc.tasked(r), REPOS);
 }
 const sheet = page => page.$(".sheet[aria-label='New task']");
@@ -60,10 +60,10 @@ test("agent avatars use the OpenAI and Claude logos", async page => {
   assert.equal(await page.locator(".acard .av").allTextContents().then(xs => xs.join("")), "");
 });
 
-test("the Plan view is gone: Build is the only view; the bar keeps New task, the empty page's opens the sheet", async page => {
+test("the Plan view is gone: Build is the only view; no New task button in the bar, n on the empty page opens the sheet", async page => {
   assert.equal(await page.$(".mode"), null);
   assert.equal(await page.evaluate(() => document.getElementById("main").innerText.includes("Plan")), false);
-  assert.equal((await page.$$("#bar button[aria-label='New task']")).length, 1, "the bar has no New task (or two) with workspaces on the board");
+  assert.equal((await page.$$("#bar button[aria-label='New task']")).length, 0, "the bar has a New task button again");
   await newTask(page);
   assert.ok(await sheet(page), "the sheet opened");
   assert.deepEqual((await posts(page, "task")).map(m => m.op), ["repos"]);
@@ -326,7 +326,7 @@ test("multiple failed reads remain visible, and a removed reader cannot revive a
   assert.deepEqual(await page.$$eval(".tfile .mono", e => e.map(x => x.textContent)), ["replacement.txt"]);
 });
 
-test("with workspaces on the page, a failed start's Reopen still opens the sheet (the bar has no New task)", async page => {
+test("with workspaces on the page, a failed start's Reopen still opens the sheet", async page => {
   await page.evaluate(() => window.mc.tasked({op: "new", arg: "widgets", error: "no space"}));
   await page.click(".toast button:has-text('Reopen')");
   assert.ok(await sheet(page), "Reopen didn't open the sheet");
@@ -2415,10 +2415,11 @@ test("menu bar glance: a count opens the list filtered to it, its chip clears it
   assert.deepEqual(page._errs, []);
 });
 
-test("empty: no workspaces at all starts a task; a filter that hides them all offers Clear filters", async page => {
+test("empty: no workspaces at all says n starts a task (no button); a filter that hides them all offers Clear filters", async page => {
   await page.evaluate(s => window.mc.update({...s, pucks: []}), SNAP);
   assert.equal(await page.isDisabled("#bar .seg button >> nth=0"), true, "nothing to switch between");
-  assert.equal(await page.isVisible("#main .empty button:has-text('New task')"), true);
+  assert.equal(await page.$("#main .empty button"), null, "the empty page still has a New task button");
+  assert.equal(await page.textContent("#main .empty .ep kbd"), "N");
   await page.evaluate(s => { window.mc.update(s); ui.paths = ["/nowhere"]; render() }, SNAP);
   await page.click("#main .empty button:has-text('Clear filters')");
   assert.equal(await page.evaluate(() => ui.paths), null);
@@ -5117,19 +5118,14 @@ test("working rings spin across Center hexes, legends, and pills, and stop under
   assert.ok(reduced.length >= 2 && reduced.every(n => n === "none"), `expected all working rings stopped under reduced motion, got ${reduced}`);
 });
 
-test("Center command palette trigger (#pal-btn), ⌘J / ⌘⇧P forwarding, and mc.paletteAction hooks", async page => {
+test("Center command palette: no bar button, ⌘J / ⌘⇧P forwarding, and mc.paletteAction hooks", async page => {
   await page.evaluate(s => window.mc.update(s), SNAP);
-  const btn = await page.$("#pal-btn");
-  assert.ok(btn, "top bar renders #pal-btn trigger");
-  assert.equal(await page.$eval("#pal-btn", el => el.getAttribute("onclick")), null, "no inline onclick attribute (CSP)");
-  assert.ok(await page.$("#pal-btn svg[data-icon='search']"), "uses dsIconHTML search glyph");
-  assert.match(await page.textContent("#pal-btn"), /⌘J/);
+  assert.equal(await page.$("#pal-btn"), null, "the top bar still has the ⌘J button");
 
-  await page.click("#pal-btn");
   await page.keyboard.press("Meta+j");
   await page.keyboard.press("Meta+Shift+p");
   const palPosts = await posts(page, "palette");
-  assert.deepEqual(palPosts.map(m => m.mode), ["jump", "jump", "actions"], "Center forwards #pal-btn, ⌘J, and ⌘⇧P to Swift");
+  assert.deepEqual(palPosts.map(m => m.mode), ["jump", "actions"], "Center forwards ⌘J and ⌘⇧P to Swift");
 
   assert.equal(await page.evaluate(() => window.mc.paletteAction("view", "list")), true);
   assert.equal(await page.evaluate(() => ui.view), "list", "paletteAction switches Center to List view");
