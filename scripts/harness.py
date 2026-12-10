@@ -48,6 +48,7 @@ from harness_limits import (
     clear_limit as clear_limit,
     emit_fallback as emit_fallback,
     fallback_reason as fallback_reason,
+    cap_until as cap_until,
     is_capped as is_capped,
     is_limit_error as is_limit_error,
     is_unavailable_error as is_unavailable_error,
@@ -55,6 +56,9 @@ from harness_limits import (
     parse_fallback_flags as parse_fallback_flags,
     parse_fallback_spec as parse_fallback_spec,
     record_limit as record_limit,
+    split_capped as split_capped,
+    uncapped_first as uncapped_first,
+    until_text as until_text,
 )
 from worktree_trust import (
     _REVIEW_BRANCH_RE as _REVIEW_BRANCH_RE,

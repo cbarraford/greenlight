@@ -349,13 +349,15 @@ def fork(r, card):
     s, step = sig(r), r["next"]["step"]
     ci = ci_mark(r).get("ci")
     # a CI fix that re-ran its jobs keeps the head: a re-run that failed again is new, not a repeat (MAX_SAME_STEP still bounds it)
-    same = [d for d in card["dispatches"] if d.get("sig") == s and not (ci and d.get("ci") and d["ci"] != ci)]
+    same = [d for d in card["dispatches"] if d.get("sig") == s and not (ci and d.get("ci") and d["ci"] != ci)
+            and not ws_state.died_on_quota(d, r)]  # a run that ran out of quota proved nothing about the situation
     nxt_agent = r["next"].get("agent")
     if same and "out of tokens" in r["next"]["action"] and nxt_agent and nxt_agent not in {d["agent"] for d in same}:
         return None  # the agent we sent hit its limit mid-task: the next one takes it (SKILL.md), no judgment needed
     if same:
         return f"a {same[0]['agent']} dispatch for this same situation ({s}) didn't move it"
-    if sum(d.get("step") == step and not ws_state.moved_on(d, r, card["dispatches"]) for d in card["dispatches"]) >= MAX_SAME_STEP - 1:
+    if sum(d.get("step") == step and not ws_state.moved_on(d, r, card["dispatches"]) and not ws_state.died_on_quota(d, r)
+           for d in card["dispatches"]) >= MAX_SAME_STEP - 1:
         return f"{MAX_SAME_STEP - 1} dispatches for step {step} haven't passed it"
     return None
 
@@ -730,6 +732,10 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
     pick = prompt_pick(r)
     if not order:
         return None, "rejected: all configured agents are exhausted"
+    order, capped = harness.split_capped(order, canon=harness.canonical)
+    guardrails.emit_quota([(a, m, "cap") for a, m, _ in capped], r["next"].get("step"))
+    if not order:
+        return None, "rejected: " + out_of_quota(capped)
     order, held_back = guardrails.split_throttled(order, OPTS.get("quota_throttle_pct"), r["next"].get("step"))
     if not order:
         return None, "rejected: quota throttle: " + ", ".join(f"{a} over its {w} threshold" for a, _, w in held_back)
@@ -1115,6 +1121,21 @@ def dispatch_cap(rows, cards):
     if free is not None and free < tick:
         return free, f"dispatch cap: {live} live agent(s), max_concurrent_agents {OPTS['max_concurrent_agents']}"
     return tick, f"dispatch cap ({tick}) reached this tick"
+
+
+def out_of_quota(capped):
+    """The wait line for candidates a known limit holds: 'out of quota: agy until 12-12 15:04, …'."""
+    return "out of quota: " + ", ".join(f"{_label((a, m))} {harness.until_text(u)}" for a, m, u in capped)
+
+
+def quota_hold(r, card, exhausted=()):
+    """Why every candidate for this launch is out of quota until a known reset (it waits, asking no one), else None."""
+    order = route_order(r, card, exhausted=exhausted)
+    ready, capped = harness.split_capped(order, canon=harness.canonical)
+    if not order or ready:
+        return None
+    guardrails.emit_quota([(a, m, "cap") for a, m, _ in capped], r["next"].get("step"), did="defer")
+    return out_of_quota(capped) + ": waits for the first reset"
 
 
 def throttle_hold(r, card, exhausted=()):
@@ -2088,7 +2109,8 @@ def act(rows, cards, acts):
             done.append(f"left {name}: {cap_why}")
             continue
         exhausted = {(r.get("agent") or {}).get("type")} if r["next"].get("agent") and "out of tokens" in r["next"]["action"] else ()
-        if launch_action and (hold := throttle_hold(r, cards.get(r["card"]) or ws_state.load(r["card"]), exhausted=exhausted)):
+        if launch_action and (hold := quota_hold(r, cards.get(r["card"]) or ws_state.load(r["card"]), exhausted=exhausted)
+                              or throttle_hold(r, cards.get(r["card"]) or ws_state.load(r["card"]), exhausted=exhausted)):
             done.append(f"left {name}: {hold}")
             continue
         if launch_action and request:

@@ -2290,7 +2290,7 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
         verifying = {**row, "next": {**(row.get("next") or {}), "step": "verified"}}  # also when you ask for one before that step
         agent = orchestrate._cross_model_verifier(verifying, ws_state.load(card_key), greenlight.CONFIG["agents"]) or agent
     # ponytail: always a new agent tab; reusing the idle one needs greenlight's empty-input-box check first
-    order = list(dict.fromkeys([agent, *greenlight.CONFIG["agents"]]))
+    order = harness.uncapped_first(list(dict.fromkeys([agent, *greenlight.CONFIG["agents"]])), canon=harness.canonical)  # out of quota: last
     for a in order:
         try:  # a usage-limit fallback gets its own default model: never another harness's model id
             greenlight.orca("agent", "launch", "--agent", a, "--worktree", f"id:{w['worktreeId']}", "--prompt", prompt + PUSH_RULE,
@@ -3854,7 +3854,8 @@ def trees_payload(listings=None, listed_at=None):
             hm = _shared["host_metrics"] if has_hm and isinstance(_shared, dict) else (f_hm.result() if f_hm else None)
     # listOk: the listing is complete (tmux and every ADE answered): a worktree or session it lacks may still be there
     return {"trees": ts, "listOk": tmux_ok and not failed, "listedAt": at, "panes": bp, "repoHosts": rh,
-            "agents": greenlight.CONFIG.get("agents") or ["claude", "codex"], "usage": ug,
+            "agents": harness.uncapped_first(greenlight.CONFIG.get("agents") or ["claude", "codex"], canon=harness.canonical),  # the page's default: one with quota
+            "usage": ug,
             **({"hostMetrics": hm} if hm else {}), **({"pane_events": pe} if pe else {}), **sf}
 
 

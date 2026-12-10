@@ -16,6 +16,9 @@ from _gl import state_io
 
 LIMIT_COOLDOWN = 300  # default 5m cooldown after a runtime cap hit when no reset timestamp is known
 MAX_COOLDOWN = 3600  # cap local runtime cooldown at 1h; usage.json tracks longer weekly windows live
+MAX_KNOWN_RESET = 8 * 86400  # a reset the CLI itself names ("Resets in 58h32m9s") is honored up to 8 days out
+RESET_IN_RE = re.compile(r"\b(?:resets?|try again|available again)\s+in\s+((?:\d+\s*(?:d|days?|h|hrs?|hours?|m|mins?|minutes?|s|secs?|seconds?)(?![a-z])[\s,]*(?:and\s+)?)+)", re.I)
+_UNIT_SECS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
 USAGE_STALE = 900  # fallback freshness window (15m) when a usage window has no reset timestamp
 EXTRA_LIMIT_RE = re.compile(
     r"rate.?limit(?:_error|\s+(?:exceeded|reached|hit))|(?:http(?:/[\d.]+)?|status|error|code)[:\s]+429\b|"
@@ -230,16 +233,71 @@ def is_capped(name: str, model: str | None = None, now: float | None = None) -> 
     return "usage_cap" if capped else None
 
 
+def parse_reset_in(text: str | None, now: float) -> float | None:
+    """The epoch a limit message's own countdown names ("Resets in 58h32m9s", "try again in 2 days 3 hours"), else None.
+    The last one on screen wins: it's the newest."""
+    found = RESET_IN_RE.findall(text or "")
+    if not found:
+        return None
+    secs = sum(int(n) * _UNIT_SECS[u[0].lower()] for n, u in re.findall(r"(\d+)\s*([a-z]+)", found[-1], re.I))
+    return now + min(secs, MAX_KNOWN_RESET) if secs > 0 else None
+
+
 def record_limit(name: str, text: str = "", model: str | None = None, now: float | None = None) -> float:
-    """Record a runtime rate/usage limit cooldown for provider `name` and return its expiry epoch."""
+    """Record a runtime rate/usage limit cooldown for provider `name` and return its expiry epoch. A reset the message
+    names itself holds until then (a quota out for days stays out for days); else usage.json's, capped at an hour."""
     t = time.time() if now is None else now
     _, reset = _capped_usage_reset(name, model, t)
-    until = min(reset, t + MAX_COOLDOWN) if reset and reset > t else t + LIMIT_COOLDOWN
+    named = parse_reset_in(text, t)
+    until = named if named else min(reset, t + MAX_COOLDOWN) if reset and reset > t else t + LIMIT_COOLDOWN
     with contextlib.suppress(OSError), _limits_lock():
         limits = _load_limits(use_cache=False)
         limits[name] = {"until": int(until), "at": int(t), "reason": "rate_limit"}
         _save_limits(limits)
     return until
+
+
+def cap_until(name: str, model: str | None = None, now: float | None = None) -> float | None:
+    """When provider `name`'s known limit lifts (0.0 when capped with no known reset), or None when none holds it now."""
+    t = time.time() if now is None else now
+    best: float | None = None
+    rec = _load_limits().get(name)
+    until = rec.get("until") if isinstance(rec, dict) else None
+    if isinstance(until, int | float) and not isinstance(until, bool) and until > t:
+        best = float(until)
+    capped, reset = _capped_usage_reset(name, model, t)
+    if capped:
+        best = max(best or 0.0, reset or 0.0)
+    return best
+
+
+def split_capped(order: Sequence[tuple[str, str | None]], now: float | None = None,
+                 canon: Any = None) -> tuple[list[tuple[str, str | None]], list[tuple[str, str | None, float]]]:
+    """(ready, capped): the (agent, model) candidates no known limit holds, in order, and (agent, model, until) for the rest.
+    canon maps an agent name to its harness name (harness.canonical); a lookup that fails never holds a candidate back."""
+    ready: list[tuple[str, str | None]] = []
+    capped: list[tuple[str, str | None, float]] = []
+    for agent, model in order:
+        try:
+            until = cap_until(canon(agent) if canon else agent, model, now)
+        except Exception:  # noqa: BLE001 - an unreadable limit is no limit, never a blocked dispatch
+            until = None
+        if until is None:
+            ready.append((agent, model))
+        else:
+            capped.append((agent, model, until))
+    return ready, capped
+
+
+def uncapped_first(agents: Sequence[str], now: float | None = None, canon: Any = None) -> list[str]:
+    """agents with the ones a known limit holds moved to the end (order kept otherwise): the default pick skips them."""
+    ready, capped = split_capped([(a, None) for a in agents], now, canon)
+    return [a for a, _ in ready] + [a for a, _, _ in capped]
+
+
+def until_text(until: float) -> str:
+    """A cap's reset for a status line: 'until 12-12 15:04', or 'reset unknown'."""
+    return time.strftime("until %m-%d %H:%M", time.localtime(until)) if until else "reset unknown"
 
 
 def clear_limit(name: str) -> None:

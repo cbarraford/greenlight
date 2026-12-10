@@ -1,0 +1,138 @@
+"""An agent out of quota leaves the rotation by itself until its reset: the scan records the limit its screen shows, every
+pick skips a capped agent, a dispatch that died on quota doesn't count against the stall guard, and with every agent
+capped the workspace waits without asking anyone."""
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+if __name__ != "__main__":
+    import pytest
+    pytest.skip("standalone test script; CI runs it in its own process", allow_module_level=True)
+import os, tempfile; os.environ.update(GREENLIGHT_HOME=tempfile.mkdtemp(), GREENLIGHT_ME="octo", GREENLIGHT_MEMORY=tempfile.mkdtemp())  # never the real ~/.greenlight
+os.environ.pop("GREENLIGHT_USAGE", None)
+import json, pathlib, time
+from unittest import mock
+import ade_common, greenlight, harness, harness_limits, orchestrate, ws_state
+
+HOME = pathlib.Path(os.environ["GREENLIGHT_HOME"])
+greenlight.CONFIG["agents"] = ["agy", "claude", "codex"]
+orchestrate.current_mr_state = orchestrate.scanned_mr_state
+orchestrate.branch_has_open_mr = lambda r: False
+# agy's own screen on 2026-12-10, as Orca's terminal read returns it
+AGY_SCREEN = ["> Fix CI (pipeline failed)", "", "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. "
+              "Resets in 58h32m9s.", "", "> ", "  ? for shortcuts"]
+
+
+def reset():
+    for f in ("provider-limits.json", "usage.json"):
+        (HOME / f).unlink(missing_ok=True)
+    harness_limits.clear_caches()
+
+
+def usage(**caps):
+    """usage.json with each named provider's one window full until `caps[name]` (an epoch)."""
+    now = time.time()
+    (HOME / "usage.json").write_text(json.dumps({"p": {n: {"at": now, "windows": [{"label": "Week", "pct": 100.0, "resets": until}]}
+                                                       for n, until in caps.items()}}))
+    harness_limits.clear_caches()
+
+
+def row(name, action="Fix CI (pipeline failed)", agent=None, nxt=None):
+    r = {"id": f"id-{name}", "name": name, "path": "/nonexistent", "branch": name, "project": "octo/app", "forge": "github",
+         "goal": f"Merge #1: {name}", "comment": "", "linked_mr": 1, "agent": agent or {"state": "none", "type": None, "last": ""},
+         "next": {"step": "ci_green", "owner": "agent", "action": action, **(nxt or {})}, "life": {"at": "2.1"},
+         "mr": {"iid": 1, "ref": "#1", "web_url": "https://example.test/pr/1", "title": name, "state": "opened", "role": "author",
+                "sha": "abc", "pipeline": "failed", "failed_jobs": [], "conflicts": False, "threads": 0, "todo_threads": [],
+                "source_branch": name, "target_branch": "main"}}
+    return orchestrate.keyed([r])[0]
+
+
+# ---- the screen: agy's "Individual quota reached" is a usage limit, and its countdown is the reset
+seen = ade_common.agent_state(AGY_SCREEN, "agy")
+assert seen["state"] == "rate_limited" and seen["prob"] >= greenlight.SURE, seen
+assert abs(harness_limits.parse_reset_in(AGY_SCREEN[2], 1000.0) - (1000 + 58 * 3600 + 32 * 60 + 9)) < 1
+assert harness_limits.parse_reset_in("Try again in 2 days 3 hours", 0) == 51 * 3600
+assert harness_limits.parse_reset_in("resets in 45 minutes", 0) == 45 * 60
+assert harness_limits.parse_reset_in("5-hour limit reached ∙ resets 3pm", 0) is None  # a clock time: usage.json or the 5 min default
+assert harness_limits.parse_reset_in("resets in 400 days", 0) == harness_limits.MAX_KNOWN_RESET
+
+# ---- the scan records what it saw, and hands off to an agent with quota
+reset()
+terms = {"w": [{"handle": "term-1", "agentIdentity": "agy", "tabId": "t", "leafId": "l", "lastOutputAt": 1}]}
+with mock.patch.object(greenlight, "orca", return_value={"terminal": {"tail": AGY_SCREEN}}):
+    w = {"id": "w", "next": {"owner": "agent", "action": "Fix CI"}, "agent": {"state": "done", "type": "agy", "pane_key": "t:l", "last": ""}}
+    greenlight.agent_overlay(w, terms)
+assert w["next"]["agent"] == "claude" and "[agy out of tokens: dispatch with claude]" in w["next"]["action"], w["next"]
+until = harness_limits.cap_until("agy")
+assert until and abs(until - (time.time() + 58 * 3600 + 32 * 60 + 9)) < 60, until  # the screen's 58h, not the 1 h cap
+assert harness.is_capped("agy") == "cooldown" and harness.is_capped("claude") is None
+usage(claude=time.time() + 3600)  # claude out too: codex takes it
+with mock.patch.object(greenlight, "orca", return_value={"terminal": {"tail": AGY_SCREEN}}):
+    w = {"id": "w", "next": {"owner": "agent", "action": "Fix CI"}, "agent": {"state": "done", "type": "agy", "pane_key": "t:l", "last": ""}}
+    greenlight.agent_overlay(w, terms)
+assert w["next"]["agent"] == "codex", w["next"]
+usage(claude=time.time() + 3600, codex=time.time() + 3600)  # everyone out: the first other still names the handoff
+assert greenlight.handoff_agent("agy") == "claude"
+greenlight.CONFIG["agents"] = ["agy"]
+assert greenlight.handoff_agent("agy") is None
+greenlight.CONFIG["agents"] = ["agy", "claude", "codex"]
+
+# ---- every pick skips a capped agent: the orchestrator's dispatch, the Basement's default agent, dash.py run's order
+reset()
+usage(agy=time.time() + 56 * 3600)  # the 12-10 reading: agy's window full for 56 h, nothing recorded yet
+launched = []
+r = row("first-pick")
+with mock.patch.object(orchestrate, "launch", side_effect=lambda a, *x, **k: launched.append(a)):
+    agent, err = orchestrate.dispatch(r, ws_state.load(r["card"]))
+assert (agent, err, launched) == ("claude", "", ["claude"]), (agent, err, launched)
+assert harness.uncapped_first(["agy", "claude", "codex"], canon=harness.canonical) == ["claude", "codex", "agy"]
+assert harness.uncapped_first(["antigravity", "claude"], canon=harness.canonical) == ["claude", "antigravity"]  # Orca's name for agy
+reset()
+assert harness.uncapped_first(["agy", "claude", "codex"], canon=harness.canonical) == ["agy", "claude", "codex"]  # no limit: config order
+launched.clear()
+with mock.patch.object(orchestrate, "launch", side_effect=lambda a, *x, **k: launched.append(a)):
+    assert orchestrate.dispatch(r, ws_state.load(r["card"]))[0] == "agy"  # the reset passed (no limit known): agy is back
+
+# ---- every agent capped: the row waits with the reset times, no launch and no question
+usage(agy=time.time() + 56 * 3600, claude=time.time() + 3600, codex=time.time() + 7200)
+r = row("all-out")
+card = ws_state.load(r["card"])
+why = orchestrate.quota_hold(r, card)
+assert why and why.startswith("out of quota: agy until ") and "claude until" in why and "codex until" in why, why
+launched.clear()
+with mock.patch.object(orchestrate, "launch", side_effect=lambda a, *x, **k: launched.append(a)):
+    agent, err = orchestrate.dispatch(r, card)
+assert agent is None and err.startswith("rejected: out of quota") and not launched, (agent, err)
+pinged = []
+with mock.patch.object(orchestrate, "launch", side_effect=lambda a, *x, **k: launched.append(a)), \
+        mock.patch.object(greenlight, "ping", side_effect=lambda *a, **k: pinged.append(a)):
+    acts = orchestrate.plan([r], {r["card"]: card}, judge=False)
+    assert acts[0]["do"] == "dispatch", acts
+    done = orchestrate.act([r], {r["card"]: card}, acts)
+assert not launched and not pinged and any("out of quota" in d for d in done), (done, pinged)
+usage(agy=time.time() + 56 * 3600)
+assert orchestrate.quota_hold(r, card) is None  # one agent with quota: it goes
+
+# ---- the stall guard: a dispatch that died on quota proved nothing about the situation
+reset()
+s = "ci_green@abc"
+handoff = row("handoff", action="Fix CI [agy out of tokens: dispatch with claude]", nxt={"agent": "claude"},
+              agent={"state": "done", "type": "agy", "last": "", "pane_key": "t:l"})
+card = ws_state.load(handoff["card"])
+card["dispatches"] = [{"sig": s, "agent": "agy", "step": "ci_green", "ts": 1}]
+assert orchestrate.fork(handoff, card) is None  # the scan names agy out of tokens: claude takes it, no question
+card["dispatches"] = [{"sig": s, "agent": "agy", "step": "ci_green", "ts": 2}, {"sig": s, "agent": "claude", "step": "ci_green", "ts": 1}]
+assert "a claude dispatch for this same situation" in (orchestrate.fork(handoff, card) or "")  # claude's own run did count
+# the 12-10 shape: agy's pane went back to a plain prompt after its quota error; the known limit still excuses its run
+quiet = row("quiet", agent={"state": "done", "type": "agy", "last": "", "pane_key": "t:l"})
+card = ws_state.load(quiet["card"])
+card["dispatches"] = [{"sig": s, "agent": "agy", "step": "ci_green", "ts": 1}]
+assert orchestrate.fork(quiet, card) == f"a agy dispatch for this same situation ({s}) didn't move it"  # no limit known: a real stall
+assert ws_state.stage_attempts(card, quiet)["stuck"]
+usage(agy=time.time() + 56 * 3600)
+assert orchestrate.fork(quiet, card) is None
+att = ws_state.stage_attempts(card, quiet)
+assert att["count"] == 1 and not att["stuck"], att  # listed, but not stuck: auto-run and the dashboard carry on
+# MAX_SAME_STEP: quota deaths on earlier commits don't use up the step's tries
+card["dispatches"] = [{"sig": f"ci_green@{c}", "sha": c, "agent": "agy", "step": "ci_green", "ts": i} for i, c in enumerate("xyz")]
+assert orchestrate.fork(quiet, card) is None
+reset()
+assert "dispatches for step ci_green" in (orchestrate.fork(quiet, card) or "")
+print("ok")
