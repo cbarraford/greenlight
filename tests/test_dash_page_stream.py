@@ -230,6 +230,21 @@ def test_page_lock_is_per_workspace_and_released(gl_home):
         assert d is True
 
 
+def test_no_lock_file_still_designs(gl_home, monkeypatch):
+    """A lock file that can't be made (a read-only state dir) never costs the page its facts or its layout."""
+    real_open = dash.Path.open
+
+    def no_lock(self, *a, **k):
+        if self.suffix == ".lock":
+            raise PermissionError("read-only")
+        return real_open(self, *a, **k)
+    monkeypatch.setattr(dash.Path, "open", no_lock)
+    with dash._page_lock("ws", wait=0) as held:
+        assert held is True
+    out, calls, ev = _page(_puck())
+    assert calls == 1 and out["layout"] == LAYOUT and "error" not in out and ev["op"] == "miss" and "result" not in ev
+
+
 def test_cli_passes_quick(gl_home, monkeypatch, capsys):
     seen = {}
     monkeypatch.setattr(dash, "page", lambda name, fresh, quick, **kw: seen.update(name=name, fresh=fresh, quick=quick) or {"name": name})

@@ -2792,11 +2792,17 @@ PAGE_LOCK_WAIT = 240  # seconds a page run waits for another run designing the s
 @contextlib.contextmanager
 def _page_lock(name, wait=None):
     """Single flight per workspace: the app's background build, an open page's follow-up and a reopen never run the designer
-    for one workspace at once. Yields True once held, False when another run still held it after `wait` seconds."""
+    for one workspace at once. Yields True once held (or when no lock file can be made: design anyway, as before the lock),
+    False when another run still held it after `wait` seconds."""
     path = DASH / "pages" / f"{safe(name)}.lock"
-    path.parent.mkdir(parents=True, exist_ok=True)
     end = time.monotonic() + (PAGE_LOCK_WAIT if wait is None else wait)
-    with path.open("a") as fh:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fh = path.open("a")
+    except OSError:
+        yield True
+        return
+    with fh:
         while True:
             try:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)

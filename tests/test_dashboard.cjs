@@ -4373,9 +4373,13 @@ test("a page opens quick: a stale reply paints the cached layout and asks the de
   assert.equal(await page.evaluate(() => ui.page.resp.facts.mark), "quick");
   assert.match(await page.textContent(".ins"), /couldn't load this page/);
   assert.equal((await posts(page, "page")).length, sent.length, "an error asks for nothing more");
-  // an error reply is never a reopen's memo
+  // an error reply is never a reopen's memo, even one with facts and a layout (the designer failed)
   await page.evaluate(() => { closePage(); openPage("plan-b") });
-  assert.equal(await page.evaluate(() => ui.page.prev && ui.page.prev.error), undefined);
+  await page.evaluate(([r, L]) => window.mc.page({name: "plan-b", req: r, error: "designer failed: out of tokens", designed: 5, facts: {history: [], mark: "failed"}, layout: L}), [(await posts(page, "page")).at(-1).req, tile("Failed", "X")]);
+  assert.match(await page.textContent(".ins"), /designer failed/);
+  await page.evaluate(() => { closePage(); openPage("plan-b") });
+  assert.equal(await page.evaluate(() => ui.page.prev.facts.mark), "quick", "the reopen paints the last good reply");
+  assert.equal(await page.evaluate(() => ui.page.prev.error), undefined);
 
   // the Refresh button asks the designer straight away, as before
   await page.evaluate(() => requestPage(true));
