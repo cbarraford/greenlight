@@ -655,11 +655,12 @@ if "Return ONLY JSON" in body:
             },
         },
     }
-    print(json.dumps(layout))
+    reply = json.dumps(layout)
 elif "JSON array of strings" in body:
-    print(json.dumps(["Approve and merge", "Hold for now", "Ask agent to rebase"]))
+    reply = json.dumps(["Approve and merge", "Hold for now", "Ask agent to rebase"])
 else:
-    print("Resolve threads & verify\\nAddress the two open review threads and re-run the test suite.")
+    reply = "Resolve threads & verify\\nAddress the two open review threads and re-run the test suite."
+print(json.dumps({"type": "result", "is_error": False, "result": reply}) if "json" in args else reply)
 """
 
 _RICH_CODEX_SRC = """#!/usr/bin/env python3

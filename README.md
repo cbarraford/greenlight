@@ -155,6 +155,22 @@ Support differs by harness:
 - All six: Greenlight reads an agent's terminal (its last ~60 lines, `ade_common.agent_state`) as one of working, waiting for you, finished, stuck in a loop, rate limited, logged out or an unsent draft. Claude, Codex, agy and Gemini drafts are recognised (`ade_common.draft`); opencode and pi drafts read as empty.
 - Claude only: conversations can be compacted from the chat.
 
+## Quota fallback
+
+Greenlight tries available models in order for Chief, automations, workspace launches, reviews, suggestions, and page design. It uses the cached usage windows and remembers quota errors across requests. A model-specific limit leaves other models eligible, while a subscription-wide limit pauses that account's candidates. The primary becomes eligible again when the window resets or the cooldown expires.
+
+Set `agents` to the harnesses you want Greenlight to use. In `config.json`, `model_fallbacks` accepts an ordered list of model IDs, with optional `@effort`, for each workflow. For example:
+
+```json
+"model_fallbacks": {
+  "chat": ["agy:gemini-4-neon-medium", "codex"],
+  "review": ["codex", "agy:gemini-4-neon-medium"],
+  "default": ["codex", "agy"]
+}
+```
+
+`decide` covers System One and its semantic audit checks, `review` covers nightly patch grading, and `dispatch` covers workspace launches from the console. Background workspace dispatch follows the repository and step order in `routing`. For TypeSafe-backed reviews, set `system_one.fallback` to `haiku` to use the CLI model chain when TypeSafe is capped.
+
 ## System One
 
 `scripts/decide.py` makes Greenlight's quick, calibrated calls: `bool`, `choice`, `score` and `batch` over one piece of text, each answer with its probability and the provider that gave it. It reads agents' terminals, the instructions in your goals (hold, stay draft, park, revisit on a date) and which hexes Chief's reply is about (P > 0.70 lights one; a lone hex at P > 0.85 opens its card). Set it in config.json, or in Settings › Automation › System One:

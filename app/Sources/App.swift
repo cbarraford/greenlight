@@ -2213,34 +2213,37 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             done(String(String(out.split(separator: "\n").first ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "\"'`*. ").union(.whitespaces)).prefix(40)))
         }
     }
-    /// Headless LLM call (Claude, Codex, or agy) with proactive/reactive per-provider fallback: its stdout reply, "" when all fail.
+    /// Headless LLM call (Claude, Codex, or agy) with quota fallback: its stdout reply, "" when all fail.
     func claudeP(_ prompt: String, model: String, effort: String = "low", fallbacks: [ModelFallback] = [], done: @escaping (String) -> Void) {
         var seen = Set<String>()
         var chain = [(model: String, effort: String)]()
         for (idx, item) in ([(model, effort)] + fallbacks.map({ ($0.model, $0.effort.isEmpty ? effort : $0.effort) })).enumerated() {
             let h = harnessOf(item.0)
             let effective = writerHarnesses.contains(h) ? h : (idx == 0 ? "claude" : "")
-            if !effective.isEmpty && seen.insert(effective).inserted { chain.append(item) }
+            let id = routeModel(item.0).id ?? (effective == "claude" ? "claude-haiku-5-5" : "")
+            if !effective.isEmpty && seen.insert("\(effective):\(id)").inserted { chain.append(item) }
         }
-        let ready = chain.filter { !greenlight.isLocallyCapped(harnessOf($0.model)) }
-        let capped = chain.filter { greenlight.isLocallyCapped(harnessOf($0.model)) }
-        let ordered = ready + capped
         func attempt(_ idx: Int) {
-            guard idx < ordered.count else { done(""); return }
-            let pick = ordered[idx]
+            guard idx < chain.count else { done(""); return }
+            let pick = chain[idx]
             let inv = llmInvocation(prompt, model: pick.model, effort: pick.effort)
+            let id = routeModel(pick.model).id ?? (inv.harness == "claude" ? "claude-haiku-5-5" : nil)
+            if greenlight.isLocallyCapped(inv.harness, model: id) { attempt(idx + 1); return }
             let finish: (String) -> String = { inv.harness == "agy" ? parseAgyStreamResult($0) : $0 }
             let handle: (Int32, String, String, Bool) -> Void = { [weak self] code, rawOut, rawErr, missing in
                 let text = code == 0 ? finish(rawOut) : ""
                 if !text.isEmpty {
-                    self?.greenlight.clearLocalLimit(inv.harness)
                     done(text)
                     return
                 }
                 let combined = rawErr + "\n" + rawOut
-                let retryable = missing || isLimitOrAuthErrorText(combined)
-                if isLimitOrAuthErrorText(combined) { self?.greenlight.recordLocalLimit(inv.harness) }
-                if retryable && idx + 1 < ordered.count { attempt(idx + 1) } else { done("") }
+                let limited = isLimitErrorText(combined)
+                if limited {
+                    let scoped = combined.range(of: #"\bon this model\b|\bmodel_capacity_exhausted\b|\bcapacity exhausted\b"#,
+                                                options: [.regularExpression, .caseInsensitive]) != nil
+                    self?.greenlight.recordLocalLimit(inv.harness, model: scoped ? id : nil)
+                }
+                if missing || limited || isAuthErrorText(combined) { attempt(idx + 1) } else { done("") }
             }
             if !devSsh(host).isEmpty {  // a dev copy asks the host's CLI: one here would connect in the copy's name
                 var out = ""

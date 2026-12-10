@@ -643,6 +643,9 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
             ModelFallback(harness: "codex", model: "gpt-6-luna", effort: "low"),
         ]
         let resolvedCustom = resolvedModelFallbacks(saved: customSaved, primaryModel: "claude-opus-5-5", rawOptions: fbRaw, tier: .capable)
+        let sameProvider = defaultFallbackChoice(for: "claude", in: fbRaw, tier: .capable, excluding: "claude-opus-5-5")
+        let savedSameProvider = resolvedModelFallbacks(saved: [sameProvider].compactMap { $0 } + customSaved,
+            primaryModel: "claude-opus-5-5", rawOptions: fbRaw, tier: .capable)
         let afterSwitch = updatingFallbacksAfterPrimaryChange(oldPrimary: "claude-opus-5-5", oldEffort: "high", newPrimary: "gemini-4-neon-high", saved: customSaved)
         let afterEmptySwitch = updatingFallbacksAfterPrimaryChange(oldPrimary: "claude-opus-5-5", oldEffort: "high", newPrimary: "gemini-4-neon-high", saved: [])
         let autoArgs = fallbackCLIArgs(resolvedCustom, explicit: false)
@@ -664,24 +667,28 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         selCore.modelFallbacks = nil
         selCore.recordLocalLimit("claude", now: Date(timeIntervalSince1970: nowEpoch))
         let cappedNow = selCore.isLocallyCapped("claude", now: Date(timeIntervalSince1970: nowEpoch + 60))
-        selCore.clearLocalLimit("claude")
-        let uncappedAfterClear = !selCore.isLocallyCapped("claude", now: Date(timeIntervalSince1970: nowEpoch + 60))
+        let uncappedAfterReset = !selCore.isLocallyCapped("claude", now: Date(timeIntervalSince1970: nowEpoch + 301))
+        selCore.recordLocalLimit("agy", model: "gemini-4-neon-high", now: Date(timeIntervalSince1970: nowEpoch))
+        let scopedCap = selCore.isLocallyCapped("agy", model: "gemini-4-neon-high", now: Date(timeIntervalSince1970: nowEpoch + 60))
+            && !selCore.isLocallyCapped("agy", model: "gemini-3.8-flash-medium", now: Date(timeIntervalSince1970: nowEpoch + 60))
         check("config: per-provider model fallbacks auto-default by tier, dedupe, retain previous primary, format CLI args, and detect usage caps",
               autoCapable.map(\.harness) == ["agy", "codex"]
               && autoCapable[0].model == "gemini-4-neon-high" && autoCapable[1].model == "gpt-6.2-sol"
               && autoFast.map(\.harness) == ["agy", "codex"]
               && autoFast[0].model == "gemini-3.8-flash-medium" && autoFast[1].model == "gpt-6-luna" && autoFast[1].effort == "low"
               && resolvedCustom.map(\.harness) == ["codex", "agy"]
+              && savedSameProvider.map(\.model) == ["claude-haiku-5-5", "gpt-6.2-sol", "gemini-4-neon-high"]
               && afterSwitch?.first?.harness == "claude" && afterSwitch?.first?.model == "claude-opus-5-5"
               && afterEmptySwitch == []
               && autoArgs == ""
               && cliArgs == " --fallback 'gpt-6.2-sol@high' --fallback 'gemini-4-neon-high@high'"
               && noFbArgs == " --no-fallback"
               && cappedHarnessesFromUsage(sampleUsage, now: nowEpoch) == Set(["claude"])
-              && isLimitOrAuthErrorText("You've hit your 5-hour limit")
-              && !isLimitOrAuthErrorText("line 429: syntax error")
-              && !isLimitOrAuthErrorText("all good")
-              && cappedNow && uncappedAfterClear
+              && isLimitErrorText("You've hit your 5-hour limit")
+              && !isLimitErrorText("line 429: syntax error")
+              && !isLimitErrorText("all good")
+              && isAuthErrorText("Please run /login") && !isLimitErrorText("Please run /login")
+              && cappedNow && uncappedAfterReset && scopedCap
               && fbPersisted && noSpuriousFallbackWrite && savedModelFallbacks("modelFallbacks") == nil)
     }
     do {  // Settings durations: "NaN" / "∞" typed in the field, or a NaN already saved, never reach the page (a NaN boot dict dropped term.bootstrap)

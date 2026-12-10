@@ -222,6 +222,7 @@ with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.obje
     _launches.clear()
     dash.run("ws", "do it", kind="suggest")  # not a prompt kind: the default agent, no flags
     assert _launches[0][3] == "claude" and "--model" not in _launches[0]
+dash.harness.clear_limit("codex")
 dash.settings("prompt-agent-set", "widgets/ci", "{}")
 assert dash.prompt_agent("widgets", "ci") is None and not dash._agents_file("widgets").exists()
 import io  # noqa: E402
