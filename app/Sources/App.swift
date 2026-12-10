@@ -1805,14 +1805,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     let sshMux = SshMux()
     let termBridge = TermBridgePool()
     let termFeedBatcher = TermFeedBatcher()
-    var pendingTermState = [Int: Any]()
     private var lastSavedTermStateData = [Int: Data]()
     private var termSaveWork = [Int: DispatchWorkItem]()
     private let termSaveQ = DispatchQueue(label: "greenlight.termsave", qos: .utility)
 
     /// Persists a terminal window's layout off MainActor (deduplicated + coalesced per window, flushed synchronously on quit / `--unittest`).
     func saveTermState(wid: Int, state: Any) {
-        pendingTermState[wid] = state
         guard let data = try? JSONSerialization.data(withJSONObject: state, options: [.sortedKeys]) else { return }
         if lastSavedTermStateData[wid] == data { return }
         lastSavedTermStateData[wid] = data
@@ -1836,15 +1834,23 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
 
     func flushTermStates() {
-        for (wid, work) in termSaveWork {
-            work.cancel()
-            if let d = lastSavedTermStateData[wid] ?? pendingTermState[wid].flatMap({ try? JSONSerialization.data(withJSONObject: $0, options: [.sortedKeys]) }) {
-                try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-                try? d.write(to: termState(wid), options: .atomic)
-            }
-        }
-        termSaveWork.removeAll()
+        for wid in Array(termSaveWork.keys) { writeHeldTermState(wid) }
         termSaveQ.sync {}
+    }
+    /// The layout file as the page last saved it: a write still held back (or in flight) lands first. Never a copy kept in memory:
+    /// the file is the one source, so a layout written there by anything else since is what a reloaded page restores.
+    func termStateOnDisk(_ wid: Int) -> Any? {
+        writeHeldTermState(wid)
+        termSaveQ.sync {}
+        return (try? Data(contentsOf: termState(wid))).flatMap { try? JSONSerialization.jsonObject(with: $0) }
+    }
+    private func writeHeldTermState(_ wid: Int) {
+        guard let work = termSaveWork.removeValue(forKey: wid) else { return }
+        work.cancel()
+        if let d = lastSavedTermStateData[wid] {
+            try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+            try? d.write(to: termState(wid), options: .atomic)
+        }
     }
     func stopPty(_ id: String, killSession: Bool = false, keepPendingIn: Bool = false) {
         let parts = id.split(separator: ":", maxSplits: 1)
@@ -2007,7 +2013,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             self.dropShare(w)
             self.termFeedBatcher.clear(web: web)
             self.termSaveWork.removeValue(forKey: wid)?.cancel()
-            self.pendingTermState.removeValue(forKey: wid)
             self.lastSavedTermStateData.removeValue(forKey: wid)
             self.pendingPalette[wid] = nil
             self.paintedWebs.remove(ObjectIdentifier(web)); self.termWins[wid] = nil; self.paneReplay.forget(wid, open: Set(self.termWins.keys)); self.pendingTermLaunch[wid] = nil; self.pendingFloor[wid] = nil; self.floors[wid] = nil; self.floorGo[ObjectIdentifier(w)] = nil; self.termBadges[wid] = nil

@@ -17,9 +17,6 @@ extension App {
             // ponytail: a reattach shows tmux's current screen only (older scrollback stays in tmux), and sessions a crash
             // orphaned before a save stay on the socket; reap ones not in the saved layout here if they pile up
             termLoaded = true
-            func jsonFile(_ u: URL) -> Any? {
-                (try? Data(contentsOf: u)).flatMap { try? JSONSerialization.jsonObject(with: $0) }
-            }
             if let web {
                 termFeedBatcher.clear(web: web)
                 termTheme(web)
@@ -46,7 +43,7 @@ extension App {
                 if let launch = pendingTermLaunch.removeValue(forKey: wid) {
                     boot["launch"] = ["path": launch.path, "resume": launch.resume]
                 }
-                if let st = pendingTermState[wid] ?? jsonFile(termState(wid)) { boot["restore"] = st }
+                if let st = termStateOnDisk(wid) { boot["restore"] = st }
                 web.callJS("window.term && term.bootstrap", [boot])
             }
             flushPalette(web)  // palette actions it missed

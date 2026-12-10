@@ -364,6 +364,10 @@ def main():
         palette(ui, "terminal", "fix-auth", "ws:", mod="command")
         wait(lambda: pending(ui, 0) == 1, "action held for restore")
         assert tabs(ui, "terminal") == before, "an unrestored page executed the action"
+        # The page saved its layout (as any tab change does) before the file below changed: a reload restores the file, never
+        # an in-memory copy of that save (which would restore the fixture tabs a second time).
+        assert ui.eval("terminal", "(post({cmd: 'save', state: snapObj()}), true)")["ok"]
+        time.sleep(0.5)  # past the app's 0.15 s write coalescing: the save is on disk before the fixture replaces it
         # A valid empty layout keeps the fixture tabs without restoring duplicates.
         (ui.home / "app-support" / "terminals.json").write_text(json.dumps({"tabs": [], "cur": 0}))
         assert ui.eval("terminal", "(post({cmd: 'ready'}), true)")["ok"]
