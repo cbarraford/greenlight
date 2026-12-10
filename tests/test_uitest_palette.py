@@ -380,11 +380,16 @@ def main():
         print("ok  native palette action waits for restore and runs exactly once")
 
         # A page that doesn't restore in time (hung): its held action is dropped, never run late. The hold runs from the pick:
-        # the page is busy for 6 s as Return lands, so its "not restored" comes late, and it restores 4.5 s after that.
+        # the page is busy for 6 s answering the pick's own "restored?", so its "not restored" comes late, and it restores 4.5 s
+        # after that. The spin is inside that answer (the next isRestored call, once), not a timer set before Return: a throttled
+        # page can run such a timer after the pick's question, answer it at once, and so restore inside the hold (CI on PR 488).
         hold(ui, "terminal")
-        busy = "(setTimeout(() => { const t = Date.now(); while (Date.now() - t < 6000); }, 0), true)"
-        palette(ui, "terminal", "fix-auth", "ws:", mod="command", before_return=lambda: ui.eval("terminal", busy))
+        busy = "(o => (term.isRestored = () => (term.isRestored = o, (t => { while (Date.now() - t < 6000); })(Date.now()), o()), true))"
+        picked = []
+        palette(ui, "terminal", "fix-auth", "ws:", mod="command",
+                before_return=lambda: (ui.eval("terminal", f"{busy}(term.isRestored)"), picked.append(time.monotonic())))
         wait(lambda: pending(ui, 0) == 1, "the busy page's late answer: held", timeout=20)
+        assert time.monotonic() - picked[0] >= 6, "the page answered the pick before its 6 s spin: not the late answer this checks"
         time.sleep(4.5)  # App.paletteHoldSecs (10) from the pick, but not from that answer
         (ui.home / "app-support" / "terminals.json").write_text(json.dumps({"tabs": [], "cur": 0}))  # as above: no duplicates
         assert ui.eval("terminal", "(post({cmd: 'ready'}), true)")["ok"]
