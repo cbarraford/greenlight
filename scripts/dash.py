@@ -1814,6 +1814,18 @@ def _agent_term(w, ag):
     return max(terms, key=lambda t: t.get("lastOutputAt") or 0)["handle"] if terms else None
 
 
+def _notes_build(w, ag):
+    """Notes typed into a live agent's pane on the verified step: it edits, so it built the MR (orchestrate.last_builder),
+    and the next fresh verifier runs on another agent. Fails open: the notes are already sent."""
+    with contextlib.suppress(Exception):
+        row = _scanned_row_for(worktree_id=w["worktreeId"])
+        agent = greenlight.canonical_agent(ag.get("agentType"))
+        if row and agent and (row.get("next") or {}).get("step") == "verified":
+            ws_state.record_activity(row.get("card") or row["name"], ws_state.started_line("notes", agent, "notes"),
+                                     kind="attempt", step="verified", sha=(row.get("mr") or {}).get("sha") or "",
+                                     agent=agent, role="build")
+
+
 def feedback(path, text):
     """The Diff's review notes for the workspace's agent, never the clipboard: typed into its live pane (at its prompt, or
     queued behind its turn while it works), else a new agent launched with them (run) when none is live. Refuses while the
@@ -1836,12 +1848,13 @@ def feedback(path, text):
         if (rd.get("draft") or "").strip():
             return {"error": "there's unsent text in that agent's input box; send the notes from its workspace"}
         greenlight.orca("terminal", "send", "--terminal", h, "--text", " ".join(lines)[:FEEDBACK_MAX], "--enter")  # one line: a newline submits
+        _notes_build(w, ag)
         hf = greenlight.history_file(w["displayName"])
         hf.parent.mkdir(parents=True, exist_ok=True)
         with hf.open("a") as f:
             f.write(f"- {time.strftime('%Y-%m-%d %H:%M')} you sent its agent {n} review note{'s' * (n != 1)} from the Diff\n")
         return {"ok": True, "via": "pane", "queued": state == "working", "notes": n}
-    r = run(w["displayName"], "\n".join(lines)[:FEEDBACK_MAX], worktree_id=w["worktreeId"], kind="review")
+    r = run(w["displayName"], "\n".join(lines)[:FEEDBACK_MAX], worktree_id=w["worktreeId"], kind="review", source="notes")  # it edits
     return {**r, "via": "launch", "notes": n} if r.get("ok") else r
 
 
@@ -2317,6 +2330,15 @@ def _attempt_step(row, kind, saved):
     return step
 
 
+def verify_sig(row, kind, step):
+    """The sig a run is recorded under: a Verify at the verified step is a fresh verifier's try (verified@…), over a failed
+    verdict too, never a builder's verified-fix@…"""
+    if kind == "verify" and step == "verified":
+        import orchestrate  # noqa: PLC0415
+        row = orchestrate.as_fresh_verifier(row)
+    return ws_state.attempt_sig(row)
+
+
 def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, unattended=False):
     """Launch an agent in the workspace with `prompt`. Refuses while its agent is working or waiting on an answer.
     saved: start from kind's saved prompt filled for the workspace's MR (the card move's own, filled_prompt), with `prompt`
@@ -2343,11 +2365,10 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
     pick = fullsend.route() if saved and kind != "verify" and fullsend.is_member(row) else \
         prompt_agent(row["project"].rsplit("/", 1)[-1], kind) if kind in KINDS and row.get("project") else None  # full send: its model first (orchestrate.route_order)
     rest, scan_pick = greenlight.CONFIG["agents"], (row.get("next") or {}).get("agent")  # a usage limit falls through rest
-    if saved and kind == "verify":  # as orchestrate.route_order: a fresh verifier on another agent than the builder's
-        import orchestrate  # noqa: PLC0415
-        verifying = {**row, "next": {**(row.get("next") or {}), "step": "verified"}}  # also when you ask for one before that step
-        rest = orchestrate.builder_last(verifying, ws_state.load(card_key), rest)  # the builder's agent only when none other is left
-        scan_pick = scan_pick if (row.get("next") or {}).get("step") == "verified" else None  # another step's pick isn't a verifier's
+    if kind == "verify":  # as orchestrate.route_order: a fresh verifier on another agent than the builder's, saved or not,
+        import orchestrate  # noqa: PLC0415 - also before that step or over a failed verdict; the builder's only when none is left
+        rest = orchestrate.verifier_order(row, ws_state.load(card_key), rest)
+        scan_pick = scan_pick if orchestrate.fresh_verifier(row) else None  # another turn's pick isn't a verifier's
     agent = (pick or (None,))[0] or scan_pick or rest[0]  # the prompt's own pick first
     # ponytail: always a new agent tab; reusing the idle one needs greenlight's empty-input-box check first
     def launch(engine, model, effort, *, retry):
@@ -2364,8 +2385,11 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
         return result
     if step := _attempt_step(row, kind, saved):
         mr_row = row.get("mr") or {}
-        ws_state.record_attempt(card_key, step=step, sig=ws_state.attempt_sig(row), agent=a,
+        ws_state.record_attempt(card_key, step=step, sig=verify_sig(row, kind, step), agent=a,
                                 source=source, kind=kind, sha=mr_row.get("sha") or "", mr_iid=mr_row.get("iid"))
+    elif kind in ws_state.BUILD_KINDS and (row.get("next") or {}).get("step") == "verified":  # a saved fix beside Verify: no
+        ws_state.record_activity(card_key, ws_state.started_line(kind, a, source), kind="attempt", step="verified",  # attempt at
+                                 sha=(row.get("mr") or {}).get("sha") or "", agent=a, role="build")             # it, but a build
     _clear_suggest_cache(name)
     mr = f"{row['mr'].get('ref') or '!' + str(row['mr']['iid'])} " if row.get("mr") else ""
     hf = greenlight.history_file(name)
@@ -2392,7 +2416,7 @@ def tree_attempt(path, raw=""):
     mr = row.get("mr") or {}
     card_key = row.get("card") or row["name"]
     c = ws_state.record_attempt(
-        card_key, step=step, sig=ws_state.attempt_sig(row),
+        card_key, step=step, sig=verify_sig(row, str(info.get("kind") or ""), step),  # a Verify: a fresh verifier's try
         agent=str(info.get("agent") or "agent")[:40],
         source=str(info.get("source") or "basement")[:24],
         kind=str(info.get("kind") or "")[:32],

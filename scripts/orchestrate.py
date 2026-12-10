@@ -695,7 +695,19 @@ def prompt_pick(r):
 
 def fresh_verifier(r):
     """A fresh verifier's turn: the `verified` step, not the builder fixing a verdict."""
-    return r.get("next", {}).get("step") == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") != "fix"
+    return (r.get("next") or {}).get("step") == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") != "fix"
+
+
+def as_fresh_verifier(r):
+    """The row as a fresh verifier's turn, as a Verify you ask for runs: on the `verified` step, over a failed verdict too."""
+    mr = r.get("mr") or {}
+    return {**r, "next": {**(r.get("next") or {}), "step": "verified"}, "mr": {**mr, "verify": {**(mr.get("verify") or {}), "phase": "verify"}}}
+
+
+def dispatch_role(r):
+    """A dispatch's role on the card: "verify" (a fresh verifier), "push" (pushing the builder's commits, as_push_turn: no
+    build of its own) or "build"; last_builder counts only "build"."""
+    return "verify" if fresh_verifier(r) else "push" if ((r.get("mr") or {}).get("verify") or {}).get("push") else "build"
 
 
 STARTED_RE = re.compile(r"Started .+ \((\S+) via \S+\)$")  # ws_state.record_attempt's activity line
@@ -709,23 +721,35 @@ def _verifier_entry(e):
     return e.get("step") == "verified" and not str(e.get("sig") or "").startswith("verified-fix")
 
 
+def _build_entry(e):
+    """A dispatch or launch that built the MR: role "build", else (no role) one that isn't a fresh verifier's."""
+    return e["role"] == "build" if e.get("role") else not _verifier_entry(e)
+
+
+def _newest_build(entries, agents, launches=False):
+    """The newest entry (a list runs newest first) that built the MR, or a launch by an unnamed agent, which stops the
+    search (who built it isn't known): (entry, agent), agent "agent" for such a stop; (None, None) for none."""
+    for e in entries:
+        m = STARTED_RE.match(str(e.get("summary") or "")) if launches and e.get("kind") == "attempt" else None
+        agent = e.get("agent") or (m[1] if m else None)  # an older launch line names its agent only in its summary
+        if agent == "agent" and (not launches or m):
+            return e, agent
+        if (not launches or m or e.get("kind") in ("dispatch", "rereview")) and agent in agents and _build_entry(e):
+            return e, agent
+    return None, None
+
+
 def last_builder(r, card, agents):
-    """The agent that last built this MR: the newest dispatch (a card lists them newest first) that wasn't a fresh
-    verifier's: a builder fixing a verdict or a failed gate, a dashboard launch, a re-review fix. A step change clears the
-    dispatches, so then the newest such line in the card's activity; else the row's own agent; None when unknown."""
-    for d in card.get("dispatches") or []:
-        if d.get("agent") == "agent":  # record_attempt's launch by an unnamed agent: the activity below stops at it too
-            break
-        if d.get("agent") in agents and not _verifier_entry(d):
-            return d["agent"]
-    for e in card.get("activity") or []:
-        m = STARTED_RE.match(str(e.get("summary") or "")) if e.get("kind") == "attempt" else None  # record_attempt's launch
-        launch, agent = bool(m), e.get("agent") or (m[1] if m else None)  # an older one names its agent only in its summary
-        if launch and agent == "agent":  # a launch by an unnamed agent: who built it isn't known
-            break
-        if (launch or e.get("kind") in ("dispatch", "rereview")) and agent in agents and not _verifier_entry(e):
-            return agent
-    own = (r.get("agent") or {}).get("type")
+    """The agent that last built this MR: the newest dispatch or activity line (each lists newest first; a step change
+    clears the dispatches, not the activity, where a fix run beside Verify leaves its only line) that wasn't a fresh
+    verifier's or a push: a builder fixing a verdict or a failed gate, a dashboard launch, a re-review fix. Else the
+    row's own agent (also when a launch by an unnamed agent is newest); None when unknown."""
+    d, da = _newest_build(card.get("dispatches") or [], agents)
+    e, ea = _newest_build(card.get("activity") or [], agents, launches=True)
+    hit = ea if e and (not d or int(e.get("ts") or 0) > int(d.get("ts") or 0)) else da
+    if hit and hit != "agent":
+        return hit
+    own = (r.get("agent") or {}).get("type")  # also after a launch by an unnamed agent, as before
     return own if own in agents else None
 
 
@@ -734,6 +758,12 @@ def builder_last(r, card, agents):
     while another agent can, and only when none is left. Any other step, or an unknown builder: as given."""
     b = last_builder(r, card, agents) if fresh_verifier(r) else None
     return [a for a in agents if a != b] + [a for a in agents if a == b]
+
+
+def verifier_order(r, card, agents):
+    """agents in order for a Verify you ask for (the dashboard's or the Basement's), as a fresh verifier's turn: the last
+    builder's agent last."""
+    return builder_last(as_fresh_verifier(r), card, agents)
 
 
 def _cross_model_verifier(r, card, agents):
@@ -757,8 +787,10 @@ def route_order(r, card, first=None, exhausted=()):
         seq = [pick[:2] if p == (pick[0], None) else p for p in ([pick[:2]] if lead == pick[0] else []) + seq]
     fresh_verify = fresh_verifier(r)
     builder = last_builder(r, card, {*harness.H, *(greenlight.CONFIG.get("agents") or [])}) if fresh_verify else None
-    if builder and not first and not (pick and pick[0] == builder):  # the builder's agent last: a verifier whose agent is out
-        seq = [p for p in seq if p[0] != builder] + [p for p in seq if p[0] == builder]  # of tokens falls to another one
+    if builder and not (pick and pick[0] == builder):  # the builder's agent last: a verifier whose agent is out of tokens
+        head = [p for p in seq if p[0] == first] if first else []  # falls to another one; a handoff's agent still leads
+        rest = [p for p in seq if p not in head]
+        seq = head + [p for p in rest if p[0] != builder] + [p for p in rest if p[0] == builder]
     if fullsend.is_member(r) and not first and not fresh_verify:  # full send: its model runs the agents, ahead of routing and the
         seq = [fullsend.route()[:2], *seq]                          # prompt picks; never the fresh verifier (no self-grading)
     return [p for p in dict.fromkeys(seq) if p[0] not in exhausted]
@@ -1509,8 +1541,8 @@ def failed_dispatches(r, card):
 
 
 def record_dispatch(r, s, agent=None, verdict=None, expected=None, role=None):
-    """Record a launch on the card: pending (agent None), then the agent that took it. role: "verify" for a fresh
-    verifier, else "build" (last_builder reads it); by default from the row."""
+    """Record a launch on the card: pending (agent None), then the agent that took it. role: "verify", "push" or
+    "build" (dispatch_role, last_builder); by default from the row."""
     with ws_state.lock():
         c = ws_state.load(r["card"])
         assignment = ws_state.situation_token(c)
@@ -1521,7 +1553,7 @@ def record_dispatch(r, s, agent=None, verdict=None, expected=None, role=None):
             mr = r.get("mr") or {}
             c["dispatches"] = [{"ts": int(time.time()), "agent": "launch pending", "step": r["next"]["step"], "sig": s,
                                 "source": "orchestrate", "sha": mr.get("sha") or "", "mr_iid": mr.get("iid"),
-                                "assignment": assignment, "pending": True, "role": role or ("verify" if fresh_verifier(r) else "build"),
+                                "assignment": assignment, "pending": True, "role": role or dispatch_role(r),
                                 **ci_mark(r)}] + c["dispatches"]
         elif pending:
             if expected and assignment != expected:
@@ -2518,7 +2550,7 @@ def _record_dispatch_success(r, name, a, key, ref, agent, v, assignment, gate, t
             step=r["next"]["step"], sha=(r.get("mr") or {}).get("sha") or "",
             target=(r.get("mr") or {}).get("target_branch") or "",
             detail=r["next"]["action"][:160], ok=True, agent=agent,
-            model=model, effort=LAST_LAUNCH.get("effort"), role="verify" if fresh_verifier(r) else "build",
+            model=model, effort=LAST_LAUNCH.get("effort"), role=dispatch_role(r),
         )
         greenlight.note(name, f"{ref} {r['next']['step']}: {r['next']['action'][:160]} → dispatched {agent} with its state card (orchestrator)")
     except Exception as e:

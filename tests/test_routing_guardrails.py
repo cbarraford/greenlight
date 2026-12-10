@@ -784,3 +784,75 @@ def test_rereview_fix_records_its_builder_and_model(cfg, monkeypatch):
     c = ws_state.load("rr")
     assert c["dispatches"][0]["role"] == "build" and c["activity"][0]["agent"] == "codex"
     assert orchestrate.last_builder(r, {"activity": c["activity"]}, ["claude", "codex"]) == "codex"
+
+
+def _built_by(name, agent):
+    ws_state.record_activity(name, f"Dispatched {agent} for ci_green", kind="dispatch", step="ci_green", agent=agent, role="build")
+
+
+def _builder_now_and_after_a_step_change(r, name, agents=("claude", "codex")):
+    card = ws_state.load(name)
+    return orchestrate.last_builder(r, card, list(agents)), orchestrate.last_builder(r, {"activity": card["activity"]}, list(agents))
+
+
+def test_a_push_turn_is_no_build(cfg):
+    _built_by("p", "codex")
+    r = _verify_row("p", card="p")
+    push = orchestrate.as_push_turn(r, 2)  # claude routed to push codex's unpushed commits: codex still built it
+    assignment = orchestrate.record_dispatch(push, orchestrate.sig(r))  # as _launch_and_record_dispatch, on the converted row
+    orchestrate._record_dispatch_success(push, "p", {"sig": orchestrate.sig(r)}, "p", "#1", "claude", None, assignment, None, [], [])
+    card = ws_state.load("p")
+    assert card["dispatches"][0]["role"] == card["activity"][0]["role"] == "push", card
+    assert _builder_now_and_after_a_step_change(r, "p") == ("codex", "codex")
+    gate = orchestrate.as_builder_fix(r, {"failed": {"name": "lint", "result": "fail", "rc": 1}})  # a failed gate's fix is one
+    assignment = orchestrate.record_dispatch(gate, orchestrate.sig(r))
+    orchestrate._record_dispatch_success(gate, "p", {"sig": orchestrate.sig(r)}, "p", "#1", "claude", None, assignment,
+                                         {"failed": {"name": "lint"}}, [], [])
+    assert _builder_now_and_after_a_step_change(r, "p") == ("claude", "claude")
+
+
+@pytest.mark.parametrize("kind", ["threads", "ci", "conflicts"])
+def test_a_fix_beside_verify_is_a_build(cfg, kind):
+    _built_by("t", "codex")
+    ws_state.record_attempt("t", step="verified", agent="claude", kind=kind, sha="abc", mr_iid=1)
+    assert _builder_now_and_after_a_step_change(_verify_row("t", card="t"), "t") == ("claude", "claude")
+
+
+@pytest.mark.parametrize("kind", ["suggest", "review", "verify", ""])
+def test_the_verify_and_a_review_beside_it_are_no_builds(cfg, kind):
+    _built_by("s", "claude")
+    ws_state.record_attempt("s", step="verified", agent="codex", kind=kind, sha="abc", mr_iid=1)
+    assert _builder_now_and_after_a_step_change(_verify_row("s", card="s"), "s") == ("claude", "claude")
+
+
+def test_your_diff_notes_agent_builds(cfg):
+    _built_by("n", "claude")
+    ws_state.record_attempt("n", step="verified", agent="codex", kind="review", source="notes", sha="abc", mr_iid=1)
+    assert _builder_now_and_after_a_step_change(_verify_row("n", card="n"), "n") == ("codex", "codex")
+
+
+def test_last_builder_is_the_newest_across_dispatches_and_activity(cfg):
+    agents = ["agy", "claude", "codex"]
+    card = {"dispatches": [{"step": "verified", "agent": "agy", "role": "verify", "ts": 100},
+                           {"step": "verified", "agent": "codex", "role": "build", "ts": 50}],
+            "activity": [{"kind": "attempt", "step": "verified", "agent": "claude", "role": "build", "ts": 200,  # dash.run's
+                          "summary": "Started threads (claude via center)"}]}                                    # saved fix
+    assert orchestrate.last_builder(_verify_row("a"), card, agents) == "claude"
+    card["activity"][0]["ts"] = 40  # older than codex's fix: codex
+    assert orchestrate.last_builder(_verify_row("a"), card, agents) == "codex"
+    card["dispatches"].insert(0, {"step": "verified", "agent": "agent", "ts": 300})  # an unnamed launch, newest: the row's agent
+    assert orchestrate.last_builder(_verify_row("a", agent={"state": "done", "type": "agy", "last": ""}), card, agents) == "agy"
+
+
+def test_a_handoffs_fallback_keeps_the_builder_last(cfg):
+    greenlight.CONFIG["agents"] = ["claude", "agy", "codex", "opencode"]
+    card = {"dispatches": [{"step": "verified", "agent": "agy", "sig": "verified@abc", "role": "verify"}],
+            "activity": [{"kind": "dispatch", "step": "ci_green", "agent": "claude", "role": "build"}]}
+    order = [a for a, _ in orchestrate.route_order(_verify_row("h"), card, first="codex")]
+    assert order[0] == "codex" and order[-1] == "claude", order  # the handoff leads; out of tokens, never the builder next
+    order = [a for a, _ in orchestrate.route_order(row("h", "ci_green"), card, first="codex")]
+    assert order[:2] == ["codex", "claude"], order  # a builder's turn: as given
+
+
+def test_a_row_with_no_next_step_is_no_verifiers_turn(cfg):
+    assert not orchestrate.fresh_verifier({"next": None, "mr": None})

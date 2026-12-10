@@ -203,3 +203,14 @@ def test_sig_changes_with_attempts(gl_home: Path) -> None:
     s0 = dash.sig(p)
     s1 = dash.sig(p | {"attempts": {"count": 1, "stuck": True}})
     assert s0 != s1
+
+
+def test_a_basement_verify_over_a_failed_verdict_is_a_verifiers_try(gl_home: Path) -> None:
+    r = _row(step="verified", sha="sha1")
+    r["mr"]["verify"] = {"phase": "fix"}  # a scan between the app's fetch and your click: the verdict failed meanwhile
+    (gl_home / "last.json").write_text(json.dumps({"ts": 1000, "rows": [r]}))
+    dash.tree_attempt(r["path"], json.dumps({"kind": "verify", "agent": "codex", "source": "basement"}))
+    assert ws_state.load("fix-ci")["dispatches"][0]["sig"] == "verified@sha1"  # never the builder's verified-fix@…
+    assert orchestrate.fork(r, ws_state.load("fix-ci")) is None  # the builder's fix turn isn't judged a repeat of it
+    dash.tree_attempt(r["path"], json.dumps({"kind": "suggest", "agent": "claude", "source": "basement"}))
+    assert ws_state.load("fix-ci")["dispatches"][0]["sig"] == "verified-fix@sha1"  # the builder's own retry: as before
