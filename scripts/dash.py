@@ -2434,10 +2434,16 @@ def waiting_term(name, done_ok=False):
 def menu(tail):
     """An agent question menu on screen: [(digit, label)], or [] when the agent waits at its normal prompt."""
     lines = [str(x).rstrip() for x in tail][-30:]
-    if any(re.fullmatch(r"(?:[│┃|]\s*)?[❯›>](?:\s*[│┃|])?", x.strip()) for x in lines):  # empty input box: plain end-of-turn question
+    def composer(x):
+        return bool(re.fullmatch(r"(?:[│┃|]\s*)?[❯›>](?:\s*[│┃|])?", x.strip())
+                    or re.match(r"^[❯›>]\s*(?!\d\.)\S", x.strip()))
+    last = max((i for i, x in enumerate(lines) if MENU_RE.match(x)), default=-1)
+    if any(composer(x) for x in lines[last + 1:]):  # composer below the current menu
         return []
+    start = max((i + 1 for i, x in enumerate(lines[:last]) if composer(x)), default=0)
     w = rule_width(tail)
-    opts = [(m[1], m[2].strip() + (" " + lines[i + 1].strip() if wraps(lines, i, w) else "")) for i, x in enumerate(lines) if (m := MENU_RE.match(x))]
+    opts = [(m[1], m[2].strip() + (" " + lines[i + 1].strip() if wraps(lines, i, w) else ""))
+            for i, x in enumerate(lines) if i >= start and (m := MENU_RE.match(x))]
     return opts if len(opts) >= 2 else []
 
 
@@ -2505,10 +2511,18 @@ def picker(tail):
 def _live_ask(ag, tail):
     """The prompt dict for a live waiting agent: live screen reading first, falling back to cached ag['asking'].
     A "done" agent has no prompt, except a trust prompt still on screen: Enter there would accept it."""
-    ask = ade_common.prompt_ask(tail) or (ag.get("asking") if isinstance(ag.get("asking"), dict) else None)
+    live = ade_common.prompt_ask(tail)
+    cached = ag.get("asking") if isinstance(ag.get("asking"), dict) else None
+    ask = live or (cached if cached and cached.get("kind") != "hooks" else None)
     if ag.get("state") == "done":
         return ask if isinstance(ask, dict) and ask.get("kind") == "trust" else None
     return ask
+
+
+def _hooks_key(ask, digit, handle, started, tail):
+    """Bind a Hooks button to the verified prompt, not a bare menu digit that could select Trust all later."""
+    identity = json.dumps([handle, started, tail, ask.get("text"), ask.get("count"), ask.get("options")], ensure_ascii=True)
+    return f"hooks:{hashlib.sha1(identity.encode()).hexdigest()[:12]}:{digit}"
 
 
 def ask_user(name, model=None, effort="low", fallbacks=None, suggest=False):
@@ -2527,16 +2541,18 @@ def ask_user(name, model=None, effort="low", fallbacks=None, suggest=False):
     if ag.get("state") == "done":
         return {"name": name, "question": q[-4000:], "kind": "prompt", "options": []}
     plan = isinstance(asking, dict) and asking.get("kind") == "plan"
+    hooks = isinstance(asking, dict) and asking.get("kind") == "hooks" and asking.get("options") == list(ade_common.HOOK_OPTIONS)
     if plan:  # a plan's own numbered steps sit above its approval menu: only the rows under the question are options
         i = max((i for i, x in enumerate(tail) if (m := MENU_RE.match(ade_common.plain(str(x)))) and m[1] == "1"), default=0)
         tail = ["─" * rule_width(tail)] + tail[i:]  # from its own "1.", the last one; the rule keeps the pane's width (a wrapped label)
-    opts = menu(tail)
+    started = ag.get("stateStartedAt")
+    opts = [(_hooks_key(asking, i, h, started, tail), label) for i, label in enumerate(asking["options"], 1)] if hooks and started else ([] if hooks else menu(tail))
     if opts:  # "Type something." (2.1.339: "Type something else") needs a second, typed step in the picker; that one is answered in the workspace
-        pq, det = picker(tail)
+        pq, det = ("", {}) if hooks else picker(tail)
         key = chat_key(opts)  # not an answer: the page offers it as a chat about the question (answer(chat=True)),
         chat = key if ag.get("stateStartedAt") and "lastAssistantMessage" in ag else None  # an ADE that says when a turn ends and what was said (not herdr, basement)
         qs = pending_questions(w.get("path") or "", ag.get("agentType"))
-        return {"name": name, "question": (ask_q if plan else pq or ask_q or q)[-4000:], "kind": "menu", "chat": chat, "said": q[-4000:] if chat else "",  # said: in a chat, its reply
+        return {"name": name, "question": (ask_q if plan or hooks else pq or ask_q or q)[-4000:], "kind": "menu", "chat": chat, "said": q[-4000:] if chat else "",  # said: in a chat, its reply
                 "questions": qs if _on_screen(qs, tail) else [],
                 "options": [{"key": k, "label": l[:200], "detail": det.get(k, "")[:400]} for k, l in opts if not TYPE_RE.fullmatch(l) and k != key]}
     if ask_q or not q:  # a permission prompt names its command, never the narration before it (nor replies made from that)
@@ -2777,6 +2793,22 @@ def answer(name, text, chat=False, pick=False):
         return {"error": "there's unsent text in that agent's input box; answer it in its workspace"}
     tail = rd.get("tail") or []
     asking = _live_ask(ag, tail)
+    hooks = isinstance(asking, dict) and asking.get("kind") == "hooks"
+    if pick and hooks:
+        started = ag.get("stateStartedAt")
+        keys = {_hooks_key(asking, i, h, started, tail): str(i) for i in range(1, 4)} if started else {}
+        if text not in keys:
+            return {"error": "the hooks choice changed; open the question again"}
+        text = keys[text]
+        greenlight.orca("terminal", "send", "--terminal", h, "--text", text)
+        _note_answer(name, "answered the agent", text)
+        return {"ok": True, "since": started}
+    elif pick and text.startswith("hooks:"):
+        return {"error": "the hooks menu is no longer on screen; open the question again"}
+    if pick and isinstance(ag.get("asking"), dict) and ag["asking"].get("kind") == "hooks" and not (
+        hooks
+    ):
+        return {"error": "the hooks menu is no longer on screen; answer it in its workspace"}
     if isinstance(asking, dict) and asking.get("kind") == "trust":
         return {"error": "confirm or decline this trust prompt in the workspace terminal"}
     opts = [] if ag.get("state") == "done" else menu(tail)  # at its prompt, a numbered list in its reply isn't a picker

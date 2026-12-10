@@ -50,6 +50,16 @@ CODEX_UPDATE = """\
   Press enter to continue
 """.splitlines()
 
+CODEX_HOOKS = """\
+  Hooks need review
+  3 hooks are new or changed.
+  Hooks can run outside the sandbox after you trust them.
+› 1. Review hooks
+  2. Trust all and continue
+  3. Continue without trusting (hooks won't run)
+  enter confirm · esc skip
+""".splitlines()
+
 AGY_RUN = """\
 ● Ran 3 commands (git fetch: failed · git rev-parse · git status) (ctrl+o to expand)
 Command
@@ -131,12 +141,119 @@ def test_known_prompts_are_read_with_what_they_ask():
         assert seen["state"] == "waiting_for_user" and seen["prob"] >= greenlight.SURE and seen["ask"] == got, seen
 
 
+def test_codex_hooks_prompt_names_risk_and_offers_only_manual_choices():
+    ask = ade_common.prompt_ask(CODEX_HOOKS)
+    assert ask == {"agent": "codex", "kind": "hooks", "text": "Hooks need review", "cmd": "", "count": 3,
+                   "options": ["Review hooks", "Trust all and continue", "Continue without trusting (hooks won't run)"]}
+    seen = ade_common.screen_state(CODEX_HOOKS)
+    assert seen["state"] == "waiting_for_user" and seen["ask"] == ask
+    ag = {"state": "waiting", "stateStartedAt": 1000, "asking": ask}
+    message = greenlight.prompt_text(ag)
+    assert message == ("Codex wants you to trust 3 new or changed hooks before it starts. Options: "
+                       "1. Review hooks | 2. Trust all and continue | 3. Continue without trusting (hooks won't run)")
+    assert message in greenlight.waiting_action(ag)
+    row = {"agent": ag, "next": {"step": "reviewed", "owner": "me", "action": "x"}}
+    assert message in dash.state_of(row)[1]
+    assert message[:300] in lifestage.now(lifestage.place({**row, "goal": "g", "mr": None}),
+                                          "waiting", asking=ask)["do"]
+    with mock.patch.object(dash, "waiting_term", return_value=({"path": ""}, ag, "%7", {"tail": CODEX_HOOKS})):
+        sheet = dash.ask_user("ws")
+    assert sheet["kind"] == "menu" and sheet["question"] == message
+    assert [(o["key"], o["label"]) for o in sheet["options"]] == [
+        (dash._hooks_key(ask, i, "%7", 1000, CODEX_HOOKS), label) for i, label in enumerate(ask["options"], 1)]
+    assert "suggest" not in sheet and "choice" not in sheet
+    older_list = ["• Ran earlier command", "  1. Earlier result", "  2. Another result", ""] + CODEX_HOOKS
+    with mock.patch.object(dash, "waiting_term", return_value=({"path": ""}, ag, "%7", {"tail": older_list})):
+        sheet = dash.ask_user("ws")
+    assert [(o["key"], o["label"]) for o in sheet["options"]] == [
+        (dash._hooks_key(ask, i, "%7", 1000, older_list), label) for i, label in enumerate(ask["options"], 1)]
+
+
+def test_codex_hooks_menu_survives_wrapped_choice():
+    narrow = CODEX_HOOKS[:5] + ["  3. Continue without trusting", "     (hooks won't run)", *CODEX_HOOKS[6:]]
+    ask = ade_common.prompt_ask(narrow)
+    assert ask is not None and ask["kind"] == "hooks" and ask["count"] == 3
+    assert ask["options"] == ["Review hooks", "Trust all and continue", "Continue without trusting (hooks won't run)"]
+    assert ade_common.screen_state(narrow)["state"] == "waiting_for_user"
+    assert ade_common.prompt_ask(narrow + ["› Ask Codex to do anything"]) is None
+    wrapped_count = CODEX_HOOKS[:1] + ["  3 hooks are new or", "  changed.", *CODEX_HOOKS[2:]]
+    assert ade_common.prompt_ask(wrapped_count)["count"] == 3
+    assert "3 new or changed hooks" in greenlight.prompt_text({"asking": ade_common.prompt_ask(wrapped_count)})
+    midword = CODEX_HOOKS[:5] + ["  3. Continue without trust", "     ing (hooks won't run)", *CODEX_HOOKS[6:]]
+    assert ade_common.prompt_ask(midword)["options"] == list(ade_common.HOOK_OPTIONS)
+
+
+def test_cached_codex_hooks_menu_cannot_answer_a_returned_composer():
+    ag = {"state": "waiting", "asking": ade_common.prompt_ask(CODEX_HOOKS)}
+    tail = CODEX_HOOKS + ["› Ask Codex to do anything"]
+    assert ade_common.prompt_ask(tail) is None
+    assert dash._live_ask(ag, tail) is None
+    assert dash.menu(tail) == []
+    with (mock.patch.object(dash, "waiting_term", return_value=({"path": ""}, ag, "%7", {"draft": "", "tail": tail})),
+          mock.patch.object(dash.greenlight, "orca") as send):
+        sheet = dash.ask_user("ws")
+        assert sheet["kind"] != "menu" and sheet["options"] == []
+        assert "Trust all" not in sheet["question"]
+        assert "error" in dash.answer("ws", "2", pick=True)
+        send.assert_not_called()
+
+
+def test_hooks_choice_only_selects_the_matching_live_menu():
+    ask = ade_common.prompt_ask(CODEX_HOOKS)
+    older = ["1. Older choice", "2. Older choice", "› earlier user request", *CODEX_HOOKS]
+    assert dash.menu(older) == [("1", "Review hooks"), ("2", "Trust all and continue"),
+                                ("3", "Continue without trusting (hooks won't run)")]
+    current = {"state": "waiting", "stateStartedAt": 1000, "asking": ask}
+    with (mock.patch.object(dash, "waiting_term", return_value=({"path": ""}, current, "%7", {"draft": "", "tail": older})),
+          mock.patch.object(dash.greenlight, "orca") as send,
+          mock.patch.object(dash, "_note_answer")):
+        key = dash.ask_user("ws")["options"][1]["key"]
+        assert dash.answer("ws", "2", pick=True).get("error")
+        assert dash.answer("ws", key, pick=True)["ok"]
+        send.assert_called_once_with("terminal", "send", "--terminal", "%7", "--text", "2")
+    changed = {"state": "waiting", "asking": {"kind": "command"}}
+    with (mock.patch.object(dash, "waiting_term", return_value=({"path": ""}, changed, "%7", {"draft": "", "tail": CODEX_HOOKS})),
+          mock.patch.object(dash.greenlight, "orca") as send):
+        assert dash.answer("ws", "2", pick=True).get("error")
+        send.assert_not_called()
+    other_count = [x.replace("3 hooks are", "4 hooks are") for x in CODEX_HOOKS]
+    with (mock.patch.object(dash, "waiting_term", return_value=({"path": ""}, current, "%7", {"draft": "", "tail": other_count})),
+          mock.patch.object(dash.greenlight, "orca") as send):
+        assert dash.answer("ws", key, pick=True).get("error")
+        send.assert_not_called()
+    later = {"state": "waiting", "stateStartedAt": 2000, "asking": ask}
+    with (mock.patch.object(dash, "waiting_term", return_value=({"path": ""}, later, "%7", {"draft": "", "tail": older})),
+          mock.patch.object(dash.greenlight, "orca") as send):
+        assert dash.answer("ws", key, pick=True).get("error")
+        send.assert_not_called()
+    boxed = ["Hooks need review", "3 hooks are new or changed.", "| 1. Review hooks |",
+             "| 2. Trust all and continue |", "| 3. Continue without trusting (hooks won't run) |",
+             "enter confirm · esc skip"]
+    assert ade_common.prompt_ask(boxed)["kind"] == "hooks" and dash.menu(boxed) == []
+    with (mock.patch.object(dash, "waiting_term", return_value=({"path": ""}, current, "%7", {"draft": "", "tail": boxed})),
+          mock.patch.object(dash.greenlight, "orca") as send,
+          mock.patch.object(dash, "_note_answer")):
+        boxed_key = dash.ask_user("ws")["options"][1]["key"]
+        assert dash.answer("ws", boxed_key, pick=True)["ok"]
+        send.assert_called_once_with("terminal", "send", "--terminal", "%7", "--text", "2")
+    no_stamp = {"state": "waiting", "asking": ask}
+    with (mock.patch.object(dash, "waiting_term", return_value=({"path": ""}, no_stamp, "%7", {"draft": "", "tail": boxed})),
+          mock.patch.object(dash.greenlight, "orca") as send):
+        assert dash.ask_user("ws")["options"] == []
+        assert dash.answer("ws", boxed_key, pick=True).get("error")
+        send.assert_not_called()
+
+
 def test_answered_or_unrelated_screens_are_not_prompts():
     assert ade_common.prompt_ask(CODEX_ANSWERED) is None
+    assert ade_common.prompt_ask(CODEX_HOOKS + ["› Ask Codex to do anything"]) is None
     assert ade_common.screen_state(CODEX_ANSWERED)["state"] == "finished"
     assert ade_common.prompt_ask(CODEX_RUN + ["• Working (3s • esc to interrupt)"]) is None  # answered: running it now
     assert ade_common.prompt_ask(CLAUDE_BASH[:-1] + ["❯ fix the tests please"]) is None  # a draft under the menu
     assert ade_common.prompt_ask(["Pick one", "1. alpha", "2. beta"]) is None  # a numbered list, no known prompt
+    assert ade_common.prompt_ask(CODEX_HOOKS[:5] + ["3. Trust all and continue"]) is None
+    assert ade_common.prompt_ask([x.replace("1. Review", "4. Review").replace("2. Trust", "5. Trust")
+                                  .replace("3. Continue", "6. Continue") for x in CODEX_HOOKS]) is None
     assert ade_common.prompt_ask([]) is None and ade_common.prompt_ask(["› "]) is None
     # far below the question: another menu's rows, not this prompt's
     assert ade_common.prompt_ask(["Would you like to run the following command?"] + ["output"] * 20 + ["1. a", "2. b"]) is None
