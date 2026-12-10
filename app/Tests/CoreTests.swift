@@ -2118,9 +2118,11 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     // paneCmd's long run, for real: a login shell, then tmux where it's on PATH (else that shell), evals it byte for byte past tmux's
     // 16 KB command line, prints runMark and leaves no temp file; onto the live session again it saves nothing. Its own tmux socket,
     // no pane recorder (its hooks name the real socket and home), killed after through a login shell as the pane found tmux.
-    // paneCmd puts its file in $TMPDIR, or /tmp.
+    // paneCmd puts its file in $TMPDIR, or /tmp: here the check's own, so another run's or the app's files never count. The
+    // pane's interactive zsh reads an empty ZDOTDIR, not the runner's dotfiles: on the CI Mac oh-my-zsh's due update
+    // (prompt mode) took its lock and waited on "update? [Y/n]" in the pane's silent tty, so the run never ran (2026-12-10).
     do {
-        let tmp = ProcessInfo.processInfo.environment["TMPDIR"].map { $0.isEmpty ? "/tmp" : $0 } ?? "/tmp", dir = NSTemporaryDirectory() + "gl-unit-run-\(getpid())", out = dir + "/got"
+        let dir = NSTemporaryDirectory() + "gl-unit-run-\(getpid())", out = dir + "/got", tmp = dir + "/tmp", zdot = dir + "/zdot"
         let sock = "tmux -L \(shellQuote("gl-unit-run-\(getpid())")) -f /dev/null"
         let login = { (cmd: String) -> Int32 in
             let p = Process(); p.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh")
@@ -2132,14 +2134,15 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             return p.terminationStatus
         }
         _ = login("\(sock) kill-server 2>/dev/null"); try? FileManager.default.removeItem(atPath: dir)  // a killed earlier run with this pid
-        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        for d in [tmp, zdot] { try? FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true) }
         let prompt = String(repeating: "it's \"q\" $HOME `x` \\ #S #{session_name} → ;\n\t", count: 400)
         let run = "printf %s \(shellQuote(prompt)) > \(shellQuote(out))", mark = "\u{1b}]6973;greenlight-run\u{07}"
         let leftovers = { (try? FileManager.default.contentsOfDirectory(atPath: tmp))?.filter { $0.hasPrefix("greenlight-run.") }.count ?? 0 }
         let before = leftovers(), hasTmux = login("command -v tmux") == 0
         let full = delegate.paneCmd(session: "gl-unit-run", cwd: dir, on: "local", run: run)
-        let cmd = full.replacingOccurrences(of: " \\; " + App.paneRecorderHooks().joined(separator: " \\; "), with: "").replacingOccurrences(of: App.tmux, with: sock)
-        let hermetic = !cmd.contains("pane_log.py") && !cmd.contains(App.tmux) && cmd.count < full.count  // else it runs nothing
+        let bare = full.replacingOccurrences(of: " \\; " + App.paneRecorderHooks().joined(separator: " \\; "), with: "").replacingOccurrences(of: App.tmux, with: sock)
+        let cmd = "export TMPDIR=\(shellQuote(tmp)) ZDOTDIR=\(shellQuote(zdot)); " + bare  // tmux's server, so its panes, inherit both
+        let hermetic = !cmd.contains("pane_log.py") && !cmd.contains(App.tmux) && bare.count < full.count  // else it runs nothing
         check("pane: the long-run check's command has its own tmux socket and no pane recorder", hermetic)
         func launch(until done: @escaping (String) -> Bool) -> String {
             let p = Pty(); var shown = Data()
