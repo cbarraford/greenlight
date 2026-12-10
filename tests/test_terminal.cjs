@@ -107,14 +107,16 @@ test("the sidebar's counts never cut one off, and a failed scan's long reason gi
   const bar = (w, side, stale) => page.evaluate(([w, side, stale]) => {
     $("side").style.width = side + "px"; scanFoot.at = Date.now() - (stale ? 12 * 60e3 : 0); foot();  // stale: "Last update 12m ago", wider than "Live"
     const f = $("bfoot"), u = f.querySelector(".ums"), e = f.querySelector(".scanerr"), t = document.createElement("span");
-    t.className = "scanerr"; t.style.position = "absolute"; t.textContent = "Scan failed…"; f.append(t); const floor = t.scrollWidth; t.remove();
-    return {w, side, stale, cls: f.className, fits: f.scrollWidth <= f.clientWidth, meters: u.scrollWidth <= u.clientWidth, err: e.clientWidth, cut: e.scrollWidth > e.clientWidth, floor} }, [w, side, stale]);
+    t.className = "scanerr"; t.style.cssText = "position:absolute;min-width:0"; t.textContent = "Scan failed…"; f.append(t); const floor = t.scrollWidth; t.remove();
+    return {w, side, stale, cls: f.className, fits: f.scrollWidth <= f.clientWidth, meters: u.scrollWidth <= u.clientWidth, hidden: !u.getClientRects().length, err: e.clientWidth, min: parseFloat(getComputedStyle(e).minWidth) || 0, cut: e.scrollWidth > e.clientWidth, floor} }, [w, side, stale]);
   for (const [w, side, stale] of [[1100, 264], [900, 264], [800, 264], [700, 264], [560, 264], [480, 264], [480, 264, true], [560, 400], [480, 320], [480, 360]]) {
     await page.setViewportSize({width: w, height: 800});
     const b = await bar(w, side, stale), at = JSON.stringify(b);
     assert.ok(b.fits, `the bar inside its width: ${at}`);
-    assert.ok(b.cut, `the reason is what ellipsizes: ${at}`);
-    if (!b.cls.includes("bare")) assert.ok(b.err >= b.floor - 1, `"Scan failed…" shows until the bar has nothing else to give: ${at}`);
+    if (!b.cls.includes("bare")) {
+      assert.ok(b.err >= b.floor - 1, `"Scan failed…" shows until the bar has nothing else to give: ${at}`);
+      if (!b.meters) assert.ok(b.cut && b.err <= Math.max(b.floor, b.min) + 1, `a meter is cut only once the reason is down to its floor: ${at}`);
+    } else assert.ok(b.err >= 16 && b.hidden, `then the meters go, and the reason keeps what is left: ${at}`);
     if (w >= 800) assert.ok(b.meters, `every meter whole while there's room: ${at}`);
   }
   assert.ok(!(await bar(480, 264)).cls.includes("bare") && (await bar(480, 360)).cls.includes("bare"), "bare only where the floor can't fit");

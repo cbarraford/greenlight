@@ -222,7 +222,7 @@ body.gl-hidden *,body.paused *{animation-play-state:paused !important}
 #bfoot .rescan:disabled{cursor:default} #bfoot .rescan.on svg{animation:spin .9s linear infinite} #bfoot .scan.warn{color:var(--o)} #bfoot .scan.bad,#bfoot .scanerr{color:var(--r)}
 #bfoot .scanerr{flex-shrink:0} #sfoot .fst{display:inline-flex;align-items:center;gap:var(--ds-space-4);white-space:pre} #sfoot .fst svg{color:var(--tn)}
 #sfoot .fst .sh,#sfoot.tight .fst .lbl{display:none} #sfoot.tight .fst .sh{display:inline} #sfoot.tighter .fst:not(.ask) .sh,#sfoot.tightest .fst:not(.ask),#sfoot.bare .fst .sh,#bfoot.tightest .scan,#bfoot.tightest .scanerr .scanfix{display:none}
-#bfoot.tightest .ums{flex-shrink:1;min-width:0;overflow:hidden} #bfoot.tightest .scanerr{flex:1 1 0;min-width:6.5em;overflow:hidden;text-overflow:ellipsis} #bfoot.bare .scanerr{min-width:0}  /* the error takes the room left over and ellipsizes before a meter is cut, but not past "Scan failed…" until the bar has nothing else to give (bare) */
+#bfoot.tightest .ums{flex-shrink:1;min-width:0;overflow:hidden} #bfoot.tightest .scanerr{flex:1 1 0;min-width:6.5em;overflow:hidden;text-overflow:ellipsis} #bfoot.bare:has(.scanerr) .ums{display:none} #bfoot.bare .scanerr{min-width:0}  /* the error takes the room left over and ellipsizes before a meter is cut, but not past "Scan failed…"; at the last step (bare) the meters go and it has what is left */
 .root{position:absolute;inset:0;display:flex} .root[hidden]{display:none}
 .root.zoom .pane:not(.on),.root.zoom .dv,.root.zoom .split:not(:has(.pane.on)){display:none}  /* ⌘⇧↵: the focused pane fills the tab */
 #find{position:absolute;top:8px;right:16px;z-index:6;display:flex;align-items:center;gap:2px;padding:4px;border-radius:var(--r-md);background:var(--raised);color:var(--fg);box-shadow:var(--e2);font:400 var(--fs-lbl)/16px var(--font)}
@@ -2338,7 +2338,7 @@ const stepTitle = k => k.replace(/_/g, " ").replace(/^./, c => c.toUpperCase());
 // or the caller's own list), never wrapping. Each page's CSS says what each step hides: on both bottom bars, tight drops the meters' reset
 // times, tighter their bars, tightest the scan age; Center's state counts go to short words, then keep only the counts that need you.
 // The Basement sidebar's counts: short words, then words only on those that need you, then only those, then (bare) their words too;
-// its bottom bar's last step (bare) lets a failed scan's reason ellipsize past "Scan failed…".
+// The Basement's bottom bar: its last step (bare) hides the meters if a scan failed, so the reason keeps what room is left.
 // It refits only when the bar's contents (its _footSig), width or font size changed since its last fit, or when forced (a font or
 // theme change the size doesn't show): the scrollWidth reads force layout.
 function footFit(f, steps = ["tight", "tighter", "tightest"], force = false){
