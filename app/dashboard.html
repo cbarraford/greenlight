@@ -138,7 +138,7 @@ body.hasdock main{padding-right:var(--dock-w)}
   font-size:var(--fs-1);color:var(--text3);white-space:nowrap;overflow:hidden}
 .foot .ic{width:12px;height:12px;vertical-align:-2px}
 /* usage-meters:start */
-/* usage meters (issue 193): one per configured agent in the footer (Center: its right end, Basement: its left), each opening its own popover (DESIGN.md §10.11, §10.13) */
+/* usage meters (issue 193): one per configured agent in the footer (the right end of Center's and the Basement's), each opening its own popover (DESIGN.md §10.11, §10.13) */
 .ums{display:inline-flex;align-items:center;gap:var(--ds-space-8);flex-shrink:0}
 .um{display:inline-flex;align-items:center;gap:var(--ds-space-4);height:20px;padding:0 var(--ds-space-4);border:0;border-radius:var(--ds-radius-xs);background:none;color:var(--ds-fg-muted);font:var(--ds-type-caption);font-variant-numeric:tabular-nums;white-space:nowrap;cursor:default}
 .um:hover,.um[aria-expanded="true"]{background:var(--ds-element-hover);color:var(--ds-fg-default)} .um:focus-visible{outline:none;box-shadow:var(--ds-ring)}
@@ -1535,6 +1535,22 @@ const OWNER_SAY = {me: "you", greenlight: "greenlight", agent: "an agent", worki
 const MI = {review: "review", verify: "verify", threads: "threads", ci: "ci", conflicts: "conflict"};
 const stepTitle = k => k.replace(/_/g, " ").replace(/^./, c => c.toUpperCase());
 // lifecycle-shared:end
+// footer-fit:start
+// Shared footer fit (Center + Basement, DESIGN.md §10.11): past its width a status bar sheds detail in steps (tight, tighter, tightest,
+// or the caller's own list), never wrapping. Each page's CSS says what each step hides: on both bottom bars, tight drops the meters' reset
+// times, tighter their bars, tightest the scan age; Center's state counts go to short words, then keep only the counts that need you.
+// The Basement sidebar's counts: short words, then words only on those that need you, then only those, then (bare) their words too.
+// The Basement's bottom bar: its last step (bare) hides the meters if a scan failed, so the reason keeps what room is left.
+// It refits only when the bar's contents (its _footSig), width or font size changed since its last fit, or when forced (a font or
+// theme change the size doesn't show): the scrollWidth reads force layout.
+function footFit(f, steps = ["tight", "tighter", "tightest"], force = false){
+  const w = f.clientWidth, fs = getComputedStyle(f).fontSize, sig = f._footSig || "";
+  if (!force && f._fitW === w && f._fitFS === fs && f._fitSig === sig) return;
+  f._fitW = w; f._fitFS = fs; f._fitSig = sig;
+  f.classList.remove(...steps);
+  for (const c of steps) if (f.scrollWidth > f.clientWidth) f.classList.add(c);
+}
+// footer-fit:end
 const VIEWS = ["overview", "list", "fullsend"];
 const ui = {view: VIEWS.includes(localGet("view")) ? localGet("view") : "overview",  // a view no longer offered (the old CI view) opens on Overview
   fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))),  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row and log filter
@@ -2475,15 +2491,8 @@ function footer(){
     h("span", {class:"fst" + (["needs", "raised", "crashed"].includes(k) ? " ask" : ""), title: STATE[k].label}, h("span", {style:`color:${c(STATE[k].color)};display:flex`}, icon("hex", 12)), `${fn[k]}`, h("span", {class:"lbl"}, " " + STATE[k].label.toLowerCase()), h("span", {class:"sh"}, " " + (FOOT_SHORT[k] || STATE[k].label.toLowerCase())))));
   if (um) kids.push(um);
   const fSig = kids.map(k => typeof k === "string" ? k : k.outerHTML).join("");
-  const changed = f._footSig !== fSig;
-  if (changed) { f._footSig = fSig; f.replaceChildren(...kids); if (um) umRestoreFocus(f, fid) }
-  const fw = f.clientWidth, fs = getComputedStyle(f).fontSize;
-  if (changed || f._footW !== fw || f._footFS !== fs) {
-    f._footW = fw; f._footFS = fs;
-    f.classList.remove("tight", "tighter", "tightest"); if (f.scrollWidth > f.clientWidth) f.classList.add("tight");  // past the width: short words, never bare numbers
-    if (f.scrollWidth > f.clientWidth) f.classList.add("tighter");  // still past it: only the counts that need you stay
-    if (f.scrollWidth > f.clientWidth) f.classList.add("tightest");  // and last, the scan age
-  }
+  if (f._footSig !== fSig) { f._footSig = fSig; f.replaceChildren(...kids); if (um) umRestoreFocus(f, fid) }
+  footFit(f);  // past the width: short words, then only the counts that need you, then the scan age (shared with the Basement); only when the contents, width or font size changed
   umPlace();
 }
 function cellSig(p, R, who){

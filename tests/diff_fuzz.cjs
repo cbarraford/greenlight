@@ -61,6 +61,7 @@ const LANDMARKS = {
     { sel: "#tabs", chrome: true },
     { sel: "#stage", chrome: true },
     { sel: "#bfoot", chrome: true },
+    { sel: "#sfoot", chrome: true },
     { sel: "#pal .pbox", chrome: true },
     { sel: "#dlg form", chrome: true },
     { sel: "#umpop", chrome: true },

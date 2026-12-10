@@ -181,11 +181,13 @@ body.gl-hidden *,body.paused *{animation-play-state:paused !important}
 #preview .pvshot img{width:100%;height:auto;display:block;border-radius:var(--r-sm)}
 #preview .pvshot figcaption{margin-top:var(--ds-space-4);color:var(--dim);font:var(--ds-type-caption);text-align:center}
 .tools button.on{background:var(--fill-a);color:var(--fg)}
-/* the Basement's footer (§10.11), as Greenlight Center's: live, greenlight's last scan (↻ runs one) and why it failed, this window's workspaces by state, after each agent's plan usage (issue 193). Not in the Pipe */
-#bfoot{box-sizing:border-box;flex-shrink:0;display:flex;align-items:center;gap:var(--ds-space-12);height:var(--ds-layout-footer-height);padding:0 var(--ds-space-12);background:var(--ds-bg-chrome);border-top:1px solid var(--ds-border-subtle);
+/* the Basement's footer (§10.11), laid out as Greenlight Center's: live, greenlight's last scan (↻ runs one) and why it failed on the left, each agent's plan usage (issue 193) at the right end.
+   The sidebar's own footer (#sfoot), level with it, holds this window's workspaces by state. Neither shows in the Pipe */
+#bfoot,#sfoot{box-sizing:border-box;flex-shrink:0;display:flex;align-items:center;gap:var(--ds-space-12);height:var(--ds-layout-footer-height);padding:0 var(--ds-space-12);background:var(--ds-bg-chrome);border-top:1px solid var(--ds-border-subtle);
   color:var(--ds-fg-muted);font:var(--ds-type-caption);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;-webkit-user-select:none;user-select:none} body.noside:not(.sliding) #bfoot{display:none}
+#sfoot{gap:var(--ds-space-8);box-shadow:inset -1px 0 0 var(--hair)} #sfoot:empty{background:none;box-shadow:none} #bfoot .ums{margin-left:auto}
 /* usage-meters:start */
-/* usage meters (issue 193): one per configured agent in the footer (Center: its right end, Basement: its left), each opening its own popover (DESIGN.md §10.11, §10.13) */
+/* usage meters (issue 193): one per configured agent in the footer (the right end of Center's and the Basement's), each opening its own popover (DESIGN.md §10.11, §10.13) */
 .ums{display:inline-flex;align-items:center;gap:var(--ds-space-8);flex-shrink:0}
 .um{display:inline-flex;align-items:center;gap:var(--ds-space-4);height:20px;padding:0 var(--ds-space-4);border:0;border-radius:var(--ds-radius-xs);background:none;color:var(--ds-fg-muted);font:var(--ds-type-caption);font-variant-numeric:tabular-nums;white-space:nowrap;cursor:default}
 .um:hover,.um[aria-expanded="true"]{background:var(--ds-element-hover);color:var(--ds-fg-default)} .um:focus-visible{outline:none;box-shadow:var(--ds-ring)}
@@ -218,9 +220,9 @@ body.gl-hidden *,body.paused *{animation-play-state:paused !important}
 #bfoot .live.off::before{background:var(--ds-status-queued-solid)} #bfoot .live.connecting::before{background:var(--ds-status-working-solid)}
 #bfoot .rescan{display:flex;margin-left:calc(-1 * var(--ds-space-8));padding:2px;border:0;border-radius:var(--r-xs);background:none;color:inherit;cursor:pointer} #bfoot .rescan:hover:not(:disabled){background:var(--ds-element-hover);color:var(--fg)}
 #bfoot .rescan:disabled{cursor:default} #bfoot .rescan.on svg{animation:spin .9s linear infinite} #bfoot .scan.warn{color:var(--o)} #bfoot .scan.bad,#bfoot .scanerr{color:var(--r)}
-#bfoot .scanerr{flex-shrink:0} #bfoot .gap{flex:1} #bfoot .fst{display:inline-flex;align-items:center;gap:var(--ds-space-4);white-space:pre} #bfoot .fst svg{color:var(--tn)}
-#bfoot .fst .sh,#bfoot.tight .fst .lbl{display:none} #bfoot.tight .fst .sh{display:inline} #bfoot.tighter .fst:not(.ask),#bfoot.tightest .scan,#bfoot.tightest .scanerr .scanfix{display:none}
-#bfoot.tightest .scanerr{flex-shrink:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+#bfoot .scanerr{flex-shrink:0} #sfoot .fst{display:inline-flex;align-items:center;gap:var(--ds-space-4);white-space:pre} #sfoot .fst svg{color:var(--tn)}
+#sfoot .fst .sh,#sfoot.tight .fst .lbl{display:none} #sfoot.tight .fst .sh{display:inline} #sfoot.tighter .fst:not(.ask) .sh,#sfoot.tightest .fst:not(.ask),#sfoot.bare .fst .sh,#bfoot.tightest .scan,#bfoot.tightest .scanerr .scanfix{display:none}
+#bfoot.tightest .ums{flex-shrink:1;min-width:0;overflow:hidden} #bfoot.tightest .scanerr{flex:1 1 0;min-width:6.5em;overflow:hidden;text-overflow:ellipsis} #bfoot.bare:has(.scanerr) .ums{display:none} #bfoot.bare .scanerr{min-width:0}  /* the error takes the room left over and ellipsizes before a meter is cut, but not past "Scan failed…"; at the last step (bare) the meters go and it has what is left */
 .root{position:absolute;inset:0;display:flex} .root[hidden]{display:none}
 .root.zoom .pane:not(.on),.root.zoom .dv,.root.zoom .split:not(:has(.pane.on)){display:none}  /* ⌘⇧↵: the focused pane fills the tab */
 #find{position:absolute;top:8px;right:16px;z-index:6;display:flex;align-items:center;gap:2px;padding:4px;border-radius:var(--r-md);background:var(--raised);color:var(--fg);box-shadow:var(--e2);font:400 var(--fs-lbl)/16px var(--font)}
@@ -880,7 +882,7 @@ const GLDiff = (() => {
 </head><body class="noside">
 <nav id="side" aria-label="Workspaces"><div id="shead"><button type="button" class="ttl">Workspaces</button><span class="sp"></span></div>
 <button id="jump" type="button"><span>Jump to…</span><kbd>⌘J</kbd></button>
-<div id="tree" role="tree"></div></nav><div id="lnk" role="toolbar" aria-label="Link" hidden><span id="lnkDest"></span><button type="button" id="lnkOpen">Open ↗</button><button type="button" id="lnkCopy">Copy</button></div><div id="sdv" role="separator" aria-orientation="vertical"></div>
+<div id="tree" role="tree"></div><div id="sfoot" role="group" aria-label="Workspaces by state"></div></nav><div id="lnk" role="toolbar" aria-label="Link" hidden><span id="lnkDest"></span><button type="button" id="lnkOpen">Open ↗</button><button type="button" id="lnkCopy">Copy</button></div><div id="sdv" role="separator" aria-orientation="vertical"></div>
 <div id="main"><div id="bar"><div id="tabs" role="tablist"></div><div class="tools" id="tools"></div></div>
 <div id="work"><div id="stage"><div id="drop" aria-hidden="true"></div><div id="find" role="search" hidden><input id="fq" placeholder="Find" aria-label="Find" spellcheck="false" autocomplete="off"><span id="fn"></span><button type="button" id="fhist" title="Search full tmux history  ⌥↵" aria-label="Search full tmux history">History</button><button type="button" id="fprev" title="Newer  ⇧↵" aria-label="Newer match">↑</button><button type="button" id="fnext" title="Older  ↵" aria-label="Older match">↓</button><button type="button" id="fx" title="Close  esc" aria-label="Close find">✕</button></div><div id="fres" role="region" aria-label="History matches" hidden></div><div id="cmode" role="status" hidden><b>Copy</b><span>hjkl move · v/V select · y yank · / find · Esc exit</span></div></div><aside id="preview" aria-label="App preview" hidden></aside></div><div id="bfoot" role="contentinfo" aria-label="Status"></div></div>
 <div id="adopt" role="dialog" aria-label="Adopt this repo's colors" hidden></div><div id="toast" role="status" hidden><span class="tx"><b></b><small></small></span><button type="button">Undo</button></div><div id="card" role="dialog" hidden></div><div id="menu" role="menu" hidden></div><div id="dlg" hidden></div>
@@ -2342,6 +2344,22 @@ const OWNER_SAY = {me: "you", greenlight: "greenlight", agent: "an agent", worki
 const MI = {review: "review", verify: "verify", threads: "threads", ci: "ci", conflicts: "conflict"};
 const stepTitle = k => k.replace(/_/g, " ").replace(/^./, c => c.toUpperCase());
 // lifecycle-shared:end
+// footer-fit:start
+// Shared footer fit (Center + Basement, DESIGN.md §10.11): past its width a status bar sheds detail in steps (tight, tighter, tightest,
+// or the caller's own list), never wrapping. Each page's CSS says what each step hides: on both bottom bars, tight drops the meters' reset
+// times, tighter their bars, tightest the scan age; Center's state counts go to short words, then keep only the counts that need you.
+// The Basement sidebar's counts: short words, then words only on those that need you, then only those, then (bare) their words too.
+// The Basement's bottom bar: its last step (bare) hides the meters if a scan failed, so the reason keeps what room is left.
+// It refits only when the bar's contents (its _footSig), width or font size changed since its last fit, or when forced (a font or
+// theme change the size doesn't show): the scrollWidth reads force layout.
+function footFit(f, steps = ["tight", "tighter", "tightest"], force = false){
+  const w = f.clientWidth, fs = getComputedStyle(f).fontSize, sig = f._footSig || "";
+  if (!force && f._fitW === w && f._fitFS === fs && f._fitSig === sig) return;
+  f._fitW = w; f._fitFS = fs; f._fitSig = sig;
+  f.classList.remove(...steps);
+  for (const c of steps) if (f.scrollWidth > f.clientWidth) f.classList.add(c);
+}
+// footer-fit:end
 let stepsOpen = store("stepsOpen") === "1";
 const stepName = k => STEP_DONE[k] || k.replace(/_/g, " ").replace(/^./, m => m.toUpperCase());
 function lifeEls(w){
@@ -3204,15 +3222,9 @@ addEventListener("keydown", e => {
   (umFind(at) || document.querySelector(".um"))?.focus();
 }, true);
 // usage-meters:end
-let footFitSig = "", footFitW = -1;
-function basementFit(force = false){  // past the width: short words (and the meters' reset times), then only the counts that need you (and bare meters), then the scan age
-  const f = $("bfoot"), cw = f.clientWidth, sig = f._footSig || "";
-  if (!force && cw === footFitW && sig === footFitSig) return;
-  footFitW = cw; footFitSig = sig;
-  f.classList.remove("tight", "tighter", "tightest");
-  for (const c of ["tight", "tighter", "tightest"]) if (f.scrollWidth > f.clientWidth) f.classList.add(c);
-}
-const basementFoot = list => foot(list || []);  // the trees' usage (none: no meters): each agent's meter, at the footer's left (foot, below, draws the rest)
+let footFitW = -1;  // -1: the next basementFit refits both bars even at the same width and contents (a theme, text size or font change)
+const basementFit = () => { const force = footFitW < 0; footFitW = 0; for (const id of ["bfoot", "sfoot"]) footFit($(id), ["tight", "tighter", "tightest", "bare"], force) };  // each bar on its own width, with a fourth step, bare (footer.js says what each hides)
+const basementFoot = list => foot(list || []);  // the trees' usage (none: no meters): each agent's meter, at the footer's right end (foot, below, draws the rest)
 // Pipe (just the terminals) ⇄ Basement (the sidebar): ⌘B, or the window bar's floor indicator (the app's, term.opens)
 // The sidebar slides in from the left edge, or back out, at its own width; the terminals hold theirs and refit once, at the end.
 let slide = .32, sliding, slideTimer;  // seconds: Settings → General → Sidebar slide (term.slide); 0 or Reduce Motion: a cut. DESIGN.md §7: drawer, 320ms
@@ -4358,7 +4370,8 @@ $("stage").addEventListener("drop", e => { const fs = [...e.dataTransfer?.files 
   const p = e.target.closest?.(".pane")?._p || cur?.focus; if (p) fs.slice(0, 10).forEach(f => sendFile(p, f)) });
 // the footer: as Greenlight Center's. Live: the app refreshes the workspaces every 30 s while a window shows. Scanned: greenlight's last scan
 // (the MR, CI and "needs you" facts are only as fresh as it; amber past 45 min, red past 2 h), ↻ runs one now, and why the newest one died.
-// Right: this window's workspaces by state, the words dropped first and then the counts that don't need you as the window narrows
+// The usage meters end it, as in Center. The sidebar's footer: this window's workspaces by state, the words dropped first and then the
+// counts that don't need you as the sidebar narrows
 const FOOT = [["needs", "o", "Needs you", "need you"], ["crashed", "r", "Crashed"], ["raised", "y", "Your move"], ["working", "b", "Working"], ["queued", "dim", "Queued"],
   ["quiet", "p", "Waiting on others", "waiting"], ["done", "g", "Done"]];  // state, its tone, its label, the short one for a narrow window
 const scanFoot = {at: 0, scanned: 0, skew: 0, err: null, rescanning: false, rescanErr: null};  // at: when trees last came; skew: this Mac's clock less greenlight's host's
@@ -4382,11 +4395,12 @@ function foot(list = UM.list){
     if (se.fix) { const x = el("span", "scanfix"); x.textContent = ` · ${se.fix}`; e.append(x) }
     out.push(e);
   }
-  const kids = [...um ? [um] : [], ...out, el("span", "gap"), ...FOOT.filter(([k]) => n[k]).map(([k, tone, label, short]) => {
+  const kids = [...out, ...um ? [um] : []], counts = FOOT.filter(([k]) => n[k]).map(([k, tone, label, short]) => {
     const s = el("span", `fst k-${tone}` + (["needs", "raised", "crashed"].includes(k) ? " ask" : ""), `${g16("hex")}${n[k]}<span class="lbl"> ${label.toLowerCase()}</span><span class="sh"> ${short || label.toLowerCase()}</span>`);
-    s.title = label; return s })];
-  const fSig = kids.map(k => k.outerHTML).join("");
+    s.title = label; return s });
+  const fSig = kids.map(k => k.outerHTML).join(""), sf = $("sfoot"), sSig = counts.map(k => k.outerHTML).join("");
   if (f._footSig !== fSig) { f._footSig = fSig; f.replaceChildren(...kids); umRestoreFocus(f, fid) }
+  if (sf._footSig !== sSig) { sf._footSig = sSig; sf.replaceChildren(...counts) }
   basementFit(); umPlace();
 }
 let footResizeRaf = 0;

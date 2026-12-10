@@ -42,6 +42,7 @@ BLOCKS: tuple[BlockSpec, ...] = (
     BlockSpec("usage-meters", "app/web/shared/usage_meters.js", "js", ("app/dashboard.html", "app/terminal.html")),
     BlockSpec("lifecycle-shared", "app/web/shared/lifecycle.js", "js", ("app/dashboard.html", "app/terminal.html")),
     BlockSpec("web:sessions", "app/web/shared/sessions.js", "js", ("app/dashboard.html", "app/terminal.html")),
+    BlockSpec("footer-fit", "app/web/shared/footer.js", "js", ("app/dashboard.html", "app/terminal.html")),
 )
 
 
