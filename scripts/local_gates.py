@@ -95,12 +95,16 @@ def parse(text):
             bad.append(line.strip()[:200])
             continue
         try:
+            argv = shlex.split(m[2])
             timeout = int(attrs["Timeout"][0]) if "Timeout" in attrs else DEFAULT_TIMEOUT
         except ValueError:
             bad.append(line.strip()[:200])
             continue
         globs = [p.strip() for v in attrs.get("Glob") or [] for p in v.split(",") if p.strip()]
-        on = list(dict.fromkeys(p.strip() for v in attrs.get("On") or [] for p in v.split(",") if p.strip())) or list(PHASES)
+        on = list(dict.fromkeys(p.strip() for v in attrs.get("On", PHASES) for p in v.split(",") if p.strip()))
+        if not on or not argv or not argv[0]:
+            bad.append(line.strip()[:200])
+            continue
         if timeout <= 0 or any(p not in PHASES for p in on) or ("Glob" in attrs and not globs) or \
                 any(c in g for g in globs for c in "{}"):  # fnmatch has no brace expansion: `*.{js,html}` would never match
             bad.append(line.strip()[:200])
@@ -549,6 +553,8 @@ def run(path, project=None, phase="push", target=None, sha="HEAD", gates=None, b
         diag.event("local_gate", on=phase, result="invalid", n=len(info["invalid"]), ok=False)
         out.update(ok=False, failed={"name": "Local Checks", "result": "invalid",
                                      "tail": sanitize("\n".join(info["invalid"]))})
+        out["outcomes"] = {g["name"]: "unrun" for g in info["gates"] if phase in g["on"]}
+        return out
     if not info["gates"]:
         return out
     files = touched(path, target, sha)

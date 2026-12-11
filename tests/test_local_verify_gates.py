@@ -991,14 +991,33 @@ def test_tryout_runs_trusted_named_checks_and_rejects_unknown(branch, gl_home, c
     assert tryout.main([*args, "--gates", "mobile"]) == 1
     result = json.loads(capsys.readouterr().out)
     assert result["local_checks"] == {"mobile": "out_of_scope"} and not result["gates"]
+    _lifecycle(gl_home, "- `publish` — `true` On: `push`")
+    assert tryout.main([*args, "--gates", "publish", "--require"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["local_checks"] == {"publish": "out_of_scope"} and not result["gates"]
     assert tryout.main([*args, "--gates", "api-units"]) == 1
     result = json.loads(capsys.readouterr().out)
     assert "unknown gate: api-units" in result["error"]
+    _lifecycle(gl_home, "- `api-unit` — `true` Globs: `scripts/*.py`")
+    assert tryout.main([*args, "--gates", "api-unit"]) == 1
+    assert "Globs:" in json.loads(capsys.readouterr().out)["error"]
 
 
-def test_lifecycle_save_rejects_new_invalid_checks(gl_home):
+@pytest.mark.parametrize("declaration", [
+    "- `api-unit` — `true` Globs: `scripts/*.py`",
+    "- `api-unit` — `true` On: `,`",
+    "- `api-unit` — `echo 'unterminated`",
+])
+def test_lifecycle_save_rejects_new_invalid_checks(gl_home, declaration):
     _lifecycle(gl_home, "- `api-unit` — `true`")
     saved = greenlight.lifecycle_doc("octo/app")
-    attempted = {**saved, "local_checks": "- `api-unit` — `true` Globs: `scripts/*.py`"}
+    attempted = {**saved, "local_checks": declaration}
     assert "invalid Local Checks" in dash.settings("lifecycle-set", "octo/app", json.dumps(attempted))["error"]
     assert greenlight.lifecycle_doc("octo/app")["local_checks"] == saved["local_checks"]
+
+
+def test_invalid_check_stops_the_whole_batch(branch, gl_home):
+    _lifecycle(gl_home, "- `first` — `touch ran`\n- `typo` — `true` Globs: `*.py`")
+    res = local_gates.run(str(branch), "octo/app", "push", "main")
+    assert not res["ok"] and res["failed"]["result"] == "invalid"
+    assert res["outcomes"] == {"first": "unrun"} and not (branch / "ran").exists()

@@ -37,6 +37,11 @@ def _pkg(scripts: dict[str, str] | None = None, deps: dict[str, str] | None = No
 
 class _Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802 - http.server's naming
+        if self.path in ("/away", "/home"):
+            self.send_response(302)
+            self.send_header("Location", f"http://localhost:{self.server.server_port}/" if self.path == "/away" else "/")
+            self.end_headers()
+            return
         code = {"/": 200, "/moved": 302, "/boom": 500}.get(self.path, 404)
         self.send_response(code)
         if code == 302:
@@ -656,14 +661,17 @@ def test_doctor_and_pane_rc_file_wrapper(gl_home, tmp_path, monkeypatch, capsys)
 @pytest.mark.skipif(not _playwright_ready(), reason="needs node + playwright-core + a Chromium")
 def test_real_driver_dedupes_colliding_route_names_and_blocks_cross_origin(gl_home, tmp_path, server):
     plan = {
-        "base_url": server + "/", "routes": ["/a/b", "/a-b", "//evil.invalid/phish"],
+        "base_url": server + "/", "routes": ["/a/b", "/a-b", "//evil.invalid/phish", "/away", "/home"],
         "out_dir": str(tmp_path / "shots"), "schemes": ["light"],
         "viewports": {"desktop": web_env.VIEWPORTS["desktop"]},
         "settle_ms": 0, "timeout_ms": 15000, "executable": web_env._browser_path(),
     }
     drv = web_env.run_driver(plan, tmp_path, timeout=60)
     assert drv["ok"] is True
-    paths = [s["path"] for s in drv["shots"] if s.get("path")]
+    away, home = drv["shots"][-2:]
+    assert away["status"] == 200 and not away["path"] and "origin" in away["error"]
+    assert home["url"] == server + "/" and Path(home["path"]).is_file()
+    paths = [s["path"] for s in drv["shots"][:3] if s.get("path")]
     assert len(paths) == 2 and len(set(paths)) == 2  # /a/b and /a-b didn't overwrite each other
     evil = next(s for s in drv["shots"] if s["route"] == "//evil.invalid/phish")
     assert evil["path"] == "" and "origin" in evil["error"]

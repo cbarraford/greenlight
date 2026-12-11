@@ -1615,7 +1615,7 @@ def _named_local_checks(root: Path, gates: list[str], host: str, record_target: 
     project = row.get("project") or record_target.partition("#")[0]
     info = local_gates.declared(project, root)
     if info["invalid"]:
-        raise ValueError("invalid trusted Local Checks declaration")
+        raise ValueError(f"invalid trusted Local Checks declaration: {local_gates.sanitize(info['invalid'][0])}")
     by_name = {g["name"]: g for g in info["gates"]}
     unknown = [g for g in names if g not in by_name]
     if unknown:
@@ -1633,7 +1633,7 @@ def _append_local_checks(bundle, root, checks, sha, base, budget):
             "rc": r["rc"], "secs": r.get("secs", 0), "cached": r["cached"]} for r in result["ran"]]
     absent = [g["name"] for g in checks if not any(r["name"] == g["name"] for r in ran)]
     bundle["gates"] = [*(bundle.get("gates") or ()), *ran]
-    bundle["local_checks"] = result["outcomes"]
+    bundle["local_checks"] = {g["name"]: result["outcomes"].get(g["name"], "out_of_scope") for g in checks}
     if bundle.get("runner") == "cache":
         bundle["runner"] = "local"
     if absent:

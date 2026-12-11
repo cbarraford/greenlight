@@ -39,7 +39,7 @@ async function snapOne(browser, plan, baseOrigin, route, scheme, vpName, vp, use
     out.shots.push({ ...where, url: resolved.toString(), status: 0, path: "", error: "route must stay on base_url origin" });
     return;
   }
-  const url = resolved.toString();
+  let url = resolved.toString();
   const ctx = await browser.newContext({
     viewport: { width: vp.width, height: vp.height }, colorScheme: scheme,
     isMobile: !!vp.mobile, hasTouch: !!vp.mobile, deviceScaleFactor: 1,
@@ -53,6 +53,10 @@ async function snapOne(browser, plan, baseOrigin, route, scheme, vpName, vp, use
   page.on("requestfailed", r => out.failed_requests.push({
     ...where, url: r.url().slice(0, 300), status: 0, method: r.method(), error: String((r.failure() || {}).errorText || "failed").slice(0, 120),
   }));
+  let leftOrigin = false;
+  page.on("framenavigated", frame => {
+    if (frame === page.mainFrame() && new URL(frame.url()).origin !== baseOrigin) leftOrigin = true;
+  });
   const file = uniqueFile(plan.out_dir, `${safeName(route)}-${scheme}-${vpName}`, usedFiles);
   let status = 0, error = "";
   try {
@@ -60,7 +64,11 @@ async function snapOne(browser, plan, baseOrigin, route, scheme, vpName, vp, use
     status = resp ? resp.status() : 0;
     const settle = Number.isFinite(plan.settle_ms) ? Math.max(0, plan.settle_ms) : 500;
     if (settle > 0) await page.waitForTimeout(settle);
-    await page.screenshot({ path: file, fullPage: true });
+    if (leftOrigin) throw new Error("navigation left base_url origin");
+    const png = await page.screenshot({ fullPage: true });
+    if (leftOrigin) throw new Error("navigation left base_url origin");
+    url = page.url();
+    fs.writeFileSync(file, png);
   } catch (e) {
     error = String(e && e.message || e).split("\n")[0].slice(0, 300);
   }
