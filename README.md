@@ -231,9 +231,7 @@ receives the instructions on each turn. Only Claude Code supports Chief's Compac
 
 Chief's Claude permission profile can turn supported denials into approval cards. On Codex and
 Antigravity, check the CLI permissions if a read fails without a card. Leave bypass off. A
-workspace agent's default permissions can allow edits. For background text generation, Greenlight asks
-Claude Code to disable tools, requests a read-only sandbox from Codex and passes no equivalent
-restriction to Antigravity. Check runner permissions before relying on isolation for reviews.
+workspace agent's default permissions can allow edits. For background text generation and nightly review, see [Restricted calls](#restricted-calls).
 
 The [harness parity audit](docs/harness-parity.md) documents the source code and live checks behind these differences.
 See [lifecycle hooks](#faster-agent-updates-with-lifecycle-hooks) for each CLI’s setup.
@@ -246,6 +244,10 @@ local and SSH verification.
 - opencode, pi and Gemini CLI: dispatch, automations, the menubar chat, limit fallback, and Basement tmux launch/detection under native mode (`ade_basement.py` detects `claude`, `codex`, `agy`, `gemini`, `opencode`, and `pi`). The plain **Gemini CLI** entry runs that CLI's default model; `gemini-*` model IDs run through `agy`.
 - All six: Greenlight reads an agent's terminal (its last ~60 lines, `ade_common.agent_state`) as one of working, waiting for you, finished, stuck in a loop, rate limited, logged out or an unsent draft. Claude, Codex, agy and Gemini drafts are recognised (`ade_common.draft`); opencode and pi drafts read as empty.
 
+### Restricted calls
+
+Background text generation (including suggestions, page design and System One CLI calls) runs without tools. Nightly patch review receives only the supplied prompt and diff. Both use a fresh directory and ignore `bypass`. Only Claude Code currently qualifies. It must support safe mode, strict MCP configuration, disabled commands, an empty tool list and explicit file read denial to prevent automatic `@file` expansion. Greenlight skips other CLIs, including Codex and Antigravity, even when selected as the primary. Without an eligible runner, generation returns no answer and review fails.
+
 ## Quota fallback
 
 Greenlight tries available models in order for Chief, automations, workspace launches, reviews, suggestions, and page design. It uses the cached usage windows and remembers quota errors across requests. A model-specific limit leaves other models eligible, while a subscription-wide limit pauses that account's candidates. The primary becomes eligible again when the window resets or the cooldown expires.
@@ -255,7 +257,7 @@ Set `agents` to the harnesses you want Greenlight to use. In `config.json`, `mod
 ```json
 "model_fallbacks": {
   "chat": ["agy:gemini-4-neon-medium", "codex"],
-  "review": ["codex", "agy:gemini-4-neon-medium"],
+  "review": ["claude"],
   "default": ["codex", "agy"]
 }
 ```

@@ -124,7 +124,7 @@ def test_build_track_b_context_coverage_py_json(git_repo, tmp_path, monkeypatch,
 # 2. pick_cross_model_reviewer
 # ---------------------------------------------------------------------------
 
-def test_pick_cross_model_reviewer_swaps_codex_and_claude(monkeypatch, gl_home):
+def test_pick_cross_model_reviewer_swaps_codex_and_claude(synthetic_controls, monkeypatch, gl_home):
     monkeypatch.setattr(bq, "_is_harness_ready", lambda eng: eng in ("claude", "codex"))
     assert bq.pick_cross_model_reviewer("claude", agents=["claude", "codex"]) == ("codex", True)
     assert bq.pick_cross_model_reviewer("codex", agents=["claude", "codex"]) == ("claude", True)
@@ -149,7 +149,7 @@ def test_is_harness_ready_checks_install_cap_and_auth(monkeypatch, tmp_path, gl_
     assert bq._is_harness_ready("agy") is False  # not installed in this test
 
 
-def test_review_uses_an_uncapped_model_on_the_same_harness(monkeypatch, gl_home):
+def test_review_uses_an_uncapped_model_on_the_same_harness(synthetic_controls, monkeypatch, gl_home):
     monkeypatch.setattr(harness, "installed", lambda eng: eng in ("codex", "claude"))
     monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture")
     monkeypatch.setitem(harness.CONFIG, "harnesses", {"claude": {"model": "opus"}})
@@ -216,7 +216,7 @@ def test_review_and_grade_patch_passes_cross_model(git_repo, monkeypatch, gl_hom
     assert "/home/bob" not in seen_calls[0]["prompt"]
 
 
-def test_review_falls_back_across_multiple_subscription_caps(monkeypatch, tmp_path, gl_home):
+def test_review_falls_back_across_multiple_subscription_caps(synthetic_controls, monkeypatch, tmp_path, gl_home):
     import bughunt
 
     engines = []
@@ -550,7 +550,7 @@ def test_render_nightly_html_escapes_xss_and_strips_pii(tmp_path, gl_home):
         assert "Suggested Lifecycle Checklist Triggers" in html_text
 
 
-def test_cli_pick_reviewer_and_reap(monkeypatch, capsys, gl_home):
+def test_cli_pick_reviewer_and_reap(synthetic_controls, monkeypatch, capsys, gl_home):
     monkeypatch.setattr(bq, "_is_harness_ready", lambda eng: eng == "codex")
     assert bq.main(["pick-reviewer", "claude"]) == 0
     out = json.loads(capsys.readouterr().out)

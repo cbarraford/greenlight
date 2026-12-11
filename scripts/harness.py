@@ -42,7 +42,6 @@ from typing import Any
 
 import bins
 import diag
-import greenlight
 import harness_limits
 import worktree_trust
 from greenlight import CONFIG
@@ -170,32 +169,46 @@ def permissions(name):
     return h["bypass"] if conf(name).get("bypass") is True else h["safe"]
 
 
-def argv(name, text, model=None, effort=None, sid=None, system=None, stream=False, images=(), tools=True, allow=(), settings=None):
+# Text generation permits no tools. Review permits only the supplied prompt (including the diff),
+# so use the same stronger restriction in a fresh directory. A read-only shell can still read
+# unrelated files, and approval defaults or an empty cwd alone enforce neither contract.
+TEXT_CONTROLS: dict[str, list[str] | None] = {
+    # Claude expands @file references before the model turn even with an empty tool list.
+    "claude": ["--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--tools", "", "--no-session-persistence",
+               "--settings", json.dumps({"permissions": {"deny": ["Read", "Bash", "Write", "Edit"]}})],
+    "codex": None,
+    "agy": None,
+    "gemini": None,
+    "opencode": None,
+    "pi": None,
+}
+REVIEW_CONTROLS = {"claude": TEXT_CONTROLS["claude"]}
+
+
+def _restricted_controls(name, review, sid, images, model, effort):
+    perms = (REVIEW_CONTROLS if review else TEXT_CONTROLS).get(name)
+    if perms is None:
+        raise ValueError(f"{name} cannot enforce {'prompt-only review' if review else 'tool-free generation'}")
+    if sid or images or any(v and not MODEL_RE.fullmatch(v) for v in (model, effort)):
+        raise ValueError("restricted calls require fresh text input and valid model and effort names")
+    return perms
+
+
+def argv(name, text, model=None, effort=None, sid=None, system=None, stream=False, images=(), tools=True, allow=(), settings=None, review=False):
     if name not in H:
         raise ValueError(f"unknown harness {name!r}: one of {', '.join(H)}")
     h = H[name]
-    if tools:
+    model = model or conf(name).get("model")
+    if review or not tools:
+        tools = False
+        perms = _restricted_controls(name, review, sid, images, model, effort)
+    else:
         perms = permissions(name)
         if perms is None:
             raise ValueError(f"{name} has no permission sandbox: set harnesses.{name}.bypass true in config.json to use it")
-    else:
-        # Pure text/JSON generation (e.g. dashboard layout/suggestions): never enable bypass or edit tools.
-        perms = {
-            "claude": ["--tools", "", "--no-session-persistence"],
-            "codex": ["-c", "sandbox_mode=read-only"],
-            "opencode": [],
-            # Headless Gemini refuses to start in an untrusted folder (FatalUntrustedWorkspaceError);
-            # ask() runs it in a fresh 0700 empty tempdir under STATE so --skip-trust loads no repo .gemini/.env.
-            "gemini": ["--approval-mode", "default", "--skip-trust"],
-            "agy": [],
-            "pi": None,
-        }[name]
-        if perms is None:
-            raise ValueError(f"{name} has no toolless/sandboxed mode for untrusted prompts")
     if system and not h["system"] and not sid:
         text = system + "\n\n" + text
     opt = lambda flag, v: [flag, v] if v else []
-    model = model or conf(name).get("model")  # no model asked for: this agent's own default from config.json
     b = binary(name)
     if name == "claude":
         cmd = [b, "-p", *perms, *(["--output-format", "stream-json", "--verbose", "--include-partial-messages"] if stream else []),
@@ -582,10 +595,6 @@ def available_fallbacks(chain: Sequence[Candidate]) -> list[Candidate]:
     return ready
 
 
-
-_TOOLLESS_ISOLATE_CWD = frozenset({"opencode", "gemini", "agy"})
-
-
 def _claude_result(out):
     """`claude -p --output-format json`'s result object (the whole stdout, else its last line that is one), or None."""
     for chunk in (out or "", *reversed((out or "").splitlines())):
@@ -651,53 +660,42 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
     providers on usage/rate limits, auth errors, or missing binaries. "" when it fails.
     timing: a dict to fill with the run's stages (record_timing), for the caller's diag span."""
     chain = fallback_chain(model, effort, fallbacks=fallbacks, default=default, slot=slot, exclude=exclude)
-    ordered = available_fallbacks(chain)
-    if not ordered:
-        return ""
-    tmp_dir = greenlight.STATE / "tmp"
-    tmp_root: Path | None = tmp_dir
-    try:
-        tmp_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(tmp_dir, 0o700)
-    except OSError:
-        tmp_root = None
-    with tempfile.TemporaryDirectory(prefix="greenlight-llm-", dir=tmp_root) as empty:
-        for idx, (h, m, eff) in enumerate(ordered):
-            started = time.time()
-            has_next = idx + 1 < len(ordered)
-            try:
-                cmd, text = argv(h, prompt, model=m, effort=eff, tools=False)
-            except ValueError:
-                if has_next:
-                    _emit_fallback(h, ordered[idx + 1][0], ordered[idx + 1][1], "unavailable")
-                    continue
-                raise
-            # Harnesses without a native tool-disable flag always run in an isolated empty tempdir.
-            run_cwd = empty if h in _TOOLLESS_ISOLATE_CWD else (cwd or empty)
-            remaining = timeout if deadline is None else min(timeout, deadline - time.monotonic())
-            if remaining <= 0:
-                return ""
-            try:
-                p = _run_toolless(h, cmd, text, remaining, run_cwd, timing, env)
-            except FileNotFoundError:
-                if has_next:
-                    _emit_fallback(h, ordered[idx + 1][0], ordered[idx + 1][1], "missing")
-                    continue
-                raise
-            if p.returncode == 0:
-                ans = answer(h, p.stdout, timed=True)
-                if ans:
-                    clear_limit(h, m, started=started)
-                    return ans
-            combined = failure_text(h, p, timed=True)
-            why = fallback_reason(combined)
-            if why == "rate_limit":
-                record_limit(h, combined, model=m)
-                ordered[idx + 1:], _ = order_by_availability(ordered[idx + 1:])
-            if why and idx + 1 < len(ordered):
-                _emit_fallback(h, ordered[idx + 1][0], ordered[idx + 1][1], why)
+    # cwd is retained for caller compatibility. Never load the caller's project.
+    ordered = available_fallbacks([entry for entry in chain if TEXT_CONTROLS.get(entry[0]) is not None])
+    for idx, (h, m, eff) in enumerate(ordered):
+        started = time.time()
+        has_next = idx + 1 < len(ordered)
+        try:
+            cmd, text = argv(h, prompt, model=m, effort=eff, tools=False)
+        except ValueError:
+            if has_next:
+                _emit_fallback(h, ordered[idx + 1][0], ordered[idx + 1][1], "unavailable")
+            continue
+        remaining = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+        if remaining <= 0:
+            return ""
+        try:
+            with tempfile.TemporaryDirectory(prefix="greenlight-llm-") as empty:
+                p = _run_toolless(h, cmd, text, remaining, empty, timing, env)
+        except FileNotFoundError:
+            if has_next:
+                _emit_fallback(h, ordered[idx + 1][0], ordered[idx + 1][1], "missing")
                 continue
             return ""
+        if p.returncode == 0:
+            ans = answer(h, p.stdout, timed=True)
+            if ans:
+                clear_limit(h, m, started=started)
+                return ans
+        combined = failure_text(h, p, timed=True)
+        why = fallback_reason(combined)
+        if why == "rate_limit":
+            record_limit(h, combined, model=m)
+            ordered[idx + 1:], _ = order_by_availability(ordered[idx + 1:])
+        if why and idx + 1 < len(ordered):
+            _emit_fallback(h, ordered[idx + 1][0], ordered[idx + 1][1], why)
+            continue
+        return ""
     return ""
 
 

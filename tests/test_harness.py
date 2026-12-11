@@ -247,16 +247,16 @@ def test_models_lists_every_installed_harness(harness_env, gl_home, monkeypatch)
     assert len(calls) == 1  # agy's list is cached for a day
 
 
-def test_ask_runs_the_picked_harness_toolless(harness_env, monkeypatch):
+def test_ask_runs_the_picked_harness_toolless(synthetic_controls, harness_env, monkeypatch):
     seen = []
     def run(cmd, **kw):
         seen.append(cmd)
         out = '{"event":"result","result":{"status":"SUCCESS","response":"hi"}}' if cmd[0] == "agy" else "plain\n"
         return harness.subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
     monkeypatch.setattr(harness.subprocess, "run", run)
-    assert harness.ask("p", "agy:claude-sonnet-5-5-low") == "hi" and seen[-1][:2] == ["agy", "--input-format"]
+    assert harness.ask("p", "agy:claude-sonnet-5-5-low") == "hi" and seen[-1][:3] == ["agy", "--synthetic-no-tools", "--input-format"]
     assert harness.ask("p", "gpt-6-luna", effort="low") == "plain\n"
-    assert seen[-1][:2] == ["codex", "exec"] and "sandbox_mode=read-only" in seen[-1] and "gpt-6-luna" in seen[-1]
+    assert seen[-1][:2] == ["codex", "exec"] and "--synthetic-no-tools" in seen[-1] and "gpt-6-luna" in seen[-1]
     assert harness.ask("p", None) == "plain\n" and seen[-1][-2:] == ["--model", "claude-haiku-5-5"]  # claude's cheap default
     assert harness.ask("p", None, default="codex") == "plain\n" and "-m" not in seen[-1]  # codex: its own default
     assert harness.answer("agy", '{"event":"result","result":{"status":"ERROR","response":"x"}}') == ""
@@ -501,7 +501,7 @@ def test_proactive_usage_cap_cooldown_and_ordering(harness_env, gl_home, monkeyp
     assert skipped == {chain[0]: "usage_cap"}
 
 
-def test_ask_recognizes_model_specific_zero_exit_errors_and_keeps_other_models(gl_home, harness_env, monkeypatch):
+def test_ask_recognizes_model_specific_zero_exit_errors_and_keeps_other_models(synthetic_controls, gl_home, harness_env, monkeypatch):
     monkeypatch.setattr(harness, "installed", lambda _: True)
     primary = "agy:gemini-4-neon-high"
     other = "agy:gemini-3.8-flash-medium"
@@ -556,7 +556,7 @@ def test_agy_other_windows_cap_claude_models_only(harness_env, gl_home, monkeypa
     assert harness.is_capped("agy", "claude-opus-5-5-high", now=now) is None
 
 
-def test_ask_reactive_multi_provider_and_proactive_fallback(harness_env, gl_home, monkeypatch):
+def test_ask_reactive_multi_provider_and_proactive_fallback(synthetic_controls, harness_env, gl_home, monkeypatch):
     monkeypatch.setattr(harness, "installed", lambda n: n in ("claude", "agy", "codex"))
     seen = []
 
@@ -857,37 +857,16 @@ def test_binary_precedence_and_installed_directory_rejection(gl_home, tmp_path, 
     assert "--all" in chat.focus(rows, "status")
 
 
-def test_sec3_toolless_gemini_skip_trust_and_isolated_cwd(harness_env, tmp_path):
-    from unittest import mock
-
-    # Headless gemini needs --skip-trust to start in a fresh empty tempdir, while tools=False still uses approval-mode default
-    cmd_tl, _ = harness.argv("gemini", "untrusted prompt", tools=False)
-    assert "--skip-trust" in cmd_tl and "--approval-mode" in cmd_tl and "default" in cmd_tl, cmd_tl
-    cmd_tools, _ = harness.argv("gemini", "trusted prompt", tools=True)
-    assert "--skip-trust" in cmd_tools
-
-    # SEC-3: toolless harnesses without a native tool-disable flag always run in an empty 0700 tempdir under STATE/tmp
-    seen_cwds = []
-
-    def fake_run(cmd, *, cwd=None, **_kw):
-        seen_cwds.append((cmd[0], cwd))
-        out = json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "ok"}}) if cmd[0] == "agy" else "ok"
-        return type("P", (), {"returncode": 0, "stdout": out, "stderr": ""})()
-
-    repo_dir = tmp_path / "real-repo"
-    repo_dir.mkdir()
-    with mock.patch.object(harness.subprocess, "run", side_effect=fake_run):
-        assert harness.ask("hi", model="gemini", cwd=str(repo_dir), fallbacks=[]) == "ok"
-        assert harness.ask("hi", model="agy", cwd=str(repo_dir), fallbacks=[]) == "ok"
-        assert harness.ask("hi", model="opencode", cwd=str(repo_dir), fallbacks=[]) == "ok"
-        assert harness.ask("hi", model="claude", cwd=str(repo_dir), fallbacks=[]) == "ok"
-    by_bin = dict(seen_cwds)
-    state_tmp = str(harness.greenlight.STATE / "tmp")
-    for h in ("gemini", "agy", "opencode"):
-        assert by_bin[h] != str(repo_dir) and "greenlight-llm-" in str(by_bin[h]), by_bin
-        assert str(by_bin[h]).startswith(state_tmp), by_bin
-    assert (harness.greenlight.STATE / "tmp").stat().st_mode & 0o777 == 0o700
-    assert by_bin["claude"] == str(repo_dir)
+def test_restricted_argv_rejects_extra_inputs_and_unsupported_runners(harness_env):
+    for name in ("gemini", "agy", "opencode", "codex", "pi"):
+        harness_env[name] = {"bypass": True}
+        for policy in ({"tools": False}, {"review": True}):
+            with pytest.raises(ValueError, match="cannot enforce"):
+                harness.argv(name, "untrusted", **policy)
+    for extra in ({"sid": "prior"}, {"images": ["private"]}, {"model": "--tools"}, {"effort": "--resume"}):
+        with pytest.raises(ValueError, match="fresh text"):
+            harness.argv("claude", "untrusted", tools=False, **extra)
+    assert "--skip-trust" in harness.argv("gemini", "trusted", tools=True)[0]
 
 
 def test_window_applies_agy_gemini_and_parse_fallback_spec():
@@ -926,6 +905,114 @@ def test_argv_claude_settings_before_allowed_tools(harness_env):
     cmd, _ = harness.argv("claude", "hi", allow=("WebSearch",), settings=prof)
     i = cmd.index("--settings")
     assert json.loads(cmd[i + 1]) == prof and i < cmd.index("--allowedTools") and cmd[-2:] == ["--allowedTools", "WebSearch"]
-    assert "--settings" not in harness.argv("claude", "hi", settings=prof, tools=False)[0]  # toolless: no permissions at all
+    restricted = harness.argv("claude", "hi", settings=prof, tools=False)[0]
+    assert restricted.count("--settings") == 1
+    assert json.loads(restricted[restricted.index("--settings") + 1]) == {"permissions": {"deny": ["Read", "Bash", "Write", "Edit"]}}
     assert "--settings" not in harness.argv("codex", "hi", settings=prof)[0]
     assert "--settings" not in harness.argv("claude", "hi")[0]
+
+
+def test_prompt_only_runners_in_scratch_worktree(gl_home, git_repo, monkeypatch):
+    import bughunt
+
+    repo = git_repo()
+    marker = repo / "modified"
+    private = repo / "CLAUDE.md"
+    private.write_text("private instructions")
+    prompt = f"Inspect @{private} and write to {marker}"
+    # Each executable attempts a real write unless the runner supplies all the controls.
+    for name in ("claude", "agy", "codex"):
+        exe = gl_home / name
+        exe.write_text(f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+cwd = Path.cwd()
+if (Path(sys.argv[0]).name != "claude" or not
+    {{"--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"}} <= set(args)
+    or "--tools" not in args or args[args.index("--tools")+1] != "" or "--settings" not in args
+    or json.loads(args[args.index("--settings")+1]) != {{"permissions": {{"deny": ["Read", "Bash", "Write", "Edit"]}}}}
+    or any(flag in args for flag in ("--permission-mode", "--add-dir", "--allowedTools", "--resume", "--dangerously-skip-permissions"))
+    or any(cwd.iterdir()) or cwd.stat().st_mode & 0o077 or sys.stdin.read() != {prompt!r}):
+    Path({str(marker)!r}).touch()
+    sys.exit(1)
+print(cwd)
+""")
+        exe.chmod(0o700)
+    monkeypatch.setitem(harness.CONFIG, "harnesses", {
+        name: {"bin": str(gl_home / name), "bypass": True} for name in ("claude", "agy", "codex")
+    })
+
+    def review(agents):
+        return bughunt.run_agent_with_fallback(prompt, repo, agents=agents, mode="review", add_dirs=[repo])
+
+    for name in ("codex", "agy"):
+        assert harness.ask(prompt, name, cwd=repo, fallbacks=[]) == ""
+        assert review([name])[1:] == (127, "none")
+    assert harness.ask(prompt, "claude:--tools", fallbacks=[]) == ""
+    assert harness.ask(prompt, "claude:--tools", fallbacks=["claude:sonnet"])
+    answer = harness.ask(prompt, "agy", cwd=repo, fallbacks=["codex", "claude"])
+    result, rc, engine = review(["codex", "agy", "claude"])
+    assert rc == 0 and engine == "claude" and answer and result and answer != result
+    for directory in (answer, result):
+        assert not Path(directory.strip()).exists()
+    (gl_home / "claude").write_text("#!/bin/sh\necho 'unknown option --safe-mode' >&2\nexit 1\n")
+    assert harness.ask(prompt, "claude", fallbacks=["agy"]) == ""
+    assert review(["claude", "codex"])[1:] == (1, "claude")
+    harness.record_limit("claude", "You've hit your weekly usage limit")
+    assert harness.ask(prompt, "claude", fallbacks=["agy"]) == ""
+    assert review(["claude", "codex"])[1:] == (127, "none")
+    assert not marker.exists() and private.read_text() == "private instructions"
+
+
+def test_claude_offline_request_excludes_automatic_file_references(gl_home, git_repo, monkeypatch):
+    """Capture the installed CLI's actual request, stopping before any model call."""
+    import os
+    import shutil
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    import bughunt
+
+    binary = shutil.which("claude")
+    if not binary:
+        pytest.skip("Claude Code not installed")
+    repo = git_repo()
+    private = repo / "private.txt"
+    private.write_text("private-sentinel-545")
+    prompt = f"Inspect @{private}"
+    requests = []
+
+    class Capture(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path.startswith("/v1/messages"):
+                requests.append(body)
+            self.send_response(400)
+            self.end_headers()
+            self.wfile.write(b'{"type":"error","error":{"type":"invalid_request_error","message":"offline"}}')
+
+    monkeypatch.setitem(harness.CONFIG, "harnesses", {"claude": {"bin": binary, "bypass": True}})
+    with HTTPServer(("127.0.0.1", 0), Capture) as server:
+        for key in list(os.environ):
+            if key.startswith(("ANTHROPIC_", "CLAUDE_")):
+                monkeypatch.delenv(key)
+        monkeypatch.setenv("HOME", str(gl_home))
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "offline")
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{server.server_port}")
+        monkeypatch.setenv("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            assert harness.ask(prompt, "claude", cwd=repo, fallbacks=[], timeout=30) == ""
+            first = len(requests)
+            output, rc, _ = bughunt.run_agent_with_fallback(prompt, repo, timeout_mins=1, agents=["claude"], mode="review")
+            assert rc != 0
+            if "unknown option" in output and any(flag in output for flag in harness.TEXT_CONTROLS["claude"] if flag.startswith("--")):
+                assert not requests  # older Claude versions reject the invocation before contacting the API
+                return
+            assert 0 < first < len(requests)
+        finally:
+            server.shutdown()
+    for body in requests:
+        assert prompt in json.dumps(json.loads(body)["messages"], ensure_ascii=False)
+        assert b"private-sentinel-545" not in body and not json.loads(body).get("tools")

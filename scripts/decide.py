@@ -397,13 +397,14 @@ def _haiku_cli(h, model, api_model, text, schema, qs, keys, c):
         raise RuntimeError("haiku via claude -p: deadline too short for CLI startup")
     if h != "claude" or harness.is_capped("claude", api_model):
         return agent_answer(h, api_model if h == "claude" else model, text, schema, qs, keys, c)
-    cmd = [harness.binary("claude"), "-p", "--model", api_model, "--output-format", "json", "--json-schema", json.dumps(schema),
-           "--tools", "", "--no-session-persistence", "--append-system-prompt", HAIKU_SYSTEM]
+    cmd, text = harness.argv("claude", text, model=api_model, tools=False, system=HAIKU_SYSTEM)
+    cmd.extend(["--output-format", "json", "--json-schema", json.dumps(schema)])
     cli_timeout = _cli_timeout(c, 60)
     started = time.time()
     try:
-        p = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=cli_timeout, cwd=str(HOME) if HOME.is_dir() else None,
-                           **({"env": c["_cli_env"]} if "_cli_env" in c else {}))
+        with tempfile.TemporaryDirectory(prefix="gl-decide-") as empty:
+            p = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=cli_timeout, cwd=empty,
+                               **({"env": c["_cli_env"]} if "_cli_env" in c else {}))
     except FileNotFoundError:
         return agent_answer(h, model, text, schema, qs, keys, c, exclude=("claude",))
     except (OSError, subprocess.SubprocessError) as e:

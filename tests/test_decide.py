@@ -280,6 +280,7 @@ def test_jev_to_haiku_fallback_messages_api_and_cli(decide_env, monkeypatch):
 
     decide_env.configure(provider="haiku")
     args = json.loads((decide_env.home / "claude-args.json").read_text())
+    assert "--strict-mcp-config" in args and "--safe-mode" in args
     assert args[args.index("--model") + 1] == "claude-haiku-5-5" and args[args.index("--tools") + 1] == "" and "--no-session-persistence" in args
 
     decide_env.fake_claude.write_text("#!/bin/sh\necho 'not json'\nexit 1\n")
@@ -846,7 +847,7 @@ def test_haiku_cli_respects_deadline_cap(decide_env, monkeypatch):
     assert seen_timeouts == [12.0]
 
 
-def test_audit_keeps_working_across_api_and_subscription_limits(decide_env, monkeypatch):
+def test_audit_keeps_working_across_api_and_subscription_limits(synthetic_controls, decide_env, monkeypatch):
     import audit
 
     monkeypatch.setenv("TYPESAFE_API_KEY", "jev-test")

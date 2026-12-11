@@ -2137,71 +2137,12 @@ def run_fuzz_matrix(
 # Headless agent runner (uses Greenlight's harness.py with limit fallback)
 # ---------------------------------------------------------------------------
 
-_REVIEW_SAFE_HARNESSES = frozenset({"codex", "claude", "agy", "gemini", "opencode"})
-_REVIEW_STRIP_BARE_FLAGS = frozenset({
-    "--dangerously-skip-permissions",
-    "--dangerously-bypass-approvals-and-sandbox",
-    "--full-auto",
-    "--yolo",
-    "--auto",
-    "--approve-for-me",
-})
-_REVIEW_STRIP_VALUE_FLAGS = frozenset({
-    "--permission-mode",
-    "--add-dir",
-    "--allowedTools",
-    "--sandbox",
-    "-s",
-})
-_REVIEW_UNSAFE_MODES = frozenset({"accept-edits", "auto", "yolo", "full-auto"})
-_REVIEW_UNSAFE_APPROVALS = frozenset({"yolo", "auto_edit", "auto-edit"})
-
-
-def _strip_review_write_flags(body: list[str]) -> list[str]:
-    """Defense-in-depth: strip write/bypass/sandbox-widening flags from any review-mode command."""
-    out: list[str] = []
-    i = 0
-    while i < len(body):
-        tok = body[i]
-        if tok in _REVIEW_STRIP_BARE_FLAGS:
-            i += 1
-            continue
-        if tok in _REVIEW_STRIP_VALUE_FLAGS:
-            i += 2
-            continue
-        if any(tok.startswith(f"{flag}=") for flag in _REVIEW_STRIP_VALUE_FLAGS if flag.startswith("--")):
-            i += 1
-            continue
-        if tok == "-c" and i + 1 < len(body) and body[i + 1].startswith("sandbox_mode="):
-            i += 2
-            continue
-        if tok == "--mode" and i + 1 < len(body) and body[i + 1] in _REVIEW_UNSAFE_MODES:
-            i += 2
-            continue
-        if tok.startswith("--mode=") and tok.split("=", 1)[1] in _REVIEW_UNSAFE_MODES:
-            i += 1
-            continue
-        if tok == "--approval-mode" and i + 1 < len(body) and body[i + 1] in _REVIEW_UNSAFE_APPROVALS:
-            i += 2
-            continue
-        if tok.startswith("--approval-mode=") and tok.split("=", 1)[1] in _REVIEW_UNSAFE_APPROVALS:
-            i += 1
-            continue
-        out.append(tok)
-        i += 1
-    return out
-
-
 def _augment_codex_cmd(
     cmd: list[str], mode: str, add_dirs: list[Path] | None, cwd: Path | None,
 ) -> list[str]:
     has_stdin = bool(cmd and cmd[-1] == "-")
     body = list(cmd[:-1]) if has_stdin else list(cmd)
     extra: list[str] = []
-    if mode == "review":
-        body = _strip_review_write_flags(body)
-        extra.extend(["-c", "sandbox_mode=read-only"])
-        return [*body, *extra, *(["-"] if has_stdin else [])]
     if mode in ("explore", "patch"):
         dirs = [str(d) for d in (add_dirs or ())]
         tmp_dir = tempfile.gettempdir()
@@ -2214,22 +2155,6 @@ def _augment_codex_cmd(
     return [*body, *extra, *(["-"] if has_stdin else [])]
 
 
-def _augment_review_cmd(eng: str, cmd: list[str]) -> list[str]:
-    if eng not in _REVIEW_SAFE_HARNESSES:
-        raise ValueError(f"harness {eng!r} does not support read-only review mode")
-    if eng == "codex":
-        return _augment_codex_cmd(cmd, mode="review", add_dirs=None, cwd=None)
-    clean = _strip_review_write_flags(cmd)
-    if eng == "claude":
-        if "--tools" not in clean and not any(t.startswith("--tools=") for t in clean):
-            clean.extend(["--tools", ""])
-        clean.extend(["--disallowedTools", "Edit,Write,NotebookEdit,Bash"])
-    elif eng == "gemini":
-        if "--approval-mode" not in clean and not any(t.startswith("--approval-mode=") for t in clean):
-            clean.extend(["--approval-mode", "default"])
-    return clean
-
-
 def _augment_agent_cmd(
     eng: str,
     cmd: list[str],
@@ -2239,7 +2164,7 @@ def _augment_agent_cmd(
 ) -> list[str]:
     """Add scoped tool permissions so headless agents can run uitest/tests safely without global bypass."""
     if mode == "review":
-        return _augment_review_cmd(eng, cmd)
+        raise ValueError("review requires a fresh restricted command")
     if eng == "codex":
         return _augment_codex_cmd(cmd, mode=mode, add_dirs=add_dirs, cwd=cwd)
     if eng == "agy":
@@ -2271,6 +2196,8 @@ def agent_candidates(agents: list[str] | None, mode: str) -> list[tuple[str, str
     primary = configured[0]
     slot = "review" if mode == "review" else "bughunt"
     chain = harness.fallback_chain(primary, default=primary, slot=slot, allowed=agents, agents=agents)
+    if mode == "review":
+        chain = [entry for entry in chain if entry[0] in harness.REVIEW_CONTROLS]
     if mode == "review" and agents and len(agents) > 1:
         # The patch author's harness is last even if review fallbacks list one of its models.
         author = agents[-1]
@@ -2301,6 +2228,8 @@ def run_agent_with_fallback(
         return "harness module unavailable", 127, "none"
     candidates = agent_candidates(agents, mode)
     last_out, last_rc, last_eng = "All configured models are at their usage limits.", 1, "none"
+    if mode == "review" and not candidates:
+        return "No available harness can enforce prompt-only review.", 127, "none"
     use_tools = mode != "review"
     for idx, (eng, model, effort) in enumerate(candidates):
         last_eng = eng
@@ -2308,6 +2237,8 @@ def run_agent_with_fallback(
         has_next = idx + 1 < len(candidates)
         try:
             argv_kw: dict[str, Any] = {"stream": False, "tools": use_tools}
+            if not use_tools:
+                argv_kw["review"] = True
             if model is not None:
                 argv_kw["model"] = model
             if effort is not None:
@@ -2319,12 +2250,14 @@ def run_agent_with_fallback(
                     raise ValueError(f"harness {eng!r} does not support toolless review mode") from None
                 argv_kw.pop("tools", None)
                 cmd, stdin_text = harness.argv(eng, prompt, **argv_kw)
-            cmd = _augment_agent_cmd(eng, cmd, mode=mode, add_dirs=add_dirs, cwd=cwd)
-            p = subprocess.run(
-                cmd, input=stdin_text, cwd=str(cwd), text=True,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                timeout=timeout_mins * 60,
-            )
+            if use_tools:
+                cmd = _augment_agent_cmd(eng, cmd, mode=mode, add_dirs=add_dirs, cwd=cwd)
+            with (contextlib.nullcontext(str(cwd)) if use_tools else tempfile.TemporaryDirectory(prefix="gl-review-")) as run_dir:
+                p = subprocess.run(
+                    cmd, input=stdin_text, cwd=run_dir, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    timeout=timeout_mins * 60,
+                )
             last_out, last_rc = p.stdout or "", p.returncode
         except subprocess.TimeoutExpired as e:
             raw_out = e.stdout

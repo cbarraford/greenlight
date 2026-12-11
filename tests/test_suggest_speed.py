@@ -323,7 +323,7 @@ def test_timed_json_never_reads_as_a_limit(gl_home):
 
 @pytest.mark.parametrize("cap", ["5-hour limit reached \u2219 resets 3am", "Weekly limit reached \u2219 resets Mon",
                                  "Usage limit reached for Opus"])
-def test_timed_claude_at_its_cap_falls_back_and_records_it(gl_home, monkeypatch, cap):
+def test_timed_claude_at_its_cap_falls_back_and_records_it(synthetic_controls, gl_home, monkeypatch, cap):
     """A timed claude run prints its limit inside its JSON result (exit 1, one line): the anchored limit patterns must
     still read it, so the next harness answers and claude's cooldown is recorded."""
     monkeypatch.setattr(harness, "binary", lambda n: n)
