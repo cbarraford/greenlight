@@ -1099,21 +1099,41 @@ test("Chief's console that comes before the first trees waits for them, then att
   assert.equal((await posts(fresh, "close")).pop().keep, true, "tmux unknown: keep the agent");
   await fresh.close();
 });
-test("host switch: after 5 s retry without guessing a host, then accept the live session once", async page => {
+// #537 changes the five-second deadline from opening on an unknown host to retrying.
+// Check both recovery paths: the requested shell (no session), and an agent that was alive all along.
+test("host switch: trees that never come retry every 5 s without opening, then recover exactly once", async page => {
   const b = page.context().browser(), fresh = await b.newPage({viewport: {width: 1200, height: 800}, colorScheme: "dark"});
   await fresh.addInitScript(() => { window.__posts = []; window.webkit = {messageHandlers: {term: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}} });
   await fresh.goto(page.url()); await fresh.waitForFunction(() => window.term);
+  await fresh.clock.install();
   await fresh.evaluate(() => { term.ws("/w/review"); term.restore({tabs: []}) });
   assert.equal(await fresh.evaluate(() => tabs.length), 0);
-  await fresh.waitForFunction(() => window.__posts.some(m => m.cmd === "trees"), null, {timeout: 8000});
-  assert.equal((await posts(fresh, "open")).length, 0);
-  assert.match(await fresh.textContent("#resolving"), /review/);
-  await fresh.evaluate(o => { term.workspaces(o); term.workspaces(o) }, withRemote);
+  await fresh.clock.fastForward(4000);
+  assert.equal((await posts(fresh, "trees")).length, 0);
+  for (const [elapsed, retries] of [[1100, 1], [5000, 2]]) {
+    await fresh.clock.fastForward(elapsed);
+    assert.equal((await posts(fresh, "trees")).length, retries);
+    assert.equal((await posts(fresh, "open")).length, 0, "timeout cannot choose the default host");
+    assert.equal(await fresh.evaluate(() => tabs.length), 0);
+    assert.ok(await fresh.isVisible("#resolving"));
+    assert.match(await fresh.textContent("#resolving"), /review/);
+  }
+  await fresh.evaluate(o => { term.workspaces(o); term.workspaces(o) }, TREES);
   await fresh.waitForFunction(() => tabs.length > 0, null, {timeout: 8000});
   await fresh.waitForTimeout(300);
   assert.deepEqual(await fresh.evaluate(() => tabs.map(t => t.ws)), ["/w/review"], "its own tab, no home shell beside it");
-  assert.deepEqual((await posts(fresh, "open")).map(m => [m.ws, m.session]), [["/w/review", "mc-remote"]]);
+  await fresh.clock.fastForward(5100);
+  assert.equal((await posts(fresh, "trees")).length, 2, "retry stops once resolved");
+  assert.deepEqual((await posts(fresh, "open")).map(m => m.ws), ["/w/review"]);
   await fresh.close();
+  const live = await cold(b, "?host=server");
+  await live.clock.install();
+  await live.evaluate(() => { term.ws("/w/review"); term.restore(null) });
+  await live.clock.fastForward(5100);
+  assert.equal((await posts(live, "open")).length, 0);
+  await live.evaluate(o => { term.workspaces(o); term.workspaces(o) }, withRemote);
+  assert.deepEqual((await posts(live, "open")).map(m => [m.ws, m.session]), [["/w/review", "mc-remote"]]);
+  assert.deepEqual(live._errs, []); await live.close();
   // a name that matches nothing, with the Basement focused while it waited: the home shell comes after, not a blank window
   const blank = await b.newPage({viewport: {width: 1200, height: 800}, colorScheme: "dark"});
   await blank.addInitScript(() => { window.__posts = []; window.webkit = {messageHandlers: {term: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}} });
