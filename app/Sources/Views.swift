@@ -1007,7 +1007,7 @@ struct ContextButton: View, Looked {
 struct CtxPop: ViewModifier, Looked {
     @ObservedObject var c: Core
     func body(content: Content) -> some View {
-        let can = c.run == nil && c.isClaude && c.context > 0, full = c.ctxFull, high = full > 0.75
+        let can = c.canCompact, full = c.ctxFull, high = full > 0.75
         return content.popover(isPresented: $c.ctxOpen, arrowEdge: .top) {
                 VStack(alignment: .leading, spacing: DS.Space.s8) {
                     Text("Context").font(ui(DS.TypeRole.titleSm))
@@ -1015,7 +1015,8 @@ struct CtxPop: ViewModifier, Looked {
                         .font(ui(DS.TypeRole.label).monospacedDigit()).foregroundColor(high ? needsInk : sub)
                     if c.window > 0 { ProgressView(value: full).tint(high ? needs : dim) }
                     Button { c.compact(); c.ctxOpen = false } label: { Label { Text("Compact") } icon: { Image(ds: "collapse") } }.disabled(!can)
-                    Text(!c.isClaude ? "Only Claude can compact." : c.run != nil ? "Wait for the reply to finish." : "Summarizes the chat to free context.")
+                    Text(c.run != nil ? "Wait for the reply to finish." : c.isClaude ? "Summarizes the chat to free context."
+                         : "Starts a fresh session with recent exchanges from this chat.")
                         .font(ui(DS.TypeRole.caption)).foregroundColor(dim).fixedSize(horizontal: false, vertical: true)
                 }.padding(DS.Space.s12).frame(width: 240)
                     // in the look, not the window's appearance: the look's ink on the look's stage (it opens from the live looks too)

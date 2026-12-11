@@ -338,7 +338,7 @@ final class Core: ObservableObject {
             didChangeModelSlot(.chat, oldValue: oldValue, newValue: model, effort: effort, fallbacks: \.modelFallbacks)
             if harnessOf(model) != harnessOf(oldValue) {
                 expireApprovals(as: "expired_harness", save: false, only: { $0.approvals.contains(where: \.needsClaude) })  // exec ones run on any harness
-                msgs.append(Msg(.note, isClaude ? "Back to the Claude conversation." : "\(modelName) keeps its own conversation, separate from Claude's."))
+                msgs.append(Msg(.note, "\(modelName) will continue with recent exchanges from this chat."))
                 context = 0; window = 0; run?.meterStale = true  // the meter was the other harness's: tokens only until this one reports
                 if run == nil { next() }
             }
@@ -1321,8 +1321,11 @@ final class Core: ObservableObject {
         }
     }
 
+    // A provider switch resets the meter even when that provider has a session to compact.
+    var canCompact: Bool { run == nil && clearing == 0 }
+
     func compact() {
-        guard run == nil, clearing == 0, isClaude else { return }
+        guard canCompact else { return }
         let only = scope().map { " --only \(shellQuote($0))" } ?? ""  // the window's session, the one `send` resumes (#168)
         start(Run("Compact context", on: chatHost), "\(chief) compact --model \(shellQuote(model))" + only, tellDone: false, stdin: "")
     }
@@ -1579,7 +1582,10 @@ final class Core: ObservableObject {
             if w > 0 || ok, !r.meterStale { window = w }  // a good turn without a window (codex unread, opencode, pi): unknown, not the last harness's
             var text = j["text"] as? String ?? ""
             if !ok, let note = staleBackendNote(model: r.model, error: text, host: r.runHost, code: hostPaths(for: r.runHost).code) { text = note }
-            if r.question == "Compact context" { text = text.isEmpty ? "Compacted. Context is now \(kfmt(context))." : text }
+            if r.question == "Compact context" {
+                if ok, !r.meterStale, j["context"] as? Int == 0 { context = 0 }
+                if text.isEmpty { text = "Compacted. Context is now \(kfmt(context))." }
+            }
             finish(r, ok: ok, text: r.stopping ? "Stopped." : text, questionStatus: j["question_status"] as? String,
                    questionID: j["question_id"] as? String)
         default: break
