@@ -381,7 +381,10 @@ final class UITestServer {
                 "headerKnobs": knobs.count, "footerControls": footer.count, "footerFits": footerFits,
                 "resetComplete": c.msgs.first?.text.hasPrefix("Context cleared. New conversation.") == true
                     && c.context == 0 && c.clearingCount(on: c.chatHost) == 0,
-                "missed": c.missed, "windowVisible": win?.isVisible ?? false,
+                "missed": c.missed, "hint": c.hint,
+                "increaseContrast": NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast,
+                "reduceTransparency": NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
+                "windowVisible": win?.isVisible ?? false,
                 "chatInWindow": win.map { chat.window === $0 } ?? false, "look": c.voice.look.id, "captions": c.voice.captions, "voiceOn": c.voice.on || c.voice.starting]
     }
 
@@ -748,6 +751,18 @@ final class UITestServer {
                 done(["ok": true, "cleared": cleared])
             case "setAppearance":
                 applyAppearance(req, app: app, done: done)
+            case "previewChatHover":  // capture the hover look while the test Mac keeps background windows inactive
+                let target = req["window"] as? String ?? "dashboard"
+                guard let c = target == "dashboard" ? app.greenlight : l1(target, app: app)?.c else {
+                    return done(["ok": false, "error": "no chat: \(target)"])
+                }
+                let tip = req["on"] as? Bool == true ? ChatView.newTip : ""
+                c.hint = tip
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                    app.tab.orderOut(nil)  // the OS pointer is elsewhere; keep the visual state through the screenshot
+                    c.hint = tip  // a queued hover-exit may have cleared it while the pointer was away
+                    done(["ok": true])
+                }
             case "textSize":  // --to 11…17 (a number or a string): Settings › Text size, whole points as its slider sets them
                 guard let v = (req["to"] as? Double) ?? (req["to"] as? String).flatMap({ Double($0.trimmingCharacters(in: .whitespaces)) }),
                       v.isFinite else { return done(["ok": false, "error": "textSize needs --to 11…17"]) }

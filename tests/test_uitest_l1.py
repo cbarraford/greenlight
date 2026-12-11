@@ -510,13 +510,30 @@ def chat_pane(ui, a, shots):
     def chats():
         st = l1(ui)
         return st["main"]["chat"], other(st, a)["chat"]
+
+    def start_over_pixels(shot, capture):
+        """Crop the footer's Start over button, anchored just left of Context, from a window PNG."""
+        data = shot.read_bytes()
+        assert data.startswith(b"\x89PNG")
+        width, height = int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+        assert width >= 320 and height >= 60, (width, height)
+        scale_x, scale_y = width / capture["width"], height / capture["height"]
+        assert abs(scale_x - scale_y) < 0.01, (width, height, capture)
+        crop = shot.with_name(f"{shot.stem}-start-over.png")
+        subprocess.run(["sips", "-c", str(round(30 * scale_y)), str(round(130 * scale_x)),
+                        "--cropOffset", str(height - round(44 * scale_y)), str(width - round(210 * scale_x)),
+                        str(shot), "--out", str(crop)], check=True, capture_output=True)
+        return crop.read_bytes()
     main, mine = chats()
+    if os.environ.get("UITEST_REQUIRE_CONTRAST") == "1":
+        assert mine["increaseContrast"], "macOS Increase Contrast was not enabled for the chat footer capture"
+        assert mine["reduceTransparency"], "macOS Reduce Transparency was not enabled for the contrast capture"
     for who, c in (("main", main), (f"l1:{a}", mine)):
         assert c["inPane"] and not c["paneHidden"] and not c["out"] and c["edgeWidth"] == 1, (who, c)
         assert c["paneWidth"] >= 320 and c["chatWidth"] == c["paneWidth"], ("the chat fills its pane, no wider", who, c)
         assert c["footerControls"] == 3, ("model, Start over and Context in the footer", who, c)
         assert c["footerFits"], ("footer controls fit without clipping or overlap", who, c)
-    assert mine["headerKnobs"] == main["headerKnobs"] >= 3, ("style, voice and pop-out in L1's header too", main, mine)
+    assert mine["headerKnobs"] == main["headerKnobs"] >= 4, ("style, voice and pop-out in L1's header too", main, mine)
     knobs = mine["headerKnobs"]
     print(f"ok  L1 {a}'s chat pane matches the main one's: 1px edge, chat {mine['chatWidth']}pt in a {mine['paneWidth']}pt pane, {knobs} header controls")
     assert ui.action("press", steps=[f"click:ChatView~-2@l1:{a}"])["ok"]  # real AppKit click on Start over, beside Context
@@ -524,9 +541,23 @@ def chat_pane(ui, a, shots):
     assert not chats()[0]["resetComplete"], "Start over in L1's footer cleared the main chat too"
     for look in ("light", "dark"):
         assert ui.action("setAppearance", mode=look)["ok"]
+        assert ui.action("previewChatHover", window=f"l1:{a}", on=False)["ok"]
         time.sleep(0.4)  # SwiftUI repaints its footer after the appearance change
-        shot = shots / f"l1-chat-footer-{look}.png"
-        assert ui.screenshot(shot, window=f"l1:{a}")["ok"] and shot.read_bytes().startswith(b"\x89PNG"), shot
+        contrast = "-contrast" if chats()[1]["increaseContrast"] else ""
+        shot = shots / f"l1-chat-footer-{look}{contrast}.png"
+        rest = ui.screenshot(shot, window=f"l1:{a}")
+        assert rest["ok"] and shot.read_bytes().startswith(b"\x89PNG"), shot
+        rest_pixels = start_over_pixels(shot, rest)
+        hover = shots / f"l1-chat-footer-{look}{contrast}-hover.png"
+        for _ in range(3):  # a background Mac window can lose its preview hint before the frame is captured
+            assert ui.action("previewChatHover", window=f"l1:{a}", on=True)["ok"]
+            preview = ui.screenshot(hover, window=f"l1:{a}")
+            assert preview["ok"] and hover.read_bytes().startswith(b"\x89PNG"), hover
+            if start_over_pixels(hover, preview) != rest_pixels:
+                break
+        assert hover.read_bytes() != shot.read_bytes(), "the hovered chat window rendered the same pixels as at rest"
+        assert start_over_pixels(hover, preview) != rest_pixels, "Start over rendered the same pixels as at rest"
+    assert ui.action("previewChatHover", window=f"l1:{a}", on=False)["ok"]
     assert ui.action("setAppearance", mode="system")["ok"]
 
     # the header's knobs, by real clicks; counted from the end of its row each time (the style changes what's left of them):
