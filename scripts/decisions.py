@@ -179,8 +179,8 @@ def is_open(r):
 
 
 def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None, infer_ws=True):
-    """Greenlight asked something. Returns the record's id. A newer question on the same key (or a newer chat
-    question, in the same chat) supersedes the open one, as in the app's inbox; the same open ping asked again isn't recorded twice.
+    """Greenlight asked something. Returns the record's id. A newer ping on the same key supersedes the open one;
+    chat questions remain independently answerable. The same open ping asked again isn't recorded twice.
     chat: which chat asked (chat.py's CHAT_DIR name, a second L1 window's); None: the main one."""
     rec = record(text, via, key, ws, kind, infer_ws=infer_ws) | ({"chat": chat} if chat else {}) | ({"proposal": proposal} if proposal else {})
     with book() as recs:
@@ -195,7 +195,7 @@ def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None
                 else:
                     r.pop("proposal", None)
                 return r["id"]
-            if (via == "ping" and ((key and r["key"] == key) or (key is None and r["key"] is None and r["question"] == rec["question"]))) or (via == "chat" and r.get("chat") == chat):
+            if via == "ping" and ((key and r["key"] == key) or (key is None and r["key"] is None and r["question"] == rec["question"])):
                 r["closed"] = "superseded"
         recs.append(rec)
     return rec["id"]
@@ -229,10 +229,33 @@ def settle(r, text, via):
                 microtick.enqueue(row["path"], "auto_answer" if via == "auto" else "answer", blocking=False)
 
 
+def chat_reply_target(message, recs, chat=None):
+    """Find the exact open chat card named by a reply, including repeated wording."""
+    match = re.search(r'(?m)^\(Replying to your chat question #(\d{1,5})(?:@([0-9a-f]+-[0-9a-f]+))?: "', message)
+    if not match:
+        return None
+    waiting = [r for r in recs if r["via"] == "chat" and is_open(r) and r.get("chat") == chat]
+    candidates = [(r, message[match.start() + len(head):].strip()) for r in waiting
+                  if message.startswith(head := f'{match[0]}{r["question"]}")\n', match.start())
+                  and message[len(head) + match.start():].strip()]
+    if match[2]:
+        return next(((r, answer) for r, answer in candidates if r["id"] == match[2]), None)
+    index = int(match[1]) - 1
+    return candidates[index] if 0 <= index < len(candidates) else None
+
+
 def heard(message, chat=None):
     """A message from the user arrived in the menubar chat. If it answers a question, write the answer into that
     question's record and return it. Otherwise (plain chat, nothing open) return None."""
     message = message.strip()
+    if re.search(r'(?m)^\(Replying to your chat question #', message):
+        with book() as recs:
+            target = chat_reply_target(message, recs, chat)
+            if target:
+                r, answer = target
+                settle(r, answer, "chat")
+                return r
+        return None
     for via, prefix in REPLY.items():
         if not message.startswith(prefix):
             continue
@@ -276,16 +299,19 @@ def said(reply, chat=None, kind=None):
     return asked(visible, via="chat", chat=chat, kind=kind) if split_options(visible)[1] else None
 
 
-def dismiss(text, key=None, ping=True, chat=None, reason="dismissed"):
+def dismiss(text, key=None, ping=True, chat=None, reason="dismissed", decision_id=None, ordinal=0):
     """The inbox's ✕ on a question: close its open record as dismissed (autonomy.py's gate counts it against its kind).
     reason "cleared": the inbox's Clear all, which the gate doesn't count."""
     question = split_options(text)[0]
     with book() as recs:
-        for r in reversed(recs):
-            if (is_open(r) and r["via"] == ("ping" if ping else "chat") and r["question"] == question
-                    and ((ping and r["key"] == key) or (not ping and r.get("chat") == chat))):
-                r["closed"] = reason
-                return r
+        matches = [r for r in recs if is_open(r) and r["via"] == ("ping" if ping else "chat") and r["question"] == question
+                   and ((ping and r["key"] == key) or (not ping and r.get("chat") == chat))]
+        target = (next((r for r in matches if r["id"] == decision_id), None) if decision_id is not None
+                  else matches[ordinal - 1] if isinstance(ordinal, int) and 0 < ordinal <= len(matches)
+                  else matches[-1] if matches and not ordinal else None)
+        if target:
+            target["closed"] = reason
+            return target
     return None
 
 
@@ -399,7 +425,8 @@ def main():
         try:  # the app's ✕: never in the way
             d = json.loads(sys.stdin.read() or "{}")
             for q in d if isinstance(d, list) else [d]:  # a list: Clear all
-                dismiss(q["text"], q.get("key"), q.get("ping", True), q.get("chat") or None, "cleared" if q.get("reason") == "cleared" else "dismissed")
+                dismiss(q["text"], q.get("key"), q.get("ping", True), q.get("chat") or None,
+                        "cleared" if q.get("reason") == "cleared" else "dismissed", q.get("decision_id"), q.get("ordinal", 0))
         except Exception as e:
             print(f"decision record: {e}", file=sys.stderr)
         return

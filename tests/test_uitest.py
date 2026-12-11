@@ -265,6 +265,21 @@ def verify_chat_and_inbox(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     assert ui1.action("toggleCanvas")["collapsed"] is was
     print(f"ok  chat canvas: a reply with a table draws it, marked under the reply; collapsing toggles and is kept ({s_canvas.stat().st_size} bytes)")
 
+    assert ui1.action("sendChat", text="uitest-chat-question-one")["ok"]
+    wait_state(ui1, lambda s: not s["coreBusy"] and any(q["text"] == "First run?" for q in s["chatQuestions"]), "first chat question", 20)
+    assert ui1.action("sendChat", text="(Greenlight's watch, not typed by the user: uitest-chat-question-two)")["ok"]
+    st = wait_state(ui1, lambda s: not s["coreBusy"] and s["waitingCount"] == 2, "two chat questions", 20)
+    assert [q["answer"] for q in st["chatQuestions"][-2:]] == ["", ""], st
+    assert ui1.action("openInbox")["ok"]
+    press(ui1, "click:InboxOverlay~1@dashboard")  # a real click on the older card's first choice
+    st = wait_state(ui1, lambda s: not s["coreBusy"] and s["waitingCount"] == 1, "older chat question answered", 20)
+    assert [q["answer"] for q in st["chatQuestions"][-2:]] == ["yes", ""], st
+    press(ui1, "click:InboxOverlay~1@dashboard")
+    st = wait_state(ui1, lambda s: not s["coreBusy"] and s["waitingCount"] == 0, "newer chat question answered", 20)
+    assert [q["answer"] for q in st["chatQuestions"][-2:]] == ["yes", "yes"], st
+    assert ui1.action("closeInbox")["ok"]
+    print("ok  two chat questions: native clicks answer each inbox card independently")
+
     r_clear = ui1.action("chatClear")
     assert r_clear["ok"], r_clear
     st_cleared = wait_state(

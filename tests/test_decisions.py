@@ -1,4 +1,5 @@
 """Tests for scripts/decisions.py: decision records (decisions.jsonl), chat/ping settlement, hooks, and chat.turn integration."""
+import io
 import json
 import os
 import stat
@@ -166,12 +167,37 @@ def test_menubar_chat_questions_and_multi_window_isolation(decisions_env):
     r = decisions.load()[-1]
     assert (r["via"], r["kind"], r["workspace"], r["options"]) == ("chat", "merge", "fix-002", ["merge", "hold"]), r
 
-    decisions.said("Sorry, I meant fix-001. Merge it?" + OPTS)  # asked again in other words: the first is superseded
-    decisions.heard("merge")
+    decisions.said("Sorry, I meant fix-001. Merge it?" + OPTS)
+    decisions.heard("merge")  # an unqualified answer goes to the latest question
     a, b = decisions.load()[-2:]
-    assert a["closed"] == "superseded"
+    assert a["closed"] is None and a["answer"] is None
     assert (b["answer"], b["choice"], b["answer_via"], b["workspace"]) == ("merge", 0, "chat", "fix-001")
-    assert decisions.heard("thanks") is None  # nothing open any more
+    assert decisions.heard(f'(Replying to your chat question #1: "{a["question"]}")\nhold')["id"] == a["id"]
+    assert decisions.heard("thanks") is None
+
+    first = decisions.said("Ship fix-001?" + OPTS)
+    second = decisions.said("Ship fix-002?" + OPTS)
+    first_text = next(r["question"] for r in decisions.load() if r["id"] == first)
+    assert decisions.heard(f'(Replying to your chat question #1: "{first_text}")\nhold')["id"] == first
+    assert next(r for r in decisions.load() if r["id"] == second)["answer"] is None
+    assert decisions.heard("merge")["id"] == second
+
+    same_old = decisions.said("Which run?\nOptions: first | second")
+    same_new = decisions.said("Which run?\nOptions: first | second")
+    assert decisions.chat_reply_target(f'(Replying to your chat question #2@{same_new}: "Which run?")\nsecond', decisions.load())[0]["id"] == same_new
+    assert decisions.dismiss("Which run?", ping=False, decision_id=same_old)["id"] == same_old
+    assert decisions.heard(f'(Replying to your chat question #2@{same_new}: "Which run?")\nsecond')["id"] == same_new
+    assert next(r for r in decisions.load() if r["id"] == same_old)["closed"] == "dismissed"
+    same_old = decisions.said("Which run?\nOptions: first | second")
+    same_new = decisions.said("Which run?\nOptions: first | second")
+    assert decisions.heard('(Replying to your chat question #1@dead-beef: "Which run?")\nwrong') is None
+    assert all(r["answer"] is None for r in decisions.load() if r["id"] in (same_old, same_new))
+    assert decisions.heard('(Replying to your chat question #2: "Which run?")\nsecond')["id"] == same_new
+    assert next(r for r in decisions.load() if r["id"] == same_old)["answer"] is None
+    assert decisions.heard('(Greenlight, not typed by the user: focus changed)\n(Replying to your chat question #1: "Which run?")\nfirst')["id"] == same_old
+
+    spoken = decisions.said("Speak or type?\nOptions: speak | type")
+    assert decisions.heard('(Voice mode: answer aloud.)\n(Replying to your chat question #1: "Speak or type?")\nspeak')["id"] == spoken
 
     decisions.said("Park it?\nOptions: park | keep")
     decisions.forget_chat()  # Clear in the app
@@ -207,6 +233,23 @@ def test_menubar_chat_questions_and_multi_window_isolation(decisions_env):
     plain = decisions.asked("Unkeyed choice?\nOptions: old | later")
     plain_changed = decisions.asked("Unkeyed choice?\nOptions: new | later")
     assert plain_changed != plain and next(r for r in decisions.load() if r["id"] == plain)["closed"] == "superseded"
+
+
+def test_dismiss_cli_targets_selected_identical_chat_card(decisions_env, monkeypatch):
+    older = decisions.said("Which run?\nOptions: first | second")
+    newer = decisions.said("Which run?\nOptions: first | second")
+    payload = [{"text": "Which run?", "ping": False, "decision_id": older, "chat": ""}]
+    monkeypatch.setattr(sys, "argv", ["decisions.py", "dismiss"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    decisions.main()
+    by_id = {r["id"]: r for r in decisions.load()}
+    assert by_id[older]["closed"] == "dismissed" and decisions.is_open(by_id[newer])
+    legacy_old = decisions.said("Legacy run?\nOptions: first | second")
+    legacy_new = decisions.said("Legacy run?\nOptions: first | second")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps([{"text": "Legacy run?", "ping": False, "ordinal": 1}])))
+    decisions.main()
+    by_id = {r["id"]: r for r in decisions.load()}
+    assert by_id[legacy_old]["closed"] == "dismissed" and decisions.is_open(by_id[legacy_new])
 
 
 def test_ask_user_question_hook_and_cli(decisions_env):

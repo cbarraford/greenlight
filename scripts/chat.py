@@ -1952,7 +1952,7 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind,
             clear_stale_question_unlocked()
             _mark_question_stale_unlocked()
             return False
-        return True
+        return record_id
     except Exception:
         with contextlib.suppress(OSError):
             os.remove(asked)
@@ -2199,6 +2199,11 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
                     question_context = af.read()
             else:
                 question_context = None
+            target = decisions.chat_reply_target(text.strip(), decisions.load(), chat_identity())
+            if target:
+                question_context = target[0]["question"]  # an older card cannot inherit the newest card's request permissions
+            elif kind:
+                question_context = None  # a proactive turn is a new question, never an answer to the prior card
         if stale_note and new_instruction(text):
             stale_note = NEW_INSTRUCTION_NOTICE
         # the turn's tools inherit it: `greenlight.py ade worktree create` refuses a read-only one. An answer to the
@@ -2230,7 +2235,7 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
             with contextlib.suppress(OSError):  # a cache failure cannot lose the reply's pending question
                 _write_private(os.path.join(DIR, SEEN), json.dumps((seen or {}) | {"key": f"{engine}:{actual_sid}"}))
         if not compact and not err:
-            if not stale_cleared or answer_text.strip().startswith(tuple(decisions.REPLY.values())):
+            if (not kind and not stale_cleared) or answer_text.strip().startswith(tuple(decisions.REPLY.values())):
                 decisions.quiet("heard", answer_text, chat=chat_identity())
             asked = asked_path()
             question_status = "none"
@@ -2241,6 +2246,8 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
                 os.remove(asked)
             if getattr(norm, "pending_done", None) is not None:
                 norm.pending_done["question_status"] = question_status
+                if question and saved:
+                    norm.pending_done["question_id"] = saved
             silent_watch = kind == "watch" and (norm.reply or "").strip().lower().startswith("(nothing)")
             if engine == "claude" and not silent_watch:
                 TURN["pending_denials"] = list(norm.denials)

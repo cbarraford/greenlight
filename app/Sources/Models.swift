@@ -100,6 +100,7 @@ struct Question: Codable, Identifiable {
     let ping: Bool
     var ts = Date()
     var answer: String? = nil
+    var decisionID: String? = nil  // the backend record for this chat card; optional for older saved questions
     var key: String? = nil  // the workspace a ping is about; greenlight sends {"resolve": key} when it goes stale
     var ws: [String]? = nil  // workspaces it names (`greenlight.py ping --ws`): the dashboard lifts their hexes while it waits. Optional so old questions.json decodes
     var suggest: Suggest? = nil  // autonomy.py's tier 2: the option you'd likely pick, preselected with a badge
