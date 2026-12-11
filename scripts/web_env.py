@@ -29,11 +29,13 @@ import os
 import re
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -565,6 +567,63 @@ def _health_url(info: dict[str, Any], rec: dict[str, Any]) -> str:
     return render(str(info["health_url"]), rec)
 
 
+def _web_revision(root: str) -> str:
+    """Record the commit only while the worktree matches it."""
+    import lifestage  # noqa: PLC0415
+
+    try:
+        sha = lifestage._git(root, "rev-parse", "HEAD")
+        return sha if lifestage.worktree_tree(root) == lifestage.committed_tree(root, sha) else "working"
+    except (OSError, subprocess.SubprocessError):
+        return "working"
+
+
+def _compose_publishes(root: str, rec: dict[str, Any], port: int, hostname: str) -> bool:
+    if not rec.get("compose_file") or not rec.get("compose_project"):
+        return False
+    cmd = ["docker", "compose", "-f", str(rec["compose_file"]), "-p", str(rec["compose_project"]), "ps", "--format", "json"]
+    result = ios._run(cmd, cwd=Path(root), timeout=10)
+    if result.returncode:
+        return False
+    raw = result.stdout.strip()
+    items = json.loads(raw) if raw.startswith("[") else [json.loads(line) for line in raw.splitlines()]
+    v4, v6 = {"127.0.0.1", "0.0.0.0"}, {"::1", "::"}  # noqa: S104 - parse Compose port bindings
+    addresses = v4 | v6 if hostname == "localhost" else v6 if hostname == "::1" else v4
+    return any(p.get("PublishedPort") == port and p.get("Protocol") == "tcp" and p.get("URL") in addresses
+               for item in items if item.get("State") == "running" for p in item.get("Publishers") or ())
+
+
+def _pane_listens(pane_id: str, port: int) -> bool:
+    from ade_basement import tmux  # noqa: PLC0415
+    from dash import listeners, under  # noqa: PLC0415 - reuse the Basement's process and listener parsing
+
+    pid = tmux("display-message", "-p", "-t", pane_id, "#{pane_pid}").strip()
+    if not pid.isdigit():
+        return False
+    processes = ios._run(["ps", "-A", "-o", "pid=,ppid="], timeout=10)
+    opened = ios._run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpcn"], timeout=10)
+    if processes.returncode or opened.returncode:
+        return False
+    pids = under([tuple(map(int, line.split())) for line in processes.stdout.splitlines() if len(line.split()) == 2], [int(pid)])
+    owners = {pid for pid, (_, ports) in listeners(opened.stdout).items() if port in ports}
+    return bool(owners) and owners <= pids
+
+
+def _managed_listener(root: str, rec: dict[str, Any], url: str) -> bool:
+    pane_id = str(rec.get("pane_id") or "")
+    if not _server_alive(pane_id, rec.get("rc_file")):
+        return False
+    try:
+        endpoint = urlsplit(url)
+        port = endpoint.port or (443 if endpoint.scheme == "https" else 80)
+        hostname = endpoint.hostname
+        if hostname not in ("127.0.0.1", "::1", "localhost") or port not in rec["ports"].values():
+            return False
+        return _compose_publishes(root, rec, port, hostname) if rec.get("start_source") == "compose" else _pane_listens(pane_id, port)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return False
+
+
 def start(ws_path: str | Path = ".", timeout: float | None = None, wait: bool = True) -> dict[str, Any]:
     """Run the worktree's dev server / Compose stack in a Basement pane on its isolated ports; wait for health."""
     import pane
@@ -596,9 +655,10 @@ def start(ws_path: str | Path = ".", timeout: float | None = None, wait: bool = 
         with contextlib.suppress(OSError):
             rc_path.unlink()
         argv = [render(a, rec) for a in info["start"]]
+        revision = _web_revision(root)
         res = pane.split_pane(cwd=root, cmd=["env", *[f"{k}={v}" for k, v in sorted(env.items())], *argv], wait=False, rc_file=rc_path)
         rec = save_record(root, {"session": res["session"], "pane_id": res["pane_id"], "rc_file": str(rc_path),
-                                 "started_at": int(time.time()), "start_source": info["start_source"],
+                                 "started_at": int(time.time()), "start_source": info["start_source"], "revision": revision,
                                  "compose_file": info["compose_file"] or rec.get("compose_file") or ""})
         url = _health_url(info, rec)
         out: dict[str, Any] = {"ok": True, "url": url, "ports": rec["ports"], "session": res["session"], "pane_id": res["pane_id"],
@@ -800,7 +860,8 @@ def _settle_ms(cfg: dict[str, Any]) -> int:
 
 
 def snap(ws_path: str | Path = ".", routes: list[str] | None = None, schemes: list[str] | None = None,
-         viewports: list[str] | None = None, out_dir: str | Path | None = None, base_url: str = "") -> dict[str, Any]:
+         viewports: list[str] | None = None, out_dir: str | Path | None = None, base_url: str = "",
+         managed: bool = False) -> dict[str, Any]:
     """Screenshot the running dev server (light/dark × desktop/mobile × routes), record console/page/network errors,
     and write the evidence pack to $GREENLIGHT_HOME/verify/web/<slug>/."""
     with diag.span("web", op="snap") as sp:
@@ -808,7 +869,9 @@ def snap(ws_path: str | Path = ".", routes: list[str] | None = None, schemes: li
         rec = allocate(info["path"], info["port_names"])
         info["ports"] = rec["ports"]
         url = base_url or _health_url(info, rec)
-        health = probe(url)
+        owned = not base_url and _managed_listener(info["path"], rec, url)
+        revision = _web_revision(info["path"])
+        health = probe(url) if not managed or owned else {"ok": False, "error": "workspace does not own the managed listener"}
         cfg = info["config"]
         chosen_routes = _valid_routes(routes if routes is not None else info["routes"])
         info["routes"] = chosen_routes
@@ -821,10 +884,21 @@ def snap(ws_path: str | Path = ".", routes: list[str] | None = None, schemes: li
             n = len(plan["routes"]) * len(plan["schemes"]) * len(plan["viewports"])
             drv = run_driver(plan, Path(info["path"]), timeout=60 + 40 * n)
         else:
-            drv = {"ok": False, "error": "dev server is not healthy: run `web_env.py start` first"}
+            drv = {"ok": False, "error": health.get("error") or "dev server is not healthy: run `web_env.py start` first"}
         patterns = [*DEFAULT_IGNORE, *[p for p in (cfg.get("ignore") or []) if isinstance(p, str)]]
         drv = _filter_noise(drv, patterns) if drv.get("ok") else drv
+        current = (load_envs().get(info["path"]) or {}) if owned else {}
+        still_owned = owned and rec == current and _managed_listener(info["path"], current, url)
+        if owned and not still_owned:
+            drv = {"ok": False, "error": "managed listener changed during capture"}
         bundle = build_evidence(info, url, health, drv)
+        bundle["web"].update(workspace=info["path"], source="external" if base_url else "managed" if still_owned else "unmanaged",
+                             revision=revision, start_source=rec.get("start_source") if still_owned else None)
+        bundle["revision_verified"] = bool(still_owned and revision != "working" and revision == rec.get("revision")
+                                           and revision == _web_revision(info["path"]))
+        if bundle["revision_verified"]:
+            bundle["sha"] = revision
+        bundle["web"]["run_target"] = url
         files = write_evidence(bundle, dest, f"Web Visual Evidence: {Path(info['path']).name}")
         sp["shots"] = bundle["telemetry"]["shots"]
         sp["errors"] = bundle["telemetry"]["console_errors"] + bundle["telemetry"]["page_errors"]
@@ -836,25 +910,22 @@ def snap(ws_path: str | Path = ".", routes: list[str] | None = None, schemes: li
 
 def verify(ws_path: str | Path = ".", keep: bool = False, **snap_kw: Any) -> dict[str, Any]:
     """Start the dev server if it isn't up, snap the evidence pack, and stop what this started (unless keep)."""
+    if snap_kw.get("base_url"):
+        return {**snap(ws_path, **snap_kw), "started": False}
     st = status(ws_path)
-    started = None
-    if not (st.get("health") or {}).get("ok"):
-        started = start(ws_path)
-        if not started.get("ok"):
-            res = snap(ws_path, **snap_kw)  # records the failed health gate in the pack
-            with contextlib.suppress(Exception):
-                stop(ws_path)
-            return {**res, "ok": False, "start": started}
+    started = None if st.get("running") and (st.get("health") or {}).get("ok") else start(ws_path)
     stopped_res: dict[str, Any] | None = None
     try:
-        res = snap(ws_path, **snap_kw)
+        res = snap(ws_path, managed=True, **snap_kw)
     finally:
-        if started and not keep:
+        if started and (not keep or not started.get("ok")) and not started.get("already_running"):
             with contextlib.suppress(Exception):
                 stopped_res = stop(ws_path)
+    if started and not started.get("ok"):
+        return {**res, "ok": False, "start": started}
     if stopped_res is not None:
         res["stopped"] = stopped_res.get("killed")
-    res["started"] = bool(started)
+    res["started"] = bool(started and not started.get("already_running"))
     return res
 
 

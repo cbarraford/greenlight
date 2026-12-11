@@ -331,10 +331,24 @@ def _driver_output(dest: Path, errors: bool) -> dict:
     return out
 
 
+def _manage_fixture(d, server, monkeypatch):
+    subprocess.run(["git", "init", "-q", str(d)], check=True)
+    subprocess.run(["git", "-C", str(d), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(d), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fixture"], check=True)
+    sha = subprocess.check_output(["git", "-C", str(d), "rev-parse", "HEAD"], text=True).strip()
+    rec = web_env.allocate(d)
+    web_env.save_record(d, {"ports": {**rec["ports"], "web": int(server.rsplit(":", 1)[1])},
+                            "pane_id": "%42", "session": "test-fixture", "revision": sha, "start_source": "npm"})
+    monkeypatch.setattr(web_env, "_pane_alive", lambda pid: pid == "%42")
+    return sha
+
+
 def test_snap_evidence_pack_is_verify_grade_and_greenlight_compatible(gl_home, tmp_path, monkeypatch, server):
     monkeypatch.setattr(web_env, "_port_free", lambda _p: True)
     d = _mk(tmp_path, "shop", {"package.json": _pkg({"dev": "vite"}),
                                ".greenlight.json": json.dumps({"web": {"health_url": server + "/", "routes": ["/"]}})})
+    sha = _manage_fixture(d, server, monkeypatch)
+    monkeypatch.setattr(ade_basement, "tmux", lambda *_args: str(os.getpid()))
     plans: list[dict] = []
 
     def fake_driver(plan, _root, timeout):
@@ -343,11 +357,12 @@ def test_snap_evidence_pack_is_verify_grade_and_greenlight_compatible(gl_home, t
 
     fake_driver.errors = False
     monkeypatch.setattr(web_env, "run_driver", fake_driver)
-    res = web_env.snap(d)
-    assert res["ok"] is True, res
+    res = web_env.verify(d)
+    assert res["ok"] is True and res["started"] is False, res
     assert plans[0]["schemes"] == ["light", "dark"] and set(plans[0]["viewports"]) == {"desktop", "mobile"}
     assert Path(res["grade_file"]).parent == web_env.verify_web_dir(d)
     bundle = json.loads(Path(res["grade_file"]).read_text())
+    assert bundle["revision_verified"] and bundle["sha"] == sha and bundle["web"]["source"] == "managed"
     assert bundle["tier"] == "web" and len(bundle["screenshots"]) == 4 and bundle["telemetry"]["failed_requests"] == 0  # favicon ignored
     assert {g["name"] for g in bundle["gates"]} == {"dev_server_health", "screenshots", "console_errors", "page_errors", "network_failures"}
     assert Path(bundle["evidence_html"]).is_file() and "root-dark-mobile.png" in Path(res["evidence"]).read_text()
@@ -364,7 +379,7 @@ def test_snap_evidence_pack_is_verify_grade_and_greenlight_compatible(gl_home, t
     assert any("TypeError" in x for x in bad["defects"]) and any("/api/me" in x for x in bad["defects"])
     failed = {g["name"] for g in bad["gates"] if not g["ok"]}
     assert failed == {"console_errors", "page_errors", "network_failures"}
-    greenlight.verify_cli(["acme/shop", "7", "auto", "--sha", "abc1234", "--grade-file", bad["grade_file"], "--evidence", bad["evidence"]])
+    greenlight.verify_cli(["acme/shop", "7", "auto", "--sha", sha, "--grade-file", bad["grade_file"], "--evidence", bad["evidence"]])
     rec = json.loads((gl_home / "verify.json").read_text())["acme/shop#7"]
     assert rec["verdict"] == "fail" and rec["tier"] == "web" and "console_errors" in rec["grade"]["failed_gates"]
     assert rec["evidence"] == bad["evidence"] and len(rec["screenshots"]) == 4 and rec["telemetry"]["console_errors"] == 1
@@ -651,3 +666,49 @@ def test_real_driver_dedupes_colliding_route_names_and_blocks_cross_origin(gl_ho
     assert len(paths) == 2 and len(set(paths)) == 2  # /a/b and /a-b didn't overwrite each other
     evil = next(s for s in drv["shots"] if s["route"] == "//evil.invalid/phish")
     assert evil["path"] == "" and "origin" in evil["error"]
+
+
+
+def test_verify_rejects_an_unrelated_healthy_listener(gl_home, tmp_path, monkeypatch, server):
+    d = _mk(tmp_path, "collision", {".greenlight.json": json.dumps({"web": {"health_url": server + "/"}})})
+    _manage_fixture(d, server, monkeypatch)
+    monkeypatch.setattr(ade_basement, "tmux", lambda *_args: "99999999")
+
+    def capture(plan, *_args, **_kwargs):
+        return _driver_output(Path(plan["out_dir"]), errors=False)
+
+    monkeypatch.setattr(web_env, "run_driver", capture)
+    assert web_env.status(d)["running"] and web_env.status(d)["health"]["ok"]
+    managed = web_env.verify(d)
+    assert not managed["ok"] and not managed["screenshots"] and not managed["started"]
+    assert "does not own" in managed["unproven"][0]
+
+    monkeypatch.setattr(web_env, "_pane_alive", lambda _pid: False)
+    assert not web_env.status(d)["running"] and web_env.status(d)["health"]["ok"]
+    stopped = web_env.verify(d)
+    assert not stopped["ok"] and not stopped["screenshots"] and "no start command" in stopped["start"]["error"]
+
+    external = web_env.verify(d, base_url=server)
+    assert external["ok"] and external["screenshots"] and not external["started"]
+    bundle = json.loads(Path(external["grade_file"]).read_text())
+    assert bundle["web"]["source"] == "external" and bundle["web"]["run_target"] == server
+    assert bundle["revision_verified"] is False and "sha" not in bundle
+
+
+@pytest.mark.parametrize("format_lines", [False, True])
+def test_managed_compose_requires_the_project_to_publish_its_port(tmp_path, monkeypatch, format_lines):
+    raw = {"State": "running", "Publishers": [{"PublishedPort": 20091, "Protocol": "tcp", "URL": "0.0.0.0"}]}
+    data = json.dumps(raw if format_lines else [raw])
+    commands = []
+
+    def run(argv, **_kw):
+        commands.append(argv)
+        return subprocess.CompletedProcess(argv, 0, data, "")
+
+    monkeypatch.setattr(ios, "_run", run)
+    monkeypatch.setattr(web_env, "_pane_alive", lambda _pid: True)
+    rec = {"pane_id": "%1", "compose_project": "fixture", "compose_file": "compose.yml", "start_source": "compose",
+           "ports": {"web": 20091, "storybook": 20092}}
+    assert web_env._managed_listener(str(tmp_path), rec, "http://127.0.0.1:20091/")
+    assert not web_env._managed_listener(str(tmp_path), rec, "http://127.0.0.1:20092/")
+    assert commands == [["docker", "compose", "-f", "compose.yml", "-p", "fixture", "ps", "--format", "json"]] * 2

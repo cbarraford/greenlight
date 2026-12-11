@@ -194,6 +194,14 @@ def _git(path, *a, env=None):
     return subprocess.run(["git", "-C", str(path), *a], capture_output=True, text=True, timeout=60, env=env, check=True).stdout.strip()
 
 
+def committed_tree(path, sha="HEAD"):
+    """The committed tree, or None when Git cannot read it."""
+    try:
+        return _git(path, "rev-parse", "--verify", f"{sha}^{{tree}}")
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def worktree_tree(path):
     """The git tree of the worktree as it is on disk: HEAD plus every change, untracked files too (not ignored ones)."""
     if not _git(path, "status", "--porcelain", "--untracked-files=normal"):

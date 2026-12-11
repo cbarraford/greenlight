@@ -899,6 +899,34 @@ assert orchestrate.plan([checked_row], {}, judge=False)[0]["do"] == "cmd"
 assert orchestrate.guard_merge(checked_row, checked_cmd)[0] == checked_cmd
 orchestrate.act([m], {}, orchestrate.plan([m], {}))
 assert cmds[-1] == ["gh", "pr", "merge", "1", "--merge", "--match-head-commit", "s1"], cmds
+
+# Replay a saved plan after a restart. Either ordering of a new head and a hold invalidates it.
+planned = json.dumps(orchestrate.plan([m], {}, judge=False))
+for changes in (("head", "hold"), ("hold", "head")):
+    live_mr = orchestrate.scanned_mr_state(m)
+    count = len(cmds)
+    with mock.patch.object(orchestrate, "current_mr_state", side_effect=lambda _r: live_mr):
+        for change in changes:
+            if change == "head":
+                live_mr = {**live_mr, "sha": "s2"}
+            else:
+                ps["worktrees"][0]["comment"] = "hold until checked"
+            assert orchestrate.act([m], {}, json.loads(planned))[0].startswith("left m:")
+            assert len(cmds) == count
+    ps["worktrees"][0]["comment"] = ""
+
+# If a retry follows a successful action, the next forge read closes the old plan before it can run twice.
+live_mr = orchestrate.scanned_mr_state(m)
+def merge_once(command):
+    global live_mr
+    live_mr = {**live_mr, "step": "merged"}
+    return True, "merged"
+
+with mock.patch.object(orchestrate, "current_mr_state", side_effect=lambda _r: live_mr), \
+        mock.patch.object(orchestrate, "run_cmd", side_effect=merge_once) as ran_merge:
+    assert orchestrate.act([m], {}, json.loads(planned))[0].startswith("ran m:")
+    assert orchestrate.act([m], {}, json.loads(planned))[0].startswith("left m:")
+    ran_merge.assert_called_once()
 peer = row("peer", step="merge", owner="me", action="hold merge", comment="hold until #67 merges", sha="s1")
 ps["worktrees"].append({"worktreeId": peer["id"], "comment": peer["comment"], "linkedPR": 1})
 before_merge = len(cmds)

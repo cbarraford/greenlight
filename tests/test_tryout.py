@@ -720,10 +720,15 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
     assert rs["ok"] and len(rs["screenshots"]) == 1
 
     # run_tryout local + --compare-base + --grade + --record
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "-qm", "fixture"], check=True)
+    sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     fake_plan = {
         "tier": "python", "tiers": ["python"], "needs_mac": False, "ux_required": False,
         "required_gates": ["lint", "test-py"], "required_dimensions": ["goal_fit", "surface_realism", "ergonomics", "proof_completeness"],
-        "cwd": str(repo), "sha": "abc1234567", "base": "origin/main", "host": "local",
+        "cwd": str(repo), "sha": sha, "base": "origin/main", "host": "local",
         "files": ["scripts/tryout.py"], "scenarios": [],
     }
     loc_res = {
@@ -736,7 +741,7 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
          mock.patch.object(tryout, "exec_local", return_value=loc_res):
         recorded = tryout.run_tryout(cwd=repo, host="local", compare_base=True, do_grade=True,
                                      record_target="acme/tryout#12", out_dir=str(run_out))
-    assert recorded["recorded"]["verdict"] == "pass" and gl.verify_status("acme/tryout", 12, "abc1234567")["phase"] == "pass"
+    assert recorded["recorded"]["verdict"] == "pass" and gl.verify_status("acme/tryout", 12, sha)["phase"] == "pass"
     assert recorded["required_gates"] == ["lint", "test-py"]  # the plan's, carried on the bundle
     with mock.patch.object(tryout, "make_plan", return_value=fake_plan), \
          mock.patch.object(tryout, "exec_local", return_value={**loc_res, "gates": [{"name": "lint", "ok": True}]}):
@@ -1101,3 +1106,21 @@ def test_unwind_on_kill_raises_once_then_restores():
             assert signal.getsignal(signal.SIGTERM) is signal.SIG_IGN
     assert e.value.code == 128 + signal.SIGTERM
     assert signal.getsignal(signal.SIGTERM) is before
+
+
+
+def test_remote_sync_includes_internal_links_and_flags_an_incomplete_tree(isolated_env, tmp_path):
+    _, _, tryout, _, _, _, _ = isolated_env
+    repo = tmp_path / "source"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "target").write_text("fixture")
+    (repo / "internal").symlink_to("target")
+    (tmp_path / "outside").write_text("outside")
+    (repo / "external").symlink_to("../outside")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    with mock.patch.object(tryout, "_ssh_run", side_effect=_local_ssh):
+        synced = tryout.sync_to_remote("mini", repo, "links", str(tmp_path / "remote"))
+    remote = Path(synced["remote_path"])
+    assert synced["ok"] and not synced["complete"]
+    assert (remote / "internal").is_symlink() and (remote / "internal").read_text() == "fixture"
+    assert not (remote / "external").is_symlink()

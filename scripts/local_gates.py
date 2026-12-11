@@ -539,12 +539,16 @@ def run(path, project=None, phase="push", target=None, sha="HEAD", gates=None, b
     assumes independent read-only gates (pre-batch cache lookup does not refresh tree_of between gates writing untracked files).
     budget: seconds all of them may take (a caller inside a timed tick); a gate whose timeout doesn't fit what's left
     is skipped unless the cache answers it, so nothing is started only to be cut short.
-    -> {ok, ran: [result], failed: result|None, skipped: [name], tree, untrusted, invalid}."""
+    ok reports command and declaration failures. complete also requires that every applicable gate ran.
+    outcomes records the status of each declared gate for this phase."""
     info = {"gates": gates, "invalid": [], "untrusted": False} if gates is not None else declared(project, path)
     out = {"ok": True, "ran": [], "failed": None, "skipped": [], "tree": None,
            "untrusted": info["untrusted"], "invalid": info["invalid"]}
+    out.update(complete=not info["invalid"], outcomes={})
     if info["invalid"]:
         diag.event("local_gate", on=phase, result="invalid", n=len(info["invalid"]), ok=False)
+        out.update(ok=False, failed={"name": "Local Checks", "result": "invalid",
+                                     "tail": sanitize("\n".join(info["invalid"]))})
     if not info["gates"]:
         return out
     files = touched(path, target, sha)
@@ -554,6 +558,7 @@ def run(path, project=None, phase="push", target=None, sha="HEAD", gates=None, b
             todo.append(g)
         elif phase in g["on"]:
             out["skipped"].append(g["name"])
+            out["outcomes"][g["name"]] = "out_of_scope"
             diag.event("local_gate", on=phase, name_h=diag.h(g["name"]), result="skipped", ok=True)
     if not todo:
         return out
@@ -567,8 +572,13 @@ def run(path, project=None, phase="push", target=None, sha="HEAD", gates=None, b
         ran, failed, skipped, out["tree"] = _run_sequential_gates(todo, path, out["tree"], phase, base, end)
     out["skipped"].extend(skipped)
     out["ran"] = ran
+    results = {r["name"]: r["result"] for r in ran}
+    for g in todo:
+        name = g["name"]
+        out["outcomes"][name] = results.get(name, "budget" if name in skipped else "unrun")
     if failed is not None:
         out["ok"], out["failed"] = False, failed
+    out["complete"] = out["ok"] and all(g["name"] in results for g in todo)
     return out
 
 
@@ -582,7 +592,10 @@ def report(res, indent=""):
         lines.append(f"{indent}LOCAL GATE FAILED {f['name']} ({f['result']}" + (f", exit {f['rc']}" if f["result"] == "fail" else "") + ")")
         lines += [f"{indent}  {x}" for x in (f.get("tail") or "(no output)").splitlines()]
     for b in res.get("invalid") or []:
-        lines.append(f"{indent}local gate ignored (can't parse): {b}")
+        lines.append(f"{indent}invalid Local Checks declaration: {sanitize(b)}")
+    for name, result in (res.get("outcomes") or {}).items():
+        if result in ("budget", "unrun"):
+            lines.append(f"{indent}local gate {name}: {result.replace('_', ' ')}")
     return lines
 
 
@@ -591,6 +604,8 @@ def failure_text(res, n=1200):
     f = res.get("failed")
     if not f:
         return ""
+    if f["result"] == "invalid":
+        return f"invalid Local Checks declaration:\n{(f.get('tail') or '')[-n:]}"
     head = f"local gate `{f['name']}` {'timed out' if f['result'] == 'timeout' else 'failed with exit ' + str(f['rc'])}"
     if f.get("edited"):
         batch = f.get("edited_batch") or []
@@ -640,7 +655,7 @@ def main(argv=None):
         return 0
     res = run(root, project, phase, target, parallel=parallel)
     print(json.dumps(res, indent=1) if as_json else "\n".join(report(res)) or "no local gate matched this diff")
-    return 0 if res["ok"] else 3
+    return 0 if res["complete"] else 3
 
 
 if __name__ == "__main__":

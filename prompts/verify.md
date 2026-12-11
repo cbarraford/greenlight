@@ -25,6 +25,7 @@ Diff-triggered reliability checklist (run every item whose trigger matches the d
    - For web apps, APIs, and Docker Compose repos, start the worktree's isolated stack through `web_env.py start` and capture the evidence pack via `web_env.py verify --routes <touched routes>` (light/dark × desktop/mobile screenshots, zero console/page/network errors), then pass its `--grade-file` and `--evidence` to `greenlight.py verify`.
    - Never cheat around the surface (e.g. calling internal JS helpers or mocks instead of driving real controls).
    - Probe 2–3 edge or error paths (empty input, cancel/close, reload/restore, invalid input).
+   - Include the pinned results in a separate JSON file with a `scenarios` array and pass it as another `--grade-file`. For each pin use its exact text in `name`, this run's commit in `sha`, and what you observed or an artifact path in `note` or `evidence`. Set `ok` to true for a pass, false for an observed failure, or null for an unproven result.
 
 4. Check (audit, telemetry, and side effects).
    - Confirm actual end state: rendered output, persisted files/DB, exit codes, and zero console/page/runtime errors.

@@ -1712,7 +1712,7 @@ def _cmd_gate_push(path, requested_target, execute, force):
             path, row, mr, scoped, refs, requested_target, execute
         )
         gates = local_gates.run(path, row.get("project"), "push", target, sha)
-        if not gates["ok"]:
+        if not gates.get("complete", gates["ok"]):
             raise LocalGateFailed(gates)
         diff = branch_diff(path, target, sha)
         if not diff or not diff.strip():

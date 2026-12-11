@@ -655,7 +655,9 @@ def _try_docs_fasttrack(r, name, key, ref, bundle):
     sha, iid, proj = mr.get("sha") or "", mr.get("iid"), r.get("project")
     gates = [g for g in (bundle.get("gates") or ()) if isinstance(g, dict)]
     if not (proj and iid and sha and gates and all(g.get("ok") for g in gates)
-            and bundle.get("ok") and not bundle.get("defects") and not bundle.get("unproven")):
+            and bundle.get("ok") and not bundle.get("defects") and not bundle.get("unproven")
+            and not (bundle.get("required_scenarios") or bundle.get("scenarios"))
+            and bundle.get("revision_verified", True) is True):
         return None
     import verify_grade  # noqa: PLC0415 - a gate it needed that didn't run: a fresh verifier's, never an uncertain receipt
     if verify_grade.evaluate_grade(gates=gates, tier="docs", required_gates=bundle.get("required_gates"),
