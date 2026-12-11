@@ -534,3 +534,10 @@ def test_batch_rechecks_the_pane_and_draft_before_sending():
         with mock.patch.object(dash, "waiting_term", side_effect=[initial, fresh]), mock.patch.object(greenlight, "orca") as send:
             assert "error" in dash.answer_batch("demo", [{"question": tail[0], "text": "blue"}])
             send.assert_not_called()
+
+
+def test_codex_update_prompt_keeps_the_title():
+    title = "Update available · 0.177.1 → 0.177.3"
+    tail = [title, "› 1. Update now", "  2. Skip", "  3. Skip until next version", "Press enter to continue"]
+    assert ade_common.prompt_ask(tail)["kind"] == "update"
+    assert _ask({"state": "waiting", "agentType": "codex"}, tail)["question"] == title

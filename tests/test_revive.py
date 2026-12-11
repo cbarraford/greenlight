@@ -612,3 +612,37 @@ def test_discovery_distinguishes_invalid_ambiguous_and_switched_writers(home, mo
             assert scan()["sid"] is None
     monkeypatch.setattr(ab, "_writers", lambda pids: (_ for _ in ()).throw(OSError()))
     assert ab._revive_one("mc-demo", scan(), []) == "invalid"
+
+
+@pytest.mark.parametrize("operation", ["open", "readlink"])
+def test_session_lookup_io_error_keeps_the_same_writer(home, monkeypatch, operation):
+    if operation == "readlink" and not sys.platform.startswith("linux"):
+        pytest.skip("Linux descriptor listing")
+    f = home / "rollout-current.jsonl"
+    f.write_text(json.dumps({"payload": {"source": "cli", "id": "known"}}))
+    monkeypatch.setattr(ab, "_server_start", lambda: 10)
+    p = {**pane("mc-active", str(home), "codex"), "pid": str(os.getpid())}
+    pm = ab._path_map([str(home)])
+    original = getattr(Path, operation)
+
+    def failed(path, *args, **kwargs):
+        if path == f or (operation == "readlink" and path.parent == Path(f"/proc/{os.getpid()}/fd")):
+            raise PermissionError()
+        return original(path, *args, **kwargs)
+
+    with f.open("a"):
+        assert ab._note_live(10, [p], pm, {})["mc-active"]["sid"] == "known"
+        monkeypatch.setattr(Path, operation, failed)
+        assert ab._note_live(10, [p], pm, {})["mc-active"]["sid"] == "known"
+
+
+def test_restore_paused_at_codex_update_before_writer_opens(home, monkeypatch):
+    p = {**pane("mc-one", str(home), "codex"), "pid": "99999997"}
+    pm = ab._path_map([str(home)])
+    kids = {99999997: [(99999998, "00:01", "/bin/codex --no-daemon resume original --model demo")]}
+    monkeypatch.setattr(ab, "_kids", lambda: kids)
+    assert "sid" not in ab._live([p], pm, {})["mc-one"]
+    p["updating"] = True
+    assert ab._live([p], pm, {})["mc-one"]["sid"] == "original"
+    kids[99999997] = [(99999998, "00:01", "/bin/codex resume --last")]
+    assert ab._live([p], pm, {})["mc-one"]["sid"] is None

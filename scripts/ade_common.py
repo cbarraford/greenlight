@@ -223,7 +223,7 @@ PROMPTS = (
     ("codex", "edit", r"Would you like to (?:make|apply) the following edits\?"),
     ("codex", "trust", r"Trust this folder\?"),
     ("codex", "approval", r"Press enter to confirm or esc to cancel"),
-    ("codex", "update", r"Update available!(?:\s+\S+\s*->\s*\S+|\s*$)"),
+    ("codex", "update", r"Update available(?:!|\s+·)(?:\s+\S+\s*(?:->|→)\s*\S+|\s*$)"),
     ("codex", "hooks", r"Hooks need review"),
     ("agy", "trust", r"Do you trust the contents of this (?:project|folder|workspace|directory)\?"),
     ("agy", "command", r"Requesting permission for:?"),

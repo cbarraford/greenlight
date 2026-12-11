@@ -12,6 +12,7 @@ import re
 import os
 import secrets
 import shlex
+import stat
 import subprocess
 import sys
 import threading
@@ -828,6 +829,9 @@ def _worktrees(target=None):
     _sync_starts(before, working)
     _sync_run_starts(run_before, seen_runs, now_ms)
     with contextlib.suppress(OSError):
+        for p, _ in owned_panes:
+            if (status_by_handle[p["handle"]][2] or {}).get("kind") == "update":
+                p["updating"] = True
         live = _note_live(start, [p for p in ps if p["handle"] not in gone_handles], pm, recs) or {}
         for row in out:
             for ag in row["agents"]:
@@ -1180,11 +1184,14 @@ def _writers(pids):
     """Writable descriptors on the tmux host. Reading another conversation does not own it."""
     if sys.platform.startswith("linux"):
         for pid in pids:
-            for fd in Path(f"/proc/{pid}/fd").glob("*"):
-                with contextlib.suppress(OSError):
-                    path = fd.readlink()
-                    if path.suffix in (".jsonl", ".lock") and fd.lstat().st_mode & 0o200:
-                        yield pid, path
+            try:
+                for fd in Path(f"/proc/{pid}/fd").iterdir():
+                    with contextlib.suppress(FileNotFoundError):  # descriptor closed during the listing
+                        path = fd.readlink()
+                        if path.suffix in (".jsonl", ".lock") and fd.lstat().st_mode & stat.S_IWUSR:
+                            yield pid, path
+            except OSError:
+                yield pid, None
     elif pids:
         args = ["/usr/sbin/lsof", "-b", "-w", "-Fpfan", "-p", ",".join(map(str, pids))]
         files = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=3)
@@ -1211,9 +1218,9 @@ def _file_sid(f, kind):
     """None for unrelated files, empty string for an invalid interactive ID."""
     if kind == "agy" and f.parent.name == "presence" and f.suffix == ".lock":
         return f.stem if _valid_sid(f.stem) else ""
-    if kind == "codex" and f.match("rollout-*.jsonl") and f.is_file():
+    if kind == "codex" and f.match("rollout-*.jsonl") and stat.S_ISREG(f.stat().st_mode):
         # One CLI can also have its subagents' rollouts open.
-        with contextlib.suppress(OSError, ValueError, AttributeError):
+        with contextlib.suppress(ValueError, AttributeError):
             with f.open("rb") as fh:
                 meta = json.loads(fh.readline(1 << 20)).get("payload") or {}
             sid = meta.get("id") or meta.get("session_id")
@@ -1221,6 +1228,15 @@ def _file_sid(f, kind):
             if interactive:
                 return sid if _valid_sid(sid) else ""
     return None
+
+
+def _updating_sid(pids):
+    """Codex can stop for an update before opening its rollout. Only trust resume argv at that gate."""
+    pattern = r"^(?:\S*/)?codex(?: --no-daemon)? resume (\S+)(?: |$)"
+    ids = {m[1] for children in _kids().values() for pid, _, args in children
+           if pid in pids and (m := re.match(pattern, args))}
+    sid = ids.pop() if len(ids) == 1 else None
+    return sid if _valid_sid(sid) else None
 
 
 def _identify_writers(agents, roots):
@@ -1235,8 +1251,13 @@ def _identify_writers(agents, roots):
             owners.update(dict.fromkeys(a["pids"], s))
         for pid, f in _writers(owners):
             s = owners[pid]
-            if (sid := _file_sid(f, agents[s]["harness"])) is not None:
-                matches.setdefault(s, set()).add(sid)
+            try:
+                if f is None:
+                    agents[s]["lookup_failed"] = True
+                elif (sid := _file_sid(f, agents[s]["harness"])) is not None:
+                    matches.setdefault(s, set()).add(sid)
+            except OSError:
+                agents[s]["lookup_failed"] = True
         for s, ids in matches.items():
             agents[s]["sid"] = (ids.pop() or None) if len(ids) == 1 else None  # ambiguous: skip, never continue
     except (OSError, subprocess.SubprocessError):
@@ -1270,6 +1291,10 @@ def _live(ps, pm, recs):
         out[s] = {"path": owner, "cwd": p["cwd"], "harness": kind, **({"sid": sid} if sid else {})}  # cwd: where its session is kept
     if roots:
         _identify_writers(out, roots)
+        for p in ps:
+            a = out.get(p.get("session"), {})
+            if p.get("updating") and a.get("harness") == "codex" and "sid" not in a and a.get("pids"):
+                a["sid"] = _updating_sid(a["pids"])
     return out
 
 
