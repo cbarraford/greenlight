@@ -692,9 +692,10 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
         try:
             with restricted_workspace("greenlight-llm-", env) as (empty, child):
                 p = _run_toolless(h, cmd, text, remaining, empty, timing, child)
-        except OSError:
+        except OSError as exc:
             if has_next:
-                _emit_fallback(h, ordered[idx + 1][0], ordered[idx + 1][1], "missing")
+                reason = "missing" if isinstance(exc, FileNotFoundError) and exc.filename == cmd[0] else "unavailable"
+                _emit_fallback(h, ordered[idx + 1][0], ordered[idx + 1][1], reason)
                 continue
             return ""
         if p.returncode == 0:

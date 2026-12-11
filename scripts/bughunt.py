@@ -2268,7 +2268,7 @@ def run_agent_with_fallback(
         except (ValueError, OSError) as e:
             last_out, last_rc = str(e), 127
             if has_next and hasattr(harness, "emit_fallback"):
-                reason = "unavailable" if isinstance(e, ValueError) else "missing"
+                reason = "missing" if isinstance(e, FileNotFoundError) and e.filename == harness.binary(eng) else "unavailable"
                 harness.emit_fallback(eng, candidates[idx + 1][0], candidates[idx + 1][1], reason)
             continue
         if eng == "agy" and hasattr(harness, "answer") and '"event"' in last_out and last_rc != 124:

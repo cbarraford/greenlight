@@ -1063,3 +1063,21 @@ def test_sec3_toolless_gemini_skip_trust_and_isolated_cwd(harness_env, tmp_path,
         assert seen == []
     assert harness.ask("hi", model="claude", cwd=repo, fallbacks=[]) == "ok"
     assert seen == ["claude"]
+
+
+def test_restricted_fallback_distinguishes_missing_from_non_executable(gl_home, monkeypatch):
+    import bughunt
+
+    cli = gl_home / "claude"
+    monkeypatch.setitem(harness.CONFIG, "harnesses", {"claude": {"bin": str(cli)}})
+    monkeypatch.setitem(harness.CONFIG, "model_fallbacks", {"review": ["claude:sonnet"]})
+    monkeypatch.setattr(harness, "installed", lambda name: True)  # executable disappears after discovery
+    reasons = []
+    monkeypatch.setattr(harness, "_emit_fallback", lambda *args: reasons.append(args[-1]))
+    monkeypatch.setattr(harness, "emit_fallback", lambda *args: reasons.append(args[-1]))
+    for reason in ("missing", "unavailable"):
+        assert harness.ask("hello", "claude:opus", fallbacks=["claude:sonnet"]) == ""
+        assert bughunt.run_agent_with_fallback("hello", gl_home, agents=["claude"], mode="review")[1] == 127
+        assert reasons == [reason, reason]
+        reasons.clear()
+        cli.touch()
