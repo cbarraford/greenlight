@@ -130,4 +130,20 @@ with tempfile.TemporaryDirectory() as d:
         fh.write("hi\n")
     out = dash.tree_diff(d, "head")
     assert out["head"] == g("rev-parse", "HEAD").stdout.strip() and len(out["head"]) == 40, out
+
+    # A real worktree edit of the same size must fail closed before agent discovery.
+    with open(os.path.join(d, "f.txt"), "w") as fh:
+        fh.write("ho\n")
+    assert dash.review_feedback(d, NOTES, out["comparison"])["stale"]
+    g("update-ref", "refs/remotes/origin/main", "HEAD")
+    g("add", "f.txt")
+    g("-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "add")
+    branch = dash.tree_diff(d, "branch")
+    assert branch["comparison"] != dash.tree_diff(d, "head")["comparison"]
+    g("update-ref", "refs/remotes/origin/main", "HEAD")
+    assert dash.review_feedback(d, NOTES, branch["comparison"])["stale"]
+    head = dash.tree_diff(d, "head")
+    g("-c", "user.email=a@b", "-c", "user.name=a", "commit", "--allow-empty", "-qm", "move")
+    assert dash.review_feedback(d, NOTES, head["comparison"])["stale"]
+    assert dash.review_feedback(d, "", dash.tree_diff(d, "head")["comparison"]) == {"error": "no notes to send"}
 print("ok")
