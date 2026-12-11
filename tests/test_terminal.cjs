@@ -2983,6 +2983,30 @@ test("a drag in Greenlight's tmux is tmux's: press, drag and release reports; th
   assert.equal(await t("t.hasSelection()"), true);
 });
 
+test("a full terminal repaint reads the viewport once and skips undecorated spaces", async page => {
+  const {id} = await selPane(page);
+  const result = await page.evaluate(id => {
+    const t = panes.get(id).t, w = t.wasmTerm, r = t.renderer, ctx = r.ctx;
+    const read = w.getViewport.bind(w), text = ctx.fillText.bind(ctx), stroke = ctx.stroke.bind(ctx);
+    let reads = 0, strokes = 0, glyphs = "";
+    w.getViewport = () => { reads++; return read() };
+    ctx.fillText = (s, ...args) => { glyphs += s; text(s, ...args) };
+    ctx.stroke = () => { strokes++; stroke() };
+    const paint = s => {
+      term.feed(id, btoa(s));
+      r.render(w, true);
+    };
+    paint("\x1b[?25l\x1b[2J\x1b[HA  B\x1b[4m \x1b[0;9m \x1b[0m\r\nC");
+    const first = {reads, glyphs, strokes};
+    reads = 0; glyphs = "";
+    paint("\x1b[2;1HD");
+    return {first, reads, glyphs};
+  }, id);
+  assert.deepEqual(result.first, {reads: 1, glyphs: "AB  C", strokes: 2});
+  assert.equal(result.reads, 1);
+  assert.equal(result.glyphs.trim(), "AB  D", "the next paint sees the new cells");
+});
+
 test("a stationary cursor only repaints its row when the blink, its visibility, or terminal output changes", async page => {
   const {id} = await selPane(page);
   const paints = await page.evaluate(id => {
