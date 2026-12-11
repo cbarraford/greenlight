@@ -636,8 +636,48 @@ def _run_toolless(h, cmd, text, timeout, cwd, timing, env=None):
     return p
 
 
+def _schema_args(h, cmd, schema, directory):
+    """Apply the schema to the actual candidate, including cross-provider retries."""
+    if h == "codex":
+        # The enclosing private temporary directory cleans up even on timeout.
+        with tempfile.NamedTemporaryFile(mode="w", dir=directory, suffix=".json", delete=False) as f:
+            json.dump(schema, f)
+        return [*cmd[:-1], "--output-schema", f.name, cmd[-1]]
+    if h in {"claude", "agy"}:
+        return [*cmd, "--json-schema", json.dumps(schema)]
+    return cmd
+
+
+def claude_structured(result):
+    """Even a cut-off or failed turn can carry a partial structured_output."""
+    if not isinstance(result, dict) or result.get("is_error") or result.get("subtype", "success") != "success":
+        return None
+    if result.get("stop_reason") not in (None, "end_turn", "tool_use"):
+        return None
+    data = result.get("structured_output")
+    return data if isinstance(data, dict) else None
+
+
+def _schema_answer(h, out):
+    if h == "claude":
+        data = claude_structured(_claude_result(out))
+        return json.dumps(data) if data is not None else ""
+    if h == "agy":
+        result = _agy_result(out) or {}
+        if result.get("status") != "SUCCESS" or result.get("finished_reason") in ("error", "cancelled", "interrupted", "max_tokens"):
+            return ""
+        data = result.get("structured_output", result.get("response"))
+        if isinstance(data, dict):
+            return json.dumps(data)
+        out = data
+    # Native object replies must start with the object itself, never a partial wrapper.
+    if h in {"codex", "agy"}:
+        return out if isinstance(out, str) and out.lstrip().startswith("{") else ""
+    return answer(h, out, timed=True)
+
+
 def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None, fallbacks=None, slot=None, exclude=(),
-        timing=None, deadline=None, env=None):
+        timing=None, deadline=None, env=None, schema=None):
     """One toolless headless answer from whichever harness runs `model` (no model: `default` with its cheap default).
     Proactively skips providers known to be at their 5h/weekly cap or in cooldown, and falls back across configured
     providers on usage/rate limits, auth errors, or missing binaries. "" when it fails.
@@ -659,6 +699,8 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
             has_next = idx + 1 < len(ordered)
             try:
                 cmd, text = argv(h, prompt, model=m, effort=eff, tools=False)
+                if schema is not None:
+                    cmd = _schema_args(h, cmd, schema, empty)
             except ValueError:
                 if has_next:
                     _emit_fallback(h, ordered[idx + 1][0], ordered[idx + 1][1], "unavailable")
@@ -677,7 +719,7 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
                     continue
                 raise
             if p.returncode == 0:
-                ans = answer(h, p.stdout, timed=True)
+                ans = _schema_answer(h, p.stdout) if schema is not None else answer(h, p.stdout, timed=True)
                 if ans:
                     clear_limit(h, m, started=started)
                     return ans

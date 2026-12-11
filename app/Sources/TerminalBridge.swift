@@ -107,9 +107,7 @@ extension App {
             newTermWindow(only, from: web?.window)
         case "look":  // Customize look: the page wrote the whole prompt; the answer goes back raw, the page checks every value
             guard let text = b["text"] as? String, text.count <= 8000 else { return }
-            // ponytail: Sonnet for looks (Haiku's palettes clashed); a Settings picker if you want to choose
-            let lookFallbacks = resolvedModelFallbacks(saved: greenlight.modelFallbacks, primaryModel: "claude-sonnet-5-5", rawOptions: greenlight.availableModels, tier: .capable, allowedHarnesses: writerHarnesses)
-            claudeP(text, model: "claude-sonnet-5-5", fallbacks: lookFallbacks) { [weak web] out in web?.callJS("term.looked", [String(out.prefix(4000))]) }
+            desktopAnswer(text, chain: greenlight.helperChain(.look)) { [weak web] out in web?.callJS("term.looked", [String(out.prefix(4000))]) }
         case "band":  // the tab strip's computed color, so the title band matches it
             if let color = parseCSSColor(b["color"] as? String ?? "") { web?.window?.backgroundColor = color }
         case "trees": pushTrees()  // the sidebar's ↻: a fetch (its spinner stops on the list it publishes, which a poke's unchanged frame never does)
@@ -209,7 +207,7 @@ extension App {
             let tab = b["tab"] as? Int ?? 0, auto = b["auto"] as? Bool ?? false
             let reply: (String) -> Void = { [weak web] n in web?.callJS("window.term && term.named", [tab, n]) }
             if auto && !greenlight.termAutoName { return reply("") }  // still answer: the page counts auto runs in flight
-            aiTabName(b["text"] as? String ?? "", model: greenlight.termNameModel, effort: greenlight.termNameEffort, fallbacks: greenlight.activeTermNameFallbacks, done: reply)
+            aiTabName(b["text"] as? String ?? "", done: reply)
         case "badge":  // agents waiting on you, per window: the Dock icon shows the sum
             termBadges[wid] = max(0, b["n"] as? Int ?? 0)
             let n = termBadges.values.reduce(0, +); NSApp.dockTile.badgeLabel = n > 0 ? "\(n)" : nil

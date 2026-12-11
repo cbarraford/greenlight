@@ -817,6 +817,9 @@ def test_haiku_provider_on_codex_and_agy(decide_env, monkeypatch):
     assert decide_env.seen[0]["body"]["model"] == "claude-haiku-5-5"
     decide_env.configure(provider="haiku", haiku_model=None)
     assert decide.bool("state2", "Is it?")["provider"] == "haiku"
+    monkeypatch.setattr(harness, "ask", lambda *a, **k: 'Interrupted:\n{"q0":{"p_yes":0.9}}')
+    decide_env.configure(provider="haiku", haiku_model="opencode")
+    assert decide.bool("cut", "Is it?")["provider"] == "local"
     monkeypatch.setattr(harness, "ask", lambda *a, **k: "not json")
     decide_env.configure(provider="haiku", haiku_model="gpt-6-luna")
     r = decide.bool("state", "Is it?")
@@ -1110,3 +1113,73 @@ def test_a_login_line_after_long_stderr_noise_still_opens_a_run(outage):
     noise = "\n".join(f"(node:4242) Warning: MCP server {i} took too long to start, skipping" for i in range(6))
     outage.reply["out"] = ("", f"{noise}\nInvalid API key \u00b7 Please run /login\n")
     assert len(noise) > 200 and outage.ask()["provider"] == "local" and decide.auth_state()
+
+
+@pytest.mark.parametrize(("primary", "backup"), [("claude", "agy"), ("agy", "codex"), ("codex", "claude")])
+def test_native_decisions_and_quota_chain(decide_env, monkeypatch, primary, backup):
+    """Exercise argv, stdin, envelopes, schema cleanup, cooldown and cache through real subprocesses."""
+    home = decide_env.home
+    for name in (primary, backup):
+        exe = home / name
+        exe.write_text("""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv
+exe = Path(args[0])
+name = exe.name
+text = sys.stdin.read()
+if name == 'codex':
+    path = Path(args[args.index('--output-schema') + 1])
+    schema = json.loads(path.read_text())
+    (exe.parent / 'path').write_text(str(path))
+else:
+    schema = json.loads(args[args.index('--json-schema') + 1])
+assert schema['required'] == ['q0', 'q1', 'q2'] and not schema['additionalProperties']
+assert 'QUESTIONS' in text
+mode = os.environ['MODE']
+with (exe.parent / 'calls').open('a') as f:
+    print(mode, name, file=f)
+if mode in ('array', 'prose'):
+    print(('[' if mode == 'array' else 'Interrupted: ') + '{"q0":{"p_yes":0.9},"q1":{"o0":0.1,"o1":0.9},"q2":{"o0":0.2,"o1":0.8}}')
+    sys.exit(0)
+if mode == name:
+    sys.exit('HTTP 429 Too Many Requests')
+data = {'q0': {'p_yes': 0.9}, 'q1': {'o0': 0.1, 'o1': 0.9}, 'q2': {'o1': 0.8, 'o0': 0.2}}
+if mode == 'huge': data['q0']['p_yes'] = 10 ** 400
+if mode == 'extra': data['q3'] = {}
+if mode == 'wrong': data['q1']['o1'] = '0.8'
+if mode == 'missing': del data['q2']['o1']
+if mode == 'null': data['q1']['o1'] = None
+if mode == 'extra_field': data['q0']['explanation'] = 42
+if mode == 'bool': data['q2']['o0'] = True
+cut = mode == 'cut'
+if name == 'claude':
+    print(json.dumps({'type':'result', 'subtype':'error_max_turns' if cut else 'success', 'structured_output':data}))
+elif name == 'agy':
+    print(json.dumps({'event':'result','result':{'status':'INTERRUPTED' if cut else 'SUCCESS','structured_output':data}}))
+else:
+    print(json.dumps(data))
+    sys.exit(1 if cut else 0)
+""")
+        exe.chmod(0o700)
+    monkeypatch.setitem(harness.CONFIG, "harnesses", {h: {"bin": str(home / h)} for h in (primary, backup)})
+    monkeypatch.setitem(harness.CONFIG, "agents", [primary, backup])
+    monkeypatch.setitem(harness.CONFIG, "model_fallbacks", {"decide": [backup]})
+    decide_env.configure(provider="haiku", haiku_model=primary)
+    questions = {"b": {"question": "ok?"}, "c": {"question": "which?", "options": ["a", "b"]}, "s": {"rubric": ["no", "yes"]}}
+
+    def ask(mode):
+        monkeypatch.setenv("MODE", mode)
+        return decide.batch(mode, questions)
+
+    for mode in ("extra", "wrong", "missing", "null", "extra_field", "bool", "cut", "array", "prose", "huge"):
+        assert {r["provider"] for r in ask(mode).values()} == {"local"}, mode
+    assert not (home / "decide-cache.json").exists()
+    for mode in ("valid", primary, "held"):
+        got = ask(mode)
+        assert got["b"]["prob"] == 0.9 and got["c"]["choice"] == "b" and got["s"]["score"] == 0.8, got
+    calls = (home / "calls").read_text().splitlines()
+    assert calls[-4:] == [f"valid {primary}", f"{primary} {primary}", f"{primary} {backup}", f"held {backup}"]
+    assert harness.is_capped(primary) and not harness.is_capped(backup)
+    if "codex" in (primary, backup):
+        assert not Path((home / "path").read_text()).exists()

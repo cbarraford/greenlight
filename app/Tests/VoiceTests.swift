@@ -17,7 +17,11 @@ func runVoiceOfflineUnitTests(check: (String, Bool) -> Void) {
           && stageCardKind("stage.chart", ["chart": "table"]) == "other" && stageCardKind("stage.spec", ["kind": "pie"]) == "other"
           && stageCardKind("stage.text", ["lead": "x"]) == nil && stageCardKind("stage.wait", "One minute") == nil)
     let st = staged("Three MRs.\n```stage\n<b>hi</b>\n```\n[stage: full]\nDone."), open = staged("Here.\n```stage\n<ul><li>half")
-    do {  // the stage's status line (issue 176): one short sentence, never a repeat; the activity Haiku reads; the local fallback
+    do {  // the stage's status line (issue 176): one short sentence, never a repeat; the activity the model reads; the local fallback
+        check("voice: a complete status reply has just one line field",
+              statusReply(#"{"line":"Reviewing the build."}"#) == "Reviewing the build."
+              && statusReply(#"{"line":"cut off"#) == nil && statusReply(#"{"line":42}"#) == nil
+              && statusReply(#"{"line":"Checking","other":"extra"}"#) == nil && statusReply("") == nil)
         check("voice: a status line is one sentence of at most 12 words, markdown off, with a full stop",
               statusLine("Checking **PR 153**'s CI. Then the logs.", shown: []) == "Checking PR 153's CI."
               && statusLine("one two three four five six seven eight nine ten eleven twelve thirteen", shown: [])

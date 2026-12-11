@@ -519,53 +519,10 @@ func fallbackSpec(_ text: String) -> [String: Any] {
     return ["title": ss.first ?? "", "kind": "list", "eyebrow": "", "stat": "", "items": ss.dropFirst().prefix(6).map { ["label": $0, "detail": ""] }]
 }
 
-/// One Claude Haiku 5.5 call (no thinking, low effort, structured output), used for voice mode's status strip while Chief works.
-/// nil when there's no key, or on an error, a refusal or a cut-off reply: the caller keeps what's on screen.
-func haiku(_ system: String, _ user: String, _ schema: [String: Any], core: Core?, done: @escaping ([String: Any]?) -> Void) {
-    let fallback = { [weak core] in
-        guard let core, let app = NSApp.delegate as? App,
-              let data = try? JSONSerialization.data(withJSONObject: schema) else { return done(nil) }
-        let prompt = system + "\n\nRespond with only JSON matching this schema:\n" + String(decoding: data, as: UTF8.self) + "\n\n" + user
-        app.claudeP(prompt, model: core.nextModel, effort: core.nextEffort, fallbacks: core.activeNextFallbacks) { text in
-            done(try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
-        }
-    }
-    if core?.isLocallyCapped("anthropic-api") == true { return fallback() }
-    guard let key = keychain("anthropic"), !key.isEmpty else { return done(nil) }
-    var q = URLRequest(url: URL(string: "https://api.anthropic.com/v1/messages")!)
-    q.httpMethod = "POST"
-    q.timeoutInterval = 20
-    for (k, v) in ["x-api-key": key, "anthropic-version": "2026-10-21", "content-type": "application/json"] { q.setValue(v, forHTTPHeaderField: k) }
-    let body: [String: Any] = [
-        "model": "claude-haiku-5-5", "max_tokens": 600, "thinking": ["type": "disabled"],
-        "output_config": ["effort": "low", "format": ["type": "json_schema", "schema": schema]],
-        "system": system, "messages": [["role": "user", "content": user]]]
-    q.httpBody = try? JSONSerialization.data(withJSONObject: body)
-    URLSession.shared.dataTask(with: q) { [weak core] d, resp, err in
-        let j = d.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        let message = (j?["error"] as? [String: Any])?["message"] as? String ?? ""
-        if status == 429 || isLimitErrorText(message) {
-            DispatchQueue.main.async { [weak core] in
-                core?.recordLocalLimit("anthropic-api")
-                fallback()
-            }
-            return
-        }
-        let text = (j?["content"] as? [[String: Any]])?.first { $0["type"] as? String == "text" }?["text"] as? String
-        if j?["stop_reason"] as? String != "end_turn" {  // a 400 shouldn't look like "no key": Console.app, process Greenlight
-            NSLog("haiku: %@ %@", "\((resp as? HTTPURLResponse)?.statusCode ?? 0)", err?.localizedDescription ?? d.flatMap { String(data: $0.prefix(400), encoding: .utf8) } ?? "")
-        }
-        let out = j?["stop_reason"] as? String == "end_turn" ? text.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] } : nil
-        DispatchQueue.main.async { done(out) }
-    }.resume()
-}
-
-
 // MARK: voice mode's status line (#176): what Chief is doing, on the stage's strip, while it says nothing. Never spoken.
 
 /// Seconds of a running turn with nothing said before the strip gets a fresh line (and again after each line).
-let statusQuiet = 20.0  // plus Haiku's second or two: a line about every 20-25 s
+let statusQuiet = 20.0
 /// Words a status line keeps at most: it's a glance, not a report.
 let statusWords = 12
 
@@ -610,7 +567,7 @@ func screenStreaming(_ r: Run) -> Bool {
     staged(r.live).screen != nil && !(r.steps.last.map { $0.start > r.textAt } ?? false)
 }
 
-/// The strip's line when the model can't write one (no key, an error): the newest step still going ("Ran gh pr list" as "Running
+/// The strip's line when the model can't write one (no available model or an error): the newest step still going ("Ran gh pr list" as "Running
 /// gh pr list"), else the newest one as it's titled; before any step, the turn's own status (a thinking phrase).
 func statusFallback(_ r: Run, shown: [String]) -> String? {
     if let s = r.steps.last(where: { $0.ok == nil }) {
@@ -619,17 +576,25 @@ func statusFallback(_ r: Run, shown: [String]) -> String? {
     return statusLine(r.steps.last?.title ?? r.status, shown: shown)
 }
 
-/// Haiku writes the strip's line from Chief's activity: one short present-tense sentence, nothing it doesn't see, no repeat.
+func statusReply(_ text: String) -> String? {
+    let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: String]
+    return object?.count == 1 ? object?["line"] : nil
+}
+
+/// The next-step model writes the strip's line from Chief's activity: one short present-tense sentence, nothing it doesn't see, no repeat.
 func statusSpec(_ heard: String, _ activity: String, shown: [String], core: Core?, done: @escaping (String?) -> Void) {
-    let schema: [String: Any] = ["type": "object", "additionalProperties": false, "required": ["line"], "properties": ["line": ["type": "string"]]]
-    haiku("A voice assistant is working on the user's request and hasn't spoken for a while. Write the one status line their screen "
+    guard let core, let app = NSApp.delegate as? App else { return done(nil) }
+    let prompt = "A voice assistant is working on the user's request and hasn't spoken for a while. Write the one status line their screen "
             + "shows meanwhile: what it is doing right now, one sentence in the present tense, under \(statusWords) words, no first person, "
             + "e.g. \"Checking PR 153's CI.\" or \"Reading the auth workspace's last test run.\" Name the newest thing still running; "
             + "when it's the same work as before, say how it's going instead (\"Still waiting on the test run.\"). "
-            + "Use only names, numbers and refs from the activity; never invent any. No markdown, no emoji, no commands or paths.",
-          (heard.isEmpty ? "" : "The user said: \(heard)\n\n") + "Its activity, newest last:\n\(activity)"
-            + (shown.isEmpty ? "" : "\n\nLines already shown (say something new):\n" + shown.map { "- " + $0 }.joined(separator: "\n")),
-          schema, core: core) { o in done(o?["line"] as? String) }
+            + "Use only names, numbers and refs from the activity; never invent any. No markdown, no emoji, no commands or paths. "
+            + "Reply only with a JSON object containing one string field named line.\n\n"
+            + (heard.isEmpty ? "" : "The user said: \(heard)\n\n") + "Its activity, newest last:\n\(activity)"
+            + (shown.isEmpty ? "" : "\n\nLines already shown (say something new):\n" + shown.map { "- " + $0 }.joined(separator: "\n"))
+    app.desktopAnswer(prompt, chain: core.helperChain(.status)) { text in
+        done(statusReply(text))
+    }
 }
 
 /// The stage's card for one workspace: its MR, where it is and what's next, from the dashboard's snapshot.
