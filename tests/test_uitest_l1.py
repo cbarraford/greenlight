@@ -543,6 +543,9 @@ def chat_pane(ui, a, shots):
         assert ui.action("setAppearance", mode=look)["ok"]
         assert ui.action("previewChatHover", window=f"l1:{a}", on=False)["ok"]
         time.sleep(0.4)  # SwiftUI repaints its footer after the appearance change
+        if os.environ.get("UITEST_REQUIRE_CONTRAST") == "1":
+            assert chats()[1]["increaseContrast"] and chats()[1]["reduceTransparency"], (
+                "macOS accessibility settings changed before the native footer capture", look, chats()[1])
         contrast = "-contrast" if chats()[1]["increaseContrast"] else ""
         shot = shots / f"l1-chat-footer-{look}{contrast}.png"
         rest = ui.screenshot(shot, window=f"l1:{a}")

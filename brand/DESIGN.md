@@ -953,6 +953,7 @@ A UI change is done only when every step below passes. Agents run it themselves 
 4. **Existing gates.** `make lint`, `make test-py`, `make test-js`, `make typecheck`, `make check-diff` and `make test-ui`, plus `scripts/audit.py review` before the PR.
 5. **Screenshot matrix** (`scripts/uitest.py`, saved as PR artifacts):
    - Each surface in §0, in light and dark, and with Increase Contrast.
+   - For native chat footer changes, run `scripts/verify_chat_footer_contrast.sh` on the test Mac and inspect its light and dark footer screenshots. The test asserts the macOS accessibility setting before each theme's capture sequence.
    - **Dashboard:** widths 480, 900 and 1280.
    - **Sidebar:** widths 200, 264 and 480.
    - **States:** empty, loading, one item, dense (40+ workspaces), error, and long names.
