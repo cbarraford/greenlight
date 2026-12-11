@@ -744,7 +744,29 @@ def _build_worktree_agents(path, mine, status_by_handle, osc_states, ext_list, b
     return ags, live_mine
 
 
-def worktrees():
+def _scan_paths(paths, cwd_infos, target):
+    if target is None:
+        return paths
+    matches = [p for p in paths if os.path.realpath(p) == target]
+    if len(matches) != 1:
+        return paths  # names, subdirectories and ambiguous paths still use the full resolver
+    path = matches[0]
+    info = cwd_infos.get(path) or git_info(path)
+    cwd_infos[path] = info
+    root = info.get("repoId")
+    if not root or root not in paths or "GIT_CONFIG" in os.environ:
+        return paths
+    # Keep the full project map when effective remotes can vary between worktrees.
+    keys = git(root, "config", "--includes", "--name-only", "--list").splitlines()
+    if not keys or any(key.startswith("includeif.") and key.endswith(".path") for key in keys):
+        return paths
+    if "extensions.worktreeconfig" in keys and git(root, "config", "--local", "--no-includes", "--bool",
+                                                   "extensions.worktreeConfig") != "false":
+        return paths
+    return [p for p in paths if p in (root, path)]
+
+
+def _worktrees(target=None):
     import importers  # here: importers imports this module
     importers.first_run()  # the first listing on this install brings the other ADEs' repos and goals in (and retries a
     # source that wasn't up, a few times); a no-op after that
@@ -756,19 +778,30 @@ def worktrees():
     ps, g = panes(), goals()
     paths, cwd_infos = _collect_repo_paths(ps)
     pm = _path_map(paths)
+    scan_paths = _scan_paths(paths, cwd_infos, target)
+    scope = set(scan_paths)
     owned: dict[str, list] = {}
     owned_panes: list[tuple[dict, str]] = []
+    skipped_keys = set()
     for p in ps:
-        if (owner := _owner_of(p["cwd"], pm)) is not None:
+        if (owner := _owner_of(p["cwd"], pm)) is None:
+            continue
+        if owner in scope:
             owned.setdefault(owner, []).append(p)
             owned_panes.append((p, owner))
+        else:
+            skipped_keys.add(f"{p.get('session')}:{p['handle']}")
+    if skipped_keys:
+        # The clock sync treats unobserved panes as gone. Preserve only the live siblings we skipped.
+        before = {k: v for k, v in before.items() if k not in skipped_keys}
+        run_before = {k: v for k, v in run_before.items() if k not in skipped_keys}
     global _KIDS
     if external.TTL == 0:
         with _KIDS_LOCK:
             _KIDS = (0.0, {})
     recs, now_ms = _load_recs(), int(time.time() * 1000)
     osc_states = osc.load_all_states(HOME)
-    missing_git = [p for p in paths if p not in cwd_infos]
+    missing_git = [p for p in scan_paths if p not in cwd_infos]
     if len(missing_git) + len(owned_panes) > 0:
         with ThreadPoolExecutor(max_workers=8) as ex:
             ext_fut = ex.submit(external.by_worktree_safe, paths)
@@ -784,7 +817,7 @@ def worktrees():
     seen_runs: dict = {}
     gone_handles: set = set()
     out = []
-    for path in paths:
+    for path in scan_paths:
         ags, live_mine = _build_worktree_agents(
             path, owned.get(path, []), status_by_handle, osc_states, ext.get(path, []),
             before, run_before, now_ms, kept, working, seen_runs, gone_handles,
@@ -796,7 +829,17 @@ def worktrees():
     _sync_run_starts(run_before, seen_runs, now_ms)
     with contextlib.suppress(OSError):
         _note_live(start, [p for p in ps if p["handle"] not in gone_handles], pm, recs)
-    return out
+    return out, paths
+
+
+def worktrees():
+    return _worktrees()[0]
+
+
+def scan_worktrees(target):
+    """Scan one worktree and its main checkout, retaining the fleet's paths for pane ownership."""
+    wts, paths = _worktrees(target)
+    return wts, terminals(paths=paths)
 
 
 def show(worktree_id):

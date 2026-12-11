@@ -23,6 +23,8 @@ If `~/.greenlight/instructions.md` exists, read it first: the user's standing in
 
 ## 1. Scan and report
 
+For a routine workspace status question, use `python3 ~/.claude/skills/greenlight/scripts/dash.py board --quick`. It shows the last full scan's time and the time of any reused worktree sample. For current forge facts about one workspace, run `greenlight.py scan --workspace <path>`.
+
 ```bash
 python3 ~/.claude/skills/greenlight/scripts/adopt.py apply         # workspaces for open MRs that have none (once per run, first)
 python3 ~/.claude/skills/greenlight/scripts/greenlight.py report        # writes ~/.greenlight/report.html and ~/.greenlight/last.json

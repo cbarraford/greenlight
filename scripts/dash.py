@@ -17,8 +17,9 @@
     dash.py logextras <ws>                          one JSON line: All output's extras: the sessions' tokens and estimated cost
                                                     (log_view.usage), and the files the branch touched (tree diff branch, else head)
     dash.py logshare <ws> [--req N] < text          one JSON line: {text, removed}: the log text with private details taken out
-    dash.py board [--all]                           the chat's BOARD: each unfinished workspace's step, owner and next move;
+    dash.py board [--all] [--quick]                 the chat's BOARD: each unfinished workspace's step, owner and next move;
                                                     in a chat window only that window's (GREENLIGHT_ONLY), --all every one
+                                                    --quick reuses a recent worktree sample and prints its time
     dash.py forge [<owner/repo> | --all]            the user's open MRs/PRs, reviews and issues (in a chat window only its
                                                     projects', --all every one), or everything open in one repo
     dash.py trees                                   one JSON line: every native Worktrunk workspace, for the terminal's sidebar
@@ -142,6 +143,7 @@ import placement  # noqa: E402
 import trust  # noqa: E402
 import usage  # noqa: E402
 import ws_state  # noqa: E402
+from _gl import state_io  # noqa: E402
 
 DASH = greenlight.STATE / "dash"
 NAME_RE = re.compile(r"^[\w.@+/-]{1,200}$")
@@ -442,6 +444,7 @@ class BoardAllow(dict):
     members: list
     done: dict
     scanned: int | None = None
+    observed: float | None = None
     projects: list | None = None
     outside: list | None = None
 
@@ -460,15 +463,15 @@ def window_scope_projects(only=None):
     return window_projects([*rows, *peers.cached_rows()], scope)
 
 
-def board(only=None, with_ids=False):
+def board(only=None, with_ids=False, *, quick=False):
     """The chat's view of every workspace: one line each with its lifecycle step, who it waits on, and (when it's on you)
     what to do. Blocks on you first, then your moves, then the rest; finished ones only counted. `only` (else $GREENLIGHT_ONLY,
     JSON the chat sets): the window the user is in, {"paths": its worktrees, "repos": its projects' repos} (a bare list: paths only);
     False (`dash.py board --all`): every workspace on this host, whatever window the chat is in.
     A workspace in one of its repos counts even when the window listed its worktrees before that one existed.
-    Like the dashboard, the scan is joined with a live `worktree ps`: a workspace created since the scan is on the board at once."""
+    The scan is joined with a live `worktree ps`. quick reuses a worktree observation up to 15 seconds old."""
     only = window_only(only)
-    rows, blk, scanned = _board_rows(unscanned_ok=only is not None)  # a window with no scan yet still gets its header
+    rows, blk, scanned, observed = _board_rows(unscanned_ok=only is not None, quick=quick)
     identity_counts: dict = {}
     for r in rows:
         ident = (r["name"], (r.get("mr") or {}).get("ref"), r["project"])
@@ -481,6 +484,7 @@ def board(only=None, with_ids=False):
     allowed.members = []
     allowed.done = {}
     allowed.scanned = scanned
+    allowed.observed = observed
     for r in rows:
         st, why = state_of(r, blk)
         mr = r.get("mr") or {}
@@ -517,11 +521,52 @@ def board(only=None, with_ids=False):
     return (result, allowed) if with_ids else result
 
 
-def _board_rows(unscanned_ok=False):
-    """The latest scan's rows joined with a live `worktree ps` (a workspace created since the scan is there at once),
-    the blocking cache, and the last full scan's unix timestamp (or None). `unscanned_ok`: no scan yet is the live ones alone."""
+BOARD_SAMPLE_TTL = 15  # three five-second dashboard frames
+BOARD_WORKTREE_FIELDS = ("path", "displayName", "repo", "repoId", "branch", "comment", "isMainWorktree", "isArchived", "lastOutputAt")
+
+
+def _remember_board_agents(live, observed):
+    """Save the worktree fields and prompt excerpts the board displays."""
+    path = greenlight.STATE / "dash" / "board-agents.json"
+    socket = os.environ.get("GREENLIGHT_TMUX_SOCKET") or "greenlight"
+    rows = {}
+    for wid, (w, ag) in live.items():
+        ag = ag or {}
+        agent = {k: ag[k] for k in ("state", "shells") if k in ag}
+        if isinstance(asking := ag.get("asking"), dict):
+            agent["asking"] = {"kind": asking.get("kind"), "text": greenlight.prompt_text(ag)[:200]}
+        rows[wid] = {k: w[k] for k in BOARD_WORKTREE_FIELDS if k in w} | {"agents": [agent] if w.get("agents") else []}
+    with contextlib.suppress(OSError), state_io.file_lock(path.with_suffix(".lock"), nonblock=True, mode=0o600):
+        prev = _read_cached_json_file(path, no_symlink=True) or {}
+        at = prev.get("observed")
+        if prev.get("socket") != socket or not isinstance(at, int | float) or not observed < at <= time.time():
+            _write_json(path, {"observed": observed, "socket": socket, "rows": rows})
+
+
+def _recent_board_agents(scan_mtime):
+    sample = _read_cached_json_file(greenlight.STATE / "dash" / "board-agents.json", no_symlink=True) or {}
+    at, rows = sample.get("observed"), sample.get("rows")
+    if (sample.get("socket") != (os.environ.get("GREENLIGHT_TMUX_SOCKET") or "greenlight")
+            or not isinstance(at, int | float) or isinstance(at, bool) or not scan_mtime <= at
+            or not 0 <= time.time() - at <= BOARD_SAMPLE_TTL or not isinstance(rows, dict)):
+        return None, None
+    live: dict[str, tuple[dict, dict]] = {}
+    for wid, w in rows.items():
+        if (not isinstance(w, dict) or not isinstance(w.get("displayName"), str) or not isinstance(w.get("path"), str)
+                or any(w.get(k) is not None and not isinstance(w[k], str) for k in ("repo", "repoId", "branch", "comment"))
+                or not isinstance(w.get("agents"), list) or any(not isinstance(a, dict) for a in w["agents"])):
+            return None, None
+        live[wid] = (w, next(iter(w["agents"]), {}))
+    return live, at
+
+
+def _board_rows(unscanned_ok=False, *, quick=False):
+    """Join the saved scan with worktrees, the blocking cache and the two sources' timestamps."""
+    scan_mtime = 0.0
     try:
-        snap = json.loads((greenlight.STATE / "last.json").read_text())
+        with (greenlight.STATE / "last.json").open() as fh:
+            snap = json.load(fh)
+            scan_mtime = os.fstat(fh.fileno()).st_mtime
     except FileNotFoundError:
         if not unscanned_ok:
             raise
@@ -529,10 +574,17 @@ def _board_rows(unscanned_ok=False):
     rows, blk = snap["rows"], blocking.cached()
     raw_ts = snap.get("ts")
     scanned = int(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and math.isfinite(raw_ts) and raw_ts > 0 else None
-    try:
-        live = live_agents()
-    except Exception:  # noqa: BLE001 - the ADE isn't answering: the scan alone
-        live = None
+    with diag.span("board_worktrees") as timing:
+        live, observed = _recent_board_agents(scan_mtime) if quick else (None, None)
+        timing["name"] = "sample" if live is not None else "live"
+        if live is None:
+            at = time.time()
+            try:
+                live = live_agents()
+            except Exception:  # noqa: BLE001 - the ADE isn't answering: the scan alone
+                timing["name"] = "scan_only"
+            if quick and live is not None:
+                _remember_board_agents(live, at)
     if live is not None:
         rows = live_rows(rows, live)
         for r in rows:
@@ -545,13 +597,13 @@ def _board_rows(unscanned_ok=False):
     if any(not r.get("card") for r in rows):
         import ws_state
         rows = ws_state.keyed(rows, migrate=False)  # a pre-upgrade scan still needs stable question targets
-    return rows, blk, scanned
+    return rows, blk, scanned, observed
 
 
 def board_json():
     """`dash.py board --all --json`: this host's unfinished workspaces as rows, for another host's peers.py (#292).
     No peers' rows: each host lists only its own. A host that never scanned still answers (its live workspaces)."""
-    rows, blk, _ = _board_rows(unscanned_ok=True)
+    rows, blk, _, _ = _board_rows(unscanned_ok=True)
     out, done = [], 0
     for r in rows:
         st, why = state_of(r, blk)
@@ -568,11 +620,11 @@ def board_json():
     return {"host": greenlight.here(), "rows": out, "done": done}
 
 
-GH_WORK = """query($q: String!) { search(type: ISSUE, first: 50, query: $q) { nodes {
+GH_WORK = """fragment ForgeItems on SearchResultItemConnection { nodes {
   ... on PullRequest { number title url isDraft updatedAt reviewDecision mergeable repository { nameWithOwner }
     commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } }
   ... on Issue { number title url updatedAt repository { nameWithOwner } labels(first: 5) { nodes { name } }
-    closedByPullRequestsReferences(first: 1) { totalCount } } } } }"""
+    closedByPullRequestsReferences(first: 1) { totalCount } } } }"""
 
 
 def gl_item(m, role):
@@ -595,6 +647,16 @@ def gh_item(n, role):
     return {"role": role, "ref": ref, "title": n["title"], "url": n["url"], "updated": n.get("updatedAt") or "", "status": st}
 
 
+def gh_work(*searches):
+    """Batch GitHub searches in one request, keeping each role's result limit and search filters."""
+    keys = [f"q{i}" for i in range(len(searches))]
+    variables = ", ".join(f"${k}: String!" for k in keys)
+    fields = " ".join(f"{k}: search(type: ISSUE, first: 50, query: ${k}) {{ ...ForgeItems }}" for k in keys)
+    args = [arg for k, (q, _) in zip(keys, searches) for arg in ("-f", f"{k}={q} is:open archived:false")]
+    data = greenlight.gh("api", "graphql", "-f", f"query=query({variables}) {{ {fields} }} {GH_WORK}", *args)["data"]
+    return [gh_item(n, role) for k, (_, role) in zip(keys, searches) for n in data[k]["nodes"] if n]
+
+
 def forge_line(it, ws, now):
     """One line for the chat: what it is, its status, how stale, and the workspace already on it."""
     days = (now - calendar.timegm(time.strptime(it["updated"][:19], "%Y-%m-%dT%H:%M:%S"))) / 86400 if it["updated"] else None
@@ -615,12 +677,11 @@ def forge(repo=None, only=None):
     ws = {f"{r['project']}{'#' if (r.get('mr') or {}).get('forge', r.get('forge')) == 'github' else '!'}{r['mr']['iid']}": r["name"]
           for r in rows if (r.get("mr") or {}).get("iid")}
     items, errs, me = [], [], greenlight.ME
-    gh_q = lambda q, role: [gh_item(n, role) for n in greenlight.gh("api", "graphql", "-f", f"q={q} is:open archived:false", "-f", f"query={GH_WORK}")["data"]["search"]["nodes"] if n]
     if repo:
         forge_of = next((r.get("forge") or (r.get("mr") or {}).get("forge") for r in rows if r["project"] == repo), None)
         try:
             if forge_of != "gitlab":
-                items = gh_q(f"repo:{repo} is:pr", "open") + gh_q(f"repo:{repo} is:issue", "open")
+                items = gh_work((f"repo:{repo} is:pr", "open"), (f"repo:{repo} is:issue", "open"))
         except Exception as e:  # noqa: BLE001 - not a GitHub repo (or gh is out): try GitLab
             errs.append(f"github: {str(e)[:120]}")
         if not items and forge_of != "github":
@@ -635,7 +696,8 @@ def forge(repo=None, only=None):
         for name, fetch in (("gitlab", lambda: [gl_item(m, "review") for m in greenlight.gl(f"merge_requests?scope=all&state=opened&reviewer_username={me}&per_page=50")]
                                      + [gl_item(m, "mine") for m in greenlight.gl(f"merge_requests?scope=all&state=opened&author_username={me}&per_page=50")]
                                      + [gl_item(m, "issue") for m in greenlight.gl("issues?scope=assigned_to_me&state=opened&per_page=50")]),
-                            ("github", lambda: gh_q("is:pr review-requested:@me", "review") + gh_q("is:pr author:@me", "mine") + gh_q("is:issue assignee:@me", "issue"))):
+                            ("github", lambda: gh_work(("is:pr review-requested:@me", "review"), ("is:pr author:@me", "mine"),
+                                                       ("is:issue assignee:@me", "issue")))):
             try:
                 items += fetch()
             except Exception as e:  # noqa: BLE001 - that CLI isn't installed or logged in: the other forge still answers
@@ -3886,6 +3948,7 @@ def _frame(with_trees):
         return _stream_snapshot(snapshot())
     at = time.time()
     live = live_agents()
+    _remember_board_agents(live, at)
     with _shared_frame_ctx({"local_work": {}}):
         s = _stream_snapshot(snapshot(live=live))
         try:
@@ -4378,8 +4441,16 @@ def main():
         print(json.dumps(trees_payload(), separators=(",", ":")))
     elif a[:1] == ["board"] and a[1:] in (["--all", "--json"], ["--json", "--all"]):
         print(json.dumps(board_json()))
-    elif a[:1] == ["board"] and a[1:] in ([], ["--all"]):
-        print(board(only=False if a[1:] == ["--all"] else None))
+    elif a[:1] == ["board"] and a[1:] in ([], ["--all"], ["--quick"], ["--all", "--quick"], ["--quick", "--all"]):
+        only = False if "--all" in a else None
+        if "--quick" in a:
+            body, source = board(only=only, with_ids=True, quick=True)
+            for label, ts in (("Last full scan", source.scanned), ("Local worktree sample", source.observed)):
+                if ts is not None:
+                    print(f"{label} · {time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(ts))}")
+            print(body)
+        else:
+            print(board(only=only))
     elif a[:1] == ["forge"] and a[1:] == ["--all"]:
         print(forge(only=False))
     elif a[:1] == ["forge"] and (len(a) == 1 or (len(a) == 2 and re.fullmatch(r"[\w.-]+(/[\w.-]+)+", a[1]))):

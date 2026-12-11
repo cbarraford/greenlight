@@ -271,7 +271,8 @@ PROMPT = (
     "(a forge list, a memory note, an agent, a host), and go past them (`dash.py board --all`, `dash.py forge --all`, another repo) "
     "only when the user explicitly asks about other projects or everything. Asked what to work on (or checked in on), pick 1–3 from it: blocks on the user first (others wait on them), "
     "then the user's moves closest to merge, then anything whose agent is idle; say why and the one next action for each. "
-    "Refresh the workspaces whenever you see fit. After you dispatch to, merge or create one workspace, `" + SCAN_ONE + " <its path>` "
+    f"For routine status, use the BOARD or `python3 {SCRIPTS}/dash.py board --quick` and state the scan time when it matters. "
+    "After you dispatch to, merge or create one workspace, `" + SCAN_ONE + " <its path>` "
     "rescans just it, updates the user's dashboard and prints its fresh row (owner, step, MR, name, next action). When the board "
     "looks stale, the user asks about everything, or a change crosses workspaces (an MR stacked on the one you merged, a base branch "
     "that moved), `" + RESCAN + "` rescans every workspace, "
@@ -512,19 +513,20 @@ def _format_scan_time(scanned):
     return time.strftime(fmt, when)
 
 
-def _board_header(seen, digest, scanned, scope, is_initial):
+def _board_header(seen, digest, scanned, scope, is_initial, observed=None):
     """Header for BOARD (initial full board or delta lines), stamped with the last full scan's finish time."""
     scan_when = _format_scan_time(scanned)
     when = f", {scan_when}" if scan_when else ""
+    sample = f"; local worktrees sampled at {time.strftime('%H:%M:%S', time.localtime(observed))}" if observed is not None else ""
     if is_initial:
-        return f"BOARD (greenlight's latest scan{when}{scope}):"
+        return f"BOARD (greenlight's latest scan{when}{sample}{scope}):"
     same_scan = scanned == seen.get("scanned")
     if seen.get("board") == digest and (same_scan or not scan_when):
-        return "BOARD (more lines from the same scan, for this message):"
+        return f"BOARD (more lines from the same scan, for this message{sample}):"
     if not same_scan and scan_when:
         kind = "more lines" if seen.get("board") == digest else "updates"
-        return f"BOARD ({kind} from latest scan{when}):"
-    return f"BOARD (updated lines; last full scan{when}):" if scan_when else "BOARD (updated lines):"
+        return f"BOARD ({kind} from latest scan{when}{sample}):"
+    return f"BOARD (updated lines; last full scan{when}{sample}):" if scan_when else f"BOARD (updated lines{sample}):"
 
 
 def board_note(query="", key="", seen=None, snapshot=None):
@@ -535,7 +537,7 @@ def board_note(query="", key="", seen=None, snapshot=None):
     seen = seen_load(key) if own else seen
     try:
         import dash
-        b, allow = snapshot if snapshot is not None else dash.board(with_ids=True)
+        b, allow = snapshot if snapshot is not None else dash.board(with_ids=True, quick=True)
     except Exception:  # ponytail: no scan yet, or it's mid-write: the chat goes on without the board
         ctx = context_note(query, "", seen)
         if own:
@@ -559,6 +561,7 @@ def board_note(query="", key="", seen=None, snapshot=None):
     focused = focus(b, query, hits) if b else b
     digest = ws_state.digest(full)
     scanned = getattr(allow, "scanned", None)
+    observed = getattr(allow, "observed", None)
     scope = window_header(projects) if os.environ.get("GREENLIGHT_ONLY") else ""
     note = ""
     heads = {name: identity[3] for name, identity in (allow or {}).items() if isinstance(identity, tuple) and len(identity) > 3 and identity[3]}
@@ -569,12 +572,12 @@ def board_note(query="", key="", seen=None, snapshot=None):
     seen["heads"] = heads | {name: previous_heads[name] for name in changed_heads[10:]}
     header_sent = False
     if focused and seen["board"] is None:
-        note += f"{_board_header(seen, digest, scanned, scope, True)}\n{focused}\n\n"
+        note += f"{_board_header(seen, digest, scanned, scope, True, observed)}\n{focused}\n\n"
         header_sent = True
     elif focused:
         extra = [l for l in focused.splitlines() if board_name(l) and seen["lines"].get(l) != ws_state.digest(l)]
         if extra:
-            note += f"{_board_header(seen, digest, scanned, scope, False)}\n" + "\n".join(extra) + "\n\n"
+            note += f"{_board_header(seen, digest, scanned, scope, False, observed)}\n" + "\n".join(extra) + "\n\n"
             header_sent = True
     if seen["board"] is not None and seen.get("finished", 0) != finished:
         note += f"BOARD update: {finished} more finished\n\n"
@@ -2125,17 +2128,18 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
         with open(rules) as rf:
             prompt += "\n\nThe user's standing instructions, which override the defaults above:\n" + rf.read().strip()
     snapshot = None
+    quick_board = not TURN.get("allow")
     if os.environ.get("GREENLIGHT_ONLY") and not compact:  # a Compact sends no BOARD: a failed scan mustn't block it
         try:
             import dash
-            snapshot = dash.board(with_ids=True)
+            snapshot = dash.board(with_ids=True, quick=quick_board)
         except Exception as e:
             return dict(e="done", ok=False, text=f"Scoped board unavailable: {e}", context=0, window=None, ms=None)
     request_snapshot = snapshot
     if request_snapshot is None and not compact:
         try:
             import dash
-            request_snapshot = dash.board(with_ids=True)
+            request_snapshot = dash.board(with_ids=True, quick=quick_board)
         except Exception:
             pass
     if reservation and not reservation_current(*reservation):

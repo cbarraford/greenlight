@@ -3810,20 +3810,26 @@ def scan(save=True, workspace=None, reuse=True, _backfill_retries=0, flight_wait
         return res
 
 
-def _scan_inputs():
-    """Orca's live worktrees, the forge project of each repo, and each worktree's terminals."""
-    wts = orca("worktree", "ps", "--limit", "10000")["worktrees"]
+def _scan_inputs(only=None):
+    """Live worktrees, the forge project of each repo, and each worktree's terminals."""
     native = ade.is_native()
+    target = os.path.expanduser(str(only).strip()) if only is not None else ""
+    scoped = native and (target == "." or os.sep in target) and os.path.exists(os.path.join(target, ".git"))
+    if scoped:
+        import ade_basement
+        wts, term_list = ade_basement.scan_worktrees(os.path.realpath(target))
+    else:
+        wts = orca("worktree", "ps", "--limit", "10000")["worktrees"]
+        if native:
+            import ade_basement
+            term_list = ade_basement.terminals(paths=[w["path"] for w in wts if w.get("path")])
+        else:
+            term_list = orca("terminal", "list", "--limit", "10000")["terminals"]
     if native and all("id" in w and "projectId" in w for w in wts):
         full = {w["id"]: w for w in wts}
     else:
         full = {w["id"]: w for w in orca("worktree", "list", "--limit", "10000")["worktrees"]}
     terminals: dict = {}
-    if native:
-        import ade_basement
-        term_list = ade_basement.terminals(paths=[w["path"] for w in wts if w.get("path")])
-    else:
-        term_list = orca("terminal", "list", "--limit", "10000")["terminals"]
     for t in term_list:
         terminals.setdefault(t["worktreeId"], []).append(t)
     projects = {w["repoId"]: fp for w in full.values() if (fp := forge_project(w.get("projectId")))}
@@ -4223,7 +4229,8 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
     scan_started_ns = time.monotonic_ns()
     started = int(time.time())  # wall clock, for the dashboard: a scan that began after an action can show its result
     clock_id = scan_clock_id()
-    wts, projects, terminals = _scan_inputs()
+    with diag.span("scan_phase", name="worktrees", one=only is not None):
+        wts, projects, terminals = _scan_inputs(only)
     backfill_before = backfill_revision()
     backfills = backfills_load()
     backfill_read = backfill_revision()
@@ -4240,13 +4247,15 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
 
     # One open-MR/PR listing per project resolves most branches without per-branch lookups.
     pairs = {(r["forge"], r["project"]) for r in rows}
-    open_by_branch, closes, milestones, listed, failed = list_projects(pairs, notify=only is None, strict=only is not None)
+    with diag.span("scan_phase", name="listings", one=only is not None):
+        open_by_branch, closes, milestones, listed, failed = list_projects(pairs, notify=only is None, strict=only is not None)
     mr_cache = MrCache(full_scan=only is None, force_refresh=fresh or only is not None)
     prev, prev_rows = _previous_scan()
     scanner = RowScanner((open_by_branch, closes, milestones, listed), mr_cache, backfills, terminals,
                          _mod("lifestage").blocks(), save, prev_rows=prev_rows)  # blocks(): MRs someone is waiting on me for
     scanner.stack_ctx = stack_context(listed, failed, pairs)
-    rows = _evaluate_rows(rows, prev_rows, failed, scanner)
+    with diag.span("scan_phase", name="evaluate", one=only is not None):
+        rows = _evaluate_rows(rows, prev_rows, failed, scanner)
     hid = set()  # scratch rows hidden, not removed: never "removed" in the report
     if only is None:  # an asked-for one-workspace scan keeps its row
         hid = {r["id"] for r in rows if scratch_row(r)}

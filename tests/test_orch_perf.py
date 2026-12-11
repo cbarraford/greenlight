@@ -105,6 +105,104 @@ def test_ade_basement_show_terminals_repos_avoid_full_fleet_scan(gl_home, tmp_pa
     assert seen_git_info.count(os.path.realpath(str(wt))) == 1
 
 
+def test_workspace_scan_limits_pane_probes_and_prunes_gone_clocks(gl_home, tmp_path, monkeypatch):
+    import ade_basement as ab
+    import greenlight
+
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.resolve().parent))
+    repo = _init_repo(tmp_path / "repo").resolve()
+    _git(repo, "remote", "add", "origin", "https://github.com/acme/widgets.git")
+    target = repo.parent / "target"
+    sibling = target / "nested"
+    _git(repo, "worktree", "add", "-qb", "target", str(target))
+    _git(repo, "worktree", "add", "-qb", "sibling", str(sibling))
+    alias = repo.parent / "alias"
+    alias.symlink_to(target, target_is_directory=True)
+    now = int(time.time())
+    monkeypatch.setattr(ab, "saved", lambda: [str(repo)])
+    monkeypatch.setattr(ab, "revive", lambda: None)
+    monkeypatch.setattr(ab, "panes", lambda: [
+        {"handle": f"%{i}", "session": "mc-scan", "cwd": str(path), "at": now, "cmd": "agy", "title": "agy"}
+        for i, path in enumerate((target, sibling, repo.parent), 1)
+    ])
+    monkeypatch.setattr(ab.external, "by_worktree_safe", lambda paths: {})
+    probed = []
+
+    def status(pane, *args):
+        probed.append(pane["handle"])
+        return "agy", "working", False, False, False
+
+    monkeypatch.setattr(ab, "_pane_agent_status", status)
+    key = "mc-scan:%2"
+    run = {"start": (now - 10) * 1000, "active": now * 1000, "state": "working"}
+    stale_keys = {"mc-scan:%3", "mc-scan:%4"}  # one pane left its worktree, the other disappeared
+    ab._save_starts(dict.fromkeys({key, *stale_keys}, run["start"]))
+    ab._save_json_0600(ab.RUN_STARTS, dict.fromkeys({key, *stale_keys}, run))
+
+    rows, projects, terminals = greenlight._scan_inputs(str(alias))
+    assert {r["path"] for r in rows} == {str(repo), str(target)}
+    assert projects == {str(repo): ("github", "acme/widgets")}
+    assert [p["handle"] for p in terminals[str(target)]] == ["%1"]
+    assert probed == ["%1"]
+    starts, runs = ab._load_starts(), ab._load_run_starts()
+    assert starts[key] == run["start"] and runs[key] == run
+    assert stale_keys.isdisjoint(starts) and stale_keys.isdisjoint(runs)
+
+    _git(repo, "config", "extensions.worktreeConfig", "false")
+    rows, _, _ = greenlight._scan_inputs(str(target))
+    assert {r["path"] for r in rows} == {str(repo), str(target)}
+
+    _git(repo, "config", "extensions.worktreeConfig", "true")
+    rows, _, _ = greenlight._scan_inputs(str(target))
+    assert {r["path"] for r in rows} == {str(repo), str(target), str(sibling)}
+
+
+def test_workspace_scan_preserves_project_with_conditional_git_config(gl_home, tmp_path, monkeypatch):
+    import ade_basement as ab
+    import greenlight
+
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _init_repo(tmp_path / "repo").resolve()
+    target, sibling = repo.parent / "target", repo.parent / "z-sibling"
+    _git(repo, "worktree", "add", "-qb", "target", str(target))
+    _git(repo, "worktree", "add", "-qb", "sibling", str(sibling))
+    include = repo.parent / "sibling.gitconfig"
+    include.write_text("[remote \"origin\"]\n\turl = https://github.com/acme/sibling.git\n")
+    _git(repo, "config", "includeIf.onbranch:sibling.path", str(include))
+    _git(repo, "remote", "add", "origin", "https://github.com/acme/widgets.git")
+    monkeypatch.setattr(ab, "saved", lambda: [str(repo)])
+    monkeypatch.setattr(ab, "revive", lambda: None)
+    monkeypatch.setattr(ab, "panes", list)
+
+    _, full, _ = greenlight._scan_inputs()
+    _, scoped, _ = greenlight._scan_inputs(str(target))
+    assert scoped == full == {str(repo): ("github", "acme/sibling")}
+
+    empty_config = repo.parent / "empty.gitconfig"
+    empty_config.touch()
+    for config in ("", str(empty_config)):
+        monkeypatch.setenv("GIT_CONFIG", config)
+        assert greenlight._scan_inputs(str(target))[1] == full
+
+    monkeypatch.delenv("GIT_CONFIG")
+    broken = repo.parent / "broken.gitconfig"
+    broken.write_text("[\n")
+    list_paths = ab._repo_worktree_paths
+
+    def break_config_after_discovery(path):
+        paths = list_paths(path)
+        _git(repo, "config", "includeIf.onbranch:main.path", str(broken))
+        return paths
+
+    monkeypatch.setattr(ab, "_repo_worktree_paths", break_config_after_discovery)
+    assert greenlight._scan_inputs(str(target))[1] == full
+
+
 def test_decisions_cache_invalidation_isolation_and_thread_safety(gl_home, monkeypatch):
     import decisions
 

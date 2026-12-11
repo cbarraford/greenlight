@@ -962,20 +962,26 @@ def source_is_origin(project, iid, forge):
 
 def forge_refs(project, iid, forge):
     """Read the live source head, target name and target commit."""
-    out = _run(["gh", "pr", "view", str(iid), "-R", project, "--json", "headRefOid,baseRefName"] if forge == "github"
-               else ["glab", "mr", "view", str(iid), "-R", project, "-F", "json"], timeout=60)
+    if forge == "github":
+        owner, _, repo = project.partition("/")
+        # baseRefOid can survive a deleted branch. Read the live ref's target instead.
+        query = ("query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){"
+                 "pullRequest(number:$number){headRefOid baseRefName baseRef{target{oid}}}}}")
+        out = _run(["gh", "api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"repo={repo}",
+                    "-F", f"number={iid}"], timeout=60)
+        try:
+            payload = json.loads(out or "{}")
+            pr = payload["data"]["repository"]["pullRequest"]
+            if not payload.get("errors"):
+                return pr["headRefOid"], pr["baseRefName"], ((pr["baseRef"] or {}).get("target") or {}).get("oid")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            pass
+        return None
+    out = _run(["glab", "mr", "view", str(iid), "-R", project, "-F", "json"], timeout=60)
     try:
         d = json.loads(out or "")
     except ValueError:
         return None
-    if forge == "github":
-        target = d.get("baseRefName")
-        branch = _run(["gh", "api", f"repos/{project}/branches/{quote(target or '', safe='')}"], timeout=60) if target else None
-        try:
-            oid = (json.loads(branch or "").get("commit") or {}).get("sha")
-        except ValueError:
-            oid = None
-        return d.get("headRefOid"), target, oid
     target = d.get("target_branch")
     branch = _run(["glab", "api", f"projects/{quote(project, safe='')}/repository/branches/{quote(target or '', safe='')}"], timeout=60) if target else None
     try:
