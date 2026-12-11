@@ -1408,6 +1408,27 @@ def _extract_sid(d, prev_sid):
             or (d.get("id") if d.get("type") == "session" else None) or prev_sid)
 
 
+def _image_events(norm, engine, event, unread):
+    """Only accept an agy answer after a successful image read for each path in this attempt."""
+    if unread:
+        step = event.get("step_update") or {}
+        info = step.get("tool_info") or {}
+        # agy reports the path on DONE, not the pixels. Corrupt files produce ERROR even on a SUCCESS turn.
+        if (event.get("event") == "step_update" and step.get("step_type") == "tool" and step.get("state") == "DONE"
+                and (step.get("tool_name") or info.get("name")) in ("read_file", "view_file") and not info.get("error")):
+            args = info.get("parameters") or {}
+            path = args.get("Path") or args.get("AbsolutePath")
+            if isinstance(path, str):
+                unread.discard(os.path.normpath(os.path.join(DIR, path)))
+        if step.get("step_type") == "agent_response":
+            return []
+    events = getattr(norm, engine)(event)
+    for e in events:
+        if e["e"] == "done" and e["ok"] and (unread or (e["text"] or "").strip().replace("’", "'").startswith(attach.IMAGE_FAILURE)):
+            e.update(ok=False, text=attach.IMAGE_ERROR)
+    return events
+
+
 def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child):
     sid, private = None, set[str]()
     state = {"done": False, "failed_done": None}
@@ -1417,6 +1438,7 @@ def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child):
         emit(e="plan", done=0, total=0, title="", eta=None)
     norm.plan_t0, norm.plan_keys, norm.running = None, None, []
     hiding, needles = guard or watch_for_attachments()
+    unread = set(norm.images) if engine == "agy" else set()
     for line in p.stdout:
         TURN.setdefault("first", time.monotonic())  # the turn's first stream line: first_secs
         with scope_lock():
@@ -1432,7 +1454,7 @@ def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child):
         if not isinstance(d, dict):
             continue
         sid = _extract_sid(d, sid)
-        raw = getattr(norm, engine)(d)
+        raw = _image_events(norm, engine, d, unread) if norm.images else getattr(norm, engine)(d)
         _mask_attachment_events(raw, hiding, needles, private)
         evs = norm.phrase(norm.track(raw))  # track first, so its "Thinking" gets a phrase too
         if check and not norm.denials and any(e["e"] == "done" and e["ok"] and IGNORED.match(e["text"] or "") for e in evs):
@@ -1455,6 +1477,8 @@ def _finalize_run(p, sid, state, engine, norm, defer_done, stderr_buf):
         return sid, cli_error
     if not done and not p.returncode and state.get("input_closed"):
         return sid, "model closed its input before reading the prompt"
+    if not done and norm.images and not p.returncode:
+        return sid, cli_error or attach.IMAGE_ERROR
     if not done and not p.returncode:  # opencode has no final event: its clean exit is the done
         if sid:
             session(engine, sid)
@@ -2109,13 +2133,14 @@ def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
     text = request.message(key, seen, handoff)
     emit(e="start", engine=engine, model=model or "default")
     norm = Norm(request.verbose)
+    norm.images = attach.images(request.stored)
     TURN["norm"], norm.base = norm, codex_base(sid) if engine == "codex" and sid else (0, 0)
 
     def invoke(session_id, message, *, first=False):
         # An approval belongs to the first invocation only. No retry may replay it.
         try:
             cmd, payload = harness.argv(engine, message, model=model, effort=None if request.compact else effort,
-                                        sid=session_id, system=request.prompt, stream=True, images=attach.images(request.stored),
+                                        sid=session_id, system=request.prompt, stream=True, images=norm.images,
                                         allow=TURN.get("allow", ()) if first else (), settings=_chief_settings(engine))
             new_sid, err = run(cmd, engine, payload, norm, check=first and not request.compact, guard=request.guard, defer_done=True)
         except (ValueError, OSError) as exc:
@@ -2186,6 +2211,11 @@ def _run_chat_candidates(ordered, proactive, request):
         if why == "rate_limit":
             harness.record_limit(engine, err_text, model=model)
             ordered[idx + 1:], _ = harness.order_by_availability(ordered[idx + 1:])
+        if result.norm.images and not why and re.search(r"\b(images?|vision|multimodal)\b|attachments/", err_text, re.I):
+            if result.err == "model failed" and result.norm.pending_done is not None:
+                result.norm.pending_done["text"] = attach.IMAGE_ERROR
+            else:
+                result.err = attach.IMAGE_ERROR
         if not why or result.norm.denials or result.norm.shells or idx + 1 == len(ordered):
             return result
         _reset_stream_for_fallback(result.norm)

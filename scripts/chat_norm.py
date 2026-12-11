@@ -219,6 +219,7 @@ class Norm:
 
     def __init__(self, verbose=False):
         self.verbose = verbose
+        self.images: list[str] = []
         self.msg_t = None
         self.chars = 0
         self.out, self.msg_out = 0, 0
