@@ -26,7 +26,7 @@ def test_cron_due_matching():
     assert not auto.due("15,45 8-10 * 10 *", _parse_time("2026-10-23 11:45"))
 
 
-def test_execute_precheck_skip_and_claude_fallback(gl_home, monkeypatch):
+def test_execute_precheck_skip_and_claude_fallback(signed_in_agents, gl_home, monkeypatch):
     # a run: precheck skip, then claude hitting its limit falls back to codex
     auto.save({"x": {"schedule": "* * * * *", "prompt": "hi", "precheck": "exit 1"}})
     auto.execute("x")
@@ -65,7 +65,7 @@ def test_execute_precheck_failure_is_failed_not_skipped(gl_home, monkeypatch):
     assert len(pings) == 2 and "invalid_grant" in pings[0][0] and pings[0][1] == {"kind": "automation-failed"}
 
 
-def test_automation_uses_same_harness_fallback_after_model_quota(gl_home, monkeypatch):
+def test_automation_uses_same_harness_fallback_after_model_quota(signed_in_agents, gl_home, monkeypatch):
     monkeypatch.setitem(auto.CONFIG, "model_fallbacks", {"auto": ["gemini-3.8-flash-medium"]})
     auto.save({"job": {"schedule": "* * * * *", "prompt": "check", "model": "gemini-4-neon-high"}})
     models = []

@@ -3,6 +3,8 @@ import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(
 import os, tempfile; os.environ.update(GREENLIGHT_HOME=tempfile.mkdtemp(), GREENLIGHT_ME="octo", GREENLIGHT_TMUX_SOCKET=f"gl-test-{os.getpid()}", GREENLIGHT_USAGE="off")  # before greenlight: never the real ~/.greenlight, glab or usage APIs
 import dash
 
+dash.harness.unavailable = lambda name: None  # simulated launches, independent of local logins
+
 
 def row(owner="reviewers", step="approved", agent="done", action=""):
     return {"next": {"owner": owner, "step": step, "action": action}, "agent": {"state": agent}}

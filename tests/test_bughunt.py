@@ -550,7 +550,7 @@ def test_oracles_fuzz_soak_replay_and_matrix():
         shutil.rmtree(run_dir, ignore_errors=True)
 
 
-def test_agent_llm_vm_and_patcher_pipeline():
+def test_agent_llm_vm_and_patcher_pipeline(signed_in_agents):
     run_dir = Path(tempfile.mkdtemp(prefix="gl-agent-test-"))
     try:
         # Agent fallback on rate limit: claude hits usage limit -> falls back to codex
@@ -1202,7 +1202,7 @@ def test_sec7_and_infra_hardening_regressions(tmp_path):
 
 
 
-def test_phase0_auth_fallback_codex_sandbox_and_doctor(tmp_path, capsys):
+def test_phase0_auth_fallback_codex_sandbox_and_doctor(signed_in_agents, tmp_path, capsys):
     # 1. Auth-safe fallback: logged-out claude (rc=1, "Please run /login") falls back cleanly to codex
     with mock.patch.object(bughunt.harness, "order_by_availability", side_effect=lambda c: (list(c), {})), \
          mock.patch.object(bughunt.harness, "argv", side_effect=lambda eng, p, stream=False: ([eng, "-"], p)), \
@@ -1613,7 +1613,7 @@ def test_phase1_coverage_edge_cases(tmp_path, capsys):
         assert bughunt._probe_agent_auth("codex") == (False, "capped (cooldown)")
     codex_dir = tmp_path / "codex_home"
     codex_dir.mkdir()
-    (codex_dir / "auth.json").write_text("{}")
+    (codex_dir / "auth.json").write_text('{"tokens":{"access_token":"fixture"}}')
     with mock.patch.object(bughunt.harness, "installed", return_value=True), \
          mock.patch.object(bughunt.harness, "is_capped", return_value=None), \
          mock.patch.dict(os.environ, {"CODEX_HOME": str(codex_dir)}, clear=False):
@@ -2477,7 +2477,7 @@ def test_phase3_reaper_diag_telemetry_and_html_dossier(tmp_path):
     assert "engine" not in patch_ev and patch_ev["score"] == 4.5 and patch_ev["tier"] == "web"
 
 
-def test_phase3_review_mode_hardening_repro_isolation_and_disk_gate(tmp_path):
+def test_phase3_review_mode_hardening_repro_isolation_and_disk_gate(signed_in_agents, tmp_path):
     # 1. mode="review" strips write/bypass flags across ALL supported harnesses and rejects pi/unknown
     agy_clean = bughunt._augment_agent_cmd(
         "agy",

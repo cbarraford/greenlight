@@ -41,6 +41,7 @@ if str(HERE) not in sys.path:
 import audit  # noqa: E402
 import diag  # noqa: E402
 import harness  # noqa: E402
+from greenlight import DEFAULT_AGENTS  # noqa: E402
 import tryout  # noqa: E402
 import verify_grade  # noqa: E402
 
@@ -439,57 +440,28 @@ def build_track_b_context(
 # 2. Cross-model reviewer selection
 # ---------------------------------------------------------------------------
 
-def _is_harness_ready(eng: str) -> bool:
-    """Return True when harness `eng` is installed and appears authenticated."""
-    if eng not in harness.H or not harness.installed(eng):
-        return False
-    if eng == "codex":
-        auth_file = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")) / "auth.json"
-        return auth_file.is_file() or bool(os.environ.get("OPENAI_API_KEY"))
-    if eng == "claude":
-        if os.environ.get("ANTHROPIC_API_KEY"):
-            return True
-        return _probe_claude_auth(harness.binary("claude"))
-    return True
-
-
-def _probe_claude_auth(binary_path: str) -> bool:
-    try:
-        p = subprocess.run([binary_path, "auth", "status"], capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    stdout = (p.stdout or "").strip()
-    if stdout:
-        with contextlib.suppress(ValueError):
-            data = json.loads(stdout)
-            if isinstance(data, dict) and "loggedIn" in data:
-                return data["loggedIn"] is True
-    combined = f"{stdout}\n{p.stderr or ''}"
-    return p.returncode == 0 and not harness.is_unavailable_error(combined)
-
-
-def _reviewer_order(author_engine: str, agents: list[str] | None) -> list[str]:
+def _reviewer_order(author_engine: str, agents: list[str] | None) -> tuple[list[str], str]:
     """Keep independent reviewers ahead of the patch author's harness."""
     author = str(harness.canonical(author_engine or "claude")).strip().lower() or "claude"
     if agents is not None:
         raw_list = list(agents)
     else:
         cfg_agents = harness.CONFIG.get("agents") if isinstance(harness.CONFIG, dict) else None
-        raw_list = list(cfg_agents) if isinstance(cfg_agents, list) and cfg_agents else ["claude", "codex"]
+        raw_list = list(cfg_agents) if isinstance(cfg_agents, list) and cfg_agents else list(DEFAULT_AGENTS)
     candidates = list(dict.fromkeys(str(harness.canonical(a)).strip().lower() for a in raw_list if isinstance(a, str) and a.strip()))
-    preferred = "codex" if author == "claude" else ("claude" if author == "codex" else "")
-    others = [c for c in candidates if c != author]
-    if preferred in others:
-        others.remove(preferred)
-        others.insert(0, preferred)
-    return [*(cand for cand in others if _is_harness_ready(cand)), author]
+    return sorted(candidates, key=lambda c: c == author), author
+
+
+def _review_candidates(author_engine: str, agents: list[str] | None):
+    import bughunt  # noqa: PLC0415 - bughunt also uses this module
+    order, author = _reviewer_order(author_engine, agents)
+    return bughunt.agent_candidates(order, "review", author), author
 
 
 def pick_cross_model_reviewer(author_engine: str, agents: list[str] | None = None) -> tuple[str, bool]:
-    import bughunt  # noqa: PLC0415 - bughunt also uses this module
-    order = _reviewer_order(author_engine, agents)
-    reviewer = next((name for name, _, _ in bughunt.agent_candidates(order, "review")), order[-1])
-    return reviewer, reviewer != order[-1]
+    candidates, author = _review_candidates(author_engine, agents)
+    reviewer = candidates[0][0] if candidates else "none"
+    return reviewer, reviewer not in ("none", author)
 
 
 # ---------------------------------------------------------------------------
@@ -638,11 +610,11 @@ Respond with a single fenced ```review-json``` block:
 """
 
 
-def _call_runner_in_cwd(runner: Any, prompt: str, review_cwd: Path, reviewers: list[str]) -> Any:
+def _call_runner_in_cwd(runner: Any, prompt: str, review_cwd: Path, reviewers: list[str], author: str) -> Any:
     if runner is None:  # looked up at call time (no import cycle at load, and a mock of bughunt's runner applies)
         import importlib  # noqa: PLC0415
         return importlib.import_module("bughunt").run_agent_with_fallback(
-            prompt, cwd=review_cwd, timeout_mins=8, agents=reviewers, mode="review",
+            prompt, cwd=review_cwd, timeout_mins=8, agents=reviewers, mode="review", author=author,
         )
     try:
         sig = inspect.signature(runner)
@@ -657,6 +629,8 @@ def _call_runner_in_cwd(runner: Any, prompt: str, review_cwd: Path, reviewers: l
             kw["timeout_mins"] = 8
         if has_kw or "mode" in names:
             kw["mode"] = "review"
+        if "author" in names:
+            kw["author"] = author
         return runner(prompt, **kw)
     pos = [p for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)]
     if len(pos) <= 1:
@@ -666,10 +640,12 @@ def _call_runner_in_cwd(runner: Any, prompt: str, review_cwd: Path, reviewers: l
     return runner(prompt, review_cwd, reviewers[0])
 
 
-def _invoke_review_runner(runner: Any, prompt: str, reviewers: list[str]) -> tuple[Any, int, str]:
+def _invoke_review_runner(runner: Any, prompt: str, reviewers: list[str], author: str) -> tuple[Any, int, str]:
     """Run the reviewer strictly inside a fresh empty tempdir with `mode='review'` so live `wt_dir` cannot be mutated."""
+    if not reviewers:
+        return "", 1, "none"
     with tempfile.TemporaryDirectory(prefix="gl-bq-review-") as empty_dir:
-        raw = _call_runner_in_cwd(runner, prompt, Path(empty_dir), reviewers)
+        raw = _call_runner_in_cwd(runner, prompt, Path(empty_dir), reviewers, author)
     reviewer = reviewers[0]
     if isinstance(raw, tuple):
         if len(raw) >= 3:
@@ -787,8 +763,9 @@ def review_and_grade_patch(
     """Run audit contracts + fresh-context cross-model review and score via verify_grade.grade_bundle."""
     wt = Path(wt_dir)
     safe_base = _validate_git_ref(base_ref)
-    reviewers = _reviewer_order(author_engine, agents)
-    reviewer, cross_model = reviewers[0], len(reviewers) > 1
+    reviewers, author = _reviewer_order(author_engine, agents)
+    reviewer = reviewers[0] if reviewers else "none"
+    cross_model = reviewer not in ("none", author)
     diff_text = _git_stdout(wt, "diff", f"{safe_base}..HEAD", "--", timeout=30)
     touched = [line.strip() for line in _git_stdout(wt, "diff", "--name-only", f"{safe_base}..HEAD", "--", timeout=15).splitlines() if line.strip()]
     tier_info = verify_grade.classify_diff(touched)
@@ -807,8 +784,8 @@ def review_and_grade_patch(
         }
 
     prompt = _build_review_prompt(finding, diff_text, req_dims, wt_dir=wt)
-    raw_out, rc, actual_reviewer = _invoke_review_runner(runner, prompt, reviewers)
-    cross_model = harness.canonical(actual_reviewer) not in ("none", reviewers[-1])
+    raw_out, rc, actual_reviewer = _invoke_review_runner(runner, prompt, reviewers, author)
+    cross_model = harness.canonical(actual_reviewer) not in ("none", author)
     if rc == 0 and actual_reviewer == "agy" and isinstance(raw_out, str):
         unwrapped = harness.answer("agy", raw_out)
         if unwrapped or '"event"' in raw_out:
@@ -1473,6 +1450,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_pick = sub.add_parser("pick-reviewer", help="Pick cross-model reviewer harness")
     p_pick.add_argument("author_engine")
+    p_pick.add_argument("--all", action="store_true", help="List eligible reviewer models in launch order")
 
     p_reap = sub.add_parser("reap", help="Reap open Draft PRs whose regression tests pass on base")
     p_reap.add_argument("--repo", default=".")
@@ -1482,6 +1460,10 @@ def main(argv: list[str] | None = None) -> int:
 
     args = ap.parse_args(argv)
     if args.cmd == "pick-reviewer":
+        if args.all:
+            candidates, _ = _review_candidates(args.author_engine, None)
+            print(json.dumps([{"harness": h, "model": m, "effort": e} for h, m, e in candidates]))
+            return 0
         eng, cross = pick_cross_model_reviewer(args.author_engine)
         print(json.dumps({"reviewer": eng, "cross_model": cross}))
         return 0

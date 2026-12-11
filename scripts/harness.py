@@ -25,6 +25,7 @@ A model id picks its harness everywhere greenlight takes one (chat, automations,
 (say, agy's Claude-model quota out for days while its Gemini one is free), as a successful call would. A full window in
 usage.json isn't recorded, so it stays until its reset (the output says so); a model it doesn't cover still routes.
 """
+import contextlib
 import functools
 import json
 import os
@@ -392,6 +393,58 @@ def installed(name):
     return bins.is_executable(b) if os.sep in b else bool(shutil.which(b))
 
 
+def _probe_login(name: str) -> bool:
+    # A fallback probe also runs before the primary starts. Bound its cost, and
+    # keep all output private (login status can print part of an API key).
+    command = "login" if name == "codex" else "auth"
+    try:
+        p = subprocess.run([binary(name), command, "status"], capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return False
+    stdout = (p.stdout or "").strip()
+    if name == "codex":
+        return p.returncode == 0 and any(line.strip().lower().startswith("logged in") for line in (stdout, p.stderr or ""))
+    if stdout:
+        with contextlib.suppress(ValueError):
+            data = json.loads(stdout)
+            if isinstance(data, dict) and "loggedIn" in data:
+                return data["loggedIn"] is True
+    combined = f"{stdout}\n{p.stderr or ''}"
+    return p.returncode == 0 and not is_unavailable_error(combined)
+
+
+def _credentials(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _has_token(data: Any, *keys: str) -> bool:
+    return isinstance(data, dict) and any(isinstance(data.get(k), str) and data[k].strip() for k in keys)
+
+
+def unavailable(name: str) -> str | None:
+    """Local preflight, independent of model quota. Never start a paid turn to probe login."""
+    name = canonical(name)
+    if name not in H or not installed(name):
+        return "missing"
+    if name == "claude":
+        if not (os.environ.get("ANTHROPIC_API_KEY", "").strip() or os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
+                or _probe_login(name)):
+            return "auth"
+    elif name == "codex" and not os.environ.get("OPENAI_API_KEY", "").strip():
+        auth = _credentials(Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "auth.json")
+        if not (_has_token(auth, "OPENAI_API_KEY", "token") or _has_token(auth.get("tokens"), "access_token", "refresh_token")):
+            return None if _probe_login(name) else "auth"  # Codex can keep credentials in the OS keyring
+    elif name == "agy":
+        token = _credentials(Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").get("token")
+        if not _has_token(token, "access_token", "refresh_token"):
+            return "auth"
+    return None
+
+
 def _id(h, slug):
     return slug if harness_of(slug) == h else f"{h}:{slug}"
 
@@ -545,7 +598,7 @@ def fallback_chain(
         chain.append((fh, fm, fb_e if fb_e is not None else effort))
     if fallbacks is not None:
         return chain
-    configured = agents if agents is not None else [*(CONFIG.get("agents") or ("claude", "codex")), *(CONFIG.get("harnesses") or {}), default]
+    configured = agents if agents is not None else [*(CONFIG.get("agents") or greenlight.DEFAULT_AGENTS), *(CONFIG.get("harnesses") or {}), default]
     used = {h for h, _ in seen} | set(exclude)
     for raw_h in configured:
         fh = canonical(raw_h)
@@ -567,12 +620,25 @@ def order_by_availability(
     ready: list[Candidate] = []
     reasons: dict[Candidate, str] = {}
     for entry in chain:
-        why = is_capped(entry[0], entry[1], now=now)
+        why = is_capped(canonical(entry[0]), entry[1], now=now)
         if why:
             reasons[entry] = why
         else:
             ready.append(entry)
     return ready, reasons
+
+
+def eligible(chain: Sequence[Candidate], *, quota_checked: bool = False) -> tuple[list[Candidate], list[str]]:
+    """Filter a launch plan without losing model pins or probing a harness twice."""
+    ready, skipped = (list(chain), {}) if quota_checked else order_by_availability(chain)
+    checks = {h: unavailable(h) for h in dict.fromkeys(entry[0] for entry in ready)}
+    reasons = []
+    for entry in chain:
+        h, model, _ = entry
+        if why := skipped.get(entry) or checks.get(h):
+            diag.event("candidate_skip", harness=canonical(h) if canonical(h) in H else "unknown", reason=why)
+            reasons.append(f"{h}:{model} ({why})" if model else f"{h} ({why})")
+    return [entry for entry in ready if not checks[entry[0]]], reasons
 
 
 def available_fallbacks(chain: Sequence[Candidate]) -> list[Candidate]:

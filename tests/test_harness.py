@@ -596,7 +596,7 @@ def test_ask_reactive_multi_provider_and_proactive_fallback(harness_env, gl_home
     assert seen == ["claude"]
 
 
-def test_chat_and_decide_and_dash_fallback(harness_env, gl_home, monkeypatch):
+def test_chat_and_decide_and_dash_fallback(signed_in_agents, harness_env, gl_home, monkeypatch):
     import auto
     import chat
     import dash

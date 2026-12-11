@@ -64,10 +64,11 @@ except ImportError:
 harness: Any = None
 try:
     import harness as _harness  # noqa: E402
-    from greenlight import CONFIG, LIMIT_RE  # noqa: E402
+    from greenlight import CONFIG, DEFAULT_AGENTS, LIMIT_RE  # noqa: E402
     harness = _harness
 except Exception:  # pragma: no cover - allows standalone import in minimal envs
-    CONFIG = {"agents": ["claude", "codex"]}
+    DEFAULT_AGENTS = ("claude", "codex", "agy")
+    CONFIG = {"agents": list(DEFAULT_AGENTS)}
     LIMIT_RE = re.compile(r"rate.?limit|429|usage limit|limit reached", re.I)
 
 PR_LABEL = "nightly-bug-hunter"
@@ -2264,18 +2265,25 @@ def _augment_agent_cmd(
     return [*cmd, *extra]
 
 
-def agent_candidates(agents: list[str] | None, mode: str) -> list[tuple[str, str | None, str | None]]:
-    configured = agents or list(CONFIG.get("agents") or ["claude", "codex"])
+def agent_candidates(agents: list[str] | None, mode: str, author: str | None = None) -> list[tuple[str, str | None, str | None]]:
+    if agents == []:
+        return []
+    configured = agents or list(CONFIG.get("agents") or DEFAULT_AGENTS)
     if not hasattr(harness, "fallback_chain"):
         return [(e, None, None) for e in configured]
-    primary = configured[0]
+    primary = harness.canonical(configured[0])
     slot = "review" if mode == "review" else "bughunt"
     chain = harness.fallback_chain(primary, default=primary, slot=slot, allowed=agents, agents=agents)
-    if mode == "review" and agents and len(agents) > 1:
+    # The first entry names the harness alone. Surface its pins to lifecycle callers too.
+    if chain and chain[0] == (primary, None, None):
+        chain[0] = (primary, *harness.default_model_for(primary, slot))
+    if mode == "review" and author:
         # The patch author's harness is last even if review fallbacks list one of its models.
-        author = agents[-1]
         chain.sort(key=lambda entry: entry[0] == author)
-    return harness.available_fallbacks(chain)
+    eligible, skips = harness.eligible(chain)
+    for reason in skips:
+        print(f"Skipping {reason}", file=sys.stderr)
+    return eligible
 
 
 def _agent_fallback_why(out: str, rc: int) -> str | None:
@@ -2295,12 +2303,13 @@ def run_agent_with_fallback(
     agents: list[str] | None = None,
     mode: str = "default",
     add_dirs: list[Path] | None = None,
+    author: str | None = None,
 ) -> tuple[str, int, str]:
     """Run an agent prompt across configured harnesses, falling back on auth, missing binary, or usage limits."""
     if harness is None:
         return "harness module unavailable", 127, "none"
-    candidates = agent_candidates(agents, mode)
-    last_out, last_rc, last_eng = "All configured models are at their usage limits.", 1, "none"
+    candidates = agent_candidates(agents, mode, author)
+    last_out, last_rc, last_eng = "No eligible models. See candidate_skip diagnostics for login, installation and quota details.", 1, "none"
     use_tools = mode != "review"
     for idx, (eng, model, effort) in enumerate(candidates):
         last_eng = eng
@@ -4346,35 +4355,17 @@ def show_status(host: str | None = None, repo: str | None = None) -> int:
 
 def _probe_agent_auth(eng: str) -> tuple[bool, str]:
     """Check whether agent CLI `eng` is installed and appears logged in without spending tokens."""
-    if harness is None or not harness.installed(eng):
+    if harness is None:
         return False, "not installed"
-    capped = harness.is_capped(eng) if hasattr(harness, "is_capped") else None
-    if capped:
-        return False, f"capped ({capped})"
-    b = harness.binary(eng)
-    if eng == "codex":
-        auth_file = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")) / "auth.json"
-        if auth_file.is_file() or os.environ.get("OPENAI_API_KEY"):
-            return True, "installed+auth"
-        return False, "codex auth.json missing"
-    if eng == "claude":
-        try:
-            p = subprocess.run([b, "auth", "status"], capture_output=True, text=True, timeout=10)
-            stdout = (p.stdout or "").strip()
-            if stdout:
-                try:
-                    data = json.loads(stdout)
-                    if isinstance(data, dict) and "loggedIn" in data:
-                        return (True, "installed+auth") if data["loggedIn"] is True else (False, "logged out")
-                except ValueError:
-                    pass
-            out = f"{stdout}\n{p.stderr or ''}"
-            if p.returncode == 0 and not harness.is_unavailable_error(out):
-                return True, "installed+auth"
-            return False, "logged out"
-        except (OSError, subprocess.SubprocessError):
-            return False, "auth check failed"
-    return True, "installed"
+    eng = harness.canonical(eng)
+    if capped := harness.is_capped(eng):
+        # A model-specific hold need not prevent the nightly builder from running.
+        if not agent_candidates([eng], "bughunt"):
+            return False, f"capped ({capped})"
+        return True, "fallback model available"
+    if why := harness.unavailable(eng):
+        return False, "not installed" if why == "missing" else "logged out"
+    return True, "installed+auth" if eng in ("claude", "codex", "agy") else "installed"
 
 
 def _doctor_checks(repo_dir: Path = ROOT) -> list[dict[str, Any]]:
@@ -4414,7 +4405,7 @@ def _doctor_checks(repo_dir: Path = ROOT) -> list[dict[str, Any]]:
         "name": "playwright", "ok": pw_ok and cr_ok and wk_ok, "required": False,
         "detail": f"core={pw_ok} chromium={cr_ok} webkit={wk_ok}",
     })
-    configured = list(CONFIG.get("agents") or ["claude", "codex"])
+    configured = list(CONFIG.get("agents") or DEFAULT_AGENTS)
     agent_states = {eng: _probe_agent_auth(eng) for eng in configured}
     any_agent = any(ok for ok, _ in agent_states.values())
     agent_summary = ", ".join(f"{e}:{st}" for e, (_, st) in agent_states.items())
