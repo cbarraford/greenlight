@@ -456,7 +456,7 @@ class Norm:
             self.thread = d.get("thread_id") or self.thread
             return []
         if t in ("item.started", "item.updated", "item.completed"):
-            if t == "item.completed" and (it.get("status") in ("failed", "denied") or it.get("exit_code")):
+            if t == "item.completed" and it.get("status") in ("failed", "denied"):
                 self._codex_denial(it)
             return self._codex_item(t, it)
         if t == "error" and str(d.get("message") or "").startswith("Reconnecting"):
@@ -597,11 +597,11 @@ class Norm:
             raw = res.get("denied_actions")
             denied = [a if isinstance(a, dict) else {"action": "unknown"} for a in raw] if isinstance(raw, list) else []
             # The final summary often only names the action. Prefer the full denied step above.
-            recorded = {d["tool_name"] for d in self.denials}
+            recorded = {"Bash" if d["tool_name"] in ("command", "run_command") else d["tool_name"] for d in self.denials}
             for action in denied:
                 name = action.get("action")
                 tool = "Bash" if name in ("command", "run_command") else str(name)
-                if tool not in recorded or action.get("command") or action.get("parameters"):
+                if tool not in recorded:
                     self._agy_denied(action)
             ok = res.get("status") == "SUCCESS" and not denied
             reply = res.get("response") or self.text

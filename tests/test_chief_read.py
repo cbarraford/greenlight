@@ -22,11 +22,12 @@ def test_read_tool_stdio(gl_home, tmp_path):
     requests = [{"method": "initialize", "params": {"protocolVersion": "2025-06-18"}}, {"method": "tools/list"}]
     requests += [{"method": "tools/call", "params": {"name": "chief_read", "arguments": {"command": cmd}}} for cmd in commands]
     requests += [{"method": "unknown"}, {"method": "tools/call", "params": {"name": "chief_read"}}]
-    data = [json.dumps({"id": i, **req}) for i, req in enumerate(requests)]
+    data = ["{broken", "[]"] + [json.dumps({"id": i, **req}) for i, req in enumerate(requests)]
     proc = subprocess.run([sys.executable, chief_read.__file__, json.dumps([str(root)]), "[]"],
                           env=dict(os.environ, PATH=str(bin_dir) + ":" + os.environ["PATH"], GREENLIGHT_HOME=str(gl_home)),
                           input='{"method":"notifications/initialized"}\n' + "\n".join(data), text=True, capture_output=True, check=True)
     results = [json.loads(line) for line in proc.stdout.splitlines()]
+    assert results.pop(0)["error"]["code"] == -32700
     assert "tools" in results[0]["result"]["capabilities"] and str(root) in results[1]["result"]["tools"][0]["description"]
     assert [r["result"]["content"][0]["text"] for r in results[2:5]] == ["hello", "file\noutside", commands[2][3:] + " "]
     assert all(r["result"]["isError"] for r in results[5:-2]) and not (root / "edit").exists()
@@ -52,11 +53,12 @@ def test_scoped_read_results_and_paging(tmp_path, monkeypatch):
     transcript.symlink_to(tmp_path / "missing")
     assert chief_read.call(args, roots)["isError"]
     gh = tmp_path / "gh"
-    gh.write_text("#!/bin/sh\nexit 3\n")
+    gh.write_text("#!/bin/sh\necho unavailable >&2\nexit 3\n")
     gh.chmod(0o700)
     monkeypatch.setenv("PATH", str(tmp_path))
     failure = chief_read.call({"command": "gh pr list"}, roots)
     assert failure["isError"] and "structuredContent" not in failure
+    assert "unavailable" in failure["content"][0]["text"]
 
 
 def test_nested_exclusion_and_utf8_page(gl_home, tmp_path, monkeypatch):
@@ -77,3 +79,16 @@ def test_nested_exclusion_and_utf8_page(gl_home, tmp_path, monkeypatch):
     payload = ("x" * (chief_read.PAGE - 1) + "é").encode()
     assert chief_read.page(payload, 0).endswith("offset 31999]")
     assert chief_read.page(payload[31999:], 31999) == "é"
+
+
+def test_transcript_link_pinned_at_launch(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    logs = tmp_path / "archived"
+    logs.mkdir()
+    (logs / "turn").write_text("answer")
+    link = tmp_path / "sessions"
+    link.symlink_to(logs)
+    roots = chief_read.chief_perms.profile([])["permissions"]["additionalDirectories"]
+    assert str(logs.resolve()) in roots
+    link.unlink()
+    assert chief_read.call({"command": f"cat {logs.resolve()}/turn"}, roots)["content"][0]["text"] == "answer"

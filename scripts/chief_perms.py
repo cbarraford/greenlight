@@ -117,7 +117,8 @@ def profile(wts=None):
     wts, excluded = _workspace_dirs() if wts is None else (wts, [])
     wts = [w for w in wts if _safe_dir(w)]
     logs = [os.path.expanduser("~/.claude/projects"), os.path.join(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex"), "sessions")]
-    logs = [d for d in logs if _safe_dir(d) and os.path.isdir(d)]
+    # Pin the configured transcript destinations at launch. The reader refuses links below a root.
+    logs = [os.path.realpath(d) for d in logs if _safe_dir(d) and os.path.isdir(d) and _safe_dir(os.path.realpath(d))]
     dirs = list(dict.fromkeys(d for d in (SKILL, home(), *wts, *logs) if _safe_dir(d) and os.path.isdir(d)))
     allow = [r for r in (*_read_rules(wts), *load_always()) if valid_rule(r)]
     deny = _deny_rules(wts, logs) + [f"Read(/{wt}/**)" for wt in excluded]
