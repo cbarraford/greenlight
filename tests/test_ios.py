@@ -444,7 +444,17 @@ def test_ui_actions_snap_matrix_and_devices(gl_home, tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         ios.ui_action("appearance", ws, {"mode": "neon"})
 
-    snap = ios.snap_matrix(ws, variants=["light", "dark"], name="home")
+    import hook_relay
+    (gl_home / "config.json").write_text(json.dumps({"hook_relay": {"enabled": True}}))
+    monkeypatch.setenv("GREENLIGHT_WORKSPACE", str(ws))
+    monkeypatch.setenv("GREENLIGHT_SESSION", "mc-1234abcd")
+    relay_sock = hook_relay.listen()
+    assert relay_sock is not None
+    try:
+        snap = ios.snap_matrix(ws, variants=["light", "dark"], name="home")
+        assert [event["event"] for event in hook_relay.receive(relay_sock)] == ["artifact"]
+    finally:
+        hook_relay.close(relay_sock)
     assert snap["ok"] is True
     assert len(snap["shots"]) == 2
     ev_html = Path(snap["evidence"])

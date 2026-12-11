@@ -97,6 +97,13 @@ When greenlight itself misbehaves (a scan or automation failing, the app errorin
 Events are structured and hashed, never text: ask the user for names when you need them. `AGENTS.md` has the field guide
 and the privacy rules.
 
+If a Basement agent's permission prompt, question, or completion does not refresh its workspace promptly, follow
+[the lifecycle hook setup and smoke test](README.md#faster-agent-updates-with-lifecycle-hooks) on the host running that
+agent (the Mac for local sessions, the SSH host for remote ones). Check `hook_relay.enabled`, then run
+`python3 scripts/hook_setup.py status` and `python3 scripts/diag.py tail --kind relay -n 30` on that host. A `send` without
+`confirmed` means the live pane has not yet shown the prompt; no `send` points to a disabled hook, missing Codex `/hooks`
+trust, or a hook installed on the wrong host. Diagnostics contain hashed workspace IDs and event tokens, never hook input.
+
 When the user wants to report a bug in greenlight, write a one-line title and a short description of what they saw
 (no workspace, repo or MR names, paths or hosts: the issue is public), then preview it:
 `… diag.py report --title "<title>" --body-file - <<< "<description>"`. It prints the issue it would file on

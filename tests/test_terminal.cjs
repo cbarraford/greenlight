@@ -3754,6 +3754,26 @@ test("Basement Apple preview drawer opens via toolbar button and ⌘⇧I, runs a
   assert.match(await page.textContent("#preview"), /PulseApp/);
   assert.match(await page.textContent("#preview"), /SIGABRT/);
   assert.equal(await page.$$eval("#preview .pvshot img", imgs => imgs.length), 1);
+  const beforeArtifact = (await posts(page, "tree")).filter(m => m.op === "preview").length;
+  await page.evaluate(() => term.workspaces({...window.__T, pane_events: [{op: "preview", path: "/w/other-ws"}]}));
+  assert.equal((await posts(page, "tree")).filter(m => m.op === "preview").length, beforeArtifact,
+    "another workspace's artifact cannot refresh this preview");
+  await page.evaluate(() => term.workspaces({...window.__T, pane_events: [{op: "preview", path: "/w/fix-login"}]}));
+  const artifactRequests = (await posts(page, "tree")).filter(m => m.op === "preview");
+  assert.equal(artifactRequests.length, beforeArtifact + 1,
+    `artifact event refreshes the open workspace preview (${artifactRequests.length} vs ${beforeArtifact + 1})`);
+  assert.equal(JSON.parse(artifactRequests.at(-1).text).action, "status");
+  await page.evaluate(() => term.workspaces({...window.__T, pane_events: [
+    {op: "preview", path: "/w/fix-login"}, {op: "preview", path: "/w/fix-login"}]}));
+  assert.equal((await posts(page, "tree")).filter(m => m.op === "preview").length, beforeArtifact + 1,
+    "an edit burst waits for the in-flight preview");
+  await page.evaluate(uri => term.tree({op: "preview", ok: true, path: "/w/fix-login", platform: "ios", scheme: "PulseApp",
+    shots: [{label: "new-artifact", data_uri: uri}]}), tinyPng);
+  assert.match(await page.textContent("#preview"), /new-artifact/, "fresh preview response appears in the drawer");
+  assert.equal((await posts(page, "tree")).filter(m => m.op === "preview").length, beforeArtifact + 2,
+    "the burst schedules one final refresh");
+  await page.evaluate(uri => term.tree({op: "preview", ok: true, path: "/w/fix-login", platform: "ios", scheme: "PulseApp",
+    shots: [{label: "new-artifact", data_uri: uri}]}), tinyPng);
   await page.click("#preview .pva button:has-text('Capture')");
   assert.equal(await page.$eval("#preview .pva button", b => b.disabled), true, "action buttons disable while preview request is in flight");
   const cap = (await posts(page, "tree")).filter(m => m.op === "preview").pop();
@@ -3763,6 +3783,10 @@ test("Basement Apple preview drawer opens via toolbar button and ⌘⇧I, runs a
   assert.match(await page.textContent("#preview"), /PulseApp/);
   await page.click("#preview .pvh button[aria-label='Close preview']");
   assert.equal(await page.$eval("#preview", e => e.hidden), true, "close button shuts preview drawer");
+  const beforeClosed = (await posts(page, "tree")).filter(m => m.op === "preview").length;
+  await page.evaluate(() => term.workspaces({...window.__T, pane_events: [{op: "preview", path: "/w/fix-login"}]}));
+  assert.equal((await posts(page, "tree")).filter(m => m.op === "preview").length, beforeClosed,
+    "closed preview drawer ignores artifact events");
   await page.keyboard.press("Meta+Shift+I");
   assert.equal(await page.$eval("#preview", e => e.hidden), false, "⌘⇧I reopens preview drawer");
 });

@@ -73,6 +73,14 @@ def test_claude_interactive_sends_plain_text_questions_to_ask_tool(harness_env):
     assert flags[0] == "--settings" and harness.ask_hook("codex") == [] and harness.ask_hook("agy") == []
     cmd = json.loads(flags[1])["hooks"]["Stop"][0]["hooks"][0]["command"]
     assert cmd.endswith("agent_hook.py --claude-stop-ask || true") and Path(shlex.split(cmd)[1]).is_file(), cmd
+    hooks = json.loads(flags[1])["hooks"]
+    assert hooks["PreToolUse"][0]["matcher"] == "^AskUserQuestion$"
+    assert hooks["PostToolUse"][0]["matcher"] == "^(Edit|Write|MultiEdit|NotebookEdit)$"
+    assert any("--relay artifact" in h["command"] for h in hooks["PostToolUse"][0]["hooks"])
+    for event, token in (("SessionStart", "start"), ("UserPromptSubmit", "submit"),
+                         ("PermissionRequest", "permission"), ("PreToolUse", "question"),
+                         ("PostToolUse", "edit"), ("Stop", "stop")):
+        assert any(f"--relay {token}" in h["command"] for group in hooks[event] for h in group["hooks"])
     assert "--settings" not in harness.argv("claude", "x")[0]  # headless (chat.py) has no AskUserQuestion
 
 

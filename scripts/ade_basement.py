@@ -1040,7 +1040,9 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None):
     inner_cmd = f"cd -- {shlex.quote(abs_path)} || exit 1; " + shlex.join(argv)
     shell_cmd = "$SHELL -lic " + shlex.quote(inner_cmd) + "; exec $SHELL -l"
     env_flags: list[str] = []
-    env_map: dict[str, str] = {"GREENLIGHT_SESSION": s, "GREENLIGHT_TMUX_SOCKET": TMUX_SOCKET}
+    env_map: dict[str, str] = {"GREENLIGHT_SESSION": s, "GREENLIGHT_TMUX_SOCKET": TMUX_SOCKET,
+                               "GREENLIGHT_HOME": str(HOME),
+                               "GREENLIGHT_WORKSPACE": os.path.abspath(env_path or path)}
     with contextlib.suppress(Exception):
         import ios
 

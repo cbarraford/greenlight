@@ -19,6 +19,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import hook_relay
+
 ROOT = Path(__file__).resolve().parent.parent
 GIT_GLOBAL_VAL_FLAGS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
 GIT_SUB_VAL_FLAGS = {"-m", "--message", "-F", "--file", "-C", "--reuse-message", "-c", "--reedit-message",
@@ -264,7 +266,13 @@ def main(argv=None):
     group.add_argument("--claude-pre-bash", action="store_true")
     group.add_argument("--claude-post-edit", action="store_true")
     group.add_argument("--claude-stop-ask", action="store_true")
+    group.add_argument("--relay", choices=sorted(hook_relay.EVENTS))
     args = ap.parse_args(argv)
+    if args.relay:
+        # Relay hooks never inspect stdin: tool arguments, prompts and transcripts stay with the harness.
+        hook_relay.send(args.relay)
+        print("{}")  # Codex Stop requires a JSON object even when the hook has no decision.
+        return 0
     payload = _read_payload()
 
     if args.agy_pre_tool:

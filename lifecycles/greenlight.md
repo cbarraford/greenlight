@@ -30,7 +30,12 @@ Options: `automerge`
 
 ## Checklist
 
+- `scripts/hook_setup.py` (Codex relay hook deadlines): Install and reinstall the hooks, then exercise a real permission hook during a cold Simulator boot under load. Confirm it reaches the stream without a hook timeout, and record both the hook deadline and delivery time.
+
 - `scripts/chat.py`, `scripts/decisions.py` or `app/Sources/Core.swift` (menubar chat questions): Have two pending chat cards at once, including two with identical wording and a proactive second turn. Answer the older card first, then the newer, and reverse the order; check each card, the inbox, and `decisions.jsonl` keep the other question open, and that Chief receives the selected question's context. Repeat after focus or attachment text is prepended to a reply, dismiss the older identical card (including one saved before backend IDs were added), and close one card while another answer is in flight; each action must settle the exact backend question it selected.
+- `scripts/dash.py` lifecycle relay (`_relay_frame`): Confirm one permission prompt, let the pane return to working with no hook event, then trigger a second permission prompt in the same session. Both waiting transitions must enqueue a micro-tick; repeated hooks during one continuous wait must enqueue only once.
+- `scripts/hook_setup.py` Codex hook install/remove: Put a user command beside Greenlight's command in the same hook group. Reinstall and remove must preserve that user command and the group's matcher and metadata.
+- `scripts/hook_relay.py`, `scripts/harness.py`, `scripts/hook_setup.py`, `scripts/ios.py`, `scripts/macos_app.py`, `scripts/dash.py`, or `app/terminal.html` (an artifact refresh signal): Trace one edit from its installed harness hook or one successful screenshot capture through the relay, confirm the live session and workspace, and check the open App preview requests fresh screenshots only for that workspace. Test a closed drawer, a different workspace, and a burst of events. A token in the relay allowlist alone does not prove this path.
 
 - `scripts/chat.py` or the app's question controls: Mark a PR ready, let Chief offer to merge it in the same turn, and answer once. Repeat with a pushed head or changed target while Chief writes. Also merge it elsewhere into a post-merge step while Chief writes. Only Ready → Merge on the unchanged PR keeps an answerable confirmation across these transitions. Check the expired reply in chat, voice, and the notification banner.
 
@@ -112,6 +117,7 @@ Options: `automerge`
 - `app/Sources/FloorNavigator.swift` (the full-screen share: `joinShare`, `leaveShare`, `guestLook`, `mirrorBar`, or any look or state a guest or its host takes on while shared): Two full-screen floors on two monitors, each switching floors in turn, so a second share takes over a first whose guest is still on screen. After every way a share ends (the host leaving full screen, the guest's close, a floor switch, a hide with ⌃⌥M or ⌘⇧T, another share taking over), each former guest still up must have its own title bar, floors and close button, and each host its own bar and close button. `CoreTests.swift`'s "share taken over" check drives `joinShare` with real windows.
 
 - `app/Sources/UITest.swift` or `tests/test_uitest.py` (native WebKit wheel checks): Send a complete began/changed/ended wheel gesture with the pointer over a scrollable target, then assert both the wheel event and the resulting vertical or horizontal scroll position on the mini.
+- `scripts/hook_relay.py` (a relay socket under `GREENLIGHT_HOME`): Start a dashboard stream with a home path longer than macOS's Unix socket path limit, send a real hook event, and confirm the listener receives it. The opt-in config must still be read from that long home, and the short fallback directory must belong only to the current user.
 
 ## Local Checks
 

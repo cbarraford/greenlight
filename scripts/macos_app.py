@@ -666,6 +666,10 @@ def snap_windows(
     chosen = [v.strip().lower() for v in (variants or ["current"]) if v.strip()]
     extra = ["--variants", ",".join(chosen), "--name", name]
     if remote := _maybe_delegate_mac("snap", ws_path, mac_host, extra):
+        if remote.get("ok") and out_dir is None:
+            import hook_relay  # noqa: PLC0415
+
+            hook_relay.artifact_ready(ws_path)
         return remote
     root = Path(ios.canonical_ws_path(ws_path))
     info = inspect_project(root)
@@ -702,6 +706,10 @@ def snap_windows(
         {"ts": int(time.time()), "device": "macOS Desktop", "scheme": info["scheme"]},
         dest / "evidence.html",
     )
+    if out_dir is None:
+        import hook_relay  # noqa: PLC0415
+
+        hook_relay.artifact_ready(root)
     return {"ok": True, "window_id": wid, "shots": shots, "evidence": str(ev)}
 
 

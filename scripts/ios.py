@@ -1581,6 +1581,10 @@ def snap_matrix(
         *(["--no-status-bar"] if not status_bar else []),
     ]
     if remote := _maybe_delegate_mac("snap", ws_path, mac_host, extra):
+        if remote.get("ok") and out_dir is None:
+            import hook_relay  # noqa: PLC0415
+
+            hook_relay.artifact_ready(ws_path)
         return remote
     root = Path(ws_path).resolve()
     info = inspect_project(root)
@@ -1610,6 +1614,10 @@ def snap_matrix(
         {"ts": int(time.time()), "device": info["device"], "scheme": info["scheme"]},
         dest / "evidence.html",
     )
+    if out_dir is None:
+        import hook_relay  # noqa: PLC0415
+
+        hook_relay.artifact_ready(root)
     return {"ok": True, "udid": sim["udid"], "shots": shots, "evidence": str(html_path)}
 
 
