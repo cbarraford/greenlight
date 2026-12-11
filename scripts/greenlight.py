@@ -1531,7 +1531,7 @@ def verify_phase(verdict, stale, rnd, rec=None):
     return "verify"
 
 
-def verify_status(project, iid, head_sha):
+def verify_status(project, iid, head_sha, workspace=None):
     """The MR's verification at head_sha ({..receipt, stale, phase, max_rounds}), or None if it was never verified.
     A receipt for an older commit is stale: a pass no longer counts, and a fail's fix has landed for the verifier to check."""
     rec = verifications().get(f"{project}#{iid}")
@@ -1540,6 +1540,13 @@ def verify_status(project, iid, head_sha):
     sha, rnd = rec.get("sha"), int(rec.get("round") or 0)
     stale = bool(head_sha and sha and not (head_sha.startswith(sha) or sha.startswith(head_sha)))  # a short sha names its commit too
     out = {**rec, "stale": stale, "phase": verify_phase(rec.get("verdict"), stale, rnd, rec), "max_rounds": VERIFY_MAX_ROUNDS}
+    if workspace and out["phase"] == "pass":
+        import lifestage  # noqa: PLC0415
+        import verify_grade  # noqa: PLC0415
+
+        pins = (lifestage.scenarios_for(workspace) or {}).get("items", ())
+        if pins and any(verify_grade.scenario_outcomes(pins, rec.get("scenarios"), sha)):
+            out.update(phase="verify", pins_changed=True)
     if out["phase"] == "fix" and (fs := rec.get("fs_triage") or {}).get("provable"):
         out["unproven"] = fs["provable"]  # the builder's brief: only the gaps it can prove (the rest stay on the receipt for the user)
     return out
@@ -1650,18 +1657,19 @@ def _note_line(x):
 
 def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, screenshots,
                       scores, gates, tier, runner, scenarios, telemetry, comparisons, provider,
-                      required_gates=None, docs_fasttrack=False):
+                      required_gates=None, docs_fasttrack=False, required_scenarios=(), revision_verified=True):
     """Build a normalized verification receipt. Every pass is graded (all required scores and gates, no blocking
     defect); only a fail or uncertain with no scores or gates is kept as given."""
     import verify_grade
     defs = [t for d in defects if (t := _note_line(d))]
     unp = [t for u in unproven if (t := _note_line(u))]
     shots = [s.strip() for s in screenshots if s and s.strip()]
-    graded = bool(scores or gates or verdict in ("auto", "pass"))
+    graded = bool(scores or gates or required_scenarios or scenarios or verdict in ("auto", "pass"))
     grade = None
     final_verdict = verdict
     grading = {"scores": scores, "gates": gates, "defects": defs, "tier": tier, "config": CONFIG, "strict_unproven": True,
-               "required_gates": required_gates, "docs_fasttrack": docs_fasttrack}
+               "required_gates": required_gates, "docs_fasttrack": docs_fasttrack,
+               "required_scenarios": required_scenarios, "scenarios": scenarios, "sha": sha, "revision_verified": revision_verified}
     if graded:
         grade = verify_grade.evaluate_grade(unproven=unp, requested_verdict=verdict, **grading)
         if provider:
@@ -1690,7 +1698,8 @@ def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, 
         rec["waived"] = waived
     if grade:
         rec["grade"] = {k: grade[k] for k in ("average", "min_score", "lowest_dim", "computed_verdict",
-                                              "failed_gates", "below_floor", "missing_dims", "missing_gates", "thresholds", "reason")
+                                              "failed_gates", "below_floor", "missing_dims", "missing_gates", "thresholds", "reason",
+                                              "required_scenarios", "failed_scenarios", "missing_scenarios")
                         if k in grade}
         if grade.get("provider"):
             rec["grade"]["provider"] = grade["provider"]
@@ -1706,6 +1715,8 @@ def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, 
         rec["runner"] = str(runner)
     if scenarios:
         rec["scenarios"] = list(scenarios)
+    if not revision_verified:
+        rec["revision_verified"] = False
     if telemetry:
         rec["telemetry"] = dict(telemetry)
     if comparisons:
@@ -1765,9 +1776,19 @@ def _trigger_verify_microtick(project, iid, workspace="", spawn=True, reason="ve
         return False
 
 
+def _verification_pins(project, iid, workspace):
+    import lifestage  # noqa: PLC0415
+
+    row = _mr_row(project, iid)
+    candidates = [row]
+    if workspace:
+        candidates.append({"path": workspace})
+    return [name for r in candidates for name in (lifestage.scenarios_for(r) or {}).get("items", ())]
+
+
 def verify_record(project, iid, verdict, sha="", summary="", evidence="", defects=(), unproven=(), screenshots=(),
                   scores=None, gates=None, tier="", runner="", scenarios=(), telemetry=None, comparisons=(), provider="",
-                  workspace="", trigger_microtick=True, required_gates=None, docs_fasttrack=False):
+                  workspace="", trigger_microtick=True, required_gates=None, docs_fasttrack=False, required_scenarios=(), revision_verified=True):
     """Record a verifier's verdict on project#iid at sha (reset: forget it; auto: compute from rubric grade).
     A fail or uncertain after one counts a round; a pass starts over; a verdict on the commit the last one checked
     replaces it in the same round. Without --evidence, an HTML dossier is written for it. Returns the stored record (None on reset).
@@ -1783,9 +1804,11 @@ def verify_record(project, iid, verdict, sha="", summary="", evidence="", defect
             raise ValueError(f"{f} is unreadable: fix or move it, then record again")
         prev, rec = vs.pop(key, None) or {}, None
         if verdict != "reset":
+            pins = [*(required_scenarios or ()), *_verification_pins(project, iid, workspace)]
             rec = _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, screenshots,
                                     scores, gates, tier, runner, scenarios, telemetry, comparisons, provider,
-                                    required_gates=required_gates, docs_fasttrack=docs_fasttrack)
+                                    required_gates=required_gates, docs_fasttrack=docs_fasttrack,
+                                    required_scenarios=pins, revision_verified=revision_verified)
             rec["evidence"] = rec["evidence"] or verify_html(project, iid, rec)
             # the last 10 earlier verdicts on this MR, newest first, as [sha, ts]: a verifier sent there before its verdict moved its loop on (ws_state.moved_on)
             rec["checked"] = [c for c in [[prev.get("sha"), prev.get("ts") or 0], *(prev.get("checked") or [])] if c[0] and c[0] != rec["sha"]][:10]
@@ -1809,7 +1832,7 @@ def _load_grade_file(path_str):
     return data
 
 
-_GRADE_LISTS = ("gates", "required_gates", "defects", "unproven", "screenshots", "scenarios", "comparisons")
+_GRADE_LISTS = ("gates", "required_gates", "required_scenarios", "defects", "unproven", "screenshots", "scenarios", "comparisons")
 
 
 def _load_grade_files(paths):
@@ -1824,6 +1847,8 @@ def _load_grade_files(paths):
         for k, v in data.items():
             if k in _GRADE_LISTS and isinstance(v, list):
                 out[k] = [*(out.get(k) or ()), *v]
+            elif k == "revision_verified" and v is not True:
+                out[k] = False
             elif k == "tier":
                 out[k] = verify_grade.stricter_tier(out.get(k), v)
             elif k == "sha" and v is not None and str(v).strip():
@@ -1952,6 +1977,8 @@ def verify_cli(args):
         provider=str(gf.get("provider") or ""),
         workspace=a.workspace,
         required_gates=required,
+        required_scenarios=gf.get("required_scenarios") or (),
+        revision_verified=gf.get("revision_verified", True) is True,
     )
     print(json.dumps(rec or {"reset": f"{a.project}#{a.iid}"}, indent=1))
 
@@ -2677,14 +2704,16 @@ def _check_custom(step, mr, ws):
     return own or "me", f"{name}: {req} Sign it off?", ["python3", str(HERE / "greenlight.py"), "signoff", proj, ref_id, step]
 
 
-def _check_verify(proj, mr):
+def _check_verify(proj, mr, workspace=None):
     """The built-in `verified` step: a fresh verifier's SHA-pinned pass on the head commit. A fail goes back to the builder, then to a
     fresh verifier once a fix lands, up to VERIFY_MAX_ROUNDS; then (or on uncertain) to the user."""
-    v = verify_status(proj, mr["iid"], mr.get("sha"))
+    v = verify_status(proj, mr["iid"], mr.get("sha"), workspace)
     if not v:
         return "agent", "Verify changes end to end (fresh verifier)", None
     if v["phase"] == "pass":
         return None
+    if v.get("pins_changed"):
+        return "agent", "Verify required scenarios (fresh verifier)", None
     grade = v.get("grade") if isinstance(v.get("grade"), dict) else {}
     gtag = f" [grade {grade['average']:.2f}/5]" if isinstance(grade.get("average"), (int, float)) else ""
     why = v.get("summary") or grade.get("reason") or (v.get("defects") or ["see the verification evidence"])[0]
@@ -2720,7 +2749,7 @@ def check(step, mr, ws, milestone):
     if step == "no_conflicts":
         return ("agent", "Rebase Branch (merge conflicts)", None) if mr["has_conflicts"] else None
     if step == "verified":
-        return _check_verify(proj, mr)
+        return _check_verify(proj, mr, ws)
     if step == "review_bot":
         bot = repo_bot(proj)
         if not bot:
@@ -3904,7 +3933,7 @@ def mr_summary(r, mr):
         "todo_threads": [thread_line(d) for d in unresolved(mr) if awaiting_me(d)][:40],
         "failed_jobs": mr.get("_failed_jobs", [])[:40],  # the Resolve threads / Fix CI prompts' {threads} / {failed_jobs}
         "threads_total": sum(1 for d in mr.get("_discussions", []) if d["notes"] and d["notes"][0].get("resolvable")),
-        "verify": verify_status(r["project"], mr["iid"], mr.get("sha"))}
+        "verify": verify_status(r["project"], mr["iid"], mr.get("sha"), r)}
 
 
 class RowScanner:

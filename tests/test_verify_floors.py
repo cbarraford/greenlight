@@ -588,3 +588,70 @@ def test_a_subdirectory_or_an_off_commit_workspace_still_reads_the_repos_targets
     git("worktree", "add", "-q", "--detach", str(other), "origin/main")  # --workspace at another commit; cwd is at the sha
     assert vg.repo_make_targets(other) != set(want)
     assert greenlight._diff_plan("acme/r", "1", sha, str(other))["make_targets"] == want
+
+
+@pytest.mark.parametrize(("outcome", "revision", "expected"), [
+    (True, "current", "pass"),
+    (False, "current", "fail"),
+    (None, "current", "uncertain"),
+    ("skipped", "current", "uncertain"),
+    ("missing", "current", "uncertain"),
+    (True, "other", "uncertain"),
+])
+def test_required_scenarios_in_bundle_and_receipt(gl_home, tmp_path, outcome, revision, expected):
+    import lifestage
+
+    wt, _, commit = _repo(tmp_path)
+    sha = commit("scripts/x.py", "python change")
+    name = "Cancel preserves the draft"
+    lifestage.scenarios_save(wt, [name])
+    results = [] if outcome == "missing" else [
+        {"name": name, "ok": outcome, "sha": sha if revision == "current" else "f" * 40,
+         "note": "Checked the draft after cancelling"},
+    ]
+    bundle = {"sha": sha, "tier": "python", "gates": PY_GATES, "scores": SCORES,
+              "required_scenarios": [name], "scenarios": results}
+    assert vg.grade_bundle(bundle)["verdict"] == expected
+    receipt = _record(wt, sha, {k: v for k, v in bundle.items() if k != "required_scenarios"}, gl_home)
+    assert receipt["verdict"] == expected
+    assert receipt.get("scenarios", []) == results
+    if expected == "uncertain":
+        assert not greenlight.fs_acceptable(receipt)
+        assert greenlight._check_verify("acme/d", {"iid": 1, "sha": sha}) is not None
+
+
+
+def test_dirty_tryout_pass_cannot_verify_the_commit(gl_home, tmp_path):
+    import tryout
+
+    wt, _, commit = _repo(tmp_path)
+    (wt / "Makefile").write_text("lint:\n\t@true\ntest-py:\n\t@grep -qx passing scripts/fixture.py\n")
+    sha = commit("scripts/fixture.py", "test-py fails on this commit")
+    opts = {"cwd": wt, "host": "local", "use_cache": False, "require": True}
+    clean = tryout.run_tryout(**opts, out_dir=str(gl_home / "clean"))
+    assert not clean["ok"] and clean["revision_verified"] and clean["sha"] == sha
+    (wt / "scripts" / "fixture.py").write_text("passing\n")
+    dirty = tryout.run_tryout(**opts, out_dir=str(gl_home / "dirty"))
+    assert dirty["ok"] and dirty["sha"] == sha and dirty["tree"] != clean["tree"]
+    assert dirty["revision_verified"] is False
+    receipt = _record(wt, sha, json.loads(Path(dirty["bundle_path"]).read_text()), gl_home)
+    assert receipt["verdict"] == "uncertain" and not greenlight.fs_acceptable(receipt)
+
+
+
+def test_new_pin_requires_reverification_on_the_same_head(gl_home, tmp_path):
+    import lifestage
+
+    wt, _, commit = _repo(tmp_path)
+    sha = commit("scripts/x.py", "python change")
+    bundle = {"sha": sha, "tier": "python", "gates": PY_GATES, "scores": SCORES}
+    assert _record(wt, sha, bundle, gl_home)["verdict"] == "pass"
+    workspace = {"path": str(wt), "project": "acme/d", "forge": "github"}
+    mr = {"iid": 1, "sha": sha}
+    assert greenlight.check("verified", mr, workspace, None) is None
+
+    lifestage.scenarios_save(wt, ["Cancel keeps the draft"])
+    assert greenlight.check("verified", mr, workspace, None) == ("agent", "Verify required scenarios (fresh verifier)", None)
+    bundle["scenarios"] = [{"name": "Cancel keeps the draft", "sha": sha, "ok": True, "note": "Draft remained after cancel"}]
+    assert _record(wt, sha, bundle, gl_home)["verdict"] == "pass"
+    assert greenlight.check("verified", mr, workspace, None) is None

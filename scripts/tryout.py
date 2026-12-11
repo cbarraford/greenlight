@@ -979,11 +979,20 @@ def exec_local(
 
 # ---- Remote SSH sync, doctor, GC, and artifact pull ----
 
+def _sync_file(root: Path, rel: Path) -> bool:
+    path = root / rel
+    if not path.is_file():
+        return False
+    if not path.is_symlink():
+        return True
+    return not Path(os.readlink(path)).is_absolute() and path.resolve().is_relative_to(root)
+
+
 def _collect_sync_files(root: Path) -> list[Path]:
     p = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
                        capture_output=True, text=True, timeout=30)
     if p.returncode == 0 and p.stdout:
-        return [Path(r) for r in p.stdout.split("\0") if r and (root / r).is_file() and not (root / r).is_symlink()]
+        return [Path(r) for r in p.stdout.split("\0") if r and _sync_file(root, Path(r))]
     out: list[Path] = []
     for dp, dirs, names in os.walk(root):
         rel = Path(dp).relative_to(root)
@@ -1001,9 +1010,8 @@ def _tar_bytes(root: Path, files: list[Path]) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         for rel in files:
-            fp = root / rel
-            if fp.is_file():
-                tf.add(fp, arcname=str(rel))
+            if _sync_file(root, rel):
+                tf.add(root / rel, arcname=str(rel))
     return buf.getvalue()
 
 
@@ -1021,13 +1029,17 @@ def sync_to_remote(host: str, ws_path: str | Path, run_id: str, remote_root: str
     t0 = time.monotonic()
     with diag.span("tryout", op="sync"):
         files = _collect_sync_files(root)
+        tracked = subprocess.run(["git", "-C", str(root), "ls-files", "--cached", "-z"],
+                                 capture_output=True, text=True, timeout=30)
+        complete = tracked.returncode == 0 and {Path(f) for f in tracked.stdout.split("\0") if f} <= set(files)
         # ponytail: a full tar each run (~1 s on the LAN); rsync never ran (mini's openrsync rejects --protect-args)
         up = _ssh_run(h, f"mkdir -p {tree_sh} && tar -xzf - -C {tree_sh} && cd {tree_sh} && pwd", timeout=300,
                       input_bytes=_tar_bytes(root, files))
         lines = up.stdout.decode(errors="replace").strip().splitlines()
         if up.returncode != 0 or not lines:
             return {"ok": False, "error": (up.stderr or up.stdout).decode(errors="replace").strip()[:300] or "remote unpack failed"}
-        return {"ok": True, "method": "tar", "files": len(files), "remote_path": lines[-1], "secs": round(time.monotonic() - t0, 2)}
+        return {"ok": True, "method": "tar", "files": len(files), "remote_path": lines[-1],
+                "complete": complete, "secs": round(time.monotonic() - t0, 2)}
 
 
 def _run_id(root: Path) -> str:
@@ -1171,7 +1183,7 @@ def _tree_and_base(cwd: Path, base: str) -> tuple[str | None, str]:
 
 def _gate_cache_path(tree_hash: str, base_sha: str, gate: str) -> Path:
     cmd_s = shlex.join(GATE_CMDS.get(gate) or [gate])
-    digest = hashlib.sha256("\0".join((tree_hash, base_sha, gate, cmd_s)).encode()).hexdigest()[:24]
+    digest = hashlib.sha256("\0".join(("2", tree_hash, base_sha, gate, cmd_s)).encode()).hexdigest()[:24]
     return _gate_cache_dir() / f"gate-{digest}.json"
 
 
@@ -1462,6 +1474,8 @@ def _record_tryout_result(record_target: str, sha: str, tier: str, chosen_host: 
         scenarios=src.get("scenarios") or (), telemetry=src.get("telemetry"),
         comparisons=src.get("comparisons") or (), provider=str(src.get("provider") or ""),
         workspace=workspace, required_gates=src.get("required_gates") or bundle.get("required_gates"),
+        required_scenarios=bundle.get("required_scenarios") or (),
+        revision_verified=bundle.get("revision_verified", True) is True,
         docs_fasttrack=bool(grade_rep and grade_rep.get("docs_fasttrack") is True),  # grade_bundle's own, in this process
     )
 
@@ -1590,6 +1604,43 @@ def _merge_cached_into_bundle(
     return bundle
 
 
+def _named_local_checks(root: Path, gates: list[str], host: str, record_target: str) -> list[dict[str, Any]]:
+    names = [g for g in gates if g not in GATE_CMDS]
+    if not names:
+        return []
+    import audit  # noqa: PLC0415
+    import local_gates  # noqa: PLC0415
+
+    row = audit.row_for(root) or {}
+    project = row.get("project") or record_target.partition("#")[0]
+    info = local_gates.declared(project, root)
+    if info["invalid"]:
+        raise ValueError("invalid trusted Local Checks declaration")
+    by_name = {g["name"]: g for g in info["gates"]}
+    unknown = [g for g in names if g not in by_name]
+    if unknown:
+        raise ValueError(f"unknown gate: {', '.join(unknown)}")
+    if host and host != "local":
+        raise ValueError("explicit Local Checks run on the workspace host; use --host local")
+    return [by_name[g] for g in names]
+
+
+def _append_local_checks(bundle, root, checks, sha, base, budget):
+    import local_gates  # noqa: PLC0415
+
+    result = local_gates.run(root, phase="verify", target=base.removeprefix("origin/"), sha=sha, gates=checks, budget=budget)
+    ran = [{"name": r["name"], "ok": r["result"] == "pass", "detail": r["result"],
+            "rc": r["rc"], "secs": r.get("secs", 0), "cached": r["cached"]} for r in result["ran"]]
+    absent = [g["name"] for g in checks if not any(r["name"] == g["name"] for r in ran)]
+    bundle["gates"] = [*(bundle.get("gates") or ()), *ran]
+    bundle["local_checks"] = result["outcomes"]
+    if bundle.get("runner") == "cache":
+        bundle["runner"] = "local"
+    if absent:
+        bundle["unproven"] = [*(bundle.get("unproven") or ()), *[f"Local Check `{name}` did not run" for name in absent]]
+    bundle["ok"] = bool(bundle.get("ok") and result["complete"] and not absent)
+
+
 def run_tryout(
     cwd: str | Path = ".",
     host: str = "",
@@ -1617,14 +1668,19 @@ def run_tryout(
     gates = list(gates_override) if gates_override is not None else list(plan["required_gates"])
     if want_fuzz and "bughunt-fuzz" not in gates:
         gates.append("bughunt-fuzz")
+    local_checks = _named_local_checks(root, gates, host, record_target)
+    built_in = [g for g in gates if g in GATE_CMDS]
+    deadline = time.monotonic() + budget_secs if budget_secs is not None else None
     sha = plan["sha"] or "working"
     local_out = Path(out_dir).expanduser().resolve() if out_dir else (gl_home() / "verify" / "tryout" / f"{workspace_slug(root)}-{sha[:10]}")
     local_out.mkdir(parents=True, exist_ok=True)
     remote_root = str(cfg.get("remote_root") or DEFAULT_REMOTE_ROOT)
     eff_reuse_ci = bool(cfg.get("reuse_ci", False)) if reuse_ci is None else bool(reuse_ci)
     eff_fail_fast = bool(cfg.get("fail_fast", True)) if fail_fast is None else bool(fail_fast)
-    tree_hash, base_sha = _tree_and_base(root, base) if use_cache else (None, "")
-    cached_map, pending = _resolve_cached_gates(root, sha, gates, tree_hash, base_sha, use_cache, eff_reuse_ci, cfg)
+    tree_hash, base_sha = _tree_and_base(root, base)
+    committed = lifestage.committed_tree(root, sha)
+    cached_map, pending = _resolve_cached_gates(root, sha, built_in, tree_hash, base_sha, use_cache,
+                                               eff_reuse_ci and bool(committed and tree_hash == committed), cfg)
     chosen_host = _pick_run_host(host, plan, cfg, gates_override, pending, want_screenshots, False)
     had_mac_gates = any(g in MAC_ONLY_GATES for g in gates)
 
@@ -1634,22 +1690,33 @@ def run_tryout(
             gates_override, False, want_screenshots, eff_fail_fast,
             had_mac_gates=had_mac_gates, budget_secs=budget_secs,
         )
-    if use_cache and tree_hash:
+    after_tree, after_base = _tree_and_base(root, base)
+    unchanged = bool(tree_hash and (tree_hash, base_sha) == (after_tree, after_base) and _git_head(root) == sha)
+    sync_complete = (bundle.get("telemetry") or {}).get("sync_complete") is not False
+    if use_cache and unchanged and tree_hash and sync_complete:
         for res in bundle.get("gates") or ():
             if isinstance(res, dict):
                 gate_cache_store(tree_hash, base_sha, res)
-    bundle = _merge_cached_into_bundle(bundle, gates, cached_map)
+    bundle = _merge_cached_into_bundle(bundle, built_in, cached_map)
+    if local_checks:
+        remaining = max(0.0, deadline - time.monotonic()) if deadline is not None else None
+        _append_local_checks(bundle, root, local_checks, sha, base, remaining)
+        unchanged = unchanged and _tree_and_base(root, base) == (tree_hash, base_sha) and _git_head(root) == sha
     if require:
         _require_gates(bundle, gates, want_screenshots=want_screenshots)
-    bundle["required_gates"] = list(plan["required_gates"])  # the diff's own, never --gates': a verdict must cover these
+    bundle["required_gates"] = [*plan["required_gates"], *(g["name"] for g in local_checks)]
 
     bundle["goal"] = goal
     bundle["sha"] = sha
+    bundle["revision_verified"] = bool(unchanged and tree_hash == committed and sync_complete)
+    bundle["tree"] = tree_hash
     bundle["diff_files"] = plan["files"]
     if "pure_docs" in plan:
         bundle["pure_docs"] = bool(plan["pure_docs"])
     if "file_count" in plan:
         bundle["file_count"] = int(plan["file_count"])
+    if plan["scenarios"]:
+        bundle["required_scenarios"] = plan["scenarios"]
     if plan["scenarios"] and not bundle.get("scenarios"):
         bundle["scenarios"] = [{"name": s, "ok": None, "note": "pinned scenario"} for s in plan["scenarios"]]
     if compare_base:
@@ -1732,6 +1799,7 @@ def _run_remote_tryout(
         res = {"ok": False, "error": (err or raw)[:300] or "remote tryout returned non-JSON"}
     if not isinstance(res.get("telemetry"), dict):
         res["telemetry"] = {}
+    res["telemetry"]["sync_complete"] = synced.get("complete")
     if not isinstance(res.get("gates"), list):
         res["gates"] = []
     if p.returncode == 124 and eff_budget is not None:

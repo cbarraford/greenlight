@@ -445,6 +445,7 @@ def test_host_metrics_conflict_radar_lifestage_local_gates_harness_dwim(gl_home,
     assert host_metrics.load_thresholds()["cpu_warn_pct"] == 66.0
     monkeypatch.setattr(host_metrics, "_collect_cpu", lambda s, n, t: {"pct": 10.0, "load1": 0.5, "cores": 4, "level": "ok"})
     monkeypatch.setattr(host_metrics, "_collect_mem_swap", lambda s, t: ({"used_gb": 4.0, "total_gb": 16.0, "pct": 25.0, "level": "ok"}, None))
+    monkeypatch.setattr(host_metrics, "_collect_disk", lambda p, t: {"pct": 50.0, "free_gb": 100.0, "level": "ok"})
     with ThreadPoolExecutor(max_workers=4) as ex:
         samples = list(ex.map(lambda _: host_metrics.collect(), range(8)))
     assert all(s["level"] == "ok" for s in samples)

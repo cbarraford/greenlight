@@ -340,7 +340,7 @@ def normalize_gates(raw: Any) -> list[dict[str, Any]]:
     for g in raw:
         if not isinstance(g, dict) or not str(g.get("name") or "").strip():
             continue
-        item: dict[str, Any] = {"name": str(g["name"]).strip()[:64], "ok": bool(g.get("ok"))}
+        item: dict[str, Any] = {"name": str(g["name"]).strip()[:64], "ok": g.get("ok") is True}
         if g.get("secs") is not None:
             item["secs"] = round(float(g["secs"]), 2)
         if g.get("detail"):
@@ -371,6 +371,36 @@ def _computed_verdict(failed_gates, below_floor, blocking, unp, strict_unproven,
     return "pass", (f"grade {avg:.2f}/5 (all gates green)" if avg is not None else "all hard gates green (docs fast-track)")
 
 
+def required_scenario_names(required, scenarios) -> list[str]:
+    """Keep pins declared by the runner, including placeholders from older bundles."""
+    required = required if isinstance(required, list | tuple) else ()
+    scenarios = scenarios if isinstance(scenarios, list | tuple) else ()
+    legacy = (r.get("name") for r in scenarios if isinstance(r, dict)
+              and (r.get("required") is True or r.get("note") == "pinned scenario"))
+    return list(dict.fromkeys(name for name in (*required, *legacy) if isinstance(name, str) and name.strip()))
+
+
+def scenario_outcomes(required, scenarios, sha) -> tuple[list[str], list[str]]:
+    """Failure wins over a duplicate pass. A result needs evidence from the requested revision."""
+    passed: set[str] = set()
+    failed: set[str] = set()
+    if not isinstance(scenarios, list | tuple):
+        return [], list(required)
+    for result in scenarios:
+        if not isinstance(result, dict) or result.get("name") not in required or result.get("skipped") is True:
+            continue
+        revision = result.get("sha")
+        if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{7,40}", revision):
+            continue
+        if not sha or not (sha.startswith(revision) or revision.startswith(sha)):
+            continue
+        if result.get("ok") is False:
+            failed.add(result["name"])
+        elif result.get("ok") is True and (result.get("evidence") or result.get("note")):
+            passed.add(result["name"])
+    return [name for name in required if name in failed], [name for name in required if name not in passed | failed]
+
+
 def evaluate_grade(
     scores: Any = None,
     gates: Any = None,
@@ -383,6 +413,10 @@ def evaluate_grade(
     required_gates: Any = None,
     docs_fasttrack: bool = False,
     gate_floor: bool = True,
+    required_scenarios: Any = (),
+    scenarios: Any = (),
+    sha: str = "",
+    revision_verified: bool = True,
 ) -> dict[str, Any]:
     """Evaluate hard gates + rubric scores + defects + unproven gaps into an enforced verdict and scorecard.
     `required_gates` is the evidence producer's own list (tryout's plan, web_env's checks); else the tier's.
@@ -413,6 +447,14 @@ def evaluate_grade(
     missing_gates = [g for g in req_gates if g not in ran]
     computed, reason = _computed_verdict(failed_gates, below_floor, blocking, unp, strict_unproven, avg, missing_dims,
                                          req_gates, missing_gates, th, docs_fasttrack and tier == "docs" and not vals)
+    pins = required_scenario_names(required_scenarios or (), scenarios)
+    failed_scenarios, missing_scenarios = scenario_outcomes(pins, scenarios, sha)
+    if failed_scenarios:
+        computed, reason = "fail", f"required scenario failed: {', '.join(failed_scenarios)}"
+    elif computed != "fail" and (missing_scenarios or not revision_verified):
+        computed = "uncertain"
+        reason = (f"required scenarios unproven: {', '.join(missing_scenarios)}" if missing_scenarios
+                  else "evidence did not verify the committed revision")
     # auto and pass both take the computed verdict: nobody rubber-stamps a pass the grade doesn't reach.
     verdict = "fail" if req == "fail" or computed == "fail" else "uncertain" if req == "uncertain" else computed
 
@@ -429,6 +471,9 @@ def evaluate_grade(
         "missing_dims": missing_dims,
         "required_gates": req_gates,
         "missing_gates": missing_gates,
+        "required_scenarios": pins,
+        "failed_scenarios": failed_scenarios,
+        "missing_scenarios": missing_scenarios,
         "unproven_count": len(unp),
         "defect_count": len(defs),
         "blocking_defects": len(blocking),
@@ -478,7 +523,7 @@ def grade_bundle(
         tier == "docs"
         and not scores
         and is_docs_bundle
-        and not (bundle.get("scenarios") or ())
+        and not (bundle.get("scenarios") or bundle.get("required_scenarios"))
         and not (bundle.get("defects") or ())
         and not (bundle.get("unproven") or ())
         and bool(norm_gates)
@@ -515,6 +560,10 @@ def grade_bundle(
         required_gates=bundle.get("required_gates") or info.get("required_gates"),
         docs_fasttrack=docs_fasttrack,
         gate_floor=gate_floor,
+        required_scenarios=bundle.get("required_scenarios"),
+        scenarios=bundle.get("scenarios"),
+        sha=str(bundle.get("sha") or ""),
+        revision_verified=bundle.get("revision_verified", True) is True,
     )
     if uncalibrated and ev["verdict"] == "pass":
         ev["verdict"] = "uncertain"
@@ -528,6 +577,7 @@ def grade_bundle(
         "docs_fasttrack": docs_fasttrack,  # in-process callers pass it on to verify_record; the CLI never reads it
         **({"sha": str(bundle["sha"])} if bundle.get("sha") else {}),  # the commit it graded: verify refuses another
         "scenarios": bundle.get("scenarios") or [],
+        **({"revision_verified": bundle["revision_verified"]} if "revision_verified" in bundle else {}),
         "telemetry": bundle.get("telemetry") or {},
         "screenshots": bundle.get("screenshots") or [],
         "comparisons": bundle.get("comparisons") or [],
@@ -692,9 +742,10 @@ def _render_scenarios_html(scenarios: list[Any]) -> str:
     rows = []
     for item in scenarios:
         if isinstance(item, dict):
-            ok = item.get("ok")
-            pill = "<span class='pill ok'>PASS</span>" if ok is True else "<span class='pill bad'>FAIL</span>" if ok is False else "<span class='pill mid'>INFO</span>"
-            rows.append(f"<tr><td>{pill}</td><td>{e(str(item.get('name') or item.get('scenario') or ''))}</td><td class=mut>{e(str(item.get('note') or item.get('observed') or ''))}</td></tr>")
+            ok = None if item.get("skipped") is True else item.get("ok")
+            pill = "<span class='pill ok'>PASS</span>" if ok is True else "<span class='pill bad'>FAIL</span>" if ok is False else "<span class='pill mid'>UNPROVEN</span>"
+            notes = " · ".join(str(item[k]) for k in ("note", "observed", "evidence", "sha") if item.get(k))
+            rows.append(f"<tr><td>{pill}</td><td>{e(str(item.get('name') or item.get('scenario') or ''))}</td><td class=mut>{e(notes)}</td></tr>")
         else:
             rows.append(f"<tr><td><span class='pill mid'>CHECK</span></td><td colspan=2>{e(str(item))}</td></tr>")
     return f"<section><h2>Acceptance Scenarios</h2><table><tbody>{''.join(rows)}</tbody></table></section>"

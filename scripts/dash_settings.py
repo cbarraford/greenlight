@@ -103,7 +103,14 @@ def _handle_lifecycle(op: str, arg: str, stdin: str, *, lifecycle_key_fn, find_r
         return {"error": "bad repo"}
     f = greenlight.STATE / "lifecycles" / f"{stem}.md"
     if op == "lifecycle-set":
-        state_io.atomic_write_text(f, _lifecycle_set_md(arg, json.loads(stdin)))
+        data = json.loads(stdin)
+        if "local_checks" in data:
+            import local_gates  # noqa: PLC0415
+
+            _, invalid = local_gates.parse(data["local_checks"])
+            if invalid and data["local_checks"] != greenlight.lifecycle_doc(arg)["local_checks"]:
+                return {"error": f"invalid Local Checks declaration: {local_gates.sanitize(invalid[0])}"}
+        state_io.atomic_write_text(f, _lifecycle_set_md(arg, data))
     elif op == "lifecycle-reset":
         f.unlink(missing_ok=True)
     elif op != "lifecycle-get":

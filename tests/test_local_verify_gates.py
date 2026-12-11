@@ -526,9 +526,17 @@ def test_bundled_lint_gate_covers_its_own_config():
 def test_invalid_lines_are_counted_in_diag(branch, gl_home):
     _lifecycle(gl_home, "- `typo` — `true` Timout: `30`")
     res = local_gates.run(str(branch), "octo/app", "verify", "main")
-    assert res["ok"] and len(res["invalid"]) == 1
+    assert len(res["invalid"]) == 1
     ev = [e for e in diag.read() if e.get("kind") == "local_gate" and e.get("result") == "invalid"]
     assert ev and ev[-1]["n"] == 1 and ev[-1]["on"] == "verify" and "typo" not in json.dumps(ev)
+    # Reject the malformed declaration at every entry point before any command or model audit can run.
+    assert not res["ok"] and not res["complete"] and not res["ran"]
+    assert res["failed"]["result"] == "invalid"
+    assert local_gates.main(["run", "--path", str(branch), "--project", "octo/app"]) == 3
+    row = {"path": str(branch), "goal": "Add the tool", "project": "octo/app", "forge": "github", "branch": "feat"}
+    llm = mock.Mock(return_value={"ok": True, "failed": []})
+    code, out = _push(branch, row, llm)
+    assert code == 3 and "invalid Local Checks declaration" in out and not llm.called
 
 
 def test_environment_failures_are_not_cached_and_failures_expire(branch, monkeypatch):
@@ -602,6 +610,7 @@ def test_budget_skips_a_gate_that_does_not_fit_unless_cached(branch):
     t = time.monotonic()
     res = local_gates.run(str(branch), phase="verify", target="main", gates=[first, slow], budget=30)
     assert time.monotonic() - t < 10 and res["ok"] and res["skipped"] == ["slow"] and [r["name"] for r in res["ran"]] == ["first"]
+    assert not res["complete"] and res["outcomes"] == {"first": "pass", "slow": "budget"}
     assert any(e.get("result") == "budget" for e in diag.read() if e.get("kind") == "local_gate")
     local_gates.run(str(branch), phase="verify", target="main", gates=[slow])  # no budget: runs, fails, cached
     res = local_gates.run(str(branch), phase="verify", target="main", gates=[slow], budget=1)
@@ -966,3 +975,30 @@ def test_verify_prompt_checks_out_the_pinned_sha_instead_of_asking():
     # ...and pin them again in the temp worktree, so tryout's plan and bundle carry them (a bundle without them can docs-fasttrack).
     assert text.index("git worktree add --detach") < text.index("lifestage.py scenarios --set") < text.index("lifestage.py scenarios --clear")
     assert "--set '<first>' --set '<second>'" in text  # one call: each `--set` call replaces the whole list
+
+
+
+def test_tryout_runs_trusted_named_checks_and_rejects_unknown(branch, gl_home, capsys):
+    import tryout
+
+    _lifecycle(gl_home, "- `api-unit` — `true` Glob: `scripts/*.py`\n- `mobile` — `false` Glob: `app/*.swift`")
+    (gl_home / "last.json").write_text(json.dumps({"rows": [{"path": str(branch), "project": "octo/app"}]}))
+    args = ["run", "--cwd", str(branch), "--host", "local"]
+    args += ["--out", str(gl_home / "tryout-fixture")]
+    assert tryout.main([*args, "--gates", "api-unit", "--require"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["local_checks"] == {"api-unit": "pass"} and result["gates"][0]["ok"]
+    assert tryout.main([*args, "--gates", "mobile"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["local_checks"] == {"mobile": "out_of_scope"} and not result["gates"]
+    assert tryout.main([*args, "--gates", "api-units"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert "unknown gate: api-units" in result["error"]
+
+
+def test_lifecycle_save_rejects_new_invalid_checks(gl_home):
+    _lifecycle(gl_home, "- `api-unit` — `true`")
+    saved = greenlight.lifecycle_doc("octo/app")
+    attempted = {**saved, "local_checks": "- `api-unit` — `true` Globs: `scripts/*.py`"}
+    assert "invalid Local Checks" in dash.settings("lifecycle-set", "octo/app", json.dumps(attempted))["error"]
+    assert greenlight.lifecycle_doc("octo/app")["local_checks"] == saved["local_checks"]
