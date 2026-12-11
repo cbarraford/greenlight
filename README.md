@@ -179,9 +179,9 @@ Greenlight Center without installing Claude Code or invoking a slash command.
    for forge reads. Configure approved MCP servers, plugins and search access separately in each
    CLI that supports them. Switching providers does not transfer credentials or connector access.
 2. Merge the keys below into that host's `~/.greenlight/config.json`. This example puts Antigravity
-   first for dispatch and selects it for dashboard calls. For a single CLI, use just its name in
-   `agents` and set `llm_harness` to the same name. Check existing [model fallbacks](#quota-fallback)
-   and model pins before changing providers.
+   first for dispatch and selects it for dashboard calls. For Codex alone, use
+   `"agents": ["codex"]` and `"llm_harness": "codex"`. Check existing [model fallbacks](#quota-fallback)
+   and model pins before changing providers. Use `<harness>:<model>` to pin a model to a specific CLI.
 
    ```json
    {
@@ -201,6 +201,10 @@ Greenlight Center without installing Claude Code or invoking a slash command.
 
 ### What changes with the provider
 
+Claude Code, Antigravity and Codex support workspace dispatch, automations, Chief chat,
+background tasks such as page design, System One decisions, Basement alerts, transcript
+viewing in **All output** and quota fallback.
+
 | CLI | Model source | Chief images | Recovery after tmux loss |
 |---|---|---|---|
 | Claude Code (`claude`) | Bundled list | Needs a file tool that can read the image | Uses the recorded interactive session ID when available |
@@ -214,7 +218,7 @@ interpret images and confirm it can describe the contents.
 Chief sends the scoped board and a handoff on fallback. Keep key decisions in workspace notes
 because native conversation history stays with the original provider. After changing standing
 instructions, start a fresh Codex or Antigravity conversation to pick up the new text. Claude Code
-receives the instructions on each turn and supports Chief's Compact action.
+receives the instructions on each turn. Only Claude Code supports Chief's Compact action.
 
 Chief's Claude permission profile can turn supported denials into approval cards. On Codex and
 Antigravity, check the CLI permissions if a read fails without a card. Leave bypass off. A
@@ -229,7 +233,6 @@ local and SSH verification.
 
 - opencode, pi and Gemini CLI: dispatch, automations, the menubar chat, limit fallback, and Basement tmux launch/detection under native mode (`ade_basement.py` detects `claude`, `codex`, `agy`, `gemini`, `opencode`, and `pi`). The plain **Gemini CLI** entry runs that CLI's default model; `gemini-*` model IDs run through `agy`.
 - All six: Greenlight reads an agent's terminal (its last ~60 lines, `ade_common.agent_state`) as one of working, waiting for you, finished, stuck in a loop, rate limited, logged out or an unsent draft. Claude, Codex, agy and Gemini drafts are recognised (`ade_common.draft`); opencode and pi drafts read as empty.
-- Claude only: conversations can be compacted from the chat.
 
 ## Quota fallback
 
