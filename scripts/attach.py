@@ -50,9 +50,33 @@ def safe_name(name):
     return n if n and n not in (".", "..") else "file"  # codex's --image splits its value on commas
 
 
+def image_type(data):
+    for signature, mime in ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"),
+                            (b"GIF87a", "image/gif"), (b"GIF89a", "image/gif")):
+        if data.startswith(signature):
+            return mime
+    return "image/webp" if data[:4] == b"RIFF" and data[8:12] == b"WEBP" else None
+
+
+IMAGE_FAILURE = "I couldn't read the image attachment"
+IMAGE_ERROR = IMAGE_FAILURE + ". Try another image or a model with image support."
+
+
+def image_block(path):
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(LIMITS["image"] + 1)
+    except OSError:
+        raise Rejected(IMAGE_ERROR) from None
+    mime = image_type(data)
+    if not mime or len(data) > LIMITS["image"]:
+        raise Rejected(IMAGE_ERROR)
+    return {"type": "image", "source": {"type": "base64", "media_type": mime, "data": base64.b64encode(data).decode()}}
+
+
 def kind(data):
     """image | pdf | text from the bytes themselves (never the name), or None."""
-    if data.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a")) or (data[:4] == b"RIFF" and data[8:12] == b"WEBP"):
+    if image_type(data):
         return "image"
     if data.startswith(b"%PDF-"):
         return "pdf"
@@ -159,6 +183,8 @@ def note(stored):
             lines += [head + ", its contents:", f"<<<{mark}", body.rstrip("\n"), f"{mark}>>>"]
         elif f["kind"] == "text":
             lines.append(head + ": too long to include here, read the file.")
+        elif f["kind"] == "image":
+            lines.append(head + f': use the supplied image or open it with your file-reading tool. If unreadable, reply exactly "{IMAGE_FAILURE}."')
         else:
             lines.append(head + ": open it with your file-reading tool to see it.")
     return "\n".join(lines)

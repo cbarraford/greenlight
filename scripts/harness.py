@@ -1,7 +1,7 @@
 """The coding-agent CLIs greenlight runs headless: automations, the menubar chat, the dashboard's LLM calls.
 
   argv(name, text, model=, effort=, sid=, system=, stream=, images=) -> (cmd, stdin text)
-  images: files codex gets as images (--image); the others read them from the paths the message names
+  images: Chief sends Claude content blocks, Codex --image flags and Antigravity verified file reads
   allow: permission rules the user approved for this one turn (claude's --allowedTools, e.g. "Bash(orca host list)")
   settings: a JSON settings object for claude (--settings), e.g. the chat's permission profile (chief_perms.profile)
   route(model, default) -> (harness, model or None): which harness runs a model id
@@ -41,6 +41,7 @@ from collections.abc import Collection, Sequence
 from pathlib import Path
 from typing import Any
 
+import attach
 import bins
 import diag
 import harness_limits
@@ -198,6 +199,8 @@ def _restricted_controls(name, review, sid, images, model, effort):
 def argv(name, text, model=None, effort=None, sid=None, system=None, stream=False, images=(), tools=True, allow=(), settings=None, review=False):
     if name not in H:
         raise ValueError(f"unknown harness {name!r}: one of {', '.join(H)}")
+    if images and name not in ("claude", "codex", "agy"):
+        raise attach.Rejected(attach.IMAGE_ERROR)
     h = H[name]
     model = model or conf(name).get("model")
     if review or not tools:
@@ -212,7 +215,11 @@ def argv(name, text, model=None, effort=None, sid=None, system=None, stream=Fals
     opt = lambda flag, v: [flag, v] if v else []
     b = binary(name)
     if name == "claude":
-        cmd = [b, "-p", *perms, *(["--output-format", "stream-json", "--verbose", "--include-partial-messages"] if stream else []),
+        if images:
+            content = [{"type": "text", "text": text}, *(attach.image_block(path) for path in images)]
+            text = json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n"
+        cmd = [b, "-p", *perms, *(["--input-format", "stream-json"] if images else []),
+               *(["--output-format", "stream-json", "--verbose", "--include-partial-messages"] if stream or images else []),
                *opt("--append-system-prompt", system), *opt("--model", model), *opt("--effort", effort), *opt("--resume", sid),
                *(["--settings", json.dumps(settings)] if settings and tools else []),
                *(["--allowedTools", *allow] if allow and tools else [])]  # last: it takes every argument after it
@@ -228,6 +235,10 @@ def argv(name, text, model=None, effort=None, sid=None, system=None, stream=Fals
     elif name == "agy":
         cmd = [b, *perms, "--input-format", "stream-json", "--output-format", "stream-json",
                *opt("--model", model), *opt("--effort", not EFFORT_SUFFIX.search(model or "") and effort), *opt("--conversation", sid)]
+        if images:
+            # agy stream-json accepts text blocks only. Chief checks the completed tool events.
+            text += ("\nBefore answering, open each attached image with read_file or view_file using its absolute path. "
+                     f'If you cannot see the pixels, reply exactly "{attach.IMAGE_FAILURE}."')
         text = json.dumps({"event": "user", "message": {"role": "user", "content": text}}) + "\n"
     else:
         cmd = [b, "-p", *perms, *(["--mode", "json"] if stream else []), *opt("--model", model),

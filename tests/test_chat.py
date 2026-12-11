@@ -2074,6 +2074,9 @@ def test_attached_files_reach_the_agent(tmp_path, monkeypatch):
     monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
     chat.turn("what's in these?", "claude-haiku-5-5", None, files=files)
     prompt = json.loads(open(str(fake) + ".log").readline())
+    blocks = json.loads(prompt)["message"]["content"]
+    assert blocks[1] == {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64(PNG)}}
+    prompt = blocks[0]["text"]
     assert prompt.startswith(chat.WRAP + "what's in these?\n\nATTACHED FILES"), prompt
     shot = next(l for l in prompt.splitlines() if l.startswith("- shot.png (image, "))
     path = shot.split(" at ", 1)[1].split(":")[0]
@@ -2119,12 +2122,14 @@ def test_send_attach_reads_json_and_clear_deletes_files(tmp_path):
     assert not os.path.exists(tmp_path / "chat" / "attachments")
 
 
-def test_codex_gets_images_as_images():
+def test_codex_gets_images_as_images(tmp_path):
     cmd, _ = chat.harness.argv("codex", "hi", images=["/x/a.png", "/x/b.png"])
     assert cmd[-3:] == ["--image=/x/a.png", "--image=/x/b.png", "-"], cmd  # before stdin's "-", in a form that can't swallow it
     cmd, _ = chat.harness.argv("codex", "hi", sid="s1", images=["/x/a.png"])
     assert cmd[:4] == [cmd[0], "exec", "resume", "s1"] and "--image=/x/a.png" in cmd
-    assert not any(a.startswith("--image") for a in chat.harness.argv("claude", "hi", images=["/x/a.png"])[0])
+    path = tmp_path / "a.png"
+    path.write_bytes(PNG)
+    assert not any(a.startswith("--image") for a in chat.harness.argv("claude", "hi", images=[str(path)])[0])
 
 
 def test_attach_names_fit_a_filesystem(tmp_path):
@@ -3530,3 +3535,122 @@ def test_new_instruction_replaces_stale_notice_only_when_commit_free(tmp_path, m
         assert captured and ("STALE QUESTION" in captured[0]["text"]) == stale, message
         assert (chat.NEW_INSTRUCTION_NOTICE in captured[0]["text"]) != stale, message
         assert "approval for" in captured[0]["text"], message  # either notice keeps the old question's commit unapproved
+
+
+# One RGB scanline, no filter. Only the pixels encode the two colors.
+PAIR = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP4z8DA8J8BAAf/Af8Bf4mnAAAAAElFTkSuQmCC"
+IMAGE_READER = r'''#!/usr/bin/env python3
+import base64, json, os, re, sys, zlib
+agent = os.path.basename(sys.argv[0])
+args = sys.argv[1:]
+text = sys.stdin.read()
+def emit(**d):
+    print(json.dumps(d))
+if agent == "claude":
+    assert args[args.index("--resume")+1] == "resumed"
+    assert args[args.index("--input-format")+1] == "stream-json"
+    blocks = json.loads(text)["message"]["content"]
+    text = blocks[0]["text"]
+    data = base64.b64decode(blocks[1]["source"]["data"])
+elif agent == "codex":
+    assert args[1:3] == ["resume", "resumed"]
+    path, = [a.split("=", 1)[1] for a in args if a.startswith("--image=")]
+    data = open(path, "rb").read()
+else:
+    text = json.loads(text)["message"]["content"]
+    assert "--conversation" in args
+    assert "read_file" in text
+    path = re.search(r" at (.+?/pair.png):", text).group(1)
+    data = open(path, "rb").read()
+    for state in ["ACTIVE", "DONE"]:
+        emit(event="step_update", step_update=dict(step_type="tool", tool_name="read_file", step_index=2,
+             state=state, tool_info=dict(parameters=dict(Path=path))))
+pixels = zlib.decompress(data.split(b"IDAT", 1)[1])
+token = re.search(r"<<<\w+\n(\w+)\n", text).group(1)
+answer = token + " " + pixels[1:].hex()
+if agent == "codex":
+    emit(type="item.completed", item=dict(type="agent_message", text=answer))
+    emit(type="turn.completed", usage={})
+elif agent == "claude":
+    emit(type="result", result=answer, is_error=False, session_id="s1")
+else:
+    emit(event="result", result=dict(status="SUCCESS", response=answer, conversation_id="s2"))
+'''
+
+
+@pytest.mark.parametrize("model", ["claude", "codex", "agy"])
+def test_image_and_text_turn(tmp_path, monkeypatch, model):
+    binary = tmp_path / model
+    binary.write_text(IMAGE_READER)
+    binary.chmod(0o755)
+    events = []
+    monkeypatch.setattr(chat.harness, "binary", lambda n: str(tmp_path / n))
+    monkeypatch.setattr(chat, "DIR", str(tmp_path))
+    monkeypatch.setattr(chat, "PIDFILE", str(tmp_path / "pid"))
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    files = [{"name": "pair.png", "data": PAIR}, {"name": "id.txt", "data": b64(b"kiwi")}]
+    chat.session(model, "resumed")
+    chat.turn("read both", model, None, files=files, verbose=True, fallbacks=[])
+    assert events[-1]["ok"] and events[-1]["text"] == "kiwi ff000000ff00", events
+    assert PAIR not in json.dumps(events) and "attachments/" not in json.dumps(events)
+    if model == "claude":
+        quota = tmp_path / "agy"
+        quota.write_text("""#!/usr/bin/env python3
+import json, sys
+sys.stdin.read()
+print(json.dumps(dict(event="result", result=dict(status="ERROR", error="rate limit exceeded"))))
+""")
+        quota.chmod(0o755)
+        monkeypatch.setattr(chat.harness, "record_limit", lambda *a, **kw: None)
+        chat.session(model, "resumed")
+        events.clear()
+        chat.turn("read both", "agy", None, files=files, fallbacks=["claude"])
+        assert any(e["e"] == "fallback" and e["reason"] == "rate_limit" for e in events)
+        assert events[-1]["ok"] and events[-1]["text"] == "kiwi ff000000ff00", events
+    if model == "agy":
+        events.clear()
+        chat.turn("read all", model, None, files=files + [files[0]], fallbacks=[])
+        assert not events[-1]["ok"] and events[-1]["text"] == attach.IMAGE_ERROR
+
+
+def test_images_fail_closed(tmp_path):
+    with pytest.raises(attach.Rejected, match="image attachment"):
+        chat.harness.argv("gemini", "read", images=["pair.png"])
+    with pytest.raises(attach.Rejected, match="image attachment"):
+        chat.harness.argv("claude", "read", images=[str(tmp_path / "missing")])
+    for state, path, error in [("ACTIVE", "/a", ""), ("DONE", "/other", ""), ("DONE", "/a", "denied")]:
+        unread = {"/a"}
+        event = dict(event="step_update", step_update=dict(step_type="tool", state=state, tool_name="view_file",
+                     tool_info=dict(parameters=dict(AbsolutePath=path), error=error)))
+        chat._image_events(Norm(), "agy", event, unread)
+        assert unread == {"/a"}
+    result = chat._image_events(Norm(), "claude", dict(type="result", result=attach.IMAGE_FAILURE), set())
+    assert not result[-1]["ok"] and result[-1]["text"] == attach.IMAGE_ERROR
+
+def test_codex_image_error_streams_readable_text():
+    norm = Norm()
+    message = "I couldn’t read the image attachment.\n[hexes:]"
+    item = dict(type="agent_message", text=message)
+    live = chat._image_events(norm, "codex", dict(type="item.completed", item=item), set())
+    assert next(e["delta"] for e in live if e["e"] == "text") == message
+    done = chat._image_events(norm, "codex", dict(type="turn.completed"), set())
+    assert not done[-1]["ok"] and done[-1]["text"] == attach.IMAGE_ERROR
+
+
+@pytest.mark.parametrize("reason", ["Connection refused", "Model does not support image input"])
+def test_image_turn_provider_failure(tmp_path, monkeypatch, reason):
+    binary = tmp_path / "codex"
+    binary.write_text(f"""#!/usr/bin/env python3
+import json, sys
+sys.stdin.read()
+print(json.dumps(dict(type='error', message={reason!r})))
+""")
+    binary.chmod(0o755)
+    events = []
+    monkeypatch.setattr(chat.harness, "binary", lambda n: str(binary))
+    monkeypatch.setattr(chat, "DIR", str(tmp_path))
+    monkeypatch.setattr(chat, "PIDFILE", str(tmp_path / "pid"))
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    chat.turn("read it", "codex", None, files=[{"name": "pair.png", "data": PAIR}], fallbacks=[])
+    assert not events[-1]["ok"]
+    assert events[-1]["text"] == (attach.IMAGE_ERROR if "image" in reason else reason)
