@@ -646,3 +646,34 @@ def test_restore_paused_at_codex_update_before_writer_opens(home, monkeypatch):
     assert ab._live([p], pm, {})["mc-one"]["sid"] == "original"
     kids[99999997] = [(99999998, "00:01", "/bin/codex resume --last")]
     assert ab._live([p], pm, {})["mc-one"]["sid"] is None
+
+
+@pytest.mark.parametrize("both", [True, False])
+def test_partial_read_never_picks_the_other_writer(home, monkeypatch, both):
+    monkeypatch.setattr(ab, "_server_start", lambda: 10)
+    p = {**pane("mc-active", str(home), "codex"), "pid": str(os.getpid())}
+    pm = ab._path_map([str(home)])
+    first, second = home / "rollout-a.jsonl", home / "rollout-b.jsonl"
+    for f in (first, second):
+        f.write_text(json.dumps({"payload": {"source": "cli", "id": f.stem}}))
+
+    def scan():
+        return ab._note_live(10, [p], pm, {})["mc-active"]["sid"]
+
+    original = Path.open
+
+    def unreadable(path, *args, **kwargs):
+        if path == second and args == ("rb",):
+            raise PermissionError()
+        return original(path, *args, **kwargs)
+
+    with first.open("a") as a:
+        assert scan() == first.stem
+        if not both:
+            a.close()
+        with second.open("a"):
+            if both:
+                assert scan() is None
+            monkeypatch.setattr(Path, "open", unreadable)
+            assert scan() is None
+            assert scan() is None

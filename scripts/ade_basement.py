@@ -1239,6 +1239,20 @@ def _updating_sid(pids):
     return sid if _valid_sid(sid) else None
 
 
+def _writer_match(a, f):
+    if f is None:
+        a["lookup_failed"] = True
+        return None
+    if a["harness"] == "codex" and f.match("rollout-*.jsonl"):
+        # A read failure can hide a second writer or a switch in the same process.
+        a.setdefault("rollouts", []).append(str(f))
+    try:
+        return _file_sid(f, a["harness"])
+    except OSError:
+        a["lookup_failed"] = True
+        return None
+
+
 def _identify_writers(agents, roots):
     """One process snapshot and one descriptor listing for the whole scan."""
     try:
@@ -1251,15 +1265,11 @@ def _identify_writers(agents, roots):
             owners.update(dict.fromkeys(a["pids"], s))
         for pid, f in _writers(owners):
             s = owners[pid]
-            try:
-                if f is None:
-                    agents[s]["lookup_failed"] = True
-                elif (sid := _file_sid(f, agents[s]["harness"])) is not None:
-                    matches.setdefault(s, set()).add(sid)
-            except OSError:
-                agents[s]["lookup_failed"] = True
+            if (sid := _writer_match(agents[s], f)) is not None:
+                matches.setdefault(s, set()).add(sid)
         for s, ids in matches.items():
-            agents[s]["sid"] = (ids.pop() or None) if len(ids) == 1 else None  # ambiguous: skip, never continue
+            if not agents[s].get("lookup_failed"):
+                agents[s]["sid"] = (ids.pop() or None) if len(ids) == 1 else None
     except (OSError, subprocess.SubprocessError):
         for s in roots:
             agents[s]["lookup_failed"] = True
@@ -1269,10 +1279,19 @@ def _retain_sids(agents, previous):
     """A transient lsof failure must not erase an ID. A new process in the same shell cannot inherit it."""
     for s, a in agents.items():
         old = previous.get(s)
-        if "sid" not in a and a.get("pids") and isinstance(old, dict) and "sid" in old:
-            if all(old.get(k) == a[k] for k in ("pids", "cwd", "harness", "path")):
-                # A successful scan which lost the writer can be a conversation switch.
-                a["sid"] = old["sid"] if a.get("lookup_failed") else None
+        if "rollouts" in a:
+            a["rollouts"] = sorted(set(a["rollouts"]))
+        if "sid" in a or not a.get("pids"):
+            continue
+        same = isinstance(old, dict) and all(old.get(k) == a[k] for k in ("pids", "cwd", "harness", "path"))
+        if a.get("lookup_failed") and (same or a.get("rollouts")):
+            # A completely unavailable listing supplies no new evidence. A different
+            # set of files, even one unreadable file, rules out reusing the old ID.
+            if same and "rollouts" not in a and "rollouts" in old:
+                a["rollouts"] = old["rollouts"]
+            a["sid"] = old.get("sid") if same and old.get("rollouts") == a.get("rollouts") else None
+        elif same and "sid" in old:
+            a["sid"] = None  # successful scan with no writer during a switch
 
 
 def _live(ps, pm, recs):
@@ -1307,8 +1326,8 @@ def _note_live(start, ps, pm, recs):
     new = {"server": start, "agents": agents}
     with _revive_lock():
         cur = _load_json_dict(_revive_file())
-        if cur.get("server") == start and isinstance(cur.get("agents"), dict):
-            _retain_sids(agents, cur["agents"])
+        previous = cur.get("agents") if cur.get("server") == start else {}
+        _retain_sids(agents, previous if isinstance(previous, dict) else {})
         if cur == new:
             return agents
         # server died or restarted mid-scan: keep the dead server's agents for revive(). Never compare starts by size: a
