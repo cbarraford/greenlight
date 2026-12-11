@@ -511,6 +511,8 @@ def board(only=None, with_ids=False, *, quick=False):
         ident = (r["name"], mr.get("ref"), r["project"])
         location = f", {r['path']}" if identity_counts[ident] > 1 else ""
         detail = why if (r.get("agent") or {}).get("state") == "waiting" else (nxt.get("action") or why)
+        if r.get("local"):
+            detail += " · " + r["goal"]
         lines.append(((st != "needs", st != "raised"), f"- {r['name']} ({ref}, {r['project']}{location}): {where} · on {nxt['owner']} · {detail[:110]}"
                       + (f" · do: {ad}" if ad else "") + (" · agent working" if (r.get("agent") or {}).get("state") == "working" else "")
                       + (f" · overlap: {ov}" if (ov := conflict_radar.short(r.get("overlaps"))) else "")))
@@ -777,6 +779,8 @@ def state_of(r, blk=None):
         what = greenlight.prompt_text(ag)
         lead = "agent is waiting on a trust prompt" if is_trust else "agent is waiting on your answer"
         return "needs", f"{lead}: {what[:200]}" if what else lead
+    if r.get("local"):
+        return ("done" if nxt["step"] == "done" else "quiet"), nxt["action"]
     if nxt["step"] == "error" or "logged out" in nxt.get("action", ""):
         return "crashed", nxt.get("action", "")
     if b := block_of(r, blk):
@@ -930,7 +934,7 @@ def hidden_tree(w, row=None):
 
 def live_rows(rows, live):
     """The scan's rows joined with a live `worktree ps`: workspaces deleted since the scan dropped, and ones it hasn't seen added
-    as goal-only rows: those on neither GitLab nor GitHub (greenlight.py skips them), and ones created since the scan (a workspace
+    as goal-only rows: ones created since the scan (a workspace
     `ade worktree create` just started shows up at once, not at the next scan). Each row gets `repo`, the ADE's repo name: what
     a window's projects are made of."""
     bases = greenlight.base_branches([w for w, _ in live.values()])
@@ -1072,7 +1076,7 @@ def snapshot(full=False, live=None, *, only_name=None):  # full: the agent's who
                 mr_out["verify"] = {**mr_out["verify"], "thumbs": thumbs, "thumbs_hash": thumbs_hash}
         page = cached_page(r["name"])
         by_hand = parked_by_hand(w, r)
-        auto = not by_hand and auto_parked(r, card)
+        auto = not by_hand and ((r.get("local") or {}).get("state") == "archived" or auto_parked(r, card))
         pucks.append({
             "name": r["name"], "path": r["path"], "project": r["project"], "repo": r["repo"], "goal": r["goal"], "goal_live": w.get("comment") or "", "state": state, "why": why,
             "progress": prog, "steps": steps, "step_index": idx, "step": r["next"]["step"], **({"step_meta": step_meta} if step_meta else {}),

@@ -391,6 +391,9 @@ def evaluate(wt, repo, busy):
         return "keep", "a planner: the Plan view owns it"
     if not os.path.isdir(path):
         return "skip", "path missing on disk"
+    import workbench
+    if workbench.local_record(wt, forge=True, save=False):
+        return "keep", "local workspace"
     if repo.error:
         return "skip", f"repo: {repo.error}"
     if branch and branch == repo.default:

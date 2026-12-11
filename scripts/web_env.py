@@ -175,6 +175,15 @@ def _scripts(pkg: dict[str, Any]) -> dict[str, Any]:
 
 
 def _package_manager(root: Path) -> str:
+    # Workspace metadata takes precedence over a stray package-local lock.
+    for folder in (root, *root.parents):
+        pm = str(_read_package_json(folder).get("packageManager", "")).partition("@")[0]
+        if pm in ("npm", "pnpm", "yarn", "bun"):
+            return pm
+        if (folder / "pnpm-workspace.yaml").is_file() or (folder / "pnpm-lock.yaml").is_file():
+            return "pnpm"
+        if (folder / ".git").exists():
+            break
     for lock, pm in (("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("bun.lockb", "bun"), ("bun.lock", "bun")):
         if (root / lock).is_file():
             return pm
@@ -624,13 +633,16 @@ def _managed_listener(root: str, rec: dict[str, Any], url: str) -> bool:
         return False
 
 
-def start(ws_path: str | Path = ".", timeout: float | None = None, wait: bool = True) -> dict[str, Any]:
+def start(ws_path: str | Path = ".", timeout: float | None = None, wait: bool = True, *, profile: dict | None = None) -> dict[str, Any]:
     """Run the worktree's dev server / Compose stack in a Basement pane on its isolated ports; wait for health."""
     import pane
 
     with diag.span("web", op="start") as sp:
         info = inspect_project(ws_path)
         root = info["path"]
+        if profile:
+            info.update(start=profile["start"], health_url=profile["health_url"], start_source="profile",
+                        config={"health_url": profile["health_url"]}, port_names=port_names({}), ready_timeout=DEFAULT_TIMEOUT)
         if not info["start"]:
             return {"ok": False, "error": "no start command: add a package.json dev/start script, a compose file, or .greenlight.json web.start"}
         wait_secs = float(info["ready_timeout"]) if timeout is None else float(timeout)
@@ -647,7 +659,7 @@ def start(ws_path: str | Path = ".", timeout: float | None = None, wait: bool = 
         if old.get("session") and _pane_alive(old_pane):
             _kill_session(str(old["session"]))
         rec = allocate(root, info["port_names"], verify_free=True)
-        envf = write_env_file(root)
+        envf = {} if profile else write_env_file(root)
         env = isolation_env(rec, str(info["config"].get("health_url") or ""))
         env["PORT"] = str(rec["ports"]["web"])
         env.update({k: v for k, v in _config_env(info["config"], rec).items() if k not in env})

@@ -354,6 +354,12 @@ def _place(r, nxt, ck):
     step, owner, why = nxt.get("step"), nxt.get("owner"), nxt.get("action") or ""
     ref, into = mr.get("ref") or "it", mr.get("target_branch") or "its target"
     Ref = mr.get("ref") or "It"
+    if r.get("local"):
+        if step == "done":
+            return spot(None, None, None, None, do=why, why=why, pile="done")
+        if r["local"]["state"] == "archived":
+            return spot(None, None, None, None, do=why, why=why, pile="parked")
+        return spot("build", "implement", "author", "you", "Local workspace", why, why)
     if step == "done" or owner == "done":
         merged, closed = mr.get("state") == "merged", mr.get("state") == "closed"
         do = f"{Ref} is merged. The workspace can be deleted." if merged else f"{Ref} is closed. The workspace can be deleted." if closed \

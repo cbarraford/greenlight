@@ -150,6 +150,40 @@ State and config live in `$GREENLIGHT_HOME` (default `~/.greenlight`). `config.j
 
 `look` is a pair: `dark` for the Basement (the terminal, always dark), `light` kept for Greenlight Center (the dashboard, always light; nothing wears it yet). A flat `look` (older files) is the dark half. Keys: `strip fg dim hair accent focus o r g b p y t` (CSS colors, the chrome only). Repos in no project are **No Man's Land**. In a window, the look dialog (brush icon) also has eight **premade looks** under the prompt (a click wears one; Undo walks back) and **Advanced** (a color picker for every key, live).
 
+### Local goals and run profiles
+
+From a branch worktree, run `greenlight.py repos add .`, set its goal in the Basement and run `greenlight.py scan --workspace .`. A goal without a GitHub or GitLab origin appears on the board as local. It needs no forge account. Use `greenlight.py workbench pause`, `complete --outcome "Prototype measured"`, `archive` or `reopen` in that worktree. Scan again to refresh the board. Archive hides the card and keeps the checkout and outputs. `workbench status` shows the last recorded result. Adding an origin leaves a tracked local goal local until `workbench promote` hands it to the normal PR/MR scan.
+
+In `$GREENLIGHT_HOME/run-profiles.json` (default `~/.greenlight/run-profiles.json`), key profiles by the absolute main checkout path from `greenlight.py repos list`. All its worktrees share these settings.
+
+```json
+{
+  "/path/to/shop": {
+    "store": {
+      "folder": "apps/web",
+      "start": ["{pm}", "run", "dev", "--port", "{port}", "--strictPort"],
+      "health_url": "http://127.0.0.1:{port}/",
+      "checks": ["web", "api", "docs"],
+      "host": "local"
+    }
+  }
+}
+```
+
+Declare the names in the trusted lifecycle's Local Checks section. Checks run at the worktree root, so a shared change can match multiple packages.
+
+```markdown
+## Local Checks
+
+- `web` — `pnpm --dir apps/web test` Glob: `apps/web/*` `shared/*`
+- `api` — `go -C apps/api test ./...` Glob: `apps/api/*` `shared/*`
+- `docs` — `make docs` Glob: `docs/*`
+```
+
+Run `greenlight.py workbench inspect store` to preview the folder, host, command and checks. Omit `start` to infer the package script. `workbench start store` launches in the package folder and waits for readiness. Use `workbench stop store` to stop it. Launching a package runs its code, so inspect it first.
+
+`greenlight.py workbench check store` and `tryout.py profile store` use the same verification checks and cache. Both include uncommitted changes and accept `--base branch` (default `main`). Results distinguish unmatched paths (`out_of_scope`), push-only checks (`not_on_verify`) and checks left after a failure (`unrun`). For an SSH host, install Greenlight at `~/.claude/skills/greenlight` there and provide the same checkout path, profile and trusted checks. The runner compares the plan, Git tree, HEAD and changed files before executing. It does not copy dependencies or files.
+
 ## Agent harnesses
 
 `harness.py` builds every headless agent command. Each harness runs with safe permissions unless you opt into bypass:

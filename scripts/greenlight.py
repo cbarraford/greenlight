@@ -196,7 +196,7 @@ PRECHECK_FLIGHT_WAIT = 150.0  # a precheck queued behind a scan, so its wait plu
 _backoff = {"spent": 0.0}
 _backoff_lock = threading.Lock()
 # Order matters in the report: who needs to act, most urgent first.
-OWNERS = ["me", "greenlight", "agent", "working", "ci", "reviewers", "author", "dependency", "parked", "done"]
+OWNERS = ["me", "greenlight", "agent", "working", "ci", "reviewers", "author", "dependency", "local", "parked", "done"]
 
 
 def run(cmd, timeout=120, tries=1, cwd=None, pass_fds=()):
@@ -3866,17 +3866,27 @@ def workspace_row(w, branch, forge, project, backfills):
     return row, superseded
 
 
-def _scan_rows(wts, projects, backfills):
+def _scan_rows(wts, projects, backfills, save=False):
     """-> (rows, skipped, superseded_backfills) for every trackable worktree."""
+    import workbench
     superseded_backfills = {}
     rows, skipped, bases = [], 0, base_branches(wts)
     for w in wts:
         branch = (w.get("branch") or "").removeprefix("refs/heads/")
-        if w.get("isMainWorktree") or not branch or w["repoId"] not in projects or on_base(w, bases):
-            skipped += 1  # main checkouts, detached HEADs (cache trees), repos on neither GitLab nor GitHub, base-branch copies
+        if w.get("isMainWorktree") or not branch or on_base(w, bases):
+            skipped += 1  # main checkouts, detached HEADs (cache trees), base-branch copies
             continue
-        forge, project = projects[w["repoId"]]
+        forge, project = projects.get(w["repoId"], ("", ""))
+        local = workbench.local_record(w, forge, save)
+        if local:
+            forge, project = "", w.get("repo") or Path(w["repoId"]).name
+        elif not forge:
+            skipped += 1
+            continue
         row, superseded = workspace_row(w, branch, forge, project, backfills)
+        if local:
+            row.update(local=local, mr=None, next=workbench.local_step(local))
+            row["life"] = _mod("lifestage").place(row)
         if superseded:
             superseded_backfills[w["worktreeId"]] = backfills[w["worktreeId"]]
         row["_base_branch"] = bases.get(w["repoId"]) or ""  # ci_intel: a red base branch is "base_broken", not this MR's fault
@@ -4238,7 +4248,7 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
         if _backfill_retries >= 2:
             raise OSError("goal backfill changed repeatedly during scan")
         return _scan(save=save, only=only, fresh=fresh, _backfill_retries=_backfill_retries + 1)
-    rows, skipped, superseded_backfills = _scan_rows(wts, projects, backfills)
+    rows, skipped, superseded_backfills = _scan_rows(wts, projects, backfills, save=save)
     if only is not None:  # scan --workspace: just this row (the other rows' facts stay as last.json has them)
         rows = pick_workspace(rows, only)
         superseded_backfills = {k: v for k, v in superseded_backfills.items() if k == rows[0]["id"]}
@@ -4246,6 +4256,8 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
         backfill_read = _prune_superseded(superseded_backfills, projects, backfill_read)
 
     # One open-MR/PR listing per project resolves most branches without per-branch lookups.
+    local_rows = [r for r in rows if r.get("local")]
+    rows = [r for r in rows if not r.get("local")]
     pairs = {(r["forge"], r["project"]) for r in rows}
     with diag.span("scan_phase", name="listings", one=only is not None):
         open_by_branch, closes, milestones, listed, failed = list_projects(pairs, notify=only is None, strict=only is not None)
@@ -4255,7 +4267,7 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
                          _mod("lifestage").blocks(), save, prev_rows=prev_rows)  # blocks(): MRs someone is waiting on me for
     scanner.stack_ctx = stack_context(listed, failed, pairs)
     with diag.span("scan_phase", name="evaluate", one=only is not None):
-        rows = _evaluate_rows(rows, prev_rows, failed, scanner)
+        rows = _evaluate_rows(rows, prev_rows, failed, scanner) + local_rows
     hid = set()  # scratch rows hidden, not removed: never "removed" in the report
     if only is None:  # an asked-for one-workspace scan keeps its row
         hid = {r["id"] for r in rows if scratch_row(r)}
@@ -4734,7 +4746,7 @@ def report(res):
     counts = {o: sum(r["next"]["owner"] == o for r in rows) for o in OWNERS}
     label = {"me": "Needs you", "greenlight": "Greenlight will do", "agent": "Idle — needs an agent",
              "working": "Agent working", "ci": "Waiting on CI", "reviewers": "Waiting on reviewers",
-             "author": "Waiting on author", "dependency": "Waiting on another MR/PR", "parked": "Parked (revisit later)", "done": "Done — cleanup"}
+             "author": "Waiting on author", "dependency": "Waiting on another MR/PR", "local": "Local workspaces", "parked": "Parked (revisit later)", "done": "Done — cleanup"}
     e = html.escape
     bar = "".join(f'<span class="seg o-{o}" style="flex:{n}" title="{label[o]}: {n}"></span>' for o, n in counts.items() if n)
     legend = "".join(f'<li><i class="o-{o}"></i>{label[o]} <b>{n}</b></li>' for o, n in counts.items() if n)
@@ -4787,7 +4799,7 @@ def report(res):
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
 <title>Greenlight Report</title><style>
 :root{{--bg:#fafaf9;--fg:#1c1917;--mut:#78716c;--line:#e7e5e4;--card:#fff;
---me:#dc2626;--greenlight:#7c3aed;--agent:#ea580c;--working:#16a34a;--ci:#0891b2;--reviewers:#2563eb;--author:#64748b;--dependency:#94a3b8;--parked:#d6d3d1;--done:#a8a29e}}
+--me:#dc2626;--greenlight:#7c3aed;--agent:#ea580c;--working:#16a34a;--ci:#0891b2;--reviewers:#2563eb;--author:#64748b;--dependency:#94a3b8;--local:var(--mut);--parked:#d6d3d1;--done:#a8a29e}}
 @media (prefers-color-scheme:dark){{:root{{--bg:#0c0a09;--fg:#f5f5f4;--mut:#a8a29e;--line:#292524;--card:#1c1917}}}}
 body{{margin:0;padding:24px 16px;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,sans-serif}}
 main{{max-width:1100px;margin:auto}}h1{{margin:0 0 4px}}.meta{{color:var(--mut);margin-bottom:16px}}
@@ -5220,6 +5232,9 @@ def main():
     if cmd == "macos":  # greenlight.py macos <doctor|inspect|build|test|run|stop|snap|audit-entitlements|verify-release|vm-test|cleanup> ...
         import macos_app
         sys.exit(macos_app.main(sys.argv[2:]))
+    if cmd == "workbench":
+        import workbench
+        sys.exit(workbench.main(sys.argv[2:]))
     if cmd == "web":  # greenlight.py web <doctor|inspect|env|start|status|stop|snap|verify|cleanup> ...
         import web_env
         sys.exit(web_env.main(sys.argv[2:]))
