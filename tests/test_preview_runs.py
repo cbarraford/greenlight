@@ -226,3 +226,28 @@ def test_open_adopts_temporary_service(gl_home, tmp_path):
         assert web_env.status(tmp_path)["health"]["ok"]
     finally:
         web_env.stop(tmp_path)
+
+
+def test_immediate_retry_while_completed_worker_exits(gl_home, tmp_path):
+    import fcntl
+    import threading
+
+    (tmp_path / ".greenlight.json").write_text('{"web":{}}')
+    root = preview_runs._root(str(tmp_path))
+    rid = "9" * 32
+    folder = root / rid
+    folder.mkdir(parents=True)
+    (folder / "state.json").write_text(json.dumps(dict(id=rid, phase="Canceled", active=False)))
+    (root / "index").write_text(json.dumps([rid]))
+    # Interpreter shutdown (including coverage flush) can outlast the terminal update.
+    with (root / "lease").open("a") as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX)
+        timer = threading.Timer(0.5, fcntl.flock, args=(lease, fcntl.LOCK_UN))
+        timer.start()
+        try:
+            retry = preview_runs.request(str(tmp_path), "verify", "web", "Chromium")
+        finally:
+            timer.join()
+    assert retry["run"]["id"] != rid
+    assert retry["history"][0]["id"] == rid
+    assert _wait(tmp_path)["result"]

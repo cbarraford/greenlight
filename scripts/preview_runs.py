@@ -97,6 +97,10 @@ def request(path: str, action: str, platform: str, target: str, rid: str = "") -
         except BlockingIOError:
             live = True
         current = _read(root / ids[0]) if ids else {}
+        if action in ("snap", "verify") and live and not current.get("active"):
+            # The final state is durable before the interpreter releases its inherited lease.
+            fcntl.flock(lease, fcntl.LOCK_EX)
+            live = False
         if current.get("active") and not live:
             live = _recover(path, root / ids[0], current, lease.fileno())
         if action in ("snap", "verify") and live and platform != "web":
