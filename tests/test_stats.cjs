@@ -77,11 +77,35 @@ test("Claude's exact cost is kept apart from other harnesses' tokens", async pag
   await open(page);
   assert.match(await page.textContent("#stats-usd"), /\$12\.35USD \(Claude exact\)4 runs reported a cost/);
   const bars = await page.$$eval("#stats .srow", gs => Object.fromEntries(gs.map(g => [g.dataset.harness, g.querySelector(".sval").textContent])));
-  assert.match(bars.claude, /128k tokens · \$12\.35/);
+  assert.equal(bars.claude, "128k tokens$12.35");
+  assert.equal(await page.textContent('#stats .srow[data-harness="claude"] .scost'), "$12.35");
   assert.equal(bars.codex, "940k tokens", "codex's tokens got a price");
   const cost = await page.$$eval("#stats-score tbody tr", rs => Object.fromEntries(rs.map(r => [r.dataset.harness, r.lastElementChild.textContent])));
   assert.deepEqual(cost, {claude: "$12.35", codex: "—"});
   assert.match(await page.textContent("#stats"), /Only Claude reports its own cost/);
+});
+
+test("wait bars share a scale, mark the median and omit question-only times", async page => {
+  const d = DATA();
+  d.dwell.steps.push({step:"unknown", asks:3, n:0});
+  await open(page, d);
+  const bars = await page.$$eval("#stats-steps svg", els => els.map(el =>
+    ["rect", "line"].map((tag, i) => Number(el.querySelector(tag).getAttribute(i ? "x1" : "width")))));
+  assert.deepEqual(bars, [[100, 50], [16.667, 16.667]]);
+  assert.equal(await page.textContent("#stats-steps li:last-child"), "unknown3 questions");
+  assert.deepEqual(await page.$$eval(".stats .stile b", els => els.map(e => e.textContent)), ["$12.35","1.07M","2h","2"]);
+});
+
+test("long model names leave all scorecard columns visible", async page => {
+  const d = DATA();
+  d.scorecard[0].model = "model".repeat(20);
+  await open(page, d);
+  for (const width of [1280, 900, 480]) {
+    await page.setViewportSize({width, height:900});
+    assert.ok(await page.$eval(".sheet.stats", e => e.scrollWidth <= e.clientWidth), "sheet overflow at " + width);
+    assert.ok(await page.$eval("#stats-score", e => e.getBoundingClientRect().right <= e.closest(".sheet").getBoundingClientRect().right));
+    assert.equal(await page.getAttribute("#stats-score td:last-child", "data-label"), "Claude USD");
+  }
 });
 
 test("the window toggles between 7 and 30 days, and a late answer for the other window is dropped", async page => {
