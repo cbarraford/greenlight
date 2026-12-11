@@ -2708,7 +2708,7 @@ def ask_user(name, model=None, effort="low", fallbacks=None, suggest=False):
     if qs:
         return {"name": name, "question": fallback[-4000:], "questions": qs, "kind": "prompt", "options": []}
     if ask_q or not q:  # a permission prompt names its command, never the narration before it (nor replies made from that)
-        return {"name": name, "question": (ask_q or q or fallback or "Answer in the workspace terminal.")[-4000:], "kind": "prompt", "options": []}
+        return {"name": name, "question": (ask_q or q or fallback)[-4000:], "kind": "prompt", "options": []}
     cache = DASH / "ask" / f"{safe(name)}.json"
     key = hashlib.sha1(q.encode()).hexdigest()[:12]
     try:
