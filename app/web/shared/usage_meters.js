@@ -5,7 +5,12 @@ const UM_STALE = 600;  // seconds: older windows say how old they are
 function umEl(tag, cls, ...kids){ const e = document.createElement(tag); if (cls) e.className = cls; for (const k of kids) if (k != null && k !== false) e.append(k); return e }
 const umMark = id => ({claude: "claude", codex: "openai", agy: "agy", gemini: "agy"}[id] || "terminal");
 const umTone = pct => { const r = Math.round(pct); return r >= 100 ? "full" : r >= 80 ? "near" : "" };  // amber near the limit, red at it
-const umWins = p => Array.isArray(p.windows) ? p.windows.filter(w => w && typeof w === "object") : [];
+function umWins(p){
+  const wins = Array.isArray(p.pools) ? p.pools : p.windows;
+  return Array.isArray(wins) ? wins.filter(w => w && typeof w === "object") : [];
+}
+const umScope = x => [x.family, x.retained ? "Last known limit" : ""].filter(Boolean).join(" · ");
+const umMissing = x => x.resets > 0 && x.resets <= Date.now() / 1000 ? "reset" : "unavailable";
 // a window that has reset since it was read: its old % no longer holds and there is no new reading yet (null: shown as "—")
 function umPct(w){
   if (!w || typeof w !== "object" || (w.resets > 0 && w.resets <= Date.now() / 1000)) return null;
@@ -33,7 +38,8 @@ function umSays(p){  // a meter's words: its tooltip and accessible label
   const w = umTight(p), name = p.name + (p.plan ? ` (${p.plan})` : "");
   if (p.state === "na" || (p.state !== "failed" && !w)) return `${name}: usage n/a` + (p.note ? `\n${p.note}` : "");
   if (p.state === "failed" && !w) return `${name}: refresh failed` + (p.note ? `\n${p.note}` : "");
-  const lines = [name, ...umWins(p).map(x => { const pct = umPct(x), left = umIn(x.resets); return pct == null ? `${x.label}: reset since, no new reading` : `${x.label}: ${umPctText(pct)} used` + (left ? `, resets in ${left}` : "") })];
+  const lines = [name, ...umWins(p).map(x => { const pct = umPct(x), left = umIn(x.resets), label = [umScope(x), x.label].filter(Boolean).join(" ");
+    return pct == null ? `${label}: ${umMissing(x) === "reset" ? "reset since, no new reading" : "unavailable"}` : `${label}: ${umPctText(pct)} used` + (left ? `, resets in ${left}` : "") })];
   const ago = umAgo(p.at);
   if (p.state === "failed") lines.push(`Refresh failed: ${p.note || "no answer"}.` + (ago ? ` These are from ${ago}.` : ""));
   else if (umStale(p)) lines.push(`As of ${ago}` + (p.note ? ` (${p.note})` : ""));
@@ -77,10 +83,16 @@ function umRow(p){
   const wLeft = w && p.state !== "na" ? umIn(w.resets) : "";
   r.append(umEl("div", "urh", dsIcon(umMark(p.id), 16, {cls: "umk"}), umEl("b", "", p.name), p.plan ? umEl("span", "uplan", p.plan) : null, umEl("span", "sp"),
     wLeft ? umEl("span", "urr", `Resets in ${wLeft}`) : null));
+  let scope = "";
   if (p.state !== "na") for (const x of umWins(p)) {
     const pct = umPct(x), left = umIn(x.resets);
-    r.append(umEl("div", "uwin", umEl("span", "ul", x.label), umBar(pct ?? 0), umEl("span", "upct", umPctText(pct)), umEl("span", "ur", pct == null ? "reset" : left ? `in ${left}` : "")));
+    const next = umScope(x);
+    if (next !== scope) r.append(umEl("div", "unote", next || "Other pools"));
+    scope = next;
+    r.append(umEl("div", "uwin", umEl("span", "ul", x.label), umBar(pct ?? 0), umEl("span", "upct", umPctText(pct)), umEl("span", "ur", pct == null ? umMissing(x) : left ? `in ${left}` : "")));
   }
+  if (umWins(p).some(x => x.family) || ["agy", "claude", "pi", "gemini"].includes(p.id) && umWins(p).some(x => /^(opus|sonnet|fable|haiku|claude|gpt|gemini|flash|pro|lite)$/i.test(x.label)))
+    r.append(umEl("div", "unote", "When a family pool is full, routing skips its models until reset."));
   const n = umNote(p, w); if (n) r.append(n);
   return r;
 }

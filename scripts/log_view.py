@@ -5,7 +5,7 @@
     log_view.py redact < text     one JSON line: {text, removed}: the text with private details replaced by placeholders
 
 Usage reads the sessions' own transcripts: Claude Code's message usage (deduplicated by message id, since a streamed message
-repeats it) and Codex's last token_count per rollout. Cost is only for Claude models in PRICES, from list prices per million
+repeats it), Codex's last token_count per rollout, and Antigravity's planner steps. Cost is only for Claude models in PRICES, from list prices per million
 tokens, so it is an estimate and is labelled one; Codex reports tokens only, and nothing is invented for it.
 Redaction runs audit.py's secret and personal-data patterns, the owner's leak.re terms, this account's name, and paths,
 hosts and URLs.
@@ -76,7 +76,7 @@ def _read(path: Path, offset: int = 0) -> tuple[list[dict[str, Any]], int]:
                 if not raw.endswith(b"\n"):
                     break
                 offset += len(raw)
-                if b'"usage"' in raw or b'"token_count"' in raw or b'"turn_context"' in raw:
+                if b'"assistant"' in raw or b'"usage"' in raw or b'"token_count"' in raw or b'"turn_context"' in raw or b'"PLANNER_RESPONSE"' in raw:
                     try:
                         d = json.loads(raw)
                     except ValueError:
@@ -96,17 +96,53 @@ def _contrib(model: str, u: dict[str, Any]) -> tuple[int, int, int, int, float |
     return i + cr + cw, o, cr, cw, cost
 
 
+def _tokens_known(row: Any) -> bool:
+    return isinstance(row, dict) and all(type(row.get(k)) is int and row[k] >= 0 for k in ("input_tokens", "output_tokens"))
+
+
+def agy_scan(path: Path, st: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Antigravity reports uncached input per planner step. A repeated step replaces its earlier reading."""
+    st = st or {"offset": 0, "steps": {}}
+    rows, st["offset"] = _read(path, st["offset"])
+    steps = st["steps"]
+    for row in rows:
+        if row.get("type") != "PLANNER_RESPONSE":
+            continue
+        index = row.get("step_index")
+        key = str(index) if type(index) is int else f"#{len(steps)}"
+        if _tokens_known(row):
+            cr = _num(row.get("cache_read_tokens"))
+            steps[key] = [row["input_tokens"] + cr, row["output_tokens"], cr, str(row.get("model") or "")]
+        else:
+            steps.setdefault(key, None)
+    return st
+
+
+def _agy_out(st: dict[str, Any]) -> dict[str, Any]:
+    steps = [v for v in st["steps"].values() if v]
+    return {"in": sum(v[0] for v in steps), "out": sum(v[1] for v in steps), "cache_read": sum(v[2] for v in steps),
+            "models": {v[3] for v in steps if v[3]}, "cost_cents": None, "known": bool(steps),
+            "partial": len(steps) < len(st["steps"])}
+
+
 def claude_scan(path: Path, st: dict[str, Any] | None = None) -> dict[str, Any]:
     """A Claude Code transcript's messages, {id: [model, in, out, cache read, cache write]}, carried on from `st` (what an
     earlier read left). A streamed message repeats its usage: the fullest copy counts."""
     st = st or {"offset": 0, "msgs": {}}
     objs, st["offset"] = _read(path, st["offset"])
     msgs = st["msgs"]
+    missing = st.setdefault("missing", {})
     for d in objs:
         m = d.get("message")
-        if not isinstance(m, dict) or not isinstance(m.get("usage"), dict):
+        if not isinstance(m, dict) or not (d.get("type") == "assistant" or m.get("role") == "assistant" or "usage" in m):
             continue
-        mid = hashlib.sha256(str(m.get("id") or d.get("uuid") or f"#{len(msgs)}").encode()).hexdigest()[:12]  # compact: the cache keeps one per message
+        ident = m.get("id") or d.get("uuid") or f"#{len(msgs) + len(missing)}"
+        mid = hashlib.sha256(str(ident).encode()).hexdigest()[:12]
+        if not _tokens_known(m.get("usage")):
+            if mid not in msgs:
+                missing[mid] = True
+            continue
+        missing.pop(mid, None)
         tin, tout, cr, cw, _ = _contrib("", m["usage"])
         if mid not in msgs or tout >= msgs[mid][2]:
             msgs[mid] = [str(m.get("model") or ""), tin, tout, cr, cw]
@@ -153,8 +189,10 @@ def codex_scan(path: Path, st: dict[str, Any] | None = None) -> dict[str, Any]:
         if d.get("type") == "turn_context" and p.get("model"):
             st["model"] = str(p["model"])
         info = p.get("info") if p.get("type") == "token_count" else None
-        if isinstance(info, dict) and isinstance(info.get("total_token_usage"), dict):
-            st["last"] = info["total_token_usage"]
+        if isinstance(info, dict):
+            st["partial"] = not _tokens_known(info.get("total_token_usage"))
+            if not st["partial"]:
+                st["last"] = info["total_token_usage"]
     return st
 
 
@@ -193,20 +231,24 @@ def _session_state(f: Path, kind: str, cache: dict[str, Any]) -> dict[str, Any] 
         return None
     hit = cache.get(str(f))
     was = hit.get("st", {}).get("offset") if isinstance(hit, dict) and isinstance(hit.get("st"), dict) else None  # before the scan moves it
-    st = hit.get("st") if isinstance(hit, dict) and hit.get("kind") == kind and hit.get("id") == ident and isinstance(hit.get("st"), dict) else None
+    st = hit.get("st") if isinstance(hit, dict) and hit.get("version") == 2 and hit.get("kind") == kind and hit.get("id") == ident and isinstance(hit.get("st"), dict) else None
     try:
         size = f.stat().st_size
     except OSError:
         return None
     if st is not None and (not isinstance(st.get("offset"), int) or st["offset"] > size):
         st = None
+    truncated = st.get("truncated", False) if st else size > TAIL and kind != "codex"
+    scan = {"agy": agy_scan, "claude": claude_scan, "codex": codex_scan}[kind]
     try:
-        st = claude_scan(f, st) if kind == "claude" else codex_scan(f, st)
+        st = scan(f, st)
     except (KeyError, TypeError, AttributeError, ValueError):  # a cache from another shape: start over
-        st = claude_scan(f) if kind == "claude" else codex_scan(f)
+        st = scan(f)
+    st["truncated"] = truncated
+    st["pending"] = st["offset"] < size
     old = cache.get(str(f))
-    cache[str(f)] = {"kind": kind, "id": ident, "st": st, "at": int(time.time())}
-    if not (isinstance(old, dict) and was == st.get("offset") and old.get("id") == ident):
+    cache[str(f)] = {"version": 2, "kind": kind, "id": ident, "st": st, "at": int(time.time())}
+    if not (isinstance(old, dict) and old.get("version") == 2 and was == st.get("offset") and old.get("id") == ident):
         cache["\0dirty"] = True
     elif time.time() - (old.get("at") or 0) < CACHE_TOUCH:
         cache[str(f)]["at"] = old.get("at")  # unchanged and recently seen: no write for it
@@ -245,22 +287,35 @@ def _save_cache(cache: dict[str, Any]) -> None:
                 os.unlink(tmp)
 
 
+def _session_total(kind: str, st: dict[str, Any], seen: set[str]) -> dict[str, Any]:
+    if kind == "agy":
+        return _agy_out(st)
+    if kind == "codex":
+        return {**_codex_out(st), "known": _tokens_known(st["last"]), "partial": st.get("partial", False)}
+    return {**_claude_total(st["msgs"], seen), "known": bool(st["msgs"]), "partial": bool(st["missing"])}
+
+
 def usage(files: list[tuple[Path, str]]) -> dict[str, Any]:
-    """The sessions' totals, oldest first so a resumed session's carried-over messages count once. cost_cents is None
-    when any session with tokens has no price (Codex, an unknown model) or can't be read (agy): a partial sum would read
-    as the whole cost."""
-    tot: dict[str, Any] = {"in_tokens": 0, "out_tokens": 0, "cache_read": 0, "sessions": 0, "cost_cents": 0.0, "models": set()}
+    """Oldest first so resumed sessions count carried messages once. Empty placeholders aren't sessions."""
+    tot: dict[str, Any] = {"in_tokens": 0, "out_tokens": 0, "cache_read": 0, "sessions": 0, "cost_cents": 0.0,
+                           "models": set(), "breakdown": [], "missing": 0}
     cache, seen = _load_cache(), set[str]()
     for f, kind in sorted(files, key=lambda x: _mtime(x[0])):
-        sub = kind == "claude-sub"  # a subagent's transcript: its tokens count, it isn't a session of its own
+        sub = kind == "claude-sub"
         kind = "claude" if sub else kind
-        if kind not in ("claude", "codex"):
-            if f.exists():
-                tot["cost_cents"] = None  # a session whose tokens it can't read
+        if not f.exists():
             continue
-        st = _session_state(f, kind, cache)
-        u = None if st is None else _claude_total(st["msgs"], seen) if kind == "claude" else _codex_out(st)
-        if not u or not (u["in"] or u["out"]):
+        st = _session_state(f, kind, cache) if kind in ("claude", "codex", "agy") else None
+        if st is not None and not st["offset"] and not st["pending"]:
+            continue
+        u = _session_total(kind, st, seen) if st else {"known": False}
+        partial = not u["known"] or u.get("partial", False) or bool(st and (st["truncated"] or st["pending"]))
+        if partial:
+            tot["missing"] += 1
+            tot["cost_cents"] = None
+        tot["breakdown"].append({"harness": "claude-sub" if sub else kind, "in_tokens": u.get("in") if u["known"] else None,
+                                 "out_tokens": u.get("out") if u["known"] else None, "partial": partial})
+        if not u["known"]:
             continue
         tot["sessions"] += 0 if sub else 1
         tot["in_tokens"] += u["in"]

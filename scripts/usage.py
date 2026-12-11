@@ -2,9 +2,7 @@
 
   current(agents=None, refresh_ok=True, since=0, force=False) -> [provider], in config `agents` order (installed and signed-in ones only)
   provider: {id, name, state: ok|failed|na, windows: [{label, pct, resets}], plan?, note?, at?, src?}
-    (usage.json alone also keeps agy's `other`: [{label, pct, resets, scope?}], the windows routing reads that its card doesn't
-     show: the Claude and GPT ones, plus the last summary windows that haven't reset while the summary call fails; and each
-     summary window's `scope`, the models its group counts. view() leaves both out)
+    pools: display windows including scoped limits. The original windows list remains separate for older clients.
     pct: 0-100 used; resets: epoch seconds or None; at: when the windows were read (a failed refresh keeps the last ones)
   `usage.py [--force]` prints it as JSON.
 
@@ -21,7 +19,7 @@ that started after the last fetch (the footer's ↻) fetches again, except durin
             ~/.gemini/antigravity-cli/antigravity-oauth-token: retrieveUserQuota's per-model pools for Gemini (its own quota, no
             5h or weekly window), loadCodeAssist's tier as the plan. retrieveUserQuotaSummary's grouped 5h and weekly windows
             count only the Claude and GPT models agy also runs: they go in `other`, for routing
-            (harness_limits, guardrails), never on the card (a group naming Gemini would be). A failed retrieveUserQuota is a
+            (harness_limits, guardrails), also shown under pools. A failed retrieveUserQuota is a
             failed refresh; a failed retrieveUserQuotaSummary keeps the last summary windows that haven't reset, for routing
   gemini    the same methods on cloudcode-pa.googleapis.com with Gemini CLI's ~/.gemini/oauth_creds.json: one window per
             model pool; an API-key or Vertex sign-in is n/a (billed, no plan quota)
@@ -460,8 +458,6 @@ def agy():
     wins, covered = summary or ([], frozenset())
     wins = wins + google_pools(quota.get("buckets"), covered)
     lca, _ = _google_try(lambda: _get(AGY_URL + "loadCodeAssist", hdr, {"metadata": {**GOOGLE_META, "ideType": "ANTIGRAVITY"}}))
-    # the card is Antigravity's Gemini quota; the Claude and GPT windows (`other`) only steer routing (harness_limits and
-    # guardrails read usage.json). Each window keeps its `scope` there, so a Gemini group's 5h holds Gemini alone; view() drops it.
     # Without the summary the per-model pools don't show its limits (a spent Claude week reads full): `_no_summary` has merge()
     # keep the last summary windows that haven't reset, for routing.
     return {"windows": [w for w in wins if counts_gemini(w)], "other": [w for w in wins if not counts_gemini(w)], "src": "api",
@@ -529,7 +525,7 @@ KEPT = ("windows", "other", "at", "plan", "src")  # what a failed refresh keeps 
 
 def merge(old, new):
     """A failed refresh keeps the last windows it had (shown with their age). An older rollout fallback never clobbers a fresher reading.
-    An agy refresh without its summary keeps the last summary windows that haven't reset, in `other` (routing, never the card)."""
+    An agy refresh without its summary keeps the last summary windows that haven't reset, in `other` (routing and display)."""
     fail_note = new.get("_fail")
     clean = {k: v for k, v in new.items() if k not in ("_fail", "_no_summary")}
     if not (isinstance(old, dict) and (old.get("windows") or old.get("other"))):
@@ -544,7 +540,7 @@ def merge(old, new):
     if new.get("_no_summary"):  # agy's summary failed: its last group windows (`scope`), on the card or not, stand for routing
         now = time.time()  # until they reset (one without a reset would look fresh forever under the new `at`)
         prev = [w for k in ("windows", "other") if isinstance(old.get(k), list) for w in old[k]]
-        last = [w for w in prev if isinstance(w, dict) and w.get("scope") and _num(w.get("resets")) and w["resets"] > now]
+        last = [{**w, "retained": True} for w in prev if isinstance(w, dict) and w.get("scope") and _num(w.get("resets")) and w["resets"] > now]
         clean["other"] = last + clean.get("other", [])
     return clean
 
@@ -595,8 +591,20 @@ def _save(d):
 
 
 def view(e):
-    """The page's entry: no `other`, and windows without agy's `scope` (routing reads both from usage.json)."""
+    """Keep the legacy windows for older clients. Expose family names without copying provider descriptions."""
     out = {k: e[k] for k in ("id", "name", "state", "plan", "note", "windows", "at", "src") if k in e}
+    if e.get("id") == "agy":
+        pools = []
+        for key in ("windows", "other"):
+            for w in e[key] if isinstance(e.get(key), list) else []:
+                if not isinstance(w, dict):
+                    continue
+                pool = {k: w[k] for k in ("label", "pct", "resets", "retained") if k in w}
+                families = _scope_fams(str(w.get("scope") or ""))
+                if families:
+                    pool["family"] = " + ".join(sorted(families))
+                pools.append(pool)
+        out["pools"] = pools
     if isinstance(out.get("windows"), list):
         out["windows"] = [{k: v for k, v in w.items() if k != "scope"} if isinstance(w, dict) else w for w in out["windows"]]
     return out
@@ -625,10 +633,11 @@ def current(agents=None, refresh_ok=True, since=0, force=False):
     if os.environ.get("GREENLIGHT_USAGE") == "off":
         return []
     if agents is None:
-        cfg = CONFIG.get("agents")
-        raw = cfg if isinstance(cfg, (list, tuple)) and cfg else ["claude", "codex"]
+        cfg = CONFIG.get("agents") or ["claude", "codex"]
+        raw = [*cfg, *SOURCES] if isinstance(cfg, (list, tuple)) else ["claude", "codex"]
+        raw = [a for a in raw if isinstance(a, str) and harness.conf(harness.canonical(a)).get("enabled") is not False]
     else:
-        raw = agents if isinstance(agents, (list, tuple)) else ["claude", "codex"]
+        raw = list(agents) if isinstance(agents, (list, tuple)) else ["claude", "codex"]
     names = list(dict.fromkeys(c for a in raw if isinstance(a, str) and (c := harness.canonical(a).strip())))
     entries = None
     if refresh_ok:

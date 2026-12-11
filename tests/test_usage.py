@@ -697,3 +697,20 @@ def test_dashboard_and_terminal_usage_blocks_stay_identical():
         d_blk = dash.split(start, 1)[1].split(end, 1)[0]
         t_blk = term.split(start, 1)[1].split(end, 1)[0]
         assert d_blk == t_blk, f"usage-meters block drifted between dashboard.html and terminal.html ({start})"
+
+
+def test_usage_includes_active_accounts_outside_fallback_order(gl_home, monkeypatch):
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    monkeypatch.setattr(usage, "STATE", gl_home)
+    monkeypatch.setitem(usage.CONFIG, "agents", ["codex"])
+    monkeypatch.setitem(usage.harness.CONFIG, "harnesses", {"pi": {"enabled": False}})
+    entries = {h: {"id": h, "state": "ok", "windows": []} for h in ("pi", "codex", "agy")}
+    entries["agy"]["other"] = [{"label": "5h", "pct": 0, "scope": "Claude and GPT private description"},
+                               {"label": "Week", "pct": 100, "scope": "Gemini", "retained": True}]
+    usage._save({"p": entries})
+    result = usage.current(refresh_ok=False)
+    assert [p["id"] for p in result] == ["codex", "agy"]
+    monkeypatch.setitem(usage.CONFIG, "agents", None)
+    assert usage.current(refresh_ok=False) == result
+    assert result[1]["pools"] == [{"label": "5h", "pct": 0, "family": "Claude + GPT"},
+                                  {"label": "Week", "pct": 100, "family": "Gemini", "retained": True}]

@@ -321,6 +321,10 @@ local and SSH verification.
 - opencode, pi and Gemini CLI: dispatch, automations, the menubar chat, limit fallback, and Basement tmux launch/detection under native mode (`ade_basement.py` detects `claude`, `codex`, `agy`, `gemini`, `opencode`, and `pi`). The plain **Gemini CLI** entry runs that CLI's default model; `gemini-*` model IDs run through `agy`.
 - All six: Greenlight reads an agent's terminal (its last ~60 lines, `ade_common.agent_state`) as one of working, waiting for you, finished, stuck in a loop, rate limited, logged out or an unsent draft. Claude, Codex, agy and Gemini drafts are recognised (`ade_common.draft`); opencode and pi drafts read as empty.
 
+In Settings, the model selector shows where the selected catalog came from. Claude and Gemini CLI use bundled choices. Codex reads its local cache. Antigravity, OpenCode and Pi query their CLIs and cache the result for a day. A stale catalog stays selectable if refresh fails. Each harness also has a default that respects its configured model. Search appears for groups with more than 20 choices.
+
+The footer shows signed-in accounts in fallback order, followed by other installed accounts. Open a meter to see family limits and retained readings. A dash means the reading is unavailable or has reset. In All output, hover the token count for each transcript’s input and output. Input includes cache reads. Partial totals exclude missing readings, and an estimated cost appears only for complete usage with known Claude pricing.
+
 ### Restricted calls
 
 Background text generation (including suggestions, page design and System One CLI calls) runs without tools. Nightly patch review receives only the supplied prompt and diff. Both use a fresh directory and ignore `bypass`. Only Claude Code currently qualifies. It must support safe mode, strict MCP configuration, disabled commands, an empty tool list and explicit file read denial to prevent automatic `@file` expansion. Greenlight skips other CLIs, including Codex and Antigravity, even when selected as the primary. Without an eligible runner, generation returns no answer and review fails.
