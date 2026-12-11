@@ -65,7 +65,8 @@ python3 scripts/auto.py install        # the scheduler (systemd user timer, or l
 app/build.sh                           # optional: ~/Applications/Greenlight.app
 ```
 
-Then run `/greenlight` in Claude Code, or add a scheduled run with `auto.py add` (see `SKILL.md`). For a scheduled run
+For Claude Code, Antigravity or Codex, [set up the harness on each agent host](#set-up-a-workspace-agent).
+You can also run `/greenlight` in Claude Code, or add a scheduled run with `auto.py add` (see `SKILL.md`). For a scheduled run
 with no LLM session, `auto.py add greenlight --schedule "*/30 * * * *" --orchestrator` runs `orchestrate.py tick`.
 
 Between scheduled ticks, micro-ticks act on one workspace within seconds (`orchestrate.py tick --workspace <path>`).
@@ -167,8 +168,65 @@ An interactive session (a dispatch, a Basement tab) gets `--skip-trust` only in 
 
 Unattended work (automations, the menubar chat) runs shell commands, so in safe mode some tasks stop at a refused permission. Only set `bypass` on a machine you're comfortable letting an agent drive.
 
-Support differs by harness:
-- Claude, Codex and agy (Antigravity): first-class everywhere — dispatch, automations, menubar chat, background agents (workspace pages, suggestions, tab naming), System One (`decide.py`), Basement pane detection/launch/alerts, dashboard avatars and transcript mirror (`All output`), limit fallback, and dynamic model discovery (`harness.py models`; `<harness>:<model>` pins any model to a specific harness).
+### Set up a workspace agent
+
+Run the [Quick start](#quick-start) on the machine that runs the agent. The checkout under
+`~/.claude/skills` also works as the script directory for Codex and Antigravity. You can use
+Greenlight Center without installing Claude Code or invoking a slash command.
+
+1. Start each CLI you plan to use as the account that runs Greenlight. Complete its sign-in and
+   try a short prompt. On an SSH host, do this there too. Authenticate `gh` or `glab` on that host
+   for forge reads. Configure approved MCP servers, plugins and search access separately in each
+   CLI that supports them. Switching providers does not transfer credentials or connector access.
+2. Merge the keys below into that host's `~/.greenlight/config.json`. This example puts Antigravity
+   first for dispatch and selects it for dashboard calls. For a single CLI, use just its name in
+   `agents` and set `llm_harness` to the same name. Check existing [model fallbacks](#quota-fallback)
+   and model pins before changing providers.
+
+   ```json
+   {
+     "agents": ["agy", "claude", "codex"],
+     "llm_harness": "agy"
+   }
+   ```
+
+3. From the checkout, run `python3 scripts/diag.py doctor` and check the configured agent binaries
+   and forge login. Run `python3 scripts/harness.py models` to inspect model IDs. A listed model
+   can still be unavailable to your account or out of quota.
+4. Register a trusted scratch repository with `python3 scripts/greenlight.py repos add /path/to/repo`.
+   In the Basement on that host, choose **New workspace…**, select the repo and enter a goal such as
+   “Read README.md and tell me its first heading.” Check the agent named on the Start tile and review
+   any repo setup command before choosing **Create workspace**. Confirm the reply matches the file
+   on the new branch.
+
+### What changes with the provider
+
+| CLI | Model source | Chief images | Recovery after tmux loss |
+|---|---|---|---|
+| Claude Code (`claude`) | Bundled list | Needs a file tool that can read the image | Uses the recorded interactive session ID when available |
+| Antigravity (`agy`) | `agy models`, cached for a day | Needs a file tool that can read the image | Can reopen the latest conversation |
+| Codex (`codex`) | Local model cache and configured pin | Passed directly with `--image` | Can reopen the latest conversation |
+
+When several sessions share a directory, check the conversation before continuing work. If a
+question has no reply card, answer in the terminal. For image tasks, choose a model that can
+interpret images and confirm it can describe the contents.
+
+Chief sends the scoped board and a handoff on fallback. Keep key decisions in workspace notes
+because native conversation history stays with the original provider. After changing standing
+instructions, start a fresh Codex or Antigravity conversation to pick up the new text. Claude Code
+receives the instructions on each turn and supports Chief's Compact action.
+
+Chief's Claude permission profile can turn supported denials into approval cards. On Codex and
+Antigravity, check the CLI permissions if a read fails without a card. Leave bypass off. A
+workspace agent's default permissions can allow edits. For background generation and reviews,
+tool restrictions also vary by runner.
+
+[Cross-harness parity](https://github.com/cbarraford/greenlight/issues/552) tracks the remaining
+differences, including skill discovery, repository hooks, desktop helpers, usage reporting and
+local and SSH verification.
+
+### Other harnesses
+
 - opencode, pi and Gemini CLI: dispatch, automations, the menubar chat, limit fallback, and Basement tmux launch/detection under native mode (`ade_basement.py` detects `claude`, `codex`, `agy`, `gemini`, `opencode`, and `pi`). The plain **Gemini CLI** entry runs that CLI's default model; `gemini-*` model IDs run through `agy`.
 - All six: Greenlight reads an agent's terminal (its last ~60 lines, `ade_common.agent_state`) as one of working, waiting for you, finished, stuck in a loop, rate limited, logged out or an unsent draft. Claude, Codex, agy and Gemini drafts are recognised (`ade_common.draft`); opencode and pi drafts read as empty.
 - Claude only: conversations can be compacted from the chat.
