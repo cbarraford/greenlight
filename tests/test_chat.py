@@ -3548,3 +3548,39 @@ def test_chat_uses_next_subscription_and_separate_resume_file(gl_home, monkeypat
     chat.TURN["subscription"] = "b"
     assert chat.session_path("codex").endswith("session_codex_b" + chat.scope_suffix())
     chat.TURN.pop("subscription", None)
+
+
+def test_approval_and_compact_resume_the_subscription_that_answered(gl_home, monkeypatch):
+    import dash, greenlight
+
+    monkeypatch.setattr(chat, "DIR", str(gl_home / "chat"))
+    monkeypatch.setattr(chat, "PIDFILE", str(gl_home / "pid"))
+    monkeypatch.delenv("GREENLIGHT_ONLY", raising=False)
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"subscriptions": [
+        {"id": "a", "config_dir": str(gl_home / "claude-a")},
+        {"id": "b", "config_dir": str(gl_home / "claude-b")},
+    ]}})
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
+    monkeypatch.setattr(dash, "board", lambda **kw: ("", dash.BoardAllow()))
+    monkeypatch.setattr(chat, "emit", lambda **e: e)
+    seen = []
+
+    def fake_run(cmd, engine, text, norm, **kw):
+        sub = chat.TURN["subscription"]
+        seen.append((sub, chat.session(engine)))
+        if len(seen) == 1:
+            return None, "Please run /login"
+        norm.reply = "Done."
+        norm.pending_done = {"e": "done", "ok": True, "text": norm.reply, "context": 0, "window": None, "ms": None}
+        return "session-b", None
+
+    monkeypatch.setattr(chat, "run", fake_run)
+    chat.turn("Start", "claude-haiku-5-5", None)
+    assert seen[:2] == [("a", None), ("b", None)]
+    assert chat.session_owner("claude") == "b"
+    chat.turn("Approved", "claude-haiku-5-5", None, allow=("Bash(echo *)",))
+    assert seen[2] == ("b", "session-b")
+    chat.dispatch(["compact", "--model", "claude-haiku-5-5"])
+    assert seen[3] == ("b", "session-b")
+    chat.clear_chat()
+    assert chat.session_owner("claude") is None

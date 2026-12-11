@@ -770,11 +770,23 @@ def tokens(norm):
 
 
 
-def session_path(engine):
+def session_path(engine, subscription=None):
     base = "session" if engine == "claude" else f"session_{engine}"
-    if sub := TURN.get("subscription"):
+    if sub := TURN.get("subscription") if subscription is None else ("" if subscription == "default" else subscription):
         base += f"_{sub}"
     return os.path.join(DIR, base + scope_suffix())
+
+
+def session_owner(engine):
+    """Subscription that last completed a turn for this provider and window."""
+    import subscriptions  # noqa: PLC0415 - avoid loading config before chat setup
+
+    try:
+        with open(os.path.join(DIR, f"session_owner_{engine}" + scope_suffix())) as fh:
+            sub = fh.read().strip()
+    except FileNotFoundError:
+        return None
+    return sub if sub in {entry["id"] for entry in subscriptions.for_harness(engine)} else None
 
 
 def adopt_legacy_scope_unlocked():
@@ -1237,8 +1249,8 @@ def live_question_status(snapshot):
     return "valid"
 
 
-def session(engine, val=None):
-    f = session_path(engine)
+def session(engine, val=None, subscription=None):
+    f = session_path(engine, subscription)
     if val is not None:
         with scope_lock():
             if scope_current_unlocked():
@@ -2038,10 +2050,12 @@ def _run_chat_attempt(
 
 def _chat_candidates(model, effort, compact):
     primary_engine, primary_model = harness.route(model)
-    if compact or TURN.get("allow"):  # approvals are scoped to Claude; never fail over to another provider
+    if compact or TURN.get("allow") or TURN.get("turn_kind") == "approval":  # these turns resume the provider's session
         import subscriptions  # noqa: PLC0415 - an approval or compact turn stays with one provider
 
         one = (primary_engine, primary_model, None if compact else effort)
+        if owner := session_owner(primary_engine):
+            return [(subscriptions.key(primary_engine, owner), *one[1:])], False
         ready = harness.subscription_fallbacks([one])
         first = (subscriptions.key(primary_engine, subscriptions.for_harness(primary_engine)[0]["id"]), *one[1:])
         return (ready[:1] or [first]), False
@@ -2251,6 +2265,9 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
                     "context": 0, "window": None, "ms": None}
         if new_sid:
             _write_private(session_path(engine), new_sid)
+        if not err and session(engine):
+            _write_private(os.path.join(DIR, f"session_owner_{engine}" + scope_suffix()),
+                           TURN.get("subscription") or "default")
         if err and not compact or compact and not err:
             with contextlib.suppress(OSError):
                 os.remove(os.path.join(DIR, SEEN))
@@ -2520,7 +2537,7 @@ def dispatch(args):
         apply_only(opt)  # the window's own session, as `send` resumes it; without --only, the every-project one
         with scope_lock():
             adopt_legacy_scope_unlocked()  # a first Compact after upgrading still finds the window's old session
-        if not session("claude"):
+        if not session("claude", subscription=session_owner("claude")):
             emit(e="done", ok=True, text="Nothing to compact yet.", context=0, window=None, ms=None)
         else:
             turn("/compact", opt("--model"), None, compact=True)
