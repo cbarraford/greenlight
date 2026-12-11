@@ -365,15 +365,23 @@ final class UITestServer {
     }
 
     /// A Center window's chat as it's laid out: in its pane (under the pane's 1px edge) or its own window, hidden or not, and how many
-    /// controls its header bar holds (SwiftUI's KeyViewProxy in the top bar: New chat, then style, voice and pop-out).
+    /// controls its header and footer hold (SwiftUI's KeyViewProxy: footer model, Start over, Context).
     static func chatState(_ c: Core, _ chat: NSView, slot: NSView, hidden: Bool, shown: Bool, win: NSWindow?) -> [String: Any] {
         let edge = slot.subviews.first { $0 is NSBox }
         let knobs = chat.subviews.filter { k in
             String(describing: type(of: k)) == "KeyViewProxy" && (chat.isFlipped ? k.frame.minY : chat.bounds.height - k.frame.maxY) < DS.Layout.barHeight
         }
+        let footer = chat.subviews.filter { k in
+            String(describing: type(of: k)) == "KeyViewProxy" && (chat.isFlipped ? chat.bounds.height - k.frame.maxY : k.frame.minY) < DS.Layout.footerHeight
+        }.sorted { $0.frame.minX < $1.frame.minX }
+        let footerFits = footer.allSatisfy { $0.frame.minX >= 0 && $0.frame.maxX <= chat.bounds.width }
+            && zip(footer, footer.dropFirst()).allSatisfy { $0.0.frame.maxX <= $0.1.frame.minX }
         return ["hidden": hidden, "out": c.chatOut, "shown": shown, "inPane": chat.superview === slot, "paneHidden": slot.isHidden,
                 "paneWidth": Int(slot.frame.width), "chatWidth": Int(chat.frame.width), "edgeWidth": edge.map { Int($0.frame.width) } ?? 0,
-                "headerKnobs": knobs.count, "missed": c.missed, "windowVisible": win?.isVisible ?? false,
+                "headerKnobs": knobs.count, "footerControls": footer.count, "footerFits": footerFits,
+                "resetComplete": c.msgs.first?.text.hasPrefix("Context cleared. New conversation.") == true
+                    && c.context == 0 && c.clearingCount(on: c.chatHost) == 0,
+                "missed": c.missed, "windowVisible": win?.isVisible ?? false,
                 "chatInWindow": win.map { chat.window === $0 } ?? false, "look": c.voice.look.id, "captions": c.voice.captions, "voiceOn": c.voice.on || c.voice.starting]
     }
 

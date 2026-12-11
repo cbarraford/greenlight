@@ -514,9 +514,20 @@ def chat_pane(ui, a, shots):
     for who, c in (("main", main), (f"l1:{a}", mine)):
         assert c["inPane"] and not c["paneHidden"] and not c["out"] and c["edgeWidth"] == 1, (who, c)
         assert c["paneWidth"] >= 320 and c["chatWidth"] == c["paneWidth"], ("the chat fills its pane, no wider", who, c)
-    assert mine["headerKnobs"] == main["headerKnobs"] >= 4, ("style, voice and pop-out in L1's header too", main, mine)
+        assert c["footerControls"] == 3, ("model, Start over and Context in the footer", who, c)
+        assert c["footerFits"], ("footer controls fit without clipping or overlap", who, c)
+    assert mine["headerKnobs"] == main["headerKnobs"] >= 3, ("style, voice and pop-out in L1's header too", main, mine)
     knobs = mine["headerKnobs"]
     print(f"ok  L1 {a}'s chat pane matches the main one's: 1px edge, chat {mine['chatWidth']}pt in a {mine['paneWidth']}pt pane, {knobs} header controls")
+    assert ui.action("press", steps=[f"click:ChatView~-2@l1:{a}"])["ok"]  # real AppKit click on Start over, beside Context
+    wait(lambda: chats()[1]["resetComplete"], what="Start over in L1's footer clears its context and starts a new session")
+    assert not chats()[0]["resetComplete"], "Start over in L1's footer cleared the main chat too"
+    for look in ("light", "dark"):
+        assert ui.action("setAppearance", mode=look)["ok"]
+        time.sleep(0.4)  # SwiftUI repaints its footer after the appearance change
+        shot = shots / f"l1-chat-footer-{look}.png"
+        assert ui.screenshot(shot, window=f"l1:{a}")["ok"] and shot.read_bytes().startswith(b"\x89PNG"), shot
+    assert ui.action("setAppearance", mode="system")["ok"]
 
     # the header's knobs, by real clicks; counted from the end of its row each time (the style changes what's left of them):
     # style, voice, pop-out. Voice isn't pressed: the test Mac has no microphone grant.
