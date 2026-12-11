@@ -3654,3 +3654,17 @@ def test_agy_command_with_distinct_cwd_is_blocked(tmp_path, monkeypatch):
     card = chat.save_denials(norm.denials, engine="agy")[0]
     assert card["kind"] == "blocked" and "/other" in card["what"]
     assert not chat._load_approvals()
+
+
+
+def test_agy_summary_cannot_restore_a_blocked_command(tmp_path, monkeypatch):
+    _isolate_approvals(tmp_path, monkeypatch)
+    norm = Norm()
+    norm.agy({"event": "step_update", "step_update": {"state": "ERROR", "step_type": "tool", "tool_name": "run_command",
+              "tool_info": {"parameters": {"CommandLine": "ls", "Cwd": "/other"},
+                            "error": {"message": "permission check failed for unsandboxed command"}}}})
+    norm.agy({"event": "result", "result": {"status": "SUCCESS", "denied_actions": [
+        {"action": "command"}, {"action": "command", "command": "ls"}]}})
+    cards = chat.save_denials(norm.denials, engine="agy")
+    assert len(cards) == 1 and cards[0]["kind"] == "blocked"
+    assert not chat._load_approvals()

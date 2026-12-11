@@ -96,6 +96,9 @@ def call(arguments, roots, excluded=()):
     except NeedsApproval:
         return {"content": [{"type": "text", "text": "Chief approval required"}], "isError": True,
                 "structuredContent": {"approval_required": True}}
+    except subprocess.CalledProcessError as error:
+        message = page(error.stdout, 0) if error.stdout else str(error)
+        return {"content": [{"type": "text", "text": message}], "isError": True}
     except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as error:
         message = "Cannot follow a link" if getattr(error, "errno", None) == errno.ELOOP else str(error)
         return {"content": [{"type": "text", "text": message}], "isError": True}
@@ -117,7 +120,13 @@ def respond(request, roots, excluded):
 
 def serve(roots, excluded):
     for line in sys.stdin:
-        request = json.loads(line)
+        try:
+            request = json.loads(line)
+        except ValueError:
+            print(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}), flush=True)
+            continue
+        if not isinstance(request, dict):
+            continue
         if "id" not in request:
             continue
         reply = {"jsonrpc": "2.0", "id": request["id"]}
