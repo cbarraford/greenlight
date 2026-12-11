@@ -124,7 +124,7 @@ State and config live in `$GREENLIGHT_HOME` (default `~/.greenlight`). `config.j
 | `review_bot` | `null` | a bot the `review_bot` lifecycle step assigns; `null` skips the step |
 | `agents` | `["claude", "codex"]` | dispatch order; on a usage limit Greenlight moves to the next |
 | `bins` | `{}` | paths for CLIs the backend can't find on its PATH, e.g. `{"wt": "~/tools/wt"}`; it already looks in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.cargo/bin`, `/opt/local/bin`, Nix profiles, and `~/bin` |
-| `harnesses` | `{}` | per agent: `{"bypass": true}` for full access, `{"bin": "/path"}` |
+| `harnesses` | `{}` | per agent: `{"bypass": true}` for full access, `{"bin": "/path"}`, or `subscriptions` for separate Claude/Codex logins |
 | `llm_harness` | `"claude"` | runs the dashboard's own LLM calls (page design, suggestions) |
 | `merge_method` | `"merge"` | `merge`, `squash` or `rebase` |
 | `require_human_approval` | `true` | without `automerge`, a human signs off every merge: a reviewer where the forge requires approvals, else you ("merge it?"); `false`: a mergeable MR with no other human's approval merges anyway |
@@ -249,6 +249,22 @@ local and SSH verification.
 ## Quota fallback
 
 Greenlight tries available models in order for Chief, automations, workspace launches, reviews, suggestions, and page design. It uses the cached usage windows and remembers quota errors across requests. A model-specific limit leaves other models eligible, while a subscription-wide limit pauses that account's candidates. The primary becomes eligible again when the window resets or the cooldown expires.
+
+For separate Claude or Codex logins, list the existing credential directories in preference order. Greenlight tries each subscription of a provider before moving to the next provider. Direct launches use the first one; existing installs with no list keep their current login. Greenlight reads credentials from these directories and does not copy or edit them.
+
+```json
+"harnesses": {
+  "claude": {"subscriptions": [
+    {"id": "work", "label": "Work", "config_dir": "~/.claude-work"},
+    {"id": "personal", "label": "Personal", "config_dir": "~/.claude-personal"}
+  ]},
+  "codex": {"subscriptions": [
+    {"id": "team", "label": "Team", "home": "~/.codex-team"}
+  ]}
+}
+```
+
+Each `id` must be unique within its provider and cannot be `default`. Credential paths must be absolute or start with `~/`. The footer and Settings show each login's state and reset windows. `python3 scripts/harness.py limits` shows per-subscription limits; `limits --clear claude:work` clears one recorded cooldown, while `limits --clear claude` clears them all.
 
 Set `agents` to the harnesses you want Greenlight to use. In `config.json`, `model_fallbacks` accepts an ordered list of model IDs, with optional `@effort`, for each workflow. For example:
 

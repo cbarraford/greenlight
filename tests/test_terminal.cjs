@@ -467,6 +467,23 @@ test("the Basement's footer: the usage meters and their popover; the Pipe has no
   assert.deepEqual(page._errs, []); await page.close();
 });
 
+test("the Basement shows separate subscription resets in one provider popover", async page => {
+  page = await boot(page.context().browser());
+  const now = Math.floor(Date.now() / 1000);
+  const usage = [{id: "codex", name: "Codex", state: "ok", subscriptions: [
+    {id: "a", provider: "codex", label: "Work", name: "Codex", state: "ok", at: now,
+     windows: [{label: "5h", pct: 100, resets: now + 3600}]},
+    {id: "b", provider: "codex", label: "Personal", name: "Codex", state: "ok", at: now,
+     windows: [{label: "5h", pct: 23, resets: now + 7200}]},
+  ]}];
+  await page.evaluate(t => term.workspaces(t), {...TREES, usage});
+  await page.click("#bfoot .um[data-id=codex]");
+  assert.deepEqual(await page.$$eval("#umpop .urow", rows => rows.map(r => [r.dataset.id, r.querySelector(".urh b").textContent])),
+    [["a", "Work"], ["b", "Personal"]]);
+  assert.deepEqual(await page.$$eval("#umpop .urow .upct", rows => rows.map(r => r.textContent)), ["100%", "23%"]);
+  assert.deepEqual(page._errs, []); await page.close();
+});
+
 test("this Mac shows by its hostname; Rename tells the app, and the app's answer renames it", async page => {
   page = await boot(page.context().browser(), null, "?localname=cb-mbp");
   const names = () => page.$$eval("#tree .hchip, #tree .hc .ws .wn", e => e.map(x => x.textContent));

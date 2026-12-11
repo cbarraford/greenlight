@@ -3087,7 +3087,7 @@ def screen(ws, terminals):
     ws["agent"]["screen"] = {k: seen[k] for k in ("state", "prob", "provider")}
     if seen["state"] == "rate_limited" and seen["prob"] >= SURE:
         note_limit(agent_type or terms[0].get("agentIdentity"), lines, terms[0].get("lastOutputAt"),
-                   terms[0].get("handle") or "", model=ws["agent"].get("model"))
+                   terms[0].get("handle") or "", model=ws["agent"].get("model"), subscription=terms[0].get("subscription"))
     if seen.get("ask"):
         ws["agent"]["asking"] = seen["ask"]
     else:
@@ -3095,7 +3095,7 @@ def screen(ws, terminals):
     return seen
 
 
-def note_limit(agent, lines, out_ms=None, pane="", *, model=None):
+def note_limit(agent, lines, out_ms=None, pane="", *, model=None, subscription=None):
     """An agent's screen says it is out of quota: record it (harness_limits), so every pick skips it until the reset the
     screen names (agy's "Resets in 58h32m9s"), not only this workspace's handoff. Reading the same screen again each scan
     never pushes the reset back (harness_limits.note_screen_limit, which reads only the limit line and what follows)."""
@@ -3103,6 +3103,10 @@ def note_limit(agent, lines, out_ms=None, pane="", *, model=None):
     agent = harness.canonical(agent)
     if not agent or not isinstance(agent, str):
         return
+    if subscription:
+        import subscriptions  # noqa: PLC0415 - the pane's own credential location scopes its limit
+
+        agent = subscriptions.key(agent, subscription)
     secs = out_ms / 1000 if isinstance(out_ms, int | float) and not isinstance(out_ms, bool) else 0
     with contextlib.suppress(Exception):  # an unwritable limits file never fails a scan
         harness.note_screen_limit(agent, "\n".join(lines), printed=secs if 0 < secs <= time.time() else None, pane=pane, model=model)
@@ -3111,10 +3115,15 @@ def note_limit(agent, lines, out_ms=None, pane="", *, model=None):
 def handoff_agent(now):
     """The configured agent that takes over from `now` (out of quota): the first other one no known limit holds, else
     the first other one (the orchestrator waits while every candidate is capped). None when `now` is the only one."""
+    import harness  # noqa: PLC0415 - it imports this module
+    import subscriptions  # noqa: PLC0415 - another login of this harness takes the work first
+
+    name = harness.canonical(now)
+    if subscriptions.for_harness(name) != [{"id": "default", "label": "Default"}] and not harness.is_capped(name):
+        return now
     others = [a for a in CONFIG["agents"] if a != now]
     if not others:
         return None
-    import harness  # noqa: PLC0415 - it imports this module
     return harness.uncapped_first(others)[0]
 
 

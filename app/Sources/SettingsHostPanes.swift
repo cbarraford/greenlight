@@ -6,6 +6,21 @@ extension SettingsView {
 
     @ViewBuilder var automation: some View {
         heading("Automation", "What Greenlight does on \(hostLabel) between your visits: scanning workspaces, and the background agents that build the dashboard.")
+        let subscriptionRows: [(String, String)] = (c.usageSnapshot ?? []).flatMap { provider in
+            let name = provider["name"] as? String ?? provider["id"] as? String ?? "Agent"
+            return (provider["subscriptions"] as? [[String: Any]] ?? []).map { sub in
+                let label = sub["label"] as? String ?? sub["id"] as? String ?? "Subscription"
+                let state = sub["state"] as? String ?? "failed"
+                return ("\(name) · \(label)", state == "ok" ? "Signed in" : state == "out" ? "Signed out" : "Usage unavailable")
+            }
+        }
+        if !subscriptionRows.isEmpty {
+            box("Subscriptions", aside: "Sign in with each agent's CLI") {
+                ForEach(subscriptionRows.indices, id: \.self) { i in
+                    row(subscriptionRows[i].0) { Text(subscriptionRows[i].1).font(ds(DS.TypeRole.label)).foregroundColor(sub) }
+                }
+            }
+        }
         let failed = !c.greenlightEveryNote.isEmpty && !c.greenlightEveryLoading
         box("Workspace scan") {
             row("Scan every", c.greenlightEveryLoading ? "Checking \(hostLabel)…" : c.greenlightEvery == 0 ? "Off: nothing scans or starts agents on a schedule."

@@ -708,6 +708,14 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && cliArgs == " --fallback 'gpt-6.2-sol@high' --fallback 'gemini-4-neon-high@high'"
               && noFbArgs == " --no-fallback"
               && cappedHarnessesFromUsage(sampleUsage, now: nowEpoch) == Set(["claude"])
+              && cappedHarnessesFromUsage([["id": "claude", "subscriptions": [
+                  ["windows": [["label": "5h", "pct": 100, "resets": nowEpoch + 600]]],
+                  ["windows": [["label": "5h", "pct": 20, "resets": nowEpoch + 600]]],
+              ]]], now: nowEpoch).isEmpty
+              && cappedHarnessesFromUsage([["id": "claude", "subscriptions": [
+                  ["windows": [["label": "5h", "pct": 100, "resets": nowEpoch + 600]]],
+                  ["windows": [["label": "5h", "pct": 100, "resets": nowEpoch + 1200]]],
+              ]]], now: nowEpoch) == Set(["claude"])
               && isLimitErrorText("You've hit your 5-hour limit")
               && !isLimitErrorText("line 429: syntax error")
               && !isLimitErrorText("all good")
@@ -2729,6 +2737,23 @@ func runGlanceOfflineUnitTests(check: (String, Bool) -> Void) {
     check("glance meters: a labelled 5h (Gemini 5h) counts, no weekly is nil, an empty name falls back to the id",
           m.count > 2 && m[2].short == GlanceBar(pct: 7) && m[2].week == nil && m[2].name == "agy")
     check("glance meters: no usage yet is none", glanceMeters(nil).isEmpty)
+    let grouped: [[String: Any]] = [["id": "codex", "name": "Codex", "state": "ok", "subscriptions": [
+        ["state": "ok", "windows": [["label": "5h", "pct": 100, "resets": now + 600]]],
+        ["state": "ok", "windows": [["label": "Week", "pct": 20, "resets": now + 3600]]],
+    ]]]
+    check("glance meters: grouped subscriptions keep one provider with both windows",
+          glanceMeters(grouped, now: now).first?.short == GlanceBar(pct: 100)
+          && glanceMeters(grouped, now: now).first?.week == GlanceBar(pct: 20))
+    let twoFiveHour: [[String: Any]] = [["id": "claude", "name": "Claude", "state": "ok", "subscriptions": [
+        ["state": "ok", "windows": [["label": "5h", "pct": 20, "resets": now + 600]]],
+        ["state": "ok", "windows": [["label": "5h", "pct": 100, "resets": now + 600]]],
+    ]]]
+    check("glance meters: grouped subscriptions show the tightest 5h quota",
+          glanceMeters(twoFiveHour, now: now).first?.short == GlanceBar(pct: 100))
+    let signedOutPrimary: [String: Any] = ["usage": [["id": "claude", "state": "out", "subscriptions": [["state": "out"]]]]]
+    let healthySecondary: [String: Any] = ["usage": [["id": "claude", "state": "ok", "windows": [["label": "5h", "pct": 24]]]]]
+    check("host usage: healthy secondary wins when primary subscriptions are all signed out",
+          usageOf(signedOutPrimary, healthySecondary)?.first?["state"] as? String == "ok")
     check("glance: says a bar for VoiceOver", glanceSays(GlanceBar(pct: 42.4)) == "42% used" && glanceSays(GlanceBar(pct: nil)) == "reset since" && glanceSays(nil) == "not reported")
     check("glance: agents' marks", glanceMark("codex") == "openai" && glanceMark("claude") == "claude" && glanceMark("gemini") == "agy" && glanceMark("pi") == "terminal")
 

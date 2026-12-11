@@ -44,9 +44,14 @@ struct GlanceMeter: Equatable, Identifiable {
 func glanceMeters(_ usage: [[String: Any]]?, now: TimeInterval = Date().timeIntervalSince1970) -> [GlanceMeter] {
     (usage ?? []).compactMap { u in
         let state = u["state"] as? String ?? "ok"
-        guard let id = u["id"] as? String, state == "ok" || state == "failed",
-              let wins = u["windows"] as? [[String: Any]], !wins.isEmpty else { return nil }
-        let short = glanceBar(wins, "5h", now), week = glanceBar(wins, "week", now)
+        guard let id = u["id"] as? String, state == "ok" || state == "failed" else { return nil }
+        let subs = u["subscriptions"] as? [[String: Any]] ?? [u]
+        let wins = subs.map { $0["windows"] as? [[String: Any]] ?? [] }
+        guard wins.contains(where: { !$0.isEmpty }) else { return nil }
+        let tightest: (String) -> GlanceBar? = { span in
+            wins.compactMap { glanceBar($0, span, now) }.max { ($0.pct ?? -1) < ($1.pct ?? -1) }
+        }
+        let short = tightest("5h"), week = tightest("week")
         guard short != nil || week != nil else { return nil }
         return GlanceMeter(id: id, name: (u["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? id, short: short, week: week, failed: state == "failed")
     }

@@ -386,7 +386,7 @@ final class Core: ObservableObject {
     var activeNextFallbacks: [ModelFallback] { activeFallbacks(for: .next, saved: nextFallbacks, primary: nextModel) }
     var activeTermNameFallbacks: [ModelFallback] { activeFallbacks(for: .termName, saved: termNameFallbacks, primary: termNameModel) }
     /// Providers currently flagged at 100% in usage.py's snapshot or cooling down after a local limit error (for claudeP).
-    private var usageSnapshot: [[String: Any]]?
+    @Published var usageSnapshot: [[String: Any]]?
     var localLimitUntil = [String: Date]()
     func updateUsageCaps(_ usage: [[String: Any]]?) { usageSnapshot = usage }
     /// Live host resource readings keyed by host name (`"local"` or SSH host), from dash.py / term_bridge.py.

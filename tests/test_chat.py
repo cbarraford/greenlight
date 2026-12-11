@@ -3530,3 +3530,21 @@ def test_new_instruction_replaces_stale_notice_only_when_commit_free(tmp_path, m
         assert captured and ("STALE QUESTION" in captured[0]["text"]) == stale, message
         assert (chat.NEW_INSTRUCTION_NOTICE in captured[0]["text"]) != stale, message
         assert "approval for" in captured[0]["text"], message  # either notice keeps the old question's commit unapproved
+
+
+def test_chat_uses_next_subscription_and_separate_resume_file(gl_home, monkeypatch):
+    import greenlight
+    import harness
+
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": {"subscriptions": [
+        {"id": "a", "home": str(gl_home / "codex-a")},
+        {"id": "b", "home": str(gl_home / "codex-b")},
+    ]}})
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["codex"])
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    harness.record_limit("codex#a", "You've hit your usage limit")
+    ordered, proactive = chat._chat_candidates("codex", None, False)
+    assert proactive and ordered[0][0] == "codex#b"
+    chat.TURN["subscription"] = "b"
+    assert chat.session_path("codex").endswith("session_codex_b" + chat.scope_suffix())
+    chat.TURN.pop("subscription", None)

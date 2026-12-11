@@ -752,6 +752,7 @@ def emit(**e):
         # They don't sum to secs: that runs from the last provider attempt's start (_run_chat_candidates), prep from turn().
         spawned = TURN.get("spawned")
         diag.event("chat_turn", ok=bool(e.get("ok")), harness=TURN.get("harness"), model=TURN.get("model"),
+                   sub_h=diag.h(TURN.get("subscription") or "default"),
                    context=e.get("context") if isinstance(e.get("context"), int) else None, ms=e.get("ms"),
                    **tokens(TURN.get("norm")), secs=_since("t"), turn_kind=TURN.get("turn_kind"),
                    prep_secs=None if spawned is None else _since("t0", spawned),
@@ -771,6 +772,8 @@ def tokens(norm):
 
 def session_path(engine):
     base = "session" if engine == "claude" else f"session_{engine}"
+    if sub := TURN.get("subscription"):
+        base += f"_{sub}"
     return os.path.join(DIR, base + scope_suffix())
 
 
@@ -1258,7 +1261,7 @@ def cleanup_run(pid, birth=None):
                 os.remove(BGFILE)
 
 
-def _spawn_run_proc(cmd):
+def _spawn_run_proc(cmd, env=None):
     """Spawn and register a harness child under scope_lock. Returns (proc, birth, err)."""
     with scope_lock():
         if not scope_current_unlocked():
@@ -1268,7 +1271,8 @@ def _spawn_run_proc(cmd):
         with contextlib.suppress(OSError):
             os.remove(PIDFILE)
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True, cwd=DIR, start_new_session=True)
+                             text=True, cwd=DIR, start_new_session=True,
+                             **({"env": env} if env else {}))
         birth = auto.process_start(p.pid)
         if not birth:
             p.terminate()
@@ -1463,7 +1467,7 @@ def _start_scope_watcher(p, kill_child):
 def run(cmd, engine, text, norm, check=False, guard=None, defer_done=False):
     """Run one turn, stream events. Returns (sid or None, error or None or "retry").
     check: a done whose reply ignored the user (IGNORED) isn't emitted; the process is killed and "retry" returned."""
-    p, birth, spawn_err = _spawn_run_proc(cmd)
+    p, birth, spawn_err = _spawn_run_proc(cmd, env=TURN.get("run_env"))
     if spawn_err:
         return None, spawn_err
     TURN.setdefault("spawned", time.monotonic())  # the turn's first model process (a retry or fallback runs another)
@@ -2035,14 +2039,22 @@ def _run_chat_attempt(
 def _chat_candidates(model, effort, compact):
     primary_engine, primary_model = harness.route(model)
     if compact or TURN.get("allow"):  # approvals are scoped to Claude; never fail over to another provider
-        return [(primary_engine, primary_model, None if compact else effort)], False
+        import subscriptions  # noqa: PLC0415 - an approval or compact turn stays with one provider
+
+        one = (primary_engine, primary_model, None if compact else effort)
+        ready = harness.subscription_fallbacks([one])
+        first = (subscriptions.key(primary_engine, subscriptions.for_harness(primary_engine)[0]["id"]), *one[1:])
+        return (ready[:1] or [first]), False
     chain = harness.fallback_chain(model, effort, fallbacks=TURN.get("fallbacks"), slot="chat")
-    ordered, skipped = harness.order_by_availability(chain)
-    proactive = bool(ordered and chain[0] in skipped)
+    import subscriptions  # noqa: PLC0415 - the first configured login is the primary candidate
+
+    ordered = harness.subscription_fallbacks(chain)
+    first = subscriptions.key(chain[0][0], subscriptions.for_harness(chain[0][0])[0]["id"])
+    proactive = bool(ordered and ordered[0][0] != first)
     if proactive:
-        why = skipped[chain[0]]
-        emit(e="fallback", **{"from": chain[0][0]}, engine=ordered[0][0], model=ordered[0][1] or "default", reason=why)
-        harness._emit_fallback(chain[0][0], ordered[0][0], ordered[0][1], why)
+        to = subscriptions.split(ordered[0][0])[0]
+        why = harness.is_capped(first, chain[0][1]) or "unavailable"
+        emit(e="fallback", **{"from": chain[0][0]}, engine=to, model=ordered[0][1] or "default", reason=why)
     return ordered, proactive
 
 
@@ -2058,10 +2070,13 @@ def _reset_stream_for_fallback(norm):
 
 def _run_chat_candidates(ordered, proactive, text, msg, prompt, compact, verbose, stored, guard, wrap, request_snapshot, stale_note, reservation):
     """Run candidate providers in order, failing over on usage/rate limits, auth errors, or missing binaries."""
-    engine, new_sid, err, norm, seen, early = ordered[0][0], None, None, Norm(verbose), None, None
-    for idx, (cand_engine, cand_model, cand_effort) in enumerate(ordered):
-        engine = cand_engine
-        TURN.update(harness=engine, model=cand_model, t=time.monotonic())
+    import subscriptions  # noqa: PLC0415 - each attempt owns its credential environment and session file
+
+    engine, new_sid, err, norm, seen, early = subscriptions.split(ordered[0][0])[0], None, None, Norm(verbose), None, None
+    for idx, (keyed, cand_model, cand_effort) in enumerate(ordered):
+        engine, sub = subscriptions.split(keyed)
+        TURN.update(harness=engine, model=cand_model, subscription=sub if sub != "default" else "",
+                    run_env={**os.environ, **subscriptions.environment(engine, sub)}, t=time.monotonic())
         if reservation and not reservation_current(*reservation):
             return engine, None, None, norm, None, {"e": "done", "ok": False, "text": "Stopped", "context": 0, "window": None, "ms": None}
         started = time.time()
@@ -2076,18 +2091,19 @@ def _run_chat_candidates(ordered, proactive, text, msg, prompt, compact, verbose
         if seen_override is not None:
             seen = seen_override
         if not err:
-            harness.clear_limit(engine, cand_model, started=started)
+            harness.clear_limit(keyed, cand_model, started=started)
             return engine, new_sid, None, norm, seen, None
         if err == "another turn running":
             return engine, new_sid, err, norm, seen, dict(e="done", ok=False, text="Another message is still running in this chat.", context=0, window=None, ms=None)
         err_text = _attempt_err_text(err, norm)
         why = harness.fallback_reason(err_text, missing=missing_bin) or ("unavailable" if unusable else None)
         if why == "rate_limit":
-            harness.record_limit(engine, err_text, model=cand_model)
+            harness.record_limit(keyed, err_text, model=cand_model)
             ordered[idx + 1:], _ = harness.order_by_availability(ordered[idx + 1:])
         if why and not norm.shells and idx + 1 < len(ordered):
             _reset_stream_for_fallback(norm)
-            nxt_engine, nxt_model, _ = ordered[idx + 1]
+            nxt_keyed, nxt_model, _ = ordered[idx + 1]
+            nxt_engine = subscriptions.split(nxt_keyed)[0]
             emit(e="fallback", **{"from": engine}, engine=nxt_engine, model=nxt_model or "default", reason=why)
             harness._emit_fallback(engine, nxt_engine, nxt_model, why)
             continue
@@ -2103,8 +2119,11 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
     if not ordered:
         return {"e": "done", "ok": False, "text": "All configured chat models are at their usage limits.",
                 "context": 0, "window": None, "ms": None}
-    engine, model, _ = ordered[0]
-    TURN.update(harness=engine, model=model, t=time.monotonic())
+    import subscriptions  # noqa: PLC0415 - the UI and model routing use the provider name, not its credential key
+
+    keyed, model, _ = ordered[0]
+    engine, sub = subscriptions.split(keyed)
+    TURN.update(harness=engine, model=model, subscription=sub if sub != "default" else "", t=time.monotonic())
     stored = []
     if files:
         try:

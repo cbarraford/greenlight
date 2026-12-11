@@ -85,6 +85,29 @@ def test_automation_uses_same_harness_fallback_after_model_quota(gl_home, monkey
     assert (record["status"], record["model"]) == ("ok", models[-1])
 
 
+def test_automation_uses_second_codex_subscription_before_other_provider(gl_home, monkeypatch):
+    import io
+
+    monkeypatch.setitem(auto.CONFIG, "agents", ["codex", "claude"])
+    monkeypatch.setitem(auto.CONFIG, "harnesses", {"codex": {"subscriptions": [
+        {"id": "a", "home": str(gl_home / "codex-a")},
+        {"id": "b", "home": str(gl_home / "codex-b")},
+    ]}})
+    monkeypatch.setattr(auto.harness, "binary", lambda name: name)
+    seen = []
+
+    def run(cmd, **kw):
+        seen.append((cmd[0], kw["env"].get("CODEX_HOME")))
+        if kw["env"].get("CODEX_HOME", "").endswith("codex-a"):
+            return auto.subprocess.CompletedProcess(cmd, 1, "You've hit your usage limit", "")
+        return auto.subprocess.CompletedProcess(cmd, 0, "done", "")
+
+    monkeypatch.setattr(auto.subprocess, "run", run)
+    result = auto._run_candidates({"prompt": "check", "provider": "codex"}, io.StringIO())
+    assert result["status"] == "ok" and result["engine"] == "codex" and result["subscription"] == "b"
+    assert seen == [("codex", str(gl_home / "codex-a")), ("codex", str(gl_home / "codex-b"))]
+
+
 def test_kill_process_tree_and_process_start(gl_home):
     root, phase = 12345, 12346
     (auto.STATE / f"orchestrator-phase-{root}.pid").write_text(str(phase))

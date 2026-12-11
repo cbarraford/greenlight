@@ -154,7 +154,7 @@ def dispatch(b, *args):
     if noun == "agent" and verb == "launch":
         # model: a routed one (config `routing`) or a prompt's own pick (dash.prompt_agent), as is effort
         return b.launch(wid, f.get("agent") or ade_common.default_agent(), f.get("prompt", ""),
-                        **{k: f[k] for k in ("model", "effort") if isinstance(f.get(k), str) and f[k]})
+                        **{k: f[k] for k in ("model", "effort", "subscription") if isinstance(f.get(k), str) and f[k]})
     if noun == "worktree" and verb == "set":  # board status and MR links are Orca-only
         if "comment" in f:
             b.set_goal(wid, f["comment"] if isinstance(f["comment"], str) else "")

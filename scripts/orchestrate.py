@@ -164,10 +164,11 @@ def _dispatch_diag(entry, row):
     words = str(entry.get("did") or "").split(" ")
     agent = words[1] if len(words) > 1 and words[0] == "dispatched" and words[1] in AGENT_TOKENS else None
     model = guardrails.model_token(entry.get("model")) if agent else None  # which model it ran on: "default" for the harness's own
+    sub_h = diag.h(entry["subscription"]) if agent and entry.get("subscription") not in (None, "default") else None
     if not row:
-        return {"harness": agent, "model": model}
+        return {"harness": agent, "model": model, **({"sub_h": sub_h} if sub_h else {})}
     path, iid = row.get("path"), (row.get("mr") or {}).get("iid")
-    return {"harness": agent, "model": model, "repo_h": diag.h(row.get("project")), "wt_h": diag.h(os.path.realpath(path)) if path else None,
+    return {"harness": agent, "model": model, **({"sub_h": sub_h} if sub_h else {}), "repo_h": diag.h(row.get("project")), "wt_h": diag.h(os.path.realpath(path)) if path else None,
             "mrid_h": diag.h(f"{row.get('project')}#{iid}") if iid else None}  # as greenlight.py's verify event hashes its MR
 
 
@@ -679,9 +680,10 @@ def _try_docs_fasttrack(r, name, key, ref, bundle):
     return [f"auto-verified {name} (docs fast-track): pass"]
 
 
-def launch(agent, wid, prompt, model=None, effort=None):
+def launch(agent, wid, prompt, model=None, effort=None, subscription=None):
     greenlight.orca("agent", "launch", "--agent", agent, "--worktree", f"id:{wid}", "--prompt", prompt,
-                    *(["--model", model] if model else []), *(["--effort", effort] if effort else []))
+                    *(["--model", model] if model else []), *(["--effort", effort] if effort else []),
+                    *(["--subscription", subscription] if subscription else []))
 
 
 def prompt_pick(r):
@@ -712,7 +714,7 @@ def dispatch_role(r):
     return "verify" if fresh_verifier(r) else "push" if ((r.get("mr") or {}).get("verify") or {}).get("push") else "build"
 
 
-STARTED_RE = re.compile(r"Started .+ \((\S+) via \S+\)$")  # ws_state.record_attempt's activity line
+STARTED_RE = re.compile(r"Started .+ \((\S+) via \S+\)(?: · \S+)?$")  # ws_state.record_attempt's activity line
 STARTED_KIND_RE = re.compile(r"Started (\S+) \(")  # its kind (or step)
 
 
@@ -883,7 +885,9 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
     candidate a known limit holds (provider-limits.json, usage.json) or over its quota_throttle_pct headroom is skipped;
     with none left it's rejected. Returns (agent or None, error)."""
     LAST_LAUNCH.clear()
-    order = route_order(r, card, first, exhausted)
+    import subscriptions  # noqa: PLC0415 - a routed harness expands to its configured credential locations
+
+    order = subscriptions.expand_order(route_order(r, card, first, exhausted))
     pick = prompt_pick(r)
     if not order:
         return None, "rejected: all configured agents are exhausted"
@@ -893,9 +897,10 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
         return None, "rejected: " + out_of_quota(capped)
     order, held_back = guardrails.split_throttled(order, OPTS.get("quota_throttle_pct"), r["next"].get("step"))
     if not order:
-        return None, "rejected: quota throttle: " + ", ".join(f"{a} over its {w} threshold" for a, _, w in held_back)
+        return None, "rejected: quota throttle: " + ", ".join(f"{subscriptions.label(a)} over its {w} threshold" for a, _, w in held_back)
     handoff, err = why_handoff, ""
-    for i, (a, model) in enumerate(order):
+    for i, (keyed, model) in enumerate(order):
+        a, sub = subscriptions.split(keyed)
         if i:
             try:
                 live = live_worktree(r)
@@ -948,29 +953,35 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
             if fs and (a, model) == fs[:2]:
                 effort = fs[2]
             LAST_LAUNCH.update(model=model or "", effort=effort or "")
-            launch(a, r["id"], brief(r, card, handoff), **({"model": model} if model else {}), **({"effort": effort} if effort else {}))
+            if sub != "default":
+                LAST_LAUNCH["subscription"] = sub
+            else:
+                LAST_LAUNCH.pop("subscription", None)
+            launch(a, r["id"], brief(r, card, handoff), **({"model": model} if model else {}),
+                   **({"effort": effort} if effort else {}), **({"subscription": sub} if sub != "default" else {}))
         except Exception as e:  # noqa: BLE001 - a timeout or an adapter's error is a failed launch too
             err = str(e)[:300] or type(e).__name__
             failure = str(e).removeprefix("orca agent launch: ")
             why_fail = harness.fallback_reason(failure)
             if why_fail == "rate_limit":
-                harness.record_limit(harness.canonical(a), failure, model=model)
+                harness.record_limit(keyed, failure, model=model)
                 order[i + 1:], _ = harness.split_capped(order[i + 1:])
             fs_pair = fs is not None and (a, model) == fs[:2]  # the full-send model failing to launch: the routed agents still can
             if i == len(order) - 1 or (why_fail not in ("rate_limit", "auth") and not fs_pair):
                 return None, err
-            harness.emit_fallback(a, order[i + 1][0], order[i + 1][1], why_fail or "unavailable")
+            harness.emit_fallback(a, subscriptions.split(order[i + 1][0])[0], order[i + 1][1], why_fail or "unavailable")
             note = "hit an auth error" if why_fail == "auth" else "hit its usage limit" if why_fail else "failed to launch"
             try:
                 card = ws_state.update(r["card"], if_situation=assignment,
-                                       decision=f"greenlight: {a} {note}; handed to {_label(order[i + 1])}")
+                                       decision=f"greenlight: {subscriptions.label(keyed)} {note}; handed to {subscriptions.label(order[i + 1][0])}")
             except SystemExit:
                 return None, "card assignment changed during quota failover"
             why_text = "failed authentication" if why_fail == "auth" else "hit its usage limit" if why_fail else "failed to launch"
-            handoff = f"You take over from {a}, which {why_text} before starting. The card below is what's known."
+            handoff = f"You take over from {subscriptions.label(keyed)}, which {why_text} before starting. The card below is what's known."
             continue
         if model and not mine:  # a prompt's pick isn't config routing
             diag.event("guard", guard="routing", did="launch", harness=a, model=guardrails.model_token(model),
+                       **({"sub_h": diag.h(sub)} if sub != "default" else {}),
                        **guardrails.step_fields(r["next"].get("step")))
         return a, ""
     return None, err
@@ -1292,7 +1303,11 @@ def exhausted_of(r):
     agent = r.get("agent") or {}
     a, model = agent.get("type"), agent.get("model")
     try:
+        import subscriptions  # noqa: PLC0415 - one subscription's screen must leave the sibling eligible
+
         name = harness.canonical(a)
+        if subscriptions.for_harness(name) != [{"id": "default", "label": "Default"}]:
+            return set()
         if model and harness.is_capped(name, model):
             return set()  # the candidate filter can skip the capped model or account at the right scope
         lapsed = harness.limit_lapsed(name, model=model)
@@ -1303,12 +1318,16 @@ def exhausted_of(r):
 
 def out_of_quota(capped):
     """The wait line for candidates a known limit holds: 'out of quota: agy until 12-12 15:04, …'."""
-    return "out of quota: " + ", ".join(f"{_label((a, m))} {harness.until_text(u)}" for a, m, u in capped)
+    import subscriptions  # noqa: PLC0415 - display labels belong in the status line, not the diag event
+
+    return "out of quota: " + ", ".join(f"{subscriptions.label(a)}{f':{m}' if m else ''} {harness.until_text(u)}" for a, m, u in capped)
 
 
 def quota_hold(r, card, exhausted=(), order=None):
     """Why every candidate for this launch is out of quota until a known reset (it waits, asking no one), else None."""
-    order = route_order(r, card, exhausted=exhausted) if order is None else order
+    import subscriptions  # noqa: PLC0415 - each capped subscription gets its own reset in the wait line
+
+    order = subscriptions.expand_order(route_order(r, card, exhausted=exhausted)) if order is None else order
     ready, capped = harness.split_capped(order)
     if not order or ready:
         return None
@@ -1318,7 +1337,9 @@ def quota_hold(r, card, exhausted=(), order=None):
 
 def launch_hold(r, card, exhausted=()):
     """Why this launch waits: every candidate out of quota, or over its quota_throttle_pct headroom; else None."""
-    order = route_order(r, card, exhausted=exhausted)
+    import subscriptions  # noqa: PLC0415 - match dispatch's per-subscription candidate list
+
+    order = subscriptions.expand_order(route_order(r, card, exhausted=exhausted))
     ready = harness.split_capped(order)[0]  # as dispatch: capped candidates are dropped before the throttle
     return quota_hold(r, card, order=order) or throttle_hold(r, card, order=ready)
 
@@ -1326,12 +1347,14 @@ def launch_hold(r, card, exhausted=()):
 def throttle_hold(r, card, exhausted=(), order=None):
     """Why every candidate for this launch is over its quota_throttle_pct headroom (it waits), else None."""
     cfg = OPTS.get("quota_throttle_pct")
-    order = (route_order(r, card, exhausted=exhausted) if order is None else order) if cfg else []
+    import subscriptions  # noqa: PLC0415 - the headroom hold must count every subscription
+
+    order = (subscriptions.expand_order(route_order(r, card, exhausted=exhausted)) if order is None else order) if cfg else []
     ready, held_back = guardrails.split_throttled(order, cfg, r["next"].get("step"), did=None)
     if not order or ready:
         return None
     guardrails.emit_quota(held_back, r["next"].get("step"), did="defer")
-    return "quota throttle: " + ", ".join(f"{_label((a, m))} over its {w} threshold" for a, m, w in held_back) + \
+    return "quota throttle: " + ", ".join(f"{subscriptions.label(a)}{f':{m}' if m else ''} over its {w} threshold" for a, m, w in held_back) + \
         ": background dispatch waits, leaving the headroom to you"
 
 
@@ -2599,6 +2622,8 @@ def _prepare_verified_turn(r, name, key, ref, v):
 
 
 def _record_dispatch_success(r, name, a, key, ref, agent, v, assignment, gate, tryout_failed, supersede_peers):
+    import subscriptions  # noqa: PLC0415 - only the user-facing activity names the configured label
+
     if gate:
         dispatch_desc = f"fix local gate {gate['failed']['name']} (no verifier)"
     elif tryout_failed:
@@ -2615,13 +2640,15 @@ def _record_dispatch_success(r, name, a, key, ref, agent, v, assignment, gate, t
         _log_precheck_failure(name, key, ref, r, gate, tryout_failed)
         _clear_superseded_peers(a["sig"], supersede_peers if (r.get("mr") or {}).get("iid") else [])
         model = launched_model(agent)
-        log({"ws": name, "mr": ref, "did": f"dispatched {agent}", "step": r["next"]["step"], "model": model}, row=r)
+        sub = LAST_LAUNCH.get("subscription")
+        log({"ws": name, "mr": ref, "did": f"dispatched {agent}", "step": r["next"]["step"], "model": model,
+             "subscription": sub}, row=r)
         ws_state.record_activity(
-            key, f"Dispatched {agent} for {r['next']['step']}", kind="dispatch",
+            key, f"Dispatched {subscriptions.label(subscriptions.key(agent, sub)) if sub else agent} for {r['next']['step']}", kind="dispatch",
             step=r["next"]["step"], sha=(r.get("mr") or {}).get("sha") or "",
             target=(r.get("mr") or {}).get("target_branch") or "",
             detail=r["next"]["action"][:160], ok=True, agent=agent,
-            model=model, effort=LAST_LAUNCH.get("effort"), role=dispatch_role(r),
+            model=model, effort=LAST_LAUNCH.get("effort"), subscription=sub, role=dispatch_role(r),
         )
         greenlight.note(name, f"{ref} {r['next']['step']}: {r['next']['action'][:160]} → dispatched {agent} with its state card (orchestrator)")
     except Exception as e:

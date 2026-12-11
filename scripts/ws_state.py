@@ -378,15 +378,16 @@ def merge(*lists):
     return list(dict.fromkeys(x for lst in lists for x in lst))
 
 
-ACTIVITY_EXTRA = {"secs": int, "agent": str, "model": str, "effort": str, "prob": float,  # the Full send log's timing and who/how
+ACTIVITY_EXTRA = {"secs": int, "agent": str, "model": str, "effort": str, "subscription": str, "prob": float,  # the Full send log's timing and who/how
                   "role": str}  # a dispatch's: "verify" (a fresh verifier), "push" or "build" (orchestrate.last_builder)
 BUILD_KINDS = ("conflicts", "ci", "threads")  # the moves that change the MR's code (not verify, review, or the suggested next step):
 # orchestrate.FIX_KIND's values but "verify" (not imported here: orchestrate imports this module)
 
 
-def started_line(kind, agent, source):
+def started_line(kind, agent, source, subscription="default"):
     """A launch's activity summary, which orchestrate.STARTED_RE reads back for its agent."""
-    return f"Started {kind} ({agent} via {source})"
+    suffix = f" · {subscription}" if subscription != "default" else ""
+    return f"Started {kind} ({agent} via {source}){suffix}"
 
 
 def append_activity(card, summary, *, kind="event", step="", sha="", target="", detail="", ok=True, **extra):
@@ -1506,7 +1507,8 @@ def local_summary(local):
     return ", ".join(parts)
 
 
-def record_attempt(card_key, *, step, sig="", agent="agent", source="center", kind="", sha="", mr_iid=None):
+def record_attempt(card_key, *, step, sig="", agent="agent", source="center", kind="", sha="", mr_iid=None,
+                   subscription="default"):
     """Record a stage attempt in card['dispatches'] across all launch surfaces."""
     if not card_key or not step:
         return load(card_key) if card_key else blank("")
@@ -1516,6 +1518,7 @@ def record_attempt(card_key, *, step, sig="", agent="agent", source="center", ki
         "step": str(step),
         "sig": str(sig or f"{step}@{sha}"),
         "source": str(source or "center")[:24],
+        "subscription": str(subscription or "default")[:40],
         "kind": str(kind or "")[:32],
         "sha": str(sha or "")[:40],
         "mr_iid": mr_iid,
@@ -1532,8 +1535,9 @@ def record_attempt(card_key, *, step, sig="", agent="agent", source="center", ki
                 if d.get("pending") or (d.get("step") == step and (mr_iid is None or d.get("mr_iid") in (None, mr_iid)))]
         c["dispatches"] = [entry] + kept
         label = kind or step.replace("_", " ")
-        append_activity(c, started_line(label, entry["agent"], entry["source"]), kind="attempt", step=step, sha=sha,
-                        agent=entry["agent"], role=role)
+        append_activity(c, started_line(label, entry["agent"], entry["source"], entry["subscription"]),
+                        kind="attempt", step=step, sha=sha, agent=entry["agent"], role=role,
+                        subscription=entry["subscription"])
         save(c)
         return c
 

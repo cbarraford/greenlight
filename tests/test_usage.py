@@ -158,6 +158,7 @@ def test_providers_happy_near_and_failures(provider_home, monkeypatch):
 
     monkeypatch.setattr(usage, "_get", _answers({usage.CLAUDE_URL: CLAUDE_NEAR, usage.CODEX_URL: CODEX_5H})[0])
     assert [(w["label"], w["pct"]) for w in usage.fetch("claude")["windows"]] == [("5h", 92.0), ("Week", 100.0)]
+
     assert [(w["label"], w["pct"]) for w in usage.fetch("codex")["windows"]] == [("5h", 81.0), ("Week", 30.0)]
 
     # 429 rate limit backs off 5m and merge() keeps prior windows
@@ -174,6 +175,39 @@ def test_providers_happy_near_and_failures(provider_home, monkeypatch):
     monkeypatch.setattr(usage, "_get", get)
     e = usage.fetch("claude")
     assert e["state"] == "failed" and "expired" in e["note"] and not calls
+
+def test_two_credential_directories_are_read_independently(provider_home, monkeypatch):
+    """Configured logins read their own token files; a missing Claude file cannot read the default Keychain login."""
+    import greenlight
+
+    roots = {name: [provider_home / f"{name}-{sub}" for sub in ("a", "b")] for name in ("claude", "codex")}
+    for name, locations in roots.items():
+        for sub, root in zip(("a", "b"), locations, strict=True):
+            root.mkdir()
+            if name == "claude":
+                (root / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+                    "accessToken": f"claude-{sub}", "expiresAt": int((time.time() + 3600) * 1000)}}))
+            else:
+                (root / "auth.json").write_text(json.dumps({"tokens": {
+                    "access_token": f"codex-{sub}", "account_id": f"account-{sub}"}}))
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {
+        "claude": {"subscriptions": [{"id": sub, "config_dir": str(root)} for sub, root in zip(("a", "b"), roots["claude"], strict=True)]},
+        "codex": {"subscriptions": [{"id": sub, "home": str(root)} for sub, root in zip(("a", "b"), roots["codex"], strict=True)]},
+    })
+    tokens = []
+
+    def get(url, headers, body=None):
+        tokens.append(headers.get("Authorization"))
+        return CLAUDE_REC if url == usage.CLAUDE_URL else CODEX_REC
+
+    monkeypatch.setattr(usage, "_get", get)
+    for name in ("claude", "codex"):
+        for sub in ("a", "b"):
+            assert usage.fetch(f"{name}#{sub}")["state"] == "ok"
+    assert tokens == ["Bearer claude-a", "Bearer claude-b", "Bearer codex-a", "Bearer codex-b"]
+    (roots["claude"][1] / ".credentials.json").unlink()
+    monkeypatch.setattr(usage, "_keychain", lambda: pytest.fail("configured directory must not read default Keychain"))
+    assert usage.fetch("claude#b")["state"] == "out"
 
 
 def _agy_token(home, expiry="2099-01-01T00:00:00.123456789-05:00"):
@@ -686,6 +720,44 @@ def test_current_cache_self_healing_and_save_errors(monkeypatch):
     assert not usage.due({"tried": 100, "next": 400, "wait": 300}, 200, 150)
     assert usage.due({"tried": 100, "next": 160}, 200, 150)
     assert usage.due("corrupt", 200, 150) and usage.due({"next": None}, 200, 150)
+
+
+def test_current_groups_configured_subscriptions_from_cache(monkeypatch):
+    import greenlight
+
+    monkeypatch.setenv("GREENLIGHT_USAGE", "")
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"subscriptions": [
+        {"id": "a", "label": "Work", "config_dir": "/tmp/claude-a"},
+        {"id": "b", "label": "Personal", "config_dir": "/tmp/claude-b"},
+    ]}})
+    now = int(time.time())
+    (usage.STATE / "usage.json").write_text(json.dumps({"p": {
+        "claude#a": {"id": "claude#a", "name": "Claude", "state": "ok", "at": now,
+                     "windows": [{"label": "5h", "pct": 100, "resets": now + 3600}]},
+        "claude#b": {"id": "claude#b", "name": "Claude", "state": "out"},
+    }}))
+    cards = usage.current(["claude"], refresh_ok=False)
+    assert len(cards) == 1 and cards[0]["id"] == "claude"
+    assert [(s["id"], s["label"], s["state"]) for s in cards[0]["subscriptions"]] == [
+        ("a", "Work", "ok"), ("b", "Personal", "out")]
+    assert cards[0]["subscriptions"][0]["windows"][0]["resets"] == now + 3600
+
+
+def test_subscription_credential_paths_are_stable_across_callers(monkeypatch, tmp_path):
+    import greenlight
+    import subscriptions
+
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"subscriptions": [
+        {"id": "a", "config_dir": "relative/claude"},
+    ]}})
+    with pytest.raises(ValueError, match="absolute or"):
+        subscriptions.for_harness("claude")
+    monkeypatch.setitem(greenlight.CONFIG["harnesses"]["claude"], "subscriptions", [
+        {"id": "a", "config_dir": str(tmp_path / "claude-a")},
+    ])
+    before = subscriptions.environment("claude", "a")
+    monkeypatch.chdir(tmp_path)
+    assert subscriptions.environment("claude", "a") == before
 
 
 def test_dashboard_and_terminal_usage_blocks_stay_identical():
