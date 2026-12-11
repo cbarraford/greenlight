@@ -1975,12 +1975,18 @@ for _cli_op, _fn_name, _stdin in (("run", "run", "do work"), ("transcript", "tra
 _lj.write_text(json.dumps({"ts": 1, "rows": [{"name": "ws-gh", "project": "octo/app", "forge": "github", "mr": {"iid": 7, "forge": "github"}}]}))
 _gh_node = {"number": 7, "title": "Fix login", "url": "https://github.com/octo/app/pull/7", "updatedAt": "2026-11-27T00:00:00Z",
             "isDraft": False, "author": {"login": "octo"}, "repository": {"nameWithOwner": "octo/app"}}
-with mock.patch.object(dash.greenlight, "gh", return_value={"data": {"search": {"nodes": [_gh_node]}}}), \
+_gh_issue = {"number": 8, "title": "Fix issue", "url": "https://github.com/octo/app/issues/8", "updatedAt": "2026-11-27T00:00:00Z",
+             "repository": {"nameWithOwner": "octo/app"}, "labels": {"nodes": []}, "closedByPullRequestsReferences": {"totalCount": 0}}
+with mock.patch.object(dash.greenlight, "gh", side_effect=[{"data": {"q0": {"nodes": [_gh_node]}, "q1": {"nodes": [_gh_issue]}}},
+                                                          {"data": {"q0": {"nodes": []}, "q1": {"nodes": [_gh_node]},
+                                                                    "q2": {"nodes": [_gh_issue]}}}]) as _gh_reads, \
      mock.patch.object(dash.greenlight, "gl", side_effect=RuntimeError("no glab")):
     _f_repo = dash.forge("octo/app")
-    assert "Open in octo/app" in _f_repo and "workspace: ws-gh" in _f_repo, _f_repo
+    assert "Open in octo/app (2)" in _f_repo and "workspace: ws-gh" in _f_repo and "Fix issue" in _f_repo, _f_repo
+    assert _gh_reads.call_count == 1 and "q1=repo:octo/app is:issue is:open archived:false" in _gh_reads.call_args.args
     _f_all = dash.forge()
-    assert "Your MRs/PRs" in _f_all and "(couldn't ask gitlab:" in _f_all, _f_all
+    assert "Your MRs/PRs" in _f_all and "Issues assigned to you" in _f_all and "(couldn't ask gitlab:" in _f_all, _f_all
+    assert _gh_reads.call_count == 2 and "q2=is:issue assignee:@me is:open archived:false" in _gh_reads.call_args.args
 
 with tempfile.TemporaryDirectory() as _gf_tmp:
     subprocess.run(["git", "-C", _gf_tmp, "init", "-q", "-b", "main"], check=True)

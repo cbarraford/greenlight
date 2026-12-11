@@ -716,9 +716,18 @@ with mock.patch.object(audit, "_run", return_value=DIFF), mock.patch.object(audi
 with mock.patch.object(audit, "_run", side_effect=['{"headRefOid": "abc"}', '{"sha": "def"}']) as rn:
     assert audit.forge_head("o/x", 1, "github") == "abc" and audit.forge_head("o/x", 1, "gitlab") == "def"
     assert rn.call_args_list[0].args[0][:3] == ["gh", "pr", "view"] and rn.call_args_list[1].args[0][:3] == ["glab", "mr", "view"]
-with mock.patch.object(audit, "_run", side_effect=['{"headRefOid":"abc","baseRefName":"main"}', '{"commit":{"sha":"base1"}}',
-                                                '{"sha":"def","target_branch":"release"}', '{"commit":{"id":"base2"}}']):
-    assert audit.forge_refs("o/x", 1, "github") == ("abc", "main", "base1") and audit.forge_refs("o/x", 1, "gitlab") == ("def", "release", "base2")
+github_refs = {"data": {"repository": {"pullRequest": {"headRefOid": "abc", "baseRefName": "main",
+                                                      "baseRef": {"target": {"oid": "base1"}}}}}}
+with mock.patch.object(audit, "_run", return_value=json.dumps(github_refs)) as reads:
+    assert audit.forge_refs("o/x", 1, "github") == ("abc", "main", "base1")
+    assert reads.call_count == 1 and reads.call_args.args[0][:3] == ["gh", "api", "graphql"]
+github_refs["data"]["repository"]["pullRequest"]["baseRef"] = None
+with mock.patch.object(audit, "_run", return_value=json.dumps(github_refs)):
+    assert audit.forge_refs("o/x", 1, "github") == ("abc", "main", None)
+with mock.patch.object(audit, "_run", return_value=json.dumps(github_refs | {"errors": [{}]})):
+    assert audit.forge_refs("o/x", 1, "github") is None
+with mock.patch.object(audit, "_run", side_effect=['{"sha":"def","target_branch":"release"}', '{"commit":{"id":"base2"}}']):
+    assert audit.forge_refs("o/x", 1, "gitlab") == ("def", "release", "base2")
 with mock.patch.object(audit, "_run", side_effect=['{"isCrossRepository":false}', '{"isCrossRepository":true}',
                                                 '{"source_project_id":42,"target_project_id":42}',
                                                 '{"source_project_id":43,"target_project_id":42}']):

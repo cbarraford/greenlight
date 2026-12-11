@@ -44,6 +44,43 @@ def test_board_keeps_window_and_names_its_projects(monkeypatch, tmp_path):
     assert every.projects is None and every.outside is None
 
 
+def test_quick_board_reuses_dashboard_sample_with_scope_and_expiry(monkeypatch, tmp_path, capsys):
+    _scan(monkeypatch, tmp_path)
+    scan = tmp_path / "last.json"
+    os.utime(scan, (95, 95))
+    now = [100]
+    monkeypatch.setattr(dash.time, "time", lambda: now[0])
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps(WINDOW))
+    monkeypatch.setattr(dash, "snapshot", lambda **kw: {"pucks": []})
+    monkeypatch.setattr(dash, "trees_payload", lambda *a: {})
+    sampled = {}
+    for r in ROWS:
+        w = LIVE[r["id"]][0] | {"displayName": r["name"]}
+        agent = {"state": "working", "lastAssistantMessage": "example transcript"} if r["name"] == "app-fix" else {}
+        sampled[r["id"]] = (w | {"agents": [agent] if agent else []}, agent)
+    monkeypatch.setattr(dash, "live_agents", lambda: sampled)
+    dash._frame(with_trees=True)
+    dash._remember_board_agents(LIVE, 99)  # an older listing that finished late must not win
+    cached = tmp_path / "dash" / "board-agents.json"
+    assert "example transcript" not in cached.read_text() and cached.stat().st_mode & 0o777 == 0o600
+
+    live_reads = []
+    monkeypatch.setattr(dash, "live_agents", lambda: live_reads.append(True) or LIVE)
+    monkeypatch.setattr(sys, "argv", ["dash.py", "board", "--quick"])
+    dash.main()
+    output = capsys.readouterr().out
+    assert "Local worktree sample" in output and "agent working" in output and "far-fix" not in output
+    note = chat.board_note("status", "k", {"key": "k", "board": None, "lines": {}, "context": {}})
+    assert "worktrees sampled at" in note and "agent working" in note and not live_reads
+    assert "agent working" not in dash.board() and len(live_reads) == 1
+
+    now[0] = 103
+    os.utime(scan, (102, 102))  # a newer scan may contain a worktree the sample never saw
+    assert dash.board(with_ids=True, quick=True)[1].observed is None and len(live_reads) == 2
+    now[0] = 120
+    assert dash.board(with_ids=True, quick=True)[1].observed is None and len(live_reads) == 3
+
+
 def test_board_note_header_scopes_the_conversation(monkeypatch, tmp_path):
     _scan(monkeypatch, tmp_path)
     monkeypatch.setattr(ws_state, "top", lambda *a, **kw: [])

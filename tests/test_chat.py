@@ -59,7 +59,15 @@ def test_scoped_stale_question_preserves_session_and_injects_notice(tmp_path, mo
     monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"repos": ["octo/app"]}))
     allowed = dash.BoardAllow({"qa": ("github", "octo/app", "#42", "new-head", "Merge #42", "main", "id-qa", "feature", "ready/me")})
     allowed.members = [("id-qa", "feature", "github", "octo/app", "#42", "main")]
-    monkeypatch.setattr(dash, "board", lambda **kw: ("- qa (#42, octo/app): ready", allowed))
+    cached = dash.BoardAllow({"qa": ("github", "octo/app", "#42", "old-head", "Merge #42", "main", "id-qa", "feature", "ready/me")})
+    cached.members = allowed.members
+    reads = []
+
+    def board(*, quick=False, **kwargs):
+        reads.append(quick)
+        return "- qa (#42, octo/app): ready", cached if quick else allowed
+
+    monkeypatch.setattr(dash, "board", board)
     rec = {"via": "chat", "chat": chat.chat_identity(), "answer": None, "closed": None, "worktree_id": "id-qa",
            "mr": "#42", "sha": "old-head", "target_branch": "main"}
     monkeypatch.setattr(decisions, "load", lambda: [rec])
@@ -72,6 +80,7 @@ def test_scoped_stale_question_preserves_session_and_injects_notice(tmp_path, mo
     _stub_run(monkeypatch, captured)
     monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
     chat.turn("yes", "claude-haiku-5-5", None)
+    assert reads == [True, False]
     assert events[-1]["ok"] is True and captured and "STALE QUESTION" in captured[0]["text"]
     assert captured[0]["req"] == "yes"
     assert forgotten and not (tmp_path / ("asked" + chat.scope_suffix())).exists()
