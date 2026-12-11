@@ -231,14 +231,15 @@ def settle(r, text, via):
 
 def chat_reply_target(message, recs, chat=None):
     """Find the exact open chat card named by a reply, including repeated wording."""
-    if message.startswith("(Voice mode: "):
-        message = message.partition("\n")[2].lstrip()
-    match = re.match(r'^\(Replying to your chat question #(\d{1,5}): "', message)
+    match = re.search(r'(?m)^\(Replying to your chat question #(\d{1,5})(?:@([0-9a-f]+-[0-9a-f]+))?: "', message)
     if not match:
         return None
     waiting = [r for r in recs if r["via"] == "chat" and is_open(r) and r.get("chat") == chat]
-    candidates = [(r, message[len(head):].strip()) for r in waiting
-                  if message.startswith(head := f'{match[0]}{r["question"]}")\n') and message[len(head):].strip()]
+    candidates = [(r, message[match.start() + len(head):].strip()) for r in waiting
+                  if message.startswith(head := f'{match[0]}{r["question"]}")\n', match.start())
+                  and message[len(head) + match.start():].strip()]
+    if match[2]:
+        return next(((r, answer) for r, answer in candidates if r["id"] == match[2]), None)
     index = int(match[1]) - 1
     return candidates[index] if 0 <= index < len(candidates) else None
 
@@ -247,7 +248,7 @@ def heard(message, chat=None):
     """A message from the user arrived in the menubar chat. If it answers a question, write the answer into that
     question's record and return it. Otherwise (plain chat, nothing open) return None."""
     message = message.strip()
-    if message.startswith("(Replying to your chat question #") or (message.startswith("(Voice mode: ") and "\n(Replying to your chat question #" in message):
+    if re.search(r'(?m)^\(Replying to your chat question #', message):
         with book() as recs:
             target = chat_reply_target(message, recs, chat)
             if target:
@@ -298,16 +299,19 @@ def said(reply, chat=None, kind=None):
     return asked(visible, via="chat", chat=chat, kind=kind) if split_options(visible)[1] else None
 
 
-def dismiss(text, key=None, ping=True, chat=None, reason="dismissed"):
+def dismiss(text, key=None, ping=True, chat=None, reason="dismissed", decision_id=None, ordinal=0):
     """The inbox's ✕ on a question: close its open record as dismissed (autonomy.py's gate counts it against its kind).
     reason "cleared": the inbox's Clear all, which the gate doesn't count."""
     question = split_options(text)[0]
     with book() as recs:
-        for r in reversed(recs):
-            if (is_open(r) and r["via"] == ("ping" if ping else "chat") and r["question"] == question
-                    and ((ping and r["key"] == key) or (not ping and r.get("chat") == chat))):
-                r["closed"] = reason
-                return r
+        matches = [r for r in recs if is_open(r) and r["via"] == ("ping" if ping else "chat") and r["question"] == question
+                   and ((ping and r["key"] == key) or (not ping and r.get("chat") == chat))]
+        target = (next((r for r in matches if r["id"] == decision_id), None) if decision_id is not None
+                  else matches[ordinal - 1] if isinstance(ordinal, int) and 0 < ordinal <= len(matches)
+                  else matches[-1] if matches and not ordinal else None)
+        if target:
+            target["closed"] = reason
+            return target
     return None
 
 
@@ -421,7 +425,8 @@ def main():
         try:  # the app's ✕: never in the way
             d = json.loads(sys.stdin.read() or "{}")
             for q in d if isinstance(d, list) else [d]:  # a list: Clear all
-                dismiss(q["text"], q.get("key"), q.get("ping", True), q.get("chat") or None, "cleared" if q.get("reason") == "cleared" else "dismissed")
+                dismiss(q["text"], q.get("key"), q.get("ping", True), q.get("chat") or None,
+                        "cleared" if q.get("reason") == "cleared" else "dismissed", q.get("decision_id"), q.get("ordinal", 0))
         except Exception as e:
             print(f"decision record: {e}", file=sys.stderr)
         return

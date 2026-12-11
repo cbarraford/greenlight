@@ -1952,7 +1952,7 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind,
             clear_stale_question_unlocked()
             _mark_question_stale_unlocked()
             return False
-        return True
+        return record_id
     except Exception:
         with contextlib.suppress(OSError):
             os.remove(asked)
@@ -2246,6 +2246,8 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
                 os.remove(asked)
             if getattr(norm, "pending_done", None) is not None:
                 norm.pending_done["question_status"] = question_status
+                if question and saved:
+                    norm.pending_done["question_id"] = saved
             silent_watch = kind == "watch" and (norm.reply or "").strip().lower().startswith("(nothing)")
             if engine == "claude" and not silent_watch:
                 TURN["pending_denials"] = list(norm.denials)

@@ -1181,7 +1181,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
                 #"{"e":"text_reset"}"#,
                 #"{"e":"text","delta":"Done.\nOptions: yes | no\n[hexes: ws1]"}"#,
                 #"{"e":"usage","context":4200,"tps":28.5,"out":120}"#,
-                #"{"e":"done","ok":true,"context":4200,"window":200000,"text":"Done.\nOptions: yes | no\n[hexes: ws1]"}"#,
+                #"{"e":"done","ok":true,"context":4200,"window":200000,"question_id":"feed-cafe","text":"Done.\nOptions: yes | no\n[hexes: ws1]"}"#,
             ], 0)
         }
         if r.contains("chat.py compact") {
@@ -1199,7 +1199,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.compact()
     let compactMsg = mainC.msgs.last?.text ?? ""
     check("core: chat streaming handles all event kinds, options, context meter, and compact",
-          chatMsg?.text == "Done." && chatMsg?.options == ["yes", "no"] && keptAskingHost
+          chatMsg?.text == "Done." && chatMsg?.options == ["yes", "no"] && keptAskingHost && matchedQ?.decisionID == "feed-cafe"
           && mainC.context == 1200 && mainC.window == 200000 && compactMsg.contains("Compacted"))
 
     let waitingBeforeExpired = mainC.waiting.count
@@ -1490,17 +1490,22 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           onlyOlderAnswered && olderSent && newerAnswered
           && sshLog.last { $0.remote.contains("chat.py send") }?.stdin.contains("(Replying to your chat question #1: \"Ship the second run?\")\nyes") == true)
     mainC.questions = []
-    let sameOld = Question(text: "Which run?", options: ["first", "second"], ping: false)
-    let sameNew = Question(text: "Which run?", options: ["first", "second"], ping: false)
+    var sameOld = Question(text: "Which run?", options: ["first", "second"], ping: false)
+    var sameNew = Question(text: "Which run?", options: ["first", "second"], ping: false)
+    sameOld.decisionID = "feed-cafe"; sameNew.decisionID = "beef-cafe"
     mainC.questions.append(contentsOf: [sameOld, sameNew])
     let sameOldMsg = Msg(.greenlight, sameOld.text); sameOldMsg.options = sameOld.options
     let sameNewMsg = Msg(.greenlight, sameNew.text); sameNewMsg.options = sameNew.options
     mainC.msgs.append(contentsOf: [sameOldMsg, sameNewMsg])
     let mappedDistinctly = mainC.question(for: sameOldMsg)?.id == sameOld.id && mainC.question(for: sameNewMsg)?.id == sameNew.id
     mainC.choose(sameNewMsg, "second")
-    let sameNewSent = sshLog.last { $0.remote.contains("chat.py send") }?.stdin.contains("(Replying to your chat question #2: \"Which run?\")\nsecond") == true
+    let sameNewSent = sshLog.last { $0.remote.contains("chat.py send") }?.stdin.contains("(Replying to your chat question #2@beef-cafe: \"Which run?\")\nsecond") == true
+    mainC.dismissOn([sameOld])
+    let dismissed = sshLog.last { $0.remote.contains("decisions.py dismiss") }.flatMap { $0.stdin.data(using: .utf8) }
+        .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }?.first
     check("core: identically worded cards map to separate records and the chosen occurrence reaches Chief",
-          mappedDistinctly && sameNewSent && mainC.questions.first { $0.id == sameOld.id }?.answer == nil)
+          mappedDistinctly && sameNewSent && (dismissed?["decision_id"] as? String) == "feed-cafe"
+          && (dismissed?["ordinal"] as? Int) == 1 && mainC.questions.first { $0.id == sameOld.id }?.answer == nil)
     let msgWithOpts = Msg(.greenlight, "Pick one"); msgWithOpts.options = ["a", "b"]
     mainC.msgs.append(msgWithOpts)
     mainC.choose(msgWithOpts, "a")

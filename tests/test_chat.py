@@ -3401,6 +3401,7 @@ def test_two_proactive_chat_questions_keep_separate_answer_context(gl_home, tmp_
     monkeypatch.setattr(dash, "board", lambda **kw: ("", dash.BoardAllow({})))
     replies = iter(["First run?\nOptions: yes | no", "Second run?\nOptions: yes | no", "Done."])
     requests = []
+    events = []
 
     def run(cmd, engine, text, norm, **kw):
         requests.append(os.environ.get("GREENLIGHT_REQUEST", ""))
@@ -3409,13 +3410,17 @@ def test_two_proactive_chat_questions_keep_separate_answer_context(gl_home, tmp_
         return None, None
 
     monkeypatch.setattr(chat, "run", run)
-    monkeypatch.setattr(chat, "emit", lambda **e: None)
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
     chat.turn("Start first run", "claude-haiku-5-5", None)
+    first_id = decisions.load()[-1]["id"]
+    assert events[-1]["question_id"] == first_id
     chat.turn("(Greenlight's watch, not typed by the user: second run)", "claude-haiku-5-5", None)
     first, second = decisions.load()
+    assert events[-1]["question_id"] == second["id"]
     assert decisions.is_open(first) and decisions.is_open(second)
     assert "First run?" not in requests[1]
-    chat.turn('(Replying to your chat question #1: "First run?")\nno', "claude-haiku-5-5", None)
+    chat.turn(f'(Greenlight, not typed by the user: focus changed)\n(Replying to your chat question #1@{first_id}: "First run?")\nno',
+              "claude-haiku-5-5", None)
     first, second = decisions.load()
     assert first["answer"] == "no" and decisions.is_open(second)
     assert "First run?" in requests[-1] and "Second run?" not in requests[-1]

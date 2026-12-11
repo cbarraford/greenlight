@@ -907,13 +907,17 @@ final class Core: ObservableObject {
         if replyingTo == q.id { replyingTo = nil; replyText = "" }
         // a ping's reply (or its follow-up Options reply) goes to the Chief on the host that asked: its decisions.jsonl holds the question and its board the workspace
         if doSend {
-            let prefix = q.ping ? "(Replying to your question: " : "(Replying to your chat question #\(number): "
+            let tag = q.decisionID.map { "@\($0)" } ?? ""
+            let prefix = q.ping ? "(Replying to your question: " : "(Replying to your chat question #\(number)\(tag): "
             send("\(prefix)\"\(q.text)\")\n\(text)", shown: text, on: q.host ?? (q.ping ? host : nil))
         }
         if !doSend && text == "(dismissed)" && !selftest { dismissOn([q]) }  // the ✕: autonomy.py's gate counts it against its kind
     }
-    private func dismissal(_ q: Question, _ reason: String = "dismissed") -> [String: Any] {
-        ["text": q.text, "key": q.key as Any? ?? NSNull(), "ping": q.ping, "chat": session == 0 ? "" : "chat-\(session)", "reason": reason]
+    private func dismissal(_ q: Question, _ reason: String = "dismissed", ordinal: Bool = false) -> [String: Any] {
+        let same = questions.filter { !$0.ping && ($0.answer == nil || $0.id == q.id) && $0.text == q.text && sameHost(askedOn($0), askedOn(q)) }
+        let number = ordinal ? (same.firstIndex { $0.id == q.id } ?? 0) + 1 : 0
+        return ["text": q.text, "key": q.key as Any? ?? NSNull(), "ping": q.ping, "chat": session == 0 ? "" : "chat-\(session)", "reason": reason,
+                "decision_id": q.decisionID as Any? ?? NSNull(), "ordinal": number]
     }
     /// The inbox's Clear all: dismisses every waiting question without sending. decisions.py closes them as "cleared", which the gate doesn't count.
     func clearInbox() {
@@ -925,7 +929,7 @@ final class Core: ObservableObject {
     /// Tells each asking host's decisions.jsonl which of its questions were dismissed (a ping from this Mac's outbox closes here).
     func dismissOn(_ qs: [Question], _ reason: String = "dismissed") {
         for (h, g) in Dictionary(grouping: qs, by: { hostNorm(askedOn($0)) }) {
-            guard let d = try? JSONSerialization.data(withJSONObject: g.map { dismissal($0, reason) }) else { continue }
+            guard let d = try? JSONSerialization.data(withJSONObject: g.map { dismissal($0, reason, ordinal: qs.count == 1) }) else { continue }
             ssh("\(pyCmd(on: h))/decisions.py dismiss", on: h, stdin: String(decoding: d, as: UTF8.self))
         }
     }
@@ -1576,12 +1580,13 @@ final class Core: ObservableObject {
             var text = j["text"] as? String ?? ""
             if !ok, let note = staleBackendNote(model: r.model, error: text, host: r.runHost, code: hostPaths(for: r.runHost).code) { text = note }
             if r.question == "Compact context" { text = text.isEmpty ? "Compacted. Context is now \(kfmt(context))." : text }
-            finish(r, ok: ok, text: r.stopping ? "Stopped." : text, questionStatus: j["question_status"] as? String)
+            finish(r, ok: ok, text: r.stopping ? "Stopped." : text, questionStatus: j["question_status"] as? String,
+                   questionID: j["question_id"] as? String)
         default: break
         }
     }
 
-    private func finish(_ r: Run, ok: Bool, text: String, questionStatus: String? = nil) {
+    private func finish(_ r: Run, ok: Bool, text: String, questionStatus: String? = nil, questionID: String? = nil) {
         ud.removeObject(forKey: pendingKey)
         if !ok { keepDone(r.told + doneSince); r.told = [] }  // Chief may not have heard them: the next turn says them again
         log(.chief, name, ok ? .status : .failed, (ok ? "replied in \(fmt(Date().timeIntervalSince(r.start)))" : "ended: \(text)")
@@ -1631,6 +1636,7 @@ final class Core: ObservableObject {
         if ok && !options.isEmpty {
             var q = Question(text: body, options: options, ping: false)
             q.host = r.runHost  // retain the asking host when this window later switches projects
+            q.decisionID = questionID
             questions.append(q); chatQ = q
         }
         if ok && !r.stopping && !parts.shown.isEmpty {  // light up the hexes it's about, until the next reply (cleared now, so a failed call can't leave old ones lit)
