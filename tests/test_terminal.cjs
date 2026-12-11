@@ -1079,10 +1079,12 @@ test("Chief's console that comes before the first trees waits for them, then att
   await fresh.addInitScript(() => { window.__posts = []; window.webkit = {messageHandlers: {term: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}} });
   await fresh.goto(page.url()); await fresh.waitForFunction(() => window.term);
   await fresh.evaluate(() => { term.ws("review"); term.restore({tabs: []}) });  // the app sends it before the layout
-  await fresh.evaluate(t => term.workspaces(t), localFirst);  // the Mac's trees first (the server's still out)
+  // The Mac sees the remote worktree but cannot report its sessions. Only the server can.
+  await fresh.evaluate(t => term.workspaces({...t, hostsPending: true}), {...TREES, trees: TREES.trees.map(w =>
+    w.path === "/w/review" ? {...w, nativeHost: false} : w)});
   assert.equal(await fresh.evaluate(() => tabs.length), 0, "one host's trees: still waiting, no plain shell");
   await fresh.evaluate(() => term.ws("/w/review"));  // a second request while a host is still out: it waits too
-  assert.equal(await fresh.evaluate(() => tabs.length), 0, "the target is still missing");
+  assert.equal(await fresh.evaluate(() => tabs.length), 0, "a later request waits for every host as well");
   assert.equal((await posts(fresh, "open")).filter(o => o.session === "mc-1a2b3c4d").length, 0, "no trees yet: nothing to attach");
   await fresh.evaluate(o => { term.ws("/w/review"); term.workspaces({...o, listOk: false}) }, TREES);
   assert.ok(await fresh.isVisible("#resolving"), "target session listing incomplete");
@@ -1107,6 +1109,9 @@ test("host switch: after 5 s retry without guessing a host, then accept the live
   assert.equal((await posts(fresh, "open")).length, 0);
   assert.match(await fresh.textContent("#resolving"), /review/);
   await fresh.evaluate(o => { term.workspaces(o); term.workspaces(o) }, withRemote);
+  await fresh.waitForFunction(() => tabs.length > 0, null, {timeout: 8000});
+  await fresh.waitForTimeout(300);
+  assert.deepEqual(await fresh.evaluate(() => tabs.map(t => t.ws)), ["/w/review"], "its own tab, no home shell beside it");
   assert.deepEqual((await posts(fresh, "open")).map(m => [m.ws, m.session]), [["/w/review", "mc-remote"]]);
   await fresh.close();
   // a name that matches nothing, with the Basement focused while it waited: the home shell comes after, not a blank window
