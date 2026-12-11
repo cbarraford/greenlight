@@ -2971,7 +2971,12 @@ def answer_batch(name, answers):
         return {"ok": True, "since": ag.get("stateStartedAt"), "via": "keys"}
     if not _on_screen(answers, rd.get("tail") or []):  # Esc and a line would turn down whatever it's asking now
         return {"error": "the agent is asking something else now; open it again to answer that"}
-    r = answer(name, batch_text(answers), batch_term=t)  # send to the pane just checked
+    fresh = waiting_term(name)
+    if isinstance(fresh, str):
+        return {"error": fresh}
+    if fresh[2] != h or not _on_screen(answers, fresh[3].get("tail") or []):
+        return {"error": "the agent is asking something else now; open it again to answer that"}
+    r = answer(name, batch_text(answers), batch_term=fresh)
     if r.get("ok"):
         _record_batch(name, answers)
     return {**r, "via": "text"} if r.get("ok") else r

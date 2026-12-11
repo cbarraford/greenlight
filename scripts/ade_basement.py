@@ -1188,6 +1188,8 @@ def _writers(pids):
     elif pids:
         args = ["/usr/sbin/lsof", "-b", "-w", "-Fpfan", "-p", ",".join(map(str, pids))]
         files = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=3)
+        if files.returncode and not files.stdout:
+            raise OSError("lsof failed")
         yield from _lsof_writers(files.stdout.splitlines())
 
 
@@ -1206,8 +1208,9 @@ def _pane_pids(root, kind, kids):
 
 
 def _file_sid(f, kind):
+    """None for unrelated files, empty string for an invalid interactive ID."""
     if kind == "agy" and f.parent.name == "presence" and f.suffix == ".lock":
-        return f.stem if harness.SESSION_ID_RE.fullmatch(f.stem) else None
+        return f.stem if _valid_sid(f.stem) else ""
     if kind == "codex" and f.match("rollout-*.jsonl") and f.is_file():
         # One CLI can also have its subagents' rollouts open.
         with contextlib.suppress(OSError, ValueError, AttributeError):
@@ -1215,14 +1218,14 @@ def _file_sid(f, kind):
                 meta = json.loads(fh.readline(1 << 20)).get("payload") or {}
             sid = meta.get("id") or meta.get("session_id")
             interactive = meta.get("source") == "cli" or (meta.get("source") == "vscode" and meta.get("originator") == "codex-tui")
-            if interactive and isinstance(sid, str) and harness.SESSION_ID_RE.fullmatch(sid):
-                return sid
+            if interactive:
+                return sid if _valid_sid(sid) else ""
     return None
 
 
 def _identify_writers(agents, roots):
     """One process snapshot and one descriptor listing for the whole scan."""
-    with contextlib.suppress(OSError, subprocess.SubprocessError):
+    try:
         kids = _kids()
         owners = {}
         matches: dict[str, set[str]] = {}
@@ -1232,19 +1235,23 @@ def _identify_writers(agents, roots):
             owners.update(dict.fromkeys(a["pids"], s))
         for pid, f in _writers(owners):
             s = owners[pid]
-            if sid := _file_sid(f, agents[s]["harness"]):
+            if (sid := _file_sid(f, agents[s]["harness"])) is not None:
                 matches.setdefault(s, set()).add(sid)
         for s, ids in matches.items():
-            agents[s]["sid"] = ids.pop() if len(ids) == 1 else None  # ambiguous: skip, never continue
+            agents[s]["sid"] = (ids.pop() or None) if len(ids) == 1 else None  # ambiguous: skip, never continue
+    except (OSError, subprocess.SubprocessError):
+        for s in roots:
+            agents[s]["lookup_failed"] = True
 
 
 def _retain_sids(agents, previous):
     """A transient lsof failure must not erase an ID. A new process in the same shell cannot inherit it."""
     for s, a in agents.items():
         old = previous.get(s)
-        if "sid" not in a and a.get("pids") and isinstance(old, dict) and old.get("sid"):
+        if "sid" not in a and a.get("pids") and isinstance(old, dict) and "sid" in old:
             if all(old.get(k) == a[k] for k in ("pids", "cwd", "harness", "path")):
-                a["sid"] = old["sid"]
+                # A successful scan which lost the writer can be a conversation switch.
+                a["sid"] = old["sid"] if a.get("lookup_failed") else None
 
 
 def _live(ps, pm, recs):

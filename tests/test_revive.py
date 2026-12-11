@@ -586,3 +586,29 @@ def test_revive_reserves_only_valid_ids_and_effective_folders(home):
 def test_lsof_writers_filter_readers_and_reset_access_per_file():
     lines = ["p10", "f1", "ar", "n/read", "f2", "au", "n/both", "f3", "n/unknown", "p20", "f1", "aw", "n/write"]
     assert list(ab._lsof_writers(lines)) == [(10, Path("/both")), (20, Path("/write"))]
+
+
+def test_discovery_distinguishes_invalid_ambiguous_and_switched_writers(home, monkeypatch):
+    monkeypatch.setattr(ab, "_server_start", lambda: 10)
+    p = {**pane("mc-demo", str(home), "codex"), "pid": str(os.getpid())}
+    pm = ab._path_map([str(home)])
+
+    def scan():
+        return ab._note_live(10, [p], pm, {})["mc-demo"]
+
+    first, second = home / "rollout-a.jsonl", home / "rollout-b.jsonl"
+    for sid in ("--bad", "first"):
+        first.write_text(json.dumps({"payload": {"source": "cli", "id": sid}}))
+        with first.open("a"):
+            if sid == "--bad":
+                assert ab._revive_one("mc-demo", scan(), []) == "invalid"
+            else:
+                assert scan()["sid"] == sid
+    assert scan()["sid"] is None
+    second.write_text(json.dumps({"payload": {"source": "cli", "id": "second"}}))
+    with second.open("a"):
+        assert scan()["sid"] == "second"
+        with first.open("a"):
+            assert scan()["sid"] is None
+    monkeypatch.setattr(ab, "_writers", lambda pids: (_ for _ in ()).throw(OSError()))
+    assert ab._revive_one("mc-demo", scan(), []) == "invalid"

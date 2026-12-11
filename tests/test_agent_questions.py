@@ -524,3 +524,13 @@ def test_workspace_batch_records_every_answer_only_on_success(gl_home, monkeypat
         assert "Red, Blue, Gold" in send.call_args.args[-2]
     assert [(r["question"], r["answer"]) for r in decisions.load()] == [
         ("Which colors?", "Red, Blue, Gold"), ("Which shape?", "Circle")]
+
+
+def test_batch_rechecks_the_pane_and_draft_before_sending():
+    tail = ["Which color?"]
+    initial = ({}, {"state": "waiting"}, "%1", {"tail": tail})
+    for handle, rd in [("%1", {"tail": tail, "draft": "unfinished"}), ("%2", {"tail": tail}), ("%1", {"tail": ["New?"]})]:
+        fresh = (*initial[:2], handle, rd)
+        with mock.patch.object(dash, "waiting_term", side_effect=[initial, fresh]), mock.patch.object(greenlight, "orca") as send:
+            assert "error" in dash.answer_batch("demo", [{"question": tail[0], "text": "blue"}])
+            send.assert_not_called()
