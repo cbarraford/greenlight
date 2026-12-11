@@ -36,22 +36,30 @@ def _phase(folder: Path, run: dict, phase: str, **fields) -> None:
     ios._save_json_atomic(folder / "state.json", run)
 
 
+def _host(path: str, platform: str) -> str:
+    if platform == "macos":
+        return macos_app.resolve_mac_host(path)
+    if platform == "ios" and sys.platform != "darwin":
+        return ios.load_ios_config(path).get("mac_host", "")
+    return ""
+
+
+def _spawn(path: str, folder: Path, lease: int) -> None:
+    with (folder / "log").open("a") as log:
+        subprocess.Popen([sys.executable, "-u", __file__, path, folder.name], pass_fds=(lease,),
+                         start_new_session=True, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+
+
 def _launch(path: str, root: Path, platform: str, target: str, lease: int, previous: list[str]) -> dict:
     rid = uuid.uuid4().hex
     folder = root / rid
     folder.mkdir()
-    host = ""
-    if platform == "macos":
-        host = macos_app.resolve_mac_host(path)
-    elif platform == "ios" and sys.platform != "darwin":
-        host = ios.load_ios_config(path).get("mac_host", "")
+    host = _host(path, platform)
     run = dict(id=rid, platform=platform, action="Verify routes" if platform == "web" else "Capture",
                host=host or socket.gethostname(), remote=bool(host), target=target, active=True, revision=web_env._web_revision(path))
     _phase(folder, run, "Starting")
     ios._save_json_atomic(root / "index", [rid, *previous[:9]])
-    with (folder / "log").open("a") as log:
-        subprocess.Popen([sys.executable, "-u", __file__, path, rid], pass_fds=(lease,),
-                         start_new_session=True, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+    _spawn(path, folder, lease)
     return run
 
 
@@ -64,6 +72,15 @@ def _detail(folder: Path, action: str) -> dict:
     summary = result["verification"].get("error") or result.get("summary") or result["verification"]["phase"]
     return {"detail": str(summary)[:1000], "detail_id": folder.name, "screenshots": result.get("screenshots", []),
             "evidence": result.get("evidence"), "report": json.dumps(result, indent=2)[:32000]}
+
+
+def _recover(path: str, folder: Path, current: dict, lease: int) -> bool:
+    if current.get("remote_path"):
+        # The Mac owns this ID already. Reattach without syncing or allocating another run.
+        _spawn(path, folder, lease)
+        return True
+    _phase(folder, current, "Interrupted", active=False, error="Worker exited without a result")
+    return False
 
 
 def request(path: str, action: str, platform: str, target: str, rid: str = "") -> dict:
@@ -81,7 +98,11 @@ def request(path: str, action: str, platform: str, target: str, rid: str = "") -
             live = True
         current = _read(root / ids[0]) if ids else {}
         if current.get("active") and not live:
-            _phase(root / ids[0], current, "Interrupted", active=False, error="Worker exited without a result")
+            live = _recover(path, root / ids[0], current, lease.fileno())
+        if action in ("snap", "verify") and live and platform != "web":
+            host = _host(path, platform) or socket.gethostname()
+            if (current["platform"], current["host"], current["target"]) != (platform, host, target):
+                return {"ok": False, "error": "Another target is being verified", "run": current}
         if action in ("snap", "verify") and not live:
             current = _launch(path, root, platform, target, lease.fileno(), ids)
             ids = [current["id"], *ids[:9]]
@@ -101,6 +122,7 @@ def _web(path: str, folder: Path, run: dict) -> dict:
     service = web_env.start(path, wait=False)
     if not service.get("ok"):
         return service
+    result: dict = {}
     cancel = folder / "cancel"
     try:
         url = service["url"]
@@ -108,9 +130,11 @@ def _web(path: str, folder: Path, run: dict) -> dict:
         health = web_env.wait_healthy(url, web_env.inspect_project(path)["ready_timeout"],
                                      alive=lambda: not cancel.exists() and web_env._pane_alive(service["pane_id"]))
         if cancel.exists():
-            return {"ok": False, "canceled": True}
+            result = {"ok": False, "canceled": True}
+            return result
         if not health["ok"]:
-            return health
+            result = health
+            return result
         _phase(folder, run, "Checking routes")
         result = web_env.snap(path, managed=True, out_dir=folder, cancel_file=cancel)
         if result.get("grade_file"):
@@ -122,18 +146,30 @@ def _web(path: str, folder: Path, run: dict) -> dict:
     finally:
         if not service.get("already_running"):
             _phase(folder, run, "Stopping temporary preview")
-            cleanup = web_env.stop(path, owner=service["session"])
-            if cleanup.get("compose_down") is False or cleanup.get("cleanup_failed"):
-                raise RuntimeError("Temporary preview cleanup failed. Check the service before retrying.")
+            _cleanup(path, service, result)
+
+
+def _cleanup(path: str, service: dict, result: dict) -> None:
+    try:
+        cleanup = web_env.stop(path, owner=service["session"])
+        if cleanup.get("compose_down") is not False and cleanup.get("ok"):
+            return
+        message = "Temporary preview cleanup failed"
+    except Exception as exc:
+        message = f"Temporary preview cleanup failed: {str(exc)[:300]}"
+    result["cleanup_error"] = message
+    result["canceled"] = False
 
 
 def _remote_capture(path: str, folder: Path, run: dict, script: str) -> dict:
     host = ios_bridge.validate_host(run["host"])
-    synced = ios_bridge.sync_to_mac(host, path)
-    if not synced.get("ok"):
-        return synced
-    code = ios_bridge._remote_shell_path(ios_bridge.remote_code_dir(path, script))
-    cwd = shlex.quote(synced["remote_path"])
+    if not run.get("remote_path"):
+        synced = ios_bridge.sync_to_mac(host, path)
+        if not synced.get("ok"):
+            return synced
+        _phase(folder, run, "Capturing", remote_path=synced["remote_path"], code=ios_bridge.remote_code_dir(path, script))
+    code = ios_bridge._remote_shell_path(run["code"])
+    cwd = shlex.quote(run["remote_path"])
     poll = inspect.getsource(capture_job.remote_poll) + """
 import json, sys
 from pathlib import Path
@@ -186,7 +222,9 @@ def worker(path: str, rid: str) -> None:
             _phase(folder, run, "Canceled", active=False)
             return
         error = "" if result.get("ok") else result.get("error") or " · ".join(result.get("unproven") or []) or result.get("summary") or "Check failed"
-        phase = "Finished" if result.get("ok") else "Failed"
+        if result.get("cleanup_error"):
+            error = " · ".join(filter(None, [error, result["cleanup_error"]]))
+        phase = "Finished" if result.get("ok") and not error else "Failed"
         final = dict(active=False, result=True, error=str(error))
         ios._save_json_atomic(folder / "result.json", {"verification": dict(run, phase=phase, **final), **result})
         _phase(folder, run, phase, **final)

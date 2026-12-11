@@ -20,11 +20,9 @@ def capture(folder, argv):
                 break
             except subprocess.TimeoutExpired:
                 if (dest / "cancel").exists() and child.poll() is None:
-                    os.killpg(child.pid, signal.SIGTERM)
-                    try:
-                        child.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        os.killpg(child.pid, signal.SIGKILL)
+                    # This is the dedicated check group, never the app or simulator.
+                    os.killpg(child.pid, signal.SIGKILL)
+                    child.wait()
                     return canceled
     try:
         return json.loads(stdout)

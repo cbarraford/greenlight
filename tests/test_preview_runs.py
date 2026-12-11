@@ -182,3 +182,47 @@ def test_invalid_bridge_fails_closed(gl_home, tmp_path):
         preview_runs.worker(str(tmp_path), rid)
     failed = preview_runs._read(folder)
     assert failed["phase"] == "Failed" and not failed["active"]
+
+
+def test_recover_remote_id_before_new_start(gl_home, tmp_path):
+    # Stop before any transport with an invalid host. The recovery path must still
+    # reuse the original ID, even when another window tries a new capture.
+    root = preview_runs._root(str(tmp_path))
+    rid = "1" * 32
+    folder = root / rid
+    folder.mkdir(parents=True)
+    run = dict(id=rid, platform="macos", target="old", remote=True, remote_path="/old",
+               host="-invalid", active=True, phase="Capturing")
+    (folder / "state.json").write_text(json.dumps(run))
+    (root / "index").write_text(json.dumps([rid]))
+    overlap = _call(tmp_path, "snap", platform="macos")
+    assert not overlap["ok"] and overlap["run"]["id"] == rid
+    assert "Another target" in overlap["error"]
+    assert _wait(tmp_path)["phase"] == "Failed"
+    assert json.loads((root / "index").read_text()) == [rid]
+
+
+def test_cleanup_failure_keeps_runner_evidence(gl_home, tmp_path):
+    service = {"session": "mc-check"}
+    web_env.save_record(tmp_path, service)
+    web_env._rc_file(tmp_path).with_suffix(".keep").mkdir(parents=True)
+    result = {"ok": True, "evidence": "test.html", "summary": "matrix completed"}
+    preview_runs._cleanup(str(tmp_path), service, result)
+    assert "cleanup failed" in result["cleanup_error"]
+    assert result["evidence"] == "test.html" and result["summary"] == "matrix completed"
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="managed preview needs tmux")
+def test_open_adopts_temporary_service(gl_home, tmp_path):
+    _project(tmp_path, 0)
+    (tmp_path / "index.html").unlink()
+    try:
+        rid = _call(tmp_path, "verify")["run"]["id"]
+        assert _wait(tmp_path, "Waiting for preview")["active"]
+        (tmp_path / "index.html").write_text("ready")
+        assert _call(tmp_path, "open")["port"]
+        _call(tmp_path, "cancel", id=rid)
+        assert not _wait(tmp_path)["active"]
+        assert web_env.status(tmp_path)["health"]["ok"]
+    finally:
+        web_env.stop(tmp_path)

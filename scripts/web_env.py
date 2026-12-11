@@ -634,7 +634,7 @@ def _service_lock(path: str | Path):
         yield
 
 
-def start(ws_path: str | Path = ".", timeout: float | None = None, wait: bool = True) -> dict[str, Any]:
+def start(ws_path: str | Path = ".", timeout: float | None = None, wait: bool = True, *, claim: bool = False) -> dict[str, Any]:
     """Run the worktree's dev server / Compose stack in a Basement pane on its isolated ports; wait for health."""
     import pane
 
@@ -649,6 +649,8 @@ def start(ws_path: str | Path = ".", timeout: float | None = None, wait: bool = 
         if _server_alive(old_pane, old_rc):
             rec = allocate(root, info["port_names"])
             url = _health_url(info, rec)
+            if claim:
+                _rc_file(root).with_suffix(".keep").write_text(str(old.get("session")))
             sp["already"] = True
             health = wait_healthy(url, wait_secs, alive=lambda: _server_alive(old_pane, old_rc)) if wait else None
             return {"ok": bool(health["ok"]) if health is not None else True, "already_running": True, "url": url,
@@ -716,8 +718,10 @@ def stop(ws_path: str | Path = ".", *, owner: str | None = None) -> dict[str, An
     with diag.span("web", op="stop") as sp, _service_lock(ws_path):
         root = ios.canonical_ws_path(ws_path)
         rec = load_envs().get(root) or {}
-        if owner is not None and rec.get("session") != owner:
+        keep = _rc_file(root).with_suffix(".keep")
+        if owner is not None and (rec.get("session") != owner or (keep.exists() and keep.read_text() == owner)):
             return {"ok": True, "killed": False}
+        keep.unlink(missing_ok=True)
         killed = _kill_session(str(rec.get("session") or ""))
         if owner and not killed and _pane_alive(rec["pane_id"]):
             return {"ok": False, "cleanup_failed": True}

@@ -1640,7 +1640,7 @@ def tree_preview(path, payload_text=""):
         res["shots"] = _verify_thumbs("", res, limit=12)
     if want_plat == "web":
         if action == "open":
-            service = web_env.start(path)
+            service = web_env.start(path, claim=True)
             if service.get("ok"):
                 res["port"] = service["ports"]["web"]
             else:
