@@ -975,6 +975,7 @@ def test_claude_offline_request_excludes_automatic_file_references(gl_home, git_
     """Capture the installed CLI's actual request, stopping before any model call."""
     import os
     import shutil
+    import tempfile
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -988,11 +989,19 @@ def test_claude_offline_request_excludes_automatic_file_references(gl_home, git_
     message, code, engine = bughunt.run_agent_with_fallback("hello", gl_home, agents=["claude"], mode="review")
     assert (code, engine) == (127, "claude")
     assert missing in message
+    Path(missing).touch()  # configured but not executable
+    assert harness.ask("hello", "claude", fallbacks=[]) == ""
+    assert bughunt.run_agent_with_fallback("hello", gl_home, agents=["claude"], mode="review")[1] == 127
     if not binary:
         return
     repo = git_repo()
     private = repo / "private.txt"
     private.write_text("private-sentinel-545")
+    (repo / "untracked-sentinel-545").touch()
+    monkeypatch.setattr(tempfile, "tempdir", str(repo))
+    monkeypatch.setenv("TMPDIR", str(repo))
+    monkeypatch.setenv("GIT_DIR", str(repo / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(repo))
     prompt = f"Inspect @{private}"
     requests = []
 
@@ -1029,6 +1038,8 @@ def test_claude_offline_request_excludes_automatic_file_references(gl_home, git_
     for body in requests:
         assert prompt in json.dumps(json.loads(body)["messages"], ensure_ascii=False)
         assert b"private-sentinel-545" not in body and not json.loads(body).get("tools")
+        assert b"untracked-sentinel-545" not in body
+    assert {p.name for p in repo.iterdir()} == {".git", "private.txt", "untracked-sentinel-545"}
 
 
 def test_sec3_toolless_gemini_skip_trust_and_isolated_cwd(harness_env, tmp_path, monkeypatch):
@@ -1040,6 +1051,8 @@ def test_sec3_toolless_gemini_skip_trust_and_isolated_cwd(harness_env, tmp_path,
     def run(cmd, *, cwd, **kwargs):
         seen.append(cmd[0])
         assert Path(cwd) != repo
+        assert kwargs["env"]["TMPDIR"] == cwd
+        assert not any(key.startswith("GIT_") for key in kwargs["env"])
         assert Path(cwd).stat().st_mode & 0o777 == 0o700
         assert not list(Path(cwd).iterdir())
         return harness.subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")

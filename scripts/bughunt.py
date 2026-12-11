@@ -2252,9 +2252,10 @@ def run_agent_with_fallback(
                 cmd, stdin_text = harness.argv(eng, prompt, **argv_kw)
             if use_tools:
                 cmd = _augment_agent_cmd(eng, cmd, mode=mode, add_dirs=add_dirs, cwd=cwd)
-            with (contextlib.nullcontext(str(cwd)) if use_tools else tempfile.TemporaryDirectory(prefix="gl-review-")) as run_dir:
+            workspace = contextlib.nullcontext((str(cwd), None)) if use_tools else harness.restricted_workspace("gl-review-")
+            with workspace as (run_dir, env):
                 p = subprocess.run(
-                    cmd, input=stdin_text, cwd=run_dir, text=True,
+                    cmd, input=stdin_text, cwd=run_dir, env=env, text=True,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     timeout=timeout_mins * 60,
                 )

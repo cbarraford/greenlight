@@ -25,6 +25,7 @@ A model id picks its harness everywhere greenlight takes one (chat, automations,
 (say, agy's Claude-model quota out for days while its Gemini one is free), as a successful call would. A full window in
 usage.json isn't recorded, so it stays until its reset (the output says so); a model it doesn't cover still routes.
 """
+import contextlib
 import functools
 import json
 import os
@@ -643,6 +644,20 @@ def record_timing(timing, h, out, wall):
             timing["out_tokens"] = u["output_tokens"]
 
 
+@contextlib.contextmanager
+def restricted_workspace(prefix, env=None):
+    """Keep Claude's automatic Git status and scratch files out of the caller's checkout.
+    tempfile's default (even its cached value) may point inside that checkout."""
+    root = Path("/tmp").resolve()  # noqa: S108 - mkdtemp creates a private directory atomically
+    if any((parent / ".git").exists() for parent in (root, *root.parents)):
+        raise OSError("restricted scratch root is inside a Git checkout")
+    with tempfile.TemporaryDirectory(prefix=prefix, dir=root) as empty:
+        source = os.environ if env is None else env
+        child = {k: v for k, v in source.items() if not k.startswith("GIT_")}
+        child.update(PWD=empty, TMPDIR=empty, TMP=empty, TEMP=empty)
+        yield empty, child
+
+
 def _run_toolless(h, cmd, text, timeout, cwd, timing, env=None):
     """One toolless run. Claude's JSON result distinguishes its reply from a provider error."""
     t0 = time.monotonic()
@@ -675,9 +690,9 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
         if remaining <= 0:
             return ""
         try:
-            with tempfile.TemporaryDirectory(prefix="greenlight-llm-") as empty:
-                p = _run_toolless(h, cmd, text, remaining, empty, timing, env)
-        except FileNotFoundError:
+            with restricted_workspace("greenlight-llm-", env) as (empty, child):
+                p = _run_toolless(h, cmd, text, remaining, empty, timing, child)
+        except OSError:
             if has_next:
                 _emit_fallback(h, ordered[idx + 1][0], ordered[idx + 1][1], "missing")
                 continue

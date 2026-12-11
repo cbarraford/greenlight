@@ -402,9 +402,8 @@ def _haiku_cli(h, model, api_model, text, schema, qs, keys, c):
     cli_timeout = _cli_timeout(c, 60)
     started = time.time()
     try:
-        with tempfile.TemporaryDirectory(prefix="gl-decide-") as empty:
-            p = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=cli_timeout, cwd=empty,
-                               **({"env": c["_cli_env"]} if "_cli_env" in c else {}))
+        with harness.restricted_workspace("gl-decide-", c.get("_cli_env")) as (empty, env):
+            p = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=cli_timeout, cwd=empty, env=env)
     except FileNotFoundError:
         return agent_answer(h, model, text, schema, qs, keys, c, exclude=("claude",))
     except (OSError, subprocess.SubprocessError) as e:
