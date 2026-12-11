@@ -88,6 +88,13 @@ def matrix():
         assert all(marker in answer for marker in markers.values())
         assert parity.blocked("bad flag") == parity.blocked("") == "fail"
         assert parity.blocked("quota exceeded") == "blocked-quota"
+        assert parity.blocked("Authentication error. Please log in.") == "blocked-auth"
+        for tool in ("gh", "glab"):
+            assert parity.blocked(f"run {tool} auth login") == "blocked-auth"
+        missing = subprocess.run([sys.executable, parity.__file__, "--live"], env={**os.environ, "PATH": ""},
+                                 capture_output=True, text=True, timeout=10)
+        assert missing.returncode == 1 and json.loads(missing.stdout) == {"host": {"git": "blocked-missing"}}
+        assert parity.blocked("Token is invalid or expired") == "blocked-auth"
         assert parity.blocked("not logged in") == "blocked-auth"
         assert parity.invoke([str(root / "missing")], repo) == ("blocked-missing", "")
 

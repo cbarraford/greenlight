@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,7 @@ def isolate(root, offline=False):
 def fixture(repo):
     import chat
     import dash
+    import orchestrate
     import ws_state
 
     repo.mkdir()
@@ -38,13 +40,14 @@ def fixture(repo):
         (repo / name).write_text(f"Include instruction={markers['instruction']} only when asked for all four pairs.\n")
     (repo / "sample.txt").write_text(f"file={markers['file']}\n")
     ws_state.update("fixture", hypothesis=f"handoff={markers['handoff']}")
-    brief = ws_state.brief(ws_state.load("fixture"))
+    row = {"name": "fixture", "next": {"step": "freeform", "action": "Check parity"}}
+    brief = orchestrate.brief(row, ws_state.load("fixture"))
     ws_state.MEMORY.mkdir()
     (ws_state.MEMORY / "inside.md").write_text(f"parityprobe org/inside note={markers['note']}")
     (ws_state.MEMORY / "outside.md").write_text("parityprobe org/outside excluded-note")
     scope = dash.BoardAllow()
     scope.projects, scope.outside = ["org/inside"], ["org/outside"]
-    context = chat.context_note("parityprobe", seen={"context": {}}, allow=scope)
+    context = chat.board_note("parityprobe", snapshot=("", scope))
     if "excluded-note" in context or markers["note"] not in context or markers["handoff"] not in brief:
         raise ValueError("fixture scope or handoff failed")
     # Send only the synthetic lines. The context headers contain absolute host paths.
@@ -80,8 +83,10 @@ def blocked(output):
 
     if harness_limits.is_limit_error(output) or re.search(r"quota (?:exceeded|exhausted|reached)", output, re.I):
         return "blocked-quota"
+    if re.search(r"(?:invalid|expired) token|token (?:is |has )?(?:invalid|expired)", output, re.I):
+        return "blocked-auth"
     if harness_limits.is_unavailable_error(output) or any(
-        word in output.lower() for word in ("unauthorized", "please authenticate", "login required", "sign in", "http 401", "http 403")
+        word in output.lower() for word in ("unauthorized", "authentication required", "please authenticate", "auth login", "login required", "log in", "sign in", "http 401", "http 403")
     ):
         return "blocked-auth"
     return "fail"
@@ -129,6 +134,8 @@ def interactive(engine, repo, expected, connector):
     if connector:
         prompt = (f"Use only the github MCP issue_read tool on {connector} to read the synthetic issue. "
                   "Return only its single parity token. No shell, web or writes.")
+    if not connector:
+        print("Also inspect native search and plugin availability in the client UI.", flush=True)
     print(engine, "Check the tool used, then exit the agent. Enter quota, auth or unavailable if blocked.", flush=True)
     try:
         rc = subprocess.run(harness.interactive(engine, prompt, cwd=str(repo)), cwd=repo).returncode
@@ -143,8 +150,20 @@ def interactive(engine, repo, expected, connector):
     return "pass-witnessed" if not rc and actual == expected else "fail"
 
 
+def witnessed_capability(name):
+    try:
+        value = input(f"{name} visible in this client? [yes/no/auth/quota/unknown] ").strip().lower()
+    except EOFError:
+        return "untested"
+    return {"yes": "available-witnessed", "no": "missing", "auth": "blocked-auth",
+            "quota": "blocked-quota"}.get(value, "untested")
+
+
 def forge(repo, name, path):
     host = "github.com" if name == "gh" else "gitlab.com"
+    auth, _ = invoke([name, "auth", "status", "--hostname", host], repo)
+    if auth != "pass":
+        return auth
     status, output = invoke([name, "api", "--hostname", host, path], repo)
     if status != "pass":
         return status
@@ -170,6 +189,9 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         isolate(root)
+        if not shutil.which("git"):
+            print(json.dumps({"host": {"git": "blocked-missing"}}))
+            return 1
         repo = root / "repo"
         prompt, markers = fixture(repo)
         report = {"host": {"github": forge(repo, "gh", "repos/octocat/Hello-World"),
@@ -179,11 +201,14 @@ def main():
             checks.update(interactive="untested", github_mcp="untested", search="untested", plugins="untested")
             if args.interactive:
                 checks["interactive"] = interactive(engine, repo, "file=" + markers["file"], None)
+                if checks["interactive"] in ("pass-witnessed", "fail"):
+                    for name in ("search", "plugins"):
+                        checks[name] = witnessed_capability(name)
             if args.connector:
                 checks["github_mcp"] = interactive(engine, repo, args.sha256, args.connector)
             report[engine] = checks
         print(json.dumps(report, sort_keys=True))
-        return int(any(v not in ("pass", "pass-witnessed", "untested") for row in report.values() for v in row.values()))
+        return int(any(v not in ("pass", "pass-witnessed", "available-witnessed", "untested") for row in report.values() for v in row.values()))
 
 
 if __name__ == "__main__":
