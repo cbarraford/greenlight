@@ -1029,3 +1029,24 @@ def test_claude_offline_request_excludes_automatic_file_references(gl_home, git_
     for body in requests:
         assert prompt in json.dumps(json.loads(body)["messages"], ensure_ascii=False)
         assert b"private-sentinel-545" not in body and not json.loads(body).get("tools")
+
+
+def test_sec3_toolless_gemini_skip_trust_and_isolated_cwd(harness_env, tmp_path, monkeypatch):
+    # Approval defaults and a private cwd cannot disable tools. Reject before spawning.
+    repo = tmp_path / "real-repo"
+    repo.mkdir()
+    seen = []
+
+    def run(cmd, *, cwd, **kwargs):
+        seen.append(cmd[0])
+        assert Path(cwd) != repo
+        assert Path(cwd).stat().st_mode & 0o777 == 0o700
+        assert not list(Path(cwd).iterdir())
+        return harness.subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(harness.subprocess, "run", run)
+    for name in ("gemini", "agy", "opencode", "codex", "pi"):
+        assert harness.ask("hi", model=name, cwd=repo, fallbacks=[]) == ""
+        assert seen == []
+    assert harness.ask("hi", model="claude", cwd=repo, fallbacks=[]) == "ok"
+    assert seen == ["claude"]
