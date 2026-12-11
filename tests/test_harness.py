@@ -866,7 +866,9 @@ def test_restricted_argv_rejects_extra_inputs_and_unsupported_runners(harness_en
     for extra in ({"sid": "prior"}, {"images": ["private"]}, {"model": "--tools"}, {"effort": "--resume"}):
         with pytest.raises(ValueError, match="fresh text"):
             harness.argv("claude", "untrusted", tools=False, **extra)
-    assert "--skip-trust" in harness.argv("gemini", "trusted", tools=True)[0]
+    cmd_tools, _ = harness.argv("gemini", "trusted prompt", tools=True)
+    assert "--skip-trust" in cmd_tools
+    assert "--approval-mode" in cmd_tools
 
 
 def test_window_applies_agy_gemini_and_parse_fallback_spec():
@@ -953,7 +955,10 @@ print(cwd)
     assert harness.ask(prompt, "claude:--tools", fallbacks=["claude:sonnet"])
     answer = harness.ask(prompt, "agy", cwd=repo, fallbacks=["codex", "claude"])
     result, rc, engine = review(["codex", "agy", "claude"])
-    assert rc == 0 and engine == "claude" and answer and result and answer != result
+    assert rc == 0 and engine == "claude"
+    assert answer and result and answer != result
+    assert Path(answer.strip()).name.startswith("greenlight-llm-")
+    assert Path(result.strip()).name.startswith("gl-review-")
     for directory in (answer, result):
         assert not Path(directory.strip()).exists()
     (gl_home / "claude").write_text("#!/bin/sh\necho 'unknown option --safe-mode' >&2\nexit 1\n")
@@ -962,7 +967,8 @@ print(cwd)
     harness.record_limit("claude", "You've hit your weekly usage limit")
     assert harness.ask(prompt, "claude", fallbacks=["agy"]) == ""
     assert review(["claude", "codex"])[1:] == (127, "none")
-    assert not marker.exists() and private.read_text() == "private instructions"
+    assert not marker.exists()
+    assert private.read_text() == "private instructions"
 
 
 def test_claude_offline_request_excludes_automatic_file_references(gl_home, git_repo, monkeypatch):
@@ -975,8 +981,15 @@ def test_claude_offline_request_excludes_automatic_file_references(gl_home, git_
     import bughunt
 
     binary = shutil.which("claude")
+    # Exercise the missing binary path on every host, including those without an installed CLI.
+    missing = str(gl_home / "missing-claude")
+    monkeypatch.setitem(harness.CONFIG, "harnesses", {"claude": {"bin": missing, "bypass": True}})
+    assert harness.ask("hello", "claude", fallbacks=[]) == ""
+    message, code, engine = bughunt.run_agent_with_fallback("hello", gl_home, agents=["claude"], mode="review")
+    assert (code, engine) == (127, "claude")
+    assert missing in message
     if not binary:
-        pytest.skip("Claude Code not installed")
+        return
     repo = git_repo()
     private = repo / "private.txt"
     private.write_text("private-sentinel-545")

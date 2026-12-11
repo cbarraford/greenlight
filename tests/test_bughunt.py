@@ -2474,12 +2474,48 @@ def test_phase3_reaper_diag_telemetry_and_html_dossier(tmp_path):
 
 
 def test_phase3_review_mode_hardening_repro_isolation_and_disk_gate(tmp_path):
+    # Former sanitization probes must now be rejected outright, including aliases and attached values.
+    for cmd in (
+        ["agy", "--mode", "accept-edits", "--mode=auto", "--dangerously-skip-permissions", "--add-dir", "/tmp", "--approve-for-me"],
+        ["claude", "-p", "--permission-mode", "bypassPermissions", "--allowedTools", "Bash", "--add-dir", "/tmp"],
+        ["gemini", "--approval-mode", "yolo", "--approval-mode=auto_edit", "--skip-trust", "--add-dir", "/tmp"],
+        ["opencode", "run", "--auto", "-s", "sess1", "--approve-for-me"],
+        ["codex", "exec", "-s", "danger-full-access", "--add-dir", "/tmp", "--approve-for-me", "-"],
+        ["pi", "-p"], ["unknown-harness", "-p"],
+    ):
+        try:
+            bughunt._augment_agent_cmd(cmd[0], cmd, mode="review")
+        except ValueError as exc:
+            assert "fresh restricted command" in str(exc)
+        else:
+            raise AssertionError(f"accepted a prebuilt review command for {cmd[0]}")
+
     # Both a hand-picked unsupported runner and a list with no eligible fallback fail closed.
     for agents in (["pi", "agy"], ["codex"], ["opencode", "gemini"], ["unknown-harness"]):
         with mock.patch.object(bughunt.subprocess, "run") as run:
             out, rc, eng = bughunt.run_agent_with_fallback("Review diff", cwd=tmp_path, agents=agents, mode="review")
         assert rc != 0 and eng == "none" and "prompt-only" in out
         run.assert_not_called()
+
+    # Keep NDJSON and restricted argv coverage for a simulated capable runner. Pi is rejected before argv.
+    seen_argv_calls: list[tuple[str, bool]] = []
+    real_argv = bughunt.harness.argv
+
+    def _spy_argv(name, text, **kw):
+        assert kw["review"] is True
+        seen_argv_calls.append((name, kw.get("tools", True)))
+        return real_argv(name, text, **kw)
+
+    agy_stream = "\n".join([
+        json.dumps({"event": "thought", "text": "thinking"}),
+        json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": '{"verdict":"pass"}'}}),
+    ])
+    with mock.patch.dict(bughunt.harness.REVIEW_CONTROLS, {"agy": ["--synthetic-no-tools"]}), \
+         mock.patch.object(bughunt.harness, "argv", side_effect=_spy_argv), \
+         mock.patch.object(bughunt.subprocess, "run", return_value=subprocess.CompletedProcess(["agy"], 0, agy_stream, "")):
+        out, rc, eng = bughunt.run_agent_with_fallback("Review diff", cwd=tmp_path, agents=["pi", "agy"], mode="review")
+    assert rc == 0 and eng == "agy" and out == '{"verdict":"pass"}', (out, rc, eng)
+    assert seen_argv_calls == [("agy", False)], seen_argv_calls
 
     # 3. _run_reaper_phase blocks cleanly on disk_ok=False without invoking reap_fixed_draft_prs
     fake_bq = mock.Mock()
