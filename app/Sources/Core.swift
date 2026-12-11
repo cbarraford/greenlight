@@ -577,6 +577,7 @@ final class Core: ObservableObject {
         look += 1
     }
 
+    var modelSources = [String: String]()
     @Published var availableModels: [(String, String)] = models
     var modelsLoaded = false
     var modelsLoading = false
@@ -586,13 +587,18 @@ final class Core: ObservableObject {
         var out = ""
         ssh("\(py)/harness.py models", onLine: { out += $0 }, onExit: { [weak self] code in
             let parsed: [(String, String)]
+            let sources: [String: String]
             if code == 0, let data = out.data(using: .utf8),
                let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                sources = rows.reduce(into: [:]) { map, row in
+                    if let id = row["id"] as? String { map[id] = row["source"] as? String }
+                }
                 parsed = rows.compactMap { r in
                     guard let id = r["id"] as? String, !id.isEmpty, let name = r["name"] as? String, !name.isEmpty else { return nil }
                     return (name, id)
                 }
             } else {
+                sources = [:]
                 parsed = []
             }
             DispatchQueue.main.async {
@@ -600,6 +606,7 @@ final class Core: ObservableObject {
                 self.modelsLoading = false
                 if !parsed.isEmpty {
                     self.modelsLoaded = true
+                    self.modelSources = sources
                     self.availableModels = parsed
                 }
             }

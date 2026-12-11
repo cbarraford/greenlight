@@ -25,6 +25,7 @@ A model id picks its harness everywhere greenlight takes one (chat, automations,
 (say, agy's Claude-model quota out for days while its Gemini one is free), as a successful call would. A full window in
 usage.json isn't recorded, so it stays until its reset (the output says so); a model it doesn't cover still routes.
 """
+import contextlib
 import functools
 import json
 import os
@@ -346,9 +347,13 @@ def clear_caches() -> None:
     harness_limits.clear_caches()
 
 
+def _codex_path():
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "models_cache.json"
+
+
 def _codex_cache():
     global _CODEX_CACHE_STATE
-    path = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "models_cache.json"
+    path = _codex_path()
     try:
         st = path.stat()
         key = (str(path), *diag.stat_key(path, st))
@@ -363,7 +368,9 @@ def _codex_cache():
     except (OSError, ValueError):
         return []
     ms = d.get("models") if isinstance(d, dict) else d
-    parsed = [m for m in ms or [] if isinstance(m, dict) and isinstance(m.get("slug"), str)]
+    if not isinstance(ms, list):
+        return []
+    parsed = [m for m in ms if isinstance(m, dict) and isinstance(m.get("slug"), str)]
     with _CODEX_CACHE_LOCK:
         _CODEX_CACHE_STATE = (key, [dict(m) for m in parsed])
     return parsed
@@ -393,52 +400,92 @@ def installed(name):
 
 
 def _id(h, slug):
-    return slug if harness_of(slug) == h else f"{h}:{slug}"
+    return slug if route(slug) == (h, slug) else f"{h}:{slug}"
 
 
-def _agy_models():
-    """`agy models` (slug, tab, name), cached for a day: it asks the network."""
+def _cli_rows(h, text):
+    for line in text.splitlines():
+        if h == "agy":
+            slug, sep, label = line.partition("\t")
+            if sep:
+                yield slug.strip(), label.strip() or slug.strip()
+        elif h == "opencode":
+            if "/" in line:
+                yield line.strip(), line.strip()
+        else:  # pi --list-models: provider, model, context, ...
+            cols = line.split()
+            if len(cols) >= 3 and cols[0].lower() != "provider" and cols[2][:1].isdigit():
+                slug = "/".join(cols[:2])
+                yield slug, slug
+
+
+def _valid_rows(rows):
+    if not isinstance(rows, list):
+        return []
+    return [(r[0], r[1]) for r in rows if isinstance(r, (tuple, list)) and len(r) == 2
+            and isinstance(r[0], str) and MODEL_RE.fullmatch(r[0]) and isinstance(r[1], str) and r[1].strip()]
+
+
+def _cli_models(h):
+    """Keep the last usable catalog if discovery fails after the daily refresh."""
     from greenlight import STATE
-    cache = STATE / "models-agy.json"
+    cache = STATE / f"models-{h}.json"
+    previous = []
     try:
-        with open(cache) as f:
+        with cache.open() as f:
             d = json.load(f)
-        if time.time() - d["t"] < 86400:
-            return d["models"]
+        previous = _valid_rows(d["models"])
+        if previous and 0 <= time.time() - d["t"] < 86400:
+            return previous, "cached"
     except (OSError, ValueError, KeyError, TypeError):
         pass
     try:
-        out = subprocess.run([binary("agy"), "models"], capture_output=True, text=True, timeout=45).stdout
-    except (OSError, subprocess.SubprocessError):
-        return []
-    ms = [line.split("\t", 1) for line in out.splitlines() if "\t" in line]
-    ms = [[a.strip(), b.strip()] for a, b in ms if a.strip()]
-    if ms:
-        from _gl import state_io  # noqa: PLC0415
-        state_io.write_json_atomic(cache, {"t": time.time(), "models": ms})
-    return ms
+        cmd = [binary(h), "--list-models" if h == "pi" else "models"]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=15, cwd=Path.home())
+        rows = _valid_rows(list(_cli_rows(h, result.stdout))) if result.returncode == 0 else []
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        rows = []
+    if not rows:
+        return previous, "stale cache" if previous else "unavailable"
+    from _gl import state_io  # noqa: PLC0415
+    with contextlib.suppress(OSError):
+        state_io.write_json_atomic(cache, {"t": time.time(), "models": rows})
+    return rows, "live"
+
+
+def _catalog(h):
+    if h == "claude":
+        return CLAUDE_MODELS, "bundled"
+    if h == "gemini":
+        return [("auto", "Auto"), ("pro", "Pro"), ("flash", "Flash")], "bundled"
+    if h != "codex":
+        return _cli_models(h)
+    rows = _valid_rows([(m["slug"], m.get("display_name") or m["slug"]) for m in _codex_cache()
+                        if m.get("visibility", "list") == "list"])
+    try:
+        age = time.time() - _codex_path().stat().st_mtime
+    except OSError:
+        age = float("inf")
+    return rows, ("cached" if 0 <= age < 86400 else "stale cache") if rows else "unavailable"
 
 
 def models():
-    """Every model the installed harnesses offer: [{id, name, harness}], ids as route() takes them."""
+    """Routable choices and a default per installed harness. Source describes the catalog on the default row."""
     out = []
-    if installed("claude"):
-        out += [{"id": i, "name": n, "harness": "claude"} for i, n in CLAUDE_MODELS]
-    if installed("codex"):
-        cached = _codex_cache()
-        # Older Codex sessions can overwrite the shared catalog. Respect explicit hidden entries.
-        pinned = conf("codex").get("model")
-        if isinstance(pinned, str) and MODEL_RE.fullmatch(pinned) and not any(m["slug"] == pinned for m in cached):
-            cached.insert(0, {"slug": pinned})
-        out += [{"id": _id("codex", m["slug"]), "name": m.get("display_name") or m["slug"], "harness": "codex"}
-                for m in cached if m.get("visibility", "list") == "list"]
-        out.append({"id": "codex", "name": "Codex default", "harness": "codex"})
-    if installed("agy"):
-        out += [{"id": _id("agy", s), "name": n if s.startswith("gemini-") else f"{n} · agy", "harness": "agy"} for s, n in _agy_models()]
-        out.append({"id": "agy", "name": "Antigravity default", "harness": "agy"})
-    for h, n in (("opencode", "OpenCode"), ("pi", "Pi"), ("gemini", "Gemini CLI")):
+    for h, n in (("claude", "Claude"), ("codex", "Codex"), ("agy", "Antigravity"),
+                 ("opencode", "OpenCode"), ("pi", "Pi"), ("gemini", "Gemini CLI")):
         if installed(h):
-            out.append({"id": h, "name": n, "harness": h})
+            rows, source = _catalog(h)
+            choices = dict(rows)
+            pinned = conf(h).get("model")
+            if isinstance(pinned, str) and MODEL_RE.fullmatch(pinned) and pinned not in choices:
+                if h != "codex" or not any(m["slug"] == pinned for m in _codex_cache()):
+                    out.append({"id": _id(h, pinned), "name": pinned, "harness": h, "source": "configured"})
+            for slug, label in choices.items():
+                if h == "agy" and not slug.startswith("gemini-"):
+                    label += " · agy"
+                out.append({"id": _id(h, slug), "name": label, "harness": h, "source": source})
+            out.append({"id": h, "name": f"{n} default", "harness": h, "source": source})
     return out
 
 

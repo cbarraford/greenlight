@@ -301,14 +301,14 @@ _HARNESS_LIST_SITES = [  # (file, regex whose group 1 holds the list, names it m
     ("scripts/harness.py", r"perms = \{(.*?)\}\[name\]", ()),  # argv's toolless permissions
     ("scripts/dash.py", r"agent_label = \{(.*?)\}", ()),
     ("scripts/ade_basement.py", r"osc_app in \((.*?)\)", ()),
-    ("scripts/harness.py", r"for h, n in \((.*?)\):\n\s+if installed", ("claude", "codex", "agy")),  # models(): the rest list their own
+    ("scripts/harness.py", r"for h, n in \((.*?)\):\n\s+if installed", ()),  # models(): every installed harness
     ("scripts/chat.py", r'"Agents:.*?\((.*?)\) each run', ()),
     ("scripts/auto.py", r"--provider ([\w|]+)", ()),
     ("SKILL.md", r"--provider ([\w|]+)", ()),
     ("scripts/uitest.py", r"stub_harnesses = .*? in \((.*?)\)\}", ()),
     ("scripts/uitest.py", r"for name in \((.*?)\):\n\s+p = bindir / name", ("claude", "codex")),  # those two have their own stubs
     ("app/Sources/App.swift", r'd\["harness"\] as\? String, \[(.*?)\]\.contains', ()),
-    ("app/Sources/ModelCatalog.swift", r"^let models = \[(.*?)\]$", ("claude",)),  # each harness's "default" entry
+    ("app/Sources/ModelCatalog.swift", r"^let models = \[(.*?)\]$", ()),  # each harness's "default" entry
     ("app/Sources/ModelCatalog.swift", r"let knownHarnesses: Set<String> = \[(.*?)\]", ()),
     ("app/Sources/ModelCatalog.swift", r"let harnessFallbackOrder = \[(.*?)\]", ()),
     ("app/Sources/ModelCatalog.swift", r"func harnessDisplayName\((.*?)^\}", ()),

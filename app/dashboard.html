@@ -159,12 +159,13 @@ body.hasdock main{padding-right:var(--dock-w)}
 .urow .uplan{color:var(--ds-fg-muted);font:var(--ds-type-caption);overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .urow .sp{flex:1}
 .urow .urr,.urow .ur{color:var(--ds-fg-muted);font:var(--ds-type-caption);white-space:nowrap}
 .urow .uwin{display:grid;grid-template-columns:56px 1fr 36px 64px;align-items:center;gap:var(--ds-space-8);padding-left:var(--ds-space-24);font:var(--ds-type-caption)}
+.urow .uwin .ul{overflow-wrap:anywhere}
 .urow .uwin .ubar{width:100%} .urow .uwin .upct{text-align:right} .urow .uwin .ur{text-align:right}
 .urow .unote{display:flex;gap:var(--ds-space-4);align-items:flex-start;padding-left:var(--ds-space-24);color:var(--ds-fg-muted);font:var(--ds-type-caption)}
 .urow .unote.bad{color:var(--ds-status-crashed-fg)} .urow .unote .dsi{flex-shrink:0;margin-top:1px}
 .umpop .ufoot{color:var(--ds-fg-faint);font:var(--ds-type-caption)}
 /* usage-meters:end */
-#umpop{z-index:40} .foot .ums{margin-left:auto} .foot.tightest .ums{flex-shrink:1;min-width:0;overflow:hidden}  /* the meters end the footer (issue 393), on a workspace page too (no spacer there) */
+#umpop{z-index:40} .foot .ums{margin-left:auto} .foot.tightest .ums{flex-shrink:1;min-width:0;overflow-x:auto;scrollbar-width:none}  /* the meters end the footer (issue 393), on a workspace page too (no spacer there) */
 .live::before{content:"";display:inline-block;width:6px;height:6px;border-radius:var(--r-full);background:var(--accent);margin-right:6px;vertical-align:1px}
 .live.off::before{background:var(--gray)}
 .live.connecting::before{background:var(--blue)} .live.bad{color:var(--red-ink)} .live.bad::before{background:var(--red)}
@@ -2414,7 +2415,12 @@ const UM_STALE = 600;  // seconds: older windows say how old they are
 function umEl(tag, cls, ...kids){ const e = document.createElement(tag); if (cls) e.className = cls; for (const k of kids) if (k != null && k !== false) e.append(k); return e }
 const umMark = id => ({claude: "claude", codex: "openai", agy: "agy", gemini: "agy"}[id] || "terminal");
 const umTone = pct => { const r = Math.round(pct); return r >= 100 ? "full" : r >= 80 ? "near" : "" };  // amber near the limit, red at it
-const umWins = p => Array.isArray(p.windows) ? p.windows.filter(w => w && typeof w === "object") : [];
+function umWins(p){
+  const wins = Array.isArray(p.pools) ? p.pools : p.windows;
+  return Array.isArray(wins) ? wins.filter(w => w && typeof w === "object") : [];
+}
+const umScope = x => [x.family, x.retained ? "Last known limit" : ""].filter(Boolean).join(" · ");
+const umMissing = x => x.resets > 0 && x.resets <= Date.now() / 1000 ? "reset" : "unavailable";
 // a window that has reset since it was read: its old % no longer holds and there is no new reading yet (null: shown as "—")
 function umPct(w){
   if (!w || typeof w !== "object" || (w.resets > 0 && w.resets <= Date.now() / 1000)) return null;
@@ -2442,7 +2448,8 @@ function umSays(p){  // a meter's words: its tooltip and accessible label
   const w = umTight(p), name = p.name + (p.plan ? ` (${p.plan})` : "");
   if (p.state === "na" || (p.state !== "failed" && !w)) return `${name}: usage n/a` + (p.note ? `\n${p.note}` : "");
   if (p.state === "failed" && !w) return `${name}: refresh failed` + (p.note ? `\n${p.note}` : "");
-  const lines = [name, ...umWins(p).map(x => { const pct = umPct(x), left = umIn(x.resets); return pct == null ? `${x.label}: reset since, no new reading` : `${x.label}: ${umPctText(pct)} used` + (left ? `, resets in ${left}` : "") })];
+  const lines = [name, ...umWins(p).map(x => { const pct = umPct(x), left = umIn(x.resets), label = [umScope(x), x.label].filter(Boolean).join(" ");
+    return pct == null ? `${label}: ${umMissing(x) === "reset" ? "reset since, no new reading" : "unavailable"}` : `${label}: ${umPctText(pct)} used` + (left ? `, resets in ${left}` : "") })];
   const ago = umAgo(p.at);
   if (p.state === "failed") lines.push(`Refresh failed: ${p.note || "no answer"}.` + (ago ? ` These are from ${ago}.` : ""));
   else if (umStale(p)) lines.push(`As of ${ago}` + (p.note ? ` (${p.note})` : ""));
@@ -2486,10 +2493,16 @@ function umRow(p){
   const wLeft = w && p.state !== "na" ? umIn(w.resets) : "";
   r.append(umEl("div", "urh", dsIcon(umMark(p.id), 16, {cls: "umk"}), umEl("b", "", p.name), p.plan ? umEl("span", "uplan", p.plan) : null, umEl("span", "sp"),
     wLeft ? umEl("span", "urr", `Resets in ${wLeft}`) : null));
+  let scope = "";
   if (p.state !== "na") for (const x of umWins(p)) {
     const pct = umPct(x), left = umIn(x.resets);
-    r.append(umEl("div", "uwin", umEl("span", "ul", x.label), umBar(pct ?? 0), umEl("span", "upct", umPctText(pct)), umEl("span", "ur", pct == null ? "reset" : left ? `in ${left}` : "")));
+    const next = umScope(x);
+    if (next !== scope) r.append(umEl("div", "unote", next || "Other pools"));
+    scope = next;
+    r.append(umEl("div", "uwin", umEl("span", "ul", x.label), umBar(pct ?? 0), umEl("span", "upct", umPctText(pct)), umEl("span", "ur", pct == null ? umMissing(x) : left ? `in ${left}` : "")));
   }
+  if (umWins(p).some(x => x.family) || ["agy", "claude", "pi", "gemini"].includes(p.id) && umWins(p).some(x => /^(opus|sonnet|fable|haiku|claude|gpt|gemini|flash|pro|lite)$/i.test(x.label)))
+    r.append(umEl("div", "unote", "When a family pool is full, routing skips its models until reset."));
   const n = umNote(p, w); if (n) r.append(n);
   return r;
 }
@@ -4643,12 +4656,17 @@ function gotExtras(r){
 }
 function fmtTokens(n){ return n < 1000 ? String(n) : n < 1e6 ? `${(n / 1e3).toFixed(n < 1e4 ? 1 : 0)}k` : `${(n / 1e6).toFixed(n < 1e7 ? 2 : 1)}M` }
 function outCost(o){  // [text, title] for the strip, or null
-  const u = o.extras && o.extras.usage; if (!u || !(u.in_tokens || u.out_tokens)) return null;
-  const tok = `${fmtTokens((u.in_tokens || 0) + (u.out_tokens || 0))} tokens`, c = typeof u.cost_cents === "number" && isFinite(u.cost_cents) ? u.cost_cents : null;
+  const u = o.extras && o.extras.usage; if (!u || !(u.sessions || u.missing || u.in_tokens || u.out_tokens)) return null;
+  const details = arr(u.breakdown).map((s, i) => {
+    const totals = s.in_tokens == null ? "tokens unavailable" : `${s.in_tokens.toLocaleString()} in, ${s.out_tokens.toLocaleString()} out${s.partial ? " (partial)" : ""}`;
+    return `${i + 1}. ${s.harness} · ${totals}`;
+  });
+  if (u.missing && !u.sessions && !u.in_tokens && !u.out_tokens) return ["", "Tokens unavailable", details.join("\n")];
+  const tok = `${fmtTokens((u.in_tokens || 0) + (u.out_tokens || 0))} tokens${u.missing ? " (partial)" : ""}`, c = !u.missing && typeof u.cost_cents === "number" && isFinite(u.cost_cents) ? u.cost_cents : null;
   const money = c == null ? "" : `≈$${(c / 100).toFixed(c < 100 ? 2 : c < 10000 ? 2 : 0)}`;
   const title = [`${(u.in_tokens || 0).toLocaleString()} in (${(u.cache_read || 0).toLocaleString()} from cache), ${(u.out_tokens || 0).toLocaleString()} out`,
     `${u.sessions} session${u.sessions === 1 ? "" : "s"}${arr(u.models).length ? " · " + arr(u.models).join(", ") : ""}`,
-    c == null ? "No cost: the agent doesn't report one" : "Estimated from list prices"].join("\n");
+    ...details, c == null ? "Cost unavailable · missing usage or pricing" : "Estimated from list prices"].join("\n");
   return [money, tok, title];
 }
 function outFiles(open){

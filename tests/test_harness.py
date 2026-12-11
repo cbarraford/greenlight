@@ -237,11 +237,11 @@ def test_models_lists_every_installed_harness(harness_env, gl_home, monkeypatch)
         return harness.subprocess.CompletedProcess(cmd, 0, stdout=agy_out, stderr="")
     monkeypatch.setattr(harness.subprocess, "run", run)
     ms = {m["id"]: m for m in harness.models()}
-    assert ms["claude-opus-5-5"]["harness"] == "claude" and ms["gpt-6-luna"] == {"id": "gpt-6-luna", "name": "GPT-6-Luna", "harness": "codex"}
+    assert ms["claude-opus-5-5"]["harness"] == "claude" and ms["gpt-6-luna"] == {"id": "gpt-6-luna", "name": "GPT-6-Luna", "harness": "codex", "source": "cached"}
     assert "secret" not in ms and "codex:secret" not in ms and ms["codex:astra-9"]["harness"] == "codex" and "codex" in ms
     assert ms["gemini-4-neon-low"]["name"] == "Gemini 4 Neon (Low)"
-    assert ms["agy:claude-opus-5-5-high"] == {"id": "agy:claude-opus-5-5-high", "name": "Claude Opus 5.5 (High) · agy", "harness": "agy"}
-    assert ms["agy"] == {"id": "agy", "name": "Antigravity default", "harness": "agy"}
+    assert ms["agy:claude-opus-5-5-high"] == {"id": "agy:claude-opus-5-5-high", "name": "Claude Opus 5.5 (High) · agy", "harness": "agy", "source": "live"}
+    assert ms["agy"] == {"id": "agy", "name": "Antigravity default", "harness": "agy", "source": "live"}
     assert "opencode" not in ms and all(harness.route(i)[0] == m["harness"] for i, m in ms.items())
     harness.models()
     assert len(calls) == 1  # agy's list is cached for a day
@@ -929,3 +929,29 @@ def test_argv_claude_settings_before_allowed_tools(harness_env):
     assert "--settings" not in harness.argv("claude", "hi", settings=prof, tools=False)[0]  # toolless: no permissions at all
     assert "--settings" not in harness.argv("codex", "hi", settings=prof)[0]
     assert "--settings" not in harness.argv("claude", "hi")[0]
+
+
+def test_catalog_sources_and_stale_discovery(gl_home, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(gl_home))
+    monkeypatch.setattr(harness, "CONFIG", {"harnesses": {}})
+    for name, output in (("agy", "bad"), ("opencode", "vendor/model"), ("pi", "provider model context\nvendor lite 128K")):
+        exe = gl_home / name
+        exe.write_text(f"#!/bin/sh\necho '{output}'\n")
+        exe.chmod(0o700)
+        harness.CONFIG["harnesses"][name] = {"bin": str(exe)}
+    monkeypatch.setattr(harness, "installed", lambda h: True)
+    (gl_home / "models-agy.json").write_text(json.dumps({"t": 1, "models": [["gemini-test", "Test"], ["--flag", "bad"], 5]}))
+    cache = gl_home / "models_cache.json"
+    cache.write_text(json.dumps({"models": [{"slug": "gpt-test"}, {"slug": "bad space"}]}))
+    harness.os.utime(cache, (1, 1))
+    rows = {m["id"]: m for m in harness.models()}
+    assert all(harness.route(h) == (h, None) and h in rows for h in harness.H)
+    assert rows["gemini-test"]["source"] == rows["gpt-test"]["source"] == "stale cache"
+    assert rows["claude"]["source"] == rows["gemini:flash"]["source"] == "bundled"
+    assert rows["pi:vendor/lite"]["source"] == rows["opencode:vendor/model"]["source"] == "live"
+    assert "agy:--flag" not in rows and "codex:bad space" not in rows
+    cache.write_text('{"models":42}')
+    (gl_home / "models-agy.json").unlink()
+    rows = {m["id"]: m for m in harness.models()}
+    assert rows["agy"]["source"] == rows["codex"]["source"] == "unavailable"
+    assert rows["opencode:vendor/model"]["source"] == "cached"

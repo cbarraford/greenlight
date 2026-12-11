@@ -3,6 +3,7 @@ import SwiftUI
 
 /// Local hover & per-manufacturer memory for one `ModelSelector` instance (no `@State`: see Config.swift).
 final class ModelSelectorState: ObservableObject {
+    @Published var query = ""
     @Published var hoveredMfg: ModelManufacturer?
     @Published var hoveredChoice: String?
     var lastByMfg = [ModelManufacturer: String]()
@@ -76,9 +77,27 @@ struct ModelSelector: View {
             }
             if let group = active?.group {
                 VStack(alignment: .leading, spacing: DS.Space.s8) {
-                    Text("Model").font(ds(DS.TypeRole.labelSm)).foregroundColor(dim)
+                    HStack(spacing: DS.Space.s8) {
+                        Text("Model").font(ds(DS.TypeRole.labelSm)).foregroundColor(dim)
+                        if let source = c.modelSources[model.wrappedValue] {
+                            Text("Catalog · \(source)").font(ds(DS.TypeRole.caption)).foregroundColor(dim)
+                        } else if !c.modelsLoaded && !c.modelsLoading {
+                            Text("Bundled · discovery unavailable").font(ds(DS.TypeRole.caption)).foregroundColor(dim)
+                        }
+                    }
+                    let searchable = group.choices.count > 20
+                    let matches = group.matching(searchable ? ui.query : "")
+                    if searchable {
+                        HStack(spacing: DS.Space.s4) {
+                            Image(ds: "search").foregroundColor(faint).accessibilityHidden(true)
+                            TextField("Search models", text: $ui.query).textFieldStyle(.plain).font(ds(DS.TypeRole.body))
+                        }.padding(.horizontal, DS.Space.s8).frame(height: DS.Layout.controlHeightMd)
+                            .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(surface))
+                            .overlay(RoundedRectangle(cornerRadius: DS.Radius.sm).stroke(edge))
+                        if matches.isEmpty { Text("No matching models").font(ds(DS.TypeRole.caption)).foregroundColor(dim) }
+                    }
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: DS.Space.s8)], spacing: DS.Space.s8) {
-                        ForEach(group.choices) { choice in
+                        ForEach(matches) { choice in
                             choiceButton(choice, selected: choice.id == activeChoice?.id, desiredEffort: activeEffort)
                                 .overlay(alignment: .trailing) { starButton(choice, desiredEffort: activeEffort) }
                         }
@@ -95,6 +114,7 @@ struct ModelSelector: View {
         .padding(.horizontal, DS.Space.s16)
         .padding(.vertical, DS.Space.s12)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onChange(of: activeMfg) { ui.query = "" }
         .onAppear(perform: c.loadModels)
     }
 
@@ -164,7 +184,7 @@ struct ModelSelector: View {
             .overlay(shape.strokeBorder(selected ? Color(accentSet.ring, dark: isDark) : hovered ? edge : line))
         }
         .buttonStyle(.plain)
-        .help("\(resolvedId) · \(choice.harness)")
+        .help("\(resolvedId) · \(choice.harness) · \(c.modelSources[resolvedId] ?? "local")")
         .onHover { on in
             if on { ui.hoveredChoice = choice.id } else if ui.hoveredChoice == choice.id { ui.hoveredChoice = nil }
         }

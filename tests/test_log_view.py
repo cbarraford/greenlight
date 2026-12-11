@@ -367,3 +367,73 @@ def test_dash_logextras_and_logshare(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(dash, "oops", lambda a, e: None)
     dash.main()
     assert "error" in json.loads(capsys.readouterr().out)
+
+
+def test_equivalent_transcripts_and_missing_usage(gl_home):
+    agy = {"type": "PLANNER_RESPONSE", "step_index": 1, "model": "gemini-test",
+           "input_tokens": 20, "cache_read_tokens": 80, "output_tokens": 10}
+    tokens = {"input_tokens": 100, "cached_input_tokens": 80, "output_tokens": 10}
+    files = [(_write(gl_home / "a", [_claude_msg("a", "claude-opus-5-5", 20, 10, cr=80)]), "claude"),
+             (_write(gl_home / "b", [{"payload": {"type": "token_count", "info": {"total_token_usage": tokens}}}]), "codex"),
+             (_write(gl_home / "c", [{**agy, "output_tokens": 1}, agy]), "agy")]
+    for pair in files:
+        u = log_view.usage([pair])
+        assert (u["in_tokens"], u["out_tokens"], u["cache_read"], u["missing"]) == (100, 10, 80, 0)
+        assert u["estimated"] == (pair[1] == "claude")
+    total = log_view.usage(files)
+    assert (total["in_tokens"], total["out_tokens"], total["sessions"]) == (300, 30, 3)
+    assert all(s["in_tokens"] == 100 and s["out_tokens"] == 10 for s in total["breakdown"])
+    with files[2][0].open("a") as f:
+        f.write(json.dumps({**agy, "step_index": 2}) + "\n")
+    assert log_view.usage(files)["in_tokens"] == 400
+    for kind in ("agy", "codex", "claude"):
+        missing = _write(gl_home / kind, [{"type": "PLANNER_RESPONSE", "input_tokens": 3}])
+        u = log_view.usage([files[0], (missing, kind)])
+        assert u["missing"] == 1 and u["cost_cents"] is None and not u["estimated"]
+        assert any(s["in_tokens"] is None for s in u["breakdown"])
+    zero = _write(gl_home / "zero", [{**agy, **dict.fromkeys(("input_tokens", "cache_read_tokens", "output_tokens"), 0)}])
+    assert log_view.usage([(zero, "agy")])["missing"] == 0
+
+
+def test_partial_readings_recover_on_append(gl_home):
+    complete = _claude_msg("a", "claude-opus-5-5", 1000, 100)
+    f = _write(gl_home / "claude", [complete, {"type": "assistant", "message": {"id": "b"}},
+                                    {"type": "assistant", "message": {"id": "c", "usage": None}}])
+    for mid in ("b", "c"):
+        u = log_view.usage([(f, "claude")])
+        assert u["missing"] == 1 and u["cost_cents"] is None
+        with f.open("a") as stream:
+            stream.write(json.dumps(_claude_msg(mid, "claude-opus-5-5", 1000, 100)) + "\n")
+    u = log_view.usage([(f, "claude")])
+    assert u["estimated"] and not u["missing"] and u["in_tokens"] == 3000
+
+    def count(**tokens):
+        return {"payload": {"type": "token_count", "info": {"total_token_usage": tokens}}}
+    f = _write(gl_home / "codex", [count(input_tokens=10, output_tokens=2), count(input_tokens=20)])
+    u = log_view.usage([(f, "codex")])
+    assert u["in_tokens"] == 10 and u["missing"] == 1
+    with f.open("a") as stream:
+        stream.write(json.dumps(count(input_tokens=20, output_tokens=5)) + "\n")
+    u = log_view.usage([(f, "codex")])
+    assert u["in_tokens"] == 20 and not u["missing"]
+
+
+def test_pending_files_and_null_step_indices(gl_home):
+    f = _write(gl_home / "priced", [_claude_msg("a", "claude-opus-5-5", 1000, 100)])
+    step = {"type": "PLANNER_RESPONSE", "step_index": None, "input_tokens": 7, "output_tokens": 2}
+    pending = gl_home / "pending"
+    pending.write_text(json.dumps(step))
+    u = log_view.usage([(f, "claude"), (pending, "agy")])
+    assert u["missing"] == 1 and u["cost_cents"] is None
+    with pending.open("a") as stream:
+        stream.write("\n" + json.dumps(step) + "\n")
+    u = log_view.usage([(pending, "agy")])
+    assert (u["missing"], u["in_tokens"], u["out_tokens"]) == (0, 14, 4)
+
+
+@pytest.mark.parametrize("info", [{}, {"last_token_usage": {"input_tokens": 5, "output_tokens": 2}}])
+def test_codex_lost_cumulative_reading(gl_home, info):
+    first = {"total_token_usage": {"input_tokens": 15, "output_tokens": 4}}
+    f = _write(gl_home / "rollout", [{"payload": {"type": "token_count", "info": i}} for i in (first, info)])
+    u = log_view.usage([(f, "codex")])
+    assert u["in_tokens"] == 15 and u["missing"] == 1

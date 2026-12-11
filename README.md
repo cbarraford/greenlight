@@ -246,6 +246,10 @@ local and SSH verification.
 - opencode, pi and Gemini CLI: dispatch, automations, the menubar chat, limit fallback, and Basement tmux launch/detection under native mode (`ade_basement.py` detects `claude`, `codex`, `agy`, `gemini`, `opencode`, and `pi`). The plain **Gemini CLI** entry runs that CLI's default model; `gemini-*` model IDs run through `agy`.
 - All six: Greenlight reads an agent's terminal (its last ~60 lines, `ade_common.agent_state`) as one of working, waiting for you, finished, stuck in a loop, rate limited, logged out or an unsent draft. Claude, Codex, agy and Gemini drafts are recognised (`ade_common.draft`); opencode and pi drafts read as empty.
 
+In Settings, the model selector shows where the selected catalog came from. Claude and Gemini CLI use bundled choices. Codex reads its local cache. Antigravity, OpenCode and Pi query their CLIs and cache the result for a day. A stale catalog stays selectable if refresh fails. Each harness also has a default that respects its configured model. Search appears for groups with more than 20 choices.
+
+The footer shows signed-in accounts in fallback order, followed by other installed accounts. Open a meter to see family limits and retained readings. A dash means the reading is unavailable or has reset. In All output, hover the token count for each transcript’s input and output. Input includes cache reads. Partial totals exclude missing readings, and an estimated cost appears only for complete usage with known Claude pricing.
+
 ## Quota fallback
 
 Greenlight tries available models in order for Chief, automations, workspace launches, reviews, suggestions, and page design. It uses the cached usage windows and remembers quota errors across requests. A model-specific limit leaves other models eligible, while a subscription-wide limit pauses that account's candidates. The primary becomes eligible again when the window resets or the cooldown expires.
