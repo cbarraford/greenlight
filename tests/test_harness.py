@@ -203,6 +203,20 @@ def test_codex_effort_follows_models_cache(harness_env, gl_home):
     assert "--effort" not in harness.argv("agy", "x", model="gemini-4-neon-low")[0]
 
 
+def test_codex_pin_survives_stale_catalog(harness_env, gl_home, monkeypatch):
+    monkeypatch.setattr(harness, "installed", lambda name: name == "codex")
+    slug = "gpt-6.3-astra"
+    harness_env["codex"] = {"model": slug}
+    (gl_home / "codex").mkdir()
+    cache = gl_home / "codex" / "models_cache.json"
+    cache.write_text(json.dumps({"models": [{"slug": "gpt-6-astra"}]}))
+    assert [m["id"] for m in harness.models()] == [slug, "gpt-6-astra", "codex"]
+    cache.write_text(json.dumps({"models": [{"slug": slug, "display_name": "GPT-6.3-Astra"}]}))
+    assert [m["name"] for m in harness.models()] == ["GPT-6.3-Astra", "Codex default"]
+    cache.write_text(json.dumps({"models": [{"slug": slug, "visibility": "hide"}]}))
+    assert [m["id"] for m in harness.models()] == ["codex"]
+
+
 def test_models_lists_every_installed_harness(harness_env, gl_home, monkeypatch):
     (gl_home / "codex").mkdir()
     (gl_home / "codex" / "models_cache.json").write_text(json.dumps({"models": [

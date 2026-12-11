@@ -406,8 +406,13 @@ def models():
     if installed("claude"):
         out += [{"id": i, "name": n, "harness": "claude"} for i, n in CLAUDE_MODELS]
     if installed("codex"):
+        cached = _codex_cache()
+        # Older Codex sessions can overwrite the shared catalog. Respect explicit hidden entries.
+        pinned = conf("codex").get("model")
+        if isinstance(pinned, str) and MODEL_RE.fullmatch(pinned) and not any(m["slug"] == pinned for m in cached):
+            cached.insert(0, {"slug": pinned})
         out += [{"id": _id("codex", m["slug"]), "name": m.get("display_name") or m["slug"], "harness": "codex"}
-                for m in _codex_cache() if m.get("visibility", "list") == "list"]
+                for m in cached if m.get("visibility", "list") == "list"]
         out.append({"id": "codex", "name": "Codex default", "harness": "codex"})
     if installed("agy"):
         out += [{"id": _id("agy", s), "name": n if s.startswith("gemini-") else f"{n} · agy", "harness": "agy"} for s, n in _agy_models()]
