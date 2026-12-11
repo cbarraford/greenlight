@@ -30,6 +30,8 @@ Options: `automerge`
 
 ## Checklist
 
+- `scripts/hook_setup.py` (Codex relay hook deadlines): Install and reinstall the hooks, then exercise a real permission hook during a cold Simulator boot under load. Confirm it reaches the stream without a hook timeout, and record both the hook deadline and delivery time.
+
 - `scripts/chat.py`, `scripts/decisions.py` or `app/Sources/Core.swift` (menubar chat questions): Have two pending chat cards at once, including two with identical wording and a proactive second turn. Answer the older card first, then the newer, and reverse the order; check each card, the inbox, and `decisions.jsonl` keep the other question open, and that Chief receives the selected question's context. Repeat after focus or attachment text is prepended to a reply, dismiss the older identical card (including one saved before backend IDs were added), and close one card while another answer is in flight; each action must settle the exact backend question it selected.
 - `scripts/dash.py` lifecycle relay (`_relay_frame`): Confirm one permission prompt, let the pane return to working with no hook event, then trigger a second permission prompt in the same session. Both waiting transitions must enqueue a micro-tick; repeated hooks during one continuous wait must enqueue only once.
 - `scripts/hook_setup.py` Codex hook install/remove: Put a user command beside Greenlight's command in the same hook group. Reinstall and remove must preserve that user command and the group's matcher and metadata.

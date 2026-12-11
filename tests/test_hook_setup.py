@@ -1,9 +1,16 @@
 """The opt-in global hook installer preserves user hooks and remains reversible."""
 import json
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
 
 import pytest
 
 import hook_setup
+import hook_relay
 
 
 def test_install_is_idempotent_preserves_other_hooks_and_remove_restores_them(tmp_path, monkeypatch):
@@ -72,3 +79,36 @@ def test_remove_preserves_user_command_in_shared_codex_group():
     installed = hook_setup._codex(original.copy(), True)
     assert installed["hooks"]["Stop"][0] == expected["hooks"]["Stop"][0]
     assert len(installed["hooks"]["Stop"]) == 2
+
+
+def test_installed_codex_hook_survives_delayed_startup(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    monkeypatch.setenv("GREENLIGHT_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("GREENLIGHT_SESSION", "mc-1234abcd")
+    with tempfile.TemporaryDirectory(prefix="gl-hook-", dir="/tmp") as home:
+        monkeypatch.setenv("GREENLIGHT_HOME", home)
+        Path(home, "config.json").write_text(json.dumps({"hook_relay": {"enabled": True}}))
+        hook_setup.main(["install"])
+        old = json.loads(hook_setup.codex_path().read_text())
+        old["hooks"]["PermissionRequest"][-1]["hooks"][0]["timeout"] = 2
+        hook_setup.codex_path().write_text(json.dumps(old))
+        hook_setup.main(["install"])
+        installed = json.loads(hook_setup.codex_path().read_text())
+        handler = installed["hooks"]["PermissionRequest"][-1]["hooks"][0]
+        assert handler["timeout"] > 2
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        python = bin_dir / "python3"
+        python.write_text(f"#!/bin/sh\nsleep 2.2\nexec {shlex.quote(sys.executable)} \"$@\"\n")
+        python.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+        sock = hook_relay.listen()
+        assert sock is not None
+        try:
+            result = subprocess.run(["sh", "-c", handler["command"]], capture_output=True, text=True,
+                                    timeout=handler["timeout"], check=True)
+            assert result.stdout == "{}\n"
+            assert [event["event"] for event in hook_relay.receive(sock)] == ["permission"]
+        finally:
+            hook_relay.close(sock)

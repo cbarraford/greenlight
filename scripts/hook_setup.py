@@ -19,6 +19,8 @@ import diag
 
 MARK = "GREENLIGHT_RELAY=1 "
 AGY_NAME = "greenlight-lifecycle-relay"
+# Python startup can be delayed by host load; keep the synchronous hook bounded.
+CODEX_TIMEOUT = 10
 EVENTS = {
     "SessionStart": (None, "start"),
     "UserPromptSubmit": (None, "submit"),
@@ -97,12 +99,12 @@ def _codex(data: dict[str, Any], install: bool) -> dict[str, Any]:
             raise ValueError(f"Codex {event} hooks must be a JSON array")
         kept = [clean for g in groups if (clean := _without_own(g)) is not None]
         if install:
-            group: dict[str, Any] = {"hooks": [{"type": "command", "command": command(token), "timeout": 2}]}
+            group: dict[str, Any] = {"hooks": [{"type": "command", "command": command(token), "timeout": CODEX_TIMEOUT}]}
             if matcher:
                 group["matcher"] = matcher
             kept.append(group)
             if event == "PostToolUse":
-                kept.append({"matcher": matcher, "hooks": [{"type": "command", "command": command("artifact"), "timeout": 2}]})
+                kept.append({"matcher": matcher, "hooks": [{"type": "command", "command": command("artifact"), "timeout": CODEX_TIMEOUT}]})
         if kept:
             hooks[event] = kept
         else:
