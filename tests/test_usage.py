@@ -180,6 +180,7 @@ def test_two_credential_directories_are_read_independently(provider_home, monkey
     """Configured logins read their own token files; a missing Claude file cannot read the default Keychain login."""
     import greenlight
 
+    # These short sentinel values are synthetic; the HTTP call is intercepted below.
     roots = {name: [provider_home / f"{name}-{sub}" for sub in ("a", "b")] for name in ("claude", "codex")}
     for name, locations in roots.items():
         for sub, root in zip(("a", "b"), locations, strict=True):
@@ -204,7 +205,8 @@ def test_two_credential_directories_are_read_independently(provider_home, monkey
     for name in ("claude", "codex"):
         for sub in ("a", "b"):
             assert usage.fetch(f"{name}#{sub}")["state"] == "ok"
-    assert tokens == ["Bearer fixture-claude-a", "Bearer fixture-claude-b", "Bearer fixture-codex-a", "Bearer fixture-codex-b"]
+    assert tokens == ["Bearer fixture-claude-a", "Bearer fixture-claude-b",
+                      "Bearer fixture-codex-a", "Bearer fixture-codex-b"]
     (roots["claude"][1] / ".credentials.json").unlink()
     monkeypatch.setattr(usage, "_keychain", lambda: pytest.fail("configured directory must not read default Keychain"))
     assert usage.fetch("claude#b")["state"] == "out"
