@@ -2323,6 +2323,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         "bind -n WheelDownPane if -F '#{||:#{pane_in_mode},#{mouse_any_flag}}' 'send -M' 'if -F \"#{alternate_on}\" \"send Down\"'"]
     // ponytail: the two lists are set at a fixed index, as an append (-as) grew them on every attach
     static var tmux: String { "tmux -L \(shellQuote(tmuxSocketName)) -f /dev/null" }
+    /// A new shell beside a pane (⌘T, ⌘D) starts in that pane's live folder: tmux's pane_current_path for its session on this
+    /// host. No such session here (another host, no tmux, no server) or a folder that's gone: it stays in the workspace's.
+    static func inheritCd(from: String) -> String {
+        guard isValidSessionName(from) else { return "" }
+        return "d=$(\(tmux) display-message -p -t \(shellQuote("=" + from + ":")) '#{pane_current_path}' 2>/dev/null && printf x) && d=${d%x} && d=${d%?} && [ -n \"$d\" ] && cd \"$d\" 2>/dev/null; "
+    }
     /// Escape a string as a tmux double-quoted argument (`\`, `"`, and `$`).
     static func tmuxQuote(_ s: String) -> String {
         "\"" + s
@@ -2364,7 +2370,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     static let fastPathPrefix = #"PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:/nix/var/nix/profiles/default/bin:$HOME/.nix-profile/bin:$PATH"; export PATH; "#
     /// Printed just before tmux when the session didn't already exist (first open or post-reboot): lets Basement offer OSC 7577 resume.
     static let freshMark = "\\033]6973;greenlight-fresh\\007"
-    func paneCmd(session: String, cwd: String, on host: String, run: String = "", hooksHost: String? = nil) -> String {
+    func paneCmd(session: String, cwd: String, on host: String, run: String = "", from: String = "", hooksHost: String? = nil) -> String {
         let envArgs = "GREENLIGHT_SESSION=\(shellQuote(session)) GREENLIGHT_TMUX_SOCKET=\(shellQuote(tmuxSocketName))"
         let go = { (arg: String) in "exec $SHELL -lic " + shellQuote("trap : INT; eval \"\(arg)\"; exec $SHELL -l") + " greenlight " }
         let goNoTmux = { (arg: String) in "exec env \(envArgs) $SHELL -lic " + shellQuote("trap : INT; eval \"\(arg)\"; exec $SHELL -l") + " greenlight " }
@@ -2380,30 +2386,34 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 + "elif \(App.tmux) has-session -t \(shellQuote("=" + session)) 2>/dev/null; then f=/dev/null/live; "
                 + "elif f=$(mktemp \"${TMPDIR:-/tmp}/greenlight-run.XXXXXX\") && printf %s \"$r\" >| \"$f\"; then :; else [ -z \"$f\" ] || rm -f \"$f\"; f=; fi; "
                 + "printf '\(App.runMark)'; [ -n \"$f\" ] || \(goNoTmux("$1"))\"$r\"; ")
+            + App.inheritCd(from: from)  // past ensure's guard: a server that doesn't answer never gets asked
             + "unset TMUX; printf '\(App.tmuxMark)'; "  // unset TMUX: a launch from inside tmux would refuse to nest; -A attaches a live session read-write
             + "\(App.tmux) has-session -t \(shellQuote("=" + session)) 2>/dev/null || printf '\(App.freshMark)'; "
             // a server started here inherits this shell's open-file limit (a Mac app's is 256): tmux_server.NOFILE, never lowered
             + "[ \"$(ulimit -n)\" -lt 8192 ] 2>/dev/null && ulimit -Sn 8192 2>/dev/null; "
+            // tmux passes a shell command, so paths inserted inside its single quotes need their own escaping. A folder
+            // with a quote can also put one in $f (the long-run file under $TMPDIR).
+            + #"q=$(printf %s "$PWD" | sed "s/'/'\\\\''/g" && printf x); q=${q%x}; h=$(printf %s "$f" | sed "s/'/'\\\\''/g" && printf x); h=${h%x}; "#
             + "exec \(App.tmux) start-server \\; "
             + (App.tmuxOpts + App.paneRecorderHooks(for: hooksHost ?? host)).joined(separator: " \\; ")
             + " \\; new-session -A -s \(shellQuote(session)) -c \"$PWD\" -e \(shellQuote("GREENLIGHT_SESSION=" + session)) -e \(shellQuote("GREENLIGHT_TMUX_SOCKET=" + tmuxSocketName))"
             // the pane cds itself, as `-c` is skipped once the server's own cwd is gone (term_bridge._in_dir); -A onto a live session: tmux ignores it
-            + " " + shellQuote("cd '") + "\"$PWD\"" + shellQuote("' 2>/dev/null || cd; ")
-            + (run.isEmpty ? shellQuote("exec $SHELL -l") : shellQuote(go("$(command cat \"$1\" 2>/dev/null && command rm -f \"$1\")") + "'") + "\"$f\"" + shellQuote("'"))
+            + " " + shellQuote("cd '") + "\"$q\"" + shellQuote("' 2>/dev/null || cd; ")
+            + (run.isEmpty ? shellQuote("exec $SHELL -l") : shellQuote(go("$(command cat \"$1\" 2>/dev/null && command rm -f \"$1\")") + "'") + "\"$h\"" + shellQuote("'"))
         if host.isEmpty || host == "local" { return inner }
         return "exec ssh -qt -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=15 \((devSsh(host) + ["--", host]).map(shellQuote).joined(separator: " ")) \(shellQuote("exec sh -c " + shellQuote(inner)))"
     }
     /// Direct binary + argv for `Pty.start(exe:args:)`: skips both local and remote outer login shells,
     /// and routes remote panes over `muxSocket` when `SshMux` has a warm ControlMaster ready.
-    func paneLaunch(session: String, cwd: String, on host: String, run: String = "", muxSocket: String? = nil) -> (exe: String, args: [String]) {
-        let inner = paneCmd(session: session, cwd: cwd, on: "local", run: run, hooksHost: host)
+    func paneLaunch(session: String, cwd: String, on host: String, run: String = "", from: String = "", muxSocket: String? = nil) -> (exe: String, args: [String]) {
+        let inner = paneCmd(session: session, cwd: cwd, on: "local", run: run, from: from, hooksHost: host)
         if host.isEmpty || host == "local" { return ("/bin/sh", ["-c", inner]) }
         let remote = "exec sh -c " + shellQuote(inner)
         if let muxSocket { return (sshBin, SshMux.slaveArgs(host: host, sockPath: muxSocket, devArgs: devSsh(host), remoteCmd: remote)) }
         return (sshBin, SshMux.directArgs(host: host, devArgs: devSsh(host), remoteCmd: remote))
     }
     static let muxFirstByteTimeout: TimeInterval = 1.5
-    func openPane(wid: Int, tid: Int, session: String, ws: String, cols: Int, rows: Int, run: String, web: WKWebView?, allowMux: Bool = true, allowBridge: Bool = true, keepPendingIn: Bool = false, why: String? = nil) {
+    func openPane(wid: Int, tid: Int, session: String, ws: String, cols: Int, rows: Int, run: String, from: String = "", web: WKWebView?, allowMux: Bool = true, allowBridge: Bool = true, keepPendingIn: Bool = false, why: String? = nil) {
         Diag.enter("openPane"); defer { Diag.leave() }
         guard let at = paneTarget(ws) else { return }
         let id = "\(wid):\(tid)"
@@ -2440,14 +2450,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     let sz = self.ptySize[id] ?? (cols: cols, rows: rows)
                     self.ptyCleanup[id] = nil; self.ptySize[id] = nil
                     if !gotPrompt && code != 0 {
-                        self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, web: web, allowMux: allowMux, allowBridge: false, keepPendingIn: true, why: "exit_before_prompt")
+                        self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, from: from, web: web, allowMux: allowMux, allowBridge: false, keepPendingIn: true, why: "exit_before_prompt")
                         return
                     }
                     self.ptyPendingIn[id] = nil
                     web?.callJS("window.term && term.exited", [tid, Int(code)])
                 }
             )
-            if termBridge.open(id: id, host: at.host, session: session, cwd: at.cwd, cols: cols, rows: rows, run: run, hooks: hooks) {
+            if termBridge.open(id: id, host: at.host, session: session, cwd: at.cwd, cols: cols, rows: rows, run: run, from: from, hooks: hooks) {
                 let wd = DispatchWorkItem { [weak self, weak web] in
                     guard let self, !gotOpened, !gotPrompt, self.termBridge.hasPane(id) else { return }
                     fellBack = true
@@ -2456,10 +2466,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     if self.termBridge.activePaneCount(on: at.host) > 1 {
                         // Other healthy tabs share this bridge: only fall back this pane without tearing down the host bridge.
                         self.termBridge.close(id: id)
-                        self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, web: web, allowMux: allowMux, allowBridge: false, keepPendingIn: true, why: "wd_fallback")
+                        self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, from: from, web: web, allowMux: allowMux, allowBridge: false, keepPendingIn: true, why: "wd_fallback")
                     } else {
                         self.termBridge.fail(host: at.host, exceptPane: id)
-                        self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, web: web, allowMux: false, allowBridge: false, keepPendingIn: true, why: "wd_fail")
+                        self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, from: from, web: web, allowMux: false, allowBridge: false, keepPendingIn: true, why: "wd_fail")
                     }
                 }
                 watchdog = wd
@@ -2473,7 +2483,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         if allowBridge && runsScripts(ws) { termBridge.warm(host: at.host, cwd: at.cwd) }
         let muxSlot = (allowMux && isRemote) ? sshMux.acquire(host: at.host) : nil
-        let launch = paneLaunch(session: session, cwd: at.cwd, on: at.host, run: run, muxSocket: muxSlot?.sockPath)
+        let launch = paneLaunch(session: session, cwd: at.cwd, on: at.host, run: run, from: from, muxSocket: muxSlot?.sockPath)
         let via = muxSlot != nil ? "mux" : (isRemote ? "direct" : "local")
         let fallback = isRemote && !allowMux
         let p = Pty()
@@ -2503,7 +2513,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if let muxSlot, !gotOutput, code != 0 {
                 self.sshMux.fail(muxSlot)
                 let sz = self.ptySize[id] ?? (cols: cols, rows: rows)
-                self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, web: web, allowMux: false, allowBridge: false, keepPendingIn: true, why: skip)
+                self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, from: from, web: web, allowMux: false, allowBridge: false, keepPendingIn: true, why: skip)
                 return
             }
             self.ptys[id] = nil; self.ptyCleanup[id] = nil; self.ptySize[id] = nil; self.ptyPendingIn[id] = nil
@@ -2516,7 +2526,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 releaseSlot()
                 self.sshMux.fail(muxSlot)
                 let sz = self.ptySize[id] ?? (cols: cols, rows: rows)
-                self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, web: web, allowMux: false, allowBridge: false, keepPendingIn: true, why: skip)
+                self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, from: from, web: web, allowMux: false, allowBridge: false, keepPendingIn: true, why: skip)
             }
             watchdog = wd
             DispatchQueue.main.asyncAfter(deadline: .now() + App.muxFirstByteTimeout, execute: wd)

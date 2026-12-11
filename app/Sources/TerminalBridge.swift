@@ -55,7 +55,8 @@ extension App {
         case "open":
             guard let session else { return }
             let run = b["run"] as? String ?? ""; if !run.isEmpty { greenlight.active() }  // as a typed command ("in") counts
-            openPane(wid: wid, tid: tid, session: session, ws: b["ws"] as? String ?? "", cols: cols, rows: rows, run: run, web: web)
+            openPane(wid: wid, tid: tid, session: session, ws: b["ws"] as? String ?? "", cols: cols, rows: rows, run: run,
+                     from: b["from"] as? String ?? "", web: web)  // inheritCd and term_bridge.py check the name
         case "focusWs":
             let ws = b["ws"] as? String ?? ""
             if runsScripts(ws), let at = paneTarget(ws) { termBridge.warm(host: at.host, cwd: at.cwd) }
