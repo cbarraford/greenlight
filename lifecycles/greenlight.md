@@ -31,6 +31,8 @@ Options: `automerge`
 ## Checklist
 
 - `scripts/chat.py`, `scripts/decisions.py` or `app/Sources/Core.swift` (menubar chat questions): Have two pending chat cards at once, including two with identical wording and a proactive second turn. Answer the older card first, then the newer, and reverse the order; check each card, the inbox, and `decisions.jsonl` keep the other question open, and that Chief receives the selected question's context. Repeat after focus or attachment text is prepended to a reply, dismiss the older identical card (including one saved before backend IDs were added), and close one card while another answer is in flight; each action must settle the exact backend question it selected.
+- `scripts/dash.py` lifecycle relay (`_relay_frame`): Confirm one permission prompt, let the pane return to working with no hook event, then trigger a second permission prompt in the same session. Both waiting transitions must enqueue a micro-tick; repeated hooks during one continuous wait must enqueue only once.
+- `scripts/hook_setup.py` Codex hook install/remove: Put a user command beside Greenlight's command in the same hook group. Reinstall and remove must preserve that user command and the group's matcher and metadata.
 
 - `scripts/chat.py` or the app's question controls: Mark a PR ready, let Chief offer to merge it in the same turn, and answer once. Repeat with a pushed head or changed target while Chief writes. Also merge it elsewhere into a post-merge step while Chief writes. Only Ready → Merge on the unchanged PR keeps an answerable confirmation across these transitions. Check the expired reply in chat, voice, and the notification banner.
 

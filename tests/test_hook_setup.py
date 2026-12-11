@@ -57,3 +57,16 @@ def test_invalid_second_hook_file_leaves_first_unchanged(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="JSON object"):
         hook_setup.main(["install"])
     assert codex.read_text() == '{"hooks": {}}'
+
+
+def test_remove_preserves_user_command_in_shared_codex_group():
+    shared = {"matcher": "^tool$", "description": "mine", "hooks": [
+        {"type": "command", "command": hook_setup.command("stop")},
+        {"type": "command", "command": "echo user-stop"},
+    ]}
+    original = {"hooks": {"Stop": [shared]}}
+    expected = {"hooks": {"Stop": [{**shared, "hooks": [shared["hooks"][1]]}]}}
+    assert hook_setup._codex(original.copy(), False) == expected
+    installed = hook_setup._codex(original.copy(), True)
+    assert installed["hooks"]["Stop"][0] == expected["hooks"]["Stop"][0]
+    assert len(installed["hooks"]["Stop"]) == 2

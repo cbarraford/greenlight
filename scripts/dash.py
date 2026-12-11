@@ -4123,6 +4123,11 @@ def _relay_frame(s: dict, pending: dict[str, dict], seen: dict[str, str]) -> Non
                 pending.pop(session, None)
         if now - ev["seen"] >= 1.5:
             pending.pop(session, None)
+    # Keep the prior pane state current even when no hook fired in this frame.
+    # A second permission prompt after working is a new transition to waiting.
+    seen.clear()
+    seen.update({session: pane["state"] for session, pane in panes.items()
+                 if isinstance(pane, dict) and pane.get("state") in ("working", "waiting", "done")})
 
 
 def _stream(every, with_trees=False):

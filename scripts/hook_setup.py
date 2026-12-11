@@ -76,6 +76,16 @@ def _own(group: Any) -> bool:
     )
 
 
+def _without_own(group: Any) -> dict[str, Any] | None:
+    """Remove our commands, retaining other commands in a shared hook group."""
+    if not _own(group):
+        return group
+    remaining = [h for h in group["hooks"] if not (
+        isinstance(h, dict) and str(h.get("command") or "").startswith(MARK)
+    )]
+    return group | {"hooks": remaining} if remaining else None
+
+
 def _codex(data: dict[str, Any], install: bool) -> dict[str, Any]:
     hooks = data.get("hooks", {})
     if not isinstance(hooks, dict):
@@ -85,7 +95,7 @@ def _codex(data: dict[str, Any], install: bool) -> dict[str, Any]:
         groups = hooks.get(event, [])
         if not isinstance(groups, list):
             raise ValueError(f"Codex {event} hooks must be a JSON array")
-        kept = [g for g in groups if not _own(g)]
+        kept = [clean for g in groups if (clean := _without_own(g)) is not None]
         if install:
             group: dict[str, Any] = {"hooks": [{"type": "command", "command": command(token), "timeout": 2}]}
             if matcher:

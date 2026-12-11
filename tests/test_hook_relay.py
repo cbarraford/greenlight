@@ -62,10 +62,18 @@ def test_relay_waits_for_pane_confirmation_and_coalesces(tmp_path, monkeypatch):
     pending[session] = event
     dash._relay_frame(frame, pending, seen)
     assert microtick.entries()[0]["n"] == 1
+    # Approval returns the pane to work without another relay event. Its next
+    # permission prompt must queue a second follow-up.
+    frame["basement"]["panes"][session]["state"] = "working"
+    dash._relay_frame(frame, pending, seen)
+    pending[session] = event | {"seen": time.time()}
+    frame["basement"]["panes"][session]["state"] = "waiting"
+    dash._relay_frame(frame, pending, seen)
+    assert microtick.entries()[0]["n"] == 2
     # Stop is only completion after the pane reader says done, not when the hook fires.
     pending[session] = event | {"event": "stop"}
     dash._relay_frame(frame, pending, seen)
     assert pending
     frame["basement"]["panes"][session]["state"] = "done"
     dash._relay_frame(frame, pending, seen)
-    assert microtick.entries()[0]["n"] == 2
+    assert microtick.entries()[0]["n"] == 3
