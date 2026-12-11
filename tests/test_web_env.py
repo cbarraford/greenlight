@@ -358,7 +358,8 @@ def test_snap_evidence_pack_is_verify_grade_and_greenlight_compatible(gl_home, t
     fake_driver.errors = False
     monkeypatch.setattr(web_env, "run_driver", fake_driver)
     res = web_env.verify(d)
-    assert res["ok"] is True and res["started"] is False, res
+    assert res["ok"] is True, res
+    assert res["started"] is False
     assert plans[0]["schemes"] == ["light", "dark"] and set(plans[0]["viewports"]) == {"desktop", "mobile"}
     assert Path(res["grade_file"]).parent == web_env.verify_web_dir(d)
     bundle = json.loads(Path(res["grade_file"]).read_text())

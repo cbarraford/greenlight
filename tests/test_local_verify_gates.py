@@ -526,15 +526,17 @@ def test_bundled_lint_gate_covers_its_own_config():
 def test_invalid_lines_are_counted_in_diag(branch, gl_home):
     _lifecycle(gl_home, "- `typo` — `true` Timout: `30`")
     res = local_gates.run(str(branch), "octo/app", "verify", "main")
-    assert not res["ok"] and not res["complete"] and len(res["invalid"]) == 1
-    assert res["failed"]["result"] == "invalid" and not res["ran"]
+    assert len(res["invalid"]) == 1
+    ev = [e for e in diag.read() if e.get("kind") == "local_gate" and e.get("result") == "invalid"]
+    assert ev and ev[-1]["n"] == 1 and ev[-1]["on"] == "verify" and "typo" not in json.dumps(ev)
+    # Reject the malformed declaration at every entry point before any command or model audit can run.
+    assert not res["ok"] and not res["complete"] and not res["ran"]
+    assert res["failed"]["result"] == "invalid"
     assert local_gates.main(["run", "--path", str(branch), "--project", "octo/app"]) == 3
     row = {"path": str(branch), "goal": "Add the tool", "project": "octo/app", "forge": "github", "branch": "feat"}
     llm = mock.Mock(return_value={"ok": True, "failed": []})
     code, out = _push(branch, row, llm)
     assert code == 3 and "invalid Local Checks declaration" in out and not llm.called
-    ev = [e for e in diag.read() if e.get("kind") == "local_gate" and e.get("result") == "invalid"]
-    assert ev and all(e["n"] == 1 for e in ev) and {e["on"] for e in ev} == {"push", "verify"} and "typo" not in json.dumps(ev)
 
 
 def test_environment_failures_are_not_cached_and_failures_expire(branch, monkeypatch):

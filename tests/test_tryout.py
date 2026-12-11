@@ -741,7 +741,9 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
          mock.patch.object(tryout, "exec_local", return_value=loc_res):
         recorded = tryout.run_tryout(cwd=repo, host="local", compare_base=True, do_grade=True,
                                      record_target="acme/tryout#12", out_dir=str(run_out))
+    assert recorded["revision_verified"] and recorded["sha"] == sha
     assert recorded["recorded"]["verdict"] == "pass" and gl.verify_status("acme/tryout", 12, sha)["phase"] == "pass"
+    assert gl.verify_status("acme/tryout", 12, "abc1234567")["phase"] == "verify"
     assert recorded["required_gates"] == ["lint", "test-py"]  # the plan's, carried on the bundle
     with mock.patch.object(tryout, "make_plan", return_value=fake_plan), \
          mock.patch.object(tryout, "exec_local", return_value={**loc_res, "gates": [{"name": "lint", "ok": True}]}):
