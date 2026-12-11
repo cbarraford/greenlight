@@ -1,0 +1,111 @@
+"""Host-local, metadata-only wakeups from Greenlight-launched harness hooks to dashboard streams."""
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import re
+import secrets
+import socket
+import time
+from pathlib import Path
+from typing import Any
+
+import diag
+
+EVENTS = frozenset({"permission", "question", "stop", "start", "submit", "interrupt", "edit", "artifact"})
+SESSION = re.compile(r"mc-[a-z0-9]{1,16}\Z")
+MAX_PACKET = 2048
+
+
+def directory() -> Path:
+    return Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight") / "relay"
+
+
+def enabled() -> bool:
+    try:
+        with open(directory().parent / "config.json", encoding="utf-8") as fh:
+            value = json.load(fh).get("hook_relay")
+        return isinstance(value, dict) and value.get("enabled") is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def listen() -> socket.socket | None:
+    """Give each stream its own socket; another stream on this host receives the same wakeup."""
+    root = directory()
+    sock = None
+    try:
+        if root.is_symlink():
+            return None
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(root, 0o700)
+        path = root / f"s-{os.getpid()}-{secrets.token_hex(3)}"
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        sock.bind(str(path))
+        os.chmod(path, 0o600)
+        sock.setblocking(False)
+        return sock
+    except OSError:
+        if sock is not None:
+            sock.close()
+        return None
+
+
+def close(sock: socket.socket | None) -> None:
+    if sock is None:
+        return
+    path = sock.getsockname()
+    sock.close()
+    with contextlib.suppress(OSError):
+        Path(path).unlink()
+
+
+def send(event: str) -> bool:
+    """Never read hook stdin. Only our launch environment and an allowlisted event cross the socket."""
+    ws = os.environ.get("GREENLIGHT_WORKSPACE") or ""
+    session = os.environ.get("GREENLIGHT_SESSION") or ""
+    if (event not in EVENTS or not enabled() or not SESSION.fullmatch(session) or not ws.startswith("/")
+            or not Path(ws).is_dir()):
+        return False
+    root = directory()
+    if root.is_symlink() or not root.is_dir():
+        return False
+    packet = json.dumps({"event": event, "ws": ws, "session": session, "at": time.time()}, separators=(",", ":")).encode()
+    if len(packet) > MAX_PACKET:
+        return False
+    sent = False
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(0.05)
+        for path in root.glob("s-*"):
+            if not path.is_socket():
+                continue
+            with contextlib.suppress(OSError):
+                sock.sendto(packet, str(path))
+                sent = True
+    diag.event("relay", op="send", reason=event, ws_h=diag.h(ws), ok=sent)
+    return sent
+
+
+def receive(sock: socket.socket) -> list[dict[str, Any]]:
+    """Drain one burst. Bad or oversized packets cannot make the stream read hook content."""
+    out = []
+    for _ in range(64):
+        try:
+            raw = sock.recv(MAX_PACKET + 1)
+        except BlockingIOError:
+            break
+        except OSError:
+            break
+        if len(raw) > MAX_PACKET:
+            continue
+        try:
+            item = json.loads(raw)
+        except (UnicodeError, ValueError):
+            continue
+        if (isinstance(item, dict) and isinstance(item.get("event"), str) and item["event"] in EVENTS
+                and isinstance(item.get("ws"), str) and item["ws"].startswith("/")
+                and isinstance(item.get("session"), str) and SESSION.fullmatch(item["session"])):
+            out.append({k: item[k] for k in ("event", "ws", "session")}
+                       | ({"at": item["at"]} if isinstance(item.get("at"), (int, float)) else {}))
+    return out

@@ -232,7 +232,7 @@ def trust(name, cwd, *, trusted=None):
 
 def ask_hook(name):
     """claude's one --settings for an interactive launch (none for other agents): a Stop hook that sends a plain-text
-    question back to AskUserQuestion (agent_hook.py --claude-stop-ask), so the app can answer it, and with
+    question back to AskUserQuestion (agent_hook.py --claude-stop-ask), lifecycle relay hooks, and with
     harnesses.claude.bypass on, skipDangerousModePermissionPrompt, so bypass mode's one-time warning can't stall a launch.
     Both hold for this session only (never written to settings.json). One --settings, not two, so neither can replace the
     other. Interactive launches only: headless runs (chat.py) have no such tool, and -p shows no warning."""
@@ -240,7 +240,18 @@ def ask_hook(name):
         return []
     # fail open: a stale agent_hook.py without the flag exits 2, which a Stop hook reads as "keep going"
     cmd = shlex.join(["python3", str(Path(__file__).resolve().parent / "agent_hook.py"), "--claude-stop-ask"]) + " || true"
-    settings: dict[str, Any] = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": cmd}]}]}}
+    def relay(event: str) -> dict[str, Any]:
+        command = shlex.join(["python3", str(Path(__file__).resolve().parent / "agent_hook.py"), "--relay", event])
+        return {"type": "command", "command": command + " || true", "timeout": 2}
+
+    settings: dict[str, Any] = {"hooks": {
+        "SessionStart": [{"hooks": [relay("start")]}],
+        "UserPromptSubmit": [{"hooks": [relay("submit")]}],
+        "PermissionRequest": [{"hooks": [relay("permission")]}],
+        "PreToolUse": [{"matcher": "^AskUserQuestion$", "hooks": [relay("question")]}],
+        "PostToolUse": [{"matcher": "^(Edit|Write|MultiEdit|NotebookEdit)$", "hooks": [relay("edit")]}],
+        "Stop": [{"hooks": [{"type": "command", "command": cmd}, relay("stop")]}],
+    }}
     if conf(name).get("bypass") is True:
         settings["skipDangerousModePermissionPrompt"] = True
     return ["--settings", json.dumps(settings)]

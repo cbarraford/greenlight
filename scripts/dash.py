@@ -136,6 +136,7 @@ import greenlight  # noqa: E402
 import host_metrics  # noqa: E402
 import last_agent  # noqa: E402
 import harness  # noqa: E402
+import hook_relay  # noqa: E402
 import lifestage  # noqa: E402
 import placement  # noqa: E402
 import trust  # noqa: E402
@@ -3898,6 +3899,9 @@ def _frame(with_trees):
 _poked = False  # a SIGUSR1 since the last nap: the stream's next frame now (the --uitest suite's, after it changes what a frame reads)
 _WAKE_R: int | None = None
 _POKE_FD: int | None = None  # the stream's stdin, moved off fd 0: a line from the app (after an action) ends the nap as SIGUSR1 does
+_RELAY_SOCK = None
+_RELAY_EVENTS: list[dict] = []
+_RELAY_LAST: dict[tuple[str, str, str], float] = {}
 
 
 def _poke(*_):
@@ -3937,6 +3941,18 @@ def _woken(ready):
     global _POKE_FD
     poked = False
     for fd in ready:
+        if _RELAY_SOCK is not None and fd == _RELAY_SOCK.fileno():
+            events = hook_relay.receive(_RELAY_SOCK)
+            now = time.monotonic()
+            if len(_RELAY_LAST) > 512:
+                _RELAY_LAST.clear()
+            for ev in events:
+                key = ev["ws"], ev["session"], ev["event"]
+                if now - _RELAY_LAST.get(key, -1e9) >= 0.25:
+                    _RELAY_EVENTS.append(ev)
+                    _RELAY_LAST[key] = now
+                    poked = True
+            continue
         try:
             data = os.read(fd, 256)
         except OSError:
@@ -3957,7 +3973,7 @@ def _nap(every):
         rem = end - time.monotonic()
         if rem <= 0:
             break
-        fds = [fd for fd in (_WAKE_R, _POKE_FD) if fd is not None]
+        fds = [fd for fd in (_WAKE_R, _POKE_FD, _RELAY_SOCK.fileno() if _RELAY_SOCK else None) if fd is not None]
         wait = rem if _WAKE_R is not None else min(0.1, rem)  # no wakeup pipe (not the main thread): poll, still cut short on SIGUSR1
         if not fds:
             time.sleep(wait)
@@ -4076,12 +4092,48 @@ def _encode_delta_frame(s: dict, st: dict, *, with_trees: bool = False) -> dict:
     return out
 
 
+def _relay_frame(s: dict, pending: dict[str, dict], seen: dict[str, str]) -> None:
+    """Only a freshly read pane state may turn a hook wakeup into orchestration work."""
+    if "basement" not in s:
+        return
+    basement = s.get("basement") or {}
+    panes = basement.get("panes") or {}
+    paths = {r.get("path") for r in basement.get("trees") or [] if isinstance(r, dict)}
+    now = time.time()
+    for session, ev in list(pending.items()):
+        if ev["ws"] not in paths:
+            pending.pop(session, None)
+            continue
+        state = (panes.get(session) or {}).get("state")
+        if state in ("working", "waiting", "done"):
+            previous = seen.get(session)
+            seen[session] = state
+            wanted = "waiting" if ev["event"] in ("permission", "question") else "done" if ev["event"] == "stop" else None
+            if wanted == state and previous != state:
+                diag.event("relay", op="confirmed", reason=ev["event"], ws_h=diag.h(ev["ws"]),
+                           secs=max(0.0, now - ev.get("at", now)))
+                try:
+                    import microtick  # noqa: PLC0415
+
+                    if microtick.local_enabled():
+                        microtick.enqueue(ev["ws"], f"agent_{state}", blocking=False)
+                except Exception as err:  # noqa: BLE001 - the stream still carries the fresh state
+                    diag.event("relay", op="enqueue", **diag.failure(err))
+            if wanted is None or wanted == state:
+                pending.pop(session, None)
+        if now - ev["seen"] >= 1.5:
+            pending.pop(session, None)
+
+
 def _stream(every, with_trees=False):
-    global _WAKE_R, _POKE_FD
+    global _WAKE_R, _POKE_FD, _RELAY_SOCK
     signal.signal(signal.SIGUSR1, _poke)
     poke_fd = _POKE_FD = _take_stdin()
     delta_mode = os.environ.get("GREENLIGHT_STREAM_DELTA") == "1"
     st = _stream_state()
+    _RELAY_SOCK = hook_relay.listen() if with_trees else None
+    pending: dict[str, dict] = {}
+    seen: dict[str, str] = {}
     wake_r = wake_w = None
     prev_wake = -1
     with contextlib.suppress(OSError, ValueError):  # ValueError: set_wakeup_fd off the main thread
@@ -4092,8 +4144,14 @@ def _stream(every, with_trees=False):
         _WAKE_R = wake_r
     try:
         while True:
+            received = list(_RELAY_EVENTS)
+            for ev in received:
+                pending[ev["session"]] = ev | {"seen": time.time()}
+            _RELAY_EVENTS.clear()
             try:
                 s = _frame(with_trees)
+                if isinstance(s, dict) and "ts" in s:
+                    _relay_frame(s, pending, seen)
                 wire = s
                 if isinstance(s, dict) and "ts" in s:
                     if delta_mode:
@@ -4102,6 +4160,9 @@ def _stream(every, with_trees=False):
                         s["rev"] = _next_rev(s, st)[0]
                         wire = s
                 print(json.dumps(wire, separators=(",", ":")), flush=True)
+                for ev in received:
+                    diag.event("relay", op="visible", reason=ev["event"], ws_h=diag.h(ev["ws"]),
+                               secs=max(0.0, time.time() - ev.get("at", time.time())))
             except BrokenPipeError:
                 return
             except Exception as e:
@@ -4117,8 +4178,10 @@ def _stream(every, with_trees=False):
                     record(s["pucks"])
                 except Exception as e:
                     oops(["stream"], e)
-            _nap(every)
+            _nap(min(every, 0.35) if pending else every)
     finally:
+        hook_relay.close(_RELAY_SOCK)
+        _RELAY_SOCK = None
         _WAKE_R = _POKE_FD = None
         _give_stdin(poke_fd)
         if prev_wake >= 0 or wake_w is not None:

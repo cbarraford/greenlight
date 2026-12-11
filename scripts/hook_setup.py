@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Install opt-in Greenlight relay hooks for Codex and Antigravity on this harness host.
+
+Only Greenlight-launched sessions emit events (GREENLIGHT_SESSION is required by the relay).
+The installer merges its own entries into the user's hook files; it never replaces other hooks.
+Run on each local or SSH host that launches agents. Codex requires /hooks trust afterwards.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import diag
+
+MARK = "GREENLIGHT_RELAY=1 "
+AGY_NAME = "greenlight-lifecycle-relay"
+EVENTS = {
+    "SessionStart": (None, "start"),
+    "UserPromptSubmit": (None, "submit"),
+    "PermissionRequest": (None, "permission"),
+    "PreToolUse": ("^request_user_input$", "question"),
+    "PostToolUse": ("^apply_patch$", "edit"),
+    "Stop": (None, "stop"),
+    "Interrupt": (None, "interrupt"),
+}
+
+
+def codex_path() -> Path:
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "hooks.json"
+
+
+def agy_path() -> Path:
+    return Path.home() / ".gemini" / "config" / "hooks.json"
+
+
+def command(event: str) -> str:
+    return MARK + shlex.join(["python3", str(Path(__file__).resolve().parent / "agent_hook.py"), "--relay", event])
+
+
+def _read(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} must contain a JSON object")
+    return data
+
+
+def _write(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+    fd, name = tempfile.mkstemp(prefix=".hooks-", dir=path.parent)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+            fh.write("\n")
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def _own(group: Any) -> bool:
+    if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+        return False
+    return any(
+        isinstance(h, dict) and str(h.get("command") or "").startswith(MARK)
+        for h in group["hooks"]
+    )
+
+
+def _codex(data: dict[str, Any], install: bool) -> dict[str, Any]:
+    hooks = data.get("hooks", {})
+    if not isinstance(hooks, dict):
+        raise ValueError("Codex hooks must be a JSON object")
+    hooks = dict(hooks)
+    for event, (matcher, token) in EVENTS.items():
+        groups = hooks.get(event, [])
+        if not isinstance(groups, list):
+            raise ValueError(f"Codex {event} hooks must be a JSON array")
+        kept = [g for g in groups if not _own(g)]
+        if install:
+            group: dict[str, Any] = {"hooks": [{"type": "command", "command": command(token), "timeout": 2}]}
+            if matcher:
+                group["matcher"] = matcher
+            kept.append(group)
+        if kept:
+            hooks[event] = kept
+        else:
+            hooks.pop(event, None)
+    if hooks or install or "hooks" in data:
+        data["hooks"] = hooks
+    return data
+
+
+def _agy(data: dict[str, Any], install: bool) -> dict[str, Any]:
+    data.pop(AGY_NAME, None)
+    if install:
+        entry: dict[str, Any] = {}
+        for event, matcher, token in (
+            ("SessionStart", None, "start"), ("PreInvocation", None, "submit"),
+            ("PreToolUse", "^ask_question$", "question"),
+            ("PostToolUse", "^(write_file|edit_file)$", "edit"),
+            ("Stop", None, "stop"),
+        ):
+            handler = {"type": "command", "command": command(token), "timeout": 2}
+            entry[event] = [{"matcher": matcher, "hooks": [handler]}] if matcher else [handler]
+        data[AGY_NAME] = entry
+    return data
+
+
+def update(install: bool) -> None:
+    files = [(path, _read(path), transform) for path, transform in ((codex_path(), _codex), (agy_path(), _agy))]
+    changes = [(path, before, transform(before.copy(), install)) for path, before, transform in files]
+    for path, before, after in changes:
+        if after != before:
+            _write(path, after)
+        print(f"{path}: {'installed' if install else 'removed'}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("action", choices=("install", "remove", "status"))
+    args = ap.parse_args(argv)
+    if args.action == "status":
+        cd, ag = _read(codex_path()), _read(agy_path())
+        active = isinstance(cd.get("hooks"), dict) and any(
+            _own(g) for groups in cd["hooks"].values() if isinstance(groups, list) for g in groups
+        )
+        print(f"Codex: {'installed' if active else 'absent'}")
+        print(f"Antigravity: {'installed' if AGY_NAME in ag else 'absent'}")
+    else:
+        update(args.action == "install")
+    return 0
+
+
+if __name__ == "__main__":
+    diag.install("hook_setup")
+    raise SystemExit(main())
