@@ -754,8 +754,15 @@ def _scan_paths(paths, cwd_infos, target):
     info = cwd_infos.get(path) or git_info(path)
     cwd_infos[path] = info
     root = info.get("repoId")
-    if not root or root not in paths or git(root, "config", "--bool", "extensions.worktreeConfig") == "true":
-        return paths  # a checkout can override the forge remote through worktree-specific config
+    if not root or root not in paths or "GIT_CONFIG" in os.environ:
+        return paths
+    # Keep the full project map when effective remotes can vary between worktrees.
+    keys = git(root, "config", "--includes", "--name-only", "--list").splitlines()
+    if not keys or any(key.startswith("includeif.") and key.endswith(".path") for key in keys):
+        return paths
+    if "extensions.worktreeconfig" in keys and git(root, "config", "--local", "--no-includes", "--bool",
+                                                   "extensions.worktreeConfig") != "false":
+        return paths
     return [p for p in paths if p in (root, path)]
 
 
@@ -775,15 +782,19 @@ def _worktrees(target=None):
     scope = set(scan_paths)
     owned: dict[str, list] = {}
     owned_panes: list[tuple[dict, str]] = []
+    skipped_keys = set()
     for p in ps:
-        if (owner := _owner_of(p["cwd"], pm)) is not None and owner in scope:
+        if (owner := _owner_of(p["cwd"], pm)) is None:
+            continue
+        if owner in scope:
             owned.setdefault(owner, []).append(p)
             owned_panes.append((p, owner))
-    if len(scan_paths) < len(paths):
-        # The clock sync treats unobserved panes as gone. Keep the entries outside this scan's scope.
-        keys = {f"{p.get('session')}:{p['handle']}" for p, _ in owned_panes}
-        before = {k: v for k, v in before.items() if k in keys}
-        run_before = {k: v for k, v in run_before.items() if k in keys}
+        else:
+            skipped_keys.add(f"{p.get('session')}:{p['handle']}")
+    if skipped_keys:
+        # The clock sync treats unobserved panes as gone. Preserve only the live siblings we skipped.
+        before = {k: v for k, v in before.items() if k not in skipped_keys}
+        run_before = {k: v for k, v in run_before.items() if k not in skipped_keys}
     global _KIDS
     if external.TTL == 0:
         with _KIDS_LOCK:
