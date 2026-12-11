@@ -649,9 +649,9 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         check("perf: only a changed queue or new web view needs another builds message", changed && !same && ready && resized)
 
         let t = Date(timeIntervalSince1970: 1_000_000)
-        queue.suggesting.insert("ws-a")
+        _ = queue.suggesting.begin("ws-a")
         let pending = queue.dueSuggestions(now: t, limit: 2)
-        queue.suggesting.remove("ws-a")
+        _ = queue.suggesting.finish("ws-a")
         let next = queue.dueSuggestions(now: t, limit: 2)
         let due = queue.dueSuggestions(now: t.addingTimeInterval(suggestRetrySecs), limit: 2)
         check("perf: manual suggestions take capacity and retry clocks still advance",
@@ -683,6 +683,13 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         moved["advice"] = NSNull()
         check("perf: backgroundSuggest skips a puck whose move takes the button's place, unless the model writes its advice line",
               movedPick == nil && backgroundSuggest(moved)?.key == "k1")
+    }
+    do {
+        var calls = SuggestFlights()
+        let first = calls.begin("a"), joined = calls.begin("a", retry: "click"), passive = calls.begin("a")
+        let other = calls.begin("b"), otherTicket = calls.finish("b"), ticket = calls.finish("a")
+        check("suggest: one request per workspace and one explicit retry ticket per result",
+              first && !joined && !passive && other && otherTicket.isEmpty && ticket == "click" && calls.count == 0)
     }
     // 10. suggestDue: a key not tried yet, or the same key again only after the retry wait (a failed run)
     do {
