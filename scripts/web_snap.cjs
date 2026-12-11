@@ -47,27 +47,33 @@ async function snapOne(browser, plan, baseOrigin, route, scheme, vpName, vp, use
   const page = await ctx.newPage();
   page.on("console", m => { if (m.type() === "error") out.console_errors.push({ ...where, text: m.text().slice(0, 500) }); });
   page.on("pageerror", e => out.page_errors.push({ ...where, text: String(e && e.message || e).slice(0, 500) }));
+  let pendingStatus = 0, status = 0, error = "";
   page.on("response", r => {
+    // A client-side navigation during settling can replace the document returned by goto.
+    if (r.request().isNavigationRequest() && r.frame() === page.mainFrame()) pendingStatus = r.status();
     if (r.status() >= 400) out.failed_requests.push({ ...where, url: r.url().slice(0, 300), status: r.status(), method: r.request().method() });
   });
   page.on("requestfailed", r => out.failed_requests.push({
     ...where, url: r.url().slice(0, 300), status: 0, method: r.method(), error: String((r.failure() || {}).errorText || "failed").slice(0, 120),
   }));
-  let leftOrigin = false;
+  let leftOrigin = false, navigation = 0;
   page.on("framenavigated", frame => {
-    if (frame === page.mainFrame() && new URL(frame.url()).origin !== baseOrigin) leftOrigin = true;
+    if (frame !== page.mainFrame()) return;
+    navigation++;
+    if (new URL(frame.url()).origin !== baseOrigin) leftOrigin = true;
+    if (pendingStatus) status = pendingStatus;
+    pendingStatus = 0;
   });
   const file = uniqueFile(plan.out_dir, `${safeName(route)}-${scheme}-${vpName}`, usedFiles);
-  let status = 0, error = "";
   try {
-    const resp = await page.goto(url, { waitUntil: "load", timeout: plan.timeout_ms || 30000 });
-    status = resp ? resp.status() : 0;
+    await page.goto(url, { waitUntil: "load", timeout: plan.timeout_ms || 30000 });
     const settle = Number.isFinite(plan.settle_ms) ? Math.max(0, plan.settle_ms) : 500;
     if (settle > 0) await page.waitForTimeout(settle);
     if (leftOrigin) throw new Error("navigation left base_url origin");
-    const png = await page.screenshot({ fullPage: true });
-    if (leftOrigin) throw new Error("navigation left base_url origin");
+    const before = navigation;
     url = page.url();
+    const png = await page.screenshot({ fullPage: true });
+    if (navigation !== before) throw new Error("navigation during screenshot");
     fs.writeFileSync(file, png);
   } catch (e) {
     error = String(e && e.message || e).split("\n")[0].slice(0, 300);
