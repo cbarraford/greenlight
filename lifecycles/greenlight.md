@@ -115,6 +115,7 @@ Options: `automerge`
 - `app/Sources/FloorNavigator.swift` (the full-screen share: `joinShare`, `leaveShare`, `guestLook`, `mirrorBar`, or any look or state a guest or its host takes on while shared): Two full-screen floors on two monitors, each switching floors in turn, so a second share takes over a first whose guest is still on screen. After every way a share ends (the host leaving full screen, the guest's close, a floor switch, a hide with ⌃⌥M or ⌘⇧T, another share taking over), each former guest still up must have its own title bar, floors and close button, and each host its own bar and close button. `CoreTests.swift`'s "share taken over" check drives `joinShare` with real windows.
 
 - `app/Sources/UITest.swift` or `tests/test_uitest.py` (native WebKit wheel checks): Send a complete began/changed/ended wheel gesture with the pointer over a scrollable target, then assert both the wheel event and the resulting vertical or horizontal scroll position on the mini.
+- `scripts/hook_relay.py` (a relay socket under `GREENLIGHT_HOME`): Start a dashboard stream with a home path longer than macOS's Unix socket path limit, send a real hook event, and confirm the listener receives it. The opt-in config must still be read from that long home, and the short fallback directory must belong only to the current user.
 
 ## Local Checks
 

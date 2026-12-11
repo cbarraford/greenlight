@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
+import pwd
 import re
 import secrets
 import socket
@@ -18,13 +20,31 @@ SESSION = re.compile(r"mc-[a-z0-9]{1,16}\Z")
 MAX_PACKET = 2048
 
 
+def home() -> Path:
+    return Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
+
+
 def directory() -> Path:
-    return Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight") / "relay"
+    root = home() / "relay"
+    # macOS AF_UNIX paths cap at 103 bytes. Isolated homes and custom installs
+    # can be longer; keep the socket short while config remains in its real home.
+    if len(os.fsencode(str(root / "s-999999-ffffff"))) >= 100:
+        digest = hashlib.sha256(os.fsencode(os.path.realpath(home()))).hexdigest()[:16]
+        try:
+            parent = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+            info = parent.stat()
+            if parent.is_dir() and info.st_uid == os.getuid() and not info.st_mode & 0o022:
+                short = parent / f"gl-relay-{digest}"
+                if len(os.fsencode(str(short / "s-999999-ffffff"))) < 100:
+                    return short
+        except (OSError, KeyError):
+            pass
+    return root
 
 
 def enabled() -> bool:
     try:
-        with open(directory().parent / "config.json", encoding="utf-8") as fh:
+        with open(home() / "config.json", encoding="utf-8") as fh:
             value = json.load(fh).get("hook_relay")
         return isinstance(value, dict) and value.get("enabled") is True
     except (OSError, ValueError, AttributeError):
@@ -36,9 +56,9 @@ def listen() -> socket.socket | None:
     root = directory()
     sock = None
     try:
-        if root.is_symlink():
-            return None
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if root.is_symlink() or root.stat().st_uid != os.getuid():
+            return None
         os.chmod(root, 0o700)
         path = root / f"s-{os.getpid()}-{secrets.token_hex(3)}"
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
@@ -69,7 +89,10 @@ def send(event: str) -> bool:
             or not Path(ws).is_dir()):
         return False
     root = directory()
-    if root.is_symlink() or not root.is_dir():
+    try:
+        if root.is_symlink() or not root.is_dir() or root.stat().st_uid != os.getuid():
+            return False
+    except OSError:
         return False
     packet = json.dumps({"event": event, "ws": ws, "session": session, "at": time.time()}, separators=(",", ":")).encode()
     if len(packet) > MAX_PACKET:

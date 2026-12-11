@@ -1,8 +1,11 @@
 """The real hook datagram path and the stream's pane-confirmed follow-up."""
 import json
 import socket
+import tempfile
 import threading
 import time
+from pathlib import Path
+from types import SimpleNamespace
 
 import agent_hook
 import dash
@@ -42,6 +45,36 @@ def test_hook_wakes_stream_without_payload(tmp_path, monkeypatch, capsys):
         dash._RELAY_SOCK = None
         dash._RELAY_EVENTS.clear()
         hook_relay.close(sock)
+
+
+def test_long_home_uses_short_private_socket_and_real_config(tmp_path, monkeypatch):
+    home = tmp_path / ("long-home-" + "x" * 90)
+    home.mkdir()
+    monkeypatch.setenv("GREENLIGHT_HOME", str(home))
+    monkeypatch.setenv("GREENLIGHT_WORKSPACE", str(home))
+    monkeypatch.setenv("GREENLIGHT_SESSION", "mc-1234abcd")
+    (home / "config.json").write_text(json.dumps({"hook_relay": {"enabled": True}}))
+    with tempfile.TemporaryDirectory(prefix="gl-", dir="/tmp") as short_home:
+        alias = Path(short_home) / "alias"
+        alias.symlink_to(short_home, target_is_directory=True)
+        monkeypatch.setattr(hook_relay.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=str(alias)))
+        root = hook_relay.directory()
+        monkeypatch.setenv("TMPDIR", "/tmp")
+        assert hook_relay.directory() == root
+        assert root.parent == Path(short_home).resolve()
+        assert root != home / "relay"
+        sock = hook_relay.listen()
+        assert sock is not None
+        try:
+            assert len(str(sock.getsockname()).encode()) < 100
+            assert root.stat().st_mode & 0o777 == 0o700
+            assert hook_relay.send("question")
+            assert [event["event"] for event in hook_relay.receive(sock)] == ["question"]
+            (home / "config.json").write_text("{}")
+            assert not hook_relay.send("question"), "the fallback socket must not change which config is read"
+        finally:
+            hook_relay.close(sock)
+            root.rmdir()
 
 
 def test_relay_waits_for_pane_confirmation_and_coalesces(tmp_path, monkeypatch):
