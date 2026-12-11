@@ -1250,7 +1250,7 @@ def trees(failed=None, listings=None):
                     if mr.get("state") in ("merged", "closed"):  # done: Center shows it, no longer parked
                         out[-1].pop("parked", None)
                     out[-1]["mr"] = {k: mr.get(k) for k in ("ref", "web_url", "title", "state", "draft", "pipeline", "conflicts",
-                                                             "rebase", "threads", "mergeable", "by", "assignees",
+                                                             "rebase", "threads", "mergeable", "by", "assignees", "pipeline_url",
                                                              "target_branch", "labels", "milestone", "description", "sha", "verify")}
     mark_external(out)
     return sorted(out, key=lambda x: (x["project"].lower(), not x["main"], x["name"].lower()))
@@ -2140,7 +2140,7 @@ def suggest(name, model=None, effort="low", fallbacks=None):
             return {"name": name, "error": f"no workspace {name}"}
         cache, s, key = DASH / "suggest" / f"{safe(name)}.json", p["sig"], p.get("suggest_key") or p["sig"]
         cached = cached_suggest(name)
-        if fresh_suggest(cached, p):
+        if usable_suggest(cached, p):
             sp["op"] = "hit"
             if "key" not in cached and p.get("suggest_key"):  # an entry from before suggest_key: keyed from now on
                 with contextlib.suppress(OSError):
@@ -2264,6 +2264,12 @@ def fresh_suggest(sg, p):
             and (p.get("advice") is not None or "advice" in sg))
 
 
+def usable_suggest(sg, p):
+    """Both the snapshot and a direct reply must have a current, runnable prompt."""
+    prompt = sg.get("prompt")
+    return isinstance(prompt, str) and bool(prompt.strip()) and not sg.get("stale") and not sg.get("error") and fresh_suggest(sg, p)
+
+
 def suggest_key(r, att=None, adv=None, blk=None):
     """What a next step is written from: the step, who holds it and the lifecycle's move (the scan's, before the agent's
     state is laid over it), the MR's state, CI, conflicts, threads and verdict, the attempts on this stage, and the goal.
@@ -2281,6 +2287,8 @@ def suggest_key(r, att=None, adv=None, blk=None):
         nx.get("step"), nx.get("owner"), "logged out" in (nx.get("action") or ""), life.get("at"), life.get("by"),
         (lifestage.block_of(r, blk) or {}).get("reason"), (r.get("goal") or "").strip(),
         mr.get("iid"), mr.get("state"), mr.get("draft"), failed, jobs, bool(mr.get("conflicts")), bool(mr.get("threads")),
+        # A failed job can recur on another head. Never reuse a fix across a change of target or approval gate.
+        *([mr.get("sha"), mr.get("target_branch"), mr.get("approvals_required"), mr.get("approvals")] if failed else []),
         mr.get("threads_fingerprint") if mr.get("threads") else None,
         v.get("verdict"), v.get("stale"), v.get("round"), att.get("count", 0), bool(att.get("stuck")), adv is None,
     ], default=str).encode()).hexdigest()[:12]
@@ -2293,7 +2301,7 @@ def suggestion_fields(name, r, att, adv, blk, s=None):
     key = suggest_key(r, att, adv, blk)
     sg = cached_suggest(name)
     out: dict = {"suggest_key": key, "suggestion": None}
-    if isinstance(sg.get("prompt"), str) and sg["prompt"] and fresh_suggest(sg, {"sig": s, "suggest_key": key, "advice": adv}):
+    if usable_suggest(sg, {"sig": s, "suggest_key": key, "advice": adv}):
         out["suggestion"] = {"label": sg["label"], "prompt": sg["prompt"], "advice": sg.get("advice") or ""}
         return out
     for old in (sg, _read_cached_json_file(DASH / "suggest" / "prev" / f"{safe(name)}.json") or {}):

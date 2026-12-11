@@ -2481,6 +2481,9 @@ function cardSync(ws){
     else { if (a) swap(a, b); else prev ? prev.after(b) : c.prepend(b); prev = b }
   }
   live.forEach(a => { if (a.matches(".mg.st, .mg.no") || a.matches(".mg.ok") && !hasMg) return; gone(a); a.remove() });  // keep an in-flight spinner, refusal error, or unreplaced confirmation even if a poll drops the move
+  const ci = c.querySelector(".acts [data-k=ci]"), link = f.querySelector(".acts [data-k=ci]");
+  if (ci && !link) { gone(ci); ci.remove() }
+  if (link && !ci) c.querySelector(".acts").append(link);
   const A = c.querySelector(".acts").children, B = f.querySelector(".acts").children;
   [0, 1, 2, 3].map(i => [A[i], B[i]]).forEach(([a, b]) => a && b && a.outerHTML !== b.outerHTML && swap(a, b));  // pairs first: a swap moves b out of f
   c.style.top = Math.max(6, Math.min(parseFloat(c.style.top) || 6, innerHeight - c.offsetHeight - 6)) + "px";  // taller after a poll: still on screen
@@ -2524,12 +2527,15 @@ function wsMenu(e, ws, w, into){
   c.append(...rec);
   const acts = el("div", "acts");
   // waiting on you: the one primary goes to its agent to answer; otherwise it's a new default agent here
+  const failedCI = w.step === "ci_green" && m.pipeline === "failed";
   const asks = w.agent === "waiting" && wsTabs(ws).length;
-  acts.append(asks ? btn("pri", I.shell(16) + "Answer", act(() => openWs(ws))) : btn("", I.shell(16) + "Terminal", act(() => newTab(ws))),
+  acts.append(asks ? btn("pri", I.shell(16) + "Answer", act(() => openWs(ws))) : failedCI ? btn("", I.shell(16) + "Open terminal", act(() => openWs(ws))) : btn("", I.shell(16) + "Terminal", act(() => newTab(ws))),
     btn(asks ? "" : "pri", agentIcon(w.launch_agent || defAgent, 16) + esc(agentLabel(w.launch_agent || defAgent)), act(() => newTab(ws, defCmd(ws))), busy),
     btn("df", ico("diff", 16) + `Diff<small>${dfn(facts.get(ws))}</small>`, act(() => diffOpen(ws))), btn("", I.edit(16) + esc(EDITOR), act(() => post({cmd: "edit", ws}))));
   const cb = connBtn(ws, w, facts.get(ws)); if (cb) acts.append(cb);  // a hover reopen within 30 s asks no info: the last answer's session
   const ft = el("div", "ft"), tagK = (b, k) => { b.dataset.k = k; return b };
+  if (failedCI && /^https?:\/\//i.test(m.pipeline_url)) acts.append(tagK(btn("", "View CI " + IC.ext,
+    act(() => post({cmd:"url", url:wsInfo(ws)?.mr?.pipeline_url}))), "ci"));
   if (m.web_url) ft.append(tagK(btn("", `Open ${esc(m.ref || "MR")} ` + IC.ext, act(() => { const u = (wsInfo(ws) || w).mr?.web_url || m.web_url; post({cmd: "url", url: u}) })), "open"));
   const cp = tagK(btn("", IC.copy + "Copy " + I.chev(10), () => { const cw = wsInfo(ws) || w, cm = cw.mr || {}, r = cp.getBoundingClientRect(); showMenu({clientX: r.left, clientY: r.bottom + 4, from: cp}, [
     cw.branch && ["Branch name", "", () => post({cmd: "copy", text: cw.branch})], ["Worktree path", "", () => post({cmd: "copy", text: ws})], cm.web_url && ["MR link", "", () => post({cmd: "copy", text: cm.web_url})]].filter(Boolean)) }), "copy");
@@ -2571,7 +2577,16 @@ function wsMenu(e, ws, w, into){
       mn.setAttribute("aria-label", "Inspect workspace options");
       const box = el("div", "rv or stuck"); box.append(go, mn); box._sig = "sugg:" + pk; top.push(box);
     } else {
-      const nx = btn("nx", "", act(() => { const s = suggFor(pk, w.suggest_key); if (!s?.prompt) return; recordAttempt("suggest"); newTab(ws, defCmd(ws, s.prompt)) }));
+      const nx = btn("nx", "", () => {
+        const live = wsInfo(ws), s = suggFor(pk, w.suggest_key);
+        if (!live || live.suggest_key !== w.suggest_key || ["working", "waiting"].includes(live.agent)) return;
+        if (s?.error || (failedCI && w.suggest_key && !s?.keyed)) {
+          sugg.delete(pk); suggAsked.delete(pk); askSugg(pk, false, w.suggest_key);
+          drawNext(); drawRec(); return;
+        }
+        if (s?.prompt) act(() => { recordAttempt("suggest"); newTab(ws, defCmd(ws, s.prompt)) })();
+      });
+      if (failedCI) nx.dataset.ci = "1";
       nx.dataset.pk = pk; nx.dataset.key = w.suggest_key || ""; if (busy) nx.dataset.busy = busy;
       top.push(nx);
     }
@@ -2585,7 +2600,10 @@ function wsMenu(e, ws, w, into){
   c.style.left = (r.right + 8 + c.offsetWidth > innerWidth - 6 ? Math.max(6, innerWidth - c.offsetWidth - 6) : r.right + 8) + "px";
   c.style.top = Math.max(6, Math.min(r.top - 4, innerHeight - c.offsetHeight - 6)) + "px";
   c.tabIndex = -1; if (!e.hover) c.focus();  // Tab reaches the buttons; a hover leaves your typing in the terminal
-  if (!e.hover || !(Date.now() - (facts.get(ws)?.at || 0) < 30e3)) post({cmd: "tree", op: "info", path: ws});  // hovering along the list doesn't ssh for every row
+  if ((!e.hover || Date.now() - (facts.get(ws)?.at || 0) >= 30e3) && !(failedCI && Date.now() - infoPending.get(ws) < 60e3)) {
+    if (failedCI) infoPending.set(ws, Date.now());
+    post({cmd: "tree", op: "info", path: ws});
+  }  // hovering along the list doesn't ssh for every row
 }
 // Tab cycles inside the open card or its menu (issue 365): WebKit on macOS leaves buttons out of the Tab order unless the system's keyboard navigation is on
 const seen = x => x.checkVisibility ? x.checkVisibility() : x.getClientRects().length > 0;  // not shut away in a closed <details> either
@@ -2665,7 +2683,7 @@ function askSugg(pk, refresh, key){  // refresh: card open re-asks after 60 s; c
   if (refresh ? now - (had?.at || 0) < 60e3 : had) return;
   // one ask per row key: in flight for 60 s, or answered under another key (asking again for this one gets the same answer)
   if (a && a.key === key && (now - a.at < 60e3 || (a.done && !had))) return;
-  suggAsked.set(pk, {at: now, key}); post({cmd: "suggest", name: pk});
+  suggAsked.set(pk, {at: now, key, changed: !!a && !a.done && a.key !== key}); post({cmd: "suggest", name: pk});
 }
 // a move's [button, its subline, its "Also" label]
 const MOVE = {
@@ -2730,6 +2748,11 @@ function mergeDone(o){
 function drawNext(nx = $("card").querySelector(".nx")){
   if (!nx) return;
   const s = suggFor(nx.dataset.pk, nx.dataset.key), busy = nx.dataset.busy;
+  if (nx.dataset.ci && (!s?.prompt || (nx.dataset.key && !s.keyed))) {
+    nx.hidden = false; nx.disabled = !s || !!busy; nx.title = busy || s?.error || "";
+    nx.innerHTML = I.spark(16) + `<span><b>Fix CI</b><small>${s ? "Retry preparing fix prompt" : "Preparing fix prompt"}</small></span>`;
+    return;
+  }
   // none for this state yet: the last one written, greyed and unclickable (a click starts an agent on it at once) until the new one lands
   const old = !s && (sugg.get(nx.dataset.pk)?.prompt ? sugg.get(nx.dataset.pk) : suggOld.get(nx.dataset.pk));
   nx.hidden = !!s && !s.prompt;  // no goal to work toward, or the model had nothing
@@ -2737,6 +2760,7 @@ function drawNext(nx = $("card").querySelector(".nx")){
   nx.innerHTML = I.spark(16) + (old ? `<span><b>${esc(old.label || "Next step")}</b><small>Updating for where the workspace is now…</small></span>`
     : `<span><b>${esc(s?.label || (s ? "Next step" : "Suggesting a next step…"))}</b><small>${esc(s?.prompt || "Reading the workspace")}</small></span>`);
 }
+const infoPending = new Map();
 const facts = new Map();  // path → dash.py tree info, so the next open starts from the last answer
 const dfn = o => o && (o.added || o.removed) ? `+${o.added | 0} −${o.removed | 0}` : "";  // the card's Diff button: branch plus uncommitted, in lines
 const EDITOR = q.get("editor") || "Editor";  // the app's pick: Zed, Cursor or VS Code
@@ -2836,6 +2860,7 @@ async function treeDone(o){
     if (o.error) return ask({icon: "warn", title: "Couldn't save to the repo", text: esc(o.error), cancel: false});
     const w = wsInfo(o.path); if (w) w.cfg = o.cfg; merge(); setLook("local", {}); toast(`Saved to ${o.path.split("/").pop()}/.greenlight.json: commit it to share`, true);
   } else if (o.op === "info") {
+    infoPending.delete(o.path);
     facts.set(o.path, {...o, at: Date.now()});
     if (delAsk === o.path) return delDialog(o);
     const c = $("card"), w = wsInfo(o.path);
@@ -5154,7 +5179,19 @@ window.term = {
     const t = latestTab(t => t.ws === path); if (!t) return false;
     if (reveal(path)) save();
     show(t); render(); return true },
-  suggest: o => { const a = suggAsked.get(o.name); if (a) a.done = true; sugg.set(o.name, {...o, at: Date.now()}); drawNext(); drawRec() },
+  suggest: o => {
+    const a = suggAsked.get(o.name);
+    if (a?.key && o.key && o.key !== a.key) {
+      // A native request already in flight for the previous state may have absorbed this ask.
+      if (a.done) return;
+      if (a.changed) { a.changed = false; post({cmd:"suggest", name:o.name}); return }
+      o = {name:o.name, error:"No current prompt received"};
+    }
+    if (a) a.done = true;
+    const answer = typeof o.prompt === "string" && o.prompt.trim() && !o.stale && !o.error ? o : {error:o.error || "No prompt received"};
+    sugg.set(o.name, {...answer, keyed:!!o.key, key:o.key || a?.key, at:Date.now()});
+    drawNext(); drawRec();
+  },
   feed: (id, b64) => { const p = panes.get(id); if (!p) return; feedOne(p, b64Bytes(b64), false) },
   feedBatch: chunks => {
     if (!Array.isArray(chunks) || !chunks.length) return;

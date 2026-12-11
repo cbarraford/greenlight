@@ -291,7 +291,7 @@ extension App {
         }
         if cmd == "suggest", let name = b["name"] as? String {
             guard isWsName(name) else { from.callJS("window.mc && mc.suggest", [["name": name, "error": badNameErr]]); return }
-            suggest(name)  // already in flight (the background queue): its answer reaches this page too
+            suggest(name, retry: b["retry"] as? String ?? "")  // already in flight (the background queue): its answer reaches this page too
         }
         // The hex card's Merge (second click): dash.py tree merge, answered with mc.merged
         if cmd == "merge" || cmd == "undraft" || cmd == "signoff", let path = b["path"] as? String, isValidPosixPath(path) {

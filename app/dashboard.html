@@ -3090,7 +3090,7 @@ function lifecycle(p, ml){
     const mark = t === "ok" && !now ? icon("check", 12) : t === "bad" ? icon("close", 12) : t === "run" ? icon("working", 12) : null;
     return h("li", {"aria-current": now ? "step" : null, style: (tok ? `--c:${c(tok)};` : "") + (i <= cur && t === "ok" ? `--lc:${c("--green")}` : "")},
       h("span", {class:"rb" + (t === "ok" && !now ? " ok" : tok ? " on" : "")}, mark),
-      h("b", {style: now ? `color:${ink(tok)}` : ""}, STEP_GOALS[k] || STEP_NAMES[k] || cap(String(k).replace(/_/g, " "))),
+      h("b", {style: now ? `color:${ink(tok)}` : ""}, now && fixCI(p) && k === "ci_green" ? "Fix CI" : STEP_GOALS[k] || STEP_NAMES[k] || cap(String(k).replace(/_/g, " "))),
       h("span", {class:"n", title: k === "ci_green" ? ciSay(ml, p.mr || {})[0] : note, style: tok && tok !== "--green" ? `color:${ink(tok)}` : ""}, now && !mark && !t && (wait || p.state === "raised") ? "waiting on you" : note));
   })));
 }
@@ -3186,7 +3186,7 @@ function mrFacts(p, ml){
     icon(ic, 14), (tn === "run" ? "running" : tn === "bad" ? "failed" : tn === "ok" ? "passed" : "") + (tn && arr(ml.jobs).length ? " · " : "") + (arr(ml.jobs).length || !tn ? ci : ""));
   const appr = ml.approved_by || [], need = Math.max(mr.approvals_required || 0, appr.length), un = ml.unresolved != null ? ml.unresolved : mr.threads || 0;
   const rows = [
-    ["Pipeline", safeHttpUrl(ml.pipeline_url) ? h("a", {href: ml.pipeline_url}, cis) : cis],
+    ["Pipeline", safeHttpUrl(ml.pipeline_url || mr.pipeline_url) ? h("a", {href: ml.pipeline_url || mr.pipeline_url}, cis) : cis],
     ["Conflicts", (ml.conflicts != null ? ml.conflicts : mr.conflicts) ? h("span", {style:`color:${ink("--orange")}`}, "yes, with the target branch") : "none"],
     ["Threads", h("span", {style: un ? `color:${ink("--orange")}` : null}, `${un} unresolved` + (mr.threads_total ? ` of ${mr.threads_total}` : ""))],
     ["Approvals", appr.length ? h("span", {}, h("span", {style: need ? `color:${ink(appr.length >= need ? "--green" : "--orange")}` : null}, need ? `${appr.length} of ${need}` + (appr.length < need ? ` · ${need - appr.length} needed` : "") : `${appr.length}`), ` · ${appr.join(", ")}`) : need ? `0 of ${need} · nobody yet` : "nobody yet"],
@@ -3247,6 +3247,7 @@ function renderPage(main){
       safeHttpUrl(mr.web_url) ? h("a", {class:"btn nact" + (st === "raised" ? " yellow" : ""), href: mr.web_url}, `${you ? "Review" : "Open"} in ${forgeName(mr)}`, icon("external", 13)) : null),
     p.asked ? h("section", {class:"needs"}, pingBox(p.asked)) : null,
     box ? h("section", {class:"needs"}, answerBox(p, true)) : null,
+    fixCI(p) ? ciActions(p, true) : null,
     pageBar(p), ui.page.goal ? goalBox(p) : null, ui.page.del ? delBox(p) : null,
     pageTabs(p),
     ...(ui.page.tab === "diff" ? [diffPanel(p)] : [
@@ -4892,13 +4893,14 @@ function factsOf(p){
 const PAGE_MEMO = new Map(), PAGE_MEMO_MAX = 24;  // each workspace's last good reply: a reopen paints it while the new one comes
 function pageMemo(resp){ PAGE_MEMO.delete(resp.name); PAGE_MEMO.set(resp.name, resp); if (PAGE_MEMO.size > PAGE_MEMO_MAX) PAGE_MEMO.delete(PAGE_MEMO.keys().next().value) }
 function pageResp(){ return ui.page.resp || ui.page.prev }  // this open's reply, else the workspace's last one (stale until it comes)
-function openPage(name){
+function openPage(name, diff = false){
   if (!shows("hex")) return post({cmd: "openPage", name});  // the workspaces live in another window: open it there
   if (ui.stats) statsOpen(false);
   hideCard();  // ↵ on a ringed hex: its hover card mustn't sit over the page (and eat the first Esc)
   ui.page = {name, resp: null, prev: PAGE_MEMO.get(name) || null, loading: false, req: 0, back: ringNow()};
   const p = ui.snap.pucks.find(x => x.name === name); ui.page.sig = sigOf(p); ui.page.fk = factsOf(p);
   document.getElementById("main").scrollTop = 0;
+  if (diff && p) { ui.page.tab = "diff"; loadDiff(p) }
   requestPage(false);
 }
 function requestPage(fresh, quick = !fresh){  // quick: the facts without waiting on the designer; a stale layout asks again (mc.page)
@@ -4994,12 +4996,13 @@ function hoverCard(p, tab = "overview"){
     driftBar,
     recEl(p),  // what to do about it, when that's you (or an agent step nobody's on)
     mv.length ? movesEl(p, mv) : null, acts,  // the smart button on top, then the response, right under its reason
+    fixCI(p) ? ciActions(p, false) : null,
     tabs,
     arr(p.steps).length ? stepsEl(p) : null,  // a goal-only tree has no lifecycle
     verifyThumbsEl(mr && mr.verify),
     ...body,
   ];
-  return h("div", {id: "hcard", role: "dialog", "aria-modal": "false", "aria-label": `${mr ? mrRef(mr) + " " : ""}${mr ? mr.title : p.name}`, "data-name": p.name, "data-tab": tab},
+  const card = h("div", {id: "hcard", role: "dialog", "aria-modal": "false", "aria-label": `${mr ? mrRef(mr) + " " : ""}${mr ? mr.title : p.name}`, "data-name": p.name, "data-tab": tab},
     h("div", {class: "row"}, statusPill(STATE[p.state].color.slice(2), STATE[p.state].label),
       h("span", {class: "hm"}, !sa ? "not scanned yet" : sa === "now" ? "scanned just now" : `scanned ${sa} ago`)),
     h("div", {class: "hhd"}, mr ? h("div", {class: "id"}, h("b", {}, mrRef(mr)), h("span", {class: "hm"}, [p.project, mr.author].filter(Boolean).join(" · "))) : h("span", {class: "hm"}, p.project),
@@ -5012,6 +5015,9 @@ function hoverCard(p, tab = "overview"){
       h("span", {class: "hfx"}, gs === "crashed" ? `${a.type ? who : "Agent"} crashed` : a.type ? `${who} ${{working: "is working", waiting: "is waiting"}[a.state] || "is idle"}` : "No agent",
         a.type && a.state !== "working" && a.idle_h != null ? h("span", {class: "hm"}, ` · ${ago(a.idle_h)}`) : null),
       mr && safeHttpUrl(mr.web_url) ? h("a", {class: "lk", href: mr.web_url}, "Open ", h("span", {}, mrRef(mr)), h("span", {"aria-hidden": "true"}, "↗")) : null));
+  card._target = cardTarget(p);
+  card._pipeline = mr?.pipeline_url;
+  return card;
 }
 // the recommendation: dash.py's rule (p.advice), or when no rule covers the step (null) the suggestion's advice line
 function recEl(p){
@@ -5135,14 +5141,22 @@ function lifeLine(p){
   return h("span", {class: "lf"}, h("b", {}, l.stage_name), l.sub_name ? ` › ${l.sub_name}` : "",
     l.holder ? h("span", {class: "hm"}, ` · held by ${l.holder}`) : null);
 }
-// the button names the step in 1-4 words (dash.py suggest's label: what the prompt a click sends will do; the full prompt on hover).
-// The app writes it ahead, whenever the puck's state moves, and the snapshot carries it; until it's there the button is greyed
-// out and says the lifecycle's move (lifestage.py's p.life.suggestion) rather than just "Please wait…". A step written for an
-// earlier state (sg.stale: the snapshot's suggestion_stale) shows its label greyed out under "Updating…": a click sends at once,
-// so it never runs a step the workspace has moved past; the new one replaces it when it lands
-function nextBtn(p){
+function ciActions(p, page){
+  const url = p.mr.pipeline_url;
+  // The workspace toolbar already offers configured moves and Basement.
+  const prepare = page && !ui.acting[p.name] && !asking(p) && p.agent.state !== "working" && !p.attempts?.stuck && !arr(p.moves).length;
+  if (page && !prepare && !safeHttpUrl(url)) return null;
+  return h("div", {class: page ? "wgrp" : "hacts"},
+    prepare ? nextBtn(p, true) : null,
+    !page && p.path ? h("button", {id:"ci-terminal", class:"btn sm", onclick: () => toBasement(p.name)}, "Open terminal") : null,
+    !page && !badTreePath(p.path) ? h("button", {class:"btn sm", onclick: () => {
+      openPage(p.name, true);
+    }}, "View diff") : null,
+    safeHttpUrl(url) ? h("a", {id:"ci-link", class:"btn sm", href:url}, "View CI") : null);
+}
+function nextBtn(p, page = false){
   suggestCon(p.name);  // normally already written or on its way; the app never asks twice at once
-  const sg = ui.sug[p.name] || {}, ready = !sg.stale && !!(sg.prompt || sg.error), mv = p.life && p.life.suggestion || {};
+  const sg = ui.sug[p.name]?.sig === skey(p) ? ui.sug[p.name] : {}, ready = !sg.stale && !!(sg.prompt || sg.error), mv = p.life && p.life.suggestion || {};
   const att = p.attempts || null;
   if (att && att.stuck) {
     const label = (!sg.stale && sg.label) || mv.label || stepTitle(p.step || "next step");
@@ -5152,25 +5166,51 @@ function nextBtn(p){
           icon("chat", 20, ""),
           h("span", {}, h("b", {}, "Ask Chief"), h("small", {}, `${label} · ${att.reason}`)))),
       h("div", {class: "also"}, h("span", {}, "Also"),
-        h("button", {class: "btn sm", title: ready ? sg.prompt || "" : "", disabled: !ready, onclick: () => { act(p, "The agent didn't start"); nextStep(p.name) }}, "Retry anyway"),
+        h("button", {class: "btn sm", title: ready ? sg.prompt || "" : "", disabled: !ready, onclick: () => { nextStep(p.name) }}, "Retry anyway"),
         h("button", {class: "btn sm", title: "Clear recorded failures for this stage", onclick: () => resetAttemptsFor(p)}, "Reset")));
   }
+  if (fixCI(p)) return h("button", {id: page ? "wp-next" : null, class:"btn sm nx", disabled:!ready,
+    title: ready ? sg.prompt || sg.error : "", "aria-busy": ready ? null : "true", onclick: () => nextStep(p.name)},
+    !ready ? "Preparing fix prompt" : sg.error ? "Retry Fix CI" : sg.label || "Fix CI");
   if (sg.stale) return h("button", {class: "btn sm go nx old", title: `Out of date, updating: ${sg.prompt || ""}`, disabled: true, "aria-busy": "true"},
     sg.label || mv.label || "Please wait…");
   return h("button", {class: "btn sm go nx", title: sg.prompt || "", disabled: !ready, "aria-busy": ready ? null : "true",
-    onclick: () => { act(p, "The agent didn't start"); nextStep(p.name) }},
+    onclick: () => { nextStep(p.name) }},
     sg.prompt ? sg.label || mv.label || "Run next step" : sg.error ? mv.label || "Run next step" : mv.label || "Please wait…");
 }
 function relabelCard(name){  // the open card's button now says what it will send
   const card = document.getElementById("hcard"), b = card && card.dataset.name === name && card.querySelector(".nx"), p = b && puckOf(name);
-  if (p) b.replaceWith(nextBtn(p));
+  const update = (el, fresh) => {
+    const focused = document.activeElement === el;
+    el.replaceWith(fresh);
+    if (focused) fresh.focus({preventScroll:true});
+  };
+  if (p) update(b, nextBtn(p));
+  const wp = ui.page?.name === name && document.querySelector("#wp-next");
+  if (wp && puckOf(name)) update(wp, nextBtn(puckOf(name), true));
   const rec = card && card.dataset.name === name && card.querySelector(".rec"), q = rec && puckOf(name);
   if (q) rec.replaceWith(recEl(q) || "");
 }
-// the hover card's Next step: greenlight's suggested next step for this workspace, run in the background as soon as it's written 
+// The cache key intentionally survives some scans (including agent changes). A retry grants
+// permission for just this action on this target, even if the cached text is still useful.
+function nextTarget(p){
+  if (!p || !skey(p) || asking(p) || p.agent.state === "working" || arr(p.moves).length) return null;
+  return cardTarget(p);
+}
+function cardTarget(p){
+  const m = p.mr || {};
+  return JSON.stringify([p._runHost, p.path, p.project, p.branch, skey(p), p.step, p.owner, p.state, p.blocking,
+    p.steward_drift, p.hidden, p.full_send, p.agent.state, p.moves, m.pipeline, m.iid, m.state, m.sha, m.target_branch, m.approvals_required, m.approvals, m.approved_by]);
+}
 function nextStep(name){
-  const sg = ui.sug[name];
-  if (sg && sg.prompt && !sg.stale) runFor(name, sg.prompt); else { if (sg && sg.error) delete ui.sug[name]; ui.autorun.add(name); suggestCon(name) }
+  const p = puckOf(name), target = nextTarget(p), sg = ui.sug[name];
+  if (!target || ui.acting[name] || ui.autorun.has(name)) return;
+  if (sg?.sig === skey(p) && sg.prompt && !sg.stale) return act(p, "The agent didn't start", {cmd:"run", name, kind:"suggest", prompt:sg.prompt});
+  if (sg?.error) delete ui.sug[name];
+  const retry = crypto.getRandomValues(new Uint32Array(4)).join("-");
+  ui.autorun.set(name, {target, retry});
+  suggestCon(name, retry);
+  relabelCard(name);
 }
 // When the card comes and goes. The first one waits for the pointer to settle on a hex (open); once a card is up, or just went, the next hex's
 // swaps in at once (warm). A pointer heading for the open card (inside the triangle from where it left its hex to the card's near edge) may cross
@@ -5403,7 +5443,7 @@ document.addEventListener("pointerdown", e => {
 
 /* ---------- to the Basement: Basement on a page ---------- */
 // B1 opens on the workspace's worktree: its latest tab there, or a new shell in it (App.swift: basement).
-ui.sug = {}; ui.autorun = new Set();  // sug: greenlight's next step per workspace (the hover card's Next step); autorun: ones to run once it's written
+ui.sug = {}; ui.autorun = new Map();  // sug: greenlight's next step per workspace (the hover card's Next step); autorun: ones to run once it's written
 // resume (dash.py add_resume, issue 157): its last agent's tmux session to attach to, or the harness to continue there (terminal.html openWs)
 function toBasement(name){ const path = pathOf(name), r = (puckOf(name) || {}).resume; if (path) post({cmd: "basement", path, resume: r && typeof r === "object" ? r : {}}) }
 const HARNESS = {claude: "Claude Code", codex: "Codex", opencode: "opencode", gemini: "Gemini CLI", pi: "pi", agy: "Antigravity"};
@@ -5422,11 +5462,11 @@ function puckOf(name, raw){
 const pathOf = t => !t ? null : t[0] === "/" ? t : (puckOf(t) || {}).path || null;  // a tab is a puck's name or a worktree's path
 // a puck's suggestion key: what its next step is written from (dash.py suggest_key), or a host's older dash.py's sig
 const skey = p => p.suggest_key || p.sig;
-function suggestCon(name){
+function suggestCon(name, retry){
   const p = puckOf(name), sg = ui.sug[name];
   if (!p || (sg && (sg.loading || sg.sig === skey(p)))) return;
   ui.sug[name] = {...(sg && sg.prompt ? {label: sg.label, prompt: sg.prompt, stale: true} : {}), loading: true, sig: skey(p)};  // the last one stays up, greyed, meanwhile
-  post({cmd: "suggest", name});
+  post({cmd: "suggest", name, retry});
 }
 const cap = t => String(t || "").replace(/^./, m => m.toUpperCase());
 function runFor(name, text, kind = "suggest"){ post({cmd: "run", name, prompt: text, kind}) }
@@ -5925,9 +5965,31 @@ window.mc = {
   undock(key){ ui.dock = ui.dock.filter(d => d.key !== key); renderDock(); if (ui.snap) renderMain() },  // × on the chat's chip
   dock(name){ const p = puckOf(name); if (!p || inDock(p)) return; ui.dock = [...ui.dock, {key: p.name, item: ui.dk[p.name] || p}]; dockSync() },  // the stage's attach link (#14)
   builds(b){ ui.builds = b; footer() },
-  suggest(r){ const p = puckOf(r.name); ui.sug[r.name] = r.error ? {error: r.error, sig: p ? skey(p) : undefined} : {...r, sig: r.key || r.sig};
-    if (ui.autorun.delete(r.name)) { if (r.prompt) runFor(r.name, r.prompt); else acted(r.name, r.error || "greenlight found no next step") }  // the hover card's Next step was waiting on it
-    relabelCard(r.name) },
+  suggest(r, ticket){
+    const name = r.name, p = puckOf(name), pending = ui.autorun.get(name), key = r.key || r.sig;
+    if (!p) return;
+    const sg = ui.sug[name];
+    // Current bridges always send a ticket (empty for passive replies). Only legacy
+    // non-CI actions still accept a callback with no second argument.
+    const requested = pending && (pending.retry === ticket || (ticket === undefined && !fixCI(p)));
+    if (pending && !requested) return;
+    if (requested) ui.autorun.delete(name);
+    if (key !== skey(p) || !key) {
+      if (!requested && !sg?.loading) return;
+      if (sg?.loading && sg.sig !== skey(p)) {
+        // Native joined the old ask. Its completion frees the slot for this state.
+        delete ui.sug[name];
+      } else {
+        ui.sug[name] = {error:r.error || "No current prompt received", sig:skey(p)};
+      }
+      relabelCard(name); return;
+    }
+    const valid = !r.stale && !r.error && typeof r.prompt === "string" && r.prompt.trim();
+    ui.sug[name] = valid ? {...r, sig:skey(p)} : {error:r.error || "No prompt received", sig:skey(p)};
+    if (requested && pending.target === nextTarget(p) && valid && !ui.acting[name])
+      act(p, "The agent didn't start", {cmd:"run", name, kind:"suggest", prompt:r.prompt});
+    relabelCard(name);
+  },
   merged(o){ merged(o) },
   tree(o){ if (o && typeof o === "object") pageTree(o) },  // the workspace page's Diff, goal, Hold and Delete (dash.py tree)
   ran(r){ if (r.ok) delete ui.sug[r.name];  // the agent changes the state; the next suggestion follows it
@@ -6023,6 +6085,20 @@ window.mc = {
     const prevPagePuck = ui.page ? JSON.stringify(puckOf(ui.page.name) || null) : null;
     ui.raw = snap;
     relift(); dropGone(snap);
+    for (const [name, {target}] of ui.autorun) {
+      if (nextTarget(puckOf(name)) !== target || ui.acting[name]) ui.autorun.delete(name);
+    }
+    const card = cardEl(), current = card && puckOf(card.dataset.name);
+    if (current && (card.querySelector(".nx, #ci-terminal") || fixCI(current)) && (card._target !== cardTarget(current) || card._pipeline !== current.mr?.pipeline_url)) {
+      const fresh = hoverCard(current, card.dataset.tab);
+      fresh.addEventListener("mouseleave", leaveCard);
+      const focused = document.activeElement;
+      const match = card.contains(focused) && [...fresh.querySelectorAll("button,a")].find(el =>
+        focused.id ? el.id === focused.id : el.className === focused.className && el.textContent === focused.textContent);
+      card.replaceWith(fresh);
+      orphanCard();
+      if (match) match.focus({preventScroll:true});
+    }
     for (const p of snap.pucks) {  // next steps written ahead (dash.py suggest's cache) for the puck's current state
       const sg = ui.sug[p.name], k = skey(p), old = !p.suggestion && p.suggestion_stale;
       if (p.suggestion && (!sg || sg.sig !== k || !sg.prompt || sg.stale)) { ui.sug[p.name] = {name: p.name, sig: k, ...p.suggestion}; relabelCard(p.name) }

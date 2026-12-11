@@ -35,6 +35,112 @@ async function boot(browser, store = {}){
   return page;
 }
 const posts = (page, cmd) => page.evaluate(c => window.__posts.filter(m => m.cmd === c), cmd);
+function failedSnapshot(){
+  const snap = structuredClone(SNAP), p = snap.pucks[0];
+  Object.assign(p, {step:"ci_green", steps:["ci_green", "threads"], suggest_key:"ci", advice:"",
+    mr:{iid:7, state:"opened", pipeline:"failed", pipeline_url:"https://ci.example/job", sha:"abc", target_branch:"main", approvals_required:1}});
+  p.agent.state = "idle";
+  return snap;
+}
+test("failed CI: snapshot actions work during slow facts and prompt, enrichment keeps focus", async page => {
+  const snap = failedSnapshot();
+  await page.evaluate(s => mc.update(s), snap);
+  await page.hover(".cell[data-name='plan-a']");
+  assert.equal(await cardNext(page), "Preparing fix prompt");
+  await page.getByText("View diff", {exact:true}).click();
+  assert.equal((await posts(page, "tree")).at(-1).op, "diff");
+  assert.equal(await page.getAttribute("#ci-link", "href"), "https://ci.example/job");
+  await page.click("#bar button:has-text('Basement')");
+  assert.equal((await posts(page, "basement")).at(-1).path, "/w/plan-a");
+  await page.focus("#wp-tab-overview");
+  await page.waitForTimeout(10000);
+  assert.equal((await posts(page, "suggest")).length, 1);
+  const reqs = await posts(page, "page");
+  assert.equal(reqs.length, 1);
+  await page.evaluate(req => mc.page({name:"plan-a", req, facts:{history:[]}}), reqs[0].req);
+  await page.evaluate(() => mc.suggest({name:"plan-a", key:"ci", label:"Fix lint", prompt:"Fix lint."}));
+  assert.equal(await page.textContent("#wp-next"), "Fix lint");
+  assert.ok(await page.$("#wp-tab-overview:focus"));
+  assert.equal(await page.getAttribute("#wp-tab-diff", "aria-selected"), "true");
+  assert.deepEqual(await posts(page, "run"), []);
+});
+test("failed CI: late link keeps hover focus, empty and stale replies allow retry without running", async page => {
+  const snap = failedSnapshot();
+  delete snap.pucks[0].mr.pipeline_url;
+  await page.evaluate(s => mc.update(s), snap);
+  await page.hover(".cell[data-name='plan-a']");
+  await page.focus("#ci-terminal");
+  await page.evaluate(s => mc.update(s), failedSnapshot());
+  assert.ok(await page.$("#ci-terminal:focus"));
+  await page.evaluate(() => mc.suggest({name:"plan-a", key:"ci", prompt:""}));
+  await page.getByRole("button", {name:"Retry Fix CI"}).click();
+  const retry = (await posts(page, "suggest")).at(-1).retry;
+  await page.evaluate(ticket => mc.suggest({name:"plan-a", key:"ci", prompt:"Old", stale:true}, ticket), retry);
+  assert.equal(await cardNext(page), "Retry Fix CI");
+  await page.click("#hcard .nx");
+  const again = (await posts(page, "suggest")).at(-1).retry;
+  await page.evaluate(ticket => mc.suggest({name:"plan-a", prompt:"Missing key"}, ticket), again);
+  assert.equal(await cardNext(page), "Retry Fix CI");
+  assert.deepEqual(await posts(page, "run"), []);
+});
+
+test("failed CI: switching workspaces leaves late facts and a superseded retry behind", async page => {
+  const snap = failedSnapshot();
+  await page.evaluate(s => mc.update(s), snap);
+  await page.click(".cell[data-name='plan-a']");
+  const req = (await posts(page, "page")).at(-1).req;
+  await page.evaluate(() => mc.suggest({name:"plan-a", key:"old", prompt:"Previous state"}, ""));
+  assert.equal(await page.textContent("#wp-next"), "Retry Fix CI");
+  await page.click("#wp-next");
+  const retry = (await posts(page, "suggest")).at(-1).retry;
+  await page.click("#bar .back");
+  await page.click(".cell[data-name='plan-b']");
+  await page.focus("#wp-goal");
+  Object.assign(snap.pucks[0], {step:"threads", suggest_key:"review"});
+  await page.evaluate(({snap, req, retry}) => {
+    mc.update(snap);
+    mc.page({name:"plan-a", req, facts:{history:[]}});
+    mc.suggest({name:"plan-a", key:"ci", prompt:"Stale"}, retry);
+  }, {snap, req, retry});
+  assert.equal(await page.textContent(".bcrumb"), "plan-b");
+  assert.ok(await page.$("#wp-goal:focus"));
+  assert.deepEqual(await posts(page, "run"), []);
+});
+
+test("failed CI: configured prompt runs from the page without enrichment", async page => {
+  const snap = failedSnapshot();
+  snap.pucks[0].moves = [{kind:"ci", prompt:"Run repo checks."}];
+  await page.evaluate(s => mc.update(s), snap);
+  await page.click(".cell[data-name='plan-a']");
+  assert.equal(await page.getByRole("button", {name:"Fix CI", exact:true}).count(), 1);
+  await page.click("#bar button:has-text('Fix CI')");
+  assert.equal((await posts(page, "run")).at(-1).prompt, "Run repo checks.");
+  assert.deepEqual(await posts(page, "suggest"), []);
+});
+test("failed CI: retry is one-shot and invalidated by each change of action or target", async page => {
+  const snap = failedSnapshot(), p = snap.pucks[0];
+  const update = () => page.evaluate(s => mc.update(s), snap);
+  await update();
+  await page.click(".cell[data-name='plan-a']");
+  for (const [obj, field, value] of [[p,"step","threads"], [p,"suggest_key","threads"], [p.mr,"sha","def"],
+      [p.mr,"target_branch","dev"], [p.mr,"approvals_required",2], [p.agent,"state","working"], [p,"step",null]]) {
+    await page.evaluate(() => mc.suggest({name:"plan-a", key:"ci", error:"Timeout"}));
+    await page.getByRole("button", {name:"Retry Fix CI"}).click();
+    const retry = (await posts(page, "suggest")).at(-1).retry;
+    assert.ok(retry);
+    const before = obj[field];
+    if (value) { obj[field] = value; await update(); obj[field] = before; await update() }
+    await page.evaluate(ticket => {
+      mc.suggest({name:"plan-a", key:"old", prompt:"Wrong key"}, "");
+      mc.suggest({name:"plan-a", key:"ci", prompt:"Passive"}, "");
+      mc.suggest({name:"plan-a", key:"ci", prompt:"Older retry"}, "old-ticket");
+      mc.suggest({name:"plan-a", key:"ci", prompt:"Fix lint."}, ticket);
+      mc.suggest({name:"plan-a", key:"ci", prompt:"Duplicate"}, ticket);
+    }, retry);
+    assert.deepEqual((await posts(page, "run")).map(x => x.prompt), value ? [] : ["Fix lint."], field);
+  }
+});
+
 test("agent avatars use the OpenAI and Claude logos", async page => {
   await page.evaluate(s => {
     s.pucks[0].state = "working";
