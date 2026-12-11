@@ -1172,14 +1172,17 @@ else:
         monkeypatch.setenv("MODE", mode)
         return decide.batch(mode, questions)
 
-    for mode in ("extra", "wrong", "missing", "null", "extra_field", "bool", "cut", "array", "prose", "huge"):
+    malformed = ("extra", "wrong", "missing", "null", "extra_field", "bool", "cut", "array", "prose", "huge")
+    for mode in malformed:
         assert {r["provider"] for r in ask(mode).values()} == {"local"}, mode
     assert not (home / "decide-cache.json").exists()
     for mode in ("valid", primary, "held"):
         got = ask(mode)
         assert got["b"]["prob"] == 0.9 and got["c"]["choice"] == "b" and got["s"]["score"] == 0.8, got
     calls = (home / "calls").read_text().splitlines()
-    assert calls[-4:] == [f"valid {primary}", f"{primary} {primary}", f"{primary} {backup}", f"held {backup}"]
+    assert calls == [f"{mode} {primary}" for mode in malformed] + [
+        f"valid {primary}", f"{primary} {primary}", f"{primary} {backup}", f"held {backup}",
+    ]
     assert harness.is_capped(primary) and not harness.is_capped(backup)
     if "codex" in (primary, backup):
         assert not Path((home / "path").read_text()).exists()
