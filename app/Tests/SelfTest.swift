@@ -83,6 +83,7 @@ func unitTest() {
     try? FileManager.default.removeItem(at: c.transcriptFile)
     try? FileManager.default.removeItem(at: c.questionsURL)
     runCoreUnitTests(check: check)
+    runDesktopAnswerTests(check: check)
     runVoiceEngineUnitTests(check: check)
     try? FileManager.default.removeItem(at: transcript)
     try? FileManager.default.removeItem(at: questionsFile)
