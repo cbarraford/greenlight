@@ -1,6 +1,6 @@
 """What Chief (the menubar chat's `claude -p`) may do without asking, and what a denied call becomes (#292).
 
-In safe mode (`--permission-mode acceptEdits`, no `harnesses.claude.bypass`) claude auto-allows read-only commands only in
+In safe mode (`--permission-mode default`, no `harnesses.claude.bypass`) claude auto-allows read-only commands only in
 its working dirs and checks every part of a compound command on its own. A rule for a whole `cd x && y | z` never
 matches. So:
   profile()       the `--settings` Chief's turns run with: its read dirs (`additionalDirectories`), edits denied there,
@@ -16,11 +16,13 @@ import json
 import os
 import re
 import shlex
+import sys
 import time
 import urllib.parse
 import uuid
 
 import greenlight
+from window_scope import in_window, window_only
 
 SCRIPTS = os.path.dirname(os.path.realpath(__file__))
 SKILL = os.path.dirname(SCRIPTS)
@@ -55,14 +57,25 @@ def _safe_dir(p):
     return isinstance(p, str) and os.path.isabs(p) and not PATH_UNSAFE.search(p)
 
 
-def worktrees():
-    """Every workspace path on this host's last scan (the BOARD's rows)."""
+def _workspace_dirs():
+    """Partition a single scan into allowed and excluded worktrees."""
     try:
         with open(os.path.join(home(), "last.json")) as fh:
             rows = json.load(fh).get("rows") or []
     except (OSError, ValueError, AttributeError):
-        return []
-    return [r["path"] for r in rows if isinstance(r, dict) and _safe_dir(r.get("path")) and os.path.isdir(r["path"])]
+        return [], []
+    scope = window_only()
+    allowed: list[str] = []
+    excluded: list[str] = []
+    for row in rows:
+        if isinstance(row, dict) and _safe_dir(row.get("path")) and os.path.isdir(row["path"]):
+            dest = allowed if scope is None or in_window(row, scope) else excluded
+            dest.append(row["path"])
+    return allowed, excluded
+
+
+def worktrees():
+    return _workspace_dirs()[0]
 
 
 def valid_rule(rule):
@@ -95,18 +108,20 @@ def _deny_rules(wts, extra):
     if _safe_dir(SKILL):  # its memory/ notes stay Chief's to write (SKILL.md)
         globs += [f"{SKILL}/*"] + [f"{SKILL}/{d}/**" for d in ("scripts", "app", "lifecycles", "brand", "tests", "prompts")]
     if _safe_dir(home()):  # goals.json and the other state files change only through greenlight.py
-        globs += [f"{home()}/*", f"{home()}/auto/**", f"{home()}/diag/**", f"{home()}/history/**"]
+        globs += [f"{home()}/**", f"{home()}/*", f"{home()}/auto/**", f"{home()}/diag/**", f"{home()}/history/**"]
     return [f"{tool}(/{g})" for g in globs for tool in ("Edit", "Write", "NotebookEdit")]
 
 
 def profile(wts=None):
     """claude's `--settings` for a Chief turn in safe mode (see the module docstring)."""
-    wts = [w for w in (worktrees() if wts is None else wts) if _safe_dir(w)]
+    wts, excluded = _workspace_dirs() if wts is None else (wts, [])
+    wts = [w for w in wts if _safe_dir(w)]
     logs = [os.path.expanduser("~/.claude/projects"), os.path.join(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex"), "sessions")]
     logs = [d for d in logs if _safe_dir(d) and os.path.isdir(d)]
     dirs = list(dict.fromkeys(d for d in (SKILL, home(), *wts, *logs) if _safe_dir(d) and os.path.isdir(d)))
     allow = [r for r in (*_read_rules(wts), *load_always()) if valid_rule(r)]
-    return {"permissions": {"allow": list(dict.fromkeys(allow)), "deny": _deny_rules(wts, logs), "additionalDirectories": dirs}}
+    deny = _deny_rules(wts, logs) + [f"Read(/{wt}/**)" for wt in excluded]
+    return {"permissions": {"allow": list(dict.fromkeys(allow)), "deny": deny, "additionalDirectories": dirs}}
 
 
 def _segments(cmd):
@@ -291,3 +306,26 @@ def remove_always(rule):
             _write_store(keep)
             return True
     return False
+
+
+def chief_args(engine, settings):
+    """Translate the read profile at each attempt, including resume and fallback. Only Claude understands stored Bash rules."""
+    roots = settings["permissions"]["additionalDirectories"]
+    excluded = [rule.removeprefix("Read(/").removesuffix("/**)") for rule in settings["permissions"].get("deny", ()) if rule.startswith("Read(/") and rule.endswith("/**)")]
+    if engine == "agy":
+        reads = [f"command({cli} {group} {verb})" for cli, group, verbs in FORGE_READS for verb in verbs]
+        # The provider may auto-read temporary directories, even outside --add-dir.
+        denied = ["write_file(*)", "edit_file(*)", *[f"read_file({wt})" for wt in excluded]]
+        policy = {"toolPermission": "request-review", "allowNonWorkspaceAccess": False,
+                  "permissions": {"allow": reads, "deny": denied}}
+        return ["--settings", json.dumps(policy), *[a for root in roots for a in ("--add-dir", root)]]
+    # Scoped read-only filesystem, no general shell. The MCP child alone can contact the forge.
+    fs = ", ".join(f'{json.dumps(root)}="read"' for root in [":minimal", *roots])
+    nested = sorted({wt for wt in excluded if any(wt.startswith(root.rstrip("/") + "/") for root in roots)})
+    fs += "".join(f', {json.dumps(wt)}="none"' for wt in nested)
+    args = [os.path.join(SCRIPTS, "chief_read.py"), json.dumps(roots), json.dumps(nested)]
+    config = ['default_permissions="chief"', f"permissions.chief.filesystem={{{fs}}}",
+              "features.shell_tool=false", "features.unified_exec=false", "features.apps=false",
+              f"mcp_servers.chief.command={json.dumps(sys.executable)}", f"mcp_servers.chief.args={json.dumps(args)}",
+              "mcp_servers.chief.required=true"]
+    return ["--ignore-user-config", *[a for setting in config for a in ("-c", setting)]]

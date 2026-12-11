@@ -2828,9 +2828,9 @@ def test_a_denied_compound_command_runs_once_approved(tmp_path, monkeypatch):
     assert events[-1]["ok"] is False and "expired or was already used" in events[-1]["text"]
 
 
-def test_exec_approval_runs_on_any_harness_and_bypass_skips_profile(tmp_path, monkeypatch):
+def test_exec_approval_runs_on_issuing_harness_and_bypass_skips_profile(tmp_path, monkeypatch):
     _isolate_approvals(tmp_path, monkeypatch)
-    aid = chat.save_denials([{"tool_name": "Bash", "tool_input": {"command": "echo from-codex"}}])[0]["id"]
+    aid = chat.save_denials([{"tool_name": "Bash", "tool_input": {"command": "echo from-codex"}}], engine="codex")[0]["id"]
     events, seen = [], []
     monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
     monkeypatch.setenv("GREENLIGHT_REQUEST", "")
@@ -2955,7 +2955,8 @@ def test_approved_turn_never_replays_allow_on_retry_or_session_loss(tmp_path, mo
 def test_allow_cmd_lists_and_removes(tmp_path, monkeypatch, capsys):
     _isolate_approvals(tmp_path, monkeypatch)
     chat.chief_perms.add_always(["Bash(gh pr view:*)"])
-    chat.dispatch(["allow", "list"])
+    monkeypatch.setattr(sys, "argv", ["chat.py", "allow", "list"])
+    chat.main()
     assert json.loads(capsys.readouterr().out) == {"rules": ["Bash(gh pr view:*)"]}
     chat.dispatch(["allow", "rm", "Bash(gh pr view:*)"])
     assert json.loads(capsys.readouterr().out) == {"ok": True}
@@ -3530,3 +3531,126 @@ def test_new_instruction_replaces_stale_notice_only_when_commit_free(tmp_path, m
         assert captured and ("STALE QUESTION" in captured[0]["text"]) == stale, message
         assert (chat.NEW_INSTRUCTION_NOTICE in captured[0]["text"]) != stale, message
         assert "approval for" in captured[0]["text"], message  # either notice keeps the old question's commit unapproved
+
+
+@pytest.mark.parametrize("engine", ["claude", "codex", "agy"])
+def test_chief_scoped_provider_launch(engine, tmp_path, monkeypatch):
+    _isolate_approvals(tmp_path, monkeypatch)
+    monkeypatch.setattr(chat.harness, "CONFIG", {"harnesses": {"claude": {"bypass": engine != "claude"}}})
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    roots = [tmp_path / name for name in ("inside", "new", ".claude/projects", ".codex/sessions")]
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    for root in roots:
+        root.mkdir(parents=True)
+    home = tmp_path / "home"
+    rows = [{"path": str(path), "repo": path.name} for path in [*roots[:2], outside]]
+    (home / "last.json").write_text(json.dumps({"rows": rows}))
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"paths": [str(roots[0])], "repos": ["new"]}))
+    chat.chief_perms.add_always(["Bash(echo private:*)"])
+    for sid in (None, "previous"):
+        cmd, _ = chat.harness.argv(engine, "hi", sid=sid, settings=chat._chief_settings(engine))
+        flags = " ".join(cmd)
+        assert all(str(p) in flags for p in [home, *roots]) and str(outside) not in flags.replace(f"read_file({outside})", "").replace(f"Read(/{outside}/**)", "")
+        assert ("echo private" in flags) == (engine == "claude")
+        if engine == "codex":
+            assert "workspace-write" not in flags and "features.shell_tool=false" in flags
+            assert "chief_read.py" in flags and 'default_permissions="chief"' in flags
+        else:
+            policy = json.loads(cmd[cmd.index("--settings") + 1])["permissions"]
+            assert any("gh pr view" in rule for rule in policy["allow"])
+            assert not any("gh pr merge" in rule for rule in policy["allow"])
+            if engine == "agy":
+                assert "--mode" not in cmd
+                settings = json.loads(cmd[cmd.index("--settings") + 1])
+                assert settings["toolPermission"] == "request-review" and not settings["allowNonWorkspaceAccess"]
+                assert set(policy["deny"]) == {"write_file(*)", "edit_file(*)", f"read_file({outside})"}
+                assert set(policy["allow"]) == {f"command({cli} {group} {verb})"
+                                                for cli, group, verbs in chat.chief_perms.FORGE_READS for verb in verbs}
+                assert {cmd[i + 1] for i, flag in enumerate(cmd) if flag == "--add-dir"} == {
+                    str(home), chat.chief_perms.SKILL, *map(str, roots)}
+            else:
+                assert "default" in cmd and f"Edit(/{roots[0]}/**)" in policy["deny"]
+
+
+@pytest.mark.parametrize("engine", ["codex", "agy"])
+def test_chief_provider_denial_turn(engine, tmp_path, monkeypatch):
+    _isolate_approvals(tmp_path, monkeypatch)
+    monkeypatch.setenv("GREENLIGHT_REQUEST", "")
+    monkeypatch.setattr(chat.harness, "CONFIG", {})
+    cmd = "printf approved-once"
+    if engine == "agy":
+        stream = [{"event": "step_update", "step_update": {"state": "ERROR", "step_type": "tool", "tool_name": "run_command",
+                   "tool_info": {"parameters": {"CommandLine": cmd}, "error": {"type": "TOOL_ERROR",
+                   "message": "permission check failed for unsandboxed command"}}}},
+                  {"event": "result", "result": {"status": "SUCCESS", "denied_actions": [
+                      {"action": "command", "display_name": "Bash"}, {"action": "write_file"}]}}]
+    else:
+        stream = [{"type": "item.completed", "item": {"type": "mcp_tool_call", "server": "chief", "tool": "chief_read",
+                   "arguments": {"command": cmd}, "status": "failed", "result": {"structured_content": {"approval_required": True}}}},
+                  {"type": "item.completed", "item": {"type": "file_change", "status": "denied"}},
+                  {"type": "turn.completed", "usage": {}}]
+    fixture = tmp_path / "provider"
+    fixture.write_text("#!/usr/bin/env python3\nimport sys\ns=sys.stdin.read()\n"
+                       f"if 'APPROVED RUN: Greenlight already ran' not in s: print({chr(10).join(map(json.dumps, stream))!r})\n")
+    fixture.chmod(0o700)
+    monkeypatch.setattr(chat.harness, "binary", lambda n: str(fixture))
+    events = []
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    chat.turn("please check", engine, None)
+    cards = [e["items"] for e in events if e["e"] == "approval"][0]
+    assert cards[0]["what"] == cmd and not cards[0]["always"] and engine in cards[0]["tool"]
+    assert cards[1:] and all(c["kind"] == "blocked" for c in cards[1:])
+    ids = [cards[0]["id"]]
+    chat.turn("approved", "claude", None, approve_ids=ids)
+    assert not events[-1]["ok"] and "provider" in events[-1]["text"]
+    assert not any(e["e"] == "step_done" and "approved-once" in e["out"] for e in events)
+    chat.turn("approved", engine, None, approve_ids=ids, always=True)
+    assert not events[-1]["ok"] and "Approve once" in events[-1]["text"]
+    chat.turn("approved", engine, None, approve_ids=ids)
+    assert any(e["e"] == "step_done" and e["out"] == "approved-once" for e in events)
+    assert not chat.chief_perms.load_always()
+    chat.turn("approved", engine, None, approve_ids=ids)
+    assert "already used" in events[-1]["text"]
+
+
+def test_chief_approval_scope_change(tmp_path, monkeypatch):
+    _isolate_approvals(tmp_path, monkeypatch)
+    monkeypatch.setenv("GREENLIGHT_ONLY", '["/a"]')
+    aid = chat.save_denials([{"tool_name": "Bash", "tool_input": {"command": "echo once"}}])[0]["id"]
+    monkeypatch.setenv("GREENLIGHT_ONLY", '["/b"]')
+    assert not chat.take_approvals([aid])
+    monkeypatch.setenv("GREENLIGHT_ONLY", '{"repos": [], "paths": ["/a"]}')
+    assert chat.take_approvals([aid])[0]["command"] == "echo once"
+
+
+def test_codex_failed_commands_are_not_replayed_as_denials():
+    norm = Norm()
+    for item in [{"type": "command_execution", "command": "echo partial; false", "exit_code": 1, "aggregated_output": "permission denied"},
+                 {"type": "file_change", "changes": [{"path": "conflict"}]},
+                 {"type": "mcp_tool_call", "server": "chief", "tool": "chief_read",
+                  "result": {"content": [{"type": "text", "text": "Chief approval required"}]}}]:
+        norm.codex({"type": "item.completed", "item": dict(item, status="failed")})
+    assert norm.denials == []
+    norm.codex({"type": "item.completed", "item": {"type": "command_execution", "command": "echo ok", "status": "denied"}})
+    assert norm.denials == [{"tool_name": "Bash", "tool_input": {"command": "echo ok"}}]
+
+
+def test_agy_permission_error_without_summary_blocks_edit():
+    norm = Norm()
+    for message in ("ordinary failure", "permission check failed for write_file"):
+        norm.agy({"event": "step_update", "step_update": {"state": "ERROR", "step_type": "tool", "tool_name": "edit_file",
+                  "tool_info": {"parameters": {"Path": "/work/file"}, "error": {"type": "TOOL_ERROR", "message": message}}}})
+    norm.agy({"event": "result", "result": {"status": "SUCCESS"}})
+    assert norm.denials == [{"tool_name": "edit_file", "tool_input": {"action": "edit_file", "parameters": {"Path": "/work/file"}}}]
+
+
+def test_agy_command_with_distinct_cwd_is_blocked(tmp_path, monkeypatch):
+    _isolate_approvals(tmp_path, monkeypatch)
+    norm = Norm()
+    norm.agy({"event": "result", "result": {"status": "SUCCESS", "denied_actions": [
+        {"action": "command", "parameters": {"CommandLine": "ls", "Cwd": "/other"}}]}})
+    card = chat.save_denials(norm.denials, engine="agy")[0]
+    assert card["kind"] == "blocked" and "/other" in card["what"]
+    assert not chat._load_approvals()
