@@ -963,16 +963,129 @@ test("Chief's console opens the live agent session by name or worktree, ahead of
   await page.evaluate(() => closeTab(latestTab(t => paneOf(t).some(p => p.session === "mc-1a2b3c4d"))));
   assert.equal((await posts(page, "close")).filter(m => m.session === "mc-1a2b3c4d").pop().keep, undefined, "the Basement's agent tab still ends it");
 });
+const localFirst = {hostsPending: true, listOk: false, trees: TREES.trees.slice(0, 3).map(w => ({...w, _runHost: "local", _listOk: true}))};
+const withRemote = {trees: [...localFirst.trees, {...TREES.trees.at(-1), _runHost: "server", resume: {session: "mc-remote"}}]};
+test("host switch: ready local shell, restored tab and native session all bypass the missing server", async page => {
+  const fresh = await cold(page.context().browser(), "?host=server&side=1");
+  await fresh.evaluate(o => term.bootstrap({workspaces: o, ws: {path: "/w/fix-login"}, opens: "basement"}), localFirst);
+  assert.deepEqual((await posts(fresh, "open")).map(m => m.ws), ["/w/fix-login"]);
+  await fresh.evaluate(() => term.ws("/w/fix-login"));
+  await fresh.click('#tree .ws:has-text("sidebar")');
+  await fresh.evaluate(o => term.workspaces(o), withRemote);
+  assert.deepEqual((await posts(fresh, "open")).map(m => m.ws), ["/w/fix-login", "/w/sidebar"]);
+  assert.equal(await fresh.evaluate(() => curWs), "/w/sidebar");
+  await fresh.close();
+  const restored = await cold(page.context().browser());
+  await restored.evaluate(() => {
+    term.ws("/w/review");
+    term.restore({tabs: [{ws: "/w/sidebar", tree: {s: "mc-other"}}, {ws: "/w/review", tree: {s: "mc-saved"}}], cur: 0});
+  });
+  assert.equal(await restored.evaluate(() => cur.focus.session), "mc-saved");
+  await restored.evaluate(() => { for (let i=0; i<2; i++) term.ws("/w/fix-login", {session: "mc-live"}) });
+  assert.deepEqual((await posts(restored, "open")).map(m => m.session), ["mc-other", "mc-saved", "mc-live"]);
+  assert.deepEqual([fresh._errs, restored._errs], [[], []]); await restored.close();
+});
+test("host switch: a later sidebar selection wins before both the retry and the live listing, in either order", async page => {
+  for (const timeoutFirst of [false, true]) {
+    const fresh = await cold(page.context().browser(), "?host=server&side=1", timeoutFirst ? "dark" : "light");
+    await fresh.clock.install();
+    await fresh.evaluate(o => term.bootstrap({workspaces: o, opens: "basement", ws: {path: "/w/review"}}), localFirst);
+    await fresh.waitForSelector("#resolving");
+    assert.match(await fresh.textContent("#resolving"), /review/);
+    await fresh.click('#tree .ws:has-text("fix-login")');
+    if (timeoutFirst) await fresh.clock.fastForward(5100);
+    await fresh.evaluate(o => term.workspaces(o), withRemote);
+    if (!timeoutFirst) await fresh.clock.fastForward(5100);
+    assert.equal(await fresh.isVisible("#resolving"), false);
+    assert.deepEqual((await posts(fresh, "open")).map(m => m.ws), ["/w/fix-login"]);
+    assert.equal(await fresh.evaluate(() => curWs), "/w/fix-login");
+    assert.deepEqual(fresh._errs, []); await fresh.close();
+  }
+});
+test("host switch: ambiguous, proxy and stale rows wait, a palette jump or floor follow supersedes them", async page => {
+  for (const flag of [{_ambiguous: true}, {nativeHost: false}, {_stale: true}]) {
+    await page.evaluate(([o, flag]) => {
+      Object.assign(o.trees.at(-1), flag);
+      term.workspaces(o); term.ws("/w/review");
+    }, [withRemote, flag]);
+    assert.ok(await page.isVisible("#resolving"));
+  }
+  await page.keyboard.press("Meta+j"); await page.keyboard.type("fix-login"); await page.keyboard.press("Enter");
+  await page.waitForSelector("#resolving", {state: "hidden", timeout: 2000});
+  await page.evaluate(() => term.ws("/" + "deep/".repeat(40) + "missing"));
+  assert.match(await page.textContent("#resolving b"), /missing/);
+  const status = await page.locator("#resolving").boundingBox(), footer = await page.locator("#bfoot").boundingBox();
+  assert.ok(status.y + status.height <= footer.y, "pending path clears the footer");
+  await page.evaluate(() => term.follow("/w/no-tab"));
+  await page.evaluate(o => term.workspaces(o), withRemote);
+  assert.equal(await page.isVisible("#resolving"), false);
+  assert.deepEqual((await posts(page, "open")).map(m => m.ws), ["", "/w/fix-login"]);
+});
+test("host switch: an incomplete sidebar row attaches once when its session arrives", async page => {
+  await page.evaluate(o => {
+    o.trees.at(-1)._listOk = false;
+    term.workspaces(o); term.ws("/w/review");
+  }, TREES);
+  await page.click('#tree .ws:has-text("review")');
+  assert.ok(await page.isVisible("#resolving"));
+  await page.evaluate(o => term.workspaces(o), withRemote);
+  assert.deepEqual((await posts(page, "open")).slice(1).map(m => m.session), ["mc-remote"]);
+});
+test("host switch: partial suffix, duplicate session and stale session cannot guess a tab", async page => {
+  await page.evaluate(o => {
+    cur.name = "mc-remote notes";
+    term.workspaces({...o, listOk: true}); term.ws("fix-login");
+  }, localFirst);
+  assert.ok(await page.isVisible("#resolving"));
+  await page.evaluate(o => {
+    o.trees[0].resume = {session: "mc-remote"};
+    term.ws("mc-remote"); term.workspaces(o);
+  }, withRemote);
+  assert.ok(await page.isVisible("#resolving"));
+  await page.evaluate(o => { o.trees.at(-1)._stale = true; term.workspaces(o) }, withRemote);
+  assert.ok(await page.isVisible("#resolving"));
+  await page.click("#resolving button");
+  await page.evaluate(o => term.workspaces(o), withRemote);
+  assert.deepEqual((await posts(page, "open")).map(m => m.ws), [""]);
+});
+test("host switch: a native route unlocks early attachment, a bare session waits and follow creates nothing", async page => {
+  const fresh = await cold(page.context().browser(), "?host=server");
+  await fresh.evaluate(() => { term.ws("/w/review", {session: "mc-live"}); term.restore(null) });
+  assert.ok(await fresh.isVisible("#resolving"), "session without a route");
+  await fresh.evaluate(o => {
+    o.trees[0].resume = {session: "mc-remote"};
+    term.ws("mc-remote"); term.workspaces(o);
+  }, localFirst);
+  assert.ok(await fresh.isVisible("#resolving"), "bare session name can be present on both hosts");
+  await fresh.evaluate(o => { term.follow("/w/no-tab"); term.workspaces(o) }, withRemote);
+  assert.deepEqual(await posts(fresh, "open"), []);
+  await fresh.evaluate(() => term.ws("/mac/app", {session: "mc-live", _runHost: "local"}));
+  assert.deepEqual((await posts(fresh, "open")).map(m => [m.ws, m.session]), [["/mac/app", "mc-live"]]);
+  assert.deepEqual(fresh._errs, []); await fresh.close();
+});
+test("host switch: first palette tab replaces a cold handoff, a pending open survives layout restore", async page => {
+  for (const saved of [null, {tabs: [{ws: "/w/sidebar", tree: {s: "mc-saved"}}]}]) {
+    const fresh = await cold(page.context().browser());
+    await fresh.evaluate(restore => { term.ws("/w/review"); term.restore(restore) }, saved);
+    assert.ok(await fresh.isVisible("#resolving"));
+    if (!saved) await fresh.evaluate(() => term.runPaletteAction("openWsNewSet", "/w/fix-login"));
+    await fresh.evaluate(o => term.workspaces(o), withRemote);
+    assert.deepEqual((await posts(fresh, "open")).map(m => m.ws), saved ? ["/w/sidebar", "/w/review"] : ["/w/fix-login"]);
+    assert.deepEqual(fresh._errs, []); await fresh.close();
+  }
+});
 test("Chief's console that comes before the first trees waits for them, then attaches the live agent session", async page => {
   const b = page.context().browser(), fresh = await b.newPage({viewport: {width: 1200, height: 800}, colorScheme: "dark"});
   await fresh.addInitScript(() => { window.__posts = []; window.webkit = {messageHandlers: {term: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}} });
   await fresh.goto(page.url()); await fresh.waitForFunction(() => window.term);
   await fresh.evaluate(() => { term.ws("review"); term.restore({tabs: []}) });  // the app sends it before the layout
-  await fresh.evaluate(t => term.workspaces({...t, hostsPending: true}), TREES);  // the Mac's trees first (the server's still out)
+  await fresh.evaluate(t => term.workspaces(t), localFirst);  // the Mac's trees first (the server's still out)
   assert.equal(await fresh.evaluate(() => tabs.length), 0, "one host's trees: still waiting, no plain shell");
   await fresh.evaluate(() => term.ws("/w/review"));  // a second request while a host is still out: it waits too
-  assert.equal(await fresh.evaluate(() => tabs.length), 0, "a later request waits for every host as well");
+  assert.equal(await fresh.evaluate(() => tabs.length), 0, "the target is still missing");
   assert.equal((await posts(fresh, "open")).filter(o => o.session === "mc-1a2b3c4d").length, 0, "no trees yet: nothing to attach");
+  await fresh.evaluate(o => { term.ws("/w/review"); term.workspaces({...o, listOk: false}) }, TREES);
+  assert.ok(await fresh.isVisible("#resolving"), "target session listing incomplete");
   await fresh.evaluate(() => term.focus());  // the app focusing the Basement (toWorkspace): the waiting request opens the first tab
   assert.equal(await fresh.evaluate(() => tabs.length), 0, "no home shell while it waits");
   await fresh.evaluate(t => term.workspaces(t), {trees: TREES.trees.map(w => w.path === "/w/review" ? {...w, resume: {harness: "claude", session: "mc-1a2b3c4d"}} : w)});
@@ -984,15 +1097,17 @@ test("Chief's console that comes before the first trees waits for them, then att
   assert.equal((await posts(fresh, "close")).pop().keep, true, "tmux unknown: keep the agent");
   await fresh.close();
 });
-test("trees that never come: after 5 s the waiting request opens as before, once", async page => {
+test("host switch: after 5 s retry without guessing a host, then accept the live session once", async page => {
   const b = page.context().browser(), fresh = await b.newPage({viewport: {width: 1200, height: 800}, colorScheme: "dark"});
   await fresh.addInitScript(() => { window.__posts = []; window.webkit = {messageHandlers: {term: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}} });
   await fresh.goto(page.url()); await fresh.waitForFunction(() => window.term);
   await fresh.evaluate(() => { term.ws("/w/review"); term.restore({tabs: []}) });
   assert.equal(await fresh.evaluate(() => tabs.length), 0);
-  await fresh.waitForFunction(() => tabs.length > 0, null, {timeout: 8000});
-  await fresh.waitForTimeout(300);
-  assert.deepEqual(await fresh.evaluate(() => tabs.map(t => t.ws)), ["/w/review"], "its own tab, no home shell beside it");
+  await fresh.waitForFunction(() => window.__posts.some(m => m.cmd === "trees"), null, {timeout: 8000});
+  assert.equal((await posts(fresh, "open")).length, 0);
+  assert.match(await fresh.textContent("#resolving"), /review/);
+  await fresh.evaluate(o => { term.workspaces(o); term.workspaces(o) }, withRemote);
+  assert.deepEqual((await posts(fresh, "open")).map(m => [m.ws, m.session]), [["/w/review", "mc-remote"]]);
   await fresh.close();
   // a name that matches nothing, with the Basement focused while it waited: the home shell comes after, not a blank window
   const blank = await b.newPage({viewport: {width: 1200, height: 800}, colorScheme: "dark"});

@@ -299,10 +299,11 @@ button:focus-visible,.tab:focus-visible,select:focus-visible,summary:focus-visib
 #menu kbd{margin-left:auto;color:var(--faint)}
 #menu button:disabled{color:var(--faint);background:none} #menu button.danger:not(:disabled){color:var(--r)}
 /* ---- toast (§10.14): the one inverted surface; a link popover and the adopt prompt are popovers ---- */
-#toast{position:fixed;z-index:12;left:50%;bottom:16px;transform:translateX(-50%);display:flex;align-items:center;gap:12px;max-width:min(560px,calc(100vw - 32px));box-sizing:border-box;padding:4px 4px 4px 12px;border-radius:var(--r-md);background:var(--fg);color:var(--bg);box-shadow:var(--e2);font:500 var(--fs-lbl)/16px var(--font);animation:rise var(--t-base) var(--ease)}
+:is(#toast,#resolving){position:fixed;z-index:12;left:50%;bottom:16px;transform:translateX(-50%);display:flex;align-items:center;gap:12px;max-width:min(560px,calc(100vw - 32px));box-sizing:border-box;padding:4px 4px 4px 12px;border-radius:var(--r-md);background:var(--fg);color:var(--bg);box-shadow:var(--e2);font:500 var(--fs-lbl)/16px var(--font);animation:rise var(--t-base) var(--ease)}
+#resolving{bottom:64px} #resolving b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 @keyframes rise{from{opacity:0;transform:translate(-50%,8px)}}
-#toast[hidden]{display:none} #toast button{height:24px;flex-shrink:0;padding:0 8px;border:0;border-radius:var(--r-sm);background:none;color:var(--bg);font:600 var(--fs-lbl)/16px var(--font)} #toast button:hover{background:color-mix(in srgb,var(--bg) 16%,transparent)} #toast button[hidden]{display:none}
-#toast .tx{display:flex;flex-direction:column;min-width:0} #toast .tx b{font-weight:500} #toast small{opacity:.72;font:400 var(--fs-cap)/14px var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap} #toast small:empty{display:none}
+:is(#toast,#resolving)[hidden]{display:none} :is(#toast,#resolving) button{height:24px;flex-shrink:0;padding:0 8px;border:0;border-radius:var(--r-sm);background:none;color:var(--bg);font:600 var(--fs-lbl)/16px var(--font)} :is(#toast,#resolving) button:hover{background:color-mix(in srgb,var(--bg) 16%,transparent)} :is(#toast,#resolving) button[hidden]{display:none}
+:is(#toast,#resolving) .tx{display:flex;flex-direction:column;min-width:0} :is(#toast,#resolving) .tx b{font-weight:500} :is(#toast,#resolving) small{opacity:.72;font:400 var(--fs-cap)/14px var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap} :is(#toast,#resolving) small:empty{display:none}
 #adopt{position:fixed;z-index:12;top:52px;right:12px;display:flex;flex-direction:column;gap:8px;width:240px;padding:12px;box-sizing:border-box;border-radius:var(--r-lg);background:var(--raised);color:var(--fg);box-shadow:var(--e2);font:400 var(--fs-body)/19px var(--font)}
 #adopt[hidden]{display:none} #adopt .dots{display:flex;gap:4px} #adopt i{width:12px;height:12px;border-radius:var(--r-full);box-shadow:0 0 0 1px var(--hair)} #adopt .btns{display:flex;gap:8px}
 #adopt button{flex:1;height:28px;border:0;border-radius:var(--r-sm);font:500 var(--fs-lbl)/16px var(--font);background:var(--fill);color:var(--fg)} #adopt button:hover{background:var(--fill-h)}
@@ -519,7 +520,7 @@ button:focus-visible,.tab:focus-visible,select:focus-visible,summary:focus-visib
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:1ms!important;animation-iteration-count:1!important;transition-duration:1ms!important}
   .spin,svg[data-icon="working"],#shead .ib[aria-busy=true] svg,#bfoot .rescan.on svg,#card .mg.st svg{animation:none!important}
-  #menu,#card,#dlg form,#toast{animation:fade 150ms ease!important}
+  #menu,#card,#dlg form,:is(#toast,#resolving){animation:fade 150ms ease!important}
 }
 @keyframes fade{from{opacity:0}}
 </style>
@@ -914,7 +915,7 @@ const GLDiff = (() => {
 <div id="tree" role="tree"></div><div id="sfoot" role="group" aria-label="Workspaces by state"></div></nav><div id="lnk" role="toolbar" aria-label="Link" hidden><span id="lnkDest"></span><button type="button" id="lnkOpen">Open ↗</button><button type="button" id="lnkCopy">Copy</button></div><div id="sdv" role="separator" aria-orientation="vertical"></div>
 <div id="main"><div id="bar"><div id="tabs" role="tablist"></div><div class="tools" id="tools"></div></div>
 <div id="work"><div id="stage"><div id="drop" aria-hidden="true"></div><div id="find" role="search" hidden><input id="fq" placeholder="Find" aria-label="Find" spellcheck="false" autocomplete="off"><span id="fn"></span><button type="button" id="fhist" title="Search full tmux history  ⌥↵" aria-label="Search full tmux history">History</button><button type="button" id="fprev" title="Newer  ⇧↵" aria-label="Newer match">↑</button><button type="button" id="fnext" title="Older  ↵" aria-label="Older match">↓</button><button type="button" id="fx" title="Close  esc" aria-label="Close find">✕</button></div><div id="fres" role="region" aria-label="History matches" hidden></div><div id="cmode" role="status" hidden><b>Copy</b><span>hjkl move · v/V select · y yank · / find · Esc exit</span></div></div><aside id="preview" aria-label="App preview" hidden></aside></div><div id="bfoot" role="contentinfo" aria-label="Status"></div></div>
-<div id="adopt" role="dialog" aria-label="Adopt this repo's colors" hidden></div><div id="toast" role="status" hidden><span class="tx"><b></b><small></small></span><button type="button">Undo</button></div><div id="card" role="dialog" hidden></div><div id="menu" role="menu" hidden></div><div id="dlg" hidden></div>
+<div id="adopt" role="dialog" aria-label="Adopt this repo's colors" hidden></div><div id="resolving" role="status" hidden><span class="tx"><b>Looking for workspace…</b><small></small></span><button type="button">Cancel</button></div><div id="toast" role="status" hidden><span class="tx"><b></b><small></small></span><button type="button">Undo</button></div><div id="card" role="dialog" hidden></div><div id="menu" role="menu" hidden></div><div id="dlg" hidden></div>
 <div id="pal" hidden><div class="pbox" role="dialog" aria-label="Jump"><div class="hd"><span id="pmode" class="mode" hidden>Actions</span><input id="pq" aria-label="Jump to" role="combobox" aria-controls="pres" aria-expanded="true" autocomplete="off" spellcheck="false"><div id="pscope" class="scope" role="tablist" aria-label="Scope"></div><span id="phint" class="hint" hidden>⌫ back to Jump</span></div><div class="bd"><div id="pres" role="listbox" aria-label="Results"></div><div id="pv"></div></div><div id="pft" class="ft"></div></div></div>
 <script>
 "use strict";
@@ -1089,7 +1090,7 @@ function newPane(tab, cmd, session = sid(), from){  // from: the pane whose live
   t.loadAddon(fit);
   const p = {id, session, t, fit, box, head, tab, title: "", bell: false, dec: new TextDecoder()};
   panes.set(id, p); (tab._panes ||= []).push(p); box._p = p;
-  box.addEventListener("mousedown", () => { if (p.tab.focus !== p) focusPane(p) });
+  box.addEventListener("mousedown", () => { cancelOpen(); if (p.tab.focus !== p) focusPane(p) });
   head.addEventListener("mousedown", e => paneDrag(e, p));  // a split pane by its header to the strip: its own tab again
   return {p, mount(){
     t.open(host); ownBlocks(t); edgeScroll(t); dragCursor(p); fit.fit(); fit.observeResize(); idleOffscreen(p, host); if (tab.r.hidden) drawLoop(p, false);  // the app's split into a tab not on screen
@@ -1578,9 +1579,10 @@ function dropTab(tab){
   if (!tabs.length) { cur = null; render(); return post({cmd: "hide"}) }  // the last tab: the window goes; T brings a new shell
   // the closed tab's workspace keeps the focus while it has tabs; else the tab you used last
   const last = a => a.sort((a, b) => b.used - a.used)[0];
-  if (tab === cur) show(last(setTabs(tab)) || wsTabs(tab.ws).sort((a, b) => b.used - a.used)[0] || [...tabs].sort((a, b) => b.used - a.used)[0]); else render();
+  if (tab === cur) show(last(setTabs(tab)) || wsTabs(tab.ws).sort((a, b) => b.used - a.used)[0] || [...tabs].sort((a, b) => b.used - a.used)[0], false, false); else render();
 }
 function focusPane(p){
+  cancelOpen();
   if (!panes.has(p.id)) return;
   if (cm.on && cm.p !== p) exitCopyMode();
   if (p.tab.focus !== p) dropKept(p.tab.focus);
@@ -1597,6 +1599,7 @@ const histNext = d => [...(d < 0 ? hist.back : hist.fwd)].reverse().find(t => t 
 function histGo(d){
   const [from, to] = d < 0 ? [hist.back, hist.fwd] : [hist.fwd, hist.back], t = histNext(d);
   if (!t) return false;
+  cancelOpen();
   from.length = from.lastIndexOf(t);  // past it: the one you're on (closing it can leave it there)
   if (cur && tabs.includes(cur)) histPush(to, cur);
   hist.nav = true;
@@ -1621,7 +1624,8 @@ function inSight(tab){
   paneOf(tab).forEach(p => { p.box.classList.toggle("on", p === tab.focus); drawLoop(p, !tab.r.hidden && (!z || p === tab.focus)) });
 }
 function histDrop(tab){ for (const a of [hist.back, hist.fwd]) a.splice(0, a.length, ...a.filter(t => t !== tab)) }  // a closed tab leaves both lists
-function show(tab, fitted = false){
+function show(tab, fitted = false, navigate = !hist.nav){
+  if (navigate) cancelOpen();
   if (tab !== cur) { $("find").hidden = true; $("fres").hidden = true; if (cm.on) exitCopyMode(); dropKept(cur?.focus) }
   const prevWs = curWs;
   if (tab !== cur && cur && !hist.nav && tabs.includes(cur)) { histPush(hist.back, cur); hist.back.splice(0, hist.back.length - HIST_MAX); hist.fwd.length = 0 }  // a visit: you can come back to where you were; the redo list goes, as in a browser
@@ -2300,7 +2304,7 @@ function buildTab(x, i, prev){
     if (to !== undefined) { e.preventDefault(); all.forEach(t => t.tabIndex = -1); all[to].tabIndex = 0; all[to].focus() }
     else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); show(x) }
   };
-  b.onclick = () => x !== cur && show(x);
+  b.onclick = () => x === cur ? cancelOpen() : show(x);
   b.onmousedown = e => tabDrag(e, x);
   b.ondblclick = e => { if (e.target.closest(".ib")) return; rename(x) };
   b.oncontextmenu = e => { e.preventDefault(); menu(e, x) };
@@ -3067,7 +3071,7 @@ const acctHome = () => acct()?.dir || (typeof acctCfg.host === "string" && HOMES
 // (its main checkout, read by dash.py trees) can name its project too, so a teammate's clone lands in the same one. A window shows all,
 // or ONLY these ids ("" is No Man's Land: in no project). A window of one project is that project's account: its file's look, host and hosts.
 const NML = "No Man's Land";
-let waitTrees = [], waitT = 0, listOk = true, hostsPending = false, focusWait = false, treesSeen = new Set();  // the app's [ws, r] that came before every host's trees; trees' listing complete (tmux and every ADE); a host's first trees still out
+let listOk = true, hostsPending = false, stale = false, treesSeen = new Set();
 let projects = [], allP = [], treesIn = false;  // yours; yours merged with the repos' files (what everything else reads)
 const pid = n => "p" + n.toLowerCase().replace(/\W+/g, "_").slice(0, 40);
 const acct = () => activeOnly()?.length === 1 ? allP.find(p => p.id === activeOnly()[0]) : null;
@@ -3134,7 +3138,7 @@ const latestTab = f => tabs.filter(f).sort((a, b) => b.used - a.used)[0];
 // Connect), else a tab of that worktree running that harness, else the harness continuing its last session there.
 function resumeWs(ws, r){
   if (!r || typeof r !== "object" || !ws.startsWith("/")) return false;
-  const s = SESSION_OK(r.session) ? r.session : "", t = s && latestTab(t => paneOf(t).some(p => p.session === s));
+  const s = SESSION_OK(r.session) ? r.session : "", t = s && latestTab(t => t.ws === ws && paneOf(t).some(p => p.session === s));
   if (t) return show(t), true;
   if (s) return newTab(ws, undefined, false, s), true;
   if (r.sessionId !== undefined && r.sessionId !== "") {
@@ -3150,29 +3154,81 @@ function resumeWs(ws, r){
   newTab(ws, BIN_OK(r.bin) ? RESUME[r.harness].replace(/^\S+/, r.bin) : RESUME[r.harness]);
   return cur.resumed = {h: r.harness, at: Date.now()}, true;
 }
-function openWs(ws, r, app, waited){  // app: the app asked (Chief's console, a Basement button): a live agent session first, after every host's trees
-  if (resumeWs(ws, r)) return;
-  // Chief's [console: …]: a tmux session, a worktree (path or its last part) or a tab's name; else that worktree's latest tab
-  const latest = latestTab, explicit = ws === "" || ws.startsWith("/") || ws.startsWith("@"), q = ws.toLowerCase();
-  const t = latest(t => paneOf(t).some(p => p.session === ws));
-  if (t) return show(t);
-  const tails = trees.filter(w => w.path.endsWith("/" + ws)), one = tails.length === 1 ? tails[0] : null;  // two "…/api": not a guess
-  const byName = SESSION_OK(ws) && trees.find(w => w.agentSessions?.includes(ws));  // a second agent in a worktree, by its session
-  const live = app && (byName ? {path: byName.path, resume: {session: ws}}
-    : trees.find(w => SESSION_OK(w.resume?.session) && (w.resume.session === ws || w.path === ws))
-    || (SESSION_OK(one?.resume?.session) ? one : null));  // a click in the page keeps going to your own tabs
-  if (live) {
-    const existing = latest(t => paneOf(t).some(p => p.session === live.resume.session));
-    if (existing) return show(existing);
-    newTab(live.path, undefined, false, live.resume.session); cur.focus.keep = true; return }
-  if (app && !waited && (!treesIn || hostsPending)) { waitTrees.push([ws, r]); waitT ||= setTimeout(openWaiting, 5000); return }  // a cold start: the live sessions come with every host's trees (5 s at most)
-  const other = explicit ? latest(t => t.ws === ws)
-    : latest(t => t.ws === ws) || latest(t => t.ws && t.ws.endsWith("/" + ws))
-      || (q && latest(t => (t.name || "").toLowerCase().includes(q)));
-  if (other) return show(other);
-  if (explicit) newTab(ws) }
-function openWaiting(){ clearTimeout(waitT); waitT = 0; const w = waitTrees.splice(0); w.forEach(([ws, r]) => openWs(ws, r, true, true)); if (w.length) firstShell()
-  if (focusWait && !tabs.length) newTab(acctHome()); focusWait = false }  // a focus that waited on them, and they opened nothing
+// One navigation per window, including the handoff before restore. A retry asks for fresh
+// listings only. It never opens a shell or captures a destination that could become obsolete.
+let retryOpen = 0;
+function cancelOpen(){
+  pendingFollow = null;
+  if (!pendingWs) return;
+  pendingWs = null; clearInterval(retryOpen); retryOpen = 0;
+  $("resolving").hidden = true;
+}
+$("resolving").querySelector("button").onclick = () => { cancelOpen(); firstShell(); cur?.focus.t.focus() };
+function openWs(ws, r, app){
+  cancelOpen();
+  if (!app) {
+    const tab = latestTab(t => t.ws === ws);
+    if (tab) return show(tab);
+    // Sidebar folders and host homes are direct shell destinations.
+    if (HOMES.includes(ws) || allP.some(p => p.dirs.includes(ws) && !wsInfo(ws))) return newTab(ws);
+  }
+  pendingWs = {ws, r};
+  if (restored) openWaiting();
+}
+function openWaiting(){
+  if (!pendingWs || !restored) return;
+  if (resolveOpen(pendingWs)) return cancelOpen();
+  if (retryOpen) return;
+  const status = $("resolving");
+  const label = status.querySelector("small");
+  status.querySelector("b").textContent = "Looking for " + wsName(pendingWs.ws) + "…";
+  label.textContent = status.title = pendingWs.ws;
+  status.hidden = false;
+  retryOpen = setInterval(() => post({cmd: "trees"}), 5000);
+}
+function resolveOpen({ws, r}){
+  const tab = latestTab(t => t.ws === ws);
+  if (!ws || ws.startsWith("@")) { if (tab) show(tab); else newTab(ws); return true }
+  const path = ws.startsWith("/"), session = SESSION_OK(ws);
+  // A short name cannot identify a host until the other listings are in. A tmux
+  // name is exact, but may exist on two hosts. Never fall through to a fuzzy tab.
+  let row = wsInfo(ws);
+  if (session) {
+    const open = tabs.filter(t => paneOf(t).some(p => p.session === ws));
+    const rows = trees.filter(w => w.agentSessions?.includes(ws) || w.resume?.session === ws);
+    if (new Set([...open.map(t => t.ws), ...rows.map(w => w.path)]).size > 1) return false;
+    if (open.length) return show(latestTab(t => open.includes(t))), true;
+    row = rows[0];
+    if (!row || hostsPending) return false;
+  } else if (!path) {
+    if (!treesIn || hostsPending || !listOk) return false;
+    const matches = trees.filter(w => w.path.endsWith("/" + ws));
+    if (matches.length > 1) return false;
+    row = matches[0];
+    if (!row) {
+      const other = latestTab(t => t.ws?.endsWith("/" + ws)) || latestTab(t => t.name.toLowerCase().includes(ws.toLowerCase()));
+      if (other) show(other);
+      return true;  // unknown Chief command: usual first shell
+    }
+  }
+  // A live handoff may precede trees. On a dual-host install only a native snapshot
+  // or a native listing identifies its host. The page never chooses the bridge host.
+  const routed = row ? !row._ambiguous && row.nativeHost !== false : HOST === "local" || !!r?._runHost;
+  if (routed && (SESSION_OK(r?.session) || r?.sessionId) && resumeWs(ws, r)) return true;
+  const current = row && routed && !row._stale && !stale;
+  const live = session ? ws : row?.resume?.session;
+  if (current && SESSION_OK(live)) {
+    const existing = latestTab(t => t.ws === row.path && paneOf(t).some(p => p.session === live));
+    if (existing) return show(existing), true;
+    newTab(row.path, undefined, false, live); cur.focus.keep = true; return true;
+  }
+  const complete = current && (row._listOk ?? listOk);
+  if (complete && resumeWs(ws, r)) return true;
+  const existing = tab || (row && latestTab(t => t.ws === row.path));
+  if (existing) return show(existing), true;
+  if (!complete) return false;
+  newTab(row.path); return true;
+}
 // status glyphs: brand/icons names (DESIGN.md §9.4)
 const G16_CACHE = new Map();
 const g16 = (name, cls = "", label = "", w = 12) => {
@@ -3454,7 +3510,7 @@ function renderSide(){
   const tmRow = (x, cls) => {
     const r = el("div", "tm" + (x === cur ? " on" : "") + cls); r.setAttribute("role", "treeitem"); r.dataset.k = "t" + x.key; r.setAttribute("aria-selected", x === cur);
     r.insertAdjacentHTML("beforeend", x.auto ? I.bolt(12) : paneIcon(x.focus, 12));
-    r.onclick = () => x !== cur && show(x); r.oncontextmenu = e => { e.preventDefault(); menu(e, x, true) };  // the current one: no re-render or refocus, so a double-click lands and its field keeps focus
+    r.onclick = () => x === cur ? cancelOpen() : show(x); r.oncontextmenu = e => { e.preventDefault(); menu(e, x, true) };  // the current one: no re-render or refocus, so a double-click lands and its field keeps focus
     if (editing === x && editSide) { nameField(x, r); return r }
     const n = el("span", "wn"); n.textContent = shown(tabName(x)); r.append(n); r.title = "Double-click to rename";
     if (x !== cur && paneOf(x).some(p => p.bell)) r.insertAdjacentHTML("beforeend", I.bell(12));
@@ -4024,7 +4080,7 @@ let firstWait = false, pendingWs = null, pendingFollow = null, onScreen = false;
 function drawn(hasSplits = false){ const go = () => { if (!onScreen) { onScreen = true; post({cmd: "painted"}) } };
   if (hasSplits) setTimeout(() => requestAnimationFrame(go), 90); else requestAnimationFrame(() => requestAnimationFrame(go));
   setTimeout(go, 250) }  // after refit's 80 ms fit when split, else double-rAF; 250 ms fallback if frames are held back
-const firstShell = () => { if (waitTrees.length) return; if (firstWait && !tabs.length) newTab(acctHome()); firstWait = false };  // a waiting request opens the first tab
+const firstShell = () => { if (pendingWs) return; if (firstWait && !tabs.length) newTab(acctHome()); firstWait = false };  // a waiting request opens the first tab
 function restore(st){
   const hasSplits = (st?.tabs || []).some(t => t?.tree && !t.tree.s);
   drawn(hasSplits);  // after this task: the frame with the restored tabs
@@ -4057,9 +4113,9 @@ function restore(st){
   const follow = pendingFollow; pendingFollow = null;  // a plain switch down before the layout came: its tab, if it has one, over the saved one
   // a Basement button's worktree (the app sends it before the layout): the restored layout is what's saved, so its tab saves;
   // a name that matches nothing (Chief's [console: …]) falls through to the usual first tab
-  if (pendingWs) { const [w, r] = pendingWs; pendingWs = null; lastSaved = snap(); openWs(w, r, true); if (waitTrees.length && !tabs.length) { firstWait = true; return } if (cur) { if (lastPanes) { syncPanes(lastPanes); render() } return } }
+  if (pendingWs) { lastSaved = snap(); openWaiting(); if (pendingWs && !tabs.length) { firstWait = true; return } if (cur) { if (lastPanes) { syncPanes(lastPanes); render() } return } }
   if (!tabs.length) { firstWait = true; return treesIn || ONLY?.length !== 1 || Object.keys(acctCfg).length || acct()?.dir ? firstShell() : setTimeout(firstShell, 5000) }  // a new project window waits (a bit) for its host
-  const saved = tabs[st.cur] || tabs[0]; show(!follow || saved.ws === follow ? saved : latestTab(t => t.ws === follow) || saved);
+  const saved = tabs[st.cur] || tabs[0]; show(!follow || saved.ws === follow ? saved : latestTab(t => t.ws === follow) || saved, false, false);
   tabs.filter(x => paneOf(x).length > 1).forEach(refit);
   lastSaved = snap();  // what was just restored is what's saved
   if (lastPanes) { syncPanes(lastPanes); render() }
@@ -5214,13 +5270,15 @@ window.term = {
     scanFoot.rescanErr = code === 255 ? {msg: "host unreachable", fix: "check SSH connection, then ↻", ts: Math.floor(Date.now() / 1000 - scanFoot.skew)} : null; foot() },
   localName: v => { LOCALNAME = v || "Local"; render() },
   opens: (v, cut) => { if ((v === "basement") === document.body.classList.contains("noside")) toggleSide(cut === true || !onScreen) },  // Settings → Terminal → App opens to; a cut before the window shows (cut: the app has it out of sight)
-  ws: (path, r) => { if (typeof path !== "string") return; if (restored) openWs(path, r, true); else pendingWs = [path, r] },  // Greenlight's Basement button: its last agent (resumeWs), else that worktree's latest tab, or a new shell in it
+  ws: (path, r) => { if (typeof path !== "string") return; openWs(path, r, true) },  // Greenlight's Basement button: its last agent (resumeWs), else that worktree's latest tab, or a new shell in it
   font: f => { if (typeof f !== "string" || !/^[\w .+-]{1,60}$/.test(f) || f === FONT) return; FONT = f; footFitW = -1; panes.forEach(p => { p.t.options.fontFamily = fontStack(); fitFont(p) }) },  // Settings › Code font, live
   asked: names => { ASKED = new Set(Array.isArray(names) ? names.filter(n => typeof n === "string") : []); render() },  // greenlight's questions' workspaces (the app's bell)
   accent: a => { if (typeof a === "string" && /^[a-z]{1,20}$/.test(a)) document.documentElement.dataset.accent = a },  // Settings › Accent, live (the tokens' data-accent sets)
   showPane: (id, ws, session) => { const p = panes.get(id); if (!p || (ws && p.tab.ws !== ws) || (session && p.session !== session)) return false; focusPane(p); return true },  // a ping's banner, clicked; gone (or a reloaded page's new pane by that id): false, the app follows its workspace
   follow: path => {  // a plain switch down (⌘⇧T, the orb, the floor bar): Center's workspace, only if it has a tab here; never a new one
     if (typeof path !== "string" || !path) return false;
+    if (pendingWs) firstWait = false;
+    cancelOpen();
     if (!restored) { pendingFollow = path; return false }  // the layout isn't in yet: restore shows its tab
     if (cur?.ws === path) return true;
     const t = latestTab(t => t.ws === path); if (!t) return false;
@@ -5288,7 +5346,7 @@ window.term = {
     if (x.autoBusy) { x.autoBusy = false; if (name && !x.manual) x.name = name } else { x.naming = false; if (name) { x.name = name; x.manual = false; x.sig = sigOf(x) } }
     render();
   },
-  focus: () => { if (!ready || !restored || editing || !$("find").hidden || !$("dlg").hidden || !$("pal").hidden || !$("adopt").hidden || !$("menu").hidden) return; if (!tabs.length) { if (waitTrees.length) focusWait = true; else newTab(acctHome()) } else cur.focus.t.focus() },  // a waiting request opens the first tab; never steal focus from open Find/dialogs/rename
+  focus: () => { if (!ready || !restored || editing || !$("find").hidden || !$("dlg").hidden || !$("pal").hidden || !$("adopt").hidden || !$("menu").hidden) return; if (!tabs.length) { if (!pendingWs) newTab(acctHome()) } else cur.focus.t.focus() },  // a waiting request opens the first tab; never steal focus from open Find/dialogs/rename
   restore,
   bootstrap: cfg => {
     if (!cfg || typeof cfg !== "object") return;
@@ -5319,13 +5377,13 @@ window.term = {
   projects: o => { projects = Array.isArray(o) ? o.filter(p => p && typeof p.id === "string" && p.id && Array.isArray(p.repos) && Array.isArray(p.dirs)) : [];
     merge(); setTitle(); render(); if (!$("pal").hidden) palRender() },
   // the window is closing for good: every pane's tmux session, for the app to end; nothing is saved after
-  closeAll: () => { restored = false; pendingFollow = null; clearTimeout(saveT); clearTimeout(waitT); waitT = 0; waitTrees.length = 0; focusWait = false; clearTimeout(focusWsT); focusWsT = 0; lastFocusWs = null; const out = [...panes.values()].map(p => ({session: p.session, ws: p.tab.ws, ...keeps(p) ? {keep: true} : {}}));
+  closeAll: () => { restored = false; cancelOpen(); firstWait = false; clearTimeout(saveT); clearTimeout(focusWsT); focusWsT = 0; lastFocusWs = null; const out = [...panes.values()].map(p => ({session: p.session, ws: p.tab.ws, ...keeps(p) ? {keep: true} : {}}));
     panes.forEach(p => { clearTimeout(p.scanT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); p.t.dispose?.() }); panes.clear(); pinged.clear(); lastPanes = null; pendingPaneEvents = [];
     tabs.forEach(t => { clearTimeout(t.quiet); clearTimeout(t.retry); t.r.remove() }); tabs.length = 0; cur = null; hist.back.length = hist.fwd.length = 0; lastScrollTab = lastScrollWs = null; return out },
   workspaces: o => {
     basementFoot(o?.usage); const hmChanged = o?.hostMetrics ? applyHostMetrics(o.hostMetrics, false) : false;
     const rev = Number.isInteger(o?.rev) ? o.rev : null;
-    const sameRev = rev !== null && rev === lastWsRev && treesIn && !o?.hostsPending && !hostsPending && !made.size && !o?.pane_events?.length && !o?.panes && (o?.listOk !== false) === listOk;
+    const sameRev = !pendingWs && stale === (o?._stale === true) && rev !== null && rev === lastWsRev && treesIn && !o?.hostsPending && !hostsPending && !made.size && !o?.pane_events?.length && !o?.panes && (o?.listOk !== false) === listOk;
     Object.assign(scanFoot, {at: Date.now(), scanned: +o?.scanned || 0, err: o?.scan_error || null}, +o?.ts ? {skew: Date.now() / 1000 - o.ts} : {});
     if (sameRev) {
       refreshing(false);
@@ -5337,7 +5395,7 @@ window.term = {
       return;
     }
     lastWsRev = rev;
-    trees = o?.trees || [];
+    stale = o?._stale === true; trees = o?.trees || [];
     treesByPath = new Map(); sharedBranches.clear();
     const firstHost = new Map();
     for (const w of trees) {
@@ -5348,7 +5406,7 @@ window.term = {
       else if (firstHost.get(key) !== w._runHost) sharedBranches.add(key);
     }
     if (Array.isArray(o?.agents) && o.agents[0]) defAgent = normAgent(o.agents[0]); treesIn = true; listOk = o?.listOk !== false; hostsPending = o?.hostsPending === true; trees.forEach(w => treesSeen.add(w.path)); refreshing(false); dropGone();
-    const was = JSON.stringify(acctCfg); merge(); if (!hostsPending) openWaiting(); firstShell();  // a host's first trees still out: the 5 s fallback
+    const was = JSON.stringify(acctCfg); merge(); openWaiting(); firstShell();
     if (JSON.stringify(acctCfg) !== was) { paint(); save() }
     for (const ws of made.keys()) if (wsInfo(ws)) { made.delete(ws); reveal(ws); save() }  // its real row: maybe another section than the bare one
     syncPanes(o?.panes);
