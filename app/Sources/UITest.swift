@@ -460,6 +460,7 @@ final class UITestServer {
                     "inboxOpen": app.greenlight.inboxOpen,
                     "inboxConfirm": app.greenlight.inboxConfirm,
                     "waitingCount": app.greenlight.waiting.count,
+                    "chatQuestions": app.greenlight.questions.filter { !$0.ping }.map { ["text": $0.text, "answer": $0.answer ?? ""] },
                     // the inbox's questions (key, asking host, auto answer, answer) and its keyboard controls (InboxOverlay~n)
                     "inbox": app.greenlight.questions.filter(\.ping).map { ["key": $0.key ?? "", "host": app.greenlight.askedOn($0),
                                                                         "auto": $0.auto ?? "", "answer": $0.answer ?? ""] },

@@ -224,6 +224,8 @@ def _install_stub_harnesses(bindir: Path):
         "  *' stream-json '*)\n"
         "    BODY=$(cat 2>/dev/null || true); D=''\n"
         "    case \"$BODY\" in\n"  # a prompt asking for a table gets one (the chat canvas, #208)
+        "      *uitest-chat-question-one*) R='First run?\\nOptions: yes | no' ;;\n"
+        "      *uitest-chat-question-two*) R='Second run?\\nOptions: yes | no' ;;\n"
         "      *uitest-table*) R='Stub Chief reply with a table.\\n\\n| MR | CI |\\n|---|---|\\n| !12 | passed |\\n| !13 | failed |' ;;\n"
         "      *'no longer waiting on them'*) R='Stub Chief: it moved on. Nothing else is blocked.' ;;\n"  # Core.carryOn's turn
         "      *'they approved what your last turn was denied'*) i=0; while [ ! -e \"${0%/*}/approved\" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; R='Stub Chief: ran it.' ;;\n"  # Approve & run's turn: runs until the test touches bin/approved (30 s cap)

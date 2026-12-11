@@ -250,10 +250,10 @@ struct AnswerChip: View {
                 if likely { Image(ds: "check", size: iconSize(DS.TypeRole.caption.size), medium: true) }
                 Text(title)
             }
-        }.buttonStyle(.plain).font(sys(size: DS.TypeRole.label.size, weight: likely ? .semibold : .regular))
             .padding(.horizontal, DS.Space.s8).frame(minHeight: DS.Layout.controlHeightMd)  // a secondary button (§10.2): the suggested one says so with a check and weight
             .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(Color(hover.on ? DS.Palette.elementActive : DS.Palette.elementHover, dark: isDark)))  // one step up: the popover is bg.raised, which is element.rest in dark
-            .contentShape(Rectangle()).onHover { hover.on = $0 }
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain).font(sys(size: DS.TypeRole.label.size, weight: likely ? .semibold : .regular)).onHover { hover.on = $0 }
             .accessibilityLabel(likely ? "\(title), suggested" : title)
     }
 }

@@ -166,12 +166,29 @@ def test_menubar_chat_questions_and_multi_window_isolation(decisions_env):
     r = decisions.load()[-1]
     assert (r["via"], r["kind"], r["workspace"], r["options"]) == ("chat", "merge", "fix-002", ["merge", "hold"]), r
 
-    decisions.said("Sorry, I meant fix-001. Merge it?" + OPTS)  # asked again in other words: the first is superseded
-    decisions.heard("merge")
+    decisions.said("Sorry, I meant fix-001. Merge it?" + OPTS)
+    decisions.heard("merge")  # an unqualified answer goes to the latest question
     a, b = decisions.load()[-2:]
-    assert a["closed"] == "superseded"
+    assert a["closed"] is None and a["answer"] is None
     assert (b["answer"], b["choice"], b["answer_via"], b["workspace"]) == ("merge", 0, "chat", "fix-001")
-    assert decisions.heard("thanks") is None  # nothing open any more
+    assert decisions.heard(f'(Replying to your chat question #1: "{a["question"]}")\nhold')["id"] == a["id"]
+    assert decisions.heard("thanks") is None
+
+    first = decisions.said("Ship fix-001?" + OPTS)
+    second = decisions.said("Ship fix-002?" + OPTS)
+    first_text = next(r["question"] for r in decisions.load() if r["id"] == first)
+    assert decisions.heard(f'(Replying to your chat question #1: "{first_text}")\nhold')["id"] == first
+    assert next(r for r in decisions.load() if r["id"] == second)["answer"] is None
+    assert decisions.heard("merge")["id"] == second
+
+    same_old = decisions.said("Which run?\nOptions: first | second")
+    same_new = decisions.said("Which run?\nOptions: first | second")
+    assert decisions.heard('(Replying to your chat question #2: "Which run?")\nsecond')["id"] == same_new
+    assert next(r for r in decisions.load() if r["id"] == same_old)["answer"] is None
+    assert decisions.heard('(Replying to your chat question #1: "Which run?")\nfirst')["id"] == same_old
+
+    spoken = decisions.said("Speak or type?\nOptions: speak | type")
+    assert decisions.heard('(Voice mode: answer aloud.)\n(Replying to your chat question #1: "Speak or type?")\nspeak')["id"] == spoken
 
     decisions.said("Park it?\nOptions: park | keep")
     decisions.forget_chat()  # Clear in the app

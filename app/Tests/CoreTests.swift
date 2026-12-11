@@ -1192,10 +1192,14 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.send("Check ws1")
     let chatMsg = mainC.msgs.last
     let matchedQ = chatMsg.flatMap { mainC.question(for: $0) }
+    let askingHost = mainC.chatHost
+    mainC.chatHost = "another-host"
+    let keptAskingHost = matchedQ.map { mainC.askedOn($0) == askingHost } == true
+    mainC.chatHost = askingHost
     mainC.compact()
     let compactMsg = mainC.msgs.last?.text ?? ""
     check("core: chat streaming handles all event kinds, options, context meter, and compact",
-          chatMsg?.text == "Done." && chatMsg?.options == ["yes", "no"] && matchedQ != nil
+          chatMsg?.text == "Done." && chatMsg?.options == ["yes", "no"] && keptAskingHost
           && mainC.context == 1200 && mainC.window == 200000 && compactMsg.contains("Compacted"))
 
     let waitingBeforeExpired = mainC.waiting.count
@@ -1468,6 +1472,35 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.reply(to: "Merge it?\n\n- CI green", "actually hold", questionID: splitQ.id, freeform: true)  // already answered: freeform falls back to send, never expires
     check("core: freeform notification reply closes a reordered [screen] chat Question by questionID and falls back once answered",
           splitAnswered && !(mainC.msgs.last?.text.contains("no longer open") == true))
+    mainC.questions = []
+    let older = Question(text: "Ship the first run?", options: ["yes", "no"], ping: false)
+    let newer = Question(text: "Ship the second run?", options: ["yes", "no"], ping: false)
+    mainC.questions.append(contentsOf: [older, newer])
+    let olderMsg = Msg(.greenlight, older.text); olderMsg.options = older.options
+    let newerMsg = Msg(.greenlight, newer.text); newerMsg.options = newer.options
+    mainC.msgs.append(contentsOf: [olderMsg, newerMsg])
+    responder = { r, _, _ in r.contains("chat.py send") ? ([#"{"e":"done","ok":true,"text":"Done."}"#], 0) : ([], 0) }
+    mainC.choose(olderMsg, "no")
+    let onlyOlderAnswered = mainC.questions.first { $0.id == older.id }?.answer == "no"
+        && mainC.questions.first { $0.id == newer.id }?.answer == nil
+    let olderSent = sshLog.last { $0.remote.contains("chat.py send") }?.stdin.contains("(Replying to your chat question #1: \"Ship the first run?\")\nno") == true
+    mainC.choose(newerMsg, "yes")
+    let newerAnswered = mainC.questions.first { $0.id == newer.id }?.answer == "yes"
+    check("core: each pending chat card answers only its own question and names it for Chief",
+          onlyOlderAnswered && olderSent && newerAnswered
+          && sshLog.last { $0.remote.contains("chat.py send") }?.stdin.contains("(Replying to your chat question #1: \"Ship the second run?\")\nyes") == true)
+    mainC.questions = []
+    let sameOld = Question(text: "Which run?", options: ["first", "second"], ping: false)
+    let sameNew = Question(text: "Which run?", options: ["first", "second"], ping: false)
+    mainC.questions.append(contentsOf: [sameOld, sameNew])
+    let sameOldMsg = Msg(.greenlight, sameOld.text); sameOldMsg.options = sameOld.options
+    let sameNewMsg = Msg(.greenlight, sameNew.text); sameNewMsg.options = sameNew.options
+    mainC.msgs.append(contentsOf: [sameOldMsg, sameNewMsg])
+    let mappedDistinctly = mainC.question(for: sameOldMsg)?.id == sameOld.id && mainC.question(for: sameNewMsg)?.id == sameNew.id
+    mainC.choose(sameNewMsg, "second")
+    let sameNewSent = sshLog.last { $0.remote.contains("chat.py send") }?.stdin.contains("(Replying to your chat question #2: \"Which run?\")\nsecond") == true
+    check("core: identically worded cards map to separate records and the chosen occurrence reaches Chief",
+          mappedDistinctly && sameNewSent && mainC.questions.first { $0.id == sameOld.id }?.answer == nil)
     let msgWithOpts = Msg(.greenlight, "Pick one"); msgWithOpts.options = ["a", "b"]
     mainC.msgs.append(msgWithOpts)
     mainC.choose(msgWithOpts, "a")
@@ -1666,7 +1699,8 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         xhSends.removeAll()
         if let m = followMsg { xh.choose(m, "merge") }
         let followRouted = followMsg?.host == "srv" && followQ?.host == "srv" && followQ?.ping == false
-            && xhSends.count == 1 && xhSends[0].host == "srv" && xhSends[0].stdin == "merge"
+            && xhSends.count == 1 && xhSends[0].host == "srv"
+            && xhSends[0].stdin == "(Replying to your chat question #1: \"Merge #42 too?\")\nmerge"
             && xh.questions.first { $0.id == localChatQ.id }?.answer == nil
 
         // Cross-host [chat: reset] does not clear chatHost

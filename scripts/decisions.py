@@ -179,8 +179,8 @@ def is_open(r):
 
 
 def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None, infer_ws=True):
-    """Greenlight asked something. Returns the record's id. A newer question on the same key (or a newer chat
-    question, in the same chat) supersedes the open one, as in the app's inbox; the same open ping asked again isn't recorded twice.
+    """Greenlight asked something. Returns the record's id. A newer ping on the same key supersedes the open one;
+    chat questions remain independently answerable. The same open ping asked again isn't recorded twice.
     chat: which chat asked (chat.py's CHAT_DIR name, a second L1 window's); None: the main one."""
     rec = record(text, via, key, ws, kind, infer_ws=infer_ws) | ({"chat": chat} if chat else {}) | ({"proposal": proposal} if proposal else {})
     with book() as recs:
@@ -195,7 +195,7 @@ def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None
                 else:
                     r.pop("proposal", None)
                 return r["id"]
-            if (via == "ping" and ((key and r["key"] == key) or (key is None and r["key"] is None and r["question"] == rec["question"]))) or (via == "chat" and r.get("chat") == chat):
+            if via == "ping" and ((key and r["key"] == key) or (key is None and r["key"] is None and r["question"] == rec["question"])):
                 r["closed"] = "superseded"
         recs.append(rec)
     return rec["id"]
@@ -229,10 +229,32 @@ def settle(r, text, via):
                 microtick.enqueue(row["path"], "auto_answer" if via == "auto" else "answer", blocking=False)
 
 
+def chat_reply_target(message, recs, chat=None):
+    """Find the exact open chat card named by a reply, including repeated wording."""
+    if message.startswith("(Voice mode: "):
+        message = message.partition("\n")[2].lstrip()
+    match = re.match(r'^\(Replying to your chat question #(\d{1,5}): "', message)
+    if not match:
+        return None
+    waiting = [r for r in recs if r["via"] == "chat" and is_open(r) and r.get("chat") == chat]
+    candidates = [(r, message[len(head):].strip()) for r in waiting
+                  if message.startswith(head := f'{match[0]}{r["question"]}")\n') and message[len(head):].strip()]
+    index = int(match[1]) - 1
+    return candidates[index] if 0 <= index < len(candidates) else None
+
+
 def heard(message, chat=None):
     """A message from the user arrived in the menubar chat. If it answers a question, write the answer into that
     question's record and return it. Otherwise (plain chat, nothing open) return None."""
     message = message.strip()
+    if message.startswith("(Replying to your chat question #") or (message.startswith("(Voice mode: ") and "\n(Replying to your chat question #" in message):
+        with book() as recs:
+            target = chat_reply_target(message, recs, chat)
+            if target:
+                r, answer = target
+                settle(r, answer, "chat")
+                return r
+        return None
     for via, prefix in REPLY.items():
         if not message.startswith(prefix):
             continue

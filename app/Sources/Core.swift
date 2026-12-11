@@ -821,7 +821,7 @@ final class Core: ObservableObject {
     var isClaude: Bool { harnessOf(model) == "claude" }
     var supportsEffort: Bool { modelSupportsEffort(model) }
     var waiting: [Question] { questions.filter { $0.answer == nil } }
-    /// This chat's open question: the newest reply with choices on the chat's host (answer() closes all of them at once).
+    /// This chat's open question for a typed reply: the newest reply with choices on the chat's host.
     var openChatQuestion: Question? { waiting.last { !$0.ping && sameHost($0.host ?? chatHost, chatHost) } }
     /// The waiting pings that name workspaces, for the dashboard (mc.bell's third argument).
     var asked: [[String: Any]] {
@@ -897,16 +897,19 @@ final class Core: ObservableObject {
         else { send("(Replying to your notification: \"\(about)\")\n\(text)", shown: text) }
     }
 
-    /// Answers an inbox question (chip, reply field, banner reply or chat chip). Any chat answer closes the other chat questions on the same host.
+    /// Answers only the selected inbox question (chip, reply field, banner reply or chat chip).
     func answer(_ q: Question, _ text: String, send doSend: Bool = true) {
-        let qHost = askedOn(q)
-        for i in questions.indices where questions[i].answer == nil
-            && (questions[i].id == q.id || (!q.ping && !questions[i].ping && sameHost(questions[i].host ?? chatHost, qHost))) {
+        let same = questions.filter { !$0.ping && $0.answer == nil && $0.text == q.text && sameHost(askedOn($0), askedOn(q)) }
+        let number = (same.firstIndex { $0.id == q.id } ?? 0) + 1
+        for i in questions.indices where questions[i].id == q.id && questions[i].answer == nil {
             questions[i].answer = text
         }
         if replyingTo == q.id { replyingTo = nil; replyText = "" }
         // a ping's reply (or its follow-up Options reply) goes to the Chief on the host that asked: its decisions.jsonl holds the question and its board the workspace
-        if doSend { send(q.ping ? "(Replying to your question: \"\(q.text)\")\n\(text)" : text, shown: text, on: q.host ?? (q.ping ? host : nil)) }
+        if doSend {
+            let prefix = q.ping ? "(Replying to your question: " : "(Replying to your chat question #\(number): "
+            send("\(prefix)\"\(q.text)\")\n\(text)", shown: text, on: q.host ?? (q.ping ? host : nil))
+        }
         if !doSend && text == "(dismissed)" && !selftest { dismissOn([q]) }  // the ✕: autonomy.py's gate counts it against its kind
     }
     private func dismissal(_ q: Question, _ reason: String = "dismissed") -> [String: Any] {
@@ -1029,17 +1032,19 @@ final class Core: ObservableObject {
         let chatQs = questions.filter { !$0.ping }
         if !chatQs.isEmpty {
             var lastByHost = [String: Msg]()
+            var used = Set<UUID>()
             for msg in msgs where !msg.options.isEmpty {
                 lastByHost[hostNorm(msg.host ?? chatHost)] = msg
             }
-            for msg in msgs where !msg.options.isEmpty {
+            for msg in msgs.reversed() where !msg.options.isEmpty {
                 let mh = hostNorm(msg.host ?? chatHost)
-                if let q = chatQs.last(where: { $0.text == msg.text && hostNorm($0.host ?? chatHost) == mh }) {
+                if let q = chatQs.last(where: { $0.text == msg.text && hostNorm($0.host ?? chatHost) == mh && !used.contains($0.id) }) {
                     map[msg.id] = q
                 } else if lastByHost[mh] === msg,
-                          let q = chatQs.last(where: { $0.options == msg.options && hostNorm($0.host ?? chatHost) == mh }) {
+                          let q = chatQs.last(where: { $0.options == msg.options && hostNorm($0.host ?? chatHost) == mh && !used.contains($0.id) }) {
                     map[msg.id] = q
                 }
+                if let q = map[msg.id] { used.insert(q.id) }
             }
         }
         questionCache = map
@@ -1625,7 +1630,7 @@ final class Core: ObservableObject {
         var chatQ: Question?
         if ok && !options.isEmpty {
             var q = Question(text: body, options: options, ping: false)
-            if !onChat { q.host = r.runHost }
+            q.host = r.runHost  // retain the asking host when this window later switches projects
             questions.append(q); chatQ = q
         }
         if ok && !r.stopping && !parts.shown.isEmpty {  // light up the hexes it's about, until the next reply (cleared now, so a failed call can't leave old ones lit)
