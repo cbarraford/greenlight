@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 import ade_basement as ab  # noqa: E402
 import harness  # noqa: E402
+import greenlight  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -56,6 +57,35 @@ def test_live_records_running_agents_and_claude_session_ids(home):
     ps = [pane("mc-aaaa0001", "/w/sub", "claude"), pane("mc-aaaa0002", "/w", "zsh", "%2"),  # a quit agent: its shell
           pane("mc-aaaa0003", "/elsewhere", "claude", "%3"), pane("gl-x", "/w", "claude", "%4")]  # not a worktree; not ours
     assert ab._live(ps, pm, {}) == {"mc-aaaa0001": {"path": "/w", "cwd": "/w/sub", "harness": "claude", "sid": "new-sid"}}
+
+
+def test_configured_claude_launch_and_revive_keep_subscription_and_sid(home, monkeypatch, tmp_path):
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    config = tmp_path / "claude-a"
+    (config / "sessions").mkdir(parents=True)
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"subscriptions": [
+        {"id": "a", "config_dir": str(config)},
+    ]}})
+    spawned = []
+    monkeypatch.setattr(ab, "_spawn", lambda *args, **kw: spawned.append((args, kw)))
+    monkeypatch.setattr(ab, "tmux", lambda *args: "%1" if args[0] == "display-message" else "")
+    ab.launch(str(worktree), "claude", "hi")
+    assert spawned[0][1]["extra_env"] == {"CLAUDE_CONFIG_DIR": str(config), "GREENLIGHT_SUBSCRIPTION": "a"}
+    session = spawned[0][0][0]
+    (config / "sessions" / "1.json").write_text(json.dumps({
+        "sessionId": "exact-sid", "kind": "interactive", "tmux": f"{session}:@1.%1", "updatedAt": 1,
+    }))
+    monkeypatch.setattr(ab, "tmux", lambda *args: "GREENLIGHT_SUBSCRIPTION=a" if args[0] == "show-environment" else "")
+    live = ab._live([pane(session, str(worktree), "claude")], ab._path_map([str(worktree)]), {})
+    assert live[session]["sid"] == "exact-sid" and live[session]["subscription"] == "a"
+    assert ab._revive_order({session: live[session]})[0][1] == live[session]
+
+
+def test_revive_keeps_two_subscription_sessions_in_same_folder(home):
+    agents = {f"mc-aaaa000{i}": {"path": "/w", "cwd": "/w", "harness": "claude", "subscription": sub}
+              for i, sub in ((1, "a"), (2, "b"))}
+    assert [a["subscription"] for _, a in ab._revive_order(agents)] == ["a", "b"]
 
 
 def test_note_live_never_overwrites_a_newer_or_dead_server(home, monkeypatch):

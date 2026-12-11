@@ -1428,7 +1428,7 @@ def test_verifier_ignores_effort_and_aliases(gl_home, tmp_path, monkeypatch, bui
     assert [m["agent"] for m in dash.moves(row) if m["kind"] == "verify"] == ["codex"]
     pick = (agent, variant, None)
     assert prompt_store.move_launch(row, pick, order=agents)[0] == "codex"
-    assert dash._launch_available(lambda engine, *a, **kw: engine, agent, pick, verifier=row) == ("codex", "codex")
+    assert dash._launch_available(lambda engine, *a, **kw: engine, agent, pick, verifier=row) == ("codex", "codex", "default")
 
 
 def test_codex_max_is_a_distinct_verifier(gl_home, tmp_path, monkeypatch):

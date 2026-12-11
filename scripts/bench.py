@@ -77,7 +77,8 @@ def decision_records(after):
 def dispatches(events):
     """Every orchestrator dispatch, oldest first."""
     return [{"ts": e["ts"], "ws_h": e.get("ws_h"), "wt_h": e.get("wt_h"), "mrid_h": e.get("mrid_h"), "repo_h": e.get("repo_h"),
-             "step": e.get("step") or "unknown", "harness": e.get("harness") or "unknown", "model": e.get("model") or "default"}
+             "step": e.get("step") or "unknown", "harness": e.get("harness") or "unknown", "sub_h": e.get("sub_h"),
+             "model": e.get("model") or "default"}
             for e in events if e.get("kind") == "orch" and e.get("did") == "dispatched"]
 
 
@@ -117,14 +118,23 @@ def _spread(xs):
 
 # ---- spend
 
-def _spend_row(rows, harness, model, repo_h, source):
-    key = (harness, model, repo_h, source)
-    return rows.setdefault(key, {"harness": harness, "model": model, "repo_h": repo_h, "source": source, "n": 0,
+def _sub_h(rec):
+    value = rec.get("sub_h")
+    if isinstance(value, str) and diag.HASH.fullmatch(value):
+        return None if value == diag.h("default") else value
+    sub = rec.get("subscription")
+    return diag.h(sub) if isinstance(sub, str) and sub != "default" else None
+
+
+def _spend_row(rows, harness, model, repo_h, source, sub_h=None):
+    key = (harness, sub_h, model, repo_h, source)
+    return rows.setdefault(key, {"harness": harness, **({"sub_h": sub_h} if sub_h else {}),
+                                 "model": model, "repo_h": repo_h, "source": source, "n": 0,
                                  "in_tokens": 0, "out_tokens": 0, "cost_cents": None, "cost_n": 0})
 
 
 def _spend_add(rows, harness, model, repo_h, source, rec):
-    r = _spend_row(rows, harness, model, repo_h, source)
+    r = _spend_row(rows, harness, model, repo_h, source, _sub_h(rec))
     r["n"] += 1
     r["in_tokens"] += max(0, int(_num(rec.get("in_tokens")) or 0))
     r["out_tokens"] += max(0, int(_num(rec.get("out_tokens")) or 0))
@@ -159,8 +169,9 @@ def spend(events, runs):
 
 # ---- scorecard and per-step rows
 
-def _card(harness, model):
-    return {"harness": harness, "model": model, "dispatches": 0, "workspaces": set(), "retries": 0,
+def _card(harness, model, sub_h=None):
+    return {"harness": harness, **({"sub_h": sub_h} if sub_h else {}), "model": model,
+            "dispatches": 0, "workspaces": set(), "retries": 0,
             "audit": {"n": 0, "pass": 0, "first_n": 0, "first_pass": 0}, "verify": {"n": 0, "pass": 0, "score_n": 0, "score_sum": 0.0},
             "rounds": {"n": 0, "sum": 0}, "turns": 0, "in_tokens": 0, "out_tokens": 0, "cost_cents": None, "cost_n": 0}
 
@@ -168,13 +179,13 @@ def _card(harness, model):
 def _audit_who(e, idx):
     d = idx.latest("wt_h", e.get("wt_h"), e["ts"])
     harness = _tok(e.get("harness")) or (d or {}).get("harness") or "unknown"
-    return harness, (d or {}).get("model", "default"), (d or {}).get("step", "unknown"), e.get("repo_h") or (d or {}).get("repo_h")
+    return harness, (d or {}).get("model", "default"), (d or {}).get("step", "unknown"), e.get("repo_h") or (d or {}).get("repo_h"), _sub_h(e) or (d or {}).get("sub_h")
 
 
 def _verify_who(e, idx):
     d = idx.latest("mrid_h", e.get("mr_h"), e["ts"])
     return (d or {}).get("harness", "unknown"), (d or {}).get("model", "default"), (d or {}).get("step", "unknown"), \
-        e.get("repo_h") or (d or {}).get("repo_h")
+        e.get("repo_h") or (d or {}).get("repo_h"), _sub_h(e) or (d or {}).get("sub_h")
 
 
 def _retry_groups(ds):
@@ -188,8 +199,9 @@ def _retry_groups(ds):
 def _add_dispatches(cards, steps, ds):
     for (ws, _step), grp in _retry_groups(ds).items():
         for i, d in enumerate(grp):
-            c = cards.setdefault((d["harness"], d["model"]), _card(d["harness"], d["model"]))
-            s = steps.setdefault((d["harness"], d["step"], d["repo_h"]), _step_row(d["harness"], d["step"], d["repo_h"]))
+            sub_h = _sub_h(d)
+            c = cards.setdefault((d["harness"], sub_h, d["model"]), _card(d["harness"], d["model"], sub_h))
+            s = steps.setdefault((d["harness"], sub_h, d["step"], d["repo_h"]), _step_row(d["harness"], d["step"], d["repo_h"], sub_h))
             for x in (c, s):
                 x["dispatches"] += 1
                 x["retries"] += bool(ws) and i > 0  # the second and later dispatch on the same step of the same workspace
@@ -202,10 +214,10 @@ def _add_audits(cards, steps, events, idx):
     for e in events:
         if e.get("kind") != "audit" or e.get("op") not in GATE_OPS or e.get("verdict") not in ("pass", "blocked"):
             continue
-        harness, model, step, repo_h = _audit_who(e, idx)
+        harness, model, step, repo_h, sub_h = _audit_who(e, idx)
         ok = e["verdict"] == "pass"
-        c = cards.setdefault((harness, model), _card(harness, model))
-        s = steps.setdefault((harness, step, repo_h), _step_row(harness, step, repo_h))
+        c = cards.setdefault((harness, sub_h, model), _card(harness, model, sub_h))
+        s = steps.setdefault((harness, sub_h, step, repo_h), _step_row(harness, step, repo_h, sub_h))
         for x in (c["audit"], s["audit"]):
             x["n"] += 1
             x["pass"] += ok
@@ -220,9 +232,9 @@ def _add_verifies(cards, steps, events, idx):
     for e in events:
         if e.get("kind") != "verify" or e.get("verdict") not in ("pass", "fail", "uncertain"):
             continue
-        harness, model, step, repo_h = _verify_who(e, idx)
-        c = cards.setdefault((harness, model), _card(harness, model))
-        s = steps.setdefault((harness, step, repo_h), _step_row(harness, step, repo_h))
+        harness, model, step, repo_h, sub_h = _verify_who(e, idx)
+        c = cards.setdefault((harness, sub_h, model), _card(harness, model, sub_h))
+        s = steps.setdefault((harness, sub_h, step, repo_h), _step_row(harness, step, repo_h, sub_h))
         score = _num(e.get("score"))
         for x in (c["verify"], s["verify"]):
             x["n"] += 1
@@ -244,14 +256,16 @@ def _add_rounds(cards, events, idx):
             continue
         seen.add(ws)
         last = mine[-1]
-        r = cards.setdefault((last["harness"], last["model"]), _card(last["harness"], last["model"]))["rounds"]
+        sub_h = _sub_h(last)
+        r = cards.setdefault((last["harness"], sub_h, last["model"]), _card(last["harness"], last["model"], sub_h))["rounds"]
         r["n"] += 1
         r["sum"] += len(mine)
 
 
 def _add_tokens(cards, spend_rows):
     for r in spend_rows:
-        c = cards.setdefault((r["harness"], r["model"]), _card(r["harness"], r["model"]))
+        sub_h = _sub_h(r)
+        c = cards.setdefault((r["harness"], sub_h, r["model"]), _card(r["harness"], r["model"], sub_h))
         c["turns"] += r["n"]
         c["in_tokens"] += r["in_tokens"]
         c["out_tokens"] += r["out_tokens"]
@@ -260,8 +274,9 @@ def _add_tokens(cards, spend_rows):
             c["cost_n"] += r["cost_n"]
 
 
-def _step_row(harness, step, repo_h):
-    return {"harness": harness, "step": step, "repo_h": repo_h, "dispatches": 0, "retries": 0, "workspaces": set(),
+def _step_row(harness, step, repo_h, sub_h=None):
+    return {"harness": harness, **({"sub_h": sub_h} if sub_h else {}), "step": step,
+            "repo_h": repo_h, "dispatches": 0, "retries": 0, "workspaces": set(),
             "audit": {"n": 0, "pass": 0}, "verify": {"n": 0, "pass": 0, "score_n": 0, "score_sum": 0.0}}
 
 
@@ -271,7 +286,8 @@ def _finish_verify(v):
 
 def _finish_card(c):
     a, r = c["audit"], c["rounds"]
-    return {"harness": c["harness"], "model": c["model"], "dispatches": c["dispatches"], "workspaces": len(c["workspaces"]),
+    return {"harness": c["harness"], **({"sub_h": c["sub_h"]} if c.get("sub_h") else {}),
+            "model": c["model"], "dispatches": c["dispatches"], "workspaces": len(c["workspaces"]),
             "retries": c["retries"],
             "audit": {"n": a["n"], "pass_rate": _ratio(a["pass"], a["n"]), "first_n": a["first_n"],
                       "first_pass_rate": _ratio(a["first_pass"], a["first_n"])},
@@ -281,7 +297,8 @@ def _finish_card(c):
 
 
 def _finish_step(s):
-    return {"harness": s["harness"], "step": s["step"], "repo_h": s["repo_h"], "dispatches": s["dispatches"],
+    return {"harness": s["harness"], **({"sub_h": s["sub_h"]} if s.get("sub_h") else {}),
+            "step": s["step"], "repo_h": s["repo_h"], "dispatches": s["dispatches"],
             "workspaces": len(s["workspaces"]), "retries": s["retries"],
             "audit": {"n": s["audit"]["n"], "pass_rate": _ratio(s["audit"]["pass"], s["audit"]["n"])},
             "verify": _finish_verify(s["verify"])}
@@ -333,8 +350,10 @@ def hotspots(ds):
         if not ws or len(grp) < 2:
             continue
         last = grp[-1]
-        k = (step, last["repo_h"], last["harness"])
-        s = spots.setdefault(k, {"step": step, "repo_h": last["repo_h"], "harness": last["harness"], "retries": 0,
+        sub_h = _sub_h(last)
+        k = (step, last["repo_h"], last["harness"], sub_h)
+        s = spots.setdefault(k, {"step": step, "repo_h": last["repo_h"], "harness": last["harness"],
+                                 **({"sub_h": sub_h} if sub_h else {}), "retries": 0,
                                  "workspaces": 0, "worst": 0})
         s["retries"] += len(grp) - 1
         s["workspaces"] += 1

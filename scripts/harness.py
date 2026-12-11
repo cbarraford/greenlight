@@ -45,6 +45,7 @@ import attach
 import bins
 import diag
 import harness_limits
+import subscriptions
 import worktree_trust
 from greenlight import CONFIG, DEFAULT_AGENTS
 from harness_limits import (
@@ -456,12 +457,14 @@ def installed(name):
     return bins.is_executable(b) if os.sep in b else bool(shutil.which(b))
 
 
-def _probe_login(name: str) -> bool:
+def _probe_login(name: str, env: dict[str, str] | None = None) -> bool:
     # A fallback probe also runs before the primary starts. Bound its cost, and
     # keep all output private (login status can print part of an API key).
+    # `env`: a subscription's credential directory, so its own login answers.
     command = "login" if name == "codex" else "auth"
     try:
-        p = subprocess.run([binary(name), command, "status"], capture_output=True, text=True, timeout=10 if name == "claude" else 2)
+        p = subprocess.run([binary(name), command, "status"], capture_output=True, text=True, timeout=10 if name == "claude" else 2,
+                           env={**os.environ, **env} if env else None)
     except (OSError, subprocess.SubprocessError, UnicodeError):
         return False
     stdout = (p.stdout or "").strip()
@@ -488,19 +491,24 @@ def _has_token(data: Any, *keys: str) -> bool:
     return isinstance(data, dict) and any(isinstance(data.get(k), str) and data[k].strip() for k in keys)
 
 
-def unavailable(name: str) -> str | None:
-    """Local preflight, independent of model quota. Never start a paid turn to probe login."""
+def unavailable(name: str, sub: str = "default") -> str | None:
+    """Local preflight, independent of model quota. Never start a paid turn to probe login.
+    `sub`: a configured subscription, checked in its own credential directory."""
     name = canonical(name)
     if name not in H or not installed(name):
         return "missing"
+    try:
+        env = subscriptions.environment(name, sub) if sub != "default" else {}
+    except ValueError:
+        return "missing"
     if name == "claude":
         if not (os.environ.get("ANTHROPIC_API_KEY", "").strip() or os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
-                or _probe_login(name)):
+                or _probe_login(name, env)):
             return "auth"
     elif name == "codex" and not os.environ.get("OPENAI_API_KEY", "").strip():
-        auth = _credentials(Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "auth.json")
+        auth = _credentials(Path(env.get("CODEX_HOME") or os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "auth.json")
         if not (_has_token(auth, "OPENAI_API_KEY", "token") or _has_token(auth.get("tokens"), "access_token", "refresh_token")):
-            return None if _probe_login(name) else "auth"  # Codex can keep credentials in the OS keyring
+            return None if _probe_login(name, env) else "auth"  # Codex can keep credentials in the OS keyring
     elif name == "agy":
         token = _credentials(Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").get("token")
         if not _has_token(token, "access_token", "refresh_token"):
@@ -738,23 +746,50 @@ def eligible(
     `record`: the caller launches the result, so a skipped first choice is a `model_fallback`.
     `local=False`: the agent runs on another host, so this machine's binaries and logins say nothing about it (quota still does)."""
     ready, skipped = (list(chain), {}) if quota_checked else order_by_availability(chain)
-    checks = {h: unavailable(h) if local else None for h in dict.fromkeys(entry[0] for entry in ready)}
+    checks = {h: _local_check(h) if local else None for h in dict.fromkeys(entry[0] for entry in ready)}
     reasons = []
     for entry in chain:
         h, model, _ = entry
         if why := skipped.get(entry) or checks.get(h):
-            diag.event("candidate_skip", harness=canonical(h) if canonical(h) in H else "unknown", reason=why)
+            base = canonical(subscriptions.split(h)[0])
+            diag.event("candidate_skip", harness=base if base in H else "unknown", reason=why)
             reasons.append(f"{h}:{model} ({why})" if model else f"{h} ({why})")
     launch = [entry for entry in ready if not checks[entry[0]]]
     if record and launch and chain and launch[0] != chain[0] and (why := skipped.get(chain[0]) or checks.get(chain[0][0])):
-        _emit_fallback(chain[0][0], launch[0][0], launch[0][1], why)
+        _emit_fallback(subscriptions.split(chain[0][0])[0], subscriptions.split(launch[0][0])[0], launch[0][1], why)
     return launch, reasons
+
+
+def _local_check(keyed: str) -> str | None:
+    """unavailable() for a plain harness name or a `harness#subscription` key."""
+    name, sub = subscriptions.split(keyed)
+    return unavailable(name) if sub == "default" else unavailable(name, sub)
+
+
+def subscription_eligible(
+    chain: Sequence[Candidate], *, record: bool = False, local: bool = True,
+) -> tuple[list[Candidate], list[str]]:
+    """eligible() over each provider's subscriptions, in order, before the next routed provider."""
+    expanded = [(subscriptions.key(h, sub["id"]), model, effort)
+                for h, model, effort in chain for sub in subscriptions.for_harness(h)]
+    return eligible(expanded, record=record, local=local)
 
 
 def available_fallbacks(chain: Sequence[Candidate]) -> list[Candidate]:
     ready, skipped = order_by_availability(chain)
     if ready and chain[0] in skipped:
         _emit_fallback(chain[0][0], ready[0][0], ready[0][1], skipped[chain[0]])
+    return ready
+
+
+def subscription_fallbacks(chain):
+    """Expand each provider's credentials before the next routed provider, skipping known caps."""
+    expanded = [(subscriptions.key(h, sub["id"]), model, effort)
+                for h, model, effort in chain for sub in subscriptions.for_harness(h)]
+    ready, skipped = order_by_availability(expanded)
+    if ready and expanded and expanded[0] in skipped:
+        source, target = subscriptions.split(expanded[0][0])[0], subscriptions.split(ready[0][0])[0]
+        _emit_fallback(source, target, ready[0][1], skipped[expanded[0]])
     return ready
 
 
@@ -838,40 +873,44 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
     timing: a dict to fill with the run's stages (record_timing), for the caller's diag span."""
     chain = fallback_chain(model, effort, fallbacks=fallbacks, default=default, slot=slot, exclude=exclude)
     # cwd is retained for caller compatibility. Never load the caller's project.
-    ordered = available_fallbacks([entry for entry in chain if TEXT_CONTROLS.get(entry[0]) is not None])
-    for idx, (h, m, eff) in enumerate(ordered):
+    ordered = subscription_fallbacks([entry for entry in chain if TEXT_CONTROLS.get(entry[0]) is not None])
+    for idx, (keyed, m, eff) in enumerate(ordered):
+        h, sub = subscriptions.split(keyed)
         started = time.time()
         has_next = idx + 1 < len(ordered)
         try:
             cmd, text = argv(h, prompt, model=m, effort=eff, tools=False)
         except ValueError:
             if has_next:
-                _emit_fallback(h, ordered[idx + 1][0], ordered[idx + 1][1], "unavailable")
+                _emit_fallback(h, subscriptions.split(ordered[idx + 1][0])[0], ordered[idx + 1][1], "unavailable")
             continue
         remaining = timeout if deadline is None else min(timeout, deadline - time.monotonic())
         if remaining <= 0:
             return ""
         try:
-            with restricted_workspace("greenlight-llm-", env) as (empty, child):
+            run_env = {**(os.environ if env is None else env), **subscriptions.environment(h, sub)}
+            if timing is not None:
+                timing["sub_h"] = diag.h(sub)
+            with restricted_workspace("greenlight-llm-", run_env) as (empty, child):
                 p = _run_toolless(h, cmd, text, remaining, empty, timing, child)
         except OSError as exc:
             if has_next:
                 reason = "missing" if isinstance(exc, FileNotFoundError) and exc.filename == cmd[0] else "unavailable"
-                _emit_fallback(h, ordered[idx + 1][0], ordered[idx + 1][1], reason)
+                _emit_fallback(h, subscriptions.split(ordered[idx + 1][0])[0], ordered[idx + 1][1], reason)
                 continue
             return ""
         if p.returncode == 0:
             ans = answer(h, p.stdout, timed=True)
             if ans:
-                clear_limit(h, m, started=started)
+                clear_limit(keyed, m, started=started)
                 return ans
         combined = failure_text(h, p, timed=True)
         why = fallback_reason(combined)
         if why == "rate_limit":
-            record_limit(h, combined, model=m)
+            record_limit(keyed, combined, model=m)
             ordered[idx + 1:], _ = order_by_availability(ordered[idx + 1:])
         if why and idx + 1 < len(ordered):
-            _emit_fallback(h, ordered[idx + 1][0], ordered[idx + 1][1], why)
+            _emit_fallback(h, subscriptions.split(ordered[idx + 1][0])[0], ordered[idx + 1][1], why)
             continue
         return ""
     return ""
@@ -885,11 +924,16 @@ if __name__ == "__main__":
         print(json.dumps(route(sys.argv[2])))
     elif sys.argv[1:] == ["limits"]:
         print(json.dumps(limits_status()))
-    elif sys.argv[1:3] == ["limits", "--clear"] and len(sys.argv) == 4 and (h := canonical(sys.argv[3])) in harness_limits.KNOWN_HARNESSES:
-        clear_limit(h)
-        st = limits_status()[h]
-        cleared = harness_limits.recorded_until(h, all_models=True) is None  # an unwritable home leaves it recorded
-        print(json.dumps({"harness": h, "cleared": cleared, **st,
+    elif sys.argv[1:3] == ["limits", "--clear"] and len(sys.argv) == 4 and (h := canonical(sys.argv[3].partition(":")[0])) in harness_limits.KNOWN_HARNESSES:
+        _, sep, sub = sys.argv[3].partition(":")
+        if sep and sub not in {s["id"] for s in subscriptions.for_harness(h)}:
+            sys.exit(f"unknown subscription {h}:{sub}")
+        keyed = subscriptions.key(h, sub) if sep else h
+        clear_limit(keyed)
+        st = limits_status()[h]["subscriptions"][sub] if sep else limits_status()[h]
+        cleared = all(harness_limits.recorded_until(k, all_models=True) is None for k in
+                      ([keyed] if sep else [subscriptions.key(h, s["id"]) for s in subscriptions.for_harness(h)]))
+        print(json.dumps({"harness": h, **({"subscription": sub} if sep else {}), "cleared": cleared, **st,
                           **({"note": "usage.json still shows a window full; it lifts at its reset"} if st["reason"] == "usage_cap" else {})}))
         sys.exit(0 if cleared else 1)
     else:

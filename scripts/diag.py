@@ -53,7 +53,7 @@ TOKEN = re.compile(r"[A-Za-z0-9_.:+-]{1,64}")  # no spaces, slashes or @: not a 
 LONG = re.compile(r"[A-Za-z0-9]{25,}")  # a segment this long is a token or hash, not an enum
 HASH = re.compile(r"[0-9a-f]{10}")
 # string-valued keys. An identifier (a workspace, repo, MR or automation) goes under a key ending in _h, from h().
-KEYS = {"kind", "comp", "v", "run", "tool", "sub", "err", "msg_class", "op", "name", "gate", "verdict", "provider",
+KEYS = {"kind", "comp", "v", "run", "tool", "sub", "sub_h", "err", "msg_class", "op", "name", "gate", "verdict", "provider",
         "harness", "model", "status", "engine", "did", "reason", "cmd", "page", "to", "forge", "ade", "step", "owner",
         "state", "on", "verb", "host_kind", "macos", "phase", "ping_kind", "role", "check", "outcome", "draw", "by", "card",
         "source", "tier", "runner", "guard", "result", "why", "last", "last2", "last3", "turn_kind", "changed"}
@@ -681,7 +681,9 @@ def usage(events):
     out: dict = {}
     for e in events:
         if e.get("kind") in ("chat_turn", "automation") and (e["kind"] == "chat_turn" or e.get("engine") not in (None, "orchestrator")):
-            key = f"{e.get('harness') or e.get('engine') or '?'}.{e.get('model') or 'default'}"
+            sub = e.get("sub_h")
+            sub_key = f".{sub}" if sub and sub != h("default") else ""
+            key = f"{e.get('harness') or e.get('engine') or '?'}{sub_key}.{e.get('model') or 'default'}"
             u = out.setdefault(key, {"turns": 0, "runs": 0, "in_tokens": 0, "out_tokens": 0, "cost_usd": 0.0})
             u["turns" if e["kind"] == "chat_turn" else "runs"] += 1
             u["in_tokens"] += e.get("in_tokens") or 0

@@ -157,4 +157,4 @@ def synthetic_controls(monkeypatch):
 def signed_in_agents(monkeypatch):
     """Tests simulating agent launches need no local installations or sign-ins."""
     import harness
-    monkeypatch.setattr(harness, "unavailable", lambda name: None)
+    monkeypatch.setattr(harness, "unavailable", lambda name, sub="default": None)

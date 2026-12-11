@@ -71,6 +71,25 @@ def runs():
             {"name": "tick", "ts": NOW - 3 * 3600, "status": "ok", "engine": "orchestrator"}]
 
 
+def test_bench_keeps_subscriptions_separate_in_spend_and_scorecard(home):
+    a, b = diag.h("a"), diag.h("b")
+    events = [
+        {**dispatch(60, WS1, WT1, MR1, REPO_A, "ci_green", "claude"), "sub_h": a, "model": "opus"},
+        {**dispatch(30, WS2, WT2, MR2, REPO_A, "ci_green", "claude"), "sub_h": b, "model": "opus"},
+        ev(20, "chat_turn", harness="claude", model="opus", sub_h=a, in_tokens=10),
+        ev(10, "chat_turn", harness="claude", model="opus", sub_h=b, in_tokens=20),
+    ]
+    ds = bench.dispatches(events)
+    spent = bench.spend(events, [{"engine": "claude", "model": "opus", "subscription": "a", "in_tokens": 30},
+                                 {"engine": "claude", "model": "opus", "subscription": "b", "in_tokens": 40}])
+    assert {(row["sub_h"], row["source"], row["in_tokens"]) for row in spent["rows"]} == {
+        (a, "chat", 10), (b, "chat", 20), (a, "automation", 30), (b, "automation", 40),
+    }
+    cards, steps = bench.scorecard(events, ds, spent["rows"])
+    assert {(row["sub_h"], row["dispatches"], row["in_tokens"]) for row in cards} == {(a, 1, 40), (b, 1, 60)}
+    assert {(row["sub_h"], row["dispatches"]) for row in steps} == {(a, 1), (b, 1)}
+
+
 def decisions():
     return [{"id": "q1", "ts": NOW - 6 * 3600, "answered": NOW - 5.5 * 3600, "step": "threads", "repo": "acme/widgets",
              "question": "Resolve the thread or leave it?", "answer": "resolve"},

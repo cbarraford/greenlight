@@ -5161,3 +5161,21 @@ def test_chief_compact_rejects_uncaptured_or_stale_session(gl_home, chief_stream
     os.utime(path, ns=(newer, newer))  # session advanced while the previous cache could neither be replaced nor removed
     chat.dispatch(["compact", "--model", "codex"])
     assert not events[-1]["ok"] and chat.session("codex") == "codex-private"
+
+
+def test_chat_uses_next_subscription_and_separate_resume_file(gl_home, monkeypatch):
+    import greenlight
+    import harness
+
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": {"subscriptions": [
+        {"id": "a", "home": str(gl_home / "codex-a")},
+        {"id": "b", "home": str(gl_home / "codex-b")},
+    ]}})
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["codex"])
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    harness.record_limit("codex#a", "You've hit your usage limit")
+    ordered, proactive = chat._chat_candidates("codex", None, False)
+    assert proactive and ordered[0][0] == "codex#b"
+    chat.TURN["subscription"] = "b"
+    assert chat.session_path("codex").endswith("session_codex_b" + chat.scope_suffix())
+    chat.TURN.pop("subscription", None)

@@ -556,28 +556,29 @@ func cappedHarnessesFromUsage(_ usage: [[String: Any]]?, now: TimeInterval = Dat
     let familyWords = Set(["claude", "gpt", "gemini", "opus", "sonnet", "fable", "haiku"])
     var capped = Set<String>()
     for entry in usage {
-        guard let id = entry["id"] as? String, knownHarnesses.contains(id),
-              let windows = (entry["pools"] ?? entry["windows"]) as? [[String: Any]] else { continue }
-        let note = (entry["note"] as? String ?? "").lowercased()
-        let at = (entry["at"] as? NSNumber)?.doubleValue
-        let fresh = at.map { (now - $0) < 900 } ?? false
-        for w in windows {
-            guard let pct = (w["pct"] as? NSNumber)?.doubleValue, pct >= 99.5 else { continue }
-            let low = (w["label"] as? String ?? "").trimmingCharacters(in: .whitespaces).lowercased()
-            let tokens = Set(low.split { !$0.isLetter && !$0.isNumber }.map(String.init))
-            let isShared = !tokens.isDisjoint(with: shared)
-            // A pool's family is authoritative: one that counts Gemini (agy's own quota) caps the harness.
-            let family = (w["family"] as? String)?.lowercased()
-            let scopedToSubset = id == "agy" && (family.map { !$0.contains("gemini") } ?? (!tokens.isDisjoint(with: familyWords)
-                || ((note.contains("claude") || note.contains("gpt")) && !note.contains("gemini"))))
-            let applies = id == "codex" || id == "opencode" || (isShared && !scopedToSubset)
-            guard applies else { continue }
-            if let resets = (w["resets"] as? NSNumber)?.doubleValue {
-                if resets > now { capped.insert(id) }
-            } else if fresh {
-                capped.insert(id)
+        guard let id = entry["id"] as? String, knownHarnesses.contains(id) else { continue }
+        let subscriptions = entry["subscriptions"] as? [[String: Any]] ?? [entry]
+        let allCapped = !subscriptions.isEmpty && subscriptions.allSatisfy { sub in
+            guard let windows = (sub["pools"] ?? sub["windows"]) as? [[String: Any]], !windows.isEmpty else { return false }
+            let note = (sub["note"] as? String ?? "").lowercased()
+            let at = (sub["at"] as? NSNumber)?.doubleValue
+            let fresh = at.map { (now - $0) < 900 } ?? false
+            return windows.contains { w in
+                guard let pct = (w["pct"] as? NSNumber)?.doubleValue, pct >= 99.5 else { return false }
+                let low = (w["label"] as? String ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+                let tokens = Set(low.split { !$0.isLetter && !$0.isNumber }.map(String.init))
+                let isShared = !tokens.isDisjoint(with: shared)
+                // A pool's family is authoritative: one that counts Gemini (agy's own quota) caps the harness.
+                let family = (w["family"] as? String)?.lowercased()
+                let scopedToSubset = id == "agy" && (family.map { !$0.contains("gemini") } ?? (!tokens.isDisjoint(with: familyWords)
+                    || ((note.contains("claude") || note.contains("gpt")) && !note.contains("gemini"))))
+                let applies = id == "codex" || id == "opencode" || (isShared && !scopedToSubset)
+                guard applies else { return false }
+                if let resets = (w["resets"] as? NSNumber)?.doubleValue { return resets > now }
+                return fresh
             }
         }
+        if allCapped { capped.insert(id) }
     }
     return capped
 }

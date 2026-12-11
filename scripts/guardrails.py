@@ -183,9 +183,14 @@ def _limit_for(th, key):
 
 def throttled(agent, model, cfg, now=None):
     """The window ('5h', 'week', …) that puts agent over its background threshold, else None."""
+    import subscriptions  # noqa: PLC0415 - no config dependency when quota throttling is disabled
+
     agent = harness.canonical(agent)
+    if "#" not in agent and (subs := subscriptions.for_harness(agent)) != [{"id": "default", "label": "Default"}]:
+        reasons = [throttled(subscriptions.key(agent, sub["id"]), model, cfg, now) for sub in subs]
+        return next((reason for reason in reasons if reason), None) if all(reasons) else None
     model = harness.effective_model(agent, model)
-    th = thresholds(agent, cfg)
+    th = thresholds(subscriptions.split(agent)[0], cfg)
     if not th:
         return None
     t = time.time() if now is None else now
@@ -210,8 +215,11 @@ def emit_quota(held, step=None, did="skip"):
         return
     sf = step_fields(step)
     for agent, model, why in held:
-        diag.event("guard", guard="quota", did=did, harness=agent, reason=_reason_token(why),
-                   model=model_token(model), **sf)
+        import subscriptions  # noqa: PLC0415 - a subscription id must be hashed before leaving this process
+
+        provider, sub = subscriptions.split(agent)
+        diag.event("guard", guard="quota", did=did, harness=provider, reason=_reason_token(why),
+                   model=model_token(model), sub_h=diag.h(sub), **sf)
 
 
 def split_throttled(order, cfg, step=None, did="skip"):
