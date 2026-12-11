@@ -19,26 +19,27 @@ STATES = {"pause": "paused", "complete": "complete", "archive": "archived", "reo
 
 
 def record_file(path):
-    key = hashlib.sha256(os.fsencode(os.path.realpath(path))).hexdigest()
+    # Linked worktrees keep their Git administrative directory across "git worktree move".
+    # Read the pointer directly to avoid another Git subprocess per forge row on every scan.
+    pointer = Path(path) / ".git"
+    admin = pointer
+    if pointer.is_file():
+        with pointer.open() as stream:
+            admin = Path(path) / stream.readline(8192).rstrip("\r\n").removeprefix("gitdir: ")
+    admin = admin.resolve()
+    st = admin.stat()
+    key = hashlib.sha256(os.fsencode(f"{admin}:{st.st_dev}:{st.st_ino}")).hexdigest()
     return HOME / "local-workspaces" / f"{key}.json"
 
 
-def identity(root):
-    # A replacement checkout at the same path must not inherit a completion or a promotion.
-    admin = ade_common.git(str(root), "rev-parse", "--absolute-git-dir")
-    if not admin:
-        raise ValueError("expected a Git checkout")
-    st = Path(admin).stat()
-    return [admin, st.st_dev, st.st_ino]
-
-
-def update(path, **changes):
+def update(path, *, require_local=False, initialize=False, **changes):
     f = record_file(path)
     with ade_common.locked(f):
-        key = identity(path)
         rec = state_io.read_json(f, {})
-        if rec.get("identity") != key:
-            rec = {"identity": key}
+        if require_local and rec.get("state", "forge") == "forge":
+            raise ValueError("this branch belongs to the forge lifecycle")
+        if initialize and rec.get("state"):
+            changes.pop("state", None)
         rec.update(changes)
         state_io.write_json_atomic(f, rec)
         return rec
@@ -48,20 +49,18 @@ def local_record(w, forge, save):
     path = w.get("path")
     if not path:
         return None
-    f = record_file(path)
-    if (forge or not (w.get("comment") or "").strip()) and not f.exists():
-        return None
     try:
-        rec = state_io.read_json(f, {})
-        if rec.get("identity") != identity(path):
-            rec = {}
-        if (forge or not (w.get("comment") or "").strip()) and rec.get("state", "forge") == "forge":
-            return None
-        if not rec.get("state") or rec["state"] == "forge":
-            rec = update(path, state="active") if save else {**rec, "state": "active"}
-        return rec
+        rec = state_io.read_json(record_file(path), {})
     except (ValueError, OSError):
         return None
+    goal = (w.get("comment") or "").strip()
+    if rec.get("state") == "forge" or (not rec.get("state") and (forge or not goal)):
+        return None
+    if not save:
+        return {"state": "active", **rec}
+    if not rec.get("state") or (goal and goal != rec.get("goal")):
+        rec = update(path, initialize=True, state="active", goal=goal)
+    return rec if rec.get("state") != "forge" else None
 
 
 def local_step(rec):
@@ -81,9 +80,10 @@ def transition(root, action, outcome):
     info = ade_common.git_info(str(root))
     if info["isMainWorktree"] or not info["branch"]:
         raise ValueError("choose a branch worktree")
-    if action == "promote" and not greenlight.forge_project(info["projectId"]):
+    forge = greenlight.forge_project(info["projectId"])
+    if action == "promote" and not forge:
         raise ValueError("configure a GitHub or GitLab origin before promotion")
-    return update(root, state=STATES[action], **({"outcome": outcome} if outcome else {}))
+    return update(root, require_local=bool(forge), state=STATES[action], **({"outcome": outcome} if outcome else {}))
 
 
 def profile_plan(root, name):
@@ -118,7 +118,10 @@ def profile_plan(root, name):
     if not isinstance(names, list) or not all(isinstance(n, str) and n in gates for n in names):
         raise ValueError("profile checks must name trusted Local Checks")
     pkg = web_env._read_package_json(folder)
-    default, _ = web_env._default_start(folder, pkg, web_env._frameworks(folder, pkg), "")
+    frameworks = web_env._frameworks(folder, pkg)
+    default, source = web_env._default_start(folder, pkg, frameworks, "")
+    if default and source == "package.json:dev" and "vite" in frameworks:
+        default.extend(["--host", "127.0.0.1"])
     start = p.get("start", default)
     if start is not None and not (isinstance(start, list) and start and all(isinstance(a, str) and a for a in start)):
         raise ValueError("start must be a nonempty argv list")
@@ -142,9 +145,10 @@ def remote(plan, action, base):
     """A shared checkout. The host resolves its own trusted commands and checks the preview before executing."""
     import tryout
 
-    args = [action, plan["profile"], "--cwd", plan["root"], "--base", base, "--expected", fingerprint(plan, base)]
+    expected = plan["session"] if action == "stop" else fingerprint(plan, base)
+    args = [action, plan["profile"], "--cwd", plan["root"], "--base", base, "--expected", expected]
     cmd = 'python3 "$HOME"/.claude/skills/greenlight/scripts/workbench.py ' + shlex.join(args)
-    timeout = 180 + sum(g["timeout"] for g in plan["checks"])
+    timeout = 180 + sum(g["timeout"] for g in plan.get("checks", []))
     proc = tryout._ssh_run(plan["host"], cmd, timeout=timeout)
     if not proc.stdout:
         raise RuntimeError(f"execution host unavailable or missing Greenlight (exit {proc.returncode})")
@@ -154,30 +158,61 @@ def remote(plan, action, base):
     return result
 
 
+def server_file(root, name):
+    key = hashlib.sha256(name.encode()).hexdigest()
+    return HOME / "profile-servers" / record_file(root).stem / f"{key}.json"
+
+
+def stop_profile(root, name, expected):
+    """Stop only the session this profile launched, even after edits to the tree or trusted definitions."""
+    import web_env
+
+    f = server_file(root, name)
+    saved = state_io.read_json(f, {})
+    if not saved or (expected and saved["session"] != expected):
+        raise ValueError("no matching server for this profile")
+    print(json.dumps(saved), file=sys.stderr, flush=True)
+    if not expected and not local_host(saved["host"]):
+        result = remote(saved, "stop", "main")
+    else:
+        result = web_env.stop(saved["folder"], session=saved["session"])
+    if result.get("ok"):
+        f.unlink(missing_ok=True)
+    return result
+
+
+def local_host(host):
+    return host in (*ssh_util.LOCAL_HOSTS, socket.gethostname(), socket.gethostname().split(".")[0])
+
+
 def run_profile(root, name, action, base, expected=None):
     import web_env
 
+    if action == "stop":
+        return stop_profile(root, name, expected)
     plan = profile_plan(root, name)
     if action == "inspect":
         return plan
     print(json.dumps(plan), file=sys.stderr, flush=True)
-    if expected:
-        if expected != fingerprint(plan, base):
-            raise ValueError("execution host checkout or trusted plan differs from preview")
-    elif plan["host"] not in (*ssh_util.LOCAL_HOSTS, socket.gethostname(), socket.gethostname().split(".")[0]):
-        result = remote(plan, action, base)
-        if action == "check" and "result" in result:
-            save_result(root, name, result)
-        return result
+    if expected and expected != fingerprint(plan, base):
+        raise ValueError("execution host checkout or trusted plan differs from preview")
+    on_host = not expected and not local_host(plan["host"])
     if action == "start":
         if not plan["start"]:
             raise ValueError("profile has no start command")
-        return web_env.start(plan["folder"], profile=plan)
-    if action == "stop":
-        return web_env.stop(plan["folder"])
+        result = remote(plan, action, base) if on_host else web_env.start(plan["folder"], profile=plan)
+        if result.get("session"):
+            saved = {k: plan[k] for k in ("profile", "root", "host", "folder")}
+            state_io.write_json_atomic(server_file(root, name), {**saved, "session": result["session"]})
+        return result
+    if on_host:
+        result = remote(plan, action, base)
+        if "result" in result:
+            save_result(root, name, result)
+        return result
     if not plan["checks"]:
         raise ValueError("profile has no checks")
-    res = local_gates.run(root, phase="verify", gates=plan["checks"], target=base.removeprefix("origin/"))
+    res = local_gates.run(root, phase="verify", gates=plan["checks"], target=base)
     for gate in plan["checks"]:
         if "verify" not in gate["on"]:
             res["outcomes"][gate["name"]] = "not_on_verify"
@@ -215,7 +250,7 @@ def main(argv):
             if args.action in STATES:
                 result = transition(root, args.action, args.outcome)
             elif args.action == "status":
-                result = update(root)
+                result = state_io.read_json(record_file(root), {})
             elif args.profile:
                 result = run_profile(root, args.profile, args.action, args.base.removeprefix("origin/"), args.expected)
             else:

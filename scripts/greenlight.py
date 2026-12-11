@@ -3885,7 +3885,7 @@ def _scan_rows(wts, projects, backfills, save=False):
             continue
         row, superseded = workspace_row(w, branch, forge, project, backfills)
         if local:
-            row.update(local=local, mr=None, next=workbench.local_step(local))
+            row.update(local=local, mr=None, next=workbench.local_step(local), goal=row["goal"] or local.get("goal", ""))
             row["life"] = _mod("lifestage").place(row)
         if superseded:
             superseded_backfills[w["worktreeId"]] = backfills[w["worktreeId"]]

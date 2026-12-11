@@ -161,7 +161,7 @@ In `$GREENLIGHT_HOME/run-profiles.json` (default `~/.greenlight/run-profiles.jso
   "/path/to/shop": {
     "store": {
       "folder": "apps/web",
-      "start": ["{pm}", "run", "dev", "--port", "{port}", "--strictPort"],
+      "start": ["{pm}", "run", "dev", "--port", "{port}", "--strictPort", "--host", "127.0.0.1"],
       "health_url": "http://127.0.0.1:{port}/",
       "checks": ["web", "api", "docs"],
       "host": "local"

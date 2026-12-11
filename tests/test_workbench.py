@@ -44,7 +44,12 @@ def git(root, *args):
 
 
 def cli(root, *args, script="greenlight", ok=True):
-    p = subprocess.run([sys.executable, str(SCRIPTS / (script + ".py")), *args], cwd=root,
+    # Start under the project root so subprocess coverage resolves its scripts/ source.
+    if script == "workbench" or args[0] in ("tryout", "workbench"):
+        args = (*args, "--cwd", str(root))
+    if "--workspace" in args:
+        args = tuple(str(root) if arg == "." else arg for arg in args)
+    p = subprocess.run([sys.executable, str(SCRIPTS / (script + ".py")), *args], cwd=SCRIPTS.parent,
                        capture_output=True, text=True, timeout=45)
     assert (p.returncode == 0) == ok, (p.stdout, p.stderr)
     return p.stdout
@@ -80,12 +85,15 @@ def test_local_board(repo):
     git(repo, "remote", "add", "origin", "https://github.com/example/sample.git")
     assert board()["owner"] == "local"
     assert json.loads(cli(repo, "workbench", "promote"))["state"] == "forge"
+    cli(repo, "workbench", "pause", ok=False)
+    assert json.loads(cli(repo, "workbench", "status"))["state"] == "forge"
 
 
 def test_profiles(repo):
     plan = json.loads(cli(repo, "workbench", "inspect", "app"))
     assert plan["folder"] == str(repo / "apps/web")
     assert plan["start"][:3] == ["pnpm", "run", "dev"]
+    assert plan["start"][-2:] == ["--host", "127.0.0.1"]
     (repo / "shared").mkdir()
     (repo / "shared/data").touch()
     for args in (("workbench", "check"), ("tryout", "profile")):
@@ -119,6 +127,11 @@ def test_profile_server(repo, monkeypatch):
     try:
         started = json.loads(cli(repo, "workbench", "start", "server"))
         assert started["health"]["ok"] and started["url"].endswith("/ready")
+        catalog = home / "run-profiles.json"
+        catalog.write_text(catalog.read_text().replace('"server":', '"other":'))
+        cli(repo, "workbench", "start", "other", ok=False)
+        cli(repo, "workbench", "stop", "other", ok=False)
+        (home / "lifecycles/sample.md").unlink()
     finally:
         stopped = json.loads(cli(repo, "workbench", "stop", "server"))
         assert stopped["killed"]
@@ -130,3 +143,56 @@ def test_remote_preview_mismatch(repo):
     error = json.loads(cli(repo, "check", "app", "--expected", "stale", script="workbench", ok=False))
     assert "differs" in error["error"]
     assert not (repo / "web.checked").exists()
+
+
+def test_move_and_scan_initialization(repo):
+    cli(repo, "repos", "add", str(repo))
+    cli(repo, "ade", "worktree", "set", "--worktree", f"id:{repo}", "--comment", "Keep this goal")
+    cli(repo, "scan", "--workspace", ".")
+    cli(repo, "workbench", "archive", "--outcome", "Keep this result")
+    moved = repo.parent / "new path"
+    git(repo.parent / "sample", "worktree", "move", str(repo), str(moved))
+    git(moved, "remote", "add", "origin", "https://github.com/example/sample.git")
+    rec = json.loads(cli(moved, "workbench", "status"))
+    assert rec["state"] == "archived" and rec["outcome"] == "Keep this result"
+    scanned = json.loads(cli(moved, "scan", "--workspace", ".", "--json"))["rows"][0]
+    assert scanned["goal"] == "Keep this goal" and scanned["next"]["hidden"]
+    # The scan's delayed initializer must not overwrite a transition already committed under the lock.
+    subprocess.run([sys.executable, "-c",
+                    "import sys; sys.path.insert(0,sys.argv[1]); import workbench; "
+                    "assert workbench.update('.',initialize=True,state='active')['state']=='archived'",
+                    str(SCRIPTS)], cwd=moved, check=True)
+
+
+def test_workspace_lock_precedence(repo):
+    package = repo / "apps/web/package.json"
+    package.write_text('{"packageManager":"npm@10","scripts":{"dev":"vite"}}')
+    (repo / "pnpm-lock.yaml").unlink()
+    for lock, pm in (("pnpm-workspace.yaml", "pnpm"), ("yarn.lock", "yarn"), ("bun.lock", "bun")):
+        (repo / lock).touch()
+        assert json.loads(cli(repo, "workbench", "inspect", "app"))["start"][0] == pm
+        (repo / lock).unlink()
+
+
+def test_board_import_without_forge_identity(repo, monkeypatch):
+    monkeypatch.delenv("GREENLIGHT_ME", raising=False)
+    subprocess.run([sys.executable, "-c",
+                    "import sys; sys.path.insert(0,sys.argv[1]); import dash,greenlight; "
+                    "assert 'ME' not in vars(greenlight)", str(SCRIPTS)], cwd=repo, check=True)
+
+
+def test_reject_invalid_profiles_before_running(repo):
+    home = repo.parent / "state"
+    catalog = home / "run-profiles.json"
+    main = repo.parent / "sample"
+    for invalid in ({"host": 1}, {"health_url": "file:///tmp/index"}, {"start": "false"}, {"start": []}):
+        catalog.write_text(json.dumps({str(main): {"app": invalid}}))
+        assert "error" in json.loads(cli(repo, "workbench", "inspect", "app", ok=False))
+    catalog.write_text(json.dumps({str(main): {"app": {}}}))
+    for op in ("check", "start"):
+        assert "error" in json.loads(cli(repo, "workbench", op, "app", ok=False))
+    cli(repo, "workbench", "inspect", "missing", ok=False)
+    cli(main, "workbench", "archive", ok=False)
+    cli(home, "workbench", "status", ok=False)
+    (home / "lifecycles/sample.md").write_text("## Local Checks\n\n- bad declaration\n")
+    assert "invalid" in json.loads(cli(repo, "workbench", "inspect", "app", ok=False))["error"]
