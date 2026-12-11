@@ -2441,15 +2441,26 @@ def verify_native_pointer(ui: uitest.UITestSession) -> None:
         ui.wait_for("dashboard", f"!({hover})('up-b')", timeout=5)
         print("ok  nativeHover dx moves it off onto its neighbour (pointerout); leave takes it off the page (mouseleave)")
 
+        assert ui.native_hover("dashboard", "#up-s")["ok"]  # settle the pointer over the scroll target before turning the wheel
+        ui.wait_for("dashboard", f"({hover})('up-s')", timeout=5)
         r = ui.native_wheel("dashboard", "#up-s", dy=120)
         assert r["ok"], r
         down = probe_seen(ui, "e.id === 'up-s' && e.t === 'wheel'", "a wheel over #up-s")
         assert all(e["dy"] > 0 and e["dx"] == 0 for e in down), f"dy 120 should scroll down: {down}"
         assert abs(down[0]["x"] - r["x"]) <= 1 and abs(down[0]["y"] - r["y"]) <= 1, f"the wheel landed off the selector's centre: {down[0]} vs {r}"
         ui.wait_for("dashboard", "document.getElementById('up-s').scrollTop > 0", timeout=5)
+        assert ui.native_wheel("dashboard", "#up-s", dx=80)["ok"]
+        rightward = probe_seen(ui, "e.id === 'up-s' && e.t === 'wheel' && e.dx > 0", "a wheel right over #up-s")
+        assert all(e["dy"] == 0 for e in rightward), f"dx 80 should scroll only horizontally: {rightward}"
+        right = ui.wait_for("dashboard", """(() => {
+          const x = document.getElementById('up-s').scrollLeft, prev = window.__wheelRightSample;
+          if (!prev || prev.x !== x) { window.__wheelRightSample = {x, at: Date.now()}; return false }
+          return x > 0 && Date.now() - prev.at >= 150 ? x : false;
+        })()""", timeout=5)
         assert ui.native_wheel("dashboard", "#up-s", dx=-40, mods=("shift",))["ok"]
         left = probe_seen(ui, "e.id === 'up-s' && e.t === 'wheel' && e.dx < 0", "a ⇧ wheel left over #up-s")
         assert all(e["shift"] for e in left), f"⇧ not held on the wheel: {left}"
+        ui.wait_for("dashboard", f"document.getElementById('up-s').scrollLeft < {right}", timeout=5)
         tiny = ui.native_wheel("dashboard", "#up-s", dy=0.25)
         assert not tiny["ok"] and "no wheel turn" in tiny["error"], f"a sub-pixel wheel rounds to no turn: refused, not ok: {tiny}"
         print(f"ok  nativeWheel: wheel at the selector's centre, deltaY {down[0]['dy']} for dy 120 (it scrolls), ⇧ and deltaX < 0 for dx -40; dy 0.25 refused")
