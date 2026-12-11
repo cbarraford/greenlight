@@ -11,6 +11,7 @@ HOME, MEM = pathlib.Path(os.environ["GREENLIGHT_HOME"]), pathlib.Path(os.environ
 greenlight.CONFIG["agents"] = ["claude", "codex"]
 real_greenlight_ping = greenlight.ping
 live_current_mr_state = orchestrate.current_mr_state
+orchestrate.harness.unavailable = lambda name: None  # simulated launches, independent of local logins
 orchestrate.current_mr_state = orchestrate.scanned_mr_state
 live_branch_has_open_mr = orchestrate.branch_has_open_mr
 orchestrate.branch_has_open_mr = lambda r: False

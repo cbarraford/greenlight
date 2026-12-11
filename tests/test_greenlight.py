@@ -830,7 +830,7 @@ print("github ok")
 
 # --- config.json knobs
 (greenlight.STATE / "config.json").write_text('{"merge_method": "squash"}')
-assert greenlight.config()["merge_method"] == "squash" and greenlight.config()["agents"] == ["claude", "codex"]
+assert greenlight.config()["merge_method"] == "squash" and greenlight.config()["agents"] == ["claude", "codex", "agy"]
 cfg, greenlight.CONFIG = greenlight.CONFIG, greenlight.config()
 with mock.patch.object(audit, "merge_verdict", return_value={"ok": True, "failed": [], "target_oid": "base1"}):
     assert greenlight.evaluate(ws(), mr(), None)["cmd"][-1] == "--squash"

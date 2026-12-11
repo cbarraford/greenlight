@@ -1040,6 +1040,10 @@ def _dispatch_candidates(r, card, first, exhausted, pick):
     guardrails.emit_quota([(a, m, "cap") for a, m, _ in capped], step)
     if not order:
         return [], "rejected: " + out_of_quota(capped)
+    eligible, skips = harness.eligible([(a, m, None) for a, m in order], quota_checked=True)
+    if not eligible:
+        return [], "rejected: no eligible agents: " + ", ".join(skips)
+    order = [(a, m) for a, m, _ in eligible]
     order, held_back = guardrails.split_throttled(order, OPTS.get("quota_throttle_pct"), step)
     if not order:
         return [], "rejected: quota throttle: " + ", ".join(f"{a} over its {w} threshold" for a, _, w in held_back)
