@@ -942,7 +942,8 @@ final class UITestServer {
     }
 
     /// A scroll-wheel turn as the window routes one to the WKWebView: a CGEvent in pixels (a trackpad's precise deltas), made an
-    /// NSEvent over the selector's centre in its window. dx/dy in the page's terms: dy > 0 scrolls down, the page's deltaY > 0.
+    /// NSEvent over the selector's centre in its window. A began/changed/ended gesture lets WebKit perform the default scroll.
+    /// dx/dy in the page's terms: dy > 0 scrolls down, the page's deltaY > 0.
     private func nativeWheel(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
         let target = req["target"] as? String ?? "dashboard"
         guard let sel = req["selector"] as? String, let web = webView(for: target, app: app), let win = web.window else {
@@ -951,20 +952,27 @@ final class UITestServer {
         guard let flags = UITestServer.mods(req, done), let (dx, dy) = UITestServer.offset(req, done) else { return }
         guard dx.rounded() != 0 || dy.rounded() != 0 else { return done(["ok": false, "error": "dx/dy round to no wheel turn (whole pixels)"]) }
         centre(of: sel, in: web, done: done) { xy, p in
-            guard let e = UITestServer.wheel(dx: dx, dy: dy, flags: flags, at: p, in: win) else {
-                return done(["ok": false, "error": "no wheel event at the selector's point"])
+            let x = dx.rounded(), y = dy.rounded()
+            let startX = x == 0 ? 0 : x.sign == .minus ? -1.0 : 1.0
+            let startY = y == 0 ? 0 : y.sign == .minus ? -1.0 : 1.0
+            for (stepX, stepY, phase) in [(startX, startY, CGScrollPhase.began),
+                                          (x - startX, y - startY, .changed), (0.0, 0.0, .ended)] {
+                guard let e = UITestServer.wheel(dx: stepX, dy: stepY, flags: flags, at: p, in: win, phase: phase) else {
+                    return done(["ok": false, "error": "no wheel event at the selector's point"])
+                }
+                web.scrollWheel(with: e)
             }
-            web.scrollWheel(with: e)
             done(["ok": true, "x": xy[0], "y": xy[1]])
         }
     }
 
     /// The wheel's NSEvent at p in win. NSEvent(cgEvent:) finds its window by the window-under-the-pointer field and p by the event's
     /// screen location (top-left origin); with no window found, the screen location stands for the window's, so p goes there instead.
-    private static func wheel(dx: Double, dy: Double, flags: NSEvent.ModifierFlags, at p: NSPoint, in win: NSWindow) -> NSEvent? {
+    private static func wheel(dx: Double, dy: Double, flags: NSEvent.ModifierFlags, at p: NSPoint, in win: NSWindow, phase: CGScrollPhase) -> NSEvent? {
         guard let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: Int32(-dy.rounded()), wheel2: Int32(-dx.rounded()), wheel3: 0) else { return nil }
         let top = NSScreen.screens.first?.frame.maxY ?? 0, s = win.convertPoint(toScreen: p)
         cg.flags = CGEventFlags(rawValue: UInt64(flags.rawValue))
+        cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase.rawValue))
         cg.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(win.windowNumber))
         cg.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(win.windowNumber))
         for at in [CGPoint(x: s.x, y: top - s.y), CGPoint(x: p.x, y: top - p.y)] {
