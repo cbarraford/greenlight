@@ -187,7 +187,8 @@ body.gl-hidden *,body.paused *,.ws[data-offscreen] svg[data-icon="working"]{anim
 #preview .pva{display:flex;flex-wrap:wrap;gap:var(--ds-space-4);padding:var(--ds-space-8) var(--ds-space-12);border-bottom:1px solid var(--hair)}
 #preview .pva button{display:inline-flex;align-items:center;gap:var(--ds-space-4);height:var(--ds-layout-control-height-sm);padding:0 var(--ds-space-8);border:0;border-radius:var(--r-sm);background:var(--fill);color:var(--fg);font:var(--ds-type-label)}
 #preview .pva button:hover:not(:disabled){background:var(--fill-h)} #preview .pva button:disabled{opacity:.5}
-#preview .pvb{flex:1;overflow-y:auto;padding:var(--ds-space-12);display:flex;flex-direction:column;gap:var(--ds-space-12)}
+#preview .pvb{flex:1;overflow-y:auto;overflow-wrap:anywhere;padding:var(--ds-space-12);display:flex;flex-direction:column;gap:var(--ds-space-12)}
+#preview pre{white-space:pre-wrap;margin:0;font:var(--ds-type-caption)}
 #preview .pvm{color:var(--dim);font:var(--ds-type-caption)}
 #preview .pve{padding:var(--ds-space-8);border-radius:var(--r-sm);background:var(--ds-status-crashed-bg);color:var(--ds-status-crashed-fg);font:var(--ds-type-caption)}
 #preview .pvshots{display:grid;grid-template-columns:1fr;gap:var(--ds-space-8)}
@@ -2830,10 +2831,20 @@ async function treeDone(o){
     made.set(o.path, wsInfo(o.repo)?.project || ""); reveal(o.path); save(); return render();
   }
   if (o.op === "preview") {
-    if (o.path && o.path !== curWs) return;
+    if (!pvOpen || (o.path && o.path !== curWs) || (o.request != null && o.request !== pvRequest)) return;
+    clearTimeout(pvTimer);
     pvBusy = false;
+    if (!o.platform && o.error) {
+      previewUnavailable(o.error);
+      return;
+    }
+    if (o.action === "open" && o.port) post({cmd:"port", port:o.port, ws:curWs});
+    if (o.action === "status" && !o.detail && pvData?.detail && pvData.path === curWs) {
+      for (const key of ["detail", "detail_id", "report", "shots"]) o[key] = pvData[key];
+    }
     renderPreview(o);
-    if (pvDirty && pvOpen) { pvDirty = false; previewAction("status") }
+    if (pvDirty) { pvDirty = false; previewAction("status") }
+    else if (o.run?.active) pvTimer = setTimeout(() => previewAction("status"), 1800);
     return;
   }
   if (o.op === "cfg") {  // Save to repo: the file is the look now, so yours goes (Undo brings it back)
@@ -2972,22 +2983,33 @@ addEventListener("mouseover", e => {
   if (r?._ws && quiet) c.hidden ? hoverT = setTimeout(go, 350) : aiming() ? hoverT = setTimeout(go, 180) : go();
 });
 document.documentElement.addEventListener("mouseleave", () => { hoverRow = null; unhover() });
-// right side: split the focused pane + Apple app preview drawer (⌘⇧I)
+// right side: split the focused pane + app preview drawer (⌘⇧I)
+let pvTimer, pvRequest = 0;
+const pvKnown = new Map();
 let pvOpen = false, pvData = null, pvBusy = false, pvDirty = false;
 const pvBtn = iconBtn("", ico("window", 16), "App preview  ⌘⇧I", () => togglePreview(), "App preview");
 pvBtn.id = "pvbtn";
 $("tools").append(pvBtn, iconBtn("", I.splitR(18), "Split right  ⌘D", () => cur && split(cur.focus, false), "Split right"), iconBtn("", I.splitD(18), "Split down  ⌘⇧D", () => cur && split(cur.focus, true), "Split down"));
+function previewUnavailable(error){
+  pvBusy = false;
+  renderPreview({...pvData, unknown:true, error:"Status unknown · " + error});
+  pvTimer = setTimeout(() => previewAction("status"), 4000);
+}
 function previewAction(action, extra = {}){
+  clearTimeout(pvTimer);
+  const request = ++pvRequest;
   if (!curWs || curWs.startsWith("@")) { pvBusy = false; return renderPreview({ok: true, platform: "none", path: curWs || "", shots: []}) }
   if (pvData && pvData.path !== curWs) pvDirty = false;
   pvBusy = true;
-  const base = pvData && pvData.path === curWs ? pvData : {ok: true, path: curWs, scheme: wsName(curWs)};
-  renderPreview(base);
-  post({cmd: "tree", op: "preview", path: curWs, text: JSON.stringify({action, ...extra})});
+  const base = pvData?.path === curWs ? pvData : pvKnown.get(curWs) || {ok:true, path:curWs, scheme:wsName(curWs)};
+  if (action !== "status" || !base.run?.active || base !== pvData) renderPreview(base);
+  pvTimer = setTimeout(() => previewUnavailable("No response from host"), action === "status" ? 15000 : 120000);
+  if (action === "status" && base.detail && !base.report) extra.id = base.detail_id;
+  post({cmd: "tree", op: "preview", path: curWs, text: JSON.stringify({action, request, ...extra})});
 }
 function togglePreview(force){
   pvOpen = force == null ? !pvOpen : !!force;
-  if (!pvOpen) pvDirty = false;
+  if (!pvOpen) { clearTimeout(pvTimer); pvDirty = false; pvRequest++ }
   $("preview").hidden = !pvOpen; pvBtn.classList.toggle("on", pvOpen);
   if (pvOpen) previewAction("status");
   else cur && cur.focus?.t?.focus();
@@ -2995,10 +3017,13 @@ function togglePreview(force){
 }
 function renderPreview(o){
   pvData = o;
+  if (o.run) pvKnown.set(o.path, {...o, detail:null, report:null, shots:[]});
   const box = $("preview"); if (!pvOpen) return;
-  const hadFocus = box.contains(document.activeElement);
+  const focus = box.contains(document.activeElement) ? document.activeElement.textContent : null;
+  const scroll = box.querySelector(".pvb")?.scrollTop || 0;
+  const expanded = box.querySelector(".pvhistory")?.open;
   box.innerHTML = "";
-  const platLabel = o.platform === "ios" ? "iOS" : o.platform === "macos" ? "macOS" : "Preview";
+  const platLabel = o.platform === "ios" ? "iOS" : o.platform === "macos" ? "macOS" : o.platform === "web" ? "Web" : "Preview";
   const hd = el("div", "pvh", `<b>${esc(o.scheme || wsName(o.path || curWs))}</b><span class="tag">${esc(platLabel)}</span>`);
   hd.append(iconBtn("", I.x(14), "Close preview  ⌘⇧I", () => togglePreview(false), "Close preview"));
   box.append(hd);
@@ -3007,22 +3032,50 @@ function renderPreview(o){
     const b = el("button", "", `${ico(ic, 14)}<span>${esc(label)}</span>`);
     b.type = "button"; b.disabled = pvBusy || dis; b.onclick = fn; acts.append(b);
   };
+  const active = !!o.run?.active;
   const isApple = o.platform === "ios" || o.platform === "macos";
-  if (isApple) {
-    addAct("Run", "play", () => previewAction("run", {platform: o.platform}));
-    addAct("Capture", "refresh", () => previewAction("snap", {platform: o.platform}));
+  if (o.unknown) addAct("Reconnect", "refresh", () => previewAction("status"));
+  else if (o.platform === "web") {
+    addAct("Open preview", "play", () => previewAction("open"));
+    addAct("Verify routes", "refresh", () => previewAction("verify"), active);
+  } else if (isApple) {
+    addAct("Run", "play", () => previewAction("run", {platform: o.platform}), active);
+    addAct("Capture", "refresh", () => previewAction("snap", {platform: o.platform}), active);
     if (o.platform === "ios") {
-      addAct("Light", "contrast", () => previewAction("appearance", {platform: "ios", mode: "light"}));
-      addAct("Dark", "contrast", () => previewAction("appearance", {platform: "ios", mode: "dark"}));
+      addAct("Light", "contrast", () => previewAction("appearance", {platform: "ios", mode: "light"}), active);
+      addAct("Dark", "contrast", () => previewAction("appearance", {platform: "ios", mode: "dark"}), active);
     }
-    addAct("Stop", "stop", () => previewAction("stop", {platform: o.platform}));
   } else addAct("Refresh", "refresh", () => previewAction("status"));
+  if (!o.unknown && active && o.run.phase !== "Stopping temporary preview") addAct(o.run.canceling ? "Canceling…" : "Cancel verification", "stop",
+    () => previewAction("cancel", {id:o.run.id}), o.run.canceling);
+  if (!o.unknown && (isApple || o.platform === "web")) addAct("Stop preview", "stop", () => previewAction("stop", {platform:o.platform}));
   box.append(acts);
   const bd = el("div", "pvb");
   if (o.error || o.ok === false) bd.append(el("div", "pve", esc(o.error || "Preview action failed")));
+  function showRun(parent, run){
+    const revision = run.revision === "working" ? "Dirty or unversioned" : run.revision.slice(0, 12);
+    parent.append(el("b", "", esc(run.action + " · " + run.phase)),
+      el("div", "pvm", esc([run.host, run.target, revision, "#" + run.id.slice(0, 8)].join(" · "))));
+    if (run.revision_verified === false) parent.append(el("div", "pvm", "Workspace revision shown · running build unconfirmed"));
+    if (run.error) parent.append(el("div", "pve", esc(run.error)));
+    const links = el("div", "pva");
+    for (const action of run.result ? ["log", "result"] : ["log"]) {
+      const link = el("button", "", action === "log" ? "View log" : "View evidence");
+      link.disabled = pvBusy || o.unknown;
+      link.onclick = () => previewAction(action, {id:run.id});
+      links.append(link);
+    }
+    parent.append(links);
+  }
+  if (o.run) showRun(bd, o.run);
+  if (o.detail) {
+    const subject = [o.run, ...o.history || []].find(r => r?.id === o.detail_id);
+    if (subject) bd.append(el("div", "pvm", esc((o.report ? "Evidence" : "Log") + " · #" + subject.id.slice(0, 8) + " · " + subject.host + " · " + subject.target)));
+    if (subject?.error !== o.detail) bd.append(el("pre", "", esc(o.detail)));
+  }
   const crashes = Array.isArray(o.crashes) ? o.crashes : [];
   if (crashes.length) bd.append(el("div", "pve", `${crashes.length} crash report${crashes.length === 1 ? "" : "s"} detected (${esc(crashes[0].signal || crashes[0].exception || "crash")})`));
-  const metaBits = [o.device, o.sim_udid ? `Sim ${o.sim_udid.slice(0, 8)}` : o.isolated_bundle_id || ""].filter(Boolean);
+  const metaBits = [o.platform === "web" && o.run ? "" : o.device, o.sim_udid ? `Sim ${o.sim_udid.slice(0, 8)}` : o.isolated_bundle_id || ""].filter(Boolean);
   if (metaBits.length) bd.append(el("div", "pvm", esc(metaBits.join(" · "))));
   const shots = Array.isArray(o.shots) ? o.shots.filter(s => s && typeof s.data_uri === "string" && /^data:image\/(png|jpeg|webp);base64,/.test(s.data_uri)) : [];
   if (shots.length) {
@@ -3034,11 +3087,28 @@ function renderPreview(o){
       grid.append(fig);
     }
     bd.append(grid);
-  } else {
-    bd.append(el("div", "pvm", isApple ? "No screenshots yet. Click Run or Capture to snapshot this worktree." : "Open a native Swift iOS or macOS workspace to build, run, and preview it here."));
+  } else if (o.platform === "web" && !o.run) {
+    bd.append(el("div", "pvm", "Open the preview in your browser or check the configured routes in Chromium."));
+  } else if (!o.platform) {
+    bd.append(el("div", "pvm", "Checking preview status…"));
+  } else if (!o.run) {
+    bd.append(el("div", "pvm", isApple ? "No screenshots yet. Click Run or Capture to snapshot this worktree." : "Open an iOS, macOS or web workspace to preview it here."));
+  }
+  if (o.report) {
+    const report = el("details");
+    report.append(el("summary", "", "Result details"), el("pre", "", esc(o.report)));
+    bd.append(report);
+  }
+  if (o.history?.length) {
+    const history = el("details", "pvhistory");
+    history.open = !!expanded;
+    history.append(el("summary", "", "Earlier runs"));
+    for (const run of o.history) showRun(history, run);
+    bd.append(history);
   }
   box.append(bd);
-  if (hadFocus && cur) cur.focus?.t?.focus();
+  if (!o.detail || o.action === "status") bd.scrollTop = scroll;
+  if (focus) Array.from(box.querySelectorAll("button")).find(b => b.textContent === focus && !b.disabled)?.focus({preventScroll:true});
 }
 
 // the sidebar: Local, then each project's workspaces (from every installed ADE), each with its open terminals under it

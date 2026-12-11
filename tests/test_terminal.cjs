@@ -3879,6 +3879,54 @@ test("Basement Apple preview drawer opens via toolbar button and ⌘⇧I, runs a
     "closed preview drawer ignores artifact events");
   await page.keyboard.press("Meta+Shift+I");
   assert.equal(await page.$eval("#preview", e => e.hidden), false, "⌘⇧I reopens preview drawer");
+  const active = {op:"preview", path:"/w/fix-login", platform:"ios", scheme:"PulseApp",
+    run:{id:"12345678", action:"Capture", target:"iPhone 16", host:"sim", revision:"cdefabcd", phase:"Capturing", active:true}};
+  await page.evaluate(o => term.tree(o), active);
+  assert.ok(await page.getByRole("button", {name:"Capture", exact:true}).isDisabled());
+  await page.getByRole("button", {name:"Cancel verification"}).click();
+  const cancel = JSON.parse((await posts(page, "tree")).filter(m => m.op === "preview").pop().text);
+  assert.equal(cancel.action, "cancel");
+  assert.equal(cancel.id, active.run.id);
+});
+
+test("preview reattaches, ignores late replies and reconciles before retry", async page => {
+  await page.evaluate(() => newTab("/w/fix-login"));
+  await page.click("#pvbtn");
+  const message = async () => JSON.parse((await posts(page, "tree")).filter(m => m.op === "preview").pop().text);
+  const reply = async data => page.evaluate(o => term.tree({op:"preview", path:"/w/fix-login", ...o}), data);
+  const button = name => page.locator("#preview").getByRole("button", {name, exact:true});
+  await reply({platform:"web"});
+  await button("Open preview").click();
+  assert.equal((await message()).action, "open");
+  await reply({platform:"web", action:"open", port:20123});
+  assert.equal((await posts(page, "port")).pop().port, 20123);
+  await button("Verify routes").click();
+  const start = await message();
+  assert.equal(start.action, "verify");
+  await button("Close preview").click();
+  await page.click("#pvbtn");
+  const run = {id:"12345678", host:"test", action:"Verify routes", phase:"Checking routes", revision:"working", active:true};
+  await reply({platform:"web", run, request:(await message()).request});
+  await reply({platform:"web", run:null, request:start.request});
+  assert.ok(await button("Verify routes").isDisabled());
+  await button("View log").click();
+  assert.equal((await message()).id, run.id);
+  await reply({platform:"web", run, detail:"Started Chromium"});
+  assert.match(await page.textContent("#preview"), /Started Chromium/);
+  await button("Cancel verification").click();
+  assert.equal((await message()).id, run.id);
+  await reply({error:"offline"});
+  assert.match(await page.textContent("#preview"), /Status unknown.*Checking routes/s);
+  assert.equal(await button("Verify routes").count(), 0);
+  await button("Reconnect").click();
+  assert.equal((await message()).action, "status");
+  await reply({platform:"web", run:{...run, active:false, phase:"Finished", result:true}});
+  await button("View evidence").click();
+  assert.equal((await message()).action, "result");
+  await reply({platform:"web", run:{...run, active:false}, detail:"Four screenshots"});
+  assert.match(await page.textContent("#preview"), /Four screenshots/);
+  await button("Stop preview").click();
+  assert.equal((await message()).action, "stop");
 });
 
 test("restore() discards corrupt partial tab trees cleanly without crashing show/render/snap (BUG-UI-4)", async page => {

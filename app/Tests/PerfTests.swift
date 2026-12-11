@@ -414,6 +414,9 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let tOlder = app.beginCancelableRPC("1:transcript:older:ws-a:ws-a:10")
         let transcriptSeparate = app.isCurrentRPC("1:transcript:new", token: tNew)
             && app.isCurrentRPC("1:transcript:older:ws-a:ws-a:10", token: tOlder)
+        check("preview reads cannot supersede verification or service controls",
+              cancelableTreeRead("preview", previewAction: "status") &&
+              ["snap", "verify", "cancel", "open", "stop"].allSatisfy { !cancelableTreeRead("preview", previewAction: $0) })
         // Per-path tree keys: hovering/loading path B never cancels Delete/Diff for path A
         let tInfoA = app.beginCancelableRPC("term-tree:0:info:/w/a")
         let tInfoB = app.beginCancelableRPC("term-tree:0:info:/w/b")

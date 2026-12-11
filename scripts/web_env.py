@@ -624,11 +624,21 @@ def _managed_listener(root: str, rec: dict[str, Any], url: str) -> bool:
         return False
 
 
+@contextlib.contextmanager
+def _service_lock(path: str | Path):
+    """Serialize the ownership check and service changes, including Compose teardown."""
+    lock = _rc_file(path).with_suffix(".lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with lock.open("a") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
 def start(ws_path: str | Path = ".", timeout: float | None = None, wait: bool = True) -> dict[str, Any]:
     """Run the worktree's dev server / Compose stack in a Basement pane on its isolated ports; wait for health."""
     import pane
 
-    with diag.span("web", op="start") as sp:
+    with diag.span("web", op="start") as sp, _service_lock(ws_path):
         info = inspect_project(ws_path)
         root = info["path"]
         if not info["start"]:
@@ -701,12 +711,16 @@ def _compose_down(root: str, rec: dict[str, Any]) -> bool | None:
     return None
 
 
-def stop(ws_path: str | Path = ".") -> dict[str, Any]:
+def stop(ws_path: str | Path = ".", *, owner: str | None = None) -> dict[str, Any]:
     """Kill the worktree's dev-server pane; a Compose stack also gets `docker compose down` under its project name."""
-    with diag.span("web", op="stop") as sp:
+    with diag.span("web", op="stop") as sp, _service_lock(ws_path):
         root = ios.canonical_ws_path(ws_path)
         rec = load_envs().get(root) or {}
+        if owner is not None and rec.get("session") != owner:
+            return {"ok": True, "killed": False}
         killed = _kill_session(str(rec.get("session") or ""))
+        if owner and not killed and _pane_alive(rec["pane_id"]):
+            return {"ok": False, "cleanup_failed": True}
         for rcf in {str(rec.get("rc_file") or ""), str(_rc_file(root))}:
             if rcf:
                 with contextlib.suppress(OSError):
@@ -861,7 +875,7 @@ def _settle_ms(cfg: dict[str, Any]) -> int:
 
 def snap(ws_path: str | Path = ".", routes: list[str] | None = None, schemes: list[str] | None = None,
          viewports: list[str] | None = None, out_dir: str | Path | None = None, base_url: str = "",
-         managed: bool = False) -> dict[str, Any]:
+         managed: bool = False, cancel_file: Path | None = None) -> dict[str, Any]:
     """Screenshot the running dev server (light/dark × desktop/mobile × routes), record console/page/network errors,
     and write the evidence pack to $GREENLIGHT_HOME/verify/web/<slug>/."""
     with diag.span("web", op="snap") as sp:
@@ -881,10 +895,14 @@ def snap(ws_path: str | Path = ".", routes: list[str] | None = None, schemes: li
                     "schemes": [s for s in (schemes or SCHEMES) if s in SCHEMES] or list(SCHEMES),
                     "viewports": {v: VIEWPORTS[v] for v in (viewports or VIEWPORTS) if v in VIEWPORTS} or dict(VIEWPORTS),
                     "settle_ms": _settle_ms(cfg), "timeout_ms": 30000, "executable": _browser_path()}
+            if cancel_file:
+                plan["cancel_file"] = str(cancel_file)
             n = len(plan["routes"]) * len(plan["schemes"]) * len(plan["viewports"])
             drv = run_driver(plan, Path(info["path"]), timeout=60 + 40 * n)
         else:
             drv = {"ok": False, "error": health.get("error") or "dev server is not healthy: run `web_env.py start` first"}
+        if drv.get("canceled"):
+            return {"ok": False, "canceled": True}
         patterns = [*DEFAULT_IGNORE, *[p for p in (cfg.get("ignore") or []) if isinstance(p, str)]]
         drv = _filter_noise(drv, patterns) if drv.get("ok") else drv
         current = (load_envs().get(info["path"]) or {}) if owned else {}
