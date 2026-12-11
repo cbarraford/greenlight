@@ -36,6 +36,18 @@ def key(name, sub="default"):
     return name if sub == "default" else f"{name}#{sub}"
 
 
+def legacy_subscription(name, location=None):
+    """Profile using the credentials inherited by an unmarked, pre-profile pane, if unique."""
+    field_var = DIRECTORY.get(name)
+    if field_var is None:
+        return None
+    field, _ = field_var
+    legacy = Path(location or Path.home() / f".{name}").expanduser().resolve()
+    matches = [s["id"] for s in for_harness(name)
+               if s.get(field) and Path(os.path.expanduser(s[field])).resolve() == legacy]
+    return matches[0] if len(matches) == 1 else None
+
+
 def split(keyed):
     name, sep, sub = keyed.partition("#")
     return name, sub if sep else "default"

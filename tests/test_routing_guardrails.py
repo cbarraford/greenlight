@@ -186,6 +186,45 @@ def test_dispatch_tries_sibling_subscription_before_next_provider(cfg, gl_home, 
     assert launched[-1] == ("codex", None, None)
 
 
+def test_legacy_unmarked_quota_screen_skips_its_configured_account(cfg, gl_home, monkeypatch):
+    legacy = gl_home / "old-claude"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(gl_home / "scanner-claude"))
+    greenlight.CONFIG["harnesses"] = {"claude": {"subscriptions": [
+        {"id": "a", "label": "Old", "config_dir": str(legacy)},
+        {"id": "b", "label": "New", "config_dir": str(gl_home / "new-claude")},
+    ]}}
+    old = {"id": "old", "agent": {"state": "done", "type": "claude"}}
+    terms = {"old": [{"handle": "pre-upgrade", "agentIdentity": "claude", "tabId": "t", "leafId": "l", "session": "mc-aaaa0001"}]}
+    monkeypatch.setattr(ade_basement, "tmux", lambda *args: f"CLAUDE_CONFIG_DIR={legacy}\n" if args[:1] == ("show-environment",) else "")
+    with mock.patch.object(greenlight, "orca", return_value={"terminal": {"tail": "5-hour limit reached ∙ resets in 1h\n> "}}):
+        assert greenlight.screen(old, terms)["state"] == "rate_limited"
+    assert harness.is_capped("claude#a") == "cooldown"
+    assert harness.is_capped("claude#b") is None
+    assert greenlight.handoff_agent("claude") == "claude"
+    launched = []
+    _dispatch_env(monkeypatch, [])
+    monkeypatch.setattr(orchestrate, "launch", lambda agent, wid, prompt, model=None, effort=None, subscription=None:
+                        launched.append((agent, subscription)))
+    r = row("legacy", "no_conflicts") | {"card": "legacy"}
+    assert orchestrate.dispatch(r, ws_state.load("legacy")) == ("claude", "")
+    assert launched == [("claude", "b")]
+    harness.clear_limit("claude#a")
+    assert harness.is_capped("claude#a") is None
+    assert harness.is_capped("claude#b") is None
+
+
+def test_unidentified_legacy_quota_screen_holds_both_accounts(cfg, gl_home, monkeypatch):
+    greenlight.CONFIG["harnesses"] = {"claude": {"subscriptions": [
+        {"id": "a", "config_dir": str(gl_home / "a")},
+        {"id": "b", "config_dir": str(gl_home / "b")},
+    ]}}
+    monkeypatch.setattr(ade_basement, "tmux", lambda *args: (_ for _ in ()).throw(RuntimeError("session gone")))
+    greenlight.note_limit("claude", ["5-hour limit reached ∙ resets in 1h"], pane="old", session="mc-aaaa0001")
+    assert harness.is_capped("claude#a") == "cooldown"
+    assert harness.is_capped("claude#b") == "cooldown"
+    assert harness.split_capped([("claude#a", None), ("claude#b", None)])[0] == []
+
+
 def test_dispatch_single_candidate_rate_limited_returns_error(cfg, monkeypatch):
     greenlight.CONFIG["routing"] = ROUTING
     launched = []
