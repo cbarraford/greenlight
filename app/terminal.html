@@ -1415,6 +1415,13 @@ function applyPaneEvents(events){
   if (!Array.isArray(events) || !events.length) return;
   if (!restored) { pendingPaneEvents.push(...events); return }
   for (const ev of events) {
+    if (ev?.op === "preview") {
+      if (pvOpen && ev.path === curWs) {
+        if (pvBusy) pvDirty = true;
+        else previewAction("status");
+      }
+      continue;
+    }
     if (!ev || ev.op !== "split" || typeof ev.session !== "string" || !/^mc-[\w-]{1,64}$/.test(ev.session)) continue;
     if ([...panes.values()].some(p => p.session === ev.session)) continue;  // already attached
     const target = [...panes.values()].find(p => p.session === ev.target);
@@ -2724,7 +2731,10 @@ async function treeDone(o){
   }
   if (o.op === "preview") {
     if (o.path && o.path !== curWs) return;
-    pvBusy = false; return renderPreview(o);
+    pvBusy = false;
+    renderPreview(o);
+    if (pvDirty && pvOpen) { pvDirty = false; previewAction("status") }
+    return;
   }
   if (o.op === "cfg") {  // Save to repo: the file is the look now, so yours goes (Undo brings it back)
     if (o.error) return ask({icon: "warn", title: "Couldn't save to the repo", text: esc(o.error), cancel: false});
@@ -2863,12 +2873,13 @@ addEventListener("mouseover", e => {
 });
 document.documentElement.addEventListener("mouseleave", () => { hoverRow = null; unhover() });
 // right side: split the focused pane + Apple app preview drawer (⌘⇧I)
-let pvOpen = false, pvData = null, pvBusy = false;
+let pvOpen = false, pvData = null, pvBusy = false, pvDirty = false;
 const pvBtn = iconBtn("", ico("window", 16), "App preview  ⌘⇧I", () => togglePreview(), "App preview");
 pvBtn.id = "pvbtn";
 $("tools").append(pvBtn, iconBtn("", I.splitR(18), "Split right  ⌘D", () => cur && split(cur.focus, false), "Split right"), iconBtn("", I.splitD(18), "Split down  ⌘⇧D", () => cur && split(cur.focus, true), "Split down"));
 function previewAction(action, extra = {}){
   if (!curWs || curWs.startsWith("@")) { pvBusy = false; return renderPreview({ok: true, platform: "none", path: curWs || "", shots: []}) }
+  if (pvData && pvData.path !== curWs) pvDirty = false;
   pvBusy = true;
   const base = pvData && pvData.path === curWs ? pvData : {ok: true, path: curWs, scheme: wsName(curWs)};
   renderPreview(base);
@@ -2876,6 +2887,7 @@ function previewAction(action, extra = {}){
 }
 function togglePreview(force){
   pvOpen = force == null ? !pvOpen : !!force;
+  if (!pvOpen) pvDirty = false;
   $("preview").hidden = !pvOpen; pvBtn.classList.toggle("on", pvOpen);
   if (pvOpen) previewAction("status");
   else cur && cur.focus?.t?.focus();

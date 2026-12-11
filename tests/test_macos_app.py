@@ -178,7 +178,17 @@ def test_swiftpm_and_xcode_build_test_run_snap_stop_cleanup(gl_home, tmp_path, m
     assert "-g" in opened_argv and "--uitest" in opened_argv and "--demo" in opened_argv
 
     # Non-focus-stealing window snap (also verifies variant path traversal is sanitized)
-    sn = macos_app.snap_windows(ws, variants=["light", "dark"], name="main")
+    import hook_relay
+    (gl_home / "config.json").write_text(json.dumps({"hook_relay": {"enabled": True}}))
+    monkeypatch.setenv("GREENLIGHT_WORKSPACE", str(ws))
+    monkeypatch.setenv("GREENLIGHT_SESSION", "mc-1234abcd")
+    relay_sock = hook_relay.listen()
+    assert relay_sock is not None
+    try:
+        sn = macos_app.snap_windows(ws, variants=["light", "dark"], name="main")
+        assert [event["event"] for event in hook_relay.receive(relay_sock)] == ["artifact"]
+    finally:
+        hook_relay.close(relay_sock)
     assert sn["ok"] is True and sn["window_id"] == 99123
     assert Path(sn["evidence"]).is_file() and "main-dark.png" in Path(sn["evidence"]).read_text()
 
@@ -422,4 +432,3 @@ def test_mac_host_review_fixes_on_a_mac(gl_home, tmp_path, monkeypatch):
     res = macos_app.stop_app(repo)
     assert res["remote"] == "buildbox" and res["stopped_here"] == [4242] and not live
     assert [c[1] for c in calls] == ["verify-release", "stop"]
-

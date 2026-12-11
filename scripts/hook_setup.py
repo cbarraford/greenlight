@@ -101,6 +101,8 @@ def _codex(data: dict[str, Any], install: bool) -> dict[str, Any]:
             if matcher:
                 group["matcher"] = matcher
             kept.append(group)
+            if event == "PostToolUse":
+                kept.append({"matcher": matcher, "hooks": [{"type": "command", "command": command("artifact"), "timeout": 2}]})
         if kept:
             hooks[event] = kept
         else:
@@ -122,6 +124,7 @@ def _agy(data: dict[str, Any], install: bool) -> dict[str, Any]:
         ):
             handler = {"type": "command", "command": command(token), "timeout": 2}
             entry[event] = [{"matcher": matcher, "hooks": [handler]}] if matcher else [handler]
+        entry["PostToolUse"][0]["hooks"].append({"type": "command", "command": command("artifact"), "timeout": 2})
         data[AGY_NAME] = entry
     return data
 

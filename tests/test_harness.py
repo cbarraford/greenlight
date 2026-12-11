@@ -76,6 +76,7 @@ def test_claude_interactive_sends_plain_text_questions_to_ask_tool(harness_env):
     hooks = json.loads(flags[1])["hooks"]
     assert hooks["PreToolUse"][0]["matcher"] == "^AskUserQuestion$"
     assert hooks["PostToolUse"][0]["matcher"] == "^(Edit|Write|MultiEdit|NotebookEdit)$"
+    assert any("--relay artifact" in h["command"] for h in hooks["PostToolUse"][0]["hooks"])
     for event, token in (("SessionStart", "start"), ("UserPromptSubmit", "submit"),
                          ("PermissionRequest", "permission"), ("PreToolUse", "question"),
                          ("PostToolUse", "edit"), ("Stop", "stop")):

@@ -249,7 +249,7 @@ def ask_hook(name):
         "UserPromptSubmit": [{"hooks": [relay("submit")]}],
         "PermissionRequest": [{"hooks": [relay("permission")]}],
         "PreToolUse": [{"matcher": "^AskUserQuestion$", "hooks": [relay("question")]}],
-        "PostToolUse": [{"matcher": "^(Edit|Write|MultiEdit|NotebookEdit)$", "hooks": [relay("edit")]}],
+        "PostToolUse": [{"matcher": "^(Edit|Write|MultiEdit|NotebookEdit)$", "hooks": [relay("edit"), relay("artifact")]}],
         "Stop": [{"hooks": [{"type": "command", "command": cmd}, relay("stop")]}],
     }}
     if conf(name).get("bypass") is True:

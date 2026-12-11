@@ -3948,7 +3948,7 @@ def _woken(ready):
                 _RELAY_LAST.clear()
             for ev in events:
                 key = ev["ws"], ev["session"], ev["event"]
-                if now - _RELAY_LAST.get(key, -1e9) >= 0.25:
+                if ev["event"] == "artifact" or now - _RELAY_LAST.get(key, -1e9) >= 0.25:
                     _RELAY_EVENTS.append(ev)
                     _RELAY_LAST[key] = now
                     poked = True
@@ -4092,17 +4092,30 @@ def _encode_delta_frame(s: dict, st: dict, *, with_trees: bool = False) -> dict:
     return out
 
 
-def _relay_frame(s: dict, pending: dict[str, dict], seen: dict[str, str]) -> None:
+def _queue_relay_events(pending: dict[tuple[str, str], dict], received: list[dict]) -> None:
+    for ev in received:
+        pending[(ev["session"], ev["event"])] = ev | {"seen": time.time()}
+
+
+def _relay_frame(s: dict, pending: dict[tuple[str, str], dict], seen: dict[str, str]) -> None:
     """Only a freshly read pane state may turn a hook wakeup into orchestration work."""
     if "basement" not in s:
         return
     basement = s.get("basement") or {}
     panes = basement.get("panes") or {}
-    paths = {r.get("path") for r in basement.get("trees") or [] if isinstance(r, dict)}
+    rows = {r.get("path"): r for r in basement.get("trees") or [] if isinstance(r, dict)}
     now = time.time()
-    for session, ev in list(pending.items()):
-        if ev["ws"] not in paths:
-            pending.pop(session, None)
+    for key, ev in list(pending.items()):
+        session = ev["session"]
+        if ev["ws"] not in rows:
+            pending.pop(key, None)
+            continue
+        if ev["event"] == "artifact":
+            if session in panes and session in (rows[ev["ws"]].get("agentSessions") or []):
+                basement.setdefault("pane_events", []).append({"op": "preview", "path": ev["ws"], "ts": int(now * 1000)})
+                pending.pop(key, None)
+            elif now - ev["seen"] >= 1.5:
+                pending.pop(key, None)
             continue
         state = (panes.get(session) or {}).get("state")
         if state in ("working", "waiting", "done"):
@@ -4120,9 +4133,9 @@ def _relay_frame(s: dict, pending: dict[str, dict], seen: dict[str, str]) -> Non
                 except Exception as err:  # noqa: BLE001 - the stream still carries the fresh state
                     diag.event("relay", op="enqueue", **diag.failure(err))
             if wanted is None or wanted == state:
-                pending.pop(session, None)
+                pending.pop(key, None)
         if now - ev["seen"] >= 1.5:
-            pending.pop(session, None)
+            pending.pop(key, None)
     # Keep the prior pane state current even when no hook fired in this frame.
     # A second permission prompt after working is a new transition to waiting.
     seen.clear()
@@ -4137,7 +4150,7 @@ def _stream(every, with_trees=False):
     delta_mode = os.environ.get("GREENLIGHT_STREAM_DELTA") == "1"
     st = _stream_state()
     _RELAY_SOCK = hook_relay.listen() if with_trees else None
-    pending: dict[str, dict] = {}
+    pending: dict[tuple[str, str], dict] = {}
     seen: dict[str, str] = {}
     wake_r = wake_w = None
     prev_wake = -1
@@ -4150,8 +4163,7 @@ def _stream(every, with_trees=False):
     try:
         while True:
             received = list(_RELAY_EVENTS)
-            for ev in received:
-                pending[ev["session"]] = ev | {"seen": time.time()}
+            _queue_relay_events(pending, received)
             _RELAY_EVENTS.clear()
             try:
                 s = _frame(with_trees)

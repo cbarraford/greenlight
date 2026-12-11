@@ -87,6 +87,14 @@ def send(event: str) -> bool:
     return sent
 
 
+def artifact_ready(ws_path: str | Path) -> bool:
+    """Signal a new preview image only for the workspace that launched this process."""
+    launched = os.environ.get("GREENLIGHT_WORKSPACE")
+    if not launched or Path(launched).resolve() != Path(ws_path).resolve():
+        return False
+    return send("artifact")
+
+
 def receive(sock: socket.socket) -> list[dict[str, Any]]:
     """Drain one burst. Bad or oversized packets cannot make the stream read hook content."""
     out = []
