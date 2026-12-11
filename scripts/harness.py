@@ -3,7 +3,7 @@
   argv(name, text, model=, effort=, sid=, system=, stream=, images=) -> (cmd, stdin text)
   images: files codex gets as images (--image); the others read them from the paths the message names
   allow: permission rules the user approved for this one turn (claude's --allowedTools, e.g. "Bash(orca host list)")
-  settings: a JSON settings object for claude (--settings), e.g. the chat's permission profile (chief_perms.profile)
+  settings: Chief read profile, translated per harness for chat only (chief_perms.profile)
   route(model, default) -> (harness, model or None): which harness runs a model id
 
 Safe by default: claude only accepts edits, codex runs in its workspace-write sandbox, opencode
@@ -207,6 +207,11 @@ def argv(name, text, model=None, effort=None, sid=None, system=None, stream=Fals
         perms = permissions(name)
         if perms is None:
             raise ValueError(f"{name} has no permission sandbox: set harnesses.{name}.bypass true in config.json to use it")
+    if tools and settings and name == "claude" and perms == h["safe"]:
+        perms = ["--permission-mode", "default"]
+    if tools and settings and name in ("codex", "agy") and perms == h["safe"]:
+        import chief_perms  # noqa: PLC0415
+        perms = chief_perms.chief_args(name, settings)
     if system and not h["system"] and not sid:
         text = system + "\n\n" + text
     opt = lambda flag, v: [flag, v] if v else []

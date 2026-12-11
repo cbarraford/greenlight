@@ -404,6 +404,17 @@ class Norm:
             return self._claude_result(d)
         return []
 
+    def _codex_denial(self, item):
+        kind = item.get("type")
+        if kind == "mcp_tool_call" and item.get("server") == "chief" and item.get("tool") == "chief_read":
+            result = item.get("result")
+            if isinstance(result, dict) and result.get("structured_content") == {"approval_required": True}:
+                self.denials.append({"tool_name": "Bash", "tool_input": item.get("arguments")})
+        elif kind == "command_execution" and item.get("status") == "denied":
+            self.denials.append({"tool_name": "Bash", "tool_input": {"command": item.get("command")}})
+        elif kind == "file_change" and item.get("status") == "denied":
+            self.denials.append({"tool_name": "Edit", "tool_input": {"changes": item.get("changes")}})
+
     def _codex_item(self, t: str, it: dict[str, Any]) -> list[dict[str, Any]]:
         itype = it.get("type")
         if t == "item.started" and itype == "command_execution":
@@ -445,6 +456,8 @@ class Norm:
             self.thread = d.get("thread_id") or self.thread
             return []
         if t in ("item.started", "item.updated", "item.completed"):
+            if t == "item.completed" and (it.get("status") in ("failed", "denied") or it.get("exit_code")):
+                self._codex_denial(it)
             return self._codex_item(t, it)
         if t == "error" and str(d.get("message") or "").startswith("Reconnecting"):
             return [{"e": "status", "text": short(d["message"], 80)}]
@@ -527,10 +540,25 @@ class Norm:
             out.append({"e": "done", "ok": ok, "text": text, "context": self.context, "window": None, "ms": st.get("duration_ms")})
         return out
 
+    def _agy_denied(self, action):
+        name = action.get("action")
+        params = action.get("parameters")
+        cmd = action.get("command") or (params.get("CommandLine") if isinstance(params, dict) else None)
+        # Approved shell calls run in the chat directory. Never silently change the requested cwd.
+        cwd = action.get("cwd") or action.get("Cwd") or (params.get("Cwd") if isinstance(params, dict) else None)
+        if not cwd and name in ("command", "run_command") and isinstance(cmd, str):
+            self.denials.append({"tool_name": "Bash", "tool_input": {"command": cmd}})
+        else:
+            self.denials.append({"tool_name": name or "tool", "tool_input": action})
+
     def _agy_tool(self, step: dict[str, Any]) -> list[dict[str, Any]]:
         self.gem_open = False
         info = step.get("tool_info") or {}
         name, args = step.get("tool_name") or info.get("name") or "tool", info.get("parameters") or {}
+        error = info.get("error")
+        if (step.get("state") == "ERROR" and isinstance(error, dict)
+                and str(error.get("message")).startswith("permission check failed for ")):
+            self._agy_denied({"action": name, "parameters": args})
         args = {"command": args.get("CommandLine", "")} if name == "run_command" else args
         title, detail = step_title("Bash" if name == "run_command" else name, args)
         ident = f"agy-{step.get('step_index')}"
@@ -566,7 +594,15 @@ class Norm:
             return self._agy_tool(step)
         elif event == "result":
             res = d.get("result") or {}
-            denied = res.get("denied_actions") or []
+            raw = res.get("denied_actions")
+            denied = [a if isinstance(a, dict) else {"action": "unknown"} for a in raw] if isinstance(raw, list) else []
+            # The final summary often only names the action. Prefer the full denied step above.
+            recorded = {d["tool_name"] for d in self.denials}
+            for action in denied:
+                name = action.get("action")
+                tool = "Bash" if name in ("command", "run_command") else str(name)
+                if tool not in recorded or action.get("command") or action.get("parameters"):
+                    self._agy_denied(action)
             ok = res.get("status") == "SUCCESS" and not denied
             reply = res.get("response") or self.text
             duration = res.get("duration_seconds")

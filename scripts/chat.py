@@ -149,7 +149,15 @@ def _approval_entry(tool, item, now, by_key, store, items):
     items.append(out)
 
 
-def save_denials_unlocked(denials):
+def _approval_scope():
+    """Window membership, independent of serialization and ordering."""
+    scope = chief_perms.window_only()
+    if scope is None:
+        return ""
+    return hashlib.sha256(json.dumps([sorted(scope["paths"]), sorted(scope["repos"])]).encode()).hexdigest()
+
+
+def save_denials_unlocked(denials, engine="claude"):
     """Persist permission_denials (caller holds scope_lock) and return `approval` items; [] if write fails.
     Every denied call gets an item: exec (Run once: Greenlight runs it), rule, or blocked (shown, never approvable)."""
     store: dict[str, dict] = {}
@@ -160,7 +168,18 @@ def save_denials_unlocked(denials):
     dirs = chief_perms.profile()["permissions"]["additionalDirectories"] if good else []
     for d in good:
         tool = str(d.get("tool_name") or "")
-        _approval_entry(tool, chief_perms.denial_item(tool, d.get("tool_input"), dirs), now, by_key, store, items)
+        item = chief_perms.denial_item(tool, d.get("tool_input"), dirs)
+        if engine != "claude":
+            if item["kind"] == "exec":
+                item["always"] = []
+                tool = f"{engine} command (once only, no persistent grant)"
+            else:
+                item["kind"] = "blocked"
+                tool = f"{engine} {tool} (grant unsupported)"
+        _approval_entry(tool, item, now, by_key, store, items)
+    scope = _approval_scope() if store else ""
+    for rec in store.values():
+        rec.update(engine=engine, scope=scope)
     try:
         _write_approvals(store)
     except OSError:
@@ -174,9 +193,9 @@ def save_denials_unlocked(denials):
     return items
 
 
-def save_denials(denials):
+def save_denials(denials, engine="claude"):
     with scope_lock():
-        return save_denials_unlocked(denials)
+        return save_denials_unlocked(denials, engine)
 
 
 def _load_approvals():
@@ -189,14 +208,14 @@ def _load_approvals():
     return store if isinstance(store, dict) else None
 
 
-def take_approvals_unlocked(ids, rules_ok=True):
+def take_approvals_unlocked(ids, rules_ok=True, engine="claude"):
     """Validate and consume all requested approval ids atomically (caller holds scope_lock): their records, or [] when
     any is missing, expired or (rules_ok False: the turn isn't Claude's) a rule. Nothing is consumed on []."""
     req = list(dict.fromkeys(aid.strip() for aid in ids if isinstance(aid, str) and aid.strip()))
     store = _load_approvals() if req else None
     if store is None:
         return []
-    now, recs = time.time(), []
+    now, recs, scope = time.time(), [], _approval_scope()
     for aid in req:
         rec = store.get(aid)
         if not _valid_record(rec) or (rec.get("kind", "rule") == "rule" and not rules_ok):
@@ -206,6 +225,10 @@ def take_approvals_unlocked(ids, rules_ok=True):
         except (TypeError, ValueError):
             return []
         if not math.isfinite(at) or now - at >= APPROVAL_TTL or at > now + 300:
+            return []
+        if rec.get("engine", "claude") != engine or rec.get("scope", "") != scope:
+            return []
+        if engine != "claude" and rec.get("always"):
             return []
         recs.append(dict(rec, kind=rec.get("kind", "rule")))
     for aid in req:
@@ -243,8 +266,9 @@ PROMPT = (
     "not a brief you write: `python3 " + SCRIPTS + "/dash.py run <workspace> --kind <review|threads|ci|conflicts|verify> --saved`, with "
     "any extra context from the user on stdin (appended after the prompt; `</dev/null` for none). "
     "AskUserQuestion is unavailable here: ask in plain text, one question at a time. "
-    "A tool call denied for lack of permission shows the user that exact call on a card in the app (Run once, Always allow, Deny); "
-    "when they approve a command, Greenlight runs it exactly as shown and your next turn gets its output under APPROVED RUN. "
+    "When available, use chief_read for cat, ls and read-only gh/glab calls and to request other commands. "
+    "Supported denials show a card in the app (Run once, Always allow for eligible Claude commands, Deny). "
+    "When they approve a command, Greenlight runs it exactly as shown and your next turn gets its output under APPROVED RUN. "
     "So when a call is denied, stop and reply `blocked: <the exact call>` and what you needed it for, in one line (in voice "
     "mode, follow the voice note instead: say it's blocked and why, and the `blocked:` line goes after [screen]): never answer "
     "from inference or memory as if you had the data, and never retry it in another form (an env prefix, other flags, a split "
@@ -1673,15 +1697,16 @@ def asked_question(reply):
 
 def _reserve_approvals_unlocked(approve_ids, model, allow):
     """Consume approve_ids inside turn()'s scope_lock when every id is valid: (allow + their rules, exec records, None),
-    else (None, None, err). Rule approvals need a Claude turn (claude's --allowedTools); exec ones run on any harness."""
+    else (None, None, err). Rule approvals need a Claude turn (claude's --allowedTools); exec ones require the issuing harness."""
     if not approve_ids:
         return tuple(allow), [], None
-    claude = harness.route(model)[0] == "claude"
-    recs = take_approvals_unlocked(approve_ids, rules_ok=claude)
+    engine = harness.route(model)[0]
+    claude = engine == "claude"
+    recs = take_approvals_unlocked(approve_ids, rules_ok=claude, engine=engine)
     if not recs:
         if not claude and _any_rule_approval(approve_ids):
             return None, None, "Approvals only apply to Claude turns; switch back to Claude or ask again."
-        return None, None, "That approval expired or was already used. Ask again and approve the new one."
+        return None, None, "That approval expired or was already used, or belongs to another provider or window. Ask again and approve the new one."
     rules = tuple(r["rule"] for r in recs if r["kind"] == "rule")
     return tuple(allow) + rules, [r for r in recs if r["kind"] == "exec"], None
 
@@ -1691,14 +1716,11 @@ def _any_rule_approval(ids):
     return any(isinstance(store.get(i), dict) and store[i].get("kind", "rule") == "rule" for i in ids)
 
 
-def _chief_settings():
-    """The permission profile for a safe-mode Claude Chief (chief_perms.profile); None when its bypass is on."""
-    if harness.conf("claude").get("bypass") is True:
+def _chief_settings(engine="claude"):
+    """The permission profile for a safe-mode Chief (chief_perms.profile); None when its bypass is on."""
+    if engine not in ("claude", "codex", "agy") or harness.conf(engine).get("bypass") is True:
         return None
-    try:
-        return chief_perms.profile()
-    except OSError:
-        return None
+    return chief_perms.profile()
 
 
 def _cap_output(out):
@@ -1814,6 +1836,9 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
                       if delivery_state == "stale" else "the previous reply was interrupted before its question reached the user")
             TURN["stale_note"] = stale_question_notice(reason)
             TURN["stale_cleared"] = True
+        if approve_ids and always and harness.route(model)[0] != "claude":
+            return emit(e="done", ok=False, text="Always allow requires Claude. Approve once on the original provider.",
+                        context=0, window=None, ms=None)
         allow, execs, err_msg = _reserve_approvals_unlocked(approve_ids, model, allow)
         if err_msg:
             return emit(e="done", ok=False, text=err_msg, context=0, window=None, ms=None)
@@ -1828,7 +1853,7 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
         TURN["fallbacks"] = fallbacks
         TURN.pop("pending_denials", None)
         text, terminal = _run_approved(execs, text, (token, reserved_gen), always)
-        TURN["settings"] = _chief_settings()  # after: an Always allow just given counts this turn
+        TURN["approved_exec"] = bool(execs)
         if terminal is None:
             terminal = _turn_owned(text, model, effort, compact=compact, name=name, verbose=verbose, files=files,
                                    reservation=(token, reserved_gen))
@@ -1848,7 +1873,7 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
             had_stale = TURN.pop("stale_cleared", False)
             TURN.pop("stale_note", None)
             TURN.pop("allow", None)
-            TURN.pop("settings", None)
+            TURN.pop("approved_exec", None)
             TURN.pop("done", None)
             TURN.pop("fallbacks", None)
             pending_denials = TURN.pop("pending_denials", None)
@@ -1864,7 +1889,7 @@ def _finalize_turn_unlocked(terminal, owned, had_stale, reserved_gen, delivery, 
     if stale_rearm and (not terminal or not terminal.get("ok")) and not os.path.exists(delivery):
         _mark_question_stale_unlocked()
     if terminal:
-        items = (save_denials_unlocked(pending_denials)
+        items = (save_denials_unlocked(pending_denials, TURN.get("harness", "claude"))
                  if owned and pending_denials is not None and scope_current_unlocked() and generation_unlocked() == reserved_gen else [])
         try:
             if items:
@@ -2083,7 +2108,7 @@ def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
         try:
             cmd, payload = harness.argv(engine, message, model=model, effort=None if request.compact else effort,
                                         sid=session_id, system=request.prompt, stream=True, images=attach.images(request.stored),
-                                        allow=TURN.get("allow", ()) if first else (), settings=TURN.get("settings"))
+                                        allow=TURN.get("allow", ()) if first else (), settings=_chief_settings(engine))
             new_sid, err = run(cmd, engine, payload, norm, check=first and not request.compact, guard=request.guard, defer_done=True)
         except (ValueError, OSError) as exc:
             seen_forget()
@@ -2099,7 +2124,7 @@ def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
         norm.text, norm.denials = "", []
         return invoke(result.new_sid or sid, RETRY_PREFIX + text)
     if (result.err and sid and not request.compact and result.err not in ("Stopped", "another turn running", "model failed")
-            and not TURN.get("allow") and not harness.fallback_reason(_attempt_err_text(result.err, norm))):
+            and not norm.denials and not TURN.get("allow") and not harness.fallback_reason(_attempt_err_text(result.err, norm))):
         emit(e="status", text="Session lost, starting a new one")
         key = f"{engine}:new"
         seen_forget()
@@ -2112,7 +2137,7 @@ def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
 
 def _chat_candidates(model, effort, compact):
     primary_engine, primary_model = harness.route(model)
-    if compact or TURN.get("allow"):  # approvals are scoped to Claude; never fail over to another provider
+    if compact or TURN.get("allow") or TURN.get("approved_exec"):  # approvals pin the provider; never fail over to another provider
         return [(primary_engine, primary_model, None if compact else effort)], False
     chain = harness.fallback_chain(model, effort, fallbacks=TURN.get("fallbacks"), slot="chat")
     ordered, skipped = harness.order_by_availability(chain)
@@ -2153,7 +2178,7 @@ def _run_chat_candidates(ordered, proactive, request):
         if why == "rate_limit":
             harness.record_limit(engine, err_text, model=model)
             ordered[idx + 1:], _ = harness.order_by_availability(ordered[idx + 1:])
-        if not why or result.norm.shells or idx + 1 == len(ordered):
+        if not why or result.norm.denials or result.norm.shells or idx + 1 == len(ordered):
             return result
         _reset_stream_for_fallback(result.norm)
         nxt_engine, nxt_model, _ = ordered[idx + 1]
@@ -2326,15 +2351,15 @@ def _record_reply_unlocked(request, result, question, forge_current, live_worktr
         if saved:
             norm.pending_done["question_id"] = saved
     silent_watch = request.kind == "watch" and (norm.reply or "").strip().lower().startswith("(nothing)")
-    if result.engine == "claude" and not silent_watch:
+    if not silent_watch:
         TURN["pending_denials"] = list(norm.denials)
 
 
 def _commit_turn(request, result):
     norm, err = result.norm, result.err
     if err == "model failed" and norm.pending_done is not None:
-        if result.engine == "claude" and request.kind != "watch":
-            TURN["pending_denials"] = []
+        if request.kind != "watch":
+            TURN["pending_denials"] = list(norm.denials)
         return norm.pending_done
     question = asked_question(norm.reply) if not request.compact and not err else None
     live_targets = _merge_question_targets(question, request.snapshot)
@@ -2346,8 +2371,8 @@ def _commit_turn(request, result):
         _save_turn_session_unlocked(result, request.compact)
         if not request.compact and not err:
             _record_reply_unlocked(request, result, question, forge_current, live_targets.keys())
-        elif result.engine == "claude" and request.kind != "watch" and err != "Stopped":
-            TURN["pending_denials"] = []
+        elif request.kind != "watch" and err != "Stopped":
+            TURN["pending_denials"] = list(norm.denials)
     if err:
         return _turn_failure(short(err, 500), norm.context, norm.window)
     return getattr(norm, "pending_done", None) or None
@@ -2383,7 +2408,7 @@ TURN_ID = re.compile(r"[0-9a-f]{32}\Z")
 TURN_KEEP = 24 * 3600  # a finished turn's file is deleted after this; it holds the reply's text, like the transcript
 TURN_GRACE = 10  # seconds a turn may run before its runner's identity is on file
 END = {"e": "end"}  # the runner's last line: nothing more will come
-QUICK = {"new", "stop", "bg", "bgstop"}  # answered here and now, not turns
+QUICK = {"new", "stop", "bg", "bgstop", "allow"}  # answered here and now, not turns
 TURN_GEN = "GREENLIGHT_TURN_GEN"  # the runner's environment: the conversation generation its turn was sent in
 
 
@@ -2579,7 +2604,7 @@ def send_turn(args, opt):
     if "--approve" in args:  # consumed atomically inside turn() under scope_lock once the chat is reserved
         approve_ids = tuple(x.strip() for x in (opt("--approve") or "").split(",") if x.strip())
         if not approve_ids:
-            return emit(e="done", ok=False, text="That approval expired or was already used. Ask again and approve the new one.",
+            return emit(e="done", ok=False, text="That approval expired or was already used, or belongs to another provider or window. Ask again and approve the new one.",
                         context=0, window=None, ms=None)
     try:
         fallbacks = harness.parse_fallback_flags(args, value_flags=("--model", "--effort", "--name", "--only", "--done", "--approve"))
