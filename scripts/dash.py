@@ -1635,9 +1635,6 @@ def tree_preview(path, payload_text=""):
     target = f"{res['scheme']} · {res['device']}" if want_plat != "web" else "Chromium"
     if (action == "snap" and want_plat not in ("ios", "macos")) or (action == "verify" and want_plat != "web"):
         return {**res, "ok": False, "error": "Preview target changed"}
-    res.update(preview_runs.request(path, action, want_plat, target, str(req.get("id", ""))))
-    if action == "result":
-        res["shots"] = _verify_thumbs("", res, limit=12)
     if want_plat == "web":
         if action == "open":
             service = web_env.start(path, claim=True)
@@ -1647,6 +1644,10 @@ def tree_preview(path, payload_text=""):
                 res.update(ok=False, error=service.get("error") or str(service.get("health")))
         elif action == "stop":
             res.update(web_env.stop(path))
+    res.update(preview_runs.request(path, action, want_plat, target, str(req.get("id", ""))))
+    if action == "result":
+        res["shots"] = _verify_thumbs("", res, limit=12)
+    if want_plat == "web":
         return res
     if want_plat == "none" or action in ("snap", "log", "result", "cancel") or res["run"] and action == "status":
         if not res["run"]:

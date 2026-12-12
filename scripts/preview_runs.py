@@ -79,7 +79,14 @@ def _recover(path: str, folder: Path, current: dict, lease: int) -> bool:
         # The Mac owns this ID already. Reattach without syncing or allocating another run.
         _spawn(path, folder, lease)
         return True
-    _phase(folder, current, "Interrupted", active=False, error="Worker exited without a result")
+    error = "Worker exited without a result"
+    if current.get("temporary_session"):
+        (folder / "cancel").touch()
+        cleanup: dict = {}
+        _cleanup(path, {"session": current["temporary_session"]}, cleanup)
+        if cleanup.get("cleanup_error"):
+            error += " · " + cleanup["cleanup_error"]
+    _phase(folder, current, "Interrupted", active=False, error=error)
     return False
 
 
@@ -130,7 +137,8 @@ def _web(path: str, folder: Path, run: dict) -> dict:
     cancel = folder / "cancel"
     try:
         url = service["url"]
-        _phase(folder, run, "Waiting for preview", target=url)
+        _phase(folder, run, "Waiting for preview", target=url,
+               temporary_session=None if service.get("already_running") else service["session"])
         health = web_env.wait_healthy(url, web_env.inspect_project(path)["ready_timeout"],
                                      alive=lambda: not cancel.exists() and web_env._pane_alive(service["pane_id"]))
         if cancel.exists():

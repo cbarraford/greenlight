@@ -251,3 +251,49 @@ def test_immediate_retry_while_completed_worker_exits(gl_home, tmp_path):
     assert retry["run"]["id"] != rid
     assert retry["history"][0]["id"] == rid
     assert _wait(tmp_path)["result"]
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="managed preview needs tmux")
+def test_failed_open_and_worker_loss_release_temporary_preview(gl_home, tmp_path):
+    _project(tmp_path, 0)
+    (tmp_path / "index.html").unlink()
+    try:
+        service = web_env.start(tmp_path, wait=False)
+        assert service["ok"]
+        assert not web_env.start(tmp_path, claim=True, timeout=0.5)["ok"]
+        root = preview_runs._root(str(tmp_path))
+        rid = "2" * 32
+        folder = root / rid
+        folder.mkdir(parents=True)
+        (folder / "state.json").write_text(json.dumps(dict(id=rid, active=True, temporary_session=service["session"])))
+        (root / "index").write_text(json.dumps([rid]))
+        assert _call(tmp_path)["run"]["phase"] == "Interrupted"
+        assert (folder / "cancel").exists()
+        assert not web_env.status(tmp_path)["running"]
+    finally:
+        web_env.stop(tmp_path)
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="managed preview needs tmux")
+def test_slow_open_returns_run_started_in_another_window(gl_home, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    _project(tmp_path, 0)
+    index = tmp_path / "index.html"
+    index.unlink()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            opened = pool.submit(_call, tmp_path, "open")
+            for _ in range(100):
+                if web_env.inspect_project(tmp_path)["running"]:
+                    break
+                time.sleep(0.05)
+            assert not opened.done()
+            rid = _call(tmp_path, "verify")["run"]["id"]
+            index.write_text("ready")
+            response = opened.result(timeout=15)
+            assert response["port"] and response["run"]["id"] == rid
+            _call(tmp_path, "cancel", id=rid)
+            _wait(tmp_path)
+    finally:
+        web_env.stop(tmp_path)

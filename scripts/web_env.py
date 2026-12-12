@@ -649,10 +649,10 @@ def start(ws_path: str | Path = ".", timeout: float | None = None, wait: bool = 
         if _server_alive(old_pane, old_rc):
             rec = allocate(root, info["port_names"])
             url = _health_url(info, rec)
-            if claim:
-                _rc_file(root).with_suffix(".keep").write_text(str(old.get("session")))
             sp["already"] = True
             health = wait_healthy(url, wait_secs, alive=lambda: _server_alive(old_pane, old_rc)) if wait else None
+            if claim and health and health["ok"]:
+                _rc_file(root).with_suffix(".keep").write_text(str(old.get("session")))
             return {"ok": bool(health["ok"]) if health is not None else True, "already_running": True, "url": url,
                     "ports": rec["ports"], "session": old.get("session"), "pane_id": old_pane,
                     "compose_project": rec.get("compose_project"), "health": health}
