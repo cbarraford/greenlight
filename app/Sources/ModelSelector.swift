@@ -66,7 +66,7 @@ struct ModelSelector: View {
                 favoritesSection(c.modelFavorites.filter { keep($0.model) }, catalog: catalog, activeEffort: activeEffort)
                 VStack(alignment: .leading, spacing: DS.Space.s8) {
                     Text("Provider").font(ds(DS.TypeRole.labelSm)).foregroundColor(dim)
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), spacing: DS.Space.s8)], spacing: DS.Space.s8) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: max(144, fontSize * 11)), spacing: DS.Space.s8)], spacing: DS.Space.s8) {
                         ForEach(catalog) { group in
                             manufacturerButton(group, selected: group.manufacturer == activeMfg,
                                                currentChoice: activeChoice, desiredEffort: activeEffort)
@@ -119,6 +119,10 @@ struct ModelSelector: View {
                     .foregroundColor(selected ? Color(accentSet.fg, dark: isDark) : fg)
                     .lineLimit(1)
                 Spacer(minLength: 0)
+                if selected {
+                    Image(ds: "check", size: iconSize(DS.TypeRole.label.size), medium: true)
+                        .foregroundColor(Color(accentSet.fg, dark: isDark)).accessibilityHidden(true)
+                }
             }
             .padding(.horizontal, DS.Space.s12)
             .frame(height: DS.Layout.controlHeightLg)
@@ -144,7 +148,7 @@ struct ModelSelector: View {
             applyChoice(choice, desiredEffort: desiredEffort)
         } label: {
             HStack(spacing: DS.Space.s8) {
-                Image(ds: choice.icon, size: iconSize(DS.TypeRole.label.size))
+                Image(ds: selected ? "check" : choice.icon, size: iconSize(DS.TypeRole.label.size), medium: selected)
                     .foregroundColor(selected ? Color(accentSet.fg, dark: isDark) : hovered ? fg : sub)
                     .frame(width: DS.Space.s16)
                     .accessibilityHidden(true)
@@ -203,7 +207,7 @@ struct ModelSelector: View {
             if !f.effort.isEmpty, effort.wrappedValue != f.effort { effort.wrappedValue = f.effort }
         } label: {
             HStack(spacing: DS.Space.s8) {
-                Image(ds: ModelManufacturer.of(f.model).icon, size: iconSize(DS.TypeRole.label.size))
+                Image(ds: selected ? "check" : ModelManufacturer.of(f.model).icon, size: iconSize(DS.TypeRole.label.size), medium: selected)
                     .foregroundColor(selected ? Color(accentSet.fg, dark: isDark) : sub)
                     .accessibilityHidden(true)
                 Text(label).font(ds(DS.TypeRole.label))

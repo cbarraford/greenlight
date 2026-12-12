@@ -915,6 +915,89 @@ def verify_repo_subviews(ui: uitest.UITestSession, left: float, shot_dir: Path |
                 p.write_text(prev)
 
 
+def verify_settings_controls(ui: uitest.UITestSession, shot_dir: Path) -> None:
+    """Drive the native choices, links, disclosures and search by their actual hit targets and keyboard commands."""
+    def wait_for_settings(why, predicate):
+        deadline = time.monotonic() + 15
+        while True:
+            state = ui.action("settingsFit")
+            if state["ok"] and predicate(state):
+                assert not state["outside"], (why, state)
+                return state
+            assert time.monotonic() < deadline, (why, state)
+            time.sleep(0.1)
+
+    def click_form(n):
+        press(ui, f"click:SettingsForm~{n}@settings")
+
+    def capture(name):
+        shot = shot_dir / f"settings-{name}.png"
+        assert ui.screenshot(shot, window="settings")["ok"]
+        assert_png(shot)
+
+    assert ui.action("openSettings", tab="General")["ok"]
+    assert ui.action("resize", window="settings", width=1000, height=720)["ok"]
+    wait_for_settings("General rendered", lambda s: s["fields"] >= 2 and s["formKeys"] >= 6)
+    for n, floor in enumerate(("greenlight", "basement", "pipe")):
+        click_form(n)
+        wait_for_settings(f"launch into {floor}", lambda s: s["launch"] == floor)
+        if floor == "basement":
+            assert ui.action("closeSettings")["ok"]
+            assert ui.action("openSettings", tab="General")["ok"]
+            wait_for_settings("reopen with Basement selected", lambda s: s["formKeys"] >= 6 and s["launch"] == "basement")
+    capture("launch")
+    click_form(-1)  # Keyboard shortcuts
+    wait_for_settings("Keyboard link", lambda s: s["tab"] == "Keyboard" and s["fields"] == 1)
+    press(ui, "click:SettingsSidebar~1@settings")
+    wait_for_settings("Appearance rendered", lambda s: s["tab"] == "Appearance" and s["formKeys"] >= 10)
+    click_form(2)  # Dark
+    wait_for_settings("Dark selected", lambda s: s["appearance"] == "dark")
+    click_form(4)  # Teal
+    picked = wait_for_settings("Teal selected", lambda s: s["accent"] == "teal")
+    capture("appearance-dark")
+    click_form(-3)  # Fonts, immediately before Terminal theme and Dashboard
+    expanded = wait_for_settings("both font menus open", lambda s: s["formKeys"] >= picked["formKeys"] + 2)
+    click_form(6)  # Show preview
+    wait_for_settings("preview shown", lambda s: s["formHeight"] > expanded["formHeight"])
+    assert ui.action("scroll", window="settings", height=260)["ok"]
+    capture("appearance-preview")
+    assert ui.action("textSize", to=17)["ok"]
+    press(ui, "click:SettingsWindowView~0@settings")  # Reset appearance stays pinned while scrolling
+    wait_for_settings("reset appearance", lambda s: s["accent"] == "signal" and s["appearance"] == "auto" and s["size"] == 13)
+
+    press(ui, "find@settings")
+    press(ui, *[f"key:{c}@settings" for c in "xyzzy"])
+    wait_for_settings("only Clear search remains", lambda s: s["paneKeys"] == 1)
+    capture("empty-search")
+    press(ui, "key:return@settings")
+    assert ui.action("settingsFit")["tab"] == "Appearance"
+    press(ui, "key:escape@settings")
+    wait_for_settings("Escape restores the list", lambda s: s["paneKeys"] == len(SETTINGS_PANES))
+    press(ui, *[f"key:{c}@settings" for c in "dock"])
+    wait_for_settings("only General matches", lambda s: s["paneKeys"] == 1)
+    press(ui, "key:return@settings")
+    wait_for_settings("Return opens the first result and clears search", lambda s: s["tab"] == "General" and s["paneKeys"] == len(SETTINGS_PANES))
+
+    assert ui.action("openSettings", path="widgets/stages")["ok"]
+    closed = wait_for_settings("built-in stages loaded", lambda s: s["tab"] == "Repositories" and s["formKeys"] >= 10 and s["switches"] >= 4)
+    click_form(2)  # a built-in lifecycle stage in the default fixture
+    wait_for_settings("stage requirement and actions shown", lambda s: s["formHeight"] > closed["formHeight"] and s["buttons"] >= closed["buttons"] + 3)
+    capture("stage-requirement")
+    click_form(2)
+    wait_for_settings("stage collapsed", lambda s: s["formHeight"] == closed["formHeight"] and s["buttons"] == closed["buttons"])
+
+    assert ui.action("openSettings", path="+")["ok"]
+    wait_for_settings("first repository without a project", lambda s: s["fields"] == 2 and s["formKeys"] == 2)
+    capture("first-repository")
+    click_form(0)  # New project, the first control before a project picker is available
+    wait_for_settings("new project appears in the picker", lambda s: s["formKeys"] == 3)
+    assert ui.home
+    projects = json.loads((ui.home / "app-support" / "projects.json").read_text())
+    assert len(projects) == 1 and projects[0]["name"] == "New project", projects
+    assert ui.action("closeSettings")["ok"]
+    print("ok  Settings launch and appearance choices, links, fonts, preview, reset, search, built-in stages and first project")
+
+
 def verify_settings_fit(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     """Issue 372: at Settings' minimum width every pane fits inside the window (light and dark, and every Repositories sub-view),
     and a ~60-character model name in the chat model's Fallbacks (in the list, picked, saved but no longer listed) never pushes it
@@ -2694,6 +2777,7 @@ def main() -> None:
         verify_board_click_modifiers(ui3, shot_dir)
         verify_fullsend_panel(ui3, shot_dir)
         verify_sheet_keeps_control(ui3)
+        verify_settings_controls(ui3, shot_dir)
         assert_clean_web(ui3, "ui3")
         dual_host.result()
 

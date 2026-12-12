@@ -5,118 +5,165 @@ extension SettingsView {
     // MARK: This Mac
 
     @ViewBuilder var general: some View {
-        heading("General", "How Greenlight starts and how it shows up on this Mac.")
-        box {
-            row("Opens to", "The floor Greenlight opens on. New windows (⌘N) always open to the Pipe.") {
-                Picker("Opens to", selection: $c.termOpens) { ForEach(Floors.levels, id: \.0) { Text($0.1).tag($0.0) } }
-                    .labelsHidden().pickerStyle(.segmented).fixedSize()
-            }
-            row("Name", "What the chat calls itself. ⌃⌥M shows or hides it from any app.") {
-                TextField("Greenlight", text: $c.name).textFieldStyle(DSField()).frame(width: 220)
-            }
-            row("Menu bar click", "Glance shows what needs you, plan usage and quick actions under the icon; right-click opens the menu. Window shows or hides Greenlight, and right-click opens the glance.") {
-                Picker("Menu bar click", selection: $c.menuClick) { Text("Glance").tag("glance"); Text("Window").tag("window") }
-                    .labelsHidden().pickerStyle(.segmented).fixedSize()
-            }
-            row("Dock icon", "Debug is the same icon with a grey light. Dev copies start on it.") {
-                HStack(spacing: DS.Space.s16) { ForEach(["Default", "Debug"], id: \.self) { dockTile($0, $0) } }
-            }
-        }
-    }
-
-    func dockTile(_ id: String, _ name: String) -> some View {
-        let on = c.dockIcon == id
-        return Button { c.dockIcon = id } label: {
-            VStack(spacing: DS.Space.s4) {  // the ring is around the icon only, 2pt off it
-                Image(nsImage: Bundle.main.image(forResource: id == "Debug" ? "GreenlightDebug" : "Greenlight") ?? NSApp.applicationIconImage).resizable().frame(width: 48, height: 48)
-                    .padding(DS.Space.s4).overlay(RoundedRectangle(cornerRadius: DS.Radius.lg).stroke(on ? Color(accentSet.ring, dark: isDark) : Color.clear, lineWidth: 2))
-                Text(name).font(ds(DS.TypeRole.caption)).foregroundColor(on ? fg : sub)
-            }.contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityLabel("\(name) Dock icon\(on ? ", selected" : "")")
-    }
-
-    /// Settings › Appearance (§10.20): appearance, accent, contrast, text, the chat look and the terminal's themes, with a live
-    /// preview. ponytail: the neutral-tint slider and Match terminal need the tokens generated at run time; not here yet.
-    @ViewBuilder var appearance: some View {
-        heading("Appearance", "How every window looks. Changes apply at once.")
-        box {
-            row("Appearance", "System follows macOS. The View menu has the same choice.") {
-                Picker("Appearance", selection: Binding(get: { appearanceMode }, set: { m in c.restyle { ud.set(m, forKey: "appearance") }; actions.tick() })) {
-                    ForEach(App.appearances, id: \.0) { Text($0.1).tag($0.0) }
-                }.labelsHidden().pickerStyle(.segmented).fixedSize()
-            }
-            row("Accent", "The primary button, links, focus and the selected item. Status colours never change.") {
-                HStack(spacing: DS.Space.s4) { ForEach(accents, id: \.id) { AccentDot(c: c, a: $0) } }
-            }
-            row("Contrast", "Follows System Settings › Accessibility › Display › Increase contrast.") {
-                Text(NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? "Increased" : "Standard").font(ds(DS.TypeRole.body)).foregroundColor(sub)
-            }
-            row("Text size", "Chat, settings and terminal. The dashboard keeps its own size.") {
-                Text("A").font(sys(size: DS.TypeRole.caption.size)).foregroundColor(sub).accessibilityHidden(true)
-                Slider(value: Binding(get: { fontSize }, set: { v in c.restyle { fontSize = v } }), in: textSizes, step: 1).frame(width: 140).accessibilityLabel("Text size")
-                Text("A").font(sys(size: DS.TypeRole.title.size)).foregroundColor(sub).accessibilityHidden(true)
-                Text("\(Int(fontSize)) pt").font(ds(DS.TypeRole.label).monospacedDigit()).foregroundColor(sub).frame(width: 36, alignment: .trailing)
-            }
-            row("Chat look", "Default follows the appearance; Phosphor is the terminal's green on near-black.") {
-                Picker("Chat look", selection: Binding(get: { c.voice.look.id }, set: { c.voice.look = lookNamed($0) })) {
-                    Text("Default").tag("default"); Text("Phosphor").tag("phosphor")
-                }.labelsHidden().pickerStyle(.segmented).fixedSize()
-            }
-        }
-        previewCard
-        box("Fonts") {
-            row("Chat font", "Messages, the composer and questions.") { fontPicker("Chat font", chatFont) { chatFont = $0 } }
-            row("Code font", "Code blocks, logs and the terminal.") { fontPicker("Code font", codeFont) { codeFont = $0 } }
-        }
-        box("Terminal theme", aside: "The terminal canvas only") {
-            row("In light", "The Basement's terminals while the app is light.") { termTheme(dark: false) }
-            row("In dark", "The Basement's terminals while the app is dark.") { termTheme(dark: true) }
-        }
-        let custom = c.customPage || !c.fluidURL.isEmpty
-        box("Dashboard") {
-            row("Source", custom ? "Your own page, on the left of the window." : "The live workspace dashboard, on the left of the window.") {
-                Picker("Source", selection: Binding(get: { custom }, set: { v in
-                    c.customPage = v
-                    if !v && !c.fluidURL.isEmpty { c.fluidURL = ""; c.reloadFluid() }
-                })) { Text("Built-in").tag(false); Text("Custom").tag(true) }.labelsHidden().pickerStyle(.segmented).fixedSize()
-            }
-            if custom {
-                dependent(off: false) {
-                    row("Location", "A file on this Mac or an http(s) URL. Return reloads it.") {
-                        TextField("File on this Mac or http(s) URL", text: $c.fluidURL).textFieldStyle(DSField()).onSubmit(c.reloadFluid).frame(width: 240)
-                        Button("Reload", action: c.reloadFluid)
+        VStack(alignment: .leading, spacing: DS.Space.s12) {
+            sectionHeader("Open on launch")
+            HStack(alignment: .top, spacing: DS.Space.s16) {
+                ForEach(Floors.levels, id: \.0) { floor in
+                    let description = floor.0 == "greenlight" ? "Dashboard and chat" : floor.0 == "basement" ? "Terminal with sidebar" : "Terminal only"
+                    SettingsChoice(title: floor.1, subtitle: description, selected: c.termOpens == floor.0, floor: floor.0, dark: isDark) {
+                        c.termOpens = floor.0
                     }
                 }
             }
+            HStack(spacing: DS.Space.s4) {
+                keycaps("⌘N")
+                note("always opens a new window in Pipe.")
+            }.frame(maxWidth: .infinity)
         }
-        HStack {
-            Spacer()
-            Button("Reset appearance to defaults") {
-                c.restyle { darkTheme = named("", "Greenlight"); lightTheme = named("", "GitHub Light"); accentName = "signal"; chatFont = "System"; codeFont = "SF Mono"; fontSize = 13
-                    ud.set("auto", forKey: "appearance") }
-                actions.tick()
-            }.buttonStyle(.plain).font(ds(DS.TypeRole.label)).foregroundColor(Color(accentSet.fg, dark: isDark))
+        box("Menu bar and Dock") {
+            row("Menu bar click", c.menuClick == "glance" ? "Show quick actions and items that need you. Right-click for the menu."
+                                                          : "Show or hide Greenlight. Right-click for Glance.") {
+                Picker("Menu bar click", selection: $c.menuClick) { Text("Glance").tag("glance"); Text("Window").tag("window") }
+                    .labelsHidden().pickerStyle(.segmented).fixedSize()
+            }
+            row("Dock icon", "Debug uses a gray center.") {
+                HStack(spacing: DS.Space.s16) { ForEach(["Default", "Debug"], id: \.self) { dockTile($0) } }
+            }
+        }
+        box("Chat") {
+            row("Assistant name", "The name shown in chat and voice mode.") {
+                TextField("Greenlight", text: $c.name).textFieldStyle(DSField()).frame(width: 208).accessibilityLabel("Assistant name")
+            }
+            row("Show or hide the assistant", "Works from any app.") { keycaps("⌃⌥M") }
+        }
+        box {
+            linkRow("Keyboard shortcuts", "View all") { c.settingsTab = "Keyboard" }
         }
     }
 
-    /// A live preview: a chat turn, a status and the primary button, in the appearance, accent and text size you've picked.
-    var previewCard: some View {
-        VStack(alignment: .leading, spacing: DS.Space.s12) {
-            Text("Preview").font(ds(DS.TypeRole.strong)).foregroundColor(fg)
-            VStack(alignment: .leading, spacing: DS.Space.s8) {
-                HStack { Spacer(minLength: DS.Space.s48)
-                    Text("Which MRs need me?").font(ds(DS.TypeRole.bodyCopy, face: chatFont)).foregroundColor(fg)
-                        .padding(.horizontal, DS.Space.s12).padding(.vertical, DS.Space.s8).background(RoundedRectangle(cornerRadius: DS.Radius.md).fill(surface)) }
-                Text("!12 needs your answer; the rest are working.").font(ds(DS.TypeRole.bodyCopy, face: chatFont)).foregroundColor(fg)
-                HStack(spacing: DS.Space.s8) {
-                    Label { Text("Needs you") } icon: { Image(ds: "needs", size: iconSize(DS.TypeRole.label.size)) }.font(ds(DS.TypeRole.label)).foregroundColor(StatusInk.needsInk)
-                    Label { Text("Working") } icon: { Image(ds: "working", size: iconSize(DS.TypeRole.label.size)).modifier(Spin(active: true)) }.font(ds(DS.TypeRole.label)).foregroundColor(StatusInk.working)
-                    Spacer(minLength: DS.Space.s8)
-                    Text("Answer").font(ds(DS.TypeRole.label)).foregroundColor(Color(accentSet.onSolid, dark: isDark)).padding(.horizontal, DS.Space.s12)
-                        .frame(height: DS.Layout.controlHeightMd).background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(accent))
+    func dockTile(_ id: String) -> some View {
+        let on = c.dockIcon == id
+        return Button { c.dockIcon = id } label: {
+            VStack(spacing: DS.Space.s4) {
+                Image(nsImage: Bundle.main.image(forResource: id == "Debug" ? "GreenlightDebug" : "Greenlight") ?? NSApp.applicationIconImage)
+                    .resizable().frame(width: DS.Space.s48, height: DS.Space.s48)
+                    .overlay(RoundedRectangle(cornerRadius: DS.Radius.lg).strokeBorder(on ? Color(accentSet.ring, dark: isDark) : Color.clear, lineWidth: 2))
+                Text(id).font(ds(on ? DS.TypeRole.labelSm : DS.TypeRole.caption)).foregroundColor(on ? fg : sub)
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel("\(id) Dock icon").accessibilityAddTraits(on ? .isSelected : [])
+    }
+
+    var resetAppearanceButton: some View {
+        Button {
+            c.restyle {
+                darkTheme = named("", "Greenlight")
+                lightTheme = named("", "GitHub Light")
+                accentName = "signal"
+                chatFont = "System"
+                codeFont = "SF Mono"
+                fontSize = 13
+                ud.set("auto", forKey: "appearance")
+            }
+            if c.voice.look.id != "default" { c.voice.look = lookNamed("default") }
+            rs.appearanceDetail = nil
+            actions.tick()
+        } label: {
+            Label { Text("Reset appearance") } icon: { Image(ds: "undo", size: iconSize(DS.TypeRole.label.size)) }
+                .font(ds(DS.TypeRole.label)).foregroundColor(sub)
+        }.buttonStyle(.plain).help("Restore the theme, accent, text, chat look, fonts and terminal themes")
+    }
+
+    @ViewBuilder var appearance: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s16) {
+            VStack(alignment: .leading, spacing: DS.Space.s12) {
+                HStack {
+                    sectionHeader("Theme")
+                    Spacer()
+                    note(appearanceMode == "auto" ? "Follows macOS" : appearanceMode == "dark" ? "Dark in every window" : "Light in every window")
                 }
-            }.padding(DS.Space.s16).background(RoundedRectangle(cornerRadius: DS.Radius.md).fill(card)).overlay(RoundedRectangle(cornerRadius: DS.Radius.md).stroke(line))
-        }.accessibilityElement(children: .combine).accessibilityLabel("Preview")
+                HStack(spacing: DS.Space.s16) {
+                    ForEach(App.appearances, id: \.0) { key, name in
+                        SettingsChoice(title: name, selected: appearanceMode == key, floor: "greenlight", dark: key == "auto" ? nil : key == "dark") {
+                            c.restyle { ud.set(key, forKey: "appearance") }
+                            actions.tick()
+                        }
+                    }
+                }
+            }
+            box {
+                row("Accent color", "Used for buttons, links and focus.") {
+                    HStack(spacing: DS.Space.s4) { ForEach(accents, id: \.id) { AccentDot(c: c, a: $0) } }
+                }
+                row("Contrast", "Follows macOS accessibility settings.") {
+                    Image(ds: "lock", size: iconSize(DS.TypeRole.label.size)).foregroundColor(sub).accessibilityHidden(true)
+                    Text(NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? "Increased" : "Standard").font(ds(DS.TypeRole.label)).foregroundColor(sub)
+                }
+            }
+        }
+        textAndChat
+        box("Terminal and dashboard") {
+            appearanceDisclosure(.themes, "Terminal theme", theme.name) {
+                row("In light mode") { termTheme(dark: false) }
+                row("In dark mode") { termTheme(dark: true) }
+            }
+            appearanceDisclosure(.dashboard, "Dashboard", customDashboard ? "Custom" : "Built-in") { dashboardRows }
+        }
+    }
+
+    var textAndChat: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s8) {
+            HStack {
+                sectionHeader("Text and chat")
+                Spacer()
+                Button { rs.showChatPreview.toggle() } label: {
+                    Label { Text(rs.showChatPreview ? "Hide preview" : "Show preview") } icon: { Image(ds: "window", size: iconSize(DS.TypeRole.label.size)) }
+                        .font(ds(DS.TypeRole.label)).foregroundColor(sub)
+                }.buttonStyle(.plain)
+            }
+            box {
+                row("Text size", "Chat, settings and terminal.") {
+                    Text("A").font(ds(DS.TypeRole.caption)).foregroundColor(sub).accessibilityHidden(true)
+                    Slider(value: Binding(get: { fontSize }, set: { v in c.restyle { fontSize = v } }), in: textSizes, step: 1)
+                        .frame(width: 144).accessibilityLabel("Text size")
+                    Text("A").font(ds(DS.TypeRole.title)).foregroundColor(sub).accessibilityHidden(true)
+                    Text("\(Int(fontSize)) pt").font(ds(DS.TypeRole.label).monospacedDigit()).foregroundColor(sub).fixedSize().frame(minWidth: 36, alignment: .trailing)
+                }
+                row("Chat look", c.voice.look.id == "default" ? "Follows the window appearance." : "Green text on a dark background.") {
+                    Picker("Chat look", selection: Binding(get: { c.voice.look.id }, set: { c.voice.look = lookNamed($0) })) {
+                        Text("Default").tag("default"); Text("Phosphor").tag("phosphor")
+                    }.labelsHidden().pickerStyle(.segmented).fixedSize()
+                }
+                appearanceDisclosure(.fonts, "Fonts", "\(chatFont) · \(codeFont)") {
+                    row("Chat font", "Messages, the composer and questions.") { fontPicker("Chat font", chatFont) { chatFont = $0 } }
+                    row("Code font", "Code blocks, logs and the terminal.") { fontPicker("Code font", codeFont) { codeFont = $0 } }
+                }
+            }
+            if rs.showChatPreview { SettingsChatPreview(look: c.look) }
+        }
+    }
+
+    @ViewBuilder private func appearanceDisclosure<V: View>(_ section: RulesStore.AppearanceDetail, _ title: String, _ value: String,
+                                                            @ViewBuilder content: () -> V) -> some View {
+        let expanded = rs.appearanceDetail == section
+        linkRow(title, value, expanded: expanded) { rs.appearanceDetail = expanded ? nil : section }
+        if expanded { dependent(off: false, content) }
+    }
+
+    private var customDashboard: Bool { c.customPage || !c.fluidURL.isEmpty }
+
+    @ViewBuilder private var dashboardRows: some View {
+        row("Source", customDashboard ? "Your own page on the left of the window." : "The live workspace dashboard.") {
+            Picker("Source", selection: Binding(get: { customDashboard }, set: { v in
+                c.customPage = v
+                if !v && !c.fluidURL.isEmpty { c.fluidURL = ""; c.reloadFluid() }
+            })) { Text("Built-in").tag(false); Text("Custom").tag(true) }.labelsHidden().pickerStyle(.segmented).fixedSize()
+        }
+        if customDashboard {
+            row("Location", "A file on this Mac or an http(s) URL. Return reloads it.") {
+                TextField("File on this Mac or http(s) URL", text: $c.fluidURL).textFieldStyle(DSField()).onSubmit(c.reloadFluid).frame(width: 240)
+                Button("Reload", action: c.reloadFluid)
+            }
+        }
     }
 
     /// The terminal canvas's theme in one appearance (§2.5): a swatch of it and the theme menu.
@@ -146,8 +193,7 @@ extension SettingsView {
         }
     }
     @ViewBuilder var chat: some View {
-        heading("Chat & voice", "The chat pane's model, and dictating into it from any app.")
-        box("Model") {
+        box {
             ruled(ModelSelector(c: c, title: "Chat model", hint: "Changes apply from your next message.", model: $c.model, effort: $c.effort, fallbacks: $c.modelFallbacks, tier: .capable))
             toggleRow("Live activity", "Under the reply as \(c.name) works: the running tool call, time, tokens and speed, like Claude Code.", $c.liveLine)
             toggleRow("Verbose activity", "A live log above the message box: \(c.name)'s every command with its output, what your agents are doing, and each move Greenlight makes.", $c.verbose)
@@ -319,7 +365,6 @@ extension SettingsView {
     }
 
     @ViewBuilder var keyboard: some View {
-        heading("Keyboard", "Editing in the chat input, and every shortcut in one place.")
         box("Chat input") {
             toggleRow("Vim editing", "Esc for normal mode · i or a to insert · v to select.", $c.vim)
             dependent(off: !c.vim) {
@@ -328,7 +373,7 @@ extension SettingsView {
                 }
             }
         }
-        shortcuts("In the app", [("New window", "⌘N"), ("Settings", "⌘,"), ("Show or hide chat", "⇧⌘C"), ("Live chat on or off (Esc leaves)", "⇧⌘L"),
+        shortcuts("In the app", [("New window", "⌘N"), ("Settings", "⌘,"), ("Search settings", "⌘F"), ("Show or hide chat", "⇧⌘C"), ("Live chat on or off (Esc leaves)", "⇧⌘L"),
                                  ("Show or hide terminal", "⇧⌘T"), ("Reload dashboard", "⌘R"), ("Up or down a floor", "⌘↑|⌘↓")])
         shortcuts("While typing in the chat", [("Search chat history", "⌃R"), ("Previous or next sent message", "↑|↓"), ("New line", "⇧↩")])
         shortcuts("In any app", [("Show or hide \(c.name)", "⌃⌥M"), ("Dictate to chat", c.shortcut)])
@@ -359,7 +404,6 @@ extension SettingsView {
     }
 
     @ViewBuilder var terminal: some View {
-        heading("Terminal", "The Basement's tabs, and the orbs that ride between it and Greenlight Center.")
         box("Floating orbs") {
             toggleRow("Show floating orbs", "The buttons bottom right that ride between floors. Off: ⌘↑ / ⌘↓ still ride.",
                       Binding(get: { !c.orbsHidden }, set: { c.orbsHidden = !$0 }))
@@ -387,7 +431,6 @@ extension SettingsView {
 
     @ViewBuilder var hosts: some View {
         let ssh = sshHosts(), env = ProcessInfo.processInfo.environment["GREENLIGHT_HOST"]
-        heading("Hosts", "Where Greenlight runs your agents and workspaces, and the machines the Basement opens shells on.")
         box("Greenlight runs on") {
             row("Host", c.hostCheck.isEmpty ? "Needs ssh key auth. Its workspaces, agents, timer and chat live there; this Mac only shows them." : c.hostCheck) {
                 Picker("Host", selection: $c.runHost) {

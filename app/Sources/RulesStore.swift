@@ -21,7 +21,7 @@ final class RulesStore: ObservableObject {
     @Published var repos = [String]()
     @Published var repo = ""
     @Published var stages = [Stage]()
-    @Published var openStages = Set<String>()  // built-in stages whose long requirement is open in Settings
+    @Published var openStages = Set<String>()  // expanded built-in stages in Settings
     @Published var options = [String: String]()
     @Published var rules = ""
     @Published var checklist = ""  // the lifecycle's ## Checklist: diff-triggered reliability checks every agent brief carries
@@ -60,6 +60,9 @@ final class RulesStore: ObservableObject {
     @Published var adeBackend = "native"
     // Settings' own UI state: the sidebar's search, the open project and repo tab, the add forms' drafts
     @Published var q = ""
+    @Published var showChatPreview = false
+    enum AppearanceDetail { case fonts, themes, dashboard }
+    @Published var appearanceDetail: AppearanceDetail?
     @Published var proj = ""
     @Published var rtab = "stages"
     @Published var adding = false

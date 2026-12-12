@@ -5,7 +5,6 @@ extension SettingsView {
     // MARK: Greenlight, on its host
 
     @ViewBuilder var automation: some View {
-        heading("Automation", "What Greenlight does on \(hostLabel) between your visits: scanning workspaces, and the background agents that build the dashboard.")
         let failed = !c.greenlightEveryNote.isEmpty && !c.greenlightEveryLoading
         box("Workspace scan") {
             row("Scan every", c.greenlightEveryLoading ? "Checking \(hostLabel)…" : c.greenlightEvery == 0 ? "Off: nothing scans or starts agents on a schedule."
@@ -83,7 +82,7 @@ extension SettingsView {
         return k.eligible ? past : "A human gate: Greenlight never answers this for you, nor preselects it."
     }
     @ViewBuilder var autonomyPane: some View {
-        heading("Autonomy", "Greenlight guesses your answer from what you answered before, and asks whenever it isn't sure.")
+        note("Greenlight learns from past answers and asks when it’s unsure.")
         Group {
             if let r = c.autonomy {
                 ForEach(r.candidates, id: \.kind) { cand in
@@ -175,7 +174,7 @@ extension SettingsView {
     }
 
     @ViewBuilder var projects: some View {
-        split("Projects", "Repositories and the folders they're checked out in. Each gets its own Basement window.", add: ("New project", { _ = addProject() }),
+        split("Projects", "Group repositories and folders into separate Basement windows.", add: ("New project", { _ = addProject() }),
               empty: rs.projs.isEmpty ? ("folder", "No projects yet", "A project is a set of repositories and the folders they're checked out in.") : nil) {
             ForEach(rs.projs.indices, id: \.self) { i in
                 let p = rs.projs[i], n = pstrings(p, "repos").count, d = pstrings(p, "dirs").count
@@ -240,7 +239,7 @@ extension SettingsView {
     }
 
     @ViewBuilder var repositories: some View {
-        split("Repositories", "Each repo's project, its lifecycle, and the prompts behind the hover card's buttons.",
+        split("Repositories", "Manage where agents run and how changes reach a merge.",
               add: ("Add repository", { rs.adding = true; rs.draftRepo = ""; rs.draftProj = rs.projs.first.map(pid) ?? ""; rs.projNote = "" }),
               empty: allRepos.isEmpty && !rs.adding && !rs.busy ? ("branch", "No repositories yet", rs.projNote.isEmpty ? "A repository gets its own lifecycle, rules and prompts here." : rs.projNote) : nil) {
             ForEach(allRepos, id: \.self) { r in
@@ -267,13 +266,22 @@ extension SettingsView {
         rs.adding = false; rs.pick(p[0]); c.settingsRepo = ""
     }
 
+    private var hasDraftProject: Bool { !rs.draftProj.isEmpty && rs.projs.contains { pid($0) == rs.draftProj } }
+
     @ViewBuilder var addRepoForm: some View {
         box("Add a repository") {
             row("Name", "The repository's folder name: the last part of its path. A remote like gitlab.com/group/repo works too.") {
                 TextField("repo", text: $rs.draftRepo).textFieldStyle(DSField()).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).frame(width: 240).onSubmit(addRepo)
             }
-            row("Project") {
-                Picker("Project", selection: $rs.draftProj) { ForEach(rs.projs.indices, id: \.self) { j in Text(Self.pickName(pname(rs.projs[j]), maxWidth: 115, middle: true)).tag(pid(rs.projs[j])) } }.labelsHidden().fixedSize()
+            row("Project", rs.projs.isEmpty ? "Create a project to add this repository." : nil) {
+                if !rs.projs.isEmpty {
+                    Picker("Project", selection: $rs.draftProj) {
+                        if !hasDraftProject { Text("Choose a project").tag(rs.draftProj) }
+                        ForEach(rs.projs.indices, id: \.self) { j in
+                            Text(Self.pickName(pname(rs.projs[j]), maxWidth: 115, middle: true)).tag(pid(rs.projs[j]))
+                        }
+                    }.labelsHidden().fixedSize()
+                }
                 Button("New project…") { rs.draftProj = addProject(); rs.proj = rs.draftProj }.fixedSize()
             }
         }
@@ -282,14 +290,14 @@ extension SettingsView {
             Spacer()
             Button("Cancel") { rs.adding = false }
             Button("Add repository", action: addRepo).keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
-                .disabled(rs.draftRepo.trimmingCharacters(in: .whitespaces).isEmpty || rs.draftProj.isEmpty)
+                .disabled(rs.draftRepo.trimmingCharacters(in: .whitespaces).isEmpty || !hasDraftProject)
         }
     }
     func addRepo() {
         var name = String(rs.draftRepo.trimmingCharacters(in: .whitespaces).split(separator: "/").last ?? "")
         if name.hasSuffix(".git") { name.removeLast(4) }
         guard name.range(of: #"^[\w.-]{1,100}$"#, options: .regularExpression) != nil else { rs.projNote = "A repo name is letters, digits and ._- only."; return }  // it reaches a shell command
-        guard !rs.draftProj.isEmpty else { rs.projNote = "Pick a project for it."; return }
+        guard hasDraftProject else { rs.projNote = "Pick a project for it."; return }
         setProject(name, rs.draftProj)
         rs.adding = false; rs.rtab = "stages"; rs.pick(name)
     }
@@ -318,12 +326,15 @@ extension SettingsView {
                 if let subtitle = rs.repoPaths[rs.repo] ?? rs.repoCheckouts[rs.repo] ?? rs.localRepoCheckouts[rs.repo] { note(subtitle) }
             }
             Spacer(minLength: 0)
-            Button("Remove", role: .destructive) { removeRepo(rs.repo) }.disabled(rs.busy)
+            Button(role: .destructive) { removeRepo(rs.repo) } label: {
+                Image(ds: "trash", size: iconSize(DS.TypeRole.body.size)).foregroundColor(sub)
+                    .frame(width: DS.Layout.controlHeightMd, height: DS.Layout.controlHeightMd).contentShape(Rectangle())
+            }.buttonStyle(.plain).disabled(rs.busy).help("Remove repository")
                 .accessibilityLabel("Remove \(rs.repo)")
         }
         if !rs.projNote.isEmpty { note(rs.projNote) }
         box {
-            row("Project", "Opens with the project's folders in the Basement. No project takes it out.") {
+            row("Project") {
                 Picker("Project", selection: Binding(get: { proj.map(pid) ?? "" }, set: {
                     if $0 == "+" { setProject(rs.repo, addProject()); c.settingsTab = "Projects" } else { setProject(rs.repo, $0) }
                 })) {
@@ -333,7 +344,7 @@ extension SettingsView {
                     Text("New project…").tag("+")  // "+" is no project's id
                 }.labelsHidden().fixedSize()
             }
-            row("Run Chief and agents on", repoHostHelp) {
+            row("Run agents on", repoHostHelp) {
                 Picker("Host", selection: Binding(get: { rs.repoHostMode }, set: { rs.setHost($0) })) {
                     Text("Server").tag("server")
                     Text("Mac").tag("mac")
@@ -348,10 +359,10 @@ extension SettingsView {
             ViewThatFits(in: .horizontal) {
                 Picker("Repository settings", selection: $rs.rtab) {
                     Text("Lifecycle").tag("stages"); Text(autoFull).tag("auto"); Text("Rules").tag("rules"); Text("Prompts").tag("prompts")
-                }.pickerStyle(.segmented).labelsHidden().fixedSize().frame(maxWidth: .infinity)
+                }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: .infinity)
                 Picker("Repository settings", selection: $rs.rtab) {
                     Text("Lifecycle").tag("stages"); Text(autoShort).tag("auto"); Text("Rules").tag("rules"); Text("Prompts").tag("prompts")
-                }.pickerStyle(.segmented).labelsHidden().fixedSize().frame(maxWidth: .infinity)
+                }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: .infinity)
                 Picker("Repository settings", selection: $rs.rtab) {
                     Text("Lifecycle").tag("stages"); Text(autoFull).tag("auto"); Text("Rules").tag("rules"); Text("Prompts").tag("prompts")
                 }.labelsHidden().fixedSize()
@@ -453,6 +464,38 @@ extension SettingsView {
         saveRow("Save", rs.save)
     }
 
+    /// Show the order at a glance. Opening a built-in stage reveals the original
+    /// key, the complete requirement and its edit actions together.
+    private static let stageLabels = [
+        "mr_open": ("mr", "Open MR"), "ci_green": ("ci", "CI checks"), "no_conflicts": ("conflict", "Resolve conflicts"),
+        "verified": ("verify", "Verify"), "review_bot": ("review", "Assign review bot"), "milestone": ("flag", "Set milestone"),
+        "ready": ("check", "Mark ready"), "threads": ("threads", "Resolve threads"), "approved": ("review", "Approval"),
+        "merge": ("merge", "Merge"),
+    ]
+
+    @ViewBuilder private func builtinStage(_ stage: Stage, moves: some View) -> some View {
+        let (icon, title) = Self.stageLabels[stage.key] ?? ("check", stage.key)
+        let open = rs.openStages.contains(stage.key)
+        Button { rs.openStages.formSymmetricDifference([stage.key]) } label: {
+            HStack(spacing: DS.Space.s8) {
+                Image(ds: icon).foregroundColor(sub)
+                Text(title).font(ds(DS.TypeRole.body)).foregroundColor(fg)
+                Spacer(minLength: 0)
+                Image(ds: open ? "chevron-down" : "chevron-right", size: iconSize(DS.TypeRole.label.size)).foregroundColor(dim)
+            }.frame(minHeight: DS.Space.s24).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel(title).accessibilityValue(open ? "Expanded" : "Collapsed")
+        if open {
+            HStack(spacing: DS.Space.s8) {
+                Text(stage.key).font(ds(DS.TypeRole.code, mono: true)).foregroundColor(fg)
+                note("Built-in")
+                Spacer(minLength: 0)
+                moves
+            }
+            Text((try? AttributedString(markdown: stage.req, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(stage.req))
+                .font(ds(DS.TypeRole.caption)).foregroundColor(dim).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     func stageRow(_ i: Int) -> some View {
         let safeStage: () -> Stage = { i < rs.stages.count ? rs.stages[i] : Stage(key: "", req: "", done: "") }
         let keyBind = Binding(get: { safeStage().key }, set: { if i < rs.stages.count { rs.stages[i].key = $0 } })
@@ -462,7 +505,7 @@ extension SettingsView {
         let ownerBind = Binding(get: { safeStage().owner }, set: { if i < rs.stages.count { rs.stages[i].owner = $0 } })
         let phaseBind = Binding(get: { safeStage().phase }, set: { if i < rs.stages.count { rs.stages[i].phase = $0 } })
         let cur = safeStage(), builtin = rs.builtins[cur.key] != nil
-        let badge = builtin ? "Built-in" : cur.done.hasPrefix("label=") ? "Label" : cur.done.hasPrefix("check=") ? "CI check" : "Your sign-off"
+        let badge = cur.done.hasPrefix("label=") ? "Label" : cur.done.hasPrefix("check=") ? "CI check" : "Your sign-off"
         let moves = HStack(spacing: 0) {
             Button { if i > 0 && i < rs.stages.count { rs.stages.swapAt(i, i - 1) } } label: { Image(ds: "chevron-up").frame(width: 24, height: 24).contentShape(Rectangle()) }.disabled(i == 0).accessibilityLabel("Move stage \(i + 1) up")
             Button { if i + 1 < rs.stages.count { rs.stages.swapAt(i, i + 1) } } label: { Image(ds: "chevron-down").frame(width: 24, height: 24).contentShape(Rectangle()) }.disabled(i >= rs.stages.count - 1).accessibilityLabel("Move stage \(i + 1) down")
@@ -473,25 +516,16 @@ extension SettingsView {
         return ruled(HStack(alignment: .top, spacing: DS.Space.s12) {
             Text("\(i + 1)").font(sys(size: DS.TypeRole.label.size).monospacedDigit()).foregroundColor(dim).frame(width: 18, alignment: .trailing).padding(.top, 5)
             VStack(alignment: .leading, spacing: DS.Space.s4) {
-                HStack(spacing: DS.Space.s8) {
-                    if builtin { Text(cur.key).font(sys(size: DS.TypeRole.label.size, weight: .semibold, design: .monospaced)).foregroundColor(fg).padding(.top, 4) }
-                    else { TextField("key", text: keyBind).textFieldStyle(DSField()).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).frame(minWidth: 60, maxWidth: 180).accessibilityLabel("Stage \(i + 1) key") }
-                    Text(badge).font(sys(size: DS.TypeRole.caption.size, weight: .medium))
-                        .foregroundColor(builtin ? sub : accent).padding(.horizontal, DS.Space.s8).frame(height: 20)
-                        .background(RoundedRectangle(cornerRadius: DS.Radius.xs).fill(builtin ? surface : accent.opacity(0.12))).padding(.top, 2).fixedSize()
-                    Spacer(minLength: 0)
-                    moves
-                }
-                if builtin {  // `code` in the requirement reads as code; a long one opens on More
-                    let long = cur.req.count > 160, open = rs.openStages.contains(cur.key)
-                    Text((try? AttributedString(markdown: cur.req, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(cur.req))
-                        .font(ds(DS.TypeRole.caption)).foregroundColor(dim).lineLimit(long && !open ? 2 : nil).fixedSize(horizontal: false, vertical: true)
-                    if long {
-                        Button(open ? "Less" : "More") { rs.openStages.formSymmetricDifference([cur.key]) }
-                            .buttonStyle(.plain).font(ds(DS.TypeRole.caption)).foregroundColor(Color(accentSet.fg, dark: isDark)).accessibilityLabel(open ? "Show less of stage \(i + 1)" : "Show all of stage \(i + 1)")
+                if builtin {
+                    builtinStage(cur, moves: moves)
+                } else {
+                    HStack(spacing: DS.Space.s8) {
+                        TextField("key", text: keyBind).textFieldStyle(DSField()).font(ds(DS.TypeRole.label, mono: true))
+                            .frame(minWidth: 60, maxWidth: 180).accessibilityLabel("Stage \(i + 1) key")
+                        chip(badge).fixedSize()
+                        Spacer(minLength: 0)
+                        moves
                     }
-                }
-                else {
                     TextField("Requirement", text: reqBind).textFieldStyle(DSField()).accessibilityLabel("Stage \(i + 1) requirement")
                     HStack(spacing: DS.Space.s8) {
                         Picker("Done when", selection: Binding(
@@ -596,7 +630,7 @@ extension SettingsView {
     }
 
     @ViewBuilder var instructions: some View {
-        heading("Instructions", "Standing instructions Greenlight reads in the chat and on every run: how to talk to you, what to never do, what to always check. A repo's own rules live in Repositories › Rules.")
+        note("These instructions apply to chat and every run. Set repository-specific rules in Repositories › Rules.")
         editor($rs.instructions, "Instructions for Greenlight", height: 380, placeholder: "Reply in short sentences.\nNever push to main without asking.")
         saveRow("Save instructions", rs.saveInstructions) { note("Instructions.md on \(hostLabel)") }
         box("Always allowed in the chat", aside: "On \(hostLabel)") {
@@ -614,7 +648,7 @@ extension SettingsView {
     /// Settings → Import (#195): another ADE's repos and goals into Greenlight's own engine. Read-only on the other side,
     /// a goal you have is never overwritten, and it can run again any time.
     @ViewBuilder var importPane: some View {
-        heading("Import", "Bring repositories and workspace goals in from another workspace app. Nothing there changes, a goal you already have is kept, and you can run it again any time.")
+        note("Bring in repositories and workspace goals. The original app and your existing goals stay unchanged.")
             .onAppear { rs.importDetect() }
         box("From", aside: "On \(hostLabel)") {
             ForEach(RulesStore.importSources, id: \.0) { s in
@@ -656,7 +690,7 @@ extension SettingsView {
     func tildePath(_ p: String) -> String { let h = NSHomeDirectory(); return p.hasPrefix(h + "/") ? "~" + p.dropFirst(h.count) : p }
 
     @ViewBuilder var memory: some View {
-        split("Memory", "What Greenlight has learned, one note each. It reads them before every run.",
+        split("Memory", "Greenlight reads these notes before every run.",
               add: ("New note", { rs.note = ""; rs.noteText = "---\nname: \ndescription: \nmetadata:\n  type: project\n---\n\n" }),
               empty: rs.notes.isEmpty && rs.note.isEmpty && rs.noteText.isEmpty && !rs.busy ? ("bookmark", "No notes yet", "A note is one thing Greenlight has learned. It reads them before every run.") : nil) {
             ForEach(rs.notes, id: \.name) { n in
