@@ -899,7 +899,7 @@ def show(worktree_id):
 
 def read(handle, limit):
     lines = tmux("capture-pane", "-p", "-e", "-t", handle, "-S", f"-{int(limit)}").splitlines()
-    return {"terminal": {"handle": handle, "tail": [screen_line(x) for x in lines], "draft": draft([plain(x, ghost=False) for x in lines])}}
+    return {"terminal": {"handle": handle, "tail": [screen_line(x) for x in lines], "draft": draft([plain(x, ghost=False) for x in lines], capture=lines)}}
 
 
 def send(handle, text, enter):

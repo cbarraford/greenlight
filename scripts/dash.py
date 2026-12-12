@@ -2700,6 +2700,10 @@ def ask_user(name, model=None, effort="low", fallbacks=None, suggest=False):
     fallback = (qs[0]["question"] if qs else "") or _pane_question(tail)
     if opts:  # "Type something." (2.1.339: "Type something else") needs a second, typed step in the picker; that one is answered in the workspace
         pq, det = ("", {}) if hooks else picker(tail)
+        if ag.get("agentType") == "codex" and qs:
+            question, opts, details = _codex_labels(opts, qs, tail)
+            pq = question or pq
+            det.update(details)
         key = chat_key(opts)  # not an answer: the page offers it as a chat about the question (answer(chat=True)),
         chat = key if ag.get("stateStartedAt") and "lastAssistantMessage" in ag else None  # an ADE that says when a turn ends and what was said (not herdr, basement)
         return {"name": name, "question": (ask_q if plan or hooks else pq or ask_q or fallback or q)[-4000:], "kind": "menu", "chat": chat, "said": q[-4000:] if chat else "",  # said: in a chat, its reply
@@ -2839,6 +2843,35 @@ def _workspace_questions(w, ag, tail, asking):
         return []
     qs = pending_questions(ag.get("sessionCwd") or w.get("path"), ag.get("agentType"), _explicit_session_id(ag))
     return qs if _on_screen(qs, tail) else []
+
+
+def _codex_labels(opts, qs, tail):
+    """Keep the live digits. Split off descriptions only for matching rollout options."""
+    current = next(((i, m) for i, line in reversed(list(enumerate(tail))) if (m := ade_common.CODEX_QUESTION_RE.fullmatch(line.strip()))), None)
+    if not current:
+        return "", opts, {}
+    start, match = current
+    index = int(match[1]) - 1
+    end = next((i for i in range(start + 1, len(tail)) if MENU_RE.match(tail[i])), len(tail))
+    if len(qs) != int(match[2]) or not 0 <= index < len(qs):
+        return "", opts, {}
+    question = qs[index]["question"]
+    options = qs[index].get("options")
+    if not isinstance(options, list) or question.split() != " ".join(tail[start + 1:end]).split():
+        return "", opts, {}
+    options = [*options, {"label": "None of the above", "description": "Optionally, add details in notes (tab)"}]
+    details = {}
+    labels = []
+    for key, row in opts:
+        index = int(key) - 1
+        opt = options[index] if 0 <= index < len(options) else None
+        if isinstance(opt, dict) and isinstance(opt.get("label"), str) and isinstance(opt.get("description"), str):
+            label, detail = opt["label"], opt["description"]
+            if label.strip() and not (CHAT_RE.fullmatch(label) or TYPE_RE.fullmatch(label)) and row.split() == (label + " " + detail).split():
+                row = label
+                details[key] = detail
+        labels.append((key, row))
+    return ade_common.clean_prompt_str(question), labels, details
 
 
 def _pane_question(tail):
@@ -3015,9 +3048,19 @@ def _special_answer(name, text, pick, ag, h, tail, asking):
     return None
 
 
-def _record_choice(name, ag, asking, tail, opts, text):
+def _answer_menu(w, ag, asking, tail):
+    if ag.get("state") == "done":
+        return "", []  # a numbered list in its reply isn't a picker
+    opts = menu(tail)
+    if opts and ag.get("agentType") == "codex":
+        question, opts, _ = _codex_labels(opts, _workspace_questions(w, ag, tail, asking), tail)
+        return question, opts
+    return "", opts
+
+
+def _record_choice(name, ag, asking, tail, opts, text, question=""):
     import decisions
-    question = ade_common.format_prompt_text(asking) or picker(tail)[0] or _pane_question(tail) or ag.get("said") or ag.get("lastAssistantMessage")
+    question = question or ade_common.format_prompt_text(asking) or picker(tail)[0] or _pane_question(tail) or ag.get("said") or ag.get("lastAssistantMessage")
     if question:
         decisions.quiet("workspace_answers", name, [(question, [l for _, l in opts], dict(opts).get(text, text))])
 
@@ -3041,7 +3084,7 @@ def answer(name, text, chat=False, pick=False, batch_term=None):
     handled = _special_answer(name, text, pick, ag, h, tail, asking)
     if handled:
         return handled
-    opts = [] if ag.get("state") == "done" else menu(tail)  # at its prompt, a numbered list in its reply isn't a picker
+    question, opts = _answer_menu(w, ag, asking, tail)
     text = " ".join(_strip_ctrl(text).split())  # one line: a newline would submit half the answer
     if pick and MENU_KEY_RE.fullmatch(text) and text not in {k for k, _ in opts}:  # an option click on a picker answered since (whatever state the ADE still reports); a typed "3" answers a reply
         return {"error": "its agent isn't showing that menu any more; answer it in words"}
@@ -3063,7 +3106,7 @@ def answer(name, text, chat=False, pick=False, batch_term=None):
     else:
         greenlight.orca("terminal", "send", "--terminal", h, "--text", text, "--enter")
     if not chat and not batch_term:
-        _record_choice(name, ag, asking, tail, opts, text)
+        _record_choice(name, ag, asking, tail, opts, text, question)
     _note_answer(name, "asked the agent about its question" if chat else "answered the agent", text)
     return {"ok": True, "since": ag.get("stateStartedAt")}
 
