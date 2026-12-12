@@ -403,7 +403,8 @@ def test_hybrid_concurrency_parallel_local_gates_and_fail_fast(isolated, tmp_pat
 
 # ---- 4. Split CPU/GUI slot pools & multi-host pool selection ----
 
-def test_split_remote_pools_and_multi_host_selection(isolated, tmp_path):
+def test_split_remote_pools_and_multi_host_selection(isolated, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
     _, tryout, *_ = isolated
     repo = tmp_path / "repo"
     repo.mkdir()

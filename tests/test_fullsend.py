@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -1722,7 +1723,12 @@ def test_pending_rebase_question_is_for_display_only(gl_home, monkeypatch):
     assert "Ignore" not in status and "stale run" not in status and "asking" not in row["agent"]
     assert orchestrate.plan([row], {}, judge=False)[0]["do"] == "skip"
     original = tail[:]
-    for changed in (["› a new request"], ["? Latest?", "  • one", "• incomplete"], ["› another", "? for shortcuts"]):
+    for footer in ([], ["› "], ["› Ask Codex to do anything"], ["› draft", "", "  50% context left"]):
+        tail[:] = ["? Which side?", "  • Local", "  • Remote", *footer]
+        greenlight._rebase_question(row, terms)
+        assert row["rebase"]["question"] == "Which side? • Local • Remote"
+    for changed in (["› a new request"], ["› new", "• Done", "›", "", "  50% context left"],
+                    ["? Latest?", "  • one", "• incomplete"], ["› another", "? for shortcuts"]):
         tail[:] = original + changed
         greenlight._rebase_question(row, terms)
         assert "question" not in row["rebase"]
@@ -1742,6 +1748,9 @@ def test_current_waits_precede_stale_full_send_status(gl_home):
                 activity=[{"kind": "rereview", "ok": False, "sha": row["mr"]["sha"][:12], "target": "main",
                            "detail": "NoScopeCreep"}])
     assert "NoScopeCreep" in dash._full_send_status(row, card, {})
+    row["next"].update(owner="me", action="agent is waiting in %42 · histories have diverged")
+    assert "diverged" in dash._full_send_status(row, card, {"state": "waiting"})
+    row["next"].update(owner="agent", action="Fix CI")
     card["activity"][0]["sha"] = "older"
     assert "NoScopeCreep" not in dash._full_send_status(row, card, {})
 
@@ -1781,6 +1790,22 @@ def test_ci_retry_rechecks_checkout_before_spending_budget(gl_home, monkeypatch)
     monkeypatch.setattr(ws_state, "record_ci_retry", lambda *a, **k: pytest.fail("spent retry"))
     job = {"name": "tests", "url": "https://github.com/octo/greenlight/actions/runs/1/job/2", "id": "2"}
     action = {"do": "ci_retry", "generation": member["generation"], "jobs": [job], "sha": row["mr"]["sha"]}
+    assert "checkout" in orchestrate.act_one(row, row["name"], action, {})[0]
+
+
+def test_retry_loses_its_checkout_or_gains_a_commit(gl_home, git_repo, monkeypatch):
+    root = git_repo(branch="b7")
+    row = _row(str(root))
+    sha = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+    row["mr"].update(role="author", pipeline="failed", sha=sha)
+    fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"], branch="b7")
+    monkeypatch.setattr(orchestrate.ci_intel, "gate", lambda *args: {"do": "ci_retry", "sha": sha})
+    action = orchestrate.plan([row], {}, judge=False)[0]
+    assert action["do"] == "ci_retry"
+    subprocess.run(["git", "-C", str(root), "commit", "--allow-empty", "-qm", "fix"], check=True)
+    assert orchestrate.plan([row], {}, judge=False)[0]["do"] != "ci_retry"
+    assert "checkout" in orchestrate.act_one(row, row["name"], action, {})[0]
+    root.rename(root.with_name("moved"))
     assert "checkout" in orchestrate.act_one(row, row["name"], action, {})[0]
 
 

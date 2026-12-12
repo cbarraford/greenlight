@@ -1167,6 +1167,23 @@ def test_ci_native_suites_share_one_tryout_gui_slot(isolated_env, tmp_path, monk
     monkeypatch.setenv("HOME", str(tmp_path))
     folder = tmp_path / ".greenlight-tryout/locks/gui"
     slot = folder / "slot-1.lock"
+    monkeypatch.setenv("GREENLIGHT_GUI_ASSIGNMENT", "remote")
+    def remote(host, body, timeout):
+        return json.loads(subprocess.check_output([sys.executable, "-c", body], text=True, timeout=timeout))
+
+    monkeypatch.setattr(tryout, "_remote_inline_py", remote)
+    with tryout.acquire_slot(folder, label="ci"):
+        custom = str(tmp_path / "custom")
+        assert tryout.remote_doctor("mini", remote_root=custom)["busy"]
+        assert tryout.remote_status("mini", custom)["pools"]["gui"][0]["label"] == "ci"
+        assert tryout._probe_host_slot("mini", custom, "gui")["busy"]
+        for split, assigned in ((True, True), (True, False), (False, False)):
+            if not assigned:
+                monkeypatch.delenv("GREENLIGHT_GUI_ASSIGNMENT", raising=False)
+            bundle = tryout.exec_local(tmp_path, tmp_path / "out", ["test-ui"], "swift", Path(custom) / "locks",
+                                       min_free_gb=0, slot_wait_secs=1, split_pools=split)
+            assert not bundle["ok"] and bundle["telemetry"]["gui_busy"]
+            assert not bundle["gates"]
     seen = []
 
     def suite(cmd, *, timeout, stream):

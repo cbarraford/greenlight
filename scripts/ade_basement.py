@@ -270,7 +270,7 @@ def _claude_spin_lines(raw_lines):
 def agent_type(title, cmd=""):
     """Identify a Basement pane's agent (claude, codex, agy, gemini, opencode, pi) from its title glyph or tmux command, else None."""
     g = (title or "")[:1]
-    if "⠀" <= g <= "⣿" or g == "✳":
+    if g == "✳":
         return "claude"
     if g == "⌬":
         return "codex"
@@ -289,6 +289,9 @@ def agent_type(title, cmd=""):
         return "opencode"
     if low == "pi":
         return "pi"
+    # Codex also spins a braille title. Only infer Claude when the command is inconclusive.
+    if "⠀" <= g <= "⣿":
+        return "claude"
     return None
 
 

@@ -290,6 +290,18 @@ def test_basement_state_never_done_on_a_prompt():
     assert ade_basement.state("x", CODEX_ANSWERED, "codex") == "done"
 
 
+def test_codex_spinner_does_not_hide_a_permission_prompt():
+    pane = {"handle": "%7", "title": "⠋ Reviewing changes", "cmd": "codex"}
+    for cmd in ("claude", ""):
+        assert ade_basement._pane_agent({**pane, "cmd": cmd}) == ("claude", "working", None, False)
+    with mock.patch.object(ade_basement, "screen", return_value=CODEX_RUN):
+        kind, state, ask, _ = ade_basement._pane_agent(pane)
+    assert (kind, state) == ("codex", "waiting")
+    assert ask["agent"] == "codex" and ask["cmd"] == "make lint"
+    with mock.patch.object(ade_basement, "screen", return_value=["◦ Working (1m 32s • esc to interrupt)"]):
+        assert ade_basement._pane_agent(pane) == ("codex", "working", None, False)
+
+
 def test_basement_listing_carries_the_prompt():
     pane = {"handle": "%7", "session": "mc-a", "cwd": "/w/a", "title": "[ ! ] Action Required", "at": "0", "cmd": "codex"}
     with mock.patch.object(ade_basement, "screen", return_value=CODEX_RUN):

@@ -3120,23 +3120,37 @@ def _rebase_question(row, terminals):
         return
     if not isinstance(tail, str | list):
         return
-    parts: list[str] = []
-    for line in tail.splitlines() if isinstance(tail, str) else tail:
-        text = ade_common.screen_line(str(line)).rstrip()
+    lines = [ade_common.screen_line(str(line)).rstrip() for line in (tail.splitlines() if isinstance(tail, str) else tail)]
+    row["rebase"].pop("question", None)
+    if question := _last_rebase_choice(lines):
+        row["rebase"]["question"] = question
+
+
+def _last_rebase_choice(lines):
+    """Only keep the latest turn. A composer with a footer or placeholder is still unsent."""
+    for i in range(len(lines) - 1, -1, -1):
+        text = lines[i]
         if text.startswith("› "):
-            row["rebase"].pop("question", None)
-            parts = []
-        elif text.startswith("? ") and text != "? for shortcuts":
-            row["rebase"].pop("question", None)
-            parts = [text[2:]]
-        elif parts and text.startswith("  • "):
-            parts.append(text.strip())
-        elif parts and text.startswith("  "):
-            parts[-1] += " " + text.strip()
-        elif parts and text.startswith("• "):
-            if len(parts) >= 3 and parts[0].endswith("?"):
-                row["rebase"]["question"] = ade_common.clean_prompt_str(" ".join(parts))[:1000]
-            parts = []
+            under = lines[i + 1:]
+            if any(line.startswith(("›", "• ")) for line in under):
+                return ""
+            if not ade_common.PLACEHOLDER_RE.fullmatch(text[2:]) and ade_common._codex_footer(under, True) == len(under):
+                return ""
+        if text.startswith("? ") and text != "? for shortcuts":
+            break
+    else:
+        return ""
+    parts = [text[2:]]
+    for line in lines[i + 1:]:
+        if line.startswith(("• ", "›")):
+            break
+        if line.startswith("  • "):
+            parts.append(line.strip())
+        elif line.startswith("  "):
+            parts[-1] += " " + line.strip()
+    if len(parts) >= 3 and parts[0].endswith("?"):
+        return ade_common.clean_prompt_str(" ".join(parts))[:1000]
+    return ""
 
 
 def screen(ws, terminals):

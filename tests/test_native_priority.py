@@ -69,3 +69,4 @@ def test_native_ci_reserves_the_tryout_desktop():
     job = NATIVE.split("\n  ci-gate:", 1)[0]
     assert 'UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" exec python3 -u scripts/tryout.py _ci-ui' in job
     assert "exec python3 -u tests/test_uitest" not in job
+    assert int(job.split("timeout-minutes:")[1].split()[0]) >= 10 + 7 + 5 + 5 + 3

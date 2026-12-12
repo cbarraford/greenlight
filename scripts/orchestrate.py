@@ -1893,7 +1893,7 @@ def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
     if not waiting and (ci_act := ci_intel.gate(r, card)):
         if recovery and recovery.get("local_hold"):
             return recovery, False, records
-        if not recovery or ci_act["do"] != "ci_retry":
+        if ci_act["do"] != "ci_retry" or (not recovery and not (generation and local_ahead(r))):
             return ci_act, False, records
     latest = next((d for d in card["dispatches"] if d.get("sig") == s), None)
     if latest and time.time() - latest.get("ts", 0) < 120 and not latest.get("judged") and not (
@@ -3291,7 +3291,7 @@ def _retry_job(r, cmd):
 
 def _act_ci_retry(r, name, a):
     """Retry the failed jobs once per (sha, job): the counter is on the card before the forge call, so a crash can't loop."""
-    if a.get("generation") and fullsend.relation(r) in ("dirty", "diverged", "rebase", "unknown"):
+    if a.get("generation") and fullsend.relation(r) not in ("synchronized", "behind"):
         return [f"left {name}: checkout changed or unreadable before CI retry"]
     o, key = ci_intel.opts(), r["card"]
     jobs = {ci_intel.job_ref(j)[1]: j for j in a["jobs"]}

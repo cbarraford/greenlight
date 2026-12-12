@@ -937,15 +937,15 @@ def _full_send_status(row, card, agent):
             risks.append(agent["last"][-500:])
         detail = " · ".join([", ".join(files), *risks[-2:]])
         return f"{prefix} · {len(files)} unresolved files · {detail}".rstrip(" ·")
+    nxt = row.get("next") or {}
+    if nxt.get("owner") == "me" and (nxt.get("action") or "").startswith("agent is waiting") and agent.get("state") != "working":
+        return "Decision required · " + nxt["action"]
     hold = card.get("rereview_hold") or {}
     if hold.get("sha") and hold["sha"] == mr.get("sha") and hold.get("target") == mr.get("target_branch"):
         detail = hold.get("summary") or next((e.get("detail") for e in card.get("activity") or []
                                              if e.get("kind") == "rereview" and e.get("ok") is False
                                              and e.get("sha") == mr["sha"][:12] and e.get("target") == hold.get("target")), "")
         return "Audit blocked · " + (detail or "Review the audit and choose whether to retry")
-    nxt = row.get("next") or {}
-    if nxt.get("owner") == "me" and (nxt.get("action") or "").startswith("agent is waiting") and agent.get("state") != "working":
-        return "Decision required · " + nxt["action"]
     queue = card.get("gui_queue") or {}
     if time.time() - queue.get("ts", 0) < 20 and queue.get("generation") == fullsend.generation(row):
         return f"Waiting for test Mac · Position {queue['position']}"

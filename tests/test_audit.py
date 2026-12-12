@@ -376,6 +376,9 @@ assert audit.test_signals(DIFF) == ""
 # A scheduler action is the expected result. A real decorator or call still matters, even on a line with a comparison.
 outcome = skip_diff.partition("+@")[0] + '+    assert act["do"] == "skip"\n'
 assert audit.test_signals(outcome) == "Test files: 0 assertion lines removed, 1 added."
+reverse = outcome.replace('act["do"] == "skip"', '"skip" == act["do"]')
+assert audit.test_signals(reverse) == audit.test_signals(outcome)
+assert "Skip/only added:" in audit.test_signals(reverse.rstrip() + ' or pytest.skip("unavailable")\n')
 assert "Skip/only added:" in audit.test_signals(outcome + skip_diff)
 assert "Skip/only added:" in audit.test_signals(outcome.rstrip() + ' or pytest.skip("unavailable")\n')
 gone = "diff --git a/tests/test_y.py b/tests/test_y.py\ndeleted file mode 100644\n--- a/tests/test_y.py\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-def test_y():\n-    assert y()\n"

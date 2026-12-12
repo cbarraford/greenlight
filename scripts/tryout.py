@@ -50,6 +50,8 @@ import verify_grade  # noqa: E402
 _HOST_RE = re.compile(r"^[A-Za-z0-9@._:-]{1,128}\Z")
 REMOTE_PATH_EXPORT = 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; export PATH; '
 DEFAULT_REMOTE_ROOT = "~/.greenlight-tryout"
+# The desktop belongs to the runner account, even when clients store mirrors under different roots.
+REMOTE_GUI_DIR = DEFAULT_REMOTE_ROOT + "/locks/gui"
 DEFAULT_MAX_SLOTS = 1
 DEFAULT_MIN_FREE_GB = 5.0
 DEFAULT_GC_HOURS = 24.0
@@ -862,8 +864,8 @@ def _run_pool_phase(
 
 
 def _run_gui_pool(
-    slot_dir: Path, gui_gates: list[str], want_screenshots: bool, cwd: Path, out_dir: Path,
-    max_slots: int, slot_wait_secs: int, fail_fast: bool, extra_env: dict[str, str] | None,
+    gui_gates: list[str], want_screenshots: bool, cwd: Path, out_dir: Path,
+    slot_wait_secs: int, fail_fast: bool, extra_env: dict[str, str] | None,
     gate_timeout: int | None, deadline: float | None,
 ) -> tuple[list[dict[str, Any]], list[str], list[str], list[str], list[str], dict[str, Any]]:
     rem_wait = _remaining_timeout(deadline, slot_wait_secs)
@@ -877,7 +879,8 @@ def _run_gui_pool(
     tel: dict[str, Any] = {}
     aborted = False
     label = os.environ.get("GREENLIGHT_GUI_ASSIGNMENT") or cwd.name
-    with _try_acquire_slot(slot_dir / "gui", max_slots=1, wait_secs=rem_wait or max(1, slot_wait_secs), label=label, deadline=deadline) as acquired:
+    folder = Path(REMOTE_GUI_DIR).expanduser()
+    with _try_acquire_slot(folder, max_slots=1, wait_secs=rem_wait or max(1, slot_wait_secs), label=label, deadline=deadline) as acquired:
         if not acquired:
             diag.event("tryout", op="gui_busy")
             return [], [], ["gui slot busy within budget"], list(gui_gates), [], {"budget_exceeded": True, "gui_busy": True}
@@ -930,7 +933,7 @@ def _exec_split_pools(
         skipped.extend(gui_gates)
     elif gui_gates or want_screenshots:
         gr, gd, gu, gsk, gsh, gtel = _run_gui_pool(
-            slot_dir, gui_gates, want_screenshots, cwd, out_dir, max_slots, slot_wait_secs, fail_fast, extra_env, gate_timeout, deadline,
+            gui_gates, want_screenshots, cwd, out_dir, slot_wait_secs, fail_fast, extra_env, gate_timeout, deadline,
         )
         results.extend(gr)
         defects.extend(gd)
@@ -998,15 +1001,17 @@ def exec_local(
                         unproven.append("tryout slot busy within budget")
                         skipped.extend(gate_list)
                         telemetry["budget_exceeded"] = True
+                    elif want_screenshots or GUI_REMOTE_GATES.intersection(gate_list):
+                        # Flat runs retain their host capacity limit and also reserve the shared desktop.
+                        results, defects, unproven, skipped, shots, extra_tel = _run_gui_pool(
+                            gate_list, want_screenshots, cwd, out_dir, slot_wait_secs, fail_fast,
+                            swift_env or None, gate_timeout, deadline,
+                        )
+                        telemetry.update(extra_tel)
                     else:
-                        results, defects, unproven, skipped, had_fail = _run_gate_batch(
+                        results, defects, unproven, skipped, _ = _run_gate_batch(
                             cwd, gate_list, fail_fast=fail_fast, extra_env=swift_env or None, gate_timeout=gate_timeout, deadline=deadline,
                         )
-                        if want_screenshots and not (fail_fast and had_fail):
-                            s_paths, s_tel, s_unp = _capture_shots_budgeted(cwd, out_dir, swift_env or None, deadline)
-                            shots.extend(s_paths)
-                            telemetry.update(s_tel)
-                            unproven.extend(s_unp)
 
     telemetry["duration_secs"] = round(time.monotonic() - t0, 2)
     telemetry["gates_passed"] = sum(1 for r in results if r["ok"])
@@ -1158,7 +1163,8 @@ def remote_doctor(host: str, min_free_gb: float = DEFAULT_MIN_FREE_GB, remote_ro
         "p=subprocess.run(['sysctl','-n','hw.memsize'],capture_output=True,text=True) if is_mac else None;"
         "ram=round(int(p.stdout.strip())/(1<<30),2) if p and p.returncode==0 and p.stdout.strip().isdigit() else None;"
         "ws=(subprocess.run(['pgrep','-x','WindowServer'],capture_output=True).returncode==0) if is_mac else None;"
-        "locks=root/'locks'; busy=any(any(b.glob('slot-*.lock')) for b in (locks,locks/'cpu',locks/'gui') if b.is_dir());"
+        f"gui=Path({REMOTE_GUI_DIR!r}).expanduser();"
+        "locks=root/'locks'; busy=any(any(b.glob('slot-*.lock')) for b in (locks,locks/'cpu',gui) if b.is_dir());"
         f"disk_ok=free_gb>={float(min_free_gb)};"
         "ok=disk_ok and tools['python3'] and tools['git'] and ((not is_mac) or (tools['swiftc'] and bool(ws)));"
         f"print(json.dumps({{'ok':ok,'os':platform.system(),'arch':platform.machine(),'ram_gb':ram,'cpus':os.cpu_count() or 1,'free_gb':free_gb,'min_free_gb':{float(min_free_gb)},'disk_ok':disk_ok,'window_server':ws,'tools':tools,'busy':busy}}))"
@@ -1174,8 +1180,9 @@ def remote_status(host: str, remote_root: str = DEFAULT_REMOTE_ROOT) -> dict[str
     body = (
         "import json,os,shutil; from pathlib import Path;"
         f"root=Path({remote_root!r}).expanduser();"
+        f"gui=Path({REMOTE_GUI_DIR!r}).expanduser();"
         "locks=root/'locks'; active=[]; pools={'cpu':[],'gui':[]}\n"
-        "for pool,b in (('',locks),('cpu',locks/'cpu'),('gui',locks/'gui')):\n"
+        "for pool,b in (('',locks),('cpu',locks/'cpu'),('gui',gui)):\n"
         " if not b.is_dir(): continue\n"
         " for d in sorted(b.glob('slot-*.lock')):\n"
         "  m={}\n"
@@ -1185,7 +1192,7 @@ def remote_status(host: str, remote_root: str = DEFAULT_REMOTE_ROOT) -> dict[str
         "  active.append(e)\n"
         "  if pool in pools: pools[pool].append(e)\n"
         "queue=[]\n"
-        "for f in sorted((locks/'gui').glob('wait-*.json')):\n"
+        "for f in sorted(gui.glob('wait-*.json')):\n"
         " try: m=json.loads(f.read_text()); os.kill(m['pid'],0); queue.append(dict(m,position=len(queue)+1))\n"
         " except (OSError,ValueError,KeyError): pass\n"
         "mirrors=sorted(p.name for p in (root/'mirrors').iterdir() if p.is_dir()) if (root/'mirrors').is_dir() else []\n"
@@ -1406,10 +1413,11 @@ def _probe_host_slot(host: str, remote_root: str, pool: str = "", max_slots: int
             flat_n = sum(1 for s in (st.get("active_slots") or ()) if not s.get("pool"))
             active_n += (flat_n + len((st.get("pools") or {}).get(pool) or ())) if pool in ("cpu", "gui") else len(st.get("active_slots") or ())
         return {"host": "local", "reachable": True, "busy": active_n >= cap}
-    dirs_expr = f"(locks, locks/{pool!r})" if pool in ("cpu", "gui") else "(locks, locks/'cpu', locks/'gui')"
+    dirs_expr = {"cpu": "(locks, locks/'cpu')", "gui": "(locks, gui)"}.get(pool, "(locks, locks/'cpu', gui)")
     body = (
         "import json,os,shutil,time; from pathlib import Path;"
         f"root=Path({remote_root!r}).expanduser(); locks=root/'locks'; live=0; now=time.time()\n"
+        f"gui=Path({REMOTE_GUI_DIR!r}).expanduser()\n"
         f"for base in {dirs_expr}:\n"
         " for d in sorted(base.glob('slot-*.lock')) if base.is_dir() else []:\n"
         "  meta=d/'meta.json'\n"
@@ -2029,7 +2037,7 @@ def _ci_ui() -> int:
     """Keep the self-hosted runner and remote tryouts off each other's desktop."""
     from run_py_tests import run_in_group
 
-    folder = Path(DEFAULT_REMOTE_ROOT).expanduser() / "locks" / "gui"
+    folder = Path(REMOTE_GUI_DIR).expanduser()
     print("Waiting for the native test desktop")
     with acquire_slot(folder, label=f"ci-{os.getpid()}"):
         for suffix, timeout in (("", 420), ("_l1", 300), ("_palette", 300)):
