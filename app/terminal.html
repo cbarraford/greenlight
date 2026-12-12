@@ -2620,6 +2620,8 @@ function wsMenu(e, ws, w, into){
         const s = currentSuggestion();
         if (!s) return;
         if (s?.error || (failedCI && w.suggest_key && !s?.keyed)) {
+          // WebKit doesn't focus clicked buttons. Keep the retry keyboard-accessible while it loads.
+          nx.focus({preventScroll:true});
           sugg.delete(pk); suggAsked.delete(pk); askSugg(pk, false, w.suggest_key);
           drawNext(); drawRec(); return;
         }
@@ -5392,7 +5394,8 @@ window.term = {
     show(t); render(); return true },
   suggest: o => {
     const a = suggAsked.get(o.name);
-    if (a?.key && o.key && o.key !== a.key) {
+    // An older host can omit the key. After a mid-flight switch its first answer may belong to the previous row.
+    if (a?.key && (o.key ? o.key !== a.key : a.changed)) {
       // A native request already in flight for the previous state may have absorbed this ask.
       if (a.done) return;
       if (a.changed) { a.changed = false; post({cmd:"suggest", name:o.name}); return }

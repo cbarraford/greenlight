@@ -62,6 +62,21 @@ test("workspace host labels distinguish the same branch across hosts only", asyn
   assert.deepEqual(await labels(), []);
 }, "?host=build-server");
 
+test("workspace card: a legacy answer in flight across a key change must be requested again", async page => {
+  const tree = key => page.evaluate(suggest_key => term.workspaces({trees:[{ade:"cmux", project:"octo/greenlight",
+    name:"sidebar", path:"/w/sidebar", branch:"b", agent:"done", state:"raised", step:"threads", suggest_key}]}), key);
+  await tree("old");
+  await page.locator(".ws", {hasText:"sidebar"}).first().click({button:"right"});
+  await tree("new");
+  const asked = (await posts(page, "suggest")).length;
+  await page.evaluate(() => term.suggest({name:"sidebar", sig:"previous", prompt:"Old step"}));
+  assert.equal((await posts(page, "suggest")).length, asked + 1);
+  assert.ok(await page.isDisabled("#card .nx"));
+  await page.evaluate(() => term.suggest({name:"sidebar", prompt:"Current step"}));
+  await page.click("#card .nx");
+  assert.match((await posts(page, "in")).at(-1).d, /Current step/);
+});
+
 test("failed CI: stuck retry requires the current key even after a card refresh", async page => {
   const w = {ade:"cmux", project:"octo/greenlight", name:"sidebar", path:"/w/sidebar", branch:"b", agent:"done",
     attempts:{stuck:true, reason:"Failed twice"}, state:"raised", step:"ci_green", suggest_key:"ci", mr:{state:"opened", pipeline:"failed"}};

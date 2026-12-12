@@ -5433,15 +5433,21 @@ function rememberCI(p, target, facts){
     const fallback = replacement ? fresh.mr.pipeline : previous?.pipeline;
     // A partial response may update only the link. Don't undo an earlier verdict.
     result.pipeline = live.pipeline || (jobs.length && jobs.every(j => j.status === "success") ? "success" : fallback);
-    if (Array.isArray(live.jobs) || live.pipeline || replacement || (live.pipeline_url && live.pipeline_url !== previous?.pipeline_url)) result.jobs = jobs;
+    const changedLink = live.pipeline_url && live.pipeline_url !== (previous?.pipeline_url || p.mr.pipeline_url);
+    if (Array.isArray(live.jobs) || result.pipeline !== previous?.pipeline || replacement || changedLink) result.jobs = jobs;
+    // A forge verdict can arrive ahead of both snapshots. A link by itself is only enrichment.
     result.pipeline_url = live.pipeline_url || (replacement ? fresh.mr.pipeline_url : previous?.pipeline_url);
+    if (live.pipeline === "failed" && p.mr.pipeline_url && result.pipeline_url) {
+      if (result.pipeline_url !== p.mr.pipeline_url) result.replaced = true;
+      else if (live.pipeline_url) delete result.replaced;
+    }
   }
   liveCI.set(p.name, result);
   if (fixCI(p) && supersededCI(p)) ui.autorun.delete(p.name);
 }
 function supersededCI(p){
   const live = liveCI.get(p.name);
-  return !!live?.blocked?.length || (!!live?.pipeline && live.pipeline !== "failed");
+  return !!live?.replaced || !!live?.blocked?.length || (!!live?.pipeline && live.pipeline !== "failed");
 }
 const showFixCI = p => fixCI(p) && !supersededCI(p);
 function currentMoves(p){
@@ -5579,8 +5585,28 @@ function placeCard(card, el){  // beside its hex, right if there's room, else le
   card.style.left = `${Math.max(8, Math.min(r.right + 10 + w < innerWidth - 8 ? r.right + 10 : r.left - 10 - w, innerWidth - w - 8))}px`;
   card.style.top = `${Math.max(8, Math.min(r.top + r.height / 2 - ht / 2, innerHeight - 32 - 8 - ht))}px`;  // clear of the 32px footer
 }
+function refreshActionCard(refreshed){
+  const card = cardEl(), current = card && puckOf(card.dataset.name);
+  if (current && (current.name === refreshed || (card.querySelector(".nx, #ci-terminal") || fixCI(current)) && (card._target !== cardTarget(current) || card._pipeline !== current.mr?.pipeline_url))) {
+    const fresh = hoverCard(current, card.dataset.tab);
+    fresh.addEventListener("mouseleave", leaveCard);
+    const focused = document.activeElement;
+    const match = card.contains(focused) && [...fresh.querySelectorAll("button,a")].find(el =>
+      focused.id ? el.id === focused.id : el.className === focused.className && el.textContent === focused.textContent);
+    card.replaceWith(fresh);
+    orphanCard();
+    if (match) match.focus({preventScroll:true});
+  }
+}
 function showCard(el, p){
   if (ui.drag || !el.isConnected) return;
+  // Back can close the page before the board observes a short agent turn.
+  // The page and card share one native request slot, so never interrupt an open page.
+  const live = liveCI.get(p.name);
+  if (!ui.page && live?.recheck && live.blocked?.length && (!live.hoverReq || live.hoverReq !== requestPage.seq)) {
+    live.hoverReq = requestPage.seq = (requestPage.seq || 0) + 1;
+    post({cmd:"page", name:p.name, req:live.hoverReq, quick:true, fresh:false});
+  }
   const old = cardEl(), card = hoverCard(p);
   card.addEventListener("mouseleave", leaveCard);
   if (old) { card.style.animation = "none"; old.replaceWith(card) } else document.body.append(card);  // a swap is one card changing, not one fading out and one in
@@ -6315,17 +6341,7 @@ function receiveBoard(snap, sameRows = false){
   for (const [name, {target}] of ui.autorun) {
     if (nextTarget(puckOf(name)) !== target || ui.acting[name]) ui.autorun.delete(name);
   }
-  const card = cardEl(), current = card && puckOf(card.dataset.name);
-  if (current && (card.querySelector(".nx, #ci-terminal") || fixCI(current)) && (card._target !== cardTarget(current) || card._pipeline !== current.mr?.pipeline_url)) {
-    const fresh = hoverCard(current, card.dataset.tab);
-    fresh.addEventListener("mouseleave", leaveCard);
-    const focused = document.activeElement;
-    const match = card.contains(focused) && [...fresh.querySelectorAll("button,a")].find(el =>
-      focused.id ? el.id === focused.id : el.className === focused.className && el.textContent === focused.textContent);
-    card.replaceWith(fresh);
-    orphanCard();
-    if (match) match.focus({preventScroll:true});
-  }
+  refreshActionCard();
   reconcilePending(snap);
   const nextSig = boardSignature(snap);
   const stateChanged = !hadSnap || nextSig !== ui.lastSnapSig
@@ -6338,11 +6354,14 @@ function receiveBoard(snap, sameRows = false){
     // no design). A designer still out (hung, or slow) never holds the facts back: the newer ask supersedes its reply, and
     // dash.py lets the design finish into the cache for that ask's follow-up.
     const live = liveCI.get(ui.page.name);
-    const recheck = live?.recheck && !ui.page.loading;
+    const recheck = live?.recheck && !live.rechecked && !ui.page.loading;
     const changedCI = ui.page.ciTarget !== ciTarget(pp);
     if (sg && (recheck || changedCI || ((sg !== ui.page.sig || fk !== ui.page.fk) && (!ui.page.loading || ui.page.designing)))) {
-      if (recheck) { live.recheck = false; live.rechecked = true }
-      ui.page.sig = sg; ui.page.fk = fk; requestPage(false); outHead(); orphanCard(); return;
+      // Spend the automatic check once. A later hover can recover a canceled or failed request.
+      if (recheck) live.rechecked = true;
+      ui.page.sig = sg; ui.page.fk = fk; requestPage(false);
+      if (recheck) live.hoverReq = ui.page.req;  // Back can leave this check in flight for the card.
+      outHead(); orphanCard(); return;
     }
     // Another workspace's tick mustn't tear down this page (e.g. its answer box) while this workspace didn't change.
     if (hadSnap && (!stateChanged || (JSON.stringify(puckOf(ui.page.name) || null) === prevPagePuck
@@ -6555,6 +6574,16 @@ window.mc = {
   logshared(r){ gotShare(r) },  // Share log…'s redacted text
   saved(r){ const sh = ui.out && ui.out.share; if (sh && r) { sh.saved = {ok: !!r.ok, error: r.error}; outShareRender() } },  // Save as file…'s outcome
   page(resp){
+    const live = liveCI.get(resp.name);
+    if (!ui.page && resp.req && resp.req === live?.hoverReq && resp.req === requestPage.seq) {
+      delete live.hoverReq;
+      if (resp.facts?.puck && !resp.error) {
+        live.rechecked = true;
+        rememberCI(puckOf(resp.name), live.target, resp.facts);
+        refreshActionCard(resp.name);
+      }
+      return;
+    }
     if (!ui.page || resp.name !== ui.page.name) return;
     if (resp.req != null && resp.req !== ui.page.req) return;  // ignore stale responses from superseded or pre-close requests
     if (resp.req == null && ui.page.resp && typeof ui.page.resp.designed === "number" && typeof resp.designed === "number" && resp.designed < ui.page.resp.designed) {
