@@ -25,6 +25,7 @@ A model id picks its harness everywhere greenlight takes one (chat, automations,
 (say, agy's Claude-model quota out for days while its Gemini one is free), as a successful call would. A full window in
 usage.json isn't recorded, so it stays until its reset (the output says so); a model it doesn't cover still routes.
 """
+import functools
 import json
 import os
 import re
@@ -238,10 +239,17 @@ def ask_hook(name):
     other. Interactive launches only: headless runs (chat.py) have no such tool, and -p shows no warning."""
     if name != "claude":
         return []
+    return ["--settings", _hook_settings(conf(name).get("bypass") is True)]
+
+
+@functools.lru_cache(maxsize=2)
+def _hook_settings(bypass: bool) -> str:
+    # Only the bypass preference varies. Keep the cached string immutable and each argv fresh.
+    hook = str(Path(__file__).resolve().parent / "agent_hook.py")
     # fail open: a stale agent_hook.py without the flag exits 2, which a Stop hook reads as "keep going"
-    cmd = shlex.join(["python3", str(Path(__file__).resolve().parent / "agent_hook.py"), "--claude-stop-ask"]) + " || true"
+    cmd = shlex.join(["python3", hook, "--claude-stop-ask"]) + " || true"
     def relay(event: str) -> dict[str, Any]:
-        command = shlex.join(["python3", str(Path(__file__).resolve().parent / "agent_hook.py"), "--relay", event])
+        command = shlex.join(["python3", hook, "--relay", event])
         return {"type": "command", "command": command + " || true", "timeout": 2}
 
     settings: dict[str, Any] = {"hooks": {
@@ -252,9 +260,9 @@ def ask_hook(name):
         "PostToolUse": [{"matcher": "^(Edit|Write|MultiEdit|NotebookEdit)$", "hooks": [relay("edit"), relay("artifact")]}],
         "Stop": [{"hooks": [{"type": "command", "command": cmd}, relay("stop")]}],
     }}
-    if conf(name).get("bypass") is True:
+    if bypass:
         settings["skipDangerousModePermissionPrompt"] = True
-    return ["--settings", json.dumps(settings)]
+    return json.dumps(settings)
 
 
 def model_args(name, model=None, effort=None):
