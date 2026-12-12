@@ -207,6 +207,12 @@ def enqueue(path: str, reason: str = "manual", now: float | None = None, blockin
             diag.event("microtick", op="enqueue", reason=reason, ws_h=diag.h(root), ok=False, status="busy")
             return None
         prev = _read(k)
+        if generation:
+            import fullsend  # noqa: PLC0415
+            if not fullsend.queued_member(root, generation):
+                return None  # a late wake must not replace a newer enrollment
+            if prev.get("generation") and prev["generation"] != generation:
+                prev = {k: prev[k] for k in ("claim", "last_run") if k in prev}
         duplicate = reason == "recheck" and prev.get("pending") and reason in prev.get("reasons", {})
         chain = int(prev.get("chain") or 0) + int(not duplicate) if reason in CHAINED else 0
         if chain > CHAIN_MAX:  # a step that "succeeds" without moving the row would otherwise re-queue itself forever
@@ -322,7 +328,8 @@ def _finish(k: str, rc: int, now: float, cfg: dict[str, Any]) -> None:
         if not claimed:
             return
         failures = int(claimed.get("failures") or 0) + int(rc != LOCK_BUSY)
-        if not rc or failures >= MAX_FAILURES:
+        replaced = claimed.get("generation") and rec.get("generation") and claimed["generation"] != rec["generation"]
+        if not rc or replaced or failures >= MAX_FAILURES:
             rec.pop("failures", None)
             _write(k, rec)  # preserve even a trigger delivered while the last attempt was running
             return

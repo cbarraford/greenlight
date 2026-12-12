@@ -271,6 +271,28 @@ def _row(name, path, **kw):
             "next": {"step": "ready", "owner": "greenlight", "action": "mark ready", "cmd": ["gh", "pr", "ready", "1"]}} | kw
 
 
+def test_rejoin_does_not_inherit_a_revoked_scans_backoff(gl_home, tmp_path):
+    ws = _ws(tmp_path)
+    old, _ = fullsend.set_member(ws, "ws", "ws", True)
+    microtick.enqueue(ws, "full_send", now=10, immediate=True, generation=old["generation"])
+    key = microtick.key(ws)
+    assert microtick._claim(key, 10)
+    assert fullsend.remove_if_same(ws, old)
+    new, _ = fullsend.set_member(ws, "ws", "ws", True)
+    microtick.enqueue(ws, "full_send", now=11, immediate=True, generation=new["generation"])
+    microtick._finish(key, 1, 12, microtick.config())
+    assert microtick.enqueue(ws, "recheck", now=13, generation=old["generation"]) is None
+    rec = microtick._read(key)
+    assert rec["generation"] == new["generation"] and rec["due"] == 11 and not rec.get("failures")
+    assert rec["reasons"] == {"full_send": 1}
+    assert microtick._claim(key, 14)
+    microtick._finish(key, 1, 15, microtick.config())
+    assert fullsend.remove_if_same(ws, new)
+    third, _ = fullsend.set_member(ws, "ws", "ws", True)
+    rec = microtick.enqueue(ws, "full_send", now=16, immediate=True, generation=third["generation"])
+    assert rec["due"] == 16 and not rec.get("failures")
+
+
 def test_queued_handoff_matches_the_worktree_and_generation_again_after_scanning(gl_home, tmp_path, monkeypatch):
     workspace = _ws(tmp_path)
     link = tmp_path / "alias"

@@ -243,6 +243,61 @@ def pending_repair(gl_home, tmp_path, monkeypatch):
     return row, prompts, audits, tick
 
 
+def test_repair_recovers_after_quota_before_and_after_launch(pending_repair, monkeypatch):
+    row, prompts, _, tick = pending_repair
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    with monkeypatch.context() as mp:
+        mp.setattr(orchestrate.harness, "split_capped", lambda order: ([], [("claude", None, time.time() + 60)]))
+        assert "out of quota" in tick()[0]
+    assert not prompts and not decisions.load()
+    assert "dispatched" in tick()[0]
+    first = ws_state.load(row["card"])["dispatches"][0]["agent"]
+    row["agent"] = {"state": "done", "type": first}
+    row["next"].update(action="out of tokens: dispatch with codex", agent="codex")
+    assert "dispatched" in tick()[0]
+    assert ws_state.load(row["card"])["dispatches"][0]["agent"] != first
+    row["next"].update(action="Verify independently")
+    assert "fail-closed" in tick()[0]
+    assert len(prompts) == 2
+
+
+def test_repair_retries_a_confirmed_refusal(pending_repair, monkeypatch):
+    row, prompts, _, tick = pending_repair
+    with monkeypatch.context() as mp:
+        mp.setattr(orchestrate, "launch", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("rejected")))
+        assert "fail-closed" in tick()[0]
+    retry = ws_state.load(row["card"])["rereview_hold"]["retry_at"]
+    assert "awaits" in tick()[0]
+    monkeypatch.setattr(time, "time", lambda: retry + 1)
+    assert "dispatched" in tick()[0]
+    assert len(prompts) == 1
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+def test_interrupted_repair_question_respects_leave_it(pending_repair, monkeypatch, delivered):
+    _, prompts, audits, tick = pending_repair
+    assert "dispatched" in tick()[0]
+    ping = greenlight.ping
+
+    def crash(*args, **kwargs):
+        if delivered:
+            ping(*args, **kwargs)
+        raise SystemExit
+
+    with monkeypatch.context() as mp:
+        mp.setattr(greenlight, "ping", crash)
+        with pytest.raises(SystemExit):
+            tick()
+    if not delivered:
+        assert "fail-closed" in tick()[0]
+    with decisions.book() as recs:
+        assert len(recs) == 1
+        decisions.settle(recs[-1], "leave it", "inbox")
+    count = len(audits)
+    assert "paused" in tick()[0]
+    assert len(audits) == count and len(prompts) == 1
+
+
 def test_repair_uses_builder_only_and_honors_both_answers(pending_repair):
     row, prompts, audits, tick = pending_repair
     assert "dispatched" in tick()[0]

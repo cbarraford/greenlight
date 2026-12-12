@@ -3895,8 +3895,7 @@ def _toggle_fullsend(op, arg, key, row):
     if op == "on" and not path:  # never pre-authorise a name: a workspace made later under it would inherit the merge
         return {"ok": False, "error": f"{arg}: no such workspace in the last scan"}
     if op == "on":
-        prev = bool(ws_state.load(key).get("steward"))
-        entry, _ = fullsend.set_member(path, name, key, True, prev_steward=prev, wid=row.get("id") or "",
+        entry, _ = fullsend.set_member(path, name, key, True, wid=row.get("id") or "",
                                        branch=fullsend._branch(row), joining=True)
         if fullsend.finish_join(row, entry):
             conf = fullsend.conf()

@@ -910,6 +910,8 @@ def launched_model(agent):
 
 def _launch_rejected(err):
     """Positive evidence of a refused launch. A timeout, EOF or transport error may have started an agent."""
+    if err.startswith(("rejected: could not prepare the brief (", "rejected: could not recheck workspace before quota fallback:")):
+        return True  # these timeouts happened before calling the launch adapter
     failure = err.removeprefix("orca agent launch: ")
     if re.search(r"timed? ?out|timeout|\bEOF\b|connection (?:reset|lost)", failure, re.I):
         return False
@@ -1118,10 +1120,14 @@ def _review_plan(r, card, sha, target, records):
     if (hold.get("sha"), hold.get("target")) != (sha, target):
         return action
     ans = fork_answer(hold, ws_state.decision_records() if records is None else records)
+    if ans and (ans.get("id") or ans["answered"]) == hold.get("consumed"):
+        ans = None
     if ans and ans.get("answer_via") != "auto":
         if ans.get("choice") != 0:
             return {"do": "skip", "why": "the user paused diff re-review"}
         return action | {"retry_review": ans.get("id") or ans["answered"]}
+    if hold.get("delivering") and hold["ping_key"] not in greenlight.pinged():
+        return action  # interrupted before delivery, rerun the check and ask again
     if "retry_at" in hold:
         if time.time() >= hold["retry_at"]:
             return action
@@ -1273,6 +1279,8 @@ def _rereview_fail_closed(r, name, sha, target, summary, reason):
     key, ref, mr = r["card"], ref_of(r), r.get("mr") or {}
     ping_key = f"@rereview:{key}:{sha[:12]}"
     hold = {"sha": sha, "target": target, "ping_key": ping_key, "ts": int(time.time())}
+    if reason == "Re-review fix dispatch failed" and fullsend.is_member(r):
+        hold["retry_at"] = time.time() + REJUDGE_EVERY
     if reason == "Diff re-review error":
         import audit  # noqa: PLC0415
         hold["retry_at"] = time.time() + audit.RETRY + 1 if fullsend.is_member(r) else 0
@@ -1283,7 +1291,9 @@ def _rereview_fail_closed(r, name, sha, target, summary, reason):
         previous = c.get("rereview_hold") or {}
         if previous.get("ping_key") == ping_key and not r.get("_retry_review"):
             hold["ts"] = previous["ts"]  # an answer during the automatic retry still applies
-        c.update(steward_head=sha, steward_pending_rereview_sha=sha)
+        if r.get("_retry_review"):
+            hold["consumed"] = r["_retry_review"]
+        c.update(steward_head=sha, steward_pending_rereview_sha=sha, rereview_hold=hold | {"delivering": True})
         ws_state.append_activity(c, f"{reason} at {sha[:8]} (fail-closed)", kind="rereview",
                                  step=r["next"].get("step", ""), sha=sha, target=target, detail=summary, ok=False)
         ws_state.save(c)
@@ -1311,7 +1321,8 @@ def _rereview_dispatch_fix(r, name, sha, target, summary, peers):
     card = ws_state.load(key)
     if not _review_current(r, card):
         return [f"left {name}: diff re-review assignment changed"]
-    prior = [d for d in card["dispatches"] if d.get("sig") == fix_sig]
+    prior = [d for d in card["dispatches"] if d.get("sig") == fix_sig
+             and not ws_state.died_on_quota(d, r, card["dispatches"])]
     allowed = (r.get("mr") or {}).get("role") == "author" and may_push(r) and not held(r)
     ahead = local_ahead(r) if allowed else None
     if ahead and not ahead[1]:
@@ -1325,10 +1336,13 @@ def _rereview_dispatch_fix(r, name, sha, target, summary, peers):
     repair = {**r, "_base_next": r.get("_base_next") or r["next"],
               "_repair": {"summary": summary, "may_push": allowed, "push_only": push_only},
               "next": {"owner": "agent", "step": "review", "action": "Repair contract failure"}}
+    exhausted = exhausted_of(r) if "out of tokens" in r["next"].get("action", "") else set()
+    if hold := launch_hold(repair, card, exhausted):
+        return [f"left {name}: {hold}"]
     assignment = record_dispatch(r, fix_sig, expected=ws_state.situation_token(card), role=role)
     if assignment is False:
         return [f"left {name}: card assignment changed before re-review fix launch"]
-    agent, err = dispatch(repair, ws_state.load(key), assignment=assignment, peers=peers)
+    agent, err = dispatch(repair, ws_state.load(key), assignment=assignment, exhausted=exhausted, peers=peers)
     if agent:
         if record_dispatch(r, fix_sig, agent, expected=assignment) is False:
             return [f"dispatch recording failed on {name}: accepted launch belongs to an older card assignment"]
@@ -2266,6 +2280,9 @@ def phase_cards(rows):
                         recovery = c.get("fs_recovery") or {}
                         if latest.get("recovery_key") and latest["recovery_key"] == recovery.get("key"):
                             recovery["attempts"] = max(0, recovery["attempts"] - 1)
+                            verdict = c["forks"].get(latest["sig"]) or {}
+                            if verdict.get("provider") == "user" and verdict.get("choice") == FORK[0]:
+                                verdict["done"] = False  # revalidate the answer before spending the refunded retry
                     ws_state.save(c)
         if t:
             moved.append(f"{r['name']}: {t[0] or '(new)'} → {t[1]}")
@@ -3097,16 +3114,19 @@ def _act_ci_retry(r, name, a):
     charged = ws_state.record_ci_retry(key, jobs=keys, cap=o["retry_cap"])
     if charged is None:
         return [f"left {name}: CI auto-retry cap ({o['retry_cap']}) reached at {a['sha'][:8]}"]
-    done, outcomes = [], {}
+    done: list[str] = []
+    outcomes: dict[str, str] = {}
     for jid, j in jobs.items():
         cmd = ci_intel.retry_cmd(r.get("forge") or "gitlab", r["project"], j)
+        if not ws_state.start_ci_job(key, jid, keys[jid]):
+            return [*done, f"left {name}: CI retry reservation changed"]
         status, error = _retry_job(r, cmd)
         outcomes[jid] = status
+        ws_state.finish_ci_retry(key, keys, charged, outcomes, jid)
         if status == "accepted":
             done.append(f"ci-retried {name}: {j['name']} ({a['why']})")
         else:
             done.append(f"FAILED CI retry of {j['name']} on {name}: {error}")
-    ws_state.finish_ci_retry(key, keys, charged, outcomes)
     if "unknown" in outcomes.values() or "unsent" in outcomes.values():
         fullsend.wake(r, time.time() + 60)
     ok = all(s == "accepted" for s in outcomes.values())

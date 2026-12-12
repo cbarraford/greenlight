@@ -144,6 +144,10 @@ def set_member(path, name, card, on, prev_steward=False, wid="", branch="", *, j
                 return cur, False
             if cur:  # a stale entry (a re-created worktree or another branch at this path): replaced
                 del m[key]
+            if joining:
+                import ws_state  # noqa: PLC0415
+                # Automatic removal restores Steward under this lock, outside dashboard toggle serialization.
+                prev_steward = bool(ws_state.load(card or name).get("steward"))
             cur = m[norm(path)] = {"name": name, "card": card or name, "id": wid, "branch": branch, "since": int(time.time()),
                                    "prev_steward": bool(prev_steward), "local": os.path.isdir(norm(path)),
                                    "generation": uuid.uuid4().hex}

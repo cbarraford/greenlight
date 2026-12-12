@@ -127,6 +127,24 @@ def test_dash_op_on_off_restores_steward_and_logs(gl_home: Path, tmp_path: Path,
     assert dash.fullsend_op("bogus", "ws-7").get("error")
 
 
+def test_rejoin_reads_steward_after_automatic_removal(gl_home, tmp_path, monkeypatch):
+    row = _row(str(tmp_path))
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    ws_state.observe(row)
+    assert dash.fullsend_op("on", row["card"])["steward"]
+    entry = fullsend.entry(row)
+    original = fullsend.set_member
+
+    def remove_before_lock(*args, **kwargs):
+        assert fullsend.remove_if_same(row["path"], entry)
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fullsend, "set_member", remove_before_lock)
+        assert dash.fullsend_op("on", row["card"])["steward"]
+    assert not dash.fullsend_op("off", row["card"])["steward"]
+
+
 def test_rejoin_waits_for_prior_steward_restore(gl_home, tmp_path, monkeypatch):
     row = _row(str(tmp_path))
     (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
@@ -981,6 +999,25 @@ def test_undo_while_preparing_the_brief_cancels_the_launch(recovery, monkeypatch
     assert decisions.is_open(decisions.load()[-1])
 
 
+def test_quota_refunds_one_human_retry_after_the_automatic_limit(recovery):
+    row, launches, tick = recovery
+    for _ in range(4):
+        tick()
+    assert len(launches) == 2
+    with decisions.book() as recs:
+        decisions.settle(recs[-1], "dispatch again", "chat")
+    tick()
+    assert len(launches) == 3
+    row["agent"].update(state="done", type=launches[-1][0])
+    row["next"].update(agent="codex", action="Fix CI [out of tokens: dispatch with codex]")
+    tick()
+    assert len(launches) == 4 and launches[-1][0] != launches[-2][0]
+    row["next"].update(action="Fix CI")
+    tick()
+    tick()
+    assert len(launches) == 4 and decisions.is_open(decisions.load()[-1])
+
+
 def test_quota_death_refunds_only_the_matching_attempt(recovery):
     row, launches, tick = recovery
     tick()
@@ -1040,10 +1077,11 @@ def test_ambiguous_launch_stays_pending_and_never_falls_through(recovery, monkey
     assert launches == ["claude"] and decisions.is_open(decisions.load()[0])
 
 
-def test_brief_error_precedes_launch_and_does_not_leave_a_pending_worker(recovery, monkeypatch):
+@pytest.mark.parametrize("error", [OSError("read failed"), TimeoutError("timed out")])
+def test_brief_error_precedes_launch_and_does_not_leave_a_pending_worker(recovery, monkeypatch, error):
     row, launches, tick = recovery
     with monkeypatch.context() as mp:
-        mp.setattr(orchestrate, "brief", lambda *a: (_ for _ in ()).throw(OSError("read failed")))
+        mp.setattr(orchestrate, "brief", lambda *a: (_ for _ in ()).throw(error))
         assert "could not prepare the brief" in tick()[0]
     assert not launches and not ws_state.load(row["card"])["dispatches"]
     tick()

@@ -450,6 +450,24 @@ with mock.patch.object(greenlight, "run", side_effect=["ok", greenlight.SlotBusy
     orchestrate._act_ci_retry(split, "split", retry)
 assert [a.args[0][3] for a in send.call_args_list] == ["72", "73", "73"]
 assert ws_state.load("split")["ci_retries"] == {"a1b2c3d4e5f6:unit": 1}
+# Crash or timeout on the first shard must not strand its unsent sibling or repeat the ambiguous write.
+for error in (SystemExit(), TimeoutError()):
+    reset()
+    interrupted = type(error).__name__
+    split = row(interrupted, jobs=[{"name": "unit 1/2", "id": 74}, {"name": "unit 2/2", "id": 75}])
+    ci_intel.phase([split], run=FakeRun({"74": OOM, "75": OOM}))
+    with mock.patch.object(greenlight, "run", side_effect=[error, greenlight.SlotBusy("busy"), "ok"]) as send:
+        try:
+            orchestrate._act_ci_retry(split, interrupted, ci_intel.gate(split, {}))
+        except SystemExit:
+            assert isinstance(error, SystemExit)
+        for _ in range(3 - len(send.call_args_list)):
+            retry = ci_intel.gate(split, ws_state.load(interrupted))
+            assert [j["id"] for j in retry["jobs"]] == [75]
+            orchestrate._act_ci_retry(split, interrupted, retry)
+    assert [a.args[0][3] for a in send.call_args_list] == ["74", "75", "75"]
+    assert ws_state.load(interrupted)["ci_retries"] == {"a1b2c3d4e5f6:unit": 1}
+    assert ci_intel.gate(split, ws_state.load(interrupted))["do"] == "skip"
 # unretryable job (no forge id/url) falls back to None (agent dispatch) instead of deadlocking
 no_id = row("noid", jobs=[{"name": "unit", "stage": "test", "url": "https://example.test/x"}])
 no_id["_ci"] = {"jobs": [{"name": "unit", "stage": "test", "url": "https://example.test/x", "sig": "s1", "kind": "infra", "infra": "oom", "outage": None}], "sha": "aaaaaaaaaaaa"}

@@ -924,6 +924,12 @@ def gate(r, card, o=None, now=None):
                 "recheck_at": min(rerun.values()) + RETRY_SETTLE}
     keys = {job_ref(j)[1]: retry_key(ci["sha"], j) for j in jobs}
     receipts = ((card or {}).get("ci_receipts") or {})
+    # A sibling may be awaiting confirmation or have spent its allowance. Resume only known unsent writes.
+    resume = [(j, why) for j, why in left if (rec := receipts.get(jid := job_ref(j)[1]))
+              and rec.get("key") == keys[jid] and rec.get("status") in ("queued", "unsent")]
+    if resume:
+        jobs, reasons = [j for j, _ in resume], [why for _, why in resume]
+        keys = {job_ref(j)[1]: retry_key(ci["sha"], j) for j in jobs}
     uncertain = [t["ts"] for jid, k in keys.items() if (t := receipts.get(jid)) and t["key"] == k
                  and t["status"] in ("reserved", "unknown")]
     if uncertain:

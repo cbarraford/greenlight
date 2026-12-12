@@ -366,7 +366,7 @@ def record_ci_retry(name, keys=(), *, jobs=None, cap=1):
                 return None  # a stale plan may not repeat a write with no confirmed outcome, even with cap=2
             for jid, k in jobs.items():
                 receipts.pop(jid, None)
-                receipts[jid] = {"status": "reserved", "ts": int(time.time()), "key": k}
+                receipts[jid] = {"status": "queued", "ts": int(time.time()), "key": k, "credit": k}
             c["ci_receipts"] = dict(list(receipts.items())[-CI_RETRY_CAP * 10:])
         for k in keys:
             tried[k] = tried.pop(k, 0) + 1  # re-inserted last: the newest stay when the cap trims
@@ -382,26 +382,42 @@ def ci_reruns(card, within, now=None):
     return {k: t for k, t in rec.items() if isinstance(t, (int, float)) and now - t < within} if isinstance(rec, dict) else {}
 
 
-def finish_ci_retry(name, jobs, charged, outcomes):
+def start_ci_job(name, jid, key):
+    """Only the job crossing the forge boundary is uncertain if the worker stops here."""
+    with lock():
+        c = load(name)
+        rec = (c.get("ci_receipts") or {}).get(jid) or {}
+        if rec.get("key") != key or rec.get("status") != "queued":
+            return False
+        rec.pop("credit", None)
+        rec.update(status="reserved", ts=int(time.time()))
+        save(c)
+        return True
+
+
+def finish_ci_retry(name, jobs, charged, outcomes, jid):
     """Only refund requests known never to have run. Unknown results and crashes retain the reservation."""
     now = int(time.time())
     with lock():
         c = load(name)
         spent = {jobs[jid] for jid, status in outcomes.items() if status != "unsent"}
-        refund = charged.keys() - spent
-        for k in refund:
-            if c["ci_retries"].get(k) == charged[k]:
-                c["ci_retries"][k] -= 1
-                if not c["ci_retries"][k]:
-                    del c["ci_retries"][k]
+        # Refund only once the final shard for this key is known to be unsent.
+        key = jobs[jid]
+        refund = key in charged and key not in spent and all(j in outcomes for j in jobs if jobs[j] == key)
+        if refund and c["ci_retries"].get(key) == charged[key]:
+            c["ci_retries"][key] -= 1
+            if not c["ci_retries"][key]:
+                del c["ci_retries"][key]
+            for j in jobs:
+                if jobs[j] == key:
+                    c["ci_receipts"][j].pop("credit", None)
         accepted = ci_reruns(c, CI_RERUN_KEEP, now)
-        for jid, status in outcomes.items():
-            rec = c["ci_receipts"][jid]
-            rec.update(status=status, ts=now)
-            if status == "accepted":
-                accepted[jid] = now
-            elif status == "unsent" and jobs[jid] not in refund:
-                rec["credit"] = jobs[jid]
+        rec = c["ci_receipts"][jid]
+        rec.update(status=outcomes[jid], ts=now)
+        if outcomes[jid] == "accepted":
+            accepted[jid] = now
+        elif outcomes[jid] == "unsent" and not refund:
+            rec["credit"] = key
         c["ci_rerun"] = accepted
         save(c)
 
