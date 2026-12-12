@@ -1846,6 +1846,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pl.add_argument("--host", default="")
     p_pl.add_argument("--json", action="store_true")
 
+    profile = sub.add_parser("profile", help="Run a repository profile’s trusted verification checks")
+    profile.add_argument("name")
+    profile.add_argument("--cwd", default=".")
+    profile.add_argument("--base", default="main")
     p_run = sub.add_parser("run")
     p_run.add_argument("--cwd", default=".")
     p_run.add_argument("--host", default="")
@@ -1918,6 +1922,9 @@ def _require_gates(res: dict[str, Any], gates: list[str], *, want_screenshots: b
 
 def main(argv: list[str] | None = None) -> int:
     a = _build_parser().parse_args(argv)
+    if a.cmd == "profile":
+        import workbench
+        return workbench.main(["check", a.name, "--cwd", a.cwd, "--base", a.base])
     cfg = load_config(getattr(a, "cwd", "."))
     try:
         if a.cmd == "doctor":

@@ -175,9 +175,20 @@ def _scripts(pkg: dict[str, Any]) -> dict[str, Any]:
 
 
 def _package_manager(root: Path) -> str:
-    for lock, pm in (("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("bun.lockb", "bun"), ("bun.lock", "bun")):
-        if (root / lock).is_file():
+    # Prefer workspace metadata over a nested package's declaration or stray lock.
+    folders = []
+    for folder in (root, *root.parents):
+        folders.append(folder)
+        if (folder / ".git").exists():
+            break
+    for folder in reversed(folders):
+        pm = str(_read_package_json(folder).get("packageManager", "")).partition("@")[0]
+        if pm in ("npm", "pnpm", "yarn", "bun"):
             return pm
+        for lock, manager in (("pnpm-workspace.yaml", "pnpm"), ("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"),
+                              ("bun.lockb", "bun"), ("bun.lock", "bun"), ("package-lock.json", "npm")):
+            if (folder / lock).is_file():
+                return manager
     return "npm"
 
 
@@ -624,19 +635,25 @@ def _managed_listener(root: str, rec: dict[str, Any], url: str) -> bool:
         return False
 
 
-def start(ws_path: str | Path = ".", timeout: float | None = None, wait: bool = True) -> dict[str, Any]:
+def start(ws_path: str | Path = ".", timeout: float | None = None, wait: bool = True, *, profile: dict | None = None) -> dict[str, Any]:
     """Run the worktree's dev server / Compose stack in a Basement pane on its isolated ports; wait for health."""
     import pane
 
     with diag.span("web", op="start") as sp:
         info = inspect_project(ws_path)
         root = info["path"]
+        if profile:
+            info.update(start=profile["start"], health_url=profile["health_url"], start_source="profile",
+                        config={"health_url": profile["health_url"]}, port_names=port_names({}), ready_timeout=DEFAULT_TIMEOUT)
         if not info["start"]:
             return {"ok": False, "error": "no start command: add a package.json dev/start script, a compose file, or .greenlight.json web.start"}
         wait_secs = float(info["ready_timeout"]) if timeout is None else float(timeout)
         old = load_envs().get(root) or {}
+        launch = {k: profile[k] for k in ("profile", "start", "health_url")} if profile else None
         old_pane, old_rc = str(old.get("pane_id") or ""), old.get("rc_file")
         if _server_alive(old_pane, old_rc):
+            if profile and old.get("profile_launch") != launch:
+                raise ValueError("another server is using this folder; stop it before changing profiles")
             rec = allocate(root, info["port_names"])
             url = _health_url(info, rec)
             sp["already"] = True
@@ -647,7 +664,7 @@ def start(ws_path: str | Path = ".", timeout: float | None = None, wait: bool = 
         if old.get("session") and _pane_alive(old_pane):
             _kill_session(str(old["session"]))
         rec = allocate(root, info["port_names"], verify_free=True)
-        envf = write_env_file(root)
+        envf = {} if profile else write_env_file(root)
         env = isolation_env(rec, str(info["config"].get("health_url") or ""))
         env["PORT"] = str(rec["ports"]["web"])
         env.update({k: v for k, v in _config_env(info["config"], rec).items() if k not in env})
@@ -657,7 +674,7 @@ def start(ws_path: str | Path = ".", timeout: float | None = None, wait: bool = 
         argv = [render(a, rec) for a in info["start"]]
         revision = _web_revision(root)
         res = pane.split_pane(cwd=root, cmd=["env", *[f"{k}={v}" for k, v in sorted(env.items())], *argv], wait=False, rc_file=rc_path)
-        rec = save_record(root, {"session": res["session"], "pane_id": res["pane_id"], "rc_file": str(rc_path),
+        rec = save_record(root, {"profile_launch": launch, "session": res["session"], "pane_id": res["pane_id"], "rc_file": str(rc_path),
                                  "started_at": int(time.time()), "start_source": info["start_source"], "revision": revision,
                                  "compose_file": info["compose_file"] or rec.get("compose_file") or ""})
         url = _health_url(info, rec)
@@ -701,17 +718,19 @@ def _compose_down(root: str, rec: dict[str, Any]) -> bool | None:
     return None
 
 
-def stop(ws_path: str | Path = ".") -> dict[str, Any]:
+def stop(ws_path: str | Path = ".", *, session: str = "") -> dict[str, Any]:
     """Kill the worktree's dev-server pane; a Compose stack also gets `docker compose down` under its project name."""
     with diag.span("web", op="stop") as sp:
         root = ios.canonical_ws_path(ws_path)
         rec = load_envs().get(root) or {}
+        if session and rec.get("session") != session:
+            raise ValueError("profile no longer owns this session")
         killed = _kill_session(str(rec.get("session") or ""))
         for rcf in {str(rec.get("rc_file") or ""), str(_rc_file(root))}:
             if rcf:
                 with contextlib.suppress(OSError):
                     Path(rcf).unlink()
-        compose_down = _compose_down(root, rec)
+        compose_down = None if session else _compose_down(root, rec)
         if rec:
             save_record(root, {"session": "", "pane_id": "", "rc_file": "", "started_at": 0})
         sp["killed"] = killed

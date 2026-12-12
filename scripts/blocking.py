@@ -33,8 +33,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import greenlight  # noqa: E402
 
 ROSTER = greenlight.CONFIG["blocking"] or {}
-ME = greenlight.ME
-LEAD = ROSTER.get("lead") or ME
 FILE = greenlight.STATE / "blocks.json"
 CACHE = 300  # precheck and apply run back to back each automation tick: one scan serves both
 REPOS = ROSTER.get("repos") or {}
@@ -61,9 +59,9 @@ def check(proj, mr):
         if not milestone or mentioned or pending:
             return []
         ap = greenlight.gl(f"{base}/approvals")
-        if any(a["user"]["username"] == ME for a in ap.get("approved_by", [])):
+        if any(a["user"]["username"] == greenlight.ME for a in ap.get("approved_by", [])):
             return []
-        return [(LEAD, "orphan", f"falling through the cracks ({note or 'nobody to notify'})")]
+        return [(ROSTER.get("lead") or greenlight.ME, "orphan", f"falling through the cracks ({note or 'nobody to notify'})")]
 
     # ponytail: a review-bot-outage classifier is skipped: such a thread counts as an ordinary one here, and an
     # unknown-owner MR with one is orphaned where the original rules stay quiet. Add one if that shows up.
@@ -118,7 +116,7 @@ def check(proj, mr):
         names = set().union(*(TEAMS.get(r["name"], set()) for r in ap.get("approval_rules_left") or []))
         names -= {mr["author"]["username"]} | approved | reviewed
         if not ap.get("user_can_approve", True):  # glab is me: my commits are in it, so GitLab won't take my approval
-            names.discard(ME)  # can't approve it, so it's no block on me
+            names.discard(greenlight.ME)  # can't approve it, so it's no block on me
         hits = [(u, "approval", "awaiting your review") for u in names] if names else \
             [(own, "approval", f"needs {left} more approval{'s' if left > 1 else ''}")]
         mentioned, note = True, "approval"
@@ -159,7 +157,7 @@ def scan():
                 errs += 1
                 continue
             for u, reason, why in hits:
-                if u != ME:
+                if u != greenlight.ME:
                     continue
                 b = out.setdefault(f"{proj}!{m['iid']}", {"reason": reason, "why": why, "n": 0,
                                                          "url": m["web_url"], "title": m["title"]})
