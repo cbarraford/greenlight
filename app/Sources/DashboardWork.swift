@@ -118,10 +118,10 @@ extension App {
         let fbs = fallbackCLIArgs(greenlight.activeNextFallbacks, explicit: greenlight.nextFallbacks != nil)
         ssh("\(pyCmd(on: h))/dash.py suggest \(shellQuote(name)) --model \(shellQuote(greenlight.nextModel)) --effort \(shellQuote(greenlight.nextEffort))\(fbs)", on: h, onLine: { out += $0 }, onExit: { [weak self] code in
             guard let self else { return }
-            let ticket = self.dashboardWork.suggesting.finish(name)
+            let flight = self.dashboardWork.suggesting.finish(name)
             let result = (try? JSONSerialization.jsonObject(with: Data(out.utf8)) as? [String: Any])
                 ?? ["name": name, "error": noAnswer(h, code)]
-            self.broadcastJS("window.mc && mc.suggest", [result, ticket])
+            self.broadcastJS("window.mc && mc.suggest", [result, flight.ticket, flight.displaced])
             self.termWebs.forEach { $0.callJS("window.term && term.suggest", [result]) }  // the sidebar card's button
         })
     }
@@ -130,15 +130,20 @@ extension App {
 /// One model call per workspace. A click can join that call, but only the last explicit
 /// retry receives permission to run it. Passive asks never overwrite a retry ticket.
 struct SuggestFlights {
-    private var tickets: [String: String] = [:]
+    private var tickets: [String: [String]] = [:]
     var count: Int { tickets.count }
     func contains(_ name: String) -> Bool { tickets[name] != nil }
     mutating func begin(_ name: String, retry: String = "") -> Bool {
         let start = !contains(name)
-        if start || !retry.isEmpty { tickets[name] = retry }
+        if start { tickets[name] = [] }
+        if !retry.isEmpty { tickets[name]?.append(retry) }
         return start
     }
-    mutating func finish(_ name: String) -> String { tickets.removeValue(forKey: name) ?? "" }
+    mutating func finish(_ name: String) -> (ticket: String, displaced: [String]) {
+        var clicks = tickets.removeValue(forKey: name) ?? []
+        let ticket = clicks.popLast() ?? ""
+        return (ticket, clicks)
+    }
 }
 
 /// A background `suggest` the queue started: the key it was for, and when.

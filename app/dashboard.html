@@ -5403,9 +5403,11 @@ function lifeLine(p){
 }
 // Keep a newer pipeline result across Back and hover, only for the snapshot that requested it.
 const liveCI = new Map();
+function ciHead(p){
+  return p?.mr && JSON.stringify([p._runHost, p.path, p.project, p.mr.iid, p.mr.sha || skey(p), p.mr.target_branch]);
+}
 function ciTarget(p){
-  if (p?.mr?.pipeline !== "failed") return null;
-  return JSON.stringify([p._runHost, p.path, p.project, p.mr.iid, p.mr.sha || skey(p), p.mr.target_branch, p.mr.pipeline_url]);
+  return p?.mr?.pipeline === "failed" ? JSON.stringify([ciHead(p), p.mr.pipeline_url]) : null;
 }
 function rememberCI(p, target, facts){
   if (!target || target !== ciTarget(p)) return;
@@ -5416,15 +5418,23 @@ function rememberCI(p, target, facts){
   if (fresh) {
     // Remember only fields that changed. A snapshot can skip the replacement
     // value, but unrelated changes must not revive the old action.
-    const before = targetFields(puckOf(p.name, true)), after = targetFields(fresh);
+    const raw = puckOf(p.name, true), before = targetFields(raw), after = targetFields(fresh);
+    // A short agent turn can start and finish between board ticks. Confirm once on the next tick.
+    if (fresh.agent?.state === raw.agent?.state) delete result.rechecked;
+    result.recheck = fresh.agent?.state !== raw.agent?.state && !previous?.rechecked;
     result.blocked = before.flatMap((value, i) => value === after[i] ? [] : [[i, value]]);
   }
-  if (live && !live.error && (fresh ? ciTarget(fresh) === target : !previous?.blocked?.length)) {
+  // A replacement pipeline on this head changes the links, but still invalidates the old retry above.
+  const sameHead = fresh && ciHead(fresh) === ciHead(p);
+  if (live && !live.error && (fresh ? sameHead : !previous?.blocked?.length)) {
     const jobs = arr(live.jobs);
+    const url = fresh?.mr?.pipeline_url;
+    const replacement = url && url !== p.mr.pipeline_url && url !== previous?.pipeline_url && (!live.pipeline_url || live.pipeline_url === url);
+    const fallback = replacement ? fresh.mr.pipeline : previous?.pipeline;
     // A partial response may update only the link. Don't undo an earlier verdict.
-    result.pipeline = live.pipeline || (jobs.length && jobs.every(j => j.status === "success") ? "success" : previous?.pipeline);
-    result.jobs = jobs;
-    result.pipeline_url = live.pipeline_url || previous?.pipeline_url;
+    result.pipeline = live.pipeline || (jobs.length && jobs.every(j => j.status === "success") ? "success" : fallback);
+    if (Array.isArray(live.jobs) || live.pipeline || replacement || (live.pipeline_url && live.pipeline_url !== previous?.pipeline_url)) result.jobs = jobs;
+    result.pipeline_url = live.pipeline_url || (replacement ? fresh.mr.pipeline_url : previous?.pipeline_url);
   }
   liveCI.set(p.name, result);
   if (fixCI(p) && supersededCI(p)) ui.autorun.delete(p.name);
@@ -5451,7 +5461,7 @@ function ciActions(p, page){
     safeHttpUrl(url) ? h("a", {id:"ci-link", class:"btn sm", href:url}, "View CI") : null);
 }
 function nextBtn(p, page = false){
-  if (fixCI(p) && supersededCI(p)) return null;
+  if (arr(p.moves).length || (fixCI(p) && supersededCI(p))) return null;
   suggestCon(p.name);  // normally already written or on its way; the app never asks twice at once
   const sg = ui.sug[p.name]?.sig === skey(p) ? ui.sug[p.name] : {}, ready = !sg.stale && !!(sg.prompt || sg.error), mv = p.life && p.life.suggestion || {};
   const att = p.attempts || null;
@@ -5495,12 +5505,17 @@ function nextTarget(p){
   if (!p || (fixCI(p) && supersededCI(p)) || !skey(p) || asking(p) || p.agent.state === "working" || arr(p.moves).length) return null;
   return cardTarget(p);
 }
+// Swift encodes board and page dictionaries independently. Only array order is significant.
+function orderedFields(_, value){
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]])) : value;
+}
 function targetFields(p){
   const m = p.mr || {};
   return [p._runHost, p.path, p.project, p.branch, skey(p), p.step, p.owner, p.state, p.blocking,
     p.steward_drift, p.hidden, p.full_send, p.agent?.state, p.moves, m.pipeline, m.pipeline === "failed" ? m.pipeline_url : null,
     m.iid, m.state, m.sha, m.target_branch, m.approvals_required, m.approvals, [...arr(m.approved_by)].sort()]
-    .map(value => JSON.stringify(value ?? null));
+    .map(value => JSON.stringify(value ?? null, orderedFields));
 }
 const cardTarget = p => JSON.stringify(targetFields(p));
 function nextStep(name){
@@ -6322,8 +6337,11 @@ function receiveBoard(snap, sameRows = false){
     // it moved: refresh facts + layout (only the facts moved, the MR, state, owner or agent's turn: the quick ask is a hit,
     // no design). A designer still out (hung, or slow) never holds the facts back: the newer ask supersedes its reply, and
     // dash.py lets the design finish into the cache for that ask's follow-up.
+    const live = liveCI.get(ui.page.name);
+    const recheck = live?.recheck && !ui.page.loading;
     const changedCI = ui.page.ciTarget !== ciTarget(pp);
-    if (sg && (changedCI || ((sg !== ui.page.sig || fk !== ui.page.fk) && (!ui.page.loading || ui.page.designing)))) {
+    if (sg && (recheck || changedCI || ((sg !== ui.page.sig || fk !== ui.page.fk) && (!ui.page.loading || ui.page.designing)))) {
+      if (recheck) { live.recheck = false; live.rechecked = true }
       ui.page.sig = sg; ui.page.fk = fk; requestPage(false); outHead(); orphanCard(); return;
     }
     // Another workspace's tick mustn't tear down this page (e.g. its answer box) while this workspace didn't change.
@@ -6387,15 +6405,16 @@ window.mc = {
   undock(key){ ui.dock = ui.dock.filter(d => d.key !== key); renderDock(); if (ui.snap) renderMain() },  // × on the chat's chip
   dock(name){ const p = puckOf(name); if (!p || inDock(p)) return; ui.dock = [...ui.dock, {key: p.name, item: ui.dk[p.name] || p}]; dockSync() },  // the stage's attach link (#14)
   builds(b){ ui.builds = b; footer() },
-  suggest(r, ticket){
+  suggest(r, ticket, displaced = []){
     const name = r.name, p = puckOf(name), pending = ui.autorun.get(name), key = r.key || r.sig;
-    if (!p) return;
+    if (!p) { delete ui.sug[name]; return }
     const sg = ui.sug[name];
     // Current bridges always send a ticket (empty for passive replies). Only legacy
     // non-CI actions still accept a callback with no second argument.
     const requested = pending && (pending.retry === ticket || (ticket === undefined && !fixCI(p)));
-    if (pending && !requested) return;
-    if (requested) ui.autorun.delete(name);
+    // A newer click in another window owns the launch. Settle this one as a passive reply.
+    if (pending && !requested && !displaced.includes(pending.retry)) return;
+    if (pending) ui.autorun.delete(name);
     if ((pending?.page && pending.page !== ui.page) || (fixCI(p) && supersededCI(p))) {
       ui.sug[name] = {error:"Fix CI request expired", sig:skey(p)};
       relabelCard(name); return;

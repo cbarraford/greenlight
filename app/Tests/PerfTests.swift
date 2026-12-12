@@ -689,7 +689,11 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let first = calls.begin("a"), joined = calls.begin("a", retry: "click"), passive = calls.begin("a")
         let other = calls.begin("b"), otherTicket = calls.finish("b"), ticket = calls.finish("a")
         check("suggest: one request per workspace and one explicit retry ticket per result",
-              first && !joined && !passive && other && otherTicket.isEmpty && ticket == "click" && calls.count == 0)
+              first && !joined && !passive && other && otherTicket.ticket.isEmpty && ticket.ticket == "click" && calls.count == 0)
+        let started = calls.begin("a", retry: "first"), second = calls.begin("a", retry: "second")
+        let result = calls.finish("a")
+        check("suggest: tell displaced windows that their retry ended without permission to run",
+              started && !second && result.ticket == "second" && result.displaced == ["first"])
     }
     // 10. suggestDue: a key not tried yet, or the same key again only after the retry wait (a failed run)
     do {

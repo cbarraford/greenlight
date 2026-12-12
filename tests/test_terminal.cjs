@@ -62,6 +62,25 @@ test("workspace host labels distinguish the same branch across hosts only", asyn
   assert.deepEqual(await labels(), []);
 }, "?host=build-server");
 
+test("failed CI: stuck retry requires the current key even after a card refresh", async page => {
+  const w = {ade:"cmux", project:"octo/greenlight", name:"sidebar", path:"/w/sidebar", branch:"b", agent:"done",
+    attempts:{stuck:true, reason:"Failed twice"}, state:"raised", step:"ci_green", suggest_key:"ci", mr:{state:"opened", pipeline:"failed"}};
+  const update = () => page.evaluate(w => term.workspaces({trees:[w]}), w);
+  await update();
+  await page.locator(".ws", {hasText:"sidebar"}).first().click({button:"right"});
+  await page.evaluate(() => term.suggest({name:"sidebar", prompt:"Missing key"}));
+  await page.click("#card .rv .mn");
+  assert.doesNotMatch(await page.textContent("#menu"), /Retry next step anyway/);
+  await page.keyboard.press("Escape");
+  w.suggest_key = "new";
+  await update();
+  await page.evaluate(() => term.suggest({name:"sidebar", key:"new", prompt:"Current fix."}));
+  await page.click("#card .rv .mn");
+  await page.evaluate(() => term.suggest({name:"sidebar", key:"new", prompt:"Current fix."}));
+  await page.click("#menu button:has-text('Retry next step anyway')");
+  assert.match((await posts(page, "in")).at(-1).d, /Current fix/);
+});
+
 test("failed CI: delayed facts and suggestions leave the workspace usable, retry prepares a current prompt", async page => {
   const w = {ade:"cmux", project:"octo/greenlight", name:"sidebar", path:"/w/sidebar", branch:"b", agent:"done",
     state:"raised", step:"ci_green", suggest_key:"ci", advice:"", mr:{state:"opened", pipeline:"failed", pipeline_url:"https://ci.example/job"}};

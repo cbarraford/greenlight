@@ -2598,18 +2598,27 @@ function wsMenu(e, ws, w, into){
   land.forEach(x => top.push(x.kind === "merge" ? mergeBtn(ws, m, x) : x.kind === "signoff" ? signoffBtn(ws, m, x) : readyBtn(ws, m)));  // under a review it still waits on: merge when you're happy
   const pk = !all.length && ["needs", "raised"].includes(w.state) && (w.puck || w.name);  // only when it waits on you: you block its MR, or the next move is yours
   if (pk && /^[\w.@+/-]{1,200}$/.test(pk)) {  // greenlight's next step toward the goal, as a prompt (dash.py suggest: the Next model, Haiku by default)
+    const currentSuggestion = () => {
+      const live = wsInfo(ws);
+      if (!live || live.suggest_key !== w.suggest_key || ["working", "waiting"].includes(live.agent)) return;
+      return suggFor(pk, w.suggest_key);
+    };
     if (stuck) {
       const go = btn("go", ico("terminal", 20) + `<span><b>Inspect workspace</b><small>${esc(`${stepName(w.step || "step")} · ${att.reason}`)}</small></span>`, act(() => openWs(ws)));
       go.title = `Inspect workspace (${att.reason})`;
-      const mn = btn("mn", I.chev(11), () => { const r = mn.getBoundingClientRect(), s = suggFor(pk, w.suggest_key); showMenu({clientX: r.left, clientY: r.bottom + 4, from: mn}, [
-        ...(s?.prompt ? [["Retry next step anyway", "", act(() => { recordAttempt("suggest"); newTab(ws, defCmd(ws, s.prompt)) })]] : []),
+      const mn = btn("mn", I.chev(11), () => { const r = mn.getBoundingClientRect(), s = currentSuggestion(); showMenu({clientX: r.left, clientY: r.bottom + 4, from: mn}, [
+        ...(s?.prompt && (!failedCI || !w.suggest_key || s.keyed) ? [["Retry next step anyway", "", act(() => {
+          const now = currentSuggestion();
+          if (now?.prompt !== s.prompt || now.key !== s.key || now.keyed !== s.keyed) return;
+          recordAttempt("suggest"); newTab(ws, defCmd(ws, s.prompt));
+        })]] : []),
         ["Reset attempts", "", act(resetAttempts)]], null, "rv") });
       mn.setAttribute("aria-label", "Inspect workspace options");
-      const box = el("div", "rv or stuck"); box.append(go, mn); box._sig = "sugg:" + pk; top.push(box);
+      const box = el("div", "rv or stuck"); box.append(go, mn); box._sig = JSON.stringify([pk, w.suggest_key, failedCI]); top.push(box);
     } else {
       const nx = btn("nx", "", () => {
-        const live = wsInfo(ws), s = suggFor(pk, w.suggest_key);
-        if (!s || !live || live.suggest_key !== w.suggest_key || ["working", "waiting"].includes(live.agent)) return;
+        const s = currentSuggestion();
+        if (!s) return;
         if (s?.error || (failedCI && w.suggest_key && !s?.keyed)) {
           sugg.delete(pk); suggAsked.delete(pk); askSugg(pk, false, w.suggest_key);
           drawNext(); drawRec(); return;
