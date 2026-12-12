@@ -37,6 +37,134 @@ def _init_repo(path: Path) -> Path:
     return path
 
 
+def test_native_display_listing_reads_fresh_git_metadata_once_per_repo(gl_home, tmp_path, monkeypatch):
+    import ade_basement as ab
+    import dash
+
+    repo = _init_repo(tmp_path / "repo").resolve()
+    _git(repo, "remote", "add", "origin", "https://github.com/acme/widgets.git")
+    linked, detached = repo.parent / "feature with spaces", repo.parent / "detached"
+    _git(repo, "worktree", "add", "-qb", "feat/one", str(linked))
+    _git(repo, "worktree", "add", "-q", "--detach", str(detached))
+    _git(repo, "worktree", "add", "-qb", "hidden", str(repo / ".claude/worktrees/agent-1"))
+    monkeypatch.setattr(ab, "saved", lambda: [str(repo)])
+    monkeypatch.setattr(ab, "revive", lambda: None)
+    monkeypatch.setattr(ab, "panes", list)
+    monkeypatch.setattr(ab.external, "by_worktree_safe", lambda paths: {})
+    for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"):
+        monkeypatch.delenv(key, raising=False)
+
+    expected = dash.live_agents()
+    assert set(expected) == {str(repo), str(linked), str(detached)}
+    assert expected[str(linked)][0]["projectId"] == "git:github.com/acme/widgets"
+    with mock.patch.object(ab, "git", wraps=ab.git) as git, mock.patch.object(ab, "git_info", wraps=ab.git_info) as full:
+        frame = dash.DisplayFrame()
+        with mock.patch.object(ab, "panes", return_value=[]) as listing:
+            display = dash.live_agents(frame=frame)
+            assert frame.tmux == ([], ab.state, True)
+            listing.assert_called_once_with()
+        assert set(display) == set(expected)
+        for key, (row, agent) in display.items():
+            assert agent == expected[key][1]
+            assert row == {k: v for k, v in expected[key][0].items() if k != "projectId"}
+        git.assert_called_once_with(str(repo), "worktree", "list", "--porcelain", "-z")
+        full.assert_not_called()
+    _git(linked, "branch", "-m", "feat/two")
+    _git(detached, "switch", "-qc", "reattached")
+    _git(repo, "remote", "set-url", "origin", "https://github.com/acme/new.git")
+    again = dash.live_agents(frame=dash.DisplayFrame())
+    assert again[str(linked)][0]["branch"] == "refs/heads/feat/two"
+    assert again[str(detached)][0]["branch"] == "refs/heads/reattached"
+    assert dash.live_agents()[str(linked)][0]["projectId"] == "git:github.com/acme/new"
+
+
+def test_display_panes_reuse_listings_and_discover_nested_repositories(gl_home, tmp_path, monkeypatch):
+    import ade_basement as ab
+
+    repo = _init_repo(tmp_path / "main").resolve()
+    linked = repo.parent / "linked"
+    _git(repo, "worktree", "add", "-qb", "topic", str(linked))
+    nested = _init_repo(linked / "vendor" / "other")
+    child = nested / "src"
+    child.mkdir()
+    monkeypatch.setattr(ab, "saved", lambda: [str(repo), str(repo)])
+    for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"):
+        monkeypatch.delenv(key, raising=False)
+
+    panes = [{"cwd": str(cwd)} for cwd in (repo, linked, linked, child, child)]
+    expected, _ = ab._collect_repo_paths(panes)
+    with (
+        mock.patch.object(ab.ade_common, "git_roots", wraps=ab.ade_common.git_roots) as roots,
+        mock.patch.object(ab, "git", wraps=ab.git) as git,
+    ):
+        paths, infos = ab._collect_repo_paths(panes, display=True)
+        roots.assert_called_once_with(str(child))
+        assert git.call_count == 2
+    assert paths == expected == [str(repo), str(linked), str(nested)]
+    assert ab._owner_of(str(child), paths) == str(nested)
+    assert infos[str(nested)]["repoId"] == str(nested)
+    assert infos[str(linked)]["repoId"] == str(repo)
+    assert ab._collect_repo_paths(panes[:3], display=True)[0] == paths[:2]
+
+
+def test_display_listing_falls_back_for_stale_paths_and_unrecognized_git_output(gl_home, tmp_path, monkeypatch):
+    import ade_basement as ab
+
+    repo = _init_repo(tmp_path / "repo").resolve()
+    linked = repo.parent / "replaced"
+    _git(repo, "worktree", "add", "-qb", "old", str(linked))
+    linked.rename(repo.parent / "moved")
+    _init_repo(linked)
+    paths, infos = ab._display_listing(str(repo))
+    assert str(linked) in paths and str(linked) not in infos
+    monkeypatch.setattr(ab, "saved", lambda: [str(repo)])
+    monkeypatch.setattr(ab, "revive", lambda: None)
+    monkeypatch.setattr(ab, "panes", list)
+    monkeypatch.setattr(ab.external, "by_worktree_safe", lambda paths: {})
+    replacement = next(w for w in ab.display_listing()["worktrees"] if w["path"] == str(linked))
+    assert replacement["isMainWorktree"] and replacement["repoId"] == str(linked)
+    assert replacement["branch"] == "refs/heads/main"
+    original = ab.git
+    for unsupported in ("", "unexpected\0"):
+        monkeypatch.setattr(ab, "git", lambda root, *args, bad=unsupported: bad if "-z" in args else original(root, *args))
+        assert ab._display_listing(str(repo)) == (paths, {})
+
+
+def test_display_listing_ignores_crossed_pointers_into_the_same_repository(gl_home, tmp_path):
+    import ade_basement as ab
+
+    repo = _init_repo(tmp_path / "repo").resolve()
+    left, right = repo.parent / "left", repo.parent / "right"
+    for checkout in (left, right):
+        _git(repo, "worktree", "add", "-qb", checkout.name, str(checkout))
+    marker = left / ".git"
+    original = marker.read_bytes()
+    assert ab._linked_checkout(left, repo)
+    marker.write_bytes((right / ".git").read_bytes())
+    assert not ab._linked_checkout(left, repo)
+    assert str(left) not in ab._display_listing(str(repo))[1]
+    marker.write_bytes(b"gitdir: " + b"x" * 5000)
+    assert not ab._linked_checkout(left, repo)
+    marker.write_text("gitdir: ../different/.git/worktrees/left\n")
+    assert not ab._linked_checkout(left, repo)
+    marker.unlink()
+    copy = tmp_path / "pointer"
+    copy.write_bytes(original)
+    marker.symlink_to(copy)
+    assert not ab._linked_checkout(left, repo)
+
+
+def test_display_listing_requires_a_local_git_context_and_known_branch_kind(gl_home, tmp_path, monkeypatch):
+    import ade_basement as ab
+
+    repo = str(_init_repo(tmp_path / "root").resolve())
+    with monkeypatch.context() as m:
+        m.setenv("GIT_DIR", str(Path(repo) / ".git"))
+        assert ab._display_listing(repo) == ([repo], {})
+    monkeypatch.setattr(ab, "git", lambda *args: f"worktree {repo}\0branch refs/other/main\0\0")
+    assert ab._display_listing(repo) == ([repo], {})
+
+
 def test_ade_basement_show_terminals_repos_avoid_full_fleet_scan(gl_home, tmp_path, monkeypatch):
     import ade
     import ade_basement

@@ -1,0 +1,289 @@
+"""Join scan and worktree rows and apply the dashboard's display rules.
+
+These helpers run on private row copies. They never dispatch actions or write
+cards. The CLI owns the lifetime of each refresh and gathers its file inputs.
+"""
+import ade
+import ade_common
+import greenlight
+import lifestage
+import placement
+import ws_state
+
+
+def live_state(scanned, ag, w):
+    """The live agent's state over the scan's, except a question the scan read (agent_overlay) while only the agent's own
+    background shells keep it "working" and the worktree hasn't printed since that row's read (its `out_at`, per row: a
+    `scan --workspace` keeps the file's ts). An answer, a new turn or any other output drops the hold until a scan reads it."""
+    s = ag.get("state", scanned.get("state"))
+    held = s == "working" and ag.get("shells") and scanned.get("state") == "waiting"
+    return "waiting" if held and scanned.get("out_at") is not None and w.get("lastOutputAt") == scanned["out_at"] else s
+
+
+def live_asking(row_agent, ag):
+    """The prompt the live agent is stopped on (ade_basement's `asking`) onto the row's agent; an answered one goes."""
+    if ag and ag.get("state") == "waiting" and isinstance(ag.get("asking"), dict):
+        row_agent["asking"] = ag["asking"]
+    elif not ag or ag.get("state") != "waiting" or ade.is_native():
+        row_agent.pop("asking", None)
+
+
+def hold_reply(row_agent, reply, ag):
+    """The scan's reply ask (greenlight.reply_ask: a turn that ended on a question for you) onto the row while the live agent
+    still sits on that same reply (only its own background shells may run: live_state holds those); it said more since, or
+    works again: the ask is gone."""
+    if reply and ag and (ag.get("state") == "done" or ag.get("shells")) and reply.get("said_h") == ade_common.said_hash(ag.get("said")):
+        row_agent.update(state="waiting", asking=reply)
+
+
+def held_row(r, reply, ag):
+    """r as snapshot() counts it once the scan's reply ask holds (hold_reply: the agent waits on its question). trees()
+    keeps its row's agent as the sidebar shows it, but counts the attempts and the advice on this one: a waiting agent's
+    newest dispatch is in progress, not failed (stage_attempts), so the Basement card's suggest_key is Center's."""
+    if not reply:
+        return r
+    agent = dict(r["agent"])
+    hold_reply(agent, reply, ag)
+    return r if agent == r["agent"] else {**r, "agent": agent}
+
+
+def state_of(r, blk=None):
+    """(state, why) from greenlight's next step plus the live agent and what I'm blocking."""
+    nxt, ag = r["next"], r["agent"]
+    if ag["state"] == "waiting":
+        is_trust = isinstance(ag.get("asking"), dict) and ag["asking"].get("kind") == "trust"
+        what = greenlight.prompt_text(ag)
+        lead = "agent is waiting on a trust prompt" if is_trust else "agent is waiting on your answer"
+        return "needs", f"{lead}: {what[:200]}" if what else lead
+    if r.get("local"):
+        return ("done" if nxt["step"] == "done" else "quiet"), nxt["action"]
+    if nxt["step"] == "error" or "logged out" in nxt.get("action", ""):
+        return "crashed", nxt.get("action", "")
+    if b := lifestage.block_of(r, blk):
+        return "needs", f"You're blocking: {b['why']}"
+    if nxt["owner"] == "done" and (r.get("mr") or {}).get("state") == "merged":
+        return "done", "goal reached"  # merged, nothing left: the shelf, not a hex, even while an agent finishes its turn (cleanup waits on it)
+    if ag["state"] == "working" or nxt["owner"] in ("working", "ci"):
+        return "working", "agent working" if ag["state"] == "working" else "CI running"
+    if nxt["owner"] == "me":
+        return "raised", "your move"
+    if nxt["owner"] in ("greenlight", "agent"):
+        return "queued", "greenlight dispatches next"
+    if nxt["owner"] == "done":
+        return "done", "goal reached"
+    return "quiet", f"waiting on {nxt['owner']}"
+
+
+def progress(r, stages=None):
+    """(fraction, steps, index). No MR yet sits on step 0 (`mr_open` is implement, push, open the MR); someone else's MR
+    has one step, your review; steps after `merge` are the lifecycle's own post-merge ones."""
+    if stages is None:
+        steps = greenlight.lifecycle(r["project"])[1] if r.get("forge") else []
+    else:
+        steps = [s["key"] for s in stages]
+    step = r["next"]["step"]
+    if (r.get("mr") or {}).get("role") == "review" or step == "review":
+        steps = ["review"]
+    if r["next"]["owner"] == "done" or step == "done":
+        return 1.0, steps, len(steps)
+    if step in steps:
+        i = steps.index(step)
+        return i / len(steps), steps, i
+    if steps and not r.get("mr") and step in ("freeform", "goal", "automation"):
+        i = steps.index("mr_open") if step == "freeform" and "mr_open" in steps else 0
+        return i / len(steps), steps, i
+    return None, steps, None
+
+
+def _advice_me(r):
+    nxt, mr, a = r["next"], r.get("mr") or {}, r["next"].get("action", "")
+    step, cmd = nxt["step"], nxt.get("cmd") or []
+    if "logged out" in a:
+        return "Log the agent back in in its terminal; greenlight re-dispatches once it's back."
+    if step == "error":
+        return "Usually a forge auth or network blip; the next scan retries. Open the workspace if it sticks."
+    if step == "goal":
+        return "Give it a goal (the workspace comment), or delete the workspace if it's stale."
+    if step == "automation":
+        return "Look over what the run left behind, then delete the workspace."
+    if step == "review":
+        if "re-review" in a:
+            return "Read the author's replies, then resolve your threads or follow up."
+        return f"CI {mr['pipeline']}, so read the diff, then approve or leave threads for what has to change." \
+            if mr.get("pipeline") not in (None, "success") else "Read the diff, then approve or leave threads for what has to change."
+    if "signoff" in cmd:
+        return f"Once it's true, sign off {step.replace('_', ' ')} in the chat; greenlight records it for this {'MR' if mr else 'branch'}."
+    if step == "ready":
+        return "If the reason to keep it a draft is gone, take it out of draft; otherwise leave it."
+    if step == "milestone":
+        return "Pick the release milestone on the MR yourself: two share the latest due date."
+    if step == "no_conflicts" and (phase := nxt.get("cascade")):
+        return _cascade_advice(phase)
+    if step == "merge":
+        return _merge_advice(a, mr)
+    return None
+
+
+def _cascade_advice(phase):
+    if phase == "cycle":
+        return "Break the stacked target-branch cycle by retargeting one MR/PR onto the default branch."
+    if phase == "rebase":
+        return "Confirm the rebase in chat when you're ready to reset existing human approvals or threads."
+    return "Confirm the retarget in chat to point this stacked MR/PR at its new base branch."
+
+
+def _merge_advice(a, mr):
+    if "goal says hold" in a:
+        return "Merge from here when the hold is over, or take the hold out of the goal."
+    if "nobody else reviews" in a:
+        return "Read the diff yourself, then merge from here."
+    if "nothing blocks it" in a:
+        return "Nothing blocks it: merge from here when you're happy with it."
+    if "rebase" in a:
+        return "There's no real conflict: say yes to a rebase in the chat and greenlight runs it."
+    if "branch protection" in a:
+        return "Open the PR and find which protection rule isn't met (a required check or review)."
+    if a.startswith("mergeable into"):
+        return f"Merge it into {mr.get('target_branch') or 'its base'} yourself, or retarget it at the default branch."
+    return "Open the MR to see why the forge won't merge it."
+
+
+AGENT_ADVICE = {"ci_green": "No agent is on it: run Fix CI.", "no_conflicts": "No agent is on it: run Fix conflicts.",
+                "threads": "No agent is on it: run Resolve threads.", "freeform": "No agent is running: start one on the goal."}
+
+
+def advice(r, attempts=None):
+    """One sentence on what to do, when you're the blocker or the step is an agent's and none is on it. None: no rule
+    covers it (your own steps, mostly), so `suggest` writes one; "" for pucks that don't get advice at all."""
+    nxt, ag = r["next"], r.get("agent") or {}
+    if ag.get("state") == "waiting":
+        if isinstance(ag.get("asking"), dict) and ag["asking"].get("kind") == "trust":
+            return "Confirm or decline the trust prompt in the workspace."
+        return "Answer it from here, or open the workspace if it needs more than a reply."
+    if attempts and attempts.get("stuck") and ag.get("state") != "working":
+        if local := attempts.get("local"):
+            return f"A prior attempt left local work ({ws_state.local_summary(local)}) without advancing this stage — inspect the workspace or push before retrying."
+        return f"A prior attempt failed without moving this stage ({attempts['reason'].lower()}) — ask Chief or inspect the last run before retrying."
+    if nxt["owner"] == "me":
+        return _advice_me(r)
+    if nxt["owner"] == "agent" and ag.get("state") != "working":  # owner is the scan's; the agent state is live
+        return AGENT_ADVICE.get(nxt["step"])
+    return ""
+
+
+def hidden_tree(w, row=None):
+    """A scratch checkout (an agent's /tmp scratchpad, a tool's ~/.cache tree) with no goal, agent or MR: listed by git,
+    shown nowhere (ade_common.hidden_scratch). row: its scan row, whose MR or goal (a backfill) keeps it. The comment counts
+    as the scan reads it: an old "dispatched <date>" status line is no goal (greenlight.goal_with_backfill)."""
+    c = (w.get("comment") or "").strip()
+    goal = (row or {}).get("goal") or ("" if greenlight.STATUS_LINE_RE.search(c) else c)
+    return ade_common.hidden_scratch(w.get("path"), goal=goal, agents=w.get("agents"),
+                                     mr=(row or {}).get("mr"), main=bool(w.get("isMainWorktree")))
+
+
+def live_rows(rows, live, *, bases=None):
+    """Join the scan to the live listing. Drop deleted workspaces and add goal-only
+    rows for new workspaces. The ADE repo name groups each window's projects."""
+    if bases is None:
+        bases = greenlight.base_branches([w for w, _ in live.values()])
+    rows = [r for r in rows if r["id"] in live and not greenlight.on_base(live[r["id"]][0], bases)  # a scan from before on_base
+            and not hidden_tree(live[r["id"]][0], r)]  # a scan from before scratch_row
+    known = {r["id"] for r in rows}
+    for wid, (w, ag) in live.items():  # with an agent or a goal
+        if wid in known or w.get("isMainWorktree") or w.get("isArchived") or not w.get("branch") or greenlight.on_base(w, bases) \
+                or not (w.get("agents") or w.get("comment")) or hidden_tree(w):  # the scan dropped it (scratch_row)
+            continue
+        rows.append({"id": wid, "name": w["displayName"], "path": w["path"], "project": w.get("repo") or "",
+                     "goal": (w.get("comment") or "").strip(), "mr": None,
+                     "next": {"step": "freeform", "owner": "parked","action": "no lifecycle: goal only"},
+                     "agent": {"state": "none", "type": None, "last": ""}})
+    for r in rows:
+        w = live[r["id"]][0]
+        r["repo"] = w.get("repo") or ""
+        if not (isinstance(r.get("path"), str) and r["path"]):  # a corrupt scan row: the live worktree knows where it is
+            r["path"] = w["path"]
+    return rows
+
+
+def _normalize_row(r):
+    """Ensure a scan row's agent/next dicts exist with safe defaults (handles corrupt/partial last.json rows)."""
+    if not isinstance(r.get("project"), str):
+        r["project"] = ""  # progress(), moves() and the sign-off move read r["project"] once a row has a forge or an MR
+    ag = r.get("agent")
+    r["agent"] = ag if isinstance(ag, dict) else {"state": "none", "type": None, "last": ""}
+    r["agent"].setdefault("state", "none")
+    r["agent"].setdefault("type", None)
+    last = r["agent"].get("last")
+    r["agent"]["last"] = last if isinstance(last, str) else ""
+    nx = r.get("next")
+    r["next"] = nx if isinstance(nx, dict) else {"step": "freeform", "owner": "parked", "action": ""}
+    r["next"].setdefault("step", "freeform")
+    r["next"].setdefault("owner", "parked")
+    action = r["next"].get("action")
+    r["next"]["action"] = action if isinstance(action, str) else ""
+    return r
+
+
+def parked_by_hand(w, r):
+    """A "(parked)" in the live goal (not last.json's: a park from the dock shows before the next scan)."""
+    return bool(greenlight.PARKED_RE.search(w.get("comment") or "") and (r.get("mr") or {}).get("state") not in ("merged", "closed"))
+
+
+def auto_parked(r, card):
+    """Parked while it waits (on another MR, or a pause in its goal), back on the floor when the wait ends. Never one
+    that needs you: an agent waiting at a prompt or a steward drift pause stays out where you can see it."""
+    nxt = r.get("next") or {}
+    if (r.get("agent") or {}).get("state") == "waiting" or card.get("steward_drift"):
+        return False
+    return bool(nxt.get("auto") or nxt.get("owner") == "dependency")
+
+
+def scanned_reply(agent):
+    asking = agent.get("asking")
+    return asking if isinstance(asking, dict) and asking.get("kind") == "reply" else None
+
+
+def update_agent(r, w, ag, now, full):
+    """Center keeps the live message and any unanswered question. Detail pages need more than the stream tail."""
+    agent = r["agent"]
+    reply = scanned_reply(agent)
+    if ag:
+        agent.update(state=live_state(agent, ag, w), type=greenlight.canonical_agent(ag.get("agentType")) or agent["type"],
+                     last=(ag.get("lastAssistantMessage") or ag.get("said") or agent["last"] or "")[-(20000 if full else 400):],
+                     task=(ag.get("taskTitle") or ag.get("prompt") or "")[:160], tool=ag.get("toolName") or "",
+                     input=(ag.get("toolInput") or "")[:160], since=ag.get("stateStartedAt"), run_since=ag.get("runStartedAt"))
+    elif isinstance(w.get("agents"), list):
+        agent.update(state="none", since=None, run_since=None)
+    live_asking(agent, ag)
+    hold_reply(agent, reply, ag)
+    agent["idle_h"] = w.get("lastOutputAt") and round((now - w["lastOutputAt"]) / 3.6e6, 1)
+    agent["last_output_at"] = w.get("lastOutputAt")
+
+
+def live_stage(row, life, blocks):
+    agent = row["agent"]
+    logged_out = "logged out" in row["next"].get("action", "")
+    return lifestage.now(life, agent["state"], logged_out, lifestage.block_of(row, blocks), agent.get("asking"))
+
+
+class WorkspaceHosts:
+    """Resolve placement once per repository and main checkout in the live listing."""
+
+    def __init__(self, live):
+        self.machines = placement.machines()
+        self.expected = placement.expected(self.machines)
+        self.targets: dict[tuple[str, str], str] = {}
+        self.main_paths: dict[str, str] = {}
+        for w, _ in live.values():
+            if w.get("isMainWorktree") and (p := w.get("path")) and (repo := w.get("repo")):
+                self.main_paths[repo] = p
+                self.main_paths.setdefault(repo.rsplit("/", 1)[-1], p)
+
+    def misplaced(self, row, w):
+        repo = row.get("project") or w.get("repo") or ""
+        main = self.main_paths
+        path = main.get(w.get("repo") or "") or main.get(repo) or main.get(repo.rsplit("/", 1)[-1]) or ""
+        key = (repo, path)
+        if repo and key not in self.targets:
+            self.targets[key] = greenlight.resolve_repo_host(repo, path=path or None, check_mac=False)["target"]
+        return placement.is_misplaced(w, self.machines, self.expected, repo_target=self.targets.get(key, "server"))

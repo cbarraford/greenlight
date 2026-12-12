@@ -48,10 +48,16 @@ def project_id(remote):
     return f"git:{m[1]}/{m[2]}" if m else None
 
 
-def git_info(path):
-    """The Orca worktree fields that come from git."""
+def git_roots(path):
+    """Return Git's common directory and main checkout, also for linked worktrees."""
     common = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir") if path else ""
     repo = str(Path(common).parent) if common.endswith("/.git") else common
+    return common, repo
+
+
+def git_info(path):
+    """The Orca worktree fields that come from git."""
+    common, repo = git_roots(path)
     return {"path": path, "branch": git(path, "symbolic-ref", "-q", "HEAD") if common else "",
             "isMainWorktree": bool(common) and git(path, "rev-parse", "--path-format=absolute", "--git-dir") == common,
             "repoId": repo, "repo": Path(repo).name if repo else "",

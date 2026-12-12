@@ -58,7 +58,7 @@ def test_quick_board_reuses_dashboard_sample_with_scope_and_expiry(monkeypatch, 
         w = LIVE[r["id"]][0] | {"displayName": r["name"]}
         agent = {"state": "working", "lastAssistantMessage": "example transcript"} if r["name"] == "app-fix" else {}
         sampled[r["id"]] = (w | {"agents": [agent] if agent else []}, agent)
-    monkeypatch.setattr(dash, "live_agents", lambda: sampled)
+    monkeypatch.setattr(dash, "live_agents", lambda *, frame: sampled if frame else None)
     dash._frame(with_trees=True)
     dash._remember_board_agents(LIVE, 99)  # an older listing that finished late must not win
     cached = tmp_path / "dash" / "board-agents.json"

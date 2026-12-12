@@ -14,10 +14,8 @@ import lifestage
 import ws_state
 from _gl import state_io
 
-def block_of(r, blk):
-    """The block on me for this row's open MR (blocking.py's last scan), or None."""
-    mr = r.get("mr") or {}
-    return mr.get("state") == "opened" and (blk or {}).get(f"{r.get('project')}!{mr.get('iid')}") or None
+# Kept as a public name for dashboard callers.
+block_of = lifestage.block_of
 
 
 PROMPTS = greenlight.ROOT / "prompts"  # the defaults everyone starts from: <kind>.md
@@ -79,11 +77,14 @@ def workspace_chain(pick=None):
     return chain
 
 
+def launch_choice(chain):
+    """Select from an eligible, nonempty chain. Resolve workspace trust separately."""
+    ready, _ = harness.order_by_availability(chain)
+    return (ready or chain)[0], bool(ready)
+
+
 def move_launch(r, pick, default=None, order=None, defer_agent=None):
-    """(agent, flags, available) for a Basement move, using its prompt pick or the supplied default. The flags are what
-    orchestrate's own launch gives that agent (harness.interactive): its permission args, its trust in this worktree,
-    claude's Stop-ask hook (harness.ask_hook), then the pick's model and effort. Model and effort alone once started agy
-    with neither, and it stopped on every command."""
+    """Filter verifier candidates for this workspace before checking availability and trust."""
     chain = workspace_chain(pick or ((default, None, None) if default else None))
     if order is not None:  # only Verify supplies an ordered list
         ranks = {name: i for i, name in enumerate(order)}
@@ -94,9 +95,8 @@ def move_launch(r, pick, default=None, order=None, defer_agent=None):
         chain = fullsend.verifier_candidates(r, chain)
         if not chain:
             return "", [], False
-    ready, _ = harness.order_by_availability(chain)
-    agent, model, effort = (ready or chain)[0]
-    return agent, harness.interactive(agent, None, cwd=r.get("path"), model=model, effort=effort)[1:], bool(ready)
+    (agent, model, effort), available = launch_choice(chain)
+    return agent, harness.interactive_flags(agent, r.get("path"), model, effort), available
 
 
 def fresh_verifier_agent(r, card):
@@ -281,7 +281,55 @@ def filled_prompt(r, kind, vals=None):
     return _strip_ctrl(text), own
 
 
-def moves(r, blk=None, card=None, attempts=None, full_send=False):
+def _auto_gates(r, nxt, repo, on, full_send, autorun_config):
+    goal = r.get("goal") or ""
+    intents = r.get("_intents") or {}
+    held_or_parked = (
+        greenlight.HOLD_RE.search(goal) or greenlight.PARKED_RE.search(goal) or greenlight.AUTOMATION_RE.search(goal)
+        or intents.get("is_held") or intents.get("is_parked")
+        or nxt.get("owner") == "parked" or "goal says hold" in (nxt.get("action") or "").lower()
+    )
+    on_auto = {}
+    if not held_or_parked and not r.get("_stale_forge"):
+        # Display readers can share preferences for one refresh. Dispatch and membership checks read live state.
+        config = _effective_autorun() if autorun_config is None else autorun_config
+        on_auto = {**config.get(repo, {}), **(FULL_SEND_AUTO if full_send else {})}
+    if not full_send and any(on[k] for k in FULL_SEND_AUTO if k in on_auto) and _in_full_send(r):
+        on_auto = {k: g for k, g in on_auto.items() if k not in FULL_SEND_AUTO}  # the orchestrator drives a member's fixes: two drivers launched twice on one commit; merge and review stay Auto-run's
+    return on_auto
+
+
+def _agent_moves(r, mr, repo, on, card, attempts):
+    # Only agent moves need prompt data. Resolving the checkout can spawn git.
+    if not any(on.values()):
+        return []
+    out = []
+    vals = prompt_vals(r, ci=on["ci"])
+    retry_note = ws_state.retry_context(card or {}, attempts) if attempts else ""
+    picks = prompt_agents(repo)
+    for kind in ("conflicts", "ci", "threads", "verify", "review"):
+        if on[kind]:
+            text, own = filled_prompt(r, kind, vals)
+            if retry_note and "Prior attempt failed" not in text:
+                text = f"{text}\n\n{retry_note}"
+            pick = pick_of(picks.get(kind))
+            order = None
+            if kind == "verify":
+                import orchestrate  # noqa: PLC0415
+                order = orchestrate.verifier_order(r, card or {}, greenlight.CONFIG.get("agents") or ["claude"])
+            builder = orchestrate.last_builder(orchestrate.as_fresh_verifier(r), card or {},
+                                               {*harness.H, *(greenlight.CONFIG.get("agents") or [])}) if order else None
+            agent, flags, available = move_launch(r, pick, order[0] if order else None, order, harness.canonical(builder))
+            if not agent:  # An empty agent would make Basement fall back to the default model.
+                continue
+            out.append({"kind": kind, "prompt": text, "own": own, "agent": agent, "flags": flags,
+                        "repo": repo, "n": len(mr.get("todo_threads") or []), "jobs": lifestage.failed_job_names(mr)})
+            if not available:
+                out[-1]["quota"] = True
+    return out
+
+
+def moves(r, blk=None, card=None, attempts=None, full_send=False, *, autorun_config=None):
     """Both hover cards' (and the page's) buttons for this row's open MR, most urgent first: conflicts › ci › threads (the MR's fixes) ›
     review (your review is the next move) › merge (greenlight can merge now; never beside a fix) › ready (take it out of
     draft, when that waits on you) › signoff (a custom sign-off stage). None → the card
@@ -302,41 +350,10 @@ def moves(r, blk=None, card=None, attempts=None, full_send=False):
     on = {"conflicts": mr.get("conflicts"), "ci": mr.get("pipeline") == "failed", "threads": mr.get("todo_threads"),  # the fixes: on any MR, yours or a review
           "verify": mine and base.get("step") == "verified" and base.get("owner") == "agent" and v.get("phase") != "fix",
           "review": review or (block_of(r, blk) or {}).get("reason") == "approval"}
-    out, cmd = [], nxt.get("cmd") or []
+    cmd = nxt.get("cmd") or []
     repo = r["project"].rsplit("/", 1)[-1]
-    goal = r.get("goal") or ""
-    intents = r.get("_intents") or {}
-    held_or_parked = (
-        greenlight.HOLD_RE.search(goal) or greenlight.PARKED_RE.search(goal) or greenlight.AUTOMATION_RE.search(goal)
-        or intents.get("is_held") or intents.get("is_parked")
-        or nxt.get("owner") == "parked" or "goal says hold" in (nxt.get("action") or "").lower()
-    )
-    on_auto = {} if held_or_parked or r.get("_stale_forge") else {**_effective_autorun().get(repo, {}), **(FULL_SEND_AUTO if full_send else {})}
-    if not full_send and any(on[k] for k in FULL_SEND_AUTO if k in on_auto) and _in_full_send(r):
-        on_auto = {k: g for k, g in on_auto.items() if k not in FULL_SEND_AUTO}  # the orchestrator drives a member's fixes: two drivers launched twice on one commit; merge and review stay Auto-run's
-    # Only agent moves need prompt data. Resolving the checkout can spawn git.
-    vals = prompt_vals(r, ci=on["ci"]) if any(on.values()) else None
-    retry_note = ws_state.retry_context(card or {}, attempts) if attempts else ""
-    picks = prompt_agents(repo) if vals is not None else {}
-    for kind in ("conflicts", "ci", "threads", "verify", "review"):
-        if on[kind]:
-            text, own = filled_prompt(r, kind, vals)
-            if retry_note and "Prior attempt failed" not in text:
-                text = f"{text}\n\n{retry_note}"
-            pick = pick_of(picks.get(kind))
-            order = None
-            if kind == "verify":
-                import orchestrate  # noqa: PLC0415
-                order = orchestrate.verifier_order(r, card or {}, greenlight.CONFIG.get("agents") or ["claude"])
-            builder = orchestrate.last_builder(orchestrate.as_fresh_verifier(r), card or {},
-                                               {*harness.H, *(greenlight.CONFIG.get("agents") or [])}) if order else None
-            agent, flags, available = move_launch(r, pick, order[0] if order else None, order, harness.canonical(builder))
-            if not agent:  # Basement substitutes its default agent for an empty one, bypassing verifier filtering
-                continue
-            out.append({"kind": kind, "prompt": text, "own": own, "agent": agent, "flags": flags,
-                        "repo": repo, "n": len(mr.get("todo_threads") or []), "jobs": lifestage.failed_job_names(mr)})
-            if not available:
-                out[-1]["quota"] = True
+    on_auto = _auto_gates(r, nxt, repo, on, full_send, autorun_config)
+    out = _agent_moves(r, mr, repo, on, card, attempts)
     fix = any(m["kind"] not in ("review", "verify") for m in out)  # conflicts, CI or threads: fix those first
     if not fix and not stale_forge and nxt.get("step") == "merge" and (cmd[:1] in (["gh"], ["glab"]) or cmd[2:3] == ["checked-merge"]):
         out.append({"kind": "merge", "how": merge_how(cmd), "target": mr.get("target_branch")})

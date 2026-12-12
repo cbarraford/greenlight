@@ -358,7 +358,7 @@ def test_dash_snapshot_activity_and_steward_op(gl_home: Path, tmp_path: Path, mo
 
     monkeypatch.setattr(greenlight, "pinged", dict)
     monkeypatch.setattr(greenlight, "resolve", lambda *a: None)
-    monkeypatch.setattr(dash, "live_agents", lambda: {
+    monkeypatch.setattr(dash, "live_agents", lambda *, frame: {
         row["id"]: ({"worktreeId": row["id"], "displayName": row["name"], "path": str(wt),
                      "repo": "greenlight", "branch": "branch-40", "comment": row["comment"]}, None)
     })

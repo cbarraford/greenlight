@@ -3,8 +3,15 @@
 Times include joining scan rows to a supplied native worktree listing, building both floors and
 encoding the stream frame. Excludes ADE, external process discovery, host probes and transport.
 Use --unresolved to model directories for which Git cannot identify a main checkout.
+Use --populated for scan rows that already have a lifecycle and a saved state card.
+Use --thumb-kib to include saved verification evidence (one synthetic payload per repo).
+Use --native to include real Git worktree discovery across four isolated repositories.
+Combine --native --panes to include an idle shell in every linked worktree.
+Combine --native --detail to build page facts with local Git history and a stub forge.
 """
 import argparse
+from collections import Counter
+from contextlib import ExitStack
 import json
 import math
 import os
@@ -16,15 +23,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 
-def seed(dash, count, unresolved):
+def seed(dash, count, unresolved, *, populated=False, thumb_kib=0, native=False):
     root = dash.greenlight.STATE
     live, rows, members = {}, [], {}
     for i in range(count):
-        name, repo = f"ws-{i}", f"repo-{i % 10}"
+        name, repo = f"ws-{i}", f"repo-{i % (4 if native else 10)}"
         path = str(root / name)
         Path(path).mkdir()
-        project = f"org/{repo}"
-        if not unresolved:
+        project = f"acme/{repo}" if native else f"org/{repo}"
+        if not unresolved and not native:
             main = root / repo
             main.mkdir(exist_ok=True)
             dash.greenlight.REPO_MAIN[project] = (time.monotonic(), str(main))
@@ -35,39 +42,97 @@ def seed(dash, count, unresolved):
         live[name] = ({"displayName": name, "worktreeId": name, "path": path, "comment": "Merge PR",
                        "branch": f"refs/heads/{name}", "repo": repo, "agents": []}, {})
         members[path] = {"id": name, "card": name, "path": path, "since": 1, "branch": name}
+        if thumb_kib:
+            evidence = root / "verify" / f"{repo}.png"
+            if not evidence.exists():
+                evidence.parent.mkdir(exist_ok=True)
+                evidence.write_bytes(bytes([i % 10]) * (thumb_kib * 1024))
+            rows[-1]["mr"]["verify"] = {"screenshots": [str(evidence)]}
+        if populated:
+            rows[-1].update(card=name, life=dash.lifestage.place(rows[-1]))
+            card = dash.ws_state.path(name)
+            card.parent.mkdir(exist_ok=True)
+            card.write_text(json.dumps({"ws": name, "id": name, "activity": [{"kind": "stage", "ts": 1}]}))
+    if native:
+        from uitest import _native_worktrees  # shared Git fixture only, no app or UI session
+
+        _native_worktrees(root, root, [w for w, _ in live.values()], rows)
+        for path, member in members.items():
+            member["id"] = path
     (root / "last.json").write_text(json.dumps({"ts": 1, "rows": rows}))
     dash.fullsend.FILE.write_text(json.dumps({"members": members}))
     return live
 
 
+def operation_counts(dash, refresh):
+    """Instrument one extra warm iteration. Wrappers never affect latency samples."""
+    counts = Counter(fullsend_load=0, lifecycle_keys=0, git=0, stat=0, lstat=0, subprocesses=0)
+
+    def counter(key, fn):
+        def measured(*args, **kwargs):
+            counts[key] += 1
+            if key == "subprocesses" and args and args[0][0] == "git":
+                counts["git"] += 1
+            return fn(*args, **kwargs)
+        return measured
+
+    with ExitStack() as stack:
+        for key, module, attr in (
+            ("fullsend_load", dash.fullsend, "load"),
+            ("lifecycle_keys", dash.greenlight, "_lifecycle_cache_key"),
+            ("subprocesses", dash.subprocess, "run"),
+            ("stat", os, "stat"),
+            ("lstat", os, "lstat"),
+        ):
+            stack.enter_context(patch.object(module, attr, counter(key, getattr(module, attr))))
+        refresh()
+    return dict(counts)
+
+
 def measure(dash, args):
-    live = seed(dash, args.rows, args.unresolved)
+    live = seed(dash, args.rows, args.unresolved, populated=args.populated, thumb_kib=args.thumb_kib, native=args.native)
     state = dash._stream_state()
 
     def refresh():
         if args.detail:
+            if args.native:
+                facts = dash.facts("ws-0")
+                assert facts["puck"]["name"] == "ws-0" and facts["git"]["commits"] and facts["mr_live"]["pipeline"] == "success"
+                return facts
             frame = dash.snapshot(full=True, live=live, only_name="ws-0")
             return next(p for p in frame["pucks"] if p["name"] == "ws-0")
         frame = dash._frame(True)
-        assert len(frame["pucks"]) == len(frame["basement"]["trees"]) == args.rows
+        assert len(frame["pucks"]) == args.rows
+        assert len(frame["basement"]["trees"]) == args.rows + (min(4, args.rows) if args.native else 0)
+        if args.thumb_kib:
+            assert all(p["mr"]["verify"]["thumbs"] for p in frame["pucks"])
         return json.dumps(dash._encode_delta_frame(frame, state, with_trees=True))
 
     samples = []
-    with patch.multiple(dash, live_agents=lambda: live, ades=lambda: ["native"], host_metrics_now=lambda: None,
-                        mark_external=lambda rows: None), patch.object(dash.ade, "is_native", lambda: True):
+    with ExitStack() as stack:
+        stack.enter_context(patch.multiple(dash, ades=lambda: ["native"], host_metrics_now=lambda: None,
+                                           mark_external=lambda rows: None))
+        if args.native:
+            import ade_basement
+
+            panes = [{"handle": f"%{i}", "session": f"shell-{i}", "cwd": w["path"], "title": "", "cmd": "zsh",
+                      "created": "1", "at": "1", "pid": ""} for i, (w, _) in enumerate(live.values())] if args.panes else []
+            stack.enter_context(patch.multiple(ade_basement, panes=lambda cmd=False: panes, revive=lambda: None,
+                                               _pane_agent_status=lambda *args: (None, None, None, False, False)))
+            stack.enter_context(patch.object(ade_basement.external, "by_worktree_safe", lambda paths: {}))
+            stack.enter_context(patch.object(dash, "mr_facts", lambda *args: {"pipeline": "success"}))
+            stack.enter_context(patch.object(dash.greenlight, "verify_status", lambda *args: None))
+        else:
+            stack.enter_context(patch.object(dash, "live_agents", lambda **kw: live))
         for _ in range(args.runs + 1):
             start = time.perf_counter()
             refresh()
             samples.append(round(1000 * (time.perf_counter() - start), 2))
-        with patch.object(dash.fullsend, "load", wraps=dash.fullsend.load) as loads, \
-                patch.object(dash.greenlight, "_lifecycle_cache_key", wraps=dash.greenlight._lifecycle_cache_key) as keys, \
-                patch.object(dash.subprocess, "run", wraps=dash.subprocess.run) as commands:
-            refresh()
+        counts = operation_counts(dash, refresh)
     warm = sorted(samples[1:])
     return {**vars(args), "cold_ms": samples[0], "warm_ms": {"p50": statistics.median(warm), "max": max(warm),
             **{f"p{p}": warm[math.ceil(len(warm) * p / 100) - 1] for p in (95, 99)}},
-            "warm_counts": {"fullsend_load": loads.call_count, "lifecycle_keys": keys.call_count,
-                            "git": sum(c.args[0][0] == "git" for c in commands.call_args_list)}}
+            "warm_counts": counts}
 
 
 if __name__ == "__main__":
@@ -75,11 +140,26 @@ if __name__ == "__main__":
     parser.add_argument("--rows", type=int, default=300)
     parser.add_argument("--runs", type=int, default=20)
     parser.add_argument("--unresolved", action="store_true")
+    parser.add_argument("--native", action="store_true", help="include discovery of real linked worktrees")
+    parser.add_argument("--panes", action="store_true", help="include one idle pane per linked worktree (requires --native)")
+    parser.add_argument("--populated", action="store_true", help="seed saved cards and lifecycle data")
+    parser.add_argument("--thumb-kib", type=int, default=0, help="size of the verification thumbnail in KiB (0-512)")
     parser.add_argument("--detail", action="store_true", help="just the full puck lookup used by page facts and suggestions")
     opts = parser.parse_args()
     if opts.rows < 1 or opts.runs < 1:
         parser.error("rows and runs must be positive")
+    if opts.native and opts.unresolved:
+        parser.error("--native requires real repositories")
+    if opts.panes and not opts.native:
+        parser.error("--panes requires --native")
+    if not 0 <= opts.thumb_kib <= 512:
+        parser.error("thumb-kib must be between 0 and 512")
     with tempfile.TemporaryDirectory() as home:
+        home = str(Path(home).resolve())
+        for key in list(os.environ):
+            if key.startswith("GIT_"):
+                del os.environ[key]
+        os.environ.update(GIT_CONFIG_NOSYSTEM="1", XDG_CONFIG_HOME=home)
         os.environ.update(GREENLIGHT_HOME=home, HOME=home, GREENLIGHT_ME="octo", GREENLIGHT_ADE="native",
                           GREENLIGHT_TMUX_SOCKET=f"gl-test-{os.getpid()}", GREENLIGHT_USAGE="off")
         (Path(home) / "imported.json").write_text("{}")

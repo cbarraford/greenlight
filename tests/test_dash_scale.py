@@ -13,7 +13,7 @@ def test_frame_shares_display_data_and_refreshes_it(gl_home, monkeypatch):
     monkeypatch.setattr(dash.greenlight, "REPO_MAIN", {})
     live = seed(dash, 30, False)
     monkeypatch.setattr(dash, "autorun", lambda: {f"repo-{i}": {"ci": 0} for i in range(10)})
-    monkeypatch.setattr(dash, "live_agents", lambda: live)
+    monkeypatch.setattr(dash, "live_agents", lambda *, frame: live if frame else None)
     monkeypatch.setattr(dash, "ades", lambda: ["native"])
     monkeypatch.setattr(dash.ade, "is_native", lambda: True)
     monkeypatch.setattr(dash, "mark_external", lambda rows: None)
@@ -74,3 +74,168 @@ def test_detail_matches_board_and_preserves_nested_session_ownership(gl_home, mo
         assert progress.call_count == 1
         assert set(sessions.call_args.args[1]) == {w["path"] for w, _ in live.values()}
         assert dash.snapshot(full=True, live=live, only_name="gone")["pucks"] == []
+
+
+def _paired_frame(monkeypatch, live):
+    """Use the same isolated, native listing for Center and Basement."""
+    monkeypatch.setattr(dash, "live_agents", lambda *, frame: live if frame else None)
+    monkeypatch.setattr(dash, "ades", lambda: ["native"])
+    monkeypatch.setattr(dash.ade, "is_native", lambda: True)
+    monkeypatch.setattr(dash, "mark_external", lambda rows: None)
+    monkeypatch.setattr(dash, "host_metrics_now", lambda: None)
+    monkeypatch.setattr(dash, "usage_now", lambda since=0: [])
+    monkeypatch.setattr(dash, "basement_panes", lambda listing=None: {})
+    monkeypatch.setattr(dash, "pane_events", list)
+    monkeypatch.setattr(dash, "add_sessions", lambda *args, **kwargs: None)
+    return lambda: dash._frame(True)
+
+
+def test_both_views_follow_card_replacements_and_removals(gl_home, monkeypatch):
+    live = seed(dash, 5, False, populated=True)
+    refresh = _paired_frame(monkeypatch, live)
+    card = dash.ws_state.path("ws-0")
+
+    def stewards(frame):
+        return {r["path"] for r in frame["pucks"] if r.get("steward")}, {
+            r["path"] for r in frame["basement"]["trees"] if r.get("steward")}
+
+    assert stewards(refresh()) == (set(), set())
+    tmp = card.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"ws": "ws-0", "id": "ws-0", "steward": True}))
+    tmp.replace(card)
+    wanted = {live["ws-0"][0]["path"]}
+    assert stewards(refresh()) == (wanted, wanted)
+    card.write_text("{")
+    assert stewards(refresh()) == (set(), set())
+    card.unlink()
+    assert stewards(refresh()) == (set(), set())
+
+
+def test_name_collision_does_not_transfer_stewardship(gl_home, monkeypatch):
+    live = seed(dash, 3, False)
+    refresh = _paired_frame(monkeypatch, live)
+    scan = gl_home / "last.json"
+    raw = json.loads(scan.read_text())
+    raw["rows"][1]["name"] = live["ws-1"][0]["displayName"] = "ws-0"
+    scan.write_text(json.dumps(raw))
+    dash.ws_state.DIR.mkdir(exist_ok=True)
+    dash.ws_state.path("ws-0").write_text(json.dumps({"ws": "ws-0", "id": "ws-1", "steward": True}))
+    frame = refresh()
+    for rows in [frame["pucks"], frame["basement"]["trees"]]:
+        assert [r["path"] for r in rows if r.get("steward")] == [live["ws-1"][0]["path"]]
+    assert not dash.ws_state.owner_file("ws-1").exists()
+
+
+def test_page_and_suggestion_reuse_the_current_card_without_a_second_scan(gl_home, monkeypatch):
+    live = seed(dash, 40, False, populated=True)
+    refresh = _paired_frame(monkeypatch, live)
+    name = "ws-0"
+    failed = [f"attempt {i}" for i in range(7)]
+    card = dash.ws_state.path(name)
+    card.write_text(json.dumps({"ws": name, "id": name, "failed_approaches": failed}))
+    with patch.object(dash.ws_state, "current_key", side_effect=AssertionError("no second scan")), \
+            patch.object(dash, "git_facts", return_value={}), \
+            patch.object(dash, "mr_facts", return_value={"pipeline": "failed"}) as forge, \
+            patch.object(dash.greenlight, "verify_status", return_value=None), \
+            patch.object(dash, "ask", return_value="Check\nCheck the logs.") as ask:
+        assert "attempt 0" not in json.dumps(refresh())
+        assert dash.facts(name)["failed_approaches"] == failed[:5]
+        card.write_text(json.dumps({"ws": name, "id": name, "failed_approaches": ["new attempt"]}))
+        assert dash.suggest(name)["prompt"] == "Check the logs."
+        assert "new attempt" in ask.call_args.args[0] and "attempt 0" not in ask.call_args.args[0]
+        assert forge.call_count == 2
+        card.write_text(json.dumps({"ws": name, "id": name, "failed_approaches": {"bad": "shape"}}))
+        assert "failed_approaches" not in dash.facts(name)
+        card.write_text(json.dumps({"ws": name, "id": name, "failed_approaches": failed}))
+        scan = gl_home / "last.json"
+        raw = json.loads(scan.read_text())
+        raw["rows"][1]["name"] = live["ws-1"][0]["displayName"] = name
+        scan.write_text(json.dumps(raw))
+        assert "failed_approaches" not in dash.facts(name)
+
+
+def test_frame_resolves_launch_trust_individually(gl_home, monkeypatch):
+    live = seed(dash, 3, False)
+    refresh = _paired_frame(monkeypatch, live)
+    allowed = {live["ws-2"][0]["path"]}
+    monkeypatch.setattr(dash.harness, "trust", lambda name, cwd, **kw: ["allowed"] if cwd in allowed else [])
+    for _ in range(2):
+        frame = refresh()
+        assert {w["path"] for w in frame["basement"]["trees"] if "allowed" in w["flags"]} == allowed
+        allowed.clear()
+
+
+def test_one_scan_route_and_pane_listing_per_refresh(gl_home, monkeypatch):
+    import ade_basement
+
+    live = seed(dash, 40, False, populated=True)
+    refresh = _paired_frame(monkeypatch, live)
+    monkeypatch.setattr(dash, "basement_panes", lambda listing=None: ade_basement.pane_states(listing))
+    with patch.object(ade_basement, "panes", return_value=[]) as listing, \
+            patch.object(dash, "_load_last_json", wraps=dash._load_last_json) as scans, \
+            patch.object(dash, "autorun", return_value={}) as prefs, \
+            patch.object(dash.harness, "order_by_availability", wraps=dash.harness.order_by_availability) as routes, \
+            patch.object(dash.harness, "binary", side_effect=AssertionError("display needs no binary lookup")), \
+            patch.object(dash.ws_state, "_read_cached_card_entry", wraps=dash.ws_state._read_cached_card_entry) as cards:
+        for i in (1, 2):
+            frame = refresh()
+            assert frame["basement"]["listOk"]
+            assert len(frame["pucks"]) == len(frame["basement"]["trees"]) == len(live)
+            assert scans.call_count == listing.call_count == routes.call_count == prefs.call_count == i
+            assert cards.call_count == i * len(live)
+
+
+def test_frame_missing_page_and_suggestion_directories_are_not_sticky(gl_home, monkeypatch):
+    live = seed(dash, 4, False)
+    refresh = _paired_frame(monkeypatch, live)
+    first = refresh()["pucks"][0]
+    assert first["puck"] is None and first["suggestion"] is None
+    name = first["name"]
+    dash._write_json(dash.DASH / "pages" / f"{name}.json", {"layout": {"puck": {"widget": "text"}}})
+    dash._write_json(dash.DASH / "suggest" / f"{name}.json",
+                     {"key": first["suggest_key"], "label": "Check", "prompt": "Show tests", "advice": "Next"})
+    with patch.object(dash, "cached_suggest", wraps=dash.cached_suggest) as suggestions:
+        frame = refresh()
+        assert suggestions.call_count == len(live)
+    assert frame["pucks"][0]["puck"] == {"widget": "text"}
+    assert frame["pucks"][0]["suggestion"]["label"] == "Check"
+    (dash.DASH / "suggest" / f"{name}.json").unlink()
+    assert refresh()["pucks"][0]["suggestion"] is None
+
+
+def test_temporary_tmux_outage_does_not_poison_next_frame(gl_home, monkeypatch):
+    import ade_basement
+
+    refresh = _paired_frame(monkeypatch, seed(dash, 4, False))
+    with patch.object(ade_basement, "panes", side_effect=[OSError(), []]) as listing:
+        assert not refresh()["basement"]["listOk"]
+        assert refresh()["basement"]["listOk"]
+        assert listing.call_count == 2
+
+
+def test_registered_projects_share_lookups_but_ambiguity_still_fails_closed(gl_home, tmp_path, monkeypatch):
+    import ade_basement as ab
+
+    repos = [str(tmp_path / f"root-{i}") for i in range(4)]
+    names = {root: f"org/project-{i}" for i, root in enumerate(repos)}
+    monkeypatch.setattr(ab, "saved", lambda: repos)
+    monkeypatch.setattr(trust, "main_of", lambda path: path)
+    monkeypatch.setattr(dash.greenlight, "REPO_MAIN", {})
+    with patch.object(ab, "_forge_path", side_effect=names.get) as lookup:
+        frame = dash.DisplayFrame()
+        assert [dash.greenlight.repo_main(p, remotes=frame.remotes) for p in names.values()] == repos
+        assert lookup.call_count == len(repos)
+        names[repos[1]] = names[repos[0]]
+        dash.greenlight.REPO_MAIN.clear()
+        assert dash.greenlight.repo_main(names[repos[0]], remotes=dash.DisplayFrame().remotes) is None
+        assert lookup.call_count == 2 * len(repos)
+
+
+def test_both_views_consume_the_same_default_branch_resolution(gl_home, monkeypatch):
+    live = seed(dash, 5, False)
+    refresh = _paired_frame(monkeypatch, live)
+    with patch.object(dash.greenlight, "base_branches", return_value={}) as bases:
+        for count in (1, 2):
+            result = refresh()
+            assert len(result["pucks"]) == len(result["basement"]["trees"]) == 5
+            assert bases.call_count == count

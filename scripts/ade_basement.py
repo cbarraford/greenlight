@@ -12,11 +12,13 @@ import re
 import os
 import secrets
 import shlex
+import stat
 import subprocess
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import cached_property
 from pathlib import Path
 
 from _gl import state_io, tmux_screen
@@ -352,7 +354,7 @@ def _osc_status_for(session, osc_states, *, cmd="", detected_agent=None):
     return mapped, osc_app, st
 
 
-def pane_states():
+def pane_states(listing=None):
     """Map Basement tmux session -> {state, title, ...} for every agent or OSC 7501 pane on TMUX_SOCKET."""
     out: dict[str, dict[str, str]] = {}
     recs, now_ms = _load_recs(), int(time.time() * 1000)
@@ -361,7 +363,7 @@ def pane_states():
     global _KIDS
     if external.TTL == 0:
         _KIDS = (0.0, {})
-    for p in panes():
+    for p in panes() if listing is None else listing:
         owner = _owner_of(p["cwd"], rec_paths) if rec_paths else None
         detected, det_s, _ask, shells, gone = _pane_agent_status(p, owner, recs, now_ms)
         if gone:
@@ -595,12 +597,20 @@ def _forge_path(checkout):
     """org/repo from checkout's git remote when checkout exists on disk, else ''."""
     if not Path(checkout).is_dir():
         return ""
-    pid = (git_info(checkout).get("projectId") or "").removeprefix("git:")
+    pid = (ade_common.project_id(git(checkout, "remote", "get-url", "origin")) or "").removeprefix("git:")
     _, _, fp = pid.partition("/")
     return fp
 
 
-def resolve_saved(ref, forge_path=None):
+def _registered_by_forge(have, target, remotes):
+    """Read each remote once in this batch. Keep duplicates so ambiguous lookups still fail."""
+    cache = remotes if remotes is not None else {}
+    missing = [r for r in have if r not in cache]
+    cache.update(zip(missing, _map_bounded(_forge_path, missing), strict=True))
+    return [r for r in have if cache[r] == target]
+
+
+def resolve_saved(ref, forge_path=None, *, remotes=None):
     """Match ref (saved path, path inside a checkout, forge path org/repo, or unambiguous folder name) in repos.json."""
     raw = str(ref or "").strip()
     have = saved()
@@ -620,7 +630,7 @@ def resolve_saved(ref, forge_path=None):
         return None
     target_forge = str(forge_path or "").strip() or (raw if "/" in raw else "")
     if target_forge:
-        by_forge = [r for r in have if _forge_path(r) == target_forge]
+        by_forge = _registered_by_forge(have, target_forge, remotes)
         if len(by_forge) == 1:
             return by_forge[0]
         if len(by_forge) > 1:
@@ -648,18 +658,22 @@ def agent_worktree(path):
     return "/.claude/worktrees/" in path + "/"
 
 
+class _WorktreePaths:
+    """Try literal normalized paths first. Resolve symlinks only when a pane needs it."""
+
+    def __init__(self, paths):
+        self.paths = [(os.path.normpath(w), w) for w in dict.fromkeys(paths) if w]
+        self.normal = tmux_screen.PathOwners(self.paths)
+
+    @cached_property
+    def real(self):
+        # Match the old order when two aliases point to the same checkout.
+        ordered = sorted(self.paths, key=lambda pair: -len(pair[0]))
+        return tmux_screen.PathOwners((os.path.realpath(prefix), w) for prefix, w in ordered)
+
+
 def _path_map(paths):
-    """Precomputed (norm_pairs, real_pairs) ordered longest-first for _owner_of()."""
-    norm = sorted(((os.path.normpath(w), w) for w in dict.fromkeys(paths) if w), key=lambda x: -len(x[0]))
-    real = sorted(((os.path.realpath(nw), w) for nw, w in norm), key=lambda x: -len(x[0]))
-    return norm, real
-
-
-def _match_prefix(path, pairs):
-    for prefix, orig in pairs:
-        if path == prefix or path.startswith(prefix.rstrip("/") + "/"):
-            return orig
-    return None
+    return _WorktreePaths(paths)
 
 
 def _owner_of(cwd, paths):
@@ -669,11 +683,11 @@ def _owner_of(cwd, paths):
     cwd = (cwd or "").removesuffix(" (deleted)")
     if not cwd or tmux_screen.is_trashed_cwd(cwd):
         return None
-    norm, real = paths if isinstance(paths, tuple) and len(paths) == 2 and isinstance(paths[0], list) else _path_map(paths)
+    index = paths if isinstance(paths, _WorktreePaths) else _path_map(paths)
     ncwd = os.path.normpath(cwd)
-    if (hit := _match_prefix(ncwd, norm)) is not None:
+    if (hit := index.normal.find(ncwd)) is not None:
         return hit
-    return _match_prefix(os.path.realpath(ncwd), real)
+    return index.real.find(os.path.realpath(ncwd))
 
 
 def _map_bounded(fn, items, max_workers=8):
@@ -693,17 +707,92 @@ def _repo_worktree_paths(repo):
     ]
 
 
-def _collect_repo_paths(ps):
-    """Discover all tracked worktree paths from saved() + pane cwds, reusing git_info results."""
-    unique_cwds = list(dict.fromkeys(p["cwd"] for p in ps if p.get("cwd")))
-    cwd_infos = dict(zip(unique_cwds, _map_bounded(git_info, unique_cwds)))
-    repos = list(dict.fromkeys([
-        *saved(),
-        *(info["repoId"] for info in cwd_infos.values() if info.get("repoId")),
-    ]))
-    repo_lists = _map_bounded(_repo_worktree_paths, [r for r in repos if r])
-    paths = list(dict.fromkeys(p for group in repo_lists for p in group))
-    return paths, cwd_infos
+def _display_listing(repo):
+    """Git already gives the board branch and checkout identity in one call per repository.
+
+    Only standard local checkouts use this shortcut. Anything ambiguous goes through
+    git_info below. The board never consumes projectId. Scans and actions still ask
+    each checkout for its own effective remote, including conditional Git config.
+    """
+    raw = git(repo, "worktree", "list", "--porcelain", "-z")
+    if not raw.endswith("\0"):  # older Git or a failed read
+        return _repo_worktree_paths(repo), {}
+    entries = [rec.split("\0") for rec in raw.rstrip("\0").split("\0\0")]
+    if not all(fields[0].startswith("worktree ") for fields in entries):
+        return _repo_worktree_paths(repo), {}
+    paths = [fields[0][9:] for fields in entries]
+    visible = [p for p in paths if not agent_worktree(p)]
+    if (paths[0] != repo or not os.path.isdir(os.path.join(repo, ".git"))
+            or any(k in os.environ for k in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"))):
+        return visible, {}
+    infos = {}
+    for path, fields in zip(paths, entries, strict=True):
+        if agent_worktree(path) or any(f.startswith(("prunable", "bare")) for f in fields):
+            continue
+        branch = next((f[7:] for f in fields if f.startswith("branch refs/heads/")), "")
+        if not branch and "detached" not in fields:
+            continue
+        if path != repo and not _linked_checkout(path, repo):
+            continue
+        infos[path] = {"path": path, "branch": branch, "repoId": repo, "repo": Path(repo).name,
+                       "isMainWorktree": path == repo}
+    return visible, infos
+
+
+def _git_pointer(path: Path) -> str:
+    """Read one short Git pointer without blocking on a replaced file."""
+    with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            return ""
+        raw = fh.read(4097)
+    return os.fsdecode(raw.rstrip(b"\r\n")) if len(raw) <= 4096 else ""
+
+
+def _linked_checkout(path, repo):
+    """Require both Git pointers to agree. A moved checkout can have a new occupant, even from the same repo."""
+    try:
+        marker = Path(path) / ".git"
+        line = _git_pointer(marker)
+        if not line.startswith("gitdir: "):
+            return False
+        directory = Path(line[8:])
+        if directory.parent != Path(repo) / ".git" / "worktrees" or directory.name == ".." or directory.is_symlink():
+            return False
+        return _git_pointer(directory / "gitdir") == str(marker)
+    except (OSError, ValueError):
+        return False
+
+
+def _display_paths(cwds):
+    """Reuse exact checkout matches. A pane below a checkout may belong to a nested, unsaved repo."""
+    roots = dict.fromkeys(r for r in saved() if r)
+    listings = _map_bounded(_display_listing, roots)
+    known = {p for _, infos in listings for p in infos}
+    unknown = [cwd for cwd in cwds if cwd not in known]
+    extra = dict.fromkeys(repo for _, repo in _map_bounded(ade_common.git_roots, unknown) if repo and repo not in roots)
+    listings.extend(_map_bounded(_display_listing, extra))
+    paths = list(dict.fromkeys(p for group, _ in listings for p in group))
+    return paths, {p: info for _, infos in listings for p, info in infos.items()}
+
+
+def _pane_cwds(ps):
+    return list(dict.fromkeys(p["cwd"] for p in ps if p.get("cwd")))
+
+
+def _repo_sources(cwds):
+    """Full metadata for scans and the project picker, including effective per-worktree remotes."""
+    infos = dict(zip(cwds, _map_bounded(git_info, cwds), strict=True))
+    roots = dict.fromkeys([*saved(), *(info.get("repoId") for info in infos.values())])
+    return [r for r in roots if r], infos
+
+
+def _collect_repo_paths(ps, *, display=False):
+    cwds = _pane_cwds(ps)
+    if display:
+        return _display_paths(cwds)
+    roots, infos = _repo_sources(cwds)
+    groups = _map_bounded(_repo_worktree_paths, roots)
+    return list(dict.fromkeys(p for group in groups for p in group)), infos
 
 
 def _build_worktree_agents(path, mine, status_by_handle, osc_states, ext_list, before, run_before,
@@ -766,7 +855,7 @@ def _scan_paths(paths, cwd_infos, target):
     return [p for p in paths if p in (root, path)]
 
 
-def _worktrees(target=None):
+def _worktrees(target=None, *, display=False):
     import importers  # here: importers imports this module
     importers.first_run()  # the first listing on this install brings the other ADEs' repos and goals in (and retries a
     # source that wasn't up, a few times); a no-op after that
@@ -776,7 +865,7 @@ def _worktrees(target=None):
         start = None
     before, run_before = _load_starts(), _load_run_starts()
     ps, g = panes(), goals()
-    paths, cwd_infos = _collect_repo_paths(ps)
+    paths, cwd_infos = _collect_repo_paths(ps, display=display)
     pm = _path_map(paths)
     scan_paths = _scan_paths(paths, cwd_infos, target)
     scope = set(scan_paths)
@@ -827,18 +916,25 @@ def _worktrees(target=None):
                     "lastOutputAt": max((int(p["at"] or 0) * 1000 for p in live_mine), default=None)})
     _sync_starts(before, working)
     _sync_run_starts(run_before, seen_runs, now_ms)
+    remaining = [p for p in ps if p["handle"] not in gone_handles]
     with contextlib.suppress(OSError):
-        _note_live(start, [p for p in ps if p["handle"] not in gone_handles], pm, recs)
-    return out, paths
+        _note_live(start, remaining, pm, recs)
+    return out, paths, remaining
 
 
 def worktrees():
     return _worktrees()[0]
 
 
+def display_listing():
+    """Dashboard inputs from the same observation. Actions still use the full worktree contract."""
+    rows, _, listing = _worktrees(display=True)
+    return {"worktrees": rows, "panes": listing}
+
+
 def scan_worktrees(target):
     """Scan one worktree and its main checkout, retaining the fleet's paths for pane ownership."""
-    wts, paths = _worktrees(target)
+    wts, paths, _ = _worktrees(target)
     return wts, terminals(paths=paths)
 
 
@@ -1482,16 +1578,10 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True)
 
 
 def repos():
-    ps = panes()
-    unique_cwds = list(dict.fromkeys(p["cwd"] for p in ps if p.get("cwd")))
-    cwd_infos = dict(zip(unique_cwds, _map_bounded(git_info, unique_cwds)))
-    repo_roots = list(dict.fromkeys([
-        *saved(),
-        *(info["repoId"] for info in cwd_infos.values() if info.get("repoId")),
-    ]))
-    missing = [r for r in repo_roots if r and r not in cwd_infos]
-    infos = cwd_infos | dict(zip(missing, _map_bounded(git_info, missing)))
-    return repo_list([infos[r] for r in repo_roots if r and r in infos])
+    roots, infos = _repo_sources(_pane_cwds(panes()))
+    missing = [r for r in roots if r not in infos]
+    infos.update(zip(missing, _map_bounded(git_info, missing), strict=True))
+    return repo_list([infos[r] for r in roots])
 
 
 def call(*args):

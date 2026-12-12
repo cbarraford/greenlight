@@ -291,21 +291,27 @@ def model_args(name, model=None, effort=None):
     return out
 
 
+def interactive_flags(name, cwd=None, model=None, effort=None, trust_cwd=None):
+    """A fresh list for one worktree. A display needs the flags without a binary lookup or a prompt."""
+    name = canonical(name)
+    if name not in H:
+        raise ValueError(f"unknown harness {name!r}: one of {', '.join(H)}")
+    if model is not None and (not isinstance(model, str) or not MODEL_RE.fullmatch(model)):
+        raise ValueError(f"invalid model {model!r}")
+    perms = list(permissions(name) or [])  # pi has no gate: it runs as it always has, with you watching its terminal
+    if name == "gemini" and (trust_cwd is False or cwd or conf(name).get("bypass") is not True):
+        perms = [a for a in perms if a != "--skip-trust"]  # trust() adds it back for a folder it trusts; no folder: bypass only
+    return [*perms, *trust(name, cwd, trusted=trust_cwd), *ask_hook(name), *model_args(name, model, effort)]
+
+
 def interactive(name, prompt, cwd=None, model=None, effort=None, trust_cwd=None):
     """The command line that starts `name` in a terminal (in cwd) with a first prompt (opencode's positional is a project dir;
     gemini's positional runs headless when stdin isn't a TTY, and agy takes -i/--prompt-interactive for an initial prompt).
     It carries the same permission args as a headless run, and trust(name, cwd, trusted=trust_cwd). model (a routed one,
     e.g. config `routing`) wins over harnesses.<name>.model; it must look like a model id, never a flag."""
     name = canonical(name)
-    if name not in H:
-        raise ValueError(f"unknown harness {name!r}: one of {', '.join(H)}")
-    if model is not None and (not isinstance(model, str) or not MODEL_RE.fullmatch(model)):
-        raise ValueError(f"invalid model {model!r}")
-    b = binary(name)
-    perms = list(permissions(name) or [])  # pi has no gate: it runs as it always has, with you watching its terminal
-    if name == "gemini" and (trust_cwd is False or cwd or conf(name).get("bypass") is not True):
-        perms = [a for a in perms if a != "--skip-trust"]  # trust() adds it back for a folder it trusts; no folder: bypass only
-    base = [b, *perms, *trust(name, cwd, trusted=trust_cwd), *ask_hook(name), *model_args(name, model, effort)]
+    flags = interactive_flags(name, cwd, model, effort, trust_cwd)
+    base = [binary(name), *flags]
     if not prompt:
         return base
     flag = {"opencode": ["--prompt"], "gemini": ["-i"], "agy": ["-i"]}.get(name)
