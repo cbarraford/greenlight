@@ -117,10 +117,14 @@ QUESTIONS = {  # id: (question, options); the answer can also be the user's own 
 }
 
 
-def _file(kind, where):
-    """A check's record for a workspace: by its worktree path, or by name (a task's workspace before its path is known)."""
+def _record_key(where):
     key = os.path.realpath(str(where)) if os.path.isabs(str(where)) else str(where)
-    return CHECKS / f"{kind}-{hashlib.sha1(key.encode()).hexdigest()[:16]}.json"
+    return hashlib.sha1(key.encode()).hexdigest()[:16]
+
+
+def _file(kind, where):
+    """A check's record for a workspace: by its worktree path, or by name before its path is known."""
+    return CHECKS / f"{kind}-{_record_key(where)}.json"
 
 
 def save(kind, where, data):
@@ -131,21 +135,30 @@ def save(kind, where, data):
     tmp.replace(f)
 
 
-def record(kind, r):
-    p = r.get("path")
-    candidates = [p]
-    if p:
-        rp = os.path.realpath(p)
-        if rp != p:
-            candidates.append(rp)
-    candidates.append(r.get("name"))
-    for where in candidates:
+def _path_keys(r):
+    path = r.get("path")
+    if not path:
+        return []
+    # Absolute paths already use the real path. A relative path can also have a record under its absolute name.
+    return [_record_key(path)] if os.path.isabs(path) else [_record_key(path), _record_key(os.path.realpath(path))]
+
+
+def _name_keys(r):
+    return [_record_key(r["name"])] if r.get("name") else []
+
+
+def _read_record(kind, keys):
+    for key in keys:
         try:
-            if where and isinstance(o := json.loads(_file(kind, where).read_text()), dict):
+            if isinstance(o := json.loads((CHECKS / f"{kind}-{key}.json").read_text()), dict):
                 return o
         except (OSError, ValueError):
             pass
     return None
+
+
+def record(kind, r):
+    return _read_record(kind, _path_keys(r) + _name_keys(r))
 
 
 def _p_true(v):
@@ -215,7 +228,11 @@ def worktree_tree(path):
 
 def self_test(r):
     """checks.self_test: the worktree's last recorded self-test, and whether it tested what HEAD holds now."""
-    rec = record("selftest", {"path": r.get("path")}) if r.get("path") else None
+    return _self_test(r, _path_keys(r))
+
+
+def _self_test(r, path_keys):
+    rec = _read_record("selftest", path_keys)
     if not rec:
         return None
     try:
@@ -235,7 +252,11 @@ def scenarios_save(where, items, goal=""):
 
 def scenarios_for(r):
     """Pinned acceptance scenarios for workspace row `r`, or None."""
-    rec = record("scenarios", r)
+    return _scenarios(_path_keys(r) + _name_keys(r))
+
+
+def _scenarios(keys):
+    rec = _read_record("scenarios", keys)
     if not rec or not isinstance(rec.get("items"), list):
         return None
     return rec
@@ -271,10 +292,14 @@ def review_scope(target, head, rec):
 
 def checks(r):
     """Evidence for the sub-stages the forge can't show: 1.3's preflight verdict (while the goal is the one judged), 2.3's self-test."""
-    pf = record("preflight", r)
+    if not os.path.isdir(CHECKS):
+        return {"done_condition": None, "self_test": None}
+    path_keys = _path_keys(r)
+    keys = path_keys + _name_keys(r)
+    pf = _read_record("preflight", keys)
     same = pf and pf.get("goal") == " ".join(str(r.get("goal") or "").split())
-    out = {"done_condition": pf if same else None, "self_test": self_test(r)}
-    sc = scenarios_for(r)
+    out = {"done_condition": pf if same else None, "self_test": _self_test(r, path_keys)}
+    sc = _scenarios(keys)
     if sc and sc.get("items"):
         out["scenarios"] = sc["items"]
     return out
@@ -349,56 +374,39 @@ def _place_cascade(phase, owner, why, ref, into):
     return spot("verify", "mergeable", "author", "you", label, sentence(why), why)
 
 
-def _place(r, nxt, ck):
-    nxt, mr = nxt or r.get("next") or {}, r.get("mr") or {}
-    step, owner, why = nxt.get("step"), nxt.get("owner"), nxt.get("action") or ""
-    ref, into = mr.get("ref") or "it", mr.get("target_branch") or "its target"
-    Ref = mr.get("ref") or "It"
-    if r.get("local"):
-        if step == "done":
-            return spot(None, None, None, None, do=why, why=why, pile="done")
-        if r["local"]["state"] == "archived":
-            return spot(None, None, None, None, do=why, why=why, pile="parked")
-        return spot("build", "implement", "author", "you", "Local workspace", why, why)
-    if step == "done" or owner == "done":
-        merged, closed = mr.get("state") == "merged", mr.get("state") == "closed"
-        do = f"{Ref} is merged. The workspace can be deleted." if merged else f"{Ref} is closed. The workspace can be deleted." if closed \
-            else f"You approved {ref}. Your part is done, so the workspace can be deleted." if mr else "Its branch was deleted on the remote. The workspace can be deleted."
-        return spot("land" if merged else None, "merged" if merged else None, None, None, do=do, why=why, pile="done")
-    if step == "plan":
-        return spot("define", "plan", None, None, do="Being planned in the Plan view.", why=why, pile="parked")
-    if step == "parked" or owner == "parked":
-        return spot(None, None, None, None, why=why, pile="parked")
-    if step == "automation":
-        return spot("define", "capture", "author", "you", "Delete it or set a goal",
-                    "An automation run left this workspace with no MR and no goal. Delete it, or give it a goal.", why)
-    if step == "goal":
-        return spot("define", "capture", "author", "you", "Set a goal", "There is no MR and no goal. Say what this workspace is for, or delete it.", why)
-    if step == "freeform":
-        if owner == "working":  # an Orca automation drives it
-            return spot("build", "implement", "author", "automation", do="An Orca automation is running this. Nothing for you to do.", why=why)
-        if st := ck["self_test"]:
-            sha, cmd = (st["sha"] or "")[:7], st["cmd"]
-            if st["fresh"] and st["ok"]:
-                return spot("build", "propose", "author", "agent", "Open the draft PR",
-                            f"Its self-test passed on {sha} (`{cmd}`). Start an agent to push it and open the draft PR.", why)
-            if st["fresh"]:
-                return spot("build", "self-test", "author", "agent", "Fix the self-test",
-                            f"Its self-test failed on {sha} (`{cmd}`, exit {st['exit']}). Start an agent to fix it.", why)
-            return spot("build", "self-test", "author", "agent", "Run the self-test again",
-                        f"The code changed since its last self-test ({'passed' if st['ok'] else 'failed'} on {sha}). "
-                        "Start an agent to finish it and run the tests again.", why)
-        return spot("build", "implement", "author", "agent", "Work toward the goal", "There is no MR yet. Start an agent on the goal.", why)
-    if step == "review":  # someone else's MR: my part is the review
-        if owner == "me" and "re-review" in why:
-            return spot("review", "re-review", "reviewers", "you", f"Re-review {ref}",
-                        f"The author replied on your threads on {ref}. Read the replies, then resolve each thread or answer it.", why)
-        if owner == "me":
-            return spot("review", "first-review", "reviewers", "you", f"Review {ref}",
-                        f"{Ref} is waiting for your review. Read it, then leave threads or approve.", why)
-        if owner == "author":
-            return spot("review", "respond", "author", "others", do=f"Waiting for the author to answer your open threads on {ref}.", why=why)
-        return spot("review", "approved", "reviewers", "others", do=f"Your commits are in {ref}, so you can't approve it. Waiting for the other reviewers.", why=why)
+def _place_done(mr, why):
+    state = mr.get("state")
+    if state in ("merged", "closed"):
+        do = f"{mr.get('ref') or 'It'} is {state}. The workspace can be deleted."
+    elif mr:
+        do = f"You approved {mr.get('ref') or 'it'}. Your part is done, so the workspace can be deleted."
+    else:
+        do = "Its branch was deleted on the remote. The workspace can be deleted."
+    merged = state == "merged"
+    return spot("land" if merged else None, "merged" if merged else None, None, None, do=do, why=why, pile="done")
+
+
+def _place_freeform(owner, why, ck):
+    if owner == "working":  # an Orca automation drives it
+        return spot("build", "implement", "author", "automation", do="An Orca automation is running this. Nothing for you to do.", why=why)
+    if st := ck["self_test"]:
+        sha, cmd = (st["sha"] or "")[:7], st["cmd"]
+        if st["fresh"] and st["ok"]:
+            return spot("build", "propose", "author", "agent", "Open the draft PR",
+                        f"Its self-test passed on {sha} (`{cmd}`). Start an agent to push it and open the draft PR.", why)
+        if st["fresh"]:
+            return spot("build", "self-test", "author", "agent", "Fix the self-test",
+                        f"Its self-test failed on {sha} (`{cmd}`, exit {st['exit']}). Start an agent to fix it.", why)
+        return spot("build", "self-test", "author", "agent", "Run the self-test again",
+                    f"The code changed since its last self-test ({'passed' if st['ok'] else 'failed'} on {sha}). "
+                    "Start an agent to finish it and run the tests again.", why)
+    return spot("build", "implement", "author", "agent", "Work toward the goal", "There is no MR yet. Start an agent on the goal.", why)
+
+
+def _place_verification(nxt, mr, owner, why):
+    step = nxt["step"]
+    ref, subject = mr.get("ref") or "it", mr.get("ref") or "It"
+    into = mr.get("target_branch") or "its target"
     if step == "ci_green":
         if owner == "ci":
             return spot("verify", "pipeline-running", "ci", "others", do=f"Waiting for the pipeline on {ref} to finish.", why=why)
@@ -408,33 +416,49 @@ def _place(r, nxt, ck):
     if step == "no_conflicts":
         if nxt.get("cascade"):  # stacks.py: the MR it was stacked on merged (or the stack is malformed)
             return _place_cascade(nxt["cascade"], owner, why, ref, into)
-        return spot("verify", "mergeable", "author", "agent", "Fix conflicts", f"{Ref} conflicts with {into}. Start an agent to rebase it.", why)
-    if step == "verified":  # the built-in verified step: a fresh verifier's pass on the head commit (greenlight.py verify)
-        if owner == "me":
-            return spot("verify", "author-check", "author", "you", "Look at the verification",
-                        f"The verifier couldn't pass {ref}. {sentence(why)} Read its evidence, then fix it and record a verdict yourself, "
-                        "or start the rounds over with greenlight.py verify … reset.", why)
-        if why.startswith("Fix verification defects"):
-            return spot("verify", "author-check", "author", "agent", "Fix the defects",
-                        f"A fresh verifier found defects on {ref}. Start an agent to fix them and push.", why)
-        return spot("verify", "author-check", "author", "agent", f"Verify {ref}",
-                    f"{Ref} needs a fresh verifier to try it end to end at the real surface. Start one in a new session.", why)
+        return spot("verify", "mergeable", "author", "agent", "Fix conflicts", f"{subject} conflicts with {into}. Start an agent to rebase it.", why)
+    if owner == "me":
+        return spot("verify", "author-check", "author", "you", "Look at the verification",
+                    f"The verifier couldn't pass {ref}. {sentence(why)} Read its evidence, then fix it and record a verdict yourself, "
+                    "or start the rounds over with greenlight.py verify … reset.", why)
+    if why.startswith("Fix verification defects"):
+        return spot("verify", "author-check", "author", "agent", "Fix the defects",
+                    f"A fresh verifier found defects on {ref}. Start an agent to fix them and push.", why)
+    return spot("verify", "author-check", "author", "agent", f"Verify {ref}",
+                f"{subject} needs a fresh verifier to try it end to end at the real surface. Start one in a new session.", why)
+
+
+def _place_open_for_review(step, mr, owner, why, ck):
+    ref, subject = mr.get("ref") or "it", mr.get("ref") or "It"
     if step == "review_bot":
         return spot("review", "open-for-review", "author", "greenlight", "Assign the review bot",
-                    f"{Ref} has no review bot yet. Greenlight adds it on its next run.", why)
+                    f"{subject} has no review bot yet. Greenlight adds it on its next run.", why)
     if step == "milestone":
         if owner == "me":
             return spot("review", "open-for-review", "author", "you", "Pick a milestone",
-                        f"{Ref} has no milestone, and no single release stands out. Pick the milestone it ships in.", why)
-        return spot("review", "open-for-review", "author", "greenlight", "Set the milestone", f"{Ref} has no milestone. Greenlight sets it on its next run.", why)
-    if step == "ready":
+                        f"{subject} has no milestone, and no single release stands out. Pick the milestone it ships in.", why)
+        return spot("review", "open-for-review", "author", "greenlight", "Set the milestone", f"{subject} has no milestone. Greenlight sets it on its next run.", why)
+    if owner == "me":
+        return spot("review", "open-for-review", "author", "you", "Take it out of draft?",
+                    f"Everything else on {ref} is green, but your goal says to keep it a draft. Mark it ready for review, or leave it.", why)
+    st = ck["self_test"]
+    note = "" if not st or st["fresh"] and st["ok"] else \
+        f" Its last self-test {'failed' if st['fresh'] else 'is older than its head commit'} (`{st['cmd']}`)."
+    return spot("review", "open-for-review", "author", "greenlight", "Mark it ready", f"{subject} is still a draft. Greenlight marks it ready on its next run.{note}", why)
+
+
+def _place_review(step, mr, owner, why):
+    ref, subject = mr.get("ref") or "it", mr.get("ref") or "It"
+    if step == "review":  # someone else's MR: my part is the review
+        if owner == "me" and "re-review" in why:
+            return spot("review", "re-review", "reviewers", "you", f"Re-review {ref}",
+                        f"The author replied on your threads on {ref}. Read the replies, then resolve each thread or answer it.", why)
         if owner == "me":
-            return spot("review", "open-for-review", "author", "you", "Take it out of draft?",
-                        f"Everything else on {ref} is green, but your goal says to keep it a draft. Mark it ready for review, or leave it.", why)
-        st = ck["self_test"]
-        note = "" if not st or st["fresh"] and st["ok"] else \
-            f" Its last self-test {'failed' if st['fresh'] else 'is older than its head commit'} (`{st['cmd']}`)."
-        return spot("review", "open-for-review", "author", "greenlight", "Mark it ready", f"{Ref} is still a draft. Greenlight marks it ready on its next run.{note}", why)
+            return spot("review", "first-review", "reviewers", "you", f"Review {ref}",
+                        f"{subject} is waiting for your review. Read it, then leave threads or approve.", why)
+        if owner == "author":
+            return spot("review", "respond", "author", "others", do=f"Waiting for the author to answer your open threads on {ref}.", why=why)
+        return spot("review", "approved", "reviewers", "others", do=f"Your commits are in {ref}, so you can't approve it. Waiting for the other reviewers.", why=why)
     if step == "threads":
         if owner == "reviewers":
             return spot("review", "re-review", "reviewers", "others",
@@ -443,51 +467,95 @@ def _place(r, nxt, ck):
         ts = f"{n} thread{'s' * (n != 1)}" if n else "threads"
         return spot("review", "respond", "author", "agent", f"Resolve {ts}",
                     f"{ts.capitalize()} on {ref} {'needs' if n == 1 else 'need'} a fix or a reply. Start an agent to work through {'it' if n == 1 else 'them'}.", why)
-    if step == "approved":
-        fresh = not mr.get("approvals") and not mr.get("threads_total")  # nobody has looked yet
-        got, need = mr.get("approvals") or 0, mr.get("approvals_required") or 0
-        return spot("review", "first-review" if fresh else "approved", "reviewers", "others", why=why,
-                    do=f"Nobody has reviewed {ref} yet. Waiting for a first review." if fresh
-                    else f"Waiting for approvals on {ref}{f' ({got} of {need} so far)' if need > got else ''}.")
-    if step == "merge":
-        if owner == "greenlight":
-            return spot("land", "merge-gate", "author", "greenlight", f"Merge {ref}",
-                        f"{Ref} is ready to merge. Greenlight merges it on its next run, or merge it now.", why)
-        if owner == "reviewers":  # mergeable, but no human has approved
-            return spot("review", "approved", "reviewers", "others", do=f"{Ref} could merge, but no person has approved it. Waiting for a reviewer.", why=why)
-        if owner == "ci":
-            if "semantic audit" in why:
-                return spot("land", "merge-gate", "ci", "others", do=f"Waiting for the semantic audit before {ref} can merge.", why=why)
-            return spot("land", "merge-gate", "ci", "others", do=f"Waiting for the pipeline before {ref} can merge.", why=why)
-        if owner == "dependency":
-            return spot("land", "merge-gate", "dependency", "others", do=f"{Ref} is {why}.", why=why)
+    fresh = not mr.get("approvals") and not mr.get("threads_total")  # nobody has looked yet
+    got, need = mr.get("approvals") or 0, mr.get("approvals_required") or 0
+    return spot("review", "first-review" if fresh else "approved", "reviewers", "others", why=why,
+                do=f"Nobody has reviewed {ref} yet. Waiting for a first review." if fresh
+                else f"Waiting for approvals on {ref}{f' ({got} of {need} so far)' if need > got else ''}.")
+
+
+def _place_merge(mr, owner, why):
+    ref, subject = mr.get("ref") or "it", mr.get("ref") or "It"
+    into = mr.get("target_branch") or "its target"
+    if owner == "greenlight":
+        return spot("land", "merge-gate", "author", "greenlight", f"Merge {ref}",
+                    f"{subject} is ready to merge. Greenlight merges it on its next run, or merge it now.", why)
+    if owner == "reviewers":  # mergeable, but no human has approved
+        return spot("review", "approved", "reviewers", "others", do=f"{subject} could merge, but no person has approved it. Waiting for a reviewer.", why=why)
+    if owner == "ci":
         if "semantic audit" in why:
-            return spot("land", "merge-gate", "author", "you", "Review audit, then merge?",
-                        f"{Ref} was held by the semantic audit. {sentence(why)}", why)
-        if owner == "agent":
-            return spot("verify", "mergeable", "author", "agent", f"Rebase {ref}",
-                        f"{Ref} must be rebased onto {into} before it can merge. Start an agent to rebase it.", why)
-        if mr.get("rebase") or "rebase" in why:
-            return spot("verify", "mergeable", "author", "you", f"Rebase {ref}?",
-                        f"{Ref} must be rebased onto {into} before it can merge. There is no conflict. Say whether to rebase it.", why)
-        if "hold" in why:
-            return spot("land", "merge-gate", "author", "you", "Merge now or keep holding?",
-                        f"{Ref} is ready to merge, but your goal says hold. Merge it now, or leave the hold in place.", why)
-        if "nobody else reviews" in why:
-            return spot("land", "merge-gate", "author", "you", "Review it, then merge",
-                        f"{Ref} is ready to merge and nobody else reviews this repo. Read the diff yourself, then merge it.", why)
-        if "nothing blocks it" in why:
-            return spot("land", "merge-gate", "author", "you", f"Merge {ref}?",
-                        f"{Ref} is ready to merge and nothing blocks it. Merge it when you're happy with it.", why)
-        if "by hand" in why:
-            return spot("land", "merge-gate", "author", "you", "Merge it by hand?",
-                        f"{Ref} is ready to merge into {into}, which is not the default branch. Merge it by hand if that is what you want.", why)
-        return spot("land", "merge-gate", "author", "you", "See why it can't merge",
-                    f"The forge won't merge {ref} ({why.removeprefix('not mergeable: ')}). Open it and clear what blocks it.", why)
+            return spot("land", "merge-gate", "ci", "others", do=f"Waiting for the semantic audit before {ref} can merge.", why=why)
+        return spot("land", "merge-gate", "ci", "others", do=f"Waiting for the pipeline before {ref} can merge.", why=why)
+    if owner == "dependency":
+        return spot("land", "merge-gate", "dependency", "others", do=f"{subject} is {why}.", why=why)
+    if "semantic audit" in why:
+        return spot("land", "merge-gate", "author", "you", "Review audit, then merge?",
+                    f"{subject} was held by the semantic audit. {sentence(why)}", why)
+    if owner == "agent":
+        return spot("verify", "mergeable", "author", "agent", f"Rebase {ref}",
+                    f"{subject} must be rebased onto {into} before it can merge. Start an agent to rebase it.", why)
+    if mr.get("rebase") or "rebase" in why:
+        return spot("verify", "mergeable", "author", "you", f"Rebase {ref}?",
+                    f"{subject} must be rebased onto {into} before it can merge. There is no conflict. Say whether to rebase it.", why)
+    if "hold" in why:
+        return spot("land", "merge-gate", "author", "you", "Merge now or keep holding?",
+                    f"{subject} is ready to merge, but your goal says hold. Merge it now, or leave the hold in place.", why)
+    if "nobody else reviews" in why:
+        return spot("land", "merge-gate", "author", "you", "Review it, then merge",
+                    f"{subject} is ready to merge and nobody else reviews this repo. Read the diff yourself, then merge it.", why)
+    if "nothing blocks it" in why:
+        return spot("land", "merge-gate", "author", "you", f"Merge {ref}?",
+                    f"{subject} is ready to merge and nothing blocks it. Merge it when you're happy with it.", why)
+    if "by hand" in why:
+        return spot("land", "merge-gate", "author", "you", "Merge it by hand?",
+                    f"{subject} is ready to merge into {into}, which is not the default branch. Merge it by hand if that is what you want.", why)
+    return spot("land", "merge-gate", "author", "you", "See why it can't merge",
+                f"The forge won't merge {ref} ({why.removeprefix('not mergeable: ')}). Open it and clear what blocks it.", why)
+
+
+def _place_local(local, step, why):
+    if step == "done":
+        return spot(None, None, None, None, do=why, why=why, pile="done")
+    if local["state"] == "archived":
+        return spot(None, None, None, None, do=why, why=why, pile="parked")
+    return spot("build", "implement", "author", "you", "Local workspace", why, why)
+
+
+def _place_missing_goal(step, why):
+    if step == "automation":
+        return spot("define", "capture", "author", "you", "Delete it or set a goal",
+                    "An automation run left this workspace with no MR and no goal. Delete it, or give it a goal.", why)
+    return spot("define", "capture", "author", "you", "Set a goal", "There is no MR and no goal. Say what this workspace is for, or delete it.", why)
+
+
+def _place(r, nxt, ck):
+    nxt, mr = nxt or r.get("next") or {}, r.get("mr") or {}
+    step, owner, why = nxt.get("step"), nxt.get("owner"), nxt.get("action") or ""
+    if local := r.get("local"):
+        return _place_local(local, step, why)
+    if step == "done" or owner == "done":
+        return _place_done(mr, why)
+    if step == "plan":
+        return spot("define", "plan", None, None, do="Being planned in the Plan view.", why=why, pile="parked")
+    if step == "parked" or owner == "parked":
+        return spot(None, None, None, None, why=why, pile="parked")
+    if step in ("automation", "goal"):
+        return _place_missing_goal(step, why)
+    if step == "freeform":
+        return _place_freeform(owner, why, ck)
+    if step in ("ci_green", "no_conflicts", "verified"):
+        return _place_verification(nxt, mr, owner, why)
+    if step in ("review_bot", "milestone", "ready"):
+        return _place_open_for_review(step, mr, owner, why, ck)
+    if step in ("review", "threads", "approved"):
+        return _place_review(step, mr, owner, why)
+    if step == "merge":
+        return _place_merge(mr, owner, why)
     if step == "error":
         return spot(None, None, "author", "you", "Look at the error", f"Greenlight couldn't work out where this stands. {sentence(why)}", why)
     if step and step not in BUILTIN:  # the repo's own step: label, check, or sign-off (pre-PR, pre-merge, or post-merge)
-        return _place_custom(step, owner, why, ref, Ref, mr.get("state") == "merged", nxt.get("phase") or "")
+        return _place_custom(step, owner, why, mr.get("ref") or "it", mr.get("ref") or "It",
+                             mr.get("state") == "merged", nxt.get("phase") or "")
     return spot(None, None, None, None, why=why, pile="waiting")
 
 

@@ -762,7 +762,7 @@ REPO_MAIN_TTL = 300
 UNTRUSTED: dict[str, dict] = {}  # main checkout -> trust.snapshot of an in-repo playbook held back this run (scan pings them)
 
 
-def repo_main(project):
+def repo_main(project, *, remotes=None):
     """The main checkout on this machine of `project` (org/repo, a registered repo's name, or a path in a checkout), else
     None. Always the main checkout (git's common dir), never a worktree: a PR branch can't bring its own playbook."""
     p = str(project or "").strip()
@@ -777,7 +777,7 @@ def repo_main(project):
     main = None
     with contextlib.suppress(Exception):  # an ambiguous or unreadable registry: no in-repo playbook, fail closed
         import ade_basement
-        main = ade_basement.resolve_saved(p, forge_path=p if "/" in p else None)
+        main = ade_basement.resolve_saved(p, forge_path=p if "/" in p else None, remotes=remotes)
     main = trust_mod.main_of(main) if main else None
     REPO_MAIN[p] = (time.monotonic(), main or "")
     return main
@@ -2730,121 +2730,158 @@ def _check_verify(proj, mr, workspace=None):
     return "agent", f"Re-verify after fixes (round {v['round'] + 1}/{VERIFY_MAX_ROUNDS})", None
 
 
-def check(step, mr, ws, milestone):
-    """-> None when the step passes, else (owner, action, cmd|None)."""
-    if step not in BUILTIN:
-        return _check_custom(step, mr, ws)
+def _check_pipeline(mr):
+    st = (mr.get("head_pipeline") or {}).get("status")
+    if st in (None, "success", "manual", "skipped"):
+        return None
+    if st in ("running", "pending", "created", "waiting_for_resource", "preparing", "scheduled"):
+        return "ci", f"pipeline {st}", None
+    return "agent", f"Fix CI (pipeline {st}: {mr['head_pipeline']['web_url']})", None
+
+
+def _check_threads(mr):
+    ds = unresolved(mr)
+    todo = [d for d in ds if awaiting_me(d)]  # a bot's unanswered finding is work too, not an answer
+    if ds and not todo:  # we replied last on every one: the reviewer has to re-review
+        return "reviewers", f"{len(ds)} threads answered, waiting on reviewer re-review", None
+    if todo or mr.get("blocking_discussions_resolved") is False:  # GitLab's flag catches what the first-note test misses
+        return "agent", f"Resolve MR Threads ({len(todo) or 'GitLab says some'} unresolved)", None
+    return None
+
+
+def _check_metadata(step, mr, ws, milestone):
+    """Build the forge edit only for a review assignment, milestone or draft transition."""
     iid, proj = mr["iid"], ws["project"]
     github = ws.get("forge") == "github"
     upd = ["gh", "pr", "edit", str(iid), "-R", proj] if github else ["glab", "mr", "update", str(iid), "-R", proj]
-    if step == "mr_open":
-        return None
-    if step == "ci_green":
-        st = (mr.get("head_pipeline") or {}).get("status")
-        if st in (None, "success", "manual", "skipped"):
-            return None
-        if st in ("running", "pending", "created", "waiting_for_resource", "preparing", "scheduled"):
-            return "ci", f"pipeline {st}", None
-        return "agent", f"Fix CI (pipeline {st}: {mr['head_pipeline']['web_url']})", None
-    if step == "no_conflicts":
-        return ("agent", "Rebase Branch (merge conflicts)", None) if mr["has_conflicts"] else None
-    if step == "verified":
-        return _check_verify(proj, mr, ws)
     if step == "review_bot":
         bot = repo_bot(proj)
         if not bot:
             return None
-        a = {u["username"] for u in mr["assignees"]}
-        r = {u["username"] for u in mr["reviewers"]}
-        if bot in a and bot in r:
+        assignees = {u["username"] for u in mr["assignees"]}
+        reviewers = {u["username"] for u in mr["reviewers"]}
+        if bot in assignees and bot in reviewers:
             return None
-        return "greenlight", f"assign {bot} as assignee + reviewer", upd + (["--add-assignee", bot, "--add-reviewer", bot] if github
-                                                                   else ["--assignee", f"+{bot}", "--reviewer", f"+{bot}"])
+        flags = (["--add-assignee", bot, "--add-reviewer", bot] if github
+                 else ["--assignee", f"+{bot}", "--reviewer", f"+{bot}"])
+        return "greenlight", f"assign {bot} as assignee + reviewer", upd + flags
     if step == "milestone":
         if mr.get("milestone"):
             return None
         if not milestone:
             return "me", "which milestone? latest active release is ambiguous", None
         return "greenlight", f"set milestone {milestone['title']}", upd + ["--milestone", milestone["title"]]
-    if step == "ready":
-        if not mr["draft"]:
-            return None
-        ready = ["gh", "pr", "ready", str(iid), "-R", proj] if github else upd + ["--ready"]
-        if intents(ws, mr)["stay_draft"]:
-            return "me", "goal says keep draft but everything else is green: take it out of draft?", ready  # the card's Mark ready runs it
-        return "greenlight", "mark ready for review", ready
-    if step == "threads":
-        ds = unresolved(mr)
-        todo = [d for d in ds if awaiting_me(d)]  # a bot's unanswered finding is work too, not an answer
-        if ds and not todo:  # we replied last on every one: the reviewer has to re-review
-            return "reviewers", f"{len(ds)} threads answered, waiting on reviewer re-review", None
-        if todo or mr.get("blocking_discussions_resolved") is False:  # GitLab's flag catches what the first-note test misses
-            return "agent", f"Resolve MR Threads ({len(todo) or 'GitLab says some'} unresolved)", None
+    if not mr["draft"]:
         return None
+    ready = ["gh", "pr", "ready", str(iid), "-R", proj] if github else upd + ["--ready"]
+    if intents(ws, mr)["stay_draft"]:
+        return "me", "goal says keep draft but everything else is green: take it out of draft?", ready  # the card's Mark ready runs it
+    return "greenlight", "mark ready for review", ready
+
+
+def _blocked_merge(mr, opts):
+    st = mr.get("detailed_merge_status")
+    if st == "need_rebase":
+        if "auto_rebase" in opts:
+            return "agent", "Rebase Branch (behind target branch)", None
+        return "me", "GitLab needs a rebase to merge (no conflict): rebase it?", None
+    if st in ("ci_must_pass", "ci_still_running", "checking", "unchecked", "preparing"):
+        return "ci", f"merge status {st}", None
+    if st == "merge_request_blocked" and mr.get("_blocked_by"):
+        return "dependency", "waiting on " + ", ".join(f"!{i}" for i in mr["_blocked_by"]) + " to merge first", None
+    if st == "blocked_status":
+        return "me", "GitHub blocks the merge (branch protection): check the PR", None
+    return "me", f"not mergeable: {st}", None
+
+
+def _audited_merge(ws, mr, merge, *, full_send=False):
+    """Every unattended route must pin both the reviewed head and the audited base."""
+    import audit  # noqa: PLC0415
+
+    proj, iid, base = ws["project"], mr["iid"], mr.get("target_branch")
+    github = ws.get("forge") == "github"
+    v = audit.merge_verdict(ws, mr)
+    pin = ([sys.executable, str(Path(__file__).resolve().with_name("audit.py")), "checked-merge", "github" if github else "gitlab",
+            proj, str(iid), base, mr["sha"], v["target_oid"], *merge]
+           if mr.get("sha") and base and v.get("target_oid") else None)
+    if v.get("pending"):
+        return "ci", f"automerge waits on the semantic audit of {(mr.get('sha') or '')[:8]}", merge  # the user can still click Merge
+    if not v.get("ok") or not pin:
+        manual_pin = merge + ["--match-head-commit" if github else "--sha", mr["sha"]] if mr.get("sha") else merge
+        return "me", f"automerge held by the semantic audit: {audit.summary(v)}. Merge anyway?", pin or manual_pin
+    via = " (full send)" if full_send else ""  # guard_merge rechecks membership before acting
+    return "greenlight", f"merge (semantic audit passed){via}", pin
+
+
+def _merge_approval(ws, mr, opts, merge):
+    """Decide who may merge after the forge, hold and base checks have all passed."""
+    proj = ws["project"]
+    if not repo_human_approval(opts) or set(mr.get("_approved_by", [])) - {_me(), repo_bot(proj)}:
+        return _audited_merge(ws, mr, merge)
+
+    keys = [s["key"] for s in lifecycle_doc(proj)["stages"]]
+    before = keys[:keys.index("merge")] if "merge" in keys else keys
+    checks = [k for k in before if k not in BUILTIN or k == "verified"]
+    if "automerge" in opts and checks:
+        return _audited_merge(ws, mr, merge)
+
+    # With no required reviewer, the user's own merge can supply the human signoff.
+    explicit = opt_val(opts, "human_approval").strip().lower() == "true"
+    yours = not approvals_needed(mr) and not explicit
+    if yours and _full_send_may_merge(ws, mr, proj, checks):
+        return _audited_merge(ws, mr, merge, full_send=True)
+    if "solo" in opts:
+        return "me", "mergeable, and nobody else reviews this repo: review it, then merge?", merge
+    if not yours:
+        return "reviewers", "mergeable but no human approval yet (only a bot or you approved)", None
+    return "me", "mergeable, nothing blocks it: merge it?", merge
+
+
+def _check_merge(mr, ws):
+    if hold := (ws.get("_campaign") or {}).get("hold"):  # campaigns.py: an upstream member in another repo lands first
+        return ("me" if ws["_campaign"].get("ask") else "dependency"), hold, None
+    proj, iid = ws["project"], mr["iid"]
+    opts = lifecycle_opts(proj)
+    if mr.get("detailed_merge_status") != "mergeable":
+        return _blocked_merge(mr, opts)
+
+    github = ws.get("forge") == "github"
+    how = repo_merge_method(proj, opts)
+    merge = (["gh", "pr", "merge", str(iid), "-R", proj, f"--{how}"] if github
+             else ["glab", "mr", "merge", str(iid), "-R", proj, "--yes"] + ([f"--{how}"] if how != "merge" else []))
+    if intents(ws, mr)["is_held"]:
+        return "me", "mergeable, but the goal says hold: merge now?", merge  # yes runs it (the card's Merge button too)
+    base, default = mr.get("target_branch"), mr.get("_default_branch")
+    if default and base != default and "merge_any_base" not in opts:
+        # a stacked PR: it lands with (or after) its base, never auto-merged into a side branch
+        if mr.get("_base_mr"):
+            return "dependency", f"targets {base}: waiting on {ref(ws.get('forge'), mr['_base_mr'])} to merge first", None
+        return "me", f"mergeable into {base}, not {default}: merge it by hand?", None
+    return _merge_approval(ws, mr, opts, merge)
+
+
+def check(step, mr, ws, milestone):
+    """Return None if the step passes, otherwise (owner, action, command or None)."""
+    if step not in BUILTIN:
+        return _check_custom(step, mr, ws)
+    if step == "ci_green":
+        return _check_pipeline(mr)
+    if step == "no_conflicts":
+        return ("agent", "Rebase Branch (merge conflicts)", None) if mr["has_conflicts"] else None
+    if step == "verified":
+        return _check_verify(ws["project"], mr, ws)
+    if step in ("review_bot", "milestone", "ready"):
+        return _check_metadata(step, mr, ws, milestone)
+    if step == "threads":
+        return _check_threads(mr)
     if step == "approved":
         # GitLab's status names only its first blocker (a dependency MR hides not_approved): check the count too
         if mr.get("detailed_merge_status") in ("not_approved", "requested_changes") or mr.get("_approvals_left"):
             return "reviewers", "waiting on approvals", None
         return None
     if step == "merge":
-        if hold := (ws.get("_campaign") or {}).get("hold"):  # campaigns.py: an upstream member in another repo lands first
-            return ("me" if ws["_campaign"].get("ask") else "dependency"), hold, None
-        st = mr.get("detailed_merge_status")
-        opts = lifecycle_opts(proj)
-        how = repo_merge_method(proj, opts)
-        merge = (["gh", "pr", "merge", str(iid), "-R", proj, f"--{how}"] if github
-                 else ["glab", "mr", "merge", str(iid), "-R", proj, "--yes"] + ([f"--{how}"] if how != "merge" else []))
-        if st == "mergeable" and intents(ws, mr)["is_held"]:
-            return "me", "mergeable, but the goal says hold: merge now?", merge  # yes runs it (the card's Merge button too)
-        base, default = mr.get("target_branch"), mr.get("_default_branch")
-        if st == "mergeable" and default and base != default and "merge_any_base" not in opts:
-            # a stacked PR: it lands with (or after) its base, never auto-merged into a side branch
-            if mr.get("_base_mr"):
-                return "dependency", f"targets {base}: waiting on {ref(ws.get('forge'), mr['_base_mr'])} to merge first", None
-            return "me", f"mergeable into {base}, not {default}: merge it by hand?", None
-        keys = [s["key"] for s in lifecycle_doc(proj)["stages"]]
-        checks = [k for k in (keys[:keys.index("merge")] if "merge" in keys else keys) if k not in BUILTIN or k == "verified"]
-        auto_approval = "automerge" in opts and bool(checks)
-        bot = repo_bot(proj)
-        via = ""  # " (full send)" when the merge is greenlight's only because the workspace is in full send (guard_merge rechecks it)
-        if st == "mergeable" and repo_human_approval(opts) and not set(mr.get("_approved_by", [])) - {_me(), bot}:
-            full = _full_send_may_merge(ws, mr, proj, checks)
-            if not auto_approval:
-                # require_human_approval means "a human signs off": a reviewer where the forge requires one, else you, by
-                # merging. Only the repo's own human_approval=true waits for a reviewer the forge doesn't require.
-                explicit = opt_val(opts, "human_approval").strip().lower() == "true"
-                yours = not approvals_needed(mr) and not explicit  # the forge requires no approval: no reviewer is waited on
-                if "solo" in opts and not (full and yours):  # nobody else reviews this repo: I do, then greenlight runs the cmd
-                    return "me", "mergeable, and nobody else reviews this repo: review it, then merge?", merge
-                if not yours:
-                    return "reviewers", "mergeable but no human approval yet (only a bot or you approved)", None
-                if not full:  # in full send the merge that would be yours goes on to the semantic audit and merges itself
-                    return "me", "mergeable, nothing blocks it: merge it?", merge
-                via = " (full send)"
-        if st == "mergeable":
-            import audit  # every unattended merge goes through the semantic audit, regardless of approval route
-            v = audit.merge_verdict(ws, mr)
-            pin = ([sys.executable, str(Path(__file__).resolve().with_name("audit.py")), "checked-merge", "github" if github else "gitlab",
-                    proj, str(iid), base, mr["sha"], v["target_oid"], *merge]
-                   if mr.get("sha") and base and v.get("target_oid") else None)
-            if v.get("pending"):
-                return "ci", f"automerge waits on the semantic audit of {(mr.get('sha') or '')[:8]}", merge  # the user can still click Merge
-            if not v.get("ok") or not pin:
-                manual_pin = merge + ["--match-head-commit" if github else "--sha", mr["sha"]] if mr.get("sha") else merge
-                return "me", f"automerge held by the semantic audit: {audit.summary(v)}. Merge anyway?", pin or manual_pin
-            return "greenlight", f"merge (semantic audit passed){via}", pin
-        if st == "need_rebase":
-            if "auto_rebase" in opts:
-                return "agent", "Rebase Branch (behind target branch)", None
-            return "me", "GitLab needs a rebase to merge (no conflict): rebase it?", None
-        if st in ("ci_must_pass", "ci_still_running", "checking", "unchecked", "preparing"):
-            return "ci", f"merge status {st}", None
-        if st == "merge_request_blocked" and mr.get("_blocked_by"):
-            return "dependency", "waiting on " + ", ".join(f"!{i}" for i in mr["_blocked_by"]) + " to merge first", None
-        if st == "blocked_status":
-            return "me", "GitHub blocks the merge (branch protection): check the PR", None
-        return "me", f"not mergeable: {st}", None
-    return None
+        return _check_merge(mr, ws)
+    return None  # an existing MR satisfies mr_open
 
 
 def _step_result(proj, step, hit, name):
@@ -2857,35 +2894,62 @@ def _step_result(proj, step, hit, name):
     return out
 
 
-def evaluate(ws, mr, milestone):
-    """-> {step, owner, action, cmd}."""
+def _parked_step(ws, mr):
     goal = intents(ws, mr)
     snooze = goal["revisit_date"]
     if PLAN_RE.match(ws["goal"]):
         return {"step": "plan", "owner": "parked", "action": "being planned in the Plan view", "hidden": True}
     if (pause := goal.get("paused_on")) and pause[1] not in ("merged", "closed"):  # a forge that can't say keeps it parked
         return {"step": "parked", "owner": "parked", "action": f"parked until {ref(ws.get('forge'), pause[0])} merges", "auto": True}
-    if goal["is_parked"] and not (mr and mr["state"] in ("merged", "closed")):
+    if mr and mr["state"] in ("merged", "closed"):
+        return None
+    if goal["is_parked"]:
         return {"step": "parked", "owner": "parked", "action": "parked until you unpark it", "hidden": True}
-    if snooze and (ws.get("_revisit", {}).get("resumes_work") or REVISIT_RE.search(said(ws, mr or {}))) and snooze > time.strftime("%Y-%m-%d") and not (mr and mr["state"] in ("merged", "closed")):
+    if (snooze and snooze > time.strftime("%Y-%m-%d")
+            and (ws.get("_revisit", {}).get("resumes_work") or REVISIT_RE.search(said(ws, mr or {})))):
         return {"step": "parked", "owner": "parked", "action": f"parked until {snooze}", "auto": True}
+    return None
+
+
+def _goal_step(ws, milestone, name, steps):
+    """A branch without an MR can still have custom work ahead of the mr_open stage."""
+    if ws.get("branch_gone"):
+        return {"step": "done", "owner": "done", "action": "its branch was deleted on the remote, so the change is over: cleanup.py removes it if its commits are on the remote, else delete it yourself"}
+    if ws["branch"].startswith("auto-") and not ws["goal"]:
+        return {"step": "automation", "owner": "me", "action": "automation run with no MR: delete?"}
+    if not ws["goal"]:
+        return {"step": "goal", "owner": "me", "action": "no MR and no goal: what's this workspace for?"}
+    if AUTOMATION_RE.search(ws["goal"]):
+        return {"step": "freeform", "owner": "working", "action": "run by an Orca automation"}
+    if GOAL_MET_RE.match(ws["goal"]):
+        return {"step": "done", "owner": "done", "action": f"{ws['goal'][:200]}: cleanup.py removes it once nothing on it can be lost"}
+    if "mr_open" in steps:
+        for step in steps[:steps.index("mr_open")]:
+            if step not in BUILTIN and (hit := check(step, None, ws, milestone)):
+                return _step_result(ws["project"], step, hit, name)
+    return {"step": "freeform", "owner": "agent", "action": f"work toward goal: {ws['goal']}"}
+
+
+def _review_step(mr, me):
+    if me in mr.get("_approved_by", []):
+        return {"step": "done", "owner": "done", "action": "approved by me: remove workspace"}
+    mine = [d for d in unresolved(mr) if d["notes"][0]["author"]["username"] == me]
+    if not mine and not mr.get("_can_approve", True):
+        return {"step": "review", "owner": "reviewers", "action": "your commits are in it: you can't approve, waiting on others"}
+    if not mine:
+        return {"step": "review", "owner": "me", "action": "review it"}
+    if any(awaiting_me(d) for d in mine):
+        return {"step": "review", "owner": "me", "action": "author replied on your threads: re-review"}
+    return {"step": "review", "owner": "author", "action": f"{len(mine)} of your threads open, waiting on author"}
+
+
+def evaluate(ws, mr, milestone):
+    """Resolve the first applicable lifecycle step, including who should act on it."""
+    if parked := _parked_step(ws, mr):
+        return parked
     name, steps = lifecycle(ws["project"])
     if not mr:
-        if ws.get("branch_gone"):
-            return {"step": "done", "owner": "done", "action": "its branch was deleted on the remote, so the change is over: cleanup.py removes it if its commits are on the remote, else delete it yourself"}
-        if ws["branch"].startswith("auto-") and not ws["goal"]:
-            return {"step": "automation", "owner": "me", "action": "automation run with no MR: delete?"}
-        if not ws["goal"]:
-            return {"step": "goal", "owner": "me", "action": "no MR and no goal: what's this workspace for?"}
-        if AUTOMATION_RE.search(ws["goal"]):
-            return {"step": "freeform", "owner": "working", "action": "run by an Orca automation"}
-        if GOAL_MET_RE.match(ws["goal"]):
-            return {"step": "done", "owner": "done", "action": f"{ws['goal'][:200]}: cleanup.py removes it once nothing on it can be lost"}
-        if "mr_open" in steps:
-            for step in steps[:steps.index("mr_open")]:
-                if step not in BUILTIN and (hit := check(step, None, ws, milestone)):
-                    return _step_result(ws["project"], step, hit, name)
-        return {"step": "freeform", "owner": "agent", "action": f"work toward goal: {ws['goal']}"}
+        return _goal_step(ws, milestone, name, steps)
     pre, post = split_merge(steps)
     me = _me()
     if mr["state"] == "merged" and mr["author"]["username"] == me:
@@ -2895,16 +2959,7 @@ def evaluate(ws, mr, milestone):
     if mr["state"] in ("merged", "closed"):
         return {"step": "done", "owner": "done", "action": f"MR {mr['state']}: cleanup.py removes it"}
     if mr["author"]["username"] != me:
-        if me in mr.get("_approved_by", []):
-            return {"step": "done", "owner": "done", "action": "approved by me: remove workspace"}
-        mine = [d for d in unresolved(mr) if d["notes"][0]["author"]["username"] == me]
-        if not mine and not mr.get("_can_approve", True):
-            return {"step": "review", "owner": "reviewers", "action": "your commits are in it: you can't approve, waiting on others"}
-        if not mine:
-            return {"step": "review", "owner": "me", "action": "review it"}
-        if any(awaiting_me(d) for d in mine):
-            return {"step": "review", "owner": "me", "action": "author replied on your threads: re-review"}
-        return {"step": "review", "owner": "author", "action": f"{len(mine)} of your threads open, waiting on author"}
+        return _review_step(mr, me)
     if hit := stack_step(ws, mr):  # stacks.py: its parent merged (or the stack is malformed), before any other step
         return _step_result(ws["project"], "no_conflicts", hit, name) | {"cascade": mr["_cascade"]["phase"]}
     for step in pre:
@@ -3230,13 +3285,128 @@ EXTERNAL_STALE_H = 6  # an agent outside Greenlight running this long (since its
 SURE = 0.7  # how sure the screen reading must be before it overrides Orca's state or the step's owner
 
 
-def agent_overlay(ws, terminals):
-    """Agent-owned work is only actionable if no agent is already on it, and the agent is alive. The terminal says
-    which: logged out, out of usage, looping, a draft left in the box, or a stale "waiting" (a background task's
-    or a restored session's alert, while the screen shows it working or done)."""
+def _external_agent(nxt, ag):
+    """An external agent owns its terminal. Hold even when the process check failed."""
+    # the outside agent's own kind (the shown one may be Greenlight's); none: by_worktree_safe's "the check failed"
+    who, h = ag.get("ext_type") or "an agent", (NOW_MS - ag["since"]) / 3.6e6 if ag.get("since") else 0
+    if not ag.get("ext_type"):
+        nxt.update(owner="working", action="the process check failed, so whether an agent runs here outside Greenlight "
+                                           "can't be told: greenlight holds off until it can (diag.py errors says why)")
+    elif h >= EXTERNAL_STALE_H:  # open for hours: likely done and idle at its prompt, which only the user can close
+        # no hour count in the text: the question's marker is the action, and a changing one re-asks every hour
+        nxt.update(owner="me", action=f"{who} has been running here outside Greenlight for over {EXTERNAL_STALE_H}h: once "
+                                      "it's done, close it (or take it over in the Basement) and greenlight carries on")
+    else:
+        nxt.update(owner="working", action=f"{who} runs here outside Greenlight: nothing is dispatched or merged until "
+                                           "it exits (then take it over in the Basement)")
+
+
+def _waiting_agent(ws, state):
+    """Return True if waiting handled the step. A stale alert can only fall through to dispatch."""
     nxt, ag = ws["next"], ws["agent"]
-    seen: dict | None = None
-    screen_checked = False
+    if state == "working":
+        ag["state"] = "working"
+        remember_ask(ws.get("id"), None)
+        if nxt["owner"] in ("agent", "greenlight"):
+            nxt["owner"] = "working"
+    elif state == "unsent_draft":
+        nxt.update(owner="me", action=f"a draft sits unsent in {ag['terminal']}'s input box: send or clear it, then greenlight dispatches")
+    elif state == "logged_out":
+        nxt.update(owner="me", action=f"agent logged out: /login in {ag['terminal']}, then greenlight re-dispatches")
+    elif state in ("finished", "rate_limited") and nxt["owner"] == "agent":
+        if state == "finished":
+            ag["state"] = "done"
+            remember_ask(ws.get("id"), None)
+        return False
+    else:
+        where = f" in {ag['terminal']}" if ag.get("terminal") else ""
+        nxt.update(owner="me", action=waiting_action(ag, where) if ag.get("asking") else f"agent is waiting on you: {ag['last'][:200]}")
+        remember_ask(ws.get("id"), prompt_text(ag))  # last may be a final reply
+    return True
+
+
+def _wait_at_prompt(ws):
+    ag = ws["agent"]
+    ag["state"] = "waiting"
+    ws["next"].update(owner="me", action=waiting_action(ag, f" in {ag['terminal']}"))
+    remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "")
+
+
+def _interruption_action(ag, state):
+    asks = f": {prompt_text(ag)[:300]}" if ag.get("asking") else ""
+    is_trust = isinstance(ag.get("asking"), dict) and ag["asking"].get("kind") == "trust"
+    wait_lead = f"agent is waiting on a trust prompt in {ag['terminal']}" if is_trust else f"agent is waiting on you in {ag['terminal']}"
+    return {"logged_out": f"agent logged out: /login in {ag['terminal']} before greenlight continues",
+            "rate_limited": f"agent rate limited in {ag['terminal']}: inspect before greenlight continues",
+            "unsent_draft": f"a draft sits unsent in {ag['terminal']}: send or clear it before greenlight continues",
+            "waiting_for_user": f"{wait_lead} before greenlight continues{asks}",
+            "stuck_looping": f"agent looks stuck in a loop in {ag['terminal']}: inspect before greenlight continues"}[state]
+
+
+def _mechanical_step(ws, state, idle):
+    """Never merge or mark ready over background work, an unresolved prompt or an uncertain screen."""
+    nxt, ag = ws["next"], ws["agent"]
+    if ag["state"] == "done":
+        # A turn can end while commands still run.
+        if state == "working":
+            ag["state"] = nxt["owner"] = "working"
+        elif state == "waiting_for_user":
+            _wait_at_prompt(ws)
+        return
+    if state in ("logged_out", "rate_limited", "unsent_draft", "waiting_for_user", "stuck_looping"):
+        ag["state"] = "waiting" if state == "waiting_for_user" else "done"
+        nxt.update(owner="me", action=_interruption_action(ag, state))
+        if state == "waiting_for_user":
+            remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "")
+    elif not idle:
+        nxt["owner"] = "working"
+
+
+def _rate_limited_agent(nxt, ag):
+    cur_type = canonical_agent(ag.get("type"))
+    now = next((a for a in CONFIG["agents"] if canonical_agent(a) == cur_type), None) or (  # its config name (antigravity: agy)
+        CONFIG["agents"][0] if CONFIG["agents"] else "agent")
+    if nxt_agent := handoff_agent(now):
+        nxt["agent"] = nxt_agent
+        nxt["action"] += f" [{now} out of tokens: dispatch with {nxt['agent']}]"
+    else:
+        nxt.update(owner="me", action=f"{now} out of tokens in {ag['terminal']}: wait for reset or configure another agent")
+
+
+def _dispatch_step(ws, state, idle):
+    """An agent-owned step can dispatch again only after the current agent has stopped."""
+    nxt, ag = ws["next"], ws["agent"]
+    if ag["state"] == "working":
+        if idle:
+            ag["state"] = "done"
+        elif state in (None, "finished"):
+            nxt["owner"] = "working"
+            return
+    if state is None:
+        return
+    h = ag["terminal"]
+    if state == "finished":
+        remember_ask(ws.get("id"), None)  # idle at its prompt: whatever it asked was answered
+    elif state == "working":
+        ag["state"] = nxt["owner"] = "working"  # the ADE said done (a turn ended on running background shells): its card shows
+        remember_ask(ws.get("id"), None)  # an agent works here again: whatever it asked is answered or carried over
+    elif state == "logged_out":
+        nxt.update(owner="me", action=f"agent logged out: /login in {h}, then greenlight re-dispatches")
+    elif state == "rate_limited":
+        _rate_limited_agent(nxt, ag)
+    elif state == "stuck_looping":
+        nxt.update(owner="me", action=f"agent looks stuck in a loop in {h}: look at it, then stop or redirect it")
+    elif state == "unsent_draft":
+        nxt.update(owner="me", action=f"a draft sits unsent in {h}'s input box: send or clear it, then greenlight dispatches")
+    elif state == "waiting_for_user":
+        if ag["state"] == "done" and not ag.get("asking") and (q := ask_para(ag.get("said"))):
+            reply_asking(ag, q)  # the screen, not reply_ask, saw its reply ask: same ask, so the dashboard holds it too
+        _wait_at_prompt(ws)
+
+
+def agent_overlay(ws, terminals):
+    """Reconcile the lifecycle owner and agent using at most one reading of the terminal."""
+    nxt, ag = ws["next"], ws["agent"]
     if ag.get("state") == "done" and (q := reply_ask(ag)):  # its turn ended on a question for you: it waits as a prompt would
         reply_asking(ag, q)
         nxt.update(owner="me", action=waiting_action(ag))  # nothing dispatches over it: the next worker wouldn't know what was asked
@@ -3244,118 +3414,25 @@ def agent_overlay(ws, terminals):
         return
     if ag.get("state") == "done":  # it finished a turn after asking (a prompt is "waiting"): the answer came
         remember_ask(ws.get("id"), None)
-    if ag.get("external") and nxt["owner"] in ("agent", "greenlight"):  # its terminal isn't ours to read or type into
-        # the outside agent's own kind (the shown one may be Greenlight's); none: by_worktree_safe's "the check failed"
-        who, h = ag.get("ext_type") or "an agent", (NOW_MS - ag["since"]) / 3.6e6 if ag.get("since") else 0
-        if not ag.get("ext_type"):
-            nxt.update(owner="working", action="the process check failed, so whether an agent runs here outside Greenlight "
-                                               "can't be told: greenlight holds off until it can (diag.py errors says why)")
-        elif h >= EXTERNAL_STALE_H:  # open for hours: likely done and idle at its prompt, which only the user can close
-            # no hour count in the text: the question's marker is the action, and a changing one re-asks every hour
-            nxt.update(owner="me", action=f"{who} has been running here outside Greenlight for over {EXTERNAL_STALE_H}h: once "
-                                          "it's done, close it (or take it over in the Basement) and greenlight carries on")
-        else:
-            nxt.update(owner="working", action=f"{who} runs here outside Greenlight: nothing is dispatched or merged until "
-                                               "it exits (then take it over in the Basement)")
+    if ag.get("external") and nxt["owner"] in ("agent", "greenlight"):
+        _external_agent(nxt, ag)
         return
-    if ag["state"] == "waiting":
-        seen, screen_checked = screen(ws, terminals), True
-        if seen and seen["prob"] >= SURE and seen["state"] == "working":  # still at it: nobody acts on the workspace meanwhile
-            ag["state"] = "working"
-            remember_ask(ws.get("id"), None)  # at work again: whatever it asked was answered
-            if nxt["owner"] in ("agent", "greenlight"):
-                nxt["owner"] = "working"
-            return
-        if seen and seen["prob"] >= SURE and seen["state"] == "unsent_draft":
-            nxt.update(owner="me", action=f"a draft sits unsent in {ag['terminal']}'s input box: send or clear it, then greenlight dispatches")
-            return
-        if seen and seen["prob"] >= SURE and seen["state"] in ("finished", "rate_limited") and nxt["owner"] == "agent":
-            if seen["state"] == "finished":
-                ag["state"] = "done"  # only to dispatch again: a stale "waiting" never lets greenlight merge or mark ready
-                remember_ask(ws.get("id"), None)  # idle at its prompt again: whatever it asked was answered
-        elif seen and seen["prob"] >= SURE and seen["state"] == "logged_out":
-            nxt.update(owner="me", action=f"agent logged out: /login in {ag['terminal']}, then greenlight re-dispatches")
-            return
-        else:
-            where = f" in {ag['terminal']}" if ag.get("terminal") else ""
-            nxt.update(owner="me", action=waiting_action(ag, where) if ag.get("asking") else f"agent is waiting on you: {ag['last'][:200]}")
-            remember_ask(ws.get("id"), prompt_text(ag))  # a proven prompt only: `last` may be its final reply
-            return
-    if nxt["owner"] == "greenlight" and ag["state"] == "working":
-        if not screen_checked:
-            seen, screen_checked = screen(ws, terminals), True
-        if seen and seen["prob"] >= SURE and seen["state"] in ("logged_out", "rate_limited", "unsent_draft", "waiting_for_user", "stuck_looping"):
-            ag["state"] = "waiting" if isinstance(seen, dict) and seen.get("state") == "waiting_for_user" else "done"  # a prompt is never done
-            asks = f": {prompt_text(ag)[:300]}" if ag.get("asking") else ""
-            is_trust = isinstance(ag.get("asking"), dict) and ag["asking"].get("kind") == "trust"
-            wait_lead = f"agent is waiting on a trust prompt in {ag['terminal']}" if is_trust else f"agent is waiting on you in {ag['terminal']}"
-            action = {"logged_out": f"agent logged out: /login in {ag['terminal']} before greenlight continues",
-                      "rate_limited": f"agent rate limited in {ag['terminal']}: inspect before greenlight continues",
-                      "unsent_draft": f"a draft sits unsent in {ag['terminal']}: send or clear it before greenlight continues",
-                      "waiting_for_user": f"{wait_lead} before greenlight continues{asks}",
-                      "stuck_looping": f"agent looks stuck in a loop in {ag['terminal']}: inspect before greenlight continues"}[seen["state"]]
-            nxt.update(owner="me", action=action)
-            if isinstance(seen, dict) and seen.get("state") == "waiting_for_user":
-                remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "")
-            return
-        if (ag.get("shells") or not isinstance(seen, dict) or seen["state"] != "finished" or not seen.get("idle_prompt")  # an idle prompt over
-                or (seen["prob"] < SURE and not seen.get("idle_complete"))):  # live background shells is still at work
-            nxt["owner"] = "working"  # a mechanical step cannot run while an agent is editing
+
+    mechanical = nxt["owner"] == "greenlight" and ag["state"] in ("working", "done")
+    if ag["state"] != "waiting" and nxt["owner"] != "agent" and not mechanical:
         return
-    if nxt["owner"] == "greenlight" and ag["state"] == "done":  # Orca says done when a turn ends on running background shells
-        if not screen_checked:
-            seen, screen_checked = screen(ws, terminals), True
-        if isinstance(seen, dict) and seen["prob"] >= SURE and seen["state"] == "working":  # no merge or mark-ready under it, and its card shows
-            ag["state"] = nxt["owner"] = "working"
-        elif isinstance(seen, dict) and seen["prob"] >= SURE and seen["state"] == "waiting_for_user":  # nor over its question
-            ag["state"] = "waiting"
-            nxt.update(owner="me", action=waiting_action(ag, f" in {ag['terminal']}"))
-            remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "")
+    seen = screen(ws, terminals)
+    state = seen["state"] if seen and seen["prob"] >= SURE else None
+    if ag["state"] == "waiting" and _waiting_agent(ws, state):
         return
-    if nxt["owner"] != "agent":
-        return
-    if ag["state"] == "working":
-        if not screen_checked:
-            seen, screen_checked = screen(ws, terminals), True
-        if (isinstance(seen, dict) and seen["state"] == "finished" and seen.get("idle_prompt")
-                and (seen["prob"] >= SURE or seen.get("idle_complete")) and not ag.get("shells")):
-            ag["state"] = "done"
-        elif not seen or seen["prob"] < SURE or seen["state"] in ("working", "finished"):
-            nxt["owner"] = "working"
-            if isinstance(seen, dict) and seen.get("prob", 0) >= SURE and seen.get("state") == "working":  # the screen, not Orca's flag, proves it
-                remember_ask(ws.get("id"), None)  # at work again: whatever it asked was answered
-            return
-    if not screen_checked:
-        seen, screen_checked = screen(ws, terminals), True
-    if not seen or seen["prob"] < SURE:
-        return
-    h = ag["terminal"]
-    if isinstance(seen, dict) and seen.get("state") == "finished":
-        remember_ask(ws.get("id"), None)  # idle at its prompt: whatever it asked was answered
-    if seen["state"] == "working":
-        ag["state"] = nxt["owner"] = "working"  # the ADE said done (a turn ended on running background shells): its card shows
-        remember_ask(ws.get("id"), None)  # an agent works here again: whatever it asked is answered or carried over
-    elif seen["state"] == "logged_out":
-        nxt.update(owner="me", action=f"agent logged out: /login in {h}, then greenlight re-dispatches")
-    elif seen["state"] == "rate_limited":
-        cur_type = canonical_agent(ag.get("type"))
-        now = next((a for a in CONFIG["agents"] if canonical_agent(a) == cur_type), None) or (  # its config name (antigravity: agy)
-            CONFIG["agents"][0] if CONFIG["agents"] else "agent")
-        if nxt_agent := handoff_agent(now):
-            nxt["agent"] = nxt_agent
-            nxt["action"] += f" [{now} out of tokens: dispatch with {nxt['agent']}]"
-        else:
-            nxt.update(owner="me", action=f"{now} out of tokens in {h}: wait for reset or configure another agent")
-    elif seen["state"] == "stuck_looping":
-        nxt.update(owner="me", action=f"agent looks stuck in a loop in {h}: look at it, then stop or redirect it")
-    elif seen["state"] == "unsent_draft":
-        nxt.update(owner="me", action=f"a draft sits unsent in {h}'s input box: send or clear it, then greenlight dispatches")
-    elif seen["state"] == "waiting_for_user":
-        if ag["state"] == "done" and not ag.get("asking") and (q := ask_para(ag.get("said"))):
-            reply_asking(ag, q)  # the screen, not reply_ask, saw its reply ask: same ask, so the dashboard holds it too
-        ag["state"] = "waiting"  # stopped on a prompt: never idle, so nothing dispatches over it or cleans it up
-        nxt.update(owner="me", action=waiting_action(ag, f" in {h}"))
-        remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "")
+
+    # A completed message can corroborate a low-confidence idle prompt. Live shells take precedence.
+    idle = bool(seen and seen["state"] == "finished" and seen.get("idle_prompt")
+                and (state == "finished" or seen.get("idle_complete")) and not ag.get("shells"))
+    if mechanical:
+        _mechanical_step(ws, state, idle)
+    else:
+        _dispatch_step(ws, state, idle)
 
 
 def backfills_load():
