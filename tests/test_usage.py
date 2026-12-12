@@ -180,17 +180,17 @@ def test_two_credential_directories_are_read_independently(provider_home, monkey
     """Configured logins read their own token files; a missing Claude file cannot read the default Keychain login."""
     import greenlight
 
-    # These short sentinel values are synthetic; the HTTP call is intercepted below.
+    # Use each temporary directory name as a synthetic marker. No request leaves the test.
     roots = {name: [provider_home / f"{name}-{sub}" for sub in ("a", "b")] for name in ("claude", "codex")}
     for name, locations in roots.items():
         for sub, root in zip(("a", "b"), locations, strict=True):
             root.mkdir()
             if name == "claude":
                 (root / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
-                    "accessToken": f"fixture-claude-{sub}", "expiresAt": int((time.time() + 3600) * 1000)}}))
+                    "accessToken": root.name, "expiresAt": int((time.time() + 3600) * 1000)}}))
             else:
                 (root / "auth.json").write_text(json.dumps({"tokens": {
-                    "access_token": f"fixture-codex-{sub}", "account_id": f"fixture-account-{sub}"}}))
+                    "access_token": root.name, "account_id": f"fixture-account-{sub}"}}))
     monkeypatch.setitem(greenlight.CONFIG, "harnesses", {
         "claude": {"subscriptions": [{"id": sub, "config_dir": str(root)} for sub, root in zip(("a", "b"), roots["claude"], strict=True)]},
         "codex": {"subscriptions": [{"id": sub, "home": str(root)} for sub, root in zip(("a", "b"), roots["codex"], strict=True)]},
@@ -205,8 +205,7 @@ def test_two_credential_directories_are_read_independently(provider_home, monkey
     for name in ("claude", "codex"):
         for sub in ("a", "b"):
             assert usage.fetch(f"{name}#{sub}")["state"] == "ok"
-    assert tokens == ["Bearer fixture-claude-a", "Bearer fixture-claude-b",
-                      "Bearer fixture-codex-a", "Bearer fixture-codex-b"]
+    assert tokens == [f"Bearer {root.name}" for root in (*roots["claude"], *roots["codex"])]
     (roots["claude"][1] / ".credentials.json").unlink()
     monkeypatch.setattr(usage, "_keychain", lambda: pytest.fail("configured directory must not read default Keychain"))
     assert usage.fetch("claude#b")["state"] == "out"
