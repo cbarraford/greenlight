@@ -809,9 +809,11 @@ const fsSnap = (over = {}) => {  // plan-a needs you, plan-b works, plan-c is Ch
   return Object.assign(s, over);
 };
 const fsDrag = async (page, from) => {  // a pointer drag from an element onto the Full send box
-  const b = await page.locator(from).first().boundingBox(), t = await page.locator("#fsbox").boundingBox();
+  const b = await page.locator(from).first().boundingBox();
   await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2); await page.mouse.down();
   await page.mouse.move(b.x + b.width / 2 + 30, b.y + b.height / 2 + 30, {steps: 3});
+  assert.ok(await page.isVisible("#fsbox"), "Full send is a visible drop target during the drag");
+  const t = await page.locator("#fsbox").boundingBox();
   await page.mouse.move(t.x + t.width / 2, t.y + t.height / 2, {steps: 6});
 };
 test("full send: the bar reads Overview, List, Full send with its count; picking it sticks, and so does the palette's", async page => {
@@ -874,6 +876,14 @@ test("full send: dropping a hex on the box hands it to Chief and takes it off th
 });
 test("full send: a List row drops on the box too", async page => {
   await page.click("#bar .seg button:has-text('List')");
+  assert.equal(await page.isVisible("#fsbox"), false, "an idle drop target covered a row");
+  assert.ok(await page.isVisible("#bar .seg button[data-view=fullsend]"), "the toolbar always opens Full send");
+  assert.equal(await page.locator(".fsgap").count(), 0);
+  await fsDrag(page, ".lrow[data-name='plan-a']");
+  await page.keyboard.press("Escape");
+  await page.mouse.up();
+  assert.equal(await page.isVisible("#fsbox"), false);
+  assert.deepEqual(await posts(page, "fullsend"), []);
   await fsDrag(page, ".lrow[data-name='plan-a']");
   await page.mouse.up();
   assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-a"}]);
@@ -2894,6 +2904,29 @@ test("search: typos, partial and out-of-order words, initials; MR numbers exact;
   await page.evaluate(ps => mc.update({ts: 4, scanned: 4, pucks: ps}), CRASH_PS());
   assert.deepEqual(await found("Crashed"), ["boom"], "a state's name is that state");
   assert.deepEqual(page._errs, []);
+});
+
+test("search: bounded typo distance agrees with complete prefix distances including swaps and Unicode", async page => {
+  const mismatch = await page.evaluate(() => {
+    // Independent, deliberately unoptimized reference. No band or early exits.
+    function reference(a, b) {
+      const d = Array.from({length: a.length + 1}, (_, i) => Array.from({length: b.length + 1}, (_, j) => i + j));
+      for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) {
+        d[i][j] = Math.min(1 + d[i-1][j], 1 + d[i][j-1], d[i-1][j-1] + Number(a[i-1] !== b[j-1]));
+        if (i > 1 && j > 1 && a[i-1] === b[j-2] && a[i-2] === b[j-1])
+          d[i][j] = Math.min(d[i][j], 1 + d[i-2][j-2]);
+      }
+      return Math.min(...d[a.length].slice(1));
+    }
+    const words = ["abcd", "abc", "abcdef", "acbd", "abdc", "adbc", "serch", "search", "searchable",
+      "dashbord", "dashboards", "résumé", "resumé", "пример", "примре", "日本語検索", "日本語索検", "a"];
+    for (const a of words) for (const b of words) for (const max of [1, 2]) {
+      const expected = Math.min(max + 1, reference(a, b)), actual = prefixEdits(a, b, max);
+      if (actual !== expected) return {a, b, max, expected, actual};
+    }
+    return prefixEdits("dashbord", "dashboard" + "s".repeat(50000), 2) === 1 ? null : "long suffix";
+  });
+  assert.equal(mismatch, null);
 });
 
 test("search: the agents' Crashed chip lists the crashed only; typed words rank the cards", async page => {
