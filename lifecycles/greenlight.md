@@ -34,7 +34,7 @@ Options: `automerge`
 
 - `scripts/decide.py` or `scripts/harness.py` (tool-free calls): Run System One through the real Claude CLI without an API key against a local endpoint. Inspect the outgoing tool list even when a schema is requested. Require zero tools, accept text JSON and reject a StructuredOutput tool response.
 
-- `app/terminal.html` (preview requests or polling): Delay Verify routes or Capture until a reopened drawer has shown the previous finished run. Release the start and confirm the drawer fetches current status, follows the active run and offers Cancel without another reopen. Repeat with the status reply still in flight. Expand Result details for an earlier run through a poll and check that selecting different evidence starts collapsed.
+- `app/terminal.html` (preview requests or polling): Delay Verify routes or Capture until a reopened drawer has shown the previous finished run. Release the start and confirm the drawer fetches current status, follows the active run and offers Cancel without another reopen. Repeat with the status reply still in flight. Expand Result details for an earlier run through a poll and check that selecting different evidence starts collapsed. With two earlier runs, Tab to the second View evidence and View log in turn. Wait for a poll and press Enter. Check the full run ID and action, and confirm both disclosure summaries keep keyboard focus through polls.
 
 - `scripts/hook_setup.py` (Codex relay hook deadlines): Install and reinstall the hooks, then exercise a real permission hook during a cold Simulator boot under load. Confirm it reaches the stream without a hook timeout, and record both the hook deadline and delivery time.
 

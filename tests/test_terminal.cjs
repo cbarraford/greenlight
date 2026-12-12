@@ -3889,6 +3889,96 @@ test("Basement Apple preview drawer opens via toolbar button and ⌘⇧I, runs a
   assert.equal(cancel.id, active.run.id);
 });
 
+test("preview polling keeps Enter on the selected run and disclosure", async page => {
+  await page.evaluate(() => newTab("/w/fix-login"));
+  await page.click("#pvbtn");
+  const drawer = page.locator("#preview");
+  const history = drawer.locator(".pvhistory");
+  const old = {id:"11111111a", host:"test", target:"Chromium", action:"Verify routes", phase:"Finished", revision:"working", result:true};
+  const selected = {...old, id:"11111111b"};
+  const current = {op:"preview", path:"/w/fix-login", platform:"web", history:[old, selected],
+    run:{...old, id:"22222222", phase:"Checking routes", active:true, result:false}};
+  const message = async () => JSON.parse((await posts(page, "tree")).filter(m => m.op === "preview").pop().text);
+  let answered;
+  const reply = async (data = {}) => {
+    const request = await message();
+    answered = request.request;
+    await page.evaluate(o => term.tree(o), {...current, ...request, ...data});
+  };
+  const poll = async (target, data, after = target) => {
+    assert.ok(await target.evaluate(e => e === document.activeElement), "focused before poll");
+    await page.waitForFunction(last => JSON.parse(window.__posts.filter(m => m.op === "preview").pop().text).request > last, answered);
+    assert.equal((await message()).action, "status");
+    await reply(data);
+    assert.ok(await after.evaluate(e => e === document.activeElement), "still focused after poll");
+  };
+  await reply();
+  const summary = history.locator("summary");
+  await summary.focus();
+  await page.keyboard.press("Enter");
+  await poll(summary);
+  for (const [label, action, tabs] of [["View evidence", "result", 4], ["View log", "log", 3]]) {
+    const target = history.getByRole("button", {name:label}).last();
+    await summary.focus();
+    if (ENGINE === "webkit") await target.focus(); // macOS Tab skips buttons
+    else for (let i = 0; i < tabs; i++) await page.keyboard.press("Tab");
+    if (action === "log") {
+      // Scroll away from the focused row to read the previous result.
+      await drawer.locator(".pvb").evaluate(e => { e.scrollTop = 0 });
+      assert.ok(await target.evaluate(e => e.getBoundingClientRect().top > innerHeight));
+    }
+    await poll(target);
+    if (action === "log") assert.equal(await drawer.locator(".pvb").evaluate(e => e.scrollTop), 0);
+    await page.keyboard.press("Enter");
+    const request = await message();
+    assert.equal(request.action, action);
+    assert.equal(request.id, selected.id);
+    await reply({detail_id:selected.id, detail:"Output\n".repeat(80), report:action === "result" ? "Report" : null});
+    if (action === "result") {
+      const details = drawer.locator(".pvreport summary");
+      await details.focus();
+      await page.keyboard.press("Enter");
+      await poll(details);
+      await page.keyboard.press("Enter");
+      assert.ok(await drawer.getByText("Report", {exact:true}).isHidden());
+    }
+  }
+
+  // A second window starts a new run before the next poll.
+  await summary.click();
+  const log = drawer.getByRole("button", {name:"View log"}).first();
+  await log.focus();
+  const body = drawer.locator(".pvb");
+  await body.evaluate(e => { e.scrollTop = e.scrollHeight });
+  const reading = await body.evaluate(e => e.scrollTop);
+  assert.ok(reading > 0);
+  const replacement = {...current.run, id:"44444444"};
+  await poll(log, {run:replacement, history:[{...current.run, active:false}, old, selected]},
+    history.getByRole("button", {name:"View log"}).first());
+  assert.equal(await body.evaluate(e => e.scrollTop), reading);
+  await page.keyboard.press("Enter");
+  assert.equal((await message()).action, "log");
+  assert.equal((await message()).id, current.run.id);
+});
+
+test("preview scroll and history stay in their workspace", async page => {
+  const body = page.locator("#preview .pvb");
+  const open = name => page.locator("#tree .ws").filter({hasText:name}).first().click();
+  const run = {id:"12345678", action:"Verify routes", revision:"working", phase:"Failed", error:"Long error ".repeat(500)};
+  const reply = path => page.evaluate(o => term.tree(o),
+    {op:"preview", action:"status", path, platform:"web", run, history:[{...run, id:"87654321"}]});
+  await open("fix-login");
+  await page.click("#pvbtn");
+  await reply("/w/fix-login");
+  await open("sidebar");
+  await reply("/w/sidebar");
+  await body.getByText("Earlier runs").click();
+  assert.ok(await body.evaluate(e => e.scrollTop > 0));
+  await open("fix-login");
+  assert.equal(await body.evaluate(e => e.scrollTop), 0);
+  assert.equal(await body.locator(".pvhistory").evaluate(e => e.open), false);
+});
+
 test("preview reconciles a late start after reopening and keeps the selected evidence expanded", async page => {
   await page.evaluate(() => newTab("/w/fix-login"));
   await page.click("#pvbtn");

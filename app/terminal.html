@@ -3024,23 +3024,31 @@ function togglePreview(force){
   if (cur) refit(cur);
 }
 function renderPreview(o){
-  const sameEvidence = o.detail_id && o.detail_id === pvData?.detail_id && o.path === pvData.path;
+  const sameWorkspace = o.path === pvData?.path;
+  const sameEvidence = sameWorkspace && o.detail_id && o.detail_id === pvData?.detail_id;
   pvData = o;
   if (o.run) pvKnown.set(o.path, {...o, detail:null, report:null, shots:[]});
   const box = $("preview"); if (!pvOpen) return;
-  const focus = box.contains(document.activeElement) ? document.activeElement.textContent : null;
+  // Repeated labels in history must never redirect Enter to another run.
+  const focus = sameWorkspace && box.contains(document.activeElement) && document.activeElement.dataset.pvFocus;
+  let restore;
+  function keyed(control, action, id = ""){
+    control.dataset.pvFocus = JSON.stringify([action, id]);
+    if (control.dataset.pvFocus === focus) restore = control;
+    return control;
+  }
   const scroll = box.querySelector(".pvb")?.scrollTop || 0;
-  const expanded = box.querySelector(".pvhistory")?.open;
+  const expanded = sameWorkspace && box.querySelector(".pvhistory")?.open;
   const reportOpen = sameEvidence && box.querySelector(".pvreport")?.open;
   box.innerHTML = "";
   const platLabel = o.platform === "ios" ? "iOS" : o.platform === "macos" ? "macOS" : o.platform === "web" ? "Web" : "Preview";
   const hd = el("div", "pvh", `<b>${esc(o.scheme || wsName(o.path || curWs))}</b><span class="tag">${esc(platLabel)}</span>`);
-  hd.append(iconBtn("", I.x(14), "Close preview  ⌘⇧I", () => togglePreview(false), "Close preview"));
+  hd.append(keyed(iconBtn("", I.x(14), "Close preview  ⌘⇧I", () => togglePreview(false), "Close preview"), "close"));
   box.append(hd);
   const acts = el("div", "pva");
-  const addAct = (label, ic, fn, dis = false) => {
+  const addAct = (label, ic, fn, dis = false, id = "") => {
     const b = el("button", "", `${ico(ic, 14)}<span>${esc(label)}</span>`);
-    b.type = "button"; b.disabled = pvBusy || dis; b.onclick = fn; acts.append(b);
+    b.type = "button"; b.disabled = pvBusy || dis; b.onclick = fn; acts.append(keyed(b, label, id));
   };
   const active = !!o.run?.active;
   const isApple = o.platform === "ios" || o.platform === "macos";
@@ -3057,7 +3065,7 @@ function renderPreview(o){
     }
   } else addAct("Refresh", "refresh", () => previewAction("status"));
   if (!o.unknown && active && o.run.phase !== "Stopping temporary preview") addAct(o.run.canceling ? "Canceling…" : "Cancel verification", "stop",
-    () => previewAction("cancel", {id:o.run.id}), o.run.canceling);
+    () => previewAction("cancel", {id:o.run.id}), o.run.canceling, o.run.id);
   if (!o.unknown && (isApple || o.platform === "web")) addAct("Stop preview", "stop", () => previewAction("stop", {platform:o.platform}));
   box.append(acts);
   const bd = el("div", "pvb");
@@ -3073,7 +3081,7 @@ function renderPreview(o){
       const link = el("button", "", action === "log" ? "View log" : "View evidence");
       link.disabled = pvBusy || o.unknown;
       link.onclick = () => previewAction(action, {id:run.id});
-      links.append(link);
+      links.append(keyed(link, action, run.id));
     }
     parent.append(links);
   }
@@ -3107,19 +3115,24 @@ function renderPreview(o){
   if (o.report) {
     const report = el("details", "pvreport");
     report.open = !!reportOpen;
-    report.append(el("summary", "", "Result details"), el("pre", "", esc(o.report)));
+    report.append(keyed(el("summary", "", "Result details"), "report", o.detail_id), el("pre", "", esc(o.report)));
     bd.append(report);
   }
   if (o.history?.length) {
     const history = el("details", "pvhistory");
     history.open = !!expanded;
-    history.append(el("summary", "", "Earlier runs"));
+    history.append(keyed(el("summary", "", "Earlier runs"), "history"));
     for (const run of o.history) showRun(history, run);
     bd.append(history);
   }
   box.append(bd);
-  if (!o.detail || o.action === "status") bd.scrollTop = scroll;
-  if (focus) Array.from(box.querySelectorAll("button")).find(b => b.textContent === focus && !b.disabled)?.focus({preventScroll:true});
+  if (restore && !restore.disabled) {
+    // Another window may have started a new run since the last poll.
+    const history = restore.matches("button") && restore.closest(".pvhistory");
+    if (history) history.open = true;
+    restore.focus({preventScroll:true});
+  }
+  if (sameWorkspace && (!o.detail || o.action === "status")) bd.scrollTop = scroll;
 }
 
 // the sidebar: Local, then each project's workspaces (from every installed ADE), each with its open terminals under it
