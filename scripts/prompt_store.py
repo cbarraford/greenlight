@@ -90,6 +90,11 @@ def move_launch(r, pick, default=None, order=None, defer_agent=None):
         ordered = sorted(chain[1:] if pick else chain,
                          key=lambda item: (item[0] == defer_agent, ranks.get(item[0], len(ranks))))
         chain = [chain[0], *ordered] if pick else ordered  # a saved pick leads; after its limit the builder is last
+    if order:  # only Verify supplies an ordered list
+        import fullsend  # noqa: PLC0415
+        chain = fullsend.verifier_candidates(r, chain)
+        if not chain:
+            return "", [], False
     ready, _ = harness.order_by_availability(chain)
     agent, model, effort = (ready or chain)[0]
     return agent, harness.interactive(agent, None, cwd=r.get("path"), model=model, effort=effort)[1:], bool(ready)
