@@ -1102,6 +1102,16 @@ def test_kill_during_popen_cuts_the_app_it_returns(tmp_path, monkeypatch):
     sess._log.close()
 
 
+def test_driver_retries_interrupted_process_tree_snapshot():
+    """A second SIGTERM can hit the driver's ps before it lists a detached writer."""
+    import run_py_tests
+
+    interrupted = subprocess.CompletedProcess(["ps"], -uitest.signal.SIGTERM, stdout="4242 1\n")
+    complete = subprocess.CompletedProcess(["ps"], 0, stdout="4242 1\n4243 4242\n4244 4243\n")
+    with mock.patch.object(run_py_tests.subprocess, "run", side_effect=[interrupted, complete]):
+        assert run_py_tests._tree(4242) == [4242, 4243, 4244]
+
+
 def test_cut_survives_a_worker_clearing_proc_mid_tree(monkeypatch):
     """bughunt: a worker's _quit sets proc to None while the main thread's handler waits on _tree's ps; _cut must
     still kill the app it saw and remove the tempdir, never raise out of the handler."""
