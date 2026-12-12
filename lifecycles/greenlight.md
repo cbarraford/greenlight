@@ -42,6 +42,7 @@ Options: `automerge`
 - `scripts/chat.py`, `scripts/chat_norm.py` or Chief approval controls: Force a provider fallback and a denied command with an empty failed step and a summary missing the command. Check the exact command survives and ambiguous steps stay blocked. Switch providers, then cap the issuer and try both chat and Decision Queue. Neither attempt should run anything or lose the card. Reset the quota and approve once, then confirm replay fails. Count provider launches when a denial arrives with no reply text and when the approved turn hits a rate limit. Each should launch once. Reject an approval with an interrupted question pending and check the next turn still warns about it.
 
 - `scripts/decide.py` or `scripts/harness.py` (tool-free calls): Run System One through the real Claude CLI without an API key against a local endpoint. Inspect the outgoing tool list even when a schema is requested. Require zero tools, accept text JSON and reject a StructuredOutput tool response.
+- When `scripts/harness.py`, `scripts/auto.py` or `scripts/orchestrate.py` changes agent eligibility or defaults, run dispatch and fallback tests with no installed agents or credentials. Confirm simulated launches and exact logs depend only on the test fixtures.
 
 - `scripts/agent_hook.py` or hook registrations changed — Run the registered commands and exercise the changed handlers from the tracked module. After `make coverage`, run `diff-cover coverage.xml --compare-branch=origin/main --fail-under=80` because tests on copied scripts can leave the source uncovered.
 
