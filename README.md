@@ -396,6 +396,14 @@ for t in tests/test_*.py; do python3 "$t" || echo "FAIL $t"; done   # test_chat.
 node tests/test_dashboard.cjs; node tests/test_terminal.cjs; node tests/test_stage.cjs       # need playwright-core and Chrome
 ```
 
+### Prioritize native Mac checks
+
+Apply the `ci-priority` label to a same-repository PR **before the next push**. That run can request a Mac immediately. Adding the label alone leaves existing runs in place. An active test always finishes its turn, and GitHub chooses among jobs already submitted to the runner.
+
+Ordinary PRs wait in a [GitHub concurrency queue](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency) with up to 100 pending jobs. Only the first uses a hosted Linux runner to check capacity every 15 seconds. It counts queued and running native checks on the 100 most recent open same-repository PRs. After three consecutive API errors or an hour of waiting, it submits the native job normally. Forks, main pushes and hosted Swift checks keep their existing routes.
+
+The dispatcher assumes one Mac. Set the Actions repository variable `NATIVE_MAC_SLOTS` to the number of available native runners when adding capacity.
+
 ## Contributing & license
 
 Greenlight is early and moves fast. See [CONTRIBUTING.md](CONTRIBUTING.md), and report security problems privately per [SECURITY.md](SECURITY.md). MIT licensed, see [LICENSE](LICENSE).
