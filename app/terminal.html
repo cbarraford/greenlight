@@ -89,6 +89,11 @@ body.noside:not(.sliding) #side,body.noside:not(.sliding) #sdv{display:none}  /*
 .ws .wy{flex-shrink:0;max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dim);font-size:var(--fs-lbl)}
 .br{display:flex;align-items:center;gap:4px;flex:1;min-width:0;font:400 var(--fs-cap)/14px var(--mono)}
 .br span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.l2:has(.ws-host),.ws-host ~ .chips{gap:4px}
+.ws-host{display:flex;align-items:center;gap:4px;max-width:45%;min-width:12px;font-weight:500}
+.ws-host span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ws-host + .br{container-type:inline-size}
+@container (max-width:36px){.ws-host + .br > *{visibility:hidden}}
 .chips{display:flex;align-items:center;gap:8px;flex-shrink:0;font-variant-numeric:tabular-nums} .chip{display:flex;align-items:center;gap:2px;color:var(--dim)} .chip.k-r{color:var(--r)} .chip:first-child{order:1}  /* the MR ref ends every row: one column */
 /* the status pill (§10.5): tint, glyph, label; neutral states are element.rest */
 .badge{display:flex;align-items:center;gap:4px;flex-shrink:0;height:20px;padding:0 6px;box-sizing:border-box;border-radius:var(--r-full);background:var(--tn-bg,var(--fill));color:var(--tn,var(--dim));font:500 var(--fs-cap)/14px var(--font);white-space:nowrap}
@@ -3034,6 +3039,8 @@ function renderPreview(o){
 
 // the sidebar: Local, then each project's workspaces (from every installed ADE), each with its open terminals under it
 const wsInfo = ws => treesByPath.get(ws);
+const branchKey = w => w.project + "\0" + w.branch;
+const sharedBranches = new Set();
 const HOST = q.get("host") || "local";  // GREENLIGHT_HOST: shells (and the home group) live there, over ssh
 // the Hosts rows: "" is GREENLIGHT_HOST's home (where workspaces live), "@name" another host's home (~/.ssh/config, from the app)
 const hostOf = ws => ws?.[0] === "@" ? ws.slice(1) : HOST;
@@ -3430,7 +3437,15 @@ function renderSide(){
     if (wsTabsFast(ws).some(x => x !== cur && paneOf(x).some(p => p.bell))) l1.insertAdjacentHTML("beforeend", I.bell(12));
     l1.append(iconBtn("ib", I.plus(13), "New set of tabs here", () => newTab(ws, undefined, true)));
     r.append(l1);
-    if (w?.branch || w?.mr) r.append(el("span", "l2", `<span class="br">${w.branch ? g16(G.branch) + `<span>${esc(w.branch)}</span>` : ""}</span><span class="chips">${w.mr ? chips(w.mr, w) : ""}</span>`));
+    if (w?.branch || w?.mr) {
+      const meta = el("span", "l2", `<span class="br">${w.branch ? g16(G.branch) + `<span>${esc(w.branch)}</span>` : ""}</span><span class="chips">${w.mr ? chips(w.mr, w) : ""}</span>`);
+      if (w._runHost && sharedBranches.has(branchKey(w))) {
+        const local = w._runHost === "local", name = local ? "Mac" : w._runHost;
+        const host = el("span", "ws-host", g16(local ? "laptop" : "server") + `<span>${esc(name)}</span>`);
+        host.title = name; meta.prepend(host);
+      }
+      r.append(meta);
+    }
     if (w?.ade) r._ws = ws;
     r.onclick = () => openWs(ws); r.oncontextmenu = e => { e.preventDefault(); wsMenu(e, ws, w) };
     if ((!ws || ws[0] === "@") && hostOf(ws) === "local") r.ondblclick = e => { if (!e.target.closest(".ib")) renameLocal() };
@@ -5251,7 +5266,15 @@ window.term = {
     }
     lastWsRev = rev;
     trees = o?.trees || [];
-    treesByPath = new Map(); for (const w of trees) treesByPath.set(w.path, w);
+    treesByPath = new Map(); sharedBranches.clear();
+    const firstHost = new Map();
+    for (const w of trees) {
+      treesByPath.set(w.path, w);
+      if (!w.project || !w.branch || !w._runHost) continue;
+      const key = branchKey(w);
+      if (!firstHost.has(key)) firstHost.set(key, w._runHost);
+      else if (firstHost.get(key) !== w._runHost) sharedBranches.add(key);
+    }
     if (Array.isArray(o?.agents) && o.agents[0]) defAgent = normAgent(o.agents[0]); treesIn = true; listOk = o?.listOk !== false; hostsPending = o?.hostsPending === true; trees.forEach(w => treesSeen.add(w.path)); refreshing(false); dropGone();
     const was = JSON.stringify(acctCfg); merge(); if (!hostsPending) openWaiting(); firstShell();  // a host's first trees still out: the 5 s fallback
     if (JSON.stringify(acctCfg) !== was) { paint(); save() }

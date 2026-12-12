@@ -713,7 +713,7 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
 - **Jump field:** §10.4 search.
 - **Sections and rows:** §10.8. A workspace row has two lines:
   1. agent glyph · name `strong` · status pill or "waiting on …" in `fg.muted`;
-  2. branch (mono `caption`) · MR ref, CI, threads and conflict glyphs.
+  2. host glyph and name (only when the same repo and branch appear on multiple hosts) · branch (mono `caption`) · MR ref, CI, threads and conflict glyphs. When space is tight, hide the branch preview first.
 
   A status shows once: when the pill says what the agent glyph would, the glyph is the quiet ring. A project's workspaces sit 16 in from its header, and only the open terminal's row is selected.
   A workspace row is one height with a pill or without, and its MR ref ends the line, so the refs make one column. CI that hasn't started is the queued glyph, never the working one.
