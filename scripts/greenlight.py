@@ -4838,6 +4838,20 @@ def stuck_moot(key, rec, row, card):
         if not fullsend.is_member(row) or not orchestrate.fresh_verifier(row):
             return "no longer awaiting Full send verification"
         return "independent verifier configured" if orchestrate.route_order(row, card) else ""
+    ag = row.get("agent") or {}
+    screen = ag.get("screen")
+    screen = screen if isinstance(screen, dict) else {}
+    prob = screen.get("prob")
+    working = "an agent is working on it again" if (  # asked only while its agent sat idle: someone set it going again
+        ag.get("state") == "working" and screen.get("state") == "working" and isinstance(prob, int | float) and prob >= SURE) else ""
+    if ":publish@" in key:  # about one commit in one state; once answered, only a change of either lets it be asked again
+        if working and not rec.get("answered"):
+            return working
+        import fullsend  # noqa: PLC0415
+        import local_gates  # noqa: PLC0415
+        if (status := fullsend.relation(row)) in ("", "unknown"):
+            return ""
+        return "" if key.startswith(fullsend.hold_key(row, local_gates.head_sha(row["path"]), status)) else "its local work changed"
     moved = ""
     if mr.get("sha"):
         fork_sig, _ = _asked_fork(card, key)
@@ -4850,12 +4864,8 @@ def stuck_moot(key, rec, row, card):
         return moved if "new head" in moved else ""
     if moved:
         return moved
-    ag = row.get("agent") or {}
-    screen = ag.get("screen")
-    screen = screen if isinstance(screen, dict) else {}
-    prob = screen.get("prob")
-    if ag.get("state") == "working" and screen.get("state") == "working" and isinstance(prob, (int, float)) and prob >= SURE:
-        return "an agent is working on it again"  # asked only while its agent sat idle: someone set it going again
+    if working:
+        return working
     if any(isinstance(d, dict) and not d.get("pending") and _is_num(d.get("ts")) and d["ts"] > since for d in card.get("dispatches") or []):
         return "dispatched again since it was asked"
     return ""

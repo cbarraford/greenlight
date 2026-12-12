@@ -3871,6 +3871,7 @@ function answerBox(p, onPage){
 }
 /* greenlight's question about this workspace (a bell ping that names it): its options, or a reply field; answering = answering in the bell */
 function pingBox(q){
+  const t = String(q.text || "").trim(), [head, ...more] = (t.length > 2400 ? t.slice(0, 2399) + "…" : t).split("\n");  // not short(): it folds the lines away
   const st = ui.pingAns[q.id] ||= {draft: ""}, opts = arr(q.options), others = arr(q.ws).filter(n => n !== ui.page.name), go = t => {
     if (st.sending || !String(t).trim()) return;
     st.sending = true; st.sentText = t; post({cmd: "answerPing", id: q.id, text: t}); render();
@@ -3881,7 +3882,7 @@ function pingBox(q){
       h("span", {style:`color:${ink("--orange")};display:flex`}, bellSvg(15, true)),
       h("button", {class:"btn ico", "aria-label":"Dismiss", title:"Dismiss without answering", disabled: st.sending,
         onclick: () => { st.sending = true; st.sentText = "(dismissed)"; post({cmd: "answerPing", id: q.id, text: "-", dismiss: true}); render() }}, icon("close"))),
-    h("p", {class:"aq"}, short(q.text, 1600)),
+    h("p", {class:"aq"}, head), more.length ? h("p", {class:"aq afq"}, more.join("\n").trim()) : null,  // the question leads; what happened and why reads under it
     opts.length ? h("div", {class:"pchips", role:"group", "aria-label":"Answers"}, opts.map((o, i) =>
       h("button", {class: i ? "" : "first", disabled: st.sending, onclick: () => go(o)}, o))) : null,
     opts.length ? null : h("form", {class:"areply", onsubmit: e => { e.preventDefault(); go(st.draft) }},

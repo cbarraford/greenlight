@@ -2904,8 +2904,14 @@ def _act_fork_ask_user(r, name, a, key, ref, v, expected):
     if not set_fork(key, a["sig"], v | {"ping_key": ping_key}, expected):
         return [f"left {name}: card changed before asking; retry from current situation"]
     nonagent = r["next"]["owner"] != "agent"
+    said = ""
+    if v.get("human_only"):  # only you read this one: a model answering for you keeps judging on the facts alone
+        import dash  # noqa: PLC0415
+        with contextlib.suppress(Exception):
+            said = dash.last_said(r["path"])
     sent_ping = greenlight.ping(
         f"{name}: {a['why']}. Next step: {r['next']['action'][:200]} {url}"
+        + (f"\n\nIts agent's last message:\n{said}\n" if said else "")
         + ("" if nonagent else "\nShould Greenlight send another agent to retry this step or leave it paused?")
         + ("\nOptions: continue | leave it" if nonagent else "\nOptions: dispatch again | leave it"),
         key=ping_key, ws=[r["id"]], kind="agent-stuck", **({"ask": True} if v.get("human_only") else {}),
@@ -2916,7 +2922,8 @@ def _act_fork_ask_user(r, name, a, key, ref, v, expected):
         v = v | {"auto_id": sent_ping["id"]}
     if any(d.get("sig") == (a.get("pending_sig") or a["sig"]) and d.get("pending") for d in card["dispatches"]):
         mark_interrupted(r, a.get("pending_sig") or a["sig"])
-    greenlight.note(name, f"{ref} stuck: {a['why']} → asked the user (orchestrator)")
+    by_chief = sent_ping.get("auto") if isinstance(sent_ping, dict) else None
+    greenlight.note(name, f"{ref} stuck: {a['why']} → {f'Chief answered: {by_chief}' if by_chief else 'asked the user'} (orchestrator)")
     set_fork(key, a["sig"], v | {"done": True, "ping_key": ping_key, "awaiting_nonagent": nonagent}, expected)
     return [f"asked about {name}: {a['why']}"]
 
@@ -3012,12 +3019,34 @@ def _recover_local(r, card):
     head = local_gates.head_sha(r["path"])
     target = (local_gates._git(r["path"], "rev-parse", "--verify", f"refs/remotes/origin/{mr.get('target_branch')}") or "").strip()
     token = f"publish@{head}:{mr['sha']}:{target}"
-    if head and may_push(r) and not any(d.get("sig") == token for d in card["dispatches"]):
-        if status == "ahead":
-            return {"do": "dispatch", "sig": token, "publish": head, "fast_forward": True}
-        if status == "diverged" and fullsend.rebase_matches(r, head, target):
-            return {"do": "dispatch", "sig": token, "publish": head}
-    return {"do": "skip", "why": f"Local work is {status}. Inspect it before publishing or retrying.", "local_hold": token}
+    sent = [d for d in card["dispatches"] if d.get("sig") == token]
+    if sent and time.time() - sent[0].get("ts", 0) < 120:
+        return {"do": "skip", "why": "recent push still settling"}
+    tried, ok = len(sent), bool(head) and may_push(r) and not held(r)
+    if ok and status == "ahead" and not tried:
+        return {"do": "dispatch", "sig": token, "publish": head, "fast_forward": True}
+    key = fullsend.hold_key(r, head, status) + (f":{tried}" if tried else "")  # each push that didn't land is asked about afresh
+    yes = fullsend.push_approval(r, head) if status == "diverged" else None
+    if ok and status == "diverged" and (yes["key"] == key if yes else not tried) and fullsend.rebase_matches(r, head, target):
+        return {"do": "dispatch", "sig": token, "publish": head}
+    return {"do": "skip", "why": LOCAL_HOLDS[status], "local_hold": key, "hold": {"status": status, "head": head, "tried": tried}}
+
+
+LOCAL_HOLDS = {"diverged": "Push the local branch? It and the PR have diverged", "ahead": "Push the commits made here? The PR doesn't have them yet", "dirty": "Commit or undo the uncommitted changes in its worktree",
+               "rebase": "Finish or abort the rebase left halfway"}
+
+
+def _ask_local_hold(r, a):
+    """One question per commit and state; an older one about this workspace's local work closes with it."""
+    open_keys = greenlight.pinged()
+    if a["local_hold"] in open_keys or (r.get("agent") or {}).get("state") == "working":  # mid-work its tree is its own business
+        return
+    blocked = "The goal says hold." if held(r) else "" if may_push(r) else "This repo's Auto-run is set to stop before a push."
+    text = fullsend.hold_question(r, a["hold"]["status"], a["hold"]["head"], a["hold"]["tried"], blocked)
+    for old in [k for k in open_keys if k.startswith(f"@stuck:{r['card']}:publish@")]:
+        greenlight.resolve(old, "its local work changed")
+    greenlight.ping(text, key=a["local_hold"], ws=[r["id"]], kind="agent-stuck", ask=True)
+    diag.event("guard", guard="recovery", did="ask")
 
 
 def _prepare_verified_turn(r, name, key, ref, v):
@@ -3281,10 +3310,7 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
         return _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers)
     if a["do"] in ("skip", "fork"):
         if a.get("local_hold"):
-            ping_key = f"@stuck:{key}:{a['local_hold']}"
-            if ping_key not in greenlight.pinged():
-                greenlight.ping(f"{name}: {a['why']}", key=ping_key, ws=[r["id"]], kind="agent-stuck", ask=True)
-                diag.event("guard", guard="recovery", did="ask")
+            _ask_local_hold(r, a)
         if a.get("recheck_at"):
             fullsend.wake(r, a["recheck_at"])
         return [f"left {name}: {a.get('why')}"]

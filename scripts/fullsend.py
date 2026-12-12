@@ -326,6 +326,12 @@ def _git_rebase_matches(row, sha, target_oid):
 
 
 def rebase_matches(row, sha, target_oid):
+    """Whether `sha` may replace the PR's head: history Full send can prove (its recorded rebase, or Git's rebase trail back to
+    the PR head), or the commit you said to push."""
+    return bool(sha and target_oid and (_proven(row, sha, target_oid) or push_approval(row, sha)))
+
+
+def _proven(row, sha, target_oid):
     member_entry = entry(row)
     if member_entry and "rebase" not in member_entry:
         return _git_rebase_matches(row, sha, target_oid)
@@ -340,6 +346,85 @@ def rebase_matches(row, sha, target_oid):
         if local_gates._git(row["path"], "merge-base", "--is-ancestor", onto, target_oid) is None:
             return False
     return result == sha or _trace_branch(row["path"], _branch(row), sha, result)
+
+
+PUSH_IT, LEAVE_IT = "Push it", "Leave it"
+
+
+def hold_key(row, head, status):
+    """The key of the question about local work that can't go out by itself: this commit, over this PR head, in this state."""
+    return f"@stuck:{row.get('card')}:publish@{head}:{(row.get('mr') or {}).get('sha')}:{status}"
+
+
+def push_approval(row, sha):
+    """Your "Push it" for exactly this commit over this PR head, given during this hand-off, or None. Your newest answer
+    decides: a question still open takes nothing back, since the push you approved may be running behind it."""
+    import decisions  # noqa: PLC0415
+    m, mr, prefix = entry(row), row.get("mr") or {}, hold_key(row, sha, "diverged")
+    if not m or not sha or not mr.get("sha"):
+        return None
+    rec = next((d for d in reversed(decisions.load()) if d.get("answer") is not None and str(d.get("key") or "").startswith(prefix)), None)
+    said = " ".join(str((rec or {}).get("answer") or "").split()).lower()
+    ok = (rec and said == PUSH_IT.lower() and PUSH_IT in (rec.get("options") or []) and rec.get("answer_via") in decisions.REPLY and (rec.get("answered") or 0) >= (m.get("since") or 0)
+          and (rec.get("worktree_id"), rec.get("goal"), rec.get("target_branch")) == (row.get("id"), row.get("goal"), mr.get("target_branch")))
+    return rec if ok else None
+
+
+def _push_reason(row, head, tried, blocked):
+    """Why Full send doesn't push this by itself, in a sentence."""
+    record = (entry(row) or {}).get("rebase") or {}
+    if blocked:
+        return blocked
+    if tried:
+        return "An agent was already sent to push this and the PR hasn't changed."
+    if not record.get("result") or record.get("identity") != rebase_identity(row):
+        return ("Full send pushes a rewritten branch by itself only when it can prove the rewrite: its own record of the rebase, "
+                "or Git's rebase history back to the PR's head. Neither covers this one.")
+    if record["result"] != head:
+        return "Commits were added after the rebase Full send recorded, so the record no longer covers this branch."
+    return f"{(row.get('mr') or {}).get('target_branch')} moved after the rebase Full send recorded."
+
+
+def _listed(lines, n=5):
+    return "".join(f"\n- {x[:120]}" for x in lines[:n]) + (f"\n- and {len(lines) - n} more" if len(lines) > n else "")
+
+
+def hold_question(row, status, head, tried=0, blocked=""):
+    """The question about local work Full send can't send out: what happened, why it's yours, what its agent said, and
+    answers that do something. `blocked`: a hold or an Auto-run setting that stops Greenlight pushing even with your yes."""
+    import dash  # noqa: PLC0415
+    import local_gates  # noqa: PLC0415
+    git = lambda *a: [x for x in (local_gates._git(row["path"], *a) or "").splitlines() if x.strip()]  # noqa: E731
+    mr, name = row.get("mr") or {}, row["name"]
+    ref, sha, target = mr.get("ref") or f"#{mr.get('iid')}", mr.get("sha") or "", f"refs/remotes/origin/{mr.get('target_branch')}"
+    if status == "diverged":
+        mine = git("log", "--format=%s", f"{target}..{head}")
+        gone = git("log", "--format=%s", "--no-merges", "--cherry-pick", "--right-only", f"{head}...{sha}", f"^{target}")
+        parts = [f"{name}: replace the commits on {ref} with the local branch?",
+                 f"The branch was rewritten here, usually by a rebase, and isn't pushed. {ref} and its CI still show the old commits "
+                 f"({sha[:8]}); the local branch is {head[:8]}, {len(mine)} commit{'' if len(mine) == 1 else 's'} on top of {mr.get('target_branch')}.",
+                 "Why you: " + _push_reason(row, head, tried, blocked)
+                 + ("" if blocked else f" “{PUSH_IT}” has Greenlight send an agent to run the checks and the audit on {head[:8]}, then push it."),
+                 f"On {ref} but changed or dropped here:{_listed(gone)}" if gone else f"Every commit on {ref} is also here, unchanged."]
+        options = f"I'll push it myself | {LEAVE_IT}" if blocked else f"{PUSH_IT} | {LEAVE_IT}"
+    elif status == "ahead":
+        mine = git("log", "--format=%s", f"{sha}..{head}")
+        parts = [f"{name}: push the commits made here to {ref}?",
+                 f"{ref} doesn't have them yet:{_listed(mine)}", "Why you: " + (blocked or "Full send's push of them didn't land.")]
+        options = f"I'll push them myself | {LEAVE_IT}"
+    elif status == "dirty":
+        files = [x[3:] for x in git("status", "--porcelain")]
+        parts = [f"{name}: commit or undo the changes left in its worktree?",
+                 f"{ref} can't move: Greenlight won't push, or send another agent, over uncommitted changes.{_listed(files)}"]
+        options = f"I'll commit or undo them | {LEAVE_IT}"
+    else:
+        parts = [f"{name}: finish or abort the rebase left halfway?", f"{ref} can't move until the rebase in its worktree is finished or aborted."]
+        options = f"I'll finish it | {LEAVE_IT}"
+    said = ""
+    with contextlib.suppress(Exception):  # an unreadable transcript costs the quote, never the question
+        said = dash.last_said(row["path"])
+    parts += [f"Its agent's last message:\n{said}" if said else "", mr.get("web_url") or ""]
+    return "\n\n".join(p for p in parts if p) + f"\nOptions: {options}"
 
 
 def _save_rebase(row, record):

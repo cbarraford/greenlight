@@ -4972,6 +4972,15 @@ test("workspace page pingBox (option click, free-text submit, dismiss, double-su
   assert.equal(sent1.length, 1);
   assert.deepEqual(sent1[0], {cmd: "answerPing", id: "p1", text: "Yes"});
   assert.equal(await page.isDisabled(".needs .pchips button:text-is('Hold')"), true, "double-submit guard disables options while sending");
+  // Full send's question about local work: the question leads, what happened reads under it, and its buttons answer it
+  await page.evaluate(ts => {
+    window.mc.bell(1, false, [{id: "p4", text: "plan-a: replace the commits on #7 with the local branch?\n\nWhy you: no record of this rebase.\n\nIts agent's last message:\nWaiting to push.",
+      options: ["Push it", "Leave it"], ts, ws: ["plan-a"]}]);
+  }, nowSec);
+  assert.deepEqual(await page.$$eval(".needs .abox:has(.pchips button.first) .aq", ps => ps.filter(p => !/Which one/.test(p.textContent)).map(p => [p.textContent, getComputedStyle(p).fontWeight])),
+    [["plan-a: replace the commits on #7 with the local branch?", "600"], ["Why you: no record of this rebase.\n\nIts agent's last message:\nWaiting to push.", "400"]]);
+  await page.click(".needs .pchips button:text-is('Push it')");
+  assert.deepEqual(await page.evaluate(() => window.__posts.filter(m => m.cmd === "answerPing" && m.id === "p4")), [{cmd: "answerPing", id: "p4", text: "Push it"}]);
   // Dismiss button on a second ping
   await page.evaluate(ts => {
     window.mc.bell(1, false, [{id: "p2", text: "Provide release note", options: [], ts, ws: ["plan-a"]}]);

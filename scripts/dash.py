@@ -3281,6 +3281,20 @@ def transcript_files(path):
     return [(f, kind) for _, f, kind in sorted(fs, key=lambda x: x[0], reverse=True)[:40]]
 
 
+def last_said(path, limit=700):
+    """The end of the last reply of the newest agent session in `path`, as plain text: whole paragraphs where they fit.
+    ponytail: the newest file, so a review the agent started wins while it's the last to write."""
+    for f, kind in transcript_files(path)[:1]:
+        said = next((t for role, t, _ in reversed(_entries_with_ts(f, kind)) if role == "assistant"), "")
+        said = re.sub(r"\[([^\]\n]+)\]\([^)\s]+\)", r"\1", re.sub(r"```\w*|\*\*|`", "", said))  # a link reads as its text
+        paras = [p.strip() for p in re.split(r"\n\s*\n", re.sub(r"\s*\bNext: none\.?\s*$", "", said, flags=re.I)) if p.strip()]
+        out = paras.pop() if paras else ""
+        while paras and len(out) + len(paras[-1]) + 2 <= limit:
+            out = paras.pop() + "\n\n" + out
+        return out if len(out) <= limit else "…" + out[-(limit - 1):]
+    return ""
+
+
 RECENT = 300  # seconds
 
 
