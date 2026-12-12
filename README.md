@@ -1,7 +1,7 @@
 # Greenlight
 
-**An agent manager for coding-agent workspaces.** Run a dozen Claude Code, Codex, Gemini, opencode or pi agents in
-parallel worktrees, and let Greenlight keep every one of them moving until its change merges.
+**An agent manager for coding-agent workspaces.** Run Claude Code, Codex, Antigravity, Gemini CLI, opencode or pi agents
+in parallel worktrees, and let Greenlight keep every one of them moving until its change merges.
 
 Each workspace gets a **goal** ("Merge !42", "Review #17", or anything free-form). Greenlight walks it through its
 repo's MR/PR lifecycle: it works out the next step and who owns it, does the mechanical steps itself (mark ready, set a
@@ -44,6 +44,10 @@ asks you what only you can answer.
 
 A repo's lifecycle is a short Markdown file (`lifecycles/default.md`), so a team's own process (review bots, release
 milestones, required approvals) is a config change, not a code change.
+
+For a modeled workday, follow a [frontend developer switching between two previews](docs/developer-workdays.md#3-frontend-developer--vite-or-nextjs-with-parallel-ui-branches).
+The [workflow audit](docs/workflow-audit.md) shows what worked across nine developer roles and where the walkthroughs found gaps.
+Compare [Claude Code, Antigravity and Codex](docs/harness-parity.md) before switching agents mid-task.
 
 ## Requirements
 
@@ -231,6 +235,7 @@ workspace agent's default permissions can allow edits. For background text gener
 Claude Code to disable tools, requests a read-only sandbox from Codex and passes no equivalent
 restriction to Antigravity. Check runner permissions before relying on isolation for reviews.
 
+The [harness parity audit](docs/harness-parity.md) documents the source code and live checks behind these differences.
 See [lifecycle hooks](#faster-agent-updates-with-lifecycle-hooks) for each CLI’s setup.
 [Cross-harness parity](https://github.com/cbarraford/greenlight/issues/552) tracks the remaining
 differences, including skill discovery, repository hooks, desktop helpers, usage reporting and
