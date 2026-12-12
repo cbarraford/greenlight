@@ -55,6 +55,12 @@ test("the sheet is opt-in: nothing asked until the footer's Stats opens it", asy
   assert.deepEqual((await asks(page)).map(m => m.window), ["7d"]);
   assert.equal(await page.getAttribute("#stats .sheet", "aria-modal"), "true");
   assert.ok(await page.$("#stats [aria-busy=true]"), "no loading state before the answer");
+  assert.equal(await page.locator("#stats [aria-busy=true] .ssec").count(), 4, "loading omitted Stats sections");
+  for (const colorScheme of ["light", "dark"]) {
+    await page.emulateMedia({colorScheme});
+    assert.ok(await page.$eval("#stats .ssec i", e =>
+      getComputedStyle(e).backgroundColor !== getComputedStyle(e.closest(".sheet")).backgroundColor), "invisible " + colorScheme + " placeholder");
+  }
   assert.equal(await page.getAttribute("#stats-btn", "aria-expanded"), "true");
 });
 
@@ -77,11 +83,65 @@ test("Claude's exact cost is kept apart from other harnesses' tokens", async pag
   await open(page);
   assert.match(await page.textContent("#stats-usd"), /\$12\.35USD \(Claude exact\)4 runs reported a cost/);
   const bars = await page.$$eval("#stats .srow", gs => Object.fromEntries(gs.map(g => [g.dataset.harness, g.querySelector(".sval").textContent])));
-  assert.match(bars.claude, /128k tokens · \$12\.35/);
+  assert.equal(bars.claude, "128k tokens$12.35");
+  assert.equal(await page.textContent('#stats .srow[data-harness="claude"] .scost'), "$12.35");
   assert.equal(bars.codex, "940k tokens", "codex's tokens got a price");
   const cost = await page.$$eval("#stats-score tbody tr", rs => Object.fromEntries(rs.map(r => [r.dataset.harness, r.lastElementChild.textContent])));
   assert.deepEqual(cost, {claude: "$12.35", codex: "—"});
   assert.match(await page.textContent("#stats"), /Only Claude reports its own cost/);
+});
+
+test("tiny token totals stay visible without drawing a bar for zero", async page => {
+  const d = DATA();
+  d.spend.rows.push({harness:"agy", in_tokens:1}, {harness:"gemini", in_tokens:0});
+  await open(page, d);
+  const widths = await page.$$eval("#stats .srow rect", bars => bars.map(b => Number(b.getAttribute("width"))));
+  assert.ok(widths[2] > 0 && widths[2] < 1);
+  assert.equal(widths[3], 0);
+  assert.deepEqual(await page.$$eval("#stats .srow .sstart", marks => marks.map(m => m.closest(".srow").dataset.harness)), ["agy"]);
+  assert.equal(await page.textContent("#stats .srow[data-harness=agy] .sval"), "1 token");
+});
+
+test("wait bars share a scale, mark the median and omit question-only times", async page => {
+  const d = DATA();
+  d.dwell.steps.push({step:"reviewed", n:3, p50:1, p95:10}, {step:"unknown", asks:3, n:0});
+  await open(page, d);
+  const bars = await page.$$eval("#stats-steps svg", els => els.map(el =>
+    ["rect", ".smedian"].map((tag, i) => Number(el.querySelector(tag).getAttribute(i ? "x1" : "width")))));
+  assert.deepEqual(bars, [[100, 50], [16.667, 16.667], [1000/7200, 100/7200]]);
+  assert.equal(await page.textContent("#stats-steps li:last-child"), "unknown3 questions");
+  assert.deepEqual(await page.$$eval(".stats .stile b", els => els.map(e => e.textContent)), ["$12.35","1.07M","2h","2"]);
+});
+
+test("a one-second wait beside a week stays distinct from zero", async page => {
+  const d = DATA();
+  d.dwell.steps = [604800, 1, 0].map((p95, i) => ({step:"step" + i, n:1, p50:p95, p95}));
+  await open(page, d);
+  const widths = await page.$$eval("#stats-steps rect", bars => bars.map(b => Number(b.getAttribute("width"))));
+  assert.equal(widths[1], 100/604800);
+  assert.equal(widths[2], 0);
+  assert.ok(await page.$eval("#stats-steps li:nth-child(2) .sstart", m =>
+    parseFloat(getComputedStyle(m).strokeWidth) > parseFloat(getComputedStyle(m.nextElementSibling).strokeWidth)));
+  assert.equal(await page.$("#stats-steps li:last-child .sstart"), null);
+  assert.ok(await page.$$eval("#stats-steps svg", bars => bars.every(b =>
+    b.querySelector(".smedian").getAttribute("x1") === b.querySelector("rect").getAttribute("width"))), "equal p50 and p95 diverged");
+});
+
+test("long model names and large counts leave all scorecard columns visible", async page => {
+  const d = DATA();
+  const c = d.scorecard[0];
+  c.model = "model".repeat(20);
+  c.dispatches = 200_000_000;
+  c.retries = c.audit.first_n = c.verify.score_n = c.rounds.n = 100_000_000;
+  c.in_tokens = 12_345_678_901_234;
+  c.cost_cents = 12_345_678_901;
+  await open(page, d);
+  for (const width of [1280, 900, 821, 480]) {
+    await page.setViewportSize({width, height:900});
+    assert.ok(await page.$eval(".sheet.stats", e => e.scrollWidth <= e.clientWidth), "sheet overflow at " + width);
+    assert.ok(await page.$eval("#stats-score", e => e.getBoundingClientRect().right <= e.closest(".sheet").getBoundingClientRect().right));
+    assert.equal(await page.getAttribute("#stats-score td:last-child", "data-label"), "Claude USD");
+  }
 });
 
 test("the window toggles between 7 and 30 days, and a late answer for the other window is dropped", async page => {
@@ -143,6 +203,51 @@ test("snapshot refreshes keep the Stats sheet mounted, focus stays trapped and '
   await page.evaluate(() => document.body.focus());
   await page.keyboard.press("Escape");
   assert.equal(await page.$("#stats"), null, "global Escape did not close Stats");
+});
+
+async function scrollStatsToBottom(page){
+  await page.waitForFunction(() => !document.querySelector(".sheet.stats").getAnimations().length);
+  await page.mouse.move(240, 300);
+  await page.mouse.wheel(0, 10000);
+  await page.waitForFunction(() => {
+    const s = document.querySelector(".sheet.stats");
+    return s.scrollTop > 0 && s.scrollHeight - s.clientHeight - s.scrollTop <= 1;
+  });
+  await page.waitForTimeout(120); // let WebKit finish the wheel gesture
+}
+
+test("changing ranges at the bottom reveals the new summary and keeps focus", async page => {
+  await page.setViewportSize({width:480, height:550});
+  await open(page);
+  for (const w of ["30d", "7d"]) {
+    await scrollStatsToBottom(page);
+    await page.evaluate(s => window.mc.update(s), SNAP);
+    assert.ok(await page.$eval(".sheet.stats", s => s.scrollTop > 0));
+    await page.click(`#stats [data-window="${w}"]`);
+    const data = DATA(w);
+    if (w === "30d") data.dwell.steps[0].p95 = 604800;
+    await page.evaluate(d => window.mc.stats(d), data);
+    assert.equal(await page.evaluate(() => document.activeElement.dataset.window), w);
+    assert.equal(await page.textContent(".stats .stile:nth-child(3) b"), w === "30d" ? "7d" : "2h");
+    assert.ok(await page.$eval(".sheet.stats", s => {
+      const tiles = s.querySelector(".stiles").getBoundingClientRect();
+      return s.scrollTop === 0 && tiles.top >= s.querySelector(".shd").getBoundingClientRect().bottom &&
+        tiles.bottom <= s.getBoundingClientRect().bottom;
+    }), w + " summary hidden");
+  }
+});
+
+test("the clipped scorecard header scrolls with the narrow table", async page => {
+  await page.setViewportSize({width:480, height:420});
+  const data = DATA(); data.scorecard = Array(12).fill(data.scorecard[0]);
+  await open(page, data);
+  await scrollStatsToBottom(page);
+  await page.$eval("#stats-score thead th", th => th.scrollIntoView({block:"center"}));
+  assert.ok(await page.$eval("#stats-score tbody tr", row => {
+    const top = row.getBoundingClientRect().top;
+    return top >= document.querySelector(".stats .shd").getBoundingClientRect().bottom &&
+      top < row.closest(".sheet").getBoundingClientRect().bottom;
+  }));
 });
 
 test("the active window control survives a click and its stats response", async page => {
