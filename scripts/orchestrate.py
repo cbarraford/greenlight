@@ -1314,6 +1314,12 @@ def _rereview_fail_closed(r, name, sha, target, summary, reason):
     return [f"left {name}: {reason.lower()} (fail-closed): {summary[:120]}"]
 
 
+def _repair_row(r):
+    """Use the same builder route at quota preflight and dispatch, even when the blocked step is verification."""
+    return {**r, "_base_next": r.get("_base_next") or r["next"],
+            "next": {"owner": "agent", "step": "review", "action": "Repair contract failure"}}
+
+
 def _rereview_dispatch_fix(r, name, sha, target, summary, peers):
     """Dispatch one fix agent for contract failures on sha; fail closed without advancing steward_reviewed_sha."""
     key, ref = r["card"], ref_of(r)
@@ -1333,9 +1339,8 @@ def _rereview_dispatch_fix(r, name, sha, target, summary, peers):
     if why := _rereview_live_ready(r, peers):
         return [f"left {name}: {why}"]
     role = "push" if push_only else "build"
-    repair = {**r, "_base_next": r.get("_base_next") or r["next"],
-              "_repair": {"summary": summary, "may_push": allowed, "push_only": push_only},
-              "next": {"owner": "agent", "step": "review", "action": "Repair contract failure"}}
+    repair = _repair_row(r)
+    repair["_repair"] = {"summary": summary, "may_push": allowed, "push_only": push_only}
     exhausted = exhausted_of(r) if "out of tokens" in r["next"].get("action", "") else set()
     if hold := launch_hold(repair, card, exhausted):
         return [f"left {name}: {hold}"]
@@ -2572,7 +2577,8 @@ def act(rows, cards, acts):
             done.append(f"left {name}: {cap_why}")
             continue
         exhausted = exhausted_of(r) if r["next"].get("agent") and "out of tokens" in r["next"]["action"] else ()
-        if launch_action and (hold := launch_hold(r, cards.get(r["card"]) or ws_state.load(r["card"]), exhausted=exhausted)):
+        launch_row = _repair_row(r) if a["do"] == "rereview" else r
+        if launch_action and (hold := launch_hold(launch_row, cards.get(r["card"]) or ws_state.load(r["card"]), exhausted=exhausted)):
             done.append(f"left {name}: {hold}")
             continue
         if launch_action and request:

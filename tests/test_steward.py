@@ -261,6 +261,24 @@ def test_repair_recovers_after_quota_before_and_after_launch(pending_repair, mon
     assert len(prompts) == 2
 
 
+def test_verifier_quota_does_not_block_an_available_repair_builder(pending_repair, gl_home, monkeypatch):
+    row, prompts, audits, tick = pending_repair
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["codex"])
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    now = time.time()
+    usage = {"codex": {"at": now, "windows": [{"label": "Week", "pct": 100, "resets": now + 86400}]}}
+    (gl_home / "usage.json").write_text(json.dumps({"p": usage}))
+
+    # The independent verifier has no capacity. Full send's builder can still fix the failed audit.
+    assert "out of quota" in orchestrate.launch_hold(row, ws_state.load(row["card"]))
+    assert "dispatched" in tick()[0]
+    assert len(audits) == len(prompts) == 1 and not decisions.load()
+    card = ws_state.load(row["card"])
+    assert card["dispatches"][0]["agent"] == "claude" and card["dispatches"][0]["role"] == "build"
+    assert "out of quota" in orchestrate.launch_hold(row, card)
+    assert row["next"]["step"] == "verified" and card["steward_reviewed_sha"] == "previous"
+
+
 def test_repair_retries_a_confirmed_refusal(pending_repair, monkeypatch):
     row, prompts, _, tick = pending_repair
     with monkeypatch.context() as mp:
