@@ -5163,17 +5163,31 @@ function ciTarget(p){
   if (p?.mr?.pipeline !== "failed") return null;
   return JSON.stringify([p._runHost, p.path, p.project, p.mr.iid, p.mr.sha || skey(p), p.mr.target_branch, p.mr.pipeline_url]);
 }
-function rememberCI(p, target, live){
-  if (!target || target !== ciTarget(p) || !live || live.error) return;
-  const previous = liveCI.get(p.name), jobs = arr(live.jobs);
-  // A partial response may update only the link. Don't undo an earlier verdict.
-  const pipeline = live.pipeline || (jobs.length && jobs.every(j => j.status === "success") ? "success" : previous?.pipeline);
-  liveCI.set(p.name, {target, pipeline, jobs, pipeline_url:live.pipeline_url || previous?.pipeline_url});
+function rememberCI(p, target, facts){
+  if (!target || target !== ciTarget(p)) return;
+  // Page facts take their own snapshot. Never attach another action's result to this one.
+  const live = facts?.mr_live, previous = liveCI.get(p.name);
+  const fresh = facts?.puck && {...facts.puck, _runHost:facts.puck._runHost ?? p._runHost};
+  const result = {...previous, target};
+  if (fresh) {
+    // Remember only fields that changed. A snapshot can skip the replacement
+    // value, but unrelated changes must not revive the old action.
+    const before = targetFields(puckOf(p.name, true)), after = targetFields(fresh);
+    result.blocked = before.flatMap((value, i) => value === after[i] ? [] : [[i, value]]);
+  }
+  if (live && !live.error && (fresh ? ciTarget(fresh) === target : !previous?.blocked?.length)) {
+    const jobs = arr(live.jobs);
+    // A partial response may update only the link. Don't undo an earlier verdict.
+    result.pipeline = live.pipeline || (jobs.length && jobs.every(j => j.status === "success") ? "success" : previous?.pipeline);
+    result.jobs = jobs;
+    result.pipeline_url = live.pipeline_url || previous?.pipeline_url;
+  }
+  liveCI.set(p.name, result);
   if (fixCI(p) && supersededCI(p)) ui.autorun.delete(p.name);
 }
 function supersededCI(p){
-  const status = liveCI.get(p.name)?.pipeline;
-  return !!status && status !== "failed";
+  const live = liveCI.get(p.name);
+  return !!live?.blocked?.length || (!!live?.pipeline && live.pipeline !== "failed");
 }
 const showFixCI = p => fixCI(p) && !supersededCI(p);
 function currentMoves(p){
@@ -5237,18 +5251,23 @@ function nextTarget(p){
   if (!p || (fixCI(p) && supersededCI(p)) || !skey(p) || asking(p) || p.agent.state === "working" || arr(p.moves).length) return null;
   return cardTarget(p);
 }
-function cardTarget(p){
+function targetFields(p){
   const m = p.mr || {};
-  return JSON.stringify([p._runHost, p.path, p.project, p.branch, skey(p), p.step, p.owner, p.state, p.blocking,
-    p.steward_drift, p.hidden, p.full_send, p.agent.state, p.moves, m.pipeline, m.iid, m.state, m.sha, m.target_branch, m.approvals_required, m.approvals, m.approved_by]);
+  return [p._runHost, p.path, p.project, p.branch, skey(p), p.step, p.owner, p.state, p.blocking,
+    p.steward_drift, p.hidden, p.full_send, p.agent?.state, p.moves, m.pipeline, m.pipeline === "failed" ? m.pipeline_url : null,
+    m.iid, m.state, m.sha, m.target_branch, m.approvals_required, m.approvals, [...arr(m.approved_by)].sort()]
+    .map(value => JSON.stringify(value ?? null));
 }
+const cardTarget = p => JSON.stringify(targetFields(p));
 function nextStep(name){
   const p = puckOf(name), target = nextTarget(p), sg = ui.sug[name];
   if (!target || ui.acting[name] || ui.autorun.has(name)) return;
   if (sg?.sig === skey(p) && sg.prompt && !sg.stale) return act(p, "The agent didn't start", {cmd:"run", name, kind:"suggest", prompt:sg.prompt});
   if (sg?.error) delete ui.sug[name];
   const retry = crypto.getRandomValues(new Uint32Array(4)).join("-");
-  ui.autorun.set(name, {target, retry});
+  // Leaving this page drops its facts callbacks, so its retry must expire too.
+  const page = fixCI(p) && ui.page?.name === name ? ui.page : null;
+  ui.autorun.set(name, {target, retry, page});
   suggestCon(name, retry);
   relabelCard(name);
 }
@@ -6014,6 +6033,10 @@ window.mc = {
     const requested = pending && (pending.retry === ticket || (ticket === undefined && !fixCI(p)));
     if (pending && !requested) return;
     if (requested) ui.autorun.delete(name);
+    if ((pending?.page && pending.page !== ui.page) || (fixCI(p) && supersededCI(p))) {
+      ui.sug[name] = {error:"Fix CI request expired", sig:skey(p)};
+      relabelCard(name); return;
+    }
     if (key !== skey(p) || !key) {
       if (!requested && !sg?.loading) return;
       if (sg?.loading && sg.sig !== skey(p)) {
@@ -6126,7 +6149,12 @@ window.mc = {
     ui.raw = snap;
     relift(); dropGone(snap);
     for (const [name, live] of liveCI) {
-      if (live.target !== ciTarget(puckOf(name))) liveCI.delete(name);
+      const p = puckOf(name);
+      if (live.target !== ciTarget(p)) liveCI.delete(name);
+      else if (live.blocked?.length) {
+        const current = targetFields(puckOf(name, true));
+        if (live.blocked.every(([i, value]) => value !== current[i])) delete live.blocked;
+      }
     }
     for (const [name, {target}] of ui.autorun) {
       if (nextTarget(puckOf(name)) !== target || ui.acting[name]) ui.autorun.delete(name);
@@ -6247,7 +6275,7 @@ window.mc = {
       render(); return;
     }
     ui.page.resp = resp;
-    rememberCI(puckOf(resp.name), ui.page.ciTarget, resp.facts?.mr_live);
+    rememberCI(puckOf(resp.name), ui.page.ciTarget, resp.facts);
     if (!resp.error && resp.facts) pageMemo(resp);
     if (resp.stale && !resp.error) { requestPage(false, false); return }  // the facts are in; now the designer, behind the cached layout
     render();

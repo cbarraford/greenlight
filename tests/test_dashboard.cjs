@@ -84,6 +84,77 @@ test("failed CI: late link keeps hover focus, empty and stale replies allow retr
   assert.deepEqual(await posts(page, "run"), []);
 });
 
+async function retryFromPage(page, snap){
+  await page.evaluate(s => mc.update(s), snap);
+  await page.click(".cell[data-name='plan-a']");
+  const req = (await posts(page, "page")).at(-1).req;
+  await page.evaluate(() => mc.suggest({name:"plan-a", key:"ci", error:"Timeout"}, ""));
+  await page.getByRole("button", {name:"Retry Fix CI"}).click();
+  const retry = (await posts(page, "suggest")).at(-1).retry;
+  assert.ok(retry);
+  return {req, retry};
+}
+
+for (const reopen of [false, true]) {
+  test("failed CI: Back before passing facts expires the retry" + (reopen ? " even after reopening" : ""), async page => {
+    const pending = await retryFromPage(page, failedSnapshot());
+    await page.click("#bar .back");
+    if (reopen) await page.click(".cell[data-name='plan-a']");
+    await page.evaluate(({req, retry}) => {
+      mc.page({name:"plan-a", req, facts:{history:[], mr_live:{pipeline:"success"}}});
+      mc.suggest({name:"plan-a", key:"ci", prompt:"Fix lint."}, retry);
+    }, pending);
+    assert.deepEqual(await posts(page, "run"), []);
+    if (reopen) assert.equal(await page.textContent("#wp-next"), "Retry Fix CI");
+  });
+}
+
+test("failed CI: passing facts survive a simultaneous visibility change", async page => {
+  const snap = failedSnapshot();
+  const pending = await retryFromPage(page, snap);
+  snap.pucks[0].hidden = true;
+  await page.evaluate(({req, retry, snap}) => {
+    mc.page({name:"plan-a", req, facts:{history:[], puck:snap.pucks[0], mr_live:{pipeline:"success"}}});
+    mc.update(snap);
+    mc.suggest({name:"plan-a", key:"ci", prompt:"Fix lint."}, retry);
+  }, {...pending, snap});
+  assert.deepEqual(await posts(page, "run"), []);
+  assert.equal(await page.$("#wp-next"), null);
+});
+
+for (const [change, mutate] of Object.entries({
+  sha: p => p.mr.sha = "def",
+  target_branch: p => p.mr.target_branch = "dev",
+  approvals_required: p => p.mr.approvals_required = 2,
+  pipeline_url: p => p.mr.pipeline_url = "https://ci.example/replacement",
+  key: p => p.suggest_key = "new",
+  unchanged: () => {},
+})) {
+  test("failed CI: page facts before the next snapshot — " + change, async page => {
+    const snap = failedSnapshot();
+    snap.pucks[0].mr.approved_by = ["a", "b"];
+    const pending = await retryFromPage(page, snap);
+    const puck = structuredClone(snap.pucks[0]);
+    puck.mr.approved_by.reverse();  // Order alone doesn't change the approval gate.
+    mutate(puck);
+    const facts = {history:[], puck, mr_live:{pipeline:"failed"}};
+    await page.evaluate(({req, facts, retry}) => {
+      mc.page({name:"plan-a", req, facts});
+      mc.page({name:"plan-a", req, facts:{history:[], mr_live:{pipeline_url:"https://ci.example/new"}}});
+      mc.suggest({name:"plan-a", key:"ci", prompt:"Fix lint."}, retry);
+    }, {...pending, facts});
+    assert.deepEqual((await posts(page, "run")).map(x => x.prompt), change === "unchanged" ? ["Fix lint."] : []);
+    if (change === "unchanged") return;
+    assert.equal(await page.$("#wp-next"), null);
+    snap.pucks[0].hidden = true;
+    snap.pucks[0].mr.approvals = 1;
+    await page.evaluate(s => mc.update(s), snap);
+    assert.equal(await page.$("#wp-next"), null);
+    await page.evaluate(s => mc.update(s), {...snap, pucks:[puck]});
+    assert.ok(await page.$("#wp-next"));
+  });
+}
+
 test("failed CI: keyboard retry keeps focus and current facts supersede a matching ticket", async page => {
   await page.evaluate(s => mc.update(s), failedSnapshot());
   await page.click(".cell[data-name='plan-a']");
@@ -198,7 +269,7 @@ test("failed CI: retry is one-shot and invalidated by each change of action or t
   await update();
   await page.click(".cell[data-name='plan-a']");
   for (const [obj, field, value] of [[p,"step","threads"], [p,"suggest_key","threads"], [p.mr,"sha","def"],
-      [p.mr,"target_branch","dev"], [p.mr,"approvals_required",2], [p.agent,"state","working"], [p,"step",null]]) {
+      [p.mr,"pipeline_url","https://ci.example/replacement"], [p.mr,"target_branch","dev"], [p.mr,"approvals_required",2], [p.agent,"state","working"], [p,"step",null]]) {
     await page.evaluate(() => mc.suggest({name:"plan-a", key:"ci", error:"Timeout"}));
     await page.getByRole("button", {name:"Retry Fix CI"}).click();
     const retry = (await posts(page, "suggest")).at(-1).retry;
