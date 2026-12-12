@@ -1897,7 +1897,10 @@ def _run_approved(execs, text, reservation, always=False):
 def _approval_login(engine, approve_ids):
     """Resolve the issuing login before consuming any one-use approvals or running commands."""
     store = _load_approvals() or {}
-    profiles = {item["id"] for item in subscriptions.for_harness(engine)}
+    try:
+        profiles = {item["id"] for item in subscriptions.for_harness(engine)}
+    except subscriptions.ConfigError:
+        return None
     owner = None
     for aid in approve_ids:
         rec = store.get(aid.strip()) if isinstance(aid, str) else None
@@ -2739,7 +2742,10 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
     stale_note = str(TURN.pop("stale_note", "") or "")
     if not compact and not files and decisions.reply_of(text).startswith(tuple(decisions.REPLY.values())) and (said := decisions.quiet("tick_answer", text)):  # needs no model, so a spent one can't hold it up
         return {"e": "done", "ok": True, "text": said, "context": 0, "window": None, "ms": None}
-    ordered, proactive = _chat_candidates(model, effort, compact)
+    try:
+        ordered, proactive = _chat_candidates(model, effort, compact)
+    except subscriptions.ConfigError as exc:
+        return _turn_failure(str(exc))
     if not ordered:
         return _turn_failure("All configured chat models are at their usage limits.")
     keyed, model, _ = ordered[0]
@@ -3002,9 +3008,12 @@ def dispatch(args):
         with scope_lock():
             adopt_legacy_scope_unlocked()  # a first Compact after upgrading still finds the window's old session
         compact_engine = harness.route(opt("--model"))[0]
-        owner = session_owner(compact_engine)
-        if not owner and subscriptions.for_harness(compact_engine)[0]["id"] == "default":
-            owner = "default"
+        try:
+            owner = session_owner(compact_engine)
+            if not owner and subscriptions.for_harness(compact_engine)[0]["id"] == "default":
+                owner = "default"
+        except subscriptions.ConfigError as exc:
+            return emit(e="done", ok=False, text=str(exc), context=0, window=None, ms=None)
         if not owner or not session(compact_engine, subscription=owner):
             emit(e="done", ok=True, text="Nothing to compact yet.", context=0, window=None, ms=None)
         else:

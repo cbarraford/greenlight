@@ -5325,6 +5325,18 @@ test("Agents view: copy session ID and launch new terminal window connected to t
     cmd: "connectSession", path: "/w/delta", resume: {harness: "claude", sessionId: sidCl, bin: "/opt/bin/claude"},
   });
   await page.keyboard.press("Escape");
+  // a session of a second login resumes under that login; a directory that can't be typed offers no Connect
+  const zeta = home => ({...delta, name: "zeta", path: "/w/zeta", agent: {...delta.agent, session_home: home}});
+  await page.evaluate(s => { window.mc.update(s); openPage("zeta") }, {...SNAP, pucks: [...pucks, delta, epsilon, zeta("/h/.claude-two")]});
+  assert.match(await page.locator("#wp-conn-zeta").getAttribute("title"), new RegExp(`env CLAUDE_CONFIG_DIR=/h/.claude-two /opt/bin/claude --resume ${sidCl}`));
+  await page.click("#wp-conn-zeta");
+  posts = await page.evaluate(() => window.__posts);
+  assert.deepEqual(posts.filter(m => m.cmd === "connectSession").pop(), {
+    cmd: "connectSession", path: "/w/zeta", resume: {harness: "claude", sessionId: sidCl, bin: "/opt/bin/claude", home: "/h/.claude-two"},
+  });
+  await page.evaluate(s => window.mc.update(s), {...SNAP, pucks: [...pucks, delta, epsilon, zeta("/h/my dir")]});
+  assert.equal(await page.locator("#wp-conn-zeta").count(), 0);
+  await page.evaluate(() => closePage());
   // Epsilon (idle codex): its page's Connect posts the codex resume payload
   await page.evaluate(() => openPage("epsilon"));
   await page.click("#wp-conn-epsilon");

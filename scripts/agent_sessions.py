@@ -12,12 +12,14 @@ import stat
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import diag
 import external
 import greenlight
 import harness
 import last_agent
+import subscriptions
 from _gl.tmux_screen import PathOwners
 
 BIN_RE = re.compile(r"/[\w./@+-]{1,300}")  # fullmatch  # a harness binary the page may type: App.swift resumeOf, terminal.html BIN_OK
@@ -134,9 +136,8 @@ def _path_alias_map(paths: set[str]) -> dict[str, str]:
     return out
 
 
-def _claude_latest_session(path: str, cutoff: float, projects: Path | None = None) -> tuple[float, str] | None:
+def _claude_latest_session(path: str, cutoff: float, projects: Path) -> tuple[float, str] | None:
     best: tuple[float, str] | None = None
-    projects = projects or Path.home() / ".claude/projects"
     for variant in _path_variants(path):
         proj = projects / re.sub(r"[^A-Za-z0-9]", "-", variant)
         try:
@@ -238,12 +239,12 @@ def _prune_codex_cache(seen_keys: set[tuple[str, int, int]]) -> None:
                 _CODEX_HEAD_CACHE.pop(k, None)
 
 
-def _codex_latest_sessions(paths: set[str], cutoff: float) -> dict[str, tuple[float, str]]:
+def _codex_latest_sessions(paths: set[str], cutoff: float) -> dict[str, tuple[float, str, Path]]:
+    """Each path's newest session over every login: (mtime, id, the login's directory)."""
     want = _path_alias_map(paths)
-    root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
-    best: dict[str, tuple[float, str]] = {}
+    best: dict[str, tuple[float, str, Path]] = {}
     seen_keys: set[tuple[str, int, int]] = set()
-    for d in _codex_day_dirs(root, cutoff):
+    for home, d in [(h, d) for h in subscriptions.directories("codex") for d in _codex_day_dirs(h / "sessions", cutoff)]:
         try:
             entries = list(os.scandir(d))
         except OSError:
@@ -263,7 +264,7 @@ def _codex_latest_sessions(paths: set[str], cutoff: float) -> dict[str, tuple[fl
                 continue
             orig = want.get(cwd) or (real_cwd and want.get(real_cwd))
             if orig and (orig not in best or st.st_mtime > best[orig][0]):
-                best[orig] = (st.st_mtime, sid)
+                best[orig] = (st.st_mtime, sid, home)
     _prune_codex_cache(seen_keys)
     return best
 
@@ -412,7 +413,7 @@ def _opencode_latest_sessions(paths: set[str], cutoff: float) -> dict[str, tuple
 
 
 def _pick_session(
-    path: str, ag: dict, live_ag: dict | None, cands: dict[str, tuple[float, str]], native: bool = True
+    path: str, ag: dict, live_ag: dict | None, cands: dict[str, tuple[Any, ...]], native: bool = True
 ) -> tuple[str | None, str | None]:
     want = last_agent.harness_of((live_ag or {}).get("agentType") or ag.get("type"))
     if sid := _explicit_session_id(live_ag):
@@ -425,8 +426,8 @@ def _pick_session(
         return (want, fresh[want][1]) if want in fresh else (None, None)
     if not fresh:
         return None, None
-    picked_h, (_, cand_sid) = max(fresh.items(), key=lambda kv: kv[1][0])
-    return picked_h, cand_sid
+    picked_h, hit = max(fresh.items(), key=lambda kv: kv[1][0])
+    return picked_h, hit[1]
 
 
 def _pair_live_agents(pucks: list[dict], agents: list[tuple[str, dict | None]]) -> list[dict | None]:
@@ -451,12 +452,14 @@ def _needed_session_paths(pucks: list[dict], live_list: list[dict | None]) -> di
     return need
 
 
-def _discover_sessions(need: dict[str, set[str]], cutoff: float) -> dict[str, dict[str, tuple[float, str]]]:
-    by_path: dict[str, dict[str, tuple[float, str]]] = {}
-    if need["claude"] and os.path.isdir(projects := Path.home() / ".claude/projects"):
-        for ws_path in need["claude"]:
-            if hit := _claude_latest_session(ws_path, cutoff, projects):
-                by_path.setdefault(ws_path, {})["claude"] = hit
+def _discover_sessions(need: dict[str, set[str]], cutoff: float) -> dict[str, dict[str, tuple[Any, ...]]]:
+    """{path: {harness: (mtime, session id[, its login's directory: claude and codex])}}"""
+    by_path: dict[str, dict[str, tuple[Any, ...]]] = {}
+    homes = [h for h in subscriptions.directories("claude") if os.path.isdir(h / "projects")] if need["claude"] else []
+    for ws_path in need["claude"] if homes else ():
+        hits = [(*found, h) for h in homes if (found := _claude_latest_session(ws_path, cutoff, h / "projects"))]
+        if hits:
+            by_path.setdefault(ws_path, {})["claude"] = max(hits, key=lambda x: x[0])
     for h_name, fn in (("codex", _codex_latest_sessions), ("agy", _agy_latest_sessions), ("opencode", _opencode_latest_sessions)):
         if need[h_name]:
             for ws_path, hit in fn(need[h_name], cutoff).items():
@@ -482,5 +485,8 @@ def add_sessions(pucks: list[dict], agents: list[tuple[str, dict | None]]) -> No
                 ag["session_harness"] = picked_h
                 if native and (b := harness_bin(picked_h)):
                     ag["session_bin"] = b
+                hit = by_path.get(path, {}).get(picked_h, ())
+                if hit[1:2] == (sid,) and len(hit) > 2 and hit[2] != subscriptions.directories(picked_h)[0]:
+                    ag["session_home"] = str(hit[2])  # another login's: resuming it needs that login's directory
 
 

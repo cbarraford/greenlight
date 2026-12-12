@@ -1,4 +1,5 @@
 """Credential locations and stable cache keys for a harness's subscriptions."""
+import contextlib
 import os
 import re
 from pathlib import Path
@@ -9,24 +10,29 @@ ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}\Z")
 DIRECTORY = {"claude": ("config_dir", "CLAUDE_CONFIG_DIR"), "codex": ("home", "CODEX_HOME")}
 
 
+class ConfigError(ValueError):
+    """config.json's `subscriptions` can't be used. Scripts print the message alone (diag.install): it's yours to fix."""
+
+
 def for_harness(name):
     """Configured subscriptions, or the one implicit legacy login."""
     config = ((greenlight.CONFIG.get("harnesses") or {}).get(name) or {}).get("subscriptions")
     if config is None:
         return [{"id": "default", "label": "Default"}]
     if name not in DIRECTORY or not isinstance(config, list) or not config:
-        raise ValueError(f"invalid subscriptions for {name}")
+        raise ConfigError(f"config.json: harnesses.{name}.subscriptions must be a non-empty list of claude or codex logins")
     ids = set()
     result = []
     field, _ = DIRECTORY[name]
     for item in config:
         if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not ID_RE.fullmatch(item["id"]) or item["id"] == "default":
-            raise ValueError(f"invalid subscription id for {name}")
+            raise ConfigError(f"config.json: every entry in harnesses.{name}.subscriptions needs an id of letters, digits, - or _, "
+                              "other than default")
         if item["id"] in ids:
-            raise ValueError(f"duplicate subscription id for {name}")
+            raise ConfigError(f"config.json: harnesses.{name}.subscriptions has a duplicate id: {item['id']}")
         location = item.get(field)
         if not isinstance(location, str) or not location.strip() or not (Path(location).is_absolute() or location.startswith("~/")):
-            raise ValueError(f"subscription {name}:{item['id']} needs an absolute or ~/ {field}")
+            raise ConfigError(f"config.json: subscription {name}:{item['id']} needs an absolute or ~/ {field}")
         ids.add(item["id"])
         result.append({"id": item["id"], "label": item.get("label") or item["id"], field: location})
     return result
@@ -53,17 +59,41 @@ def split(keyed):
     return name, sub if sep else "default"
 
 
-def environment(name, sub="default"):
-    """Only a configured subscription sets a credential directory; the legacy login inherits its environment."""
-    field_var = DIRECTORY.get(name)
-    if field_var is None:
-        return {}
-    field, var = field_var
+def directory(name, sub="default"):
+    """A configured subscription's credential directory, else None. Links stay as written: Claude names its macOS
+    Keychain item after this exact string (usage.claude_service), so resolving one would point at another login."""
+    if name not in DIRECTORY:
+        return None
     item = next((s for s in for_harness(name) if s["id"] == sub), None)
     if item is None:
         raise ValueError(f"unknown subscription {name}:{sub}")
-    location = item.get(field)
-    return {var: str(Path(os.path.expanduser(location)).resolve())} if location else {}
+    location = item.get(DIRECTORY[name][0])
+    return str(Path(os.path.expanduser(location))) if location else None
+
+
+def is_default(name, location):
+    """Whether a directory is the one the CLI uses when its variable isn't set."""
+    return Path(location).resolve() == (Path.home() / f".{name}").resolve()
+
+
+def environment(name, sub="default"):
+    """What a run under this subscription adds to its environment; the implicit login adds nothing. The CLI's own default
+    directory gets an empty variable, which both CLIs read as unset: naming ~/.claude makes Claude look for its state in
+    ~/.claude/.claude.json instead of ~/.claude.json and open its first-run setup. Empty also beats an inherited value."""
+    location = directory(name, sub)
+    return {DIRECTORY[name][1]: "" if is_default(name, location) else location} if location else {}
+
+
+def directories(name):
+    """Every directory this harness keeps sessions in: the inherited login's first, then each configured one. For readers,
+    which must outlive a config.json mistake (a launch fails on it instead)."""
+    found = [Path(os.environ.get(DIRECTORY[name][1]) or Path.home() / f".{name}")]
+    with contextlib.suppress(ConfigError):
+        found += [Path(d) for s in for_harness(name) if (d := directory(name, s["id"]))]
+    out: dict[Path, Path] = {}
+    for d in found:
+        out.setdefault(d.resolve(), d)
+    return list(out.values())
 
 
 def expand_order(order):

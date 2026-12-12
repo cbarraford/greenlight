@@ -52,6 +52,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ade  # noqa: E402
+import ade_common  # noqa: E402
 import bins  # noqa: E402
 import blocking  # noqa: E402
 import diag  # noqa: E402
@@ -256,7 +257,8 @@ def last_turn_ms(path):
     """When an agent session in path last wrote a turn to its transcript (Claude, with its subagents; Codex; agy), else None."""
     import dash  # noqa: PLC0415 - heavy, and only a workspace with a busy terminal needs it
     files = [f for f, _ in dash.transcript_files(path)]
-    files += (Path.home() / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", path)).glob("*/subagents/**/*.jsonl")  # Workflow agents: subagents/workflows/<run>/
+    folder = re.sub(r"[^A-Za-z0-9]", "-", path)
+    files += [f for root in ade_common.claude_projects() for f in (root / folder).glob("*/subagents/**/*.jsonl")]  # Workflow agents: subagents/workflows/<run>/
     times = []
     for f in files:
         with contextlib.suppress(OSError):

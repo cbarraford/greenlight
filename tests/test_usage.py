@@ -207,8 +207,10 @@ def test_two_credential_directories_are_read_independently(provider_home, monkey
             assert usage.fetch(f"{name}#{sub}")["state"] == "ok"
     assert tokens == [f"Bearer {root.name}" for root in (*roots["claude"], *roots["codex"])]
     (roots["claude"][1] / ".credentials.json").unlink()
-    monkeypatch.setattr(usage, "_keychain", lambda: pytest.fail("configured directory must not read default Keychain"))
+    asked = []
+    monkeypatch.setattr(usage, "_keychain", lambda service=usage.CLAUDE_ITEM: asked.append(service))
     assert usage.fetch("claude#b")["state"] == "out"
+    assert asked == [usage.claude_service(roots["claude"][1])] and asked != [usage.CLAUDE_ITEM], "never the default login's Keychain item"
 
 
 def _agy_token(home, expiry="2099-01-01T00:00:00.123456789-05:00"):

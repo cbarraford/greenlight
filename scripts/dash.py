@@ -136,6 +136,7 @@ import greenlight  # noqa: E402
 import host_metrics  # noqa: E402
 import last_agent  # noqa: E402
 import harness  # noqa: E402
+import subscriptions  # noqa: E402
 import hook_relay  # noqa: E402
 import lifestage  # noqa: E402
 import placement  # noqa: E402
@@ -905,6 +906,10 @@ def snapshot(full=False, live=None, *, only_name=None, frame=None):  # full: the
     # identity), but any one open in the worktree, idle at its prompt too, keeps it busy (resume_agent's `external`, #364)
     add_resume(pucks, [(r["path"], resume_agent(live[r["id"]][1], live[r["id"]][0])) for r in fleet], frame=frame)
     add_sessions(pucks, [(r["path"], live[r["id"]][1]) for r in rows])
+    for p in pucks:  # "continue the last session here" has to run under the login that session is in
+        ag, r = p.get("agent") or {}, p.get("resume")
+        if r and ag.get("session_home") and r.get("harness") == ag.get("session_harness"):
+            r["home"] = ag["session_home"]
     pucks.sort(key=lambda p: (STATES.index(p["state"]), p["name"]))
     if only_name is not None:
         # Keep private card history out of the board and omit it for ambiguous names.
@@ -1373,7 +1378,8 @@ def tree_session(path):
         add_sessions([{"path": path, "agent": ag}], [(path, None)])
     except Exception:  # noqa: BLE001 - an unreadable session store hides Connect, never the card's facts
         return {}
-    return {"session": {"id": ag["session_id"], "harness": ag.get("session_harness") or "", "bin": ag.get("session_bin") or ""}} if ag.get("session_id") else {}
+    return {"session": {"id": ag["session_id"], "harness": ag.get("session_harness") or "", "bin": ag.get("session_bin") or "",
+                        **({"home": ag["session_home"]} if ag.get("session_home") else {})}} if ag.get("session_id") else {}
 
 
 def outside_agent(path):
@@ -1572,8 +1578,6 @@ def local_twin(w, twins):
 
 def _launch_available(launch, agent, pick=None, fallback_order=None, defer_agent=None, verifier=None, local=True):
     """Start a workspace agent on a configured model with quota left."""
-    import subscriptions  # noqa: PLC0415 - every selected model has its own credential locations
-
     chain = workspace_chain(pick or (harness.canonical(agent), None, None))
     if fallback_order:
         ranks = {name: i for i, name in enumerate(fallback_order)}
@@ -3300,13 +3304,13 @@ def _entry_dict(stem, n, role, text, kind, ts):
 def transcript_files(path):
     """Every agent session that ran in `path`, newest first: Claude Code transcripts, Codex rollouts, and agy transcripts."""
     fs = []
-    for f in (ade_common.claude_projects() / re.sub(r"[^A-Za-z0-9]", "-", path)).glob("*.jsonl"):
+    for f in ade_common.claude_transcripts(path):
         with contextlib.suppress(OSError):
             fs.append((f.stat().st_mtime, f, "claude"))
     cutoff = time.time() - 30 * 86400
-    codex_root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
+    codex_days = [d for home in subscriptions.directories("codex") for d in _codex_day_dirs(home / "sessions", cutoff, prune=False)]
     want_path = path.rstrip("/") or "/"
-    for day_dir in _codex_day_dirs(codex_root, cutoff, prune=False):  # by file mtime, below: a resumed rollout's day dir is old
+    for day_dir in codex_days:  # by file mtime, below: a resumed rollout's day dir is old
         try:
             ents = list(os.scandir(day_dir))
         except OSError:

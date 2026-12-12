@@ -353,7 +353,7 @@ For separate Claude or Codex logins, list the existing credential directories in
 }
 ```
 
-Each `id` must be unique within its provider and cannot be `default`. Credential paths must be absolute or start with `~/`. Settings shows each login’s sign-in state. Open the footer usage meters to see each login’s reset windows. `python3 scripts/harness.py limits` shows per-subscription limits; `limits --clear claude:work` clears one recorded cooldown, while `limits --clear claude` clears them all.
+Each `id` must be unique within its provider and cannot be `default`. Credential paths must be absolute or start with `~/`. `~/.claude` and `~/.codex` mean the CLI's own default login, so they can be listed beside others. Sign in to any other directory under the same path you list, without a trailing slash: `CLAUDE_CONFIG_DIR=~/.claude-work claude`, or `CODEX_HOME=~/.codex-team codex login`. On macOS, Claude names that login's Keychain item after the path. Settings shows each login’s sign-in state. Open the footer usage meters to see each login’s reset windows. `python3 scripts/harness.py limits` shows per-subscription limits; `limits --clear claude:work` clears one recorded cooldown, while `limits --clear claude` clears them all.
 
 Set `agents` to the harnesses you want Greenlight to use. In `config.json`, `model_fallbacks` accepts an ordered list of model IDs, with optional `@effort`, for each workflow. For example:
 

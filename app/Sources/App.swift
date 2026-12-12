@@ -2106,7 +2106,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// ponytail: the key window's tabs only; a tab in another Basement window isn't found
     func toConsole(_ w: String) { toWorkspace(w, from: window) }  // the main Center's Chief (a second one's has its own)
     var wantWs: String?, wantResume: [String: String] = [:]  // the worktree a dashboard Basement button asked for, if the terminal page wasn't loaded yet
-    /// A puck's `resume` (dash.py add_resume / connectSession) as the page may get it: a harness greenlight knows, a tmux session's name, an agent session ID, and a plain absolute binary path, nothing else.
+    /// A puck's `resume` (dash.py add_resume / connectSession) as the page may get it: a harness greenlight knows, a tmux session's name, an agent session ID, and plain absolute binary and login-directory paths, nothing else.
     func resumeOf(_ o: Any?) -> [String: String] {
         let d = o as? [String: Any] ?? [:]
         var out: [String: String] = [:]
@@ -2114,6 +2114,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if let s = d["session"] as? String, s.range(of: #"^mc-[\w-]{1,64}\z"#, options: .regularExpression) != nil { out["session"] = s }  // as open's; \z: not before a final newline
         if let sid = d["sessionId"] as? String, sid.range(of: #"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\z"#, options: .regularExpression) != nil { out["sessionId"] = sid }
         if let b = d["bin"] as? String, b.range(of: #"^/[\w./@+-]{1,300}\z"#, options: .regularExpression) != nil, !b.contains("..") { out["bin"] = b }
+        // the login directory its session is in: one the page can't type resumes nothing, never another login's session
+        if let home = d["home"] as? String {
+            if home.range(of: #"^/[\w./@+-]{1,300}\z"#, options: .regularExpression) != nil, !home.contains("..") { out["home"] = home } else { out["sessionId"] = nil; out["harness"] = nil }
+        }
         return out
     }
     /// The dashboard's Basement buttons: B1 (the sidebar open) on that worktree. resume (a workspace page's button, issue 157):

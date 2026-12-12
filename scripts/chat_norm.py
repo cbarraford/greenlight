@@ -54,6 +54,15 @@ def _codex_sessions_dir() -> str:
     return val if isinstance(val, str) and val else CODEX_SESSIONS
 
 
+def _codex_rollout(thread):
+    """The thread's newest rollout file under any login's sessions."""
+    import subscriptions  # noqa: PLC0415 - most callers never read a rollout
+
+    roots = [_codex_sessions_dir(), *(str(d / "sessions") for d in subscriptions.directories("codex"))]
+    return max((f for root in dict.fromkeys(roots)
+                for f in glob.glob(os.path.join(glob.escape(root), "*", "*", "*", f"rollout-*-{glob.escape(thread)}.jsonl"))), key=os.path.getmtime)
+
+
 def short(s, n=160):
     s = " ".join(str(s).split())
     return s if len(s) <= n else s[: n - 1] + "…"
@@ -173,7 +182,7 @@ def call(name, inp):
 def codex_base(thread):
     """The thread's (input, output) token totals so far, from its rollout's last token_count; None if unread."""
     try:
-        f = max(glob.glob(os.path.join(_codex_sessions_dir(), "*", "*", "*", f"rollout-*-{glob.escape(thread)}.jsonl")), key=os.path.getmtime)
+        f = _codex_rollout(thread)
         with open(f, "rb") as fh:
             fh.seek(max(0, os.path.getsize(f) - (1 << 20)))
             for line in reversed(fh.read().splitlines()):
@@ -192,7 +201,7 @@ def codex_usage(thread, total=None):
     if not thread:
         return None, None
     try:
-        f = max(glob.glob(os.path.join(_codex_sessions_dir(), "*", "*", "*", f"rollout-*-{glob.escape(thread)}.jsonl")), key=os.path.getmtime)
+        f = _codex_rollout(thread)
         with open(f, "rb") as fh:
             fh.seek(max(0, os.path.getsize(f) - (1 << 20)))
             lines = fh.read().splitlines()

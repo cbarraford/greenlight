@@ -524,14 +524,23 @@ def claude_scan(lines):
 
 
 def claude_projects():
-    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+    """Where Claude keeps transcripts: one folder per login (subscriptions.py)."""
+    import subscriptions  # noqa: PLC0415 - it imports greenlight, which imports this module
+
+    return [d / "projects" for d in subscriptions.directories("claude")]
+
+
+def claude_transcripts(path):
+    """Every login's Claude transcripts of sessions in path."""
+    folder = re.sub(r"[^A-Za-z0-9]", "-", path)
+    return [f for root in claude_projects() for f in (root / folder).glob("*.jsonl")]
 
 
 def claude_turn(path, since_ms=None):
     """claude_scan of the newest Claude transcript of a session in path: (pending AskUserQuestion block, last reply).
     since_ms: one written before then is another session's (the pane's own has said nothing yet)."""
     try:
-        f = max((claude_projects() / re.sub(r"[^A-Za-z0-9]", "-", path)).glob("*.jsonl"), key=lambda f: f.stat().st_mtime)
+        f = max(claude_transcripts(path), key=lambda f: f.stat().st_mtime)
         st = f.stat()
         if since_ms and st.st_mtime * 1000 < since_ms:
             return None, ""

@@ -2243,6 +2243,10 @@ const outLine = (p, act, cls, ...kids) => h("button", {class:"aline" + (cls ? " 
 const SESSION_OK = s => typeof s === "string" && /^mc-[\w-]{1,64}$/.test(s);  // App.swift resumeOf, and its open
 const SESSION_ID_OK = s => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(s);  // App.swift resumeOf
 const RESUME_ID = {claude: id => `claude --resume ${id}`, codex: id => `codex resume ${id}`, opencode: id => `opencode -s ${id}`, gemini: id => `gemini --resume ${id}`, pi: id => `pi --session ${id}`, agy: id => `agy --resume ${id}`};
+const LOGIN_VAR = {claude: "CLAUDE_CONFIG_DIR", codex: "CODEX_HOME"};  // scripts/subscriptions.py
+const HOME_OK = d => typeof d === "string" && /^\/[\w./@+-]{1,300}$/.test(d) && !d.includes("..");  // it's typed in a shell; App.swift resumeOf
+// cmd under the login whose directory home is (a session is only in its own login's); no home: the default one
+const withLogin = (harness, home, cmd) => !home ? cmd : HOME_OK(home) && Object.hasOwn(LOGIN_VAR, harness) ? `env ${LOGIN_VAR[harness]}=${home} ${cmd}` : "";
 const HARNESS_ALIAS = {antigravity: "agy", "claude-code": "claude", "claude code": "claude", "gemini-cli": "gemini"};
 // web:sessions:end
 const SESSION_BIN_OK = b => typeof b === "string" && /^\/[\w./@+-]{1,300}$/.test(b) && !b.includes("..");
@@ -2253,8 +2257,8 @@ function sessionInfo(p){
   const harness = Object.hasOwn(RESUME_ID, h) ? h : "";
   const bin = SESSION_BIN_OK(a.session_bin) ? a.session_bin : "";
   const base = harness ? RESUME_ID[harness](id) : "";
-  const cmd = base && bin ? base.replace(/^\S+/, bin) : base;
-  return {id, harness, bin, cmd};
+  const home = a.session_home || "", cmd = base && withLogin(harness, home, bin ? base.replace(/^\S+/, bin) : base);
+  return {id, harness, bin, home, cmd};
 }
 const shortSid = id => id.length > 10 ? id.slice(0, 8) + "…" : id;
 function announceStatus(text){
@@ -2303,7 +2307,7 @@ function connectSession(p){
     return note("Couldn't open terminal", "Greenlight can't open a terminal at this path (spaces or unusual characters).", true);
   if (c.live) return post({cmd: "basement", path: cur.path, resume: {session: c.live}});
   const s = c.s;
-  post({cmd: "connectSession", path: cur.path, resume: {harness: s.harness, sessionId: s.id, ...(s.bin ? {bin: s.bin} : {})}});
+  post({cmd: "connectSession", path: cur.path, resume: {harness: s.harness, sessionId: s.id, ...(s.bin ? {bin: s.bin} : {}), ...(s.home ? {home: s.home} : {})}});
   ui.connOpened[connKey(cur)] = Date.now(); renderMain(); if (ui.out) outHead();
 }
 function sessionControls(p, scope){

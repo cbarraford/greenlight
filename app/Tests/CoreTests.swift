@@ -2386,6 +2386,11 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           && badRes["sessionId"] == nil && badRes["bin"] == nil && dashRes["sessionId"] == nil
           && nlRes["sessionId"] == nil && uniRes["sessionId"] == nil && bigRes["sessionId"] == nil)
 
+    let loginRes = delegate.resumeOf(["harness": "claude", "sessionId": "abc", "home": "/h/.claude-two"])
+    let badLogin = delegate.resumeOf(["harness": "claude", "session": "mc-a1", "sessionId": "abc", "home": "/h/my dir"])
+    check("resumeOf: a session's login directory goes along; one that can't be typed resumes nothing, only a live session attaches",
+          loginRes["home"] == "/h/.claude-two" && loginRes["sessionId"] == "abc" && badLogin == ["session": "mc-a1"])
+
     // 10. Chief approvals: lifecycle, queue hold, TTL expiry, harness switch, voiceNote, and deny persistence
     do {
         let ac = Core(session: -9099)

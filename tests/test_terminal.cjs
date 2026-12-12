@@ -4198,6 +4198,8 @@ test("term.ws with sessionId opens in the workspace and types the session connec
   const cases = [
     [{harness: "claude", sessionId: sid}, `claude --resume ${sid}\r`],
     [{harness: "claude", sessionId: sid, bin: "/opt/bin/claude"}, `/opt/bin/claude --resume ${sid}\r`],
+    [{harness: "claude", sessionId: sid, bin: "/opt/bin/claude", home: "/h/.claude-two"}, `env CLAUDE_CONFIG_DIR=/h/.claude-two /opt/bin/claude --resume ${sid}\r`],
+    [{harness: "codex", sessionId: sid, home: "/h/.codex-two"}, `env CODEX_HOME=/h/.codex-two codex resume ${sid}\r`],
     [{harness: "codex", sessionId: sid}, `codex resume ${sid}\r`],
     [{harness: "agy", sessionId: sid}, `agy --resume ${sid}\r`],
     [{harness: "opencode", sessionId: "ses_123"}, "opencode -s ses_123\r"],
@@ -4216,8 +4218,15 @@ test("term.ws with sessionId opens in the workspace and types the session connec
   const beforeBad = (await posts(page, "in")).length;
   await page.evaluate(() => term.ws("/w/sidebar", {harness: "claude", sessionId: "id; touch /tmp/pwn"}));
   await page.evaluate(() => term.ws("/w/review", {harness: "claude", sessionId: "aé"}));
+  // a login directory the page can't type: nothing runs, under that login or another
+  await page.evaluate(id => term.ws("/w/sidebar", {harness: "claude", sessionId: id, home: "/h/my dir; id"}), sid);
+  await page.evaluate(() => term.ws("/w/sidebar", {harness: "claude", home: "/h/$(id)"}));
   const typedBad = (await posts(page, "in")).slice(beforeBad).map(m => m.d).join("");
   assert.equal(typedBad, "", "invalid sessionId must not fall through to --continue or type anything: " + typedBad);
+  const opens = (await posts(page, "open")).length;
+  await page.evaluate(() => term.ws("/w/sidebar", {harness: "claude", home: "/h/.claude-two"}));
+  const cont = (await posts(page, "open")).slice(opens);
+  assert.deepEqual(await ins(page, cont[0].id), ["env CLAUDE_CONFIG_DIR=/h/.claude-two claude --continue\r"], "continuing also stays in the session's login");
   // Pre-restore pendingWs path (as App.swift openSessionWindow sends term.ws before term.restore(null))
   const prePage = await page.context().browser().newPage();
   await prePage.addInitScript(() => {

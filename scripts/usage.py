@@ -27,6 +27,7 @@ that started after the last fetch (the footer's ↻) fetches again, except durin
 Google's API answers only the client a token belongs to, by User-Agent: each request names agy or Gemini CLI.
 """
 import contextlib
+import hashlib
 import http.client
 import json
 import math
@@ -34,8 +35,10 @@ import os
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
@@ -176,11 +179,21 @@ def claude_windows(d):
     return out
 
 
-def _keychain():
+CLAUDE_ITEM = "Claude Code-credentials"
+
+
+def claude_service(root):
+    """The Keychain item Claude Code keeps a login in: one per CLAUDE_CONFIG_DIR, named after a hash of that string."""
+    if subscriptions.is_default("claude", root):
+        return CLAUDE_ITEM
+    return f"{CLAUDE_ITEM}-{hashlib.sha256(unicodedata.normalize('NFC', str(root)).encode()).hexdigest()[:8]}"
+
+
+def _keychain(service=CLAUDE_ITEM):
     if sys.platform != "darwin":
         return None
     try:
-        p = subprocess.run(["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
+        p = subprocess.run(["security", "find-generic-password", "-s", service, "-w"],
                            capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.SubprocessError) as e:
         raise Failed("couldn't read Claude Code's Keychain item", "keychain", KEYCHAIN_WAIT) from e
@@ -202,11 +215,12 @@ def _claude_api(token):
 
 
 def claude(root=None):
-    explicit = root is not None
-    root = Path(root) if root is not None else Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    """root: a configured subscription's directory; None is the inherited login."""
+    service = CLAUDE_ITEM if root is None else claude_service(root)
+    root = Path(root or os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     o = (_json(root / ".credentials.json") or {}).get("claudeAiOauth")
-    if not explicit and not (isinstance(o, dict) and o.get("accessToken")):
-        o = (_keychain() or {}).get("claudeAiOauth")
+    if not (isinstance(o, dict) and o.get("accessToken")):
+        o = (_keychain(service) or {}).get("claudeAiOauth")
     if not (isinstance(o, dict) and o.get("accessToken")):
         raise SignedOut()
     if _expired(o.get("expiresAt")):
@@ -490,7 +504,7 @@ def gemini():
     return {"windows": google_pools(q.get("buckets")), "src": "api", **_google_plan(lca)}
 
 
-SOURCES = {"claude": claude, "codex": codex, "opencode": opencode, "pi": pi, "agy": agy, "gemini": gemini}
+SOURCES: dict[str, Callable[..., dict]] = {"claude": claude, "codex": codex, "opencode": opencode, "pi": pi, "agy": agy, "gemini": gemini}
 
 
 # the cache ------------------------------------------------------------------------------------------------------------
@@ -505,13 +519,8 @@ def fetch(name):
             fn = SOURCES.get(provider)
             if fn is None:
                 raise Unavailable("Greenlight has no usage source for this agent yet")
-            location = subscriptions.environment(provider, sub)
-            if location and provider == "claude":
-                out = claude(location["CLAUDE_CONFIG_DIR"])
-            elif location and provider == "codex":
-                out = codex(location["CODEX_HOME"])
-            else:
-                out = fn()
+            location = subscriptions.directory(provider, sub)
+            out = fn(location) if location else fn()
         except SignedOut:
             sp["state"] = "out"
             return {**base, "state": "out", "next": now + TTL * 5}

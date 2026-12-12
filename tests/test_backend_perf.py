@@ -553,7 +553,7 @@ def test_transcript_files_keeps_resumed_and_subagent_codex_rollouts(isolated_hom
     long_ago = time.time() - 400 * 86400
     os.utime(old_day, (long_ago, long_ago))  # the dir: untouched since its day; the file: appended to just now
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
-    monkeypatch.setattr(dash.ade_common, "claude_projects", lambda: tmp_path / "no-claude")
+    monkeypatch.setattr(dash.ade_common, "claude_projects", lambda: [tmp_path / "no-claude"])
     monkeypatch.setenv("AGY_HOME", str(tmp_path / "no-agy"))
     found = {f.name for f, kind in dash.transcript_files(ws) if kind == "codex"}
     assert found == {resumed.name, sub.name}, found

@@ -85,6 +85,7 @@ extension App {
             if let h = r["harness"], let sid = r["sessionId"] {
                 var clean = ["harness": h, "sessionId": sid]
                 if let bin = r["bin"] { clean["bin"] = bin }
+                if let home = r["home"] { clean["home"] = home }
                 clean["_runHost"] = snapHostByPath[path]
                 openSessionWindow(path: path, resume: clean, only: l.map(\.only) ?? mainOnly, from: from.window)
             }

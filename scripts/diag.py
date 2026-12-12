@@ -348,6 +348,9 @@ def install(comp):
     def hook(t, e, tb):
         if not issubclass(t, KeyboardInterrupt):
             event("uncaught", **failure(e, tb))
+        if t.__name__ == "ConfigError":  # subscriptions.py's: a config.json mistake, and the message says which
+            print(e, file=sys.stderr)
+            return
         prev(t, e, tb)
     sys.excepthook = hook
 

@@ -22,6 +22,7 @@ import urllib.parse
 import uuid
 
 import greenlight
+import subscriptions
 from window_scope import in_window, window_only
 
 SCRIPTS = os.path.dirname(os.path.realpath(__file__))
@@ -116,7 +117,8 @@ def profile(wts=None):
     """claude's `--settings` for a Chief turn in safe mode (see the module docstring)."""
     wts, excluded = _workspace_dirs() if wts is None else (wts, [])
     wts = [w for w in wts if _safe_dir(w)]
-    logs = [os.path.expanduser("~/.claude/projects"), os.path.join(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex"), "sessions")]
+    logs = [os.path.expanduser("~/.claude/projects"), *(str(d / leaf) for name, leaf in (("claude", "projects"), ("codex", "sessions"))
+                                                       for d in subscriptions.directories(name))]
     # Pin the configured transcript destinations at launch. The reader refuses links below a root.
     logs = [os.path.realpath(d) for d in logs if _safe_dir(d) and os.path.isdir(d) and _safe_dir(os.path.realpath(d))]
     dirs = list(dict.fromkeys(d for d in (SKILL, home(), *wts, *logs) if _safe_dir(d) and os.path.isdir(d)))
