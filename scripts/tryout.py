@@ -27,6 +27,7 @@ import shlex
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -980,12 +981,18 @@ def exec_local(
 # ---- Remote SSH sync, doctor, GC, and artifact pull ----
 
 def _sync_file(root: Path, rel: Path) -> bool:
+    """Copy regular files and relative links to files or directories in this checkout."""
     path = root / rel
-    if not path.is_file():
+    try:
+        mode = path.lstat().st_mode
+        if not stat.S_ISLNK(mode):
+            return stat.S_ISREG(mode)
+        if path.readlink().is_absolute():
+            return False
+        target = path.resolve(strict=True)
+        return target.is_relative_to(root) and (target.is_file() or target.is_dir())
+    except (OSError, RuntimeError):  # A missing target or symlink loop leaves the mirror incomplete.
         return False
-    if not path.is_symlink():
-        return True
-    return not Path(os.readlink(path)).is_absolute() and path.resolve().is_relative_to(root)
 
 
 def _collect_sync_files(root: Path) -> list[Path]:
@@ -1008,10 +1015,11 @@ def _collect_sync_files(root: Path) -> list[Path]:
 
 def _tar_bytes(root: Path, files: list[Path]) -> bytes:
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    # Git owns the file list. Never walk a directory link or pull in ignored children.
+    with tarfile.open(fileobj=buf, mode="w:gz", dereference=False) as tf:
         for rel in files:
             if _sync_file(root, rel):
-                tf.add(root / rel, arcname=str(rel))
+                tf.add(root / rel, arcname=str(rel), recursive=False)
     return buf.getvalue()
 
 

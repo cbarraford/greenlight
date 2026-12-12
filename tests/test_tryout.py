@@ -1126,3 +1126,31 @@ def test_remote_sync_includes_internal_links_and_flags_an_incomplete_tree(isolat
     assert synced["ok"] and not synced["complete"]
     assert (remote / "internal").is_symlink() and (remote / "internal").read_text() == "fixture"
     assert not (remote / "external").is_symlink()
+
+
+def test_sync_preserves_tracked_directory_alias_without_collecting_ignored_children(isolated_env, tmp_path):
+    _, _, tryout, _, _, _, _ = isolated_env
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    original = repo / "shared" / "guide"
+    original.mkdir(parents=True)
+    (original / "README.md").write_text("shared")
+    (repo / ".gitignore").write_text("ignored.txt\n")
+    (original / "ignored.txt").write_text("ignored")
+    aliases = repo / "aliases"
+    aliases.mkdir()
+    (aliases / "guide").symlink_to("../shared/guide", target_is_directory=True)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    with mock.patch.object(tryout, "_ssh_run", side_effect=_local_ssh):
+        synced = tryout.sync_to_remote("mini", repo, "internal", str(tmp_path / "remote"))
+    assert synced["ok"] and synced["complete"]
+    alias = Path(synced["remote_path"]) / "aliases" / "guide"
+    assert alias.is_symlink() and (alias / "README.md").read_text() == "shared"
+    assert not (alias / "ignored.txt").exists()
+
+    (repo / "external").symlink_to("..", target_is_directory=True)
+    (repo / "absolute").symlink_to(original, target_is_directory=True)
+    (repo / "loop").symlink_to("loop")
+    (repo / "broken").symlink_to("missing")
+    candidates = tryout._collect_sync_files(repo)
+    assert not {"external", "absolute", "loop", "broken"} & {str(p) for p in candidates}
