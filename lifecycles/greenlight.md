@@ -30,7 +30,7 @@ Options: `automerge`
 
 ## Checklist
 
-- `tests/test_uitest.py` (injecting or changing a dashboard puck): Hold the incoming stream revision steady on single and merged feeds. Check the open picker turns into the trust sheet immediately and no answer is sent.
+- `tests/test_uitest.py` (injecting or changing a dashboard puck): Hold the incoming stream revision steady on single and merged feeds. Check the open picker turns into the trust sheet immediately and no answer is sent. Inspect the light and dark trust sheet and queue screenshots from mini. If a later check fails, the native log lists each path under `trust screenshot`.
 
 - `scripts/hook_setup.py` (Codex relay hook deadlines): Install and reinstall the hooks, then exercise a real permission hook during a cold Simulator boot under load. Confirm it reaches the stream without a hook timeout, and record both the hook deadline and delivery time.
 

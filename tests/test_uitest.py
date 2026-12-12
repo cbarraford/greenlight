@@ -1874,6 +1874,7 @@ def verify_trust_prompt(ui1: uitest.UITestSession, shot_dir: Path) -> None:
             shot = shot_dir / f"trust-{tag}-{look}.png"
             assert ui1.screenshot(shot, window="dashboard")["ok"]
             assert_png(shot)
+            print(f"ok  trust screenshot: {shot}", flush=True)
 
     trusting = ("__probe.agent = {...__probe.agent, last: '', asking: {agent: 'codex', kind: 'trust', "
                 "text: 'Do you trust the files in this folder?', cmd: ''}}; mc.update(ui.raw)")
