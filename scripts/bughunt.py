@@ -2223,6 +2223,15 @@ def _agent_fallback_why(out: str, rc: int) -> str | None:
     return "rate_limit" if LIMIT_RE.search(out) else None
 
 
+def _no_reviewer(agents: list[str] | None) -> tuple[str, int, str]:
+    # Preserve the missing executable diagnostic for an explicitly requested runner.
+    if agents and len(agents) == 1:
+        name = harness.canonical(agents[0])
+        if name in harness.REVIEW_CONTROLS and not harness.installed(name):
+            return f"Missing prompt-only reviewer: {harness.binary(name)}", 127, name
+    return "No available harness can enforce prompt-only review.", 127, "none"
+
+
 def run_agent_with_fallback(
     prompt: str,
     cwd: Path,
@@ -2238,7 +2247,7 @@ def run_agent_with_fallback(
     candidates = agent_candidates(agents, mode, author)
     last_out, last_rc, last_eng = "No eligible models. See candidate_skip diagnostics for login, installation and quota details.", 1, "none"
     if mode == "review" and not candidates:
-        return "No available harness can enforce prompt-only review.", 127, "none"
+        return _no_reviewer(agents)
     use_tools = mode != "review"
     for idx, (eng, model, effort) in enumerate(candidates):
         last_eng = eng
@@ -4293,6 +4302,8 @@ def _probe_agent_auth(eng: str) -> tuple[bool, str]:
         return False, "not installed"
     eng = harness.canonical(eng)
     if capped := harness.is_capped(eng):
+        if not harness.installed(eng):
+            return False, "not installed"
         # A model-specific hold need not prevent the nightly builder from running.
         if not agent_candidates([eng], "bughunt"):
             return False, f"capped ({capped})"

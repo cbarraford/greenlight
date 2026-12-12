@@ -920,6 +920,7 @@ def test_prompt_only_runners_in_scratch_worktree(gl_home, git_repo, monkeypatch)
     import bughunt
 
     repo = git_repo()
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture")
     marker = repo / "modified"
     private = repo / "CLAUDE.md"
     private.write_text("private instructions")
@@ -1077,6 +1078,7 @@ def test_sec3_toolless_gemini_skip_trust_and_isolated_cwd(harness_env, tmp_path,
 def test_restricted_fallback_distinguishes_missing_from_non_executable(gl_home, monkeypatch):
     import bughunt
 
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture")
     cli = gl_home / "claude"
     monkeypatch.setitem(harness.CONFIG, "harnesses", {"claude": {"bin": str(cli)}})
     monkeypatch.setitem(harness.CONFIG, "model_fallbacks", {"review": ["claude:sonnet"]})

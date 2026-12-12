@@ -46,7 +46,7 @@ import bins
 import diag
 import harness_limits
 import worktree_trust
-from greenlight import CONFIG
+from greenlight import CONFIG, DEFAULT_AGENTS
 from harness_limits import (
     LIMIT_COOLDOWN as LIMIT_COOLDOWN,
     REASON_RES as REASON_RES,
@@ -440,18 +440,18 @@ def _probe_login(name: str) -> bool:
     # keep all output private (login status can print part of an API key).
     command = "login" if name == "codex" else "auth"
     try:
-        p = subprocess.run([binary(name), command, "status"], capture_output=True, text=True, timeout=2)
+        p = subprocess.run([binary(name), command, "status"], capture_output=True, text=True, timeout=10 if name == "claude" else 2)
     except (OSError, subprocess.SubprocessError, UnicodeError):
         return False
     stdout = (p.stdout or "").strip()
+    combined = f"{stdout}\n{p.stderr or ''}"
     if name == "codex":
-        return p.returncode == 0 and any(line.strip().lower().startswith("logged in") for line in (stdout, p.stderr or ""))
+        return p.returncode == 0 and any(line.strip().lower().startswith("logged in") for line in combined.splitlines())
     if stdout:
         with contextlib.suppress(ValueError):
             data = json.loads(stdout)
             if isinstance(data, dict) and "loggedIn" in data:
                 return data["loggedIn"] is True
-    combined = f"{stdout}\n{p.stderr or ''}"
     return p.returncode == 0 and not is_unavailable_error(combined)
 
 
@@ -680,7 +680,7 @@ def fallback_chain(
         chain.append((fh, fm, fb_e if fb_e is not None else effort))
     if fallbacks is not None:
         return chain
-    configured = agents if agents is not None else [*(CONFIG.get("agents") or greenlight.DEFAULT_AGENTS), *(CONFIG.get("harnesses") or {}), default]
+    configured = agents if agents is not None else [*(CONFIG.get("agents") or DEFAULT_AGENTS), *(CONFIG.get("harnesses") or {}), default]
     used = {h for h, _ in seen} | set(exclude)
     for raw_h in configured:
         fh = canonical(raw_h)

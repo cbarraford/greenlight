@@ -1288,6 +1288,15 @@ def test_explicit_config_and_scoped_review_quota(stock_agents, capsys):
     assert bughunt._probe_agent_auth("antigravity") == (True, "fallback model available")
 
 
+def test_doctor_reports_missing_cli_even_during_cooldown(stock_agents):
+    import bughunt
+
+    harness.record_limit("codex", "You've hit your weekly usage limit")
+    assert harness.is_capped("codex") == "cooldown"
+    (stock_agents / "codex").unlink()
+    assert bughunt._probe_agent_auth("codex") == (False, "not installed")
+
+
 def test_excluded_author_and_broken_auth_probe(stock_agents, monkeypatch):
     import bughunt_quality
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
@@ -1311,6 +1320,20 @@ echo '{"loggedIn":false}'
     assert harness.unavailable("codex") == "auth"
     (stock_agents / "codex").write_text("""#!/bin/sh
 [ "$*" = "login status" ] || exit 1
+echo "Warning: update available" >&2
 echo "Logged in using ChatGPT" >&2
 """)
     assert harness.unavailable("codex") is None
+
+
+def test_nightly_reviewer_allows_slow_claude_login(stock_agents, monkeypatch):
+    import bughunt_quality
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    (stock_agents / "claude").write_text("""#!/bin/sh
+[ "$*" = "auth status" ] || exit 1
+sleep 2.1
+echo '{"loggedIn":true}'
+""")
+    assert bughunt_quality.pick_cross_model_reviewer("codex") == ("claude", True)
