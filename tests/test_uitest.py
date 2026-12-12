@@ -1778,7 +1778,6 @@ def verify_sheet_keeps_control(ui: uitest.UITestSession) -> None:
         poke_stream(ui)
 
 
-ANSWER_PROBE = (ROOT / "tests" / "answer_probe.js").read_text()
 BATCH = "batch-probe"
 
 
@@ -1807,7 +1806,7 @@ def verify_batch_keys(ui1: uitest.UITestSession) -> None:
 
     try:  # the stream keeps sending frames: each one gets the probe; answers are kept, never sent to a workspace that isn't there
         ok(f"window.__probe = {json.dumps(probe)}; window.__upd = mc.update; "
-           f"{ANSWER_PROBE}"
+           "mc.update = s => __upd(s.pucks ? {...s, pucks: [...s.pucks.filter(p => p.name !== __probe.name), __probe]} : s); "
            "window.__sent = []; window.__post = post; post = m => m.cmd === 'answer' ? __sent.push(m) : __post(m); mc.update(ui.raw)")
         ui1.wait_for("dashboard", f"Boolean(document.querySelector('.acard[data-name={BATCH}] .open.ans'))", timeout=10)
         assert ui1.native_click("dashboard", f".acard[data-name={BATCH}] .open")["ok"]
@@ -1882,7 +1881,7 @@ def verify_trust_prompt(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     # the stream keeps sending frames: each one gets the probe (set up in the page; every step after this is a real click or key)
     try:
         ok(f"window.__probe = {json.dumps(probe)}; window.__upd = mc.update; "
-           f"{ANSWER_PROBE}"
+           "mc.update = s => __upd(s.pucks ? {...s, pucks: [...s.pucks.filter(p => p.name !== __probe.name), __probe]} : s); "
            "window.__sent = []; window.__post = post; post = m => { __sent.push(m); __post(m) }; mc.update(ui.raw)")
         ui1.wait_for("dashboard", f"Boolean(document.querySelector('.acard[data-name={TRUST}] .open.ans'))", timeout=10)
         assert ui1.native_click("dashboard", f".acard[data-name={TRUST}] .open")["ok"]

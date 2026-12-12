@@ -279,13 +279,7 @@ def _stop_group(p, grace=5):
 def _tree(pid):
     """`pid` and every process under it. Taken before a signal: a child's link to a dead parent is gone."""
     try:
-        cmd = ["ps", "-A", "-o", "pid=,ppid="]
-        snapshot = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-        # A gate stopping its driver can also signal this ps during the driver's own teardown.
-        # Retry before killing the parent, while detached children can still be found.
-        if snapshot.returncode in (-signal.SIGTERM, -signal.SIGHUP):
-            snapshot = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-        rows = snapshot.stdout
+        rows = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
         return [pid]
     kids: dict[int, list[int]] = {}

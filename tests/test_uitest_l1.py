@@ -404,8 +404,7 @@ def both_centers_up(ui, a, down_and_up, on_main):
     tw = f"terminal:{wid}"
     ui.wait_for(tw, "Boolean(window.term && term.isRestored())", timeout=20)
     assert ui.action("floorBar", window=tw, to="basement")["ok"]  # a New window opens on the Pipe: its sidebar holds the Jump button
-    # The sidebar drops noside before it slides into view. A native click needs Jump at its final coordinates.
-    ui.wait_for(tw, "!document.body.classList.contains('noside') && !document.body.classList.contains('sliding')")
+    ui.wait_for(tw, "!document.body.classList.contains('noside')")
     palette_jump(ui, tw, "#jump", "action", "Greenlight Center", "appAct:goCenter")
     wait(lambda: on_main(ui.state()), what="up from the extra Basement window: the main Center, not L1 a")
     assert ui.action("close", window=tw)["ok"]
