@@ -1604,7 +1604,9 @@ def _preview_error(out: dict) -> str:
 
 
 def tree_preview(path, payload_text=""):
-    """Live Apple app preview actions for the Basement drawer: status, run, snap, stop, appearance."""
+    """Basement preview controls and reattachable verification runs."""
+    import preview_runs
+    import web_env
     import ios
     import macos_app
 
@@ -1626,16 +1628,35 @@ def tree_preview(path, payload_text=""):
                  "device": ios_info.get("device") if want_plat == "ios" else "macOS Desktop",
                  "sim_udid": ios_info.get("sim_udid") or "", "bundle_id": (ios_info if want_plat == "ios" else mac_info).get("bundle_id") or "",
                  "isolated_bundle_id": mac_info.get("isolated_bundle_id") or ""}
-    if want_plat == "none":
-        res["shots"] = _verify_thumbs(path)
+    res["request"] = req.get("request")
+    if want_plat == "none" and web_env.is_web_project(path):
+        want_plat = "web"
+        res.update(platform="web", scheme=Path(path).name, device="Chromium", isolated_bundle_id="")
+    target = f"{res['scheme']} · {res['device']}" if want_plat != "web" else "Chromium"
+    if (action == "snap" and want_plat not in ("ios", "macos")) or (action == "verify" and want_plat != "web"):
+        return {**res, "ok": False, "error": "Preview target changed"}
+    if want_plat == "web":
+        if action == "open":
+            service = web_env.start(path, claim=True)
+            if service.get("ok"):
+                res["port"] = service["ports"]["web"]
+            else:
+                res.update(ok=False, error=service.get("error") or str(service.get("health")))
+        elif action == "stop":
+            res.update(web_env.stop(path))
+    res.update(preview_runs.request(path, action, want_plat, target, str(req.get("id", ""))))
+    if action == "result":
+        res["shots"] = _verify_thumbs("", res, limit=12)
+    if want_plat == "web":
+        return res
+    if want_plat == "none" or action in ("snap", "log", "result", "cancel") or res["run"] and action == "status":
+        if not res["run"]:
+            res["shots"] = _verify_thumbs(path)
         return res
     out: dict | None = None
     if action == "run":
         out = ios.run_app(path) if want_plat == "ios" else macos_app.run_app(path)
         res.update({k: out[k] for k in ("ok", "error", "crashes", "sim_udid", "bundle_id") if k in out})
-    elif action == "snap":
-        out = ios.snap_matrix(path) if want_plat == "ios" else macos_app.snap_windows(path)
-        res.update({k: out[k] for k in ("ok", "error", "evidence") if k in out})
     elif action == "stop":
         out = ios.sim_action("shutdown", path) if want_plat == "ios" else macos_app.stop_app(path)
         res.update({k: out[k] for k in ("ok", "error") if k in out})

@@ -3879,6 +3879,206 @@ test("Basement Apple preview drawer opens via toolbar button and ⌘⇧I, runs a
     "closed preview drawer ignores artifact events");
   await page.keyboard.press("Meta+Shift+I");
   assert.equal(await page.$eval("#preview", e => e.hidden), false, "⌘⇧I reopens preview drawer");
+  const active = {op:"preview", path:"/w/fix-login", platform:"ios", scheme:"PulseApp",
+    run:{id:"12345678", action:"Capture", target:"iPhone 16", host:"sim", revision:"cdefabcd", phase:"Capturing", active:true}};
+  await page.evaluate(o => term.tree(o), active);
+  assert.ok(await page.getByRole("button", {name:"Capture", exact:true}).isDisabled());
+  await page.getByRole("button", {name:"Cancel verification"}).click();
+  const cancel = JSON.parse((await posts(page, "tree")).filter(m => m.op === "preview").pop().text);
+  assert.equal(cancel.action, "cancel");
+  assert.equal(cancel.id, active.run.id);
+});
+
+test("preview polling keeps Enter on the selected run and disclosure", async page => {
+  await page.evaluate(() => newTab("/w/fix-login"));
+  await page.click("#pvbtn");
+  const drawer = page.locator("#preview");
+  const history = drawer.locator(".pvhistory");
+  const old = {id:"11111111a", host:"test", target:"Chromium", action:"Verify routes", phase:"Finished", revision:"working", result:true};
+  const selected = {...old, id:"11111111b"};
+  const current = {op:"preview", path:"/w/fix-login", platform:"web", history:[old, selected],
+    run:{...old, id:"22222222", phase:"Checking routes", active:true, result:false}};
+  const message = async () => JSON.parse((await posts(page, "tree")).filter(m => m.op === "preview").pop().text);
+  let answered;
+  const reply = async (data = {}) => {
+    const request = await message();
+    answered = request.request;
+    await page.evaluate(o => term.tree(o), {...current, ...request, ...data});
+  };
+  const poll = async (target, data, after = target) => {
+    assert.ok(await target.evaluate(e => e === document.activeElement), "focused before poll");
+    await page.waitForFunction(last => JSON.parse(window.__posts.filter(m => m.op === "preview").pop().text).request > last, answered);
+    assert.equal((await message()).action, "status");
+    await reply(data);
+    assert.ok(await after.evaluate(e => e === document.activeElement), "still focused after poll");
+  };
+  await reply();
+  const summary = history.locator("summary");
+  await summary.focus();
+  await page.keyboard.press("Enter");
+  await poll(summary);
+  for (const [label, action, tabs] of [["View evidence", "result", 4], ["View log", "log", 3]]) {
+    const target = history.getByRole("button", {name:label}).last();
+    await summary.focus();
+    if (ENGINE === "webkit") await target.focus(); // macOS Tab skips buttons
+    else for (let i = 0; i < tabs; i++) await page.keyboard.press("Tab");
+    if (action === "log") {
+      // Scroll away from the focused row to read the previous result.
+      await drawer.locator(".pvb").evaluate(e => { e.scrollTop = 0 });
+      assert.ok(await target.evaluate(e => e.getBoundingClientRect().top > innerHeight));
+    }
+    await poll(target);
+    if (action === "log") assert.equal(await drawer.locator(".pvb").evaluate(e => e.scrollTop), 0);
+    await page.keyboard.press("Enter");
+    const request = await message();
+    assert.equal(request.action, action);
+    assert.equal(request.id, selected.id);
+    await reply({detail_id:selected.id, detail:"Output\n".repeat(80), report:action === "result" ? "Report" : null});
+    if (action === "result") {
+      const details = drawer.locator(".pvreport summary");
+      await details.focus();
+      await page.keyboard.press("Enter");
+      await poll(details);
+      await page.keyboard.press("Enter");
+      assert.ok(await drawer.getByText("Report", {exact:true}).isHidden());
+    }
+  }
+
+  // A second window starts a new run before the next poll.
+  await summary.click();
+  const log = drawer.getByRole("button", {name:"View log"}).first();
+  await log.focus();
+  const body = drawer.locator(".pvb");
+  await body.evaluate(e => { e.scrollTop = e.scrollHeight });
+  const reading = await body.evaluate(e => e.scrollTop);
+  assert.ok(reading > 0);
+  const replacement = {...current.run, id:"44444444"};
+  await poll(log, {run:replacement, history:[{...current.run, active:false}, old, selected]},
+    history.getByRole("button", {name:"View log"}).first());
+  assert.equal(await body.evaluate(e => e.scrollTop), reading);
+  await page.keyboard.press("Enter");
+  assert.equal((await message()).action, "log");
+  assert.equal((await message()).id, current.run.id);
+});
+
+test("preview scroll and history stay in their workspace", async page => {
+  const body = page.locator("#preview .pvb");
+  const open = name => page.locator("#tree .ws").filter({hasText:name}).first().click();
+  const run = {id:"12345678", action:"Verify routes", revision:"working", phase:"Failed", error:"Long error ".repeat(500)};
+  const reply = path => page.evaluate(o => term.tree(o),
+    {op:"preview", action:"status", path, platform:"web", run, history:[{...run, id:"87654321"}]});
+  await open("fix-login");
+  await page.click("#pvbtn");
+  await reply("/w/fix-login");
+  await open("sidebar");
+  await reply("/w/sidebar");
+  await body.getByText("Earlier runs").click();
+  assert.ok(await body.evaluate(e => e.scrollTop > 0));
+  await open("fix-login");
+  assert.equal(await body.evaluate(e => e.scrollTop), 0);
+  assert.equal(await body.locator(".pvhistory").evaluate(e => e.open), false);
+});
+
+test("preview reconciles a late start after reopening and keeps the selected evidence expanded", async page => {
+  await page.evaluate(() => newTab("/w/fix-login"));
+  await page.click("#pvbtn");
+  const drawer = page.locator("#preview");
+  const button = name => drawer.getByRole("button", {name, exact:true});
+  const message = async () => JSON.parse((await posts(page, "tree")).filter(m => m.op === "preview").pop().text);
+  const reply = async (request, data) => page.evaluate(o => term.tree(o),
+    {op:"preview", path:"/w/fix-login", platform:"web", ...request, ...data});
+  const old = {id:"11111111", host:"test", target:"Chromium", action:"Verify routes", phase:"Finished", revision:"working", active:false, result:true};
+  const run = {...old, id:"22222222", phase:"Checking routes", active:true, result:false};
+  const current = {run, history:[old, {...old, id:"33333333"}]};
+  await reply(await message(), {run:old});
+  await button("Verify routes").click();
+  const start = await message();
+  await button("Close preview").click();
+  await page.click("#pvbtn");
+  const reopened = await message();
+  await reply(reopened, {run:old});
+  await reply(start, {run:{...run, phase:"Starting"}});
+  const fresh = await message();
+  assert.equal(fresh.action, "status");
+  assert.ok(fresh.request > reopened.request);
+  assert.doesNotMatch(await drawer.textContent(), /Starting/);
+  await reply(fresh, current);
+  assert.ok(await button("Cancel verification").isEnabled());
+  await drawer.getByText("Earlier runs").click();
+  await button("View evidence").first().click();
+  await reply(await message(), {...current, detail_id:old.id, detail:"Screenshots", report:"First report"});
+  await drawer.getByText("Result details").click();
+  await page.waitForFunction(() => JSON.parse(window.__posts.filter(m => m.op === "preview").pop().text).action === "status");
+  await reply(await message(), current);
+  assert.ok(await drawer.getByText("First report").isVisible());
+  await button("View evidence").last().click();
+  await reply(await message(), {...current, detail_id:"33333333", detail:"Screenshots", report:"Second report"});
+  const second = drawer.getByText("Second report");
+  assert.equal(await second.count(), 1);
+  assert.ok(await second.isHidden());
+
+  // If admission beats the reopened status reply, let that read finish, then reconcile.
+  await button("Close preview").click();
+  await page.click("#pvbtn");
+  await reply(await message(), {platform:"ios", run:old});
+  await button("Capture").click();
+  const capture = await message();
+  await button("Close preview").click();
+  await page.click("#pvbtn");
+  const pending = await message();
+  await reply(capture, {platform:"ios", run});
+  assert.deepEqual(await message(), pending);
+  await reply(pending, {platform:"ios", run:old});
+  const retry = await message();
+  assert.equal(retry.action, "status");
+  assert.ok(retry.request > pending.request);
+  await reply(retry, {platform:"ios", run});
+  assert.ok(await button("Cancel verification").isEnabled());
+
+  // A late bridge failure lacks an action. Recheck without replacing the active run.
+  await reply({request:capture.request}, {platform:null, error:"offline"});
+  assert.ok((await message()).request > retry.request);
+  assert.doesNotMatch(await drawer.textContent(), /offline/);
+});
+
+test("preview reattaches, ignores late replies and reconciles before retry", async page => {
+  await page.evaluate(() => newTab("/w/fix-login"));
+  await page.click("#pvbtn");
+  const message = async () => JSON.parse((await posts(page, "tree")).filter(m => m.op === "preview").pop().text);
+  const reply = async data => page.evaluate(o => term.tree({op:"preview", path:"/w/fix-login", ...o}), data);
+  const button = name => page.locator("#preview").getByRole("button", {name, exact:true});
+  await reply({platform:"web"});
+  await button("Open preview").click();
+  assert.equal((await message()).action, "open");
+  await reply({platform:"web", action:"open", port:20123});
+  assert.equal((await posts(page, "port")).pop().port, 20123);
+  await button("Verify routes").click();
+  const start = await message();
+  assert.equal(start.action, "verify");
+  await button("Close preview").click();
+  await page.click("#pvbtn");
+  const run = {id:"12345678", host:"test", action:"Verify routes", phase:"Checking routes", revision:"working", active:true};
+  await reply({platform:"web", run, request:(await message()).request});
+  await reply({platform:"web", run:null, request:start.request});
+  assert.ok(await button("Verify routes").isDisabled());
+  await button("View log").click();
+  assert.equal((await message()).id, run.id);
+  await reply({platform:"web", run, detail:"Started Chromium"});
+  assert.match(await page.textContent("#preview"), /Started Chromium/);
+  await button("Cancel verification").click();
+  assert.equal((await message()).id, run.id);
+  await reply({error:"offline"});
+  assert.match(await page.textContent("#preview"), /Status unknown.*Checking routes/s);
+  assert.equal(await button("Verify routes").count(), 0);
+  await button("Reconnect").click();
+  assert.equal((await message()).action, "status");
+  await reply({platform:"web", run:{...run, active:false, phase:"Finished", result:true}});
+  await button("View evidence").click();
+  assert.equal((await message()).action, "result");
+  await reply({platform:"web", run:{...run, active:false}, detail:"Four screenshots"});
+  assert.match(await page.textContent("#preview"), /Four screenshots/);
+  await button("Stop preview").click();
+  assert.equal((await message()).action, "stop");
 });
 
 test("restore() discards corrupt partial tab trees cleanly without crashing show/render/snap (BUG-UI-4)", async page => {

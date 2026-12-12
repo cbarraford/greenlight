@@ -83,13 +83,23 @@ async function main() {
   fs.mkdirSync(plan.out_dir, { recursive: true });
   const out = { ok: true, shots: [], console_errors: [], page_errors: [], failed_requests: [] };
   const usedFiles = new Set();
+  const cancel = plan.cancel_file && setInterval(() => {
+    if (fs.existsSync(plan.cancel_file)) {
+      out.canceled = true;
+      clearInterval(cancel);
+      browser.close().catch(() => {});
+    }
+  }, 200);
   try {
     for (const [vpName, vp] of Object.entries(plan.viewports)) {
       for (const scheme of plan.schemes) {
         for (const route of plan.routes) await snapOne(browser, plan, baseOrigin, route, scheme, vpName, vp, usedFiles, out);
       }
     }
+  } catch (e) {
+    if (!out.canceled) throw e;
   } finally {
+    if (cancel) clearInterval(cancel);
     await browser.close();
   }
   process.stdout.write(JSON.stringify(out));
