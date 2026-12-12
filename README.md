@@ -224,10 +224,12 @@ When several sessions share a directory, check the conversation before continuin
 question has no reply card, answer in the terminal. For image tasks, choose a model that can
 interpret images and confirm it can describe the contents.
 
-Chief sends the scoped board and a handoff on fallback. Keep key decisions in workspace notes
-because native conversation history stays with the original provider. After changing standing
-instructions, start a fresh Codex or Antigravity conversation to pick up the new text. Claude Code
-receives the instructions on each turn. Only Claude Code supports Chief's Compact action.
+Chief refreshes standing instructions when you resume a conversation. When you switch providers
+or quota fallback kicks in, Chief shares the scoped board and excerpts from up to four recent
+exchanges in the same window and workspace selection. Clear removes this local history. Keep key
+decisions in workspace notes because native conversation history stays with the original provider.
+Under **Context**, **Compact** uses Claude Code’s built-in summary. On other providers it starts
+a fresh session with those excerpts.
 
 Chief's Claude permission profile can turn supported denials into approval cards. On Codex and
 Antigravity, check the CLI permissions if a read fails without a card. Leave bypass off. A
