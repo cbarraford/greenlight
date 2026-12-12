@@ -17,7 +17,7 @@ Protocol (line-delimited JSON on stdin/stdout; binary PTY payloads are base64-en
                  {"op":"in","id":"0:1","d":"<b64>"}
                  {"op":"size","id":"0:1","cols":120,"rows":40}
                  {"op":"close","id":"0:1","session":"mc-...","kill":true}
-                 {"op":"warm","cwd":"/path"}
+                 {"op":"warm","cwd":"/path","from":"mc-..."}
                  {"op":"kill","session":"mc-..."}
                  {"op":"metrics"}
                  {"op":"ping"}
@@ -242,7 +242,7 @@ class PaneProc:
 
 
 class StandbyPool:
-    """Keeps at most one pre-warmed `gl-warm-*` tmux session for the active workspace."""
+    """Keeps at most one pre-warmed `gl-warm-*` tmux session for the focused pane's folder."""
 
     def __init__(self, tmux_bin: str | None, socket: str, env: dict[str, str]) -> None:
         self.tmux_bin = tmux_bin
@@ -899,6 +899,15 @@ class TermBridge:
         if emit_exit:
             self.send({"e": "exit", "id": pane_id, "code": code})
 
+    def _pane_dir(self, msg: dict[str, Any]) -> str:
+        """Warm and open in the same folder. Recheck at open in case the source moved or closed."""
+        src = valid_session(msg.get("from"))
+        live = self.pool.pane_cwd(src) if src and src != msg.get("session") else ""
+        # tmux can briefly report no path while the shell starts. Don't displace the standby on that hint.
+        if msg.get("op") == "warm" and src and not live and self.pool.warm_cwd:
+            return self.pool.warm_cwd
+        return resolve_cwd(live if live and os.path.isdir(live) else msg.get("cwd"))
+
     def _handle_open(self, msg: dict[str, Any]) -> None:
         pane_id = valid_pane_id(msg.get("id"))
         session = valid_session(msg.get("session"))
@@ -906,11 +915,7 @@ class TermBridge:
             return
         self.pool.wait_pending_kills(session=session, timeout=2.0)
         self._drop_pane(pane_id, emit_exit=False)
-        home = resolve_cwd(msg.get("cwd"))
-        # a new shell beside a pane (`from`, its session) starts in that pane's live folder; none here or gone: the workspace's
-        src = valid_session(msg.get("from"))
-        live_dir = self.pool.pane_cwd(src) if src and src != session else ""
-        cwd = resolve_cwd(live_dir) if live_dir and os.path.isdir(live_dir) else home  # deleted: "/x (deleted)"
+        cwd = self._pane_dir(msg)
         cols, rows = clamp_size(msg.get("cols"), msg.get("rows"))
         self.pool.set_size(cols, rows)
         run = sanitize_text(msg.get("run"))
@@ -921,8 +926,9 @@ class TermBridge:
             for mark in marks:
                 self._emit_out(pane_id, mark, mark=True)
             self.send({"e": "opened", "id": pane_id, "warm": warm})
-            if not run:
-                self.pool.warm(home)  # the next plain tab opens in the workspace's folder
+            # A background launch without a source must not displace the focused pane's standby.
+            if not run and (not self.pool.warm_name or valid_session(msg.get("from"))):
+                self.pool.warm(cwd)
         except (OSError, ValueError):
             if tmp_file:
                 with contextlib.suppress(OSError):
@@ -1027,7 +1033,7 @@ class TermBridge:
         elif op == "close":
             self._handle_close(msg)
         elif op == "warm":
-            self.pool.warm(resolve_cwd(msg.get("cwd")))
+            self.pool.warm(self._pane_dir(msg))
         elif op == "kill":
             self._handle_kill(msg)
         elif op == "config":

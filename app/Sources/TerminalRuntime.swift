@@ -405,7 +405,7 @@ final class SshMux {
 }
 
 /// Manages one persistent `scripts/term_bridge.py` process per host (main-thread only).
-/// Multiplexes all terminal pane PTY I/O + a per-workspace `gl-warm-*` standby tmux shell over one
+/// Multiplexes all terminal pane PTY I/O + a `gl-warm-*` standby shell in the focused pane’s folder over one
 /// pipe/SSH stream (~12ms local / ~20-40ms remote tab open), with automatic fallback to SshMux/Pty.
 final class TermBridgePool {
     static let maxInput = 2 * 1024 * 1024
@@ -462,7 +462,7 @@ final class TermBridgePool {
     private var draining = [Bridge]()
     private var paneBridge = [String: Bridge]()
     private var cooldown = [String: Date]()
-    private var lastWarmCwd = [String: String]()
+    private var lastWarm = [String: [String: String]]()
     private var stopping = false
     var onMetrics: ((String, [String: Any]) -> Void)?
 
@@ -588,7 +588,7 @@ final class TermBridgePool {
                             Self.lifecycle("ready", key: b.host, bridge: b)
                             b.send(["op": "config", "tmux_opts": App.tmuxOpts, "hooks": App.paneRecorderHooks(for: b.host),
                                     "tmux_mark": "\u{1b}]6973;greenlight-tmux\u{07}", "run_mark": "\u{1b}]6973;greenlight-run\u{07}"])
-                            if let cwd = self.lastWarmCwd[b.host] { b.send(["op": "warm", "cwd": cwd]) }
+                            if let hint = self.lastWarm[b.host] { b.send(hint) }
                             b.send(["op": "metrics"])
                         case let .opened(id, warm):
                             b.panes[id]?.onOpened(warm)
@@ -638,12 +638,13 @@ final class TermBridgePool {
         bridges[Self.hostKey(targetHost)]?.panes.count ?? 0
     }
 
-    func warm(host targetHost: String, cwd: String) {
+    func warm(host targetHost: String, cwd: String, from: String) {
         guard !stopping, !uitest, !unittest else { return }
         let key = Self.hostKey(targetHost)
-        lastWarmCwd[key] = cwd
+        let hint = ["op": "warm", "cwd": cwd, "from": from]
+        lastWarm[key] = hint
         if let b = bridges[key], b.ready {
-            b.send(["op": "warm", "cwd": cwd])
+            b.send(hint)
         } else {
             ensure(targetHost)
         }

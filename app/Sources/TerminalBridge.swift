@@ -59,7 +59,7 @@ extension App {
                      from: b["from"] as? String ?? "", web: web)  // inheritCd and term_bridge.py check the name
         case "focusWs":
             let ws = b["ws"] as? String ?? ""
-            if runsScripts(ws), let at = paneTarget(ws) { termBridge.warm(host: at.host, cwd: at.cwd) }
+            if runsScripts(ws), let at = paneTarget(ws) { termBridge.warm(host: at.host, cwd: at.cwd, from: session ?? "") }
         case "in":
             let d = b["d"] as? String ?? ""
             if b["reply"] as? Bool == true {

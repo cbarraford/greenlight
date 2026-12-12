@@ -3310,6 +3310,25 @@ test("a drag in Greenlight's tmux is tmux's: press, drag and release reports; th
   assert.equal(await t("t.hasSelection()"), true);
 });
 
+test("agent status scans read the viewport once, then pick up writes and resizes", async page => {
+  const {id} = await selPane(page);
+  const result = await page.evaluate(id => {
+    const p = panes.get(id), t = p.t, w = t.wasmTerm, read = w.getViewport.bind(w);
+    let reads = 0;
+    w.getViewport = () => { reads++; return read() };
+    w.write("\x1b[2J\x1b[Hfirst");
+    working(p);
+    const first = t.buffer.active.getLine(0);
+    const scanned = reads;
+    w.write("\rsecond");
+    const next = t.buffer.active.getLine(0).translateToString(true);
+    w.resize(w.cols + 1, w.rows);
+    const resized = t.buffer.active.getLine(0).translateToString(true);
+    return [scanned, reads, first.translateToString(true), next, resized];
+  }, id);
+  assert.deepEqual(result, [1, 3, "first", "second", "second"]);
+});
+
 test("a full terminal repaint reads the viewport once and skips undecorated spaces", async page => {
   const {id} = await selPane(page);
   const result = await page.evaluate(id => {
@@ -4111,6 +4130,78 @@ test("newTab fits the pane once at its final geometry before posting open", asyn
   assert.ok(res.open[0].cols > 20 && res.open[0].rows > 5, "fitted at real viewport dimensions");
   assert.equal(res.activeHidden, false);
   assert.equal(res.othersHidden, true);
+});
+
+test("a new terminal never paints a closed pane's cells, even before its first PTY bytes", async page => {
+  const result = await page.evaluate(() => {
+    const ctx = CanvasRenderingContext2D.prototype, draw = ctx.fillText;
+    const seen = [];
+    for (let i = 0; i < 3; i++) {
+      newTab();
+      const t = cur.focus.t;
+      t.write("\x1b[2J\x1b[H" + "previous session\r\n".repeat(t.rows - 1));
+      t.renderer.render(t.wasmTerm, true);
+      closeTab();
+      let ink = 0, fresh, pending;
+      ctx.fillText = function(...args) { ink++; return draw.apply(this, args) };
+      try {
+        $("newtab").click();
+        fresh = cur.focus.t;
+        pending = fresh.wasmTerm.needsFullRedraw();  // open went out before decoding the fitted grid
+        fresh.renderer.render(fresh.wasmTerm);
+      } finally { ctx.fillText = draw }
+      const cells = fresh.wasmTerm.getViewport().filter(c => c.codepoint > 32).length;
+      term.feed(cur.focus.id, btoa("ready"));
+      seen.push([pending, ink, cells, fresh.getScrollbackLength(), fresh.buffer.active.getLine(0).translateToString(true)]);
+      closeTab();
+    }
+    return seen;
+  });
+  for (const opened of result) assert.deepEqual(opened, [true, 0, 0, 0, "ready"]);
+});
+
+test("closing a tab releases its document mouse listeners and their terminal buffers", async page => {
+  const left = await page.evaluate(() => {
+    const listeners = new Map(), add = document.addEventListener, remove = document.removeEventListener;
+    document.addEventListener = function(type, fn, ...args) {
+      if (type.startsWith("mouse")) listeners.set(fn, type);
+      return add.call(this, type, fn, ...args);
+    };
+    document.removeEventListener = function(type, fn, ...args) {
+      if (listeners.get(fn) === type) listeners.delete(fn);
+      return remove.call(this, type, fn, ...args);
+    };
+    try { newTab(); closeTab() }
+    finally { document.addEventListener = add; document.removeEventListener = remove }
+    return [...listeners.values()];
+  });
+  assert.deepEqual(left, []);
+});
+
+test("the standby follows the focused session within a workspace, including splits and folder changes", async page => {
+  const hint = async () => {
+    await page.waitForFunction(() => __posts.filter(m => m.cmd === "focusWs").at(-1)?.session === cur.focus.session, null, {timeout: 2000});
+    return (await posts(page, "focusWs")).at(-1);
+  };
+  await page.evaluate(() => newTab("@local"));
+  const first = await hint();
+  await page.click("#newtab");
+  const second = await hint();
+  assert.equal(second.ws, first.ws);
+  assert.notEqual(second.session, first.session);
+  await page.evaluate(() => split(cur.focus, false));
+  assert.notEqual((await hint()).session, second.session);
+  await page.evaluate(() => focusPane(cur._panes[0]));
+  assert.equal((await hint()).session, second.session);
+  await page.evaluate(() => { __posts.length = 0; cur.focus.t.input("cd ..\r", true) });
+  assert.equal((await hint()).session, second.session, "shells without OSC 7 refresh on Enter");
+  await page.evaluate(() => {
+    __posts.length = 0;
+    term.feed(cur.focus.id, btoa("\x1b]7;file://localhost/untrusted/folder\x07"));
+  });
+  const moved = await hint();
+  assert.equal(moved.ws, "@local");
+  assert.ok(!JSON.stringify(moved).includes("/untrusted"), "tmux resolves the folder from the session");
 });
 
 test("show() debounces focusWs hints and avoids standby thrash on synchronous background tab bounce", async page => {

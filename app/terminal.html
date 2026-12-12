@@ -1133,7 +1133,11 @@ function newPane(tab, cmd, session = sid(), from){  // from: the pane whose live
       p.restoredResume = null; p.promptAt = null;
       if (t.getViewportY()) t.scrollToBottom();  // follow input again, even with local echo disabled
       if (p.kept && !p.dead && d === "\x1b") return dropKept(p);  // Esc clears a kept selection; it doesn't interrupt the app too
-      if (!p.dead) return post({cmd: "in", id, d: leaveHist(p, d)});
+      if (!p.dead) {
+        post({cmd: "in", id, d: leaveHist(p, d)});
+        if (d.endsWith("\r") && p === cur?.focus && !p.cwd && !isAgent(p)) warmFocused(true);  // cd in a shell without OSC 7
+        return;
+      }
       reconnect(p, true); render();
     });
     t.onResize(({cols, rows}) => post({cmd: "size", id, cols, rows}));
@@ -1597,9 +1601,23 @@ function focusPane(p){
   if (p.tab.focus !== p) dropKept(p.tab.focus);
   p.tab.focus = p; p.bell = false;
   if (p.tab !== cur) return show(p.tab);
-  render(); inSight(p.tab); p.t.focus();
+  render(); inSight(p.tab); p.t.focus(); warmFocused();
 }
-let lastFocusWs = null, focusWsT = 0;
+let lastWarmSession = null, focusWsT = 0;
+// The next tab inherits this pane's live folder. Only tmux supplies the path, even when OSC 7 signals a change.
+function warmFocused(refresh = false){
+  if (!restored) return;
+  if (refresh) lastWarmSession = null;
+  clearTimeout(focusWsT);
+  focusWsT = setTimeout(() => {
+    focusWsT = 0;
+    const session = inheritFrom(curWs);
+    if (session && session !== lastWarmSession) {
+      lastWarmSession = session;
+      post({cmd: "focusWs", ws: curWs, session});
+    }
+  }, 60);
+}
 // ⌘⌥[ / ⌘⌥] (issue 294): back and forward through the terminals you've shown, across workspaces. Every show() that changes the tab is a visit (clicks,
 // ⌘1–9, ⌃Tab, the palette, a workspace switch); Back, Forward and an auto-run's unfocused tab aren't. Per window, in memory; a closed tab drops out (histDrop)
 const hist = {back: [], fwd: [], nav: false}, HIST_MAX = 50;
@@ -1643,13 +1661,7 @@ function show(tab, fitted = false, navigate = !hist.nav){
   showOnly(tab);
   paneOf(tab).forEach(p => { p.bell = false; if (!fitted) p.fit.fit() }); inSight(tab);  // after the fit: the first frame is at its final size
   render({foot: false}); tab.focus.t.focus();
-  if (restored) {
-    clearTimeout(focusWsT);
-    focusWsT = setTimeout(() => {
-      focusWsT = 0;
-      if (restored && curWs !== lastFocusWs) { lastFocusWs = curWs; post({cmd: "focusWs", ws: curWs}) }
-    }, 60);
-  }
+  warmFocused();
 }
 
 // names: one you typed (or AI picked) wins; else the focused pane's terminal title. Claude Code titles its terminal "✳ name" (a spinner while busy); tmux marks codex "⌬ " and agy "◈ ".
@@ -1890,6 +1902,7 @@ function sniff(p, s, deferRender = false){
   // Spinner-only OSC title frames ("⠋ Foo" → "⠙ Foo") keep the same visible title and agent; skip render() so hover/clicks stay steady.
   const nowOsc = p.osc7501 ? `${p.osc7501.state}|${p.osc7501.kind}|${p.osc7501.app}|${p.osc7501.msg}` : "";
   const changed = paneTitle(p) !== wasTitle || agentOf(p) !== wasAgent || p.bell !== wasBell || p.why !== wasWhy || p.cwd !== wasCwd || nowOsc !== wasOsc;
+  if (p === cur?.focus && p.cwd !== wasCwd) warmFocused(true);
   if (changed && !editing && !deferRender) render();
   return changed;
 }
@@ -5433,7 +5446,7 @@ window.term = {
   projects: o => { projects = Array.isArray(o) ? o.filter(p => p && typeof p.id === "string" && p.id && Array.isArray(p.repos) && Array.isArray(p.dirs)) : [];
     merge(); setTitle(); render(); if (!$("pal").hidden) palRender() },
   // the window is closing for good: every pane's tmux session, for the app to end; nothing is saved after
-  closeAll: () => { restored = false; cancelOpen(); firstWait = false; clearTimeout(saveT); clearTimeout(focusWsT); focusWsT = 0; lastFocusWs = null; const out = [...panes.values()].map(p => ({session: p.session, ws: p.tab.ws, ...keeps(p) ? {keep: true} : {}}));
+  closeAll: () => { restored = false; cancelOpen(); firstWait = false; clearTimeout(saveT); clearTimeout(focusWsT); focusWsT = 0; lastWarmSession = null; const out = [...panes.values()].map(p => ({session: p.session, ws: p.tab.ws, ...keeps(p) ? {keep: true} : {}}));
     panes.forEach(p => { clearTimeout(p.scanT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); p.t.dispose?.() }); panes.clear(); pinged.clear(); lastPanes = null; pendingPaneEvents = [];
     tabs.forEach(t => { clearTimeout(t.quiet); clearTimeout(t.retry); t.r.remove() }); tabs.length = 0; cur = null; hist.back.length = hist.fwd.length = 0; lastScrollTab = lastScrollWs = null; return out },
   workspaces: o => {

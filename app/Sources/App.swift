@@ -2461,7 +2461,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 return
             }
         }
-        if allowBridge && runsScripts(ws) { termBridge.warm(host: at.host, cwd: at.cwd) }
+        if allowBridge && runsScripts(ws) { termBridge.warm(host: at.host, cwd: at.cwd, from: from) }
         let muxSlot = (allowMux && isRemote) ? sshMux.acquire(host: at.host) : nil
         let launch = paneLaunch(session: session, cwd: at.cwd, on: at.host, run: run, from: from, muxSocket: muxSlot?.sockPath)
         let via = muxSlot != nil ? "mux" : (isRemote ? "direct" : "local")

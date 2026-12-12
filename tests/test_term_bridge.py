@@ -1049,13 +1049,9 @@ def test_new_terminals_open_in_their_dir_when_the_servers_own_cwd_is_gone(tmp_pa
         subprocess.run([*tmux, "kill-server"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def _open_and_wait(proc: subprocess.Popen[bytes], msg: dict[str, Any]) -> None:
+def _open_and_wait(proc: subprocess.Popen[bytes], msg: dict[str, Any]) -> bool:
     _send_cmd(proc, {"op": "open", "cols": 80, "rows": 24, **msg})
-    while True:
-        ev = _read_event(proc)
-        assert ev is not None, f"no opened for {msg['id']}"
-        if ev.get("e") == "opened" and ev.get("id") == msg["id"]:
-            return
+    return _opened(proc, msg["id"])
 
 
 def _pane_path(sock: str, session: str) -> str:
@@ -1074,7 +1070,7 @@ def _pane_path(sock: str, session: str) -> str:
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="no tmux")
 def test_open_from_a_pane_starts_in_its_live_folder(tmp_path):
     """A new tab/split (`from`: the active pane's session) starts where that pane's shell has cd'd to; an unknown session,
-    a folder that's gone, or none falls back to the workspace's own folder; the warm standby stays at the workspace's."""
+    a folder that's gone, or none falls back to the workspace's own folder, including the next standby."""
     sock = f"gl-tb-from-{os.getpid()}"
     ws = tmp_path / "ws"
     sub = ws / "deep" / "er"
@@ -1094,7 +1090,19 @@ def test_open_from_a_pane_starts_in_its_live_folder(tmp_path):
             time.sleep(0.05)
         assert _pane_path(sock, "mc-src") == os.path.realpath(sub)
 
-        _open_and_wait(proc, {"id": "0:2", "session": "mc-new", "cwd": str(ws), "from": "mc-src"})
+        _send_cmd(proc, {"op": "warm", "cwd": str(ws), "from": "mc-src"})
+        want = os.path.realpath(sub)
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            warm = [s for s in _tmux_sessions(sock) if s.startswith("gl-warm-")]
+            if len(warm) == 1 and _pane_cwd(sock, warm[0], want, timeout=0.2) == want:
+                break
+            time.sleep(0.05)
+        # A background open (no focus hint) must leave that shell ready for the active tab.
+        assert not _open_and_wait(proc, {"id": "0:7", "session": "mc-background", "cwd": str(ws)})
+        # The next focus hint can arrive before tmux can report the new shell's directory.
+        _send_cmd(proc, {"op": "warm", "cwd": str(ws), "from": "mc-notready"})
+        assert _open_and_wait(proc, {"id": "0:2", "session": "mc-new", "cwd": str(ws), "from": "mc-src"}), "warm hit after cd"
         assert _pane_path(sock, "mc-new") == os.path.realpath(sub), "a new pane starts in the active pane's live folder"
         spaced = ws / "trailing "
         spaced.mkdir()
@@ -1103,7 +1111,7 @@ def test_open_from_a_pane_starts_in_its_live_folder(tmp_path):
         while _pane_path(sock, "mc-src") != os.path.realpath(spaced) and time.monotonic() < deadline:
             time.sleep(0.05)
         assert _pane_path(sock, "mc-src") == os.path.realpath(spaced)
-        _open_and_wait(proc, {"id": "0:6", "session": "mc-spaced", "cwd": str(ws), "from": "mc-src"})
+        assert not _open_and_wait(proc, {"id": "0:6", "session": "mc-spaced", "cwd": str(ws), "from": "mc-src"}), "source moved since warm"
         assert _pane_path(sock, "mc-spaced") == os.path.realpath(spaced), "a folder ending in a space stays intact"
         _send_cmd(proc, {"op": "in", "id": "0:1", "d": base64.b64encode(f"cd {shlex.quote(str(sub))}\r".encode()).decode()})
         deadline = time.monotonic() + 4.0
@@ -1121,7 +1129,7 @@ def test_open_from_a_pane_starts_in_its_live_folder(tmp_path):
         while not any(s.startswith("gl-warm-") for s in _tmux_sessions(sock)) and time.monotonic() < deadline:
             time.sleep(0.05)
         warm = [s for s in _tmux_sessions(sock) if s.startswith("gl-warm-")]
-        assert warm and _pane_path(sock, warm[0]) == os.path.realpath(ws), "the standby waits in the workspace's folder, not the inherited one"
+        assert warm and _pane_path(sock, warm[0]) == os.path.realpath(ws), "a missing source folder also returns the standby to the workspace"
     finally:
         if proc.poll() is None:
             proc.terminate()
