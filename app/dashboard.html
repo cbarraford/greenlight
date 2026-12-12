@@ -1049,11 +1049,11 @@ body:has(>main.ov){background:var(--canvas)}
 .stats .scost{min-width:9ch;text-align:right;color:var(--text2)}
 .stats .strack{display:block;width:100%;height:var(--sp-2);border-radius:var(--r-0);background:var(--fill)}
 .stats .sfill{fill:var(--ds-accent-fg)}
+.stats .sstart{stroke:var(--ds-accent-fg);stroke-width:var(--ds-space-4);vector-effect:non-scaling-stroke}
 .stats .smedian{stroke:var(--text);stroke-width:var(--ds-space-2);vector-effect:non-scaling-stroke}
 .stats [role=alert] .ic{color:var(--ds-status-crashed-fg)}
 .stats table{width:100%;border-collapse:collapse;font:var(--ds-type-body)}
 .stats th,.stats td{padding:var(--sp-1) var(--sp-2);text-align:right;height:var(--ds-layout-control-height-md)}
-.stats td{white-space:nowrap}
 .stats thead th{font:var(--ds-type-label-sm);color:var(--text2);background:var(--fill)}
 .stats th:first-child{text-align:left;font-weight:500}
 .stats tbody th{max-width:24ch}
@@ -1075,7 +1075,10 @@ body:has(>main.ov){background:var(--canvas)}
 #stats-spots .smet{grid-column:3}
 .stats .sstate{display:grid;justify-items:center;gap:var(--sp-2);padding:var(--sp-5) 0}
 .stats .sstate p{margin:0}
+.stats [aria-busy]{display:grid;gap:var(--sp-5)}
 .stats [aria-busy] .stile{height:var(--ds-space-64);background:var(--ds-bg-raised);border-radius:var(--r-1)}
+.stats [aria-busy] i{height:var(--ds-space-24);background:var(--fill);border-radius:var(--r-1)}
+.stats [aria-busy] i:first-child{width:35%;height:var(--ds-space-16)}
 .stats,.stats table,.stats .slist,.stats .schart,.stats .stile b,.stats small,.stats .n,.stats .smet,.stats .snote{font-variant-numeric:tabular-nums}
 @media(max-width:820px){
   .stats .spair{grid-template-columns:minmax(0,1fr)}
@@ -1084,7 +1087,7 @@ body:has(>main.ov){background:var(--canvas)}
   .stats thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
   .stats tbody tr{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--sp-2);padding:var(--sp-3) 0}
   .stats tbody th{grid-column:1/-1;max-width:none;font:var(--ds-type-strong)}
-  .stats tbody :is(td,th){padding:0;height:auto;text-align:left;white-space:normal}
+  .stats tbody :is(td,th){padding:0;height:auto;text-align:left}
   .stats td::before{content:attr(data-label);display:block;font:var(--ds-type-label-sm);color:var(--text2);margin-bottom:var(--sp-1)}
   .stats .schart{grid-template-columns:minmax(0,1fr) auto;grid-auto-flow:dense}
   .stats .srow .strack{grid-column:1/-1}
@@ -3808,14 +3811,20 @@ function statsSpendBars(rows){  // one bar per (repo, harness): tokens; Claude's
   return h("div", {class:"schart", role:"list", "aria-label":"Tokens by repo and harness"}, bars.map(b => h("div", {class:"srow", role:"listitem", "data-harness": b.harness},
     h("span", {class:"slab", title: `${b.repo} · ${b.harness}`}, h("span", {class:"srepo"}, b.repo), h("span", {class:"sharn dim"}, ` · ${b.harness}`)),
     statsBar(b.tokens, max),
-    h("span", {class:"sval"}, `${fmtTokens(b.tokens)} tokens`,
+    h("span", {class:"sval"}, `${fmtTokens(b.tokens)} token${b.tokens === 1 ? "" : "s"}`,
       h("span", {class:"scost"}, b.cost != null ? fmtUSD(b.cost) : "")))));
 }
 function statsBar(value, max, median){
-  const width = n => (100 * num(n) / max).toFixed(3);
+  const scale = n => {
+    const pct = 100 * num(n) / max;
+    return pct < 1 ? pct : pct.toFixed(3);
+  };
+  const width = scale(value), tick = scale(median);
   return s("svg", {class:"strack", viewBox:"0 0 100 8", preserveAspectRatio:"none", "aria-hidden":"true"},
-    s("rect", {width:width(value), y:median == null ? 0 : 2, height:median == null ? 8 : 4, class:"sfill"}),
-    median == null ? null : s("line", {x1:width(median), x2:width(median), y1:0, y2:8, class:"smedian"}));
+    s("rect", {width, y:median == null ? 0 : 2, height:median == null ? 8 : 4, class:"sfill"}),
+    // Mark a subpixel total without shifting the bar end or median off the shared scale.
+    width > 0 && width < 1 ? s("line", {x1:0, x2:0, y1:2, y2:6, class:"sstart"}) : null,
+    median == null ? null : s("line", {x1:tick, x2:tick, y1:0, y2:8, class:"smedian"}));
 }
 function statsSpend(sp, slow, spot){
   const tk = Object.entries(sp.tokens_by_harness || {}), tot = tk.reduce((a, [, t]) => a + num(t.in_tokens) + num(t.out_tokens), 0);
@@ -3873,8 +3882,12 @@ function statsSpots(spots){
 function statsBody(st){
   if (st.status === "error" && !st.data) return h("div", {class:"sstate", role:"alert"}, icon("crashed", 20), h("p", {}, `Couldn't load stats: ${short(st.err, 160)}`),
     h("button", {class:"btn", id:"stats-retry-btn", onclick: () => { statsAsk(); statsRender(); document.querySelector("#stats .sheet")?.focus() }}, "Retry"));
-  if (!st.data) return h("div", {"aria-busy":"true", "aria-label":"Loading stats"},
-    h("div", {class:"stiles"}, Array.from({length:4}, () => h("div", {class:"stile"}))));
+  if (!st.data) {
+    const section = () => h("div", {class:"ssec"}, h("i"), h("i"), h("i"), h("i"));
+    return h("div", {"aria-busy":"true", "aria-label":"Loading stats"},
+      h("div", {class:"stiles"}, Array.from({length:4}, () => h("div", {class:"stile"}))),
+      section(), section(), h("div", {class:"spair"}, section(), section()));
+  }
   const d = st.data, src = d.sources || {};
   if (!num(src.events) && !num(src.runs) && !num(src.decisions)) return h("div", {class:"sstate", id:"stats-empty"},
     icon("grid", 20), h("h3", {}, `Nothing recorded in the last ${d.window === "30d" ? "30" : "7"} days.`), h("p", {class:"dim"}, "Stats appear as agents run and workspaces change steps."));

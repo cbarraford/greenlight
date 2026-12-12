@@ -55,6 +55,12 @@ test("the sheet is opt-in: nothing asked until the footer's Stats opens it", asy
   assert.deepEqual((await asks(page)).map(m => m.window), ["7d"]);
   assert.equal(await page.getAttribute("#stats .sheet", "aria-modal"), "true");
   assert.ok(await page.$("#stats [aria-busy=true]"), "no loading state before the answer");
+  assert.equal(await page.locator("#stats [aria-busy=true] .ssec").count(), 4, "loading omitted Stats sections");
+  for (const colorScheme of ["light", "dark"]) {
+    await page.emulateMedia({colorScheme});
+    assert.ok(await page.$eval("#stats .ssec i", e =>
+      getComputedStyle(e).backgroundColor !== getComputedStyle(e.closest(".sheet")).backgroundColor), "invisible " + colorScheme + " placeholder");
+  }
   assert.equal(await page.getAttribute("#stats-btn", "aria-expanded"), "true");
 });
 
@@ -85,22 +91,52 @@ test("Claude's exact cost is kept apart from other harnesses' tokens", async pag
   assert.match(await page.textContent("#stats"), /Only Claude reports its own cost/);
 });
 
+test("tiny token totals stay visible without drawing a bar for zero", async page => {
+  const d = DATA();
+  d.spend.rows.push({harness:"agy", in_tokens:1}, {harness:"gemini", in_tokens:0});
+  await open(page, d);
+  const widths = await page.$$eval("#stats .srow rect", bars => bars.map(b => Number(b.getAttribute("width"))));
+  assert.ok(widths[2] > 0 && widths[2] < 1);
+  assert.equal(widths[3], 0);
+  assert.deepEqual(await page.$$eval("#stats .srow .sstart", marks => marks.map(m => m.closest(".srow").dataset.harness)), ["agy"]);
+  assert.equal(await page.textContent("#stats .srow[data-harness=agy] .sval"), "1 token");
+});
+
 test("wait bars share a scale, mark the median and omit question-only times", async page => {
   const d = DATA();
-  d.dwell.steps.push({step:"unknown", asks:3, n:0});
+  d.dwell.steps.push({step:"reviewed", n:3, p50:1, p95:10}, {step:"unknown", asks:3, n:0});
   await open(page, d);
   const bars = await page.$$eval("#stats-steps svg", els => els.map(el =>
-    ["rect", "line"].map((tag, i) => Number(el.querySelector(tag).getAttribute(i ? "x1" : "width")))));
-  assert.deepEqual(bars, [[100, 50], [16.667, 16.667]]);
+    ["rect", ".smedian"].map((tag, i) => Number(el.querySelector(tag).getAttribute(i ? "x1" : "width")))));
+  assert.deepEqual(bars, [[100, 50], [16.667, 16.667], [1000/7200, 100/7200]]);
   assert.equal(await page.textContent("#stats-steps li:last-child"), "unknown3 questions");
   assert.deepEqual(await page.$$eval(".stats .stile b", els => els.map(e => e.textContent)), ["$12.35","1.07M","2h","2"]);
 });
 
-test("long model names leave all scorecard columns visible", async page => {
+test("a one-second wait beside a week stays distinct from zero", async page => {
   const d = DATA();
-  d.scorecard[0].model = "model".repeat(20);
+  d.dwell.steps = [604800, 1, 0].map((p95, i) => ({step:"step" + i, n:1, p50:p95, p95}));
   await open(page, d);
-  for (const width of [1280, 900, 480]) {
+  const widths = await page.$$eval("#stats-steps rect", bars => bars.map(b => Number(b.getAttribute("width"))));
+  assert.equal(widths[1], 100/604800);
+  assert.equal(widths[2], 0);
+  assert.ok(await page.$eval("#stats-steps li:nth-child(2) .sstart", m =>
+    parseFloat(getComputedStyle(m).strokeWidth) > parseFloat(getComputedStyle(m.nextElementSibling).strokeWidth)));
+  assert.equal(await page.$("#stats-steps li:last-child .sstart"), null);
+  assert.ok(await page.$$eval("#stats-steps svg", bars => bars.every(b =>
+    b.querySelector(".smedian").getAttribute("x1") === b.querySelector("rect").getAttribute("width"))), "equal p50 and p95 diverged");
+});
+
+test("long model names and large counts leave all scorecard columns visible", async page => {
+  const d = DATA();
+  const c = d.scorecard[0];
+  c.model = "model".repeat(20);
+  c.dispatches = 200_000_000;
+  c.retries = c.audit.first_n = c.verify.score_n = c.rounds.n = 100_000_000;
+  c.in_tokens = 12_345_678_901_234;
+  c.cost_cents = 12_345_678_901;
+  await open(page, d);
+  for (const width of [1280, 900, 821, 480]) {
     await page.setViewportSize({width, height:900});
     assert.ok(await page.$eval(".sheet.stats", e => e.scrollWidth <= e.clientWidth), "sheet overflow at " + width);
     assert.ok(await page.$eval("#stats-score", e => e.getBoundingClientRect().right <= e.closest(".sheet").getBoundingClientRect().right));
