@@ -34,6 +34,8 @@ Options: `automerge`
 
 - `scripts/decide.py` or `scripts/harness.py` (tool-free calls): Run System One through the real Claude CLI without an API key against a local endpoint. Inspect the outgoing tool list even when a schema is requested. Require zero tools, accept text JSON and reject a StructuredOutput tool response.
 
+- `scripts/ade_common.py` or `scripts/dash.py` (Codex workspace answers): With the recorder attached, have Codex call `request_user_input` immediately after a prompt with no intervening output. Exercise a digit, typed text and a two-question batch through the workspace. Check that the displayed and recorded labels exclude descriptions and that unsent notes still block answers.
+
 - `scripts/hook_setup.py` (Codex relay hook deadlines): Install and reinstall the hooks, then exercise a real permission hook during a cold Simulator boot under load. Confirm it reaches the stream without a hook timeout, and record both the hook deadline and delivery time.
 
 - `scripts/chat.py`, `scripts/decisions.py` or `app/Sources/Core.swift` (menubar chat questions): Have two pending chat cards at once, including two with identical wording and a proactive second turn. Answer the older card first, then the newer, and reverse the order; check each card, the inbox, and `decisions.jsonl` keep the other question open, and that Chief receives the selected question's context. Repeat after focus or attachment text is prepended to a reply, dismiss the older identical card (including one saved before backend IDs were added), and close one card while another answer is in flight; each action must settle the exact backend question it selected.

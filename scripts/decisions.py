@@ -382,6 +382,19 @@ def quiet(fn, *args, **kw):
         print(f"decision record: {e}", file=sys.stderr)
 
 
+def workspace_answers(name, replies):
+    """Record a successful answer sheet submission through the shared decision journal."""
+    records = []
+    for question, options, answer in replies:
+        r = record(question, "ask", ws=[name], infer_ws=False)
+        r["workspace"] = name
+        r["options"] = options
+        settle(r, answer, "ask")
+        records.append(r)
+    with book() as recs:
+        recs.extend(records)
+
+
 def hook(payload):
     """Claude Code's PostToolUse payload for AskUserQuestion: one complete record per question.
     The answers come as {question text: answer} in tool_response (what Claude Code's transcripts hold), else in

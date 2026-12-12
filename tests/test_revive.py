@@ -492,3 +492,188 @@ def test_tmux_read_racing_a_dying_server_is_no_server(monkeypatch):
     assert ab.tmux("list-panes", "-a") == ""
     with pytest.raises(RuntimeError, match="server exited"):
         ab.tmux("kill-session", "-t", "x")
+
+
+@pytest.mark.parametrize("kind", ["codex", "agy"])
+def test_revive_exact_per_process_after_loss(home, tmp_path, monkeypatch, kind):
+    """Two actual open session files in different processes in one working directory."""
+    from contextlib import ExitStack
+
+    cwd = str(tmp_path)
+    server = [100]
+    monkeypatch.setattr(ab, "_server_start", lambda: server[0])
+    monkeypatch.setattr(ab, "panes", list)
+    spawned = []
+    monkeypatch.setattr(ab, "_spawn", lambda s, cwd, kind, argv, **kw: spawned.append((s, argv)))
+    ps = []
+    with ExitStack() as stack:
+        for i in range(2):
+            sid = f"conversation-{i}"
+            if kind == "codex":
+                f = tmp_path / f"rollout-{sid}.jsonl"
+                f.write_text(json.dumps({"type": "session_meta", "payload": {"cwd": cwd, "source": "cli", "id": sid}}))
+            else:
+                f = tmp_path / "presence" / f"{sid}.lock"
+                f.parent.mkdir(exist_ok=True)
+                f.touch()
+            child = stack.enter_context(subprocess.Popen(["sleep", "30"], stdout=stack.enter_context(f.open("a"))))
+            stack.callback(child.terminate)
+            ps.append({**pane(f"mc-tab{i}", cwd, kind, f"%{i}"), "pid": str(child.pid)})
+        ab._note_live(100, ps, ab._path_map([cwd]), {})
+        rec = json.loads(ab._revive_file().read_text())
+        assert [a["sid"] for a in rec["agents"].values()] == ["conversation-0", "conversation-1"]
+    rec["agents"]["mc-dup"] = rec["agents"]["mc-tab0"]
+    rec["agents"]["mc-missing"] = {"path": cwd, "harness": kind}
+    rec["agents"]["mc-invalid"] = {"path": cwd, "harness": kind, "sid": "--bad"}
+    ab._write_json_0600(ab._revive_file(), rec)
+    server[0] = 200
+    ab.revive()
+    ab.revive()
+    assert spawned == [(f"mc-tab{i}", harness.resume_cmd(kind, f"conversation-{i}")) for i in range(2)]
+
+
+def test_codex_rollout_ignores_children_and_ambiguous_ids(home, tmp_path):
+    files = [tmp_path / f"rollout-{i}.jsonl" for i in range(3)]
+    for i, f in enumerate(files):
+        f.write_text(json.dumps({"payload": {"source": "cli" if i else {"subagent": {}}, "id": str(i)}}))
+    def scan():
+        agents = {"s": {"harness": "codex"}}
+        ab._identify_writers(agents, {"s": os.getpid()})
+        return agents["s"]
+
+    with files[0].open("a"), files[1].open():
+        assert "sid" not in scan()
+        with files[1].open("a"):
+            assert scan()["sid"] == "1"
+            with files[2].open("a"):
+                assert scan()["sid"] is None
+
+
+def test_codex_pane_command_preserves_older_clients(tmp_path):
+    cli = tmp_path / "codex"
+    cmd = [str(cli), "resume", "example"]
+    for option in ("--old", "--no-daemon"):
+        cli.write_text(f"#!/bin/sh\ntest \"$1\" = --help && echo '  {option}  Run locally'\n")
+        cli.chmod(0o700)
+        expected = [cmd[0], option, *cmd[1:]] if option == "--no-daemon" else cmd
+        assert ab._pane_argv("codex", cmd) == expected
+        assert ab._pane_argv("agy", cmd) == cmd
+
+
+def test_retain_only_the_same_writer_after_a_failed_listing(home, monkeypatch):
+    monkeypatch.setattr(ab, "_server_start", lambda: 10)
+    p = {**pane("mc-demo", str(home), "agy"), "pid": str(os.getpid())}
+    pm = ab._path_map([str(home)])
+    lock = home / "presence" / "exact.lock"
+    lock.parent.mkdir()
+    with lock.open("w"):
+        assert ab._note_live(10, [p], pm, {})["mc-demo"]["sid"] == "exact"
+    monkeypatch.setattr(ab, "_writers", lambda pids: (_ for _ in ()).throw(OSError()))
+    assert ab._note_live(10, [p], pm, {})["mc-demo"]["sid"] == "exact"
+    p["pid"] = "99999999"
+    assert "sid" not in ab._note_live(10, [p], pm, {})["mc-demo"]
+
+
+def test_revive_reserves_only_valid_ids_and_effective_folders(home):
+    a = {"path": str(home), "harness": "codex"}
+    first, second = ({**a, "cwd": str(home / sub)} for sub in ("gone1", "gone2"))
+    bad = {**a, "sid": "--bad"}
+    assert ab._revive_order({"bad": bad, "one": first, "two": second}) == [
+        ("bad", bad), ("one", first), ("two", None)]
+    assert ab._revive_one("mc-demo", bad, []) == "invalid"
+
+
+def test_lsof_writers_filter_readers_and_reset_access_per_file():
+    lines = ["p10", "f1", "ar", "n/read", "f2", "au", "n/both", "f3", "n/unknown", "p20", "f1", "aw", "n/write"]
+    assert list(ab._lsof_writers(lines)) == [(10, Path("/both")), (20, Path("/write"))]
+
+
+def test_discovery_distinguishes_invalid_ambiguous_and_switched_writers(home, monkeypatch):
+    monkeypatch.setattr(ab, "_server_start", lambda: 10)
+    p = {**pane("mc-demo", str(home), "codex"), "pid": str(os.getpid())}
+    pm = ab._path_map([str(home)])
+
+    def scan():
+        return ab._note_live(10, [p], pm, {})["mc-demo"]
+
+    first, second = home / "rollout-a.jsonl", home / "rollout-b.jsonl"
+    for sid in ("--bad", "first"):
+        first.write_text(json.dumps({"payload": {"source": "cli", "id": sid}}))
+        with first.open("a"):
+            if sid == "--bad":
+                assert ab._revive_one("mc-demo", scan(), []) == "invalid"
+            else:
+                assert scan()["sid"] == sid
+    assert scan()["sid"] is None
+    second.write_text(json.dumps({"payload": {"source": "cli", "id": "second"}}))
+    with second.open("a"):
+        assert scan()["sid"] == "second"
+        with first.open("a"):
+            assert scan()["sid"] is None
+    monkeypatch.setattr(ab, "_writers", lambda pids: (_ for _ in ()).throw(OSError()))
+    assert ab._revive_one("mc-demo", scan(), []) == "invalid"
+
+
+@pytest.mark.parametrize("operation", ["open", "readlink"])
+def test_session_lookup_io_error_keeps_the_same_writer(home, monkeypatch, operation):
+    if operation == "readlink" and not sys.platform.startswith("linux"):
+        pytest.skip("Linux descriptor listing")
+    f = home / "rollout-current.jsonl"
+    f.write_text(json.dumps({"payload": {"source": "cli", "id": "known"}}))
+    monkeypatch.setattr(ab, "_server_start", lambda: 10)
+    p = {**pane("mc-active", str(home), "codex"), "pid": str(os.getpid())}
+    pm = ab._path_map([str(home)])
+    original = getattr(Path, operation)
+
+    def failed(path, *args, **kwargs):
+        if path == f or (operation == "readlink" and path.parent == Path(f"/proc/{os.getpid()}/fd")):
+            raise PermissionError()
+        return original(path, *args, **kwargs)
+
+    with f.open("a"):
+        assert ab._note_live(10, [p], pm, {})["mc-active"]["sid"] == "known"
+        monkeypatch.setattr(Path, operation, failed)
+        assert ab._note_live(10, [p], pm, {})["mc-active"]["sid"] == "known"
+
+
+def test_restore_paused_at_codex_update_before_writer_opens(home, monkeypatch):
+    p = {**pane("mc-one", str(home), "codex"), "pid": "99999997"}
+    pm = ab._path_map([str(home)])
+    kids = {99999997: [(99999998, "00:01", "/bin/codex --no-daemon resume original --model demo")]}
+    monkeypatch.setattr(ab, "_kids", lambda: kids)
+    assert "sid" not in ab._live([p], pm, {})["mc-one"]
+    p["updating"] = True
+    assert ab._live([p], pm, {})["mc-one"]["sid"] == "original"
+    kids[99999997] = [(99999998, "00:01", "/bin/codex resume --last")]
+    assert ab._live([p], pm, {})["mc-one"]["sid"] is None
+
+
+@pytest.mark.parametrize("both", [True, False])
+def test_partial_read_never_picks_the_other_writer(home, monkeypatch, both):
+    monkeypatch.setattr(ab, "_server_start", lambda: 10)
+    p = {**pane("mc-active", str(home), "codex"), "pid": str(os.getpid())}
+    pm = ab._path_map([str(home)])
+    first, second = home / "rollout-a.jsonl", home / "rollout-b.jsonl"
+    for f in (first, second):
+        f.write_text(json.dumps({"payload": {"source": "cli", "id": f.stem}}))
+
+    def scan():
+        return ab._note_live(10, [p], pm, {})["mc-active"]["sid"]
+
+    original = Path.open
+
+    def unreadable(path, *args, **kwargs):
+        if path == second and args == ("rb",):
+            raise PermissionError()
+        return original(path, *args, **kwargs)
+
+    with first.open("a") as a:
+        assert scan() == first.stem
+        if not both:
+            a.close()
+        with second.open("a"):
+            if both:
+                assert scan() is None
+            monkeypatch.setattr(Path, "open", unreadable)
+            assert scan() is None
+            assert scan() is None

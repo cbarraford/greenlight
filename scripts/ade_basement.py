@@ -12,6 +12,7 @@ import re
 import os
 import secrets
 import shlex
+import stat
 import subprocess
 import sys
 import threading
@@ -828,7 +829,16 @@ def _worktrees(target=None):
     _sync_starts(before, working)
     _sync_run_starts(run_before, seen_runs, now_ms)
     with contextlib.suppress(OSError):
-        _note_live(start, [p for p in ps if p["handle"] not in gone_handles], pm, recs)
+        for p, _ in owned_panes:
+            if (status_by_handle[p["handle"]][2] or {}).get("kind") == "update":
+                p["updating"] = True
+        live = _note_live(start, [p for p in ps if p["handle"] not in gone_handles], pm, recs) or {}
+        for row in out:
+            for ag in row["agents"]:
+                rec = live.get(ag.get("session"), {})
+                if rec.get("sid") and rec["harness"] == ag["agentType"]:
+                    ag["sessionId"] = rec["sid"]
+                    ag["sessionCwd"] = rec["cwd"]
     return out, paths
 
 
@@ -889,7 +899,7 @@ def show(worktree_id):
 
 def read(handle, limit):
     lines = tmux("capture-pane", "-p", "-e", "-t", handle, "-S", f"-{int(limit)}").splitlines()
-    return {"terminal": {"handle": handle, "tail": [screen_line(x) for x in lines], "draft": draft([plain(x, ghost=False) for x in lines])}}
+    return {"terminal": {"handle": handle, "tail": [screen_line(x) for x in lines], "draft": draft([plain(x, ghost=False) for x in lines], capture=lines)}}
 
 
 def send(handle, text, enter):
@@ -1073,6 +1083,16 @@ def launch(path, agent, prompt, model=None, effort=None):
     return {"terminal": {"handle": handle, "session": s}}
 
 
+def _pane_argv(agent, argv):
+    """Keep Codex's writer in the pane. A shared daemon can hold several unrelated rollouts."""
+    if agent == "codex":
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            help_text = subprocess.run([argv[0], "--help"], capture_output=True, timeout=4).stdout
+            if b"--no-daemon" in help_text.split():
+                return [argv[0], "--no-daemon", *argv[1:]]
+    return argv
+
+
 def _spawn(s, path, agent, argv, respawn=False, env_path=None):
     """Run argv (an agent's command line) in path as tmux session s: a new detached one, or respawn: in place of the bare
     shell s runs now (a tab the app reopened after a reboot, `new-session -A`). env_path: the worktree whose isolation env
@@ -1080,7 +1100,7 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None):
     # -i: the agent's PATH (~/.local/bin for claude) is set in .zshrc/.bashrc, which a bare `sh -c` from tmux never reads
     # cd guard: if the worktree vanishes between check and tmux spawn, fail instead of launching in $HOME
     abs_path = os.path.abspath(path)
-    inner_cmd = f"cd -- {shlex.quote(abs_path)} || exit 1; " + shlex.join(argv)
+    inner_cmd = f"cd -- {shlex.quote(abs_path)} || exit 1; " + shlex.join(_pane_argv(agent, argv))
     shell_cmd = "$SHELL -lic " + shlex.quote(inner_cmd) + "; exec $SHELL -l"
     env_flags: list[str] = []
     env_map: dict[str, str] = {"GREENLIGHT_SESSION": s, "GREENLIGHT_TMUX_SOCKET": TMUX_SOCKET,
@@ -1147,9 +1167,136 @@ def _claude_sids():
     return {s: sid for s, (_, sid) in best.items()}
 
 
+def _lsof_writers(lines):
+    pid, writable = None, False
+    for line in lines:
+        if line.startswith("p") and line[1:].isdigit():
+            pid, writable = int(line[1:]), False
+        elif line.startswith("f"):
+            writable = False
+        elif line.startswith("a"):
+            writable = line[1:] in ("w", "u")
+        elif pid and writable and line.startswith("n/"):
+            yield pid, Path(line[1:])
+
+
+def _writers(pids):
+    """Writable descriptors on the tmux host. Reading another conversation does not own it."""
+    if sys.platform.startswith("linux"):
+        for pid in pids:
+            try:
+                for fd in Path(f"/proc/{pid}/fd").iterdir():
+                    with contextlib.suppress(FileNotFoundError):  # descriptor closed during the listing
+                        path = fd.readlink()
+                        if path.suffix in (".jsonl", ".lock") and fd.lstat().st_mode & stat.S_IWUSR:
+                            yield pid, path
+            except OSError:
+                yield pid, None
+    elif pids:
+        args = ["/usr/sbin/lsof", "-b", "-w", "-Fpfan", "-p", ",".join(map(str, pids))]
+        files = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=3)
+        if files.returncode and not files.stdout:
+            raise OSError("lsof failed")
+        yield from _lsof_writers(files.stdout.splitlines())
+
+
+def _pane_pids(root, kind, kids):
+    """Follow the pane shell and CLI wrappers, stopping before a nested agent in a tool shell."""
+    todo, seen = [root], set()
+    while todo:
+        pid = todo.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        for child, _, args in kids.get(pid, []):
+            if external.agent_of(args.split()) == kind or (pid == root and osc.is_bare_shell(args.split()[0])):
+                todo.append(child)
+    return seen
+
+
+def _file_sid(f, kind):
+    """None for unrelated files, empty string for an invalid interactive ID."""
+    if kind == "agy" and f.parent.name == "presence" and f.suffix == ".lock":
+        return f.stem if _valid_sid(f.stem) else ""
+    if kind == "codex" and f.match("rollout-*.jsonl") and stat.S_ISREG(f.stat().st_mode):
+        # One CLI can also have its subagents' rollouts open.
+        with contextlib.suppress(ValueError, AttributeError):
+            with f.open("rb") as fh:
+                meta = json.loads(fh.readline(1 << 20)).get("payload") or {}
+            sid = meta.get("id") or meta.get("session_id")
+            interactive = meta.get("source") == "cli" or (meta.get("source") == "vscode" and meta.get("originator") == "codex-tui")
+            if interactive:
+                return sid if _valid_sid(sid) else ""
+    return None
+
+
+def _updating_sid(pids):
+    """Codex can stop for an update before opening its rollout. Only trust resume argv at that gate."""
+    pattern = r"^(?:\S*/)?codex(?: --no-daemon)? resume (\S+)(?: |$)"
+    ids = {m[1] for children in _kids().values() for pid, _, args in children
+           if pid in pids and (m := re.match(pattern, args))}
+    sid = ids.pop() if len(ids) == 1 else None
+    return sid if _valid_sid(sid) else None
+
+
+def _writer_match(a, f):
+    if f is None:
+        a["lookup_failed"] = True
+        return None
+    if a["harness"] == "codex" and f.match("rollout-*.jsonl"):
+        # A read failure can hide a second writer or a switch in the same process.
+        a.setdefault("rollouts", []).append(str(f))
+    try:
+        return _file_sid(f, a["harness"])
+    except OSError:
+        a["lookup_failed"] = True
+        return None
+
+
+def _identify_writers(agents, roots):
+    """One process snapshot and one descriptor listing for the whole scan."""
+    try:
+        kids = _kids()
+        owners = {}
+        matches: dict[str, set[str]] = {}
+        for s, root in roots.items():
+            a = agents[s]
+            a["pids"] = sorted(_pane_pids(root, a["harness"], kids))
+            owners.update(dict.fromkeys(a["pids"], s))
+        for pid, f in _writers(owners):
+            s = owners[pid]
+            if (sid := _writer_match(agents[s], f)) is not None:
+                matches.setdefault(s, set()).add(sid)
+        for s, ids in matches.items():
+            if not agents[s].get("lookup_failed"):
+                agents[s]["sid"] = (ids.pop() or None) if len(ids) == 1 else None
+    except (OSError, subprocess.SubprocessError):
+        for s in roots:
+            agents[s]["lookup_failed"] = True
+
+
+def _retain_sids(agents, previous):
+    """A transient lsof failure must not erase an ID. A new process in the same shell cannot inherit it."""
+    for s, a in agents.items():
+        old = previous.get(s)
+        if "rollouts" in a:
+            a["rollouts"] = sorted(set(a["rollouts"]))
+        if "sid" in a or not a.get("pids"):
+            continue
+        same = isinstance(old, dict) and all(old.get(k) == a[k] for k in ("pids", "cwd", "harness", "path"))
+        if a.get("lookup_failed") and (same or a.get("rollouts")):
+            # A completely unavailable listing supplies no new evidence. A different
+            # set of files, even one unreadable file, rules out reusing the old ID.
+            if same and "rollouts" not in a and "rollouts" in old:
+                a["rollouts"] = old["rollouts"]
+            a["sid"] = old.get("sid") if same and old.get("rollouts") == a.get("rollouts") else None
+        elif same and "sid" in old:
+            a["sid"] = None  # successful scan with no writer during a switch
+
+
 def _live(ps, pm, recs):
     """{session: {path, harness[, sid]}}: our sessions whose pane runs an agent now, by what runs (a quit Claude leaves its title)."""
-    out, sids = {}, None
+    out, sids, roots = {}, None, {}
     for p in ps:
         s, owner = p.get("session") or "", _owner_of(p["cwd"], pm)
         kind = owner and last_agent.SESSION_RE.fullmatch(s) and _pane_kind(p, owner, recs)
@@ -1158,7 +1305,15 @@ def _live(ps, pm, recs):
         if kind == "claude" and sids is None:
             sids = _claude_sids()
         sid = (sids or {}).get(s) if kind == "claude" else None
+        if kind in ("codex", "agy") and str(p.get("pid")).isdigit():
+            roots[s] = int(p["pid"])
         out[s] = {"path": owner, "cwd": p["cwd"], "harness": kind, **({"sid": sid} if sid else {})}  # cwd: where its session is kept
+    if roots:
+        _identify_writers(out, roots)
+        for p in ps:
+            a = out.get(p.get("session"), {})
+            if p.get("updating") and a.get("harness") == "codex" and "sid" not in a and a.get("pids"):
+                a["sid"] = _updating_sid(a["pids"])
     return out
 
 
@@ -1167,16 +1322,31 @@ def _note_live(start, ps, pm, recs):
     listed the old server's panes and finished after the new one started), or once this server is gone."""
     if start is None:
         return
-    new = {"server": start, "agents": _live(ps, pm, recs)}
+    agents = _live(ps, pm, recs)
+    new = {"server": start, "agents": agents}
     with _revive_lock():
         cur = _load_json_dict(_revive_file())
+        previous = cur.get("agents") if cur.get("server") == start else {}
+        _retain_sids(agents, previous if isinstance(previous, dict) else {})
         if cur == new:
-            return
+            return agents
         # server died or restarted mid-scan: keep the dead server's agents for revive(). Never compare starts by size: a
         # clock that went back across a reboot would stop this server's agents from ever being recorded
         if _server_start() != start:
             return
         _write_json_0600(_revive_file(), new)
+    return agents
+
+
+def _revive_cwd(a):
+    path, cwd = str(a.get("path") or ""), a.get("cwd")
+    if path and isinstance(cwd, str) and os.path.isdir(cwd) and _owner_of(cwd, _path_map([path])):
+        return cwd
+    return path
+
+
+def _valid_sid(sid):
+    return isinstance(sid, str) and harness.SESSION_ID_RE.fullmatch(sid)
 
 
 def _revive_one(s, a, ps):
@@ -1189,8 +1359,10 @@ def _revive_one(s, a, ps):
     inside = [p for p in ps if _owner_of(p["cwd"], pm)]
     if any(last_agent.cmd(p) in names for p in inside) or outside(path, paths=[path]):
         return "busy"  # never a second agent beside one at work there (a worker the tick sent, one you started)
-    sid = a.get("sid") if kind == "claude" and isinstance(a.get("sid"), str) else None
-    cwd = a["cwd"] if isinstance(a.get("cwd"), str) and _owner_of(a["cwd"], pm) and os.path.isdir(a["cwd"]) else path
+    sid = a.get("sid")
+    if "sid" in a and not _valid_sid(sid):
+        return "invalid"
+    cwd = _revive_cwd(a)
     # a tab you opened (mc-<base36>) gets the bare harness: never launch's permission args on an agent you started yourself
     argv = harness.revive(kind, cwd, sid, launched=bool(LAUNCHED_RE.fullmatch(s)))
     tab = _tab(s)  # now, not from ps: the app may have reopened it, or you started using it, during the checks above
@@ -1218,19 +1390,26 @@ def _tab(s):
 
 
 def _revive_order(agents):
-    """[(session, record)] to revive: at most one per folder and harness without a session id, since each would run its
-    harness's "continue the last one here" and all would land on the same conversation. The one last_agent last saw there
-    goes first (it most likely owns that newest conversation); the others are dropped (None)."""
+    """Prefer exact conversations. Only continue once in a folder with no known conversation."""
     newest = {r.get("session") for r in last_agent.load().values()}
-    items = sorted(agents.items(), key=lambda kv: kv[0] not in newest)  # stable: else the record's own order
-    out, taken = [], set()
+    items = sorted(agents.items(), key=lambda kv: kv[0] not in newest)
+
+    def folder(a):
+        return os.path.realpath(_revive_cwd(a)), str(a.get("harness"))
+
+    taken = {folder(a) for _, a in items if isinstance(a, dict) and _valid_sid(a.get("sid"))}
+    out: list[tuple[str, dict | None]] = []
+    exact = set()
     for s, a in items:
-        key = None
-        if isinstance(a, dict) and not (a.get("harness") == "claude" and isinstance(a.get("sid"), str)):
-            key = (os.path.realpath(str(a.get("cwd") or a.get("path") or "")), a.get("harness"))
-        out.append((s, None if key in taken else a))
-        if key:
-            taken.add(key)
+        if not isinstance(a, dict) or not isinstance(a.get("harness"), str):
+            out.append((s, {}))
+        elif "sid" in a:
+            key = (a["harness"], str(a["sid"]))
+            out.append((s, None if key in exact else a))
+            exact.add(key)
+        else:
+            out.append((s, None if folder(a) in taken else a))
+            taken.add(folder(a))
     return out
 
 

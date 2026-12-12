@@ -470,3 +470,138 @@ def test_a_codex_approval_keeps_its_wrapped_label_and_no_footer():
         ("1", "Yes, proceed (y)", ""),
         ("2", "Yes, and don't ask again for commands that start with `curl -sI https:// example.com` (p)", ""),  # no rule: its width is its longest line
         ("3", "No, and tell Codex what to do differently (esc)", "")]
+
+
+# Codex 0.177.1, request_user_input before any assistant output.
+CODEX_QUESTION = [
+    "› ASK", "", "", "", "  Question 1/1 (1 unanswered)", "  Which color should the header use?", "",
+    "  › 1. Blue (Recommended)  Calm", "    2. Green               Fresh",
+    "    3. None of the above   Optionally, add details in notes (tab)", "",
+    "  tab to add notes | enter to submit answer | esc to interrupt", "",
+]
+
+
+def test_codex_wrapped_duplicate_question_uses_visible_index():
+    tail = [*CODEX_QUESTION[:4], "  Question 2/2 (1 unanswered)", "  Which color should", "  the header use?",
+            "", CODEX_QUESTION[7], "    2. Green               Fresh?", *CODEX_QUESTION[9:]]
+    question = CODEX_QUESTION[5].strip()
+    qs = [{"question": question, "options": []},
+          {"question": question, "options": [{}, {"label": "Green", "description": "Fresh?"}]}]
+    title, opts, details = dash._codex_labels(dash.menu(tail), qs, tail)
+    assert title == question and opts[1] == ("2", "Green") and details["2"] == "Fresh?"
+    assert dash._codex_labels(dash.menu(tail), qs[:1], tail) == ("", dash.menu(tail), {})
+
+
+def test_codex_question_before_output(gl_home, monkeypatch):
+    import decisions
+    monkeypatch.setattr(decisions, "STATE", gl_home)
+    monkeypatch.setenv("CODEX_HOME", str(gl_home))
+    root = gl_home / "sessions/2026/01/01"
+    root.mkdir(parents=True)
+    q = {"question": CODEX_QUESTION[5].strip(), "options": [{"label": "Blue (Recommended)", "description": "Calm"},
+                                                           {"label": "Green", "description": "Fresh"}]}
+    meta = {"cwd": str(gl_home), "source": "cli", "id": "mine"}
+    call = {"type": "function_call", "name": "request_user_input", "call_id": "c", "arguments": json.dumps({"questions": [q]})}
+    (root / "rollout-mine.jsonl").write_text("".join(json.dumps({"type": ty, "payload": data}) + "\n"
+                                                    for ty, data in [("session_meta", meta), ("response_item", call)]))
+    assert not ade_common.draft(CODEX_QUESTION)
+    assert not ade_common.draft(CODEX_QUESTION[:-2] + [
+        "  tab to add notes | enter to submit all | ←/→ to navigate questions", "  esc to interrupt"])
+    assert ade_common.draft(CODEX_QUESTION + ["› keep this"]) == "keep this"
+    footer = "  \x1b[1mtab\x1b[0m to add notes\x1b[2m | \x1b[0;1menter\x1b[0m to submit answer\x1b[2m | \x1b[0;1mesc\x1b[0m to interrupt"
+    capture = "\n".join([*CODEX_QUESTION[:-2], footer])
+    with mock.patch.object(ade_basement, "tmux", return_value=capture):
+        assert ade_basement.read("%1", 60)["terminal"]["draft"]  # pasted text lacks a highlighted cursor
+    capture = capture.replace("› 1.", "\x1b[1;7m› 1.\x1b[0m")
+    with mock.patch.object(ade_basement, "tmux", return_value=capture):
+        rd = ade_basement.read("%1", 60)["terminal"]
+    ag = {"agentType": "codex", "sessionId": "mine", "state": "waiting"}
+    term = ({"path": str(gl_home)}, ag, "%1", rd)
+    with mock.patch.object(dash, "waiting_term", return_value=term), mock.patch.object(greenlight, "orca") as send:
+        sheet = dash.ask_user("demo")
+        assert sheet["options"][1] == {"key": "2", "label": "Green", "detail": "Fresh"}
+        assert sheet["options"][2]["label"] == "None of the above"
+        assert dash.answer("demo", "2", pick=True)["ok"]
+        send.assert_called_once_with("terminal", "send", "--terminal", "%1", "--text", "2")
+        assert decisions.load()[-1]["answer"] == "Green"
+        assert dash.answer("demo", "3", pick=True)["ok"]
+        assert decisions.load()[-1]["answer"] == "None of the above"
+        send.return_value = {"terminal": {"tail": ["› "]}}
+        assert dash.answer("demo", "Teal")["ok"]
+        assert dash.answer_batch("demo", [{**q, "text": "Teal"}])["ok"]
+        rd["draft"] = ade_common.draft(CODEX_QUESTION[:-2] + ["  › my note", "  tab or esc to clear notes | enter to submit answer"])
+        send.reset_mock()
+        assert "unsent" in dash.answer("demo", "2", pick=True)["error"]
+        assert "unsent" in dash.answer_batch("demo", [{**q, "text": "Teal"}])["error"]
+        send.assert_not_called()
+
+
+def test_codex_question_and_decision(gl_home, monkeypatch):
+    import decisions
+    monkeypatch.setattr(decisions, "STATE", gl_home)
+    monkeypatch.setenv("CODEX_HOME", str(gl_home))
+    root = gl_home / "sessions/2026/01/01"
+    root.mkdir(parents=True)
+    qs = [{"id": "color", "header": "Color", "question": "Which color?", "options": [{"label": "Blue"}, {"label": "Green"}]}]
+    for sid in ("mine", "sibling"):
+        f = root / f"rollout-{sid}.jsonl"
+        meta = {"cwd": str(gl_home), "source": "cli", "id": sid}
+        call = {"type": "function_call", "name": "request_user_input", "call_id": "c",
+                "arguments": json.dumps({"questions": qs if sid == "mine" else [{"question": "Sibling?"}]})}
+        f.write_text("".join(json.dumps({"type": ty, "payload": data}) + "\n"
+                             for ty, data in [("session_meta", meta), ("response_item", call)]))
+    tail = ["Which color?", "› 1. Blue", "  2. Green"]
+    assert ade_basement.state("", tail, "codex") == "waiting"
+    ag = {"agentType": "codex", "sessionId": "mine", "state": "waiting"}
+    term = ({"path": str(gl_home)}, ag, "%1", {"tail": tail})
+    with mock.patch.object(dash, "waiting_term", return_value=term), mock.patch.object(greenlight, "orca") as send:
+        sheet = dash.ask_user("demo")
+        assert sheet["question"] == "Which color?" and sheet["questions"] == qs
+        assert dash.answer("demo", "2", pick=True)["ok"]
+        send.assert_called_once_with("terminal", "send", "--terminal", "%1", "--text", "2")
+    rec = decisions.load()[-1]
+    assert (rec["workspace"], rec["question"], rec["answer"], rec["choice"]) == ("demo", "Which color?", "Green", 1)
+    with (root / "rollout-mine.jsonl").open("a") as out:
+        for call_id in ("other", "c"):
+            out.write(json.dumps({"type": "response_item", "payload": {"type": "function_call_output", "call_id": call_id}}) + "\n")
+            out.flush()
+            assert dash.pending_questions(str(gl_home), "codex", "mine") == (qs if call_id == "other" else None)
+    assert dash.pending_questions(str(gl_home), "agy") is None
+    with mock.patch.object(dash, "waiting_term", return_value=term):
+        assert dash.ask_user("demo")["questions"] == []
+        tail[:] = ["Continue? [y/N]"]
+        assert dash.ask_user("demo")["question"] == tail[0]
+
+
+def test_workspace_batch_records_every_answer_only_on_success(gl_home, monkeypatch):
+    import decisions
+    monkeypatch.setattr(decisions, "STATE", gl_home)
+    answers = [{"question": "Which colors?", "labels": ["Red", "Blue"], "multi": True, "text": "Gold"},
+               {"question": "Which shape?", "text": "Circle"}]
+    term = ({"path": str(gl_home)}, {"state": "waiting", "agentType": "agy"}, "%2", {"tail": ["Which colors?"]})
+    with mock.patch.object(dash, "waiting_term", return_value=term), mock.patch.object(greenlight, "orca") as send:
+        term[-1]["draft"] = "unsent"
+        assert "error" in dash.answer_batch("demo", answers)
+        assert not send.called and not decisions.load()
+        term[-1]["draft"] = ""
+        assert dash.answer_batch("demo", answers)["via"] == "text"
+        assert "Red, Blue, Gold" in send.call_args.args[-2]
+    assert [(r["question"], r["answer"]) for r in decisions.load()] == [
+        ("Which colors?", "Red, Blue, Gold"), ("Which shape?", "Circle")]
+
+
+def test_batch_rechecks_the_pane_and_draft_before_sending():
+    tail = ["Which color?"]
+    initial = ({}, {"state": "waiting"}, "%1", {"tail": tail})
+    for handle, rd in [("%1", {"tail": tail, "draft": "unfinished"}), ("%2", {"tail": tail}), ("%1", {"tail": ["New?"]})]:
+        fresh = (*initial[:2], handle, rd)
+        with mock.patch.object(dash, "waiting_term", side_effect=[initial, fresh]), mock.patch.object(greenlight, "orca") as send:
+            assert "error" in dash.answer_batch("demo", [{"question": tail[0], "text": "blue"}])
+            send.assert_not_called()
+
+
+def test_codex_update_prompt_keeps_the_title():
+    title = "Update available · 0.177.1 → 0.177.3"
+    tail = [title, "› 1. Update now", "  2. Skip", "  3. Skip until next version", "Press enter to continue"]
+    assert ade_common.prompt_ask(tail)["kind"] == "update"
+    assert _ask({"state": "waiting", "agentType": "codex"}, tail)["question"] == title

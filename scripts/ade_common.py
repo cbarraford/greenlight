@@ -140,7 +140,29 @@ def _codex_footer(rows, typed):
     return gap if (typed or any(x.strip() for x in rows[:gap])) and (status or all(" · " in x for x in block)) else len(rows)
 
 
-def draft(lines):
+CODEX_QUESTION_RE = re.compile(r"Question ([0-9]+)/([0-9]+) \([0-9]+ unanswered\)")
+
+
+def _codex_question_menu(rows, capture):
+    """A sent prompt can run straight into an indented request_user_input picker.
+    Require its final controls as well as the cursor. A notes editor has different
+    controls. capture-pane with dim text removed also drops the separators and keys.
+    """
+    cursor = max((i for i, x in enumerate(rows) if x.strip().startswith("›")), default=-1)
+    if cursor < 0 or not MENU_ITEM_RE.match(rows[cursor].strip()):
+        return False
+    if capture is not None:
+        # A pasted transcript has the same words but lacks the live reverse-video cursor.
+        if not re.search(r"\x1b\[(?:1;)?7m›", capture[cursor - len(rows)]):
+            return False
+    elif not any(CODEX_QUESTION_RE.fullmatch(x.strip()) for x in rows[:cursor]):
+        return False
+    footer = " ".join(" ".join(rows[cursor + 1:]).split())
+    return bool(re.search(r"\btab to add notes (?:\| enter )?to submit (?:answer|all) "
+                          r"(?:(?:\| ←/→ )?to navigate questions )?(?:\| )?(?:esc )?to interrupt$", footer))
+
+
+def draft(lines, *, capture=None):
     """Text in the agent's input box the user hasn't sent: Claude's ❯ box, Codex's ›, Gemini's │ > … │ (menu rows aren't).
     A plain-text read can't tell a dim placeholder from typed text: the known placeholders read as empty."""
     box, open_ = [], False
@@ -163,7 +185,13 @@ def draft(lines):
     parts = [box[-1][1][1:].strip()]
     under = lines[box[-1][0] + 1:]
     if box[-1][1][:1] == "›" and not any(CLOSE_RE.fullmatch(x.strip().replace(" ", "")) for x in under):
+        if _codex_question_menu(under, capture):
+            return ""
         under = under[:_codex_footer(under, bool(parts[0]) and not PLACEHOLDER_RE.match(parts[0]))]  # Codex: no bottom rule
+    return _draft_text(parts, under)
+
+
+def _draft_text(parts, under):
     for x in under:
         t = x.strip()
         if t.lower() == "? for shortcuts":
@@ -223,7 +251,7 @@ PROMPTS = (
     ("codex", "edit", r"Would you like to (?:make|apply) the following edits\?"),
     ("codex", "trust", r"Trust this folder\?"),
     ("codex", "approval", r"Press enter to confirm or esc to cancel"),
-    ("codex", "update", r"Update available!(?:\s+\S+\s*->\s*\S+|\s*$)"),
+    ("codex", "update", r"Update available(?:!|\s+·)(?:\s+\S+\s*(?:->|→)\s*\S+|\s*$)"),
     ("codex", "hooks", r"Hooks need review"),
     ("agy", "trust", r"Do you trust the contents of this (?:project|folder|workspace|directory)\?"),
     ("agy", "command", r"Requesting permission for:?"),
