@@ -1000,7 +1000,7 @@ def show(worktree_id):
 def read(handle, limit, *, join=False):
     flags = ["-J"] if join else []  # Preserve soft-wrapped words for display, keep physical rows for prompt detection.
     lines = tmux("capture-pane", "-p", "-e", *flags, "-t", handle, "-S", f"-{int(limit)}").splitlines()
-    return {"terminal": {"handle": handle, "tail": [screen_line(x) for x in lines], "draft": draft([plain(x, ghost=False) for x in lines])}}
+    return {"terminal": {"handle": handle, "tail": [screen_line(x) for x in lines], "draft": draft([plain(x, ghost=False) for x in lines], capture=lines)}}
 
 
 def send(handle, text, enter):
