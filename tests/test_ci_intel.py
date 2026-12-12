@@ -5,6 +5,7 @@ if __name__ != "__main__":
 import tempfile; os.environ.update(GREENLIGHT_HOME=tempfile.mkdtemp(), GREENLIGHT_ME="octo", GREENLIGHT_MEMORY=tempfile.mkdtemp())  # never the real ~/.greenlight
 import contextlib, copy, io, json, pathlib, time
 from unittest import mock
+from unittest import TestCase
 import ci_intel, ws_state
 
 HOME = pathlib.Path(os.environ["GREENLIGHT_HOME"])
@@ -536,8 +537,9 @@ for name in ("refunded", "interrupted-refund"):
     pair = row(name, jobs=[{"name": "unit 1/2", "id": 71}, {"name": "unit 2/2", "id": 72}])
     ci_intel.phase([pair], run=FakeRun({"71": OOM, "72": OOM}))
     start = stop_before_second if name == "interrupted-refund" else start_job
+    interruption = TestCase().assertRaises(SystemExit) if start == stop_before_second else contextlib.nullcontext()
     with mock.patch.object(ws_state, "start_ci_job", start), \
-            mock.patch.object(greenlight, "run", side_effect=greenlight.SlotBusy("busy")) as send, contextlib.suppress(SystemExit):
+            mock.patch.object(greenlight, "run", side_effect=greenlight.SlotBusy("busy")) as send, interruption:
         orchestrate._act_ci_retry(pair, name, ci_intel.gate(pair, {}))
     refunded = ws_state.load(name)
     assert send.call_count == (1 if start == stop_before_second else 2)
@@ -555,7 +557,8 @@ for outcome, status in (("ok", "accepted"), (TimeoutError(), "unknown"), (System
     reset()
     pair = row(status, jobs=[{"name": "unit 1/2", "id": 71}, {"name": "unit 2/2", "id": 72}])
     ci_intel.phase([pair], run=FakeRun({"71": OOM, "72": OOM}))
-    with mock.patch.object(greenlight, "run", side_effect=[greenlight.SlotBusy("busy"), outcome]), contextlib.suppress(SystemExit):
+    interruption = TestCase().assertRaises(SystemExit) if status == "reserved" else contextlib.nullcontext()
+    with mock.patch.object(greenlight, "run", side_effect=[greenlight.SlotBusy("busy"), outcome]), interruption:
         orchestrate._act_ci_retry(pair, status, ci_intel.gate(pair, {}))
     saved = ws_state.load(status)
     assert saved["ci_receipts"]["72"]["status"] == status
