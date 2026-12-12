@@ -1379,7 +1379,14 @@ def test_fresh_verifier_filters_picks_defaults_and_fallbacks(gl_home, tmp_path, 
     assert orchestrate.route_order(row, ws_state.blank("ws-7"), first="claude") == [("codex", None)]
     assert orchestrate.route_order(row, ws_state.blank("ws-7"), exhausted=["codex"]) == []
     monkeypatch.setattr(dash, "workspace_chain", lambda p: [pick, ("claude", None, None)])
-    assert dash._launch_available(lambda *a, **kw: pytest.fail("self-grading"), "claude", pick, verifier=row)[0] is None
+    blocked = dash._launch_available(lambda *a, **kw: pytest.fail("self-grading"), "claude", pick, verifier=row)
+    assert blocked == (None, {"error": "Choose a verifier model different from the Full send model."}, None)
+    monkeypatch.setitem(greenlight.CONFIG["harnesses"], "codex", {"subscriptions": [
+        {"id": "independent", "home": str(tmp_path / "codex")},
+    ]})
+    monkeypatch.setattr(dash, "workspace_chain", lambda p: [pick, ("codex", None, None)])
+    launched = dash._launch_available(lambda engine, *a, **kw: kw["subscription"], "claude", pick, verifier=row)
+    assert launched == ("codex", "independent", "independent")
     monkeypatch.setattr(prompt_store, "workspace_chain", lambda p: [pick])
     assert prompt_store.move_launch(row, pick, order=["claude"]) == ("", [], False)
     assert prompt_store.move_launch(row, pick, order=[]) == ("", [], False)

@@ -669,7 +669,7 @@ def test_ask_reactive_multi_provider_and_proactive_fallback(synthetic_controls, 
     assert seen == ["claude"]
 
 
-def test_headless_ask_retries_same_provider_with_second_subscription(harness_env, gl_home, monkeypatch):
+def test_headless_ask_retries_same_provider_with_second_subscription(synthetic_controls, harness_env, gl_home, monkeypatch):
     harness_env["codex"] = {"subscriptions": [
         {"id": "a", "home": str(gl_home / "codex-a")},
         {"id": "b", "home": str(gl_home / "codex-b")},
@@ -679,6 +679,9 @@ def test_headless_ask_retries_same_provider_with_second_subscription(harness_env
 
     def run(cmd, **kw):
         home = kw["env"]["CODEX_HOME"]
+        assert kw["env"]["TMPDIR"] == kw["cwd"]
+        assert not any(k.startswith("GIT_") for k in kw["env"])
+        assert "--synthetic-no-tools" in cmd
         seen.append(home)
         return harness.subprocess.CompletedProcess(cmd, 1, stdout="", stderr="You've hit your usage limit") if home.endswith("codex-a") else \
             harness.subprocess.CompletedProcess(cmd, 0, stdout="second subscription answered\n", stderr="")
