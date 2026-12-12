@@ -45,6 +45,10 @@ asks you what only you can answer.
 A repo's lifecycle is a short Markdown file (`lifecycles/default.md`), so a team's own process (review bots, release
 milestones, required approvals) is a config change, not a code change.
 
+For a modeled workday, follow a [frontend developer switching between two previews](docs/developer-workdays.md#3-frontend-developer--vite-or-nextjs-with-parallel-ui-branches).
+The [workflow audit](docs/workflow-audit.md) shows what worked across nine developer roles and where the walkthroughs found gaps.
+Compare [Claude Code, Antigravity and Codex](docs/harness-parity.md) before switching agents mid-task.
+
 ## Requirements
 
 - Python 3.10+ (stdlib only).
