@@ -4904,6 +4904,47 @@ def test_chief_compact_keeps_decision_beyond_recent_turns(gl_home, chief_stream)
     assert "private-listing" not in text
 
 
+@pytest.mark.parametrize("narrow_first", [True, False])
+def test_chief_decision_requires_question_and_answer_workspaces(gl_home, chief_stream, monkeypatch, narrow_first):
+    calls, _ = chief_stream
+    both = json.dumps({"repos": ["octo/app", "octo/extra"]})
+    one = json.dumps({"repos": ["octo/app"]})
+    monkeypatch.setenv("GREENLIGHT_ONLY", one if narrow_first else both)
+    chat.turn("ask me", "codex", None)
+    monkeypatch.setenv("GREENLIGHT_ONLY", both if narrow_first else one)
+    chat.turn("Yes, extra-only", "codex", None)
+    for repo in ("octo/app", "octo/extra"):
+        monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"repos": [repo]}))
+        chat.turn("continue", "agy", None)
+        assert "extra-only" not in calls[-1][2]
+    monkeypatch.setenv("GREENLIGHT_ONLY", both)
+    chat.turn("continue", "claude", None)
+    assert '"answer": "Yes, extra-only"' in calls[-1][2]
+
+
+def test_chief_decision_survives_unrelated_exchanges(gl_home, chief_stream, monkeypatch):
+    calls, _ = chief_stream
+    chat.turn("ask me", "codex", None)
+    chat.turn("Yes", "codex", None)
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"repos": ["octo/extra"]}))
+    for i in range(4):
+        chat.turn(f"extra-only {i}", "agy", None)
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"repos": ["octo/app"]}))
+    chat.turn("continue", "claude", None)
+    assert '"answer": "Yes"' in calls[-1][2] and "extra-only" not in calls[-1][2]
+
+
+def test_chief_answer_without_question_scope_is_not_shared(gl_home, chief_stream):
+    calls, events = chief_stream
+    chat.turn("ask me", "codex", None)
+    os.remove(chat.continuation_path())
+    chat.turn("Yes, private answer", "codex", None)
+    chat.dispatch(["compact", "--model", "codex"])
+    assert not events[-1]["ok"] and chat.session("codex") == "codex-private"
+    chat.turn("continue", "agy", None)
+    assert "private answer" not in calls[-1][2]
+
+
 def test_chief_damaged_history_keeps_native_session(gl_home, chief_stream):
     _, events = chief_stream
     chat.turn("remember this", "codex", None)
