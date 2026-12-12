@@ -1110,6 +1110,17 @@ def _review_paused(r):
             nxt.get("step") in ("parked", "plan") or r.get("_watchdog") or r.get("_deferred"))
 
 
+def _review_question_delivered(hold):
+    if hold["ping_key"] not in greenlight.pinged():
+        return False
+    if not hold.get("consumed"):
+        return True
+    # A retry reuses the old ping key. Only the replacement decision reaching the outbox proves delivery.
+    question = fork_record(hold, ws_state.decision_records()) or {}
+    rid = question.get("id")
+    return rid and rid != hold["consumed"] and any(e.get("record") == rid for e in greenlight.outbox_events())
+
+
 def _review_plan(r, card, sha, target, records):
     if _review_paused(r):
         return {"do": "skip", "why": "diff re-review waits for the workspace to resume"}
@@ -1126,7 +1137,7 @@ def _review_plan(r, card, sha, target, records):
         if ans.get("choice") != 0:
             return {"do": "skip", "why": "the user paused diff re-review"}
         return action | {"retry_review": ans.get("id") or ans["answered"]}
-    if hold.get("delivering") and hold["ping_key"] not in greenlight.pinged():
+    if hold.get("delivering") and not _review_question_delivered(hold):
         return action  # interrupted before delivery, rerun the check and ask again
     if "retry_at" in hold:
         if time.time() >= hold["retry_at"]:
@@ -1291,13 +1302,15 @@ def _rereview_fail_closed(r, name, sha, target, summary, reason):
         previous = c.get("rereview_hold") or {}
         if previous.get("ping_key") == ping_key and not r.get("_retry_review"):
             hold["ts"] = previous["ts"]  # an answer during the automatic retry still applies
+            if previous.get("consumed"):
+                hold["consumed"] = previous["consumed"]
         if r.get("_retry_review"):
             hold["consumed"] = r["_retry_review"]
         c.update(steward_head=sha, steward_pending_rereview_sha=sha, rereview_hold=hold | {"delivering": True})
         ws_state.append_activity(c, f"{reason} at {sha[:8]} (fail-closed)", kind="rereview",
                                  step=r["next"].get("step", ""), sha=sha, target=target, detail=summary, ok=False)
         ws_state.save(c)
-    if ping_key not in greenlight.pinged() or r.get("_retry_review"):
+    if r.get("_retry_review") or not _review_question_delivered(hold):
         url = mr.get("web_url") or ""
         sent = greenlight.ping(f"{name}: {reason.lower()} at {sha[:8]} ({summary[:160]}). {url}\nOptions: retry on next tick | leave it",
                                key=ping_key, ws=[r["id"]], kind="agent-stuck", ask=True)
@@ -2577,8 +2590,9 @@ def act(rows, cards, acts):
             done.append(f"left {name}: {cap_why}")
             continue
         exhausted = exhausted_of(r) if r["next"].get("agent") and "out of tokens" in r["next"]["action"] else ()
-        launch_row = _repair_row(r) if a["do"] == "rereview" else r
-        if launch_action and (hold := launch_hold(launch_row, cards.get(r["card"]) or ws_state.load(r["card"]), exhausted=exhausted)):
+        # A passing audit needs no builder. A failed one checks quota in _rereview_dispatch_fix.
+        if launch_action and a["do"] != "rereview" and (
+                hold := launch_hold(r, cards.get(r["card"]) or ws_state.load(r["card"]), exhausted=exhausted)):
             done.append(f"left {name}: {hold}")
             continue
         if launch_action and request:
@@ -3124,7 +3138,7 @@ def _act_ci_retry(r, name, a):
     outcomes: dict[str, str] = {}
     for jid, j in jobs.items():
         cmd = ci_intel.retry_cmd(r.get("forge") or "gitlab", r["project"], j)
-        if not ws_state.start_ci_job(key, jid, keys[jid]):
+        if not ws_state.start_ci_job(key, jid, keys, charged, o["retry_cap"]):
             return [*done, f"left {name}: CI retry reservation changed"]
         status, error = _retry_job(r, cmd)
         outcomes[jid] = status

@@ -352,7 +352,7 @@ def ci_retry_costs(card, jobs):
 
 
 def record_ci_retry(name, keys=(), *, jobs=None, cap=1):
-    """Reserve once per (sha, job) under the card lock before issuing any forge writes."""
+    """Queue the batch. Only charge each group when its first write starts."""
     with lock():
         c = load(name)
         tried = dict(c.get("ci_retries") or {})
@@ -366,7 +366,10 @@ def record_ci_retry(name, keys=(), *, jobs=None, cap=1):
                 return None  # a stale plan may not repeat a write with no confirmed outcome, even with cap=2
             for jid, k in jobs.items():
                 receipts.pop(jid, None)
-                receipts[jid] = {"status": "queued", "ts": int(time.time()), "key": k, "credit": k}
+                receipts[jid] = {"status": "queued", "ts": int(time.time()), "key": k}
+                if k not in keys:
+                    receipts[jid]["credit"] = k  # remaining shard of a previously charged group
+            keys = ()
             c["ci_receipts"] = dict(list(receipts.items())[-CI_RETRY_CAP * 10:])
         for k in keys:
             tried[k] = tried.pop(k, 0) + 1  # re-inserted last: the newest stay when the cap trims
@@ -382,13 +385,25 @@ def ci_reruns(card, within, now=None):
     return {k: t for k, t in rec.items() if isinstance(t, (int, float)) and now - t < within} if isinstance(rec, dict) else {}
 
 
-def start_ci_job(name, jid, key):
+def start_ci_job(name, jid, jobs, charged, cap):
     """Only the job crossing the forge boundary is uncertain if the worker stops here."""
     with lock():
         c = load(name)
-        rec = (c.get("ci_receipts") or {}).get(jid) or {}
+        key = jobs[jid]
+        receipts = c.get("ci_receipts") or {}
+        rec = receipts.get(jid) or {}
         if rec.get("key") != key or rec.get("status") != "queued":
             return False
+        if rec.get("credit") != key:
+            tried = c["ci_retries"]
+            if tried.get(key, 0) >= cap:
+                return False
+            tried[key] = charged[key] = tried.pop(key, 0) + 1
+            c["ci_retries"] = dict(list(tried.items())[-CI_RETRY_CAP:])
+            for sibling, group in jobs.items():
+                other = receipts.get(sibling) or {}
+                if group == key and other.get("key") == key and other.get("status") in ("queued", "unsent"):
+                    other["credit"] = key
         rec.pop("credit", None)
         rec.update(status="reserved", ts=int(time.time()))
         save(c)
@@ -400,20 +415,22 @@ def finish_ci_retry(name, jobs, charged, outcomes, jid):
     now = int(time.time())
     with lock():
         c = load(name)
-        spent = {jobs[jid] for jid, status in outcomes.items() if status != "unsent"}
-        # Refund only once the final shard for this key is known to be unsent.
         key = jobs[jid]
-        refund = key in charged and key not in spent and all(j in outcomes for j in jobs if jobs[j] == key)
-        if refund and c["ci_retries"].get(key) == charged[key]:
+        receipts = c["ci_receipts"]
+        rec = receipts[jid]
+        rec.update(status=outcomes[jid], ts=now)
+        # Refund before the next reservation. A stopped worker may never see that sibling again.
+        group = [receipts.get(j) or {} for j, k in jobs.items() if k == key]
+        refund = (key in charged and c["ci_retries"].get(key) == charged[key]
+                  and all(r.get("key") == key and r.get("status") in ("queued", "unsent") for r in group))
+        if refund:
+            charged.pop(key)
             c["ci_retries"][key] -= 1
             if not c["ci_retries"][key]:
                 del c["ci_retries"][key]
-            for j in jobs:
-                if jobs[j] == key:
-                    c["ci_receipts"][j].pop("credit", None)
+            for sibling in group:
+                sibling.pop("credit", None)
         accepted = ci_reruns(c, CI_RERUN_KEEP, now)
-        rec = c["ci_receipts"][jid]
-        rec.update(status=outcomes[jid], ts=now)
         if outcomes[jid] == "accepted":
             accepted[jid] = now
         elif outcomes[jid] == "unsent" and not refund:

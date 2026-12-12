@@ -497,6 +497,76 @@ for error in (SystemExit(), TimeoutError()):
     assert ws_state.load(interrupted)["ci_retries"] == {"a1b2c3d4e5f6:unit": 1}
     assert_confirmation_wait(split, original_plan, "74", "reserved" if isinstance(error, SystemExit) else "unknown")
 
+# A replacement job on the same commit still has its allowance if the worker never began a write.
+reset()
+old = row("renumbered", jobs=[{"name": "unit", "id": 76}])
+ci_intel.phase([old], run=FakeRun({"76": OOM}))
+old_plan = ci_intel.gate(old, {})
+with mock.patch.object(ws_state, "start_ci_job", side_effect=SystemExit()), mock.patch.object(greenlight, "run") as send:
+    try:
+        orchestrate._act_ci_retry(old, "renumbered", old_plan)
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("expected interruption before the first write")
+    send.assert_not_called()
+queued = ws_state.load("renumbered")
+assert queued["ci_receipts"]["76"]["status"] == "queued" and not queued["ci_retries"]
+new = row("renumbered", jobs=[{"name": "unit", "id": 77}])
+ci_intel.phase([new], run=FakeRun({"77": OOM}))
+replacement = ci_intel.gate(new, queued)
+assert replacement["do"] == "ci_retry"
+with mock.patch.object(greenlight, "run", return_value="ok") as send:
+    orchestrate._act_ci_retry(new, "renumbered", replacement)
+    orchestrate._act_ci_retry(old, "renumbered", old_plan)
+    assert [call.args[0][3] for call in send.call_args_list] == ["77"]
+
+# Even a crash between a local refusal and the next reservation must leave replacement shards eligible.
+start_job = ws_state.start_ci_job
+
+
+def stop_before_second(name, jid, *args):
+    if jid == "72":
+        raise SystemExit
+    return start_job(name, jid, *args)
+
+
+for name in ("refunded", "interrupted-refund"):
+    reset()
+    pair = row(name, jobs=[{"name": "unit 1/2", "id": 71}, {"name": "unit 2/2", "id": 72}])
+    ci_intel.phase([pair], run=FakeRun({"71": OOM, "72": OOM}))
+    start = stop_before_second if name == "interrupted-refund" else start_job
+    with mock.patch.object(ws_state, "start_ci_job", start), \
+            mock.patch.object(greenlight, "run", side_effect=greenlight.SlotBusy("busy")) as send, contextlib.suppress(SystemExit):
+        orchestrate._act_ci_retry(pair, name, ci_intel.gate(pair, {}))
+    refunded = ws_state.load(name)
+    assert send.call_count == (1 if start == stop_before_second else 2)
+    assert refunded["ci_receipts"]["72"]["status"] == ("queued" if start == stop_before_second else "unsent")
+    assert not refunded["ci_retries"] and all("credit" not in rec for rec in refunded["ci_receipts"].values())
+    pair = row(name, jobs=[{"name": "unit 1/2", "id": 71}, {"name": "unit 2/2", "id": 73}])
+    ci_intel.phase([pair], run=FakeRun({"71": OOM, "73": OOM}))
+    with mock.patch.object(greenlight, "run", return_value="ok") as send:
+        orchestrate._act_ci_retry(pair, name, ci_intel.gate(pair, refunded))
+        assert [call.args[0][3] for call in send.call_args_list] == ["71", "73"]
+    assert list(ws_state.load(name)["ci_retries"].values()) == [1]
+
+# A later write recharges the group and restores the earlier unsent shard's credit.
+for outcome, status in (("ok", "accepted"), (TimeoutError(), "unknown"), (SystemExit(), "reserved")):
+    reset()
+    pair = row(status, jobs=[{"name": "unit 1/2", "id": 71}, {"name": "unit 2/2", "id": 72}])
+    ci_intel.phase([pair], run=FakeRun({"71": OOM, "72": OOM}))
+    with mock.patch.object(greenlight, "run", side_effect=[greenlight.SlotBusy("busy"), outcome]), contextlib.suppress(SystemExit):
+        orchestrate._act_ci_retry(pair, status, ci_intel.gate(pair, {}))
+    saved = ws_state.load(status)
+    assert saved["ci_receipts"]["72"]["status"] == status
+    assert list(saved["ci_retries"].values()) == [1]
+    retry = ci_intel.gate(pair, saved)
+    assert [job["id"] for job in retry["jobs"]] == [71]
+    with mock.patch.object(greenlight, "run", return_value="ok") as send:
+        orchestrate._act_ci_retry(pair, status, retry)
+        assert [call.args[0][3] for call in send.call_args_list] == ["71"]
+    assert ws_state.load(status)["ci_retries"] == saved["ci_retries"]
+
 # A crash in the middle of a retry leaves three different outcomes on disk. Recover from the saved card
 # with a new scan and a different job order, just as a restarted worker would.
 reset()

@@ -279,6 +279,23 @@ def test_verifier_quota_does_not_block_an_available_repair_builder(pending_repai
     assert row["next"]["step"] == "verified" and card["steward_reviewed_sha"] == "previous"
 
 
+def test_passing_audit_needs_no_builder_quota(pending_repair, gl_home, monkeypatch):
+    row, prompts, _, tick = pending_repair
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["codex"])
+    monkeypatch.setitem(greenlight.CONFIG, "routing", {"steps": {"review": ["claude"], "verified": ["codex"]}})
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    now = time.time()
+    usage = {"claude": {"at": now, "windows": [{"label": "Week", "pct": 100, "resets": now + 86400}]}}
+    (gl_home / "usage.json").write_text(json.dumps({"p": usage}))
+    card = ws_state.load(row["card"])
+    assert "out of quota" in orchestrate.launch_hold(orchestrate._repair_row(row), card)
+    assert not orchestrate.launch_hold(row, card)
+    monkeypatch.setattr(audit, "merge_audit", lambda *a, **kw: {"ok": True, "failed": []})
+    assert "re-reviewed" in tick()[0]
+    assert ws_state.load(row["card"])["steward_reviewed_sha"] == row["mr"]["sha"]
+    assert not prompts and row["next"]["step"] == "verified"
+
+
 def test_repair_retries_a_confirmed_refusal(pending_repair, monkeypatch):
     row, prompts, _, tick = pending_repair
     with monkeypatch.context() as mp:
@@ -311,6 +328,40 @@ def test_interrupted_repair_question_respects_leave_it(pending_repair, monkeypat
     with decisions.book() as recs:
         assert len(recs) == 1
         decisions.settle(recs[-1], "leave it", "inbox")
+    count = len(audits)
+    assert "paused" in tick()[0]
+    assert len(audits) == count and len(prompts) == 1
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+def test_repair_retry_interrupted_on_second_question(pending_repair, monkeypatch, delivered):
+    row, prompts, audits, tick = pending_repair
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    assert "dispatched" in tick()[0]
+    assert "fail-closed" in tick()[0]
+    with decisions.book() as recs:
+        decisions.settle(recs[-1], "retry on next tick", "inbox")
+    ping = greenlight.ping
+
+    def crash(*args, **kwargs):
+        if delivered:
+            ping(*args, **kwargs)
+        raise SystemExit
+
+    with monkeypatch.context() as mp:
+        mp.setattr(orchestrate, "launch", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("rejected")))
+        mp.setattr(greenlight, "ping", crash)
+        with pytest.raises(SystemExit):
+            tick()
+    retry = ws_state.load(row["card"])["rereview_hold"]["retry_at"]
+    if not delivered:
+        assert "fail-closed" in tick()[0]
+    assert "awaits" in tick()[0]
+    with decisions.book() as recs:
+        assert len(recs) == 2 and decisions.is_open(recs[-1])
+        decisions.settle(recs[-1], "leave it", "inbox")
+    monkeypatch.setattr(time, "time", lambda: retry + 1)
     count = len(audits)
     assert "paused" in tick()[0]
     assert len(audits) == count and len(prompts) == 1

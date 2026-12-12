@@ -928,6 +928,10 @@ def gate(r, card, o=None, now=None):
     resume = [(j, why) for j, why in left if (rec := receipts.get(jid := job_ref(j)[1]))
               and rec.get("key") == keys[jid] and rec.get("status") in ("queued", "unsent")]
     if resume:
+        # An uncharged group can include new shard IDs. A spent group can only finish its credited writes.
+        fresh = {keys[jid] for j, _ in resume if receipts[jid := job_ref(j)[1]].get("credit") != keys[jid]}
+        resume.extend((j, why) for j, why in left if keys[jid := job_ref(j)[1]] in fresh
+                      and (receipts.get(jid) or {}).get("key") != keys[jid])
         jobs, reasons = [j for j, _ in resume], [why for _, why in resume]
         keys = {job_ref(j)[1]: retry_key(ci["sha"], j) for j in jobs}
     uncertain = [t["ts"] for jid, k in keys.items() if (t := receipts.get(jid)) and t["key"] == k
