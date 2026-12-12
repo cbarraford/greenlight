@@ -170,8 +170,8 @@ Unattended work (automations, the menubar chat) runs shell commands, so in safe 
 
 ### Set up a workspace agent
 
-Run the [Quick start](#quick-start) on the machine that runs the agent. The checkout under
-`~/.claude/skills` also works as the script directory for Codex and Antigravity. You can use
+Use the checkout from [Quick start](#quick-start) on the machine that runs the agent. The directory
+`~/.claude/skills/greenlight` also works as the script directory for Codex and Antigravity. You can use
 Greenlight Center without installing Claude Code or invoking a slash command.
 
 1. Start each CLI you plan to use as the account that runs Greenlight. Complete its sign-in and
@@ -179,9 +179,12 @@ Greenlight Center without installing Claude Code or invoking a slash command.
    for forge reads. Configure approved MCP servers, plugins and search access separately in each
    CLI that supports them. Switching providers does not transfer credentials or connector access.
 2. Merge the keys below into that host's `~/.greenlight/config.json`. This example puts Antigravity
-   first for dispatch and selects it for dashboard calls. For Codex alone, use
-   `"agents": ["codex"]` and `"llm_harness": "codex"`. Check existing [model fallbacks](#quota-fallback)
-   and model pins before changing providers. Use `<harness>:<model>` to pin a model to a specific CLI.
+   first for dispatch and selects it for dashboard calls. List only CLIs you’ve signed in to,
+   including fallbacks. For one default CLI, use its name (`claude`, `agy` or `codex`) as the sole entry
+   in `agents` and the value of `llm_harness`, for example `"agents": ["codex"], "llm_harness": "codex"`.
+   Chief uses its own model selection. Other installed CLIs can still enter the fallback order
+   through `harnesses`, [model fallbacks](#quota-fallback) or a workflow’s default. Check these
+   and any model pins before switching. Use `<harness>:<model>` to pin a model to a specific CLI.
 
    ```json
    {
@@ -192,22 +195,24 @@ Greenlight Center without installing Claude Code or invoking a slash command.
 
 3. From the checkout, run `python3 scripts/diag.py doctor` and check the configured agent binaries
    and forge login. Run `python3 scripts/harness.py models` to inspect model IDs. A listed model
-   can still be unavailable to your account or out of quota.
+   can still be unavailable to your account or out of quota. For an SSH host, also check the
+   noninteractive environment with `ssh <host> 'cd ~/.claude/skills/greenlight && python3 scripts/diag.py doctor'`.
 4. Register a trusted scratch repository with `python3 scripts/greenlight.py repos add /path/to/repo`.
    In the Basement on that host, choose **New workspace…**, select the repo and enter a goal such as
    “Read README.md and tell me its first heading.” Check the agent named on the Start tile and review
    any repo setup command before choosing **Create workspace**. Confirm the reply matches the file
-   on the new branch.
+   on the new branch. This checks the default workspace launch. In Chief, select each provider
+   in turn and ask it to read a known item from an approved source. Check which provider replied.
 
 ### What changes with the provider
 
 Claude Code, Antigravity and Codex support workspace dispatch, automations, Chief chat,
-background tasks such as page design, System One decisions, Basement alerts, transcript
-viewing in **All output** and quota fallback.
+dashboard avatars, page design, suggestions, tab naming, System One decisions and quota fallback.
+The Basement can launch and detect all three and show alerts. View transcripts in **All output**.
 
 | CLI | Model source | Chief images | Recovery after tmux loss |
 |---|---|---|---|
-| Claude Code (`claude`) | Bundled list | Needs a file tool that can read the image | Uses the recorded interactive session ID when available |
+| Claude Code (`claude`) | Bundled list | Needs a file tool that can read the image | Uses the recorded interactive session ID or tries the latest conversation in that directory |
 | Antigravity (`agy`) | `agy models`, cached for a day | Needs a file tool that can read the image | Can reopen the latest conversation |
 | Codex (`codex`) | Local model cache and configured pin | Passed directly with `--image` | Can reopen the latest conversation |
 
@@ -222,9 +227,11 @@ receives the instructions on each turn. Only Claude Code supports Chief's Compac
 
 Chief's Claude permission profile can turn supported denials into approval cards. On Codex and
 Antigravity, check the CLI permissions if a read fails without a card. Leave bypass off. A
-workspace agent's default permissions can allow edits. For background generation and reviews,
-tool restrictions also vary by runner.
+workspace agent's default permissions can allow edits. For background text generation, Greenlight asks
+Claude Code to disable tools, requests a read-only sandbox from Codex and passes no equivalent
+restriction to Antigravity. Check runner permissions before relying on isolation for reviews.
 
+See [lifecycle hooks](#faster-agent-updates-with-lifecycle-hooks) for each CLI’s setup.
 [Cross-harness parity](https://github.com/cbarraford/greenlight/issues/552) tracks the remaining
 differences, including skill discovery, repository hooks, desktop helpers, usage reporting and
 local and SSH verification.
