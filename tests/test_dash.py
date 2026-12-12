@@ -612,7 +612,7 @@ for _a in ("cmux", "herdr", "t3"):
 _last = (dash.greenlight.STATE / "last.json").read_text()
 (dash.greenlight.STATE / "last.json").write_text(json.dumps({"ts": 1, "rows": [{"path": "/r/a", "name": "r-a", "project": "r",
     "agent": {"state": "waiting"}, "next": {"step": "ci_green", "owner": "agent", "action": ""}, "life": {"stage_name": "Review", "sub_name": "Respond"},
-    "mr": {"ref": "!7", "state": "opened", "pipeline": "failed", "threads": 2, "rebase": True, "author": "x", "by": {"name": "x", "avatar": "u"}}}]}))
+    "mr": {"ref": "!7", "state": "opened", "pipeline": "failed", "pipeline_url": "https://ci/7", "threads": 2, "rebase": True, "author": "x", "by": {"name": "x", "avatar": "u"}}}]}))
 dash.ADES = ("orca", "cmux", "herdr", "t3")  # every ADE listed (as ades() does on Orca; pinned so a native default can't change it)
 _t = dash.trees()
 dash.ADES = None
@@ -623,6 +623,7 @@ assert all(t["flags"] == dash.harness.interactive("claude", None, cwd=t["path"])
 for _x in _t:
     _x.pop("flags")
 _mr = _t[-1].pop("mr")
+assert _mr["pipeline_url"] == "https://ci/7"
 assert [m["kind"] for m in _t[-1].pop("moves")] == ["ci"]  # its pipeline failed: Fix CI, though the MR isn't yours
 assert _mr["ref"] == "!7" and _mr["threads"] == 2 and _mr["rebase"] and "author" not in _mr and _mr["by"] == {"name": "x", "avatar": "u"}, _mr  # the card byline
 # the card's next step is cached under Center's key (dash.suggest_key, the same inputs as the puck's)

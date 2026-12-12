@@ -582,6 +582,13 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         check("perf: backgroundSuggest skips a puck whose move takes the button's place, unless the model writes its advice line",
               movedPick == nil && backgroundSuggest(moved)?.key == "k1")
     }
+    do {
+        var calls = SuggestFlights()
+        let first = calls.begin("a"), joined = calls.begin("a", retry: "click"), passive = calls.begin("a")
+        let other = calls.begin("b"), otherTicket = calls.finish("b"), ticket = calls.finish("a")
+        check("suggest: one request per workspace and one explicit retry ticket per result",
+              first && !joined && !passive && other && otherTicket.isEmpty && ticket == "click" && calls.count == 0)
+    }
     // 10. suggestDue: a key not tried yet, or the same key again only after the retry wait (a failed run)
     do {
         let t0 = Date(timeIntervalSince1970: 1_000_000), tried = SuggestTry(key: "k1", at: t0)

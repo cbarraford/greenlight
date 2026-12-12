@@ -200,6 +200,19 @@ def test_suggest_asks_writes_the_key_and_times_the_stages(gl_home):
     assert not any(isinstance(v, str) and ("gofmt" in v or v == "ws") for v in ev.values())  # no free text, no names
 
 
+def test_stale_marker_prevents_snapshot_dispatch(gl_home):
+    row = _row()
+    _cache(key=dash.suggest_key(row), label="Fix lint", prompt="Old", advice="", ok=True, stale=True)
+    assert dash.suggestion_fields("ws", row, None, None, None)["suggestion"] is None
+
+
+def test_suggest_retries_incomplete_cache(gl_home):
+    _cache(key="key-now", label="Fix lint", prompt="", advice="", ok=True)
+    with mock.patch.object(dash, "snapshot", return_value={"pucks": [_puck()]}), \
+            mock.patch.object(dash, "suggest_facts", return_value={}), mock.patch.object(dash, "ask", return_value="Fix lint"):
+        assert dash.suggest("ws")["prompt"] == "Fix lint"
+
+
 def test_suggest_failed_run_is_an_error_with_the_key(gl_home):
     with mock.patch.object(dash, "snapshot", return_value={"pucks": [_puck()]}), \
             mock.patch.object(dash, "suggest_facts", return_value={}), mock.patch.object(dash, "ask", return_value=""):
@@ -389,3 +402,9 @@ def test_center_and_basement_keys_agree_on_a_reply_ask_with_a_dispatch(gl_home, 
     assert pk["suggest_key"] == tr["suggest_key"], (pk["agent"]["state"], pk.get("attempts"), tr["agent"], tr.get("attempts"))
     count = lambda x: ((x.get("attempts") or {}).get("count"), bool((x.get("attempts") or {}).get("stuck")))  # noqa: E731
     assert count(pk) == count(tr) and pk["advice"] == tr["advice"]  # the key's inputs (the attempt's summary is the agent's text)
+
+
+@pytest.mark.parametrize("field", ["sha", "target_branch", "approvals_required", "approvals"])
+def test_failed_ci_key_binds_fix_to_target(gl_home, field):
+    row = _row()
+    assert dash.suggest_key(row) != dash.suggest_key(row | {"mr": row["mr"] | {field: "changed"}})

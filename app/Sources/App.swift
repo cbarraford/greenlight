@@ -827,7 +827,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     // Background next steps: the hover card's button, written before the card opens. Only for pucks whose card shows
     // the button (agent not working or waiting) and whose snapshot has no current suggestion.
-    var suggesting = Set<String>()  // in flight, background or asked for by a page; a second ask waits on the first
+    var suggesting = SuggestFlights()  // in flight, background or asked for by a page; a second ask waits on the first
     var suggestTried = [String: SuggestTry]()  // name -> suggest_key last attempted and when; see suggestDue
     let suggestParallel = 3
 
@@ -841,17 +841,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
 
     /// dash.py suggest for one workspace; every page gets the answer (mc.suggest), so an open hover card relabels at once.
-    func suggest(_ name: String) {
-        guard !suggesting.contains(name) else { return }
-        suggesting.insert(name)
+    func suggest(_ name: String, retry: String = "") {
+        guard suggesting.begin(name, retry: retry) else { return }
         var out = ""
         let h = workspaceHost(name: name)
         let fbs = fallbackCLIArgs(greenlight.activeNextFallbacks, explicit: greenlight.nextFallbacks != nil)
         ssh("\(pyCmd(on: h))/dash.py suggest \(shellQuote(name)) --model \(shellQuote(greenlight.nextModel)) --effort \(shellQuote(greenlight.nextEffort))\(fbs)", on: h, onLine: { out += $0 }, onExit: { [weak self] code in
-            self?.suggesting.remove(name)
-            let js = safeJSONPayload(out, fallback: ["name": name, "error": noAnswer(h, code)])
-            self?.broadcastRawJSON("window.mc && mc.suggest", js)
-            self?.termWebs.forEach { $0.callJSRawJSON("window.term && term.suggest", js) }  // the sidebar card's button
+            guard let self else { return }
+            let ticket = self.suggesting.finish(name)
+            let result = (try? JSONSerialization.jsonObject(with: Data(out.utf8)) as? [String: Any])
+                ?? ["name": name, "error": noAnswer(h, code)]
+            self.broadcastJS("window.mc && mc.suggest", [result, ticket])
+            self.termWebs.forEach { $0.callJS("window.term && term.suggest", [result]) }  // the sidebar card's button
         })
     }
 
@@ -3311,6 +3312,20 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
 }
 
+
+/// One model call per workspace. A click can join that call, but only the last explicit
+/// retry receives permission to run it. Passive asks never overwrite a retry ticket.
+struct SuggestFlights {
+    private var tickets: [String: String] = [:]
+    var count: Int { tickets.count }
+    func contains(_ name: String) -> Bool { tickets[name] != nil }
+    mutating func begin(_ name: String, retry: String = "") -> Bool {
+        let start = !contains(name)
+        if start || !retry.isEmpty { tickets[name] = retry }
+        return start
+    }
+    mutating func finish(_ name: String) -> String { tickets.removeValue(forKey: name) ?? "" }
+}
 
 /// A background `suggest` the queue started: the key it was for, and when.
 struct SuggestTry { let key: String; let at: Date }
