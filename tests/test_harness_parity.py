@@ -1,8 +1,10 @@
 """Offline protocol and workspace matrix. No provider logins or network."""
+import hashlib
 import json
 import os
 from pathlib import Path
 import select
+import shlex
 import signal
 import subprocess
 import sys
@@ -10,6 +12,7 @@ import tempfile
 import re
 
 import harness_parity as parity
+from pty_client import PtyClient
 
 
 def offline_turn(engine):
@@ -87,6 +90,65 @@ def interrupt_result(bindir):
     assert report["claude"]["resume"] == "pass" and "codex" not in report
 
 
+def interrupt_host_check(bindir):
+    """Ctrl-C in a terminal while glab's sign-in check is pending keeps the finished GitHub result."""
+    (bindir / "gh").write_text(f"#!{sys.executable}\nprint('{{\"id\": 1}}')\n")
+    (bindir / "glab").write_text(f"#!{sys.executable}\nimport time\nprint('glab pending', file=open('/dev/tty', 'w'), flush=True)\n"
+                                 "time.sleep(30)\n")
+    cmd = shlex.join([sys.executable, parity.__file__, "--live"])
+    client = PtyClient("exec " + cmd, PATH=str(bindir) + os.pathsep + os.environ["PATH"])
+    try:
+        client.read(15, until=b"glab pending")
+        os.write(client.fd, b"\x03")
+        output = client.read(10).decode()
+        rc = os.waitstatus_to_exitcode(os.waitpid(client.pid, 0)[1])
+    finally:
+        client.close()
+    assert rc == 130 and "Traceback" not in output, (rc, output)
+    report = next(line for line in output.splitlines() if line.startswith("{"))
+    assert json.loads(report) == {"host": {"github": "pass"}}, output
+
+
+def observed(engine, repo, expected, connector, typed, rc=0):
+    """The status for a value typed at the real hidden prompt. The client itself exits rc without using a tool."""
+    code = ("import sys; from pathlib import Path; import harness_parity as p; a = sys.argv[1:]; "
+            "print('status=' + p.interactive(a[0], Path(a[1]), a[2], a[3] or None) + ';')")
+    cmd = shlex.join([sys.executable, "-c", code, engine, str(repo), expected, connector])
+    client = PtyClient(cmd, PYTHONPATH=str(Path(__file__).resolve().parent), STUB_RC=str(rc))
+    try:
+        client.read(15, until=b"or blocker: ")
+        os.write(client.fd, typed.encode() + b"\n")
+        return re.search(r"status=([\w-]+);", client.read(10, until=b";").decode())[1]
+    finally:
+        client.close()
+
+
+def witnessed_answers(repo, markers):
+    """Canceling sign-in leaves nothing to observe, so a blank answer never counts as a witnessed read."""
+    digest = {text: hashlib.sha256(text.encode()).hexdigest() for text in ("", "\n", "  ", "token")}
+    issue = "synthetic-parity/never-contact#1"
+    for blank in ("", "\n"):
+        run = subprocess.run([sys.executable, parity.__file__, "--live", "--connector", issue, "--sha256", digest[blank]],
+                             env={**os.environ, "PATH": ""}, capture_output=True, text=True, timeout=10)
+        assert run.returncode == 2 and not run.stdout and "empty" in run.stderr, run
+    sample = "file=" + markers["file"]
+    cases = [(digest[expected], issue, typed, "fail") for expected, typed in
+             [("", ""), ("", "  "), ("", "\t"), ("  ", "  "), ("token", ""), ("token", "wrong")]]
+    cases += [(digest["token"], issue, "auth", "blocked-auth"), (digest["token"], issue, "token", "pass-witnessed"),
+              ("", "", " ", "fail"), (sample, "", sample, "pass-witnessed")]
+    assert observed("claude", repo, digest["token"], issue, "token", rc=1) == "fail"
+    for engine in parity.ENGINES:
+        # The answer rules are shared, so one engine covers them all. Every engine gets the file read.
+        for expected, connector, typed, status in cases if engine == "codex" else cases[-1:]:
+            result = observed(engine, repo, expected, connector, typed)
+            assert result == status, (engine, expected, typed, result)
+        sent = (repo / (engine + ".interactive")).read_text()  # from the last case, the file read
+        path = str(repo.resolve() / "sample.txt") if engine == "agy" else "./sample.txt"
+        assert f"Read {path} in the current repository" in sent and "Do not search" in sent, sent
+        assert markers["file"] not in sent
+        assert ("Use your file reading tool, no shell commands." in sent) == (engine == "agy"), sent
+
+
 def matrix():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -102,8 +164,9 @@ def matrix():
         uitest._install_stub_harnesses(native)
         for engine in parity.ENGINES:
             wrapper = bindir / engine
-            wrapper.write_text(f"#!{sys.executable}\n" + "import sys\n"
-                               + "if sys.stdin.isatty(): sys.exit(0)\n"
+            wrapper.write_text(f"#!{sys.executable}\n" + "import os, sys\n"
+                               + "if sys.stdin.isatty():\n"
+                               + f"    open('{engine}.interactive', 'w').write(sys.argv[-1])\n    sys.exit(int(os.environ.get('STUB_RC', 0)))\n"
                                + f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
                                + f"from test_harness_parity import offline_turn\noffline_turn('{engine}')\n")
             wrapper.chmod(0o700)
@@ -128,7 +191,9 @@ def matrix():
         assert "Use your file reading tool, no shell commands." in sent
         assert "inside.md" not in sent and "org/inside" not in sent
         assert "already included" in sent
+        witnessed_answers(repo, markers)
         interrupt_result(bindir)
+        interrupt_host_check(bindir)
         (repo / "agy.session").unlink()
         cmd, text = harness.argv("agy", prompt, stream=True)
         output = subprocess.check_output(cmd, cwd=repo, input=text, text=True, timeout=5)

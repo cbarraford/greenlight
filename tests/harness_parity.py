@@ -14,6 +14,9 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 ENGINES = ("claude", "codex", "agy")
+AGY_READ = "Use your file reading tool, no shell commands. Do not run cat or ls. "
+# What an unset token variable hashes to, through printf and echo.
+EMPTY_DIGESTS = {hashlib.sha256(blank).hexdigest() for blank in (b"", b"\n")}
 
 
 def isolate(root, offline=False):
@@ -111,7 +114,7 @@ def headless(engine, repo, prompt, markers):
     import harness
 
     if engine == "agy":
-        prompt = "Use your file reading tool, no shell commands. Do not run cat or ls. " + prompt
+        prompt = AGY_READ + prompt
     cmd, text = harness.argv(engine, prompt, stream=True)
     status, output = invoke(cmd, repo, text)
     sid, reply, _ = decode(engine, output)
@@ -136,7 +139,12 @@ def interactive(engine, repo, expected, connector):
 
     if not all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr)):
         return "blocked-tty"
-    prompt = "Read sample.txt and return only its file=value pair. No writes."
+    # agy can start a newly trusted folder without an active workspace, and its reader takes absolute paths only.
+    sample = repo.resolve() / "sample.txt" if engine == "agy" else "./sample.txt"
+    prompt = (f"Read {sample} in the current repository and return only its file=value pair. "
+              "Do not search for it or look outside this repository. No writes.")
+    if engine == "agy":
+        prompt = AGY_READ + prompt
     if connector:
         prompt = (f"Use only the github MCP issue_read tool on {connector} to read the synthetic issue. "
                   "Return only its single parity token. No shell, web or writes.")
@@ -152,6 +160,8 @@ def interactive(engine, repo, expected, connector):
         return "blocked-unavailable"
     if value in ("quota", "auth", "unavailable"):
         return "blocked-" + value
+    if not value:  # A canceled sign-in leaves nothing to observe, whatever the expected value.
+        return "fail"
     actual = hashlib.sha256(value.encode()).hexdigest() if connector else value
     return "pass-witnessed" if not rc and actual == expected else "fail"
 
@@ -192,6 +202,8 @@ def main():
         if not (re.fullmatch(r"[\w.-]+/[\w.-]+#[1-9]\d*", args.connector or "")
                 and re.fullmatch("[a-f0-9]{64}", args.sha256 or "")):
             parser.error("provide a synthetic issue and its token digest together")
+        if args.sha256 in EMPTY_DIGESTS:
+            parser.error("--sha256 is the digest of an empty token")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         isolate(root)
@@ -200,9 +212,10 @@ def main():
             return 1
         repo = root / "repo"
         prompt, markers = fixture(repo)
-        report = {"host": {"github": forge(repo, "gh", "repos/octocat/Hello-World"),
-                           "gitlab": forge(repo, "glab", "projects/gitlab-org%2Fgitlab")}}
+        report = {"host": {}}
         try:
+            report["host"]["github"] = forge(repo, "gh", "repos/octocat/Hello-World")
+            report["host"]["gitlab"] = forge(repo, "glab", "projects/gitlab-org%2Fgitlab")
             for engine in ([args.engine] if args.engine else ENGINES):
                 checks = headless(engine, repo, prompt, markers)
                 checks.update(interactive="untested", github_mcp="untested", search="untested", plugins="untested")
