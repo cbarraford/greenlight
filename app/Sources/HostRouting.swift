@@ -328,6 +328,7 @@ struct TreesHost {
     var pokedAt = Date.distantPast  // its stream's last poke
     var listed = true  // it has its own list, by a frame or a fetch (a first load fetches)
     var shown = false  // the sidebar shows a list already (the other host's): the tick's retry of an unlisted host keeps to `every`
+    var firstRequestPending = false  // an initial listing is already on its way
 }
 /// What to do for one host: fetch (why: first, down, stale, unanswered), poke its stream, or nothing (why: live, fresh, waiting;
 /// busy, from App.wantTrees: a fetch already in flight and queued).
@@ -341,6 +342,7 @@ enum TreesCall: Equatable {
     }
 }
 enum TreesPolicy {
+    static let firstFrameWait: TimeInterval = 1  // fall back to a separate listing if the stream is slow at launch
     static let streamEvery: TimeInterval = 5  // `dash.py stream 5 --trees`
     static let staleAfter = 3 * streamEvery  // no current frame in 3 intervals: the stream is stale, fetch as if it were down
     static let pokeWait: TimeInterval = 6  // a poke no frame answered by then (an older host's dash.py, a stream stuck mid-frame): fetch
@@ -353,6 +355,7 @@ enum TreesPolicy {
 /// unanswered past pokeWait (one fetch, then the stream again). A host that never listed is retried every firstRetry s only
 /// while the sidebar shows nothing; once it shows the other host's list, on `every` (an offline server can't churn ssh).
 func treesCall(_ ask: TreesAsk, _ h: TreesHost, now: Date) -> TreesCall {
+    if !h.listed && h.firstRequestPending && ask != .action { return .skip("waiting") }
     let age = { now.timeIntervalSince($0) }
     let live = h.up && age(h.frameAt) <= TreesPolicy.staleAfter, why = h.up ? "stale" : "down"
     var tick = false
@@ -647,7 +650,7 @@ struct DashStreamState {
         case resyncNeeded
     }
 
-    static let thumbsCacheLimit = 200
+    static let thumbsCacheLimit = 200  // keep in sync with dashboard_stream.THUMBS_CACHE_LIMIT
     private(set) var lastSeq: Int?
     private(set) var lastRev: String?
     private(set) var lastBasementRev: String?
@@ -662,10 +665,12 @@ struct DashStreamState {
         lastBasementRev = nil
         lastSnap = nil
         lastBasement = nil
+        thumbsCache.removeAll()
+        thumbsOrder.removeAll()
     }
 
     private mutating func cacheThumb(hash: String, thumbs: Any) {
-        // least recently used goes first: a hash still on the board is touched every frame, so it is never evicted (a miss forces a resync)
+        // Process touches in wire order so the sender can predict evictions on boards larger than the cache.
         if thumbsCache[hash] != nil, let at = thumbsOrder.firstIndex(of: hash) { thumbsOrder.remove(at: at) }
         thumbsOrder.append(hash)
         if thumbsOrder.count > Self.thumbsCacheLimit { thumbsCache.removeValue(forKey: thumbsOrder.removeFirst()) }
@@ -675,14 +680,19 @@ struct DashStreamState {
     /// Caches `mr.verify.thumbs` keyed by `thumbs_hash` and restores omitted `thumbs` from cache.
     /// Returns `false` if a puck omitted `thumbs` with an unknown `thumbs_hash` (caller must resync).
     private mutating func hydrateThumbs(in pucks: inout [[String: Any]]) -> Bool {
+        // Stage cache changes until every reference has resolved. A rejected frame may
+        // be followed by more traffic before the resync throttle allows a restart.
+        var supplied = [String: Any]()
+        var touches = [(String, Any)]()
         for i in pucks.indices {
             guard var mr = pucks[i]["mr"] as? [String: Any],
                   var verify = mr["verify"] as? [String: Any],
                   let hash = verify["thumbs_hash"] as? String, !hash.isEmpty else { continue }
             if let thumbs = verify["thumbs"] {
-                cacheThumb(hash: hash, thumbs: thumbs)
-            } else if let cached = thumbsCache[hash] {
-                cacheThumb(hash: hash, thumbs: cached)
+                supplied[hash] = thumbs
+                touches.append((hash, thumbs))
+            } else if let cached = supplied[hash] ?? thumbsCache[hash] {
+                touches.append((hash, cached))
                 verify["thumbs"] = cached
                 mr["verify"] = verify
                 pucks[i]["mr"] = mr
@@ -690,6 +700,7 @@ struct DashStreamState {
                 return false
             }
         }
+        for (hash, thumbs) in touches { cacheThumb(hash: hash, thumbs: thumbs) }
         return true
     }
 
@@ -699,86 +710,92 @@ struct DashStreamState {
         return nil
     }
 
-    mutating func apply(_ rawFrame: [String: Any]) -> Action {
-        var frame = rawFrame
-        let kind = frame["kind"] as? String
-        let seq = frame["seq"] as? Int
-        let basementError = (frame["basement_error"] as? Bool) == true
+    private mutating func advance(_ frame: [String: Any]) {
+        if let seq = frame["seq"] as? Int { lastSeq = seq }
+        if let rev = Self.revToken(frame["rev"]) { lastRev = rev }
+        if let rev = Self.revToken(frame["basement_rev"]) { lastBasementRev = rev }
+    }
 
-        if kind == "heartbeat" {
-            if let seq, let prev = lastSeq, seq != prev + 1 { return .resyncNeeded }
-            guard lastSnap != nil else { return .resyncNeeded }
-            if let seq { lastSeq = seq }
-            if let rev = Self.revToken(frame["rev"]) { lastRev = rev }
-            if let brev = Self.revToken(frame["basement_rev"]) { lastBasementRev = brev }
-            if let ts = frame["ts"] {
-                lastSnap?["ts"] = ts
-                lastBasement?["ts"] = ts
-            }
-            let usage = frame["usage"] as? [[String: Any]]
-            if let usage { lastSnap?["usage"] = usage; lastBasement?["usage"] = usage }
-            let hm = frame["hostMetrics"]
-            if let hm { let v: Any? = (hm is NSNull) ? nil : hm; lastSnap?["hostMetrics"] = v; lastBasement?["hostMetrics"] = v }  // null: the host stopped reporting
-            let pe = (frame["pane_events"] as? [[String: Any]]).flatMap { $0.isEmpty ? nil : $0 }
-            return .heartbeat(usage: usage, hostMetrics: (hm is NSNull) ? nil : hm, paneEvents: pe, basementFresh: !basementError)
+    private static func events(_ frame: [String: Any]) -> [[String: Any]]? {
+        guard let batch = frame["pane_events"] as? [[String: Any]], !batch.isEmpty else { return nil }
+        return batch
+    }
+
+    /// A board-only delta can restore the stream's sidebar after a one-off fetch.
+    /// Give it the same readings as a heartbeat. A new sidebar carries its own.
+    private mutating func updateReadings(_ frame: [String: Any], reuseSidebar: Bool) {
+        for key in ["ts", "usage", "hostMetrics"] {
+            guard let raw = frame[key] else { continue }
+            let value: Any? = raw is NSNull ? nil : raw
+            lastSnap?[key] = value
+            if reuseSidebar { lastBasement?[key] = value }
         }
+    }
 
-        if kind == "delta" {
-            guard var snap = lastSnap else { return .resyncNeeded }
-            if let baseSeq = frame["base_seq"] as? Int {
-                guard lastSeq == baseSeq else { return .resyncNeeded }
-            } else if let seq, let prev = lastSeq, seq != prev + 1 {
+    private mutating func heartbeat(_ frame: [String: Any]) -> Action {
+        updateReadings(frame, reuseSidebar: true)
+        advance(frame)
+        let usage = frame["usage"] as? [[String: Any]]
+        let metrics = frame["hostMetrics"]
+        return .heartbeat(usage: usage, hostMetrics: metrics is NSNull ? nil : metrics,
+                          paneEvents: Self.events(frame), basementFresh: frame["basement_error"] as? Bool != true)
+    }
+
+    private mutating func delta(_ frame: [String: Any]) -> Action {
+        guard var snap = lastSnap else { return .resyncNeeded }
+        if let base = frame["base_seq"] as? Int, base != lastSeq { return .resyncNeeded }
+        var boardChanged = false
+        if var pucks = frame["pucks"] as? [[String: Any]] {
+            guard hydrateThumbs(in: &pucks) else { return .resyncNeeded }
+            snap["pucks"] = pucks
+            boardChanged = true
+        }
+        for key in ["trees", "scanned", "scan_started", "scan_error", "full_send"] {
+            guard let value = frame[key] else { continue }
+            if !(value is NSNull) || snap[key] != nil { boardChanged = true }
+            snap[key] = value is NSNull ? nil : value
+        }
+        // A sidebar-only change carries the same board revision and fresh clocks
+        // and meters. Send those through the compact bridge even on a delta.
+        if let rev = Self.revToken(frame["rev"]), rev != lastRev { boardChanged = true }
+        for key in ["rev", "seq"] {
+            if let value = frame[key] { snap[key] = value is NSNull ? nil : value }
+        }
+        let basement = frame["basement"] as? [String: Any]
+        if let basement { lastBasement = basement }
+        lastSnap = snap
+        updateReadings(frame, reuseSidebar: basement == nil)
+        advance(frame)
+        return .update(snap: boardChanged ? lastSnap : nil, basement: basement,
+                       snapChanged: boardChanged, basementChanged: basement != nil,
+                       basementFresh: basement != nil || frame["basement_error"] as? Bool != true, paneEvents: Self.events(frame))
+    }
+
+    mutating func apply(_ rawFrame: [String: Any]) -> Action {
+        if let kind = rawFrame["kind"] as? String, kind == "heartbeat" || kind == "delta" {
+            guard lastSnap != nil else { return .resyncNeeded }
+            if let seq = rawFrame["seq"] as? Int, let prev = lastSeq, prev == Int.max || seq != prev + 1 {
                 return .resyncNeeded
             }
-            var snapChanged = false
-            var basementChanged = false
-            let basementObj = frame.removeValue(forKey: "basement") as? [String: Any]
-            if let basementObj {
-                lastBasement = basementObj
-                basementChanged = true
-            }
-            if var pucks = frame["pucks"] as? [[String: Any]] {
-                guard hydrateThumbs(in: &pucks) else { return .resyncNeeded }
-                snap["pucks"] = pucks
-                snapChanged = true
-            }
-            for k in ["trees", "ts", "scanned", "scan_started", "scan_error", "usage", "full_send", "hostMetrics", "rev", "seq"] {
-                if let v = frame[k] {
-                    if v is NSNull {
-                        if snap.removeValue(forKey: k) != nil { snapChanged = true }
-                    } else {
-                        snap[k] = v
-                        if k != "ts" && k != "seq" { snapChanged = true }
-                    }
-                }
-            }
-            let pe = (frame["pane_events"] as? [[String: Any]]).flatMap { $0.isEmpty ? nil : $0 }
-            if let seq { lastSeq = seq }
-            if let rev = Self.revToken(frame["rev"]) { lastRev = rev }
-            if let brev = Self.revToken(frame["basement_rev"]) { lastBasementRev = brev }
-            lastSnap = snap
-            return .update(snap: snapChanged ? snap : nil, basement: basementChanged ? lastBasement : nil,
-                           snapChanged: snapChanged, basementChanged: basementChanged,
-                           basementFresh: basementChanged || !basementError, paneEvents: pe)
+            return kind == "heartbeat" ? heartbeat(rawFrame) : delta(rawFrame)
         }
 
-        // Full snapshot (either legacy frame without `kind`, or explicit `kind == "full"`).
-        let basementObj = frame.removeValue(forKey: "basement") as? [String: Any]
+        // A full snapshot starts a new sequence, including legacy frames without a kind.
+        var frame = rawFrame
+        let basement = frame.removeValue(forKey: "basement") as? [String: Any]
         if frame["error"] != nil {
-            if let basementObj { lastBasement = basementObj }
-            return .error(frame, basement: basementObj)
+            if let basement { lastBasement = basement }
+            return .error(frame, basement: basement)
         }
         if var pucks = frame["pucks"] as? [[String: Any]] {
             guard hydrateThumbs(in: &pucks) else { return .resyncNeeded }
             frame["pucks"] = pucks
         }
-        if let seq { lastSeq = seq }
-        if let rev = Self.revToken(frame["rev"]) { lastRev = rev }
-        if let brev = Self.revToken(frame["basement_rev"]) { lastBasementRev = brev }
+        advance(frame)
         lastSnap = frame
-        if let basementObj { lastBasement = basementObj }
-        return .update(snap: frame, basement: basementObj, snapChanged: true,
-                       basementChanged: basementObj != nil, basementFresh: basementObj != nil && !basementError,
+        if let basement { lastBasement = basement }
+        return .update(snap: frame, basement: basement, snapChanged: true,
+                       basementChanged: basement != nil, basementFresh: basement != nil && frame["basement_error"] as? Bool != true,
                        paneEvents: nil)
     }
 }

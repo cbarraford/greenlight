@@ -160,3 +160,75 @@ def test_ws_state_cli_show_and_steward(gl_home, monkeypatch, capsys):
     # Git helper timeout returns None cleanly
     with mock.patch.object(ws_state.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 5)):
         assert ws_state.git("/tmp", "status") is None
+
+
+def test_preview_shares_immutable_card_bytes_and_keeps_identity_per_view(gl_home):
+    ws_state.DIR.mkdir()
+    card = ws_state.path("reuse")
+    card.write_text(json.dumps({"id": "a", "ws": "reuse", "activity": [{"kind": "test"}]}))
+    row = {"name": "reuse", "id": "a"}
+    before = ws_state.CardSnapshot()
+    assert before.keyed([dict(row)])[0]["card"] == "reuse"
+    read = before.load("reuse")
+    read["activity"][0]["kind"] = "changed"
+    card.write_text(json.dumps({"id": "b", "ws": "reuse", "activity": []}))
+    assert before.load("reuse")["activity"] == [{"kind": "test"}]
+    other = {"name": "reuse", "id": "b"}
+    assert before.keyed([dict(other)])[0]["card"] != "reuse"
+    after = ws_state.CardSnapshot()
+    assert after.keyed([dict(row)])[0]["card"] != "reuse"
+    assert after.keyed([dict(other)])[0]["card"] == "reuse"
+    assert after.load("reuse")["activity"] == []
+    assert not list(ws_state.DIR.glob(".owner*"))
+
+
+def test_preview_observes_pointer_replacement_between_frames(gl_home):
+    ws_state.DIR.mkdir()
+    row = {"name": "new", "id": "same"}
+    pointer = ws_state.owner_file("same")
+    pointer.write_text(json.dumps({"id": "same", "card": "original"}))
+    frame = ws_state.CardSnapshot()
+    assert frame.keyed([dict(row)])[0]["card"] == "original"
+    pointer.write_text(json.dumps({"id": "same", "card": "changed"}))
+    assert frame.keyed([dict(row)])[0]["card"] == "original"
+    assert ws_state.CardSnapshot().keyed([dict(row)])[0]["card"] == "changed"
+
+
+def test_bulk_preview_preserves_escaped_names_owners_and_qualified_twins(gl_home):
+    ws_state.DIR.mkdir()
+    rows = [{"name": f"feature/{i}", "id": str(i)} for i in range(80)]
+    rows.extend([{"name": "feature/0", "id": "twin"}, {"name": "café/@01", "id": "accent"}])
+    qualified = "feature/0@id-" + ws_state.digest("twin")
+    for name, wid in [("feature/0", "0"), (qualified, "twin"), ("other", "1"), ("café/@01", "accent")]:
+        ws_state.path(name).write_text(json.dumps({"id": wid, "ws": name, "goal_contract": wid}))
+    ws_state.owner_file("1").write_text(json.dumps({"id": "1", "card": "other"}))
+    ws_state.path("feature/2").write_text("{")
+    expected = ws_state.keyed([dict(r) for r in rows], migrate=False)
+    with mock.patch.object(ws_state, "_owner", wraps=ws_state._owner) as owners:
+        frame = ws_state.CardSnapshot()
+        assert frame.keyed([dict(r) for r in rows]) == expected
+        assert frame.keyed([dict(r) for r in rows]) == expected
+        assert frame.load("café/@01")["goal_contract"] == "accent"
+        assert frame.load(qualified)["goal_contract"] == "twin"
+        owners.assert_called_once_with("1")
+    assert not (ws_state.DIR / ".owners-migrated").exists()
+
+
+def test_missing_bulk_cards_are_checked_again_next_frame(gl_home):
+    rows = [{"name": f"feature-{i}", "id": str(i)} for i in range(50)]
+    first = ws_state.CardSnapshot()
+    with mock.patch.object(ws_state, "_stat_key", side_effect=AssertionError("missing directory")):
+        first.keyed([dict(r) for r in rows])
+    ws_state.DIR.mkdir()
+    (ws_state.DIR / ".owners-migrated").touch()
+    ws_state.path("feature-0").write_text(json.dumps({"id": "reused"}))
+    assert first.keyed([dict(r) for r in rows])[0]["card"] == "feature-0"
+    expected = ws_state.keyed([dict(r) for r in rows], migrate=False)
+    assert expected[0]["card"] != "feature-0"
+    assert ws_state.CardSnapshot().keyed([dict(r) for r in rows]) == expected
+    with mock.patch.object(ws_state.os, "scandir", side_effect=PermissionError):
+        assert ws_state.CardSnapshot().keyed([dict(r) for r in rows]) == expected
+    for i in range(len(rows) * 4):
+        (ws_state.DIR / f"older-{i}").touch()
+    assert ws_state._state_filenames(len(rows)) is None
+    assert ws_state.CardSnapshot().keyed([dict(r) for r in rows]) == expected

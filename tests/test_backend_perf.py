@@ -220,7 +220,7 @@ def test_untracked_diff_matches_git_no_index(tmp_path):
     (wt / "link").symlink_to(outside)
     (wt / "run.sh").write_text("#!/bin/sh\necho hi\n")
     (wt / "run.sh").chmod(0o755)
-    (wt / "ff.c").write_bytes(b"a\x0cb\nc\r\nd\u2028e".replace(b"\\u2028", "\u2028".encode()))
+    (wt / "ff.c").write_bytes("a\x0cb\nc\r\nd\u2028e".encode())
     (wt / "one.txt").write_text("x\n")
     for rel in ("link", "run.sh", "ff.c", "one.txt"):
         git = subprocess.run(["git", "-c", "core.autocrlf=false", "diff", "--no-index", "--numstat", "--", "/dev/null", rel], cwd=wt,

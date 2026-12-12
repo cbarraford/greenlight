@@ -355,8 +355,9 @@ A model can only add to what the patterns find: it can add a hold or a draft but
 
 ## Full send
 
-Drag a workspace onto the **Full send** box (bottom right, beside the orb) to hand it to Chief. It leaves the Overview and List
-for the **Full send** tab, and Chief drives it to merge: its coding agents and Chief's calls about it run on one strong model
+Start dragging a workspace to reveal the **Full send** box at the bottom right, beside the orb. Drop it there to hand it to
+Chief. The box stays visible while Chief is driving work. You can always open **Full send** from the toolbar.
+The workspace moves from the Overview and List into **Full send**. Chief drives it to merge. Its coding agents and Chief's calls about it run on one strong model
 (the fresh verifier keeps its own, different agent). The merge that would be yours ("merge it?", or your solo review) is
 Chief's once it passes the semantic audit, as `automerge` would take it: only with a step of your own before merge, a lifecycle
 you trust, and into the default branch. It still stops for a sign-off, a merge you held, a stacked MR, a forge or repo that
@@ -431,7 +432,8 @@ can't run, nothing is exported. `diag.py bundle` writes the same data to a file 
 | `scripts/ade_orca.py`, `ade_cmux.py`, `ade_herdr.py`, `ade_t3.py` | legacy adapters used by the read-only Orca, cmux, herdr and T3 importers |
 | `scripts/importers.py` | read-only one-shot imports of another ADE's repos and goals |
 | `scripts/external.py` | coding agents running outside Greenlight's tmux, by worktree (passive coexistence) |
-| `scripts/dash.py`, `scripts/chat.py` | the menubar app's backends |
+| `scripts/dash.py`, `scripts/chat.py` | the dashboard and Chief's chat backend. See [how a refresh reaches the app](docs/dashboard.md) |
+| `scripts/dashboard_rows.py`, `scripts/dashboard_stream.py`, `scripts/dashboard_thumbs.py` | workspace display rules, stream revisions and screenshot previews |
 | `scripts/peers.py` | other hosts' workspaces (config `peers`): their boards over ssh for Chief's board, where a workspace lives, and an allowlisted command run there (#292) |
 | `scripts/chief_perms.py` | what the chat's Chief may do without asking in safe mode, what a denied call becomes (Approve & run, Always allow, blocked), and the Always-allow rules (#292) |
 | `scripts/sync.sh` | copies the checkout to a remote host |
@@ -441,6 +443,7 @@ can't run, nothing is exported. `diag.py bundle` writes the same data to a file 
 | `scripts/web_env.py` | web & full-stack workbench: deterministic per-worktree ports and `COMPOSE_PROJECT_NAME`, `.env.greenlight`, dev servers in Basement panes with healthchecks, and Playwright light/dark × desktop/mobile screenshots with console, page-error and network-failure evidence packs (`greenlight.py web …`; driver `scripts/web_snap.cjs`) |
 | `scripts/ios_bridge.py` | Linux ↔ Mac SSH bridge for `ios.py` and `macos_app.py`: syncs a Linux worktree to your Mac, runs Xcode/Simulator/macOS commands there, and pulls back screenshots and evidence |
 | `app/` | the macOS menubar app (Swift + `dashboard.html`, `terminal.html`) |
+| `app/Sources/HostRouting.swift`, `app/Sources/DashboardWork.swift` | per-host stream state, background page and suggestion queues |
 | `app/diff.js` | the Diff workbench both pages share; `scripts/diffjs.py generate` inlines it into them after an edit (`check` runs in `make lint`) |
 | `lifecycles/`, `prompts/` | bundled defaults (including `lifecycles/ios.md`, `lifecycles/macos.md` and `lifecycles/web.md`); yours in `~/.greenlight/` override them |
 | `examples/` | a sample lifecycle |

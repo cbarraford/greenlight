@@ -30,6 +30,63 @@ def test_focus_prioritizes_exact_request_over_action_mentions():
     assert actual in focused and sum("waiting on #42" in line for line in focused.splitlines()) < 20
 
 
+def test_focus_checks_boundaries_only_for_possible_names(monkeypatch):
+    from unittest.mock import patch
+
+    monkeypatch.setattr(chat, "chat_config", dict)
+    board = [f"- work-{i:04} (no MR, octo/app): pending #33" for i in range(1000)]
+    board += ["- Área[1] (no MR, octo/app): ready", "- ref ([#3](https://example.test/3), app): ready",
+              "- nested (no MR, app): waiting on ##3, x#3 or #31", "- waiting (no MR, app): blocked by #3"]
+    with patch.object(chat.re, "escape", wraps=chat.re.escape) as escape:
+        result = chat.focus("\n".join(board), "Ask about ÁREA[1], work-0998-extra and #3", hits={"work-0999"})
+        assert escape.call_count <= 2
+    names = [chat.board_name(line) for line in result.splitlines() if line.startswith("- ")]
+    assert names == [f"work-{i:04}" for i in range(6)] + ["work-0999", "Área[1]", "ref", "waiting"]
+
+
+def test_board_focus_skips_card_only_search_when_all_rows_are_shown(gl_home, monkeypatch):
+    import ws_state
+
+    searches = []
+    monkeypatch.setattr(ws_state, "top", lambda *args, **kw: searches.append(kw.get("kinds", "all")) or [])
+    config = {}
+    monkeypatch.setattr(chat, "chat_config", lambda: config)
+    rows = [f"- row-{i} (no MR, repo): review" for i in range(13)]
+
+    def prepare(lines):
+        seen = {"key": "x", "board": None, "lines": {}, "context": {}}
+        return chat.board_note("status", "x", seen, ("\n".join(lines), {}))
+
+    assert rows[11] in prepare(rows[:12])
+    assert searches == ["all"]
+    searches.clear()
+    assert rows[-1] not in prepare(rows)
+    assert searches == [("card",), "all"]
+    searches.clear()
+    config["chat_context"] = "board"
+    assert rows[-1] in prepare(rows)
+    assert searches == []
+
+
+def test_board_reports_remaining_head_changes_on_later_turns(gl_home, monkeypatch):
+    import dash
+    import ws_state
+
+    monkeypatch.setattr(ws_state, "top", lambda *a, **kw: [])
+    names = [f"row-{i:02}" for i in range(15)]
+    board = "\n".join(f"- {name} (#{i+1}, repo): review" for i, name in enumerate(names))
+    seen = {"key": "x", "board": None, "lines": {}, "context": {}}
+
+    def send(head):
+        allow = dash.BoardAllow({name: ("github", "repo", f"#{i+1}", head) for i, name in enumerate(names)})
+        return chat.board_note("status", "x", seen, (board, allow))
+
+    assert "head update" not in send("a")
+    assert ", ".join(names[:10]) + "." in send("b")
+    assert ", ".join(names[10:]) + "." in send("b")
+    assert send("b") == ""
+
+
 def test_board_announces_head_change_even_when_line_is_unchanged(monkeypatch):
     import dash, ws_state
     monkeypatch.setattr(ws_state, "top", lambda *a, **kw: [])
@@ -997,9 +1054,11 @@ def test_codex_meter_is_the_latest_request_not_the_running_total(tmp_path, monke
 # A fake `claude -p`: logs each prompt it gets, and answers a first (un-retried) message the way the real
 # bug did: a task-notification queued into the turn, then "No response requested."
 FAKE = """#!/usr/bin/env python3
-import json, sys
+import json, signal, sys
+from pathlib import Path
 msg = sys.stdin.read()
-open(sys.argv[0] + ".log", "a").write(json.dumps(msg) + "\\n")
+with open(sys.argv[0] + ".log", "a") as log:
+    log.write(json.dumps(msg) + "\\n")
 def out(**d):
     d["session_id"] = "s1"
     print(json.dumps(d))
@@ -1013,7 +1072,19 @@ if "SHELL" in msg:  # a command with no description, then the reply: the stuck-s
     out(type="stream_event", event={"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Deleted"}})
 reply = "No response requested." if ignored else "Deleted it."
 out(type="assistant", message={"content": [{"type": "text", "text": reply}]})
+# Keep the first ignored provider alive until chat stops it. Racing its normal
+# interpreter shutdown used to interrupt the coverage writer mid-transaction.
+await_stop = ignored and "previous reply ignored" not in msg
+if await_stop:
+    def stopped(*_):
+        Path(sys.argv[0] + ".stopped").touch()
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, stopped)
+    signal.alarm(5)
 out(type="result", result=reply, is_error=False, duration_ms=10)
+if await_stop:
+    sys.stdout.flush()
+    signal.pause()
 """
 
 
@@ -1030,12 +1101,13 @@ def turn(tmp_path, monkeypatch, msg, verbose=False, done=""):
     monkeypatch.setattr(ws_state, "DIR", tmp_path / "state")
     monkeypatch.setattr(ws_state, "MEMORY", tmp_path / "memory")
     chat.turn(msg, "claude-haiku-5-5", None, verbose=verbose, done=done)
-    prompts = [json.loads(l) for l in open(str(fake) + ".log")]
+    prompts = [json.loads(line) for line in fake.with_suffix(".log").read_text().splitlines()]
     return events, prompts
 
 
 def test_notification_turn_retries_once(tmp_path, monkeypatch):
     events, prompts = turn(tmp_path, monkeypatch, "(Replying to your question: delete it?) delete BUG")
+    assert (tmp_path / "claude.stopped").is_file()
     assert len(prompts) == 2, prompts
     assert prompts[0] == chat.WRAP + "(Replying to your question: delete it?) delete BUG"
     assert prompts[1] == chat.RETRY_PREFIX + prompts[0]
@@ -1046,6 +1118,7 @@ def test_notification_turn_retries_once(tmp_path, monkeypatch):
 
 def test_retry_never_loops(tmp_path, monkeypatch):
     events, prompts = turn(tmp_path, monkeypatch, "round 8 BUG STUBBORN")
+    assert (tmp_path / "claude.stopped").is_file()
     assert len(prompts) == 2, prompts
     assert [e["text"] for e in events if e["e"] == "done"] == ["No response requested."]
 
@@ -3033,13 +3106,16 @@ def test_background_and_run_chat_attempt_branches(gl_home, monkeypatch):
     events = []
     monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
     monkeypatch.setattr(chat, "TURN", {})
+    monkeypatch.setattr(chat, "board_note", lambda *a: "BOARD")
+    request = chat._ChatRequest(text="hi", prompt="sys", compact=False, verbose=False, stored=[], guard=(False, []),
+                                snapshot=None, stale_note="", kind=None, reservation=None)
     with mock.patch.object(chat.harness, "argv", side_effect=FileNotFoundError("no bin")):
-        _, err, _, _, missing, unusable = chat._run_chat_attempt("claude", None, None, None, "hi", "sys", False, False, [], (False, []), lambda x: x, "hi", None, "")
-    assert missing is True and unusable is False and "no bin" in err
+        attempt = chat._run_chat_attempt("claude", None, None, None, request)
+    assert attempt.missing_bin is True and attempt.unusable is False and "no bin" in attempt.err
 
     with mock.patch.object(chat.harness, "argv", side_effect=ValueError("pi needs bypass")):
-        _, err, _, _, missing, unusable = chat._run_chat_attempt("pi", None, None, None, "hi", "sys", False, False, [], (False, []), lambda x: x, "hi", None, "")
-    assert missing is False and unusable is True and "bypass" in err
+        attempt = chat._run_chat_attempt("pi", None, None, None, request)
+    assert attempt.missing_bin is False and attempt.unusable is True and "bypass" in attempt.err
 
     # Non-limit error with existing sid triggers session-lost retry with sid=None
     calls = []
@@ -3052,10 +3128,8 @@ def test_background_and_run_chat_attempt_branches(gl_home, monkeypatch):
         mock.patch.object(chat, "run", side_effect=fake_run),
         mock.patch.object(chat, "board_note", return_value="BOARD"),
     ):
-        new_sid, err, _, _, missing, unusable = chat._run_chat_attempt(
-            "claude", None, None, "old-sid", "hi", "sys", False, False, [], (False, []), lambda x: x, "hi", None, "",
-        )
-    assert new_sid == "s2" and err is None and not missing and not unusable
+        attempt = chat._run_chat_attempt("claude", None, None, "old-sid", request)
+    assert attempt.new_sid == "s2" and attempt.err is None and not attempt.missing_bin and not attempt.unusable
     assert calls == [["fake", "old-sid"], ["fake", "None"]]
 
 
@@ -3530,3 +3604,113 @@ def test_new_instruction_replaces_stale_notice_only_when_commit_free(tmp_path, m
         assert captured and ("STALE QUESTION" in captured[0]["text"]) == stale, message
         assert (chat.NEW_INSTRUCTION_NOTICE in captured[0]["text"]) != stale, message
         assert "approval for" in captured[0]["text"], message  # either notice keeps the old question's commit unapproved
+
+
+def test_only_the_first_provider_invocation_gets_a_single_use_approval(monkeypatch):
+    monkeypatch.setattr(chat, "TURN", {"allow": ("approved",)})
+    monkeypatch.setattr(chat, "emit", lambda **kw: None)
+    monkeypatch.setattr(chat, "board_note", lambda *a: "")
+    monkeypatch.setattr(chat, "seen_load", lambda key: {})
+    invocations, calls = [], []
+
+    def argv(engine, text, **kw):
+        invocations.append((kw["sid"], kw["allow"]))
+        return ["fake"], text
+
+    def run(cmd, engine, text, norm, **kw):
+        calls.append((kw["check"], kw["guard"]))
+        return "old", "retry" if len(calls) == 1 else "session lost"
+
+    monkeypatch.setattr(chat.harness, "argv", argv)
+    monkeypatch.setattr(chat, "run", run)
+    request = chat._ChatRequest(text="hi", prompt="system", compact=False, verbose=False, stored=[],
+                                guard=(True, []), snapshot=None, stale_note="", kind=None, reservation=None)
+    result = chat._run_chat_attempt("claude", None, None, "old", request)
+    assert invocations == [("old", ("approved",)), ("old", ())]
+    assert calls == [(True, request.guard), (False, request.guard)]
+    assert result.err == "session lost"
+
+
+def test_current_answer_uses_one_decision_snapshot_and_plain_text_needs_none(gl_home, monkeypatch):
+    from pathlib import Path
+    monkeypatch.setattr(chat, "DIR", str(gl_home))
+    rec = {"id": "a-b", "via": "chat", "chat": chat.chat_identity(), "question": "Ship?", "answer": None, "closed": None}
+    reads = []
+    monkeypatch.setattr(chat.decisions, "load", lambda: reads.append(True) or [rec])
+    with chat.scope_lock():
+        assert chat._answer_context_unlocked("status", None) == (None, "")
+        assert not reads
+        Path(chat.asked_path()).write_text("newest")
+        assert chat._answer_context_unlocked('(Replying to your chat question #1@a-b: "Ship?")\nyes', None) == ("Ship?", "")
+        assert len(reads) == 1
+        # An explicit answer can still identify a card if there is no most recent question on disk.
+        Path(chat.asked_path()).unlink()
+        assert chat._answer_context_unlocked('(Replying to your chat question #1@a-b: "Ship?")\nyes', None) == ("Ship?", "")
+        assert len(reads) == 2
+
+
+@pytest.mark.parametrize("replacement", ["clear", "another-turn"])
+def test_clear_during_live_forge_check_cannot_commit_reply(gl_home, monkeypatch, replacement):
+    import fcntl
+    from pathlib import Path
+    monkeypatch.setattr(chat, "DIR", str(gl_home))
+    monkeypatch.setattr(chat, "SCOPE_DIR", str(gl_home))
+    monkeypatch.setattr(chat, "SCOPE_EXPECTED", ("before", None))
+    monkeypatch.setattr(chat, "TURN", {})
+    (gl_home / chat.GENERATION).write_text("before")
+    active = gl_home / chat.ACTIVE_TURN
+    active.write_text(json.dumps({"id": "owner"}))
+    reservation = ("owner", "before") if replacement == "another-turn" else None
+    assert chat.reservation_current("owner", "before")
+
+    def clear_during_live_check(_targets):
+        # This lock is also needed by Stop and Clear.
+        with (gl_home / "conversation.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if replacement == "clear":
+                (gl_home / chat.GENERATION).write_text("cleared")
+            else:
+                active.write_text(json.dumps({"id": "successor"}))
+        return True
+
+    monkeypatch.setattr(chat, "_check_live_merge", clear_during_live_check)
+    request = chat._ChatRequest(text="go", prompt="sys", compact=False, verbose=False, stored=[],
+                                guard=(False, []), snapshot=None, stale_note="", kind=None, reservation=reservation)
+    attempt = chat._ChatAttempt("claude", Norm(), {}, new_sid="expired")
+    attempt.norm.reply = "Ship?\nOptions: yes | no"
+    with pytest.raises(chat._TurnRejected, match="Stopped"):
+        chat._commit_turn(request, attempt)
+    assert not Path(chat.session_path("claude")).exists()
+    assert not Path(chat.asked_path()).exists()
+    assert not (gl_home / chat.SEEN).exists()
+    if reservation:
+        assert chat.reservation_current("successor", "before")
+
+
+@pytest.mark.parametrize(("failure", "message"), [
+    ("scope", "Chat scope check failed"),
+    ("quota", "usage limits"),
+    ("busy", "Another message is still running"),
+])
+def test_rejected_chat_turn_does_not_fallback_or_save(gl_home, monkeypatch, failure, message):
+    monkeypatch.setattr(chat, "DIR", str(gl_home))
+    monkeypatch.setattr(chat, "TURN", {})
+    routes = [] if failure == "quota" else [("claude", None, None), ("codex", None, None)]
+    monkeypatch.setattr(chat, "_chat_candidates", lambda *args: (routes, False))
+    launched = []
+
+    def check_scope(*args, **kwargs):
+        if failure == "scope":
+            raise OSError("unavailable")
+
+    def attempt(engine, *args):
+        launched.append(engine)
+        return chat._ChatAttempt(engine, Norm(), {}, new_sid="unsaved", err="another turn running")
+
+    monkeypatch.setattr(chat, "check_session_scope", check_scope)
+    monkeypatch.setattr(chat, "_run_chat_attempt", attempt)
+    result = chat._turn_owned("status", "claude", None, compact=True)
+    assert result["e"] == "done" and result["ok"] is False and message in result["text"]
+    assert launched == (["claude"] if failure == "busy" else [])
+    assert not os.path.exists(chat.session_path("claude"))
+    assert not (gl_home / chat.SEEN).exists()

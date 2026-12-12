@@ -79,7 +79,8 @@ test("footer: live, the last scan with ↻ (a click asks the app, then spins unt
   assert.deepEqual(await fitAt(264), ["tight", true], "the default sidebar: short words");
   assert.deepEqual(await vis(), [["Needs you", "1 need you"], ["Waiting on others", "1 waiting"], ["Done", "1 done"]], "every count, in its short words");
   assert.deepEqual(await fitAt(200), ["tight tighter", true], "the narrowest sidebar: words only where they ask for you");
-  assert.deepEqual(await vis(), [["Needs you", "1 need you"], ["Waiting on others", "1"], ["Done", "1"]], "the rest: hex and number, the label on hover");
+  assert.deepEqual(await vis(), [["Needs you", "1 need you"], ["Waiting on others", "1"], ["Done", "1"]], "the rest: status and number, the label on hover");
+  assert.deepEqual(await page.$$eval("#sfoot .fst svg", icons => icons.map(i => i.dataset.icon)), ["needs", "waiting", "done"]);
   await page.click("#bfoot .rescan");
   assert.equal((await posts(page, "rescan")).length, 1);
   assert.match(await f(), /Refreshing…/); assert.ok(await page.$eval("#bfoot .rescan", b => b.disabled && b.classList.contains("on")), "one scan at a time");
@@ -125,8 +126,11 @@ test("a sidebar count opens its workspaces as a usage meter opens its windows: r
   await page.evaluate(() => { $("side").style.width = "480px"; foot() });
   assert.deepEqual(await page.$$eval("#sfoot .fst", es => es.map(e => [e.tagName, e.dataset.k, e.getAttribute("aria-expanded")])),
     [["BUTTON", "needs", "false"], ["BUTTON", "raised", "false"], ["BUTTON", "working", "false"], ["BUTTON", "quiet", "false"], ["BUTTON", "done", "false"]], "every count is a button that opens a popover");
+  assert.deepEqual(await page.$$eval("#sfoot .fst svg", icons => icons.map(i => i.dataset.icon)),
+    ["needs", "your-move", "working", "waiting", "done"], "shape also identifies each state at narrow widths");
   await page.click("#sfoot .fst[data-k=needs]");
   assert.equal(await page.$eval("#sfoot .fst[data-k=needs]", e => e.getAttribute("aria-expanded")), "true");
+  assert.equal(await page.getAttribute("#fspop .fshd svg", "data-icon"), "needs");
   const rows = () => page.$$eval("#fspop .fsrow", rs => rs.map(r => [r.dataset.ws, ...[...r.querySelector(".fsgo").childNodes].map(c => c.textContent)]));
   assert.match(await page.textContent("#fspop .fshd"), /Needs you\s*4/);
   assert.deepEqual(await rows(), [["/w/greenlight", "greenlight", "on you · octo/greenlight", "agent is waiting on your answer"],
@@ -1162,6 +1166,32 @@ test("a restored kept pane closed before the first trees keeps its agent", async
   await fresh.evaluate(() => closeTab(latestTab(t => t.ws === "/w/gone")));
   assert.equal((await posts(fresh, "close")).pop().keep, undefined, "a deleted worktree's session ends");
   await fresh.close();
+});
+test("workspace listing history belongs to open tabs, even when a path is reused", async page => {
+  const ws = "/w/review", absent = {trees: TREES.trees.filter(w => w.path !== ws)};
+  const saved = () => page.evaluate(path => JSON.parse(snap()).tabs.filter(t => t.ws === path).map(t => !!t.listed), ws);
+  const open = session => page.evaluate(({ws, session}) => {
+    newTab(ws, undefined, false, session); cur.focus.keep = true; cur.focus.st = "idle";
+  }, {ws, session});
+  const send = listing => page.evaluate(t => term.workspaces(t), listing);
+  await open("mc-1111aaaa");
+  assert.deepEqual(await saved(), [true], "the tab opened after its workspace was listed");
+  await send(absent);
+  assert.deepEqual(await saved(), [], "a complete listing closed the deleted workspace");
+
+  await open("mc-2222bbbb");
+  await send(absent);
+  assert.deepEqual(await saved(), [false], "the old listing cannot delete a new session at the same path");
+  await page.evaluate(() => closeTab(cur));
+  assert.equal((await posts(page, "close")).find(m => m.session === "mc-2222bbbb")?.keep, true, "unknown agent detaches safely");
+
+  await open("mc-3333cccc");
+  await send({...TREES, hostsPending: true});
+  await send({...absent, listOk: false});
+  await open("mc-4444dddd");
+  assert.deepEqual(await saved(), [true, true], "sibling tabs retain the listing across a partial fetch");
+  await send(absent);
+  assert.deepEqual(await saved(), [], "both tabs close once all hosts confirm deletion");
 });
 test("a click in the page (sidebar, palette, card) on a worktree with a live agent still shows your own tab", async page => {
   await page.evaluate(t => term.workspaces(t), {trees: TREES.trees.map(w => w.path === "/w/review" ? {...w, resume: {harness: "claude", session: "mc-1a2b3c4d"}} : w)});
@@ -3581,6 +3611,63 @@ test("sidebar states: a skeleton until the workspaces come, then none; no worksp
   await fresh.close();
 });
 
+test("sidebar states: a failed scan can retry in the empty tree and recovers on the same revision", async page => {
+  const state = scan => page.evaluate(o => term.workspaces(o), {rev: 71, trees: [], ts: 90, scanned: 10, ...scan});
+  const panel = page.locator("#tree .nows");
+  await state({scan_error: {ts: 20, msg: "Could not load <b>workspaces</b>"}});
+  assert.equal(await panel.locator("[role=status]").textContent(), "Scan failed");
+  assert.equal(await panel.locator(".reason").textContent(), "Could not load <b>workspaces</b>");
+  assert.equal(await panel.locator("b").count(), 0);
+  assert.equal(await panel.locator("button").textContent(), "Retry");
+  await panel.locator("button").click();
+  assert.equal(await panel.textContent(), "Refreshing…");
+  assert.ok(await page.isDisabled("#bfoot .rescan"));
+  assert.equal((await posts(page, "rescan")).length, 1);
+  await page.evaluate(() => term.rescanned(255));
+  assert.equal(await panel.locator(".reason").textContent(), "host unreachable");
+  await state({});
+  assert.equal(await panel.locator(".reason").textContent(), "host unreachable", "stale snapshot cleared the retry error");
+  await state({scanned: 91});
+  assert.equal(await page.locator("#bfoot .scanerr").count(), 0);
+  assert.equal(await panel.locator("button").textContent(), "New workspace…");
+  await state({scanned: 91, scan_error: {ts: 92, msg: "Interrupted"}});
+  await panel.locator("button").click();
+  await page.evaluate(() => term.rescanned(0));
+  await state({scanned: 93});
+  assert.match(await panel.textContent(), /No workspaces yet/);
+  assert.equal((await posts(page, "rescan")).length, 2);
+});
+
+test("sidebar states: the empty tree keeps its action and keyboard focus across scans", async page => {
+  const panel = page.locator("#tree .nows"), button = panel.locator("button");
+  const update = rev => page.evaluate(rev => term.workspaces({rev, trees: [], ts: 90, scanned: 10}), rev);
+  await update(81);
+  await button.focus();
+  await update(82);
+  assert.ok(await button.evaluate(b => b === document.activeElement), "a new frame kept focus on Create");
+  await page.click("#bfoot .rescan");
+  assert.equal(await panel.locator("[role=status]").textContent(), "Refreshing…");
+  assert.equal(await button.count(), 1);
+  assert.equal(await button.textContent(), "New workspace…");
+  await button.focus();
+  await page.evaluate(() => term.rescanned(0));
+  assert.ok(await button.evaluate(b => b === document.activeElement), "successful refresh kept focus on Create");
+  await page.click("#bfoot .rescan");
+  await button.focus();
+  await page.keyboard.press("Enter");
+  assert.equal(await page.textContent("#dlg h3"), "No repos yet");
+  await page.evaluate(() => term.rescanned(255));
+  assert.ok(await page.locator("#dlg").evaluate(d => d.contains(document.activeElement)), "refresh left the dialog focused");
+  await page.keyboard.press("Escape");
+  assert.equal(await button.textContent(), "Retry");
+  assert.ok(await button.evaluate(b => b === document.activeElement), "the dialog returned focus to the empty tree action");
+  await page.keyboard.press("Enter");
+  assert.ok(await panel.locator("[role=status]").evaluate(s => s === document.activeElement), "focus followed the retry");
+  await page.evaluate(() => term.rescanned(255));
+  assert.ok(await button.evaluate(b => b === document.activeElement && b.textContent === "Retry"));
+  assert.equal((await posts(page, "rescan")).length, 3);
+});
+
 test("refresh is busy until the workspaces come back", async page => {
   const busy = () => page.getAttribute("#shead [aria-label='Refresh workspaces']", "aria-busy");
   await page.click("#shead [aria-label='Refresh workspaces']");
@@ -4297,13 +4384,19 @@ test("OSC 8 hyperlinks and file:line paths show destination preview, require ⌘
 }, "?editor=Zed");
 
 test("auto-reconnect: exit 255 backoff is not reset by ssh stderr, resets on TMUX_MARK, and term.networkUp() reconnects immediately", async page => {
+  await page.clock.install();
+  await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 1000);
   await page.evaluate(() => { RECONN_BASE = 150 });
   const [o] = await posts(page, "open");
   await page.evaluate(id => term.exited(id, 255), o.id);
   // SSH stderr before TMUX_MARK must NOT reset reconnN back to 0
   await page.evaluate(id => term.feed(id, btoa("ssh: connect to host box: Network is unreachable\r\n")), o.id);
   assert.equal(await page.evaluate(id => panes.get(id).reconnN, o.id), 1, "ssh stderr does not reset backoff");
-  await page.waitForTimeout(220);
+  await page.clock.runFor(149);
+  assert.equal((await posts(page, "open")).filter(m => m.session === o.session).length, 1, "no reconnect before backoff");
+  await page.clock.runFor(1);
+  assert.equal((await posts(page, "open")).filter(m => m.session === o.session).length, 2, "reconnect at the deadline");
+  await page.clock.runFor(70);
   assert.equal((await posts(page, "open")).filter(m => m.session === o.session).length, 2, "auto-reconnect fired after backoff");
   // TMUX_MARK proves real session attachment and resets reconnN
   await page.evaluate(id => term.feed(id, btoa("\x1b]6973;greenlight-tmux\x07")), o.id);
@@ -4312,6 +4405,7 @@ test("auto-reconnect: exit 255 backoff is not reset by ssh stderr, resets on TMU
   await page.evaluate(id => term.exited(id, 255), o.id);
   await page.evaluate(() => term.networkUp());
   assert.equal((await posts(page, "open")).filter(m => m.session === o.session).length, 3, "networkUp reconnects dead panes immediately");
+  await page.clock.resume();
 });
 
 test("unified scrollback search (wrapped lines + XSS-safe tmux history), OSC 133 prompt jump, and keyboard copy mode", async page => {

@@ -10,8 +10,9 @@ For every `tests/test_*.py` (excluding the app-launching `test_uitest*.py` suite
     `if __name__ == "__main__":` entrypoint).
   - Otherwise, execute it directly as a standalone script (`python3 <file>`).
   - Syntax errors or empty test files fail loudly without aborting the remaining suites.
-  - Every file is its own process, `--jobs` of them at a time (each with its own tmux socket), biggest first;
-    the whole run holds the host's test lock (`host_test_lock`), so a second `make test-py` here waits its turn.
+  - Run up to `--jobs` workers, each with its own tmux socket. Standalone scripts run separately.
+    Parallel runs batch small pytest files and divide the longest suite into complementary selections.
+    The whole run holds `host_test_lock` so a second `make test-py` here waits its turn.
   - Under `--coverage`, enables subprocess coverage (`COVERAGE_PROCESS_START` + temporary
     `sitecustomize.py`) so CLI subprocess invocations are measured automatically.
 """
@@ -133,7 +134,7 @@ def _rel(path):
 
 
 LOCK_ENV = "GREENLIGHT_TEST_LOCK"  # set: this process tree already holds the host's test lock
-_BROWSER_LOCK_TOKENS = ("page tests", "webkit", "chromium", "test-js", "browser")
+_BROWSER_LOCK_TOKENS = ("page tests", "webkit", "chromium", "test-js", "js coverage", "browser")
 
 
 def _host_ram_gb() -> float | None:
@@ -359,7 +360,8 @@ def _batch_pytest_files(pytests: list[Path], workers: int) -> list[list[Path]]:
     if not pytests:
         return []
     solo = [p for p in pytests if _mutates_greenlight_home_at_import(p)]
-    shared = [p for p in pytests if p not in set(solo)]
+    isolated = set(solo)
+    shared = [p for p in pytests if p not in isolated]
     out: list[list[Path]] = [[p] for p in sorted(solo, key=lambda p: -(p.stat().st_size if p.exists() else 0))]
     if shared:
         n = min(len(shared), max(1, int(workers)))
@@ -381,6 +383,28 @@ def _pytest_batch_label(batch: list[Path], idx: int, total: int) -> str:
     preview = ", ".join(p.name for p in batch[:3])
     more = f" +{len(batch) - 3}" if len(batch) > 3 else ""
     return f"pytest [{idx}/{total}] ({preview}{more})"
+
+
+def _suite_commands(scripts: list[Path], pytests: list[Path], workers: int, use_cov: bool) -> list[tuple[str, list[str]]]:
+    """Schedule the real tmux waits first, then balance the other suites by size."""
+    early: list[tuple[str, list[str]]] = []
+    remaining = []
+    tmux_suite = ROOT / "tests" / "test_tmux_scroll.py"
+    for path in pytests:
+        if workers > 1 and path.name == tmux_suite.name and path.resolve() == tmux_suite:
+            # Each editor uses its own server. Complementary expressions also
+            # cover unparameterized tests and any future editor variants once.
+            cmd = pytest_cmd([path], use_cov=use_cov)
+            early.extend((f"pytest {_rel(path)} [{expr}]", [*cmd, "-k", expr]) for expr in ("vim", "not vim"))
+        else:
+            remaining.append(path)
+    jobs = [(_rel(p), script_cmd(p, use_cov=use_cov), p.stat().st_size) for p in scripts]
+    batches = _batch_pytest_files(remaining, max(1, workers))
+    for idx, batch in enumerate(batches, 1):
+        weight = sum(p.stat().st_size for p in batch)
+        jobs.append((_pytest_batch_label(batch, idx, len(batches)), pytest_cmd(batch, use_cov=use_cov), weight))
+    jobs.sort(key=lambda j: -j[2])
+    return early + [(label, cmd) for label, cmd, _ in jobs]
 
 
 JOB_TIMEOUT = 780  # a hang guard: one shard or pytest batch (a third or more of test-py; ~450 s on mini) fits; fires before CI's 15 min
@@ -580,15 +604,10 @@ def main(argv=None):
     lock_slots = default_lock_slots("make test-py")
     with tempfile.TemporaryDirectory(prefix="gl-cov-") as cov_dir, host_test_lock("make test-py", slots=lock_slots):
         env = _prepare_cov_env(Path(cov_dir)) if use_cov else None
-        jobs: list[tuple[str, list[str], int]] = [(_rel(p), script_cmd(p, use_cov=use_cov), p.stat().st_size) for p in scripts]
-        batches = _batch_pytest_files(pytests, max(1, args.jobs))
-        for idx, batch in enumerate(batches, 1):
-            weight = sum(p.stat().st_size for p in batch)
-            jobs.append((_pytest_batch_label(batch, idx, len(batches)), pytest_cmd(batch, use_cov=use_cov), weight))
-        jobs.sort(key=lambda j: -j[2])  # ponytail: biggest workload first, a stand-in for slowest
+        jobs = _suite_commands(scripts, pytests, args.jobs, use_cov)
         t0 = time.monotonic()
         failed += [lbl.removeprefix("pytest ") for lbl in run_jobs(
-            [(lbl, cmd, _child_env(env, i)) for i, (lbl, cmd, _) in enumerate(jobs)], args.jobs, gh)]
+            [(lbl, cmd, _child_env(env, i)) for i, (lbl, cmd) in enumerate(jobs)], args.jobs, gh)]
         print(f"ran {len(jobs)} worker job(s) ({len(scripts)} script + {len(pytests)} pytest), {args.jobs} at a time, in {time.monotonic() - t0:.0f}s", flush=True)
         if use_cov and not failed:
             cov_errs = _emit_coverage(args.coverage, env, json_path=args.json, fail_under=args.fail_under, min_file=args.min_file)

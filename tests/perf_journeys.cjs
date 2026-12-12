@@ -1,4 +1,4 @@
-// PERF_APP=app PERF_SAMPLES=100 node tests/perf_journeys.cjs
+// PERF_APP=app PERF_ROWS=200 PERF_SAMPLES=100 node tests/perf_journeys.cjs
 // Synthetic dashboard journeys. Fresh contexts in a warm browser, immediate mock replies.
 // Frame intervals include scheduling and rendering opportunities, not actual display time.
 // No native chat, IPC, backend, or real input latency. Timings are descriptive only.
@@ -9,25 +9,27 @@ const {pathToFileURL} = require("node:url");
 const {launchBrowser, ENGINE} = require("./js_harness.cjs");
 const app = path.resolve(process.env.PERF_APP || path.join(__dirname, "../app"));
 const samples = Number(process.env.PERF_SAMPLES || 100);
+const workspaces = Number(process.env.PERF_ROWS || 200);
 assert.ok(Number.isSafeInteger(samples) && samples > 0);
+assert.ok(Number.isSafeInteger(workspaces) && workspaces >= 100, "scroll journey needs at least 100 rows");
 
 function report(key, values) {
   values.sort((a,b) => a-b);
   const ms = q => +values[Math.ceil(q * values.length)-1].toFixed(2);
-  console.log(JSON.stringify({engine: ENGINE, key, n: values.length, unit: "ms",
+  console.log(JSON.stringify({engine: ENGINE, key, rows: workspaces, n: values.length, unit: "ms",
     p50: ms(.5), p95: ms(.95), p99: ms(.99), max: ms(1)}));
 }
 
 async function boot(browser, errors) {
   const page = await browser.newPage({viewport: {width: 1280, height: 860}});
   page.on("pageerror", e => errors.push(e.message));
-  await page.addInitScript(() => {
+  await page.addInitScript(count => {
     window.webkit = {messageHandlers: {mc: {postMessage(m) {
       if (m.cmd === "page") window.lastPage = m;
     }}}};
     window.addEventListener("load", () => {
       ui.view = "list";
-      const pucks = Array.from({length: 200}, (_, i) => ({
+      const pucks = Array.from({length: count}, (_, i) => ({
         name: "project-" + i, project: "example/app", path: "/w/" + i,
         state: "working", why: "running tests", step: "ci_green", step_index: 1,
         steps: ["mr_open", "ci_green", "merge"], moves: [],
@@ -38,17 +40,18 @@ async function boot(browser, errors) {
       requestAnimationFrame(() => requestAnimationFrame(() => {
         const q = document.getElementById("q");
         q.focus();
-        if (q === document.activeElement && document.querySelectorAll("article.lrow").length === 200)
+        if (q === document.activeElement && document.querySelectorAll("article.lrow").length === count &&
+            document.querySelector("article.lrow .t b")?.textContent === "Work 0")
           window.listReadyMs = performance.now();
       }));
     });
-  });
+  }, workspaces);
   await page.goto(pathToFileURL(path.join(app, "dashboard.html")).href);
   await page.waitForFunction(() => window.listReadyMs, null, {timeout: 5000});
   return page;
 }
 
-async function journeys(n) {
+async function journeys({n, count}) {
   const timings = {};
   const check = (ok, msg) => { if (!ok) throw new Error(msg) };
   const frame = () => new Promise(resolve => requestAnimationFrame(() => resolve(performance.now())));
@@ -68,12 +71,14 @@ async function journeys(n) {
   }
   const main = document.getElementById("main");
   const q = document.getElementById("q");
+  const match = "project-" + (count - 5);
   await measure("search", i => {
-    q.value = i % 2 ? "" : "project-195";
+    q.value = i % 2 ? "" : match;
     q.dispatchEvent(new Event("input", {bubbles: true}));
   }, i => {
     const rows = main.querySelectorAll("article.lrow");
-    check(i % 2 ? rows.length === 200 : rows.length === 1 && rows[0].dataset.name === "project-195", "search");
+    check(i % 2 ? rows.length === count : rows.length === 1 && rows[0].dataset.name === match, "search");
+    check(rows[0].querySelector(".t b")?.textContent === "Work " + (i % 2 ? 0 : count - 5), "search result title");
   });
   setSearch("");
   await measure("scroll", i => { main.scrollTop = 80 * (1 + i % 50) },
@@ -100,6 +105,15 @@ async function journeys(n) {
     check(list.children.length === 500 && list.lastElementChild.textContent.includes(entry(500+i).text), "append");
     check(log.scrollHeight - log.scrollTop - log.clientHeight <= 2, "follow");
   });
+  closeOut(false);
+  mc.update({...ui.raw, rev: "stream:1"});
+  const asked = ui.raw.pucks.slice(0, Math.floor(count / 2)).map((p, i) =>
+    ({id: "q" + i, ws: [p.name], text: "Needs approval"}));
+  mc.bell(asked.length, false, asked);
+  await measure("heartbeat", i => mc.heartbeat({ts: 2000000000 + i, usage: []}), i => {
+    check(ui.snap.ts === 2000000000 + i, "heartbeat clock");
+    check(ui.snap.pucks.filter(p => p.asked).length === asked.length, "heartbeat questions");
+  });
   return timings;
 }
 
@@ -112,7 +126,7 @@ async function journeys(n) {
       opens.push(await page.evaluate(() => window.listReadyMs));
       if (i === navigations-1) {
         report("navigation_to_focus", opens);
-        const timings = await page.evaluate(journeys, samples);
+        const timings = await page.evaluate(journeys, {n: samples, count: workspaces});
         for (const [key, values] of Object.entries(timings)) report(key, values);
       }
       await page.close();

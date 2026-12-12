@@ -75,34 +75,43 @@ def compare_layout(session, js):
         agent:{state:"working",type:"claude",tool:"Bash",input:"make test",since:1700000000000},
         mr:{iid:i+1,ref:"!"+(i+1),title:"Work "+i,pipeline:"running",state:"opened"}
       }));
-      mc.update({ts:Date.now()/1000,pucks});
       // Isolate the last, synthetic phase from fixture stream refreshes.
+      const update = mc.update.bind(mc), production = longList;
+      let rev = 0;
       mc.update = mc.heartbeat = () => {};
       window.trial = defer => {
         const main = document.getElementById("main");
         const samples = {filter:[], scroll:[]};
         window.layoutResult = null;
-        const mode = () => main.querySelector(".list").classList.toggle("long",defer);
         const frame = () => new Promise(resolve => requestAnimationFrame(() => resolve(performance.now())));
         (async () => {
-          setSearch(""); mode(); main.scrollTop = 0;
+          // Start with fresh row identities for both modes. Disable both content
+          // visibility and lazy construction for the eager control.
+          longList = defer ? production : () => false;
+          main.firstElementChild?._observer?.disconnect();
+          main.replaceChildren();
+          ui.q = "";
+          update({ts:Date.now()/1000,rev:"layout:" + ++rev,pucks:structuredClone(pucks)});
+          main.scrollTop = 0;
           await frame();
+          if (main.querySelectorAll("article.lrow").length !== pucks.length ||
+              !!main.querySelector("article.lrow:empty") !== defer) throw Error("layout mode");
           for (const op of ["filter","scroll"]) {
             for (let i=0;i<30;i++) {
               const start = await frame();
               if (op === "filter") {
                 setSearch(i%2 ? "" : "project-195");
-                if (i%2) mode();
               } else main.scrollTop = 80*(i+1);
               const end = await frame();
               const expected = op === "filter" && !(i%2) ? 1 : 200;
               if (main.querySelectorAll("article.lrow").length !== expected ||
+                  main.querySelector("article.lrow .t b")?.textContent !== (expected === 1 ? "Work 195" : "Work 0") ||
                   (op === "scroll" && Math.abs(main.scrollTop-80*(i+1))>1)) throw Error(op);
               samples[op].push(end-start);
             }
           }
           window.layoutResult = samples;
-        })().catch(e => { window.layoutResult = {error:String(e)} });
+        })().catch(e => { window.layoutResult = {error:String(e)} }).finally(() => { longList = production });
         return true;
       };
       return true;
@@ -120,8 +129,33 @@ def compare_layout(session, js):
         )
 
 
-def profile(session, meter):
+def measure_stream(session, meter, js, seconds):
+    """Keep the cost of new fixture suggestions out of the steady-state sample."""
+    def window(phase):
+        start = js("({...ticks.calls})")
+        before = sample(meter, session.proc.pid)
+        time.sleep(seconds)
+        usage = resources(before, sample(meter, session.proc.pid))
+        end = js("ticks.calls")
+        calls = {key: end[key] - value for key, value in start.items()}
+        report(phase, {**usage, "bridge_calls": calls})
+
+    window("background")
+    # At launch each new batch of suggestions changes the board. Two consecutive
+    # real heartbeats establish that we have stopped receiving those changes.
+    session.wait_for("dashboard", "ticks.quiet >= 2", interval=1, timeout=240)
+    window("idle")
+
+
+def profile(session, meter, *, idle_seconds):
+    def elapsed_ms():
+        return round(1000 * (time.monotonic() - session.started), 1)
+
+    launch_ms = elapsed_ms()
+    session.wait_for("dashboard", "!!window.mc", timeout=60)
+    web_ms = elapsed_ms()
     session.wait_for("dashboard", "window.mc && ui.raw?.pucks.length >= 40", timeout=60)
+    rows_ms = elapsed_ms()
     assert session.action("floor", to="center")["ok"]
     session.wait_for("dashboard", "document.getElementById('main').clientWidth > 0")
 
@@ -135,26 +169,39 @@ def profile(session, meter):
         "launch",
         {
             "rows": count,
-            "to_list_ms": round(1000 * (time.monotonic() - session.started), 1),
+            "to_socket_ms": launch_ms,
+            "to_web_ms": web_ms,
+            "to_rows_ms": rows_ms,
+            "to_list_ms": elapsed_ms(),
         },
     )
     time.sleep(6)
     pid = session.proc.pid
-    before = sample(meter, pid)
-    time.sleep(12)
-    report("idle", resources(before, sample(meter, pid)))
     js("""(() => {
-      window.ticks = {};
+      window.ticks = {calls: {update: 0, heartbeat: 0}, quiet: 0};
+      let receiving = false;
       for (const key of ['update','heartbeat']) if (typeof mc[key] === 'function') {
         const send = mc[key];
         mc[key] = data => {
+          // Older dashboards delegate heartbeat to update. Only the outer call crossed the bridge.
+          if (receiving) return send.call(mc, data);
           const start = performance.now();
-          send.call(mc, data);
-          if (data.ts >= 2000000000) ticks.last = {ts:data.ts, ms:performance.now()-start, key, data};
+          receiving = true;
+          let result;
+          try { result = send.call(mc, data); } finally { receiving = false; }
+          ticks.calls[key]++;
+          ticks.quiet = key === 'heartbeat' ? ticks.quiet + 1 : 0;
+          // Sample the state this tick applied before a live stream update can
+          // replace it between returning to Swift and the next socket query.
+          if (data.ts >= 2000000000) ticks.last = {
+            ts:data.ts, ms:performance.now()-start, applied:ui.raw.ts, count:ui.raw.pucks.length, key, data
+          };
+          return result;
         };
       }
       return true;
     })()""")
+    measure_stream(session, meter, js, idle_seconds)
     native, web, wall = [], [], []
     before = sample(meter, pid)
     for i in range(60):
@@ -162,9 +209,7 @@ def profile(session, meter):
         ts = 2000000000 + i
         result = session.action("heartbeat", ts=ts)
         assert result["ok"], result
-        tick = js(
-            "ticks.last && [ticks.last.ts, ticks.last.ms, ui.raw.ts, ui.raw.pucks.length]"
-        )
+        tick = js("ticks.last && [ticks.last.ts, ticks.last.ms, ticks.last.applied, ticks.last.count]")
         assert tick and tick[0] == tick[2] == ts and tick[3] == count, tick
         wall.append(1000 * (time.monotonic() - start))
         native.append(result["ms"])
@@ -187,7 +232,7 @@ def profile(session, meter):
     assert not any(state["webErrors"].values()), "WebView errors"
 
 
-def run():
+def run(idle_seconds):
     import tryout
     import uitest
 
@@ -213,10 +258,10 @@ def run():
                 fixture="scale", binary=binary, timeout=60, record_trace=False
             ) as session,
         ):
-            profile(session, meter)
+            profile(session, meter, idle_seconds=idle_seconds)
 
 
-def remote(host):
+def remote(host, idle_seconds):
     import tryout
 
     target = tryout.validate_host(host)
@@ -227,7 +272,8 @@ def remote(host):
         sys.exit("Incomplete tryout mirror")
     path = shlex.quote(mirror["remote_path"])
     cmd = f"{tryout.REMOTE_PATH_EXPORT}cd {path} && caffeinate -i uv run --no-project python tests/perf_native.py"
-    result = tryout._ssh_run(target, cmd, timeout=4200)
+    cmd += f" --idle-seconds {idle_seconds:d}"
+    result = tryout._ssh_run(target, cmd, timeout=4440 + 2 * idle_seconds)
     sys.stdout.buffer.write(result.stdout)
     sys.stderr.buffer.write(result.stderr)
     return result.returncode
@@ -236,9 +282,12 @@ def remote(host):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", help="sync and run on this test Mac")
+    parser.add_argument("--idle-seconds", type=int, default=12, help="seconds per background and settled sample (default 12)")
     args = parser.parse_args()
+    if args.idle_seconds < 1:
+        parser.error("--idle-seconds must be positive")
     if args.host:
-        sys.exit(remote(args.host))
+        sys.exit(remote(args.host, args.idle_seconds))
     if (
         sys.platform != "darwin"
         or ROOT.parent != Path.home() / ".greenlight-tryout" / "mirrors"
@@ -246,4 +295,4 @@ if __name__ == "__main__":
         sys.exit("Run in a test Mac tryout mirror")
     with tempfile.TemporaryDirectory() as home:
         os.environ["GREENLIGHT_HOME"] = home
-        run()
+        run(args.idle_seconds)

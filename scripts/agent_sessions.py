@@ -18,6 +18,7 @@ import external
 import greenlight
 import harness
 import last_agent
+from _gl.tmux_screen import PathOwners
 
 BIN_RE = re.compile(r"/[\w./@+-]{1,300}")  # fullmatch  # a harness binary the page may type: App.swift resumeOf, terminal.html BIN_OK
 
@@ -53,7 +54,7 @@ def _parse_ts_ms(val):
 def created(path):
     """ms: a linked worktree's `.git` is a one-line file `git worktree add` writes and nothing rewrites (ignore a repo's `.git` directory)."""
     try:  # ponytail: `git worktree repair/move` rewrites it too; the branch's first reflog entry if that misleads
-        st = (Path(path) / ".git").stat()
+        st = os.stat(os.path.join(path, ".git"))
         return int(st.st_mtime * 1000) if stat.S_ISREG(st.st_mode) else None
     except OSError:
         return None
@@ -63,10 +64,13 @@ def created(path):
 def agent_sessions(panes, paths):
     """{worktree: [our tmux sessions with a pane running an agent's command there]}, by what runs (not a title a quit agent
     leaves behind): the console keeps an attached agent's tab while its session is one of these."""
+    if not panes:
+        return {}
+    owners = PathOwners.literal(paths)
     names = set().union(*last_agent.CMDS.values())
     out: dict[str, set[str]] = {}
     for p in panes:
-        s, w = p.get("session") or "", last_agent.owner(p.get("cwd") or "", paths)
+        s, w = p.get("session") or "", owners.find(p.get("cwd") or "")
         if w and last_agent.SESSION_RE.fullmatch(s) and last_agent.cmd(p) in names:
             out.setdefault(w, set()).add(s)
     return {w: sorted(v) for w, v in out.items()}
@@ -130,10 +134,11 @@ def _path_alias_map(paths: set[str]) -> dict[str, str]:
     return out
 
 
-def _claude_latest_session(path: str, cutoff: float) -> tuple[float, str] | None:
+def _claude_latest_session(path: str, cutoff: float, projects: Path | None = None) -> tuple[float, str] | None:
     best: tuple[float, str] | None = None
+    projects = projects or Path.home() / ".claude/projects"
     for variant in _path_variants(path):
-        proj = Path.home() / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", variant)
+        proj = projects / re.sub(r"[^A-Za-z0-9]", "-", variant)
         try:
             with os.scandir(proj) as it:
                 for ent in it:
@@ -412,7 +417,7 @@ def _pick_session(
     want = last_agent.harness_of((live_ag or {}).get("agentType") or ag.get("type"))
     if sid := _explicit_session_id(live_ag):
         return want, sid
-    if not native:
+    if not native or not cands:
         return None, None
     born = created(path)
     fresh = {h: v for h, v in cands.items() if not (born and v[0] and v[0] * 1000 < born)}
@@ -448,9 +453,10 @@ def _needed_session_paths(pucks: list[dict], live_list: list[dict | None]) -> di
 
 def _discover_sessions(need: dict[str, set[str]], cutoff: float) -> dict[str, dict[str, tuple[float, str]]]:
     by_path: dict[str, dict[str, tuple[float, str]]] = {}
-    for ws_path in need["claude"]:
-        if hit := _claude_latest_session(ws_path, cutoff):
-            by_path.setdefault(ws_path, {})["claude"] = hit
+    if need["claude"] and os.path.isdir(projects := Path.home() / ".claude/projects"):
+        for ws_path in need["claude"]:
+            if hit := _claude_latest_session(ws_path, cutoff, projects):
+                by_path.setdefault(ws_path, {})["claude"] = hit
     for h_name, fn in (("codex", _codex_latest_sessions), ("agy", _agy_latest_sessions), ("opencode", _opencode_latest_sessions)):
         if need[h_name]:
             for ws_path, hit in fn(need[h_name], cutoff).items():

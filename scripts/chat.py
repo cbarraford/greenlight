@@ -17,6 +17,7 @@ Every command streams JSON lines (events, see Norm) for the Greenlight app:
   chat.py allow [list] | allow rm <rule>      # the Always-allow rules every window's Chief runs with (chief_perms)
 """
 import contextlib, fcntl, glob, hashlib, io, json, math, os, re, shlex, signal, subprocess, sys, threading, time, uuid
+from dataclasses import dataclass
 from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -329,36 +330,72 @@ def chat_config():
         return {}
 
 
+_BOARD_ROW = re.compile(r"(- (.+?) \((?:\[[#!]\d+\]\(.+?\)|[#!]\d+|no MR), .+?\)): ")
+_BOARD_REF = re.compile(r"- .+? \((?:\[([#!]\d+)\]\(.+?\)|([#!]\d+)|no MR), ")
+_MENTION = re.compile(r"(?<![\w#!])[#!]\d+")
+
+
 def board_name(line):
-    m = re.match(r"- (.+?) \((?:\[[#!]\d+\]\(.+?\)|[#!]\d+|no MR), .+?\): ", line)
-    return m[1] if m else None
+    m = _BOARD_ROW.match(line)
+    return m[2] if m else None
 
 
-def focus(board, query, hits=()):
-    """A long board cut to its top BOARD_NEEDS lines (the board sorts what needs the user first), the lines the message
-    names (a workspace, an MR ref) and the workspaces of the cards picked for it, and a count of the rest. Short boards whole."""
+def _board_card_names(query, allow):
+    """Only a board that needs trimming needs a separate card-only search."""
+    try:
+        import ws_state
+        cards = ws_state.top(query, context_k(), kinds=("card",), allow=allow)
+        return {h.get("display_name") or h["name"].split("@id-")[0] for h in cards}
+    except Exception:  # The board still works while the card index is unavailable.
+        return set()
+
+
+def _focus_matches(rows, query, hits):
+    """Yield candidate positions in priority order. A workspace's own MR beats a mention in an action."""
+    query = query.lower()
+    names = [board_name(line) for line in rows]
+    for i, name in enumerate(names):
+        # Most names never occur. Only check word boundaries for actual substrings.
+        if name and (word := name.lower()) in query and re.search(rf"(?<![\w-]){re.escape(word)}(?![\w-])", query):
+            yield i
+    for i, name in enumerate(names):
+        if name in hits:
+            yield i
+    refs = set(re.findall(r"[#!]\d+", query))
+    if not refs:
+        return
+    for i, line in enumerate(rows):
+        match = _BOARD_REF.match(line)
+        if match and (match[1] or match[2]) in refs:
+            yield i
+    for i, line in enumerate(rows):
+        if any(m[0] in refs for m in _MENTION.finditer(line)):
+            yield i
+
+
+def focus(board, query, hits=(), *, allow=None):
+    """Keep priority work, named rows, card matches and request references in board order.
+
+    Pass hits=None to search the window's eligible cards only if trimming is necessary.
+    """
     lines = board.splitlines()
-    tail = [l for l in lines if l.startswith("(") and l.endswith("finished)")]
-    rows = [l for l in lines if l not in tail]
+    tail = [line for line in lines if line.startswith("(") and line.endswith("finished)")]
+    rows = [line for line in lines if line not in tail]
     if len(rows) <= BOARD_FULL or chat_config().get("chat_context") == "board":
         return board
-    q = query.lower()
-    refs = re.findall(r"[#!]\d+", q)
-    named = lambda l: bool(board_name(l)) and re.search(rf"(?<![\w-]){re.escape(board_name(l).lower())}(?![\w-])", q)
-    reference = lambda l: (m[1] or m[2] if (m := re.match(r"- .+? \((?:\[([#!]\d+)\]\(.+?\)|([#!]\d+)|no MR), ", l)) else None)
-    exact_ref = lambda l: reference(l) in refs
-    referenced = lambda l: any(re.search(rf"(?<![\w#!]){re.escape(x)}(?!\d)", l) for x in refs)  # "#3" isn't "#33"
-    keep = set(range(min(BOARD_NEEDS, len(rows))))
-    for matches in (lambda l: named(l), lambda l: board_name(l) in hits, exact_ref, referenced):
-        for i, line in enumerate(rows):
-            if len(keep) >= BOARD_FOCUS_MAX:
-                break
-            if i not in keep and matches(line):
-                keep.add(i)
-    shown = [l for i, l in enumerate(rows) if i in keep]
+    if hits is None:
+        hits = _board_card_names(query, allow)
+    keep = set(range(BOARD_NEEDS))
+    for i in _focus_matches(rows[BOARD_NEEDS:], query, hits):
+        keep.add(i + BOARD_NEEDS)
+        if len(keep) >= BOARD_FOCUS_MAX:
+            break
+    shown = [line for i, line in enumerate(rows) if i in keep]
     more = len(rows) - len(shown)
-    every = " (`--all`: past this window)" if os.environ.get("GREENLIGHT_ONLY") else ""
-    return "\n".join(shown + [f"({more} more unfinished: `python3 {SCRIPTS}/dash.py board` prints them all{every})"] * bool(more) + tail)
+    if more:
+        every = " (`--all`: past this window)" if os.environ.get("GREENLIGHT_ONLY") else ""
+        shown.append(f"({more} more unfinished: `python3 {SCRIPTS}/dash.py board` prints them all{every})")
+    return "\n".join(shown + tail)
 
 
 SEEN = "seen.json"  # what the session in use has been sent: {"key": "<engine>:<sid>", "board", "lines", "context"}
@@ -529,95 +566,111 @@ def _board_header(seen, digest, scanned, scope, is_initial, observed=None):
     return f"BOARD (updated lines; last full scan{when}{sample}):" if scan_when else f"BOARD (updated lines{sample}):"
 
 
+def _head_notice(allow, seen):
+    """Report up to ten changed heads. Keep the rest pending for the next message."""
+    previous = seen.get("heads") or {}
+    heads = {name: identity[3] for name, identity in (allow or {}).items()
+             if isinstance(identity, tuple) and len(identity) > 3 and identity[3]}
+    changed = [name for name, sha in heads.items() if previous.get(name) not in (None, sha)]
+    seen["heads"] = heads | {name: previous[name] for name in changed[10:]}
+    if not changed:
+        return ""
+    return ("BOARD head update: " + ", ".join(changed[:10])
+            + ". Earlier head-specific approvals and card facts may be stale; verify this commit again.\n\n")
+
+
+def _board_prefix(line):
+    match = _BOARD_ROW.match(line)
+    return match[1] if match else line
+
+
+def _by_workspace(lines):
+    """Match updates by the identity before the first status delimiter. Names alone can collide."""
+    grouped: dict[str, list[str]] = {}
+    for line in lines:
+        grouped.setdefault(_board_prefix(line), []).append(line)
+    return grouped
+
+
+def _reconcile_board_lines(previous, current, focused, shown):
+    """Explain changed and removed rows the session saw, even when they are outside the new focus."""
+    import ws_state
+
+    missing = [line for line in previous if line not in current]
+    if not missing:
+        return ""
+    old, new = _by_workspace(missing), _by_workspace(current)
+    changed = [(lines[0], new[key][0]) for key, lines in old.items()
+               if len(lines) == len(new.get(key, [])) == 1][:20]
+    note = ""
+    for before, after in changed:
+        del previous[before]
+        if after not in shown:
+            note += f"BOARD update: {after}\n\n"
+        previous[after] = ws_state.digest(after)
+    removed = [line for line in missing if _board_prefix(line) not in new]
+    if len(removed) > 20:
+        previous.clear()
+        return note + f"BOARD reset (current workspaces in this window):\n{focused or '(no workspaces)'}\n\n"
+    if removed:
+        note += "BOARD update (no longer on this board): " + ", ".join(removed) + "\n\n"
+        for line in removed:
+            del previous[line]
+    return note
+
+
+def _board_changes(full, focused, allow, scope, seen):
+    import ws_state
+
+    lines = full.splitlines()
+    finished = next((int(m[1]) for line in lines if (m := re.fullmatch(r"\((\d+) more finished\)", line))), 0)
+    digest = ws_state.digest(full)
+    scanned = getattr(allow, "scanned", None)
+    initial = seen["board"] is None
+    previous = seen["lines"]
+    shown = [line for line in focused.splitlines() if board_name(line)]
+    body = focused if initial else "\n".join(line for line in shown if previous.get(line) != ws_state.digest(line))
+    note = _head_notice(allow, seen)
+    if body:
+        observed = getattr(allow, "observed", None)
+        note += f"{_board_header(seen, digest, scanned, scope, initial, observed)}\n{body}\n\n"
+        seen["scanned"] = scanned
+    if not initial and seen.get("finished", 0) != finished:
+        note += f"BOARD update: {finished} more finished\n\n"
+    if previous or not initial:
+        current = {line for line in lines if _BOARD_ROW.match(line)}
+        note += _reconcile_board_lines(previous, current, focused, shown)
+        if focused and not current and not initial and seen["board"] != digest:
+            note += f"BOARD update: {focused}\n\n"
+    previous.update((line, ws_state.digest(line)) for line in shown)
+    seen.update(board=digest, finished=finished)
+    return note
+
+
 def board_note(query="", key="", seen=None, snapshot=None):
-    """The BOARD ahead of the user's message, or "" when the session (key: "<engine>:<sid>") already has it (or there's no
-    scan). A long board is focused on the message (focus). The same scan isn't sent again: a later message only adds the
-    lines it's about that the session hasn't seen. CONTEXT cards and notes follow (context_note)."""
+    """Give each session the board lines and context it needs, remembering only what it has seen."""
+    import ws_state
+
     own = seen is None
     seen = seen_load(key) if own else seen
     try:
         import dash
-        b, allow = snapshot if snapshot is not None else dash.board(with_ids=True, quick=True)
-    except Exception:  # ponytail: no scan yet, or it's mid-write: the chat goes on without the board
-        ctx = context_note(query, "", seen)
-        if own:
-            seen_save(seen)
-        return ctx
-    if not b and os.environ.get("GREENLIGHT_ONLY"):
-        b = "(no workspaces in this window)"  # not nothing: the session would go on with the last window's
-    full = b
-    finished = next((int(m[1]) for line in full.splitlines() if (m := re.fullmatch(r"\((\d+) more finished\)", line))), 0)
-    try:
-        import ws_state
-        hits = {h.get("display_name") or h["name"].split("@id-")[0] for h in ws_state.top(query, context_k(), kinds=("card",), allow=allow)} if b else set()
-    except Exception:
-        hits = set()
-    import ws_state
-    projects = getattr(allow, "projects", None) or []  # dash.BoardAllow's, in a window
-    scope_key = ws_state.digest(json.dumps([sorted((allow or {}).keys()), projects])) if os.environ.get("GREENLIGHT_ONLY") else "all"
-    if seen.get("scope") not in (None, scope_key):
-        seen.update(board=None, lines={}, context={}, heads={}, scanned=None)
-    seen["scope"] = scope_key
-    focused = focus(b, query, hits) if b else b
-    digest = ws_state.digest(full)
-    scanned = getattr(allow, "scanned", None)
-    observed = getattr(allow, "observed", None)
-    scope = window_header(projects) if os.environ.get("GREENLIGHT_ONLY") else ""
-    note = ""
-    heads = {name: identity[3] for name, identity in (allow or {}).items() if isinstance(identity, tuple) and len(identity) > 3 and identity[3]}
-    changed_heads = [name for name, sha in heads.items() if (seen.get("heads") or {}).get(name) not in (None, sha)]
-    if changed_heads:
-        note += "BOARD head update: " + ", ".join(changed_heads[:10]) + ". Earlier head-specific approvals and card facts may be stale; verify this commit again.\n\n"
-    previous_heads = seen.get("heads") or {}
-    seen["heads"] = heads | {name: previous_heads[name] for name in changed_heads[10:]}
-    header_sent = False
-    if focused and seen["board"] is None:
-        note += f"{_board_header(seen, digest, scanned, scope, True, observed)}\n{focused}\n\n"
-        header_sent = True
-    elif focused:
-        extra = [l for l in focused.splitlines() if board_name(l) and seen["lines"].get(l) != ws_state.digest(l)]
-        if extra:
-            note += f"{_board_header(seen, digest, scanned, scope, False, observed)}\n" + "\n".join(extra) + "\n\n"
-            header_sent = True
-    if seen["board"] is not None and seen.get("finished", 0) != finished:
-        note += f"BOARD update: {finished} more finished\n\n"
-    seen["finished"] = finished
-    current_keys = {l for l in full.splitlines() if board_name(l)}
-    removed = [k for k in seen["lines"] if k not in current_keys]
-    # A changed status line is an update to the same workspace, not a removal.
-    def prefix(line):
-        m = re.match(r"(- .+? \((?:\[[#!]\d+\]\(.+?\)|[#!]\d+|no MR), .+?\)): ", line)
-        return m[1] if m else line
-    old_by_prefix: dict = {}
-    new_by_prefix: dict = {}
-    for line in removed:
-        old_by_prefix.setdefault(prefix(line), []).append(line)
-    for line in current_keys:
-        new_by_prefix.setdefault(prefix(line), []).append(line)
-    updated = [(old[0], new_by_prefix[key][0]) for key, old in old_by_prefix.items()
-               if len(old) == len(new_by_prefix.get(key, [])) == 1][:20]
-    for old, new in updated:
-        del seen["lines"][old]
-        if new not in focused.splitlines():
-            note += f"BOARD update: {new}\n\n"
-        seen["lines"][new] = ws_state.digest(new)
-    removed = [line for line in removed if line not in {old for old, _ in updated} and prefix(line) not in new_by_prefix]
-    if len(removed) > 20:
-        note += f"BOARD reset (current workspaces in this window):\n{focused or '(no workspaces)'}\n\n"
-        seen["lines"].clear()
-    elif removed:
-        note += "BOARD update (no longer on this board): " + ", ".join(removed[:20]) + (f" and {len(removed)-20} more" if len(removed) > 20 else "") + "\n\n"
-        for k in removed:
-            del seen["lines"][k]
-    if focused and not current_keys and seen["board"] is not None and seen["board"] != digest:
-        note += f"BOARD update: {focused}\n\n"
-    for line in focused.splitlines():
-        if board_name(line):
-            seen["lines"][line] = ws_state.digest(line)
-    seen["board"] = digest
-    if header_sent:
-        seen["scanned"] = scanned
-    note += context_note(query, full, seen, allow)
+        full, allow = snapshot if snapshot is not None else dash.board(with_ids=True, quick=True)
+    except Exception:  # A scan may not exist yet. The chat can still use the context index.
+        note = context_note(query, "", seen)
+    else:
+        scoped = bool(os.environ.get("GREENLIGHT_ONLY"))
+        if not full and scoped:
+            full = "(no workspaces in this window)"
+        projects = getattr(allow, "projects", None) or []
+        scope_key = ws_state.digest(json.dumps([sorted((allow or {}).keys()), projects])) if scoped else "all"
+        if seen.get("scope") not in (None, scope_key):
+            seen.update(board=None, lines={}, context={}, heads={}, scanned=None)
+        seen["scope"] = scope_key
+        scope = window_header(projects) if scoped else ""
+        focused = focus(full, query, hits=None, allow=allow)
+        note = _board_changes(full, focused, allow, scope, seen)
+        note += context_note(query, full, seen, allow)
     if own:
         seen_save(seen)
     return note
@@ -1974,62 +2027,87 @@ def _attempt_err_text(err, norm):
     return str(err or "")
 
 
-def _run_chat_attempt(
-    engine, model, effort, sid, text, prompt, compact, verbose, stored, guard, wrap_fn, msg, request_snapshot, stale_note, handoff=""
-):
-    """Run one provider attempt (including IGNORED retry and non-limit session-lost retry).
-    Returns (new_sid, err, norm, seen, missing_bin, unusable)."""
-    mk = lambda s, t, allow=(): harness.argv(engine, t, model=model, effort=None if compact else effort, sid=s, system=prompt, stream=True,
-                                             images=attach.images(stored), allow=allow,
-                                             settings=TURN.get("settings"))
+class _TurnRejected(Exception):
+    """Preparation or reservation checks stopped the turn before a reply could be committed."""
+
+
+def _turn_failure(text, context=0, window=None):
+    return {"e": "done", "ok": False, "text": text, "context": context, "window": window, "ms": None}
+
+
+@dataclass(frozen=True, repr=False)
+class _ChatRequest:
+    """Data shared by retries of one reserved turn. Attachments remain protected even after Clear."""
+    text: str
+    prompt: str
+    compact: bool
+    verbose: bool
+    stored: list
+    guard: tuple
+    snapshot: tuple | None
+    stale_note: str
+    kind: str | None
+    reservation: tuple[str, str] | None
+
+    def message(self, key, seen, handoff):
+        if self.compact:
+            return self.text
+        board = board_note(self.text, key, seen, self.snapshot)
+        files = "\n\n" + attach.note(self.stored) if self.stored else ""
+        return done_note(TURN.get("done")) + self.stale_note + handoff + board + WRAP + self.text + files
+
+
+@dataclass(repr=False)
+class _ChatAttempt:
+    engine: str
+    norm: Norm
+    seen: dict | None
+    new_sid: str | None = None
+    err: str | None = None
+    missing_bin: bool = False
+    unusable: bool = False
+    start_failed: bool = False
+
+
+def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
+    """Run a provider, retrying once for an ignored message or a lost session."""
+    key = f"{engine}:{sid or 'new'}"
+    seen = None if request.compact else seen_load(key)
+    text = request.message(key, seen, handoff)
     emit(e="start", engine=engine, model=model or "default")
-    norm = Norm(verbose)
+    norm = Norm(request.verbose)
     TURN["norm"], norm.base = norm, codex_base(sid) if engine == "codex" and sid else (0, 0)
-    seen = None
-    try:
-        cmd, t = mk(sid, text, allow=TURN.get("allow", ()))
-        new_sid, err = run(cmd, engine, t, norm, check=not compact, guard=guard, defer_done=True)
-    except FileNotFoundError as e:
-        seen_forget()
-        return None, str(e), norm, seen, True, False
-    except ValueError as e:  # unknown harness or pi without bypass
-        seen_forget()
-        return None, str(e), norm, seen, False, True
-    except OSError as e:
-        seen_forget()
-        return None, str(e), norm, seen, False, False
-    if err == "retry":  # once only: the retry runs unchecked and never replays one-use approved tools
+
+    def invoke(session_id, message, *, first=False):
+        # An approval belongs to the first invocation only. No retry may replay it.
+        try:
+            cmd, payload = harness.argv(engine, message, model=model, effort=None if request.compact else effort,
+                                        sid=session_id, system=request.prompt, stream=True, images=attach.images(request.stored),
+                                        allow=TURN.get("allow", ()) if first else (), settings=TURN.get("settings"))
+            new_sid, err = run(cmd, engine, payload, norm, check=first and not request.compact, guard=request.guard, defer_done=True)
+        except (ValueError, OSError) as exc:
+            seen_forget()
+            return _ChatAttempt(engine, norm, seen, err=str(exc), missing_bin=isinstance(exc, FileNotFoundError),
+                                unusable=isinstance(exc, ValueError), start_failed=True)
+        return _ChatAttempt(engine, norm, seen, new_sid, err)
+
+    result = invoke(sid, text, first=True)
+    if result.start_failed:
+        return result
+    if result.err == "retry":
         emit(e="status", text="Reply ignored your message, asking again")
         norm.text, norm.denials = "", []
-        try:
-            cmd, t = mk(new_sid or sid, RETRY_PREFIX + text)
-            new_sid, err = run(cmd, engine, t, norm, guard=guard, defer_done=True)
-        except FileNotFoundError as e:
-            seen_forget()
-            return None, str(e), norm, seen, True, False
-        except (ValueError, OSError) as e:
-            seen_forget()
-            return None, str(e), norm, seen, False, isinstance(e, ValueError)
-        sid = None  # don't fall into the session-lost retry below
-    err_text = _attempt_err_text(err, norm)
-    if (err and sid and not compact and err not in ("Stopped", "another turn running", "model failed")
-            and not TURN.get("allow") and not harness.fallback_reason(err_text)):
+        return invoke(result.new_sid or sid, RETRY_PREFIX + text)
+    if (result.err and sid and not request.compact and result.err not in ("Stopped", "another turn running", "model failed")
+            and not TURN.get("allow") and not harness.fallback_reason(_attempt_err_text(result.err, norm))):
         emit(e="status", text="Session lost, starting a new one")
         key = f"{engine}:new"
         seen_forget()
         seen = seen_load(key)
-        text = wrap_fn(done_note(TURN.get("done")) + stale_note + handoff + board_note(msg, key, seen, request_snapshot))
-        norm.base, norm.denials = (0, 0), []  # a new thread: its totals start at 0
-        try:
-            cmd, t = mk(None, text)
-            new_sid, err = run(cmd, engine, t, norm, guard=guard, defer_done=True)
-        except FileNotFoundError as e:
-            seen_forget()
-            return None, str(e), norm, seen, True, False
-        except (ValueError, OSError) as e:
-            seen_forget()
-            return None, str(e), norm, seen, False, isinstance(e, ValueError)
-    return new_sid, err, norm, seen, False, False
+        norm.base = (0, 0)
+        norm.denials = []
+        return invoke(None, request.message(key, seen, handoff))
+    return result
 
 
 def _chat_candidates(model, effort, compact):
@@ -2056,211 +2134,246 @@ def _reset_stream_for_fallback(norm):
         emit(e="text_reset")
 
 
-def _run_chat_candidates(ordered, proactive, text, msg, prompt, compact, verbose, stored, guard, wrap, request_snapshot, stale_note, reservation):
-    """Run candidate providers in order, failing over on usage/rate limits, auth errors, or missing binaries."""
-    engine, new_sid, err, norm, seen, early = ordered[0][0], None, None, Norm(verbose), None, None
-    for idx, (cand_engine, cand_model, cand_effort) in enumerate(ordered):
-        engine = cand_engine
-        TURN.update(harness=engine, model=cand_model, t=time.monotonic())
-        if reservation and not reservation_current(*reservation):
-            return engine, None, None, norm, None, {"e": "done", "ok": False, "text": "Stopped", "context": 0, "window": None, "ms": None}
+def _run_chat_candidates(ordered, proactive, request):
+    """Try the next available provider only when the previous attempt left no live shell."""
+    for idx, (engine, model, effort) in enumerate(ordered):
+        TURN.update(harness=engine, model=model, t=time.monotonic())
+        _require_reservation(request.reservation)
         started = time.time()
-        sid = session(engine)
-        key = f"{engine}:{sid or 'new'}"
-        seen = seen_load(key) if not compact else None
         handoff = ("(You are continuing this turn as the configured fallback. Check current workspace state "
                    "before repeating any actions from an earlier attempt.)\n\n") if idx > 0 or proactive else ""
-        cand_text = text if compact else wrap(done_note(TURN.get("done")) + stale_note + handoff + board_note(msg, key, seen, request_snapshot))
-        new_sid, err, norm, seen_override, missing_bin, unusable = _run_chat_attempt(
-            engine, cand_model, cand_effort, sid, cand_text, prompt, compact, verbose, stored, guard, wrap, msg, request_snapshot, stale_note, handoff)
-        if seen_override is not None:
-            seen = seen_override
-        if not err:
-            harness.clear_limit(engine, cand_model, started=started)
-            return engine, new_sid, None, norm, seen, None
-        if err == "another turn running":
-            return engine, new_sid, err, norm, seen, dict(e="done", ok=False, text="Another message is still running in this chat.", context=0, window=None, ms=None)
-        err_text = _attempt_err_text(err, norm)
-        why = harness.fallback_reason(err_text, missing=missing_bin) or ("unavailable" if unusable else None)
+        result = _run_chat_attempt(engine, model, effort, session(engine), request, handoff)
+        if not result.err:
+            harness.clear_limit(engine, model, started=started)
+            return result
+        if result.err == "another turn running":
+            raise _TurnRejected("Another message is still running in this chat.")
+        err_text = _attempt_err_text(result.err, result.norm)
+        why = harness.fallback_reason(err_text, missing=result.missing_bin) or ("unavailable" if result.unusable else None)
         if why == "rate_limit":
-            harness.record_limit(engine, err_text, model=cand_model)
+            harness.record_limit(engine, err_text, model=model)
             ordered[idx + 1:], _ = harness.order_by_availability(ordered[idx + 1:])
-        if why and not norm.shells and idx + 1 < len(ordered):
-            _reset_stream_for_fallback(norm)
-            nxt_engine, nxt_model, _ = ordered[idx + 1]
-            emit(e="fallback", **{"from": engine}, engine=nxt_engine, model=nxt_model or "default", reason=why)
-            harness._emit_fallback(engine, nxt_engine, nxt_model, why)
-            continue
-        if err == "model failed":
-            return engine, new_sid, err, norm, seen, norm.pending_done
-        break
-    return engine, new_sid, err, norm, seen, early
+        if not why or result.norm.shells or idx + 1 == len(ordered):
+            return result
+        _reset_stream_for_fallback(result.norm)
+        nxt_engine, nxt_model, _ = ordered[idx + 1]
+        emit(e="fallback", **{"from": engine}, engine=nxt_engine, model=nxt_model or "default", reason=why)
+        harness._emit_fallback(engine, nxt_engine, nxt_model, why)
+    raise _TurnRejected("All configured chat models are at their usage limits.")
+
+
+def _require_reservation(reservation):
+    if reservation and not reservation_current(*reservation):
+        raise _TurnRejected("Stopped")
+
+
+def _require_scope_unlocked():
+    if not scope_current_unlocked():
+        raise _TurnRejected("Stopped")
+
+
+def _store_turn_files(files, reservation):
+    if not files:
+        if os.path.isdir(attach.root(DIR)):
+            with contextlib.suppress(OSError):
+                attach.prune(DIR)
+        return []
+    try:
+        checked = attach.check(files)
+        with scope_lock():
+            if reservation:
+                _require_scope_unlocked()
+            stored = attach.store(DIR, checked)
+            attach.prune(DIR)
+            return stored
+    except attach.Rejected as exc:
+        raise _TurnRejected(str(exc)) from exc
+    except OSError as exc:
+        raise _TurnRejected(f"The attached files couldn't be saved where greenlight runs ({exc.strerror or exc}).") from exc
+
+
+def _turn_prompt(name):
+    prompt = PROMPT
+    if name and name.lower() != "greenlight":
+        prompt += f" The user has named you {name} in the app; answer to that name."
+    rules = os.path.expanduser(os.path.join(os.environ.get("GREENLIGHT_HOME") or "~/.greenlight", "instructions.md"))
+    # A change in Settings takes effect on the next turn.
+    with contextlib.suppress(FileNotFoundError), open(rules) as rf:
+        prompt += "\n\nThe user's standing instructions, which override the defaults above:\n" + rf.read().strip()
+    return prompt
+
+
+def _turn_board(engine, compact, reservation):
+    """Only scoped windows require a usable board. Compact sends no board at all."""
+    scoped = bool(os.environ.get("GREENLIGHT_ONLY"))
+    snapshot = None
+    if not compact:
+        try:
+            import dash  # noqa: PLC0415
+            snapshot = dash.board(with_ids=True, quick=not TURN.get("allow"))
+        except Exception as exc:
+            if scoped:
+                raise _TurnRejected(f"Scoped board unavailable: {exc}") from exc
+    _require_reservation(reservation)
+    try:
+        check_session_scope(engine, snapshot if scoped else None, board=not compact)
+    except OSError as exc:
+        raise _TurnRejected(f"Chat scope check failed: {exc}") from exc
+    _require_reservation(reservation)
+    return SCOPE_SNAPSHOT if scoped and snapshot is not None else snapshot
+
+
+def _refresh_question_unlocked(snapshot):
+    """A cached display can start a turn. An answer requires a new check under the conversation lock."""
+    import dash  # noqa: PLC0415
+    try:
+        fresh = dash.board(with_ids=True)
+    except Exception:
+        fresh = None
+    if fresh is not None:
+        if not stale_pending_question(fresh):
+            return fresh, fresh, ""
+        snapshot = fresh
+        reason = "the pending question referred to an earlier request, commit, branch, or goal"
+    elif has_request_question():
+        reason = "the current board could not be checked to verify the previous question"
+    else:
+        # The question disappeared while we were waiting for the lock.
+        return snapshot, SCOPE_SNAPSHOT, ""
+    clear_stale_question_unlocked()
+    return snapshot, None, stale_question_notice(reason)
+
+
+def _answer_context_unlocked(text, kind):
+    """An explicit card reply inherits permissions only from that card's request."""
+    asked = asked_path()
+    records = None
+    context = None
+    notice = ""
+    identity = chat_identity()
+    if os.path.exists(asked):
+        records = decisions.load()
+        if any(r.get("via") == "chat" and r.get("chat") == identity and decisions.is_open(r) for r in records):
+            with open(asked) as af:
+                context = af.read()
+        else:
+            os.remove(asked)
+            TURN["stale_cleared"] = True
+            notice = stale_question_notice("the previous question had no open decision record")
+    target = decisions.chat_reply_target(text.strip(), records, identity)
+    if target:
+        context = target[0]["question"]
+    elif kind:
+        context = None  # proactive turns always start a new question
+    return context, notice
+
+
+def _prepare_answer(snapshot, text, kind, stale_note):
+    needs_check = has_request_question()
+    live_snapshot = None
+    with scope_lock():
+        _require_scope_unlocked()
+        if needs_check:
+            snapshot, live_snapshot, notice = _refresh_question_unlocked(snapshot)
+            stale_note += notice
+
+    # Live forge calls must leave Stop and Clear free to acquire the lock. Recheck before using the answer.
+    live_status = live_question_status(live_snapshot) if live_snapshot is not None else "valid"
+    with scope_lock():
+        _require_scope_unlocked()
+        if live_status in ("stale", "unavailable"):
+            clear_stale_question_unlocked()
+            reason = ("the pending question referred to an earlier commit, target branch, goal, or MR state"
+                      if live_status == "stale" else "live state for the previous question could not be verified")
+            stale_note += stale_question_notice(reason)
+        context, notice = _answer_context_unlocked(text, kind)
+        stale_note += notice
+    if stale_note and new_instruction(text):
+        stale_note = NEW_INSTRUCTION_NOTICE
+    request = context + ANSWER + text if context else text
+    os.environ["GREENLIGHT_REQUEST"] = request[-16384:]
+    return snapshot, stale_note
+
+
+def _save_turn_session_unlocked(result, compact):
+    if result.new_sid:
+        _write_private(session_path(result.engine), result.new_sid)
+    path = os.path.join(DIR, SEEN)
+    if (result.err and not compact) or (compact and not result.err):
+        with contextlib.suppress(OSError):
+            os.remove(path)
+    elif not compact and (sid := result.new_sid or session(result.engine)):
+        # Failure to cache the board must never lose a pending question.
+        with contextlib.suppress(OSError):
+            _write_private(path, json.dumps((result.seen or {}) | {"key": f"{result.engine}:{sid}"}))
+
+
+def _record_reply_unlocked(request, result, question, forge_current, live_worktrees):
+    if ((not request.kind and not request.stale_note)
+            or request.text.strip().startswith(tuple(decisions.REPLY.values()))):
+        decisions.quiet("heard", request.text, chat=chat_identity())
+    saved = None
+    status = "none"
+    if question:
+        saved = _save_reply_question_unlocked(question, request.snapshot, request.reservation, request.kind,
+                                             forge_current, live_worktrees)
+        status = "saved" if saved else "expired"
+    elif os.path.exists(asked_path()):
+        os.remove(asked_path())
+    norm = result.norm
+    if getattr(norm, "pending_done", None) is not None:
+        norm.pending_done["question_status"] = status
+        if saved:
+            norm.pending_done["question_id"] = saved
+    silent_watch = request.kind == "watch" and (norm.reply or "").strip().lower().startswith("(nothing)")
+    if result.engine == "claude" and not silent_watch:
+        TURN["pending_denials"] = list(norm.denials)
+
+
+def _commit_turn(request, result):
+    norm, err = result.norm, result.err
+    if err == "model failed" and norm.pending_done is not None:
+        if result.engine == "claude" and request.kind != "watch":
+            TURN["pending_denials"] = []
+        return norm.pending_done
+    question = asked_question(norm.reply) if not request.compact and not err else None
+    live_targets = _merge_question_targets(question, request.snapshot)
+    forge_current = _check_live_merge(live_targets)
+    with scope_lock():
+        if request.reservation and not reservation_current_unlocked(*request.reservation):
+            raise _TurnRejected("Stopped")
+        _require_scope_unlocked()
+        _save_turn_session_unlocked(result, request.compact)
+        if not request.compact and not err:
+            _record_reply_unlocked(request, result, question, forge_current, live_targets.keys())
+        elif result.engine == "claude" and request.kind != "watch" and err != "Stopped":
+            TURN["pending_denials"] = []
+    if err:
+        return _turn_failure(short(err, 500), norm.context, norm.window)
+    return getattr(norm, "pending_done", None) or None
 
 
 def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, files=None, reservation=None):
+    """Prepare the reserved turn, run the providers and commit only while we still own the chat."""
     stale_note = str(TURN.pop("stale_note", "") or "")
-    ordered, proactive_switch = _chat_candidates(model, effort, compact)
+    ordered, proactive = _chat_candidates(model, effort, compact)
     if not ordered:
-        return {"e": "done", "ok": False, "text": "All configured chat models are at their usage limits.",
-                "context": 0, "window": None, "ms": None}
+        return _turn_failure("All configured chat models are at their usage limits.")
     engine, model, _ = ordered[0]
     TURN.update(harness=engine, model=model, t=time.monotonic())
-    stored = []
-    if files:
-        try:
-            checked = attach.check(files)
-            with scope_lock():
-                if reservation and not scope_current_unlocked():
-                    return dict(e="done", ok=False, text="Stopped",
-                                context=0, window=None, ms=None)
-                stored = attach.store(DIR, checked)
-                attach.prune(DIR)
-        except attach.Rejected as e:
-            return dict(e="done", ok=False, text=str(e), context=0, window=None, ms=None)
-        except OSError as e:
-            return dict(e="done", ok=False, text=f"The attached files couldn't be saved where greenlight runs ({e.strerror or e}).", context=0, window=None, ms=None)
-    elif os.path.isdir(attach.root(DIR)):
-        with contextlib.suppress(OSError):
-            attach.prune(DIR)
-    prompt = PROMPT + (f" The user has named you {name} in the app; answer to that name." if name and name.lower() != "greenlight" else "")
-    rules = os.path.expanduser(os.path.join(os.environ.get("GREENLIGHT_HOME") or "~/.greenlight", "instructions.md"))
-    if os.path.exists(rules):  # the user's standing instructions (Settings → Model), read every turn
-        with open(rules) as rf:
-            prompt += "\n\nThe user's standing instructions, which override the defaults above:\n" + rf.read().strip()
-    snapshot = None
-    quick_board = not TURN.get("allow")
-    if os.environ.get("GREENLIGHT_ONLY") and not compact:  # a Compact sends no BOARD: a failed scan mustn't block it
-        try:
-            import dash
-            snapshot = dash.board(with_ids=True, quick=quick_board)
-        except Exception as e:
-            return dict(e="done", ok=False, text=f"Scoped board unavailable: {e}", context=0, window=None, ms=None)
-    request_snapshot = snapshot
-    if request_snapshot is None and not compact:
-        try:
-            import dash
-            request_snapshot = dash.board(with_ids=True, quick=quick_board)
-        except Exception:
-            pass
-    if reservation and not reservation_current(*reservation):
-        return {"e": "done", "ok": False, "text": "Stopped", "context": 0, "window": None, "ms": None}
     try:
-        check_session_scope(engine, snapshot, board=not compact)
-    except OSError as e:
-        return dict(e="done", ok=False, text=f"Chat scope check failed: {e}", context=0, window=None, ms=None)
-    if snapshot is not None:
-        snapshot = SCOPE_SNAPSHOT
-        request_snapshot = snapshot
-    if reservation and not reservation_current(*reservation):
-        return {"e": "done", "ok": False, "text": "Stopped", "context": 0, "window": None, "ms": None}
-    msg = text
-    answer_text = text
-    kind = decisions.turn_kind(text)  # the app's idle check-in or watch: its question is that kind (autonomy.py gates them)
-    stale_cleared = bool(stale_note)
-    if not compact:
-        needs_request_check = has_request_question()
-        with scope_lock():
-            if not scope_current_unlocked():
-                return dict(e="done", ok=False, text="Stopped", context=0, window=None, ms=None)
-            if needs_request_check:
-                import dash
-                try:
-                    fresh = dash.board(with_ids=True)
-                except Exception:
-                    fresh = None
-                if fresh is not None:
-                    if stale_pending_question(fresh):
-                        clear_stale_question_unlocked()
-                        stale_note += stale_question_notice("the pending question referred to an earlier request, commit, branch, or goal")
-                        stale_cleared = True
-                        needs_request_check = False
-                    snapshot = fresh
-                    request_snapshot = fresh
-                elif has_request_question():
-                    clear_stale_question_unlocked()
-                    stale_note += stale_question_notice("the current board could not be checked to verify the previous question")
-                    stale_cleared = True
-                    needs_request_check = False
-        live_status = live_question_status(snapshot) if needs_request_check and snapshot is not None else "valid"
-        with scope_lock():
-            if not scope_current_unlocked():
-                return dict(e="done", ok=False, text="Stopped", context=0, window=None, ms=None)
-            if needs_request_check and live_status in ("stale", "unavailable"):
-                clear_stale_question_unlocked()
-                reason = ("the pending question referred to an earlier commit, target branch, goal, or MR state"
-                          if live_status == "stale" else "live state for the previous question could not be verified")
-                stale_note += stale_question_notice(reason)
-                stale_cleared = True
-            asked = asked_path()
-            if os.path.exists(asked) and not any(rec.get("via") == "chat" and rec.get("chat") == chat_identity() and decisions.is_open(rec)
-                                                 for rec in decisions.load()):
-                os.remove(asked)
-                stale_note += stale_question_notice("the previous question had no open decision record")
-                stale_cleared = True
-                TURN["stale_cleared"] = True
-            if os.path.exists(asked):
-                with open(asked) as af:
-                    question_context = af.read()
-            else:
-                question_context = None
-            target = decisions.chat_reply_target(text.strip(), decisions.load(), chat_identity())
-            if target:
-                question_context = target[0]["question"]  # an older card cannot inherit the newest card's request permissions
-            elif kind:
-                question_context = None  # a proactive turn is a new question, never an answer to the prior card
-        if stale_note and new_instruction(text):
-            stale_note = NEW_INSTRUCTION_NOTICE
-        # the turn's tools inherit it: `greenlight.py ade worktree create` refuses a read-only one. An answer to the
-        # chat's own question ("prod or staging?" → "prod") is judged with the request it answers.
-        req_val = question_context + ANSWER + text if question_context else text
-        os.environ["GREENLIGHT_REQUEST"] = req_val[-16384:]
-    wrap = lambda note: note + WRAP + msg + ("\n\n" + attach.note(stored) if stored else "")
-    guard = watch_for_attachments()
-    engine, new_sid, err, norm, seen, early = _run_chat_candidates(
-        ordered, proactive_switch, text, msg, prompt, compact, verbose, stored, guard, wrap,
-        request_snapshot, stale_note, reservation)
-    if early is not None:
-        if err == "model failed" and engine == "claude" and kind != "watch":
-            TURN["pending_denials"] = []
-        return early
-    question = asked_question(norm.reply) if not compact and not err else None
-    live_targets = _merge_question_targets(question, request_snapshot)
-    forge_current = _check_live_merge(live_targets)
-    with scope_lock():
-        if reservation and not reservation_current_unlocked(*reservation) or not scope_current_unlocked():
-            return {"e": "done", "ok": False, "text": "Stopped",
-                    "context": 0, "window": None, "ms": None}
-        if new_sid:
-            _write_private(session_path(engine), new_sid)
-        if err and not compact or compact and not err:
-            with contextlib.suppress(OSError):
-                os.remove(os.path.join(DIR, SEEN))
-        elif not compact and (actual_sid := new_sid or session(engine)):
-            with contextlib.suppress(OSError):  # a cache failure cannot lose the reply's pending question
-                _write_private(os.path.join(DIR, SEEN), json.dumps((seen or {}) | {"key": f"{engine}:{actual_sid}"}))
-        if not compact and not err:
-            if (not kind and not stale_cleared) or answer_text.strip().startswith(tuple(decisions.REPLY.values())):
-                decisions.quiet("heard", answer_text, chat=chat_identity())
-            asked = asked_path()
-            question_status = "none"
-            if question:
-                saved = _save_reply_question_unlocked(question, request_snapshot, reservation, kind, forge_current, live_targets.keys())
-                question_status = "saved" if saved else "expired"
-            elif os.path.exists(asked):
-                os.remove(asked)
-            if getattr(norm, "pending_done", None) is not None:
-                norm.pending_done["question_status"] = question_status
-                if question and saved:
-                    norm.pending_done["question_id"] = saved
-            silent_watch = kind == "watch" and (norm.reply or "").strip().lower().startswith("(nothing)")
-            if engine == "claude" and not silent_watch:
-                TURN["pending_denials"] = list(norm.denials)
-        elif engine == "claude" and kind != "watch" and err != "Stopped":
-            TURN["pending_denials"] = []
-    if err:
-        return {"e": "done", "ok": False, "text": short(err, 500), "context": norm.context, "window": norm.window, "ms": None}
-    elif getattr(norm, "pending_done", None):
-        return norm.pending_done
+        stored = _store_turn_files(files, reservation)
+        prompt = _turn_prompt(name)
+        snapshot = _turn_board(engine, compact, reservation)
+        kind = decisions.turn_kind(text)
+        if not compact:
+            snapshot, stale_note = _prepare_answer(snapshot, text, kind, stale_note)
+        request = _ChatRequest(text=text, prompt=prompt, compact=compact, verbose=verbose, stored=stored,
+                               guard=watch_for_attachments(), snapshot=snapshot, stale_note=stale_note,
+                               kind=kind, reservation=reservation)
+        return _commit_turn(request, _run_chat_candidates(ordered, proactive, request))
+    except _TurnRejected as exc:
+        return _turn_failure(str(exc))
 
 
 # A turn runs in its own session, apart from the `send` that started it: the app (or its ssh) can quit, restart or lose

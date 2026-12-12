@@ -248,8 +248,12 @@ def _terminals_for(r):
     return greenlight.orca("terminal", "list", "--limit", "10000")["terminals"]
 
 
+def _active_agents(live):
+    return [a for a in live.get("agents") or [] if a.get("state") in ("working", "waiting")]
+
+
 def active_agent_blocks(live, r, rate_limit_handoff=False):
-    active = [a for a in live.get("agents") or [] if a.get("state") in ("working", "waiting")]
+    active = _active_agents(live)
     scanned = r.get("agent") or {}
     if not rate_limit_handoff and scanned.get("state") != "done":
         return bool(active)
@@ -280,7 +284,7 @@ def active_agent_blocks(live, r, rate_limit_handoff=False):
 
 
 def merge_agent_blocks(live, r):
-    active = [a for a in live.get("agents") or [] if a.get("state") in ("working", "waiting")]
+    active = _active_agents(live)
     if not active:
         return False
     if any(a.get("state") == "waiting" for a in active):
@@ -869,13 +873,17 @@ def _cross_model_verifier(r, card, agents):
     return builder_last(r, card, agents)[0]
 
 
-def route_order(r, card, first=None, exhausted=()):
+_UNREAD_PICK = object()
+
+
+def route_order(r, card, first=None, exhausted=(), *, pick=_UNREAD_PICK):
     """[(agent, model)] a dispatch tries in order: an explicit or handed-off agent first, then the step's prompt pick
     (Settings › Repositories › Prompts), then the routed candidates (config routing: repo, then step), else config agents.
     A lead outside the list keeps its harness's own model; the pick stands in for its harness's default one, leading or not."""
     routes, _ = guardrails.candidates(r)
     names = list(dict.fromkeys(a for a, _ in routes))
-    pick = prompt_pick(r)  # beats the cross-model verifier and routing's lead, not a handoff (first) or the scan's quota pick
+    if pick is _UNREAD_PICK:
+        pick = prompt_pick(r)
     lead = first or r["next"].get("agent") or (pick or (None,))[0] or _cross_model_verifier(r, card, names) or (names[0] if names else None)
     lead_pairs = [p for p in routes if p[0] == lead] or ([(lead, None)] if lead else [])
     seq = [*lead_pairs, *routes]
@@ -936,115 +944,162 @@ def _launch_rejected(err):
         r"rejected|invalid agent|unknown agent|not configured|unsupported agent|no such agent|worktree not found|permission denied", failure, re.I))
 
 
-def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(), peers=()):
-    """Launch an agent; on a usage limit the next routed candidate takes the task, with the card and a handoff note. A
-    candidate a known limit holds (provider-limits.json, usage.json) or over its quota_throttle_pct headroom is skipped;
-    with none left it's rejected. Returns (agent or None, error)."""
-    LAST_LAUNCH.clear()
-    order = route_order(r, card, first, exhausted)
-    pick = prompt_pick(r)
+def _linked_peers(r, peers):
+    """Other scanned workspaces for this request on this forge."""
+    def key(row):
+        return row.get("forge"), row.get("project"), (row.get("mr") or {}).get("iid")
+
+    request = key(r)
+    return (peer for peer in peers if peer["id"] != r["id"] and key(peer) == request)
+
+
+def _workspace_changed(r, live):
+    return (live is None or branch_changed(r, live) or link_changed(r, live)
+            or (live.get("comment") or "").strip() != (r.get("comment") or "").strip())
+
+
+def _fallback_rejection(r, peers, assignment, exhausted):
+    """A failed launch may have taken minutes. Revalidate the request and peers before the next attempt."""
+    try:
+        live = live_worktree(r)
+        has_mr = (r.get("mr") or {}).get("iid")
+        if (_workspace_changed(r, live) or active_agent_blocks(live, r, bool(exhausted))
+                or (has_mr and current_mr_state(r) != scanned_mr_state(r))
+                or (assignment is not None and ws_state.situation_token(ws_state.load(r["card"])) != assignment)):
+            return "rejected: workspace or request changed before quota fallback"
+        if not has_mr:
+            return "rejected: a new MR opened before quota fallback" if branch_has_open_mr(r) else None
+
+        known = {r["id"]}
+        for peer in _linked_peers(r, peers):
+            known.add(peer["id"])
+            other = live_worktree(peer)
+            if _workspace_changed(peer, other):
+                return "rejected: linked workspace changed before quota fallback"
+            if _active_agents(other) or any(d.get("pending") for d in ws_state.load(peer["card"])["dispatches"]):
+                return "rejected: linked workspace active or pending before quota fallback"
+
+        rows = greenlight.orca("worktree", "ps", "--limit", "10000")["worktrees"]
+        _, err = _check_newly_linked_rows(
+            r, rows, known, live.get("repoId"), None, merging=False, readying=False, fetch_missing=True,
+            fallback_branch=r.get("branch"), agent_msg="rejected: newly linked workspace active before quota fallback",
+            missing_err="rejected: linked repository unknown before quota fallback",
+        )
+        if err and not err.startswith("rejected:"):
+            return f"rejected: could not recheck workspace before quota fallback: {err}"
+        return err
+    except Exception as exc:
+        return f"rejected: could not recheck workspace before quota fallback: {_failed_preflight_read(r, exc)}"
+
+
+def _dispatch_candidates(r, card, first, exhausted, pick):
+    order = route_order(r, card, first, exhausted, pick=pick)
     if not order:
-        return None, "rejected: all configured agents are exhausted"
+        return [], "rejected: all configured agents are exhausted"
     order, capped = harness.split_capped(order)
-    guardrails.emit_quota([(a, m, "cap") for a, m, _ in capped], r["next"].get("step"))
+    step = r["next"].get("step")
+    guardrails.emit_quota([(a, m, "cap") for a, m, _ in capped], step)
     if not order:
-        return None, "rejected: " + out_of_quota(capped)
-    order, held_back = guardrails.split_throttled(order, OPTS.get("quota_throttle_pct"), r["next"].get("step"))
+        return [], "rejected: " + out_of_quota(capped)
+    order, held_back = guardrails.split_throttled(order, OPTS.get("quota_throttle_pct"), step)
     if not order:
-        return None, "rejected: quota throttle: " + ", ".join(f"{a} over its {w} threshold" for a, _, w in held_back)
+        return [], "rejected: quota throttle: " + ", ".join(f"{a} over its {w} threshold" for a, _, w in held_back)
+    return order, ""
+
+
+def _handoff_after_failure(r, order, index, assignment, failure, full_send):
+    agent, model = order[index]
+    why = harness.fallback_reason(failure)
+    if why == "rate_limit":
+        harness.record_limit(harness.canonical(agent), failure, model=model)
+        order[index + 1:], _ = harness.split_capped(order[index + 1:])
+    if index + 1 >= len(order) or (why not in ("rate_limit", "auth") and not full_send):
+        # Only a fixed reason may reach the workspace card or tick output.
+        reason = {"rate_limit": "usage limit reached", "auth": "rejected: login expired"}
+        return None, reason.get(why or "", "rejected: agent launch refused")
+    following = order[index + 1]
+    harness.emit_fallback(agent, following[0], following[1], why or "unavailable")
+    note = "hit an auth error" if why == "auth" else "hit its usage limit" if why else "failed to launch"
+    card = ws_state.update(r["card"], if_situation=assignment,
+                           decision=f"greenlight: {agent} {note}; handed to {_label(following)}")
+    why_text = "failed authentication" if why == "auth" else note
+    return card, f"You take over from {agent}, which {why_text} before starting. The card below is what's known."
+
+
+def _full_send_for_launch(r, candidate):
+    """Membership can change between choosing a route and launching a fallback."""
+    try:
+        if fresh_verifier(r):
+            if not fullsend.verifier_candidates(r, [candidate]):
+                return None, "rejected: the verifier would use the current Full send model"
+            return None, ""
+        route = fullsend.route() if fullsend.is_member(r) else None
+        return (route if route and candidate == route[:2] else None), ""
+    except Exception as exc:
+        # A failed lookup is not a failed launch. Do not hand the task to another provider.
+        _failed_preflight_read(r, exc)
+        return None, "rejected: Full send membership unavailable"
+
+
+def _launch_guard(r):
+    """A brief can take time. Confirm the assignment and user intent immediately before launch."""
+    try:
+        if r.get("_fs_generation") and fullsend.generation(r) != r["_fs_generation"]:
+            return "rejected: Full send handoff changed before launch"
+        if r.get("_review_assignment") and not _review_current(r, ws_state.load(r["card"])):
+            return "rejected: review changed before launch"
+        if left_it(r.get("_retry_verdict")):
+            return "rejected: retry authorization withdrawn"
+    except Exception as exc:
+        _failed_preflight_read(r, exc)
+        return "rejected: could not confirm launch authorization"
+    return None
+
+
+def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(), peers=()):
+    """Launch the first eligible candidate. Only a confirmed refusal can start a fallback."""
+    LAST_LAUNCH.clear()
+    try:
+        pick = prompt_pick(r)
+        order, err = _dispatch_candidates(r, card, first, exhausted, pick)
+    except Exception as exc:
+        _failed_preflight_read(r, exc)
+        return None, "rejected: launch route or membership unavailable"
+    if not order:
+        return None, err
     handoff = why_handoff
-    for i, (a, model) in enumerate(order):
-        if i:
-            try:
-                live = live_worktree(r)
-                if live is None or branch_changed(r, live) or link_changed(r, live) or \
-                        (live.get("comment") or "").strip() != (r.get("comment") or "").strip() or \
-                        active_agent_blocks(live, r, bool(exhausted)) or \
-                        (r.get("mr") or {}).get("iid") and current_mr_state(r) != scanned_mr_state(r) or \
-                        assignment is not None and ws_state.situation_token(ws_state.load(r["card"])) != assignment:
-                    return None, "rejected: workspace or request changed before quota fallback"
-                if not (r.get("mr") or {}).get("iid") and branch_has_open_mr(r):
-                    return None, "rejected: a new MR opened before quota fallback"
-                if (r.get("mr") or {}).get("iid"):
-                    known = {r["id"]}
-                    for peer in peers:
-                        if peer["id"] == r["id"]:
-                            continue
-                        if (peer.get("forge"), peer.get("project"), (peer.get("mr") or {}).get("iid")) != \
-                                (r.get("forge"), r.get("project"), r["mr"]["iid"]):
-                            continue
-                        known.add(peer["id"])
-                        other = live_worktree(peer)
-                        if other is None or any(x.get("state") in ("working", "waiting") for x in other.get("agents") or []) or \
-                                any(d.get("pending") for d in ws_state.load(peer["card"])["dispatches"]):
-                            return None, "rejected: linked workspace active or pending before quota fallback"
-                    link_field = "linkedPR" if r.get("forge") == "github" else "linkedGitLabMR"
-                    current = greenlight.orca("worktree", "ps", "--limit", "10000")["worktrees"]
-                    projects_by_repo = None
-                    for w in current:
-                        same_link = str(greenlight.linked_number(w.get(link_field)) or "") == str(r["mr"]["iid"])
-                        same_branch = (w.get("branch") or "").removeprefix("refs/heads/") == (r["mr"].get("source_branch") or r.get("branch"))
-                        if w.get("worktreeId") in known or not (same_link or same_branch):
-                            continue
-                        if live.get("repoId") and w.get("repoId") and live["repoId"] != w["repoId"]:
-                            if projects_by_repo is None:
-                                full = greenlight.orca("worktree", "list", "--limit", "10000")["worktrees"]
-                                projects_by_repo = {x["repoId"]: greenlight.forge_project(x.get("projectId")) for x in full if x.get("projectId")}
-                            project = greenlight.forge_project(w.get("projectId")) or projects_by_repo.get(w["repoId"])
-                            if project != (r.get("forge"), r.get("project")):
-                                if project is None:
-                                    return None, "rejected: linked repository unknown before quota fallback"
-                                continue
-                        if any(x.get("state") in ("working", "waiting") for x in w.get("agents") or []):
-                            return None, "rejected: newly linked workspace active before quota fallback"
-            except Exception as e:
-                return None, f"rejected: could not recheck workspace before quota fallback: {_failed_preflight_read(r, e)}"
-        fs = fullsend.route() if fullsend.is_member(r) else None
+    for i, (agent, model) in enumerate(order):
         try:
             prompt = brief(r, card, handoff)
-        except Exception as e:  # noqa: BLE001 - no launch was attempted
-            return None, f"rejected: could not prepare the brief ({type(e).__name__})"
+        except Exception as exc:
+            return None, f"rejected: could not prepare the brief ({type(exc).__name__})"
+        if i and (reason := _fallback_rejection(r, peers, assignment, exhausted)):
+            return None, reason
+        full_send, rejection = _full_send_for_launch(r, (agent, model))
+        if reason := rejection or _launch_guard(r):
+            return None, reason
+        mine = pick is not None and (agent, model) == pick[:2]
+        effort = full_send[2] if full_send else pick[2] if mine else None
+        LAST_LAUNCH.update(model=model or "", effort=effort or "")
         try:
-            mine = bool(pick) and (a, model) == pick[:2]  # the prompt's own pick: its effort too, never a fallback's
-            effort = pick[2] if mine else None
-            if fs and (a, model) == fs[:2]:
-                effort = fs[2]
-            LAST_LAUNCH.update(model=model or "", effort=effort or "")
-            if r.get("_fs_generation") and fullsend.generation(r) != r["_fs_generation"]:
-                return None, "rejected: Full send handoff changed before launch"
-            if r.get("_review_assignment") and not _review_current(r, ws_state.load(r["card"])):
-                return None, "rejected: review changed before launch"
-            if left_it(r.get("_retry_verdict")):
-                return None, "rejected: retry authorization withdrawn"
-            launch(a, r["id"], prompt, **({"model": model} if model else {}), **({"effort": effort} if effort else {}))
-        except Exception as e:  # noqa: BLE001 - a timeout or an adapter's error is a failed launch too
-            err = str(e)[:300] or type(e).__name__
-            failure = str(e).removeprefix("orca agent launch: ")
-            if not _launch_rejected(err):
+            launch(agent, r["id"], prompt, **({"model": model} if model else {}), **({"effort": effort} if effort else {}))
+        except Exception as exc:
+            failure = str(exc)
+            if not _launch_rejected(failure):
                 return None, "launch unconfirmed, waiting for the next scan"
-            why_fail = harness.fallback_reason(failure)
-            if why_fail == "rate_limit":
-                harness.record_limit(harness.canonical(a), failure, model=model)
-                order[i + 1:], _ = harness.split_capped(order[i + 1:])
-            fs_pair = fs is not None and (a, model) == fs[:2]  # the full-send model failing to launch: the routed agents still can
-            if i == len(order) - 1 or (why_fail not in ("rate_limit", "auth") and not fs_pair):
-                # Keep the original text for quota detection above. Only fixed reasons reach cards and tick output.
-                return None, {"rate_limit": "usage limit reached", "auth": "rejected: login expired"}.get(
-                    why_fail or "", "rejected: agent launch refused")
-            harness.emit_fallback(a, order[i + 1][0], order[i + 1][1], why_fail or "unavailable")
-            note = "hit an auth error" if why_fail == "auth" else "hit its usage limit" if why_fail else "failed to launch"
             try:
-                card = ws_state.update(r["card"], if_situation=assignment,
-                                       decision=f"greenlight: {a} {note}; handed to {_label(order[i + 1])}")
+                card, handoff = _handoff_after_failure(
+                    r, order, i, assignment, failure.removeprefix("orca agent launch: "), full_send is not None,
+                )
             except SystemExit:
                 return None, "card assignment changed during quota failover"
-            why_text = "failed authentication" if why_fail == "auth" else "hit its usage limit" if why_fail else "failed to launch"
-            handoff = f"You take over from {a}, which {why_text} before starting. The card below is what's known."
+            if card is None:
+                return None, handoff
             continue
-        if model and not mine:  # a prompt's pick isn't config routing
-            diag.event("guard", guard="routing", did="launch", harness=a, model=guardrails.model_token(model),
+        if model and not mine:
+            diag.event("guard", guard="routing", did="launch", harness=agent, model=guardrails.model_token(model),
                        **guardrails.step_fields(r["next"].get("step")))
-        return a, ""
+        return agent, ""
     return None, "rejected: no launch candidate"
 
 
@@ -1279,8 +1334,7 @@ def _rereview_live_ready(r, peers):
         live = live_worktree(r)
     except Exception as e:  # noqa: BLE001
         return f"couldn't re-read workspace before re-review fix: {_failed_preflight_read(r, e)}"
-    if live is None or branch_changed(r, live) or link_changed(r, live) or \
-            (live.get("comment") or "").strip() != (r.get("comment") or "").strip():
+    if _workspace_changed(r, live):
         return "workspace branch, link, or goal changed during diff re-review"
     if active_agent_blocks(live, r, False):
         return "an agent started or is waiting during diff re-review"
@@ -1289,15 +1343,12 @@ def _rereview_live_ready(r, peers):
             return "MR head or lifecycle step changed during diff re-review"
     except Exception as e:  # noqa: BLE001
         return f"couldn't re-read MR state during diff re-review: {_failed_preflight_read(r, e)}"
-    for peer in peers:
-        if peer["id"] == r["id"] or (peer.get("forge"), peer.get("project"), (peer.get("mr") or {}).get("iid")) != \
-                (r.get("forge"), r.get("project"), (r.get("mr") or {}).get("iid")):
-            continue
+    for peer in _linked_peers(r, peers):
         try:
             other = live_worktree(peer)
         except Exception as e:  # noqa: BLE001 - fail closed on peer lookup failure
             return f"couldn't recheck linked workspace before re-review fix: {_failed_preflight_read(r, e)}"
-        if other is None or any(x.get("state") in ("working", "waiting") for x in other.get("agents") or []):
+        if other is None or _active_agents(other):
             return "another workspace has an active agent for this MR"
         if any(d.get("pending") for d in ws_state.load(peer["card"]).get("dispatches") or []):
             return "another workspace has a pending launch for this MR"
@@ -2035,8 +2086,7 @@ def _guard_steward_merge(r, sha):
 def _check_matching_peers(matching, by_id, *, merging, readying, goal_msg, check_holds=False):
     for peer in matching:
         fresh = by_id.get(peer["id"])
-        if (fresh is None or branch_changed(peer, fresh) or link_changed(peer, fresh)
-                or (fresh.get("comment") or "").strip() != (peer.get("comment") or "").strip()):
+        if _workspace_changed(peer, fresh):
             return goal_msg
         if merge_agent_blocks(fresh, peer):
             return "an agent started on a linked workspace"
@@ -2064,11 +2114,17 @@ def _resolve_peer_repo_project(r, w, repo_id, projects_by_repo, *, fetch_missing
     return True, projects_by_repo, None
 
 
-def _check_newly_linked_rows(r, rows, known_ids, repo_id, link_field, projects_by_repo, *,
-                             merging, readying, fetch_missing, agent_msg, missing_err):
+def _check_newly_linked_rows(r, rows, known_ids, repo_id, projects_by_repo, *,
+                             merging, readying, fetch_missing, agent_msg, missing_err, fallback_branch=None):
+    link_field = "linkedPR" if r.get("forge") == "github" else "linkedGitLabMR"
+    mr = r.get("mr") or {}
+    iid = str(mr.get("iid"))
+    source_branch = mr.get("source_branch")
+    if fallback_branch is not None and not source_branch:
+        source_branch = fallback_branch
     for w in rows:
-        same_link = str(greenlight.linked_number(w.get(link_field)) or "") == str((r.get("mr") or {}).get("iid"))
-        same_branch = (w.get("branch") or "").removeprefix("refs/heads/") == (r.get("mr") or {}).get("source_branch")
+        same_link = str(greenlight.linked_number(w.get(link_field)) or "") == iid
+        same_branch = (w.get("branch") or "").removeprefix("refs/heads/") == source_branch
         if w.get("worktreeId") in known_ids or not (same_link or same_branch):
             continue
         matched, projects_by_repo, err = _resolve_peer_repo_project(
@@ -2078,7 +2134,7 @@ def _check_newly_linked_rows(r, rows, known_ids, repo_id, link_field, projects_b
             return projects_by_repo, err
         if not matched:
             continue
-        if any(a.get("state") in ("working", "waiting") for a in w.get("agents") or []):
+        if _active_agents(w):
             return projects_by_repo, agent_msg
         goal = w.get("comment") or ""
         if merging and held(r, goal):
@@ -2089,42 +2145,37 @@ def _check_newly_linked_rows(r, rows, known_ids, repo_id, link_field, projects_b
 
 
 def _guard_initial_linked_peers(r, live, snapshot, peers, *, merging, readying):
-    matching = [r] + [
-        p for p in peers if p["id"] != r["id"]
-        and (p.get("forge"), p.get("project"), (p.get("mr") or {}).get("iid"))
-        == (r.get("forge"), r.get("project"), (r.get("mr") or {}).get("iid"))
-    ]
+    matching = [r, *_linked_peers(r, peers)]
     for peer in matching:
         try:
             fresh = live_worktree(peer, snapshot)
         except Exception as e:
-            return None, None, None, f"couldn't re-read merge goal: {str(e)[:100]}"
+            return None, None, f"couldn't re-read merge goal: {str(e)[:100]}"
         if fresh is None or branch_changed(peer, fresh) or link_changed(peer, fresh):
-            return None, None, None, "a linked workspace changed since the scan"
+            return None, None, "a linked workspace changed since the scan"
         if merge_agent_blocks(fresh, peer):
-            return None, None, None, "an agent is still working on a linked workspace"
+            return None, None, "an agent is still working on a linked workspace"
         if (fresh.get("comment") or "").strip() != (peer.get("comment") or "").strip():
-            return None, None, None, "a linked workspace goal changed since the scan"
+            return None, None, "a linked workspace goal changed since the scan"
         if merging and (held(peer) or held(peer, fresh.get("comment") or "")):
-            return None, None, None, "a linked workspace says hold now"
+            return None, None, "a linked workspace says hold now"
         if readying and (stay_draft(peer) or stay_draft(peer, fresh.get("comment") or "")):
-            return None, None, None, "a linked workspace says keep draft"
+            return None, None, "a linked workspace says keep draft"
     try:
         fresh_rows = greenlight.orca("worktree", "ps", "--limit", "10000")["worktrees"]
     except Exception as e:
-        return None, None, None, f"couldn't recheck linked workspaces: {str(e)[:100]}"
-    link_field = "linkedPR" if r.get("forge") == "github" else "linkedGitLabMR"
+        return None, None, f"couldn't recheck linked workspaces: {str(e)[:100]}"
     by_id = {w.get("worktreeId"): w for w in fresh_rows}
     if err := _check_matching_peers(matching, by_id, merging=merging, readying=readying,
                                     goal_msg="a linked workspace goal changed during final check"):
-        return None, None, None, err
+        return None, None, err
     projects_by_repo, err = _check_newly_linked_rows(
-        r, fresh_rows, {p["id"] for p in matching}, live.get("repoId"), link_field, None,
+        r, fresh_rows, {p["id"] for p in matching}, live.get("repoId"), None,
         merging=merging, readying=readying, fetch_missing=True,
         agent_msg="an agent is still working on a newly linked workspace",
         missing_err="couldn't identify a newly linked repository",
     )
-    return matching, link_field, projects_by_repo, err
+    return matching, projects_by_repo, err
 
 
 def _guard_merge_prechecks(r, sha, peers, *, merging, readying):
@@ -2169,8 +2220,7 @@ def _guard_post_forge_state(r, *, readying):
         latest_goal = live_worktree(r)
     except Exception as e:
         return f"couldn't re-read goal before forge action: {str(e)[:100]}"
-    if (latest_goal is None or branch_changed(r, latest_goal) or link_changed(r, latest_goal)
-            or (latest_goal.get("comment") or "").strip() != (r.get("comment") or "").strip()):
+    if _workspace_changed(r, latest_goal):
         return "goal changed since the scan"
     return None
 
@@ -2186,9 +2236,9 @@ def guard_merge(r, cmd, snapshot=None, peers=()):
     live, err = _guard_live_and_forge(r, snapshot, merging=merging, readying=readying)
     if err:
         return None, err
-    matching, link_field, projects_by_repo = [], "", None
+    matching, projects_by_repo = [], None
     if merging or readying:
-        matching, link_field, projects_by_repo, err = _guard_initial_linked_peers(r, live, snapshot, peers, merging=merging, readying=readying)
+        matching, projects_by_repo, err = _guard_initial_linked_peers(r, live, snapshot, peers, merging=merging, readying=readying)
         if err:
             return None, err
     if err := _guard_post_forge_state(r, readying=readying):
@@ -2203,7 +2253,7 @@ def guard_merge(r, cmd, snapshot=None, peers=()):
                                         goal_msg="a linked workspace goal changed during final check", check_holds=True):
             return None, err
         _, err = _check_newly_linked_rows(
-            r, final_rows, {p["id"] for p in matching}, live.get("repoId"), link_field, projects_by_repo,
+            r, final_rows, {p["id"] for p in matching}, live.get("repoId"), projects_by_repo,
             merging=merging, readying=readying, fetch_missing=False,
             agent_msg="an agent started on a newly linked workspace",
             missing_err="couldn't identify a newly linked repository after forge read",
@@ -2840,14 +2890,12 @@ def _check_dispatch_mr_and_peers(r, name, a, live, v, current, peers):
     if not (r.get("mr") or {}).get("iid"):
         return [], None
     supersede_peers: list[str] = []
-    for peer in peers:
-        if peer["id"] == r["id"] or (peer.get("forge"), peer.get("project"), (peer.get("mr") or {}).get("iid")) != (r.get("forge"), r.get("project"), r["mr"]["iid"]):
-            continue
+    for peer in _linked_peers(r, peers):
         try:
             other = live_worktree(peer)
         except Exception as e:
             return None, _dispatch_failure(r, name, f"couldn't recheck another workspace: {_failed_preflight_read(r, e)}")
-        if other is None or any(x.get("state") in ("working", "waiting") for x in other.get("agents") or []):
+        if other is None or _active_agents(other):
             return None, [f"left {name}: another workspace has an active agent for this MR"]
         peer_card = ws_state.load(peer["card"])
         if any(d.get("pending") for d in peer_card["dispatches"]):
@@ -2867,21 +2915,13 @@ def _check_dispatch_newly_linked(r, name, live):
         current_worktrees = greenlight.orca("worktree", "ps", "--limit", "10000")["worktrees"]
     except Exception as e:
         return _dispatch_failure(r, name, f"couldn't recheck linked workspaces: {_failed_preflight_read(r, e)}")
-    link_field = "linkedPR" if r.get("forge") == "github" else "linkedGitLabMR"
-    projects_by_repo = None
-    for w in current_worktrees:
-        same_link = str(greenlight.linked_number(w.get(link_field)) or "") == str(r["mr"]["iid"])
-        same_branch = (w.get("branch") or "").removeprefix("refs/heads/") == r["mr"].get("source_branch")
-        if w.get("worktreeId") == r["id"] or not (same_link or same_branch):
-            continue
-        matched, projects_by_repo, err = _resolve_peer_repo_project(
-            r, w, live.get("repoId"), projects_by_repo, fetch_missing=True,
-            missing_err=f"left {name}: couldn't identify linked repository",
-        )
-        if err:
-            return _dispatch_failure(r, name, err) if err.startswith("couldn't") else [err]
-        if matched and any(x.get("state") in ("working", "waiting") for x in w.get("agents") or []):
-            return [f"left {name}: a newly linked workspace has an active agent for this MR"]
+    _, err = _check_newly_linked_rows(
+        r, current_worktrees, {r["id"]}, live.get("repoId"), None, merging=False, readying=False, fetch_missing=True,
+        agent_msg=f"left {name}: a newly linked workspace has an active agent for this MR",
+        missing_err=f"left {name}: couldn't identify linked repository",
+    )
+    if err:
+        return _dispatch_failure(r, name, err) if err.startswith("couldn't") else [err]
     return None
 
 
@@ -3054,8 +3094,7 @@ def _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, r
         latest = live_worktree(r)
     except Exception as e:
         return _dispatch_failure(r, name, f"couldn't re-read goal before launch: {_failed_preflight_read(r, e)}")
-    if (latest is None or branch_changed(r, latest) or link_changed(r, latest)
-            or (latest.get("comment") or "").strip() != (r.get("comment") or "").strip()):
+    if _workspace_changed(r, latest):
         return [f"left {name}: workspace goal or link changed before launch"]
     if active_agent_blocks(latest, r, rate_limit_handoff):
         return [f"left {name}: an agent started before launch"]

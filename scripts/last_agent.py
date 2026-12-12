@@ -24,6 +24,8 @@ import re
 import time
 from pathlib import Path
 
+from _gl.tmux_screen import PathOwners
+
 HOME = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
 FILE = HOME / "last_agent.json"
 HARNESSES = ("claude", "codex", "opencode", "gemini", "pi", "agy")  # harness.H's names (tests/test_last_agent.py checks)
@@ -116,7 +118,7 @@ def note(seen, panes=(), force=False):
 
 def owner(cwd, paths):
     """The worktree (longest path) a folder is in, or None."""
-    return next((w for w in sorted(paths, key=len, reverse=True) if cwd == w or cwd.startswith(w.rstrip("/") + "/")), None)
+    return PathOwners.literal(paths).find(cwd)
 
 
 def cmd(pane):
@@ -151,9 +153,10 @@ def observe(agents, panes, is_agent):
             continue
         if h := harness_of((ag or {}).get("agentType") or (ag or {}).get("type")):
             seen[path] = (h, None, _used(ag, now))
-    paths, live = [p for p, _ in agents], dict[str, tuple]()
+    owners = PathOwners.literal(p for p, _ in agents) if panes else None
+    live: dict[str, tuple] = {}
     for p in panes:  # the newest pane still running Claude, per worktree
-        w = is_agent(p.get("title") or "") and cmd(p) in CMDS["claude"] and owner(p.get("cwd") or "", paths)
+        w = is_agent(p.get("title") or "") and cmd(p) in CMDS["claude"] and owners and owners.find(p.get("cwd") or "")
         at = int(p["at"]) * 1000 if str(p.get("at") or "").isdigit() else now
         if w and at >= live.get(w, ("", None, -1))[2]:
             live[w] = ("claude", p.get("session"), at)

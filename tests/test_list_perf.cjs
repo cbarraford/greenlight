@@ -83,6 +83,69 @@ const { launchBrowser, ENGINE } = require("./js_harness.cjs");
     await last.focus();
     await last.scrollIntoViewIfNeeded();
     assert.equal(await last.evaluate(e => document.activeElement === e && e.getBoundingClientRect().top < innerHeight), true);
+    assert.equal(await last.locator(".t b").textContent(), "Work 2");
+
+    // A thousand keyboard targets should not create a thousand sets of clocks and icons up front.
+    const initial = await page.evaluate(() => {
+      const main = document.querySelector("#main");
+      main.scrollTop = 0;
+      const pucks = Array.from({length: 1000}, (_, i) => ({
+        name: "repo-" + i, project: "example/app", path: "/w/" + i,
+        state: "working", step: "ci_green", steps: ["ci_green", "merge"], moves: [],
+        agent: {state: "working", type: "claude", since: 1700000000000},
+        mr: {iid: i + 1, ref: "!" + (i + 1), title: "Branch " + i, pipeline: "running", state: "opened"}
+      }));
+      let seq = 0;
+      window.refreshList = () => mc.update({ts: Date.now()/1000, rev: "big:" + ++seq, pucks: structuredClone(pucks)});
+      window.renameRow = i => { pucks[i].mr.title = "Updated " + i; refreshList() };
+      refreshList();
+      const rows = [...main.querySelectorAll("article.lrow")];
+      const target = rows[750];
+      return {count: rows.length, ready: rows.filter(row => row.querySelector(".lmain")).length,
+        label: target.getAttribute("aria-label"), keyboard: rows.every(row => row.tabIndex === 0)};
+    });
+    assert.equal(initial.count, 1000);
+    assert.ok(initial.ready > 0 && initial.ready < 80, "initial rendering is bounded by viewport size");
+    assert.ok(initial.keyboard);
+    assert.match(initial.label, /Branch 750/);
+    const deep = page.locator("article.lrow[data-name='repo-750']");
+    await page.evaluate(() => renameRow(750));
+    await deep.evaluate(el => el.scrollIntoView({block: "center"}));
+    await deep.locator(".t b").waitFor({state: "visible"});
+    assert.equal(await deep.locator(".t b").textContent(), "Updated 750");
+    // Focus must work before the asynchronous observer has a chance to run.
+    assert.deepEqual(await page.evaluate(() => {
+      const row = document.querySelector("article.lrow[data-name='repo-999']");
+      row.focus({preventScroll: true});
+      return [document.activeElement === row, row.querySelector(".t b")?.textContent];
+    }), [true, "Branch 999"]);
+    await page.evaluate(() => { setSearch("repo-750"); renameRow(500); setSearch("") });
+    const changed = page.locator("article.lrow[data-name='repo-500']");
+    await changed.focus();
+    assert.equal(await changed.locator(".t b").textContent(), "Updated 500");
+    await page.evaluate(() => { ui.listBy = "step"; renderMain(); setSearch("repo-500") });
+    assert.equal(await page.locator("article.lrow").count(), 1);
+    assert.equal(await changed.locator(".t b").textContent(), "Updated 500");
+    await changed.locator(".t b").hover();
+    assert.equal(await changed.evaluate(row => row.classList.contains("hl")), true);
+    await changed.locator(".lmeta").hover();
+    assert.equal(await changed.evaluate(row => row.classList.contains("hl")), true);
+    await page.locator("#q").hover();
+    assert.equal(await changed.evaluate(row => row.classList.contains("hl")), false);
+    await changed.locator(".t b").click();
+    assert.equal(await page.evaluate(() => ui.page.name), "repo-500");
+    // Content and focus survive the eager fallback in older web views.
+    assert.deepEqual(await page.evaluate(() => {
+      const observer = window.IntersectionObserver;
+      try {
+        window.IntersectionObserver = undefined;
+        setSearch(""); closePage();
+        const rows = document.querySelectorAll("article.lrow");
+        rows[999].focus({preventScroll:true});
+        return [rows.length, [...rows].every(row => !!row.firstChild), document.activeElement.dataset.name];
+      } finally { window.IntersectionObserver = observer }
+    }), [1000, true, "repo-999"]);
+    assert.deepEqual(errors, []);
   } finally {
     await browser.close();
   }

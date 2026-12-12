@@ -52,7 +52,7 @@ def main_of(path):
         p = Path(path).expanduser()
         if not p.is_dir():
             return None
-        repo = ade_common.git_info(str(p.resolve()))["repoId"]
+        _, repo = ade_common.git_roots(str(p.resolve()))
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
     return str(Path(repo).resolve()) if repo else None

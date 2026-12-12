@@ -152,6 +152,8 @@ body.gl-hidden *,body.paused *,.ws[data-offscreen] svg[data-icon="working"]{anim
 .skel{display:grid;padding:8px 0 0} .skel i,.skel b{display:block;height:12px;margin:8px 8px 8px 28px;border-radius:var(--r-xs);background:var(--fill)} .skel b{width:88px;margin:16px 8px 8px 8px}
 .skel i:nth-of-type(3n+1){width:62%} .skel i:nth-of-type(3n+2){width:48%} .skel i:nth-of-type(3n){width:56%}
 .nows{display:flex;flex-direction:column;align-items:flex-start;margin-top:16px;padding:0 8px 0 28px;color:var(--dim);font:400 var(--fs-lbl)/28px var(--font)}
+.nows .failed{display:flex;align-items:center;gap:var(--ds-space-4);color:var(--ds-status-crashed-fg);font:var(--ds-type-label)}
+.nows .reason{max-width:100%;overflow-wrap:anywhere;margin-block:var(--ds-space-4);font:var(--ds-type-caption)}
 .nows button{height:24px;margin-top:4px;padding:0 8px;border:0;border-radius:var(--r-sm);background:var(--fill);color:var(--fg);font:500 var(--fs-lbl)/16px var(--font)} .nows button:hover{background:var(--fill-h)}
 /* the head's refresh: busy while the trees are on their way */
 #shead .ib[aria-busy=true]{color:var(--faint)} #shead .ib[aria-busy=true] svg{animation:spin .9s linear infinite}
@@ -1490,7 +1492,10 @@ function newTab(ws = curWs || acct()?.dir || "", cmd, fresh, session){  // sessi
   mount(); show(tab, true);
 }
 function mkTab(ws, o = {}){
-  const r = el("div", "root"), tab = {key: ++tabSeq, r, ws, set: o.set ?? ++setSeq, focus: null, _panes: [], name: o.name || "", manual: !!o.manual, sig: o.sig || "", naming: false, used: 0, auto: o.auto, job: o.job, listed: !!o.listed};
+  // Only an open sibling can vouch for a missing path during a partial fetch.
+  // Once the last tab closes, a new session may reuse the path.
+  const seenHere = treesByPath.has(ws) || (treesIn && tabs.some(t => t.ws === ws && t.seenHere));
+  const r = el("div", "root"), tab = {key: ++tabSeq, r, ws, set: o.set ?? ++setSeq, focus: null, _panes: [], name: o.name || "", manual: !!o.manual, sig: o.sig || "", naming: false, used: 0, auto: o.auto, job: o.job, listed: !!o.listed, seenHere};
   tabs.push(tab); $("stage").append(r); return tab;
 }
 const divider = down => { const dv = el("div", "dv"); dv.setAttribute("role", "separator"); dv.setAttribute("aria-orientation", down ? "horizontal" : "vertical"); dv.onmousedown = e => drag(e, dv, down); return dv };
@@ -1552,7 +1557,7 @@ function drag(e, dv, down){
 // (trees' agentSessions: every session of ours with an agent's command running, by what runs, not a title a quit one leaves)
 // a worktree no trees have listed yet: its host's (a failed fetch) is unknown too; one listed before and gone from fresh trees
 // was deleted (a failed fetch marks its host's trees stale: listOk), its session goes
-const keeps = (p, end) => !end && !!p.keep && (!treesIn || !listOk || hostsPending || !treesSeen.has(p.tab.ws)
+const keeps = (p, end) => !end && !!p.keep && (!treesIn || !listOk || hostsPending || !p.tab.seenHere
   || trees.some(w => w.resume?.session === p.session || w.agentSessions?.includes(p.session)));
 function kill(p, end){ if (cm.on && cm.p === p) exitCopyMode(); clearTimeout(p.scanT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); pinged.delete(p.id); post({cmd: "close", id: p.id, session: p.session, ws: p.tab.ws, ...keeps(p, end) ? {keep: true} : {}}); panes.delete(p.id); if (p.tab._panes) { const pi = p.tab._panes.indexOf(p); if (pi >= 0) p.tab._panes.splice(pi, 1) } offscreen.unobserve(p.box.querySelector(".t")); p.t.dispose && p.t.dispose() }
 function closePane(p){
@@ -1566,11 +1571,13 @@ function closePane(p){
 // a workspace deleted outside this window (greenlight's cleanup, the ADE): once a complete listing (every host in, no failed fetch)
 // lacks a workspace a tab was listed under, its tabs close and their sessions end, as a delete from here does (op rm); left open,
 // a finished agent's tab rang "Needs you" for a workspace that's gone. A tab still working waits for the next listing.
-const listed = t => t.listed || treesSeen.has(t.ws);  // listed this run, or (the layout keeps it) before a restart
-function dropGone(){
-  if (!listOk || hostsPending) return;
-  const live = new Set(trees.map(w => w.path));
-  const gone = tabs.filter(t => t.ws && listed(t) && !live.has(t.ws) && !paneOf(t).some(p => p.st === "work"));
+const listed = t => t.listed || t.seenHere;  // the saved layout remembers listings across restarts
+function reconcileListedTabs(){
+  const complete = listOk && !hostsPending, gone = [];
+  for (const t of tabs) {
+    if (treesByPath.has(t.ws)) t.seenHere = true;
+    else if (complete && t.ws && listed(t) && !paneOf(t).some(p => p.st === "work")) gone.push(t);
+  }
   gone.forEach(t => closeTab(t, {end: true}));
   if (gone.length) save();
 }
@@ -2753,14 +2760,19 @@ const EDITOR = q.get("editor") || "Editor";  // the app's pick: Zed, Cursor or V
 const DLG_KEYS = "button:not(:disabled), textarea:not(:disabled), input:not(:disabled), select:not(:disabled), summary";  // what Tab reaches in a dialog
 let dlgClose = null, dlgAt = null;  // closes/resolves the active #dlg modal before another replaces it; dlgAt: the control in it that last had focus
 $("dlg").addEventListener("focusin", e => dlgAt = e.target);
-// a dialog that closes over the card or its menu gives the keys back there (what had them; the menu gone, its ▾; redrawn, the card), else to the terminal;
-// one that replaces another keeps where the first came from
+// A replacement dialog keeps the first one's opener. If a card menu closed, try its ▾, then the card itself.
 let dlgOrigin = null;
 const dlgFrom = () => { const a = document.activeElement, c = $("card");  // a dialog still open: this one replaces it
   return dlgOrigin = !$("dlg").hidden && dlgOrigin ? dlgOrigin : {a, at: a?.closest?.("#menu") ? "menu" : c.contains(a) ? "card" : ""} };
-const dlgBack = ({a, at}) => { const c = $("card"), ok = x => x?.isConnected && !x.disabled && seen(x);
-  const to = at && ok(a) ? a : at === "menu" && c.contains(menuBack) && ok(menuBack) ? menuBack : (at === "card" || c.contains(menuBack)) && at && !c.hidden && !cardHover ? c : null;
-  to?.focus(); if (!to || document.activeElement !== to) cur?.focus.t.focus() };
+const dlgBack = ({a, at}) => {
+  const c = $("card"), ok = x => x?.isConnected && !x.disabled && seen(x);
+  let to = null;
+  if ((at || a?.closest?.("#emptyWorkspaces")) && ok(a)) to = a;
+  else if (at === "menu" && c.contains(menuBack) && ok(menuBack)) to = menuBack;
+  else if (at && (at === "card" || c.contains(menuBack)) && !c.hidden && !cardHover) to = c;
+  to?.focus();
+  if (!to || document.activeElement !== to) cur?.focus.t.focus();
+};
 // a small modal: an icon, a title, some text (html) or risk rows, an optional checkbox → {checked}, null, or false (superseded)
 function ask({icon, title, text, note, rows = [], check, ok = "Close", danger, cancel = "Cancel", safe}){
   const from = dlgFrom(), prev = dlgClose; dlgClose = null; prev?.();
@@ -3073,7 +3085,7 @@ const acctHome = () => acct()?.dir || (typeof acctCfg.host === "string" && HOMES
 // (its main checkout, read by dash.py trees) can name its project too, so a teammate's clone lands in the same one. A window shows all,
 // or ONLY these ids ("" is No Man's Land: in no project). A window of one project is that project's account: its file's look, host and hosts.
 const NML = "No Man's Land";
-let listOk = true, hostsPending = false, stale = false, treesSeen = new Set();
+let listOk = true, hostsPending = false, stale = false;
 let projects = [], allP = [], treesIn = false;  // yours; yours merged with the repos' files (what everything else reads)
 const pid = n => "p" + n.toLowerCase().replace(/\W+/g, "_").slice(0, 40);
 const acct = () => activeOnly()?.length === 1 ? allP.find(p => p.id === activeOnly()[0]) : null;
@@ -3623,8 +3635,10 @@ function renderSide(){
     const b = el("div", `box s-${sk}` + (isShut("§" + sk) ? " shut" : "")); b.setAttribute("role", "group"); b.dataset.k = "box:" + sk; b.dataset.box = "1"; b._rows = rows.slice(); out.push(b);
   }
   if (treesIn && out.length === 1 && !visTrees().length) {
-    const e = el("div", "nows", "No workspaces yet"), b = Object.assign(el("button", "", "New workspace…"), {type: "button"});
-    e.dataset.k = "nows"; b.onclick = newWsDialog; e.append(b); out.push(e);
+    const panel = $("emptyWorkspaces") || el("div", "nows");
+    panel.id = "emptyWorkspaces"; panel.dataset.k = "nows";
+    showEmptyWorkspaces(panel, scanFailure());
+    out.push(panel);
   }
   const back = $("tree").contains(document.activeElement);  // a re-render keeps the keyboard where it was
   // Row handlers close over this render. Do not retain removed rows across refreshes.
@@ -3634,7 +3648,7 @@ function renderSide(){
   watchWorkingRows();
   const items = treeItems(), at = items.find(x => x.dataset.k === treeKey) || items.find(x => x.classList.contains("on")) || items[0];
   items.forEach(x => { const ti = x === at ? "0" : "-1"; if (x.getAttribute("tabindex") !== ti) x.setAttribute("tabindex", ti) });
-  if (back && at && document.activeElement !== at) at.focus({preventScroll: true});
+  if (back && at && document.activeElement !== at && !$("emptyWorkspaces")?.contains(document.activeElement)) at.focus({preventScroll: true});
   if (curWs !== lastScrollWs) { lastScrollWs = curWs; $("tree").querySelector(".ws.on")?.scrollIntoView({block: "nearest"}) }
   sideDrag?.paint();  // a drag under way: its rows stay lifted and aside
 }
@@ -4996,6 +5010,42 @@ $("stage").addEventListener("drop", e => { const fs = [...e.dataTransfer?.files 
 const FOOT = [["needs", "o", "Needs you", "need you"], ["crashed", "r", "Crashed"], ["raised", "y", "Your move"], ["working", "b", "Working"], ["queued", "dim", "Queued"],
   ["quiet", "p", "Waiting on others", "waiting"], ["done", "g", "Done"]];  // state, its tone, its label, the short one for a narrow window
 const scanFoot = {at: 0, scanned: 0, skew: 0, err: null, rescanning: false, rescanErr: null};  // at: when trees last came; skew: this Mac's clock less greenlight's host's
+function scanFailure(){
+  const {err, rescanErr} = scanFoot;
+  return err && rescanErr ? (rescanErr.ts > err.ts ? rescanErr : err) : err || rescanErr;
+}
+function requestScan(){
+  if (scanFoot.rescanning) return;
+  scanFoot.rescanning = true;
+  scanFoot.rescanErr = null;
+  post({cmd: "rescan"});
+  foot();
+}
+function showEmptyWorkspaces(panel, failure){
+  const busy = scanFoot.rescanning, failed = !trees.length && !busy && failure;
+  // Keep Create available during a refresh. A retry keeps its own focus until the result arrives.
+  const retrying = busy && (panel.dataset.mode === "failed" || panel.dataset.mode === "retrying");
+  const mode = retrying ? "retrying" : busy ? "busy" : failed ? "failed" : "empty";
+  const reason = failed && failure.msg || "";
+  if (panel.dataset.mode === mode && panel._reason === reason) return;
+  const focused = panel.contains(document.activeElement);
+  const button = retrying ? null : panel.querySelector("button") || el("button");  // a dialog may still have this opener
+  panel.dataset.mode = mode;
+  panel._reason = reason;
+  const label = el("span", failed ? "failed" : "");
+  label.setAttribute("role", "status");
+  if (failed) label.append(dsIcon("crashed", 12));
+  label.append(busy ? "Refreshing…" : failed ? "Scan failed" : "No workspaces yet");
+  panel.replaceChildren(label);
+  if (reason) panel.append(Object.assign(el("span", "reason"), {textContent: reason}));
+  if (button) {
+    button.textContent = failed ? "Retry" : "New workspace…";
+    button.type = "button"; button.onclick = failed ? requestScan : newWsDialog;
+    panel.append(button);
+  } else label.tabIndex = -1;
+  if (focused) (button || label).focus({preventScroll: true});
+}
+const footIcon = state => state === "raised" ? "your-move" : state === "quiet" ? "waiting" : state;
 function foot(list = UM.list){
   const f = $("bfoot"), fid = umFocusId(f), um = umMeters(list), S = scanFoot, live = S.at && Date.now() - S.at < 90e3, now = Date.now() / 1000 - S.skew, n = {};
   for (const w of trees) if (inView(w)) { const state = footState(w); if (state) n[state] = (n[state] || 0) + 1 }
@@ -5003,9 +5053,11 @@ function foot(list = UM.list){
   const hrs = S.scanned ? (now - S.scanned) / 3600 : NaN, sc = el("span", "scan" + (hrs > 2 ? " bad" : hrs > .75 ? " warn" : ""));
   sc.textContent = S.rescanning ? "Refreshing…" : !S.scanned ? "Not scanned yet" : `Scanned ${ago((S.scanned + S.skew) * 1000)}`;
   sc.title = "When greenlight last checked GitLab, GitHub and your workspaces. It rescans when Greenlight opens and on the scan interval in Settings.";
-  const rb = iconBtn("rescan" + (S.rescanning ? " on" : ""), I.refresh(13), "Refresh now (~40s)", () => { S.rescanning = true; S.rescanErr = null; post({cmd: "rescan"}); foot() }, "Refresh now");
+  const rb = iconBtn("rescan" + (S.rescanning ? " on" : ""), I.refresh(13), "Refresh now (~40s)", requestScan, "Refresh now");
   rb.disabled = S.rescanning;
-  const out = [st, sc, rb], se = S.err && S.rescanErr ? (S.rescanErr.ts > S.err.ts ? S.rescanErr : S.err) : S.err || S.rescanErr;  // whichever died last
+  const out = [st, sc, rb], se = scanFailure();
+  const empty = $("emptyWorkspaces");
+  if (empty) showEmptyWorkspaces(empty, se);  // a compact refresh can change the failure without changing rows
   if (se && !S.rescanning) {
     const sa = dur((se.ts + S.skew) * 1000), when = sa === "now" ? "just now" : `${sa} ago`, e = el("span", "scanerr");
     e.title = (S.scanned ? `The last scan stopped ${when}, so these facts are from the one before.` : `The scan stopped ${when}, so no workspaces have been scanned yet.`) + (se.fix ? `\nFix: ${se.fix}.` : "");
@@ -5014,7 +5066,7 @@ function foot(list = UM.list){
     out.push(e);
   }
   const kids = [...out, ...um ? [um] : []], counts = FOOT.filter(([k]) => n[k]).map(([k, tone, label, short]) => {
-    const s = el("button", `fst k-${tone}` + (["needs", "raised", "crashed"].includes(k) ? " ask" : ""), `${g16("hex")}${n[k]}<span class="lbl"> ${label.toLowerCase()}</span><span class="sh"> ${short || label.toLowerCase()}</span>`);
+    const s = el("button", `fst k-${tone}` + (["needs", "raised", "crashed"].includes(k) ? " ask" : ""), `${g16(footIcon(k))}${n[k]}<span class="lbl"> ${label.toLowerCase()}</span><span class="sh"> ${short || label.toLowerCase()}</span>`);
     Object.assign(s, {type: "button", title: label}); s.dataset.k = k; s.setAttribute("aria-label", `${label}: ${n[k]}`);
     s.setAttribute("aria-haspopup", "dialog"); s.setAttribute("aria-expanded", String(!!FS.pop && FS.at === k));
     // its own click closing it: the copy-mode selection again once the click has bubbled past ghostty-web's (which clears it after fsClose redrew it)
@@ -5070,7 +5122,7 @@ function fsFill(pop = FS.pop){
   if (sig === FS.sig) return;
   const [, tone, label] = f, at = pop.contains(document.activeElement) ? document.activeElement : null, atWs = at?.closest(".fsrow")?.dataset.ws, onUrl = !!at?.classList.contains("fsurl");
   FS.sig = sig; pop.setAttribute("aria-label", `${label}: ${ws.length} workspace${ws.length === 1 ? "" : "s"}`);
-  const head = umEl("div", `fshd k-${tone}`, dsIcon("hex", 16), umEl("b", "", label), umEl("span", "fsn", String(ws.length)));
+  const head = umEl("div", `fshd k-${tone}`, dsIcon(footIcon(FS.at), 16), umEl("b", "", label), umEl("span", "fsn", String(ws.length)));
   pop.replaceChildren(head, umEl("div", "fsrows", ...ws.map(fsRow)), umEl("div", "ufoot", "Click a workspace to open it."));
   if (at) ([...pop.querySelectorAll(".fsrow")].find(r => r.dataset.ws === atWs)?.querySelector(onUrl ? ".fsurl" : ".fsgo") || pop).focus({preventScroll: true});
 }
@@ -5269,7 +5321,9 @@ window.term = {
   only(o){ ONLY = Array.isArray(o) && o.length ? o : null; merge(); paint(); setTitle(); render(); save() },  // the app set this window's projects (the Command Palette's All projects / a project)
   slide: v => { slide = +v || 0 },
   rescanned: code => { scanFoot.rescanning = false;  // the footer's ↻ is done; the trees that follow carry the new scan time (or scan_error.json's why)
-    scanFoot.rescanErr = code === 255 ? {msg: "host unreachable", fix: "check SSH connection, then ↻", ts: Math.floor(Date.now() / 1000 - scanFoot.skew)} : null; foot() },
+    scanFoot.rescanErr = code === 255 ? {msg: "host unreachable", fix: "check SSH connection, then ↻",
+      ts: Math.floor(Date.now() / 1000 - scanFoot.skew), prevScanned: scanFoot.scanned} : null;
+    foot() },
   localName: v => { LOCALNAME = v || "Local"; render() },
   opens: (v, cut) => { if ((v === "basement") === document.body.classList.contains("noside")) toggleSide(cut === true || !onScreen) },  // Settings → Terminal → App opens to; a cut before the window shows (cut: the app has it out of sight)
   ws: (path, r) => { if (typeof path !== "string") return; openWs(path, r, true) },  // Greenlight's Basement button: its last agent (resumeWs), else that worktree's latest tab, or a new shell in it
@@ -5387,6 +5441,8 @@ window.term = {
     const rev = Number.isInteger(o?.rev) ? o.rev : null;
     const sameRev = !pendingWs && stale === (o?._stale === true) && rev !== null && rev === lastWsRev && treesIn && !o?.hostsPending && !hostsPending && !made.size && !o?.pane_events?.length && !o?.panes && (o?.listOk !== false) === listOk;
     Object.assign(scanFoot, {at: Date.now(), scanned: +o?.scanned || 0, err: o?.scan_error || null}, +o?.ts ? {skew: Date.now() / 1000 - o.ts} : {});
+    const lastError = scanFoot.rescanErr;
+    if (lastError && (scanFoot.err?.ts >= lastError.ts || scanFoot.scanned > lastError.prevScanned)) scanFoot.rescanErr = null;
     if (sameRev) {
       refreshing(false);
       let holdDropped = false;
@@ -5407,7 +5463,9 @@ window.term = {
       if (!firstHost.has(key)) firstHost.set(key, w._runHost);
       else if (firstHost.get(key) !== w._runHost) sharedBranches.add(key);
     }
-    if (Array.isArray(o?.agents) && o.agents[0]) defAgent = normAgent(o.agents[0]); treesIn = true; listOk = o?.listOk !== false; hostsPending = o?.hostsPending === true; trees.forEach(w => treesSeen.add(w.path)); refreshing(false); dropGone();
+    if (Array.isArray(o?.agents) && o.agents[0]) defAgent = normAgent(o.agents[0]);
+    treesIn = true; listOk = o?.listOk !== false; hostsPending = o?.hostsPending === true;
+    refreshing(false); reconcileListedTabs();
     const was = JSON.stringify(acctCfg); merge(); openWaiting(); firstShell();
     if (JSON.stringify(acctCfg) !== was) { paint(); save() }
     for (const ws of made.keys()) if (wsInfo(ws)) { made.delete(ws); reveal(ws); save() }  // its real row: maybe another section than the bare one

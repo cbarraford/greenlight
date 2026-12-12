@@ -87,12 +87,30 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         }
         check("perf: DashStreamState delta merges changed half, hydrates omitted thumbs, and preserves top-level pane_events", deltaOk)
 
+        var retake = st
+        _ = retake.apply(["kind": "delta", "seq": 4, "base_seq": 3, "ts": 115.0, "rev": 3,
+                          "usage": [["pct": 19]], "hostMetrics": NSNull()])
+        let restored = streamTreesToRetake(retake.lastBasement, fetched: true, fresh: true, listedAt: 114.0)
+        check("perf: restoring the sidebar on a board-only delta keeps clocks and meters current",
+              (st.lastBasement?["ts"] as? Double) == 110.0 && st.lastBasement?["hostMetrics"] != nil
+                && (restored?["ts"] as? Double) == 115.0 && restored?["hostMetrics"] == nil
+                && (restored?["usage"] as? [[String: Int]])?.first?["pct"] == 19
+                && (restored?["trees"] as? [[String: Any]])?.first?["path"] as? String == "/w/a")
+
         // Sequence gap on heartbeat or delta must trigger resyncNeeded
         let gapHb: [String: Any] = ["kind": "heartbeat", "seq": 9, "rev": "r2"]
         let gapDelta: [String: Any] = ["kind": "delta", "seq": 5, "base_seq": 4, "pucks": []]
         var gapOk = false
         if case .resyncNeeded = st.apply(gapHb), case .resyncNeeded = st.apply(gapDelta) { gapOk = true }
         check("perf: DashStreamState requests resync on heartbeat or delta sequence gap", gapOk)
+        var boundary = DashStreamState()
+        _ = boundary.apply(["kind": "full", "seq": Int.max, "pucks": []])
+        var boundaryOk = false
+        if case .resyncNeeded = boundary.apply(["kind": "heartbeat", "seq": 1]),
+           case .resyncNeeded = st.apply(["kind": "delta", "base_seq": 3, "seq": 7, "pucks": []]) {
+            boundaryOk = st.lastSeq == 3 && boundary.lastSeq == Int.max
+        }
+        check("perf: sequence overflow and a gap with a valid base do not advance the stream", boundaryOk)
 
         // Unknown thumbs_hash in delta must trigger resyncNeeded
         let missingHashDelta: [String: Any] = [
@@ -109,6 +127,24 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         check("perf: DashStreamState requests resync on unknown thumbs_hash", missingHashOk)
 
         // Legacy full frame (no `kind` / no `seq`) stays 100% backward compatible
+        // A bad delta can follow a good one inside the resync throttle. Neither half nor the cache may leak through.
+        var transaction = DashStreamState()
+        _ = transaction.apply(fullFrame)
+        var bad = missingHashDelta
+        bad["base_seq"] = 1
+        bad["seq"] = 2
+        bad["basement"] = ["trees": [], "marker": "untrusted"]
+        let partial = ["mr": ["verify": ["thumbs_hash": "partial", "thumbs": thumbsPayload]]] as [String: Any]
+        bad["pucks"] = [partial] + (bad["pucks"] as? [[String: Any]] ?? [])
+        var rejected = false
+        if case .resyncNeeded = transaction.apply(bad) { rejected = true }
+        var isolated = false
+        let retry: [String: Any] = ["kind": "delta", "base_seq": 1, "seq": 2,
+                                    "pucks": [["mr": ["verify": ["thumbs_hash": "partial"]]]]]
+        if case .resyncNeeded = transaction.apply(retry) { isolated = true }
+        check("perf: a rejected delta commits neither a sidebar nor a partial thumbnail cache",
+              rejected && isolated && transaction.lastSeq == 1 && transaction.lastBasement?["marker"] == nil)
+
         var legacy = DashStreamState()
         let legacyFrame: [String: Any] = [
             "ts": 200.0,
@@ -181,6 +217,13 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
             && streamApp.streamTreesAt > staleDate
         check("perf: App.dashFrame honors basement_error/missing basement without replaying events and delivers delta pane_events",
               afterErrAt == staleDate && afterHbErrAt == staleDate && afterDeltaErrAt == staleDate && replayedEvents.isEmpty && deltaDelivered)
+        streamApp.dashFrame(#"{"kind":"delta","seq":5,"base_seq":4,"rev":3,"basement_rev":2,"ts":120,"usage":[{"used":7}],"hostMetrics":null,"basement":{"ts":120,"trees":[{"path":"/w/b"}]}}"#, server: true)
+        check("perf: sidebar-only delta updates clocks and meters without rebuilding the board",
+              streamApp.dashSnapJSON == nil && streamApp.dashSnapObj?["ts"] as? Int == 120 &&
+              streamApp.dashSnapObj?["hostMetrics"] == nil &&
+              (streamApp.dashSnapObj?["usage"] as? [[String: Any]])?.first?["used"] as? Int == 7 &&
+              (streamApp.dashSnapObj?["pucks"] as? [[String: Any]])?.first?["name"] as? String == "ws-a" &&
+              (streamApp.serverTreesObj?["trees"] as? [[String: Any]])?.first?["path"] as? String == "/w/b")
 
         // A one-off trees fetch that failed (listOk false) or answered while the stream only heartbeats: the next frame that says
         // its listing is unchanged puts the stream's listing back, unless the fetch listed after that frame (a new worktree).
@@ -501,6 +544,16 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
             && treesCall(.visit, stale, now: now) == .fetch("stale")
             && treesCall(.visit, TreesHost(up: false, frameAt: .distantPast, fetchAt: ago(2)), now: now) == .skip("fresh")
         let first = TreesHost(up: true, frameAt: .distantPast, fetchAt: ago(5), listed: false)
+        var pending = first
+        pending.firstRequestPending = true
+        check("perf: startup ticks and visits share the pending first frame, while actions still refresh",
+              treesCall(.tick(every: 30), pending, now: now) == .skip("waiting")
+              && treesCall(.visit, pending, now: now) == .skip("waiting")
+              && treesCall(.action, pending, now: now) == .fetch("first"))
+        pending.firstRequestPending = false
+        check("perf: an unanswered first frame falls back on either host",
+              treesCall(.visit, pending, now: now) == .fetch("first")
+              && treesCall(.visit, TreesHost(up: false, frameAt: .distantPast, fetchAt: .distantPast, listed: false), now: now) == .fetch("first"))
         let firstOk = treesCall(.tick(every: 30), first, now: now) == .skip("waiting")
             && treesCall(.tick(every: .infinity), TreesHost(up: true, frameAt: .distantPast, fetchAt: ago(11), listed: false), now: now) == .fetch("first")
             && treesCall(.visit, first, now: now) == .fetch("first") && treesCall(.action, first, now: now) == .fetch("first")
@@ -573,6 +626,46 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
               && shownNoRetry && emptyRetry)
     }
 
+    do {
+        // Quiet heartbeats still allow a newly free slot to start the next page in order.
+        var queue = DashboardWork()
+        let a: [String: Any] = ["name": "ws-a", "path": "/w/a", "sig": "a1", "built": false, "suggestion": NSNull()]
+        let b: [String: Any] = ["name": "ws-b", "sig": "b1", "built": false, "suggestion": NSNull()]
+        queue.replaceRows([a, b, ["name": "done", "sig": "d", "built": false, "state": "done"],
+                           ["name": "unsafe name", "sig": "x", "built": false]])
+        let off = queue.startPages(limit: 0)
+        let first = queue.startPages(limit: 1)
+        let busy = queue.startPages(limit: 1)
+        queue.building.remove("ws-a")
+        let second = queue.startPages(limit: 2)
+        queue.building.remove("ws-b")
+        check("perf: page capacity, eligibility and signatures survive a quiet heartbeat",
+              off.isEmpty && first.first?.path == "/w/a" && first.count == 1 && busy.isEmpty
+                && second.map(\.name) == ["ws-b"] && queue.startPages(limit: 2).isEmpty)
+        let changed = queue.shouldPublish(parallel: 2, force: false)
+        let same = queue.shouldPublish(parallel: 2, force: false)
+        let ready = queue.shouldPublish(parallel: 2, force: true)
+        let resized = queue.shouldPublish(parallel: 1, force: false)
+        check("perf: only a changed queue or new web view needs another builds message", changed && !same && ready && resized)
+
+        let t = Date(timeIntervalSince1970: 1_000_000)
+        queue.suggesting.insert("ws-a")
+        let pending = queue.dueSuggestions(now: t, limit: 2)
+        queue.suggesting.remove("ws-a")
+        let next = queue.dueSuggestions(now: t, limit: 2)
+        let due = queue.dueSuggestions(now: t.addingTimeInterval(suggestRetrySecs), limit: 2)
+        check("perf: manual suggestions take capacity and retry clocks still advance",
+              pending == ["ws-b"] && next == ["ws-a"] && due == ["ws-a", "ws-b"])
+        var changedRow = b
+        changedRow["sig"] = "b2"
+        queue.replaceRows([changedRow])
+        let page = queue.startPages(limit: 1)
+        let newKey = queue.dueSuggestions(now: t)
+        queue.replaceRows([])
+        let cleared = queue.dueSuggestions(now: t.addingTimeInterval(suggestRetrySecs))
+        check("perf: a changed signature opens a new attempt, and an empty board clears pending work",
+              page.first?.signature == "b2" && newKey == ["ws-b"] && cleared.isEmpty)
+    }
     // 9. backgroundSuggest: written under suggest_key (else sig), only for a step a card would show
     do {
         let base: [String: Any] = ["name": "ws-a", "sig": "s1", "suggest_key": "k1", "suggestion": NSNull(), "state": "raised",

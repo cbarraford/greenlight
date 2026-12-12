@@ -141,6 +141,8 @@ def dispatch(b, *args):
         raise Usage(f"{noun} {verb} needs " + " and ".join(f"--{k} <value>" for k in missing))
     wid = str(f.get("worktree", "")).removeprefix("id:")
     if noun == "worktree" and verb in ("ps", "list"):
+        if f.get("display") and hasattr(b, "display_listing"):
+            return b.display_listing()
         return {"worktrees": b.worktrees()}
     if noun == "worktree" and verb == "show" and hasattr(b, "show"):
         return {"worktree": b.show(wid)}

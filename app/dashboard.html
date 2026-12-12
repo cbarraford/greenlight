@@ -751,7 +751,8 @@ body.gl-hidden *,body.paused *{animation-play-state:paused !important}
 .lmore{border:0;background:none;color:var(--accent-fg);font:inherit;font-size:var(--fs-2);font-weight:500}
 .lrow{display:grid;grid-template-columns:20px minmax(0,1fr) 160px 196px 200px 40px;gap:var(--sp-4);align-items:center;padding:var(--sp-2) var(--sp-3);border-radius:var(--r-1);border:1px solid transparent}
 /* Defer offscreen layout on long lists. Use the measured height after first paint. */
-.list.long article.lrow{content-visibility:auto;contain-intrinsic-block-size:auto var(--ds-space-64)}
+.list.long article.lrow:not(:empty){content-visibility:auto;contain-intrinsic-block-size:auto var(--ds-space-64)}
+.list.long article.lrow:empty{display:block;block-size:calc(var(--ds-space-64) + var(--ds-space-16) + var(--ds-space-2))}
 .lrow:hover,.lrow.hl{background:var(--fill)}
 .lrow.lhead{padding-block:0 var(--ds-space-4);border-radius:0;border-bottom-color:var(--ds-border-subtle);background:none;font-size:var(--fs-1);font-weight:500;color:var(--text3)}
 .lhex{width:20px;height:20px}
@@ -1741,8 +1742,18 @@ function widget(spec, small){
 /* ---------- hexes ---------- */
 /* greenlight asked about these workspaces (mc.bell's asked, from `greenlight.py ping --ws`): they read "Needs you", never shelved or folded into a step stack (on a shared MR, its stack carries the bell),
    until the question is answered, superseded or resolved. Applied to the whole snapshot so every view, count and page agrees. */
-function lift(p){
-  const q = (ui.bell.asked || []).find(q => arr(q.ws).includes(p.name) && askedHere(q, p));
+function questionsByWorkspace(asked){
+  const byName = new Map();
+  for (const q of asked) {
+    for (const name of arr(q.ws)) {
+      if (!byName.has(name)) byName.set(name, []);
+      byName.get(name).push(q);
+    }
+  }
+  return byName;
+}
+function lift(p, questions){
+  const q = questions.get(p.name)?.find(q => askedHere(q, p));
   return q ? Object.assign({}, p, {state: "needs", was: p.state, why: "greenlight asked: " + String(q.text).split("\n")[0], asked: q}) : p;
 }
 /* the ping's host is the puck's (a same-named twin on the other host isn't asked); a puck with no _runHost (one host's snapshot,
@@ -1753,7 +1764,8 @@ function askedHere(q, p){
 function relift(){
   if (!ui.raw) return;
   searchStale();  // after mc.steward / mc.fullsend change a puck in place
-  ui.snap = Object.assign({}, ui.raw, {pucks: ui.raw.pucks.map(lift)});
+  const questions = questionsByWorkspace(ui.bell.asked || []);
+  ui.snap = {...ui.raw, pucks: ui.raw.pucks.map(p => lift(p, questions))};
   const rm = new Map(), sm = new Map(), tm = new Map();
   for (const p of ui.raw.pucks) if (!rm.has(p.name)) rm.set(p.name, p);
   for (const p of ui.snap.pucks) if (!sm.has(p.name)) sm.set(p.name, p);
@@ -1806,9 +1818,20 @@ function isParked(p){ return p.name in ui.parking ? ui.parking[p.name] : !!p.hid
    Numbers and refs (!12, #7) never fuzz: "12" is not "13". A query that is a state's name ("crashed", the agents' chip) is that state, exactly.
    The index is built once per puck object (a snapshot brings new ones; searchStale() when one changes in place), the score once per puck
    per query, so typing re-ranks hundreds of workspaces without re-reading them. top: the match the view on screen shows first, Enter's. */
-const SEARCH = {q: null, terms: [], state: null, scores: new WeakMap(), index: new WeakMap(), top: null};
-function searchStale(){ SEARCH.index = new WeakMap(); SEARCH.q = null }  // a puck changed in place (steward, full send, a goal edit)
+const SEARCH = {input: null, q: "", terms: [], state: null, scores: new WeakMap(), index: new WeakMap(), top: null};
+function searchStale(){ SEARCH.index = new WeakMap(); SEARCH.input = null }  // a puck changed in place (steward, full send, a goal edit)
 const sWords = t => t.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+function prepareSearch(input){
+  const q = input.trim().toLowerCase();
+  SEARCH.input = input;
+  SEARCH.q = q;
+  SEARCH.terms = q.split(/\s+/).filter(Boolean).map(text => ({
+    text, initials: text.length >= 2 && /^\p{L}+$/u.test(text),
+    parts: sWords(text).map(part => ({part, edits: /\d/.test(part) ? 0 : part.length >= 7 ? 2 : part.length >= 4 ? 1 : 0}))
+  }));
+  SEARCH.state = ORDER.find(k => STATE[k].label.toLowerCase() === q) || null;
+  SEARCH.scores = new WeakMap();
+}
 function searchFields(p){  // [weight, fuzzy, text]: what a workspace is called, then what it's doing, then what it said
   const mr = p.mr || {}, a = p.agent || {}, life = p.life || {}, str = x => x == null || x === false ? "" : typeof x === "object" ? Object.values(x).filter(v => typeof v === "string" || typeof v === "number").join(" ") : String(x);
   const st = STATE[p.state], step = p.step && (STEP_NAMES[p.step] || "") + " " + String(p.step).replace(/_/g, " ");
@@ -1830,44 +1853,51 @@ function searchFields(p){  // [weight, fuzzy, text]: what a workspace is called,
   });
 }
 const AGENT_ALSO = {codex: "OpenAI GPT", agy: "Antigravity"};  // what else people call an agent, past its type (never HARNESS's "Claude Code": "code" is a typo of "codex")
-function editsWithin(a, b, max, prefix){  // optimal string alignment distance (a swap is one edit), or max + 1 once it can't come in under;
-  if (!prefix && Math.abs(a.length - b.length) > max) return max + 1;  // prefix: to b or any start of it, from one table
-  let pp = null, prev = Array.from({length: b.length + 1}, (_, j) => j);
+// Optimal string alignment against any prefix, allowing one edit for adjacent swaps.
+// A prefix outside the edit band can't match. Inspect at most 2 * max + 1 cells per
+// letter, even for an unbroken path or a long token pasted into the search field.
+function prefixEdits(a, b, max){
+  const width = Math.min(b.length, a.length + max), miss = max + 1;
+  if (width < a.length - max) return miss;
+  let pp = [], prev = [], cur = [], low = miss;
+  for (let j = 0; j <= width; j++) prev.push(j);
   for (let i = 1; i <= a.length; i++) {
-    const cur = [i]; let low = i;
-    for (let j = 1; j <= b.length; j++) {
+    const left = Math.max(1, i - max), right = Math.min(width, i + max);
+    cur[left - 1] = left === 1 ? i : miss;
+    cur[right + 1] = miss;
+    low = miss;
+    for (let j = left; j <= right; j++) {
       let v = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
-      if (pp && i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) v = Math.min(v, pp[j - 2] + 1);
-      cur.push(v); low = Math.min(low, v);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) v = Math.min(v, pp[j - 2] + 1);
+      cur[j] = v; low = Math.min(low, v);
     }
-    if (low > max) return max + 1;
-    pp = prev; prev = cur;
+    if (low > max) return miss;
+    const spare = pp; pp = prev; prev = cur; cur = spare;
   }
-  return prefix ? Math.min(...prev.slice(Math.max(1, a.length - max), a.length + max + 1)) : prev[b.length];
+  return low;
 }
-function wordScore(part, words, fuzzy){  // one alphanumeric piece of a query word against a field's words: 1 whole word … .45 two typos, 0 none
+function wordScore({part, edits}, words, fuzzy){  // one alphanumeric piece of a query word against a field's words
   let best = 0;
-  const max = !fuzzy || /\d/.test(part) ? 0 : part.length >= 7 ? 2 : part.length >= 4 ? 1 : 0;
+  const max = fuzzy ? edits : 0;
   for (const w of words) {
     if (w === part) return 1;
     if (w.startsWith(part)) best = Math.max(best, .9);
     else if (part.length >= 3 && w.includes(part)) best = Math.max(best, .7);
     else if (max && best < .65 && w[0] === part[0]) {  // a typo past the first letter, in the word or the start of a longer one ("serch" → "search", "dashbord" → "dashboards")
-      const d = editsWithin(part, w, max, true);
+      const d = prefixEdits(part, w, max);
       if (d <= max) best = Math.max(best, .65 - .1 * d);
     }
   }
   return best;
 }
-function termScore(term, f){  // a query word in one field, before its weight
+function termScore({text: term, initials, parts}, f){  // a query word in one field, before its weight
   let typed = 0;
   for (let at = f.t.indexOf(term); at >= 0 && typed < 1; at = f.t.indexOf(term, at + 1)) {  // as typed: a whole word, a word's start, or (3+ letters) inside one; its best place ("fix" in "prefix-fix" is a word)
     const pre = at === 0 || !/[\p{L}\p{N}]/u.test(f.t[at - 1]), end = at + term.length, post = end >= f.t.length || !/[\p{L}\p{N}]/u.test(f.t[end]);
     typed = Math.max(typed, pre && post ? 1 : pre ? .9 : term.length >= 3 ? .7 : 0);
   }
   if (typed) return typed;
-  if (f.initials && term.length >= 2 && /^\p{L}+$/u.test(term) && f.initials.startsWith(term)) return .6;  // "csf" → center-search-fuzzy
-  const parts = sWords(term);
+  if (initials && f.initials.startsWith(term)) return .6;  // "csf" → center-search-fuzzy
   if (!parts.length) return 0;
   let low = 1;
   for (const part of parts) {  // every piece of "fix-logn" lands in this field, a typo only where the field allows
@@ -1878,11 +1908,11 @@ function termScore(term, f){  // a query word in one field, before its weight
   return low * .95;
 }
 function searchScore(p){  // 0: no match; else higher is better. An empty query matches everything at 1
-  const q = ui.q.trim().toLowerCase();
-  if (q !== SEARCH.q) { SEARCH.q = q; SEARCH.terms = q.split(/\s+/).filter(Boolean); SEARCH.state = ORDER.find(k => STATE[k].label.toLowerCase() === q) || null; SEARCH.scores = new WeakMap() }
+  if (ui.q !== SEARCH.input) prepareSearch(ui.q);
   if (!SEARCH.terms.length) return 1;
   if (SEARCH.state) return p.state === SEARCH.state ? 1 : 0;  // the chip's "Crashed" lists the crashed, never a goal that says "crash"
-  if (SEARCH.scores.has(p)) return SEARCH.scores.get(p);
+  const score = SEARCH.scores.get(p);
+  if (score !== undefined) return score;
   let fs = SEARCH.index.get(p);
   if (!fs) { fs = searchFields(p); SEARCH.index.set(p, fs) }
   let total = 0;
@@ -1892,7 +1922,7 @@ function searchScore(p){  // 0: no match; else higher is better. An empty query 
     if (!best) { total = 0; break }
     total += best;
   }
-  if (total && SEARCH.terms.length > 1 && fs.some(f => f.t.includes(q))) total += 1;  // the words together, as typed
+  if (total && SEARCH.terms.length > 1 && fs.some(f => f.t.includes(SEARCH.q))) total += 1;  // the words together, as typed
   SEARCH.scores.set(p, total);
   return total;
 }
@@ -2350,10 +2380,10 @@ setInterval(() => {
 }, 1000);
 
 /* ---------- views ---------- */
-function counts(){
-  const n = {}; for (const p of shown()) n[p.state] = (n[p.state] || 0) + 1; return n;
+function counts(rows = shown()){
+  const n = {}; for (const p of rows) n[p.state] = (n[p.state] || 0) + 1; return n;
 }
-function topBar(){
+function topBar(fsAll){
   const bar = document.getElementById("bar");
   bar.style.display = !ui.page && !shows("hex") ? "none" : "";
   if (ui.page) {
@@ -2373,11 +2403,11 @@ function topBar(){
     return;
   }
   const n = ui.snap ? counts() : {}, live = !!ui.snap && ui.snap.pucks.length > 0;  // not live: nothing to switch or search; Chief starts the first task
-  for (const p of ui.snap ? fsPucks().filter(p => MINE.includes(p.state)) : []) n[p.state] = (n[p.state] || 0) + 1;  // Chief's workspaces that need you count too
+  for (const p of fsAll) if (MINE.includes(p.state)) n[p.state] = (n[p.state] || 0) + 1;  // Chief's workspaces that need you count too
   const att = (n.needs || 0) + (n.raised || 0) + (n.crashed || 0);
   const attn = att && `${att} need${att > 1 ? "" : "s"} attention`;
   const crashedOnly = !!(n.crashed && !n.needs);
-  const fsAll = fsPucks(), fsN = fsAll.length, fsW = fsAll.filter(fsNeeds).length;
+  const fsN = fsAll.length, fsW = fsAll.filter(fsNeeds).length;
   const dqN = dqCount();
   if (bar._mode !== "board" || !bar._board) {
     bar.replaceChildren();
@@ -2760,12 +2790,39 @@ function listAgent(p){
   const say = p.state === "queued" ? `Next: ${STEP_NAMES[p.step] || p.step}` : p.state === "done" ? "Done" : short(p.why || "Waiting on others", 60);
   return h("div", {class:"lag"}, sub(say));
 }
+// Delegate shared interactions once per list. Action buttons handle their own click
+// and stop propagation. Only the row itself handles Space and Enter.
+function workspaceList(){
+  const selector = "article.lrow[data-name]";
+  const highlight = e => {
+    const row = e.target.closest(selector);
+    if (row && !row.contains(e.relatedTarget)) hl(row.dataset.name, e.type === "mouseover");
+  };
+  return h("div", {class:"list", onmouseover:highlight, onmouseout:highlight,
+    onfocusin: e => { if (e.target.matches(selector)) fillListRow(e.target) },
+    onclick: e => { const row = e.target.closest(selector); if (row) openPage(row.dataset.name) },
+    onkeydown: e => {
+      if (e.target.matches(selector) && (e.key === "Enter" || e.key === " ")) {
+        e.preventDefault(); openPage(e.target.dataset.name);
+      }
+    }});
+}
+// Keep every workspace in the keyboard order. Expensive contents (signals, icons and clocks)
+// are built once, when a long list brings the row near the viewport or the user focuses it.
 function listRow(p){
-  const col = c(STATE[p.state].color), mr = p.mr || {}, {n, i} = stepsOf(p), mine = ["needs", "raised", "crashed"].includes(p.state);
-  const steps = p.steps || [], go = () => openPage(p.name);
-  return h("article", {class:"lrow" + (p.state === "needs" || asking(p) ? " needs" : "") + (inDock(p) ? " indock" : ""), "data-name": p.name, "data-dock": dockable(p), "data-host": p._runHost || null,
-      role:"button", tabindex:"0", onclick: go, onkeydown: e => e.target === e.currentTarget && (e.key === "Enter" || e.key === " ") && (e.preventDefault(), go()),
-      onmouseenter: () => hl(p.name, true), onmouseleave: () => hl(p.name, false)},
+  return h("article", {class:"lrow" + (p.state === "needs" || asking(p) ? " needs" : "") + (inDock(p) ? " indock" : ""),
+    "data-name": p.name, "data-dock": dockable(p), "data-host": p._runHost || null, role:"button", tabindex:"0"});
+}
+function fillListRow(row){
+  const p = row._pending;
+  if (!p) return;
+  row._pending = null;
+  row._observer?.unobserve(row);
+  row._observer = null;
+  row.removeAttribute("aria-label");
+  const col = c(STATE[p.state].color), mr = p.mr || {}, {n, i} = stepsOf(p), mine = MINE.includes(p.state);
+  const steps = p.steps || [];
+  row.append(
     s("svg", {class:"lhex", width:44, height:44, viewBox:"-22 -22 44 44", role:"img", "aria-label": STATE[p.state].label},
       s("polygon", {points: hpoly(20), fill: col, "fill-opacity": p.state === "quiet" || p.state === "done" ? .06 : .14, stroke: col, "stroke-width": 2.5})),
     h("div", {class:"lmain"},
@@ -2779,6 +2836,40 @@ function listRow(p){
     listSignals(p),
     listAgent(p),
     h("span", {class:"lage", style: mine ? `color:${ink("--orange")}` : null}, ago(p.agent.idle_h)));
+}
+function watchListRows(main){
+  return new IntersectionObserver(entries => {
+    for (const entry of entries) if (entry.isIntersecting && entry.target.isConnected) fillListRow(entry.target);
+  }, {root:main, rootMargin:"720px 0px"});
+}
+function prepareListRow(list, p, oldRows, eager){
+  const sig = listRowSig(p), cached = list._filtered.get(p);
+  let row = oldRows.get(sig);
+  if (!row && cached?._rowSig === sig && !cached.isConnected) row = cached;
+  if (row) {
+    oldRows.delete(sig);
+    dockable(p);  // drag actions always use this snapshot
+    if (!row.isConnected) {
+      row.classList.remove("hl");
+      const elapsed = row.querySelector("[data-since]");
+      if (elapsed) elapsed.textContent = clock(Number(elapsed.dataset.since) || null);
+    }
+  } else {
+    row = listRow(p);
+    row._rowSig = sig;
+    row._pending = p;
+  }
+  if (row._pending) {
+    row._pending = p;
+    if (eager || MINE.includes(p.state) || asking(p)) fillListRow(row);  // every action stays in the tab order
+    else if (!row._observer) {
+      row.setAttribute("aria-label", [STATE[p.state].label, mrTitle(p), p.name, p.mr?.ref, p.project, stepTag(p)].filter(Boolean).join(", "));
+      row._observer = list._observer;
+      row._observer.observe(row);
+    }
+  }
+  list._filtered.set(p, row);
+  return row;
 }
 /* the menu bar glance's filters beyond a single state (mc.glance): what needs you (needs or your move) and what's ready to merge */
 const LIST_GLANCE = {you: {label: "Needs you", glyph: "needs", keep: p => p.state === "needs" || p.state === "raised"},
@@ -2794,17 +2885,8 @@ function listRowSig(p){
     mrTitle(p), mr.iid, mr.ref, mr.author, mr.draft, mr.role, mr.pipeline, mr.conflicts,
     mr.threads, mr.approvals, mr.approvals_required]);
 }
-function renderList(main, live){
-  const all = shown(), n = counts(), by = LGROUP[ui.listBy] ? ui.listBy : "state";
-  const list = live || h("div", {class:"list"});
-  list.classList.toggle("narrow", main.offsetWidth < 1100);
-  list.classList.toggle("long", all.length > 80);
-  // Clearing a search can bring hundreds of rows back. Limit reuse to this list
-  // and let an obsolete snapshot's keys expire, even when a filter stays active.
-  const filtered = list._filtered ||= new WeakMap();
-  const oldRows = new Map([...list.querySelectorAll("article.lrow")].map(row => [row._rowSig, row]));
-  const next = [], summary = h("div", {class:"lsum"});
-  next.push(summary);
+function listSummary(all, by, count){
+  const n = counts(all), summary = h("div", {class:"lsum"});
   summary.append(
     h("div", {class:"lchips"}, (g => g ? [h("button", {class:"lchip", "aria-pressed":"true", title:"Show every workspace",
         onclick: () => { ui.listOnly = null; renderMain() }}, icon(g.glyph, 12, ""), g.label, h("b", {}, all.filter(g.keep).length))] : [])(LIST_GLANCE[ui.listOnly]),
@@ -2814,48 +2896,68 @@ function renderList(main, live){
       h("div", {class:"seg", role:"group", "aria-label":"Group by"}, [["state", "State"], ["project", "Project"], ["step", "Step"]].map(([k, t]) =>
         h("button", {"aria-pressed": String(by === k), onclick: () => { ui.listBy = k; localSet("listBy", k); renderMain() }}, t))),
       h("span", {id:"lshow"})));
-  next.push(h("div", {class:"lrow lhead", "aria-hidden":"true"}, h("span"), h("span", {}, "Merge request"), h("span", {}, "Lifecycle"), h("span", {}, "Signals"), h("span", {}, "Agent · next"), h("span", {style:"text-align:right"}, "Age")));
-  const ps = all.filter(p => matches(p) && listKeeps(p)).sort(byMatch), groups = new Map(), q = searching();  // a search: the best match's group first, and first in it
-  if (ps.length < all.length) summary.querySelector("#lshow").textContent = `${ps.length} of ${all.length}`;  // only when a filter hides some
-  if (by === "state" && !q) ORDER.forEach(k => groups.set(k, []));
-  for (const p of ps) { const k = LGROUP[by](p); groups.has(k) || groups.set(k, []); groups.get(k).push(p) }
-  for (const [k, rows] of groups) {
-    if (!rows.length) continue;
-    const st = by === "state" && STATE[k], fold = st && k === "done" && !ui.listOnly && !ui.showDone && !q;  // a search shows the done ones it finds
-    rows.sort((a, b) => byMatch(a, b) || ORDER.indexOf(a.state) - ORDER.indexOf(b.state) || asking(b) - asking(a) || (b.agent.idle_h || 0) - (a.agent.idle_h || 0));  // a blocked question first, as on the overview
-    next.push(h("h2", {class:"lsec"}, st ? stateGlyph(st) : null,
-      st ? st.label : k, h("b", {}, rows.length), h("span", {class:"rule"}),
-      !q && (fold || k === "done" && ui.showDone) ? h("button", {class:"lmore", onclick: () => { ui.showDone = !ui.showDone; renderMain() }}, fold ? "Show" : "Hide") : null));
-    if (!fold) for (const p of rows) {
-      const sig = listRowSig(p), cached = filtered.get(p);
-      let row = oldRows.get(sig);
-      if (!row && cached?._rowSig === sig && !cached.isConnected) row = cached;
-      if (row) {
-        oldRows.delete(sig);
-        dockable(p);  // refresh the drag target from the new snapshot
-        if (!row.isConnected) {
-          row.classList.remove("hl");
-          const elapsed = row.querySelector("[data-since]");
-          if (elapsed) elapsed.textContent = clock(Number(elapsed.dataset.since) || null);
-        }
-      } else row = listRow(p);
-      row._rowSig = sig;
-      filtered.set(p, row);
-      next.push(row);
-    }
-    if (q && !SEARCH.top) SEARCH.top = rows[0].name;  // Enter's: the first row, as sorted here
-  }
-  const chipHides = ui.listOnly ? all.filter(p => matches(p) && !listKeeps(p)).length : 0;
-  if (q) summary.querySelector("#lshow").replaceWith(searchNote(ps.length, listKeeps, [chipHides, `${chipHides} past the filter`, () => { ui.listOnly = null; renderMain() }]));  // the matches it found, and where the others are
-  if (!ps.length) next.push(h("div", {class:"empty", style:"position:static;padding:60px"}, h("b", {}, "Nothing matches")));
+  const label = summary.querySelector("#lshow");
+  if (searching()) {
+    const hidden = ui.listOnly ? all.filter(p => matches(p) && !listKeeps(p)).length : 0;
+    label.replaceWith(searchNote(count, listKeeps, [hidden, `${hidden} past the filter`, () => { ui.listOnly = null; renderMain() }]));
+  } else if (count < all.length) label.textContent = `${count} of ${all.length}`;
+  return summary;
+}
+function reconcileList(list, next){
   // Drop obsolete children first so a single changed row never moves all its siblings.
   const keep = new Set(next);
-  for (const el of [...list.children]) if (!keep.has(el)) el.remove();
+  for (const el of [...list.children]) if (!keep.has(el)) {
+    el._observer?.unobserve(el);
+    el._observer = null;
+    el.remove();
+  }
   let cursor = list.firstChild;
   for (const el of next) {
     if (el === cursor) cursor = cursor.nextSibling;
     else list.insertBefore(el, cursor);
   }
+}
+function longList(count){ return count > 80 }
+function renderList(main, live, all){
+  const by = LGROUP[ui.listBy] ? ui.listBy : "state";
+  const list = live || workspaceList();
+  list.classList.toggle("narrow", main.offsetWidth < 1100);
+  const long = longList(all.length);
+  list.classList.toggle("long", long);
+  // Clearing a search can bring hundreds of rows back. Limit reuse to this list
+  // and let an obsolete snapshot's keys expire, even when a filter stays active.
+  list._filtered ||= new WeakMap();
+  const defer = long && typeof IntersectionObserver === "function";
+  if (defer) list._observer ||= watchListRows(main);
+  // The shortest row is about 40px. Fill at least a viewport before the first observer callback.
+  const eager = defer ? Math.ceil(main.clientHeight / 40) + 2 : Infinity;
+  let position = 0;
+  const oldRows = new Map([...list.querySelectorAll("article.lrow")].map(row => [row._rowSig, row]));
+  // A live update to a row the user has already seen must paint immediately, wherever they scrolled.
+  const rendered = new Set();
+  for (const row of oldRows.values()) if (!row._pending) rendered.add(row.dataset.name);
+  const q = searching(), ps = all.filter(p => listKeeps(p) && (!q || matches(p)));
+  if (q) ps.sort(byMatch);  // the strongest match's group comes first
+  const next = [listSummary(all, by, ps.length)];
+  next.push(h("div", {class:"lrow lhead", "aria-hidden":"true"}, h("span"), h("span", {}, "Merge request"), h("span", {}, "Lifecycle"), h("span", {}, "Signals"), h("span", {}, "Agent · next"), h("span", {style:"text-align:right"}, "Age")));
+  const groups = new Map();
+  if (by === "state" && !q) ORDER.forEach(k => groups.set(k, []));
+  for (const p of ps) { const k = LGROUP[by](p); groups.has(k) || groups.set(k, []); groups.get(k).push(p) }
+  for (const [k, rows] of groups) {
+    if (!rows.length) continue;
+    const st = by === "state" && STATE[k], fold = st && k === "done" && !ui.listOnly && !ui.showDone && !q;  // a search shows the done ones it finds
+    rows.sort((a, b) => (q && byMatch(a, b)) || ORDER.indexOf(a.state) - ORDER.indexOf(b.state) || asking(b) - asking(a) || (b.agent.idle_h || 0) - (a.agent.idle_h || 0));  // a blocked question first, as on the overview
+    next.push(h("h2", {class:"lsec"}, st ? stateGlyph(st) : null,
+      st ? st.label : k, h("b", {}, rows.length), h("span", {class:"rule"}),
+      !q && (fold || k === "done" && ui.showDone) ? h("button", {class:"lmore", onclick: () => { ui.showDone = !ui.showDone; renderMain() }}, fold ? "Show" : "Hide") : null));
+    if (!fold) for (const p of rows) {
+      const lead = by === "state" && p === rows[0];  // keep the first item of each status section ready
+      next.push(prepareListRow(list, p, oldRows, position++ < eager || lead || rendered.has(p.name)));
+    }
+    if (q && !SEARCH.top) SEARCH.top = rows[0].name;  // Enter's: the first row, as sorted here
+  }
+  if (!ps.length) next.push(h("div", {class:"empty", style:"position:static;padding:60px"}, h("b", {}, "Nothing matches")));
+  reconcileList(list, next);
   if (!live) main.append(list);
 }
 /* ---------- Full send: workspaces handed to Chief, who drives each to merge on a strong model and stops only to ask ---------- */
@@ -2897,13 +2999,15 @@ function fsMergedToday(ps){
   const t = Date.now() / 1000 - 86400;
   return ps.reduce((n, p) => n + arr(p.activity).filter(e => e && e.kind === "merge" && e.ok !== false && num(e.ts) >= t).length, 0);
 }
-function renderFsBox(){  // the drop box left of the orb: at rest a way into the view; mid-drag, where a workspace goes to Chief
+function renderFsBox(ps = fsPucks()){
   let b = document.getElementById("fsbox");
   if (!b) { b = h("button", {type: "button", id: "fsbox", onclick: () => { if (!ui.drag) toView("fullsend") }}); document.body.append(b) }
-  const on = !!ui.snap && !ui.page && shows("hex") && ui.view !== "fullsend";
+  // Keep the idle list clear. The toolbar always opens Full send. A drag reveals the drop target.
+  const dr = ui.drag?.fs ? ui.drag : null;
+  const on = !!ui.snap && !ui.page && shows("hex") && ui.view !== "fullsend" && (!!dr || ps.length > 0);
   b.hidden = !on;
   if (!on) return;
-  const dr = ui.drag && ui.drag.fs ? ui.drag : null, ps = fsPucks(), merged = fsMergedToday(ps);
+  const merged = dr ? 0 : fsMergedToday(ps);
   const sig = dr ? "d:" + dr.it.name : `r:${ps.length}:${merged}`;
   if (b._sig === sig) return;
   b._sig = sig;
@@ -4877,7 +4981,7 @@ addEventListener("focus", () => {
   else if (n && document.activeElement === document.body && !ui.page && !inDialog()) ringBack(n, false);  // never scrolled: a click may be landing
 });
 const ringNow = () => navName(document.activeElement) || (document.activeElement === document.body && ringLater) || null;
-function renderMain(){
+function renderMain(hasFullSend = fsPucks().length > 0){
   const main = document.getElementById("main");
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
   const fe = document.activeElement, fid = document.hasFocus() && fe && main.contains(fe) && fe.id, fsel = fid && [fe.selectionStart, fe.selectionEnd];
@@ -4886,10 +4990,14 @@ function renderMain(){
   const fsv = main.querySelector(".fsv"), fsKeep = fsv && {tw: fsv.querySelector(".fstw")?.scrollTop || 0}, fsPb = fsv?.querySelector(".fspb:not([hidden])");  // Full send: its table and log, as .w-log
   if (fsPb) ui.fsPb = [fsv.dataset.k, fsPb.scrollTop];  // a folded log keeps the place it was folded at
   const prevCells = !ui.page && shows("hex") && ui.view === "overview" ? new Map([...main.querySelectorAll(".fieldwrap > .cell[data-name]")].map(el => [el.dataset.name, el])) : null;
-  const liveList = main.firstElementChild?.classList.contains("list") && ui.snap && !ui.page && shows("hex")
-    && ui.view !== "fullsend" && (ui.view === "list" || main.offsetWidth < 560) && shown().length ? main.firstElementChild : null;
+  const board = ui.snap && !ui.page && shows("hex") && ui.view !== "fullsend" ? shown() : [];
+  const liveList = board.length && main.firstElementChild?.classList.contains("list")
+    && (ui.view === "list" || main.offsetWidth < 560) ? main.firstElementChild : null;
   if (liveList) main.querySelector(":scope > .fsgap")?.remove();
-  else main.replaceChildren();
+  else {
+    main.firstElementChild?._observer?.disconnect();
+    main.replaceChildren();
+  }
   main.classList.remove("ov", "fsmode"); main.style.overflowY = ""; ui.dk = {}; SEARCH.top = null;  // each view names its first match
   document.body.classList.toggle("nohex", !shows("hex"));
   if (!ui.snap) { main.classList.add("ov"); const bad = CONN.failed, retrying = !bad && CONN.tries > 0;
@@ -4905,10 +5013,10 @@ function renderMain(){
   if (ui.page) renderPage(main);
   else if (!shows("hex")) { if (shows("agents")) main.append(agentsStrip()) }  // a view's own window; the hive stays in the main one
   else if (ui.view === "fullsend") renderFullSend(main);  // its own empty state; never the list's narrow fallback
-  else if (!shown().length) renderNone(main);  // one empty state for every view
-  else if (liveList || ui.view === "list" || main.clientWidth < 560) renderList(main, liveList);
+  else if (!board.length) renderNone(main);  // one empty state for every view
+  else if (liveList || ui.view === "list" || main.clientWidth < 560) renderList(main, liveList, board);
   else renderOverview(main, prevCells);
-  if (ui.snap && !ui.page && shows("hex") && ui.view !== "fullsend" && main.scrollHeight > main.clientHeight) main.append(h("div", {class: "fsgap", "aria-hidden": "true"}));  // scrolled to the end, nothing stays under the Full send box
+  if (hasFullSend && !ui.page && shows("hex") && ui.view !== "fullsend" && main.scrollHeight > main.clientHeight) main.append(h("div", {class: "fsgap", "aria-hidden": "true"}));  // scrolled to the end, nothing stays under the Full send box
   main.scrollTop = keep;
   const newAcards = main.querySelector(".acards");
   if (newAcards && keepAgents) newAcards.scrollTop = keepAgents;
@@ -4985,7 +5093,8 @@ function render(){
   kickSuggest(ui.answering); kickSuggest(ui.page && ui.page.name);
   const ae = document.activeElement, q = document.hasFocus() && ae && ["q", "areply", "preply", "aother"].includes(ae.id) && ae.id;
   const sel = q && [ae.selectionStart, ae.selectionEnd, ae.scrollTop];
-  topBar(); renderDock(true); renderPark(true); renderMain(); footer(); renderFsBox();  // the dock first: it sets the gutter the field is laid out in
+  const driving = ui.page ? [] : fsPucks();
+  topBar(driving); renderDock(true); renderPark(true); renderMain(driving.length > 0); footer(); renderFsBox(driving);
   syncToast();
   syncSheet();
   syncQueue();
@@ -5322,8 +5431,8 @@ addEventListener("pointermove", e => {
   if (hcPend) wantCard(hcPend.el, hcPend.p, aiming() ? HC.rest : (hcPend = null, HC.warm));  // still on course: wait for it to rest; off course: swap now
 }, {passive: true});
 const hexOn = n => document.querySelector(`.cell[data-dock="${CSS.escape(n)}"],.fp[data-dock="${CSS.escape(n)}"]`);  // a workspace's hex in the hive or a fan
-function dropGone(snap){  // a refresh without a workspace (merged, cleaned up): it leaves the selection, here and in the app
-  const live = new Set(snap.pucks.map(p => p.name)), gone = [...ui.picked].filter(n => !live.has(n));
+function dropGone(){  // a refresh without a workspace (merged, cleaned up): it leaves the selection, here and in the app
+  const live = ui.rawPuckMap, gone = [...ui.picked].filter(n => !live.has(n));
   if (!gone.length) return;
   ui.picked = new Set([...ui.picked].filter(n => live.has(n)));
   post({cmd: "unpick", gone});  // the app forgets just these (not a pick Chief made since), or a reload would light them again
@@ -5586,7 +5695,7 @@ function rescanFor(){  // one at a time (the app drops a second); none for a min
 function settle(snap){  // after mc.update: the hexes whose fresh state has landed come back
   const now = hostNow();
   for (const [n, a] of Object.entries(ui.acting)) {
-    const p = snap.pucks.find(x => x.name === n);
+    const p = ui.rawPuckMap.get(n);
     const fresh = (halves(snap).find(x => x.host === p?._runHost) || snap).scan_started ?? -Infinity;  // its own host's scan (another's says nothing about it); an older dash.py: only the finish time, which a scan begun before the reply also has
     if (a.done ? !p || p.sig !== a.sig || fresh >= a.done || now - a.done > ACT_SETTLE : Date.now() - a.at > ACT_LOST) delete ui.acting[n];
   }
@@ -6007,6 +6116,98 @@ addEventListener("keydown", e => {
 // locally so an optimistic reply cannot count as its own stream confirmation.
 const beforeEdit = new Map();
 function rememberRow(p){ if (p && !beforeEdit.has(p)) beforeEdit.set(p, {...p}) }
+function updateHostClocks(snap){
+  const recv = Date.now() / 1000;
+  if (snap.ts) ui.skew = recv - snap.ts;
+  if (snap.halves) {
+    const prevSkew = ui.hostSkew || {}, prevTs = ui.hostTs || {}, nextSkew = {}, nextTs = {};
+    for (const hf of snap.halves) {
+      if (!hf || !hf.host || !(hf.ts > 1e9)) continue;
+      nextTs[hf.host] = hf.ts;
+      nextSkew[hf.host] = hf.host === "local" ? 0
+        : Object.hasOwn(prevTs, hf.host) && prevTs[hf.host] === hf.ts && Object.hasOwn(prevSkew, hf.host)
+          ? prevSkew[hf.host] : recv - hf.ts;
+    }
+    ui.hostSkew = nextSkew; ui.hostTs = nextTs;
+  } else {
+    ui.hostSkew = {}; ui.hostTs = {};
+  }
+}
+function reconcilePending(snap){
+  for (const p of snap.pucks) {  // next steps written ahead (dash.py suggest's cache) for the puck's current state
+    const sg = ui.sug[p.name], k = skey(p), old = !p.suggestion && p.suggestion_stale;
+    if (p.suggestion && (!sg || sg.sig !== k || !sg.prompt || sg.stale)) { ui.sug[p.name] = {name: p.name, sig: k, ...p.suggestion}; relabelCard(p.name) }
+    else if (old && old.prompt && !(sg && sg.sig === k && !sg.stale && (sg.prompt || sg.error)) && !(sg && sg.stale && sg.prompt === old.prompt)) {
+      ui.sug[p.name] = {name: p.name, label: old.label, prompt: old.prompt, stale: true, ...(sg && sg.loading ? {loading: true, sig: sg.sig} : {})};  // the last step, greyed until the new one lands
+      relabelCard(p.name);
+    }
+  }
+  for (const p of snap.pucks) if (ui.parking[p.name] === !!p.hidden) delete ui.parking[p.name];  // the snapshot caught up
+  for (const n in ui.fsing) {  // full send too; a workspace gone takes its flag. By name, one in full send settles an on and none an off; per host, each twin its own
+    const ps = snap.pucks.filter(x => x.name === n && fsHold(x) !== undefined), at = ui.fsTwinOf[n]?.at;
+    if (!ps.length || (at ? ps.every(x => !!x.full_send === fsHold(x)) : ui.fsing[n] === ps.some(x => x.full_send))) { delete ui.fsing[n]; delete ui.fsTwinOf[n] }
+  }
+  if (ui.rescan && halves(snap).every(x => (x.host || "") in ui.rescan && (x.scanned || -1) !== ui.rescan[x.host || ""])) {  // every host's new scan landed (one not seen at the click waits for rescanned's grace)
+    ui.rescan = 0;
+    for (const [n, on] of Object.entries(ui.rescanPark || {})) if (ui.parking[n] === on) delete ui.parking[n];  // sent before it and no snapshot shows it: lost
+  }
+  if (ui.rescanErr && ((snap.scan_error && snap.scan_error.ts >= ui.rescanErr.ts) || snap.scanned > ui.rescanErr.prevScanned)) ui.rescanErr = null;
+  settle(snap);
+  for (const p of ui.snap.pucks.filter(p => p.agent.state === "waiting" && !ui.acting[p.name] && !ui.ask[p.name]).slice(0, 4)) {  // fetched as it starts waiting: the sheet opens on its options
+    askState(p);
+  }
+}
+function boardSignature(snap){
+  // rev = "<stream process>:<n>", bumped when the board changes (a string only: an older host's integer rev restarts at 1
+  // with its stream, so it can't stand for the board); halves: each host's own rev
+  const halvesRev = Array.isArray(snap.halves) && snap.halves.length > 0 && snap.halves.every(x => x && typeof x.rev === "string");
+  return typeof snap.rev === "string" && !snap.halves
+    ? `rev:${snap.rev}`
+    : halvesRev ? "halves:" + snap.halves.map(x => `${x.host || ""}:${x.rev}`).join(",")
+    : JSON.stringify({...snap, ts: 0, usage: null, halves: null, rev: 0});  // halves: a ts per frame, read by the footer only
+}
+function receiveBoard(snap, sameRows = false){
+  if (!snap || snap.error) return;
+  beforeEdit.clear();
+  clearTimeout(CONN.t); clearTimeout(CONN.t5); CONN.failed = CONN.refocus = false;
+  updateHostClocks(snap);
+  const hadSnap = !!ui.snap;
+  const prevAct = Object.keys(ui.acting).join(","), prevPark = Object.keys(ui.parking).join(","), prevPick = ui.picked.size, prevFs = Object.keys(ui.fsing).join(",");
+  const prevRescan = ui.rescan, prevRescanErr = ui.rescanErr;
+  const prevPagePuck = ui.page ? JSON.stringify(puckOf(ui.page.name) || null) : null;
+  ui.raw = snap;
+  // Compact ticks still settle actions, advance clocks and refresh meters.
+  // A bell change has already re-lifted the rows. Any local edit restores
+  // the authoritative rows first, which also rebuilds the search index.
+  if (sameRows && hadSnap) ui.snap = {...snap, pucks: ui.snap.pucks};
+  else relift();
+  dropGone();
+  reconcilePending(snap);
+  const nextSig = boardSignature(snap);
+  const stateChanged = !hadSnap || nextSig !== ui.lastSnapSig
+    || Object.keys(ui.acting).join(",") !== prevAct || Object.keys(ui.parking).join(",") !== prevPark || Object.keys(ui.fsing).join(",") !== prevFs
+    || ui.picked.size !== prevPick || ui.rescan !== prevRescan || ui.rescanErr !== prevRescanErr;
+  ui.lastSnapSig = nextSig;
+  if (ui.page) {
+    const pp = ui.rawPuckMap.get(ui.page.name), sg = sigOf(pp), fk = factsOf(pp);
+    // it moved: refresh facts + layout (only the facts moved, the MR, state, owner or agent's turn: the quick ask is a hit,
+    // no design). A designer still out (hung, or slow) never holds the facts back: the newer ask supersedes its reply, and
+    // dash.py lets the design finish into the cache for that ask's follow-up.
+    if (sg && (sg !== ui.page.sig || fk !== ui.page.fk) && (!ui.page.loading || ui.page.designing)) {
+      ui.page.sig = sg; ui.page.fk = fk; requestPage(false); outHead(); orphanCard(); return;
+    }
+    // Another workspace's tick mustn't tear down this page (e.g. its answer box) while this workspace didn't change.
+    if (hadSnap && (!stateChanged || (JSON.stringify(puckOf(ui.page.name) || null) === prevPagePuck
+        && Object.keys(ui.acting).join(",") === prevAct && ui.rescan === prevRescan && ui.rescanErr === prevRescanErr))) {
+      renderDock(true); renderPark(true); footer(); outHead(); return;
+    }
+  }
+  if (!stateChanged) {
+    if (ui.stage) document.getElementById("pg-" + cssId(ui.stage.name))?.classList.add("steady");
+    footer(); outHead(); return;
+  }
+  render(); outHead(); orphanCard();
+}
 window.mc = {
   paletteAction(id, arg){
     if (id === "view" && VIEWS.includes(arg)) { ui.page = null; ui.view = arg; localSet("view", arg); render(); return true }
@@ -6138,87 +6339,11 @@ window.mc = {
     for (const key of ["ts", "usage", "hostMetrics", "halves"]) {
       if (Object.hasOwn(meta, key)) snap[key] = meta[key]; else delete snap[key];
     }
-    if (beforeEdit.size) snap.pucks = snap.pucks.map(p => beforeEdit.get(p) || p);
-    mc.update(snap);
+    const sameRows = !beforeEdit.size;
+    if (!sameRows) snap.pucks = snap.pucks.map(p => beforeEdit.get(p) || p);
+    receiveBoard(snap, sameRows);
   },
-  update(snap){
-    if (!snap || snap.error) return;
-    beforeEdit.clear();
-    clearTimeout(CONN.t); clearTimeout(CONN.t5); CONN.failed = CONN.refocus = false;
-    const recv = Date.now() / 1000;
-    if (snap.ts) ui.skew = recv - snap.ts;
-    if (snap.halves) {
-      const prevSkew = ui.hostSkew || {}, prevTs = ui.hostTs || {}, nextSkew = {}, nextTs = {};
-      for (const hf of snap.halves) {
-        if (!hf || !hf.host || !(hf.ts > 1e9)) continue;
-        nextTs[hf.host] = hf.ts;
-        nextSkew[hf.host] = hf.host === "local" ? 0
-          : Object.hasOwn(prevTs, hf.host) && prevTs[hf.host] === hf.ts && Object.hasOwn(prevSkew, hf.host)
-            ? prevSkew[hf.host] : recv - hf.ts;
-      }
-      ui.hostSkew = nextSkew; ui.hostTs = nextTs;
-    } else {
-      ui.hostSkew = {}; ui.hostTs = {};
-    }
-    const hadSnap = !!ui.snap;
-    const prevAct = Object.keys(ui.acting).join(","), prevPark = Object.keys(ui.parking).join(","), prevPick = ui.picked.size, prevFs = Object.keys(ui.fsing).join(",");
-    const prevRescan = ui.rescan, prevRescanErr = ui.rescanErr;
-    const prevPagePuck = ui.page ? JSON.stringify(puckOf(ui.page.name) || null) : null;
-    ui.raw = snap;
-    relift(); dropGone(snap);
-    for (const p of snap.pucks) {  // next steps written ahead (dash.py suggest's cache) for the puck's current state
-      const sg = ui.sug[p.name], k = skey(p), old = !p.suggestion && p.suggestion_stale;
-      if (p.suggestion && (!sg || sg.sig !== k || !sg.prompt || sg.stale)) { ui.sug[p.name] = {name: p.name, sig: k, ...p.suggestion}; relabelCard(p.name) }
-      else if (old && old.prompt && !(sg && sg.sig === k && !sg.stale && (sg.prompt || sg.error)) && !(sg && sg.stale && sg.prompt === old.prompt)) {
-        ui.sug[p.name] = {name: p.name, label: old.label, prompt: old.prompt, stale: true, ...(sg && sg.loading ? {loading: true, sig: sg.sig} : {})};  // the last step, greyed until the new one lands
-        relabelCard(p.name);
-      }
-    }
-    for (const p of snap.pucks) if (ui.parking[p.name] === !!p.hidden) delete ui.parking[p.name];  // the snapshot caught up
-    for (const n in ui.fsing) {  // full send too; a workspace gone takes its flag. By name, one in full send settles an on and none an off; per host, each twin its own
-      const ps = snap.pucks.filter(x => x.name === n && fsHold(x) !== undefined), at = ui.fsTwinOf[n]?.at;
-      if (!ps.length || (at ? ps.every(x => !!x.full_send === fsHold(x)) : ui.fsing[n] === ps.some(x => x.full_send))) { delete ui.fsing[n]; delete ui.fsTwinOf[n] }
-    }
-    if (ui.rescan && halves(snap).every(x => (x.host || "") in ui.rescan && (x.scanned || -1) !== ui.rescan[x.host || ""])) {  // every host's new scan landed (one not seen at the click waits for rescanned's grace)
-      ui.rescan = 0;
-      for (const [n, on] of Object.entries(ui.rescanPark || {})) if (ui.parking[n] === on) delete ui.parking[n];  // sent before it and no snapshot shows it: lost
-    }
-    if (ui.rescanErr && ((snap.scan_error && snap.scan_error.ts >= ui.rescanErr.ts) || snap.scanned > ui.rescanErr.prevScanned)) ui.rescanErr = null;
-    settle(snap);
-    for (const p of ui.snap.pucks.filter(p => p.agent.state === "waiting" && !ui.acting[p.name] && !ui.ask[p.name]).slice(0, 4)) {  // fetched as it starts waiting: the sheet opens on its options
-      askState(p);
-    }
-    // rev = "<stream process>:<n>", bumped when the board changes (a string only: an older host's integer rev restarts at 1
-    // with its stream, so it can't stand for the board); halves: each host's own rev
-    const halvesRev = Array.isArray(snap.halves) && snap.halves.length > 0 && snap.halves.every(x => x && typeof x.rev === "string");
-    const nextSig = typeof snap.rev === "string" && !snap.halves
-      ? `rev:${snap.rev}`
-      : halvesRev ? "halves:" + snap.halves.map(x => `${x.host || ""}:${x.rev}`).join(",")
-      : JSON.stringify({...snap, ts: 0, usage: null, halves: null, rev: 0});  // halves: a ts per frame, read by the footer only
-    const stateChanged = !hadSnap || nextSig !== ui.lastSnapSig
-      || Object.keys(ui.acting).join(",") !== prevAct || Object.keys(ui.parking).join(",") !== prevPark || Object.keys(ui.fsing).join(",") !== prevFs
-      || ui.picked.size !== prevPick || ui.rescan !== prevRescan || ui.rescanErr !== prevRescanErr;
-    ui.lastSnapSig = nextSig;
-    if (ui.page) {
-      const pp = snap.pucks.find(x => x.name === ui.page.name), sg = sigOf(pp), fk = factsOf(pp);
-      // it moved: refresh facts + layout (only the facts moved, the MR, state, owner or agent's turn: the quick ask is a hit,
-      // no design). A designer still out (hung, or slow) never holds the facts back: the newer ask supersedes its reply, and
-      // dash.py lets the design finish into the cache for that ask's follow-up.
-      if (sg && (sg !== ui.page.sig || fk !== ui.page.fk) && (!ui.page.loading || ui.page.designing)) {
-        ui.page.sig = sg; ui.page.fk = fk; requestPage(false); outHead(); orphanCard(); return;
-      }
-      // Another workspace's tick mustn't tear down this page (e.g. its answer box) while this workspace didn't change.
-      if (hadSnap && (!stateChanged || (JSON.stringify(puckOf(ui.page.name) || null) === prevPagePuck
-          && Object.keys(ui.acting).join(",") === prevAct && ui.rescan === prevRescan && ui.rescanErr === prevRescanErr))) {
-        renderDock(true); renderPark(true); footer(); outHead(); return;
-      }
-    }
-    if (!stateChanged) {
-      if (ui.stage) document.getElementById("pg-" + cssId(ui.stage.name))?.classList.add("steady");
-      footer(); outHead(); return;
-    }
-    render(); outHead(); orphanCard();
-  },
+  update(snap){ receiveBoard(snap) },
   asked(r){
     const st = ui.ask[r.name]; if (!st) return;
     if (st.suggesting && !st.loading && !r.suggest && (r.error || r.kind === "prompt")) {  // the second ask: the reply suggestions, after the message already showed (a failed one keeps it)

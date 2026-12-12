@@ -47,10 +47,10 @@ with live native workspace state (`ade_basement.worktrees()`, agent state, secon
 Page layouts come from the configured LLM (harness.ask) picking widgets out of CATALOG; the page renders only known
 widgets, so a bad layout degrades to fewer cards, never to executed output.
 """
-import base64
 import calendar
 import contextlib
 import fcntl
+from functools import cached_property
 import hashlib
 import importlib
 import json
@@ -63,7 +63,6 @@ import sqlite3
 import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -143,7 +142,17 @@ import placement  # noqa: E402
 import trust  # noqa: E402
 import usage  # noqa: E402
 import ws_state  # noqa: E402
+from dashboard_stream import (  # noqa: E402
+    basement_digest as _basement_digest,  # noqa: F401
+    encode_delta_frame as _encode_delta_frame,
+    frame_digest as _frame_digest,  # noqa: F401
+    next_rev as _next_rev,
+    stream_state as _stream_state,
+)
 from _gl import state_io  # noqa: E402
+from _gl.state_io import write_json_atomic as _write_json  # noqa: E402
+import dashboard_thumbs  # noqa: E402
+from _gl.tmux_screen import PathOwners  # noqa: E402
 
 DASH = greenlight.STATE / "dash"
 NAME_RE = re.compile(r"^[\w.@+/-]{1,200}$")
@@ -151,10 +160,8 @@ SESSION_RE = re.compile(r"^mc-[\w-]{1,64}$")  # a Basement pane's tmux session (
 HIST_RE = re.compile(r"^- (\d{4}-\d\d-\d\d \d\d:\d\d) (.*)")
 
 _CACHE_LOCK = threading.Lock()
-_FRAME_TLS = threading.local()
 _LAST_JSON_CACHE: dict[str, tuple[tuple[int, ...], dict]] = {}
 _JSON_FILE_CACHE: dict[str, tuple[tuple[int, ...], str]] = {}
-_THUMB_CACHE: dict[str, tuple[tuple[int, ...], dict[str, str]]] = {}
 _CACHE_MAX = 256
 
 
@@ -163,7 +170,7 @@ def clear_caches():
     with _CACHE_LOCK:
         _LAST_JSON_CACHE.clear()
         _JSON_FILE_CACHE.clear()
-        _THUMB_CACHE.clear()
+    dashboard_thumbs.clear_cache()
 
 
 def _stat_key(p: Path) -> tuple[int, ...] | None:
@@ -268,6 +275,26 @@ WIDE = ("files", "list")
 PAGE_V = 2  # bump when the layout shape changes so cached pages are redesigned
 
 
+from dashboard_rows import (
+    AGENT_ADVICE as AGENT_ADVICE,
+    WorkspaceHosts,
+    _advice_me as _advice_me,
+    _normalize_row,
+    advice,
+    auto_parked,
+    held_row,
+    hidden_tree,
+    hold_reply as hold_reply,
+    live_asking,
+    live_rows,
+    live_stage,
+    live_state,
+    parked_by_hand,
+    progress,
+    scanned_reply,
+    state_of,
+    update_agent,
+)
 from prompt_store import (
     AUTO as AUTO,
     AUTO_HEAD as AUTO_HEAD,
@@ -289,6 +316,7 @@ from prompt_store import (
     block_of as block_of,
     filled_prompt as filled_prompt,
     full_send_ci as full_send_ci,
+    launch_choice,
     launch_flags as launch_flags,
     move_launch as move_launch,
     moves as moves,
@@ -725,15 +753,6 @@ def _forge_in_window(items, only=None):
     return kept, len(items) - len(kept)
 
 
-def live_state(scanned, ag, w):
-    """The live agent's state over the scan's, except a question the scan read (agent_overlay) while only the agent's own
-    background shells keep it "working" and the worktree hasn't printed since that row's read (its `out_at`, per row: a
-    `scan --workspace` keeps the file's ts). An answer, a new turn or any other output drops the hold until a scan reads it."""
-    s = ag.get("state", scanned.get("state"))
-    held = s == "working" and ag.get("shells") and scanned.get("state") == "waiting"
-    return "waiting" if held and scanned.get("out_at") is not None and w.get("lastOutputAt") == scanned["out_at"] else s
-
-
 def _scan_of(wid):
     """The last scan's row for worktree wid, or {}."""
     try:
@@ -744,69 +763,21 @@ def _scan_of(wid):
     return next((r for r in rows if isinstance(r, dict) and r.get("id") == wid), {}) if isinstance(rows, list) else {}
 
 
-def live_asking(row_agent, ag):
-    """The prompt the live agent is stopped on (ade_basement's `asking`) onto the row's agent; an answered one goes."""
-    if ag and ag.get("state") == "waiting" and isinstance(ag.get("asking"), dict):
-        row_agent["asking"] = ag["asking"]
-    elif not ag or ag.get("state") != "waiting" or ade.is_native():
-        row_agent.pop("asking", None)
-
-
-def hold_reply(row_agent, reply, ag):
-    """The scan's reply ask (greenlight.reply_ask: a turn that ended on a question for you) onto the row while the live agent
-    still sits on that same reply (only its own background shells may run: live_state holds those); it said more since, or
-    works again: the ask is gone."""
-    if reply and ag and (ag.get("state") == "done" or ag.get("shells")) and reply.get("said_h") == ade_common.said_hash(ag.get("said")):
-        row_agent.update(state="waiting", asking=reply)
-
-
-def held_row(r, reply, ag):
-    """r as snapshot() counts it once the scan's reply ask holds (hold_reply: the agent waits on its question). trees()
-    keeps its row's agent as the sidebar shows it, but counts the attempts and the advice on this one: a waiting agent's
-    newest dispatch is in progress, not failed (stage_attempts), so the Basement card's suggest_key is Center's."""
-    if not reply:
-        return r
-    agent = dict(r["agent"])
-    hold_reply(agent, reply, ag)
-    return r if agent == r["agent"] else {**r, "agent": agent}
-
-
-def state_of(r, blk=None):
-    """(state, why) from greenlight's next step plus the live agent and what I'm blocking."""
-    nxt, ag = r["next"], r["agent"]
-    if ag["state"] == "waiting":
-        is_trust = isinstance(ag.get("asking"), dict) and ag["asking"].get("kind") == "trust"
-        what = greenlight.prompt_text(ag)
-        lead = "agent is waiting on a trust prompt" if is_trust else "agent is waiting on your answer"
-        return "needs", f"{lead}: {what[:200]}" if what else lead
-    if r.get("local"):
-        return ("done" if nxt["step"] == "done" else "quiet"), nxt["action"]
-    if nxt["step"] == "error" or "logged out" in nxt.get("action", ""):
-        return "crashed", nxt.get("action", "")
-    if b := block_of(r, blk):
-        return "needs", f"You're blocking: {b['why']}"
-    if nxt["owner"] == "done" and (r.get("mr") or {}).get("state") == "merged":
-        return "done", "goal reached"  # merged, nothing left: the shelf, not a hex, even while an agent finishes its turn (cleanup waits on it)
-    if ag["state"] == "working" or nxt["owner"] in ("working", "ci"):
-        return "working", "agent working" if ag["state"] == "working" else "CI running"
-    if nxt["owner"] == "me":
-        return "raised", "your move"
-    if nxt["owner"] in ("greenlight", "agent"):
-        return "queued", "greenlight dispatches next"
-    if nxt["owner"] == "done":
-        return "done", "goal reached"
-    return "quiet", f"waiting on {nxt['owner']}"
-
-
-def _seed_display_mains(rows, cache):
+def _seed_display_mains(rows, cache, remotes=None):
     """A project's first row may be stale. Prefer real worktrees before caching its checklist."""
     pending: dict[str, list[dict]] = {}
     for r in rows:
         project = r.get("project")
-        if isinstance(project, str) and project and r.get("forge") and project not in cache and isinstance(r.get("path"), str):
+        if not isinstance(project, str) or not project or project in cache:
+            continue
+        if r.get("forge") and isinstance(r.get("path"), str):
             pending.setdefault(project, []).append(r)
+        elif "/" in project and not project.startswith(("/", "~")):
+            # Host placement also resolves org/repo names on older scans without
+            # a forge tag. Only a forge row can seed the fallback from a local path.
+            pending.setdefault(project, [])
     for project, candidates in pending.items():
-        if greenlight.repo_main(project):
+        if greenlight.repo_main(project, remotes=remotes) or not candidates:
             continue
         # A .git marker only prioritizes candidates. Git resolves the common checkout,
         # and lifecycle_doc still checks trust before reading any repository content.
@@ -827,304 +798,182 @@ def _display_stages(r, cache):
     return cache[project]
 
 
-def progress(r, stages=None):
-    """(fraction, steps, index). No MR yet sits on step 0 (`mr_open` is implement, push, open the MR); someone else's MR
-    has one step, your review; steps after `merge` are the lifecycle's own post-merge ones."""
-    if stages is None:
-        steps = greenlight.lifecycle(r["project"])[1] if r.get("forge") else []
-    else:
-        steps = [s["key"] for s in stages]
-    step = r["next"]["step"]
-    if (r.get("mr") or {}).get("role") == "review" or step == "review":
-        steps = ["review"]
-    if r["next"]["owner"] == "done" or step == "done":
-        return 1.0, steps, len(steps)
-    if step in steps:
-        return steps.index(step) / len(steps), steps, steps.index(step)
-    if steps and not r.get("mr") and step in ("freeform", "goal", "automation"):
-        i = steps.index("mr_open") if step == "freeform" and "mr_open" in steps else 0
-        return i / len(steps), steps, i
-    return None, steps, None
+def _listed_worktrees(call, frame):
+    flags = ["--display"] if frame is not None else []
+    listing = call("worktree", "ps", "--limit", "10000", *flags)
+    if frame is not None and isinstance(listing.get("panes"), list):
+        frame.listed_panes = listing["panes"]
+    return listing["worktrees"]
 
 
-def _advice_me(r):
-    nxt, mr, a = r["next"], r.get("mr") or {}, r["next"].get("action", "")
-    step, cmd = nxt["step"], nxt.get("cmd") or []
-    if "logged out" in a:
-        return "Log the agent back in in its terminal; greenlight re-dispatches once it's back."
-    if step == "error":
-        return "Usually a forge auth or network blip; the next scan retries. Open the workspace if it sticks."
-    if step == "goal":
-        return "Give it a goal (the workspace comment), or delete the workspace if it's stale."
-    if step == "automation":
-        return "Look over what the run left behind, then delete the workspace."
-    if step == "review":
-        if "re-review" in a:
-            return "Read the author's replies, then resolve your threads or follow up."
-        return f"CI {mr['pipeline']}, so read the diff, then approve or leave threads for what has to change." \
-            if mr.get("pipeline") not in (None, "success") else "Read the diff, then approve or leave threads for what has to change."
-    if "signoff" in cmd:
-        return f"Once it's true, sign off {step.replace('_', ' ')} in the chat; greenlight records it for this {'MR' if mr else 'branch'}."
-    if step == "ready":
-        return "If the reason to keep it a draft is gone, take it out of draft; otherwise leave it."
-    if step == "milestone":
-        return "Pick the release milestone on the MR yourself: two share the latest due date."
-    if step == "no_conflicts" and (phase := nxt.get("cascade")):
-        if phase == "cycle":
-            return "Break the stacked target-branch cycle by retargeting one MR/PR onto the default branch."
-        if phase == "rebase":
-            return "Confirm the rebase in chat when you're ready to reset existing human approvals or threads."
-        return "Confirm the retarget in chat to point this stacked MR/PR at its new base branch."
-    if step == "merge":
-        if "goal says hold" in a:
-            return "Merge from here when the hold is over, or take the hold out of the goal."
-        if "nobody else reviews" in a:
-            return "Read the diff yourself, then merge from here."
-        if "nothing blocks it" in a:
-            return "Nothing blocks it: merge from here when you're happy with it."
-        if "rebase" in a:
-            return "There's no real conflict: say yes to a rebase in the chat and greenlight runs it."
-        if "branch protection" in a:
-            return "Open the PR and find which protection rule isn't met (a required check or review)."
-        if a.startswith("mergeable into"):
-            return f"Merge it into {mr.get('target_branch') or 'its base'} yourself, or retarget it at the default branch."
-        return "Open the MR to see why the forge won't merge it."
-    return None
-
-
-AGENT_ADVICE = {"ci_green": "No agent is on it: run Fix CI.", "no_conflicts": "No agent is on it: run Fix conflicts.",
-                "threads": "No agent is on it: run Resolve threads.", "freeform": "No agent is running: start one on the goal."}
-
-
-def advice(r, attempts=None):
-    """One sentence on what to do, when you're the blocker or the step is an agent's and none is on it. None: no rule
-    covers it (your own steps, mostly), so `suggest` writes one; "" for pucks that don't get advice at all."""
-    nxt, ag = r["next"], r.get("agent") or {}
-    if ag.get("state") == "waiting":
-        if isinstance(ag.get("asking"), dict) and ag["asking"].get("kind") == "trust":
-            return "Confirm or decline the trust prompt in the workspace."
-        return "Answer it from here, or open the workspace if it needs more than a reply."
-    if attempts and attempts.get("stuck") and ag.get("state") != "working":
-        if local := attempts.get("local"):
-            return f"A prior attempt left local work ({ws_state.local_summary(local)}) without advancing this stage — inspect the workspace or push before retrying."
-        return f"A prior attempt failed without moving this stage ({attempts['reason'].lower()}) — ask Chief or inspect the last run before retrying."
-    if nxt["owner"] == "me":
-        return _advice_me(r)
-    if nxt["owner"] == "agent" and ag.get("state") != "working":  # owner is the scan's; the agent state is live
-        return AGENT_ADVICE.get(nxt["step"])
-    return ""
-
-
-def live_agents():
+def live_agents(*, frame=None):
     out = {}
-    for w in greenlight.orca("worktree", "ps", "--limit", "10000")["worktrees"]:
+    for w in _listed_worktrees(greenlight.orca, frame):
         out[w["worktreeId"]] = (w, greenlight.primary_agent(w.get("agents")))
     return out
 
 
-def hidden_tree(w, row=None):
-    """A scratch checkout (an agent's /tmp scratchpad, a tool's ~/.cache tree) with no goal, agent or MR: listed by git,
-    shown nowhere (ade_common.hidden_scratch). row: its scan row, whose MR or goal (a backfill) keeps it. The comment counts
-    as the scan reads it: an old "dispatched <date>" status line is no goal (greenlight.goal_with_backfill)."""
-    c = (w.get("comment") or "").strip()
-    goal = (row or {}).get("goal") or ("" if greenlight.STATUS_LINE_RE.search(c) else c)
-    return ade_common.hidden_scratch(w.get("path"), goal=goal, agents=w.get("agents"),
-                                     mr=(row or {}).get("mr"), main=bool(w.get("isMainWorktree")))
+class DisplayFrame:
+    """Read-only inputs shared for one dashboard refresh. A new frame sees new files.
+
+    The two views have different row sets, agent overlays and ordering. Keep their
+    mutable rows separate even when both are derived from the same scan.
+    """
+
+    def __init__(self):
+        self.cards = ws_state.CardSnapshot()
+        self.local_work: dict = {}
+        self.checklists: dict = {}
+        self.remotes: dict[str, str] = {}
+        self.suggestions: dict[str, dict] = {}
+        self.previous: dict[str, dict] = {}
+        self.bases: dict | None = None
+        self.listed_panes: list[dict] | None = None
+
+    @cached_property
+    def thumbnails(self):
+        return dashboard_thumbs.Thumbnails(greenlight.STATE / "verify")
+
+    @cached_property
+    def scan(self):
+        return _load_last_json(copy_data=False)
+
+    @cached_property
+    def has_pages(self):
+        return os.path.isdir(DASH / "pages")
+
+    @cached_property
+    def has_suggestions(self):
+        return os.path.isdir(DASH / "suggest")
+
+    @cached_property
+    def blocks(self):
+        return blocking.cached()
+
+    @cached_property
+    def auto(self):
+        return autorun()
+
+    @cached_property
+    def tmux(self):
+        try:
+            ab = importlib.import_module("ade_basement")
+            listing = self.listed_panes if self.listed_panes is not None else ab.panes(cmd=True)
+            return listing, ab.state, True
+        except Exception:  # no tmux, or no server yet: nothing to attach to
+            return [], None, False
+
+    def card(self, row, name):
+        return self.cards.load(row["card"]) if row.get("card") else ws_state.blank(name)
 
 
-def live_rows(rows, live):
-    """The scan's rows joined with a live `worktree ps`: workspaces deleted since the scan dropped, and ones it hasn't seen added
-    as goal-only rows: ones created since the scan (a workspace
-    `ade worktree create` just started shows up at once, not at the next scan). Each row gets `repo`, the ADE's repo name: what
-    a window's projects are made of."""
-    bases = greenlight.base_branches([w for w, _ in live.values()])
-    rows = [r for r in rows if r["id"] in live and not greenlight.on_base(live[r["id"]][0], bases)  # a scan from before on_base
-            and not hidden_tree(live[r["id"]][0], r)]  # a scan from before scratch_row
-    known = {r["id"] for r in rows}
-    for wid, (w, ag) in live.items():  # with an agent or a goal
-        if wid in known or w.get("isMainWorktree") or w.get("isArchived") or not w.get("branch") or greenlight.on_base(w, bases) \
-                or not (w.get("agents") or w.get("comment")) or hidden_tree(w):  # the scan dropped it (scratch_row)
-            continue
-        rows.append({"id": wid, "name": w["displayName"], "path": w["path"], "project": w.get("repo") or "",
-                     "goal": (w.get("comment") or "").strip(), "mr": None,
-                     "next": {"step": "freeform", "owner": "parked","action": "no lifecycle: goal only"},
-                     "agent": {"state": "none", "type": None, "last": ""}})
-    for r in rows:
-        w = live[r["id"]][0]
-        r["repo"] = w.get("repo") or ""
-        if not (isinstance(r.get("path"), str) and r["path"]):  # a corrupt scan row: the live worktree knows where it is
-            r["path"] = w["path"]
-    return rows
-
-
-def _normalize_row(r):
-    """Ensure a scan row's agent/next dicts exist with safe defaults (handles corrupt/partial last.json rows)."""
-    if not isinstance(r.get("project"), str):
-        r["project"] = ""  # progress(), moves() and the sign-off move read r["project"] once a row has a forge or an MR
-    ag = r.get("agent")
-    r["agent"] = ag if isinstance(ag, dict) else {"state": "none", "type": None, "last": ""}
-    r["agent"].setdefault("state", "none")
-    r["agent"].setdefault("type", None)
-    last = r["agent"].get("last")
-    r["agent"]["last"] = last if isinstance(last, str) else ""
-    nx = r.get("next")
-    r["next"] = nx if isinstance(nx, dict) else {"step": "freeform", "owner": "parked", "action": ""}
-    r["next"].setdefault("step", "freeform")
-    r["next"].setdefault("owner", "parked")
-    action = r["next"].get("action")
-    r["next"]["action"] = action if isinstance(action, str) else ""
-    return r
-
-
-def parked_by_hand(w, r):
-    """A "(parked)" in the live goal (not last.json's: a park from the dock shows before the next scan)."""
-    return bool(greenlight.PARKED_RE.search(w.get("comment") or "") and (r.get("mr") or {}).get("state") not in ("merged", "closed"))
-
-
-def auto_parked(r, card):
-    """Parked while it waits (on another MR, or a pause in its goal), back on the floor when the wait ends. Never one
-    that needs you: an agent waiting at a prompt or a steward drift pause stays out where you can see it."""
-    nxt = r.get("next") or {}
-    if (r.get("agent") or {}).get("state") == "waiting" or card.get("steward_drift"):
-        return False
-    return bool(nxt.get("auto") or nxt.get("owner") == "dependency")
-
-
-def _current_shared() -> dict | None:
-    return getattr(_FRAME_TLS, "shared", None)
-
-
-@contextlib.contextmanager
-def _shared_frame_ctx(shared: dict):
-    prev = getattr(_FRAME_TLS, "shared", None)
-    _FRAME_TLS.shared = shared
+def snapshot(full=False, live=None, *, only_name=None, frame=None):  # full: the agent's whole last message (pages); the 5s stream keeps the tail. live: live_agents()
+    frame = frame or DisplayFrame()
     try:
-        yield shared
-    finally:
-        _FRAME_TLS.shared = prev
-
-
-def snapshot(full=False, live=None, *, only_name=None):  # full: the agent's whole last message (pages); the 5s stream keeps the tail. live: live_agents()
-    try:
-        snap = _load_last_json(copy_data=True)
+        snap = _clone_last_json(frame.scan)
     except FileNotFoundError:
         if err := scan_error(0):
             hm = host_metrics_now()
             return {"ts": int(time.time()), "scanned": 0, "scan_started": None, "pucks": [], "trees": [], "usage": usage_now(),
                     **({"hostMetrics": hm} if hm else {}), "scan_error": err}
         raise
-    _shared = _current_shared()
-    live = live_agents() if live is None else live
+    live = live_agents(frame=frame) if live is None else live
     now = time.time() * 1000
     # Keep the full identity set for duplicate card keys and nested tmux ownership.
     # A page/suggestion only needs the requested name (including all its twins).
-    fleet = ws_state.keyed(live_rows(snap["rows"], live), migrate=False)
+    frame.bases = greenlight.base_branches([w for w, _ in live.values()])
+    fleet = frame.cards.keyed(live_rows(snap["rows"], live, bases=frame.bases))
     rows = fleet if only_name is None else [r for r in fleet if r["name"] == only_name]
-    pucks, blk = [], blocking.cached()
     members = fullsend.members()
-    checklists = _shared.setdefault("checklists", {}) if _shared is not None else {}
     wanted = {r["project"] for r in rows if isinstance(r.get("project"), str)}
-    _seed_display_mains((r for r in fleet if isinstance(r.get("project"), str) and r["project"] in wanted), checklists)
-    local_cache = _shared["local_work"] if isinstance(_shared, dict) and "local_work" in _shared else {}
-    ms = placement.machines()
-    home = placement.expected(ms)  # where the agents belong: a workspace elsewhere is flagged `away` (#160)
-    main_paths: dict[str, str] = {}
-    for w, _ in live.values():
-        if w.get("isMainWorktree") and (p := w.get("path")) and (repo := w.get("repo")):
-            main_paths[repo] = p
-            main_paths.setdefault(repo.rsplit("/", 1)[-1], p)
-    repo_targets: dict[tuple[str, str], str] = {}
+    _seed_display_mains((r for r in fleet if isinstance(r.get("project"), str) and r["project"] in wanted), frame.checklists, frame.remotes)
+    hosts = WorkspaceHosts(live)
+    pucks = []
+    failed = None
     for r in rows:
         w, ag = live[r["id"]]
         _normalize_row(r)
-        card = ws_state.load(r["card"]) if r.get("card") else ws_state.blank(r["name"])
-        repo = r.get("project") or w.get("repo") or ""
-        w_repo = w.get("repo") or ""
-        mpath = main_paths.get(w_repo) or main_paths.get(repo) or main_paths.get(repo.rsplit("/", 1)[-1]) or ""
-        key = (repo, mpath)
-        if repo and key not in repo_targets:
-            repo_targets[key] = greenlight.resolve_repo_host(repo, path=mpath or None, check_mac=False)["target"]
-        repo_target = repo_targets.get(key, "server")
-        reply = r["agent"].get("asking") if (r["agent"].get("asking") or {}).get("kind") == "reply" else None  # the scan's reply ask
-        if ag:
-            r["agent"].update(state=live_state(r["agent"], ag, w), type=greenlight.canonical_agent(ag.get("agentType")) or r["agent"]["type"],
-                              last=(ag.get("lastAssistantMessage") or ag.get("said") or r["agent"]["last"] or "")[-(20000 if full else 400):],
-                              task=(ag.get("taskTitle") or ag.get("prompt") or "")[:160], tool=ag.get("toolName") or "",
-                              input=(ag.get("toolInput") or "")[:160], since=ag.get("stateStartedAt"),
-                              run_since=ag.get("runStartedAt"))
-        elif isinstance(w.get("agents"), list):
-            r["agent"].update(state="none", since=None, run_since=None)
-        live_asking(r["agent"], ag)
-        hold_reply(r["agent"], reply, ag)
-        r["agent"]["idle_h"] = w.get("lastOutputAt") and round((now - w["lastOutputAt"]) / 3.6e6, 1)
-        r["agent"]["last_output_at"] = w.get("lastOutputAt")
-        state, why = state_of(r, blk)
-        stages = _display_stages(r, checklists)
-        prog, steps, idx = progress(r, stages)
-        membership = _full_send_fields(r, members)
-        step_meta = {s["key"]: {k: s[k] for k in ("req", "done", "run", "owner", "phase") if s.get(k)}
-                     for s in stages
-                     if s["key"] not in greenlight.BUILTIN}
-        mr = r.get("mr") or {}
-        mr_out = mr and {k: mr.get(k) for k in ("iid", "ref", "forge", "web_url", "title", "role", "draft", "author", "state",
-                                                "pipeline", "conflicts", "threads", "approvals", "approvals_required", "mergeable",
-                                                "source_branch", "target_branch", "labels", "milestone", "approved_by",
-                                                "pipeline_url", "threads_total", "sha", "verify", "updated_at")}
-        if isinstance(mr_out, dict) and isinstance(mr_out.get("verify"), dict):
-            thumbs, thumbs_hash = _verify_thumbs_with_hash(r.get("path") or "", mr_out["verify"])
-            if thumbs:
-                mr_out["verify"] = {**mr_out["verify"], "thumbs": thumbs, "thumbs_hash": thumbs_hash}
-        page = cached_page(r["name"])
-        by_hand = parked_by_hand(w, r)
-        auto = not by_hand and ((r.get("local") or {}).get("state") == "archived" or auto_parked(r, card))
-        pucks.append({
-            "name": r["name"], "path": r["path"], "project": r["project"], "repo": r["repo"], "goal": r["goal"], "goal_live": w.get("comment") or "", "state": state, "why": why,
-            "progress": prog, "steps": steps, "step_index": idx, "step": r["next"]["step"], **({"step_meta": step_meta} if step_meta else {}),
-            # the live goal, not last.json's: a park from the dock shows up before the next scan
-            "owner": r["next"]["owner"], "hidden": by_hand or auto, **({"auto_parked": True} if auto else {}),
-            "action": r["next"].get("action", ""), "changed": r.get("changed"),
-            "agent": r["agent"], "mr": mr_out,
-            "branch": (w.get("branch") or "").removeprefix("refs/heads/"),
-            "host": placement.host_of(w, ms), "away": placement.is_misplaced(w, ms, home, repo_target=repo_target),
-            "steward": bool(card.get("steward")),
-            **membership,
-            **({"stack": r["stack"]} if r.get("stack") else {}),  # stacks.py: its place in a stack and any cascade in flight
-            **({"campaign": r["campaign"]} if r.get("campaign") else {}),  # campaigns.py: its cross-repo campaign's progress
-            # conflict_radar.py: sibling workspaces changing the same files ({hunk, file} counts and the scan's entries)
-            **({"overlaps": r["overlaps"], "overlap_counts": conflict_radar.counts(r["overlaps"])}
-               if isinstance(r.get("overlaps"), list) and r["overlaps"] else {}),
-            **({"steward_drift": card["steward_drift"]} if card.get("steward_drift") else {}),
-            # a full-send workspace's whole kept log (ws_state.CAPS): its Full send tiles count it, not a recent window
-            "activity": ws_state.activity_of(card, limit=ws_state.CAPS["activity"] if membership["full_send"] else 25),
-            **({"nativeHost": False} if w.get("hostId") not in (None, "", "local") else {}),
-            "puck": page.get("layout", {}).get("puck"),
-            "blocking": (block_of(r, blk) or {}).get("reason"),  # the reason I'm blocking its MR, if I am
-            # lifestage.py: lifecycle stage and sub-stage, who holds it, the suggested move (the hover card's line and button label),
-            # with the agent's state as of now rather than the scan's
-            "life": lifestage.now(r.get("life") or lifestage.place(r), r["agent"]["state"], "logged out" in r["next"].get("action", ""), block_of(r, blk),
-                                          r["agent"].get("asking")),
-        })
-        att = ws_state.stage_attempts(card, r, check_local=True, local_cache=local_cache)
-        if att:
-            pucks[-1]["attempts"] = att
-        pucks[-1]["moves"] = moves(r, blk, card=card, attempts=att)  # the hex card's smart button, the same as the Basement card's
-        pucks[-1]["sig"] = sig(pucks[-1])
-        # its page layout is current (page_key: an agent's turn leaves it so); else the app queues a build
-        pucks[-1]["built"] = page_change(page, page_key(pucks[-1]), page_parts(pucks[-1]), whole=pucks[-1]["sig"])[0] == "hit"
-        # the hover card's button, written ahead (the app runs `suggest` for a puck whose state moved); None until then
-        pucks[-1]["advice"] = advice(r, attempts=att)  # None: the suggestion's advice line stands in
-        pucks[-1].update(suggestion_fields(r["name"], r, att, pucks[-1]["advice"], blk, pucks[-1]["sig"]))
+        update_agent(r, w, ag, now, full)
+        card = frame.card(r, r["name"])
+        if only_name is not None and len(rows) == 1:
+            failed = card.get("failed_approaches")
+        pucks.append(_dashboard_puck(r, w, frame, hosts, members, card))
     # an agent outside Greenlight has no Basement session: it never replaces the one the button reattaches to (no
     # identity), but any one open in the worktree, idle at its prompt too, keeps it busy (resume_agent's `external`, #364)
-    add_resume(pucks, [(r["path"], resume_agent(live[r["id"]][1], live[r["id"]][0])) for r in fleet])
+    add_resume(pucks, [(r["path"], resume_agent(live[r["id"]][1], live[r["id"]][0])) for r in fleet], frame=frame)
     add_sessions(pucks, [(r["path"], live[r["id"]][1]) for r in rows])
     pucks.sort(key=lambda p: (STATES.index(p["state"]), p["name"]))
     if only_name is not None:
-        return {"pucks": pucks}
-    return _board_snapshot(snap, live, pucks, ms, blk, _shared)
+        # Keep private card history out of the board and omit it for ambiguous names.
+        return {"pucks": pucks, "failed_approaches": failed}
+    return _board_snapshot(snap, live, pucks, hosts.machines)
 
 
-def _board_snapshot(snap, live, pucks, ms, blk, _shared):
+def _puck_mr(r, frame):
+    mr = r.get("mr") or {}
+    mr_out = mr and {k: mr.get(k) for k in ("iid", "ref", "forge", "web_url", "title", "role", "draft", "author", "state",
+                                            "pipeline", "conflicts", "threads", "approvals", "approvals_required", "mergeable",
+                                            "source_branch", "target_branch", "labels", "milestone", "approved_by",
+                                            "pipeline_url", "threads_total", "sha", "verify", "updated_at")}
+    if isinstance(mr_out, dict) and isinstance(mr_out.get("verify"), dict):
+        # Only locally validated evidence may supply an image or a stream cache key.
+        verify = {k: v for k, v in mr_out["verify"].items() if k not in ("thumbs", "thumbs_hash")}
+        mr_out["verify"] = verify
+        thumbs, thumbs_hash = frame.thumbnails.read(r.get("path") or "", verify)
+        if thumbs:
+            verify.update(thumbs=thumbs, thumbs_hash=thumbs_hash)
+    return mr_out
+
+
+def _dashboard_puck(r, w, frame, hosts, members, card):
+    """Build the Center view from one row with its live agent already applied."""
+    blk = frame.blocks
+    state, why = state_of(r, blk)
+    stages = _display_stages(r, frame.checklists)
+    prog, steps, idx = progress(r, stages)
+    membership = _full_send_fields(r, members)
+    step_meta = {s["key"]: {k: s[k] for k in ("req", "done", "run", "owner", "phase") if s.get(k)}
+                 for s in stages
+                 if s["key"] not in greenlight.BUILTIN}
+    page = cached_page(r["name"]) if frame.has_pages else {}
+    by_hand = parked_by_hand(w, r)
+    auto = not by_hand and ((r.get("local") or {}).get("state") == "archived" or auto_parked(r, card))
+    puck = {
+        "name": r["name"], "path": r["path"], "project": r["project"], "repo": r["repo"], "goal": r["goal"], "goal_live": w.get("comment") or "", "state": state, "why": why,
+        "progress": prog, "steps": steps, "step_index": idx, "step": r["next"]["step"], **({"step_meta": step_meta} if step_meta else {}),
+        # the live goal, not last.json's: a park from the dock shows up before the next scan
+        "owner": r["next"]["owner"], "hidden": by_hand or auto, **({"auto_parked": True} if auto else {}),
+        "action": r["next"].get("action", ""), "changed": r.get("changed"),
+        "agent": r["agent"], "mr": _puck_mr(r, frame),
+        "branch": (w.get("branch") or "").removeprefix("refs/heads/"),
+        "host": placement.host_of(w, hosts.machines), "away": hosts.misplaced(r, w),
+        "steward": bool(card.get("steward")),
+        **membership,
+        **({"stack": r["stack"]} if r.get("stack") else {}),  # stacks.py: its place in a stack and any cascade in flight
+        **({"campaign": r["campaign"]} if r.get("campaign") else {}),  # campaigns.py: its cross-repo campaign's progress
+        # conflict_radar.py: sibling workspaces changing the same files ({hunk, file} counts and the scan's entries)
+        **({"overlaps": r["overlaps"], "overlap_counts": conflict_radar.counts(r["overlaps"])}
+           if isinstance(r.get("overlaps"), list) and r["overlaps"] else {}),
+        **({"steward_drift": card["steward_drift"]} if card.get("steward_drift") else {}),
+        # a full-send workspace's whole kept log (ws_state.CAPS): its Full send tiles count it, not a recent window
+        "activity": ws_state.activity_of(card, limit=ws_state.CAPS["activity"] if membership["full_send"] else 25),
+        **({"nativeHost": False} if w.get("hostId") not in (None, "", "local") else {}),
+        "puck": page.get("layout", {}).get("puck"),
+        "blocking": (block_of(r, blk) or {}).get("reason"),  # the reason I'm blocking its MR, if I am
+        "life": live_stage(r, r.get("life") or lifestage.place(r), blk),
+    }
+    att = ws_state.stage_attempts(card, r, check_local=True, local_cache=frame.local_work)
+    if att:
+        puck["attempts"] = att
+    puck["moves"] = moves(r, blk, card=card, attempts=att, autorun_config=frame.auto)
+    key, parts, puck["sig"] = page_sigs(puck)
+    puck["built"] = page_change(page, key, parts, whole=puck["sig"])[0] == "hit"
+    puck["advice"] = advice(r, attempts=att)
+    puck.update(suggestion_fields(r["name"], r, att, puck["advice"], blk, puck["sig"], frame=frame))
+    return puck
+
+
+def _board_snapshot(snap, live, pucks, ms):
     # every other worktree (default branches first): the console's picker reaches all of them, the map stays goals-only
     have = {p["path"] for p in pucks}
     trees = sorted(({"name": w["displayName"], "path": w["path"], "project": w.get("repo") or "", "main": bool(w.get("isMainWorktree")),
@@ -1135,10 +984,6 @@ def _board_snapshot(snap, live, pucks, ms, blk, _shared):
                    key=lambda x: (not x["main"], x["project"], x["name"]))
     hm = host_metrics_now()
     ug = usage_now(since=snap.get("started") or snap.get("ts") or 0)
-    if isinstance(_shared, dict):
-        _shared["host_metrics"] = hm
-        _shared["usage"] = ug
-        _shared["blk"] = blk
     return {"ts": int(time.time()), "scanned": snap["ts"], "scan_started": snap.get("started"), "pucks": pucks, "trees": trees,
             "usage": ug,
             **({"hostMetrics": hm} if hm else {}),
@@ -1212,10 +1057,10 @@ def ade_call(n):
     return greenlight.orca_cli if n == "orca" else ade.get(n).call
 
 
-def _ade_worktrees(name, failed=None):
+def _ade_worktrees(name, failed=None, *, frame=None):
     """One ADE's worktree listing, [] when its CLI raises (its name appended to `failed`)."""
     try:
-        return ade_call(name)("worktree", "ps", "--limit", "10000")["worktrees"]
+        return _listed_worktrees(ade_call(name), frame if name == "native" else None)
     except Exception:
         if failed is not None:
             failed.append(name)
@@ -1231,87 +1076,105 @@ def _git_upstream_sha(ws_path: str) -> str | None:
         return None
 
 
-def trees(failed=None, listings=None):
+def trees(failed=None, listings=None, *, frame=None):
     """Every installed ADE's worktrees merged, first ADE wins a shared path. An ADE whose CLI is missing or
     app isn't running raises, and is skipped (its name appended to `failed`: the listing is incomplete).
     listings: {ade: its `worktree ps` rows} already in hand (the stream's, shared with Center's snapshot)."""
-    out, seen = [], set()
+    frame = frame or DisplayFrame()
+    scan, blocks = _sidebar_scan(frame)
     default_agent = harness.canonical((greenlight.CONFIG.get("agents") or ["claude"])[0])
-    _shared = _current_shared()
-    local_cache = _shared["local_work"] if isinstance(_shared, dict) and "local_work" in _shared else {}
-    checklists = _shared.setdefault("checklists", {}) if _shared is not None else {}
-    try:  # greenlight's last scan: the MR, CI, threads and "needs you" for the workspaces it tracks (no API calls here)
-        raw_rows = _load_last_json(copy_data=True).get("rows")
-        valid_rows = [r for r in (raw_rows if isinstance(raw_rows, list) else []) if isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"]]
-        keyed_rows = ws_state.keyed(valid_rows, migrate=False) if all("id" in r and "name" in r for r in valid_rows) else valid_rows
-        scan = {r["path"]: r for r in keyed_rows}
-        _seed_display_mains(keyed_rows, checklists)
-        blk = _shared["blk"] if isinstance(_shared, dict) and "blk" in _shared else blocking.cached()
-    except (OSError, ValueError, KeyError, AttributeError):
-        scan, blk = {}, None
+    choice, _ = launch_choice(workspace_chain())
+    out, seen = [], set()
     for name in ades():
         ws = (listings or {}).get(name)
-        ws = _ade_worktrees(name, failed) if ws is None else ws
-        bases = greenlight.base_branches(ws)
+        bases = frame.bases if name == "native" and ws is not None else None
+        ws = _ade_worktrees(name, failed, frame=frame) if ws is None else ws
+        if bases is None:
+            bases = greenlight.base_branches(ws)
         for w in ws:
-            if w.get("isArchived") or not w.get("path") or w["path"] in seen or hidden_tree(w, scan.get(w["path"])):
+            path = w.get("path")
+            if w.get("isArchived") or not path or path in seen or hidden_tree(w, scan.get(path)):
                 continue
-            seen.add(w["path"])
+            seen.add(path)
             ag = greenlight.primary_agent(w.get("agents"))
-            launch_agent, flags, _ = move_launch(w, None)
-            out.append({"ade": name, "project": w.get("repo") or "", "name": w.get("displayName") or Path(w["path"]).name,
-                        "path": w["path"], "branch": (w.get("branch") or "").removeprefix("refs/heads/"),
-                        "main": bool(w.get("isMainWorktree")), "agent": ag.get("state") or "none",
-                        # any outside agent, even behind our own waiting one: the page's auto-run must not start beside it
-                        **({"external": True} if any(a.get("external") for a in w.get("agents") or []) else {}),
-                        "goal": w.get("comment") or "", "pinned": bool(w.get("isPinned")), "active": w.get("lastOutputAt"),
-                        **({"parked": True} if greenlight.PARKED_RE.search(w.get("comment") or "") else {}),  # Center's `hidden`
-                        "since": ag.get("runStartedAt") or ag.get("stateStartedAt"), "created": None if w.get("isMainWorktree") else created(w["path"]),
-                        **({"nativeHost": False} if w.get("hostId") not in (None, "", "local") else {}),
-                        **({"launch_agent": launch_agent} if launch_agent != default_agent else {}),
-                        "flags": flags})  # the Basement's own buttons
-            if out[-1]["main"] and (c := repo_cfg(w["path"])):
-                out[-1]["cfg"] = c
-            if not w.get("isMainWorktree") and not greenlight.on_base(w, bases) and (r := scan.get(w["path"])):
-                _normalize_row(r)
-                out[-1]["puck"] = r.get("name") or out[-1]["name"]  # greenlight's name for it: `suggest` and the dashboard know it by this
-                reply = r["agent"].get("asking") if (r["agent"].get("asking") or {}).get("kind") == "reply" else None  # the scan's reply ask
-                r["agent"] = {**r["agent"], "state": live_state(r["agent"], {**(ag or {}), "state": out[-1]["agent"]}, w)}  # the live agent, not the scan's
-                out[-1]["agent"] = r["agent"]["state"]  # a question held over its background shells: the sidebar asks too
-                live_asking(r["agent"], ag)
-                rk = held_row(r, reply, ag)
-                card = ws_state.load(r["card"]) if r.get("card") else ws_state.blank(r.get("name") or out[-1]["name"])
-                att = ws_state.stage_attempts(card, rk, check_local=True, local_cache=local_cache)
-                if att:
-                    out[-1]["attempts"] = att
-                out[-1].update({k: True for k in ("steward", "steward_drift") if card.get(k)})  # as Center's puck: watching to merge, or paused
-                out[-1]["state"], out[-1]["why"] = state_of(r, blk)
-                _, out[-1]["steps"], out[-1]["step_index"] = progress(r, _display_stages(r, checklists))  # the card's lifecycle checklist
-                out[-1]["step"], out[-1]["owner"], out[-1]["advice"] = r["next"]["step"], r["next"]["owner"], advice(rk, attempts=att)  # and what to do, when it's on you
-                # the card's next step as cached, under Center's key: the last one shows greyed out while a new one is written
-                out[-1].update({k: v for k, v in suggestion_fields(out[-1]["puck"], rk, att, out[-1]["advice"], blk).items() if k != "suggestion"})
-                if r.get("life"):
-                    life = r["life"]
-                    out[-1]["life"] = (lifestage.now(life, r["agent"]["state"], "logged out" in r["next"].get("action", ""), block_of(r, blk),
-                                                     r["agent"].get("asking"))
-                                       if "pile" in life and "by" in life else life)  # full scan stage refreshed with live state/prompt
-                if mv := moves(r, blk, card=card, attempts=att):
-                    out[-1]["moves"] = mv
-                    if any("auto" in m for m in mv):  # auto-run: has greenlight's scan caught up with what's pushed? (the tab's "needs you")
-                        out[-1]["pushed"] = _git_upstream_sha(w["path"])
-                if mr := r.get("mr"):
-                    if mr.get("state") in ("merged", "closed"):  # done: Center shows it, no longer parked
-                        out[-1].pop("parked", None)
-                    out[-1]["mr"] = {k: mr.get(k) for k in ("ref", "web_url", "title", "state", "draft", "pipeline", "conflicts",
-                                                             "rebase", "threads", "mergeable", "by", "assignees",
-                                                             "target_branch", "labels", "milestone", "description", "sha", "verify")}
+            item = _sidebar_tree(name, w, ag, choice, default_agent)
+            if not item["main"] and not greenlight.on_base(w, bases) and (row := scan.get(path)):
+                _apply_sidebar_scan(item, row, w, ag, frame, blocks)
+            out.append(item)
     mark_external(out)
     return sorted(out, key=lambda x: (x["project"].lower(), not x["main"], x["name"].lower()))
+
+
+def _sidebar_scan(frame):
+    try:  # greenlight's last scan: the MR, CI, threads and "needs you" for the workspaces it tracks (no API calls here)
+        raw_rows = _clone_last_json(frame.scan).get("rows")
+        valid_rows = [r for r in (raw_rows if isinstance(raw_rows, list) else []) if isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"]]
+        keyed_rows = frame.cards.keyed(valid_rows) if all("id" in r and "name" in r for r in valid_rows) else valid_rows
+        scan = {r["path"]: r for r in keyed_rows}
+        _seed_display_mains(keyed_rows, frame.checklists, frame.remotes)
+        return scan, frame.blocks
+    except (OSError, ValueError, KeyError, AttributeError):
+        return {}, None
+
+
+def _sidebar_tree(name, w, ag, choice, default_agent):
+    launch_agent, model, effort = choice
+    flags = harness.interactive_flags(launch_agent, w["path"], model, effort)
+    item = {"ade": name, "project": w.get("repo") or "", "name": w.get("displayName") or Path(w["path"]).name,
+                "path": w["path"], "branch": (w.get("branch") or "").removeprefix("refs/heads/"),
+                "main": bool(w.get("isMainWorktree")), "agent": ag.get("state") or "none",
+                # any outside agent, even behind our own waiting one: the page's auto-run must not start beside it
+                **({"external": True} if any(a.get("external") for a in w.get("agents") or []) else {}),
+                "goal": w.get("comment") or "", "pinned": bool(w.get("isPinned")), "active": w.get("lastOutputAt"),
+                **({"parked": True} if greenlight.PARKED_RE.search(w.get("comment") or "") else {}),  # Center's `hidden`
+                "since": ag.get("runStartedAt") or ag.get("stateStartedAt"), "created": None if w.get("isMainWorktree") else created(w["path"]),
+                **({"nativeHost": False} if w.get("hostId") not in (None, "", "local") else {}),
+                **({"launch_agent": launch_agent} if launch_agent != default_agent else {}),
+                "flags": flags}  # the Basement's own buttons
+    if item["main"] and (c := repo_cfg(w["path"])):
+        item["cfg"] = c
+    return item
+
+
+def _apply_sidebar_scan(item, r, w, ag, frame, blk):
+    """Overlay scan facts without changing the live sidebar's agent or action targets."""
+    _normalize_row(r)
+    item["puck"] = r.get("name") or item["name"]  # greenlight's name for it: `suggest` and the dashboard know it by this
+    reply = scanned_reply(r["agent"])
+    r["agent"] = {**r["agent"], "state": live_state(r["agent"], {**(ag or {}), "state": item["agent"]}, w)}  # the live agent, not the scan's
+    item["agent"] = r["agent"]["state"]  # a question held over its background shells: the sidebar asks too
+    live_asking(r["agent"], ag)
+    rk = held_row(r, reply, ag)
+    card = frame.card(r, r.get("name") or item["name"])
+    att = ws_state.stage_attempts(card, rk, check_local=True, local_cache=frame.local_work)
+    if att:
+        item["attempts"] = att
+    item.update({k: True for k in ("steward", "steward_drift") if card.get(k)})  # as Center's puck: watching to merge, or paused
+    item["state"], item["why"] = state_of(r, blk)
+    _, item["steps"], item["step_index"] = progress(r, _display_stages(r, frame.checklists))  # the card's lifecycle checklist
+    item["step"], item["owner"], item["advice"] = r["next"]["step"], r["next"]["owner"], advice(rk, attempts=att)  # and what to do, when it's on you
+    # the card's next step as cached, under Center's key: the last one shows greyed out while a new one is written
+    item.update({k: v for k, v in suggestion_fields(item["puck"], rk, att, item["advice"], blk, frame=frame).items() if k != "suggestion"})
+    if r.get("life"):
+        life = r["life"]
+        item["life"] = live_stage(r, life, blk) if "pile" in life and "by" in life else life
+    if mv := moves(r, blk, card=card, attempts=att, autorun_config=frame.auto):
+        item["moves"] = mv
+        if any("auto" in m for m in mv):  # auto-run: has greenlight's scan caught up with what's pushed? (the tab's "needs you")
+            item["pushed"] = _git_upstream_sha(w["path"])
+    if mr := r.get("mr"):
+        if mr.get("state") in ("merged", "closed"):  # done: Center shows it, no longer parked
+            item.pop("parked", None)
+        item["mr"] = {k: mr.get(k) for k in ("ref", "web_url", "title", "state", "draft", "pipeline", "conflicts",
+                                                 "rebase", "threads", "mergeable", "by", "assignees",
+                                                 "target_branch", "labels", "milestone", "description", "sha", "verify")}
 
 
 def mark_external(rows):
     """On the native engine, `external` on every row with an agent outside Greenlight's tmux, whichever ADE listed it
     first (Orca's row for an Orca worktree carries no such flag): the sidebar's "Elsewhere"."""
+    if all(r.get("ade") == "native" for r in rows):
+        return  # native rows already include the external agent scan
     try:
         if not ade.is_native():
             return
@@ -1349,23 +1212,13 @@ def resume_agent(ag, w=None):
     return {**(out or {}), "external": True} if ext else out
 
 
-def add_resume(pucks, agents):
+def add_resume(pucks, agents, *, frame=None):
     """Each puck's `resume`, what its page's Basement button opens (last_agent.py): the last agent's own tmux session while it
     still runs there, else its harness to continue there. Records what's running now first: the ADE's agents and the app's
     Claude panes. Returns whether tmux answered (False: no session is listed, but one may well run)."""
-    _shared = _current_shared()
-    if isinstance(_shared, dict) and "tm_panes" in _shared:
-        tm, is_agent, ok = _shared["tm_panes"]
-    else:
-        try:
-            ab = importlib.import_module("ade_basement")
-            tm, is_agent, ok = ab.panes(cmd=True), lambda t: ab.state(t) is not None, True
-        except Exception:  # no tmux, or no server yet: nothing to attach to
-            tm, is_agent, ok = [], lambda t: False, False
-        if isinstance(_shared, dict):
-            _shared["tm_panes"] = (tm, is_agent, ok)
+    tm, state, ok = (frame or DisplayFrame()).tmux
     with contextlib.suppress(OSError):  # a read-only or full GREENLIGHT_HOME: the button falls back to what it knew
-        last_agent.observe(agents, tm, is_agent)
+        last_agent.observe(agents, tm, lambda title: state is not None and state(title) is not None)
     recs, now = last_agent.load(), dict(agents)  # now: the live agent (a puck's own may be the last scan's)
     running = agent_sessions(tm, [path for path, _ in agents])
     for p in pucks:
@@ -1373,7 +1226,7 @@ def add_resume(pucks, agents):
         rec = recs.get(p["path"])
         ag = now.get(p["path"]) or {}  # busy: at work, waiting on you, or open outside our tmux (resume_agent's external)
         p["resume"] = last_agent.resume(rec, tm, busy=ag.get("state") in ("working", "waiting") or bool(ag.get("external")),
-                                        created=created(p["path"]), binary=rec and harness_bin(rec["harness"]))
+                                        created=created(p["path"]) if rec else None, binary=rec and harness_bin(rec["harness"]))
         if ag.get("external"):  # the Agents view's Connect waits for it too: never `--resume` its session beside it (#432)
             p["outside"] = True
         else:
@@ -1382,10 +1235,10 @@ def add_resume(pucks, agents):
 
 
 
-def basement_panes():
+def basement_panes(listing=None):
     """Live Basement tmux agent pane states ({session: {state, title}}), regardless of GREENLIGHT_ADE."""
     try:
-        return importlib.import_module("ade_basement").pane_states()
+        return importlib.import_module("ade_basement").pane_states(listing)
     except Exception:
         return {}
 
@@ -1524,71 +1377,8 @@ def tree_goal(path, goal):
     return {"ok": True}
 
 
-def _safe_mtime(path):
-    try:
-        return path.stat().st_mtime
-    except OSError:
-        return 0.0
-
-
-def _encode_thumb_cached(rp: Path, mime: str) -> tuple[dict[str, str], tuple[str, int, int, int, int]] | None:
-    st = rp.stat()
-    if st.st_size > 512 * 1024:
-        return None
-    skey = diag.stat_key(rp, st)
-    pk = str(rp)
-    with _CACHE_LOCK:
-        hit = _THUMB_CACHE.get(pk)
-        if hit and hit[0] == skey:
-            return hit[1], (rp.stem, *skey)
-    b64 = base64.b64encode(rp.read_bytes()).decode("ascii")
-    item = {"label": rp.stem, "data_uri": f"data:{mime};base64,{b64}"}
-    with _CACHE_LOCK:
-        if len(_THUMB_CACHE) >= 128:
-            _THUMB_CACHE.clear()
-        _THUMB_CACHE[pk] = (skey, item)
-    return item, (rp.stem, *skey)
-
-
 def _verify_thumbs_with_hash(ws_path, verify_rec=None, limit=4) -> tuple[list[dict[str, str]], str]:
-    """Load up to `limit` base64 image thumbnails strictly under $GREENLIGHT_HOME/verify plus a content/stat hash."""
-    import ios
-
-    verify_root = (greenlight.STATE / "verify").resolve()
-    candidates: list[Path] = []
-    if isinstance(verify_rec, dict):
-        candidates.extend(Path(s.strip()) for s in (verify_rec.get("screenshots") or []) if isinstance(s, str) and s.strip())
-    if ws_path:
-        slug = ios.workspace_slug(ios.canonical_ws_path(ws_path))
-        for plat in ("ios", "macos", "web"):
-            d = verify_root / plat / slug
-            with contextlib.suppress(OSError):
-                if d.is_dir():
-                    candidates.extend(sorted(d.glob("*.png"), key=_safe_mtime, reverse=True))
-    mime_map = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
-    out: list[dict[str, str]] = []
-    sigs: list[tuple[str, int, int, int, int]] = []
-    seen: set[Path] = set()
-    for p in candidates:
-        if len(out) >= limit:
-            break
-        try:
-            rp = p.resolve()
-            if not rp.is_relative_to(verify_root) or rp in seen or not rp.is_file():
-                continue
-            mime = mime_map.get(rp.suffix.lower())
-            if not mime:
-                continue
-            enc = _encode_thumb_cached(rp, mime)
-            if not enc:
-                continue
-            seen.add(rp)
-            out.append(enc[0])
-            sigs.append(enc[1])
-        except OSError:
-            continue
-    th = hashlib.sha1(json.dumps(sigs).encode()).hexdigest()[:12] if sigs else ""
-    return out, th
+    return dashboard_thumbs.Thumbnails(greenlight.STATE / "verify").read(ws_path, verify_rec, limit)
 
 
 def _verify_thumbs(ws_path, verify_rec=None, limit=4):
@@ -2038,21 +1828,6 @@ def safe(name):
     return re.sub(r"[^\w.@+-]", "_", name)
 
 
-def _write_json(path, obj):
-    """Write JSON atomically so concurrent dash.py processes never leave a torn or trailing-byte file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = None
-    try:
-        with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False) as tf:
-            tmp = Path(tf.name)
-            json.dump(obj, tf)
-        os.replace(tmp, path)
-        tmp = None
-    finally:
-        if tmp is not None:
-            tmp.unlink(missing_ok=True)
-
-
 def record(pucks):
     """Append a history line per puck whose (state, step, owner) moved since the last tick."""
     DASH.mkdir(parents=True, exist_ok=True)
@@ -2129,18 +1904,25 @@ def mr_facts(project, iid, forge="gitlab"):
         return {"error": str(e)[:200]}
 
 
+def _failed_approaches(name, detail=None):
+    """Use the card resolved alongside this row. Standalone callers may only have a puck."""
+    if detail is None or "failed_approaches" not in detail:
+        try:
+            detail = ws_state.load(ws_state.current_key(name))
+        except (OSError, ValueError, SystemExit):
+            return None
+    failed = detail.get("failed_approaches")
+    return failed if isinstance(failed, list) else None
+
+
 def facts(name):
     snap = snapshot(full=True, only_name=name)
     p = next((p for p in snap["pucks"] if p["name"] == name), None)
     if not p:
         raise SystemExit(json.dumps({"error": f"no workspace {name}"}))
     f = {"puck": p, "history": history(name), "git": git_facts(p["path"])}
-    try:
-        card = ws_state.load(ws_state.current_key(name))
-        if card.get("failed_approaches"):
-            f["failed_approaches"] = card["failed_approaches"][:5]
-    except (OSError, ValueError, SystemExit):
-        pass
+    if failed := _failed_approaches(name, snap):
+        f["failed_approaches"] = failed[:5]
     if p["mr"] and p["mr"].get("iid") and p["mr"].get("state") == "opened":
         f["mr_live"] = mr_facts(p["project"], p["mr"]["iid"], p["mr"].get("forge") or "gitlab")
     if p["mr"] and p["mr"].get("iid"):  # the verify step's receipt, live (the snapshot's is as of the last scan)
@@ -2190,7 +1972,8 @@ def suggest(name, model=None, effort="low", fallbacks=None):
     reuses it. A `suggest` span times the stages: the snapshot, the facts, the model run (harness.ask's timing)."""
     with diag.span("suggest", ws_h=diag.h(name)) as sp:
         t = time.monotonic()
-        p = next((p for p in snapshot(full=True, only_name=name)["pucks"] if p["name"] == name), None)  # full: the agent's whole last message
+        detail = snapshot(full=True, only_name=name)  # full: the agent's whole last message
+        p = next((p for p in detail["pucks"] if p["name"] == name), None)
         sp["snap_secs"] = time.monotonic() - t
         if not p:
             sp["op"] = "gone"
@@ -2204,7 +1987,7 @@ def suggest(name, model=None, effort="low", fallbacks=None):
                     _write_json(cache, cached | {"key": key})
             return cached | {"sig": s, "key": key}  # the state's sig: the pages match it to the puck in hand
         t = time.monotonic()
-        prompt = suggest_prompt(p, suggest_facts(p))
+        prompt = suggest_prompt(p, suggest_facts(p, detail))
         sp["facts_secs"], sp["prompt_chars"] = time.monotonic() - t, len(prompt)
         timing: dict = {}
         t = time.monotonic()
@@ -2296,12 +2079,10 @@ def suggest_extras(hist, git, failed, mr_live, verify):
     return f
 
 
-def suggest_facts(p):
+def suggest_facts(p, detail=None):
     """facts() for suggest, built on the puck already in hand (no second snapshot) and cut to what its prompt reads."""
     name, mr = p["name"], p.get("mr") or {}
-    failed = None
-    with contextlib.suppress(OSError, ValueError, SystemExit):
-        failed = ws_state.load(ws_state.current_key(name)).get("failed_approaches")
+    failed = _failed_approaches(name, detail)
     mr_live = mr_facts(p["project"], mr["iid"], mr.get("forge") or "gitlab") if mr.get("iid") and mr.get("state") == "opened" else None
     verify = greenlight.verify_status(p["project"], mr["iid"], mr.get("sha")) if mr.get("iid") else None
     return {"puck": suggest_puck(p), **suggest_extras(history(name), git_facts(p["path"]), failed, mr_live, verify)}
@@ -2343,21 +2124,36 @@ def suggest_key(r, att=None, adv=None, blk=None):
     ], default=str).encode()).hexdigest()[:12]
 
 
-def suggestion_fields(name, r, att, adv, blk, s=None):
+def suggestion_fields(name, r, att, adv, blk, s=None, *, frame=None):
     """A card's next step as cached: `suggestion` while it's for this state (suggest_key; s: the puck's sig, for an entry
     from before the key), else the last one written as `suggestion_stale`, which the cards show greyed out and never send
     while the app writes the new one. A dispatch moves the cache aside (_clear_suggest_cache): that one stands in too."""
     key = suggest_key(r, att, adv, blk)
-    sg = cached_suggest(name)
+    if frame is not None and not frame.has_suggestions:
+        return {"suggest_key": key, "suggestion": None}
+    if frame is None:
+        sg = cached_suggest(name)
+    else:
+        if name not in frame.suggestions:
+            frame.suggestions[name] = cached_suggest(name)
+        sg = frame.suggestions[name]
     out: dict = {"suggest_key": key, "suggestion": None}
     if isinstance(sg.get("prompt"), str) and sg["prompt"] and fresh_suggest(sg, {"sig": s, "suggest_key": key, "advice": adv}):
         out["suggestion"] = {"label": sg["label"], "prompt": sg["prompt"], "advice": sg.get("advice") or ""}
         return out
-    for old in (sg, _read_cached_json_file(DASH / "suggest" / "prev" / f"{safe(name)}.json") or {}):
+    for old in _stale_candidates(name, sg, frame):
         if isinstance(old.get("prompt"), str) and old["prompt"] and (old.get("label") or old.get("ok") is True):  # never an old cached model error
             out["suggestion_stale"] = {"label": old.get("label") or "", "prompt": old["prompt"]}
             break
     return out
+
+
+def _stale_candidates(name, current, frame):
+    yield current
+    previous = frame.previous if frame is not None else {}
+    if name not in previous:
+        previous[name] = _read_cached_json_file(DASH / "suggest" / "prev" / f"{safe(name)}.json") or {}
+    yield previous[name]
 
 
 def split_advice(text):
@@ -3427,11 +3223,12 @@ def _agent_pane_sessions(path, live_panes, worktree_paths):
     except Exception:
         return out
     all_cmds = {c for cmds in last_agent.CMDS.values() for c in cmds}
+    owners = PathOwners.literal(worktree_paths) if worktree_paths and live_panes else None
     for p in live_panes:
         s = p.get("session") or ""
         if not s:
             continue
-        owner = last_agent.owner(p.get("cwd") or "", worktree_paths) if worktree_paths else path
+        owner = owners.find(p.get("cwd") or "") if owners else path
         if owner != path:
             continue
         if ade_basement.state(p.get("title") or "") or last_agent.cmd(p) in all_cmds:
@@ -3959,31 +3756,29 @@ def oops(a, e):
     diag.event("dash_error", op=a[0], sub=a[1] if a[0] in ("task", "tree", "steward") else None, **diag.failure(e))
 
 
-def trees_payload(listings=None, listed_at=None):
+def trees_payload(listings=None, listed_at=None, *, frame=None, board=None):
     """The Basement's sidebar: every worktree with its live agent and greenlight's state, the tmux panes' states, usage.
     listedAt: when its worktrees were listed, on this host's clock (listed_at: the stream's, taken before its listing), so the app
     never takes an older listing over a newer one that landed first."""
     at = time.time() if listed_at is None else listed_at
-    _shared = _current_shared()
     failed: list[str] = []
-    ts = trees(failed, listings)
-    tmux_ok = add_resume(ts, [(w["path"], {"state": w["agent"]}) for w in ts])
-    has_ug = isinstance(_shared, dict) and "usage" in _shared
-    has_hm = isinstance(_shared, dict) and "host_metrics" in _shared
-    if isinstance(_shared, dict) and has_ug and has_hm:
-        ug, hm = _shared["usage"], _shared["host_metrics"]
-        bp, rh, sf, pe = basement_panes(), repo_hosts(ts), scan_facts(), pane_events()
+    shared = {"frame": frame} if frame is not None else {}
+    ts = trees(failed, listings, **shared)
+    tmux_ok = add_resume(ts, [(w["path"], {"state": w["agent"]}) for w in ts], **shared)
+    if board is not None and frame is not None:
+        ug, hm = board["usage"], board.get("hostMetrics")
+        bp, rh, pe = basement_panes(frame.tmux[0]), repo_hosts(ts), pane_events()
+        sf = {k: board[k] for k in ("ts", "scanned", "scan_error") if k in board}
     else:
         from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
         with ThreadPoolExecutor(max_workers=4) as pool:
             f_bp = pool.submit(basement_panes)
             f_rh = pool.submit(repo_hosts, ts)
-            f_ug = None if has_ug else pool.submit(usage_now)
-            f_hm = None if has_hm else pool.submit(host_metrics_now)
+            f_ug = pool.submit(usage_now)
+            f_hm = pool.submit(host_metrics_now)
             sf, pe = scan_facts(), pane_events()
             bp, rh = f_bp.result(), f_rh.result()
-            ug = _shared["usage"] if has_ug and isinstance(_shared, dict) else (f_ug.result() if f_ug else [])
-            hm = _shared["host_metrics"] if has_hm and isinstance(_shared, dict) else (f_hm.result() if f_hm else None)
+            ug, hm = f_ug.result(), f_hm.result()
     # listOk: the listing is complete (tmux and every ADE answered): a worktree or session it lacks may still be there
     return {"trees": ts, "listOk": tmux_ok and not failed, "listedAt": at, "panes": bp, "repoHosts": rh,
             "agents": harness.uncapped_first(greenlight.CONFIG.get("agents") or ["claude", "codex"]),  # the page's default: one with quota
@@ -4009,16 +3804,17 @@ def _frame(with_trees):
     if not with_trees:
         return _stream_snapshot(snapshot())
     at = time.time()
-    live = live_agents()
+    frame = DisplayFrame()
+    live = live_agents(frame=frame)
     _remember_board_agents(live, at)
-    with _shared_frame_ctx({"local_work": {}}):
-        s = _stream_snapshot(snapshot(live=live))
-        try:
-            native = ADES is None and ade.is_native()
-            s["basement"] = trees_payload({"native": [w for w, _ in live.values()]}, at) if native else trees_payload()
-        except Exception as e:  # Center's frame still goes out; the app falls back to `dash.py trees` for the sidebar
-            oops(["stream"], e)
-    return s
+    board = _stream_snapshot(snapshot(live=live, frame=frame))
+    try:
+        native = ADES is None and ade.is_native()
+        listings = {"native": [w for w, _ in live.values()]} if native else None
+        board["basement"] = trees_payload(listings, at if native else None, frame=frame, board=board)
+    except Exception as e:  # Center's frame still goes out; the app falls back to `dash.py trees` for the sidebar
+        oops(["stream"], e)
+    return board
 
 
 _poked = False  # a SIGUSR1 since the last nap: the stream's next frame now (the --uitest suite's, after it changes what a frame reads)
@@ -4113,108 +3909,6 @@ def _nap(every):
         if _woken(ready):
             break
     _poked = False
-
-
-def _frame_digest(s):
-    """Stable digest of board state (excluding per-tick timestamps/usage/metrics/basement) for stream `rev`."""
-    core = {k: v for k, v in s.items() if k not in ("ts", "usage", "hostMetrics", "basement", "basement_error", "rev", "seq", "kind", "basement_rev", "base_seq")}
-    return hashlib.sha1(json.dumps(core, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
-
-def _basement_digest(b):
-    """Stable digest of Basement sidebar state (excluding volatile timestamps/metrics/one-shot events)."""
-    if not isinstance(b, dict):
-        return ""
-    core = {k: v for k, v in b.items() if k not in ("ts", "listedAt", "usage", "hostMetrics", "pane_events")}
-    return hashlib.sha1(json.dumps(core, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
-
-def _strip_unchanged_thumbs(pucks: list[dict], sent_thumbs: dict[str, str]) -> list[dict]:
-    """Return shallow-copied pucks with `mr.verify.thumbs` omitted when `thumbs_hash` matches last sent."""
-    out: list[dict] = []
-    cur_hashes: dict[str, str] = {}
-    for p in pucks:
-        mr = p.get("mr")
-        v = mr.get("verify") if isinstance(mr, dict) else None
-        th = v.get("thumbs_hash") if isinstance(v, dict) else None
-        name = p.get("name") or ""
-        if isinstance(mr, dict) and th and isinstance(v, dict) and "thumbs" in v:
-            cur_hashes[name] = th
-            if sent_thumbs.get(name) == th:
-                v2 = {k: val for k, val in v.items() if k != "thumbs"}
-                out.append({**p, "mr": {**mr, "verify": v2}})
-                continue
-        out.append(p)
-    sent_thumbs.clear()
-    sent_thumbs.update(cur_hashes)
-    return out
-
-
-_DELTA_META_KEYS = frozenset({"ts", "usage", "hostMetrics", "basement", "basement_error", "rev", "seq", "kind", "basement_rev", "base_seq", "pane_events"})
-
-
-def _stream_state() -> dict:
-    """One `dash.py stream`'s framing state. boot: a restarted stream's revs never repeat the last one's, so the page keeps its
-    skip-render signature (rev) across restarts."""
-    return {
-        "seq": 0, "rev": 0, "basement_rev": 0, "last_digest": "", "last_basement_digest": "",
-        "sent_full": False, "sent_thumbs": {}, "sent_keys": set(), "had_host_metrics": False,
-        "boot": f"{os.getpid():x}.{time.time_ns():x}",
-    }
-
-
-def _next_rev(s: dict, st: dict) -> tuple[str, bool]:
-    """The frame's rev, "<boot>:<n>" with n bumped when the board changed, and whether it did."""
-    digest = _frame_digest(s)
-    changed = digest != st["last_digest"]
-    if changed:
-        st["rev"] += 1
-        st["last_digest"] = digest
-    return f"{st['boot']}:{st['rev']}", changed
-
-
-def _encode_delta_frame(s: dict, st: dict, *, with_trees: bool = False) -> dict:
-    """Apply GREENLIGHT_STREAM_DELTA=1 heartbeat/delta framing with seq/rev/thumbs_hash tracking."""
-    rev, center_changed = _next_rev(s, st)
-    b_digest = _basement_digest(s.get("basement")) if "basement" in s else ""
-    basement_changed = ("basement" in s) and (b_digest != st["last_basement_digest"])
-    if basement_changed:
-        st["basement_rev"] += 1
-        st["last_basement_digest"] = b_digest
-    st["seq"] += 1
-    meta = {"seq": st["seq"], "rev": rev, "basement_rev": st["basement_rev"]}
-    b_err = {"basement_error": True} if (with_trees and "basement" not in s) else {}
-    cur_center_keys = {k for k in s if k not in _DELTA_META_KEYS}
-    if not st["sent_full"]:
-        st["sent_full"] = True
-        st["sent_keys"] = cur_center_keys
-        st["had_host_metrics"] = "hostMetrics" in s
-        st["sent_thumbs"] = {
-            p["name"]: p["mr"]["verify"]["thumbs_hash"]
-            for p in s.get("pucks") or []
-            if isinstance(p.get("mr"), dict) and isinstance(p["mr"].get("verify"), dict) and p["mr"]["verify"].get("thumbs_hash")
-        }
-        return {"kind": "full", **meta, **s}
-    pane_evs = (s.get("basement") or {}).get("pane_events") or []
-    hm_field = {"hostMetrics": s["hostMetrics"]} if "hostMetrics" in s else ({"hostMetrics": None} if st.get("had_host_metrics") else {})
-    st["had_host_metrics"] = "hostMetrics" in s
-    # listedAt: when this frame listed the worktrees it says are unchanged, so the app can put that listing back over a one-off
-    # fetch's older answer (or a failed fetch's listOk false), and never over a newer one
-    listed = {"listedAt": s["basement"]["listedAt"]} if not basement_changed and "listedAt" in (s.get("basement") or {}) else {}
-    if not center_changed and not basement_changed:
-        return {"kind": "heartbeat", **meta, "ts": s["ts"], "usage": s.get("usage", []), **hm_field, **b_err, **listed, "pane_events": pane_evs}
-    out: dict = {"kind": "delta", "base_seq": st["seq"] - 1, **meta, "ts": s["ts"], "usage": s.get("usage", []), **hm_field, **b_err, **listed}
-    if center_changed:
-        for k in st.get("sent_keys", set()) - cur_center_keys:
-            out[k] = None
-        for k in cur_center_keys:
-            out[k] = _strip_unchanged_thumbs(s[k], st["sent_thumbs"]) if k == "pucks" else s[k]
-        st["sent_keys"] = cur_center_keys
-    if basement_changed:
-        out["basement"] = s["basement"]
-    elif pane_evs:
-        out["pane_events"] = pane_evs
-    return out
 
 
 def _queue_relay_events(pending: dict[tuple[str, str], dict], received: list[dict]) -> None:

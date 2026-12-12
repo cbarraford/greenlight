@@ -326,3 +326,34 @@ def test_snapshot_marks_busy_when_an_idle_outside_agent_sits_beside_our_own(home
         snap = dash.snapshot(live={"/w/a": (wt, greenlight.primary_agent(ags))})
     assert snap["pucks"][0]["resume"] == {}  # a plain shell, not `claude --continue` beside the open one
     assert snap["pucks"][0]["outside"] is True  # and the Agents view's Connect waits for it (#432)
+
+
+def test_nested_session_owners_match_longest_path_and_cover_relative_and_alias_paths():
+    import agent_sessions
+
+    paths = ["/base", "/base/", "/base/lib", "/base/lib/src", "/base/lib2", "/", "ws", "ws/sub"]
+    cwds = [*paths, "/base/lib/src/sub", "/base/lib/other", "/base/library", "/base/lib2/", "/other", "ws/tmp", "other", ""]
+    panes = [{"session": f"mc-s{i}", "cwd": cwd, "cmd": "claude"} for i, cwd in enumerate(cwds)]
+    expected = {}
+    for pane in panes:
+        cwd = pane["cwd"]
+        matches = [p for p in paths if cwd == p or cwd.startswith(p.rstrip("/") + "/")]
+        if matches:
+            expected.setdefault(max(matches, key=len), []).append(pane["session"])
+    assert agent_sessions.agent_sessions(panes, paths) == {p: sorted(v) for p, v in expected.items()}
+
+
+def test_ownership_prefers_literal_path_and_resolves_symlinks_when_needed(tmp_path):
+    root = tmp_path / "repo"
+    nested = root / "lib"
+    nested.mkdir(parents=True)
+    alias = tmp_path / "linked"
+    alias.symlink_to(nested)
+    paths = [str(root), str(alias)]
+    index = ade_basement._path_map(paths)
+    assert ade_basement._owner_of(str(nested / "main.py"), index) == str(root)
+    assert ade_basement._owner_of(str(alias / "main.py"), index) == str(alias)
+    assert ade_basement._owner_of(str(alias) + " (deleted)", index) == str(alias)
+    assert ade_basement._owner_of(str(root / ".git/wt/trash/dead"), index) is None
+    assert ade_basement._owner_of(str(nested / "main.py"), [str(alias)]) == str(alias)
+    assert ade_basement._owner_of(str(root / "library"), [str(alias)]) is None

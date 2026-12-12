@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-import pty
 import re
 import shlex
 import shutil
@@ -16,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from conftest import ROOT
+from pty_client import PtyClient
 
 import pane_log
 
@@ -355,41 +355,41 @@ def test_live_tmux_hooks_record_across_detach_reattach_and_remote_noop(tmp_path)
         f"exec tmux -L {sock} -f /dev/null start-server \\; set -g status off "
         f"\\; set-hook -g 'after-new-session[1]' {shlex.quote(hook_val)} "
         f"\\; set-hook -g 'client-attached[1]' {shlex.quote(hook_val)} "
-        f"\\; new-session -A -s mc-live1 -c {shlex.quote(str(tmp_path))}"
+        f"\\; new-session -A -s mc-live1 -c {shlex.quote(str(tmp_path))} 'PS1=\"$ \" exec /bin/sh -i'"
     )
 
+    clients = []
+
     def _open_pane():
-        pid, fd = pty.fork()
-        if pid == 0:
-            os.environ.update(TERM="xterm-256color", PS1="$ ", SHELL="/bin/sh", ENV="/dev/null")
-            os.execvp("sh", ["sh", "-c", cmd])
+        client = PtyClient(cmd)
+        clients.append(client)
+        client.read(5, until=b"$ ")  # The pipe can be up before the interactive client takes input.
         assert _wait_until(
             lambda: subprocess.run(
                 ["tmux", "-L", sock, "display-message", "-p", "-t", "=mc-live1:", "#{pane_pipe}"],
                 capture_output=True, text=True, timeout=10,
             ).stdout.strip() == "1"
         )
-        return fd
+        return client
 
     try:
-        fd1 = _open_pane()
-        os.write(fd1, b"printf 'BEFORE_VIEW_LINE\\n'\r")
+        first = _open_pane()
+        os.write(first.fd, b"printf 'BEFORE_VIEW_LINE\\n'\r")
         assert _wait_until(
             lambda: any(e["text"] == "BEFORE_VIEW_LINE" for e in pane_log.read_session("mc-live1", log_dir=gl_home / "pane-logs")["entries"])
         )
         subprocess.run(["tmux", "-L", sock, "detach-client", "-s", "mc-live1"], capture_output=True, timeout=10)
-        os.close(fd1)
+        first.close()
 
         # Reattach: #{pane_pipe} must stay 1 (not toggle off) and keep recording.
-        fd2 = _open_pane()
+        second = _open_pane()
         pipe_flag = subprocess.run(["tmux", "-L", sock, "display-message", "-p", "-t", "=mc-live1:", "#{pane_pipe}"], capture_output=True, text=True, timeout=10).stdout.strip()
         assert pipe_flag == "1", "reattach kept pipe-pane active"
-        time.sleep(0.1)
-        os.write(fd2, b"printf 'AFTER_REATTACH_LINE\\n'\r")
+        os.write(second.fd, b"printf 'AFTER_REATTACH_LINE\\n'\r")
         assert _wait_until(
             lambda: any(e["text"] == "AFTER_REATTACH_LINE" for e in pane_log.read_session("mc-live1", log_dir=gl_home / "pane-logs")["entries"])
         )
-        os.close(fd2)
+        second.close()
 
         res = pane_log.read_workspace(str(tmp_path), live_panes=[], log_dir=gl_home / "pane-logs")
         assert res is not None and res["source"] == "pane"
@@ -417,6 +417,8 @@ def test_live_tmux_hooks_record_across_detach_reattach_and_remote_noop(tmp_path)
             else:
                 os.environ["GREENLIGHT_HOME"] = old_home
     finally:
+        for client in clients:
+            client.close()
         subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True, timeout=10)
 
     # Remote-host safety: missing pane_log.py no-ops cleanly without breaking the pane.

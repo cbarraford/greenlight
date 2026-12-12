@@ -5,9 +5,7 @@ tmux's history. Skipped where there's no tmux.
 """
 import fcntl
 import os
-import pty
 import re
-import select
 import shutil
 import struct
 import subprocess
@@ -16,6 +14,8 @@ import time
 from pathlib import Path
 
 import pytest
+
+from pty_client import PtyClient
 
 ROOT = Path(__file__).resolve().parent.parent
 UP, DOWN = b"\x1b[<64;10;10M", b"\x1b[<65;10;10M"
@@ -36,26 +36,33 @@ class Pane:
         self.sock = sock or f"gl-scroll-test-{os.getpid()}-{editor}"
         cmd = (f"exec tmux -L {self.sock} -f /dev/null start-server \\; "
                + " \\; ".join(tmux_opts()) + " \\; new-session -A -s s1 'PS1=\"$ \" exec /bin/sh -i'")
-        pid, self.fd = pty.fork()
-        if pid == 0:
-            os.environ.update(TERM="xterm-256color", PS1="$ ", SHELL="/bin/sh", EDITOR=editor, ENV="/dev/null")
-            os.execvp("sh", ["sh", "-c", cmd])
+        self.client = PtyClient(cmd, EDITOR=editor)
         try:
             fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-            self.out = b""
-            self.pump(1.5)
+            self.out = self.client.read(5, until=b"$ ")
         except BaseException:
             self.close()
             raise
 
+    @property
+    def fd(self):
+        return self.client.fd
+
     def pump(self, secs: float) -> None:
-        end = time.time() + secs
-        while time.time() < end:
-            if select.select([self.fd], [], [], 0.05)[0]:
-                try:
-                    self.out += os.read(self.fd, 65536)
-                except OSError:
-                    return
+        self.out += self.client.read(secs)
+
+    def fill_history(self, lines: int = 300, *, clear: bool = True) -> None:
+        command = ("clear; " if clear else "") + f"seq 1 {lines}\r"
+        os.write(self.fd, command.encode())
+        # A repaint after clear can repeat the *old* prompt before seq has finished.
+        expected = [str(lines), "$"]
+        deadline = time.monotonic() + 5
+        while True:
+            self.pump(0.04)
+            tail = self.tmux("capture-pane", "-p", "-t", "s1").splitlines()[-2:]
+            if tail == expected or time.monotonic() >= deadline:
+                assert tail == expected
+                return
 
     def send(self, b: bytes, secs: float = 0.5) -> None:
         os.write(self.fd, b)
@@ -71,7 +78,7 @@ class Pane:
         try:
             subprocess.run(["tmux", "-L", self.sock, "kill-server"], capture_output=True, timeout=10)
         finally:
-            os.close(self.fd)
+            self.client.close()
 
 
 @pytest.fixture(params=["nano", "vim"])  # vim in $EDITOR: tmux's copy-mode-vi table
@@ -83,7 +90,7 @@ def pane(request):
 
 def test_the_wheel_scrolls_tmux_history_a_line_at_a_time(pane):
     assert all(m in pane.out for m in (b"?1000h", b"?1006h")), "mouse on: the page sees the app asking for the mouse"
-    pane.send(b"seq 1 300\r", 1.0)
+    pane.fill_history(300, clear=False)
     pane.send(UP * 10)
     assert pane.fmt("#{pane_in_mode} #{scroll_position}") == "1 9", "the first event enters copy-mode, the rest a line each"
     pane.send(DOWN * 4)
@@ -93,7 +100,7 @@ def test_the_wheel_scrolls_tmux_history_a_line_at_a_time(pane):
 
 
 def test_typing_after_a_wheel_up_leaves_copy_mode_and_reaches_the_shell(pane):
-    pane.send(b"seq 1 100\r", 1.0)
+    pane.fill_history(100, clear=False)
     pane.send(UP * 3)
     assert pane.fmt("#{pane_in_mode}") == "1"
     pane.send(EXIT + b"echo TYPED\r", 0.8)
@@ -105,7 +112,7 @@ def test_typing_after_a_wheel_up_leaves_copy_mode_and_reaches_the_shell(pane):
 
 
 def test_clear_drops_tmux_history(pane):
-    pane.send(b"seq 1 100\r", 1.0)
+    pane.fill_history(100, clear=False)
     assert int(pane.fmt("#{history_size}")) > 50
     pane.send(UP * 2 + EXIT + CLEAR)
     assert pane.fmt("#{pane_in_mode} #{history_size}") == "0 0"
@@ -122,14 +129,16 @@ def test_the_alternate_screen_gets_arrow_keys(pane, tmp_path):
 
 
 def test_a_reattach_leaves_copy_mode(pane):
-    pane.send(b"seq 1 100\r", 1.0)
+    pane.fill_history(100, clear=False)
     pane.send(UP * 3)
     assert pane.fmt("#{pane_in_mode}") == "1"
     pane.tmux("detach-client", "-s", "s1")  # the app quits or reloads: the session lives on, still in copy-mode
     pane.pump(0.5)
-    os.close(pane.fd)
+    pane.client.close()
+    with pytest.raises(ChildProcessError):
+        os.waitpid(pane.client.pid, os.WNOHANG)
     again = Pane("nano", pane.sock)  # the next launch: new-session -A, and a page that sent no wheel up
-    pane.fd = again.fd
+    pane.client = again.client
     assert pane.fmt("#{pane_in_mode}") == "0"
     again.send(b"echo BACK\r", 0.8)
     assert "BACK" in pane.tmux("capture-pane", "-p", "-t", "s1").splitlines(), "the first keys reach the shell"
@@ -199,7 +208,7 @@ def copied(pane: Pane) -> str:
 
 
 def test_a_drag_selects_in_tmux_history_and_its_end_copies_to_the_page(pane):
-    pane.send(b"clear; seq 1 300\r", 1.0)
+    pane.fill_history()
     rows = pane.tmux("capture-pane", "-p", "-t", "s1").splitlines()  # rows[y - 1] is row y
     pane.send(press(1, 5) + drag(3, 6) + drag(3, 8))
     assert pane.fmt("#{pane_in_mode} #{selection_present}") == "1 1", "a drag starts a copy-mode selection"
@@ -228,7 +237,7 @@ def test_the_selection_stays_on_its_text_while_output_streams(pane):
 
 
 def test_the_wheel_mid_drag_and_the_edges_extend_the_selection_into_history(pane):
-    pane.send(b"clear; seq 1 300\r", 1.0)
+    pane.fill_history()
     pane.send(press(1, 10) + drag(2, 10))
     pane.send(UP * 20)
     assert int(pane.fmt("#{scroll_position}")) > 0
@@ -247,7 +256,7 @@ def test_the_wheel_mid_drag_and_the_edges_extend_the_selection_into_history(pane
 def test_a_press_in_an_edge_row_nudged_inward_scrolls_nothing(pane):
     # tmux scrolls when a drag starts in its top or bottom row, so the page sends nothing while one stays in its press's
     # edge row (ghostty-web's own selection has it): the first report is the row it moved into
-    pane.send(b"clear; seq 1 300\r", 1.0)
+    pane.fill_history()
     for y, inward in ((1, 2), (24, 23)):
         pane.send(UP * 6 + DOWN * 2)  # scrolled into the history, so the bottom row could scroll down too
         assert pane.fmt("#{scroll_position}") == "3"
@@ -270,7 +279,7 @@ def test_a_drag_selects_even_when_the_app_asked_for_the_mouse(pane, tmp_path):
 
 def test_the_wheel_down_mid_drag_keeps_a_selection_begun_in_history(pane):
     # the wheel up enters copy-mode -e, which leaves at the bottom: a selection being dragged stops a line short of it
-    pane.send(b"clear; seq 1 300\r", 1.0)
+    pane.fill_history()
     pane.send(UP * 6)
     pane.send(press(1, 5) + drag(3, 8))
     pane.send(b"\x1b[<65;3;8M" * 8)
@@ -282,7 +291,7 @@ def test_the_wheel_down_mid_drag_keeps_a_selection_begun_in_history(pane):
 
 def test_a_press_in_an_edge_row_then_the_wheel_scrolls_with_the_wheel(pane):
     # the page reports the drag a row in until the pointer leaves the press's edge row: one held in it, tmux would scroll on its own
-    pane.send(b"clear; seq 1 300\r", 1.0)
+    pane.fill_history()
     pane.send(press(5, 24) + drag(5, 23) + b"\x1b[<64;5;24M" * 10 + drag(6, 23), 1.5)
     assert pane.fmt("#{pane_in_mode} #{scroll_position}") == "1 10", "bottom row, wheel up: up it stays"
     pane.send(release(6, 24))
@@ -298,7 +307,7 @@ def test_a_press_in_an_edge_row_then_the_wheel_scrolls_with_the_wheel(pane):
 
 def test_a_released_selection_stays_till_a_click_or_a_key_and_the_wheel_leaves_it_alone(pane):
     # the release copies without clearing (MouseDragEnd1Pane copy-pipe-no-clear, stop-selection): the text stays selected
-    pane.send(b"clear; seq 1 300\r", 1.0)
+    pane.fill_history()
     sel = "#{pane_in_mode} #{selection_present} #{selection_start_y} #{selection_end_y}"
     pane.send(press(1, 5) + drag(3, 6) + drag(3, 8))
     pane.send(release(3, 8))
@@ -327,7 +336,7 @@ def test_greenlight_s_own_send_gets_through_a_kept_selection(pane, tmp_path, mon
     monkeypatch.setattr(ade_basement, "TMUX_SOCKET", pane.sock)
     handle = pane.fmt("#{pane_id}")
     for text, enter in (("echo sent-brief", True), ("x", False)):
-        pane.send(b"clear; seq 1 300\r", 1.0)
+        pane.fill_history()
         pane.send(press(1, 5) + drag(3, 6) + drag(3, 8))
         pane.send(release(3, 8))
         assert pane.fmt("#{pane_in_mode} #{selection_present}") == "1 1", "kept"
@@ -355,7 +364,7 @@ BADGE = re.compile(rb"\[\d+/\d+\]")  # copy-mode's position indicator, top right
 
 def test_a_drag_shows_no_position_badge_and_the_wheel_still_does(pane):
     # #458: a drag's copy-mode is a selection, not a trip into the history, so it draws no [0/N] over the top row
-    pane.send(b"clear; seq 1 300\r", 1.0)
+    pane.fill_history()
     pane.out = b""
     pane.send(press(1, 5) + drag(3, 6) + drag(3, 8))
     assert pane.fmt("#{pane_in_mode} #{selection_present}") == "1 1", "held: still tmux's copy-mode selection"

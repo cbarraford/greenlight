@@ -186,6 +186,32 @@ def test_reuse_of_split_mac_checks_follows_the_suite(isolated):
 
 # ---- 2. Unthrottled local execution (tryout.py & run_py_tests.py) ----
 
+def test_tmux_workers_collect_every_case_exactly_once():
+    import run_py_tests as rpt
+
+    suite = ROOT / "tests" / "test_tmux_scroll.py"
+
+    def collected(jobs):
+        ids = []
+        for _, cmd in jobs:
+            result = subprocess.run([*cmd, "--collect-only"], cwd=ROOT,
+                                    capture_output=True, text=True, timeout=60, check=True)
+            ids.extend(line for line in result.stdout.splitlines() if "test_tmux_scroll.py::" in line)
+        return sorted(ids)
+
+    serial = rpt._suite_commands([], [suite], 1, False)
+    parallel = rpt._suite_commands([], [suite], 2, False)
+    assert len(serial) == 1 and "-k" not in serial[0][1]
+    assert len(parallel) == 2
+    expected = collected(serial)
+    assert any("[vim]" in case for case in expected) and any("[nano]" in case for case in expected)
+    assert any("[" not in case for case in expected)
+    assert collected(parallel) == expected
+    covered = rpt._suite_commands([], [suite], 2, True)
+    assert all("--parallel-mode" in cmd for _, cmd in covered)
+    assert [cmd[-2:] for _, cmd in covered] == [cmd[-2:] for _, cmd in parallel]
+
+
 def test_local_slots_default_jobs_batching_and_multislot_lock(isolated, tmp_path, monkeypatch):
     _, tryout, rpt, *_ = isolated
 
@@ -228,6 +254,7 @@ def test_local_slots_default_jobs_batching_and_multislot_lock(isolated, tmp_path
         assert rpt.default_lock_slots("make test-py") == 4
         assert rpt.default_lock_slots("page tests (webkit)") == 1
         assert rpt.default_lock_slots("page tests (chromium)") == 1
+        assert rpt.default_lock_slots("js coverage") == 1
     with mock.patch.object(rpt.sys, "platform", "linux"), \
          mock.patch.object(rpt.os, "cpu_count", return_value=16), \
          mock.patch.object(rpt, "_host_ram_gb", return_value=8.0):

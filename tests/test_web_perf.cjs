@@ -72,6 +72,35 @@ test("dashboard: compact ticks replace meters and preserve pending actions until
   await page.close();
 });
 
+test("dashboard: compact ticks reuse indexes, keep questions on the right host and settle timeouts", async browser => {
+  const page = await bootDash(browser);
+  const result = await page.evaluate(p => {
+    ui.view = "list";
+    const twin = {...p, _runHost: "local", path: "/local/alpha"};
+    const ts = 1800000000;
+    mc.update({ts, rev: "a:1", pucks: [p, twin], trees: [{path: p.path, project: "widgets"}]});
+    const q = {id: "q1", text: "First?", host: "local", ws: ["other", p.name]};
+    mc.bell(2, false, [q, {...q, id: "q2", text: "Second?"}]);
+    setSearch("alpha");
+    const rows = ui.snap.pucks, map = ui.puckMap, repos = ui.treeRepoByPath, index = SEARCH.index;
+    ui.acting[p.name] = {at: 1};
+    mc.heartbeat({ts: ts+1, hostMetrics: {cpu: 17}});
+    const tick = [rows === ui.snap.pucks, map === ui.puckMap, repos === ui.treeRepoByPath, index === SEARCH.index,
+      index.has(rows[0]), ui.snap.ts, ui.snap.hostMetrics.cpu, Object.hasOwn(ui.acting, p.name),
+      ui.snap.pucks.map(x => x.asked?.id || "")];
+    mc.bell(1, false, [{...q, host: "remote"}]);
+    mc.heartbeat({ts: ts+2});
+    const next = ui.snap.pucks.map(x => x.asked?.id || "");
+    mc.update({ts: ts+3, rev: "a:2", pucks: [twin], trees: []});
+    return [tick, next, map !== ui.puckMap, index !== SEARCH.index, ui.treeRepoByPath.size,
+      puckOf(p.name).path, !!puckOf(p.name).asked];
+  }, mkPuck("alpha", {_runHost: "remote"}));
+  assert.deepStrictEqual(result, [[true, true, true, true, true, 1800000001, 17, false, ["", "q1"]],
+    ["q1", ""], true, true, 0, "/local/alpha", false]);
+  assert.deepStrictEqual(page._errs, []);
+  await page.close();
+});
+
 test("dashboard: a full mc.update keeps unchanged cells and #q, drops removed pucks, and repaints a changed ring", async browser => {
   const page = await bootDash(browser);
   const p1 = mkPuck("alpha", { state: "raised", step: "merge" });

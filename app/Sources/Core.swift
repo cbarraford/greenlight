@@ -1294,8 +1294,10 @@ final class Core: ObservableObject {
     }
     func watchTurn() {  // ponytail: one turn per 5 minutes at most, everything new batched; a knob if it nags or lags
         expireStaleApprovals()
+        guard watch, !fresh.isEmpty, run == nil, clearing == 0, queue.isEmpty, !hasPendingApproval,
+              Date().timeIntervalSince(watchedAt) > 300 else { return }
         let (ask, hold) = inScope(fresh, pucks, scope())  // another project's waits: the chat speaks for the windows you're in
-        guard watch, !ask.isEmpty, run == nil, clearing == 0, queue.isEmpty, !hasPendingApproval, Date().timeIntervalSince(watchedAt) > 300 else { return }
+        guard !ask.isEmpty else { return }
         watchedAt = Date()
         let list = ask.sorted { $0.key < $1.key }.map { "- \($0.key): \($0.value)" }.joined(separator: "\n")
         fresh = hold

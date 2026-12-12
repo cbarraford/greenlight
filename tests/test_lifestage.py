@@ -12,6 +12,7 @@ import audit
 import dash
 import greenlight
 import lifestage
+import workbench
 
 
 def _u(name):
@@ -517,3 +518,40 @@ def test_lifestage_cli_piles_and_custom_phases(lifestage_env, tmp_path):
     assert _life(_mr(labels=["ok"]), project="acme/auto-reb") == ("3.4", "waiting", "reviewers", None)
     (greenlight.STATE / "signoffs.json").write_text(json.dumps({"acme/auto-reb#7": ["rev_so"]}))
     assert _life(_mr(labels=["ok"], detailed_merge_status="need_rebase"), project="acme/auto-reb") == ("3.3", "yours", "your agent", "Rebase !7")
+
+
+@pytest.mark.parametrize(("status", "pile", "state"), [
+    ("active", "yours", "quiet"),
+    ("paused", "yours", "quiet"),
+    ("complete", "done", "done"),
+    ("archived", "parked", "quiet"),
+])
+def test_local_goal_placement_preserves_status_and_live_questions(gl_home, tmp_path, status, pile, state):
+    local = {"state": status, "goal": "prototype"}
+    step = workbench.local_step(local)
+    row = {"local": local, "next": step, "name": "prototype", "path": str(tmp_path), "agent": {"state": "none"}}
+    placement = lifestage.place(row)
+    assert (placement["pile"], placement["do"]) == (pile, step["action"])
+    assert dash.state_of(row) == (state, step["action"])
+    row["agent"] = {"state": "waiting", "asking": {"kind": "trust"}}
+    assert dash.state_of(row)[0] == "needs"
+
+
+def test_checks_use_canonical_path_and_then_name_without_leaking_self_test(gl_home, tmp_path):
+    checkout = tmp_path / "project"
+    checkout.mkdir()
+    link = tmp_path / "alias"
+    link.symlink_to(checkout)
+    row = {"path": str(link), "name": "same", "goal": "ship"}
+    assert lifestage.checks(row) == {"done_condition": None, "self_test": None}
+    lifestage.save("preflight", "same", {"goal": "ship", "ok": True})
+    lifestage.save("selftest", "same", {"exit": 0, "tree": "old"})
+    lifestage.scenarios_save(str(checkout), ["open it"])
+    observed = lifestage.checks(row)
+    assert observed["done_condition"]["ok"] and observed["self_test"] is None
+    assert observed["scenarios"] == ["open it"]
+    lifestage.save("preflight", str(checkout), {"goal": "ship", "ok": False})
+    assert not lifestage.checks(row)["done_condition"]["ok"]
+    lifestage._file("preflight", str(link)).write_text("{")
+    assert lifestage.checks(row)["done_condition"]["ok"]
+    assert lifestage.checks({**row, "goal": "different"})["done_condition"] is None

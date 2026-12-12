@@ -39,6 +39,7 @@ Stdlib only; never imports greenlight.py (its import reads config and may call t
 import contextlib
 import copy
 import fcntl
+from functools import cached_property
 import hashlib
 import heapq
 import json
@@ -152,68 +153,149 @@ def safe(name):
     return quote(name, safe="")
 
 
+def _card_filename(name):
+    return f"{safe(name)}.json"
+
+
+def _owner_filename(worktree_id):
+    return f".owner-{digest(worktree_id)}"
+
+
 def path(name):
-    return DIR / f"{safe(name)}.json"
+    return DIR / _card_filename(name)
 
 
 def owner_file(worktree_id):
-    return DIR / f".owner-{digest(worktree_id)}"
+    return DIR / _owner_filename(worktree_id)
+
+
+def _owner(wid):
+    record = _read_cached_json(owner_file(wid), _OWNER_CACHE)
+    return record["card"] if record and record.get("id") == wid and "card" in record else None
+
+
+def _legacy_owners():
+    for card_file in DIR.glob("*.json"):
+        ent = _read_cached_card_entry(card_file)
+        if ent and ent[1]:
+            card = json.loads(ent[0])
+            if card.get("ws"):
+                yield ent[1], card["ws"]
+
+
+def _migrate_owners():
+    with index_write_lock():
+        if (DIR / ".owners-migrated").exists():
+            return
+        for wid, name in _legacy_owners():
+            with contextlib.suppress(OSError):
+                dest = owner_file(wid)
+                tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
+                tmp.write_text(json.dumps({"id": wid, "card": name}))
+                os.replace(tmp, dest)
+        (DIR / ".owners-migrated").touch()
 
 
 def owner_keys(ids, migrate=True):
     """Resolve IDs in O(N), migrating legacy cards once across all future scans."""
-    owners, missing = {}, set()
-    for wid in ids:
-        record = _read_cached_json(owner_file(wid), _OWNER_CACHE)
-        if record and record.get("id") == wid and "card" in record:
-            owners[wid] = record["card"]
-            continue
-        missing.add(wid)
-    if missing and not (DIR / ".owners-migrated").exists() and not migrate:
-        # Preview callers still need legacy ownership, but must not create pointers.
-        for card_file in DIR.glob("*.json"):
-            ent = _read_cached_card_entry(card_file)
-            if ent and ent[1] in missing:
-                card = json.loads(ent[0])
-                if card.get("ws"):
-                    owners[card["id"]] = card["ws"]
-    if missing and not (DIR / ".owners-migrated").exists() and migrate:
-        with index_write_lock():
-            if not (DIR / ".owners-migrated").exists():
-                for card_file in DIR.glob("*.json"):
-                    ent = _read_cached_card_entry(card_file)
-                    if not ent or not ent[1]:
-                        continue
-                    card = json.loads(ent[0])
-                    if card.get("id") and card.get("ws"):
-                        with contextlib.suppress(OSError):
-                            record = {"id": card["id"], "card": card["ws"]}
-                            of = owner_file(card["id"])
-                            tmp = of.with_name(f".{of.name}.{os.getpid()}.tmp")
-                            tmp.write_text(json.dumps(record))
-                            os.replace(tmp, of)
-                            if card["id"] in missing:
-                                owners[card["id"]] = card["ws"]
-                (DIR / ".owners-migrated").touch()
+    ids = set(ids)
+    owners = {wid: name for wid in ids if (name := _owner(wid)) is not None}
+    missing = ids - owners.keys()
+    if missing and not (DIR / ".owners-migrated").exists():
+        if not migrate:
+            owners.update((wid, name) for wid, name in _legacy_owners() if wid in missing)
+        else:
+            _migrate_owners()
+    # A concurrent writer may have created a pointer while we checked the legacy cards.
     for wid in missing - owners.keys():
-        record = _read_cached_json(owner_file(wid), _OWNER_CACHE)
-        if record and record.get("id") == wid and "card" in record:
-            owners[wid] = record["card"]
+        if (name := _owner(wid)) is not None:
+            owners[wid] = name
     return owners
+
+
+def _state_filenames(count: int) -> set[str] | None:
+    """Skip missing files in bulk reads. Fall back to direct lookups for a large archive.
+
+    All card and pointer filenames are ASCII (URL-escaped or hashed). Folding
+    case means a differently cased spelling still gets a real filesystem check
+    on both case-sensitive and case-insensitive volumes.
+    """
+    if count < 32:
+        return None
+    try:
+        names = set()
+        with os.scandir(DIR) as entries:
+            for index, entry in enumerate(entries):
+                if index >= 4 * count:
+                    return None
+                names.add(entry.name.lower())
+        return names
+    except FileNotFoundError:
+        return set()
+    except OSError:
+        return None
+
+
+class CardSnapshot:
+    """One read-only view of owner pointers and card bytes for a display refresh.
+
+    Key assignment depends on the entire set of rows, which can differ between views.
+    Share only the file inputs, including misses. Never use this for a write or dispatch.
+    """
+
+    def __init__(self):
+        self._entries: dict[str, tuple[str, str | None] | None] = {}
+        self._owners: dict[str, str | None] = {}
+        self._files: set[str] | None = None
+
+    @cached_property
+    def _legacy(self):
+        if (self._files is not None and not self._files) or (DIR / ".owners-migrated").exists():
+            return {}
+        return dict(_legacy_owners())
+
+    def _entry(self, name):
+        if name not in self._entries:
+            present = self._files is None or (bool(self._files) and _card_filename(name).lower() in self._files)
+            self._entries[name] = _read_cached_card_entry(path(name)) if present else None
+        return self._entries[name]
+
+    def _id(self, name):
+        ent = self._entry(name)
+        return (True, ent[1]) if ent is not None else (False, None)
+
+    def keyed(self, rows):
+        if not self._entries and not self._owners and any(not r.get("card") for r in rows):
+            self._files = _state_filenames(len(rows))
+        for row in rows:
+            wid = row["id"]
+            if not row.get("card") and wid not in self._owners:
+                present = self._files is None or (bool(self._files) and _owner_filename(wid) in self._files)
+                owner = _owner(wid) if present else None
+                self._owners[wid] = owner or self._legacy.get(wid)
+        return _assign_keys(rows, self._owners, self._id)
+
+    def load(self, name):
+        # Reparse the bytes so views cannot mutate each other's nested card data.
+        return _decode_card(name, self._entry(name))
 
 
 def keyed(rows, migrate=True):
     """Assign durable card keys. A reused display name must not inherit a different worktree's state."""
+    owners = owner_keys({r["id"] for r in rows if not r.get("card")}, migrate=migrate)
+    return _assign_keys(rows, owners, _card_id)
+
+
+def _assign_keys(rows, owners, card_id):
     claimed_bare = set()
     assigned = set()
     literal_names = {r["name"] for r in rows}
-    owners = owner_keys({r["id"] for r in rows if not r.get("card")}, migrate=migrate)
     for r in rows:
         requested = r.get("card")
         if not requested:
             requested = owners.get(r["id"])
         if requested and requested not in assigned:
-            req_exists, req_id = _card_id(requested)
+            req_exists, req_id = card_id(requested)
             if not req_exists or req_id in (None, r["id"]):
                 r["card"] = requested
                 assigned.add(requested)
@@ -222,11 +304,11 @@ def keyed(rows, migrate=True):
         base = f"{name}@id-{digest(r['id'])}"
         qualified, suffix = base, 2
         while True:
-            q_exists, q_id = _card_id(qualified)
+            q_exists, q_id = card_id(qualified)
             if not (qualified in assigned or qualified in literal_names and qualified != name or q_exists and q_id not in (None, r["id"])):
                 break
             qualified, suffix = f"{base}~{suffix}", suffix + 1
-        bare_exists, bare_id = _card_id(name)
+        bare_exists, bare_id = card_id(name)
         owned_bare = bare_exists and bare_id == r["id"]
         free_bare = not bare_exists or bare_id is None
         if q_exists:
@@ -249,7 +331,10 @@ def blank(name):
 
 
 def load(name):
-    ent = _read_cached_card_entry(path(name))
+    return _decode_card(name, _read_cached_card_entry(path(name)))
+
+
+def _decode_card(name, ent):
     if ent is None:
         return blank(name)
     return blank(name) | json.loads(ent[0])

@@ -2,6 +2,7 @@
 import contextlib
 import json
 import os
+import random
 import signal
 import subprocess
 import sys
@@ -48,6 +49,39 @@ def test_parse_coverage_xml_emit_thresholds_and_prepare_cov_env(tmp_path):
 
         errs_fail = run_py_tests._emit_coverage(xml, env, fail_under=90.0, min_file=70.0)
         assert len(errs_fail) == 2
+
+
+def test_js_probes_use_v8_offsets_after_astral_characters_and_crlf():
+    source = "// 🧭\r\n  a()\r\n  b('🚀')\r\nc()"
+    probes = js_coverage._line_probes(source)
+    assert probes == [(1, 9, 12), (2, 16, 23), (3, 25, 28)]
+    ranges = [
+        {"startOffset": 0, "endOffset": 28, "count": 9},
+        {"startOffset": 9, "endOffset": 23, "count": 2},
+        {"startOffset": 16, "endOffset": 23, "count": 0},
+        {"startOffset": 25, "endOffset": 27, "count": 0},  # only part of the line
+    ]
+    hits = {}
+    js_coverage._apply_v8_ranges(probes, [{"ranges": ranges}], hits, 20)
+    assert hits == {21: 2, 22: 0, 23: 9}
+
+
+def test_js_range_sweep_matches_full_search_including_ties_and_overlaps():
+    rng = random.Random(4539)
+    probes = [(i, i * 10 + 2, i * 10 + 7) for i in range(80)]
+    hits, expected = {}, {}
+    for _ in range(6):
+        ranges = [(rng.randrange(800), rng.randrange(1, 85), rng.randrange(5)) for _ in range(300)]
+        # Same-width overlaps prefer the later start. The last duplicate wins.
+        ranges.extend([(2, 7, 1), (0, 7, 2), (2, 7, 3), (2, 0, 4)])
+        entries = [{"startOffset": a, "endOffset": a + width, "count": c} for a, width, c in ranges]
+        js_coverage._apply_v8_ranges(probes, [{"ranges": entries[:99]}, {"ranges": entries[99:]}], hits, 5)
+        for i, first, last in probes:
+            matches = [(width, -a, -order, c) for order, (a, width, c) in enumerate(ranges)
+                       if a <= first and a + width >= last]
+            if matches:
+                expected[i + 5] = max(expected.get(i + 5, 0), min(matches)[-1])
+        assert hits == expected
 
 
 def test_js_coverage_aggregation_lcov_and_cli(tmp_path, monkeypatch):

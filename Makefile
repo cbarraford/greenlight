@@ -44,7 +44,7 @@ typecheck-py: ## mypy on all of scripts/, per-file error counts may only fall (s
 check-diff: ## diff-scoped quality ratchet (stricter lint, mypy, function size, Swift evalJS)
 	$(PY) scripts/check_diff_quality.py
 
-coverage: coverage-py ## Python tests with combined coverage.xml report (>= 80% gate)
+coverage: coverage-py ## Python tests with combined coverage.xml (>= 85% total / >= 80% per file)
 
 coverage-py: ## Python coverage with subprocess tracking and >= 85% total / >= 80% per-file floor
 	$(PY) scripts/run_py_tests.py --coverage coverage.xml --fail-under 85 --min-file 80
@@ -70,6 +70,12 @@ perf: ## Synthetic backend, interaction, and memory scorecard (requires Chromium
 	$(PY) tests/bench_dashboard.py
 	$(PY) tests/bench_dashboard.py --unresolved
 	$(PY) tests/bench_dashboard.py --detail
+	$(PY) tests/bench_dashboard.py --populated --thumb-kib 64
+	$(PY) tests/bench_dashboard.py --native --rows 50
+	$(PY) tests/bench_dashboard.py --native --rows 50 --panes
+	$(PY) tests/bench_dashboard.py --native --rows 50 --detail
+	$(PY) tests/bench_dashboard.py --chief --rows 1000
+	$(PY) tests/bench_panes.py
 	node tests/test_list_perf.cjs
 	node tests/perf_terminal.cjs
 	node tests/perf_pty.cjs

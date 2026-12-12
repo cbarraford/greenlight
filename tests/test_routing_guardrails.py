@@ -129,16 +129,19 @@ def test_verify_builder_fix_skips_verify_prompt_pick(cfg):
     dash.settings("prompt-agent-set", "app/verify", "{}")
 
 
-def _dispatch_env(monkeypatch, launched, fail=()):
+def _dispatch_env(monkeypatch, launched, fail=(), *, live=None):
     def fake_launch(agent, wid, prompt, model=None):
         launched.append((agent, model))
         if agent in fail:
             raise RuntimeError("orca agent launch: You've hit your usage limit")
     monkeypatch.setattr(orchestrate, "launch", fake_launch)
     monkeypatch.setattr(orchestrate, "brief", lambda r, card, handoff="": "brief")
-    monkeypatch.setattr(orchestrate, "live_worktree", lambda r, snapshot=None: {"comment": "", "agents": []})
-    monkeypatch.setattr(orchestrate, "branch_changed", lambda r, live: False)
-    monkeypatch.setattr(orchestrate, "link_changed", lambda r, live: False)
+    if live is None:
+        monkeypatch.setattr(orchestrate, "live_worktree", lambda r, snapshot=None: {"comment": "", "agents": []})
+        monkeypatch.setattr(orchestrate, "branch_changed", lambda r, live: False)
+        monkeypatch.setattr(orchestrate, "link_changed", lambda r, live: False)
+    else:
+        monkeypatch.setattr(orchestrate, "live_worktree", live)
     monkeypatch.setattr(orchestrate, "active_agent_blocks", lambda live, r, rl=False: False)
     monkeypatch.setattr(orchestrate, "branch_has_open_mr", lambda r: False)
 
@@ -1009,3 +1012,193 @@ def test_last_builder_reads_a_roleless_fix_at_verified_as_a_build(cfg):
     verifier = {"activity": [{"kind": "attempt", "step": "verified", "summary": "Started verify (agy via basement)"},
                              {"kind": "dispatch", "step": "ci_green", "agent": "codex"}]}
     assert orchestrate.last_builder(_verify_row("a"), verifier, agents) == "codex"  # a verifier's launch still isn't one
+
+
+@pytest.mark.parametrize("fails_on", [1, 2])
+def test_full_send_lookup_failure_rejects_launch_without_trying_another_route(cfg, monkeypatch, fails_on):
+    launched = []
+    _dispatch_env(monkeypatch, launched)
+    r = row("failed-lookup", card="failed-lookup")
+    member = mock.Mock(side_effect=[False] * (fails_on - 1) + [OSError("membership unavailable")])
+    monkeypatch.setattr(orchestrate.fullsend, "is_member", member)
+    agent, reason = orchestrate.dispatch(r, ws_state.load(r["card"]))
+    assert agent is None and "membership unavailable" in reason
+    assert member.call_count == fails_on
+    assert not launched
+
+
+def test_dispatch_uses_one_prompt_pick_for_order_and_effort(cfg, monkeypatch):
+    r = row("picked", card="picked")
+    picked = mock.Mock(return_value=("codex", "gpt-5.5", "high"))
+    monkeypatch.setattr(orchestrate, "prompt_pick", picked)
+    monkeypatch.setattr(orchestrate, "brief", lambda *a: "brief")
+    launch = mock.Mock()
+    monkeypatch.setattr(orchestrate, "launch", launch)
+    assert orchestrate.dispatch(r, ws_state.load("picked")) == ("codex", "")
+    launch.assert_called_once_with("codex", r["id"], "brief", model="gpt-5.5", effort="high")
+    picked.assert_called_once_with(r)
+
+
+@pytest.mark.parametrize("change", ["generation", "review", "read_timeout"])
+def test_quota_fallback_rechecks_authorization_after_preparing_its_brief(cfg, monkeypatch, change):
+    launched = []
+    _dispatch_env(monkeypatch, launched, fail=["claude"])
+    r = row("guard", card="guard", _fs_generation="original", _review_assignment="initial", _workspace_tick=True)
+    prepared = []
+
+    def prepare_brief(r, card, handoff):
+        prepared.append(handoff)
+        return "brief"
+
+    def generation(_):
+        if len(prepared) == 2:
+            if change == "read_timeout":
+                raise TimeoutError("private-read-path")
+            if change == "generation":
+                return "replacement"
+        return "original"
+
+    wake = mock.Mock()
+    monkeypatch.setattr(orchestrate, "brief", prepare_brief)
+    monkeypatch.setattr(orchestrate.fullsend, "generation", generation)
+    monkeypatch.setattr(orchestrate.fullsend, "wake", wake)
+    monkeypatch.setattr(orchestrate, "_review_current", lambda *_: change != "review" or len(prepared) < 2)
+    agent, reason = orchestrate.dispatch(r, ws_state.load("guard"))
+    assert agent is None and orchestrate._launch_rejected(reason)
+    assert len(prepared) == 2 and prepared[1] and launched == [("claude", None)]
+    assert "private-read-path" not in reason
+    if change == "read_timeout":
+        assert r["_preflight_deferred"]
+        wake.assert_called_once()
+    else:
+        wake.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["unchanged", "goal", "head", "peer", "assignment"])
+def test_quota_fallback_rechecks_live_state_after_preparing_its_brief(cfg, monkeypatch, change):
+    launched = []
+    target, peer = (row(name, mr=True, card=name) for name in ("target", "peer"))
+    rows = {r["id"]: {"branch": r["branch"], "comment": "", "agents": []} for r in (target, peer)}
+    _dispatch_env(monkeypatch, launched, fail=["claude"], live=lambda r: rows[r["id"]])
+    monkeypatch.setattr(greenlight, "orca", lambda *a: {"worktrees": []})
+    monkeypatch.setattr(orchestrate, "scanned_mr_state", lambda r: "initial")
+    monkeypatch.setattr(orchestrate, "current_mr_state", lambda r: "initial")
+
+    def prepare_brief(r, card, handoff):
+        if handoff:
+            if change == "goal":
+                rows[target["id"]]["comment"] = "hold"
+            elif change == "head":
+                monkeypatch.setattr(orchestrate, "current_mr_state", lambda r: "new head")
+            elif change == "peer":
+                rows[peer["id"]]["agents"] = [{"state": "working"}]
+            elif change == "assignment":
+                ws_state.save(card | {"branch": "changed"})
+        return "brief"
+
+    brief = mock.Mock(side_effect=prepare_brief)
+    monkeypatch.setattr(orchestrate, "brief", brief)
+    card = ws_state.load(target["card"])
+    agent, reason = orchestrate.dispatch(target, card, peers=[peer], assignment=ws_state.situation_token(card))
+    assert brief.call_count == 2 and brief.call_args.args[2]
+    if change == "unchanged":
+        assert (agent, reason) == ("codex", "")
+        assert launched == [("claude", None), ("codex", None)]
+        return
+    why = "linked workspace active or pending" if change == "peer" else "workspace or request changed"
+    assert agent is None and reason == f"rejected: {why} before quota fallback"
+    assert launched == [("claude", None)]
+
+
+def test_ambiguous_quota_fallback_never_tries_a_third_agent(cfg, monkeypatch):
+    _dispatch_env(monkeypatch, [])
+    greenlight.CONFIG["agents"] = ["claude", "codex", "agy"]
+    launch = mock.Mock(side_effect=[RuntimeError("usage limit reached"), TimeoutError("timeout after login expired: private")])
+    monkeypatch.setattr(orchestrate, "launch", launch)
+    r = row("uncertain", card="uncertain")
+    agent, reason = orchestrate.dispatch(r, ws_state.load("uncertain"))
+    assert agent is None and not orchestrate._launch_rejected(reason)
+    assert "unconfirmed" in reason and "private" not in reason
+    assert [call.args[0] for call in launch.call_args_list] == ["claude", "codex"]
+
+
+def test_quota_fallback_checks_new_links_even_without_a_source_branch(cfg, monkeypatch):
+    launched = []
+    _dispatch_env(monkeypatch, launched, fail=["claude"])
+    r = row("branch", mr=True, card="branch")
+    r["mr"].pop("source_branch")
+    monkeypatch.setattr(orchestrate, "current_mr_state", lambda r: "same")
+    monkeypatch.setattr(orchestrate, "scanned_mr_state", lambda r: "same")
+    peer = {"worktreeId": "new", "branch": "refs/heads/branch", "agents": [{"state": "working"}]}
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: {"worktrees": [peer]})
+    agent, reason = orchestrate.dispatch(r, ws_state.load(r["card"]))
+    assert not agent and "newly linked workspace active" in reason
+    assert launched == [("claude", None)]
+
+
+@pytest.mark.parametrize("change", ["goal", "branch", "link", "listing", "lookup"])
+def test_quota_fallback_rechecks_the_scanned_peer_before_launch(cfg, monkeypatch, change):
+    launched = []
+    target, peer = (row(name, mr=True, card=name) for name in ("target", "peer"))
+    monkeypatch.setattr(orchestrate, "current_mr_state", lambda r: "same")
+    monkeypatch.setattr(orchestrate, "scanned_mr_state", lambda r: "same")
+
+    def live(r):
+        fresh = {"worktreeId": r["id"], "branch": r["branch"], "comment": "", "agents": []}
+        if r["id"] == peer["id"]:
+            if change == "lookup":
+                raise OSError("unavailable")
+            fresh.update({"goal": {"comment": "hold"}, "branch": {"branch": "new"}, "link": {"linkedPR": 42}}.get(change, {}))
+        return fresh
+
+    _dispatch_env(monkeypatch, launched, fail=["claude"], live=live)
+    listing = mock.Mock(side_effect=OSError("unavailable")) if change == "listing" else mock.Mock(return_value={"worktrees": []})
+    monkeypatch.setattr(greenlight, "orca", listing)
+    agent, reason = orchestrate.dispatch(target, ws_state.load("target"), peers=[peer])
+    assert not agent and "quota fallback" in reason
+    assert launched == [("claude", None)]
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ("gone", "workspace changed"),
+    ("branch", "workspace changed"),
+    ("link", "workspace changed"),
+    ("goal", "goal changed"),
+    ("listing", "couldn't recheck linked workspaces"),
+])
+def test_merge_stops_before_forge_read_when_linked_peer_changes(cfg, monkeypatch, change, reason):
+    target, peer = (row(name, step="merge", mr=True, card=name) for name in ("target", "peer"))
+
+    def live(r, snapshot):
+        fresh = {"worktreeId": r["id"], "branch": r["branch"], "comment": "", "agents": []}
+        if r["id"] == peer["id"]:
+            if change == "gone":
+                return None
+            fresh.update({"goal": {"comment": "revised"}, "branch": {"branch": "other"}, "link": {"linkedPR": 42}}.get(change, {}))
+        return fresh
+
+    listing = mock.Mock(side_effect=OSError("unavailable"))
+    forge = mock.Mock()
+    monkeypatch.setattr(orchestrate, "live_worktree", live)
+    monkeypatch.setattr(greenlight, "orca", listing)
+    monkeypatch.setattr(orchestrate, "current_mr_state", forge)
+    command, error = orchestrate.guard_merge(target, ["gh", "pr", "merge", "1"], peers=[peer])
+    assert command is None and reason in error
+    assert listing.call_count == int(change == "listing")
+    forge.assert_not_called()
+
+
+def test_fallback_cannot_use_a_model_that_became_the_full_send_builder(cfg, monkeypatch):
+    launched = []
+    _dispatch_env(monkeypatch, launched, fail=["claude"])
+    r = row("verify", step="verified", mr=True, card="verify")
+    monkeypatch.setattr(orchestrate, "current_mr_state", lambda r: "same")
+    monkeypatch.setattr(orchestrate, "scanned_mr_state", lambda r: "same")
+    monkeypatch.setattr(greenlight, "orca", lambda *args: {"worktrees": []})
+    monkeypatch.setattr(orchestrate, "prompt_pick", lambda _: None)
+    monkeypatch.setattr(guardrails, "candidates", lambda _: ([("claude", None), ("codex", "gpt-5.5")], "agents"))
+    monkeypatch.setattr(orchestrate.fullsend, "is_member", lambda _: bool(launched))
+    monkeypatch.setattr(orchestrate.fullsend, "route", lambda: ("codex", "gpt-5.5", None))
+    agent, reason = orchestrate.dispatch(r, ws_state.load("verify"))
+    assert not agent and "verifier" in reason.lower()
+    assert launched == [("claude", None)]
