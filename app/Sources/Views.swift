@@ -292,7 +292,7 @@ struct MsgView: View, Looked {
     let name: String  // passed in: MsgView doesn't observe Greenlight, which changes every second while working
     var ask: Question? = nil  // the inbox question this message asked, if any: open, or answered with which choice
     var busy: Bool = false  // passed in so MsgView re-renders when Core.run or Core.clearing changes
-    var isClaude: Bool = true  // passed in so Approve & run updates when switching harnesses
+    var canApprove: Bool  // updates when switching harnesses
     var body: some View {
         switch m.role {
         case .you: you
@@ -373,7 +373,7 @@ struct MsgView: View, Looked {
     var approvals: some View {
         let open = m.decided == nil, d = m.decided ?? "", mark = d == "approved" || d == "always" ? "done" : "close"
         let live = m.approvals.filter(\.runnable), keep = live.flatMap { $0.always ?? [] }
-        let off = busy || (!isClaude && live.contains(where: \.needsClaude))
+        let off = busy || !canApprove
         return VStack(alignment: .leading, spacing: DS.Space.s8) {
             if open {
                 if mono { Text("-- needs your approval --").font(chatFace(size: DS.TypeRole.body.size, weight: .bold)).foregroundColor(fg) }
@@ -391,6 +391,9 @@ struct MsgView: View, Looked {
                     Text(a.what).font(ds(DS.TypeRole.code, mono: true)).foregroundColor(open && a.runnable ? fg : dim).textSelection(.enabled)
                         .lineLimit(open ? nil : 2).fixedSize(horizontal: false, vertical: true)
                 }
+            }
+            if open && !canApprove, let call = live.first {
+                Text("Switch Chief to \(harnessDisplayName(call.engine ?? "claude")) to approve.").font(ui(DS.TypeRole.caption)).foregroundColor(dim)
             }
             if open && !keep.isEmpty {
                 Text("Always allow keeps: " + keep.map(ruleLabel).joined(separator: ", ")).font(ui(DS.TypeRole.caption)).foregroundColor(dim)
@@ -597,7 +600,7 @@ struct ChatView: View, Looked {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: DS.Space.s12) {  // 12 inside a turn, 24 between turns
                         ForEach(shown) { m in
-                            MsgView(m: m, c: c, name: c.name, ask: c.question(for: m), busy: c.run != nil || c.clearingCount(on: m.host ?? c.chatHost) > 0, isClaude: c.isClaude).padding(.top, m.role == .you && m.id != shown.first?.id ? DS.Space.s12 : 0)
+                            MsgView(m: m, c: c, name: c.name, ask: c.question(for: m), busy: c.run != nil || c.clearingCount(on: m.host ?? c.chatHost) > 0, canApprove: c.canApprove(m)).padding(.top, m.role == .you && m.id != shown.first?.id ? DS.Space.s12 : 0)
                         }
                         if let r = c.run { RunCard(r: r, c: c) }
                         ForEach(Array(c.queue.enumerated()), id: \.offset) { i, q in

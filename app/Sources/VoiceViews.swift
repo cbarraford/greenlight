@@ -302,7 +302,7 @@ struct StageTranscript: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: DS.Space.s12) {
                     ForEach(c.shown) { m in
-                        MsgView(m: m, c: c, name: c.name, ask: c.question(for: m), busy: c.run != nil || c.clearing > 0, isClaude: c.isClaude)
+                        MsgView(m: m, c: c, name: c.name, ask: c.question(for: m), busy: c.run != nil || c.clearing > 0, canApprove: c.canApprove(m))
                     }
                     if let r = c.run { RunCard(r: r, c: c) }
                     Color.clear.frame(height: 1).id("bottom")

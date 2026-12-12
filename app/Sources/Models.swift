@@ -88,6 +88,7 @@ struct Approval: Codable, Hashable, Identifiable {
     let what: String  // the command, or the call's input
     var kind: String? = nil  // nil: a transcript from before #292 (a rule)
     var always: [String]? = nil  // the Bash prefix rules Always allow keeps (chief_perms.always_rules)
+    var engine: String? = nil  // older cards came from Claude
     var runnable: Bool { kind != "blocked" }
     var needsClaude: Bool { kind != "exec" && kind != "blocked" }  // a rule rides on claude's --allowedTools
 }
@@ -269,6 +270,7 @@ final class Run: ObservableObject {
     @Published var thinking = false  // the status is a thinking phrase (Mulling…), not something the agent did
     @Published var plan: Plan?  // the agent's own task list, when it keeps one (TodoWrite, codex's todo list)
     var approvals: [Approval] = []  // calls it was denied (chat.py's approval event), shown under its reply
+    var pendingApproval: (card: Msg, decision: String)?
     var gotDone = false, checkIn = false, watch = false
     var handOff: String?  // Gemini Live: the hand-off this spoken turn answers (its lines are read under it)
     /// Core.carryOn's turn, from the agent it carries on from. Its [console: …] doesn't open after a Basement key since their answer
