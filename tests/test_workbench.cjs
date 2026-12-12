@@ -405,15 +405,21 @@ test("reopen at file and line, explicit file wins, superseded loads cannot navig
     const row = document.querySelector('.dff[data-path="f4"] .dl[data-at="22"]'), view = document.querySelector(".dfv");
     return row.getBoundingClientRect().top - view.getBoundingClientRect().top < 250;
   });
-  const y = async () => (await line.boundingBox()).y - (await page.locator(".dfv").boundingBox()).y;
-  const before = await y();
+  // WebKit can still be scrolling when Back is clicked. Measure at the same instant the app saves the view.
+  await line.evaluate(row => {
+    document.querySelector("#bar .back").addEventListener("click", () => {
+      window.__offsetAtBack = row.getBoundingClientRect().top - row.closest(".dfv").getBoundingClientRect().top;
+    }, {capture: true, once: true});
+  });
   await page.click("#bar .back");
+  const before = await page.evaluate(() => window.__offsetAtBack);
   await page.click('#main [data-name="draft-y"]');
   await page.click("#bar .back");
   await page.click('#main [data-name="feat-x"]');
   assert.equal(await page.getAttribute("#wp-tab-diff", "aria-selected"), "true");
   await reply(page, big);
-  assert.ok(Math.abs(await y() - before) < 3, "kept line offset");
+  const after = await line.evaluate(row => row.getBoundingClientRect().top - row.closest(".dfv").getBoundingClientRect().top);
+  assert.ok(Math.abs(after - before) < 3, `kept line offset (before ${before}, after ${after})`);
   await page.click('[aria-label="Reload the diff"]');
   const late = await lastPost(page, "tree");
   await page.evaluate(() => mc.openPage("feat-x", {file: "f2", line: 20}));
