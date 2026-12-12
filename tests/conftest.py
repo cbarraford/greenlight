@@ -140,3 +140,10 @@ def git_repo(tmp_path: Path):
         return repo
 
     return _make
+
+
+@pytest.fixture()
+def signed_in_agents(monkeypatch):
+    """Tests simulating agent launches need no local installations or sign-ins."""
+    import harness
+    monkeypatch.setattr(harness, "unavailable", lambda name: None)

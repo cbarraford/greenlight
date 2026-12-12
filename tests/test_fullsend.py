@@ -153,7 +153,7 @@ def test_route_order_puts_the_full_send_model_first(gl_home: Path, tmp_path: Pat
     assert orchestrate.route_order(row, ws_state.blank("ws-7"), first="codex")[0][0] == "codex"  # a handoff still leads
 
 
-def test_dispatch_launches_with_full_send_effort(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_dispatch_launches_with_full_send_effort(signed_in_agents, gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     row = _row(str(tmp_path))
     fullsend.set_member(str(tmp_path), "ws-7", "ws-7", True)
     launched: list[dict[str, Any]] = []
@@ -290,7 +290,7 @@ def test_guard_merge_refuses_once_it_left_full_send(gl_home: Path, tmp_path: Pat
     assert out[0] is None and "left full send" in out[1]
 
 
-def test_verifier_and_launch_fallback(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_verifier_and_launch_fallback(signed_in_agents, gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     row = _row(str(tmp_path), step="verified")
     fullsend.set_member(str(tmp_path), "ws-7", "ws-7", True, wid="wt-7")
     monkeypatch.setattr(orchestrate, "prompt_pick", lambda r: None)
@@ -358,6 +358,7 @@ def _stale_ask(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, c
     monkeypatch.setattr(decide, "_cache_get", lambda k: None)  # calls counts every model call, not decide.py's cache
     monkeypatch.setattr(orchestrate, "prompt_pick", lambda r: None)
     monkeypatch.setattr(orchestrate, "brief", lambda *a, **kw: "brief")
+    monkeypatch.setattr(orchestrate.harness, "unavailable", lambda name: None)
     monkeypatch.setattr(orchestrate, "launch", lambda *a, **kw: None)
     monkeypatch.setattr(orchestrate, "live_worktree", lambda r, snap=None: {"comment": r.get("comment"), "agents": []})
     for f in ("branch_changed", "link_changed", "active_agent_blocks", "branch_has_open_mr"):

@@ -367,7 +367,7 @@ def test_selftest_cli_freshness_and_undrafting(lifestage_env, tmp_path):
     assert o.returncode == 0 and "counts for nothing" in o.stderr and lifestage.self_test({"path": str(empty)})["fresh"] is False
 
 
-def test_tree_new_preflight_gates(lifestage_env):
+def test_tree_new_preflight_gates(signed_in_agents, lifestage_env):
     # New workspace: asked only when an agent would start on a goal
     import ade_basement
 
@@ -406,7 +406,7 @@ def test_tree_new_preflight_gates(lifestage_env):
         assert lifestage.record("preflight", {"path": "/w/new"})["forced"]
 
 
-def test_tree_new_starts_default_harness_in_basement_preserving_goal_newlines(monkeypatch):
+def test_tree_new_starts_default_harness_in_basement_preserving_goal_newlines(signed_in_agents, monkeypatch):
     import ade_basement
 
     create_calls, launches = [], []
@@ -438,7 +438,7 @@ def test_tree_new_starts_default_harness_in_basement_preserving_goal_newlines(mo
     assert launches[0][2].startswith(goal) and "gate push --execute" in launches[0][2]
 
 
-def test_tree_new_warns_on_basement_launch_failure_and_remote_missing_id(monkeypatch):
+def test_tree_new_warns_on_basement_launch_failure_and_remote_missing_id(signed_in_agents, monkeypatch):
     import ade_basement
 
     def local_call(*args):

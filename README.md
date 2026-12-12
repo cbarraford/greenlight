@@ -122,7 +122,7 @@ State and config live in `$GREENLIGHT_HOME` (default `~/.greenlight`). `config.j
 |---|---|---|
 | `me` | asked from `glab`/`gh` once | your forge username |
 | `review_bot` | `null` | a bot the `review_bot` lifecycle step assigns; `null` skips the step |
-| `agents` | `["claude", "codex"]` | dispatch order; on a usage limit Greenlight moves to the next |
+| `agents` | `["claude", "codex", "agy"]` | dispatch order for Claude Code, Codex and Antigravity |
 | `bins` | `{}` | paths for CLIs the backend can't find on its PATH, e.g. `{"wt": "~/tools/wt"}`; it already looks in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.cargo/bin`, `/opt/local/bin`, Nix profiles, and `~/bin` |
 | `harnesses` | `{}` | per agent: `{"bypass": true}` for full access, `{"bin": "/path"}` |
 | `llm_harness` | `"claude"` | runs the dashboard's own LLM calls (page design, suggestions) |
@@ -249,6 +249,8 @@ local and SSH verification.
 ## Quota fallback
 
 Greenlight tries available models in order for Chief, automations, workspace launches, reviews, suggestions, and page design. It uses the cached usage windows and remembers quota errors across requests. A model-specific limit leaves other models eligible, while a subscription-wide limit pauses that account's candidates. The primary becomes eligible again when the window resets or the cooldown expires.
+
+Background dispatch, automations and nightly reviews skip missing CLIs and check local sign-in for Claude Code, Codex and Antigravity. Run `python3 scripts/bughunt_quality.py pick-reviewer claude --all` to see eligible review models for a Claude-authored patch. It prints skips to stderr and lists the author’s harness last if configured. An empty list means no reviewer is available. For dispatch diagnostics, run `python3 scripts/diag.py tail --kind candidate_skip`.
 
 Set `agents` to the harnesses you want Greenlight to use. In `config.json`, `model_fallbacks` accepts an ordered list of model IDs, with optional `@effort`, for each workflow. For example:
 

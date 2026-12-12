@@ -1717,14 +1717,14 @@ def local_twin(w, twins):
 
 def _launch_available(launch, agent, pick=None, fallback_order=None, defer_agent=None):
     """Start a workspace agent on a configured model with quota left."""
-    chain = workspace_chain(pick or (agent, None, None))
+    chain = workspace_chain(pick or (harness.canonical(agent), None, None))
     if fallback_order:
         ranks = {name: i for i, name in enumerate(fallback_order)}
         ordered = sorted(chain[1:] if pick else chain,
                          key=lambda item: (item[0] == defer_agent, ranks.get(item[0], len(ranks))))
         chain = [chain[0], *ordered] if pick else ordered  # a saved pick leads; after its failure the builder is last
-    ready = harness.available_fallbacks(chain)
-    error = "All configured workspace models are at their usage limits."
+    ready, skips = harness.eligible(chain)
+    error = "No eligible workspace models: " + ", ".join(skips)
     for i, (engine, model, effort) in enumerate(ready):
         try:
             result = launch(engine, model, effort, retry=i > 0)
@@ -3973,7 +3973,7 @@ def trees_payload(listings=None, listed_at=None):
             hm = _shared["host_metrics"] if has_hm and isinstance(_shared, dict) else (f_hm.result() if f_hm else None)
     # listOk: the listing is complete (tmux and every ADE answered): a worktree or session it lacks may still be there
     return {"trees": ts, "listOk": tmux_ok and not failed, "listedAt": at, "panes": bp, "repoHosts": rh,
-            "agents": harness.uncapped_first(greenlight.CONFIG.get("agents") or ["claude", "codex"]),  # the page's default: one with quota
+            "agents": harness.uncapped_first(greenlight.CONFIG.get("agents") or greenlight.DEFAULT_AGENTS),  # the page's default: one with quota
             "usage": ug,
             **({"hostMetrics": hm} if hm else {}), **({"pane_events": pe} if pe else {}), **sf}
 

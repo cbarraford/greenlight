@@ -124,7 +124,7 @@ def alive(name):
 
 
 def provider(a):
-    return a.get("provider") or harness.harness_of(a.get("model")) or CONFIG["agents"][0]
+    return harness.canonical(a.get("provider") or harness.harness_of(a.get("model")) or CONFIG["agents"][0])
 
 
 def own_model(a, engine):
@@ -277,8 +277,10 @@ def _auto_chain(a):
 
 def _run_candidates(a, log):
     chain = _auto_chain(a)
-    candidates = harness.available_fallbacks(chain)
-    rec = {"status": "failed", "engine": chain[0][0], "summary": "All configured automation models are at their usage limits."}
+    candidates, skips = harness.eligible(chain)
+    for reason in skips:
+        print(f"Skipping {reason}", file=log)
+    rec = {"status": "failed", "engine": chain[0][0], "summary": "No eligible automation models: " + ", ".join(skips)}
     for idx, (engine, model, effort) in enumerate(candidates):
         primary = (engine, model, effort) == chain[0]
         args = a if primary else {**a, "_fallback_model": model, "_fallback_effort": effort}

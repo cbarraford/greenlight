@@ -117,6 +117,7 @@ def test_steward_card_flag_lifecycle_and_cli(
 
 
 def test_rereview_guard_fail_closed_contract_fix_and_pass(
+    signed_in_agents,
     gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     wt = tmp_path / "wt-20"

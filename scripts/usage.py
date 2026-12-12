@@ -45,7 +45,7 @@ from typing import TypeGuard
 
 import diag
 import harness
-from greenlight import CONFIG, STATE
+from greenlight import CONFIG, DEFAULT_AGENTS, STATE
 
 TTL, RATE_WAIT, KEYCHAIN_WAIT, TIMEOUT = 60, 300, 6 * 3600, 8
 NAMES = {"claude": "Claude", "codex": "Codex", "opencode": "OpenCode", "pi": "Pi", "agy": "Antigravity", "gemini": "Gemini"}
@@ -626,9 +626,9 @@ def current(agents=None, refresh_ok=True, since=0, force=False):
         return []
     if agents is None:
         cfg = CONFIG.get("agents")
-        raw = cfg if isinstance(cfg, (list, tuple)) and cfg else ["claude", "codex"]
+        raw = cfg if isinstance(cfg, (list, tuple)) and cfg else DEFAULT_AGENTS
     else:
-        raw = agents if isinstance(agents, (list, tuple)) else ["claude", "codex"]
+        raw = agents if isinstance(agents, (list, tuple)) else DEFAULT_AGENTS
     names = list(dict.fromkeys(c for a in raw if isinstance(a, str) and (c := harness.canonical(a).strip())))
     entries = None
     if refresh_ok:

@@ -125,36 +125,41 @@ def test_build_track_b_context_coverage_py_json(git_repo, tmp_path, monkeypatch,
 # ---------------------------------------------------------------------------
 
 def test_pick_cross_model_reviewer_swaps_codex_and_claude(monkeypatch, gl_home):
-    monkeypatch.setattr(bq, "_is_harness_ready", lambda eng: eng in ("claude", "codex"))
+    monkeypatch.setattr(harness, "unavailable", lambda eng: None if eng in ("claude", "codex") else "missing")
     assert bq.pick_cross_model_reviewer("claude", agents=["claude", "codex"]) == ("codex", True)
     assert bq.pick_cross_model_reviewer("codex", agents=["claude", "codex"]) == ("claude", True)
     assert bq.pick_cross_model_reviewer("claude-code", agents=["claude", "codex"]) == ("codex", True)
 
 
 def test_pick_cross_model_reviewer_falls_back_when_single_or_unavailable(monkeypatch, gl_home):
-    monkeypatch.setattr(bq, "_is_harness_ready", lambda eng: eng == "claude")
+    monkeypatch.setattr(harness, "unavailable", lambda eng: None if eng == "claude" else "missing")
     assert bq.pick_cross_model_reviewer("claude", agents=["claude", "codex"]) == ("claude", False)
     assert bq.pick_cross_model_reviewer("claude", agents=["claude"]) == ("claude", False)
 
 
 def test_is_harness_ready_checks_install_cap_and_auth(monkeypatch, tmp_path, gl_home):
     monkeypatch.setattr(harness, "installed", lambda eng: eng in ("codex", "claude"))
+    monkeypatch.setattr(harness, "binary", lambda eng: str(tmp_path / "missing"))
     codex_home = tmp_path / "codex"
     codex_home.mkdir()
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    assert bq._is_harness_ready("codex") is False
+    assert harness.unavailable("codex") == "auth"
+    for invalid in ("{", "{}", "null", '{"tokens":"invalid"}', '{"tokens":{"access_token":"","refresh_token":null}}'):
+        (codex_home / "auth.json").write_text(invalid)
+        assert harness.unavailable("codex") == "auth"
     (codex_home / "auth.json").write_text('{"token":"ok"}')
-    assert bq._is_harness_ready("codex") is True
-    assert bq._is_harness_ready("agy") is False  # not installed in this test
+    assert harness.unavailable("codex") is None
+    assert harness.unavailable("agy") == "missing"  # not installed in this test
 
 
 def test_review_uses_an_uncapped_model_on_the_same_harness(monkeypatch, gl_home):
     monkeypatch.setattr(harness, "installed", lambda eng: eng in ("codex", "claude"))
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture")
     monkeypatch.setitem(harness.CONFIG, "harnesses", {"claude": {"model": "opus"}})
     harness.record_limit("claude", "You have exhausted your daily quota on this model.", model="opus")
-    assert bq._is_harness_ready("claude") is True
+    assert harness.unavailable("claude") is None
     assert bq.pick_cross_model_reviewer("codex", ["codex", "claude"]) == ("codex", False)
     monkeypatch.setitem(harness.CONFIG, "model_fallbacks", {"review": ["claude:sonnet"]})
     assert bq.pick_cross_model_reviewer("codex", ["codex", "claude"]) == ("claude", True)
@@ -180,7 +185,7 @@ def _make_patch_repo(git_repo, name: str, rel_file: str, content: str) -> Path:
 
 def test_review_and_grade_patch_passes_cross_model(git_repo, monkeypatch, gl_home):
     wt = _make_patch_repo(git_repo, "rev-pass", "scripts/foo.py", "def fix():\n    return 42\n")
-    monkeypatch.setattr(bq, "_is_harness_ready", lambda eng: eng in ("claude", "codex"))
+    monkeypatch.setattr(harness, "unavailable", lambda eng: None if eng in ("claude", "codex") else "missing")
     monkeypatch.setattr(audit, "contracts", lambda *a, **kw: {"ok": True, "failed": [], "checks": {}})
 
     seen_calls: list[dict] = []
@@ -216,7 +221,7 @@ def test_review_and_grade_patch_passes_cross_model(git_repo, monkeypatch, gl_hom
     assert "/home/bob" not in seen_calls[0]["prompt"]
 
 
-def test_review_falls_back_across_multiple_subscription_caps(monkeypatch, tmp_path, gl_home):
+def test_review_falls_back_across_multiple_subscription_caps(signed_in_agents, monkeypatch, tmp_path, gl_home):
     import bughunt
 
     engines = []
@@ -239,7 +244,7 @@ def test_review_falls_back_across_multiple_subscription_caps(monkeypatch, tmp_pa
 
 def test_review_and_grade_patch_app_requires_ux_craft(git_repo, monkeypatch, gl_home):
     wt = _make_patch_repo(git_repo, "rev-app", "app/dashboard.html", "<div>fixed</div>\n")
-    monkeypatch.setattr(bq, "_is_harness_ready", lambda eng: eng in ("claude", "codex"))
+    monkeypatch.setattr(harness, "unavailable", lambda eng: None if eng in ("claude", "codex") else "missing")
     monkeypatch.setattr(audit, "contracts", lambda *a, **kw: {"ok": True, "failed": [], "checks": {}})
 
     # Missing ux_craft -> demoted
@@ -268,7 +273,7 @@ def test_review_and_grade_patch_app_requires_ux_craft(git_repo, monkeypatch, gl_
 
 def test_review_and_grade_patch_repair_and_demote_thresholds(git_repo, monkeypatch, gl_home):
     wt = _make_patch_repo(git_repo, "rev-thresh", "scripts/foo.py", "def fix():\n    return 1\n")
-    monkeypatch.setattr(bq, "_is_harness_ready", lambda eng: eng in ("claude", "codex"))
+    monkeypatch.setattr(harness, "unavailable", lambda eng: None if eng in ("claude", "codex") else "missing")
     monkeypatch.setattr(audit, "contracts", lambda *a, **kw: {"ok": True, "failed": [], "checks": {}})
     finding = {"title": "Bug", "oracle": "python_exception", "summary": "Boom", "where": "scripts/foo.py"}
 
@@ -551,7 +556,7 @@ def test_render_nightly_html_escapes_xss_and_strips_pii(tmp_path, gl_home):
 
 
 def test_cli_pick_reviewer_and_reap(monkeypatch, capsys, gl_home):
-    monkeypatch.setattr(bq, "_is_harness_ready", lambda eng: eng == "codex")
+    monkeypatch.setattr(harness, "unavailable", lambda eng: None if eng == "codex" else "missing")
     assert bq.main(["pick-reviewer", "claude"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out == {"reviewer": "codex", "cross_model": True}
@@ -675,7 +680,7 @@ def test_review_verdict_precedence_nan_scores_agy_ndjson_and_base_ref(git_repo, 
 
     # agy stream-json NDJSON output is unwrapped via harness.answer before JSON parsing
     wt = _make_patch_repo(git_repo, "rev-agy", "scripts/foo.py", "def ok():\n    return 1\n")
-    monkeypatch.setattr(bq, "_is_harness_ready", lambda eng: eng in ("claude", "agy"))
+    monkeypatch.setattr(harness, "unavailable", lambda eng: None if eng in ("claude", "agy") else "missing")
     monkeypatch.setattr(audit, "contracts", lambda *a, **kw: {"ok": True, "failed": [], "checks": {}})
     review_json = json.dumps({
         "verdict": "pass",

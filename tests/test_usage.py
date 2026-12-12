@@ -644,7 +644,7 @@ def test_current_cache_self_healing_and_save_errors(monkeypatch):
     # Non-list CONFIG["agents"] falls back to defaults instead of splitting characters
     fetched.clear()
     monkeypatch.setitem(usage.CONFIG, "agents", "claude")
-    assert [p["id"] for p in usage.current()] == ["claude"]
+    assert [p["id"] for p in usage.current()] == ["claude", "agy"]
     assert usage.current([]) == []
 
     # Corrupt cache entries in usage.json self-heal instead of bricking meters

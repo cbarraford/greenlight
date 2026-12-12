@@ -34,7 +34,7 @@ def row(name, step="ci_green", project="octo/app", agent=None, mr=False, **kw):
 
 
 @pytest.fixture()
-def cfg(gl_home, monkeypatch):
+def cfg(signed_in_agents, gl_home, monkeypatch):
     greenlight.CONFIG["agents"] = ["claude", "codex"]
     monkeypatch.setitem(orchestrate.OPTS, "max_dispatch", 5)
     monkeypatch.setitem(orchestrate.OPTS, "max_concurrent_agents", None)
@@ -992,3 +992,111 @@ def test_last_builder_reads_a_roleless_fix_at_verified_as_a_build(cfg):
     verifier = {"activity": [{"kind": "attempt", "step": "verified", "summary": "Started verify (agy via basement)"},
                              {"kind": "dispatch", "step": "ci_green", "agent": "codex"}]}
     assert orchestrate.last_builder(_verify_row("a"), verifier, agents) == "codex"  # a verifier's launch still isn't one
+
+
+@pytest.fixture()
+def stock_agents(gl_home, monkeypatch):
+    """Real executable lookup and local sign-in files, independent of this host."""
+    monkeypatch.setenv("HOME", str(gl_home))
+    monkeypatch.setenv("CODEX_HOME", str(gl_home / ".codex"))
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture")
+    for name in greenlight.DEFAULT_AGENTS:
+        exe = gl_home / name
+        exe.write_text("#!/bin/sh\necho done\n")
+        exe.chmod(0o700)
+        greenlight.CONFIG["harnesses"][name] = {"bin": str(exe)}
+    token = gl_home / ".gemini/antigravity-cli/antigravity-oauth-token"
+    token.parent.mkdir(parents=True)
+    token.write_text(json.dumps({"token": {"access_token": "fixture"}}))
+    (gl_home / ".codex").mkdir()
+    (gl_home / ".codex/auth.json").write_text('{"tokens":{"access_token":"fixture"}}')
+    return gl_home
+
+
+@pytest.mark.parametrize(("builder", "reviewer"), [("claude", "agy"), ("agy", "codex"), ("codex", "claude")])
+def test_builder_and_independent_reviewer(stock_agents, builder, reviewer, monkeypatch):
+    import bughunt_quality
+    agents = [builder, reviewer, *(a for a in greenlight.DEFAULT_AGENTS if a not in (builder, reviewer))]
+    greenlight.CONFIG["agents"] = agents
+    launched = []
+    _dispatch_env(monkeypatch, launched)
+    assert orchestrate.dispatch(row("ws"), ws_state.load("ws")) == (builder, "")
+    assert launched == [(builder, None)]
+    assert bughunt_quality.pick_cross_model_reviewer(builder) == (reviewer, True)
+
+
+def test_missing_and_signed_out_fallback_across_workflows(stock_agents, monkeypatch, capsys):
+    import auto
+    import bughunt_quality
+    import dash
+    assert greenlight.config()["agents"] == ["claude", "codex", "agy"]
+    (stock_agents / "claude").unlink()
+    (stock_agents / ".codex/auth.json").unlink()
+    launched = []
+    _dispatch_env(monkeypatch, launched)
+    assert orchestrate.dispatch(row("ws"), ws_state.load("ws")) == ("agy", "")
+    assert launched == [("agy", None)]
+    assert dash._launch_available(lambda *a, **kw: "started", "claude") == ("agy", "started")
+    auto.save({"job": {"schedule": "* * * * *", "prompt": "check"}})
+    auto.execute("job")
+    rec = json.loads((auto.DIR / "runs.jsonl").read_text())
+    assert rec["engine"] == "agy" and rec["status"] == "ok"
+    with open(rec["log"]) as f:
+        log = f.read()
+    assert "claude (missing)" in log and "codex (auth)" in log
+    assert bughunt_quality.main(["pick-reviewer", "codex", "--all"]) == 0
+    assert [e["harness"] for e in json.loads(capsys.readouterr().out)] == ["agy"]
+    (stock_agents / ".gemini/antigravity-cli/antigravity-oauth-token").write_text("{}")
+    assert bughunt_quality.pick_cross_model_reviewer("codex") == ("none", False)
+    assert "agy (auth)" in orchestrate.dispatch(row("ws"), ws_state.load("ws"))[1]
+
+
+def test_explicit_config_and_scoped_review_quota(stock_agents, capsys):
+    import auto
+    import bughunt
+    import bughunt_quality
+    config = {"agents": ["antigravity", "claude"], "harnesses": greenlight.CONFIG["harnesses"],
+              "routing": {"steps": {"ci_green": ["claude:opus"]}},
+              "model_fallbacks": {"review": ["agy:gemini-test"], "auto": ["claude:sonnet"]}}
+    config["harnesses"]["agy"].update(model="claude-test", effort="high")
+    (stock_agents / "config.json").write_text(json.dumps(config))
+    greenlight.CONFIG.update(greenlight.config())
+    assert greenlight.CONFIG["agents"] == ["antigravity", "claude"]
+    assert orchestrate.route_order(row("ws"), {}) == [("claude", "opus")]
+    assert auto._auto_chain({})[:2] == [("agy", None, None), ("claude", "sonnet", None)]
+    assert bughunt_quality.main(["pick-reviewer", "claude", "--all"]) == 0
+    assert json.loads(capsys.readouterr().out)[0] == {"harness": "agy", "model": "claude-test", "effort": "high"}
+    harness.record_limit("agy", "You have exhausted your daily quota on this model.", model="claude-test")
+    assert bughunt_quality._review_candidates("claude", None)[0] == [
+        ("agy", "gemini-test", None), ("claude", None, None)]
+    assert "agy:claude-test (cooldown)" in capsys.readouterr().err
+    assert bughunt._probe_agent_auth("agy") == (False, "capped (cooldown)")
+    greenlight.CONFIG["model_fallbacks"]["bughunt"] = ["agy:gemini-test"]
+    assert bughunt._probe_agent_auth("antigravity") == (True, "fallback model available")
+
+
+def test_excluded_author_and_broken_auth_probe(stock_agents, monkeypatch):
+    import bughunt_quality
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    (stock_agents / "claude").write_bytes(b"#!/bin/sh\necho \xff\nexit 1\n")
+    assert harness.unavailable("claude") == "auth"
+    assert bughunt_quality.pick_cross_model_reviewer("codex", ["claude"]) == ("none", False)
+    assert bughunt_quality.pick_cross_model_reviewer("codex", ["claude", "agy"]) == ("agy", True)
+
+
+def test_local_login_status_and_blank_environment(stock_agents, monkeypatch):
+    for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
+        monkeypatch.setenv(key, "   ")
+    (stock_agents / "claude").write_text("""#!/bin/sh
+echo '{"loggedIn":false}'
+""")
+    (stock_agents / ".codex/auth.json").unlink()
+    assert harness.unavailable("claude") == "auth"
+    assert harness.unavailable("codex") == "auth"
+    (stock_agents / "codex").write_text("""#!/bin/sh
+[ "$*" = "login status" ] || exit 1
+echo "Logged in using ChatGPT" >&2
+""")
+    assert harness.unavailable("codex") is None

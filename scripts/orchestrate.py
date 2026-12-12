@@ -891,6 +891,10 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
     guardrails.emit_quota([(a, m, "cap") for a, m, _ in capped], r["next"].get("step"))
     if not order:
         return None, "rejected: " + out_of_quota(capped)
+    eligible, skips = harness.eligible([(a, m, None) for a, m in order], quota_checked=True)
+    if not eligible:
+        return None, "rejected: no eligible agents: " + ", ".join(skips)
+    order = [(a, m) for a, m, _ in eligible]
     order, held_back = guardrails.split_throttled(order, OPTS.get("quota_throttle_pct"), r["next"].get("step"))
     if not order:
         return None, "rejected: quota throttle: " + ", ".join(f"{a} over its {w} threshold" for a, _, w in held_back)
