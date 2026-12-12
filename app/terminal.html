@@ -1521,10 +1521,7 @@ function applyPaneEvents(events){
   if (!restored) { pendingPaneEvents.push(...events); return }
   for (const ev of events) {
     if (ev?.op === "preview") {
-      if (pvOpen && ev.path === curWs) {
-        if (pvBusy) pvDirty = true;
-        else previewAction("status");
-      }
+      if (ev.path === curWs) refreshPreview();
       continue;
     }
     if (!ev || ev.op !== "split" || typeof ev.session !== "string" || !/^mc-[\w-]{1,64}$/.test(ev.session)) continue;
@@ -2831,7 +2828,13 @@ async function treeDone(o){
     made.set(o.path, wsInfo(o.repo)?.project || ""); reveal(o.path); save(); return render();
   }
   if (o.op === "preview") {
-    if (!pvOpen || (o.path && o.path !== curWs) || (o.request != null && o.request !== pvRequest)) return;
+    if (!pvOpen || (o.path && o.path !== curWs)) return;
+    if (o.request != null && o.request !== pvRequest) {
+      // Reopening may have read status before the host admitted this start.
+      // Bridge errors carry the request number but omit the action.
+      if (o.action === "verify" || o.action === "snap" || (!o.action && o.error)) refreshPreview();
+      return;
+    }
     clearTimeout(pvTimer);
     pvBusy = false;
     if (!o.platform && o.error) {
@@ -2990,6 +2993,11 @@ let pvOpen = false, pvData = null, pvBusy = false, pvDirty = false;
 const pvBtn = iconBtn("", ico("window", 16), "App preview  ⌘⇧I", () => togglePreview(), "App preview");
 pvBtn.id = "pvbtn";
 $("tools").append(pvBtn, iconBtn("", I.splitR(18), "Split right  ⌘D", () => cur && split(cur.focus, false), "Split right"), iconBtn("", I.splitD(18), "Split down  ⌘⇧D", () => cur && split(cur.focus, true), "Split down"));
+function refreshPreview(){
+  if (!pvOpen) return;
+  if (pvBusy) pvDirty = true;
+  else previewAction("status");
+}
 function previewUnavailable(error){
   pvBusy = false;
   renderPreview({...pvData, unknown:true, error:"Status unknown · " + error});
@@ -3016,12 +3024,14 @@ function togglePreview(force){
   if (cur) refit(cur);
 }
 function renderPreview(o){
+  const sameEvidence = o.detail_id && o.detail_id === pvData?.detail_id && o.path === pvData.path;
   pvData = o;
   if (o.run) pvKnown.set(o.path, {...o, detail:null, report:null, shots:[]});
   const box = $("preview"); if (!pvOpen) return;
   const focus = box.contains(document.activeElement) ? document.activeElement.textContent : null;
   const scroll = box.querySelector(".pvb")?.scrollTop || 0;
   const expanded = box.querySelector(".pvhistory")?.open;
+  const reportOpen = sameEvidence && box.querySelector(".pvreport")?.open;
   box.innerHTML = "";
   const platLabel = o.platform === "ios" ? "iOS" : o.platform === "macos" ? "macOS" : o.platform === "web" ? "Web" : "Preview";
   const hd = el("div", "pvh", `<b>${esc(o.scheme || wsName(o.path || curWs))}</b><span class="tag">${esc(platLabel)}</span>`);
@@ -3095,7 +3105,8 @@ function renderPreview(o){
     bd.append(el("div", "pvm", isApple ? "No screenshots yet. Click Run or Capture to snapshot this worktree." : "Open an iOS, macOS or web workspace to preview it here."));
   }
   if (o.report) {
-    const report = el("details");
+    const report = el("details", "pvreport");
+    report.open = !!reportOpen;
     report.append(el("summary", "", "Result details"), el("pre", "", esc(o.report)));
     bd.append(report);
   }

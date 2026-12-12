@@ -3889,6 +3889,68 @@ test("Basement Apple preview drawer opens via toolbar button and ⌘⇧I, runs a
   assert.equal(cancel.id, active.run.id);
 });
 
+test("preview reconciles a late start after reopening and keeps the selected evidence expanded", async page => {
+  await page.evaluate(() => newTab("/w/fix-login"));
+  await page.click("#pvbtn");
+  const drawer = page.locator("#preview");
+  const button = name => drawer.getByRole("button", {name, exact:true});
+  const message = async () => JSON.parse((await posts(page, "tree")).filter(m => m.op === "preview").pop().text);
+  const reply = async (request, data) => page.evaluate(o => term.tree(o),
+    {op:"preview", path:"/w/fix-login", platform:"web", ...request, ...data});
+  const old = {id:"11111111", host:"test", target:"Chromium", action:"Verify routes", phase:"Finished", revision:"working", active:false, result:true};
+  const run = {...old, id:"22222222", phase:"Checking routes", active:true, result:false};
+  const current = {run, history:[old, {...old, id:"33333333"}]};
+  await reply(await message(), {run:old});
+  await button("Verify routes").click();
+  const start = await message();
+  await button("Close preview").click();
+  await page.click("#pvbtn");
+  const reopened = await message();
+  await reply(reopened, {run:old});
+  await reply(start, {run:{...run, phase:"Starting"}});
+  const fresh = await message();
+  assert.equal(fresh.action, "status");
+  assert.ok(fresh.request > reopened.request);
+  assert.doesNotMatch(await drawer.textContent(), /Starting/);
+  await reply(fresh, current);
+  assert.ok(await button("Cancel verification").isEnabled());
+  await drawer.getByText("Earlier runs").click();
+  await button("View evidence").first().click();
+  await reply(await message(), {...current, detail_id:old.id, detail:"Screenshots", report:"First report"});
+  await drawer.getByText("Result details").click();
+  await page.waitForFunction(() => JSON.parse(window.__posts.filter(m => m.op === "preview").pop().text).action === "status");
+  await reply(await message(), current);
+  assert.ok(await drawer.getByText("First report").isVisible());
+  await button("View evidence").last().click();
+  await reply(await message(), {...current, detail_id:"33333333", detail:"Screenshots", report:"Second report"});
+  const second = drawer.getByText("Second report");
+  assert.equal(await second.count(), 1);
+  assert.ok(await second.isHidden());
+
+  // If admission beats the reopened status reply, let that read finish, then reconcile.
+  await button("Close preview").click();
+  await page.click("#pvbtn");
+  await reply(await message(), {platform:"ios", run:old});
+  await button("Capture").click();
+  const capture = await message();
+  await button("Close preview").click();
+  await page.click("#pvbtn");
+  const pending = await message();
+  await reply(capture, {platform:"ios", run});
+  assert.deepEqual(await message(), pending);
+  await reply(pending, {platform:"ios", run:old});
+  const retry = await message();
+  assert.equal(retry.action, "status");
+  assert.ok(retry.request > pending.request);
+  await reply(retry, {platform:"ios", run});
+  assert.ok(await button("Cancel verification").isEnabled());
+
+  // A late bridge failure lacks an action. Recheck without replacing the active run.
+  await reply({request:capture.request}, {platform:null, error:"offline"});
+  assert.ok((await message()).request > retry.request);
+  assert.doesNotMatch(await drawer.textContent(), /offline/);
+});
+
 test("preview reattaches, ignores late replies and reconciles before retry", async page => {
   await page.evaluate(() => newTab("/w/fix-login"));
   await page.click("#pvbtn");
