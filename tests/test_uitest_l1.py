@@ -635,7 +635,7 @@ def main():
     binary = Path(env_bin) if env_bin and Path(env_bin).is_file() and os.access(env_bin, os.X_OK) else uitest.build_test_binary()
     shots = Path(os.environ.get("UITEST_SHOT_DIR") or tempfile.mkdtemp(prefix="gl-uitest-l1-"))
     shots.mkdir(parents=True, exist_ok=True)
-    with uitest.UITestSession(fixture="projects", binary=binary, keep_defaults=True, args=LEAKED_MAIN) as ui:
+    with uitest.UITestSession(fixture="projects", binary=binary, keep_defaults=True, args=[*LEAKED_MAIN, "-rideTime", "<real>0.15</real>"]) as ui:
         wait(lambda: l1(ui)["projectsLoaded"], what="the projects list")
         m = l1(ui)["main"]
         assert m["chat"]["paneWidth"] >= 400, ("the main window took an earlier run's frame or divider", m)

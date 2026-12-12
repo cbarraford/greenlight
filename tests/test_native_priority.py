@@ -55,6 +55,8 @@ def test_dispatch_api_outage(tmp_path):
 
 
 def test_priority_and_forks_bypass_wait_only():
+    assert "needs.changes.outputs.native == 'true'" in DISPATCH
+    assert "needs.changes.outputs.native == 'true'" in NATIVE.split("\n  ci-gate:", 1)[0]
     assert "github.event.pull_request.head.repo.full_name == github.repository" in DISPATCH
     assert "!contains(github.event.pull_request.labels.*.name, 'ci-priority')" in DISPATCH
     assert "queue: max" in DISPATCH

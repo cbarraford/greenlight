@@ -2453,6 +2453,10 @@ def verify_native_pointer(ui: uitest.UITestSession) -> None:
     assert ui.eval("dashboard", PROBE_JS)["result"] is True
     try:
         ui.wait_for("dashboard", "document.getElementById('uitest-probe').dataset.painted === 'yes'", timeout=5)
+        ui.wait_for("dashboard", """(() => {
+          const s = document.getElementById('up-s');
+          return s.scrollHeight > s.clientHeight && s.scrollWidth > s.clientWidth;
+        })()""", timeout=5)
         assert ui.native_hover("dashboard", "#up-a")["ok"]
         probe_seen(ui, "e.id === 'up-a' && e.t === 'pointerover'", "a hover onto #up-a")
         ui.wait_for("dashboard", f"({hover})('up-a')", timeout=5)
@@ -2537,6 +2541,13 @@ def verify_native_focus(ui: uitest.UITestSession) -> None:
     r = ui.focus("dashboard")
     assert r["ok"] and r["active"] is True and r["key"] is True, r
     print("ok  focus: a key with focus: true makes the app active and Center's window key from the background (document.hasFocus()); the focus RPC reports both")
+
+
+def verify_dual_host(binary: Path) -> None:
+    # A Mac whose greenlight runs on a server: both hosts' streams through the real App (#318's one feed)
+    with uitest.UITestSession(fixture="dual-host", binary=binary, server=True) as ui3:
+        verify_two_host_feed(ui3)
+        verify_two_host_inbox(ui3)
 
 
 def main() -> None:
@@ -2642,12 +2653,7 @@ def main() -> None:
         print(f"ok  zero WKWebView page/console errors across both parallel instances (shots in {shot_dir})")
         root_1, root_2 = ui1.root, ui2.root
 
-    # 7. A Mac whose greenlight runs on a server: both hosts' streams through the real App (#318's one feed)
-    with uitest.UITestSession(fixture="dual-host", binary=binary, server=True) as ui3:
-        verify_two_host_feed(ui3)
-        verify_two_host_inbox(ui3)
-
-    # 8. Verify clean teardown killed BOTH isolated tmux servers, processes, and tempdirs
+    # 7. Verify clean teardown killed BOTH isolated tmux servers, processes, and tempdirs
     for sock in (tmux_sock_1, tmux_sock_2):
         check = subprocess.run(["tmux", "-L", sock, "list-sessions"], capture_output=True, text=True)
         assert check.returncode != 0, f"isolated tmux server {sock} survived stop()"
@@ -2657,14 +2663,19 @@ def main() -> None:
     assert not root_1.exists() and not root_2.exists(), f"leaked uitest tempdirs: {root_1.exists()}, {root_2.exists()}"
     print("ok  isolated tmux servers, child processes & temp directories cleaned up")
 
-    # 8. Full send's log panel by mouse and keyboard, in an instance with Full Keyboard Access (Tab reaches buttons)
-    with uitest.UITestSession(fixture="default", binary=binary, args=["-AppleKeyboardUIMode", "2", *RIDE]) as ui3:
+    # Both fixtures run in the background. Join before the stack test takes focus.
+    with (
+        ThreadPoolExecutor(max_workers=1) as executor,
+        uitest.UITestSession(fixture="default", binary=binary, args=["-AppleKeyboardUIMode", "2", *RIDE]) as ui3,
+    ):
+        dual_host = executor.submit(verify_dual_host, binary)
         assert ui3.action("floor", to="center")["ok"]
         ui3.wait_for("dashboard", "document.querySelectorAll('#main .cell').length >= 2", timeout=15)
         verify_board_click_modifiers(ui3, shot_dir)
         verify_fullsend_panel(ui3, shot_dir)
         verify_sheet_keeps_control(ui3)
         assert_clean_web(ui3, "ui3")
+        dual_host.result()
 
     # 9. #419's board-click edges natively: a stack hub, a double-click, a row's Answer button
     with uitest.UITestSession(fixture="stack", binary=binary, args=RIDE) as ui4:

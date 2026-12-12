@@ -23,6 +23,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       app: ${{ steps.filter.outputs.app }}
+      native: ${{ steps.filter.outputs.native }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -38,15 +39,19 @@ jobs:
           else
             range="HEAD~1..HEAD"
           fi
-          # scripts/ stays whole: the app and uitest run scripts that import 58 of its 81 .py files (dash.py alone pulls
-          # most), so a derived list would have skipped the Mac on 2 of 84 PRs (Dec 2-7). nightly.yml covers the rest.
-          if ! changed="$(git diff --name-only "$range" 2>/dev/null)"; then
-            echo "app=true" >> "$GITHUB_OUTPUT"
-          elif printf '%s\n' "$changed" | grep -qE '^(app/|\.github/workflows/tests\.yml$|scripts/|tests/test_uitest(_l1|_palette)?\.py$)'; then
-            echo "app=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "app=false" >> "$GITHUB_OUTPUT"
-          fi
+          # A failed diff runs the checks too. Include both paths of a rename.
+          changed() {
+            if git diff --quiet --no-renames "$range" -- "$@"; then echo false; else echo true; fi
+          }
+          set -f  # Pass wildcards to Git so they match deleted files too.
+          shared=(.github/workflows/tests.yml tests/answer_probe.js tests/test_uitest{,_l1,_palette}.py)
+          echo "app=$(changed app/ scripts/ "${shared[@]}")" >> "$GITHUB_OUTPUT"
+          # Reserve the Mac for app runtime, UI fixtures and app-facing scripts.
+          # Hosted Swift checks still cover all scripts. Nightly runs the full UI suite.
+          native=$(changed "${shared[@]}" app/{Sources,web,vendor}/ app/*.html app/{diff.js,kokoro.py} \
+            scripts/_gl/ scripts/{ade*,attach,auto,autonomy,chat*,cleanup,dash*,decide,decisions,diag,dwim,fullsend,greenlight}.py \
+            scripts/{harness*,pane,pane_log,peers,term_bridge,tmux_server,uitest,usage,ws_state}.py)
+          echo "native=$native" >> "$GITHUB_OUTPUT"
 
   python-and-lint:
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
@@ -198,7 +203,7 @@ jobs:
   native-dispatch:
     needs: changes
     if: >-
-      needs.changes.outputs.app == 'true' &&
+      needs.changes.outputs.native == 'true' &&
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       !contains(github.event.pull_request.labels.*.name, 'ci-priority')
@@ -247,7 +252,7 @@ jobs:
     name: macos-swift (native-ui)
     needs: [changes, native-dispatch]
     if: >-
-      !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.app == 'true' &&
+      !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.native == 'true' &&
       (needs.native-dispatch.result == 'success' || needs.native-dispatch.result == 'skipped')
     # The hosted desktops failed native keyboard/window checks in the pilot.
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "macOS"]') || 'macos-latest' }}
@@ -283,12 +288,13 @@ jobs:
         env:
           CHANGES: ${{ needs.changes.result }}
           APP: ${{ needs.changes.outputs.app }}
+          NATIVE: ${{ needs.changes.outputs.native }}
           PY: ${{ needs.python-and-lint.result }}
           JS: ${{ needs.js-playwright.result }}
           SWIFT: ${{ needs.macos-swift.result }}
           NATIVE_UI: ${{ needs.macos-native-ui.result }}
         run: |
-          echo "changes:         $CHANGES (app=$APP)"
+          echo "changes:         $CHANGES (app=$APP native=$NATIVE)"
           echo "python-and-lint: $PY"
           echo "js-playwright:   $JS"
           echo "macos-swift:     $SWIFT"
@@ -298,13 +304,15 @@ jobs:
           [ "$JS" = "success" ] || exit 1
           if [ "$APP" = "true" ]; then
             [ "$SWIFT" = "success" ] || exit 1
+          elif [ "$APP:$SWIFT" != "false:skipped" ]; then
+            exit 1
+          fi
+          if [ "$NATIVE" = "true" ]; then
             case "$GITHUB_EVENT_NAME:$GITHUB_RUN_ATTEMPT:$NATIVE_UI" in
               *:success) ;;
               push:1:cancelled) echo "::notice::A newer main push superseded the pending native UI job" ;;
               *) exit 1 ;;
             esac
-          else
-            for result in "$SWIFT" "$NATIVE_UI"; do
-              [ "$result" = "skipped" ] || [ "$result" = "success" ] || exit 1
-            done
+          elif [ "$NATIVE:$NATIVE_UI" != "false:skipped" ]; then
+            exit 1
           fi
