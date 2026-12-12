@@ -830,6 +830,14 @@ def test_config_sets_haiku_model(decide_env, capsys):
     assert decide.conf()["haiku_model"] == "gpt-6-luna"
 
 
+def test_mixed_audit_keeps_evidence_on_requested_questions_only():
+    qs = {k: decide.norm_q({"type": "bool", "question": k, "evidence": k == "scope"}) for k in ("scope", "tests")}
+    prompt, schema, _ = decide.haiku_prompt("change", qs)
+    assert prompt.endswith("q0: p_yes, evidence\nq1: p_yes")
+    with pytest.raises(RuntimeError, match="invalid probability fields"):
+        decide._claude_answers({"result": '{"q0":{"p_yes":1,"evidence":""},"q1":{"p_yes":1,"evidence":""}}'}, schema)
+
+
 def test_haiku_cli_respects_deadline_cap(decide_env, monkeypatch):
     # BUG-CORE-11: haiku() claude -p subprocess caps timeout with c.get("_deadline")
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)

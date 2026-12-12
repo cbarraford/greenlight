@@ -308,7 +308,8 @@ HAIKU_SYSTEM = (
 
 def haiku_prompt(state, qs):
     """(user text, JSON schema, keys): every question gets a field of probabilities keyed by option/level index."""
-    props, lines, keys = {}, [], {}
+    props: dict[str, dict] = {}
+    lines, keys = [], {}
     for i, (n, q) in enumerate(qs.items()):
         k = keys[n] = f"q{i}"
         ctx = f" (context: {q['context']})" if q["context"] else ""
@@ -326,6 +327,9 @@ def haiku_prompt(state, qs):
                      + "\n".join(f"  o{j} = {name}{f': {d}' if d else ''}" for j, (name, d) in enumerate(items)))
         sub = {f"o{j}": {"type": "number"} for j in range(len(items))}
         props[k] = {"type": "object", "properties": sub, "required": list(sub), "additionalProperties": False}
+    if any(q.get("evidence") for q in qs.values()):
+        lines.append("Use exactly these fields for each answer. Omit evidence where it is not listed.")
+        lines.extend(f"{k}: {', '.join(spec['required'])}" for k, spec in props.items())
     schema = {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
     st = state if isinstance(state, str) else json.dumps(state, indent=1)
     mark = __import__("secrets").token_hex(4)

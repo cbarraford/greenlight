@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """audit: principal-agent contracts an unattended agent's work must keep before it leaves the box, and the outbound review gate.
 
-    audit.py gate push [--path DIR] [--target BRANCH] [--execute] [--force-with-lease]
+    audit.py gate push [--path DIR] [--target BRANCH] [--execute] [--force-with-lease [--recorded-rebase]] [--full-send-generation ID]
                                                     before an unattended push: the lifecycle's matching `## Local Checks`
                                                     first (local_gates.py; a failure blocks before any model is asked), then
                                                     the branch's diff against the goal (`--execute` pushes the audited commit).
@@ -310,8 +310,10 @@ def batches(qs, n=None):
     cur: dict = {}
     size = 0
     alone: list[dict] = []
+    # A large diff's test verdicts can bleed across parts. Keep a single part paired with its scope check.
+    isolate = (*ALONE, "tests_not_weakened") if "tests_not_weakened@2" in qs else ALONE
     for k, q in qs.items():
-        if re.split(r"[#@]", k)[0] in ALONE:
+        if re.split(r"[#@]", k)[0] in isolate:
             alone.append({k: q})
             continue
         c = len(q.get("context", ""))
@@ -1783,7 +1785,9 @@ def _execute_push_gate(path, row, mr, scoped, refs, destination, tracking_before
     return code
 
 
-def _recorded_push_allowed(row, sha, target_oid):
+def _recorded_push_allowed(row, sha, target_oid, *, force=True):
+    """Validate an assigned push. Rewritten history also needs a matching rebase record."""
+    import dash  # noqa: PLC0415
     import fullsend  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
     import orchestrate  # noqa: PLC0415
@@ -1792,17 +1796,22 @@ def _recorded_push_allowed(row, sha, target_oid):
     current = row_for(row["path"], peers) or {}
     if (not current or unread_row(current) or (current.get("mr") or {}).get("role") != "author"
             or fullsend.rebase_identity(row) != fullsend.rebase_identity(current)
-            or not fullsend.rebase_matches(current, sha, target_oid)
-            or fullsend.relation(current) != "diverged" or orchestrate.held(current) or not orchestrate.may_push(current)
+            or not fullsend.is_member(current) or not orchestrate.may_push(current)
+            or fullsend.relation(current) != ("diverged" if force else "ahead")
+            or (force and not fullsend.rebase_matches(current, sha, target_oid))
             or orchestrate.parked(current, {}, orchestrate.ws_state.decision_records())):
         return False
-    return current["id"] not in orchestrate._deferrals(peers, {})[0]
+    return current["id"] not in orchestrate._deferrals(peers, {})[0] and not dash._live_goal_guard(row["path"], current)
 
 
-def _cmd_gate_push(path, requested_target, execute, force, recorded=False):
+def _cmd_gate_push(path, requested_target, execute, force, recorded=False, expected=None):
     import fullsend  # noqa: PLC0415
     import local_gates  # noqa: PLC0415
     row = refresh_stale_scan(path, execute)
+    handoff = fullsend.generation(row)
+    if expected is not None and (not handoff or expected != handoff):
+        print("AUDIT ERROR Full send handoff expired before the audit")
+        return 4
     mr = row.get("mr") or {}
     try:
         sha, scoped, refs = _preflight_push_gate(path, row, mr)
@@ -1836,11 +1845,14 @@ def _cmd_gate_push(path, requested_target, execute, force, recorded=False):
     print("\n".join([*local_gates.report(gates), "\n".join(lines(res)) or "audit passed: push"]))
     if not res["ok"]:
         return 3
-    if recorded or (execute and force and fullsend.is_member(row)):
-        if (not scoped or not force or not gates.get("ok") or gates["untrusted"] or res.get("unverified")
-                or not _recorded_push_allowed(row, sha, target_oid)):
-            print("AUDIT ERROR missing or changed Full send rebase evidence")
-            return 4
+    check_handoff = recorded or (execute and handoff and (scoped or force))
+    if check_handoff and (not scoped or (recorded and not force) or not gates.get("ok") or gates["untrusted"]
+                          or res.get("unverified") or not _recorded_push_allowed(row, sha, target_oid, force=force)):
+        print("AUDIT ERROR missing or changed Full send push evidence")
+        return 4
+    if execute and handoff != fullsend.generation(row):
+        print("AUDIT ERROR Full send handoff changed during the audit")
+        return 4
     if execute:
         return _execute_push_gate(path, row, mr, scoped, refs, destination, tracking_before, target, target_oid, sha, source_branch, force)
     return 0
@@ -2036,7 +2048,12 @@ def main(argv=None):
     if args[:2] == ["gate", "pr"] and len(args) == 3:
         return _cmd_gate_pr(path, args[2], execute)
     if args[:2] == ["gate", "push"]:
-        return _cmd_gate_push(path, requested_target, execute, force, _pop_flag(args, "--recorded-rebase"))
+        recorded = _pop_flag(args, "--recorded-rebase")
+        expected = _arg(args, "--full-send-generation", "") if "--full-send-generation" in args else None
+        if len(args) != 2:
+            print(__doc__.strip())
+            return 0 if not execute and args[2:] in (["-h"], ["--help"]) else 2
+        return _cmd_gate_push(path, requested_target, execute, force, recorded, expected)
     if args[:2] == ["gate", "post"] and len(args) == 3:
         return _cmd_gate_post(path, args[2], kind, execute)
     if args[:1] == ["merge"] and len(args) == 2:

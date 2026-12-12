@@ -205,7 +205,10 @@ QUESTION = ("This is the bottom of a coding agent's terminal (Claude Code, Codex
 DEAD_RE = re.compile(r"^\s*\W{0,3}\s*(?:(?:API Error:\s*401\s+)?OAuth access token has been revoked|Please run /login|"
                      r"(?:Not logged in\.\s*)?Run `?(?:codex|claude|agy|gemini|opencode|pi) login`?|login expired|"
                      r"API key (?:has expired|is invalid|not valid|expired)|Invalid API key|authentication_error)", re.I)
-LIMIT_RE = re.compile(r"^\s*\W{0,3}\s*(?:(?:API )?Error:?\s*)?(?:(?:You've hit your )?(?:(?:5-?hour|weekly|daily) )?usage limit"
+_LIMIT_LEFT = r"(?:weekly|5-?hour|daily)(?: usage)? limit:[ \t]*(?:[1-9]\d?|100)% left\b"
+_LIMIT_NOTICE = re.compile(rf"^\s*⚠\ufe0f?\s*{_LIMIT_LEFT}(?:\s*· resets at [^·]+(?:· /status)?)?\s*$", re.I)
+LIMIT_RE = re.compile(r"^\s*\W{0,3}\s*(?:(?:API )?Error:?\s*)?"
+                      rf"(?!{_LIMIT_LEFT})(?:(?:You've hit your )?(?:(?:5-?hour|weekly|daily) )?usage limit"
                       r"|limit reached|5-hour limit|weekly limit|out of (?:extra )?usage"
                       r"|exceeded your current quota|insufficient_quota|(?:Individual |Team |Daily |Weekly )?quota reached"
                       r"|(?:You have )?exhausted your daily quota|(?:Your )?quota will reset after)", re.I | re.M)  # a bare RESOURCE_EXHAUSTED is any gRPC error
@@ -633,11 +636,28 @@ def _state_result(label, p, ask=None):
     return out
 
 
+def _join_terminal_wait(rows):
+    """The terminal can wrap even before the clock starts. Join only the timer above a command."""
+    for i in range(len(rows) - 1, 1, -1):
+        if not re.match(r"^  └ \S", rows[i]):
+            continue
+        for j in range(i - 2, max(-1, i - 5), -1):
+            if not rows[j].startswith(("◦ Waiting for background", "• Waiting for background")):
+                continue
+            timer = "".join("".join(rows[j:i]).split())
+            if match := re.fullmatch(r"[◦•]Waitingforbackgroundterminal\(((?:\d+[hms])+)•esctointerrupt\)"
+                                     r"(?:·\d+backgroundterminals?running(?:·/pstoview·/stoptoclose)?)?", timer):
+                clock = " ".join(re.findall(r"\d+[hms]", match[1]))
+                rows[j:i] = [f"{timer[0]} Waiting for background terminal ({clock} • esc to interrupt)"]
+                return
+            break
+
+
 def _trim_tail(lines):
     ls = [screen_line(str(x)).rstrip() for x in lines]
     while ls and not ls[-1].strip():
         ls.pop()
-    return ls[-60:]
+    return [x for x in ls[-60:] if not _LIMIT_NOTICE.match(x)]
 
 
 def _find_ask(nonblank, prompt, idle, passive, ask):
@@ -670,6 +690,7 @@ def screen_state(lines, _ask_checked=False):
     if not _ask_checked and (ask := prompt_ask(ls)):  # a known harness prompt: stopped on the user, whatever else the screen shows
         return _state_result("waiting_for_user", PROMPT_P, ask=ask)
     nonblank = [x for x in ls if x.strip()]
+    _join_terminal_wait(nonblank)  # preserve the physical pane rows for command wrapping
     nonblank = nonblank[:footer_start(nonblank)]  # what's under the input box (a status line) is neither output nor the box
     at = lambda rx: max((i for i, x in enumerate(nonblank) if rx.search(x)), default=-1)
     busy = at(BUSY_RE)

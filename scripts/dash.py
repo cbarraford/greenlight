@@ -330,7 +330,7 @@ from prompt_store import (
 )
 
 def _live_goal_guard(path, r):
-    """Re-read the live goal for `path` before an automatic merge; return an error string if held/parked or changed."""
+    """Re-read the live goal before an automatic merge or push. Return an error if held, parked or changed."""
     live_goals = ade_common.goals()
     live_goal = (live_goals.get(path) or "").strip() if isinstance(live_goals, dict) else ""
     scanned_comment = ((r.get("comment") if "comment" in r else r.get("goal")) or "").strip()
@@ -2336,8 +2336,12 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
     if row.get("rebase") or (not w.get("branch") and fullsend.interrupted(w.get("path"), w["worktreeId"])):
         return {"error": "Resolve the interrupted rebase before launching another agent."}
     generation = fullsend.generation(row) if saved and kind in ("ci", "conflicts", "threads") else ""
-    if generation and (error := _check_saved_fix(row, w)):
-        return {"error": error}
+    push_rule = PUSH_RULE
+    if generation:
+        import orchestrate  # noqa: PLC0415
+        if error := _check_saved_fix(row, w):
+            return {"error": error}
+        push_rule = orchestrate._pin_push(row, PUSH_RULE)
     if saved:
         prompt, err = _saved_prompt(row, name, kind, prompt, unattended)
         if err:
@@ -2369,7 +2373,7 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
                     or (active or {}).get("state") in ("working", "waiting")):
                 raise RuntimeError("The workspace changed before the fallback could start")
         return greenlight.orca("agent", "launch", "--agent", engine, "--worktree", f"id:{w['worktreeId']}",
-                               "--prompt", prompt + PUSH_RULE, *launch_flags((engine, model, effort)))
+                               "--prompt", prompt + push_rule, *launch_flags((engine, model, effort)))
     a, result = _launch_available(launch, agent, pick, fallback_order=rest if kind == "verify" else None,
                                   defer_agent=builder, verifier=row if kind == "verify" else None)
     if a is None:

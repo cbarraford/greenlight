@@ -822,6 +822,8 @@ def _build_worktree_agents(path, mine, status_by_handle, osc_states, ext_list, b
                   "runStartedAt": _run_since(run_before, key, s, at_ms, now_ms),
                   "handle": p["handle"], "session": p.get("session"), "paneKey": f"basement:{p['handle']}",
                   **({"asking": ask} if ask else {}), **({"shells": True} if shells else {})}
+            if s == "waiting" and p.get("menu_h"):
+                ag["menu_h"] = p["menu_h"]
             if kind == "claude" and s in ("waiting", "done") and (said := ade_common.claude_turn(path, since_ms=ag["createdAt"])[1]):
                 ag["said"] = said[-4000:]
             ags.append(ag)
@@ -986,8 +988,9 @@ def show(worktree_id):
             "lastOutputAt": max((int(p["at"] or 0) * 1000 for p in live_mine), default=None)}
 
 
-def read(handle, limit):
-    lines = tmux("capture-pane", "-p", "-e", "-t", handle, "-S", f"-{int(limit)}").splitlines()
+def read(handle, limit, *, join=False):
+    flags = ["-J"] if join else []  # Preserve soft-wrapped words for display, keep physical rows for prompt detection.
+    lines = tmux("capture-pane", "-p", "-e", *flags, "-t", handle, "-S", f"-{int(limit)}").splitlines()
     return {"terminal": {"handle": handle, "tail": [screen_line(x) for x in lines], "draft": draft([plain(x, ghost=False) for x in lines])}}
 
 
@@ -1076,6 +1079,9 @@ def _pane_agent_status(p, owner=None, recs=None, now_ms=None):
     tail = screen(p["handle"]) if needs_tail else None
     if needs_tail and tail is None:
         return None, None, None, False, True
+    # tmux timestamps have one-second precision. The options can change while the agent stays waiting.
+    options = (m.groups() for line in (tail or [])[-_MENU_WINDOW:] if (m := ade_common.OPTION_RE.match(line)))
+    p["menu_h"] = ade_common.said_hash("\n".join(f"{k}. {v}" for k, v in options))
     if ask := prompt_ask(tail or []):  # the pane's own agent names it: Gemini 0.72's trust question is word for word Claude's
         return kind, "waiting", {**ask, "agent": kind}, False, False
     s, shells = _state(title, tail, kind, _ask_checked=True)

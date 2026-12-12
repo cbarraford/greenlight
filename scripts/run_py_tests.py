@@ -489,6 +489,11 @@ def _report(label, rc, out, secs, gh, failed):
     print(f"::group::{label} ({secs:.0f}s)" if gh else f"--- {label} ({secs:.0f}s)", flush=True)
     print(out, end="" if out.endswith("\n") or not out else "\n", flush=True)
     if rc != 0:
+        # WebKit tryouts only retain a short tail, often many successes after the failing case.
+        if not gh and ".cjs" in label:
+            case = next((line[5:].strip() for line in out.splitlines() if line.startswith("FAIL ")), "")
+            if case:
+                label = f"{label} ({case[:70]})"
         failed.append(label)
         if gh:
             print(f"::error::{label} failed", flush=True)

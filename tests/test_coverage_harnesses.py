@@ -243,7 +243,8 @@ def test_run_js_tests_shards_long_files_and_reports_failures(tmp_path, monkeypat
     (tmp_path / "test_small.cjs").write_text("fail\n")
     node = tmp_path / "node"
     node.write_text(f"#!{sys.executable}\nimport os, sys\nprint('shard', os.environ.get('SHARD', '-'))\n"
-                    "sys.exit(1 if 'fail' in open(sys.argv[1]).read() else 0)\n")
+                    "if 'fail' in open(sys.argv[1]).read():\n"
+                    "    print('FAIL keyboard navigation')\n    print('ok later test\\n'*15)\n    sys.exit(1)\n")
     node.chmod(0o755)
     jobs = run_js_tests.js_jobs(str(node), tmp_path)
     assert [j[0].removeprefix(f"{tmp_path}/") for j in jobs] == ["test_dashboard.cjs [1/3]", "test_dashboard.cjs [2/3]",
@@ -252,6 +253,7 @@ def test_run_js_tests_shards_long_files_and_reports_failures(tmp_path, monkeypat
     assert run_js_tests.main(["--jobs", "3", "--node", str(node), "--tests-dir", str(tmp_path)]) == 1
     out = capsys.readouterr()
     assert "shard 2/3" in out.out and "FAIL " in out.err and "test_small.cjs" in out.err
+    assert "keyboard navigation" in out.err.strip().splitlines()[-1][-240:]
     (tmp_path / "test_small.cjs").write_text("ok\n")
     assert run_js_tests.main(["--jobs", "2", "--node", str(node), "--tests-dir", str(tmp_path)]) == 0
     monkeypatch.setenv("GREENLIGHT_TEST_JOBS", "7")

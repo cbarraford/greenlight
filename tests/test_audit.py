@@ -469,6 +469,14 @@ with mock.patch.object(fake, "batch", side_effect=lambda state, qs: (safe_calls.
     r = audit.contracts({}, ("no_secrets_or_pii",), diff="".join(file_blk(i) for i in range(5)))
 safe_keys = [k for k in r["checks"] if k.startswith("no_secrets_or_pii")]
 assert len(safe_keys) > 1 and sorted(safe_calls) == sorted([k] for k in safe_keys), (safe_keys, safe_calls)
+# Several parts in one GenuineFix request got the same wrong verdict. A rejection in the last part must still block.
+calls.clear()
+fake.bool = lambda s, q, *, context="": _bool(s, q + context, context=context)
+ans["part 4 of 4"] = {"value": False, "prob": 0.02, "provider": "jev"}
+r = audit.contracts({}, ("tests_not_weakened",), diff="".join(file_blk(i) for i in range(4)))
+assert sorted(c[1] for c in calls if c[0] == "batch") == [[k] for k in sorted(r["checks"])]
+assert not r["ok"] and [f["check"] for f in r["failed"]] == ["tests_not_weakened@4"]
+ans.clear(); fake.bool = _bool
 print("tests/threads ok")
 
 # ---- the outbound scorer: post only high precision, keep medium as drafts, drop weak nits
@@ -825,6 +833,13 @@ def cli(*a):
         code = audit.main(list(a))
     return code, out.getvalue().strip()
 
+
+with mock.patch.object(audit, "_cmd_gate_push", side_effect=AssertionError("help must never audit or push")):
+    for flag in ("--help", "-h"):
+        code, out = cli("gate", "push", flag)
+        assert code == 0 and "--force-with-lease" in out and "--recorded-rebase" in out
+        assert cli("gate", "push", "--execute", flag)[0] == 2
+    assert cli("gate", "push", "--unknown", "--execute")[0] == 2
 
 code, out = cli("gate", "push", "--path", wt)
 assert code == 4 and "no principal goal" in out, out

@@ -3105,6 +3105,52 @@ def _own_reflog(path, branch):
     return own
 
 
+def _completed_handoff(ws, visible):
+    """A model can mistake a completed handoff to the builder for an interactive prompt."""
+    ag, nxt, mr = ws["agent"], ws["next"], ws.get("mr") or {}
+    if (ag.get("type") == "codex" and len(visible) >= 3 and visible[-2].strip() == "Next: none"):
+        return _full_send_push_question(ws, visible[-3].strip().removeprefix("• "))
+    v, reply = mr.get("verify") or {}, (ag.get("said") or "").strip()
+    if not reply and ag.get("type") == "claude" and len(visible) >= 3 and " · done " in visible[-2]:
+        # The ADE can retire the final reply before a sibling finishes verification.
+        marker = rf"Next: /goal Fix the verifier's defects on PR #{re.escape(str(mr.get('iid')))}\b"
+        for line in reversed(visible[:-2]):
+            if not line.startswith("  "):
+                break
+            if line.strip().startswith("Next:"):
+                if re.match(marker, line.strip()) and not any("?" in x for x in visible):
+                    reply = line.strip()
+                break
+    if (nxt.get("owner") != "agent" or nxt.get("step") != "verified" or ag.get("state") != "done"
+            or ag.get("asking") or ag.get("shells") or ag.get("external") or "?" in reply
+            or not reply.rsplit("\n", 1)[-1].startswith("Next: /goal Fix ")):
+        return False
+    import fullsend  # noqa: PLC0415
+    return (mr.get("role") == "author" and v.get("phase") == "fix" and v.get("verdict") == "fail"
+            and not v.get("stale") and bool(v.get("sha")) and v["sha"] == mr.get("sha") and fullsend.is_member(ws))
+
+
+def _full_send_push_question(ws, question):
+    """A completed push-only question can yield to a gated publish turn. Never answer a live prompt."""
+    ag = ws["agent"]
+    if (ws["next"]["owner"] != "agent" or ag.get("state") != "done" or ag.get("asking")
+            or "?" in (ag.get("said") or "").strip().removesuffix(question.strip())
+            or ag.get("shells") or ag.get("external") or not re.fullmatch(
+                r"Waiting for confirmation to proceed with the rebased history\.|"
+                r"(?:Should I|May I|Can I|Do you want me to|Would you like me to) push"
+                r"(?: (?:it|this|these commits|the commits|the changes|the branch|the rebased branch))?(?: now)?\?",
+                question.strip(), re.I)):
+        return False
+    import fullsend  # noqa: PLC0415
+    import orchestrate  # noqa: PLC0415
+    import ws_state  # noqa: PLC0415
+    key = (fullsend.entry(ws) or {}).get("card")
+    if not key:
+        return False
+    plan = orchestrate._recover_local(ws, ws_state.load(key))
+    return bool(plan and plan.get("publish") and not (plan.get("fast_forward") and "rebased history" in question.lower()))
+
+
 def _rebase_question(row, terminals):
     """Display a stopped Codex turn's choice without turning it into an answerable terminal prompt."""
     ag = row.get("agent") or {}
@@ -3115,7 +3161,7 @@ def _rebase_question(row, terminals):
     if not term or not term.get("handle"):
         return
     try:
-        tail = orca("terminal", "read", "--terminal", term["handle"], "--limit", "60")["terminal"]["tail"]
+        tail = orca("terminal", "read", "--terminal", term["handle"], "--limit", "60", "--join-wrapped")["terminal"]["tail"]
     except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError):
         return
     if not isinstance(tail, str | list):
@@ -3173,17 +3219,20 @@ def screen(ws, terminals):
         return None
     lines = tail.splitlines() if isinstance(tail, str) else [str(x) for x in tail]
     seen = ade_common.agent_state(lines, ws["agent"].get("type") or terms[0].get("agentIdentity") or "")
-    shown = [ade_common.screen_line(str(x)) for x in lines]  # a dim prompt suggestion in the box isn't a draft
+    shown = ade_common._trim_tail(lines)  # use the same view of the composer as the state classifier
     rows = [x.rstrip() for x in shown if (t := x.strip()) and t.lower() != "? for shortcuts"]  # indents kept: see below
     visible = [x for x in rows[:ade_common.footer_start(rows)]  # the input box, not the status line under it
                if (t := x.strip()) == "┃" and agent_type == "opencode" or not re.fullmatch(r"[│┃|\s─━═\-–—╭╮╰╯]+", t)]
-    if seen["state"] == "finished" and visible:
+    if seen["state"] in ("finished", "waiting_for_user") and visible:
         prompt = visible[-1].strip()
         inner = ade_common.BOX_RE.sub("", prompt).strip() if ade_common.BOX_RE.search(prompt) else prompt
         idle_prompt = not ade_common.spinner_above(shown) and not visible[-1][:1].isspace() and (  # running; a draft's
             # indented "  > " line; a picker's row: none of them is an empty box
             (prompt == "┃" and agent_type == "opencode") or
             (inner[:1] in "❯›>" and not ade_common.OPTION_RE.match(inner) and not ade_common.draft(shown)))
+        if (seen["state"] == "waiting_for_user" and not seen.get("ask") and idle_prompt
+                and prompt in ("❯", "›") and _completed_handoff(ws, visible)):
+            seen["state"] = "finished"
         seen["idle_prompt"] = bool(idle_prompt)
         if len(visible) >= 2:
             completed = re.match(r"^(?:I )?(?:Done|Fixed|Added|Updated|Implemented|Completed|Resolved|Built|Verified|Repaired|Refactored|Wrote|Ran|Finished|Changes complete|Tests passed|"
@@ -3454,6 +3503,8 @@ def _dispatch_step(ws, state, idle):
         nxt.update(owner="me", action=f"a draft sits unsent in {h}'s input box: send or clear it, then greenlight dispatches")
     elif state == "waiting_for_user":
         if ag["state"] == "done" and not ag.get("asking") and (q := ask_para(ag.get("said"))):
+            if _full_send_push_question(ws, q):
+                return
             reply_asking(ag, q)  # the screen, not reply_ask, saw its reply ask: same ask, so the dashboard holds it too
         _wait_at_prompt(ws)
 
@@ -3461,7 +3512,7 @@ def _dispatch_step(ws, state, idle):
 def agent_overlay(ws, terminals):
     """Reconcile the lifecycle owner and agent using at most one reading of the terminal."""
     nxt, ag = ws["next"], ws["agent"]
-    if ag.get("state") == "done" and (q := reply_ask(ag)):  # its turn ended on a question for you: it waits as a prompt would
+    if ag.get("state") == "done" and (q := reply_ask(ag)) and not _full_send_push_question(ws, q):
         reply_asking(ag, q)
         nxt.update(owner="me", action=waiting_action(ag))  # nothing dispatches over it: the next worker wouldn't know what was asked
         remember_ask(ws.get("id"), prompt_text(ag))

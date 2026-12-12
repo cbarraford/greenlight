@@ -369,6 +369,13 @@ requires a human approval, and any call Chief isn't sure of. A question is answe
 when the model is sure, your past answers agree, and neither the question nor the answer is a merge, delete, stop or reset.
 Return it to the board from its row; it leaves on its own once it's merged.
 
+Full send authorizes audited pushes to your PR branch even when the repository’s ordinary Auto-run setting stops before a push.
+This also applies to saved CI, conflict and review-thread fixes you launch from Center. Your saved prompts stay unchanged.
+Chief checks that the worktree is clean and the remote head is unchanged. A rewritten branch requires an explicit lease and
+a matching Greenlight rebase record or a Git reflog tracing the rebase back to the PR head. A target branch that moves
+forward gets a fresh audit. Missing evidence, a changed PR head, a failed audit, or a separate human decision still
+blocks publication. Withdrawing a workspace cancels its queued push authorization.
+
 If two agent launches leave the same step stuck on the same evidence, Chief pauses and asks once. **Dispatch again**
 allows one more attempt. **Leave it** keeps work paused. A new failed CI run can reopen an automatic decision, while
 your answer stands. A forge retry has its own allowance. A launch that may have succeeded is checked again before

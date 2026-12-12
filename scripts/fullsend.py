@@ -281,11 +281,65 @@ def rebase_identity(row):
             "target": mr.get("target_branch"), "goal": row.get("goal")}
 
 
+def _trace_branch(path, branch, sha, base, target=None):
+    """Require ordinary commits back to a receipt, or completed rebases onto target history back to the PR tip."""
+    import local_gates  # noqa: PLC0415
+    git = local_gates._git
+    ref = f"refs/heads/{branch}"
+    log = git(path, "reflog", "show", "--format=%H%x09%gs", ref)
+    entries = [line.partition("\t") for line in (log or "").splitlines()]
+    if not entries or entries[0][0] != sha:
+        return False
+    finish = f"rebase (finish): {ref} onto "
+    rebased = False
+    for (tip, _, action), (previous, _, _) in zip(entries, entries[1:], strict=False):
+        if target and action.startswith(finish):
+            onto = action[len(finish):]
+            if (len(onto) != len(sha) or not all(c in "0123456789abcdef" for c in onto) or tip == onto
+                    or git(path, "merge-base", "--is-ancestor", onto, target) is None
+                    or git(path, "merge-base", "--is-ancestor", onto, tip) is None):
+                return False
+            before = git(path, "rev-list", "--count", f"{onto}..{previous}")
+            if not before or before != git(path, "rev-list", "--count", f"{onto}..{tip}"):
+                return False  # a rebase can finish even after dropping commits
+            rebased = True
+        elif not action.startswith("commit: ") or (git(path, "rev-parse", f"{tip}^") or "").strip() != previous:
+            return False
+        if previous == base:
+            return rebased or not target
+    return False
+
+
+def _git_rebase_matches(row, sha, target_oid):
+    """Older Full send runs used Git directly. Refuse missing history, reused branches and moved refs."""
+    import local_gates  # noqa: PLC0415
+    identity, mr, path = rebase_identity(row), row.get("mr") or {}, row.get("path")
+    branch, remote, target = identity["branch"], identity["remote"], identity["target"]
+    if (not all(identity.values()) or not path or not sha or not target_oid or mr.get("role") != "author"
+            or mr.get("state") != "opened" or mr.get("source_branch") != branch or branch == target):
+        return False
+    git = local_gates._git
+    return ((git(path, "branch", "--show-current") or "").strip() == branch
+            and (git(path, "rev-parse", "--verify", f"refs/remotes/origin/{branch}") or "").strip() == remote
+            and (git(path, "rev-parse", "--verify", f"refs/remotes/origin/{target}") or "").strip() == target_oid
+            and _trace_branch(path, branch, sha, remote, target_oid))
+
+
 def rebase_matches(row, sha, target_oid):
-    record = (entry(row) or {}).get("rebase") or {}
-    return bool(sha and target_oid and record.get("assignment") and record.get("original")
-                and record.get("identity") == rebase_identity(row)
-                and record.get("result") == sha and record.get("onto") == target_oid)
+    member_entry = entry(row)
+    if member_entry and "rebase" not in member_entry:
+        return _git_rebase_matches(row, sha, target_oid)
+    record = (member_entry or {}).get("rebase") or {}
+    result, onto = record.get("result"), record.get("onto")
+    if (not sha or not result or not target_oid or not onto or not record.get("assignment") or not record.get("original")
+            or record.get("identity") != rebase_identity(row)):
+        return False
+    if onto != target_oid:
+        import local_gates  # noqa: PLC0415
+        # A fast-forward of the target does not change the source lease. Audit against the new target.
+        if local_gates._git(row["path"], "merge-base", "--is-ancestor", onto, target_oid) is None:
+            return False
+    return result == sha or _trace_branch(row["path"], _branch(row), sha, result)
 
 
 def _save_rebase(row, record):

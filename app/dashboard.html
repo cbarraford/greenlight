@@ -3207,7 +3207,7 @@ function fsPanel(all){  // the selected workspace's log, or Chief's latest moves
   return fsLog(`${p.name} log`, p.name, [h("span", {class: "muted", title: meta}, meta),
       h("button", {type: "button", id: "fs-pret", class: "btn quiet sm", onclick: () => fullSend([p.name], false, [p])}, icon("undo", 14), "Return to the board"),
       h("button", {type: "button", id: "fs-close", class: "btn ico", "aria-label": "Close the log", title: "Close the log", onclick: () => { ui.fsSel = null; renderMain() }}, icon("close", 16))], [
-    p.full_send_status ? h("div", {class: "fsask"}, icon("info", 16), h("span", {}, p.full_send_status)) : null,
+    p.full_send_status ? h("div", {class: "fsask"}, icon(fsNeeds(p) ? fsGlyph(p)[0] : "info", 16), h("span", {}, p.full_send_status)) : null,
     ask ? h("div", {class: "fsask"}, icon("needs-fill", 16), h("span", {}, short(ask, 400))) : null,
     asking(p) && !ui.answering ? h("section", {class: "needs fsans"}, answerBox(p, true)) : null,  // the sheet, open on any workspace, is the one box: never two with the same ids
       h("div", {class: "fsstat"}, h("div", {class: "fstiles"}, tile("Agents working", dur(of("agent_done").reduce((n, e) => n + num(e.secs), 0))), tile("Agent runs", String(of("dispatch").length)),
@@ -3639,7 +3639,7 @@ function chatLive(st){ return !!(st && st.chat && (st.chat.thread.length || st.c
 function chatOn(p){ return chatLive(ui.ask[p.name]) && ["working", "done"].includes(p.agent.state) }  // a chat goes on past "waiting": the agent replies, or ends its turn with its reply
 function asking(p){ return p.agent.state === "waiting" || (p.agent.state === "done" && chatOn(p)) }  // waits on you: a question, or a chat's reply
 function agentAsk(p){ const k = p.agent.asking; return String((k && k.text) || p.agent.last || "").trim() }  // what it asks: the prompt read off its screen (or its transcript), else its last words
-const askKey = a => [a.state, a.since, a.last, a.asking && a.asking.kind, a.asking && a.asking.text].join("|");  // since: an agent can ask again with no text in between
+const askKey = a => JSON.stringify([a.state, a.since, a.last, a.asking?.kind, a.asking?.text, a.asking?.cmd, a.menu_h]);
 const trustSheet = p => { const st = ui.ask[p.name]; return trustAsking(p) || !!(st && st.key === askKey(p.agent) && st.resp && st.resp.kind === "trust") };  // known from the puck, or from the ask reply to this same wait
 function trustAsking(p){ return !!(p && p.agent && p.agent.state === "waiting" && p.agent.asking && p.agent.asking.kind === "trust") }
 function askState(p){
@@ -4149,7 +4149,7 @@ function openOut(name){
 function closeOut(refocus){
   const o = ui.out; if (!o) return;
   saveOutLooked(o);
-  clearTimeout(o.timer); clearTimeout(o.xtimer); clearTimeout(o.jumpAwayT);
+  clearTimeout(o.timer); clearTimeout(o.xtimer);
   if (o.jumpAway) { document.removeEventListener("pointerdown", o.jumpAway); o.jumpAway = null }
   ui.out = null;
   const el = document.getElementById("aout"); if (el) el.remove();
@@ -4716,7 +4716,6 @@ function outMarks(){
 /* Jump to: since you last looked, errors, tool calls, prompts, the latest */
 function outJumpMenu(open, refocus = true){
   const o = ui.out, tb = document.getElementById("aout-tb"), btn = document.getElementById("aout-jumpbtn"); if (!o || !tb) return;
-  clearTimeout(o.jumpAwayT); o.jumpAwayT = 0;
   if (o.jumpAway) { document.removeEventListener("pointerdown", o.jumpAway); o.jumpAway = null }
   document.getElementById("aout-jump")?.remove(); btn.setAttribute("aria-expanded", String(open));
   if (!open) { if (refocus) btn.focus(); return }
@@ -4730,7 +4729,7 @@ function outJumpMenu(open, refocus = true){
     if (e.key === "Tab") { e.preventDefault(); e.stopPropagation(); outJumpMenu(false) } }}, ...items);
   tb.append(menu); menu.querySelector("[role=menuitem]")?.focus();
   const away = ev => { if (!menu.contains(ev.target) && ev.target !== btn && !btn.contains(ev.target)) outJumpMenu(false, false) };
-  o.jumpAwayT = setTimeout(() => { o.jumpAwayT = 0; if (ui.out === o && menu.isConnected) { o.jumpAway = away; document.addEventListener("pointerdown", away) } }, 0);
+  if (ui.out === o && menu.isConnected) { o.jumpAway = away; document.addEventListener("pointerdown", away) }
 }
 function outJump(kind, dir = 1){  // from the last jump while it's in view, else from the edge of what you see; only the target's folds open
   const o = ui.out, log = document.getElementById("aout-log"), list = document.getElementById("aout-list"); if (!o || !log) return;
