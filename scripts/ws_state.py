@@ -390,10 +390,11 @@ def ci_replacements(receipts, jobs, slots):
             return None
         replaced.update(zip(new, old))
         spare.setdefault(slot[0], []).extend(new[len(old):])
-    # Legacy receipts lack a slot. Only unmatched IDs can account for those jobs.
+    # A legacy receipt could match even an exact slot. Retire only when all
+    # possible siblings are accounted for, including those without a slot.
     for key, new in spare.items():
         old = absent.get((key, ""), [])
-        if new and len(old) > len(new):
+        if len(old) > len(new):
             return None
         replaced.update(zip(new, old))
     return replaced
@@ -410,6 +411,15 @@ def _ci_batches(receipts, jobs, replaced, costs):
         if rec.get("batch") and not (rec.get("credit") and key in costs):
             ids.add(rec["batch"])
     return {k: next(iter(ids)) if len(ids) == 1 else uuid.uuid4().hex for k, ids in groups.items()}
+
+
+def _group_legacy_shards(receipts, observed, batches, tried):
+    """Give omitted legacy siblings the same first reservation on a partial scan."""
+    for jid, rec in receipts.items():
+        key = rec.get("key")
+        if (key in batches and key not in tried and jid in observed and observed[jid] is None
+                and not rec.get("batch") and not rec.get("credit") and rec.get("status") in ("queued", "unsent")):
+            rec["batch"] = batches[key]
 
 
 def record_ci_retry(name, keys=(), *, jobs=None, cap=1, slots=None, observed=None):
@@ -430,6 +440,7 @@ def record_ci_retry(name, keys=(), *, jobs=None, cap=1, slots=None, observed=Non
             if replaced is None or any(j not in observed or observed[j] != receipts[j].get("batch") for j in replaced.values()):
                 return None
             batches = _ci_batches(receipts, jobs, replaced, keys)
+            _group_legacy_shards(receipts, observed, batches, tried)
             for old in replaced.values():
                 receipts[old]["status"] = "superseded"
                 receipts[old].pop("credit", None)

@@ -693,35 +693,48 @@ assert ws_state.record_ci_retry("bounded", jobs={"502": "head:overflow"}) is Non
 assert ws_state.load("bounded")["ci_retries"] == counts
 
 # A crash before writing, followed by a partial scan, must preserve the missing sibling's credit.
-reset()
-pair = row("partial", jobs=[{"name": "unit 1/2", "id": 71}, {"name": "unit 2/2", "id": 72}])
-ci_intel.phase([pair], run=FakeRun({"71": OOM, "72": OOM}))
-with mock.patch.object(ws_state, "start_ci_job", side_effect=SystemExit(WORKER_FAILURE)), expect_worker_exit():
-    orchestrate._act_ci_retry(pair, "partial", ci_intel.gate(pair, {}))
-with mock.patch.object(greenlight, "run", return_value="ok") as send:
-    for shard in pair["_ci"]["jobs"]:
-        one = pair | {"_ci": pair["_ci"] | {"jobs": [shard]}}
-        partial_plan = ci_intel.gate(one, ws_state.load("partial"))
-        assert partial_plan and partial_plan["do"] == "ci_retry"
-        orchestrate._act_ci_retry(one, "partial", partial_plan)
-    assert [call.args[0][3] for call in send.call_args_list] == ["71", "72"]
-    assert list(ws_state.load("partial")["ci_retries"].values()) == [1]
+for name in ("partial", "partial-legacy"):
+    reset()
+    pair = row(name, jobs=[{"name": "unit 1/2", "id": 71}, {"name": "unit 2/2", "id": 72}])
+    ci_intel.phase([pair], run=FakeRun({"71": OOM, "72": OOM}))
+    with mock.patch.object(ws_state, "start_ci_job", side_effect=SystemExit(WORKER_FAILURE)), expect_worker_exit():
+        orchestrate._act_ci_retry(pair, name, ci_intel.gate(pair, {}))
+    if name == "partial-legacy":
+        card = ws_state.load(name)
+        for rec in card["ci_receipts"].values():
+            del rec["slot"]
+            del rec["batch"]
+        ws_state.save(card)
+    with mock.patch.object(greenlight, "run", return_value="ok") as send:
+        for shard in pair["_ci"]["jobs"]:
+            one = pair | {"_ci": pair["_ci"] | {"jobs": [shard]}}
+            partial_plan = ci_intel.gate(one, ws_state.load(name))
+            assert partial_plan and partial_plan["do"] == "ci_retry"
+            orchestrate._act_ci_retry(one, name, partial_plan)
+        assert [call.args[0][3] for call in send.call_args_list] == ["71", "72"]
+        assert list(ws_state.load(name)["ci_retries"].values()) == [1]
 
 # A replacement before the first reservation still shares the original batch with omitted shards.
-for scenario in ("distinct", "extra", "identical", "legacy"):
+for scenario in ("distinct", "extra", "identical", "legacy", "mixed"):
     reset()
     name = f"before-start-{scenario}"
-    names = ["unit", "unit"] if scenario == "identical" else ["unit 1/2", "unit 2/2"]
+    names = ["unit", "unit"] if scenario in ("identical", "mixed") else ["unit 1/2", "unit 2/2"]
     pair = row(name, jobs=[{"name": title, "id": 71 + i} for i, title in enumerate(names)])
     ci_intel.phase([pair], run=FakeRun({"71": OOM, "72": OOM}))
     with mock.patch.object(ws_state, "start_ci_job", side_effect=SystemExit(WORKER_FAILURE)), expect_worker_exit():
         orchestrate._act_ci_retry(pair, name, ci_intel.gate(pair, {}))
     card = ws_state.load(name)
-    if scenario == "legacy":
+    if scenario in ("legacy", "mixed"):
         for rec in card["ci_receipts"].values():
             del rec["slot"]
             del rec["batch"]
         ws_state.save(card)
+    if scenario == "mixed":
+        # An upgrade can rewrite just one legacy receipt before another interruption.
+        first = pair | {"_ci": pair["_ci"] | {"jobs": pair["_ci"]["jobs"][:1]}}
+        with mock.patch.object(ws_state, "start_ci_job", side_effect=SystemExit(WORKER_FAILURE)), expect_worker_exit():
+            orchestrate._act_ci_retry(first, name, ci_intel.gate(first, card))
+        card = ws_state.load(name)
     incoming = [{"name": names[0], "id": 73}]
     if scenario == "extra":
         incoming.append({"name": "unit 3/3", "id": 74})
