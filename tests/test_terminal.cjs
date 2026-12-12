@@ -4413,6 +4413,9 @@ test("weighted split balancing: 3 panes in a row equalize to equal widths (1:1:1
   await page.keyboard.press("Meta+d");
   await page.keyboard.press("Meta+d");
   assert.equal(await page.$$eval("#stage .pane", p => p.length), 3);
+  await page.keyboard.press("Meta+Control+ArrowLeft");  // a split is already even: move a divider first
+  const uneven = await page.$$eval("#stage .pane", ps => ps.map(p => p.getBoundingClientRect().width));
+  assert.ok(Math.max(...uneven) - Math.min(...uneven) > 30, `nudged: ${uneven}`);
   await page.keyboard.press("Meta+Control+=");
   await page.waitForTimeout(120);
   const widths = await page.$$eval("#stage .pane", ps => ps.map(p => Math.round(p.getBoundingClientRect().width)));
@@ -4431,6 +4434,16 @@ test("a split shares its row or column equally, a close shares out what's left, 
   const back = await again.evaluate(() => paneOf(cur).map(p => p.box.getBoundingClientRect().width));
   assert.ok(back.length === 3 && Math.max(...back) - Math.min(...back) <= 1, `restored: ${back}`); await again.close();
   await page.evaluate(() => closePane(cur.focus)); await even("width", 2, "one of three closed");
+  // a divider moved by hand, then the row's first pane closed (the outermost split goes): the two left are even, at the top and inside a column
+  const closeFirst = async () => {
+    await page.keyboard.press("Meta+d"); await page.keyboard.press("Meta+Control+ArrowLeft");
+    await page.evaluate(() => { let r = cur.focus.box; while (r.parentElement.matches(".split:not(.col)")) r = r.parentElement; focusPane(r.querySelector(".pane")._p); closePane(cur.focus) });
+  };
+  await closeFirst(); await even("width", 2, "the first of three closed, a divider moved");
+  await page.keyboard.press("Meta+Shift+d"); await page.keyboard.press("Meta+d"); await closeFirst();
+  const nested = await page.evaluate(() => [...cur.r.querySelectorAll(".split.col .split .pane")].map(b => b.getBoundingClientRect().width));
+  assert.ok(nested.length === 2 && Math.abs(nested[0] - nested[1]) <= 1, `the same in a row inside a column: ${nested}`);
+  await page.evaluate(() => { for (const b of [...cur.r.querySelectorAll(".split.col .split .pane")]) closePane(b._p) }); await even("width", 2, "back to two");
   // the row's divider moved by hand: splitting one side down, and closing there again, leaves it where it is
   await page.evaluate(() => nudge(cur.focus, "ArrowLeft"));
   const row = () => page.evaluate(() => [...cur.r.firstElementChild.children].filter(x => !x.matches(".dv")).map(x => Math.round(x.getBoundingClientRect().width)));
@@ -4441,6 +4454,23 @@ test("a split shares its row or column equally, a close shares out what's left, 
   assert.deepEqual(await row(), before, "the row keeps its sizes as one side splits down");
   await page.evaluate(() => { closePane(cur.focus); closePane(cur.focus) });
   assert.deepEqual(await row(), before, "and as those panes close");
+});
+
+test("a tab dragged onto a pane in a row or column: the lit area is where it lands", async page => {
+  for (const down of [false, true]) for (const [i, side] of [[0, 0], [0, 1], [1, 0], [1, 1]]) {
+    const at = await page.evaluate(([down, i, side]) => {
+      newTab("/w/fix-login", undefined, true); cur.name = "row"; split(cur.focus, down); const row = cur;
+      newTab("/w/fix-login"); cur.name = "in"; split(cur.focus, down); show(row); render();  // the tab that goes in is a split itself
+      const b = paneOf(row)[i].box.getBoundingClientRect(), t = [...document.querySelectorAll("#tabs .tab")].find(t => t.querySelector(".nm").textContent === "in").getBoundingClientRect(), f = side ? .9 : .1;
+      return {from: [t.x + t.width / 2, t.y + t.height / 2], to: [b.x + b.width * (down ? .5 : f), b.y + b.height * (down ? f : .5)]};
+    }, [down, i, side]);
+    await page.mouse.move(...at.from); await page.mouse.down(); await page.mouse.move(at.from[0], at.from[1] + 10, {steps: 3}); await page.mouse.move(...at.to, {steps: 10});
+    const rect = sel => page.evaluate(s => { const rs = (s ? [$(s)] : paneOf(cur).slice(-2).map(p => p.box)).map(e => e.getBoundingClientRect());
+      return [Math.min(...rs.map(r => r.left)), Math.min(...rs.map(r => r.top)), Math.max(...rs.map(r => r.right)), Math.max(...rs.map(r => r.bottom))] }, sel);
+    const lit = await rect("sph"); await page.mouse.up(); await page.waitForTimeout(150);
+    assert.equal(await page.evaluate(() => paneOf(cur).length), 4, "it went in");
+    const got = await rect(); assert.ok(lit.every((v, j) => Math.abs(v - got[j]) <= 6), `${down ? "column" : "row"}, pane ${i}, side ${side}: lit ${lit}, landed ${got}`);
+  }
 });
 
 test("OSC 7501 Program Status Protocol: working, blocked (with kind/msg), done, idle/133;A clearing, and syncPanes", async page => {
