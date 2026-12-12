@@ -1497,21 +1497,12 @@ def board_shots(ui: uitest.UITestSession, shot_dir: Path, tag: str, still: str =
         assert ui.eval("dashboard", still)["result"] is True, f"{tag}-{look}: the shot missed what it's of"
 
 
-def toast_shots(ui: uitest.UITestSession, shot_dir: Path, tag: str, toast: str) -> None:
-    """Pause dismissal while two appearance changes and PNG captures can take longer than the toast's lifetime."""
-    assert ui.eval("dashboard", f"Boolean({toast}) && (clearTimeout(ui.toast.t), true)")["result"] is True
-    try:
-        board_shots(ui, shot_dir, tag, still=f"Boolean({toast})")
-    finally:
-        ui.eval("dashboard", "ui.toast.done && (toastTimer(NOTE_MS), true)")
-
-
 def fs_cmd_click(ui: uitest.UITestSession, home: Path, name: str, sel: str, tag: str, shot_dir: Path) -> None:
     """A native ⌘-click on `sel` hands `name` to Chief: the toast, the real fullsend.json, nothing opened or docked; then back."""
     toast = "/Sent to Full send/.test(document.querySelector('.toast')?.textContent || '')"
     assert ui.native_click("dashboard", sel, mods=("cmd",))["ok"]
     ui.wait_for("dashboard", toast, timeout=5)
-    toast_shots(ui, shot_dir, tag, toast)
+    board_shots(ui, shot_dir, tag, still=f"Boolean({toast})")
     fs_wait(home, name, True, f"a native ⌘-click on {sel}")
     assert ui.eval("dashboard", "ui.page ?? null")["result"] is None and name not in ui.state()["attached"], "⌘-click opened it or docked it"
     rescan(ui)
@@ -1614,7 +1605,7 @@ def verify_board_click_edges(ui: uitest.UITestSession, shot_dir: Path) -> None:
 
         assert ui.native_click("dashboard", hubsel, mods=("cmd",))["ok"]
         ui.wait_for("dashboard", f"/{len(members)} workspaces/.test(document.querySelector('.toast')?.textContent || '')", timeout=5)
-        toast_shots(ui, shot_dir, "board-fullsend-cmd-stack-wide", toast)
+        board_shots(ui, shot_dir, "board-fullsend-cmd-stack-wide", still=f"Boolean({toast})")
         for n in members:
             fs_wait(home, n, True, f"a native ⌘-click on the stack hub ({n})")
         assert sorted(fs_members(home)) == sorted(members), f"the hub sent more than its stack: {fs_members(home)}"
@@ -1636,7 +1627,7 @@ def verify_board_click_edges(ui: uitest.UITestSession, shot_dir: Path) -> None:
         assert ui.eval("dashboard", "(() => { window.__det = []; addEventListener('click', e => __det.push([e.detail, e.target.closest && e.target.closest('[data-dock]')?.dataset.dock || null]), true); return true })()")["result"]
         assert ui.native_click("dashboard", f'#main .lrow[data-dock="{one}"] .lmain', mods=("cmd",), count=2)["ok"]
         ui.wait_for("dashboard", toast, timeout=5)
-        toast_shots(ui, shot_dir, "board-fullsend-cmd-row-min", toast)
+        board_shots(ui, shot_dir, "board-fullsend-cmd-row-min", still=f"Boolean({toast})")
         fs_wait(home, one, True, "a native double ⌘-click on a List row")
         time.sleep(1)  # a second send would be a second dash.py fullsend, landing after the first
         assert ui.eval("dashboard", "__det")["result"] == [[1, one], [2, below]], "click 2 never reached the slid-up row as detail 2"
@@ -2664,16 +2655,17 @@ def main() -> None:
     print("ok  isolated tmux servers, child processes & temp directories cleaned up")
 
     # Both fixtures run in the background. Join before the stack test takes focus.
-    with ThreadPoolExecutor(max_workers=1) as executor:
+    with (
+        ThreadPoolExecutor(max_workers=1) as executor,
+        uitest.UITestSession(fixture="default", binary=binary, args=["-AppleKeyboardUIMode", "2", *RIDE]) as ui3,
+    ):
         dual_host = executor.submit(verify_dual_host, binary)
-        # 8. Full send's log panel by mouse and keyboard, in an instance with Full Keyboard Access (Tab reaches buttons)
-        with uitest.UITestSession(fixture="default", binary=binary, args=["-AppleKeyboardUIMode", "2", *RIDE]) as ui3:
-            assert ui3.action("floor", to="center")["ok"]
-            ui3.wait_for("dashboard", "document.querySelectorAll('#main .cell').length >= 2", timeout=15)
-            verify_board_click_modifiers(ui3, shot_dir)
-            verify_fullsend_panel(ui3, shot_dir)
-            verify_sheet_keeps_control(ui3)
-            assert_clean_web(ui3, "ui3")
+        assert ui3.action("floor", to="center")["ok"]
+        ui3.wait_for("dashboard", "document.querySelectorAll('#main .cell').length >= 2", timeout=15)
+        verify_board_click_modifiers(ui3, shot_dir)
+        verify_fullsend_panel(ui3, shot_dir)
+        verify_sheet_keeps_control(ui3)
+        assert_clean_web(ui3, "ui3")
         dual_host.result()
 
     # 9. #419's board-click edges natively: a stack hub, a double-click, a row's Answer button
