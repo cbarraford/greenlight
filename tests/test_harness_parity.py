@@ -18,6 +18,8 @@ def offline_turn(engine):
     text = sys.stdin.read()
     body = json.loads(text)["message"]["content"] if engine == "agy" else text
     session = Path(engine + ".session")
+    if engine == "agy" and not session.exists():
+        Path("agy.prompt").write_text(body)
     if session.exists():
         sid, reply = session.read_text().split()
         assert args[args.index(flag) + 1] == sid
@@ -80,12 +82,23 @@ def matrix():
             assert result == dict.fromkeys([*markers, "resume"], "pass"), (engine, result)
             assert chat.session(engine) == (repo / (engine + ".session")).read_text().split()[0]
             print(engine, "offline parity passed")
+        assert "Use your file reading tool, no shell commands." in (repo / "agy.prompt").read_text()
         (repo / "agy.session").unlink()
         cmd, text = harness.argv("agy", prompt, stream=True)
         output = subprocess.check_output(cmd, cwd=repo, input=text, text=True, timeout=5)
         _, answer, chunks = parity.decode("agy", output)
         assert len(chunks) == 2 and "".join(chunks) == answer
         assert all(marker in answer for marker in markers.values())
+        result = {"status": "SUCCESS", "response": "", "denied_actions": []}
+        for actions, expected in [([], "fail"), ([{"action": "command"}], "blocked-permission")]:
+            result["denied_actions"] = actions
+            event = json.dumps({"event": "result", "result": result})
+            (bindir / "agy").write_text(f"#!{sys.executable}\nprint({event!r})\n")
+            checks = parity.headless("agy", repo, prompt, markers)
+            assert checks == dict.fromkeys([*markers, "resume"], expected), checks
+        for error, expected in [("quota exceeded", "blocked-quota"), ("invalid token", "blocked-auth")]:
+            mixed = dict(result, status="ERROR", error=error, denied_actions=[{"action": "command"}])
+            assert parity.blocked(json.dumps({"event": "result", "result": mixed})) == expected
         assert parity.blocked("bad flag") == parity.blocked("") == "fail"
         assert parity.blocked("quota exceeded") == "blocked-quota"
         assert parity.blocked("Authentication error. Please log in.") == "blocked-auth"
