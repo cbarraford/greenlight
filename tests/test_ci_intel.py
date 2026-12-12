@@ -346,6 +346,7 @@ assert "cap (1) reached" in second[0], second
 assert ws_state.load("gamma")["ci_retries"] == {"a1b2c3d4e5f6:unit": 1}
 g = ci_intel.gate(infra, ws_state.load("gamma"))  # a micro-tick right after the retry: the forge still shows job 21
 assert g["do"] == "skip" and "just retried" in g["why"], g
+scheduler_wait_action = g["do"]  # Same scheduler action for forge lag and pending confirmation, different reasons.
 assert list(ws_state.load("gamma")["ci_rerun"]) == ["21"]
 later = time.time() + ci_intel.RETRY_SETTLE + 1
 assert ci_intel.gate(infra, ws_state.load("gamma"), now=later) is None  # retried once at this commit: an agent takes it now
@@ -417,6 +418,30 @@ assert ci_intel.gate(part, ws_state.load("part"))["do"] == "skip"  # never 61 a 
 (HOME / "config.json").unlink()
 later = time.time() + ci_intel.RETRY_SETTLE + 1
 assert ci_intel.gate(part, ws_state.load("part"), now=later) is None  # past the window, the cap's spent: an agent
+
+
+def assert_confirmation_wait(workspace, plan, jid, status):
+    name = workspace["card"]
+    card = ws_state.load(name)
+    receipt = card["ci_receipts"][jid]
+    assert receipt["status"] == status
+    deadline = receipt["ts"] + ci_intel.RETRY_SETTLE
+    expected = {"do": scheduler_wait_action, "why": "waiting for the forge to confirm a CI retry",
+                "recheck_at": deadline}
+    assert ci_intel.gate(workspace, card) == expected
+    assert ci_intel.gate(workspace, card, now=deadline - 1) == expected
+    # With room for a second retry, the deadline still hands off to an agent. A stale plan cannot write again.
+    with mock.patch.object(ci_intel, "opts", return_value={**ci_intel.opts(), "retry_cap": 2}), \
+            mock.patch.object(greenlight, "run") as write:
+        for now in (deadline - 1, deadline, deadline + 1):
+            with mock.patch.object(time, "time", return_value=now):
+                assert ci_intel.gate(workspace, card) == (expected if now < deadline else None)
+                orchestrate._act_ci_retry(workspace, name, plan)
+        write.assert_not_called()
+    assert ws_state.load(name)["ci_receipts"] == card["ci_receipts"]
+    assert ws_state.load(name)["ci_retries"] == card["ci_retries"]
+
+
 # No slot means the write never ran. A timeout is ambiguous, so retain the allowance and re-read before acting.
 reset()
 busy = row("busy", jobs=[{"name": "unit", "id": 71}])
@@ -431,7 +456,8 @@ with mock.patch.object(greenlight, "run", side_effect=TimeoutError("outcome unkn
     assert orchestrate._act_ci_retry(busy, "busy", gb)[0].startswith("FAILED")
 bc = ws_state.load("busy")
 assert bc["ci_retries"] == {"a1b2c3d4e5f6:unit": 1} and not bc["ci_rerun"] and not bc["activity"][0]["ok"]
-assert ci_intel.gate(busy, bc)["do"] == "skip" and "unknown" in bc["activity"][0]["summary"]
+assert "unknown" in bc["activity"][0]["summary"]
+assert_confirmation_wait(busy, gb, "71", "unknown")
 assert ci_intel.gate(busy, bc, now=time.time() + ci_intel.RETRY_SETTLE + 1) is None
 with mock.patch.object(ci_intel, "opts", return_value={"retry_cap": 2}), mock.patch.object(greenlight, "run") as write:
     orchestrate._act_ci_retry(busy, "busy", gb)
@@ -456,9 +482,10 @@ for error in (SystemExit(), TimeoutError()):
     interrupted = type(error).__name__
     split = row(interrupted, jobs=[{"name": "unit 1/2", "id": 74}, {"name": "unit 2/2", "id": 75}])
     ci_intel.phase([split], run=FakeRun({"74": OOM, "75": OOM}))
+    original_plan = ci_intel.gate(split, {})
     with mock.patch.object(greenlight, "run", side_effect=[error, greenlight.SlotBusy("busy"), "ok"]) as send:
         try:
-            orchestrate._act_ci_retry(split, interrupted, ci_intel.gate(split, {}))
+            orchestrate._act_ci_retry(split, interrupted, original_plan)
         except SystemExit:
             assert isinstance(error, SystemExit)
         for _ in range(3 - len(send.call_args_list)):
@@ -467,7 +494,7 @@ for error in (SystemExit(), TimeoutError()):
             orchestrate._act_ci_retry(split, interrupted, retry)
     assert [a.args[0][3] for a in send.call_args_list] == ["74", "75", "75"]
     assert ws_state.load(interrupted)["ci_retries"] == {"a1b2c3d4e5f6:unit": 1}
-    assert ci_intel.gate(split, ws_state.load(interrupted))["do"] == "skip"
+    assert_confirmation_wait(split, original_plan, "74", "reserved" if isinstance(error, SystemExit) else "unknown")
 # unretryable job (no forge id/url) falls back to None (agent dispatch) instead of deadlocking
 no_id = row("noid", jobs=[{"name": "unit", "stage": "test", "url": "https://example.test/x"}])
 no_id["_ci"] = {"jobs": [{"name": "unit", "stage": "test", "url": "https://example.test/x", "sig": "s1", "kind": "infra", "infra": "oom", "outage": None}], "sha": "aaaaaaaaaaaa"}
