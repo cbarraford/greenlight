@@ -1156,7 +1156,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func closePalette(restoreFocus: Bool) {
         guard let p = palettePanel, p.isVisible else { return }
         p.orderOut(nil)
-        if restoreFocus, let ret = paletteReturnWindow, ret.isVisible {
+        // Background UI tests route keys by window. A late makeKey after Escape can
+        // dismiss the next palette when the test immediately opens it over another window.
+        if restoreFocus, !uitest || NSApp.isActive, let ret = paletteReturnWindow, ret.isVisible {
             ret.makeKey()
         }
     }

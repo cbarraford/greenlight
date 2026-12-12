@@ -1097,17 +1097,16 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
 
     responder = { _, _, _ in ([#"{"schedule":"*/15 * * * *","enabled":true}"#], 0) }
     mainC.loadGreenlightEvery()
-    RunLoop.main.run(until: Date() + 0.05)
-    let every15 = mainC.greenlightEvery == 15 && mainC.greenlightEveryNote.isEmpty
+    let every15 = spin(until: { !mainC.greenlightEveryLoading }) && mainC.greenlightEvery == 15 && mainC.greenlightEveryNote.isEmpty
     responder = { _, _, _ in ([#"{"schedule":"*/15 * * * *","enabled":false}"#], 0) }
     mainC.loadGreenlightEvery()
-    RunLoop.main.run(until: Date() + 0.05)
-    let everyOff = mainC.greenlightEvery == 0
+    let everyOff = spin(until: { !mainC.greenlightEveryLoading }) && mainC.greenlightEvery == 0
     responder = { _, _, _ in ([], 1) }
     mainC.loadGreenlightEvery(); mainC.setGreenlightEvery(20); mainC.setGreenlightEvery(0)
-    RunLoop.main.run(until: Date() + 0.05)
+    // The failed read queues its own note before both saves. Wait for the save result.
+    let saveFailed = spin(until: { mainC.greenlightEveryNote.hasPrefix("Couldn't save") })
     check("core: loadGreenlightEvery and setGreenlightEvery update interval and error notes",
-          every15 && everyOff && !mainC.greenlightEveryNote.isEmpty)
+          every15 && everyOff && saveFailed)
 
     // 3. Autonomy: loadAutonomy, setAutonomy, undoAudit, gate
     let autJSON = #"{"auto":["milestone"],"gate":0.4,"kinds":[{"kind":"milestone","eligible":true,"opted":true,"n":5,"right":5,"acc":1.0}],"candidates":[],"recent":[]}"#
