@@ -9,6 +9,32 @@ const row = y => {
   viewport ??= A.getViewport();
   return viewport.slice(y * D.cols, (y + 1) * D.cols);
 };
+// Greenlight: repair a canvas that lost its scale or bitmap, before dirty-row selection.
+// When WebKit's GPU process restarts, a canvas loses both, yet getTransform() still answers the old scale
+// and no event fires. A private 1x1 canvas loses its pixel too: look at it 4 times a second.
+// Never willReadFrequently: WebKit may keep such a canvas in the page, where it survives the restart.
+const scale = this.devicePixelRatio, now = performance.now();
+let reset;
+if (scale !== 1) {
+  const {a, d} = this.ctx.getTransform();
+  if (a !== scale || d !== scale) reset = "scale";
+}
+if (!(now - this.sentinelAt < 250)) {
+  const fresh = !this.sentinel, pixel = this.sentinel ??= document.createElement("canvas").getContext("2d");
+  if (fresh) pixel.canvas.width = pixel.canvas.height = 1;
+  const lit = () => pixel.getImageData(0, 0, 1, 1).data[3] > 0;
+  const lost = !lit();
+  if (lost) pixel.fillRect(0, 0, 1, 1);
+  if (!lost || lit()) {  // a pixel that won't hold yet: the process is still down, look again next frame
+    this.sentinelAt = now;
+    if (lost && !fresh) reset = "restored";
+  }
+}
+if (reset) {
+  this.ctx.setTransform(scale, 0, 0, scale, 0, 0);
+  B = true;  // repaint even clean rows
+  this.onCanvasReset?.(reset, scale);
+}
 if(s||cursorChanged){if(!B&&!A.isRowDirty(I.y)){const t=row(I.y);t&&this.renderLine(t,I.y,D.cols)}if(s&&this.lastCursorPosition.y!==I.y&&!B&&!A.isRowDirty(this.lastCursorPosition.y)){const t=row(this.lastCursorPosition.y);t&&this.renderLine(t,this.lastCursorPosition.y,D.cols)}}const N=this.selectionManager&&this.selectionManager.hasSelection(),h=new Set;if(this.currentSelectionCoords=N?this.selectionManager.getSelectionCoords():null,this.currentSelectionCoords){const t=this.currentSelectionCoords;for(let c=t.startRow;c<=t.endRow;c++)h.add(c)}if(this.selectionManager){const t=this.selectionManager.getDirtySelectionRows();if(t.size>0){for(const c of t)h.add(c);this.selectionManager.clearDirtySelectionRows()}}const M=new Set,a=this.hoveredHyperlinkId!==this.previousHoveredHyperlinkId,k=JSON.stringify(this.hoveredLinkRange)!==JSON.stringify(this.previousHoveredLinkRange);if(a){for(let t=0;t<D.rows;t++){let c=null;if(g>0)if(t<g&&E){const J=i-Math.floor(g)+t;c=E.getScrollbackLine(J)}else{const J=t-Math.floor(g);c=row(J)}else c=row(t);if(c){for(const J of c)if(J.hyperlink_id===this.hoveredHyperlinkId||J.hyperlink_id===this.previousHoveredHyperlinkId){M.add(t);break}}}this.previousHoveredHyperlinkId=this.hoveredHyperlinkId}if(k){if(this.previousHoveredLinkRange)for(let t=this.previousHoveredLinkRange.startY;t<=this.previousHoveredLinkRange.endY;t++)M.add(t);if(this.hoveredLinkRange)for(let t=this.hoveredLinkRange.startY;t<=this.hoveredLinkRange.endY;t++)M.add(t);this.previousHoveredLinkRange=this.hoveredLinkRange}const G=new Set;for(let t=0;t<D.rows;t++)(g>0?!0:B||A.isRowDirty(t)||h.has(t)||M.has(t))&&(G.add(t),t>0&&G.add(t-1),t<D.rows-1&&G.add(t+1));for(let t=0;t<D.rows;t++){if(!G.has(t))continue;let c=null;if(g>0)if(t<g&&E){const J=i-Math.floor(g)+t;c=E.getScrollbackLine(J)}else{const J=g>0?t-Math.floor(g):t;c=row(J)}else c=row(t);c&&this.renderLine(c,t,D.cols)}
 if(g===0&&cursorVisible&&(B||s||cursorChanged||G.has(I.y)))this.renderCursor(I.x,I.y);
 E&&C>0&&this.renderScrollbar(g,i,D.rows,C);

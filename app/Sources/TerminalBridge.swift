@@ -9,7 +9,7 @@ extension App {
         let tid = b["id"] as? Int ?? 0, id = "\(wid):\(tid)", cols = b["cols"] as? Int ?? 80, rows = b["rows"] as? Int ?? 24
         // ids that reach a shell command: a tmux session name, a worktree path 
         let session = (b["session"] as? String).flatMap { isValidSessionName($0) ? $0 : nil }
-        if let c = b["cmd"] as? String, b["boot"] == nil, !["in", "size", "badge", "band", "title", "notify", "ready", "painted", "error", "localName", "trees", "turn", "focusWs"].contains(c) {
+        if let c = b["cmd"] as? String, b["boot"] == nil, !["in", "size", "badge", "band", "title", "notify", "ready", "painted", "error", "canvasReset", "localName", "trees", "turn", "focusWs"].contains(c) {
             Diag.event("action", ["cmd": c, "page": "terminal"])  // the command, never its payload; keystrokes and resizes aren't actions
         }
         switch b["cmd"] as? String {
@@ -254,6 +254,10 @@ extension App {
             guard let (bid, app, _) = editorApp() else { return toastTerm(web, "No Zed, Cursor or VS Code installed") }
             if let target = editorOpen(bid: bid, host: at.host, cwd: at.cwd) { launchEditorTarget(target, app: app) }
             else { toastTerm(web, "Couldn't open \(at.cwd) on \(at.host)") }
+        case "canvasReset":
+            guard let reason = b["reason"] as? String, ["scale", "restored"].contains(reason),
+                  let scale = b["scale"] as? NSNumber else { return }
+            Diag.event("canvas_reset", ["page": "terminal", "reason": reason, "scale": scale])
         case "error":
             NSLog("greenlight terminal error: %@", b["text"] as? String ?? "")
             Diag.event("js_error", ["page": "terminal", "name": b["name"] ?? NSNull(), "line": b["line"] ?? NSNull(), "col": b["col"] ?? NSNull()])
