@@ -342,10 +342,12 @@ dash.ws_state.record_attempt("ws-alias", step="ci_green", agent="claude", kind="
 with mock.patch.dict(dash.greenlight.CONFIG, {"agents": ["codex", "Claude", "antigravity"]}):
     assert next(m["agent"] for m in dash.moves(_frow, card=dash.ws_state.load("ws-alias")) if m["kind"] == "verify") == "agy"
 _launches.clear()  # a full-send member's saved fix runs on the full-send model, ahead of the prompt's pick
-with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.object(dash, "_scanned_row_for", return_value={**_vrow, "next": {"step": "threads"}}), \
+with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.object(dash, "_scanned_row_for", return_value={**_vrow, "mr": {**_vrow["mr"], "todo_threads": ["Fix the index"]}, "next": {"step": "threads"}}), \
         mock.patch.object(dash.greenlight, "orca", side_effect=lambda *a: _launches.append(a)), mock.patch.object(dash.ws_state, "record_attempt"), \
         mock.patch.object(dash.fullsend, "is_member", return_value=True), mock.patch.object(dash.fullsend, "route", return_value=("claude", "claude-opus-5-5", "high")):
     assert dash.run("ws", "", kind="threads", saved=True)["agent"] == "claude" and _launches[0][-4:] == ("--model", "claude-opus-5-5", "--effort", "high"), _launches
+    assert dash.AUTO_HEAD in _launches[0][_launches[0].index("--prompt") + 1]
+    assert "Don't push, post, resolve or retry" not in _launches[0][_launches[0].index("--prompt") + 1]
 assert dash._attempt_step({"next": {"step": "review"}}, "review", True) == "review" and dash._attempt_step({"next": {"step": "threads"}}, "verify", True) is None
 assert "stack cascade" in dash._saved_prompt({**_vrow, "next": {"step": "no_conflicts", "cascade": "rebase"}}, "ws", "conflicts", "")[1]
 # --unattended: an automation's CI fix goes out under your Auto-run gate (orchestrate._fix_prompt), not "until I say so"

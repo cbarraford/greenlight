@@ -383,6 +383,10 @@ def evaluate(wt, repo, busy):
     path, branch = wt["path"], (wt.get("branch") or "").removeprefix("refs/heads/")
     if wt.get("isMainWorktree"):
         return "keep", "main checkout"
+    if not branch:
+        import fullsend  # noqa: PLC0415
+        if fullsend.interrupted(path, wt.get("worktreeId")):
+            return "keep", "Full send rebase in progress"
     if not branch and not MR_REF.match(wt.get("comment") or "") and not wt.get("linkedGitLabMR") and not wt.get("linkedPR"):
         return "keep", "detached HEAD"  # e.g. cache trees; a review checkout names its MR
     if wt.get("isPinned"):

@@ -234,6 +234,125 @@ def prune(rows):
     return gone
 
 
+def interrupted(path, wid=None, snapshot=None):
+    """Only a member's own rebase may stand in for a missing branch."""
+    m = member(path, wid=wid, snapshot=snapshot)
+    if not m or not m.get("branch"):
+        return None
+    import local_gates  # noqa: PLC0415
+    gitdir = local_gates._git(path, "rev-parse", "--absolute-git-dir")
+    if not gitdir:
+        return None
+    for backend in ("rebase-merge", "rebase-apply"):
+        folder = Path(gitdir.strip()) / backend
+        try:
+            ref = (folder / "head-name").read_text().strip()
+        except OSError:
+            continue
+        if ref == "refs/heads/" + m["branch"]:
+            files = local_gates._git(path, "diff", "--name-only", "--diff-filter=U", "-z")
+            return {"branch": m["branch"], "files": [f for f in (files or "").split("\0") if f]}
+    return None
+
+
+def relation(row):
+    """Compare with the exact forge head, never with an upstream inferred from checkout config."""
+    import local_gates  # noqa: PLC0415
+    path, sha = row.get("path"), (row.get("mr") or {}).get("sha")
+    if not path or not sha or not os.path.isdir(path):
+        return ""
+    if interrupted(path, row.get("id")):
+        return "rebase"
+    counts = (local_gates._git(path, "rev-list", "--left-right", "--count", f"{sha}...HEAD") or "").split()
+    if len(counts) != 2:
+        return "unknown"
+    if local_gates._git(path, "status", "--porcelain") != "":
+        return "dirty"
+    behind, ahead = map(int, counts)
+    if behind:
+        return "diverged" if ahead else "behind"
+    return "ahead" if ahead else "synchronized"
+
+
+def rebase_identity(row):
+    mr = row.get("mr") or {}
+    return {"generation": generation(row), "id": row.get("id"), "branch": _branch(row),
+            "project": row.get("project"), "iid": mr.get("iid"), "remote": mr.get("sha"),
+            "target": mr.get("target_branch"), "goal": row.get("goal")}
+
+
+def rebase_matches(row, sha, target_oid):
+    record = (entry(row) or {}).get("rebase") or {}
+    return bool(sha and target_oid and record.get("assignment") and record.get("original")
+                and record.get("identity") == rebase_identity(row)
+                and record.get("result") == sha and record.get("onto") == target_oid)
+
+
+def _save_rebase(row, record):
+    with _lock():
+        data = load()
+        m = data["members"].get(norm(row["path"]))
+        if not m or m.get("generation") != record["identity"]["generation"]:
+            raise ValueError("Full send assignment changed")
+        if record.get("result") and (m.get("rebase") or {}).get("assignment") != record["assignment"]:
+            raise ValueError("Rebase assignment changed")
+        m["rebase"] = record
+        _write(FILE, data)
+
+
+def managed_rebase(resume=False):
+    """Record both ends of the actual Git operation. Never adopt an unrelated detached checkout."""
+    import subprocess  # noqa: PLC0415
+    import audit  # noqa: PLC0415
+    import local_gates  # noqa: PLC0415
+    import orchestrate  # noqa: PLC0415
+    path = os.getcwd()
+    row = audit.row_for(path) or {}
+    if resume and row.get("rebase"):
+        row = {**row, "mr": ((entry(row) or {}).get("rebase") or {}).get("mr")}
+    mr = row.get("mr") or {}
+    identity = rebase_identity(row)
+    if (not all(identity.values()) or audit.unread_row(row) or mr.get("role") != "author"
+            or mr.get("source_branch") != identity["branch"] or orchestrate.held(row)):
+        raise ValueError("Need a current, unheld Full send MR assignment")
+    git = local_gates._git
+    target = (git(path, "rev-parse", "--verify", f"refs/remotes/origin/{identity['target']}^{{commit}}") or "").strip()
+    if not target:
+        raise ValueError("Fetch the target branch first")
+    record = (entry(row) or {}).get("rebase") or {}
+    if resume:
+        if (not interrupted(path, row["id"]) or record.get("identity") != identity or record.get("result")
+                or record.get("onto") != target or not _same_rebase(path, record)):
+            raise ValueError("Cannot resume an unrecorded or changed rebase")
+    else:
+        original = local_gates.head_sha(path)
+        if (not original or relation(row) not in ("ahead", "synchronized")
+                or (git(path, "branch", "--show-current") or "").strip() != identity["branch"]):
+            raise ValueError("Clean checkout containing the recorded remote head required")
+        record = {"identity": identity, "assignment": uuid.uuid4().hex, "original": original, "onto": target,
+                  "mr": {k: mr.get(k) for k in ("iid", "sha", "target_branch", "source_branch", "role", "title")}}
+        _save_rebase(row, record)
+    with diag.span("rebase"):
+        rc = subprocess.run(["git", "rebase", "--continue" if resume else target], env={**os.environ, "GIT_EDITOR": "true"}).returncode
+    if not rc and (git(path, "branch", "--show-current") or "").strip() == identity["branch"]:
+        _save_rebase(row, record | {"result": local_gates.head_sha(path)})
+    return rc
+
+
+def _same_rebase(path, record):
+    import local_gates  # noqa: PLC0415
+    root = local_gates._git(path, "rev-parse", "--absolute-git-dir")
+    if root:
+        for backend in ("rebase-merge", "rebase-apply"):
+            folder = Path(root.strip()) / backend
+            try:
+                return ((folder / "orig-head").read_text().strip() == record["original"]
+                        and (folder / "onto").read_text().strip() == record["onto"])
+            except OSError:
+                continue
+    return False
+
+
 def bases_to_join(rows):
     """[(base row, member row)]: an open MR of yours that a member's MR is stacked on (its target is the base's branch), not in
     full send itself. The member can't land until its base does, so a base left out parks the whole stack on the user."""
@@ -350,10 +469,17 @@ def main(argv=None):
     for c in ("on", "off"):
         sub.add_parser(c).add_argument("workspace")
     sub.add_parser("list").add_argument("--json", action="store_true")
+    sub.add_parser("rebase").add_argument("--continue", dest="resume", action="store_true")
     cp = sub.add_parser("config")
     cp.add_argument("--model")
     cp.add_argument("--effort", choices=EFFORTS)
     a = ap.parse_args(argv)
+    if a.cmd == "rebase":
+        try:
+            return managed_rebase(a.resume)
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            return 1
     if a.cmd == "config":
         try:
             c = set_conf(a.model, a.effort) if a.model or a.effort else conf()

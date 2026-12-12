@@ -808,6 +808,18 @@ const fsSnap = (over = {}) => {  // plan-a needs you, plan-b works, plan-c is Ch
   s.pucks.push({...puck("plan-c", "Gamma", "working"), full_send: true, full_send_since: Math.floor(Date.now() / 1000) - 7200});
   return Object.assign(s, over);
 };
+test("full send: recovery status is visible in the row and log as plain text", async page => {
+  const s = fsSnap(), p = s.pucks.at(-1);
+  p.full_send_status = "Rebase interrupted · 2 unresolved files · <img src=x>";
+  await page.evaluate(s => mc.update(s), s);
+  await page.click("#bar .seg button[data-view=fullsend]");
+  assert.equal(await page.textContent("#fs-plan-c .fsnow"), p.full_send_status);
+  await page.setViewportSize({width: 480, height: 800});
+  assert.ok(await page.isVisible("#fs-plan-c .fsnow"));
+  await page.click("#fs-plan-c");
+  assert.equal(await page.textContent(".fsask span"), p.full_send_status);
+  assert.equal(await page.locator(".fsask img").count(), 0);
+});
 const fsDrag = async (page, from) => {  // a pointer drag from an element onto the Full send box
   const b = await page.locator(from).first().boundingBox();
   await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2); await page.mouse.down();

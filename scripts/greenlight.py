@@ -3948,8 +3948,13 @@ def _scan_rows(wts, projects, backfills, save=False):
     import workbench
     superseded_backfills = {}
     rows, skipped, bases = [], 0, base_branches(wts)
+    import fullsend  # noqa: PLC0415
+    members = fullsend.members()
     for w in wts:
         branch = (w.get("branch") or "").removeprefix("refs/heads/")
+        rebase = None if branch else fullsend.interrupted(w.get("path"), w.get("worktreeId"), members)
+        if rebase:
+            branch = rebase["branch"]
         if w.get("isMainWorktree") or not branch or on_base(w, bases):
             skipped += 1  # main checkouts, detached HEADs (cache trees), base-branch copies
             continue
@@ -3961,7 +3966,10 @@ def _scan_rows(wts, projects, backfills, save=False):
             skipped += 1
             continue
         row, superseded = workspace_row(w, branch, forge, project, backfills)
-        if local:
+        if rebase:
+            row.update(rebase=rebase, mr=None, next={"step": "no_conflicts", "owner": "me", "action": "Resume interrupted rebase"})
+            row["life"] = _mod("lifestage").place(row)
+        elif local:
             row.update(local=local, mr=None, next=workbench.local_step(local), goal=row["goal"] or local.get("goal", ""))
             row["life"] = _mod("lifestage").place(row)
         if superseded:
@@ -4333,8 +4341,8 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
         backfill_read = _prune_superseded(superseded_backfills, projects, backfill_read)
 
     # One open-MR/PR listing per project resolves most branches without per-branch lookups.
-    local_rows = [r for r in rows if r.get("local")]
-    rows = [r for r in rows if not r.get("local")]
+    local_rows = [r for r in rows if r.get("local") or r.get("rebase")]
+    rows = [r for r in rows if not r.get("local") and not r.get("rebase")]
     pairs = {(r["forge"], r["project"]) for r in rows}
     with diag.span("scan_phase", name="listings", one=only is not None):
         open_by_branch, closes, milestones, listed, failed = list_projects(pairs, notify=only is None, strict=only is not None)
@@ -4347,7 +4355,7 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
         rows = _evaluate_rows(rows, prev_rows, failed, scanner) + local_rows
     hid = set()  # scratch rows hidden, not removed: never "removed" in the report
     if only is None:  # an asked-for one-workspace scan keeps its row
-        hid = {r["id"] for r in rows if scratch_row(r)}
+        hid = {r["id"] for r in rows if not r.get("rebase") and scratch_row(r)}
         rows = [r for r in rows if r["id"] not in hid]
     mr_cache.save(prune=only is None, spare=failed)
     if (diag_d := getattr(_flight, "span", None)) is not None:  # not truthiness: scan_cli's span dict is still empty here

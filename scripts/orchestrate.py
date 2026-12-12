@@ -390,6 +390,11 @@ def _repair_brief(r, card, handoff):
 
 def brief(r, card, handoff=""):
     """The templated dispatch prompt."""
+    if r.get("_publish_rebase"):
+        return (f"/goal Publish only the recorded rebase at {r['_publish_rebase']}. Do not change code, rebase or commit. "
+                "Run the repository checks and required independent reviews. Stop if anything changed or failed. "
+                "Use only `python3 ~/.claude/skills/greenlight/scripts/audit.py gate push --execute "
+                "--force-with-lease --recorded-rebase`. Report any refusal and stop. Do not merge.")
     if r.get("_repair"):
         return _repair_brief(r, card, handoff)
     nxt, mr = r["next"], r.get("mr") or {}
@@ -481,14 +486,24 @@ def _fix_prompt(r, m):
     else Auto-run's push gate, unless the goal says hold. The bundled prompt's own "don't push until I say so" lines
     defer to a push gate: left in, they kept fixes local, and the verifier after them found the PR head behind.
     Your per-repo prompt (~/.greenlight/prompts/<repo>/) is kept as written."""
-    if m.get("own") or m["kind"] not in ("ci", "conflicts", "threads") or held(r) or (r.get("mr") or {}).get("role") != "author":
+    if m["kind"] not in ("ci", "conflicts", "threads"):
         return m.get("auto") or m["prompt"]
+    if held(r) or (r.get("mr") or {}).get("role") != "author" or r.get("_stale_forge"):
+        return m["prompt"]
+    if m.get("own"):
+        return m["prompt"] if fullsend.is_member(r) else m.get("auto") or m["prompt"]
     import prompt_store  # noqa: PLC0415
     g = prompt_store._effective_autorun().get(m.get("repo"), {}).get(m["kind"])  # read here: moves() drops it when an MR title in the goal says "hold"
     g = g if isinstance(g, int) and 0 <= g < len(prompt_store.AUTO[m["kind"]][1]) else 1
     text = m.get("auto") or prompt_store.auto_prompt(m["kind"], g, m["prompt"])
     for old, new in NO_PUSH_LINES if g else ():
         text = text.replace(old, new)
+    if m.get("auto") and fullsend.is_member(r) and not r.get("next", {}).get("cascade"):
+        text += ("\nIf rebasing, use the installed `python3 ~/.claude/skills/greenlight/scripts/fullsend.py rebase` "
+                 "and the same command with --continue after resolving each conflict. Never skip commits. "
+                 "Use --force-with-lease --recorded-rebase together only after a recorded rebase. For a normal push omit both. "
+                 "If the recorded rebase fails validation, stop and report it.")
+        text = text.replace("gate push --execute --force-with-lease", "gate push --execute --force-with-lease --recorded-rebase")
     return text
 
 
@@ -1359,7 +1374,7 @@ def _rereview_fail_closed(r, name, sha, target, summary, reason):
     """Record a fail-closed diff re-review error/stall and ping the user without advancing steward_reviewed_sha."""
     key, ref, mr = r["card"], ref_of(r), r.get("mr") or {}
     ping_key = f"@rereview:{key}:{sha[:12]}"
-    hold = {"sha": sha, "target": target, "ping_key": ping_key, "ts": int(time.time())}
+    hold = {"sha": sha, "target": target, "ping_key": ping_key, "ts": int(time.time()), "summary": summary[:500]}
     if reason == "Re-review fix dispatch failed" and fullsend.is_member(r):
         hold["retry_at"] = time.time() + REJUDGE_EVERY
     if reason == "Diff re-review error":
@@ -1413,6 +1428,8 @@ def _rereview_dispatch_fix(r, name, sha, target, summary, peers):
     prior = [d for d in card["dispatches"] if d.get("sig") == fix_sig
              and not ws_state.died_on_quota(d, r, card["dispatches"])]
     allowed = (r.get("mr") or {}).get("role") == "author" and may_push(r) and not held(r)
+    if fullsend.is_member(r) and fullsend.relation(r) in ("dirty", "diverged", "rebase"):
+        return _rereview_fail_closed(r, name, sha, target, summary, "Inspect local work before re-review repair")
     ahead = local_ahead(r) if allowed else None
     if ahead and not ahead[1]:
         return dirty_ahead(r, name, ahead[0])
@@ -1487,7 +1504,8 @@ def _act_rereview(r, name, a, peers=()):
         goal = audit.goal_of(r, mr) or r.get("goal") or mr.get("title") or ""
         try:
             verdict = audit.merge_audit(r["path"], sha=sha, target=target, goal=goal,
-                                        project=r["project"], iid=mr["iid"], forge=r["forge"], tag=audit.ident(r, mr))
+                                        project=r["project"], iid=mr["iid"], forge=r["forge"], tag=audit.ident(r, mr),
+                                        **({"refresh": True} if a.get("retry_review") else {}))
         except Exception as e:  # noqa: BLE001 - fail closed on any audit error
             verdict = {"ok": False, "failed": [], "error": f"{type(e).__name__}: {e}"}
     if verdict.get("ok") and not verdict.get("unverified"):
@@ -1505,6 +1523,8 @@ def _act_rereview(r, name, a, peers=()):
         log({"ws": name, "mr": ref, "did": "re-reviewed diff", "ok": True})
         return [f"re-reviewed {name} at {sha[:8]}: ok"]
     summary = audit.summary(verdict) if not verdict.get("unverified") else "audit unverified (local fallback)"
+    if verdict.get("inconclusive"):
+        return _rereview_fail_closed(r, name, sha, target, summary, "Scope audit inconclusive")
     if verdict.get("failed"):
         return _rereview_dispatch_fix(r, name, sha, target, summary, peers)
     return _rereview_fail_closed(r, name, sha, target, summary, "Diff re-review error")
@@ -1699,7 +1719,14 @@ def parked(r, cards, records):
     it waits on the user, so its owed verifier isn't verifying anything a sibling should wait for."""
     if not r.get("card"):
         return False
-    v = ((cards.get(r["card"]) or ws_state.load(r["card"])).get("forks") or {}).get(sig(r)) or {}
+    card = cards.get(r["card"]) or ws_state.load(r["card"])
+    hold = card.get("rereview_hold") or {}
+    mr = r.get("mr") or {}
+    if ((r.get("agent") or {}).get("state") != "working" and hold.get("sha")
+            and (hold["sha"], hold.get("target")) == (mr.get("sha"), mr.get("target_branch"))
+            and _review_plan({**r, "_deferred": ""}, card, hold["sha"], hold.get("target"), records)["do"] == "skip"):
+        return True
+    v = (card.get("forks") or {}).get(sig(r)) or {}
     if not (v.get("done") and v.get("choice") == FORK[-1]):
         return False
     answered = fork_answer(v, records)
@@ -1711,14 +1738,7 @@ def plan_tick(rows, cards, judge=True, peers=None):
     waits (marked on its row, so act()'s one-row re-plan keeps it), and overlapping siblings act further-along first.
     peers: every scanned row (a micro-tick plans only its target, but the siblings it defers to are the fleet's)."""
     pool = peers if peers is not None else rows
-    held_ids = {r["id"] for r in pool if r.get("id") and (r.get("next") or {}).get("owner") == "greenlight"
-                and conflict_radar.merging_cmd((r.get("next") or {}).get("cmd")) and held(r)}
-    recs = None  # one read of the user's answers for the whole plan: a mid-tick answer counts for every row next tick
-    owed = [r for r in pool if r.get("id") and (r.get("next") or {}).get("owner") == "agent" and conflict_radar.landing(r) == "verifying"]
-    if owed:  # a verifier owed to a row that's waiting on the user lands nothing: its siblings don't wait behind it
-        recs = ws_state.decision_records()
-        held_ids |= {r["id"] for r in owed if parked(r, cards, recs)}
-    deferred = conflict_radar.deferrals(pool, greenlight.CONFIG, held_ids=held_ids)
+    deferred, recs = _deferrals(pool, cards)
     for r in rows:
         r["_deferred"] = deferred.get(r.get("id"), "")
     ordered = conflict_radar.order_rows(rows)
@@ -1727,6 +1747,17 @@ def plan_tick(rows, cards, judge=True, peers=None):
         return conflict_radar.order_acts(plan(ordered, cards, judge), rows)
     finally:
         _TICK_RECORDS.pop()
+
+
+def _deferrals(pool, cards):
+    held_ids = {r["id"] for r in pool if r.get("id") and (r.get("next") or {}).get("owner") == "greenlight"
+                and conflict_radar.merging_cmd((r.get("next") or {}).get("cmd")) and held(r)}
+    recs = None  # one read of the user's answers for the whole plan: a mid-tick answer counts for every row next tick
+    owed = [r for r in pool if r.get("id") and (r.get("next") or {}).get("owner") == "agent" and conflict_radar.landing(r) == "verifying"]
+    if owed:  # a verifier owed to a row that's waiting on the user lands nothing: its siblings don't wait behind it
+        recs = ws_state.decision_records()
+        held_ids |= {r["id"] for r in owed if parked(r, cards, recs)}
+    return conflict_radar.deferrals(pool, greenlight.CONFIG, held_ids=held_ids), recs
 
 
 def _plan_pending_interrupted(r, card, pending):
@@ -1865,6 +1896,11 @@ def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
         return {"do": "skip", "why": "recent dispatch still settling"}, False, records
     if r.get("_deferred"):
         return {"do": "skip", "why": r["_deferred"]}, False, records
+    if generation and not parked(r, {r["card"]: card}, records or []):
+        if recovery := _recover_local(r, card):
+            if recovery["do"] == "dispatch" and n >= limit:
+                return {"do": "skip", "why": limit_why}, False, records
+            return recovery, recovery["do"] == "dispatch", records
     token_switch = (
         latest and "out of tokens" in nxt["action"] and nxt.get("agent")
         and nxt["agent"] not in {d.get("agent") for d in card["dispatches"] if d.get("sig") == s}
@@ -1890,6 +1926,9 @@ def plan(rows, cards, judge=True):
         nxt, card = r["next"], cards.get(r["card"]) or ws_state.load(r["card"])
         generation = fullsend.generation(r, snapshot=members)
         act = lambda r=r, gen=generation, **a: acts.append({"ws": r["name"], "id": r["id"]} | ({"generation": gen} if gen else {}) | a)
+        if r.get("rebase"):
+            act(do="skip", why="Rebase in progress")
+            continue
         if r.get("_fs_generation") and generation != r["_fs_generation"]:
             act(do="skip", why="Full send handoff changed while scanning")
             continue
@@ -2185,6 +2224,8 @@ def _guard_merge_prechecks(r, sha, peers, *, merging, readying):
         return camp_why
     if merging and "(full send)" in (r.get("next") or {}).get("action", "") and not fullsend.is_member(r):
         return "left full send since the scan: the merge is the user's again"
+    if merging and peers and fullsend.is_member(r) and (why := _deferrals(peers, {})[0].get(r.get("id"))):
+        return why
     if merging and (steward_err := _guard_steward_merge(r, sha)):
         return steward_err
     return None
@@ -2925,6 +2966,24 @@ def _check_dispatch_newly_linked(r, name, live):
     return None
 
 
+def _recover_local(r, card):
+    mr = r.get("mr") or {}
+    if (not fullsend.is_member(r) or mr.get("role") != "author" or not mr.get("sha")
+            or r["next"]["step"] not in ("ci_green", "no_conflicts", "verified", "threads")):
+        return None
+    status = fullsend.relation(r)
+    if status not in ("dirty", "diverged", "rebase"):
+        return None
+    import local_gates  # noqa: PLC0415
+    head = local_gates.head_sha(r["path"])
+    target = (local_gates._git(r["path"], "rev-parse", "--verify", f"refs/remotes/origin/{mr.get('target_branch')}") or "").strip()
+    token = f"publish@{head}:{mr['sha']}"
+    if (status == "diverged" and fullsend.rebase_matches(r, head, target) and may_push(r) and not held(r)
+            and not any(d.get("sig") == token for d in card["dispatches"])):
+        return {"do": "dispatch", "sig": token, "publish": head}
+    return {"do": "skip", "why": f"Local work is {status}. Inspect it before publishing or retrying.", "local_hold": token}
+
+
 def _prepare_verified_turn(r, name, key, ref, v):
     if r["next"].get("step") != "verified" or ((r.get("mr") or {}).get("verify") or {}).get("phase") == "fix":
         return r, None, [], None
@@ -2945,6 +3004,18 @@ def _prepare_verified_turn(r, name, key, ref, v):
         if real_failed:
             r2, tryout_failed = as_tryout_builder_fix(r, pb)
             return r2, None, tryout_failed, None
+        if pb_tel.get("gui_busy") and fullsend.is_member(r):
+            with ws_state.lock():
+                card = ws_state.load(key)
+                sha = r["mr"]["sha"]
+                last = card.get("gui_wait") or {}
+                tries = last.get("tries", 0) + 1 if last.get("sha") == sha else 1
+                card["gui_wait"] = {"sha": sha, "tries": tries, "ts": time.time()}
+                ws_state.append_activity(card, "Waiting for test Mac · GUI slot busy", kind="verify", sha=sha)
+                ws_state.save(card)
+            if tries <= 3:
+                fullsend.wake(r, time.time() + 60 * tries)
+                return r, None, [], [f"left {name}: waiting for test Mac"]
         if not (not pb.get("ok") or pb.get("error") or pb_tel.get("budget_exceeded")
                 or any(isinstance(g, dict) and not g.get("ok") for g in pb_gates)):
             if prebake.get("pure_docs") and not left_it(v) and (fast := _try_docs_fasttrack(r, name, key, ref, pb)):
@@ -3066,6 +3137,11 @@ def _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers):
         return err_out
     if left_it(v):
         return [f"left {name}: the user left it"]
+    if a.get("publish"):
+        if _recover_local(r, card) != {"do": "dispatch", "sig": a["sig"], "publish": a["publish"]}:
+            return [f"left {name}: local publication evidence changed"]
+        r = {**as_push_turn(r, 1), "_publish_rebase": a["publish"]}
+        return _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, rate_limit_handoff, None, [], supersede_peers, peers)
     r, gate, tryout_failed, early = _prepare_verified_turn(r, name, key, ref, v)
     if early:
         return early
@@ -3119,12 +3195,34 @@ def _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, r
     return _dispatch_failure(launch_row, name, err[:150])
 
 
+def _record_wait(r, a):
+    why = ""
+    if a.get("local_hold"):
+        why = "Decision required · " + a["why"]
+    elif a.get("publish"):
+        why = "Ready to publish · Recorded rebase awaiting audited push"
+    elif a.get("do") == "ci_hold":
+        why = "CI outage · " + a["why"]
+    elif r.get("_deferred"):
+        why = "Waiting on sibling · " + r["_deferred"].removeprefix("deferred: ")
+    mr = r.get("mr") or {}
+    note = {"sha": mr.get("sha"), "step": r["next"]["step"], "why": why} if why else {}
+    with ws_state.lock():
+        card = ws_state.load(r["card"])
+        if (card.get("full_send_wait") or {}) != note:
+            card["full_send_wait"] = note
+            if why:
+                ws_state.append_activity(card, why, kind="full_send", sha=mr.get("sha"))
+            ws_state.save(card)
+
+
 def act_one(r, name, a, cards, snapshot=None, peers=()):
     key, ref = r["card"], ref_of(r)
     if a.get("generation") and fullsend.generation(r) != a["generation"]:
         return [f"left {name}: Full send handoff changed before acting"]
     if a.get("generation"):
         r = {**r, "_fs_generation": a["generation"]}
+        _record_wait(r, a)
     if a["do"] == "confirm_drift":
         return _act_confirm_drift(r, name)
     if a["do"] == "drift":
@@ -3142,6 +3240,11 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
     if a["do"] == "dispatch" or (a["do"] == "fork" and a.get("verdict")):
         return _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers)
     if a["do"] in ("skip", "fork"):
+        if a.get("local_hold"):
+            ping_key = f"@stuck:{key}:{a['local_hold']}"
+            if ping_key not in greenlight.pinged():
+                greenlight.ping(f"{name}: {a['why']}", key=ping_key, ws=[r["id"]], kind="agent-stuck", ask=True)
+                diag.event("guard", guard="recovery", did="ask")
         if a.get("recheck_at"):
             fullsend.wake(r, a["recheck_at"])
         return [f"left {name}: {a.get('why')}"]

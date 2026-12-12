@@ -925,6 +925,31 @@ def _puck_mr(r, frame):
     return mr_out
 
 
+def _full_send_status(row, card, agent):
+    mr = row.get("mr") or {}
+    if rebase := row.get("rebase"):
+        files = rebase["files"]
+        prefix = "Rebasing" if agent.get("state") == "working" else "Rebase interrupted"
+        risks = [s for s in card.get("open_risks") or [] if isinstance(s, str)]
+        if agent.get("last"):
+            risks.append(agent["last"][-500:])
+        detail = " · ".join([", ".join(files), *risks[-2:]])
+        return f"{prefix} · {len(files)} unresolved files · {detail}".rstrip(" ·")
+    hold = card.get("rereview_hold") or {}
+    if hold.get("sha") and hold["sha"] == mr.get("sha") and hold.get("target") == mr.get("target_branch"):
+        return "Audit blocked · " + (hold.get("summary") or "Review the audit and choose whether to retry")
+    queue = card.get("gui_queue") or {}
+    if time.time() - queue.get("ts", 0) < 20 and queue.get("generation") == fullsend.generation(row):
+        return f"Waiting for test Mac · Position {queue['position']}"
+    gui = card.get("gui_wait") or {}
+    if gui.get("sha") == mr.get("sha") and time.time() - gui.get("ts", 0) < 300:
+        return "Waiting for test Mac · GUI slot busy"
+    note = card.get("full_send_wait") or {}
+    if note.get("sha") == mr.get("sha") and note.get("step") == row["next"]["step"] and agent.get("state") != "working":
+        return note.get("why", "")
+    return ""
+
+
 def _dashboard_puck(r, w, frame, hosts, members, card):
     """Build the Center view from one row with its live agent already applied."""
     blk = frame.blocks
@@ -932,6 +957,8 @@ def _dashboard_puck(r, w, frame, hosts, members, card):
     stages = _display_stages(r, frame.checklists)
     prog, steps, idx = progress(r, stages)
     membership = _full_send_fields(r, members)
+    if membership["full_send"]:
+        membership["full_send_status"] = _full_send_status(r, card, r["agent"])
     step_meta = {s["key"]: {k: s[k] for k in ("req", "done", "run", "owner", "phase") if s.get(k)}
                  for s in stages
                  if s["key"] not in greenlight.BUILTIN}
@@ -945,7 +972,7 @@ def _dashboard_puck(r, w, frame, hosts, members, card):
         "owner": r["next"]["owner"], "hidden": by_hand or auto, **({"auto_parked": True} if auto else {}),
         "action": r["next"].get("action", ""), "changed": r.get("changed"),
         "agent": r["agent"], "mr": _puck_mr(r, frame),
-        "branch": (w.get("branch") or "").removeprefix("refs/heads/"),
+        "branch": (w.get("branch") or (r.get("rebase") or {}).get("branch") or "").removeprefix("refs/heads/"),
         "host": placement.host_of(w, hosts.machines), "away": hosts.misplaced(r, w),
         "steward": bool(card.get("steward")),
         **membership,
@@ -2228,11 +2255,18 @@ def _saved_prompt(row, name, kind, extra, unattended=False):
         return "", "the verifier's defects go back to the builder: dispatch the fix, not another verifier"
     if kind == "conflicts" and (row.get("next") or {}).get("cascade"):  # a plain rebase or merge would bring the merged parent's commits back
         return "", f"{name} is a stack cascade: dispatch next.action's own rebase brief, not the conflicts prompt"
+    if kind in ("ci", "conflicts", "threads") and fullsend.is_member(row):
+        unattended = True
     if unattended:  # orchestrate.brief's own path: the card's move, under its Auto-run gate (_attach_auto), then _fix_prompt
         import orchestrate  # noqa: PLC0415
         m = next((m for m in moves(row, full_send=fullsend.is_member(row)) if m["kind"] == kind), None)
         if not m:
             return "", f"no {kind} move on {name} now: an unattended dispatch sends only the card's own"
+        if fullsend.is_member(row) and kind in ("ci", "conflicts", "threads"):
+            if kind == "ci" and (hold := orchestrate.ci_intel.saved_hold(row)):
+                return "", hold["why"]
+            if not m.get("auto") or orchestrate.held(row) or row.get("_stale_forge"):
+                return "", "Full send cannot authorize this fix right now. Refresh the workspace and check its holds."
         text = orchestrate._fix_prompt(row, m)
     else:
         text = filled_prompt(row, kind)[0]
@@ -2257,6 +2291,26 @@ def verify_sig(row, kind, step):
     return ws_state.attempt_sig(row)
 
 
+def _check_saved_fix(row, w):
+    import orchestrate  # noqa: PLC0415
+    if (orchestrate.branch_changed(row, w) or orchestrate.link_changed(row, w)
+            or (w.get("comment") or "").strip() != (row.get("comment") or "").strip()):
+        return "Workspace changed since the last scan. Refresh before starting a fix."
+    mr = row.get("mr") or {}
+    if not mr.get("sha") or not mr.get("iid") or mr.get("role") != "author":
+        return "Refresh the author request before starting a Full send fix."
+    if fullsend.relation(row) in ("dirty", "diverged", "rebase", "unknown"):
+        return "Inspect local work before starting a Full send fix."
+    if row.get("card") and orchestrate.parked(row, {}, ws_state.decision_records()):
+        return "Answer the pending decision before starting a Full send fix."
+    try:
+        if orchestrate.current_mr_state(row) != orchestrate.scanned_mr_state(row):
+            return "The request changed. Refresh before starting a fix."
+    except (RuntimeError, OSError, ValueError, KeyError):
+        return "Could not confirm the current request. Refresh before starting a fix."
+    return ""
+
+
 def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, unattended=False):
     """Launch an agent in the workspace with `prompt`. Refuses while its agent is working or waiting on an answer.
     saved: start from kind's saved prompt filled for the workspace's MR (the card move's own, filled_prompt), with `prompt`
@@ -2271,6 +2325,11 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
     if ag and ag.get("state") == "waiting":
         return {"error": "its agent is waiting on an answer; answer it in its workspace or the chat"}
     row = _scanned_row_for(worktree_id=w["worktreeId"])
+    if row.get("rebase") or (not w.get("branch") and fullsend.interrupted(w.get("path"), w["worktreeId"])):
+        return {"error": "Resolve the interrupted rebase before launching another agent."}
+    generation = fullsend.generation(row) if saved and kind in ("ci", "conflicts", "threads") else ""
+    if generation and (error := _check_saved_fix(row, w)):
+        return {"error": error}
     if saved:
         prompt, err = _saved_prompt(row, name, kind, prompt, unattended)
         if err:
@@ -2293,6 +2352,8 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
     agent = (pick or (None,))[0] or scan_pick or rest[0]  # the prompt's own pick first
     # ponytail: always a new agent tab; reusing the idle one needs greenlight's empty-input-box check first
     def launch(engine, model, effort, *, retry):
+        if generation and fullsend.generation(row) != generation:
+            raise RuntimeError("Full send assignment changed before launch")
         if retry:
             fresh, active = next(((item, worker) for item, worker in live_agents().values()
                                   if item["worktreeId"] == w["worktreeId"]), (None, None))

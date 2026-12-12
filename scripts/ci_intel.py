@@ -31,6 +31,7 @@ Stdlib only.
 """
 import argparse
 import contextlib
+import datetime
 import fcntl
 import hashlib
 import json
@@ -680,7 +681,11 @@ def phase(rows, cards=None, run=None, now=None):
             groups = outage_groups(rows, o, now)
             d.update(n=red, fetched=budget.used, flakes=flakes, outages=len(groups))
         if not budget.stopped:  # a rate-limited or logged-out forge: no more calls this tick
-            _mark_target_red(rows, run, now)
+            if groups:
+                recovered.update(_recover_targets(rows, run, now, budget))
+                groups = outage_groups(rows, o, now)
+            if not budget.stopped:
+                _mark_target_red(rows, run, now)
     for r in rows:
         _sync_card(r, cards)
     return {"red": red, "fetched": budget.used, "verified": flakes, "outages": sorted(groups), "rate_limited": budget.stopped,
@@ -715,6 +720,7 @@ def notes(r):
                 f"test failure: {', '.join(j['tests'][:3])}" if j["kind"] == "test" else f"error: {j['line'][:120]}")
         tags = [t for t in (j.get("verified") and "a verified flake: it passed on a retry at the same commit before",
                             j.get("outage") and f"{j['outage']['class']} across {j['outage']['branches']} branches",
+                            j.get("target_pass") and f"target passed at {j['target_pass'][:12]}. Incorporate the target fix before retrying",
                             j.get("red_on") and f"it failed in {j['red_on']}'s latest run too") if t]
         out.append(f"{j['name']}: {what} [sig {j['sig']}]" + (f"; {'; '.join(tags)}" if tags else ""))
     return out[:JOBS_PER_ROW]
@@ -724,6 +730,10 @@ def notes_for(r, now=None):
     """{ci_notes} for a row outside a tick (the dashboard's button): from the ledger's cached classifications."""
     if r.get("_ci"):
         return notes(r)
+    return [n for n in notes({"_ci": _cached_ci(r, now)}) if "not classified" not in n]
+
+
+def _cached_ci(r, now=None):
     led, mr, o = load(), r.get("mr") or {}, opts()
     project, now = r.get("project") or "", now or time.time()
     jobs = []
@@ -732,10 +742,19 @@ def notes_for(r, now=None):
         hit = led["jobs"].get(f"{project}|{jid}") if jid else None
         sig = hit["sig"] if hit else ""
         s = led["sigs"].get(sig)
-        jobs.append({"name": job.get("name")} | ({"sig": sig, **{k: s.get(k) for k in ("kind", "infra", "tests", "line")},
+        jobs.append({**job, "name": job.get("name")} | ({"sig": sig, **{k: s.get(k) for k in ("kind", "infra", "tests", "line")},
                                                  "verified": s.get("verified"),
                                                  "outage": outage(led, project, sig, o, now)} if s else {}))
-    return [n for n in notes({"_ci": {"jobs": jobs}}) if "not classified" not in n]
+    for job in jobs:
+        if job.get("outage") and (key := _target_key(r, job)):
+            item = led["targets"].get("passes|" + "|".join(key), {})
+            if now - item.get("ts", 0) < TARGET_TTL and not _keep_holding(outage_key(project, job["sig"]), now):
+                _apply_target_pass(led, project, job, item, now)
+    return {"jobs": jobs}
+
+
+def saved_hold(r):
+    return _held(r, r.get("_ci") or _cached_ci(r), opts(), time.time())
 
 
 # ---- the gate
@@ -851,13 +870,93 @@ def _targets(keys, run, now):
     return {**known, **fresh}
 
 
+def _target_passes(key, run):
+    """Require a successful push pipeline and a matching job that actually ran."""
+    forge, project, target, workflow = key
+    if forge == "github":
+        runs = json.loads(run(["gh", "run", "list", "-R", project, "--branch", target, "--workflow", workflow,
+                               "--event", "push", "--limit", "1", "--json", "databaseId,headSha,conclusion"], timeout=30))
+        if not runs or runs[0].get("conclusion") != "success":
+            return {}
+        head = runs[0]["headSha"]
+        jobs = json.loads(run(["gh", "run", "view", str(runs[0]["databaseId"]), "-R", project, "--json", "jobs"], timeout=30))["jobs"]
+    else:
+        root = "projects/" + urllib.parse.quote(project, safe="") + "/pipelines"
+        runs = json.loads(run(["glab", "api", f"{root}?ref={urllib.parse.quote(target, safe='')}&source=push&per_page=1"], timeout=30))
+        if not runs or runs[0].get("status") != "success":
+            return {}
+        head = runs[0]["sha"]
+        jobs = json.loads(run(["glab", "api", f"{root}/{runs[0]['id']}/jobs?per_page=100"], timeout=30))
+    passes = {}
+    for j in jobs:
+        stamp = j.get("completedAt") or j.get("finished_at")
+        if stamp and (j.get("conclusion") or j.get("status")) == "success":
+            ts = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+            passes[j["name"]] = {"sha": head, "ts": ts}
+    return passes
+
+
+def _apply_target_pass(led, project, job, item, now):
+    passed = item.get("passes", {}).get(job["name"])
+    seen = led["sigs"].get(job["sig"], {}).get("seen", [])
+    last = max((s.get("failed_at", s["ts"]) for s in seen if s["p"] == project), default=now)
+    if passed and passed.get("sha") and last < passed["ts"] <= now:
+        job.update(outage=None, target_pass=passed["sha"])
+        return passed
+    return None
+
+
+def _recover_targets(rows, run, now, budget=None):
+    if run is None:
+        import greenlight  # noqa: PLC0415
+        run = greenlight.run
+    led = load()
+    recovered: set[str] = set()
+    reads = 0
+    for row in rows:
+        project = row.get("project")
+        for job in signal_jobs((row.get("_ci") or {}).get("jobs") or [], row.get("forge")):
+            if (job.get("outage") or {}).get("class") != "base_broken" or _protected(job):
+                continue
+            key = _target_key(row, job)
+            group = outage_key(project, job["sig"])
+            if not key or _keep_holding(group, now):
+                continue
+            cache = "passes|" + "|".join(key)
+            item = led["targets"].get(cache, {})
+            if now - item.get("ts", 0) >= TARGET_TTL:
+                if reads >= MAX_TARGETS:
+                    continue
+                reads += 1
+                try:
+                    passes = _target_passes(key, run)
+                except Exception as exc:  # noqa: BLE001 - a failed read never lifts a hold
+                    if (getattr(exc, "_gl_class", None) or diag.classify(exc)) in ("rate_limit", "auth"):
+                        if budget:
+                            budget.stop()
+                        return recovered
+                    passes = {}
+                item = led["targets"][cache] = {"ts": now, "passes": passes}
+                with locked() as latest:
+                    latest["targets"][cache] = item
+            if passed := _apply_target_pass(led, project, job, item, now):
+                with locked() as latest:
+                    sig = latest["sigs"].get(job["sig"], {})
+                    reports = sig.setdefault("target_passes", {})
+                    if reports.get(group) != passed:
+                        reports[group] = passed
+                        recovered.add(group)
+                        diag.event("ci_target", outcome="recovered")
+    return recovered
+
+
 def _mark_target_red(rows, run, now):
     """Tag each red row's failed job that its target's latest finished run failed too (`red_on`). Only rows not held and not
     already retried as infra; each (forge, project, target, workflow) is read once per TARGET_TTL, at most MAX_TARGETS reads a tick."""
     want: dict[tuple, list] = {}
     for r in rows:
         jobs = signal_jobs((r.get("_ci") or {}).get("jobs") or [], r.get("forge"))
-        if not jobs or any("sig" not in j or _protected(j) or j.get("outage") for j in jobs) or all(retryable(j, None) for j in jobs):
+        if not jobs or any("sig" not in j or _protected(j) or j.get("outage") or j.get("target_pass") for j in jobs) or all(retryable(j, None) for j in jobs):
             continue
         for j in jobs:
             if key := _target_key(r, j):
@@ -908,6 +1007,8 @@ def gate(r, card, o=None, now=None):
         return None
     if held := _held(r, ci, o, now):
         return held
+    if any(j.get("target_pass") for j in jobs):
+        return None  # update the branch before considering another run
     reasons = [retryable(j, card.get("touched_files") if card else []) for j in jobs]
     if not jobs or not all(reasons):
         return None

@@ -551,3 +551,21 @@ def test_a_stack_and_a_hunk_conflict_never_hold_each_other():
     a = row("a", "/n", 30, owner="agent", mrx={"target_branch": "b"})
     b = row("b", "/n", 31, owner="agent", mrx={"target_branch": "a"})
     assert cr.deferrals([a, b]) == {}  # a cycle holds neither
+
+
+def test_parked_and_deferred_verifiers_do_not_chain_across_ticks(gl_home):
+    import orchestrate
+    first = row("first", "/nonexistent", 1, step="verified", at="4.1", overlaps=[overlap("middle")])
+    middle = row("middle", "/nonexistent", 2, step="verified", at="4.1", overlaps=[overlap("first"), overlap("last")])
+    last = row("last", "/nonexistent", 3, at="2.1", overlaps=[overlap("middle")])
+    fleet = [last, middle, first] + [row(f"other{i}", "/nonexistent", i, owner="me") for i in range(4, 13)]
+    card = ws_state.load("first")
+    cards = {"first": card}
+    orchestrate.plan_tick(fleet, cards, judge=False)
+    assert middle["_deferred"] and not last["_deferred"]
+    card["rereview_hold"] = {"sha": "abc", "target": "main", "ping_key": "review"}
+    orchestrate.plan_tick(fleet, cards, judge=False)
+    assert not middle["_deferred"] and last["_deferred"]
+    with mock.patch.object(ws_state, "decision_records", return_value=[{"key": "review", "answered": 200, "choice": 0}]):
+        orchestrate.plan_tick(fleet, cards, judge=False)
+    assert middle["_deferred"] and not last["_deferred"]

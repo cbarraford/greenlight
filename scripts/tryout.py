@@ -216,12 +216,59 @@ def _remote_shell_path(expr: str) -> str:
 
 # ---- Atomic slot locking (queues concurrent jobs on an 8 GB Mac mini) ----
 
+def gui_waiters(folder: Path) -> list[dict[str, Any]]:
+    waiting: list[dict[str, Any]] = []
+    for ticket in sorted(folder.glob("wait-*.json")):
+        meta = state_io.read_json(ticket, {})
+        if not isinstance(meta, dict) or not isinstance(meta.get("pid"), int):
+            continue
+        if not state_io.pid_alive(meta["pid"]):
+            ticket.unlink(missing_ok=True)
+            continue
+        waiting.append({**meta, "position": len(waiting) + 1})
+    return waiting
+
+
+@contextlib.contextmanager
+def _gui_slot(folder: Path, label: str, wait: float):
+    folder.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + wait
+    slot = folder / "slot-1.lock"
+    with state_io.file_lock(folder / "queue.lock"):
+        waiting = gui_waiters(folder)
+        active = state_io.read_json(slot / "meta.json", {})
+        if label and (any(w["label"] == label for w in waiting)
+                      or (active.get("label") == label and state_io.pid_alive(active.get("pid", 0)))):
+            raise TimeoutError("duplicate GUI reservation")
+        number = max(time.time_ns(), waiting[-1]["number"] + 1 if waiting else 0)
+        ticket = folder / f"wait-{number:020}.json"
+        state_io.write_json_atomic(ticket, {"number": number, "pid": os.getpid(), "label": label})
+    try:
+        while True:
+            queue = gui_waiters(folder)
+            if queue and queue[0]["number"] == number:
+                with state_io.try_acquire_slot_dir(slot, label=label) as held:
+                    if held:
+                        ticket.unlink(missing_ok=True)
+                        yield slot
+                        return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("GUI slot busy")
+            time.sleep(min(remaining, 1))
+    finally:
+        ticket.unlink(missing_ok=True)
+
+
 @contextlib.contextmanager
 def acquire_slot(lock_dir: Path, max_slots: int = DEFAULT_MAX_SLOTS, wait_secs: int = DEFAULT_SLOT_WAIT_SECS, label: str = ""):
     """Acquire one of `max_slots` atomic lock directories, reclaiming dead PIDs automatically."""
     stack = contextlib.ExitStack()
     try:  # only the wait is "busy": a TimeoutError from the caller's body passes through as itself
-        held = stack.enter_context(state_io.acquire_slot(lock_dir, max_slots=max_slots, wait_secs=wait_secs, label=label))
+        if lock_dir.name == "gui":
+            held = stack.enter_context(_gui_slot(lock_dir, label, wait_secs))
+        else:
+            held = stack.enter_context(state_io.acquire_slot(lock_dir, max_slots=max_slots, wait_secs=wait_secs, label=label))
     except TimeoutError as e:
         raise TimeoutError(f"all {max_slots} tryout slot(s) busy in {lock_dir} after {wait_secs}s") from e
     with stack:
@@ -314,6 +361,7 @@ def local_status(root_dir: Path | None = None) -> dict[str, Any]:
         "root": str(root),
         "busy": bool(active),
         "active_slots": active,
+        "gui_queue": gui_waiters(locks / "gui"),
         "pools": pools,
         "mirrors": mirrors,
         "usage_mb": _dir_size_mb(root),
@@ -792,7 +840,7 @@ def _try_acquire_slot(
         try:
             stack.enter_context(acquire_slot(slot_dir, max_slots=max_slots, wait_secs=wait_secs, label=label))
         except TimeoutError:
-            if deadline is not None:
+            if deadline is not None or slot_dir.name == "gui":
                 yield False
                 return
             raise
@@ -828,9 +876,11 @@ def _run_gui_pool(
     shots: list[str] = []
     tel: dict[str, Any] = {}
     aborted = False
-    with _try_acquire_slot(slot_dir / "gui", max_slots=max_slots, wait_secs=rem_wait or max(1, slot_wait_secs), label=cwd.name, deadline=deadline) as acquired:
+    label = os.environ.get("GREENLIGHT_GUI_ASSIGNMENT") or cwd.name
+    with _try_acquire_slot(slot_dir / "gui", max_slots=1, wait_secs=rem_wait or max(1, slot_wait_secs), label=label, deadline=deadline) as acquired:
         if not acquired:
-            return [], [], ["gui slot busy within budget"], list(gui_gates), [], {"budget_exceeded": True}
+            diag.event("tryout", op="gui_busy")
+            return [], [], ["gui slot busy within budget"], list(gui_gates), [], {"budget_exceeded": True, "gui_busy": True}
         if gui_gates:
             r, d, u, sk, failed = _run_gate_batch(cwd, gui_gates, fail_fast=fail_fast, extra_env=extra_env, gate_timeout=gate_timeout, deadline=deadline)
             results.extend(r)
@@ -1134,9 +1184,13 @@ def remote_status(host: str, remote_root: str = DEFAULT_REMOTE_ROOT) -> dict[str
         "  e={'slot':f'{pool}/{d.name}' if pool else d.name,**({'pool':pool} if pool else {}),**m}\n"
         "  active.append(e)\n"
         "  if pool in pools: pools[pool].append(e)\n"
+        "queue=[]\n"
+        "for f in sorted((locks/'gui').glob('wait-*.json')):\n"
+        " try: m=json.loads(f.read_text()); os.kill(m['pid'],0); queue.append(dict(m,position=len(queue)+1))\n"
+        " except (OSError,ValueError,KeyError): pass\n"
         "mirrors=sorted(p.name for p in (root/'mirrors').iterdir() if p.is_dir()) if (root/'mirrors').is_dir() else []\n"
         "u=shutil.disk_usage(str(root if root.exists() else Path.home()))\n"
-        "print(json.dumps({'ok':True,'root':str(root),'busy':bool(active),'active_slots':active,'pools':pools,'mirrors':mirrors,'free_gb':round(u.free/(1<<30),2)}))"
+        "print(json.dumps({'ok':True,'root':str(root),'busy':bool(active),'active_slots':active,'gui_queue':queue,'pools':pools,'mirrors':mirrors,'free_gb':round(u.free/(1<<30),2)}))"
     )
     return _remote_inline_py(h, body, timeout=30)
 
@@ -1573,7 +1627,7 @@ def _execute_pending_gates(
             f_rem = ex.submit(
                 _run_remote_tryout, chosen_host, root, local_out, rem_gates, tier,
                 remote_root, cfg, want_fuzz, want_screenshots, fail_fast=fail_fast, split_pools=split_pools,
-                ssh_timeout=ssh_to, slot_wait_secs=slot_wait if eff_budget is not None else None,
+                ssh_timeout=ssh_to, slot_wait_secs=slot_wait,
                 budget_secs=eff_budget,
             )
             return _merge_bundles(f_loc.result(), f_rem.result(), tier, chosen_host)
@@ -1586,7 +1640,7 @@ def _execute_pending_gates(
     return _run_remote_tryout(
         chosen_host, root, local_out, pending, tier, remote_root, cfg, want_fuzz, want_screenshots,
         fail_fast=fail_fast, split_pools=split_pools, ssh_timeout=ssh_to,
-        slot_wait_secs=slot_wait if eff_budget is not None else None, budget_secs=eff_budget,
+        slot_wait_secs=slot_wait, budget_secs=eff_budget,
     )
 
 
@@ -1734,6 +1788,9 @@ def run_tryout(
     state_io.write_json_atomic(local_out / "bundle.json", bundle, indent=2)
 
     grade_rep = None
+    if (bundle.get("telemetry") or {}).get("gui_busy"):
+        bundle["bundle_path"] = str(local_out / "bundle.json")
+        return bundle
     if do_grade or record_target:
         grade_rep = verify_grade.grade_bundle(bundle)
         state_io.write_json_atomic(local_out / "grade.json", grade_rep, indent=2)
@@ -1742,6 +1799,44 @@ def run_tryout(
         bundle["recorded"] = _record_tryout_result(record_target, sha, tier, chosen_host, bundle, grade_rep, workspace=str(root))
     bundle["bundle_path"] = str(local_out / "bundle.json")
     return bundle
+
+
+def _watch_gui_queue(stop, host, remote_root, row):
+    """Keep dashboard reads local while the SSH runner waits on a test Mac."""
+    import fullsend  # noqa: PLC0415
+    import ws_state  # noqa: PLC0415
+    label = workspace_slug(row["path"])
+    previous = None
+    while not stop.wait(10) and fullsend.generation(row) == row["generation"]:
+        status = remote_status(host, remote_root)
+        if stop.is_set() or not status.get("ok"):
+            continue
+        position = next((w["position"] for w in status.get("gui_queue", []) if w.get("label") == label), None)
+        if not position and any(s.get("label") == label for s in status.get("pools", {}).get("gui", [])):
+            return
+        if position:
+            with ws_state.lock():
+                card = ws_state.load(row["card"])
+                if stop.is_set() or card.get("id") != row["id"]:
+                    return
+                card["gui_queue"] = {"position": position, "ts": time.time(), "generation": row["generation"]}
+                if position != previous:
+                    ws_state.append_activity(card, f"Waiting for test Mac · Position {position}", kind="verify")
+                    previous = position
+                ws_state.save(card)
+
+
+def _remote_command(host, cmd, timeout, root, remote_root):
+    import fullsend  # noqa: PLC0415
+    member = fullsend.member(str(root))
+    stop = threading.Event()
+    if member and member.get("generation"):
+        row = {**member, "path": str(root)}
+        threading.Thread(target=_watch_gui_queue, args=(stop, host, remote_root, row), daemon=True).start()
+    try:
+        return _ssh_run(host, cmd, timeout=timeout)
+    finally:
+        stop.set()
 
 
 def _run_remote_tryout(
@@ -1775,7 +1870,7 @@ def _run_remote_tryout(
     if want_screenshots:
         flags.append("--screenshots")
     # Pass new options via env vars so older PR branches' scripts/tryout.py _exec-local ignore them cleanly instead of argparse exit 2.
-    env_bits: list[str] = []
+    env_bits = [f"GREENLIGHT_GUI_ASSIGNMENT={shlex.quote(workspace_slug(root))}"]
     if split_pools:
         env_bits.append("GREENLIGHT_TRYOUT_SPLIT_POOLS=1")
     if not fail_fast:
@@ -1796,7 +1891,7 @@ def _run_remote_tryout(
     # (`caffeinate … || py` ran every gate twice when one failed, and printed two JSON documents)
     cmd = (f"{REMOTE_PATH_EXPORT}{env_prefix}if command -v caffeinate >/dev/null 2>&1; then caffeinate -dimsu -- {py_cmd}; else {py_cmd}; fi; "
            f"rc=$?; rm -rf {shlex.quote(r_path)}; exit $rc")
-    p = _ssh_run(host, cmd, timeout=eff_ssh_to)
+    p = _remote_command(host, cmd, eff_ssh_to, root, remote_root)
     raw = p.stdout.decode(errors="replace").strip()
     err = p.stderr.decode(errors="replace").strip()
     res: dict[str, Any]

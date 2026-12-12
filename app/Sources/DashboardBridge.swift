@@ -368,8 +368,10 @@ extension App {
             }()
             var out = ""
             let h = workspaceHost(name: name, fallback: winHost)
-            greenlight.log(.greenlight, name, .action, "starting an agent: \(prompt)")
-            ssh("\(pyCmd(on: h))/dash.py run \(shellQuote(name))\(kindArg)", on: h, stdin: prompt, onLine: { out += $0 }, onExit: { code in
+            let saved = b["saved"] as? Bool == true && ["ci", "conflicts", "threads"].contains(b["kind"] as? String ?? "")
+            let flags = saved ? " --saved" : ""
+            greenlight.log(.greenlight, name, .action, saved ? "starting a saved fix" : "starting an agent: \(prompt)")
+            ssh("\(pyCmd(on: h))/dash.py run \(shellQuote(name))\(kindArg)\(flags)", on: h, stdin: saved ? "" : prompt, onLine: { out += $0 }, onExit: { code in
                 chief.acted(name, "start an agent", code, out)
                 let js = safeJSONPayload(out, fallback: ["name": name, "error": noAnswer(h, code)])
                 from.callJSRawJSON("window.mc && mc.ran", js)

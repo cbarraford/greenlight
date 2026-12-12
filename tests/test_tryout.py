@@ -741,6 +741,12 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
          mock.patch.object(tryout, "exec_local", return_value=loc_res):
         recorded = tryout.run_tryout(cwd=repo, host="local", compare_base=True, do_grade=True,
                                      record_target="acme/tryout#12", out_dir=str(run_out))
+    busy = {"runner": "local", "ok": False, "gates": [], "telemetry": {"gui_busy": True}}
+    with mock.patch.object(tryout, "make_plan", return_value=fake_plan), \
+         mock.patch.object(tryout, "exec_local", return_value=busy):
+        waiting = tryout.run_tryout(cwd=repo, host="local", do_grade=True, use_cache=False,
+                                    record_target="acme/tryout#14", out_dir=str(tmp_path / "busy"))
+    assert waiting["telemetry"]["gui_busy"] and "grade_report" not in waiting and "recorded" not in waiting
     assert recorded["revision_verified"] and recorded["sha"] == sha
     assert recorded["recorded"]["verdict"] == "pass" and gl.verify_status("acme/tryout", 12, sha)["phase"] == "pass"
     assert gl.verify_status("acme/tryout", 12, "abc1234567")["phase"] == "verify"

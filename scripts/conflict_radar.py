@@ -390,11 +390,13 @@ def deferrals(rows, config=None, held_ids=None):
     held = set(held_ids or ())
     by_id = {r.get("id"): r for r in rows if r.get("id")}
     out: dict[str, str] = {}
-    for r in rows:
+    for r in order_rows(rows):
         for o in r.get("overlaps") or []:
             sib = by_id.get(o.get("id")) if isinstance(o, dict) and o.get("severity") == HUNK else None
             if sib is None or sib.get("id") in held or _stacked_on(sib, r):
                 continue  # a child verifying on top of this base never holds the base: the stack rule holds the child
+            if sib["id"] in out and (sib.get("next") or {}).get("owner") != "working":
+                continue
             how = landing(sib)
             if how and _ahead(sib, r):
                 ref = (sib.get("mr") or {}).get("ref")

@@ -551,6 +551,7 @@ main.fsmode{overflow:hidden}
 .fsrow:hover .fsret,.fsrow:focus-within .fsret,.fsrow.sel .fsret{opacity:1}
 .fsmain{container-type:inline-size}  /* the rows answer the list's own width, not the window's */
 @container (max-width:720px){.fsrow{grid-template-columns:16px minmax(0,1fr) 112px 32px 128px;gap:var(--sp-3)} .fsnow{display:none}}
+@container (max-width:720px){.fsnow.recovery{display:block;grid-column:2 / -1;grid-row:2;font:var(--ds-type-label)}}
 @container (max-width:480px){.fsrow{grid-template-columns:16px minmax(0,1fr) 72px 128px} .fsage{display:none}}
 .fscols,.fsghn{display:none}  /* narrow: a group's name alone, each row keeps its bar */
 @container (min-width:880px){  /* wide: the stage matrix. Each lifecycle's steps are columns; a row's bar becomes a rail with a dot per step */
@@ -2396,7 +2397,7 @@ function topBar(fsAll){
     const busy = p && p.agent && p.agent.state === "working" ? "Its agent is working" : null;
     if (p && mr.iid) for (const y of arr(p.moves).filter(y => Object.hasOwn(MOVE, y.kind) && y.kind !== "review")) {  // the MR's fixes, as on the hover card: threads, CI, conflicts
       const [l, sub, short] = MOVE[y.kind](mr, y);
-      bar.append(h("button", {class:"btn", disabled: !!busy, title: busy || `${l}\n${sub}`, onclick: () => runFor(p.name, y.prompt)}, h("i", {class:"mdot", style:"background:" + DOT[y.kind]}), y.kind === "threads" ? l : short));
+      bar.append(h("button", {class:"btn", disabled: !!busy, title: busy || `${l}\n${sub}`, onclick: () => post(moveRequest(p, y))}, h("i", {class:"mdot", style:"background:" + DOT[y.kind]}), y.kind === "threads" ? l : short));
     }
     if (p) bar.append(h("button", {class:"btn", title: basementTip(p), onclick: () => toBasement(p.name)}, h("span", {class:"mono muted"}, "›_"), "Basement"));
     if (safeHttpUrl(mr.web_url)) bar.append(h("a", {class:"btn pri", href: mr.web_url}, `Open ${mrRef(mr)} in ${forgeName(mr)}`));
@@ -3057,6 +3058,7 @@ function fsGlyph(p){  // its state as glyph and colour together (§2.4): [icon, 
 }
 function fsNow(p){  // what it's on: its agent's question, Chief's, else Chief's latest move, else what the scan says
   if (asking(p)) return short(agentAsk(p) || p.why, 200);
+  if (p.full_send_status) return short(p.full_send_status, 200);
   if (p.asked) return short(p.why, 200);
   const e = newest(arr(p.activity))[0];
   return short(e ? e.summary || e.kind : sayOf(p), 200);
@@ -3143,7 +3145,7 @@ function fsRow(p, primary){
       onclick: () => fsSelect(p.name), onkeydown: nav},
     h("span", {class: "fsgl s-" + g[1], role: "img", "aria-label": g[2], title: g[2]}, icon(g[0], 16, "")),
     h("div", {class: "fsws"}, h("b", {title: p.name}, p.name), fsWhere(p) ? h("span", {class: "muted"}, fsWhere(p)) : null),
-    h("span", {class: "fsnow", title: now}, now),
+    h("span", {class: p.full_send_status ? "fsnow recovery" : "fsnow", title: now}, now),
     h("div", {class: "fslc"}, n ? h("div", {class: "fsseg", "aria-hidden": "true", style: `--fsn:${n}`}, steps.map((_, k) => h("span", {class: k < cur ? "d" : k === cur ? "c s-" + g[1] : null}))) : null,
       (t => h("small", {title: t, class: off ? "off" : null}, t))(n && !done ? `${step} · ${cur + 1} of ${n}` : step)),
     h("span", {class: "fsage", title: since ? `In full send for ${since}` : null}, since),
@@ -3205,6 +3207,7 @@ function fsPanel(all){  // the selected workspace's log, or Chief's latest moves
   return fsLog(`${p.name} log`, p.name, [h("span", {class: "muted", title: meta}, meta),
       h("button", {type: "button", id: "fs-pret", class: "btn quiet sm", onclick: () => fullSend([p.name], false, [p])}, icon("undo", 14), "Return to the board"),
       h("button", {type: "button", id: "fs-close", class: "btn ico", "aria-label": "Close the log", title: "Close the log", onclick: () => { ui.fsSel = null; renderMain() }}, icon("close", 16))], [
+    p.full_send_status ? h("div", {class: "fsask"}, icon("info", 16), h("span", {}, p.full_send_status)) : null,
     ask ? h("div", {class: "fsask"}, icon("needs-fill", 16), h("span", {}, short(ask, 400))) : null,
     asking(p) && !ui.answering ? h("section", {class: "needs fsans"}, answerBox(p, true)) : null,  // the sheet, open on any workspace, is the one box: never two with the same ids
       h("div", {class: "fsstat"}, h("div", {class: "fstiles"}, tile("Agents working", dur(of("agent_done").reduce((n, e) => n + num(e.secs), 0))), tile("Agent runs", String(of("dispatch").length)),
@@ -5304,11 +5307,16 @@ function resetAttemptsFor(p){
   render();
 }
 // the most urgent move as one big solid button (its own color; blue when several fixes apply; green: merge); the rest as "Also"
+function moveRequest(p, y){
+  const request = {cmd: "run", name: p.name, prompt: y.prompt, kind: y.kind};
+  if (fsOn(p) && ["ci", "conflicts", "threads"].includes(y.kind)) request.saved = true;
+  return request;
+}
 function movesEl(p, mv){
   const land = mv.filter(y => ["merge", "ready", "signoff"].includes(y.kind)), fix = mv.filter(y => !land.includes(y) && Object.hasOwn(MOVE, y.kind));
   const busy = p.agent && p.agent.state === "working" ? "Its agent is working" : null, [x, ...rest] = fix;
   const att = p.attempts || null, stuck = !!(att && att.stuck && !busy);
-  const run = y => () => y.prompt ? act(p, "The agent didn't start", {cmd: "run", name: p.name, prompt: y.prompt, kind: y.kind}) : note("The agent didn't start", "This step has no prompt yet.", true);  // the app ignores an empty prompt (no reply): nothing hides  // as a new agent in that workspace, like the Next step
+  const run = y => () => y.prompt ? act(p, "The agent didn't start", moveRequest(p, y)) : note("The agent didn't start", "This step has no prompt yet.", true);  // the app ignores an empty prompt (no reply): nothing hides  // as a new agent in that workspace, like the Next step
   let top = null, alsoBtns = rest.map(y => h("button", {class: "btn sm", disabled: !!busy, title: busy || y.prompt, onclick: run(y)}, h("i", {style: "background:" + DOT[y.kind]}), MOVE[y.kind](p.mr, y)[2]));
   if (x) { const [l, sub, shortL] = MOVE[x.kind](p.mr, x);
     if (stuck) {

@@ -1271,6 +1271,8 @@ def observe(row, contract=None, recs=None, _precomputed_touch=_UNSET):
     name, published_key = row["name"], row.get("card")
     touch_key = published_key or name
     touch_prior = load(touch_key)
+    if row.get("rebase"):
+        return touch_prior, None  # a detached checkout must not archive the assignment or its open decisions
     same_files_scope = (
         touch_prior.get("forge") == row.get("forge") and touch_prior.get("project") == row.get("project")
         and touch_prior.get("mr_ref") == (row.get("mr") or {}).get("ref", "")
