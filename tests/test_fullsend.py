@@ -879,6 +879,7 @@ def test_unchanged_failure_stops_once_and_a_human_can_retry_once(recovery):
     assert len(launches) == 3
     tick()
     assert len(decisions.load()) == 3 and decisions.is_open(decisions.load()[-1])
+    assert "3 attempts" in ws_state.load(row["card"])["forks"][orchestrate.sig(row)]["why"]
     with decisions.book() as recs:
         decisions.settle(recs[-1], "leave it", "chat")
     tick()
@@ -935,6 +936,11 @@ def test_undo_while_preparing_the_brief_cancels_the_launch(recovery, monkeypatch
     monkeypatch.setattr(orchestrate, "brief", lambda *a: autonomy.undo(auto) and "brief")
     assert "authorization withdrawn" in tick()[0] and len(launches) == 1
     assert not any(d.get("pending") for d in ws_state.load(row["card"])["dispatches"])
+    scanned = json.loads(json.dumps(row))
+    greenlight.asking_holds([scanned])
+    greenlight.close_stale([scanned])
+    assert scanned["next"]["owner"] == "me" and scanned["next"]["asked"] == f"@undo:{auto}"
+    assert decisions.is_open(decisions.load()[-1])
 
 
 def test_quota_death_refunds_only_the_matching_attempt(recovery):

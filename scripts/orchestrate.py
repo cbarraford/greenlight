@@ -1542,7 +1542,7 @@ def _retry_limit(r, s, cached, answered, attempts):
             return None
         if cached.get("human_only") and not answered and cached["choice"] == FORK[-1]:
             return None
-    why = f"{MAX_AUTO_ATTEMPTS} attempts at {s} left the same failure. Automatic retries are paused until new evidence arrives"
+    why = f"{attempts} attempts at {s} left the same failure. Automatic retries are paused until new evidence arrives"
     return {"choice": FORK[-1], "provider": "rule", "why": why, "human_only": True, "ts": int(time.time()), **ci_mark(r)}
 
 
@@ -2954,7 +2954,11 @@ def _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers):
         return err_out
     if v:
         expected = ws_state.fork_token(cards[key]) if key in cards else None
-        if not set_fork(key, a["sig"], v, expected,
+        # Keep the question on the card until record_dispatch confirms a worker took the retry.
+        # Otherwise a late Undo can cancel the launch, then lose its re-ask to close_stale on the next scan.
+        retry = v.get("ping_key") and v.get("provider") in ("auto", "user") and v["choice"] == FORK[0]
+        saved = v | {"choice": FORK[-1], "done": True, "why": a["why"]} if retry else v
+        if not set_fork(key, a["sig"], saved, expected,
                         f"greenlight: judged ({v['provider']}, {v.get('confidence')}) → {v['choice']}: {a['why']}"):
             return [f"left {name}: card changed while judging; retry from current situation"]
         if v["choice"] == FORK[-1]:
