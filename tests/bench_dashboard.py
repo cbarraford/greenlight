@@ -8,6 +8,7 @@ Use --thumb-kib to include saved verification evidence (one synthetic payload pe
 Use --native to include real Git worktree discovery across four isolated repositories.
 Combine --native --panes to include an idle shell in every linked worktree.
 Combine --native --detail to build page facts with local Git history and a stub forge.
+Use --chief to measure a fresh chat's board note from an existing snapshot, without a model.
 """
 import argparse
 from collections import Counter
@@ -89,7 +90,38 @@ def operation_counts(dash, refresh):
     return dict(counts)
 
 
+def _sample(dash, args, refresh):
+    samples = []
+    for _ in range(args.runs + 1):
+        start = time.perf_counter()
+        refresh()
+        samples.append(round(1000 * (time.perf_counter() - start), 2))
+    counts = operation_counts(dash, refresh)
+    warm = sorted(samples[1:])
+    return {**vars(args), "cold_ms": samples[0], "warm_ms": {"p50": statistics.median(warm), "max": max(warm),
+            **{f"p{p}": warm[math.ceil(len(warm) * p / 100) - 1] for p in (95, 99)}},
+            "warm_counts": counts}
+
+
+def _measure_chief(dash, args):
+    import chat
+
+    count = args.rows
+    board = "\n".join(f"- workspace-{i:04} (#{i+1}, octo/app): review · on me · waiting for #22" for i in range(count))
+    allow = dash.BoardAllow({f"workspace-{i:04}": ("github", "octo/app", f"#{i+1}", "head") for i in range(count)})
+    name, ref = f"workspace-{count-1:04}", f"#{max(1, count-3)}"
+
+    def prepare():
+        seen = {"key": "sample", "board": None, "lines": {}, "context": {}}
+        note = chat.board_note(f"Inspect {name} and {ref}", "sample", seen, (board, allow))
+        assert f"- {name} (" in note and f"({ref}," in note
+
+    return _sample(dash, args, prepare)
+
+
 def measure(dash, args):
+    if args.chief:
+        return _measure_chief(dash, args)
     live = seed(dash, args.rows, args.unresolved, populated=args.populated, thumb_kib=args.thumb_kib, native=args.native)
     state = dash._stream_state()
 
@@ -108,7 +140,6 @@ def measure(dash, args):
             assert all(p["mr"]["verify"]["thumbs"] for p in frame["pucks"])
         return json.dumps(dash._encode_delta_frame(frame, state, with_trees=True))
 
-    samples = []
     with ExitStack() as stack:
         stack.enter_context(patch.multiple(dash, ades=lambda: ["native"], host_metrics_now=lambda: None,
                                            mark_external=lambda rows: None))
@@ -124,15 +155,7 @@ def measure(dash, args):
             stack.enter_context(patch.object(dash.greenlight, "verify_status", lambda *args: None))
         else:
             stack.enter_context(patch.object(dash, "live_agents", lambda **kw: live))
-        for _ in range(args.runs + 1):
-            start = time.perf_counter()
-            refresh()
-            samples.append(round(1000 * (time.perf_counter() - start), 2))
-        counts = operation_counts(dash, refresh)
-    warm = sorted(samples[1:])
-    return {**vars(args), "cold_ms": samples[0], "warm_ms": {"p50": statistics.median(warm), "max": max(warm),
-            **{f"p{p}": warm[math.ceil(len(warm) * p / 100) - 1] for p in (95, 99)}},
-            "warm_counts": counts}
+        return _sample(dash, args, refresh)
 
 
 if __name__ == "__main__":
@@ -145,9 +168,12 @@ if __name__ == "__main__":
     parser.add_argument("--populated", action="store_true", help="seed saved cards and lifecycle data")
     parser.add_argument("--thumb-kib", type=int, default=0, help="size of the verification thumbnail in KiB (0-512)")
     parser.add_argument("--detail", action="store_true", help="just the full puck lookup used by page facts and suggestions")
+    parser.add_argument("--chief", action="store_true", help="prepare a chat board note from the supplied rows")
     opts = parser.parse_args()
     if opts.rows < 1 or opts.runs < 1:
         parser.error("rows and runs must be positive")
+    if opts.chief and any((opts.native, opts.panes, opts.populated, opts.detail, opts.thumb_kib, opts.unresolved)):
+        parser.error("--chief accepts only --rows and --runs")
     if opts.native and opts.unresolved:
         parser.error("--native requires real repositories")
     if opts.panes and not opts.native:
@@ -160,6 +186,7 @@ if __name__ == "__main__":
             if key.startswith("GIT_"):
                 del os.environ[key]
         os.environ.update(GIT_CONFIG_NOSYSTEM="1", XDG_CONFIG_HOME=home)
+        os.environ.pop("GREENLIGHT_ONLY", None)
         os.environ.update(GREENLIGHT_HOME=home, HOME=home, GREENLIGHT_ME="octo", GREENLIGHT_ADE="native",
                           GREENLIGHT_TMUX_SOCKET=f"gl-test-{os.getpid()}", GREENLIGHT_USAGE="off")
         (Path(home) / "imported.json").write_text("{}")

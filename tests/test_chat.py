@@ -30,6 +30,63 @@ def test_focus_prioritizes_exact_request_over_action_mentions():
     assert actual in focused and sum("waiting on #42" in line for line in focused.splitlines()) < 20
 
 
+def test_focus_checks_boundaries_only_for_possible_names(monkeypatch):
+    from unittest.mock import patch
+
+    monkeypatch.setattr(chat, "chat_config", dict)
+    board = [f"- work-{i:04} (no MR, octo/app): pending #33" for i in range(1000)]
+    board += ["- Área[1] (no MR, octo/app): ready", "- ref ([#3](https://example.test/3), app): ready",
+              "- nested (no MR, app): waiting on ##3, x#3 or #31", "- waiting (no MR, app): blocked by #3"]
+    with patch.object(chat.re, "escape", wraps=chat.re.escape) as escape:
+        result = chat.focus("\n".join(board), "Ask about ÁREA[1], work-0998-extra and #3", hits={"work-0999"})
+        assert escape.call_count <= 2
+    names = [chat.board_name(line) for line in result.splitlines() if line.startswith("- ")]
+    assert names == [f"work-{i:04}" for i in range(6)] + ["work-0999", "Área[1]", "ref", "waiting"]
+
+
+def test_board_focus_skips_card_only_search_when_all_rows_are_shown(gl_home, monkeypatch):
+    import ws_state
+
+    searches = []
+    monkeypatch.setattr(ws_state, "top", lambda *args, **kw: searches.append(kw.get("kinds", "all")) or [])
+    config = {}
+    monkeypatch.setattr(chat, "chat_config", lambda: config)
+    rows = [f"- row-{i} (no MR, repo): review" for i in range(13)]
+
+    def prepare(lines):
+        seen = {"key": "x", "board": None, "lines": {}, "context": {}}
+        return chat.board_note("status", "x", seen, ("\n".join(lines), {}))
+
+    assert rows[11] in prepare(rows[:12])
+    assert searches == ["all"]
+    searches.clear()
+    assert rows[-1] not in prepare(rows)
+    assert searches == [("card",), "all"]
+    searches.clear()
+    config["chat_context"] = "board"
+    assert rows[-1] in prepare(rows)
+    assert searches == []
+
+
+def test_board_reports_remaining_head_changes_on_later_turns(gl_home, monkeypatch):
+    import dash
+    import ws_state
+
+    monkeypatch.setattr(ws_state, "top", lambda *a, **kw: [])
+    names = [f"row-{i:02}" for i in range(15)]
+    board = "\n".join(f"- {name} (#{i+1}, repo): review" for i, name in enumerate(names))
+    seen = {"key": "x", "board": None, "lines": {}, "context": {}}
+
+    def send(head):
+        allow = dash.BoardAllow({name: ("github", "repo", f"#{i+1}", head) for i, name in enumerate(names)})
+        return chat.board_note("status", "x", seen, (board, allow))
+
+    assert "head update" not in send("a")
+    assert ", ".join(names[:10]) + "." in send("b")
+    assert ", ".join(names[10:]) + "." in send("b")
+    assert send("b") == ""
+
+
 def test_board_announces_head_change_even_when_line_is_unchanged(monkeypatch):
     import dash, ws_state
     monkeypatch.setattr(ws_state, "top", lambda *a, **kw: [])

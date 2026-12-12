@@ -330,36 +330,72 @@ def chat_config():
         return {}
 
 
+_BOARD_ROW = re.compile(r"(- (.+?) \((?:\[[#!]\d+\]\(.+?\)|[#!]\d+|no MR), .+?\)): ")
+_BOARD_REF = re.compile(r"- .+? \((?:\[([#!]\d+)\]\(.+?\)|([#!]\d+)|no MR), ")
+_MENTION = re.compile(r"(?<![\w#!])[#!]\d+")
+
+
 def board_name(line):
-    m = re.match(r"- (.+?) \((?:\[[#!]\d+\]\(.+?\)|[#!]\d+|no MR), .+?\): ", line)
-    return m[1] if m else None
+    m = _BOARD_ROW.match(line)
+    return m[2] if m else None
 
 
-def focus(board, query, hits=()):
-    """A long board cut to its top BOARD_NEEDS lines (the board sorts what needs the user first), the lines the message
-    names (a workspace, an MR ref) and the workspaces of the cards picked for it, and a count of the rest. Short boards whole."""
+def _board_card_names(query, allow):
+    """Only a board that needs trimming needs a separate card-only search."""
+    try:
+        import ws_state
+        cards = ws_state.top(query, context_k(), kinds=("card",), allow=allow)
+        return {h.get("display_name") or h["name"].split("@id-")[0] for h in cards}
+    except Exception:  # The board still works while the card index is unavailable.
+        return set()
+
+
+def _focus_matches(rows, query, hits):
+    """Yield candidate positions in priority order. A workspace's own MR beats a mention in an action."""
+    query = query.lower()
+    names = [board_name(line) for line in rows]
+    for i, name in enumerate(names):
+        # Most names never occur. Only check word boundaries for actual substrings.
+        if name and (word := name.lower()) in query and re.search(rf"(?<![\w-]){re.escape(word)}(?![\w-])", query):
+            yield i
+    for i, name in enumerate(names):
+        if name in hits:
+            yield i
+    refs = set(re.findall(r"[#!]\d+", query))
+    if not refs:
+        return
+    for i, line in enumerate(rows):
+        match = _BOARD_REF.match(line)
+        if match and (match[1] or match[2]) in refs:
+            yield i
+    for i, line in enumerate(rows):
+        if any(m[0] in refs for m in _MENTION.finditer(line)):
+            yield i
+
+
+def focus(board, query, hits=(), *, allow=None):
+    """Keep priority work, named rows, card matches and request references in board order.
+
+    Pass hits=None to search the window's eligible cards only if trimming is necessary.
+    """
     lines = board.splitlines()
-    tail = [l for l in lines if l.startswith("(") and l.endswith("finished)")]
-    rows = [l for l in lines if l not in tail]
+    tail = [line for line in lines if line.startswith("(") and line.endswith("finished)")]
+    rows = [line for line in lines if line not in tail]
     if len(rows) <= BOARD_FULL or chat_config().get("chat_context") == "board":
         return board
-    q = query.lower()
-    refs = re.findall(r"[#!]\d+", q)
-    named = lambda l: bool(board_name(l)) and re.search(rf"(?<![\w-]){re.escape(board_name(l).lower())}(?![\w-])", q)
-    reference = lambda l: (m[1] or m[2] if (m := re.match(r"- .+? \((?:\[([#!]\d+)\]\(.+?\)|([#!]\d+)|no MR), ", l)) else None)
-    exact_ref = lambda l: reference(l) in refs
-    referenced = lambda l: any(re.search(rf"(?<![\w#!]){re.escape(x)}(?!\d)", l) for x in refs)  # "#3" isn't "#33"
-    keep = set(range(min(BOARD_NEEDS, len(rows))))
-    for matches in (lambda l: named(l), lambda l: board_name(l) in hits, exact_ref, referenced):
-        for i, line in enumerate(rows):
-            if len(keep) >= BOARD_FOCUS_MAX:
-                break
-            if i not in keep and matches(line):
-                keep.add(i)
-    shown = [l for i, l in enumerate(rows) if i in keep]
+    if hits is None:
+        hits = _board_card_names(query, allow)
+    keep = set(range(BOARD_NEEDS))
+    for i in _focus_matches(rows[BOARD_NEEDS:], query, hits):
+        keep.add(i + BOARD_NEEDS)
+        if len(keep) >= BOARD_FOCUS_MAX:
+            break
+    shown = [line for i, line in enumerate(rows) if i in keep]
     more = len(rows) - len(shown)
-    every = " (`--all`: past this window)" if os.environ.get("GREENLIGHT_ONLY") else ""
-    return "\n".join(shown + [f"({more} more unfinished: `python3 {SCRIPTS}/dash.py board` prints them all{every})"] * bool(more) + tail)
+    if more:
+        every = " (`--all`: past this window)" if os.environ.get("GREENLIGHT_ONLY") else ""
+        shown.append(f"({more} more unfinished: `python3 {SCRIPTS}/dash.py board` prints them all{every})")
+    return "\n".join(shown + tail)
 
 
 SEEN = "seen.json"  # what the session in use has been sent: {"key": "<engine>:<sid>", "board", "lines", "context"}
@@ -530,95 +566,111 @@ def _board_header(seen, digest, scanned, scope, is_initial, observed=None):
     return f"BOARD (updated lines; last full scan{when}{sample}):" if scan_when else f"BOARD (updated lines{sample}):"
 
 
+def _head_notice(allow, seen):
+    """Report up to ten changed heads. Keep the rest pending for the next message."""
+    previous = seen.get("heads") or {}
+    heads = {name: identity[3] for name, identity in (allow or {}).items()
+             if isinstance(identity, tuple) and len(identity) > 3 and identity[3]}
+    changed = [name for name, sha in heads.items() if previous.get(name) not in (None, sha)]
+    seen["heads"] = heads | {name: previous[name] for name in changed[10:]}
+    if not changed:
+        return ""
+    return ("BOARD head update: " + ", ".join(changed[:10])
+            + ". Earlier head-specific approvals and card facts may be stale; verify this commit again.\n\n")
+
+
+def _board_prefix(line):
+    match = _BOARD_ROW.match(line)
+    return match[1] if match else line
+
+
+def _by_workspace(lines):
+    """Match updates by the identity before the first status delimiter. Names alone can collide."""
+    grouped: dict[str, list[str]] = {}
+    for line in lines:
+        grouped.setdefault(_board_prefix(line), []).append(line)
+    return grouped
+
+
+def _reconcile_board_lines(previous, current, focused, shown):
+    """Explain changed and removed rows the session saw, even when they are outside the new focus."""
+    import ws_state
+
+    missing = [line for line in previous if line not in current]
+    if not missing:
+        return ""
+    old, new = _by_workspace(missing), _by_workspace(current)
+    changed = [(lines[0], new[key][0]) for key, lines in old.items()
+               if len(lines) == len(new.get(key, [])) == 1][:20]
+    note = ""
+    for before, after in changed:
+        del previous[before]
+        if after not in shown:
+            note += f"BOARD update: {after}\n\n"
+        previous[after] = ws_state.digest(after)
+    removed = [line for line in missing if _board_prefix(line) not in new]
+    if len(removed) > 20:
+        previous.clear()
+        return note + f"BOARD reset (current workspaces in this window):\n{focused or '(no workspaces)'}\n\n"
+    if removed:
+        note += "BOARD update (no longer on this board): " + ", ".join(removed) + "\n\n"
+        for line in removed:
+            del previous[line]
+    return note
+
+
+def _board_changes(full, focused, allow, scope, seen):
+    import ws_state
+
+    lines = full.splitlines()
+    finished = next((int(m[1]) for line in lines if (m := re.fullmatch(r"\((\d+) more finished\)", line))), 0)
+    digest = ws_state.digest(full)
+    scanned = getattr(allow, "scanned", None)
+    initial = seen["board"] is None
+    previous = seen["lines"]
+    shown = [line for line in focused.splitlines() if board_name(line)]
+    body = focused if initial else "\n".join(line for line in shown if previous.get(line) != ws_state.digest(line))
+    note = _head_notice(allow, seen)
+    if body:
+        observed = getattr(allow, "observed", None)
+        note += f"{_board_header(seen, digest, scanned, scope, initial, observed)}\n{body}\n\n"
+        seen["scanned"] = scanned
+    if not initial and seen.get("finished", 0) != finished:
+        note += f"BOARD update: {finished} more finished\n\n"
+    if previous or not initial:
+        current = {line for line in lines if _BOARD_ROW.match(line)}
+        note += _reconcile_board_lines(previous, current, focused, shown)
+        if focused and not current and not initial and seen["board"] != digest:
+            note += f"BOARD update: {focused}\n\n"
+    previous.update((line, ws_state.digest(line)) for line in shown)
+    seen.update(board=digest, finished=finished)
+    return note
+
+
 def board_note(query="", key="", seen=None, snapshot=None):
-    """The BOARD ahead of the user's message, or "" when the session (key: "<engine>:<sid>") already has it (or there's no
-    scan). A long board is focused on the message (focus). The same scan isn't sent again: a later message only adds the
-    lines it's about that the session hasn't seen. CONTEXT cards and notes follow (context_note)."""
+    """Give each session the board lines and context it needs, remembering only what it has seen."""
+    import ws_state
+
     own = seen is None
     seen = seen_load(key) if own else seen
     try:
         import dash
-        b, allow = snapshot if snapshot is not None else dash.board(with_ids=True, quick=True)
-    except Exception:  # ponytail: no scan yet, or it's mid-write: the chat goes on without the board
-        ctx = context_note(query, "", seen)
-        if own:
-            seen_save(seen)
-        return ctx
-    if not b and os.environ.get("GREENLIGHT_ONLY"):
-        b = "(no workspaces in this window)"  # not nothing: the session would go on with the last window's
-    full = b
-    finished = next((int(m[1]) for line in full.splitlines() if (m := re.fullmatch(r"\((\d+) more finished\)", line))), 0)
-    try:
-        import ws_state
-        hits = {h.get("display_name") or h["name"].split("@id-")[0] for h in ws_state.top(query, context_k(), kinds=("card",), allow=allow)} if b else set()
-    except Exception:
-        hits = set()
-    import ws_state
-    projects = getattr(allow, "projects", None) or []  # dash.BoardAllow's, in a window
-    scope_key = ws_state.digest(json.dumps([sorted((allow or {}).keys()), projects])) if os.environ.get("GREENLIGHT_ONLY") else "all"
-    if seen.get("scope") not in (None, scope_key):
-        seen.update(board=None, lines={}, context={}, heads={}, scanned=None)
-    seen["scope"] = scope_key
-    focused = focus(b, query, hits) if b else b
-    digest = ws_state.digest(full)
-    scanned = getattr(allow, "scanned", None)
-    observed = getattr(allow, "observed", None)
-    scope = window_header(projects) if os.environ.get("GREENLIGHT_ONLY") else ""
-    note = ""
-    heads = {name: identity[3] for name, identity in (allow or {}).items() if isinstance(identity, tuple) and len(identity) > 3 and identity[3]}
-    changed_heads = [name for name, sha in heads.items() if (seen.get("heads") or {}).get(name) not in (None, sha)]
-    if changed_heads:
-        note += "BOARD head update: " + ", ".join(changed_heads[:10]) + ". Earlier head-specific approvals and card facts may be stale; verify this commit again.\n\n"
-    previous_heads = seen.get("heads") or {}
-    seen["heads"] = heads | {name: previous_heads[name] for name in changed_heads[10:]}
-    header_sent = False
-    if focused and seen["board"] is None:
-        note += f"{_board_header(seen, digest, scanned, scope, True, observed)}\n{focused}\n\n"
-        header_sent = True
-    elif focused:
-        extra = [l for l in focused.splitlines() if board_name(l) and seen["lines"].get(l) != ws_state.digest(l)]
-        if extra:
-            note += f"{_board_header(seen, digest, scanned, scope, False, observed)}\n" + "\n".join(extra) + "\n\n"
-            header_sent = True
-    if seen["board"] is not None and seen.get("finished", 0) != finished:
-        note += f"BOARD update: {finished} more finished\n\n"
-    seen["finished"] = finished
-    current_keys = {l for l in full.splitlines() if board_name(l)}
-    removed = [k for k in seen["lines"] if k not in current_keys]
-    # A changed status line is an update to the same workspace, not a removal.
-    def prefix(line):
-        m = re.match(r"(- .+? \((?:\[[#!]\d+\]\(.+?\)|[#!]\d+|no MR), .+?\)): ", line)
-        return m[1] if m else line
-    old_by_prefix: dict = {}
-    new_by_prefix: dict = {}
-    for line in removed:
-        old_by_prefix.setdefault(prefix(line), []).append(line)
-    for line in current_keys:
-        new_by_prefix.setdefault(prefix(line), []).append(line)
-    updated = [(old[0], new_by_prefix[key][0]) for key, old in old_by_prefix.items()
-               if len(old) == len(new_by_prefix.get(key, [])) == 1][:20]
-    for old, new in updated:
-        del seen["lines"][old]
-        if new not in focused.splitlines():
-            note += f"BOARD update: {new}\n\n"
-        seen["lines"][new] = ws_state.digest(new)
-    removed = [line for line in removed if line not in {old for old, _ in updated} and prefix(line) not in new_by_prefix]
-    if len(removed) > 20:
-        note += f"BOARD reset (current workspaces in this window):\n{focused or '(no workspaces)'}\n\n"
-        seen["lines"].clear()
-    elif removed:
-        note += "BOARD update (no longer on this board): " + ", ".join(removed[:20]) + (f" and {len(removed)-20} more" if len(removed) > 20 else "") + "\n\n"
-        for k in removed:
-            del seen["lines"][k]
-    if focused and not current_keys and seen["board"] is not None and seen["board"] != digest:
-        note += f"BOARD update: {focused}\n\n"
-    for line in focused.splitlines():
-        if board_name(line):
-            seen["lines"][line] = ws_state.digest(line)
-    seen["board"] = digest
-    if header_sent:
-        seen["scanned"] = scanned
-    note += context_note(query, full, seen, allow)
+        full, allow = snapshot if snapshot is not None else dash.board(with_ids=True, quick=True)
+    except Exception:  # A scan may not exist yet. The chat can still use the context index.
+        note = context_note(query, "", seen)
+    else:
+        scoped = bool(os.environ.get("GREENLIGHT_ONLY"))
+        if not full and scoped:
+            full = "(no workspaces in this window)"
+        projects = getattr(allow, "projects", None) or []
+        scope_key = ws_state.digest(json.dumps([sorted((allow or {}).keys()), projects])) if scoped else "all"
+        if seen.get("scope") not in (None, scope_key):
+            seen.update(board=None, lines={}, context={}, heads={}, scanned=None)
+        seen["scope"] = scope_key
+        scope = window_header(projects) if scoped else ""
+        focused = focus(full, query, hits=None, allow=allow)
+        note = _board_changes(full, focused, allow, scope, seen)
+        note += context_note(query, full, seen, allow)
     if own:
         seen_save(seen)
     return note
