@@ -1098,27 +1098,79 @@ def test_transient_launch_read_gets_one_fresh_scan(recovery, monkeypatch, tmp_pa
     assert not microtick.run_due(now=due + 1, runner=retry)
 
 
-def test_preflight_outage_respects_recheck_limit(recovery, monkeypatch):
-    row, launches, tick = recovery
+@pytest.fixture()
+def queued_tick(recovery, monkeypatch):
+    """Drain through the real tick CLI so its exit status controls queue acknowledgement."""
+    row, _, _ = recovery
+    gen = fullsend.generation(row)
+    clock = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
     monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
+    monkeypatch.setattr(orchestrate, "script", lambda *args: (0, ""))
+    monkeypatch.setattr(orchestrate, "phase_ci", lambda *args, **kwargs: {"ok": True})
+
+    def run(path, timeout, *, generation):
+        assert generation == gen
+        monkeypatch.setattr(sys, "argv", ["orchestrate.py", "tick", "--workspace", path, "--full-send-generation", generation])
+        with pytest.raises(SystemExit) as exit_info:
+            orchestrate.main()
+        return exit_info.value.code
+
+    monkeypatch.setattr(microtick, "run_tick", run)
+    fullsend.wake(row, joined=True)
+
+    def drain(seconds):
+        assert microtick.next_due() == time.time() + seconds
+        clock[0] += seconds
+        return [d["rc"] for d in microtick.run_due()]
+
+    return drain
+
+
+@pytest.mark.parametrize("lookup", ["agents", "links"])
+def test_preflight_outage_respects_recheck_limit(recovery, monkeypatch, queued_tick, lookup):
+    row, launches, tick = recovery
+    reads = []
 
     def offline(*args, **kwargs):
+        reads.append(time.time())
         raise ConnectionError
 
-    def retry(path, timeout):
-        tick(60)
-        return 0
-
     with monkeypatch.context() as outage:
-        outage.setattr(orchestrate, "live_worktree", offline)
-        tick()
+        if lookup == "links":
+            outage.setattr(greenlight, "orca", offline)
+        else:
+            outage.setattr(orchestrate, "live_worktree", offline)
+        assert queued_tick(0) == [0]
         for _ in range(microtick.CHAIN_MAX):
-            assert microtick.next_due() == time.time() + 60
-            assert [d["rc"] for d in microtick.run_due(now=time.time() + 60, runner=retry)] == [0]
+            assert queued_tick(60) == [0]
+        assert tick(0)[0].startswith("dispatch failed on ")  # scheduled scans still report the outage
+    assert set(reads) == {time.time() - 60 * i for i in range(microtick.CHAIN_MAX + 1)}
     assert microtick.next_due() is None
     assert not launches and not ws_state.load(row["card"])["dispatches"]
     tick()  # the ordinary scheduled scan can still resume it
     assert len(launches) == 1
+
+
+@pytest.mark.parametrize("stop", ["disabled", "revoked", "limit"])
+def test_failed_full_send_scan_keeps_generation_and_backoff(recovery, monkeypatch, queued_tick, stop):
+    row, launches, _ = recovery
+    scans = []
+    monkeypatch.setattr(orchestrate, "script", lambda *args: scans.append(args) or (1, ""))
+    assert queued_tick(0) == [1]
+    assert queued_tick(30) == [1]
+    if stop == "disabled":
+        monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: False)
+    elif stop == "revoked":
+        dash.fullsend_op("off", row["card"])
+    if stop == "limit":
+        assert queued_tick(60) == [1]
+        assert queued_tick(120) == [1]
+        assert len(scans) == microtick.MAX_FAILURES
+    else:
+        assert queued_tick(60) == [0]
+        assert len(scans) == 2
+    assert microtick.next_due() is None and not launches
 
 
 @pytest.mark.parametrize("reason", ["permission denied", "invalid agent", "rejected", "usage limit", "login expired"])
@@ -1152,6 +1204,7 @@ def test_quota_fallback_recheck_keeps_private_path_out_of_card(recovery, monkeyp
     result = tick()
     card = ws_state.load(row["card"])
     assert launches == ["claude"] and "could not recheck workspace" in result[0]
+    assert result[0].startswith("dispatch failed on ")
     assert not card["dispatches"] and "private-recheck-path" not in json.dumps([result, card])
 
 

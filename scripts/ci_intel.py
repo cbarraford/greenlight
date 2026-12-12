@@ -908,7 +908,6 @@ def gate(r, card, o=None, now=None):
         return None
     if held := _held(r, ci, o, now):
         return held
-    tried = (card or {}).get("ci_retries") or {}
     reasons = [retryable(j, card.get("touched_files") if card else []) for j in jobs]
     if not jobs or not all(reasons):
         return None
@@ -924,6 +923,10 @@ def gate(r, card, o=None, now=None):
                 "recheck_at": min(rerun.values()) + RETRY_SETTLE}
     keys = {job_ref(j)[1]: retry_key(ci["sha"], j) for j in jobs}
     receipts = ((card or {}).get("ci_receipts") or {})
+    left = [(j, why) for j, why in left if not ((rec := receipts.get(jid := job_ref(j)[1]))
+            and rec.get("key") == keys[jid] and rec.get("status") == "superseded")]
+    if not left:
+        return None
     # A sibling may be awaiting confirmation or have spent its allowance. Resume only known unsent writes.
     resume = [(j, why) for j, why in left if (rec := receipts.get(jid := job_ref(j)[1]))
               and rec.get("key") == keys[jid] and rec.get("status") in ("queued", "unsent")]
@@ -932,17 +935,20 @@ def gate(r, card, o=None, now=None):
         fresh = {keys[jid] for j, _ in resume if receipts[jid := job_ref(j)[1]].get("credit") != keys[jid]}
         resume.extend((j, why) for j, why in left if keys[jid := job_ref(j)[1]] in fresh
                       and (receipts.get(jid) or {}).get("key") != keys[jid])
-        jobs, reasons = [j for j, _ in resume], [why for _, why in resume]
-        keys = {job_ref(j)[1]: retry_key(ci["sha"], j) for j in jobs}
+        left = resume
+    jobs, reasons = [j for j, _ in left], [why for _, why in left]
+    keys = {job_ref(j)[1]: retry_key(ci["sha"], j) for j in jobs}
     uncertain = [t["ts"] for jid, k in keys.items() if (t := receipts.get(jid)) and t["key"] == k
                  and t["status"] in ("reserved", "unknown")]
     if uncertain:
         until = max(uncertain) + RETRY_SETTLE
         return ({"do": "skip", "why": "waiting for the forge to confirm a CI retry", "recheck_at": until}
                 if now < until else None)  # still unknown: an agent can investigate, never re-issue the same write
-    if any(tried.get(k, 0) >= o["retry_cap"] for k in ws_state.ci_retry_costs(card or {}, keys)):
+    if not ws_state.ci_budget_available(card or {}, ws_state.ci_retry_costs(card or {}, keys), o["retry_cap"]):
         return None  # retried already at this commit: an agent looks at it now
-    return {"do": "ci_retry", "sha": ci["sha"], "why": "; ".join(dict.fromkeys(reasons)),
+    observed = {jid: rec.get("batch") for jid, rec in receipts.items()
+                if rec.get("key") in keys.values() and rec.get("status") in ("queued", "unsent")}
+    return {"do": "ci_retry", "sha": ci["sha"], "why": "; ".join(dict.fromkeys(reasons)), "observed": observed,
             "jobs": [{k: j.get(k) for k in ("name", "id", "url", "stage", "sig")} for j in jobs]}
 
 

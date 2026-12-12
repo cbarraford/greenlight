@@ -912,8 +912,17 @@ def _failed_preflight_read(r, exc):
     """A failed read never authorizes a launch. Recheck transient failures on the bounded queue without copying argv."""
     if (isinstance(exc, (TimeoutError, ConnectionError, subprocess.TimeoutExpired, greenlight.SlotBusy))
             or getattr(exc, "_gl_class", None) in greenlight.RETRYABLE_FORGE_CLASSES):
+        if r.get("_workspace_tick") and r.get("_fs_generation"):
+            # This action's bounded recheck owns the retry, even when the chain is exhausted.
+            r["_preflight_deferred"] = True
         fullsend.wake(r, time.time() + 60)
     return type(exc).__name__
+
+
+def _dispatch_failure(r, name, reason):
+    """A deferred read must not also trigger the failed-scan backoff via tick's exit code."""
+    status = "left" if r.get("_preflight_deferred") else "dispatch failed on"
+    return [f"{status} {name}: {reason}"]
 
 
 def _launch_rejected(err):
@@ -2812,7 +2821,7 @@ def _check_dispatch_mr_fresh(r, name, current):
             try:
                 current = current_mr_state(r)
             except Exception as e:
-                return [f"dispatch failed on {name}: couldn't re-read MR state: {_failed_preflight_read(r, e)}"]
+                return _dispatch_failure(r, name, f"couldn't re-read MR state: {_failed_preflight_read(r, e)}")
         if current != scanned_mr_state(r):
             return [f"left {name}: MR head or lifecycle step changed since scan; dispatch needs a fresh plan"]
         return None
@@ -2821,7 +2830,7 @@ def _check_dispatch_mr_fresh(r, name, current):
             if branch_has_open_mr(r):
                 return [f"left {name}: a new MR opened since scan; dispatch needs a fresh plan"]
         except Exception as e:
-            return [f"dispatch failed on {name}: couldn't recheck branch MR: {_failed_preflight_read(r, e)}"]
+            return _dispatch_failure(r, name, f"couldn't recheck branch MR: {_failed_preflight_read(r, e)}")
     return None
 
 
@@ -2837,7 +2846,7 @@ def _check_dispatch_mr_and_peers(r, name, a, live, v, current, peers):
         try:
             other = live_worktree(peer)
         except Exception as e:
-            return None, [f"dispatch failed on {name}: couldn't recheck another workspace: {_failed_preflight_read(r, e)}"]
+            return None, _dispatch_failure(r, name, f"couldn't recheck another workspace: {_failed_preflight_read(r, e)}")
         if other is None or any(x.get("state") in ("working", "waiting") for x in other.get("agents") or []):
             return None, [f"left {name}: another workspace has an active agent for this MR"]
         peer_card = ws_state.load(peer["card"])
@@ -2857,7 +2866,7 @@ def _check_dispatch_newly_linked(r, name, live):
     try:
         current_worktrees = greenlight.orca("worktree", "ps", "--limit", "10000")["worktrees"]
     except Exception as e:
-        return [f"dispatch failed on {name}: couldn't recheck linked workspaces: {_failed_preflight_read(r, e)}"]
+        return _dispatch_failure(r, name, f"couldn't recheck linked workspaces: {_failed_preflight_read(r, e)}")
     link_field = "linkedPR" if r.get("forge") == "github" else "linkedGitLabMR"
     projects_by_repo = None
     for w in current_worktrees:
@@ -2870,7 +2879,7 @@ def _check_dispatch_newly_linked(r, name, live):
             missing_err=f"left {name}: couldn't identify linked repository",
         )
         if err:
-            return [f"dispatch failed on {name}: {err}" if err.startswith("couldn't") else err]
+            return _dispatch_failure(r, name, err) if err.startswith("couldn't") else [err]
         if matched and any(x.get("state") in ("working", "waiting") for x in w.get("agents") or []):
             return [f"left {name}: a newly linked workspace has an active agent for this MR"]
     return None
@@ -2970,7 +2979,7 @@ def _preflight_dispatch(r, name, v, snapshot, rate_limit_handoff):
     try:
         live = live_worktree(r, snapshot) if v and v.get("choice") == FORK[-1] else live_worktree(r)
     except Exception as e:
-        return None, None, [f"dispatch failed on {name}: couldn't re-read active agents: {_failed_preflight_read(r, e)}"]
+        return None, None, _dispatch_failure(r, name, f"couldn't re-read active agents: {_failed_preflight_read(r, e)}")
     if live is None:
         return None, None, [f"dispatch failed on {name}: workspace gone since scan"]
     if branch_changed(r, live) or link_changed(r, live):
@@ -3044,7 +3053,7 @@ def _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, r
     try:
         latest = live_worktree(r)
     except Exception as e:
-        return [f"dispatch failed on {name}: couldn't re-read goal before launch: {_failed_preflight_read(r, e)}"]
+        return _dispatch_failure(r, name, f"couldn't re-read goal before launch: {_failed_preflight_read(r, e)}")
     if (latest is None or branch_changed(r, latest) or link_changed(r, latest)
             or (latest.get("comment") or "").strip() != (r.get("comment") or "").strip()):
         return [f"left {name}: workspace goal or link changed before launch"]
@@ -3068,7 +3077,7 @@ def _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, r
         fullsend.wake(r, time.time() + 120)
     with contextlib.suppress(SystemExit):
         ws_state.update(key, if_situation=assignment, failed=f"launch failed: {err[:200]}")
-    return [f"dispatch failed on {name}: {err[:150]}"]
+    return _dispatch_failure(launch_row, name, err[:150])
 
 
 def act_one(r, name, a, cards, snapshot=None, peers=()):
@@ -3141,7 +3150,9 @@ def _act_ci_retry(r, name, a):
     if not jobs or None in jobs:
         return [f"left {name}: a failed job has no retryable id"]
     keys = {jid: ci_intel.retry_key(a["sha"], j) for jid, j in jobs.items()}
-    charged = ws_state.record_ci_retry(key, jobs=keys, cap=o["retry_cap"])
+    slots = {jid: hashlib.sha256(json.dumps([j.get("stage") or "", j.get("name")]).encode()).hexdigest()[:16]
+             for jid, j in jobs.items()}
+    charged = ws_state.record_ci_retry(key, jobs=keys, cap=o["retry_cap"], slots=slots, observed=a.get("observed"))
     if charged is None:
         return [f"left {name}: CI auto-retry cap ({o['retry_cap']}) reached at {a['sha'][:8]}"]
     done: list[str] = []
@@ -3277,6 +3288,8 @@ def _scan_tick(out, workspace, generation):
         rows = [r for r in rows if fullsend.generation(r) == generation]
         for row in rows:
             row["_fs_generation"] = generation
+    for row in rows:
+        row["_workspace_tick"] = bool(workspace)
     if workspace and not rows:
         out["skipped"] = "workspace not in the scan"
         diag.event("phase", phase="target", ok=True, n=0)

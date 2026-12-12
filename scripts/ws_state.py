@@ -329,7 +329,8 @@ def update(name, **kw):
         return c
 
 
-CI_RETRY_CAP = 30  # (sha, job) retry counters kept on a card
+CI_RETRY_CAP = 80  # room for two full 40-job scans, including groups seen in earlier waves
+CI_RECEIPT_CAP = 300
 CI_RERUN_KEEP = 3600  # s a re-run job id stays on the card: a prune limit only, must cover ci_intel.RETRY_SETTLE
 
 
@@ -351,26 +352,75 @@ def ci_retry_costs(card, jobs):
     return {k for jid, k in jobs.items() if (receipts.get(jid) or {}).get("credit") != k}
 
 
-def record_ci_retry(name, keys=(), *, jobs=None, cap=1):
+def ci_budget_available(card, keys, cap):
+    """Check at planning, queueing and reservation. An old receipt can outlive its exact count."""
+    if not keys:
+        return True
+    tried = card.get("ci_retries") or {}
+    if any(tried.get(k, 0) >= cap for k in keys):
+        return False
+    missing = keys - tried.keys()
+    if any(rec.get("key") in missing and (rec.get("credit") or rec.get("status") not in ("queued", "unsent", "superseded"))
+           for rec in (card.get("ci_receipts") or {}).values()):
+        return False  # the charge is known, but even a second allowance might already have been spent
+    heads = {k.partition(":")[0] for k in keys}
+    return len(missing) + sum(k.partition(":")[0] in heads for k in tried) <= CI_RETRY_CAP
+
+
+def _ci_batches(receipts, jobs):
+    """A subset can finish its original shards. Replacement IDs start a separate group."""
+    groups: dict[str, set[str | None]] = {}
+    for jid, key in jobs.items():
+        rec = receipts.get(jid) or {}
+        batch = rec.get("batch") if rec.get("key") == key and rec.get("status") in ("queued", "unsent") else None
+        groups.setdefault(key, set()).add(batch)
+    return {k: (next(iter(ids)) if len(ids) == 1 and None not in ids else uuid.uuid4().hex)
+            for k, ids in groups.items()}
+
+
+def _retire_replaced_shards(receipts, jobs, slots, observed):
+    """Only a new ID can replace a shard, and only one the plan saw before taking the lock."""
+    incoming = {(key, slots[jid]) for jid, key in jobs.items() if (receipts.get(jid) or {}).get("key") != key}
+    groups = {key for key, _ in incoming}
+    for jid, rec in receipts.items():
+        if jid in jobs or rec.get("status") not in ("queued", "unsent"):
+            continue
+        key = rec.get("key")
+        if key not in groups or (rec.get("slot") and (key, rec["slot"]) not in incoming):
+            continue
+        # Legacy cards lack the full shard name. Retire conservatively within that group.
+        if jid not in observed or observed[jid] != rec.get("batch"):
+            return False
+        rec["status"] = "superseded"
+        rec.pop("credit", None)
+    return True
+
+
+def record_ci_retry(name, keys=(), *, jobs=None, cap=1, slots=None, observed=None):
     """Queue the batch. Only charge each group when its first write starts."""
     with lock():
         c = load(name)
         tried = dict(c.get("ci_retries") or {})
         if jobs:
             keys = ci_retry_costs(c, jobs)
-            if any(tried.get(k, 0) >= cap for k in keys):
+            if not ci_budget_available(c, keys, cap):
                 return None
             receipts = c.setdefault("ci_receipts", {})
-            if any((rec := receipts.get(jid)) and rec.get("key") == k and rec.get("status") in ("reserved", "unknown")
+            if any((rec := receipts.get(jid)) and rec.get("key") == k and rec.get("status") in ("reserved", "unknown", "superseded")
                    for jid, k in jobs.items()):
                 return None  # a stale plan may not repeat a write with no confirmed outcome, even with cap=2
+            if slots and not _retire_replaced_shards(receipts, jobs, slots, observed or {}):
+                return None
+            batches = _ci_batches(receipts, jobs)
             for jid, k in jobs.items():
                 receipts.pop(jid, None)
-                receipts[jid] = {"status": "queued", "ts": int(time.time()), "key": k}
+                receipts[jid] = {"status": "queued", "ts": int(time.time()), "key": k, "batch": batches[k]}
+                if slots:
+                    receipts[jid]["slot"] = slots[jid]
                 if k not in keys:
                     receipts[jid]["credit"] = k  # remaining shard of a previously charged group
             keys = ()
-            c["ci_receipts"] = dict(list(receipts.items())[-CI_RETRY_CAP * 10:])
+            c["ci_receipts"] = dict(list(receipts.items())[-CI_RECEIPT_CAP:])
         for k in keys:
             tried[k] = tried.pop(k, 0) + 1  # re-inserted last: the newest stay when the cap trims
         c["ci_retries"] = dict(list(tried.items())[-CI_RETRY_CAP:])
@@ -396,13 +446,14 @@ def start_ci_job(name, jid, jobs, charged, cap):
             return False
         if rec.get("credit") != key:
             tried = c["ci_retries"]
-            if tried.get(key, 0) >= cap:
+            if not ci_budget_available(c, {key}, cap):
                 return False
             tried[key] = charged[key] = tried.pop(key, 0) + 1
-            c["ci_retries"] = dict(list(tried.items())[-CI_RETRY_CAP:])
-            for sibling, group in jobs.items():
-                other = receipts.get(sibling) or {}
-                if group == key and other.get("key") == key and other.get("status") in ("queued", "unsent"):
+            if len(tried) > CI_RETRY_CAP:
+                del tried[next(k for k in tried if k.partition(":")[0] != key.partition(":")[0])]
+            for sibling, other in receipts.items():
+                same_batch = rec.get("batch") == other.get("batch") if rec.get("batch") else sibling in jobs
+                if same_batch and other.get("key") == key and other.get("status") in ("queued", "unsent"):
                     other["credit"] = key
         rec.pop("credit", None)
         rec.update(status="reserved", ts=int(time.time()))
@@ -421,8 +472,10 @@ def finish_ci_retry(name, jobs, charged, outcomes, jid):
         rec.update(status=outcomes[jid], ts=now)
         # Refund before the next reservation. A stopped worker may never see that sibling again.
         group = [receipts.get(j) or {} for j, k in jobs.items() if k == key]
+        if rec.get("batch"):
+            group.extend(other for j, other in receipts.items() if j not in jobs and other.get("batch") == rec["batch"])
         refund = (key in charged and c["ci_retries"].get(key) == charged[key]
-                  and all(r.get("key") == key and r.get("status") in ("queued", "unsent") for r in group))
+                  and all(r.get("key") == key and r.get("status") in ("queued", "unsent", "superseded") for r in group))
         if refund:
             charged.pop(key)
             c["ci_retries"][key] -= 1

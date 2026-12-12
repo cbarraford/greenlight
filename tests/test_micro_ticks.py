@@ -322,7 +322,6 @@ def test_tick_workspace_targets_one_workspace(gl_home, tmp_path):
     seq, carded, planned, acted = [], [], [], []
     with mock.patch.object(orchestrate, "script", side_effect=lambda n, *args, timeout=0: (seq.append((n, args)), (0, ""))[1]), \
             mock.patch.object(orchestrate, "phase_cards", side_effect=lambda rows: (carded.extend(r["name"] for r in rows), ({}, []))[1]), \
-            mock.patch.object(orchestrate.guardrails, "watchdog", return_value=[]) as watch, \
             mock.patch.object(orchestrate, "phase_me", return_value=[]), \
             mock.patch.object(orchestrate, "plan", side_effect=lambda rows, cards, judge=True: planned.extend(r["name"] for r in rows) or []), \
             mock.patch.object(orchestrate, "act", side_effect=lambda rows, cards, acts: acted.extend(r["name"] for r in rows) or []):
@@ -330,9 +329,26 @@ def test_tick_workspace_targets_one_workspace(gl_home, tmp_path):
     assert [n for n, _ in seq] == ["greenlight.py"]  # no adopt, no cleanup in a micro-tick
     assert seq[0][1] == ("report", "--workspace", b + "/")  # greenlight.py rescans just this one
     assert carded == ["b"] and planned == ["b"]
-    assert watch.call_args.kwargs["full"] is False
     assert acted == ["a", "b"]  # every row stays a peer for merge guards
     assert out["workspace"] and "error" not in out and "cleanup" not in out["phases"]
+
+
+def test_workspace_tick_only_clears_the_observed_idle_timer(gl_home, tmp_path, monkeypatch):
+    waiting = {"step": "ci_green", "owner": "ci", "action": "wait for CI"}
+    a, b = [_row(name, _ws(tmp_path, name), next=waiting) for name in ("a", "b")]
+    (gl_home / "last.json").write_text(json.dumps({"rows": [a, b]}))
+    monkeypatch.setattr(orchestrate, "phase_auth", list)
+    monkeypatch.setattr(orchestrate, "script", lambda *args: (0, ""))
+    monkeypatch.setattr(orchestrate.greenlight, "orca", lambda *args: {"worktrees": []})
+    monkeypatch.setitem(orchestrate.OPTS, "watchdog_minutes", 10)
+    timers = {row["id"]: {"since": 10, "changed": 20} for row in (a, b)}
+    guardrails = orchestrate.guardrails
+    guardrails._save_watch(timers)
+    with mock.patch.object(guardrails, "watchdog", wraps=guardrails.watchdog) as watch:
+        out = orchestrate.tick(workspace=b["path"])
+    assert watch.call_args.kwargs["full"] is False
+    assert out["phases"]["watchdog"] == {"ok": True, "done": []}
+    assert guardrails._load_watch() == {a["id"]: timers[a["id"]]}
 
 
 def test_tick_workspace_that_finished_runs_cleanup(gl_home, tmp_path):
