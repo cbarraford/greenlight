@@ -2948,7 +2948,8 @@ function renderPreview(o){
 
 // the sidebar: Local, then each project's workspaces (from every installed ADE), each with its open terminals under it
 const wsInfo = ws => treesByPath.get(ws);
-const branchKey = w => w.project + "\0" + w.branch;
+// For non-native rows _runHost identifies the reporter, not the checkout's host.
+const branchKey = w => w.nativeHost !== false && w._runHost && w.project && w.branch ? w.project + "\0" + w.branch : null;
 const sharedBranches = new Set();
 const HOST = q.get("host") || "local";  // GREENLIGHT_HOST: shells (and the home group) live there, over ssh
 // the Hosts rows: "" is GREENLIGHT_HOST's home (where workspaces live), "@name" another host's home (~/.ssh/config, from the app)
@@ -3348,7 +3349,7 @@ function renderSide(){
     r.append(l1);
     if (w?.branch || w?.mr) {
       const meta = el("span", "l2", `<span class="br">${w.branch ? g16(G.branch) + `<span>${esc(w.branch)}</span>` : ""}</span><span class="chips">${w.mr ? chips(w.mr, w) : ""}</span>`);
-      if (w._runHost && sharedBranches.has(branchKey(w))) {
+      if (sharedBranches.has(branchKey(w))) {
         const local = w._runHost === "local", name = local ? "Mac" : w._runHost;
         const host = el("span", "ws-host", g16(local ? "laptop" : "server") + `<span>${esc(name)}</span>`);
         host.title = name; meta.prepend(host);
@@ -5010,8 +5011,8 @@ window.term = {
     const firstHost = new Map();
     for (const w of trees) {
       treesByPath.set(w.path, w);
-      if (!w.project || !w.branch || !w._runHost) continue;
       const key = branchKey(w);
+      if (!key) continue;
       if (!firstHost.has(key)) firstHost.set(key, w._runHost);
       else if (firstHost.get(key) !== w._runHost) sharedBranches.add(key);
     }

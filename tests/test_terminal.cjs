@@ -49,10 +49,15 @@ test("workspace host labels distinguish the same branch across hosts only", asyn
     {...server, branch: "topic", path: "/w/topic"}, {...server, branch: "topic", path: "/w/topic2"}];
   const show = rows => page.evaluate(trees => term.workspaces({trees}), rows);
   const labels = () => page.$$eval("#tree .ws-host", els => els.map(e => [e.closest(".ws").dataset.k, e.textContent]));
-  await show(trees);
+  // A Mac listing may include a remote checkout. Its reporter isn't its host.
+  const remote = {...mac, nativeHost: false, path: "/remote/widgets"};
+  await show([server, remote]);
+  assert.deepEqual(await labels(), []);
+  await show([...trees, remote]);
   assert.deepEqual(await labels(), [["w/w/widgets", "build-server"], ["w/mac/widgets", "Mac"]]);
   await page.evaluate(() => { $("side").style.width = "200px" });
   assert.ok(await page.$$eval("#tree .ws-host", hosts => hosts.every(host =>
+    host.querySelector("span").getBoundingClientRect().width > 0 &&
     host.getBoundingClientRect().right <= host.parentElement.querySelector(".chips").getBoundingClientRect().left)));
   for (const w of [mac, server]) {
     await page.click(`#tree .ws[data-k="w${w.path}"] .ws-host`);
