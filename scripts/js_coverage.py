@@ -5,6 +5,7 @@ Usage:
     python3 scripts/js_coverage.py [--json out.json] [--lcov out.info] [--fail-under 80] [--min-file 75]
 """
 import argparse
+import heapq
 import json
 import os
 import re
@@ -61,50 +62,46 @@ def _is_non_executable_js_line(line: str) -> bool:
     return s in {"{", "}", "};", ");", "]);", "});", "]", "[", "),"}
 
 
-def _line_spans(source: str) -> list[tuple[int, int, str]]:
-    spans: list[tuple[int, int, str]] = []
+def _line_probes(source: str) -> list[tuple[int, int, int]]:
+    """Executable lines as (line index, first nonspace offset, end offset)."""
+    probes = []
     pos = 0
-    for raw in source.splitlines(keepends=True):
-        line_no_nl = raw.rstrip("\r\n")
-        spans.append((pos, pos + len(line_no_nl), line_no_nl))
-        pos += len(raw)
-    return spans
+    for index, raw in enumerate(source.splitlines(keepends=True)):
+        text = raw.rstrip("\r\n")
+        # V8 counts UTF-16 code units. Every non-BMP character shifts all later offsets.
+        end = pos + len(text.encode("utf-16-le", "surrogatepass")) // 2
+        if not _is_non_executable_js_line(text):
+            indent = len(text) - len(text.lstrip())  # whitespace takes one code unit per character
+            probes.append((index, pos + indent, end))
+        pos = end + len(raw) - len(text)
+    return probes
 
 
-def _apply_v8_ranges(source: str, functions: list[dict[str, Any]], hits: dict[int, int], start_line: int) -> None:
-    """Map V8 function byte ranges to 1-based HTML line hit counts using deepest-range precedence."""
-    spans = _line_spans(source)
-    if not spans:
-        return
-    # Flatten all ranges sorted outermost-first (larger span first, smaller/inner overrides outer)
-    flat: list[tuple[int, int, int]] = []
+def _apply_v8_ranges(
+    probes: list[tuple[int, int, int]], functions: list[dict[str, Any]], hits: dict[int, int], start_line: int
+) -> None:
+    """Sweep executable lines once, using the narrowest range covering the whole line."""
+    ranges = []
     for fn in functions:
         for r in fn.get("ranges") or []:
-            s, e, c = int(r.get("startOffset", 0)), int(r.get("endOffset", 0)), int(r.get("count", 0))
-            if e > s:
-                flat.append((s, e, c))
-    flat.sort(key=lambda t: (t[0], -(t[1] - t[0])))
-
-    for idx, (ls, le, text) in enumerate(spans):
-        if _is_non_executable_js_line(text):
-            continue
-        # Find the narrowest range covering the non-whitespace slice of this line
-        lead = len(text) - len(text.lstrip())
-        probe_start = ls + lead
-        probe_end = max(probe_start + 1, le)
-        matched_count: int | None = None
-        best_len = 1 << 60
-        for rs, re_, cnt in flat:
-            if rs <= probe_start and re_ >= probe_end:
-                span_len = re_ - rs
-                if span_len <= best_len:
-                    best_len = span_len
-                    matched_count = cnt
-        if matched_count is None:
-            continue
-        html_line = start_line + idx
-        prev = hits.get(html_line, 0)
-        hits[html_line] = max(prev, matched_count)
+            start, end = int(r.get("startOffset", 0)), int(r.get("endOffset", 0))
+            if end > start:
+                ranges.append((start, end, int(r.get("count", 0))))
+    ranges.sort(key=lambda r: r[0])
+    active: list[tuple[int, int, int, int]] = []
+    cursor = 0
+    for index, first, last in probes:
+        while cursor < len(ranges) and ranges[cursor][0] <= first:
+            start, end, count = ranges[cursor]
+            # Equal widths choose the later start, then the later V8 entry.
+            heapq.heappush(active, (end - start, -cursor, end, count))
+            cursor += 1
+        # Both line boundaries move forward. A short range can never cover a later line.
+        while active and active[0][2] < last:
+            heapq.heappop(active)
+        if active:
+            line = start_line + index
+            hits[line] = max(hits.get(line, 0), active[0][3])
 
 
 def _match_page(url: str) -> str | None:
@@ -118,6 +115,7 @@ def aggregate_v8_coverage(cov_dir: Path, root: Path = ROOT) -> dict[str, Any]:
     """Aggregate raw V8 JSON coverage dumps into per-HTML-file line metrics."""
     page_blocks = {name: extract_inline_scripts(root / "app" / name) for name in HTML_PAGES}
     page_hits: dict[str, dict[int, int]] = {name: {} for name in HTML_PAGES}
+    probes: dict[str, list[tuple[int, int, int]]] = {}
 
     for dump in sorted(cov_dir.glob("v8-*.json")):
         try:
@@ -135,7 +133,9 @@ def aggregate_v8_coverage(cov_dir: Path, root: Path = ROOT) -> dict[str, Any]:
                 if blk["source"] == src or blk["source"].strip() == src.strip():
                     off = blk["source"].find(src)
                     adj = blk["source"][:off].count("\n") if off >= 0 else 0
-                    _apply_v8_ranges(src, entry.get("functions") or [], page_hits[page], blk["start_line"] + adj)
+                    if src not in probes:
+                        probes[src] = _line_probes(src)
+                    _apply_v8_ranges(probes[src], entry.get("functions") or [], page_hits[page], blk["start_line"] + adj)
                     break
 
     files: dict[str, dict[str, Any]] = {}
