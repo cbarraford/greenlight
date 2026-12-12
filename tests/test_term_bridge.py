@@ -335,6 +335,7 @@ def test_term_bridge_multiplex_standby_claim_run_and_cleanup(tmp_path):
     try:
         ready = _read_event(proc)
         assert ready and ready["e"] == "ready" and ready["tmux"] is True
+        assert ready["max_input"] == term_bridge.MAX_INPUT
 
         _send_cmd(proc, {"op": "config", "tmux_opts": ["set -g status off", "set -g mouse on"], "hooks": []})
         _send_cmd(proc, {"op": "ping"})
@@ -1131,3 +1132,40 @@ def test_open_from_a_pane_starts_in_its_live_folder(tmp_path):
 def test_pane_cwd_without_tmux_or_session_is_empty():
     pool = term_bridge.StandbyPool(None, "gl-none", {})
     assert pool.pane_cwd("mc-x") == "" and pool.pane_cwd("") == ""
+
+
+def test_large_paste_paused_reader_and_overflow(monkeypatch):
+    bridge = object.__new__(term_bridge.TermBridge)
+    pane = SimpleNamespace(master_fd=42, pane_id="p", write_buf=bytearray())
+    bridge.panes = {"p": pane}
+    events, written = [], bytearray()
+    monkeypatch.setattr(bridge, "send", events.append)
+    monkeypatch.setattr(bridge, "_update_pane_events", lambda _p: None)
+
+    def enqueue(data):
+        frame = {"id": "p", "d": base64.b64encode(data).decode()}
+        assert len(json.dumps(frame)) < term_bridge.MAX_IN_BUF
+        bridge._handle_in(frame)
+
+    def paused(_fd, _buf):
+        raise BlockingIOError
+
+    def resume(_fd, buf):
+        written.extend(buf[:8191])
+        return min(len(buf), 8191)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "write", paused)
+        paste = b"\x1b[200~" + "界".encode() * 400000 + b"\x1b[201~"
+        enqueue(b"")
+        enqueue(paste)
+        enqueue(b"x")
+        enqueue(paste)
+        assert not events
+        enqueue(b"a" * term_bridge.MAX_INPUT)
+        enqueue(b"b" * (term_bridge.MAX_INPUT + 1))
+        assert events == [{"e": "input_rejected", "id": "p"}] * 2
+        patch.setattr(os, "write", resume)
+        bridge._flush_pane_write(pane)
+    assert not pane.write_buf
+    assert written == paste + b"x" + paste

@@ -1011,9 +1011,15 @@ const store = (k, v) => { try { return v === undefined ? localStorage.getItem(k)
 let px = +(store("termSize") || size || 15);
 let FONT = font;  // the code font (Ghostty's, else Settings'): term.font changes it in every open terminal
 const fontStack = () => `"${FONT || "SF Mono"}", "Symbols Nerd Font", "Hack Nerd Font", "MesloLGS Nerd Font", "MesloLGS NF", Menlo, monospace`;
+function fitFont(p){
+  p.fit.fit();
+  // FitAddon ignores changes for 50 ms after a resize, even a new font metric.
+  clearTimeout(p.fontFit);
+  p.fontFit = setTimeout(() => { if (panes.get(p.id) === p) p.fit.fit() }, 80);
+}
 function zoom(n){
   px = Math.max(8, Math.min(32, n)); store("termSize", px); footFitW = -1;
-  panes.forEach(p => { p.t.options.fontSize = px; p.fit.fit() });
+  panes.forEach(p => { p.t.options.fontSize = px; fitFont(p) });
 }
 
 // Block elements (U+2580–259F: █ ▌ ▄ ░▒▓ …) are drawn here, as Orca and Ghostty draw them: ghostty-web leaves them to the font,
@@ -1069,7 +1075,9 @@ function newPane(tab, cmd, session = sid(), from){  // from: the pane whose live
   const t = new GhosttyWeb.Terminal({fontSize: px,
     // non-Mono Nerd Fonts: their icons are full-size like Orca's; the Mono variants squeeze each icon into one cell
     fontFamily: fontStack(),
-    cursorBlink: true, scrollback: 10000, theme: theme()});
+    // This WASM build budgets bytes in pages, allocated as output arrives.
+    // 24 MiB retains over 10k rows at 160 columns. tmux keeps its own history.
+    cursorBlink: true, scrollback: 24 * 1024 * 1024, theme: theme()});
   // ghostty-web's focus() focuses again on a 0 ms timer; that retry mustn't take focus back from whatever took it since (⌘J's input, Find…); a host that couldn't take it yet still gets it
   t.focus = () => { if (!t.element) return; t.element.focus(); const was = document.activeElement; setTimeout(() => { if ([was, document.body].includes(document.activeElement)) t.element?.focus() }) };
   const fit = new GhosttyWeb.FitAddon();
@@ -1081,12 +1089,19 @@ function newPane(tab, cmd, session = sid(), from){  // from: the pane whose live
   return {p, mount(){
     t.open(host); ownBlocks(t); edgeScroll(t); dragCursor(p); fit.fit(); fit.observeResize(); idleOffscreen(p, host); if (tab.r.hidden) drawLoop(p, false);  // the app's split into a tab not on screen
     t.attachCustomKeyEventHandler(e => { const s = e.metaKey || e.isComposing ? null : ghostKey(t, e); if (s) t.input(s, true); return typeof s === "string" });
+    const sm = t.selectionManager, selected = sm.hasSelection.bind(sm);
+    // A mouse press alone is empty, but Find can select exactly one cell.
+    sm.hasSelection = () => !!(sm.selectionStart && sm.selectionEnd?.find) || selected();
+    const selectionText = sm.getSelection.bind(sm);
+    sm.getSelection = () => sm.selectionStart && sm.selectionEnd?.find
+      ? findSelection(t, sm.selectionStart, sm.selectionEnd) : selectionText();
+    directMouse(p, host);
     t.attachCustomWheelEventHandler(e => wheel(p, e));
     host.addEventListener("mousemove", e => { clearTimeout(p.lnkT); p.lnkT = setTimeout(() => linkHover(p, e), 40) });  // after ghostty-web's own 16ms-throttled hover
     host.addEventListener("mouseleave", lnkHide);
     host.addEventListener("mousedown", e => tmuxDrag(p, e));
     host.addEventListener("click", e => {
-      if (e.button !== 0 || e.ctrlKey || t.hasSelection() || p.dragged) return;
+      if (e.button !== 0 || e.ctrlKey || t.hasSelection() || p.dragged || (!e.metaKey && appMouse(p))) return;
       const l = t.currentHoveredLink;  // a plain click opens web URLs; ⌘-click is ghostty-web's own
       if (l && !e.metaKey) return post({cmd: "url", url: fullUrl(t, l)});
       if (e.metaKey && !l) {  // OSC 8 and file:line links require ⌘-click (or #lnkOpen) so plain focus clicks can't be hijacked
@@ -1094,8 +1109,19 @@ function newPane(tab, cmd, session = sid(), from){  // from: the pane whose live
         if (ext) { e.preventDefault(); openResolvedLink(p, ext) }
       }
     });
+    // The vendor normally emits query responses through onData as if typed.
+    // Keep them out of both tmux's history exit and Swift's replay buffer.
+    const reply = p.reply = d => { if (!p.dead && panes.get(id) === p) post({cmd: "in", id, d, reply: true}) };
+    t.processTerminalResponses = () => {
+      let d;
+      while ((d = t.wasmTerm.readResponse())) reply(d);
+    };
+    for (const [event, code] of [["focus", "I"], ["blur", "O"]]) {
+      host.addEventListener(event, () => { if (t.isOpen && t.hasFocusEvents()) reply("\x1b[" + code) });
+    }
     t.onData(d => {
       p.restoredResume = null; p.promptAt = null;
+      if (t.getViewportY()) t.scrollToBottom();  // follow input again, even with local echo disabled
       if (p.kept && !p.dead && d === "\x1b") return dropKept(p);  // Esc clears a kept selection; it doesn't interrupt the app too
       if (!p.dead) return post({cmd: "in", id, d: leaveHist(p, d)});
       reconnect(p, true); render();
@@ -1113,16 +1139,47 @@ function newPane(tab, cmd, session = sid(), from){  // from: the pane whose live
 // mouse. Inside tmux that scrollback is mostly empty: tmux scrolls the screen with CSI n S and redraws only what ends up
 // on it, so the history lives in tmux. In Greenlight's tmux (paneCmd prints TMUX_MARK before it), once tmux asks for the
 // mouse, the wheel goes to it as SGR button 4/5 reports, a line at a time, and tmux scrolls its own history (App.tmuxOpts).
-// A pane without tmux keeps ghostty-web's own wheel, as an app there would get these ⌃⌥⇧ events. ⇧ scrolls the page's own,
+// Direct SGR applications get ordinary wheel events at the live grid. ⇧ scrolls the page's own,
 // so ⌃⌥⇧ wheel events never come from a hand: App.tmuxOpts binds them, down to leave copy-mode, up to clear tmux's history.
 const HIST_EXIT = "\x1b[<93;1;1M", HIST_CLEAR = "\x1b[<92;1;1M";  // SGR ⌃⌥⇧-wheel down / up; outside copy-mode the exit is a no-op
 const TMUX_MARK = "\x1b]6973;greenlight-tmux\x07";  // App.tmuxMark
 const RUN_MARK = "\x1b]6973;greenlight-run\x07";  // App.runMark: paneCmd has the pane's run
 const FRESH_MARK = "\x1b]6973;greenlight-fresh\x07";  // App.freshMark: tmux created a new session (first open or post-reboot)
 const tmuxMouse = p => !!p.tmux && p.t.getMode(1006) && [1000, 1002, 1003].some(m => p.t.getMode(m));
+// Direct applications that request SGR mouse tracking own the live grid.
+// Shift and the local scrollback always retain native selection. Greenlight's
+// tmux has its own copy-mode bindings and must never receive duplicate clicks.
+const appMouse = p => !p.tmux && !p.dead && !p.t.getViewportY() && p.t.getMode(1006) &&
+  [1000, 1002, 1003].some(m => p.t.getMode(m));
+function directMouse(p, host){
+  let down = null, last = "";
+  const report = (e, button, suffix) => {
+    const [x, y] = clampCell(p.t, cellAt(p.t, e));
+    const d = `\x1b[<${button + (e.altKey ? 8 : 0) + (e.ctrlKey ? 16 : 0)};${x};${y}${suffix}`;
+    if (button < 32 || d !== last) p.reply(d);
+    last = d;
+  };
+  const up = e => {
+    removeEventListener("mouseup", up, true);
+    if (panes.get(p.id) === p && !p.dead && down != null) report(e, down, "m");
+    down = null;
+  };
+  host.addEventListener("mousedown", e => {
+    if (e.shiftKey || e.metaKey || e.button > 2 || !appMouse(p)) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    if (p.tab.focus !== p) focusPane(p);
+    p.t.focus(); down = e.button; report(e, down, "M");
+    addEventListener("mouseup", up, true);
+  }, true);
+  host.addEventListener("mousemove", e => {
+    if (e.shiftKey || !appMouse(p)) return;
+    if (p.t.getMode(1003) || (down != null && p.t.getMode(1002))) report(e, 32 + (down ?? 3), "M");
+  });
+}
 function wheel(p, e){
   const t = p.t, side = e.shiftKey && !e.deltaY;  // macOS turns ⇧ and a mouse's wheel sideways; ghostty-web reads deltaY only
-  const own = p.dead || !(side ? e.deltaX : !e.shiftKey && tmuxMouse(p)), sel = t.selectionManager?.isSelecting;
+  const direct = !e.shiftKey && appMouse(p);
+  const own = p.dead || !(side ? e.deltaX : direct || !e.shiftKey && tmuxMouse(p)), sel = t.selectionManager?.isSelecting;
   if (own && !sel) return false;  // ghostty-web's own scrolling (smooth, so a selection being dragged scrolls here: it moves its end along)
   const lh = t.renderer?.getMetrics?.()?.height || 17, d = side ? e.deltaX : e.deltaY;
   p.wheel = (p.wheel || 0) + (e.deltaMode === 1 ? d : e.deltaMode === 2 ? d * t.rows : d / lh);
@@ -1132,6 +1189,11 @@ function wheel(p, e){
   // ⌃ and ⌥ scroll as the plain wheel does: tmux binds no modified wheel but ours
   const [x, y] = clampCell(t, cellAt(t, e));  // the cell a drag reports there, too
   if (sel) p.dragMove?.(e, true);
+  if (direct) {
+    const button = (n < 0 ? 64 : 65) + (e.altKey ? 8 : 0) + (e.ctrlKey ? 16 : 0);
+    p.reply(`\x1b[<${button};${x};${y}M`.repeat(Math.min(Math.abs(n), 20)));
+    return true;
+  }
   if (n < 0) p.hist = true;  // the next keystroke leaves copy-mode first
   post({cmd: "in", id: p.id, d: `\x1b[<${n < 0 ? 64 : 65};${x};${y}M`.repeat(Math.min(Math.abs(n), 20))});
   return true;
@@ -1203,21 +1265,48 @@ function leaveHist(p, d = ""){
 function dropKept(p){ if (p?.kept && !p.dead && panes.has(p.id)) post({cmd: "in", id: p.id, d: leaveHist(p)}) }
 // tmux's copy at a drag's end: an OSC 52 per release, taken only just after the page's own, as allow-passthrough lets an app send one
 function clip52(p, s){
-  if (p.c52 == null && !p.c52t && s.indexOf("\x1b") < 0) return;
-  for (;;) {
-    if (p.c52 == null) { const w = (p.c52t || "") + s, i = w.indexOf("\x1b]52;"); p.c52t = w.indexOf("\x1b", Math.max(0, w.length - 5)) >= 0 ? w.slice(-5) : ""; if (i < 0) return; p.c52 = ""; s = w.slice(i) }
-    p.c52 += s; p.c52t = "";
-    // any BEL or ESC ends it, a malformed one too (an app's, through passthrough): from there on another can follow
-    const m = p.c52.match(/^\x1b\]52;(?:[^;\x07\x1b]*;([^\x07\x1b]*)|[^\x07\x1b]*)[\x07\x1b]/);
-    if (!m && p.c52.length < 1 << 24) return;  // its end is in a later read
-    s = m ? p.c52.slice(m[0].length - 1) : ""; p.c52 = null;
-    if (m?.[1] != null && p.tmux && p.clips > 0 && Date.now() - p.clipAt < 5000) {
-      p.clips--;  // a release's own, an empty one too: a slow link's late copies each land, and the last is the last drag's
-      // without the newline tmux 3.4's vi copy takes from a release past a line's end: pasted in a shell, it would run the line
-      let text = ""; try { text = new TextDecoder().decode(Uint8Array.from(atob(m[1]), c => c.charCodeAt(0))).replace(/\n$/, "") } catch { /* "?" (a read) or not base64 */ }
-      if (text) { post({cmd: "copy", text}); if (p.kept) p.kept.text = text }  // an empty one (a drag over blank cells) would wipe the clipboard
+  // Only scan the incoming chunk. A long clipboard transfer may span thousands
+  // of reads. Never accumulate an app's unsolicited clipboard contents.
+  const prefix = "\x1b]52;", pending = () => p.tmux && p.clips > 0 && Date.now() - p.clipAt < 5000;
+  if (p.c52t) { s = p.c52t + s; p.c52t = "" }
+  let pos = 0;
+  while (pos < s.length) {
+    if (!p.c52) {
+      const start = s.indexOf(prefix, pos);
+      if (start < 0) {
+        const tail = s.lastIndexOf("\x1b");
+        if (tail >= pos && s.length - tail < prefix.length && prefix.startsWith(s.slice(tail))) p.c52t = s.slice(tail);
+        return;
+      }
+      pos = start + prefix.length;
+      p.c52 = {parts: pending() ? [] : null, size: 0, payload: false};
     }
-    if (!s) return;
+    const c = p.c52, match = s.slice(pos).search(/[\x07\x1b]/);
+    const end = match < 0 ? s.length : pos + match;
+    if (!c.payload) {
+      const semi = s.slice(pos, end).indexOf(";");
+      if (semi >= 0) { c.payload = true; pos += semi + 1 }
+    }
+    if (c.parts && c.payload) {
+      c.size += end - pos;
+      if (c.size > 1 << 24 || !pending()) {
+        if (pending()) p.clips--;  // an oversized copy still consumes its release
+        c.parts = null;
+      }
+      else if (pos < end) c.parts.push(s.slice(pos, end));
+    }
+    if (match < 0) return;
+    p.c52 = null;
+    pos = end;  // an ESC ending a malformed message may start the next one
+    if (!c.payload || !c.parts || !pending()) continue;
+    p.clips--;
+    // tmux vi copy can add a final newline, which would run the pasted line.
+    try {
+      const raw = atob(c.parts.join("")), bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+      const text = new TextDecoder().decode(bytes).replace(/\n$/, "");
+      if (text) { post({cmd: "copy", text}); if (p.kept) p.kept.text = text }
+    } catch { /* a read ("?") or malformed base64 */ }
   }
 }
 // a selection being dragged follows the wheel: its end is the cell under the pointer after the scroll
@@ -1290,18 +1379,14 @@ function cellLinkAt(p, e){
   if (col < 0 || col >= t.cols || vy < 0 || vy >= t.rows) return null;
   const absRow = Math.max(0, t.getScrollbackLength() - Math.floor(t.viewportY || 0)) + vy;
   const ln = logicalLine(t, absRow), at = (ln.starts[absRow - ln.y0] || 0) + col;
-  const rowLinks = p.osc8Rows?.get(absRow) || (ln.y0 !== absRow ? p.osc8Rows?.get(ln.y0) : null);
-  if (rowLinks?.length) {
-    for (const {label, uri} of rowLinks) {
-      let idx = ln.text.indexOf(label);
-      while (idx >= 0) {
-        if (idx <= at && at < idx + label.length) {
-          const isWeb = /^https?:\/\//i.test(uri), isFile = /^file:\/\//i.test(uri);
-          const ft = isFile ? parseFileTarget(uri) : null;
-          if (isWeb || ft) return {kind: isWeb ? "url" : "file", url: uri, label, file: ft, x0: Math.max(0, col - (at - idx)), x1: Math.min(t.cols - 1, col + (idx + label.length - at - 1)), vy};
-        }
-        idx = ln.text.indexOf(label, idx + 1);
-      }
+  const rowLinks = p.osc8Rows?.get(absRow);
+  if (rowLinks) {
+    const line = t.buffer.active.getLine(absRow);
+    for (const {label, uri, x0, x1} of rowLinks) {
+      if (col < x0 || col > x1 || !line?.cells[col]?.hyperlink_id ||
+          line.translateToString(false, x0, x1 + 1) !== label) continue;
+      const file = /^file:\/\//i.test(uri) ? parseFileTarget(uri) : null;
+      return {kind: file ? "file" : "url", url: uri, label, file, x0, x1, vy};
     }
   }
   for (const m of ln.text.matchAll(FILE_LINK_RE)) {
@@ -1363,7 +1448,11 @@ function reconnect(p, manual){
   clearTimeout(p.reconnT); p.reconnT = 0;
   clearTimeout(p.aliveT); p.aliveT = 0;
   if (manual) p.reconnN = 0;
-  p.dead = p.tmux = p.hist = false; p.kept = p.noCursor = null; p.t.write("\r\n");  // the new connection may have no tmux: no history mode until it prints the mark
+  p.dead = p.tmux = p.hist = false; p.kept = p.noCursor = p.c52 = null;
+  p.control = p.linkStart = null; p.clips = p.wheel = 0; p.oscBuf = p.c52t = ""; p.dec = new TextDecoder();
+  // A new PTY negotiates its modes again, including a live tmux reattach.
+  // Cancel partial escapes and leave alternate screen without destroying history.
+  p.t.write("\x18\x1b[?1049l\x1b[?1l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[0m\r\n");
   p.aliveT = setTimeout(() => { if (panes.has(p.id) && !p.dead) p.reconnN = 0 }, 5000);  // stable connection resets backoff (not ssh stderr)
   post(openMsg(p));
 }
@@ -1627,33 +1716,27 @@ function applyOsc7501(p, info){
     if (was === "work") { p.idleAt = Date.now(); ping(p, `${who} finished`, info.msg || paneTitle(p), "Finished") }
   }
 }
-function trackOsc8(p, s){
-  const re = /\x1b\]8;[^;\x07\x1b]*;([^\x07\x1b]*)(?:\x07|\x1b\\)/g;
-  let pos = 0, m;
-  const plainText = t => t.replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "").replace(/[\x00-\x1f\x7f]/g, "");
-  const baseRow = p.t.getScrollbackLength() + (p.t.buffer.active.cursorY || 0);
-  while ((m = re.exec(s))) {
-    if (p.osc8Uri) p.osc8Text = (p.osc8Text || "") + plainText(s.slice(pos, m.index));
-    const uri = m[1].trim();
-    if (uri) { p.osc8Uri = uri; p.osc8Text = "" }
-    else if (p.osc8Uri) {
-      const label = (p.osc8Text || "").trim();
-      const okWeb = /^https?:\/\//i.test(p.osc8Uri), okFile = /^file:\/\//i.test(p.osc8Uri) && !!parseFileTarget(p.osc8Uri);
-      if (label && label.length <= 240 && (okWeb || okFile)) {
-        const afterLines = (s.slice(m.index).match(/\n/g) || []).length;
-        const row = Math.max(0, baseRow - afterLines);
-        p.osc8Rows ||= new Map();
-        const arr = p.osc8Rows.get(row) || [];
-        const existing = arr.findIndex(x => x.label === label);
-        if (existing >= 0) arr[existing] = {label, uri: p.osc8Uri}; else arr.push({label, uri: p.osc8Uri});
-        p.osc8Rows.set(row, arr);
-        if (p.osc8Rows.size > 500) p.osc8Rows.delete(p.osc8Rows.keys().next().value);
-      }
-      p.osc8Uri = ""; p.osc8Text = "";
-    }
-    pos = re.lastIndex;
+// getHyperlinkUri is a stub in this build, but each cell still exposes
+// whether it has a hyperlink. Keep the URI on the span written between OSCs.
+function markLink(p, uri){
+  const t = p.t, cursor = t.wasmTerm.getCursor(), row = t.getScrollbackLength() + cursor.y;
+  const start = p.linkStart;
+  p.linkStart = /^https?:\/\//i.test(uri) || (/^file:\/\//i.test(uri) && parseFileTarget(uri))
+    ? {row, col: cursor.x, uri} : null;
+  if (!start || start.row < 0 || row < start.row || row - start.row > 16) return;
+  p.osc8Rows ||= new Map();
+  for (let y = start.row; y <= row; y++) {
+    const line = t.buffer.active.getLine(y);
+    if (!line) continue;
+    const x0 = y === start.row ? start.col : 0;
+    let x1 = y === row ? cursor.x - 1 : t.cols - 1;
+    if (x1 === t.cols - 2 && line.cells[t.cols - 1]?.hyperlink_id) x1++;  // pending wrap
+    if (x1 < x0) continue;
+    const links = (p.osc8Rows.get(y) || []).filter(l => l.x1 < x0 || l.x0 > x1);
+    links.push({x0, x1, label: line.translateToString(false, x0, x1 + 1), uri: start.uri});
+    p.osc8Rows.set(y, links);
+    if (p.osc8Rows.size > 500) p.osc8Rows.delete(p.osc8Rows.keys().next().value);
   }
-  if (p.osc8Uri && pos < s.length) p.osc8Text = ((p.osc8Text || "") + plainText(s.slice(pos))).slice(0, 300);
 }
 // OSC 7577 (Program Resume Protocol): strict bare-binary + safe resume-only flag allowlist (matches scripts/osc.py)
 const RESUME_ALLOW = new Set(["claude", "codex", "agy", "gemini", "opencode", "pi", "nvim", "vim"]);
@@ -1720,7 +1803,7 @@ function runPaneResume(p){
 function sniff(p, s, deferRender = false){
   if (p.oscBuf) { s = p.oscBuf + s; p.oscBuf = "" }
   const hasEsc = s.indexOf("\x1b") >= 0, hasBel = s.indexOf("\x07") >= 0;
-  if (!hasEsc && !hasBel && !p.osc8Uri) {
+  if (!hasEsc && !hasBel) {
     if (isAgent(p) && !p.osc7501 && !p.scanT) p.scanT = setTimeout(() => { p.scanT = 0; working(p) }, 500);
     else if (!hasStatus(p)) { p.st = ""; p.wait = false; clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0 }
     return false;
@@ -1749,8 +1832,6 @@ function sniff(p, s, deferRender = false){
   }
   const wasTitle = paneTitle(p), wasAgent = agentOf(p), wasBell = p.bell, wasWhy = p.why, wasCwd = p.cwd;
   const wasOsc = p.osc7501 ? `${p.osc7501.state}|${p.osc7501.kind}|${p.osc7501.app}|${p.osc7501.msg}` : "";
-  if (hasEsc && /\x1b\[(?:2|3)J|\x1b\[\?1049l/.test(s)) p.osc8Rows?.clear();
-  if (p.osc8Uri || (hasOsc && s.includes("\x1b]8;"))) trackOsc8(p, s);
   if (hasOsc) {
     for (const [, , v] of s.matchAll(/\x1b\]([02]);([^\x07\x1b]*)(?:\x07|\x1b\\)/g)) if (v !== p.title) {
       p.title = v;
@@ -4457,34 +4538,66 @@ function find(open, pre){
   $("fq").focus(); $("fq").select(); findScan();
 }
 let fndT;
+// Search offsets are UTF-16 indices. The renderer addresses terminal cells:
+// wide glyphs have a continuation cell, and one cell can hold a grapheme.
+function searchRow(t, y, line, fold, join){
+  let text = "";
+  const cols = [];
+  for (let x = 0; x < line.cells.length; x++) {
+    const c = line.cells[x];
+    if (!c.codepoint) continue;
+    let glyph = line.getCell(x).getChars();
+    if (c.grapheme_len) {
+      const sb = t.getScrollbackLength(), w = t.wasmTerm;
+      glyph = (y < sb ? w.getScrollbackGraphemeString(y, x) : w.getGraphemeString(y - sb, x)) || glyph;
+    }
+    if (fold) glyph = glyph.toLowerCase();
+    text += glyph;
+    for (let i = 0; i < glyph.length; i++) cols.push(x);
+  }
+  if (!join) text = text.trimEnd();
+  return {text, cols, y};
+}
+function findSelection(t, start, end){
+  // Vendor selection fills continuation cells with spaces and adds a newline
+  // at soft wraps. Copy the same graphemes that Find actually matched.
+  let result = "";
+  for (let y = start.absoluteRow; y <= end.absoluteRow; y++) {
+    const line = t.buffer.active.getLine(y);
+    if (!line) return "";
+    const {text, cols} = searchRow(t, y, line, false, true);
+    const lo = y === start.absoluteRow ? start.col : 0;
+    const hi = y === end.absoluteRow ? end.col : t.cols - 1;
+    for (let i = 0; i < cols.length; i++) if (cols[i] >= lo && cols[i] <= hi) result += text[i];
+  }
+  return result;
+}
 function findScan(){
   if (!cur) return;
   const t = cur.focus.t, b = t.buffer.active, q = $("fq").value, lc = q === q.toLowerCase();
   fnd.hits = []; fnd.i = -1; fnd.t = t; fnd.n = q.length;
   $("fres").hidden = true;
   for (let y = b.length - 1; q && y >= 0; ) {
-    const line = b.getLine(y), nextWrapped = y + 1 < b.length && b.getLine(y + 1)?.isWrapped;
-    if (line && !line.isWrapped && !nextWrapped) {
-      const txt = line.translateToString(true), h = lc ? txt.toLowerCase() : txt;
-      if (h.includes(q)) {
-        const xs = [];
-        for (let x = h.indexOf(q); x >= 0; x = h.indexOf(q, x + 1)) xs.push(x);
-        for (let k = xs.length - 1; k >= 0; k--) fnd.hits.push({y, x: xs[k], ey: y, ex: xs[k] + q.length - 1});
+    const rows = [];
+    let line;
+    do {
+      line = b.getLine(y);
+      if (line) rows.push(searchRow(t, y, line, lc, rows.length > 0));
+      y--;
+    } while (y >= 0 && line?.isWrapped);
+    rows.reverse();
+    const text = rows.map(row => row.text).join("");
+    const locate = offset => {
+      for (const row of rows) {
+        if (offset < row.text.length) return {y: row.y, x: row.cols[offset]};
+        offset -= row.text.length;
       }
-      y--; continue;
-    }
-    const ln = logicalLine(t, y), h = lc ? ln.text.toLowerCase() : ln.text, xs = [];
-    for (let x = h.indexOf(q); x >= 0; x = h.indexOf(q, x + 1)) xs.push(x);
-    const toPos = off => {
-      let idx = ln.starts.length - 1;
-      while (idx > 0 && ln.starts[idx] > off) idx--;
-      return {y: ln.y0 + idx, x: off - ln.starts[idx]};
     };
-    xs.reverse().forEach(off => {
-      const s = toPos(off), e = toPos(off + q.length - 1);
-      fnd.hits.push({y: s.y, x: s.x, ey: e.y, ex: e.x});
-    });
-    y = ln.y0 - 1;
+    for (let x = text.lastIndexOf(q); x >= 0; x = text.lastIndexOf(q, x - 1)) {
+      const start = locate(x), end = locate(x + q.length - 1);
+      fnd.hits.push({...start, ey: end.y, ex: end.x});
+      if (!x) break;
+    }
   }
   findGo(1);
 }
@@ -4499,8 +4612,8 @@ function findGo(d){
   const {y, x, ey, ex} = fnd.hits[fnd.i], sb = t.getScrollbackLength();
   t.scrollToLine(Math.max(0, Math.min(sb, sb - y + (t.rows >> 1))));  // scrollToLine takes lines up from the bottom
   const endY = ey ?? y, endX = ex ?? (x + fnd.n - 1);
-  // ghostty-web's hasSelection() returns false when start===end (1-char matches); expand to endX+1 capped at cols-1 if single-cell
-  sm.selectionStart = {col: x, absoluteRow: y}; sm.selectionEnd = {col: (y === endY && x === endX) ? Math.min(t.cols - 1, endX + 1) : endX, absoluteRow: endY};
+  sm.selectionStart = {col: x, absoluteRow: y};
+  sm.selectionEnd = {col: endX, absoluteRow: endY, find: true};
   sm.requestRender();
 }
 function findHistory(){
@@ -4849,8 +4962,142 @@ function b64Bytes(b64){
   for (let i = 0; i < len; i++) b[i] = raw.charCodeAt(i);
   return b;
 }
+// The WASM buffer evicts whole pages. Coordinates in the JS overlays are
+// absolute rows from the oldest retained line, so move them with that origin.
+function trimHistory(p, count){
+  const t = p.t, sm = t.selectionManager;
+  const shift = y => Math.max(0, y - count);
+  if (p.prompts) p.prompts = p.prompts.filter(y => y >= count).map(shift);
+  if (p.promptAt != null) p.promptAt = shift(p.promptAt);
+  if (p.osc8Rows?.size) {
+    const rows = new Map();
+    for (const [y, links] of p.osc8Rows) if (y >= count) rows.set(y - count, links);
+    p.osc8Rows = rows;
+  }
+  if (p.linkStart) p.linkStart.row -= count;
+  if (sm.selectionStart && sm.selectionEnd) {
+    sm.markCurrentSelectionDirty();
+    if (Math.min(sm.selectionStart.absoluteRow, sm.selectionEnd.absoluteRow) < count) {
+      sm.selectionStart = sm.selectionEnd = null;
+    } else {
+      sm.selectionStart.absoluteRow -= count; sm.selectionEnd.absoluteRow -= count;
+    }
+    sm.requestRender();
+  }
+  if (cm.on && cm.p === p) {
+    cm.row = shift(cm.row);
+    if (cm.anchor) cm.anchor.row = shift(cm.anchor.row);
+  }
+  if (fnd.t === t) {
+    fnd.t = null; fnd.hits = [];  // the next Find rescans, including new output
+  }
+}
+function writeOutput(p, bytes){
+  const t = p.t, before = t.getScrollbackLength(), view = t.viewportY;
+  // No eviction counter is exported. On a rolling log, account for lines
+  // appended in the same write that retired a page, including large batches.
+  const tracked = view || p.prompts?.length || p.osc8Rows?.size || p.linkStart || t.selectionManager.selectionStart || cm.p === p;
+  const watch = before && tracked && !t.wasmTerm.isAlternateScreen();
+  const start = watch ? t.buffer.active.cursorY : 0;
+  t.write(bytes);
+  if (!watch || t.wasmTerm.isAlternateScreen()) return;
+  const after = t.getScrollbackLength();
+  let lost = 0;
+  if (after < before || bytes.length > 128) {
+    let lines = 0;
+    for (let i = bytes.indexOf(10); i >= 0; i = bytes.indexOf(10, i + 1)) lines++;
+    const added = start + lines - t.buffer.active.cursorY;
+    if (after < before || (added > after - before && bytes.indexOf(27) < 0)) {
+      lost = Math.min(before, Math.max(0, before - after + Math.max(0, added)));
+    }
+  }
+  if (lost) trimHistory(p, lost);
+  // ghostty-web jumps to the bottom on every write. Keep the visible top
+  // line anchored, clamping to the oldest surviving row on eviction.
+  if (view && after) {
+    const delta = after - before + lost;
+    t.scrollToLine(Math.min(after, view + delta));
+    if (t.scrollAnimationFrame) {
+      t.targetViewportY = Math.min(after, t.targetViewportY + delta);
+      t.scrollAnimationStartY = Math.min(after, t.scrollAnimationStartY + delta);
+    }
+  }
+}
+// The vendored core answers DSR itself. Supplement only the queries it leaves
+// unanswered. Keep control strings opaque (no replies to text inside a DCS).
+function terminalControl(p, code){
+  const t = p.t;
+  if (code === "[2J" || code === "[3J" || code === "[?1049l") {
+    p.osc8Rows?.clear(); p.linkStart = null;
+    return;
+  }
+  if (code.startsWith("]8;")) {
+    const separator = code.indexOf(";", 3);
+    if (separator >= 0) markLink(p, code.slice(separator + 1).trim());
+    return;
+  }
+  if (code === "[c" || code === "[0c") p.reply("\x1b[?1;2c");
+  else if (code === "[>c" || code === "[>0c") p.reply("\x1b[>0;0;0c");
+  else if (code === "[18t") p.reply(`\x1b[8;${t.rows};${t.cols}t`);
+  else if (code === "]11;?") {
+    const {r, g, b} = t.wasmTerm.getColors().background;
+    const rgb = [r, g, b].map(n => n.toString(16).padStart(2, "0").repeat(2)).join("/");
+    p.reply(`\x1b]11;rgb:${rgb}\x1b\\`);
+  }
+}
+function writeStream(p, bytes){
+  // Write the raw bytes untouched. Split only at link boundaries and queries,
+  // where we need the exact cursor or a reply in order with the core's DSR.
+  let start = 0, c = p.control;
+  for (let i = 0; i < bytes.length; i++) {
+    if (!c) {
+      i = bytes.indexOf(27, i);
+      if (i < 0) break;
+      c = {type: "", data: []};
+      continue;
+    }
+    const n = bytes[i];
+    if (n === 24 || n === 26) { c = null; continue }
+    if (!c.type) {
+      if (n === 27) continue;
+      c.type = String.fromCharCode(n);
+      if (!"[]P^_X".includes(c.type)) c = null;
+      continue;
+    }
+    if (c.type === "[") {
+      if (n === 27) { c = {type: "", data: []}; continue }
+      if (n < 64 || n > 126) { if (c.data.length < 16) c.data.push(n); continue }
+      c.data.push(n);
+    } else {
+      const st = c.esc && n === 92;
+      if (!st && !(n === 7 && c.type === "]")) {
+        if (c.esc && c.type === "]") {
+          c = {type: "", data: []}; i--; continue;  // ESC aborted OSC, reprocess the escape
+        }
+        c.esc = n === 27;
+        if (!c.esc && !c.ignore && c.type === "]" && c.data.length <= 4096) {
+          // Ignore unrelated payloads (especially OSC 52) after the command byte.
+          if (!c.data.length && n !== 56 && n !== 49) c.ignore = true;
+          else c.data.push(n);
+        }
+        continue;
+      }
+    }
+    if ((c.type === "[" && "ctJl".includes(String.fromCharCode(n))) ||
+        c.type === "]" && !c.ignore && c.data.length <= 4096) {
+      const code = c.type + new TextDecoder().decode(new Uint8Array(c.data));
+      if (code.startsWith("]8;") || code === "]11;?" || /^\[(?:>?0?c|18t|[23]J|\?1049l)$/.test(code)) {
+        writeOutput(p, bytes.subarray(start, i + 1)); start = i + 1;
+        terminalControl(p, code);
+      }
+    }
+    c = null;
+  }
+  p.control = c;
+  if (start < bytes.length) writeOutput(p, bytes.subarray(start));
+}
 function feedOne(p, b, deferRender){
-  p.t.write(b); p.out = Date.now();
+  writeStream(p, b); p.out = Date.now();
   const s = p.dec.decode(b, {stream: true});
   clip52(p, s);
   const changed = sniff(p, s, deferRender);
@@ -4868,7 +5115,7 @@ window.term = {
   localName: v => { LOCALNAME = v || "Local"; render() },
   opens: (v, cut) => { if ((v === "basement") === document.body.classList.contains("noside")) toggleSide(cut === true || !onScreen) },  // Settings → Terminal → App opens to; a cut before the window shows (cut: the app has it out of sight)
   ws: (path, r) => { if (typeof path !== "string") return; if (restored) openWs(path, r, true); else pendingWs = [path, r] },  // Greenlight's Basement button: its last agent (resumeWs), else that worktree's latest tab, or a new shell in it
-  font: f => { if (typeof f !== "string" || !/^[\w .+-]{1,60}$/.test(f) || f === FONT) return; FONT = f; footFitW = -1; panes.forEach(p => { p.t.options.fontFamily = fontStack(); p.fit.fit() }) },  // Settings › Code font, live
+  font: f => { if (typeof f !== "string" || !/^[\w .+-]{1,60}$/.test(f) || f === FONT) return; FONT = f; footFitW = -1; panes.forEach(p => { p.t.options.fontFamily = fontStack(); fitFont(p) }) },  // Settings › Code font, live
   asked: names => { ASKED = new Set(Array.isArray(names) ? names.filter(n => typeof n === "string") : []); render() },  // greenlight's questions' workspaces (the app's bell)
   accent: a => { if (typeof a === "string" && /^[a-z]{1,20}$/.test(a)) document.documentElement.dataset.accent = a },  // Settings › Accent, live (the tokens' data-accent sets)
   showPane: (id, ws, session) => { const p = panes.get(id); if (!p || (ws && p.tab.ws !== ws) || (session && p.session !== session)) return false; focusPane(p); return true },  // a ping's banner, clicked; gone (or a reloaded page's new pane by that id): false, the app follows its workspace

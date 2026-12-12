@@ -121,7 +121,11 @@ final class Pty {
                 if n < 0 && errno == EINTR { continue }
                 if n < 0 && errno == EAGAIN {
                     var pfd = pollfd(fd: curFd, events: Int16(POLLOUT), revents: 0)
-                    if poll(&pfd, 1, 2000) > 0 && (pfd.revents & Int16(POLLOUT)) != 0 { continue }
+                    // A suspended reader can resume well after two seconds. Keep the
+                    // tail ahead of subsequent keys, but stop promptly on pane close.
+                    let result = poll(&pfd, 1, 250)
+                    guard self.fd == curFd else { return }
+                    if result == 0 || (result < 0 && errno == EINTR) || (result > 0 && (pfd.revents & Int16(POLLOUT)) != 0) { continue }
                 }
                 break
             }
@@ -404,7 +408,9 @@ final class SshMux {
 /// Multiplexes all terminal pane PTY I/O + a per-workspace `gl-warm-*` standby tmux shell over one
 /// pipe/SSH stream (~12ms local / ~20-40ms remote tab open), with automatic fallback to SshMux/Pty.
 final class TermBridgePool {
+    static let maxInput = 2 * 1024 * 1024
     final class PaneHooks {
+        var inputRejected: () -> Void = {}
         let onOpened: (Bool) -> Void
         let onOutput: (String, Bool) -> Void
         let onExit: (Int32) -> Void
@@ -421,13 +427,14 @@ final class TermBridgePool {
         var ready = false, wasReady = false, closed = false
         let startedAt = Date()
         private var qClosed = false
+        var maxInput = 1024 * 1024  // older bridges have a 1 MiB queue
         var panes = [String: PaneHooks]()
         init(host: String, proc: Process, inHandle: FileHandle, reader: PipeReader) {
             self.host = host; self.proc = proc; self.inHandle = inHandle; self.reader = reader
         }
         func send(_ obj: [String: Any]) {
             guard !closed, JSONSerialization.isValidJSONObject(obj),
-                  var raw = try? JSONSerialization.data(withJSONObject: obj) else { return }
+                  var raw = try? JSONSerialization.data(withJSONObject: obj, options: .withoutEscapingSlashes) else { return }
             raw.append(10)
             let payload = raw, h = inHandle
             writeQ.async { [weak self] in
@@ -525,7 +532,8 @@ final class TermBridgePool {
         proc.standardOutput = outPipe
         proc.standardError = FileHandle.nullDevice
         enum ParsedEvent {
-            case ready
+            case ready(Int)
+            case inputRejected(String)
             case opened(id: String, warm: Bool)
             case out(id: String, d: String, mark: Bool)
             case exit(id: String, code: Int32)
@@ -544,7 +552,9 @@ final class TermBridgePool {
                 guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
                       let event = obj["e"] as? String else { continue }
                 switch event {
-                case "ready": parsed.append(.ready)
+                case "ready": parsed.append(.ready(obj["max_input"] as? Int ?? 1024 * 1024))
+                case "input_rejected":
+                    if let id = obj["id"] as? String { parsed.append(.inputRejected(id)) }
                 case "opened":
                     if let id = obj["id"] as? String { parsed.append(.opened(id: id, warm: obj["warm"] as? Bool ?? false)) }
                 case "out":
@@ -568,8 +578,11 @@ final class TermBridgePool {
                     guard isActive || isDraining else { return }
                     for ev in batch {
                         switch ev {
-                        case .ready:
+                        case let .inputRejected(id):
+                            b.panes[id]?.inputRejected()
+                        case let .ready(limit):
                             guard isActive else { continue }
+                            b.maxInput = min(Self.maxInput, limit)
                             b.ready = true; b.wasReady = true
                             self.cooldown[b.host] = nil
                             Self.lifecycle("ready", key: b.host, bridge: b)
@@ -648,6 +661,8 @@ final class TermBridgePool {
         b.send(["op": "open", "id": id, "session": session, "cwd": cwd, "cols": cols, "rows": rows, "run": run, "from": from])
         return true
     }
+
+    func inputLimit(id: String) -> Int { paneBridge[id]?.maxInput ?? Self.maxInput }
 
     func write(id: String, text: String) -> Bool {
         guard let b = paneBridge[id], b.ready, !b.closed else { return false }
