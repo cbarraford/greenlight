@@ -44,7 +44,7 @@ jobs:
             if git diff --quiet --no-renames "$range" -- "$@"; then echo false; else echo true; fi
           }
           set -f  # Pass wildcards to Git so they match deleted files too.
-          shared=(.github/workflows/tests.yml tests/test_uitest{,_l1,_palette}.py)
+          shared=(.github/workflows/tests.yml tests/answer_probe.js tests/test_uitest{,_l1,_palette}.py)
           echo "app=$(changed app/ scripts/ "${shared[@]}")" >> "$GITHUB_OUTPUT"
           # Reserve the Mac for app runtime, UI fixtures and app-facing scripts.
           # Hosted Swift checks still cover all scripts. Nightly runs the full UI suite.

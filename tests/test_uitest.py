@@ -1497,12 +1497,21 @@ def board_shots(ui: uitest.UITestSession, shot_dir: Path, tag: str, still: str =
         assert ui.eval("dashboard", still)["result"] is True, f"{tag}-{look}: the shot missed what it's of"
 
 
+def toast_shots(ui: uitest.UITestSession, shot_dir: Path, tag: str, toast: str) -> None:
+    """Pause dismissal while two appearance changes and PNG captures can take longer than the toast's lifetime."""
+    assert ui.eval("dashboard", f"Boolean({toast}) && (clearTimeout(ui.toast.t), true)")["result"] is True
+    try:
+        board_shots(ui, shot_dir, tag, still=f"Boolean({toast})")
+    finally:
+        ui.eval("dashboard", "ui.toast.done && (toastTimer(NOTE_MS), true)")
+
+
 def fs_cmd_click(ui: uitest.UITestSession, home: Path, name: str, sel: str, tag: str, shot_dir: Path) -> None:
     """A native ⌘-click on `sel` hands `name` to Chief: the toast, the real fullsend.json, nothing opened or docked; then back."""
     toast = "/Sent to Full send/.test(document.querySelector('.toast')?.textContent || '')"
     assert ui.native_click("dashboard", sel, mods=("cmd",))["ok"]
     ui.wait_for("dashboard", toast, timeout=5)
-    board_shots(ui, shot_dir, tag, still=f"Boolean({toast})")
+    toast_shots(ui, shot_dir, tag, toast)
     fs_wait(home, name, True, f"a native ⌘-click on {sel}")
     assert ui.eval("dashboard", "ui.page ?? null")["result"] is None and name not in ui.state()["attached"], "⌘-click opened it or docked it"
     rescan(ui)
@@ -1605,7 +1614,7 @@ def verify_board_click_edges(ui: uitest.UITestSession, shot_dir: Path) -> None:
 
         assert ui.native_click("dashboard", hubsel, mods=("cmd",))["ok"]
         ui.wait_for("dashboard", f"/{len(members)} workspaces/.test(document.querySelector('.toast')?.textContent || '')", timeout=5)
-        board_shots(ui, shot_dir, "board-fullsend-cmd-stack-wide", still=f"Boolean({toast})")
+        toast_shots(ui, shot_dir, "board-fullsend-cmd-stack-wide", toast)
         for n in members:
             fs_wait(home, n, True, f"a native ⌘-click on the stack hub ({n})")
         assert sorted(fs_members(home)) == sorted(members), f"the hub sent more than its stack: {fs_members(home)}"
@@ -1627,7 +1636,7 @@ def verify_board_click_edges(ui: uitest.UITestSession, shot_dir: Path) -> None:
         assert ui.eval("dashboard", "(() => { window.__det = []; addEventListener('click', e => __det.push([e.detail, e.target.closest && e.target.closest('[data-dock]')?.dataset.dock || null]), true); return true })()")["result"]
         assert ui.native_click("dashboard", f'#main .lrow[data-dock="{one}"] .lmain', mods=("cmd",), count=2)["ok"]
         ui.wait_for("dashboard", toast, timeout=5)
-        board_shots(ui, shot_dir, "board-fullsend-cmd-row-min", still=f"Boolean({toast})")
+        toast_shots(ui, shot_dir, "board-fullsend-cmd-row-min", toast)
         fs_wait(home, one, True, "a native double ⌘-click on a List row")
         time.sleep(1)  # a second send would be a second dash.py fullsend, landing after the first
         assert ui.eval("dashboard", "__det")["result"] == [[1, one], [2, below]], "click 2 never reached the slid-up row as detail 2"
@@ -1790,6 +1799,7 @@ def verify_sheet_keeps_control(ui: uitest.UITestSession) -> None:
         poke_stream(ui)
 
 
+ANSWER_PROBE = (ROOT / "tests" / "answer_probe.js").read_text()
 BATCH = "batch-probe"
 
 
@@ -1818,7 +1828,7 @@ def verify_batch_keys(ui1: uitest.UITestSession) -> None:
 
     try:  # the stream keeps sending frames: each one gets the probe; answers are kept, never sent to a workspace that isn't there
         ok(f"window.__probe = {json.dumps(probe)}; window.__upd = mc.update; "
-           "mc.update = s => __upd(s.pucks ? {...s, pucks: [...s.pucks.filter(p => p.name !== __probe.name), __probe]} : s); "
+           f"{ANSWER_PROBE}"
            "window.__sent = []; window.__post = post; post = m => m.cmd === 'answer' ? __sent.push(m) : __post(m); mc.update(ui.raw)")
         ui1.wait_for("dashboard", f"Boolean(document.querySelector('.acard[data-name={BATCH}] .open.ans'))", timeout=10)
         assert ui1.native_click("dashboard", f".acard[data-name={BATCH}] .open")["ok"]
@@ -1885,6 +1895,7 @@ def verify_trust_prompt(ui1: uitest.UITestSession, shot_dir: Path) -> None:
             shot = shot_dir / f"trust-{tag}-{look}.png"
             assert ui1.screenshot(shot, window="dashboard")["ok"]
             assert_png(shot)
+            print(f"ok  trust screenshot: {shot}", flush=True)
 
     trusting = ("__probe.agent = {...__probe.agent, last: '', asking: {agent: 'codex', kind: 'trust', "
                 "text: 'Do you trust the files in this folder?', cmd: ''}}; mc.update(ui.raw)")
@@ -1893,7 +1904,7 @@ def verify_trust_prompt(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     # the stream keeps sending frames: each one gets the probe (set up in the page; every step after this is a real click or key)
     try:
         ok(f"window.__probe = {json.dumps(probe)}; window.__upd = mc.update; "
-           "mc.update = s => __upd(s.pucks ? {...s, pucks: [...s.pucks.filter(p => p.name !== __probe.name), __probe]} : s); "
+           f"{ANSWER_PROBE}"
            "window.__sent = []; window.__post = post; post = m => { __sent.push(m); __post(m) }; mc.update(ui.raw)")
         ui1.wait_for("dashboard", f"Boolean(document.querySelector('.acard[data-name={TRUST}] .open.ans'))", timeout=10)
         assert ui1.native_click("dashboard", f".acard[data-name={TRUST}] .open")["ok"]

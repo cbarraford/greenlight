@@ -24,6 +24,7 @@ def test_native_ci(tmp_path):
     for name, app, native in [
         ("README.md", False, False), ("scripts/audit.py", True, False), ("app/Tests/Unit.swift", True, False),
         ("scripts/dash.py", True, True), ("app/Sources/App.swift", True, True), ("tests/test_uitest_l1.py", True, True),
+        ("tests/answer_probe.js", True, True),
         ("app/dashboard.html", True, True), ("app/terminal.html", True, True), ("app/dashboard.html", True, True),
     ]:
         path = tmp_path / name
