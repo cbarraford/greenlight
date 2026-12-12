@@ -3577,6 +3577,11 @@ def test_chief_instructions_refresh_on_resume(gl_home, chief_stream, provider):
 
 
 def test_chief_quota_switch_and_return(gl_home, chief_stream, monkeypatch):
+    # Fallback discovery checks for an executable before chief_stream intercepts the launch.
+    agy = gl_home / "agy"
+    agy.write_text("#!/bin/sh\nexit 1\n")
+    agy.chmod(0o700)
+    monkeypatch.setenv("PATH", str(gl_home), prepend=os.pathsep)
     calls, events = chief_stream
     chat.turn("use blue", "codex", None)
     chat.turn("hit limit", "codex", None, fallbacks=["agy"])
