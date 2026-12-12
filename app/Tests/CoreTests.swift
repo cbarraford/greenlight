@@ -2088,6 +2088,19 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           srvOnly?["hostsPending"] as? Bool == true && srvOnly?["listOk"] as? Bool == true
           && macFailed?["hostsPending"] == nil && localOnly?["hostsPending"] == nil
           && srvComing?["hostsPending"] as? Bool == true && srvFailed?["hostsPending"] == nil && srvFailed?["listOk"] as? Bool == false)
+    do {
+        let localTrees: [String: Any] = ["trees": [["path": "/mac"], ["path": "/both"]]]
+        let remote: [String: Any] = ["trees": [["path": "/server"], ["path": "/both"]]]
+        func rows(_ server: [String: Any]?) -> [[String: Any]] {
+            mergeTreesPayload(server, localTrees, primaryHost: "devbox", secondaryHost: "local")?["trees"] as? [[String: Any]] ?? []
+        }
+        let failed = rows(afterFetch(remote, got: nil, frameNewer: false))
+        check("trees: local lookup stays ready without the server, stale sessions and duplicate native paths are marked",
+              rows(nil).first?["_listOk"] as? Bool == true
+              && failed.first?["_stale"] as? Bool == true && failed.first?["_listOk"] as? Bool == false
+              && failed.last?["_listOk"] as? Bool == true && failed.last?["_runHost"] as? String == "local"
+              && failed.first(where: { $0["path"] as? String == "/both" })?["_ambiguous"] as? Bool == true)
+    }
     let uDup = mergeSnapshots(["usage": srvUsage], ["usage": srvUsage.map { var m = $0; m["state"] = "failed"; return m }],
                               primaryHost: "devbox", secondaryHost: "local")?["usage"] as? [[String: Any]]
     let rescueWin: [[String: Any]] = [["label": "5h", "pct": 20]]

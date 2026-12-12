@@ -244,15 +244,29 @@ func usageOf(_ primary: [String: Any]?, _ secondary: [String: Any]?) -> [[String
 /// Merges `dash.py trees` payloads from server and local Mac, deduplicating by path (native host wins) and combining `repoHosts`.
 func mergeTreesPayload(_ primary: [String: Any]?, _ secondary: [String: Any]?, primaryHost: String, secondaryHost: String) -> [String: Any]? {
     guard primary != nil || secondary != nil else { return nil }
-    let tag: ([[String: Any]], String) -> [[String: Any]] = { items, h in items.map { var m = $0; m["_runHost"] = h; return m } }
+    // Keep each row's own session lookup separate from the aggregate listOk used for cleanup.
+    func tag(_ source: [String: Any]?, _ host: String) -> [[String: Any]] {
+        (source?["trees"] as? [[String: Any]] ?? []).map { tree in
+            var row = tree
+            row["_runHost"] = host
+            row["_listOk"] = source?["listOk"] as? Bool != false
+            row["_stale"] = source?["_stale"] as? Bool == true
+            return row
+        }
+    }
     let isNative: ([String: Any]) -> Bool = { $0["nativeHost"] as? Bool != false }
-    let pTrees = tag(primary?["trees"] as? [[String: Any]] ?? [], primaryHost)
-    let sTrees = tag(secondary?["trees"] as? [[String: Any]] ?? [], secondaryHost)
+    let pTrees = tag(primary, primaryHost)
+    let sTrees = tag(secondary, secondaryHost)
+    let localPaths = Set(sTrees.filter(isNative).compactMap { $0["path"] as? String })
     let ordered = pTrees.filter(isNative) + sTrees.filter(isNative) + pTrees.filter { !isNative($0) } + sTrees.filter { !isNative($0) }
     var seen = Set<String>(), merged = [[String: Any]]()
     for t in ordered {
         let k = (t["path"] as? String) ?? UUID().uuidString
-        if seen.insert(k).inserted { merged.append(t) }
+        if seen.insert(k).inserted {
+            var row = t
+            if isNative(t), t["_runHost"] as? String == primaryHost, localPaths.contains(k) { row["_ambiguous"] = true }
+            merged.append(row)
+        }
     }
     var hosts = (primary?["repoHosts"] as? [String: [String: Any]]) ?? [:]
     for (k, v) in (secondary?["repoHosts"] as? [String: [String: Any]]) ?? [:] {
@@ -369,7 +383,7 @@ func parsedTrees(_ out: String) -> [String: Any]? {
 func afterFetch(_ cur: [String: Any]?, got: [String: Any]?, frameNewer: Bool) -> [String: Any]? {
     if let got { return newerTrees(got, over: cur, unbounded: frameNewer) }
     var c = cur
-    if !frameNewer { c?["listOk"] = false }
+    if !frameNewer { c?["listOk"] = false; c?["_stale"] = true }
     return c
 }
 /// The listing a stream frame re-delivers after a one-off `dash.py trees` fetch (`fetched`) replaced or staled the host's payload:

@@ -74,13 +74,18 @@ extension App {
             fluid.callJS("window.mc && mc.openPage", [name]); show()  // the hive lives in the main window
         }
         // A workspace's Basement button: down to B1, on that worktree.
-        if cmd == "basement", let path = b["path"] as? String, isValidPosixPath(path) { toWorkspace(path, resume: resumeOf(b["resume"]), from: l?.w ?? (from === fluid ? window : nil)) }
+        if cmd == "basement", let path = b["path"] as? String, isValidPosixPath(path) {
+            var resume = resumeOf(b["resume"])
+            resume["_runHost"] = snapHostByPath[path]  // native snapshot route, never the cached startup fallback
+            toWorkspace(path, resume: resume, from: l?.w ?? (from === fluid ? window : nil))
+        }
         // Agents view Connect button: a new Terminal window in the workspace with the session-resume command typed and submitted.
         if cmd == "connectSession", let path = b["path"] as? String, isValidPosixPath(path) {
             let r = resumeOf(b["resume"])
             if let h = r["harness"], let sid = r["sessionId"] {
                 var clean = ["harness": h, "sessionId": sid]
                 if let bin = r["bin"] { clean["bin"] = bin }
+                clean["_runHost"] = snapHostByPath[path]
                 openSessionWindow(path: path, resume: clean, only: l.map(\.only) ?? mainOnly, from: from.window)
             }
         }
