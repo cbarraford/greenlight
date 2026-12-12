@@ -180,6 +180,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         hintSink = greenlight.$hint.receive(on: RunLoop.main).sink { [weak self] in guard let self else { return }; self.hint($0, from: self.greenlight); self.adjustTickCadence() }
         runSink = greenlight.$run.receive(on: RunLoop.main).sink { [weak self] _ in self?.adjustTickCadence() }
+        startDashboardStreams()
         scheduleTickTimer(interval: 1)
         tick()
         if devDir == nil && (ud.bool(forKey: "autorun") || hasSavedTermTabs(try? Data(contentsOf: termState(0)))) { _ = termWindow }  // auto-run and restored tabs' alerts live in the Basement's page: load it, hidden. Not in a copy: it never auto-runs
@@ -195,10 +196,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         greenlight.tailOutbox()
         if macSide { greenlight.tailOutbox(on: "local") }  // this Mac's own scan pings about its workspaces
-        pushTrees()
-        streamDash()
         rescan()
-        ensureLocalDashIfNeeded()
         if !uitest { hotKey() }
         if !uitest && !selftest { startNetworkReconnect() }
         mainMenu()
@@ -652,12 +650,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         greenlight.updateUsageCaps(obj["usage"] as? [[String: Any]])
         let snapMetrics = hostMetricsOf(serverSnapObj, !isLocalHost(host) ? localSnapObj : nil, primaryHost: host, secondaryHost: "local")
         syncHostMetrics(snapMetrics, pushToTerm: true)
-        let pucks = obj["pucks"] as? [[String: Any]] ?? []
-        glance.update(pucks: pucks, usage: obj["usage"] as? [[String: Any]], asked: askedWorkspaces)
+        // nil means the rows did not change. An empty array still clears every consumer.
+        let rows = compact ? nil : (obj["pucks"] as? [[String: Any]] ?? [])
+        glance.update(pucks: rows, usage: obj["usage"] as? [[String: Any]], asked: askedWorkspaces)
         for w in webs where readyDash.contains(ObjectIdentifier(w)) {
             w.callJSRawJSON(compact ? "window.mc && mc.heartbeat" : "window.mc && mc.update", js)
         }
-        queueBuilds(pucks: pucks)
+        updateDashboardWork(rows)
     }
 
     /// A fresh greenlight scan, at launch and from the footer's ↻; the stream picks up the new last.json.
@@ -712,6 +711,28 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var serverStreamState = DashStreamState(), localStreamState = DashStreamState()
     private var lastServerResyncAt = Date.distantPast, lastLocalResyncAt = Date.distantPast
 
+    private var waitingForFirstFrame = false
+
+    /// The first --trees frame already lists the workspaces. Give it a head start
+    /// over the first tick and visit, with a bounded fallback for each missing host.
+    private func startDashboardStreams() {
+        waitingForFirstFrame = true
+        paneReplay.start()
+        streamDash()
+        if macSide { streamLocalDash() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + TreesPolicy.firstFrameWait) { [weak self] in
+            guard let self else { return }
+            self.waitingForFirstFrame = false
+            self.fetchMissingInitialTrees()
+        }
+    }
+
+    private func fetchMissingInitialTrees(only: TreesSide? = nil) {
+        let server = only != .mac && !initialServerTreesDone && treesProc == nil
+        let local = only != .server && macSide && !initialLocalTreesDone && localTreesProc == nil
+        if server || local { pushTrees(server: server, local: local) }
+    }
+
     func streamDash() {
         serverFrameAt = Date()
         serverStreamState.reset()
@@ -755,29 +776,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         switch action {
         case let .error(errObj, basement):
             if let b = basement { takeTrees(b, server: server) }
+            else if waitingForFirstFrame { fetchMissingInitialTrees(only: server ? .server : .mac) }
             if server && serverSnapObj == nil && localSnapObj == nil {
                 for w in webs where readyDash.contains(ObjectIdentifier(w)) { w.callJS("window.mc && mc.update", [errObj]) }
             }
-        case let .heartbeat(usage, hostMetrics, paneEvents, basementFresh):
-            if server { serverFrameAt = Date(); if basementFresh { streamTreesAt = Date() } }
-            else { localFrameAt = Date(); if basementFresh { localStreamTreesAt = Date() } }
-            retakeStreamTrees(server: server, fresh: basementFresh, listedAt: obj["listedAt"])
-            // the board is unchanged, but its ts (the footer's Live), usage and host metrics move: republish like a full frame did
-            var snap = server ? serverSnapObj : localSnapObj
-            if snap != nil {
-                if let ts = obj["ts"] { snap?["ts"] = ts }
-                if let usage { snap?["usage"] = usage }
-                if let hostMetrics { snap?["hostMetrics"] = hostMetrics } else if obj["hostMetrics"] is NSNull { snap?["hostMetrics"] = nil }
-                if server { serverSnapObj = snap } else { localSnapObj = snap }
-                publishDashSnap(heartbeat: true)
-            }
-            if let paneEvents, !paneEvents.isEmpty {
-                var b = (server ? serverTreesObj : localTreesObj) ?? [:]
-                b["pane_events"] = paneEvents
-                let prevAt = server ? streamTreesAt : localStreamTreesAt
-                takeTrees(b, server: server)
-                if !basementFresh { if server { streamTreesAt = prevAt } else { localStreamTreesAt = prevAt } }
-            }
+        case let .heartbeat(_, _, paneEvents, fresh):
+            noteFrame(server: server, listingFresh: fresh, listedAt: obj["listedAt"])
+            acceptSnapshot(nil, server: server)
+            deliverPaneEvents(paneEvents, server: server)
         case .resyncNeeded:
             // Sequence gap or missing thumbs cache: gracefully force a full resync without tight restart loops.
             let now = Date()
@@ -792,97 +798,46 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 localStreamState.reset()
                 if let p = localDashProc, p.isRunning { p.terminate() } else { pushTrees(server: false, local: true) }
             }
-        case let .update(snap, basement, snapChanged, basementChanged, basementFresh, paneEvents):
-            if server { serverFrameAt = Date() } else { localFrameAt = Date() }
-            if basementChanged, let b = basement { takeTrees(b, server: server); if server { serverTreesFetched = false } else { localTreesFetched = false } }
-            else {
-                if basementFresh { if server { streamTreesAt = Date() } else { localStreamTreesAt = Date() } }
-                retakeStreamTrees(server: server, fresh: basementFresh, listedAt: obj["listedAt"])
-                if let paneEvents, !paneEvents.isEmpty {
-                    var b = (server ? serverTreesObj : localTreesObj) ?? [:]
-                    b["pane_events"] = paneEvents
-                    let prevAt = server ? streamTreesAt : localStreamTreesAt
-                    takeTrees(b, server: server)
-                    if !basementFresh { if server { streamTreesAt = prevAt } else { localStreamTreesAt = prevAt } }
-                }
+        case let .update(snap, basement, _, basementChanged, fresh, paneEvents):
+            noteFrame(server: server, listingFresh: fresh && !basementChanged, listedAt: obj["listedAt"])
+            if basementChanged, let basement {
+                takeTrees(basement, server: server)
+                if server { serverTreesFetched = false } else { localTreesFetched = false }
+            } else {
+                if waitingForFirstFrame && !fresh { fetchMissingInitialTrees(only: server ? .server : .mac) }
+                deliverPaneEvents(paneEvents, server: server)
             }
-            if snapChanged, let s = snap {
-                if server { serverSnapObj = s } else { localSnapObj = s }
-                publishDashSnap()
-            }
+            acceptSnapshot(snap, server: server)
         }
     }
 
-    // Background page builds: pucks whose layout is stale, greenlight.designParallel at a time.
-    var building = Set<String>()
-    var tried = [String: String]()  // name -> sig last attempted; retried only once the state moves on
-
-    func queueBuilds(_ l: String) {
-        guard let d = l.data(using: .utf8), let snap = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-              let pucks = snap["pucks"] as? [[String: Any]] else { return }
-        queueBuilds(pucks: pucks)
-    }
-
-    func queueBuilds(pucks: [[String: Any]]) {
-        greenlight.pucks = pucks
-        greenlight.voice.refs(pucks)  // the stage's MR chips follow the snapshot (#208)
-        if case let a = agentsOf(pucks), a != greenlight.agents { greenlight.agents = a }
-        greenlight.watched(pucks)
-        greenlight.fed(pucks)
-        for l in l1s.values { l.c.pucks = pucks; l.c.voice.refs(pucks); l.c.agents = greenlight.agents; l.c.fed(pucks) }  // the watch is the main chat's
-        for p in pucks where building.count < greenlight.designParallel {
-            guard let name = p["name"] as? String, let sig = p["sig"] as? String, p["built"] as? Bool == false,
-                  p["state"] as? String != "done", !building.contains(name), tried[name] != sig,
-                  name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { continue }
-            building.insert(name); tried[name] = sig
-            let h = workspaceHost(name: name, path: p["path"] as? String, fallback: host)
-            let fbs = fallbackCLIArgs(greenlight.activeDesignFallbacks, explicit: greenlight.designFallbacks != nil)
-            ssh("\(pyCmd(on: h))/dash.py page '\(name)' --model \(shellQuote(greenlight.designModel)) --effort \(shellQuote(greenlight.designEffort))\(fbs) >/dev/null", on: h, onExit: { [weak self] _ in
-                self?.building.remove(name); self?.pushBuilds()
-            })
-        }
-        pushBuilds()
-        queueSuggests(pucks)
-    }
-
-    // Background next steps: the hover card's button, written before the card opens. Only for pucks whose card shows
-    // the button (agent not working or waiting) and whose snapshot has no current suggestion.
-    var suggesting = Set<String>()  // in flight, background or asked for by a page; a second ask waits on the first
-    var suggestTried = [String: SuggestTry]()  // name -> suggest_key last attempted and when; see suggestDue
-    let suggestParallel = 3
-
-    func queueSuggests(_ pucks: [[String: Any]]) {
+    private func noteFrame(server: Bool, listingFresh: Bool, listedAt: Any?) {
         let now = Date()
-        for p in pucks where suggesting.count < suggestParallel {
-            guard let pick = backgroundSuggest(p), !suggesting.contains(pick.name), suggestDue(suggestTried[pick.name], key: pick.key, now: now) else { continue }
-            suggestTried[pick.name] = SuggestTry(key: pick.key, at: now)
-            suggest(pick.name)
-        }
+        if server { serverFrameAt = now } else { localFrameAt = now }
+        guard listingFresh else { return }
+        if server { streamTreesAt = now } else { localStreamTreesAt = now }
+        retakeStreamTrees(server: server, listedAt: listedAt)
     }
 
-    /// dash.py suggest for one workspace; every page gets the answer (mc.suggest), so an open hover card relabels at once.
-    func suggest(_ name: String) {
-        guard !suggesting.contains(name) else { return }
-        suggesting.insert(name)
-        var out = ""
-        let h = workspaceHost(name: name)
-        let fbs = fallbackCLIArgs(greenlight.activeNextFallbacks, explicit: greenlight.nextFallbacks != nil)
-        ssh("\(pyCmd(on: h))/dash.py suggest \(shellQuote(name)) --model \(shellQuote(greenlight.nextModel)) --effort \(shellQuote(greenlight.nextEffort))\(fbs)", on: h, onLine: { out += $0 }, onExit: { [weak self] code in
-            self?.suggesting.remove(name)
-            let js = safeJSONPayload(out, fallback: ["name": name, "error": noAnswer(h, code)])
-            self?.broadcastRawJSON("window.mc && mc.suggest", js)
-            self?.termWebs.forEach { $0.callJSRawJSON("window.term && term.suggest", js) }  // the sidebar card's button
-        })
+    private func acceptSnapshot(_ board: [String: Any]?, server: Bool) {
+        // Heartbeats and sidebar-only deltas already applied their metadata to the host's snapshot.
+        guard let snap = board ?? (server ? serverStreamState.lastSnap : localStreamState.lastSnap) else { return }
+        if server { serverSnapObj = snap } else { localSnapObj = snap }
+        publishDashSnap(heartbeat: board == nil)
     }
 
+    /// An event can arrive even if listing the worktrees failed. Deliver it without advancing the listing clock.
+    private func deliverPaneEvents(_ events: [[String: Any]]?, server: Bool) {
+        guard let events, !events.isEmpty else { return }
+        var payload = (server ? serverTreesObj : localTreesObj) ?? [:]
+        payload["pane_events"] = events
+        takeTrees(payload, server: server, refreshClock: false)
+    }
+
+    var dashboardWork = DashboardWork()
 
     var pushedDark = false, pushedTerm = ""  // the first tick pushes both
     var pushedRepos = "", pushedMono = "", pushedBell = "", pushedDecisions = "", pushedChat = "", pushedOrb = "", pushedMotion = 0.6, pushedSlide = 0.25, pushedLocal = localDefault
-    func pushBuilds() {
-        broadcastJS("window.mc && mc.builds", [["building": building.sorted(), "parallel": greenlight.designParallel]])
-    }
-
-
     /// A regular app now: app, Edit and Window menus. ⌘A/C/V/X/Z in text fields route through Edit.
     func mainMenu() {
         let bar = NSMenu()
@@ -2638,9 +2593,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     /// A frame said the stream's listing is unchanged since it last sent one: if a one-off fetch has replaced or staled the
     /// sidebar since, put the stream's listing back (newerTrees still keeps a fetch listed after this frame).
-    private func retakeStreamTrees(server: Bool, fresh: Bool, listedAt: Any?) {
+    private func retakeStreamTrees(server: Bool, listedAt: Any?) {
         let last = server ? serverStreamState.lastBasement : localStreamState.lastBasement
-        guard let b = streamTreesToRetake(last, fetched: server ? serverTreesFetched : localTreesFetched, fresh: fresh, listedAt: listedAt) else { return }
+        guard let b = streamTreesToRetake(last, fetched: server ? serverTreesFetched : localTreesFetched, fresh: true, listedAt: listedAt) else { return }
         takeTrees(b, server: server)
         // done once the stream's listing is the one shown; a fetch listed after this frame keeps it pending for the next one
         let now = server ? serverTreesObj : localTreesObj
@@ -2650,9 +2605,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// every 5 s. A fresh one keeps the tick's `dash.py trees` away; that fetch stays for a tree op, ↻, and a stream that's down
     /// or an older host's that sends none.
     /// Each host's frames stamp their own time (never treesAt, the fetch's start: a hung fetch is still cut off at 60 s).
-    func takeTrees(_ b: [String: Any], server: Bool) {
-        if server { serverTreesObj = newerTrees(b, over: serverTreesObj); initialServerTreesDone = true; streamTreesAt = Date(); paneReplay.start() }
-        else { localTreesObj = newerTrees(b, over: localTreesObj); initialLocalTreesDone = true; localStreamTreesAt = Date() }
+    func takeTrees(_ b: [String: Any], server: Bool, refreshClock: Bool = true) {
+        if server {
+            serverTreesObj = newerTrees(b, over: serverTreesObj)
+            initialServerTreesDone = true
+            if refreshClock { streamTreesAt = Date() }
+            paneReplay.start()
+        } else {
+            localTreesObj = newerTrees(b, over: localTreesObj)
+            initialLocalTreesDone = true
+            if refreshClock { localStreamTreesAt = Date() }
+        }
         publishTrees()
     }
     /// When the sidebar was last fresh: a trees fetch, or the frames of every host it lists (a Mac whose stream keeps failing
@@ -2662,11 +2625,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     /// One host's side of the sidebar, for treesCall.
     func treesHost(_ side: TreesSide) -> TreesHost {
-        side == .server
-            ? TreesHost(up: dashProc?.isRunning == true, frameAt: streamTreesAt, fetchAt: treesAt, pokedAt: serverPokedAt,
-                        listed: serverTreesObj != nil, shown: lastTreesObj != nil)
-            : TreesHost(up: localDashProc?.isRunning == true, frameAt: localStreamTreesAt, fetchAt: localTreesAt, pokedAt: localPokedAt,
-                        listed: initialLocalTreesDone, shown: lastTreesObj != nil)
+        let server = side == .server
+        let up = (server ? dashProc : localDashProc)?.isRunning == true
+        let fetching = (server ? treesProc : localTreesProc) != nil
+        let loaded = server ? initialServerTreesDone : initialLocalTreesDone
+        return TreesHost(up: up, frameAt: server ? streamTreesAt : localStreamTreesAt,
+                         fetchAt: server ? treesAt : localTreesAt, pokedAt: server ? serverPokedAt : localPokedAt,
+                         listed: server ? serverTreesObj != nil : initialLocalTreesDone, shown: lastTreesObj != nil,
+                         firstRequestPending: !loaded && (fetching || (waitingForFirstFrame && up)))
     }
     /// The sidebar's trees for `ask`, each host on its own (`only`: the one an op ran on), as treesCall decides: a live stream is
     /// left alone, or poked for its next frame now; a host whose stream is down, stale or unanswered, or that never listed, is fetched.
@@ -3331,32 +3297,4 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         greenlight.inboxOpen = !greenlight.waiting.isEmpty
         show()
     }
-}
-
-
-/// A background `suggest` the queue started: the key it was for, and when.
-struct SuggestTry { let key: String; let at: Date }
-let suggestRetrySecs: TimeInterval = 600
-
-/// The queue asks again for a puck it already tried once its next step moves on (a new key), or after suggestRetrySecs
-/// under the same key: the run failed (a usage limit, a host that didn't answer), since a written one makes the snapshot's
-/// `suggestion` current and the puck is no pick. suggest_key moves only with the step, so without the retry a failed run
-/// would leave the card without a next step until the step moved.
-func suggestDue(_ tried: SuggestTry?, key: String, now: Date) -> Bool {
-    guard let tried else { return true }
-    return tried.key != key || now.timeIntervalSince(tried.at) >= suggestRetrySecs
-}
-
-/// The background `suggest` queue's pick from a snapshot puck: (its name, the key its next step is written under) when a
-/// card would show that step and the snapshot has none current for it, else nil. The key is dash.py's suggest_key (what
-/// the step is written from, so an agent coming and going doesn't rewrite it), or a host's older dash.py's sig. A card
-/// never shows the step of a puck with a move (dash.py moves: the smart button takes its place) whose advice line is a
-/// rule's, and nothing is written while its agent works or asks.
-func backgroundSuggest(_ p: [String: Any]) -> (name: String, key: String)? {
-    guard let name = p["name"] as? String, let key = p["suggest_key"] as? String ?? p["sig"] as? String, p["suggestion"] is NSNull,
-          p["state"] as? String != "done",
-          !["working", "waiting"].contains((p["agent"] as? [String: Any])?["state"] as? String ?? ""),
-          name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return nil }
-    if let mv = p["moves"] as? [Any], !mv.isEmpty, !(p["advice"] is NSNull) { return nil }
-    return (name, key)
 }

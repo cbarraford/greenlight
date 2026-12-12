@@ -215,7 +215,7 @@ let actedVerb = ["merge": "merge", "ready": "mark ready", "signoff": "sign off",
 /// worktrees or repos, `hold` is another project's and waits until you're in a window that shows it. nil scope: every project's.
 func inScope(_ fresh: [String: String], _ pucks: [[String: Any]], _ scope: String?) -> (ask: [String: String], hold: [String: String]) {
     guard let scope, let o = (try? JSONSerialization.jsonObject(with: Data(scope.utf8))) as? [String: Any] else { return (fresh, [:]) }
-    let paths = o["paths"] as? [String] ?? [], repos = o["repos"] as? [String] ?? []
+    let paths = Set(o["paths"] as? [String] ?? []), repos = Set(o["repos"] as? [String] ?? [])
     let shown = Set(pucks.filter { p in  // a needing one: a same-named workspace elsewhere that's fine doesn't let another project's in
         p["state"] as? String == "needs"
             && ((p["path"] as? String).map(paths.contains) == true || (p["repo"] as? String).map { !$0.isEmpty && repos.contains($0) } == true)

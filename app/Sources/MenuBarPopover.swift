@@ -124,6 +124,7 @@ final class Glance: ObservableObject {
     @Published var prompt: GlancePrompt?
     @Published var promptMore = 0
     private var pucks: [[String: Any]] = []
+    private var lastAsked = Set<String>()
     func update(pucks p: [[String: Any]]? = nil, usage: [[String: Any]]?? = nil, asked: Set<String>) {
         if let p {
             pucks = p
@@ -131,8 +132,11 @@ final class Glance: ObservableObject {
             if found.top != prompt { prompt = found.top }
             if found.more != promptMore { promptMore = found.more }
         }
-        let n = glanceCounts(pucks, asked: asked)
-        if n != counts { counts = n }
+        if p != nil || lastAsked != asked {
+            lastAsked = asked
+            let n = glanceCounts(pucks, asked: asked)
+            if n != counts { counts = n }
+        }
         if let usage { let m = glanceMeters(usage); if m != meters { meters = m } }
     }
 }
