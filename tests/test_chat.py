@@ -3759,7 +3759,8 @@ def test_chief_scoped_provider_launch(engine, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("engine", ["codex", "agy"])
-def test_chief_provider_denial_turn(engine, tmp_path, monkeypatch):
+@pytest.mark.parametrize("limited", [False, True])
+def test_chief_provider_denial_turn(engine, limited, tmp_path, monkeypatch):
     _isolate_approvals(tmp_path, monkeypatch)
     monkeypatch.setenv("GREENLIGHT_REQUEST", "")
     monkeypatch.setattr(chat.harness, "CONFIG", {})
@@ -3775,23 +3776,32 @@ def test_chief_provider_denial_turn(engine, tmp_path, monkeypatch):
                    "arguments": {"command": cmd}, "status": "failed", "result": {"structured_content": {"approval_required": True}}}},
                   {"type": "item.completed", "item": {"type": "file_change", "status": "denied"}},
                   {"type": "turn.completed", "usage": {}}]
+    launches = tmp_path / "launches"
     fixture = tmp_path / "provider"
+    exit_status = "rate limit exceeded" if limited else 0
     fixture.write_text("#!/usr/bin/env python3\nimport sys\ns=sys.stdin.read()\n"
-                       f"if 'APPROVED RUN: Greenlight already ran' not in s: print({chr(10).join(map(json.dumps, stream))!r})\n")
+                       f"with open({str(launches)!r}, 'a') as log: log.write('x')\n"
+                       f"if 'APPROVED RUN: Greenlight already ran' in s: sys.exit({exit_status!r})\n"
+                       f"print({chr(10).join(map(json.dumps, stream))!r})\n")
     fixture.chmod(0o700)
     monkeypatch.setattr(chat.harness, "binary", lambda n: str(fixture))
     events = []
     monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
     chat.turn("please check", engine, None)
+    assert launches.read_text() == "x"  # an empty reply with a denial must not trigger an ignored-message retry
     cards = [e["items"] for e in events if e["e"] == "approval"][0]
     assert cards[0]["what"] == cmd and not cards[0]["always"] and engine in cards[0]["tool"]
     assert cards[1:] and all(c["kind"] == "blocked" for c in cards[1:])
     ids = [cards[0]["id"]]
+    delivery = tmp_path / (chat.QUESTION_DELIVERY + chat.scope_suffix())
+    delivery.write_text("pending")
     chat.turn("approved", "claude", None, approve_ids=ids)
     assert not events[-1]["ok"] and "provider" in events[-1]["text"]
+    assert delivery.read_text() == "stale"
     assert not any(e["e"] == "step_done" and "approved-once" in e["out"] for e in events)
     chat.turn("approved", engine, None, approve_ids=ids, always=True)
     assert not events[-1]["ok"] and "Approve once" in events[-1]["text"]
+    assert delivery.read_text() == "stale"
     monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
     import greenlight
     monkeypatch.setattr(greenlight, "STATE", tmp_path)
@@ -3803,8 +3813,16 @@ def test_chief_provider_denial_turn(engine, tmp_path, monkeypatch):
     chat.turn("approved", engine, None, approve_ids=ids, fallbacks=["claude"])
     assert len(events) == 1 and not events[0]["ok"] and "usage limit" in events[0]["text"]
     assert ids[0] in chat._load_approvals()
+    assert delivery.read_text() == "stale"
     usage.unlink()
-    chat.turn("approved", engine, None, approve_ids=ids)
+    chat.turn("approved", engine, None, approve_ids=ids, fallbacks=["claude"])
+    assert launches.read_text() == "xx"
+    if limited:
+        assert not events[-1]["ok"] and "rate limit exceeded" in events[-1]["text"]
+        chat.harness.clear_limit(engine)
+    else:
+        assert events[-1]["ok"]
+    assert not any(e["e"] == "fallback" for e in events)
     assert events[1]["e"] == "approval_accepted"
     assert any(e["e"] == "step_done" and e["out"] == "approved-once" for e in events)
     assert not chat.chief_perms.load_always()

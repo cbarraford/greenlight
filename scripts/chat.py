@@ -1435,7 +1435,7 @@ def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child):
         raw = getattr(norm, engine)(d)
         _mask_attachment_events(raw, hiding, needles, private)
         evs = norm.phrase(norm.track(raw))  # track first, so its "Thinking" gets a phrase too
-        if check and any(e["e"] == "done" and e["ok"] and IGNORED.match(e["text"] or "") for e in evs):
+        if check and not norm.denials and any(e["e"] == "done" and e["ok"] and IGNORED.match(e["text"] or "") for e in evs):
             kill_child()
             p.wait()
             return sid, state, "retry"
@@ -1841,10 +1841,12 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
             TURN["stale_note"] = stale_question_notice(reason)
             TURN["stale_cleared"] = True
         if approve_ids and always and harness.route(model)[0] != "claude":
-            return emit(e="done", ok=False, text="Always allow requires Claude. Approve once on the original provider.",
-                        context=0, window=None, ms=None)
-        allow, execs, err_msg = _reserve_approvals_unlocked(approve_ids, model, allow)
+            err_msg = "Always allow requires Claude. Approve once on the original provider."
+        else:
+            allow, execs, err_msg = _reserve_approvals_unlocked(approve_ids, model, allow)
         if err_msg:
+            if TURN["stale_cleared"]:
+                _mark_question_stale_unlocked()
             return emit(e="done", ok=False, text=err_msg, context=0, window=None, ms=None)
         _write_private(path, json.dumps({"id": token, "pid": os.getpid(), "birth": birth}))
         reserved_gen = generation_unlocked()
