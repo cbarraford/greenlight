@@ -633,6 +633,52 @@ const PROJ = [{id: "p1", name: "Platform", repos: ["acme/widgets"], dirs: ["/not
 const groups = page => page.$$eval("#tree .grp.prj", d => d.map(x => x.querySelector(".gn").textContent));
 const names = page => page.$$eval("#tree .ws .wn", d => d.map(x => x.textContent));
 
+test("sidebar animates working badges only when visible", async page => {
+  await page.evaluate(() => {
+    const trees = Array.from({length: 80}, (_, i) => ({
+      name: "w" + i, path: "/w/" + i, project: "org/widgets", ade: "orca", agent: "working"
+    }));
+    term.workspaces({trees});
+  });
+  const last = page.locator('#tree .ws svg[data-icon="working"]').last();
+  await page.waitForFunction(() => document.querySelector('#tree .ws[data-offscreen] svg[data-icon="working"]'));
+  assert.equal(await last.evaluate(el => getComputedStyle(el).animationPlayState), "paused");
+  await last.scrollIntoViewIfNeeded();
+  await page.waitForFunction(() => ![...document.querySelectorAll('#tree .ws svg[data-icon="working"]')].at(-1).closest("[data-offscreen]"));
+  assert.equal(await last.evaluate(el => getComputedStyle(el).animationPlayState), "running");
+  await page.evaluate(() => term.workspaces({trees: []}));
+  assert.equal(await page.evaluate(() => watchedRows.size), 0);
+  assert.deepEqual(page._errs, []);
+});
+
+test("sidebar refresh reuses stable rows, updates badges and regroups split repos", async page => {
+  const result = await page.evaluate(() => {
+    term.projects([{id: "folder", name: "Folder", repos: [], dirs: ["/w/sidebar"]}]);
+    const row = name => document.querySelector('.ws[data-k="w/w/' + name + '"]');
+    const stable = row("widgets"), changed = row("fix-login");
+    const create = document.createElement.bind(document);
+    let builds = 0;
+    document.createElement = (...args) => { if (args[0] === "div") builds++; return create(...args) };
+    try {
+      term.workspaces(window.__T);
+      const unchanged = builds;
+      builds = 0;
+      const snap = structuredClone(window.__T);
+      snap.trees[1].agent = "none";
+      snap.trees[1].state = "crashed";
+      term.workspaces(snap);
+      return {unchanged, edited: builds, same: row("widgets") === stable && changed === row("fix-login"),
+        badge: changed.querySelector(".badge")?.textContent, list: window.__posts.filter(m => m.cmd === "title").at(-1).list};
+    } finally { document.createElement = create }
+  });
+  assert.ok(result.same);
+  assert.ok(result.edited > result.unchanged, "only the changed workspace needs fresh markup");
+  assert.match(result.badge, /Crashed/);
+  assert.deepEqual(result.list[0].paths, ["/w/sidebar"]);
+  assert.deepEqual(result.list[1].repos, ["acme/widgets"], "split repo cannot be advertised as wholly unassigned");
+  assert.deepEqual(page._errs, []);
+});
+
 test("projects: repos and folders group under their project; a repo in none keeps its own header", async page => {
   await page.evaluate(p => term.projects(p), PROJ);
   assert.deepEqual(await groups(page), ["octo/greenlight", "Platform", "Greenlight"]);
