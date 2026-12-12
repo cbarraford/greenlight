@@ -16,15 +16,13 @@ private final class FakeGemini {
     var port: UInt16 { l.port?.rawValue ?? 1 }
     var seen: (requests: [String], frames: [[String: Any]], early: Int) { q.sync { (requests, frames, early) } }
     func push(_ f: Data) { q.sync { conns.last?.send(content: f, completion: .contentProcessed { _ in }) } }  // a frame on the newest connection
-    private func serve(_ c: NWConnection, _ buf: Data, _ r: WSReader?, refused: Bool = false) {
+    private func serve(_ c: NWConnection, _ buf: Data, _ r: WSReader?) {
         c.receive(minimumIncompleteLength: 1, maximumLength: 1 << 16) { [weak self] d, _, done, err in
             guard let self else { return c.cancel() }
-            var buf = buf + (d ?? Data()), r = r, refused = refused
+            var buf = buf + (d ?? Data()), r = r
             if r == nil, let h = buf.range(of: Data("\r\n\r\n".utf8)) {
                 let req = String(decoding: buf[..<h.upperBound], as: UTF8.self)
                 self.requests.append(req); buf = Data(buf[h.upperBound...]); r = WSReader(); self.answered = false
-                // Exercise the refused key on the same listening port as the successful handshake.
-                refused = req.contains("\r\nx-goog-api-key: nope\r\n")
                 let n = req.components(separatedBy: "\r\n").first { $0.hasPrefix("Sec-WebSocket-Key: ") }.map { String($0.dropFirst(19)) } ?? ""
                 c.send(content: Data("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(wsAccept(n))\r\n\r\n".utf8), completion: .contentProcessed { _ in })
             }
@@ -34,16 +32,12 @@ private final class FakeGemini {
                     self.frames.append(o)
                     if o["setup"] == nil, !self.answered { self.early += 1 }
                     if o["setup"] != nil {  // answered a little later, as Google does: anything sent meanwhile must wait
-                        let reply = refused ? [wsFrame(0x8, Data([0x03, 0xEF]) + Data("API key not valid. Please pass a valid API key.".utf8), mask: nil)] : self.after
-                        self.q.asyncAfter(deadline: .now() + self.setupDelay) {
-                            self.answered = true
-                            reply.forEach { c.send(content: $0, completion: .contentProcessed { _ in }) }
-                        }
+                        self.q.asyncAfter(deadline: .now() + self.setupDelay) { self.answered = true; self.after.forEach { c.send(content: $0, completion: .contentProcessed { _ in }) } }
                     }
                 }
                 buf = Data(); r = rr
             }
-            if done || err != nil { c.cancel() } else { self.serve(c, buf, r, refused: refused) }
+            if done || err != nil { c.cancel() } else { self.serve(c, buf, r) }
         }
     }
 }
@@ -118,11 +112,13 @@ func runGeminiUnitTests(check: (String, Bool) -> Void) {
               && audio?["mimeType"] as? String == "audio/pcm;rate=16000" && (audio?["data"] as? String).flatMap { Data(base64Encoded: $0) }?.count == 3200)
     }
     do {  // a bad key: Google upgrades the socket, then closes it with 1007
-        let l = LiveVoice(); l.api = .gemini; l.endpoint = ("127.0.0.1", fake.port, false)
+        let bad = FakeGemini(); bad.setupDelay = 0.02; spin(3) { bad.l.state == .ready }
+        bad.after = [wsFrame(0x8, Data([0x03, 0xEF]) + Data("API key not valid. Please pass a valid API key.".utf8), mask: nil)]
+        let l = LiveVoice(); l.api = .gemini; l.endpoint = ("127.0.0.1", bad.port, false)
         var evs = [LiveEvent]()
         l.open("nope") { evs.append($0) }
         spin(5) { !evs.isEmpty }
-        l.close()
+        l.close(); bad.l.cancel()
         check("gemini: a refused key ends the session saying so (\(evs))", evs == [.closed("refused the Gemini key (1007)")])
     }
     runGeminiVoiceTests(fake, check: check)
