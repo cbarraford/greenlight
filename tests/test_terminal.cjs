@@ -1921,19 +1921,42 @@ test("Retina canvas reset repaints clean rows in both panes without a PTY resize
   } finally { await page.close() }
 });
 
-test("canvas restoration at 1x repaints once even when the scale is unchanged", async page => {
-  const pixel = await page.evaluate(() => {
-    const t = cur.focus.t, r = t.renderer, c = r.canvas;
-    const paint = () => r.render(t.wasmTerm, false, t.viewportY, t, t.scrollbarOpacity);
-    paint();
-    c.width = c.width;
-    c.dispatchEvent(new Event("contextrestored"));
-    paint();
-    paint();
-    return r.ctx.getImageData(10, c.height - 10, 1, 1).data[3];
-  });
-  assert.equal(pixel, 255);
-  assert.deepEqual(await posts(page, "canvasReset"), [{cmd: "canvasReset", reason: "restored", scale: 1}]);
+// What WebKit leaves after its GPU process restarts: blank canvases, no event, and a getTransform() that still answers the old scale.
+for (const scale of [1, 2]) test(`a canvas lost with its GPU process repaints every row once at ${scale}x, though getTransform() still looks right`, async original => {
+  const page = await boot(original.context().browser(), null, "", TREES, scale);
+  try {
+    const got = await page.evaluate(() => {
+      const t = cur.focus.t, r = t.renderer, ctx = r.ctx, c = r.canvas;
+      drawLoop(cur.focus, false);  // only the paints below
+      const rows = [], scales = [], line = r.renderLine, set = ctx.setTransform;
+      r.renderLine = function(cells, y, cols){ rows.push(y); return line.call(this, cells, y, cols) };
+      ctx.setTransform = function(...m){ scales.push(m); return set.apply(this, m) };
+      const paint = () => { rows.length = scales.length = 0; r.render(t.wasmTerm, false, t.viewportY, t, t.scrollbarOpacity); return {rows: new Set(rows).size, scales: [...scales]} };
+      const pixel = () => [...ctx.getImageData(c.width - 2 * r.metrics.width * r.devicePixelRatio, c.height - 1.5 * r.metrics.height * r.devicePixelRatio, 1, 1).data];
+      const lose = x => { x.save(); set.call(x, 1, 0, 0, 1, 0, 0); x.clearRect(0, 0, x.canvas.width, x.canvas.height); x.restore() };
+      t.write(`\x1b[${t.rows - 1};${t.cols - 8}H\x1b[48;2;255;50;20m        \x1b[0m\x1b[H`);
+      r.sentinelAt = -Infinity; paint();
+      const before = pixel(), clean = paint();
+      lose(ctx); lose(r.sentinel); DITHER.set("stale", null);
+      const matrix = ctx.getTransform().a, soon = paint();  // looked at less than 250 ms ago
+      // still down: the pixel won't hold, so nothing is repaired or reported yet, and the next frame looks again
+      const fill = r.sentinel.fillRect; r.sentinel.fillRect = () => {}; r.sentinelAt = -Infinity;
+      const down = paint(), early = __posts.filter(m => m.cmd === "canvasReset").length;
+      r.sentinel.fillRect = fill;
+      const first = paint(), after = pixel(), stale = DITHER.has("stale");
+      r.sentinelAt = -Infinity;
+      return {before, clean, matrix, soon, down, early, first, after, stale, second: paint(), height: t.rows};
+    });
+    assert.deepEqual(got.before, [255, 50, 20, 255]);
+    assert.equal(got.matrix, scale, "the JS matrix hides the loss");
+    for (const k of ["clean", "soon", "down", "second"]) assert.deepEqual(got[k], {rows: 0, scales: []}, k);
+    assert.equal(got.early, 0);
+    assert.deepEqual(got.first, {rows: got.height, scales: [[scale, 0, 0, scale, 0, 0]]}, "the first frame after it's back");
+    assert.deepEqual(got.after, got.before);
+    assert.equal(got.stale, false, "the shade patterns are made again");
+    assert.deepEqual(await posts(page, "canvasReset"), [{cmd: "canvasReset", reason: "restored", scale}]);
+    assert.deepEqual(page._errs, []);
+  } finally { await page.close() }
 });
 
 test("block elements are drawn to the cell, not by the font: ░▒▓ a seamless 2×2 device-pixel dither, █▌▄ their exact part", async page => {

@@ -1093,9 +1093,7 @@ function newPane(tab, cmd, session = sid(), from){  // from: the pane whose live
   head.addEventListener("mousedown", e => paneDrag(e, p));  // a split pane by its header to the strip: its own tab again
   return {p, mount(){
     t.open(host);
-    const renderer = t.renderer;
-    renderer.canvas.addEventListener("contextrestored", () => { renderer.contextRestored = true });
-    renderer.onCanvasReset = (reason, scale) => post({cmd: "canvasReset", reason, scale});
+    t.renderer.onCanvasReset = (reason, scale) => { DITHER.clear(); post({cmd: "canvasReset", reason, scale}) };  // its patterns went with the canvas: they'd draw solid
     ownBlocks(t); edgeScroll(t); dragCursor(p); fit.fit(); fit.observeResize(); idleOffscreen(p, host); if (tab.r.hidden) drawLoop(p, false);  // the app's split into a tab not on screen
     t.attachCustomKeyEventHandler(e => { const s = e.metaKey || e.isComposing ? null : ghostKey(t, e); if (s) t.input(s, true); return typeof s === "string" });
     const sm = t.selectionManager, selected = sm.hasSelection.bind(sm);
