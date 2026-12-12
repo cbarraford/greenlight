@@ -2579,7 +2579,7 @@ function wsMenu(e, ws, w, into){
     } else {
       const nx = btn("nx", "", () => {
         const live = wsInfo(ws), s = suggFor(pk, w.suggest_key);
-        if (!live || live.suggest_key !== w.suggest_key || ["working", "waiting"].includes(live.agent)) return;
+        if (!s || !live || live.suggest_key !== w.suggest_key || ["working", "waiting"].includes(live.agent)) return;
         if (s?.error || (failedCI && w.suggest_key && !s?.keyed)) {
           sugg.delete(pk); suggAsked.delete(pk); askSugg(pk, false, w.suggest_key);
           drawNext(); drawRec(); return;
@@ -2749,11 +2749,14 @@ function drawNext(nx = $("card").querySelector(".nx")){
   if (!nx) return;
   const s = suggFor(nx.dataset.pk, nx.dataset.key), busy = nx.dataset.busy;
   if (nx.dataset.ci && (!s?.prompt || (nx.dataset.key && !s.keyed))) {
-    nx.hidden = false; nx.disabled = !s || !!busy; nx.title = busy || s?.error || "";
+    nx.setAttribute("aria-disabled", String(!s || !!busy));
+    nx.setAttribute("aria-busy", String(!s));
+    nx.hidden = false; nx.disabled = !!busy; nx.title = busy || s?.error || "";
     nx.innerHTML = I.spark(16) + `<span><b>Fix CI</b><small>${s ? "Retry preparing fix prompt" : "Preparing fix prompt"}</small></span>`;
     return;
   }
   // none for this state yet: the last one written, greyed and unclickable (a click starts an agent on it at once) until the new one lands
+  nx.removeAttribute("aria-disabled"); nx.removeAttribute("aria-busy");
   const old = !s && (sugg.get(nx.dataset.pk)?.prompt ? sugg.get(nx.dataset.pk) : suggOld.get(nx.dataset.pk));
   nx.hidden = !!s && !s.prompt;  // no goal to work toward, or the model had nothing
   nx.disabled = !s || !!busy; nx.title = busy || (old ? `Out of date, updating: ${old.prompt}` : s?.prompt || ""); nx.classList.toggle("old", !!old);
