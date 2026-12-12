@@ -171,6 +171,8 @@ def _codex_question_menu(rows, capture):
 def draft(lines, *, capture=None):
     """Text in the agent's input box the user hasn't sent: Claude's ❯ box, Codex's ›, Gemini's │ > … │ (menu rows aren't).
     A plain-text read can't tell a dim placeholder from typed text: the known placeholders read as empty."""
+    if q := agy_question(lines):
+        return q["typed"]
     box, open_ = [], False
     for i, x in enumerate(lines):
         t = x.strip()
@@ -478,9 +480,55 @@ def _prompt_cmd(rows, top, i, last, agent, kind="", text=""):
     return ""
 
 
+AGY_HEAD_RE = re.compile(r"Question (\d+)/(\d+):(?: (\S.*))?")
+AGY_OPTION_RE = re.compile(r"([> ]) (\d+)\.(?: \[([ x])\])?(?: (.*))?")
+AGY_FOOT_RE = re.compile(r"\s+(?:↑/↓ Nav|enter Submit)")  # cut short by a narrow pane; its permission prompts' starts the same
+
+
+def agy_question(lines):
+    """Antigravity's ask_question picker, when it's the last thing on screen, else None:
+    {index, total, question, options: [(digit, label)], checked: digits or None when only one can be picked, write: the digit
+    of Write-in, the last row only this picker has, cursor: the highlighted digit, writing: the Write-in box is open, typed:
+    the text in it}. Its rows wrap to the left edge, and a pane too short for it scrolls its question off (question "")."""
+    rows = [t for x in lines if (t := plain(str(x)).rstrip())]
+    feet = [i for i, x in enumerate(rows) if AGY_FOOT_RE.match(x)]
+    foot = feet[-1] if feet else -1
+    if foot < 0 or len(rows) - 1 - foot > PROMPT_TAIL or any(x.lstrip()[0] in "❯›>─●" for x in rows[foot + 1:]):
+        return None  # back at its composer, or at work
+    old = feet[-2] if len(feet) > 1 else -1  # an earlier picker's footer: what's above it isn't this one's
+    head = max((i for i in range(old + 1, foot) if AGY_HEAD_RE.fullmatch(rows[i])), default=-1)
+    start = max(old, head) + 1
+    box = next((i for i in range(start, foot) if rows[i].strip() == "Your answer:"), None)
+    m = AGY_HEAD_RE.fullmatch(rows[head]) if head >= 0 else None
+    body = rows[start:foot if box is None else box]
+    first = max((i for i, x in enumerate(body) if (o := AGY_OPTION_RE.fullmatch(x)) and o[2] == "1"), default=0)  # the question may hold a list too
+    question = " ".join([m[3] or "", *map(str.strip, body[:first])]).strip() if m else ""
+    opts: list[tuple[str, str]] = []
+    marks: list[str | None] = []
+    cursor: list[str] = []
+    for x in body[first:]:
+        o = AGY_OPTION_RE.fullmatch(x)
+        if o and opts and int(o[2]) != int(opts[-1][0]) + 1:
+            opts, marks, cursor = [], [], []  # option 1 scrolled off: a list in the reply above it
+        if o:
+            opts.append((o[2], o[4] or ""))
+            marks.append(o[3])
+            cursor += [o[2]] if o[1] == ">" else []
+        elif opts:
+            opts[-1] = (opts[-1][0], f"{opts[-1][1]} {x.strip()}".strip())
+    if len(cursor) != 1 or not re.fullmatch(r"Write-in(?:\.{3}|…)", opts[-1][1]):
+        return None
+    write = opts.pop()[0]
+    return {"index": int(m[1]) if m else 0, "total": int(m[2]) if m else 0, "question": question, "options": opts, "write": write,
+            "checked": {k for (k, _), c in zip(opts, marks, strict=False) if c == "x"} if opts and all(marks[:-1]) else None,
+            "cursor": cursor[0], "writing": box is not None, "typed": "" if box is None else " ".join(x.strip() for x in rows[box + 1:foot])}
+
+
 def prompt_ask(lines):
     """The known prompt (PROMPTS) the agent is stopped on at the bottom of its screen, else None:
     {agent, kind, text (its question), cmd (the command it asks to run, when it shows one)}."""
+    if q := agy_question(lines):
+        return {"agent": "agy", "kind": "question", "text": clean_prompt_str(q["question"])[:200], "cmd": ""}
     rows = _prompt_rows(lines)
     last = max((i for i, x in enumerate(rows) if OPTION_RE.match(x)), default=-1)
     last = max(last, _unnumbered_trust_last(rows))
@@ -588,8 +636,8 @@ def on_screen(questions, tail):
         return False
     if any(TABS_RE.match(str(x)) for x in tail):
         return True
-    screen = " ".join(" ".join(str(x).lstrip("│ ") for x in tail).split())
-    return any((w := " ".join(str(q.get("question") or "").split())[:40]) and w in screen for q in questions if isinstance(q, dict))
+    screen = "".join("".join(str(x).lstrip("│ ") for x in tail).split())  # without spaces: a row can break at a hyphen
+    return any((w := "".join(" ".join(str(q.get("question") or "").split())[:40].split())) and w in screen for q in questions if isinstance(q, dict))
 
 
 def claude_ask(path, tail):

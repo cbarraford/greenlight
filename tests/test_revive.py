@@ -614,10 +614,8 @@ def test_discovery_distinguishes_invalid_ambiguous_and_switched_writers(home, mo
     assert ab._revive_one("mc-demo", scan(), []) == "invalid"
 
 
-@pytest.mark.parametrize("operation", ["open", "readlink"])
+@pytest.mark.parametrize("operation", ["open", *(["readlink"] if sys.platform.startswith("linux") else [])])  # /proc's links: Linux only
 def test_session_lookup_io_error_keeps_the_same_writer(home, monkeypatch, operation):
-    if operation == "readlink" and not sys.platform.startswith("linux"):
-        pytest.skip("Linux descriptor listing")
     f = home / "rollout-current.jsonl"
     f.write_text(json.dumps({"payload": {"source": "cli", "id": "known"}}))
     monkeypatch.setattr(ab, "_server_start", lambda: 10)

@@ -605,3 +605,335 @@ def test_codex_update_prompt_keeps_the_title():
     tail = [title, "› 1. Update now", "  2. Skip", "  3. Skip until next version", "Press enter to continue"]
     assert ade_common.prompt_ask(tail)["kind"] == "update"
     assert _ask({"state": "waiting", "agentType": "codex"}, tail)["question"] == title
+
+
+# Codex 0.177.1 in an 80-column pane, then a 46-column one: descriptions wrap over three rows, and a label beside its own
+CODEX_80 = [
+    "› ASKTYP", "", "  Question 1/1 (1 unanswered)", "  How should the sync job handle a failed upload?", "",
+    "  › 1. Retry with backoff (Recommended)  Handles brief outages on its own, but",
+    "                                         a long outage delays the report by up",
+    "                                         to an hour.",
+    "    2. Fail fast                         You see the failure right away, but",
+    "                                         every network blip needs a manual",
+    "                                         rerun.",
+    "    3. None of the above                 Optionally, add details in notes",
+    "                                         (tab)", "",
+    "  tab to add notes | enter to submit answer | esc to interrupt"]
+CODEX_46 = [
+    "  Question 1/1 (1 unanswered)", "  How should the sync job handle a failed", "  upload?", "",
+    "  › 1. Retry with backoff      Handles brief", "       (Recommended)           outages on",
+    "                               its own, but", "                               a long outage",
+    "                               delays the", "                               report by up",
+    "                               to an hour.", "    2. Fail fast               You see the",
+    "                               failure right", "                               away, but",
+    "                               every network", "                               blip needs a",
+    "                               manual rerun.", "    3. None of the above       Optionally,",
+    "                               add details", "                               in notes",
+    "                               (tab)", "",
+    "  tab to add notes | enter to submit answer", "  esc to interrupt"]
+
+
+def test_codex_labels_survive_hyphens_and_rows_that_look_like_menus():
+    # Codex 0.177.1 at 60 columns: a label and a description break at their hyphens
+    tail = ["  Question 1/1 (1 unanswered)", "  How should the zero-downtime sync job handle a well-known-", "  failed upload?", "",
+            "  › 1. Queue for a well-known-later-     Nothing is lost,", "       date and time                     but back-off-",
+            "                                         aware rows stay. Press", "                                         Enter to confirm, or",
+            "                                         1. Back up first.", "    2. Keep B                            Drop A",
+            "    3. None of the above                 Optionally, add", "                                         details in notes",
+            "                                         (tab)", "", "  tab to add notes | enter to submit answer", "  esc to interrupt"]
+    queue = {"label": "Queue for a well-known-later-date and time",
+             "description": "Nothing is lost, but back-off-aware rows stay. Press Enter to confirm, or 1. Back up first."}
+    q = {"question": "How should the zero-downtime sync job handle a well-known-failed upload?", "options": [queue, {"label": "Keep B", "description": "Drop A"}]}
+    _, opts, details = dash._codex_labels(dash.menu(tail), [q], tail)
+    assert opts == [("1", queue["label"]), ("2", "Keep B"), ("3", "None of the above")] and details["1"] == queue["description"]
+    stale = {**q, "options": [queue, {"label": "Keep A", "description": "Drop B"}]}  # another rollout's words, in another order
+    assert dash._codex_labels(dash.menu(tail), [stale], tail)[1][1] == ("2", "Keep B                            Drop A")
+
+
+def test_codex_labels_hold_when_the_first_option_is_out_of_the_menus_reach():
+    long = [f"                       word{i}" for i in range(34)]  # menu() reads 30 rows
+    tail = ["  Question 1/1 (1 unanswered)", "  Which?", "", "  › 1. Long             start", *long, "    2. Skip             Drop it",
+            "    3. Keep             Hold it", "", "  tab to add notes | enter to submit answer | esc to interrupt"]
+    q = {"question": "Which?", "options": [{"label": "Long", "description": "start " + " ".join(x.strip() for x in long)},
+                                           {"label": "Skip", "description": "Drop it"}, {"label": "Keep", "description": "Hold it"}]}
+    assert dash._codex_labels(dash.menu(tail), [q], tail)[1] == [("1", "Long"), ("2", "Skip"), ("3", "Keep")]
+
+
+def test_codex_labels_drop_descriptions_wrapped_over_many_rows():
+    qs = [{"question": "How should the sync job handle a failed upload?", "options": [
+        {"label": "Retry with backoff (Recommended)",
+         "description": "Handles brief outages on its own, but a long outage delays the report by up to an hour."},
+        {"label": "Fail fast", "description": "You see the failure right away, but every network blip needs a manual rerun."}]}]
+    for tail in (CODEX_80, CODEX_46):
+        question, opts, details = dash._codex_labels(dash.menu(tail), qs, tail)
+        assert question == qs[0]["question"]
+        assert opts == [("1", "Retry with backoff (Recommended)"), ("2", "Fail fast"), ("3", "None of the above")]
+        assert details["2"] == qs[0]["options"][1]["description"]
+
+
+AGY_BAR = "[Claude Sonnet 5.5 ⚡low] ░░░░░░░░░░ 2% | 🖥 box | 📁 repo (main) | ✏️  +0 -0|"
+AGY_TOP = ["> Pick a level", "", "● Explored 1 file (brief.md) (ctrl+o to expand)", "", "? Which log level should it use?", "", "Question", "─" * 80, ""]
+AGY_ONE = [*AGY_TOP, "Question 1/1: Which log level should it use?", "", "> 1. Debug", "  2. Warning", "  3. Write-in...", "",
+           "  ↑/↓ Navigate · enter Select · esc Skip", AGY_BAR]
+AGY_WRITE = [*AGY_TOP, "Question 1/1: Which log level should it use?", "", "  1. Debug", "  2. Warning", "> 3. Write-in...", "",
+             "  Your answer:", "", "", "", "", "  enter Submit · esc Back", AGY_BAR]
+AGY_DONE = [*AGY_TOP[:5], "> Warning", "", "  CHOSE Warning", "", "─" * 80, ">", "─" * 80, AGY_BAR]
+AGY_RETRY = "Which retry policy should the nightly synchronisation job use when the upstream API keeps failing with timeouts?"
+AGY_LONG = "Exponential backoff with full jitter and a ceiling of five minutes between any two attempts"
+# two questions, the first wrapped to the left edge by an 80-column pane, the second one multi-select
+AGY_TWO = ["Question 1/2: Which retry policy should the nightly synchronisation job use when", "the upstream API keeps failing with timeouts?", "",
+           "> 1. Exponential backoff with full jitter and a ceiling of five minutes between", "any two attempts", "  2. Fail fast", "  3. Write-in...",
+           "", "  ↑/↓ Navigate · → Next · enter Select · esc Skip", AGY_BAR]
+
+
+def _agy_multi(marks, cursor=1):
+    rows = [f"[{m}] {o}" for m, o in zip(marks, ("Lint", "Unit tests", "Types"), strict=True)] + ["Write-in..."]
+    return ["Question 2/2: Which checks should run?", "", *(f"{'>' if i == cursor else ' '} {i}. {r}" for i, r in enumerate(rows, 1)), "",
+            "  ↑/↓ Navigate · ← Back · space Toggle · enter Submit All · esc Skip", AGY_BAR]
+
+
+class FakeAgy:
+    """Antigravity 1.5.30's picker as it took keys live: a digit picks (or toggles) and moves the cursor, Esc skips the question."""
+    def __init__(self, *screens):
+        self.screens, self.sent, self.got = list(screens), [], []
+        self.marks, self.cursor, self.writing, self.box = [" "] * 3, 1, False, ""
+
+    def tail(self):
+        if not self.screens:
+            return AGY_DONE
+        s = _agy_multi(self.marks, self.cursor) if self.screens[0] == "multi" else self.screens[0]
+        if not self.writing:
+            return s
+        return [*(("> " if "Write-in" in x else "  ") + x[2:] if ade_common.AGY_OPTION_RE.fullmatch(x) else x for x in s[:-2]),
+                "  Your answer:", f"  {self.box}", "  enter Submit · esc Back", AGY_BAR]
+
+    def next(self, value):
+        self.got.append(value)
+        self.screens.pop(0)
+        self.writing = False
+
+    def orca(self, *args):
+        if args[1] == "read":
+            return {"terminal": {"tail": self.tail(), "draft": ade_common.draft(self.tail())}}
+        text, multi = args[args.index("--text") + 1], self.screens[0] == "multi"
+        self.sent.append(text)
+        picked = [o for m, o in zip(self.marks, ("Lint", "Unit tests", "Types"), strict=True) if m == "x"] if multi else []
+        if self.writing:
+            assert "--enter" in args
+            self.next([*picked, text] if multi else text)
+        elif text == "\r" and multi and self.cursor == 4:
+            self.writing = True
+        elif text == "\r" and multi:
+            self.next(picked)
+        elif dict(ade_common.agy_question(self.tail())["options"]).get(text) is None:
+            assert text == ade_common.agy_question(self.tail())["write"], f"{text!r} typed into an open picker"
+            self.writing = True
+        elif multi:
+            self.cursor = int(text)
+            self.marks[self.cursor - 1] = " " if self.marks[self.cursor - 1] == "x" else "x"
+        else:
+            self.next(text)
+        return {}
+
+
+def _agy(monkeypatch, gl_home, *screens, state="waiting", qs=None):
+    import decisions
+    monkeypatch.setattr(decisions, "STATE", gl_home)
+    fake = FakeAgy(*screens)
+    monkeypatch.setattr(greenlight, "orca", fake.orca)
+    monkeypatch.setattr(dash.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(dash, "pending_questions", lambda *_a: qs)
+    monkeypatch.setattr(dash, "waiting_term", lambda _n, done_ok=False: "its agent isn't waiting" if state == "done" and not done_ok else (
+        {"path": str(gl_home)}, {"state": state, "agentType": "agy"}, "%1", fake.orca("terminal", "read")["terminal"]))
+    return fake, decisions
+
+
+def test_agy_question_reads_as_waiting():
+    for tail in (AGY_ONE, AGY_WRITE, AGY_TWO, _agy_multi("x  "), AGY_ONE[-7:], [x for x in AGY_ONE if x],
+                 [*AGY_TWO[:-2], "  ↑/↓ Navigate · → Next · en", AGY_BAR[:28]],  # a short pane, no blank rows, a 28-column one
+                 [*AGY_WRITE[:-2], "  enter Submit · es", AGY_BAR[:19]]):
+        assert ade_common.screen_state(tail)["state"] == "waiting_for_user", tail
+        assert ade_basement.state("◈ repo", tail) == "waiting"
+    assert ade_common.prompt_ask(AGY_ONE) == {"agent": "agy", "kind": "question", "text": "Which log level should it use?", "cmd": ""}
+    two = ade_common.agy_question(AGY_TWO)
+    assert two["question"] == AGY_RETRY and two["options"] == [("1", AGY_LONG), ("2", "Fail fast")] and two["write"] == "3"
+    assert two["checked"] is None and ade_common.agy_question(_agy_multi("x x"))["checked"] == {"1", "3"}
+    assert ade_common.draft([*AGY_WRITE[:17], "  my note", *AGY_WRITE[-2:]]) == "my note"
+    working = [*AGY_ONE[:5], "> Warning", "⣽  Working...", "─" * 80, ">", "─" * 80, AGY_BAR]
+    quoted = [*AGY_ONE[:-1], "● That is how the picker looks.", "─" * 80, ">", "─" * 80, AGY_BAR]
+    for tail in (AGY_DONE, working, quoted):
+        assert ade_common.agy_question(tail) is None and ade_basement.state("◈ repo", tail) != "waiting"
+
+
+def test_agy_question_is_never_read_into_another_prompt():
+    command = ["Requesting permission for:", "  git status", "Run this command?", "> 1. Yes, run command", "  2. No, cancel", "",
+               "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command", AGY_BAR]
+    trust = ["● Ran git status", "Do you trust the contents of this project?", "> Yes, I trust this folder", "  No, exit"]
+    for above in ([], AGY_ONE, AGY_ONE[:-1]):  # an answered picker left in the scrollback
+        assert ade_common.prompt_ask([*above, *command])["kind"] == "command" and ade_common.agy_question([*above, *command]) is None
+        assert dash.menu([*above, *command]) == [("1", "Yes, run command"), ("2", "No, cancel")]
+        assert ade_common.prompt_ask([*above, *trust])["kind"] == "trust"
+        short = ade_common.agy_question([*above, "  1. a step in its reply", "  2. another", *AGY_ONE[-7:]])
+        assert (short["question"], short["options"]) == ("", [("1", "Debug"), ("2", "Warning")])
+
+
+def test_agy_reply_reaches_the_agent_as_given(gl_home, monkeypatch):
+    for state in ("waiting", "done"):  # an ADE may still call it done: the picker is open all the same
+        for reply, pick, sent, recorded in (("2", True, ["2"], "Warning"), ("Warning", False, ["3", "Warning"], "Warning"),
+                                            ("Trace, 1 host only", False, ["3", "Trace, 1 host only"], "Trace, 1 host only")):
+            fake, decisions = _agy(monkeypatch, gl_home, AGY_ONE, state=state)
+            sheet = dash.ask_user("demo")
+            assert (sheet["kind"], sheet["question"]) == ("menu", "Which log level should it use?")
+            assert [(o["key"], o["label"]) for o in sheet["options"]] == [("1", "Debug"), ("2", "Warning")]
+            assert dash.answer("demo", reply, pick=pick)["ok"]
+            assert fake.sent == sent and fake.got == [sent[-1]]
+            rec = decisions.load()[-1]
+            assert (rec["question"], rec["answer"], rec["options"]) == ("Which log level should it use?", recorded, ["Debug", "Warning"])
+
+
+def test_agy_question_without_options_takes_words(gl_home, monkeypatch):
+    fake, _ = _agy(monkeypatch, gl_home, ["Question 1/1: What should it be called?", "", "> 1. Write-in...", "",
+                                          "  ↑/↓ Navigate · enter Write-in · esc Skip", AGY_BAR])
+    assert (dash.ask_user("demo")["kind"], dash.ask_user("demo")["options"]) == ("prompt", [])
+    assert dash.answer("demo", "Mirror")["ok"] and fake.got == ["Mirror"]
+
+
+def test_agy_refuses_what_its_picker_cannot_take(gl_home, monkeypatch):
+    note = [*AGY_WRITE[:17], "  my note", *AGY_WRITE[-2:]]
+    for screen, reply, kw, why in ((AGY_ONE, "9", {"pick": True}, "isn't showing"), (AGY_ONE, "3", {"pick": True}, "isn't showing"),
+                                   (AGY_ONE, "why?", {"chat": True}, "answer that first"), (AGY_WRITE, "Warning", {}, "Write-in box is open"),
+                                   (note, "2", {"pick": True}, "unsent text"), (AGY_ONE[-7:], "2", {"pick": True}, "too short")):
+        for state in ("waiting", "done"):
+            fake, decisions = _agy(monkeypatch, gl_home, screen, state=state)
+            assert why in dash.answer("demo", reply, **kw)["error"]
+            assert not fake.sent and not decisions.load()
+    many = ["Question 1/1: Which one?", "", "> 1. o1", *(f"  {i}. o{i}" for i in range(2, 11)), "  11. Write-in...", "", *AGY_ONE[-2:]]
+    for reply, kw in (("10", {"pick": True}), ("10", {}), ("another", {})):  # two digits are two keys: "1" would pick o1
+        fake, decisions = _agy(monkeypatch, gl_home, many)
+        assert "can't take" in dash.answer("demo", reply, **kw)["error"] and not fake.sent and not decisions.load()
+    monkeypatch.setattr(FakeAgy, "orca", lambda self, *a, real=FakeAgy.orca: self.sent.append(a[5]) or {} if a[1] == "send" else real(self, *a))
+    fake, decisions = _agy(monkeypatch, gl_home, AGY_ONE)  # its box never opened: the words stay unsent
+    assert "didn't take" in dash.answer("demo", "Trace")["error"] and fake.sent == ["3"]
+    monkeypatch.undo()
+    fake, decisions = _agy(monkeypatch, gl_home, AGY_ONE)
+    fake.box = "left over"
+    assert "didn't take" in dash.answer("demo", "Trace")["error"] and fake.sent == ["3"] and not decisions.load()
+    fake, decisions = _agy(monkeypatch, gl_home, AGY_ONE)
+    monkeypatch.setattr(greenlight, "orca", lambda *a: {} if a[1] == "send" else fake.orca(*a))  # the key is lost
+    assert "didn't take" in dash.answer("demo", "Warning")["error"] and not decisions.load()
+
+
+def test_agy_batch_answers_each_question_in_its_picker(gl_home, monkeypatch):
+    checks = "Which checks should run?"
+    qs = [{"question": AGY_RETRY, "options": [AGY_LONG, "Fail fast"]}, {"question": checks, "options": ["Lint", "Unit tests", "Types"], "multiSelect": True}]
+    one = {"question": AGY_RETRY, "keys": ["2"], "labels": ["Fail fast"]}
+    two = {"question": checks, "keys": ["1", "3"], "labels": ["Lint", "Types"], "multi": True}
+    for state, answers, sent, got in (("waiting", [one, two], ["2", "1", "3", "\r"], ["2", ["Lint", "Types"]]),
+                               ("done", [{"question": AGY_RETRY, "text": "Twice"}, {**two, "text": "Docs"}],
+                                ["3", "Twice", "1", "3", "4", "Docs"], ["Twice", ["Lint", "Types", "Docs"]])):
+        fake, decisions = _agy(monkeypatch, gl_home, AGY_TWO, "multi", qs=qs, state=state)
+        assert dash.ask_user("demo")["questions"] == qs
+        assert dash.answer_batch("demo", answers)["via"] == "keys"
+        assert fake.sent == sent and fake.got == got
+        assert [r["question"] for r in decisions.load()[-2:]] == [AGY_RETRY, checks]
+    fake, _ = _agy(monkeypatch, gl_home, "multi", qs=qs)  # the first one was answered in the workspace
+    fake.marks[1] = "x"  # and a box ticked there
+    assert dash.ask_user("demo")["questions"] == qs[1:]
+    assert "something else" in dash.answer_batch("demo", [one, two])["error"] and not fake.sent
+    for odd in ({"labels": ["Types", "Lint"]}, {"labels": ["Lint", "Types", "opt10"]}, {"keys": ["1", "9"]}):
+        assert "can't take" in dash.answer_batch("demo", [{**two, **odd}])["error"] and not fake.sent
+    assert dash.answer_batch("demo", [two])["ok"] and fake.got == [["Lint", "Types"]]
+    fake, _ = _agy(monkeypatch, gl_home, "multi")  # no transcript: its boxes still come as a multi-select
+    assert dash.ask_user("demo")["questions"] == [qs[1]]
+    many = ["Question 1/1: Which?", "", "> 1. [x] o1", *(f"  {i}. [{'x' if i == 10 else ' '}] o{i}" for i in range(2, 11)), "  11. Write-in...", "", *AGY_ONE[-2:]]
+    tens, _ = _agy(monkeypatch, gl_home, many)  # clearing the tenth box takes two keys, the first of them the first box's
+    assert "can't take" in dash.answer_batch("demo", [{"question": "Which?", "keys": ["1"], "labels": ["o1"], "multi": True}])["error"] and not tens.sent
+    fake, _ = _agy(monkeypatch, gl_home, "multi")
+    fake.marks, fake.cursor = ["x", " ", "x"], 4  # ticked there, its cursor left on Write-in: Enter would open the box
+    assert "didn't take" in dash.answer_batch("demo", [two])["error"] and not fake.sent
+
+
+def test_agy_batch_refuses_what_no_picker_shows(gl_home, monkeypatch):
+    fake, _ = _agy(monkeypatch, gl_home, AGY_ONE)
+    both = {"question": "Which log level should it use?", "keys": ["1"], "labels": ["Debug"], "text": "but quiet"}  # one can be picked
+    assert "can't take" in dash.answer_batch("demo", [both])["error"] and not fake.sent
+    fake, _ = _agy(monkeypatch, gl_home, AGY_DONE, state="done")
+    assert "isn't waiting" in dash.answer_batch("demo", [{**both, "text": ""}])["error"] and not fake.sent
+
+
+def test_agy_batch_never_answers_a_twin_of_its_question(gl_home, monkeypatch):
+    def where(i, *opts):
+        return [f"Question {i}/2: Where?", "", f"> 1. {opts[0]}", f"  2. {opts[1]}", "  3. Write-in...", "", *AGY_ONE[-2:]]
+    fake, _ = _agy(monkeypatch, gl_home, where(2, "prod", "dev"))  # the first "Where?" was answered in the workspace
+    first, second = ({"question": "Where?", "keys": [k], "labels": ["dev"]} for k in "12")
+    assert "something else" in dash.answer_batch("demo", [first, second])["error"] and not fake.sent
+
+
+def test_agy_ignores_another_conversations_options(gl_home, monkeypatch):
+    fake, decisions = _agy(monkeypatch, gl_home, AGY_ONE, qs=[{"question": "Which log level should it use?", "options": ["Warning", "Debug"]}])
+    assert dash.ask_user("demo")["questions"] == [{"question": "Which log level should it use?", "options": ["Debug", "Warning"], "multiSelect": False}]
+    assert dash.answer("demo", "2", pick=True)["ok"] and decisions.load()[-1]["answer"] == "Warning"
+
+
+def test_agy_batch_records_what_the_picker_took(gl_home, monkeypatch):
+    fake, decisions = _agy(monkeypatch, gl_home, AGY_TWO, "multi")
+    one = {"question": AGY_RETRY, "keys": ["2"], "labels": ["Fail fast"]}
+    assert "can't take" in dash.answer_batch("demo", [one, {"question": "Which checks should run?", "keys": ["1"], "labels": ["Lint", "opt10"]}])["error"]
+    assert not fake.sent and not decisions.load()
+    assert "something else" in dash.answer_batch("demo", [one, {"question": "Which shape?", "text": "Round"}])["error"]
+    assert fake.got == ["2"] and [r["answer"] for r in decisions.load()] == ["Fail fast"]
+    fake, _ = _agy(monkeypatch, gl_home, AGY_TWO, "multi")  # no transcript: the sheet knows only the question on screen
+    assert dash.answer_batch("demo", [one])["ok"] and fake.got == ["2"]
+
+
+def test_agy_question_may_hold_a_numbered_list():
+    q = ade_common.agy_question(["Question 1/1: Pick a plan:", "  1. fast", "  2. slow", "Which one?", "", "> 1. Plan A", "  2. Plan B", "  3. Write-in...",
+                                 "", *AGY_ONE[-2:]])
+    assert (q["question"], q["options"]) == ("Pick a plan: 1. fast 2. slow Which one?", [("1", "Plan A"), ("2", "Plan B")])
+
+
+def test_agy_batch_goes_as_far_as_the_sheet_could(gl_home, monkeypatch):
+    def ask(i, q, *opts):
+        rows = [*opts, "Write-in..."]
+        return [f"Question {i}/3: {q}", "", *(f"{' ' if n > 1 else '>'} {n}. {r}" for n, r in enumerate(rows, 1)), "", *AGY_ONE[-2:]]
+    fake, decisions = _agy(monkeypatch, gl_home, ask(1, "Where?", "dev", "prod"), ask(2, "Its name?"), ask(3, "When?", "now", "later"))
+    answers = [{"question": "Where?", "keys": ["2"], "labels": ["prod"]}, {"question": "When?", "keys": ["1"], "labels": ["now"]}]  # the sheet has no tab for "Its name?"
+    assert "check the answers" in dash.answer_batch("demo", answers)["error"]
+    assert fake.sent == ["2"] and [r["answer"] for r in decisions.load()] == ["prod"]
+    assert dash.ask_user("demo")["question"] == "Its name?" and dash.answer("demo", "Mirror")["ok"] and dash.answer("demo", "1", pick=True)["ok"]
+
+
+def test_agy_reads_a_nineteen_column_pane():
+    q = ade_common.agy_question(["Question 1/1:", "Integration-first?", "> 1. [ ]", "Integration tests", "  2. [x] Lint", "  3. Write-in...", "  ↑/↓ Navigate · sp"])
+    assert (q["question"], q["options"], q["checked"]) == ("Integration-first?", [("1", "Integration tests"), ("2", "Lint")], {"2"})
+    q = ade_common.agy_question(["Question 1/1: Why?", "> 1.", "Instrumentation", "  2. Lint", "  3. Write-in...", "  ↑/↓ Navigate · sp"])
+    assert (q["options"], q["checked"]) == ([("1", "Instrumentation"), ("2", "Lint")], None)
+
+
+def test_question_broken_at_a_hyphen_is_on_screen():
+    assert ade_common.on_screen([{"question": "How should we configure the new zero-downtime setup?"}], ["  How should we configure the new zero-", "  downtime setup?"])
+
+
+def test_agy_sheet_and_record_keep_the_transcripts_words(gl_home, monkeypatch):
+    # Antigravity breaks a row at a hyphen, where a join can't tell there was no space
+    tail = ["Question 1/1: Which approach should the mirror use for its well-known-", "hosts?", "", "> 1. A zero-downtime deploy with a well-",
+            "known-fallback path", "  2. Skip", "  3. Write-in...", "", *AGY_ONE[-2:]]
+    question, label = "Which approach should the mirror use for its well-known-hosts?", "A zero-downtime deploy with a well-known-fallback path"
+    _, decisions = _agy(monkeypatch, gl_home, tail, qs=[{"question": question, "options": [label, "Skip"]}])
+    sheet = dash.ask_user("demo")
+    assert (sheet["question"], sheet["options"][0]["label"]) == (question, label)
+    assert dash.answer("demo", "1", pick=True)["ok"]
+    assert (decisions.load()[-1]["question"], decisions.load()[-1]["answer"]) == (question, label)
+
+
+def test_agy_batch_takes_a_question_longer_than_the_sheet_sends(gl_home, monkeypatch):
+    long = " ".join(f"word{i}" for i in range(90)) + "?"
+    fake, _ = _agy(monkeypatch, gl_home, [f"Question 1/1: {long}", *AGY_ONE[-7:]])
+    assert dash.answer_batch("demo", [{"question": long, "keys": ["2"], "labels": ["Warning"]}])["ok"] and fake.sent == ["2"]
+
+
+def test_agy_multi_select_flag_reaches_the_sheet(tmp_path):
+    f = tmp_path / "transcript.jsonl"
+    f.write_text(json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "ask_question", "args": {"questions": [
+        {"question": "Which checks?", "options": ["Lint"], "is_multi_select": True}, {"question": "Which shape?", "options": ["Round"]}]}}]}) + "\n")
+    assert [q.get("multiSelect") for q in dash._agy_pending_questions(f)] == [True, None]

@@ -2466,7 +2466,7 @@ def menu(tail):
     last = max((i for i, x in enumerate(lines) if MENU_RE.match(x)), default=-1)
     if any(composer(x) for x in lines[last + 1:]):  # composer below the current menu
         return []
-    start = max((i + 1 for i, x in enumerate(lines[:last]) if composer(x)), default=0)
+    start = max((i + 1 for i, x in enumerate(lines[:last]) if composer(x) or ade_common.AGY_FOOT_RE.match(x)), default=0)
     w = rule_width(tail)
     opts = [(m[1], m[2].strip() + (" " + lines[i + 1].strip() if wraps(lines, i, w) else ""))
             for i, x in enumerate(lines) if i >= start and (m := MENU_RE.match(x))]
@@ -2536,12 +2536,13 @@ def picker(tail):
 
 def _live_ask(ag, tail):
     """The prompt dict for a live waiting agent: live screen reading first, falling back to cached ag['asking'].
-    A "done" agent has no prompt, except a trust prompt still on screen: Enter there would accept it."""
+    A "done" agent has no prompt, except a trust prompt or Antigravity's question still on screen: Enter there would accept
+    it, or pick its highlighted option."""
     live = ade_common.prompt_ask(tail)
     cached = ag.get("asking") if isinstance(ag.get("asking"), dict) else None
     ask = live or (cached if cached and cached.get("kind") != "hooks" else None)
     if ag.get("state") == "done":
-        return ask if isinstance(ask, dict) and ask.get("kind") == "trust" else None
+        return ask if isinstance(ask, dict) and ask.get("kind") == "trust" or live and live["kind"] == "question" else None
     return ask
 
 
@@ -2560,10 +2561,12 @@ def ask_user(name, model=None, effort="low", fallbacks=None, suggest=False):
     w, ag, h, rd = t
     q = (ag.get("lastAssistantMessage") or ag.get("said") or "").strip()  # said: the native engine's, from the transcript
     tail = rd.get("tail") or []
-    asking = _live_ask(ag, tail)  # a "done" agent's only one: a trust prompt still on screen
+    asking = _live_ask(ag, tail)  # a "done" agent's only ones: a trust prompt or Antigravity's question still on screen
     ask_q = ade_common.format_prompt_text(asking)  # live screen first, then ADE's cached asking (_live_ask): never a stale command
     if isinstance(asking, dict) and asking.get("kind") == "trust":
         return {"name": name, "question": (ask_q or q)[-4000:], "kind": "trust", "options": []}
+    if sheet := _agy_sheet(name, w, ag, tail):
+        return sheet
     if ag.get("state") == "done":
         return {"name": name, "question": q[-4000:], "kind": "prompt", "options": []}
     plan = isinstance(asking, dict) and asking.get("kind") == "plan"
@@ -2660,7 +2663,8 @@ def _agy_pending_questions(f):
                             raw_qs = json.loads(raw_qs)
                         except ValueError:
                             raw_qs = None
-                    pend = raw_qs if isinstance(raw_qs, list) else None
+                    pend = [{**q, "multiSelect": True} if isinstance(q, dict) and q.get("is_multi_select") is True else q
+                            for q in raw_qs] if isinstance(raw_qs, list) else None
     except OSError:
         return None
     return pend if isinstance(pend, list) and pend else None
@@ -2722,6 +2726,55 @@ def _workspace_questions(w, ag, tail, asking):
     return qs if _on_screen(qs, tail) else []
 
 
+def _same_text(a, b):
+    """The same words, wherever the pane broke them (Codex and Antigravity also break at a hyphen); a sheet's answer carries
+    a question's first 400 characters."""
+    a, b = ("".join(x.split()) for x in (a, b))
+    return bool(a and b) and (a == b or min(len(a), len(b)) >= 200 and (a.startswith(b) or b.startswith(a)))
+
+
+def _agy_live(w, ag, tail):
+    """(Antigravity's picker on screen, its questions from this one on), or (None, []). The words are the transcript's own
+    when they match the screen, whose wraps lose whether a row broke at a space."""
+    agy = ade_common.agy_question(tail)
+    if not agy:
+        return None, []
+    qs = pending_questions(ag.get("sessionCwd") or w.get("path"), ag.get("agentType"), _explicit_session_id(ag)) or []
+    if qs and len(qs) == agy["total"] and _same_text(qs[agy["index"] - 1]["question"], agy["question"]):
+        qs = qs[agy["index"] - 1:]
+        opts = [o if isinstance(o, str) else "" for o in qs[0].get("options") or []]
+        if len(opts) == len(agy["options"]) and all(_same_text(o, v) for o, (_, v) in zip(opts, agy["options"], strict=True)):
+            agy["question"], agy["options"] = qs[0]["question"], [(k, o) for o, (k, _) in zip(opts, agy["options"], strict=True)]
+            return agy, qs  # else another conversation's: its digits would be another option's here
+    return agy, [{"question": agy["question"], "options": [v for _, v in agy["options"]], "multiSelect": agy["checked"] is not None}]
+
+
+def _agy_sheet(name, w, ag, tail):
+    """The answer sheet for Antigravity's picker, or None when it isn't on screen."""
+    agy, qs = _agy_live(w, ag, tail)
+    return agy and {"name": name, "question": ade_common.clean_prompt_str(agy["question"])[-4000:], "kind": "menu" if agy["options"] else "prompt",
+                    "chat": None, "said": "", "questions": qs,
+                    "options": [{"key": k, "label": ade_common.clean_prompt_str(v)[:200], "detail": ""} for k, v in agy["options"]]}
+
+
+def _codex_rows(tail):
+    """{digit: [label, description]}, each without its spaces: a narrow pane wraps them side by side over any number of rows,
+    indented past the digits, so a description's own "1. …" or "Enter to …" row is never an option or the footer."""
+    rows: dict[str, list[str]] = {}
+    cur, cell = None, 0
+    for x in map(str, tail):
+        if m := re.match(r"\s{0,4}(?:› )?(\d)\. (\S.*)", x):
+            cur, cell = rows.setdefault(m[1], ["", ""]), m.start(2)
+            x = " " * cell + m[2]
+        elif cur is None or len(x) - len(x.lstrip()) < cell:
+            cur = None
+            continue
+        label, _, detail = x[cell:].partition("  ")  # the label's column is empty once only the description goes on
+        cur[0] += "".join(label.split())
+        cur[1] += "".join(detail.split())
+    return rows
+
+
 def _codex_labels(opts, qs, tail):
     """Keep the live digits. Split off descriptions only for matching rollout options."""
     current = next(((i, m) for i, line in reversed(list(enumerate(tail))) if (m := ade_common.CODEX_QUESTION_RE.fullmatch(line.strip()))), None)
@@ -2734,20 +2787,22 @@ def _codex_labels(opts, qs, tail):
         return "", opts, {}
     question = qs[index]["question"]
     options = qs[index].get("options")
-    if not isinstance(options, list) or question.split() != " ".join(tail[start + 1:end]).split():
+    if not isinstance(options, list) or not _same_text(question, " ".join(tail[start + 1:end])):
         return "", opts, {}
     options = [*options, {"label": "None of the above", "description": "Optionally, add details in notes (tab)"}]
     details = {}
     labels = []
-    for key, row in opts:
-        index = int(key) - 1
-        opt = options[index] if 0 <= index < len(options) else None
+    rows, shown = _codex_rows(tail[end:]), dict(reversed(opts))
+    for key, seen in rows.items():
+        opt = options[int(key) - 1] if int(key) <= len(options) else None
+        row = shown.get(key)  # None: above the rows menu() reads
         if isinstance(opt, dict) and isinstance(opt.get("label"), str) and isinstance(opt.get("description"), str):
             label, detail = opt["label"], opt["description"]
-            if label.strip() and not (CHAT_RE.fullmatch(label) or TYPE_RE.fullmatch(label)) and row.split() == (label + " " + detail).split():
+            if label.strip() and not (CHAT_RE.fullmatch(label) or TYPE_RE.fullmatch(label)) and seen == ["".join(label.split()), "".join(detail.split())]:
                 row = label
                 details[key] = detail
-        labels.append((key, row))
+        if row:
+            labels.append((key, row))
     return ade_common.clean_prompt_str(question), labels, details
 
 
@@ -2856,21 +2911,114 @@ def _press_picker(h, keys):
     return _picker_closed(h)
 
 
+def _agy_wait(h, done):
+    """Polls ~4s for Antigravity's picker to satisfy done(picker, None once it closed)."""
+    for _ in range(20):  # ponytail
+        time.sleep(0.2)
+        if done(ade_common.agy_question(_tail(h))):
+            return True
+    return False
+
+
+def _agy_one(h, q, a):
+    """Answer the question q (agy_question) on screen with a, each key checked on screen before the next; "" or an error."""
+    def same(now):
+        return bool(now) and (now["index"], now["question"]) == (q["index"], q["question"])
+
+    def press(key, done, *enter):
+        greenlight.orca("terminal", "send", "--terminal", h, "--text", key, *enter)
+        return _agy_wait(h, done)
+
+    def moved(now):
+        return not same(now)
+
+    keys, text, one = a["keys"], a["text"], q["checked"] is None
+    ticked = q["checked"] or set()
+    presses = sorted(ticked ^ set(keys))
+    shown = {k: "".join(v.split()) for k, v in q["options"]}  # a label comes cut short, or without its "(Recommended)"
+    if ((one and len(keys) + bool(text) != 1) or not all(shown.get(k, "").startswith("".join(v.split())) for k, v in zip(keys, a["labels"], strict=True))
+            or any(len(k) > 1 for k in [*presses, *([q["write"]] if text else [])])):  # "10" is two keys: the first picks option 1
+        return "its picker can't take that answer from here; answer it in its workspace"
+    stuck = "the agent's picker didn't take the answer; check it in its workspace"
+    if one and not text:
+        return "" if press(keys[0], moved) else stuck
+    for k in presses:
+        ticked = ticked ^ {k}
+        if not press(k, lambda now, want=ticked: same(now) and now["checked"] == want):
+            return stuck
+    if text:
+        ok = press(q["write"], lambda now: same(now) and now["writing"] and not now["typed"]) and press(text, moved, "--enter")
+    else:  # Enter on the Write-in row would open its box
+        ok = (ade_common.agy_question(_tail(h)) or {}).get("cursor") not in (None, q["write"]) and press("\r", moved)
+    return "" if ok else stuck
+
+
+def _agy_press(h, answers):
+    """Answer Antigravity's picker in the picker itself, one question at a time: (how many it took, "" or an error). A digit
+    picks (toggles, when several can be picked) and typed words go in its Write-in box. Never Esc and a message, as for
+    Claude: Esc tells the agent the question was skipped and opens the next one, which would take the message as keys."""
+    if any(len(a["keys"]) != len(a["labels"]) for a in answers):  # the sheet's tenth option and on have no digit
+        return 0, "its picker can't take that answer from here; answer it in its workspace"
+    for n, a in enumerate(answers):
+        q = ade_common.agy_question(_tail(h))
+        err = ""
+        if q and not q["question"]:
+            err = "its pane is too short to show the question; answer it in its workspace"
+        elif not q or not _same_text(a["question"], q["question"]):
+            err = "the agent is asking something else now; " + ("check the answers in its workspace" if n else "open it again to answer that")
+        elif q["writing"]:
+            err = "its Write-in box is open; answer it in its workspace"
+        if err := err or _agy_one(h, q, a):
+            return n, err
+    return len(answers), ""
+
+
+def _agy_answer(name, w, ag, h, tail, text, pick, chat):
+    """One reply to the question Antigravity shows (None when it shows none): an option's digit, or words for its Write-in box."""
+    q, _ = _agy_live(w, ag, tail)
+    if not q:
+        return None
+    text, opts = " ".join(_strip_ctrl(text).split()), dict(q["options"])
+    if chat or not text:
+        return {"error": "the agent is asking something else now; answer that first" if chat else "no answer to send"}
+    if pick and text not in opts and text.isdigit():
+        return {"error": "its agent isn't showing that menu any more; answer it in words"}
+    on = text in opts
+    _, err = _agy_press(h, [{"question": q["question"], "labels": [opts[text]] if on else [], "keys": [text] if on else [], "text": "" if on else text}])
+    if err:
+        return {"error": err}
+    import decisions
+    decisions.quiet("workspace_answers", name, [(q["question"], list(opts.values()), opts.get(text, text))])
+    _note_answer(name, "answered the agent", text)
+    return {"ok": True, "since": ag.get("stateStartedAt")}
+
+
 def answer_batch(name, answers):
     """Answer every question of one picker. Single picks are pressed in the picker itself, checked key by key; multi-select,
     typed answers, a one-question picker or a screen that doesn't agree go as one message (Esc, then the line), the way a
-    typed reply always has. via: "keys" or "text"."""
+    typed reply always has. Antigravity's are all answered in its picker (_agy_press). via: "keys" or "text"."""
     answers = clean_batch(answers)
     if not answers:
         return {"error": "no answers to send"}
-    t = waiting_term(name)
+    t = waiting_term(name, done_ok=True)
     if isinstance(t, str):
         return {"error": t}
     w, ag, h, rd = t
+    agy = ade_common.agy_question(rd.get("tail") or [])
+    if ag.get("state") == "done" and not agy:
+        return {"error": "its agent isn't waiting on you any more"}
     if (rd.get("draft") or "").strip():
         return {"error": "there's unsent text in that agent's input box; answer it in its workspace"}
     if (_live_ask(ag, rd.get("tail") or []) or {}).get("kind") == "trust":  # keys would answer the trust prompt itself
         return {"error": "confirm or decline this trust prompt in the workspace terminal"}
+    if agy:
+        if len(answers) > max(1, agy["total"] - agy["index"] + 1):  # some were answered since, and two may share their words
+            return {"error": "the agent is asking something else now; open it again to answer that"}
+        sent, err = _agy_press(h, answers)
+        if sent:
+            _note_answer(name, "answered the agent", batch_text(answers[:sent]))
+            _record_batch(name, answers[:sent])
+        return {"error": err} if err else {"ok": True, "since": ag.get("stateStartedAt"), "via": "keys"}
     keys = [a["keys"][0] if len(a["keys"]) == 1 and not a["text"] and not a["multi"] else None for a in answers]
     pressed = _press_picker(h, keys) if all(keys) and menu(rd.get("tail") or []) else None
     if pressed is not None:  # a key went in: never a second answer by text on top
@@ -2958,7 +3106,7 @@ def answer(name, text, chat=False, pick=False, batch_term=None):
         return {"error": "there's unsent text in that agent's input box; answer it in its workspace"}
     tail = rd.get("tail") or []
     asking = _live_ask(ag, tail)
-    handled = _special_answer(name, text, pick, ag, h, tail, asking)
+    handled = _special_answer(name, text, pick, ag, h, tail, asking) or _agy_answer(name, w, ag, h, tail, text, pick, chat)
     if handled:
         return handled
     question, opts = _answer_menu(w, ag, asking, tail)
