@@ -2406,6 +2406,8 @@ PROBE_JS = """(() => {
       el.addEventListener(t, e => log.push({id, t, shift: e.shiftKey, b: e.buttons, dx: e.deltaX || 0, dy: e.deltaY || 0, x: e.clientX, y: e.clientY}));
   }
   document.body.appendChild(box);
+  // The DOM can receive wheel events before WebKit commits its new scroll layer.
+  requestAnimationFrame(() => requestAnimationFrame(() => { box.dataset.painted = 'yes' }));
   return true;
 })()"""
 
@@ -2427,6 +2429,7 @@ def verify_native_pointer(ui: uitest.UITestSession) -> None:
     hover = "(id) => document.getElementById(id).matches(':hover')"
     assert ui.eval("dashboard", PROBE_JS)["result"] is True
     try:
+        ui.wait_for("dashboard", "document.getElementById('uitest-probe').dataset.painted === 'yes'", timeout=5)
         assert ui.native_hover("dashboard", "#up-a")["ok"]
         probe_seen(ui, "e.id === 'up-a' && e.t === 'pointerover'", "a hover onto #up-a")
         ui.wait_for("dashboard", f"({hover})('up-a')", timeout=5)

@@ -184,9 +184,16 @@ func mergeSnapshots(_ primary: [String: Any]?, _ secondary: [String: Any]?, prim
     let trees = dedupe(tag(primary?["trees"] as? [[String: Any]] ?? [], primaryHost),
                        tag(secondary?["trees"] as? [[String: Any]] ?? [], secondaryHost))
         .filter { ($0["path"] as? String).map { !puckPaths.contains($0) } ?? true }
+    var out = mergedDashboardMetadata(primary, secondary, primaryHost: primaryHost, secondaryHost: secondaryHost)
+    out["pucks"] = pucks
+    out["trees"] = trees
+    return out
+}
+
+// Heartbeats share the full merge's clock and meter rules without tagging or deduplicating rows.
+func mergedDashboardMetadata(_ primary: [String: Any]?, _ secondary: [String: Any]?, primaryHost: String, secondaryHost: String) -> [String: Any] {
     var out: [String: Any] = ["ts": max(primary?["ts"] as? Int ?? 0, secondary?["ts"] as? Int ?? 0),
-                              "scanned": max(primary?["scanned"] as? Int ?? 0, secondary?["scanned"] as? Int ?? 0),
-                              "pucks": pucks, "trees": trees]
+                              "scanned": max(primary?["scanned"] as? Int ?? 0, secondary?["scanned"] as? Int ?? 0)]
     let pErr = primary?["scan_error"] as? [String: Any], sErr = secondary?["scan_error"] as? [String: Any]
     if let pErr, let sErr {
         out["scan_error"] = (sErr["ts"] as? Int ?? 0) > (pErr["ts"] as? Int ?? 0) ? sErr : pErr

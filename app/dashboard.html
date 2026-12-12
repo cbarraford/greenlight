@@ -2961,7 +2961,10 @@ const fsFoldSave = () => localSet("fsFold", JSON.stringify([...ui.fsFold]));
 function fsFold(key){  // fold a group shut, or open it again: kept through refreshes and relaunches
   if (ui.fsFold.has(key)) ui.fsFold.delete(key); else ui.fsFold.add(key);
   fsFoldSave();
-  renderMain();  // renderMain gives the header its keys back, by id
+  renderMain();
+  // macOS WebKit can click a button without focusing it, so renderMain
+  // may have had no focused header to restore.
+  keysHere(() => document.getElementById("fsgt-" + cssId(key))?.focus({preventScroll: true}));
 }
 function fsGroup(g){  // one stage's rows. One lifecycle among them: its steps head the columns, with how many are at each; mixed, each row says its own step
   const xs = g.rows, ls = new Set(xs.map(p => arr(p.steps).join(" "))), one = ls.size === 1, n = Math.max(...xs.map(p => arr(p.steps).length));
@@ -3441,7 +3444,7 @@ function sendNotes(p){
 // dash.py tree diff|goal|hold|info|rm|feedback answered (mc.tree): each lands on the page that asked, if it's still open
 function pageTree(o){
   const pg = ui.page, p = pg && puckOf(pg.name), mine = !!p && p.path === o.path, who = (p && p.name) || String(o.path || "").split("/").pop();
-  const setLiveGoal = g => { p.goal_live = g; const raw = puckOf(pg.name, true); if (raw) raw.goal_live = g; searchStale() };
+  const setLiveGoal = g => { const raw = puckOf(pg.name, true); rememberRow(raw); p.goal_live = g; if (raw) raw.goal_live = g; searchStale() };
   if (o.op === "diff") return diffShown(o);
   if (o.op === "edit") return o.error ? note("Didn't open the editor", o.error, true) : undefined;
   if (o.op === "feedback") {
@@ -5924,6 +5927,10 @@ addEventListener("keydown", e => {
   else if (!e.shiftKey && k === "j") { e.preventDefault(); post({cmd: "palette", mode: "jump"}) }
   else if (e.shiftKey && k === "p") { e.preventDefault(); post({cmd: "palette", mode: "actions"}) }
 });
+// A heartbeat used to resend the authoritative rows. Save only rows changed
+// locally so an optimistic reply cannot count as its own stream confirmation.
+const beforeEdit = new Map();
+function rememberRow(p){ if (p && !beforeEdit.has(p)) beforeEdit.set(p, {...p}) }
 window.mc = {
   paletteAction(id, arg){
     if (id === "view" && VIEWS.includes(arg)) { ui.page = null; ui.view = arg; localSet("view", arg); render(); return true }
@@ -5999,6 +6006,7 @@ window.mc = {
     }
     const p = ui.raw && arr(ui.raw.pucks).find(x => x.name === r.name && (!r.host || !x._runHost || x._runHost === r.host));  // the twin it went to
     if (p) {
+      rememberRow(p);
       p.full_send = !!r.full_send; p.full_send_since = r.full_send_since ?? null;
       if (Array.isArray(r.activity)) p.activity = r.activity;
     }
@@ -6016,6 +6024,7 @@ window.mc = {
     if (ui.raw && Array.isArray(ui.raw.pucks)) {
       const p = ui.raw.pucks.find(x => x.name === r.name);
       if (p) {
+        rememberRow(p);
         p.steward = !!r.steward;
         if (r.steward_drift) p.steward_drift = r.steward_drift; else delete p.steward_drift;
         if (Array.isArray(r.activity)) p.activity = r.activity;
@@ -6047,8 +6056,18 @@ window.mc = {
     }
     footer();
   },
+  heartbeat(meta){
+    if (!ui.raw) return;  // ready always receives a full snapshot
+    const snap = {...ui.raw};
+    for (const key of ["ts", "usage", "hostMetrics", "halves"]) {
+      if (Object.hasOwn(meta, key)) snap[key] = meta[key]; else delete snap[key];
+    }
+    if (beforeEdit.size) snap.pucks = snap.pucks.map(p => beforeEdit.get(p) || p);
+    mc.update(snap);
+  },
   update(snap){
     if (!snap || snap.error) return;
+    beforeEdit.clear();
     clearTimeout(CONN.t); clearTimeout(CONN.t5); CONN.failed = CONN.refocus = false;
     const recv = Date.now() / 1000;
     if (snap.ts) ui.skew = recv - snap.ts;

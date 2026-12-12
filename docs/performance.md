@@ -38,7 +38,7 @@ A second, back-to-back Chromium run gave these frame timings. The filter alterna
 | Switch between two pages | 17 / 17 / 19 / 40 | 17 / 17 / 21 / 28 |
 | Append to a transcript | 19 / 24 / 31 / 39 | 16 / 16 / 18 / 20 |
 
-**Scrolling is a tradeoff.** Above 80 rows the browser can defer layout of offscreen items. This cut the tail of filter latency, while bringing new rows onscreen took more time at the median. Under heavier load the scroll p95 went from 29 to 41 ms. The fast filter result also varies across engines. Linux WebKit took 151 ms at p95 to narrow or clear the search. Validate on the target Mac, especially with long titles, keyboard navigation and high refresh rates. The workstation measurement does not establish native launch or frame budgets.
+**Scrolling is a tradeoff.** Above 80 rows the browser can defer layout of offscreen items. This cut the tail of filter latency, while bringing new rows onscreen took more time at the median. Under heavier load the scroll p95 went from 29 to 41 ms. The fast filter result also varies across engines. Linux WebKit took 151 ms at p95 to narrow or clear the search. The native comparison below isolates the layout setting. Long titles, keyboard navigation and high refresh rates still merit separate testing. The workstation measurement does not establish native launch or frame budgets.
 
 ### Backend
 
@@ -52,9 +52,49 @@ Full Send file loads fell from 600 to 1 per combined frame. Lifecycle key comput
 
 The terminal pauses offscreen working icons. Over 3.1 seconds with 50 working rows and no new input, Chromium task time measured 764 → 381 ms, including 15 → 24 ms of script. Both surfaces recorded zero idle layouts. Browser task time does not measure system CPU, resident memory or battery draw. The memory check fails on 25% growth in retained nodes or listeners, 1 MiB of heap growth or ten idle layouts. The regular test suites check row reuse, live updates, ownership and operation counts. Latencies are descriptive so shared-host scheduling cannot turn them into flaky test gates.
 
+## Native dashboard
+
+Run `uv run --no-project python tests/perf_native.py --host mini` from the checkout, substituting your configured test Mac. It syncs a fresh tryout mirror, uses the shared CPU and GUI slots and runs a scratch Swift test build with an isolated 50-workspace fixture. It needs the macOS SDK, uv and an active GUI session. The launch timer starts just before the process is launched and includes polling until the dashboard can render the list. Debug builds, background scheduling and machine load affect these results.
+
+The sampler reads macOS process counters for the Swift app. Energy, CPU, interrupt wakeups and physical footprint exclude WebContent, GPU and backend processes. A missing energy reading means the counter did not advance. Idle covers 12 seconds after six seconds of settling. The burst sends 60 quiet ticks through the real stream handler. A production host typically sends one every five seconds. Round trips include the test socket and a WebView readback. The byte count is reserialized JSON for one dashboard. It excludes IPC framing and the SSH transport.
+
+### Compact heartbeats
+
+A full or changed board still builds the host index, merges rows and sends a complete snapshot. A quiet heartbeat updates just the timestamp, host clocks, usage and host metrics. Swift keeps a current full object for newly ready windows and invalidates its old encoding. The dashboard remembers rows edited locally until the next stream message so an optimistic reply cannot confirm itself. The normal reconciliation path still runs, including retries and action timeouts. Pane events, watchers and build scheduling stay active.
+
+On the 8 GB Apple silicon test Mac, the paired run held both tryout slots and ran the compact build first, followed by `bcdcead6` with the same test instrumentation. Each ran the 50-row fixture in a fresh process. A separate run with concurrent compilation tested the opposite order.
+
+| Quiet ticks, 60 per build | Full board | Compact |
+| --- | ---: | ---: |
+| Final JSON bytes per window | 74,676 | 342 |
+| Swift handler p50 / p95 / max, ms | 13.83 / 147.22 / 168.03 | 4.97 / 106.05 / 139.60 |
+| Web handler p50 / p95, ms | 0 / 1 | 0 / 1 |
+| Test round trip p50 / p95, ms | 30.02 / 168.09 | 20.14 / 140.96 |
+| Burst duration, seconds | 3.45 | 2.82 |
+| Swift CPU time, ms | 432.52 | 251.20 |
+| Swift process energy, mJ | 506.20 | 216.12 |
+| Interrupt wakeups | 916 | 633 |
+| End footprint, MiB | 52.1 | 42.5 |
+
+Payload size fell 99.5%, CPU time fell 42% and burst energy fell 57%. The other run measured 75,015 → 350 bytes, 422 → 269 ms of CPU time and 470 → 219 mJ. Web handler times below the timer resolution appear as zero. The p95 native handler still exceeds 100 ms. Profile the remaining per-tick watch, build and voice work before changing its scheduling.
+
+**Idle and launch remain inconclusive.** Paired idle CPU was 1.13% → 1.06%, wakeups 890 → 886, footprint 43.3 → 42.8 MiB and energy 99 → 106 mJ. Idle energy moved the other way under compilation (206 → 113 mJ). Time to the 50-row list was 9.99 → 8.34 seconds in the pair and 5.93 → 8.88 seconds under compilation. This includes fixture stream startup and polling. A single launch per build in each run does not establish a launch improvement. The process measurements cannot predict whole-device battery life.
+
+### Scrolling and filtering
+
+The layout comparison holds the app, fixture and list implementation constant. It switches only the long-list class on a synthetic 200-row board. Each pass alternates narrowing search to one row and clearing it 30 times, then scrolls 80 pixels 30 times. Two passes per layout run in reverse order for 60 samples per operation. Timings span animation callbacks around each change. They include rendering opportunities and scheduling delays. They cannot measure when pixels reached the display.
+
+| Engine and layout | Filter p50 / p95 | Scroll p50 / p95 |
+| --- | ---: | ---: |
+| Chromium, eager | 20.2 / 97.3 | 16.8 / 17.3 |
+| Chromium, deferred | 16.7 / 21.1 | 16.6 / 16.9 |
+| WKWebView, eager, passes 1 and 2 | 102 / 321 and 105 / 393 | 17 / 27 and 21 / 67 |
+| WKWebView, deferred, passes 1 and 2 | 45 / 202 and 49 / 182 | 16 / 63 and 16 / 77 |
+
+All times are milliseconds. Chromium combines both passes. The native rows show each 30-sample pass separately for the compact build. With the older build, deferred scroll p95 was 19 and 30 ms versus 18 and 124 ms eager. This variability makes the scroll cost uncertain. Keep deferral above 80 rows for now given the consistent reduction in search latency and comparable median scroll time. A future experiment should pre-render rows just outside the viewport and check peak memory alongside scroll p95. The native filter still misses the 50 ms target at the tail.
+
 ## Remaining work in priority order
 
-1. **Profile the native heartbeat path.** A quiet stream sends a heartbeat about every five seconds per host. Swift still republishes a whole board to each ready dashboard. Measure main-thread serialization, bytes per window and p95 frame time before implementing metadata-only updates. Preserve merged host clocks, usage, pane events, rescan state, retries, initial window replay and reconciliation of optimistic edits. This has high potential and significant correctness risk.
-2. **Measure a real page open over SSH.** The targeted lookup still needs the live worktree listing. Git and forge detail reads and a later design request can dominate. Measure them separately. Reuse a bounded facts result only when host, path and revision still match. Keep action validation fresh.
-3. **Profile remaining filesystem work.** Repeated card metadata reads, lifecycle evidence and session discovery still scale with the fleet. Compare per-frame indexes with event-driven invalidation plus periodic reconciliation before introducing a persistent service.
-4. **Validate the native budgets.** Use the test Mac to capture cold launch through interactivity, input to presentation, menus, terminal switching and output, agent send and streaming, Chief and voice, energy and RSS across a sustained run. Include slow SSH and several windows. Target local feedback within 16 ms, common interactions within 50 ms, cached content within 100 ms and a useful cold launch within 500 ms. Use the existing diagnostic trail and Instruments. The Linux run had no native samples, network byte counts or energy measurements.
+1. **Measure a real page open over SSH.** The targeted lookup still needs the live worktree listing. Git and forge detail reads and a later design request can dominate. Measure them separately. Reuse a bounded facts result only when host, path and revision still match. Keep action validation fresh.
+2. **Profile remaining filesystem work.** Repeated card metadata reads, lifecycle evidence and session discovery still scale with the fleet. Compare per-frame indexes with event-driven invalidation plus periodic reconciliation before introducing a persistent service.
+3. **Validate the native budgets.** Use the test Mac to capture cold launch through interactivity, input to presentation, menus, terminal switching and output, agent send and streaming, Chief and voice, energy and RSS across a sustained run. Include slow SSH and several windows. Target local feedback within 16 ms, common interactions within 50 ms, cached content within 100 ms and a useful cold launch within 500 ms. Use the existing diagnostic trail and Instruments. Include WebContent and GPU processes in the sustained energy profile.
