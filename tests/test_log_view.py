@@ -143,9 +143,15 @@ def test_redact_takes_out_credential_assignments_whatever_the_value():
     assert log_view.redact("--token\nhello\nBearer\nabcdefghijk")[0] == "--token\nhello\nBearer\nabcdefghijk", "never across a line"
     out, _ = log_view.redact("mysql --password hunter2 -u root; gh --token abc --verbose")
     assert out == "mysql --password [secret] -u root; gh --token [secret] --verbose", out
+
+
+def test_redact_preserves_long_flag_names_and_counts_only_the_values():
     longest = "--" + "a" * 64 + "passphrase" + "b" * 64
-    assert log_view.redact(longest + "\tvalue")[0] == longest + "\t[secret]"
-    assert log_view.redact("--api-key-" * 10000 + " value")[0].endswith(" [secret]")
+    repeated = "--api-key-" * 10_000
+    assert log_view.redact(longest + "\tvalue") == (longest + "\t[secret]", 1)
+    assert log_view.redact(repeated + " value") == (repeated + " [secret]", 1)
+    command = f"tool {longest}\tfirst {repeated} second --verbose"
+    assert log_view.redact(command) == (f"tool {longest}\t[secret] {repeated} [secret] --verbose", 2)
 
 
 def test_redact_takes_out_a_credential_name_with_a_prefix():
