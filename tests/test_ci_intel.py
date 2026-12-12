@@ -4,8 +4,7 @@ if __name__ != "__main__":
     pytest.skip("standalone test script; CI runs it in its own process", allow_module_level=True)
 import tempfile; os.environ.update(GREENLIGHT_HOME=tempfile.mkdtemp(), GREENLIGHT_ME="octo", GREENLIGHT_MEMORY=tempfile.mkdtemp())  # never the real ~/.greenlight
 import contextlib, copy, io, json, pathlib, subprocess, time
-from unittest import mock
-from unittest import TestCase
+from unittest import TestCase, mock
 import ci_intel, ws_state
 
 HOME = pathlib.Path(os.environ["GREENLIGHT_HOME"])
@@ -506,18 +505,32 @@ with mock.patch.object(greenlight, "run", side_effect=["ok", greenlight.SlotBusy
     orchestrate._act_ci_retry(split, "split", retry)
 assert [a.args[0][3] for a in send.call_args_list] == ["72", "73", "73"]
 assert ws_state.load("split")["ci_retries"] == {"a1b2c3d4e5f6:unit": 1}
+
+# The scheduler needs the nonzero exit to recover an interrupted batch. Neither returning early
+# nor translating the interruption into a successful exit is an acceptable outcome.
+WORKER_FAILURE = 42
+
+
+@contextlib.contextmanager
+def expect_worker_exit(interrupted=True):
+    if not interrupted:
+        yield
+        return
+    with TestCase().assertRaises(SystemExit) as stopped:
+        yield
+    assert stopped.exception.code == WORKER_FAILURE
+
+
 # Crash or timeout on the first shard must not strand its unsent sibling or repeat the ambiguous write.
-for error in (SystemExit(), TimeoutError()):
+for error in (SystemExit(WORKER_FAILURE), TimeoutError()):
     reset()
     interrupted = type(error).__name__
     split = row(interrupted, jobs=[{"name": "unit 1/2", "id": 74}, {"name": "unit 2/2", "id": 75}])
     ci_intel.phase([split], run=FakeRun({"74": OOM, "75": OOM}))
     original_plan = ci_intel.gate(split, {})
     with mock.patch.object(greenlight, "run", side_effect=[error, greenlight.SlotBusy("busy"), "ok"]) as send:
-        try:
+        with expect_worker_exit(isinstance(error, SystemExit)):
             orchestrate._act_ci_retry(split, interrupted, original_plan)
-        except SystemExit:
-            assert isinstance(error, SystemExit)
         for _ in range(3 - len(send.call_args_list)):
             retry = ci_intel.gate(split, ws_state.load(interrupted))
             assert [j["id"] for j in retry["jobs"]] == [75]
@@ -531,13 +544,9 @@ reset()
 old = row("renumbered", jobs=[{"name": "unit", "id": 76}])
 ci_intel.phase([old], run=FakeRun({"76": OOM}))
 old_plan = ci_intel.gate(old, {})
-with mock.patch.object(ws_state, "start_ci_job", side_effect=SystemExit()), mock.patch.object(greenlight, "run") as send:
-    try:
+with mock.patch.object(ws_state, "start_ci_job", side_effect=SystemExit(WORKER_FAILURE)), mock.patch.object(greenlight, "run") as send:
+    with expect_worker_exit():
         orchestrate._act_ci_retry(old, "renumbered", old_plan)
-    except SystemExit:
-        pass
-    else:
-        raise AssertionError("expected interruption before the first write")
     send.assert_not_called()
 queued = ws_state.load("renumbered")
 assert queued["ci_receipts"]["76"]["status"] == "queued" and not queued["ci_retries"]
@@ -556,7 +565,7 @@ start_job = ws_state.start_ci_job
 
 def stop_before_second(name, jid, *args):
     if jid == "72":
-        raise SystemExit
+        raise SystemExit(WORKER_FAILURE)
     return start_job(name, jid, *args)
 
 
@@ -565,9 +574,9 @@ for name in ("refunded", "interrupted-refund"):
     pair = row(name, jobs=[{"name": "unit 1/2", "id": 71}, {"name": "unit 2/2", "id": 72}])
     ci_intel.phase([pair], run=FakeRun({"71": OOM, "72": OOM}))
     start = stop_before_second if name == "interrupted-refund" else start_job
-    interruption = TestCase().assertRaises(SystemExit) if start == stop_before_second else contextlib.nullcontext()
     with mock.patch.object(ws_state, "start_ci_job", start), \
-            mock.patch.object(greenlight, "run", side_effect=greenlight.SlotBusy("busy")) as send, interruption:
+            mock.patch.object(greenlight, "run", side_effect=greenlight.SlotBusy("busy")) as send, \
+            expect_worker_exit(start == stop_before_second):
         orchestrate._act_ci_retry(pair, name, ci_intel.gate(pair, {}))
     refunded = ws_state.load(name)
     assert send.call_count == (1 if start == stop_before_second else 2)
@@ -581,12 +590,11 @@ for name in ("refunded", "interrupted-refund"):
     assert list(ws_state.load(name)["ci_retries"].values()) == [1]
 
 # A later write recharges the group and restores the earlier unsent shard's credit.
-for outcome, status in (("ok", "accepted"), (TimeoutError(), "unknown"), (SystemExit(), "reserved")):
+for outcome, status in (("ok", "accepted"), (TimeoutError(), "unknown"), (SystemExit(WORKER_FAILURE), "reserved")):
     reset()
     pair = row(status, jobs=[{"name": "unit 1/2", "id": 71}, {"name": "unit 2/2", "id": 72}])
     ci_intel.phase([pair], run=FakeRun({"71": OOM, "72": OOM}))
-    interruption = TestCase().assertRaises(SystemExit) if status == "reserved" else contextlib.nullcontext()
-    with mock.patch.object(greenlight, "run", side_effect=[greenlight.SlotBusy("busy"), outcome]), interruption:
+    with mock.patch.object(greenlight, "run", side_effect=[greenlight.SlotBusy("busy"), outcome]), expect_worker_exit(status == "reserved"):
         orchestrate._act_ci_retry(pair, status, ci_intel.gate(pair, {}))
     saved = ws_state.load(status)
     assert saved["ci_receipts"]["72"]["status"] == status
@@ -605,13 +613,9 @@ batch = [{"name": f"unit {i}/3", "id": 80 + i} for i in range(1, 4)]
 middle = row("middle", jobs=batch)
 ci_intel.phase([middle], run=FakeRun({str(j["id"]): OOM for j in batch}))
 before_crash = ci_intel.gate(middle, {})
-with mock.patch.object(greenlight, "run", side_effect=["ok", SystemExit()]) as send:
-    try:
+with mock.patch.object(greenlight, "run", side_effect=["ok", SystemExit(WORKER_FAILURE)]) as send:
+    with expect_worker_exit():
         orchestrate._act_ci_retry(middle, "middle", before_crash)
-    except SystemExit:
-        pass
-    else:
-        raise AssertionError("the worker should have stopped at the second write")
     assert [call.args[0][3] for call in send.call_args_list] == ["81", "82"]
 saved = ws_state.load("middle")
 assert {k: v["status"] for k, v in saved["ci_receipts"].items()} == {
