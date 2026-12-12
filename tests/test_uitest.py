@@ -978,6 +978,8 @@ def verify_settings_controls(ui: uitest.UITestSession, shot_dir: Path) -> None:
     press(ui, "key:return@settings")
     wait_for_settings("Return opens the first result and clears search", lambda s: s["tab"] == "General" and s["paneKeys"] == len(SETTINGS_PANES))
 
+    assert ui.action("openSettings", tab="Projects")["ok"]
+    wait_for_settings("empty Projects has no form", lambda s: s["tab"] == "Projects" and s["paneKeys"] == len(SETTINGS_PANES) and not s["formKeys"])
     assert ui.action("openSettings", path="widgets/stages")["ok"]
     closed = wait_for_settings("built-in stages loaded", lambda s: s["tab"] == "Repositories" and s["formKeys"] >= 10 and s["switches"] >= 4)
     click_form(2)  # a built-in lifecycle stage in the default fixture
@@ -988,6 +990,10 @@ def verify_settings_controls(ui: uitest.UITestSession, shot_dir: Path) -> None:
 
     assert ui.action("openSettings", path="+")["ok"]
     wait_for_settings("first repository without a project", lambda s: s["fields"] == 2 and s["formKeys"] == 2)
+    press(ui, "find@settings", *[f"key:{c}@settings" for c in "repositories"])
+    wait_for_settings("only Repositories matches", lambda s: s["paneKeys"] == 1)
+    press(ui, "key:return@settings")
+    wait_for_settings("reselecting keeps Add repository open", lambda s: s["paneKeys"] == len(SETTINGS_PANES) and s["fields"] == 2 and s["formKeys"] == 2)
     capture("first-repository")
     click_form(0)  # New project, the first control before a project picker is available
     wait_for_settings("new project appears in the picker", lambda s: s["formKeys"] == 3)

@@ -112,6 +112,7 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
     check("settings: a search combines terms, ignores case and spacing, and reaches controls behind disclosures",
           matchingPanes("  SIZE   fOnt ") == ["Appearance"] && matchingPanes("theme terminal") == ["Appearance"]
           && matchingPanes("dashboard custom") == ["Appearance"] && matchingPanes("launch pipe") == ["General"]
+          && matchingPanes("opens") == ["General"]
           && matchingPanes("AUTO-RUN repo") == ["Repositories"] && matchingPanes("no such setting").isEmpty)
 
     // 3. Ranking, field search (MR number / author), and top-hit promotion.

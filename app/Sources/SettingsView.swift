@@ -112,7 +112,7 @@ struct SettingsView: View {
     @FocusState private var searching: Bool
     var actions = SettingsActions()
     /// (pane, icon name, words the sidebar's search also matches). This Mac's panes, then greenlight's on its host.
-    static let mac = [("General", "sliders", "startup open launch center basement pipe dock icon menu bar glance window assistant name"),
+    static let mac = [("General", "sliders", "startup opens launch center basement pipe dock icon menu bar glance window assistant name"),
                       ("Appearance", "contrast", "theme dark light system accent color colour contrast font size text chat look phosphor terminal theme dashboard source custom preview"),
                       ("Chat & voice", "chat", "model effort dictation voice whisper engine shortcut microphone mic input output speakers headphones audio device"),
                       ("Keyboard", "keyboard", "vim shortcuts keys"),
@@ -191,7 +191,7 @@ struct SettingsView: View {
     private func selectPane(_ name: String) {
         searching = false
         rs.q = ""
-        rs.adding = false
+        if c.settingsTab != name { rs.adding = false }
         c.settingsTab = name
     }
 

@@ -87,6 +87,7 @@ func unitTest() {
     try? FileManager.default.removeItem(at: transcript)
     try? FileManager.default.removeItem(at: questionsFile)
     runGeminiUnitTests(check: check)
+    runSettingsChoiceAccessibilityTest(check: check)
     if let suite = uitestSuiteName { dropDomain(suite) }  // exit() skips applicationWillTerminate
     let elapsed = String(format: "%.2f", Date().timeIntervalSince(t0))
     if failed > 0 {

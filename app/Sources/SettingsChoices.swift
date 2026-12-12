@@ -45,7 +45,7 @@ struct SettingsChoice: View {
             }
             .frame(maxWidth: .infinity).contentShape(Rectangle())
         }.buttonStyle(.plain)
-            .accessibilityElement(children: .ignore).accessibilityLabel(title)
+            .accessibilityLabel(title)
             .accessibilityHint(subtitle ?? "").accessibilityAddTraits(selected ? .isSelected : [])
     }
 

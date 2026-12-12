@@ -593,8 +593,8 @@ final class UITestServer {
                       "tab": app.greenlight.settingsTab, "launch": app.greenlight.termOpens, "appearance": appearanceMode,
                       "accent": accentName, "size": Int(fontSize),
                       "paneKeys": panes.first.map { UITestServer.keyViews($0.contentView).count } ?? 0,
-                      "formKeys": panes.last.map { UITestServer.keyViews($0.contentView).count } ?? 0,
-                      "formHeight": Int(panes.last?.documentView?.frame.height ?? 0),
+                      "formKeys": panes.dropFirst().last.map { UITestServer.keyViews($0.contentView).count } ?? 0,
+                      "formHeight": Int(panes.dropFirst().last?.documentView?.frame.height ?? 0),
                       "buttons": vs.filter { $0 is NSButton }.count, "switches": vs.filter { $0 is NSSwitch }.count, "outside": out,
                       "minX": round1(xs.map(\.minX).min() ?? 0), "maxX": round1(xs.map(\.maxX).max() ?? 0)])
             case "models":  // --text "name\tid" lines: added to the model list as `harness.py models` lists them (call again until `loading` is false:
@@ -1313,7 +1313,7 @@ extension UITestServer {
         let match: NSView?
         if name == "SettingsForm" || name == "SettingsSidebar", let root = win.contentView {
             let panes = settingsScrolls(root)
-            match = (name == "SettingsSidebar" ? panes.first : panes.last)?.contentView
+            match = (name == "SettingsSidebar" ? panes.first : panes.dropFirst().last)?.contentView
         } else {
             match = UITestServer.firstView(in: win, named: name)
         }
