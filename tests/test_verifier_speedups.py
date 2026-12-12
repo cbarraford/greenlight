@@ -427,7 +427,7 @@ def test_split_remote_pools_and_multi_host_selection(isolated, tmp_path):
 
 # ---- 5. Pre-bake in orchestrate.py, pure docs fast-track & immediate verify microtick ----
 
-def test_docs_fasttrack_and_prebake_orchestration(isolated, tmp_path, monkeypatch):
+def test_docs_fasttrack_and_prebake_orchestration(signed_in_agents, isolated, tmp_path, monkeypatch):
     home, tryout, _, vg, orch, gl, microtick, _ = isolated
     import ws_state
 

@@ -259,6 +259,7 @@ def tick():
 
 judge = types.SimpleNamespace(choice=lambda *a, **k: (judged.append(1), {"choice": "dispatch again", "index": 0, "probs": {}, "confidence": 0.95, "provider": "haiku"})[1])
 with mock.patch.dict(sys.modules, {"decide": judge}), mock.patch.object(greenlight, "orca", orca), \
+        mock.patch.object(orchestrate.harness, "unavailable", return_value=None), \
         mock.patch.object(orchestrate, "current_mr_state", orchestrate.scanned_mr_state), \
         mock.patch.object(greenlight, "ping", lambda text, key=None, ws=(), kind=None: (pings.append((key, kind)), {"asked": "test"})[1]):
     ws_state.observe(f)
