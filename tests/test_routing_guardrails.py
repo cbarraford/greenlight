@@ -445,6 +445,23 @@ def test_watchdog_escalates_a_stall_once(watch):
     assert resolved == ["@watchdog:ws"] and r["next"]["owner"] == "working"
 
 
+def test_partial_scans_preserve_other_stall_timers_and_open_alerts(watch):
+    _, pings, resolved, _ = watch
+    idle = row("other")
+    guardrails.watchdog([_working(), idle], {}, OPTS_W, now=0)
+    guardrails.watchdog([idle], {}, OPTS_W, now=1200, full=False)
+    assert guardrails.watchdog([_working()], {}, OPTS_W, now=1860, full=False) == ["escalated stalled agent on ws"]
+    guardrails.watchdog([idle], {}, OPTS_W, now=1900, full=False)
+    guardrails.watchdog([idle | {"_stale_forge": True}], {}, OPTS_W, now=1910)
+    guardrails.watchdog([_working()], {}, OPTS_W, now=1920, full=False)
+    assert len(pings) == 1 and not resolved
+    guardrails.watchdog([row("ws")], {}, OPTS_W, now=2000, full=False)
+    assert resolved == ["@watchdog:ws"]
+    guardrails.watchdog([_working()], {}, OPTS_W, now=2100)
+    guardrails.watchdog([idle], {}, OPTS_W, now=2200)
+    assert not guardrails._load_watch()
+
+
 def test_watchdog_no_false_positive_on_progress(watch):
     pane, pings, _, git = watch
     t0 = time.time()

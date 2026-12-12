@@ -373,7 +373,7 @@ def branch_h(branch):
     return diag.h(branch) or hashlib.sha1(str(branch).encode()).hexdigest()[:10]
 
 
-def record_failure(led, project, branch, sha, info, base=False, now=None):
+def record_failure(led, project, branch, sha, info, base=False, now=None, *, job_id=None):
     """A sighting of `info`'s signature on (project, branch, sha); the failure stays pending until that sha passes."""
     now = now or time.time()
     s = led["sigs"].setdefault(info["sig"], {"first": now, "seen": [], "passed": [], "verified": False})
@@ -381,8 +381,14 @@ def record_failure(led, project, branch, sha, info, base=False, now=None):
     b, sha = branch_h(branch), (sha or "")[:12]
     hit = next((x for x in s["seen"] if x["p"] == project and x["b"] == b and x["sha"] == sha), None)
     if hit is None:
-        s["seen"].append({"p": project, "b": b, "sha": sha, "ts": now, "base": bool(base)})
+        s["seen"].append({"p": project, "b": b, "sha": sha, "ts": now, "base": bool(base),
+                          "job_ids": [job_id] if job_id else [], "failed_at": now})
     else:
+        # Seeing the same red pipeline keeps the branch active but does not prove a fresh failure after recovery.
+        # Several shards can share this signature. Alternating between them is still the same incident.
+        ids = hit.get("job_ids") or []
+        if job_id and job_id not in ids:
+            hit.update(job_ids=(ids + [job_id])[-JOBS_PER_ROW:], failed_at=now)
         hit["ts"] = now
         hit["base"] = bool(hit.get("base") or base)
     if sha:
@@ -418,6 +424,9 @@ def outage(led, project, sig, o=None, now=None):
         return None  # no failing test named (a bare "Traceback ..." in one suite's file): two branches sharing it share nothing provable
     cut = now - o["window_hours"] * 3600
     seen = [x for x in s.get("seen", []) if x["p"] == project and x.get("ts", 0) >= cut]
+    recovered = max((p["ts"] for p in s.get("passed", []) if p["p"] == project), default=0)
+    if recovered and not _keep_holding(outage_key(project, sig), now):
+        seen = [x for x in seen if x.get("failed_at", x["ts"]) >= recovered]
     branches = {x["b"] for x in seen}
     if len(branches) < o["min_branches"] and not any(x.get("base") for x in seen):
         return None
@@ -580,14 +589,15 @@ def _observe_row(led, r, budget, o, run, now, base_names=(), prefetched=None):
         info = _job_info(led, forge, project, job, budget, run, now, prefetched=prefetched)
         entry = {"name": job.get("name"), "stage": job.get("stage") or "", "url": job.get("url"), "id": job.get("id")}
         if info:
-            record_failure(led, project, src, sha, info, base=base, now=now)
+            record_failure(led, project, src, sha, info, base=base, now=now, job_id=job_ref(job)[1])
             s = led["sigs"][info["sig"]]
             entry |= {k: info[k] for k in ("sig", "kind", "infra", "tests", "paths", "line")} | {
                 "verified": bool(s.get("verified")), "outage": None}  # set once every row's sighting is in
         jobs.append(entry)
     unclassified = any("sig" not in j for j in jobs)
     dkey = f"{project}|{sha[:12]}"
-    if unclassified and budget.left <= 0:
+    missing_log = any("sig" not in j and job_ref(j)[1] for j in jobs)
+    if unclassified and (budget.left <= 0 or missing_log):
         since = led["deferred"].setdefault(dkey, {"ts": now})["ts"]
     else:
         led["deferred"].pop(dkey, None)
@@ -645,14 +655,17 @@ def phase(rows, cards=None, run=None, now=None):
     """orchestrate.py's `ci` phase: ledger updates and r["_ci"] on red ci_green rows. -> summary dict."""
     o, now = opts(), now or time.time()
     budget, flakes, red = Budget(o["max_fetch"]), 0, 0
+    recovered: set[str] = set()
     bases = _base_branches(rows)
     with diag.span("ci_intel") as d:
         prefetched = _prefetch_logs(rows, load(), budget, run)
         with locked() as led:
             for r in rows:
                 mr = r.get("mr") or {}
-                if mr.get("pipeline") == "success" and mr.get("sha") and r.get("project"):
-                    flakes += len(record_pass(led, r["project"], mr["sha"], now))
+                if not r.get("_stale_forge") and mr.get("pipeline") == "success" and mr.get("sha") and r.get("project"):
+                    passed = record_pass(led, r["project"], mr["sha"], now)
+                    flakes += len(passed)
+                    recovered.update(outage_key(r["project"], sig) for sig in passed)
             for r in rows:
                 mr, nxt = r.get("mr") or {}, r.get("next") or {}
                 if r.get("_stale_forge"):  # its repo's listing failed this scan: no log fetches, no outage pings on it
@@ -670,7 +683,8 @@ def phase(rows, cards=None, run=None, now=None):
             _mark_target_red(rows, run, now)
     for r in rows:
         _sync_card(r, cards)
-    return {"red": red, "fetched": budget.used, "verified": flakes, "outages": sorted(groups), "rate_limited": budget.stopped}
+    return {"red": red, "fetched": budget.used, "verified": flakes, "outages": sorted(groups), "rate_limited": budget.stopped,
+            "recovered": sorted(recovered - groups.keys())}
 
 
 def _sync_card(r, cards=None):
@@ -889,7 +903,8 @@ def gate(r, card, o=None, now=None):
     if any("sig" not in j for j in jobs):
         since = ci.get("deferred_since")
         if since and now - since < o["defer_mins"] * 60:
-            return {"do": "skip", "why": "CI logs not classified yet (fetch budget spent this tick)"}
+            until = min(since + o["defer_mins"] * 60, now + min(300, max(60, now - since)))
+            return {"do": "skip", "why": "CI logs not classified yet (unavailable or fetch budget spent)", "recheck_at": until}
         return None
     if held := _held(r, ci, o, now):
         return held
@@ -905,8 +920,17 @@ def gate(r, card, o=None, now=None):
     left = [(j, why) for j, why in zip(jobs, reasons) if job_ref(j)[1] not in rerun]  # shown failed right after a re-run: lag
     jobs, reasons = [j for j, _ in left], [why for _, why in left]
     if not jobs:
-        return {"do": "skip", "why": "CI just retried: the forge still shows the jobs it re-ran"}
-    if any(tried.get(retry_key(ci["sha"], j), 0) >= o["retry_cap"] for j in jobs):
+        return {"do": "skip", "why": "CI just retried: the forge still shows the jobs it re-ran",
+                "recheck_at": min(rerun.values()) + RETRY_SETTLE}
+    keys = {job_ref(j)[1]: retry_key(ci["sha"], j) for j in jobs}
+    receipts = ((card or {}).get("ci_receipts") or {})
+    uncertain = [t["ts"] for jid, k in keys.items() if (t := receipts.get(jid)) and t["key"] == k
+                 and t["status"] in ("reserved", "unknown")]
+    if uncertain:
+        until = max(uncertain) + RETRY_SETTLE
+        return ({"do": "skip", "why": "waiting for the forge to confirm a CI retry", "recheck_at": until}
+                if now < until else None)  # still unknown: an agent can investigate, never re-issue the same write
+    if any(tried.get(k, 0) >= o["retry_cap"] for k in ws_state.ci_retry_costs(card or {}, keys)):
         return None  # retried already at this commit: an agent looks at it now
     return {"do": "ci_retry", "sha": ci["sha"], "why": "; ".join(dict.fromkeys(reasons)),
             "jobs": [{k: j.get(k) for k in ("name", "id", "url", "stage", "sig")} for j in jobs]}
@@ -938,13 +962,35 @@ def _load_decisions_cached():
     return parsed
 
 
-def overridden(key, now=None):
-    """The user answered the outage ping with "Dispatch agents anyway" (in the last day)."""
+def _outage_choice(key, now):
     cut = (now or time.time()) - 86400
     for d in reversed(_load_decisions_cached()):
         if d.get("key") == key and (d.get("answered") or 0) >= cut:
-            return d.get("choice") == 1
-    return False
+            return d.get("choice")
+    return None
+
+
+def _keep_holding(key, now):
+    return _outage_choice(key, now) == 0
+
+
+def recovered_rows(rows, groups):
+    """A formerly failed commit went green. Only peers with that project's matching signature need a fresh scan."""
+    if not groups:
+        return
+    led = load()
+    for row in rows:
+        project = row.get("project") or ""
+        for job in (row.get("mr") or {}).get("failed_jobs") or []:
+            hit = led["jobs"].get(f"{project}|{job_ref(job)[1]}")
+            if hit and (key := outage_key(project, hit["sig"])) in groups and not _keep_holding(key, None):
+                yield row
+                break
+
+
+def overridden(key, now=None):
+    """The user answered the outage ping with "Dispatch agents anyway" (in the last day)."""
+    return _outage_choice(key, now) == 1
 
 
 def outage_groups(rows, o=None, now=None):

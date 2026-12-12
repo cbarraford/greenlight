@@ -20,6 +20,7 @@ import pytest
 
 from conftest import ROOT
 
+import fullsend
 import microtick
 import orchestrate
 import osc
@@ -151,6 +152,56 @@ def test_run_due_requeues_when_the_tick_reports_the_lock_busy(gl_home, tmp_path)
     assert rec["pending"] and rec["due"] == 1006 and rec["reasons"] == {"review": 1}
 
 
+@pytest.mark.parametrize("failure", [1, 124, OSError("runner unavailable")])
+def test_failed_tick_retries_a_fresh_scan_without_blocking_others(gl_home, tmp_path, failure):
+    _config(gl_home, debounce=0, cooldown=0, retry=5)
+    a, b = _ws(tmp_path, "a"), _ws(tmp_path, "b")
+    microtick.enqueue(a, "ci", now=100)
+    microtick.enqueue(b, "agent_done", now=101)
+
+    def run(path, timeout):
+        if path == b:
+            return 0
+        microtick.enqueue(a, "answer", now=102)
+        if isinstance(failure, Exception):
+            raise failure
+        return failure
+
+    results = microtick.run_due(now=102, runner=run)
+    assert [x["rc"] for x in results] == [124 if failure == 124 else 1, 0]
+    rec = microtick._read(microtick.key(a))
+    assert rec["reasons"] == {"ci": 1, "answer": 1} and rec["last_run"] == 102
+    assert rec["due"] == 107 and "claim" not in rec
+    assert microtick.run_due(now=106, runner=run) == []
+    for due in (107, 117):
+        assert microtick.run_due(now=due, runner=lambda *_: 1)[0]["n"] == 2
+    assert microtick.next_due() == 137
+    assert microtick.run_due(now=137, runner=lambda *_: 1)[0]["rc"] == 1
+    assert microtick.next_due() is None
+    microtick.enqueue(a, "review", now=138)
+    assert microtick.run_due(now=138, runner=lambda *_: 0)[0]["n"] == 1
+    assert microtick.next_due() is None
+
+
+def test_abandoned_claim_survives_restart_and_success_keeps_late_trigger(gl_home, tmp_path):
+    _config(gl_home, debounce=0, cooldown=0, retry=5)
+    ws = _ws(tmp_path)
+    microtick.enqueue(ws, "ci", now=100)
+    assert microtick._claim(microtick.key(ws), 100)  # simulate a dead drainer
+    microtick.enqueue(ws, "review", now=101)
+
+    def succeed(path, timeout):
+        microtick.enqueue(path, "answer", now=106)
+        return 0
+
+    assert microtick.run_due(now=102, runner=succeed) == []
+    assert microtick.run_due(now=105, runner=succeed)[0]["n"] == 2
+    rec = microtick.entries()[0]
+    assert rec["reasons"] == {"answer": 1} and "claim" not in rec and "failures" not in rec
+    assert microtick.run_due(now=106, runner=lambda *_: 0)[0]["reason"] == "answer"
+    assert microtick.next_due() is None
+
+
 def test_only_one_drainer_at_a_time(gl_home, tmp_path):
     microtick.enqueue(_ws(tmp_path), "ci", now=1.0)
     with microtick._locked("drain") as got:
@@ -220,12 +271,36 @@ def _row(name, path, **kw):
             "next": {"step": "ready", "owner": "greenlight", "action": "mark ready", "cmd": ["gh", "pr", "ready", "1"]}} | kw
 
 
+def test_queued_handoff_matches_the_worktree_and_generation_again_after_scanning(gl_home, tmp_path, monkeypatch):
+    workspace = _ws(tmp_path)
+    link = tmp_path / "alias"
+    link.symlink_to(workspace, target_is_directory=True)
+    row = _row("ws", str(link))
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
+    monkeypatch.setattr(orchestrate, "phase_auth", list)
+    monkeypatch.setattr(orchestrate, "script", lambda *a: (0, ""))
+    entry, _ = fullsend.set_member(row["path"], "ws", "ws", True, wid=row["id"], branch="ws")
+    generation = entry["generation"]
+    fullsend.wake(row, joined=True)
+    with mock.patch.object(microtick.subprocess, "Popen") as proc:
+        proc.return_value.wait.return_value = 0
+        assert microtick.run_due()[0]["rc"] == 0
+        assert proc.call_args.args[0][-4:] == ["--workspace", workspace, "--full-send-generation", generation]
+    rows, _ = orchestrate._scan_tick({"phases": {}}, workspace, generation)
+    assert len(rows) == 1 and rows[0]["_fs_generation"] == generation
+    assert fullsend.remove_if_same(row["path"], entry)
+    fullsend.set_member(row["path"], "ws", "ws", True, wid=row["id"], branch="ws")
+    assert "skipped" in orchestrate.tick(workspace, generation)
+
+
 def test_tick_workspace_targets_one_workspace(gl_home, tmp_path):
     a, b = _ws(tmp_path, "a"), _ws(tmp_path, "b")
     (gl_home / "last.json").write_text(json.dumps({"rows": [_row("a", a), _row("b", b)]}))
     seq, carded, planned, acted = [], [], [], []
     with mock.patch.object(orchestrate, "script", side_effect=lambda n, *args, timeout=0: (seq.append((n, args)), (0, ""))[1]), \
             mock.patch.object(orchestrate, "phase_cards", side_effect=lambda rows: (carded.extend(r["name"] for r in rows), ({}, []))[1]), \
+            mock.patch.object(orchestrate.guardrails, "watchdog", return_value=[]) as watch, \
             mock.patch.object(orchestrate, "phase_me", return_value=[]), \
             mock.patch.object(orchestrate, "plan", side_effect=lambda rows, cards, judge=True: planned.extend(r["name"] for r in rows) or []), \
             mock.patch.object(orchestrate, "act", side_effect=lambda rows, cards, acts: acted.extend(r["name"] for r in rows) or []):
@@ -233,6 +308,7 @@ def test_tick_workspace_targets_one_workspace(gl_home, tmp_path):
     assert [n for n, _ in seq] == ["greenlight.py"]  # no adopt, no cleanup in a micro-tick
     assert seq[0][1] == ("report", "--workspace", b + "/")  # greenlight.py rescans just this one
     assert carded == ["b"] and planned == ["b"]
+    assert watch.call_args.kwargs["full"] is False
     assert acted == ["a", "b"]  # every row stays a peer for merge guards
     assert out["workspace"] and "error" not in out and "cleanup" not in out["phases"]
 

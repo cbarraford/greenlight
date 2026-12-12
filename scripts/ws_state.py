@@ -345,11 +345,29 @@ def set_ci_intel(name, lines):
         return c
 
 
-def record_ci_retry(name, keys):
-    """Count one auto-retry for each "<sha>:<job>" key (ci_intel.retry_key). -> the counts after."""
+def ci_retry_costs(card, jobs):
+    """Charge parallel shards together. A shard refused locally can still use its group's reservation."""
+    receipts = card.get("ci_receipts") or {}
+    return {k for jid, k in jobs.items() if (receipts.get(jid) or {}).get("credit") != k}
+
+
+def record_ci_retry(name, keys=(), *, jobs=None, cap=1):
+    """Reserve once per (sha, job) under the card lock before issuing any forge writes."""
     with lock():
         c = load(name)
         tried = dict(c.get("ci_retries") or {})
+        if jobs:
+            keys = ci_retry_costs(c, jobs)
+            if any(tried.get(k, 0) >= cap for k in keys):
+                return None
+            receipts = c.setdefault("ci_receipts", {})
+            if any((rec := receipts.get(jid)) and rec.get("key") == k and rec.get("status") in ("reserved", "unknown")
+                   for jid, k in jobs.items()):
+                return None  # a stale plan may not repeat a write with no confirmed outcome, even with cap=2
+            for jid, k in jobs.items():
+                receipts.pop(jid, None)
+                receipts[jid] = {"status": "reserved", "ts": int(time.time()), "key": k}
+            c["ci_receipts"] = dict(list(receipts.items())[-CI_RETRY_CAP * 10:])
         for k in keys:
             tried[k] = tried.pop(k, 0) + 1  # re-inserted last: the newest stay when the cap trims
         c["ci_retries"] = dict(list(tried.items())[-CI_RETRY_CAP:])
@@ -364,13 +382,27 @@ def ci_reruns(card, within, now=None):
     return {k: t for k, t in rec.items() if isinstance(t, (int, float)) and now - t < within} if isinstance(rec, dict) else {}
 
 
-def record_ci_rerun(name, job_ids):
-    """The forge accepted a retry of these job ids just now (ci_intel.gate: a scan that still shows them failed is the
-    forge catching up, not the re-run failing; a re-run gets new ids). Earlier ones stay CI_RERUN_KEEP s."""
+def finish_ci_retry(name, jobs, charged, outcomes):
+    """Only refund requests known never to have run. Unknown results and crashes retain the reservation."""
     now = int(time.time())
     with lock():
         c = load(name)
-        c["ci_rerun"] = ci_reruns(c, CI_RERUN_KEEP, now) | {str(j): now for j in job_ids}
+        spent = {jobs[jid] for jid, status in outcomes.items() if status != "unsent"}
+        refund = charged.keys() - spent
+        for k in refund:
+            if c["ci_retries"].get(k) == charged[k]:
+                c["ci_retries"][k] -= 1
+                if not c["ci_retries"][k]:
+                    del c["ci_retries"][k]
+        accepted = ci_reruns(c, CI_RERUN_KEEP, now)
+        for jid, status in outcomes.items():
+            rec = c["ci_receipts"][jid]
+            rec.update(status=status, ts=now)
+            if status == "accepted":
+                accepted[jid] = now
+            elif status == "unsent" and jobs[jid] not in refund:
+                rec["credit"] = jobs[jid]
+        c["ci_rerun"] = accepted
         save(c)
 
 
@@ -497,6 +529,10 @@ def set_steward(name, enabled, *, row=None):
         step = ((row or {}).get("next") or {}).get("step") or ""
         ping_key = (c.get("steward_drift") or {}).get("ping_key")
         if enabled:
+            if wid := (row or {}).get("id"):
+                if c.get("id") and c["id"] != wid:
+                    raise ValueError("Steward workspace identity changed")
+                c["id"] = wid  # enrollment can precede the first observation of this card
             was = bool(c.get("steward"))
             c["steward"] = True
             if not c.get("steward_drift"):  # never silently drop or overwrite an unconfirmed drift pause
@@ -515,6 +551,7 @@ def set_steward(name, enabled, *, row=None):
                             detail=f"watching {ref} to merge")
             resolve_key = None
         else:
+            c.pop("rereview_hold", None)
             c.update(steward=False, steward_head="", steward_target="", steward_reviewed_sha="",
                      steward_pending_rereview_sha="", steward_expecting_from_sha="",
                      steward_last_agent_state="", steward_drift=None, steward_confirmed_prev={})
@@ -562,6 +599,7 @@ def confirm_drift(name):
 
 
 def _clear_steward_state(c, *, reset_activity=False):
+    c.pop("rereview_hold", None)
     pk = (c.get("steward_drift") or {}).get("ping_key")
     if pk:
         c["stale_pings"] = merge(c.get("stale_pings", []), [pk])[:40]
@@ -928,6 +966,8 @@ def _restore_mr_archive(c, row, new_key, new_situation, source, sha, now, step_c
 
 
 def _apply_state_reset(c, row, old_situation, new_situation, new_key, source, sha, now, flags):
+    if flags["goal"] or flags["branch"] or flags["mr"] or (c.get("rereview_hold") or {}).get("sha") != sha:
+        c.pop("rereview_hold", None)
     c["stale_pings"] = merge(c.get("stale_pings", []), [v["ping_key"] for v in c["forks"].values() if v.get("ping_key")])[:40]
     if flags["step"] or flags["goal"] or flags["branch"] or flags["mr"]:
         c["handoff_epoch"] = uuid.uuid4().hex
@@ -1542,6 +1582,8 @@ def reset_attempts(card_key, *, step=None):
     """Clear completed stage attempts and forks on a workspace card."""
     with lock():
         c = load(card_key)
+        if not step or (c.get("fs_recovery") or {}).get("step") == step:
+            c.pop("fs_recovery", None)
         c["dispatches"] = [d for d in c.get("dispatches") or []
                            if d.get("pending") or (step and d.get("step") != step)]
         if step:

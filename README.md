@@ -364,6 +364,12 @@ requires a human approval, and any call Chief isn't sure of. A question is answe
 when the model is sure, your past answers agree, and neither the question nor the answer is a merge, delete, stop or reset.
 Return it to the board from its row; it leaves on its own once it's merged.
 
+If two agent launches leave the same step stuck on the same evidence, Chief pauses and asks once. **Dispatch again**
+allows one more attempt. **Leave it** keeps work paused. A new failed CI run can reopen an automatic decision, while
+your answer stands. A forge retry has its own allowance. A launch that may have succeeded is checked again before
+Chief offers a retry. With the orchestrator enabled, joining Full send and known recovery times (such as a quota reset)
+queue a fresh check of that workspace.
+
 ```json
 "full_send": {"model": "claude-opus-5-5", "effort": "high"}
 ```

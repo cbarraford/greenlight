@@ -302,6 +302,33 @@ srun = FakeRun({"13": OOM, "14": OOM})
 sres = ci_intel.phase([st1, st2], run=srun)
 assert srun.calls == [] and sres["red"] == 0 and sres["outages"] == [] and "_ci" not in st1 and "_ci" not in st2, sres
 
+# A real pass at the same commit releases other branches held by the same infrastructure failure. Simply
+# observing an old red job again is no fresh outage. A stale scan cannot supply a pass.
+reset()
+t = time.time()
+ci_intel.phase([o1, o2], run=FakeRun({"16": OOM, "17": OOM}), now=t)
+hold = ci_intel.gate(o1, {}, now=t)
+passed_one = row("oa", sha=o1["mr"]["sha"], pipeline="success", jobs=[])
+assert not ci_intel.phase([passed_one | {"_stale_forge": True}], now=t + 1)["recovered"]
+res = ci_intel.phase([passed_one, o2], run=FakeRun({}), now=t + 2)
+assert res["recovered"] == [hold["group"]]
+assert list(ci_intel.recovered_rows([o2, passed_one], res["recovered"])) == [o2]
+assert ci_intel.gate(o2, {}, now=t + 2)["do"] == "ci_retry"
+(HOME / "decisions.jsonl").write_text(json.dumps({"key": hold["group"], "answered": t + 2, "choice": 0}) + "\n")
+assert not list(ci_intel.recovered_rows([o2], res["recovered"]))
+ci_intel.phase([o2], run=FakeRun({}), now=t + 3)
+assert ci_intel.gate(o2, {}, now=t + 3)["do"] == "ci_hold"
+
+# Two parallel shards with the same signature must not manufacture a new incident on every scan.
+led = ci_intel.load()
+info = ci_intel.classify("unit", OOM)
+for at, jid in [(t, "10"), (t, "20"), (t + 4, "10"), (t + 4, "20")]:
+    ci_intel.record_failure(led, "octo/shards", "feature", "aaaa", info, now=at, job_id=jid)
+seen = led["sigs"][info["sig"]]["seen"][-1]
+assert seen["failed_at"] == t and seen["ts"] == t + 4
+ci_intel.record_failure(led, "octo/shards", "feature", "aaaa", info, now=t + 5, job_id="21")
+assert seen["failed_at"] == t + 5
+
 # ---- retry cap per (sha, job)
 
 reset()
@@ -390,6 +417,39 @@ assert ci_intel.gate(part, ws_state.load("part"))["do"] == "skip"  # never 61 a 
 (HOME / "config.json").unlink()
 later = time.time() + ci_intel.RETRY_SETTLE + 1
 assert ci_intel.gate(part, ws_state.load("part"), now=later) is None  # past the window, the cap's spent: an agent
+# No slot means the write never ran. A timeout is ambiguous, so retain the allowance and re-read before acting.
+reset()
+busy = row("busy", jobs=[{"name": "unit", "id": 71}])
+ci_intel.phase([busy], run=FakeRun({"71": OOM}))
+gb = ci_intel.gate(busy, {})
+with mock.patch.object(greenlight, "run", side_effect=greenlight._cmd_error("no slot", msg_class="busy")):
+    assert orchestrate._act_ci_retry(busy, "busy", gb)[0].startswith("FAILED")
+bc = ws_state.load("busy")
+assert not bc["ci_retries"] and not bc["activity"][0]["ok"] and "unsent" in bc["activity"][0]["summary"]
+assert ci_intel.gate(busy, bc)["do"] == "ci_retry"
+with mock.patch.object(greenlight, "run", side_effect=TimeoutError("outcome unknown")):
+    assert orchestrate._act_ci_retry(busy, "busy", gb)[0].startswith("FAILED")
+bc = ws_state.load("busy")
+assert bc["ci_retries"] == {"a1b2c3d4e5f6:unit": 1} and not bc["ci_rerun"] and not bc["activity"][0]["ok"]
+assert ci_intel.gate(busy, bc)["do"] == "skip" and "unknown" in bc["activity"][0]["summary"]
+assert ci_intel.gate(busy, bc, now=time.time() + ci_intel.RETRY_SETTLE + 1) is None
+with mock.patch.object(ci_intel, "opts", return_value={"retry_cap": 2}), mock.patch.object(greenlight, "run") as write:
+    orchestrate._act_ci_retry(busy, "busy", gb)
+    assert not write.called
+with mock.patch.object(orchestrate, "_intake_context", return_value=""), mock.patch.object(greenlight, "asked", return_value={}):
+    assert "Do not issue another retry" in orchestrate.brief(busy, bc)
+# Unsent shard can reuse its group's single reservation. The accepted shard is never sent twice.
+reset()
+split = row("split", jobs=[{"name": "unit 1/2", "id": 72}, {"name": "unit 2/2", "id": 73}])
+ci_intel.phase([split], run=FakeRun({"72": OOM, "73": OOM}))
+gsplit = ci_intel.gate(split, {})
+with mock.patch.object(greenlight, "run", side_effect=["ok", greenlight.SlotBusy("busy"), "ok"]) as send:
+    orchestrate._act_ci_retry(split, "split", gsplit)
+    retry = ci_intel.gate(split, ws_state.load("split"))
+    assert [j["id"] for j in retry["jobs"]] == [73]
+    orchestrate._act_ci_retry(split, "split", retry)
+assert [a.args[0][3] for a in send.call_args_list] == ["72", "73", "73"]
+assert ws_state.load("split")["ci_retries"] == {"a1b2c3d4e5f6:unit": 1}
 # unretryable job (no forge id/url) falls back to None (agent dispatch) instead of deadlocking
 no_id = row("noid", jobs=[{"name": "unit", "stage": "test", "url": "https://example.test/x"}])
 no_id["_ci"] = {"jobs": [{"name": "unit", "stage": "test", "url": "https://example.test/x", "sig": "s1", "kind": "infra", "infra": "oom", "outage": None}], "sha": "aaaaaaaaaaaa"}
@@ -477,6 +537,11 @@ assert len(run.calls) == 1 and res["rate_limited"], run.calls
 run = FakeRun({}, fail=RuntimeError("glab: 404 Not Found"))
 ci_intel.phase([row(f"nf{i}", jobs=[{"name": "unit", "stage": "test", "url": "u", "id": 300 + i}]) for i in range(3)], run=run)
 assert len(run.calls) == 3
+missing = row("unavailable", jobs=[{"name": "unit", "id": 399}])
+ci_intel.phase([missing], run=run)
+assert ci_intel.gate(missing, {})["recheck_at"] > time.time()
+ci_intel.phase([missing], run=FakeRun({"399": OOM}))
+assert ci_intel.gate(missing, {})["do"] == "ci_retry"
 (HOME / "config.json").unlink()
 # per-row job cap
 lots = row("lots", jobs=[{"name": f"j{i}", "stage": "test", "url": "u", "id": 400 + i} for i in range(30)])

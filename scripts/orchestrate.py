@@ -84,6 +84,7 @@ GATE_BUDGET = 360  # seconds one workspace's local gates may take in a tick; a g
 TICK_GATE_BUDGET = 600  # seconds all of a tick's local gates may take (microtick kills a tick at 900, auto.py at 1800)
 _gate_deadline = None  # this tick's: set by the first local_gate_failure
 MAX_SAME_STEP = 3  # the third dispatch for one step is a fork, whatever the commit (a `verified` one that moved its loop on doesn't count)
+MAX_AUTO_ATTEMPTS = 2  # Full send: one initial attempt and one changed approach on unchanged evidence
 FORK = ["dispatch again", "hand it to the next agent", "ask the user"]
 BRIEF = """/goal {goal}
 
@@ -323,7 +324,7 @@ def ci_mark(r):
 def ci_superseded(r, f, records):
     """An automatic fork verdict on a CI run that has since been re-run: the new failure is judged afresh, not held by the old
     one. Never a verdict the user gave or answered, or one from before verdicts kept their run (no `ci`)."""
-    if not f or f.get("provider") == "user" or not f.get("ci") or fork_answer(f, records):
+    if not f or not f.get("ci") or _human_verdict(f, records):
         return False
     return bool((c := ci_jobs(r)) and c != f["ci"])  # f is keyed by sig(r): a ci_green verdict
 
@@ -335,7 +336,7 @@ def drop_superseded(r, s, f, card):
     try:
         if f.get("ping_key") in greenlight.pinged():
             greenlight.resolve(f["ping_key"], "the CI run it asked about was re-run and failed again: a new situation")
-        if fork_answer(f, ws_state.decision_records()):
+        if _human_verdict(f, ws_state.decision_records()):
             return False
         return set_fork(r["card"], s, None, ws_state.fork_token(card))
     except Exception:  # noqa: BLE001 - the outbox or the card couldn't be written: the verdict stays, so the next tick retries
@@ -364,8 +365,29 @@ def fork(r, card):
     return None
 
 
+def _repair_brief(r, card, handoff):
+    """A contract repair has its own builder assignment, independent of the current lifecycle step."""
+    import prompt_store  # noqa: PLC0415
+    greenlight.seed_row_main(r)
+    doc = greenlight.lifecycle_doc(r["project"])
+    mr, repair = r["mr"], r["_repair"]
+    instruction = ("Check the existing local commits against the failure. Push only those commits if they fix it. "
+                   "Do not change code or create another commit." if repair["push_only"] else
+                   "Inspect the previous attempt and local changes first. Fix the contract failure and test the fix.")
+    push = (prompt_store.PUSH_RULE if repair["may_push"] else
+            " Keep your fix local and report it. Do not push.")
+    return (f"/goal Repair the diff for {mr.get('web_url') or ref_of(r)} at {mr['sha']} as the builder.\n"
+            f"Original goal: {r.get('goal') or mr.get('title') or ''}\n"
+            f"Diff re-review evidence: {repair['summary']}\n{instruction}{push}\n"
+            "Stop after this repair. Do not record a verification verdict or merge. Independent verification follows.\n"
+            f"Follow {_lifecycle_ref(doc)} and the repository rules.\n{doc.get('rules') or ''}\n"
+            f"{handoff}\n{ws_state.brief(card)}")
+
+
 def brief(r, card, handoff=""):
     """The templated dispatch prompt."""
+    if r.get("_repair"):
+        return _repair_brief(r, card, handoff)
     nxt, mr = r["next"], r.get("mr") or {}
     body = None
     if (kind := FIX_KIND.get(nxt["step"])) and mr:
@@ -410,6 +432,12 @@ def brief(r, card, handoff=""):
                             lifecycle=_lifecycle_ref(doc), custom_hint=_custom_hint(doc),
                             step=nxt["step"], action=nxt["action"], url=mr.get("web_url") or "(none yet)",
                             extra=extra, rules=_brief_rules(doc), repo_rules=f"\n\nThe repo's standing rules:\n{doc['rules']}" if doc["rules"] else "")
+    if nxt["step"] == "ci_green" and (card.get("ci_receipts") or {}):
+        receipts = card["ci_receipts"]
+        if any((rec := receipts.get(ci_intel.job_ref(j)[1])) and rec.get("status") in ("reserved", "unknown")
+               for j in mr.get("failed_jobs") or []):
+            body += ("\n\nA CI retry for this run may already have reached the forge. Check the live pipeline and job history. "
+                     "Do not issue another retry for this run. Fix a confirmed code defect or report what remains unconfirmed.")
     overlap = conflict_radar.brief_warning(r.get("overlaps") if isinstance(r.get("overlaps"), list) else card.get("overlaps"))
     prebake_ctx = _tryout_prebake_context(r)
     if nxt["step"] == "freeform":
@@ -880,6 +908,15 @@ def launched_model(agent):
     return LAST_LAUNCH.get("model") or harness.default_model_for(agent)[0] or "default"
 
 
+def _launch_rejected(err):
+    """Positive evidence of a refused launch. A timeout, EOF or transport error may have started an agent."""
+    failure = err.removeprefix("orca agent launch: ")
+    if re.search(r"timed? ?out|timeout|\bEOF\b|connection (?:reset|lost)", failure, re.I):
+        return False
+    return bool(harness.fallback_reason(failure) or re.search(
+        r"rejected|invalid agent|unknown agent|not configured|unsupported agent|no such agent|worktree not found|permission denied", failure, re.I))
+
+
 def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(), peers=()):
     """Launch an agent; on a usage limit the next routed candidate takes the task, with the card and a handoff note. A
     candidate a known limit holds (provider-limits.json, usage.json) or over its quota_throttle_pct headroom is skipped;
@@ -943,17 +980,29 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
                             return None, "rejected: newly linked workspace active before quota fallback"
             except Exception as e:
                 return None, f"rejected: could not recheck workspace before quota fallback: {str(e)[:100]}"
+        fs = fullsend.route() if fullsend.is_member(r) else None
+        try:
+            prompt = brief(r, card, handoff)
+        except Exception as e:  # noqa: BLE001 - no launch was attempted
+            return None, f"rejected: could not prepare the brief ({type(e).__name__})"
         try:
             mine = bool(pick) and (a, model) == pick[:2]  # the prompt's own pick: its effort too, never a fallback's
             effort = pick[2] if mine else None
-            fs = fullsend.route() if fullsend.is_member(r) else None
             if fs and (a, model) == fs[:2]:
                 effort = fs[2]
             LAST_LAUNCH.update(model=model or "", effort=effort or "")
-            launch(a, r["id"], brief(r, card, handoff), **({"model": model} if model else {}), **({"effort": effort} if effort else {}))
+            if r.get("_fs_generation") and fullsend.generation(r) != r["_fs_generation"]:
+                return None, "rejected: Full send handoff changed before launch"
+            if r.get("_review_assignment") and not _review_current(r, ws_state.load(r["card"])):
+                return None, "rejected: review changed before launch"
+            if left_it(r.get("_retry_verdict")):
+                return None, "rejected: retry authorization withdrawn"
+            launch(a, r["id"], prompt, **({"model": model} if model else {}), **({"effort": effort} if effort else {}))
         except Exception as e:  # noqa: BLE001 - a timeout or an adapter's error is a failed launch too
             err = str(e)[:300] or type(e).__name__
             failure = str(e).removeprefix("orca agent launch: ")
+            if not _launch_rejected(err):
+                return None, err
             why_fail = harness.fallback_reason(failure)
             if why_fail == "rate_limit":
                 harness.record_limit(harness.canonical(a), failure, model=model)
@@ -1045,13 +1094,58 @@ def _interrupted_rereview_guard(r, card, sha, target, records):
     if not (fork_v.get("done") and fork_v.get("choice") == FORK[-1]):
         return None
     recs = ws_state.decision_records() if records is None else records
-    ans = next((d for d in reversed(recs) if d.get("key") == fork_v.get("ping_key")
-                and (d.get("answered") or 0) >= fork_v.get("ts", 0)), None)
-    if not ans:
+    ans = fork_answer(fork_v, recs)
+    if not ans or ans.get("answer_via") == "auto":
         return {"do": "skip", "why": "interrupted re-review launch needs the user's answer"}
     if ans.get("choice") != 0:
         return {"do": "skip", "why": "the user left the interrupted re-review launch parked"}
     return {"do": "rereview", "sha": sha, "target": target, "clear_interrupted": s}
+
+
+def _review_paused(r):
+    nxt = r.get("next") or {}
+    return (nxt.get("owner") in ("parked", "dependency", "me", "working", "done", "author") or
+            nxt.get("step") in ("parked", "plan") or r.get("_watchdog") or r.get("_deferred"))
+
+
+def _review_plan(r, card, sha, target, records):
+    if _review_paused(r):
+        return {"do": "skip", "why": "diff re-review waits for the workspace to resume"}
+    action = {"do": "rereview", "sha": sha, "target": target, "assignment": ws_state.situation_token(card)}
+    if interrupted := _interrupted_rereview_guard(r, card, sha, target, records):
+        return action | interrupted if interrupted["do"] == "rereview" else interrupted
+    hold = card.get("rereview_hold") or {}
+    if (hold.get("sha"), hold.get("target")) != (sha, target):
+        return action
+    ans = fork_answer(hold, ws_state.decision_records() if records is None else records)
+    if ans and ans.get("answer_via") != "auto":
+        if ans.get("choice") != 0:
+            return {"do": "skip", "why": "the user paused diff re-review"}
+        return action | {"retry_review": ans.get("id") or ans["answered"]}
+    if "retry_at" in hold:
+        if time.time() >= hold["retry_at"]:
+            return action
+        return {"do": "skip", "why": "diff re-review awaits a fresh audit", "recheck_at": hold["retry_at"]}
+    return {"do": "skip", "why": "diff re-review awaits a retry or new evidence"}
+
+
+def _review_assignment_matches(r, card):
+    expected = r.get("_review_assignment")
+    return not _review_paused(r) and (not expected or (
+        card.get("steward") and not card.get("steward_drift") and ws_state.situation_token(card) == expected
+        and card.get("steward_pending_rereview_sha") == r["mr"]["sha"]
+        and (not r.get("_fs_generation") or fullsend.generation(r) == r["_fs_generation"])))
+
+
+def _review_current(r, card):
+    """Revalidate the assignment and any human answer after a potentially long audit or gate run."""
+    if not _review_assignment_matches(r, card):
+        return False
+    if not r.get("_review_assignment"):
+        return True
+    mr = r["mr"]
+    current = _review_plan(r, card, mr["sha"], mr.get("target_branch") or "", None)
+    return current["do"] == "rereview" and current.get("retry_review") == r.get("_retry_review")
 
 
 def _steward_plan_guard(r, card, records=None):
@@ -1074,7 +1168,7 @@ def _steward_plan_guard(r, card, records=None):
         return None  # let plan()'s pending/interrupted-launch handler settle uncertain launches first
     pending_sha = card.get("steward_pending_rereview_sha") or ""
     if sha and pending_sha == sha and sha != card.get("steward_reviewed_sha"):
-        return _interrupted_rereview_guard(r, card, sha, target, records) or {"do": "rereview", "sha": sha, "target": target}
+        return _review_plan(r, card, sha, target, records)
     return None
 
 
@@ -1178,16 +1272,34 @@ def _rereview_fail_closed(r, name, sha, target, summary, reason):
     """Record a fail-closed diff re-review error/stall and ping the user without advancing steward_reviewed_sha."""
     key, ref, mr = r["card"], ref_of(r), r.get("mr") or {}
     ping_key = f"@rereview:{key}:{sha[:12]}"
+    hold = {"sha": sha, "target": target, "ping_key": ping_key, "ts": int(time.time())}
+    if reason == "Diff re-review error":
+        import audit  # noqa: PLC0415
+        hold["retry_at"] = time.time() + audit.RETRY + 1 if fullsend.is_member(r) else 0
     with ws_state.lock():
         c = ws_state.load(key)
+        if not _review_current(r, c):
+            return [f"left {name}: diff re-review assignment changed"]
+        previous = c.get("rereview_hold") or {}
+        if previous.get("ping_key") == ping_key and not r.get("_retry_review"):
+            hold["ts"] = previous["ts"]  # an answer during the automatic retry still applies
         c.update(steward_head=sha, steward_pending_rereview_sha=sha)
         ws_state.append_activity(c, f"{reason} at {sha[:8]} (fail-closed)", kind="rereview",
                                  step=r["next"].get("step", ""), sha=sha, target=target, detail=summary, ok=False)
         ws_state.save(c)
-    if ping_key not in greenlight.pinged():
+    if ping_key not in greenlight.pinged() or r.get("_retry_review"):
         url = mr.get("web_url") or ""
-        greenlight.ping(f"{name}: {reason.lower()} at {sha[:8]} ({summary[:160]}). {url}\nOptions: retry on next tick | leave it",
-                        key=ping_key, ws=[r["id"]], kind="agent-stuck", ask=True)
+        sent = greenlight.ping(f"{name}: {reason.lower()} at {sha[:8]} ({summary[:160]}). {url}\nOptions: retry on next tick | leave it",
+                               key=ping_key, ws=[r["id"]], kind="agent-stuck", ask=True)
+        if not sent:
+            return [f"left {name}: diff re-review failed closed, retry question could not be delivered"]
+    with ws_state.lock():
+        c = ws_state.load(key)
+        if _review_assignment_matches(r, c):
+            c["rereview_hold"] = hold
+            ws_state.save(c)
+    if hold.get("retry_at"):
+        fullsend.wake(r, hold["retry_at"])
     log({"ws": name, "mr": ref, "did": "rereview held", "ok": False})
     return [f"left {name}: {reason.lower()} (fail-closed): {summary[:120]}"]
 
@@ -1197,15 +1309,26 @@ def _rereview_dispatch_fix(r, name, sha, target, summary, peers):
     key, ref = r["card"], ref_of(r)
     fix_sig = f"rereview@{sha}"
     card = ws_state.load(key)
-    if any(d.get("sig") == fix_sig for d in card.get("dispatches") or []):
+    if not _review_current(r, card):
+        return [f"left {name}: diff re-review assignment changed"]
+    prior = [d for d in card["dispatches"] if d.get("sig") == fix_sig]
+    allowed = (r.get("mr") or {}).get("role") == "author" and may_push(r) and not held(r)
+    ahead = local_ahead(r) if allowed else None
+    if ahead and not ahead[1]:
+        return dirty_ahead(r, name, ahead[0])
+    push_only = bool(ahead)
+    if prior and not r.get("_retry_review") and (not push_only or any(d.get("role") == "push" for d in prior)):
         return _rereview_fail_closed(r, name, sha, target, summary, "Diff re-review still failing after fix")
     if why := _rereview_live_ready(r, peers):
         return [f"left {name}: {why}"]
-    assignment = record_dispatch(r, fix_sig, expected=ws_state.situation_token(card), role="build")
+    role = "push" if push_only else "build"
+    repair = {**r, "_base_next": r.get("_base_next") or r["next"],
+              "_repair": {"summary": summary, "may_push": allowed, "push_only": push_only},
+              "next": {"owner": "agent", "step": "review", "action": "Repair contract failure"}}
+    assignment = record_dispatch(r, fix_sig, expected=ws_state.situation_token(card), role=role)
     if assignment is False:
         return [f"left {name}: card assignment changed before re-review fix launch"]
-    handoff = f"Diff re-review at {sha[:8]} found contract issue(s): {summary}. Fix these and push."
-    agent, err = dispatch(r, ws_state.load(key), why_handoff=handoff, assignment=assignment, peers=peers)
+    agent, err = dispatch(repair, ws_state.load(key), assignment=assignment, peers=peers)
     if agent:
         if record_dispatch(r, fix_sig, agent, expected=assignment) is False:
             return [f"dispatch recording failed on {name}: accepted launch belongs to an older card assignment"]
@@ -1215,14 +1338,13 @@ def _rereview_dispatch_fix(r, name, sha, target, summary, peers):
                      steward_expecting_from_sha=sha, steward_last_agent_state="working")
             ws_state.append_activity(c, f"Re-review failed at {sha[:8]}; dispatched {agent}", kind="rereview",
                                      step=r["next"].get("step", ""), sha=sha, target=target, detail=summary, ok=False,
-                                     agent=agent, model=launched_model(agent), role="build")
+                                     agent=agent, model=launched_model(agent), role=role)
             ws_state.save(c)
         _resolve_rereview_ping(key, f"dispatched {agent} to fix contracts")
         log({"ws": name, "mr": ref, "did": f"dispatched {agent} (rereview)", "ok": True, "step": "review",
              "model": launched_model(agent)}, row=r)
         return [f"dispatched {agent} to {name}: re-review fix ({summary[:80]})"]
-    if harness.fallback_reason(err) or harness.fallback_reason(err.removeprefix("orca agent launch: ")) or re.search(
-            r"rejected|invalid agent|unknown agent|not configured|unsupported agent|no such agent|worktree not found|permission denied", err, re.I):
+    if _launch_rejected(err):
         clear_pending(r, fix_sig, assignment)
         return _rereview_fail_closed(r, name, sha, target, f"{summary}; dispatch failed: {err[:120]}", "Re-review fix dispatch failed")
     with ws_state.lock():
@@ -1231,6 +1353,7 @@ def _rereview_dispatch_fix(r, name, sha, target, summary, peers):
         ws_state.append_activity(c, f"Re-review fix launch uncertain at {sha[:8]}", kind="rereview",
                                  step=r["next"].get("step", ""), sha=sha, target=target, detail=err[:160], ok=False)
         ws_state.save(c)
+    fullsend.wake(r, time.time() + 120)
     log({"ws": name, "mr": ref, "did": "rereview dispatch uncertain", "ok": False})
     return [f"dispatch failed on {name}: {err[:150]}"]
 
@@ -1240,6 +1363,11 @@ def _act_rereview(r, name, a, peers=()):
     import audit
     key, ref, mr = r["card"], ref_of(r), r.get("mr") or {}
     sha, target = a.get("sha") or "", a.get("target") or ""
+    if a.get("assignment"):
+        r = {**r, "_review_assignment": a["assignment"], "_retry_review": a.get("retry_review")}
+        card = ws_state.load(key)
+        if (not _review_current(r, card) or (sha, target) != (mr.get("sha"), mr.get("target_branch") or "")):
+            return [f"left {name}: diff re-review assignment or answer changed"]
     if clear_sig := a.get("clear_interrupted"):
         with ws_state.lock():
             c = ws_state.load(key)
@@ -1264,6 +1392,9 @@ def _act_rereview(r, name, a, peers=()):
         detail = audit.summary(verdict)
         with ws_state.lock():
             c = ws_state.load(key)
+            if not _review_current(r, c):
+                return [f"left {name}: diff re-review assignment changed"]
+            c.pop("rereview_hold", None)
             c.update(steward_reviewed_sha=sha, steward_head=sha, steward_pending_rereview_sha="")
             ws_state.append_activity(c, f"Re-reviewed diff at {sha[:8]}", kind="rereview",
                                      step=r["next"].get("step", ""), sha=sha, target=target, detail=detail, ok=True)
@@ -1315,6 +1446,8 @@ def quota_hold(r, card, exhausted=(), order=None):
     if not order or ready:
         return None
     guardrails.emit_quota([(a, m, "cap") for a, m, _ in capped], r["next"].get("step"), did="defer")
+    if resets := [until for _, _, until in capped if until and until > time.time()]:
+        fullsend.wake(r, min(resets) + 1)
     return out_of_quota(capped) + ": waits for the first reset"
 
 
@@ -1349,10 +1482,68 @@ def _note_fleet_cap(acts, why, rows, cards):
                    cap=OPTS.get("max_concurrent_agents"), held=held)
 
 
+def fork_record(v, records):
+    """Undo re-asks under its own key. The most recent question supersedes the old automatic answer."""
+    keys = {v.get("ping_key")} if v.get("ping_key") else set()
+    if v.get("auto_id"):
+        keys.add(f"@undo:{v['auto_id']}")
+    return next((d for d in reversed(records) if isinstance(d, dict) and d.get("key") in keys), None)
+
+
 def fork_answer(v, records):
-    """The user's answer to a fork verdict's question, given since it was asked, or None."""
-    return next((d for d in records if v.get("ping_key") and d.get("key") == v["ping_key"]
-                 and d.get("answered") and d["answered"] >= v.get("ts", 0)), None)
+    rec = fork_record(v, records)
+    return rec if rec and greenlight._is_num(rec.get("answered")) and rec["answered"] >= v.get("ts", 0) else None
+
+
+def _human_verdict(v, records):
+    if v.get("auto_id") and (fork_record(v, records) or {}).get("key") == f"@undo:{v['auto_id']}":
+        return True
+    ans = fork_answer(v, records)
+    return ans.get("answer_via") != "auto" if ans else v.get("provider") == "user"
+
+
+def _attempt_key(r, s, assignment, generation):
+    """The step and head (sig), assignment, enrollment and step-specific evidence. Job IDs are checked separately."""
+    mr = r.get("mr") or {}
+    evidence = ((mr.get("threads_fingerprint"), mr.get("threads")) if s.startswith("threads@") else
+                (mr.get("verify") or {}).get("ts") if s.startswith("verified-fix@") else None)
+    return ws_state.digest(json.dumps([assignment, generation, s, evidence]))
+
+
+def _attempts(r, card, s, generation):
+    if not generation:
+        return 0
+    rec = card.get("fs_recovery") or {}
+    if rec.get("key") != _attempt_key(r, s, ws_state.situation_token(card), generation):
+        return 0
+    ci = ci_mark(r).get("ci")
+    if ci and rec.get("ci") and ci != rec["ci"]:
+        return 0  # a different failed run, even if the jobs have the same names
+    return rec["attempts"]
+
+
+def _record_attempt(r, card, pending):
+    """Count only accepted launches. The journal of dispatches rolls over and is also shared with manual agents."""
+    if generation := pending.get("generation"):
+        s = pending["sig"]
+        old = card.get("fs_recovery") or {}
+        key = _attempt_key(r, s, pending["assignment"], generation)
+        card["fs_recovery"] = {"key": key, "step": pending["step"], "attempts": _attempts(r, card, s, generation) + 1,
+                               "ci": pending.get("ci") or (old.get("ci") if old.get("key") == key else None)}
+        pending["recovery_key"] = key
+
+
+def _retry_limit(r, s, cached, answered, attempts):
+    """A human can release the pause once. A model, new ping key, or completion event cannot renew the budget."""
+    if attempts < MAX_AUTO_ATTEMPTS:
+        return None
+    if cached and (cached["choice"] == FORK[-1] or not cached.get("done")):
+        if answered and answered.get("answer_via") != "auto":
+            return None
+        if cached.get("human_only") and not answered and cached["choice"] == FORK[-1]:
+            return None
+    why = f"{MAX_AUTO_ATTEMPTS} attempts at {s} left the same failure. Automatic retries are paused until new evidence arrives"
+    return {"choice": FORK[-1], "provider": "rule", "why": why, "human_only": True, "ts": int(time.time()), **ci_mark(r)}
 
 
 def stale_for_full_send(r, cached, answered):
@@ -1364,7 +1555,7 @@ def stale_for_full_send(r, cached, answered):
             or cached.get("awaiting_nonagent") or cached.get("rejudged")):
         return False
     m = fullsend.entry(r)
-    return bool(m) and (cached.get("ts") or 0) < (m.get("since") or 0)
+    return bool(m) and (cached.get("retry_model") or (cached.get("ts") or 0) < (m.get("since") or 0))
 
 
 REJUDGE_TRIES, REJUDGE_EVERY = 6, 600  # a full-send model that's down: tried every 10 min, then (~1 h) the question stays yours
@@ -1392,8 +1583,12 @@ def given_back(stale, fails):
 
 
 def left_it(v):
-    """The user answered a re-judged verdict's question with anything but 'dispatch again' since the plan: theirs stands."""
-    ans = fork_answer(v, ws_state.decision_records()) if v and v.get("rejudged") else None
+    """Check for a late hold or a withdrawn retry authorization before launching."""
+    if not v or not v.get("ping_key"):
+        return False
+    ans = fork_answer(v, ws_state.decision_records())
+    if v.get("provider") in ("auto", "user") and v.get("choice") == FORK[0] and not ans:
+        return True
     return bool(ans and ans.get("choice") != 0)
 
 
@@ -1435,12 +1630,14 @@ def plan_tick(rows, cards, judge=True, peers=None):
 def _plan_pending_interrupted(r, card, pending):
     """Handle an in-flight/interrupted launch record: wait during grace period, else emit interrupted fork."""
     if time.time() - pending.get("ts", 0) < 120:
-        return {"do": "skip", "why": "launch may still be starting; waiting for the next scan"}
+        return {"do": "skip", "why": "launch may still be starting; waiting for the next scan", "recheck_at": pending["ts"] + 120}
     why = "a previous launch was interrupted before its result was recorded"
     s = sig(r)
     prior_question = card.get("forks", {}).get(s) or {}
+    if prior_question.get("choice") != FORK[-1] or prior_question.get("done"):
+        prior_question = {}  # an earlier answer to retry does not authorize a second launch of unknown outcome
     verdict = {
-        "choice": FORK[-1], "provider": "rule", "confidence": None,
+        "choice": FORK[-1], "provider": "rule", "confidence": None, "human_only": True,
         "ts": prior_question.get("ts") or int(time.time()), "why": why,
         **({"ping_key": prior_question["ping_key"]} if prior_question.get("ping_key") else {}),
     }
@@ -1473,18 +1670,23 @@ def _plan_nonagent(r, card, nxt, records):
     return {"do": "cmd", "cmd": cmd, "action": nxt["action"]}, records
 
 
-def _plan_agent_fork(r, card, nxt, s, why, judge, records):
+def _plan_agent_fork(r, card, nxt, s, why, judge, records, attempts, generation):
     """Resolve a non-mechanical agent fork via cached verdict, user answer, full-send rejudge, or decide_choice."""
     cached = card["forks"].get(s)
     if cached and cached.get("ping_key") and records is None:
         records = ws_state.decision_records()
     answered = fork_answer(cached, records or []) if cached else None
+    if cached and not cached.get("done") and cached.get("ping_key") and cached.get("provider") in ("auto", "user"):
+        cached = cached | {"choice": FORK[-1], "done": True}  # interrupted between planning a retry and launching
+    if limit := _retry_limit(r, s, cached, answered, attempts):
+        return {"do": "fork", "sig": s, "why": limit["why"], "verdict": limit}, False, records
     if cached and cached["choice"] == FORK[-1] and answered and answered.get("choice") == 0:
-        cached = {**cached, "choice": FORK[0], "provider": "user", "done": False, "why": "the user chose dispatch again"}
+        provider = "auto" if answered.get("answer_via") == "auto" else "user"
+        cached = {**cached, "choice": FORK[0], "provider": provider, "done": False, "why": f"{provider} chose dispatch again"}
     latest = next((d for d in card["dispatches"] if d.get("sig") == s), None)
     if cached and cached.get("done") and cached["choice"] != FORK[-1] and latest and latest.get("judged"):
         why = f"greenlight's judged '{cached['choice']}' didn't move it either"
-        cached = {"choice": FORK[-1], "picked": None, "confidence": None, "provider": "rule", "why": why,
+        cached = {"choice": FORK[-1], "picked": None, "confidence": None, "provider": "rule", "why": why, "human_only": bool(generation),
                   "ts": int(time.time()), **ci_mark(r)}
     if cached and cached.get("rejudged") and not cached.get("done") and answered and answered.get("choice") != 0:
         cached = {**cached, "choice": FORK[-1], "provider": "user", "done": True, "why": "the user left it"}
@@ -1495,17 +1697,18 @@ def _plan_agent_fork(r, card, nxt, s, why, judge, records):
         stale, why, cached = cached, cached.get("why") or why, None
     if not judge and not cached:
         return {"do": "fork", "sig": s, "why": why}, False, records
-    if stale and time.time() - stale.get("rejudge_at", 0) < REJUDGE_EVERY:
-        return {"do": "skip", "why": "the full-send model didn't answer; it's asked again in a few minutes"}, False, records
+    if stale and stale.get("rejudge_at") and time.time() - stale["rejudge_at"] < REJUDGE_EVERY:
+        return {"do": "skip", "why": "the full-send model didn't answer; it's asked again in a few minutes",
+                "recheck_at": stale["rejudge_at"] + REJUDGE_EVERY}, False, records
     if not cached:
-        cached, skip_act = _judge_new_fork(r, card, nxt, s, why, stale)
+        cached, skip_act = _judge_new_fork(r, card, nxt, s, why, stale, generation)
         if skip_act is not None:
             return skip_act, False, records
     consumed = cached["choice"] != FORK[-1] and not cached.get("done")
     return {"do": "fork", "sig": s, "why": why, "verdict": cached, "left": bool(answered and answered.get("choice") != 0)}, consumed, records
 
 
-def _judge_new_fork(r, card, nxt, s, why, stale):
+def _judge_new_fork(r, card, nxt, s, why, stale, generation):
     """Run decide_choice for an uncached fork, persisting the verdict or returning a skip action."""
     state = {"workspace": r["name"], "step": nxt["step"], "owner": nxt["owner"], "action": nxt["action"],
              "agent": r.get("agent"), "card": {k: card[k] for k in ws_state.FIELDS}}
@@ -1513,14 +1716,25 @@ def _judge_new_fork(r, card, nxt, s, why, stale):
         state,
         f"Greenlight's next step for workspace {r['name']} is: {nxt['action']}. "
         f"It can't be done mechanically because {why}. What should greenlight do?",
-        FORK, context=ws_state.brief(card), model=fullsend.model() if fullsend.is_member(r) else None,
+        FORK, context=ws_state.brief(card), model=fullsend.model() if generation else None,
     )
+    if generation != fullsend.generation(r):
+        return None, {"do": "skip", "why": "Full send handoff changed during judgment"}
     low = ans.get("confidence", 0) < OPTS["min_confidence"] or ans.get("provider") == "local"
     cached = {"choice": FORK[-1] if low else ans["choice"], "picked": ans["choice"], "confidence": ans.get("confidence"),
               "provider": ans.get("provider"), "why": why, "ts": int(time.time()), **ci_mark(r)}
+    if generation and not stale and str(ans.get("provider") or "local").startswith(("local", "decide error")):
+        stale = cached | {"choice": FORK[-1], "retry_model": True, "human_only": True}
     if stale and (cached := rejudged(stale, cached, ans)) is None:
         fails = stale.get("rejudge_fails", 0) + 1
-        set_fork(r["card"], s, given_back(stale, fails), ws_state.fork_token(card))
+        retry = given_back(stale, fails)
+        set_fork(r["card"], s, retry, ws_state.fork_token(card))
+        if stale.get("retry_model") and retry["rejudged"]:
+            return retry, None
+        if fails < REJUDGE_TRIES:
+            fullsend.wake(r, retry["rejudge_at"] + REJUDGE_EVERY)
+        if stale.get("retry_model"):
+            return None, {"do": "skip", "why": f"Full send model unavailable, retry scheduled (try {fails} of {REJUDGE_TRIES})"}
         return None, {"do": "skip", "why": f"the full-send model didn't answer (try {fails} of {REJUDGE_TRIES}); its question stays open"}
     if not set_fork(r["card"], s, cached, ws_state.fork_token(card)):
         return None, {"do": "skip", "why": "card changed while judging; retry from the current situation"}
@@ -1530,7 +1744,7 @@ def _judge_new_fork(r, card, nxt, s, why, stale):
     return cached, None
 
 
-def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records):
+def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
     """Plan an agent-owned step: CI superseding, pending launch, settling, fleet cap, or fork."""
     s, why = sig(r), fork(r, card)
     if (f := card["forks"].get(s)) and f.get("ci") and f.get("ping_key") and records is None:
@@ -1554,13 +1768,14 @@ def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records):
         and nxt["agent"] not in {d.get("agent") for d in card["dispatches"] if d.get("sig") == s}
         and not (card["forks"].get(s) and card["forks"][s]["choice"] == FORK[-1])
     )
-    if token_switch:
+    attempts = _attempts(r, card, s, generation)
+    if token_switch and attempts < MAX_AUTO_ATTEMPTS:
         return ({"do": "skip", "why": limit_why}, False, records) if n >= limit else ({"do": "dispatch", "sig": s}, True, records)
-    if not why and card["forks"].get(s):
+    if not why and (card["forks"].get(s) or attempts):
         why = "an earlier verdict for this situation is still in effect"
     if not why:
         return ({"do": "skip", "why": limit_why}, False, records) if n >= limit else ({"do": "dispatch", "sig": s}, True, records)
-    return _plan_agent_fork(r, card, nxt, s, why, judge, records)
+    return _plan_agent_fork(r, card, nxt, s, why, judge, records, attempts, generation)
 
 
 def plan(rows, cards, judge=True):
@@ -1568,9 +1783,14 @@ def plan(rows, cards, judge=True):
     acts, n, records = [], 0, _TICK_RECORDS[-1] if _TICK_RECORDS else None
     rows = keyed(rows, migrate=False)
     limit, limit_why = _REPLAN_CAP[-1] if _REPLAN_CAP else dispatch_cap(rows, cards)
+    members = fullsend.members()
     for r in rows:
         nxt, card = r["next"], cards.get(r["card"]) or ws_state.load(r["card"])
-        act = lambda r=r, **a: acts.append({"ws": r["name"], "id": r["id"]} | a)
+        generation = fullsend.generation(r, snapshot=members)
+        act = lambda r=r, gen=generation, **a: acts.append({"ws": r["name"], "id": r["id"]} | ({"generation": gen} if gen else {}) | a)
+        if r.get("_fs_generation") and generation != r["_fs_generation"]:
+            act(do="skip", why="Full send handoff changed while scanning")
+            continue
         if r.get("_stale_forge"):
             act(do="skip", why="forge listing failed this scan; the row is stale, so nothing is merged or dispatched")
             continue
@@ -1593,7 +1813,7 @@ def plan(rows, cards, judge=True):
             if res is not None:
                 act(**res)
         else:
-            res, consumed, records = _plan_agent(r, card, nxt, n, limit, limit_why, judge, records)
+            res, consumed, records = _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation)
             act(**res)
             if consumed:
                 n += 1
@@ -1622,14 +1842,21 @@ def record_dispatch(r, s, agent=None, verdict=None, expected=None, role=None):
         pending = next((d for d in c["dispatches"] if d.get("sig") == s and d.get("pending") and d.get("assignment") == (expected or assignment)), None)
         if agent is None:
             mr = r.get("mr") or {}
+            if s.startswith("rereview@"):
+                if not _review_current(r, c):
+                    return False
+            generation = fullsend.generation(r) if not s.startswith("rereview@") else ""
             c["dispatches"] = [{"ts": int(time.time()), "agent": "launch pending", "step": r["next"]["step"], "sig": s,
                                 "source": "orchestrate", "sha": mr.get("sha") or "", "mr_iid": mr.get("iid"),
                                 "assignment": assignment, "pending": True, "role": role or dispatch_role(r),
-                                **ci_mark(r)}] + c["dispatches"]
+                                **({"generation": generation} if generation else {}), **ci_mark(r)}] + c["dispatches"]
         elif pending:
             if expected and assignment != expected:
                 return False
             pending.update(agent=agent, pending=False, **{k: v for k, v in LAST_LAUNCH.items() if v})
+            if s.startswith("rereview@"):
+                c.pop("rereview_hold", None)
+            _record_attempt(r, c, pending)
             if c.get("steward"):
                 c["steward_expecting_from_sha"] = (r.get("mr") or {}).get("sha") or c.get("sha") or ""
                 c["steward_last_agent_state"] = "working"
@@ -2003,6 +2230,7 @@ def _script(name, *args, timeout=900):
 
 def phase_cards(rows):
     recs = ws_state.decision_records()
+    joining = {k: m for k, m in fullsend.members().items() if m.get("joining")}
     by_id: dict = {}
     by_name: dict = {}
     for rec in recs:
@@ -2018,6 +2246,9 @@ def phase_cards(rows):
         try:
             candidates = by_id.get(r["id"], []) + by_name.get(r["name"], [])
             c, t = ws_state.observe(r, contract(r), candidates)
+            if (m := joining.get(fullsend.norm(r.get("path")))) and not r.get("_stale_forge") and not r.get("_mr_inconclusive"):
+                if fullsend.finish_join(r, m):
+                    c = ws_state.load(r["card"])
         except Exception as e:  # noqa: BLE001 - a card is a help, never a blocker
             moved.append(f"{r['name']}: card failed: {e}")
             r["_card_error"] = str(e)[:120]
@@ -2032,6 +2263,9 @@ def phase_cards(rows):
                     latest["judged"] = True
                     if ws_state.died_on_quota(latest, r, c["dispatches"]):
                         latest["quota"] = True  # kept: after the reset its run still proved nothing about the situation
+                        recovery = c.get("fs_recovery") or {}
+                        if latest.get("recovery_key") and latest["recovery_key"] == recovery.get("key"):
+                            recovery["attempts"] = max(0, recovery["attempts"] - 1)
                     ws_state.save(c)
         if t:
             moved.append(f"{r['name']}: {t[0] or '(new)'} → {t[1]}")
@@ -2173,13 +2407,20 @@ def fullsend_triage(rows):
                 or v.get("stale") or v.get("fs_triage") or v.get("fs_sent_back") or not v.get("unproven") or not fullsend.is_member(r)):
             continue
         gaps = [u for u in v["unproven"] if isinstance(u, str) and u.strip()][:TRIAGE_MAX]
+        generation = fullsend.generation(r)
+        if not generation or r.get("_fs_generation", generation) != generation:
+            continue
         try:
             import decide  # noqa: PLC0415
             ans = decide.batch({"workspace": r["name"], "goal": r.get("goal") or mr.get("title") or ""},
                                {str(i): {"type": "choice", "question": TRIAGE_Q.format(gap=g), "options": TRIAGE_WHO} for i, g in enumerate(gaps)}, model=fullsend.model())
         except Exception:  # noqa: BLE001 - a backend error is a non-answer: the next tick asks again
+            fullsend.wake(r, time.time() + REJUDGE_EVERY)
             continue
-        if any(str(a.get("provider") or "local").startswith("local") for a in ans.values()) or not fullsend.is_member(r):
+        if generation != fullsend.generation(r):
+            continue
+        if any(str((ans.get(str(i)) or {}).get("provider") or "local").startswith("local") for i in range(len(gaps))):
+            fullsend.wake(r, time.time() + REJUDGE_EVERY)
             continue  # a non-answer, or it left full send while the model ran: the verdict stays the user's
         who = [ans.get(str(i)) or {} for i in range(len(gaps))]
         provable = [g for g, a in zip(gaps, who) if a.get("choice") == "builder"]
@@ -2192,6 +2433,7 @@ def fullsend_triage(rows):
             r["next"] = {**nxt, "owner": chk[0], "action": chk[1], "cmd": chk[2]}
         elif accepted:  # off the user's queue now (phase_me runs next); the next scan finds the step after verified
             r["next"] = {**nxt, "owner": "working", "action": "full send took the verdict as a pass: only a rig the repo doesn't have holds back each gap", "cmd": None}
+            fullsend.wake(r)
         ws_state.record_activity(r["card"], f"Chief: {len(provable)} of {len(gaps)} unproven gaps go back to the builder" if provable
                                  else "Chief: only a rig the repo doesn't have holds back each unproven gap and the grade clears the bar; verified" if accepted
                                  else "Chief: no unproven gap is one a builder can prove; the verdict is yours", kind="decided",
@@ -2485,10 +2727,12 @@ def _act_fork_ask_user(r, name, a, key, ref, v, expected):
         f"{name}: {a['why']}. Next step: {r['next']['action'][:200]} {url}"
         + ("" if nonagent else "\nShould Greenlight send another agent to retry this step or leave it paused?")
         + ("\nOptions: continue | leave it" if nonagent else "\nOptions: dispatch again | leave it"),
-        key=ping_key, ws=[r["id"]], kind="agent-stuck",
+        key=ping_key, ws=[r["id"]], kind="agent-stuck", **({"ask": True} if v.get("human_only") else {}),
     )
     if sent_ping is None and ping_key not in greenlight.pinged():
         return [f"left {name}: stuck question was not published; pending launch remains unresolved"]
+    if isinstance(sent_ping, dict) and sent_ping.get("auto") and sent_ping.get("id"):
+        v = v | {"auto_id": sent_ping["id"]}
     if any(d.get("sig") == (a.get("pending_sig") or a["sig"]) and d.get("pending") for d in card["dispatches"]):
         mark_interrupted(r, a.get("pending_sig") or a["sig"])
     greenlight.note(name, f"{ref} stuck: {a['why']} → asked the user (orchestrator)")
@@ -2763,12 +3007,14 @@ def _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, r
     if assignment is False:
         return [f"left {name}: card assignment changed before launch"]
     exhausted = exhausted_of(r) if rate_limit_handoff else set()
-    agent, err = dispatch(r, card, first, handoff, assignment, exhausted, peers)
+    launch_row = r | {"_retry_verdict": v} if v and v.get("ping_key") else r
+    agent, err = dispatch(launch_row, card, first, handoff, assignment, exhausted, peers)
     if agent:
         return _record_dispatch_success(r, name, a, key, ref, agent, v, assignment, gate, tryout_failed, supersede_peers)
-    if (harness.fallback_reason(err) or harness.fallback_reason(err.removeprefix("orca agent launch: "))
-            or re.search(r"rejected|invalid agent|unknown agent|not configured|unsupported agent|no such agent|worktree not found|permission denied", err, re.I)):
+    if _launch_rejected(err):
         clear_pending(r, a["sig"], assignment)
+    else:
+        fullsend.wake(r, time.time() + 120)
     with contextlib.suppress(SystemExit):
         ws_state.update(key, if_situation=assignment, failed=f"launch failed: {err[:200]}")
     return [f"dispatch failed on {name}: {err[:150]}"]
@@ -2776,6 +3022,10 @@ def _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, r
 
 def act_one(r, name, a, cards, snapshot=None, peers=()):
     key, ref = r["card"], ref_of(r)
+    if a.get("generation") and fullsend.generation(r) != a["generation"]:
+        return [f"left {name}: Full send handoff changed before acting"]
+    if a.get("generation"):
+        r = {**r, "_fs_generation": a["generation"]}
     if a["do"] == "confirm_drift":
         return _act_confirm_drift(r, name)
     if a["do"] == "drift":
@@ -2793,11 +3043,13 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
     if a["do"] == "dispatch" or (a["do"] == "fork" and a.get("verdict")):
         return _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers)
     if a["do"] in ("skip", "fork"):
+        if a.get("recheck_at"):
+            fullsend.wake(r, a["recheck_at"])
         return [f"left {name}: {a.get('why')}"]
     return []
 
 
-def phase_ci(rows, cards, full=True):
+def phase_ci(rows, cards, full=True, peers=()):
     """ci_intel's tick phase; a failure leaves every red row to the plain Fix CI dispatch. full=False (a micro-tick sees
     one workspace): other groups' outage pings stay open."""
     try:
@@ -2807,45 +3059,70 @@ def phase_ci(rows, cards, full=True):
             r.pop("_ci", None)
         return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:150]}"}
     with contextlib.suppress(Exception):
+        if not full:
+            for peer in ci_intel.recovered_rows(peers, res.get("recovered")):
+                if peer not in rows:
+                    fullsend.wake(peer)
         for k in [k for k in (greenlight.pinged() if full else ()) if k.startswith(ci_intel.OUTAGE_PREFIX) and k not in res["outages"]]:
             greenlight.resolve(k, "CI outage cleared: no workspace is held behind it")
     return {"ok": True} | res
 
 
+def _retry_job(r, cmd):
+    if r.get("_fs_generation") and fullsend.generation(r) != r["_fs_generation"]:
+        return "unsent", "Full send handoff changed"
+    try:
+        greenlight.run(cmd, timeout=60)
+    except Exception as e:  # noqa: BLE001 - track each job even if its sibling was refused
+        cls = getattr(e, "_gl_class", None)
+        if isinstance(e, greenlight.SlotBusy) or cls in ("busy", "missing"):
+            return "unsent", str(e)[:120]
+        if isinstance(e, (OSError, subprocess.TimeoutExpired)) or cls in ("network", "timeout"):
+            return "unknown", str(e)[:120]
+        return "rejected", str(e)[:120]
+    return "accepted", ""
+
+
 def _act_ci_retry(r, name, a):
     """Retry the failed jobs once per (sha, job): the counter is on the card before the forge call, so a crash can't loop."""
     o, key = ci_intel.opts(), r["card"]
-    tried = ws_state.load(key).get("ci_retries") or {}
-    keys = list(dict.fromkeys(ci_intel.retry_key(a["sha"], j) for j in a["jobs"]))
-    if any(tried.get(k, 0) >= o["retry_cap"] for k in keys):
-        return [f"left {name}: CI auto-retry cap ({o['retry_cap']}) reached at {a['sha'][:8]}"]
-    cmds = [ci_intel.retry_cmd(r.get("forge") or "gitlab", r["project"], j) for j in a["jobs"]]
-    if not all(cmds):
+    jobs = {ci_intel.job_ref(j)[1]: j for j in a["jobs"]}
+    if not jobs or None in jobs:
         return [f"left {name}: a failed job has no retryable id"]
-    ws_state.record_ci_retry(key, keys)
-    done, rerun = [], []
-    for j, cmd in zip(a["jobs"], cmds):
-        try:
-            greenlight.run(cmd, timeout=60)
-        except Exception as e:  # noqa: BLE001 - counted already: the next tick dispatches an agent
-            done.append(f"FAILED CI retry of {j['name']} on {name}: {str(e)[:120]}")
-            continue
-        done.append(f"ci-retried {name}: {j['name']} ({a['why']})")
-        rerun.append(ci_intel.job_ref(j)[1])
-    if rerun:
-        with contextlib.suppress(Exception):
-            ws_state.record_ci_rerun(key, rerun)
+    keys = {jid: ci_intel.retry_key(a["sha"], j) for jid, j in jobs.items()}
+    charged = ws_state.record_ci_retry(key, jobs=keys, cap=o["retry_cap"])
+    if charged is None:
+        return [f"left {name}: CI auto-retry cap ({o['retry_cap']}) reached at {a['sha'][:8]}"]
+    done, outcomes = [], {}
+    for jid, j in jobs.items():
+        cmd = ci_intel.retry_cmd(r.get("forge") or "gitlab", r["project"], j)
+        status, error = _retry_job(r, cmd)
+        outcomes[jid] = status
+        if status == "accepted":
+            done.append(f"ci-retried {name}: {j['name']} ({a['why']})")
+        else:
+            done.append(f"FAILED CI retry of {j['name']} on {name}: {error}")
+    ws_state.finish_ci_retry(key, keys, charged, outcomes)
+    if "unknown" in outcomes.values() or "unsent" in outcomes.values():
+        fullsend.wake(r, time.time() + 60)
+    ok = all(s == "accepted" for s in outcomes.values())
     log({"ws": name, "mr": ref_of(r), "did": "ci-retry", "step": "ci_green", "jobs": [j["name"] for j in a["jobs"]],
-         "sigs": [j.get("sig") for j in a["jobs"]], "why": a["why"], "sha": a["sha"]})
+         "sigs": [j.get("sig") for j in a["jobs"]], "why": a["why"], "sha": a["sha"], "ok": ok})
     with contextlib.suppress(Exception):
-        ws_state.record_activity(key, f"auto-retried {', '.join(j['name'] for j in a['jobs'])} ({a['why']})",
-                                 kind="ci", step="ci_green", sha=a["sha"])
+        summary = (f"auto-retried {', '.join(j['name'] for j in jobs.values())} ({a['why']})" if ok else
+                   "CI retry " + ", ".join(f"{jobs[jid]['name']} {status}" for jid, status in outcomes.items()))
+        ws_state.record_activity(key, summary, kind="ci", step="ci_green", sha=a["sha"], ok=ok)
     return done
 
 
 def _act_ci_hold(r, name, a, peers=()):
     """Hold this row's Fix CI agent behind the outage; the group's first held row sends its one grouped ping."""
     group = ci_intel.outage_groups(peers or [r]).get(a["group"])
+    if group and not ci_intel._keep_holding(a["group"], None):
+        # One representative per outage. Other rows wake on a matching green run or their own external event.
+        probe = next((p for p in peers or [r] if p["id"] in group["ws"] and fullsend.is_member(p)), None)
+        if probe and probe["id"] == r["id"]:
+            fullsend.wake(r, time.time() + ci_intel.TARGET_TTL)
     if group and a["group"] not in greenlight.pinged():
         sent = greenlight.ping(ci_intel.ping_text(group), key=a["group"], ws=group["ws"], kind="ci-outage")
         if sent is not None:
@@ -2909,23 +3186,16 @@ def phase_auth(now=None):
     return "pinged" if sent else None
 
 
-def tick(workspace=None):
-    """One orchestrator run. workspace=<path>: a micro-tick, acting on that workspace only (no adopt: fleet-wide, it stays
-    on the scheduled tick; cleanup only when its scan saw the workspace finished, so a merge doesn't wait for the
-    next scheduled tick); the other rows still guard merges as peers."""
-    global _gate_deadline
-    _gate_deadline = None  # each tick gets its own TICK_GATE_BUDGET for local gates
-    out: dict = {"phases": {}}
+def _scan_tick(out, workspace, generation):
+    """Refresh the inventory, then narrow the work without losing linked workspaces needed for live guards."""
     if workspace:
         out["workspace"] = True
     try:  # first, so a failing scan can't hide it
         out["phases"]["auth"] = {"ok": True, "did": phase_auth()}
     except Exception as e:  # noqa: BLE001 - an outage ping that can't be sent never stops the tick
         out["phases"]["auth"] = {"ok": False, "error": str(e)[:200]}
-    adopt_failed = False
     if not workspace:
         code, text = script("adopt.py", "apply")
-        adopt_failed = bool(code)
         out["phases"]["adopt"] = {"ok": code == 0, "out": text[-1500:]}
     # intake.py is fleet-wide like adopt: scheduled ticks only. Poll after adopt, so new workspaces are scanned this tick.
     intake_on = not workspace and (greenlight.CONFIG.get("intake") or {}).get("enabled") is True
@@ -2936,7 +3206,7 @@ def tick(workspace=None):
     out["phases"]["scan"] = {"ok": code == 0, "out": text[-300:]}
     if code:
         out["error"] = "scan failed: nothing dispatched"
-        return out
+        return [], []
     if intake_on:  # before cleanup can delete a merged workspace: its ticket hears about the merge first
         code, text = script("intake.py", "sync")
         out["phases"]["intake_sync"] = {"ok": code == 0, "out": text[-1500:]}
@@ -2949,15 +3219,30 @@ def tick(workspace=None):
             fullsend.prune(peers)
         out["phases"]["fs_bases"] = {"ok": True, "joined": join_bases(peers)}
     rows = target_rows(peers, workspace)
+    if generation:
+        rows = [r for r in rows if fullsend.generation(r) == generation]
+        for row in rows:
+            row["_fs_generation"] = generation
     if workspace and not rows:
         out["skipped"] = "workspace not in the scan"
         diag.event("phase", phase="target", ok=True, n=0)
+    return rows, peers
+
+
+def tick(workspace=None, generation=None):
+    """One orchestrator run. A micro-tick only acts on its workspace and runs cleanup if it finished."""
+    global _gate_deadline
+    _gate_deadline = None  # each tick gets its own TICK_GATE_BUDGET for local gates
+    out: dict = {"phases": {}}
+    rows, peers = _scan_tick(out, workspace, generation)
+    if "error" in out or "skipped" in out:
         return out
+    adopt_failed = not out["phases"].get("adopt", {}).get("ok", True)
     cards, moved = phase_cards(rows)
     card_failures = [r for r in rows if r.get("_card_error")]
     out["phases"]["cards"] = {"ok": not card_failures, "moved": moved}
     try:  # before `me` and the plan: a stalled agent's workspace is the user's this tick
-        out["phases"]["watchdog"] = {"ok": True, "done": guardrails.watchdog(rows, cards, OPTS)}
+        out["phases"]["watchdog"] = {"ok": True, "done": guardrails.watchdog(rows, cards, OPTS, full=not workspace)}
     except Exception as e:  # noqa: BLE001 - a watchdog failure never stops the tick
         out["phases"]["watchdog"] = {"ok": False, "error": str(e)[:200]}
     try:
@@ -2968,7 +3253,7 @@ def tick(workspace=None):
         out["phases"]["me"] = {"ok": True, "pinged": phase_me(rows, cards)}
     except Exception as e:
         out["phases"]["me"] = {"ok": False, "error": str(e)[:200]}
-    out["phases"]["ci"] = phase_ci(rows, cards, full=not workspace)
+    out["phases"]["ci"] = phase_ci(rows, cards, full=not workspace, peers=peers)
     acts = plan_tick(rows, cards, peers=peers)
     done = act(peers, cards, acts)
     failures = [d for d in done if d.startswith("FAILED ") or " failed on " in d]
@@ -2991,9 +3276,9 @@ def tick(workspace=None):
     return out
 
 
-def tick_and_auth(workspace=None):
+def tick_and_auth(workspace=None, generation=None):
     """tick(), then phase_auth again with the tick's own decide calls in: a quiet 30-min tick pings 30 min in, not 60."""
-    out = tick(workspace)
+    out = tick(workspace, generation) if generation else tick(workspace)
     try:
         out["phases"]["auth_end"] = {"ok": True, "did": phase_auth()}
     except Exception as e:  # noqa: BLE001 - an outage ping that can't be sent never stops the tick
@@ -3062,7 +3347,8 @@ def main():
                 sys.exit(LOCK_BUSY if workspace else 0)
             TICK_LOCK_FD = lk.fileno()
             try:
-                out = tick_and_auth(workspace)
+                generation = flag_value(sys.argv, "--full-send-generation") if workspace else None
+                out = tick_and_auth(workspace, generation) if generation else tick_and_auth(workspace)
             finally:
                 TICK_LOCK_FD = None
         print(json.dumps(out, indent=1) if "--json" in sys.argv else "", end="")

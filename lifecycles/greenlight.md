@@ -32,6 +32,8 @@ Options: `automerge`
 
 - `app/Sources/Settings*.swift` (custom choices): Check the rendered accessibility role and invoke the default press action in the Swift suite. Coordinate clicks alone miss a button whose label survived but whose action disappeared.
 
+- Full send recovery in `scripts/orchestrate.py`, `fullsend.py`, `microtick.py`, `guardrails.py` or `ci_intel.py` must survive repeated agent completions and restarts. Replay 30 ticks on one unchanged failure with automatic answers. Check for at most two launches, one human question, one launch on explicit retry and none after “leave it.” Change the failed job IDs, revoke a queued handoff, interrupt a launch, and interleave a second workspace’s checks. Verify fresh evidence wakes only eligible work, ambiguous writes stay protected and the other workspace keeps its stall timer. At verification, a failed re-review must send a builder with a repair brief and still require independent verification.
+
 - Full send verifier routing in `scripts/fullsend.py`, `scripts/orchestrate.py`, `scripts/dash.py` or `scripts/prompt_store.py` must exclude the same model across effort levels, harness prefixes and aliases. Exercise automatic dispatch, saved Verify and Basement moves. With only that model configured, run several ticks and check for one actionable question and no launch. Add another model and confirm verification resumes.
 
 - `tests/test_uitest.py` (injecting or changing a dashboard puck): Hold the incoming stream revision steady on single and merged feeds. Check the open picker turns into the trust sheet immediately and no answer is sent. Inspect the light and dark trust sheet and queue screenshots from mini. If a later check fails, the native log lists each path under `trust screenshot`.

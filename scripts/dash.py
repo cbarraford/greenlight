@@ -3890,13 +3890,13 @@ def fullsend_op(op, arg):
         return {"ok": False, "error": f"{arg}: no such workspace in the last scan"}
     if op == "on":
         prev = bool(ws_state.load(key).get("steward"))
-        _, changed = fullsend.set_member(path, name, key, True, prev_steward=prev, wid=row.get("id") or "", branch=fullsend._branch(row))
-        if changed and not prev:
-            ws_state.set_steward(key, True, row=row)
-        if changed:
+        entry, _ = fullsend.set_member(path, name, key, True, prev_steward=prev, wid=row.get("id") or "",
+                                       branch=fullsend._branch(row), joining=True)
+        if fullsend.finish_join(row, entry):
             conf = fullsend.conf()
             ws_state.record_activity(key, "Handed to Chief (full send)", kind="full_send", step=(row.get("next") or {}).get("step") or "",
                                      detail=f"driving it to merge with {fullsend.label(conf)}", model=conf["model"])
+            fullsend.wake(row, joined=True)
     elif op == "off":
         entry, changed = fullsend.set_member(path, name, key, False)
         if changed:

@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import audit  # noqa: E402
 import autonomy  # noqa: E402
 import dash  # noqa: E402
+import decisions  # noqa: E402
 import greenlight  # noqa: E402
 import orchestrate  # noqa: E402
 import ws_state  # noqa: E402
@@ -214,6 +215,102 @@ def test_rereview_guard_fail_closed_contract_fix_and_pass(
     # Now normal orchestrate plan proceeds to the merge command
     acts4 = orchestrate.plan([r_fixed], {"ws-20": c_ok}, judge=False)
     assert acts4[0]["do"] == "cmd"
+
+
+@pytest.fixture()
+def pending_repair(gl_home, tmp_path, monkeypatch):
+    row = _make_row(22, step="verified", owner="agent", path=str(tmp_path), action="Verify independently")
+    _write_last(gl_home, [row])
+    ws_state.observe(row)
+    dash.fullsend_op("on", row["card"])
+    card = ws_state.load(row["card"])
+    card.update(steward_pending_rereview_sha=row["mr"]["sha"], steward_reviewed_sha="previous")
+    ws_state.save(card)
+    prompts, audits = [], []
+    verdict = {"ok": False, "failed": [{"contract": "Tests", "check": "tests", "p_broken": .93}]}
+    monkeypatch.setattr(audit, "merge_audit", lambda *a, **kw: audits.append(kw["sha"]) or verdict)
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: {"worktrees": []})
+    monkeypatch.setattr(orchestrate, "current_mr_state", orchestrate.scanned_mr_state)
+    monkeypatch.setattr(orchestrate, "live_worktree", lambda r, *a: {"comment": row["comment"], "agents": []})
+    monkeypatch.setattr(orchestrate, "launch", lambda agent, wid, prompt, **kw: prompts.append(prompt))
+    monkeypatch.setattr(orchestrate, "local_gate_failure", lambda *a, **kw: None)
+    monkeypatch.setattr(orchestrate, "local_ahead", lambda r: None)
+
+    def tick():
+        cards, _ = orchestrate.phase_cards([row])
+        return orchestrate.act([row], cards, orchestrate.plan_tick([row], cards))
+
+    return row, prompts, audits, tick
+
+
+def test_repair_uses_builder_only_and_honors_both_answers(pending_repair):
+    row, prompts, audits, tick = pending_repair
+    assert "dispatched" in tick()[0]
+    assert "Tests" in prompts[0] and "as the builder" in prompts[0] and "gate push --execute" in prompts[0]
+    assert "Don't push" not in prompts[0] and "Fix these and push" not in prompts[0]
+    assert "fail-closed" in tick()[0]
+    assert "awaits" in tick()[0]
+    assert len(prompts) == 1 and len(audits) == 2 and len(decisions.load()) == 1
+    with decisions.book() as recs:
+        decisions.settle(recs[-1], "retry on next tick", "inbox")
+    assert "dispatched" in tick()[0]
+    assert "fail-closed" in tick()[0]
+    assert "awaits" in tick()[0]
+    assert len(prompts) == 2 and len(decisions.load()) == 2
+    with decisions.book() as recs:
+        decisions.settle(recs[-1], "leave it", "inbox")
+    for _ in range(3):
+        assert "paused" in tick()[0]
+    assert len(audits) == 4 and len(decisions.load()) == 2
+    assert ws_state.load(row["card"])["steward_reviewed_sha"] == "previous"
+
+
+def test_repair_respects_pause_and_revocation_during_audit(pending_repair, monkeypatch):
+    row, prompts, audits, tick = pending_repair
+    row["next"]["owner"] = "parked"
+    assert "resume" in tick()[0] and not audits
+    row["next"]["owner"] = "agent"
+
+    def revoke(*args, **kw):
+        dash.fullsend_op("off", row["card"])
+        return {"ok": False, "failed": [{"contract": "Tests", "check": "tests", "p_broken": .93}]}
+
+    monkeypatch.setattr(audit, "merge_audit", revoke)
+    assert "assignment changed" in tick()[0] and not prompts
+    assert not ws_state.load(row["card"])["steward"]
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_leave_it_during_automatic_audit_retry_keeps_review_paused(pending_repair, monkeypatch, passed):
+    row, prompts, _, tick = pending_repair
+    monkeypatch.setattr(audit, "merge_audit", lambda *a, **kw: {"ok": False, "failed": [], "error": "temporary"})
+    assert "fail-closed" in tick()[0]
+    retry = ws_state.load(row["card"])["rereview_hold"]["retry_at"]
+    assert orchestrate.plan([row], {})[0]["recheck_at"] == retry
+    monkeypatch.setattr(time, "time", lambda: retry + 1)
+
+    def leave(*args, **kw):
+        with decisions.book() as recs:
+            decisions.settle(recs[-1], "leave it", "inbox")
+        return {"ok": passed, "failed": [] if passed else [{"contract": "Tests", "check": "tests", "p_broken": .93}]}
+
+    monkeypatch.setattr(audit, "merge_audit", leave)
+    assert "assignment changed" in tick()[0]
+    assert "paused" in tick()[0] and not prompts
+    assert ws_state.load(row["card"])["steward_reviewed_sha"] == "previous"
+
+
+def test_repair_routes_unpushed_work_once_and_respects_push_policy(pending_repair, monkeypatch):
+    row, prompts, _, tick = pending_repair
+    monkeypatch.setattr(orchestrate, "may_push", lambda r: False)
+    assert "dispatched" in tick()[0] and "Do not push" in prompts[0] and "gate push" not in prompts[0]
+    monkeypatch.setattr(orchestrate, "may_push", lambda r: True)
+    monkeypatch.setattr(orchestrate, "local_ahead", lambda r: (1, False))
+    assert "uncommitted" in tick()[0]
+    monkeypatch.setattr(orchestrate, "local_ahead", lambda r: (1, True))
+    assert "dispatched" in tick()[0] and "Do not change code" in prompts[1]
+    assert ws_state.load(row["card"])["dispatches"][0]["role"] == "push"
+    assert "fail-closed" in tick()[0] and len(prompts) == 2
 
 
 def test_checked_merge_and_orchestrate_drift_guard_benefits_every_merge(
