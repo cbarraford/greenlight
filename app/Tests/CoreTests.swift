@@ -715,6 +715,28 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && cappedNow && uncappedAfterReset && scopedCap
               && fbPersisted && noSpuriousFallbackWrite && savedModelFallbacks("modelFallbacks") == nil)
     }
+    do {
+        let saved = ["model", "modelFallbacks", "effort", "nextModel", "nextEffort", "nextFallbacks"].map { ($0, ud.object(forKey: $0)) }
+        defer { for (k, v) in saved { if let v { ud.set(v, forKey: k) } else { ud.removeObject(forKey: k) } } }
+        let core = Core()
+        let codex = ModelFallback(harness: "codex", model: "gpt-6-luna", effort: "medium")
+        let agy = ModelFallback(harness: "agy", model: "gemini-4-neon-low", effort: "low")
+        for (first, backup) in [(codex, agy), (agy, codex)] {
+            core.localLimitUntil = [:]
+            core.model = first.model; core.effort = first.effort; core.modelFallbacks = [backup]
+            core.nextModel = backup.model; core.nextEffort = backup.effort; core.nextFallbacks = [first]
+            check("desktop helpers follow their own primary and effort (\(first.harness))",
+                  core.helperChain(.look) == [first, backup] && core.helperChain(.status) == [backup, first])
+            core.recordLocalLimit(first.harness)
+            check("desktop helpers skip a capped provider (\(first.harness))",
+                  core.helperChain(.look) == [backup] && core.helperChain(.status) == [backup])
+            core.recordLocalLimit(backup.harness)
+            check("desktop helpers stop when all are capped", core.helperChain(.look).isEmpty && core.helperChain(.status).isEmpty)
+        }
+        core.localLimitUntil = [:]
+        core.model = "opencode"; core.modelFallbacks = [codex]
+        check("an unsupported primary skips to a writer", core.helperChain(.look) == [codex])
+    }
     do {  // Settings durations: "NaN" / "∞" typed in the field, or a NaN already saved, never reach the page (a NaN boot dict dropped term.bootstrap)
         let saved = ["sidebarSlide", "rideTime"].map { ($0, ud.object(forKey: $0)) }  // --selftest runs this on the real defaults
         defer { for (k, v) in saved { if let v { ud.set(v, forKey: k) } else { ud.removeObject(forKey: k) } } }
@@ -2857,4 +2879,43 @@ func runRescanCleanupUnitTests(check: (String, Bool) -> Void) {
     spin(until: { !delegate.rescanning }, secs: 2)
     spin(until: { false }, secs: 0.2)
     check("rescan: a test run never issues cleanup.py, even with an ssh override set (\(cmds.count) command(s))", scanExit != nil && cleanups() == 0)
+}
+
+/// Use real pipes, exit codes and stream framing without relying on a signed-in CLI.
+func runDesktopAnswerTests(check: (String, Bool) -> Void) {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let saved = ["codexBin", "agyBin"].map { ($0, ud.object(forKey: $0)) }
+    defer {
+        try? FileManager.default.removeItem(at: dir)
+        for (k, v) in saved { if let v { ud.set(v, forKey: k) } else { ud.removeObject(forKey: k) } }
+    }
+    do {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        let app = App()
+        let codex = ModelFallback(harness: "codex", model: "codex", effort: "low")
+        let agy = ModelFallback(harness: "agy", model: "agy", effort: "low")
+        func install(_ name: String, _ body: String) throws {
+            let url = dir.appendingPathComponent(name)
+            try ("#!/bin/bash\nset -euo pipefail\ncat >/dev/null\n" + body).write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+            ud.set(url.path, forKey: name + "Bin")
+        }
+        func reply(_ chain: [ModelFallback]) -> String? {
+            var result: String?
+            app.desktopAnswer("Write a status", chain: chain) { result = $0 }
+            return spin(until: { result != nil }) ? statusReply(result ?? "") : nil
+        }
+        try install("codex", #"echo '{"line":"Codex"}'"#)
+        try install("agy", #"echo '{"event":"result","result":{"status":"SUCCESS","response":"{\"line\":\"Antigravity\"}"}}'"#)
+        check("desktop helpers read each CLI alone", reply([codex]) == "Codex" && reply([agy]) == "Antigravity")
+        try install("codex", "echo 'HTTP 429' >&2; exit 1")
+        check("desktop helpers retry after a quota error", reply([codex, agy]) == "Antigravity" && app.greenlight.isLocallyCapped("codex"))
+        app.greenlight.localLimitUntil = [:]
+        try install("codex", "echo palette")
+        try install("agy", #"echo '{"event":"result","result":{"status":"ERROR","error":"Individual quota reached"}}'"#)
+        var look: String?
+        app.desktopAnswer("Restyle", chain: [agy, codex]) { look = $0 }
+        check("desktop helpers retry after a stream quota error", spin(until: { look != nil })
+              && look?.trimmingCharacters(in: .whitespacesAndNewlines) == "palette" && app.greenlight.isLocallyCapped("agy"))
+    } catch { check("desktop helper CLI setup", false) }
 }

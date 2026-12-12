@@ -559,7 +559,7 @@ func cappedHarnessesFromUsage(_ usage: [[String: Any]]?, now: TimeInterval = Dat
 }
 
 func isLimitErrorText(_ text: String) -> Bool {
-    let pattern = #"(?:usage limit|limit reached|5-hour limit|weekly limit|out of (?:extra )?usage|exceeded your current quota|insufficient_quota|exhausted your daily quota|quota will reset after|rate.?limit(?:_error|\s+(?:exceeded|reached|hit))|(?:http(?:/[\d.]+)?|status|error|code)[:\s]+429\b|\b429\s+too many requests|\btoo many requests\b|hit your (?:5-?hour|weekly|daily|usage|rate)?\s*limit|usage_limit_reached|quota_exceeded|overloaded_error|capacity exhausted|model_capacity_exhausted|credit balance is too low)"#
+    let pattern = #"(?:usage limit|limit reached|5-hour limit|weekly limit|out of (?:extra )?usage|exceeded your current quota|insufficient_quota|individual quota reached|exhausted your daily quota|quota will reset after|rate.?limit(?:_error|\s+(?:exceeded|reached|hit))|(?:http(?:/[\d.]+)?|status|error|code)[:\s]+429\b|\b429\s+too many requests|\btoo many requests\b|hit your (?:5-?hour|weekly|daily|usage|rate)?\s*limit|usage_limit_reached|quota_exceeded|overloaded_error|capacity exhausted|model_capacity_exhausted|credit balance is too low)"#
     return text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
 }
 

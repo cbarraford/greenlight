@@ -1051,7 +1051,7 @@ test("look: a prompt restyles the chrome (not the terminals), undo walks back, a
   const before = await strip(), theme = await page.evaluate(() => JSON.stringify([...panes.values()][0].t.options.theme));
   await page.click("#shead [aria-label='Customize look']"); await page.fill("#dlg #look-ask", "purple and moody"); await page.click("#dlg button:has-text('Restyle')");
   assert.match((await posts(page, "look")).pop().text, /purple and moody/);
-  assert.equal(await page.textContent("#dlg button[type=submit]"), "Restyling…", "the dialog stays while Claude thinks, and says so");
+  assert.equal(await page.textContent("#dlg button[type=submit]"), "Restyling…", "the dialog stays while the model thinks, and says so");
   await page.evaluate(() => term.looked('Sure: ```json\n{"strip": "#2a1840", "accent": "#b48cff", "bg": "#000", "fg": "url(x)"}\n```'));
   assert.equal(await strip(), "#2a1840");
   assert.equal(await page.inputValue("#dlg #look-ask"), "purple and moody", "redrawn with the answer, the prompt kept"); assert.equal(await page.isEnabled("#dlg button:has-text('Restyle')"), true);
@@ -1062,7 +1062,9 @@ test("look: a prompt restyles the chrome (not the terminals), undo walks back, a
   assert.equal(await strip(), before);
   assert.deepEqual((await lastSave(page)).skin, {});
   await page.evaluate(() => term.looked("no idea"));
-  assert.match(await page.textContent("#toast"), /Couldn't restyle/);
+  assert.match(await page.textContent("#toast"), /Couldn't restyle\. No usable colors/);
+  await page.evaluate(() => term.looked("[]"));
+  assert.match(await page.textContent("#toast"), /Couldn't design\. No usable colors/);
   assert.deepEqual(page._errs, []);
 });
 

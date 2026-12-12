@@ -385,7 +385,29 @@ final class Core: ObservableObject {
     var activeDesignFallbacks: [ModelFallback] { activeFallbacks(for: .design, saved: designFallbacks, primary: designModel) }
     var activeNextFallbacks: [ModelFallback] { activeFallbacks(for: .next, saved: nextFallbacks, primary: nextModel) }
     var activeTermNameFallbacks: [ModelFallback] { activeFallbacks(for: .termName, saved: termNameFallbacks, primary: termNameModel) }
-    /// Providers currently flagged at 100% in usage.py's snapshot or cooling down after a local limit error (for claudeP).
+    enum DesktopHelper { case look, status, tabName }
+
+    /// Window styling follows chat, status follows next-step suggestions. Only the three
+    /// writer CLIs have a local invocation. Never reinterpret another provider as Claude.
+    func helperChain(_ helper: DesktopHelper) -> [ModelFallback] {
+        let primary: String, effort: String, backups: [ModelFallback]
+        switch helper {
+        case .look: (primary, effort, backups) = (model, self.effort, activeChatFallbacks)
+        case .status: (primary, effort, backups) = (nextModel, nextEffort, activeNextFallbacks)
+        case .tabName: (primary, effort, backups) = (termNameModel, termNameEffort, activeTermNameFallbacks)
+        }
+        let first = ModelFallback(harness: harnessOf(primary), model: primary, effort: effort)
+        var seen = Set<String>()
+        return ([first] + backups).compactMap { pick in
+            let h = harnessOf(pick.model)
+            let id = routeModel(pick.model).id ?? (h == "claude" ? "claude-haiku-5-5" : nil)
+            guard writerHarnesses.contains(h), seen.insert("\(h):\(id ?? "")").inserted,
+                  !isLocallyCapped(h, model: id) else { return nil }
+            return ModelFallback(harness: h, model: pick.model, effort: pick.effort.isEmpty ? effort : pick.effort)
+        }
+    }
+
+    /// Providers currently flagged at 100% in usage.py's snapshot or cooling down after a local limit error (for desktop helpers).
     private var usageSnapshot: [[String: Any]]?
     var localLimitUntil = [String: Date]()
     func updateUsageCaps(_ usage: [[String: Any]]?) { usageSnapshot = usage }

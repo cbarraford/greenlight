@@ -2207,22 +2207,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         syncOrbs()
     }
     /// A 2–4 word tab name from a tab's recent output: headless LLM call on this Mac (Settings → Terminal's model & effort); "" when it fails.
-    func aiTabName(_ text: String, model: String, effort: String = "low", fallbacks: [ModelFallback] = [], done: @escaping (String) -> Void) {
-        claudeP("Name this terminal tab in 2 to 4 words, from what is going on in it (the project, task or tool). "
-            + "Reply with only the name: no quotes, no punctuation at the end.\n\n" + String(text.suffix(6000)), model: model, effort: effort, fallbacks: fallbacks) { out in
+    func aiTabName(_ text: String, done: @escaping (String) -> Void) {
+        desktopAnswer("Name this terminal tab in 2 to 4 words, from what is going on in it (the project, task or tool). "
+            + "Reply with only the name: no quotes, no punctuation at the end.\n\n" + String(text.suffix(6000)), chain: greenlight.helperChain(.tabName)) { out in
             done(String(String(out.split(separator: "\n").first ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "\"'`*. ").union(.whitespaces)).prefix(40)))
         }
     }
     /// Headless LLM call (Claude, Codex, or agy) with quota fallback: its stdout reply, "" when all fail.
-    func claudeP(_ prompt: String, model: String, effort: String = "low", fallbacks: [ModelFallback] = [], done: @escaping (String) -> Void) {
-        var seen = Set<String>()
-        var chain = [(model: String, effort: String)]()
-        for (idx, item) in ([(model, effort)] + fallbacks.map({ ($0.model, $0.effort.isEmpty ? effort : $0.effort) })).enumerated() {
-            let h = harnessOf(item.0)
-            let effective = writerHarnesses.contains(h) ? h : (idx == 0 ? "claude" : "")
-            let id = routeModel(item.0).id ?? (effective == "claude" ? "claude-haiku-5-5" : "")
-            if !effective.isEmpty && seen.insert("\(effective):\(id)").inserted { chain.append(item) }
-        }
+    func desktopAnswer(_ prompt: String, chain: [ModelFallback], done: @escaping (String) -> Void) {
         func attempt(_ idx: Int) {
             guard idx < chain.count else { done(""); return }
             let pick = chain[idx]
@@ -2247,7 +2239,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
             if !devSsh(host).isEmpty {  // a dev copy asks the host's CLI: one here would connect in the copy's name
                 var out = ""
-                ssh("exec $SHELL -lc " + shellQuote(inv.shell + " 2>&1"), stdin: inv.stdin,
+                // Codex logs the prompt and progress to stderr. Keep it out of a successful reply.
+                let command = #"err=$(mktemp) || exit 1; trap 'rm -f "$err"' EXIT; ("# + inv.shell
+                    + #") 2>"$err" || { rc=$?; cat "$err"; exit "$rc"; }"#
+                ssh("exec $SHELL -lc " + shellQuote(command), stdin: inv.stdin,
                     onLine: { out += $0 + "\n" }, onExit: { handle($0, out, "", $0 == 127) })
                 return
             }

@@ -922,7 +922,7 @@ const GLDiff = (() => {
 // The sidebar groups tabs by workspace (a worktree path; "" is Local, your home): the strip shows the current workspace's tabs.
 // Each pane is a tmux session the app keeps alive across restarts; the layout is saved through the app (terminals.json).
 // app → page: term.restore(state), term.workspaces({trees, ts, scanned, scan_error}), term.rescanned(exit code), term.turn(dash.py turn answer), term.tree(dash.py tree info|rm|goal|cfg answer), term.feed(id, b64), term.exited(id), term.closeTab(), term.named(tab, name), term.palette(open), term.ws(path), term.projects(list), term.closeAll() → [{session, ws}], term.slide(seconds), term.localName(name)
-// page → app: open/in/size/close (by pane id; open carries the tmux session and workspace), turn (a pane's session: how its agent's turn ended), name (a tab's recent output → a short name), save, trees, tree (op, path; cfg writes a repo's .greenlight.json), hide, rescan (a greenlight scan, the footer's ↻), settings (open them: {tab: "Projects"} for Edit projects…, or a repo's prompt), window (open one: {only: project ids | null}), only (this window's projects, changed in place), look (prompt → term.looked(claude's reply)), band (the strip's color for the title band), side (the sidebar opened or closed: the app shows the orb up to Greenlight Center only while it's open)
+// page → app: open/in/size/close (by pane id; open carries the tmux session and workspace), turn (a pane's session: how its agent's turn ended), name (a tab's recent output → a short name), save, trees, tree (op, path; cfg writes a repo's .greenlight.json), hide, rescan (a greenlight scan, the footer's ↻), settings (open them: {tab: "Projects"} for Edit projects…, or a repo's prompt), window (open one: {only: project ids | null}), only (this window's projects, changed in place), look (prompt → term.looked(the model's reply)), band (the strip's color for the title band), side (the sidebar opened or closed: the app shows the orb up to Greenlight Center only while it's open)
 const q = new URLSearchParams(location.search), post = m => webkit.messageHandlers.term.postMessage(m);
 // look: the app's theme with your Ghostty config's theme + colors + font over it (ghostty-web ITheme keys, plus font/size)
 const look = JSON.parse(q.get("look") || "{}"), {font, size, mode: mode0, lightBg: _lb, lightFg: _lf, optAlt, ...colors} = look, root = document.documentElement.style;
@@ -3797,7 +3797,7 @@ function pickProjects(here){
 }
 function newWindow(){ pickProjects(false) }  // ⌘⇧N, or the picker's New window (the title opens it): the sidebar head has no button for it
 function newWindowIfFree(){ if (!editing && $("pal").hidden && $("dlg").hidden) newWindow() }  // the app's File › Open Projects… (⌘⇧N): never over a dialog, the palette or a rename, as the key isn't
-// Customize look: your words → Claude (the app runs claude -p) → CSS colors over this window's chrome; Undo walks back, one restyle at a time
+// Customize look: your words → the selected model → CSS colors over this window's chrome; Undo walks back, one restyle at a time
 let restyling = false, toastT;
 // opt: true (an Undo for the look), or {sub: a second line, act: [button label, its fn]}
 function toast(text, opt){
@@ -3822,7 +3822,7 @@ function offer(){
 function setLook(l, next = skin, light = skinLight){ skinHist = [...skinHist, {lights, skin}].slice(-30); lights = l; skin = next; skinLight = light; paint(); save() }
 function undoLook(){ if (!skinHist.length) return; skinLight = {};  // ponytail: undo walks the dark half only; the light one goes with it, keep pairs in skinHist if that matters
   ({lights, skin} = skinHist[skinHist.length - 1]); skinHist = skinHist.slice(0, -1); paint(); save() }
-// Colors for this window: wear the app's or the repo's; a premade look; your words (→ claude -p); or every color by hand. Each choice is worn at once and
+// Colors for this window: wear the app's or the repo's; a premade look; your words; or every color by hand. Each choice is worn at once and
 // the dialog stays (Undo walks back); the preview on the left is this window's own variables, so it's always what you're wearing
 function lookDialog(text = ""){
   const again = fn => () => { fn(); lookDialog(box.value) };
@@ -4681,16 +4681,16 @@ $("fq").onkeydown = e => {
 $("fhist").onclick = findHistory;
 $("fprev").onclick = () => findGo(-1); $("fnext").onclick = () => findGo(1); $("fx").onclick = () => find(false);
 
-function looked(out){  // claude -p's answer to a restyle: a JSON object of colors, maybe wrapped in prose or a fence
+function looked(out){  // the model's answer to a restyle: a JSON object of colors, maybe wrapped in prose or a fence
   restyling = false; let o = null; const s = String(out), a = s.indexOf("["), b = s.indexOf("{");
-  try { o = a >= 0 && a < b ? JSON.parse(s.slice(a, s.lastIndexOf("]") + 1)) : JSON.parse(s.slice(b, s.lastIndexOf("}") + 1)) } catch { }
+  try { o = a >= 0 && (b < 0 || a < b) ? JSON.parse(s.slice(a, s.lastIndexOf("]") + 1)) : JSON.parse(s.slice(b, s.lastIndexOf("}") + 1)) } catch { }
   if (Array.isArray(o)) {  // /design: options to pick from
     const opts = o.slice(0, 6).map(d => ({name: String(d?.name || "Untitled").slice(0, 40), colors: skinOk(d?.dark || d?.colors), light: skinOk(d?.light)})).filter(d => Object.keys(d.colors).length);
-    if (!opts.length) return toast("Couldn't design: Claude didn't answer with colors. Try saying it another way.");
+    if (!opts.length) return toast("Couldn't design. No usable colors came back. Try again.");
     $("toast").hidden = true; return pickDesign(opts);
   }
   const v = skinOk(half(o, "dark"));
-  if (!Object.keys(v).length) return toast("Couldn't restyle: Claude didn't answer with colors. Try saying it another way.");
+  if (!Object.keys(v).length) return toast("Couldn't restyle. No usable colors came back. Try again.");
   setLook("own", {...worn(), ...v}, {...skinLight, ...skinOk(half(o, "light"))}); toast("Restyled this window", true);
 }
 // —— the Basement's own workspace tools: New workspace, Diff, ports, alerts, file drop, saved commands ——
