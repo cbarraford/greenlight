@@ -5345,6 +5345,28 @@ test("trust prompt: the hex says Open and the list row's Open button leaves its 
   assert.equal((await posts(page, "answer")).length, 0);
 });
 
+for (const merged of [false, true]) {
+  test(`native answer probe: trust replaces an open picker on a steady ${merged ? "merged" : "single-host"} stream`, async page => {
+    const frame = {...SNAP, rev: "boot:1", pucks: []};
+    if (merged) frame.halves = [{host: "local", rev: "boot:1"}, {host: "remote", rev: "other:2"}];
+    await page.evaluate(s => { mc.update(s); window.__upd = mc.update }, frame);
+    await page.evaluate(p => { window.__probe = p }, SNAP.pucks[0]);
+    await page.evaluate(fs.readFileSync(path.join(__dirname, "answer_probe.js"), "utf8"));
+    await page.evaluate(s => mc.update(s), frame);
+    await page.click(".acard[data-name=plan-a] .open.ans", {timeout: 2000});
+    await page.evaluate(() => mc.asked({name: "plan-a", kind: "menu", question: "Pick", options: [{key: "1", label: "A"}, {key: "2", label: "B"}]}));
+    await page.evaluate(s => mc.update(s), frame);  // a steady stream tick with the picker open
+    assert.ok(await page.locator(".sheet .aopts button").count());
+    await page.evaluate(() => {
+      __probe.agent = {...__probe.agent, asking: {kind: "trust", text: "Trust this folder?"}};
+      mc.update(ui.raw);
+    });
+    assert.equal(await page.locator(".sheet #atrust").count(), 1);
+    assert.equal(await page.locator(".sheet .aopts, .sheet textarea").count(), 0);
+    assert.equal((await posts(page, "answer")).length, 0);
+  });
+}
+
 test("trust prompt: a stale picker gets no keys and the queue offers only Open workspace", async page => {
   // An earlier two-question picker for the same workspace is still in ui.ask when a trust prompt comes up
   const snap = JSON.parse(JSON.stringify(SNAP));
