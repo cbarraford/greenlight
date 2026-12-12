@@ -79,6 +79,7 @@ def decode(engine, output):
 
 
 def blocked(output):
+    import harness
     import harness_limits
 
     if harness_limits.is_limit_error(output) or re.search(r"quota (?:exceeded|exhausted|reached)", output, re.I):
@@ -89,6 +90,8 @@ def blocked(output):
         word in output.lower() for word in ("unauthorized", "authentication required", "please authenticate", "auth login", "login required", "log in", "sign in", "http 401", "http 403")
     ):
         return "blocked-auth"
+    if (harness._agy_result(output) or {}).get("denied_actions"):
+        return "blocked-permission"
     return "fail"
 
 
@@ -99,13 +102,15 @@ def invoke(cmd, repo, text=""):
         return "blocked-missing", ""
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
         return "blocked-unavailable", ""
-    return (blocked(result.stderr + result.stdout), "") if result.returncode else ("pass", result.stdout)
+    return (blocked(result.stderr + "\n" + result.stdout), "") if result.returncode else ("pass", result.stdout)
 
 
 def headless(engine, repo, prompt, markers):
     import chat
     import harness
 
+    if engine == "agy":
+        prompt = "Use your file reading tool, no shell commands. Do not run cat or ls. " + prompt
     cmd, text = harness.argv(engine, prompt, stream=True)
     status, output = invoke(cmd, repo, text)
     sid, reply, _ = decode(engine, output)
