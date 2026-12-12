@@ -367,8 +367,8 @@ def _watched(r):
     return ag.get("state") == "working" and not ag.get("external") and ag.get("pane_key") and r.get("path")
 
 
-def watchdog(rows, cards, opts, now=None):
-    """Watch each working tmux agent; a stall over watchdog_minutes escalates (see _escalate). Returns what it did."""
+def watchdog(rows, cards, opts, now=None, *, full=True):
+    """A partial scan can report an exit only for an agent it actually observed."""
     mins = _minutes(opts)
     if mins is None:
         return []
@@ -376,8 +376,10 @@ def watchdog(rows, cards, opts, now=None):
     state, terms = _load_watch(), None
     seen: set[str] = set()
     out: list[str] = []
+    observed = {r["id"] for r in rows if not (r.get("_stale_forge") or r.get("_mr_inconclusive") or r.get("_card_error"))}
+    complete = full and len(observed) == len(rows)
     for r in rows:
-        if not _watched(r):
+        if r["id"] not in observed or not _watched(r):
             continue
         if terms is None:
             try:
@@ -397,7 +399,7 @@ def watchdog(rows, cards, opts, now=None):
             out += _escalate(r, rec, term, opts, mins)
         state[r["id"]] = rec
     _hold_killed(rows, state, seen)
-    for wid in [w for w in state if w not in seen]:
+    for wid in [w for w in state if w not in seen and (complete or w in observed)]:
         if (key := state[wid].get("pinged")) and not state[wid].get("killed"):
             greenlight.resolve(key, "the agent is no longer working")
         del state[wid]

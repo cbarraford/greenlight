@@ -3,8 +3,8 @@ if __name__ != "__main__":
     import pytest
     pytest.skip("standalone test script; CI runs it in its own process", allow_module_level=True)
 import tempfile; os.environ.update(GREENLIGHT_HOME=tempfile.mkdtemp(), GREENLIGHT_ME="octo", GREENLIGHT_MEMORY=tempfile.mkdtemp())  # never the real ~/.greenlight
-import contextlib, copy, io, json, pathlib, time
-from unittest import mock
+import contextlib, copy, io, json, pathlib, subprocess, time
+from unittest import TestCase, mock
 import ci_intel, ws_state
 
 HOME = pathlib.Path(os.environ["GREENLIGHT_HOME"])
@@ -302,6 +302,33 @@ srun = FakeRun({"13": OOM, "14": OOM})
 sres = ci_intel.phase([st1, st2], run=srun)
 assert srun.calls == [] and sres["red"] == 0 and sres["outages"] == [] and "_ci" not in st1 and "_ci" not in st2, sres
 
+# A real pass at the same commit releases other branches held by the same infrastructure failure. Simply
+# observing an old red job again is no fresh outage. A stale scan cannot supply a pass.
+reset()
+t = time.time()
+ci_intel.phase([o1, o2], run=FakeRun({"16": OOM, "17": OOM}), now=t)
+hold = ci_intel.gate(o1, {}, now=t)
+passed_one = row("oa", sha=o1["mr"]["sha"], pipeline="success", jobs=[])
+assert not ci_intel.phase([passed_one | {"_stale_forge": True}], now=t + 1)["recovered"]
+res = ci_intel.phase([passed_one, o2], run=FakeRun({}), now=t + 2)
+assert res["recovered"] == [hold["group"]]
+assert list(ci_intel.recovered_rows([o2, passed_one], res["recovered"])) == [o2]
+assert ci_intel.gate(o2, {}, now=t + 2)["do"] == "ci_retry"
+(HOME / "decisions.jsonl").write_text(json.dumps({"key": hold["group"], "answered": t + 2, "choice": 0}) + "\n")
+assert not list(ci_intel.recovered_rows([o2], res["recovered"]))
+ci_intel.phase([o2], run=FakeRun({}), now=t + 3)
+assert ci_intel.gate(o2, {}, now=t + 3)["do"] == "ci_hold"
+
+# Two parallel shards with the same signature must not manufacture a new incident on every scan.
+led = ci_intel.load()
+info = ci_intel.classify("unit", OOM)
+for at, jid in [(t, "10"), (t, "20"), (t + 4, "10"), (t + 4, "20")]:
+    ci_intel.record_failure(led, "octo/shards", "feature", "aaaa", info, now=at, job_id=jid)
+seen = led["sigs"][info["sig"]]["seen"][-1]
+assert seen["failed_at"] == t and seen["ts"] == t + 4
+ci_intel.record_failure(led, "octo/shards", "feature", "aaaa", info, now=t + 5, job_id="21")
+assert seen["failed_at"] == t + 5
+
 # ---- retry cap per (sha, job)
 
 reset()
@@ -319,6 +346,7 @@ assert "cap (1) reached" in second[0], second
 assert ws_state.load("gamma")["ci_retries"] == {"a1b2c3d4e5f6:unit": 1}
 g = ci_intel.gate(infra, ws_state.load("gamma"))  # a micro-tick right after the retry: the forge still shows job 21
 assert g["do"] == "skip" and "just retried" in g["why"], g
+scheduler_wait_action = g["do"]  # Same scheduler action for forge lag and pending confirmation, different reasons.
 assert list(ws_state.load("gamma")["ci_rerun"]) == ["21"]
 later = time.time() + ci_intel.RETRY_SETTLE + 1
 assert ci_intel.gate(infra, ws_state.load("gamma"), now=later) is None  # retried once at this commit: an agent takes it now
@@ -390,6 +418,417 @@ assert ci_intel.gate(part, ws_state.load("part"))["do"] == "skip"  # never 61 a 
 (HOME / "config.json").unlink()
 later = time.time() + ci_intel.RETRY_SETTLE + 1
 assert ci_intel.gate(part, ws_state.load("part"), now=later) is None  # past the window, the cap's spent: an agent
+
+
+def assert_confirmation_wait(workspace, plan, jid, status):
+    name = workspace["card"]
+    card = ws_state.load(name)
+    receipt = card["ci_receipts"][jid]
+    assert receipt["status"] == status
+    deadline = receipt["ts"] + ci_intel.RETRY_SETTLE
+    expected = {"do": scheduler_wait_action, "why": "waiting for the forge to confirm a CI retry",
+                "recheck_at": deadline}
+    assert ci_intel.gate(workspace, card) == expected
+    assert ci_intel.gate(workspace, card, now=deadline - 1) == expected
+    # With room for a second retry, the deadline still hands off to an agent. A stale plan cannot write again.
+    with mock.patch.object(ci_intel, "opts", return_value={**ci_intel.opts(), "retry_cap": 2}), \
+            mock.patch.object(greenlight, "run") as write:
+        for now in (deadline - 1, deadline, deadline + 1):
+            with mock.patch.object(time, "time", return_value=now):
+                assert ci_intel.gate(workspace, card) == (expected if now < deadline else None)
+                orchestrate._act_ci_retry(workspace, name, plan)
+        write.assert_not_called()
+    assert ws_state.load(name)["ci_receipts"] == card["ci_receipts"]
+    assert ws_state.load(name)["ci_retries"] == card["ci_retries"]
+
+
+# All job IDs and commit prefixes below come from the synthetic row() and FakeRun fixtures.
+# Use a path from the isolated test home as the command argument or stderr. Even a failed retry
+# must preserve its outcome without copying this path to the card or a later worker's brief.
+marker = str(HOME / "job output")
+for kind, status, reason in (
+    ("busy", "unsent", "request not sent"),
+    ("network", "unknown", "request outcome unknown"),
+    ("other", "rejected", "retry rejected"),
+    ("argv", "unknown", "request outcome unknown"),
+):
+    reset()
+    name = f"retry-output-{kind}"
+    workspace = row(name)
+    ci_intel.phase([workspace], run=FakeRun({"101": OOM}))
+    plan = ci_intel.gate(workspace, {})
+    error = (subprocess.TimeoutExpired(["glab", marker], 60) if kind == "argv" else
+             greenlight._cmd_error(marker, msg_class=kind, err=marker))
+    assert marker in str(error)
+    with mock.patch.object(greenlight, "run", side_effect=error):
+        result = orchestrate._act_ci_retry(workspace, name, plan)
+    card = ws_state.load(name)
+    assert marker not in json.dumps([result, card]), kind
+    assert result == [f"FAILED CI retry of unit on {name}: {reason}"]
+    assert card["ci_receipts"]["101"]["status"] == status
+    if status == "unknown":
+        assert_confirmation_wait(workspace, plan, "101", status)
+    elif status == "unsent":
+        assert not card["ci_retries"] and ci_intel.gate(workspace, card)["do"] == "ci_retry"
+    else:
+        assert card["ci_retries"] == {"a1b2c3d4e5f6:unit": 1} and ci_intel.gate(workspace, card) is None
+
+# No slot means the write never ran. A timeout is ambiguous, so retain the allowance and re-read before acting.
+reset()
+busy = row("busy", jobs=[{"name": "unit", "id": 71}])
+ci_intel.phase([busy], run=FakeRun({"71": OOM}))
+gb = ci_intel.gate(busy, {})
+with mock.patch.object(greenlight, "run", side_effect=greenlight._cmd_error("no slot", msg_class="busy")):
+    assert orchestrate._act_ci_retry(busy, "busy", gb)[0].startswith("FAILED")
+bc = ws_state.load("busy")
+assert not bc["ci_retries"] and not bc["activity"][0]["ok"] and "unsent" in bc["activity"][0]["summary"]
+assert ci_intel.gate(busy, bc)["do"] == "ci_retry"
+with mock.patch.object(greenlight, "run", side_effect=TimeoutError("outcome unknown")):
+    assert orchestrate._act_ci_retry(busy, "busy", gb)[0].startswith("FAILED")
+bc = ws_state.load("busy")
+assert bc["ci_retries"] == {"a1b2c3d4e5f6:unit": 1} and not bc["ci_rerun"] and not bc["activity"][0]["ok"]
+assert "unknown" in bc["activity"][0]["summary"]
+assert_confirmation_wait(busy, gb, "71", "unknown")
+assert ci_intel.gate(busy, bc, now=time.time() + ci_intel.RETRY_SETTLE + 1) is None
+with mock.patch.object(ci_intel, "opts", return_value={"retry_cap": 2}), mock.patch.object(greenlight, "run") as write:
+    orchestrate._act_ci_retry(busy, "busy", gb)
+    assert not write.called
+with mock.patch.object(orchestrate, "_intake_context", return_value=""), mock.patch.object(greenlight, "asked", return_value={}):
+    assert "Do not issue another retry" in orchestrate.brief(busy, bc)
+# Unsent shard can reuse its group's single reservation. The accepted shard is never sent twice.
+reset()
+split = row("split", jobs=[{"name": "unit 1/2", "id": 72}, {"name": "unit 2/2", "id": 73}])
+ci_intel.phase([split], run=FakeRun({"72": OOM, "73": OOM}))
+gsplit = ci_intel.gate(split, {})
+with mock.patch.object(greenlight, "run", side_effect=["ok", greenlight.SlotBusy("busy"), "ok"]) as send:
+    orchestrate._act_ci_retry(split, "split", gsplit)
+    retry = ci_intel.gate(split, ws_state.load("split"))
+    assert [j["id"] for j in retry["jobs"]] == [73]
+    orchestrate._act_ci_retry(split, "split", retry)
+assert [a.args[0][3] for a in send.call_args_list] == ["72", "73", "73"]
+assert ws_state.load("split")["ci_retries"] == {"a1b2c3d4e5f6:unit": 1}
+
+# The scheduler needs the nonzero exit to recover an interrupted batch. Neither returning early
+# nor translating the interruption into a successful exit is an acceptable outcome.
+WORKER_FAILURE = 42
+
+
+@contextlib.contextmanager
+def expect_worker_exit(interrupted=True):
+    if not interrupted:
+        yield
+        return
+    with TestCase().assertRaises(SystemExit) as stopped:
+        yield
+    assert stopped.exception.code == WORKER_FAILURE
+
+
+# Crash or timeout on the first shard must not strand its unsent sibling or repeat the ambiguous write.
+for error in (SystemExit(WORKER_FAILURE), TimeoutError()):
+    reset()
+    interrupted = type(error).__name__
+    split = row(interrupted, jobs=[{"name": "unit 1/2", "id": 74}, {"name": "unit 2/2", "id": 75}])
+    ci_intel.phase([split], run=FakeRun({"74": OOM, "75": OOM}))
+    original_plan = ci_intel.gate(split, {})
+    with mock.patch.object(greenlight, "run", side_effect=[error, greenlight.SlotBusy("busy"), "ok"]) as send:
+        with expect_worker_exit(isinstance(error, SystemExit)):
+            orchestrate._act_ci_retry(split, interrupted, original_plan)
+        for _ in range(3 - len(send.call_args_list)):
+            retry = ci_intel.gate(split, ws_state.load(interrupted))
+            assert [j["id"] for j in retry["jobs"]] == [75]
+            orchestrate._act_ci_retry(split, interrupted, retry)
+    assert [a.args[0][3] for a in send.call_args_list] == ["74", "75", "75"]
+    assert ws_state.load(interrupted)["ci_retries"] == {"a1b2c3d4e5f6:unit": 1}
+    assert_confirmation_wait(split, original_plan, "74", "reserved" if isinstance(error, SystemExit) else "unknown")
+
+# A replacement job on the same commit still has its allowance if the worker never began a write.
+reset()
+old = row("renumbered", jobs=[{"name": "unit", "id": 76}])
+ci_intel.phase([old], run=FakeRun({"76": OOM}))
+old_plan = ci_intel.gate(old, {})
+with mock.patch.object(ws_state, "start_ci_job", side_effect=SystemExit(WORKER_FAILURE)), mock.patch.object(greenlight, "run") as send:
+    with expect_worker_exit():
+        orchestrate._act_ci_retry(old, "renumbered", old_plan)
+    send.assert_not_called()
+queued = ws_state.load("renumbered")
+assert queued["ci_receipts"]["76"]["status"] == "queued" and not queued["ci_retries"]
+new = row("renumbered", jobs=[{"name": "unit", "id": 77}])
+ci_intel.phase([new], run=FakeRun({"77": OOM}))
+replacement = ci_intel.gate(new, queued)
+assert replacement["do"] == "ci_retry"
+with mock.patch.object(greenlight, "run", return_value="ok") as send:
+    orchestrate._act_ci_retry(new, "renumbered", replacement)
+    orchestrate._act_ci_retry(old, "renumbered", old_plan)
+    assert [call.args[0][3] for call in send.call_args_list] == ["77"]
+
+# Even a crash between a local refusal and the next reservation must leave replacement shards eligible.
+start_job = ws_state.start_ci_job
+
+
+def stop_before_second(name, jid, *args):
+    if jid == "72":
+        raise SystemExit(WORKER_FAILURE)
+    return start_job(name, jid, *args)
+
+
+for name in ("refunded", "interrupted-refund"):
+    reset()
+    pair = row(name, jobs=[{"name": "unit 1/2", "id": 71}, {"name": "unit 2/2", "id": 72}])
+    ci_intel.phase([pair], run=FakeRun({"71": OOM, "72": OOM}))
+    start = stop_before_second if name == "interrupted-refund" else start_job
+    with mock.patch.object(ws_state, "start_ci_job", start), \
+            mock.patch.object(greenlight, "run", side_effect=greenlight.SlotBusy("busy")) as send, \
+            expect_worker_exit(start == stop_before_second):
+        orchestrate._act_ci_retry(pair, name, ci_intel.gate(pair, {}))
+    refunded = ws_state.load(name)
+    assert send.call_count == (1 if start == stop_before_second else 2)
+    assert refunded["ci_receipts"]["72"]["status"] == ("queued" if start == stop_before_second else "unsent")
+    assert not refunded["ci_retries"] and all("credit" not in rec for rec in refunded["ci_receipts"].values())
+    pair = row(name, jobs=[{"name": "unit 1/2", "id": 71}, {"name": "unit 2/2", "id": 73}])
+    ci_intel.phase([pair], run=FakeRun({"71": OOM, "73": OOM}))
+    with mock.patch.object(greenlight, "run", return_value="ok") as send:
+        orchestrate._act_ci_retry(pair, name, ci_intel.gate(pair, refunded))
+        assert [call.args[0][3] for call in send.call_args_list] == ["71", "73"]
+    assert list(ws_state.load(name)["ci_retries"].values()) == [1]
+
+# A later write recharges the group and restores the earlier unsent shard's credit.
+for outcome, status in (("ok", "accepted"), (TimeoutError(), "unknown"), (SystemExit(WORKER_FAILURE), "reserved")):
+    reset()
+    pair = row(status, jobs=[{"name": "unit 1/2", "id": 71}, {"name": "unit 2/2", "id": 72}])
+    ci_intel.phase([pair], run=FakeRun({"71": OOM, "72": OOM}))
+    with mock.patch.object(greenlight, "run", side_effect=[greenlight.SlotBusy("busy"), outcome]), expect_worker_exit(status == "reserved"):
+        orchestrate._act_ci_retry(pair, status, ci_intel.gate(pair, {}))
+    saved = ws_state.load(status)
+    assert saved["ci_receipts"]["72"]["status"] == status
+    assert list(saved["ci_retries"].values()) == [1]
+    retry = ci_intel.gate(pair, saved)
+    assert [job["id"] for job in retry["jobs"]] == [71]
+    with mock.patch.object(greenlight, "run", return_value="ok") as send:
+        orchestrate._act_ci_retry(pair, status, retry)
+        assert [call.args[0][3] for call in send.call_args_list] == ["71"]
+    assert ws_state.load(status)["ci_retries"] == saved["ci_retries"]
+
+# A crash in the middle of a retry leaves three different outcomes on disk. Recover from the saved card
+# with a new scan and a different job order, just as a restarted worker would.
+reset()
+batch = [{"name": f"unit {i}/3", "id": 80 + i} for i in range(1, 4)]
+middle = row("middle", jobs=batch)
+ci_intel.phase([middle], run=FakeRun({str(j["id"]): OOM for j in batch}))
+before_crash = ci_intel.gate(middle, {})
+with mock.patch.object(greenlight, "run", side_effect=["ok", SystemExit(WORKER_FAILURE)]) as send:
+    with expect_worker_exit():
+        orchestrate._act_ci_retry(middle, "middle", before_crash)
+    assert [call.args[0][3] for call in send.call_args_list] == ["81", "82"]
+saved = ws_state.load("middle")
+assert {k: v["status"] for k, v in saved["ci_receipts"].items()} == {
+    "81": "accepted", "82": "reserved", "83": "queued",
+}
+rescan = row("middle", jobs=list(reversed(batch)))
+ci_intel.phase([rescan], run=FakeRun({str(j["id"]): OOM for j in batch}))
+remaining = ci_intel.gate(rescan, saved)
+assert [j["id"] for j in remaining["jobs"]] == [83]
+with mock.patch.object(greenlight, "run", return_value="ok") as send:
+    orchestrate._act_ci_retry(rescan, "middle", remaining)
+    send.assert_called_once_with(["glab", "ci", "retry", "83", "-R", "octo/app"], timeout=60)
+recovered = ws_state.load("middle")
+assert sorted(recovered["ci_rerun"]) == ["81", "83"]
+assert recovered["ci_retries"] == saved["ci_retries"] and list(recovered["ci_retries"].values()) == [1]
+assert_confirmation_wait(rescan, before_crash, "82", "reserved")
+
+# A 40-job pipeline is classified in four waves, each needing two default fetch budgets.
+reset()
+matrix = [{"name": "unit-" + chr(97 + i // 26) + chr(97 + i % 26), "id": 1000 + i} for i in range(40)]
+logs = FakeRun({str(j["id"]): OOM for j in matrix} | {"2000": OOM})
+with mock.patch.object(greenlight, "run", return_value="ok") as send:
+    for offset in range(0, 40, 10):
+        wave = row("waves", jobs=matrix[offset:])
+        ci_intel.phase([wave], run=logs)
+        assert ci_intel.gate(wave, ws_state.load("waves"))["do"] == "skip"
+        ci_intel.phase([wave], run=logs)
+        plan = ci_intel.gate(wave, ws_state.load("waves"))
+        assert plan["do"] == "ci_retry" and len(plan["jobs"]) == 10
+        orchestrate._act_ci_retry(wave, "waves", plan)
+    assert send.call_count == 40
+    settled = time.time() + ci_intel.RETRY_SETTLE + 5
+    for jid in (1000, 2000):
+        again = row("waves", jobs=[matrix[0] | {"id": jid}])
+        ci_intel.phase([again], run=logs)
+        assert ci_intel.gate(again, ws_state.load("waves"), now=settled) is None
+        stale = ci_intel.gate(again, {})
+        orchestrate._act_ci_retry(again, "waves", stale)
+        assert send.call_count == 40
+    saved = ws_state.load("waves")
+    assert len(saved["ci_retries"]) == 40
+    (HOME / "config.json").write_text(json.dumps({"ci_intel": {"retry_cap": 2}}))
+    second_wave = ci_intel.gate(again, saved, now=settled)
+    assert second_wave["do"] == "ci_retry"
+    orchestrate._act_ci_retry(again, "waves", second_wave)
+    assert send.call_count == 41 and ci_intel.gate(again, ws_state.load("waves"), now=settled) is None
+    # Old cards could drop a charged key. Neither a fresh ID nor a stale plan restores its allowance.
+    legacy = ws_state.load("waves")
+    lost = ci_intel.retry_key(again["_ci"]["sha"], matrix[0])
+    del legacy["ci_retries"][lost]
+    ws_state.save(legacy)
+    again["_ci"]["jobs"][0]["id"] = 3000
+    assert ci_intel.gate(again, legacy, now=settled) is None
+    stale = ci_intel.gate(again, {})
+    orchestrate._act_ci_retry(again, "waves", stale)
+    assert send.call_count == 41
+    legacy["ci_receipts"]["3000"] = {"key": lost, "status": "queued"}
+    ws_state.save(legacy)
+    assert not ws_state.start_ci_job("waves", "3000", {"3000": lost}, {}, 2)
+    again["_ci"]["sha"] = "e" * 14
+    assert ci_intel.gate(again, legacy)["do"] == "ci_retry"
+
+# When space runs out, retire an older head. Never drop a same-head charge for another group.
+bounded = ws_state.load("bounded")
+bounded["ci_retries"] = {"previous:job": 1} | {f"head:{i}": 1 for i in range(ws_state.CI_RETRY_CAP - 1)}
+ws_state.save(bounded)
+last_group = {"501": "head:last"}
+assert ws_state.record_ci_retry("bounded", jobs=last_group) == {}
+assert ws_state.start_ci_job("bounded", "501", last_group, {}, 1)
+counts = ws_state.load("bounded")["ci_retries"]
+assert len(counts) == ws_state.CI_RETRY_CAP and "previous:job" not in counts
+assert ws_state.record_ci_retry("bounded", jobs={"502": "head:overflow"}) is None
+assert ws_state.load("bounded")["ci_retries"] == counts
+
+# A crash before writing, followed by a partial scan, must preserve the missing sibling's credit.
+reset()
+pair = row("partial", jobs=[{"name": "unit 1/2", "id": 71}, {"name": "unit 2/2", "id": 72}])
+ci_intel.phase([pair], run=FakeRun({"71": OOM, "72": OOM}))
+with mock.patch.object(ws_state, "start_ci_job", side_effect=SystemExit(WORKER_FAILURE)), expect_worker_exit():
+    orchestrate._act_ci_retry(pair, "partial", ci_intel.gate(pair, {}))
+with mock.patch.object(greenlight, "run", return_value="ok") as send:
+    for shard in pair["_ci"]["jobs"]:
+        one = pair | {"_ci": pair["_ci"] | {"jobs": [shard]}}
+        partial_plan = ci_intel.gate(one, ws_state.load("partial"))
+        assert partial_plan and partial_plan["do"] == "ci_retry"
+        orchestrate._act_ci_retry(one, "partial", partial_plan)
+    assert [call.args[0][3] for call in send.call_args_list] == ["71", "72"]
+    assert list(ws_state.load("partial")["ci_retries"].values()) == [1]
+
+# A replacement before the first reservation still shares the original batch with omitted shards.
+for scenario in ("distinct", "extra", "identical", "legacy"):
+    reset()
+    name = f"before-start-{scenario}"
+    names = ["unit", "unit"] if scenario == "identical" else ["unit 1/2", "unit 2/2"]
+    pair = row(name, jobs=[{"name": title, "id": 71 + i} for i, title in enumerate(names)])
+    ci_intel.phase([pair], run=FakeRun({"71": OOM, "72": OOM}))
+    with mock.patch.object(ws_state, "start_ci_job", side_effect=SystemExit(WORKER_FAILURE)), expect_worker_exit():
+        orchestrate._act_ci_retry(pair, name, ci_intel.gate(pair, {}))
+    card = ws_state.load(name)
+    if scenario == "legacy":
+        for rec in card["ci_receipts"].values():
+            del rec["slot"]
+            del rec["batch"]
+        ws_state.save(card)
+    incoming = [{"name": names[0], "id": 73}]
+    if scenario == "extra":
+        incoming.append({"name": "unit 3/3", "id": 74})
+    replacement = row(name, jobs=incoming)
+    ci_intel.phase([replacement], run=FakeRun({"73": OOM, "74": OOM}))
+    plan = ci_intel.gate(replacement, card)
+    with mock.patch.object(greenlight, "run", return_value="ok") as send:
+        if scenario in ("distinct", "extra"):
+            orchestrate._act_ci_retry(replacement, name, plan)
+            remaining = [pair["_ci"]["jobs"][1]]
+        else:
+            # A single replacement cannot identify which sibling to retire, even under lock.
+            assert plan is None
+            stale = ci_intel.gate(replacement, {})
+            stale["observed"] = {jid: rec.get("batch") for jid, rec in card["ci_receipts"].items()}
+            orchestrate._act_ci_retry(replacement, name, stale)
+            send.assert_not_called()
+            assert ws_state.load(name)["ci_receipts"] == card["ci_receipts"]
+            remaining = [pair["_ci"]["jobs"][1], replacement["_ci"]["jobs"][0]]
+        follow = pair | {"_ci": pair["_ci"] | {"jobs": remaining}}
+        resume = ci_intel.gate(follow, ws_state.load(name))
+        assert resume and resume["do"] == "ci_retry", scenario
+        orchestrate._act_ci_retry(follow, name, resume)
+        expected = ["72", "73", "74"] if scenario == "extra" else ["72", "73"]
+        assert sorted(call.args[0][3] for call in send.call_args_list) == expected
+        saved = ws_state.load(name)
+        assert saved["ci_receipts"]["71"]["status"] == "superseded"
+        assert list(saved["ci_retries"].values()) == [1]
+
+# At cap two, a replacement supersedes the absent shard only if it has that shard's name.
+for replaced in (1, 2):
+    reset()
+    (HOME / "config.json").write_text(json.dumps({"ci_intel": {"retry_cap": 2}}))
+    name = f"replacement-{replaced}"
+    pair = row(name, jobs=[{"name": "unit 1/2", "id": 71}, {"name": "unit 2/2", "id": 72}])
+    ci_intel.phase([pair], run=FakeRun({"71": OOM, "72": OOM}))
+    with mock.patch.object(ws_state, "start_ci_job", side_effect=SystemExit(WORKER_FAILURE)), expect_worker_exit():
+        orchestrate._act_ci_retry(pair, name, ci_intel.gate(pair, {}))
+    with mock.patch.object(greenlight, "run", return_value="ok") as send:
+        first_only, absent = [pair | {"_ci": pair["_ci"] | {"jobs": [j]}} for j in pair["_ci"]["jobs"]]
+        orchestrate._act_ci_retry(first_only, name, ci_intel.gate(first_only, ws_state.load(name)))
+        stale = ci_intel.gate(absent, ws_state.load(name))
+        assert stale["do"] == "ci_retry"
+        replacement = row(name, jobs=[{"name": f"unit {replaced}/2", "id": 73}])
+        ci_intel.phase([replacement], run=FakeRun({"73": OOM}))
+        orchestrate._act_ci_retry(replacement, name, ci_intel.gate(replacement, ws_state.load(name)))
+        assert (ci_intel.gate(absent, ws_state.load(name)) is None) == (replaced == 2)
+        orchestrate._act_ci_retry(absent, name, stale)
+        assert [call.args[0][3] for call in send.call_args_list] == (["71", "73"] if replaced == 2 else ["71", "73", "72"])
+        assert list(ws_state.load(name)["ci_retries"].values()) == [2]
+reset()
+
+# A partial snapshot of two same-named jobs must not mistake a known sibling for a replacement.
+reset()
+twins = row("twins", jobs=[{"name": "unit", "stage": "checks", "id": i} for i in (71, 72)])
+ci_intel.phase([twins], run=FakeRun({"71": OOM, "72": OOM}))
+with mock.patch.object(ws_state, "start_ci_job", side_effect=SystemExit(WORKER_FAILURE)), expect_worker_exit():
+    orchestrate._act_ci_retry(twins, "twins", ci_intel.gate(twins, {}))
+with mock.patch.object(greenlight, "run", return_value="ok") as send:
+    for shard in twins["_ci"]["jobs"]:
+        one = twins | {"_ci": twins["_ci"] | {"jobs": [shard]}}
+        current = ci_intel.gate(one, ws_state.load("twins"))
+        assert current and current["do"] == "ci_retry"
+        orchestrate._act_ci_retry(one, "twins", current)
+    assert [call.args[0][3] for call in send.call_args_list] == ["71", "72"]
+
+# Only a plan that observed an older job can replace it, even on a card predating shard identity.
+reset()
+(HOME / "config.json").write_text(json.dumps({"ci_intel": {"retry_cap": 2}}))
+older = row("ordering", jobs=[{"name": "unit", "id": 70}])
+newer = row("ordering", jobs=[{"name": "unit", "id": 71}])
+for snapshot in (older, newer):
+    ci_intel.phase([snapshot], run=FakeRun({"70": OOM, "71": OOM}))
+stale = ci_intel.gate(older, {})
+with mock.patch.object(ws_state, "start_ci_job", side_effect=SystemExit(WORKER_FAILURE)), expect_worker_exit():
+    orchestrate._act_ci_retry(newer, "ordering", ci_intel.gate(newer, {}))
+with mock.patch.object(greenlight, "run", return_value="ok") as send:
+    orchestrate._act_ci_retry(older, "ordering", stale)
+    send.assert_not_called()
+    legacy = ws_state.load("ordering")
+    assert legacy["ci_receipts"]["71"]["status"] == "queued"
+    del legacy["ci_receipts"]["71"]["slot"]
+    ws_state.save(legacy)
+    replacement = row("ordering", jobs=[{"name": "unit", "id": 73}])
+    ci_intel.phase([replacement], run=FakeRun({"73": OOM}))
+    orchestrate._act_ci_retry(replacement, "ordering", ci_intel.gate(replacement, legacy))
+    orchestrate._act_ci_retry(newer, "ordering", ci_intel.gate(newer, legacy))
+    mixed = row("ordering", jobs=[{"name": "unit", "id": 71}, {"name": "other", "id": 88}])
+    ci_intel.phase([mixed], run=FakeRun({"71": OOM, "88": OOM}))
+    current = ci_intel.gate(mixed, ws_state.load("ordering"))
+    assert [job["id"] for job in current["jobs"]] == [88]
+    orchestrate._act_ci_retry(mixed, "ordering", current)
+    assert [call.args[0][3] for call in send.call_args_list] == ["73", "88"]
+reset()
+
+# A local refusal still refunds its batch if a sibling was superseded before completion.
+original = {"71": "head:unit", "72": "head:unit"}
+assert ws_state.record_ci_retry("refund-race", jobs=original, slots={"71": "a", "72": "b"}, cap=2) == {}
+charged = {}
+assert ws_state.start_ci_job("refund-race", "71", original, charged, 2)
+batch_id = ws_state.load("refund-race")["ci_receipts"]["72"]["batch"]
+assert ws_state.record_ci_retry("refund-race", jobs={"73": "head:unit"}, slots={"73": "b"},
+                                observed={"72": batch_id}, cap=2) == {}
+ws_state.finish_ci_retry("refund-race", original, charged, {"71": "unsent"}, "71")
+assert not ws_state.load("refund-race")["ci_retries"]
+assert not ws_state.start_ci_job("refund-race", "72", original, charged, 2)
+
 # unretryable job (no forge id/url) falls back to None (agent dispatch) instead of deadlocking
 no_id = row("noid", jobs=[{"name": "unit", "stage": "test", "url": "https://example.test/x"}])
 no_id["_ci"] = {"jobs": [{"name": "unit", "stage": "test", "url": "https://example.test/x", "sig": "s1", "kind": "infra", "infra": "oom", "outage": None}], "sha": "aaaaaaaaaaaa"}
@@ -477,6 +916,11 @@ assert len(run.calls) == 1 and res["rate_limited"], run.calls
 run = FakeRun({}, fail=RuntimeError("glab: 404 Not Found"))
 ci_intel.phase([row(f"nf{i}", jobs=[{"name": "unit", "stage": "test", "url": "u", "id": 300 + i}]) for i in range(3)], run=run)
 assert len(run.calls) == 3
+missing = row("unavailable", jobs=[{"name": "unit", "id": 399}])
+ci_intel.phase([missing], run=run)
+assert ci_intel.gate(missing, {})["recheck_at"] > time.time()
+ci_intel.phase([missing], run=FakeRun({"399": OOM}))
+assert ci_intel.gate(missing, {})["do"] == "ci_retry"
 (HOME / "config.json").unlink()
 # per-row job cap
 lots = row("lots", jobs=[{"name": f"j{i}", "stage": "test", "url": "u", "id": 400 + i} for i in range(30)])

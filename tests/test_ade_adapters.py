@@ -222,6 +222,47 @@ def test_basement_full_lifecycle(tmp_path):
             ade_basement.call("bad", "cmd")
 
 
+@pytest.mark.parametrize("receipt", ["match", "other", "missing", "pane_timeout"])
+def test_basement_launch_timeout_checks_exact_session_and_workspace(tmp_path, monkeypatch, receipt):
+    starts = []
+    # Use the real harness arguments and a generated path. No user brief or live session is needed.
+    brief = f"Recover the interrupted job in {tmp_path}"
+
+    def spawn(s, path, agent, argv):
+        starts.append(s)
+        assert argv[-1] == brief
+        if receipt != "pane_timeout":
+            raise subprocess.TimeoutExpired(argv, timeout=20)
+
+    def tmux(*args):
+        if args[0] == "show-environment":
+            assert args[1:] == ("-t", "=" + starts[0], "GREENLIGHT_WORKSPACE")
+            if receipt == "missing":
+                raise RuntimeError("no such session")
+            # A workspace with the same path prefix must never count as a successful launch.
+            workspace = tmp_path if receipt == "match" else tmp_path.with_name(tmp_path.name + "-other")
+            return f"GREENLIGHT_WORKSPACE={workspace}\n"
+        assert args == ("display-message", "-p", "-t", "=" + starts[0] + ":", "#{pane_id}")
+        if receipt == "pane_timeout":
+            raise subprocess.TimeoutExpired("tmux", timeout=20)
+        return "%7\n"
+
+    monkeypatch.setattr(ade_basement, "outside", lambda path: None)
+    monkeypatch.setattr(ade_basement, "_spawn", spawn)
+    monkeypatch.setattr(ade_basement, "tmux", tmux)
+    monkeypatch.setattr(ade_basement, "RUN_STARTS", tmp_path / "run-starts.json")
+    monkeypatch.setattr(ade_basement.last_agent, "note", lambda *a, **kw: None)
+    if receipt in ("match", "pane_timeout"):
+        terminal = ade_basement.launch(str(tmp_path), "claude", brief)["terminal"]
+        assert terminal == {"handle": "%7" if receipt == "match" else "", "session": starts[0]}
+    else:
+        with pytest.raises(RuntimeError, match="timed out, launch unconfirmed") as exc:
+            ade_basement.launch(str(tmp_path), "claude", brief)
+        assert brief not in str(exc.value) and str(tmp_path) not in str(exc.value)
+        assert exc.value.__suppress_context__  # a traceback must not print the command that timed out
+    assert len(starts) == 1
+
+
 def test_basement_working_clock_keeps_its_start(tmp_path):
     """tmux's window_activity moves while an agent works: stateStartedAt stays when it started working, and restarts on a
     new state (a done turn reads its own, newer time)."""

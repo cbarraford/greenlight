@@ -104,6 +104,17 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
     check("palette builder: generates workspaces/MRs, tabs, projects, hosts (with metrics tone), ports, settings, saved commands, and cross-floor actions",
           hasNeeds && hasTab && hasProject && hasHosts && hasPort && hasSetting && hasSavedCmd && hasCrossFloor)
 
+    let panes = SettingsView.mac + SettingsView.gl
+    func matchingPanes(_ query: String) -> [String] { SettingsView.matches(panes, query: query).map(\.0) }
+    check("settings: the sidebar keeps the palette's pane order until a search and prefers names to keywords",
+          matchingPanes("  \n") == panes.map(\.0) && matchingPanes("terminal").first == "Terminal"
+          && matchingPanes("chat").first == "Chat & voice")
+    check("settings: a search combines terms, ignores case and spacing, and reaches controls behind disclosures",
+          matchingPanes("  SIZE   fOnt ") == ["Appearance"] && matchingPanes("theme terminal") == ["Appearance"]
+          && matchingPanes("dashboard custom") == ["Appearance"] && matchingPanes("launch pipe") == ["General"]
+          && matchingPanes("opens") == ["General"]
+          && matchingPanes("AUTO-RUN repo") == ["Repositories"] && matchingPanes("no such setting").isEmpty)
+
     // 3. Ranking, field search (MR number / author), and top-hit promotion.
     let model = PaletteModel()
     model.reset(items: items, actionsMode: false, showPreview: true)

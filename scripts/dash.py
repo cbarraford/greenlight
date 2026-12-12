@@ -3681,19 +3681,24 @@ def _full_send_fields(r, members=None):
 def fullsend_op(op, arg):
     """Hand a workspace to Chief (on) or give it back (off). Joining turns Steward on; leaving restores it as it was."""
     key, row = ws_state.resolve_card_key(arg)
-    row = row or {}
+    # A rejoin must read the previous Steward setting only after the last leave has restored it.
+    # Use the resolved card so an MR ref and a workspace name share the same lock.
+    with fullsend._lock(f"fullsend-toggle-{hashlib.sha256(key.encode()).hexdigest()[:16]}.lock"):
+        return _toggle_fullsend(op, arg, key, row or {})
+
+
+def _toggle_fullsend(op, arg, key, row):
     name, path = row.get("name") or arg, row.get("path") or ""
     if op == "on" and not path:  # never pre-authorise a name: a workspace made later under it would inherit the merge
         return {"ok": False, "error": f"{arg}: no such workspace in the last scan"}
     if op == "on":
-        prev = bool(ws_state.load(key).get("steward"))
-        _, changed = fullsend.set_member(path, name, key, True, prev_steward=prev, wid=row.get("id") or "", branch=fullsend._branch(row))
-        if changed and not prev:
-            ws_state.set_steward(key, True, row=row)
-        if changed:
+        entry, _ = fullsend.set_member(path, name, key, True, wid=row.get("id") or "",
+                                       branch=fullsend._branch(row), joining=True)
+        if fullsend.finish_join(row, entry):
             conf = fullsend.conf()
             ws_state.record_activity(key, "Handed to Chief (full send)", kind="full_send", step=(row.get("next") or {}).get("step") or "",
                                      detail=f"driving it to merge with {fullsend.label(conf)}", model=conf["model"])
+            fullsend.wake(row, joined=True)
     elif op == "off":
         entry, changed = fullsend.set_member(path, name, key, False)
         if changed:

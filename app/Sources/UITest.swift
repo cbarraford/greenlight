@@ -588,7 +588,13 @@ final class UITestServer {
                     return nil
                 }
                 let round1: (CGFloat) -> Double = { Double(($0 * 10).rounded() / 10) }
+                let panes = UITestServer.settingsScrolls(app.settingsHost)
                 done(["ok": true, "width": Int(w), "controls": xs.count, "fields": vs.filter { $0 is NSTextField }.count,
+                      "tab": app.greenlight.settingsTab, "launch": app.greenlight.termOpens, "appearance": appearanceMode,
+                      "accent": accentName, "size": Int(fontSize),
+                      "paneKeys": panes.first.map { UITestServer.keyViews($0.contentView).count } ?? 0,
+                      "formKeys": panes.dropFirst().last.map { UITestServer.keyViews($0.contentView).count } ?? 0,
+                      "formHeight": Int(panes.dropFirst().last?.documentView?.frame.height ?? 0),
                       "buttons": vs.filter { $0 is NSButton }.count, "switches": vs.filter { $0 is NSSwitch }.count, "outside": out,
                       "minX": round1(xs.map(\.minX).min() ?? 0), "maxX": round1(xs.map(\.maxX).max() ?? 0)])
             case "models":  // --text "name\tid" lines: added to the model list as `harness.py models` lists them (call again until `loading` is false:
@@ -796,9 +802,8 @@ final class UITestServer {
                 done(["ok": true, "width": Int(win.frame.width), "height": Int(win.frame.height)])
             case "scroll":  // --window settings --height <points down from the top>: a pane's part below the screen's fold, for screenshots
                 guard let win = window(for: req["window"] as? String ?? "active", app: app) else { return done(["ok": false, "error": "no window"]) }
-                func scrollers(_ v: NSView) -> [NSScrollView] { ((v as? NSScrollView).map { [$0] } ?? []) + v.subviews.flatMap(scrollers) }
                 // the pane's: the tallest document (the sidebar's list is shorter)
-                guard let s = win.contentView.map(scrollers)?.max(by: { ($0.documentView?.frame.height ?? 0) < ($1.documentView?.frame.height ?? 0) }) else {
+                guard let s = win.contentView.map(UITestServer.scrollers)?.max(by: { ($0.documentView?.frame.height ?? 0) < ($1.documentView?.frame.height ?? 0) }) else {
                     return done(["ok": false, "error": "no scroll view"])
                 }
                 let y = req["height"] as? Double ?? 0, flipped = s.documentView?.isFlipped ?? true
@@ -1251,6 +1256,10 @@ extension UITestServer {
         guard let win = window(for: target, app: app) else { return "no window: \(target)" }
         if what.hasPrefix("click:") {
             return click(win, String(what.dropFirst(6)))
+        } else if what == "find" {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: ProcessInfo.processInfo.systemUptime,
+                                               windowNumber: win.windowNumber, context: nil, characters: "f", charactersIgnoringModifiers: "f",
+                                               isARepeat: false, keyCode: 3), win.performKeyEquivalent(with: event) else { return "Find not handled" }
         } else if what.hasPrefix("key:"), let (code, c) = UITestServer.nativeKeys[String(what.dropFirst(4))] ?? (what.count == 5 ? (0, String(what.suffix(1))) : nil) {
             func ev(_ t: NSEvent.EventType) -> NSEvent? {
                 NSEvent.keyEvent(with: t, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
@@ -1285,6 +1294,15 @@ extension UITestServer {
         return nil
     }
 
+    private static func scrollers(_ v: NSView) -> [NSScrollView] {
+        ((v as? NSScrollView).map { [$0] } ?? []) + v.subviews.flatMap(scrollers)
+    }
+
+    // SwiftUI places the sidebar's buttons and the form's buttons in separate scroll views.
+    private static func settingsScrolls(_ root: NSView) -> [NSScrollView] {
+        scrollers(root).sorted { $0.convert($0.bounds, to: nil).minX < $1.convert($1.bounds, to: nil).minX }
+    }
+
     /// A control's frame in window coordinates, found by its view (SwiftUI builds no accessibility tree without a client):
     /// "<Class>" the first view whose class name contains it, "<Class>#n" the n-th keyboard-focusable control in that
     /// view (SwiftUI's KeyViewProxy, in the order SwiftUI made them): Floors#0–2 Center, Basement, Pipe; GlanceView#4–5 Center, Basement.
@@ -1292,7 +1310,14 @@ extension UITestServer {
     /// controls come and go: InboxOverlay~-1 the inbox footer's Clear all, ~-2 the last Answered row's Ask again.
     static func viewFrame(_ win: NSWindow, _ spec: String) -> NSRect? {
         let byPlace = spec.contains("~"), parts = spec.split(separator: byPlace ? "~" : "#"), name = String(parts.first ?? "")
-        guard let v = UITestServer.firstView(in: win, named: name) else { return nil }
+        let match: NSView?
+        if name == "SettingsForm" || name == "SettingsSidebar", let root = win.contentView {
+            let panes = settingsScrolls(root)
+            match = (name == "SettingsSidebar" ? panes.first : panes.dropFirst().last)?.contentView
+        } else {
+            match = UITestServer.firstView(in: win, named: name)
+        }
+        guard let v = match else { return nil }
         guard parts.count == 2, let n = Int(parts[1]) else { return v.convert(v.bounds, to: nil) }
         var keys = UITestServer.keyViews(v)
         if byPlace {  // by centre (within 2 pt: a row's buttons of different heights share it), then left to right

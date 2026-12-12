@@ -448,6 +448,23 @@ def test_watchdog_escalates_a_stall_once(watch):
     assert resolved == ["@watchdog:ws"] and r["next"]["owner"] == "working"
 
 
+def test_partial_scans_preserve_other_stall_timers_and_open_alerts(watch):
+    _, pings, resolved, _ = watch
+    idle = row("other")
+    guardrails.watchdog([_working(), idle], {}, OPTS_W, now=0)
+    guardrails.watchdog([idle], {}, OPTS_W, now=1200, full=False)
+    assert guardrails.watchdog([_working()], {}, OPTS_W, now=1860, full=False) == ["escalated stalled agent on ws"]
+    guardrails.watchdog([idle], {}, OPTS_W, now=1900, full=False)
+    guardrails.watchdog([idle | {"_stale_forge": True}], {}, OPTS_W, now=1910)
+    guardrails.watchdog([_working()], {}, OPTS_W, now=1920, full=False)
+    assert len(pings) == 1 and not resolved
+    guardrails.watchdog([row("ws")], {}, OPTS_W, now=2000, full=False)
+    assert resolved == ["@watchdog:ws"]
+    guardrails.watchdog([_working()], {}, OPTS_W, now=2100)
+    guardrails.watchdog([idle], {}, OPTS_W, now=2200)
+    assert not guardrails._load_watch()
+
+
 def test_watchdog_no_false_positive_on_progress(watch):
     pane, pings, _, git = watch
     t0 = time.time()
@@ -1020,6 +1037,53 @@ def test_dispatch_uses_one_prompt_pick_for_order_and_effort(cfg, monkeypatch):
     assert orchestrate.dispatch(r, ws_state.load("picked")) == ("codex", "")
     launch.assert_called_once_with("codex", r["id"], "brief", model="gpt-5.5", effort="high")
     picked.assert_called_once_with(r)
+
+
+@pytest.mark.parametrize("change", ["generation", "review", "read_timeout"])
+def test_quota_fallback_rechecks_authorization_after_preparing_its_brief(cfg, monkeypatch, change):
+    launched = []
+    _dispatch_env(monkeypatch, launched, fail=["claude"])
+    r = row("guard", card="guard", _fs_generation="original", _review_assignment="initial", _workspace_tick=True)
+    prepared = []
+
+    def prepare_brief(r, card, handoff):
+        prepared.append(handoff)
+        return "brief"
+
+    def generation(_):
+        if len(prepared) == 2:
+            if change == "read_timeout":
+                raise TimeoutError("private-read-path")
+            if change == "generation":
+                return "replacement"
+        return "original"
+
+    wake = mock.Mock()
+    monkeypatch.setattr(orchestrate, "brief", prepare_brief)
+    monkeypatch.setattr(orchestrate.fullsend, "generation", generation)
+    monkeypatch.setattr(orchestrate.fullsend, "wake", wake)
+    monkeypatch.setattr(orchestrate, "_review_current", lambda *_: change != "review" or len(prepared) < 2)
+    agent, reason = orchestrate.dispatch(r, ws_state.load("guard"))
+    assert agent is None and orchestrate._launch_rejected(reason)
+    assert len(prepared) == 2 and prepared[1] and launched == [("claude", None)]
+    assert "private-read-path" not in reason
+    if change == "read_timeout":
+        assert r["_preflight_deferred"]
+        wake.assert_called_once()
+    else:
+        wake.assert_not_called()
+
+
+def test_ambiguous_quota_fallback_never_tries_a_third_agent(cfg, monkeypatch):
+    _dispatch_env(monkeypatch, [])
+    greenlight.CONFIG["agents"] = ["claude", "codex", "agy"]
+    launch = mock.Mock(side_effect=[RuntimeError("usage limit reached"), TimeoutError("timeout after login expired: private")])
+    monkeypatch.setattr(orchestrate, "launch", launch)
+    r = row("uncertain", card="uncertain")
+    agent, reason = orchestrate.dispatch(r, ws_state.load("uncertain"))
+    assert agent is None and not orchestrate._launch_rejected(reason)
+    assert "unconfirmed" in reason and "private" not in reason
+    assert [call.args[0] for call in launch.call_args_list] == ["claude", "codex"]
 
 
 def test_quota_fallback_checks_new_links_even_without_a_source_branch(cfg, monkeypatch):

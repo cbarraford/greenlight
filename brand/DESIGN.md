@@ -836,31 +836,27 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
 - **Floor bar:** the §10.3 segmented control, the same track as the dashboard's Overview/List. No glass behind it.
   - Segments: Center, Basement and Pipe, each with a 16 glyph. Only the current floor shows its name, in sentence case and `fg.default`; the others are glyphs in `fg.muted` with a "Go to …" tooltip and their name as the accessibility label. No floor colours, no glow.
   - The highlight is always the window's floor, never the last click: a click that doesn't move the window leaves it where it was.
-  - Settings › Opens to is a system segmented picker with the three names, like the other Settings rows.
+  - Settings › Open on launch shows three labelled previews (§10.20).
   - The Auto/Light/Dark track moves to Settings and the View menu. It doesn't belong in the titlebar.
   - The dev-copy tag becomes a `tag` "Dev" with the debug icon.
   - **Project chip:** up to 4 project colour squares are replaced by the project's monogram tag, its name in `label` and a chevron, as a quiet button.
 - **Orb:** see §8.4. Draggable within its area; hover raises its elevation; pressed is .97; the ride animation is §7.
 
 ### 10.20 Settings
-- **Window:** `NavigationSplitView`. The sidebar (220) uses the system sidebar material, and its items are SF-matched icons from the set plus a `body` label. The selected item is `element.active` with `fg.default` and the heavier icon. There are no 22pt coloured icon tiles.
-- **Header:** the window title plus a search field (§10.4). The Settings-only sun/moon toggle goes away (appearance is a setting now).
-- **Panes:** the pane's title is `title-sm` in the title bar's band, at one position on every pane, and the only 15 on the page. Under it, a 640-wide form column, centred, with grouped sections. Each section has a `strong` header with an optional `caption` description under it, then rows of label (left, `body`) and control (right).
-  - Controls are system SwiftUI controls tinted with the accent. Two or three options are a segmented control; four or more are a pop-up button, as wide as its longest option. Every control ends on the row's right edge, one control to a row, and a hint wraps at 420.
+- The 220pt sidebar uses the system sidebar material. Group panes under “This Mac” and “Greenlight on [host]”. Use a shared icon and a `body` label. Selection uses `element.active`, `fg.default`, the heavier icon and a `strong` label.
+- The Settings title and search field (§10.4) stay above the scrolling pane list. ⌘F focuses search, Return opens the first result and Escape clears the query. Show a way to clear an empty result.
+- Keep a single `title-sm` pane title above the scrolling content. Centre grouped forms in a column up to 640pt wide. Each section has a `strong` header with an optional `caption` description under it, then rows of label (left, `body`) and control (right).
+  - Use native controls tinted with the accent. For two or three short options use a segmented control. For longer lists use a pop-up. Align controls to the right. Move a control below its label if there is too little room for both.
+  - For the launch floor and window theme, show three equal previews. Give each a name and mark the selected choice with a ring, checkmark and accessibility trait. Use static diagrams drawn with the app’s tokens and icons.
   - A setting that can never be turned on shows its value in `fg.muted` with the lock icon, not a disabled switch.
   - A row that depends on the one above is indented 16, with no connector. A row's divider runs from its label to its control's edge (16 in at both ends), no stronger than the card's ring.
   - Text fields follow §10.4: `element.rest` in dark, never darker than the window. A multi-line field is a well under its section header, never inside a card.
   - A list pane (Projects, Repositories, Memory) with nothing to list is its heading and one §10.21 empty state that carries the create button: no empty list column, and no zero count in the sidebar. With rows but nothing picked, the empty state sits in the detail column. The "+ New" footer is `fg.muted`, not the accent.
   - A shortcut list is one column: the label left, the keycaps (§10.5) on the right edge.
   - Banners use the §10.21 recipe.
-- **Footer:** gone. Changes apply immediately, the Mac way. The Done button is removed (⌘W closes).
-- **Appearance pane:**
-  - Appearance (System / Light / Dark).
-  - Accent: three swatches, using `AccentDot` with a ring and check.
-  - Neutral tint: a slider from 0 to 0.02, with a "Match terminal" toggle.
-  - Contrast: follows the system, plus an override.
-  - Text size, Chat look, Terminal theme.
-  - A live preview card.
+- Apply preferences immediately. Keep explicit save actions with the editors that need them. ⌘W closes Settings.
+- In Appearance, start with System, Light and Dark. Follow with the three `AccentDot` swatches and the current macOS contrast setting. Keep Reset appearance in the header.
+- Group text size, chat look and the optional live chat preview together. Show the current fonts, terminal theme and dashboard source on disclosure rows. Expand each in place.
 
 ### 10.21 Empty, loading, error, banner
 - **Empty state:**

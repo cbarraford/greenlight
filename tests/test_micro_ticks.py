@@ -20,6 +20,7 @@ import pytest
 
 from conftest import ROOT
 
+import fullsend
 import microtick
 import orchestrate
 import osc
@@ -151,6 +152,56 @@ def test_run_due_requeues_when_the_tick_reports_the_lock_busy(gl_home, tmp_path)
     assert rec["pending"] and rec["due"] == 1006 and rec["reasons"] == {"review": 1}
 
 
+@pytest.mark.parametrize("failure", [1, 124, OSError("runner unavailable")])
+def test_failed_tick_retries_a_fresh_scan_without_blocking_others(gl_home, tmp_path, failure):
+    _config(gl_home, debounce=0, cooldown=0, retry=5)
+    a, b = _ws(tmp_path, "a"), _ws(tmp_path, "b")
+    microtick.enqueue(a, "ci", now=100)
+    microtick.enqueue(b, "agent_done", now=101)
+
+    def run(path, timeout):
+        if path == b:
+            return 0
+        microtick.enqueue(a, "answer", now=102)
+        if isinstance(failure, Exception):
+            raise failure
+        return failure
+
+    results = microtick.run_due(now=102, runner=run)
+    assert [x["rc"] for x in results] == [124 if failure == 124 else 1, 0]
+    rec = microtick._read(microtick.key(a))
+    assert rec["reasons"] == {"ci": 1, "answer": 1} and rec["last_run"] == 102
+    assert rec["due"] == 107 and "claim" not in rec
+    assert microtick.run_due(now=106, runner=run) == []
+    for due in (107, 117):
+        assert microtick.run_due(now=due, runner=lambda *_: 1)[0]["n"] == 2
+    assert microtick.next_due() == 137
+    assert microtick.run_due(now=137, runner=lambda *_: 1)[0]["rc"] == 1
+    assert microtick.next_due() is None
+    microtick.enqueue(a, "review", now=138)
+    assert microtick.run_due(now=138, runner=lambda *_: 0)[0]["n"] == 1
+    assert microtick.next_due() is None
+
+
+def test_abandoned_claim_survives_restart_and_success_keeps_late_trigger(gl_home, tmp_path):
+    _config(gl_home, debounce=0, cooldown=0, retry=5)
+    ws = _ws(tmp_path)
+    microtick.enqueue(ws, "ci", now=100)
+    assert microtick._claim(microtick.key(ws), 100)  # simulate a dead drainer
+    microtick.enqueue(ws, "review", now=101)
+
+    def succeed(path, timeout):
+        microtick.enqueue(path, "answer", now=106)
+        return 0
+
+    assert microtick.run_due(now=102, runner=succeed) == []
+    assert microtick.run_due(now=105, runner=succeed)[0]["n"] == 2
+    rec = microtick.entries()[0]
+    assert rec["reasons"] == {"answer": 1} and "claim" not in rec and "failures" not in rec
+    assert microtick.run_due(now=106, runner=lambda *_: 0)[0]["reason"] == "answer"
+    assert microtick.next_due() is None
+
+
 def test_only_one_drainer_at_a_time(gl_home, tmp_path):
     microtick.enqueue(_ws(tmp_path), "ci", now=1.0)
     with microtick._locked("drain") as got:
@@ -220,6 +271,51 @@ def _row(name, path, **kw):
             "next": {"step": "ready", "owner": "greenlight", "action": "mark ready", "cmd": ["gh", "pr", "ready", "1"]}} | kw
 
 
+def test_rejoin_does_not_inherit_a_revoked_scans_backoff(gl_home, tmp_path):
+    ws = _ws(tmp_path)
+    old, _ = fullsend.set_member(ws, "ws", "ws", True)
+    microtick.enqueue(ws, "full_send", now=10, immediate=True, generation=old["generation"])
+    key = microtick.key(ws)
+    assert microtick._claim(key, 10)
+    assert fullsend.remove_if_same(ws, old)
+    new, _ = fullsend.set_member(ws, "ws", "ws", True)
+    microtick.enqueue(ws, "full_send", now=11, immediate=True, generation=new["generation"])
+    microtick._finish(key, 1, 12, microtick.config())
+    assert microtick.enqueue(ws, "recheck", now=13, generation=old["generation"]) is None
+    rec = microtick._read(key)
+    assert rec["generation"] == new["generation"] and rec["due"] == 11 and not rec.get("failures")
+    assert rec["reasons"] == {"full_send": 1}
+    assert microtick._claim(key, 14)
+    microtick._finish(key, 1, 15, microtick.config())
+    assert fullsend.remove_if_same(ws, new)
+    third, _ = fullsend.set_member(ws, "ws", "ws", True)
+    rec = microtick.enqueue(ws, "full_send", now=16, immediate=True, generation=third["generation"])
+    assert rec["due"] == 16 and not rec.get("failures")
+
+
+def test_queued_handoff_matches_the_worktree_and_generation_again_after_scanning(gl_home, tmp_path, monkeypatch):
+    workspace = _ws(tmp_path)
+    link = tmp_path / "alias"
+    link.symlink_to(workspace, target_is_directory=True)
+    row = _row("ws", str(link))
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
+    monkeypatch.setattr(orchestrate, "phase_auth", list)
+    monkeypatch.setattr(orchestrate, "script", lambda *a: (0, ""))
+    entry, _ = fullsend.set_member(row["path"], "ws", "ws", True, wid=row["id"], branch="ws")
+    generation = entry["generation"]
+    fullsend.wake(row, joined=True)
+    with mock.patch.object(microtick.subprocess, "Popen") as proc:
+        proc.return_value.wait.return_value = 0
+        assert microtick.run_due()[0]["rc"] == 0
+        assert proc.call_args.args[0][-4:] == ["--workspace", workspace, "--full-send-generation", generation]
+    rows, _ = orchestrate._scan_tick({"phases": {}}, workspace, generation)
+    assert len(rows) == 1 and rows[0]["_fs_generation"] == generation
+    assert fullsend.remove_if_same(row["path"], entry)
+    fullsend.set_member(row["path"], "ws", "ws", True, wid=row["id"], branch="ws")
+    assert "skipped" in orchestrate.tick(workspace, generation)
+
+
 def test_tick_workspace_targets_one_workspace(gl_home, tmp_path):
     a, b = _ws(tmp_path, "a"), _ws(tmp_path, "b")
     (gl_home / "last.json").write_text(json.dumps({"rows": [_row("a", a), _row("b", b)]}))
@@ -235,6 +331,24 @@ def test_tick_workspace_targets_one_workspace(gl_home, tmp_path):
     assert carded == ["b"] and planned == ["b"]
     assert acted == ["a", "b"]  # every row stays a peer for merge guards
     assert out["workspace"] and "error" not in out and "cleanup" not in out["phases"]
+
+
+def test_workspace_tick_only_clears_the_observed_idle_timer(gl_home, tmp_path, monkeypatch):
+    waiting = {"step": "ci_green", "owner": "ci", "action": "wait for CI"}
+    a, b = [_row(name, _ws(tmp_path, name), next=waiting) for name in ("a", "b")]
+    (gl_home / "last.json").write_text(json.dumps({"rows": [a, b]}))
+    monkeypatch.setattr(orchestrate, "phase_auth", list)
+    monkeypatch.setattr(orchestrate, "script", lambda *args: (0, ""))
+    monkeypatch.setattr(orchestrate.greenlight, "orca", lambda *args: {"worktrees": []})
+    monkeypatch.setitem(orchestrate.OPTS, "watchdog_minutes", 10)
+    timers = {row["id"]: {"since": 10, "changed": 20} for row in (a, b)}
+    guardrails = orchestrate.guardrails
+    guardrails._save_watch(timers)
+    with mock.patch.object(guardrails, "watchdog", wraps=guardrails.watchdog) as watch:
+        out = orchestrate.tick(workspace=b["path"])
+    assert watch.call_args.kwargs["full"] is False
+    assert out["phases"]["watchdog"] == {"ok": True, "done": []}
+    assert guardrails._load_watch() == {a["id"]: timers[a["id"]]}
 
 
 def test_tick_workspace_that_finished_runs_cleanup(gl_home, tmp_path):

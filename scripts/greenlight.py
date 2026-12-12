@@ -5049,8 +5049,9 @@ def asking_holds(rows):
             if card and _held_stuck_agent(r, card, records, steward=True):
                 v = card["forks"][orchestrate.sig(r)]
                 why = v.get("why") or "greenlight asked what to do next"
-                left = any(d.get("key") == v.get("ping_key") and d.get("answered") for d in records if isinstance(d, dict))
-                r["next"] = {**r["next"], "owner": "me", "cmd": None, "asked": v.get("ping_key") or "",
+                decision = orchestrate.fork_record(v, records) or {}
+                left = decision.get("answered")
+                r["next"] = {**r["next"], "owner": "me", "cmd": None, "asked": decision.get("key") or v.get("ping_key") or "",
                              "action": f"you left it: {why}" if left else f"waiting on your answer: {why}"}
 
 
@@ -5104,11 +5105,9 @@ def _held_stuck_agent(row, card, records, steward=False):
     since = cached.get("ts", 0)
     if not _is_num(since):
         return False
-    answered = next(
-        (d for d in records if isinstance(d, dict) and d.get("key") == pkey
-         and _is_num(d.get("answered")) and d["answered"] and d["answered"] >= since),
-        None,
-    )
+    answered = orchestrate.fork_answer(cached, records)
+    if orchestrate.stale_for_full_send(row, cached, answered):
+        return False  # the planner needs an agent-owned row to rejudge a pre-enrollment question
     return not (answered and answered.get("choice") == 0)
 
 
