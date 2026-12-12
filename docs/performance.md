@@ -1,10 +1,136 @@
 # Performance scorecard
 
-Run `make perf` with Python, Node, playwright-core and Playwright Chromium installed. The command uses temporary fixture data. No credentials, live workspaces, agent requests or remote Mac are needed. The output includes the first run, sample counts, percentiles and maxima. Keep machine load and browser version comparable when comparing branches. For more samples run `PERF_SAMPLES=200 make perf` and `uv run --no-project python tests/bench_dashboard.py --runs 100`.
+Run `make perf` with Python, Git, Node, playwright-core and Chromium. The scorecard uses temporary data, local Git repositories and a mock app bridge. It needs no live checkouts or credentials. The [dashboard walkthrough](dashboard.md) describes what each refresh shares and where actions recheck live state.
 
-## Where the time went
+## Refresh and page requests
 
-These measurements compare commit `e8a24471` with the performance branch on a shared Linux host. The table reports warm p50 and p95 in milliseconds. The last column uses p50. Concurrent tests varied host load. Small differences can be noise. With fewer than 100 samples, the reported p99 is the maximum.
+The comparison starts at `8ddab9af`. Both checkouts ran the same benchmark code on a shared Linux host. Each cell gives **p50 / p95 in milliseconds** over 20 warm samples. The first sample runs separately. A final instrumented refresh counts Python calls to `os.stat`, `os.lstat` and `subprocess.run`. The counts exclude work inside Git and the OS. Small timing differences can be noise.
+
+| Workload | Before | After | stat + lstat, before → after |
+| --- | ---: | ---: | ---: |
+| Dashboard and sidebar, 100 rows | 69.4 / 71.3 | 21.3 / 21.9 | 6,514 → 483 |
+| 300 rows | 185.8 / 192.3 | 50.3 / 51.2 | 18,914 → 883 |
+| 500 rows | 304.9 / 312.3 | 79.1 / 80.5 | 31,314 → 1,283 |
+| 1,000 rows | 608.2 / 623.1 | 150.6 / 156.2 | 62,314 → 2,283 |
+| 1,000 saved cards and lifecycles | 560.1 / 606.6 | 193.1 / 199.0 | 38,310 → 2,283 |
+| One detail row out of 1,000 | 39.7 / 41.3 | 10.3 / 11.5 | 4,084 → 62 |
+| 300 rows with unresolved checkouts | 202.0 / 206.8 | 69.0 / 70.8 | 19,194 → 1,163 |
+| 300 saved cards with 64 KiB previews | 261.4 / 296.7 | 62.8 / 63.8 | 17,110 → 939 |
+
+These fixtures supply a listing across ten repositories and exclude process discovery, transport and host probes. The first combined 1,000-row frame took 709 → 238 ms within the process. A basic 300-row refresh spawned two commands before and one after. Resolving missing checkouts still needs one Git query per repository. A detail lookup keeps all identities for disambiguation and builds just the requested rows.
+
+The next fixture creates 50 real linked worktrees across four temporary repositories. The pane variant supplies one idle shell per worktree. The page variant includes local history and a stub forge and verifier. These measurements exclude network calls, model time and UI rendering.
+
+| Workload | Before | After | Git commands per refresh |
+| --- | ---: | ---: | ---: |
+| Combined refresh | 136.4 / 139.4 | 25.9 / 31.7 | 228 → 8 |
+| Combined refresh with 50 panes | 139.7 / 146.0 | 28.8 / 31.2 | 228 → 8 |
+| Page facts | 105.7 / 110.5 | 19.6 / 21.7 | 225 → 9 |
+
+At 1,000 panes, matching sessions to workspace paths went from 60.9 / 62.4 to 2.1 / 2.1 ms. Finding the deepest owner went from 54.9 / 55.9 to 1.6 / 1.7 ms. The tests also exercise nested repositories, stale Git pointers, symlink aliases and ambiguous workspace names.
+
+Preparing Chief's first message from a supplied 1,000-row board took 47.6 / 47.9 → 4.4 / 4.5 ms. The query names a workspace and a different request near the bottom of the board. The fixture uses an empty local context index and excludes scanning and the model. Only workspace names present in the query need a word-boundary check. Short boards skip the separate search for cards to keep on the board.
+
+```sh
+uv run --no-project python tests/bench_dashboard.py --rows 1000 --runs 20
+uv run --no-project python tests/bench_dashboard.py --rows 1000 --runs 20 --populated
+uv run --no-project python tests/bench_dashboard.py --rows 1000 --runs 20 --detail
+uv run --no-project python tests/bench_dashboard.py --native --panes --rows 50 --runs 20
+uv run --no-project python tests/bench_dashboard.py --native --detail --rows 50 --runs 20
+uv run --no-project python tests/bench_dashboard.py --chief --rows 1000 --runs 20
+uv run --no-project python tests/bench_panes.py
+```
+
+## Browser interactions
+
+The same journey ran on both checkouts with playwright-core 1.65.1 on Linux. Navigation opens 12 fresh contexts in a warm browser. The other rows use 40 samples with immediate mock replies. Search alternates between a single match and all rows. Frame timings include scheduling up to an animation callback. They cannot establish when pixels reached a display. The heartbeat row measures synchronous JavaScript through layout with 500 outstanding questions.
+
+| 1,000 rows, p50 / p95 in ms | Chromium before | Chromium after | WebKit before | WebKit after |
+| --- | ---: | ---: | ---: | ---: |
+| Navigate to focused search | 198 / 222 | 100 / 126 | 1,340 / 1,394 | 370 / 377 |
+| Narrow and clear search | 34.2 / 42.3 | 20.8 / 23.3 | 130 / 444 | 51 / 56 |
+| Scroll by 80 px | 17.6 / 19.3 | 16.3 / 19.2 | 82 / 155 | 24 / 27 |
+| Switch pages | 16.7 / 18.0 | 16.6 / 16.8 | 24 / 25 | 22 / 25 |
+| Append to transcript | 16.2 / 16.3 | 16.3 / 16.5 | 29 / 37 | 29 / 30 |
+| Heartbeat through layout | 4.2 / 5.7 | 0.7 / 0.8 | 3 / 5 | 0 / 1 |
+
+At 100, 200 and 500 rows, WebKit search p95 went from 68, 99 and 215 ms to 39, 40 and 45 ms. The 1,000-row case still exceeds the **50 ms** interaction target. Chromium search p95 stayed under 24 ms across all four sizes. Page switching and transcript updates changed little.
+
+On the 1,000-row Chromium retention check, 60 refreshes kept 2,451 DOM nodes and 44 listeners. JavaScript heap grew from 2,812 to 3,061 KiB after garbage collection. The three-second idle interval had zero layouts. Measuring sustained memory and energy use requires a longer run with all app processes.
+
+```sh
+PERF_ROWS=1000 PERF_SAMPLES=40 node tests/perf_journeys.cjs
+BROWSER=webkit PERF_ROWS=1000 PERF_SAMPLES=40 node tests/perf_journeys.cjs
+node tests/perf_memory.cjs
+```
+
+## Verification time
+
+`make test-py` took 170 seconds at `8ddab9af` and 54 seconds on this branch
+with 16 workers on the same host. The suite grew from 117 to 119 files.
+The terminal tests wait for observable changes and reap their children.
+The runner starts two complementary selections of the longest suite early.
+A collection test checks that each test ID runs exactly once.
+
+`make coverage-js` aggregates the browser's V8 coverage after the page tests finish.
+On the same 527 dumps, aggregation alone took 101.2 seconds with the original
+line-by-range search and 4.5 seconds with a sweep over sorted ranges. The sweep
+keeps the narrowest range covering each executable line. It reuses line offsets
+across dumps of the same source.
+
+V8 counts UTF-16 code units. Counting Python characters shifted offsets after
+six non-BMP characters in the terminal script. With the original offsets the
+sweep produced identical counts. Using V8 offsets corrected 346 line hit counts
+and reduced the reported total from 97.37% to 97.16%. A separate full search
+with V8 offsets matched all 9,586 lines.
+
+## Native dashboard
+
+Run `uv run --no-project python tests/perf_native.py --host mini --idle-seconds 60` from the checkout, substituting your configured test Mac. It syncs a fresh tryout mirror, uses the shared CPU and GUI slots and runs a scratch Swift test build with an isolated 50-workspace fixture. It needs the macOS SDK, uv and an active GUI session. Launch includes polling until the dashboard can render the list. Debug builds, background scheduling and machine load affect these results.
+
+The sampler reads macOS process counters for the Swift app. Energy, CPU, interrupt wakeups and physical footprint exclude WebContent, GPU and backend processes. A missing energy reading means the counter did not advance.
+
+- **Background work** starts six seconds after the list opens. Each batch of suggestions changes the fixture's board and triggers a full update.
+- **Idle** starts after the first sample and two consecutive quiet heartbeats. The test counts bridge calls in each window and ignores nested JavaScript calls. Both windows last 60 seconds here. The command defaults to 12 seconds per window.
+- **Burst** sends 60 quiet ticks through the real stream handler. A production host typically sends one every five seconds. Round trips include the test socket and a WebView readback.
+
+The test Mac ran the two builds in both orders with the same instrumentation. Each column represents one process. The first pair ran `8ddab9af` first and the second pair ran the refactor first.
+
+| Metric | Before 1 | After 1 | Before 2 | After 2 |
+| --- | ---: | ---: | ---: | ---: |
+| Launch to test socket, ms | 633 | 695 | 661 | 562 |
+| Launch to rows, ms | 3,667 | 1,374 | 3,437 | 1,129 |
+| Launch to list, ms | 3,802 | 1,818 | 3,578 | 1,747 |
+| Background updates | 10 | 12 | 10 | 12 |
+| Background CPU | 0.90% | 1.18% | 0.90% | 1.17% |
+| Background energy, mJ | 517 | 605 | 491 | 597 |
+| Idle heartbeats | 10 | 11 | 10 | 11 |
+| Idle CPU | 0.66% | 0.67% | 0.65% | 0.57% |
+| Idle energy, mJ | 119 | 80 | 115 | 94 |
+| Idle interrupt wakeups | 2,996 | 2,971 | 2,968 | 2,930 |
+| Idle footprint, MiB | 43.8 | 43.9 | 44.0 | 42.8 |
+| Burst handler p50 / p95, ms | 1.15 / 2.24 | 0.30 / 0.46 | 1.15 / 2.14 | 0.30 / 0.48 |
+| Socket round trip p95, ms | 2.92 | 1.14 | 2.67 | 1.14 |
+| CPU for 60 ticks, ms | 104 | 48 | 102 | 47 |
+| Energy for 60 ticks, mJ | 165 | 28 | 189 | 26 |
+
+Both orders showed a faster first list and cheaper bursts. Launch still missed 500 ms. **The first minute of background work used more CPU and energy.** More suggestion batches reached the page in that minute. The measurement does not cover the full cost of draining the queue. The later idle samples had no board updates. Idle energy fell in both runs and CPU moved in opposite directions. Two runs per build cannot establish a battery-life improvement.
+
+In a separate run during other Mac test builds, the refactored app reached the list in 1,820 ms. Burst handler p95 rose to 3.53 ms. The idle window used 0.53% CPU and 120 mJ.
+
+For the layout check, `perf_native.py` filters and scrolls 200 synthetic rows in one WKWebView, with 30 samples per mode in both orders. The eager control uses the same search code. Deferring offscreen contents reduced filter p95 from 90 to 42 ms and from 99 to 43 ms. Scroll p95 moved from 34 to 36 ms and from 51 to 30 ms. The filter improvement was consistent. Scrolling varied with load.
+
+## What still needs measurement
+
+- **Real page opens.** Separate SSH and forge time from checkout discovery, card lookup and rendering. Keep dispatch and approval checks live.
+- **Launch and responsiveness.** Measure from launch to first useful content and input to presentation. Targets are 16 ms for local feedback, 50 ms for common interactions, 100 ms for cached content and 500 ms for a useful cold launch. Large boards and the native test build still miss some targets.
+- **Sustained workloads.** Include WebContent, GPU and backend processes in CPU, memory and energy profiles. Test multiple windows, terminal output, agent streaming, Chief, voice and slow hosts.
+
+The following measurements describe the earlier implementation. Its fixtures, sample sizes and load differ from this comparison.
+
+## Earlier comparison through `ebeb34f6`
+
+These measurements compare commit `e8a24471` with the first performance pass on a shared Linux host. The table reports warm p50 and p95 in milliseconds. The last column uses p50. Concurrent tests varied host load. Small differences can be noise. With fewer than 100 samples, the reported p99 is the maximum.
 
 | Scenario | n | Before p50 / p95 | After p50 / p95 | Reduction | Speedup |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -52,13 +178,7 @@ Full Send file loads fell from 600 to 1 per combined frame. Lifecycle key comput
 
 The terminal pauses offscreen working icons. Over 3.1 seconds with 50 working rows and no new input, Chromium task time measured 764 → 381 ms, including 15 → 24 ms of script. Both surfaces recorded zero idle layouts. Browser task time does not measure system CPU, resident memory or battery draw. The memory check fails on 25% growth in retained nodes or listeners, 1 MiB of heap growth or ten idle layouts. The regular test suites check row reuse, live updates, ownership and operation counts. Latencies are descriptive so shared-host scheduling cannot turn them into flaky test gates.
 
-## Native dashboard
-
-Run `uv run --no-project python tests/perf_native.py --host mini` from the checkout, substituting your configured test Mac. It syncs a fresh tryout mirror, uses the shared CPU and GUI slots and runs a scratch Swift test build with an isolated 50-workspace fixture. It needs the macOS SDK, uv and an active GUI session. The launch timer starts just before the process is launched and includes polling until the dashboard can render the list. Debug builds, background scheduling and machine load affect these results.
-
-The sampler reads macOS process counters for the Swift app. Energy, CPU, interrupt wakeups and physical footprint exclude WebContent, GPU and backend processes. A missing energy reading means the counter did not advance. Idle covers 12 seconds after six seconds of settling. The burst sends 60 quiet ticks through the real stream handler. A production host typically sends one every five seconds. Round trips include the test socket and a WebView readback. The byte count is reserialized JSON for one dashboard. It excludes IPC framing and the SSH transport.
-
-### Compact heartbeats
+### First compact heartbeat implementation
 
 A full or changed board still builds the host index, merges rows and sends a complete snapshot. A quiet heartbeat updates just the timestamp, host clocks, usage and host metrics. Swift keeps a current full object for newly ready windows and invalidates its old encoding. The dashboard remembers rows edited locally until the next stream message so an optimistic reply cannot confirm itself. The normal reconciliation path still runs, including retries and action timeouts. Pane events, watchers and build scheduling stay active.
 
@@ -92,9 +212,3 @@ The layout comparison holds the app, fixture and list implementation constant. I
 | WKWebView, deferred, passes 1 and 2 | 45 / 202 and 49 / 182 | 16 / 63 and 16 / 77 |
 
 All times are milliseconds. Chromium combines both passes. The native rows show each 30-sample pass separately for the compact build. With the older build, deferred scroll p95 was 19 and 30 ms versus 18 and 124 ms eager. This variability makes the scroll cost uncertain. Keep deferral above 80 rows for now given the consistent reduction in search latency and comparable median scroll time. A future experiment should pre-render rows just outside the viewport and check peak memory alongside scroll p95. The native filter still misses the 50 ms target at the tail.
-
-## Remaining work in priority order
-
-1. **Measure a real page open over SSH.** The targeted lookup still needs the live worktree listing. Git and forge detail reads and a later design request can dominate. Measure them separately. Reuse a bounded facts result only when host, path and revision still match. Keep action validation fresh.
-2. **Profile remaining filesystem work.** Repeated card metadata reads, lifecycle evidence and session discovery still scale with the fleet. Compare per-frame indexes with event-driven invalidation plus periodic reconciliation before introducing a persistent service.
-3. **Validate the native budgets.** Use the test Mac to capture cold launch through interactivity, input to presentation, menus, terminal switching and output, agent send and streaming, Chief and voice, energy and RSS across a sustained run. Include slow SSH and several windows. Target local feedback within 16 ms, common interactions within 50 ms, cached content within 100 ms and a useful cold launch within 500 ms. Use the existing diagnostic trail and Instruments. Include WebContent and GPU processes in the sustained energy profile.

@@ -20,7 +20,7 @@ async function metrics(cdp) {
   return Object.fromEntries(metrics.map(({name, value}) => [name, value]));
 }
 
-async function run(browser, file, terminal) {
+async function run(browser, file, terminal, rowCount = 50) {
   const page = await browser.newPage({viewport: {width: 1200, height: 800}});
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
@@ -34,10 +34,10 @@ async function run(browser, file, terminal) {
   if (terminal) await page.waitForFunction(() => window.ready);
   const cdp = await page.context().newCDPSession(page);
   await cdp.send("Performance.enable");
-  await page.evaluate(terminal => {
+  await page.evaluate(({terminal, rowCount}) => {
     if (terminal) term.restore(null);
     else ui.view = "list";
-    const data = Array.from({length: 50}, (_, i) => ({
+    const data = Array.from({length: rowCount}, (_, i) => ({
       name: "ws" + i, path: "/work/ws" + i, ade: "orca", project: "repo", branch: "feature-" + i,
       state: "working", why: "running tests", step: "ci_green", steps: ["mr_open", "ci_green"], moves: [],
       agent: terminal ? "working" : {state: "working", type: "claude", tool: "Bash"},
@@ -45,18 +45,27 @@ async function run(browser, file, terminal) {
     }));
     let rev = 0;
     window.refreshBench = () => {
-      const row = data[rev++ % data.length];
+      // Preserve the original small-list churn. On the long board, replace a row in
+      // view and a deferred row, and regularly detach and restore the filtered set.
+      const row = data[rev++ % (rowCount > 50 ? 8 : rowCount)];
       row.name = "ws-replacement-" + rev;
       row.path = "/work/" + row.name;
       row.branch = row.mr.title = "change-" + rev;
       if (terminal) term.workspaces({trees: structuredClone(data)});
-      else mc.update({ts: Date.now()/1000, rev: "stream:" + rev, pucks: structuredClone(data)});
+      else {
+        if (rowCount > 50) data.at(-1).mr.title = "hidden-" + rev;
+        if (rowCount > 50 && rev % 5 === 0) setSearch("replacement");
+        mc.update({ts: Date.now()/1000, rev: "stream:" + rev, pucks: structuredClone(data)});
+        if (ui.q) setSearch("");
+      }
       const rows = document.querySelectorAll(terminal ? "#tree .ws:not([data-host])" : "#main article.lrow");
       if (rows.length !== data.length || ![...rows].some(r => r.textContent.includes(row.branch)))
         throw Error("Missing refresh " + rev + ", rows " + rows.length);
+      if (rowCount > 50 && !rows[rows.length-1].getAttribute("aria-label")?.includes("hidden-" + rev))
+        throw Error("Stale deferred row " + rev);
       void document.body.offsetHeight;
     };
-  }, terminal);
+  }, {terminal, rowCount});
   const samples = [];
   for (let i = -5; i <= 60; i++) {
     await page.evaluate(() => window.refreshBench());
@@ -69,7 +78,7 @@ async function run(browser, file, terminal) {
   const idle = {elapsedMs: ms("Timestamp"), scriptMs: ms("ScriptDuration"),
     taskMs: ms("TaskDuration"), layouts: end.LayoutCount - start.LayoutCount};
   const afterIdle = await sample(cdp);
-  console.log(JSON.stringify({page: path.basename(file), samples, idle, afterIdle}));
+  console.log(JSON.stringify({page: path.basename(file), rowCount, samples, idle, afterIdle}));
   await page.close();
   assert.deepEqual(errors, []);
   return {before: samples[0], afterIdle, idle};
@@ -84,8 +93,10 @@ async function run(browser, file, terminal) {
       fs.copyFileSync(path.join(app, file), path.join(dir, path.basename(file)));
     const results = [
       await run(browser, path.join(dir, "terminal.html"), true),
-      await run(browser, path.join(app, "dashboard.html"), false)
+      await run(browser, path.join(app, "dashboard.html"), false),
+      await run(browser, path.join(app, "dashboard.html"), false, 1000)
     ];
+    assert.ok(results[2].afterIdle.listeners < 100, "long list installed per-row handlers");
     for (const {before, afterIdle, idle} of results) {
       // Allow JIT warmup and timer ticks. Timing varies with host load.
       assert.ok(idle.layouts < 10, "repeated idle layout");
