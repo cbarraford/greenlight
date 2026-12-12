@@ -22,6 +22,7 @@ only under its flock:
 drain()/run_due() runs due entries one at a time (one drainer at a time, .drain.lock) as
 `orchestrate.py tick --workspace <path>`. A run never collides with a scheduled tick: when orchestrate.lock is held,
 or the tick exits 75 because it was, the entry stays queued and is retried `retry` seconds later.
+The drainer journals each claim until the tick succeeds. Failures trigger bounded fresh scans with backoff.
 
 config.json "microticks": {"local": false, "poll": true, "settle": 120, "debounce": 8, "max_wait": 60, "cooldown": 30,
                            "retry": 10, "timeout": 900, "lock_wait": 600, "webhooks": {...}}   (webhooks: see webhooks.py)
@@ -52,12 +53,13 @@ HERE = Path(__file__).resolve().parent
 DEFAULTS: dict[str, Any] = {"local": False, "debounce": 8, "max_wait": 60, "cooldown": 30, "retry": 10, "timeout": 900, "settle": 120,
                            "lock_wait": 600}
 REASONS = frozenset({"pane_done", "pane_waiting", "pane_exit", "ci", "mr", "review", "comment", "verify", "manual", "step",
-                     "stale", "agent_done", "agent_waiting", "answer", "auto_answer"})
-CHAINED = frozenset({"step", "stale", "auto_answer"})  # greenlight's own re-queues: capped, so one that never moves the row can't loop
+                     "stale", "agent_done", "agent_waiting", "answer", "auto_answer", "full_send", "recheck"})
+CHAINED = frozenset({"step", "stale", "auto_answer", "recheck"})  # greenlight's own re-queues are bounded
 CHAIN_MAX = 6  # CHAINED: a step that went through (or went stale, or greenlight answered itself) queues the next; this many in
                # a row, then a real trigger must come
 POLL_FORGET = 600  # s: agent states older than this (the poll off, the machine asleep, the ADE down) are first sight again
 LOCK_BUSY = 75  # orchestrate.py's exit when another tick holds orchestrate.lock
+MAX_FAILURES = 4  # after four failed scans, wait for a new event or the scheduled tick
 KEEP_SECS = 7 * 86400  # an idle entry (no trigger for a week) is pruned on drain
 _CFG_LOCK = threading.Lock()
 _cfg_cache: tuple[tuple[str, int, int, int], dict[str, Any]] | None = None
@@ -190,7 +192,8 @@ def schedule(rec: dict[str, Any], now: float, cfg: dict[str, Any]) -> dict[str, 
     return rec
 
 
-def enqueue(path: str, reason: str = "manual", now: float | None = None, blocking: bool = True, immediate: bool = False) -> dict[str, Any] | None:
+def enqueue(path: str, reason: str = "manual", now: float | None = None, blocking: bool = True, immediate: bool = False,
+            *, due_at: float | None = None, generation: str = "") -> dict[str, Any] | None:
     """Queue (or fold into the queued) micro-tick for the workspace at `path`. Returns the entry, or None when it
     couldn't take the lock without waiting (blocking=False: pane_log never stalls its stream on the queue).
     `immediate=True` bypasses debounce so callers like `greenlight.py verify` advance the PR without delay."""
@@ -204,13 +207,28 @@ def enqueue(path: str, reason: str = "manual", now: float | None = None, blockin
             diag.event("microtick", op="enqueue", reason=reason, ws_h=diag.h(root), ok=False, status="busy")
             return None
         prev = _read(k)
-        chain = int(prev.get("chain") or 0) + 1 if reason in CHAINED else 0  # any other trigger starts the count again
+        if generation:
+            import fullsend  # noqa: PLC0415
+            if not fullsend.queued_member(root, generation):
+                return None  # a late wake must not replace a newer enrollment
+            if prev.get("generation") and prev["generation"] != generation:
+                prev = {k: prev[k] for k in ("claim", "last_run") if k in prev}
+        duplicate = reason == "recheck" and prev.get("pending") and reason in prev.get("reasons", {})
+        chain = int(prev.get("chain") or 0) + int(not duplicate) if reason in CHAINED else 0
         if chain > CHAIN_MAX:  # a step that "succeeds" without moving the row would otherwise re-queue itself forever
             diag.event("microtick", op="enqueue", reason=reason, ws_h=diag.h(root), ok=False, status="chain_cap")
             return None
         rec = schedule(prev | {"path": root, "chain": chain}, now, config())
+        if due_at is not None:
+            rec["due"] = max(rec["due"], due_at)
+            if prev.get("pending"):
+                rec["due"] = min(rec["due"], prev["due"])  # never postpone an earlier trigger
         if immediate:
             rec["due"] = max(now, float(rec["retry_at"])) if rec.get("retry_at") is not None else now
+        if generation and (not prev.get("pending") or prev.get("generation")):
+            rec["generation"] = generation
+        else:
+            rec.pop("generation", None)  # independent events still run if membership is revoked
         reasons: dict[str, Any] = rec["reasons"] if isinstance(rec.get("reasons"), dict) else {}
         rec["reasons"] = reasons | {reason: int(reasons.get(reason) or 0) + 1}
         _write(k, rec)
@@ -270,9 +288,10 @@ def orchestrator_busy() -> bool:
     return False
 
 
-def run_tick(path: str, timeout: float) -> int:
+def run_tick(path: str, timeout: float, *, generation: str = "") -> int:
     """`orchestrate.py tick --workspace <path>` in its own session, killed whole on timeout. Its exit code."""
-    p = subprocess.Popen([sys.executable, str(HERE / "orchestrate.py"), "tick", "--workspace", path],
+    scope = ["--full-send-generation", generation] if generation else []
+    p = subprocess.Popen([sys.executable, str(HERE / "orchestrate.py"), "tick", "--workspace", path, *scope],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     try:
         return p.wait(timeout=timeout)
@@ -288,35 +307,52 @@ def run_tick(path: str, timeout: float) -> int:
 
 
 def _claim(k: str, now: float) -> dict[str, Any] | None:
-    """Take a due entry off the queue (pending → false, last_run = now) under its lock; None if it's not due."""
+    """Keep the claimed triggers on disk until acknowledged. Concurrent enqueues get a separate pending batch."""
     with _locked(k) as _:
         rec = _read(k)
-        if not rec.get("pending") or float(rec.get("due") or 0) > now:
+        if rec.get("claim") or not rec.get("pending") or float(rec.get("due") or 0) > now:
             return None
         claimed = dict(rec)
-        rec.update(pending=False, last_run=now, reasons={}, n=0)
+        rec.update(pending=False, last_run=now, reasons={}, n=0, claim=claimed)
         rec.pop("retry_at", None)
+        rec.pop("generation", None)
         _write(k, rec)
     return claimed
 
 
-def _requeue(k: str, claimed: dict[str, Any], now: float, cfg: dict[str, Any]) -> None:
-    """Put a claimed entry back (the orchestrator was busy, so it never ran): due `retry` s from now, its last
-    run restored, and any trigger that landed meanwhile folded in."""
+def _finish(k: str, rc: int, now: float, cfg: dict[str, Any]) -> None:
+    """Acknowledge success or restore triggers for a fresh scan. Only lock contention means no run took place."""
     with _locked(k) as _:
         rec = _read(k)
+        claimed = rec.pop("claim", None)
+        if not claimed:
+            return
+        failures = int(claimed.get("failures") or 0) + int(rc != LOCK_BUSY)
+        replaced = claimed.get("generation") and rec.get("generation") and claimed["generation"] != rec["generation"]
+        if not rc or replaced or failures >= MAX_FAILURES:
+            rec.pop("failures", None)
+            _write(k, rec)  # preserve even a trigger delivered while the last attempt was running
+            return
+        delay = _num(cfg, "retry")
+        if rc == LOCK_BUSY:
+            if claimed.get("last_run") is None:
+                rec.pop("last_run", None)
+            else:
+                rec["last_run"] = claimed["last_run"]
+        else:
+            delay = max(1, _num(cfg, "cooldown"), delay) * 2 ** (failures - 1)
+        if claimed.get("generation") and not rec.get("pending"):
+            rec["generation"] = claimed["generation"]
+        elif not claimed.get("generation"):
+            rec.pop("generation", None)
         fresh = rec.get("reasons") if rec.get("pending") else {}
         reasons = dict(claimed.get("reasons") or {})
         for r, c in (fresh or {}).items():
             reasons[r] = int(reasons.get(r) or 0) + int(c or 0)
         rec.update(pending=True, first=claimed.get("first", now), last=max(float(rec.get("last") or 0), now),
                    n=int(claimed.get("n") or 0) + (int(rec.get("n") or 0) if rec.get("pending") else 0),
-                   reasons=reasons, retry_at=now + _num(cfg, "retry"))
+                   reasons=reasons, failures=failures, retry_at=now + delay)
         rec["due"] = rec["retry_at"]
-        if claimed.get("last_run") is None:
-            rec.pop("last_run", None)
-        else:
-            rec["last_run"] = claimed["last_run"]
         _write(k, rec)
 
 
@@ -343,6 +379,35 @@ def _has_queue_files() -> bool:
         return False
 
 
+def _drain_entries(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    """Holding the exclusive drain lock proves any prior claim was abandoned. A surviving child still holds
+    orchestrate.lock, so it blocks the next scan as usual."""
+    batch = entries()
+    for rec in batch:
+        if rec.get("claim"):
+            _finish(rec["key"], 1, float(rec["last_run"]), cfg)
+            rec.update(_read(rec["key"]))
+    return sorted(batch, key=lambda e: float(e.get("due") or 0))
+
+
+def _run_claim(claimed, runner, cfg, reason):
+    try:
+        with diag.span("microtick", op="run", reason=reason, ws_h=diag.h(claimed["path"]), n=claimed.get("n")) as d:
+            scope = {}
+            if gen := claimed.get("generation"):
+                import fullsend  # noqa: PLC0415
+                if not orchestrator_enabled() or not fullsend.queued_member(claimed["path"], gen):
+                    d["status"] = "revoked"
+                    return 0
+                if runner is run_tick:
+                    scope["generation"] = gen
+            rc = runner(claimed["path"], _num(cfg, "timeout"), **scope)
+            d["rc"] = rc
+            return rc
+    except Exception:  # noqa: BLE001 - the span recorded the error, other workspaces can still run
+        return 1
+
+
 def run_due(now: float | None = None, runner=None) -> list[dict[str, Any]]:
     """Run every due micro-tick, oldest due first, one at a time. [{key, rc, reason, n}] for each one tried.
     Returns [] at once when another drainer is at it."""
@@ -353,7 +418,7 @@ def run_due(now: float | None = None, runner=None) -> list[dict[str, Any]]:
     with _locked("drain", blocking=False, tries=1) as got:
         if not got:
             return []
-        ordered = sorted(entries(), key=lambda e: float(e.get("due") or 0))
+        ordered = _drain_entries(cfg)
         for rec in ordered:
             t = time.time() if now is None else now
             if not rec.get("pending"):
@@ -364,17 +429,14 @@ def run_due(now: float | None = None, runner=None) -> list[dict[str, Any]]:
             if orchestrator_busy():  # a scheduled tick is running: everything waits for it
                 for e in [e for e in entries() if e.get("pending") and float(e.get("due") or 0) <= t]:
                     if claimed := _claim(e["key"], t):
-                        _requeue(e["key"], claimed, t, cfg)
+                        _finish(e["key"], LOCK_BUSY, t, cfg)
                         done.append({"key": e["key"], "rc": LOCK_BUSY, "reason": _top_reason(claimed), "n": claimed.get("n")})
                 break
             if not (claimed := _claim(rec["key"], t)):
                 continue
             reason = _top_reason(claimed)
-            with diag.span("microtick", op="run", reason=reason, ws_h=diag.h(claimed["path"]), n=claimed.get("n")) as d:
-                rc = runner(claimed["path"], _num(cfg, "timeout"))
-                d["rc"] = rc
-            if rc == LOCK_BUSY:
-                _requeue(rec["key"], claimed, time.time() if now is None else now, cfg)
+            rc = _run_claim(claimed, runner, cfg, reason)
+            _finish(rec["key"], rc, time.time() if now is None else now, cfg)
             done.append({"key": rec["key"], "rc": rc, "reason": reason, "n": claimed.get("n")})
     return done
 

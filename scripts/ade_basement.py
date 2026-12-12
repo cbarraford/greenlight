@@ -1063,11 +1063,23 @@ def launch(path, agent, prompt, model=None, effort=None):
             bf.write(prompt)
         prompt = f"Your brief is in {brief}. Read it and follow it."
     s = f"mc-{secrets.token_hex(4)}"
-    _spawn(s, path, agent, harness.interactive(agent, prompt, cwd=path, model=model, effort=effort))
+    argv = harness.interactive(agent, prompt, cwd=path, model=model, effort=effort)
+    try:
+        _spawn(s, path, agent, argv)
+    except subprocess.TimeoutExpired:
+        # A timed-out client can leave a running agent. Match our exact session and its launch directory,
+        # never a different worker in the same tree. Avoid putting TimeoutExpired's argv in the card.
+        workspace = ""
+        with contextlib.suppress(RuntimeError, subprocess.TimeoutExpired):
+            workspace = tmux("show-environment", "-t", f"={s}", "GREENLIGHT_WORKSPACE").rstrip("\n")
+        if workspace != f"GREENLIGHT_WORKSPACE={os.path.abspath(path)}":
+            raise RuntimeError("tmux new-session timed out, launch unconfirmed") from None
     launch_ms = int(time.time() * 1000)
     with contextlib.suppress(OSError):  # the workspace page's Basement button attaches to it (last_agent.py); panes can't tell codex apart
         last_agent.note({path: (agent, s, launch_ms)}, force=True)
-    handle = tmux("display-message", "-p", "-t", s, "#{pane_id}").strip()
+    handle = ""
+    with contextlib.suppress(RuntimeError, subprocess.TimeoutExpired):  # attaching is optional, the session has started
+        handle = tmux("display-message", "-p", "-t", f"={s}:", "#{pane_id}").strip()
     if handle:
         _note_run_start(f"{s}:{handle}", launch_ms)
     return {"terminal": {"handle": handle, "session": s}}

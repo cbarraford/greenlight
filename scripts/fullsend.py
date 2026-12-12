@@ -76,7 +76,7 @@ def _same(v, wid, branch):
     return not (wid and v.get("id") and v["id"] != wid) and not (branch and v.get("branch") and v["branch"] != branch)
 
 
-def member(path=None, card=None, wid=None, branch=None, *, snapshot=None):
+def member(path=None, card=None, wid=None, branch=None, *, snapshot=None, include_joining=False):
     """The member entry, or None when it isn't in full send: by worktree path, else worktree id, else card key (each unique
     fleet-wide), and only while it is still the same worktree on the same branch. Never by a bare name: two repos can share
     one, and a same-named workspace must never inherit another's unattended merge."""
@@ -87,7 +87,7 @@ def member(path=None, card=None, wid=None, branch=None, *, snapshot=None):
         hit = next((v for v in m.values() if v.get("id") == wid), None)
     else:
         hit = next((v for v in m.values() if card and v.get("card") == card), None)
-    return hit if hit and _same(hit, wid, branch) else None
+    return hit if hit and (include_joining or not hit.get("joining")) and _same(hit, wid, branch) else None
 
 
 def entry(row):
@@ -100,11 +100,36 @@ def is_member(row):
     return entry(row) is not None
 
 
+def generation(row, *, snapshot=None):
+    """Identify one handoff, including memberships written before generation IDs were introduced."""
+    m = member(row.get("path"), row.get("card"), row.get("id"), _branch(row), snapshot=snapshot)
+    return (m.get("generation") or str(m.get("since") or "legacy")) if m else ""
+
+
+def queued_member(root, expected):
+    """The queue canonicalizes paths. A handoff may use a symlink, so compare the path and generation together."""
+    entries = members()
+    return any(generation({"path": path}, snapshot=entries) == expected and os.path.realpath(path) == root
+               for path in entries)
+
+
+def wake(row, at=None, *, joined=False):
+    """Arrange one fresh scan while the same handoff and orchestrator are active. The schedule is the fallback."""
+    if not row.get("path"):
+        return
+    with contextlib.suppress(OSError, ValueError):
+        import microtick  # noqa: PLC0415
+        gen = generation(row)
+        if gen and gen == row.get("_fs_generation", gen) and microtick.orchestrator_enabled():
+            microtick.enqueue(row["path"], "full_send" if joined else "recheck", immediate=at is None,
+                              due_at=at, generation=gen)
+
+
 def _branch(row):
     return ((row.get("mr") or {}).get("source_branch") or row.get("branch") or "").removeprefix("refs/heads/")
 
 
-def set_member(path, name, card, on, prev_steward=False, wid="", branch=""):
+def set_member(path, name, card, on, prev_steward=False, wid="", branch="", *, joining=False):
     """Add (on) or remove a workspace (by its worktree path, else its card key). Joining needs the path: it's how a
     merged, cleaned-up workspace leaves (prune). Returns (the entry it had or now has, changed)."""
     if on and not path:
@@ -119,9 +144,15 @@ def set_member(path, name, card, on, prev_steward=False, wid="", branch=""):
                 return cur, False
             if cur:  # a stale entry (a re-created worktree or another branch at this path): replaced
                 del m[key]
+            if joining:
+                import ws_state  # noqa: PLC0415
+                # Automatic removal restores Steward under this lock, outside dashboard toggle serialization.
+                prev_steward = bool(ws_state.load(card or name).get("steward"))
             cur = m[norm(path)] = {"name": name, "card": card or name, "id": wid, "branch": branch, "since": int(time.time()),
                                    "prev_steward": bool(prev_steward), "local": os.path.isdir(norm(path)),
                                    "generation": uuid.uuid4().hex}
+            if joining:
+                cur["joining"] = True
         else:
             if not cur:
                 return None, False
@@ -129,6 +160,26 @@ def set_member(path, name, card, on, prev_steward=False, wid="", branch=""):
         _write(FILE, data)
     diag.event("full_send", did="on" if on else "off", ws_h=diag.h(name))
     return cur, True
+
+
+def finish_join(row, expected):
+    """Recover a handoff interrupted after membership was saved. Never enable Steward on a replacement card."""
+    import ws_state  # noqa: PLC0415
+    with _lock():
+        data = load()
+        m = member(row.get("path"), row.get("card"), row.get("id"), _branch(row), snapshot=data["members"], include_joining=True)
+        if not m or m != expected or m.get("card") != row.get("card"):
+            return False
+        card = ws_state.load(m["card"])
+        if card.get("id") and card["id"] != row.get("id"):
+            raise ValueError("Full send workspace identity changed")
+        repaired = not card.get("steward")
+        if repaired:
+            ws_state.set_steward(m["card"], True, row=row)
+        if m.pop("joining", False):
+            _write(FILE, data)
+            return True
+        return repaired
 
 
 def _restore_steward(entry):

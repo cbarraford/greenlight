@@ -329,7 +329,8 @@ def update(name, **kw):
         return c
 
 
-CI_RETRY_CAP = 30  # (sha, job) retry counters kept on a card
+CI_RETRY_CAP = 80  # room for two full 40-job scans, including groups seen in earlier waves
+CI_RECEIPT_CAP = 300
 CI_RERUN_KEEP = 3600  # s a re-run job id stays on the card: a prune limit only, must cover ci_intel.RETRY_SETTLE
 
 
@@ -345,11 +346,102 @@ def set_ci_intel(name, lines):
         return c
 
 
-def record_ci_retry(name, keys):
-    """Count one auto-retry for each "<sha>:<job>" key (ci_intel.retry_key). -> the counts after."""
+def ci_retry_costs(card, jobs):
+    """Charge parallel shards together. A shard refused locally can still use its group's reservation."""
+    receipts = card.get("ci_receipts") or {}
+    return {k for jid, k in jobs.items() if (receipts.get(jid) or {}).get("credit") != k}
+
+
+def ci_budget_available(card, keys, cap):
+    """Check at planning, queueing and reservation. An old receipt can outlive its exact count."""
+    if not keys:
+        return True
+    tried = card.get("ci_retries") or {}
+    if any(tried.get(k, 0) >= cap for k in keys):
+        return False
+    missing = keys - tried.keys()
+    if any(rec.get("key") in missing and (rec.get("credit") or rec.get("status") not in ("queued", "unsent", "superseded"))
+           for rec in (card.get("ci_receipts") or {}).values()):
+        return False  # the charge is known, but even a second allowance might already have been spent
+    heads = {k.partition(":")[0] for k in keys}
+    return len(missing) + sum(k.partition(":")[0] in heads for k in tried) <= CI_RETRY_CAP
+
+
+def ci_slot(job):
+    return hashlib.sha256(json.dumps([job.get("stage") or "", job.get("name")]).encode()).hexdigest()[:16]
+
+
+def ci_replacements(receipts, jobs, slots):
+    """Map new IDs to absent queued IDs. Defer if only part of an indistinguishable set changed."""
+    incoming: dict[tuple[str, str], list[str]] = {}
+    for jid, key in jobs.items():
+        if (receipts.get(jid) or {}).get("key") != key:
+            incoming.setdefault((key, slots[jid]), []).append(jid)
+    absent: dict[tuple[str, str], list[str]] = {}
+    for jid, rec in receipts.items():
+        if jid not in jobs and rec.get("status") in ("queued", "unsent"):
+            absent.setdefault((rec["key"], rec.get("slot", "")), []).append(jid)
+
+    replaced: dict[str, str] = {}
+    spare: dict[str, list[str]] = {}
+    for slot, new in incoming.items():
+        old = absent.get(slot, [])
+        if len(old) > len(new):
+            return None
+        replaced.update(zip(new, old))
+        spare.setdefault(slot[0], []).extend(new[len(old):])
+    # Legacy receipts lack a slot. Only unmatched IDs can account for those jobs.
+    for key, new in spare.items():
+        old = absent.get((key, ""), [])
+        if new and len(old) > len(new):
+            return None
+        replaced.update(zip(new, old))
+    return replaced
+
+
+def _ci_batches(receipts, jobs, replaced, costs):
+    """New IDs may join one uncharged batch. Never transfer a spent shard's credit."""
+    groups: dict[str, set[str]] = {}
+    for jid, key in jobs.items():
+        ids = groups.setdefault(key, set())
+        rec = receipts.get(replaced.get(jid, jid)) or {}
+        if rec.get("key") != key or rec.get("status") not in ("queued", "unsent"):
+            continue
+        if rec.get("batch") and not (rec.get("credit") and key in costs):
+            ids.add(rec["batch"])
+    return {k: next(iter(ids)) if len(ids) == 1 else uuid.uuid4().hex for k, ids in groups.items()}
+
+
+def record_ci_retry(name, keys=(), *, jobs=None, cap=1, slots=None, observed=None):
+    """Queue the batch. Only charge each group when its first write starts."""
     with lock():
         c = load(name)
         tried = dict(c.get("ci_retries") or {})
+        if jobs:
+            keys = ci_retry_costs(c, jobs)
+            if not ci_budget_available(c, keys, cap):
+                return None
+            receipts = c.setdefault("ci_receipts", {})
+            if any((rec := receipts.get(jid)) and rec.get("key") == k and rec.get("status") in ("reserved", "unknown", "superseded")
+                   for jid, k in jobs.items()):
+                return None  # a stale plan may not repeat a write with no confirmed outcome, even with cap=2
+            replaced = ci_replacements(receipts, jobs, slots) if slots else {}
+            observed = observed or {}
+            if replaced is None or any(j not in observed or observed[j] != receipts[j].get("batch") for j in replaced.values()):
+                return None
+            batches = _ci_batches(receipts, jobs, replaced, keys)
+            for old in replaced.values():
+                receipts[old]["status"] = "superseded"
+                receipts[old].pop("credit", None)
+            for jid, k in jobs.items():
+                receipts.pop(jid, None)
+                receipts[jid] = {"status": "queued", "ts": int(time.time()), "key": k, "batch": batches[k]}
+                if slots:
+                    receipts[jid]["slot"] = slots[jid]
+                if k not in keys:
+                    receipts[jid]["credit"] = k  # remaining shard of a previously charged group
+            keys = ()
+            c["ci_receipts"] = dict(list(receipts.items())[-CI_RECEIPT_CAP:])
         for k in keys:
             tried[k] = tried.pop(k, 0) + 1  # re-inserted last: the newest stay when the cap trims
         c["ci_retries"] = dict(list(tried.items())[-CI_RETRY_CAP:])
@@ -364,13 +456,60 @@ def ci_reruns(card, within, now=None):
     return {k: t for k, t in rec.items() if isinstance(t, (int, float)) and now - t < within} if isinstance(rec, dict) else {}
 
 
-def record_ci_rerun(name, job_ids):
-    """The forge accepted a retry of these job ids just now (ci_intel.gate: a scan that still shows them failed is the
-    forge catching up, not the re-run failing; a re-run gets new ids). Earlier ones stay CI_RERUN_KEEP s."""
+def start_ci_job(name, jid, jobs, charged, cap):
+    """Only the job crossing the forge boundary is uncertain if the worker stops here."""
+    with lock():
+        c = load(name)
+        key = jobs[jid]
+        receipts = c.get("ci_receipts") or {}
+        rec = receipts.get(jid) or {}
+        if rec.get("key") != key or rec.get("status") != "queued":
+            return False
+        if rec.get("credit") != key:
+            tried = c["ci_retries"]
+            if not ci_budget_available(c, {key}, cap):
+                return False
+            tried[key] = charged[key] = tried.pop(key, 0) + 1
+            if len(tried) > CI_RETRY_CAP:
+                del tried[next(k for k in tried if k.partition(":")[0] != key.partition(":")[0])]
+            for sibling, other in receipts.items():
+                same_batch = rec.get("batch") == other.get("batch") if rec.get("batch") else sibling in jobs
+                if same_batch and other.get("key") == key and other.get("status") in ("queued", "unsent"):
+                    other["credit"] = key
+        rec.pop("credit", None)
+        rec.update(status="reserved", ts=int(time.time()))
+        save(c)
+        return True
+
+
+def finish_ci_retry(name, jobs, charged, outcomes, jid):
+    """Only refund requests known never to have run. Unknown results and crashes retain the reservation."""
     now = int(time.time())
     with lock():
         c = load(name)
-        c["ci_rerun"] = ci_reruns(c, CI_RERUN_KEEP, now) | {str(j): now for j in job_ids}
+        key = jobs[jid]
+        receipts = c["ci_receipts"]
+        rec = receipts[jid]
+        rec.update(status=outcomes[jid], ts=now)
+        # Refund before the next reservation. A stopped worker may never see that sibling again.
+        group = [receipts.get(j) or {} for j, k in jobs.items() if k == key]
+        if rec.get("batch"):
+            group.extend(other for j, other in receipts.items() if j not in jobs and other.get("batch") == rec["batch"])
+        refund = (key in charged and c["ci_retries"].get(key) == charged[key]
+                  and all(r.get("key") == key and r.get("status") in ("queued", "unsent", "superseded") for r in group))
+        if refund:
+            charged.pop(key)
+            c["ci_retries"][key] -= 1
+            if not c["ci_retries"][key]:
+                del c["ci_retries"][key]
+            for sibling in group:
+                sibling.pop("credit", None)
+        accepted = ci_reruns(c, CI_RERUN_KEEP, now)
+        if outcomes[jid] == "accepted":
+            accepted[jid] = now
+        elif outcomes[jid] == "unsent" and not refund:
+            rec["credit"] = key
+        c["ci_rerun"] = accepted
         save(c)
 
 
@@ -497,6 +636,10 @@ def set_steward(name, enabled, *, row=None):
         step = ((row or {}).get("next") or {}).get("step") or ""
         ping_key = (c.get("steward_drift") or {}).get("ping_key")
         if enabled:
+            if wid := (row or {}).get("id"):
+                if c.get("id") and c["id"] != wid:
+                    raise ValueError("Steward workspace identity changed")
+                c["id"] = wid  # enrollment can precede the first observation of this card
             was = bool(c.get("steward"))
             c["steward"] = True
             if not c.get("steward_drift"):  # never silently drop or overwrite an unconfirmed drift pause
@@ -515,6 +658,7 @@ def set_steward(name, enabled, *, row=None):
                             detail=f"watching {ref} to merge")
             resolve_key = None
         else:
+            c.pop("rereview_hold", None)
             c.update(steward=False, steward_head="", steward_target="", steward_reviewed_sha="",
                      steward_pending_rereview_sha="", steward_expecting_from_sha="",
                      steward_last_agent_state="", steward_drift=None, steward_confirmed_prev={})
@@ -562,6 +706,7 @@ def confirm_drift(name):
 
 
 def _clear_steward_state(c, *, reset_activity=False):
+    c.pop("rereview_hold", None)
     pk = (c.get("steward_drift") or {}).get("ping_key")
     if pk:
         c["stale_pings"] = merge(c.get("stale_pings", []), [pk])[:40]
@@ -928,6 +1073,8 @@ def _restore_mr_archive(c, row, new_key, new_situation, source, sha, now, step_c
 
 
 def _apply_state_reset(c, row, old_situation, new_situation, new_key, source, sha, now, flags):
+    if flags["goal"] or flags["branch"] or flags["mr"] or (c.get("rereview_hold") or {}).get("sha") != sha:
+        c.pop("rereview_hold", None)
     c["stale_pings"] = merge(c.get("stale_pings", []), [v["ping_key"] for v in c["forks"].values() if v.get("ping_key")])[:40]
     if flags["step"] or flags["goal"] or flags["branch"] or flags["mr"]:
         c["handoff_epoch"] = uuid.uuid4().hex
@@ -1542,6 +1689,8 @@ def reset_attempts(card_key, *, step=None):
     """Clear completed stage attempts and forks on a workspace card."""
     with lock():
         c = load(card_key)
+        if not step or (c.get("fs_recovery") or {}).get("step") == step:
+            c.pop("fs_recovery", None)
         c["dispatches"] = [d for d in c.get("dispatches") or []
                            if d.get("pending") or (step and d.get("step") != step)]
         if step:

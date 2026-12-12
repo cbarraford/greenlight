@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import pytest
@@ -18,6 +20,7 @@ import decide  # noqa: E402
 import decisions  # noqa: E402
 import fullsend  # noqa: E402
 import greenlight  # noqa: E402
+import microtick  # noqa: E402
 import orchestrate  # noqa: E402
 import ws_state  # noqa: E402
 
@@ -122,6 +125,131 @@ def test_dash_op_on_off_restores_steward_and_logs(gl_home: Path, tmp_path: Path,
     dash.fullsend_op("on", "ws-7")
     assert dash.fullsend_op("off", "ws-7")["steward"] is True
     assert dash.fullsend_op("bogus", "ws-7").get("error")
+
+
+def test_rejoin_reads_steward_after_automatic_removal(gl_home, tmp_path, monkeypatch):
+    row = _row(str(tmp_path))
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    ws_state.observe(row)
+    assert dash.fullsend_op("on", row["card"])["steward"]
+    entry = fullsend.entry(row)
+    original = fullsend.set_member
+
+    def remove_before_lock(*args, **kwargs):
+        assert fullsend.remove_if_same(row["path"], entry)
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fullsend, "set_member", remove_before_lock)
+        assert dash.fullsend_op("on", row["card"])["steward"]
+    assert not dash.fullsend_op("off", row["card"])["steward"]
+
+
+def test_rejoin_waits_for_prior_steward_restore(gl_home, tmp_path, monkeypatch):
+    row = _row(str(tmp_path))
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    ws_state.observe(row)
+    assert dash.fullsend_op("on", row["card"])["steward"]
+    generation = fullsend.generation(row)
+    restoring, resume, joining = Event(), Event(), Event()
+    original = dash.steward_op
+
+    def delayed_restore(op, key):
+        restoring.set()
+        assert resume.wait(5)
+        return original(op, key)
+
+    def rejoin():
+        joining.set()
+        return dash.fullsend_op("on", "#7")  # same card through another spelling
+
+    monkeypatch.setattr(dash, "steward_op", delayed_restore)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        leave = pool.submit(dash.fullsend_op, "off", row["card"])
+        try:
+            assert restoring.wait(5)
+            join = pool.submit(rejoin)
+            assert joining.wait(5)
+            with pytest.raises(TimeoutError):
+                join.result(timeout=0.15)
+        finally:
+            resume.set()
+        assert not leave.result(timeout=5)["steward"]
+        assert join.result(timeout=5)["steward"]
+    assert fullsend.generation(row) and fullsend.generation(row) != generation
+    assert ws_state.load(row["card"])["steward"]
+    assert not dash.fullsend_op("off", row["card"])["steward"]
+
+
+@pytest.mark.parametrize("resume", ["on", "scan"])
+def test_interrupted_handoff_recovers_and_restores_prior_steward(gl_home, tmp_path, monkeypatch, resume):
+    row = _row(str(tmp_path))
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    ws_state.observe(row)
+    with monkeypatch.context() as mp:
+        mp.setattr(ws_state, "set_steward", lambda *a, **kw: (_ for _ in ()).throw(OSError("disk full")))
+        with pytest.raises(OSError, match="disk full"):
+            dash.fullsend_op("on", row["card"])
+    assert not fullsend.is_member(row) and not ws_state.load(row["card"])["steward"]
+    generation = fullsend.members()[str(tmp_path)]["generation"]
+    if resume == "scan":
+        orchestrate.phase_cards([row])
+    else:
+        dash.fullsend_op("on", row["card"])
+    assert fullsend.generation(row) == generation and ws_state.load(row["card"])["steward"]
+    assert not dash.fullsend_op("off", row["card"])["steward"]
+
+
+def test_join_queue_only_runs_for_current_membership_and_enabled_orchestrator(gl_home, tmp_path, monkeypatch):
+    row = _row(str(tmp_path))
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    ws_state.observe(row)
+    dash.fullsend_op("on", row["card"])
+    assert not microtick.entries()
+    dash.fullsend_op("off", row["card"])
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
+    dash.fullsend_op("on", row["card"])
+    first = fullsend.generation(row)
+    dash.fullsend_op("on", row["card"])
+    rec, = microtick.entries()
+    assert rec["generation"] == first and rec["reasons"] == {"full_send": 1} and rec["due"] <= time.time()
+    dash.fullsend_op("off", row["card"])
+    fullsend.set_member(str(tmp_path), row["name"], row["card"], True, wid=row["id"])
+    assert fullsend.generation(row) != first
+    ran = []
+    microtick.run_due(runner=lambda path, timeout: ran.append(path) or 0)
+    assert not ran and microtick.next_due() is None
+    fullsend.wake(row, time.time() + 600)
+    fullsend.wake(row, time.time() + 900)
+    assert microtick.next_due() <= time.time() + 601
+    microtick.enqueue(row["path"], "answer", immediate=True)
+    dash.fullsend_op("off", row["card"])
+    microtick.run_due(runner=lambda path, timeout: ran.append(path) or 0)
+    assert ran == [str(tmp_path)]
+
+
+def test_handoff_cannot_resume_on_a_replacement_worktree(gl_home, tmp_path):
+    row = _row(str(tmp_path))
+    entry, _ = fullsend.set_member(row["path"], "ws-7", "ws-7", True, wid=row["id"], joining=True)
+    other = row | {"id": "replacement"}
+    assert not fullsend.finish_join(other, entry)
+    assert not fullsend.finish_join(row, entry | {"generation": "old"})
+    ws_state.observe(other)
+    with pytest.raises(ValueError, match="identity changed"):
+        fullsend.finish_join(row, entry)
+    assert not ws_state.load(row["card"])["steward"] and not fullsend.is_member(row)
+    assert fullsend.remove_if_same(row["path"], entry)
+
+
+def test_first_enrollment_binds_steward_to_the_worktree_before_observe(gl_home, tmp_path):
+    row = _row(str(tmp_path))
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    assert dash.fullsend_op("on", row["card"])["steward"]
+    assert ws_state.load(row["card"])["id"] == row["id"]
+    with pytest.raises(ValueError, match="identity changed"):
+        ws_state.set_steward(row["card"], True, row=row | {"id": "other"})
+    assert fullsend.remove_if_same(row["path"], fullsend.entry(row))
+    assert not ws_state.load(row["card"])["steward"]
 
 
 def test_dash_op_refuses_a_workspace_not_in_the_scan(gl_home: Path, tmp_path: Path) -> None:
@@ -749,6 +877,377 @@ def test_a_ci_rerun_drops_an_automatic_fork_but_not_the_users(gl_home: Path, tmp
     with ws_state.lock():
         ws_state.save(card)
     assert did(judge=True) == "held" and s in ws_state.load("ws-7")["forks"]
+
+
+@pytest.fixture()
+def recovery(gl_home, tmp_path, monkeypatch):
+    """Run real scans of a single fixture row, card updates, decisions and actions. No live services."""
+    row = _row(str(tmp_path))
+    row["mr"].update(role="author", pipeline="failed", failed_jobs=[{"name": "unit", "stage": "test", "id": 101}])
+    (gl_home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": [row]}))
+    ws_state.observe(row)
+    assert dash.fullsend_op("on", "ws-7")["steward"]
+    launches = []
+    now = [int(time.time()) + 5]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: {"worktrees": []})
+    monkeypatch.setattr(greenlight, "run", lambda *a, **kw: pytest.fail("unexpected external call"))
+    monkeypatch.setattr(orchestrate, "live_worktree", lambda r, *a: {"comment": r["comment"], "branch": r["branch"], "agents": []})
+    monkeypatch.setattr(orchestrate, "current_mr_state", orchestrate.scanned_mr_state)
+    monkeypatch.setattr(orchestrate, "prompt_pick", lambda r: None)
+    monkeypatch.setattr(orchestrate, "brief", lambda r, card, handoff: handoff)
+    monkeypatch.setattr(orchestrate, "launch", lambda agent, wid, prompt, **kw: launches.append((agent, prompt)))
+    monkeypatch.setattr(decide, "_cache_get", lambda k: None)
+
+    def answer(state, qs, cfg):
+        # Ask the user on the three-way fork, auto-answer "dispatch again" on its two-way follow-up.
+        return {k: {"choice": list(q["options"])[i], "index": i, "confidence": .98, "provider": "haiku", "probs": {}}
+                for k, q in qs.items() for i in [2 if len(q["options"]) == 3 else 0]}
+
+    def tick(seconds=180):
+        now[0] += seconds
+        rows = [json.loads(json.dumps(row))]
+        greenlight.asking_holds(rows)
+        cards, _ = orchestrate.phase_cards(rows)
+        return orchestrate.act(rows, cards, orchestrate.plan_tick(rows, cards))
+
+    monkeypatch.setitem(decide.BACKENDS, "haiku", answer)
+    return row, launches, tick
+
+
+def test_unchanged_failure_stops_once_and_a_human_can_retry_once(recovery):
+    row, launches, tick = recovery
+    for i in range(31):
+        tick()
+        if i == 2:
+            c = ws_state.load(row["card"])
+            assert c["forks"][orchestrate.sig(row)]["provider"] == "auto"
+            c["dispatches"] = []  # the short dispatch journal may roll over between ticks
+            ws_state.save(c)
+    assert len(launches) == 2 and "try something else" in launches[1][1]
+    auto, question = decisions.load()
+    assert auto["answer_via"] == "auto" and decisions.is_open(question)
+    assert [*greenlight.pinged()] == [question["key"]]
+    with decisions.book() as recs:
+        decisions.settle(recs[-1], "dispatch again", "chat")
+    tick()
+    assert len(launches) == 3
+    tick()
+    assert len(decisions.load()) == 3 and decisions.is_open(decisions.load()[-1])
+    assert "3 attempts" in ws_state.load(row["card"])["forks"][orchestrate.sig(row)]["why"]
+    with decisions.book() as recs:
+        decisions.settle(recs[-1], "leave it", "chat")
+    tick()
+    tick()
+    assert len(launches) == 3 and len(decisions.load()) == 3
+
+
+def test_fresh_run_releases_automated_pause_but_not_a_human_hold(recovery):
+    row, launches, tick = recovery
+    for _ in range(4):
+        tick()
+    assert len(launches) == 2
+    row["mr"]["failed_jobs"][0]["id"] = 102
+    tick()  # the cross-run step threshold still requires fresh judgment
+    assert decisions.load()[-1]["answer_via"] == "auto"
+    tick()
+    assert len(launches) == 3 and not greenlight.pinged()
+    assert ws_state.load(row["card"])["fs_recovery"]["attempts"] == 1
+    tick()
+    assert decisions.is_open(decisions.load()[-1])
+    with decisions.book() as recs:
+        decisions.settle(recs[-1], "leave it", "inbox")
+    row["mr"]["failed_jobs"][0]["id"] = 103
+    tick()
+    assert len(launches) == 3
+    ws_state.reset_attempts(row["card"], step="ci_green")
+    assert "fs_recovery" not in ws_state.load(row["card"])
+
+
+def test_undo_before_launch_waits_for_the_corrected_answer(recovery):
+    row, launches, tick = recovery
+    tick()
+    tick()
+    card = ws_state.load(row["card"])
+    acts = orchestrate.plan_tick([row], {row["card"]: card})
+    assert acts[0]["verdict"]["provider"] == "auto"
+    undo = autonomy.undo(acts[0]["verdict"]["auto_id"])
+    orchestrate.act([row], {row["card"]: card}, acts)
+    tick()
+    assert len(launches) == 1
+    with decisions.book() as recs:
+        assert recs[-1]["id"] == undo["reasked_record"] and decisions.is_open(recs[-1])
+        decisions.settle(recs[-1], "leave it", "inbox")
+    row["mr"]["failed_jobs"][0]["id"] = 102
+    tick()
+    assert len(launches) == 1 and len(decisions.load()) == 2
+
+
+def test_undo_while_preparing_the_brief_cancels_the_launch(recovery, monkeypatch):
+    row, launches, tick = recovery
+    tick()
+    tick()
+    auto = ws_state.load(row["card"])["forks"][orchestrate.sig(row)]["auto_id"]
+    monkeypatch.setattr(orchestrate, "brief", lambda *a: autonomy.undo(auto) and "brief")
+    assert "authorization withdrawn" in tick()[0] and len(launches) == 1
+    assert not any(d.get("pending") for d in ws_state.load(row["card"])["dispatches"])
+    scanned = json.loads(json.dumps(row))
+    greenlight.asking_holds([scanned])
+    greenlight.close_stale([scanned])
+    assert scanned["next"]["owner"] == "me" and scanned["next"]["asked"] == f"@undo:{auto}"
+    assert decisions.is_open(decisions.load()[-1])
+
+
+def test_quota_refunds_one_human_retry_after_the_automatic_limit(recovery):
+    row, launches, tick = recovery
+    for _ in range(4):
+        tick()
+    assert len(launches) == 2
+    with decisions.book() as recs:
+        decisions.settle(recs[-1], "dispatch again", "chat")
+    tick()
+    assert len(launches) == 3
+    row["agent"].update(state="done", type=launches[-1][0])
+    row["next"].update(agent="codex", action="Fix CI [out of tokens: dispatch with codex]")
+    tick()
+    assert len(launches) == 4 and launches[-1][0] != launches[-2][0]
+    row["next"].update(action="Fix CI")
+    tick()
+    tick()
+    assert len(launches) == 4 and decisions.is_open(decisions.load()[-1])
+
+
+def test_quota_death_refunds_only_the_matching_attempt(recovery):
+    row, launches, tick = recovery
+    tick()
+    assert ws_state.load(row["card"])["fs_recovery"]["attempts"] == 1
+    row["agent"].update(state="done", type=launches[0][0])
+    row["next"].update(agent="codex", action=f"Fix CI [{launches[0][0]} out of tokens: dispatch with codex]")
+    tick()
+    card = ws_state.load(row["card"])
+    assert len(launches) == 2 and card["dispatches"][1]["quota"]
+    assert card["fs_recovery"]["attempts"] == 1
+    orchestrate.phase_cards([row])
+    assert ws_state.load(row["card"])["fs_recovery"]["attempts"] == 1
+
+
+def test_fresh_model_outage_retries_with_a_limit_and_only_asks_a_person_at_the_end(recovery, monkeypatch):
+    _, launches, tick = recovery
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
+    monkeypatch.setattr(orchestrate, "decide_choice", lambda *a, **kw: {"choice": "ask the user", "provider": "local"})
+    tick()
+    tick()
+    assert not decisions.load() and microtick.next_due() == time.time() + orchestrate.REJUDGE_EVERY
+    assert "few minutes" in tick(10)[0]
+    for _ in range(orchestrate.REJUDGE_TRIES - 1):
+        tick(orchestrate.REJUDGE_EVERY)
+    tick()
+    assert len(launches) == len(decisions.load()) == 1 and decisions.is_open(decisions.load()[0])
+
+
+def test_quota_holds_schedule_the_first_known_reset(recovery, monkeypatch):
+    row, launches, tick = recovery
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
+    earliest = time.time() + 1000
+    monkeypatch.setattr(orchestrate.harness, "split_capped",
+                        lambda order: ([], [("claude", None, earliest + 60), ("codex", None, earliest)]))
+    tick()
+    assert microtick.next_due() == earliest + 1
+    assert not launches and not ws_state.load(row["card"])["dispatches"]
+
+
+@pytest.mark.parametrize("lookup", ["agents", "mr", "links", "goal"])
+def test_transient_launch_read_gets_one_fresh_scan(recovery, monkeypatch, tmp_path, lookup):
+    row, launches, tick = recovery
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
+    marker = str(tmp_path / "lookup")
+    live = orchestrate.live_worktree
+    reads = []
+
+    def unavailable(*args, **kwargs):
+        reads.append(lookup)
+        if lookup == "goal" and len(reads) == 1:
+            return live(*args, **kwargs)  # the final check fails after a successful preflight
+        if lookup == "mr":
+            raise greenlight._cmd_error(marker, tool="gh", msg_class="network")
+        raise TimeoutError(marker)
+
+    with monkeypatch.context() as outage:
+        if lookup == "links":
+            outage.setattr(greenlight, "orca", unavailable)
+        elif lookup == "mr":
+            outage.setattr(orchestrate, "current_mr_state", unavailable)
+        else:
+            outage.setattr(orchestrate, "live_worktree", unavailable)
+        result = tick()
+    card = ws_state.load(row["card"])
+    assert reads and not launches and not card["dispatches"] and "fs_recovery" not in card
+    assert marker not in json.dumps([result, card])
+    due = time.time() + 60
+    assert microtick.next_due() == due
+
+    def retry(path, timeout):
+        assert path == str(tmp_path.resolve())
+        tick(60)
+        return 0
+
+    assert not microtick.run_due(now=due - 1, runner=retry)
+    drained = microtick.run_due(now=due, runner=retry)
+    assert [d["rc"] for d in drained] == [0] and len(launches) == 1
+    assert not microtick.run_due(now=due + 1, runner=retry)
+
+
+@pytest.fixture()
+def queued_tick(recovery, monkeypatch):
+    """Drain through the real tick CLI so its exit status controls queue acknowledgement."""
+    row, _, _ = recovery
+    gen = fullsend.generation(row)
+    clock = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
+    monkeypatch.setattr(orchestrate, "script", lambda *args: (0, ""))
+    monkeypatch.setattr(orchestrate, "phase_ci", lambda *args, **kwargs: {"ok": True})
+
+    def run(path, timeout, *, generation):
+        assert generation == gen
+        monkeypatch.setattr(sys, "argv", ["orchestrate.py", "tick", "--workspace", path, "--full-send-generation", generation])
+        with pytest.raises(SystemExit) as exit_info:
+            orchestrate.main()
+        return exit_info.value.code
+
+    monkeypatch.setattr(microtick, "run_tick", run)
+    fullsend.wake(row, joined=True)
+
+    def drain(seconds):
+        assert microtick.next_due() == time.time() + seconds
+        clock[0] += seconds
+        return [d["rc"] for d in microtick.run_due()]
+
+    return drain
+
+
+@pytest.mark.parametrize("lookup", ["agents", "links"])
+def test_preflight_outage_respects_recheck_limit(recovery, monkeypatch, queued_tick, lookup):
+    row, launches, tick = recovery
+    reads = []
+
+    def offline(*args, **kwargs):
+        reads.append(time.time())
+        raise ConnectionError
+
+    with monkeypatch.context() as outage:
+        if lookup == "links":
+            outage.setattr(greenlight, "orca", offline)
+        else:
+            outage.setattr(orchestrate, "live_worktree", offline)
+        assert queued_tick(0) == [0]
+        for _ in range(microtick.CHAIN_MAX):
+            assert queued_tick(60) == [0]
+        assert tick(0)[0].startswith("dispatch failed on ")  # scheduled scans still report the outage
+    assert set(reads) == {time.time() - 60 * i for i in range(microtick.CHAIN_MAX + 1)}
+    assert microtick.next_due() is None
+    assert not launches and not ws_state.load(row["card"])["dispatches"]
+    tick()  # the ordinary scheduled scan can still resume it
+    assert len(launches) == 1
+
+
+@pytest.mark.parametrize("stop", ["disabled", "revoked", "limit"])
+def test_failed_full_send_scan_keeps_generation_and_backoff(recovery, monkeypatch, queued_tick, stop):
+    row, launches, _ = recovery
+    scans = []
+    monkeypatch.setattr(orchestrate, "script", lambda *args: scans.append(args) or (1, ""))
+    assert queued_tick(0) == [1]
+    assert queued_tick(30) == [1]
+    if stop == "disabled":
+        monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: False)
+    elif stop == "revoked":
+        dash.fullsend_op("off", row["card"])
+    if stop == "limit":
+        assert queued_tick(60) == [1]
+        assert queued_tick(120) == [1]
+        assert len(scans) == microtick.MAX_FAILURES
+    else:
+        assert queued_tick(60) == [0]
+        assert len(scans) == 2
+    assert microtick.next_due() is None and not launches
+
+
+@pytest.mark.parametrize("reason", ["permission denied", "invalid agent", "rejected", "usage limit", "login expired"])
+def test_confirmed_refusal_clears_pending_without_copying_adapter_text(recovery, monkeypatch, reason):
+    row, launches, tick = recovery
+
+    def refuse(agent, *args, **kw):
+        launches.append(agent)
+        raise RuntimeError(f"orca agent launch: {reason} private-launch-path")
+
+    monkeypatch.setattr(orchestrate, "launch", refuse)
+    result = tick()
+    card = ws_state.load(row["card"])
+    assert launches and "dispatch failed" in result[0]
+    assert not card["dispatches"] and card["failed_approaches"]
+    assert "private-launch-path" not in json.dumps([result, card])
+
+
+def test_quota_fallback_recheck_keeps_private_path_out_of_card(recovery, monkeypatch):
+    row, launches, tick = recovery
+
+    def unavailable(*args, **kw):
+        raise TimeoutError("private-recheck-path")
+
+    def limited(agent, *args, **kw):
+        launches.append(agent)
+        monkeypatch.setattr(orchestrate, "live_worktree", unavailable)
+        raise RuntimeError("usage limit reached")
+
+    monkeypatch.setattr(orchestrate, "launch", limited)
+    result = tick()
+    card = ws_state.load(row["card"])
+    assert launches == ["claude"] and "could not recheck workspace" in result[0]
+    assert result[0].startswith("dispatch failed on ")
+    assert not card["dispatches"] and "private-recheck-path" not in json.dumps([result, card])
+
+
+def test_ambiguous_launch_stays_pending_and_never_falls_through(recovery, monkeypatch):
+    row, launches, tick = recovery
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
+
+    def timeout(a, *args, **kw):
+        launches.append(a)
+        raise TimeoutError("orca agent launch: timed out in private-launch-path")
+
+    monkeypatch.setattr(orchestrate, "launch", timeout)
+    result = tick()
+    assert "dispatch failed" in result[0]
+    assert launches == ["claude"]
+    assert microtick.next_due() == time.time() + 120
+    card = ws_state.load(row["card"])
+    assert "private-launch-path" not in json.dumps([result, card])
+    assert card["dispatches"][0]["pending"] and "fs_recovery" not in card
+    assert "may still be starting" in tick(30)[0]
+    tick()
+    tick()
+    assert launches == ["claude"] and decisions.is_open(decisions.load()[0])
+
+
+@pytest.mark.parametrize("error", [OSError("read failed"), TimeoutError("timed out")])
+def test_brief_error_precedes_launch_and_does_not_leave_a_pending_worker(recovery, monkeypatch, error):
+    row, launches, tick = recovery
+    with monkeypatch.context() as mp:
+        mp.setattr(orchestrate, "brief", lambda *a: (_ for _ in ()).throw(error))
+        assert "could not prepare the brief" in tick()[0]
+    assert not launches and not ws_state.load(row["card"])["dispatches"]
+    tick()
+    assert len(launches) == 1
+
+
+def test_revoke_and_rejoin_invalidates_a_planned_launch(recovery):
+    row, launches, _ = recovery
+    acts = orchestrate.plan_tick([row], {})
+    dash.fullsend_op("off", row["card"])
+    dash.fullsend_op("on", row["card"])
+    assert "handoff changed" in orchestrate.act([row], {}, acts)[0]
+    assert not launches
 
 
 def test_a_members_fix_brief_runs_unattended(gl_home: Path, tmp_path: Path) -> None:
