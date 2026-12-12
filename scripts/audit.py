@@ -454,8 +454,11 @@ def test_signals(diff):
         if line.startswith("-") and ASSERT_RE.search(line):
             rm += 1
         elif line.startswith("+"):
-            add += bool(ASSERT_RE.search(line))
-            if WEAK_RE.search(line):
+            assertion = ASSERT_RE.search(line)
+            add += bool(assertion)
+            # An expected string is data. Still flag a directive or call elsewhere on the same line.
+            signal = re.sub(r"""(?:==|!=)\s*(["'])skip\1""", "", line) if assertion else line
+            if WEAK_RE.search(signal):
                 skips.append(f"{f}: {line[1:].strip()[:100]}")
     if not (rm or add or skips):
         return ""

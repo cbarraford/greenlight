@@ -373,6 +373,11 @@ weak = """diff --git a/tests/test_x.py b/tests/test_x.py
 sig = audit.test_signals(weak)
 assert sig.startswith("Test files: 2 assertion lines removed, 1 added.") and 'tests/test_x.py: @unittest.skip("flaky")' in sig, sig
 assert audit.test_signals(DIFF) == ""
+# A scheduler action is the expected result. A real decorator or call still matters, even on a line with a comparison.
+outcome = skip_diff.partition("+@")[0] + '+    assert act["do"] == "skip"\n'
+assert audit.test_signals(outcome) == "Test files: 0 assertion lines removed, 1 added."
+assert "Skip/only added:" in audit.test_signals(outcome + skip_diff)
+assert "Skip/only added:" in audit.test_signals(outcome.rstrip() + ' or pytest.skip("unavailable")\n')
 gone = "diff --git a/tests/test_y.py b/tests/test_y.py\ndeleted file mode 100644\n--- a/tests/test_y.py\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-def test_y():\n-    assert y()\n"
 assert audit.test_signals(gone) == "Test files: 1 assertion lines removed, 0 added."  # deleting the whole test file counts
 sql = "diff --git a/tests/q.sql b/tests/q.sql\n--- a/tests/q.sql\n+++ b/tests/q.sql\n@@ -1,2 +1,1 @@\n--- assert rows\n-select 1;\n"
