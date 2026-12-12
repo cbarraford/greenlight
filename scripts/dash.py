@@ -1912,7 +1912,10 @@ def tree_diff(path, mode):
             patch_len += len(chunk)
     patch = "".join(patch_parts)
     renamed = lambda f: re.sub(r"\{[^{}]* => ([^{}]*)\}", r"\1", f).split(" => ")[-1].replace("//", "/")  # numstat's dir/{old => new}  # noqa: E731
-    return {"mode": mode, "base": label, "head": head, "files": files, "status": [kind.get(f) or kind.get(renamed(f), "M") for f, _, _ in files], "patch": patch[:DIFF_CAP], "cut": len(patch) > DIFF_CAP}
+    # The label alone misses a moving merge base. Include the full patch before display truncation.
+    identity = json.dumps([mode, base, label, head, files, ns_out, patch]).encode()
+    comparison = mode + ":" + hashlib.sha256(identity).hexdigest()
+    return {"comparison": comparison, "mode": mode, "base": label, "head": head, "files": files, "status": [kind.get(f) or kind.get(renamed(f), "M") for f, _, _ in files], "patch": patch[:DIFF_CAP], "cut": len(patch) > DIFF_CAP}
 
 
 FEEDBACK_MAX = 8000  # chars of review notes: a message, not a document
@@ -1938,6 +1941,16 @@ def _notes_build(w, ag):
             ws_state.record_activity(row.get("card") or row["name"], ws_state.started_line("notes", agent, "notes"),
                                      kind="attempt", step="verified", sha=(row.get("mr") or {}).get("sha") or "",
                                      agent=agent, role="build")
+
+
+def review_feedback(path, text, comparison):
+    """Center sends the comparison returned by tree_diff. Older Basement clients send plain feedback."""
+    mode = comparison.partition(":")[0]
+    if mode not in ("head", "branch") or tree_diff(path, mode).get("comparison") != comparison:
+        return {"error": "The diff changed. Review the current lines before sending", "stale": True}
+    if len(text) > FEEDBACK_MAX:
+        return {"error": "Send fewer than 8,000 characters at a time"}
+    return feedback(path, text)
 
 
 def feedback(path, text):
@@ -4420,7 +4433,8 @@ def _cli_tree(a):
         "attempt": lambda: tree_attempt(arg, sys.stdin.read(2048)),
         "reset-attempts": lambda: tree_reset_attempts(arg),
         "preview": lambda: tree_preview(arg, sys.stdin.read(4096)),
-        "feedback": lambda: feedback(arg, sys.stdin.read(FEEDBACK_MAX * 2)),
+        "feedback": lambda: (review_feedback(arg, sys.stdin.read(FEEDBACK_MAX + 1), a[3]) if len(a) == 4
+                             else feedback(arg, sys.stdin.read(FEEDBACK_MAX * 2))),
         "hold": lambda: tree_hold(arg, sys.stdin.read(8).strip() == "on"),
         "cfg": lambda: tree_cfg(arg, sys.stdin.read(8193)),
     }

@@ -82,9 +82,15 @@ const GLDiff = (() => {
     css();
     const notes = opts.notes || [], who = opts.who || (() => "the agent"), files = parse(o), vkey = `${opts.ws || ""}@${o.head || ""}:${o.mode || ""}`;
     let viewed = viewedLoad(vkey), layout = get(PREF.layout) === "split" ? "split" : "unified", collapse = get(PREF.collapse) !== "0", last = null;
-    const st = {top: 0, nav: 0, open: new Set()};  // st.open: viewed files opened again by hand
+    let position = opts.position, moving = null;
+    const st = {top: 0, nav: position?.nav || 0, open: new Set(position?.open || [])};
+    if (position?.file) st.open.add(position.file);
+    const stale = n => n.comparison !== opts.comparison;
+    const needsReview = () => notes.some(stale);
+    const drafts = el("div", "drafts");
+
     const root = el("div", "gldiff" + (opts.page ? " page" : "")), bar = el("div", "dtb"), body = el("div", "dfb"), nav = el("nav"), view = el("section", "dfv");
-    nav.setAttribute("aria-label", "Changed files"); view.setAttribute("aria-label", "Changes"); body.append(nav, view); root.append(bar, body);
+    nav.setAttribute("aria-label", "Changed files"); view.setAttribute("aria-label", "Changes"); body.append(nav, view); root.append(bar, drafts, body);
     view.addEventListener("scroll", () => { st.top = view.scrollTop }); nav.addEventListener("scroll", () => { st.nav = nav.scrollTop });
     const isViewed = f => viewed[f.path] === f.hash;
     const nn = new Map(), heads = new Map(), fileRecs = new Map();
@@ -101,13 +107,14 @@ const GLDiff = (() => {
     const count = () => {
       let k = 0, v = 0; const perFile = new Map();
       for (const n of notes) {
+        if (stale(n)) continue;
         if (String(n.text || "").trim()) k++;
         perFile.set(n.f, (perFile.get(n.f) || 0) + 1);
       }
       for (const f of files) if (isViewed(f)) v++;
       nn.forEach((x, p) => { const m = perFile.get(p) || 0; x.textContent = m || ""; x.hidden = !m });
       badge.textContent = `${v} / ${files.length} viewed`; badge.classList.toggle("all", !!files.length && v === files.length);
-      opts.onChange?.(k);
+      opts.onChange?.(k, needsReview());
       return k;
     };
     const noteBox = (r, n) => {
@@ -118,26 +125,50 @@ const GLDiff = (() => {
       ta.onkeydown = e => { if (e.key === "Escape" && !ta.value.trim()) { e.stopPropagation(); x.click() } };
       const x = btn("lite", "Remove", () => {
         const i = notes.indexOf(n); if (i >= 0) notes.splice(i, 1);
+        if (moving === n) moving = null;
         box.remove(); root.querySelectorAll(".dl.sel").forEach(e => e.classList.remove("sel"));
-        notes.forEach(m => { if (m.end != null) mark(m) }); count();
+        notes.forEach(m => { if (!stale(m) && m.end != null) mark(m) }); count();
       });
-      col.append(lb, ta); box.append(col, x); (r.closest(".dl2") || r).after(box); return ta;
+      col.append(lb, ta); box.append(col, x);
+      if (r) (r.closest(".dl2") || r).after(box);
+      else {
+        lb.textContent = `Diff changed · ${ref(n)} needs a new line`;
+        box.append(btn("btn sm", moving === n ? "Cancel" : "Re-anchor", () => {
+          moving = moving === n ? null : n;
+          showDrafts();
+        }));
+        if (moving === n) lb.textContent = `Click a line in the diff to move the note from ${ref(n)}`;
+        lb.prepend(ico("alert", 14));
+        drafts.append(box);
+      }
+      return ta;
     };
+    function showDrafts(){
+      drafts.replaceChildren();
+      for (const n of notes) if (stale(n)) noteBox(null, n);
+    }
     const rowOf = (f, side, n) => rows.get(`${f}|${side}|${n}`);
     // a click on a line opens (or focuses) its note; shift-click another line of the same file and side: one note on the range
     const pick = (e, f, side, at) => {
       const r = rowOf(f, side, at);
       if (!r) return;
+      if (moving) {
+        // A pending send owns the original note. Even identical text at a new anchor is a new draft.
+        const n = {f, side, at, text: moving.text, comparison: opts.comparison};
+        notes[notes.indexOf(moving)] = n;
+        moving = last = null;
+        showDrafts(); noteBox(r, n).focus(); count(); return;
+      }
       if (e.shiftKey && last && last.f === f && last.side === side && last.at !== at) {
-        const lo = Math.min(last.at, at), hi = Math.max(last.at, at), n = {f, at: lo, end: hi, side, text: ""};
-        const was = notes.find(x => x.f === f && x.side === side && x.at === last.at && x.end == null && !String(x.text || "").trim());  // the click that started the range: its empty note becomes the range's
+        const lo = Math.min(last.at, at), hi = Math.max(last.at, at), n = {f, at: lo, end: hi, side, text: "", comparison: opts.comparison};
+        const was = notes.find(x => !stale(x) && x.f === f && x.side === side && x.at === last.at && x.end == null && !String(x.text || "").trim());  // the click that started the range: its empty note becomes the range's
         if (was) { notes.splice(notes.indexOf(was), 1); root.querySelector(`.dn[data-note="${was.id}"]`)?.remove() }
         notes.push(n); last = null; mark(n); noteBox(rowOf(f, side, hi) || r, n).focus(); count(); return;
       }
       last = {f, side, at};
-      const open = notes.find(n => n.f === f && n.side === side && (n.end ?? n.at) === at);
+      const open = notes.find(n => !stale(n) && n.f === f && n.side === side && (n.end ?? n.at) === at);
       if (open) { const ta = root.querySelector(`.dn[data-note="${open.id}"] textarea`); if (ta) return ta.focus() }
-      const n = {f, at, side, text: ""}; notes.push(n); noteBox(r, n).focus(); count();
+      const n = {f, at, side, text: "", comparison: opts.comparison}; notes.push(n); noteBox(r, n).focus(); count();
     };
     view.addEventListener("click", e => {
       const r = e.target.closest?.(".dl[data-at]"); if (!r) return;
@@ -165,7 +196,7 @@ const GLDiff = (() => {
       return r;
     };
     const attachFileNotes = f => {
-      for (const n of notes) if (n.f === f.path) {
+      for (const n of notes) if (!stale(n) && n.f === f.path) {
         const r = rowOf(n.f, n.side || "new", n.end ?? n.at);
         if (r) { if (n.end != null) mark(n); noteBox(r, n) }
       }
@@ -305,7 +336,38 @@ const GLDiff = (() => {
       }
     }
     for (const n of notes) n.side ||= "new";
+    showDrafts();
     draw();
+    function remember(){
+      if (!view.isConnected) return;
+      st.top = view.scrollTop; st.nav = nav.scrollTop;
+      const top = view.getBoundingClientRect().top;
+      for (const {f, sec, hd} of fileRecs.values()) {
+        if (sec.getBoundingClientRect().bottom <= top + 1) continue;
+        const edge = top + hd.offsetHeight;
+        const row = Array.from(sec.querySelectorAll(".dl[data-at]")).find(r => r.getBoundingClientRect().bottom > edge);
+        return {file: f.path, open: [...st.open], nav: st.nav, line: row?.dataset.at, side: row?.dataset.s,
+          offset: (row || sec).getBoundingClientRect().top - top};
+      }
+    }
+    function reattach(){
+      if (!view.isConnected) return;
+      if (position) {
+        const {file, line, side, offset} = position;
+        position = null;  // restore once, before any click or scroll can supersede it
+        const rec = fileRecs.get(file);
+        if (rec) {
+          for (const r of fileRecs.values()) {
+            if (r.chev.getAttribute("aria-expanded") === "true") fillFileBody(r);
+            if (r === rec) break;
+          }
+          const row = rowOf(file, side || "new", line);
+          st.top = view.scrollTop + (row || rec.sec).getBoundingClientRect().top - view.getBoundingClientRect().top
+            - (offset ?? (row ? rec.hd.offsetHeight : 0));
+        }
+      }
+      view.scrollTop = st.top; nav.scrollTop = st.nav;
+    }
     return {
       el: root, notes, count, files,
       payload: () => payload(notes, o),
@@ -315,13 +377,25 @@ const GLDiff = (() => {
         root.querySelectorAll(".dl.sel").forEach(e => e.classList.remove("sel"));
         count();
       },
-      reattach(){ view.scrollTop = st.top; nav.scrollTop = st.nav },  // a page re-render moves the node: its scroll comes back
+      remember, reattach, needsReview,
+      refreshNotes(){
+        if (!notes.includes(moving)) moving = null;
+        root.querySelectorAll(".dn").forEach(e => e.remove());
+        root.querySelectorAll(".dl.sel").forEach(e => e.classList.remove("sel"));
+        showDrafts(); files.forEach(attachFileNotes); count();
+      },
       set layout(m){ const next = m === "split" ? "split" : "unified"; if (layout === next) return; layout = next; set(PREF.layout, layout); draw() },
     };
   }
   /* tokens only (brand/DESIGN.md §10.16: code on bg.sunken, diff.add / diff.remove, hunk heads label fg.muted) */
   const CSS = `
 .gldiff{display:flex;flex-direction:column;min-height:0;min-width:0;color:var(--ds-fg-default)}
+.gldiff .drafts{max-height:35%;overflow:auto}
+.gldiff .drafts .dn{margin-inline:var(--ds-space-12);overflow-wrap:anywhere}
+.gldiff .drafts .dn>div,.gldiff .drafts textarea{min-width:0}
+.gldiff .drafts .dn .lb{display:flex;align-items:center;gap:var(--ds-space-4);color:var(--ds-fg-default)}
+.gldiff .drafts .lb svg{flex:none;color:var(--ds-yellow-11)}
+.gldiff .drafts .dn button.lite{color:var(--ds-fg-muted)}
 .gldiff .dtb{display:flex;align-items:center;gap:var(--ds-space-8);padding:var(--ds-space-8) var(--ds-space-12);box-shadow:inset 0 -1px 0 var(--ds-border-subtle)}
 .gldiff .dtb .gap{flex:1}
 .gldiff .seg{display:inline-flex;padding:var(--ds-space-2);gap:var(--ds-space-2);border-radius:var(--ds-radius-sm);background:var(--ds-element-rest)}

@@ -909,6 +909,25 @@ test("the app's order at ready (trees, a Basement button's worktree, then the la
   assert.equal((await posts(odd, "open")).length, 1, "a first shell, not an empty window");
   assert.deepEqual([fresh._errs, odd._errs], [[], []]); await fresh.close(); await odd.close();
 });
+test("Center reuses an open session and falls back to its workspace when a named agent is gone", async page => {
+  await page.evaluate(t => term.workspaces({trees: t.trees.map(w => ({...w, agentSessions: []}))}), TREES);
+  await page.evaluate(() => term.ws("/w/review"));
+  const session = (await posts(page, "open")).pop().session, count = (await posts(page, "open")).length;
+  await page.evaluate(session => term.ws("/w/review", {session}), session);
+  assert.ok(await page.isHidden("#toast"));
+  await page.evaluate(() => term.ws("/w/review", {session: "mc-aaaaaaaa"}));
+  assert.equal((await posts(page, "open")).length, count);
+  assert.equal(await page.evaluate(() => cur.focus.session), session);
+  assert.match(await page.innerText("#toast"), /Continue in review/);
+  await page.evaluate(t => {
+    term.workspaces(t);
+    term.ws("/w/review", {session: "mc-bbbbbbbb"});
+  }, TREES);
+  const attached = (await posts(page, "open")).pop();
+  assert.equal(attached.session, "mc-bbbbbbbb");
+  await page.evaluate(id => term.feed(id, btoa("\x1b]6973;greenlight-fresh\x07")), attached.id);
+  assert.match(await page.innerText("#toast"), /new shell in review/);
+});
 test("Chief's console opens the live agent session by name or worktree, ahead of a plain tab", async page => {
   await page.evaluate(t => term.workspaces(t), {trees: TREES.trees.map(w => w.path === "/w/review"
     ? {...w, resume: {harness: "claude", session: "mc-1a2b3c4d"}} : w)});

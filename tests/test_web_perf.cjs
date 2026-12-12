@@ -158,7 +158,7 @@ test("diff.js: chunked large diff paints immediately, nav jumps render on demand
     for (let j = 1; j <= 40; j++) patchParts.push(`+const v_${i}_${j} = ${j};`);
   }
   const bigDiff = { op: "diff", path: "/w/big-diff", mode: "branch", base: "main", head: "b".repeat(40), cut: false, files, status, patch: patchParts.join("\n") + "\n" };
-  await page.evaluate(d => mc.tree(d), bigDiff);
+  await page.evaluate(d => mc.tree({...d, req: window.__posts.filter(m => m.op === "diff").pop().req}), bigDiff);
 
   // All 12 file sections and nav buttons exist immediately.
   assert.equal(await page.locator("#main .gldiff .dff").count(), 12);

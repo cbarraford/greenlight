@@ -13,7 +13,7 @@ const PATCH = [
   "@@ -1,4 +1,5 @@", " keep", "-old one", "-old two", "+new one", "+new <img src=x onerror=alert(1)>", "+new three", " tail",
   "diff --git a/docs/b.md b/docs/b.md", "new file", "@@ -0,0 +1,2 @@", "+# B", "+text",
 ].join("\n") + "\n";
-const DIFF = {op: "diff", path: "/w/feat-x", mode: "branch", base: "main", head: "a".repeat(40), cut: false,
+const DIFF = {comparison: "branch:fixture", op: "diff", path: "/w/feat-x", mode: "branch", base: "main", head: "a".repeat(40), cut: false,
   files: [["src/a.py", "3", "2"], ["docs/b.md", "2", "0"], ["img.png", "-", "-"]], status: ["M", "A", "A"], patch: PATCH};
 const puck = (name, o = {}) => ({name, path: "/w/" + name, project: "acme/widgets", goal: "Ship the feature", goal_live: "Ship the feature", state: "raised", why: "",
   progress: 0, steps: [], step_index: 0, step: "merge", owner: "me", hidden: false, action: "", changed: null, steward: false,
@@ -39,11 +39,16 @@ async function boot(browser, store = {}){
 }
 const posts = (page, cmd) => page.evaluate(c => window.__posts.filter(m => m.cmd === c), cmd);
 const lastPost = async (page, cmd) => (await posts(page, cmd)).pop();
+async function reply(page, o, req){
+  req ??= (await lastPost(page, "tree")).req;
+  assert.ok(Number.isInteger(req));
+  await page.evaluate(o => window.mc.tree(o), {...o, req});
+}
 async function openDiff(page, name = "feat-x", o = DIFF){
   await page.evaluate(n => openPage(n), name);
   await page.click("#wp-tab-diff");
-  assert.deepEqual(await lastPost(page, "tree"), {cmd: "tree", op: "diff", path: "/w/" + name, text: o.mode});
-  await page.evaluate(o => window.mc.tree(o), {...o, path: "/w/" + name});
+  assert.deepEqual(await lastPost(page, "tree"), {cmd: "tree", op: "diff", req: (await lastPost(page, "tree")).req, host: "", path: "/w/" + name, text: o.mode});
+  await reply(page, {...o, path: "/w/" + name});
   await page.waitForSelector("#main .gldiff .dfv");
 }
 
@@ -71,7 +76,7 @@ test("Diff tab: unified by default, patch text stays text, +/− glyphs kept; Sp
   assert.equal(await page.$$eval("#main .dff:first-child .dl2", rs => rs.length), 5, "5 side-by-side rows");
   assert.deepEqual(await page.$$eval("#main .dff:first-child .dl2", rs => [...rs[3].children].map(r => r.className)), ["dl nil", "dl ad"], "an unpaired addition has an empty left side");
   assert.equal(await page.evaluate(() => localStorage.getItem("gl.diff.layout")), "split");
-  await page.evaluate(() => openPage("feat-x")); await page.click("#wp-tab-diff"); await page.evaluate(o => window.mc.tree(o), DIFF);
+  await page.evaluate(() => openPage("feat-x")); await page.click("#wp-tab-diff"); await reply(page, DIFF);
   assert.ok(await page.$("#main .gldiff.split .dl2"), "reopened in Split");
   assert.equal(await page.$eval("#main .gldiff .seg button[data-layout=split]", b => b.getAttribute("aria-checked")), "true");
   await page.click("#main .gldiff .seg button[data-layout=unified]");
@@ -94,11 +99,11 @@ test("viewed files: a checkbox per file, an X / Y badge, folded away and kept pe
   await page.evaluate(() => closePage()); await openDiff(page);
   assert.equal(await page.$eval("#main .dvw", e => e.textContent), "1 / 3 viewed");
   assert.equal(await page.$eval("#main .dff:first-child .dvc input", c => c.checked), true);
-  await page.evaluate(o => { ui.page.diff.mode = o.mode; window.mc.tree(o) }, {...DIFF, head: "b".repeat(40)});
+  await page.click("[aria-label='Reload the diff']"); await reply(page, {...DIFF, head: "b".repeat(40)});
   assert.equal(await page.$eval("#main .dvw", e => e.textContent), "0 / 3 viewed", "a new HEAD starts over");
-  await page.evaluate(o => window.mc.tree(o), {...DIFF, patch: DIFF.patch.replace("+new three", "+new four")});
+  await page.click("[aria-label='Reload the diff']"); await reply(page, {...DIFF, patch: DIFF.patch.replace("+new three", "+new four")});
   assert.equal(await page.$eval("#main .dvw", e => e.textContent), "0 / 3 viewed", "its patch changed since: not viewed");
-  await page.evaluate(o => window.mc.tree(o), DIFF);
+  await page.click("[aria-label='Reload the diff']"); await reply(page, DIFF);
   for (const i of [1, 2, 3]) if (!(await page.$eval(`#main .dff:nth-child(${i}) .dvc input`, c => c.checked))) await page.check(`#main .dff:nth-child(${i}) .dvc input`);
   assert.equal(await page.$eval("#main .dvw", e => e.textContent), "3 / 3 viewed");
   assert.ok(await page.$("#main .dvw.all"));
@@ -129,12 +134,12 @@ test("line notes: a click opens a note, shift-click makes a range, a removed lin
   assert.equal(fb.op, "feedback"); assert.equal(fb.path, "/w/feat-x");
   assert.equal(fb.text, "Notes on the diff (this branch vs main):\n- src/a.py:2: rename this\n- src/a.py:3-4: split these\n- src/a.py:2 (removed): why drop it?");
   assert.equal(await page.$eval("#wp-dsend", b => b.textContent), "Sending…");
-  await page.evaluate(() => window.mc.tree({op: "feedback", path: "/w/feat-x", error: "there's unsent text in that agent's input box"}));
+  await reply(page, {op: "feedback", path: "/w/feat-x", error: "there's unsent text in that agent's input box"});
   assert.equal(await page.$$eval("#main .dn", ns => ns.length), 3, "a failed send keeps the notes");
   assert.match(await page.textContent(".toast"), /The notes didn't send/);
   await page.click(".toast .btn.x");  // a success never covers an error showing
   await page.click("#wp-dsend");
-  await page.evaluate(() => window.mc.tree({op: "feedback", path: "/w/feat-x", ok: true, via: "pane", notes: 3}));
+  await reply(page, {op: "feedback", path: "/w/feat-x", ok: true, via: "pane", notes: 3});
   assert.equal(await page.$$eval("#main .dn", ns => ns.length), 0, "sent: the notes go");
   assert.match(await page.textContent(".toast"), /Sent your notes to feat-x's agent/);
 });
@@ -144,7 +149,7 @@ test("an idle agent: the hint says one starts with the notes; a waiting agent bl
   await page.click("#main .dl.ad >> nth=0"); await page.fill("#main .dn textarea", "x");
   assert.equal(await page.$eval("#wp-dhint", e => e.textContent), "Starts Codex in this workspace with them");
   await page.click("#wp-dsend");
-  await page.evaluate(() => window.mc.tree({op: "feedback", path: "/w/draft-y", ok: true, via: "launch", agent: "codex", notes: 1}));
+  await reply(page, {op: "feedback", path: "/w/draft-y", ok: true, via: "launch", agent: "codex", notes: 1});
   assert.match(await page.textContent(".toast"), /Started an agent in draft-y with your notes/);
   await openDiff(page, "deploy-z", {...DIFF, mode: "branch"});
   await page.click("#main .dl.ad >> nth=0"); await page.fill("#main .dn textarea", "y");
@@ -155,15 +160,15 @@ test("an idle agent: the hint says one starts with the notes; a waiting agent bl
 test("compare mode, errors and big diffs: Uncommitted re-asks; an error offers Retry; a cut diff offers Open in editor", async page => {
   await openDiff(page);
   await page.click("#main .wdiff .seg button:has-text('Uncommitted')");
-  assert.deepEqual(await lastPost(page, "tree"), {cmd: "tree", op: "diff", path: "/w/feat-x", text: "head"});
+  assert.deepEqual(await lastPost(page, "tree"), {cmd: "tree", op: "diff", req: (await lastPost(page, "tree")).req, host: "", path: "/w/feat-x", text: "head"});
   assert.ok(await page.$("#main .wdload"), "loading");
-  await page.evaluate(o => window.mc.tree(o), {...DIFF, mode: "branch"});  // a late answer for the old mode is dropped
+  await reply(page, {...DIFF, mode: "branch"});  // a late answer for the old mode is dropped
   assert.ok(await page.$("#main .wdload"));
-  await page.evaluate(() => window.mc.tree({op: "diff", path: "/w/feat-x", mode: "head", error: "not a git checkout"}));
+  await reply(page, {op: "diff", path: "/w/feat-x", mode: "head", error: "not a git checkout"});
   assert.match(await page.textContent("#main .wdload.err"), /not a git checkout/);
   await page.click("#main .wdload.err button:has-text('Retry')");
-  assert.deepEqual(await lastPost(page, "tree"), {cmd: "tree", op: "diff", path: "/w/feat-x", text: "head"});
-  await page.evaluate(o => window.mc.tree(o), {...DIFF, mode: "head", cut: true, files: [], status: [], patch: ""});
+  assert.deepEqual(await lastPost(page, "tree"), {cmd: "tree", op: "diff", req: (await lastPost(page, "tree")).req, host: "", path: "/w/feat-x", text: "head"});
+  await reply(page, {...DIFF, mode: "head", cut: true, files: [], status: [], patch: ""});
   assert.match(await page.textContent("#main .dcut.big"), /The rest is cut \(over 300 KB\)/);
   await page.click("#main .dcut.big button:has-text('Open in editor')");
   assert.deepEqual(await lastPost(page, "edit"), {cmd: "edit", path: "/w/feat-x"});
@@ -258,8 +263,8 @@ test("Delete: tree info first, its risks listed, Delete anyway forces with the t
   assert.match(await page.textContent("#main .wdel"), /a\.py, b\.py/);
   assert.match(await page.textContent("#main .wdel"), /make down/);
   await page.click("#wp-delyes");
-  assert.deepEqual(await lastPost(page, "tree"), {cmd: "tree", op: "rm", path: "/w/feat-x", force: true, text: "make down"});
-  await page.evaluate(() => window.mc.tree({op: "rm", path: "/w/feat-x", error: "worktree is locked"}));
+  assert.deepEqual(await lastPost(page, "tree"), {cmd: "tree", op: "rm", req: (await lastPost(page, "tree")).req, host: "", path: "/w/feat-x", force: true, text: "make down"});
+  await reply(page, {op: "rm", path: "/w/feat-x", error: "worktree is locked"});
   assert.match(await page.textContent(".toast"), /Couldn't delete feat-x/);
   assert.equal(await page.$eval("#wp-delyes", b => b.disabled), false, "it can try again");
   await page.click(".toast .btn.x");
@@ -271,12 +276,12 @@ test("Delete: tree info first, its risks listed, Delete anyway forces with the t
   assert.match(await page.textContent("#main .wdel"), /Clean and pushed: nothing is lost/);
   assert.equal(await page.$eval("#wp-delyes", b => b.textContent), "Delete");
   await page.click("#wp-delyes");
-  assert.deepEqual(await lastPost(page, "tree"), {cmd: "tree", op: "rm", path: "/w/feat-x"});
-  await page.evaluate(() => window.mc.tree({op: "rm", path: "/w/feat-x", risks: ["it's pinned"]}));
+  assert.deepEqual(await lastPost(page, "tree"), {cmd: "tree", op: "rm", req: (await lastPost(page, "tree")).req, host: "", path: "/w/feat-x"});
+  await reply(page, {op: "rm", path: "/w/feat-x", risks: ["it's pinned"]});
   assert.deepEqual(await page.$$eval("#main .wdel .lost b", bs => bs.map(b => b.textContent)), ["It's pinned"]);
   await page.click("#wp-delyes");
-  assert.deepEqual(await lastPost(page, "tree"), {cmd: "tree", op: "rm", path: "/w/feat-x", force: true});
-  await page.evaluate(() => window.mc.tree({op: "rm", path: "/w/feat-x", ok: true}));
+  assert.deepEqual(await lastPost(page, "tree"), {cmd: "tree", op: "rm", req: (await lastPost(page, "tree")).req, host: "", path: "/w/feat-x", force: true});
+  await reply(page, {op: "rm", path: "/w/feat-x", ok: true});
   assert.equal(await page.evaluate(() => ui.page), null, "the page closes");
   assert.match(await page.textContent(".toast"), /Deleted feat-x/);
 });
@@ -286,7 +291,7 @@ test("replies for another workspace's page don't land on this one; dark mode ren
   await page.evaluate(() => window.mc.tree({op: "goal", path: "/w/other", ok: true}));
   await page.evaluate(() => window.mc.tree({op: "info", path: "/w/other", dirty: 1}));
   assert.equal(await page.$("#main .wdel"), null);
-  await page.evaluate(() => window.mc.tree({op: "diff", path: "/w/other", mode: "branch", files: [], patch: ""}));
+  await reply(page, {op: "diff", path: "/w/other", mode: "branch", files: [], patch: ""});
   assert.equal(await page.$$eval("#main .dff", s => s.length), 3, "still feat-x's diff");
   await page.emulateMedia({colorScheme: "dark"});
   const bg = await page.$eval("#main .dl.ad", e => getComputedStyle(e).backgroundColor), fg = await page.$eval("#main .dl.ad", e => getComputedStyle(e).color);
@@ -307,6 +312,8 @@ test("edge cases: renamed files don't duplicate, split context notes survive lay
 
   // split mode: clicking a context line on the left side anchors as normal line (not removed) and survives switching to Unified
   await openDiff(page, "feat-x", DIFF);
+  assert.equal(await page.inputValue(".drafts textarea"), "check rename");
+  await page.click(".drafts button:has-text('Remove')");
   await page.click("#main .gldiff .seg button[data-layout=split]");
   await page.click("#main .dff:first-child .dl2 >> nth=0 >> .dl >> nth=0");  // left side of context line 1
   await page.fill("#main .dn textarea", "context note");
@@ -345,6 +352,137 @@ test("edge cases: renamed files don't duplicate, split context notes survive lay
   await page.click("#wp-del");
   assert.equal(await page.$("#main .wdel"), null, "bad path refuses Delete instead of hanging");
   assert.match(await page.textContent(".toast"), /Couldn't delete deploy-z/);
+});
+
+test("a note moved twice during a send is a new draft even on the original comparison", async page => {
+  await openDiff(page);
+  await page.click(".dl.ad >> nth=0");
+  await page.fill(".dn textarea", "same text");
+  await page.click("#wp-dsend");
+  const batch = await lastPost(page, "tree");
+  for (const diff of [{...DIFF, comparison: "branch:second"}, DIFF]) {
+    await page.click("#wp-tab-overview");
+    await page.click("#wp-tab-diff");
+    await reply(page, diff);
+    await page.click(".drafts button:has-text('Re-anchor')");
+    await page.click(".dl.ad >> nth=1");
+  }
+  await page.evaluate(() => mc.openPage("deploy-z"));
+  await reply(page, {op: "feedback", path: DIFF.path, ok: true}, batch.req);
+  assert.match(await page.textContent(".toast"), /feat-x/);
+  await openDiff(page);
+  assert.equal(await page.inputValue(".dn textarea"), "same text");
+  assert.match(await page.textContent(".dn .lb"), /a.py:3$/);
+});
+
+test("a late delete removes only the originating review, and detached windows forward file targets", async page => {
+  await openDiff(page);
+  await page.click("#wp-del");
+  await page.evaluate(() => mc.tree({op: "info", path: "/w/feat-x", dirty: 0}));
+  await page.click("#wp-delyes");
+  const rm = await lastPost(page, "tree");
+  await openDiff(page, "draft-y");
+  await reply(page, {op: "rm", path: DIFF.path, ok: true}, rm.req);
+  assert.ok(await page.isVisible(".dfv"));
+  await page.evaluate(() => mc.openPage("feat-x"));
+  assert.equal(await page.getAttribute("#wp-tab-overview", "aria-selected"), "true");
+  const target = {file: "src/a.py", line: 2, host: "local"};
+  await page.evaluate(t => { mc.mode({only: "agents"}); mc.openPage("feat-x", t) }, target);
+  assert.deepEqual(await lastPost(page, "openPage"), {cmd: "openPage", name: "feat-x", target});
+});
+
+test("reopen at file and line, explicit file wins, superseded loads cannot navigate", async page => {
+  const files = Array.from({length: 10}, (_, i) => [`f${i}`, "80", "0"]);
+  const big = {...DIFF, files, patch: files.map(([f]) => `diff --git a/${f} b/${f}\n@@ -0,0 +1,80 @@\n` + "+a\n".repeat(80)).join("")};
+  await page.click("#bar .seg button[data-view=list]");
+  await openDiff(page, "feat-x", big);
+  await page.locator(".dfb nav button").nth(4).click();
+  await page.hover(".dfv");
+  await page.mouse.wheel(0, 320);
+  const line = page.locator('.dff[data-path="f4"] .dl[data-at="22"]');
+  await line.waitFor();
+  await page.waitForFunction(() => {
+    const row = document.querySelector('.dff[data-path="f4"] .dl[data-at="22"]'), view = document.querySelector(".dfv");
+    return row.getBoundingClientRect().top - view.getBoundingClientRect().top < 250;
+  });
+  // WebKit can still be scrolling when Back is clicked. Measure at the same instant the app saves the view.
+  await line.evaluate(row => {
+    document.querySelector("#bar .back").addEventListener("click", () => {
+      window.__offsetAtBack = row.getBoundingClientRect().top - row.closest(".dfv").getBoundingClientRect().top;
+    }, {capture: true, once: true});
+  });
+  await page.click("#bar .back");
+  const before = await page.evaluate(() => window.__offsetAtBack);
+  await page.click('#main [data-name="draft-y"]');
+  await page.click("#bar .back");
+  await page.click('#main [data-name="feat-x"]');
+  assert.equal(await page.getAttribute("#wp-tab-diff", "aria-selected"), "true");
+  await reply(page, big);
+  const after = await line.evaluate(row => row.getBoundingClientRect().top - row.closest(".dfv").getBoundingClientRect().top);
+  assert.ok(Math.abs(after - before) < 3, `kept line offset (before ${before}, after ${after})`);
+  await page.click('[aria-label="Reload the diff"]');
+  const late = await lastPost(page, "tree");
+  await page.evaluate(() => mc.openPage("feat-x", {file: "f2", line: 20}));
+  await reply(page, big);
+  await reply(page, DIFF, late.req);
+  const target = await page.locator('.dff[data-path="f2"] .dl[data-at="20"]').boundingBox();
+  assert.ok(Math.abs(target.y - (await page.locator(".dfv").boundingBox()).y) < 50);
+  await page.click('[aria-label="Reload the diff"]');
+  await page.click("#wp-tab-overview");
+  await reply(page, big);
+  assert.equal(await page.getAttribute("#wp-tab-overview", "aria-selected"), "true");
+});
+
+test("changed head, base, worktree and missing file keep drafts blocked until re-anchored", async page => {
+  await openDiff(page);
+  await page.click(".dl.ad >> nth=0");
+  await page.fill(".dn textarea", "keep me");
+  for (const change of [{head: "b"}, {base: "trunk"}, {comparison: "branch:changed", patch: PATCH.replace("+new one", "+edited")},
+    {comparison: "branch:removed", files: DIFF.files.slice(1), patch: PATCH.slice(PATCH.indexOf("diff --git a/docs"))}]) {
+    await page.click('[aria-label="Reload the diff"]');
+    await reply(page, {...DIFF, ...change});
+    assert.equal(await page.inputValue(".drafts textarea"), "keep me");
+    assert.ok(await page.isDisabled("#wp-dsend"));
+  }
+  await page.click(".drafts button:has-text('Re-anchor')");
+  await page.click(".dl.ad >> nth=0");
+  await page.click("#wp-dsend");
+  const m = await lastPost(page, "tree");
+  assert.equal(m.comparison, "branch:removed");
+  assert.match(m.text, /docs\/b.md:1: keep me/);
+  await reply(page, {op: "feedback", path: DIFF.path, error: "changed", stale: true});
+  assert.equal((await lastPost(page, "tree")).op, "diff");
+  await reply(page, DIFF);
+  assert.equal(await page.inputValue(".drafts textarea"), "keep me");
+  assert.ok(await page.isDisabled("#wp-dsend"));
+});
+
+test("late send only removes unchanged submitted drafts, even across host twins", async page => {
+  const twin = host => puck("feat-x", {_runHost: host});
+  await page.evaluate(s => mc.update(s), {...SNAP, ts: 2, pucks: [twin("local"), twin("remote")]});
+  await openDiffHost("local");
+  async function openDiffHost(host){
+    await page.evaluate(host => mc.openPage("feat-x", {host}), host);
+    if (await page.isVisible("#wp-tab-overview[aria-selected=true]")) await page.click("#wp-tab-diff");
+    assert.equal((await lastPost(page, "tree")).host, host);
+    await reply(page, DIFF);
+  }
+  async function draft(i, text){
+    await page.locator(".dl.ad").nth(i).click();
+    await page.keyboard.type(text);
+  }
+  await draft(0, "submitted"); await draft(1, "edit");
+  await page.click("#wp-dsend");
+  const batch = await lastPost(page, "tree");
+  await page.locator(".dn textarea").nth(1).fill("edited");
+  await draft(2, "new");
+  await openDiffHost("remote");
+  assert.equal(await page.locator(".dn").count(), 0);
+  await draft(0, "remote");
+  await reply(page, {op: "feedback", path: DIFF.path, ok: true}, batch.req);
+  assert.equal(await page.inputValue(".dn textarea"), "remote");
+  await openDiffHost("local");
+  assert.deepEqual(await page.locator(".dn textarea").evaluateAll(ts => ts.map(t => t.value)), ["edited", "new"]);
 });
 
 (async () => {

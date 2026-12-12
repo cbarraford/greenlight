@@ -31,6 +31,7 @@ Options: `automerge`
 ## Checklist
 
 - `tests/test_uitest.py` (injecting or changing a dashboard puck): Hold the incoming stream revision steady on single and merged feeds. Check the open picker turns into the trust sheet immediately and no answer is sent. Inspect the light and dark trust sheet and queue screenshots from mini. If a later check fails, the native log lists each path under `trust screenshot`.
+- `app/diff.js`, `app/dashboard.html` or `tests/test_workbench.cjs` (scroll restoration): In WebKit, wheel through a large diff and click Back while scrolling. Reopen the workspace and compare the same line’s offset with its position at the Back click.
 
 - `scripts/decide.py` or `scripts/harness.py` (tool-free calls): Run System One through the real Claude CLI without an API key against a local endpoint. Inspect the outgoing tool list even when a schema is requested. Require zero tools, accept text JSON and reject a StructuredOutput tool response.
 

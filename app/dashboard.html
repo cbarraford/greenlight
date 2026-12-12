@@ -870,6 +870,7 @@ body.gl-hidden *,body.paused *{animation-play-state:paused !important}
 .wtabs button{display:inline-flex;align-items:center;gap:var(--sp-1);height:32px;padding:0 var(--sp-3);border:0;background:none;color:var(--text2);font:var(--ds-type-label);cursor:pointer}
 .wtabs button:hover{color:var(--text)} .wtabs button[aria-selected=true]{color:var(--text);box-shadow:inset 0 -2px 0 var(--accent-solid)}
 .wtabs button:focus-visible{outline:2px solid var(--ds-ring);outline-offset:-2px} .wtabs small{font:var(--ds-type-label-sm);color:var(--text3);font-variant-numeric:tabular-nums}
+#wp-dhint{flex-basis:14em}
 .wdiff{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0}
 .wdload .spin,.wdel .spin{width:12px;height:12px;display:inline-block;vertical-align:-1px}
 .wdload{display:flex;align-items:center;gap:var(--sp-2);padding:var(--sp-4);color:var(--text3);font:var(--ds-type-body)} .wdload.err{color:var(--ds-status-crashed-fg)}
@@ -1248,9 +1249,15 @@ const GLDiff = (() => {
     css();
     const notes = opts.notes || [], who = opts.who || (() => "the agent"), files = parse(o), vkey = `${opts.ws || ""}@${o.head || ""}:${o.mode || ""}`;
     let viewed = viewedLoad(vkey), layout = get(PREF.layout) === "split" ? "split" : "unified", collapse = get(PREF.collapse) !== "0", last = null;
-    const st = {top: 0, nav: 0, open: new Set()};  // st.open: viewed files opened again by hand
+    let position = opts.position, moving = null;
+    const st = {top: 0, nav: position?.nav || 0, open: new Set(position?.open || [])};
+    if (position?.file) st.open.add(position.file);
+    const stale = n => n.comparison !== opts.comparison;
+    const needsReview = () => notes.some(stale);
+    const drafts = el("div", "drafts");
+
     const root = el("div", "gldiff" + (opts.page ? " page" : "")), bar = el("div", "dtb"), body = el("div", "dfb"), nav = el("nav"), view = el("section", "dfv");
-    nav.setAttribute("aria-label", "Changed files"); view.setAttribute("aria-label", "Changes"); body.append(nav, view); root.append(bar, body);
+    nav.setAttribute("aria-label", "Changed files"); view.setAttribute("aria-label", "Changes"); body.append(nav, view); root.append(bar, drafts, body);
     view.addEventListener("scroll", () => { st.top = view.scrollTop }); nav.addEventListener("scroll", () => { st.nav = nav.scrollTop });
     const isViewed = f => viewed[f.path] === f.hash;
     const nn = new Map(), heads = new Map(), fileRecs = new Map();
@@ -1267,13 +1274,14 @@ const GLDiff = (() => {
     const count = () => {
       let k = 0, v = 0; const perFile = new Map();
       for (const n of notes) {
+        if (stale(n)) continue;
         if (String(n.text || "").trim()) k++;
         perFile.set(n.f, (perFile.get(n.f) || 0) + 1);
       }
       for (const f of files) if (isViewed(f)) v++;
       nn.forEach((x, p) => { const m = perFile.get(p) || 0; x.textContent = m || ""; x.hidden = !m });
       badge.textContent = `${v} / ${files.length} viewed`; badge.classList.toggle("all", !!files.length && v === files.length);
-      opts.onChange?.(k);
+      opts.onChange?.(k, needsReview());
       return k;
     };
     const noteBox = (r, n) => {
@@ -1284,26 +1292,50 @@ const GLDiff = (() => {
       ta.onkeydown = e => { if (e.key === "Escape" && !ta.value.trim()) { e.stopPropagation(); x.click() } };
       const x = btn("lite", "Remove", () => {
         const i = notes.indexOf(n); if (i >= 0) notes.splice(i, 1);
+        if (moving === n) moving = null;
         box.remove(); root.querySelectorAll(".dl.sel").forEach(e => e.classList.remove("sel"));
-        notes.forEach(m => { if (m.end != null) mark(m) }); count();
+        notes.forEach(m => { if (!stale(m) && m.end != null) mark(m) }); count();
       });
-      col.append(lb, ta); box.append(col, x); (r.closest(".dl2") || r).after(box); return ta;
+      col.append(lb, ta); box.append(col, x);
+      if (r) (r.closest(".dl2") || r).after(box);
+      else {
+        lb.textContent = `Diff changed · ${ref(n)} needs a new line`;
+        box.append(btn("btn sm", moving === n ? "Cancel" : "Re-anchor", () => {
+          moving = moving === n ? null : n;
+          showDrafts();
+        }));
+        if (moving === n) lb.textContent = `Click a line in the diff to move the note from ${ref(n)}`;
+        lb.prepend(ico("alert", 14));
+        drafts.append(box);
+      }
+      return ta;
     };
+    function showDrafts(){
+      drafts.replaceChildren();
+      for (const n of notes) if (stale(n)) noteBox(null, n);
+    }
     const rowOf = (f, side, n) => rows.get(`${f}|${side}|${n}`);
     // a click on a line opens (or focuses) its note; shift-click another line of the same file and side: one note on the range
     const pick = (e, f, side, at) => {
       const r = rowOf(f, side, at);
       if (!r) return;
+      if (moving) {
+        // A pending send owns the original note. Even identical text at a new anchor is a new draft.
+        const n = {f, side, at, text: moving.text, comparison: opts.comparison};
+        notes[notes.indexOf(moving)] = n;
+        moving = last = null;
+        showDrafts(); noteBox(r, n).focus(); count(); return;
+      }
       if (e.shiftKey && last && last.f === f && last.side === side && last.at !== at) {
-        const lo = Math.min(last.at, at), hi = Math.max(last.at, at), n = {f, at: lo, end: hi, side, text: ""};
-        const was = notes.find(x => x.f === f && x.side === side && x.at === last.at && x.end == null && !String(x.text || "").trim());  // the click that started the range: its empty note becomes the range's
+        const lo = Math.min(last.at, at), hi = Math.max(last.at, at), n = {f, at: lo, end: hi, side, text: "", comparison: opts.comparison};
+        const was = notes.find(x => !stale(x) && x.f === f && x.side === side && x.at === last.at && x.end == null && !String(x.text || "").trim());  // the click that started the range: its empty note becomes the range's
         if (was) { notes.splice(notes.indexOf(was), 1); root.querySelector(`.dn[data-note="${was.id}"]`)?.remove() }
         notes.push(n); last = null; mark(n); noteBox(rowOf(f, side, hi) || r, n).focus(); count(); return;
       }
       last = {f, side, at};
-      const open = notes.find(n => n.f === f && n.side === side && (n.end ?? n.at) === at);
+      const open = notes.find(n => !stale(n) && n.f === f && n.side === side && (n.end ?? n.at) === at);
       if (open) { const ta = root.querySelector(`.dn[data-note="${open.id}"] textarea`); if (ta) return ta.focus() }
-      const n = {f, at, side, text: ""}; notes.push(n); noteBox(r, n).focus(); count();
+      const n = {f, at, side, text: "", comparison: opts.comparison}; notes.push(n); noteBox(r, n).focus(); count();
     };
     view.addEventListener("click", e => {
       const r = e.target.closest?.(".dl[data-at]"); if (!r) return;
@@ -1331,7 +1363,7 @@ const GLDiff = (() => {
       return r;
     };
     const attachFileNotes = f => {
-      for (const n of notes) if (n.f === f.path) {
+      for (const n of notes) if (!stale(n) && n.f === f.path) {
         const r = rowOf(n.f, n.side || "new", n.end ?? n.at);
         if (r) { if (n.end != null) mark(n); noteBox(r, n) }
       }
@@ -1471,7 +1503,38 @@ const GLDiff = (() => {
       }
     }
     for (const n of notes) n.side ||= "new";
+    showDrafts();
     draw();
+    function remember(){
+      if (!view.isConnected) return;
+      st.top = view.scrollTop; st.nav = nav.scrollTop;
+      const top = view.getBoundingClientRect().top;
+      for (const {f, sec, hd} of fileRecs.values()) {
+        if (sec.getBoundingClientRect().bottom <= top + 1) continue;
+        const edge = top + hd.offsetHeight;
+        const row = Array.from(sec.querySelectorAll(".dl[data-at]")).find(r => r.getBoundingClientRect().bottom > edge);
+        return {file: f.path, open: [...st.open], nav: st.nav, line: row?.dataset.at, side: row?.dataset.s,
+          offset: (row || sec).getBoundingClientRect().top - top};
+      }
+    }
+    function reattach(){
+      if (!view.isConnected) return;
+      if (position) {
+        const {file, line, side, offset} = position;
+        position = null;  // restore once, before any click or scroll can supersede it
+        const rec = fileRecs.get(file);
+        if (rec) {
+          for (const r of fileRecs.values()) {
+            if (r.chev.getAttribute("aria-expanded") === "true") fillFileBody(r);
+            if (r === rec) break;
+          }
+          const row = rowOf(file, side || "new", line);
+          st.top = view.scrollTop + (row || rec.sec).getBoundingClientRect().top - view.getBoundingClientRect().top
+            - (offset ?? (row ? rec.hd.offsetHeight : 0));
+        }
+      }
+      view.scrollTop = st.top; nav.scrollTop = st.nav;
+    }
     return {
       el: root, notes, count, files,
       payload: () => payload(notes, o),
@@ -1481,13 +1544,25 @@ const GLDiff = (() => {
         root.querySelectorAll(".dl.sel").forEach(e => e.classList.remove("sel"));
         count();
       },
-      reattach(){ view.scrollTop = st.top; nav.scrollTop = st.nav },  // a page re-render moves the node: its scroll comes back
+      remember, reattach, needsReview,
+      refreshNotes(){
+        if (!notes.includes(moving)) moving = null;
+        root.querySelectorAll(".dn").forEach(e => e.remove());
+        root.querySelectorAll(".dl.sel").forEach(e => e.classList.remove("sel"));
+        showDrafts(); files.forEach(attachFileNotes); count();
+      },
       set layout(m){ const next = m === "split" ? "split" : "unified"; if (layout === next) return; layout = next; set(PREF.layout, layout); draw() },
     };
   }
   /* tokens only (brand/DESIGN.md §10.16: code on bg.sunken, diff.add / diff.remove, hunk heads label fg.muted) */
   const CSS = `
 .gldiff{display:flex;flex-direction:column;min-height:0;min-width:0;color:var(--ds-fg-default)}
+.gldiff .drafts{max-height:35%;overflow:auto}
+.gldiff .drafts .dn{margin-inline:var(--ds-space-12);overflow-wrap:anywhere}
+.gldiff .drafts .dn>div,.gldiff .drafts textarea{min-width:0}
+.gldiff .drafts .dn .lb{display:flex;align-items:center;gap:var(--ds-space-4);color:var(--ds-fg-default)}
+.gldiff .drafts .lb svg{flex:none;color:var(--ds-yellow-11)}
+.gldiff .drafts .dn button.lite{color:var(--ds-fg-muted)}
 .gldiff .dtb{display:flex;align-items:center;gap:var(--ds-space-8);padding:var(--ds-space-8) var(--ds-space-12);box-shadow:inset 0 -1px 0 var(--ds-border-subtle)}
 .gldiff .dtb .gap{flex:1}
 .gldiff .seg{display:inline-flex;padding:var(--ds-space-2);gap:var(--ds-space-2);border-radius:var(--ds-radius-sm);background:var(--ds-element-rest)}
@@ -2092,9 +2167,9 @@ function stackFan(st, hx, hy, R, WW, HH){
   st.members.forEach((p, i) => {
     const [q, r] = cells[i], x = ext + rs * SQ3 * (q + r / 2) - mr, y = ext + rs * 1.5 * r - mr;
     fan.append(h("div", {class:`fp${matches(p) ? "" : " dim"}${ui.picked.has(p.name) ? " picked" : ""}${inDock(p) ? " indock" : ""}`, "data-name": p.name, "data-dock": dockable(p), "data-host": p._runHost || null, style:`--x:${x}px;--y:${y}px;--hx:${sx + R - mr}px;--hy:${sy + R - mr}px;--d:${i * 10}ms`,
-      "aria-label": `${p.name}, ${STATE[p.state].label}: ${p.action || p.why}`, onclick: () => { if (ui.picked.has(p.name)) unpick(); openPage(p.name) }, role:"button", tabindex:"0",
+      "aria-label": `${p.name}, ${STATE[p.state].label}: ${p.action || p.why}`, onclick: () => { if (ui.picked.has(p.name)) unpick(); openPuck(p) }, role:"button", tabindex:"0",
       onmouseenter: () => hl(p.name, true), onmouseleave: () => hl(p.name, false),
-      onkeydown: e => e.key === "Enter" && openPage(p.name)}, hexEl(p, mr, {compact: true, who: st.dup, cut})));  // an MR's fan: the number is the hub's, so each says which workspace
+      onkeydown: e => e.key === "Enter" && openPuck(p)}, hexEl(p, mr, {compact: true, who: st.dup, cut})));  // an MR's fan: the number is the hub's, so each says which workspace
   });
   fan.append(h("div", {class:`hub${st.members.some(matches) ? "" : " dim"}${st.members.some(m => ui.picked.has(m.name)) ? " picked" : ""}${inDock(st) ? " indock" : ""}`, "data-dock": dockable(st), style:`--hx:${sx}px;--hy:${sy}px;--cx:${ext - R}px;--cy:${ext - R}px;--hs:${Math.min(.55, rs * .85 / R).toFixed(3)}`,
     role:"button", tabindex:"0", "aria-label":`${label}, ${n} workspaces${st.dup ? " on the same MR" : ""}. Hover to fan out, click to open.`,
@@ -2284,7 +2359,7 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
         h("span", {title: sub}, sub)),
       h("div", {class:"aright"},
         h("span", {class:"el", "data-since": t0}, clock(t0)),
-        h("button", {class:"open" + (wait ? " ans" : ""), onclick: () => wait && !trust ? openAnswer(p.name) : openPage(p.name)}, wait ? (trust ? "Open" : "Answer") : crash ? askLabel(p) : "Open"))),
+        h("button", {class:"open" + (wait ? " ans" : ""), onclick: () => wait && !trust ? openAnswer(p.name) : openPuck(p)}, wait ? (trust ? "Open" : "Answer") : crash ? askLabel(p) : "Open"))),
     h("div", {class:"astatus"},
       statusPill(wait ? "wait" : crash ? "red" : "blue", wait ? "Needs you" : crash ? "Crashed" : DOING[p.step] || (steps.length && STEP_NAMES[p.step]) || "Working"),
       steps.length ? h("span", {class:"astep"}, curName ? [h("b", {}, curName), ` · ${Math.min(i + 1, n)}/${n}`] : `All ${n} steps done`) : null),
@@ -2359,7 +2434,7 @@ function topBar(){
   if (ui.page) {
     bar._mode = "page"; bar._board = null;
     bar.replaceChildren();
-    const p = puckOf(ui.page.name), mr = p && p.mr || {};
+    const p = pagePuck(), mr = p && p.mr || {};
     bar.append(h("button", {class:"btn back", onclick: closePage}, icon("chevron-left"), "Workspaces"),
       h("span", {class:"muted", "aria-hidden":"true"}, "›"), h("span", {class:"mono bcrumb", title: ui.page.name}, ui.page.name),
       h("span", {style:"flex-grow:1"}));
@@ -2664,7 +2739,7 @@ function renderOverview(main, prevCells){
   const rows = SHELF.map(k => [k, shelf.filter(p => p.state === k).sort(byMatch)]).filter(([, ps]) => ps.length);  // a search: its matches lead the row, never behind "+N more"
   const shelfEl = rows.length ? main.appendChild(h("div", {class:"shelf" + (ui.shelfAll ? " all" : "")}, rows.map(([k, ps]) => h("div", {class:"shrow"},
     h("span", {class:"slab"}, stateGlyph(STATE[k]), STATE[k].label, h("b", {}, ps.length)),
-    h("div", {class:"chips"}, ps.map(p => h("button", {class:"chip" + (matches(p) ? "" : " dim"), onclick: () => openPage(p.name), title: `${p.name}\n${p.action || p.why}`},
+    h("div", {class:"chips"}, ps.map(p => h("button", {class:"chip" + (matches(p) ? "" : " dim"), onclick: () => openPuck(p), title: `${p.name}\n${p.action || p.why}`},
       h("span", {class:"mono"}, short(p.name, 28)), h("span", {class:"rs"}, k === "done" && p.mr && p.mr.state === "merged" ? "merged" : short((p.why || "").replace(/^waiting on /, ""), 22))))))))) : null;
   if (ui.shelfAll) main.querySelectorAll(".shrow .chips").forEach(row => {  // expanded: a row that wraps folds back from its end
     const kids = [...row.children];
@@ -2714,9 +2789,9 @@ function renderOverview(main, prevCells){
       }
       const el = h("div", {class: cls, "data-name": p.name,
  "data-dock": dockable(p), "data-host": p._runHost || null, style:`left:${x - R}px;top:${y - R}px`,
-        "aria-label": p.asked ? `${p.name}, ${p.why}` : `${p.name}, ${STATE[p.state].label}: ${p.action || p.why}`, onclick: () => { if (ui.picked.has(p.name)) unpick(); openPage(p.name) }, role:"button", tabindex:"0",
+        "aria-label": p.asked ? `${p.name}, ${p.why}` : `${p.name}, ${STATE[p.state].label}: ${p.action || p.why}`, onclick: () => { if (ui.picked.has(p.name)) unpick(); openPuck(p) }, role:"button", tabindex:"0",
         onmouseenter: () => hl(p.name, true), onmouseleave: () => hl(p.name, false),
-        onkeydown: e => e.key === "Enter" && openPage(p.name)}, hexEl(p, R, whoFlag ? {who: true} : {}));  // an MR's hexes too small to name themselves all read its number
+        onkeydown: e => e.key === "Enter" && openPuck(p)}, hexEl(p, R, whoFlag ? {who: true} : {}));  // an MR's hexes too small to name themselves all read its number
       el._cellSig = sig;
       wrap.append(el);
     });
@@ -2746,7 +2821,7 @@ function listSignals(p){
 }
 const stepTag = p => p.state === "crashed" ? "Crashed" : fixCI(p) ? "Fix CI" : HEXSUB[p.step] || STEP_NAMES[p.step] || p.step || "";
 function listAgent(p){
-  const a = p.agent, t0 = agentSince(p), go = e => { e.stopPropagation(); openPage(p.name) };
+  const a = p.agent, t0 = agentSince(p), go = e => { e.stopPropagation(); openPuck(p) };
   const av = () => a.type ? agentAv(a.type, 9, "av xs") : null;
   const sub = (...k) => h("span", {class:"lsub"}, ...k), el = () => h("span", {class:"el", "data-since": t0}, clock(t0));
   if (asking(p)) return h("div", {class:"lag"}, sub(av(), "waiting ", el()),
@@ -2762,7 +2837,7 @@ function listAgent(p){
 }
 function listRow(p){
   const col = c(STATE[p.state].color), mr = p.mr || {}, {n, i} = stepsOf(p), mine = ["needs", "raised", "crashed"].includes(p.state);
-  const steps = p.steps || [], go = () => openPage(p.name);
+  const steps = p.steps || [], go = () => openPuck(p);
   return h("article", {class:"lrow" + (p.state === "needs" || asking(p) ? " needs" : "") + (inDock(p) ? " indock" : ""), "data-name": p.name, "data-dock": dockable(p), "data-host": p._runHost || null,
       role:"button", tabindex:"0", onclick: go, onkeydown: e => e.target === e.currentTarget && (e.key === "Enter" || e.key === " ") && (e.preventDefault(), go()),
       onmouseenter: () => hl(p.name, true), onmouseleave: () => hl(p.name, false)},
@@ -2962,7 +3037,7 @@ function fsGo(p, primary){  // issue 421: Answer when something asks (its agent,
   const ping = p.asked && !asking(p), l = asking(p) || p.asked ? "Answer" : "Jump";
   if (!ping && !p.path) return null;  // no worktree: toBasement would do nothing
   return h("button", {type: "button", id: "fsans-" + cssId(p.name), class: "btn sm " + (primary ? "primary" : "sec"), "aria-label": `${l} ${p.name}`,
-    title: ping ? `Answer Chief on ${p.name}'s page` : basementTip(p), onclick: e => { e.stopPropagation(); if (ping) openPage(p.name); else toBasement(p.name) }}, l);
+    title: ping ? `Answer Chief on ${p.name}'s page` : basementTip(p), onclick: e => { e.stopPropagation(); if (ping) openPuck(p); else toBasement(p.name) }}, l);
 }
 function fsCur(p){  // where it is on its own lifecycle, never all done unless it is. Off it, its dot is a guess, so the row says its step itself: dash.py's progress() sends
   // no step_index for a step it doesn't list, and one past the end for a goal reached whose row isn't done yet (its agent works, waits, or crashed)
@@ -3325,7 +3400,7 @@ function activity(r){
     rows.length ? h("ol", {class:"act"}, rows) : h("span", {class:"muted", style:"font-size:var(--fs-2)"}, r ? "Nothing yet. State changes are recorded from now on." : "Loading…"));
 }
 function renderPage(main){
-  const p = ui.snap.pucks.find(x => x.name === ui.page.name);
+  const p = pagePuck();
   if (!p) { main.append(h("div", {class:"empty"}, "This workspace was deleted or archived.")); return }
   const r = pageResp(), ml = (r && r.facts.mr_live) || {}, st = p.asked ? p.was : p.state, wait = asking(p), box = wait || chatOn(p), mr = p.mr || {};  // box: a chat shows while the agent replies
   const t = mrTitle(p), m = t.match(/^(\w+(?:\([^)]*\))?!?):\s+(.+)$/);
@@ -3350,6 +3425,7 @@ function renderPage(main){
         h("div", {class:"l"}, box ? null : agentPanel(p), insights(r)),  // waiting or chatting: the answer box above is the agent's panel
         h("aside", {class:"r"}, mrFacts(p, ml), activity(r)))])));
   const dv = ui.page.tab === "diff" && ui.page.diff && ui.page.diff.inst;
+  if (dv) visibleDiff = ui.page.diff;
   if (dv) queueMicrotask(() => dv.reattach());  // after renderMain: the moved view gets its scroll back
 }
 
@@ -3361,7 +3437,18 @@ function renderPage(main){
 const HOLD_RE = /(?<![\w-])(?:hold|do ?n[o'’]t merge)(?![\w-])/i;  // greenlight.HOLD_RE: a merge hold in the goal
 const pageGoal = p => String(typeof p.goal_live === "string" ? p.goal_live : p.goal || "");
 const badTreePath = path => !/^\/[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\u200c\u200d./@+-]{1,300}$/u.test(path || "") || path.includes("..");  // the app drops these without a reply (App.swift)
-const pageNotes = new Map();  // path → the Diff's notes, kept until they're sent
+// In-memory only. A display name can belong to two hosts, even with identical paths.
+const reviews = new Map(), sends = new Map(), removals = new Map();
+let reviewReq = Date.now(), visibleDiff = null;
+const reviewHost = p => p._runHost || ui.snap.host || "";
+const openPuck = p => openPage(p.name, {host: reviewHost(p)});
+const reviewKey = p => JSON.stringify([reviewHost(p), p.path, p.worktreeId || p.name]);
+const pagePuck = () => ui.snap.pucks.find(p => p.name === ui.page.name && reviewKey(p) === ui.page.key);
+function reviewFor(p){
+  const key = reviewKey(p);
+  if (!reviews.has(key)) reviews.set(key, {notes: [], tab: "overview"});
+  return reviews.get(key);
+}
 function pageBar(p){
   const pg = ui.page, mv = arr(p.moves), mr = p.mr || {}, ref = mr.iid ? mrRef(mr) : "", busy = !!ui.acting[p.name];
   const merge = mv.find(y => y.kind === "merge"), ready = mv.find(y => y.kind === "ready"), so = mv.find(y => y.kind === "signoff");
@@ -3427,7 +3514,13 @@ function delBox(p){  // dash.py tree info first: what goes with it; Delete then 
     tracked > 0 && [pl(tracked, "uncommitted change"), arr(o.files).filter(f => f[0] !== "??").map(f => f[1]).join(", ")],
     o.untracked && [pl(o.untracked, "untracked file"), arr(o.files).filter(f => f[0] === "??").map(f => f[1]).join(", ")],
     o.unpushed && [pl(o.unpushed, "unpushed commit") + ": the branch keeps them", arr(o.commits).join(", "), true]].filter(Boolean);  // kept, not lost
-  const force = !!lost.length, go = () => { d.sending = true; post({cmd: "tree", op: "rm", path: p.path, ...(force && {force: true}), ...(o.teardown && {text: o.teardown})}); render() };
+  const force = !!lost.length, go = () => {
+    const req = ++reviewReq;
+    d.sending = true;
+    removals.set(req, {key: ui.page.key, path: p.path, name: p.name});
+    post({cmd: "tree", op: "rm", req, host: reviewHost(p), path: p.path, ...(force && {force: true}), ...(o.teardown && {text: o.teardown})});
+    render();
+  };
   return h("section", {class:"panel wdel", role:"alertdialog", "aria-labelledby":"wp-delh"},
     h("h2", {id:"wp-delh"}, `Delete ${p.name}?`),
     h("p", {class:"why"}, `Removes the worktree${p.branch ? `; the branch ${p.branch} stays` : "; its branch stays"}${p.mr && p.mr.iid ? `, and so does ${mrRef(p.mr)}` : ""}.`),
@@ -3440,28 +3533,36 @@ function delBox(p){  // dash.py tree info first: what goes with it; Delete then 
 function pageTabs(p){
   const pg = ui.page, d = pg.diff, n = d && d.inst ? d.inst.files.length : null;
   const tab = (k, label, extra) => h("button", {type:"button", role:"tab", id:`wp-tab-${k}`, "aria-selected": String((pg.tab || "overview") === k),
-    onclick: () => { pg.tab = k; if (k === "diff" && (!pg.diff || pg.diff.path !== p.path)) loadDiff(p); render() }}, label, extra);
+    onclick: () => {
+      if (pg.tab === k) return;
+      reviewFor(p).tab = pg.tab = k;
+      if (k === "diff") loadDiff(p);
+      render();
+    }}, label, extra);
   return h("div", {class:"wtabs", role:"tablist", "aria-label":"Workspace"}, tab("overview", "Overview"),
     tab("diff", [icon("diff", 13), "Diff"], n != null ? h("small", {}, String(n)) : null));
 }
-function loadDiff(p, mode = (ui.page.diff && ui.page.diff.mode) || localGet("gl.diff.compare") || "branch"){
+function loadDiff(p, mode = reviewFor(p).mode || localGet("gl.diff.compare") || "branch", target = null){
   localSet("gl.diff.compare", mode);
-  const bad = badTreePath(p.path);
-  ui.page.diff = {path: p.path, mode, loading: !bad, inst: null, err: bad ? "Greenlight can't read a workspace at this path (spaces or unusual characters)." : null, sending: false};
-  if (!bad) post({cmd: "tree", op: "diff", path: p.path, text: mode});
+  const bad = badTreePath(p.path), review = reviewFor(p), req = ++reviewReq;
+  review.mode = mode;
+  ui.page.diff = {req, review, target, path: p.path, mode, loading: !bad, inst: null, err: bad ? "Greenlight can't read a workspace at this path (spaces or unusual characters)." : null};
+  if (!bad) post({cmd: "tree", op: "diff", req, host: reviewHost(p), path: p.path, text: mode});
 }
-function diffHint(p){
+function diffHint(p, stale){
+  if (stale) return ["Re-anchor or remove changed notes before sending", true];
+  if (ui.page.diff?.o && !ui.page.diff.o.comparison) return ["Update Greenlight on this host to send notes safely", true];
   const a = p.agent || {}, who = agentMeta(a.type).name, st = a.state;
   return st === "waiting" ? [`${who} is waiting on a question: answer it, then send`, true] : st === "working" ? [`Queued for ${who}: it reads them when its turn ends`, false]
     : st === "done" ? [`Typed into ${who}'s prompt and sent`, false] : [`Starts ${who} in this workspace with them`, false];
 }
 function diffPanel(p){
-  const pg = ui.page, d = pg.diff || {}, o = d.o || {}, [hint, blocked] = diffHint(p), who = agentMeta((p.agent || {}).type).name;
+  const pg = ui.page, d = pg.diff || {}, o = d.o || {}, [hint, blocked] = diffHint(p, d.inst?.needsReview()), who = agentMeta((p.agent || {}).type).name;
   const k = d.inst ? d.inst.notes.filter(n => String(n.text || "").trim()).length : 0;
   const seg = h("div", {class:"seg", role:"radiogroup", "aria-label":"Compare"}, [["Uncommitted", "head"], [`Branch vs ${o.base || "its base"}`, "branch"]].map(([t, m]) =>
     h("button", {type:"button", role:"radio", "aria-checked": String(d.mode === m), disabled: !!d.loading, onclick: () => { loadDiff(p, m); render() }}, t)));
-  const send = h("button", {type:"button", id:"wp-dsend", class:"btn sm primary", disabled: !k || blocked || !!d.sending, title: hint,
-    onclick: () => sendNotes(p)}, d.sending ? "Sending\u2026" : k ? `Send ${k} note${k > 1 ? "s" : ""} to ${who}` : `Send notes to ${who}`);
+  const send = h("button", {type:"button", id:"wp-dsend", class:"btn sm primary", disabled: !k || blocked || !!d.review.sending, title: hint,
+    onclick: sendNotes}, d.review.sending ? "Sending\u2026" : k ? `Send ${k} note${k > 1 ? "s" : ""} to ${who}` : `Send notes to ${who}`);
   const body = d.loading ? h("div", {class:"wdload", role:"status"}, h("i", {class:"spin"}), " Loading the diff\u2026")
     : d.err ? h("div", {class:"wdload err", role:"alert"}, d.err, h("button", {type:"button", class:"btn sm", onclick: () => { loadDiff(p, d.mode); render() }}, "Retry"))
     : d.inst ? d.inst.el : null;
@@ -3470,35 +3571,62 @@ function diffPanel(p){
       h("span", {class:"gap"}), h("small", {id:"wp-dhint", class:"why"}, k ? hint : "Click a line to leave a note \u00b7 Shift-click another for a range"), send),
     body);
 }
-function diffShown(o){  // dash.py tree diff answered: the workbench, its notes kept per workspace until they're sent
-  const pg = ui.page, d = pg && pg.diff, p = pg && puckOf(pg.name);
-  if (!d || !p || d.path !== o.path || (o.mode && o.mode !== d.mode)) return;  // an answer for a diff no longer asked for
+function diffShown(o){
+  const pg = ui.page, d = pg?.diff, p = pg && pagePuck();
+  if (!d || !p || d.req !== o.req || !d.loading || d.path !== o.path || (o.mode && o.mode !== d.mode)) return;
   d.loading = false;
   if (o.error) { d.err = o.error; render(); return }
-  const notes = pageNotes.get(o.path) || []; pageNotes.set(o.path, notes);
-  d.o = o; d.inst = GLDiff.mount(o, {ws: o.path, notes, page: true, who: () => agentMeta(((puckOf(pg.name) || p).agent || {}).type).name, editor: "editor",
-    onEditor: () => post({cmd: "edit", path: o.path}),
-    onChange: n => { const b = document.getElementById("wp-dsend"), hi = document.getElementById("wp-dhint"), q = puckOf(pg.name) || p, [hint, blocked] = diffHint(q), w = agentMeta((q.agent || {}).type).name;
-      if (b && !d.sending) { b.disabled = !n || blocked; b.textContent = n ? `Send ${n} note${n > 1 ? "s" : ""} to ${w}` : `Send notes to ${w}` }
-      if (hi) hi.textContent = n ? hint : "Click a line to leave a note \u00b7 Shift-click another for a range" }});
+  const review = d.review, notes = review.notes;
+  // Empty click placeholders aren't drafts and must never block sending on another comparison.
+  for (let i = notes.length - 1; i >= 0; i--) if (!notes[i].text.trim()) notes.splice(i, 1);
+  d.o = o;
+  d.comparison = JSON.stringify([d.mode, o.head, o.base, o.comparison || d.req]);
+  const position = pg.tab === "diff" && (d.target || (review.comparison === d.comparison && review.position));
+  d.inst = GLDiff.mount(o, {ws: pg.key, notes, position, comparison: d.comparison, page: true,
+    who: () => agentMeta((p.agent || {}).type).name, editor: "editor",
+    onEditor: () => post({cmd: "edit", path: o.path, ...(reviewHost(p) && {host: reviewHost(p)})}),
+    onChange: (n, stale) => {
+      if (ui.page !== pg || pg.diff !== d) return;
+      const b = document.getElementById("wp-dsend"), hi = document.getElementById("wp-dhint"), q = pagePuck() || p;
+      const [hint, blocked] = diffHint(q, stale), w = agentMeta((q.agent || {}).type).name;
+      if (b && !review.sending) { b.disabled = !n || blocked; b.title = hint; b.textContent = n ? `Send ${n} note${n > 1 ? "s" : ""} to ${w}` : `Send notes to ${w}` }
+      if (hi) hi.textContent = n || stale ? hint : "Click a line to leave a note · Shift-click another for a range" }});
   render();
 }
-function sendNotes(p){
-  const d = ui.page.diff; if (!d || !d.inst || d.sending) return;
-  if (!d.inst.notes.some(n => String(n.text || "").trim())) return;
-  if (badTreePath(p.path)) return note("The notes didn't send", "Greenlight can't act on a workspace at this path (spaces or unusual characters).", true);
-  d.sending = true; post({cmd: "tree", op: "feedback", path: p.path, text: d.inst.payload().slice(0, 16000)}); render();
+function sendNotes(){
+  const p = pagePuck();
+  const d = ui.page?.diff;
+  if (!d?.inst || d.review.sending || !p || diffHint(p, d.inst.needsReview())[1]) return;
+  const sent = new Map(d.inst.notes.filter(n => n.text.trim()).map(n => [n, n.text]));
+  if (!sent.size) return;
+  const text = d.inst.payload();
+  if (text.length > 8000) return note("The notes didn't send", "Shorten the notes to 8,000 characters or fewer.", true);
+  const req = ++reviewReq;
+  d.review.sending = true;
+  sends.set(req, {sent, name: p.name, review: d.review, path: p.path, comparison: d.comparison});
+  post({cmd: "tree", op: "feedback", req, host: reviewHost(p), path: p.path, comparison: d.o.comparison, text}); render();
 }
 // dash.py tree diff|goal|hold|info|rm|feedback answered (mc.tree): each lands on the page that asked, if it's still open
 function pageTree(o){
-  const pg = ui.page, p = pg && puckOf(pg.name), mine = !!p && p.path === o.path, who = (p && p.name) || String(o.path || "").split("/").pop();
+  const pg = ui.page, p = pg && pagePuck(), mine = !!p && p.path === o.path, who = (p && p.name) || String(o.path || "").split("/").pop();
   const setLiveGoal = g => { const raw = puckOf(pg.name, true); rememberRow(raw); p.goal_live = g; if (raw) raw.goal_live = g; searchStale() };
   if (o.op === "diff") return diffShown(o);
   if (o.op === "edit") return o.error ? note("Didn't open the editor", o.error, true) : undefined;
   if (o.op === "feedback") {
-    if (mine && pg.diff) pg.diff.sending = false;
-    if (o.error) { note("The notes didn't send", `${o.error}. They're kept here.`, true); render(); return }
-    pageNotes.delete(o.path); if (mine && pg.diff && pg.diff.inst) pg.diff.inst.clear();
+    const batch = sends.get(o.req);
+    if (!batch || batch.path !== o.path) return;
+    sends.delete(o.req);
+    const {sent, review, comparison, name: who} = batch, d = pg?.diff;
+    review.sending = false;
+    if (o.error || !o.ok) {
+      if (o.stale && pg && pagePuck() && d?.review === review && d.comparison === comparison) loadDiff(pagePuck());
+      note("The notes didn't send", `${o.error || "No confirmation"}. They're kept here.`, true); render(); return;
+    }
+    for (const [n, text] of sent) {
+      const i = review.notes.indexOf(n);
+      if (i >= 0 && n.text === text && n.comparison === comparison) review.notes.splice(i, 1);
+    }
+    if (d?.review === review) d.inst?.refreshNotes();
     note(o.via === "launch" ? `Started an agent in ${who} with your notes` : o.queued ? `Queued your notes for ${who}'s agent` : `Sent your notes to ${who}'s agent`, `${o.notes || 1} note${o.notes > 1 ? "s" : ""}`);
     render(); return;
   }
@@ -3519,9 +3647,14 @@ function pageTree(o){
     pg.del = {info: o}; render(); return;
   }
   if (o.op === "rm") {
+    const removal = removals.get(o.req);
+    if (!removal || removal.path !== o.path) return;
+    removals.delete(o.req);
+    const mine = pg?.key === removal.key, who = removal.name;
     if (o.risks) { if (mine) pg.del = {info: (pg.del && pg.del.info) || {}, risks: arr(o.risks)}; render(); return }  // a race: it isn't clean any more, ask again with what rm saw
     if (o.error) { if (mine && pg.del) pg.del.sending = false; note(`Couldn't delete ${who}`, o.error, true); render(); return }
-    pageNotes.delete(o.path); note(`Deleted ${who}`, o.warn || "Its branch stays");
+    reviews.delete(removal.key);
+    note(`Deleted ${who}`, o.warn || "Its branch stays");
     if (mine) closePage(); else render();
   }
 }
@@ -3676,7 +3809,7 @@ function answerKeys(e){
   const st = ui.ask[p.name] || {}, qs = !st.loading && asking(p) && !trustSheet(p) ? batchQs(st) : null, b = qs && bState(st);  // never a stale picker under a trust prompt
   if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { if (qs) { e.preventDefault(); bSend(p, st, qs) } return }
   if (isTyping(e.target) || e.metaKey || e.ctrlKey) return;
-  if (e.key === "Enter" && e.target.tagName !== "BUTTON" && trustSheet(p)) { e.preventDefault(); closeAnswer(); return openPage(p.name) }  // its one action: answered in the workspace, never sent from here
+  if (e.key === "Enter" && e.target.tagName !== "BUTTON" && trustSheet(p)) { e.preventDefault(); closeAnswer(); return openPuck(p) }  // its one action: answered in the workspace, never sent from here
   if (qs && (e.key === "ArrowRight" || e.key === "ArrowLeft")) { e.preventDefault(); b.step = Math.max(0, Math.min(qs.length, b.step + (e.key === "ArrowRight" ? 1 : -1))); return bNext() }
   if (e.key === "j" || e.key === "J") { const nx = nextWaiting(p.name); if (nx && !e.repeat) { e.preventDefault(); ui.answering = nx.name; ui.afull = false; ui.answerAt = Date.now(); render(); document.getElementById("ahead")?.focus() } return }
   if (!/^[1-9]$/.test(e.key) || e.repeat || justSwapped()) return;  // a held key or a double tap never answers the agent that just came up
@@ -3720,7 +3853,7 @@ function answerBox(p, onPage){
       h("small", {style:"flex-grow:1"}, `${ag.name} is waiting on a trust prompt`, mins != null ? h("span", {class:"el"}, ` · ${mins < 1 ? "just now" : ago(mins / 60) + " ago"}`) : null)),
     h("p", {class:"aq", id:"aq"}, q || "Trust prompt"),
     h("div", {class:"ast"}, "Confirm or decline this trust prompt in the workspace terminal."),
-    !(ui.page && ui.page.name === p.name) ? h("div", {class:"srow"}, h("button", {type:"button", id:"atrust", class: onPage ? "btn" : "btn primary", onclick: () => { closeAnswer(); openPage(p.name) }}, "Open workspace")) : null,  // the sheet and Full send's log (its row holds the view's primary), never its own page
+    !(ui.page && ui.page.name === p.name) ? h("div", {class:"srow"}, h("button", {type:"button", id:"atrust", class: onPage ? "btn" : "btn primary", onclick: () => { closeAnswer(); openPuck(p) }}, "Open workspace")) : null,  // the sheet and Full send's log (its row holds the view's primary), never its own page
     onPage && sessionInfo(p) ? h("div", {class:"afoot"}, sessionControls(p, "wp")) : null);
   const qs = !st.loading && batchQs(st); if (qs) return batchBox(p, st, qs, onPage);
   const opts = arr(rs.options), menu = rs.kind === "menu", talking = !!st.chat, fresh = talking && !st.chat.thread.length, canChat = menu && !!rs.chat && !talking;
@@ -3794,7 +3927,7 @@ function answerSheet(){
         waiting > 1 ? h("span", {class:"awaitn"}, `${waiting} waiting`) : null,
         nx ? h("button", {class:"btn ico", id:"anext", "aria-label":`Next agent that needs you: ${mrTitle(nx)}`, title:"Next agent that needs you (J)",
           onclick: () => { ui.answering = nx.name; ui.afull = false; ui.answerAt = Date.now(); render(); document.getElementById("ahead")?.focus() }}, icon("chevron-down", 14)) : null,
-        trustSheet(p) ? null : h("button", {class:"btn sm", onclick: () => { closeAnswer(); openPage(p.name) }}, "Open workspace"),  // a trust sheet's body has it as its one action
+        trustSheet(p) ? null : h("button", {class:"btn sm", onclick: () => { closeAnswer(); openPuck(p) }}, "Open workspace"),  // a trust sheet's body has it as its one action
         h("button", {class:"btn ico", "aria-label":"Close", onclick: closeAnswer}, icon("close", 14))),
       answerNoteEl(),
       answerBox(p)));
@@ -4886,6 +5019,12 @@ function renderMain(){
   const fsv = main.querySelector(".fsv"), fsKeep = fsv && {tw: fsv.querySelector(".fstw")?.scrollTop || 0}, fsPb = fsv?.querySelector(".fspb:not([hidden])");  // Full send: its table and log, as .w-log
   if (fsPb) ui.fsPb = [fsv.dataset.k, fsPb.scrollTop];  // a folded log keeps the place it was folded at
   const prevCells = !ui.page && shows("hex") && ui.view === "overview" ? new Map([...main.querySelectorAll(".fieldwrap > .cell[data-name]")].map(el => [el.dataset.name, el])) : null;
+  if (visibleDiff && visibleDiff !== (ui.page?.tab === "diff" && ui.page.diff)) {
+    const d = visibleDiff;
+    d.review.position = d.inst.remember();
+    d.review.comparison = d.comparison;
+    visibleDiff = null;
+  }
   const liveList = main.firstElementChild?.classList.contains("list") && ui.snap && !ui.page && shows("hex")
     && ui.view !== "fullsend" && (ui.view === "list" || main.offsetWidth < 560) && shown().length ? main.firstElementChild : null;
   if (liveList) main.querySelector(":scope > .fsgap")?.remove();
@@ -5017,14 +5156,19 @@ function factsOf(p){
     mr.pipeline, mr.threads, mr.threads_total, mr.approvals, mr.conflicts, mr.sha]);
 }
 const PAGE_MEMO = new Map(), PAGE_MEMO_MAX = 24;  // each workspace's last good reply: a reopen paints it while the new one comes
-function pageMemo(resp){ PAGE_MEMO.delete(resp.name); PAGE_MEMO.set(resp.name, resp); if (PAGE_MEMO.size > PAGE_MEMO_MAX) PAGE_MEMO.delete(PAGE_MEMO.keys().next().value) }
+function pageMemo(resp){ PAGE_MEMO.delete(ui.page.key); PAGE_MEMO.set(ui.page.key, resp); if (PAGE_MEMO.size > PAGE_MEMO_MAX) PAGE_MEMO.delete(PAGE_MEMO.keys().next().value) }
 function pageResp(){ return ui.page.resp || ui.page.prev }  // this open's reply, else the workspace's last one (stale until it comes)
-function openPage(name){
-  if (!shows("hex")) return post({cmd: "openPage", name});  // the workspaces live in another window: open it there
+function openPage(name, target = {}){
+  if (!shows("hex")) return post({cmd: "openPage", name, target});  // the workspaces live in another window: open it there
   if (ui.stats) statsOpen(false);
   hideCard();  // ↵ on a ringed hex: its hover card mustn't sit over the page (and eat the first Esc)
-  ui.page = {name, resp: null, prev: PAGE_MEMO.get(name) || null, loading: false, req: 0, back: ringNow()};
-  const p = ui.snap.pucks.find(x => x.name === name); ui.page.sig = sigOf(p); ui.page.fk = factsOf(p);
+  const p = ui.snap.pucks.find(x => x.name === name && (!target.host || reviewHost(x) === target.host));
+  const key = p && reviewKey(p), review = p && reviewFor(p);
+  const tab = target.file ? "diff" : target.tab || review?.tab || "overview";
+  ui.page = {name, key, tab, resp: null, prev: PAGE_MEMO.get(key) || null, loading: false, req: 0, back: ringNow()};
+  ui.page.sig = sigOf(p); ui.page.fk = factsOf(p);
+  if (review) review.tab = tab;
+  if (p && tab === "diff") loadDiff(p, target.mode, target.file ? {file: target.file, line: target.line, side: target.side} : null);
   document.getElementById("main").scrollTop = 0;
   requestPage(false);
 }
@@ -5035,7 +5179,8 @@ function requestPage(fresh, quick = !fresh){  // quick: the facts without waitin
   ui.page.designing = !fresh && !quick;  // only the designer is out: the facts are in, and a move may refetch them meanwhile
   ui.page.req = req;
   if (fresh) ui.page.resp = ui.page.prev = null;
-  post({cmd: "page", name: ui.page.name, fresh, quick, req});
+  const p = pagePuck(), host = p && reviewHost(p);
+  post({cmd: "page", name: ui.page.name, fresh, quick, req, ...(host && {host})});
   render();
 }
 function closePage(){ const back = ui.page && ui.page.back; ui.page = null; render(); ringBack(back) }  // Esc from a page opened off the ring: the ring comes back
@@ -5089,12 +5234,12 @@ function hoverCard(p, tab = "overview"){
       tile(mr.mergeable && !mr.conflicts ? "Merge" : "Conflicts", mr.conflicts ? "Has conflicts" : mr.mergeable ? "Mergeable" : "None", null, mr.conflicts ? "--orange" : mr.mergeable ? "--green" : null))];
   }
   const mv = arr(p.moves);  // open MRs' moves, pre-MR signoffs, and post-merge steps (dash.py moves)  // dash.py moves: the smart button replaces the next step
-  const open = h("button", {class: "btn sm", onclick: () => { hideCard(); openPage(p.name) }}, "Open workspace");
+  const open = h("button", {class: "btn sm", onclick: () => { hideCard(); openPuck(p) }}, "Open workspace");
   const acts = asking(p) ? (trustAsking(p)
-        ? h("div", {class: "hacts"}, h("button", {class: "btn sm ans", onclick: () => { hideCard(); openPage(p.name) }}, "Open workspace"))
+        ? h("div", {class: "hacts"}, h("button", {class: "btn sm ans", onclick: () => { hideCard(); openPuck(p) }}, "Open workspace"))
         : h("div", {class: "hacts"}, h("button", {class: "btn sm ans", onclick: () => { hideCard(); openAnswer(p.name) }}, "Answer"), open))  // its question, answered from here
       : a.state === "working" ? null
-      : ["needs", "raised", "crashed"].includes(p.state) ? h("div", {class: "hacts"}, mv.length ? null : nextBtn(p), h("button", {class: "btn sm", onclick: () => { hideCard(); openPage(p.name) }}, askLabel(p)))
+      : ["needs", "raised", "crashed"].includes(p.state) ? h("div", {class: "hacts"}, mv.length ? null : nextBtn(p), h("button", {class: "btn sm", onclick: () => { hideCard(); openPuck(p) }}, askLabel(p)))
       : mv.length ? null : nextBtn(p);
   const actsLen = arr(p.activity).length, drift = p.steward_drift;
   const swapTab = next => () => {
@@ -5458,7 +5603,7 @@ function renderPark(fromRender){
     ...ps.map(p => h("button", {type: "button", class: "dslot full" + (matches(p) ? "" : " dim"), ...(p.auto_parked ? {"data-auto": p.name} : {"data-unpark": p.name}), "data-name": p.name,  // auto-parked: it comes back when its wait ends; a drag only takes it to chat
       "aria-label": `${p.name}, parked${p.auto_parked ? " automatically" : ""}`,
       title: p.auto_parked ? `${p.name}\nParked automatically: ${p.action || "it waits"}. Click to open, drag to chat.` : `${p.name}\nParked. Click to open, drag out to unpark.`,
-      onclick: () => openPage(p.name)},
+      onclick: () => openPuck(p)},
       hexEl({...p, mr: null}, R, {num: "", sub: "", dock: true}),
       p.mr && p.mr.iid ? h("span", {class: "dlab", style: `height:${2 * R}px`}, mrRef(p.mr)) : "",
       h("span", {class: "dname"}, p.name))),
@@ -5532,7 +5677,7 @@ document.addEventListener("pointerdown", e => {
 // B1 opens on the workspace's worktree: its latest tab there, or a new shell in it (App.swift: basement).
 ui.sug = {}; ui.autorun = new Set();  // sug: greenlight's next step per workspace (the hover card's Next step); autorun: ones to run once it's written
 // resume (dash.py add_resume, issue 157): its last agent's tmux session to attach to, or the harness to continue there (terminal.html openWs)
-function toBasement(name){ const path = pathOf(name), r = (puckOf(name) || {}).resume; if (path) post({cmd: "basement", path, resume: r && typeof r === "object" ? r : {}}) }
+function toBasement(name){ const p = ui.page?.name === name ? pagePuck() : puckOf(name), path = p?.path, r = p?.resume; if (path) post({cmd: "basement", path, resume: r && typeof r === "object" ? r : {}}) }
 const HARNESS = {claude: "Claude Code", codex: "Codex", opencode: "opencode", gemini: "Gemini CLI", pi: "pi", agy: "Antigravity"};
 function basementTip(p){
   const r = p.resume || {}, n = Object.hasOwn(HARNESS, r.harness) ? HARNESS[r.harness] : "";
@@ -5695,7 +5840,7 @@ function dqAgentItem(p){
     return {key: "w:" + p.name, sig: [a.since, a.last].join("|"), tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p),
       text: String((trustAsking(p) ? a.asking.text : ui.ask[p.name].resp.question) || a.last || "Trust prompt"),  // the trust prompt's own text, as its sheet shows
       meta: `${agentMeta(a.type).name} is waiting on a trust prompt · ${p.name}`, ts: since(a.since) / 1000, ws: p.name, path: p.path,
-      actions: [{label: "Open workspace", keep: true, run: () => { dqClose(); openPage(p.name) }}]} }
+      actions: [{label: "Open workspace", keep: true, run: () => { dqClose(); openPuck(p) }}]} }
   const a = p.agent, on = ui.dq.open && dqSel() === "w:" + p.name, st = on ? askState(p) : ui.ask[p.name] || {}, rs = st.resp || {}, menu = rs.kind === "menu";
   if (on) kickSuggest(p.name);  // its suggested replies, now that it's the one shown
   return {key: "w:" + p.name, sig: [a.since, a.last].join("|"), tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p),
@@ -5717,7 +5862,7 @@ function dqLandItem(p){
     else if (y.kind === "ready") acts.push({label: `Mark ${ref} ready`, run: () => act(p, `Didn't mark ${ref} ready`, {cmd: "undraft", path: p.path})});
     else if (y.kind === "signoff") acts.push({label: y.run ? `${stepTitle(y.step || "step")} ${ref}` : `Sign off ${String(y.step || "step").replace(/_/g, " ")}`, run: () => act(p, `${stepTitle(y.step || "step")} didn't finish`, {cmd: "signoff", path: p.path})});
   }
-  acts.push({label: "Open workspace", keep: true, run: () => { dqClose(); openPage(p.name) }});
+  acts.push({label: "Open workspace", keep: true, run: () => { dqClose(); openPuck(p) }});
   return {key: "m:" + p.name, sig: p.sig, tier: "land", glyph: "your-move", tone: "--yellow", title: mrTitle(p), text: p.why || p.action || sayOf(p) || "",
     meta: [p.mr && p.mr.iid ? ref : null, p.name].filter(Boolean).join(" · "), ts: num(p.mr && p.mr.updated_ts), ws: p.name, path: p.path, actions: acts};
 }
@@ -6047,7 +6192,7 @@ window.mc = {
     if (!shows("hex")) ui.page = ui.page && ui.only === "hex" ? ui.page : null;
     render(); renderDock();
   },
-  openPage(name){ openPage(name) },
+  openPage(name, target){ openPage(name, target) },
   glance(k){  // the menu bar glance: a count opens the list filtered to it
     if (!LIST_GLANCE[k] && !STATE[k]) return;
     ui.page = null; ui.answering = null; ui.out = null; ui.view = "list"; ui.listOnly = k; render();
@@ -6163,7 +6308,7 @@ window.mc = {
     const hadSnap = !!ui.snap;
     const prevAct = Object.keys(ui.acting).join(","), prevPark = Object.keys(ui.parking).join(","), prevPick = ui.picked.size, prevFs = Object.keys(ui.fsing).join(",");
     const prevRescan = ui.rescan, prevRescanErr = ui.rescanErr;
-    const prevPagePuck = ui.page ? JSON.stringify(puckOf(ui.page.name) || null) : null;
+    const prevPagePuck = ui.page ? JSON.stringify(pagePuck() || null) : null;
     ui.raw = snap;
     relift(); dropGone(snap);
     for (const p of snap.pucks) {  // next steps written ahead (dash.py suggest's cache) for the puck's current state
@@ -6200,7 +6345,7 @@ window.mc = {
       || ui.picked.size !== prevPick || ui.rescan !== prevRescan || ui.rescanErr !== prevRescanErr;
     ui.lastSnapSig = nextSig;
     if (ui.page) {
-      const pp = snap.pucks.find(x => x.name === ui.page.name), sg = sigOf(pp), fk = factsOf(pp);
+      const pp = pagePuck(), sg = sigOf(pp), fk = factsOf(pp);
       // it moved: refresh facts + layout (only the facts moved, the MR, state, owner or agent's turn: the quick ask is a hit,
       // no design). A designer still out (hung, or slow) never holds the facts back: the newer ask supersedes its reply, and
       // dash.py lets the design finish into the cache for that ask's follow-up.
@@ -6208,7 +6353,7 @@ window.mc = {
         ui.page.sig = sg; ui.page.fk = fk; requestPage(false); outHead(); orphanCard(); return;
       }
       // Another workspace's tick mustn't tear down this page (e.g. its answer box) while this workspace didn't change.
-      if (hadSnap && (!stateChanged || (JSON.stringify(puckOf(ui.page.name) || null) === prevPagePuck
+      if (hadSnap && (!stateChanged || (JSON.stringify(pagePuck() || null) === prevPagePuck
           && Object.keys(ui.acting).join(",") === prevAct && ui.rescan === prevRescan && ui.rescanErr === prevRescanErr))) {
         renderDock(true); renderPark(true); footer(); outHead(); return;
       }
