@@ -2870,3 +2870,28 @@ func runRescanCleanupUnitTests(check: (String, Bool) -> Void) {
     spin(until: { false }, secs: 0.2)
     check("rescan: a test run never issues cleanup.py, even with an ssh override set (\(cmds.count) command(s))", scanExit != nil && cleanups() == 0)
 }
+
+/// A pointer click still works when an accessibility modifier replaces the Button with an inert element.
+func runSettingsChoiceAccessibilityTest(check: (String, Bool) -> Void) {
+    NSApp.finishLaunching()  // --unittest bypasses app.run(). AppKit needs its accessibility server for the last check.
+    let app = AXUIElementCreateApplication(getpid())
+    let enhanced = "AXEnhancedUserInterface" as CFString
+    AXUIElementSetAttributeValue(app, enhanced, kCFBooleanTrue)
+    defer { AXUIElementSetAttributeValue(app, enhanced, kCFBooleanFalse) }
+    var presses = 0
+    let view = NSHostingView(rootView: SettingsChoice(title: "Dark", selected: false, floor: "greenlight", dark: true) {
+        presses += 1
+    })
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 180), styleMask: [.titled], backing: .buffered, defer: false)
+    window.contentView = view
+    window.orderBack(nil)
+    defer { window.orderOut(nil) }
+    view.layoutSubtreeIfNeeded()
+    func choice() -> AnyObject? {
+        (view.accessibilityChildren() as? [AnyObject])?.first { $0.accessibilityLabel?() == "Dark" }
+    }
+    spin(until: { choice() != nil })
+    let button = choice()
+    check("Settings choice exposes a named button and activates through accessibility",
+          button?.accessibilityRole?() == .button && button?.accessibilityPerformPress?() == true && presses == 1)
+}

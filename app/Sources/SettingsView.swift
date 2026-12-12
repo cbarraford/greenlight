@@ -11,13 +11,13 @@ struct AccentDot: View {
         Button { c.restyle { accentName = a.id } } label: {
             VStack(spacing: DS.Space.s4) {
                 Circle().fill(Color(a.solid, dark: isDark)).frame(width: 20, height: 20)
-                    .overlay(Circle().stroke(on ? fg : hover || focused ? edge : Color.clear, lineWidth: 2).padding(-3))
+                    .overlay(Circle().stroke(on ? Color(a.ring, dark: isDark) : hover || focused ? edge : Color.clear, lineWidth: 2).padding(-3))
                     .overlay { if on { Image(ds: "check", size: iconSize(glyphSize), medium: true).foregroundColor(Color(a.onSolid, dark: isDark)) } }
                     .frame(width: 28, height: 28)
                 Text(a.name).font(ds(DS.TypeRole.caption)).foregroundColor(on ? fg : dim)
             }.frame(minWidth: 56).contentShape(Rectangle())
         }.buttonStyle(.plain).focused($focused)
-            .modifier(Tip(c: c, text: a.name)).accessibilityLabel("\(a.name) accent\(on ? ", selected" : "")")
+            .modifier(Tip(c: c, text: a.name)).accessibilityLabel("\(a.name) accent").accessibilityAddTraits(on ? .isSelected : [])
     }
 }
 
@@ -109,10 +109,11 @@ struct SettingsView: View {
     @ObservedObject var preview = LivePreview.shared
     @ObservedObject var audio = AudioDevices.shared  // the pickers follow devices plugged in or out while Settings is open
     @StateObject var rs = RulesStore()
+    @FocusState private var searching: Bool
     var actions = SettingsActions()
     /// (pane, icon name, words the sidebar's search also matches). This Mac's panes, then greenlight's on its host.
-    static let mac = [("General", "sliders", "startup opens dock icon assistant name"),
-                      ("Appearance", "contrast", "theme dark light system accent color colour font size text chat look phosphor dashboard source custom"),
+    static let mac = [("General", "sliders", "startup opens launch center basement pipe dock icon menu bar glance window assistant name"),
+                      ("Appearance", "contrast", "theme dark light system accent color colour contrast font size text chat look phosphor terminal theme dashboard source custom preview"),
                       ("Chat & voice", "chat", "model effort dictation voice whisper engine shortcut microphone mic input output speakers headphones audio device"),
                       ("Keyboard", "keyboard", "vim shortcuts keys"),
                       ("Terminal", "terminal", "tab names model effort basement orbs floors sidebar slide ride animation up button"),
@@ -132,77 +133,154 @@ struct SettingsView: View {
         let _ = c.look
         HStack(spacing: 0) {
             sidebar.frame(width: 220).background(SidebarMaterial())
-            Rectangle().fill(line).frame(width: 1)  // one hairline: the sidebar owns the edge
+            Rectangle().fill(line).frame(width: 1)
             Group {
-                if Self.wide.contains(c.settingsTab) { widePane } else {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: DS.Space.s24) { pane }
-                            .padding(.horizontal, DS.Space.s32).padding(.top, DS.Space.s16).padding(.bottom, DS.Space.s32)  // the title is in the title bar's band
-                            .frame(maxWidth: 640 + 2 * DS.Space.s32, alignment: .leading)
-                            .frame(maxWidth: .infinity)
-                    }
-                }
+                if Self.wide.contains(c.settingsTab) { widePane } else { formPane }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
-        }.frame(maxWidth: .infinity, maxHeight: .infinity).background(bg).ignoresSafeArea()  // the header is the title bar
+        }.frame(maxWidth: .infinity, maxHeight: .infinity).background(bg).ignoresSafeArea()
         .tint(accent)
         .onAppear { rs.load(); rs.projs = actions.savedProjects() }
-        .onChange(of: c.settingsTab) { rs.projs = actions.savedProjects() }  // re-read on each pane switch (a project a new window made, say)
+        .onChange(of: c.settingsTab) {
+            rs.projs = actions.savedProjects()
+            rs.q = ""
+            searching = false
+        }
         .onChange(of: c.settingsOpen) { rs.projs = actions.savedProjects(); if !c.settingsOpen { preview.stop() } }
     }
 
-    /// The system sidebar: search, then the panes; the one you're on in element.active with fg.default. No icon tiles.
-    var sidebar: some View {
-        let q = rs.q.trimmingCharacters(in: .whitespaces).lowercased()
-        let hit = { (t: (String, String, String)) in q.isEmpty || "\(t.0) \(t.2)".lowercased().contains(q) }
-        let mac = Self.mac.filter(hit), gl = Self.gl.filter(hit)
-        func section(_ t: String) -> some View {
-            Text(t).font(ds(DS.TypeRole.label)).foregroundColor(dim).padding(.horizontal, DS.Space.s8).padding(.top, DS.Space.s12).padding(.bottom, DS.Space.s4)
-        }
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: DS.Space.s4) {  // §10.4 search: the glyph, then the field
-                Image(ds: "search").foregroundColor(Color(DS.Palette.fgFaint, dark: isDark)).accessibilityHidden(true)
-                TextField("Search settings", text: $rs.q).textFieldStyle(.plain).font(ds(DS.TypeRole.body))
-            }.padding(.horizontal, DS.Space.s8).frame(height: DS.Layout.controlHeightMd)
-                .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(fieldFill))
-                .overlay(RoundedRectangle(cornerRadius: DS.Radius.sm).stroke(edge))
-                .padding(.horizontal, DS.Space.s12).padding(.top, DS.Space.s48).padding(.bottom, DS.Space.s4)  // under the window's buttons
-            ScrollView {
-                VStack(alignment: .leading, spacing: DS.Space.s2) {
-                    if !mac.isEmpty { section("This Mac"); ForEach(mac, id: \.0) { navButton($0) } }
-                    if !gl.isEmpty { section("Greenlight on \(hostLabel)"); ForEach(gl, id: \.0) { navButton($0) } }
-                    if mac.isEmpty && gl.isEmpty { note("No settings match “\(rs.q)”.").padding(DS.Space.s8) }
-                }.padding(.horizontal, DS.Space.s8).padding(.bottom, DS.Space.s12)
+    /// Keep the title clear of scrolling controls, including while a long pane loads.
+    var formPane: some View {
+        GeometryReader { proxy in
+            // Measure both columns against the window, so a scrollbar appearing when
+            // a disclosure opens never shifts the controls under the pointer.
+            let inset = max(DS.Space.s32, (proxy.size.width - 640) / 2)
+            let width = max(0, proxy.size.width - 2 * inset)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: DS.Space.s12) {
+                    Text(c.settingsTab).font(ds(DS.TypeRole.titleSm)).foregroundColor(fg).accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 0)
+                    if c.settingsTab == "Appearance" { resetAppearanceButton }
+                }
+                .frame(width: width).frame(minHeight: DS.Layout.barHeight)
+                .padding(.leading, inset).padding(.top, DS.Space.s8)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: DS.Space.s24) { pane }
+                        .frame(width: width, alignment: .leading)
+                        .padding(.leading, inset).padding(.top, DS.Space.s12).padding(.bottom, DS.Space.s32)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }.id(c.settingsTab)
             }
         }
     }
 
-    func navButton(_ t: (String, String, String)) -> some View {
+    typealias Pane = (String, String, String)
+
+    /// Match the same words as the command palette, including multi-word queries in any order.
+    static func matches(_ panes: [Pane], query: String) -> [Pane] {
+        let terms = query.lowercased().split(whereSeparator: \.isWhitespace)
+        guard !terms.isEmpty else { return panes }
+        let hits = panes.filter { pane in
+            let words = "\(pane.0) \(pane.2)".lowercased()
+            return terms.allSatisfy { words.contains($0) }
+        }
+        // A pane's name takes precedence over a keyword, e.g. Terminal over Appearance's terminal theme.
+        let named = hits.filter { pane in terms.allSatisfy { pane.0.lowercased().contains($0) } }
+        return named + hits.filter { pane in !named.contains { $0.0 == pane.0 } }
+    }
+
+    private func selectPane(_ name: String) {
+        searching = false
+        rs.q = ""
+        if c.settingsTab != name { rs.adding = false }
+        c.settingsTab = name
+    }
+
+    var sidebar: some View {
+        let local = Self.matches(Self.mac, query: rs.q), remote = Self.matches(Self.gl, query: rs.q)
+        return VStack(alignment: .leading, spacing: 0) {
+            Text("Settings").font(ds(DS.TypeRole.strong)).foregroundColor(fg)
+                .frame(maxWidth: .infinity, minHeight: DS.Layout.barHeight).padding(.top, DS.Space.s8)
+            searchField {
+                if let first = local.first ?? remote.first { selectPane(first.0) }
+            }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: DS.Space.s2) {
+                        sidebarSection("This Mac", local)
+                        sidebarSection("Greenlight on \(hostLabel)", remote)
+                        if local.isEmpty && remote.isEmpty {
+                            note("No matching settings").padding(.horizontal, DS.Space.s8).padding(.top, DS.Space.s16)
+                            Button("Clear search") { rs.q = ""; searching = true }
+                                .controlSize(.small).padding(.horizontal, DS.Space.s8).padding(.top, DS.Space.s4)
+                        }
+                    }.padding(.horizontal, DS.Space.s12).padding(.bottom, DS.Space.s16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .onAppear { proxy.scrollTo(c.settingsTab) }
+                .onChange(of: c.settingsTab) { proxy.scrollTo(c.settingsTab) }
+            }
+        }
+    }
+
+    private func searchField(submit: @escaping () -> Void) -> some View {
+        HStack(spacing: DS.Space.s4) {
+            Button { searching = true } label: {
+                Image(ds: "search", size: iconSize(DS.TypeRole.body.size)).foregroundColor(dim)
+            }.buttonStyle(.plain).keyboardShortcut("f").accessibilityLabel("Find settings")
+            TextField("Search settings", text: $rs.q)
+                .textFieldStyle(.plain).font(ds(DS.TypeRole.body)).focused($searching)
+                .onSubmit(submit)
+                .onExitCommand {
+                    if rs.q.isEmpty { searching = false } else { rs.q = "" }
+                }
+            if !rs.q.isEmpty {
+                xButton("Clear search") { rs.q = ""; searching = true }
+            } else if !searching && fontSize <= 13 {
+                keycaps("⌘F").accessibilityHidden(true)
+            }
+        }.padding(.horizontal, DS.Space.s8).frame(height: DS.Layout.controlHeightLg)
+            .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(fieldFill))
+            .overlay(RoundedRectangle(cornerRadius: DS.Radius.sm).strokeBorder(searching ? accent : edge, lineWidth: searching ? 2 : 1))
+            .padding(.horizontal, DS.Space.s12).padding(.vertical, DS.Space.s4)
+    }
+
+    @ViewBuilder private func sidebarSection(_ title: String, _ panes: [Pane]) -> some View {
+        if !panes.isEmpty {
+            Text(title).font(ds(DS.TypeRole.label)).foregroundColor(dim)
+                .lineLimit(2).truncationMode(.middle).help(title).accessibilityAddTraits(.isHeader)
+                .padding(.horizontal, DS.Space.s8).padding(.top, DS.Space.s16).padding(.bottom, DS.Space.s4)
+            ForEach(panes, id: \.0) { navButton($0).id($0.0) }
+        }
+    }
+
+    func navButton(_ t: Pane) -> some View {
         let on = c.settingsTab == t.0
-        return Button { c.settingsTab = t.0; rs.adding = false } label: {
+        return Button { selectPane(t.0) } label: {
             HStack(spacing: DS.Space.s8) {
-                Image(ds: t.1, size: iconSize(DS.TypeRole.body.size), medium: on).foregroundColor(on ? fg : dim).frame(width: 18).accessibilityHidden(true)
-                Text(t.0).font(ds(DS.TypeRole.body)).foregroundColor(fg)
+                Image(ds: t.1, size: iconSize(DS.TypeRole.body.size), medium: on).foregroundColor(on ? fg : dim)
+                    .frame(width: iconSize(DS.TypeRole.body.size)).accessibilityHidden(true)
+                Text(t.0).font(ds(on ? DS.TypeRole.strong : DS.TypeRole.body)).foregroundColor(fg)
                 Spacer(minLength: 0)
                 if let n = count(t.0), n > 0 { Text("\(n)").font(ds(DS.TypeRole.caption).monospacedDigit()).foregroundColor(dim) }
-            }.padding(.horizontal, DS.Space.s8).frame(height: DS.Layout.controlHeightMd).contentShape(Rectangle())
+            }.padding(.horizontal, DS.Space.s8).frame(minHeight: DS.Layout.controlHeightLg).contentShape(Rectangle())
                 .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(on ? Color(DS.Palette.elementActive, dark: isDark) : Color.clear))
         }.buttonStyle(.plain)
             .accessibilityLabel("\(t.0) settings").accessibilityAddTraits(on ? .isSelected : [])
     }
     func count(_ t: String) -> Int? { t == "Projects" ? rs.projs.count : t == "Repositories" ? allRepos.count : t == "Memory" ? rs.notes.count : nil }
 
-    var pane: AnyView {
+    @ViewBuilder var pane: some View {
         switch c.settingsTab {
-        case "Appearance": return AnyView(appearance)
-        case "Chat & voice": return AnyView(chat)
-        case "Keyboard": return AnyView(keyboard)
-        case "Terminal": return AnyView(terminal)
-        case "Hosts": return AnyView(hosts)
-        case "Automation": return AnyView(automation)
-        case "Autonomy": return AnyView(autonomyPane)
-        case "Instructions": return AnyView(instructions)
-        case "Import": return AnyView(importPane)
-        default: return AnyView(general)
+        case "Appearance": appearance
+        case "Chat & voice": chat
+        case "Keyboard": keyboard
+        case "Terminal": terminal
+        case "Hosts": hosts
+        case "Automation": automation
+        case "Autonomy": autonomyPane
+        case "Instructions": instructions
+        case "Import": importPane
+        default: general
         }
     }
     /// The list-and-detail panes fill the window: their own list column and scrolling.
@@ -218,16 +296,18 @@ struct SettingsView: View {
 
     static func icon(_ t: String) -> String { (mac + gl).first { $0.0 == t }?.1 ?? "settings" }
 
-    /// A pane's title (`title-sm`, the only 15 on the page) and what it's for (`body`, fg.muted). No icon tile.
-    func heading(_ t: String, _ lede: String?, @ViewBuilder trailing: () -> some View = { EmptyView() }) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: DS.Space.s12) {
-            VStack(alignment: .leading, spacing: DS.Space.s4) {
-                Text(t).font(ds(DS.TypeRole.titleSm)).foregroundColor(fg)
-                if let lede { Text(lede).font(ds(DS.TypeRole.body)).foregroundColor(sub).fixedSize(horizontal: false, vertical: true).frame(maxWidth: 560, alignment: .leading) }
-            }
-            Spacer(minLength: 0)
-            trailing()
-        }
+    /// A navigation or disclosure row has one hit target, including its current value.
+    func linkRow(_ title: String, _ value: String, expanded: Bool? = nil, action: @escaping () -> Void) -> some View {
+        ruled(Button(action: action) {
+            HStack(spacing: DS.Space.s8) {
+                Text(title).font(ds(DS.TypeRole.body)).foregroundColor(fg).layoutPriority(1)
+                Spacer(minLength: DS.Space.s8)
+                Text(value).font(ds(DS.TypeRole.label)).foregroundColor(dim).lineLimit(1).truncationMode(.middle)
+                Image(ds: expanded == true ? "chevron-down" : "chevron-right", size: iconSize(DS.TypeRole.label.size))
+                    .foregroundColor(dim).accessibilityHidden(true)
+            }.padding(.horizontal, DS.Space.s16).frame(minHeight: DS.Space.s48).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel(title)
+            .accessibilityValue(expanded.map { value + ($0 ? ", expanded" : ", collapsed") } ?? value))
     }
 
     /// Helper text: `caption` in fg.muted, subordinate but not disabled-looking.
@@ -242,7 +322,7 @@ struct SettingsView: View {
     /// A section (§10.20): a `strong` header with an optional `caption` under it, then a group of rows on bg.surface, radius md.
     func sectionHeader(_ title: String, _ aside: String? = nil) -> some View {
         VStack(alignment: .leading, spacing: DS.Space.s2) {
-            Text(title).font(ds(DS.TypeRole.strong)).foregroundColor(fg)
+            Text(title).font(ds(DS.TypeRole.strong)).foregroundColor(fg).accessibilityAddTraits(.isHeader)
             if let aside { note(aside).frame(maxWidth: 420, alignment: .leading) }
         }
     }
@@ -271,7 +351,7 @@ struct SettingsView: View {
                 HStack(spacing: DS.Space.s8) { v() }.layoutPriority(1)
             }
             VStack(alignment: .leading, spacing: DS.Space.s8) { text.frame(maxWidth: .infinity, alignment: .leading); HStack(spacing: DS.Space.s8) { v() } }
-        }.padding(.horizontal, DS.Space.s16).padding(.vertical, DS.Space.s12).frame(minHeight: 44))
+        }.padding(.horizontal, DS.Space.s16).padding(.vertical, DS.Space.s8).frame(minHeight: DS.Space.s48))
     }
 
     func toggleRow(_ title: String, _ help: String, _ on: Binding<Bool>) -> some View {
@@ -287,32 +367,37 @@ struct SettingsView: View {
     /// `empty` (icon, title, hint) while there's nothing to list: the pane is its heading and one empty state.
     @ViewBuilder func split<L: View, D: View>(_ t: String, _ lede: String, add: (String, () -> Void), empty: (String, String, String)? = nil,
                                               @ViewBuilder list: () -> L, @ViewBuilder detail: () -> D) -> some View {
-        if let empty {
-            VStack(alignment: .leading, spacing: 0) {
-                heading(t, nil).padding(.horizontal, DS.Space.s32).padding(.top, DS.Space.s16)  // the empty state says what the lede would
-                    .frame(maxWidth: 640 + 2 * DS.Space.s32, alignment: .leading).frame(maxWidth: .infinity)
-                emptyDetail(empty.0, empty.1, empty.2, add: add)
-                Spacer(minLength: 0)
-            }
-        } else { HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .top, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(t).font(ds(DS.TypeRole.titleSm)).foregroundColor(fg)
-                        Text(lede).font(sys(size: DS.TypeRole.caption.size)).foregroundColor(dim).fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: DS.Space.s16) {
+            VStack(alignment: .leading, spacing: DS.Space.s4) {
+                Text(t).font(ds(DS.TypeRole.titleSm)).foregroundColor(fg).accessibilityAddTraits(.isHeader)
+                if empty == nil {
+                    Text(lede).font(ds(DS.TypeRole.body)).foregroundColor(sub).fixedSize(horizontal: false, vertical: true)
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                }
+            }.padding(.horizontal, DS.Space.s24).padding(.top, DS.Space.s16)
+            if let empty {
+                emptyDetail(empty.0, empty.1, empty.2, add: add).frame(maxHeight: .infinity)
+            } else {
+                HStack(spacing: 0) {
+                    VStack(alignment: .leading, spacing: DS.Space.s8) {
+                        ScrollView {
+                            VStack(spacing: DS.Space.s2) { list() }
+                                .padding(.leading, DS.Space.s16).padding(.trailing, DS.Space.s12)
+                        }
+                        Button(action: add.1) {
+                            Label { Text(add.0) } icon: { Image(ds: "plus") }.font(ds(DS.TypeRole.body)).foregroundColor(sub)
+                                .frame(maxWidth: .infinity, minHeight: DS.Layout.controlHeightLg, alignment: .leading).contentShape(Rectangle())
+                        }.buttonStyle(.plain).padding(.horizontal, DS.Space.s24).padding(.bottom, DS.Space.s12)
+                    }.frame(width: 212)
+                    Rectangle().fill(line).frame(width: 1)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: DS.Space.s16) { detail() }
+                            .padding(.horizontal, DS.Space.s24).padding(.bottom, DS.Space.s32)
+                            .frame(maxWidth: 760, alignment: .leading).frame(maxWidth: .infinity, alignment: .leading)
                     }
-                }.padding(.horizontal, 14).padding(.top, DS.Space.s16).padding(.bottom, 14)
-                ScrollView { VStack(spacing: 1) { list() }.padding(.horizontal, 8) }
-                Button(action: add.1) { Label { Text(add.0) } icon: { Image(ds: "plus") }.font(ds(DS.TypeRole.body)).foregroundColor(sub) }.buttonStyle(.plain)  // quiet: not the accent
-                    .padding(.horizontal, 14).frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
-            }.frame(width: 220)
-            Divider().overlay(line)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 22) { detail() }
-                    .padding(.horizontal, 24).padding(.top, DS.Space.s16).padding(.bottom, 32)
-                    .frame(maxWidth: 760, alignment: .leading).frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
-        } }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     /// §10.21: one inline notice. Neutral for info; `failed` is the crashed glyph and tint. The text stays `fg`.
@@ -330,15 +415,15 @@ struct SettingsView: View {
 
     func listItem(_ title: String, _ meta: String, on: Bool, icon: String? = nil, tag: String? = nil, _ pick: @escaping () -> Void) -> some View {
         Button(action: pick) {
-            HStack(spacing: 10) {
+            HStack(spacing: DS.Space.s8) {
                 if let icon { Image(ds: icon).foregroundColor(on ? fg : sub).frame(width: 16) }
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title).font(ds(DS.TypeRole.strong)).foregroundColor(fg).lineLimit(1).truncationMode(.middle)
+                VStack(alignment: .leading, spacing: DS.Space.s2) {
+                    Text(title).font(ds(on ? DS.TypeRole.strong : DS.TypeRole.body)).foregroundColor(fg).lineLimit(1).truncationMode(.middle)
                     Text(meta).font(sys(size: DS.TypeRole.caption.size)).foregroundColor(dim).lineLimit(1)
                 }
                 Spacer(minLength: 0)
                 if let tag { chip(tag) }
-            }.padding(.horizontal, 10).padding(.vertical, DS.Space.s8).contentShape(Rectangle())
+            }.padding(.horizontal, DS.Space.s8).padding(.vertical, DS.Space.s8).contentShape(Rectangle())
                 .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(on ? Color(DS.Palette.elementActive, dark: isDark) : Color.clear))
         }.buttonStyle(.plain).accessibilityAddTraits(on ? .isSelected : [])
     }
@@ -350,7 +435,7 @@ struct SettingsView: View {
             Text(title).font(ds(DS.TypeRole.titleSm)).foregroundColor(fg)
             Text(hint).font(ds(DS.TypeRole.body)).foregroundColor(sub).multilineTextAlignment(.center).frame(maxWidth: 320)
             if let add { Button(add.0 + "…", action: add.1).padding(.top, DS.Space.s8) }
-        }.frame(maxWidth: .infinity).padding(.top, add == nil ? 200 : 140)
+        }.frame(maxWidth: .infinity, minHeight: 224)
     }
 
     /// A path or name in a card, with its buttons on the right.

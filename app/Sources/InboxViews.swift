@@ -100,14 +100,20 @@ var fieldFill: Color { Color(isDark ? DS.Palette.elementRest : DS.Palette.bgSurf
 
 /// §10.4 for a one-line field: its own surface and edge, and the accent ring while it has the keyboard.
 struct DSField: TextFieldStyle {
-    func _body(configuration: TextField<Self._Label>) -> some View { Box { configuration } }
+    // Capture the current palette in the style. SwiftUI may keep a field alive when the
+    // window changes appearance, even though its text and focus have not changed.
+    private let fill = fieldFill, border = edge, ring = Color(accentSet.ring, dark: isDark)
+    func _body(configuration: TextField<Self._Label>) -> some View {
+        Box(fill: fill, border: border, ring: ring) { configuration }
+    }
     private struct Box<V: View>: View {
+        let fill, border, ring: Color
         @ViewBuilder let field: () -> V
         @FocusState private var on: Bool
         var body: some View {
             field().textFieldStyle(.plain).focused($on).padding(.horizontal, DS.Space.s8).frame(height: DS.Layout.controlHeightSm)
-                .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(fieldFill))
-                .overlay(RoundedRectangle(cornerRadius: DS.Radius.sm).strokeBorder(on ? Color(accentSet.ring, dark: isDark) : edge, lineWidth: on ? 2 : 1))
+                .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(fill))
+                .overlay(RoundedRectangle(cornerRadius: DS.Radius.sm).strokeBorder(on ? ring : border, lineWidth: on ? 2 : 1))
         }
     }
 }
