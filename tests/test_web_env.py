@@ -715,7 +715,8 @@ def test_real_driver_dedupes_colliding_route_names_and_blocks_cross_origin(gl_ho
     assert away["status"] == 200 and not away["path"] and "origin" in away["error"]
     assert home["url"] == server + "/" and Path(home["path"]).is_file()
     paths = [s["path"] for s in drv["shots"][:3] if s.get("path")]
-    assert len(paths) == 2 and len(set(paths)) == 2  # /a/b and /a-b didn't overwrite each other
+    # /a/b and /a-b must not overwrite one another. Include navigation and capture errors on failure.
+    assert len(paths) == 2 and len(set(paths)) == 2, drv["shots"]
     evil = next(s for s in drv["shots"] if s["route"] == "//evil.invalid/phish")
     assert evil["path"] == "" and "origin" in evil["error"]
 
