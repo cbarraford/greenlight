@@ -1026,6 +1026,14 @@ def verify_native_stats(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         except TimeoutError:
             raise AssertionError(f"{why} (focus on {ui1.eval('dashboard', focus).get('result')!r})") from None
 
+    # Give both ranges enough rows to scroll even in a fresh test home.
+    events = ui1.home / "diag" / "events.jsonl"
+    events.parent.mkdir(exist_ok=True)
+    with events.open("a") as out:
+        for step in ("threads", "verified", "ready"):
+            print(json.dumps(dict(ts=time.time(), kind="step_move", step=step, secs=7200)), file=out)
+    width, height = frames(ui1)[0][2:]
+    assert ui1.action("resize", window="dashboard", width=860, height=550)["ok"]
     ui1.wait_for("dashboard", "Boolean(document.querySelector('button[title^=Spend]'))", timeout=8)
     assert ui1.native_click("dashboard", "button[title^=Spend]")["ok"]
     ui1.wait_for("dashboard", "Boolean(document.querySelector('#stats .sheet .shd'))", timeout=8)
@@ -1035,6 +1043,18 @@ def verify_native_stats(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     assert_png(shot)
     op = ui1.eval("dashboard", "getComputedStyle(document.querySelector('#stats .sheet')).opacity")
     assert op["ok"] and op["result"] == "1", f"the shot caught the sheet mid-entry (opacity {op})"
+    sheet = "document.querySelector('.sheet.stats')"
+    ui1.wait_for("dashboard", "!!document.querySelector('#stats-steps')")
+    for window in ("30d", "7d"):
+        assert ui1.native_wheel("dashboard", ".sheet.stats", dy=10000)["ok"]
+        ui1.wait_for("dashboard", f"((s) => s.scrollTop > 0 && s.scrollHeight - s.clientHeight - s.scrollTop <= 1)({sheet})")
+        assert ui1.native_click("dashboard", f"#stats [data-window='{window}']")["ok"]
+        focused(window, f"a native click on {window} lost focus")
+        ui1.wait_for("dashboard", f"ui.stats.window === '{window}' && ui.stats.status === 'ok'")
+        focused(window, f"the {window} response took focus away")
+        ui1.wait_for("dashboard", f"""((s) => s.scrollTop === 0 &&
+            s.querySelector('.stiles').getBoundingClientRect().bottom <= s.getBoundingClientRect().bottom)({sheet})""")
+    assert ui1.action("resize", window="dashboard", width=width, height=height)["ok"]
     assert ui1.native_click("dashboard", "#stats [data-window='30d']")["ok"]
     focused("30d", "a native click on 30 days lost focus")
     ui1.wait_for("dashboard", "Boolean(ui.stats && ui.stats.window === '30d' && ui.stats.status !== 'loading')", timeout=15)

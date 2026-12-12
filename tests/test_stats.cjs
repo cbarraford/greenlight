@@ -205,6 +205,51 @@ test("snapshot refreshes keep the Stats sheet mounted, focus stays trapped and '
   assert.equal(await page.$("#stats"), null, "global Escape did not close Stats");
 });
 
+async function scrollStatsToBottom(page){
+  await page.waitForFunction(() => !document.querySelector(".sheet.stats").getAnimations().length);
+  await page.mouse.move(240, 300);
+  await page.mouse.wheel(0, 10000);
+  await page.waitForFunction(() => {
+    const s = document.querySelector(".sheet.stats");
+    return s.scrollTop > 0 && s.scrollHeight - s.clientHeight - s.scrollTop <= 1;
+  });
+  await page.waitForTimeout(120); // let WebKit finish the wheel gesture
+}
+
+test("changing ranges at the bottom reveals the new summary and keeps focus", async page => {
+  await page.setViewportSize({width:480, height:550});
+  await open(page);
+  for (const w of ["30d", "7d"]) {
+    await scrollStatsToBottom(page);
+    await page.evaluate(s => window.mc.update(s), SNAP);
+    assert.ok(await page.$eval(".sheet.stats", s => s.scrollTop > 0));
+    await page.click(`#stats [data-window="${w}"]`);
+    const data = DATA(w);
+    if (w === "30d") data.dwell.steps[0].p95 = 604800;
+    await page.evaluate(d => window.mc.stats(d), data);
+    assert.equal(await page.evaluate(() => document.activeElement.dataset.window), w);
+    assert.equal(await page.textContent(".stats .stile:nth-child(3) b"), w === "30d" ? "7d" : "2h");
+    assert.ok(await page.$eval(".sheet.stats", s => {
+      const tiles = s.querySelector(".stiles").getBoundingClientRect();
+      return s.scrollTop === 0 && tiles.top >= s.querySelector(".shd").getBoundingClientRect().bottom &&
+        tiles.bottom <= s.getBoundingClientRect().bottom;
+    }), w + " summary hidden");
+  }
+});
+
+test("the clipped scorecard header scrolls with the narrow table", async page => {
+  await page.setViewportSize({width:480, height:420});
+  const data = DATA(); data.scorecard = Array(12).fill(data.scorecard[0]);
+  await open(page, data);
+  await scrollStatsToBottom(page);
+  await page.$eval("#stats-score thead th", th => th.scrollIntoView({block:"center"}));
+  assert.ok(await page.$eval("#stats-score tbody tr", row => {
+    const top = row.getBoundingClientRect().top;
+    return top >= document.querySelector(".stats .shd").getBoundingClientRect().bottom &&
+      top < row.closest(".sheet").getBoundingClientRect().bottom;
+  }));
+});
+
 test("the active window control survives a click and its stats response", async page => {
   await open(page);
   const windowButton = await page.$("#stats [data-window='30d']");

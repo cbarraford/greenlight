@@ -1084,6 +1084,7 @@ body:has(>main.ov){background:var(--canvas)}
   .stats .spair{grid-template-columns:minmax(0,1fr)}
   .stats .stiles{grid-template-columns:repeat(2,minmax(0,1fr))}
   .stats table,.stats tbody{display:block}
+  .stats table{position:relative}
   .stats thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
   .stats tbody tr{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--sp-2);padding:var(--sp-3) 0}
   .stats tbody th{grid-column:1/-1;max-width:none;font:var(--ds-type-strong)}
@@ -3798,7 +3799,11 @@ function gotStats(r){
   if (r.error) { st.status = "error"; st.err = String(r.error) } else { st.status = "ok"; st.data = r }
   statsRender();
 }
-function statsWindow(w){ const st = ui.stats; if (!st || st.window === w) return; st.window = w; st.data = null; statsAsk(); statsRender() }
+function statsWindow(w){
+  const st = ui.stats; if (!st || st.window === w) return;
+  document.querySelector("#stats .sheet").scrollTop = 0;
+  st.window = w; st.data = null; statsAsk(); statsRender();
+}
 function statsSpendBars(rows){  // one bar per (repo, harness): tokens; Claude's exact cost beside it, never another's
   const by = {};
   for (const r of rows) {
