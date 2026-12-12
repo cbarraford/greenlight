@@ -2,6 +2,7 @@
 import contextlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -349,6 +350,15 @@ def test_sigterm_to_the_runner_alone_exits_promptly(tmp_path):
     finally:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(runner.pid, 9)  # the orphaned `sleep 25`
+
+
+def test_tree_retries_an_interrupted_process_listing_once():
+    interrupted = subprocess.CompletedProcess(["ps"], -signal.SIGTERM, stdout="")
+    complete = subprocess.CompletedProcess(["ps"], 0, stdout="42 1\n43 42\n44 43\n")
+    with mock.patch.object(subprocess, "run", side_effect=[interrupted, complete]):
+        assert run_py_tests._tree(42) == [42, 43, 44]
+    with mock.patch.object(subprocess, "run", side_effect=[interrupted, interrupted]):
+        assert run_py_tests._tree(42) == [42]
 
 
 def test_a_timed_out_job_takes_what_it_started(tmp_path, monkeypatch):

@@ -12,7 +12,7 @@ SWIFT_SRCS = $(wildcard app/Sources/*.swift)
 SWIFT_TEST_SRCS = $(wildcard app/Tests/*.swift)
 DARWIN := $(filter Darwin,$(shell uname -s))
 
-.PHONY: help test lint check-diff coverage coverage-py coverage-js coverage-swift coverage-all setup-hooks test-py test-js test-webkit test-swift test-ui bughunt typecheck typecheck-py build restart deploy report sync dev-status
+.PHONY: help perf test lint check-diff coverage coverage-py coverage-js coverage-swift coverage-all setup-hooks test-py test-js test-webkit test-swift test-ui bughunt typecheck typecheck-py build restart deploy report sync dev-status
 
 help: ## list targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-15s %s\n", $$1, $$2}'
@@ -65,6 +65,16 @@ setup-hooks: ## install versioned .githooks for local pre-commit/pre-push checks
 
 test-py: ## Python tests (what CI runs; auto-routes pytest vs script suites)
 	$(PY) scripts/run_py_tests.py
+
+perf: ## Synthetic backend, interaction, and memory scorecard (requires Chromium and playwright-core)
+	$(PY) tests/bench_dashboard.py
+	$(PY) tests/bench_dashboard.py --unresolved
+	$(PY) tests/bench_dashboard.py --detail
+	node tests/test_list_perf.cjs
+	node tests/perf_terminal.cjs
+	node tests/perf_pty.cjs
+	node tests/perf_journeys.cjs
+	node tests/perf_memory.cjs
 
 test-js: ## page tests on Chromium, side by side (need playwright-core)
 	$(PY) scripts/run_js_tests.py

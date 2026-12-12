@@ -670,6 +670,13 @@ final class UITestServer {
                 let line = (try? JSONSerialization.data(withJSONObject: ["error": "uitest", "basement": b])).map { String(decoding: $0, as: UTF8.self) } ?? ""
                 app.dashFrame(line, server: req["server"] as? Bool ?? true)
                 done(["ok": !line.isEmpty])
+            case "heartbeat":  // a quiet tick through the real handler, without advancing the live stream sequence
+                guard let ts = req["ts"] as? Int, app.serverSnapObj != nil || app.localSnapObj != nil else {
+                    return done(["ok": false, "error": "no snapshot or timestamp"])
+                }
+                let start = ProcessInfo.processInfo.systemUptime
+                app.dashFrame("{\"kind\":\"heartbeat\",\"ts\":\(ts)}", server: app.serverSnapObj != nil)
+                done(["ok": true, "ms": (ProcessInfo.processInfo.systemUptime - start) * 1000])
             case "snapshots":  // --n N: the stream's last snapshot again, N times, through the real handler (dashFrame): the next N
                 // snapshots with nothing changed, landed now, not 5 s apart (Core.carryOn's "nothing happens over two more snapshots")
                 let server = app.serverSnapObj != nil

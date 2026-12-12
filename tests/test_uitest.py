@@ -2418,11 +2418,8 @@ PROBE_JS = """(() => {
       el.addEventListener(t, e => log.push({id, t, shift: e.shiftKey, b: e.buttons, dx: e.deltaX || 0, dy: e.deltaY || 0, x: e.clientX, y: e.clientY}), {passive: true});
   }
   document.body.appendChild(box);
-  // A hover can land as soon as layout exists. Let WebKit commit the new scroll layer
-  // after the preceding window resize before delivering the native wheel gesture.
-  const ready = () => { box.dataset.ready = 'yes' };
-  requestAnimationFrame(() => requestAnimationFrame(ready));
-  setTimeout(ready, 500);  // a background window may not receive animation frames
+  // The DOM can receive wheel events before WebKit commits its new scroll layer.
+  requestAnimationFrame(() => requestAnimationFrame(() => { box.dataset.painted = 'yes' }));
   return true;
 })()"""
 
@@ -2444,9 +2441,10 @@ def verify_native_pointer(ui: uitest.UITestSession) -> None:
     hover = "(id) => document.getElementById(id).matches(':hover')"
     assert ui.eval("dashboard", PROBE_JS)["result"] is True
     try:
+        ui.wait_for("dashboard", "document.getElementById('uitest-probe').dataset.painted === 'yes'", timeout=5)
         ui.wait_for("dashboard", """(() => {
           const s = document.getElementById('up-s');
-          return s.parentNode.dataset.ready === 'yes' && s.scrollHeight > s.clientHeight && s.scrollWidth > s.clientWidth;
+          return s.scrollHeight > s.clientHeight && s.scrollWidth > s.clientWidth;
         })()""", timeout=5)
         assert ui.native_hover("dashboard", "#up-a")["ok"]
         probe_seen(ui, "e.id === 'up-a' && e.t === 'pointerover'", "a hover onto #up-a")

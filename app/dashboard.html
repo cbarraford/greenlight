@@ -750,6 +750,8 @@ body.gl-hidden *,body.paused *{animation-play-state:paused !important}
 .lsec .rule{flex-grow:1}
 .lmore{border:0;background:none;color:var(--accent-fg);font:inherit;font-size:var(--fs-2);font-weight:500}
 .lrow{display:grid;grid-template-columns:20px minmax(0,1fr) 160px 196px 200px 40px;gap:var(--sp-4);align-items:center;padding:var(--sp-2) var(--sp-3);border-radius:var(--r-1);border:1px solid transparent}
+/* Defer offscreen layout on long lists. Use the measured height after first paint. */
+.list.long article.lrow{content-visibility:auto;contain-intrinsic-block-size:auto var(--ds-space-64)}
 .lrow:hover,.lrow.hl{background:var(--fill)}
 .lrow.lhead{padding-block:0 var(--ds-space-4);border-radius:0;border-bottom-color:var(--ds-border-subtle);background:none;font-size:var(--fs-1);font-weight:500;color:var(--text3)}
 .lhex{width:20px;height:20px}
@@ -2734,10 +2736,28 @@ function listRow(p){
 const LIST_GLANCE = {you: {label: "Needs you", glyph: "needs", keep: p => p.state === "needs" || p.state === "raised"},
   merge: {label: "Ready to merge", glyph: "merge", keep: p => p.step === "merge" && p.state !== "done" && p.state !== "crashed"}};
 const listKeeps = p => !ui.listOnly || (LIST_GLANCE[ui.listOnly] ? LIST_GLANCE[ui.listOnly].keep(p) : p.state === ui.listOnly);
-function renderList(main){
+// Only visible fields invalidate a row. In particular, idle_h drifts every scan and a
+// chat can start asking without a new snapshot. Live clocks tick separately by data-since.
+function listRowSig(p){
+  const a = p.agent, mr = p.mr || {};
+  return JSON.stringify([p.name, p._runHost, p.project, p.state, p.step, p.steps?.length, stepsOf(p),
+    sayOf(p), p.why, inDock(p), asking(p), trustAsking(p), agentSince(p), ago(a.idle_h),
+    a.state, a.type, a.tool, a.input, a.state === "waiting" && agentAsk(p),
+    mrTitle(p), mr.iid, mr.ref, mr.author, mr.draft, mr.role, mr.pipeline, mr.conflicts,
+    mr.threads, mr.approvals, mr.approvals_required]);
+}
+function renderList(main, live){
   const all = shown(), n = counts(), by = LGROUP[ui.listBy] ? ui.listBy : "state";
-  const list = h("div", {class:"list" + (main.clientWidth < 1100 ? " narrow" : "")});
-  list.append(h("div", {class:"lsum"},
+  const list = live || h("div", {class:"list"});
+  list.classList.toggle("narrow", main.offsetWidth < 1100);
+  list.classList.toggle("long", all.length > 80);
+  // Clearing a search can bring hundreds of rows back. Limit reuse to this list
+  // and let an obsolete snapshot's keys expire, even when a filter stays active.
+  const filtered = list._filtered ||= new WeakMap();
+  const oldRows = new Map([...list.querySelectorAll("article.lrow")].map(row => [row._rowSig, row]));
+  const next = [], summary = h("div", {class:"lsum"});
+  next.push(summary);
+  summary.append(
     h("div", {class:"lchips"}, (g => g ? [h("button", {class:"lchip", "aria-pressed":"true", title:"Show every workspace",
         onclick: () => { ui.listOnly = null; renderMain() }}, icon(g.glyph, 12, ""), g.label, h("b", {}, all.filter(g.keep).length))] : [])(LIST_GLANCE[ui.listOnly]),
       ORDER.filter(k => n[k] || ui.listOnly === k).map(k => h("button", {class:"lchip", "aria-pressed": String(ui.listOnly === k),
@@ -2745,26 +2765,50 @@ function renderList(main){
     h("div", {class:"lgrp"}, "Group by",
       h("div", {class:"seg", role:"group", "aria-label":"Group by"}, [["state", "State"], ["project", "Project"], ["step", "Step"]].map(([k, t]) =>
         h("button", {"aria-pressed": String(by === k), onclick: () => { ui.listBy = k; localSet("listBy", k); renderMain() }}, t))),
-      h("span", {id:"lshow"}))));
-  list.append(h("div", {class:"lrow lhead", "aria-hidden":"true"}, h("span"), h("span", {}, "Merge request"), h("span", {}, "Lifecycle"), h("span", {}, "Signals"), h("span", {}, "Agent · next"), h("span", {style:"text-align:right"}, "Age")));
+      h("span", {id:"lshow"})));
+  next.push(h("div", {class:"lrow lhead", "aria-hidden":"true"}, h("span"), h("span", {}, "Merge request"), h("span", {}, "Lifecycle"), h("span", {}, "Signals"), h("span", {}, "Agent · next"), h("span", {style:"text-align:right"}, "Age")));
   const ps = all.filter(p => matches(p) && listKeeps(p)).sort(byMatch), groups = new Map(), q = searching();  // a search: the best match's group first, and first in it
-  if (ps.length < all.length) list.querySelector("#lshow").textContent = `${ps.length} of ${all.length}`;  // only when a filter hides some
+  if (ps.length < all.length) summary.querySelector("#lshow").textContent = `${ps.length} of ${all.length}`;  // only when a filter hides some
   if (by === "state" && !q) ORDER.forEach(k => groups.set(k, []));
   for (const p of ps) { const k = LGROUP[by](p); groups.has(k) || groups.set(k, []); groups.get(k).push(p) }
   for (const [k, rows] of groups) {
     if (!rows.length) continue;
     const st = by === "state" && STATE[k], fold = st && k === "done" && !ui.listOnly && !ui.showDone && !q;  // a search shows the done ones it finds
     rows.sort((a, b) => byMatch(a, b) || ORDER.indexOf(a.state) - ORDER.indexOf(b.state) || asking(b) - asking(a) || (b.agent.idle_h || 0) - (a.agent.idle_h || 0));  // a blocked question first, as on the overview
-    list.append(h("h2", {class:"lsec"}, st ? stateGlyph(st) : null,
+    next.push(h("h2", {class:"lsec"}, st ? stateGlyph(st) : null,
       st ? st.label : k, h("b", {}, rows.length), h("span", {class:"rule"}),
       !q && (fold || k === "done" && ui.showDone) ? h("button", {class:"lmore", onclick: () => { ui.showDone = !ui.showDone; renderMain() }}, fold ? "Show" : "Hide") : null));
-    if (!fold) rows.forEach(p => list.append(listRow(p)));
+    if (!fold) for (const p of rows) {
+      const sig = listRowSig(p), cached = filtered.get(p);
+      let row = oldRows.get(sig);
+      if (!row && cached?._rowSig === sig && !cached.isConnected) row = cached;
+      if (row) {
+        oldRows.delete(sig);
+        dockable(p);  // refresh the drag target from the new snapshot
+        if (!row.isConnected) {
+          row.classList.remove("hl");
+          const elapsed = row.querySelector("[data-since]");
+          if (elapsed) elapsed.textContent = clock(Number(elapsed.dataset.since) || null);
+        }
+      } else row = listRow(p);
+      row._rowSig = sig;
+      filtered.set(p, row);
+      next.push(row);
+    }
     if (q && !SEARCH.top) SEARCH.top = rows[0].name;  // Enter's: the first row, as sorted here
   }
   const chipHides = ui.listOnly ? all.filter(p => matches(p) && !listKeeps(p)).length : 0;
-  if (q) list.querySelector("#lshow").replaceWith(searchNote(ps.length, listKeeps, [chipHides, `${chipHides} past the filter`, () => { ui.listOnly = null; renderMain() }]));  // the matches it found, and where the others are
-  if (!ps.length) list.append(h("div", {class:"empty", style:"position:static;padding:60px"}, h("b", {}, "Nothing matches")));
-  main.append(list);
+  if (q) summary.querySelector("#lshow").replaceWith(searchNote(ps.length, listKeeps, [chipHides, `${chipHides} past the filter`, () => { ui.listOnly = null; renderMain() }]));  // the matches it found, and where the others are
+  if (!ps.length) next.push(h("div", {class:"empty", style:"position:static;padding:60px"}, h("b", {}, "Nothing matches")));
+  // Drop obsolete children first so a single changed row never moves all its siblings.
+  const keep = new Set(next);
+  for (const el of [...list.children]) if (!keep.has(el)) el.remove();
+  let cursor = list.firstChild;
+  for (const el of next) {
+    if (el === cursor) cursor = cursor.nextSibling;
+    else list.insertBefore(el, cursor);
+  }
+  if (!live) main.append(list);
 }
 /* ---------- Full send: workspaces handed to Chief, who drives each to merge on a strong model and stops only to ask ---------- */
 const FS_DEFAULT = {harness: "claude", model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high"};  // an older backend sends none
@@ -2917,7 +2961,10 @@ const fsFoldSave = () => localSet("fsFold", JSON.stringify([...ui.fsFold]));
 function fsFold(key){  // fold a group shut, or open it again: kept through refreshes and relaunches
   if (ui.fsFold.has(key)) ui.fsFold.delete(key); else ui.fsFold.add(key);
   fsFoldSave();
-  renderMain();  // renderMain gives the header its keys back, by id
+  renderMain();
+  // macOS WebKit can click a button without focusing it, so renderMain
+  // may have had no focused header to restore.
+  keysHere(() => document.getElementById("fsgt-" + cssId(key))?.focus({preventScroll: true}));
 }
 function fsGroup(g){  // one stage's rows. One lifecycle among them: its steps head the columns, with how many are at each; mixed, each row says its own step
   const xs = g.rows, ls = new Set(xs.map(p => arr(p.steps).join(" "))), one = ls.size === 1, n = Math.max(...xs.map(p => arr(p.steps).length));
@@ -3397,7 +3444,7 @@ function sendNotes(p){
 // dash.py tree diff|goal|hold|info|rm|feedback answered (mc.tree): each lands on the page that asked, if it's still open
 function pageTree(o){
   const pg = ui.page, p = pg && puckOf(pg.name), mine = !!p && p.path === o.path, who = (p && p.name) || String(o.path || "").split("/").pop();
-  const setLiveGoal = g => { p.goal_live = g; const raw = puckOf(pg.name, true); if (raw) raw.goal_live = g; searchStale() };
+  const setLiveGoal = g => { const raw = puckOf(pg.name, true); rememberRow(raw); p.goal_live = g; if (raw) raw.goal_live = g; searchStale() };
   if (o.op === "diff") return diffShown(o);
   if (o.op === "edit") return o.error ? note("Didn't open the editor", o.error, true) : undefined;
   if (o.op === "feedback") {
@@ -4763,7 +4810,11 @@ function renderMain(){
   const fsv = main.querySelector(".fsv"), fsKeep = fsv && {tw: fsv.querySelector(".fstw")?.scrollTop || 0}, fsPb = fsv?.querySelector(".fspb:not([hidden])");  // Full send: its table and log, as .w-log
   if (fsPb) ui.fsPb = [fsv.dataset.k, fsPb.scrollTop];  // a folded log keeps the place it was folded at
   const prevCells = !ui.page && shows("hex") && ui.view === "overview" ? new Map([...main.querySelectorAll(".fieldwrap > .cell[data-name]")].map(el => [el.dataset.name, el])) : null;
-  main.replaceChildren(); main.classList.remove("ov", "fsmode"); main.style.overflowY = ""; ui.dk = {}; SEARCH.top = null;  // each view names its first match
+  const liveList = main.firstElementChild?.classList.contains("list") && ui.snap && !ui.page && shows("hex")
+    && ui.view !== "fullsend" && (ui.view === "list" || main.offsetWidth < 560) && shown().length ? main.firstElementChild : null;
+  if (liveList) main.querySelector(":scope > .fsgap")?.remove();
+  else main.replaceChildren();
+  main.classList.remove("ov", "fsmode"); main.style.overflowY = ""; ui.dk = {}; SEARCH.top = null;  // each view names its first match
   document.body.classList.toggle("nohex", !shows("hex"));
   if (!ui.snap) { main.classList.add("ov"); const bad = CONN.failed, retrying = !bad && CONN.tries > 0;
     const retry = () => { CONN.tries++; CONN.refocus = true; post({cmd: "ready"}); armConn(); renderMain(); footer(); document.querySelector("#main .empty").focus() };  // the page's own hello again: the app answers with the latest update
@@ -4779,7 +4830,7 @@ function renderMain(){
   else if (!shows("hex")) { if (shows("agents")) main.append(agentsStrip()) }  // a view's own window; the hive stays in the main one
   else if (ui.view === "fullsend") renderFullSend(main);  // its own empty state; never the list's narrow fallback
   else if (!shown().length) renderNone(main);  // one empty state for every view
-  else if (ui.view === "list" || main.clientWidth < 560) renderList(main);
+  else if (liveList || ui.view === "list" || main.clientWidth < 560) renderList(main, liveList);
   else renderOverview(main, prevCells);
   if (ui.snap && !ui.page && shows("hex") && ui.view !== "fullsend" && main.scrollHeight > main.clientHeight) main.append(h("div", {class: "fsgap", "aria-hidden": "true"}));  // scrolled to the end, nothing stays under the Full send box
   main.scrollTop = keep;
@@ -5876,6 +5927,10 @@ addEventListener("keydown", e => {
   else if (!e.shiftKey && k === "j") { e.preventDefault(); post({cmd: "palette", mode: "jump"}) }
   else if (e.shiftKey && k === "p") { e.preventDefault(); post({cmd: "palette", mode: "actions"}) }
 });
+// A heartbeat used to resend the authoritative rows. Save only rows changed
+// locally so an optimistic reply cannot count as its own stream confirmation.
+const beforeEdit = new Map();
+function rememberRow(p){ if (p && !beforeEdit.has(p)) beforeEdit.set(p, {...p}) }
 window.mc = {
   paletteAction(id, arg){
     if (id === "view" && VIEWS.includes(arg)) { ui.page = null; ui.view = arg; localSet("view", arg); render(); return true }
@@ -5951,6 +6006,7 @@ window.mc = {
     }
     const p = ui.raw && arr(ui.raw.pucks).find(x => x.name === r.name && (!r.host || !x._runHost || x._runHost === r.host));  // the twin it went to
     if (p) {
+      rememberRow(p);
       p.full_send = !!r.full_send; p.full_send_since = r.full_send_since ?? null;
       if (Array.isArray(r.activity)) p.activity = r.activity;
     }
@@ -5968,6 +6024,7 @@ window.mc = {
     if (ui.raw && Array.isArray(ui.raw.pucks)) {
       const p = ui.raw.pucks.find(x => x.name === r.name);
       if (p) {
+        rememberRow(p);
         p.steward = !!r.steward;
         if (r.steward_drift) p.steward_drift = r.steward_drift; else delete p.steward_drift;
         if (Array.isArray(r.activity)) p.activity = r.activity;
@@ -5999,8 +6056,18 @@ window.mc = {
     }
     footer();
   },
+  heartbeat(meta){
+    if (!ui.raw) return;  // ready always receives a full snapshot
+    const snap = {...ui.raw};
+    for (const key of ["ts", "usage", "hostMetrics", "halves"]) {
+      if (Object.hasOwn(meta, key)) snap[key] = meta[key]; else delete snap[key];
+    }
+    if (beforeEdit.size) snap.pucks = snap.pucks.map(p => beforeEdit.get(p) || p);
+    mc.update(snap);
+  },
   update(snap){
     if (!snap || snap.error) return;
+    beforeEdit.clear();
     clearTimeout(CONN.t); clearTimeout(CONN.t5); CONN.failed = CONN.refocus = false;
     const recv = Date.now() / 1000;
     if (snap.ts) ui.skew = recv - snap.ts;
