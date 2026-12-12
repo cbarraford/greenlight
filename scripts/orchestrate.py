@@ -908,6 +908,14 @@ def launched_model(agent):
     return LAST_LAUNCH.get("model") or harness.default_model_for(agent)[0] or "default"
 
 
+def _failed_preflight_read(r, exc):
+    """A failed read never authorizes a launch. Recheck transient failures on the bounded queue without copying argv."""
+    if (isinstance(exc, (TimeoutError, ConnectionError, subprocess.TimeoutExpired, greenlight.SlotBusy))
+            or getattr(exc, "_gl_class", None) in greenlight.RETRYABLE_FORGE_CLASSES):
+        fullsend.wake(r, time.time() + 60)
+    return type(exc).__name__
+
+
 def _launch_rejected(err):
     """Positive evidence of a refused launch. A timeout, EOF or transport error may have started an agent."""
     if err.startswith(("rejected: could not prepare the brief (", "rejected: could not recheck workspace before quota fallback:")):
@@ -981,7 +989,7 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
                         if any(x.get("state") in ("working", "waiting") for x in w.get("agents") or []):
                             return None, "rejected: newly linked workspace active before quota fallback"
             except Exception as e:
-                return None, f"rejected: could not recheck workspace before quota fallback: {type(e).__name__}"
+                return None, f"rejected: could not recheck workspace before quota fallback: {_failed_preflight_read(r, e)}"
         fs = fullsend.route() if fullsend.is_member(r) else None
         try:
             prompt = brief(r, card, handoff)
@@ -1261,7 +1269,7 @@ def _rereview_live_ready(r, peers):
     try:
         live = live_worktree(r)
     except Exception as e:  # noqa: BLE001
-        return f"couldn't re-read workspace before re-review fix: {str(e)[:100]}"
+        return f"couldn't re-read workspace before re-review fix: {_failed_preflight_read(r, e)}"
     if live is None or branch_changed(r, live) or link_changed(r, live) or \
             (live.get("comment") or "").strip() != (r.get("comment") or "").strip():
         return "workspace branch, link, or goal changed during diff re-review"
@@ -1271,7 +1279,7 @@ def _rereview_live_ready(r, peers):
         if (r.get("mr") or {}).get("iid") and current_mr_state(r) != scanned_mr_state(r):
             return "MR head or lifecycle step changed during diff re-review"
     except Exception as e:  # noqa: BLE001
-        return f"couldn't re-read MR state during diff re-review: {str(e)[:100]}"
+        return f"couldn't re-read MR state during diff re-review: {_failed_preflight_read(r, e)}"
     for peer in peers:
         if peer["id"] == r["id"] or (peer.get("forge"), peer.get("project"), (peer.get("mr") or {}).get("iid")) != \
                 (r.get("forge"), r.get("project"), (r.get("mr") or {}).get("iid")):
@@ -1279,7 +1287,7 @@ def _rereview_live_ready(r, peers):
         try:
             other = live_worktree(peer)
         except Exception as e:  # noqa: BLE001 - fail closed on peer lookup failure
-            return f"couldn't recheck linked workspace before re-review fix: {str(e)[:100]}"
+            return f"couldn't recheck linked workspace before re-review fix: {_failed_preflight_read(r, e)}"
         if other is None or any(x.get("state") in ("working", "waiting") for x in other.get("agents") or []):
             return "another workspace has an active agent for this MR"
         if any(d.get("pending") for d in ws_state.load(peer["card"]).get("dispatches") or []):
@@ -2040,7 +2048,7 @@ def _resolve_peer_repo_project(r, w, repo_id, projects_by_repo, *, fetch_missing
             full = greenlight.orca("worktree", "list", "--limit", "10000")["worktrees"]
             projects_by_repo = {x["repoId"]: greenlight.forge_project(x.get("projectId")) for x in full if x.get("projectId")}
         except Exception as e:
-            return False, None, f"couldn't identify a newly linked repository: {str(e)[:100]}"
+            return False, None, f"couldn't identify a newly linked repository: {_failed_preflight_read(r, e)}"
     project = greenlight.forge_project(w.get("projectId")) or projects_by_repo.get(w["repoId"])
     if project != (r.get("forge"), r.get("project")):
         return (False, projects_by_repo, missing_err) if project is None else (False, projects_by_repo, None)
@@ -2804,7 +2812,7 @@ def _check_dispatch_mr_fresh(r, name, current):
             try:
                 current = current_mr_state(r)
             except Exception as e:
-                return [f"dispatch failed on {name}: couldn't re-read MR state: {str(e)[:100]}"]
+                return [f"dispatch failed on {name}: couldn't re-read MR state: {_failed_preflight_read(r, e)}"]
         if current != scanned_mr_state(r):
             return [f"left {name}: MR head or lifecycle step changed since scan; dispatch needs a fresh plan"]
         return None
@@ -2813,7 +2821,7 @@ def _check_dispatch_mr_fresh(r, name, current):
             if branch_has_open_mr(r):
                 return [f"left {name}: a new MR opened since scan; dispatch needs a fresh plan"]
         except Exception as e:
-            return [f"dispatch failed on {name}: couldn't recheck branch MR: {str(e)[:100]}"]
+            return [f"dispatch failed on {name}: couldn't recheck branch MR: {_failed_preflight_read(r, e)}"]
     return None
 
 
@@ -2829,7 +2837,7 @@ def _check_dispatch_mr_and_peers(r, name, a, live, v, current, peers):
         try:
             other = live_worktree(peer)
         except Exception as e:
-            return None, [f"dispatch failed on {name}: couldn't recheck another workspace: {str(e)[:100]}"]
+            return None, [f"dispatch failed on {name}: couldn't recheck another workspace: {_failed_preflight_read(r, e)}"]
         if other is None or any(x.get("state") in ("working", "waiting") for x in other.get("agents") or []):
             return None, [f"left {name}: another workspace has an active agent for this MR"]
         peer_card = ws_state.load(peer["card"])
@@ -2849,7 +2857,7 @@ def _check_dispatch_newly_linked(r, name, live):
     try:
         current_worktrees = greenlight.orca("worktree", "ps", "--limit", "10000")["worktrees"]
     except Exception as e:
-        return [f"dispatch failed on {name}: couldn't recheck linked workspaces: {str(e)[:100]}"]
+        return [f"dispatch failed on {name}: couldn't recheck linked workspaces: {_failed_preflight_read(r, e)}"]
     link_field = "linkedPR" if r.get("forge") == "github" else "linkedGitLabMR"
     projects_by_repo = None
     for w in current_worktrees:
@@ -2962,7 +2970,7 @@ def _preflight_dispatch(r, name, v, snapshot, rate_limit_handoff):
     try:
         live = live_worktree(r, snapshot) if v and v.get("choice") == FORK[-1] else live_worktree(r)
     except Exception as e:
-        return None, None, [f"dispatch failed on {name}: couldn't re-read active agents: {str(e)[:100]}"]
+        return None, None, [f"dispatch failed on {name}: couldn't re-read active agents: {_failed_preflight_read(r, e)}"]
     if live is None:
         return None, None, [f"dispatch failed on {name}: workspace gone since scan"]
     if branch_changed(r, live) or link_changed(r, live):
@@ -2976,7 +2984,7 @@ def _preflight_dispatch(r, name, v, snapshot, rate_limit_handoff):
         try:
             current = current_mr_state(r)
         except Exception as e:
-            return None, None, [f"left {name}: couldn't re-read MR lifecycle: {str(e)[:100]}"]
+            return None, None, [f"left {name}: couldn't re-read MR lifecycle: {_failed_preflight_read(r, e)}"]
         if current != scanned_mr_state(r):
             return None, None, [f"left {name}: MR head or lifecycle step changed since scan"]
     return live, current, None
@@ -3036,7 +3044,7 @@ def _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, r
     try:
         latest = live_worktree(r)
     except Exception as e:
-        return [f"dispatch failed on {name}: couldn't re-read goal before launch: {str(e)[:100]}"]
+        return [f"dispatch failed on {name}: couldn't re-read goal before launch: {_failed_preflight_read(r, e)}"]
     if (latest is None or branch_changed(r, latest) or link_changed(r, latest)
             or (latest.get("comment") or "").strip() != (r.get("comment") or "").strip()):
         return [f"left {name}: workspace goal or link changed before launch"]

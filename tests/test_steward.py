@@ -296,6 +296,32 @@ def test_passing_audit_needs_no_builder_quota(pending_repair, gl_home, monkeypat
     assert not prompts and row["next"]["step"] == "verified"
 
 
+@pytest.mark.parametrize("lookup", ["live_worktree", "current_mr_state"])
+def test_repair_rechecks_after_transient_read_failure(pending_repair, monkeypatch, tmp_path, lookup):
+    import microtick
+
+    row, prompts, _, tick = pending_repair
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
+    marker = str(tmp_path / "repair")
+
+    def unavailable(*args, **kwargs):
+        raise subprocess.TimeoutExpired(["gh", marker], timeout=30)
+
+    with monkeypatch.context() as outage:
+        outage.setattr(orchestrate, lookup, unavailable)
+        result = tick()
+    card = ws_state.load(row["card"])
+    assert not card["dispatches"] and not prompts and not decisions.load()
+    assert marker not in json.dumps([result, card])
+    assert card["steward_pending_rereview_sha"] == row["mr"]["sha"]
+    assert microtick.next_due() == now + 60
+    now += 60
+    assert "dispatched" in tick()[0] and len(prompts) == 1
+    assert ws_state.load(row["card"])["steward_reviewed_sha"] == "previous"
+
+
 def test_repair_retries_a_confirmed_refusal(pending_repair, monkeypatch):
     row, prompts, _, tick = pending_repair
     with monkeypatch.context() as mp:

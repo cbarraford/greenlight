@@ -1057,6 +1057,70 @@ def test_quota_holds_schedule_the_first_known_reset(recovery, monkeypatch):
     assert not launches and not ws_state.load(row["card"])["dispatches"]
 
 
+@pytest.mark.parametrize("lookup", ["agents", "mr", "links", "goal"])
+def test_transient_launch_read_gets_one_fresh_scan(recovery, monkeypatch, tmp_path, lookup):
+    row, launches, tick = recovery
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
+    marker = str(tmp_path / "lookup")
+    live = orchestrate.live_worktree
+    reads = []
+
+    def unavailable(*args, **kwargs):
+        reads.append(lookup)
+        if lookup == "goal" and len(reads) == 1:
+            return live(*args, **kwargs)  # the final check fails after a successful preflight
+        if lookup == "mr":
+            raise greenlight._cmd_error(marker, tool="gh", msg_class="network")
+        raise TimeoutError(marker)
+
+    with monkeypatch.context() as outage:
+        if lookup == "links":
+            outage.setattr(greenlight, "orca", unavailable)
+        elif lookup == "mr":
+            outage.setattr(orchestrate, "current_mr_state", unavailable)
+        else:
+            outage.setattr(orchestrate, "live_worktree", unavailable)
+        result = tick()
+    card = ws_state.load(row["card"])
+    assert reads and not launches and not card["dispatches"] and "fs_recovery" not in card
+    assert marker not in json.dumps([result, card])
+    due = time.time() + 60
+    assert microtick.next_due() == due
+
+    def retry(path, timeout):
+        assert path == str(tmp_path.resolve())
+        tick(60)
+        return 0
+
+    assert not microtick.run_due(now=due - 1, runner=retry)
+    drained = microtick.run_due(now=due, runner=retry)
+    assert [d["rc"] for d in drained] == [0] and len(launches) == 1
+    assert not microtick.run_due(now=due + 1, runner=retry)
+
+
+def test_preflight_outage_respects_recheck_limit(recovery, monkeypatch):
+    row, launches, tick = recovery
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
+
+    def offline(*args, **kwargs):
+        raise ConnectionError
+
+    def retry(path, timeout):
+        tick(60)
+        return 0
+
+    with monkeypatch.context() as outage:
+        outage.setattr(orchestrate, "live_worktree", offline)
+        tick()
+        for _ in range(microtick.CHAIN_MAX):
+            assert microtick.next_due() == time.time() + 60
+            assert [d["rc"] for d in microtick.run_due(now=time.time() + 60, runner=retry)] == [0]
+    assert microtick.next_due() is None
+    assert not launches and not ws_state.load(row["card"])["dispatches"]
+    tick()  # the ordinary scheduled scan can still resume it
+    assert len(launches) == 1
+
+
 @pytest.mark.parametrize("reason", ["permission denied", "invalid agent", "rejected", "usage limit", "login expired"])
 def test_confirmed_refusal_clears_pending_without_copying_adapter_text(recovery, monkeypatch, reason):
     row, launches, tick = recovery
