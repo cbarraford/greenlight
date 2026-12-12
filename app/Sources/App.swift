@@ -2457,6 +2457,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     web?.callJS("window.term && term.exited", [tid, Int(code)])
                 }
             )
+            hooks.inputRejected = { [weak self, weak web] in
+                self?.toastTerm(web, "Terminal busy. Input was not sent. Try again when the program resumes.")
+            }
             if termBridge.open(id: id, host: at.host, session: session, cwd: at.cwd, cols: cols, rows: rows, run: run, from: from, hooks: hooks) {
                 let wd = DispatchWorkItem { [weak self, weak web] in
                     guard let self, !gotOpened, !gotPrompt, self.termBridge.hasPane(id) else { return }

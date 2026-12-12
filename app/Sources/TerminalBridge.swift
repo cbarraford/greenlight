@@ -62,9 +62,20 @@ extension App {
             if runsScripts(ws), let at = paneTarget(ws) { termBridge.warm(host: at.host, cwd: at.cwd) }
         case "in":
             let d = b["d"] as? String ?? ""
+            if b["reply"] as? Bool == true {
+                if !termBridge.write(id: id, text: d) { ptys[id]?.write(d) }
+                return  // protocol replies are neither user activity nor replayable input
+            }
+            let limit = termBridge.inputLimit(id: id)
+            guard d.utf8.count <= limit else {
+                return toastTerm(web, "Input exceeds the \(limit / 1024) KiB terminal limit. Paste in smaller parts.")
+            }
             if var q = ptyPendingIn[id] {
                 let used = q.reduce(0) { $0 + $1.utf8.count }
-                if used + d.utf8.count <= 4096 { q.append(d); ptyPendingIn[id] = q }
+                guard used + d.utf8.count <= 2 * limit else {
+                    return toastTerm(web, "Terminal still starting. Input was not sent. Try again at the prompt.")
+                }
+                q.append(d); ptyPendingIn[id] = q
             }
             if !termBridge.write(id: id, text: d) { ptys[id]?.write(d) }
             greenlight.active()

@@ -2472,6 +2472,26 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               parsed && payload && survives && always && blocked && plain && roundTrip)
     }
 
+    do {
+        let slow = Pty()
+        var output = Data()
+        slow.onOutput = { output.append($0) }
+        slow.start(cols: 80, rows: 24, cmd: "stty raw -echo && echo READY && sleep 3 && head -c 131073 | wc -c")
+        let deadline = Date() + 10
+        func received(_ text: String) -> Bool {
+            while !String(decoding: output, as: UTF8.self).contains(text) && Date() < deadline {
+                RunLoop.main.run(until: Date() + 0.05)
+            }
+            return String(decoding: output, as: UTF8.self).contains(text)
+        }
+        if received("READY") {
+            slow.write(String(repeating: "x", count: 131072))
+            slow.write("y")
+        }
+        check("pty: a paused reader receives the paste tail and next key", received("131073"))
+        slow.stop()
+    }
+
     // 14. Fast terminal tab launch: direct Pty exec, SshMux socket/args, and paneLaunch (no outer login shells)
     do {
         let env = Pty.ptyEnv()

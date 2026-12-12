@@ -4396,6 +4396,147 @@ test("term.bootstrap still runs restore even when an earlier step throws", async
   const opens = (await posts(page, "open")).slice(before);
   assert.ok(opens.some(m => m.session === "mc-boot-recover"), "restore opened the saved tab despite workspaces throwing");
 });
+test("terminal review: OSC 52 spans reads without keeping unsolicited payloads or rescanning a copy", async page => {
+  const stats = await page.evaluate(() => {
+    const p = cur.focus, feed = s => term.feed(p.id, btoa(s));
+    feed(TMUX_MARK + "\x1b]52;c;");
+    const block = "a".repeat(16384);
+    for (let i = 0; i < 64; i++) feed(block);
+    const discarded = !p.c52.parts;
+    feed("\x1b"); feed("\\");
+    p.clips = 2; p.clipAt = Date.now();
+    for (const c of "\x1b]52;c;") feed(c);
+    for (let i = 0; i < 8; i++) feed(block);
+    const pieces = p.c52.parts.length;
+    feed("\x1b"); feed("\\\x1b]52;;Qg==\x07");
+    return [discarded, pieces, p.clips, p.c52];
+  });
+  assert.deepEqual(stats, [true, 8, 0, null]);
+  assert.deepEqual((await posts(page, "copy")).map(m => m.text.length), [98304, 1]);
+});
+
+test("terminal review: history keeps 10k rows, anchors the reader and rebases metadata on eviction", async page => {
+  const result = await page.evaluate(() => {
+    const p = cur.focus, t = p.t, feed = s => term.feed(p.id, btoa(s));
+    let n = 0;
+    const lines = count => feed(Array.from({length: count}, () => "line" + n++ + "\r\n").join(""));
+    for (let i = 0; i < 36; i++) lines(300);
+    const length = t.getScrollbackLength();
+    t.scrollToLine(100);
+    const top = () => t.buffer.active.getLine(t.getScrollbackLength() - t.viewportY).translateToString(true);
+    const first = top(); lines(1); const next = top();
+    t.scrollToBottom();
+    let prev = t.getScrollbackLength(), lost = 0;
+    while (n < 50000) {
+      t.scrollToLine(100);
+      const mark = prev - 100, sm = t.selectionManager;
+      sm.selectionStart = {absoluteRow: mark, col: 0}; sm.selectionEnd = {absoluteRow: mark, col: 3};
+      p.prompts = [0, mark]; p.promptAt = mark;
+      p.osc8Rows = new Map([[0, []], [mark, []]]);
+      const old = top(); lines(50);
+      const now = t.getScrollbackLength();
+      if (now < prev) {
+        lost = prev + 50 - now;
+        return {length, first, next, lost, anchored: old === top(), marks: p.prompts, expected: mark - lost,
+          selected: t.getSelection(), prompt: p.promptAt, links: [...p.osc8Rows.keys()]};
+      }
+      t.scrollToBottom(); prev = now;
+    }
+    throw new Error("history never evicted a page");
+  });
+  assert.ok(result.length >= 10000 && result.lost > 0);
+  assert.equal(result.first, result.next);
+  assert.ok(result.anchored);
+  assert.equal(result.selected, "line");
+  assert.deepEqual(result.marks, [result.expected]);
+  assert.deepEqual(result.links, [result.expected]);
+  assert.equal(result.prompt, result.expected);
+  await page.keyboard.press("a");
+  assert.equal(await page.evaluate(() => cur.focus.t.viewportY), 0, "typing follows the live grid");
+});
+
+test("terminal review: rapid zoom sends final PTY geometry", async page => {
+  await page.waitForTimeout(120);
+  await page.evaluate(() => { zoom(16); zoom(17); zoom(18) });
+  await page.waitForTimeout(300);
+  const {grid, fit, last} = await page.evaluate(() => {
+    const p = cur.focus, size = __posts.filter(m => m.cmd === "size" && m.id === p.id).pop();
+    return {grid: [p.t.cols, p.t.rows], fit: p.fit.proposeDimensions(), last: [size.cols, size.rows]};
+  });
+  assert.deepEqual(grid, [fit.cols, fit.rows]);
+  assert.deepEqual(last, grid);
+});
+
+test("terminal review: OSC 8 spans distinguish identical labels and plain overwrites", async page => {
+  const urls = await page.evaluate(() => {
+    const p = cur.focus, t = p.t, r = host0(p).getBoundingClientRect();
+    const hit = x => cellLinkAt(p, {clientX: r.left + x * r.width / t.cols, clientY: r.top + 4})?.url || null;
+    const feed = s => term.feed(p.id, btoa(s)), link = n => "\x1b]8;;https://example.org/" + n + "\x07docs\x1b]8;;\x1b\\";
+    for (const c of link(1)) feed(c);
+    feed(" " + link(2));
+    const first = [hit(1), hit(6)]; feed("\r\x1b[2Kdocs");
+    const plain = hit(1);
+    feed("\x1b[2J\r" + link(3));
+    return [...first, plain, hit(1)];
+  });
+  assert.deepEqual(urls, ["https://example.org/1", "https://example.org/2", null, "https://example.org/3"]);
+});
+
+test("terminal review: Find selects exact wide, single, last-column and wrapped matches", async page => {
+  const matches = await page.evaluate(() => {
+    const t = cur.focus.t, search = q => {
+      $("fq").value = q; findScan();
+      return [t.hasSelection(), t.getSelection().replace(/\n/g, "")];
+    };
+    t.write("A中target!\r\n" + "x".repeat(t.cols - 3) + "界Zwrap");
+    return ["target", "A", "Z", "界Zwrap"].map(search);
+  });
+  assert.deepEqual(matches, ["target", "A", "Z", "界Zwrap"].map(s => [true, s]));
+});
+
+test("terminal review: protocol replies preserve history, focus and fresh PTY modes", async page => {
+  const result = await page.evaluate(() => {
+    const p = cur.focus, t = p.t, feed = s => term.feed(p.id, btoa(s));
+    const take = () => __posts.splice(0).filter(m => m.cmd === "in").map(m => [m.d, m.reply]);
+    feed("\x1b[?1004h"); t.focus(); take(); t.element.blur(); t.focus();
+    const focus = take(), requests = "\x1b[6n\x1b[c\x1b[>c\x1b[18t\x1b]11;?\x07";
+    feed("\x1bPignore\x1b[c\x1b\\");
+    const ignored = take();
+    feed(requests);
+    const direct = take();
+    feed(TMUX_MARK); p.hist = true; p.restoredResume = {app: "test"};
+    for (const c of requests) feed(c);
+    const mux = take(), kept = p.hist && !!p.restoredResume;
+    feed("\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h");
+    term.exited(p.id, 255); reconnect(p, true);
+    const reset = [t.hasBracketedPaste(), t.hasMouseTracking(), t.hasFocusEvents(), t.wasmTerm.isAlternateScreen()];
+    feed(TMUX_MARK + "\x1b[?2004h");
+    return {focus, ignored, direct, mux, kept, reset, reattached: p.tmux && t.hasBracketedPaste()};
+  });
+  assert.deepEqual(result.focus, [["\x1b[O", true], ["\x1b[I", true]]);
+  assert.deepEqual(result.ignored, []);
+  assert.equal(result.direct.length, 5);
+  assert.ok(result.direct.every(m => m[1]));
+  assert.deepEqual(result.direct, result.mux);
+  assert.ok(result.kept && result.reattached);
+  assert.deepEqual(result.reset, [false, false, false, false]);
+});
+
+test("terminal review: live direct SGR mouse handles press, drag, release and wheel with Shift selection", async page => {
+  const {feed, at, ins} = await selPane(page);
+  await feed("example\x1b[?1002h\x1b[?1006h");
+  await page.mouse.move(...at(2, 1)); await page.mouse.down();
+  await page.mouse.move(...at(5, 1)); await page.mouse.up();
+  await page.mouse.wheel(0, -30); await page.waitForTimeout(100);
+  const sent = await ins();
+  assert.deepEqual(sent.slice(0, 3), ["\x1b[<0;2;1M", "\x1b[<32;5;1M", "\x1b[<0;5;1m"]);
+  assert.match(sent[3], /^\x1b\[<64;5;1M/);
+  await page.keyboard.down("Shift"); await page.mouse.move(...at(1, 1)); await page.mouse.down();
+  await page.mouse.move(...at(5, 1)); await page.mouse.up(); await page.keyboard.up("Shift");
+  assert.deepEqual(await ins(), sent);
+  assert.ok(await page.evaluate(() => cur.focus.t.hasSelection()));
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

@@ -63,7 +63,10 @@ DEFAULT_TMUX_MARK = "\x1b]6973;greenlight-tmux\x07"
 DEFAULT_RUN_MARK = "\x1b]6973;greenlight-run\x07"
 NON_POSIX_SHELLS = frozenset({"fish", "csh", "tcsh", "nu", "xonsh"})
 MAX_IN_BUF = 4 * 1024 * 1024
-MAX_WRITE_BUF = 1 * 1024 * 1024
+# Leave room for another paste or keys while a reader is paused. Each frame
+# must also fit MAX_IN_BUF after base64 encoding and JSON framing.
+MAX_INPUT = 2 * 1024 * 1024
+MAX_WRITE_BUF = 2 * MAX_INPUT
 OUT_HIGH_WATER = 2 * 1024 * 1024
 OUT_LOW_WATER = 512 * 1024
 OUT_COALESCE_CAP = 65536
@@ -935,7 +938,10 @@ class TermBridge:
             data = base64.b64decode(raw, validate=True)
         except ValueError:
             return
-        if not data or len(pane.write_buf) + len(data) > MAX_WRITE_BUF:
+        if not data:
+            return
+        if len(data) > MAX_INPUT or len(pane.write_buf) + len(data) > MAX_WRITE_BUF:
+            self.send({"e": "input_rejected", "id": pane.pane_id})
             return
         pane.write_buf.extend(data)
         self._flush_pane_write(pane)
@@ -1197,7 +1203,7 @@ class TermBridge:
             self.sel.register(self.wake_fd, selectors.EVENT_READ, "wake")
         try:
             self._start_bg()
-            self.send({"e": "ready", "v": 1, "tmux": bool(self.tmux_bin)})
+            self.send({"e": "ready", "v": 1, "tmux": bool(self.tmux_bin), "max_input": MAX_INPUT})
             if self._bg_thread is not None:
                 self._bg_jobs.put(("sweep", (self.tmux_bin, self.socket, dict(self.env))))
             else:
