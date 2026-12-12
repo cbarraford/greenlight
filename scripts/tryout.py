@@ -334,24 +334,24 @@ def _dir_size_mb(p: Path) -> float:
     return round(total / (1 << 20), 2)
 
 
-def _scan_lock_dirs(locks: Path) -> list[tuple[str, Path]]:
-    """Return (pool_name, slot_dir) pairs across flat `locks/` and split `locks/{cpu,gui}/` pools."""
+def _scan_lock_dirs(locks: Path, gui: Path | None = None) -> list[tuple[str, Path]]:
+    """Return (pool_name, slot_dir) pairs across flat `locks/` and split `locks/{cpu,gui}/` pools (gui: the shared desktop's)."""
     out: list[tuple[str, Path]] = []
-    if not locks.is_dir():
-        return out
-    for pool, base in (("", locks), ("cpu", locks / "cpu"), ("gui", locks / "gui")):
+    for pool, base in (("", locks), ("cpu", locks / "cpu"), ("gui", gui or locks / "gui")):
         if base.is_dir():
             out.extend((pool, d) for d in sorted(base.glob("slot-*.lock")))
     return out
 
 
-def local_status(root_dir: Path | None = None) -> dict[str, Any]:
-    """Inspect local/remote tryout root: active slots (flat + cpu/gui pools), mirror count, and disk usage."""
+def local_status(root_dir: Path | None = None, gui: Path | None = None) -> dict[str, Any]:
+    """Inspect local/remote tryout root: active slots (flat + cpu/gui pools), mirror count, and disk usage.
+    gui: the desktop's lock folder when the root is a custom one, which never holds it."""
     root = root_dir or Path(DEFAULT_REMOTE_ROOT).expanduser()
     locks = root / "locks"
+    gui = gui or locks / "gui"
     active: list[dict[str, Any]] = []
     pools: dict[str, list[dict[str, Any]]] = {"cpu": [], "gui": []}
-    for pool, d in _scan_lock_dirs(locks):
+    for pool, d in _scan_lock_dirs(locks, gui):
         if _reclaim_if_dead(d):
             continue
         try:
@@ -368,7 +368,7 @@ def local_status(root_dir: Path | None = None) -> dict[str, Any]:
         "root": str(root),
         "busy": bool(active),
         "active_slots": active,
-        "gui_queue": gui_waiters(locks / "gui"),
+        "gui_queue": gui_waiters(gui),
         "pools": pools,
         "mirrors": mirrors,
         "usage_mb": _dir_size_mb(root),
@@ -1185,7 +1185,7 @@ def remote_doctor(host: str, min_free_gb: float = DEFAULT_MIN_FREE_GB, remote_ro
 def remote_status(host: str, remote_root: str = DEFAULT_REMOTE_ROOT) -> dict[str, Any]:
     h = validate_host(host)
     if h == "local":
-        return local_status(Path(remote_root).expanduser())
+        return local_status(Path(remote_root).expanduser(), Path(REMOTE_GUI_DIR).expanduser())
     body = (
         "import json,os,shutil; from pathlib import Path;"
         f"root=Path({remote_root!r}).expanduser();"
@@ -1416,11 +1416,9 @@ def _probe_host_slot(host: str, remote_root: str, pool: str = "", max_slots: int
         rem_p = Path(remote_root).expanduser()
         if rem_p.resolve() != roots[0].resolve():
             roots.append(rem_p)
-        active_n = 0
-        for rt in roots:
-            st = local_status(rt)
-            flat_n = sum(1 for s in (st.get("active_slots") or ()) if not s.get("pool"))
-            active_n += (flat_n + len((st.get("pools") or {}).get(pool) or ())) if pool in ("cpu", "gui") else len(st.get("active_slots") or ())
+        gui = Path(REMOTE_GUI_DIR).expanduser()  # one desktop for every root: counted once
+        live = {d: p for rt in roots for p, d in _scan_lock_dirs(rt / "locks", gui) if not _reclaim_if_dead(d)}
+        active_n = sum(pool not in ("cpu", "gui") or p in ("", pool) for p in live.values())
         return {"host": "local", "reachable": True, "busy": active_n >= cap}
     dirs_expr = {"cpu": "(locks, locks/'cpu')", "gui": "(locks, gui)"}.get(pool, "(locks, locks/'cpu', gui)")
     body = (

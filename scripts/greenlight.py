@@ -3271,14 +3271,16 @@ def _last_rebase_choice(lines):
             break
     else:
         return ""
-    parts = [text[2:]]
-    for line in lines[i + 1:]:
+    parts, width = [text[2:]], ade_common.pane_width(lines)
+    for prev, line in zip(lines[i:], lines[i + 1:], strict=False):
         if line.startswith(("• ", "›")):
             break
         if line.startswith("  • "):
             parts.append(line.strip())
         elif line.startswith("  "):
             parts[-1] += " " + line.strip()
+        else:
+            parts[-1] += ade_common.wrapped_rest(prev, line, width)
     if len(parts) >= 3 and parts[0].endswith("?"):
         each = 4000 // len(parts) - 4  # for display: a narrow pane's choices, whole; a long one keeps both ends
         parts = [p if len(p) <= each else f"{p[:each // 3]} … {p[-(each - each // 3 - 3):]}" for p in parts]
@@ -3551,6 +3553,17 @@ def _external_agent(nxt, ag):
                                            "it exits (then take it over in the Basement)")
 
 
+DIVERGED_NOTE = " · Local and remote histories have diverged. Review both before publishing."
+
+
+def _diverged_note(ws):
+    """A prompt that doesn't say what it asks gets the checkout's own reason to stop."""
+    if ws["agent"].get("asking") or not ws.get("mr"):
+        return ""
+    import fullsend  # noqa: PLC0415
+    return DIVERGED_NOTE if fullsend.is_member(ws) and fullsend.relation(ws) == "diverged" else ""
+
+
 def _waiting_agent(ws, state):
     """Return True if waiting handled the step. A stale alert can only fall through to dispatch."""
     nxt, ag = ws["next"], ws["agent"]
@@ -3570,7 +3583,8 @@ def _waiting_agent(ws, state):
         return False
     else:
         where = f" in {ag['terminal']}" if ag.get("terminal") else ""
-        nxt.update(owner="me", action=waiting_action(ag, where) if ag.get("asking") else f"agent is waiting on you: {ag['last'][:200]}")
+        last = f": {ag['last'][:200]}" if ag.get("last") else ""
+        nxt.update(owner="me", action=waiting_action(ag, where) if ag.get("asking") else f"agent is waiting on you{where}{last}" + _diverged_note(ws))
         remember_ask(ws.get("id"), prompt_text(ag), **_born(ag))  # last may be a final reply
     return True
 
@@ -3578,11 +3592,7 @@ def _waiting_agent(ws, state):
 def _wait_at_prompt(ws):
     ag = ws["agent"]
     ag["state"] = "waiting"
-    ws["next"].update(owner="me", action=waiting_action(ag, f" in {ag['terminal']}"))
-    if not ag.get("asking") and ws.get("mr"):
-        import fullsend  # noqa: PLC0415
-        if fullsend.is_member(ws) and fullsend.relation(ws) == "diverged":
-            ws["next"]["action"] += " · Local and remote histories have diverged. Review both before publishing."
+    ws["next"].update(owner="me", action=waiting_action(ag, f" in {ag['terminal']}") + _diverged_note(ws))
     remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "", **_born(ag))
 
 
@@ -4219,6 +4229,7 @@ def workspace_row(w, branch, forge, project, backfills):
                   **({"asking": ag["asking"]} if isinstance(ag.get("asking"), dict) else {}),  # the prompt it's stopped on
                   **({"shells": True, "out_at": w.get("lastOutputAt")} if ag.get("shells") else {}),  # its turn ended on background
                   # shells still running; out_at: the worktree's last output as this scan saw it (dash.live_state's hold)
+                  "read_at": w.get("lastOutputAt"),  # what this scan read off the screen holds until the worktree prints again
                   "idle_h": w.get("lastOutputAt") and round((NOW_MS - w["lastOutputAt"]) / 3.6e6, 1)},
     }
     return row, superseded

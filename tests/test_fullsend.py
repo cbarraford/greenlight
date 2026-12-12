@@ -2826,6 +2826,9 @@ def test_waiting_member_explains_unpublished_history(gl_home, monkeypatch):
     status = dash._full_send_status(row, {}, row["agent"])
     assert "diverged" in status and "%42" in status and row["next"]["owner"] == "me"
     assert "asking" not in row["agent"]
+    row["agent"]["state"] = "waiting"  # the native backend already said so
+    assert greenlight._waiting_agent(row, None)
+    assert "diverged" in row["next"]["action"] and "%42" in row["next"]["action"]
     row["branch"] = row["mr"]["source_branch"] = "replacement"
     greenlight._wait_at_prompt(row)
     assert "diverged" not in row["next"]["action"]
@@ -2881,6 +2884,135 @@ def test_retry_loses_its_checkout_or_gains_a_commit(gl_home, git_repo, monkeypat
     assert "checkout" in orchestrate.act_one(row, row["name"], action, {})[0]
     root.rename(root.with_name("moved"))
     assert "checkout" in orchestrate.act_one(row, row["name"], action, {})[0]
+
+
+def _planned_retry(git_repo, monkeypatch, jobs=1):
+    """A synchronized Full send member with a planned retry, its live worktree and the forge writes it made."""
+    root = git_repo(branch="b7")
+    row = _row(str(root))
+    sha = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+    row["linked_mr"] = None
+    row["mr"].update(role="author", pipeline="failed", sha=sha)
+    member, _ = fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"], branch="b7")
+    live = {"worktreeId": row["id"], "branch": "refs/heads/b7", "comment": "Merge #7", "agents": []}
+    sent: list[Any] = []
+    monkeypatch.setattr(greenlight, "orca", lambda *a: {"worktree": live})
+    monkeypatch.setattr(greenlight, "run", lambda cmd, **kw: sent.append(cmd))
+    batch = [{"name": f"tests-{i}", "url": f"https://github.com/octo/greenlight/actions/runs/1/job/{i}"} for i in range(1, jobs + 1)]
+    action = {"do": "ci_retry", "generation": member["generation"], "jobs": batch, "sha": sha, "why": "runner"}
+    return row, action, live, sent
+
+
+def _ask_human(row):
+    with ws_state.lock():
+        card = ws_state.load(row["card"])
+        card["forks"][orchestrate.sig(row)] = {"done": True, "choice": "ask the user", "human_only": True, "provider": "rule",
+                                               "ping_key": "pending", "why": "review the result"}
+        ws_state.save(card)
+
+
+LATE_CHANGES = {
+    "a permission": (lambda row, live: live.update(agents=[{"state": "waiting", "paneKey": "p"}]), "waiting"),
+    "a working agent": (lambda row, live: live.update(agents=[{"state": "working", "paneKey": "p"}]), "agent started"),
+    "another branch at the same commit": (lambda row, live: live.update(branch="refs/heads/other"), "branch"),
+    "another linked PR": (lambda row, live: live.update(linkedPR=8), "linked request"),
+    "a new goal": (lambda row, live: live.update(comment="Hold #7"), "goal"),
+    "a human decision": (lambda row, live: _ask_human(row), "decision"),
+    "an edit": (lambda row, live: (Path(row["path"]) / "new.txt").write_text("unsaved"), "checkout"),
+}
+
+
+@pytest.mark.parametrize("change", LATE_CHANGES)
+def test_ci_retry_stops_for_what_arrived_after_the_plan(gl_home, git_repo, monkeypatch, change):
+    row, action, live, sent = _planned_retry(git_repo, monkeypatch)
+    alter, why = LATE_CHANGES[change]
+    alter(row, live)
+    out = orchestrate.act_one(row, row["name"], action, {})
+    card = ws_state.load(row["card"])
+    assert out[0].startswith("left ") and why in out[0], out
+    assert not sent and not card.get("ci_retries") and not card.get("ci_receipts")
+
+
+@pytest.mark.parametrize("change", LATE_CHANGES)
+def test_ci_retry_checks_again_before_each_job(gl_home, git_repo, monkeypatch, change):
+    row, action, live, sent = _planned_retry(git_repo, monkeypatch, jobs=2)
+    alter, why = LATE_CHANGES[change]
+
+    def first_write(cmd, **kw):
+        sent.append(cmd)
+        alter(row, live)
+
+    monkeypatch.setattr(greenlight, "run", first_write)
+    out = orchestrate.act_one(row, row["name"], action, {})
+    card = ws_state.load(row["card"])
+    assert len(sent) == 1 and why in out[-1], out
+    assert {k: v["status"] for k, v in card["ci_receipts"].items()} == {"1": "accepted", "2": "queued"}
+    assert list(card["ci_retries"].values()) == [1]
+    assert "tests-1" in card["activity"][0]["summary"] and "tests-2" not in card["activity"][0]["summary"]
+
+
+def test_ci_retry_sends_the_whole_batch_when_nothing_changed(gl_home, git_repo, monkeypatch):
+    row, action, _, sent = _planned_retry(git_repo, monkeypatch, jobs=2)
+    assert len(orchestrate.act_one(row, row["name"], action, {})) == 2 and len(sent) == 2
+
+
+def test_ci_retry_needs_a_readable_workspace(gl_home, git_repo, monkeypatch):
+    row, action, _, sent = _planned_retry(git_repo, monkeypatch)
+
+    def unreadable(*args):
+        raise RuntimeError("secret argv")
+
+    for reply in (unreadable, lambda *a: {"worktree": None}):
+        monkeypatch.setattr(greenlight, "orca", reply)
+        out = orchestrate.act_one(row, row["name"], action, {})
+        assert out[0].startswith("left ") and "secret" not in out[0] and not sent
+
+
+def test_decision_banner_follows_the_live_prompt(gl_home):
+    ask = lambda cmd: {"kind": "command", "text": "Run this command?", "cmd": cmd}
+    row = _row("/w")
+    row["next"].update(owner="me", action=greenlight.waiting_action({"asking": ask("make lint")}, " in %42"))
+    agent = {"state": "waiting", "asking": ask("make lint"), "read_at": 5, "last_output_at": 5}
+    status = lambda **kw: dash._full_send_status(row, {}, agent | kw)
+    assert "make lint" in status() and "%42" in status()
+    changed = status(asking=ask("make test-py"), last_output_at=6)
+    assert "make test-py" in changed and "make lint" not in changed
+    assert "make lint" in status(state="done", asking=None)  # only the screen showed it, and the screen hasn't moved
+    for gone in ({"state": "done", "last_output_at": 6}, {"state": "none"}, {"state": "working"}):
+        assert not status(asking=None, **gone)
+    row["next"]["action"] = "agent is waiting on you in %42" + greenlight.DIVERGED_NOTE
+    assert status(asking=None, last_output_at=6).endswith(greenlight.DIVERGED_NOTE)
+    row["next"].update(owner="agent", action="Fix CI")
+    assert "make lint" in status()  # a prompt newer than the scan
+
+
+def test_rebase_question_survives_a_narrow_pane():
+    ask = "? Which test policy should I keep for this workspace once both versions of the build configuration are reconciled?"
+    long = "  • Run the native suite on the test Mac for all changes to the build scripts except when the nightly job covers them"
+    want = greenlight._last_rebase_choice([ask, long, "  • Require a manual decision", "›"])
+    assert want.endswith("covers them • Require a manual decision") and want.startswith("Which test policy")
+    for width in range(40, 149):
+        rows = [r[i:i + width].rstrip() for r in (ask, long, "  • Require a manual decision") for i in range(0, len(r), width)]
+        box = ["─" * width, "›", "─" * width, "  gpt-5 · high"]  # its rule shows the pane's width
+        assert greenlight._last_rebase_choice([*rows, *box]) == want, (width, rows)
+        bare = greenlight._last_rebase_choice([*rows, "›"])  # without one, a space at the edge may go, never a word
+        assert bare.replace(" ", "") == want.replace(" ", ""), (width, rows)
+    for rest in ("─" * 120, "", "Done."):  # no part of the option above it
+        got = greenlight._last_rebase_choice([ask, "  • Local", "  • Remote", rest, "›"])
+        assert got.endswith("• Local • Remote"), got
+
+
+def test_rebase_question_goes_once_its_pane_prints_again(gl_home):
+    row = _row("/w")
+    row["rebase"] = {"files": ["a.py"], "question": "Which side? • Local • Remote"}
+    agent = {"state": "done", "read_at": 5, "last_output_at": 5}
+    assert "Which side?" in dash._full_send_status(row, {}, agent)
+    for later in ({"last_output_at": 6}, {"state": "none"}):
+        status = dash._full_send_status(row, {}, agent | later)
+        assert status.startswith("Rebase interrupted") and "Which side?" not in status
+    asking = {"kind": "command", "text": "Run this command?", "cmd": "git add a.py"}
+    status = dash._full_send_status(row, {}, agent | {"state": "waiting", "asking": asking, "last_output_at": 6})
+    assert status.startswith("Decision required") and "git add a.py" in status and "Rebase interrupted" in status
 
 
 def test_ci_retry_cannot_overtake_a_pending_human_choice(gl_home, monkeypatch):

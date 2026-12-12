@@ -928,23 +928,44 @@ def _puck_mr(r, frame):
     return mr_out
 
 
+def _printed_since_scan(agent):
+    """The worktree printed after the scan read its screen, so a question from that reading may be answered."""
+    read, now = agent.get("read_at"), agent.get("last_output_at")
+    return agent.get("state") == "none" or bool(read and now and read != now)
+
+
+def _live_wait(row, agent):
+    """The prompt the agent is stopped on now. The scan's wording holds only while the screen it read is still there."""
+    action, state = (row.get("next") or {}).get("action") or "", agent.get("state")
+    scanned = action if (row.get("next") or {}).get("owner") == "me" and action.startswith("agent is waiting") else ""
+    asks = greenlight.prompt_text(agent)[:300] if state == "waiting" else ""
+    if state == "working" or not (asks or scanned):
+        return ""
+    if asks:
+        return scanned if scanned.endswith(": " + asks) else greenlight.waiting_action(agent)
+    if not _printed_since_scan(agent):
+        return scanned
+    note = greenlight.DIVERGED_NOTE if scanned.endswith(greenlight.DIVERGED_NOTE) else ""
+    return greenlight.waiting_action(agent) + note if state == "waiting" else ""
+
+
 def _full_send_status(row, card, agent):
     mr = row.get("mr") or {}
+    wait = _live_wait(row, agent)
     if rebase := row.get("rebase"):
         files = rebase["files"]
         prefix = "Rebasing" if agent.get("state") == "working" else "Rebase interrupted"
-        if rebase.get("question") and agent.get("state") != "working":
+        if wait:
+            return f"Decision required · {wait} · {prefix} · {', '.join(files)}"
+        if rebase.get("question") and agent.get("state") != "working" and not _printed_since_scan(agent):
             return f"Decision required · {rebase['question']} · {prefix} · {', '.join(files)}"
         risks = [s for s in card.get("open_risks") or [] if isinstance(s, str)]
         if agent.get("last"):
             risks.append(agent["last"][-500:])
         detail = " · ".join([", ".join(files), *risks[-2:]])
         return f"{prefix} · {len(files)} unresolved files · {detail}".rstrip(" ·")
-    nxt = row.get("next") or {}
-    if nxt.get("owner") == "me" and (nxt.get("action") or "").startswith("agent is waiting") and agent.get("state") != "working":
-        return "Decision required · " + nxt["action"]
-    if agent.get("state") == "waiting":  # a live prompt outranks whatever the last scan or tick noted
-        return "Decision required · " + greenlight.waiting_action(agent)
+    if wait:
+        return "Decision required · " + wait
     hold = card.get("rereview_hold") or {}
     if hold.get("sha") and hold["sha"] == mr.get("sha") and hold.get("target") == mr.get("target_branch"):
         detail = hold.get("summary") or next((e.get("detail") for e in card.get("activity") or []

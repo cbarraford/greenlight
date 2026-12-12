@@ -373,6 +373,26 @@ def test_codex_background_terminal_wait_keeps_the_pane_working():
             assert ask is None
 
 
+def test_codex_background_terminal_wait_survives_a_narrow_pane():
+    timer = "◦ Waiting for background terminal (15m 23s • esc to interrupt) · 1 background terminal running"
+    command = "  └ uv run --no-project python scripts/tryout.py run --base origin/main --host mini --gates test-webkit --screenshots"
+
+    def wrap(width, *rows):  # as tmux reflows a pane: at the edge, mid-word, its trailing space dropped
+        return [row[i:i + width].rstrip() for row in rows for i in range(0, len(row), width)]
+
+    label = lambda rows: ade_common.screen_state(rows)["state"]
+    for width in range(48, 149):
+        for cmd in ("  └ make test-ui", command):
+            rows = wrap(width, timer, cmd, "  └ Tip: Use /mcp")
+            assert label([*rows, "› "]) == "working", (width, rows)
+            assert label([*rows, "• Tests passed.", "› "]) == "finished", (width, rows)
+            assert label([*rows, *CODEX_RUN]) == "waiting_for_user", (width, rows)
+    assert label([timer, "  └ uv run a very long command", "    --with its wrapped rest", "› "]) == "working"  # Codex's own wrap
+    assert label([*wrap(80, timer), "Tests passed.", "› "]) == "finished"  # not the timer's text
+    assert label([timer, "  └ make test-ui", "Tests passed.", "› "]) == "finished"  # the command's row had room left
+    assert label([*wrap(80, timer.replace("◦ Waiting", "Waiting")), "› "]) == "finished"  # a reply quoting it
+
+
 def test_basement_listing_carries_the_prompt():
     pane = {"handle": "%7", "session": "mc-a", "cwd": "/w/a", "title": "[ ! ] Action Required", "at": "0", "cmd": "codex"}
     with mock.patch.object(ade_basement, "screen", return_value=CODEX_RUN):

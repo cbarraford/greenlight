@@ -1244,6 +1244,23 @@ def test_mixed_pool_default_waits(isolated_env, tmp_path, monkeypatch, split):
     assert [call.kwargs["wait_secs"] for call in acquire.call_args_list] == [600, 1800]
 
 
+def test_local_status_of_a_custom_root_shows_the_shared_desktop(isolated_env, tmp_path, monkeypatch):
+    _, _, tryout, *_ = isolated_env
+    monkeypatch.setenv("HOME", str(tmp_path))
+    gui, custom = tmp_path / ".greenlight-tryout/locks/gui", tmp_path / "custom"
+    probe = lambda root, pool, cap=1: tryout._probe_host_slot("local", str(root), pool, cap)["busy"]
+    assert not tryout.remote_status("local", str(custom))["busy"] and not probe(custom, "gui")
+    with tryout.acquire_slot(gui, label="holder"):
+        (gui / "wait-1.json").write_text(json.dumps({"pid": os.getpid(), "label": "next"}))
+        status = tryout.remote_status("local", str(custom))
+        assert status["busy"] and [s["label"] for s in status["pools"]["gui"]] == ["holder"]
+        assert [w["label"] for w in status["gui_queue"]] == ["next"]
+        assert probe(custom, "gui") and not probe(custom, "cpu")
+        assert not probe(custom, "gui", 2)  # one holder, however many roots are read
+        (gui / "wait-1.json").unlink()
+    assert not probe(custom, "gui")
+
+
 def test_ci_native_suites_share_one_tryout_gui_slot(isolated_env, tmp_path, monkeypatch):
     _, _, tryout, *_ = isolated_env
     monkeypatch.setenv("HOME", str(tmp_path))

@@ -3450,10 +3450,32 @@ def _retry_job(r, cmd):
     return "accepted", ""
 
 
+def _ci_retry_block(r):
+    """Why a planned Full send retry must wait, read right before each write: a decision, an agent, a branch switch or an
+    edit may have arrived since the plan. The handoff itself is _retry_job's, which records the job it stops as unsent."""
+    if fullsend.relation(r) not in ("synchronized", "behind"):
+        return "checkout changed or unreadable"
+    try:
+        live = live_worktree(r)
+    except Exception as e:  # noqa: BLE001 - an unread workspace never authorizes a write
+        return f"couldn't re-read the workspace ({_failed_preflight_read(r, e)})"
+    if _workspace_changed(r, live):
+        return "workspace branch, goal or linked request changed"
+    if active_agent_blocks(live, r, "out of tokens" in r["next"]["action"]):
+        return "an agent started or is waiting"
+    card = ws_state.load(r["card"])
+    if any(d.get("pending") for d in card["dispatches"]):
+        return "another launch is pending"
+    if parked(r, {r["card"]: card}, ws_state.decision_records()):
+        return "a decision is waiting on you"
+    return ""
+
+
 def _act_ci_retry(r, name, a):
     """Retry the failed jobs once per (sha, job): the counter is on the card before the forge call, so a crash can't loop."""
-    if a.get("generation") and fullsend.relation(r) not in ("synchronized", "behind"):
-        return [f"left {name}: checkout changed or unreadable before CI retry"]
+    if a.get("generation") and (block := _ci_retry_block(r)):
+        fullsend.wake(r, time.time() + 60)
+        return [f"left {name}: {block} before CI retry"]
     o, key = ci_intel.opts(), r["card"]
     jobs = {ci_intel.job_ref(j)[1]: j for j in a["jobs"]}
     if not jobs or None in jobs:
@@ -3466,6 +3488,11 @@ def _act_ci_retry(r, name, a):
     done: list[str] = []
     outcomes: dict[str, str] = {}
     for jid, j in jobs.items():
+        # The first job was just checked. The rest stay queued and uncharged, so the next plan can pick them up.
+        if outcomes and a.get("generation") and (block := _ci_retry_block(r)):
+            done.append(f"left {name}: {block} before the remaining CI retries")
+            fullsend.wake(r, time.time() + 60)
+            break
         cmd = ci_intel.retry_cmd(r.get("forge") or "gitlab", r["project"], j)
         if not ws_state.start_ci_job(key, jid, keys, charged, o["retry_cap"]):
             return [*done, f"left {name}: CI retry reservation changed"]
@@ -3479,10 +3506,10 @@ def _act_ci_retry(r, name, a):
     if "unknown" in outcomes.values() or "unsent" in outcomes.values():
         fullsend.wake(r, time.time() + 60)
     ok = all(s == "accepted" for s in outcomes.values())
-    log({"ws": name, "mr": ref_of(r), "did": "ci-retry", "step": "ci_green", "jobs": [j["name"] for j in a["jobs"]],
-         "sigs": [j.get("sig") for j in a["jobs"]], "why": a["why"], "sha": a["sha"], "ok": ok})
+    log({"ws": name, "mr": ref_of(r), "did": "ci-retry", "step": "ci_green", "jobs": [jobs[jid]["name"] for jid in outcomes],
+         "sigs": [jobs[jid].get("sig") for jid in outcomes], "why": a["why"], "sha": a["sha"], "ok": ok})
     with contextlib.suppress(Exception):
-        summary = (f"auto-retried {', '.join(j['name'] for j in jobs.values())} ({a['why']})" if ok else
+        summary = (f"auto-retried {', '.join(jobs[jid]['name'] for jid in outcomes)} ({a['why']})" if ok else
                    "CI retry " + ", ".join(f"{jobs[jid]['name']} {status}" for jid, status in outcomes.items()))
         ws_state.record_activity(key, summary, kind="ci", step="ci_green", sha=a["sha"], ok=ok)
     return done
