@@ -350,7 +350,8 @@ def palette_pick(ui, scope, text, hit, command=False):
     for _ in range(5):  # Tab steps all → tab → ws → host → action
         if ui.action("paletteState")["scope"] == scope:
             break
-        assert ui.key("palette", "tab")["ok"]
+        result = ui.key("palette", "tab")
+        assert result["ok"], (result, ui.action("paletteState"))
     assert ui.action("paletteState")["scope"] == scope, ui.action("paletteState")
     wait(lambda: ui.action("paletteText", text=text)["ok"], what="the palette's input")
     wait(lambda: ui.action("paletteState")["selected"].startswith(hit), what=f"the palette's {hit} hit")
