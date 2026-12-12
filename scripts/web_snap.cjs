@@ -56,11 +56,13 @@ async function snapOne(browser, plan, baseOrigin, route, scheme, vpName, vp, use
   page.on("requestfailed", r => out.failed_requests.push({
     ...where, url: r.url().slice(0, 300), status: 0, method: r.method(), error: String((r.failure() || {}).errorText || "failed").slice(0, 120),
   }));
-  let leftOrigin = false, navigation = 0;
+  let leftOrigin = false, navigation = 0, committedURL = "";
   page.on("framenavigated", frame => {
     if (frame !== page.mainFrame()) return;
-    navigation++;
-    if (new URL(frame.url()).origin !== baseOrigin) leftOrigin = true;
+    // History updates can leave both the document and URL unchanged.
+    if (pendingStatus || frame.url() !== committedURL) navigation++;
+    committedURL = frame.url();
+    if (new URL(committedURL).origin !== baseOrigin) leftOrigin = true;
     if (pendingStatus) status = pendingStatus;
     pendingStatus = 0;
   });

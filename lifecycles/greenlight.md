@@ -38,7 +38,7 @@ Options: `automerge`
 
 - `scripts/agent_hook.py` or hook registrations changed — Run the registered commands and exercise the changed handlers from the tracked module. After `make coverage`, run `diff-cover coverage.xml --compare-branch=origin/main --fail-under=80` because tests on copied scripts can leave the source uncovered.
 
-- `scripts/web_env.py` or `scripts/web_snap.cjs` (capture origin): Try a healthy unrelated listener and a workspace route that redirects to another origin returning HTTP 200. Neither may supply managed screenshots. Check that a same-origin redirect still captures the destination.
+- `scripts/web_env.py` or `scripts/web_snap.cjs` (capture origin): Try a healthy unrelated listener and a workspace route that redirects to another origin returning HTTP 200. Neither may supply managed screenshots. Check that a same-origin redirect still captures the destination and repeated same-URL history updates allow capture.
 
 - `scripts/hook_setup.py` (Codex relay hook deadlines): Install and reinstall the hooks, then exercise a real permission hook during a cold Simulator boot under load. Confirm it reaches the stream without a hook timeout, and record both the hook deadline and delivery time.
 

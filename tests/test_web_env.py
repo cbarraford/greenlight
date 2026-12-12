@@ -37,11 +37,14 @@ def _pkg(scripts: dict[str, str] | None = None, deps: dict[str, str] | None = No
 
 class _Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802 - http.server's naming
-        if self.path == "/client":
+        if self.path in ("/client", "/history"):
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             self.end_headers()
-            self.wfile.write(b"<script>setTimeout(() => location.replace('/missing'), 50)</script>")
+            if self.path == "/history":
+                self.wfile.write(b"<script>setInterval(() => history.replaceState({}, '', location.href), 5)</script>")
+            else:
+                self.wfile.write(b"<script>setTimeout(() => location.replace('/missing'), 50)</script>")
             return
         if self.path in ("/away", "/home"):
             self.send_response(302)
@@ -667,14 +670,15 @@ def test_doctor_and_pane_rc_file_wrapper(gl_home, tmp_path, monkeypatch, capsys)
 @pytest.mark.skipif(not _playwright_ready(), reason="needs node + playwright-core + a Chromium")
 def test_real_driver_dedupes_colliding_route_names_and_blocks_cross_origin(gl_home, tmp_path, server):
     plan = {
-        "base_url": server + "/", "routes": ["/a/b", "/a-b", "//evil.invalid/phish", "/away", "/home", "/client"],
+        "base_url": server + "/", "routes": ["/a/b", "/a-b", "//evil.invalid/phish", "/away", "/home", "/client", "/history"],
         "out_dir": str(tmp_path / "shots"), "schemes": ["light"],
         "viewports": {"desktop": web_env.VIEWPORTS["desktop"]},
         "settle_ms": 500, "timeout_ms": 15000, "executable": web_env._browser_path(),
     }
     drv = web_env.run_driver(plan, tmp_path, timeout=60)
     assert drv["ok"] is True
-    away, home, client = drv["shots"][-3:]
+    away, home, client, history = drv["shots"][-4:]
+    assert history["url"] == server + "/history" and history["status"] == 200 and Path(history["path"]).is_file()
     assert client["url"] == server + "/missing" and client["status"] == 404
     assert away["status"] == 200 and not away["path"] and "origin" in away["error"]
     assert home["url"] == server + "/" and Path(home["path"]).is_file()
