@@ -243,7 +243,7 @@ def argv(name, text, model=None, effort=None, sid=None, system=None, stream=Fals
         if images:
             # agy stream-json accepts text blocks only. Chief checks the completed tool events.
             text += ("\nBefore answering, open each attached image with read_file or view_file using its absolute path. "
-                     f'If you cannot see the pixels, reply exactly "{attach.IMAGE_FAILURE}."')
+                     "If you cannot see the pixels, return the unreadable marker from the attachment instructions.")
         text = json.dumps({"event": "user", "message": {"role": "user", "content": text}}) + "\n"
     else:
         cmd = [b, "-p", *perms, *(["--mode", "json"] if stream else []), *opt("--model", model),

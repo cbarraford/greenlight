@@ -2075,7 +2075,9 @@ def test_done_is_published_after_pending_question(tmp_path, monkeypatch):
 import base64, re
 import attach
 
-PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+# One RGB scanline, no filter. Only the pixels encode the two colors.
+PAIR = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP4z8DA8J8BAAf/Af8Bf4mnAAAAAElFTkSuQmCC"
+PNG = base64.b64decode(PAIR)
 PDF = b"%PDF-1.7\n" + b"\x01" * 32
 b64 = lambda b: base64.b64encode(b).decode()
 
@@ -3947,8 +3949,6 @@ def test_agy_conflicting_denial_inputs_stay_blocked(tmp_path, monkeypatch, case)
     assert not chat._load_approvals()
 
 
-# One RGB scanline, no filter. Only the pixels encode the two colors.
-PAIR = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP4z8DA8J8BAAf/Af8Bf4mnAAAAAElFTkSuQmCC"
 IMAGE_READER = r'''#!/usr/bin/env python3
 import base64, json, os, re, sys, zlib
 agent = os.path.basename(sys.argv[0])
@@ -4014,7 +4014,7 @@ print(json.dumps(dict(event="result", result=dict(status="ERROR", error="rate li
         monkeypatch.setattr(chat.harness, "record_limit", lambda *a, **kw: None)
         chat.session(model, "resumed")
         events.clear()
-        chat.turn("read both", "agy", None, files=files, fallbacks=["claude"])
+        chat.turn("read both", "agy", None, files=files, fallbacks=["opencode", "claude"])
         assert any(e["e"] == "fallback" and e["reason"] == "rate_limit" for e in events)
         assert events[-1]["ok"] and events[-1]["text"] == "kiwi ff000000ff00", events
     if model == "agy":
@@ -4038,14 +4038,21 @@ def test_images_fail_closed(tmp_path):
     assert not result[-1]["ok"] and result[-1]["text"] == attach.IMAGE_ERROR
 
 @pytest.mark.parametrize("message", [
+    "Purple circle. I couldn’t read the image attachment.",
     "I couldn’t read the image attachment.\n[hexes:]",
     "Purple circle  \nI couldn't read the image attachment.  \ntulip83  \n[hexes:]",
 ])
-def test_codex_image_error_streams_readable_text(message):
+@pytest.mark.parametrize("marker", ["", "[image-unreadable-123456789abc]"])
+def test_codex_image_error_streams_readable_text(message, marker):
     norm = Norm()
+    norm.image_marker = marker
+    expected = message
+    if marker:
+        message = message.replace("’", "'").replace(attach.IMAGE_FAILURE + ".", marker)
+        expected = message.replace(marker, attach.IMAGE_ERROR)
     item = dict(type="agent_message", text=message)
     live = chat._image_events(norm, "codex", dict(type="item.completed", item=item), set())
-    assert next(e["delta"] for e in live if e["e"] == "text") == message
+    assert next(e["delta"] for e in live if e["e"] == "text") == expected
     done = chat._image_events(norm, "codex", dict(type="turn.completed"), set())
     assert not done[-1]["ok"] and done[-1]["text"] == attach.IMAGE_ERROR
 
@@ -4056,7 +4063,8 @@ def test_quoted_image_error_is_not_a_rejection():
     assert result[-1]["ok"] and result[-1]["text"] == message
 
 
-@pytest.mark.parametrize("reason", ["Connection refused", "Model does not support image input"])
+@pytest.mark.parametrize("reason", ["Connection refused", "Model does not support image input",
+                                    "bad argument: usage --image file", "vision service offline", "Could not process image"])
 def test_image_turn_provider_failure(tmp_path, monkeypatch, reason):
     binary = tmp_path / "codex"
     binary.write_text(f"""#!/usr/bin/env python3
@@ -4072,4 +4080,54 @@ print(json.dumps(dict(type='error', message={reason!r})))
     monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
     chat.turn("read it", "codex", None, files=[{"name": "pair.png", "data": PAIR}], fallbacks=[])
     assert not events[-1]["ok"]
-    assert events[-1]["text"] == (attach.IMAGE_ERROR if "image" in reason else reason)
+    assert events[-1]["text"] == (attach.IMAGE_ERROR if reason in ("Model does not support image input", "Could not process image") else reason)
+
+
+@pytest.mark.parametrize("data", [PNG[:34], PNG[:-1], PNG[:45] + b"!" + PNG[46:]])
+def test_bad_second_png_rejected_before_dispatch(data):
+    error = rejected([{"name": "pair.png", "data": PAIR}, {"name": "bad.png", "data": b64(data)}])
+    assert error == "bad.png is a damaged or incomplete PNG. Attach another copy."
+
+
+def test_unread_agy_retries_ignored_once():
+    event = dict(event="result", result=dict(status="SUCCESS", response="No response requested."))
+    first = chat._image_events(Norm(), "agy", event, {"/picture"}, check=True)[-1]
+    assert first["ok"] and chat.IGNORED.match(first["text"])
+    retry = chat._image_events(Norm(), "agy", event, {"/picture"})[-1]
+    assert not retry["ok"] and retry["text"] == attach.IMAGE_ERROR
+
+
+def test_image_rejection_marker_on_real_turn(tmp_path, monkeypatch):
+    binary = tmp_path / "claude"
+    binary.write_text(r'''#!/usr/bin/env python3
+import json, re, sys
+text = json.load(sys.stdin)["message"]["content"][0]["text"]
+marker = re.search(r"\[image-unreadable-[0-9a-f]+\]", text).group()
+answer = "Purple circle. " + marker if "reject second" in text else "I couldn't read the image attachment."
+print(json.dumps(dict(type="result", result=answer, is_error=False)))
+''')
+    binary.chmod(0o755)
+    events = []
+    monkeypatch.setattr(chat.harness, "binary", lambda n: str(binary))
+    monkeypatch.setattr(chat, "DIR", str(tmp_path))
+    monkeypatch.setattr(chat, "PIDFILE", str(tmp_path / "pid"))
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    files = [{"name": name, "data": PAIR} for name in ("one.png", "two.png")]
+    chat.turn("transcribe", "claude", None, files=files, fallbacks=[])
+    assert events[-1]["ok"] and events[-1]["text"] == "I couldn't read the image attachment."
+    chat.turn("reject second", "claude", None, files=files, fallbacks=[])
+    assert not events[-1]["ok"] and events[-1]["text"] == attach.IMAGE_ERROR
+
+
+def test_image_marker_split_across_deltas():
+    norm = Norm()
+    norm.image_marker = "[image-unreadable-abcdef]"
+    for i in range(len(norm.image_marker)):
+        first = chat._image_delta(norm, "Purple circle. " + norm.image_marker[:i])
+        second = chat._image_delta(norm, norm.image_marker[i:])
+        assert first + second == "Purple circle. " + attach.IMAGE_ERROR
+    assert chat._image_delta(norm, "See [im") + chat._image_delta(norm, "age]") == "See [image]"
+    assert attach.image_rejected("Purple circle. " + norm.image_marker, norm.image_marker)
+    assert not attach.image_rejected("The screenshot says:\n" + attach.IMAGE_ERROR, norm.image_marker)
+    assert not attach.image_rejected("Purple circle. " + attach.IMAGE_ERROR, norm.image_marker)
+    assert not attach.image_rejected("I couldn't read the image attachment at first, but reopening it worked.", norm.image_marker)

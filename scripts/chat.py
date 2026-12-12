@@ -1408,7 +1408,24 @@ def _extract_sid(d, prev_sid):
             or (d.get("id") if d.get("type") == "session" else None) or prev_sid)
 
 
-def _image_events(norm, engine, event, unread):
+IMAGE_REJECTION = re.compile(
+    r"\b(?:does not support|doesn't support|cannot process|could not process|unsupported|invalid|corrupt(?:ed)?|failed to decode) "
+    r"(?:base64 |input )?images?\b|\bimage (?:input |data )?(?:is )?(?:invalid|unsupported|not supported|corrupt)\b", re.I,
+)
+
+
+def _image_delta(norm, delta):
+    """Keep a possible split rejection token out of live text. The final result still uses the original."""
+    text = (norm.image_partial + delta).replace(norm.image_marker, attach.IMAGE_ERROR)
+    norm.image_partial = ""
+    start = text.rfind("[")
+    if start >= 0 and norm.image_marker.startswith(text[start:]):
+        norm.image_partial = text[start:]
+        return text[:start]
+    return text
+
+
+def _image_events(norm, engine, event, unread, *, check=False):
     """Only accept an agy answer after a successful image read for each path in this attempt."""
     if unread:
         step = event.get("step_update") or {}
@@ -1424,10 +1441,16 @@ def _image_events(norm, engine, event, unread):
             return []
     events = getattr(norm, engine)(event)
     for e in events:
-        # A model can describe one image before reporting another as unreadable.
-        if e["e"] == "done" and e["ok"] and (unread or any(
-            line.lstrip().startswith(attach.IMAGE_FAILURE) for line in (e["text"] or "").replace("’", "'").splitlines()
-        )):
+        if e["e"] == "text_reset":
+            norm.image_partial = ""
+        if e["e"] == "text" and norm.image_marker:
+            e["delta"] = _image_delta(norm, e["delta"])
+        if e["e"] != "done" or not e["ok"]:
+            continue
+        text = e["text"] or ""
+        if check and not norm.denials and IGNORED.match(text):
+            continue  # let the caller retry before enforcing the read requirement
+        if unread or attach.image_rejected(text, norm.image_marker):
             e.update(ok=False, text=attach.IMAGE_ERROR)
     return events
 
@@ -1457,7 +1480,7 @@ def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child):
         if not isinstance(d, dict):
             continue
         sid = _extract_sid(d, sid)
-        raw = _image_events(norm, engine, d, unread) if norm.images else getattr(norm, engine)(d)
+        raw = _image_events(norm, engine, d, unread, check=check) if norm.images else getattr(norm, engine)(d)
         _mask_attachment_events(raw, hiding, needles, private)
         evs = norm.phrase(norm.track(raw))  # track first, so its "Thinking" gets a phrase too
         if check and not norm.denials and any(e["e"] == "done" and e["ok"] and IGNORED.match(e["text"] or "") for e in evs):
@@ -2109,11 +2132,11 @@ class _ChatRequest:
     kind: str | None
     reservation: tuple[str, str] | None
 
-    def message(self, key, seen, handoff):
+    def message(self, key, seen, handoff, image_marker):
         if self.compact:
             return self.text
         board = board_note(self.text, key, seen, self.snapshot)
-        files = "\n\n" + attach.note(self.stored) if self.stored else ""
+        files = "\n\n" + attach.note(self.stored, image_marker) if self.stored else ""
         return done_note(TURN.get("done")) + self.stale_note + handoff + board + WRAP + self.text + files
 
 
@@ -2133,13 +2156,16 @@ def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
     """Run a provider, retrying once for an ignored message or a lost session."""
     key = f"{engine}:{sid or 'new'}"
     seen = None if request.compact else seen_load(key)
-    text = request.message(key, seen, handoff)
     emit(e="start", engine=engine, model=model or "default")
     norm = Norm(request.verbose)
     norm.images = attach.images(request.stored)
+    if norm.images:
+        norm.image_marker = f"[image-unreadable-{uuid.uuid4().hex[:12]}]"
+    text = request.message(key, seen, handoff, norm.image_marker)
     TURN["norm"], norm.base = norm, codex_base(sid) if engine == "codex" and sid else (0, 0)
 
     def invoke(session_id, message, *, first=False):
+        norm.image_partial = ""
         # An approval belongs to the first invocation only. No retry may replay it.
         try:
             cmd, payload = harness.argv(engine, message, model=model, effort=None if request.compact else effort,
@@ -2167,7 +2193,7 @@ def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
         seen = seen_load(key)
         norm.base = (0, 0)
         norm.denials = []
-        return invoke(None, request.message(key, seen, handoff))
+        return invoke(None, request.message(key, seen, handoff, norm.image_marker))
     return result
 
 
@@ -2214,7 +2240,7 @@ def _run_chat_candidates(ordered, proactive, request):
         if why == "rate_limit":
             harness.record_limit(engine, err_text, model=model)
             ordered[idx + 1:], _ = harness.order_by_availability(ordered[idx + 1:])
-        if result.norm.images and not why and re.search(r"\b(images?|vision|multimodal)\b|attachments/", err_text, re.I):
+        if result.norm.images and not why and IMAGE_REJECTION.search(err_text):
             if result.err == "model failed" and result.norm.pending_done is not None:
                 result.norm.pending_done["text"] = attach.IMAGE_ERROR
             else:

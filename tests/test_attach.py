@@ -12,7 +12,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import attach
 
-PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+PNG_BYTES = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP4z8DA8J8BAAf/Af8Bf4mnAAAAAElFTkSuQmCC")
 JPEG_BYTES = b"\xff\xd8\xff\xe0" + b"\x00" * 12
 GIF_BYTES = b"GIF89a" + b"\x00" * 10
 WEBP_BYTES = b"RIFF\x00\x00\x00\x00WEBP" + b"\x00" * 8
