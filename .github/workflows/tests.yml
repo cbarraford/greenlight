@@ -199,10 +199,61 @@ jobs:
           "$RUNNER_TEMP/Greenlight-ci" --vimtest
           "$RUNNER_TEMP/Greenlight-ci" --attachtest
 
+  # Only the front ordinary PR polls. Priority PRs can reach the Mac while it waits.
+  native-dispatch:
+    needs: changes
+    if: >-
+      needs.changes.outputs.native == 'true' &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !contains(github.event.pull_request.labels.*.name, 'ci-priority')
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    permissions:
+      actions: read
+      pull-requests: read
+      checks: read
+      statuses: read
+    concurrency:
+      group: tests-native-ordinary
+      queue: max
+    steps:
+      - name: Wait for the Mac without occupying a self-hosted runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          SLOTS: ${{ vars.NATIVE_MAC_SLOTS || '1' }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$SLOTS" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::warning::Invalid NATIVE_MAC_SLOTS. Assuming one Mac."
+            SLOTS=1
+          fi
+          # Let the previous dispatcher's dependent job appear in the check rollup.
+          sleep 5
+          errors=0
+          while [ "$SECONDS" -lt 3600 ]; do
+            if busy=$(timeout 30s gh pr list --repo "$GITHUB_REPOSITORY" --limit 100 --state open \
+              --json number,isCrossRepository,statusCheckRollup | jq --argjson pr "$PR" '
+                [.[] | select(.number != $pr and .isCrossRepository == false) | .statusCheckRollup[] |
+                 select(.workflowName == "tests" and .name == "macos-swift (native-ui)" and
+                        (.status == "QUEUED" or .status == "IN_PROGRESS"))] | length') && [[ "$busy" =~ ^[0-9]+$ ]]; then
+              if [ "$busy" -lt "$SLOTS" ]; then exit 0; fi
+              errors=0
+            else
+              errors=$((errors + 1))
+              if [ "$errors" -ge 3 ]; then break; fi
+            fi
+            sleep 15
+          done
+          echo "::warning::Mac queue unavailable or busy for an hour. Using normal runner scheduling."
+
   macos-native-ui:
     name: macos-swift (native-ui)
-    needs: changes
-    if: needs.changes.outputs.native == 'true'
+    needs: [changes, native-dispatch]
+    if: >-
+      !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.native == 'true' &&
+      (needs.native-dispatch.result == 'success' || needs.native-dispatch.result == 'skipped')
     # The hosted desktops failed native keyboard/window checks in the pilot.
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "macOS"]') || 'macos-latest' }}
     timeout-minutes: 13
