@@ -1347,7 +1347,10 @@ def _image_events(norm, engine, event, unread):
             return []
     events = getattr(norm, engine)(event)
     for e in events:
-        if e["e"] == "done" and e["ok"] and (unread or (e["text"] or "").strip().replace("’", "'").startswith(attach.IMAGE_FAILURE)):
+        # A model can describe one image before reporting another as unreadable.
+        if e["e"] == "done" and e["ok"] and (unread or any(
+            line.lstrip().startswith(attach.IMAGE_FAILURE) for line in (e["text"] or "").replace("’", "'").splitlines()
+        )):
             e.update(ok=False, text=attach.IMAGE_ERROR)
     return events
 

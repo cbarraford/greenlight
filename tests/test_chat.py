@@ -3627,14 +3627,23 @@ def test_images_fail_closed(tmp_path):
     result = chat._image_events(Norm(), "claude", dict(type="result", result=attach.IMAGE_FAILURE), set())
     assert not result[-1]["ok"] and result[-1]["text"] == attach.IMAGE_ERROR
 
-def test_codex_image_error_streams_readable_text():
+@pytest.mark.parametrize("message", [
+    "I couldn’t read the image attachment.\n[hexes:]",
+    "Purple circle  \nI couldn't read the image attachment.  \ntulip83  \n[hexes:]",
+])
+def test_codex_image_error_streams_readable_text(message):
     norm = Norm()
-    message = "I couldn’t read the image attachment.\n[hexes:]"
     item = dict(type="agent_message", text=message)
     live = chat._image_events(norm, "codex", dict(type="item.completed", item=item), set())
     assert next(e["delta"] for e in live if e["e"] == "text") == message
     done = chat._image_events(norm, "codex", dict(type="turn.completed"), set())
     assert not done[-1]["ok"] and done[-1]["text"] == attach.IMAGE_ERROR
+
+
+def test_quoted_image_error_is_not_a_rejection():
+    message = "The sign says “I couldn’t read the image attachment.”"
+    result = chat._image_events(Norm(), "claude", dict(type="result", result=message), set())
+    assert result[-1]["ok"] and result[-1]["text"] == message
 
 
 @pytest.mark.parametrize("reason", ["Connection refused", "Model does not support image input"])
