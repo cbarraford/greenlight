@@ -859,7 +859,9 @@ def route_order(r, card, first=None, exhausted=()):
         head = [p for p in seq if p[0] == first] if first else []  # verifier whose agent is out of tokens falls to another one;
         rest = [p for p in seq if p not in head]                    # a handoff's agent still leads
         seq = head + sorted(rest, key=lambda p: harness.canonical(p[0]) == builder)  # stable: the others keep their order
-    if fullsend.is_member(r) and not first and not fresh_verify:  # full send: its model runs the agents, ahead of routing and the
+    if fresh_verify:
+        seq = fullsend.verifier_candidates(r, seq)
+    elif fullsend.is_member(r) and not first:  # full send: its model runs the agents, ahead of routing and the
         seq = [fullsend.route()[:2], *seq]                          # prompt picks; never the fresh verifier (no self-grading)
     tired = {harness.canonical(a) for a in exhausted}  # the row's agy is config's antigravity
     return [p for p in dict.fromkeys(seq) if harness.canonical(p[0]) not in tired]
@@ -2198,6 +2200,22 @@ def fullsend_triage(rows):
     return out
 
 
+def _me_prompt(row, question):
+    """Only offer lifecycle choices for an actual decision. Terminal blockers need action in the terminal."""
+    agent = row.get("agent") or {}
+    if agent.get("state") == "waiting" or agent.get("external") or agent.get("asking"):
+        return "agent-waiting", question
+    step = row["next"]["step"]
+    kind, options = {
+        "merge": ("merge-held", "merge now | keep waiting"),
+        "ready": ("keep-draft", "mark ready | keep draft"),
+        "goal": ("goal", "set a goal | leave it"),
+        "milestone": ("milestone", "use latest release | choose another"),
+        "signoff": ("signoff", "approve | leave it"),
+    }.get(step, ("review-verdict", ""))
+    return kind, question + (f"\nOptions: {options}" if options else "")
+
+
 def phase_me(rows, cards):
     """Notify once for each new user-owned situation during an unattended tick."""
     sent: list = []
@@ -2247,11 +2265,7 @@ def phase_me(rows, cards):
             if repo in asked_repos:
                 continue  # a sibling already holds the repo's error question; don't ping a second time
         step = r["next"]["step"]
-        kind = "merge-held" if step == "merge" else "keep-draft" if step == "ready" else step if step in ("goal", "milestone", "signoff") else "review-verdict"
-        options = {"merge": "merge now | keep waiting", "ready": "mark ready | keep draft",
-                   "goal": "set a goal | leave it", "milestone": "use latest release | choose another",
-                   "signoff": "approve | leave it"}.get(step, "proceed | leave it")
-        text = question_text + f"\nOptions: {options}"
+        kind, text = _me_prompt(r, question_text)
         sent_ping = greenlight.ping(text, r["id"], [r["id"]], kind)
         if sent_ping is None:
             continue
@@ -2468,7 +2482,8 @@ def _act_fork_ask_user(r, name, a, key, ref, v, expected):
         return [f"left {name}: card changed before asking; retry from current situation"]
     nonagent = r["next"]["owner"] != "agent"
     sent_ping = greenlight.ping(
-        f"{name}: greenlight won't continue on its own: {a['why']}. Next step: {r['next']['action'][:200]} {url}"
+        f"{name}: {a['why']}. Next step: {r['next']['action'][:200]} {url}"
+        + ("" if nonagent else "\nShould Greenlight send another agent to retry this step or leave it paused?")
         + ("\nOptions: continue | leave it" if nonagent else "\nOptions: dispatch again | leave it"),
         key=ping_key, ws=[r["id"]], kind="agent-stuck",
     )
@@ -2713,6 +2728,23 @@ def _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers):
     return _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, rate_limit_handoff, gate, tryout_failed, supersede_peers, peers)
 
 
+def _verifier_hold(r, name, card, first):
+    """Ask once per workspace, after local checks have had a chance to turn verification into builder work."""
+    if not fresh_verifier(r) or not fullsend.is_member(r):
+        return None
+    key = f"@stuck:{r['card']}:verifier"
+    # Check before quota exclusions so a temporary limit never prompts a settings change.
+    if route_order(r, card, first):
+        if key in greenlight.pinged():
+            greenlight.resolve(key, "independent verifier configured")
+        return None
+    reason = "Choose a verifier model different from the Full send model."
+    if key not in greenlight.pinged():
+        greenlight.ping(f"{name}: {reason} Verification will resume automatically once configured.",
+                        key=key, ws=[r["id"]], kind="agent-stuck", ask=True)
+    return [f"left {name}: {reason}"]
+
+
 def _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, rate_limit_handoff, gate, tryout_failed, supersede_peers, peers):
     try:
         latest = live_worktree(r)
@@ -2725,6 +2757,8 @@ def _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, r
         return [f"left {name}: an agent started before launch"]
     if left_it(v):
         return [f"left {name}: the user left it"]
+    if hold := _verifier_hold(r, name, card, first):
+        return hold
     assignment = record_dispatch(r, a["sig"], expected=ws_state.situation_token(card))
     if assignment is False:
         return [f"left {name}: card assignment changed before launch"]

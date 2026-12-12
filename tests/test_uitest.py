@@ -270,10 +270,19 @@ def verify_chat_and_inbox(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     assert ui1.action("sendChat", text="(Greenlight's watch, not typed by the user: uitest-chat-question-two)")["ok"]
     st = wait_state(ui1, lambda s: not s["coreBusy"] and s["waitingCount"] == 2, "two chat questions", 20)
     assert [q["answer"] for q in st["chatQuestions"][-2:]] == ["", ""], st
+
+    # SwiftUI registers keyboard controls after showing the overlay. The folded row
+    # disappears once the older question is answered, changing the button order.
+    def wait_inbox_controls(waiting, keys):
+        wait_state(ui1, lambda s: s["inboxShown"] and s["waitingCount"] == waiting and s["inboxKeys"] == keys,
+                   f"inbox with {waiting} questions and {keys} controls")
+
     assert ui1.action("openInbox")["ok"]
+    wait_inbox_controls(waiting=2, keys=7)
     press(ui1, "click:InboxOverlay~1@dashboard")  # a real click on the older card's first choice
     st = wait_state(ui1, lambda s: not s["coreBusy"] and s["waitingCount"] == 1, "older chat question answered", 20)
     assert [q["answer"] for q in st["chatQuestions"][-2:]] == ["yes", ""], st
+    wait_inbox_controls(waiting=1, keys=6)
     press(ui1, "click:InboxOverlay~1@dashboard")
     st = wait_state(ui1, lambda s: not s["coreBusy"] and s["waitingCount"] == 0, "newer chat question answered", 20)
     assert [q["answer"] for q in st["chatQuestions"][-2:]] == ["yes", "yes"], st
@@ -414,6 +423,9 @@ def verify_agent_resume(ui1: uitest.UITestSession) -> None:
     ws_fix = str(ui1.root / "worktrees" / "fix-auth")
     ui1._seed_pane("mc-uitest-wait", ws_fix, "✳ Claude", "  ❯ 1. Proceed\\n    2. Hold\\n", wait_for="❯ 1.", exe=fake_claude(ui1))
 
+    # treesHold cuts the real stream. Its restart takes 10 s, so let it publish the newly seeded
+    # pane before _resume_point sends SIGUSR1 to the Python process.
+    wait_state(ui1, lambda s: s.get("agentStates", {}).get("fix-auth") == "waiting", "the stream lists the new waiting pane", timeout=30)
     _resume_point(ui1, "plain")
     n0 = ui1.state()["chatMsgCount"]
     _resume_agent(ui1, "working")
@@ -1026,6 +1038,14 @@ def verify_native_stats(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         except TimeoutError:
             raise AssertionError(f"{why} (focus on {ui1.eval('dashboard', focus).get('result')!r})") from None
 
+    # Give both ranges enough rows to scroll even in a fresh test home.
+    events = ui1.home / "diag" / "events.jsonl"
+    events.parent.mkdir(exist_ok=True)
+    with events.open("a") as out:
+        for step in ("threads", "verified", "ready"):
+            print(json.dumps(dict(ts=time.time(), kind="step_move", step=step, secs=7200)), file=out)
+    width, height = frames(ui1)[0][2:]
+    assert ui1.action("resize", window="dashboard", width=860, height=550)["ok"]
     ui1.wait_for("dashboard", "Boolean(document.querySelector('button[title^=Spend]'))", timeout=8)
     assert ui1.native_click("dashboard", "button[title^=Spend]")["ok"]
     ui1.wait_for("dashboard", "Boolean(document.querySelector('#stats .sheet .shd'))", timeout=8)
@@ -1035,6 +1055,18 @@ def verify_native_stats(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     assert_png(shot)
     op = ui1.eval("dashboard", "getComputedStyle(document.querySelector('#stats .sheet')).opacity")
     assert op["ok"] and op["result"] == "1", f"the shot caught the sheet mid-entry (opacity {op})"
+    sheet = "document.querySelector('.sheet.stats')"
+    ui1.wait_for("dashboard", "!!document.querySelector('#stats-steps')")
+    for window in ("30d", "7d"):
+        assert ui1.native_wheel("dashboard", ".sheet.stats", dy=10000)["ok"]
+        ui1.wait_for("dashboard", f"((s) => s.scrollTop > 0 && s.scrollHeight - s.clientHeight - s.scrollTop <= 1)({sheet})")
+        assert ui1.native_click("dashboard", f"#stats [data-window='{window}']")["ok"]
+        focused(window, f"a native click on {window} lost focus")
+        ui1.wait_for("dashboard", f"ui.stats.window === '{window}' && ui.stats.status === 'ok'")
+        focused(window, f"the {window} response took focus away")
+        ui1.wait_for("dashboard", f"""((s) => s.scrollTop === 0 &&
+            s.querySelector('.stiles').getBoundingClientRect().bottom <= s.getBoundingClientRect().bottom)({sheet})""")
+    assert ui1.action("resize", window="dashboard", width=width, height=height)["ok"]
     assert ui1.native_click("dashboard", "#stats [data-window='30d']")["ok"]
     focused("30d", "a native click on 30 days lost focus")
     ui1.wait_for("dashboard", "Boolean(ui.stats && ui.stats.window === '30d' && ui.stats.status !== 'loading')", timeout=15)
@@ -1485,12 +1517,21 @@ def board_shots(ui: uitest.UITestSession, shot_dir: Path, tag: str, still: str =
         assert ui.eval("dashboard", still)["result"] is True, f"{tag}-{look}: the shot missed what it's of"
 
 
+def toast_shots(ui: uitest.UITestSession, shot_dir: Path, tag: str, toast: str) -> None:
+    """Pause dismissal while two appearance changes and PNG captures can take longer than the toast's lifetime."""
+    assert ui.eval("dashboard", f"Boolean({toast}) && (clearTimeout(ui.toast.t), true)")["result"] is True
+    try:
+        board_shots(ui, shot_dir, tag, still=f"Boolean({toast})")
+    finally:
+        ui.eval("dashboard", "ui.toast.done && (toastTimer(NOTE_MS), true)")
+
+
 def fs_cmd_click(ui: uitest.UITestSession, home: Path, name: str, sel: str, tag: str, shot_dir: Path) -> None:
     """A native ⌘-click on `sel` hands `name` to Chief: the toast, the real fullsend.json, nothing opened or docked; then back."""
     toast = "/Sent to Full send/.test(document.querySelector('.toast')?.textContent || '')"
     assert ui.native_click("dashboard", sel, mods=("cmd",))["ok"]
     ui.wait_for("dashboard", toast, timeout=5)
-    board_shots(ui, shot_dir, tag, still=f"Boolean({toast})")
+    toast_shots(ui, shot_dir, tag, toast)
     fs_wait(home, name, True, f"a native ⌘-click on {sel}")
     assert ui.eval("dashboard", "ui.page ?? null")["result"] is None and name not in ui.state()["attached"], "⌘-click opened it or docked it"
     rescan(ui)
@@ -1593,7 +1634,7 @@ def verify_board_click_edges(ui: uitest.UITestSession, shot_dir: Path) -> None:
 
         assert ui.native_click("dashboard", hubsel, mods=("cmd",))["ok"]
         ui.wait_for("dashboard", f"/{len(members)} workspaces/.test(document.querySelector('.toast')?.textContent || '')", timeout=5)
-        board_shots(ui, shot_dir, "board-fullsend-cmd-stack-wide", still=f"Boolean({toast})")
+        toast_shots(ui, shot_dir, "board-fullsend-cmd-stack-wide", toast)
         for n in members:
             fs_wait(home, n, True, f"a native ⌘-click on the stack hub ({n})")
         assert sorted(fs_members(home)) == sorted(members), f"the hub sent more than its stack: {fs_members(home)}"
@@ -1615,7 +1656,7 @@ def verify_board_click_edges(ui: uitest.UITestSession, shot_dir: Path) -> None:
         assert ui.eval("dashboard", "(() => { window.__det = []; addEventListener('click', e => __det.push([e.detail, e.target.closest && e.target.closest('[data-dock]')?.dataset.dock || null]), true); return true })()")["result"]
         assert ui.native_click("dashboard", f'#main .lrow[data-dock="{one}"] .lmain', mods=("cmd",), count=2)["ok"]
         ui.wait_for("dashboard", toast, timeout=5)
-        board_shots(ui, shot_dir, "board-fullsend-cmd-row-min", still=f"Boolean({toast})")
+        toast_shots(ui, shot_dir, "board-fullsend-cmd-row-min", toast)
         fs_wait(home, one, True, "a native double ⌘-click on a List row")
         time.sleep(1)  # a second send would be a second dash.py fullsend, landing after the first
         assert ui.eval("dashboard", "__det")["result"] == [[1, one], [2, below]], "click 2 never reached the slid-up row as detail 2"
@@ -1778,6 +1819,7 @@ def verify_sheet_keeps_control(ui: uitest.UITestSession) -> None:
         poke_stream(ui)
 
 
+ANSWER_PROBE = (ROOT / "tests" / "answer_probe.js").read_text()
 BATCH = "batch-probe"
 
 
@@ -1806,7 +1848,7 @@ def verify_batch_keys(ui1: uitest.UITestSession) -> None:
 
     try:  # the stream keeps sending frames: each one gets the probe; answers are kept, never sent to a workspace that isn't there
         ok(f"window.__probe = {json.dumps(probe)}; window.__upd = mc.update; "
-           "mc.update = s => __upd(s.pucks ? {...s, pucks: [...s.pucks.filter(p => p.name !== __probe.name), __probe]} : s); "
+           f"{ANSWER_PROBE}"
            "window.__sent = []; window.__post = post; post = m => m.cmd === 'answer' ? __sent.push(m) : __post(m); mc.update(ui.raw)")
         ui1.wait_for("dashboard", f"Boolean(document.querySelector('.acard[data-name={BATCH}] .open.ans'))", timeout=10)
         assert ui1.native_click("dashboard", f".acard[data-name={BATCH}] .open")["ok"]
@@ -1873,6 +1915,7 @@ def verify_trust_prompt(ui1: uitest.UITestSession, shot_dir: Path) -> None:
             shot = shot_dir / f"trust-{tag}-{look}.png"
             assert ui1.screenshot(shot, window="dashboard")["ok"]
             assert_png(shot)
+            print(f"ok  trust screenshot: {shot}", flush=True)
 
     trusting = ("__probe.agent = {...__probe.agent, last: '', asking: {agent: 'codex', kind: 'trust', "
                 "text: 'Do you trust the files in this folder?', cmd: ''}}; mc.update(ui.raw)")
@@ -1881,7 +1924,7 @@ def verify_trust_prompt(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     # the stream keeps sending frames: each one gets the probe (set up in the page; every step after this is a real click or key)
     try:
         ok(f"window.__probe = {json.dumps(probe)}; window.__upd = mc.update; "
-           "mc.update = s => __upd(s.pucks ? {...s, pucks: [...s.pucks.filter(p => p.name !== __probe.name), __probe]} : s); "
+           f"{ANSWER_PROBE}"
            "window.__sent = []; window.__post = post; post = m => { __sent.push(m); __post(m) }; mc.update(ui.raw)")
         ui1.wait_for("dashboard", f"Boolean(document.querySelector('.acard[data-name={TRUST}] .open.ans'))", timeout=10)
         assert ui1.native_click("dashboard", f".acard[data-name={TRUST}] .open")["ok"]
@@ -2403,7 +2446,7 @@ PROBE_JS = """(() => {
     el.style.cssText = 'width:100px;height:100px;background:#8888;overflow:auto';
     if (id === 'up-s') el.appendChild(document.createElement('div')).style.cssText = 'width:400px;height:1000px';
     for (const t of ['pointerover', 'pointerout', 'mouseenter', 'mouseleave', 'wheel', 'mousedown', 'mousemove', 'mouseup', 'click', 'dragstart'])
-      el.addEventListener(t, e => log.push({id, t, shift: e.shiftKey, b: e.buttons, dx: e.deltaX || 0, dy: e.deltaY || 0, x: e.clientX, y: e.clientY}));
+      el.addEventListener(t, e => log.push({id, t, shift: e.shiftKey, b: e.buttons, dx: e.deltaX || 0, dy: e.deltaY || 0, x: e.clientX, y: e.clientY}), {passive: true});
   }
   document.body.appendChild(box);
   // The DOM can receive wheel events before WebKit commits its new scroll layer.
@@ -2430,6 +2473,10 @@ def verify_native_pointer(ui: uitest.UITestSession) -> None:
     assert ui.eval("dashboard", PROBE_JS)["result"] is True
     try:
         ui.wait_for("dashboard", "document.getElementById('uitest-probe').dataset.painted === 'yes'", timeout=5)
+        ui.wait_for("dashboard", """(() => {
+          const s = document.getElementById('up-s');
+          return s.scrollHeight > s.clientHeight && s.scrollWidth > s.clientWidth;
+        })()""", timeout=5)
         assert ui.native_hover("dashboard", "#up-a")["ok"]
         probe_seen(ui, "e.id === 'up-a' && e.t === 'pointerover'", "a hover onto #up-a")
         ui.wait_for("dashboard", f"({hover})('up-a')", timeout=5)
@@ -2514,6 +2561,13 @@ def verify_native_focus(ui: uitest.UITestSession) -> None:
     r = ui.focus("dashboard")
     assert r["ok"] and r["active"] is True and r["key"] is True, r
     print("ok  focus: a key with focus: true makes the app active and Center's window key from the background (document.hasFocus()); the focus RPC reports both")
+
+
+def verify_dual_host(binary: Path) -> None:
+    # A Mac whose greenlight runs on a server: both hosts' streams through the real App (#318's one feed)
+    with uitest.UITestSession(fixture="dual-host", binary=binary, server=True) as ui3:
+        verify_two_host_feed(ui3)
+        verify_two_host_inbox(ui3)
 
 
 def main() -> None:
@@ -2619,12 +2673,7 @@ def main() -> None:
         print(f"ok  zero WKWebView page/console errors across both parallel instances (shots in {shot_dir})")
         root_1, root_2 = ui1.root, ui2.root
 
-    # 7. A Mac whose greenlight runs on a server: both hosts' streams through the real App (#318's one feed)
-    with uitest.UITestSession(fixture="dual-host", binary=binary, server=True) as ui3:
-        verify_two_host_feed(ui3)
-        verify_two_host_inbox(ui3)
-
-    # 8. Verify clean teardown killed BOTH isolated tmux servers, processes, and tempdirs
+    # 7. Verify clean teardown killed BOTH isolated tmux servers, processes, and tempdirs
     for sock in (tmux_sock_1, tmux_sock_2):
         check = subprocess.run(["tmux", "-L", sock, "list-sessions"], capture_output=True, text=True)
         assert check.returncode != 0, f"isolated tmux server {sock} survived stop()"
@@ -2634,14 +2683,19 @@ def main() -> None:
     assert not root_1.exists() and not root_2.exists(), f"leaked uitest tempdirs: {root_1.exists()}, {root_2.exists()}"
     print("ok  isolated tmux servers, child processes & temp directories cleaned up")
 
-    # 8. Full send's log panel by mouse and keyboard, in an instance with Full Keyboard Access (Tab reaches buttons)
-    with uitest.UITestSession(fixture="default", binary=binary, args=["-AppleKeyboardUIMode", "2", *RIDE]) as ui3:
+    # Both fixtures run in the background. Join before the stack test takes focus.
+    with (
+        ThreadPoolExecutor(max_workers=1) as executor,
+        uitest.UITestSession(fixture="default", binary=binary, args=["-AppleKeyboardUIMode", "2", *RIDE]) as ui3,
+    ):
+        dual_host = executor.submit(verify_dual_host, binary)
         assert ui3.action("floor", to="center")["ok"]
         ui3.wait_for("dashboard", "document.querySelectorAll('#main .cell').length >= 2", timeout=15)
         verify_board_click_modifiers(ui3, shot_dir)
         verify_fullsend_panel(ui3, shot_dir)
         verify_sheet_keeps_control(ui3)
         assert_clean_web(ui3, "ui3")
+        dual_host.result()
 
     # 9. #419's board-click edges natively: a stack hub, a double-click, a row's Answer button
     with uitest.UITestSession(fixture="stack", binary=binary, args=RIDE) as ui4:

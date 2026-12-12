@@ -231,9 +231,7 @@ receives the instructions on each turn. Only Claude Code supports Chief's Compac
 
 Chief's Claude permission profile can turn supported denials into approval cards. On Codex and
 Antigravity, check the CLI permissions if a read fails without a card. Leave bypass off. A
-workspace agent's default permissions can allow edits. For background text generation, Greenlight asks
-Claude Code to disable tools, requests a read-only sandbox from Codex and passes no equivalent
-restriction to Antigravity. Check runner permissions before relying on isolation for reviews.
+workspace agent's default permissions can allow edits. For background text generation and nightly review, see [Restricted calls](#restricted-calls).
 
 The [harness parity audit](docs/harness-parity.md) documents the source code and live checks behind these differences.
 See [lifecycle hooks](#faster-agent-updates-with-lifecycle-hooks) for each CLI’s setup.
@@ -246,6 +244,10 @@ local and SSH verification.
 - opencode, pi and Gemini CLI: dispatch, automations, the menubar chat, limit fallback, and Basement tmux launch/detection under native mode (`ade_basement.py` detects `claude`, `codex`, `agy`, `gemini`, `opencode`, and `pi`). The plain **Gemini CLI** entry runs that CLI's default model; `gemini-*` model IDs run through `agy`.
 - All six: Greenlight reads an agent's terminal (its last ~60 lines, `ade_common.agent_state`) as one of working, waiting for you, finished, stuck in a loop, rate limited, logged out or an unsent draft. Claude, Codex, agy and Gemini drafts are recognised (`ade_common.draft`); opencode and pi drafts read as empty.
 
+### Restricted calls
+
+Background text generation (including suggestions, page design and System One CLI calls) runs without tools. Nightly patch review receives only the supplied prompt and diff. Both use a fresh directory and ignore `bypass`. Only Claude Code currently qualifies. It must support safe mode, strict MCP configuration, disabled commands, an empty tool list and explicit file read denial to prevent automatic `@file` expansion. Greenlight skips other CLIs, including Codex and Antigravity, even when selected as the primary. Without an eligible runner, generation returns no answer and review fails.
+
 ## Quota fallback
 
 Greenlight tries available models in order for Chief, automations, workspace launches, reviews, suggestions, and page design. It uses the cached usage windows and remembers quota errors across requests. A model-specific limit leaves other models eligible, while a subscription-wide limit pauses that account's candidates. The primary becomes eligible again when the window resets or the cooldown expires.
@@ -255,7 +257,7 @@ Set `agents` to the harnesses you want Greenlight to use. In `config.json`, `mod
 ```json
 "model_fallbacks": {
   "chat": ["agy:gemini-4-neon-medium", "codex"],
-  "review": ["codex", "agy:gemini-4-neon-medium"],
+  "review": ["claude"],
   "default": ["codex", "agy"]
 }
 ```
@@ -387,6 +389,8 @@ ssh <host> cat <repo>/scripts/dev.py | python3 - install <host> <repo>
 
 ## Tests
 
+GitHub Actions runs hosted Swift checks for changes under `app/` or `scripts/`. The native Mac runs UI tests for app runtime files, app-facing scripts, the native suites and the test workflow. When adding a new script the app calls, include it in the [native path filter](.github/workflows/tests.yml). Nightly runs the full UI suite.
+
 Run `make perf` for synthetic timings, operation counts and memory checks. See the [performance scorecard](docs/performance.md) for fixtures, results and measurement limits.
 
 `make test` runs all of these plus a Swift typecheck; `make help` lists the other targets (build, report, sync, dev-status).
@@ -395,6 +399,14 @@ Run `make perf` for synthetic timings, operation counts and memory checks. See t
 for t in tests/test_*.py; do python3 "$t" || echo "FAIL $t"; done   # test_chat.py needs pytest: uv run --with pytest python -m pytest tests/test_chat.py
 node tests/test_dashboard.cjs; node tests/test_terminal.cjs; node tests/test_stage.cjs       # need playwright-core and Chrome
 ```
+
+### Prioritize native Mac checks
+
+Apply the `ci-priority` label to a same-repository PR **before the next push**. That run can request a Mac immediately. Adding the label alone leaves existing runs in place. An active test always finishes its turn, and GitHub chooses among jobs already submitted to the runner.
+
+Ordinary PRs wait in a [GitHub concurrency queue](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency) with up to 100 pending jobs. Only the first uses a hosted Linux runner to check capacity every 15 seconds. It counts queued and running native checks on the 100 most recent open same-repository PRs. After three consecutive API errors or an hour of waiting, it submits the native job normally. Forks, main pushes and hosted Swift checks keep their existing routes.
+
+The dispatcher assumes one Mac. Set the Actions repository variable `NATIVE_MAC_SLOTS` to the number of available native runners when adding capacity.
 
 ## Contributing & license
 

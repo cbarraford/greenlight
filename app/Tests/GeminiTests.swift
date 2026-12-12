@@ -13,16 +13,17 @@ private final class FakeGemini {
     private var answered = false  // this connection's setup is answered
     private var conns = [NWConnection]()
     init() { l.newConnectionHandler = { [weak self] c in guard let self else { return c.cancel() }; self.conns.append(c); c.start(queue: self.q); self.serve(c, Data(), nil) }; l.start(queue: q) }
-    var port: UInt16 { l.port?.rawValue ?? 1 }
     var seen: (requests: [String], frames: [[String: Any]], early: Int) { q.sync { (requests, frames, early) } }
     func push(_ f: Data) { q.sync { conns.last?.send(content: f, completion: .contentProcessed { _ in }) } }  // a frame on the newest connection
-    private func serve(_ c: NWConnection, _ buf: Data, _ r: WSReader?) {
+    private func serve(_ c: NWConnection, _ buf: Data, _ r: WSReader?, refused: Bool = false) {
         c.receive(minimumIncompleteLength: 1, maximumLength: 1 << 16) { [weak self] d, _, done, err in
             guard let self else { return c.cancel() }
-            var buf = buf + (d ?? Data()), r = r
+            var buf = buf + (d ?? Data()), r = r, refused = refused
             if r == nil, let h = buf.range(of: Data("\r\n\r\n".utf8)) {
                 let req = String(decoding: buf[..<h.upperBound], as: UTF8.self)
                 self.requests.append(req); buf = Data(buf[h.upperBound...]); r = WSReader(); self.answered = false
+                // Exercise the refused key on the same listening port as the successful handshake.
+                refused = req.contains("\r\nx-goog-api-key: nope\r\n")
                 let n = req.components(separatedBy: "\r\n").first { $0.hasPrefix("Sec-WebSocket-Key: ") }.map { String($0.dropFirst(19)) } ?? ""
                 c.send(content: Data("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(wsAccept(n))\r\n\r\n".utf8), completion: .contentProcessed { _ in })
             }
@@ -32,12 +33,16 @@ private final class FakeGemini {
                     self.frames.append(o)
                     if o["setup"] == nil, !self.answered { self.early += 1 }
                     if o["setup"] != nil {  // answered a little later, as Google does: anything sent meanwhile must wait
-                        self.q.asyncAfter(deadline: .now() + self.setupDelay) { self.answered = true; self.after.forEach { c.send(content: $0, completion: .contentProcessed { _ in }) } }
+                        let reply = refused ? [wsFrame(0x8, Data([0x03, 0xEF]) + Data("API key not valid. Please pass a valid API key.".utf8), mask: nil)] : self.after
+                        self.q.asyncAfter(deadline: .now() + self.setupDelay) {
+                            self.answered = true
+                            reply.forEach { c.send(content: $0, completion: .contentProcessed { _ in }) }
+                        }
                     }
                 }
                 buf = Data(); r = rr
             }
-            if done || err != nil { c.cancel() } else { self.serve(c, buf, r) }
+            if done || err != nil { c.cancel() } else { self.serve(c, buf, r, refused: refused) }
         }
     }
 }
@@ -89,10 +94,15 @@ func runGeminiUnitTests(check: (String, Bool) -> Void) {
                ud.set("marin", forKey: "geminiVoice"); let bad = LiveAPI.gemini.voice; ud.removeObject(forKey: "geminiVoice"); return d == "Puck" && k == "Kore" && bad == "Puck" }())
 
     let fake = FakeGemini()
-    spin(3) { fake.l.state == .ready }
+    defer { fake.l.cancel() }
+    spin(5) { fake.l.state == .ready && fake.l.port != nil }
+    guard fake.l.state == .ready, let port = fake.l.port?.rawValue else {
+        check("gemini: loopback listener ready (state \(fake.l.state))", false)
+        return
+    }
     fake.after = [frame(#"{"setupComplete":{}}"#), frame(#"{"sessionResumptionUpdate":{"newHandle":"h-9","resumable":true}}"#)]
     do {  // the socket: Google's path, the key in a header, the setup first and nothing else until it's answered, the mic at 16 kHz
-        let l = LiveVoice(); l.api = .gemini; l.endpoint = ("127.0.0.1", fake.port, false)
+        let l = LiveVoice(); l.api = .gemini; l.endpoint = ("127.0.0.1", port, false)
         var evs = [LiveEvent]()
         l.open("gk-test", voice: "Kore") { evs.append($0) }
         l.send(["clientContent": ["turns": [], "turnComplete": true]])  // before setupComplete: waits
@@ -112,17 +122,14 @@ func runGeminiUnitTests(check: (String, Bool) -> Void) {
               && audio?["mimeType"] as? String == "audio/pcm;rate=16000" && (audio?["data"] as? String).flatMap { Data(base64Encoded: $0) }?.count == 3200)
     }
     do {  // a bad key: Google upgrades the socket, then closes it with 1007
-        let bad = FakeGemini(); bad.setupDelay = 0.02; spin(3) { bad.l.state == .ready }
-        bad.after = [wsFrame(0x8, Data([0x03, 0xEF]) + Data("API key not valid. Please pass a valid API key.".utf8), mask: nil)]
-        let l = LiveVoice(); l.api = .gemini; l.endpoint = ("127.0.0.1", bad.port, false)
+        let l = LiveVoice(); l.api = .gemini; l.endpoint = ("127.0.0.1", port, false)
         var evs = [LiveEvent]()
         l.open("nope") { evs.append($0) }
         spin(5) { !evs.isEmpty }
-        l.close(); bad.l.cancel()
+        l.close()
         check("gemini: a refused key ends the session saying so (\(evs))", evs == [.closed("refused the Gemini key (1007)")])
     }
-    runGeminiVoiceTests(fake, check: check)
-    fake.l.cancel()
+    runGeminiVoiceTests(fake, port: port, check: check)
     if ProcessInfo.processInfo.environment["GREENLIGHT_GEMINI_TEST"] == "1", let key = ProcessInfo.processInfo.environment["GEMINI_API_KEY"] { runGeminiLiveTests(key, check: check) }
 }
 
@@ -198,7 +205,7 @@ func runGeminiLiveTests(_ key: String, check: (String, Bool) -> Void) {
 
 /// Voice mode over the fake server, with Core's own queue and a Chief whose replies the test hands out: each spoken turn is queued
 /// with its call, runs when Core gets to it, and is read under that call; calls nothing answers are closed with nothing said.
-private func runGeminiVoiceTests(_ fake: FakeGemini, check: (String, Bool) -> Void) {
+private func runGeminiVoiceTests(_ fake: FakeGemini, port: UInt16, check: (String, Bool) -> Void) {
     var chief = [(line: (String) -> Void, exit: (Int32) -> Void)]()  // turns sent to Chief, oldest first, not yet answered
     let savedSSH = sshOverride
     defer { sshOverride = savedSSH }
@@ -215,7 +222,7 @@ private func runGeminiVoiceTests(_ fake: FakeGemini, check: (String, Bool) -> Vo
     }
     let c = Core(), v = c.voice
     let handOff = 0.03
-    v.on = true; v.isLive = true; v.liveUp = true; v.live.api = .gemini; v.live.endpoint = ("127.0.0.1", fake.port, false)
+    v.on = true; v.isLive = true; v.liveUp = true; v.live.api = .gemini; v.live.endpoint = ("127.0.0.1", port, false)
     v.handOffDelay = handOff
     fake.q.sync { fake.setupDelay = 0.02 }
     var setups = 0, resumables = 0, readyFor = 0

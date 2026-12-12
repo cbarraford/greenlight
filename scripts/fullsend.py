@@ -131,6 +131,19 @@ def set_member(path, name, card, on, prev_steward=False, wid="", branch=""):
     return cur, True
 
 
+def _restore_steward(entry):
+    """Called under the membership lock. Only undo Steward on the original, still-owned card."""
+    if entry.get("prev_steward") or not entry.get("card") or not entry.get("id"):
+        return
+    import ws_state  # noqa: PLC0415
+    with ws_state.lock():
+        card = ws_state.load(entry["card"])
+        if card.get("id") == entry["id"] and card.get("steward"):
+            ws_state._clear_steward_state(card)
+            ws_state.append_activity(card, "Steward mode disabled after leaving Full send", kind="steward")
+            ws_state.save(card)
+
+
 def remove_if_same(path, expected):
     """Remove only the member captured before a worktree deletion; preserve a replacement at the same path."""
     if not expected:
@@ -142,6 +155,7 @@ def remove_if_same(path, expected):
             return False
         del data["members"][key]
         _write(FILE, data)
+        _restore_steward(expected)
     diag.event("full_send", did="off", ws_h=diag.h(expected.get("name")))
     return True
 
@@ -161,10 +175,11 @@ def prune(rows):
     with _lock():
         data = load()
         gone = [k for k, v in data["members"].items() if over(k, v)]
-        for k in gone:
-            data["members"].pop(k)
+        removed = [data["members"].pop(k) for k in gone]
         if gone:
             _write(FILE, data)
+            for entry in removed:
+                _restore_steward(entry)
     return gone
 
 
@@ -211,6 +226,39 @@ def route(c=None):
     c = c or conf()
     pair = guardrails.parse(c["model"]) or guardrails.parse(DEFAULTS["model"])
     return pair[0], pair[1], c["effort"]
+
+
+def _model_identity(agent, model):
+    """Compare the underlying model across harnesses, effort settings and Claude's short aliases."""
+    import harness  # noqa: PLC0415
+    slug = (harness.effective_model(agent, model) or "").strip().casefold()
+    prefix, sep, rest = slug.partition(":")
+    if sep and harness.canonical(prefix) in harness.H:
+        slug = rest.strip()
+    if slug != "gpt-5.1-codex-max":  # Max is part of this model's name
+        slug = harness.EFFORT_SUFFIX.sub("", slug)
+    for model_id, _ in harness.CLAUDE_MODELS:  # current version first
+        if slug == model_id.split("-")[1]:
+            return model_id
+    return slug
+
+
+def verifier_candidates(row, candidates):
+    """Remove the Full send model from every fresh-verifier route, including defaults and fallbacks."""
+    if not is_member(row):
+        return candidates
+    import harness  # noqa: PLC0415
+    agent, model_id, _ = route()
+    blocked = _model_identity(agent, model_id)
+
+    def independent(candidate):
+        name = harness.canonical(candidate[0])
+        model = _model_identity(name, candidate[1])
+        if not blocked or not model:
+            return name != agent  # an unknown default on the same harness could be the builder
+        return model != blocked
+
+    return [candidate for candidate in candidates if independent(candidate)]
 
 
 def label(c=None):

@@ -140,3 +140,13 @@ def git_repo(tmp_path: Path):
         return repo
 
     return _make
+
+
+@pytest.fixture()
+def synthetic_controls(monkeypatch):
+    """The simulated CLIs in multi-provider routing tests support a synthetic no-tools switch."""
+    import harness
+
+    for name in ("agy", "gemini", "codex"):
+        monkeypatch.setitem(harness.TEXT_CONTROLS, name, ["--synthetic-no-tools"])
+        monkeypatch.setitem(harness.REVIEW_CONTROLS, name, ["--synthetic-no-tools"])

@@ -498,7 +498,8 @@ class SessionTrustTests(unittest.TestCase):
         # Headless argv() keeps --skip-trust (it won't start otherwise); an interactive launch with no folder named
         # trusts none in safe mode (issue 251): its trust dialog asks, as in any folder Greenlight didn't make
         self.assertIn("--skip-trust", harness.argv("gemini", "hi")[0])
-        self.assertIn("--skip-trust", harness.argv("gemini", "hi", tools=False)[0])
+        with self.assertRaisesRegex(ValueError, "cannot enforce"):
+            harness.argv("gemini", "hi", tools=False)
         self.assertNotIn("--skip-trust", harness.interactive("gemini", "go"))
         self.assertNotIn("--skip-trust", harness.interactive("gemini", "go", trust_cwd=False))
         self.cfg["harnesses"] = {"gemini": {"bypass": True}}

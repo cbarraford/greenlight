@@ -813,3 +813,143 @@ def test_a_members_stacked_base_joins_full_send(gl_home: Path, tmp_path: Path, m
     assert [(b["name"], c["name"]) for b, c in fullsend.bases_to_join(rows)] == [("base", "child")]
     assert orchestrate.join_bases(rows) == ["joined base to full send: child is stacked on it"]
     assert fullsend.is_member(base) and not fullsend.is_member(theirs) and fullsend.bases_to_join(rows) == []
+
+
+@pytest.mark.parametrize("rejoin", [False, True])
+def test_revocation_during_model_call_keeps_question_open(gl_home, tmp_path, monkeypatch, rejoin):
+    args = (str(tmp_path), "ws-7", "ws-7")
+    fullsend.set_member(*args, True, wid="wt-7")
+
+    def revoke(q, options, ctx, model=None):
+        assert model == fullsend.model()
+        fullsend.set_member(*args, False)
+        if rejoin:
+            fullsend.set_member(*args, True, wid="wt-7")
+        return {"index": 0, "prob": 1.0, "provider": "haiku"}
+
+    monkeypatch.setattr(autonomy, "model_choice", revoke)
+    result = greenlight.ping("Stuck on CI.\nOptions: Retry the agent | Stop it", key="wt-7", kind="agent-stuck")
+    assert result and "auto" not in result
+    assert decisions.is_open(decisions.load()[-1])
+    assert not autonomy.audit_log()
+
+
+@pytest.mark.parametrize("removal", ["merged", "closed", "cleanup"])
+@pytest.mark.parametrize("prev,replaced", [(True, False), (False, False), (False, True)])
+def test_auto_exit_restores_only_owned_steward(gl_home, tmp_path, removal, prev, replaced):
+    row = _row(str(tmp_path))
+    ws_state.observe(row)
+    entry, _ = fullsend.set_member(row["path"], row["name"], row["card"], True, prev_steward=prev, wid=row["id"])
+    card, _ = ws_state.set_steward(row["card"], True, row=row)
+    if replaced:
+        ws_state.save({**card, "id": "new-owner"})
+    if removal == "cleanup":
+        assert fullsend.remove_if_same(row["path"], entry)
+    else:
+        row["mr"]["state"] = removal
+        assert fullsend.prune([row]) == [row["path"]]
+    assert ws_state.load(row["card"])["steward"] == (prev or replaced)
+
+
+def test_fresh_verifier_filters_picks_defaults_and_fallbacks(gl_home, tmp_path, monkeypatch):
+    import prompt_store
+    row = _row(str(tmp_path), step="verified")
+    fullsend.set_member(str(tmp_path), "ws-7", "ws-7", True, wid=row["id"])
+    pick = fullsend.route()
+    monkeypatch.setattr(orchestrate, "prompt_pick", lambda r: pick)
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"model": pick[1]}})
+    monkeypatch.setattr(orchestrate.guardrails, "candidates", lambda r: ([("claude", None), ("codex", None), pick[:2]], "agents"))
+    assert orchestrate.route_order(row, ws_state.blank("ws-7"), first="claude") == [("codex", None)]
+    assert orchestrate.route_order(row, ws_state.blank("ws-7"), exhausted=["codex"]) == []
+    monkeypatch.setattr(dash, "workspace_chain", lambda p: [pick, ("claude", None, None)])
+    assert dash._launch_available(lambda *a, **kw: pytest.fail("self-grading"), "claude", pick, verifier=row)[0] is None
+    monkeypatch.setattr(prompt_store, "workspace_chain", lambda p: [pick])
+    assert prompt_store.move_launch(row, pick, order=["claude"]) == ("", [], False)
+    assert prompt_store.move_launch(row, pick, order=[]) == ("", [], False)
+    row["mr"]["verify"] = {"phase": "fix"}
+    assert orchestrate.route_order(row, ws_state.blank("ws-7"))[0] == pick[:2]
+
+
+def test_terminal_blockers_never_offer_lifecycle_actions(gl_home):
+    for agent in [{"state": "waiting"}, {"external": True}, {"asking": {"kind": "model_switch"}}]:
+        for step in ("ci_green", "merge", "signoff"):
+            row = {"agent": agent, "next": {"step": step}}
+            assert orchestrate._me_prompt(row, "Check the terminal") == ("agent-waiting", "Check the terminal")
+    assert orchestrate._me_prompt({"next": {"step": "merge"}}, "Held") == ("merge-held", "Held\nOptions: merge now | keep waiting")
+    assert orchestrate._me_prompt({"next": {"step": "verified"}}, "Unproven") == ("review-verdict", "Unproven")
+
+
+def test_basement_omits_verify_when_only_full_send_model_remains(gl_home, tmp_path, monkeypatch):
+    row = _row(str(tmp_path), step="verified")
+    row["mr"]["role"] = "author"
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"model": fullsend.route()[1]}})
+    assert [m["agent"] for m in dash.moves(row) if m["kind"] == "verify"] == ["claude"]
+    fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"])
+    assert not any(m["kind"] == "verify" for m in dash.moves(row))
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    assert [m["agent"] for m in dash.moves(row) if m["kind"] == "verify"] == ["codex"]
+
+
+@pytest.mark.parametrize("builder,agent,variant", [
+    ("gemini-4-neon-medium", "agy", "gemini-4-neon-high"),
+    ("claude-opus-5-5", "agy", "claude-opus-5-5-high"),
+    ("claude-opus-5-5", "claude", "opus"),
+    ("claude:sonnet", "agy", "agy:claude-sonnet-5-5-max"),
+    ("claude-opus-5-5", "agy", "agy: claude-opus-5-5-high"),
+])
+def test_verifier_ignores_effort_and_aliases(gl_home, tmp_path, monkeypatch, builder, agent, variant):
+    import prompt_store
+    row = _row(str(tmp_path), step="verified")
+    row["mr"]["role"] = "author"
+    fullsend.set_conf(model=builder)
+    fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"])
+    agents = [agent, "codex"]
+    monkeypatch.setitem(greenlight.CONFIG, "agents", agents)
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {agent: {"model": variant}})
+    assert orchestrate.route_order(row, ws_state.blank("ws-7")) == [("codex", None)]
+    assert [m["agent"] for m in dash.moves(row) if m["kind"] == "verify"] == ["codex"]
+    pick = (agent, variant, None)
+    assert prompt_store.move_launch(row, pick, order=agents)[0] == "codex"
+    assert dash._launch_available(lambda engine, *a, **kw: engine, agent, pick, verifier=row) == ("codex", "codex")
+
+
+def test_codex_max_is_a_distinct_verifier(gl_home, tmp_path, monkeypatch):
+    row = _row(str(tmp_path), step="verified")
+    fullsend.set_conf(model="gpt-5.1-codex")
+    fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"])
+    pick = ("codex", "gpt-5.1-codex-max", None)
+    monkeypatch.setattr(orchestrate, "prompt_pick", lambda r: pick)
+    assert orchestrate.route_order(row, ws_state.blank("ws-7"))[0] == pick[:2]
+
+
+@pytest.mark.parametrize("recovery", ["leave", "configure", "capped"])
+def test_no_independent_verifier_asks_once_then_recovers(gl_home, tmp_path, monkeypatch, recovery):
+    row, calls, tick = _stale_ask(gl_home, tmp_path, monkeypatch, step="verified")
+    card = ws_state.load(row["card"])
+    card.update(dispatches=[], forks={})
+    ws_state.save(card)
+    greenlight.resolve("@stuck:ws-7:old", "reset")
+    for fn in ("local_ahead", "local_gate_failure", "prebake_tryout"):
+        monkeypatch.setattr(orchestrate, fn, lambda r: None)
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
+    fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"])
+    for sha in ("abc1234567", "abc1234567", "def1234567"):
+        row["mr"]["sha"] = sha
+        greenlight.close_stale([row])
+        assert tick() == ["left ws-7: Choose a verifier model different from the Full send model."]
+    assert not ws_state.load(row["card"])["dispatches"] and not calls
+    asks = [e for e in greenlight.outbox_events() if "Choose a verifier" in e.get("text", "")]
+    assert len(asks) == 1 and asks[0]["key"] in greenlight.pinged()
+    if recovery == "leave":
+        fullsend.set_member(row["path"], row["name"], row["card"], False)
+        greenlight.close_stale([row])
+    else:
+        monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+        if recovery == "capped":
+            orchestrate.harness.record_limit("codex")
+            greenlight.close_stale([row])
+            assert tick()[0].startswith("left ws-7: out of quota")
+        else:
+            assert tick()[0].startswith("dispatched codex to ws-7")
+    assert asks[0]["key"] not in greenlight.pinged()

@@ -404,7 +404,8 @@ def both_centers_up(ui, a, down_and_up, on_main):
     tw = f"terminal:{wid}"
     ui.wait_for(tw, "Boolean(window.term && term.isRestored())", timeout=20)
     assert ui.action("floorBar", window=tw, to="basement")["ok"]  # a New window opens on the Pipe: its sidebar holds the Jump button
-    ui.wait_for(tw, "!document.body.classList.contains('noside')")
+    # The sidebar drops noside before it slides into view. A native click needs Jump at its final coordinates.
+    ui.wait_for(tw, "!document.body.classList.contains('noside') && !document.body.classList.contains('sliding')")
     palette_jump(ui, tw, "#jump", "action", "Greenlight Center", "appAct:goCenter")
     wait(lambda: on_main(ui.state()), what="up from the extra Basement window: the main Center, not L1 a")
     assert ui.action("close", window=tw)["ok"]
@@ -634,7 +635,7 @@ def main():
     binary = Path(env_bin) if env_bin and Path(env_bin).is_file() and os.access(env_bin, os.X_OK) else uitest.build_test_binary()
     shots = Path(os.environ.get("UITEST_SHOT_DIR") or tempfile.mkdtemp(prefix="gl-uitest-l1-"))
     shots.mkdir(parents=True, exist_ok=True)
-    with uitest.UITestSession(fixture="projects", binary=binary, keep_defaults=True, args=LEAKED_MAIN) as ui:
+    with uitest.UITestSession(fixture="projects", binary=binary, keep_defaults=True, args=[*LEAKED_MAIN, "-rideTime", "<real>0.15</real>"]) as ui:
         wait(lambda: l1(ui)["projectsLoaded"], what="the projects list")
         m = l1(ui)["main"]
         assert m["chat"]["paneWidth"] >= 400, ("the main window took an earlier run's frame or divider", m)

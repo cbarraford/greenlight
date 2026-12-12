@@ -1715,7 +1715,7 @@ def local_twin(w, twins):
     return next((x for x in twins if greenlight.is_local(x) and same(x)), w)
 
 
-def _launch_available(launch, agent, pick=None, fallback_order=None, defer_agent=None):
+def _launch_available(launch, agent, pick=None, fallback_order=None, defer_agent=None, verifier=None):
     """Start a workspace agent on a configured model with quota left."""
     chain = workspace_chain(pick or (agent, None, None))
     if fallback_order:
@@ -1723,6 +1723,10 @@ def _launch_available(launch, agent, pick=None, fallback_order=None, defer_agent
         ordered = sorted(chain[1:] if pick else chain,
                          key=lambda item: (item[0] == defer_agent, ranks.get(item[0], len(ranks))))
         chain = [chain[0], *ordered] if pick else ordered  # a saved pick leads; after its failure the builder is last
+    if verifier is not None:
+        chain = fullsend.verifier_candidates(verifier, chain)
+        if not chain:
+            return None, {"error": "Choose a verifier model different from the Full send model."}
     ready = harness.available_fallbacks(chain)
     error = "All configured workspace models are at their usage limits."
     for i, (engine, model, effort) in enumerate(ready):
@@ -2498,7 +2502,7 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
         return greenlight.orca("agent", "launch", "--agent", engine, "--worktree", f"id:{w['worktreeId']}",
                                "--prompt", prompt + PUSH_RULE, *launch_flags((engine, model, effort)))
     a, result = _launch_available(launch, agent, pick, fallback_order=rest if kind == "verify" else None,
-                                  defer_agent=builder)
+                                  defer_agent=builder, verifier=row if kind == "verify" else None)
     if a is None:
         return result
     if step := _attempt_step(row, kind, saved):

@@ -225,6 +225,7 @@ PROMPTS = (
     ("codex", "approval", r"Press enter to confirm or esc to cancel"),
     ("codex", "update", r"Update available!(?:\s+\S+\s*->\s*\S+|\s*$)"),
     ("codex", "hooks", r"Hooks need review"),
+    ("codex", "model_switch", r"Switch to [a-z0-9._-]+ for lower credit usage[?]"),
     ("agy", "trust", r"Do you trust the contents of this (?:project|folder|workspace|directory)\?"),
     ("agy", "command", r"Requesting permission for:?"),
     ("agy", "command", r"Run this command\?"),
@@ -462,6 +463,12 @@ def prompt_ask(lines):
     top = min((x[0] for x in hits if x[0] > prev_bound), default=start_i)
     text = clean_prompt_str(raw_text)[:200]
     cmd = clean_prompt_str(_prompt_cmd(rows, top, start_i, last, agent, kind, raw_text))[:300]
+    if kind == "model_switch":
+        options = [m[2] for row in rows[end_i + 1:last + 1] if (m := OPTION_RE.match(row))]
+        if len(options) < 2 or not options[0].startswith("Switch to ") or not options[1].startswith("Keep current model"):
+            return None
+        return {"agent": agent, "kind": kind, "cmd": "",
+                "text": f"Codex is approaching its usage limit. {text} Choose in the terminal to switch or keep the current model."}
     if kind == "hooks":
         numbered = _hook_menu(rows, end_i + 1)
         if numbered != list(enumerate(HOOK_OPTIONS, 1)):

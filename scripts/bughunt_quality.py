@@ -488,8 +488,8 @@ def _reviewer_order(author_engine: str, agents: list[str] | None) -> list[str]:
 def pick_cross_model_reviewer(author_engine: str, agents: list[str] | None = None) -> tuple[str, bool]:
     import bughunt  # noqa: PLC0415 - bughunt also uses this module
     order = _reviewer_order(author_engine, agents)
-    reviewer = next((name for name, _, _ in bughunt.agent_candidates(order, "review")), order[-1])
-    return reviewer, reviewer != order[-1]
+    reviewer = next((name for name, _, _ in bughunt.agent_candidates(order, "review")), "none")
+    return reviewer, reviewer not in ("none", order[-1])
 
 
 # ---------------------------------------------------------------------------

@@ -298,7 +298,7 @@ def test_ws_state_activity_cap_used_consistently():
 # (the harness skill, .claude/skills/harness/SKILL.md, walks through them). Lists that hold a subset by design
 # (bughunt's review-safe set, session_reaper.TRANSCRIPTS, llmInvocation's three, ...) are not here.
 _HARNESS_LIST_SITES = [  # (file, regex whose group 1 holds the list, names it may leave out)
-    ("scripts/harness.py", r"perms = \{(.*?)\}\[name\]", ()),  # argv's toolless permissions
+    ("scripts/harness.py", r"TEXT_CONTROLS: [^=]+ = \{(.*?)\n\}", ()),  # argv's toolless permissions
     ("scripts/dash.py", r"agent_label = \{(.*?)\}", ()),
     ("scripts/ade_basement.py", r"osc_app in \((.*?)\)", ()),
     ("scripts/harness.py", r"for h, n in \((.*?)\):\n\s+if installed", ("claude", "codex", "agy")),  # models(): the rest list their own

@@ -24,12 +24,11 @@ from conftest import SCRIPTS
 FAKE_CLAUDE_SCRIPT = (
     "#!/usr/bin/env python3\n"
     "import json,sys,os\n"
-    "sys.stdin.read()\n"
-    "a=sys.argv; s=json.loads(a[a.index('--json-schema')+1])\n"
+    "a=sys.argv; prompt=sys.stdin.read(); s=json.JSONDecoder().raw_decode(prompt[prompt.index('{'):])[0]\n"
     "open(os.environ['GREENLIGHT_HOME']+'/claude-args.json','w').write(json.dumps(a))\n"
     "out={k:({'p_yes':0.9} if 'p_yes' in v['properties'] else "
     "{o:(0.8 if o=='o1' else 0.2/(len(v['properties'])-1)) for o in v['properties']}) for k,v in s['properties'].items()}\n"
-    "print(json.dumps({'is_error':False,'subtype':'success','structured_output':out}))\n"
+    "print(json.dumps({'is_error':False,'subtype':'success','result':json.dumps(out)}))\n"
 )
 
 
@@ -280,6 +279,8 @@ def test_jev_to_haiku_fallback_messages_api_and_cli(decide_env, monkeypatch):
 
     decide_env.configure(provider="haiku")
     args = json.loads((decide_env.home / "claude-args.json").read_text())
+    assert "--json-schema" not in args and args[args.index("--output-format") + 1] == "json"
+    assert "--strict-mcp-config" in args and "--safe-mode" in args
     assert args[args.index("--model") + 1] == "claude-haiku-5-5" and args[args.index("--tools") + 1] == "" and "--no-session-persistence" in args
 
     decide_env.fake_claude.write_text("#!/bin/sh\necho 'not json'\nexit 1\n")
@@ -837,7 +838,7 @@ def test_haiku_cli_respects_deadline_cap(decide_env, monkeypatch):
 
     def fake_run(cmd, *, timeout=None, **_kw):
         seen_timeouts.append(timeout)
-        return subprocess.CompletedProcess(cmd, 0, json.dumps({"structured_output": {"q0": {"p_yes": 0.9}}}), "")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": json.dumps({"q0": {"p_yes": 0.9}})}), "")
 
     with mock.patch.object(decide, "time", wraps=decide.time, monotonic=lambda: 100.0), \
             mock.patch.object(decide.subprocess, "run", side_effect=fake_run):
@@ -846,7 +847,7 @@ def test_haiku_cli_respects_deadline_cap(decide_env, monkeypatch):
     assert seen_timeouts == [12.0]
 
 
-def test_audit_keeps_working_across_api_and_subscription_limits(decide_env, monkeypatch):
+def test_audit_keeps_working_across_api_and_subscription_limits(synthetic_controls, decide_env, monkeypatch):
     import audit
 
     monkeypatch.setenv("TYPESAFE_API_KEY", "jev-test")
@@ -896,10 +897,11 @@ def outage(decide_env, monkeypatch):
             return subprocess.CompletedProcess(cmd, 1, *reply["out"])
         if reply["out"] != "ok":
             return subprocess.CompletedProcess(cmd, 1, reply["out"], "")
-        props = json.loads(cmd[cmd.index("--json-schema") + 1])["properties"]  # an answer to every question asked, as FAKE_CLAUDE_SCRIPT
+        prompt = kw["input"]
+        props = json.JSONDecoder().raw_decode(prompt[prompt.index("{"):])[0]["properties"]
         out = {k: {"p_yes": 0.9} if "p_yes" in v["properties"] else {o: 1 / len(v["properties"]) for o in v["properties"]}
                for k, v in props.items()}
-        return subprocess.CompletedProcess(cmd, 0, json.dumps({"is_error": False, "structured_output": out}), "")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"is_error": False, "result": json.dumps(out)}), "")
 
     monkeypatch.setattr(decide.subprocess, "run", run)
     monkeypatch.setattr(harness, "ask", lambda *a, **k: "")
@@ -987,9 +989,26 @@ def test_claude_s_own_401_asks_the_next_harness(outage, monkeypatch, out):  # as
     assert outage.ask()["provider"] == "haiku" and asked == [("claude",)] and not decide.auth_state()
 
 
+@pytest.mark.parametrize("reply", [
+    {"result": '{"q0":{"p_yes":0.1,"p_yes":0.95}}'},
+    {"result": '{"q0":{"p_yes":0.1},"q0":{"p_yes":0.95}}'},
+    {"result": '{"q0":{"p_yes":NaN}}'},
+    {"structured_output": {"q0": {"p_yes": 0.95}}},
+    {"structured_output": {}, "result": '{"q0":{"p_yes":0.95}}'},
+    {"result": '{"q0":{"p_yes":0.95},"q1":{}}'},
+    {"result": '{"q0":{"p_yes":0.95,"extra":1}}'},
+    {"result": '{"q0":{"p_yes":"0.95"}}'},
+])
+def test_haiku_cli_rejects_tool_or_invalid_text_answers(decide_env, monkeypatch, reply):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    decide_env.configure(provider="haiku")
+    decide_env.fake_claude.write_text(f"#!/usr/bin/env python3\nprint({json.dumps(reply)!r})\n")
+    assert decide.bool("scratch", "Did the task finish?")["provider"] == "local"
+
+
 @pytest.mark.parametrize("prose", ["The pane says:\nAPI Error: 401 Unauthorized\nso its agent is logged out.",
                                    "Not logged in \u00b7 Please run /login, the pane says"])
-def test_a_reply_without_its_structured_output_is_no_login_failure(outage, monkeypatch, prose):
+def test_a_prose_reply_is_no_login_failure(outage, monkeypatch, prose):
     # the model answered in prose: a 401 or logout it quotes from the state is the pane's, not System One's
     asked = []
     monkeypatch.setattr(harness, "ask", lambda *a, **k: asked.append(1) or "")
