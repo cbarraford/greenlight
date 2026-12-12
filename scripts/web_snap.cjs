@@ -39,7 +39,7 @@ async function snapOne(browser, plan, baseOrigin, route, scheme, vpName, vp, use
     out.shots.push({ ...where, url: resolved.toString(), status: 0, path: "", error: "route must stay on base_url origin" });
     return;
   }
-  const url = resolved.toString();
+  let url = resolved.toString();
   const ctx = await browser.newContext({
     viewport: { width: vp.width, height: vp.height }, colorScheme: scheme,
     isMobile: !!vp.mobile, hasTouch: !!vp.mobile, deviceScaleFactor: 1,
@@ -47,20 +47,46 @@ async function snapOne(browser, plan, baseOrigin, route, scheme, vpName, vp, use
   const page = await ctx.newPage();
   page.on("console", m => { if (m.type() === "error") out.console_errors.push({ ...where, text: m.text().slice(0, 500) }); });
   page.on("pageerror", e => out.page_errors.push({ ...where, text: String(e && e.message || e).slice(0, 500) }));
+  let pendingResponse = null, status = 0, error = "";
+  page.on("request", r => {
+    // A redirect cannot commit, even if its destination is slow or fails.
+    if (pendingResponse && r.redirectedFrom() === pendingResponse.request()) pendingResponse = null;
+  });
   page.on("response", r => {
+    // A client-side navigation during settling can replace the document returned by goto.
+    if (r.request().isNavigationRequest() && r.frame() === page.mainFrame()) {
+      pendingResponse = [204, 205].includes(r.status()) ? null : r;
+    }
     if (r.status() >= 400) out.failed_requests.push({ ...where, url: r.url().slice(0, 300), status: r.status(), method: r.request().method() });
   });
-  page.on("requestfailed", r => out.failed_requests.push({
-    ...where, url: r.url().slice(0, 300), status: 0, method: r.method(), error: String((r.failure() || {}).errorText || "failed").slice(0, 120),
-  }));
+  page.on("requestfailed", r => {
+    // An aborted navigation must not supply a later history update's status.
+    if (pendingResponse?.request() === r) pendingResponse = null;
+    out.failed_requests.push({
+      ...where, url: r.url().slice(0, 300), status: 0, method: r.method(), error: String((r.failure() || {}).errorText || "failed").slice(0, 120),
+    });
+  });
+  let leftOrigin = false, navigation = 0, committedURL = "";
+  page.on("framenavigated", frame => {
+    if (frame !== page.mainFrame()) return;
+    // History updates can leave both the document and URL unchanged.
+    if (pendingResponse || frame.url() !== committedURL) navigation++;
+    committedURL = frame.url();
+    if (new URL(committedURL).origin !== baseOrigin) leftOrigin = true;
+    if (pendingResponse) status = pendingResponse.status();
+    pendingResponse = null;
+  });
   const file = uniqueFile(plan.out_dir, `${safeName(route)}-${scheme}-${vpName}`, usedFiles);
-  let status = 0, error = "";
   try {
-    const resp = await page.goto(url, { waitUntil: "load", timeout: plan.timeout_ms || 30000 });
-    status = resp ? resp.status() : 0;
+    await page.goto(url, { waitUntil: "load", timeout: plan.timeout_ms || 30000 });
     const settle = Number.isFinite(plan.settle_ms) ? Math.max(0, plan.settle_ms) : 500;
     if (settle > 0) await page.waitForTimeout(settle);
-    await page.screenshot({ path: file, fullPage: true });
+    if (leftOrigin) throw new Error("navigation left base_url origin");
+    const before = navigation;
+    url = page.url();
+    const png = await page.screenshot({ fullPage: true });
+    if (navigation !== before) throw new Error("navigation during screenshot");
+    fs.writeFileSync(file, png);
   } catch (e) {
     error = String(e && e.message || e).split("\n")[0].slice(0, 300);
   }
