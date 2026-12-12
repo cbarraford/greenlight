@@ -20,8 +20,8 @@ const TREES = {trees: [
    state: "done", mr: {ref: "!40", state: "merged", pipeline: "failed", threads: 3}},
   {ade: "cmux", project: "octo/greenlight", name: "review", path: "/w/review", branch: "review", main: false, agent: "none", state: "quiet", why: "waiting on bob"}]};
 
-async function boot(browser, saved = null, query = "", trees = TREES){  // window.__T: the trees it booted with
-  const page = await browser.newPage({viewport: {width: 1200, height: 800}, colorScheme: "dark"});
+async function boot(browser, saved = null, query = "", trees = TREES, deviceScaleFactor = 1){  // window.__T: the trees it booted with
+  const page = await browser.newPage({viewport: {width: 1200, height: 800}, colorScheme: "dark", deviceScaleFactor});
   await page.addInitScript(() => {
     window.__posts = [];
     window.webkit = {messageHandlers: {term: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}};
@@ -1888,6 +1888,52 @@ test("alerts: split OSC title in a restored background tab still detects Claude;
   await page.evaluate(t => term.workspaces({trees: t, panes: {"mc-split-osc": {state: "done", title: "✳ Split title"}}}), TREES.trees);
   assert.equal((await posts(page, "turn")).length, 1, "stale working poll after live PTY finish never causes duplicate alert");
   await page.close();
+});
+
+test("Retina canvas reset repaints clean rows in both panes without a PTY resize", async original => {
+  const page = await boot(original.context().browser(), null, "?side=1", TREES, 2);
+  try {
+    await page.evaluate(() => split(cur.focus, false));
+    await page.waitForFunction(() => paneOf(cur).every(({t}) => t.renderer.canvas.clientWidth < innerWidth / 2));
+    const results = await page.evaluate(() => paneOf(cur).map(({t}) => {
+      const r = t.renderer, c = r.canvas, ctx = r.ctx;
+      const paint = () => r.render(t.wasmTerm, false, t.viewportY, t, t.scrollbarOpacity);
+      const pixel = () => [...ctx.getImageData(c.width - 4 * r.metrics.width, c.height - 3 * r.metrics.height, 1, 1).data];
+      t.write(`\x1b[${t.rows - 1};${t.cols - 1}H\x1b[48;2;255;50;20m \x1b[0m\x1b[H`);
+      paint();
+      const before = pixel();
+      const sizes = () => __posts.filter(m => m.cmd === "size").length, initial = sizes();
+      c.width = c.width;  // clear the bitmap and transform while retaining the same backing size
+      paint();
+      const after = pixel(), {a, d} = ctx.getTransform();
+      paint();
+      return {before, after, a, d, resized: sizes() !== initial};
+    }));
+    assert.equal(results.length, 2);
+    for (const result of results) {
+      assert.deepEqual(result.before, [255, 50, 20, 255]);
+      assert.deepEqual(result.after, result.before);
+      assert.equal(result.resized, false);
+      assert.deepEqual([result.a, result.d], [2, 2]);
+    }
+    assert.deepEqual(await posts(page, "canvasReset"), Array(2).fill({cmd: "canvasReset", reason: "scale", scale: 2}));
+    assert.deepEqual(page._errs, []);
+  } finally { await page.close() }
+});
+
+test("canvas restoration at 1x repaints once even when the scale is unchanged", async page => {
+  const pixel = await page.evaluate(() => {
+    const t = cur.focus.t, r = t.renderer, c = r.canvas;
+    const paint = () => r.render(t.wasmTerm, false, t.viewportY, t, t.scrollbarOpacity);
+    paint();
+    c.width = c.width;
+    c.dispatchEvent(new Event("contextrestored"));
+    paint();
+    paint();
+    return r.ctx.getImageData(10, c.height - 10, 1, 1).data[3];
+  });
+  assert.equal(pixel, 255);
+  assert.deepEqual(await posts(page, "canvasReset"), [{cmd: "canvasReset", reason: "restored", scale: 1}]);
 });
 
 test("block elements are drawn to the cell, not by the font: ░▒▓ a seamless 2×2 device-pixel dither, █▌▄ their exact part", async page => {
