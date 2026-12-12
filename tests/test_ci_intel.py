@@ -443,8 +443,9 @@ def assert_confirmation_wait(workspace, plan, jid, status):
 
 
 # All job IDs and commit prefixes below come from the synthetic row() and FakeRun fixtures.
-# Tick output must not echo command arguments or stderr, even when the write may have landed.
-marker = "private-command-marker"
+# Use a path from the isolated test home as the command argument or stderr. Even a failed retry
+# must preserve its outcome without copying this path to the card or a later worker's brief.
+marker = str(HOME / "job output")
 for kind, status, reason in (
     ("busy", "unsent", "request not sent"),
     ("network", "unknown", "request outcome unknown"),
@@ -452,12 +453,13 @@ for kind, status, reason in (
     ("argv", "unknown", "request outcome unknown"),
 ):
     reset()
-    name = f"private-{kind}"
+    name = f"retry-output-{kind}"
     workspace = row(name)
     ci_intel.phase([workspace], run=FakeRun({"101": OOM}))
     plan = ci_intel.gate(workspace, {})
     error = (subprocess.TimeoutExpired(["glab", marker], 60) if kind == "argv" else
              greenlight._cmd_error(marker, msg_class=kind, err=marker))
+    assert marker in str(error)
     with mock.patch.object(greenlight, "run", side_effect=error):
         result = orchestrate._act_ci_retry(workspace, name, plan)
     card = ws_state.load(name)
