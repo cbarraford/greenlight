@@ -1160,3 +1160,40 @@ def test_sync_preserves_tracked_directory_alias_without_collecting_ignored_child
     (repo / "broken").symlink_to("missing")
     candidates = tryout._collect_sync_files(repo)
     assert not {"external", "absolute", "loop", "broken"} & {str(p) for p in candidates}
+
+
+def test_ci_native_suites_share_one_tryout_gui_slot(isolated_env, tmp_path, monkeypatch):
+    _, _, tryout, *_ = isolated_env
+    monkeypatch.setenv("HOME", str(tmp_path))
+    folder = tmp_path / ".greenlight-tryout/locks/gui"
+    slot = folder / "slot-1.lock"
+    seen = []
+
+    def suite(cmd, *, timeout, stream):
+        assert slot.is_dir() and stream
+        with pytest.raises(TimeoutError), tryout.acquire_slot(folder, wait_secs=0, label="other"):
+            pytest.fail("two native jobs on one desktop")
+        seen.append((cmd, timeout))
+        return 0, "", "", False
+
+    monkeypatch.setattr("run_py_tests.run_in_group", suite)
+    assert tryout.main(["_ci-ui"]) == 0
+    assert seen == [([sys.executable, "-u", f"tests/test_uitest{suffix}.py"], timeout)
+                    for suffix, timeout in [("", 420), ("_l1", 300), ("_palette", 300)]]
+    assert not slot.exists()
+    with mock.patch("run_py_tests.run_in_group", return_value=(0, "", "", True)) as run:
+        assert tryout.main(["_ci-ui"]) != 0
+        run.assert_called_once()
+    assert not slot.exists()
+    with mock.patch("run_py_tests.run_in_group", return_value=(3, "", "", False)) as run:
+        assert tryout.main(["_ci-ui"]) == 3
+        run.assert_called_once()
+    assert not slot.exists()
+
+
+def test_native_ci_streams_live_output(isolated_env, capfd):
+    from run_py_tests import run_in_group
+
+    rc, out, err, timed_out = run_in_group([sys.executable, "-c", "print('check completed')"], stream=True)
+    assert (rc, out, err, timed_out) == (0, "", "", False)
+    assert "check completed" in capfd.readouterr().out

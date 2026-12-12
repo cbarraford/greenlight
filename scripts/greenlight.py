@@ -3105,6 +3105,40 @@ def _own_reflog(path, branch):
     return own
 
 
+def _rebase_question(row, terminals):
+    """Display a stopped Codex turn's choice without turning it into an answerable terminal prompt."""
+    ag = row.get("agent") or {}
+    if ag.get("state") not in ("waiting", "done") or ag.get("type") != "codex" or not ag.get("pane_key"):
+        return
+    term = next((t for t in terminals.get(row["id"], [])
+                 if f"{t.get('tabId')}:{t.get('leafId')}" == ag["pane_key"]), None)
+    if not term or not term.get("handle"):
+        return
+    try:
+        tail = orca("terminal", "read", "--terminal", term["handle"], "--limit", "60")["terminal"]["tail"]
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError):
+        return
+    if not isinstance(tail, str | list):
+        return
+    parts: list[str] = []
+    for line in tail.splitlines() if isinstance(tail, str) else tail:
+        text = ade_common.screen_line(str(line)).rstrip()
+        if text.startswith("› "):
+            row["rebase"].pop("question", None)
+            parts = []
+        elif text.startswith("? ") and text != "? for shortcuts":
+            row["rebase"].pop("question", None)
+            parts = [text[2:]]
+        elif parts and text.startswith("  • "):
+            parts.append(text.strip())
+        elif parts and text.startswith("  "):
+            parts[-1] += " " + text.strip()
+        elif parts and text.startswith("• "):
+            if len(parts) >= 3 and parts[0].endswith("?"):
+                row["rebase"]["question"] = ade_common.clean_prompt_str(" ".join(parts))[:1000]
+            parts = []
+
+
 def screen(ws, terminals):
     """What the workspace's newest agent terminal shows (ade_common.agent_state over its last 60 lines), or None."""
     agent_type, pane = canonical_agent(ws["agent"].get("type")), ws["agent"].get("pane_key")
@@ -3329,6 +3363,10 @@ def _wait_at_prompt(ws):
     ag = ws["agent"]
     ag["state"] = "waiting"
     ws["next"].update(owner="me", action=waiting_action(ag, f" in {ag['terminal']}"))
+    if not ag.get("asking") and ws.get("mr"):
+        import fullsend  # noqa: PLC0415
+        if fullsend.is_member(ws) and fullsend.relation(ws) == "diverged":
+            ws["next"]["action"] += " · Local and remote histories have diverged. Review both before publishing."
     remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "")
 
 
@@ -4343,6 +4381,9 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
     # One open-MR/PR listing per project resolves most branches without per-branch lookups.
     local_rows = [r for r in rows if r.get("local") or r.get("rebase")]
     rows = [r for r in rows if not r.get("local") and not r.get("rebase")]
+    for r in local_rows:
+        if r.get("rebase"):
+            _rebase_question(r, terminals)
     pairs = {(r["forge"], r["project"]) for r in rows}
     with diag.span("scan_phase", name="listings", one=only is not None):
         open_by_branch, closes, milestones, listed, failed = list_projects(pairs, notify=only is None, strict=only is not None)

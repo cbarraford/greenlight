@@ -930,6 +930,8 @@ def _full_send_status(row, card, agent):
     if rebase := row.get("rebase"):
         files = rebase["files"]
         prefix = "Rebasing" if agent.get("state") == "working" else "Rebase interrupted"
+        if rebase.get("question") and agent.get("state") != "working":
+            return f"Decision required · {rebase['question']} · {prefix} · {', '.join(files)}"
         risks = [s for s in card.get("open_risks") or [] if isinstance(s, str)]
         if agent.get("last"):
             risks.append(agent["last"][-500:])
@@ -937,7 +939,13 @@ def _full_send_status(row, card, agent):
         return f"{prefix} · {len(files)} unresolved files · {detail}".rstrip(" ·")
     hold = card.get("rereview_hold") or {}
     if hold.get("sha") and hold["sha"] == mr.get("sha") and hold.get("target") == mr.get("target_branch"):
-        return "Audit blocked · " + (hold.get("summary") or "Review the audit and choose whether to retry")
+        detail = hold.get("summary") or next((e.get("detail") for e in card.get("activity") or []
+                                             if e.get("kind") == "rereview" and e.get("ok") is False
+                                             and e.get("sha") == mr["sha"][:12] and e.get("target") == hold.get("target")), "")
+        return "Audit blocked · " + (detail or "Review the audit and choose whether to retry")
+    nxt = row.get("next") or {}
+    if nxt.get("owner") == "me" and (nxt.get("action") or "").startswith("agent is waiting") and agent.get("state") != "working":
+        return "Decision required · " + nxt["action"]
     queue = card.get("gui_queue") or {}
     if time.time() - queue.get("ts", 0) < 20 and queue.get("generation") == fullsend.generation(row):
         return f"Waiting for test Mac · Position {queue['position']}"

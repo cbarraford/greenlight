@@ -160,6 +160,12 @@ def test_swift_coverage_parser_stub_and_cli(tmp_path, monkeypatch):
     stub_env = swift_coverage._setup_stub_home(tmp_path)
     assert (tmp_path / "bin" / "claude").is_file()
     assert stub_env["GREENLIGHT_HOME"] == str(tmp_path / "home")
+    runs = swift_coverage._build_runs(tmp_path / "binary", tmp_path, stub_env, False, True)
+    assert len(runs) == 4
+    _, ui_cmd, env = runs[-1]
+    assert Path(ui_cmd[-2]).name == "tryout.py" and ui_cmd[-1] == "_ci-ui"
+    assert env["UITEST_BINARY"] == str(tmp_path / "binary")
+    assert env["LLVM_PROFILE_FILE"] == str(tmp_path / "ui-%p.profraw")
 
     # Non-darwin returns 0 skip
     monkeypatch.setattr(swift_coverage.sys, "platform", "linux")

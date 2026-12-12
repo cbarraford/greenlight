@@ -63,3 +63,9 @@ def test_priority_and_forks_bypass_wait_only():
     assert "needs.native-dispatch.result == 'skipped'" in NATIVE
     assert "macos-latest" in NATIVE
     assert "NATIVE_UI: ${{ needs.macos-native-ui.result }}" in NATIVE
+
+
+def test_native_ci_reserves_the_tryout_desktop():
+    job = NATIVE.split("\n  ci-gate:", 1)[0]
+    assert 'UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" exec python3 -u scripts/tryout.py _ci-ui' in job
+    assert "exec python3 -u tests/test_uitest" not in job

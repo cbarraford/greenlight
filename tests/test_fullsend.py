@@ -1700,3 +1700,96 @@ def test_queue_status_and_recovery_apply_to_current_assignment(gl_home, monkeypa
     assert "Decision required" in dash._full_send_status(row, ws_state.load(row["card"]), {})
     row["mr"]["sha"] = "changed"
     assert not dash._full_send_status(row, ws_state.load(row["card"]), {})
+
+
+def test_pending_rebase_question_is_for_display_only(gl_home, monkeypatch):
+    row = _row("/w", step="no_conflicts")
+    row.update(rebase={"branch": "b7", "files": ["a.py"]}, mr=None)
+    row["next"].update(owner="me", action="Resume interrupted rebase")
+    row["agent"].update(state="done", type="codex", pane_key="basement:%44")
+    terms = {row["id"]: [{"tabId": "basement", "leafId": "%44", "handle": "%44"}]}
+    tail = ["› earlier", "? Ignore this?", "  • a", "  • b", "› latest", "? Which policy", "  applies?",
+            "  • Keep isolation", "    for nightly runs", "  • Verify more providers", "• Waiting for your choice.", "› "]
+    def read(*args):
+        assert "%44" in args
+        return {"terminal": {"tail": tail}}
+    monkeypatch.setattr(greenlight, "orca", read)
+    card = {"open_risks": ["obsolete failure", "unrelated stale run"]}
+    greenlight._rebase_question(row, terms)
+    status = dash._full_send_status(row, card, row["agent"])
+    assert "Which policy applies?" in status and "Keep isolation for nightly runs" in status
+    assert "Verify more providers" in status and "a.py" in status
+    assert "Ignore" not in status and "stale run" not in status and "asking" not in row["agent"]
+    assert orchestrate.plan([row], {}, judge=False)[0]["do"] == "skip"
+    original = tail[:]
+    for changed in (["› a new request"], ["? Latest?", "  • one", "• incomplete"], ["› another", "? for shortcuts"]):
+        tail[:] = original + changed
+        greenlight._rebase_question(row, terms)
+        assert "question" not in row["rebase"]
+    row["agent"]["pane_key"] = "basement:%45"
+    tail[:] = ["? Another pane?", "  • Yes", "  • No"]
+    greenlight._rebase_question(row, terms)
+    assert "question" not in row["rebase"]
+
+
+def test_current_waits_precede_stale_full_send_status(gl_home):
+    row = _row("/w")
+    card = {"full_send_wait": {"step": "ci_green", "sha": row["mr"]["sha"], "why": "Old CI outage"}}
+    row["next"].update(owner="me", action="agent is waiting on you in %42")
+    assert "waiting on you" in dash._full_send_status(row, card, {"state": "done"})
+    row["next"].update(owner="agent", action="Fix CI")
+    card.update(rereview_hold={"sha": row["mr"]["sha"], "target": "main"},
+                activity=[{"kind": "rereview", "ok": False, "sha": row["mr"]["sha"][:12], "target": "main",
+                           "detail": "NoScopeCreep"}])
+    assert "NoScopeCreep" in dash._full_send_status(row, card, {})
+    card["activity"][0]["sha"] = "older"
+    assert "NoScopeCreep" not in dash._full_send_status(row, card, {})
+
+
+def test_diverged_checkout_prevents_ci_retry_and_preserves_publish_gates(gl_home, monkeypatch):
+    row = _row("/w")
+    row["mr"].update(role="author", pipeline="failed")
+    fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"], branch="b7")
+    monkeypatch.setattr(fullsend, "relation", lambda r: "diverged")
+    monkeypatch.setattr(orchestrate.ci_intel, "gate", lambda *a: {"do": "ci_retry"})
+    act = orchestrate.plan([row], {}, judge=False)[0]
+    assert act["do"] == "skip" and act["local_hold"] and "diverged" in act["why"]
+    monkeypatch.setattr(orchestrate, "_recover_local", lambda *a: {"do": "dispatch", "publish": "abc"})
+    assert orchestrate.plan([row], {}, judge=False)[0].get("publish") == "abc"
+    monkeypatch.setattr(orchestrate.ci_intel, "gate", lambda *a: {"do": "ci_hold", "why": "user hold"})
+    assert orchestrate.plan([row], {}, judge=False)[0]["do"] == "ci_hold"
+
+
+def test_waiting_member_explains_unpublished_history(gl_home, monkeypatch):
+    row = _row("/w")
+    row["agent"].update(state="done", type="codex", terminal="%42")
+    fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"], branch="b7")
+    monkeypatch.setattr(fullsend, "relation", lambda r: "diverged")
+    greenlight._wait_at_prompt(row)
+    status = dash._full_send_status(row, {}, row["agent"])
+    assert "diverged" in status and "%42" in status and row["next"]["owner"] == "me"
+    assert "asking" not in row["agent"]
+    row["branch"] = row["mr"]["source_branch"] = "replacement"
+    greenlight._wait_at_prompt(row)
+    assert "diverged" not in row["next"]["action"]
+
+
+def test_ci_retry_rechecks_checkout_before_spending_budget(gl_home, monkeypatch):
+    row = _row("/w")
+    member, _ = fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"], branch="b7")
+    monkeypatch.setattr(fullsend, "relation", lambda r: "diverged")
+    monkeypatch.setattr(ws_state, "record_ci_retry", lambda *a, **k: pytest.fail("spent retry"))
+    job = {"name": "tests", "url": "https://github.com/octo/greenlight/actions/runs/1/job/2", "id": "2"}
+    action = {"do": "ci_retry", "generation": member["generation"], "jobs": [job], "sha": row["mr"]["sha"]}
+    assert "checkout" in orchestrate.act_one(row, row["name"], action, {})[0]
+
+
+def test_ci_retry_cannot_overtake_a_pending_human_choice(gl_home, monkeypatch):
+    row = _row("/w")
+    fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"], branch="b7")
+    card = ws_state.load(row["card"])
+    card["forks"][orchestrate.sig(row)] = {"done": True, "choice": "ask the user", "human_only": True,
+                                           "provider": "rule", "ping_key": "pending", "why": "review the result"}
+    monkeypatch.setattr(orchestrate.ci_intel, "gate", lambda *a: {"do": "ci_retry"})
+    act = orchestrate.plan([row], {row["card"]: card}, judge=False)[0]
+    assert act["do"] == "fork" and act["verdict"]["human_only"]

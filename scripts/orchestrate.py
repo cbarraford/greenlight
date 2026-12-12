@@ -1880,7 +1880,7 @@ def _judge_new_fork(r, card, nxt, s, why, stale, generation):
 def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
     """Plan an agent-owned step: CI superseding, pending launch, settling, fleet cap, or fork."""
     s, why = sig(r), fork(r, card)
-    if (f := card["forks"].get(s)) and f.get("ci") and f.get("ping_key") and records is None:
+    if (f := card["forks"].get(s)) and (generation or f.get("ci")) and f.get("ping_key") and records is None:
         records = ws_state.decision_records()
     if ci_superseded(r, f, records or []):
         if judge and not drop_superseded(r, s, f, card):
@@ -1888,19 +1888,23 @@ def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
         card = {**card, "forks": {k: v for k, v in card["forks"].items() if k != s}}
     if pending := next((d for d in card["dispatches"] if d.get("pending")), None):
         return _plan_pending_interrupted(r, card, pending), False, records
-    if ci_act := ci_intel.gate(r, card):
-        return ci_act, False, records
+    waiting = generation and parked(r, {r["card"]: card}, records or [])
+    recovery = _recover_local(r, card) if generation and not waiting else None
+    if not waiting and (ci_act := ci_intel.gate(r, card)):
+        if recovery and recovery.get("local_hold"):
+            return recovery, False, records
+        if not recovery or ci_act["do"] != "ci_retry":
+            return ci_act, False, records
     latest = next((d for d in card["dispatches"] if d.get("sig") == s), None)
     if latest and time.time() - latest.get("ts", 0) < 120 and not latest.get("judged") and not (
             "out of tokens" in nxt["action"] and nxt.get("agent") and nxt["agent"] != latest.get("agent")):
         return {"do": "skip", "why": "recent dispatch still settling"}, False, records
     if r.get("_deferred"):
         return {"do": "skip", "why": r["_deferred"]}, False, records
-    if generation and not parked(r, {r["card"]: card}, records or []):
-        if recovery := _recover_local(r, card):
-            if recovery["do"] == "dispatch" and n >= limit:
-                return {"do": "skip", "why": limit_why}, False, records
-            return recovery, recovery["do"] == "dispatch", records
+    if recovery:
+        if recovery["do"] == "dispatch" and n >= limit:
+            return {"do": "skip", "why": limit_why}, False, records
+        return recovery, recovery["do"] == "dispatch", records
     token_switch = (
         latest and "out of tokens" in nxt["action"] and nxt.get("agent")
         and nxt["agent"] not in {d.get("agent") for d in card["dispatches"] if d.get("sig") == s}
@@ -3287,6 +3291,8 @@ def _retry_job(r, cmd):
 
 def _act_ci_retry(r, name, a):
     """Retry the failed jobs once per (sha, job): the counter is on the card before the forge call, so a crash can't loop."""
+    if a.get("generation") and fullsend.relation(r) in ("dirty", "diverged", "rebase", "unknown"):
+        return [f"left {name}: checkout changed or unreadable before CI retry"]
     o, key = ci_intel.opts(), r["card"]
     jobs = {ci_intel.job_ref(j)[1]: j for j in a["jobs"]}
     if not jobs or None in jobs:

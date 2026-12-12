@@ -1973,6 +1973,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--require", action="store_true", help="Fail unless every --gates (or diff-required) gate passed and nothing went unproven")
     p_run.add_argument("--json", action="store_true")
 
+    sub.add_parser("_ci-ui")
     p_ex = sub.add_parser("_exec-local")
     p_ex.add_argument("--cwd", required=True)
     p_ex.add_argument("--out", required=True)
@@ -2023,6 +2024,25 @@ def _require_gates(res: dict[str, Any], gates: list[str], *, want_screenshots: b
         res["error"] = "required screenshots were not captured"
 
 
+@_unwind_on_kill()
+def _ci_ui() -> int:
+    """Keep the self-hosted runner and remote tryouts off each other's desktop."""
+    from run_py_tests import run_in_group
+
+    folder = Path(DEFAULT_REMOTE_ROOT).expanduser() / "locks" / "gui"
+    print("Waiting for the native test desktop")
+    with acquire_slot(folder, label=f"ci-{os.getpid()}"):
+        for suffix, timeout in (("", 420), ("_l1", 300), ("_palette", 300)):
+            suite = f"tests/test_uitest{suffix}.py"
+            print(f"Running {suite}")
+            rc, _, _, timed_out = run_in_group([sys.executable, "-u", suite], timeout=timeout, stream=True)
+            if timed_out:
+                raise TimeoutError(f"{suite} exceeded {timeout}s")
+            if rc:
+                return rc
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     a = _build_parser().parse_args(argv)
     if a.cmd == "profile":
@@ -2030,6 +2050,8 @@ def main(argv: list[str] | None = None) -> int:
         return workbench.main(["check", a.name, "--cwd", a.cwd, "--base", a.base])
     cfg = load_config(getattr(a, "cwd", "."))
     try:
+        if a.cmd == "_ci-ui":
+            return _ci_ui()
         if a.cmd == "doctor":
             res = remote_doctor(a.host or (configured_hosts(cfg)[:1] or ["local"])[0], min_free_gb=a.min_free_gb, remote_root=cfg["remote_root"])
         elif a.cmd == "status":

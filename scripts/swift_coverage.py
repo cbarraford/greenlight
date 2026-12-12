@@ -150,11 +150,11 @@ def _build_runs(binary: Path, prof_dir: Path, stub_env: dict[str, str], skip_att
     if not skip_attach:
         runs.append(("Swift --attachtest", [str(binary), "--attachtest"], {**stub_env, "LLVM_PROFILE_FILE": str(prof_dir / "attach-%p.profraw")}))
     if include_ui:
-        runs.extend((
-            f"Swift --uitest ({name})",
-            [sys.executable, str(ROOT / "tests" / name)],
+        runs.append((
+            "Swift --uitest",
+            [sys.executable, "-u", str(ROOT / "scripts" / "tryout.py"), "_ci-ui"],
             {**os.environ, "UITEST_BINARY": str(binary), "LLVM_PROFILE_FILE": str(prof_dir / "ui-%p.profraw")},
-        ) for name in ("test_uitest.py", "test_uitest_l1.py", "test_uitest_palette.py"))
+        ))
     return runs
 
 
