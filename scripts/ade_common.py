@@ -654,6 +654,16 @@ def _find_ask(nonblank, prompt, idle, passive, ask):
     return ask
 
 
+def _busy_tail_start(rows, busy):
+    """Codex puts the active terminal's command directly below its interruptible wait timer."""
+    start = busy + 1
+    if (busy >= 0 and start < len(rows)
+            and re.match(r"^[◦•] Waiting for background terminal \(\d+[hms]\b.*esc to interrupt\)", rows[busy])
+            and re.match(r"^  └ \S", rows[start])):
+        return start + 1
+    return start
+
+
 def screen_state(lines, _ask_checked=False):
     """The deterministic reading, for when no System One model is set up: patterns every harness's TUI shares."""
     ls = _trim_tail(lines)
@@ -697,7 +707,7 @@ def screen_state(lines, _ask_checked=False):
                     (x.strip()[:1] in "❯›>" or (BOX_RE.search(x.strip()) and BOX_RE.sub("", x.strip()).strip().startswith(">")))), default=-1)
     menu_tail = lambda x: bool(passive(x) or re.match(r"^\s*\d+\.\s+\S", x) or re.fullmatch(r"Esc to cancel", x.strip(), re.I))
     ask_live = ask >= 0 and ask > answered and ask >= len(nonblank) - 15 and all(menu_tail(x) for x in nonblank[ask + 1:])
-    if busy >= 0 and all(busy_tail(x) for x in nonblank[busy + 1:]) and busy > max(dead, limited):
+    if busy >= 0 and all(busy_tail(x) for x in nonblank[_busy_tail_start(nonblank, busy):]) and busy > max(dead, limited):
         label = "working"
     elif error_live(dead) and dead > max(recovered, ask, typed_at, limited):
         label = "logged_out"

@@ -302,6 +302,28 @@ def test_codex_spinner_does_not_hide_a_permission_prompt():
         assert ade_basement._pane_agent(pane) == ("codex", "working", None, False)
 
 
+def test_codex_background_terminal_wait_keeps_the_pane_working():
+    pane = {"handle": "%7", "title": "⠋ Reviewing changes", "cmd": "codex"}
+    timer = "◦ Waiting for background terminal (15m 23s • esc to interrupt) · 1 background terminal running"
+    detail = ["  └ make test-ui", "  └ Tip: Use /mcp"]
+    running = [timer, *detail]
+    for lines, label, state in (
+        ([*running, "› "], "working", "working"),
+        ([*running, "• Tests passed.", "› "], "finished", "done"),
+        ([*detail, "› "], "finished", "done"),
+        (["• Working (12s • esc to interrupt)", *detail, "› "], "finished", "done"),
+        ([*running, *CODEX_RUN], "waiting_for_user", "waiting"),
+    ):
+        assert ade_common.screen_state(lines)["state"] == label
+        with mock.patch.object(ade_basement, "screen", return_value=lines):
+            kind, actual, ask, _ = ade_basement._pane_agent(pane)
+        assert (kind, actual) == ("codex", state)
+        if state == "waiting":
+            assert ask["agent"] == "codex" and ask["cmd"] == "make lint"
+        else:
+            assert ask is None
+
+
 def test_basement_listing_carries_the_prompt():
     pane = {"handle": "%7", "session": "mc-a", "cwd": "/w/a", "title": "[ ! ] Action Required", "at": "0", "cmd": "codex"}
     with mock.patch.object(ade_basement, "screen", return_value=CODEX_RUN):
