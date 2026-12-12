@@ -3539,6 +3539,16 @@ const USAGE = () => [
 const meters = page => page.$$eval("#foot .um", bs => bs.map(b => ({id: b.dataset.id, state: b.dataset.state, text: b.textContent, title: b.title,
   tone: b.querySelector(".ubar")?.dataset.tone || "", err: !!b.querySelector(".uerr"), stale: b.classList.contains("stale")})));
 
+test("quota card explains scoped pools and distinguishes unknown from zero", async page => {
+  const usage = [{id: "agy", name: "Antigravity", state: "ok", windows: [], pools: [
+    {label: "5h", family: "Claude + GPT", pct: 0}, {label: "Week", family: "Gemini", pct: 100, retained: true}, {label: "Flash"}]}];
+  await page.evaluate(u => mc.update({...u, ts: Date.now() / 1000}), {...SNAP, usage});
+  await page.click("#foot .um[data-id=agy]");
+  assert.deepEqual(await page.locator("#umpop .uwin .upct").allTextContents(), ["0%", "100%", "—"]);
+  assert.match(await page.textContent("#umpop"), /Claude \+ GPT.*Gemini · Last known limit.*Other poolsFlash.*unavailable.*routing skips/);
+  await page.keyboard.press("Escape");
+});
+
 test("usage meters: one per agent at the footer's right end, in config order: normal, near the limit, n/a and failed", async page => {
   await page.evaluate(u => mc.update({ts: Date.now() / 1000, scanned: 1, pucks: [], usage: u}), USAGE());
   const m = await meters(page);
@@ -3980,6 +3990,18 @@ test("log view: parametrized tests aren't a loop; Previous jumps skip folded row
 const EXTRAS = {name: "plan-b", usage: {in_tokens: 1820400, out_tokens: 41200, cache_read: 1700000, sessions: 2, cost_cents: 142.3, models: ["claude-opus-5-5"], estimated: true},
   files: {mode: "branch", base: "main", files: [["scripts/queue.py", "3", "1"], ["tests/{old_test.py => new_test.py}", "2", "0"], ["logo.png", "-", "-"]], status: ["M", "R", "A"], cut: false,
     patch: "diff --git a/scripts/queue.py b/scripts/queue.py\nindex 1..2\n--- a/scripts/queue.py\n+++ b/scripts/queue.py\n@@ -1,3 +1,5 @@\n keep\n-old\n+new\n+newer\n+newest\ndiff --git a/tests/new_test.py b/tests/new_test.py\nnew file\n@@ -0,0 +1,2 @@\n+a\n+b\n"}};
+
+test("All output labels unavailable and partial totals", async page => {
+  await page.click(".acard[data-name=plan-b] button.aline");
+  const usage = {missing: 1, breakdown: [{harness: "agy", in_tokens: null}]};
+  await page.evaluate(r => mc.logextras(r), {...EXTRAS, usage});
+  const strip = page.locator("#aout-strip .aos-cost");
+  assert.equal(await strip.textContent(), "Tokens unavailable");
+  await page.evaluate(r => mc.logextras(r), {...EXTRAS, usage: {...usage, sessions: 1, in_tokens: 50, cost_cents: 10}});
+  await strip.hover();
+  assert.equal(await strip.textContent(), "50 tokens (partial)");
+  assert.match(await strip.getAttribute("title"), /agy · tokens unavailable/);
+});
 
 test("log view: the sessions' cost and tokens in the strip; Files shows what the branch changes, with each file's diff", async page => {
   await openLog(page);
