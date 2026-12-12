@@ -314,6 +314,8 @@ ssh <host> cat <repo>/scripts/dev.py | python3 - install <host> <repo>
 
 ## Tests
 
+GitHub Actions runs hosted Swift checks for changes under `app/` or `scripts/`. The native Mac runs UI tests for app runtime files, app-facing scripts, the native suites and the test workflow. When adding a new script the app calls, include it in the [native path filter](.github/workflows/tests.yml). Nightly runs the full UI suite.
+
 `make test` runs all of these plus a Swift typecheck; `make help` lists the other targets (build, report, sync, dev-status).
 
 ```bash
