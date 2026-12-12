@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Deterministic lifecycle hook runner for coding agents (Antigravity & Claude Code).
+"""Deterministic lifecycle hook runner for coding agents (Antigravity, Codex and Claude Code).
 
 Modes:
   --agy-pre-tool     Antigravity PreToolUse (run_command): blocks `--no-verify` / `core.hooksPath` bypasses.
+  --agy-post-edit    Antigravity PostToolUse (write_file|edit_file).
+  --codex-post-edit  Codex PostToolUse (apply_patch).
   --agy-stop         Antigravity Stop: if tracked edits exist and fast lint/safety fails,
                      asks the agent to fix them before stopping (never loops when continuationActive).
-  --claude-pre-bash  Claude Code PreToolUse (Bash): blocks `--no-verify` / `core.hooksPath` bypasses.
+  --claude-pre-bash  Claude Code and Codex PreToolUse (Bash): blocks `--no-verify` / `core.hooksPath` bypasses.
   --claude-post-edit Claude Code PostToolUse (Edit|Write): fast lint/safety on the edited file.
   --claude-stop-ask  Claude Code Stop (greenlight's interactive launches, harness.interactive): a turn that ends on a
                      plain-text question is sent back once to ask it with AskUserQuestion, which the app answers.
@@ -233,35 +235,43 @@ def handle_claude_pre_bash(payload):
 
 def handle_claude_post_edit(payload, root=ROOT):
     fpath = str(((payload.get("tool_input") or {}).get("file_path")) or "")
-    if not fpath:
-        return 0, ""
-    cwd = Path(payload.get("cwd") or root).resolve()
-    p = Path(fpath)
-    if not p.is_absolute():
-        p = cwd / p
-    p = p.resolve()
-    if not p.is_file() or not p.is_relative_to(cwd):
-        return 0, ""
+    return _check_edits([fpath], payload.get("cwd") or root, root)
+
+
+def _check_edits(paths, cwd, root):
+    """Resolve relative paths at the tool cwd, but run safety once at the checkout root."""
+    root = Path(root).resolve()
+    files = {(Path(cwd) / path).resolve() for path in paths if path}
+    files = {p for p in files if p.is_relative_to(root) and p.is_file()}
     errs = []
-    if p.suffix == ".py" and shutil.which("ruff"):
-        code, out = _run_cmd(["ruff", "check", str(p)], cwd)
-        if code != 0:
-            errs.append(out[:600])
-    elif (p.suffix == ".sh" or p.parent.name == ".githooks") and shutil.which("shellcheck"):
-        code, out = _run_cmd(["shellcheck", "-S", "warning", str(p)], cwd)
-        if code != 0:
-            errs.append(out[:600])
-    if p.suffix in (".py", ".swift", ".html", ".cjs", ".js") and (cwd / "scripts" / "check_safety.py").is_file():
-        code, out = _run_cmd([sys.executable, str(cwd / "scripts" / "check_safety.py")], cwd)
+    for tool, flags, targets in (
+        ("ruff", ["check"], [p for p in files if p.suffix == ".py"]),
+        ("shellcheck", ["-S", "warning"], [p for p in files if p.suffix == ".sh" or p.parent.name == ".githooks"]),
+    ):
+        if targets and shutil.which(tool):
+            code, out = _run_cmd([tool, *flags, *sorted(map(str, targets))], root)
+            if code != 0:
+                errs.append(out[:600])
+    safety = root / "scripts" / "check_safety.py"
+    if any(p.suffix in (".py", ".swift", ".html", ".cjs", ".js") for p in files) and safety.is_file():
+        code, out = _run_cmd([sys.executable, str(safety)], root)
         if code != 0:
             errs.append(out[:600])
     return (2, "\n".join(errs)) if errs else (0, "")
+
+
+def handle_codex_post_edit(payload, root=ROOT):
+    patch = (payload.get("tool_input") or {}).get("command") or ""
+    paths = re.findall(r"^\*\*\* (?:Add File|Update File|Move to): (.+)$", patch.replace("\r\n", "\n"), re.M)
+    return _check_edits(paths, payload.get("cwd") or root, root)
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Greenlight coding-agent lifecycle hook runner.")
     group = ap.add_mutually_exclusive_group(required=True)
     group.add_argument("--agy-pre-tool", action="store_true")
+    group.add_argument("--agy-post-edit", action="store_true")
+    group.add_argument("--codex-post-edit", action="store_true")
     group.add_argument("--agy-stop", action="store_true")
     group.add_argument("--claude-pre-bash", action="store_true")
     group.add_argument("--claude-post-edit", action="store_true")
@@ -284,7 +294,19 @@ def main(argv=None):
     if args.claude_stop_ask:
         print(json.dumps(handle_claude_stop_ask(payload)))
         return 0
-    code, msg = handle_claude_pre_bash(payload) if args.claude_pre_bash else handle_claude_post_edit(payload)
+    if args.agy_post_edit:
+        tool_args = (payload.get("toolCall") or {}).get("args") or {}
+        _, msg = _check_edits([tool_args.get("Path")], payload.get("cwd") or ROOT, ROOT)
+        # Newer CLIs can surface failures immediately. Never mask a failed edit.
+        print(json.dumps({"overwriteResult": "Edit applied. Fix these checks:\n" + msg}
+                         if msg and not payload.get("error") else {}))
+        return 0
+    elif args.codex_post_edit:
+        code, msg = handle_codex_post_edit(payload)
+    elif args.claude_pre_bash:
+        code, msg = handle_claude_pre_bash(payload)
+    else:
+        code, msg = handle_claude_post_edit(payload)
     if msg:
         print(msg, file=sys.stderr)
     return code
