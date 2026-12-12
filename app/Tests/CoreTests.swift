@@ -2417,7 +2417,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               && harnessExpired && blockedNonClaude && replacedExpired && ttlNotPending && ttlExpired && watchUnblocked)
     }
 
-    // 10b. Chief approvals (#292): exec calls Greenlight runs (any harness, Always allow), blocked calls never hold the queue
+    // 10b. Chief approvals (#292): exec calls Greenlight runs (issuing harness, Always allow), blocked calls never hold the queue
     do {
         let ec = Core(session: -9098)
         defer {
@@ -2426,9 +2426,18 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         }
         ec.model = "claude-opus-5-5"
         var calls: [(remote: String, stdin: String)] = []
+        var capped = true
         responder = { r, _, stdin in
             if r.contains("chat.py send") {
                 calls.append((r, stdin))
+                if r.contains("--approve") {
+                    if capped { return ([#"{"e":"done","ok":false,"text":"Usage limit"}"#], 0) }
+                    return ([#"{"e":"approval_accepted"}"#, #"{"e":"done","ok":false,"text":"Provider failed after acceptance"}"#], 0)
+                }
+                if stdin.contains("fallback command") {
+                    return ([#"{"e":"approval","engine":"agy","items":[{"id":"0123456789af","tool":"Bash","kind":"exec","what":"printf test"}]}"#,
+                             #"{"e":"done","ok":false,"text":"Permission denied"}"#], 0)
+                }
                 if stdin.contains("compound") {
                     return ([#"{"e":"approval","items":[{"id":"0123456789ab","tool":"Bash","kind":"exec","what":"gh pr view 1 --json a,b | head","always":["Bash(gh pr view:*)","rm -rf"]},{"id":"0123456789ac","tool":"Write","kind":"blocked","what":"/etc/x"}]}"#,
                              #"{"e":"done","ok":true,"text":"blocked: gh pr view"}"#], 0)
@@ -2448,14 +2457,33 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         let d = ec.decisions["approvals"] as? [[String: Any]] ?? []
         let dcalls = d.first?["calls"] as? [[String: Any]] ?? []
         let payload = dcalls.map { $0["kind"] as? String ?? "" } == ["exec", "blocked"] && (dcalls.first?["always"] as? [String]) == ["Bash(gh pr view:*)"]
-        // exec approvals survive a switch away from Claude and run there; Always allow sends --always with the live ids only
+        // The issuer can accept the same card after a switch or a quota rejection.
         ec.model = "codex"
-        let survives = em?.decided == nil && em.map(ec.canApprove) == true
+        calls.removeAll()
+        if let em { ec.decideApproval(em.id.uuidString, approve: true, always: true) }
+        let survives = em?.decided == nil && em.map(ec.canApprove) == false && calls.isEmpty && ec.hasPendingApproval
+        ec.model = "claude-opus-5-5"
+        if let em { ec.approve(em, always: true) }
+        check("core: a refused approval stays pending without claiming success",
+              calls.count == 1 && em?.decided == nil && ec.hasPendingApproval && !ec.msgs.contains { $0.text.hasPrefix("Always allowed:") })
+        capped = false
         calls.removeAll()
         if let em { ec.decideApproval(em.id.uuidString, approve: true, always: true) }
         let always = em?.decided == "always" && calls.count == 1 && calls[0].remote.contains("--approve") && calls[0].remote.contains("0123456789ab") && calls[0].remote.hasSuffix(" --always")
             && !calls[0].remote.contains("0123456789ac") && ec.msgs.contains { $0.role == .you && $0.text.hasPrefix("Always allowed: gh pr view") }
+        ec.send("fallback command")
+        let fallback = ec.msgs.last
+        let held = fallback?.decided == nil && ec.hasPendingApproval && fallback.map(ec.canApprove) == false
+        ec.model = "agy"
+        check("core: fallback card waits for its provider", held && fallback.map(ec.canApprove) == true)
+        if let fallback { ec.deny(fallback) }
+        let mixed = Msg(.greenlight, "Claude fallback")
+        mixed.approvals = [Approval(id: "0123456789ab", tool: "Read", what: "README.md", engine: "claude"),
+                           Approval(id: "0123456789ac", tool: "Bash", what: "printf test", kind: "exec", engine: "claude")]
+        ec.msgs.append(mixed)
         ec.model = "claude-opus-5-5"
+        check("core: switching to Claude preserves fallback rules and commands", mixed.decided == nil && ec.canApprove(mixed))
+        ec.deny(mixed)
         // a reply whose every call is blocked is answered at once: nothing to approve, nothing held
         ec.send("only blocked")
         let bm = ec.msgs.last
@@ -2468,7 +2496,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         // a saved exec approval round-trips through the transcript
         let back = (try? JSONEncoder().encode(pm.saved)).flatMap { try? JSONDecoder().decode(Msg.Saved.self, from: $0) }.map(Msg.init)
         let roundTrip = back?.approvals.first?.kind == "exec" && back?.approvals.first?.always == ["Bash(ls:*)"]
-        check("core: exec approvals run on any harness, Always allow sends --always, blocked calls never hold the queue (#292)",
+        check("core: exec approvals run only on the issuer, Always allow sends --always, blocked calls never hold the queue (#292)",
               parsed && payload && survives && always && blocked && plain && roundTrip)
     }
 

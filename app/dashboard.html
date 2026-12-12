@@ -5685,9 +5685,9 @@ function dqApprovalItem(a){
   const always = live.flatMap(c => arr(c.always)), what = calls.map(c => `${c.kind === "blocked" ? "Blocked" : c.tool}: ${c.what}`).join("\n");
   return {key: "a:" + a.id, sig: a.id, tier: "ask", glyph: "needs-fill", tone: "--orange", title: `Chief asks to run ${short(calls.map(c => c.what || c.tool).join(", "), 120)}`,
     text: what + (always.length ? `\n\nAlways allow adds: ${always.join(", ")}` : ""), code: true, meta: "Chief", ts: num(a.ts),
-    note: busy ? "Chief is busy: this unlocks when its turn ends" : noClaude ? "Switch Chief back to Claude to approve & run" : !live.length ? "Greenlight can't allow this call" : null,
-    actions: [...(live.length ? [{label: "Approve & run", danger: risky, disabled: busy || noClaude, run: () => post({cmd: "approve", id: a.id})}] : []),
-      ...(always.length ? [{label: "Always allow", danger: risky, disabled: busy || noClaude, run: () => post({cmd: "approve", id: a.id, always: true})}] : []),
+    note: busy ? "Chief is busy: this unlocks when its turn ends" : a.switchTo ? `Switch Chief to ${a.switchTo} to approve` : noClaude ? "Switch Chief back to Claude to approve & run" : !live.length ? "Greenlight can't allow this call" : null,
+    actions: [...(live.length ? [{label: "Approve & run", danger: risky, disabled: busy || noClaude || !!a.switchTo, keep: a.switchTo != null, run: () => post({cmd: "approve", id: a.id})}] : []),
+      ...(always.length ? [{label: "Always allow", danger: risky, disabled: busy || noClaude || !!a.switchTo, keep: a.switchTo != null, run: () => post({cmd: "approve", id: a.id, always: true})}] : []),
       {label: live.length ? "Deny" : "Dismiss", disabled: busy, run: () => post({cmd: "deny", id: a.id})}]};
 }
 function dqAgentItem(p){
@@ -5781,7 +5781,7 @@ function dqPick(i){
   if (a.danger && !(armed && armed.key === it.key && armed.i === i)) {  // the first press only arms it
     clearTimeout(ui.dq.armT); ui.dq.armed = {key: it.key, i}; ui.dq.armT = setTimeout(dqDisarm, DQ_ARM); syncQueue(); dqFocus(); return;
   }
-  a.run(); if (!a.keep) dqResolve(it);
+  a.run(); if (!a.keep) dqResolve(it); else dqDisarm();
 }
 function dqSkip(){ const it = dqCur(dqItems()); if (!it) return; ui.dq.skip = [...ui.dq.skip.filter(k => k !== it.key), it.key]; ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; syncQueue(); dqFocus() }
 function dqSnoozeCur(){ const it = dqCur(dqItems()); if (!it) return; dqSnooze(it.key, it.sig); ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; render(); dqFocus() }

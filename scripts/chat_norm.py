@@ -241,6 +241,10 @@ class Norm:
         self.plan_keys = None
         self.gem_open = False
         self.denials: list = []
+        self.agy_commands: dict[int, dict] = {}
+        self.agy_empty_failures: set[int] = set()
+        self.agy_finished: set[int] = set()
+        self.agy_ambiguous = False
         self.error: Any = None
 
     def more(self, e, **kw):
@@ -404,6 +408,17 @@ class Norm:
             return self._claude_result(d)
         return []
 
+    def _codex_denial(self, item):
+        kind = item.get("type")
+        if kind == "mcp_tool_call" and item.get("server") == "chief" and item.get("tool") == "chief_read":
+            result = item.get("result")
+            if isinstance(result, dict) and result.get("structured_content") == {"approval_required": True}:
+                self.denials.append({"tool_name": "Bash", "tool_input": item.get("arguments")})
+        elif kind == "command_execution" and item.get("status") == "denied":
+            self.denials.append({"tool_name": "Bash", "tool_input": {"command": item.get("command")}})
+        elif kind == "file_change" and item.get("status") == "denied":
+            self.denials.append({"tool_name": "Edit", "tool_input": {"changes": item.get("changes")}})
+
     def _codex_item(self, t: str, it: dict[str, Any]) -> list[dict[str, Any]]:
         itype = it.get("type")
         if t == "item.started" and itype == "command_execution":
@@ -445,6 +460,8 @@ class Norm:
             self.thread = d.get("thread_id") or self.thread
             return []
         if t in ("item.started", "item.updated", "item.completed"):
+            if t == "item.completed" and it.get("status") in ("failed", "denied"):
+                self._codex_denial(it)
             return self._codex_item(t, it)
         if t == "error" and str(d.get("message") or "").startswith("Reconnecting"):
             return [{"e": "status", "text": short(d["message"], 80)}]
@@ -527,10 +544,90 @@ class Norm:
             out.append({"e": "done", "ok": ok, "text": text, "context": self.context, "window": None, "ms": st.get("duration_ms")})
         return out
 
+    def _agy_denied(self, action):
+        name = action.get("action")
+        params = action.get("parameters")
+        cmd = action.get("command") or (params.get("CommandLine") if isinstance(params, dict) else None)
+        # Approved shell calls run in the chat directory. Never silently change the requested cwd.
+        cwd = action.get("cwd") or action.get("Cwd") or (params.get("Cwd") if isinstance(params, dict) else None)
+        if not cwd and name in ("command", "run_command") and isinstance(cmd, str):
+            self.denials.append({"tool_name": "Bash", "tool_input": {"command": cmd}})
+        else:
+            self.denials.append({"tool_name": name or "tool", "tool_input": action})
+
+    def _agy_command_step(self, step, args, info):
+        """Keep raw inputs, never the clipped display string. A summary may omit the entire command."""
+        index = step.get("step_index")
+        if type(index) is not int:
+            self.agy_ambiguous = True
+            return args if index is None else None
+        previous = self.agy_commands.get(index, {})
+        if index in self.agy_finished or any(k in previous and previous[k] != v for k, v in args.items()):
+            self.agy_ambiguous = True
+            self.agy_finished.add(index)
+            return None
+        params = self.agy_commands[index] = {**previous, **args}
+        # agy also reports a denied command as ACTIVE → DONE with identical inputs
+        # and no output field. Only a single final command denial can confirm that case.
+        state = step.get("state")
+        if state in ("DONE", "ERROR"):
+            self.agy_finished.add(index)
+        if info.get("output") or info.get("error"):
+            self.agy_ambiguous = True
+        elif state == "ERROR" or (state == "DONE" and "output" not in info and previous and previous == args):
+            self.agy_empty_failures.add(index)
+        elif state != "ACTIVE" or previous:
+            self.agy_ambiguous = True
+        return params
+
+    def _agy_match(self, action, single):
+        params = action.get("parameters") or {}
+        if single and not self.agy_ambiguous and len(self.agy_commands) == 1 and self.agy_empty_failures and isinstance(params, dict):
+            step = next(iter(self.agy_commands.values()))
+            cmd = step.get("CommandLine")
+            if (cmd and action.get("command", cmd) == cmd and params.get("CommandLine", cmd) == cmd
+                    and not (step.get("Cwd") and "Cwd" in params and step["Cwd"] != params["Cwd"])):
+                return {**action, "parameters": {**step, **params}}
+        self.denials.append({"tool_name": "run_command", "tool_input": action})
+        return None
+
+    def _agy_summary(self, denied):
+        # An explicit permission error has richer details (including cwd) than the summary.
+        commands = ("command", "run_command")
+        recorded = {"Bash" if d["tool_name"] in commands else d["tool_name"] for d in self.denials}
+        single = sum(a.get("action") in commands for a in denied) == 1
+        for action in denied:
+            name = action.get("action")
+            tool = "Bash" if name in commands else str(name)
+            if name in commands:
+                params = action.get("parameters") or {}
+                cwd = action.get("cwd") or action.get("Cwd") or (isinstance(params, dict) and params.get("Cwd"))
+                if "Bash" in recorded:
+                    if cwd:  # A summary can add a directory missing from the permission error.
+                        for item in self.denials:
+                            if item["tool_name"] == "Bash":
+                                item.update(tool_name="run_command", tool_input={**item["tool_input"], "Cwd": cwd})
+                    continue
+                if self.agy_commands:
+                    action = self._agy_match(action, single)
+                    if action is None:
+                        continue
+            elif tool in recorded:
+                continue
+            self._agy_denied(action)
+
     def _agy_tool(self, step: dict[str, Any]) -> list[dict[str, Any]]:
         self.gem_open = False
         info = step.get("tool_info") or {}
         name, args = step.get("tool_name") or info.get("name") or "tool", info.get("parameters") or {}
+        inputs = self._agy_command_step(step, args, info) if name == "run_command" else args
+        error = info.get("error")
+        if (step.get("state") == "ERROR" and isinstance(error, dict)
+                and str(error.get("message")).startswith("permission check failed for ")):
+            if inputs is None:
+                self.denials.append({"tool_name": name, "tool_input": args})
+            else:
+                self._agy_denied({"action": name, "parameters": inputs})
         args = {"command": args.get("CommandLine", "")} if name == "run_command" else args
         title, detail = step_title("Bash" if name == "run_command" else name, args)
         ident = f"agy-{step.get('step_index')}"
@@ -549,6 +646,10 @@ class Norm:
         step = d.get("step_update") or {}
         if event == "init":
             self.gem_open = False
+            self.agy_commands.clear()
+            self.agy_empty_failures.clear()
+            self.agy_finished.clear()
+            self.agy_ambiguous = False
         elif event == "step_update" and step.get("step_type") == "agent_response":
             delta = step.get("text_delta") or ""
             if delta:
@@ -566,7 +667,9 @@ class Norm:
             return self._agy_tool(step)
         elif event == "result":
             res = d.get("result") or {}
-            denied = res.get("denied_actions") or []
+            raw = res.get("denied_actions")
+            denied = [a if isinstance(a, dict) else {"action": "unknown"} for a in raw] if isinstance(raw, list) else []
+            self._agy_summary(denied)
             ok = res.get("status") == "SUCCESS" and not denied
             reply = res.get("response") or self.text
             duration = res.get("duration_seconds")

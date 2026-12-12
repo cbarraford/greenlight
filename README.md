@@ -163,6 +163,10 @@ State and config live in `$GREENLIGHT_HOME` (default `~/.greenlight`). `config.j
 | pi | **refuses to run** | no flags (pi has no permission gate or sandbox) |
 | gemini | `--approval-mode auto_edit --skip-trust` (headless Gemini CLI won't start in an untrusted folder; trusting it loads that folder's `.gemini` settings) | `--approval-mode yolo --skip-trust` |
 
+**Chief in safe mode** uses a narrower profile for Claude, Codex and Antigravity. It includes Greenlight state and code, worktrees on the window's board, Claude and Codex transcripts, and read-only `gh` and `glab` commands. Claude uses default permission mode and Antigravity uses request review. Codex skips user configuration and uses a read-only filesystem profile with a local `chief_read` tool for files, directory listings and forge queries.
+
+**Approve & run** runs the displayed command once on the chat host and sends its output to the same provider. Switch back to the issuing provider and window scope before approving. **Always allow** saves the listed command prefixes for Claude across windows. Other Claude tool rules apply to one turn. Codex and Antigravity offer one-time commands only. Unsupported grants appear as blocked calls.
+
 An interactive session (a dispatch, a Basement tab) gets `--skip-trust` only in one of Greenlight's own worktrees, or anywhere with gemini's `bypass` on. Review and fork checkouts never get it, even with `bypass` on. agy and codex follow the same rule: they get a trust override for that one session, never saved to their config.
 
 **Claude's first launch in a repo.** Claude has no flag that trusts a folder for one session, and Greenlight doesn't edit `~/.claude.json` (every running Claude session rewrites that file). So the first Claude that Greenlight starts in a repo's worktree can stop on two one-time screens. Until you answer, the board shows the agent as waiting on a trust prompt, never done. Answer both in the workspace terminal:
@@ -354,7 +358,7 @@ can't run, nothing is exported. `diag.py bundle` writes the same data to a file 
 | `scripts/external.py` | coding agents running outside Greenlight's tmux, by worktree (passive coexistence) |
 | `scripts/dash.py`, `scripts/chat.py` | the menubar app's backends |
 | `scripts/peers.py` | other hosts' workspaces (config `peers`): their boards over ssh for Chief's board, where a workspace lives, and an allowlisted command run there (#292) |
-| `scripts/chief_perms.py` | what the chat's Chief may do without asking in safe mode, what a denied call becomes (Approve & run, Always allow, blocked), and the Always-allow rules (#292) |
+| `scripts/chief_perms.py`, `scripts/chief_read.py` | what the chat's Chief may do without asking in safe mode, what a denied call becomes (Approve & run, Always allow, blocked), and the Always-allow rules (#292) |
 | `scripts/sync.sh` | copies the checkout to a remote host |
 | `scripts/dev.py` | dev copies: the app per worktree, live on your Mac |
 | `scripts/ios.py` | native Swift iOS workbench: per-worktree cloned Simulators, isolated `DerivedData`, compact `xcodebuild`/`xcresult` output, UI driving, visual evidence packs, multiplatform scaffolding, and `devicectl` device deploys (`greenlight.py ios …`) |
