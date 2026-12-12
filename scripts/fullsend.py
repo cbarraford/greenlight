@@ -228,20 +228,35 @@ def route(c=None):
     return pair[0], pair[1], c["effort"]
 
 
+def _model_identity(agent, model):
+    """Compare the underlying model across harnesses, effort settings and Claude's short aliases."""
+    import harness  # noqa: PLC0415
+    slug = (harness.effective_model(agent, model) or "").strip().casefold()
+    prefix, sep, rest = slug.partition(":")
+    if sep and harness.canonical(prefix) in harness.H:
+        slug = rest.strip()
+    if slug != "gpt-5.1-codex-max":  # Max is part of this model's name
+        slug = harness.EFFORT_SUFFIX.sub("", slug)
+    for model_id, _ in harness.CLAUDE_MODELS:  # current version first
+        if slug == model_id.split("-")[1]:
+            return model_id
+    return slug
+
+
 def verifier_candidates(row, candidates):
     """Remove the Full send model from every fresh-verifier route, including defaults and fallbacks."""
     if not is_member(row):
         return candidates
     import harness  # noqa: PLC0415
     agent, model_id, _ = route()
-    blocked = harness.effective_model(agent, model_id)
+    blocked = _model_identity(agent, model_id)
 
     def independent(candidate):
         name = harness.canonical(candidate[0])
-        model = harness.effective_model(name, candidate[1])
+        model = _model_identity(name, candidate[1])
         if not blocked or not model:
             return name != agent  # an unknown default on the same harness could be the builder
-        return model.casefold() != blocked.casefold()
+        return model != blocked
 
     return [candidate for candidate in candidates if independent(candidate)]
 

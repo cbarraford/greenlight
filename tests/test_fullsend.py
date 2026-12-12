@@ -889,3 +889,67 @@ def test_basement_omits_verify_when_only_full_send_model_remains(gl_home, tmp_pa
     assert not any(m["kind"] == "verify" for m in dash.moves(row))
     monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
     assert [m["agent"] for m in dash.moves(row) if m["kind"] == "verify"] == ["codex"]
+
+
+@pytest.mark.parametrize("builder,agent,variant", [
+    ("gemini-4-neon-medium", "agy", "gemini-4-neon-high"),
+    ("claude-opus-5-5", "agy", "claude-opus-5-5-high"),
+    ("claude-opus-5-5", "claude", "opus"),
+    ("claude:sonnet", "agy", "agy:claude-sonnet-5-5-max"),
+    ("claude-opus-5-5", "agy", "agy: claude-opus-5-5-high"),
+])
+def test_verifier_ignores_effort_and_aliases(gl_home, tmp_path, monkeypatch, builder, agent, variant):
+    import prompt_store
+    row = _row(str(tmp_path), step="verified")
+    row["mr"]["role"] = "author"
+    fullsend.set_conf(model=builder)
+    fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"])
+    agents = [agent, "codex"]
+    monkeypatch.setitem(greenlight.CONFIG, "agents", agents)
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {agent: {"model": variant}})
+    assert orchestrate.route_order(row, ws_state.blank("ws-7")) == [("codex", None)]
+    assert [m["agent"] for m in dash.moves(row) if m["kind"] == "verify"] == ["codex"]
+    pick = (agent, variant, None)
+    assert prompt_store.move_launch(row, pick, order=agents)[0] == "codex"
+    assert dash._launch_available(lambda engine, *a, **kw: engine, agent, pick, verifier=row) == ("codex", "codex")
+
+
+def test_codex_max_is_a_distinct_verifier(gl_home, tmp_path, monkeypatch):
+    row = _row(str(tmp_path), step="verified")
+    fullsend.set_conf(model="gpt-5.1-codex")
+    fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"])
+    pick = ("codex", "gpt-5.1-codex-max", None)
+    monkeypatch.setattr(orchestrate, "prompt_pick", lambda r: pick)
+    assert orchestrate.route_order(row, ws_state.blank("ws-7"))[0] == pick[:2]
+
+
+@pytest.mark.parametrize("recovery", ["leave", "configure", "capped"])
+def test_no_independent_verifier_asks_once_then_recovers(gl_home, tmp_path, monkeypatch, recovery):
+    row, calls, tick = _stale_ask(gl_home, tmp_path, monkeypatch, step="verified")
+    card = ws_state.load(row["card"])
+    card.update(dispatches=[], forks={})
+    ws_state.save(card)
+    greenlight.resolve("@stuck:ws-7:old", "reset")
+    for fn in ("local_ahead", "local_gate_failure", "prebake_tryout"):
+        monkeypatch.setattr(orchestrate, fn, lambda r: None)
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
+    fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"])
+    for sha in ("abc1234567", "abc1234567", "def1234567"):
+        row["mr"]["sha"] = sha
+        greenlight.close_stale([row])
+        assert tick() == ["left ws-7: Choose a verifier model different from the Full send model."]
+    assert not ws_state.load(row["card"])["dispatches"] and not calls
+    asks = [e for e in greenlight.outbox_events() if "Choose a verifier" in e.get("text", "")]
+    assert len(asks) == 1 and asks[0]["key"] in greenlight.pinged()
+    if recovery == "leave":
+        fullsend.set_member(row["path"], row["name"], row["card"], False)
+        greenlight.close_stale([row])
+    else:
+        monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+        if recovery == "capped":
+            orchestrate.harness.record_limit("codex")
+            greenlight.close_stale([row])
+            assert tick()[0].startswith("left ws-7: out of quota")
+        else:
+            assert tick()[0].startswith("dispatched codex to ws-7")
+    assert asks[0]["key"] not in greenlight.pinged()

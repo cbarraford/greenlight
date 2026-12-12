@@ -4626,6 +4626,13 @@ def stuck_moot(key, rec, row, card):
     since, nxt, mr = rec.get("ts"), (row or {}).get("next") or {}, (row or {}).get("mr") or {}
     if not row or not _is_num(since) or row.get("_stale_forge") or row.get("_mr_inconclusive") or nxt.get("step") == "error":
         return ""
+    if key.endswith(":verifier"):
+        import fullsend  # noqa: PLC0415
+        import orchestrate  # noqa: PLC0415
+        # A new head alone cannot fix the workspace's verifier configuration.
+        if not fullsend.is_member(row) or not orchestrate.fresh_verifier(row):
+            return "no longer awaiting Full send verification"
+        return "independent verifier configured" if orchestrate.route_order(row, card) else ""
     moved = ""
     if mr.get("sha"):
         fork_sig, _ = _asked_fork(card, key)

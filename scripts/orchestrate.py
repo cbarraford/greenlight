@@ -2728,6 +2728,23 @@ def _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers):
     return _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, rate_limit_handoff, gate, tryout_failed, supersede_peers, peers)
 
 
+def _verifier_hold(r, name, card, first):
+    """Ask once per workspace, after local checks have had a chance to turn verification into builder work."""
+    if not fresh_verifier(r) or not fullsend.is_member(r):
+        return None
+    key = f"@stuck:{r['card']}:verifier"
+    # Check before quota exclusions so a temporary limit never prompts a settings change.
+    if route_order(r, card, first):
+        if key in greenlight.pinged():
+            greenlight.resolve(key, "independent verifier configured")
+        return None
+    reason = "Choose a verifier model different from the Full send model."
+    if key not in greenlight.pinged():
+        greenlight.ping(f"{name}: {reason} Verification will resume automatically once configured.",
+                        key=key, ws=[r["id"]], kind="agent-stuck", ask=True)
+    return [f"left {name}: {reason}"]
+
+
 def _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, rate_limit_handoff, gate, tryout_failed, supersede_peers, peers):
     try:
         latest = live_worktree(r)
@@ -2740,6 +2757,8 @@ def _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, r
         return [f"left {name}: an agent started before launch"]
     if left_it(v):
         return [f"left {name}: the user left it"]
+    if hold := _verifier_hold(r, name, card, first):
+        return hold
     assignment = record_dispatch(r, a["sig"], expected=ws_state.situation_token(card))
     if assignment is False:
         return [f"left {name}: card assignment changed before launch"]
