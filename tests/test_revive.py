@@ -48,7 +48,8 @@ def test_revive_command_keeps_launch_args_and_prefers_the_session_id():
     assert harness.revive("codex", "/w", "abc-123")[:3] == [codex[0], "resume", "abc-123"]
 
 
-def test_live_records_running_agents_and_claude_session_ids(home):
+def test_live_records_running_agents_and_claude_session_ids(home, monkeypatch):
+    monkeypatch.setattr(ab, "tmux", lambda *args: (_ for _ in ()).throw(RuntimeError("unknown variable: GREENLIGHT_SUBSCRIPTION")))
     (home / "claude-sessions").mkdir()
     for pid, s, sid, at in ((1, "mc-aaaa0001", "old-sid", 1), (2, "mc-aaaa0001", "new-sid", 2), (3, "other", "x", 3)):
         (home / "claude-sessions" / f"{pid}.json").write_text(json.dumps(
@@ -104,6 +105,57 @@ def test_revive_keeps_two_subscription_sessions_in_same_folder(home):
     agents = {f"mc-aaaa000{i}": {"path": "/w", "cwd": "/w", "harness": "claude", "subscription": sub}
               for i, sub in ((1, "a"), (2, "b"))}
     assert [a["subscription"] for _, a in ab._revive_order(agents)] == ["a", "b"]
+
+
+@pytest.mark.parametrize("error", [RuntimeError("lookup failed"), subprocess.TimeoutExpired("tmux", 20)])
+def test_incomplete_profile_scan_keeps_last_record(home, monkeypatch, error):
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"subscriptions": [{"id": "a", "config_dir": str(home)}]}})
+    monkeypatch.setattr(ab, "_server_start", lambda: 100)
+    session = "mc-aaaa0001"
+    record = {"server": 100, "agents": {session: {"path": "/w", "harness": "claude", "subscription": "a"}}}
+    ab._save_json_0600(ab._revive_file(), record)
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {})  # the live profile was removed from Settings
+
+    def lookup(cmd, flag, name, var):
+        if name == session:
+            raise error
+        return f"{var}=b"
+
+    monkeypatch.setattr(ab, "tmux", lookup)
+    other = "mc-aaaa0002"
+    ab._note_live(100, [pane(session, "/w", "claude"), pane(other, "/b", "codex", "%2")], ab._path_map(["/w", "/b"]), {})
+    record["agents"][other] = {"path": "/b", "cwd": "/b", "harness": "codex", "subscription": "b"}
+    assert json.loads(ab._revive_file().read_text()) == record
+    assert ab.session_subscription(session) is None
+
+
+@pytest.mark.parametrize("invalid", [{"subscription": []}, {"subscription": ""}, {"harness": {}}])
+def test_malformed_profile_cannot_block_other_revivals(home, invalid):
+    good = {"path": "/w", "harness": "claude", "subscription": "a"}
+    agents = {"mc-aaaa0001": {**good, **invalid}, "mc-aaaa0002": good}
+    ordered = dict(ab._revive_order(agents))
+    assert ordered["mc-aaaa0002"] == good
+    assert ab._revive_one("mc-aaaa0001", ordered["mc-aaaa0001"], []) == "gone"
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="needs tmux")
+def test_respawn_keeps_profile_visible_to_next_scan(home, monkeypatch):
+    monkeypatch.setattr(ab, "TMUX_SOCKET", f"gl-profile-{os.getpid()}")
+    monkeypatch.setenv("SHELL", "/bin/sh")
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"subscriptions": [{"id": "a", "config_dir": str(home)}]}})
+    session = "mc-aaaa0001"
+    try:
+        ab.tmux("new-session", "-d", "-s", session, "-c", str(home))
+        ab._spawn(session, str(home), "claude", ["sleep", "60"], respawn=True,
+                  extra_env={"GREENLIGHT_SUBSCRIPTION": "a", "CLAUDE_CONFIG_DIR": str(home)})
+        assert ab.session_subscription(session) == "a"
+        live = ab._live([pane(session, str(home), "claude")], ab._path_map([str(home)]), {})
+        assert live[session]["subscription"] == "a"
+        with pytest.raises(RuntimeError, match="another subscription"):
+            ab._spawn(session, str(home), "claude", ["sleep", "60"], respawn=True)
+        assert ab.session_subscription(session, strict=True) == "a"
+    finally:
+        subprocess.run(["tmux", "-L", ab.TMUX_SOCKET, "kill-server"], capture_output=True)
 
 
 def test_note_live_never_overwrites_a_newer_or_dead_server(home, monkeypatch):

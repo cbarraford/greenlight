@@ -146,6 +146,16 @@ def _dispatch_env(monkeypatch, launched, fail=(), *, live=None):
     monkeypatch.setattr(orchestrate, "branch_has_open_mr", lambda r: False)
 
 
+def test_alias_limit_and_named_model_handoff(cfg, monkeypatch):
+    greenlight.CONFIG["routing"] = ROUTING
+    launched = []
+    _dispatch_env(monkeypatch, launched, fail={"antigravity"})
+    r = row("ws", "no_conflicts") | {"card": "ws"}
+    assert orchestrate.dispatch(r, ws_state.load("ws"), first="antigravity") == ("claude", "")
+    assert harness.is_capped("agy") == "cooldown"
+    assert "handed to claude:sonnet" in " ".join(ws_state.load("ws")["decisions_made"])
+
+
 def test_dispatch_passes_routed_model_and_fails_over_on_rate_limit(cfg, monkeypatch):
     greenlight.CONFIG["routing"] = ROUTING
     launched = []

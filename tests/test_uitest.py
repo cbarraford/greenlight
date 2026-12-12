@@ -978,6 +978,12 @@ def verify_settings_controls(ui: uitest.UITestSession, shot_dir: Path) -> None:
     press(ui, "key:return@settings")
     wait_for_settings("Return opens the first result and clears search", lambda s: s["tab"] == "General" and s["paneKeys"] == len(SETTINGS_PANES))
 
+    press(ui, "find@settings")
+    press(ui, *[f"key:{c}@settings" for c in "subscriptions"])
+    wait_for_settings("only Automation matches subscriptions", lambda s: s["paneKeys"] == 1)
+    press(ui, "key:return@settings")
+    wait_for_settings("subscriptions search opens Automation", lambda s: s["tab"] == "Automation" and s["paneKeys"] == len(SETTINGS_PANES))
+
     assert ui.action("openSettings", tab="Projects")["ok"]
     wait_for_settings("empty Projects has no form", lambda s: s["tab"] == "Projects" and s["paneKeys"] == len(SETTINGS_PANES) and not s["formKeys"])
     assert ui.action("openSettings", path="widgets/stages")["ok"]

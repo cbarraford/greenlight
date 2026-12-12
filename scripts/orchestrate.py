@@ -962,7 +962,9 @@ def route_order(r, card, first=None, exhausted=(), *, pick=_UNREAD_PICK):
 
 
 def _label(pair):
-    return f"{pair[0]}:{pair[1]}" if pair[1] else pair[0]
+
+    name = subscriptions.label(pair[0])
+    return f"{name}:{pair[1]}" if pair[1] else name
 
 
 LAST_LAUNCH: dict[str, str] = {}  # the model and effort the last dispatch() launched with, for its activity line
@@ -1642,7 +1644,6 @@ def exhausted_of(r):
     agent = r.get("agent") or {}
     a, model = agent.get("type"), agent.get("model")
     try:
-        import subscriptions  # noqa: PLC0415 - one subscription's screen must leave the sibling eligible
 
         name = harness.canonical(a)
         if subscriptions.for_harness(name) != [{"id": "default", "label": "Default"}]:
@@ -1657,14 +1658,11 @@ def exhausted_of(r):
 
 def out_of_quota(capped):
     """The wait line for candidates a known limit holds: 'out of quota: agy until 12-12 15:04, …'."""
-    import subscriptions  # noqa: PLC0415 - display labels belong in the status line, not the diag event
-
-    return "out of quota: " + ", ".join(f"{subscriptions.label(a)}{f':{m}' if m else ''} {harness.until_text(u)}" for a, m, u in capped)
+    return "out of quota: " + ", ".join(f"{_label((a, m))} {harness.until_text(u)}" for a, m, u in capped)
 
 
 def quota_hold(r, card, exhausted=(), order=None):
     """Why every candidate for this launch is out of quota until a known reset (it waits, asking no one), else None."""
-    import subscriptions  # noqa: PLC0415 - each capped subscription gets its own reset in the wait line
 
     order = subscriptions.expand_order(route_order(r, card, exhausted=exhausted)) if order is None else order
     ready, capped = harness.split_capped(order)
@@ -1678,7 +1676,6 @@ def quota_hold(r, card, exhausted=(), order=None):
 
 def launch_hold(r, card, exhausted=()):
     """Why this launch waits: every candidate out of quota, or over its quota_throttle_pct headroom; else None."""
-    import subscriptions  # noqa: PLC0415 - match dispatch's per-subscription candidate list
 
     order = subscriptions.expand_order(route_order(r, card, exhausted=exhausted))
     ready = harness.split_capped(order)[0]  # as dispatch: capped candidates are dropped before the throttle
@@ -1688,14 +1685,13 @@ def launch_hold(r, card, exhausted=()):
 def throttle_hold(r, card, exhausted=(), order=None):
     """Why every candidate for this launch is over its quota_throttle_pct headroom (it waits), else None."""
     cfg = OPTS.get("quota_throttle_pct")
-    import subscriptions  # noqa: PLC0415 - the headroom hold must count every subscription
 
     order = (subscriptions.expand_order(route_order(r, card, exhausted=exhausted)) if order is None else order) if cfg else []
     ready, held_back = guardrails.split_throttled(order, cfg, r["next"].get("step"), did=None)
     if not order or ready:
         return None
     guardrails.emit_quota(held_back, r["next"].get("step"), did="defer")
-    return "quota throttle: " + ", ".join(f"{subscriptions.label(a)}{f':{m}' if m else ''} over its {w} threshold" for a, m, w in held_back) + \
+    return "quota throttle: " + ", ".join(f"{_label((a, m))} over its {w} threshold" for a, m, w in held_back) + \
         ": background dispatch waits, leaving the headroom to you"
 
 
@@ -3209,7 +3205,6 @@ def _prepare_verified_turn(r, name, key, ref, v):
 
 
 def _record_dispatch_success(r, name, a, key, ref, agent, v, assignment, gate, tryout_failed, supersede_peers):
-    import subscriptions  # noqa: PLC0415 - only the user-facing activity names the configured label
 
     if gate:
         dispatch_desc = f"fix local gate {gate['failed']['name']} (no verifier)"

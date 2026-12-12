@@ -1224,7 +1224,13 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None):
     for k, v in sorted(env_map.items()):
         env_flags.extend(["-e", f"{k}={v}"])
     if respawn:  # the tab's pane_log pipe and hooks stay on the pane
-        tmux("respawn-pane", "-k", "-t", f"={s}:", "-c", path, *env_flags, shell_cmd)
+        # respawn-pane -e changes only the child. Later scans read the session environment.
+        marker = (extra_env or {}).get("GREENLIGHT_SUBSCRIPTION")
+        existing = session_subscription(s, strict=True)
+        if existing and existing != marker:
+            raise RuntimeError("Cannot revive a tab belonging to another subscription")
+        persist = [";", "set-environment", "-t", f"={s}", "GREENLIGHT_SUBSCRIPTION", marker] if marker else []
+        tmux("respawn-pane", "-k", "-t", f"={s}:", "-c", path, *env_flags, shell_cmd, *persist)
         return
     tmux_args = ["new-session", "-d", "-s", s, "-c", path, *env_flags, shell_cmd]
     try:
@@ -1278,13 +1284,15 @@ def _claude_sids(session_subs=None):
     return {s: sid for s, (_, sid) in best.items()}
 
 
-def session_subscription(session):
+def session_subscription(session, *, strict=False):
     """The credential profile a live tmux session was launched with, if any."""
     if not isinstance(session, str) or not LAUNCHED_RE.fullmatch(session):
         return None
     try:
         line = tmux("show-environment", "-t", session, "GREENLIGHT_SUBSCRIPTION").strip()
-    except RuntimeError:
+    except (RuntimeError, subprocess.TimeoutExpired) as exc:
+        if strict and "unknown variable: GREENLIGHT_SUBSCRIPTION" not in str(exc):
+            raise
         return None
     value = line.removeprefix("GREENLIGHT_SUBSCRIPTION=") if line.startswith("GREENLIGHT_SUBSCRIPTION=") else ""
     return value if subscriptions.ID_RE.fullmatch(value) else None
@@ -1298,9 +1306,13 @@ def _live(ps, pm, recs):
         kind = owner and last_agent.SESSION_RE.fullmatch(s) and _pane_kind(p, owner, recs)
         if not kind or last_agent.cmd(p) not in last_agent.CMDS[kind]:
             continue
-        sub = session_subscription(s)
+        try:
+            sub = session_subscription(s, strict=True)
+        except (RuntimeError, subprocess.TimeoutExpired):
+            out[s] = {"path": owner, "harness": kind, "unreadable": True}
+            continue
         out[s] = {"path": owner, "cwd": p["cwd"], "harness": kind, **({"subscription": sub} if sub else {})}
-    claude = {s: a.get("subscription") for s, a in out.items() if a["harness"] == "claude"}
+    claude = {s: a.get("subscription") for s, a in out.items() if a["harness"] == "claude" and not a.get("unreadable")}
     if claude:
         sids = _claude_sids(claude)
         for s in claude.keys() & sids.keys():
@@ -1313,9 +1325,18 @@ def _note_live(start, ps, pm, recs):
     listed the old server's panes and finished after the new one started), or once this server is gone."""
     if start is None:
         return
-    new = {"server": start, "agents": _live(ps, pm, recs)}
+    agents = _live(ps, pm, recs)
     with _revive_lock():
         cur = _load_json_dict(_revive_file())
+        previous = cur.get("agents") if cur.get("server") == start else None
+        for session, info in list(agents.items()):
+            if info.get("unreadable"):
+                old = previous.get(session) if isinstance(previous, dict) else None
+                if isinstance(old, dict) and old.get("path") == info["path"] and old.get("harness") == info["harness"]:
+                    agents[session] = old
+                else:
+                    del agents[session]
+        new = {"server": start, "agents": agents}
         if cur == new:
             return
         # server died or restarted mid-scan: keep the dead server's agents for revive(). Never compare starts by size: a
@@ -1371,9 +1392,14 @@ def _revive_order(agents):
     goes first (it most likely owns that newest conversation); the others are dropped (None)."""
     newest = {r.get("session") for r in last_agent.load().values()}
     items = sorted(agents.items(), key=lambda kv: kv[0] not in newest)  # stable: else the record's own order
-    out, taken = [], set()
+    out: list[tuple[str, dict | None]] = []
+    taken = set()
     for s, a in items:
         key = None
+        if isinstance(a, dict) and (not isinstance(a.get("harness"), str) or "subscription" in a and
+                                    (not isinstance(a["subscription"], str) or not subscriptions.ID_RE.fullmatch(a["subscription"]))):
+            out.append((s, {}))  # malformed profile: never revive under the default login
+            continue
         if isinstance(a, dict) and not (a.get("harness") == "claude" and isinstance(a.get("sid"), str)):
             key = (os.path.realpath(str(a.get("cwd") or a.get("path") or "")), a.get("harness"), a.get("subscription"))
         out.append((s, None if key in taken else a))

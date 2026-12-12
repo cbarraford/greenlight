@@ -14,6 +14,7 @@ import ade_basement
 import ade_cmux
 import ade_herdr
 import ade_t3
+import greenlight
 
 
 def _fake_git_info(path: str) -> dict:
@@ -223,12 +224,18 @@ def test_basement_full_lifecycle(tmp_path):
 
 
 @pytest.mark.parametrize("receipt", ["match", "other", "missing", "pane_timeout"])
-def test_basement_launch_timeout_checks_exact_session_and_workspace(tmp_path, monkeypatch, receipt):
+@pytest.mark.parametrize("configured", [False, True], ids=["default", "subscription"])
+def test_basement_launch_timeout_checks_exact_session_and_workspace(tmp_path, monkeypatch, receipt, configured):
+    directory = str((tmp_path / "work").resolve())
+    profiles = [{"id": "work", "config_dir": directory}]
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"subscriptions": profiles}} if configured else {})
+    expected_env = {"CLAUDE_CONFIG_DIR": directory, "GREENLIGHT_SUBSCRIPTION": "work"} if configured else {}
     starts = []
     # Use the real harness arguments and a generated path. No user brief or live session is needed.
     brief = f"Recover the interrupted job in {tmp_path}"
 
-    def spawn(s, path, agent, argv):
+    def spawn(s, path, agent, argv, *, extra_env):
+        assert extra_env == expected_env
         starts.append(s)
         assert argv[-1] == brief
         if receipt != "pane_timeout":
