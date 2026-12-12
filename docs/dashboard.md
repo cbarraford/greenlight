@@ -67,6 +67,13 @@ empty list with a failed scan offers Retry. An older snapshot cannot clear a
 failed retry. A newer scan or a newer scan failure replaces it, including on
 an update that keeps the same workspace revision.
 
+An open tab remembers if a listing has included its workspace. A partial
+listing can confirm a path, but only a complete listing can close an idle
+tab whose workspace disappeared. A sibling opened during an outage shares
+that history. Once the workspace is absent and its last tab closes, a new
+session at the same path starts with no history. The saved layout keeps
+the listing flag separate from what this run knows about an agent session.
+
 ## Actions and approvals
 
 The fast listing can omit per-checkout forge identity. Keep it on the display

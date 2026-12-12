@@ -1492,7 +1492,10 @@ function newTab(ws = curWs || acct()?.dir || "", cmd, fresh, session){  // sessi
   mount(); show(tab, true);
 }
 function mkTab(ws, o = {}){
-  const r = el("div", "root"), tab = {key: ++tabSeq, r, ws, set: o.set ?? ++setSeq, focus: null, _panes: [], name: o.name || "", manual: !!o.manual, sig: o.sig || "", naming: false, used: 0, auto: o.auto, job: o.job, listed: !!o.listed};
+  // Only an open sibling can vouch for a missing path during a partial fetch.
+  // Once the last tab closes, a new session may reuse the path.
+  const seenHere = treesByPath.has(ws) || (treesIn && tabs.some(t => t.ws === ws && t.seenHere));
+  const r = el("div", "root"), tab = {key: ++tabSeq, r, ws, set: o.set ?? ++setSeq, focus: null, _panes: [], name: o.name || "", manual: !!o.manual, sig: o.sig || "", naming: false, used: 0, auto: o.auto, job: o.job, listed: !!o.listed, seenHere};
   tabs.push(tab); $("stage").append(r); return tab;
 }
 const divider = down => { const dv = el("div", "dv"); dv.setAttribute("role", "separator"); dv.setAttribute("aria-orientation", down ? "horizontal" : "vertical"); dv.onmousedown = e => drag(e, dv, down); return dv };
@@ -1554,7 +1557,7 @@ function drag(e, dv, down){
 // (trees' agentSessions: every session of ours with an agent's command running, by what runs, not a title a quit one leaves)
 // a worktree no trees have listed yet: its host's (a failed fetch) is unknown too; one listed before and gone from fresh trees
 // was deleted (a failed fetch marks its host's trees stale: listOk), its session goes
-const keeps = (p, end) => !end && !!p.keep && (!treesIn || !listOk || hostsPending || !treesSeen.has(p.tab.ws)
+const keeps = (p, end) => !end && !!p.keep && (!treesIn || !listOk || hostsPending || !p.tab.seenHere
   || trees.some(w => w.resume?.session === p.session || w.agentSessions?.includes(p.session)));
 function kill(p, end){ if (cm.on && cm.p === p) exitCopyMode(); clearTimeout(p.scanT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); pinged.delete(p.id); post({cmd: "close", id: p.id, session: p.session, ws: p.tab.ws, ...keeps(p, end) ? {keep: true} : {}}); panes.delete(p.id); if (p.tab._panes) { const pi = p.tab._panes.indexOf(p); if (pi >= 0) p.tab._panes.splice(pi, 1) } offscreen.unobserve(p.box.querySelector(".t")); p.t.dispose && p.t.dispose() }
 function closePane(p){
@@ -1568,11 +1571,13 @@ function closePane(p){
 // a workspace deleted outside this window (greenlight's cleanup, the ADE): once a complete listing (every host in, no failed fetch)
 // lacks a workspace a tab was listed under, its tabs close and their sessions end, as a delete from here does (op rm); left open,
 // a finished agent's tab rang "Needs you" for a workspace that's gone. A tab still working waits for the next listing.
-const listed = t => t.listed || treesSeen.has(t.ws);  // listed this run, or (the layout keeps it) before a restart
-function dropGone(){
-  if (!listOk || hostsPending) return;
-  const live = new Set(trees.map(w => w.path));
-  const gone = tabs.filter(t => t.ws && listed(t) && !live.has(t.ws) && !paneOf(t).some(p => p.st === "work"));
+const listed = t => t.listed || t.seenHere;  // the saved layout remembers listings across restarts
+function reconcileListedTabs(){
+  const complete = listOk && !hostsPending, gone = [];
+  for (const t of tabs) {
+    if (treesByPath.has(t.ws)) t.seenHere = true;
+    else if (complete && t.ws && listed(t) && !paneOf(t).some(p => p.st === "work")) gone.push(t);
+  }
   gone.forEach(t => closeTab(t, {end: true}));
   if (gone.length) save();
 }
@@ -3075,7 +3080,7 @@ const acctHome = () => acct()?.dir || (typeof acctCfg.host === "string" && HOMES
 // (its main checkout, read by dash.py trees) can name its project too, so a teammate's clone lands in the same one. A window shows all,
 // or ONLY these ids ("" is No Man's Land: in no project). A window of one project is that project's account: its file's look, host and hosts.
 const NML = "No Man's Land";
-let listOk = true, hostsPending = false, stale = false, treesSeen = new Set();
+let listOk = true, hostsPending = false, stale = false;
 let projects = [], allP = [], treesIn = false;  // yours; yours merged with the repos' files (what everything else reads)
 const pid = n => "p" + n.toLowerCase().replace(/\W+/g, "_").slice(0, 40);
 const acct = () => activeOnly()?.length === 1 ? allP.find(p => p.id === activeOnly()[0]) : null;
@@ -5448,7 +5453,9 @@ window.term = {
       if (!firstHost.has(key)) firstHost.set(key, w._runHost);
       else if (firstHost.get(key) !== w._runHost) sharedBranches.add(key);
     }
-    if (Array.isArray(o?.agents) && o.agents[0]) defAgent = normAgent(o.agents[0]); treesIn = true; listOk = o?.listOk !== false; hostsPending = o?.hostsPending === true; trees.forEach(w => treesSeen.add(w.path)); refreshing(false); dropGone();
+    if (Array.isArray(o?.agents) && o.agents[0]) defAgent = normAgent(o.agents[0]);
+    treesIn = true; listOk = o?.listOk !== false; hostsPending = o?.hostsPending === true;
+    refreshing(false); reconcileListedTabs();
     const was = JSON.stringify(acctCfg); merge(); openWaiting(); firstShell();
     if (JSON.stringify(acctCfg) !== was) { paint(); save() }
     for (const ws of made.keys()) if (wsInfo(ws)) { made.delete(ws); reveal(ws); save() }  // its real row: maybe another section than the bare one

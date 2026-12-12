@@ -1167,6 +1167,32 @@ test("a restored kept pane closed before the first trees keeps its agent", async
   assert.equal((await posts(fresh, "close")).pop().keep, undefined, "a deleted worktree's session ends");
   await fresh.close();
 });
+test("workspace listing history belongs to open tabs, even when a path is reused", async page => {
+  const ws = "/w/review", absent = {trees: TREES.trees.filter(w => w.path !== ws)};
+  const saved = () => page.evaluate(path => JSON.parse(snap()).tabs.filter(t => t.ws === path).map(t => !!t.listed), ws);
+  const open = session => page.evaluate(({ws, session}) => {
+    newTab(ws, undefined, false, session); cur.focus.keep = true; cur.focus.st = "idle";
+  }, {ws, session});
+  const send = listing => page.evaluate(t => term.workspaces(t), listing);
+  await open("mc-1111aaaa");
+  assert.deepEqual(await saved(), [true], "the tab opened after its workspace was listed");
+  await send(absent);
+  assert.deepEqual(await saved(), [], "a complete listing closed the deleted workspace");
+
+  await open("mc-2222bbbb");
+  await send(absent);
+  assert.deepEqual(await saved(), [false], "the old listing cannot delete a new session at the same path");
+  await page.evaluate(() => closeTab(cur));
+  assert.equal((await posts(page, "close")).find(m => m.session === "mc-2222bbbb")?.keep, true, "unknown agent detaches safely");
+
+  await open("mc-3333cccc");
+  await send({...TREES, hostsPending: true});
+  await send({...absent, listOk: false});
+  await open("mc-4444dddd");
+  assert.deepEqual(await saved(), [true, true], "sibling tabs retain the listing across a partial fetch");
+  await send(absent);
+  assert.deepEqual(await saved(), [], "both tabs close once all hosts confirm deletion");
+});
 test("a click in the page (sidebar, palette, card) on a worktree with a live agent still shows your own tab", async page => {
   await page.evaluate(t => term.workspaces(t), {trees: TREES.trees.map(w => w.path === "/w/review" ? {...w, resume: {harness: "claude", session: "mc-1a2b3c4d"}} : w)});
   await page.evaluate(() => { newTab("/w/review"); openWs("/w/review") });

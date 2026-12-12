@@ -56,12 +56,15 @@ The same journey ran on both checkouts with playwright-core 1.65.1 on Linux. Nav
 
 At 100, 200 and 500 rows, WebKit search p95 went from 68, 99 and 215 ms to 39, 40 and 45 ms. The 1,000-row case still exceeds the **50 ms** interaction target. Chromium search p95 stayed under 24 ms across all four sizes. Page switching and transcript updates changed little.
 
-On the 1,000-row Chromium retention check, 60 refreshes kept 2,451 DOM nodes and 44 listeners. JavaScript heap grew from 2,812 to 3,061 KiB after garbage collection. The three-second idle interval had zero layouts. Measuring sustained memory and energy use requires a longer run with all app processes.
+On the 1,000-row Chromium retention check, 60 refreshes kept 2,451 DOM nodes and 44 listeners. JavaScript heap grew from 2,812 to 3,061 KiB after garbage collection. The three-second idle interval had zero layouts.
+
+An extended run exposed a leak in the sidebar. Each refresh replaced one path among 50 workspaces. With six warmup calls and 12,000 replacements, a Chromium heap snapshot still held 12,006 distinct workspace names. Keeping listing history on open tabs reduced this to the 50 live names. The post-GC JavaScript heap at that point went from 3,493 to 2,868 KiB. These readings cover the page's JavaScript heap alone.
 
 ```sh
 PERF_ROWS=1000 PERF_SAMPLES=40 node tests/perf_journeys.cjs
 BROWSER=webkit PERF_ROWS=1000 PERF_SAMPLES=40 node tests/perf_journeys.cjs
 node tests/perf_memory.cjs
+PERF_REFRESHES=5000 node tests/perf_memory.cjs
 ```
 
 ## Verification time

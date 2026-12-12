@@ -1,4 +1,5 @@
 // Chromium only. PERF_APP can point at a different checkout's app directory.
+// PERF_REFRESHES extends the default 60 refreshes for longer retention checks.
 // CDP counts detached nodes too. Post-GC growth catches row handlers retaining
 // prior snapshots even when the visible row count stays constant.
 "use strict";
@@ -7,6 +8,8 @@ const fs = require("node:fs"), path = require("node:path"), os = require("node:o
 const {pathToFileURL} = require("node:url");
 const {launchBrowser, ENGINE} = require("./js_harness.cjs");
 const app = path.resolve(process.env.PERF_APP || path.join(__dirname, "../app"));
+const refreshes = Number(process.env.PERF_REFRESHES || 60);
+assert.ok(Number.isSafeInteger(refreshes) && refreshes >= 60, "PERF_REFRESHES must be an integer of at least 60");
 
 async function sample(cdp) {
   await cdp.send("HeapProfiler.collectGarbage");
@@ -67,7 +70,7 @@ async function run(browser, file, terminal, rowCount = 50) {
     };
   }, {terminal, rowCount});
   const samples = [];
-  for (let i = -5; i <= 60; i++) {
+  for (let i = -5; i <= refreshes; i++) {
     await page.evaluate(() => window.refreshBench());
     if (i % 20 === 0) samples.push(await sample(cdp));
   }
@@ -78,7 +81,7 @@ async function run(browser, file, terminal, rowCount = 50) {
   const idle = {elapsedMs: ms("Timestamp"), scriptMs: ms("ScriptDuration"),
     taskMs: ms("TaskDuration"), layouts: end.LayoutCount - start.LayoutCount};
   const afterIdle = await sample(cdp);
-  console.log(JSON.stringify({page: path.basename(file), rowCount, samples, idle, afterIdle}));
+  console.log(JSON.stringify({page: path.basename(file), rowCount, refreshes, samples, idle, afterIdle}));
   await page.close();
   assert.deepEqual(errors, []);
   return {before: samples[0], afterIdle, idle};
