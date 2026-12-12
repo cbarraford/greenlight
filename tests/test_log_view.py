@@ -437,3 +437,21 @@ def test_codex_lost_cumulative_reading(gl_home, info):
     f = _write(gl_home / "rollout", [{"payload": {"type": "token_count", "info": i}} for i in (first, info)])
     u = log_view.usage([(f, "codex")])
     assert u["in_tokens"] == 15 and u["missing"] == 1
+
+
+def test_resumed_missing_usage_matches_only_stable_ids(gl_home):
+    original = _write(gl_home / "old", [_claude_msg("a", "claude-opus-5-5", 100, 10)])
+    resumed = _write(gl_home / "new", [{"type": "assistant", "message": {"id": "a"}},
+                                       _claude_msg("b", "claude-opus-5-5", 5, 1)])
+    for stamp in (1, time.time() + 10):
+        os.utime(original, (stamp, stamp))
+        u = log_view.usage([(original, "claude"), (resumed, "claude")])
+        assert (u["in_tokens"], u["out_tokens"], u["missing"]) == (105, 11, 0)
+        assert u["estimated"]
+    anonymous = _write(gl_home / "anonymous", [_claude_msg("", "claude-opus-5-5", 100, 10)])
+    unknown = _write(gl_home / "unknown", [{"type": "assistant", "message": {}}])
+    u = log_view.usage([(anonymous, "claude"), (unknown, "claude")])
+    assert u["missing"] == 1 and not u["estimated"]
+    second = _write(gl_home / "second", [_claude_msg("", "claude-opus-5-5", 9, 2)])
+    u = log_view.usage([(anonymous, "claude"), (second, "claude")])
+    assert (u["in_tokens"], u["out_tokens"], u["missing"]) == (109, 12, 0)

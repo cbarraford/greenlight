@@ -4840,6 +4840,8 @@ function gotExtras(r){
 function fmtTokens(n){ return n < 1000 ? String(n) : n < 1e6 ? `${(n / 1e3).toFixed(n < 1e4 ? 1 : 0)}k` : `${(n / 1e6).toFixed(n < 1e7 ? 2 : 1)}M` }
 function outCost(o){  // [text, title] for the strip, or null
   const u = o.extras && o.extras.usage; if (!u || !(u.sessions || u.missing || u.in_tokens || u.out_tokens)) return null;
+  const total = arr(u.breakdown).filter(s => s.harness !== "claude-sub").length;
+  const count = total > u.sessions ? `${u.sessions} of ${total} session${total === 1 ? "" : "s"} with readings` : `${u.sessions} session${u.sessions === 1 ? "" : "s"}`;
   const details = arr(u.breakdown).map((s, i) => {
     const totals = s.in_tokens == null ? "tokens unavailable" : `${s.in_tokens.toLocaleString()} in, ${s.out_tokens.toLocaleString()} out${s.partial ? " (partial)" : ""}`;
     return `${i + 1}. ${s.harness} · ${totals}`;
@@ -4848,7 +4850,7 @@ function outCost(o){  // [text, title] for the strip, or null
   const tok = `${fmtTokens((u.in_tokens || 0) + (u.out_tokens || 0))} tokens${u.missing ? " (partial)" : ""}`, c = !u.missing && typeof u.cost_cents === "number" && isFinite(u.cost_cents) ? u.cost_cents : null;
   const money = c == null ? "" : `≈$${(c / 100).toFixed(c < 100 ? 2 : c < 10000 ? 2 : 0)}`;
   const title = [`${(u.in_tokens || 0).toLocaleString()} in (${(u.cache_read || 0).toLocaleString()} from cache), ${(u.out_tokens || 0).toLocaleString()} out`,
-    `${u.sessions} session${u.sessions === 1 ? "" : "s"}${arr(u.models).length ? " · " + arr(u.models).join(", ") : ""}`,
+    `${count}${arr(u.models).length ? " · " + arr(u.models).join(", ") : ""}`,
     ...details, c == null ? "Cost unavailable · missing usage or pricing" : "Estimated from list prices"].join("\n");
   return [money, tok, title];
 }

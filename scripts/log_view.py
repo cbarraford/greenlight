@@ -46,6 +46,7 @@ PRICES = (  # the first prefix that matches a model id wins: keep the longer ids
     ("claude-haiku-4", (1.0, 5.0, 0.10)),
 )
 CACHE_WRITE = 1.25
+CACHE_VERSION = 3  # anonymous Claude message keys are now scoped to their transcript
 CACHE_DAYS = 14  # a transcript nobody polled this long leaves the usage cache
 CACHE_TOUCH = 86400  # an unchanged entry's last-seen time is refreshed (and the cache rewritten) at most this often
 TAIL = 512 << 20  # a first read of a transcript past this size starts this far from its end; later reads go on from there
@@ -136,7 +137,7 @@ def claude_scan(path: Path, st: dict[str, Any] | None = None) -> dict[str, Any]:
         m = d.get("message")
         if not isinstance(m, dict) or not (d.get("type") == "assistant" or m.get("role") == "assistant" or "usage" in m):
             continue
-        ident = m.get("id") or d.get("uuid") or f"#{len(msgs) + len(missing)}"
+        ident = m.get("id") or d.get("uuid") or f"{path}#{len(msgs) + len(missing)}"
         mid = hashlib.sha256(str(ident).encode()).hexdigest()[:12]
         if not _tokens_known(m.get("usage")):
             if mid not in msgs:
@@ -230,8 +231,10 @@ def _session_state(f: Path, kind: str, cache: dict[str, Any]) -> dict[str, Any] 
     if ident is None:
         return None
     hit = cache.get(str(f))
-    was = hit.get("st", {}).get("offset") if isinstance(hit, dict) and isinstance(hit.get("st"), dict) else None  # before the scan moves it
-    st = hit.get("st") if isinstance(hit, dict) and hit.get("version") == 2 and hit.get("kind") == kind and hit.get("id") == ident and isinstance(hit.get("st"), dict) else None
+    if not (isinstance(hit, dict) and hit.get("version") == CACHE_VERSION and hit.get("kind") == kind and hit.get("id") == ident):
+        hit = None
+    st = hit["st"] if hit and isinstance(hit.get("st"), dict) else None
+    was = st.get("offset") if st else None  # before the scan moves it
     try:
         size = f.stat().st_size
     except OSError:
@@ -246,12 +249,11 @@ def _session_state(f: Path, kind: str, cache: dict[str, Any]) -> dict[str, Any] 
         st = scan(f)
     st["truncated"] = truncated
     st["pending"] = st["offset"] < size
-    old = cache.get(str(f))
-    cache[str(f)] = {"version": 2, "kind": kind, "id": ident, "st": st, "at": int(time.time())}
-    if not (isinstance(old, dict) and old.get("version") == 2 and was == st.get("offset") and old.get("id") == ident):
+    cache[str(f)] = {"version": CACHE_VERSION, "kind": kind, "id": ident, "st": st, "at": int(time.time())}
+    if not hit or was != st.get("offset"):
         cache["\0dirty"] = True
-    elif time.time() - (old.get("at") or 0) < CACHE_TOUCH:
-        cache[str(f)]["at"] = old.get("at")  # unchanged and recently seen: no write for it
+    elif time.time() - (hit.get("at") or 0) < CACHE_TOUCH:
+        cache[str(f)]["at"] = hit.get("at")  # unchanged and recently seen: no write for it
     else:
         cache["\0dirty"] = True
     return st
@@ -287,12 +289,13 @@ def _save_cache(cache: dict[str, Any]) -> None:
                 os.unlink(tmp)
 
 
-def _session_total(kind: str, st: dict[str, Any], seen: set[str]) -> dict[str, Any]:
+def _session_total(kind: str, st: dict[str, Any], seen: set[str], known: set[str]) -> dict[str, Any]:
     if kind == "agy":
         return _agy_out(st)
     if kind == "codex":
         return {**_codex_out(st), "known": _tokens_known(st["last"]), "partial": st.get("partial", False)}
-    return {**_claude_total(st["msgs"], seen), "known": bool(st["msgs"]), "partial": bool(st["missing"])}
+    missing = st["missing"].keys() - known
+    return {**_claude_total(st["msgs"], seen), "known": bool(st["msgs"] or st["missing"].keys() & known), "partial": bool(missing)}
 
 
 def usage(files: list[tuple[Path, str]]) -> dict[str, Any]:
@@ -300,6 +303,9 @@ def usage(files: list[tuple[Path, str]]) -> dict[str, Any]:
     tot: dict[str, Any] = {"in_tokens": 0, "out_tokens": 0, "cache_read": 0, "sessions": 0, "cost_cents": 0.0,
                            "models": set(), "breakdown": [], "missing": 0}
     cache, seen = _load_cache(), set[str]()
+    # A resumed transcript can carry a message without its usage. Its complete copy can be in either file.
+    states = []
+    known: set[str] = set()
     for f, kind in sorted(files, key=lambda x: _mtime(x[0])):
         sub = kind == "claude-sub"
         kind = "claude" if sub else kind
@@ -308,7 +314,11 @@ def usage(files: list[tuple[Path, str]]) -> dict[str, Any]:
         st = _session_state(f, kind, cache) if kind in ("claude", "codex", "agy") else None
         if st is not None and not st["offset"] and not st["pending"]:
             continue
-        u = _session_total(kind, st, seen) if st else {"known": False}
+        states.append((kind, sub, st))
+        if kind == "claude" and st:
+            known.update(st["msgs"])
+    for kind, sub, st in states:
+        u = _session_total(kind, st, seen, known) if st else {"known": False}
         partial = not u["known"] or u.get("partial", False) or bool(st and (st["truncated"] or st["pending"]))
         if partial:
             tot["missing"] += 1

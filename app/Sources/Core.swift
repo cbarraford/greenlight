@@ -584,11 +584,10 @@ final class Core: ObservableObject {
 
     var modelSources = [String: String]()
     @Published var availableModels: [(String, String)] = models
-    var modelsLoaded = false
-    var modelsLoading = false
+    @Published var modelDiscovery = ModelDiscovery.idle
     func loadModels() {
-        guard !modelsLoaded && !modelsLoading else { return }
-        modelsLoading = true
+        guard modelDiscovery == .idle || modelDiscovery == .failed else { return }
+        modelDiscovery = .loading
         var out = ""
         ssh("\(py)/harness.py models", onLine: { out += $0 }, onExit: { [weak self] code in
             let parsed: [(String, String)]
@@ -608,9 +607,8 @@ final class Core: ObservableObject {
             }
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.modelsLoading = false
+                self.modelDiscovery = parsed.isEmpty ? .failed : .loaded
                 if !parsed.isEmpty {
-                    self.modelsLoaded = true
                     self.modelSources = sources
                     self.availableModels = parsed
                 }

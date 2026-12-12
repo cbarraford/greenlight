@@ -575,6 +575,11 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
             ("OpenCode", "opencode"),
         ]
         let fullCat = buildModelCatalog(from: sampleRaw, current: "gemini-4-neon-high")
+        check("catalog only reports discovery failure after an unsuccessful lookup",
+              ModelDiscovery.idle.caption(source: nil) == nil
+              && ModelDiscovery.loading.caption(source: nil) == nil
+              && ModelDiscovery.failed.caption(source: nil) == "Bundled · discovery unavailable"
+              && ModelDiscovery.loaded.caption(source: "live") == "Catalog · live")
         let extra = [("OpenCode default", "opencode"), ("Vendor model", "opencode:vendor/small")]
         let group = buildModelCatalog(from: extra, current: "opencode").first
         check("catalog search by name and id keeps provider defaults automatic",

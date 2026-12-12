@@ -79,10 +79,8 @@ struct ModelSelector: View {
                 VStack(alignment: .leading, spacing: DS.Space.s8) {
                     HStack(spacing: DS.Space.s8) {
                         Text("Model").font(ds(DS.TypeRole.labelSm)).foregroundColor(dim)
-                        if let source = c.modelSources[model.wrappedValue] {
-                            Text("Catalog · \(source)").font(ds(DS.TypeRole.caption)).foregroundColor(dim)
-                        } else if !c.modelsLoaded && !c.modelsLoading {
-                            Text("Bundled · discovery unavailable").font(ds(DS.TypeRole.caption)).foregroundColor(dim)
+                        if let caption = c.modelDiscovery.caption(source: c.modelSources[model.wrappedValue]) {
+                            Text(caption).font(ds(DS.TypeRole.caption)).foregroundColor(dim)
                         }
                     }
                     let searchable = group.choices.count > 20

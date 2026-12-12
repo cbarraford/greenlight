@@ -4045,6 +4045,10 @@ test("All output labels unavailable and partial totals", async page => {
   await strip.hover();
   assert.equal(await strip.textContent(), "50 tokens (partial)");
   assert.match(await strip.getAttribute("title"), /agy · tokens unavailable/);
+  const breakdown = [...usage.breakdown, {harness: "claude", in_tokens: 30, out_tokens: 10},
+    {harness: "claude-sub", in_tokens: 5, out_tokens: 5}];
+  await page.evaluate(r => mc.logextras(r), {...EXTRAS, usage: {...usage, breakdown, sessions: 1, in_tokens: 35, out_tokens: 15}});
+  assert.match(await strip.getAttribute("title"), /1 of 2 sessions with readings/);
 });
 
 test("log view: the sessions' cost and tokens in the strip; Files shows what the branch changes, with each file's diff", async page => {

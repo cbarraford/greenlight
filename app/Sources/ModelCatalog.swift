@@ -1,5 +1,14 @@
 import Foundation
 
+enum ModelDiscovery {
+    case idle, loading, loaded, failed
+
+    func caption(source: String?) -> String? {
+        if let source { return "Catalog · \(source)" }
+        return self == .failed ? "Bundled · discovery unavailable" : nil
+    }
+}
+
 let models = [("Opus 5.5", "claude-opus-5-5"), ("Sonnet 5.5", "claude-sonnet-5-5"), ("Haiku 5.5", "claude-haiku-5-5"),
               ("Fable 5.1", "claude-fable-5-1"),
               ("Gemini 4 Neon · Low", "gemini-4-neon-low"), ("Gemini 4 Neon · Medium", "gemini-4-neon-medium"),
