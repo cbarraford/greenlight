@@ -1298,7 +1298,8 @@ def add_resume(pucks, agents, *, frame=None):
 
 
 def add_resume_login(pucks):
-    """"Continue the last session here" has to run under the login that session is in: its directory, when not the default one.
+    """"Continue the last session here" has to run under the login that session is in: its directory, or "~"
+    for the CLI's own default.
     Asks only for an agent that's gone and whose harness has several logins, so the trees poll of other installs reads nothing."""
     gone = [p for p in pucks if (r := p.get("resume")) and not r.get("session") and r["harness"] in subscriptions.DIRECTORY
             and len(subscriptions.directories(r["harness"])) > 1]

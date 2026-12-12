@@ -531,7 +531,9 @@ def claude_projects():
 
 
 def claude_transcripts(path, login=None):
-    """The Claude transcripts of sessions in path: every login's, or only one's (its directory)."""
+    """The Claude transcripts of sessions in path: every login's, only one's (its directory), or none's ("")."""
+    if login == "":
+        return []
     folder = re.sub(r"[^A-Za-z0-9]", "-", path)
     return [f for root in ([Path(login) / "projects"] if login else claude_projects()) for f in (root / folder).glob("*.jsonl")]
 

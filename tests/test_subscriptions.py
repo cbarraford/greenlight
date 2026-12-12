@@ -148,8 +148,13 @@ def test_real_tmux_scan_quotes_the_second_login_s_question(logins, tmp_path, mon
         f = claude_session(logins / ".claude", w, OLD, "", time.time())
         f.write_text(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [picker]}}) + "\n")
         os.utime(f, (time.time() + 60,) * 2)
-        assert ade_common.claude_ask(str(w), ["Drop the old table?"]) and not ade_common.claude_ask(
-            str(w), ["Drop the old table?"], ab._claude_home(launched)), "nor does its picker"
+        assert ade_common.claude_ask(str(w), ["Drop the old table?"])["text"] == "Drop the old table?"
+        pane = next(p for p in ab.panes(cmd=True) if p["session"] == launched)
+        with monkeypatch.context() as m:
+            m.setattr(ab, "screen", lambda handle: ["Drop the old table?"])
+            m.setattr(ab, "_state", lambda *a, **kw: ("waiting", False))
+            assert ab._pane_agent_status(pane, str(w), {str(w): {"harness": "claude", "session": launched, "used": 0}}, int(time.time() * 1000))[:3] == (
+                "claude", "waiting", None), "nor does its picker"
         # a login since removed from config.json: its pane still reads its own directory, never another login's
         listed = greenlight.CONFIG["harnesses"]["claude"]["subscriptions"]
         greenlight.CONFIG["harnesses"]["claude"]["subscriptions"] = [listed[0], {"id": "third", "config_dir": "~/.claude-3"}]
@@ -157,6 +162,8 @@ def test_real_tmux_scan_quotes_the_second_login_s_question(logins, tmp_path, mon
         # config.json broken while agents run: the listing goes on, and the record for revival stands
         greenlight.CONFIG["harnesses"]["claude"]["subscriptions"] = "x"
         before = ab._revive_file().read_text()
+        with pytest.raises(subscriptions.ConfigError):  # _note_live's caller keeps the last record
+            ab._live([{"session": "mc-tab9", "cwd": str(w), "cmd": "sleep", "title": "✳ Claude Code"}], ab._path_map([str(w)]), {})
         assert [ws["path"] for ws in ab.worktrees()] == [str(w)] and ab._revive_file().read_text() == before and launched in before
     finally:
         subprocess.run(["tmux", "-L", ab.TMUX_SOCKET, "kill-server"], capture_output=True)
@@ -192,6 +199,23 @@ def test_real_tmux_tabs_you_opened_belong_to_their_login(logins, tmp_path, monke
         assert live("mc-tab1", "✳ Claude Code") == ("work", OLD) and live("mc-tab2", "✳ Claude Code") == ("personal", NEW)
         record(logins / ".claude", "mc-tab2", CX, 2000)  # quit there, and a plain `claude` since: Work's again
         assert live("mc-tab2", "✳ Claude Code") == ("work", CX)
+        # revived under Personal, quit, and Work's since: the revival is no longer what tells, for either harness
+        monkeypatch.setattr(ab, "outside", lambda path, paths=None, idle_ok=False: None)
+        ab.tmux("new-session", "-d", "-s", "mc-tab4", "-c", str(w), "exec sh")
+        ab._spawn("mc-tab4", str(w), "codex", ["sleep", "300"], respawn=True,
+                  extra_env={**subscriptions.environment("codex", "personal"), "GREENLIGHT_SUBSCRIPTION": "personal"})
+        assert ab.session_home("mc-tab4", "codex") == str(logins / ".codex-two")
+        # launched as Codex under Personal, quit, and a plain `claude` in the shell it left: Work's, whatever Codex's marker says
+        ab.tmux("new-session", "-d", "-s", "mc-0a1b2c3d", "-c", str(w), "-e", f"CODEX_HOME={logins / '.codex-two'}",
+                "-e", "GREENLIGHT_SUBSCRIPTION=personal", "exec sleep 300")
+        record(logins / ".claude", "mc-0a1b2c3d", OLD, 1000)
+        assert ab.session_home("mc-0a1b2c3d", "claude") == str(logins / ".claude")
+        assert ab.session_home("mc-0a1b2c3d", "codex") == str(logins / ".codex-two")
+        record(logins / ".claude", "mc-tab4", OLD, 2500)
+        assert live("mc-tab4", "✳ Claude Code") == ("work", OLD)
+        ab.tmux("set-environment", "-t", "mc-tab4", "CODEX_HOME", "")  # Connect, to Work's
+        assert ab.session_home("mc-tab4", "codex") == str(logins / ".codex")
+        assert ade_common.claude_turn(str(w), login=ab._claude_home("mc-gone")) == (None, ""), "tmux can't say: nobody else's reply"
         record(logins / ".claude-two", "mc-tab2", NEW, 3000)
         greenlight.note_limit("claude", ["You've hit your limit"], session="mc-tab2")
         ab.tmux("set-environment", "-t", "mc-tab3", "CODEX_HOME", str(logins / ".codex-two"))

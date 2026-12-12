@@ -1230,7 +1230,7 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None):
         existing = session_subscription(s, strict=True)
         if existing and existing != marker:
             raise RuntimeError("Cannot revive a tab belonging to another subscription")
-        persist = [";", "set-environment", "-t", f"={s}", "GREENLIGHT_SUBSCRIPTION", marker] if marker else []
+        persist = [a for k, v in (extra_env or {}).items() for a in (";", "set-environment", "-t", f"={s}", k, v)] if marker else []
         tmux("respawn-pane", "-k", "-t", f"={s}:", "-c", path, *env_flags, shell_cmd, *persist)
         return
     tmux_args = ["new-session", "-d", "-s", s, "-c", path, *env_flags, shell_cmd]
@@ -1306,25 +1306,29 @@ def session_subscription(session, *, strict=False):
 
 
 def session_home(session, name):
-    """The directory of the login a session's agent runs under: the login it was launched with, else the directory its session
-    names (launch, or terminal.html's inLogin), else the login where Claude itself records this session. None: there is one
-    login, or nothing tells. Raises as tmux() does."""
+    """The directory of the login a session's agent runs under. A launched session: the login it was launched with, for good. A tab
+    of yours may have run several since, so there Claude's own newest record of the session says, else the directory the
+    session names (terminal.html's inLogin, revive). None: there is one login, or nothing tells. Raises as tmux() does."""
     if not session or name not in subscriptions.DIRECTORY or len(logins := subscriptions.directories(name)) < 2:
         return None
     env = dict(line.split("=", 1) for line in tmux("show-environment", "-t", session).splitlines() if "=" in line)
-    with contextlib.suppress(ValueError):  # a login since removed: its directory is still in the session
-        if sub := env.get("GREENLIGHT_SUBSCRIPTION"):
-            return subscriptions.directory(name, sub)
+    if LAUNCHED_RE.fullmatch(session) and subscriptions.DIRECTORY[name][1] in env:  # launched as this harness: the marker names no harness
+        with contextlib.suppress(ValueError):  # a login since removed: its directory is still in the session
+            if sub := env.get("GREENLIGHT_SUBSCRIPTION"):
+                return subscriptions.directory(name, sub)
+    elif name == "claude" and (seen := [(at, str(d)) for d in logins for at, s, _ in _claude_records(d / "sessions") if s == session]):
+        return max(seen)[1]
     if (location := env.get(subscriptions.DIRECTORY[name][1])) is not None:
         return location or str(Path.home() / f".{name}")
-    seen = [(at, str(d)) for d in logins for at, s, _ in _claude_records(d / "sessions") if s == session] if name == "claude" else []
-    return max(seen)[1] if seen else None
+    return None
 
 
 def _claude_home(session):
-    with contextlib.suppress(RuntimeError, subprocess.TimeoutExpired):
+    """session_home for a reader of replies; "" (no transcript at all) when tmux didn't answer, so no other login speaks for it."""
+    try:
         return session_home(session, "claude")
-    return None
+    except (RuntimeError, subprocess.TimeoutExpired):
+        return ""
 
 
 def _live(ps, pm, recs):
@@ -1336,6 +1340,7 @@ def _live(ps, pm, recs):
         if not kind or last_agent.cmd(p) not in last_agent.CMDS[kind]:
             continue
         try:
+            subscriptions.for_harness(kind)  # a broken list says nothing of whose login this is: raises, so _note_live keeps its record
             sub = session_subscription(s, strict=True)
             if not sub and (home := session_home(s, kind)):
                 sub = subscriptions.legacy_subscription(kind, home)
