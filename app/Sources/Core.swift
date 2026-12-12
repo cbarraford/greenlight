@@ -337,10 +337,15 @@ final class Core: ObservableObject {
         didSet {
             didChangeModelSlot(.chat, oldValue: oldValue, newValue: model, effort: effort, fallbacks: \.modelFallbacks)
             if harnessOf(model) != harnessOf(oldValue) {
-                expireApprovals(as: "expired_harness", save: false, only: { $0.approvals.contains(where: \.needsClaude) })  // exec ones run on any harness
+                if !isClaude {
+                    expireApprovals(as: "expired_harness", save: false, only: { card in
+                        card.approvals.contains { $0.needsClaude && $0.engine == nil }
+                    })
+                }
+                approvalsRev &+= 1  // the issuing provider may now be selected
                 msgs.append(Msg(.note, isClaude ? "Back to the Claude conversation." : "\(modelName) keeps its own conversation, separate from Claude's."))
                 context = 0; window = 0; run?.meterStale = true  // the meter was the other harness's: tokens only until this one reports
-                if run == nil { next() }
+                if run == nil && !hasPendingApproval { next() }
             }
         }
     }
@@ -852,6 +857,7 @@ final class Core: ObservableObject {
         let open = msgs.filter { $0.decided == nil && !$0.approvals.isEmpty && ($0.approvalsAt.map { now.timeIntervalSince($0) < Self.approvalTTL } ?? true) }
         let approvals: [[String: Any]] = open.map { m in
             ["id": m.id.uuidString, "ts": m.approvalsAt?.timeIntervalSince1970 ?? 0,
+             "switchTo": canApprove(m) ? "" : harnessDisplayName(m.approvals.first(where: \.runnable)?.engine ?? "claude"),
              "calls": m.approvals.map { ["tool": $0.tool, "what": String($0.what.prefix(4000)), "kind": $0.kind ?? "rule", "always": $0.always ?? []] }]
         }
         return ["pings": pings, "approvals": approvals, "busy": run != nil || clearing != 0, "claude": isClaude]
@@ -978,10 +984,19 @@ final class Core: ObservableObject {
         })
     }
 
-    /// Whether this reply's denied calls can be approved now: a rule one needs a Claude Chief, an exec one any.
+    /// Only the issuing provider can receive an approved call's output.
     func canApprove(_ m: Msg) -> Bool {
         let live = m.approvals.filter(\.runnable)
-        return !live.isEmpty && (isClaude || !live.contains(where: \.needsClaude))
+        return !live.isEmpty && live.allSatisfy { ($0.engine ?? "claude") == harnessOf(model) && (!$0.needsClaude || isClaude) }
+    }
+
+    private func acceptApproval(_ r: Run) {
+        guard let pending = r.pendingApproval else { return }
+        r.pendingApproval = nil
+        pending.card.decided = pending.decision
+        approvalsRev &+= 1
+        msgs.append(Msg(.you, r.question))
+        saveTranscript()
     }
 
     /// Approve & run: Greenlight runs each approved command exactly as shown and Chief's next turn gets the output; a rule
@@ -993,17 +1008,15 @@ final class Core: ObservableObject {
         let live = m.approvals.filter(\.runnable)
         let keep = always ? live.flatMap { $0.always ?? [] } : []
         active()
-        m.decided = keep.isEmpty ? "approved" : "always"
-        approvalsRev &+= 1
         let list = live.map { "`\($0.what)`" }.joined(separator: ", ")
         let shown = (keep.isEmpty ? "Approved: " : "Always allowed: ") + live.map(\.what).joined(separator: ", ")
-        msgs.append(Msg(.you, shown))
         let body = "(Greenlight, not typed by the user: they approved what your last turn was denied: \(list). An approved command "
             + "Greenlight has already run for you, its output below; any other approved call is allowed for this turn only: make it now as it was. "
             + "Then carry on with what they asked.)"
         let flags = " --approve " + shellQuote(live.map(\.id).joined(separator: ",")) + (keep.isEmpty ? "" : " --always")
         let onChat = sameHost(h, chatHost)
         let r = Run(shown, on: h)
+        r.pendingApproval = (m, keep.isEmpty ? "approved" : "always")
         if !onChat { r.meterStale = true }
         start(r, chatSend(on: h, scoped: onChat) + flags, tellDone: onChat, stdin: onChat && voice.on ? voiceNote + body : body)
     }
@@ -1554,13 +1567,14 @@ final class Core: ObservableObject {
             r.plan = n > 0 ? Plan(done: k, total: n, title: t, eta: j["eta"] as? Double, at: Date()) : nil
             if !r.stopping { voice.status(byline(r, now: Date(), lead: true)) }
             if n > 0 { log(.chief, name, .status, "plan: \(k) of \(n) done" + (t.isEmpty ? "" : " · \(t)")) }
+        case "approval_accepted": acceptApproval(r)
         case "approval":
             for i in j["items"] as? [[String: Any]] ?? [] {
                 guard let id = i["id"] as? String, id.range(of: "^[0-9a-f]{12}$", options: .regularExpression) != nil else { continue }  // one chat.py made: it reaches a shell
                 let kind = (i["kind"] as? String).flatMap { ["exec", "rule", "blocked"].contains($0) ? $0 : nil } ?? "rule"
                 let always = (i["always"] as? [String] ?? []).filter { $0.hasPrefix("Bash(") && $0.hasSuffix(")") && $0.count <= 4000 }
                 r.approvals.append(Approval(id: id, tool: i["tool"] as? String ?? "tool", what: i["what"] as? String ?? "", kind: kind,
-                                            always: kind == "exec" && !always.isEmpty ? always : nil))
+                                            always: kind == "exec" && !always.isEmpty ? always : nil, engine: j["engine"] as? String ?? harnessOf(r.model)))
             }
             log(.chief, name, .status, "denied, waiting for your approval: " + r.approvals.map { "\($0.tool)(\($0.what))" }.joined(separator: ", "))
         case "think": log(.chief, name, .think, j["delta"] as? String ?? "")
@@ -1626,9 +1640,12 @@ final class Core: ObservableObject {
         m.approvals = r.stopping ? [] : r.approvals
         if !m.approvals.isEmpty {
             if !m.approvals.contains(where: \.runnable) { m.decided = "blocked" }  // nothing to approve: it doesn't hold the queue
-            else if canApprove(m) { m.approvalsAt = Date(); approvalsRev &+= 1 } else { m.decided = "expired_harness" }
+            else { m.approvalsAt = Date(); approvalsRev &+= 1 }
         }
-        expireApprovals(as: "expired_replaced", save: false, only: { sameHost($0.host ?? chatHost, r.runHost) })  // chat.py keeps the last turn's only per host
+        if ok { acceptApproval(r) }  // older backends only signal acceptance through a successful turn
+        if r.pendingApproval == nil {
+            expireApprovals(as: "expired_replaced", save: false, only: { sameHost($0.host ?? chatHost, r.runHost) })
+        }
         m.failed = !ok
         if drawsCanvas(r, ok: ok, voiceOn: voice.on), let call = canvasCall(st) { canvas.draw(call.f, call.arg); m.canvas = true }  // a typed reply's canvas (#208); voice mode has its stage
         msgs.append(m)

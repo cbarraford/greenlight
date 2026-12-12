@@ -3608,7 +3608,20 @@ def test_chief_provider_denial_turn(engine, tmp_path, monkeypatch):
     assert not any(e["e"] == "step_done" and "approved-once" in e["out"] for e in events)
     chat.turn("approved", engine, None, approve_ids=ids, always=True)
     assert not events[-1]["ok"] and "Approve once" in events[-1]["text"]
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    import greenlight
+    monkeypatch.setattr(greenlight, "STATE", tmp_path)
+    usage = tmp_path / "usage.json"
+    now = int(time.time())
+    usage.write_text(json.dumps({"p": {engine: {"id": engine, "state": "ok", "at": now,
+                                  "windows": [{"label": "Week", "pct": 100, "resets": now + 3600}]}}}))
+    events.clear()
+    chat.turn("approved", engine, None, approve_ids=ids, fallbacks=["claude"])
+    assert len(events) == 1 and not events[0]["ok"] and "usage limit" in events[0]["text"]
+    assert ids[0] in chat._load_approvals()
+    usage.unlink()
     chat.turn("approved", engine, None, approve_ids=ids)
+    assert events[1]["e"] == "approval_accepted"
     assert any(e["e"] == "step_done" and e["out"] == "approved-once" for e in events)
     assert not chat.chief_perms.load_always()
     chat.turn("approved", engine, None, approve_ids=ids)
@@ -3667,4 +3680,61 @@ def test_agy_summary_cannot_restore_a_blocked_command(tmp_path, monkeypatch):
         {"action": "command"}, {"action": "command", "command": "ls"}]}})
     cards = chat.save_denials(norm.denials, engine="agy")
     assert len(cards) == 1 and cards[0]["kind"] == "blocked"
+    assert not chat._load_approvals()
+
+
+@pytest.mark.parametrize("case", ["single", "cwd", "multiple", "conflict", "explicit_conflict", "output", "two_denials", "silent_success", "completed_first", "live_done", "no_denial"])
+def test_agy_empty_failed_command_summary(tmp_path, monkeypatch, case):
+    _isolate_approvals(tmp_path, monkeypatch)
+    norm = Norm()
+    cmd = "printf " + "x" * 300
+    for index in range(2 if case == "multiple" else 1):
+        step = {"step_index": index, "step_type": "tool", "tool_name": "run_command"}
+        args = {"CommandLine": cmd + str(index)}
+        if case == "cwd":
+            args["Cwd"] = "/other"
+        norm.agy({"event": "step_update", "step_update": {**step, "state": "ACTIVE", "tool_info": {"parameters": args}}})
+        info = {"output": "exited with code 1" if case == "output" else ""}
+        if case == "explicit_conflict":
+            info["error"] = {"message": "permission check failed for unsandboxed command"}
+        if case in ("conflict", "explicit_conflict"):
+            info["parameters"] = {"CommandLine": "printf different"}
+        if case == "completed_first":
+            norm.agy({"event": "step_update", "step_update": {**step, "state": "DONE", "tool_info": {"output": "exited with code 0"}}})
+        if case in ("live_done", "no_denial"):
+            info = {"parameters": args}
+        state = "DONE" if case in ("silent_success", "live_done", "no_denial") else "ERROR"
+        norm.agy({"event": "step_update", "step_update": {**step, "state": state, "tool_info": info}})
+    denied = [{"action": "command", "display_name": "Bash"}] * (2 if case == "two_denials" else 1)
+    if case == "no_denial":
+        norm.agy({"event": "result", "result": {"status": "SUCCESS"}})
+        assert not norm.denials
+        return
+    norm.agy({"event": "result", "result": {"status": "SUCCESS", "denied_actions": denied}})
+    cards = chat.save_denials(norm.denials, engine="agy")
+    if case in ("single", "live_done"):
+        assert cards[0]["kind"] == "exec" and cards[0]["what"] == cmd + "0"
+    else:
+        assert cards and all(card["kind"] == "blocked" for card in cards)
+        assert not chat._load_approvals()
+
+
+@pytest.mark.parametrize("case", ["bad_index", "completed", "step_cwd", "summary_cwd"])
+def test_agy_conflicting_denial_inputs_stay_blocked(tmp_path, monkeypatch, case):
+    _isolate_approvals(tmp_path, monkeypatch)
+    norm = Norm()
+    step = {"step_index": [] if case == "bad_index" else 2, "step_type": "tool", "tool_name": "run_command"}
+    params = {"CommandLine": "printf test"}
+    if case == "step_cwd":
+        params["Cwd"] = "/other"
+    for state in (["ACTIVE", "DONE"] if case == "completed" else ["ACTIVE"]):
+        norm.agy({"event": "step_update", "step_update": {**step, "state": state, "tool_info": {"parameters": params}}})
+    info = {} if case == "step_cwd" else {"error": {"message": "permission check failed for unsandboxed command"}}
+    norm.agy({"event": "step_update", "step_update": {**step, "state": "ERROR", "tool_info": info}})
+    summary = {"action": "command", "command": "printf test"}
+    if case == "summary_cwd":
+        summary["Cwd"] = "/other"
+    norm.agy({"event": "result", "result": {"status": "SUCCESS", "denied_actions": [summary]}})
+    cards = chat.save_denials(norm.denials, engine="agy")
+    assert cards and all(c["kind"] == "blocked" for c in cards)
     assert not chat._load_approvals()

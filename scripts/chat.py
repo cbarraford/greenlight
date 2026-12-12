@@ -1749,6 +1749,10 @@ def _check_turn_ready_unlocked(path, model, approve_ids):
         pass
     if pid_matches(pid_record()):
         return None, "Another message is still running in this chat."
+    if approve_ids:
+        engine, selected = harness.route(model)
+        if harness.is_capped(engine, selected):
+            return None, f"{engine} is at its usage limit. Nothing ran. Retry this approval after the limit resets."
     birth = auto.process_start(os.getpid())
     if not birth:
         return None, "This chat could not verify its process identity; retry this message."
@@ -1795,6 +1799,8 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
         SCOPE_TURN_TOKEN = token
     terminal = None
     try:
+        if approve_ids:
+            emit(e="approval_accepted")
         TURN["done"] = done  # send --done: the buttons pressed since the last turn (done_note)
         TURN["allow"] = tuple(allow)  # send --approve: the calls the user approved, allowed for this turn only
         TURN["fallbacks"] = fallbacks
@@ -1840,7 +1846,7 @@ def _finalize_turn_unlocked(terminal, owned, had_stale, reserved_gen, delivery, 
                  if owned and pending_denials is not None and scope_current_unlocked() and generation_unlocked() == reserved_gen else [])
         try:
             if items:
-                emit(e="approval", items=items)
+                emit(e="approval", engine=TURN.get("harness", "claude"), items=items)
             emit(**terminal)
         except BaseException:
             if stale_rearm and not os.path.exists(delivery):

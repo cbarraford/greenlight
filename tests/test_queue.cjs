@@ -248,7 +248,29 @@ test("claude: false disables Approve & run with a note while keeping Deny enable
   assert.deepEqual((await posts(page, "approve")).map(m => m.id), [safeId]);
 });
 
-test("#292: an exec call runs on any harness; Always allow posts always; a blocked-only call is dismissed, never approved", async page => {
+test("exec waits for its issuer and returns after a rejected approval", async page => {
+  const card = {id: "issued", switchTo: "", calls: [{tool: "Bash", kind: "exec", what: "printf test"}]};
+  const snapshot = {pings: [], approvals: [card], busy: false, claude: false};
+  await page.evaluate(d => window.mc.decisions(d), {...snapshot, approvals: [{...card, switchTo: "Antigravity"}]});
+  await open(page);
+  const approve = "#dq .dqsel .dqa .btn[data-i='0']";
+  assert.equal(await page.isDisabled(approve), true);
+  assert.match(await page.textContent("#dq .dqsel"), /Switch Chief to Antigravity/);
+  await page.keyboard.press("1");
+  assert.deepEqual(await posts(page, "approve"), []);
+  await page.evaluate(d => window.mc.decisions(d), snapshot);
+  await page.click(approve);
+  if (!(await posts(page, "approve")).length) await page.click(approve);
+  assert.deepEqual((await posts(page, "approve")).map(m => m.id), ["issued"]);
+  await page.evaluate(d => window.mc.decisions(d), {...snapshot, busy: true});
+  assert.equal(await page.isDisabled(approve), true);
+  await page.evaluate(d => window.mc.decisions(d), snapshot);
+  assert.equal(await page.isEnabled(approve), true);
+  await page.evaluate(d => window.mc.decisions(d), {...snapshot, approvals: []});
+  assert.equal(await page.$("#dq .dqrow[data-key='a:issued']"), null);
+});
+
+test("#292: an exec call without a provider restriction stays enabled; Always allow posts always; a blocked-only call is dismissed, never approved", async page => {
   const id = "33333333-4444-5555-6666-777777777777", bid = "44444444-5555-6666-7777-888888888888";
   await page.evaluate(([id, bid]) => window.mc.decisions({busy: false, claude: false, pings: [], approvals: [
     {id, ts: 1, calls: [{tool: "Bash", kind: "exec", what: "gh pr view 1 --json a,b | head", always: ["Bash(gh pr view:*)"]}]},
