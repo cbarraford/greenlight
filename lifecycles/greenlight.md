@@ -29,6 +29,7 @@ Options: `automerge`
 - When fixing a bug that slipped past earlier verification, add a matching trigger to `## Checklist` so that class of bug is caught upstream from then on.
 
 ## Checklist
+- Center and Basement next actions: Tab to each failed CI retry and press Enter twice. Check one request and focus through loading and a second error. In Center, return passing page facts with a new pipeline URL before the matching retry ticket and key. View CI must follow Pipeline and no fix may launch, including after Back.
 
 - `app/Sources/Settings*.swift` (custom choices): Check the rendered accessibility role and invoke the default press action in the Swift suite. Coordinate clicks alone miss a button whose label survived but whose action disappeared.
 

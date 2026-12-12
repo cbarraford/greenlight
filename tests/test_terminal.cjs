@@ -88,10 +88,19 @@ test("failed CI: delayed facts and suggestions leave the workspace usable, retry
     term.suggest({name:"sidebar", key:"old", prompt:"Previous state"});
   });
   assert.ok(await page.$("#card .df:focus"));
-  await page.getByText("Retry preparing fix prompt").click();
+  await page.focus("#card .goal");
+  await page.keyboard.press("Tab");
+  assert.ok(await page.$("#card .nx:focus"));
+  await page.keyboard.press("Enter");
+  assert.ok(await page.$("#card .nx:focus[aria-disabled=true]"));
+  await page.keyboard.press("Enter");
   assert.equal((await posts(page, "suggest")).length, 2);
+  await page.keyboard.press("Tab");
+  assert.ok(await page.$("#card .acts button:first-child:focus"));
+  await page.keyboard.press("Shift+Tab");
   for (const reply of [{error:"Timeout"}, {prompt:""}, {prompt:"   "}, {prompt:7}, {key:null, prompt:"Missing key"}]) {
     await page.evaluate(r => term.suggest({name:"sidebar", key:"ci", ...r}), reply);
+    assert.ok(await page.$("#card .nx:focus"));
     await page.getByText("Retry preparing fix prompt").click();
   }
   const n = (await posts(page, "in")).length;

@@ -84,6 +84,81 @@ test("failed CI: late link keeps hover focus, empty and stale replies allow retr
   assert.deepEqual(await posts(page, "run"), []);
 });
 
+test("failed CI: keyboard retry keeps focus and current facts supersede a matching ticket", async page => {
+  await page.evaluate(s => mc.update(s), failedSnapshot());
+  await page.click(".cell[data-name='plan-a']");
+  const req = (await posts(page, "page")).at(-1).req;
+  const error = ticket => page.evaluate(t => mc.suggest({name:"plan-a", key:"ci", error:"Timeout"}, t), ticket);
+  await error("");
+  await page.focus("#ci-link");
+  await page.keyboard.press("Shift+Tab");
+  assert.ok(await page.$("#wp-next:focus"));
+  await page.keyboard.press("Enter");
+  assert.ok(await page.$("#wp-next:focus[aria-disabled=true]"));
+  await page.keyboard.press("Enter");
+  assert.equal((await posts(page, "suggest")).length, 2);
+  await error((await posts(page, "suggest")).at(-1).retry);
+  assert.ok(await page.$("#wp-next:focus"));
+  await page.keyboard.press("Enter");
+  const retry = (await posts(page, "suggest")).at(-1).retry;
+  assert.ok(retry);
+  await page.evaluate(req => mc.page({name:"plan-a", req, facts:{history:[], mr_live:{
+    pipeline:"success", pipeline_url:"https://ci.example/new", jobs:[{name:"lint", status:"success"}]}}}), req);
+  assert.equal(await page.getAttribute("#ci-link", "href"), "https://ci.example/new");
+  assert.equal(await page.$("#wp-next"), null);
+  assert.ok(await page.$("#ci-link:focus"));
+  assert.equal(await page.textContent(".rail li:first-child b"), "CI green");
+  await page.evaluate(t => mc.suggest({name:"plan-a", key:"ci", prompt:"Fix lint."}, t), retry);
+  assert.deepEqual(await posts(page, "run"), []);
+});
+
+test("failed CI: passing checks retire configured fixes across Back until the head changes", async page => {
+  const snap = failedSnapshot(), p = snap.pucks[0];
+  p.moves = [{kind:"ci", prompt:"Run repo checks."}];
+  await page.evaluate(s => mc.update(s), snap);
+  await page.click(".cell[data-name='plan-a']");
+  const req = (await posts(page, "page")).at(-1).req;
+  await page.evaluate(req => mc.page({name:"plan-a", req, facts:{history:[], mr_live:{
+    jobs:[{name:"lint", status:"success"}], pipeline_url:"https://ci.example/new"}}}), req);
+  assert.equal(await page.$("#bar button:has-text('Fix CI')"), null);
+  await page.evaluate(req => mc.page({name:"plan-a", req, facts:{history:[], mr_live:{
+    pipeline_url:"https://ci.example/latest"}}}), req);
+  p.suggest_key = "changed-goal";
+  await page.evaluate(s => mc.update(s), snap);
+  assert.equal(await page.$("#bar button:has-text('Fix CI')"), null);
+  await page.click("#bar .back");
+  await page.hover(".cell[data-name='plan-a']");
+  await page.waitForSelector("#hcard");
+  assert.equal(await page.$("#hcard .nx, #hcard .mv"), null);
+  assert.match(await page.textContent("#hcard .hts"), /CIPassed/);
+  assert.equal(await page.getAttribute("#ci-link", "href"), "https://ci.example/latest");
+  p.mr.sha = "new";
+  await page.evaluate(s => mc.update(s), snap);
+  await page.click(".cell[data-name='plan-a']");
+  assert.equal(await page.locator('a[href="https://ci.example/latest"]').count(), 0);
+  const fresh = (await posts(page, "page")).at(-1).req;
+  await page.evaluate(req => mc.page({name:"plan-a", req, facts:{history:[], mr_live:{
+    jobs:[{name:"lint", status:"pending"}]}}}), fresh);
+  await page.click("#bar button:has-text('Fix CI')");
+  assert.equal((await posts(page, "run")).at(-1).prompt, "Run repo checks.");
+});
+
+test("failed CI: passing facts retire only the CI move during other steps", async page => {
+  const snap = failedSnapshot(), p = snap.pucks[0];
+  p.step = "threads";
+  p.moves = [{kind:"ci", prompt:"Fix lint."}, {kind:"threads", n:1, prompt:"Resolve feedback."}];
+  await page.evaluate(s => mc.update(s), snap);
+  await page.click(".cell[data-name='plan-a']");
+  const req = (await posts(page, "page")).at(-1).req;
+  assert.ok(await page.$("#bar button:has-text('Fix CI')"));
+  for (const mr_live of [{pipeline:"success"}, {jobs:[{name:"optional", status:"failed"}]}]) {
+    await page.evaluate(({req, mr_live}) => mc.page({name:"plan-a", req, facts:{history:[], mr_live}}), {req, mr_live});
+    assert.equal(await page.$("#bar button:has-text('Fix CI')"), null);
+  }
+  await page.click("#bar button:has-text('thread')");
+  assert.deepEqual((await posts(page, "run")).map(x => x.prompt), ["Resolve feedback."]);
+});
+
 test("failed CI: switching workspaces leaves late facts and a superseded retry behind", async page => {
   const snap = failedSnapshot();
   await page.evaluate(s => mc.update(s), snap);
