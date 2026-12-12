@@ -1057,19 +1057,55 @@ def test_quota_holds_schedule_the_first_known_reset(recovery, monkeypatch):
     assert not launches and not ws_state.load(row["card"])["dispatches"]
 
 
+@pytest.mark.parametrize("reason", ["permission denied", "invalid agent", "rejected", "usage limit", "login expired"])
+def test_confirmed_refusal_clears_pending_without_copying_adapter_text(recovery, monkeypatch, reason):
+    row, launches, tick = recovery
+
+    def refuse(agent, *args, **kw):
+        launches.append(agent)
+        raise RuntimeError(f"orca agent launch: {reason} private-launch-path")
+
+    monkeypatch.setattr(orchestrate, "launch", refuse)
+    result = tick()
+    card = ws_state.load(row["card"])
+    assert launches and "dispatch failed" in result[0]
+    assert not card["dispatches"] and card["failed_approaches"]
+    assert "private-launch-path" not in json.dumps([result, card])
+
+
+def test_quota_fallback_recheck_keeps_private_path_out_of_card(recovery, monkeypatch):
+    row, launches, tick = recovery
+
+    def unavailable(*args, **kw):
+        raise TimeoutError("private-recheck-path")
+
+    def limited(agent, *args, **kw):
+        launches.append(agent)
+        monkeypatch.setattr(orchestrate, "live_worktree", unavailable)
+        raise RuntimeError("usage limit reached")
+
+    monkeypatch.setattr(orchestrate, "launch", limited)
+    result = tick()
+    card = ws_state.load(row["card"])
+    assert launches == ["claude"] and "could not recheck workspace" in result[0]
+    assert not card["dispatches"] and "private-recheck-path" not in json.dumps([result, card])
+
+
 def test_ambiguous_launch_stays_pending_and_never_falls_through(recovery, monkeypatch):
     row, launches, tick = recovery
     monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
 
     def timeout(a, *args, **kw):
         launches.append(a)
-        raise TimeoutError("orca agent launch: timed out")
+        raise TimeoutError("orca agent launch: timed out in private-launch-path")
 
     monkeypatch.setattr(orchestrate, "launch", timeout)
-    assert "dispatch failed" in tick()[0]
+    result = tick()
+    assert "dispatch failed" in result[0]
     assert launches == ["claude"]
     assert microtick.next_due() == time.time() + 120
     card = ws_state.load(row["card"])
+    assert "private-launch-path" not in json.dumps([result, card])
     assert card["dispatches"][0]["pending"] and "fs_recovery" not in card
     assert "may still be starting" in tick(30)[0]
     tick()

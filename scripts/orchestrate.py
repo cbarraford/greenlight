@@ -935,7 +935,7 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
     order, held_back = guardrails.split_throttled(order, OPTS.get("quota_throttle_pct"), r["next"].get("step"))
     if not order:
         return None, "rejected: quota throttle: " + ", ".join(f"{a} over its {w} threshold" for a, _, w in held_back)
-    handoff, err = why_handoff, ""
+    handoff = why_handoff
     for i, (a, model) in enumerate(order):
         if i:
             try:
@@ -981,7 +981,7 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
                         if any(x.get("state") in ("working", "waiting") for x in w.get("agents") or []):
                             return None, "rejected: newly linked workspace active before quota fallback"
             except Exception as e:
-                return None, f"rejected: could not recheck workspace before quota fallback: {str(e)[:100]}"
+                return None, f"rejected: could not recheck workspace before quota fallback: {type(e).__name__}"
         fs = fullsend.route() if fullsend.is_member(r) else None
         try:
             prompt = brief(r, card, handoff)
@@ -1004,14 +1004,16 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
             err = str(e)[:300] or type(e).__name__
             failure = str(e).removeprefix("orca agent launch: ")
             if not _launch_rejected(err):
-                return None, err
+                return None, "launch unconfirmed, waiting for the next scan"
             why_fail = harness.fallback_reason(failure)
             if why_fail == "rate_limit":
                 harness.record_limit(harness.canonical(a), failure, model=model)
                 order[i + 1:], _ = harness.split_capped(order[i + 1:])
             fs_pair = fs is not None and (a, model) == fs[:2]  # the full-send model failing to launch: the routed agents still can
             if i == len(order) - 1 or (why_fail not in ("rate_limit", "auth") and not fs_pair):
-                return None, err
+                # Keep the original text for quota detection above. Only fixed reasons reach cards and tick output.
+                return None, {"rate_limit": "usage limit reached", "auth": "rejected: login expired"}.get(
+                    why_fail or "", "rejected: agent launch refused")
             harness.emit_fallback(a, order[i + 1][0], order[i + 1][1], why_fail or "unavailable")
             note = "hit an auth error" if why_fail == "auth" else "hit its usage limit" if why_fail else "failed to launch"
             try:
@@ -1026,7 +1028,7 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
             diag.event("guard", guard="routing", did="launch", harness=a, model=guardrails.model_token(model),
                        **guardrails.step_fields(r["next"].get("step")))
         return a, ""
-    return None, err
+    return None, "rejected: no launch candidate"
 
 
 def held(r, goal=None):
@@ -3117,10 +3119,10 @@ def _retry_job(r, cmd):
     except Exception as e:  # noqa: BLE001 - track each job even if its sibling was refused
         cls = getattr(e, "_gl_class", None)
         if isinstance(e, greenlight.SlotBusy) or cls in ("busy", "missing"):
-            return "unsent", str(e)[:120]
+            return "unsent", "request not sent"
         if isinstance(e, (OSError, subprocess.TimeoutExpired)) or cls in ("network", "timeout"):
-            return "unknown", str(e)[:120]
-        return "rejected", str(e)[:120]
+            return "unknown", "request outcome unknown"
+        return "rejected", "retry rejected"
     return "accepted", ""
 
 

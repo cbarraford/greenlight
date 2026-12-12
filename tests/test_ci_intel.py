@@ -3,7 +3,7 @@ if __name__ != "__main__":
     import pytest
     pytest.skip("standalone test script; CI runs it in its own process", allow_module_level=True)
 import tempfile; os.environ.update(GREENLIGHT_HOME=tempfile.mkdtemp(), GREENLIGHT_ME="octo", GREENLIGHT_MEMORY=tempfile.mkdtemp())  # never the real ~/.greenlight
-import contextlib, copy, io, json, pathlib, time
+import contextlib, copy, io, json, pathlib, subprocess, time
 from unittest import mock
 from unittest import TestCase
 import ci_intel, ws_state
@@ -444,6 +444,34 @@ def assert_confirmation_wait(workspace, plan, jid, status):
 
 
 # All job IDs and commit prefixes below come from the synthetic row() and FakeRun fixtures.
+# Tick output must not echo command arguments or stderr, even when the write may have landed.
+marker = "private-command-marker"
+for kind, status, reason in (
+    ("busy", "unsent", "request not sent"),
+    ("network", "unknown", "request outcome unknown"),
+    ("other", "rejected", "retry rejected"),
+    ("argv", "unknown", "request outcome unknown"),
+):
+    reset()
+    name = f"private-{kind}"
+    workspace = row(name)
+    ci_intel.phase([workspace], run=FakeRun({"101": OOM}))
+    plan = ci_intel.gate(workspace, {})
+    error = (subprocess.TimeoutExpired(["glab", marker], 60) if kind == "argv" else
+             greenlight._cmd_error(marker, msg_class=kind, err=marker))
+    with mock.patch.object(greenlight, "run", side_effect=error):
+        result = orchestrate._act_ci_retry(workspace, name, plan)
+    card = ws_state.load(name)
+    assert marker not in json.dumps([result, card]), kind
+    assert result == [f"FAILED CI retry of unit on {name}: {reason}"]
+    assert card["ci_receipts"]["101"]["status"] == status
+    if status == "unknown":
+        assert_confirmation_wait(workspace, plan, "101", status)
+    elif status == "unsent":
+        assert not card["ci_retries"] and ci_intel.gate(workspace, card)["do"] == "ci_retry"
+    else:
+        assert card["ci_retries"] == {"a1b2c3d4e5f6:unit": 1} and ci_intel.gate(workspace, card) is None
+
 # No slot means the write never ran. A timeout is ambiguous, so retain the allowance and re-read before acting.
 reset()
 busy = row("busy", jobs=[{"name": "unit", "id": 71}])

@@ -32,6 +32,8 @@ Options: `automerge`
 
 - `app/Sources/Settings*.swift` (custom choices): Check the rendered accessibility role and invoke the default press action in the Swift suite. Coordinate clicks alone miss a button whose label survived but whose action disappeared.
 
+- For Full send launch and CI retry failures in `scripts/orchestrate.py`, put synthetic markers in confirmed refusals, launch timeouts, forge stderr and timed-out argv. Check tick output and saved cards for the markers. Only unsent writes get a refund, and ambiguous launches stay pending.
+
 - Full send verifier routing in `scripts/fullsend.py`, `scripts/orchestrate.py`, `scripts/dash.py` or `scripts/prompt_store.py` must exclude the same model across effort levels, harness prefixes and aliases. Exercise automatic dispatch, saved Verify and Basement moves. With only that model configured, run several ticks and check for one actionable question and no launch. Add another model and confirm verification resumes.
 
 - `tests/test_uitest.py` (injecting or changing a dashboard puck): Hold the incoming stream revision steady on single and merged feeds. Check the open picker turns into the trust sheet immediately and no answer is sent. Inspect the light and dark trust sheet and queue screenshots from mini. If a later check fails, the native log lists each path under `trust screenshot`.
