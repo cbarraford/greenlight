@@ -442,6 +442,7 @@ def assert_confirmation_wait(workspace, plan, jid, status):
     assert ws_state.load(name)["ci_retries"] == card["ci_retries"]
 
 
+# All job IDs and commit prefixes below come from the synthetic row() and FakeRun fixtures.
 # No slot means the write never ran. A timeout is ambiguous, so retain the allowance and re-read before acting.
 reset()
 busy = row("busy", jobs=[{"name": "unit", "id": 71}])
@@ -495,6 +496,38 @@ for error in (SystemExit(), TimeoutError()):
     assert [a.args[0][3] for a in send.call_args_list] == ["74", "75", "75"]
     assert ws_state.load(interrupted)["ci_retries"] == {"a1b2c3d4e5f6:unit": 1}
     assert_confirmation_wait(split, original_plan, "74", "reserved" if isinstance(error, SystemExit) else "unknown")
+
+# A crash in the middle of a retry leaves three different outcomes on disk. Recover from the saved card
+# with a new scan and a different job order, just as a restarted worker would.
+reset()
+batch = [{"name": f"unit {i}/3", "id": 80 + i} for i in range(1, 4)]
+middle = row("middle", jobs=batch)
+ci_intel.phase([middle], run=FakeRun({str(j["id"]): OOM for j in batch}))
+before_crash = ci_intel.gate(middle, {})
+with mock.patch.object(greenlight, "run", side_effect=["ok", SystemExit()]) as send:
+    try:
+        orchestrate._act_ci_retry(middle, "middle", before_crash)
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("the worker should have stopped at the second write")
+    assert [call.args[0][3] for call in send.call_args_list] == ["81", "82"]
+saved = ws_state.load("middle")
+assert {k: v["status"] for k, v in saved["ci_receipts"].items()} == {
+    "81": "accepted", "82": "reserved", "83": "queued",
+}
+rescan = row("middle", jobs=list(reversed(batch)))
+ci_intel.phase([rescan], run=FakeRun({str(j["id"]): OOM for j in batch}))
+remaining = ci_intel.gate(rescan, saved)
+assert [j["id"] for j in remaining["jobs"]] == [83]
+with mock.patch.object(greenlight, "run", return_value="ok") as send:
+    orchestrate._act_ci_retry(rescan, "middle", remaining)
+    send.assert_called_once_with(["glab", "ci", "retry", "83", "-R", "octo/app"], timeout=60)
+recovered = ws_state.load("middle")
+assert sorted(recovered["ci_rerun"]) == ["81", "83"]
+assert recovered["ci_retries"] == saved["ci_retries"] and list(recovered["ci_retries"].values()) == [1]
+assert_confirmation_wait(rescan, before_crash, "82", "reserved")
+
 # unretryable job (no forge id/url) falls back to None (agent dispatch) instead of deadlocking
 no_id = row("noid", jobs=[{"name": "unit", "stage": "test", "url": "https://example.test/x"}])
 no_id["_ci"] = {"jobs": [{"name": "unit", "stage": "test", "url": "https://example.test/x", "sig": "s1", "kind": "infra", "infra": "oom", "outage": None}], "sha": "aaaaaaaaaaaa"}
