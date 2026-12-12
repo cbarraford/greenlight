@@ -3884,7 +3884,13 @@ def _full_send_fields(r, members=None):
 def fullsend_op(op, arg):
     """Hand a workspace to Chief (on) or give it back (off). Joining turns Steward on; leaving restores it as it was."""
     key, row = ws_state.resolve_card_key(arg)
-    row = row or {}
+    # A rejoin must read the previous Steward setting only after the last leave has restored it.
+    # Use the resolved card so an MR ref and a workspace name share the same lock.
+    with fullsend._lock(f"fullsend-toggle-{hashlib.sha256(key.encode()).hexdigest()[:16]}.lock"):
+        return _toggle_fullsend(op, arg, key, row or {})
+
+
+def _toggle_fullsend(op, arg, key, row):
     name, path = row.get("name") or arg, row.get("path") or ""
     if op == "on" and not path:  # never pre-authorise a name: a workspace made later under it would inherit the merge
         return {"ok": False, "error": f"{arg}: no such workspace in the last scan"}

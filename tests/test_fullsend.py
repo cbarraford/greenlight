@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import pytest
@@ -123,6 +125,42 @@ def test_dash_op_on_off_restores_steward_and_logs(gl_home: Path, tmp_path: Path,
     dash.fullsend_op("on", "ws-7")
     assert dash.fullsend_op("off", "ws-7")["steward"] is True
     assert dash.fullsend_op("bogus", "ws-7").get("error")
+
+
+def test_rejoin_waits_for_prior_steward_restore(gl_home, tmp_path, monkeypatch):
+    row = _row(str(tmp_path))
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    ws_state.observe(row)
+    assert dash.fullsend_op("on", row["card"])["steward"]
+    generation = fullsend.generation(row)
+    restoring, resume, joining = Event(), Event(), Event()
+    original = dash.steward_op
+
+    def delayed_restore(op, key):
+        restoring.set()
+        assert resume.wait(5)
+        return original(op, key)
+
+    def rejoin():
+        joining.set()
+        return dash.fullsend_op("on", "#7")  # same card through another spelling
+
+    monkeypatch.setattr(dash, "steward_op", delayed_restore)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        leave = pool.submit(dash.fullsend_op, "off", row["card"])
+        try:
+            assert restoring.wait(5)
+            join = pool.submit(rejoin)
+            assert joining.wait(5)
+            with pytest.raises(TimeoutError):
+                join.result(timeout=0.15)
+        finally:
+            resume.set()
+        assert not leave.result(timeout=5)["steward"]
+        assert join.result(timeout=5)["steward"]
+    assert fullsend.generation(row) and fullsend.generation(row) != generation
+    assert ws_state.load(row["card"])["steward"]
+    assert not dash.fullsend_op("off", row["card"])["steward"]
 
 
 @pytest.mark.parametrize("resume", ["on", "scan"])
