@@ -39,7 +39,11 @@ class Pane:
         self.client = PtyClient(cmd, EDITOR=editor)
         try:
             fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-            self.out = self.client.read(5, until=b"$ ")
+            # On reattach tmux can redraw the trailing prompt space by advancing the cursor.
+            self.out = self.client.read(5, until=b"$" if sock else b"$ ")
+            if sock:
+                assert self.fmt("#{cursor_x}") == "2"
+                assert self.tmux("capture-pane", "-p", "-t", "s1").splitlines()[-1] == "$"
         except BaseException:
             self.close()
             raise
