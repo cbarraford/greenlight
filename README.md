@@ -391,6 +391,8 @@ GitHub Actions runs hosted Swift checks for changes under `app/` or `scripts/`. 
 
 Run `make perf` for synthetic timings, operation counts and memory checks. See the [performance scorecard](docs/performance.md) for fixtures, results and measurement limits.
 
+See [workspace parity checks](docs/HARNESS_PARITY.md) for the offline harness matrix and opt-in local, SSH and connector smoke tests.
+
 `make test` runs all of these plus a Swift typecheck; `make help` lists the other targets (build, report, sync, dev-status).
 
 ```bash
