@@ -229,11 +229,13 @@ def settle(r, text, via):
                 microtick.enqueue(row["path"], "auto_answer" if via == "auto" else "answer", blocking=False)
 
 
-def chat_reply_target(message, recs, chat=None):
+def chat_reply_target(message, recs=None, chat=None):
     """Find the exact open chat card named by a reply, including repeated wording."""
     match = re.search(r'(?m)^\(Replying to your chat question #(\d{1,5})(?:@([0-9a-f]+-[0-9a-f]+))?: "', message)
     if not match:
         return None
+    if recs is None:
+        recs = load()
     waiting = [r for r in recs if r["via"] == "chat" and is_open(r) and r.get("chat") == chat]
     candidates = [(r, message[match.start() + len(head):].strip()) for r in waiting
                   if message.startswith(head := f'{match[0]}{r["question"]}")\n', match.start())
