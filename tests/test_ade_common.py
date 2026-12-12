@@ -1230,3 +1230,15 @@ def test_trust_prompt_surfaces_across_state_board_waiting_action_basement_and_li
     assert empty_life["pile"] == "yours" and "trust prompt" in empty_life["why"]
     assert empty_life["do"] == "Your agent is stopped on a trust prompt until you answer it."
     assert empty_life["suggestion"]["label"] == "Answer trust prompt"
+
+
+def test_codex_usage_reminder_is_a_model_choice_not_exhausted_quota():
+    lines = ["Next: none", "Approaching rate limits", "Switch to gpt-6-luna for lower credit usage?",
+             "› 1. Switch to gpt-6-luna     Fast and affordable model for easier tasks.",
+             "  2. Keep current model", "  3. Keep current model (never show again)", "enter select · esc back"]
+    seen = ade_common.screen_state(lines)
+    assert seen["state"] == "waiting_for_user" and seen["ask"]["kind"] == "model_switch"
+    action = greenlight.waiting_action({"asking": seen["ask"]}, " in %4")
+    assert "gpt-6-luna" in action and "keep the current model" in action and "%4" in action
+    assert ade_common.prompt_ask(lines + ["› "]) is None
+    assert ade_common.prompt_ask([*lines[:3], "1. Unrelated list", "2. Done"]) is None

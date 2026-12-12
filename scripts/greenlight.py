@@ -4407,14 +4407,16 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False):
         return _ping(text, key, ws, kind, proactive, ask)
 
 
-def _full_send_of(keys):
+def _full_send_of(keys, *, generation=False):
     """(card key, model) when a question is about a workspace in full send (scripts/fullsend.py), else None."""
     try:
         import fullsend  # noqa: PLC0415
-        found = [fullsend.member(wid=k) or fullsend.member(card=k) for k in dict.fromkeys(keys)]  # by worktree id or card key only
+        snapshot = fullsend.members()
+        found = [fullsend.member(wid=k, snapshot=snapshot) or fullsend.member(card=k, snapshot=snapshot) for k in dict.fromkeys(keys)]
         if not found or not all(found) or any(m is not found[0] and m != found[0] for m in found):
             return None  # one workspace, in full send; a grouped ping (A, B, C) with any of them outside it is asked
-        return (found[0].get("card") or found[0].get("name"), fullsend.model())
+        pair = (found[0].get("card") or found[0].get("name"), fullsend.model())
+        return (*pair, found[0]) if generation else pair
     except Exception:  # noqa: BLE001 - a broken full-send file only means the question is asked
         return None
 
@@ -4476,14 +4478,18 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False):
             print(f"held: {g['kind']} scores {g['score']} < {g['threshold']} (acted on {g['acted']}, dismissed {g['dismissed']}, "
                   f"{g['waiting']} waiting); nothing sent")
             return {"held": g}
-    fs = _full_send_of(decision_ws) if slug and not ask else None
+    fs = _full_send_of(decision_ws, generation=True) if slug and not ask else None
     prop = None if ask or not slug else autonomy_mod.quiet_propose(slug, text, full_send=fs and fs[1])
     ev = {"text": text} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {})
     if prop and prop["tier"] == 1:
-        rid = decisions_mod.asked(text, "ping", key, decision_ws, kind, proposal=prop)
         try:
-            a = autonomy_mod.act(rid, prop, text, key, display_ws)
+            with _mod("fullsend")._lock() if fs else contextlib.nullcontext():
+                if fs and fs != _full_send_of(decision_ws, generation=True):
+                    raise ValueError("full send changed while deciding")
+                rid = decisions_mod.asked(text, "ping", key, decision_ws, kind, proposal=prop)
+                a = autonomy_mod.act(rid, prop, text, key, display_ws)
         except Exception as e:  # couldn't log it: ask instead
+            prop = None
             print(f"autonomy: {e}", file=sys.stderr)
         else:
             outbox({"record": rid, "auto": {"id": a["id"], "choice": prop["choice"], "prob": prop["prob"], "count": prop["count"], "agree": prop["agree"]}} | ev)
@@ -4620,6 +4626,13 @@ def stuck_moot(key, rec, row, card):
     since, nxt, mr = rec.get("ts"), (row or {}).get("next") or {}, (row or {}).get("mr") or {}
     if not row or not _is_num(since) or row.get("_stale_forge") or row.get("_mr_inconclusive") or nxt.get("step") == "error":
         return ""
+    if key.endswith(":verifier"):
+        import fullsend  # noqa: PLC0415
+        import orchestrate  # noqa: PLC0415
+        # A new head alone cannot fix the workspace's verifier configuration.
+        if not fullsend.is_member(row) or not orchestrate.fresh_verifier(row):
+            return "no longer awaiting Full send verification"
+        return "independent verifier configured" if orchestrate.route_order(row, card) else ""
     moved = ""
     if mr.get("sha"):
         fork_sig, _ = _asked_fork(card, key)

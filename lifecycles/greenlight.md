@@ -30,6 +30,8 @@ Options: `automerge`
 
 ## Checklist
 
+- Full send verifier routing in `scripts/fullsend.py`, `scripts/orchestrate.py`, `scripts/dash.py` or `scripts/prompt_store.py` must exclude the same model across effort levels, harness prefixes and aliases. Exercise automatic dispatch, saved Verify and Basement moves. With only that model configured, run several ticks and check for one actionable question and no launch. Add another model and confirm verification resumes.
+
 - `tests/test_uitest.py` (injecting or changing a dashboard puck): Hold the incoming stream revision steady on single and merged feeds. Check the open picker turns into the trust sheet immediately and no answer is sent. Inspect the light and dark trust sheet and queue screenshots from mini. If a later check fails, the native log lists each path under `trust screenshot`.
 
 - `scripts/decide.py` or `scripts/harness.py` (tool-free calls): Run System One through the real Claude CLI without an API key against a local endpoint. Inspect the outgoing tool list even when a schema is requested. Require zero tools, accept text JSON and reject a StructuredOutput tool response.
