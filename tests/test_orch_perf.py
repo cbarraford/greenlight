@@ -78,6 +78,30 @@ def test_native_display_listing_reads_fresh_git_metadata_once_per_repo(gl_home, 
     assert dash.live_agents()[str(linked)][0]["projectId"] == "git:github.com/acme/new"
 
 
+def test_shared_frame_preserves_running_agent_and_resume_session(gl_home, tmp_path, monkeypatch):
+    import ade_basement as ab
+    import dash
+
+    (gl_home / "last.json").write_text(json.dumps({"ts": 1, "rows": []}))
+    repo = _init_repo(tmp_path / "repo").resolve()
+    monkeypatch.setattr(ab, "saved", lambda: [str(repo)])
+    monkeypatch.setattr(ab, "revive", lambda: None)
+    monkeypatch.setattr(ab.external, "by_worktree_safe", lambda paths: {})
+    monkeypatch.setattr(dash, "host_metrics_now", lambda: None)
+    monkeypatch.setattr(dash, "usage_now", lambda since=0: [])
+    monkeypatch.setattr(dash, "mark_external", lambda rows: None)
+    pane = ab.SEP.join(("%3", "mc-live", str(repo), "⠋ Claude Code", str(int(time.time())), "claude", "1", ""))
+    listing = mock.Mock(return_value=pane + "\n")
+    monkeypatch.setattr(ab, "tmux", listing)
+    basement = dash._frame(True)["basement"]
+    tree, = basement["trees"]
+    assert tree["agentSessions"] == ["mc-live"]
+    assert tree["resume"] == {"harness": "claude", "session": "mc-live"}
+    listing.assert_called_once()
+    assert listing.call_args.args[0] == "list-panes"
+    assert "#{pane_current_command}" in listing.call_args.args[-1]
+
+
 def test_display_panes_reuse_listings_and_discover_nested_repositories(gl_home, tmp_path, monkeypatch):
     import ade_basement as ab
 

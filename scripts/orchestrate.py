@@ -1069,12 +1069,12 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
         return None, err
     handoff = why_handoff
     for i, (agent, model) in enumerate(order):
-        if i and (reason := _fallback_rejection(r, peers, assignment, exhausted)):
-            return None, reason
         try:
             prompt = brief(r, card, handoff)
         except Exception as exc:
             return None, f"rejected: could not prepare the brief ({type(exc).__name__})"
+        if i and (reason := _fallback_rejection(r, peers, assignment, exhausted)):
+            return None, reason
         full_send, rejection = _full_send_for_launch(r, (agent, model))
         if reason := rejection or _launch_guard(r):
             return None, reason

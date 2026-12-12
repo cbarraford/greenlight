@@ -1074,6 +1074,42 @@ def test_quota_fallback_rechecks_authorization_after_preparing_its_brief(cfg, mo
         wake.assert_not_called()
 
 
+@pytest.mark.parametrize("change", ["unchanged", "goal", "head", "peer", "assignment"])
+def test_quota_fallback_rechecks_live_state_after_preparing_its_brief(cfg, monkeypatch, change):
+    launched = []
+    target, peer = (row(name, mr=True, card=name) for name in ("target", "peer"))
+    rows = {r["id"]: {"branch": r["branch"], "comment": "", "agents": []} for r in (target, peer)}
+    _dispatch_env(monkeypatch, launched, fail=["claude"], live=lambda r: rows[r["id"]])
+    monkeypatch.setattr(greenlight, "orca", lambda *a: {"worktrees": []})
+    monkeypatch.setattr(orchestrate, "scanned_mr_state", lambda r: "initial")
+    monkeypatch.setattr(orchestrate, "current_mr_state", lambda r: "initial")
+
+    def prepare_brief(r, card, handoff):
+        if handoff:
+            if change == "goal":
+                rows[target["id"]]["comment"] = "hold"
+            elif change == "head":
+                monkeypatch.setattr(orchestrate, "current_mr_state", lambda r: "new head")
+            elif change == "peer":
+                rows[peer["id"]]["agents"] = [{"state": "working"}]
+            elif change == "assignment":
+                ws_state.save(card | {"branch": "changed"})
+        return "brief"
+
+    brief = mock.Mock(side_effect=prepare_brief)
+    monkeypatch.setattr(orchestrate, "brief", brief)
+    card = ws_state.load(target["card"])
+    agent, reason = orchestrate.dispatch(target, card, peers=[peer], assignment=ws_state.situation_token(card))
+    assert brief.call_count == 2 and brief.call_args.args[2]
+    if change == "unchanged":
+        assert (agent, reason) == ("codex", "")
+        assert launched == [("claude", None), ("codex", None)]
+        return
+    why = "linked workspace active or pending" if change == "peer" else "workspace or request changed"
+    assert agent is None and reason == f"rejected: {why} before quota fallback"
+    assert launched == [("claude", None)]
+
+
 def test_ambiguous_quota_fallback_never_tries_a_third_agent(cfg, monkeypatch):
     _dispatch_env(monkeypatch, [])
     greenlight.CONFIG["agents"] = ["claude", "codex", "agy"]

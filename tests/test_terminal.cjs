@@ -3638,6 +3638,36 @@ test("sidebar states: a failed scan can retry in the empty tree and recovers on 
   assert.equal((await posts(page, "rescan")).length, 2);
 });
 
+test("sidebar states: the empty tree keeps its action and keyboard focus across scans", async page => {
+  const panel = page.locator("#tree .nows"), button = panel.locator("button");
+  const update = rev => page.evaluate(rev => term.workspaces({rev, trees: [], ts: 90, scanned: 10}), rev);
+  await update(81);
+  await button.focus();
+  await update(82);
+  assert.ok(await button.evaluate(b => b === document.activeElement), "a new frame kept focus on Create");
+  await page.click("#bfoot .rescan");
+  assert.equal(await panel.locator("[role=status]").textContent(), "Refreshing…");
+  assert.equal(await button.count(), 1);
+  assert.equal(await button.textContent(), "New workspace…");
+  await button.focus();
+  await page.evaluate(() => term.rescanned(0));
+  assert.ok(await button.evaluate(b => b === document.activeElement), "successful refresh kept focus on Create");
+  await page.click("#bfoot .rescan");
+  await button.focus();
+  await page.keyboard.press("Enter");
+  assert.equal(await page.textContent("#dlg h3"), "No repos yet");
+  await page.evaluate(() => term.rescanned(255));
+  assert.ok(await page.locator("#dlg").evaluate(d => d.contains(document.activeElement)), "refresh left the dialog focused");
+  await page.keyboard.press("Escape");
+  assert.equal(await button.textContent(), "Retry");
+  assert.ok(await button.evaluate(b => b === document.activeElement), "the dialog returned focus to the empty tree action");
+  await page.keyboard.press("Enter");
+  assert.ok(await panel.locator("[role=status]").evaluate(s => s === document.activeElement), "focus followed the retry");
+  await page.evaluate(() => term.rescanned(255));
+  assert.ok(await button.evaluate(b => b === document.activeElement && b.textContent === "Retry"));
+  assert.equal((await posts(page, "rescan")).length, 3);
+});
+
 test("refresh is busy until the workspaces come back", async page => {
   const busy = () => page.getAttribute("#shead [aria-label='Refresh workspaces']", "aria-busy");
   await page.click("#shead [aria-label='Refresh workspaces']");
