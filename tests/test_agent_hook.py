@@ -156,6 +156,20 @@ def test_claude_stop_ask_sends_plain_text_questions_back_once():
     assert json.loads(out.getvalue())["reason"].startswith("You ended your turn on a question")
 
 
+def test_codex_move_checks_destination_from_tool_cwd(tmp_path):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "check_safety.py").write_text("raise SystemExit('unsafe move')\n")
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    (nested / "new name.js").write_text("// moved\n")
+    patch = ("*** Begin Patch\r\n*** Update File: old.js\r\n*** Move to: new name.js\r\n"
+             "@@\r\n-// old\r\n+// moved\r\n*** End Patch")
+    payload = {"cwd": str(nested), "tool_input": {"command": patch}}
+    code, message = agent_hook.handle_codex_post_edit(payload, root=tmp_path)
+    assert code == 2 and "unsafe move" in message
+
+
 def test_registered_quality_hooks(tmp_path):
     """Run the tracked commands against a synthetic checkout, including paths with spaces."""
     import os
