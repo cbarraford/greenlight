@@ -707,6 +707,50 @@ with mock.patch.object(greenlight, "run", return_value="ok") as send:
     assert [call.args[0][3] for call in send.call_args_list] == ["71", "72"]
     assert list(ws_state.load("partial")["ci_retries"].values()) == [1]
 
+# A replacement before the first reservation still shares the original batch with omitted shards.
+for scenario in ("distinct", "extra", "identical", "legacy"):
+    reset()
+    name = f"before-start-{scenario}"
+    names = ["unit", "unit"] if scenario == "identical" else ["unit 1/2", "unit 2/2"]
+    pair = row(name, jobs=[{"name": title, "id": 71 + i} for i, title in enumerate(names)])
+    ci_intel.phase([pair], run=FakeRun({"71": OOM, "72": OOM}))
+    with mock.patch.object(ws_state, "start_ci_job", side_effect=SystemExit(WORKER_FAILURE)), expect_worker_exit():
+        orchestrate._act_ci_retry(pair, name, ci_intel.gate(pair, {}))
+    card = ws_state.load(name)
+    if scenario == "legacy":
+        for rec in card["ci_receipts"].values():
+            del rec["slot"]
+            del rec["batch"]
+        ws_state.save(card)
+    incoming = [{"name": names[0], "id": 73}]
+    if scenario == "extra":
+        incoming.append({"name": "unit 3/3", "id": 74})
+    replacement = row(name, jobs=incoming)
+    ci_intel.phase([replacement], run=FakeRun({"73": OOM, "74": OOM}))
+    plan = ci_intel.gate(replacement, card)
+    with mock.patch.object(greenlight, "run", return_value="ok") as send:
+        if scenario in ("distinct", "extra"):
+            orchestrate._act_ci_retry(replacement, name, plan)
+            remaining = [pair["_ci"]["jobs"][1]]
+        else:
+            # A single replacement cannot identify which sibling to retire, even under lock.
+            assert plan is None
+            stale = ci_intel.gate(replacement, {})
+            stale["observed"] = {jid: rec.get("batch") for jid, rec in card["ci_receipts"].items()}
+            orchestrate._act_ci_retry(replacement, name, stale)
+            send.assert_not_called()
+            assert ws_state.load(name)["ci_receipts"] == card["ci_receipts"]
+            remaining = [pair["_ci"]["jobs"][1], replacement["_ci"]["jobs"][0]]
+        follow = pair | {"_ci": pair["_ci"] | {"jobs": remaining}}
+        resume = ci_intel.gate(follow, ws_state.load(name))
+        assert resume and resume["do"] == "ci_retry", scenario
+        orchestrate._act_ci_retry(follow, name, resume)
+        expected = ["72", "73", "74"] if scenario == "extra" else ["72", "73"]
+        assert sorted(call.args[0][3] for call in send.call_args_list) == expected
+        saved = ws_state.load(name)
+        assert saved["ci_receipts"]["71"]["status"] == "superseded"
+        assert list(saved["ci_retries"].values()) == [1]
+
 # At cap two, a replacement supersedes the absent shard only if it has that shard's name.
 for replaced in (1, 2):
     reset()

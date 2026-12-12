@@ -946,6 +946,9 @@ def gate(r, card, o=None, now=None):
                 if now < until else None)  # still unknown: an agent can investigate, never re-issue the same write
     if not ws_state.ci_budget_available(card or {}, ws_state.ci_retry_costs(card or {}, keys), o["retry_cap"]):
         return None  # retried already at this commit: an agent looks at it now
+    slots = {job_ref(j)[1]: ws_state.ci_slot(j) for j in jobs}
+    if ws_state.ci_replacements(receipts, keys, slots) is None:
+        return None  # let an agent investigate indistinguishable replacements
     observed = {jid: rec.get("batch") for jid, rec in receipts.items()
                 if rec.get("key") in keys.values() and rec.get("status") in ("queued", "unsent")}
     return {"do": "ci_retry", "sha": ci["sha"], "why": "; ".join(dict.fromkeys(reasons)), "observed": observed,

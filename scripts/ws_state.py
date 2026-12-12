@@ -367,33 +367,49 @@ def ci_budget_available(card, keys, cap):
     return len(missing) + sum(k.partition(":")[0] in heads for k in tried) <= CI_RETRY_CAP
 
 
-def _ci_batches(receipts, jobs):
-    """A subset can finish its original shards. Replacement IDs start a separate group."""
-    groups: dict[str, set[str | None]] = {}
+def ci_slot(job):
+    return hashlib.sha256(json.dumps([job.get("stage") or "", job.get("name")]).encode()).hexdigest()[:16]
+
+
+def ci_replacements(receipts, jobs, slots):
+    """Map new IDs to absent queued IDs. Defer if only part of an indistinguishable set changed."""
+    incoming: dict[tuple[str, str], list[str]] = {}
     for jid, key in jobs.items():
-        rec = receipts.get(jid) or {}
-        batch = rec.get("batch") if rec.get("key") == key and rec.get("status") in ("queued", "unsent") else None
-        groups.setdefault(key, set()).add(batch)
-    return {k: (next(iter(ids)) if len(ids) == 1 and None not in ids else uuid.uuid4().hex)
-            for k, ids in groups.items()}
-
-
-def _retire_replaced_shards(receipts, jobs, slots, observed):
-    """Only a new ID can replace a shard, and only one the plan saw before taking the lock."""
-    incoming = {(key, slots[jid]) for jid, key in jobs.items() if (receipts.get(jid) or {}).get("key") != key}
-    groups = {key for key, _ in incoming}
+        if (receipts.get(jid) or {}).get("key") != key:
+            incoming.setdefault((key, slots[jid]), []).append(jid)
+    absent: dict[tuple[str, str], list[str]] = {}
     for jid, rec in receipts.items():
-        if jid in jobs or rec.get("status") not in ("queued", "unsent"):
+        if jid not in jobs and rec.get("status") in ("queued", "unsent"):
+            absent.setdefault((rec["key"], rec.get("slot", "")), []).append(jid)
+
+    replaced: dict[str, str] = {}
+    spare: dict[str, list[str]] = {}
+    for slot, new in incoming.items():
+        old = absent.get(slot, [])
+        if len(old) > len(new):
+            return None
+        replaced.update(zip(new, old))
+        spare.setdefault(slot[0], []).extend(new[len(old):])
+    # Legacy receipts lack a slot. Only unmatched IDs can account for those jobs.
+    for key, new in spare.items():
+        old = absent.get((key, ""), [])
+        if new and len(old) > len(new):
+            return None
+        replaced.update(zip(new, old))
+    return replaced
+
+
+def _ci_batches(receipts, jobs, replaced, costs):
+    """New IDs may join one uncharged batch. Never transfer a spent shard's credit."""
+    groups: dict[str, set[str]] = {}
+    for jid, key in jobs.items():
+        ids = groups.setdefault(key, set())
+        rec = receipts.get(replaced.get(jid, jid)) or {}
+        if rec.get("key") != key or rec.get("status") not in ("queued", "unsent"):
             continue
-        key = rec.get("key")
-        if key not in groups or (rec.get("slot") and (key, rec["slot"]) not in incoming):
-            continue
-        # Legacy cards lack the full shard name. Retire conservatively within that group.
-        if jid not in observed or observed[jid] != rec.get("batch"):
-            return False
-        rec["status"] = "superseded"
-        rec.pop("credit", None)
-    return True
+        if rec.get("batch") and not (rec.get("credit") and key in costs):
+            ids.add(rec["batch"])
+    return {k: next(iter(ids)) if len(ids) == 1 else uuid.uuid4().hex for k, ids in groups.items()}
 
 
 def record_ci_retry(name, keys=(), *, jobs=None, cap=1, slots=None, observed=None):
@@ -409,9 +425,14 @@ def record_ci_retry(name, keys=(), *, jobs=None, cap=1, slots=None, observed=Non
             if any((rec := receipts.get(jid)) and rec.get("key") == k and rec.get("status") in ("reserved", "unknown", "superseded")
                    for jid, k in jobs.items()):
                 return None  # a stale plan may not repeat a write with no confirmed outcome, even with cap=2
-            if slots and not _retire_replaced_shards(receipts, jobs, slots, observed or {}):
+            replaced = ci_replacements(receipts, jobs, slots) if slots else {}
+            observed = observed or {}
+            if replaced is None or any(j not in observed or observed[j] != receipts[j].get("batch") for j in replaced.values()):
                 return None
-            batches = _ci_batches(receipts, jobs)
+            batches = _ci_batches(receipts, jobs, replaced, keys)
+            for old in replaced.values():
+                receipts[old]["status"] = "superseded"
+                receipts[old].pop("credit", None)
             for jid, k in jobs.items():
                 receipts.pop(jid, None)
                 receipts[jid] = {"status": "queued", "ts": int(time.time()), "key": k, "batch": batches[k]}

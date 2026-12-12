@@ -3150,8 +3150,7 @@ def _act_ci_retry(r, name, a):
     if not jobs or None in jobs:
         return [f"left {name}: a failed job has no retryable id"]
     keys = {jid: ci_intel.retry_key(a["sha"], j) for jid, j in jobs.items()}
-    slots = {jid: hashlib.sha256(json.dumps([j.get("stage") or "", j.get("name")]).encode()).hexdigest()[:16]
-             for jid, j in jobs.items()}
+    slots = {jid: ws_state.ci_slot(j) for jid, j in jobs.items()}
     charged = ws_state.record_ci_retry(key, jobs=keys, cap=o["retry_cap"], slots=slots, observed=a.get("observed"))
     if charged is None:
         return [f"left {name}: CI auto-retry cap ({o['retry_cap']}) reached at {a['sha'][:8]}"]
