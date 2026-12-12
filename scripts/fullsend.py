@@ -76,11 +76,11 @@ def _same(v, wid, branch):
     return not (wid and v.get("id") and v["id"] != wid) and not (branch and v.get("branch") and v["branch"] != branch)
 
 
-def member(path=None, card=None, wid=None, branch=None):
+def member(path=None, card=None, wid=None, branch=None, *, snapshot=None):
     """The member entry, or None when it isn't in full send: by worktree path, else worktree id, else card key (each unique
     fleet-wide), and only while it is still the same worktree on the same branch. Never by a bare name: two repos can share
     one, and a same-named workspace must never inherit another's unattended merge."""
-    m = members()
+    m = members() if snapshot is None else snapshot
     if path:
         hit = m.get(norm(path))
     elif wid:

@@ -794,10 +794,42 @@ def state_of(r, blk=None):
     return "quiet", f"waiting on {nxt['owner']}"
 
 
-def progress(r):
+def _seed_display_mains(rows, cache):
+    """A project's first row may be stale. Prefer real worktrees before caching its checklist."""
+    pending: dict[str, list[dict]] = {}
+    for r in rows:
+        project = r.get("project")
+        if isinstance(project, str) and project and r.get("forge") and project not in cache and isinstance(r.get("path"), str):
+            pending.setdefault(project, []).append(r)
+    for project, candidates in pending.items():
+        if greenlight.repo_main(project):
+            continue
+        # A .git marker only prioritizes candidates. Git resolves the common checkout,
+        # and lifecycle_doc still checks trust before reading any repository content.
+        roots = [r for r in candidates if os.path.lexists(os.path.join(r["path"], ".git"))]
+        for row in roots or candidates[:1]:
+            greenlight.seed_row_main(row)
+            if greenlight.repo_main(project):
+                break
+
+
+def _display_stages(r, cache):
+    """Resolve each project's checklist once per frame. Action prompts still check trust independently."""
+    if not r.get("forge"):
+        return []
+    project = r["project"]
+    if project not in cache:
+        cache[project] = greenlight.lifecycle_doc(project)["stages"]
+    return cache[project]
+
+
+def progress(r, stages=None):
     """(fraction, steps, index). No MR yet sits on step 0 (`mr_open` is implement, push, open the MR); someone else's MR
     has one step, your review; steps after `merge` are the lifecycle's own post-merge ones."""
-    name, steps = greenlight.lifecycle(r["project"]) if r.get("forge") else ("", [])  # no forge: a goal-only tree
+    if stages is None:
+        steps = greenlight.lifecycle(r["project"])[1] if r.get("forge") else []
+    else:
+        steps = [s["key"] for s in stages]
     step = r["next"]["step"]
     if (r.get("mr") or {}).get("role") == "review" or step == "review":
         steps = ["review"]
@@ -968,7 +1000,7 @@ def _shared_frame_ctx(shared: dict):
         _FRAME_TLS.shared = prev
 
 
-def snapshot(full=False, live=None):  # full: the agent's whole last message (pages); the 5s stream keeps the tail. live: live_agents()
+def snapshot(full=False, live=None, *, only_name=None):  # full: the agent's whole last message (pages); the 5s stream keeps the tail. live: live_agents()
     try:
         snap = _load_last_json(copy_data=True)
     except FileNotFoundError:
@@ -980,8 +1012,15 @@ def snapshot(full=False, live=None):  # full: the agent's whole last message (pa
     _shared = _current_shared()
     live = live_agents() if live is None else live
     now = time.time() * 1000
-    rows = ws_state.keyed(live_rows(snap["rows"], live), migrate=False)
+    # Keep the full identity set for duplicate card keys and nested tmux ownership.
+    # A page/suggestion only needs the requested name (including all its twins).
+    fleet = ws_state.keyed(live_rows(snap["rows"], live), migrate=False)
+    rows = fleet if only_name is None else [r for r in fleet if r["name"] == only_name]
     pucks, blk = [], blocking.cached()
+    members = fullsend.members()
+    checklists = _shared.setdefault("checklists", {}) if _shared is not None else {}
+    wanted = {r["project"] for r in rows if isinstance(r.get("project"), str)}
+    _seed_display_mains((r for r in fleet if isinstance(r.get("project"), str) and r["project"] in wanted), checklists)
     local_cache = _shared["local_work"] if isinstance(_shared, dict) and "local_work" in _shared else {}
     ms = placement.machines()
     home = placement.expected(ms)  # where the agents belong: a workspace elsewhere is flagged `away` (#160)
@@ -1016,9 +1055,11 @@ def snapshot(full=False, live=None):  # full: the agent's whole last message (pa
         r["agent"]["idle_h"] = w.get("lastOutputAt") and round((now - w["lastOutputAt"]) / 3.6e6, 1)
         r["agent"]["last_output_at"] = w.get("lastOutputAt")
         state, why = state_of(r, blk)
-        prog, steps, idx = progress(r)
+        stages = _display_stages(r, checklists)
+        prog, steps, idx = progress(r, stages)
+        membership = _full_send_fields(r, members)
         step_meta = {s["key"]: {k: s[k] for k in ("req", "done", "run", "owner", "phase") if s.get(k)}
-                     for s in (greenlight.lifecycle_doc(r["project"])["stages"] if r.get("forge") else [])
+                     for s in stages
                      if s["key"] not in greenlight.BUILTIN}
         mr = r.get("mr") or {}
         mr_out = mr and {k: mr.get(k) for k in ("iid", "ref", "forge", "web_url", "title", "role", "draft", "author", "state",
@@ -1042,7 +1083,7 @@ def snapshot(full=False, live=None):  # full: the agent's whole last message (pa
             "branch": (w.get("branch") or "").removeprefix("refs/heads/"),
             "host": placement.host_of(w, ms), "away": placement.is_misplaced(w, ms, home, repo_target=repo_target),
             "steward": bool(card.get("steward")),
-            **_full_send_fields(r),
+            **membership,
             **({"stack": r["stack"]} if r.get("stack") else {}),  # stacks.py: its place in a stack and any cascade in flight
             **({"campaign": r["campaign"]} if r.get("campaign") else {}),  # campaigns.py: its cross-repo campaign's progress
             # conflict_radar.py: sibling workspaces changing the same files ({hunk, file} counts and the scan's entries)
@@ -1050,7 +1091,7 @@ def snapshot(full=False, live=None):  # full: the agent's whole last message (pa
                if isinstance(r.get("overlaps"), list) and r["overlaps"] else {}),
             **({"steward_drift": card["steward_drift"]} if card.get("steward_drift") else {}),
             # a full-send workspace's whole kept log (ws_state.CAPS): its Full send tiles count it, not a recent window
-            "activity": ws_state.activity_of(card, limit=ws_state.CAPS["activity"] if fullsend.is_member(r) else 25),
+            "activity": ws_state.activity_of(card, limit=ws_state.CAPS["activity"] if membership["full_send"] else 25),
             **({"nativeHost": False} if w.get("hostId") not in (None, "", "local") else {}),
             "puck": page.get("layout", {}).get("puck"),
             "blocking": (block_of(r, blk) or {}).get("reason"),  # the reason I'm blocking its MR, if I am
@@ -1071,9 +1112,15 @@ def snapshot(full=False, live=None):  # full: the agent's whole last message (pa
         pucks[-1].update(suggestion_fields(r["name"], r, att, pucks[-1]["advice"], blk, pucks[-1]["sig"]))
     # an agent outside Greenlight has no Basement session: it never replaces the one the button reattaches to (no
     # identity), but any one open in the worktree, idle at its prompt too, keeps it busy (resume_agent's `external`, #364)
-    add_resume(pucks, [(r["path"], resume_agent(live[r["id"]][1], live[r["id"]][0])) for r in rows])
+    add_resume(pucks, [(r["path"], resume_agent(live[r["id"]][1], live[r["id"]][0])) for r in fleet])
     add_sessions(pucks, [(r["path"], live[r["id"]][1]) for r in rows])
     pucks.sort(key=lambda p: (STATES.index(p["state"]), p["name"]))
+    if only_name is not None:
+        return {"pucks": pucks}
+    return _board_snapshot(snap, live, pucks, ms, blk, _shared)
+
+
+def _board_snapshot(snap, live, pucks, ms, blk, _shared):
     # every other worktree (default branches first): the console's picker reaches all of them, the map stays goals-only
     have = {p["path"] for p in pucks}
     trees = sorted(({"name": w["displayName"], "path": w["path"], "project": w.get("repo") or "", "main": bool(w.get("isMainWorktree")),
@@ -1188,11 +1235,13 @@ def trees(failed=None, listings=None):
     default_agent = harness.canonical((greenlight.CONFIG.get("agents") or ["claude"])[0])
     _shared = _current_shared()
     local_cache = _shared["local_work"] if isinstance(_shared, dict) and "local_work" in _shared else {}
+    checklists = _shared.setdefault("checklists", {}) if _shared is not None else {}
     try:  # greenlight's last scan: the MR, CI, threads and "needs you" for the workspaces it tracks (no API calls here)
         raw_rows = _load_last_json(copy_data=True).get("rows")
         valid_rows = [r for r in (raw_rows if isinstance(raw_rows, list) else []) if isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"]]
         keyed_rows = ws_state.keyed(valid_rows, migrate=False) if all("id" in r and "name" in r for r in valid_rows) else valid_rows
         scan = {r["path"]: r for r in keyed_rows}
+        _seed_display_mains(keyed_rows, checklists)
         blk = _shared["blk"] if isinstance(_shared, dict) and "blk" in _shared else blocking.cached()
     except (OSError, ValueError, KeyError, AttributeError):
         scan, blk = {}, None
@@ -1233,7 +1282,7 @@ def trees(failed=None, listings=None):
                     out[-1]["attempts"] = att
                 out[-1].update({k: True for k in ("steward", "steward_drift") if card.get(k)})  # as Center's puck: watching to merge, or paused
                 out[-1]["state"], out[-1]["why"] = state_of(r, blk)
-                _, out[-1]["steps"], out[-1]["step_index"] = progress(r)  # the card's lifecycle checklist
+                _, out[-1]["steps"], out[-1]["step_index"] = progress(r, _display_stages(r, checklists))  # the card's lifecycle checklist
                 out[-1]["step"], out[-1]["owner"], out[-1]["advice"] = r["next"]["step"], r["next"]["owner"], advice(rk, attempts=att)  # and what to do, when it's on you
                 # the card's next step as cached, under Center's key: the last one shows greyed out while a new one is written
                 out[-1].update({k: v for k, v in suggestion_fields(out[-1]["puck"], rk, att, out[-1]["advice"], blk).items() if k != "suggestion"})
@@ -1314,7 +1363,7 @@ def add_resume(pucks, agents):
     with contextlib.suppress(OSError):  # a read-only or full GREENLIGHT_HOME: the button falls back to what it knew
         last_agent.observe(agents, tm, is_agent)
     recs, now = last_agent.load(), dict(agents)  # now: the live agent (a puck's own may be the last scan's)
-    running = agent_sessions(tm, [p["path"] for p in pucks])
+    running = agent_sessions(tm, [path for path, _ in agents])
     for p in pucks:
         p["agentSessions"] = running.get(p["path"], [])
         rec = recs.get(p["path"])
@@ -2073,7 +2122,7 @@ def mr_facts(project, iid, forge="gitlab"):
 
 
 def facts(name):
-    snap = snapshot(full=True)
+    snap = snapshot(full=True, only_name=name)
     p = next((p for p in snap["pucks"] if p["name"] == name), None)
     if not p:
         raise SystemExit(json.dumps({"error": f"no workspace {name}"}))
@@ -2133,7 +2182,7 @@ def suggest(name, model=None, effort="low", fallbacks=None):
     reuses it. A `suggest` span times the stages: the snapshot, the facts, the model run (harness.ask's timing)."""
     with diag.span("suggest", ws_h=diag.h(name)) as sp:
         t = time.monotonic()
-        p = next((p for p in snapshot(full=True)["pucks"] if p["name"] == name), None)  # full: the agent's whole last message
+        p = next((p for p in snapshot(full=True, only_name=name)["pucks"] if p["name"] == name), None)  # full: the agent's whole last message
         sp["snap_secs"] = time.monotonic() - t
         if not p:
             sp["op"] = "gone"
@@ -3818,9 +3867,9 @@ def _full_send_conf():
     return {**c, "label": fullsend.label(c)}
 
 
-def _full_send_fields(r):
+def _full_send_fields(r, members=None):
     """A puck's full-send flag and since-when (scripts/fullsend.py), for the Full send tab."""
-    m = fullsend.member(r.get("path"), r.get("card"), r.get("id"), fullsend._branch(r))
+    m = fullsend.member(r.get("path"), r.get("card"), r.get("id"), fullsend._branch(r), snapshot=members)
     return {"full_send": bool(m), "full_send_since": (m or {}).get("since")}
 
 

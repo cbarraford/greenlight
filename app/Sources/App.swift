@@ -620,22 +620,42 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         rebuildWorkspaceHostIndex()
     }
 
-    private func publishDashSnap() {
+    private func publishDashSnap(heartbeat: Bool = false) {
         Diag.enter("publishDashSnap"); defer { Diag.leave() }
-        let obj: [String: Any]? = (!isLocalHost(host) && localSnapObj != nil)
-            ? mergeSnapshots(serverSnapObj, localSnapObj, primaryHost: host, secondaryHost: "local")
-            : serverSnapObj ?? localSnapObj
-        guard let obj, let js = encodeJSONLiteral(obj) else { return }
-        indexSnapshotHosts(obj, fallbackHost: host)
+        let dual = !isLocalHost(host) && localSnapObj != nil
+        let obj: [String: Any], js: ValidatedJSON
+        let compact = heartbeat && dashSnapObj != nil
+        if compact, var current = dashSnapObj {
+            let source = dual
+                ? mergedDashboardMetadata(serverSnapObj, localSnapObj, primaryHost: host, secondaryHost: "local")
+                : serverSnapObj ?? localSnapObj ?? [:]
+            var patch = [String: Any]()
+            for key in ["ts", "usage", "hostMetrics", "halves"] {
+                current[key] = source[key]
+                patch[key] = source[key]
+            }
+            guard let encoded = encodeJSONLiteral(patch) else { return }
+            obj = current
+            js = encoded
+            dashSnapJSON = nil  // a newly ready window must replay the updated full object
+        } else {
+            let full = dual
+                ? mergeSnapshots(serverSnapObj, localSnapObj, primaryHost: host, secondaryHost: "local")
+                : serverSnapObj ?? localSnapObj
+            guard let full, let encoded = encodeJSONLiteral(full) else { return }
+            obj = full
+            js = encoded
+            indexSnapshotHosts(obj, fallbackHost: host)
+            dashSnapJSON = js
+        }
         dashSnapObj = obj
-        dashSnapJSON = js
         greenlight.updateUsageCaps(obj["usage"] as? [[String: Any]])
         let snapMetrics = hostMetricsOf(serverSnapObj, !isLocalHost(host) ? localSnapObj : nil, primaryHost: host, secondaryHost: "local")
         syncHostMetrics(snapMetrics, pushToTerm: true)
         let pucks = obj["pucks"] as? [[String: Any]] ?? []
         glance.update(pucks: pucks, usage: obj["usage"] as? [[String: Any]], asked: askedWorkspaces)
         for w in webs where readyDash.contains(ObjectIdentifier(w)) {
-            w.callJSRawJSON("window.mc && mc.update", js)
+            w.callJSRawJSON(compact ? "window.mc && mc.heartbeat" : "window.mc && mc.update", js)
         }
         queueBuilds(pucks: pucks)
     }
@@ -749,7 +769,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 if let usage { snap?["usage"] = usage }
                 if let hostMetrics { snap?["hostMetrics"] = hostMetrics } else if obj["hostMetrics"] is NSNull { snap?["hostMetrics"] = nil }
                 if server { serverSnapObj = snap } else { localSnapObj = snap }
-                publishDashSnap()
+                publishDashSnap(heartbeat: true)
             }
             if let paneEvents, !paneEvents.isEmpty {
                 var b = (server ? serverTreesObj : localTreesObj) ?? [:]

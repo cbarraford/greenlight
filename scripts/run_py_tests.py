@@ -279,7 +279,13 @@ def _stop_group(p, grace=5):
 def _tree(pid):
     """`pid` and every process under it. Taken before a signal: a child's link to a dead parent is gone."""
     try:
-        rows = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=10).stdout
+        cmd = ["ps", "-A", "-o", "pid=,ppid="]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        # A parent gate can include this very ps in its SIGTERM sweep during teardown.
+        # Retry once before losing the links to writers in separate sessions.
+        if result.returncode == -signal.SIGTERM:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        rows = result.stdout
     except (OSError, subprocess.SubprocessError):
         return [pid]
     kids: dict[int, list[int]] = {}

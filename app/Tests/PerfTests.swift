@@ -161,6 +161,15 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let afterErrAt = streamApp.streamTreesAt
         streamApp.dashFrame(#"{"kind":"heartbeat","seq":2,"rev":1,"basement_rev":1,"basement_error":true,"ts":105}"#, server: true)
         let afterHbErrAt = streamApp.streamTreesAt
+        check("perf: heartbeat invalidates encoded replay and keeps fresh complete state",
+              streamApp.dashSnapJSON == nil && streamApp.dashSnapObj?["ts"] as? Int == 105 &&
+              (streamApp.dashSnapObj?["pucks"] as? [[String: Any]])?.first?["name"] as? String == "ws-a")
+        let clocks = mergedDashboardMetadata(["ts": 100, "rev": "a:1", "pucks": [["name": "a"]]],
+                                             ["ts": 105, "rev": "b:2"], primaryHost: "remote", secondaryHost: "local")
+        let heartbeatClocks = clocks["halves"] as? [[String: Any]]
+        check("perf: merged heartbeat retains independent host clocks without rows",
+              clocks["pucks"] == nil && clocks["trees"] == nil && clocks["ts"] as? Int == 105 &&
+              heartbeatClocks?.compactMap { $0["ts"] as? Int } == [100, 105] && heartbeatClocks?.compactMap { $0["rev"] as? String } == ["a:1", "b:2"])
         streamApp.dashFrame(#"{"kind":"delta","seq":3,"base_seq":2,"rev":2,"basement_rev":1,"basement_error":true,"ts":110,"pucks":[{"name":"ws-a"}]}"#, server: true)
         let afterDeltaErrAt = streamApp.streamTreesAt
         // None of those may have re-held old pane_events for a new window

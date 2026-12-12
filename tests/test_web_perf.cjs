@@ -53,8 +53,25 @@ async function bootTerm(browser) {
   return page;
 }
 
-// The app hands the page whole snapshots only (Swift's DashStreamState folds the stream's deltas and heartbeats), so this
-// drives mc.update with full snapshots the way publishDashSnap does.
+test("dashboard: compact ticks replace meters and preserve pending actions until the stream agrees", async browser => {
+  const page = await bootDash(browser);
+  const result = await page.evaluate(p => {
+    const ts = 1800000000;
+    mc.update({ts, rev: "a:1", pucks: [p], trees: [], hostMetrics: {cpu: 5}});
+    mc.fullsend({name: p.name, full_send: true});
+    mc.steward({name: p.name, steward: true});
+    mc.heartbeat({ts: ts+1, usage: [], halves: [{host: "local", ts, rev: "a:1"}]});
+    const pending = [ui.raw.ts, ui.raw.pucks[0].steward, !!ui.raw.pucks[0].full_send,
+      ui.fsing[p.name], Object.hasOwn(ui.raw, "hostMetrics"), ui.hostTs.local];
+    mc.update({ts: ts+2, rev: "a:2", pucks: [{...p, full_send: true}], trees: []});
+    mc.heartbeat({ts: ts+3});
+    return [pending, ui.raw.pucks[0].full_send, Object.hasOwn(ui.fsing, p.name), ui.raw.rev];
+  }, mkPuck("alpha"));
+  assert.deepStrictEqual(result, [[1800000001, false, false, true, false, 1800000000], true, false, "a:2"]);
+  assert.deepStrictEqual(page._errs, []);
+  await page.close();
+});
+
 test("dashboard: a full mc.update keeps unchanged cells and #q, drops removed pucks, and repaints a changed ring", async browser => {
   const page = await bootDash(browser);
   const p1 = mkPuck("alpha", { state: "raised", step: "merge" });

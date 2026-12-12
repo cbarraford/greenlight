@@ -387,6 +387,8 @@ ssh <host> cat <repo>/scripts/dev.py | python3 - install <host> <repo>
 
 ## Tests
 
+Run `make perf` for synthetic timings, operation counts and memory checks. See the [performance scorecard](docs/performance.md) for fixtures, results and measurement limits.
+
 `make test` runs all of these plus a Swift typecheck; `make help` lists the other targets (build, report, sync, dev-status).
 
 ```bash

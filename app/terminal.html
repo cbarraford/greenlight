@@ -98,7 +98,7 @@ body.noside:not(.sliding) #side,body.noside:not(.sliding) #sdv{display:none}  /*
 /* the status pill (§10.5): tint, glyph, label; neutral states are element.rest */
 .badge{display:flex;align-items:center;gap:4px;flex-shrink:0;height:20px;padding:0 6px;box-sizing:border-box;border-radius:var(--r-full);background:var(--tn-bg,var(--fill));color:var(--tn,var(--dim));font:500 var(--fs-cap)/14px var(--font);white-space:nowrap}
 @keyframes spin{to{transform:rotate(360deg)}} .spin,svg[data-icon="working"]{animation:spin .9s linear infinite}
-body.gl-hidden *,body.paused *{animation-play-state:paused !important}
+body.gl-hidden *,body.paused *,.ws[data-offscreen] svg[data-icon="working"]{animation-play-state:paused !important}
 .tm{position:relative;display:flex;align-items:center;gap:8px;height:28px;padding:0 4px 0 28px;box-sizing:border-box;border-radius:var(--r-sm);color:var(--dim)}
 .tm.on{color:var(--fg)} .tm.ns{margin-top:4px} /* a new set of tabs */
 /* the row's state: the status glyph in its colour (§10.12); no glyph is a quiet ring */
@@ -2091,8 +2091,8 @@ function patchNode(oldEl, newEl, container){
     else if (oldEl.getAttribute(a) !== v) oldEl.setAttribute(a, v);
   }
   for (const fn of ["onclick", "ondblclick", "oncontextmenu", "onkeydown"]) if (newEl[fn] || oldEl[fn]) oldEl[fn] = newEl[fn];
-  oldEl._ws = newEl._ws;
-  if (container) { patchKeyed(oldEl, [...newEl.children]); return oldEl }
+  oldEl._ws = newEl._ws; oldEl._rowSig = newEl._rowSig;
+  if (container) { patchKeyed(oldEl, newEl._rows || [...newEl.children]); return oldEl }
   const oldSig = oldEl._htmlSig ?? (oldEl._htmlSig = oldEl.innerHTML), sig = newEl.innerHTML;
   if (oldSig !== sig) { oldEl.replaceChildren(...newEl.childNodes); oldEl._htmlSig = sig }
   return oldEl;
@@ -2102,9 +2102,13 @@ function patchKeyed(parent, next){
   for (const c of parent.children) if (c.dataset?.k) byKey.set(c.dataset.k, c);
   const out = next.map(n => {
     const k = n.dataset?.k, old = k && byKey.get(k);
-    if (!old || old.tagName !== n.tagName) { if (!n.dataset?.box) n._htmlSig = n.innerHTML; return n }
+    if (!old || old.tagName !== n.tagName) {
+      if (n._rows) { n.append(...n._rows); delete n._rows }
+      if (!n.dataset?.box && !n._rowSig) n._htmlSig = n.innerHTML;
+      return n;
+    }
     byKey.delete(k);
-    return patchNode(old, n, !!n.dataset?.box);
+    return old === n ? n : patchNode(old, n, !!n.dataset?.box);
   });
   syncChildren(parent, out);
 }
@@ -3067,6 +3071,23 @@ let waitTrees = [], waitT = 0, listOk = true, hostsPending = false, focusWait = 
 let projects = [], allP = [], treesIn = false;  // yours; yours merged with the repos' files (what everything else reads)
 const pid = n => "p" + n.toLowerCase().replace(/\W+/g, "_").slice(0, 40);
 const acct = () => activeOnly()?.length === 1 ? allP.find(p => p.id === activeOnly()[0]) : null;
+// Rebuild on either project or tree replacement. Explicit assignments always win,
+// then the first project containing any main checkout (including across hosts).
+const repoOwners = new Map(), projectRepos = new Map();
+function indexProjects(){
+  repoOwners.clear(); projectRepos.clear();
+  for (const p of allP) for (const r of p.repos) if (!repoOwners.has(r)) repoOwners.set(r, p);
+  const mains = trees.filter(w => w.main && w.project);
+  for (const p of allP) {
+    if (!p.dirs.length) continue;
+    for (const w of mains) if (!repoOwners.has(w.project) && p.dirs.some(d => under(w.path, d))) repoOwners.set(w.project, p);
+  }
+  for (const w of trees) if (w.project) {
+    const owner = repoOwners.get(w.project);
+    if (!projectRepos.has(owner)) projectRepos.set(owner, new Set());
+    projectRepos.get(owner).add(w.project);
+  }
+}
 function merge(){
   allP = projects.map(p => ({...p, repos: [...p.repos], own: true}));
   for (const w of trees) {
@@ -3077,6 +3098,7 @@ function merge(){
     if (!p.repos.includes(w.project)) { p.repos.push(w.project); (p.file ||= []).push(w.project) }
   }
   allP.forEach(p => { const m = trees.filter(w => w.main && p.repos.includes(w.project)); p.home = m.find(w => w.cfg) || m[0] });  // where Save to repo writes
+  indexProjects();
   if (treesIn) acctCfg = acct()?.home?.cfg || {};  // until the trees come, the copy the layout saved
   offer();
 }
@@ -3084,9 +3106,9 @@ let ONLY = (() => { try { const o = JSON.parse(q.get("only") || "null"); return 
 // Keep the saved pick so a project that comes back is picked again; show All while none of its ids are listed.
 const activeOnly = () => { if (!ONLY || !treesIn) return ONLY; const live = ONLY.filter(id => !id || allP.some(p => p.id === id)); return live.length ? live : null };
 const under = (path, d) => path === d || path?.startsWith(d + "/");
-// a workspace's project is its repo's (repoIn: the project that names the repo, else the one holding its main checkout), wherever the ADE
+// a workspace's project is its repo's (the project that names the repo, else the one holding its main checkout), wherever the ADE
 // put the worktree; only a tree whose repo is in none goes by its own folder
-const projOf = w => (w.project ? repoIn(allP, w.project) : undefined) ?? allP.find(p => p.dirs.some(d => under(w.path, d)));
+const projOf = w => (w.project ? repoOwners.get(w.project) : undefined) ?? allP.find(p => p.dirs.some(d => under(w.path, d)));
 const inView = w => !activeOnly() || activeOnly().includes(projOf(w)?.id ?? "");
 const DIR_OK = d => /^\/[\w./@+-]{1,300}$/.test(d) && !d.includes("..");  // as the app's paneWhere
 // what this window lists: in-view trees, plus each in-view project's folders that aren't a tree already
@@ -3212,7 +3234,7 @@ function sideGroups(){
   all.sort((a, b) => mine(a) - mine(b));
   const label = w => projOf(w)?.name || w.project || NML;  // a repo in no project keeps its own header
   return SECS.map(([k, name]) => [k, name, all.filter(w => sec(w) === k)
-    .reduce((m, w) => m.set(label(w), [...(m.get(label(w)) || []), w]), new Map())]).filter(x => x[2].size);
+    .reduce((m, w) => { const k = label(w); if (!m.has(k)) m.set(k, []); m.get(k).push(w); return m }, new Map())]).filter(x => x[2].size);
 }
 // open the section and project a workspace is listed under (a new one must not land in a collapsed group)
 function reveal(ws){
@@ -3396,6 +3418,21 @@ function sideDragStart(e){
   addEventListener("mousemove", move); addEventListener("mouseup", up); addEventListener("blur", up); addEventListener("keydown", esc, true); tree.addEventListener("scroll", scrolled);
 }
 $("tree").addEventListener("mousedown", sideDragStart);
+// An offscreen working badge otherwise animates every frame, even in a long idle sidebar.
+const watchedRows = new Set();
+const rowVisibility = new IntersectionObserver(entries => {
+  for (const {target, isIntersecting} of entries) target.toggleAttribute("data-offscreen", !isIntersecting);
+}, {root: $("tree")});
+function watchWorkingRows(){
+  for (const row of watchedRows) if (!row.isConnected) {
+    rowVisibility.unobserve(row);
+    watchedRows.delete(row);
+  }
+  for (const icon of $("tree").querySelectorAll('svg[data-icon="working"]')) {
+    const row = icon.closest(".ws");
+    if (row && !watchedRows.has(row)) { watchedRows.add(row); rowVisibility.observe(row) }
+  }
+}
 function renderSide(){
   const ades = new Set(trees.map(w => w.ade)).size > 1, rows = [];
   const byWs = new Map();
@@ -3425,16 +3462,31 @@ function renderSide(){
     r.ondblclick = e => { if (!e.target.closest(".ib")) rename(x, true) };
     return r;
   };
+  const prior = new Map([...$("tree").querySelectorAll(".ws")].map(r => [r.dataset.k, r]));
   const wsRow = (ws, w) => {
+    const bd = w && badge(w), bell = wsTabsFast(ws).some(x => x !== cur && paneOf(x).some(p => p.bell));
+    const menuForRow = e => { e.preventDefault(); wsMenu(e, ws, w) };
+    // Host rows get extra controls below. For workspace rows, only rebuild when
+    // visible data changes, but always give the menu the latest action targets.
+    const sig = w && JSON.stringify([ws === curWs, wsName(ws), ades, bell, bd, w.main, w.ade,
+      w.agent, w.state, w.why, w.branch, w.mr, w.steward, w.steward_drift]);
+    const old = prior.get("w" + ws);
+    prior.delete("w" + ws);
+    if (sig && old?._rowSig === sig) {
+      old.oncontextmenu = menuForRow;
+      rows.push(old, ...tmRows(ws));
+      return;
+    }
     const r = el("div", "ws" + (ws === curWs ? " on" : "") + (w?.main ? " main" : "")); r.setAttribute("role", "treeitem"); r.dataset.k = "w" + ws; r.setAttribute("aria-selected", ws === curWs);
-    const bd = w && badge(w), l1 = el("span", "l1");
+    r._rowSig = sig;
+    const l1 = el("span", "l1");
     if (!w?.ade) r.title = !ws || ws[0] === "@" ? `Shells on ${wsName(ws)}` : ws;  // a workspace row has its card instead (a tooltip would cover it)
     l1.append(dotEl(bd && AGENT_G[w.agent]?.[0] === bd[2] ? "" : w?.agent));  // the pill already says it: status once (§10.12)
     const n = el("span", "wn"); n.textContent = wsName(ws); l1.append(n);
     if (!bd && w?.state === "quiet" && w.why) { const y = el("span", "wy"); y.textContent = w.why.replace(/^waiting on /, ""); l1.append(y) }
     if (bd) { l1.insertAdjacentHTML("beforeend", pillHTML(bd)); l1.lastChild.title = w.why || bd[0] }
     if (ades && w?.ade) { const g = el("span", "tag"); g.textContent = {orca: "Orca", cmux: "cmux", herdr: "herdr", t3: "T3", basement: "Basement", native: "Basement"}[w.ade] || w.ade; l1.append(g) }
-    if (wsTabsFast(ws).some(x => x !== cur && paneOf(x).some(p => p.bell))) l1.insertAdjacentHTML("beforeend", I.bell(12));
+    if (bell) l1.insertAdjacentHTML("beforeend", I.bell(12));
     l1.append(iconBtn("ib", I.plus(13), "New set of tabs here", () => newTab(ws, undefined, true)));
     r.append(l1);
     if (w?.branch || w?.mr) {
@@ -3447,7 +3499,7 @@ function renderSide(){
       r.append(meta);
     }
     if (w?.ade) r._ws = ws;
-    r.onclick = () => openWs(ws); r.oncontextmenu = e => { e.preventDefault(); wsMenu(e, ws, w) };
+    r.onclick = () => openWs(ws); r.oncontextmenu = menuForRow;
     if ((!ws || ws[0] === "@") && hostOf(ws) === "local") r.ondblclick = e => { if (!e.target.closest(".ib")) renameLocal() };
     rows.push(r, ...tmRows(ws));
   };
@@ -3510,14 +3562,18 @@ function renderSide(){
       grp(sk + "/" + proj, proj, ws.length, "prj");
       if (!isShut(sk + "/" + proj)) ws.forEach(w => wsRow(w.path, w));
     }
-    const b = el("div", `box s-${sk}` + (isShut("§" + sk) ? " shut" : "")); b.setAttribute("role", "group"); b.dataset.k = "box:" + sk; b.dataset.box = "1"; b.append(...rows); out.push(b);
+    const b = el("div", `box s-${sk}` + (isShut("§" + sk) ? " shut" : "")); b.setAttribute("role", "group"); b.dataset.k = "box:" + sk; b.dataset.box = "1"; b._rows = rows.slice(); out.push(b);
   }
   if (treesIn && out.length === 1 && !visTrees().length) {
     const e = el("div", "nows", "No workspaces yet"), b = Object.assign(el("button", "", "New workspace…"), {type: "button"});
     e.dataset.k = "nows"; b.onclick = newWsDialog; e.append(b); out.push(e);
   }
   const back = $("tree").contains(document.activeElement);  // a re-render keeps the keyboard where it was
+  // Row handlers close over this render. Do not retain removed rows across refreshes.
+  prior.clear(); rows.length = 0;
   patchKeyed($("tree"), out);
+  out.length = 0;
+  watchWorkingRows();
   const items = treeItems(), at = items.find(x => x.dataset.k === treeKey) || items.find(x => x.classList.contains("on")) || items[0];
   items.forEach(x => { const ti = x === at ? "0" : "-1"; if (x.getAttribute("tabindex") !== ti) x.setAttribute("tabindex", ti) });
   if (back && at && document.activeElement !== at) at.focus({preventScroll: true});
@@ -3726,10 +3782,28 @@ const setTitle = () => { const t = $("shead").querySelector(".ttl");
   const only = activeOnly();
   t.textContent = only ? only.map(id => id ? allP.find(p => p.id === id)?.name ?? acctCfg.name : NML).filter(Boolean).join(", ") || "No projects" : "Workspaces";
   // the window bar names it too (not in the Pipe), centered like a title, with each project's square (none: All projects)
-  const hex = () => getComputedStyle(document.documentElement).getPropertyValue("--ds-neutral-9").trim();  // the app's project chip: neutral (§10.19 retires the squares)
-  t.title = t.textContent + " · Show projects…"; post({cmd: "title", text: only ? t.textContent : "All projects", colors: only ? only.map(id => hex(allP.findIndex(p => p.id === id))) : [],
-    ...treesIn ? {list: [...allP, null].map((p, i) => { const mine = w => (projOf(w)?.id ?? "") === (p ? p.id : ""), rs = reposOf(allP, p ?? undefined).filter(r => trees.every(w => w.project !== r || mine(w)));
-      return {id: p ? p.id : "", name: p ? p.name : NML, color: hex(p ? i : -1), repos: rs, paths: trees.filter(mine).map(w => w.path), busy: trees.filter(w => w.agent === "working" && mine(w)).length} })} : {}}) };  // list: only once treesIn, so boot never overwrites L1's project list with empty repos/paths
+  const color = getComputedStyle(document.documentElement).getPropertyValue("--ds-neutral-9").trim();
+  t.title = t.textContent + " · Show projects…";
+  const msg = {cmd: "title", text: only ? t.textContent : "All projects", colors: only ? only.map(() => color) : []};
+  if (treesIn) {  // boot must not overwrite L1's project list with empty repos/paths
+    const groups = new Map(), split = new Set();
+    for (const w of trees) {
+      const id = projOf(w)?.id ?? "";
+      if (!groups.has(id)) groups.set(id, {paths: [], busy: 0});
+      const group = groups.get(id);
+      group.paths.push(w.path);
+      if (w.agent === "working") group.busy++;
+      // A repo without a main can have individual worktrees in different folders.
+      // Never advertise the whole repo as unassigned in that case.
+      if (id && !repoOwners.has(w.project)) split.add(w.project);
+    }
+    msg.list = [...allP, undefined].map(p => {
+      const id = p?.id ?? "", repos = reposOf(p).filter(r => !split.has(r));
+      return {id, name: p ? p.name : NML, color, repos, ...(groups.get(id) ?? {paths: [], busy: 0})};
+    });
+  }
+  post(msg);
+};
 $("shead").querySelector(".ttl").onclick = () => pickProjects(true);  // the title names the window's projects: a click changes them (or edits them)
 setTitle();
 // a form in the modal: onOk() true closes it, false keeps it (a field said why). opt: cls "big" for the roomy layout (a title bar, a footer bar),
@@ -3759,9 +3833,7 @@ function dlgForm(title, body, ok, onOk, onEnd, {cls = "wide", sub = "", head = [
 }
 // Edit projects: Settings › Projects, the app's one editor for them (names, folders, repos); its saves come back as term.projects
 function editProjects(){ post({cmd: "settings", tab: "Projects"}) }
-// which project holds a repo: the one that names it, else one with a folder its main checkout sits in (projOf goes by each worktree)
-function repoIn(ps, r){ return ps.find(p => p.repos.includes(r)) ?? ps.find(p => trees.some(w => w.main && w.project === r && p.dirs.some(d => under(w.path, d)))) }
-function reposOf(ps, p){ return [...new Set(trees.filter(w => w.project && repoIn(ps, w.project) === p).map(w => w.project))] }  // hoisted: setTitle runs first
+function reposOf(p){ return [...(projectRepos.get(p) || [])] }
 const nRepos = n => `${n} repo${n === 1 ? "" : "s"}`;
 const sq = name => `<i class="sq" aria-hidden="true">${esc((String(name || "").trim()[0] || "·").toUpperCase())}</i>`;  // a project's monogram tag (DESIGN.md §10.19), never a colour
 const tilde = p => HOME && under(p, HOME) ? "~" + p.slice(HOME.length) : p;
@@ -3772,7 +3844,7 @@ function pickProjects(here){
   find.setAttribute("aria-label", "Filter projects");
   const tile = (v, name, sub, on, c) => `<label class="tile"><input type="checkbox" value="${esc(v)}" ${on ? "checked" : ""}>${c === false ? "" : sq(name)}<span><b>${esc(name)}</b><small>${esc(sub)}</small></span></label>`;
   const busy = rs => { const n = trees.filter(w => w.agent === "working" && rs.includes(w.project)).length; return n ? ` · ${n} agent${n === 1 ? "" : "s"} working` : "" };
-  const rsOf = [...allP, null].map(p => reposOf(allP, p ?? undefined));
+  const rsOf = [...allP, null].map(p => reposOf(p ?? undefined));
   grid.innerHTML = tile("*", "All projects", "Everything, and new projects as you add them", !some, false)
     + [...allP, null].map((p, i) => { const rs = rsOf[i]; return tile(p ? p.id : "", p ? p.name : NML, p || rs.length ? nRepos(rs.length) + busy(rs) : "Repos in no project", some && some.includes(p ? p.id : "")) }).join("");
   const boxes = [...grid.querySelectorAll("input")], all = boxes[0], tot = el("span", "tot");
