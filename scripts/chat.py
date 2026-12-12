@@ -26,6 +26,7 @@ import chief_perms  # noqa: E402
 import decisions  # noqa: E402
 import diag  # noqa: E402
 import harness  # noqa: E402
+import subscriptions  # noqa: E402
 import auto  # noqa: E402
 
 DIR = os.path.expanduser(os.environ.get("CHAT_DIR") or os.path.join(os.environ.get("GREENLIGHT_HOME") or "~/.greenlight", "chat"))  # CHAT_DIR: tests use a scratch session
@@ -157,7 +158,7 @@ def _approval_scope():
     return hashlib.sha256(json.dumps([sorted(scope["paths"]), sorted(scope["repos"])]).encode()).hexdigest()
 
 
-def save_denials_unlocked(denials, engine="claude"):
+def save_denials_unlocked(denials, engine="claude", subscription="default"):
     """Persist permission_denials (caller holds scope_lock) and return `approval` items; [] if write fails.
     Every denied call gets an item: exec (Run once: Greenlight runs it), rule, or blocked (shown, never approvable)."""
     store: dict[str, dict] = {}
@@ -179,7 +180,7 @@ def save_denials_unlocked(denials, engine="claude"):
         _approval_entry(tool, item, now, by_key, store, items)
     scope = _approval_scope() if store else ""
     for rec in store.values():
-        rec.update(engine=engine, scope=scope)
+        rec.update(engine=engine, scope=scope, subscription=subscription)
     try:
         _write_approvals(store)
     except OSError:
@@ -857,8 +858,6 @@ def session_path(engine, subscription=None):
 
 def session_owner(engine):
     """Subscription that last completed a turn for this provider and window."""
-    import subscriptions  # noqa: PLC0415 - avoid loading config before chat setup
-
     try:
         with open(os.path.join(DIR, f"session_owner_{engine}" + scope_suffix())) as fh:
             sub = fh.read().strip()
@@ -1895,6 +1894,22 @@ def _run_approved(execs, text, reservation, always=False):
             "Use this output and don't run it again:\n\n" + "\n\n".join(notes)), None
 
 
+def _approval_login(engine, approve_ids):
+    """Resolve the issuing login before consuming any one-use approvals or running commands."""
+    store = _load_approvals() or {}
+    profiles = {item["id"] for item in subscriptions.for_harness(engine)}
+    owner = None
+    for aid in approve_ids:
+        rec = store.get(aid.strip()) if isinstance(aid, str) else None
+        if not isinstance(rec, dict) or rec.get("engine", "claude") != engine:
+            continue  # the normal approval validation reports expired IDs and wrong providers
+        sub = rec.get("subscription", "default")
+        if not isinstance(sub, str) or sub not in profiles or (owner and owner != sub):
+            return None
+        owner = sub
+    return owner or "default"
+
+
 def _check_turn_ready_unlocked(path, model, approve_ids):
     """Verify the chat is free to start a turn (caller holds scope_lock); returns (birth, None) or (None, err_text)."""
     if os.path.exists(os.path.join(DIR, RESETTING)):
@@ -1913,7 +1928,11 @@ def _check_turn_ready_unlocked(path, model, approve_ids):
         return None, "Another message is still running in this chat."
     if approve_ids:
         engine, selected = harness.route(model)
-        if harness.is_capped(engine, selected):
+        owner = _approval_login(engine, approve_ids)
+        if not owner:
+            return None, "The issuing subscription is unavailable. Nothing ran. Ask again on the current login."
+        TURN["approval_login"] = owner
+        if harness.is_capped(subscriptions.key(engine, owner), selected):
             return None, f"{engine} is at its usage limit. Nothing ran. Retry this approval after the limit resets."
     birth = auto.process_start(os.getpid())
     if not birth:
@@ -1926,7 +1945,7 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
     global SCOPE_EXPECTED, SCOPE_DIR, SCOPE_TURN_TOKEN
     path = os.path.join(DIR, ACTIVE_TURN)
     token = uuid.uuid4().hex
-    for k in ("spawned", "first", "exited"):  # this turn's marks (run()), for its chat_turn event
+    for k in ("spawned", "first", "exited", "approval_login"):  # this turn's marks (run()), for its chat_turn event
         TURN.pop(k, None)
     TURN.update(t0=time.monotonic(), turn_kind=turn_diag_kind(text, compact, approve_ids))
     with scope_lock():
@@ -1991,6 +2010,7 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
             TURN.pop("stale_note", None)
             TURN.pop("allow", None)
             TURN.pop("approved_exec", None)
+            TURN.pop("approval_login", None)
             TURN.pop("done", None)
             TURN.pop("fallbacks", None)
             pending_denials = TURN.pop("pending_denials", None)
@@ -2006,7 +2026,7 @@ def _finalize_turn_unlocked(terminal, owned, had_stale, reserved_gen, delivery, 
     if stale_rearm and (not terminal or not terminal.get("ok")) and not os.path.exists(delivery):
         _mark_question_stale_unlocked()
     if terminal:
-        items = (save_denials_unlocked(pending_denials, TURN.get("harness", "claude"))
+        items = (save_denials_unlocked(pending_denials, TURN.get("harness", "claude"), TURN.get("subscription") or "default")
                  if owned and pending_denials is not None and scope_current_unlocked() and generation_unlocked() == reserved_gen else [])
         try:
             if items:
@@ -2420,26 +2440,21 @@ def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
 
 def _chat_candidates(model, effort, compact):
     primary_engine, primary_model = harness.route(model)
-    if compact or TURN.get("allow") or TURN.get("approved_exec") or TURN.get("turn_kind") == "approval":
-        import subscriptions  # noqa: PLC0415 - an approval or compact turn stays with one provider
-
+    if compact or TURN.get("allow") or TURN.get("approved_exec"):
         one = (primary_engine, primary_model, None if compact else effort)
-        if owner := session_owner(primary_engine):
+        if owner := TURN.get("approval_login") or session_owner(primary_engine):
             return [(subscriptions.key(primary_engine, owner), *one[1:])], False
         ready = harness.subscription_fallbacks([one])
         first = (subscriptions.key(primary_engine, subscriptions.for_harness(primary_engine)[0]["id"]), *one[1:])
         return (ready[:1] or [first]), False
     chain = harness.fallback_chain(model, effort, fallbacks=TURN.get("fallbacks"), slot="chat")
-    import subscriptions  # noqa: PLC0415 - the first configured login is the primary candidate
-
     ordered = harness.subscription_fallbacks(chain)
     first = subscriptions.key(chain[0][0], subscriptions.for_harness(chain[0][0])[0]["id"])
-    proactive = bool(ordered and ordered[0][0] != first)
+    proactive = bool(ordered and ordered[0] != (first, *chain[0][1:]))
     if proactive:
         to = subscriptions.split(ordered[0][0])[0]
         why = harness.is_capped(first, chain[0][1]) or "unavailable"
         emit(e="fallback", **{"from": chain[0][0]}, engine=to, model=ordered[0][1] or "default", reason=why)
-        harness._emit_fallback(chain[0][0], to, ordered[0][1], why)
     return ordered, proactive
 
 
@@ -2486,8 +2501,6 @@ def _tidy_image_attempt(result):
 
 def _run_chat_candidates(ordered, proactive, request):
     """Try the next available provider only when the previous attempt left no live shell."""
-    import subscriptions  # noqa: PLC0415 - resolve login for each attempt
-
     for idx, (keyed, model, effort) in enumerate(ordered):
         engine, sub = subscriptions.split(keyed)
         TURN.update(harness=engine, model=model, subscription=sub if sub != "default" else "",
@@ -2729,8 +2742,6 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
     ordered, proactive = _chat_candidates(model, effort, compact)
     if not ordered:
         return _turn_failure("All configured chat models are at their usage limits.")
-    import subscriptions  # noqa: PLC0415 - keep UI provider names independent of subscription keys
-
     keyed, model, _ = ordered[0]
     engine, sub = subscriptions.split(keyed)
     TURN.update(harness=engine, model=model, subscription=sub if sub != "default" else "", t=time.monotonic())
@@ -2991,7 +3002,10 @@ def dispatch(args):
         with scope_lock():
             adopt_legacy_scope_unlocked()  # a first Compact after upgrading still finds the window's old session
         compact_engine = harness.route(opt("--model"))[0]
-        if not session(compact_engine, subscription=session_owner(compact_engine)):
+        owner = session_owner(compact_engine)
+        if not owner and subscriptions.for_harness(compact_engine)[0]["id"] == "default":
+            owner = "default"
+        if not owner or not session(compact_engine, subscription=owner):
             emit(e="done", ok=True, text="Nothing to compact yet.", context=0, window=None, ms=None)
         else:
             turn("/compact", opt("--model"), None, compact=True)

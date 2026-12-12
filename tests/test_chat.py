@@ -5218,3 +5218,72 @@ def test_approval_and_compact_resume_the_subscription_that_answered(gl_home, mon
     assert chat.session("codex", subscription="default") == "legacy-codex"
     chat.clear_chat()
     assert chat.session_owner("claude") is None
+
+
+def test_chat_same_login_model_cap_emits_one_fallback(gl_home, monkeypatch):
+    import greenlight
+
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"subscriptions": [{"id": "a", "config_dir": str(gl_home)}]}})
+    monkeypatch.setattr(chat, "TURN", {"fallbacks": ["claude:sonnet"]})
+    monkeypatch.setattr(chat.harness, "installed", lambda engine: True)
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    events, diagnostics = [], []
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    monkeypatch.setattr(chat.harness, "_emit_fallback", lambda *args: diagnostics.append(args))
+    chat.harness.record_limit("claude#a", "Usage limit reached on this model", model="opus")
+    ordered, proactive = chat._chat_candidates("claude:opus", None, False)
+    assert proactive and ordered == [("claude#a", "sonnet", None)]
+    assert len(events) == len(diagnostics) == 1
+    assert events[0]["e"] == "fallback" and events[0]["model"] == "sonnet"
+
+
+def test_approval_requires_issuing_login_even_without_session(gl_home, monkeypatch):
+    import greenlight
+
+    _isolate_approvals(gl_home, monkeypatch)
+    monkeypatch.setattr(chat, "TURN", {})
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    profiles = [{"id": sub, "home": str(gl_home / sub)} for sub in ("a", "b")]
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": {"subscriptions": profiles}})
+    events, seen = [], []
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+
+    def run(cmd, engine, text, norm, **kwargs):
+        seen.append((chat.TURN["run_env"]["CODEX_HOME"], text))
+        if len(seen) == 1:
+            return None, "Please run /login"
+        if len(seen) == 2:
+            norm.denials = [{"tool_name": "Bash", "tool_input": {"command": "echo approved-on-b"}}]
+            return None, "provider stopped"
+        norm.reply = "ok"
+        norm.pending_done = {"e": "done", "ok": True, "text": "ok"}
+        return "b-session", None
+
+    monkeypatch.setattr(chat, "run", run)
+    chat.turn("check", "codex", None, fallbacks=[])
+    aid = next(e["items"][0]["id"] for e in events if e["e"] == "approval")
+    removed = profiles.pop()
+    chat.turn("Approved", "codex", None, approve_ids=[aid])
+    assert "subscription" in events[-1]["text"] and aid in chat._load_approvals()
+    profiles.append(removed)
+    chat.harness.record_limit("codex#b", "5-hour limit reached")
+    chat.turn("Approved", "codex", None, approve_ids=[aid])
+    assert "usage limit" in events[-1]["text"] and aid in chat._load_approvals()
+    assert len(seen) == 2 and not any(e["e"] == "approval_accepted" for e in events)
+    chat.harness.clear_limit("codex#b")
+    chat.turn("Approved", "codex", None, approve_ids=[aid])
+    assert len(seen) == 3 and seen[2][0] == removed["home"] and "(exit 0)\napproved-on-b" in seen[2][1]
+
+
+def test_compact_never_uses_legacy_session_for_named_login(gl_home, monkeypatch):
+    import greenlight
+
+    _isolate_approvals(gl_home, monkeypatch)
+    monkeypatch.setattr(chat, "TURN", {})
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"subscriptions": [{"id": "a", "config_dir": str(gl_home)}]}})
+    chat.session("claude", "old-session", subscription="default")
+    events = []
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    monkeypatch.setattr(chat, "turn", lambda *a, **kw: pytest.fail("compacted an unrelated profile"))
+    chat.dispatch(["compact", "--model", "claude-haiku-5-5"])
+    assert events[-1]["text"] == "Nothing to compact yet."
