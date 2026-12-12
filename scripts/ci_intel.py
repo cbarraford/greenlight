@@ -71,7 +71,8 @@ INFRA = (  # (class, pattern): high-confidence infrastructure failures, first ma
     ("runner", r"runner system failure|job failed \(system failure\)|job's log exceeded limit|"
                r"execution took longer than|job timed out|lost communication with the server|"
                r"the runner has received a shutdown signal|no space left on device|"
-               r"The hosted runner encountered an error|The operation was canceled"),
+               r"The hosted runner encountered an error|The operation was canceled|"
+               r"all 1 tryout slot\(s\) busy in .*/locks/gui after (?:\d+s|<dur>)"),
     ("registry", r"failed to pull image|ErrImagePull|ImagePullBackOff|error pulling image|toomanyrequests|"
                  r"manifest unknown|pull rate limit|error response from daemon: Get"),
     ("network", r"\b50[234]\b (?:bad gateway|service unavailable|gateway time-?out)|bad gateway|service unavailable|"
@@ -550,7 +551,10 @@ def _job_info(led, forge, project, job, budget, run, now, prefetched=None):
     _, jid = job_ref(job)
     key = f"{project}|{jid}" if jid else None
     if key and (hit := led["jobs"].get(key)) and (s := led["sigs"].get(hit["sig"])):
-        return {"sig": hit["sig"], **{k: s.get(k) for k in ("kind", "infra", "tests", "paths", "line", "job")}}
+        # Recheck old unknown failures when a new runner signature fits and the original log is still cached.
+        if (s.get("kind") != "unknown" or not any(rx.search(s.get("line") or "") for _, rx in INFRA_RES)
+                or not _log_file(project, jid).is_file()):
+            return {"sig": hit["sig"], **{k: s.get(k) for k in ("kind", "infra", "tests", "paths", "line", "job")}}
     if prefetched is not None and key in prefetched:
         log = prefetched[key]
     else:

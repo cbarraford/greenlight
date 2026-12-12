@@ -3131,7 +3131,9 @@ def _last_rebase_choice(lines):
     for i in range(len(lines) - 1, -1, -1):
         text = lines[i]
         if text.startswith("› "):
-            under = lines[i + 1:]
+            # A bordered composer separates the draft from its status line with a rule instead of a blank.
+            under = ["" if ade_common.CLOSE_RE.fullmatch(line.strip().replace(" ", "")) else line
+                     for line in lines[i + 1:]]
             if any(line.startswith(("›", "• ")) for line in under):
                 return ""
             if not ade_common.PLACEHOLDER_RE.fullmatch(text[2:]) and ade_common._codex_footer(under, True) == len(under):

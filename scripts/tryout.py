@@ -56,6 +56,7 @@ DEFAULT_MAX_SLOTS = 1
 DEFAULT_MIN_FREE_GB = 5.0
 DEFAULT_GC_HOURS = 24.0
 DEFAULT_SLOT_WAIT_SECS = 600
+GUI_WAIT_SECS = 30 * 60  # The single desktop serves CI and local suites in arrival order.
 SYNC_EXCLUDES = (
     ".git", "DerivedData", ".build", "Pods", "node_modules", ".swiftpm", "Carthage",
     "*.xcresult", ".DS_Store", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache",
@@ -156,7 +157,6 @@ def load_config(cwd: str | Path = ".") -> dict[str, Any]:
         "local_max_slots": default_local_max_slots(),
         "min_free_gb": DEFAULT_MIN_FREE_GB,
         "gc_hours": DEFAULT_GC_HOURS,
-        "slot_wait_secs": DEFAULT_SLOT_WAIT_SECS,
         "reuse_ci": False,
         "fail_fast": True,
         "split_pools": True,
@@ -903,7 +903,7 @@ def _exec_split_pools(
     cwd: Path, out_dir: Path, gate_list: list[str], slot_dir: Path, max_slots: int,
     want_screenshots: bool, fail_fast: bool, extra_env: dict[str, str] | None,
     slot_wait_secs: int = DEFAULT_SLOT_WAIT_SECS, gate_timeout: int | None = None,
-    deadline: float | None = None,
+    deadline: float | None = None, *, gui_wait_secs: int = GUI_WAIT_SECS,
 ) -> tuple[list[dict[str, Any]], list[str], list[str], list[str], list[str], dict[str, Any]]:
     """Run CPU gates (`typecheck`, `test-swift`) and GUI/browser gates (`test-ui`, `test-webkit`, shots) under separate pools."""
     cpu_gates = [g for g in gate_list if g in CPU_REMOTE_GATES]
@@ -933,7 +933,7 @@ def _exec_split_pools(
         skipped.extend(gui_gates)
     elif gui_gates or want_screenshots:
         gr, gd, gu, gsk, gsh, gtel = _run_gui_pool(
-            gui_gates, want_screenshots, cwd, out_dir, slot_wait_secs, fail_fast, extra_env, gate_timeout, deadline,
+            gui_gates, want_screenshots, cwd, out_dir, gui_wait_secs, fail_fast, extra_env, gate_timeout, deadline,
         )
         results.extend(gr)
         defects.extend(gd)
@@ -958,7 +958,7 @@ def exec_local(
     runner_label: str = "local",
     fail_fast: bool = True,
     split_pools: bool = False,
-    slot_wait_secs: int = DEFAULT_SLOT_WAIT_SECS,
+    slot_wait_secs: int | None = None,
     gate_timeout: int | None = None,
     budget_secs: float | None = None,
 ) -> dict[str, Any]:
@@ -970,6 +970,9 @@ def exec_local(
     if free_gb < min_free_gb:
         return {"ok": False, "error": f"insufficient disk space on {runner_label}: {free_gb} GB free < {min_free_gb} GB"}
 
+    gui_wait = GUI_WAIT_SECS if slot_wait_secs is None else slot_wait_secs
+    if slot_wait_secs is None:
+        slot_wait_secs = DEFAULT_SLOT_WAIT_SECS
     gate_list = list(gates)
     if want_fuzz and "bughunt-fuzz" not in gate_list:
         gate_list.append("bughunt-fuzz")
@@ -985,7 +988,8 @@ def exec_local(
         if split_pools:
             results, defects, unproven, skipped, shots, extra_tel = _exec_split_pools(
                 cwd, out_dir, gate_list, slot_dir, max_slots, want_screenshots, fail_fast,
-                swift_env or None, slot_wait_secs=slot_wait_secs, gate_timeout=gate_timeout, deadline=deadline,
+                swift_env or None, slot_wait_secs=slot_wait_secs, gui_wait_secs=gui_wait,
+                gate_timeout=gate_timeout, deadline=deadline,
             )
             telemetry.update(extra_tel)
         else:
@@ -1004,7 +1008,7 @@ def exec_local(
                     elif want_screenshots or GUI_REMOTE_GATES.intersection(gate_list):
                         # Flat runs retain their host capacity limit and also reserve the shared desktop.
                         results, defects, unproven, skipped, shots, extra_tel = _run_gui_pool(
-                            gate_list, want_screenshots, cwd, out_dir, slot_wait_secs, fail_fast,
+                            gate_list, want_screenshots, cwd, out_dir, gui_wait, fail_fast,
                             swift_env or None, gate_timeout, deadline,
                         )
                         telemetry.update(extra_tel)
@@ -1601,11 +1605,18 @@ def _execute_pending_gates(
     min_free = float(cfg.get("min_free_gb") or DEFAULT_MIN_FREE_GB)
     gc_hours = float(cfg.get("gc_hours") or DEFAULT_GC_HOURS)
     split_pools = bool(cfg.get("split_pools", True))
-    cfg_wait = max(1, int(cfg.get("slot_wait_secs") or DEFAULT_SLOT_WAIT_SECS))
+    # Unset lets each pool use its own default. Explicit zero keeps the old fallback.
+    cfg_wait = max(1, int(cfg["slot_wait_secs"] or DEFAULT_SLOT_WAIT_SECS)) if "slot_wait_secs" in cfg else None
     eff_budget = _finite_budget(budget_secs)
     slot_wait = min(15, max(1, int(eff_budget // 4))) if eff_budget is not None else cfg_wait
     gate_to = max(10, int(eff_budget)) if eff_budget is not None else None
     ssh_to = max(15, int(eff_budget)) if eff_budget is not None else 1200
+    if eff_budget is None and (want_screenshots or want_fuzz or GUI_REMOTE_GATES.intersection(pending)):
+        # Flat runs acquire host capacity before the desktop. Split runs may queue in two other pools.
+        cpu_pool = bool(CPU_REMOTE_GATES.intersection(pending))
+        other_pool = gates_override is not None and bool(set(pending) - CPU_REMOTE_GATES - GUI_REMOTE_GATES)
+        pools = int(cpu_pool) + int(other_pool) if split_pools else 1
+        ssh_to += (slot_wait or GUI_WAIT_SECS) + pools * (slot_wait or DEFAULT_SLOT_WAIT_SECS)
     if not pending and not want_screenshots and not want_fuzz:
         return {"ok": True, "tier": tier, "runner": "cache", "gates": [], "screenshots": [],
                 "defects": [], "unproven": [], "telemetry": {"runner_os": platform.system()}, "ts": int(time.time())}
@@ -2039,7 +2050,7 @@ def _ci_ui() -> int:
 
     folder = Path(REMOTE_GUI_DIR).expanduser()
     print("Waiting for the native test desktop")
-    with acquire_slot(folder, label=f"ci-{os.getpid()}"):
+    with acquire_slot(folder, wait_secs=GUI_WAIT_SECS, label=f"ci-{os.getpid()}"):
         for suffix, timeout in (("", 420), ("_l1", 300), ("_palette", 300)):
             suite = f"tests/test_uitest{suffix}.py"
             print(f"Running {suite}")
@@ -2072,7 +2083,7 @@ def main(argv: list[str] | None = None) -> int:
             gates = [g.strip() for g in a.gates.split(",") if g.strip()]
             env_split = os.environ.get("GREENLIGHT_TRYOUT_SPLIT_POOLS") == "1"
             env_ff = os.environ.get("GREENLIGHT_TRYOUT_FAIL_FAST") != "0"
-            env_wait = DEFAULT_SLOT_WAIT_SECS
+            env_wait = None
             env_budget: float | None = None
             with contextlib.suppress(ValueError):
                 if os.environ.get("GREENLIGHT_TRYOUT_SLOT_WAIT"):

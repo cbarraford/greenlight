@@ -1723,11 +1723,12 @@ def test_pending_rebase_question_is_for_display_only(gl_home, monkeypatch):
     assert "Ignore" not in status and "stale run" not in status and "asking" not in row["agent"]
     assert orchestrate.plan([row], {}, judge=False)[0]["do"] == "skip"
     original = tail[:]
-    for footer in ([], ["› "], ["› Ask Codex to do anything"], ["› draft", "", "  50% context left"]):
+    for footer in ([], ["› "], ["› Ask Codex to do anything"], ["› draft", "", "  50% context left"],
+                   ["─" * 50, "› draft", "─" * 50, "  gpt-5 · high"]):
         tail[:] = ["? Which side?", "  • Local", "  • Remote", *footer]
         greenlight._rebase_question(row, terms)
         assert row["rebase"]["question"] == "Which side? • Local • Remote"
-    for changed in (["› a new request"], ["› new", "• Done", "›", "", "  50% context left"],
+    for changed in (["─" * 50, "› new", "─" * 50], ["› a new request"], ["› new", "• Done", "›", "", "  50% context left"],
                     ["? Latest?", "  • one", "• incomplete"], ["› another", "? for shortcuts"]):
         tail[:] = original + changed
         greenlight._rebase_question(row, terms)
@@ -1791,6 +1792,32 @@ def test_ci_retry_rechecks_checkout_before_spending_budget(gl_home, monkeypatch)
     job = {"name": "tests", "url": "https://github.com/octo/greenlight/actions/runs/1/job/2", "id": "2"}
     action = {"do": "ci_retry", "generation": member["generation"], "jobs": [job], "sha": row["mr"]["sha"]}
     assert "checkout" in orchestrate.act_one(row, row["name"], action, {})[0]
+
+
+def test_retry_waits_for_unfetched_head(gl_home, git_repo, tmp_path):
+    remote = git_repo(branch="b7")
+    root = tmp_path / "checkout"
+    subprocess.run(["git", "clone", "-q", str(remote), str(root)], check=True)
+    subprocess.run(["git", "-C", str(remote), "commit", "--allow-empty", "-qm", "new head"], check=True)
+    sha = subprocess.check_output(["git", "-C", str(remote), "rev-parse", "HEAD"], text=True).strip()
+    row = _row(str(root))
+    row["mr"].update(role="author", pipeline="failed", sha=sha)
+    job = {"name": "native", "url": "https://github.com/octo/greenlight/actions/runs/1/job/2"}
+    info = orchestrate.ci_intel.classify("native", '"error": "all 1 tryout slot(s) busy in /locks/gui after 1800s"')
+    row["_ci"] = {"sha": sha, "jobs": [{**job, **info}]}
+    fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"], branch="b7")
+    for _ in range(2):
+        action = orchestrate.plan([row], {}, judge=False)[0]
+        assert action["do"] == "skip"
+        orchestrate.act_one(row, row["name"], action, {})
+        card = ws_state.load(row["card"])
+        assert "PR head" in dash._full_send_status(row, card, row["agent"])
+        assert not card.get("ci_retries")
+    subprocess.run(["git", "-C", str(root), "fetch", "-q", str(remote), "b7"], check=True)
+    retry = orchestrate.plan([row], {}, judge=False)[0]
+    assert retry["do"] == "ci_retry"
+    orchestrate._record_wait(row, retry)
+    assert not ws_state.load(row["card"])["full_send_wait"]
 
 
 def test_retry_loses_its_checkout_or_gains_a_commit(gl_home, git_repo, monkeypatch):

@@ -256,7 +256,7 @@ jobs:
       (needs.native-dispatch.result == 'success' || needs.native-dispatch.result == 'skipped')
     # The hosted desktops failed native keyboard/window checks in the pilot.
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "macOS"]') || 'macos-latest' }}
-    timeout-minutes: 30  # 10 min in the queue, 17 for the suites, 3 for setup
+    timeout-minutes: 55  # 30 min in the queue, 17 for the suites, 8 for setup and runner overhead
     # Replace only the pending first-attempt main job. Reruns of older commits use their own groups.
     concurrency:
       group: ${{ github.event_name == 'push' && github.run_attempt == 1 && 'tests-main-native-ui' || format('tests-native-{0}-{1}', github.run_id, github.run_attempt) }}

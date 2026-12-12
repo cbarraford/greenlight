@@ -1893,8 +1893,15 @@ def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
     if not waiting and (ci_act := ci_intel.gate(r, card)):
         if recovery and recovery.get("local_hold"):
             return recovery, False, records
-        if ci_act["do"] != "ci_retry" or (not recovery and not (generation and local_ahead(r))):
+        if ci_act["do"] != "ci_retry" or not generation:
             return ci_act, False, records
+        if not recovery:
+            relation = fullsend.relation(r)
+            if relation in ("synchronized", "behind"):
+                return ci_act, False, records
+            if relation != "ahead":
+                why = "Waiting to compare the checkout with the PR head before retrying CI"
+                return {"do": "skip", "why": why, "checkout_wait": True}, False, records
     latest = next((d for d in card["dispatches"] if d.get("sig") == s), None)
     if latest and time.time() - latest.get("ts", 0) < 120 and not latest.get("judged") and not (
             "out of tokens" in nxt["action"] and nxt.get("agent") and nxt["agent"] != latest.get("agent")):
@@ -3203,6 +3210,8 @@ def _record_wait(r, a):
     why = ""
     if a.get("local_hold"):
         why = "Decision required · " + a["why"]
+    elif a.get("checkout_wait"):
+        why = a["why"]
     elif a.get("publish"):
         why = "Ready to publish · Recorded rebase awaiting audited push"
     elif a.get("do") == "ci_hold":
