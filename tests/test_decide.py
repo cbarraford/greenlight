@@ -1004,6 +1004,7 @@ def test_claude_s_own_401_asks_the_next_harness(outage, monkeypatch, out):  # as
     {"result": '{"q0":{"p_yes":0.1,"p_yes":0.95}}'},
     {"result": '{"q0":{"p_yes":0.1},"q0":{"p_yes":0.95}}'},
     {"result": '{"q0":{"p_yes":NaN}}'},
+    {"type": "progress", "result": '{"q0":{"p_yes":0.95}}'},
     {"structured_output": {"q0": {"p_yes": 0.95}}},
     {"structured_output": {}, "result": '{"q0":{"p_yes":0.95}}'},
     {"result": '{"q0":{"p_yes":0.95},"q1":{}}'},
@@ -1174,7 +1175,8 @@ else:
 if name == 'agy':
     text = json.loads(text)['message']['content']
 schema = json.JSONDecoder().raw_decode(text[text.index('{'):])[0]
-(exe.parent / 'path').write_text(str(Path.cwd()))
+with (exe.parent / 'paths').open('a') as f:
+    print(Path.cwd(), file=f)
 assert schema['required'] == ['q0', 'q1', 'q2'] and not schema['additionalProperties']
 assert 'QUESTIONS' in text
 mode = os.environ['MODE']
@@ -1182,6 +1184,9 @@ with (exe.parent / 'calls').open('a') as f:
     print(mode, name, file=f)
 if mode in ('array', 'prose'):
     print(('[' if mode == 'array' else 'Interrupted: ') + '{"q0":{"p_yes":0.9},"q1":{"o0":0.1,"o1":0.9},"q2":{"o0":0.2,"o1":0.8}}')
+    sys.exit(0)
+if mode == 'quota' and name == 'claude':
+    print(json.dumps({'type':'result','is_error':True,'result':'HTTP 429 Too Many Requests'}))
     sys.exit(0)
 if mode == name:
     sys.exit('HTTP 429 Too Many Requests')
@@ -1225,5 +1230,10 @@ else:
         f"valid {primary}", f"{primary} {primary}", f"{primary} {backup}", f"held {backup}",
     ]
     assert harness.is_capped(primary) and not harness.is_capped(backup)
-    if "codex" in (primary, backup):
-        assert not Path((home / "path").read_text()).exists()
+    if backup == "claude":
+        assert {r["provider"] for r in ask("quota").values()} == {"local"}
+        assert (home / "calls").read_text().splitlines() == [*calls, "quota claude"]
+        assert harness.is_capped("claude")
+    paths = (home / "paths").read_text().splitlines()
+    assert len(paths) == len((home / "calls").read_text().splitlines())
+    assert all(not Path(path).exists() for path in paths)

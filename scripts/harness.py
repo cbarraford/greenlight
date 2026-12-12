@@ -832,7 +832,8 @@ def _run_toolless(h, cmd, text, timeout, cwd, timing, env=None):
 
 def complete_text_result(reply):
     """A tool-free Claude decision must be a completed text turn."""
-    return (isinstance(reply, dict) and not reply.get("is_error") and "structured_output" not in reply
+    return (isinstance(reply, dict) and reply.get("type", "result") == "result"
+            and not reply.get("is_error") and "structured_output" not in reply
             and reply.get("subtype", "success") == "success" and reply.get("stop_reason") in (None, "end_turn")
             and isinstance(reply.get("result"), str))
 
@@ -868,8 +869,11 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
                 continue
             return ""
         if p.returncode == 0:
-            if slot == "decide" and h == "claude" and not complete_text_result(_claude_result(p.stdout)):
-                return ""
+            if slot == "decide" and h == "claude":
+                reply = _claude_result(p.stdout)
+                # Explicit provider errors still need the quota and login handling below.
+                if not (reply and reply.get("is_error")) and not complete_text_result(reply):
+                    return ""
             ans = answer(h, p.stdout, timed=True)
             if ans:
                 clear_limit(h, m, started=started)
