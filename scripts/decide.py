@@ -18,7 +18,7 @@ Providers, from config.json's "system_one" ({"provider": "jev"|"haiku"|"local", 
          $GREENLIGHT_HOME/secrets/typesafe (`decide.py key` writes it from stdin).
   haiku  A fast model with structured JSON output, haiku_model (any id harness.route takes: claude-*, gpt-*, gemini-*,
          <harness>:<model>). A Claude one: the Messages API when ANTHROPIC_API_KEY (or $GREENLIGHT_HOME/secrets/anthropic)
-         is set, else `claude -p --json-schema`. Any other: its harness, toolless, the schema in the prompt.
+         is set, else `claude -p`. All CLI calls are tool-free with the schema in the prompt.
   local  No model: every answer is uninformative (bool 0.5, uniform choice, score 0.5) and says provider "local", so callers
          keep their own deterministic rules. It's the default, and what any failure falls back to.
 Answers from a model are cached in $GREENLIGHT_HOME/decide-cache.json (same state + questions → no new call for a day).
@@ -391,19 +391,51 @@ def _cli_timeout(c, default):
     return timeout
 
 
+def _json_prompt(text, schema):
+    return ("Reply with only a JSON object matching this JSON schema, no prose and no code fence:\n"
+            + json.dumps(schema) + "\n\n" + text)
+
+
+def _claude_answers(reply, schema):
+    """Validate the exact question and probability fields previously enforced by Claude's schema tool."""
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate field")
+        return fields
+
+    result = reply.get("result")
+    if "structured_output" in reply or not isinstance(result, str):
+        raise RuntimeError("haiku via claude -p: expected a text result")
+    try:
+        answers = json.loads(result, object_pairs_hook=unique_fields)
+    except ValueError:
+        raise RuntimeError("haiku via claude -p: reply wasn't JSON") from None
+    props = schema["properties"]
+    if not isinstance(answers, dict) or answers.keys() != props.keys():
+        raise RuntimeError("haiku via claude -p: invalid question fields")
+    for key, values in answers.items():
+        if not isinstance(values, dict) or values.keys() != props[key]["properties"].keys():
+            raise RuntimeError("haiku via claude -p: invalid probability fields")
+        if any(isinstance(v, _BOOL) or not isinstance(v, int | float) for v in values.values()):
+            raise RuntimeError("haiku via claude -p: expected numeric probabilities")
+    return answers
+
+
 def _haiku_cli(h, model, api_model, text, schema, qs, keys, c):
     import harness  # noqa: PLC0415
     if c.get("_deadline") is not None and c["_deadline"] < 2.0:
         raise RuntimeError("haiku via claude -p: deadline too short for CLI startup")
     if h != "claude" or harness.is_capped("claude", api_model):
         return agent_answer(h, api_model if h == "claude" else model, text, schema, qs, keys, c)
-    cmd, text = harness.argv("claude", text, model=api_model, tools=False, system=HAIKU_SYSTEM)
-    cmd.extend(["--output-format", "json", "--json-schema", json.dumps(schema)])
+    # --json-schema registers StructuredOutput even with --tools "".
+    cmd, prompt = harness.argv("claude", _json_prompt(text, schema), model=api_model, tools=False, system=HAIKU_SYSTEM)
+    cmd.extend(["--output-format", "json"])
     cli_timeout = _cli_timeout(c, 60)
     started = time.time()
     try:
         with harness.restricted_workspace("gl-decide-", c.get("_cli_env")) as (empty, env):
-            p = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=cli_timeout, cwd=empty, env=env)
+            p = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=cli_timeout, cwd=empty, env=env)
     except FileNotFoundError:
         return agent_answer(h, model, text, schema, qs, keys, c, exclude=("claude",))
     except (OSError, subprocess.SubprocessError) as e:
@@ -413,11 +445,10 @@ def _haiku_cli(h, model, api_model, text, schema, qs, keys, c):
     except ValueError:
         d = None
     if p.returncode == 0 and isinstance(d, dict) and not d.get("is_error"):
-        if isinstance(d.get("structured_output"), dict):
-            harness.clear_limit("claude", api_model, started=started)
-            return haiku_parse(qs, keys, d["structured_output"])
-        # an answer in prose: never a login or a limit, whatever 401 or logout it quotes from a pane
-        raise RuntimeError(f"haiku via claude -p: no structured output ({d.get('subtype')})")
+        # Never treat login or limit messages quoted in the model's prose as CLI errors.
+        answers = haiku_parse(qs, keys, _claude_answers(d, schema))
+        harness.clear_limit("claude", api_model, started=started)
+        return answers
     detail = (d.get("result") or d.get("subtype") or "") if isinstance(d, dict) else p.stdout
     err_text = f"{p.stderr}\n{detail}".strip()
     limited, logged_out = harness.is_limit_error(err_text), _login_failed(err_text)
@@ -442,8 +473,7 @@ def _login_line(err_text):
 def agent_answer(h, model, text, schema, qs, keys, c, exclude=()):
     """The haiku provider on another harness (codex, agy, ...): toolless, the schema in the prompt, the JSON out of the reply."""
     import harness
-    prompt = (HAIKU_SYSTEM + "\n\nReply with only a JSON object matching this JSON schema, no prose and no code fence:\n"
-              + json.dumps(schema) + "\n\n" + text)
+    prompt = HAIKU_SYSTEM + "\n\n" + _json_prompt(text, schema)
     cli_timeout = _cli_timeout(c, 90)
     try:
         out = harness.ask(prompt, model=f"{h}:{model}" if model else h, effort="low", timeout=cli_timeout,

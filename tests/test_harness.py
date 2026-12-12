@@ -980,6 +980,7 @@ def test_claude_offline_request_excludes_automatic_file_references(gl_home, git_
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
     import bughunt
+    import decide
 
     binary = shutil.which("claude")
     # Exercise the missing binary path on every host, including those without an installed CLI.
@@ -1033,6 +1034,12 @@ def test_claude_offline_request_excludes_automatic_file_references(gl_home, git_
                 assert not requests  # older Claude versions reject the invocation before contacting the API
                 return
             assert 0 < first < len(requests)
+            before_decision = len(requests)
+            monkeypatch.delenv("ANTHROPIC_API_KEY")
+            monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "offline")
+            result = decide.batch(prompt, {"q": {"question": "Done?"}}, model=decide.HAIKU, timeout=30)
+            assert result["q"]["provider"] == "local"
+            assert any(b"QUESTIONS" in body for body in requests[before_decision:])
         finally:
             server.shutdown()
     for body in requests:
