@@ -361,14 +361,28 @@ def record_limit(name: str, text: str = "", model: str | None = None, now: float
     return until
 
 
+def _limit_names(name: str) -> tuple[str, ...]:
+    """Include pre-profile records only for the login inheriting the old credentials."""
+    provider, sub = subscriptions.split(name)
+    # Old records have no path. A caller's current environment must not move a cap between logins.
+    if sub != "default" and subscriptions.legacy_subscription(provider) == sub:
+        return name, provider
+    return (name,)
+
+
+def _limit_keys(name: str, model: str | None) -> set[str]:
+    model = effective_model(name, model)
+    return {key for login in _limit_names(name) for key in (login, _model_key(login, model))}
+
+
 def recorded_until(name: str, now: float | None = None, *, model: str | None = None, all_models: bool = False) -> float | None:
     """The end of provider `name`'s recorded limit (provider-limits.json) while it holds, else None. A stored end that
     isn't believable (not finite, past MAX_KNOWN_RESET out) holds nothing."""
     t = time.time() if now is None else now
     limits = _load_limits()
-    keys = [name, _model_key(name, effective_model(name, model))]
+    keys = _limit_keys(name, model)
     if all_models:
-        keys.extend(key for key in limits if key.startswith(name + ":"))
+        keys.update(key for key in limits if key.partition(":")[0] in keys)
     until = max(_until_of(limits.get(key, {}), t) for key in keys)
     return until if until > t else None
 
@@ -377,7 +391,7 @@ def limit_lapsed(name: str, now: float | None = None, *, model: str | None = Non
     """Whether provider `name` had a limit recorded that no longer holds it (its reset passed, or a successful call
     cleared it), and usage.json doesn't cap it either. False when none was ever recorded: then nothing is known."""
     limits = _load_limits()
-    return (name in limits or _model_key(name, effective_model(name, model)) in limits) and cap_until(name, model, now) is None
+    return bool(_limit_keys(name, model).intersection(limits)) and cap_until(name, model, now) is None
 
 
 def cap_until(name: str, model: str | None = None, now: float | None = None) -> float | None:
@@ -430,13 +444,13 @@ def clear_limit(name: str, model: str | None = None, *, started: float | None = 
             clear_limit(subscriptions.key(name, sub["id"]), model, started=started)
         return
     all_models = model is None and started is None
-    keys = {name, _model_key(name, effective_model(name, model))}
+    keys = _limit_keys(name, model)
     if not all_models and not keys.intersection(_load_limits()):
         return
     with contextlib.suppress(OSError), _limits_lock():
         limits = _load_limits(use_cache=False)
         if all_models:
-            keys.update(k for k in limits if k.startswith(name + ":"))
+            keys.update(k for k in limits if k.partition(":")[0] in keys)
         removed = False
         for key in keys.intersection(limits):
             rec = limits[key]

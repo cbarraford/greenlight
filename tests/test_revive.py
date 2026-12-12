@@ -82,6 +82,24 @@ def test_configured_claude_launch_and_revive_keep_subscription_and_sid(home, mon
     assert ab._revive_order({session: live[session]})[0][1] == live[session]
 
 
+def test_live_mixed_providers_and_removed_profile(home, monkeypatch):
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {
+        "claude": {"subscriptions": [{"id": "personal", "config_dir": str(home)}]},
+        "codex": {"subscriptions": [{"id": "team", "home": str(home / "team")}]},
+    })
+    profiles = {"mc-aaaa0001": "personal", "mc-aaaa0002": "team", "mc-aaaa0003": "removed"}
+    monkeypatch.setattr(ab, "tmux", lambda cmd, flag, name, var: f"{var}={profiles[name]}")
+    (home / "sessions").mkdir()
+    (home / "sessions" / "1.json").write_text(json.dumps({
+        "sessionId": "exact-sid", "kind": "interactive", "tmux": "mc-aaaa0001:@1.%2",
+    }))
+    panes = [pane("mc-aaaa0002", "/b", "codex"), pane("mc-aaaa0001", "/a", "claude", "%2"),
+             pane("mc-aaaa0003", "/c", "claude", "%3")]
+    live = ab._live(panes, ab._path_map(["/a", "/b", "/c"]), {})
+    assert {s: a["subscription"] for s, a in live.items()} == profiles
+    assert {s: a["sid"] for s, a in live.items() if "sid" in a} == {"mc-aaaa0001": "exact-sid"}
+
+
 def test_revive_keeps_two_subscription_sessions_in_same_folder(home):
     agents = {f"mc-aaaa000{i}": {"path": "/w", "cwd": "/w", "harness": "claude", "subscription": sub}
               for i, sub in ((1, "a"), (2, "b"))}

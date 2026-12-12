@@ -264,7 +264,7 @@ For separate Claude or Codex logins, list the existing credential directories in
 }
 ```
 
-Each `id` must be unique within its provider and cannot be `default`. Credential paths must be absolute or start with `~/`. The footer and Settings show each login's state and reset windows. `python3 scripts/harness.py limits` shows per-subscription limits; `limits --clear claude:work` clears one recorded cooldown, while `limits --clear claude` clears them all.
+Each `id` must be unique within its provider and cannot be `default`. Credential paths must be absolute or start with `~/`. Settings shows each login’s sign-in state. Open the footer usage meters to see each login’s reset windows. `python3 scripts/harness.py limits` shows per-subscription limits; `limits --clear claude:work` clears one recorded cooldown, while `limits --clear claude` clears them all.
 
 Set `agents` to the harnesses you want Greenlight to use. In `config.json`, `model_fallbacks` accepts an ordered list of model IDs, with optional `@effort`, for each workflow. For example:
 

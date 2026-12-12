@@ -31,6 +31,7 @@ Options: `automerge`
 ## Checklist
 
 - `tests/test_uitest.py` (injecting or changing a dashboard puck): Hold the incoming stream revision steady on single and merged feeds. Check the open picker turns into the trust sheet immediately and no answer is sent. Inspect the light and dark trust sheet and queue screenshots from mini. If a later check fails, the native log lists each path under `trust screenshot`.
+- Subscription changes in Basement, chat or routing: Scan simultaneous Claude and Codex panes with different profile IDs on one server and restore the exact Claude session. Adopt a capped implicit login as a named profile and check routing and targeted clear, including `claude:default` before adoption. Send twice with Claude IDs `owner_claude` and `codex`, checking the actual resume ID and the legacy Codex file. Compare documented usage and sign-in details with Settings and the footer.
 
 - `scripts/hook_setup.py` (Codex relay hook deadlines): Install and reinstall the hooks, then exercise a real permission hook during a cold Simulator boot under load. Confirm it reaches the stream without a hook timeout, and record both the hook deadline and delivery time.
 

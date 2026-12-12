@@ -773,7 +773,8 @@ def tokens(norm):
 def session_path(engine, subscription=None):
     base = "session" if engine == "claude" else f"session_{engine}"
     if sub := TURN.get("subscription") if subscription is None else ("" if subscription == "default" else subscription):
-        base += f"_{sub}"
+        # Keep legacy files, owner markers and window suffixes distinct even on case-insensitive disks.
+        base = f"session_{engine}.{sub.encode().hex()}"
     return os.path.join(DIR, base + scope_suffix())
 
 

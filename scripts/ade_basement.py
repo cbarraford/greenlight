@@ -1144,8 +1144,10 @@ def _claude_sids(session_subs=None):
     `claude --resume` takes, where `--continue` could pick a headless audit run in the same folder."""
     session_subs = session_subs or {}
     roots = {None: CLAUDE_SESSIONS}
-    for sub in set(session_subs.values()) - {None}:
-        roots[sub] = Path(subscriptions.environment("claude", sub)["CLAUDE_CONFIG_DIR"]) / "sessions"
+    active = set(session_subs.values())
+    for profile in subscriptions.for_harness("claude"):
+        if profile["id"] in active and "config_dir" in profile:
+            roots[profile["id"]] = Path(profile["config_dir"]).expanduser().resolve() / "sessions"
     best: dict[str, tuple[int, str]] = {}
     for sub, root in roots.items():
         for f in root.glob("*.json"):
@@ -1173,23 +1175,19 @@ def session_subscription(session):
 
 def _live(ps, pm, recs):
     """{session: {path, harness[, sid]}}: our sessions whose pane runs an agent now, by what runs (a quit Claude leaves its title)."""
-    out, sids = {}, None
-    session_subs: dict[str, str | None] = {}
+    out = {}
     for p in ps:
         s, owner = p.get("session") or "", _owner_of(p["cwd"], pm)
         kind = owner and last_agent.SESSION_RE.fullmatch(s) and _pane_kind(p, owner, recs)
         if not kind or last_agent.cmd(p) not in last_agent.CMDS[kind]:
             continue
-        sub = session_subs.setdefault(s, session_subscription(s))
-        if kind == "claude" and sids is None:
-            for candidate in ps:
-                other = candidate.get("session") or ""
-                if other and other not in session_subs:
-                    session_subs[other] = session_subscription(other)
-            sids = _claude_sids(session_subs)
-        sid = (sids or {}).get(s) if kind == "claude" else None
-        out[s] = {"path": owner, "cwd": p["cwd"], "harness": kind, **({"sid": sid} if sid else {}),
-                  **({"subscription": sub} if sub else {})}  # cwd: where its session is kept
+        sub = session_subscription(s)
+        out[s] = {"path": owner, "cwd": p["cwd"], "harness": kind, **({"subscription": sub} if sub else {})}
+    claude = {s: a.get("subscription") for s, a in out.items() if a["harness"] == "claude"}
+    if claude:
+        sids = _claude_sids(claude)
+        for s in claude.keys() & sids.keys():
+            out[s]["sid"] = sids[s]
     return out
 
 

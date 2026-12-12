@@ -1,6 +1,8 @@
 """Tests for scripts/harness.py argv builders, routing, and chat.Norm mappers across all harnesses."""
 import json
 import shlex
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -499,6 +501,31 @@ def test_proactive_usage_cap_cooldown_and_ordering(harness_env, gl_home, monkeyp
     ordered, skipped = harness.order_by_availability(chain, now=now)
     assert ordered == chain[1:]
     assert skipped == {chain[0]: "usage_cap"}
+
+
+def test_adopt_legacy_cooldown_and_clear(harness_env, gl_home, monkeypatch):
+    monkeypatch.setenv("HOME", str(gl_home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    end = harness.record_limit("claude", "Usage limit reached. Resets in 2h")
+    harness_env["claude"] = {"subscriptions": [
+        {"id": "work", "config_dir": "~/.claude"},
+        {"id": "personal", "config_dir": "~/.claude-b"},
+    ]}
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(gl_home / ".claude-b"))
+    harness.clear_limit("claude#personal")
+    assert harness_limits.recorded_until("claude#work") == int(end)
+    assert harness.subscription_fallbacks([("claude", None, None)]) == [("claude#personal", None, None)]
+    harness.clear_limit("claude#work")
+    assert harness.is_capped("claude#work") is None
+    assert harness_limits.recorded_until("claude") is None
+
+
+def test_clear_explicit_default_cli(harness_env):
+    harness.record_limit("claude")
+    result = subprocess.check_output([sys.executable, harness.__file__, "limits", "--clear", "claude:default"])
+    status = json.loads(result)
+    assert status["cleared"] and not status["capped"] and status["subscription"] == "default"
+    assert harness_limits.recorded_until("claude") is None
 
 
 def test_subscription_limits_do_not_cap_sibling(harness_env, gl_home, monkeypatch):

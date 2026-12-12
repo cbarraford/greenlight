@@ -731,7 +731,9 @@ if __name__ == "__main__":
             sys.exit(f"unknown subscription {h}:{sub}")
         keyed = subscriptions.key(h, sub) if sep else h
         clear_limit(keyed)
-        st = limits_status()[h]["subscriptions"][sub] if sep else limits_status()[h]
+        st = limits_status()[h]
+        if keyed != h:
+            st = st["subscriptions"][sub]
         cleared = all(harness_limits.recorded_until(k, all_models=True) is None for k in
                       ([keyed] if sep else [subscriptions.key(h, s["id"]) for s in subscriptions.for_harness(h)]))
         print(json.dumps({"harness": h, **({"subscription": sub} if sep else {}), "cleared": cleared, **st,
