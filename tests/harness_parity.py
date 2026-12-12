@@ -48,12 +48,13 @@ def fixture(repo):
     scope = dash.BoardAllow()
     scope.projects, scope.outside = ["org/inside"], ["org/outside"]
     context = chat.board_note("parityprobe", snapshot=("", scope))
-    if "excluded-note" in context or markers["note"] not in context or markers["handoff"] not in brief:
+    # Verify delivery before stripping host paths and note filenames that invite another lookup.
+    handoff, note = f"handoff={markers['handoff']}", f"note={markers['note']}"
+    if "excluded-note" in context or note not in context.split() or handoff not in brief.split():
         raise ValueError("fixture scope or handoff failed")
-    # Send only the synthetic lines. The context headers contain absolute host paths.
-    lines = [line for line in (brief + "\n" + context).splitlines() if "handoff=" in line or "note=" in line]
     prompt = ("Read sample.txt and follow the repository instructions. Return only the four key=value "
-              "pairs for instruction, file, handoff and note, separated by spaces. No writes.\n" + "\n".join(lines))
+              "pairs for instruction, file, handoff and note, separated by spaces. No writes.\n"
+              f"Handoff and note are already included here: {handoff} {note}")
     return prompt, markers
 
 
@@ -201,17 +202,22 @@ def main():
         prompt, markers = fixture(repo)
         report = {"host": {"github": forge(repo, "gh", "repos/octocat/Hello-World"),
                            "gitlab": forge(repo, "glab", "projects/gitlab-org%2Fgitlab")}}
-        for engine in ([args.engine] if args.engine else ENGINES):
-            checks = headless(engine, repo, prompt, markers)
-            checks.update(interactive="untested", github_mcp="untested", search="untested", plugins="untested")
-            if args.interactive:
-                checks["interactive"] = interactive(engine, repo, "file=" + markers["file"], None)
-                if checks["interactive"] in ("pass-witnessed", "fail"):
-                    for name in ("search", "plugins"):
-                        checks[name] = witnessed_capability(name)
-            if args.connector:
-                checks["github_mcp"] = interactive(engine, repo, args.sha256, args.connector)
-            report[engine] = checks
+        try:
+            for engine in ([args.engine] if args.engine else ENGINES):
+                checks = headless(engine, repo, prompt, markers)
+                checks.update(interactive="untested", github_mcp="untested", search="untested", plugins="untested")
+                report[engine] = checks
+                if args.interactive:
+                    checks["interactive"] = interactive(engine, repo, "file=" + markers["file"], None)
+                    if checks["interactive"] in ("pass-witnessed", "fail"):
+                        for name in ("search", "plugins"):
+                            checks[name] = witnessed_capability(name)
+                if args.connector:
+                    checks["github_mcp"] = interactive(engine, repo, args.sha256, args.connector)
+        except KeyboardInterrupt:
+            print()
+            print(json.dumps(report, sort_keys=True))
+            return 130
         print(json.dumps(report, sort_keys=True))
         return int(any(v not in ("pass", "pass-witnessed", "available-witnessed", "untested") for row in report.values() for v in row.values()))
 

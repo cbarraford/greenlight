@@ -58,7 +58,7 @@ Options: `automerge`
 
 - `scripts/harness.py` or `scripts/chat.py` (system prompt on resume): In a temp `GREENLIGHT_HOME`, send three Chief turns with `chat.py send --model claude-haiku-4-5 --no-fallback`, asking each time for the code word from the standing rules. Before the first, put a code word in `instructions.md`; before the second, change it; before the third, delete the file. Each reply must follow the current file. Argv-only tests miss this because Claude Code keeps the first turn's system prompt unless `--system-prompt-snapshot off` is passed. Repeat with `harnesses.claude.bin` pointed at a wrapper that removes that flag from `--help` and otherwise execs the real `claude`, so the instructions travel in the message instead.
 
-- `tests/harness_parity.py` or `docs/HARNESS_PARITY.md` — Run headless agy with default permissions and confirm all five markers. Replay an empty SUCCESS result with denied actions and check for blocked-permission. Follow connector setup from clean profiles through login and a witnessed synthetic issue read in each client. Check for retained trust entries after interactive cleanup on each host.
+- `tests/harness_parity.py` or `docs/HARNESS_PARITY.md`: Repeat agy with default permissions, five passes and no note filename. Replay empty SUCCESS with denied actions (blocked-permission). Check Ctrl-C JSON at hidden input, OAuth scopes, witnessed issue reads in clean clients and retained trust on both hosts.
 
 - `scripts/hook_setup.py` (Codex relay hook deadlines): Install and reinstall the hooks, then exercise a real permission hook during a cold Simulator boot under load. Confirm it reaches the stream without a hook timeout, and record both the hook deadline and delivery time.
 
