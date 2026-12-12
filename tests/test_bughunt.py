@@ -2356,21 +2356,17 @@ def test_phase3_tier_review_repair_demote_and_evidence(tmp_path):
     assert res_dem2["status"] == "demoted_review" and res_dem2["score"] == 3.2 and not cap_dem2.get("pushed"), res_dem2
     assert bq_dem2.review_and_grade_patch.call_count == 2 and m_ag2.call_count == 2
 
-    # 3.2g: Strict read-only mode="review" strips bypass/write flags on codex, claude, and agy
-    codex_bypass = ["codex", "exec", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "-"]
-    codex_rev = bughunt._augment_agent_cmd("codex", codex_bypass, mode="review", add_dirs=[tmp_path], cwd=tmp_path)
-    assert "--dangerously-bypass-approvals-and-sandbox" not in codex_rev
-    assert "--add-dir" not in codex_rev and codex_rev[-3:] == ["-c", "sandbox_mode=read-only", "-"], codex_rev
-
-    codex_ws = ["codex", "exec", "-c", "sandbox_mode=workspace-write", "-"]
-    codex_ws_rev = bughunt._augment_agent_cmd("codex", codex_ws, mode="review", cwd=tmp_path)
-    assert "sandbox_mode=workspace-write" not in codex_ws_rev and "sandbox_mode=read-only" in codex_ws_rev
-
-    claude_rev = bughunt._augment_agent_cmd("claude", ["claude", "-p", "--permission-mode", "bypassPermissions"], mode="review")
-    assert "--disallowedTools" in claude_rev and "Edit,Write,NotebookEdit,Bash" in claude_rev
-
-    agy_rev = bughunt._augment_agent_cmd("agy", ["agy", "--dangerously-skip-permissions"], mode="review", add_dirs=[tmp_path])
-    assert "--dangerously-skip-permissions" not in agy_rev and "--add-dir" not in agy_rev
+    # A prebuilt command can never be promoted to a review, even with other permission flags.
+    for eng, args in (("codex", ["exec", "--dangerously-bypass-approvals-and-sandbox", "-"]),
+                      ("codex", ["exec", "-c", "sandbox_mode=workspace-write", "-"]),
+                      ("claude", ["-p", "--permission-mode", "bypassPermissions", "--tools", "Bash"]),
+                      ("agy", ["--dangerously-skip-permissions"])):
+        try:
+            bughunt._augment_agent_cmd(eng, [eng, *args], mode="review", add_dirs=[tmp_path], cwd=tmp_path)
+        except ValueError as exc:
+            assert "fresh restricted command" in str(exc)
+        else:
+            raise AssertionError(eng)
 
     # 3.2h: _format_pr_quality_sections does not duplicate ### headings when summary_md/evidence_md already have them
     q_md = bughunt._format_pr_quality_sections(
@@ -2478,60 +2474,35 @@ def test_phase3_reaper_diag_telemetry_and_html_dossier(tmp_path):
 
 
 def test_phase3_review_mode_hardening_repro_isolation_and_disk_gate(tmp_path):
-    # 1. mode="review" strips write/bypass flags across ALL supported harnesses and rejects pi/unknown
-    agy_clean = bughunt._augment_agent_cmd(
-        "agy",
+    # Former sanitization probes must now be rejected outright, including aliases and attached values.
+    for cmd in (
         ["agy", "--mode", "accept-edits", "--mode=auto", "--dangerously-skip-permissions", "--add-dir", "/tmp", "--approve-for-me"],
-        mode="review",
-    )
-    assert agy_clean == ["agy"], agy_clean
-
-    claude_clean = bughunt._augment_agent_cmd(
-        "claude",
         ["claude", "-p", "--permission-mode", "bypassPermissions", "--allowedTools", "Bash", "--add-dir", "/tmp"],
-        mode="review",
-    )
-    assert "--permission-mode" not in claude_clean and "bypassPermissions" not in claude_clean
-    assert "--allowedTools" not in claude_clean and "--add-dir" not in claude_clean
-    assert "--tools" in claude_clean and "" in claude_clean
-    assert "--disallowedTools" in claude_clean
-
-    gemini_clean = bughunt._augment_agent_cmd(
-        "gemini",
         ["gemini", "--approval-mode", "yolo", "--approval-mode=auto_edit", "--skip-trust", "--add-dir", "/tmp"],
-        mode="review",
-    )
-    assert "yolo" not in gemini_clean and "auto_edit" not in gemini_clean and "--add-dir" not in gemini_clean
-    assert "--approval-mode" in gemini_clean and "default" in gemini_clean
-
-    opencode_clean = bughunt._augment_agent_cmd(
-        "opencode",
         ["opencode", "run", "--auto", "-s", "sess1", "--approve-for-me"],
-        mode="review",
-    )
-    assert opencode_clean == ["opencode", "run"], opencode_clean
-
-    codex_clean = bughunt._augment_agent_cmd(
-        "codex",
         ["codex", "exec", "-s", "danger-full-access", "--add-dir", "/tmp", "--approve-for-me", "-"],
-        mode="review",
-    )
-    assert "-s" not in codex_clean and "danger-full-access" not in codex_clean and "--add-dir" not in codex_clean
-    assert codex_clean[-3:] == ["-c", "sandbox_mode=read-only", "-"], codex_clean
-
-    for unsupported in ("pi", "unknown-harness"):
+        ["pi", "-p"], ["unknown-harness", "-p"],
+    ):
         try:
-            bughunt._augment_agent_cmd(unsupported, [unsupported, "-p"], mode="review")
-        except ValueError:
-            pass
+            bughunt._augment_agent_cmd(cmd[0], cmd, mode="review")
+        except ValueError as exc:
+            assert "fresh restricted command" in str(exc)
         else:
-            raise AssertionError(f"expected ValueError for unsupported review harness {unsupported!r}")
+            raise AssertionError(f"accepted a prebuilt review command for {cmd[0]}")
 
-    # 2. run_agent_with_fallback passes tools=False in mode="review", skips pi cleanly, and unwraps agy NDJSON
+    # Both a hand-picked unsupported runner and a list with no eligible fallback fail closed.
+    for agents in (["pi", "agy"], ["codex"], ["opencode", "gemini"], ["unknown-harness"]):
+        with mock.patch.object(bughunt.subprocess, "run") as run:
+            out, rc, eng = bughunt.run_agent_with_fallback("Review diff", cwd=tmp_path, agents=agents, mode="review")
+        assert rc != 0 and eng == "none" and "prompt-only" in out
+        run.assert_not_called()
+
+    # Keep NDJSON and restricted argv coverage for a simulated capable runner. Pi is rejected before argv.
     seen_argv_calls: list[tuple[str, bool]] = []
     real_argv = bughunt.harness.argv
 
     def _spy_argv(name, text, **kw):
+        assert kw["review"] is True
         seen_argv_calls.append((name, kw.get("tools", True)))
         return real_argv(name, text, **kw)
 
@@ -2539,11 +2510,12 @@ def test_phase3_review_mode_hardening_repro_isolation_and_disk_gate(tmp_path):
         json.dumps({"event": "thought", "text": "thinking"}),
         json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": '{"verdict":"pass"}'}}),
     ])
-    with mock.patch.object(bughunt.harness, "argv", side_effect=_spy_argv), \
+    with mock.patch.dict(bughunt.harness.REVIEW_CONTROLS, {"agy": ["--synthetic-no-tools"]}), \
+         mock.patch.object(bughunt.harness, "argv", side_effect=_spy_argv), \
          mock.patch.object(bughunt.subprocess, "run", return_value=subprocess.CompletedProcess(["agy"], 0, agy_stream, "")):
         out, rc, eng = bughunt.run_agent_with_fallback("Review diff", cwd=tmp_path, agents=["pi", "agy"], mode="review")
     assert rc == 0 and eng == "agy" and out == '{"verdict":"pass"}', (out, rc, eng)
-    assert seen_argv_calls == [("pi", False), ("agy", False)], seen_argv_calls
+    assert seen_argv_calls == [("agy", False)], seen_argv_calls
 
     # 3. _run_reaper_phase blocks cleanly on disk_ok=False without invoking reap_fixed_draft_prs
     fake_bq = mock.Mock()
