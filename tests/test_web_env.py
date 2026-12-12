@@ -9,6 +9,7 @@ import shutil
 import socket
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -37,11 +38,27 @@ def _pkg(scripts: dict[str, str] | None = None, deps: dict[str, str] | None = No
 
 class _Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802 - http.server's naming
-        if self.path in ("/client", "/history"):
+        if self.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", "/slow")
+            self.end_headers()
+            return
+        if self.path in ("/nothing", "/slow"):
+            if self.path == "/slow":
+                time.sleep(0.35)  # history changes while the redirect destination is pending
+            self.send_response(204)
+            self.end_headers()
+            return
+        if self.path in ("/client", "/history", "/stay", "/control", "/via-redirect"):
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             self.end_headers()
-            if self.path == "/history":
+            if self.path in ("/stay", "/control", "/via-redirect"):
+                target = "/redirect" if self.path == "/via-redirect" else "/nothing"
+                self.wfile.write(f"<script>setTimeout(() => location.assign('{target}'), 50)</script>".encode())
+                if self.path != "/control":
+                    self.wfile.write(b"<script>setTimeout(() => history.replaceState({}, '', location.href), 250)</script>")
+            elif self.path == "/history":
                 self.wfile.write(b"<script>setInterval(() => history.replaceState({}, '', location.href), 5)</script>")
             else:
                 self.wfile.write(b"<script>setTimeout(() => location.replace('/missing'), 50)</script>")
@@ -435,6 +452,21 @@ def _playwright_ready() -> bool:
     p = subprocess.run(["node", "-e", "require.resolve('playwright-core')"], capture_output=True,
                        env={**os.environ, "NODE_PATH": web_env._node_path(Path.cwd())})
     return p.returncode == 0 and bool(web_env._browser_path())
+
+
+@pytest.mark.skipif(not _playwright_ready(), reason="needs node + playwright-core + a Chromium")
+def test_aborted_navigation_keeps_document_status_with_or_without_history(gl_home, tmp_path, server):
+    routes = ["/stay", "/control", "/via-redirect"]
+    project = _mk(tmp_path, "abort", {".greenlight.json": json.dumps({"web": {"settle_ms": 800}})})
+    res = web_env.snap(project, routes=routes, base_url=server, viewports=["desktop"], schemes=["light"])
+    web = json.loads(Path(res["grade_file"]).read_text())["web"]
+    assert {e["route"] for e in web["failed_requests"] if e["url"] == server + "/nothing"} == {"/stay", "/control"}
+    assert any(e["route"] == "/via-redirect" and e["url"] == server + "/slow" for e in web["failed_requests"])
+    assert any(g["name"] == "network_failures" and not g["ok"] for g in res["gates"])
+    assert {s["route"] for s in web["shots"]} == set(routes)
+    for shot in web["shots"]:
+        assert shot["url"] == server + shot["route"] and Path(shot["path"]).is_file()
+        assert shot["status"] == 200
 
 
 @pytest.mark.skipif(not _playwright_ready(), reason="needs node + playwright-core + a Chromium")
