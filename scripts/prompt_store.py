@@ -85,12 +85,11 @@ def move_launch(r, pick, default=None, order=None, defer_agent=None):
     claude's Stop-ask hook (harness.ask_hook), then the pick's model and effort. Model and effort alone once started agy
     with neither, and it stopped on every command."""
     chain = workspace_chain(pick or ((default, None, None) if default else None))
-    if order:
+    if order is not None:  # only Verify supplies an ordered list
         ranks = {name: i for i, name in enumerate(order)}
         ordered = sorted(chain[1:] if pick else chain,
                          key=lambda item: (item[0] == defer_agent, ranks.get(item[0], len(ranks))))
         chain = [chain[0], *ordered] if pick else ordered  # a saved pick leads; after its limit the builder is last
-    if order:  # only Verify supplies an ordered list
         import fullsend  # noqa: PLC0415
         chain = fullsend.verifier_candidates(r, chain)
         if not chain:
@@ -324,8 +323,6 @@ def moves(r, blk=None, card=None, attempts=None, full_send=False):
             text, own = filled_prompt(r, kind, vals)
             if retry_note and "Prior attempt failed" not in text:
                 text = f"{text}\n\n{retry_note}"
-            out.append({"kind": kind, "prompt": text, "own": own, "repo": repo, "n": len(mr.get("todo_threads") or []),
-                        "jobs": lifestage.failed_job_names(mr)})
             pick = pick_of(picks.get(kind))
             order = None
             if kind == "verify":
@@ -334,7 +331,10 @@ def moves(r, blk=None, card=None, attempts=None, full_send=False):
             builder = orchestrate.last_builder(orchestrate.as_fresh_verifier(r), card or {},
                                                {*harness.H, *(greenlight.CONFIG.get("agents") or [])}) if order else None
             agent, flags, available = move_launch(r, pick, order[0] if order else None, order, harness.canonical(builder))
-            out[-1].update(agent=agent, flags=flags)
+            if not agent:  # Basement substitutes its default agent for an empty one, bypassing verifier filtering
+                continue
+            out.append({"kind": kind, "prompt": text, "own": own, "agent": agent, "flags": flags,
+                        "repo": repo, "n": len(mr.get("todo_threads") or []), "jobs": lifestage.failed_job_names(mr)})
             if not available:
                 out[-1]["quota"] = True
     fix = any(m["kind"] not in ("review", "verify") for m in out)  # conflicts, CI or threads: fix those first

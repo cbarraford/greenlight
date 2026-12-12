@@ -865,6 +865,7 @@ def test_fresh_verifier_filters_picks_defaults_and_fallbacks(gl_home, tmp_path, 
     assert dash._launch_available(lambda *a, **kw: pytest.fail("self-grading"), "claude", pick, verifier=row)[0] is None
     monkeypatch.setattr(prompt_store, "workspace_chain", lambda p: [pick])
     assert prompt_store.move_launch(row, pick, order=["claude"]) == ("", [], False)
+    assert prompt_store.move_launch(row, pick, order=[]) == ("", [], False)
     row["mr"]["verify"] = {"phase": "fix"}
     assert orchestrate.route_order(row, ws_state.blank("ws-7"))[0] == pick[:2]
 
@@ -876,3 +877,15 @@ def test_terminal_blockers_never_offer_lifecycle_actions(gl_home):
             assert orchestrate._me_prompt(row, "Check the terminal") == ("agent-waiting", "Check the terminal")
     assert orchestrate._me_prompt({"next": {"step": "merge"}}, "Held") == ("merge-held", "Held\nOptions: merge now | keep waiting")
     assert orchestrate._me_prompt({"next": {"step": "verified"}}, "Unproven") == ("review-verdict", "Unproven")
+
+
+def test_basement_omits_verify_when_only_full_send_model_remains(gl_home, tmp_path, monkeypatch):
+    row = _row(str(tmp_path), step="verified")
+    row["mr"]["role"] = "author"
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"model": fullsend.route()[1]}})
+    assert [m["agent"] for m in dash.moves(row) if m["kind"] == "verify"] == ["claude"]
+    fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"])
+    assert not any(m["kind"] == "verify" for m in dash.moves(row))
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    assert [m["agent"] for m in dash.moves(row) if m["kind"] == "verify"] == ["codex"]
