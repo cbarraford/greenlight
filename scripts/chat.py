@@ -1897,10 +1897,7 @@ def _run_approved(execs, text, reservation, always=False):
 def _approval_login(engine, approve_ids):
     """Resolve the issuing login before consuming any one-use approvals or running commands."""
     store = _load_approvals() or {}
-    try:
-        profiles = {item["id"] for item in subscriptions.for_harness(engine)}
-    except subscriptions.ConfigError:
-        return None
+    profiles = {item["id"] for item in subscriptions.for_harness(engine)}
     owner = None
     for aid in approve_ids:
         rec = store.get(aid.strip()) if isinstance(aid, str) else None
@@ -1931,7 +1928,10 @@ def _check_turn_ready_unlocked(path, model, approve_ids):
         return None, "Another message is still running in this chat."
     if approve_ids:
         engine, selected = harness.route(model)
-        owner = _approval_login(engine, approve_ids)
+        try:
+            owner = _approval_login(engine, approve_ids)
+        except subscriptions.ConfigError as exc:
+            return None, f"{exc}. Nothing ran. Approve again once it's fixed."
         if not owner:
             return None, "The issuing subscription is unavailable. Nothing ran. Ask again on the current login."
         TURN["approval_login"] = owner

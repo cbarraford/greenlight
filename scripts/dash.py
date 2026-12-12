@@ -3317,7 +3317,7 @@ def transcript_files(path):
         with contextlib.suppress(OSError):
             fs.append((f.stat().st_mtime, f, "claude"))
     cutoff = time.time() - 30 * 86400
-    codex_days = [d for home in subscriptions.directories("codex") for d in _codex_day_dirs(home / "sessions", cutoff, prune=False)]
+    codex_days = [d for root in subscriptions.transcripts("codex") for d in _codex_day_dirs(root, cutoff, prune=False)]
     want_path = path.rstrip("/") or "/"
     for day_dir in codex_days:  # by file mtime, below: a resumed rollout's day dir is old
         try:

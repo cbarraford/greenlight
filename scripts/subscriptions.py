@@ -52,9 +52,9 @@ def legacy_subscription(name, location=None):
     if field_var is None:
         return None
     field, _ = field_var
-    legacy = Path(location or Path.home() / f".{name}").expanduser().resolve()
+    legacy = os.path.realpath(os.path.expanduser(location or Path.home() / f".{name}"))
     matches = [s["id"] for s in for_harness(name)
-               if s.get(field) and Path(os.path.expanduser(s[field])).resolve() == legacy]
+               if s.get(field) and os.path.realpath(os.path.expanduser(s[field])) == legacy]
     return matches[0] if len(matches) == 1 else None
 
 
@@ -98,6 +98,12 @@ def directories(name):
     for d in found:
         out.setdefault(os.path.realpath(d), d)  # not Path.resolve: it raises on a link that loops
     return list(out.values())
+
+
+def transcripts(name):
+    """The folders this harness keeps sessions in, each once: logins may share one through a link."""
+    folders = [d / {"claude": "projects", "codex": "sessions"}[name] for d in directories(name)]
+    return list({os.path.realpath(f): f for f in reversed(folders)}.values())[::-1]
 
 
 def expand_order(order):

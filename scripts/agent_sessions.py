@@ -469,10 +469,9 @@ def _discover_sessions(need: dict[str, set[str]], cutoff: float) -> dict[str, di
 
 
 def _login_to_name(name, home):
-    """The login directory a resume command has to name: "~" for the CLI's own default (naming that opens Claude's first-run
-    setup), "" when a plain command already means it: one login, or the default one with nothing else inherited."""
-    logins = subscriptions.directories(name)
-    if len(logins) < 2 or (home == logins[0] and subscriptions.is_default(name, home)):
+    """The login directory a resume command names when there are several, as the tab's shell may export another: "~" for the
+    CLI's own default, whose real name opens Claude's first-run setup."""
+    if len(subscriptions.directories(name)) < 2:
         return ""
     return "~" if subscriptions.is_default(name, home) else str(home)
 

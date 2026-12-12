@@ -4198,10 +4198,11 @@ test("term.ws with sessionId opens in the workspace and types the session connec
   const cases = [
     [{harness: "claude", sessionId: sid}, `claude --resume ${sid}\r`],
     [{harness: "claude", sessionId: sid, bin: "/opt/bin/claude"}, `/opt/bin/claude --resume ${sid}\r`],
-    [{harness: "claude", sessionId: sid, bin: "/opt/bin/claude", home: "/h/.claude-two"}, `[ -n "$TMUX" ] && tmux set-environment CLAUDE_CONFIG_DIR /h/.claude-two; env CLAUDE_CONFIG_DIR=/h/.claude-two /opt/bin/claude --resume ${sid}\r`],
-    [{harness: "codex", sessionId: sid, home: "/h/café"}, `[ -n "$TMUX" ] && tmux set-environment CODEX_HOME /h/café; env CODEX_HOME=/h/café codex resume ${sid}\r`],
+    [{harness: "claude", sessionId: sid, bin: "/opt/bin/claude", home: "/h/.claude-two"}, `env CLAUDE_CONFIG_DIR=/h/.claude-two /opt/bin/claude --resume ${sid}\r`],
+    [{harness: "codex", sessionId: sid, home: "/h/café"}, `[ -n "$TMUX" ] && tmux set-environment CODEX_HOME /h/café; env CODEX_HOME=/h/café codex resume ${sid}; [ -n "$TMUX" ] && tmux set-environment -u CODEX_HOME\r`],
+    [{harness: "codex", sessionId: sid, home: "~"}, `[ -n "$TMUX" ] && tmux set-environment CODEX_HOME ''; env CODEX_HOME= codex resume ${sid}; [ -n "$TMUX" ] && tmux set-environment -u CODEX_HOME\r`],
     [{harness: "claude", sessionId: sid, home: "~"}, `env CLAUDE_CONFIG_DIR= claude --resume ${sid}\r`],
-    [{harness: "codex", sessionId: sid, home: "/h/.codex-two"}, `[ -n "$TMUX" ] && tmux set-environment CODEX_HOME /h/.codex-two; env CODEX_HOME=/h/.codex-two codex resume ${sid}\r`],
+    [{harness: "codex", sessionId: sid, home: "/h/.codex-two"}, `[ -n "$TMUX" ] && tmux set-environment CODEX_HOME /h/.codex-two; env CODEX_HOME=/h/.codex-two codex resume ${sid}; [ -n "$TMUX" ] && tmux set-environment -u CODEX_HOME\r`],
     [{harness: "codex", sessionId: sid}, `codex resume ${sid}\r`],
     [{harness: "agy", sessionId: sid}, `agy --resume ${sid}\r`],
     [{harness: "opencode", sessionId: "ses_123"}, "opencode -s ses_123\r"],
@@ -4228,7 +4229,7 @@ test("term.ws with sessionId opens in the workspace and types the session connec
   const opens = (await posts(page, "open")).length;
   await page.evaluate(() => term.ws("/w/sidebar", {harness: "claude", home: "/h/.claude-two"}));
   const cont = (await posts(page, "open")).slice(opens);
-  assert.deepEqual(await ins(page, cont[0].id), ['[ -n "$TMUX" ] && tmux set-environment CLAUDE_CONFIG_DIR /h/.claude-two; env CLAUDE_CONFIG_DIR=/h/.claude-two claude --continue\r'], "continuing also stays in the session's login");
+  assert.deepEqual(await ins(page, cont[0].id), ['env CLAUDE_CONFIG_DIR=/h/.claude-two claude --continue\r'], "continuing also stays in the session's login");
   // Pre-restore pendingWs path (as App.swift openSessionWindow sends term.ws before term.restore(null))
   const prePage = await page.context().browser().newPage();
   await prePage.addInitScript(() => {

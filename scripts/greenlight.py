@@ -3356,9 +3356,7 @@ def note_limit(agent, lines, out_ms=None, pane="", *, model=None, subscription=N
             try:
                 import ade_basement  # noqa: PLC0415 - ask the pane's tmux session, never the scanner's environment
 
-                var = subscriptions.DIRECTORY[agent][1]
-                env = ade_basement.tmux("show-environment", "-t", session)
-                location = next((line[len(var) + 1:] for line in env.splitlines() if line.startswith(var + "=")), None)
+                location = ade_basement.session_home(session, agent)
             except Exception:  # noqa: BLE001 - an unavailable session cannot identify a custom credential directory
                 location = False
         if location is not False:

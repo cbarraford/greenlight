@@ -216,8 +216,8 @@ def _claude_api(token):
 
 def claude(root=None):
     """root: a configured subscription's directory; None is the inherited login."""
-    root = Path(root or os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-    o = (_json(root / ".credentials.json") or {}).get("claudeAiOauth")
+    root = root or os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
+    o = (_json(Path(root) / ".credentials.json") or {}).get("claudeAiOauth")
     if not (isinstance(o, dict) and o.get("accessToken")):
         o = (_keychain(claude_service(root)) or {}).get("claudeAiOauth")
     if not (isinstance(o, dict) and o.get("accessToken")):

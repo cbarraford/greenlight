@@ -799,14 +799,6 @@ def _collect_repo_paths(ps, *, display=False):
     return list(dict.fromkeys(p for group in groups for p in group)), infos
 
 
-def _said(path, session, since_ms):
-    """The last reply of the Claude in this session, read under its own login when several are configured."""
-    with contextlib.suppress(RuntimeError, subprocess.TimeoutExpired):
-        sub = session_login(session, "claude")
-        return ade_common.claude_turn(path, since_ms=since_ms, login=sub and subscriptions.directory("claude", sub))[1]
-    return ""  # tmux didn't answer: whose reply it is can't be told
-
-
 def _build_worktree_agents(path, mine, status_by_handle, osc_states, ext_list, before, run_before,
                            now_ms, kept, working, seen_runs, gone_handles):
     """Assemble agent dicts for one worktree from precomputed pane statuses and external agents."""
@@ -833,7 +825,8 @@ def _build_worktree_agents(path, mine, status_by_handle, osc_states, ext_list, b
                   **({"asking": ask} if ask else {}), **({"shells": True} if shells else {})}
             if s == "waiting" and p.get("menu_h"):
                 ag["menu_h"] = p["menu_h"]
-            if kind == "claude" and s in ("waiting", "done") and (said := _said(path, p.get("session"), ag["createdAt"])):
+            if kind == "claude" and s in ("waiting", "done") and (
+                    said := ade_common.claude_turn(path, since_ms=ag["createdAt"], login=_claude_home(p.get("session")))[1]):
                 ag["said"] = said[-4000:]
             ags.append(ag)
             seen_runs.setdefault(key, (s, at_ms, []))[2].append(ag)
@@ -931,7 +924,7 @@ def _worktrees(target=None, *, display=False):
     _sync_starts(before, working)
     _sync_run_starts(run_before, seen_runs, now_ms)
     remaining = [p for p in ps if p["handle"] not in gone_handles]
-    with contextlib.suppress(OSError):
+    with contextlib.suppress(OSError, subscriptions.ConfigError):  # a config.json mistake: the last record stands until it's fixed
         _note_live(start, remaining, pm, recs)
     return out, paths, remaining
 
@@ -1099,7 +1092,7 @@ def _pane_agent_status(p, owner=None, recs=None, now_ms=None):
     if s == "done" and kind == "claude" and _live_shells(p["handle"], p.get("pid")):  # a narrow pane can hide every shell marker
         s, shells = "working", True
     if kind == "claude" and s == "waiting" and owner:  # an AskUserQuestion picker: its question, from the transcript
-        return kind, s, ade_common.claude_ask(owner, tail or []), False, False
+        return kind, s, ade_common.claude_ask(owner, tail or [], _claude_home(p.get("session"))), False, False
     return kind, s, None, shells, False
 
 
@@ -1278,18 +1271,24 @@ def _claude_sids(session_subs=None):
     active = set(session_subs.values())
     for profile in subscriptions.for_harness("claude"):
         if profile["id"] in active and "config_dir" in profile:
-            roots[profile["id"]] = Path(profile["config_dir"]).expanduser().resolve() / "sessions"
+            roots[profile["id"]] = Path(os.path.expanduser(profile["config_dir"])) / "sessions"
     best: dict[str, tuple[int, str]] = {}
     for sub, root in roots.items():
-        for f in root.glob("*.json"):
-            with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
-                d = json.loads(f.read_text())
-                s, sid, at = str(d.get("tmux") or "").split(":", 1)[0], d.get("sessionId"), int(d.get("updatedAt") or 0)
-                if (session_subs.get(s) == sub and d.get("kind") == "interactive"
-                        and last_agent.SESSION_RE.fullmatch(s) and isinstance(sid, str)
-                        and harness.SESSION_ID_RE.fullmatch(sid) and at >= best.get(s, (-1, ""))[0]):
-                    best[s] = (at, sid)
+        for at, s, sid in _claude_records(root):
+            if session_subs.get(s) == sub and at >= best.get(s, (-1, ""))[0]:
+                best[s] = (at, sid)
     return {s: sid for s, (_, sid) in best.items()}
+
+
+def _claude_records(root):
+    """(updated ms, our tmux session, session id) of each interactive Claude a login's `sessions` folder records."""
+    for f in root.glob("*.json"):
+        with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
+            d = json.loads(f.read_text())
+            s, sid, at = str(d.get("tmux") or "").split(":", 1)[0], d.get("sessionId"), int(d.get("updatedAt") or 0)
+            if (d.get("kind") == "interactive" and last_agent.SESSION_RE.fullmatch(s) and isinstance(sid, str)
+                    and harness.SESSION_ID_RE.fullmatch(sid)):
+                yield at, s, sid
 
 
 def session_subscription(session, *, strict=False):
@@ -1306,17 +1305,26 @@ def session_subscription(session, *, strict=False):
     return value if subscriptions.ID_RE.fullmatch(value) else None
 
 
-def session_login(session, name):
-    """The configured login a session's agent runs under: the one it was launched with, else the one whose directory the session
-    names (terminal.html's inLogin sets it for a session Connect resumed). None: one login, or nothing tells."""
-    ids = {s["id"] for s in subscriptions.for_harness(name)} - {"default"}
-    if not ids or not session:
+def session_home(session, name):
+    """The directory of the login a session's agent runs under: the login it was launched with, else the directory its session
+    names (launch, or terminal.html's inLogin), else the login where Claude itself records this session. None: there is one
+    login, or nothing tells. Raises as tmux() does."""
+    if not session or name not in subscriptions.DIRECTORY or len(logins := subscriptions.directories(name)) < 2:
         return None
     env = dict(line.split("=", 1) for line in tmux("show-environment", "-t", session).splitlines() if "=" in line)
-    if (sub := env.get("GREENLIGHT_SUBSCRIPTION")) in ids:
-        return sub
-    location = env.get(subscriptions.DIRECTORY[name][1])
-    return subscriptions.legacy_subscription(name, location) if location else None
+    with contextlib.suppress(ValueError):  # a login since removed: its directory is still in the session
+        if sub := env.get("GREENLIGHT_SUBSCRIPTION"):
+            return subscriptions.directory(name, sub)
+    if (location := env.get(subscriptions.DIRECTORY[name][1])) is not None:
+        return location or str(Path.home() / f".{name}")
+    seen = [(at, str(d)) for d in logins for at, s, _ in _claude_records(d / "sessions") if s == session] if name == "claude" else []
+    return max(seen)[1] if seen else None
+
+
+def _claude_home(session):
+    with contextlib.suppress(RuntimeError, subprocess.TimeoutExpired):
+        return session_home(session, "claude")
+    return None
 
 
 def _live(ps, pm, recs):
@@ -1328,7 +1336,9 @@ def _live(ps, pm, recs):
         if not kind or last_agent.cmd(p) not in last_agent.CMDS[kind]:
             continue
         try:
-            sub = session_subscription(s, strict=True) or session_login(s, kind)
+            sub = session_subscription(s, strict=True)
+            if not sub and (home := session_home(s, kind)):
+                sub = subscriptions.legacy_subscription(kind, home)
         except (RuntimeError, subprocess.TimeoutExpired):
             out[s] = {"path": owner, "harness": kind, "unreadable": True}
             continue

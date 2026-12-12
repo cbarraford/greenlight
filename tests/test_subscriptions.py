@@ -89,18 +89,17 @@ def test_a_second_claude_login_s_sessions_are_read_and_resumed_there(logins, tmp
     dash.add_resume([row], [(str(w), None)], frame=SimpleNamespace(tmux=([], None, True)))
     assert (row["resume"]["harness"], row["resume"]["home"]) == ("claude", str(logins / ".claude-two"))
 
-    os.utime(old, (now + 100, now + 100))  # back on Work, the default login: nothing to add to its resume command
+    os.utime(old, (now + 100, now + 100))  # back on Work, the CLI's default login: asked for, never by name
     puck = {"path": str(w), "agent": {"type": "claude", "state": "done"}}
     agent_sessions.add_sessions([puck], [(str(w), None)])
-    assert puck["agent"]["session_id"] == OLD and "session_home" not in puck["agent"]
-    dash.add_resume([row], [(str(w), None)], frame=SimpleNamespace(tmux=([], None, True)))
-    assert row["resume"]["harness"] == "claude" and "home" not in row["resume"]
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(logins / ".claude-two"))  # Personal is this shell's own: Work has to be asked for, never by name
+    assert puck["agent"]["session_id"] == OLD and puck["agent"]["session_home"] == "~"
     dash.add_resume([row], [(str(w), None)], frame=SimpleNamespace(tmux=([], None, True)))
     assert row["resume"]["home"] == "~"
-    os.utime(new, (now + 200, now + 200))  # Personal again, the shell's own: named all the same, since a tab's shell may not inherit it
+    del greenlight.CONFIG["harnesses"]["claude"]["subscriptions"]  # one login: the command stays plain, and no tmux session is asked
     dash.add_resume([row], [(str(w), None)], frame=SimpleNamespace(tmux=([], None, True)))
-    assert row["resume"]["home"] == str(logins / ".claude-two")
+    assert row["resume"]["harness"] == "claude" and "home" not in row["resume"]
+    monkeypatch.setattr(ab, "tmux", lambda *a: pytest.fail("asked tmux"))
+    assert ab.session_home("mc-tab1", "claude") is None
 
 
 def test_a_second_codex_login_s_rollouts_are_read(logins, tmp_path):
@@ -145,16 +144,61 @@ def test_real_tmux_scan_quotes_the_second_login_s_question(logins, tmp_path, mon
         # Work's own agent answered in this workspace since: it never speaks for Personal's pane
         claude_session(logins / ".claude", w, OLD, "Work's newer reply.", time.time() + 60)
         assert [a.get("said") for ws in ab.worktrees() for a in ws["agents"]] == [QUESTION]
-        # a tab Connect resumed has no launch marker, only the login's directory (terminal.html inLogin): its limits and revival are Personal's
-        ab.tmux("new-session", "-d", "-s", "mc-tab1", "-c", str(w), "exec sleep 300")
-        assert ab.session_login("mc-tab1", "claude") is None
-        ab.tmux("set-environment", "-t", "mc-tab1", "CLAUDE_CONFIG_DIR", str(logins / ".claude-two"))
-        assert ab._live([{"session": "mc-tab1", "cwd": str(w), "cmd": "sleep", "title": "✳ Claude Code"}], ab._path_map([str(w)]),
-                        {})["mc-tab1"]["subscription"] == "personal"
-        capped = []
-        monkeypatch.setattr(harness, "note_screen_limit", lambda target, *a, **kw: capped.append(target))
-        greenlight.note_limit("claude", ["You've hit your limit"], session="mc-tab1")
-        assert capped == ["claude#personal"]
+        picker = {"type": "tool_use", "id": "q", "name": "AskUserQuestion", "input": {"questions": [{"question": "Drop the old table?"}]}}
+        f = claude_session(logins / ".claude", w, OLD, "", time.time())
+        f.write_text(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [picker]}}) + "\n")
+        os.utime(f, (time.time() + 60,) * 2)
+        assert ade_common.claude_ask(str(w), ["Drop the old table?"]) and not ade_common.claude_ask(
+            str(w), ["Drop the old table?"], ab._claude_home(launched)), "nor does its picker"
+        # a login since removed from config.json: its pane still reads its own directory, never another login's
+        listed = greenlight.CONFIG["harnesses"]["claude"]["subscriptions"]
+        greenlight.CONFIG["harnesses"]["claude"]["subscriptions"] = [listed[0], {"id": "third", "config_dir": "~/.claude-3"}]
+        assert ab._claude_home(launched) == str(logins / ".claude-two")
+        # config.json broken while agents run: the listing goes on, and the record for revival stands
+        greenlight.CONFIG["harnesses"]["claude"]["subscriptions"] = "x"
+        before = ab._revive_file().read_text()
+        assert [ws["path"] for ws in ab.worktrees()] == [str(w)] and ab._revive_file().read_text() == before and launched in before
+    finally:
+        subprocess.run(["tmux", "-L", ab.TMUX_SOCKET, "kill-server"], capture_output=True)
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="needs tmux")
+def test_real_tmux_tabs_you_opened_belong_to_their_login(logins, tmp_path, monkeypatch):
+    """Tabs with no launch marker: Claude's own record says whose each is, Codex's comes from Connect (terminal.html inLogin)."""
+    monkeypatch.setattr(ab, "TMUX_SOCKET", f"gl-subt-{os.getpid()}")
+    monkeypatch.setattr(ab, "CLAUDE_SESSIONS", logins / ".claude" / "sessions")
+    for kind in ("claude", "codex"):
+        monkeypatch.setitem(ab.last_agent.CMDS, kind, {"sleep"})
+    capped = []
+    monkeypatch.setattr(harness, "note_screen_limit", lambda target, *a, **kw: capped.append(target))
+    w = tmp_path.resolve() / "w"
+    w.mkdir()
+
+    def record(root, session, sid, at):
+        (root / "sessions").mkdir(exist_ok=True)
+        (root / "sessions" / f"{session}-{at}.json").write_text(json.dumps(
+            {"sessionId": sid, "kind": "interactive", "tmux": f"{session}:@1.%1", "updatedAt": at}))
+
+    def live(session, title):
+        info = ab._live([{"session": session, "cwd": str(w), "cmd": "sleep", "title": title}], ab._path_map([str(w)]), {})[session]
+        return info.get("subscription"), info.get("sid")
+
+    try:
+        for s in ("mc-tab1", "mc-tab2", "mc-tab3"):
+            ab.tmux("new-session", "-d", "-s", s, "-c", str(w), "exec sleep 300")
+        assert ab.session_home("mc-tab1", "claude") is None, "nothing tells"
+        record(logins / ".claude", "mc-tab1", OLD, 1000)
+        record(logins / ".claude-two", "mc-tab2", NEW, 1000)
+        assert live("mc-tab1", "✳ Claude Code") == ("work", OLD) and live("mc-tab2", "✳ Claude Code") == ("personal", NEW)
+        record(logins / ".claude", "mc-tab2", CX, 2000)  # quit there, and a plain `claude` since: Work's again
+        assert live("mc-tab2", "✳ Claude Code") == ("work", CX)
+        record(logins / ".claude-two", "mc-tab2", NEW, 3000)
+        greenlight.note_limit("claude", ["You've hit your limit"], session="mc-tab2")
+        ab.tmux("set-environment", "-t", "mc-tab3", "CODEX_HOME", str(logins / ".codex-two"))
+        greenlight.note_limit("codex", ["You've hit your usage limit"], session="mc-tab3")
+        ab.tmux("set-environment", "-t", "mc-tab3", "-u", "CODEX_HOME")
+        greenlight.note_limit("codex", ["You've hit your usage limit"], session="mc-tab3")
+        assert capped == ["claude#personal", "codex#personal", "codex#work"]
     finally:
         subprocess.run(["tmux", "-L", ab.TMUX_SOCKET, "kill-server"], capture_output=True)
 
@@ -181,6 +225,12 @@ def test_keychain_item_is_the_one_the_claude_cli_uses(logins, tmp_path, monkeypa
         return {"five_hour": {"utilization": 12, "resets_at": None}}
 
     monkeypatch.setattr(usage, "_get", get)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/tmp/kc/real/")
+    asked = []
+    with monkeypatch.context() as m, pytest.raises(usage.SignedOut):
+        m.setattr(usage, "_keychain", asked.append)
+        usage.claude()
+    assert asked == ["Claude Code-credentials-b7a390fa"], "an inherited path is hashed as written, its trailing slash too"
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", two)
     assert usage.claude()["windows"] and sent.pop() == "personal-login", "the inherited login's own item"
     monkeypatch.delenv("CLAUDE_CONFIG_DIR")
@@ -225,7 +275,8 @@ def test_a_malformed_list_is_one_line_not_a_traceback(tmp_path, subs, says):
     for args in (["harness.py", "limits"], ["usage.py"]):
         p = subprocess.run([sys.executable, str(ROOT / "scripts" / args[0]), *args[1:]], env=env, capture_output=True, text=True, timeout=60)
         assert p.returncode == 1 and p.stderr.startswith("config.json: ") and says in p.stderr and p.stderr.count("\n") == 1, p.stderr
-    for args, text in ((["send", "--model", "claude-sonnet-5-5"], "hi"), (["compact"], "")):
+    for args, text in ((["send", "--model", "claude-sonnet-5-5"], "hi"), (["compact"], ""),
+                       (["send", "--model", "claude-sonnet-5-5", "--approve", "a1"], "yes")):
         p = subprocess.run([sys.executable, str(ROOT / "scripts" / "chat.py"), *args], env=env, input=text, capture_output=True, text=True, timeout=60)
         done = [e for line in p.stdout.splitlines() if (e := json.loads(line)).get("e") == "done"]
         assert len(done) == 1 and done[0]["ok"] is False and says in done[0]["text"], (p.stdout, p.stderr)
@@ -236,7 +287,12 @@ def test_readers_outlive_a_malformed_list(logins, tmp_path):
     w = tmp_path.resolve() / "w"
     f = claude_session(logins / ".claude", w, OLD, QUESTION, time.time())
     assert dash.transcript_files(str(w)) == [(f, "claude")]
+    (logins / ".claude-two" / "projects").symlink_to(logins / ".claude" / "projects")
+    greenlight.CONFIG["harnesses"]["claude"]["subscriptions"] = [{"id": "personal", "config_dir": "~/.claude-two"}]
+    assert dash.transcript_files(str(w)) == [(f, "claude")], "logins that share one folder list a session once"
     (logins / "loop").symlink_to(logins / "loop")
     for bad in ({"subscriptions": [{"id": "loop", "config_dir": str(logins / "loop")}]}, "x"):
         greenlight.CONFIG["harnesses"]["claude"] = bad
+        if isinstance(bad, dict):
+            assert subscriptions.legacy_subscription("claude") is None
         assert dash.transcript_files(str(w)) == [(f, "claude")], bad

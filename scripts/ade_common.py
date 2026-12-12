@@ -527,13 +527,13 @@ def claude_projects():
     """Where Claude keeps transcripts: one folder per login (subscriptions.py)."""
     import subscriptions  # noqa: PLC0415 - it imports greenlight, which imports this module
 
-    return [d / "projects" for d in subscriptions.directories("claude")]
+    return subscriptions.transcripts("claude")
 
 
-def claude_transcripts(path):
-    """Every login's Claude transcripts of sessions in path."""
+def claude_transcripts(path, login=None):
+    """The Claude transcripts of sessions in path: every login's, or only one's (its directory)."""
     folder = re.sub(r"[^A-Za-z0-9]", "-", path)
-    return [f for root in claude_projects() for f in (root / folder).glob("*.jsonl")]
+    return [f for root in ([Path(login) / "projects"] if login else claude_projects()) for f in (root / folder).glob("*.jsonl")]
 
 
 def claude_turn(path, since_ms=None, login=None):
@@ -541,7 +541,7 @@ def claude_turn(path, since_ms=None, login=None):
     since_ms: one written before then is another session's (the pane's own has said nothing yet). login: the directory of the
     login the pane runs under, where known: another login's agent in the same worktree never speaks for it."""
     try:
-        f = max((f for f in claude_transcripts(path) if not login or os.path.realpath(f.parents[2]) == os.path.realpath(login)), key=lambda f: f.stat().st_mtime)
+        f = max(claude_transcripts(path, login), key=lambda f: f.stat().st_mtime)
         st = f.stat()
         if since_ms and st.st_mtime * 1000 < since_ms:
             return None, ""
@@ -578,11 +578,11 @@ def on_screen(questions, tail):
     return any((w := " ".join(str(q.get("question") or "").split())[:40]) and w in screen for q in questions if isinstance(q, dict))
 
 
-def claude_ask(path, tail):
+def claude_ask(path, tail, login=None):
     """`asking` for the AskUserQuestion picker a Claude pane in path shows, from its transcript; None when the transcript's
     pending question isn't the one on screen. ponytail: per-worktree transcript, so two Claude panes in one worktree share
     it; on_screen keeps a stale or sibling question out. Map panes to sessions if that bites."""
-    qs = ((claude_turn(path)[0] or {}).get("input") or {}).get("questions")
+    qs = ((claude_turn(path, login=login)[0] or {}).get("input") or {}).get("questions")
     if not isinstance(qs, list) or not on_screen(qs, [plain(str(x)) for x in tail]):
         return None
     first = clean_prompt_str(str((qs[0] if isinstance(qs[0], dict) else {}).get("question") or ""))[:200]

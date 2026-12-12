@@ -58,7 +58,7 @@ def _codex_rollout(thread):
     """The thread's newest rollout file under any login's sessions."""
     import subscriptions  # noqa: PLC0415 - most callers never read a rollout
 
-    roots = [_codex_sessions_dir(), *(str(d / "sessions") for d in subscriptions.directories("codex"))]
+    roots = [_codex_sessions_dir(), *map(str, subscriptions.transcripts("codex"))]
     return max((f for root in dict.fromkeys(roots)
                 for f in glob.glob(os.path.join(glob.escape(root), "*", "*", "*", f"rollout-*-{glob.escape(thread)}.jsonl"))), key=os.path.getmtime)
 
