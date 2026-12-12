@@ -2926,6 +2926,28 @@ const selPane = async page => {
   return {id, feed, ins, g, at, t};
 };
 
+test("clipboard: clicks never copy a cell, drags and double-clicks still copy", async page => {
+  const {feed, at, t} = await selPane(page);
+  await t("(window.writes = [], t.selectionManager.copyToClipboard = s => writes.push(s), true)");
+  await feed("\x1b[5;1Hhello Cypher X");
+  for (const mode of ["plain", "tmux"]) {
+    if (mode === "tmux") await feed("\x1b]6973;greenlight-tmux\x07\x1b[?1000h\x1b[?1006h");
+    for (const col of [2, 7, 8]) await page.mouse.click(...at(col, 5));
+    assert.deepEqual(await t("writes.splice(0)"), [], mode);
+    assert.equal(await t("t.getSelection()"), "", "a focus click leaves no text for ⌘E");
+    await page.mouse.dblclick(...at(7, 5));
+    await page.mouse.dblclick(...at(14, 5));
+    assert.deepEqual(await t("writes.splice(0)"), ["Cypher", "X"]);
+    await page.keyboard.down("Shift");
+    await page.mouse.move(...at(5, 5)); await page.mouse.down(); await page.mouse.move(...at(1, 5)); await page.mouse.up();
+    await page.mouse.move(...at(18, 5)); await page.mouse.down(); await page.mouse.move(...at(22, 5)); await page.mouse.up();
+    await page.keyboard.up("Shift");
+    assert.deepEqual(await t("writes.splice(0)"), ["hello"]);
+    await page.keyboard.press("Meta+c");
+    assert.deepEqual(await posts(page, "copy"), [], "⌘C over empty cells preserves the clipboard");
+  }
+});
+
 test("a drag in Greenlight's tmux is tmux's: press, drag and release reports; the wheel and the edges go with it; its OSC 52 copy, once", async page => {
   const {feed, ins, g, at, t} = await selPane(page);
   await feed(Array.from({length: 60}, (_, i) => `line ${i}\r\n`).join("") + "\x1b]6973;greenlight-tmux\x07\x1b[?1000h\x1b[?1002h\x1b[?1006h");
@@ -3145,14 +3167,16 @@ test("a kept selection keeps the cursor off wherever tmux's copy cursor goes (th
 });
 
 test("tmux's copies: one per release, a late one each; a malformed or empty OSC 52 ahead of one loses nothing", async page => {
-  const {feed, ins, at} = await selPane(page);
+  const {feed, ins, at, t} = await selPane(page);
   await feed("\x1b]6973;greenlight-tmux\x07\x1b[?1000h\x1b[?1002h\x1b[?1006h");
   const b = s => Buffer.from(s).toString("base64"), copies = async () => (await posts(page, "copy")).map(m => m.text);
   const drag = async () => { await page.mouse.move(...at(3, 5)); await page.mouse.down(); await page.mouse.move(...at(6, 7), {steps: 2}); await page.mouse.up() };
   await feed("\x1b]52;c\x1b[0m");  // an app's, through passthrough: it ends at its ESC, so it can't swallow what follows
   await drag(); await drag(); await drag();  // a slow link: all released before any copy arrives
   assert.equal((await ins()).filter(d => d === "\x1b[<0;6;7m").length, 3);
-  await feed(`\x1b]52;;\x07\x1b]52;;${b("A")}\x07`); await feed(`\x1b]52;;${b("B")}\x1b\\`);
+  await feed(`\x1b]52;;\x07\x1b]52;;${b("A")}\x07`);
+  assert.equal(await t("p.kept.text"), "", "a late reply must not supply ⌘C for a newer selection");
+  await feed(`\x1b]52;;${b("B")}\x1b\\`);
   assert.deepEqual(await copies(), ["A", "B"], "an empty one (a drag over blank cells) and a copy in one read, then the last release's: the clipboard ends on the last drag");
   await feed(`\x1b]52;;${b("C")}\x07`);
   assert.deepEqual(await copies(), ["A", "B"], "three releases, three copies, the empty one too: none spare for an app's");

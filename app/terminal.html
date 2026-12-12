@@ -1208,8 +1208,18 @@ const cellAt = (t, e) => {  // 1-based, raw: outside the screen it's 0 or rows +
   return [Math.floor((e.clientX - r.left) / m.width) + 1, Math.floor((e.clientY - r.top) / m.height) + 1];
 };
 const clampCell = (t, [x, y]) => [Math.max(1, Math.min(t.cols, x)), Math.max(1, Math.min(t.rows, y))];
+function cancelLocalDrag(t){
+  const sm = t.selectionManager;
+  sm.markCurrentSelectionDirty(); sm.isSelecting = false; sm.selectionStart = sm.selectionEnd = null;
+  sm.stopAutoScroll(); sm.requestRender();
+}
 function tmuxDrag(p, e){
   const t = p.t; p.dragged = false;
+  // ghostty-web's document mouseup copies inclusive endpoints even for a click. Cancel before it runs,
+  // including outside tmux and on Shift-click. The separate dblclick still selects and copies the word.
+  if (!e.button) addEventListener("mouseup", () => {
+    if (t.selectionManager?.isSelecting && !t.hasSelection()) cancelLocalDrag(t);
+  }, {capture: true, once: true});
   if (e.button || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || p.dead || !tmuxMouse(p) || t.getViewportY() > 0) {
     if (!e.button) dropKept(p);  // any other left click is done with it too (⇧, ⌘, ⌃'s menu); a right-click's menu isn't
     return;
@@ -1223,7 +1233,7 @@ function tmuxDrag(p, e){
     const [x, y] = clampCell(t, off ? raw : [raw[0], y0 === 1 ? 2 : t.rows - 1]), k = `${x};${y}`;
     if (k === at || !p.dragged && !wheeled && (edge ? !off : x === x0 && y === y0)) return;
     if (!p.dragged) {
-      const sm = t.selectionManager; sm.markCurrentSelectionDirty(); sm.isSelecting = false; sm.selectionStart = sm.selectionEnd = null; sm.stopAutoScroll(); sm.requestRender();
+      cancelLocalDrag(t);
       p.dragged = p.hist = p.noCursor = true; send(`\x1b[<0;${x0};${y0}M`);
     }
     at = k; cells.add(k); send(`\x1b[<32;${k}M`);
@@ -1305,7 +1315,7 @@ function clip52(p, s){
       const raw = atob(c.parts.join("")), bytes = new Uint8Array(raw.length);
       for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
       const text = new TextDecoder().decode(bytes).replace(/\n$/, "");
-      if (text) { post({cmd: "copy", text}); if (p.kept) p.kept.text = text }
+      if (text) { post({cmd: "copy", text}); if (p.kept && !p.clips) p.kept.text = text }
     } catch { /* a read ("?") or malformed base64 */ }
   }
 }
@@ -4344,7 +4354,10 @@ addEventListener("keydown", e => {
   else if (inT && !e.altKey && !e.ctrlKey && ["home", "end", "pageup", "pagedown"].includes(k)) k === "home" ? t.scrollToTop() : k === "end" ? t.scrollToBottom() : t.scrollPages(k === "pageup" ? -1 : 1);
   else if (inT && only && k === "k") clearPane(cur.focus);
   else if (inT && only && k === "a") selectAll(t);
-  else if (inT && only && k === "c" && (t.hasSelection() || cur.focus.kept?.text)) post({cmd: "copy", text: t.hasSelection() ? t.getSelection() : cur.focus.kept.text});
+  else if (inT && only && k === "c" && (t.hasSelection() || cur.focus.kept?.text)) {
+    const text = t.hasSelection() ? t.getSelection() : cur.focus.kept.text;
+    if (text) post({cmd: "copy", text});
+  }
   else if (e.code === "KeyW" && e.altKey && !e.shiftKey) closeTab(cur);
   else if (e.key === "Enter" && e.shiftKey) zoomPane(cur);
   else if (k === "p" && e.shiftKey) openPalette("actions");
