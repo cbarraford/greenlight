@@ -89,6 +89,45 @@ Greenlight can run on another machine (a dev box that's always on): put the chec
 When a remote host is selected, Greenlight Center combines its workspaces with those on the local Mac, regardless of which host runs Chief or each repo. The Basement also lists workspaces from both machines; its other SSH hosts are shell destinations.
 Chief's board lists the workspaces on other hosts that run greenlight too: `config.json` `peers` names them (ssh host aliases, e.g. `["buildbox"]`; when Chief runs on the Mac, the app adds the selected host). `scripts/peers.py` lists their boards over ssh (cached 2 minutes; one that doesn't answer shows as unreachable) and runs an allowlisted greenlight command on one (`peers.py run <host> -- greenlight.py ade worktree rm --worktree id:<id>`), and a "no workspace" error for one names the host it lives on.
 
+### Skills and repository checks
+
+From the Quick start checkout, link the main skill into the personal skill folders for
+[Codex](https://developers.openai.com/codex/skills/) and
+[Antigravity](https://antigravity.google/docs/skills/). Claude Code already sees this checkout.
+Link the directory named `greenlight` because Codex skips symlinked `SKILL.md` files. The pane installer refreshes its own copies.
+
+```bash
+mkdir -p ~/.agents/skills ~/.gemini/config/skills
+ln -s "$PWD" ~/.agents/skills/
+ln -s "$PWD" ~/.gemini/config/skills/
+python3 scripts/greenlight.py pane skill --install all
+make setup-hooks
+```
+
+Restart each CLI in the checkout. Look for `greenlight`, `harness` and `greenlight-pane` in
+the skill picker (type `$` in Codex or `/` in Claude Code and Antigravity). The maintenance
+skill `harness` is project-local. Its entry under `.agents/skills` links to the Claude source.
+For just one pane installation use `--install claude`, `--install codex` or `--install agy`.
+Rerun it after pane skill updates.
+
+Review the project hooks before enabling them. In [Codex](https://developers.openai.com/codex/hooks/),
+project trust and command review in `/hooks` remain yours. Check again after changes.
+No setup command grants trust. Inspect `/hooks` in each CLI for these registrations.
+
+| Project settings | Before commands | After edits |
+| --- | --- | --- |
+| Claude Code `.claude/settings.json` | Bash | Edit and Write |
+| [Antigravity](https://antigravity.google/docs/hooks/) `.agents/hooks.json` | run_command | write_file and edit_file, plus Stop for tracked changes |
+| Codex `.codex/hooks.json` | Bash | apply_patch |
+
+The pre-check rejects Git hook bypass flags. Edits run applicable Ruff, ShellCheck and safety
+checks. Antigravity CLI versions supporting `overwriteResult` show failed checks in
+place of the successful edit result. Stop can also request fixes for tracked changes.
+For disabled or missing events and edits made through the shell, `make setup-hooks` enables
+the shared Git fallback per clone. Pre-commit checks staged files and safety, and pre-push
+runs lint and typechecking. Git hooks can't prevent their own bypass. Dashboard refresh
+hooks are installed separately.
+
 ### Faster agent updates with lifecycle hooks
 
 Greenlight's Basement agents can wake the dashboard stream when they ask for permission or a question, finish or interrupt a turn, or edit a file. An edit or a successful iOS/macOS screenshot capture also signals the open App preview drawer to reread screenshots for that workspace. The hook sends only a fixed event token and Greenlight's workspace and launch IDs to a socket on the **host running the agent**. The stream then reads the live pane and workspace data before changing the board; hook text and tool arguments never enter the relay. Its five-second stream refresh and terminal detection still recover a missed event. Repeated wakeups are coalesced, and confirmed waiting or completion can use the existing workspace micro-tick queue when `"microticks": {"local": true}` is enabled.

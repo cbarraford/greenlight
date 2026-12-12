@@ -154,3 +154,109 @@ def test_claude_stop_ask_sends_plain_text_questions_back_once():
             mock.patch("sys.stdout", new_callable=io.StringIO) as out:
         assert agent_hook.main(["--claude-stop-ask"]) == 0
     assert json.loads(out.getvalue())["reason"].startswith("You ended your turn on a question")
+
+
+def test_codex_move_checks_destination_from_tool_cwd(tmp_path):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "check_safety.py").write_text("raise SystemExit('unsafe move')\n")
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    (nested / "new name.js").write_text("// moved\n")
+    patch = ("*** Begin Patch\r\n*** Update File: old.js\r\n*** Move to: new name.js\r\n"
+             "@@\r\n-// old\r\n+// moved\r\n*** End Patch")
+    payload = {"cwd": str(nested), "tool_input": {"command": patch}}
+    code, message = agent_hook.handle_codex_post_edit(payload, root=tmp_path)
+    assert code == 2 and "unsafe move" in message
+
+
+def test_registered_quality_hooks(tmp_path):
+    """Run the tracked commands against a synthetic checkout, including paths with spaces."""
+    import os
+    import re
+    import shutil
+
+    repo = tmp_path / "test checkout"
+    scripts = repo / "scripts"
+    scripts.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    for name in ("agent_hook.py", "hook_relay.py", "diag.py"):
+        shutil.copy(agent_hook.ROOT / "scripts" / name, scripts)
+    (scripts / "check_safety.py").write_text("raise SystemExit('synthetic safety failure')\n")
+    (scripts / "edited file.py").write_text("pass\n")
+    env = dict(os.environ, HOME=str(tmp_path), CLAUDE_PROJECT_DIR=str(repo))
+
+    def run(event, tool, args, **extra):
+        group, = [g for g in config[event] if re.search(g["matcher"], tool)]
+        hook, = group["hooks"]
+        assert hook["type"] == "command"
+        payload = {"toolCall": {"name": tool, "args": args}} if agy else {"tool_name": tool, "tool_input": args}
+        payload.update(cwd=str(scripts), **extra)
+        return subprocess.run(["sh", "-c", hook["command"]], input=json.dumps(payload), env=env,
+                              cwd=repo / folder if agy else scripts, text=True, capture_output=True)
+
+    for folder, filename, edits in (
+        (".claude", "settings.json", ["Edit", "Write"]),
+        (".agents", "hooks.json", ["write_file", "edit_file"]),
+        (".codex", "hooks.json", ["apply_patch"]),
+    ):
+        agy = folder == ".agents"
+        (repo / folder).mkdir()
+        file = repo / folder / filename
+        shutil.copy(agent_hook.ROOT / folder / filename, file)
+        config = json.loads(file.read_text())["greenlight-quality-guards" if agy else "hooks"]
+        for cmd, deny in (("git commit -n", True), ("git status", False)):
+            result = run("PreToolUse", "run_command" if agy else "Bash", {"CommandLine" if agy else "command": cmd})
+            if agy:
+                assert result.returncode == 0 and json.loads(result.stdout)["decision"] == ("deny" if deny else "ask")
+            else:
+                assert result.returncode == (2 if deny else 0), result.stderr
+                assert not result.stdout  # never pre-approve
+        for edit in edits:
+            args = {"Path" if agy else "file_path": "edited file.py"}
+            if edit == "apply_patch":
+                args = {"command": "*** Begin Patch\n*** Add File: a.txt\n+ok\n*** Update File: edited file.py\n@@\n+pass\n*** End Patch"}
+                crlf = run("PostToolUse", edit, {"command": args["command"].replace("\n", "\r\n")})
+                assert crlf.returncode == 2 and "synthetic safety failure" in crlf.stderr
+            result = run("PostToolUse", edit, args)
+            assert result.returncode == (0 if agy else 2), result.stderr
+            if agy:
+                assert "synthetic safety failure" in json.loads(result.stdout)["overwriteResult"]
+                failed = run("PostToolUse", edit, args, error="write failed")
+                assert json.loads(failed.stdout) == {}
+            else:
+                assert result.stderr.count("synthetic safety failure") == 1
+
+
+def test_quick_start_skill_discovery(tmp_path):
+    import os
+    import shutil
+
+    repo = tmp_path / ".claude/skills/greenlight"
+    repo.mkdir(parents=True)
+    for folder in (".claude/skills", ".agents/skills", "scripts", "prompts"):
+        shutil.copytree(agent_hook.ROOT / folder, repo / folder, symlinks=True, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copy(agent_hook.ROOT / "SKILL.md", repo, follow_symlinks=False)
+    env = dict(os.environ, HOME=str(tmp_path), CODEX_HOME=str(tmp_path / ".codex"))
+    section = (agent_hook.ROOT / "README.md").read_text().split("### Skills and repository checks")[1]
+    commands = section.split("```bash\n")[1].split("make setup-hooks")[0]
+    subprocess.run(["bash", "-eu", "-c", commands], cwd=repo, env=env, check=True)
+    for personal, project, pane in (
+        (".claude", ".claude", ".claude"),
+        (".agents", ".agents", ".codex"),
+        (".gemini/config", ".agents", ".gemini/config"),
+    ):
+        # Codex traverses directory links but silently skips symlinked SKILL.md files.
+        assert (tmp_path / personal / "skills/greenlight").samefile(repo)
+        assert (repo / project / "skills/harness").samefile(repo / ".claude/skills/harness")
+        for base, name in ((tmp_path / personal, "greenlight"), (repo / project, "harness"),
+                           (tmp_path / pane, "greenlight-pane")):
+            skill = base / "skills" / name / "SKILL.md"
+            assert skill.is_file() and not skill.is_symlink()
+            lines = skill.read_text().splitlines()
+            assert lines[:2] == ["---", f"name: {name}"] and "---" in lines[3:]
+            assert lines[2].startswith("description: ")
+            description = lines[2].removeprefix("description: ")
+            assert description.strip() and ": " not in description
+        installed = tmp_path / pane / "skills/greenlight-pane/SKILL.md"
+        assert installed.read_bytes() == (repo / "prompts/pane-skill.md").read_bytes()

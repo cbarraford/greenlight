@@ -187,7 +187,7 @@ def test_status_and_skill_cli():
     with tempfile.TemporaryDirectory(prefix="gl-skill-home-") as td:
         fake_home = Path(td)
         res = pane.install_skill("all", home_dir=fake_home)
-        assert len(res["installed"]) == 2
+        assert len(res["installed"]) == 3
         for p in res["installed"]:
             assert Path(p).is_file() and "greenlight.py pane" in Path(p).read_text(encoding="utf-8")
 

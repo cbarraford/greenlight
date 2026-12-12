@@ -1,6 +1,6 @@
 ---
 name: greenlight-pane
-description: Control Greenlight Basement terminal panes directly from a coding agent: split side-panes for dev servers or test runners, run commands with --wait, capture scrollback, wait on sibling panes, and report live OSC 7501 status.
+description: Control Greenlight Basement terminal panes directly from a coding agent. Split side-panes for dev servers or test runners, run commands with --wait, capture scrollback, wait on sibling panes, and report live OSC 7501 status.
 ---
 
 # Basement Pane Control (`greenlight.py pane`)

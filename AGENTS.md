@@ -72,7 +72,7 @@ make coverage    # Python tests with combined coverage.xml (PR CI enforces >= 70
 ```
 
 - **Enable local git hooks once per clone:** `make setup-hooks` (activates `.githooks/pre-commit` and `.githooks/pre-push`). Never pass `--no-verify` to bypass hooks.
-- **Automated agent hooks:** `.claude/settings.json` checks Bash commands for git hook bypass and runs checks after edits. `.agents/hooks.json` (Antigravity) checks dirty tracked files on Stop. Both use `scripts/agent_hook.py`. The Git hooks apply to every harness after `make setup-hooks`.
+- **Automated agent hooks:** Claude Code (`.claude/settings.json`), Antigravity (`.agents/hooks.json`) and Codex (`.codex/hooks.json`, after project trust and `/hooks` review) use `scripts/agent_hook.py` to block Git hook bypass before shell commands and check edits. Antigravity also checks dirty tracked files on Stop. The Git hooks apply to every harness after `make setup-hooks`.
 - **UI / `app/` changes:** Also run the `--uitest` suite and screenshots on the test Mac, never on the machine you're on: `python3 scripts/tryout.py run --gates test-ui,test-webkit --screenshots` sends them to `config.json`'s `tryout.host` (e.g. `mini`) even from a Mac, and `macos_app.py` launches go to `macos.mac_host`. Run `make test-ui` or `scripts/uitest.py` directly only on that host. For OS-level HID checks (`⌘V` paste, Finder drag-drop, notifications), use `scripts/vm_test.sh`. Off a Mac (e.g. on a Linux server), `make typecheck` and `make test-swift` run on `tryout.host` and fail when it can't be reached; `make build` / `restart` work only on a Mac.
 - **Pre-PR review gate:** Run `python3 scripts/audit.py review --path . --target main` before opening or merging a PR.
 

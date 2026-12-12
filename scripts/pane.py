@@ -435,7 +435,7 @@ def wait_pane(
 
 
 def install_skill(target: str = "all", *, home_dir: Path | None = None) -> dict[str, Any]:
-    """Install the bundled Basement pane skill for Claude Code and/or Codex."""
+    """Install the bundled Basement pane skill for Claude Code, Codex and Antigravity."""
     if not SKILL_SOURCE.is_file():
         raise RuntimeError(f"bundled skill not found: {SKILL_SOURCE}")
     text = SKILL_SOURCE.read_text(encoding="utf-8")
@@ -445,6 +445,8 @@ def install_skill(target: str = "all", *, home_dir: Path | None = None) -> dict[
         dests.append(root / ".claude" / "skills" / "greenlight-pane" / "SKILL.md")
     if target in ("codex", "all"):
         dests.append(root / ".codex" / "skills" / "greenlight-pane" / "SKILL.md")
+    if target in ("agy", "all"):
+        dests.append(root / ".gemini" / "config" / "skills" / "greenlight-pane" / "SKILL.md")
     installed: list[str] = []
     for dest in dests:
         if dest.is_symlink() or dest.parent.is_symlink():
@@ -516,7 +518,7 @@ def _build_parser() -> argparse.ArgumentParser:
     st_p.add_argument("--msg", default="")
 
     sk_p = sub.add_parser("skill", help="Print or install the Basement agent pane skill")
-    sk_p.add_argument("--install", choices=("claude", "codex", "all"), default="")
+    sk_p.add_argument("--install", choices=("claude", "codex", "agy", "all"), default="")
     sk_p.add_argument("--json", action="store_true")
     return p
 
