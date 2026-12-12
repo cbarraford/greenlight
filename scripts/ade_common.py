@@ -536,11 +536,12 @@ def claude_transcripts(path):
     return [f for root in claude_projects() for f in (root / folder).glob("*.jsonl")]
 
 
-def claude_turn(path, since_ms=None):
+def claude_turn(path, since_ms=None, login=None):
     """claude_scan of the newest Claude transcript of a session in path: (pending AskUserQuestion block, last reply).
-    since_ms: one written before then is another session's (the pane's own has said nothing yet)."""
+    since_ms: one written before then is another session's (the pane's own has said nothing yet). login: the directory of the
+    login the pane runs under, where known: another login's agent in the same worktree never speaks for it."""
     try:
-        f = max(claude_transcripts(path), key=lambda f: f.stat().st_mtime)
+        f = max((f for f in claude_transcripts(path) if not login or os.path.realpath(f.parents[2]) == os.path.realpath(login)), key=lambda f: f.stat().st_mtime)
         st = f.stat()
         if since_ms and st.st_mtime * 1000 < since_ms:
             return None, ""

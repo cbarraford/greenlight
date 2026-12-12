@@ -2116,7 +2116,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if let b = d["bin"] as? String, b.range(of: #"^/[\w./@+-]{1,300}\z"#, options: .regularExpression) != nil, !b.contains("..") { out["bin"] = b }
         // the login directory its session is in: one the page can't type resumes nothing, never another login's session
         if let home = d["home"] as? String {
-            if home.range(of: #"^/[\w./@+-]{1,300}\z"#, options: .regularExpression) != nil, !home.contains("..") { out["home"] = home } else { out["sessionId"] = nil; out["harness"] = nil }
+            if home.range(of: #"^(?:~|/[\w./@+-]{1,300})\z"#, options: .regularExpression) != nil, !home.contains("..") { out["home"] = home } else { out["sessionId"] = nil; out["harness"] = nil }
         }
         return out
     }

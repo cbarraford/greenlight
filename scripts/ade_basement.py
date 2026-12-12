@@ -799,6 +799,14 @@ def _collect_repo_paths(ps, *, display=False):
     return list(dict.fromkeys(p for group in groups for p in group)), infos
 
 
+def _said(path, session, since_ms):
+    """The last reply of the Claude in this session, read under its own login when several are configured."""
+    with contextlib.suppress(RuntimeError, subprocess.TimeoutExpired):
+        sub = session_login(session, "claude")
+        return ade_common.claude_turn(path, since_ms=since_ms, login=sub and subscriptions.directory("claude", sub))[1]
+    return ""  # tmux didn't answer: whose reply it is can't be told
+
+
 def _build_worktree_agents(path, mine, status_by_handle, osc_states, ext_list, before, run_before,
                            now_ms, kept, working, seen_runs, gone_handles):
     """Assemble agent dicts for one worktree from precomputed pane statuses and external agents."""
@@ -825,7 +833,7 @@ def _build_worktree_agents(path, mine, status_by_handle, osc_states, ext_list, b
                   **({"asking": ask} if ask else {}), **({"shells": True} if shells else {})}
             if s == "waiting" and p.get("menu_h"):
                 ag["menu_h"] = p["menu_h"]
-            if kind == "claude" and s in ("waiting", "done") and (said := ade_common.claude_turn(path, since_ms=ag["createdAt"])[1]):
+            if kind == "claude" and s in ("waiting", "done") and (said := _said(path, p.get("session"), ag["createdAt"])):
                 ag["said"] = said[-4000:]
             ags.append(ag)
             seen_runs.setdefault(key, (s, at_ms, []))[2].append(ag)
@@ -1298,6 +1306,19 @@ def session_subscription(session, *, strict=False):
     return value if subscriptions.ID_RE.fullmatch(value) else None
 
 
+def session_login(session, name):
+    """The configured login a session's agent runs under: the one it was launched with, else the one whose directory the session
+    names (terminal.html's inLogin sets it for a session Connect resumed). None: one login, or nothing tells."""
+    ids = {s["id"] for s in subscriptions.for_harness(name)} - {"default"}
+    if not ids or not session:
+        return None
+    env = dict(line.split("=", 1) for line in tmux("show-environment", "-t", session).splitlines() if "=" in line)
+    if (sub := env.get("GREENLIGHT_SUBSCRIPTION")) in ids:
+        return sub
+    location = env.get(subscriptions.DIRECTORY[name][1])
+    return subscriptions.legacy_subscription(name, location) if location else None
+
+
 def _live(ps, pm, recs):
     """{session: {path, harness[, sid]}}: our sessions whose pane runs an agent now, by what runs (a quit Claude leaves its title)."""
     out = {}
@@ -1307,7 +1328,7 @@ def _live(ps, pm, recs):
         if not kind or last_agent.cmd(p) not in last_agent.CMDS[kind]:
             continue
         try:
-            sub = session_subscription(s, strict=True)
+            sub = session_subscription(s, strict=True) or session_login(s, kind)
         except (RuntimeError, subprocess.TimeoutExpired):
             out[s] = {"path": owner, "harness": kind, "unreadable": True}
             continue

@@ -16,7 +16,11 @@ class ConfigError(ValueError):
 
 def for_harness(name):
     """Configured subscriptions, or the one implicit legacy login."""
-    config = ((greenlight.CONFIG.get("harnesses") or {}).get(name) or {}).get("subscriptions")
+    harnesses = greenlight.CONFIG.get("harnesses") or {}
+    entry = (harnesses.get(name) or {}) if isinstance(harnesses, dict) else None
+    if not isinstance(entry, dict):
+        raise ConfigError("config.json: harnesses must hold an object for each agent")
+    config = entry.get("subscriptions")
     if config is None:
         return [{"id": "default", "label": "Default"}]
     if name not in DIRECTORY or not isinstance(config, list) or not config:
@@ -31,7 +35,7 @@ def for_harness(name):
         if item["id"] in ids:
             raise ConfigError(f"config.json: harnesses.{name}.subscriptions has a duplicate id: {item['id']}")
         location = item.get(field)
-        if not isinstance(location, str) or not location.strip() or not (Path(location).is_absolute() or location.startswith("~/")):
+        if not isinstance(location, str) or not location.strip() or "\0" in location or not (Path(location).is_absolute() or location.startswith("~/")):
             raise ConfigError(f"config.json: subscription {name}:{item['id']} needs an absolute or ~/ {field}")
         ids.add(item["id"])
         result.append({"id": item["id"], "label": item.get("label") or item["id"], field: location})
@@ -73,7 +77,7 @@ def directory(name, sub="default"):
 
 def is_default(name, location):
     """Whether a directory is the one the CLI uses when its variable isn't set."""
-    return Path(location).resolve() == (Path.home() / f".{name}").resolve()
+    return os.path.realpath(location) == os.path.realpath(Path.home() / f".{name}")
 
 
 def environment(name, sub="default"):
@@ -90,9 +94,9 @@ def directories(name):
     found = [Path(os.environ.get(DIRECTORY[name][1]) or Path.home() / f".{name}")]
     with contextlib.suppress(ConfigError):
         found += [Path(d) for s in for_harness(name) if (d := directory(name, s["id"]))]
-    out: dict[Path, Path] = {}
+    out: dict[str, Path] = {}
     for d in found:
-        out.setdefault(d.resolve(), d)
+        out.setdefault(os.path.realpath(d), d)  # not Path.resolve: it raises on a link that loops
     return list(out.values())
 
 

@@ -216,11 +216,10 @@ def _claude_api(token):
 
 def claude(root=None):
     """root: a configured subscription's directory; None is the inherited login."""
-    service = CLAUDE_ITEM if root is None else claude_service(root)
     root = Path(root or os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     o = (_json(root / ".credentials.json") or {}).get("claudeAiOauth")
     if not (isinstance(o, dict) and o.get("accessToken")):
-        o = (_keychain(service) or {}).get("claudeAiOauth")
+        o = (_keychain(claude_service(root)) or {}).get("claudeAiOauth")
     if not (isinstance(o, dict) and o.get("accessToken")):
         raise SignedOut()
     if _expired(o.get("expiresAt")):

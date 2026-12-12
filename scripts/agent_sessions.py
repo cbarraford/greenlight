@@ -468,6 +468,15 @@ def _discover_sessions(need: dict[str, set[str]], cutoff: float) -> dict[str, di
     return by_path
 
 
+def _login_to_name(name, home):
+    """The login directory a resume command has to name: "~" for the CLI's own default (naming that opens Claude's first-run
+    setup), "" when a plain command already means it: one login, or the default one with nothing else inherited."""
+    logins = subscriptions.directories(name)
+    if len(logins) < 2 or (home == logins[0] and subscriptions.is_default(name, home)):
+        return ""
+    return "~" if subscriptions.is_default(name, home) else str(home)
+
+
 def add_sessions(pucks: list[dict], agents: list[tuple[str, dict | None]]) -> None:
     """Attach each puck's latest agent session_id (and harness/bin) so the Agents view can copy it or open a terminal."""
     live_list = _pair_live_agents(pucks, agents)
@@ -486,7 +495,7 @@ def add_sessions(pucks: list[dict], agents: list[tuple[str, dict | None]]) -> No
                 if native and (b := harness_bin(picked_h)):
                     ag["session_bin"] = b
                 hit = by_path.get(path, {}).get(picked_h, ())
-                if hit[1:2] == (sid,) and len(hit) > 2 and hit[2] != subscriptions.directories(picked_h)[0]:
-                    ag["session_home"] = str(hit[2])  # another login's: resuming it needs that login's directory
+                if hit[1:2] == (sid,) and len(hit) > 2 and (home := _login_to_name(picked_h, hit[2])):
+                    ag["session_home"] = home
 
 

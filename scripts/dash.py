@@ -906,10 +906,6 @@ def snapshot(full=False, live=None, *, only_name=None, frame=None):  # full: the
     # identity), but any one open in the worktree, idle at its prompt too, keeps it busy (resume_agent's `external`, #364)
     add_resume(pucks, [(r["path"], resume_agent(live[r["id"]][1], live[r["id"]][0])) for r in fleet], frame=frame)
     add_sessions(pucks, [(r["path"], live[r["id"]][1]) for r in rows])
-    for p in pucks:  # "continue the last session here" has to run under the login that session is in
-        ag, r = p.get("agent") or {}, p.get("resume")
-        if r and ag.get("session_home") and r.get("harness") == ag.get("session_harness"):
-            r["home"] = ag["session_home"]
     pucks.sort(key=lambda p: (STATES.index(p["state"]), p["name"]))
     if only_name is not None:
         # Keep private card history out of the board and omit it for ambiguous names.
@@ -1297,7 +1293,20 @@ def add_resume(pucks, agents, *, frame=None):
             p["outside"] = True
         else:
             p.pop("outside", None)
+    add_resume_login(pucks)
     return ok
+
+
+def add_resume_login(pucks):
+    """"Continue the last session here" has to run under the login that session is in: its directory, when not the default one.
+    Asks only for an agent that's gone and whose harness has several logins, so the trees poll of other installs reads nothing."""
+    gone = [p for p in pucks if (r := p.get("resume")) and not r.get("session") and r["harness"] in subscriptions.DIRECTORY
+            and len(subscriptions.directories(r["harness"])) > 1]
+    asks = [{"path": p["path"], "agent": {"type": p["resume"]["harness"]}} for p in gone]
+    add_sessions(asks, [(a["path"], None) for a in asks])
+    for p, a in zip(gone, asks):
+        if home := a["agent"].get("session_home"):
+            p["resume"]["home"] = home
 
 
 
