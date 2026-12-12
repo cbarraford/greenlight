@@ -222,10 +222,14 @@ func usageOf(_ primary: [String: Any]?, _ secondary: [String: Any]?) -> [[String
     let p = (primary?["usage"] as? [Any])?.compactMap { $0 as? [String: Any] }
     let s = (secondary?["usage"] as? [Any])?.compactMap { $0 as? [String: Any] }
     guard p != nil || s != nil else { return nil }
-    let hasWin: ([String: Any]) -> Bool = { !(($0["windows"] as? [Any])?.isEmpty ?? true) }
+    let hasWin: ([String: Any]) -> Bool = { entry in
+        if !(entry["windows"] as? [Any] ?? []).isEmpty { return true }
+        return (entry["subscriptions"] as? [[String: Any]] ?? []).contains { !(($0["windows"] as? [Any])?.isEmpty ?? true) }
+    }
     let better: ([String: Any], [String: Any]) -> Bool = { a, b in
         let sa = a["state"] as? String, sb = b["state"] as? String
-        return (sa == "failed" && sb == "ok") || (sa == "failed" && sb == "failed" && !hasWin(a) && hasWin(b))
+        return ((sa == "failed" || sa == "out") && sb == "ok")
+            || (sa == "failed" && sb == "failed" && !hasWin(a) && hasWin(b))
     }
     var sById = [String: [String: Any]]()
     for item in s ?? [] { if let id = item["id"] as? String, sById[id] == nil { sById[id] = item } }

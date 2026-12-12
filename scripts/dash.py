@@ -1717,31 +1717,35 @@ def local_twin(w, twins):
 
 def _launch_available(launch, agent, pick=None, fallback_order=None, defer_agent=None):
     """Start a workspace agent on a configured model with quota left."""
+    import subscriptions  # noqa: PLC0415 - every selected model has its own credential locations
+
     chain = workspace_chain(pick or (agent, None, None))
     if fallback_order:
         ranks = {name: i for i, name in enumerate(fallback_order)}
         ordered = sorted(chain[1:] if pick else chain,
                          key=lambda item: (item[0] == defer_agent, ranks.get(item[0], len(ranks))))
         chain = [chain[0], *ordered] if pick else ordered  # a saved pick leads; after its failure the builder is last
-    ready = harness.available_fallbacks(chain)
+    ready = harness.subscription_fallbacks(chain)
     error = "All configured workspace models are at their usage limits."
-    for i, (engine, model, effort) in enumerate(ready):
+    for i, (keyed, model, effort) in enumerate(ready):
+        engine, sub = subscriptions.split(keyed)
         try:
-            result = launch(engine, model, effort, retry=i > 0)
+            result = launch(engine, model, effort, retry=i > 0, **({"subscription": sub} if sub != "default" else {}))
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
             error = str(e)[:300]
             failure = str(e).removeprefix("orca agent launch: ")
             why = harness.fallback_reason(failure, missing=isinstance(e, FileNotFoundError))
             if why == "rate_limit":
-                harness.record_limit(engine, failure, model=model)
+                harness.record_limit(keyed, failure, model=model)
                 ready[i + 1:], _ = harness.order_by_availability(ready[i + 1:])
             if not why or i + 1 == len(ready):
                 break
-            next_engine, next_model, _ = ready[i + 1]
+            next_keyed, next_model, _ = ready[i + 1]
+            next_engine = subscriptions.split(next_keyed)[0]
             harness.emit_fallback(engine, next_engine, next_model, why)
         else:
-            return engine, result
-    return None, {"error": error}
+            return engine, result, sub
+    return None, {"error": error}, None
 
 
 def _tree_new_launch(call, w, new, wid, goal, gate):
@@ -1751,9 +1755,10 @@ def _tree_new_launch(call, w, new, wid, goal, gate):
               + f"\n\nIf you implement code, run its tests with `python3 {Path(lifestage.__file__).resolve()} selftest -- <the test command>` "
                 "in this worktree before opening a draft PR, so the self-test is on record.") if goal else ""
     if greenlight.is_local(w):
-        def launch(engine, model, effort, **_):
+        def launch(engine, model, effort, **kw):
             return importlib.import_module("ade_basement").launch(
-                new, engine, prompt, **{k: v for k, v in (("model", model), ("effort", effort)) if v},
+                new, engine, prompt, **{k: v for k, v in (("model", model), ("effort", effort),
+                                                          ("subscription", kw.get("subscription"))) if v},
             )
         return _launch_available(launch, agent)[1]
     if not wid:
@@ -1762,9 +1767,10 @@ def _tree_new_launch(call, w, new, wid, goal, gate):
         wid = found.get("worktreeId") or found.get("id")
     if not wid:
         return {"warn": "The workspace was made, but its ID couldn't be found; no agent started"}
-    def launch_remote(engine, model, effort, **_):
+    def launch_remote(engine, model, effort, **kw):
         return call("agent", "launch", "--agent", engine, "--worktree", f"id:{wid}",
-                    *(["--prompt", prompt] if goal else []), *launch_flags((engine, model, effort)))
+                    *(["--prompt", prompt] if goal else []), *launch_flags((engine, model, effort)),
+                    *(["--subscription", kw["subscription"]] if kw.get("subscription") else []))
     return _launch_available(launch_remote, agent)[1]
 
 
@@ -2488,7 +2494,7 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
                                                              {*harness.H, *greenlight.CONFIG["agents"]}))
     agent = (pick or (None,))[0] or scan_pick or rest[0]  # the prompt's own pick first
     # ponytail: always a new agent tab; reusing the idle one needs greenlight's empty-input-box check first
-    def launch(engine, model, effort, *, retry):
+    def launch(engine, model, effort, *, retry, subscription=None):
         if retry:
             fresh, active = next(((item, worker) for item, worker in live_agents().values()
                                   if item["worktreeId"] == w["worktreeId"]), (None, None))
@@ -2496,18 +2502,19 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
                     or (active or {}).get("state") in ("working", "waiting")):
                 raise RuntimeError("The workspace changed before the fallback could start")
         return greenlight.orca("agent", "launch", "--agent", engine, "--worktree", f"id:{w['worktreeId']}",
-                               "--prompt", prompt + PUSH_RULE, *launch_flags((engine, model, effort)))
-    a, result = _launch_available(launch, agent, pick, fallback_order=rest if kind == "verify" else None,
-                                  defer_agent=builder)
+                               "--prompt", prompt + PUSH_RULE, *launch_flags((engine, model, effort)),
+                               *(["--subscription", subscription] if subscription else []))
+    a, result, sub = _launch_available(launch, agent, pick, fallback_order=rest if kind == "verify" else None,
+                                       defer_agent=builder)
     if a is None:
         return result
     if step := _attempt_step(row, kind, saved):
         mr_row = row.get("mr") or {}
         ws_state.record_attempt(card_key, step=step, sig=verify_sig(row, kind, step), agent=a,
-                                source=source, kind=kind, sha=mr_row.get("sha") or "", mr_iid=mr_row.get("iid"))
+                                source=source, kind=kind, sha=mr_row.get("sha") or "", mr_iid=mr_row.get("iid"), subscription=sub)
     elif kind in ws_state.BUILD_KINDS and (row.get("next") or {}).get("step") == "verified":  # a saved fix beside Verify: no
-        ws_state.record_activity(card_key, ws_state.started_line(kind, a, source), kind="attempt", step="verified",  # attempt at
-                                 sha=(row.get("mr") or {}).get("sha") or "", agent=a, role="build")             # it, but a build
+        ws_state.record_activity(card_key, ws_state.started_line(kind, a, source, sub), kind="attempt", step="verified",  # attempt at
+                                 sha=(row.get("mr") or {}).get("sha") or "", agent=a, role="build", subscription=sub)  # it, but a build
     _clear_suggest_cache(name)
     mr = f"{row['mr'].get('ref') or '!' + str(row['mr']['iid'])} " if row.get("mr") else ""
     hf = greenlight.history_file(name)

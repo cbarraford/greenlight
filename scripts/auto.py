@@ -140,7 +140,10 @@ def agent(a, engine, log):
     use_effort = a.get("_fallback_effort", a.get("effort") if own else False)
     try:  # stream JSON, as chat does: the same parsers then give the reply and its tokens
         cmd, text = harness.argv(engine, a["prompt"], model=use_model, effort=use_effort, stream=True)
-        env = {**os.environ, "GREENLIGHT_REQUEST": a["prompt"]}  # a read-only automation can't create workspaces (greenlight.read_only)
+        import subscriptions  # noqa: PLC0415 - each automation attempt uses its own CLI credentials
+
+        env = {**os.environ, "GREENLIGHT_REQUEST": a["prompt"],
+               **subscriptions.environment(engine, a.get("_subscription") or "default")}
         p = subprocess.run(cmd, input=text, cwd=os.path.expanduser(a.get("cwd") or "~"), text=True, env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=int(a.get("timeout") or 120) * 60)
         out, code = p.stdout, p.returncode
@@ -276,28 +279,32 @@ def _auto_chain(a):
 
 
 def _run_candidates(a, log):
+    import subscriptions  # noqa: PLC0415 - fallback stays on the provider while another plan has quota
+
     chain = _auto_chain(a)
-    candidates = harness.available_fallbacks(chain)
+    candidates = harness.subscription_fallbacks(chain)
     rec = {"status": "failed", "engine": chain[0][0], "summary": "All configured automation models are at their usage limits."}
-    for idx, (engine, model, effort) in enumerate(candidates):
+    for idx, (keyed, model, effort) in enumerate(candidates):
+        engine, sub = subscriptions.split(keyed)
         primary = (engine, model, effort) == chain[0]
-        args = a if primary else {**a, "_fallback_model": model, "_fallback_effort": effort}
+        args = {**a, "_subscription": sub, **({} if primary else {"_fallback_model": model, "_fallback_effort": effort})}
         started = time.time()
         out, code, tokens = agent(args, engine, log)
-        rec = {"status": "ok" if code == 0 else "failed", "engine": engine, "summary": out.strip()[-300:], **tokens}
+        rec = {"status": "ok" if code == 0 else "failed", "engine": engine, "subscription": sub, "summary": out.strip()[-300:], **tokens}
         used_model = a.get("model") if primary else model
         if used_model:
             rec["model"] = used_model
         if code == 0:
-            harness.clear_limit(engine, model, started=started)
+            harness.clear_limit(keyed, model, started=started)
             break
         why = harness.fallback_reason(out, missing=code == 127)
         if why == "rate_limit":
-            harness.record_limit(engine, out, model=model)
+            harness.record_limit(keyed, out, model=model)
             candidates[idx + 1:], _ = harness.order_by_availability(candidates[idx + 1:])
         if not why or idx + 1 == len(candidates):
             break
-        nxt_engine, nxt_model, _ = candidates[idx + 1]
+        nxt_keyed, nxt_model, _ = candidates[idx + 1]
+        nxt_engine = subscriptions.split(nxt_keyed)[0]
         harness.emit_fallback(engine, nxt_engine, nxt_model, why)
     return rec
 
@@ -344,6 +351,7 @@ def execute(name):
             if a.get("cwd") and (repo_h := diag.h(diag.repo_of(os.path.expanduser(a["cwd"])))):
                 rec["repo_h"] = repo_h  # its repo, hashed: diag.py bench's spend by repo
             diag.event("automation", name_h=diag.h(name), status=rec["status"], engine=rec.get("engine"), model=rec.get("model"),
+                       sub_h=diag.h(rec.get("subscription") or "default"),
                        repo_h=rec.get("repo_h"),
                        in_tokens=rec.get("in_tokens"), out_tokens=rec.get("out_tokens"), cost_cents=rec.get("cost_cents"), secs=time.time() - start,
                        msg_class=diag.classify(rec.get("summary", "")) if rec["status"] == "failed" else None)

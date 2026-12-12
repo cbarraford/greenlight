@@ -45,6 +45,7 @@ from typing import TypeGuard
 
 import diag
 import harness
+import subscriptions
 from greenlight import CONFIG, STATE
 
 TTL, RATE_WAIT, KEYCHAIN_WAIT, TIMEOUT = 60, 300, 6 * 3600, 8
@@ -202,10 +203,11 @@ def _claude_api(token):
             "src": "api", "wait": RATE_WAIT}
 
 
-def claude():
-    root = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+def claude(root=None):
+    explicit = root is not None
+    root = Path(root) if root is not None else Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     o = (_json(root / ".credentials.json") or {}).get("claudeAiOauth")
-    if not (isinstance(o, dict) and o.get("accessToken")):
+    if not explicit and not (isinstance(o, dict) and o.get("accessToken")):
         o = (_keychain() or {}).get("claudeAiOauth")
     if not (isinstance(o, dict) and o.get("accessToken")):
         raise SignedOut()
@@ -295,8 +297,8 @@ def codex_rollout(root):
     return None
 
 
-def codex():
-    root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+def codex(root=None):
+    root = Path(root) if root is not None else Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     try:
         tok = (_json(root / "auth.json") or {}).get("tokens")
     except Failed as e:  # torn mid-write or unreadable: the rollouts still say; without them it's a failed read, not a sign-out
@@ -500,13 +502,20 @@ SOURCES = {"claude": claude, "codex": codex, "opencode": opencode, "pi": pi, "ag
 def fetch(name):
     """One provider's usage now: an entry for the cache (state out: leave it out of the footer)."""
     now = int(time.time())
-    base = {"id": name, "name": NAMES.get(name, name.title()), "tried": now}
-    with diag.span("usage_fetch", provider=name) as sp:
+    provider, sub = subscriptions.split(name)
+    base = {"id": name, "name": NAMES.get(provider, provider.title()), "tried": now}
+    with diag.span("usage_fetch", provider=provider, sub_h=diag.h(sub)) as sp:
         try:
-            fn = SOURCES.get(name)
+            fn = SOURCES.get(provider)
             if fn is None:
                 raise Unavailable("Greenlight has no usage source for this agent yet")
-            out = fn()
+            location = subscriptions.environment(provider, sub)
+            if location and provider == "claude":
+                out = claude(location["CLAUDE_CONFIG_DIR"])
+            elif location and provider == "codex":
+                out = codex(location["CODEX_HOME"])
+            else:
+                out = fn()
         except SignedOut:
             sp["state"] = "out"
             return {**base, "state": "out", "next": now + TTL * 5}
@@ -609,7 +618,8 @@ def refresh(entries, names, since=0, force=False):
         return False
     live = []
     for a in todo:
-        if harness.installed(a):
+        provider, _ = subscriptions.split(a)
+        if harness.installed(provider):
             live.append(a)
         else:
             entries[a] = {"id": a, "state": "out", "tried": now, "next": now + TTL * 5}
@@ -630,20 +640,38 @@ def current(agents=None, refresh_ok=True, since=0, force=False):
     else:
         raw = agents if isinstance(agents, (list, tuple)) else ["claude", "codex"]
     names = list(dict.fromkeys(c for a in raw if isinstance(a, str) and (c := harness.canonical(a).strip())))
+    keys = [subscriptions.key(name, sub["id"]) for name in names for sub in subscriptions.for_harness(name)]
     entries = None
     if refresh_ok:
         try:
             with _lock() as mine:
                 if mine:
                     entries = _load()
-                    if refresh(entries, names, since or 0, force):
+                    if refresh(entries, keys, since or 0, force):
                         with contextlib.suppress(OSError):
                             _save({"p": entries})
         except OSError:
             pass
     if entries is None:
         entries = _load()
-    return [view(entries[a]) for a in names if isinstance(entries.get(a), dict) and entries[a].get("state") in ("ok", "failed", "na")]
+    result = []
+    for name in names:
+        subs = subscriptions.for_harness(name)
+        if len(subs) == 1 and subs[0]["id"] == "default" and "subscriptions" not in ((CONFIG.get("harnesses") or {}).get(name) or {}):
+            entry = entries.get(name)
+            if isinstance(entry, dict) and entry.get("state") in ("ok", "failed", "na"):
+                result.append(view(entry))
+            continue
+        shown = []
+        for sub in subs:
+            entry = entries.get(subscriptions.key(name, sub["id"]))
+            if isinstance(entry, dict):
+                shown.append({**view(entry), "id": sub["id"], "provider": name, "label": sub["label"]})
+        if shown:
+            state = next((state for state in ("ok", "failed", "na", "out") if any(s.get("state") == state for s in shown)), "out")
+            result.append({"id": name, "name": NAMES.get(name, name.title()), "state": state,
+                           "subscriptions": shown})
+    return result
 
 
 if __name__ == "__main__":

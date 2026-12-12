@@ -3554,6 +3554,23 @@ test("usage meters: one per agent at the footer's right end, in config order: no
   assert.equal(await page.$eval("#foot .um[data-id=codex] svg", s => s.dataset.icon), "openai");
 });
 
+test("a provider meter opens separate subscription windows and shows a signed-out sibling", async page => {
+  const usage = [{id: "claude", name: "Claude", state: "ok", subscriptions: [
+    {id: "a", provider: "claude", label: "Work", name: "Claude", state: "ok", at: NOW_S(),
+     windows: [{label: "5h", pct: 100, resets: NOW_S() + 3600}]},
+    {id: "b", provider: "claude", label: "Personal", name: "Claude", state: "out"},
+  ]}];
+  await page.evaluate(u => mc.update({ts: Date.now() / 1000, scanned: 1, pucks: [], usage: u}), usage);
+  assert.equal(await page.$$eval("#foot .um", rows => rows.length), 1);
+  await page.click("#foot .um[data-id=claude]");
+  assert.deepEqual(await page.$$eval("#umpop .urow", rows => rows.map(r => [r.dataset.id, r.querySelector(".urh b").textContent])),
+    [["a", "Work"], ["b", "Personal"]]);
+  assert.equal(await page.textContent("#umpop .urow[data-id=a] .upct"), "100%");
+  assert.match(await page.textContent("#umpop .urow[data-id=b] .unote"), /Signed out/);
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$("#umpop"), null);
+});
+
 test("usage meters sit at the footer's right edge, on the board and on a workspace page, and the last one's popover stays on screen (issue 393)", async page => {
   await page.evaluate(s => mc.update(s), {...SNAP, ts: Date.now() / 1000, usage: USAGE()});
   const edge = () => page.$eval("#foot", f => { const um = f.querySelector(".ums").getBoundingClientRect(), fr = f.getBoundingClientRect(),

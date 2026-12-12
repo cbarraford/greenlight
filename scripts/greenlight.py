@@ -3087,7 +3087,8 @@ def screen(ws, terminals):
     ws["agent"]["screen"] = {k: seen[k] for k in ("state", "prob", "provider")}
     if seen["state"] == "rate_limited" and seen["prob"] >= SURE:
         note_limit(agent_type or terms[0].get("agentIdentity"), lines, terms[0].get("lastOutputAt"),
-                   terms[0].get("handle") or "", model=ws["agent"].get("model"))
+                   terms[0].get("handle") or "", model=ws["agent"].get("model"), subscription=terms[0].get("subscription"),
+                   session=terms[0].get("session"))
     if seen.get("ask"):
         ws["agent"]["asking"] = seen["ask"]
     else:
@@ -3095,7 +3096,7 @@ def screen(ws, terminals):
     return seen
 
 
-def note_limit(agent, lines, out_ms=None, pane="", *, model=None):
+def note_limit(agent, lines, out_ms=None, pane="", *, model=None, subscription=None, session=None):
     """An agent's screen says it is out of quota: record it (harness_limits), so every pick skips it until the reset the
     screen names (agy's "Resets in 58h32m9s"), not only this workspace's handoff. Reading the same screen again each scan
     never pushes the reset back (harness_limits.note_screen_limit, which reads only the limit line and what follows)."""
@@ -3103,18 +3104,44 @@ def note_limit(agent, lines, out_ms=None, pane="", *, model=None):
     agent = harness.canonical(agent)
     if not agent or not isinstance(agent, str):
         return
+    import subscriptions  # noqa: PLC0415 - legacy panes lack a marker but retain their credential location
+
+    account = subscription
+    if not account and agent in subscriptions.DIRECTORY:
+        location = None
+        if isinstance(session, str) and session:
+            try:
+                import ade_basement  # noqa: PLC0415 - ask the pane's tmux session, never the scanner's environment
+
+                var = subscriptions.DIRECTORY[agent][1]
+                env = ade_basement.tmux("show-environment", "-t", session)
+                location = next((line[len(var) + 1:] for line in env.splitlines() if line.startswith(var + "=")), None)
+            except Exception:  # noqa: BLE001 - an unavailable session cannot identify a custom credential directory
+                location = False
+        if location is not False:
+            account = subscriptions.legacy_subscription(agent, location)
+    configured = subscriptions.for_harness(agent)
+    targets = ([subscriptions.key(agent, account)] if account else
+               [subscriptions.key(agent, sub["id"]) for sub in configured])
     secs = out_ms / 1000 if isinstance(out_ms, int | float) and not isinstance(out_ms, bool) else 0
-    with contextlib.suppress(Exception):  # an unwritable limits file never fails a scan
-        harness.note_screen_limit(agent, "\n".join(lines), printed=secs if 0 < secs <= time.time() else None, pane=pane, model=model)
+    for target in targets:
+        with contextlib.suppress(Exception):  # an unwritable limits file never fails a scan
+            harness.note_screen_limit(target, "\n".join(lines), printed=secs if 0 < secs <= time.time() else None,
+                                      pane=pane, model=model)
 
 
 def handoff_agent(now):
     """The configured agent that takes over from `now` (out of quota): the first other one no known limit holds, else
     the first other one (the orchestrator waits while every candidate is capped). None when `now` is the only one."""
+    import harness  # noqa: PLC0415 - it imports this module
+    import subscriptions  # noqa: PLC0415 - another login of this harness takes the work first
+
+    name = harness.canonical(now)
+    if subscriptions.for_harness(name) != [{"id": "default", "label": "Default"}] and not harness.is_capped(name):
+        return now
     others = [a for a in CONFIG["agents"] if a != now]
     if not others:
         return None
-    import harness  # noqa: PLC0415 - it imports this module
     return harness.uncapped_first(others)[0]
 
 

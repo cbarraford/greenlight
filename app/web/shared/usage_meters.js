@@ -5,7 +5,7 @@ const UM_STALE = 600;  // seconds: older windows say how old they are
 function umEl(tag, cls, ...kids){ const e = document.createElement(tag); if (cls) e.className = cls; for (const k of kids) if (k != null && k !== false) e.append(k); return e }
 const umMark = id => ({claude: "claude", codex: "openai", agy: "agy", gemini: "agy"}[id] || "terminal");
 const umTone = pct => { const r = Math.round(pct); return r >= 100 ? "full" : r >= 80 ? "near" : "" };  // amber near the limit, red at it
-const umWins = p => Array.isArray(p.windows) ? p.windows.filter(w => w && typeof w === "object") : [];
+const umWins = p => Array.isArray(p.subscriptions) ? p.subscriptions.flatMap(umWins) : Array.isArray(p.windows) ? p.windows.filter(w => w && typeof w === "object") : [];
 // a window that has reset since it was read: its old % no longer holds and there is no new reading yet (null: shown as "—")
 function umPct(w){
   if (!w || typeof w !== "object" || (w.resets > 0 && w.resets <= Date.now() / 1000)) return null;
@@ -30,7 +30,9 @@ function umIn(t){  // the time until an epoch, short: 45m, 3h 10m, 2d 4h
 function umAgo(at){ if (!(at > 0)) return ""; const s = Math.max(0, Date.now() / 1000 - at); return s < 90 ? "just now" : s < 5400 ? `${Math.round(s / 60)}m ago` : s < 172800 ? `${Math.round(s / 3600)}h ago` : `${Math.round(s / 86400)}d ago` }
 function umBar(pct){ const b = umEl("span", "ubar"), i = umEl("i"), t = umTone(pct); i.style.width = Math.max(0, Math.min(100, pct)) + "%"; b.append(i); if (t) b.dataset.tone = t; return b }
 function umSays(p){  // a meter's words: its tooltip and accessible label
+  if (Array.isArray(p.subscriptions)) return [p.name, ...p.subscriptions.map(s => `${s.label}: ${umSays(s)}`)].join("\n");
   const w = umTight(p), name = p.name + (p.plan ? ` (${p.plan})` : "");
+  if (p.state === "out") return `${name}: signed out`;
   if (p.state === "na" || (p.state !== "failed" && !w)) return `${name}: usage n/a` + (p.note ? `\n${p.note}` : "");
   if (p.state === "failed" && !w) return `${name}: refresh failed` + (p.note ? `\n${p.note}` : "");
   const lines = [name, ...umWins(p).map(x => { const pct = umPct(x), left = umIn(x.resets); return pct == null ? `${x.label}: reset since, no new reading` : `${x.label}: ${umPctText(pct)} used` + (left ? `, resets in ${left}` : "") })];
@@ -45,7 +47,8 @@ function umMeter(p){
   Object.assign(b, {type: "button", title: says}); b.dataset.id = p.id; b.dataset.state = p.state;
   b.setAttribute("aria-label", says.replace(/\n/g, ". ")); b.setAttribute("aria-haspopup", "dialog"); b.setAttribute("aria-expanded", String(!!UM.pop && UM.at === p.id));
   b.append(dsIcon(umMark(p.id), 12, {cls: "umk"}));
-  if (p.state === "failed" && !w) b.append(umEl("span", "uw", "Refresh failed"));
+  if (p.state === "out") b.append(umEl("span", "uw", "Signed out"));
+  else if (p.state === "failed" && !w) b.append(umEl("span", "uw", "Refresh failed"));
   else if (!w || p.state === "na") b.append(umEl("span", "uw", "n/a"));
   else {
     const pct = umPct(w), left = umIn(w.resets);
@@ -56,7 +59,7 @@ function umMeter(p){
   return b;
 }
 function umMeters(list){  // the footer's meters, or null when no agent reports
-  UM.list = Array.isArray(list) ? list.filter(p => p && p.id && ["ok", "failed", "na"].includes(p.state)) : [];
+  UM.list = Array.isArray(list) ? list.filter(p => p && p.id && ["ok", "failed", "na", "out"].includes(p.state)) : [];
   if (!UM.list.length) { umClose(); return null }
   if (UM.pop) umFill(UM.pop);  // the countdowns move on; closes if this provider disappeared
   const s = umEl("span", "ums"); s.setAttribute("role", "group"); s.setAttribute("aria-label", "Plan usage");
@@ -64,6 +67,7 @@ function umMeters(list){  // the footer's meters, or null when no agent reports
 }
 function umNote(p, w){
   const ago = umAgo(p.at);
+  if (p.state === "out") return umEl("div", "unote", dsIcon("info", 12), "Signed out; sign in with the CLI for this subscription");
   if (p.state === "na") return umEl("div", "unote", dsIcon("info", 12), `n/a: ${p.note || "this agent reports no plan usage"}`);
   if (p.state === "failed") return umEl("div", "unote bad", dsIcon("alert", 12), `Refresh failed: ${p.note || "no answer"}` + (w && ago ? `. From ${ago}.` : ""));
   if (!w) return umEl("div", "unote", dsIcon("info", 12), "No limit windows reported");
@@ -75,7 +79,7 @@ function umRow(p){
   const w = umTight(p), r = umEl("div", "urow"); r.dataset.id = p.id; r.dataset.state = p.state;
   if (p.state !== "failed" && umStale(p)) r.classList.add("stale");
   const wLeft = w && p.state !== "na" ? umIn(w.resets) : "";
-  r.append(umEl("div", "urh", dsIcon(umMark(p.id), 16, {cls: "umk"}), umEl("b", "", p.name), p.plan ? umEl("span", "uplan", p.plan) : null, umEl("span", "sp"),
+  r.append(umEl("div", "urh", dsIcon(umMark(p.provider || p.id), 16, {cls: "umk"}), umEl("b", "", p.label || p.name), p.plan ? umEl("span", "uplan", p.plan) : null, umEl("span", "sp"),
     wLeft ? umEl("span", "urr", `Resets in ${wLeft}`) : null));
   if (p.state !== "na") for (const x of umWins(p)) {
     const pct = umPct(x), left = umIn(x.resets);
@@ -88,7 +92,7 @@ function umFill(pop){
   const p = UM.list.find(x => x.id === UM.at);
   if (!p) return umClose();
   pop.setAttribute("aria-label", `${p.name} plan usage`);
-  pop.replaceChildren(umEl("div", "urows", umRow(p)),
+  pop.replaceChildren(umEl("div", "urows", ...(Array.isArray(p.subscriptions) ? p.subscriptions.map(umRow) : [umRow(p)])),
     umEl("div", "ufoot", "Refreshes every minute" + (UM.hint ? `; ${UM.hint}` : ".")));
 }
 const umFind = id => [...document.querySelectorAll(".um")].find(x => x.dataset.id === id);

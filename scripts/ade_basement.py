@@ -22,6 +22,7 @@ from pathlib import Path
 from _gl import state_io, tmux_screen
 import external
 import harness
+import subscriptions
 import last_agent
 import osc
 import trust
@@ -1045,7 +1046,7 @@ def outside(path, paths=None, idle_ok=False):
                                  quiet=cleanup.ACTIVE_MINUTES * 60 if idle_ok else None)
 
 
-def launch(path, agent, prompt, model=None, effort=None):
+def launch(path, agent, prompt, model=None, effort=None, subscription=None):
     """A detached tmux session in the worktree running the agent; the page attaches a tab to it (mc-… is the page's own naming).
     Never beside an agent another ADE or terminal runs there (a second agent would fight it). model: a routed model id
     (orchestrate's config `routing`, or a prompt's own pick) for the harness's --model/-m; None keeps harnesses.<agent>.model.
@@ -1063,7 +1064,11 @@ def launch(path, agent, prompt, model=None, effort=None):
             bf.write(prompt)
         prompt = f"Your brief is in {brief}. Read it and follow it."
     s = f"mc-{secrets.token_hex(4)}"
-    _spawn(s, path, agent, harness.interactive(agent, prompt, cwd=path, model=model, effort=effort))
+    provider = harness.canonical(agent)
+    chosen = subscription or subscriptions.for_harness(provider)[0]["id"]
+    extra_env = {**subscriptions.environment(provider, chosen),
+                 **({"GREENLIGHT_SUBSCRIPTION": chosen} if chosen != "default" else {})}
+    _spawn(s, path, agent, harness.interactive(agent, prompt, cwd=path, model=model, effort=effort), extra_env=extra_env)
     launch_ms = int(time.time() * 1000)
     with contextlib.suppress(OSError):  # the workspace page's Basement button attaches to it (last_agent.py); panes can't tell codex apart
         last_agent.note({path: (agent, s, launch_ms)}, force=True)
@@ -1073,7 +1078,7 @@ def launch(path, agent, prompt, model=None, effort=None):
     return {"terminal": {"handle": handle, "session": s}}
 
 
-def _spawn(s, path, agent, argv, respawn=False, env_path=None):
+def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None):
     """Run argv (an agent's command line) in path as tmux session s: a new detached one, or respawn: in place of the bare
     shell s runs now (a tab the app reopened after a reboot, `new-session -A`). env_path: the worktree whose isolation env
     (ios, macos_app, web_env) it gets, when path is a folder inside it."""
@@ -1086,6 +1091,7 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None):
     env_map: dict[str, str] = {"GREENLIGHT_SESSION": s, "GREENLIGHT_TMUX_SOCKET": TMUX_SOCKET,
                                "GREENLIGHT_HOME": str(HOME),
                                "GREENLIGHT_WORKSPACE": os.path.abspath(env_path or path)}
+    env_map.update(extra_env or {})
     with contextlib.suppress(Exception):
         import ios
 
@@ -1133,32 +1139,55 @@ def _revive_lock():
     return ade_common.locked(_revive_file())  # one per socket, like the record
 
 
-def _claude_sids():
+def _claude_sids(session_subs=None):
     """{our tmux session: the session id of the interactive Claude in it}, from Claude's own per-process records: what
     `claude --resume` takes, where `--continue` could pick a headless audit run in the same folder."""
+    session_subs = session_subs or {}
+    roots = {None: CLAUDE_SESSIONS}
+    active = set(session_subs.values())
+    for profile in subscriptions.for_harness("claude"):
+        if profile["id"] in active and "config_dir" in profile:
+            roots[profile["id"]] = Path(profile["config_dir"]).expanduser().resolve() / "sessions"
     best: dict[str, tuple[int, str]] = {}
-    for f in CLAUDE_SESSIONS.glob("*.json"):
-        with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
-            d = json.loads(f.read_text())
-            s, sid, at = str(d.get("tmux") or "").split(":", 1)[0], d.get("sessionId"), int(d.get("updatedAt") or 0)
-            if (d.get("kind") == "interactive" and last_agent.SESSION_RE.fullmatch(s) and isinstance(sid, str)
-                    and harness.SESSION_ID_RE.fullmatch(sid) and at >= best.get(s, (-1, ""))[0]):
-                best[s] = (at, sid)
+    for sub, root in roots.items():
+        for f in root.glob("*.json"):
+            with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
+                d = json.loads(f.read_text())
+                s, sid, at = str(d.get("tmux") or "").split(":", 1)[0], d.get("sessionId"), int(d.get("updatedAt") or 0)
+                if (session_subs.get(s) == sub and d.get("kind") == "interactive"
+                        and last_agent.SESSION_RE.fullmatch(s) and isinstance(sid, str)
+                        and harness.SESSION_ID_RE.fullmatch(sid) and at >= best.get(s, (-1, ""))[0]):
+                    best[s] = (at, sid)
     return {s: sid for s, (_, sid) in best.items()}
+
+
+def session_subscription(session):
+    """The credential profile a live tmux session was launched with, if any."""
+    if not isinstance(session, str) or not LAUNCHED_RE.fullmatch(session):
+        return None
+    try:
+        line = tmux("show-environment", "-t", session, "GREENLIGHT_SUBSCRIPTION").strip()
+    except RuntimeError:
+        return None
+    value = line.removeprefix("GREENLIGHT_SUBSCRIPTION=") if line.startswith("GREENLIGHT_SUBSCRIPTION=") else ""
+    return value if subscriptions.ID_RE.fullmatch(value) else None
 
 
 def _live(ps, pm, recs):
     """{session: {path, harness[, sid]}}: our sessions whose pane runs an agent now, by what runs (a quit Claude leaves its title)."""
-    out, sids = {}, None
+    out = {}
     for p in ps:
         s, owner = p.get("session") or "", _owner_of(p["cwd"], pm)
         kind = owner and last_agent.SESSION_RE.fullmatch(s) and _pane_kind(p, owner, recs)
         if not kind or last_agent.cmd(p) not in last_agent.CMDS[kind]:
             continue
-        if kind == "claude" and sids is None:
-            sids = _claude_sids()
-        sid = (sids or {}).get(s) if kind == "claude" else None
-        out[s] = {"path": owner, "cwd": p["cwd"], "harness": kind, **({"sid": sid} if sid else {})}  # cwd: where its session is kept
+        sub = session_subscription(s)
+        out[s] = {"path": owner, "cwd": p["cwd"], "harness": kind, **({"subscription": sub} if sub else {})}
+    claude = {s: a.get("subscription") for s, a in out.items() if a["harness"] == "claude"}
+    if claude:
+        sids = _claude_sids(claude)
+        for s in claude.keys() & sids.keys():
+            out[s]["sid"] = sids[s]
     return out
 
 
@@ -1196,13 +1225,15 @@ def _revive_one(s, a, ps):
     tab = _tab(s)  # now, not from ps: the app may have reopened it, or you started using it, during the checks above
     if tab == "busy":
         return "busy"  # you're using the tab the app reopened under that name
+    sub = a.get("subscription") if isinstance(a.get("subscription"), str) else None
+    extra_env = {**subscriptions.environment(kind, sub), "GREENLIGHT_SUBSCRIPTION": sub} if sub else None
     try:
-        _spawn(s, cwd, kind, argv, respawn=tab == "shell", env_path=path)
+        _spawn(s, cwd, kind, argv, respawn=tab == "shell", env_path=path, **({"extra_env": extra_env} if extra_env else {}))
     except RuntimeError as e:  # the app's `new-session -A` won the race for the name: take its bare shell instead
         if tab or "duplicate session" not in str(e) or _tab(s) != "shell":
             raise
         tab = "shell"
-        _spawn(s, cwd, kind, argv, respawn=True, env_path=path)
+        _spawn(s, cwd, kind, argv, respawn=True, env_path=path, **({"extra_env": extra_env} if extra_env else {}))
     with contextlib.suppress(OSError):  # a fresh record: the scan counts it as working while it starts (_pane_kind)
         last_agent.note({path: (kind, s, int(time.time() * 1000))}, force=True)
     return "respawn" if tab else "start"
@@ -1227,7 +1258,7 @@ def _revive_order(agents):
     for s, a in items:
         key = None
         if isinstance(a, dict) and not (a.get("harness") == "claude" and isinstance(a.get("sid"), str)):
-            key = (os.path.realpath(str(a.get("cwd") or a.get("path") or "")), a.get("harness"))
+            key = (os.path.realpath(str(a.get("cwd") or a.get("path") or "")), a.get("harness"), a.get("subscription"))
         out.append((s, None if key in taken else a))
         if key:
             taken.add(key)
@@ -1283,6 +1314,7 @@ def terminals(paths=None, *, worktree=None):
     pm = _path_map(paths)
     recs, now_ms = _load_recs(), int(time.time() * 1000)
     out = []
+    subs = {}
     for p in ps:
         owner = _owner_of(p["cwd"], pm)
         if target_keys is not None and (
@@ -1290,9 +1322,13 @@ def terminals(paths=None, *, worktree=None):
         ):
             continue
         kind = _pane_kind(p, owner, recs, now_ms)
+        session = p.get("session") or ""
+        if session not in subs:
+            subs[session] = session_subscription(session) if LAUNCHED_RE.fullmatch(session) else None
         out.append({"handle": p["handle"], "title": p["title"], "lastOutputAt": int(p["at"] or 0) * 1000,
                     "agentIdentity": kind, "worktreeId": owner, "tabId": "basement",
-                    "leafId": p["handle"], "session": p.get("session")})
+                    "leafId": p["handle"], "session": p.get("session"),
+                    **({"subscription": subs[session]} if subs[session] else {})})
     return out
 
 

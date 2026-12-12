@@ -14,6 +14,7 @@ from typing import Any
 import ade_common
 import diag
 import greenlight
+import subscriptions
 from _gl import state_io
 
 LIMIT_COOLDOWN = 300  # default 5m cooldown after a runtime cap hit when no reset timestamp is known
@@ -132,6 +133,7 @@ def _model_family(model: str | None) -> str:
 
 def _window_applies(name: str, label: str, note: str, model: str | None) -> bool:
     """Whether a usage.json window label caps (name, model)."""
+    name, _ = subscriptions.split(name)
     low = label.strip().lower()
     tokens = set(re.findall(r"[a-z0-9]+", low))
     if not low or name in ("codex", "opencode"):
@@ -227,6 +229,7 @@ def _capped_usage_reset(name: str, model: str | None, now: float) -> tuple[bool,
 
 
 def effective_model(name: str, model: str | None = None) -> str | None:
+    name, _ = subscriptions.split(name)
     configured = ((greenlight.CONFIG.get("harnesses") or {}).get(name) or {}).get("model")
     return model or (configured if isinstance(configured, str) else None)
 
@@ -238,6 +241,9 @@ def _model_key(name: str, model: str | None) -> str:
 def is_capped(name: str, model: str | None = None, now: float | None = None) -> str | None:
     """Return 'cooldown' or 'usage_cap' if provider `name` is currently known to be capped, else None."""
     t = time.time() if now is None else now
+    if "#" not in name and (subs := subscriptions.for_harness(name)) != [{"id": "default", "label": "Default"}]:
+        reasons = [is_capped(subscriptions.key(name, sub["id"]), model, t) for sub in subs]
+        return ("cooldown" if "cooldown" in reasons else "usage_cap") if all(reasons) else None
     model = effective_model(name, model)
     if recorded_until(name, t, model=model) is not None:
         return "cooldown"
@@ -355,14 +361,28 @@ def record_limit(name: str, text: str = "", model: str | None = None, now: float
     return until
 
 
+def _limit_names(name: str) -> tuple[str, ...]:
+    """Include pre-profile records only for the login inheriting the old credentials."""
+    provider, sub = subscriptions.split(name)
+    # Old records have no path. A caller's current environment must not move a cap between logins.
+    if sub != "default" and subscriptions.legacy_subscription(provider) == sub:
+        return name, provider
+    return (name,)
+
+
+def _limit_keys(name: str, model: str | None) -> set[str]:
+    model = effective_model(name, model)
+    return {key for login in _limit_names(name) for key in (login, _model_key(login, model))}
+
+
 def recorded_until(name: str, now: float | None = None, *, model: str | None = None, all_models: bool = False) -> float | None:
     """The end of provider `name`'s recorded limit (provider-limits.json) while it holds, else None. A stored end that
     isn't believable (not finite, past MAX_KNOWN_RESET out) holds nothing."""
     t = time.time() if now is None else now
     limits = _load_limits()
-    keys = [name, _model_key(name, effective_model(name, model))]
+    keys = _limit_keys(name, model)
     if all_models:
-        keys.extend(key for key in limits if key.startswith(name + ":"))
+        keys.update(key for key in limits if key.partition(":")[0] in keys)
     until = max(_until_of(limits.get(key, {}), t) for key in keys)
     return until if until > t else None
 
@@ -371,12 +391,15 @@ def limit_lapsed(name: str, now: float | None = None, *, model: str | None = Non
     """Whether provider `name` had a limit recorded that no longer holds it (its reset passed, or a successful call
     cleared it), and usage.json doesn't cap it either. False when none was ever recorded: then nothing is known."""
     limits = _load_limits()
-    return (name in limits or _model_key(name, effective_model(name, model)) in limits) and cap_until(name, model, now) is None
+    return bool(_limit_keys(name, model).intersection(limits)) and cap_until(name, model, now) is None
 
 
 def cap_until(name: str, model: str | None = None, now: float | None = None) -> float | None:
     """When provider `name`'s known limit lifts (0.0 when capped with no known reset), or None when none holds it now."""
     t = time.time() if now is None else now
+    if "#" not in name and (subs := subscriptions.for_harness(name)) != [{"id": "default", "label": "Default"}]:
+        ends = [cap_until(subscriptions.key(name, sub["id"]), model, t) for sub in subs]
+        return min(end for end in ends if end is not None) if all(end is not None for end in ends) else None
     model = effective_model(name, model)
     best = recorded_until(name, t, model=model)
     capped, reset = _capped_usage_reset(name, model, t)
@@ -416,14 +439,18 @@ def until_text(until: float) -> str:
 
 def clear_limit(name: str, model: str | None = None, *, started: float | None = None) -> None:
     """Clear a harness on request, or the successful call's applicable limits from before it started."""
+    if "#" not in name and (subs := subscriptions.for_harness(name)) != [{"id": "default", "label": "Default"}]:
+        for sub in subs:
+            clear_limit(subscriptions.key(name, sub["id"]), model, started=started)
+        return
     all_models = model is None and started is None
-    keys = {name, _model_key(name, effective_model(name, model))}
+    keys = _limit_keys(name, model)
     if not all_models and not keys.intersection(_load_limits()):
         return
     with contextlib.suppress(OSError), _limits_lock():
         limits = _load_limits(use_cache=False)
         if all_models:
-            keys.update(k for k in limits if k.startswith(name + ":"))
+            keys.update(k for k in limits if k.partition(":")[0] in keys)
         removed = False
         for key in keys.intersection(limits):
             rec = limits[key]
@@ -447,6 +474,13 @@ def limits_status(now: float | None = None) -> dict[str, dict[str, Any]]:
         reason = is_capped(name, now=t)
         until = cap_until(name, None, t)
         out[name] = {"capped": reason is not None, "reason": reason, "until": int(until) if until else None}
+        subs = subscriptions.for_harness(name)
+        if subs != [{"id": "default", "label": "Default"}]:
+            out[name]["subscriptions"] = {
+                sub["id"]: {"capped": (why := is_capped(keyed := subscriptions.key(name, sub["id"]), now=t)) is not None,
+                            "reason": why, "until": (int(end) if (end := cap_until(keyed, None, t)) else None)}
+                for sub in subs
+            }
     return out
 
 

@@ -1,6 +1,8 @@
 """Tests for scripts/harness.py argv builders, routing, and chat.Norm mappers across all harnesses."""
 import json
 import shlex
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -501,6 +503,54 @@ def test_proactive_usage_cap_cooldown_and_ordering(harness_env, gl_home, monkeyp
     assert skipped == {chain[0]: "usage_cap"}
 
 
+def test_adopt_legacy_cooldown_and_clear(harness_env, gl_home, monkeypatch):
+    monkeypatch.setenv("HOME", str(gl_home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    end = harness.record_limit("claude", "Usage limit reached. Resets in 2h")
+    harness_env["claude"] = {"subscriptions": [
+        {"id": "work", "config_dir": "~/.claude"},
+        {"id": "personal", "config_dir": "~/.claude-b"},
+    ]}
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(gl_home / ".claude-b"))
+    harness.clear_limit("claude#personal")
+    assert harness_limits.recorded_until("claude#work") == int(end)
+    assert harness.subscription_fallbacks([("claude", None, None)]) == [("claude#personal", None, None)]
+    harness.clear_limit("claude#work")
+    assert harness.is_capped("claude#work") is None
+    assert harness_limits.recorded_until("claude") is None
+
+
+def test_clear_explicit_default_cli(harness_env):
+    harness.record_limit("claude")
+    result = subprocess.check_output([sys.executable, harness.__file__, "limits", "--clear", "claude:default"])
+    status = json.loads(result)
+    assert status["cleared"] and not status["capped"] and status["subscription"] == "default"
+    assert harness_limits.recorded_until("claude") is None
+
+
+def test_subscription_limits_do_not_cap_sibling(harness_env, gl_home, monkeypatch):
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    harness_env["claude"] = {"subscriptions": [
+        {"id": "a", "config_dir": str(gl_home / "claude-a")},
+        {"id": "b", "config_dir": str(gl_home / "claude-b")},
+    ]}
+    now = 2_000_000_000.0
+    (gl_home / "usage.json").write_text(json.dumps({"p": {
+        "claude#a": {"at": now - 5, "windows": [{"label": "5h", "pct": 100, "resets": now + 3600}]},
+        "claude#b": {"at": now - 5, "windows": [{"label": "5h", "pct": 20, "resets": now + 3600}]},
+    }}))
+    assert harness.is_capped("claude#a", now=now) == "usage_cap"
+    assert harness.is_capped("claude#b", now=now) is None
+    assert harness.is_capped("claude", now=now) is None
+    assert harness.split_capped([("claude", None)], now=now) == ([("claude", None)], [])
+    harness.record_limit("claude#b", "5-hour limit reached", now=now)
+    assert harness.is_capped("claude", now=now) == "cooldown"
+    assert harness.split_capped([("claude", None)], now=now)[0] == []
+    harness.clear_limit("claude#b")
+    assert harness.is_capped("claude", now=now) is None
+    assert harness.is_capped("claude#a", now=now) == "usage_cap"
+
+
 def test_ask_recognizes_model_specific_zero_exit_errors_and_keeps_other_models(gl_home, harness_env, monkeypatch):
     monkeypatch.setattr(harness, "installed", lambda _: True)
     primary = "agy:gemini-4-neon-high"
@@ -594,6 +644,27 @@ def test_ask_reactive_multi_provider_and_proactive_fallback(harness_env, gl_home
     monkeypatch.setattr(harness.subprocess, "run", syntax_fail)
     assert harness.ask("hi", model="claude-opus-5-5", fallbacks=["gpt-6.2-sol"]) == ""
     assert seen == ["claude"]
+
+
+def test_headless_ask_retries_same_provider_with_second_subscription(harness_env, gl_home, monkeypatch):
+    harness_env["codex"] = {"subscriptions": [
+        {"id": "a", "home": str(gl_home / "codex-a")},
+        {"id": "b", "home": str(gl_home / "codex-b")},
+    ]}
+    monkeypatch.setattr(harness, "installed", lambda name: name == "codex")
+    seen = []
+
+    def run(cmd, **kw):
+        home = kw["env"]["CODEX_HOME"]
+        seen.append(home)
+        return harness.subprocess.CompletedProcess(cmd, 1, stdout="", stderr="You've hit your usage limit") if home.endswith("codex-a") else \
+            harness.subprocess.CompletedProcess(cmd, 0, stdout="second subscription answered\n", stderr="")
+
+    monkeypatch.setattr(harness.subprocess, "run", run)
+    assert harness.ask("help", model="codex", fallbacks=[]) == "second subscription answered\n"
+    assert seen == [str(gl_home / "codex-a"), str(gl_home / "codex-b")]
+    assert harness.is_capped("codex#a") == "cooldown"
+    assert harness.is_capped("codex#b") is None
 
 
 def test_chat_and_decide_and_dash_fallback(harness_env, gl_home, monkeypatch):

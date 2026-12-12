@@ -156,6 +156,75 @@ def test_dispatch_passes_routed_model_and_fails_over_on_rate_limit(cfg, monkeypa
     assert any(e.get("guard") == "routing" for e in cfg) is False  # codex had no routed model: no routing event
 
 
+def test_dispatch_tries_sibling_subscription_before_next_provider(cfg, gl_home, monkeypatch):
+    greenlight.CONFIG["routing"] = ROUTING
+    greenlight.CONFIG["harnesses"] = {"claude": {"subscriptions": [
+        {"id": "a", "label": "Work", "config_dir": str(gl_home / "claude-a")},
+        {"id": "b", "label": "Personal", "config_dir": str(gl_home / "claude-b")},
+    ]}}
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    now = int(time.time())
+    (gl_home / "usage.json").write_text(json.dumps({"p": {
+        "claude#a": {"at": now, "windows": [{"label": "5h", "pct": 100, "resets": now + 3600}]},
+        "claude#b": {"at": now, "windows": [{"label": "5h", "pct": 20, "resets": now + 3600}]},
+    }}))
+    launched = []
+    _dispatch_env(monkeypatch, [])
+    monkeypatch.setattr(orchestrate, "launch", lambda agent, wid, prompt, model=None, effort=None, subscription=None:
+                        launched.append((agent, model, subscription)))
+    r = row("ws", "no_conflicts") | {"card": "ws"}
+    assert orchestrate.quota_hold(r, ws_state.load("ws")) is None
+    assert orchestrate.dispatch(r, ws_state.load("ws")) == ("claude", "")
+    assert launched == [("claude", "sonnet", "b")]
+    assert orchestrate.LAST_LAUNCH["subscription"] == "b"
+    assert any(e.get("sub_h") for e in cfg if e.get("guard") == "quota")
+
+    # A runtime limit on B reaches the next provider only after both subscriptions are capped.
+    harness.record_limit("claude#b", "5-hour limit reached", now=now)
+    assert "claude (Work)" in orchestrate.quota_hold(row("only", "threads"), ws_state.load("ws"))
+    assert orchestrate.dispatch(r, ws_state.load("ws")) == ("codex", "")
+    assert launched[-1] == ("codex", None, None)
+
+
+def test_legacy_unmarked_quota_screen_skips_its_configured_account(cfg, gl_home, monkeypatch):
+    legacy = gl_home / "old-claude"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(gl_home / "scanner-claude"))
+    greenlight.CONFIG["harnesses"] = {"claude": {"subscriptions": [
+        {"id": "a", "label": "Old", "config_dir": str(legacy)},
+        {"id": "b", "label": "New", "config_dir": str(gl_home / "new-claude")},
+    ]}}
+    old = {"id": "old", "agent": {"state": "done", "type": "claude"}}
+    terms = {"old": [{"handle": "pre-upgrade", "agentIdentity": "claude", "tabId": "t", "leafId": "l", "session": "mc-aaaa0001"}]}
+    monkeypatch.setattr(ade_basement, "tmux", lambda *args: f"CLAUDE_CONFIG_DIR={legacy}\n" if args[:1] == ("show-environment",) else "")
+    with mock.patch.object(greenlight, "orca", return_value={"terminal": {"tail": "5-hour limit reached ∙ resets in 1h\n> "}}):
+        assert greenlight.screen(old, terms)["state"] == "rate_limited"
+    assert harness.is_capped("claude#a") == "cooldown"
+    assert harness.is_capped("claude#b") is None
+    assert greenlight.handoff_agent("claude") == "claude"
+    launched = []
+    _dispatch_env(monkeypatch, [])
+    monkeypatch.setattr(orchestrate, "launch", lambda agent, wid, prompt, model=None, effort=None, subscription=None:
+                        launched.append((agent, subscription)))
+    r = row("legacy", "no_conflicts") | {"card": "legacy"}
+    assert orchestrate.dispatch(r, ws_state.load("legacy")) == ("claude", "")
+    assert launched == [("claude", "b")]
+    harness.clear_limit("claude#a")
+    assert harness.is_capped("claude#a") is None
+    assert harness.is_capped("claude#b") is None
+
+
+def test_unidentified_legacy_quota_screen_holds_both_accounts(cfg, gl_home, monkeypatch):
+    greenlight.CONFIG["harnesses"] = {"claude": {"subscriptions": [
+        {"id": "a", "config_dir": str(gl_home / "a")},
+        {"id": "b", "config_dir": str(gl_home / "b")},
+    ]}}
+    monkeypatch.setattr(ade_basement, "tmux", lambda *args: (_ for _ in ()).throw(RuntimeError("session gone")))
+    greenlight.note_limit("claude", ["5-hour limit reached ∙ resets in 1h"], pane="old", session="mc-aaaa0001")
+    assert harness.is_capped("claude#a") == "cooldown"
+    assert harness.is_capped("claude#b") == "cooldown"
+    assert harness.split_capped([("claude#a", None), ("claude#b", None)])[0] == []
+
+
 def test_dispatch_single_candidate_rate_limited_returns_error(cfg, monkeypatch):
     greenlight.CONFIG["routing"] = ROUTING
     launched = []
@@ -206,19 +275,28 @@ def test_interactive_model(gl_home):
 
 def test_basement_launch_and_ade_dispatch_pass_model(gl_home, tmp_path, monkeypatch):
     seen = {}
+    tmux_calls = []
     ws_dir = tmp_path / "ws"
     ws_dir.mkdir()
     monkeypatch.setattr(ade_basement, "outside", lambda path, paths=None, idle_ok=False: None)
     real = harness.interactive
     monkeypatch.setattr(ade_basement.harness, "interactive", lambda *a, **k: seen.setdefault("argv", real(*a, **k)))
-    monkeypatch.setattr(ade_basement, "tmux", lambda *a: "%1")
+    monkeypatch.setattr(ade_basement, "tmux", lambda *a: tmux_calls.append(a) or "%1")
     ade_basement.launch(str(ws_dir), "claude", "go", model="sonnet")
     assert seen["argv"][seen["argv"].index("--model") + 1] == "sonnet"
+    greenlight.CONFIG.setdefault("harnesses", {})["claude"] = {"subscriptions": [
+        {"id": "a", "config_dir": str(gl_home / "claude-a")},
+        {"id": "b", "config_dir": str(gl_home / "claude-b")},
+    ]}
+    ade_basement.launch(str(ws_dir), "claude", "go", subscription="b")
+    assert any(f"CLAUDE_CONFIG_DIR={gl_home / 'claude-b'}" in args for args in tmux_calls)
     calls = []
     b = mock.Mock(launch=lambda *a, **k: calls.append((a, k)) or {})
     ade.dispatch(b, "agent", "launch", "--worktree", "id:/w", "--agent", "claude", "--prompt", "go", "--model", "opus")
     ade.dispatch(b, "agent", "launch", "--worktree", "id:/w", "--agent", "codex", "--prompt", "go")
-    assert calls == [(("/w", "claude", "go"), {"model": "opus"}), (("/w", "codex", "go"), {})]
+    ade.dispatch(b, "agent", "launch", "--worktree", "id:/w", "--agent", "claude", "--subscription", "b")
+    assert calls == [(("/w", "claude", "go"), {"model": "opus"}), (("/w", "codex", "go"), {}),
+                     (("/w", "claude", ""), {"subscription": "b"})]
 
 
 # ---- quota headroom -----------------------------------------------------------------------------------------------------

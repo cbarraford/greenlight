@@ -44,6 +44,7 @@ import bins
 import diag
 import greenlight
 import harness_limits
+import subscriptions
 import worktree_trust
 from greenlight import CONFIG
 from harness_limits import (
@@ -582,6 +583,17 @@ def available_fallbacks(chain: Sequence[Candidate]) -> list[Candidate]:
     return ready
 
 
+def subscription_fallbacks(chain):
+    """Expand each provider's credentials before the next routed provider, skipping known caps."""
+    expanded = [(subscriptions.key(h, sub["id"]), model, effort)
+                for h, model, effort in chain for sub in subscriptions.for_harness(h)]
+    ready, skipped = order_by_availability(expanded)
+    if ready and expanded and expanded[0] in skipped:
+        source, target = subscriptions.split(expanded[0][0])[0], subscriptions.split(ready[0][0])[0]
+        _emit_fallback(source, target, ready[0][1], skipped[expanded[0]])
+    return ready
+
+
 
 _TOOLLESS_ISOLATE_CWD = frozenset({"opencode", "gemini", "agy"})
 
@@ -651,7 +663,7 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
     providers on usage/rate limits, auth errors, or missing binaries. "" when it fails.
     timing: a dict to fill with the run's stages (record_timing), for the caller's diag span."""
     chain = fallback_chain(model, effort, fallbacks=fallbacks, default=default, slot=slot, exclude=exclude)
-    ordered = available_fallbacks(chain)
+    ordered = subscription_fallbacks(chain)
     if not ordered:
         return ""
     tmp_dir = greenlight.STATE / "tmp"
@@ -662,14 +674,15 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
     except OSError:
         tmp_root = None
     with tempfile.TemporaryDirectory(prefix="greenlight-llm-", dir=tmp_root) as empty:
-        for idx, (h, m, eff) in enumerate(ordered):
+        for idx, (keyed, m, eff) in enumerate(ordered):
+            h, sub = subscriptions.split(keyed)
             started = time.time()
             has_next = idx + 1 < len(ordered)
             try:
                 cmd, text = argv(h, prompt, model=m, effort=eff, tools=False)
             except ValueError:
                 if has_next:
-                    _emit_fallback(h, ordered[idx + 1][0], ordered[idx + 1][1], "unavailable")
+                    _emit_fallback(h, subscriptions.split(ordered[idx + 1][0])[0], ordered[idx + 1][1], "unavailable")
                     continue
                 raise
             # Harnesses without a native tool-disable flag always run in an isolated empty tempdir.
@@ -678,24 +691,27 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
             if remaining <= 0:
                 return ""
             try:
-                p = _run_toolless(h, cmd, text, remaining, run_cwd, timing, env)
+                run_env = {**os.environ, **(env or {}), **subscriptions.environment(h, sub)}
+                if timing is not None:
+                    timing["sub_h"] = diag.h(sub)
+                p = _run_toolless(h, cmd, text, remaining, run_cwd, timing, run_env)
             except FileNotFoundError:
                 if has_next:
-                    _emit_fallback(h, ordered[idx + 1][0], ordered[idx + 1][1], "missing")
+                    _emit_fallback(h, subscriptions.split(ordered[idx + 1][0])[0], ordered[idx + 1][1], "missing")
                     continue
                 raise
             if p.returncode == 0:
                 ans = answer(h, p.stdout, timed=True)
                 if ans:
-                    clear_limit(h, m, started=started)
+                    clear_limit(keyed, m, started=started)
                     return ans
             combined = failure_text(h, p, timed=True)
             why = fallback_reason(combined)
             if why == "rate_limit":
-                record_limit(h, combined, model=m)
+                record_limit(keyed, combined, model=m)
                 ordered[idx + 1:], _ = order_by_availability(ordered[idx + 1:])
             if why and idx + 1 < len(ordered):
-                _emit_fallback(h, ordered[idx + 1][0], ordered[idx + 1][1], why)
+                _emit_fallback(h, subscriptions.split(ordered[idx + 1][0])[0], ordered[idx + 1][1], why)
                 continue
             return ""
     return ""
@@ -709,11 +725,18 @@ if __name__ == "__main__":
         print(json.dumps(route(sys.argv[2])))
     elif sys.argv[1:] == ["limits"]:
         print(json.dumps(limits_status()))
-    elif sys.argv[1:3] == ["limits", "--clear"] and len(sys.argv) == 4 and (h := canonical(sys.argv[3])) in harness_limits.KNOWN_HARNESSES:
-        clear_limit(h)
+    elif sys.argv[1:3] == ["limits", "--clear"] and len(sys.argv) == 4 and (h := canonical(sys.argv[3].partition(":")[0])) in harness_limits.KNOWN_HARNESSES:
+        _, sep, sub = sys.argv[3].partition(":")
+        if sep and sub not in {s["id"] for s in subscriptions.for_harness(h)}:
+            sys.exit(f"unknown subscription {h}:{sub}")
+        keyed = subscriptions.key(h, sub) if sep else h
+        clear_limit(keyed)
         st = limits_status()[h]
-        cleared = harness_limits.recorded_until(h, all_models=True) is None  # an unwritable home leaves it recorded
-        print(json.dumps({"harness": h, "cleared": cleared, **st,
+        if keyed != h:
+            st = st["subscriptions"][sub]
+        cleared = all(harness_limits.recorded_until(k, all_models=True) is None for k in
+                      ([keyed] if sep else [subscriptions.key(h, s["id"]) for s in subscriptions.for_harness(h)]))
+        print(json.dumps({"harness": h, **({"subscription": sub} if sep else {}), "cleared": cleared, **st,
                           **({"note": "usage.json still shows a window full; it lifts at its reset"} if st["reason"] == "usage_cap" else {})}))
         sys.exit(0 if cleared else 1)
     else:
