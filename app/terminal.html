@@ -1509,13 +1509,16 @@ function wrapPane(p, node, down, first){
   const wrap = el("div", "split" + (down ? " col" : "")); p.tab.r.classList.remove("zoom");
   wrap.style.flex = p.box.style.flex; p.box.style.flex = ""; node.style.flex = "";
   p.box.replaceWith(wrap); wrap.append(first ? node : p.box, divider(down), first ? p.box : node);
+  evenRow(wrap);
 }
-// a pane out of its tab's layout: in a split, its sibling takes the split's place
+// a pane out of its tab's layout: in a split, its sibling takes the split's place, and the row that lost (or gained) panes evens out
 function unsplit(p){
-  const parent = p.box.parentElement; p.box.remove();
-  if (!parent?.classList.contains("split")) return;
-  parent.querySelector(":scope > .dv").remove();
+  const parent = p.box.parentElement;
+  if (!parent?.classList.contains("split")) return p.box.remove();
+  const up = parent.parentElement, col = up.classList.contains("col"), n = paneWeight(parent, col);
+  p.box.remove(); parent.querySelector(":scope > .dv").remove();
   const kid = parent.firstElementChild; kid.style.flex = parent.style.flex; parent.replaceWith(kid);
+  if (up.classList.contains("split") && paneWeight(kid, col) !== n) evenRow(up);
 }
 // next, a reordering of some of list's items, into those items' own places: everything else keeps its place (tabs, hostOrder)
 const reslot = (list, next) => { const mine = new Set(next); let k = 0; list.forEach((t, i) => { if (mine.has(t)) list[i] = next[k++] }) };
@@ -4578,16 +4581,18 @@ function paneWeight(node, col){
   if (node.classList.contains("col") !== col) return 1;
   return paneWeight(node.children[0], col) + paneWeight(node.children[2], col);
 }
-function equalize(tab){
-  tab.r.querySelectorAll(".pane,.split").forEach(x => x.style.flex = "");
-  tab.r.querySelectorAll(".split").forEach(s => {
-    const a = s.children[0], b = s.children[2], col = s.classList.contains("col");
-    if (!a || !b) return;
-    const wa = paneWeight(a, col), wb = paneWeight(b, col);
-    if (wa !== wb) { a.style.flex = `${wa} 1 0`; b.style.flex = `${wb} 1 0` }
-  });
-  refit(tab); save();
+function evenSplit(s){
+  const a = s.children[0], b = s.children[2], col = s.classList.contains("col"), wa = paneWeight(a, col), wb = paneWeight(b, col);
+  const flex = w => wa === wb ? "" : `${w} 1 ${(w - 1) * 6}px`;  // basis: the 6px dividers (.dv) inside it, so every pane is the same size
+  a.style.flex = flex(wa); b.style.flex = flex(wb);
 }
+// the whole row (or column) split s is part of, in equal parts; splits the other way keep the sizes you gave them
+function evenRow(s){
+  const same = x => x.classList.contains("split") && x.classList.contains("col") === s.classList.contains("col");
+  while (same(s.parentElement)) s = s.parentElement;
+  (function go(x){ if (same(x)) { evenSplit(x); go(x.children[0]); go(x.children[2]) } })(s);
+}
+function equalize(tab){ tab.r.querySelectorAll(".split").forEach(evenSplit); refit(tab); save() }
 function zoomPane(tab){ tab.r.classList.toggle("zoom", !tab.r.classList.contains("zoom") && paneOf(tab).length > 1); inSight(tab); refit(tab) }
 // ⌘K: the screen and scrollback go, tmux's history too (App.tmuxOpts' ⌃⌥⇧-wheel up), and ^L has the shell (or the app in it) draw itself again
 function clearPane(p){ p.prompts = []; p.promptAt = null; p.osc8Rows?.clear(); p.t.scrollToBottom(); p.t.write("\x1b[H\x1b[2J\x1b[3J"); if (tmuxMouse(p)) { leaveHist(p); post({cmd: "in", id: p.id, d: HIST_EXIT + HIST_CLEAR}) } p.t.input("\x0c", true) }

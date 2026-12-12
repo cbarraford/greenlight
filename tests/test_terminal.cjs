@@ -4419,6 +4419,30 @@ test("weighted split balancing: 3 panes in a row equalize to equal widths (1:1:1
   assert.ok(Math.abs(widths[0] - widths[1]) <= 4 && Math.abs(widths[1] - widths[2]) <= 4, `expected equal widths, got ${widths}`);
 });
 
+test("a split shares its row or column equally, a close shares out what's left, and splits the other way keep their sizes", async page => {
+  const sizes = dim => page.evaluate(d => paneOf(cur).map(p => p.box.getBoundingClientRect()[d]), dim);
+  const even = async (dim, n, msg) => { const s = await sizes(dim); assert.equal(s.length, n, msg); assert.ok(Math.max(...s) - Math.min(...s) <= 1, `${msg}: ${s}`) };
+  await page.keyboard.press("Meta+d"); await even("width", 2, "two side by side");
+  await page.keyboard.press("Meta+d"); await even("width", 3, "three side by side");
+  await page.evaluate(() => focusPane([...document.querySelectorAll(".root:not([hidden]) .pane")].map(b => paneOf(cur).find(p => p.box === b))[0]));
+  await page.keyboard.press("Meta+d"); await even("width", 4, "the first of three split: four side by side");
+  await page.evaluate(() => closePane(cur.focus)); await even("width", 3, "one of four closed");
+  const st = await lastSave(page), again = await boot(page.context().browser(), st);
+  const back = await again.evaluate(() => paneOf(cur).map(p => p.box.getBoundingClientRect().width));
+  assert.ok(back.length === 3 && Math.max(...back) - Math.min(...back) <= 1, `restored: ${back}`); await again.close();
+  await page.evaluate(() => closePane(cur.focus)); await even("width", 2, "one of three closed");
+  // the row's divider moved by hand: splitting one side down, and closing there again, leaves it where it is
+  await page.evaluate(() => nudge(cur.focus, "ArrowLeft"));
+  const row = () => page.evaluate(() => [...cur.r.firstElementChild.children].filter(x => !x.matches(".dv")).map(x => Math.round(x.getBoundingClientRect().width)));
+  const before = await row(); assert.ok(before[1] - before[0] > 60, `nudged: ${before}`);
+  await page.keyboard.press("Meta+Shift+d"); await page.keyboard.press("Meta+Shift+d");
+  const hs = await page.evaluate(() => [...cur.focus.box.parentElement.parentElement.querySelectorAll(".pane")].map(b => b.getBoundingClientRect().height));
+  assert.ok(hs.length === 3 && Math.max(...hs) - Math.min(...hs) <= 1, `three stacked: ${hs}`);
+  assert.deepEqual(await row(), before, "the row keeps its sizes as one side splits down");
+  await page.evaluate(() => { closePane(cur.focus); closePane(cur.focus) });
+  assert.deepEqual(await row(), before, "and as those panes close");
+});
+
 test("OSC 7501 Program Status Protocol: working, blocked (with kind/msg), done, idle/133;A clearing, and syncPanes", async page => {
   await page.evaluate(() => newTab("/w/fix-login"));
   const p2 = (await posts(page, "open")).pop().id;
