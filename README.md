@@ -303,8 +303,10 @@ interpret images and confirm it can describe the contents. Chief sends images on
 
 Chief refreshes standing instructions when you resume a conversation. When you switch providers
 or quota fallback kicks in, Chief shares the scoped board and excerpts from up to four recent
-exchanges in the same window and workspace selection. Clear removes this local history. Keep key
-decisions in workspace notes because native conversation history stays with the original provider.
+exchanges in the same window and workspace selection. After a workspace leaves the window, later
+exchanges stay with their provider until you add it back or Clear, which removes this local
+history. Keep key decisions in workspace notes because native conversation history stays with the
+original provider.
 Under **Context**, **Compact** uses Claude Code’s built-in summary. On other providers it starts
 a fresh session with those excerpts.
 

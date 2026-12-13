@@ -2171,6 +2171,7 @@ def continuation_load():
             state = json.load(fh)
         if (isinstance(state, dict) and isinstance(state.get("sessions"), dict)
                 and all(isinstance(info, dict) for info in state["sessions"].values())
+                and isinstance(state.get("scope", []), list) and all(isinstance(v, str) for v in state.get("scope", []))
                 and all(isinstance(state[k], list) and len(state[k]) <= 4 for k in ("recent", "questions"))
                 and all(isinstance(row["scope"], list) and all(isinstance(v, str) for v in row["scope"])
                         for row in state["recent"] + state["questions"])
@@ -2181,6 +2182,33 @@ def continuation_load():
     except (OSError, ValueError, KeyError, TypeError):
         pass
     return {"sessions": {}, "recent": [], "questions": []}
+
+
+UNKNOWN_SCOPE = "unknown"  # never a workspace hash: whatever carries it is never exported
+
+
+def _history_scope(state):
+    """Every workspace this window's native sessions may remember since Clear. Sessions resume across scope changes (#168),
+    so a reply can repeat a removed workspace's details. Without a record, an existing session's past is unknown."""
+    if "scope" in state:
+        return set(state["scope"])
+    return {UNKNOWN_SCOPE} if any(os.path.exists(session_path(e)) for e in harness.H) else set()
+
+
+def widen_history_scope():
+    """Before any provider sees the board, so stopped, failed and fallback turns count too."""
+    with scope_lock():
+        state = continuation_load()
+        state["scope"] = sorted(_history_scope(state) | continuation_scope())
+        try:
+            _write_private(continuation_path(), json.dumps(state))
+        except OSError:  # Fail closed: without the file, an existing session's history is unknown.
+            try:
+                os.remove(continuation_path())
+            except FileNotFoundError:
+                pass
+            except OSError:
+                raise _TurnRejected("Chief couldn't save its private history, so it didn't send this message.") from None
 
 
 def _in_scope(rows, scope):
@@ -2205,25 +2233,27 @@ def _session_stamp(engine):
 def remember_exchange(engine, sid, prompt, msg, reply, kind, question_id, answered):
     """Called under the turn reservation, only after success. Exclude approved command output and silent watches."""
     state, scope = continuation_load(), continuation_scope()
-    # A reply can include information from workspaces added since the question.
-    exchange_scope = scope
+    exchange_scope, sid_h = _history_scope(state) | scope, _session_digest(sid, "")
+    known = True
     if answered and answered.get("via") == "chat":
         question = next((q for q in state["questions"] if q.get("id") == answered["id"]), None)
-        if question is None:  # The original scope is unknown. Don't export this reply or enable Compact.
-            state["sessions"].pop(engine, None)
-            _write_private(continuation_path(), json.dumps(state))
-            return
-        exchange_scope = scope.union(question["scope"])
-        question.update(scope=sorted(exchange_scope), answered=True, seen={})
-    if kind != "watch" or not reply.strip().lower().startswith("(nothing)"):
+        if question is None:  # Rotated out (the union since Clear covers it) or older than the history: skip this reply.
+            known = False
+            if "scope" not in state:  # its scope is unknown, and the session has now seen it
+                exchange_scope |= {UNKNOWN_SCOPE}
+        else:  # A reply can include information from workspaces added since the question.
+            exchange_scope = exchange_scope.union(question["scope"])
+            question.update(scope=sorted(exchange_scope), answered=True, seen={engine: sid_h})
+    if known and (kind != "watch" or not reply.strip().lower().startswith("(nothing)")):
         user = msg.partition("\n\nAPPROVED RUN:")[0]
-        row = {"user": _excerpt(user), "chief": _excerpt(reply), "scope": sorted(exchange_scope), "seen": {}}
+        row = {"user": _excerpt(user), "chief": _excerpt(reply), "scope": sorted(exchange_scope), "seen": {engine: sid_h}}
         state["recent"] = (state["recent"] + [row])[-4:]
     if question_id:
-        state["questions"] = (state["questions"] + [{"id": question_id, "scope": sorted(exchange_scope)}])[-4:]
-    for entry in _in_scope(state["recent"] + state["questions"], scope):
-        entry.setdefault("seen", {})[engine] = _session_digest(sid, "")
-    state["sessions"][engine] = {"instructions": _session_digest(sid, prompt), "stamp": _session_stamp(engine)}
+        state["questions"] = (state["questions"] + [{"id": question_id, "scope": sorted(exchange_scope), "seen": {engine: sid_h}}])[-4:]
+    for entry in _in_scope(state["recent"] + state["questions"], scope):  # this session wrote the new ones, whatever their scope
+        entry.setdefault("seen", {})[engine] = sid_h
+    state["scope"] = sorted(exchange_scope)
+    state["sessions"][engine] = {"instructions": _session_digest(sid, prompt), "stamp": _session_stamp(engine) if known else None}
     _write_private(continuation_path(), json.dumps(state))
 
 
@@ -2262,14 +2292,15 @@ def restart_session(engine):
             return dict(e="done", ok=False, text="Stopped", context=0, window=None, ms=None)
         state = continuation_load()
         stamp = _session_stamp(engine)
-        if (not stamp or state["sessions"].get(engine, {}).get("stamp") != stamp
-                or not _in_scope(state["recent"], continuation_scope())):
+        # Excerpts from a removed workspace stay out of the fresh session, which is safe.
+        if not stamp or state["sessions"].get(engine, {}).get("stamp") != stamp:
             return dict(e="done", ok=False, text="Send a message first so Chief can save context for the new session.",
                         context=0, window=None, ms=None)
         with contextlib.suppress(FileNotFoundError):
             os.remove(session_path(engine))
         TURN["pending_denials"] = []
-        return dict(e="done", ok=True, text="Compacted. The next message starts a fresh session with recent exchanges.",
+        recent = " with recent exchanges" if _in_scope(state["recent"], continuation_scope()) else ""
+        return dict(e="done", ok=True, text=f"Compacted. The next message starts a fresh session{recent}.",
                     context=0, window=None, ms=None)
 
 
@@ -2664,6 +2695,7 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
     if compact and engine != "claude":
         return restart_session(engine)
     try:
+        widen_history_scope()
         stored = _store_turn_files(files, reservation)
         prompt = _turn_prompt(name)
         snapshot = _turn_board(engine, compact, reservation)
