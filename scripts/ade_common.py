@@ -205,7 +205,8 @@ QUESTION = ("This is the bottom of a coding agent's terminal (Claude Code, Codex
 DEAD_RE = re.compile(r"^\s*\W{0,3}\s*(?:(?:API Error:\s*401\s+)?OAuth access token has been revoked|Please run /login|"
                      r"(?:Not logged in\.\s*)?Run `?(?:codex|claude|agy|gemini|opencode|pi) login`?|login expired|"
                      r"API key (?:has expired|is invalid|not valid|expired)|Invalid API key|authentication_error)", re.I)
-_LIMIT_LEFT = r"(?:weekly|5-?hour|daily)(?: usage)? limit:[ \t]*(?:[1-9]\d?|100)% left\b"
+# Codex shortens the notice to fit: "⚠ 5h limit: 25% left · resets at …", then "⚠ weekly 25% left" in a narrow pane.
+_LIMIT_LEFT = r"(?:weekly|5-?hour|5h|daily)(?:(?: usage)? limit:)?[ \t]*(?:[1-9]\d?|100)% left\b"
 _LIMIT_NOTICE = re.compile(rf"^\s*⚠\ufe0f?\s*{_LIMIT_LEFT}(?:\s*· resets at [^·]+(?:· /status)?)?\s*$", re.I)
 LIMIT_RE = re.compile(r"^\s*\W{0,3}\s*(?:(?:API )?Error:?\s*)?"
                       rf"(?!{_LIMIT_LEFT})(?:(?:You've hit your )?(?:(?:5-?hour|weekly|daily) )?usage limit"
@@ -213,7 +214,7 @@ LIMIT_RE = re.compile(r"^\s*\W{0,3}\s*(?:(?:API )?Error:?\s*)?"
                       r"|exceeded your current quota|insufficient_quota|(?:Individual |Team |Daily |Weekly )?quota reached"
                       r"|(?:You have )?exhausted your daily quota|(?:Your )?quota will reset after)", re.I | re.M)  # a bare RESOURCE_EXHAUSTED is any gRPC error
 BUSY_RE = re.compile(r"esc to interrupt|esc interrupt|\(esc to cancel\b|ctrl\+c to (?:interrupt|stop|cancel)|"
-                     r"^\W{0,3}\S[^(]{0,40}…\s*\(\d+[smh]\b|^\s*[⠀-⣿]\s|\bWorking\s*\(\d+s\b", re.I | re.M)  # spinners and timers
+                     r"^\W{0,3}\S[^(]{0,40}…\s*\(\d+[smh]\b|^\s*[⠀-⣿]\s|\bWorking\s*\((?:\d+[hm] )*\d+[hms]", re.I | re.M)  # spinners and timers
 STATUS_BAR_RE = re.compile(
     r"^\s*\[[^\]\n]{2,60}\]\s*(?:[█▓▒░]{2,}(?:\s*\d+%)?|\d+%\s*\||\S.*\s\|\s*(?:[🖥📁✏️🚀]|\+\d+\s+-\d+|\d+(?:\.\d+)?\s*tok/s))"
 )  # agy/Claude/TUI bottom status bar
@@ -637,10 +638,13 @@ def _state_result(label, p, ask=None):
 
 
 def _join_terminal_wait(rows):
-    """The terminal can wrap even before the clock starts. Join only the timer above a command."""
-    for i in range(len(rows) - 1, 1, -1):
+    """The timer above a command can be wrapped by the terminal, or cut with "…" by Codex, even before its clock starts."""
+    for i in range(len(rows) - 1, 0, -1):
         if not re.match(r"^  └ \S", rows[i]):
             continue
+        if re.match(r"^[◦•] Waiting for background termin[^)]*…$", rows[i - 1]):
+            rows[i - 1] = f"{rows[i - 1][0]} Waiting for background terminal (0s • esc to interrupt)"
+            return
         for j in range(i - 2, max(-1, i - 5), -1):
             if not rows[j].startswith(("◦ Waiting for background", "• Waiting for background")):
                 continue

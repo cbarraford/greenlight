@@ -396,6 +396,14 @@ def _repair_brief(r, card, handoff):
             f"{handoff}\n{ws_state.brief(card)}")
 
 
+def _lost_question(r):
+    """A question whose session ended unanswered goes to the next worker, whatever its turn is for."""
+    if (r.get("agent") or {}).get("state") not in (None, "", "none") or not (q := (greenlight.asked().get(r.get("id")) or {}).get("q")):
+        return ""
+    return ("\n\nThe last agent here stopped to ask the user this, and its session ended before an answer reached it:\n"
+            f"> {q}\nIf the user's answer isn't in this brief, ask it again with the AskUserQuestion tool (agy: ask_question; in plain text, ending your last message on the question, if you have neither) and act on the answer; don't guess.")
+
+
 def brief(r, card, handoff=""):
     """The templated dispatch prompt."""
     if head := r.get("_publish_rebase") or r.get("_publish_head"):
@@ -408,7 +416,7 @@ def brief(r, card, handoff=""):
                 "and stop for a fresh audited push turn on the new head. Stop on other changes or unresolved failures. "
                 "For the unchanged clean head, refresh the workspace scan. "
                 f"Use only `python3 ~/.claude/skills/greenlight/scripts/audit.py gate push --execute{flags}`. "
-                "Report any refusal and stop. Do not merge.")
+                "Report any refusal and stop. Do not merge." + _lost_question(r))
     if r.get("_repair"):
         return _repair_brief(r, card, handoff)
     nxt, mr = r["next"], r.get("mr") or {}
@@ -467,10 +475,7 @@ def brief(r, card, handoff=""):
         body += ("\n\nIf the goal is already met and needs no change, say why in one line and record it, so greenlight retires "
                  f"the workspace instead of sending another agent: `python3 {shlex.quote(str(Path(greenlight.__file__).resolve()))} "
                  f"ade worktree set --worktree id:{r.get('id')} --comment \"Goal met: <why>\"`.")
-    if (r.get("agent") or {}).get("state") in (None, "", "none") and (q := (greenlight.asked().get(r.get("id")) or {}).get("q")):
-        body += ("\n\nThe last agent here stopped to ask the user this, and its session ended before an answer reached it:\n"
-                 f"> {q}\nIf the user's answer isn't in this brief, ask it again with the AskUserQuestion tool (agy: ask_question; in plain text, ending your last message on the question, if you have neither) and act on the answer; don't guess.")
-    return (body + _intake_context(r) + (f"\n\n{prebake_ctx}" if prebake_ctx else "")
+    return (body + _lost_question(r) + _intake_context(r) + (f"\n\n{prebake_ctx}" if prebake_ctx else "")
             + (f"\n\n{handoff}" if handoff else "") + (f"\n\n{overlap}" if overlap else "") + "\n\n" + ws_state.brief(card))
 
 
@@ -1198,6 +1203,18 @@ def _steward_drift_action(card, sha, target, drift):
             return {"do": "drift", "kind": "head_changed", "old_value": card["steward_head"],
                     "new_value": sha, "sha": sha, "target": target}
     return {"do": "skip", "why": f"paused on unconfirmed {drift.get('kind', 'drift')}"} if drift else None
+
+
+def target_unconfirmed(r):
+    """The PR's target changed and you haven't confirmed it. Chief takes a new head itself, never a new target."""
+    mr, card = r.get("mr") or {}, ws_state.load(r["card"]) if r.get("card") else {}
+    drift = card.get("steward_drift")
+    if drift and _drift_confirmed_in_inbox(drift, ws_state.decision_records()):
+        return False
+    if not card.get("steward") and not drift:
+        return False
+    act = _steward_drift_action(card, mr.get("sha") or "", mr.get("target_branch") or "", drift)
+    return act is not None and "target_changed" in (act.get("kind"), (drift or {}).get("kind"))
 
 
 def _interrupted_rereview_guard(r, card, sha, target, records):
@@ -2743,7 +2760,8 @@ def act(rows, cards, acts):
         exhausted = exhausted_of(r) if r["next"].get("agent") and "out of tokens" in r["next"]["action"] else ()
         # A passing audit needs no builder. A failed one checks quota in _rereview_dispatch_fix.
         if launch_action and a["do"] != "rereview" and (
-                hold := launch_hold(r, cards.get(r["card"]) or ws_state.load(r["card"]), exhausted=exhausted)):
+                hold := launch_hold(as_push_turn(r, 1) if a.get("publish") else r,  # the builder publishes, at any step
+                                    cards.get(r["card"]) or ws_state.load(r["card"]), exhausted=exhausted)):
             done.append(f"left {name}: {hold}")
             continue
         if launch_action and request:
@@ -2989,7 +3007,8 @@ def _check_dispatch_mr_and_peers(r, name, a, live, v, current, peers):
         peer_card = ws_state.load(peer["card"])
         if any(d.get("pending") for d in peer_card["dispatches"]):
             return None, [f"left {name}: another workspace has a pending launch for this MR"]
-        verdict = peer_card.get("forks", {}).get(a["sig"]) or {}
+        forks = peer_card.get("forks", {})  # a publish has its own sig; the user's decision sits under the step's
+        verdict = forks.get(a["sig"]) or (forks.get(sig(r)) if a.get("publish") else None) or {}
         if verdict.get("choice") == FORK[-1] and verdict.get("done"):
             if v and v.get("provider") == "user" and v.get("choice") != FORK[-1]:
                 supersede_peers.append(peer["card"])
@@ -3025,16 +3044,22 @@ def _recover_local(r, card):
     import local_gates  # noqa: PLC0415
     head = local_gates.head_sha(r["path"])
     target = (local_gates._git(r["path"], "rev-parse", "--verify", f"refs/remotes/origin/{mr.get('target_branch')}") or "").strip()
-    token = f"publish@{head}:{mr['sha']}:{target}"
+    situation = f"publish@{head}:{mr['sha']}"
+    token = f"{situation}:{target}"
     sent = [d for d in card["dispatches"] if d.get("sig") == token]
     if sent and time.time() - sent[0].get("ts", 0) < 120:
         return {"do": "skip", "why": "recent push still settling"}
-    tried, ok = len(sent), bool(head) and may_push(r) and not held(r)
-    if ok and status == "ahead" and not tried:
+    # A moved target earns a fresh audit, within the attempt limit. A worker out of quota before it worked is refunded.
+    spent = [d for d in card["dispatches"] if str(d.get("sig") or "").startswith(situation + ":")
+             and not ws_state.died_on_quota(d, r, card["dispatches"])]
+    here = any(d.get("sig") == token for d in spent)
+    tried, ok = len(spent), bool(head) and may_push(r) and not held(r)
+    fresh = ok and not here and tried < MAX_AUTO_ATTEMPTS
+    if fresh and status == "ahead":
         return {"do": "dispatch", "sig": token, "publish": head, "fast_forward": True}
     key = fullsend.hold_key(r, head, status) + (f":{tried}" if tried else "")  # each push that didn't land is asked about afresh
     yes = fullsend.push_approval(r, head) if status == "diverged" else None
-    if ok and status == "diverged" and (yes["key"] == key and yes.get("choice") == 0 if yes else not tried) and fullsend.rebase_matches(r, head, target):
+    if ok and status == "diverged" and (yes["key"] == key and yes.get("choice") == 0 if yes else fresh) and fullsend.rebase_matches(r, head, target):
         return {"do": "dispatch", "sig": token, "publish": head}
     return {"do": "skip", "why": LOCAL_HOLDS[status], "local_hold": key, "hold": {"status": status, "head": head, "tried": tried}}
 

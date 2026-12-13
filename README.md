@@ -373,7 +373,7 @@ Full send authorizes audited pushes to your PR branch even when the repositoryâ€
 This also applies to saved CI, conflict and review-thread fixes you launch from Center. Your saved prompts stay unchanged.
 Chief checks that the worktree is clean and the remote head is unchanged. A rewritten branch requires an explicit lease and
 a matching Greenlight rebase record or a Git reflog tracing the rebase back to the PR head. A target branch that moves
-forward gets a fresh audit. Missing evidence, a changed PR head, a failed audit, or a separate human decision still
+forward gets a fresh audit, up to two publishing agents for the same commit before Chief asks you. Missing evidence, a changed PR head, a failed audit, or a separate human decision still
 blocks publication. Withdrawing a workspace cancels its queued push authorization.
 
 If two agent launches leave the same step stuck on the same evidence, Chief pauses and asks once. **Dispatch again**

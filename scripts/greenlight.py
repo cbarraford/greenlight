@@ -3133,12 +3133,16 @@ def _completed_handoff(ws, visible):
     """A model can mistake a completed handoff to the builder for an interactive prompt."""
     ag, nxt, mr = ws["agent"], ws["next"], ws.get("mr") or {}
     if (ag.get("type") == "codex" and len(visible) >= 3 and visible[-2].strip() == "Next: none"):
-        return _full_send_push_question(ws, visible[-3].strip().removeprefix("• "))
+        # The ADE keeps no transcript for Codex: read the rest of its turn, up to your last message, for another ask.
+        start = max((i for i, x in enumerate(visible[:-3]) if x.startswith("›")), default=-1) + 1
+        return (not REPLY_ASKS_RE.search(" ".join(x.strip() for x in visible[start:-3]))
+                and _full_send_push_question(ws, visible[-3].strip().removeprefix("• ")))
     v, reply = mr.get("verify") or {}, (ag.get("said") or "").strip()
-    if not reply and ag.get("type") == "claude" and len(visible) >= 3 and " · done " in visible[-2]:
-        # The ADE can retire the final reply before a sibling finishes verification.
+    ends = {"claude": 2 if len(visible) >= 3 and " · done " in visible[-2] else 0, "codex": 1}.get(ag.get("type"), 0)
+    if not reply and ends:
+        # The ADE can retire the final reply before a sibling finishes verification, and keeps none for Codex.
         marker = rf"Next: /goal Fix the verifier's defects on PR #{re.escape(str(mr.get('iid')))}\b"
-        for line in reversed(visible[:-2]):
+        for line in reversed(visible[:-ends]):
             if not line.startswith("  "):
                 break
             if line.strip().startswith("Next:"):
@@ -3154,16 +3158,19 @@ def _completed_handoff(ws, visible):
             and not v.get("stale") and bool(v.get("sha")) and v["sha"] == mr.get("sha") and fullsend.is_member(ws))
 
 
+PUSH_ASK_RE = re.compile(r"(?P<lead>.*[.!:]\s+)?(?:Waiting for confirmation to proceed with the rebased history\.|"
+                         r"(?:Should I|May I|Can I|Do you want me to|Would you like me to) push"
+                         r"(?: (?:it|this|these commits|the commits|the changes|the branch|the rebased branch))?(?: now)?\?)", re.I | re.S)
+
+
 def _full_send_push_question(ws, question):
     """A completed push-only question can yield to a gated publish turn. Never answer a live prompt."""
     ag = ws["agent"]
-    if (ws["next"]["owner"] != "agent" or ag.get("state") != "done" or ag.get("asking")
-            or "?" in (ag.get("said") or "").strip().removesuffix(question.strip())
-            or ag.get("shells") or ag.get("external") or not re.fullmatch(
-                r"Waiting for confirmation to proceed with the rebased history\.|"
-                r"(?:Should I|May I|Can I|Do you want me to|Would you like me to) push"
-                r"(?: (?:it|this|these commits|the commits|the changes|the branch|the rebased branch))?(?: now)?\?",
-                question.strip(), re.I)):
+    said, question = (re.sub(r"\n\s*Next: none$", "", (x or "").strip()).strip() for x in (ag.get("said"), question))
+    ask = PUSH_ASK_RE.fullmatch(question)
+    if (not ask or ws["next"]["owner"] != "agent" or ag.get("state") != "done" or ag.get("asking")
+            or ag.get("shells") or ag.get("external")
+            or REPLY_ASKS_RE.search(said.removesuffix(question) + " " + (ask["lead"] or ""))):  # it asks something else too
         return False
     import fullsend  # noqa: PLC0415
     import orchestrate  # noqa: PLC0415
@@ -3221,7 +3228,7 @@ def _last_rebase_choice(lines):
         elif line.startswith("  "):
             parts[-1] += " " + line.strip()
     if len(parts) >= 3 and parts[0].endswith("?"):
-        return ade_common.clean_prompt_str(" ".join(parts))[:1000]
+        return ade_common.clean_prompt_str(" ".join(parts))[:4000]  # for display: a narrow pane's choices, whole
     return ""
 
 
@@ -3500,8 +3507,8 @@ def _rate_limited_agent(nxt, ag):
         nxt.update(owner="me", action=f"{now} out of tokens in {ag['terminal']}: wait for reset or configure another agent")
 
 
-def _dispatch_step(ws, state, idle):
-    """An agent-owned step can dispatch again only after the current agent has stopped."""
+def _dispatch_step(ws, state, idle, at_prompt=False):
+    """An agent-owned step can dispatch again only after the current agent has stopped (at_prompt: at its empty input box)."""
     nxt, ag = ws["next"], ws["agent"]
     if ag["state"] == "working":
         if idle:
@@ -3526,20 +3533,33 @@ def _dispatch_step(ws, state, idle):
     elif state == "unsent_draft":
         nxt.update(owner="me", action=f"a draft sits unsent in {h}'s input box: send or clear it, then greenlight dispatches")
     elif state == "waiting_for_user":
-        if ag["state"] == "done" and not ag.get("asking") and (q := ask_para(ag.get("said"))):
-            if _full_send_push_question(ws, q):
-                return
-            reply_asking(ag, q)  # the screen, not reply_ask, saw its reply ask: same ask, so the dashboard holds it too
-        _wait_at_prompt(ws)
+        _wait_on_screen(ws, at_prompt)
+
+
+def _wait_on_screen(ws, at_prompt):
+    ag = ws["agent"]
+    if ag["state"] == "done" and not ag.get("asking") and (q := ask_para(ag.get("said"))):
+        if at_prompt and _full_send_push_question(ws, q):
+            return
+        reply_asking(ag, q)  # the screen, not reply_ask, saw its reply ask: same ask, so the dashboard holds it too
+    _wait_at_prompt(ws)
+
+
+def _hold_reply(ws, q):
+    """Nothing dispatches over a reply's question: the next worker wouldn't know what was asked."""
+    ag = ws["agent"]
+    reply_asking(ag, q)
+    ws["next"].update(owner="me", action=waiting_action(ag))
+    remember_ask(ws.get("id"), prompt_text(ag))
 
 
 def agent_overlay(ws, terminals):
     """Reconcile the lifecycle owner and agent using at most one reading of the terminal."""
     nxt, ag = ws["next"], ws["agent"]
-    if ag.get("state") == "done" and (q := reply_ask(ag)) and not _full_send_push_question(ws, q):
-        reply_asking(ag, q)
-        nxt.update(owner="me", action=waiting_action(ag))  # nothing dispatches over it: the next worker wouldn't know what was asked
-        remember_ask(ws.get("id"), prompt_text(ag))
+    q = reply_ask(ag) if ag.get("state") == "done" else ""
+    push = bool(q) and _full_send_push_question(ws, q)
+    if q and not push:
+        _hold_reply(ws, q)
         return
     if ag.get("state") == "done":  # it finished a turn after asking (a prompt is "waiting"): the answer came
         remember_ask(ws.get("id"), None)
@@ -3554,6 +3574,10 @@ def agent_overlay(ws, terminals):
     state = seen["state"] if seen and seen["prob"] >= SURE else None
     if ag["state"] == "waiting" and _waiting_agent(ws, state):
         return
+    at_prompt = bool(seen and seen.get("idle_prompt") and not seen.get("ask"))
+    if push and not at_prompt and state in (None, "finished", "waiting_for_user") and (seen or ag.get("terminal")):
+        _hold_reply(ws, q)  # its screen shows something other than an empty input box: a prompt may be waiting there
+        return
 
     # A completed message can corroborate a low-confidence idle prompt. Live shells take precedence.
     idle = bool(seen and seen["state"] == "finished" and seen.get("idle_prompt")
@@ -3561,7 +3585,7 @@ def agent_overlay(ws, terminals):
     if mechanical:
         _mechanical_step(ws, state, idle)
     else:
-        _dispatch_step(ws, state, idle)
+        _dispatch_step(ws, state, idle, at_prompt)
 
 
 def backfills_load():

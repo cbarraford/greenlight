@@ -184,6 +184,24 @@ def test_codex_quota_notice_is_not_an_exhausted_limit():
         assert ade_common.screen_state([timer, notice, error, *footer])["state"] == "rate_limited"
 
 
+def test_codex_rows_cut_to_a_narrow_pane_keep_it_working():
+    # Codex 0.177.1 resized from 148 to 32 columns: it cuts rows, it doesn't wrap them
+    for timer, notice in (
+        ("◦ Waiting for background terminal (1m 09s • esc to interrupt) · 1 background te…", "⚠ 5h limit: 25% left"),
+        ("• Waiting for background terminal (1m 14s • esc to interrup…", "⚠ weekly limit: 25% left"),
+        ("◦ Waiting for background terminal (1m 1…", "⚠ weekly 25% left"),
+        ("◦ Waiting for background termin…", "⚠ weekly 25% left"),
+    ):
+        pane = [timer, "  └ sleep 100 && UV_PYTHON=3.12…", "", "              " + notice, "─" * 32, "› Ask Codex to do anything", "─" * 32,
+                "  gpt-5.1-codex default · /srv/w", "  ← for agents         ⚠ 2 · f2"]
+        assert ade_common.screen_state(pane)["state"] == "working"
+        assert ade_common.screen_state(["• Working (1m 19s • esc to inter…", *pane[2:]])["state"] == "working"
+        assert ade_common.screen_state([*pane[:2], "• Tests passed.", *pane[2:]])["state"] == "finished"
+        assert ade_common.screen_state([timer, *pane[2:]])["state"] == ("working" if "interrupt)" in timer else "finished")  # no command under it
+        assert ade_common.screen_state([*pane[:4], *CODEX_RUN])["state"] == "waiting_for_user"
+        assert ade_common.screen_state([*pane[:2], "⚠ weekly limit: 0% left", "Weekly limit reached", *pane[4:]])["state"] == "rate_limited"
+
+
 def test_codex_hooks_menu_survives_wrapped_choice():
     narrow = CODEX_HOOKS[:5] + ["  3. Continue without trusting", "     (hooks won't run)", *CODEX_HOOKS[6:]]
     ask = ade_common.prompt_ask(narrow)

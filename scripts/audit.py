@@ -1801,7 +1801,10 @@ def _recorded_push_allowed(row, sha, target_oid, *, force=True):
             or (force and not fullsend.rebase_matches(current, sha, target_oid))
             or orchestrate.parked(current, {}, orchestrate.ws_state.decision_records())):
         return False
-    return current["id"] not in orchestrate._deferrals(peers, {})[0] and not dash._live_goal_guard(row["path"], current)
+    # A busy sibling defers new edits and rewritten history. An ordinary push only adds commits that already exist.
+    if force and current["id"] in orchestrate._deferrals(peers, {})[0]:
+        return False
+    return not orchestrate.target_unconfirmed(current) and not dash._live_goal_guard(row["path"], current, push=True)
 
 
 def _cmd_gate_push(path, requested_target, execute, force, recorded=False, expected=None):
@@ -2038,6 +2041,9 @@ def main(argv=None):
             return checked_merge(args[1], args[2], args[3], args[4], args[5], args[6], args[7:])
         print(__doc__.strip())
         return 2
+    if args[:2] == ["gate", "push"] and {"-h", "--help"} & set(args):  # before an option can take it as its value
+        print(__doc__.strip())
+        return 2 if "--execute" in args else 0
     path = _arg(args, "--path", os.getcwd())
     kind = _arg(args, "--kind", "review")
     esc = _pop_flag(args, "--escalate")
@@ -2052,7 +2058,7 @@ def main(argv=None):
         expected = _arg(args, "--full-send-generation", "") if "--full-send-generation" in args else None
         if len(args) != 2:
             print(__doc__.strip())
-            return 0 if not execute and args[2:] in (["-h"], ["--help"]) else 2
+            return 2
         return _cmd_gate_push(path, requested_target, execute, force, recorded, expected)
     if args[:2] == ["gate", "post"] and len(args) == 3:
         return _cmd_gate_post(path, args[2], kind, execute)

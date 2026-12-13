@@ -300,9 +300,10 @@ def _trace_branch(path, branch, sha, base, target=None):
                     or git(path, "merge-base", "--is-ancestor", onto, target) is None
                     or git(path, "merge-base", "--is-ancestor", onto, tip) is None):
                 return False
-            before = git(path, "rev-list", "--count", f"{onto}..{previous}")
-            if not before or before != git(path, "rev-list", "--count", f"{onto}..{tip}"):
-                return False  # a rebase can finish even after dropping commits
+            commits = ("log", "--topo-order", "--format=%at %ae %an")  # a rebase keeps each commit's authorship
+            before = git(path, *commits, f"{onto}..{previous}")
+            if not before or before != git(path, *commits, f"{onto}..{tip}"):
+                return False  # a rebase can finish even after dropping or swapping commits
             rebased = True
         elif not action.startswith("commit: ") or (git(path, "rev-parse", f"{tip}^") or "").strip() != previous:
             return False
@@ -334,9 +335,11 @@ def rebase_matches(row, sha, target_oid):
 
 def _proven(row, sha, target_oid):
     member_entry = entry(row)
-    if member_entry and "rebase" not in member_entry:
-        return _git_rebase_matches(row, sha, target_oid)
     record = (member_entry or {}).get("rebase") or {}
+    # A finished record for an earlier PR head says nothing about this one, so the reflog must trace back to the current head.
+    used = record.get("result") and (record.get("identity") or {}).get("remote") != (row.get("mr") or {}).get("sha")
+    if member_entry and ("rebase" not in member_entry or used):
+        return _git_rebase_matches(row, sha, target_oid)
     result, onto = record.get("result"), record.get("onto")
     if (not sha or not result or not target_oid or not onto or not record.get("assignment") or not record.get("original")
             or record.get("identity") != rebase_identity(row)):

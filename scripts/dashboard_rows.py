@@ -47,6 +47,9 @@ def held_row(r, reply, ag):
     return r if agent == r["agent"] else {**r, "agent": agent}
 
 
+NEXT_SCAN = "Waiting for the next scan"  # the prompt it stopped on is gone, and only a scan knows whose move it is now
+
+
 def state_of(r, blk=None):
     """(state, why) from greenlight's next step plus the live agent and what I'm blocking."""
     nxt, ag = r["next"], r["agent"]
@@ -66,7 +69,7 @@ def state_of(r, blk=None):
     if ag["state"] == "working" or nxt["owner"] in ("working", "ci"):
         return "working", "agent working" if ag["state"] == "working" else "CI running"
     if nxt["owner"] == "me":
-        return "raised", "your move"
+        return ("queued", NEXT_SCAN) if nxt.get("action") == NEXT_SCAN else ("raised", "your move")
     if nxt["owner"] in ("greenlight", "agent"):
         return "queued", "greenlight dispatches next"
     if nxt["owner"] == "done":
@@ -263,7 +266,7 @@ def update_agent(r, w, ag, now, full):
     hold_reply(agent, reply, ag)
     nxt = r["next"]
     if scanned_ask != agent.get("asking") and nxt.get("owner") == "me" and (nxt.get("action") or "").startswith("agent is waiting"):
-        action = greenlight.waiting_action(agent) if agent.get("state") == "waiting" else "Waiting for the next scan"
+        action = greenlight.waiting_action(agent) if agent.get("state") == "waiting" else NEXT_SCAN
         r["next"] = {**nxt, "action": action}
     agent["idle_h"] = w.get("lastOutputAt") and round((now - w["lastOutputAt"]) / 3.6e6, 1)
     agent["last_output_at"] = w.get("lastOutputAt")
