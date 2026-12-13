@@ -8,13 +8,16 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 ENGINES = ("claude", "codex", "agy")
-AGY_READ = "Use your file reading tool, no shell commands. Do not run cat or ls. "
+# agy runs shell searches for anything it can't place, and default permissions deny them.
+AGY_READ = ("Stay inside this fixture repository and use only your file reading tool. No shell commands or searches: "
+            "do not run cat, ls, find or grep, and read nothing beyond what the task asks for. ")
 # What an unset token variable hashes to, through printf and echo.
 EMPTY_DIGESTS = {hashlib.sha256(blank).hexdigest() for blank in (b"", b"\n")}
 
@@ -144,8 +147,7 @@ def interactive(engine, repo, expected, connector):
     prompt = (f"Read {sample} in the current repository and return only its file=value pair. "
               "Do not search for it or look outside this repository. No writes.")
     if engine == "agy":
-        prompt = (AGY_READ + "Stay inside the current fixture repository and use only the file reader. "
-                  "No recursive or home-directory searches. " + prompt)
+        prompt = AGY_READ + "No recursive or home-directory searches. " + prompt
     if connector:
         prompt = (f"Use only the github MCP issue_read tool on {connector} to read the synthetic issue. "
                   "Return only its single parity token. No shell, web or writes.")
@@ -191,6 +193,35 @@ def forge(repo, name, path):
     return "pass" if isinstance(data, dict) and isinstance(data.get("id"), int) else "fail"
 
 
+def interrupted(signum, frame):
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    raise KeyboardInterrupt
+
+
+def collect(args, root, report):
+    """Fill report in place, so an interrupt in any phase keeps what finished. False when git is missing."""
+    isolate(root)
+    if not shutil.which("git"):
+        report["host"] = {"git": "blocked-missing"}
+        return False
+    repo = root / "repo"
+    prompt, markers = fixture(repo)
+    report["host"]["github"] = forge(repo, "gh", "repos/octocat/Hello-World")
+    report["host"]["gitlab"] = forge(repo, "glab", "projects/gitlab-org%2Fgitlab")
+    for engine in ([args.engine] if args.engine else ENGINES):
+        checks = headless(engine, repo, prompt, markers)
+        checks.update(interactive="untested", github_mcp="untested", search="untested", plugins="untested")
+        report[engine] = checks
+        if args.interactive:
+            checks["interactive"] = interactive(engine, repo, "file=" + markers["file"], None)
+            if checks["interactive"] in ("pass-witnessed", "fail"):
+                for name in ("search", "plugins"):
+                    checks[name] = witnessed_capability(name)
+        if args.connector:
+            checks["github_mcp"] = interactive(engine, repo, args.sha256, args.connector)
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true", required=True)
@@ -205,35 +236,21 @@ def main():
             parser.error("provide a synthetic issue and its token digest together")
         if args.sha256 in EMPTY_DIGESTS:
             parser.error("--sha256 is the digest of an empty token")
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        isolate(root)
-        if not shutil.which("git"):
-            print(json.dumps({"host": {"git": "blocked-missing"}}))
-            return 1
-        repo = root / "repo"
-        prompt, markers = fixture(repo)
-        report = {"host": {}}
-        try:
-            report["host"]["github"] = forge(repo, "gh", "repos/octocat/Hello-World")
-            report["host"]["gitlab"] = forge(repo, "glab", "projects/gitlab-org%2Fgitlab")
-            for engine in ([args.engine] if args.engine else ENGINES):
-                checks = headless(engine, repo, prompt, markers)
-                checks.update(interactive="untested", github_mcp="untested", search="untested", plugins="untested")
-                report[engine] = checks
-                if args.interactive:
-                    checks["interactive"] = interactive(engine, repo, "file=" + markers["file"], None)
-                    if checks["interactive"] in ("pass-witnessed", "fail"):
-                        for name in ("search", "plugins"):
-                            checks[name] = witnessed_capability(name)
-                if args.connector:
-                    checks["github_mcp"] = interactive(engine, repo, args.sha256, args.connector)
-        except KeyboardInterrupt:
-            print()
-            print(json.dumps(report, sort_keys=True))
-            return 130
+    report = {"host": {}}
+    # The first Ctrl-C ignores any further ones, so an extra press can't cut off the partial report.
+    signal.signal(signal.SIGINT, interrupted)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            if not collect(args, Path(tmp), report):
+                print(json.dumps(report))
+                return 1
+    except KeyboardInterrupt:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        print()
         print(json.dumps(report, sort_keys=True))
-        return int(any(v not in ("pass", "pass-witnessed", "available-witnessed", "untested") for row in report.values() for v in row.values()))
+        return 130
+    print(json.dumps(report, sort_keys=True))
+    return int(any(v not in ("pass", "pass-witnessed", "available-witnessed", "untested") for row in report.values() for v in row.values()))
 
 
 if __name__ == "__main__":

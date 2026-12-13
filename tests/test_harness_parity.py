@@ -3,12 +3,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import select
 import shlex
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 import re
 
 import harness_parity as parity
@@ -51,36 +51,52 @@ def offline_turn(engine):
     print(re.sub(r"Stub (Chief|Codex|agy) reply \(uitest offline\)\.", reply, output))
 
 
+def exit_code(pid, seconds):
+    """The exit status, or None when the runner is still waiting after seconds (the old runner hung here)."""
+    deadline = time.monotonic() + seconds
+    while not (done := os.waitpid(pid, os.WNOHANG))[0]:
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.05)
+    return os.waitstatus_to_exitcode(done[1])
+
+
 def interrupt_result(bindir):
-    """Interrupt the real hidden prompt after two offline Codex turns."""
+    """Repeated Ctrl-C at each real terminal prompt after two offline Codex turns still prints the report."""
     for tool in ("gh", "glab"):
         (bindir / tool).write_text(f"#!{sys.executable}\nraise SystemExit(1)\n")
         (bindir / tool).chmod(0o700)
     env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ["PATH"])
-    master, slave = os.openpty()
-    try:
-        cmd = [sys.executable, parity.__file__, "--live", "--interactive", "--engine", "codex"]
-        with subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True) as proc:
-            output = b""
-            try:
-                while b"Observed result" not in output:
-                    if not select.select([master], [], [], 10)[0]:
-                        raise AssertionError(output)
-                    output += os.read(master, 4096)
-                proc.send_signal(signal.SIGINT)
-                rc = proc.wait(timeout=5)
-                assert rc == 130
-                while select.select([master], [], [], 0)[0]:
-                    output += os.read(master, 4096)
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-        report = json.loads(output.splitlines()[-1])
-        assert report["codex"]["resume"] == "pass"
-        assert report["codex"]["interactive"] == "untested"
-    finally:
-        os.close(master)
-        os.close(slave)
+    cmd = "exec " + shlex.join([sys.executable, parity.__file__, "--live", "--interactive", "--engine", "codex"])
+    # A press while the first one unwinds used to replace the report with a traceback.
+    for answer, prompt, interactive in [(b"", b"or blocker: ", "untested"), (b"wrong\n", b"[yes/no", "fail")]:
+        client = PtyClient(cmd, PATH=env["PATH"])
+        try:
+            output = client.read(15, until=b"or blocker: ")
+            os.write(client.fd, answer)
+            output += client.read(10, until=prompt) if answer else b""
+            rc = None
+            for _ in range(200):  # Keep pressing until it exits, so a press lands while the first one unwinds.
+                os.write(client.fd, b"\x03")
+                output += client.read(0.02)
+                if (rc := exit_code(client.pid, 0)) is not None:
+                    break
+            output += client.read(1)
+        finally:
+            client.close()
+        text = output.decode(errors="replace")
+        assert rc == 130 and "Traceback" not in text, (rc, text)
+        report = json.loads(next(line for line in text.splitlines() if line.startswith("{")))
+        assert report["codex"]["resume"] == "pass" and report["codex"]["interactive"] == interactive, report
+        assert report["codex"]["search"] == "untested" and report["host"] == {"github": "fail", "gitlab": "fail"}
+
+    # Interrupt fixture setup, before any check has finished.
+    (bindir / "git").write_text(f"#!{sys.executable}\nimport os, signal\nos.kill(os.getppid(), signal.SIGINT)\n")
+    (bindir / "git").chmod(0o700)
+    run = subprocess.run([sys.executable, parity.__file__, "--live"], env=env, capture_output=True, text=True, timeout=15)
+    (bindir / "git").unlink()
+    assert run.returncode == 130 and "Traceback" not in run.stderr, run
+    assert json.loads(run.stdout) == {"host": {}}
 
     # Interrupt the next headless engine after Claude has completed both turns.
     (bindir / "codex").write_text(f"#!{sys.executable}\nimport os, signal\nos.kill(os.getppid(), signal.SIGINT)\n")
@@ -146,7 +162,7 @@ def witnessed_answers(repo, markers):
         path = str(repo.resolve() / "sample.txt") if engine == "agy" else "./sample.txt"
         assert f"Read {path} in the current repository" in sent and "Do not search" in sent, sent
         assert markers["file"] not in sent
-        assert ("Use your file reading tool, no shell commands." in sent) == (engine == "agy"), sent
+        assert (parity.AGY_READ in sent) == (engine == "agy"), sent
         assert ("No recursive or home-directory searches." in sent) == (engine == "agy"), sent
 
 
@@ -189,7 +205,7 @@ def matrix():
             assert chat.session(engine) == (repo / (engine + ".session")).read_text().split()[0]
             print(engine, "offline parity passed")
         sent = (repo / "agy.prompt").read_text()
-        assert "Use your file reading tool, no shell commands." in sent
+        assert parity.AGY_READ in sent and "read nothing beyond" in sent
         assert "inside.md" not in sent and "org/inside" not in sent
         assert "already included" in sent
         witnessed_answers(repo, markers)
