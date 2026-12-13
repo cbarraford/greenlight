@@ -1804,7 +1804,8 @@ def _recorded_push_allowed(row, sha, target_oid, *, force=True):
     # A busy sibling defers new edits and rewritten history. An ordinary push only adds commits that already exist.
     if force and current["id"] in orchestrate._deferrals(peers, {})[0]:
         return False
-    return not orchestrate.target_unconfirmed(current) and not dash._live_goal_guard(row["path"], current, push=True)
+    return (not orchestrate.target_unconfirmed(current) and not orchestrate.open_question(current)
+            and not dash._live_goal_guard(row["path"], current, push=True))
 
 
 def _cmd_gate_push(path, requested_target, execute, force, recorded=False, expected=None):
@@ -2041,7 +2042,7 @@ def main(argv=None):
             return checked_merge(args[1], args[2], args[3], args[4], args[5], args[6], args[7:])
         print(__doc__.strip())
         return 2
-    if args[:2] == ["gate", "push"] and {"-h", "--help"} & set(args):  # before an option can take it as its value
+    if "gate" in args and "push" in args and {"-h", "--help"} & set(args):  # before an option can take it as its value
         print(__doc__.strip())
         return 2 if "--execute" in args else 0
     path = _arg(args, "--path", os.getcwd())

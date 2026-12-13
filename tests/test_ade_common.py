@@ -174,7 +174,7 @@ def test_codex_quota_notice_is_not_an_exhausted_limit():
     timer = "◦ Working (16m 53s • esc to interrupt) · 1 background terminal running"
     notice = "⚠ weekly limit: 25% left · resets at 11:00 PM on 18 Dec · /status"
     footer = ["› ", "GPT-6 medium · Context 41% used", "← for agents · ? for shortcuts"]
-    for msg in (notice, notice.replace("weekly", "5-hour").replace("25%", "1%")):
+    for msg in (notice, notice.replace("weekly", "5-hour").replace("25%", "1%"), notice.replace("25%", "only 4%")):
         assert not harness_limits.is_limit_error(msg)
         assert ade_common.screen_state([timer, msg, *footer])["state"] == "working"
         assert ade_common.screen_state(["• Done.", msg, *footer])["state"] == "finished"

@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import autonomy  # noqa: E402
 import dash  # noqa: E402
+import dashboard_rows as dash_rows  # noqa: E402
 import decide  # noqa: E402
 import decisions  # noqa: E402
 import fullsend  # noqa: E402
@@ -1509,6 +1510,9 @@ def test_fullsend_push_ignores_ordinary_autorun_settings(gl_home, git_repo, monk
                                ("All checks passed.\n\nShould I push?\n\nNext: none", "agent"),
                                ("Should I push?\nNext: none", "agent"),
                                ("Let me know which limit to keep. Should I push?", "me"),
+                               ("Choose the retry limit, 5 or 10. Should I push?", "me"),
+                               ("Please decide if the old table should be dropped. Should I push?", "me"),
+                               ("I need your decision on the migration. Should I push?", "me"),
                                ("Should the migration stay? Should I push?", "me"),
                                ("Should I push and merge?", "me"), ("Should I push to main?", "me")):
         live = {**row, "next": dict(row["next"]), "agent": {"state": "done", "terminal": "%7", "said": question}}
@@ -1669,6 +1673,8 @@ def test_an_unconfirmed_target_stops_a_saved_fix(unpublished, monkeypatch, confi
     ws_state.save(card)
     monkeypatch.setattr(orchestrate, "_drift_confirmed_in_inbox", lambda *a: confirmed)
     assert bool(dash._check_saved_fix(row, live)) is not confirmed
+    moved = {**row, "mr": {**row["mr"], "target_branch": "production"}}  # retargeted again before the next tick
+    assert dash._check_saved_fix(moved, live) and orchestrate.target_unconfirmed(moved)
 
 
 def test_a_title_that_says_hold_is_not_a_hold(unpublished, gl_home, monkeypatch):
@@ -1693,6 +1699,10 @@ def test_a_title_that_says_hold_is_not_a_hold(unpublished, gl_home, monkeypatch)
     assert dash._live_goal_guard(row["path"], row)  # an automatic merge stays strict about the title
     row["goal"] = row["comment"] = f"Merge #7: {title} (hold)"
     assert check() == (False, False, False)
+    row["mr"]["title"] = f"{title} (parked)"  # a renamed PR keeps the workspace's own parking
+    row["goal"] = row["comment"] = f"Merge #7: {title} (parked)"
+    assert check()[:2] == (False, False)
+    assert not prompt_store._auto_gates(row, row["next"], "greenlight", {}, True, None)
 
 
 def test_a_pending_decision_stops_publication_planning(unpublished, monkeypatch):
@@ -1728,7 +1738,14 @@ def test_the_push_gate_checks_an_ordinary_member_push(unpublished, gl_home, tmp_
     with monkeypatch.context() as patch:
         patch.setattr(orchestrate, "_deferrals", lambda *a: ({row["id"]: "deferred: sibling"}, []))
         assert push() == 123  # the commits exist already, so a busy sibling doesn't hold them
-        assert not audit._recorded_push_allowed(row, head, target, force=True)
+        patch.setattr(fullsend, "relation", lambda *a: "diverged")
+        patch.setattr(fullsend, "rebase_matches", lambda *a: True)
+        assert not audit._recorded_push_allowed(row, head, target, force=True)  # rewritten history waits for it
+    with monkeypatch.context() as patch:
+        patch.setattr(fullsend, "relation", lambda *a: "diverged")
+        patch.setattr(fullsend, "rebase_matches", lambda *a: True)
+        (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+        assert audit._recorded_push_allowed(row, head, target, force=True)  # and nothing else refused it
     with monkeypatch.context() as patch:
         patch.setattr(orchestrate, "target_unconfirmed", lambda *a: True)
         assert push() == 4
@@ -2446,6 +2463,10 @@ def test_saved_fix_rechecks_author_head_goal_and_outage(gl_home, monkeypatch):
     prompt = launches[0][launches[0].index("--prompt") + 1]
     gate = "gate push --execute --full-send-generation " + fullsend.generation(row)
     assert gate in prompt and "gate push --execute" not in prompt.replace(gate, "")
+    greenlight.remember_ask(row["id"], "Should the old table be dropped, yes or no?")
+    assert dash.run(row["name"], "", kind="ci", saved=True)["agent"]
+    prompt = launches[-1][launches[-1].index("--prompt") + 1]
+    assert "Should the old table be dropped, yes or no?" in prompt and "ask it again" in prompt
 
 
 def test_busy_gui_requeues_without_dispatch(gl_home, monkeypatch):
@@ -2505,9 +2526,10 @@ def test_rebase_choices_join_soft_wraps_only_for_display(gl_home, monkeypatch):
     assert row["rebase"]["question"] == f"{question} • {choice} • Switch to upstream"
     assert "asking" not in row["agent"]
     assert greenlight.orca("terminal", "read", "--terminal", "%44")["terminal"]["tail"][0].endswith("safe")
-    choice = "Keep this branch's workflow and port the upstream runner labels " * 14
+    choice = "Keep this branch's workflow and port the upstream runner labels " * 70
     greenlight._rebase_question(row, terms)
-    assert len(row["rebase"]["question"]) > 900 and row["rebase"]["question"].endswith("• Switch to upstream")
+    asked = row["rebase"]["question"]
+    assert len(asked) <= 4000 < len(choice) and asked.startswith(question) and asked.endswith("• Switch to upstream")
 
 
 def test_pending_rebase_question_is_for_display_only(gl_home, monkeypatch):
@@ -2696,3 +2718,143 @@ def test_ci_retry_cannot_overtake_a_pending_human_choice(gl_home, monkeypatch):
     monkeypatch.setattr(orchestrate.ci_intel, "gate", lambda *a: {"do": "ci_retry"})
     act = orchestrate.plan([row], {row["card"]: card}, judge=False)[0]
     assert act["do"] == "fork" and act["verdict"]["human_only"]
+
+
+def test_an_unanswered_question_holds_publication(unpublished, gl_home, monkeypatch):
+    import audit
+    row, launches, tick, git, _ = unpublished
+    greenlight.remember_ask(row["id"], "Should the users-table migration stay enabled?")
+    assert orchestrate.open_question(row) and orchestrate._recover_local(row, ws_state.load(row["card"])) is None
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    assert not audit._recorded_push_allowed(row, git("rev-parse", "HEAD"), "", force=False)
+    tick()
+    assert "Should the users-table migration" in BRIEF(row, ws_state.load(row["card"]))  # the step's worker asks it again
+    assert not any(d["sig"].startswith("publish@") for d in ws_state.load(row["card"])["dispatches"])
+    # A push-only question is the one Full send answers: it neither holds publication nor goes into the publish brief.
+    greenlight.remember_ask(row["id"], "Should I push these commits?")
+    assert not orchestrate.open_question(row) and orchestrate._recover_local(row, ws_state.load(row["card"]))["publish"]
+    assert "Should I push these commits?" not in BRIEF({**row, "_publish_head": "abc"}, ws_state.load(row["card"]))
+    repair = {**row, "_repair": {"summary": "a gate failed", "may_push": False, "push_only": False}}
+    greenlight.remember_ask(row["id"], "Which fixture policy should I keep, A or B?")
+    assert "Which fixture policy should I keep, A or B?" in BRIEF(repair, ws_state.load(row["card"]), "")
+
+
+def test_a_step_change_keeps_the_publish_limit(unpublished):
+    row, launches, tick, _, _ = unpublished
+    for step in ("ci_green", "threads", "ci_green", "threads", "ci_green"):
+        row["next"]["step"] = step
+        ws_state.observe(row)
+        tick()
+    assert len(launches) == 1  # the same commit pair, whatever step the scan shows in between
+
+
+def test_a_linked_workspaces_answered_decision_releases_a_publish(unpublished, monkeypatch):
+    row, launches, _, _, _ = unpublished
+    peer = {**row, "id": "wt-8", "name": "ws-8", "card": "ws-8", "path": "/nope", "mr": dict(row["mr"])}
+    ws_state.observe(peer)
+    card = ws_state.load("ws-8")
+    card["forks"][orchestrate.sig(peer)] = {"choice": orchestrate.FORK[-1], "done": True, "ping_key": "pk", "ts": 1}
+    ws_state.save(card)
+    act = orchestrate.plan([row], {}, judge=False)[0]
+    monkeypatch.setattr(orchestrate, "_linked_peers", lambda *a: [peer])
+    assert "another workspace has a user decision" in orchestrate.act_one(row, row["name"], act, {}, None, [row, peer])[0]
+    monkeypatch.setattr(ws_state, "decision_records", lambda: [{"key": "pk", "answered": time.time(), "choice": 0}])
+    orchestrate.act_one(row, row["name"], act, {}, None, [row, peer])
+    assert len(launches) == 1  # you said "dispatch again" there
+
+
+def test_a_codex_push_question_is_read_past_its_trailers(unpublished, monkeypatch):
+    row, _, _, git, _ = unpublished
+    terms = {row["id"]: [{"tabId": "basement", "leafId": "%9", "handle": "%9"}]}
+    tail: list[str] = []
+    monkeypatch.setattr(greenlight, "orca", lambda *args: {"terminal": {"tail": tail}})
+    monkeypatch.setattr(greenlight.ade_common, "agent_state", lambda *args: {"state": "waiting_for_user", "prob": .9, "provider": "haiku"})
+    trailers = ["  Worked for 34s • 1:33 PM", "⚠ Heads up, you have less than 25% of your weekly limit left. Run /status for a breakdown.",
+                "⚠ weekly limit: only 4% left · resets at 11:00 PM on 18 Dec · /status", "› "]
+
+    def owner(*message):
+        tail[:] = ["› Fix the build (did you mean colou?r)", "• Ran rg 'colou?r' scripts", "  └ 3 matches", *message, *trailers]
+        live = {**row, "next": dict(row["next"]), "agent": {"state": "done", "type": "codex", "pane_key": "basement:%9"}}
+        greenlight.agent_overlay(live, terms)
+        return live["next"]["owner"]
+
+    assert owner("• All checks pass and the fix is committed.", "  Should I push these commits?", "  Next: none") == "agent"
+    assert owner("• Choose the retry limit, 5 or 10.", "  Should I push these commits?", "  Next: none") == "me"
+    assert owner("• Should I push these commits?", "  Which test should stay?", "  Next: none") == "me"
+
+
+def test_a_codex_verifier_handoff_holds_an_imperative_request(gl_home, monkeypatch):
+    r = _row("/work", step="verified")
+    r["mr"].update(role="author", verify={"sha": r["mr"]["sha"], "verdict": "fail", "phase": "fix", "round": 2, "stale": False})
+    fullsend.set_member(r["path"], r["name"], r["card"], True, wid=r["id"], branch=r["branch"])
+    terms = {r["id"]: [{"tabId": "basement", "leafId": "%9", "handle": "%9"}]}
+    tail: list[str] = []
+    monkeypatch.setattr(greenlight, "orca", lambda *args: {"terminal": {"tail": tail}})
+    monkeypatch.setattr(greenlight.ade_common, "agent_state", lambda *args: {"state": "waiting_for_user", "prob": .9, "provider": "haiku"})
+    fix = "  Next: /goal Fix the verifier's defects on PR #7."
+
+    def owner(*rows):
+        tail[:] = ["› Verify it (why does it fail?)", *rows, "  Worked for 2m • 1:33 PM", "⚠ weekly limit: 25% left", "› "]
+        live = {**r, "next": dict(r["next"]), "agent": {"state": "done", "type": "codex", "pane_key": "basement:%9"}}
+        greenlight.agent_overlay(live, terms)
+        return live["next"]["owner"]
+
+    assert owner("• Recorded a failed verification.", fix) == "agent"  # your earlier question isn't its question
+    assert owner("• Please confirm the migration before the builder proceeds.", fix) == "me"
+
+
+def test_a_live_prompt_outranks_a_push_reply(unpublished, monkeypatch):
+    row, _, _, _, _ = unpublished
+    monkeypatch.setattr(greenlight, "reply_ask", lambda ag: ag["said"])
+    ask = {"kind": "permission", "cmd": "rm -rf build && git push --force"}
+
+    def screen(ws, terms):
+        ws["agent"]["asking"] = ask
+        return {"state": "waiting_for_user", "prob": 1, "ask": ask}
+    monkeypatch.setattr(greenlight, "screen", screen)
+    live = {**row, "next": dict(row["next"]), "agent": {"state": "done", "terminal": "%7", "said": "Should I push these commits?"}}
+    greenlight.agent_overlay(live, {})
+    assert live["agent"]["asking"] == ask and "git push --force" in live["next"]["action"]
+    assert "Should I push" not in greenlight.asked()[row["id"]]["q"]
+
+
+def test_an_answered_menu_leaves_your_move(gl_home):
+    row = _row("/w")
+    agent = row["agent"]
+    agent.update(state="waiting", type="claude", menu_h="m1")
+    row["next"].update(owner="me", action="agent is waiting on you in %3")
+    dash.update_agent(row, {}, {"state": "done"}, 0, False)
+    assert row["next"]["action"] == dash_rows.NEXT_SCAN and row["next"]["owner"] == "greenlight"
+    assert dash.state_of(row, {}) == ("queued", dash_rows.NEXT_SCAN)
+
+
+def test_a_rebase_that_edits_a_commit_is_not_proof(gl_home, git_repo):
+    root = git_repo()
+    env = {**os.environ, "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z"}
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(root), "-c", "core.hooksPath=/dev/null", *args], text=True, env=env).strip()
+
+    def commit(name, text):
+        (root / name).write_text(text)
+        git("add", name)
+        git("commit", "-qm", name)
+        return git("rev-parse", "HEAD")
+
+    base = git("rev-parse", "HEAD")
+    target = commit("main", "main")
+    git("update-ref", "refs/remotes/origin/main", target)
+    git("checkout", "-qb", "b7", base)
+    commit("one", "1")
+    remote = commit("two", "2")  # the same author and second as "one": authorship alone can't tell them apart
+    git("update-ref", "refs/remotes/origin/b7", remote)
+    r = _row(str(root), step="no_conflicts")
+    r["mr"].update(role="author", sha=remote)
+    fullsend.set_member(str(root), r["name"], r["card"], True, wid=r["id"], branch="b7")
+    git("rebase", "-q", "--exec", "test ! -f two || (echo changed > one && git commit -qa --amend --no-edit)", target)
+    head = git("rev-parse", "HEAD")
+    assert (root / "one").read_text().strip() == "changed" and git("rev-list", "--count", f"{target}..{head}") == "2"
+    assert not fullsend.rebase_matches(r, head, target)
+    git("reset", "-q", "--hard", remote)
+    git("rebase", "-q", target)  # the same rebase without the edit is proof
+    assert fullsend.rebase_matches(r, git("rev-parse", "HEAD"), target)

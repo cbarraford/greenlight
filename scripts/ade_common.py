@@ -206,7 +206,7 @@ DEAD_RE = re.compile(r"^\s*\W{0,3}\s*(?:(?:API Error:\s*401\s+)?OAuth access tok
                      r"(?:Not logged in\.\s*)?Run `?(?:codex|claude|agy|gemini|opencode|pi) login`?|login expired|"
                      r"API key (?:has expired|is invalid|not valid|expired)|Invalid API key|authentication_error)", re.I)
 # Codex shortens the notice to fit: "⚠ 5h limit: 25% left · resets at …", then "⚠ weekly 25% left" in a narrow pane.
-_LIMIT_LEFT = r"(?:weekly|5-?hour|5h|daily)(?:(?: usage)? limit:)?[ \t]*(?:[1-9]\d?|100)% left\b"
+_LIMIT_LEFT = r"(?:weekly|5-?hour|5h|daily)(?:(?: usage)? limit:)?[ \t]*(?:only[ \t]+)?(?:[1-9]\d?|100)% left\b"
 _LIMIT_NOTICE = re.compile(rf"^\s*⚠\ufe0f?\s*{_LIMIT_LEFT}(?:\s*· resets at [^·]+(?:· /status)?)?\s*$", re.I)
 LIMIT_RE = re.compile(r"^\s*\W{0,3}\s*(?:(?:API )?Error:?\s*)?"
                       rf"(?!{_LIMIT_LEFT})(?:(?:You've hit your )?(?:(?:5-?hour|weekly|daily) )?usage limit"

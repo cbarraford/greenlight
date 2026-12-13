@@ -393,13 +393,21 @@ def _repair_brief(r, card, handoff):
             f"Diff re-review evidence: {repair['summary']}\n{instruction}{push}\n"
             "Stop after this repair. Do not record a verification verdict or merge. Independent verification follows.\n"
             f"Follow {_lifecycle_ref(doc)} and the repository rules.\n{doc.get('rules') or ''}\n"
-            f"{handoff}\n{ws_state.brief(card)}")
+            f"{handoff}\n{ws_state.brief(card)}" + _lost_question(r))
+
+
+def open_question(r):
+    """The unanswered question this workspace's last agent asked, unless Full send already answers it (push approval)."""
+    q = ((greenlight.asked().get(r.get("id")) or {}).get("q") or "").strip()
+    return "" if not q or greenlight.push_only(q) else q
 
 
 def _lost_question(r):
     """A question whose session ended unanswered goes to the next worker, whatever its turn is for."""
     if (r.get("agent") or {}).get("state") not in (None, "", "none") or not (q := (greenlight.asked().get(r.get("id")) or {}).get("q")):
         return ""
+    if fullsend.is_member(r) and not open_question(r):
+        return ""  # Full send answered that one: publishing is the authorized move
     return ("\n\nThe last agent here stopped to ask the user this, and its session ended before an answer reached it:\n"
             f"> {q}\nIf the user's answer isn't in this brief, ask it again with the AskUserQuestion tool (agy: ask_question; in plain text, ending your last message on the question, if you have neither) and act on the answer; don't guess.")
 
@@ -1208,12 +1216,15 @@ def _steward_drift_action(card, sha, target, drift):
 def target_unconfirmed(r):
     """The PR's target changed and you haven't confirmed it. Chief takes a new head itself, never a new target."""
     mr, card = r.get("mr") or {}, ws_state.load(r["card"]) if r.get("card") else {}
-    drift = card.get("steward_drift")
+    drift, target = card.get("steward_drift"), mr.get("target_branch") or ""
     if drift and _drift_confirmed_in_inbox(drift, ws_state.decision_records()):
-        return False
+        if drift.get("target") == target:
+            return False
+        # you confirmed one new target, not whatever the PR points at now
+        card, drift = {**card, "steward_target": drift.get("target"), "steward_drift": None}, None
     if not card.get("steward") and not drift:
         return False
-    act = _steward_drift_action(card, mr.get("sha") or "", mr.get("target_branch") or "", drift)
+    act = _steward_drift_action(card, mr.get("sha") or "", target, drift)
     return act is not None and "target_changed" in (act.get("kind"), (drift or {}).get("kind"))
 
 
@@ -3007,9 +3018,10 @@ def _check_dispatch_mr_and_peers(r, name, a, live, v, current, peers):
         peer_card = ws_state.load(peer["card"])
         if any(d.get("pending") for d in peer_card["dispatches"]):
             return None, [f"left {name}: another workspace has a pending launch for this MR"]
-        forks = peer_card.get("forks", {})  # a publish has its own sig; the user's decision sits under the step's
-        verdict = forks.get(a["sig"]) or (forks.get(sig(r)) if a.get("publish") else None) or {}
-        if verdict.get("choice") == FORK[-1] and verdict.get("done"):
+        forks = peer_card.get("forks", {})  # a publish has its own sig; the user's decision sits under the peer's step
+        verdict = forks.get(a["sig"]) or (forks.get(sig(peer)) if a.get("publish") and peer.get("next") else None) or {}
+        if (verdict.get("choice") == FORK[-1] and verdict.get("done")
+                and not ((ans := fork_answer(verdict, ws_state.decision_records())) and ans.get("choice") == 0)):
             if v and v.get("provider") == "user" and v.get("choice") != FORK[-1]:
                 supersede_peers.append(peer["card"])
                 continue
@@ -3039,8 +3051,8 @@ def _recover_local(r, card):
             or r["next"]["step"] not in ("ci_green", "no_conflicts", "reviewed", "verified", "threads")):
         return None
     status = fullsend.relation(r)
-    if status not in ("dirty", "diverged", "rebase", "ahead"):
-        return None
+    if status not in ("dirty", "diverged", "rebase", "ahead") or open_question(r):
+        return None  # an unanswered question goes to the step's worker, who asks it again before anything is published
     import local_gates  # noqa: PLC0415
     head = local_gates.head_sha(r["path"])
     target = (local_gates._git(r["path"], "rev-parse", "--verify", f"refs/remotes/origin/{mr.get('target_branch')}") or "").strip()

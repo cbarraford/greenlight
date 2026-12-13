@@ -1166,6 +1166,8 @@ def _apply_state_reset(c, row, old_situation, new_situation, new_key, source, sh
         c["dispatches"] = [
             d for d in c["dispatches"]
             if d.get("pending") or (sha and not flags["mr"] and not flags["goal"] and d.get("sig") == f"rereview@{sha}")
+            # a publish turn's limit is per commit pair, whatever step the scan shows in between
+            or (not flags["mr"] and not flags["goal"] and not flags["branch"] and str(d.get("sig") or "").startswith("publish@"))
         ]
         c["current_hypothesis"] = ""
         c.pop("hypothesis_by", None)

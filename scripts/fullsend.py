@@ -282,6 +282,26 @@ def rebase_identity(row):
             "target": mr.get("target_branch"), "goal": row.get("goal")}
 
 
+def _patch_ids(path, rng):
+    """Each commit's change, in order: a clean rebase keeps every one, and an edit, a drop or a swap doesn't."""
+    import subprocess  # noqa: PLC0415
+
+    import bins  # noqa: PLC0415
+    try:
+        log = subprocess.run(bins.argv(["git", "-C", path, "log", "--topo-order", "-p", "--no-color", "--format=commit %H", rng]),
+                             capture_output=True, timeout=30, check=False)
+        ids = subprocess.run(bins.argv(["git", "-C", path, "patch-id", "--stable"]), input=log.stdout,
+                             capture_output=True, timeout=30, check=False) if log.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if not ids or ids.returncode:
+        return []
+    # an empty commit has no patch: its place in the list still counts
+    commits = [ln[7:] for ln in log.stdout.decode(errors="replace").splitlines() if ln.startswith("commit ")]
+    patches = {f[1]: f[0] for f in (ln.split() for ln in ids.stdout.decode(errors="replace").splitlines()) if len(f) == 2}
+    return [patches.get(c, "empty") for c in commits]
+
+
 def _trace_branch(path, branch, sha, base, target=None):
     """Require ordinary commits back to a receipt, or completed rebases onto target history back to the PR tip."""
     import local_gates  # noqa: PLC0415
@@ -300,10 +320,9 @@ def _trace_branch(path, branch, sha, base, target=None):
                     or git(path, "merge-base", "--is-ancestor", onto, target) is None
                     or git(path, "merge-base", "--is-ancestor", onto, tip) is None):
                 return False
-            commits = ("log", "--topo-order", "--format=%at %ae %an")  # a rebase keeps each commit's authorship
-            before = git(path, *commits, f"{onto}..{previous}")
-            if not before or before != git(path, *commits, f"{onto}..{tip}"):
-                return False  # a rebase can finish even after dropping or swapping commits
+            before = _patch_ids(path, f"{onto}..{previous}")
+            if not before or before != _patch_ids(path, f"{onto}..{tip}"):
+                return False  # a rebase can finish after dropping, swapping or editing commits (or resolving a conflict)
             rebased = True
         elif not action.startswith("commit: ") or (git(path, "rev-parse", f"{tip}^") or "").strip() != previous:
             return False

@@ -2514,16 +2514,18 @@ def thread_line(d):
     return ", ".join(filter(None, [n["author"].get("login") or n["author"]["username"], where])) + (f': "{text}"' if text else "")
 
 
-def said(ws, mr):
+def said(ws, mr, publish=False):
     """What I wrote in the goal: the goal (and any old status line) minus the MR's own title, which
     "Merge !N: <title>" goals copy in. A title like "hold inbounds on ..." is never an instruction.
-    If the title was edited since, the old copy stays in, so it can still ask me (never merge by mistake)."""
+    If the title was edited since, the old copy stays in, so it can still ask me (never merge by mistake).
+    publish: a title with a parking or automation marker keeps the goal whole too (a push never hides your own)."""
     title = (mr.get("title") or "").strip()
     texts = list(dict.fromkeys(t for t in ((ws.get("comment", ""),) if ws.get("_goal_backfill") else
                                            (ws.get("goal", ""), ws.get("comment", ""))) if t))
     # An edited title can absorb an explicit hold from an older goal. Keep the
     # hold in that ambiguous case; a false hold is safer than an automatic merge.
-    if title and not re.search(r"(?:\(|[—–-]\s*)\s*(?:hold|do ?n[o'’]t merge)\b", title, re.I):
+    markers = "hold|parked|automation|do ?n[o'’]t merge" if publish else "hold|do ?n[o'’]t merge"  # publishing fails safe
+    if title and not re.search(rf"(?:\(|[—–-]\s*)\s*(?:{markers})\b", title, re.I):
         header = re.compile(rf"^((?:Merge|Review)\s+[#!]\d+:\s*){re.escape(title)}(?=[.!?]?(?:$|\n)|\s+\((?!until\b)|\s+[—–-]\s+)", re.I)
         texts = [header.sub(r"\1", t, count=1) for t in texts]
     return "\n".join(texts)
@@ -3129,26 +3131,46 @@ def _own_reflog(path, branch):
     return own
 
 
+CODEX_TOOL_ROW = re.compile(r"• (?:Ran|Explored|Edited|Read|Searched|Called|Waited|Added|Deleted|Updated Plan|Listed)\b")
+
+
+def _final_message(ag, visible):
+    """The rows of the agent's last message above its input box (visible[-1]), without the rows printed after it
+    (Claude's "· done" line; Codex's work time and quota notices). [] when the last thing shown isn't a message."""
+    rows = list(visible[:-1])
+    while rows and (not rows[-1].strip() or re.match(r"\s*(?:Worked for\b|⚠)", rows[-1])
+                    or (ag.get("type") == "claude" and " · done " in rows[-1])):
+        rows.pop()
+    if ag.get("type") == "codex":
+        start = max((i for i, x in enumerate(rows) if x.startswith("• ")), default=None)
+        return [] if start is None or CODEX_TOOL_ROW.match(rows[start]) else rows[start:]
+    out: list[str] = []
+    for line in reversed(rows):
+        out.insert(0, line.removeprefix("● "))
+        if not line.startswith("  "):
+            break  # the message's first row
+    return out
+
+
+def _asks_beyond(text):
+    return bool(REPLY_ASKS_RE.search(text) or DIRECTIVE_RE.search(text))
+
+
 def _completed_handoff(ws, visible):
     """A model can mistake a completed handoff to the builder for an interactive prompt."""
     ag, nxt, mr = ws["agent"], ws["next"], ws.get("mr") or {}
-    if (ag.get("type") == "codex" and len(visible) >= 3 and visible[-2].strip() == "Next: none"):
-        # The ADE keeps no transcript for Codex: read the rest of its turn, up to your last message, for another ask.
-        start = max((i for i, x in enumerate(visible[:-3]) if x.startswith("›")), default=-1) + 1
-        return (not REPLY_ASKS_RE.search(" ".join(x.strip() for x in visible[start:-3]))
-                and _full_send_push_question(ws, visible[-3].strip().removeprefix("• ")))
+    shown = ag.get("type") == "codex" or (ag.get("type") == "claude" and len(visible) >= 3 and " · done " in visible[-2])
+    msg = [x.strip().removeprefix("• ") for x in _final_message(ag, visible)] if shown else []
+    if ag.get("type") == "codex" and len(msg) >= 2 and msg[-1] == "Next: none":
+        # The ADE keeps no transcript for Codex: its last message on screen is the whole reply.
+        text = " ".join(x for x in msg[:-1] if x)
+        return push_only(text) and _full_send_push_question(ws, text)
     v, reply = mr.get("verify") or {}, (ag.get("said") or "").strip()
-    ends = {"claude": 2 if len(visible) >= 3 and " · done " in visible[-2] else 0, "codex": 1}.get(ag.get("type"), 0)
-    if not reply and ends:
+    marker = rf"Next: /goal Fix the verifier's defects on PR #{re.escape(str(mr.get('iid')))}\b"
+    nxt_row = next((x for x in reversed(msg) if x.startswith("Next:")), "")
+    if not reply and re.match(marker, nxt_row) and not _asks_beyond(" ".join(x for x in msg if x != nxt_row)):
         # The ADE can retire the final reply before a sibling finishes verification, and keeps none for Codex.
-        marker = rf"Next: /goal Fix the verifier's defects on PR #{re.escape(str(mr.get('iid')))}\b"
-        for line in reversed(visible[:-ends]):
-            if not line.startswith("  "):
-                break
-            if line.strip().startswith("Next:"):
-                if re.match(marker, line.strip()) and not any("?" in x for x in visible):
-                    reply = line.strip()
-                break
+        reply = nxt_row
     if (nxt.get("owner") != "agent" or nxt.get("step") != "verified" or ag.get("state") != "done"
             or ag.get("asking") or ag.get("shells") or ag.get("external") or "?" in reply
             or not reply.rsplit("\n", 1)[-1].startswith("Next: /goal Fix ")):
@@ -3158,19 +3180,28 @@ def _completed_handoff(ws, visible):
             and not v.get("stale") and bool(v.get("sha")) and v["sha"] == mr.get("sha") and fullsend.is_member(ws))
 
 
+# a statement before a push question can still hand the user a decision
+DIRECTIVE_RE = re.compile(r"\b(?:choose|decide|decision|pick|select|prefer|please|whether|need (?:you|your)|before I|"
+                          r"once you|when you|wait(?:ing)? (?:for|on) (?:you|your))\b", re.I)
 PUSH_ASK_RE = re.compile(r"(?P<lead>.*[.!:]\s+)?(?:Waiting for confirmation to proceed with the rebased history\.|"
                          r"(?:Should I|May I|Can I|Do you want me to|Would you like me to) push"
                          r"(?: (?:it|this|these commits|the commits|the changes|the branch|the rebased branch))?(?: now)?\?)", re.I | re.S)
+
+
+def push_only(question, said=""):
+    """The question, and the reply it ends, ask nothing but push approval (Full send gives that)."""
+    question = re.sub(r"\n\s*Next: none$", "", (question or "").strip()).strip()
+    ask = PUSH_ASK_RE.fullmatch(question)
+    rest = (said or "").removesuffix(question) + " " + (ask["lead"] or "" if ask else "")
+    return bool(ask) and not REPLY_ASKS_RE.search(rest) and not DIRECTIVE_RE.search(rest)
 
 
 def _full_send_push_question(ws, question):
     """A completed push-only question can yield to a gated publish turn. Never answer a live prompt."""
     ag = ws["agent"]
     said, question = (re.sub(r"\n\s*Next: none$", "", (x or "").strip()).strip() for x in (ag.get("said"), question))
-    ask = PUSH_ASK_RE.fullmatch(question)
-    if (not ask or ws["next"]["owner"] != "agent" or ag.get("state") != "done" or ag.get("asking")
-            or ag.get("shells") or ag.get("external")
-            or REPLY_ASKS_RE.search(said.removesuffix(question) + " " + (ask["lead"] or ""))):  # it asks something else too
+    if (not push_only(question, said) or ws["next"]["owner"] != "agent" or ag.get("state") != "done" or ag.get("asking")
+            or ag.get("shells") or ag.get("external")):  # it asks something else too
         return False
     import fullsend  # noqa: PLC0415
     import orchestrate  # noqa: PLC0415
@@ -3228,7 +3259,8 @@ def _last_rebase_choice(lines):
         elif line.startswith("  "):
             parts[-1] += " " + line.strip()
     if len(parts) >= 3 and parts[0].endswith("?"):
-        return ade_common.clean_prompt_str(" ".join(parts))[:4000]  # for display: a narrow pane's choices, whole
+        text = ade_common.clean_prompt_str(" ".join(parts))  # for display: a narrow pane's choices, whole
+        return text if len(text) <= 4000 else f"{text[:1000]} … {text[-2900:]}"  # the question and its choices, both ends
     return ""
 
 
@@ -3575,6 +3607,9 @@ def agent_overlay(ws, terminals):
     if ag["state"] == "waiting" and _waiting_agent(ws, state):
         return
     at_prompt = bool(seen and seen.get("idle_prompt") and not seen.get("ask"))
+    if push and seen and seen.get("ask"):
+        _wait_at_prompt(ws)  # a live prompt on its screen is the question now, not the reply it ended on
+        return
     if push and not at_prompt and state in (None, "finished", "waiting_for_user") and (seen or ag.get("terminal")):
         _hold_reply(ws, q)  # its screen shows something other than an empty input box: a prompt may be waiting there
         return

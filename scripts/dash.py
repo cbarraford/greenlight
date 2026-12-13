@@ -337,7 +337,7 @@ def _live_goal_guard(path, r, push=False):
     scanned_comment = ((r.get("comment") if "comment" in r else r.get("goal")) or "").strip()
     if live_goal:
         ws = {**r, "goal": live_goal, "comment": live_goal}
-        text = greenlight.said(ws, r.get("mr") or {}) if push else live_goal
+        text = greenlight.said(ws, r.get("mr") or {}, publish=True) if push else live_goal
         if greenlight.HOLD_RE.search(text) or greenlight.PARKED_RE.search(text) or greenlight.AUTOMATION_RE.search(text):
             return "workspace goal is held or parked"
         ws.pop("_intents", None)
@@ -2352,6 +2352,8 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
         prompt, err = _saved_prompt(row, name, kind, prompt, unattended)
         if err:
             return {"error": err}
+        if generation:
+            prompt += orchestrate._lost_question(row)  # a fix that may publish asks the unanswered question first
     card_key = row.get("card") or name
     if row and "Prior attempt failed" not in prompt and (not saved or _attempt_step(row, kind, saved)):  # never another stage's failures
         card = ws_state.load(card_key)
