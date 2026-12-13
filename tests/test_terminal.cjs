@@ -4348,6 +4348,53 @@ test("preview polling keeps Enter on the selected run and disclosure", async pag
   assert.equal((await message()).id, current.run.id);
 });
 
+test("preview fits narrow windows and a wide sidebar, and Enter on a run link keeps focus in the drawer", async page => {
+  await page.evaluate(() => newTab("/w/fix-login"));
+  await page.click("#pvbtn");
+  const drawer = page.locator("#preview");
+  const run = {id:"33333333", host:"test", target:"Chromium", action:"Verify routes", phase:"Finished", revision:"working",
+    revision_verified:false, platform:"web", result:true};
+  const state = {op:"preview", path:"/w/fix-login", platform:"web", run, history:[{...run, id:"33333334"}]};
+  const message = async () => JSON.parse((await posts(page, "tree")).filter(m => m.op === "preview").pop().text);
+  const reply = async (data = {}) => page.evaluate(o => term.tree(o), {...state, ...await message(), ...data});
+  await reply();
+  await drawer.getByText("Earlier runs").click();
+  const clipped = () => drawer.evaluate(box => [...box.querySelectorAll("button, summary")]
+    .filter(b => b.getBoundingClientRect().right > innerWidth + 0.5).map(b => b.textContent.trim()));
+  await page.setViewportSize({width: 700, height: 700});
+  const sdv = await page.locator("#sdv").boundingBox();
+  await page.mouse.move(sdv.x + sdv.width / 2, sdv.y + 100);
+  await page.mouse.down();
+  await page.mouse.move(600, sdv.y + 100, {steps: 5});
+  await page.mouse.up();
+  assert.ok((await page.locator("#side").boundingBox()).width >= 470, "the sidebar widened to its maximum");
+  assert.deepEqual(await clipped(), [], "a wide sidebar never pushes drawer controls off screen");
+  for (const width of [420, 480]) {
+    await page.setViewportSize({width, height: 700});
+    await page.evaluate(() => { $("side").style.width = "" });  // back to the default 264px sidebar
+    assert.deepEqual(await clipped(), [], `${width}px window: every drawer control stays on screen`);
+  }
+  await page.setViewportSize({width: 1200, height: 800});
+  assert.ok((await drawer.boundingBox()).width >= 300, "a roomy window keeps the drawer's own width");
+
+  // Run links sit flush with the run they belong to, and a web run names its dev server, not a build.
+  const indent = await drawer.locator(".pvb > b").evaluate(b => b.getBoundingClientRect().left - b.parentElement.querySelector(".pvl button").getBoundingClientRect().left);
+  assert.equal(Math.round(indent), 0, "View log lines up with the run title");
+  assert.match(await drawer.locator(".pvb").textContent(), /served pages may differ/);
+  assert.doesNotMatch(await drawer.locator(".pvb").textContent(), /running build/);
+
+  for (const label of ["View log", "View evidence"]) {
+    const link = drawer.locator(".pvb > .pvl").getByRole("button", {name: label});
+    await link.focus();
+    await page.keyboard.press("Enter");
+    const request = await message();
+    assert.equal(request.id, run.id);
+    assert.ok(await drawer.evaluate(e => e.contains(document.activeElement)), `${label}: focus waits in the drawer, not on <body>`);
+    await reply({detail_id: run.id, detail: "Output", report: label === "View evidence" ? "Report" : null});
+    assert.ok(await link.evaluate(e => e === document.activeElement), `${label}: focus returns to the link once the reply lands`);
+  }
+});
+
 test("preview scroll and history stay in their workspace", async page => {
   const body = page.locator("#preview .pvb");
   const open = name => page.locator("#tree .ws").filter({hasText:name}).first().click();

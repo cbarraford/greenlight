@@ -182,13 +182,13 @@ body.gl-hidden *,body.paused *,.ws[data-offscreen] svg[data-icon="working"]{anim
    Split: every pane gets a 24-tall header; the focused one is framed by a 1px accent ring, the rest dim ---- */
 #work{display:flex;flex:1;min-height:0;min-width:0}
 #stage{position:relative;flex:1;min-width:0;min-height:0;background:var(--term-bg)}
-#preview{display:flex;flex-direction:column;width:300px;min-width:240px;max-width:460px;flex-shrink:0;background:var(--surface);border-left:1px solid var(--hair);color:var(--fg);-webkit-user-select:none;user-select:none}
-#preview[hidden]{display:none}
+#preview{display:flex;flex-direction:column;flex:0 1 300px;min-width:0;max-width:460px;background:var(--surface);border-left:1px solid var(--hair);color:var(--fg);-webkit-user-select:none;user-select:none}
+#preview[hidden]{display:none} #preview:focus{outline:0} #preview:focus-visible{box-shadow:inset 0 0 0 1px var(--focus)}
 #preview .pvh{display:flex;align-items:center;gap:var(--ds-space-8);padding:var(--ds-space-8) var(--ds-space-12);border-bottom:1px solid var(--hair)}
 #preview .pvh b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:var(--ds-type-strong)}
-#preview .pva{display:flex;flex-wrap:wrap;gap:var(--ds-space-4);padding:var(--ds-space-8) var(--ds-space-12);border-bottom:1px solid var(--hair)}
-#preview .pva button{display:inline-flex;align-items:center;gap:var(--ds-space-4);height:var(--ds-layout-control-height-sm);padding:0 var(--ds-space-8);border:0;border-radius:var(--r-sm);background:var(--fill);color:var(--fg);font:var(--ds-type-label)}
-#preview .pva button:hover:not(:disabled){background:var(--fill-h)} #preview .pva button:disabled{opacity:.5}
+#preview :is(.pva,.pvl){display:flex;flex-wrap:wrap;gap:var(--ds-space-4)} #preview .pva{padding:var(--ds-space-8) var(--ds-space-12);border-bottom:1px solid var(--hair)}
+#preview :is(.pva,.pvl) button{display:inline-flex;align-items:center;gap:var(--ds-space-4);height:var(--ds-layout-control-height-sm);padding:0 var(--ds-space-8);border:0;border-radius:var(--r-sm);background:var(--fill);color:var(--fg);font:var(--ds-type-label)}
+#preview :is(.pva,.pvl) button:hover:not(:disabled){background:var(--fill-h)} #preview :is(.pva,.pvl) button:disabled{opacity:.5}
 #preview .pvb{flex:1;overflow-y:auto;overflow-wrap:anywhere;padding:var(--ds-space-12);display:flex;flex-direction:column;gap:var(--ds-space-12)}
 #preview pre{white-space:pre-wrap;margin:0;font:var(--ds-type-caption)}
 #preview .pvm{color:var(--dim);font:var(--ds-type-caption)}
@@ -917,7 +917,7 @@ const GLDiff = (() => {
 <button id="jump" type="button"><span>Jump to…</span><kbd>⌘J</kbd></button>
 <div id="tree" role="tree"></div><div id="sfoot" role="group" aria-label="Workspaces by state"></div></nav><div id="lnk" role="toolbar" aria-label="Link" hidden><span id="lnkDest"></span><button type="button" id="lnkOpen">Open ↗</button><button type="button" id="lnkCopy">Copy</button></div><div id="sdv" role="separator" aria-orientation="vertical"></div>
 <div id="main"><div id="bar"><div id="tabs" role="tablist"></div><div class="tools" id="tools"></div></div>
-<div id="work"><div id="stage"><div id="drop" aria-hidden="true"></div><div id="find" role="search" hidden><input id="fq" placeholder="Find" aria-label="Find" spellcheck="false" autocomplete="off"><span id="fn"></span><button type="button" id="fhist" title="Search full tmux history  ⌥↵" aria-label="Search full tmux history">History</button><button type="button" id="fprev" title="Newer  ⇧↵" aria-label="Newer match">↑</button><button type="button" id="fnext" title="Older  ↵" aria-label="Older match">↓</button><button type="button" id="fx" title="Close  esc" aria-label="Close find">✕</button></div><div id="fres" role="region" aria-label="History matches" hidden></div><div id="cmode" role="status" hidden><b>Copy</b><span>hjkl move · v/V select · y yank · / find · Esc exit</span></div></div><aside id="preview" aria-label="App preview" hidden></aside></div><div id="bfoot" role="contentinfo" aria-label="Status"></div></div>
+<div id="work"><div id="stage"><div id="drop" aria-hidden="true"></div><div id="find" role="search" hidden><input id="fq" placeholder="Find" aria-label="Find" spellcheck="false" autocomplete="off"><span id="fn"></span><button type="button" id="fhist" title="Search full tmux history  ⌥↵" aria-label="Search full tmux history">History</button><button type="button" id="fprev" title="Newer  ⇧↵" aria-label="Newer match">↑</button><button type="button" id="fnext" title="Older  ↵" aria-label="Older match">↓</button><button type="button" id="fx" title="Close  esc" aria-label="Close find">✕</button></div><div id="fres" role="region" aria-label="History matches" hidden></div><div id="cmode" role="status" hidden><b>Copy</b><span>hjkl move · v/V select · y yank · / find · Esc exit</span></div></div><aside id="preview" aria-label="App preview" tabindex="-1" hidden></aside></div><div id="bfoot" role="contentinfo" aria-label="Status"></div></div>
 <div id="adopt" role="dialog" aria-label="Adopt this repo's colors" hidden></div><div id="resolving" role="status" hidden><span class="tx"><b>Looking for workspace…</b><small></small></span><button type="button">Cancel</button></div><div id="toast" role="status" hidden><span class="tx"><b></b><small></small></span><button type="button">Undo</button></div><div id="card" role="dialog" hidden></div><div id="menu" role="menu" hidden></div><div id="dlg" hidden></div>
 <div id="pal" hidden><div class="pbox" role="dialog" aria-label="Jump"><div class="hd"><span id="pmode" class="mode" hidden>Actions</span><input id="pq" aria-label="Jump to" role="combobox" aria-controls="pres" aria-expanded="true" autocomplete="off" spellcheck="false"><div id="pscope" class="scope" role="tablist" aria-label="Scope"></div><span id="phint" class="hint" hidden>⌫ back to Jump</span></div><div class="bd"><div id="pres" role="listbox" aria-label="Results"></div><div id="pv"></div></div><div id="pft" class="ft"></div></div></div>
 <script>
@@ -3020,7 +3020,7 @@ document.documentElement.addEventListener("mouseleave", () => { hoverRow = null;
 // right side: split the focused pane + app preview drawer (⌘⇧I)
 let pvTimer, pvRequest = 0;
 const pvKnown = new Map();
-let pvOpen = false, pvData = null, pvBusy = false, pvDirty = false;
+let pvOpen = false, pvData = null, pvBusy = false, pvDirty = false, pvFocusWant = "";
 const pvBtn = iconBtn("", ico("window", 16), "App preview  ⌘⇧I", () => togglePreview(), "App preview");
 pvBtn.id = "pvbtn";
 $("tools").append(pvBtn, iconBtn("", I.splitR(18), "Split right  ⌘D", () => cur && split(cur.focus, false), "Split right"), iconBtn("", I.splitD(18), "Split down  ⌘⇧D", () => cur && split(cur.focus, true), "Split down"));
@@ -3061,7 +3061,9 @@ function renderPreview(o){
   if (o.run) pvKnown.set(o.path, {...o, detail:null, report:null, shots:[]});
   const box = $("preview"); if (!pvOpen) return;
   // Repeated labels in history must never redirect Enter to another run.
-  const focus = sameWorkspace && box.contains(document.activeElement) && document.activeElement.dataset.pvFocus;
+  // A control disabled while busy parks focus on the drawer and gets it back once the reply lands.
+  const focus = sameWorkspace && box.contains(document.activeElement) && (document.activeElement.dataset.pvFocus || pvFocusWant);
+  pvFocusWant = "";
   let restore;
   function keyed(control, action, id = ""){
     control.dataset.pvFocus = JSON.stringify([action, id]);
@@ -3105,9 +3107,10 @@ function renderPreview(o){
     const revision = run.revision === "working" ? "Dirty or unversioned" : run.revision.slice(0, 12);
     parent.append(el("b", "", esc(run.action + " · " + run.phase)),
       el("div", "pvm", esc([run.host, run.target, revision, "#" + run.id.slice(0, 8)].join(" · "))));
-    if (run.revision_verified === false) parent.append(el("div", "pvm", "Workspace revision shown · running build unconfirmed"));
+    if (run.revision_verified === false) parent.append(el("div", "pvm", run.platform === "web"
+      ? "Workspace revision shown · served pages may differ" : "Workspace revision shown · running build unconfirmed"));
     if (run.error) parent.append(el("div", "pve", esc(run.error)));
-    const links = el("div", "pva");
+    const links = el("div", "pvl");
     for (const action of run.result ? ["log", "result"] : ["log"]) {
       const link = el("button", "", action === "log" ? "View log" : "View evidence");
       link.disabled = pvBusy || o.unknown;
@@ -3162,6 +3165,9 @@ function renderPreview(o){
     const history = restore.matches("button") && restore.closest(".pvhistory");
     if (history) history.open = true;
     restore.focus({preventScroll:true});
+  } else if (restore) {
+    if (pvBusy) pvFocusWant = focus;  // only a request in flight gives it back; a run that later ends doesn't
+    box.focus({preventScroll:true});
   }
   if (sameWorkspace && (!o.detail || o.action === "status")) bd.scrollTop = scroll;
 }
