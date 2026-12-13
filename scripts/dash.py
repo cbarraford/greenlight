@@ -2318,6 +2318,8 @@ def _check_saved_fix(row, w):
         return "Answer the pending decision before starting a Full send fix."
     if orchestrate.target_unconfirmed(row):
         return "Confirm the request's new target branch before starting a Full send fix."
+    if orchestrate.peer_left_push(row, state_io.read_json(greenlight.STATE / "last.json", {}).get("rows") or []):
+        return "Another workspace has your decision about this request. Answer it there first."
     try:
         if orchestrate.current_mr_state(row) != orchestrate.scanned_mr_state(row):
             return "The request changed. Refresh before starting a fix."

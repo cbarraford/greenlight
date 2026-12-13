@@ -470,3 +470,18 @@ def test_a_codex_approval_keeps_its_wrapped_label_and_no_footer():
         ("1", "Yes, proceed (y)", ""),
         ("2", "Yes, and don't ask again for commands that start with `curl -sI https:// example.com` (p)", ""),  # no rule: its width is its longest line
         ("3", "No, and tell Codex what to do differently (esc)", "")]
+
+
+def test_a_picker_question_from_the_transcript_is_kept_for_the_next_worker():
+    """The screen classifier can read a Claude picker without a structured ask: the transcript's question still stands, so it
+    holds the step and Full send publication (orchestrate.open_question) after the session ends."""
+    import orchestrate  # noqa: PLC0415
+    ask = {"agent": "claude", "kind": "question", "text": "Which colour theme should the demo page use?", "cmd": ""}
+    ws = {"id": "wt-picker", "agent": {"state": "waiting", "type": "claude", "pane_key": "t:l", "asking": dict(ask), "last": ""},
+          "next": {"step": "ci_green", "owner": "agent", "action": "fix ci"}}
+    terms = {"wt-picker": [{"tabId": "t", "leafId": "l", "handle": "%9", "agentIdentity": "claude", "lastOutputAt": 1}]}
+    with mock.patch.object(greenlight, "orca", return_value={"terminal": {"tail": "\n".join(ASK)}}), \
+            mock.patch.object(ade_common, "agent_state", return_value={"state": "finished", "prob": .5, "provider": "regex"}):
+        greenlight.agent_overlay(ws, terms)
+    assert ws["agent"]["asking"] == ask and ws["next"]["owner"] == "me"
+    assert orchestrate.open_question({"id": "wt-picker"}) == ask["text"]

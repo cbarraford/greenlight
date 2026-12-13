@@ -3166,22 +3166,27 @@ def _completed_handoff(ws, visible):
     """A model can mistake a completed handoff to the builder for an interactive prompt."""
     ag, nxt, mr = ws["agent"], ws["next"], ws.get("mr") or {}
     shown = ag.get("type") == "codex" or (ag.get("type") == "claude" and len(visible) >= 3 and " · done " in visible[-2])
-    msg = [x.strip().removeprefix("• ") for x in _final_message(ag, visible)] if shown else []
+    raw = _final_message(ag, visible) if shown else []
+    msg = [x.strip().removeprefix("• ") for x in raw]
     if ag.get("type") == "codex" and len(msg) >= 2 and msg[-1] == "Next: none":
         # The ADE keeps no transcript for Codex: its last message on screen is the whole reply.
         text = " ".join(x for x in msg[:-1] if x)
         return push_only(text) and _full_send_push_question(ws, text)
     v, reply = mr.get("verify") or {}, (ag.get("said") or "").strip()
     marker = rf"Next: /goal Fix the verifier's defects on PR #{re.escape(str(mr.get('iid')))}\b"
-    nxt_row = next((x for x in reversed(msg) if x.startswith("Next:")), "")
-    # a report names its defects in any words; a question or an imperative sentence asks you something
-    report = " ".join(x for x in msg if x != nxt_row)  # the handoff line itself names the fix, not a question
-    if not reply and re.match(marker, nxt_row) and not any("?" in x for x in msg) and not DIRECTIVE_RE.search(report):
+    at = next((i for i in range(len(msg) - 1, -1, -1) if msg[i].startswith("Next:")), len(msg))
+    # a narrow pane wraps the handoff line onto indented rows of its own (a later reply starts with its own bullet)
+    end = next((i for i in range(at + 1, len(msg)) if not raw[i][:1].isspace() or raw[i].lstrip().startswith("•")), len(msg))
+    nxt_row = " ".join(msg[at:end])
+    if not reply and nxt_row and not any("?" in x for x in msg):
         # The ADE can retire the final reply before a sibling finishes verification, and keeps none for Codex.
-        reply = nxt_row
+        reply = "\n".join([*msg[:at], nxt_row, *msg[end:]])
+    lines = [x.strip() for x in reply.split("\n") if x.strip()]
+    # a report names its defects in any words; a question or an imperative sentence asks you something. The handoff
+    # line itself names the fix, not a question, and must name this PR, from a transcript or the screen alike
     if (nxt.get("owner") != "agent" or nxt.get("step") != "verified" or ag.get("state") != "done"
             or ag.get("asking") or ag.get("shells") or ag.get("external") or "?" in reply
-            or not reply.rsplit("\n", 1)[-1].startswith("Next: /goal Fix ")):
+            or not lines or not re.match(marker, lines[-1]) or DIRECTIVE_RE.search(" ".join(lines[:-1]))):
         return False
     import fullsend  # noqa: PLC0415
     return (mr.get("role") == "author" and v.get("phase") == "fix" and v.get("verdict") == "fail"
@@ -3308,7 +3313,8 @@ def screen(ws, terminals):
             (prompt == "┃" and agent_type == "opencode") or
             (inner[:1] in "❯›>" and not ade_common.OPTION_RE.match(inner) and not ade_common.draft(shown)))
         if (seen["state"] == "waiting_for_user" and not seen.get("ask") and idle_prompt
-                and prompt in ("❯", "›") and _completed_handoff(ws, visible)):
+                and (prompt in ("❯", "›") or inner[:1] in "❯›" and ade_common.PLACEHOLDER_RE.match(inner[1:].strip()))
+                and _completed_handoff(ws, visible)):  # an empty box, or Codex's placeholder in it
             seen["state"] = "finished"
         seen["idle_prompt"] = bool(idle_prompt)
         if len(visible) >= 2:
@@ -3321,7 +3327,8 @@ def screen(ws, terminals):
                    terms[0].get("handle") or "", model=ws["agent"].get("model"))
     if seen.get("ask"):
         ws["agent"]["asking"] = seen["ask"]
-    else:
+    elif not (ws["agent"].get("state") == "waiting" and (ws["agent"].get("asking") or {}).get("kind") == "question"):
+        # a waiting agent's own question from its transcript (claude_ask) stands though the screen reads no prompt
         ws["agent"].pop("asking", None)
     return seen
 
@@ -3371,7 +3378,7 @@ def asked():
     return d if isinstance(d, dict) else {}
 
 
-def remember_ask(ws_id, text):
+def remember_ask(ws_id, text, created=None):
     """Keep what an agent asked you (text; None: forget it) past its session: a dispatch after the session ended (a
     crash, a kill) carries the question in its brief (orchestrate.brief), so it's asked again, not silently dropped."""
     if not ws_id or (text is not None and not text.strip()):
@@ -3380,12 +3387,30 @@ def remember_ask(ws_id, text):
     with (STATE / "asked.lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         cur = asked()
-        if (text is None and ws_id not in cur) or (text is not None and (cur.get(ws_id) or {}).get("q") == text[:600]):
+        # the same question again: from a session started since (a replacement asking it anew), it's that one's now
+        if (text is None and ws_id not in cur) or (text is not None and (cur.get(ws_id) or {}).get("q") == text[:600]
+                                                   and not (created and created > (int(cur[ws_id].get("ts") or 0) + 1) * 1000)):
             return
-        cur.pop(ws_id, None) if text is None else cur.update({ws_id: {"q": text[:600], "ts": int(time.time())}})
+        # asked no earlier than its session started (clocks: the pane's start can lead this host's by a moment)
+        ts = max(int(time.time()), -(-int(created) // 1000) if isinstance(created, (int, float)) else 0)
+        cur.pop(ws_id, None) if text is None else cur.update({ws_id: {"q": text[:600], "ts": ts}})
         tmp = STATE / f"asked.json.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
         tmp.write_text(json.dumps(cur, indent=1))
         os.replace(tmp, STATE / "asked.json")
+
+
+def _born(ag):
+    """remember_ask's `created` for this agent's session, when the scan knows its start."""
+    return (ag["created"],) if isinstance(ag.get("created"), (int, float)) else ()
+
+
+def _forget_ask(ws):
+    """The agent that asked went on (it works, or finished a turn): its question was answered. A session started after the
+    question (a replacement, which got it in its brief) proves nothing by starting or stopping: it asks again or it stays."""
+    rec, created = asked().get(ws.get("id")) or {}, (ws.get("agent") or {}).get("created")
+    if rec and isinstance(created, (int, float)) and created > (int(rec.get("ts") or 0) + 1) * 1000:
+        return
+    remember_ask(ws.get("id"), None)
 
 
 REPLY_ASKS_RE = re.compile(r"\?|\b(?:tell me|let me know|your call|you decide|up to you|should I|shall I|do you want|want me to|"
@@ -3482,7 +3507,7 @@ def _waiting_agent(ws, state):
     nxt, ag = ws["next"], ws["agent"]
     if state == "working":
         ag["state"] = "working"
-        remember_ask(ws.get("id"), None)
+        _forget_ask(ws)
         if nxt["owner"] in ("agent", "greenlight"):
             nxt["owner"] = "working"
     elif state == "unsent_draft":
@@ -3492,12 +3517,12 @@ def _waiting_agent(ws, state):
     elif state in ("finished", "rate_limited") and nxt["owner"] == "agent":
         if state == "finished":
             ag["state"] = "done"
-            remember_ask(ws.get("id"), None)
+            _forget_ask(ws)
         return False
     else:
         where = f" in {ag['terminal']}" if ag.get("terminal") else ""
         nxt.update(owner="me", action=waiting_action(ag, where) if ag.get("asking") else f"agent is waiting on you: {ag['last'][:200]}")
-        remember_ask(ws.get("id"), prompt_text(ag))  # last may be a final reply
+        remember_ask(ws.get("id"), prompt_text(ag), *_born(ag))  # last may be a final reply
     return True
 
 
@@ -3509,7 +3534,7 @@ def _wait_at_prompt(ws):
         import fullsend  # noqa: PLC0415
         if fullsend.is_member(ws) and fullsend.relation(ws) == "diverged":
             ws["next"]["action"] += " · Local and remote histories have diverged. Review both before publishing."
-    remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "")
+    remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "", *_born(ag))
 
 
 def _interruption_action(ag, state):
@@ -3537,7 +3562,7 @@ def _mechanical_step(ws, state, idle):
         ag["state"] = "waiting" if state == "waiting_for_user" else "done"
         nxt.update(owner="me", action=_interruption_action(ag, state))
         if state == "waiting_for_user":
-            remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "")
+            remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "", *_born(ag))
     elif not idle:
         nxt["owner"] = "working"
 
@@ -3566,10 +3591,10 @@ def _dispatch_step(ws, state, idle, at_prompt=False):
         return
     h = ag["terminal"]
     if state == "finished":
-        remember_ask(ws.get("id"), None)  # idle at its prompt: whatever it asked was answered
+        _forget_ask(ws)  # idle at its prompt: whatever it asked was answered
     elif state == "working":
         ag["state"] = nxt["owner"] = "working"  # the ADE said done (a turn ended on running background shells): its card shows
-        remember_ask(ws.get("id"), None)  # an agent works here again: whatever it asked is answered or carried over
+        _forget_ask(ws)  # an agent works here again: whatever it asked is answered or carried over
     elif state == "logged_out":
         nxt.update(owner="me", action=f"agent logged out: /login in {h}, then greenlight re-dispatches")
     elif state == "rate_limited":
@@ -3598,7 +3623,7 @@ def _hold_reply(ws, q):
     ws["next"].update(owner="me", action=waiting_action(ag))
     import orchestrate  # noqa: PLC0415
     if not (push_only(q) and orchestrate.open_question(ws)):  # a push ask never replaces a real question saved earlier
-        remember_ask(ws.get("id"), prompt_text(ag))
+        remember_ask(ws.get("id"), prompt_text(ag), *_born(ag))
 
 
 def agent_overlay(ws, terminals):
@@ -3610,7 +3635,7 @@ def agent_overlay(ws, terminals):
         _hold_reply(ws, q)
         return
     if ag.get("state") == "done":  # it finished a turn after asking (a prompt is "waiting"): the answer came
-        remember_ask(ws.get("id"), None)
+        _forget_ask(ws)
     if ag.get("external") and nxt["owner"] in ("agent", "greenlight"):
         _external_agent(nxt, ag)
         return
@@ -4138,6 +4163,7 @@ def workspace_row(w, branch, forge, project, backfills):
                   **({"external": True, "since": ext.get("stateStartedAt"), "ext_type": canonical_agent(ext.get("agentType"))}
                      if (ext := next((a for a in w.get("agents") or [] if a.get("external")), None)) else {}),
                   "pane_key": ag.get("paneKey"),
+                  **({"created": ag["createdAt"]} if isinstance(ag.get("createdAt"), int) else {}),  # its session's start (ms)
                   "last": (ag.get("lastAssistantMessage") or ag.get("said") or "")[-400:],
                   **({"said": ag["said"][-3000:]} if ag.get("said") else {}),  # the native engine's last reply, for reply_ask
                   **({"asking": ag["asking"]} if isinstance(ag.get("asking"), dict) else {}),  # the prompt it's stopped on
