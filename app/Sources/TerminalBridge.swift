@@ -2,6 +2,11 @@ import AppKit
 import Foundation
 import WebKit
 
+// Only status may supersede another preview read. Navigation must leave mutations alone.
+func cancelableTreeRead(_ op: String, previewAction: String?) -> Bool {
+    op == "info" || op == "diff" || (op == "preview" && previewAction == "status")
+}
+
 extension App {
     func termMessage(_ b: [String: Any], from web: WKWebView?) {
         Diag.enter("term:" + (b["cmd"] as? String ?? "none")); defer { Diag.leave() }  // a hang's op: the token filter drops a bad cmd
@@ -141,7 +146,10 @@ extension App {
         case "tree":  // the sidebar's workspace menu: dash.py tree info|rm|goal|cfg|merge|new|diff|feedback|hold <path>, answered with term.tree(json)
             guard let op = b["op"] as? String, sidebarOps.contains(op), (b["text"] as? String)?.count ?? 0 <= 20000, let path = b["path"] as? String,
                   isValidPosixPath(path) else { return }
-            let isReadOnly = op == "info" || op == "diff" || op == "preview"
+            let preview = op == "preview" ? ((b["text"] as? String)?.data(using: .utf8)).flatMap {
+                try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+            } : nil
+            let isReadOnly = cancelableTreeRead(op, previewAction: preview?["action"] as? String)
             let rpcKey = "term-tree:\(wid):\(op):\(path)"
             let token = isReadOnly ? beginCancelableRPC(rpcKey) : 0
             var out = ""
@@ -152,9 +160,11 @@ extension App {
                     self?.finishCancelableRPC(rpcKey, token: token)
                     guard self?.isCurrentRPC(rpcKey, token: token) ?? true else { return }
                 }
-                let js = safeJSONPayload(out, fallback: ["op": op, "path": path, "error": noAnswer(h, code)])
+                var fallback: [String: Any] = ["op": op, "path": path, "error": noAnswer(h, code)]
+                if let request = preview?["request"] as? Int { fallback["request"] = request }
+                let js = safeJSONPayload(out, fallback: fallback)
                 web?.callJSRawJSON("window.term && term.tree", js)
-                if !isReadOnly { self?.wantTrees(.action, only: treesSide(of: h)) }
+                if !isReadOnly && op != "preview" { self?.wantTrees(.action, only: treesSide(of: h)) }
                 if let what = actedVerb[op], let c = self?.greenlight { c.acted(op == "new" ? c.made(out) ?? c.wsName(path: path) : c.wsName(path: path), what, code, out) }
             })
             if isReadOnly { trackCancelableRPC(rpcKey, token: token, proc: proc) }

@@ -1345,3 +1345,71 @@ def test_codex_usage_reminder_is_a_model_choice_not_exhausted_quota():
     assert "gpt-6-luna" in action and "keep the current model" in action and "%4" in action
     assert ade_common.prompt_ask(lines + ["› "]) is None
     assert ade_common.prompt_ask([*lines[:3], "1. Unrelated list", "2. Done"]) is None
+
+
+# A finished agy verifier's screen, rebuilt from the live one (2026-12-13): a long report, an empty ">" box, and agy's
+# status bar, whose "tok/s" meter made the model read the whole screen as working (0.9) while the patterns read finished.
+AGY_BAR = "[Gemini 4 Neon ⚡high] ███░░░░░░░ 32% | 🖥 devbox | 📁 widgets (widgets) | ✏️  +0 -0 | 🚀 136.3 tok/s"
+AGY_REPORT = ["● Ran 4 commands (git status ×2 · python3 check.py: failed) (ctrl+o to expand)", "", "  Grade & verdict", "",
+              "  • Verdict: pass (recorded via greenlight.py verify for acme/widgets#7).",
+              *[f"      • check {i}: waiting for run {i} finished, cancel then retry started cleanly" for i in range(40)],
+              "", "  Could not prove", "", "  • None on touched surfaces.", "", RULE, ">", RULE, AGY_BAR]
+
+
+def _said(choice, p=0.9):
+    return {"choice": choice, "confidence": p, "probs": {choice: p}, "provider": "haiku"}
+
+
+def test_model_cannot_impose_working_on_an_idle_box():
+    """An empty input box at the bottom with no spinner above it is a finished turn, whatever the model reads into the
+    history: Claude's live shells (bg_shells), a spinner, a prompt or a draft still read as they do."""
+    codex_idle = ["• Checked the change end to end.", "", "  Worked for 8m 19s • 2:10 AM", "", "› ", "  ? for shortcuts"]
+    for agent, screen in (("agy", AGY_REPORT), ("claude", CLAUDE_IDLE), ("codex", codex_idle)):
+        assert ade_common.screen_state(screen)["state"] == "finished", (agent, ade_common.screen_state(screen))
+        with mock.patch("decide.choice", return_value=_said("working")):
+            assert ade_common.agent_state(screen, agent)["state"] == "finished", agent
+        with mock.patch("decide.choice", return_value=_said("waiting_for_user")):  # its other reads still count
+            assert ade_common.agent_state(screen, agent)["state"] == "waiting_for_user", agent
+    # agy's background-task tray over the box: work the model may see
+    with mock.patch("decide.choice", return_value=_said("working")):
+        assert ade_common.agent_state([*AGY_REPORT[:-4], "● [00:01:23] pytest -q", *AGY_REPORT[-4:]], "agy")["state"] == "working"
+    # off an idle box (the report runs to the bottom row), the model may still say working
+    with mock.patch("decide.choice", return_value=_said("working")):
+        assert ade_common.agent_state(AGY_REPORT[:-4], "agy")["state"] == "working"
+    # a spinner over the box is no idle box: the patterns read it (or, under a wrapped tray row, the model still may)
+    tray = ["● [00:01:23] uv run pytest tests/test_ade_common.py tests/test_greenl", "ight.py -q"]
+    for under in ([], tray):
+        spin = AGY_REPORT[:-4] + ["  ⣾  Running command...", *under, RULE, ">", RULE, AGY_BAR]
+        assert "idle" not in ade_common.screen_state(spin)
+        with mock.patch("decide.choice", return_value=_said("working")):
+            assert ade_common.agent_state(spin, "agy")["state"] == "working"
+
+
+def _verifier_overlay(lines, model, verify_ts=2000, sha="abc", agent_state="done"):
+    ws = {"id": "w", "agent": {"state": agent_state, "type": "agy", "pane_key": "basement:%7", "last": "", "created": 1_000_000},
+          "mr": {"sha": "abc", "verify": {"verdict": "pass", "sha": sha, "stale": sha != "abc", "ts": verify_ts}},
+          "next": {"step": "ready", "owner": "greenlight", "action": "mark ready for review"}}
+    terms = {"w": [{"tabId": "basement", "leafId": "%7", "handle": "%7", "agentIdentity": "agy", "lastOutputAt": 1}]}
+    with mock.patch.object(greenlight, "orca", return_value={"terminal": {"tail": lines}}), \
+         mock.patch("decide.choice", return_value=_said(model)):
+        greenlight.agent_overlay(ws, terms)
+    return ws
+
+
+def test_finished_verifier_does_not_hold_mark_ready():
+    """#567: the agy verifier recorded pass for the head and stopped at its empty box; the model's "working" held mark-ready."""
+    assert _verifier_overlay(AGY_REPORT, "working")["next"]["owner"] == "greenlight"
+    # a verdict recorded for this head in this agent's session: a model-only "working" doesn't hold the step
+    report = AGY_REPORT[:-4]
+    ws = _verifier_overlay(report, "working")
+    assert ws["next"]["owner"] == "greenlight" and ws["agent"]["state"] == "done", ws
+    assert _verifier_overlay(report, "working", sha="old")["next"]["owner"] == "working"  # a verdict for another head
+    assert _verifier_overlay(report, "working", verify_ts=999)["next"]["owner"] == "working"  # from before this session
+    # a spinner still holds it, verdict or not: one the patterns read, and one under a wrapped tray row only the model
+    # reads; so does a permission prompt
+    tray = ["● [00:01:23] uv run pytest tests/test_ade_common.py tests/test_greenl", "ight.py -q"]
+    for under in ([], tray):
+        spin = [*report, "  ⣾  Running command...", *under, RULE, ">", RULE, AGY_BAR]
+        assert _verifier_overlay(spin, "working")["next"]["owner"] == "working", under
+    perm = [*report, *AGY_RUN[1:]]
+    assert _verifier_overlay(perm, "finished")["next"]["owner"] == "me"

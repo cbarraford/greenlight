@@ -866,7 +866,10 @@ def screen_state(lines, _ask_checked=False):
         label = "stuck_looping"
     else:
         label = "finished"
-    return _state_result(label, HEURISTIC_P if label != "finished" else 0.5)
+    out = _state_result(label, HEURISTIC_P if label != "finished" else 0.5)
+    if label == "finished" and idle and not spinner_above(ls) and not any(TRAY_RE.match(x) for x in nonblank[max(0, prompt - 4):prompt]):
+        out["idle"] = True  # an empty input box at the bottom, no spinner or agy task tray over it: the turn is over (agent_state)
+    return out
 
 
 BG_SHELLS_MAX_H = 2  # ponytail: a server an agent left running reads as work this long after its shells were first seen,
@@ -942,7 +945,9 @@ def agent_state(lines, agent=""):
     h = screen_state(ls)
     if ls and h["state"] not in ("unsent_draft", "waiting_for_user", "working", "logged_out", "rate_limited", "stuck_looping"):  # observable gates cannot be released by a model
         r = decide.choice("\n".join(ls), QUESTION, STATES, context=f"The agent is {agent}." if agent else "")
-        invented = r["choice"] == "unsent_draft" and not draft(ls)  # nor imposed: a draft the box doesn't show (a dim hint) parks no one
+        invented = (r["choice"] == "unsent_draft" and not draft(ls)  # nor imposed: a draft the box doesn't show (a dim hint) parks no one
+                    # nor work on an idle box: agy's status bar row ("… 🚀 136.3 tok/s") read as working (#567)
+                    or r["choice"] == "working" and h.get("idle"))
         if r["provider"] != "local" and r["confidence"] >= 0.7 and not invented:
             h = {"state": r["choice"], "prob": r["confidence"], "probs": r["probs"], "provider": r["provider"]}
     # its turn ended, its background shells didn't: still at it. After the model, so a question it ended on reaches you
