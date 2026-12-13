@@ -704,8 +704,9 @@ class FakeAgy:
         s = _agy_multi(self.marks, self.cursor) if self.screens[0] == "multi" else self.screens[0]
         if not self.writing:
             return s
-        return [*(("> " if "Write-in" in x else "  ") + x[2:] if ade_common.AGY_OPTION_RE.fullmatch(x) else x for x in s[:-2]),
-                "  Your answer:", f"  {self.box}", "  enter Submit · esc Back", AGY_BAR]
+        foot = max(i for i, x in enumerate(s) if ade_common.AGY_FOOT_RE.match(x))  # a live capture may end at its footer
+        return [*(("> " if "Write-in" in x else "  ") + x[2:] if ade_common.AGY_OPTION_RE.fullmatch(x) else x for x in s[:foot]),
+                "  Your answer:", f"  {self.box}", "  enter Submit · esc Back", *s[foot + 1:]]
 
     def next(self, value):
         self.got.append(value)
@@ -937,3 +938,50 @@ def test_agy_multi_select_flag_reaches_the_sheet(tmp_path):
     f.write_text(json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "ask_question", "args": {"questions": [
         {"question": "Which checks?", "options": ["Lint"], "is_multi_select": True}, {"question": "Which shape?", "options": ["Round"]}]}}]}) + "\n")
     assert [q.get("multiSelect") for q in dash._agy_pending_questions(f)] == [True, None]
+
+
+# Antigravity 1.5.30's picker as the live drive captured it at 7cf10efb (read as "done" then; ask came back empty)
+AGY_LIVE = ["Question 1/1: Which log level should it use?", "> 1. Debug", "  2. Warning", "  3. Write-in...",
+            "  ↑/↓ Navigate · enter Select · esc Skip"]
+
+
+def test_agy_live_picker_is_waiting_and_answered_inside_it(gl_home, monkeypatch):
+    assert ade_common.screen_state(AGY_LIVE)["state"] == "waiting_for_user"
+    assert ade_basement.state("◈ repo", AGY_LIVE) == "waiting"
+    for state in ("waiting", "done"):
+        for reply, pick, sent, recorded in (("1", True, ["1"], "Debug"), ("Warning", False, ["3", "Warning"], "Warning")):
+            fake, decisions = _agy(monkeypatch, gl_home, AGY_LIVE, state=state)
+            sheet = dash.ask_user("demo")
+            assert sheet["question"] == "Which log level should it use?"
+            assert [(o["key"], o["label"]) for o in sheet["options"]] == [("1", "Debug"), ("2", "Warning")]
+            res = dash.answer("demo", reply, pick=pick)
+            assert res.get("ok"), res
+            assert fake.sent == sent and fake.got == [sent[-1]]  # words go into Write-in, never past the open picker
+            assert decisions.load()[-1]["answer"] == recorded
+
+
+def test_codex_80_column_labels_reach_the_sheet_and_the_record(gl_home, monkeypatch):
+    import decisions
+    monkeypatch.setattr(decisions, "STATE", gl_home)
+    monkeypatch.setenv("CODEX_HOME", str(gl_home))
+    root = gl_home / "sessions/2026/01/01"
+    root.mkdir(parents=True)
+    opts = [{"label": "Retry with backoff (Recommended)",
+             "description": "Handles brief outages on its own, but a long outage delays the report by up to an hour."},
+            {"label": "Fail fast", "description": "You see the failure right away, but every network blip needs a manual rerun."}]
+    q = {"question": "How should the sync job handle a failed upload?", "options": opts}
+    meta = {"cwd": str(gl_home), "source": "cli", "id": "mine"}
+    call = {"type": "function_call", "name": "request_user_input", "call_id": "c", "arguments": json.dumps({"questions": [q]})}
+    (root / "rollout-mine.jsonl").write_text("".join(json.dumps({"type": ty, "payload": data}) + "\n"
+                                                    for ty, data in [("session_meta", meta), ("response_item", call)]))
+    ag = {"agentType": "codex", "sessionId": "mine", "state": "waiting"}
+    term = ({"path": str(gl_home)}, ag, "%1", {"tail": CODEX_80, "draft": ade_common.draft(CODEX_80)})
+    with mock.patch.object(dash, "waiting_term", return_value=term), mock.patch.object(greenlight, "orca"):
+        sheet = dash.ask_user("demo")
+        assert [o["label"] for o in sheet["options"]] == ["Retry with backoff (Recommended)", "Fail fast", "None of the above"]
+        assert sheet["options"][1]["detail"] == opts[1]["description"]  # three rows of description, none in the label
+        for key, label, choice in (("2", "Fail fast", 1), ("3", "None of the above", 2)):  # three rows, then two
+            assert dash.answer("demo", key, pick=True)["ok"]
+            rec = decisions.load()[-1]
+            assert (rec["answer"], rec["choice"]) == (label, choice)
+            assert rec["options"][:2] == ["Retry with backoff (Recommended)", "Fail fast"]
