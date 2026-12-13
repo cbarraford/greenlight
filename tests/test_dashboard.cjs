@@ -4476,6 +4476,31 @@ test("a provider meter opens separate subscription windows and shows a signed-ou
   assert.equal(await page.$("#umpop"), null);
 });
 
+test("subscription meters show family-pool routing notes, filter pools per subscription, and never render undefined in tooltips", async page => {
+  const resets = NOW_S() + 3600;
+  const usage = [
+    {id: "claude", name: "Claude", state: "ok", subscriptions: [
+      {id: "work", provider: "claude", label: "Work", name: "Claude", state: "ok", at: NOW_S(),
+       windows: [{label: "Opus", pct: 100, resets}]},
+      {id: "personal", provider: "claude", label: "Personal", state: "out"},
+    ]},
+    {id: "agy", name: "Antigravity", state: "ok", subscriptions: [
+      {id: "one", provider: "agy", label: "One", name: "Antigravity", state: "ok", at: NOW_S(),
+       pools: [{label: "Flash", pct: 15, resets}, {label: "5h", family: "Claude + GPT", pct: 100, resets}]},
+    ]},
+  ];
+  await page.evaluate(u => mc.update({ts: Date.now() / 1000, scanned: 1, pucks: [], usage: u}), usage);
+  const byId = Object.fromEntries((await meters(page)).map(m => [m.id, m]));
+  assert.doesNotMatch(byId.claude.title, /\bundefined\b/);
+  assert.match(byId.agy.text, /^15%/); assert.equal(byId.agy.tone, "", "Claude + GPT pool stays out of grouped headline");
+  await page.click("#foot .um[data-id=claude]");
+  assert.match(await page.textContent("#umpop .urow[data-id=work]"), /When a family pool is full, routing skips its models until reset\./);
+  await page.keyboard.press("Escape");
+  await page.click("#foot .um[data-id=agy]");
+  assert.deepEqual(await page.locator("#umpop .uwin .upct").allTextContents(), ["15%", "100%"]);
+  await page.keyboard.press("Escape");
+});
+
 test("usage meters sit at the footer's right edge, on the board and on a workspace page, and the last one's popover stays on screen (issue 393)", async page => {
   await page.evaluate(s => mc.update(s), {...SNAP, ts: Date.now() / 1000, usage: USAGE()});
   const edge = () => page.$eval("#foot", f => { const um = f.querySelector(".ums").getBoundingClientRect(), fr = f.getBoundingClientRect(),

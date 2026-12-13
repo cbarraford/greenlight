@@ -638,7 +638,7 @@ def refresh(entries, names, since=0, force=False):
         if harness.installed(provider):
             live.append(a)
         else:
-            entries[a] = {"id": a, "state": "out", "tried": now, "next": now + TTL * 5}
+            entries[a] = {"id": a, "name": NAMES.get(provider, provider.title()), "state": "out", "tried": now, "next": now + TTL * 5}
     if live:
         with ThreadPoolExecutor(max_workers=len(live)) as ex:
             for a, new in zip(live, ex.map(fetch, live), strict=True):

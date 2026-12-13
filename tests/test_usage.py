@@ -789,3 +789,29 @@ def test_usage_includes_active_accounts_outside_fallback_order(gl_home, monkeypa
     assert usage.current(refresh_ok=False) == result
     assert result[1]["pools"] == [{"label": "5h", "pct": 0, "family": "Claude + GPT"},
                                   {"label": "Week", "pct": 100, "family": "Gemini", "retained": True}]
+
+
+def test_usage_default_order_combines_subscriptions_and_active_sources(gl_home, monkeypatch):
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    monkeypatch.setattr(usage, "STATE", gl_home)
+    monkeypatch.setitem(usage.CONFIG, "agents", ["claude"])
+    monkeypatch.setitem(usage.harness.CONFIG, "harnesses", {
+        "claude": {"subscriptions": [
+            {"id": "work", "label": "Work", "config_dir": str(gl_home / "claude-work")},
+            {"id": "personal", "label": "Personal", "config_dir": str(gl_home / "claude-personal")},
+        ]},
+    })
+    entries = {
+        "claude#work": {"id": "claude#work", "name": "Claude", "state": "ok", "windows": [{"label": "Opus", "pct": 50}]},
+        "agy": {"id": "agy", "name": "Antigravity", "state": "ok", "windows": [],
+                "other": [{"label": "Week", "pct": 100, "scope": "Gemini", "retained": True}]},
+    }
+    monkeypatch.setattr(usage.harness, "installed", lambda h: h != "claude")
+    assert usage.refresh(entries, ["claude#personal"], force=True) is True
+    assert entries["claude#personal"]["name"] == "Claude" and entries["claude#personal"]["state"] == "out"
+    usage._save({"p": entries})
+    result = usage.current(refresh_ok=False)
+    assert [p["id"] for p in result] == ["claude", "agy"]
+    assert [(s["id"], s["name"], s["state"]) for s in result[0]["subscriptions"]] == [
+        ("work", "Claude", "ok"), ("personal", "Claude", "out")]
+    assert result[1]["pools"] == [{"label": "Week", "pct": 100, "family": "Gemini", "retained": True}]

@@ -3779,7 +3779,7 @@ function umPct(w){
 const umPctText = pct => pct == null ? "—" : `${Math.round(pct)}%`;
 // the headline (meter %, colour, reset): the pools that count the card's own quota, as usage.counts_gemini() splits them. agy's
 // Claude- or GPT-only pools show in the popover but don't fill the Antigravity meter (routing still sends it Gemini work); a
-// retained Gemini limit does. Without pools: the windows.
+// retained Gemini limit does. Recurses into subscriptions so per-subscription pools filtering stays intact.
 const umGemini = w => w.family ? /\bGemini\b/.test(w.family) : !/^(claude|gpt)/i.test(String(w.label || ""));
 const umCard = p => Array.isArray(p.subscriptions) ? p.subscriptions.flatMap(umCard) : Array.isArray(p.pools) ? umWins(p).filter(umGemini) : umWins(p);
 function umTight(p){  // the fullest window; of two that read the same %, the one that resets later (it holds you longer)
@@ -3801,7 +3801,7 @@ function umAgo(at){ if (!(at > 0)) return ""; const s = Math.max(0, Date.now() /
 function umBar(pct){ const b = umEl("span", "ubar"), i = umEl("i"), t = umTone(pct); i.style.width = Math.max(0, Math.min(100, pct)) + "%"; b.append(i); if (t) b.dataset.tone = t; return b }
 function umSays(p){  // a meter's words: its tooltip and accessible label
   if (Array.isArray(p.subscriptions)) return [p.name, ...p.subscriptions.map(s => `${s.label}: ${umSays(s)}`)].join("\n");
-  const w = umTight(p), name = p.name + (p.plan ? ` (${p.plan})` : "");
+  const w = umTight(p), name = (p.name || p.label || p.id || "") + (p.plan ? ` (${p.plan})` : "");
   if (p.state === "out") return `${name}: signed out`;
   if (p.state === "na" || (p.state !== "failed" && !w)) return `${name}: usage n/a` + (p.note ? `\n${p.note}` : "");
   if (p.state === "failed" && !w) return `${name}: refresh failed` + (p.note ? `\n${p.note}` : "");
