@@ -1409,20 +1409,55 @@ def _extract_sid(d, prev_sid):
 
 
 IMAGE_REJECTION = re.compile(
-    r"\b(?:does not support|doesn't support|cannot process|could not process|unsupported|invalid|corrupt(?:ed)?|failed to decode) "
-    r"(?:base64 |input )?images?\b|\bimage (?:input |data )?(?:is )?(?:invalid|unsupported|not supported|corrupt)\b", re.I,
+    r"(?:\b(?:(?:does not|doesn['’]t) support|(?:cannot|can['’]t|could not|unable to) process|unsupported|invalid|corrupt(?:ed)?|failed to decode"
+    r"|not (?:represent )?a valid) (?:base64 |input )?images?\b(?! (?:models?|generation|tags?|names?|sizes?)\b)"
+    r"|\bimages?(?: inputs?| data| format)?(?: is| are)? (?:invalid|unsupported|not supported|not valid|corrupt(?:ed)?|could not be processed)\b)", re.I,
 )
 
 
 def _image_delta(norm, delta):
     """Keep a possible split rejection token out of live text. The final result still uses the original."""
-    text = (norm.image_partial + delta).replace(norm.image_marker, attach.IMAGE_ERROR)
+    text = norm.image_partial + delta
+    norm.image_refused |= norm.image_marker in text
+    text = text.replace(norm.image_marker, attach.IMAGE_ERROR)
     norm.image_partial = ""
     start = text.rfind("[")
     if start >= 0 and norm.image_marker.startswith(text[start:]):
         norm.image_partial = text[start:]
         return text[:start]
     return text
+
+
+def _said(error):
+    """An error's words: some CLIs send an object."""
+    said = [error[k] for k in ("message", "detail") if error.get(k)] if isinstance(error, dict) else []
+    return "\n".join(map(_reason_text, said)) or _reason_text(error)
+
+
+def _reason_text(error):
+    """Everything an error says, its codes too, to look for a reason in. An object's is one line: a code on its own would cut off the reset named before it."""
+    if isinstance(error, dict | list):
+        return " ".join("; ".join(filter(None, map(_reason_text, error.values() if isinstance(error, dict) else error))).splitlines())
+    return str(error or "")
+
+
+def _clean_error_event(norm, engine, event):
+    """An error event on an image turn, in plain words. One shown as a status is cut short, so its paths come out here, while they're whole."""
+    if engine == "codex" and event.get("type") == "turn.failed":
+        norm.error = _reason_text(event.get("error"))  # its code can name a limit the message doesn't
+        return {**event, "error": _said(event.get("error"))}
+    if event.get("event" if engine == "agy" else "type") != "error":
+        return event
+    error = event.get("message") or (event.get("error") if engine == "agy" else "")
+    said = _said(error)
+    if engine == "agy":  # only a status: its result says why a turn failed
+        return {**event, "message": attach.without_paths(DIR, said, norm.stored) or "agy error"}
+    if said.startswith("Reconnecting"):  # what's left must still say so: any other codex error ends the turn
+        said = attach.without_paths(DIR, said, norm.stored)
+        said = said if said.startswith("Reconnecting") else "Reconnecting"
+    else:
+        norm.error = _reason_text(error)
+    return {**event, "message": said}
 
 
 def _image_events(norm, engine, event, unread, *, check=False):
@@ -1436,21 +1471,27 @@ def _image_events(norm, engine, event, unread, *, check=False):
             args = info.get("parameters") or {}
             path = args.get("Path") or args.get("AbsolutePath")
             if isinstance(path, str):
-                unread.discard(os.path.normpath(os.path.join(DIR, path)))
+                with contextlib.suppress(ValueError):  # no file has such a path
+                    unread.discard(os.path.realpath(os.path.join(DIR, path)))
         if step.get("step_type") == "agent_response":
-            return []
-    events = getattr(norm, engine)(event)
+            _image_delta(norm, str(step.get("text_delta") or ""))  # it can already refuse an image
+            event = {**event, "step_update": {**step, "text_delta": ""}}  # hide the early text, keep its token usage
+    events = getattr(norm, engine)(_clean_error_event(norm, engine, event))
     for e in events:
         if e["e"] == "text_reset":
             norm.image_partial = ""
-        if e["e"] == "text" and norm.image_marker:
+        if e["e"] == "text":
             e["delta"] = _image_delta(norm, e["delta"])
-        if e["e"] != "done" or not e["ok"]:
+        if e["e"] != "done":
             continue
-        text = e["text"] or ""
-        if check and not norm.denials and IGNORED.match(text):
+        text = str(e["text"] or "")
+        if norm.image_marker in text:
+            e.update(ok=False, text=attach.IMAGE_ERROR)
+        if not e["ok"]:
+            continue
+        if check and not norm.denials and not norm.image_refused and IGNORED.match(text):
             continue  # let the caller retry before enforcing the read requirement
-        if unread or attach.image_rejected(text, norm.image_marker):
+        if unread or norm.image_refused or (engine == "agy" and not text.strip()):  # or it only answered before it looked
             e.update(ok=False, text=attach.IMAGE_ERROR)
     return events
 
@@ -1464,7 +1505,7 @@ def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child):
         emit(e="plan", done=0, total=0, title="", eta=None)
     norm.plan_t0, norm.plan_keys, norm.running = None, None, []
     hiding, needles = guard or watch_for_attachments()
-    unread = set(norm.images) if engine == "agy" else set()
+    unread = set(map(os.path.realpath, norm.images)) if engine == "agy" else set()
     for line in p.stdout:
         TURN.setdefault("first", time.monotonic())  # the turn's first stream line: first_secs
         with scope_lock():
@@ -1499,11 +1540,12 @@ def _finalize_run(p, sid, state, engine, norm, defer_done, stderr_buf):
     cli_error = "\n".join(filter(None, (str(norm.error or ""), "".join(stderr_buf).strip())))
     if not done and p.returncode in (-15, 143):  # SIGTERM from `chat.py stop`
         return sid, "Stopped"
+    norm.unfinished = bool(not done and norm.images and not p.returncode)
     if not done and harness.fallback_reason(cli_error):  # some harnesses omit the final event or exit 0 after a provider error
         return sid, cli_error
     if not done and not p.returncode and state.get("input_closed"):
         return sid, "model closed its input before reading the prompt"
-    if not done and norm.images and not p.returncode:
+    if norm.unfinished:
         return sid, cli_error or attach.IMAGE_ERROR
     if not done and not p.returncode:  # opencode has no final event: its clean exit is the done
         if sid:
@@ -2105,9 +2147,11 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind,
 
 
 def _attempt_err_text(err, norm):
+    text = str(err or "")
     if err == "model failed" and isinstance(getattr(norm, "pending_done", None), dict):
-        return "\n".join(filter(None, (str(norm.pending_done.get("text") or ""), str(norm.error or ""))))
-    return str(err or "")
+        said = norm.pending_done.get("text") or ""
+        text = "\n".join(filter(None, (_reason_text(said) if norm.images else str(said), str(norm.error or ""))))
+    return attach.without_names(DIR, text, norm.stored) if norm.images else text
 
 
 class _TurnRejected(Exception):
@@ -2158,14 +2202,18 @@ def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
     seen = None if request.compact else seen_load(key)
     emit(e="start", engine=engine, model=model or "default")
     norm = Norm(request.verbose)
-    norm.images = attach.images(request.stored)
+    norm.stored, norm.images = request.stored, attach.images(request.stored)
     if norm.images:
         norm.image_marker = f"[image-unreadable-{uuid.uuid4().hex[:12]}]"
     text = request.message(key, seen, handoff, norm.image_marker)
     TURN["norm"], norm.base = norm, codex_base(sid) if engine == "codex" and sid else (0, 0)
 
     def invoke(session_id, message, *, first=False):
-        norm.image_partial = ""
+        if norm.images:  # nothing a failed run said, or failed on, belongs to the next one
+            if norm.text:  # it's on screen
+                emit(e="text_reset")
+            norm.image_refused, norm.image_partial, norm.text = False, "", ""
+            norm.error = norm.pending_done = None
         # An approval belongs to the first invocation only. No retry may replay it.
         try:
             cmd, payload = harness.argv(engine, message, model=model, effort=None if request.compact else effort,
@@ -2180,6 +2228,8 @@ def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
 
     result = invoke(sid, text, first=True)
     if result.start_failed:
+        return result
+    if norm.unfinished:
         return result
     if result.err == "retry":
         emit(e="status", text="Reply ignored your message, asking again")
@@ -2221,6 +2271,37 @@ def _reset_stream_for_fallback(norm):
         emit(e="text_reset")
 
 
+def _clean_image_error(result, err_text, why):
+    """Say an image was rejected in our words, then the provider's: they can name a limit to stay under. No error keeps the attachments' paths."""
+    norm = result.norm
+    done = norm.pending_done if result.err == "model failed" else None
+    said = _said(done["text"] if done else result.err)
+    text = attach.without_paths(DIR, said, norm.stored)
+    if text != said and text in [n for f in norm.stored for n in (f["name"], os.path.basename(f["path"]))]:  # only a path
+        text = attach.IMAGE_ERROR
+    elif not why and text != attach.IMAGE_ERROR and IMAGE_REJECTION.search(err_text):
+        text = f"{attach.IMAGE_ERROR} {text}".strip()
+    if done:
+        done["text"] = text
+    else:
+        result.err = text
+
+
+def _tidy_image_attempt(result):
+    """What any image attempt leaves behind: the saved conversation when nothing was answered, and denial cards without the attachments' paths."""
+    norm = result.norm
+    if norm.unfinished and session(result.engine):
+        result.new_sid = None
+    if result.engine == "claude":  # its cards can be approved: they show the exact call
+        return
+    for d in norm.denials:
+        if chief_perms.denial_item(d["tool_name"], d["tool_input"])["kind"] == "exec":
+            continue
+        d.update(tool_name=attach.without_paths(DIR, d["tool_name"], norm.stored), tool_input=attach.without_paths(DIR, d["tool_input"], norm.stored))
+        if d["tool_name"] == "Bash":  # blocked as it was sent, so blocked as it's shown: never offer to run the altered command
+            d["tool_name"] = "run_command"
+
+
 def _run_chat_candidates(ordered, proactive, request):
     """Try the next available provider only when the previous attempt left no live shell."""
     for idx, (engine, model, effort) in enumerate(ordered):
@@ -2230,6 +2311,8 @@ def _run_chat_candidates(ordered, proactive, request):
         handoff = ("(You are continuing this turn as the configured fallback. Check current workspace state "
                    "before repeating any actions from an earlier attempt.)\n\n") if idx > 0 or proactive else ""
         result = _run_chat_attempt(engine, model, effort, session(engine), request, handoff)
+        if result.norm.images:
+            _tidy_image_attempt(result)
         if not result.err:
             harness.clear_limit(engine, model, started=started)
             return result
@@ -2240,11 +2323,8 @@ def _run_chat_candidates(ordered, proactive, request):
         if why == "rate_limit":
             harness.record_limit(engine, err_text, model=model)
             ordered[idx + 1:], _ = harness.order_by_availability(ordered[idx + 1:])
-        if result.norm.images and not why and IMAGE_REJECTION.search(err_text):
-            if result.err == "model failed" and result.norm.pending_done is not None:
-                result.norm.pending_done["text"] = attach.IMAGE_ERROR
-            else:
-                result.err = attach.IMAGE_ERROR
+        if result.norm.images:
+            _clean_image_error(result, err_text, why)
         if not why or result.norm.denials or result.norm.shells or idx + 1 == len(ordered):
             return result
         _reset_stream_for_fallback(result.norm)
