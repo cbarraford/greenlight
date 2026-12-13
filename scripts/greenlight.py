@@ -3616,6 +3616,8 @@ def _mechanical_step(ws, state, idle):
             ag["state"] = nxt["owner"] = "working"
         elif state == "waiting_for_user":
             _wait_at_prompt(ws)
+        elif state == "unsent_draft":  # typed after the turn ended: what it says may be "don't merge yet"
+            nxt.update(owner="me", action=_interruption_action(ag, state))
         return
     if state in ("logged_out", "rate_limited", "unsent_draft", "waiting_for_user", "stuck_looping"):
         ag["state"] = "waiting" if state == "waiting_for_user" else "done"
@@ -3685,6 +3687,14 @@ def _hold_reply(ws, q):
         remember_ask(ws.get("id"), prompt_text(ag), **_born(ag))
 
 
+def _verdict_in_session(ws):
+    """A verdict is recorded for the MR's head since this agent's session started (verify ts in s, created in ms)."""
+    mr = ws.get("mr") or {}
+    v, created = mr.get("verify") or {}, ws["agent"].get("created")
+    return bool(v.get("verdict") and not v.get("stale") and v.get("sha") and v["sha"] == mr.get("sha")
+                and created and (v.get("ts") or 0) * 1000 >= created)
+
+
 def agent_overlay(ws, terminals):
     """Reconcile the lifecycle owner and agent using at most one reading of the terminal."""
     nxt, ag = ws["next"], ws["agent"]
@@ -3704,6 +3714,8 @@ def agent_overlay(ws, terminals):
         return
     seen = screen(ws, terminals)
     state = seen["state"] if seen and seen["prob"] >= SURE else None
+    if state == "working" and seen.get("provider") != "local" and _verdict_in_session(ws):
+        state = None  # its verdict is in for this head: a model's "working" alone (no spinner, shells) doesn't hold the next step
     if ag["state"] == "waiting" and _waiting_agent(ws, state):
         return
     at_prompt = bool(seen and seen.get("idle_prompt") and not seen.get("ask"))
