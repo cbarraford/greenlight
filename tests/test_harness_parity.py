@@ -147,6 +147,7 @@ def witnessed_answers(repo, markers):
         assert f"Read {path} in the current repository" in sent and "Do not search" in sent, sent
         assert markers["file"] not in sent
         assert ("Use your file reading tool, no shell commands." in sent) == (engine == "agy"), sent
+        assert ("No recursive or home-directory searches." in sent) == (engine == "agy"), sent
 
 
 def matrix():

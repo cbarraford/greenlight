@@ -144,7 +144,8 @@ def interactive(engine, repo, expected, connector):
     prompt = (f"Read {sample} in the current repository and return only its file=value pair. "
               "Do not search for it or look outside this repository. No writes.")
     if engine == "agy":
-        prompt = AGY_READ + prompt
+        prompt = (AGY_READ + "Stay inside the current fixture repository and use only the file reader. "
+                  "No recursive or home-directory searches. " + prompt)
     if connector:
         prompt = (f"Use only the github MCP issue_read tool on {connector} to read the synthetic issue. "
                   "Return only its single parity token. No shell, web or writes.")
