@@ -2607,11 +2607,12 @@ function wsMenu(e, ws, w, into){
       const go = btn("go", ico("terminal", 20) + `<span><b>Inspect workspace</b><small>${esc(`${stepName(w.step || "step")} · ${att.reason}`)}</small></span>`, act(() => openWs(ws)));
       go.title = `Inspect workspace (${att.reason})`;
       const mn = btn("mn", I.chev(11), () => { const r = mn.getBoundingClientRect(), s = currentSuggestion(); showMenu({clientX: r.left, clientY: r.bottom + 4, from: mn}, [
-        ...(s?.prompt && (!failedCI || !w.suggest_key || s.keyed) ? [["Retry next step anyway", "", act(() => {
+        ...(s?.prompt && (!failedCI || !w.suggest_key || s.keyed) ? [["Retry next step anyway", "", () => {
+          // Check before the card hides: a stale pick keeps the card and returns the keys to its ▾.
           const now = currentSuggestion();
-          if (now?.prompt !== s.prompt || now.key !== s.key || now.keyed !== s.keyed) return;
-          recordAttempt("suggest"); newTab(ws, defCmd(ws, s.prompt));
-        })]] : []),
+          if (now?.prompt !== s.prompt || now.key !== s.key || now.keyed !== s.keyed) { mn.focus(); return }
+          act(() => { recordAttempt("suggest"); newTab(ws, defCmd(ws, s.prompt)) })();
+        }]] : []),
         ["Reset attempts", "", act(resetAttempts)]], null, "rv") });
       mn.setAttribute("aria-label", "Inspect workspace options");
       const box = el("div", "rv or stuck"); box.append(go, mn); box._sig = JSON.stringify([pk, w.suggest_key, failedCI]); top.push(box);

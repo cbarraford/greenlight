@@ -96,6 +96,24 @@ test("failed CI: stuck retry requires the current key even after a card refresh"
   assert.match((await posts(page, "in")).at(-1).d, /Current fix/);
 });
 
+test("failed CI: a stuck retry picked after a newer prompt runs nothing and keeps the card and keys", async page => {
+  const w = {ade:"cmux", project:"octo/greenlight", name:"sidebar", path:"/w/sidebar", branch:"b", agent:"done",
+    attempts:{stuck:true, reason:"Failed twice"}, state:"raised", step:"ci_green", suggest_key:"ci", mr:{state:"opened", pipeline:"failed"}};
+  await page.evaluate(w => term.workspaces({trees:[w]}), w);
+  await page.locator(".ws", {hasText:"sidebar"}).first().click({button:"right"});
+  await page.evaluate(() => term.suggest({name:"sidebar", key:"ci", prompt:"Old fix."}));
+  await page.click("#card .rv .mn");
+  assert.ok(await page.$("#menu button:focus:has-text('Retry next step anyway')"));
+  await page.evaluate(() => term.suggest({name:"sidebar", key:"ci", prompt:"Newer fix."}));  // same key, the menu still offers the old one
+  await page.keyboard.press("Enter");
+  assert.deepEqual(await posts(page, "in"), []);
+  assert.equal(await page.isHidden("#card"), false);
+  assert.ok(await page.$("#card .rv .mn:focus"));
+  await page.keyboard.press("Enter");  // the ▾ again: the current prompt runs
+  await page.click("#menu button:has-text('Retry next step anyway')");
+  assert.match((await posts(page, "in")).at(-1).d, /Newer fix/);
+});
+
 test("failed CI: delayed facts and suggestions leave the workspace usable, retry prepares a current prompt", async page => {
   const w = {ade:"cmux", project:"octo/greenlight", name:"sidebar", path:"/w/sidebar", branch:"b", agent:"done",
     state:"raised", step:"ci_green", suggest_key:"ci", advice:"", mr:{state:"opened", pipeline:"failed", pipeline_url:"https://ci.example/job"}};

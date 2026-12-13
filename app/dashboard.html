@@ -5444,7 +5444,8 @@ function rememberCI(p, target, facts){
     }
   }
   liveCI.set(p.name, result);
-  if (fixCI(p) && supersededCI(p)) ui.autorun.delete(p.name);
+  // The click expired here. Its late answer must say so, not pass as an answer nobody asked for.
+  if (fixCI(p) && supersededCI(p) && ui.autorun.delete(p.name) && ui.sug[p.name]?.loading) ui.sug[p.name].expired = true;
 }
 function supersededCI(p){
   const live = liveCI.get(p.name);
@@ -5606,6 +5607,7 @@ function showCard(el, p){
   const live = liveCI.get(p.name);
   if (!ui.page && live?.recheck && live.blocked?.length && (!live.hoverReq || live.hoverReq !== requestPage.seq)) {
     live.hoverReq = requestPage.seq = (requestPage.seq || 0) + 1;
+    live.hoverTarget = cardTarget(puckOf(p.name, true));
     post({cmd:"page", name:p.name, req:live.hoverReq, quick:true, fresh:false});
   }
   const old = cardEl(), card = hoverCard(p);
@@ -6287,7 +6289,7 @@ function reconcilePending(snap){
     const sg = ui.sug[p.name], k = skey(p), old = !p.suggestion && p.suggestion_stale;
     if (p.suggestion && (!sg || sg.sig !== k || !sg.prompt || sg.stale)) { ui.sug[p.name] = {name: p.name, sig: k, ...p.suggestion}; relabelCard(p.name) }
     else if (old && old.prompt && !(sg && sg.sig === k && !sg.stale && (sg.prompt || sg.error)) && !(sg && sg.stale && sg.prompt === old.prompt)) {
-      ui.sug[p.name] = {name: p.name, label: old.label, prompt: old.prompt, stale: true, ...(sg && sg.loading ? {loading: true, sig: sg.sig} : {})};  // the last step, greyed until the new one lands
+      ui.sug[p.name] = {name: p.name, label: old.label, prompt: old.prompt, stale: true, ...(sg && sg.loading ? {loading: true, sig: sg.sig, ...(sg.expired ? {expired: true} : {})} : {})};  // the last step, greyed until the new one lands
       relabelCard(p.name);
     }
   }
@@ -6361,7 +6363,7 @@ function receiveBoard(snap, sameRows = false){
       // Spend the automatic check once. A later hover can recover a canceled or failed request.
       if (recheck) live.rechecked = true;
       ui.page.sig = sg; ui.page.fk = fk; requestPage(false);
-      if (recheck) live.hoverReq = ui.page.req;  // Back can leave this check in flight for the card.
+      if (recheck) Object.assign(live, {hoverReq: ui.page.req, hoverTarget: cardTarget(pp)});  // Back can leave this check in flight for the card.
       outHead(); orphanCard(); return;
     }
     // Another workspace's tick mustn't tear down this page (e.g. its answer box) while this workspace didn't change.
@@ -6437,7 +6439,8 @@ window.mc = {
     if (pending) ui.autorun.delete(name);
     if (!pending && fixCI(p) && supersededCI(p)) {
       // A passive answer for a replaced pipeline. No click expired, so ask again once the board catches up.
-      if (sg?.loading) delete ui.sug[name];
+      if (sg?.expired) ui.sug[name] = {error:"Fix CI request expired", sig:skey(p)};
+      else if (sg?.loading) delete ui.sug[name];
       relabelCard(name); return;
     }
     if (pending && (pending.page && pending.page !== ui.page || fixCI(p) && supersededCI(p))) {
@@ -6583,13 +6586,16 @@ window.mc = {
     const live = liveCI.get(resp.name);
     if (!ui.page && resp.req && resp.req === live?.hoverReq && resp.req === requestPage.seq) {
       delete live.hoverReq;
-      if (resp.facts?.puck && !resp.error) {
+      // Facts asked for under an older board can't tell which fields moved since. The next hover asks again.
+      if (resp.facts?.puck && !resp.error && live.hoverTarget === cardTarget(puckOf(resp.name, true))) {
         live.rechecked = true;
         rememberCI(puckOf(resp.name), live.target, resp.facts);
         refreshActionCard(resp.name);
       }
       return;
     }
+    // The automatic recheck answered on the page (a failure too): a later hover can ask again after Back.
+    if (live && resp.req != null && resp.req === live.hoverReq) delete live.hoverReq;
     if (!ui.page || resp.name !== ui.page.name) return;
     if (resp.req != null && resp.req !== ui.page.req) return;  // ignore stale responses from superseded or pre-close requests
     if (resp.req == null && ui.page.resp && typeof ui.page.resp.designed === "number" && typeof resp.designed === "number" && resp.designed < ui.page.resp.designed) {

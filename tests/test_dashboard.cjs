@@ -152,6 +152,98 @@ test("failed CI: hover recovers a timed-out agent recheck after Back", async pag
   assert.ok(await page.$("#hcard .nx"));
 });
 
+test("failed CI: hover recovers an agent recheck that failed before Back", async page => {
+  const snap = failedSnapshot(), {req} = await retryFromPage(page, snap), puck = snap.pucks[0];
+  await page.evaluate(({req, puck}) => {
+    const fresh = structuredClone(puck);
+    fresh.agent.state = "working";
+    mc.page({name:puck.name, req, facts:{history:[], puck:fresh}});
+    mc.heartbeat({ts:2});
+  }, {req, puck});
+  const check = (await posts(page, "page")).at(-1).req;
+  assert.notEqual(check, req);
+  await page.evaluate(req => mc.page({name:"plan-a", req, error:"Timeout"}), check);  // the page is still open
+  await page.click("#bar .back");
+  await page.hover(".cell[data-name='plan-a']");
+  await page.waitForSelector("#hcard");
+  const again = (await posts(page, "page")).at(-1);
+  assert.ok(again.quick && again.req !== check, "the hover asks again");
+  await page.evaluate(({req, puck}) => mc.page({name:puck.name, req, facts:{history:[], puck}}), {req:again.req, puck});
+  assert.ok(await page.$("#hcard .nx"));
+  assert.deepEqual(await posts(page, "run"), []);
+});
+
+test("failed CI: a hover recheck answered for an older board is dropped and the next hover asks again", async page => {
+  const snap = failedSnapshot(), {req} = await retryFromPage(page, snap), puck = snap.pucks[0];
+  const old = structuredClone(puck);
+  await page.evaluate(({req, puck}) => {
+    const fresh = structuredClone(puck);
+    fresh.agent.state = "working";
+    mc.page({name:puck.name, req, facts:{history:[], puck:fresh}});
+  }, {req, puck});
+  await page.click("#bar .back");
+  await page.hover(".cell[data-name='plan-a']");
+  await page.waitForSelector("#hcard");
+  const first = (await posts(page, "page")).at(-1);
+  assert.ok(first.quick && first.req !== req);
+  puck.suggest_key = "k2";  // the board moves on while the recheck is out
+  await page.evaluate(s => mc.update(s), snap);
+  await page.evaluate(({req, old}) => mc.page({name:old.name, req, facts:{history:[], puck:old}}), {req:first.req, old});
+  await page.mouse.move(5, 5);
+  await page.waitForSelector("#hcard", {state:"detached"});
+  await page.hover(".cell[data-name='plan-a']");
+  await page.waitForSelector("#hcard");
+  const again = (await posts(page, "page")).at(-1);
+  assert.ok(again.quick && again.req !== first.req, "the old board's answer leaves the hover free to ask again");
+  await page.evaluate(({req, puck}) => mc.page({name:puck.name, req, facts:{history:[], puck}}), {req:again.req, puck});
+  assert.ok(await page.$("#hcard .nx"));
+  assert.deepEqual(await posts(page, "run"), []);
+});
+
+for (const [stale, late] of [[false, false], [true, false], [false, true]]) test("failed CI: a retry that fails after a brief agent turn shows the expiry and asks nothing more"
+    + (stale ? ", across a tick that greys the last prompt" : late ? ", after the recheck clears the turn" : ""), async page => {
+  const snap = failedSnapshot(), puck = snap.pucks[0];
+  if (stale) puck.suggestion_stale = {label:"Fix CI", prompt:"Old fix."};  // dash.py: a cached prompt for an earlier key
+  const {req, retry} = await retryFromPage(page, snap);
+  await page.evaluate(({req, puck}) => {
+    const fresh = structuredClone(puck);
+    fresh.agent.state = "working";
+    mc.page({name:puck.name, req, facts:{history:[], puck:fresh}});
+  }, {req, puck});
+  const asks = (await posts(page, "suggest")).length;
+  const fail = () => page.evaluate(retry => mc.suggest({name:"plan-a", key:"ci", error:"Timeout"}, retry), retry);
+  if (!stale && !late) await fail();
+  await page.evaluate(() => mc.heartbeat({ts:2}));  // the tick also starts the recheck
+  if (stale) await fail();
+  const check = (await posts(page, "page")).at(-1).req;
+  await page.evaluate(({req, puck}) => mc.page({name:puck.name, req, facts:{history:[], puck}}), {req:check, puck});
+  if (late) await fail();  // the model call outlasts the quick facts check
+  assert.equal(await page.textContent("#wp-next"), "Retry Fix CI");
+  // Once the recheck clears the turn, the late answer is current: it shows as itself and still asks nothing.
+  if (!late) assert.equal(await page.getAttribute("#wp-next", "title"), "Fix CI request expired");
+  assert.equal((await posts(page, "suggest")).length, asks, "no ask nobody clicked for");
+  assert.deepEqual(await posts(page, "run"), []);
+});
+
+test("failed CI: a second brief agent turn on the same failure gets its own fresh check", async page => {
+  const snap = failedSnapshot(), {req} = await retryFromPage(page, snap), puck = snap.pucks[0];
+  const working = req => page.evaluate(({req, puck}) => {
+    const fresh = structuredClone(puck);
+    fresh.agent.state = "working";
+    mc.page({name:puck.name, req, facts:{history:[], puck:fresh}});
+    mc.heartbeat({ts:Date.now()});
+  }, {req, puck});
+  await working(req);
+  const first = (await posts(page, "page")).at(-1).req;
+  assert.notEqual(first, req);
+  await page.evaluate(({req, puck}) => mc.page({name:puck.name, req, facts:{history:[], puck}}), {req:first, puck});  // idle again: agrees with the board
+  const next = await nextFactsRequest(page, snap, first);
+  await working(next);
+  const second = (await posts(page, "page")).at(-1);
+  assert.ok(second.quick && second.req !== next, "the second turn is checked too");
+  assert.deepEqual(await posts(page, "run"), []);
+});
+
 for (const started of [false, true]) {
   test("failed CI: Back " + (started ? "during" : "before") + " a transient agent recheck restores the card only after fresh facts", async page => {
     const snap = failedSnapshot(), {req, retry} = await retryFromPage(page, snap);
