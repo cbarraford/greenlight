@@ -2351,7 +2351,7 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
         card = ws_state.load(card_key)
         if note := ws_state.retry_context(card, ws_state.stage_attempts(card, row, check_local=True)):
             prompt = f"{prompt}\n\n{note}"
-    pick = fullsend.route() if saved and kind != "verify" and fullsend.is_member(row) else \
+    pick = fullsend.route() if (saved and kind != "verify" or source == "ask") and fullsend.is_member(row) else \
         prompt_agent(row["project"].rsplit("/", 1)[-1], kind) if kind in KINDS and row.get("project") else None  # full send: its model first (orchestrate.route_order)
     rest, scan_pick = greenlight.CONFIG["agents"], (row.get("next") or {}).get("agent")  # a usage limit falls through rest
     builder = None

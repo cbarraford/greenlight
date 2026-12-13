@@ -2389,6 +2389,8 @@ def _commit_turn(request, result):
 def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, files=None, reservation=None):
     """Prepare the reserved turn, run the providers and commit only while we still own the chat."""
     stale_note = str(TURN.pop("stale_note", "") or "")
+    if not compact and not files and text.strip().startswith(tuple(decisions.REPLY.values())) and (said := decisions.quiet("tick_answer", text)):  # needs no model, so a spent one can't hold it up
+        return {"e": "done", "ok": True, "text": said, "context": 0, "window": None, "ms": None}
     ordered, proactive = _chat_candidates(model, effort, compact)
     if not ordered:
         return _turn_failure("All configured chat models are at their usage limits.")

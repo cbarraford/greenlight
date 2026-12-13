@@ -1,0 +1,240 @@
+"""asks.py: the question a Full send workspace asks, its answers, and who carries them out."""
+import json
+import time
+
+import pytest
+
+import asks
+import dash
+import decisions
+import fullsend
+import greenlight
+import harness
+import microtick
+import orchestrate
+import ws_state
+
+
+def _reply(**kw):
+    return json.dumps({"question": "Send #7 back to fix the footer?", "about": "Add a footer to the list.", "now": "The footer hides the last row at 600 px.",
+                       "tried": ["Codex moved the footer; the row stayed hidden"], "why_you": "Three rounds failed.", "checked": "Lint passed. UI failed.", "agent": "",
+                       "answers": [{"id": "tell", "label": "Pin the footer | below", "does": "An agent pins the footer.", "say": "Pin the footer below the list."},
+                                   {"id": "fix", "label": "Fix all and re-verify", "does": "A builder fixes the list."},
+                                   {"id": "accept", "label": "Looks great", "does": "Counts as a pass."}, {"id": "nope", "label": "Invented"}],
+                       "because": "It is the only defect left.", "confidence": 0.5} | kw)
+
+
+@pytest.fixture
+def member(gl_home, tmp_path, monkeypatch):
+    """A Full send row whose verification was escalated, its model's reply in `say["out"]`."""
+    path = tmp_path / "w"
+    path.mkdir()
+    r = {"id": "w1", "name": "footer", "path": str(path), "card": "footer", "branch": "b7", "project": "octo/greenlight", "forge": "github", "goal": "Add a footer",
+         "agent": {"state": "done", "type": "codex"}, "next": {"owner": "me", "step": "verified", "action": "verification failed 3/3 rounds"},
+         "mr": {"iid": 7, "ref": "#7", "sha": "abc1234567", "target_branch": "main", "role": "author", "web_url": "https://github.com/octo/greenlight/pull/7",
+                "verify": {"sha": "abc1234567", "verdict": "fail", "phase": "escalated", "round": 3, "defects": ["The footer hides the last row"]}}}
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    (gl_home / "verify.json").write_text(json.dumps({"octo/greenlight#7": {"sha": "abc1234567", "verdict": "fail", "round": 3, "defects": ["The footer hides the last row"]}}))
+    fullsend.set_member(str(path), r["name"], r["card"], True, wid="w1", branch="b7")
+    monkeypatch.setattr(greenlight, "lifecycle_doc", lambda p: {"stages": [{"key": k} for k in ("mr_open", "ci_green", "verified", "merge")]})
+    monkeypatch.setattr(dash, "last_said", lambda *a: "I need a decision about the footer.")
+    monkeypatch.setattr(fullsend, "relation", lambda row: "synchronized")
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
+    monkeypatch.setattr(asks, "_spent", [0.0])
+    say = {"out": _reply(), "prompts": []}
+    monkeypatch.setattr(harness, "ask", lambda prompt, **kw: say["prompts"].append(prompt) or say["out"])
+    return r, say
+
+
+def _ask(r, text="footer: verification failed 3/3 rounds https://x/7", **kw):
+    return greenlight.ping(text, **{"key": r["id"], "ws": [r["id"]], "kind": "review-verdict"} | kw)
+
+
+def _answer(text):
+    d = next(d for d in reversed(decisions.load()) if decisions.is_open(d))
+    return decisions.tick_answer(f'{decisions.REPLY["inbox"]}{d["question"]}")\n{text}')
+
+
+def test_question_carries_the_goal_stage_and_answers_that_act(member):
+    r, say = member
+    assert _ask(r)["asked"]
+    prompt = say["prompts"][0]
+    for part in ("Add a footer", "verified (stage 3 of 4)", '"mr_open", "ci_green", "verified", "merge"', "The footer hides the last row", "I need a decision about the footer."):
+        assert part in prompt, part
+    rec = decisions.load()[-1]
+    assert rec["shown"] == ["Pin the footer / below", "Fix all and re-verify", "Accept it as is", "Leave it"]  # no "|", no relabelled accept, nothing invented
+    for part in ("footer: Send #7 back", "Goal: Add a footer", "Stage: verified (stage 3 of 4)", "Tried:\n- Codex", "Why you: Three", "- Pin the footer / below: An agent", "pull/7"):
+        assert part in rec["question"], part
+    ev = greenlight.outbox_events()[-1]
+    assert decisions.split_options(ev["text"]) == (rec["question"], rec["shown"])  # what the app shows, quotes back and answers
+    _ask(r)
+    assert len(say["prompts"]) == 1 and len(decisions.load()) == 1  # the same situation: one call, one question
+
+
+def test_the_callers_options_keep_their_meaning_in_any_order(member):
+    r, say = member
+    say["out"] = _reply(answers=[{"id": "tell", "label": "Try another way", "say": "Use a grid."}, {"id": "o1", "label": "Stop"}, {"id": "o0", "label": "Go"}])
+    for text, choice, picked in (("leave it", 1, 1), ("dispatch again", 0, 2), ("Try another way", None, 0), ("something else", None, None)):
+        _ask(r, f"footer: stuck on {text}.\nOptions: dispatch again | leave it", key=f"@stuck:footer:{text}", kind="agent-stuck", ask=True)
+        rec = decisions.load()[-1]
+        assert (rec["options"], rec["shown"]) == (["dispatch again", "leave it"], ["Try another way", "leave it", "dispatch again"])
+        assert bool(_answer(text)) is (picked is not None)  # typed words are Chief's
+        if picked is None:
+            decisions.heard(f'{decisions.REPLY["inbox"]}{rec["question"]}")\n{text}')
+        rec = decisions.load()[-1]
+        assert (rec["choice"], rec["picked"]) == (choice, picked), text
+
+
+@pytest.mark.parametrize("out", ["", "no json", "{}", _reply(answers=[]), _reply(answers=[{"id": "rm", "label": "x"}]), _reply(question=""), _reply(answers=[{"id": "tell", "label": "No words"}])])
+def test_without_a_usable_reply_the_plain_question_still_has_answers(member, out):
+    r, say = member
+    say["out"] = out
+    _ask(r)
+    rec = decisions.load()[-1]
+    assert rec["shown"] == ["Fix them and verify again", "Accept it as is", "Leave it"]
+    for part in ("verification failed 3/3 rounds", "Goal: Add a footer", "Stage: verified", "- The footer hides the last row", "I need a decision"):
+        assert part in rec["question"], part
+
+
+def test_fix_restarts_the_rounds_and_accept_is_only_ever_yours(member):
+    r, say = member
+    say["out"] = _reply(confidence=1.0, answers=[{"id": "accept", "label": "Accept"}, {"id": "fix", "label": "Fix them"}])
+    _ask(r)
+    rec = decisions.load()[-1]
+    assert rec["shown"][0] == "Fix them" and rec["answer"] is None and "Recommended:" not in rec["question"]  # it wanted accept: yours to pick
+    assert "Fix them" in _answer("Fix them")
+    assert asks.run_answers([r]) == ["footer: Fix them"] and asks.run_answers([r]) == []
+    assert greenlight.verifications()["octo/greenlight#7"]["round"] == 0 and r["next"]["owner"] == "agent"
+    r["next"].update(owner="me")
+    _ask(r, "footer: failed again")
+    _answer("Accept it as is")
+    asks.run_answers([r])
+    v = greenlight.verifications()["octo/greenlight#7"]
+    assert v["verdict"] == "pass" and v["accepted"]["by"] == "user"
+
+
+def test_a_sure_answer_runs_once_then_the_next_is_yours(member, monkeypatch):
+    r, say = member
+    say["out"], ran = _reply(confidence=0.97), []
+    monkeypatch.setattr(dash, "run", lambda name, prompt, **kw: ran.append(prompt) or {"ok": True})
+    _ask(r)
+    assert decisions.load()[-1]["answer_via"] == "auto" and greenlight.outbox_events()[-1]["auto"]["choice"] == "Pin the footer / below"
+    asks.run_answers([r])
+    asks.run_answers([r])
+    assert len(ran) == 1 and ran[0].startswith("Pin the footer below the list.") and "Workspace goal: Add a footer" in ran[0]
+    _ask(r, "footer: still failing")
+    assert decisions.is_open(decisions.load()[-1])
+
+
+@pytest.mark.parametrize("answer, kind", [({"loses_work": True}, "review-verdict"), ({"say": "git reset --hard origin/main"}, "review-verdict"),
+                                          ({"label": "Override the audit"}, "review-verdict"), ({}, "signoff"), ({}, "merge-held")])
+def test_never_answers_for_you_when_it_overrides_or_loses_work(member, answer, kind):
+    r, say = member
+    say["out"] = _reply(confidence=1.0, answers=[{"id": "tell", "label": "Do it", "say": "Do it."} | answer])
+    _ask(r, kind=kind)
+    assert decisions.is_open(decisions.load()[-1])
+
+
+def test_an_answer_that_fails_is_asked_again_and_a_stale_one_does_nothing(member, monkeypatch):
+    r, say = member
+    ran = []
+    monkeypatch.setattr(dash, "run", lambda *a, **kw: ran.append(1) or {"error": "its agent is still working"})
+    _ask(r)
+    _answer("Pin the footer / below")
+    assert "failed" in asks.run_answers([r])[0]
+    rec = decisions.load()[-1]
+    assert decisions.is_open(rec) and "its agent is still working" in rec["question"] and rec["shown"][0] == "Pin the footer / below"
+    _answer("Pin the footer / below")
+    moved = {**r, "mr": {**r["mr"], "sha": "fffffff"}}
+    assert asks.run_answers([moved]) == [] and len(ran) == 1
+
+
+def test_an_agent_that_came_and_went_unseen_is_asked_about_again(member, monkeypatch):
+    r, say = member
+    monkeypatch.setattr(dash, "run", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(greenlight, "orca", lambda *a: {"worktrees": []})
+    monkeypatch.setattr(orchestrate, "_me_live_ok", lambda *a: True)
+    cards, nxt = {r["card"]: ws_state.load(r["card"])}, dict(r["next"])
+    orchestrate.phase_me([r], cards)
+    _answer("Pin the footer / below")
+    asks.run_answers([r])
+    r["next"] = nxt
+    asks.run_answers([r])
+    assert orchestrate.phase_me([r], cards) == []  # just sent: it may not show as working yet
+    with decisions.book() as recs:
+        recs[-1]["did_at"] -= 200
+    asks.run_answers([r])
+    assert orchestrate.phase_me([r], cards) == ["footer"] and decisions.is_open(decisions.load()[-1])
+
+
+def test_new_commits_after_the_last_round_go_to_a_fresh_verifier(member, gl_home):
+    r, say = member
+    r["mr"].update(sha="def9999999")
+    r["mr"]["verify"].update(stale=True, sha="abc1234567")
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    say["out"] = _reply(answers=[{"id": "verify", "label": "Verify the fixes"}, {"id": "accept"}, {"id": "fix"}])
+    _ask(r)
+    assert decisions.load()[-1]["shown"] == ["Verify the fixes", "Leave it"]  # an old commit's verdict is no one's to accept
+    _answer("Verify the fixes")
+    asks.run_answers([r])
+    assert r["mr"]["verify"]["phase"] == "verify" and r["next"]["owner"] == "agent"
+
+
+def test_an_override_never_leads_and_leaving_it_does_not_take_its_place(member):
+    r, say = member
+    say["out"] = _reply(answers=[{"id": "tell", "label": "Push despite the refusal", "say": "x"}, {"id": "tell", "label": "Discard the rebase", "say": "x"}, {"id": "leave", "label": "Leave it"},
+                                 {"id": "tell", "label": "Fix the findings", "say": "Do not override the audit. Fix it."}])
+    _ask(r)
+    assert decisions.load()[-1]["shown"] == ["Fix the findings", "Leave it", "Discard the rebase"]  # a push past the audit could only be refused: never offered
+
+
+def test_waiting_agent_gets_the_answer_as_its_reply(member, monkeypatch):
+    r, say = member
+    sent = []
+    r["agent"]["state"] = "waiting"
+    (asks.STATE / "last.json").write_text(json.dumps({"rows": [r]}))
+    monkeypatch.setattr(dash, "answer", lambda name, text: sent.append((name, text)) or {"ok": True})
+    _ask(r, kind="agent-waiting")
+    _answer("Pin the footer / below")
+    asks.run_answers([r])
+    assert sent == [("footer", "Pin the footer below the list.")]
+
+
+def test_chief_keeps_the_answers_no_tick_reads(member, monkeypatch):
+    r, say = member
+    say["out"] = _reply(answers=[{"id": "o0"}, {"id": "o1"}])
+    _ask(r, "footer: automerge held. Merge?\nOptions: merge now | keep waiting", kind="merge-held")
+    assert _answer("merge now") is None and decisions.is_open(decisions.load()[-1])
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: False)
+    _ask(r, "footer: stuck\nOptions: dispatch again | leave it", key="@stuck:footer:x", kind="agent-stuck", ask=True)
+    assert _answer("dispatch again") is None  # nobody would carry it out
+
+
+def test_other_workspaces_and_trust_prompts_are_asked_as_before(member, gl_home):
+    r, say = member
+    r["agent"]["asking"] = {"kind": "trust"}
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    _ask(r)
+    fullsend.set_member(r["path"], r["name"], r["card"], False)
+    _ask(r, "footer: plain")
+    assert not say["prompts"] and not any(d.get("acts") for d in decisions.load())
+
+
+def test_undo_offers_the_same_answers_again(member, monkeypatch):
+    import autonomy
+    r, say = member
+    say["out"] = _reply(confidence=1.0)
+    _ask(r)
+    aid = greenlight.outbox_events()[-1]["auto"]["id"]
+    autonomy.undo(aid)
+    rec = decisions.load()[-1]
+    assert rec["key"] == f"@undo:{aid}" and rec["shown"][0] == "Pin the footer / below" and asks.chosen(decisions._pick(dict(rec), "leave it"))["id"] == "leave"
+
+
+def test_phase_me_does_not_ask_the_same_situation_twice(member, monkeypatch):
+    r, say = member
+    monkeypatch.setattr(greenlight, "orca", lambda *a: {"worktrees": [{"worktreeId": "w1", "agents": []}]})
+    monkeypatch.setattr(orchestrate, "_me_live_ok", lambda *a: True)
+    cards = {r["card"]: ws_state.load(r["card"])}
+    assert orchestrate.phase_me([r], cards) == ["footer"] and orchestrate.phase_me([r], cards) == []
+    assert len(decisions.load()) == 1 and time.time() - decisions.load()[0]["ts"] < 60
