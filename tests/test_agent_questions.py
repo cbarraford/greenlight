@@ -1000,3 +1000,45 @@ def test_a_picker_question_from_the_transcript_is_kept_for_the_next_worker():
         greenlight.agent_overlay(ws, terms)
     assert ws["agent"]["asking"] == ask and ws["next"]["owner"] == "me"
     assert orchestrate.open_question({"id": "wt-picker"}) == ask["text"]
+
+
+def test_codex_batch_records_each_choice_against_its_structured_options(gl_home, monkeypatch):
+    """A batch's picked labels are recorded with their question's options and index, read before the answer closes it."""
+    import decisions
+    monkeypatch.setattr(decisions, "STATE", gl_home)
+    monkeypatch.setenv("CODEX_HOME", str(gl_home))
+    root = gl_home / "sessions/2026/01/01"
+    root.mkdir(parents=True)
+    qs = [{"id": "color", "header": "Color", "question": "Which color should the header use?",
+           "options": [{"label": "Blue (Recommended)", "description": "Calm"}, {"label": "Green", "description": "Fresh"}]},
+          {"id": "size", "header": "Size", "question": "Which size should it be?",
+           "options": [{"label": "Small", "description": "Compact"}, {"label": "Large", "description": "Roomy"}]}]
+    meta = {"cwd": str(gl_home), "source": "cli", "id": "mine"}
+    call = {"type": "function_call", "name": "request_user_input", "call_id": "c", "arguments": json.dumps({"questions": qs})}
+    rollout = root / "rollout-mine.jsonl"
+    rollout.write_text("".join(json.dumps({"type": ty, "payload": data}) + "\n" for ty, data in [("session_meta", meta), ("response_item", call)]))
+    tail = [*CODEX_QUESTION[:4], "  Question 1/2 (2 unanswered)", *CODEX_QUESTION[5:-2],
+            "  tab to add notes | enter to submit answer | ←/→ to navigate questions", "  esc to interrupt"]
+    term = ({"path": str(gl_home)}, {"agentType": "codex", "sessionId": "mine", "state": "waiting"}, "%1", {"tail": tail})
+
+    def send(*args):  # the answer closes the question, as Codex writes its output
+        with rollout.open("a") as f:
+            f.write(json.dumps({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c"}}) + "\n")
+        return {"terminal": {"tail": ["› "]}}
+
+    with mock.patch.object(dash, "waiting_term", return_value=term), mock.patch.object(greenlight, "orca", side_effect=send):
+        r = dash.answer_batch("demo", [{"question": qs[0]["question"], "keys": ["2"], "labels": ["Green"]},
+                                       {"question": qs[1]["question"], "text": "Medium"}])
+    assert r["ok"]
+    assert [(x["answer"], x["choice"], x["options"]) for x in decisions.load()] == [
+        ("Green", 1, ["Blue (Recommended)", "Green"]), ("Medium", None, ["Small", "Large"])]
+
+
+def test_agy_batch_records_each_choice_against_its_picker(gl_home, monkeypatch):
+    checks = "Which checks should run?"
+    qs = [{"question": AGY_RETRY, "options": [AGY_LONG, "Fail fast"]}, {"question": checks, "options": ["Lint", "Unit tests", "Types"], "multiSelect": True}]
+    fake, decisions = _agy(monkeypatch, gl_home, AGY_TWO, "multi", qs=qs)
+    assert dash.answer_batch("demo", [{"question": AGY_RETRY, "keys": ["2"], "labels": ["Fail fast"]},
+                                      {"question": checks, "keys": ["1"], "labels": ["Lint"], "multi": True}])["via"] == "keys"
+    assert [(x["answer"], x["choice"], x["options"]) for x in decisions.load()] == [
+        ("Fail fast", 1, [AGY_LONG, "Fail fast"]), ("Lint", 0, ["Lint", "Unit tests", "Types"])]

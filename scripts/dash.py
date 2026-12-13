@@ -3051,13 +3051,14 @@ def answer_batch(name, answers):
         return {"error": "there's unsent text in that agent's input box; answer it in its workspace"}
     if (_live_ask(ag, rd.get("tail") or []) or {}).get("kind") == "trust":  # keys would answer the trust prompt itself
         return {"error": "confirm or decline this trust prompt in the workspace terminal"}
+    shown = _batch_options(w, ag, rd.get("tail") or [])
     if agy:
         if len(answers) > max(1, agy["total"] - agy["index"] + 1):  # some were answered since, and two may share their words
             return {"error": "the agent is asking something else now; open it again to answer that"}
         sent, err = _agy_press(h, answers)
         if sent:
             _note_answer(name, "answered the agent", batch_text(answers[:sent]))
-            _record_batch(name, answers[:sent])
+            _record_batch(name, answers[:sent], shown)
         return {"error": err} if err else {"ok": True, "since": ag.get("stateStartedAt"), "via": "keys"}
     keys = [a["keys"][0] if len(a["keys"]) == 1 and not a["text"] and not a["multi"] else None for a in answers]
     pressed = _press_picker(h, keys) if all(keys) and menu(rd.get("tail") or []) else None
@@ -3065,7 +3066,7 @@ def answer_batch(name, answers):
         if not pressed:
             return {"error": "the agent's picker didn't take every answer; check it in its workspace"}
         _note_answer(name, "answered the agent", batch_text(answers))
-        _record_batch(name, answers)
+        _record_batch(name, answers, shown)
         return {"ok": True, "since": ag.get("stateStartedAt"), "via": "keys"}
     if not _on_screen(answers, rd.get("tail") or []):  # Esc and a line would turn down whatever it's asking now
         return {"error": "the agent is asking something else now; open it again to answer that"}
@@ -3076,7 +3077,7 @@ def answer_batch(name, answers):
         return {"error": "the agent is asking something else now; open it again to answer that"}
     r = answer(name, batch_text(answers), batch_term=fresh)
     if r.get("ok"):
-        _record_batch(name, answers)
+        _record_batch(name, answers, shown)
     return {**r, "via": "text"} if r.get("ok") else r
 
 
@@ -3087,9 +3088,27 @@ def _note_answer(name, what, text):
         f.write(f"- {time.strftime('%Y-%m-%d %H:%M')} you {what}: {' '.join(text.split())[:300]}\n")
 
 
-def _record_batch(name, answers):
+def _batch_options(w, ag, tail):
+    """The option labels of the structured questions on screen, in order: [(question, [label, ...])]. Read before any key
+    goes in, since an answered question is no longer pending."""
+    def label(o):  # Codex and Claude give {label, description}; Antigravity gives the label alone
+        return o if isinstance(o, str) else str(o.get("label") or "") if isinstance(o, dict) else ""
+    qs = _agy_live(w, ag, tail)[1] if ade_common.agy_question(tail) else _workspace_questions(w, ag, tail, None)
+    return [(q["question"], [label(o) for o in q.get("options") or []]) for q in qs or [] if isinstance(q, dict)]
+
+
+def _record_batch(name, answers, shown=()):
+    """One record per answer. shown: _batch_options, so a picked option's record carries its question's options and
+    its index (`choice`), matched in order: two questions may share their words."""
     import decisions
-    decisions.quiet("workspace_answers", name, [(a["question"] or a["header"], [], _batch_value(a)) for a in answers])
+    rest, rows = list(shown), []
+    for a in answers:
+        q = a["question"] or a["header"]
+        at = next((i for i, (text, _) in enumerate(rest) if _same_text(text, q)), None)
+        opts = rest[at][1] if at is not None else []
+        rest = rest[at + 1:] if at is not None else rest
+        rows.append((q, opts, _batch_value(a)))
+    decisions.quiet("workspace_answers", name, rows)
 
 
 def _special_answer(name, text, pick, ag, h, tail, asking):
