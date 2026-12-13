@@ -1036,6 +1036,15 @@ test("Center reuses an open session and falls back to its workspace when a named
   assert.equal(attached.session, "mc-bbbbbbbb");
   await page.evaluate(id => term.feed(id, btoa("\x1b]6973;greenlight-fresh\x07")), attached.id);
   assert.match(await page.innerText("#toast"), /new shell in review/);
+  // Stale or partial listings must not reject a live Center session handoff against outdated agentSessions.
+  await page.evaluate(t => {
+    document.getElementById("toast").hidden = true;
+    term.workspaces({_stale: true, trees: t.trees.map(w => ({...w, _stale: true, _listOk: false, agentSessions: []}))});
+    term.ws("/w/review", {session: "mc-cccccccc", _runHost: "server"});
+  }, TREES);
+  const live = (await posts(page, "open")).pop();
+  assert.equal(live.session, "mc-cccccccc");
+  assert.ok(await page.isHidden("#toast"));
 });
 test("Chief's console opens the live agent session by name or worktree, ahead of a plain tab", async page => {
   await page.evaluate(t => term.workspaces(t), {trees: TREES.trees.map(w => w.path === "/w/review"

@@ -485,6 +485,49 @@ test("late send only removes unchanged submitted drafts, even across host twins"
   assert.deepEqual(await page.locator(".dn textarea").evaluateAll(ts => ts.map(t => t.value)), ["edited", "new"]);
 });
 
+test("list rows open the clicked host twin and heartbeats keep an open twin page steady", async page => {
+  const twin = (host, extra = {}) => puck("feat-x", {_runHost: host, ...extra});
+  const baseSnap = {...SNAP, ts: 2, rev: "s:1", pucks: [twin("local"), twin("remote")]};
+  await page.evaluate(s => mc.update(s), baseSnap);
+  await page.click("#bar .seg button[data-view=list]");
+  const remoteRow = page.locator("article.lrow[data-name='feat-x'][data-host='remote']");
+  await remoteRow.waitFor({state: "visible"});
+  for (const act of [
+    () => remoteRow.click(),
+    async () => { await remoteRow.focus(); await page.keyboard.press("Enter") },
+    async () => { await remoteRow.focus(); await page.keyboard.press("Space") },
+  ]) {
+    await act();
+    const m = await lastPost(page, "page");
+    assert.equal(m.name, "feat-x");
+    assert.equal(m.host, "remote");
+    await page.click("#bar .back");
+    await remoteRow.waitFor({state: "visible"});
+  }
+  await remoteRow.click();
+  await page.evaluate(() => {
+    const req = window.__posts.filter(m => m.cmd === "page").pop().req;
+    mc.page({name: "feat-x", req, kind: "mr", facts: {branch: "feat-x"}, layout: {brief: "Remote twin", sections: []}});
+    window.__wpBefore = document.querySelector("#main .wp");
+  });
+  const before = await page.evaluate(() => window.__posts.filter(m => m.cmd === "page").length);
+  await page.evaluate(s => mc.update(s), {...baseSnap, ts: 3, rev: "s:2", pucks: [twin("local", {why: "Local changed", state: "working"}), twin("remote")]});
+  await page.evaluate(() => mc.heartbeat({ts: 4}));
+  assert.equal(await page.evaluate(() => window.__posts.filter(m => m.cmd === "page").length), before);
+  assert.equal(await page.evaluate(() => document.querySelector("#main .wp") === window.__wpBefore), true);
+  // Opening a workspace before it appears in a snapshot binds its key once it arrives and refetches.
+  await page.click("#bar .back");
+  await page.evaluate(() => {
+    mc.openPage("arriving-ws");
+    const req = window.__posts.filter(m => m.cmd === "page").pop().req;
+    mc.page({name: "arriving-ws", req, error: "not found"});
+  });
+  const preCount = await page.evaluate(() => window.__posts.filter(m => m.cmd === "page").length);
+  await page.evaluate(s => mc.update(s), {...baseSnap, ts: 5, rev: "s:3", pucks: [...baseSnap.pucks, puck("arriving-ws", {_runHost: "remote"})]});
+  assert.equal(await page.evaluate(() => window.__posts.filter(m => m.cmd === "page").length), preCount + 1);
+  assert.equal((await lastPost(page, "page")).host, "remote");
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

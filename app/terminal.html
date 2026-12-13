@@ -3299,8 +3299,8 @@ function resumeWs(ws, r){
   if (!r || typeof r !== "object" || !ws.startsWith("/")) return false;
   const s = SESSION_OK(r.session) ? r.session : "", t = s && latestTab(t => t.ws === ws && paneOf(t).some(p => p.session === s));
   if (t) return show(t), true;
-  const w = wsInfo(ws);
-  if (s && Array.isArray(w?.agentSessions) && !w.agentSessions.includes(s) && w.resume?.session !== s) {
+  const w = wsInfo(ws), fresh = w && !stale && !w._stale && (w._listOk ?? listOk);
+  if (s && fresh && Array.isArray(w.agentSessions) && !w.agentSessions.includes(s) && w.resume?.session !== s) {
     toast("That session is no longer listed", {sub: `Continue in ${wsName(ws)}.`});
     return false;  // openWs can still select its current agent, latest tab or a shell
   }
@@ -3378,7 +3378,8 @@ function resolveOpen({ws, r}){
   // A live handoff may precede trees. On a dual-host install only a native snapshot
   // or a native listing identifies its host. The page never chooses the bridge host.
   const routed = row ? !row._ambiguous && row.nativeHost !== false : HOST === "local" || !!r?._runHost;
-  if (routed && (SESSION_OK(r?.session) || r?.sessionId) && resumeWs(ws, r)) return true;
+  const tried = routed && (SESSION_OK(r?.session) || r?.sessionId);
+  if (tried && resumeWs(ws, r)) return true;
   const current = row && routed && !row._stale && !stale;
   const live = session ? ws : row?.resume?.session;
   if (current && SESSION_OK(live)) {
@@ -3387,7 +3388,7 @@ function resolveOpen({ws, r}){
     newTab(row.path, undefined, false, live); cur.focus.keep = true; return true;
   }
   const complete = current && (row._listOk ?? listOk);
-  if (complete && resumeWs(ws, r)) return true;
+  if (complete && !tried && resumeWs(ws, r)) return true;
   const existing = tab || (row && latestTab(t => t.ws === row.path));
   if (existing) return show(existing), true;
   if (!complete) return false;

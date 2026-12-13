@@ -5243,9 +5243,11 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   if (fsPb) ui.fsPb = [fsv.dataset.k, fsPb.scrollTop];  // a folded log keeps the place it was folded at
   const prevCells = !ui.page && shows("hex") && ui.view === "overview" ? new Map([...main.querySelectorAll(".fieldwrap > .cell[data-name]")].map(el => [el.dataset.name, el])) : null;
   if (visibleDiff && visibleDiff !== (ui.page?.tab === "diff" && ui.page.diff)) {
-    const d = visibleDiff;
-    d.review.position = d.inst.remember();
-    d.review.comparison = d.comparison;
+    const d = visibleDiff, pos = d.inst.remember();
+    if (pos) {
+      d.review.position = pos;
+      d.review.comparison = d.comparison;
+    }
     visibleDiff = null;
   }
   const board = ui.snap && !ui.page && shows("hex") && ui.view !== "fullsend" ? shown() : [];
