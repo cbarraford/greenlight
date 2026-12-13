@@ -2506,8 +2506,13 @@ function umPct(w){
   return Number.isFinite(w.pct) ? Math.max(0, Math.min(100, w.pct)) : null;
 }
 const umPctText = pct => pct == null ? "—" : `${Math.round(pct)}%`;
+// the headline (meter %, colour, reset): the pools that count the card's own quota, as usage.counts_gemini() splits them. agy's
+// Claude- or GPT-only pools show in the popover but don't fill the Antigravity meter (routing still sends it Gemini work); a
+// retained Gemini limit does. Without pools: the windows.
+const umGemini = w => w.family ? /\bGemini\b/.test(w.family) : !/^(claude|gpt)/i.test(String(w.label || ""));
+const umCard = p => Array.isArray(p.pools) ? umWins(p).filter(umGemini) : umWins(p);
 function umTight(p){  // the fullest window; of two that read the same %, the one that resets later (it holds you longer)
-  const ws = umWins(p); let best = null, bestPct = -1;
+  const ws = umCard(p); let best = null, bestPct = -1;
   for (const w of ws) {
     const pct = umPct(w), r = Math.round(pct ?? -1), b = Math.round(bestPct);
     if (pct != null && (best == null || r > b || (r === b && (w.resets || 0) > (best.resets || 0)))) { best = w; bestPct = pct }

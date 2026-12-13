@@ -3593,6 +3593,26 @@ test("quota card explains scoped pools and distinguishes unknown from zero", asy
   await page.keyboard.press("Escape");
 });
 
+test("Antigravity's meter reads its own windows: a full Claude + GPT pool stays in the popover, not the headline", async page => {
+  const resets = NOW_S() + 3600, usage = [{id: "agy", name: "Antigravity", state: "ok", at: NOW_S(), windows: [{label: "Flash", pct: 10, resets}],
+    pools: [{label: "Flash", pct: 10, resets}, {label: "5h", family: "Claude + GPT", pct: 100, resets: NOW_S() + 7200}]}];
+  await page.evaluate(u => mc.update({...u, ts: Date.now() / 1000}), {...SNAP, usage});
+  const [m] = (await meters(page)).filter(x => x.id === "agy");
+  assert.match(m.text, /^10%/); assert.equal(m.tone, "", "not red for the Claude + GPT pool");
+  await page.click("#foot .um[data-id=agy]");
+  assert.deepEqual(await page.locator("#umpop .uwin .upct").allTextContents(), ["10%", "100%"], "the popover still lists both pools");
+  await page.keyboard.press("Escape");
+  // a retained Gemini limit (the summary call failed) caps Gemini routing, so it does fill the meter, even with no windows of its own
+  usage[0].windows = []; usage[0].pools = [{label: "Flash", pct: 10, resets}, {label: "5h", family: "Claude + GPT", pct: 100, resets},
+    {label: "Week", family: "Gemini", pct: 100, resets, retained: true}];
+  await page.evaluate(u => mc.update({...u, ts: Date.now() / 1000}), {...SNAP, usage});
+  const [r] = (await meters(page)).filter(x => x.id === "agy");
+  assert.match(r.text, /^100%/); assert.equal(r.tone, "full"); assert.doesNotMatch(r.title, /n\/a/, "pools without windows still read");
+  await page.click("#foot .um[data-id=agy]");
+  assert.doesNotMatch(await page.textContent("#umpop"), /No limit windows/);
+  await page.keyboard.press("Escape");
+});
+
 test("usage meters: one per agent at the footer's right end, in config order: normal, near the limit, n/a and failed", async page => {
   await page.evaluate(u => mc.update({ts: Date.now() / 1000, scanned: 1, pucks: [], usage: u}), USAGE());
   const m = await meters(page);
