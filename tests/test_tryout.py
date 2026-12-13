@@ -1179,6 +1179,39 @@ def test_ci_busy_desktop_timeout_is_retryable(isolated_env, tmp_path, monkeypatc
     assert ci_intel.classify("macos-swift (native-ui)", log)["infra"] == "runner"
 
 
+def test_ci_queues_ahead_of_tryouts_for_the_desktop(isolated_env, tmp_path):
+    """A CI job that arrives after a waiting tryout still gets the desktop next; the holder is never cut off."""
+    from concurrent.futures import ThreadPoolExecutor
+    _, _, tryout, *_ = isolated_env
+    folder = tmp_path / "locks/gui"
+    order: list[str] = []
+
+    def enter(label, first=False):
+        with tryout.acquire_slot(folder, wait_secs=10, label=label, first=first):
+            order.append(label)
+
+    def queued(n):
+        deadline = time.monotonic() + 5
+        while len(tryout.gui_waiters(folder)) < n:
+            assert time.monotonic() < deadline, "waiter never queued"
+            time.sleep(0.02)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        with tryout.acquire_slot(folder, label="holder"):
+            futs = [pool.submit(enter, "tryout-1")]
+            queued(1)
+            futs.append(pool.submit(enter, "ci", True))
+            queued(2)
+            futs.append(pool.submit(enter, "tryout-2"))
+            queued(3)
+            assert [w["label"] for w in tryout.gui_waiters(folder)] == ["ci", "tryout-1", "tryout-2"]
+            assert [w["position"] for w in tryout.gui_waiters(folder)] == [1, 2, 3]
+            order.append("holder")
+        for f in futs:
+            f.result()
+    assert order == ["holder", "ci", "tryout-1", "tryout-2"]
+
+
 def test_tryout_gui_queue_keeps_explicit_limits(isolated_env, tmp_path):
     _, _, tryout, *_ = isolated_env
 

@@ -56,7 +56,7 @@ DEFAULT_MAX_SLOTS = 1
 DEFAULT_MIN_FREE_GB = 5.0
 DEFAULT_GC_HOURS = 24.0
 DEFAULT_SLOT_WAIT_SECS = 600
-GUI_WAIT_SECS = 30 * 60  # The single desktop serves CI and local suites in arrival order.
+GUI_WAIT_SECS = 30 * 60  # The single desktop serves CI first, then local suites in arrival order.
 SYNC_EXCLUDES = (
     ".git", "DerivedData", ".build", "Pods", "node_modules", ".swiftpm", "Carthage",
     "*.xcresult", ".DS_Store", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache",
@@ -75,7 +75,8 @@ GATE_CMDS: dict[str, list[str]] = {
 MAC_ONLY_GATES = frozenset({"typecheck", "test-swift", "test-ui", "test-webkit", "bughunt-fuzz", "macos-test", "macos-snap"})
 PARALLEL_LOCAL_GATES = frozenset({"lint", "test-py", "test-js"})
 CPU_REMOTE_GATES = frozenset({"typecheck", "test-swift"})
-GUI_REMOTE_GATES = frozenset({"test-ui", "bughunt-fuzz", "test-webkit", "macos-test", "macos-snap"})
+# Gates that drive the real app on the desktop. test-webkit is headless Playwright: it needs a Mac, not the desktop.
+GUI_REMOTE_GATES = frozenset({"test-ui", "bughunt-fuzz", "macos-test", "macos-snap"})
 GATE_CACHE_PRUNE_DAYS = 14
 CI_CHECK_GATE_MAP: dict[str, tuple[str, ...]] = {
     "python-and-lint": ("lint", "test-py"),
@@ -227,12 +228,14 @@ def gui_waiters(folder: Path) -> list[dict[str, Any]]:
         if not state_io.pid_alive(meta["pid"]):
             ticket.unlink(missing_ok=True)
             continue
-        waiting.append({**meta, "position": len(waiting) + 1})
-    return waiting
+        waiting.append(meta)
+    # CI goes ahead of every tryout: a merge waits on the desktop, a tryout's agent can wait one more suite.
+    waiting.sort(key=lambda w: (not w.get("first"), w.get("number", 0)))
+    return [{**w, "position": i} for i, w in enumerate(waiting, 1)]
 
 
 @contextlib.contextmanager
-def _gui_slot(folder: Path, label: str, wait: float):
+def _gui_slot(folder: Path, label: str, wait: float, first: bool = False):
     folder.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + wait
     slot = folder / "slot-1.lock"
@@ -242,9 +245,9 @@ def _gui_slot(folder: Path, label: str, wait: float):
         if label and (any(w["label"] == label for w in waiting)
                       or (active.get("label") == label and state_io.pid_alive(active.get("pid", 0)))):
             raise TimeoutError("duplicate GUI reservation")
-        number = max(time.time_ns(), waiting[-1]["number"] + 1 if waiting else 0)
+        number = max([time.time_ns()] + [w["number"] + 1 for w in waiting if isinstance(w.get("number"), int)])
         ticket = folder / f"wait-{number:020}.json"
-        state_io.write_json_atomic(ticket, {"number": number, "pid": os.getpid(), "label": label})
+        state_io.write_json_atomic(ticket, {"number": number, "pid": os.getpid(), "label": label, **({"first": True} if first else {})})
     try:
         while True:
             queue = gui_waiters(folder)
@@ -263,12 +266,14 @@ def _gui_slot(folder: Path, label: str, wait: float):
 
 
 @contextlib.contextmanager
-def acquire_slot(lock_dir: Path, max_slots: int = DEFAULT_MAX_SLOTS, wait_secs: int = DEFAULT_SLOT_WAIT_SECS, label: str = ""):
-    """Acquire one of `max_slots` atomic lock directories, reclaiming dead PIDs automatically."""
+def acquire_slot(lock_dir: Path, max_slots: int = DEFAULT_MAX_SLOTS, wait_secs: int = DEFAULT_SLOT_WAIT_SECS, label: str = "", first: bool = False):
+    """Acquire one of `max_slots` atomic lock directories, reclaiming dead PIDs automatically.
+
+    `first` (the desktop only) queues ahead of every waiter without it; the slot's holder still finishes."""
     stack = contextlib.ExitStack()
     try:  # only the wait is "busy": a TimeoutError from the caller's body passes through as itself
         if lock_dir.name == "gui":
-            held = stack.enter_context(_gui_slot(lock_dir, label, wait_secs))
+            held = stack.enter_context(_gui_slot(lock_dir, label, wait_secs, first))
         else:
             held = stack.enter_context(state_io.acquire_slot(lock_dir, max_slots=max_slots, wait_secs=wait_secs, label=label))
     except TimeoutError as e:
@@ -905,7 +910,7 @@ def _exec_split_pools(
     slot_wait_secs: int = DEFAULT_SLOT_WAIT_SECS, gate_timeout: int | None = None,
     deadline: float | None = None, *, gui_wait_secs: int = GUI_WAIT_SECS,
 ) -> tuple[list[dict[str, Any]], list[str], list[str], list[str], list[str], dict[str, Any]]:
-    """Run CPU gates (`typecheck`, `test-swift`) and GUI/browser gates (`test-ui`, `test-webkit`, shots) under separate pools."""
+    """Run CPU gates (`typecheck`, `test-swift`) and desktop gates (`test-ui`, `bughunt-fuzz`, shots) under separate pools."""
     cpu_gates = [g for g in gate_list if g in CPU_REMOTE_GATES]
     gui_gates = [g for g in gate_list if g in GUI_REMOTE_GATES]
     other_gates = [g for g in gate_list if g not in CPU_REMOTE_GATES and g not in GUI_REMOTE_GATES]
@@ -2045,12 +2050,12 @@ def _require_gates(res: dict[str, Any], gates: list[str], *, want_screenshots: b
 
 @_unwind_on_kill()
 def _ci_ui() -> int:
-    """Keep the self-hosted runner and remote tryouts off each other's desktop."""
+    """Keep the self-hosted runner and remote tryouts off each other's desktop; CI queues first."""
     from run_py_tests import run_in_group
 
     folder = Path(REMOTE_GUI_DIR).expanduser()
     print("Waiting for the native test desktop")
-    with acquire_slot(folder, wait_secs=GUI_WAIT_SECS, label=f"ci-{os.getpid()}"):
+    with acquire_slot(folder, wait_secs=GUI_WAIT_SECS, label=f"ci-{os.getpid()}", first=True):
         for suffix, timeout in (("", 420), ("_l1", 300), ("_palette", 300)):
             suite = f"tests/test_uitest{suffix}.py"
             print(f"Running {suite}")
