@@ -239,6 +239,11 @@ async function checkDashboard(browser) {
       // Full send mode: the rows scroll in their own box, the log in a panel along the bottom, open and folded
       await page.click("#bar .seg button[data-view=fullsend]");
       await page.waitForTimeout(40);
+      await assertLayoutInvariants(  // nothing picked: every workspace's lane (issue 616)
+        page,
+        `dashboard[fullsend fleet ${theme} ${vp.name} ${vp.width}x${vp.height}]`,
+        ["#bar", "#bar .seg", "#main", "#foot", ".fstw", ".fsrow", ".fslog", ".fslanes"]
+      );
       await page.click(".fsrow");
       await assertLayoutInvariants(
         page,

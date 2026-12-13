@@ -1866,8 +1866,8 @@ test("full send: a selected row shows its log, with times, models and how sure C
   assert.equal(await page.getAttribute(".fsrow[data-fs='plan-c'] .fsgl", "aria-label"), "Working", "the state's glyph has no name");
   assert.equal(await page.textContent(".fsrow[data-fs='plan-c'] .fsnow"), "<img src=x onerror=alert(1)> retrying", "the row doesn't say Chief's latest move");
   assert.match(await page.textContent(".fsrow[data-fs='plan-c'] .fsws"), /plan-c\s*!77 · widgets/);
-  assert.equal(await page.textContent(".fslog h3"), "Chief's moves", "nothing selected: the fleet feed");
-  assert.equal(await page.locator(".fslog .fse").count(), 5);
+  assert.equal(await page.textContent(".fslog h3"), "Chief's moves", "nothing selected: the fleet lanes");
+  assert.deepEqual(await page.$$eval(".fsfl[data-fs]", es => es.map(e => e.dataset.fs)), ["plan-c"], "a lane per workspace in full send");
   await page.click(".fsrow[data-fs='plan-c']");
   assert.equal(await page.textContent(".fslog h3"), "plan-c");
   assert.match(await page.textContent(".fsph .muted"), /!77 · widgets · in full send for 2h/);
@@ -1979,9 +1979,53 @@ test("full send: the swimlanes put a log on one clock and pin the five things of
   assert.equal(await page.getAttribute("#fsw-all", "aria-pressed"), "true", "an empty default window says nothing's off while the strip counts some");
   assert.deepEqual(page._errs, []);
 });
+test("full send: with no workspace picked, every workspace is a lane on one clock, who waits on you leads, and what's off is numbered across them (issue 616)", async page => {
+  const now = Math.floor(Date.now() / 1000), s = fsSnap(), p = s.pucks[2], q = "Push the local branch, or reset it to the MR?";
+  Object.assign(p, {steps: ["mr_open", "ci_green", "no_conflicts", "verified", "merge"], step: "ci_green", step_index: 1, full_send_since: now - 19 * 3600, activity: swimLog(now),
+    mr: {iid: 563, ref: "#563", title: "Helpers", web_url: "https://example.invalid/pr/563"}});
+  s.pucks.push({...puck("plan-d", "Delta", "needs"), full_send: true, full_send_since: now - 3600, sig: "plan-d",
+    agent: {...p.agent, state: "waiting", last: "", asking: {agent: "claude", kind: "question", text: q, cmd: ""}}, activity: [{ts: now - 600, kind: "stage", summary: "(new) → 3.1 ci_green/ci", step: "ci_green"}]});
+  s.pucks.push({...puck("plan-e", "Epsilon", "working"), state: "needs", why: "Chief pinged you about the release note", full_send: true, full_send_since: now - 3600, sig: "plan-e", activity: []}); s.pucks.at(-1).agent = {...s.pucks.at(-1).agent, state: "idle"};  // needs you with no agent asking: as the rows above count it
+  p.agent = {...p.agent, state: "working", type: "claude", since: (now - 300) * 1000};
+  await resizeTo(page, 1300, 1000);
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  assert.match(await page.textContent(".fsfask"), /plan-d is waiting on you: Push the local branch/, "the banner doesn't say who waits and on what");
+  assert.deepEqual(await page.$$eval(".fsfleet .fsfh", es => es.map(e => e.textContent)), ["Needs you", "Off"]);
+  assert.deepEqual(await page.$$eval(".fsfl[data-fs]", es => es.map(e => e.dataset.fs)), ["plan-d", "plan-e", "plan-c"], "who waits on you doesn't lead");
+  assert.equal(await page.textContent(".fsfl[data-fs='plan-d'] .fsfnow"), "Asked you");
+  assert.equal(await page.textContent(".fsfl[data-fs='plan-c'] .fsfnow"), "Claude Code · 5m", "Now doesn't say who works on it and for how long");
+  assert.match(await page.textContent(".fsfask"), / · 1 more waiting/);
+  assert.match(await page.textContent("#fs-fsum"), /^2 need you · 5 off in 1 workspace · 1 agent working · 0 waiting for the test Mac · \d+ moves in 6h$/);
+  assert.equal(await page.getAttribute("#fsfw-6h", "aria-pressed"), "true", "the window isn't 6h by default");
+  assert.deepEqual(await page.$$eval(".fsoff b", es => es.map(e => e.textContent)), ["Sent Claude Code, not Antigravity", "Sent Claude Code, not Antigravity",
+    "Back to Conflicts 2× in 6h", "CI pending took 1h 15m, usually 10m", "Waiting for test Mac flipped 4 times in 3m"], "the fleet's cards aren't the workspace's own, worst first");
+  assert.match(await page.textContent("#fsoff-1"), /plan-c · /, "a card doesn't name its workspace");
+  assert.deepEqual((await page.$$eval(".fsfl[data-fs='plan-c'] .fspin", es => es.map(e => +e.textContent))).sort(), [1, 2, 3, 4, 5], "a card has no pin in its lane");
+  assert.equal(await page.$$eval(".fsfl[data-fs='plan-c'] .fspin", es => { const rs = es.map(e => e.getBoundingClientRect());
+    return rs.filter((a, i) => rs.some((b, j) => j > i && a.left < b.right - 1 && b.left < a.right - 1)).length }), 0, "two pins lie on each other");
+  assert.equal(await page.locator(".fsfl[data-fs='plan-c'] .fslt > .fspin").count(), 0, "a pin floats over the bars instead of riding in one");
+  await page.click("#fsfw-1h");
+  assert.equal(await page.getAttribute("#fsfw-1h", "aria-pressed"), "true");
+  assert.match(await page.textContent("#fs-fsum"), / · 2 off in 1 workspace · .* in 1h$/, "the window doesn't narrow what's off");
+  await page.click("#fsfw-6h");
+  await page.click("#fsoff-1 button");
+  assert.equal(await page.textContent(".fslog h3"), "plan-c", "a card doesn't open its workspace");
+  await page.click("#fs-close");
+  await page.click(".fsfl[data-fs='plan-c'] .fslt");  // the lane itself, not only the name
+  assert.equal(await page.textContent(".fslog h3"), "plan-c");
+  await page.click("#fs-close");
+  await page.focus(".fsfl[data-fs='plan-d'] .fsfn"); await page.keyboard.press("Enter");
+  assert.equal(await page.textContent(".fslog h3"), "plan-d", "Enter on a lane didn't open it");
+  await page.click("#fs-close");
+  await page.click("#fsf-answer");
+  assert.equal(await page.evaluate(() => ui.fsSel), "plan-d", "Answer… doesn't open the one who asks");
+  assert.deepEqual(page._errs, []);
+});
 test("full send: Chief's moves sit in a panel along the bottom that folds to its header bar, kept across a refresh and a reload", async page => {
   const now = Math.floor(Date.now() / 1000), s = fsSnap();
   s.pucks[2].activity = Array.from({length: 12}, (_, k) => ({ts: now - 60 * k, kind: "decided", summary: `Move ${k}`}));
+  for (let k = 0; k < 12; k++) s.pucks.push({...puck("lane-" + k, "Lane " + k, "working"), full_send: true, full_send_since: now - 3600, sig: "lane-" + k,
+    activity: [{ts: now - 60 * k, kind: "decided", summary: `Move ${k}`}]});  // a lane each: the fleet lanes run past the panel, so it scrolls
   // A pending resize can replace the toggle between mouse down and mouse up in WebKit.
   await resizeTo(page, 1300, 560);
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
@@ -2071,6 +2115,8 @@ test("full send: Chief's moves sit in a panel along the bottom that folds to its
 test("full send: the log's top edge drags to resize it, by pointer and keys, bounded, kept across a refresh mid-drag, a fold and a reload", async page => {
   const now = Math.floor(Date.now() / 1000), s = fsSnap();
   s.pucks[2].activity = Array.from({length: 12}, (_, k) => ({ts: now - 60 * k, kind: "decided", summary: `Move ${k}`}));
+  for (let k = 0; k < 12; k++) s.pucks.push({...puck("lane-" + k, "Lane " + k, "working"), full_send: true, full_send_since: now - 3600, sig: "lane-" + k,
+    activity: [{ts: now - 60 * k, kind: "decided", summary: `Move ${k}`}]});  // a lane each: the fleet lanes run past the panel, so it scrolls
   await page.setViewportSize({width: 1300, height: 900});
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
   const geo = (pg = page) => pg.evaluate(() => { const r = q => document.querySelector(q).getBoundingClientRect();
@@ -2552,7 +2598,7 @@ test("full send: a row folded away (or its button) keeps the keys on its group's
   await page.keyboard.press("Enter");  // the keys still work from there
   assert.equal(await page.getAttribute("#fsgt-needs", "aria-expanded"), "true");
   await page.click("#fsgt-needs");  // shut again; pick the row from Chief's moves
-  await page.focus(".fse .fswsl"); await page.keyboard.press("Enter");
+  await page.focus(".fsfl[data-fs='box-ci'] .fsfn"); await page.keyboard.press("Enter");
   assert.equal(await page.textContent(".fslog h3"), "box-ci");
   assert.equal(await page.getAttribute("#fsgt-needs", "aria-expanded"), "true", "the picked row stayed folded away");
   assert.equal(await page.evaluate(() => document.activeElement.dataset.fs), "box-ci");
