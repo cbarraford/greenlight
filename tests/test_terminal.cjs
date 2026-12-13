@@ -1039,12 +1039,50 @@ test("Center reuses an open session and falls back to its workspace when a named
   // Stale or partial listings must not reject a live Center session handoff against outdated agentSessions.
   await page.evaluate(t => {
     document.getElementById("toast").hidden = true;
-    term.workspaces({_stale: true, trees: t.trees.map(w => ({...w, _stale: true, _listOk: false, agentSessions: []}))});
+    term.workspaces({_stale: true, trees: t.trees.map(w => ({...w, _runHost: "server", _stale: true, _listOk: false, agentSessions: []}))});
     term.ws("/w/review", {session: "mc-cccccccc", _runHost: "server"});
   }, TREES);
   const live = (await posts(page, "open")).pop();
   assert.equal(live.session, "mc-cccccccc");
   assert.ok(await page.isHidden("#toast"));
+  // Only the other host has listed the same path so far: its row neither rejects this host's session nor attaches its own.
+  await page.evaluate(() => term.ws("/w/fix-login"));
+  const n = (await posts(page, "open")).length;
+  await page.evaluate(t => {
+    term.workspaces({listOk: false, hostsPending: true, trees: t.trees.map(w => ({...w, _runHost: "local", _listOk: true, _stale: false,
+      agentSessions: [], ...(w.path === "/w/review" && {resume: {session: "mc-11111111"}})}))});
+    term.ws("/w/review", {session: "mc-dddddddd", _runHost: "server"});
+  }, TREES);
+  assert.ok(await page.isHidden("#toast"), "no 'no longer listed' from the other host's row");
+  assert.ok(!(await posts(page, "open")).slice(n).some(m => m.session === "mc-11111111"), "never the other host's session");
+  assert.notEqual(await page.evaluate(() => cur.ws), "/w/review", "nor an older tab on that path while it waits");
+  // The same wait when the other host's rows come untagged (a lone host's listing is this page's HOST, here "local").
+  await page.evaluate(t => {
+    term.workspaces({listOk: false, hostsPending: true, trees: t.trees.map(w => ({...w, agentSessions: [],
+      ...(w.path === "/w/review" && {resume: {session: "mc-11111111"}})}))});
+    term.ws("/w/review", {session: "mc-dddddddd", _runHost: "server"});
+  }, TREES);
+  assert.ok(await page.isHidden("#toast"), "no 'no longer listed' from an untagged row");
+  assert.ok(!(await posts(page, "open")).slice(n).some(m => m.session === "mc-11111111" || m.session === "mc-dddddddd"), "it waits");
+  // This host's listing arrives: the handoff attaches its own session.
+  await page.evaluate(t => term.workspaces({trees: t.trees.map(w => ({...w, _runHost: "server", _listOk: true,
+    agentSessions: w.path === "/w/review" ? ["mc-dddddddd"] : []}))}), TREES);
+  assert.equal((await posts(page, "open")).pop().session, "mc-dddddddd");
+  // Every listing is in and only the other host has the path: the app would open it there, so nothing opens under this session.
+  const m = (await posts(page, "open")).length;
+  await page.evaluate(t => {
+    document.getElementById("toast").hidden = true;
+    term.workspaces({trees: t.trees.map(w => ({...w, _runHost: "local", _listOk: true, agentSessions: []}))});
+    term.ws("/w/review", {session: "mc-eeeeeeee", _runHost: "server"});
+  }, TREES);
+  assert.ok(!(await posts(page, "open")).slice(m).some(o => o.session === "mc-eeeeeeee"), "never on the other host");
+  assert.ok(await page.isHidden("#toast"));
+  // A lone, untagged listing of this page's own HOST vouches for a handoff to that host: it attaches without waiting.
+  await page.evaluate(t => {
+    term.workspaces({trees: t.trees.map(w => ({...w, agentSessions: w.path === "/w/review" ? ["mc-ffffffff"] : []}))});
+    term.ws("/w/review", {session: "mc-ffffffff", _runHost: "local"});
+  }, TREES);
+  assert.equal((await posts(page, "open")).pop().session, "mc-ffffffff");
 });
 test("Chief's console opens the live agent session by name or worktree, ahead of a plain tab", async page => {
   await page.evaluate(t => term.workspaces(t), {trees: TREES.trees.map(w => w.path === "/w/review"

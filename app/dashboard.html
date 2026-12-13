@@ -3739,7 +3739,13 @@ function diffHint(p, stale){
     : st === "done" ? [`Typed into ${who}'s prompt and sent`, false] : [`Starts ${who} in this workspace with them`, false];
 }
 function diffPanel(p){
-  const pg = ui.page, d = pg.diff || {}, o = d.o || {}, [hint, blocked] = diffHint(p, d.inst?.needsReview()), who = agentMeta((p.agent || {}).type).name;
+  if (!ui.page.diff) {  // opened on Diff before the workspace was in a snapshot
+    const pend = ui.page.pendingDiff || {};
+    delete ui.page.pendingDiff;
+    reviewFor(p).tab = "diff";
+    loadDiff(p, pend.mode || undefined, pend.at || null);
+  }
+  const pg = ui.page, d = pg.diff, o = d.o || {}, [hint, blocked] = diffHint(p, d.inst?.needsReview()), who = agentMeta((p.agent || {}).type).name;
   const k = d.inst ? d.inst.notes.filter(n => String(n.text || "").trim()).length : 0;
   const seg = h("div", {class:"seg", role:"radiogroup", "aria-label":"Compare"}, [["Uncommitted", "head"], [`Branch vs ${o.base || "its base"}`, "branch"]].map(([t, m]) =>
     h("button", {type:"button", role:"radio", "aria-checked": String(d.mode === m), disabled: !!d.loading, onclick: () => { loadDiff(p, m); render() }}, t)));
@@ -5406,7 +5412,9 @@ function openPage(name, target = {}){
   ui.page = {name, key, host: target.host || "", tab, resp: null, prev: key ? PAGE_MEMO.get(key) || null : null, loading: false, req: 0, back: ringNow()};
   ui.page.sig = sigOf(p); ui.page.fk = factsOf(p);
   if (review) review.tab = tab;
-  if (p && tab === "diff") loadDiff(p, target.mode, target.file ? {file: target.file, line: target.line, side: target.side} : null);
+  const at = target.file ? {file: target.file, line: target.line, side: target.side} : null;
+  if (p && tab === "diff") loadDiff(p, target.mode, at);
+  else if (tab === "diff") ui.page.pendingDiff = {mode: target.mode, at};  // loads once the workspace shows up (diffPanel)
   document.getElementById("main").scrollTop = 0;
   requestPage(false);
 }
@@ -5417,7 +5425,7 @@ function requestPage(fresh, quick = !fresh){  // quick: the facts without waitin
   ui.page.designing = !fresh && !quick;  // only the designer is out: the facts are in, and a move may refetch them meanwhile
   ui.page.req = req;
   if (fresh) ui.page.resp = ui.page.prev = null;
-  const p = pagePuck(), host = p && reviewHost(p);
+  const p = pagePuck(), host = (p && reviewHost(p)) || ui.page.host;  // a twin not in the snapshot yet: the host it was opened for
   ui.page.ciTarget = ciTarget(p);
   post({cmd: "page", name: ui.page.name, fresh, quick, req, ...(host && {host})});
   render();
@@ -5702,7 +5710,8 @@ function rememberCI(p, target, facts){
   }
   liveCI.set(key, result);
   // The click expired here. Its late answer must say so, not pass as an answer nobody asked for.
-  if (fixCI(p) && supersededCI(p) && ui.autorun.delete(p.name) && ui.sug[p.name]?.loading) ui.sug[p.name].expired = true;
+  // Only this twin's own click: another twin's pending one keeps its target.
+  if (fixCI(p) && supersededCI(p) && ui.autorun.get(p.name)?.target === cardTarget(p) && ui.autorun.delete(p.name) && ui.sug[p.name]?.loading) ui.sug[p.name].expired = true;
 }
 function supersededCI(p){
   const live = liveCIFor(p);
@@ -5750,6 +5759,8 @@ function nextBtn(p, page = false){
     onclick: () => { nextStep(p.name) }},
     sg.prompt ? sg.label || mv.label || "Run next step" : sg.error ? mv.label || "Run next step" : mv.label || "Please wait…");
 }
+// The workspace a name-keyed action means: the open page's host twin, else the board's first row of that name.
+const actionPuck = name => ui.page?.name === name ? pagePuck() : puckOf(name);
 function relabelCard(name){  // the open card's button now says what it will send
   const card = document.getElementById("hcard"), b = card && card.dataset.name === name && card.querySelector(".nx"), p = b && puckOf(name);
   const update = (el, fresh) => {
@@ -5760,7 +5771,8 @@ function relabelCard(name){  // the open card's button now says what it will sen
   };
   if (p) update(b, nextBtn(p));
   const wp = ui.page?.name === name && document.querySelector("#wp-next");
-  if (wp && puckOf(name)) update(wp, nextBtn(puckOf(name), true));
+  const pp = wp && actionPuck(name);
+  if (pp) update(wp, nextBtn(pp, true));
   const rec = card && card.dataset.name === name && card.querySelector(".rec"), q = rec && puckOf(name);
   if (q) rec.replaceWith(recEl(q) || "");
 }
@@ -5784,7 +5796,7 @@ function targetFields(p){
 }
 const cardTarget = p => JSON.stringify(targetFields(p));
 function nextStep(name){
-  const p = puckOf(name), target = nextTarget(p), sg = ui.sug[name];
+  const p = actionPuck(name), target = nextTarget(p), sg = ui.sug[name];
   if (!target || ui.acting[name] || ui.autorun.has(name)) return;
   if (sg?.sig === skey(p) && sg.prompt && !sg.stale) return act(p, "The agent didn't start", {cmd:"run", name, kind:"suggest", prompt:sg.prompt});
   if (sg?.error) delete ui.sug[name];
@@ -6076,7 +6088,7 @@ const pathOf = t => !t ? null : t[0] === "/" ? t : (puckOf(t) || {}).path || nul
 // a puck's suggestion key: what its next step is written from (dash.py suggest_key), or a host's older dash.py's sig
 const skey = p => p.suggest_key || p.sig;
 function suggestCon(name, retry){
-  const p = puckOf(name), sg = ui.sug[name];
+  const p = actionPuck(name), sg = ui.sug[name];
   if (!p || (sg && (sg.loading || sg.sig === skey(p)))) return;
   ui.sug[name] = {...(sg && sg.prompt ? {label: sg.label, prompt: sg.prompt, stale: true} : {}), loading: true, sig: skey(p)};  // the last one stays up, greyed, meanwhile
   post({cmd: "suggest", name, retry});
@@ -6608,7 +6620,8 @@ function receiveBoard(snap, sameRows = false){
     }
   }
   for (const [name, {target}] of ui.autorun) {
-    if (nextTarget(puckOf(name)) !== target || ui.acting[name]) ui.autorun.delete(name);
+    // Either twin may own the click (a board card or the open page): keep it while its own target holds.
+    if (!arr(ui.snap?.pucks).some(x => x.name === name && nextTarget(x) === target) || ui.acting[name]) ui.autorun.delete(name);
   }
   refreshActionCard();
   reconcilePending(snap);
@@ -6694,7 +6707,9 @@ window.mc = {
   dock(name){ const p = puckOf(name); if (!p || inDock(p)) return; ui.dock = [...ui.dock, {key: p.name, item: ui.dk[p.name] || p}]; dockSync() },  // the stage's attach link (#14)
   builds(b){ ui.builds = b; footer() },
   suggest(r, ticket, displaced = []){
-    const name = r.name, p = puckOf(name), pending = ui.autorun.get(name), key = r.key || r.sig;
+    const name = r.name, pending = ui.autorun.get(name), key = r.key || r.sig;
+    // A pending click answers for the twin it was made on (a board card or the open page), while its target holds.
+    const p = (pending && arr(ui.snap?.pucks).find(x => x.name === name && nextTarget(x) === pending.target)) || actionPuck(name);
     if (!p) { delete ui.sug[name]; return }
     const sg = ui.sug[name];
     // Current bridges always send a ticket (empty for passive replies). Only legacy

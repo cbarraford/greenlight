@@ -3377,6 +3377,15 @@ function resolveOpen({ws, r}){
   }
   // A live handoff may precede trees. On a dual-host install only a native snapshot
   // or a native listing identifies its host. The page never chooses the bridge host.
+  // A row from the other host (its own listing came first) never stands in for this handoff's host.
+  // (An _ambiguous row, both hosts' merged listing, stays unrouted as before.)
+  // The app sends a lone host's rows untagged (the other's pending or failed): those are this page's HOST.
+  const otherHost = !!(row && !row._ambiguous && r?._runHost && (row._runHost || HOST) !== r._runHost);
+  // The app routes an open by path, here to the other host, so only a tab already on this session may answer; else wait.
+  if (otherHost) {
+    const s = SESSION_OK(r.session) && latestTab(t => t.ws === ws && paneOf(t).some(p => p.session === r.session));
+    return s ? (show(s), true) : false;
+  }
   const routed = row ? !row._ambiguous && row.nativeHost !== false : HOST === "local" || !!r?._runHost;
   const tried = routed && (SESSION_OK(r?.session) || r?.sessionId);
   if (tried && resumeWs(ws, r)) return true;

@@ -572,6 +572,85 @@ test("live CI verdicts stay scoped to the open host twin and unkeyed arrivals ne
   assert.equal(await page.evaluate(() => ui.page.prev), null);
 });
 
+test("a twin opened before its snapshot asks its own host, and Diff opened early loads when it arrives", async page => {
+  const baseSnap = {...SNAP, ts: 2, rev: "s:1", pucks: [puck("feat-x", {_runHost: "local"})]};
+  await page.evaluate(s => mc.update(s), baseSnap);
+  // The remote twin isn't on the board yet: its page request still names the remote host.
+  await page.evaluate(() => mc.openPage("feat-x", {host: "remote", tab: "diff"}));
+  assert.equal((await lastPost(page, "page")).host, "remote");
+  assert.equal(await posts(page, "tree").then(t => t.length), 0);
+  await page.evaluate(() => {
+    const req = window.__posts.filter(m => m.cmd === "page").pop().req;
+    mc.page({name: "feat-x", req, error: "not found"});
+  });
+  // When it arrives, the Diff tab loads that twin's comparison instead of throwing on a missing diff.
+  await page.evaluate(s => mc.update(s), {...baseSnap, ts: 3, rev: "s:2", pucks: [...baseSnap.pucks, puck("feat-x", {_runHost: "remote"})]});
+  const tree = await lastPost(page, "tree");
+  assert.deepEqual([tree.op, tree.host, tree.path], ["diff", "remote", "/w/feat-x"]);
+  assert.equal(await page.locator("#wp-dsend").count(), 1);
+  assert.equal((await lastPost(page, "page")).host, "remote");
+});
+
+test("Fix CI on a twin's page acts on that twin, not the first row of its name", async page => {
+  const failed = host => puck("feat-x", {
+    _runHost: host, suggest_key: "ci", step: "ci_green", state: "needs", moves: [],
+    mr: {iid: 42, title: "Fix login", state: "opened", draft: false, source_branch: "feat-x",
+      target_branch: "main", pipeline: "failed", pipeline_url: `https://ci.example/${host}/old`, sha: "abc123"},
+  });
+  await page.evaluate(s => mc.update(s), {...SNAP, ts: 2, rev: "s:1", pucks: [failed("local"), failed("remote")]});
+  await page.click("#bar .seg button[data-view=list]");
+  // The local twin learns its pipeline was replaced by a passing one.
+  await page.locator("article.lrow[data-name='feat-x'][data-host='local']").click();
+  await page.evaluate(p => {
+    const req = window.__posts.filter(m => m.cmd === "page").pop().req;
+    mc.page({name: "feat-x", req, kind: "mr", facts: {branch: "feat-x", puck: p, mr_live: {pipeline: "success", pipeline_url: "https://ci.example/local/pass"}},
+      layout: {brief: "Local twin", sections: []}});
+  }, failed("local"));
+  assert.equal(await page.locator("#wp-next").count(), 0);
+  await page.click("#bar .back");
+  await page.locator("article.lrow[data-name='feat-x'][data-host='remote']").click();
+  assert.equal(await page.locator("#wp-next").count(), 1);
+  // A passive reply for the name keeps the remote twin's Fix CI (an error offers Retry).
+  await page.evaluate(() => mc.suggest({name: "feat-x", key: "ci", error: "boom"}, ""));
+  const retry = page.locator("#wp-next", {hasText: "Retry Fix CI"});
+  assert.equal(await retry.count(), 1);
+  // Retry asks for a fresh prompt, survives a board tick before its reply, then runs once.
+  await retry.click();
+  const ask = await lastPost(page, "suggest");
+  assert.ok(ask.retry, "the retry asks for a fresh prompt");
+  await page.evaluate(s => mc.update(s), {...SNAP, ts: 3, rev: "s:2", pucks: [failed("local"), failed("remote")]});
+  const runs = (await posts(page, "run")).length;
+  await page.evaluate(t => mc.suggest({name: "feat-x", key: "ci", label: "Fix lint", prompt: "Fix lint."}, t), ask.retry);
+  assert.equal((await posts(page, "run")).length, runs + 1, "the retried click runs once");
+});
+
+test("a board Fix CI click for one twin still runs when the other twin's page is open as its reply comes", async page => {
+  const failed = host => puck("feat-x", {
+    _runHost: host, suggest_key: "ci", step: "ci_green", state: "needs", moves: [],
+    mr: {iid: 42, title: "Fix login", state: "opened", draft: false, source_branch: "feat-x",
+      target_branch: "main", pipeline: "failed", pipeline_url: `https://ci.example/${host}/old`, sha: "abc123"},
+  });
+  const snap = {...SNAP, ts: 2, rev: "s:1", pucks: [failed("local"), failed("remote")]};
+  await page.evaluate(s => mc.update(s), snap);
+  await page.click("#bar .seg button[data-view=list]");
+  // The card's retry (no page open) belongs to the first twin.
+  await page.evaluate(() => { mc.suggest({name: "feat-x", key: "ci", error: "boom"}, ""); nextStep("feat-x") });
+  const ask = await lastPost(page, "suggest");
+  assert.ok(ask.retry);
+  await page.locator("article.lrow[data-name='feat-x'][data-host='remote']").click();
+  // The remote page learns its own pipeline passed: that expires nothing on the local twin.
+  await page.evaluate(p => {
+    const req = window.__posts.filter(m => m.cmd === "page").pop().req;
+    mc.page({name: "feat-x", req, kind: "mr", facts: {branch: "feat-x", puck: p, mr_live: {pipeline: "success", pipeline_url: "https://ci.example/remote/pass"}},
+      layout: {brief: "Remote twin", sections: []}});
+  }, failed("remote"));
+  assert.equal(await page.locator("#wp-next").count(), 0);
+  await page.evaluate(s => mc.update(s), {...snap, ts: 3, rev: "s:2"});
+  const runs = (await posts(page, "run")).length;
+  await page.evaluate(t => mc.suggest({name: "feat-x", key: "ci", label: "Fix lint", prompt: "Fix lint."}, t), ask.retry);
+  assert.equal((await posts(page, "run")).length, runs + 1, "the board click runs once");
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;
