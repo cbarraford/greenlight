@@ -200,6 +200,9 @@ def test_codex_rows_cut_to_a_narrow_pane_keep_it_working():
         assert ade_common.screen_state([timer, *pane[2:]])["state"] == ("working" if "interrupt)" in timer else "finished")  # no command under it
         assert ade_common.screen_state([*pane[:4], *CODEX_RUN])["state"] == "waiting_for_user"
         assert ade_common.screen_state([*pane[:2], "⚠ weekly limit: 0% left", "Weekly limit reached", *pane[4:]])["state"] == "rate_limited"
+        heads_up = "⚠ Heads up, you have less than 5% of your weekly limit left. Run /status for a breakdown."
+        if "interrupt)" in timer:  # real panes print both notices under a running wait
+            assert ade_common.screen_state([*pane[:2], heads_up, "    ⚠ weekly limit: only 4% left · resets at 11:00 PM on 18 Dec · /status", *pane[4:]])["state"] == "working"
 
 
 def test_codex_hooks_menu_survives_wrapped_choice():

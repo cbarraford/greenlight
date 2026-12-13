@@ -3143,7 +3143,10 @@ def _final_message(ag, visible):
         rows.pop()
     if ag.get("type") == "codex":
         start = max((i for i, x in enumerate(rows) if x.startswith("• ")), default=None)
-        return [] if start is None or CODEX_TOOL_ROW.match(rows[start]) else rows[start:]
+        if start is None or any(x.startswith(("›", "■")) for x in rows[start:]):  # you wrote, or stopped it, since
+            return []
+        tool = CODEX_TOOL_ROW.match(rows[start]) and any(x.lstrip().startswith("└") for x in rows[start + 1:start + 3])
+        return [] if tool else rows[start:]
     out: list[str] = []
     for line in reversed(rows):
         out.insert(0, line.removeprefix("● "))
@@ -3178,8 +3181,8 @@ def _completed_handoff(ws, visible):
 
 
 # a statement before a push question can still hand the user a decision
-DIRECTIVE_RE = re.compile(r"(?:^|[.!:;]\s+)(?:please|choose|pick|select|decide|confirm)\b|"  # an imperative sentence
-                          r"\b(?:decide|decision|whether|need (?:you|your)|wait(?:ing)? (?:for|on) (?:you|your))\b", re.I)
+DIRECTIVE_RE = re.compile(r"(?:^|[.!:;]\s+)(?:please|choose|pick|select|decide|confirm|reply|answer|respond|tell|let me)\b|"
+                          r"\b(?:decide|decision|whether|approv\w*|needs? (?:you|your)|wait(?:ing)? (?:for|on) (?:you|your))\b", re.I)
 PUSH_ASK_RE = re.compile(r"(?P<lead>.*[.!:]\s+)?(?:Waiting for confirmation to proceed with the rebased history\.|"
                          r"(?:Should I|May I|Can I|Do you want me to|Would you like me to) push"
                          r"(?: (?:it|this|these commits|the commits|the changes|the branch|the rebased branch))?(?: now)?\?)", re.I | re.S)
@@ -3187,7 +3190,7 @@ PUSH_ASK_RE = re.compile(r"(?P<lead>.*[.!:]\s+)?(?:Waiting for confirmation to p
 
 def push_only(question, said=""):
     """The question, and the reply it ends, ask nothing but push approval (Full send gives that)."""
-    question = re.sub(r"\n\s*Next: none$", "", (question or "").strip()).strip()
+    question = re.sub(r"\s+Next: none$", "", (question or "").strip()).strip()  # a stored question is flattened
     ask = PUSH_ASK_RE.fullmatch(question)
     rest = [(said or "").removesuffix(question).strip(), (ask["lead"] or "").strip() if ask else ""]
     return bool(ask) and not any(REPLY_ASKS_RE.search(x) or DIRECTIVE_RE.search(x) for x in rest)
@@ -3256,8 +3259,9 @@ def _last_rebase_choice(lines):
         elif line.startswith("  "):
             parts[-1] += " " + line.strip()
     if len(parts) >= 3 and parts[0].endswith("?"):
-        text = ade_common.clean_prompt_str(" ".join(parts))  # for display: a narrow pane's choices, whole
-        return text if len(text) <= 4000 else f"{text[:1000]} … {text[-2900:]}"  # the question and its choices, both ends
+        each = 4000 // len(parts) - 4  # for display: a narrow pane's choices, whole; a long one keeps both ends
+        parts = [p if len(p) <= each else f"{p[:each // 3]} … {p[-(each - each // 3 - 3):]}" for p in parts]
+        return ade_common.clean_prompt_str(" ".join(parts))
     return ""
 
 
@@ -3579,7 +3583,9 @@ def _hold_reply(ws, q):
     ag = ws["agent"]
     reply_asking(ag, q)
     ws["next"].update(owner="me", action=waiting_action(ag))
-    remember_ask(ws.get("id"), prompt_text(ag))
+    import orchestrate  # noqa: PLC0415
+    if not (push_only(q) and orchestrate.open_question(ws)):  # a push ask never replaces a real question saved earlier
+        remember_ask(ws.get("id"), prompt_text(ag))
 
 
 def agent_overlay(ws, terminals):

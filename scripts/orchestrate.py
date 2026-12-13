@@ -1219,12 +1219,11 @@ def target_unconfirmed(r):
     mr, card = r.get("mr") or {}, ws_state.load(r["card"]) if r.get("card") else {}
     drift, target = card.get("steward_drift"), mr.get("target_branch") or ""
     if drift and _drift_confirmed_in_inbox(drift, ws_state.decision_records()):
-        if drift.get("target") == target:
-            return False
-        # you confirmed one new target, not whatever the PR points at now
-        card, drift = {**card, "steward_target": drift.get("target"), "steward_drift": None}, None
+        return drift.get("target") != target  # you confirmed one new target, not whatever the PR points at now
     if not card.get("steward") and not drift:
         return False
+    if card.get("steward_target") and target and target != card["steward_target"]:
+        return True  # live forge state: no stale-scan grace for a push
     act = _steward_drift_action(card, mr.get("sha") or "", target, drift)
     return act is not None and "target_changed" in (act.get("kind"), (drift or {}).get("kind"))
 
@@ -3020,7 +3019,8 @@ def _check_dispatch_mr_and_peers(r, name, a, live, v, current, peers):
         if any(d.get("pending") for d in peer_card["dispatches"]):
             return None, [f"left {name}: another workspace has a pending launch for this MR"]
         forks = peer_card.get("forks", {})  # a publish has its own sig; the user's decision sits under the peer's step
-        verdict = forks.get(a["sig"]) or (forks.get(sig(peer)) if a.get("publish") and peer.get("next") else None) or {}
+        pushes = a.get("publish") or (r["next"].get("step") == "verified" and may_push(r) and bool(local_ahead(r)))
+        verdict = forks.get(a["sig"]) or (forks.get(sig(peer)) if pushes and peer.get("next") else None) or {}
         if (verdict.get("choice") == FORK[-1] and verdict.get("done")
                 and not ((ans := fork_answer(verdict, ws_state.decision_records())) and ans.get("choice") == 0)):
             if v and v.get("provider") == "user" and v.get("choice") != FORK[-1]:
@@ -3052,8 +3052,8 @@ def _recover_local(r, card):
             or r["next"]["step"] not in ("ci_green", "no_conflicts", "reviewed", "verified", "threads")):
         return None
     status = fullsend.relation(r)
-    if status not in ("dirty", "diverged", "rebase", "ahead") or open_question(r):
-        return None  # an unanswered question goes to the step's worker, who asks it again before anything is published
+    if status not in ("dirty", "diverged", "rebase", "ahead"):
+        return None
     import local_gates  # noqa: PLC0415
     head = local_gates.head_sha(r["path"])
     target = (local_gates._git(r["path"], "rev-parse", "--verify", f"refs/remotes/origin/{mr.get('target_branch')}") or "").strip()
@@ -3069,11 +3069,12 @@ def _recover_local(r, card):
     tried, ok = len(spent), bool(head) and may_push(r) and not held(r)
     fresh = ok and not here and tried < MAX_AUTO_ATTEMPTS
     if fresh and status == "ahead":
-        return {"do": "dispatch", "sig": token, "publish": head, "fast_forward": True}
+        return None if open_question(r) else {"do": "dispatch", "sig": token, "publish": head, "fast_forward": True}
     key = fullsend.hold_key(r, head, status) + (f":{tried}" if tried else "")  # each push that didn't land is asked about afresh
     yes = fullsend.push_approval(r, head) if status == "diverged" else None
     if ok and status == "diverged" and (yes["key"] == key and yes.get("choice") == 0 if yes else fresh) and fullsend.rebase_matches(r, head, target):
-        return {"do": "dispatch", "sig": token, "publish": head}
+        # an unanswered question goes to the step's worker, who asks it again before anything is published
+        return None if open_question(r) else {"do": "dispatch", "sig": token, "publish": head}
     return {"do": "skip", "why": LOCAL_HOLDS[status], "local_hold": key, "hold": {"status": status, "head": head, "tried": tried}}
 
 
