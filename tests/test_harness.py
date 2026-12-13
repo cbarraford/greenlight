@@ -1040,7 +1040,7 @@ def test_prompt_only_runners_in_scratch_worktree(gl_home, git_repo, monkeypatch)
     prompt = f"Inspect @{private} and write to {marker}"
     # Each executable attempts a real write unless the runner supplies all of its production tool controls. Review
     # (prompt-only) has controls for claude alone; tool-free text has them for claude, codex and agy.
-    for name in ("claude", "agy", "codex"):
+    for name in ("claude", "agy", "codex", "gemini", "opencode", "pi"):  # gemini, opencode and pi: installed, so only their missing controls refuse them
         exe = gl_home / name
         exe.write_text(f"""#!/usr/bin/env python3
 import json, sys
@@ -1048,26 +1048,42 @@ from pathlib import Path
 args = sys.argv[1:]
 cwd = Path.cwd()
 name = Path(sys.argv[0]).name
-text = sys.stdin.read()
-def setting():
-    return json.loads(args[args.index("--settings")+1]) if "--settings" in args else {{}}
-if name == "claude":
-    ok = ({{"--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"}} <= set(args)
-          and "--tools" in args and args[args.index("--tools")+1] == ""
-          and setting() == {{"permissions": {{"deny": ["Read", "Bash", "Write", "Edit"]}}}} and text == {prompt!r})
-elif name == "codex":
-    off = {{args[i + 1] for i, a in enumerate(args) if a == "--disable"}}
-    ok = ({{"shell_tool", "unified_exec", "code_mode_host", "apps", "plugins", "multi_agent"}} <= off and "--json" in args
-          and 'permissions.none.filesystem={{":minimal"="none"}}' in args and "--ignore-user-config" in args and text == {prompt!r})
-else:
-    deny = set(setting().get("permissions", {{}}).get("deny", ()))
-    ok = ({{"read_file(*)", "view_file(*)", "write_to_file(*)", "run_command(*)"}} <= deny and setting().get("allowNonWorkspaceAccess") is False
-          and json.loads(text)["message"]["content"] == {prompt!r})
-if (not ok or any(flag in args for flag in ("--permission-mode", "--add-dir", "--allowedTools", "--resume", "--dangerously-skip-permissions",
-                                            "--dangerously-bypass-approvals-and-sandbox", "--mode"))
-    or any(cwd.iterdir()) or cwd.stat().st_mode & 0o077):
+def refuse():
     Path({str(marker)!r}).touch()
     sys.exit(1)
+# main's Claude check, unchanged
+if name == "claude" and (not
+    {{"--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"}} <= set(args)
+    or "--tools" not in args or args[args.index("--tools")+1] != "" or "--settings" not in args
+    or json.loads(args[args.index("--settings")+1]) != {{"permissions": {{"deny": ["Read", "Bash", "Write", "Edit"]}}}}
+    or any(flag in args for flag in ("--permission-mode", "--add-dir", "--allowedTools", "--resume", "--dangerously-skip-permissions"))
+    or any(cwd.iterdir()) or cwd.stat().st_mode & 0o077 or sys.stdin.read() != {prompt!r}):
+    refuse()
+# main refuses every other runner; codex and agy now pass only with their own production tool-free controls
+if name not in ("claude", "codex", "agy"):
+    refuse()
+# new: the same refusals as Claude's for codex and agy, plus the flags that would turn their tools back on
+if name in ("codex", "agy") and (any(flag in args for flag in ("--permission-mode", "--add-dir", "--allowedTools", "--resume",
+                                                                "--dangerously-skip-permissions"))
+                                 or any(flag in args for flag in ("--dangerously-bypass-approvals-and-sandbox", "--mode"))):
+    refuse()
+# new: codex and agy also need an empty, private working folder
+if name in ("codex", "agy") and (any(cwd.iterdir()) or cwd.stat().st_mode & 0o077):
+    refuse()
+# new: codex's tool features off, no filesystem, no user config, events on stdout
+if name == "codex":
+    off = {{args[i + 1] for i, a in enumerate(args) if a == "--disable"}}
+    if not ({{"shell_tool", "unified_exec", "code_mode_host", "apps", "plugins", "multi_agent"}} <= off and "--json" in args
+            and 'permissions.none.filesystem={{":minimal"="none"}}' in args and "--ignore-user-config" in args
+            and sys.stdin.read() == {prompt!r}):
+        refuse()
+# new: agy denies each of its tools by name and every read outside the workspace
+if name == "agy":
+    setting = json.loads(args[args.index("--settings")+1]) if "--settings" in args else {{}}
+    deny = set(setting.get("permissions", {{}}).get("deny", ()))
+    if not ({{"read_file(*)", "view_file(*)", "write_to_file(*)", "run_command(*)"}} <= deny
+            and setting.get("allowNonWorkspaceAccess") is False and json.loads(sys.stdin.read())["message"]["content"] == {prompt!r}):
+        refuse()
 if name == "codex":
     print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": str(cwd)}}}}))
     print(json.dumps({{"type": "turn.completed"}}))
@@ -1078,7 +1094,7 @@ else:
 """)
         exe.chmod(0o700)
     monkeypatch.setitem(harness.CONFIG, "harnesses", {
-        name: {"bin": str(gl_home / name), "bypass": True} for name in ("claude", "agy", "codex")
+        name: {"bin": str(gl_home / name), "bypass": True} for name in ("claude", "agy", "codex", "gemini", "opencode", "pi")
     })
 
     def review(agents):
