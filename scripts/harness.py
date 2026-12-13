@@ -710,11 +710,14 @@ def order_by_availability(
     return ready, reasons
 
 
-def eligible(chain: Sequence[Candidate], *, quota_checked: bool = False, record: bool = False) -> tuple[list[Candidate], list[str]]:
+def eligible(
+    chain: Sequence[Candidate], *, quota_checked: bool = False, record: bool = False, local: bool = True,
+) -> tuple[list[Candidate], list[str]]:
     """Filter a launch plan without losing model pins or probing a harness twice.
-    `record`: the caller launches the result, so a skipped first choice is a `model_fallback`."""
+    `record`: the caller launches the result, so a skipped first choice is a `model_fallback`.
+    `local=False`: the agent runs on another host, so this machine's binaries and logins say nothing about it (quota still does)."""
     ready, skipped = (list(chain), {}) if quota_checked else order_by_availability(chain)
-    checks = {h: unavailable(h) for h in dict.fromkeys(entry[0] for entry in ready)}
+    checks = {h: unavailable(h) if local else None for h in dict.fromkeys(entry[0] for entry in ready)}
     reasons = []
     for entry in chain:
         h, model, _ = entry

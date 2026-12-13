@@ -1138,3 +1138,12 @@ def test_eligible_records_a_fallback_when_the_first_choice_is_skipped(gl_home, m
     assert harness.eligible(chain, record=True)[0] == chain and not events  # first choice launches: no fallback
     monkeypatch.setattr(harness, "unavailable", lambda h: "missing")
     assert harness.eligible(chain, record=True)[0] == [] and not events  # nothing launches: nothing to fall back to
+
+
+def test_eligible_on_another_host_skips_local_checks_but_keeps_quota(gl_home, monkeypatch):
+    monkeypatch.setattr(harness, "unavailable", lambda h: "missing")
+    chain = [("claude", "opus", None), ("codex", "gpt-test", None)]
+    assert harness.eligible(chain)[0] == []
+    assert harness.eligible(chain, local=False) == (chain, [])
+    monkeypatch.setattr(harness, "is_capped", lambda h, m, now=None: "cooldown" if h == "claude" else None)
+    assert harness.eligible(chain, local=False) == ([("codex", "gpt-test", None)], ["claude:opus (cooldown)"])

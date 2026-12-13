@@ -1544,7 +1544,7 @@ def local_twin(w, twins):
     return next((x for x in twins if greenlight.is_local(x) and same(x)), w)
 
 
-def _launch_available(launch, agent, pick=None, fallback_order=None, defer_agent=None, verifier=None):
+def _launch_available(launch, agent, pick=None, fallback_order=None, defer_agent=None, verifier=None, local=True):
     """Start a workspace agent on a configured model with quota left."""
     chain = workspace_chain(pick or (harness.canonical(agent), None, None))
     if fallback_order:
@@ -1556,7 +1556,7 @@ def _launch_available(launch, agent, pick=None, fallback_order=None, defer_agent
         chain = fullsend.verifier_candidates(verifier, chain)
         if not chain:
             return None, {"error": "Choose a verifier model different from the Full send model."}
-    ready, skips = harness.eligible(chain, record=True)
+    ready, skips = harness.eligible(chain, record=True, local=local)
     error = "No eligible workspace models: " + ", ".join(skips)
     for i, (engine, model, effort) in enumerate(ready):
         try:
@@ -1598,7 +1598,7 @@ def _tree_new_launch(call, w, new, wid, goal, gate):
     def launch_remote(engine, model, effort, **_):
         return call("agent", "launch", "--agent", engine, "--worktree", f"id:{wid}",
                     *(["--prompt", prompt] if goal else []), *launch_flags((engine, model, effort)))
-    return _launch_available(launch_remote, agent)[1]
+    return _launch_available(launch_remote, agent, local=False)[1]
 
 
 def tree_new(path, o):
@@ -2375,7 +2375,7 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
         return greenlight.orca("agent", "launch", "--agent", engine, "--worktree", f"id:{w['worktreeId']}",
                                "--prompt", prompt + push_rule, *launch_flags((engine, model, effort)))
     a, result = _launch_available(launch, agent, pick, fallback_order=rest if kind == "verify" else None,
-                                  defer_agent=builder, verifier=row if kind == "verify" else None)
+                                  defer_agent=builder, verifier=row if kind == "verify" else None, local=greenlight.is_local(w))
     if a is None:
         return result
     if step := _attempt_step(row, kind, saved):
