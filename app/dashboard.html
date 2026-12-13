@@ -3851,7 +3851,7 @@ function answerKeys(e){
   if (isTyping(e.target) || e.metaKey || e.ctrlKey) return;
   if (e.key === "Enter" && e.target.tagName !== "BUTTON" && trustSheet(p)) { e.preventDefault(); closeAnswer(); return p.full_send ? toBasement(p.name) : openPage(p.name) }  // its one action: answered in the workspace, never sent from here
   if (qs && (e.key === "ArrowRight" || e.key === "ArrowLeft")) { e.preventDefault(); b.step = Math.max(0, Math.min(qs.length, b.step + (e.key === "ArrowRight" ? 1 : -1))); return bNext() }
-  if (e.key === "j" || e.key === "J") { const nx = nextWaiting(p.name); if (nx && !e.repeat) { e.preventDefault(); ui.answering = nx.name; ui.afull = false; ui.answerAt = Date.now(); render(); document.getElementById("ahead")?.focus() } return }
+  if (e.key === "j" || e.key === "J") { const nx = nextWaiting(p.name); if (nx && !e.repeat) { e.preventDefault(); fsForget(nx.name); ui.answering = nx.name; ui.afull = false; ui.answerAt = Date.now(); render(); document.getElementById("ahead")?.focus() } return }
   if (!/^[1-9]$/.test(e.key) || e.repeat || justSwapped()) return;  // a held key or a double tap never answers the agent that just came up
   const d = +e.key;
   if (qs) {
@@ -3972,20 +3972,26 @@ function pingBox(q, name){
       h("button", {type:"submit", class:"btn", disabled: st.sending}, "Send")),
     st.sending ? h("div", {class:"ast"}, `Sending “${short(st.sentText, 60)}”…`) : null);
 }
-function openAnswer(name){ ui.answering = name; ui.answerNote = null; render(); const i = document.querySelector(".abox .aopts button") ? document.getElementById("ahead") : document.getElementById("areply") || document.getElementById("atrust"); if (i) i.focus() }  // options: read the question first, nothing sends by accident
+function openAnswer(name){ fsForget(name); ui.answering = name; ui.answerNote = null; render(); const i = document.querySelector(".abox .aopts button") ? document.getElementById("ahead") : document.getElementById("areply") || document.getElementById("atrust"); if (i) i.focus() }  // options: read the question first, nothing sends by accident
 /* a Full send workspace that needs you with no question open (answered, dismissed, or held back as a repeat): dash.py ask has
    Greenlight write one (asks.write_for); it comes like any other, and the sheet shows it in place of this */
 const fsWrites = p => { const a = ui.ask[p.name]; return !!p.full_send && fsNeeds(p) && !asking(p) && !(a && (a.sending || chatLive(a))) };  // never over a reply being sent or a chat
 /* each wait has a deadline (issue 605): a reply that never comes (an older backend, a dropped ssh), or a question written that never
    shows on this puck, falls back to the terminal like an error does. A question that comes later still replaces it */
 const FS_WRITING_MS = 120e3, FS_WRITTEN_MS = 45e3;
+let fsSeq = 0;
 function fsWriteBy(name, st, ms){
-  const at = st.at = Date.now();
-  setTimeout(() => { if (ui.fsWrite[name] === st && st.at === at && !st.err) { Object.assign(st, {loading: false, late: true}); render() } }, ms);
+  clearTimeout(st.timer);
+  st.timer = setTimeout(() => { if (ui.fsWrite[name] === st && !st.err) { Object.assign(st, {loading: false, late: true}); render() } }, ms);
+}
+function fsForget(name, always){  // Answer again asks again; a question that came for it settles the write (always: even one in flight)
+  const w = ui.fsWrite[name];
+  if (w && (always || !w.loading)) { clearTimeout(w.timer); delete ui.fsWrite[name] }
 }
 function fsNeedsBox(p){
   const st = ui.fsWrite[p.name] ||= {}, sig = [p.state, p.step, p.why, p.action].join("\n");
-  if (st.wrote !== sig && !st.loading) Object.assign(st, {wrote: sig, loading: true, resp: null, err: null, late: false}), post({cmd: "ask", name: p.name, write: true}), fsWriteBy(p.name, st, FS_WRITING_MS);
+  if (st.wrote !== sig && !st.loading) Object.assign(st, {wrote: sig, loading: true, resp: null, err: null, late: false, seq: ++fsSeq}),
+    post({cmd: "ask", name: p.name, write: true, seq: st.seq}), fsWriteBy(p.name, st, FS_WRITING_MS);
   const what = p.full_send_status || p.action || p.why || "", done = st.resp && !st.loading;
   return h("div", {class:"abox"},
     h("div", {class:"shd"}, statusPill("orange", "Needs you"), h("small", {style:"flex-grow:1"}, "No question is open, so greenlight is writing one")),
@@ -4007,7 +4013,7 @@ function answerSheet(){
       h("div", {class:"shd"}, h("h2", {id:"ahead", tabindex:"-1", style:"flex-grow:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;outline:0"}, mrTitle(p)),
         waiting > 1 ? h("span", {class:"awaitn"}, `${waiting} waiting`) : null,
         nx ? h("button", {class:"btn ico", id:"anext", "aria-label":`Next agent that needs you: ${mrTitle(nx)}`, title:"Next agent that needs you (J)",
-          onclick: () => { ui.answering = nx.name; ui.afull = false; ui.answerAt = Date.now(); render(); document.getElementById("ahead")?.focus() }}, icon("chevron-down", 14)) : null,
+          onclick: () => { fsForget(nx.name); ui.answering = nx.name; ui.afull = false; ui.answerAt = Date.now(); render(); document.getElementById("ahead")?.focus() }}, icon("chevron-down", 14)) : null,
         p.path ? h("button", {class:"btn sm", id:"ajump", title: basementTip(p), onclick: () => { closeAnswer(); toBasement(p.name) }}, icon("terminal", 12), "Jump") : null,
         trustSheet(p) ? null : h("button", {class:"btn sm", onclick: () => { closeAnswer(); openPage(p.name) }}, "Open workspace"),  // a trust sheet's body has it as its one action
         h("button", {class:"btn ico", "aria-label":"Close", onclick: closeAnswer}, icon("close", 14))),
@@ -4015,7 +4021,7 @@ function answerSheet(){
       ping ? pingBox(p.asked, p.name) : fsWrites(p) ? fsNeedsBox(p) : answerBox(p)));
 }
 function closeAnswer(){
-  const n = ui.answering, w = n && ui.fsWrite[n]; if (w && !w.loading) delete ui.fsWrite[n];  // Answer again asks again (the same state after a dismiss, or an error)
+  const n = ui.answering; if (n) fsForget(n);  // Answer again asks again (the same state after a dismiss, or an error)
   const back = ui.answerBack; ui.answering = ui.answerBack = ui.answerNote = null; render();
   ringBack(back);  // a (from j/k): back where it was
 }
@@ -6521,7 +6527,9 @@ window.mc = {
     const ids = new Set(ui.bell.asked.map(q => q.id));
     for (const id in ui.pingAns) if (!ids.has(id)) delete ui.pingAns[id];  // answered, superseded or resolved: its lift drops
     for (const id in ui.pingAns) ui.pingAns[id].sending = false;  // still waiting after a send: it didn't land, let them retry
-    relift(); render();
+    relift();
+    for (const n in ui.fsWrite) if (puckOf(n)?.asked) fsForget(n, true);  // its question came: a dismiss later asks again, no timer left
+    render();
   },
   chat(open, n){ ui.chat = {open, n}; render() },
   decisions(d){ ui.decisions = d && typeof d === "object" ? {pings: arr(d.pings), approvals: arr(d.approvals), busy: !!d.busy, claude: d.claude !== false} : null; render() },  // the queue's app-side gates
@@ -6673,12 +6681,15 @@ window.mc = {
     }
     relift(); render();
   },
+  fsWrote(r){  // dash.py ask --write's reply to fsNeedsBox, with its seq: "written" only when a question went out for this puck
+    const w = r && typeof r === "object" && ui.fsWrite[r.name];
+    if (!w || !w.loading || r.seq !== w.seq) return;  // its card moved on: closed, settled, or a newer write
+    const ok = !r.error && r.kind === "written";  // anything else (an older backend's agent prompt too) wrote nothing
+    Object.assign(w, {loading: false, resp: ok ? {kind: "written"} : null, err: ok ? null : String(r.error || "nothing was written")});
+    if (ok) fsWriteBy(r.name, w, FS_WRITTEN_MS); else clearTimeout(w.timer);
+    render();
+  },
   asked(r){
-    const w = ui.fsWrite[r.name];
-    if (r.write) {  // fsNeedsBox's: a question written, only ever its own write's reply (a finished agent's last words are none: issue 605)
-      if (w && w.loading) { Object.assign(w, {loading: false, resp: r.error ? null : r, err: r.error || null}); if (!r.error) fsWriteBy(r.name, w, FS_WRITTEN_MS) }
-      return render();
-    }
     const st = ui.ask[r.name]; if (!st) return;
     if (st.suggesting && !st.loading && !r.suggest && (r.error || r.kind === "prompt")) {  // the second ask: the reply suggestions, after the message already showed (a failed one keeps it)
       st.suggesting = false;

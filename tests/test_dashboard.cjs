@@ -2797,6 +2797,11 @@ test("full send: an agent at a trust prompt reads Answer, and its question's one
   assert.deepEqual([await page.evaluate(() => [ui.page, ui.answering]), (await posts(page, "basement")).length], [[null, null], 2]);
   assert.equal((await posts(page, "answer")).length, 0);
 });
+// the reply to the card's latest write (Swift's mc.fsWrote, with that write's seq unless one is given)
+const fsWrote = async (page, name, r) => {
+  const a = (await posts(page, "ask")).filter(m => m.name === name && m.write).pop();
+  await page.evaluate(r => mc.fsWrote(r), {name, seq: a.seq, ...r});
+};
 test("full send: a row that needs you with no question open asks for one, waits for it, then shows it in the same window", async page => {
   const s = fsSnap();
   Object.assign(s.pucks[2], {state: "raised", why: "your move", action: "waiting on your answer: a dispatch didn't move it", agent: {...s.pucks[2].agent, state: "done", asking: null}});
@@ -2810,7 +2815,9 @@ test("full send: a row that needs you with no question open asks for one, waits 
   assert.match(await page.textContent(".sheet .abox"), /waiting on your answer: a dispatch didn't move it.*Writing the question/s);
   await page.evaluate(() => mc.asked({name: "plan-c", kind: "prompt", question: "Rebased locally. Push it?", options: []}));  // a finished agent's last words (issue 605)
   assert.match(await page.textContent(".sheet .abox"), /Writing the question/, "another ask's reply, nothing written, read as Written");
-  await page.evaluate(() => mc.asked({name: "plan-c", kind: "written", write: true}));
+  await fsWrote(page, "plan-c", {kind: "written", seq: -1});
+  assert.match(await page.textContent(".sheet .abox"), /Writing the question/, "an older write's late reply settled this one");
+  await fsWrote(page, "plan-c", {kind: "written"});
   assert.match(await page.textContent(".sheet .abox"), /Written: it shows here in a moment/);
   await page.evaluate(s => mc.update({...s, ts: 2}), s);
   assert.equal((await asks()).length, 1, "a refresh asked again");
@@ -2821,11 +2828,11 @@ test("full send: a row that needs you with no question open asks for one, waits 
   await page.click("#fsans-plan-c");
   assert.equal((await asks()).length, 2, "Answer again on the same state didn't ask for the question again");
   assert.match(await page.textContent(".sheet .abox"), /Writing the question/);
-  await page.evaluate(() => mc.asked({name: "plan-c", kind: "written", write: true}));
+  await fsWrote(page, "plan-c", {kind: "written"});
   await page.keyboard.press("Escape");
   await page.evaluate(s => { s.pucks[2].step = "verified"; mc.update(s) }, s);
   await page.click("#fsans-plan-c");
-  await page.evaluate(() => mc.asked({name: "plan-c", error: "the model didn't answer", write: true}));
+  await fsWrote(page, "plan-c", {error: "the model didn't answer"});
   assert.match(await page.textContent(".sheet .abox"), /couldn't be written: the model didn't answer\. Jump to its terminal/);
   await page.keyboard.press("Escape");
   await page.click("#fsans-plan-c");
@@ -2838,7 +2845,7 @@ test("full send: a written question that never shows, or a write that never answ
   Object.assign(s.pucks[2], {state: "raised", why: "your move", action: "agent is waiting on you · Local and remote histories have diverged", agent: {...s.pucks[2].agent, state: "done", asking: null}});
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
   await page.click("#fsans-plan-c");
-  await page.evaluate(() => mc.asked({name: "plan-c", kind: "written", write: true}));
+  await fsWrote(page, "plan-c", {kind: "written"});
   await page.clock.fastForward(45000 - 1000);
   assert.match(await page.textContent(".sheet .abox"), /Written: it shows here in a moment/, "gave up before the question had time to come");
   await page.clock.fastForward(2000);
@@ -2850,14 +2857,23 @@ test("full send: a written question that never shows, or a write that never answ
   const late = await page.textContent(".sheet");
   assert.match(late, /plan-c: Push the rebased branch\?/, "a late question didn't replace the fallback");
   assert.doesNotMatch(late, /hasn't shown up/);
-  await page.evaluate(() => mc.bell(0, false, []));
+  const n = (await posts(page, "ask")).length;
+  await page.evaluate(() => mc.bell(0, false, []));  // dismissed or answered elsewhere, the sheet still open: a new question is written
+  assert.match(await page.textContent(".sheet .abox"), /Writing the question/, "a stale fallback stood in for a new question");
+  assert.equal((await posts(page, "ask")).length, n + 1);
+  await fsWrote(page, "plan-c", {kind: "written"});
   await page.keyboard.press("Escape");
   await page.evaluate(s => { s.pucks[2].step = "verified"; mc.update({...s, ts: 2}) }, s);
   await page.click("#fsans-plan-c");  // no reply at all (an older backend, a dropped ssh): the writing spinner gives up too
   await page.clock.fastForward(120000 + 1000);
   assert.match(await page.textContent(".sheet .abox"), /The question hasn't shown up here\. Jump to its terminal/);
-  await page.evaluate(() => mc.asked({name: "plan-c", kind: "written", write: true}));  // a reply after the deadline doesn't bring the spinner back
+  await fsWrote(page, "plan-c", {kind: "written"});  // a reply after the deadline doesn't bring the spinner back
   assert.equal(await page.locator(".sheet .abox .spin").count(), 0);
+  await page.keyboard.press("Escape");
+  await page.click("#fsans-plan-c");  // an older backend ignores --write: the agent's prompt is no question written
+  assert.match(await page.textContent(".sheet .abox"), /Writing the question/, "Answer again after the deadline didn't ask again");
+  await fsWrote(page, "plan-c", {kind: "prompt", question: "Rebased locally. Push it?", options: []});
+  assert.match(await page.textContent(".sheet .abox"), /couldn't be written: nothing was written\. Jump to its terminal/);
   assert.deepEqual(page._errs || [], []);
 });
 test("full send: a reply being sent or a chat keeps its own box once its agent stops waiting; nothing is written over it", async page => {

@@ -4803,9 +4803,10 @@ def pinged(update=None):
     os.replace(tmp, f)
 
 
-def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None):
+def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False):
     """Serialize the decision, audit and outbox path across concurrent scans. A question about a Full send workspace goes out as
-    asks.compose writes it. auto_ok: its first option may be given for you though it's an `ask`. reuse: a record whose answers this repeats."""
+    asks.compose writes it. auto_ok: its first option may be given for you though it's an `ask`. reuse: a record whose answers this repeats.
+    never_auto: always asked, never answered for you (you opened its answer window: asks.write_for)."""
     _ensure_state_dir()
     q = None
     if reuse and reuse.get("acts"):
@@ -4815,6 +4816,8 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
             q = _mod("asks").compose(text, key, ws, kind, ask, auto_ok)
         except Exception as e:  # noqa: BLE001 - the caller's own question still goes out
             diag.event("ping", ping_kind=kind, op="compose", err=type(e).__name__)
+    if q and never_auto:
+        q = q | {"auto": None}
     with (STATE / "ping.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         diag.event("ping", ping_kind=kind, ws_n=len(ws or ()), proactive=proactive, ask=ask)

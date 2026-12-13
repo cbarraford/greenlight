@@ -213,8 +213,12 @@ extension App {
         if cmd == "ask" || cmd == "answer", let name = b["name"] as? String {
             let text = b["text"] as? String ?? ""
             if cmd == "answer" && text.isEmpty { return }
+            // the Full send card's: Greenlight writes its question (never the agent's last words); its reply, error or not, goes back
+            // to that card alone (mc.fsWrote), with the card's own seq so an older write's late reply never settles a newer one
+            let write = cmd == "ask" && b["write"] as? Bool == true, seq = b["seq"] as? Int ?? 0
+            let reply = write ? "window.mc && mc.fsWrote" : cmd == "ask" ? "window.mc && mc.asked" : "window.mc && mc.answered"
             guard isWsName(name) else {
-                from.callJS(cmd == "ask" ? "window.mc && mc.asked" : "window.mc && mc.answered", [["name": name, "error": badNameErr]])
+                from.callJS(reply, [["name": name, "error": badNameErr, "seq": seq]])
                 return
             }
             let h = workspaceHost(name: name, fallback: winHost), pyH = pyCmd(on: h)
@@ -222,7 +226,6 @@ extension App {
             let pick = b["pick"] as? Bool == true  // a menu option's key: refused once the menu is gone
             let batch = b["batch"] as? Bool == true  // every question of a picker at once: text is {"answers": [...]}
             let suggest = b["suggest"] as? Bool == true  // the second ask for an end-of-turn message: its reply suggestions (a model call)
-            let write = b["write"] as? Bool == true  // the Full send card: Greenlight writes its question, never the agent's last words
             let designFbs = fallbackCLIArgs(greenlight.activeDesignFallbacks, explicit: greenlight.designFallbacks != nil)
             let remote = cmd == "answer" ? "\(pyH)/dash.py answer \(shellQuote(name))\(chat ? " --chat" : "")\(pick ? " --pick" : "")\(batch ? " --batch" : "")"
                 : "\(pyH)/dash.py ask \(shellQuote(name))\(suggest ? " --suggest" : "")\(write ? " --write" : "") --model \(shellQuote(greenlight.designModel)) --effort \(shellQuote(greenlight.designEffort))\(designFbs)"
@@ -230,10 +233,13 @@ extension App {
             if cmd == "answer" { greenlight.log(.greenlight, name, .action, "\(chat ? "chatting with" : "answering") its agent: \(batch ? "\(text.count) characters of answers" : text)") }
             ssh(remote, on: h, stdin: text, onLine: { out += $0 }, onExit: { code in
                 if cmd == "answer" { chief.acted(name, "answer its agent", code, out) }
-                var fb: [String: Any] = ["name": name, "error": noAnswer(h, code)]
-                if write { fb["write"] = true }  // a failed write is the card's to show
-                let js = safeJSONPayload(out, fallback: fb)
-                from.callJSRawJSON(cmd == "ask" ? "window.mc && mc.asked" : "window.mc && mc.answered", js)
+                let fb: [String: Any] = ["name": name, "error": noAnswer(h, code)]
+                if write {
+                    var r = (out.hasPrefix("{") ? (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any] : nil) ?? fb
+                    r["seq"] = seq
+                    return from.callJS(reply, [r])
+                }
+                from.callJSRawJSON(reply, safeJSONPayload(out, fallback: fb))
             })
         }
         // The hover card's Next step: greenlight's next-step prompt for a workspace, and running a prompt there as a new agent.

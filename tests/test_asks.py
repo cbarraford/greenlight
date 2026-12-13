@@ -272,15 +272,32 @@ def test_dash_ask_with_no_agent_waiting_writes_greenlights_question(member, monk
 
 def test_dash_ask_write_writes_greenlights_question_though_a_finished_agent_has_a_last_message(member, monkeypatch, capsys):
     """Issue 605: the card asks with --write. A finished ("done") agent's last message is no question Greenlight wrote, so it never
-    stands in for one; every --write reply says it answers a write."""
+    stands in for one."""
     monkeypatch.setattr(dash, "ask_user", lambda name, **kw: {"name": name, "question": "Rebased locally. Push it?", "kind": "prompt", "options": []})
     monkeypatch.setattr(asks, "write_for", lambda name: {"name": name, "kind": "written"} if name == "footer" else None)
-    for argv, want in [(["footer", "--write"], {"name": "footer", "kind": "written", "write": True}),
-                       (["other", "--write"], {"name": "other", "error": "nothing of yours is waiting there", "write": True}),
+    for argv, want in [(["footer", "--write"], {"name": "footer", "kind": "written"}),
+                       (["other", "--write"], {"name": "other", "error": "nothing of yours is waiting there"}),
                        (["footer"], {"name": "footer", "question": "Rebased locally. Push it?", "kind": "prompt", "options": []})]:
         monkeypatch.setattr("sys.argv", ["dash.py", "ask", *argv])
         dash.main()
         assert json.loads(capsys.readouterr().out) == want, argv
+
+
+def test_dash_ask_write_prints_one_json_line_though_ping_talks(member, monkeypatch, capsys):
+    """greenlight.ping prints its notes (a gate's "held: …") to stdout; the app reads dash.py's stdout as one JSON object."""
+    monkeypatch.setattr(asks, "write_for", lambda name: print("held: asked scores 0.1 < 0.5; nothing sent") or {"name": name, "error": "it was held back"})
+    monkeypatch.setattr("sys.argv", ["dash.py", "ask", "footer", "--write"])
+    dash.main()
+    out = capsys.readouterr()
+    assert json.loads(out.out) == {"name": "footer", "error": "it was held back"} and "held:" in out.err
+
+
+def test_write_for_never_says_written_for_an_outbox_line_answered_for_you(member, monkeypatch):
+    def ping(*a, **k):
+        greenlight.outbox({"record": "r1", "text": "footer: go?", "key": "w1", "ws": ["footer"], "auto": {"id": "a1", "choice": "Go"}})
+        return {"asked": "r1"}
+    monkeypatch.setattr(greenlight, "ping", ping)
+    assert asks.write_for("footer") == {"name": "footer", "error": "it was answered for you"}
 
 
 @pytest.mark.parametrize("sent", [None, {"held": {"kind": "asked"}}, {"auto": "Leave it", "id": "a1"}, {"asked": None}])
@@ -313,6 +330,21 @@ def test_phase_me_asks_again_when_the_situation_changes_at_the_same_commit(membe
     r["next"]["action"] = "verification failed: the footer now hides two rows"
     assert orchestrate.phase_me([r], cards) == ["footer"]
     assert not decisions.is_open(next(d for d in decisions.load() if d["id"] == first["id"])) and decisions.is_open(decisions.load()[-1])
+
+
+def test_write_for_never_says_written_for_a_question_answered_for_you(member, monkeypatch):
+    """The real ping, no stand-in: an open question with no answers of its own is written again by the model, which is sure of
+    an answer Greenlight can give itself. That goes out answered ("Auto: …" in the app, never on the puck): no question to show."""
+    r, say = member
+    compose = asks.compose
+    monkeypatch.setattr(asks, "compose", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("model down")))
+    _ask(r, "footer: stuck.\nOptions: dispatch again | leave it", key="@stuck:footer:x", kind="agent-stuck", ask=True)
+    monkeypatch.setattr(asks, "compose", compose)
+    say["out"] = _reply(confidence=1.0)
+    got = asks.write_for("footer")
+    sent = greenlight.outbox_events()[-1]
+    assert not sent.get("auto"), "Greenlight answered the question you opened the window to answer"
+    assert got == {"name": "footer", "kind": "written"} and "footer" in sent["ws"], got
 
 
 def test_written_on_demand_keeps_the_callers_options_when_its_question_had_no_answers(member, monkeypatch):

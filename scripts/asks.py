@@ -287,10 +287,11 @@ def write_for(name):
     if rec:
         # without answers of its own, the caller's options go out again: its reader takes `choice` from them
         opts = "" if rec.get("acts") or not rec.get("options") else f"\nOptions: {' | '.join(rec['options'])}"
-        sent = greenlight.ping(rec["question"] + opts, rec["key"], [row["id"]], rec.get("kind"), ask=True, reuse=rec)
+        sent = greenlight.ping(rec["question"] + opts, rec["key"], [row["id"]], rec.get("kind"), ask=True, reuse=rec, never_auto=True)
     else:
         what = nx.get("action") or "it needs you"
-        sent = greenlight.ping(f"{row['name']}: {what[0].upper()}{what[1:]}. What should happen next?", key=row["id"], ws=[row["id"]], kind="asked", ask=True)
+        sent = greenlight.ping(f"{row['name']}: {what[0].upper()}{what[1:]}. What should happen next?", key=row["id"], ws=[row["id"]], kind="asked", ask=True,
+                               never_auto=True)
     if why := _not_written(sent, row, greenlight.outbox_events()):
         return {"name": name, "error": why}
     return {"name": name, "kind": "written"}
@@ -304,6 +305,8 @@ def _not_written(sent, row, events):
     ev = next((e for e in reversed(events) if e.get("record") == rid and e.get("text")), None)
     if not ev:
         return "nothing was sent"
+    if ev.get("auto"):  # the app files it under Answered, never on the puck
+        return "it was answered for you"
     if row["name"] not in (ev.get("ws") or []):
         return "it went out for another workspace"
     return ""
