@@ -87,6 +87,26 @@ test("failed CI: a newer live failure blocks the old retry until the board catch
   assert.ok(await page.$("#wp-next"));
 });
 
+test("failed CI: a passive reply during a newer live failure isn't recorded as an expired click", async page => {
+  const snap = failedSnapshot(), puck = snap.pucks[0], url = "https://ci.example/next";
+  await page.evaluate(s => mc.update(s), snap);
+  await page.click(".cell[data-name='plan-a']");
+  const req = (await posts(page, "page")).at(-1).req;
+  await page.evaluate(({req, puck, url}) => {
+    mc.page({name:puck.name, req, facts:{history:[], puck, mr_live:{pipeline:"failed", pipeline_url:url, jobs:[{status:"failed"}]}}});
+    mc.suggest({name:puck.name, key:"ci", label:"Fix lint", prompt:"Old fix."}, "");  // another window's or the queue's ask, not a click here
+  }, {req, puck, url});
+  assert.equal(await page.$("#wp-next"), null);
+  puck.mr.pipeline_url = url;  // the board catches up: same jobs fail on the same head, so the key stays
+  await page.evaluate(s => mc.update(s), snap);
+  assert.equal(await page.textContent("#wp-next"), "Preparing fix prompt");
+  const asks = await posts(page, "suggest");
+  assert.ok(asks.length && !asks.at(-1).retry, "a fresh passive ask replaces the one that answered under the old pipeline");
+  await page.evaluate(() => mc.suggest({name:"plan-a", key:"ci", label:"Fix lint", prompt:"Fix lint."}, ""));
+  assert.equal(await page.textContent("#wp-next"), "Fix lint");
+  assert.deepEqual(await posts(page, "run"), []);
+});
+
 test("failed CI: hover recovers a timed-out agent recheck after Back", async page => {
   const snap = failedSnapshot(), {req} = await retryFromPage(page, snap), puck = snap.pucks[0];
   await page.evaluate(({req, puck}) => {

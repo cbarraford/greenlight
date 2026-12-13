@@ -6434,7 +6434,12 @@ window.mc = {
     // A newer click in another window owns the launch. Settle this one as a passive reply.
     if (pending && !requested && !displaced.includes(pending.retry)) return;
     if (pending) ui.autorun.delete(name);
-    if ((pending?.page && pending.page !== ui.page) || (fixCI(p) && supersededCI(p))) {
+    if (!pending && fixCI(p) && supersededCI(p)) {
+      // A passive answer for a replaced pipeline. No click expired, so ask again once the board catches up.
+      if (sg?.loading) delete ui.sug[name];
+      relabelCard(name); return;
+    }
+    if (pending && (pending.page && pending.page !== ui.page || fixCI(p) && supersededCI(p))) {
       ui.sug[name] = {error:"Fix CI request expired", sig:skey(p)};
       relabelCard(name); return;
     }
