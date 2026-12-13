@@ -2452,6 +2452,7 @@ def test_an_answer_that_finishes_and_pushes_covers_the_commits_it_adds(rewritten
     tick()
     _reply("Fix, then push")
     assert fullsend.push_approval(r, head) and tick(act=False)["do"] == "skip"  # its own agent pushes: no second launch
+    assert not fullsend.left_local(r, head, "diverged") and audit._recorded_push_allowed(r, head, target)  # pushing head itself works too
     (Path(r["path"]) / "fix").write_text("x")
     git("add", "fix")
     git("commit", "-m", "Fix it")
@@ -2463,7 +2464,10 @@ def test_an_answer_that_finishes_and_pushes_covers_the_commits_it_adds(rewritten
     git("reset", "--hard", head)
     with decisions.book() as recs:
         recs[-1].update(decisions._pick(recs[-1], "Look first"), answer="Look first")
-    assert not fullsend.push_approval(r, head)
+    assert not fullsend.push_approval(r, head) and fullsend.left_local(r, head, "diverged")
+    with decisions.book() as recs:  # an undone auto-answer never hides an earlier user answer
+        recs.append({**recs[-1], "id": "undone-auto", "answer": "Push it", "answer_via": "auto", "did": "undone"})
+    assert fullsend.left_local(r, head, "diverged")
 
 
 def test_a_sure_model_may_push_the_rewritten_branch_itself(rewritten, monkeypatch):

@@ -413,16 +413,22 @@ def push_approval(row, sha):
 
 
 def left_local(row, sha, status):
-    """Your newest answer about this commit over this PR head, in this state, during this hand-off, was anything but
-    "Push it" ("Leave it", "I'll push them myself"): no automatic retry takes it back when the target moves (a new commit,
-    PR head or state asks afresh). Only your reply counts: a model answering for you never stops the work for good."""
+    """Your newest answer about this commit over this PR head, in this state, during this hand-off, was anything that
+    doesn't push ("Leave it", "I'll push them myself", or a non-pushing reply): no automatic retry takes it back when the
+    target moves (a new commit, PR head or state asks afresh). Only your reply counts: a model answering for you never
+    stops the work for good."""
+    import asks  # noqa: PLC0415
     import decisions  # noqa: PLC0415
     m, prefix = entry(row), hold_key(row, sha, status)
     if not m or not sha:
         return False
-    rec = next((d for d in reversed(decisions.load()) if d.get("answer") is not None and str(d.get("key") or "").startswith(prefix)), None)
+    rec = next((d for d in reversed(decisions.load()) if d.get("answer") is not None and d.get("did") != "undone"
+                and str(d.get("key") or "").startswith(prefix)), None)
     said = " ".join(str((rec or {}).get("answer") or "").split()).lower()
-    return bool(rec and said and said != PUSH_IT.lower() and rec.get("answer_via") in decisions.REPLY
+    pushes = bool(rec and (said == PUSH_IT.lower()
+                           or rec.get("choice") == 0 and (rec.get("options") or [""])[0] == PUSH_IT
+                           or (asks.chosen(rec) or {}).get("pushes")))
+    return bool(rec and said and not pushes and rec.get("answer_via") in decisions.REPLY
                 and (rec.get("answered") or 0) >= (m.get("since") or 0) and rec.get("worktree_id") in (None, row.get("id")))
 
 
