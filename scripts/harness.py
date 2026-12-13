@@ -506,7 +506,9 @@ def unavailable(name: str, sub: str = "default") -> str | None:
                 or _probe_login(name, env)):
             return "auth"
     elif name == "codex" and not os.environ.get("OPENAI_API_KEY", "").strip():
-        auth = _credentials(Path(env.get("CODEX_HOME") or os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "auth.json")
+        # A subscription at the CLI's own default directory sets CODEX_HOME empty (subscriptions.environment): that's ~/.codex.
+        home = env["CODEX_HOME"] if "CODEX_HOME" in env else os.environ.get("CODEX_HOME")
+        auth = _credentials(Path(home or Path.home() / ".codex") / "auth.json")
         if not (_has_token(auth, "OPENAI_API_KEY", "token") or _has_token(auth.get("tokens"), "access_token", "refresh_token")):
             return None if _probe_login(name, env) else "auth"  # Codex can keep credentials in the OS keyring
     elif name == "agy":

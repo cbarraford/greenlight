@@ -1276,3 +1276,18 @@ def test_subscription_eligible_checks_each_login_in_its_own_directory(harness_en
     assert harness.unavailable("codex", "missing-id") == "missing"
     assert harness.subscription_eligible([("codex", "gpt-test", None)], local=False)[0] == [
         ("codex#a", "gpt-test", None), ("codex#b", "gpt-test", None)]
+
+
+def test_sign_in_check_of_a_login_at_the_default_codex_directory_ignores_an_inherited_codex_home(harness_env, gl_home, monkeypatch):
+    home = gl_home / "home"
+    (home / ".codex").mkdir(parents=True)
+    (home / ".codex" / "auth.json").write_text(json.dumps({"tokens": {"access_token": "synthetic"}}))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CODEX_HOME", str(gl_home / "elsewhere"))  # signed out there
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    harness_env["codex"] = {"subscriptions": [{"id": "own", "home": "~/.codex"}]}
+    monkeypatch.setattr(harness, "installed", lambda name: name == "codex")
+    probes = []
+    monkeypatch.setattr(harness.subprocess, "run", lambda cmd, **kw: probes.append(cmd) or harness.subprocess.CompletedProcess(cmd, 1, "", ""))
+    assert harness.unavailable("codex", "own") is None and not probes  # ~/.codex's own auth.json, no probe
+    assert harness.unavailable("codex") == "auth"  # the inherited login still answers for the implicit one
