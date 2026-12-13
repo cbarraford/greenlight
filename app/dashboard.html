@@ -5543,7 +5543,7 @@ function nextStep(name){
 // other hexes on the way: their card waits until it rests (rest) or turns off course, and the open one holds a little longer (aim). The hex
 // a card already shows never rebuilds it: the refresh that redraws the hive under a still pointer leaves the card alone.
 const HC = {open: 240, warm: 40, warmFor: 450, leave: 140, aim: 450, rest: 110};
-let hcT, hcGone = -1e9, hcFrom = null, hcPt = [0, 0], hcPend = null;  // hcGone: when the last card went; hcFrom: where the pointer left the card's hex; hcPend: a swap held while aiming
+let hcT, hcGone = -1e9, hcFrom = null, hcPt = [0, 0], hcPend = null, hcOn = null;  // hcGone: when the last card went; hcFrom: where the pointer left the card's hex; hcPend: a swap held while aiming; hcOn: the hex the pointer is on
 const cardEl = () => document.getElementById("hcard");
 function hideCard(){ clearTimeout(hcT); hcPend = null; hcFrom = null; const e = cardEl(); if (e) { e.remove(); hcGone = performance.now() } }
 function leaveCard(){ clearTimeout(hcT); hcPend = null; hcT = setTimeout(hideCard, aiming() ? HC.aim : HC.leave) }  // time to cross the gap into the card
@@ -5573,8 +5573,11 @@ function orphanCard(){  // after a refresh: a card whose hex is gone (workspace 
 }
 document.addEventListener("mouseover", e => {
   hcPt = [e.clientX, e.clientY];
-  if (e.target.closest("#hcard")) { hcPend = null; hcFrom = null; return clearTimeout(hcT) }
+  if (e.target.closest("#hcard")) { hcOn = null; hcPend = null; hcFrom = null; return clearTimeout(hcT) }
   const el = e.target.closest(".cell[data-dock],.fp[data-dock]"), p = el && ui.dk[el.dataset.dock];
+  // WebKit sends no mouseover for a node redrawn under a still pointer, so its later mouseout comes from an ancestor: count that as leaving the hex.
+  if (!el) { if (hcOn) leaveHex(hcOn); return }
+  hcOn = el;
   if (!p || p.members || el.contains(e.relatedTarget)) return;
   const card = cardEl();
   clearTimeout(hcT); hcPend = null;
@@ -5621,13 +5624,18 @@ document.addEventListener("focusin", e => {  // a hex reached by Tab shows its c
   if (p && !p.members && el.matches(":focus-visible") && !ui.cardBack) { clearTimeout(hcT); showCard(el, p) }
 });
 document.addEventListener("focusout", e => { if (e.target.closest && e.target.closest(".cell[data-dock],.fp[data-dock]") && !(e.relatedTarget && e.relatedTarget.closest && e.relatedTarget.closest("#hcard"))) leaveCard() });
-document.addEventListener("mouseout", e => {
-  const el = e.target.closest(".cell[data-dock],.fp[data-dock]");
-  if (!el || el.contains(e.relatedTarget) || e.relatedTarget && e.relatedTarget.closest && e.relatedTarget.closest("#hcard")) return;
-  hcPt = [e.clientX, e.clientY];
+function leaveHex(el){
+  hcOn = null;
   const card = cardEl();
   if (card && card.dataset.name === el.dataset.dock) hcFrom = hcPt;  // leaving the card's own hex: the aim starts here
   leaveCard();
+}
+document.addEventListener("mouseout", e => {
+  const el = e.target.closest(".cell[data-dock],.fp[data-dock]");
+  if (!el || el.contains(e.relatedTarget)) return;
+  if (e.relatedTarget && e.relatedTarget.closest && e.relatedTarget.closest("#hcard")) { hcOn = null; return }
+  hcPt = [e.clientX, e.clientY];
+  leaveHex(el);
 });
 addEventListener("wheel", e => { if (!(e.target.closest && e.target.closest("#hcard"))) hideCard() }, {passive: true});  // the hive scrolls out from under it
 document.addEventListener("pointerdown", e => { if (!e.target.closest("#hcard")) hideCard() }, true);

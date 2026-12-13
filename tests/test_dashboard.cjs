@@ -2769,6 +2769,18 @@ test("hover card: Answer opens the question's sheet; Tab from the hex enters the
   assert.equal(await page.evaluate(() => [!!document.getElementById("hcard"), !!document.getElementById("areply")].join()), "false,true");
 });
 
+test("hover card: it closes when WebKit reports the pointer leaving a hex redrawn under it from an ancestor", async page => {
+  await page.hover(".cell[data-name='plan-a']");
+  await page.waitForSelector("#hcard[data-name='plan-a']");
+  // WebKit sends no mouseover to a node redrawn under a still pointer, so leaving it, the mouseout comes from <main>, not from inside the hex.
+  await page.evaluate(() => {
+    const main = document.getElementById("main"), bar = document.getElementById("bar"), at = {bubbles: true, clientX: 5, clientY: 5};
+    main.dispatchEvent(new MouseEvent("mouseout", {...at, relatedTarget: bar}));
+    bar.dispatchEvent(new MouseEvent("mouseover", {...at, relatedTarget: main}));
+  });
+  await page.waitForSelector("#hcard", {state: "detached", timeout: 2000});
+});
+
 test("widgets: a small text tile offers More only when its text is cut, and More opens all of it", async page => {
   const [long, short] = await page.evaluateHandle(() => [60, 2].map(n => document.body.appendChild(Object.assign(widget({widget: "text", props: {text: "word ".repeat(n).trim()}}, true), {style: "width:150px"})))).then(async a => [await a.getProperty("0"), await a.getProperty("1")]);
   await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
