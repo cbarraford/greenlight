@@ -731,6 +731,8 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && !isLimitErrorText("line 429: syntax error")
               && !isLimitErrorText("all good")
               && isAuthErrorText("Please run /login") && !isLimitErrorText("Please run /login")
+              && isAuthErrorText("Error: authentication required. Run 'agy' to log in, then retry.")
+              && isAuthErrorText("error: authentication failed or timed out")
               && cappedNow && uncappedAfterReset && scopedCap
               && fbPersisted && noSpuriousFallbackWrite && savedModelFallbacks("modelFallbacks") == nil)
     }
@@ -753,6 +755,27 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
             check("desktop helpers stop when all are capped", core.helperChain(.look).isEmpty && core.helperChain(.status).isEmpty)
         }
         core.localLimitUntil = [:]
+        core.model = agy.model; core.effort = agy.effort; core.modelFallbacks = [codex]
+        core.nextModel = agy.model; core.nextEffort = agy.effort; core.nextFallbacks = [codex]
+        let now = Date().timeIntervalSince1970
+        func pool(_ label: String, resets: TimeInterval) -> [[String: Any]] {
+            [["id": "agy", "name": "Antigravity", "state": "ok", "at": now, "windows": [["label": label, "pct": 100, "resets": resets]]]]
+        }
+        core.updateUsageCaps(pool("Gemini", resets: now + 300))
+        check("desktop helpers skip a model whose own pool is full, for restyling and status",
+              core.helperChain(.look) == [codex] && core.helperChain(.status) == [codex])
+        core.updateUsageCaps(pool("Claude", resets: now + 300))
+        check("a full pool of another family leaves the model usable", core.helperChain(.look) == [agy, codex])
+        core.updateUsageCaps(pool("Gemini", resets: now - 1))
+        check("the model comes back once its pool resets", core.helperChain(.look) == [agy, codex] && core.helperChain(.status) == [agy, codex])
+        check("usage pools follow harness_limits' family rules",
+              usageWindowApplies("agy", label: "Gemini", note: "", model: "gemini-4-neon-low")
+              && !usageWindowApplies("agy", label: "Gemini", note: "", model: "claude-opus-5-5")
+              && usageWindowApplies("agy", label: "5h", note: "", model: "gpt-6-luna")
+              && !usageWindowApplies("agy", label: "5h", note: "Claude and GPT models", model: "gemini-4-neon-low")
+              && usageWindowApplies("claude", label: "Opus", note: "", model: "claude-opus-5-5")
+              && !usageWindowApplies("claude", label: "Opus", note: "", model: "claude-haiku-5-5"))
+        core.updateUsageCaps(nil)
         core.model = "opencode"; core.modelFallbacks = [codex]
         check("an unsupported primary skips to a writer", core.helperChain(.look) == [codex])
     }
@@ -3019,5 +3042,13 @@ func runDesktopAnswerTests(check: (String, Bool) -> Void) {
         app.desktopAnswer("Restyle", chain: [agy, codex]) { look = $0 }
         check("desktop helpers retry after a stream quota error", spin(until: { look != nil })
               && look?.trimmingCharacters(in: .whitespacesAndNewlines) == "palette" && app.greenlight.isLocallyCapped("agy"))
+        app.greenlight.localLimitUntil = [:]
+        // Antigravity's real signed-out failure: its stderr lines and result envelope, exit 1
+        try install("agy", #"echo "Error: authentication required. Run 'agy' to log in, then retry." >&2; echo 'error: authentication failed or timed out' >&2; "#
+                    + #"echo '{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"authentication failed or timed out"}}'; exit 1"#)
+        var signedOut: String?
+        app.desktopAnswer("Restyle", chain: [agy, codex]) { signedOut = $0 }
+        check("desktop helpers move on from a signed-out Antigravity", spin(until: { signedOut != nil })
+              && signedOut?.trimmingCharacters(in: .whitespacesAndNewlines) == "palette" && !app.greenlight.isLocallyCapped("agy"))
     } catch { check("desktop helper CLI setup", false) }
 }

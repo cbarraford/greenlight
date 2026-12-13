@@ -429,6 +429,7 @@ final class Core: ObservableObject {
         if let until = localLimitUntil[harness], until > now { return true }
         if let model, let until = localLimitUntil["\(harness):\(model)"], until > now { return true }
         return cappedHarnessesFromUsage(usageSnapshot, now: now.timeIntervalSince1970).contains(harness)
+            || usageCapsModel(usageSnapshot, harness: harness, model: model, now: now.timeIntervalSince1970)
     }
     func recordLocalLimit(_ harness: String, model: String? = nil, now: Date = Date()) {
         localLimitUntil = localLimitUntil.filter { $0.value > now }

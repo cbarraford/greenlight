@@ -582,12 +582,63 @@ func cappedHarnessesFromUsage(_ usage: [[String: Any]]?, now: TimeInterval = Dat
     return capped
 }
 
+/// A model's family for Antigravity's per-family usage pools (harness_limits._model_family).
+func usageModelFamily(_ model: String?) -> String {
+    let low = (model ?? "").lowercased()
+    for (needle, fam) in [("claude", "claude"), ("gpt", "gpt"), ("flash-lite", "lite"), ("flash", "flash"), ("pro", "pro")] where low.contains(needle) {
+        return fam
+    }
+    return "gemini"
+}
+
+/// Whether a usage window caps `model` on `harness`: the same rules as harness_limits._window_applies, so the desktop
+/// skips a model whose own pool is full (Antigravity's "Gemini" window, Claude's Opus pool) and keeps the others.
+func usageWindowApplies(_ harness: String, label: String, note: String, model: String?) -> Bool {
+    let low = label.trimmingCharacters(in: .whitespaces).lowercased(), m = (model ?? "").lowercased()
+    let tokens = Set(low.split { !$0.isLetter && !$0.isNumber }.map(String.init))
+    let shared = !tokens.isDisjoint(with: ["5h", "week", "day", "limit"])
+    if low.isEmpty || harness == "codex" || harness == "opencode" { return true }
+    let fam = usageModelFamily(model), geminiFamily = fam != "claude" && fam != "gpt"
+    switch harness {
+    case "claude", "pi":
+        return shared || !["opus", "sonnet", "fable", "haiku"].contains(low) || (!m.isEmpty && m.contains(low))
+    case "agy":
+        if shared {
+            let text = low + " " + note.lowercased()
+            let mentioned = Set(["claude", "gpt", "gemini"].filter { text.contains($0) })
+            return mentioned.isEmpty || (!m.isEmpty && (mentioned.contains(fam) || (geminiFamily && mentioned.contains("gemini"))))
+        }
+        return low == "models" || (!m.isEmpty && (low == fam || (low == "gemini" && geminiFamily)))
+    case "gemini":
+        return shared || low == "models" || (!m.isEmpty && (low == fam || low == "gemini" || m.contains(low)))
+    default:
+        return true
+    }
+}
+
+/// Whether the usage snapshot shows a full window that caps `model` on `harness` and hasn't reset: the model's own pool
+/// as well as the shared ones cappedHarnessesFromUsage reads.
+func usageCapsModel(_ usage: [[String: Any]]?, harness: String, model: String?, now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
+    guard let usage, let model, !model.isEmpty else { return false }
+    for entry in usage where entry["id"] as? String == harness {
+        let note = entry["note"] as? String ?? ""
+        let fresh = ((entry["at"] as? NSNumber)?.doubleValue).map { (now - $0) < 900 } ?? false
+        for w in entry["windows"] as? [[String: Any]] ?? [] {
+            guard let pct = (w["pct"] as? NSNumber)?.doubleValue, pct >= 99.5,
+                  usageWindowApplies(harness, label: w["label"] as? String ?? "", note: note, model: model) else { continue }
+            if let resets = (w["resets"] as? NSNumber)?.doubleValue { if resets > now { return true } } else if fresh { return true }
+        }
+    }
+    return false
+}
+
 func isLimitErrorText(_ text: String) -> Bool {
     let pattern = #"(?:usage limit|limit reached|5-hour limit|weekly limit|out of (?:extra )?usage|exceeded your current quota|insufficient_quota|individual quota reached|exhausted your daily quota|quota will reset after|rate.?limit(?:_error|\s+(?:exceeded|reached|hit))|(?:http(?:/[\d.]+)?|status|error|code)[:\s]+429\b|\b429\s+too many requests|\btoo many requests\b|hit your (?:5-?hour|weekly|daily|usage|rate)?\s*limit|usage_limit_reached|quota_exceeded|overloaded_error|capacity exhausted|model_capacity_exhausted|credit balance is too low)"#
     return text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
 }
 
 func isAuthErrorText(_ text: String) -> Bool {
-    text.range(of: #"not logged in|login expired|invalid api key|authentication_error|Please run /login"#,
+    // Antigravity signed out: "authentication required" on stderr, "authentication failed or timed out" in its result
+    text.range(of: #"not logged in|login expired|invalid api key|authentication_error|Please run /login|authentication (?:required|failed)"#,
                options: [.regularExpression, .caseInsensitive]) != nil
 }

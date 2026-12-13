@@ -439,13 +439,19 @@ def _unique_fields(pairs):
     return fields
 
 
+def _reply_json(text):
+    """A text reply's JSON object. Prompt-only replies (claude -p's text result, codex, agy) may open with one short
+    acknowledgment line, "Sure:" or "OK:"; every route reads them alike. Any other preface is no answer."""
+    return json.loads(re.sub(r"^\s*(?:Sure|OK):\r?\n", "", text, count=1), object_pairs_hook=_unique_fields)
+
+
 def _claude_answers(reply, schema=None):
     """claude -p's text result as JSON; with a schema, its question and field sets checked too."""
     import harness  # noqa: PLC0415
     if not harness.complete_text_result(reply):
         raise RuntimeError("haiku via claude -p: expected a complete text result")
     try:
-        d = json.loads(reply["result"], object_pairs_hook=_unique_fields)
+        d = _reply_json(reply["result"])
     except ValueError:
         raise RuntimeError("haiku via claude -p: reply wasn't JSON") from None
     return _answer_fields(schema, d) if schema else d
@@ -514,9 +520,8 @@ def agent_answer(h, model, text, schema, qs, keys, c, exclude=()):
                           slot="decide", exclude=exclude, deadline=c.get("_deadline_at"), env=c.get("_cli_env"))
     except (OSError, subprocess.SubprocessError, ValueError) as e:
         raise RuntimeError(f"haiku via {h}: {e}") from None
-    # Prompt-only harnesses may introduce the object with a short acknowledgment line.
     try:
-        d = json.loads(re.sub(r"^\s*(?:Sure|OK):\r?\n", "", out, count=1), object_pairs_hook=_unique_fields)
+        d = _reply_json(out)
     except ValueError:
         d = None
     if not isinstance(d, dict):

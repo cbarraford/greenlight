@@ -938,7 +938,7 @@ const own = !colors.background, sys = matchMedia("(prefers-color-scheme: light)"
 const LIGHT = {black: "#24292F", red: "#CF222E", green: "#116329", yellow: "#7D4E00", blue: "#0550AE", magenta: "#8250DF", cyan: "#1B7C83", white: "#6E7781",
   brightBlack: "#57606A", brightRed: "#A40E26", brightGreen: "#1A7F37", brightYellow: "#633C01", brightBlue: "#0969DA", brightMagenta: "#A475F9", brightCyan: "#3192AA", brightWhite: "#8C959F"};
 /* drift-ok:end */
-let light, bg, fg;
+let light, bg, fg, lookSwatches = null;  // lookSwatches: the open Colors dialog re-reads its pickers after a repaint (an appearance switch)
 function paint(){
   const tl = own && sys.matches;  // the terminal screen goes light only for a page opened without the app's colors
   const held = mode === "light" || mode === "dark";
@@ -952,6 +952,7 @@ function paint(){
   // a look (Colors, Local Lights) sets the skin keys over the tokens; whatever it doesn't set goes back to them
   const wear = preview || worn();
   for (const k in SKIN) if (k in wear) root.setProperty("--" + k, wear[k]); else root.removeProperty("--" + k);  // CSS only: the terminals draw from the JS theme
+  lookSwatches?.();
   requestAnimationFrame(() => { footFitW = -1; post({cmd: "band", color: getComputedStyle($("bar")).backgroundColor}) });  // the app paints the title band to match
 }
 // a window's look: your prompt → CSS variables over the chrome (sidebar, strip, menus), never the terminals; undo walks back
@@ -4178,15 +4179,21 @@ function lookDialog(text = ""){
     probe.style.color = `var(--${k})`; cx.clearRect(0, 0, 1, 1); cx.fillStyle = getComputedStyle(probe).color; cx.fillRect(0, 0, 1, 1);
     return "#" + [...cx.getImageData(0, 0, 1, 1).data.slice(0, 3)].map(n => n.toString(16).padStart(2, "0")).join("");
   };
+  const swatches = [];
   const undoLabel = () => { undo.innerHTML = ico("undo", 13) + `Undo${skinHist.length ? ` (${skinHist.length})` : ""}`; undo.disabled = !skinHist.length };
   document.body.append(probe);
   Object.entries(SKIN).forEach(([k, d]) => {
     const row = el("label"), inp = Object.assign(el("input"), {type: "color", value: hex(k)}), code = el("code", "", hex(k));
     inp.setAttribute("aria-label", d); inp.oninput = () => { preview = {...worn(), [k]: inp.value}; code.textContent = inp.value; paint() };
     inp.onchange = () => { preview = null; setLook("own", {...worn(), [k]: inp.value}); undoLabel() };
-    row.append(inp, el("span", "", esc(d[0].toUpperCase() + d.slice(1))), code); ev.append(row);
+    row.append(inp, el("span", "", esc(d[0].toUpperCase() + d.slice(1))), code); ev.append(row); swatches.push([k, inp, code]);
   });
   probe.remove();
+  const reread = () => {  // the variables may resolve differently now (light vs dark): never while a picker is mid-drag
+    if (preview) return;
+    document.body.append(probe); swatches.forEach(([k, i, c]) => { i.value = c.textContent = hex(k) }); probe.remove();
+  };
+  lookSwatches = reread;
   const every = el("details", "", "<summary>Every color</summary>"); every.open = true; every.append(ev);
   const err = el("p", "err"), side = el("div", "prt");
   const sec = (...n) => { const s = el("section"); s.append(...n); return s };
@@ -4200,7 +4207,7 @@ function lookDialog(text = ""){
     const text = box.value.trim(); if (!text) { err.textContent = "Say how it should look."; return false }
     if (restyling) { err.textContent = "Still restyling the last one."; return false }
     restyle(text); lookDialog(text); return false;
-  }, () => { preview = null; paint() }, {cls: "big cc", sub: "Sidebar, tabs and menus. Terminals keep their own colors.", head: [seg], left: [undo], right, done: true});
+  }, () => { if (lookSwatches === reread) lookSwatches = null; preview = null; paint() }, {cls: "big cc", sub: "Sidebar, tabs and menus. Terminals keep their own colors.", head: [seg], left: [undo], right, done: true});
   box.focus();
 }
 // Save to repo: this look (the repo's, yours over it) into the main checkout's .greenlight.json, with the project's name; you commit it

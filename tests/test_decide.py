@@ -858,7 +858,7 @@ def test_haiku_cli_respects_deadline_cap(decide_env, monkeypatch):
     assert seen_timeouts == [12.0]
 
 
-def test_audit_keeps_working_across_api_and_subscription_limits(synthetic_controls, decide_env, monkeypatch):
+def test_audit_keeps_working_across_api_and_subscription_limits(decide_env, monkeypatch):
     import audit
 
     monkeypatch.setenv("TYPESAFE_API_KEY", "jev-test")
@@ -880,7 +880,9 @@ def test_audit_keeps_working_across_api_and_subscription_limits(synthetic_contro
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"event": "result", "result": result}), "")
         schema = json.loads(input.split("no code fence:\n", 1)[1].split("\n\n", 1)[0])
         out = {k: {"p_yes": 0.9} for k in schema["properties"]}
-        return subprocess.CompletedProcess(cmd, 0, json.dumps(out), "")
+        assert "--json" in cmd and "shell_tool" in cmd  # codex exec's real tool-free controls and event stream
+        events = [{"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(out)}}, {"type": "turn.completed"}]
+        return subprocess.CompletedProcess(cmd, 0, "".join(json.dumps(e) + "\n" for e in events), "")
 
     monkeypatch.setattr(harness.subprocess, "run", cli)
     questions = {"checked": {"type": "bool", "question": "Did the check pass?"}}
@@ -1155,8 +1157,9 @@ def test_a_login_line_after_long_stderr_noise_still_opens_a_run(outage):
 
 
 @pytest.mark.parametrize(("primary", "backup"), [("claude", "agy"), ("agy", "codex"), ("codex", "claude")])
-def test_tool_free_decisions_and_quota_chain(synthetic_controls, decide_env, monkeypatch, primary, backup):
-    """Exercise argv, stdin, envelopes, workspace cleanup, cooldown and cache through real subprocesses."""
+def test_tool_free_decisions_and_quota_chain(decide_env, monkeypatch, primary, backup):
+    """Exercise argv, stdin, envelopes, workspace cleanup, cooldown and cache through real subprocesses, with the production
+    tool controls (no synthetic switch): each CLI checks the flags it gets and answers in its real output format."""
     home = decide_env.home
     for name in (primary, backup):
         exe = home / name
@@ -1170,8 +1173,15 @@ text = sys.stdin.read()
 assert '--output-schema' not in args and '--json-schema' not in args
 if name == 'claude':
     assert args[args.index('--tools') + 1] == '' and '--safe-mode' in args
+elif name == 'codex':
+    off = {args[i + 1] for i, a in enumerate(args) if a == '--disable'}
+    assert {'shell_tool', 'unified_exec', 'code_mode_host', 'apps', 'plugins', 'browser_use', 'computer_use', 'multi_agent'} <= off
+    assert '--json' in args and '--ignore-user-config' in args and 'default_permissions="none"' in args
+    assert 'permissions.none.filesystem={":minimal"="none"}' in args and args[args.index('-s') + 1] == 'read-only'
 else:
-    assert '--synthetic-no-tools' in args
+    policy = json.loads(args[args.index('--settings') + 1])
+    assert {'read_file(*)', 'view_file(*)', 'run_command(*)', 'search_web(*)', 'call_mcp_tool(*)'} <= set(policy['permissions']['deny'])
+    assert policy['allowNonWorkspaceAccess'] is False and '--disable-slash-commands' in args
 if name == 'agy':
     text = json.loads(text)['message']['content']
 schema = json.JSONDecoder().raw_decode(text[text.index('{'):])[0]
@@ -1190,6 +1200,9 @@ if mode == 'quota' and name == 'claude':
     sys.exit(0)
 if mode == name:
     sys.exit('HTTP 429 Too Many Requests')
+if mode == 'plain429':  # a quota line on stdout at exit 0, no envelope
+    print('HTTP 429 Too Many Requests')
+    sys.exit(0)
 data = {'q0': {'p_yes': 0.9}, 'q1': {'o0': 0.1, 'o1': 0.9}, 'q2': {'o1': 0.8, 'o0': 0.2}}
 if mode == 'huge': data['q0']['p_yes'] = 10 ** 400
 if mode == 'extra': data['q3'] = {}
@@ -1198,13 +1211,21 @@ if mode == 'missing': del data['q2']['o1']
 if mode == 'null': data['q1']['o1'] = None
 if mode == 'extra_field': data['q0']['explanation'] = 42
 if mode == 'bool': data['q2']['o0'] = True
-cut = mode == 'cut'
+cut, tool = mode == 'cut', mode == 'tool'
+body = ('Sure:\\n' if mode == 'ack' else '') + json.dumps(data)
 if name == 'claude':
-    print(json.dumps({'type':'result', 'subtype':'error_max_turns' if cut else 'success', 'result':json.dumps(data)}))
+    print(json.dumps({'type':'result', 'subtype':'error_max_turns' if cut else 'success', 'result':body}))
 elif name == 'agy':
-    print(json.dumps({'event':'result','result':{'status':'INTERRUPTED' if cut else 'SUCCESS','response':json.dumps(data)}}))
+    if tool:  # a denied read still ran a tool step
+        print(json.dumps({'event':'step_update','step_update':{'step_index':1,'state':'ERROR','step_type':'tool','tool_name':'read_file'}}))
+    print(json.dumps({'event':'result','result':{'status':'INTERRUPTED' if cut else 'SUCCESS','response':body}}))
 else:
-    print(json.dumps(data))
+    print(json.dumps({'type':'thread.started','thread_id':'t'}))
+    print(json.dumps({'type':'item.completed','item':{'id':'item_0','type':'error','message':'Code Mode is unavailable'}}))
+    if tool:
+        print(json.dumps({'type':'item.started','item':{'id':'item_1','type':'command_execution','command':'cat x'}}))
+    print(json.dumps({'type':'item.completed','item':{'id':'item_2','type':'agent_message','text':body}}))
+    print(json.dumps({'type':'turn.failed','error':{'message':'stream cut'}} if cut else {'type':'turn.completed','usage':{}}))
     sys.exit(1 if cut else 0)
 """)
         exe.chmod(0o700)
@@ -1214,11 +1235,12 @@ else:
     decide_env.configure(provider="haiku", haiku_model=primary)
     questions = {"b": {"question": "ok?"}, "c": {"question": "which?", "options": ["a", "b"]}, "s": {"rubric": ["no", "yes"]}}
 
-    def ask(mode):
+    def ask(mode, state=None):
         monkeypatch.setenv("MODE", mode)
-        return decide.batch(mode, questions)
+        return decide.batch(state or mode, questions)
 
-    malformed = ("extra", "wrong", "missing", "null", "extra_field", "bool", "cut", "array", "prose", "huge")
+    malformed = ("extra", "wrong", "missing", "null", "extra_field", "bool", "cut", "array", "prose", "huge",
+                 *(("tool",) if primary != "claude" else ()))
     for mode in malformed:
         assert {r["provider"] for r in ask(mode).values()} == {"local"}, mode
     assert not (home / "decide-cache.json").exists()
@@ -1226,14 +1248,28 @@ else:
         got = ask(mode)
         assert got["b"]["prob"] == 0.9 and got["c"]["choice"] == "b" and got["s"]["score"] == 0.8, got
     calls = (home / "calls").read_text().splitlines()
-    assert calls == [f"{mode} {primary}" for mode in malformed] + [
+    # claude -p is asked once more after a malformed reply (#597); text that isn't its JSON envelope is no reply to retry
+    again = {m: 2 if primary == "claude" and m not in ("array", "prose") else 1 for m in malformed}
+    assert calls == [f"{mode} {primary}" for mode in malformed for _ in range(again[mode])] + [
         f"valid {primary}", f"{primary} {primary}", f"{primary} {backup}", f"held {backup}",
     ]
     assert harness.is_capped(primary) and not harness.is_capped(backup)
+    # one acknowledgment line before the object: the same answer whether the provider is asked first or as the backup
+    got = ask("ack")
+    assert {r["provider"] for r in got.values()} == {"haiku"} and got["c"]["choice"] == "b"
+    harness.clear_limit(primary)
+    got = ask("ack", "ack again")  # a new state, so no cache: the primary answers it this time
+    assert {r["provider"] for r in got.values()} == {"haiku"} and got["c"]["choice"] == "b"
+    assert (home / "calls").read_text().splitlines()[-2:] == [f"ack {backup}", f"ack {primary}"]
+    calls = (home / "calls").read_text().splitlines()
     if backup == "claude":
+        harness.record_limit(primary, "HTTP 429 Too Many Requests")
         assert {r["provider"] for r in ask("quota").values()} == {"local"}
         assert (home / "calls").read_text().splitlines() == [*calls, "quota claude"]
         assert harness.is_capped("claude")
+        harness.clear_limit("claude")
+        assert {r["provider"] for r in ask("plain429").values()} == {"local"}
+        assert harness.is_capped("claude"), "a plain quota line at exit 0 holds the backup too"
     paths = (home / "paths").read_text().splitlines()
     assert len(paths) == len((home / "calls").read_text().splitlines())
     assert all(not Path(path).exists() for path in paths)
