@@ -5385,6 +5385,67 @@ def test_chief_resumes_its_legacy_session_on_the_login_in_the_default_directory(
     assert "old-claude-sid" in calls[-1][1], "the first turn after listing ~/.claude resumes the conversation it ran"
 
 
+def test_chief_compact_after_a_failover_starts_every_login_fresh(gl_home, chief_stream, monkeypatch):
+    """Turn 1 on login a, a capped, turn 2 on b, a free again: Compact promised a fresh session, so the next turn on a
+    resumes nothing, and an exchange a's own session saw is never sent back to it."""
+    import greenlight
+    import harness
+
+    calls, events = chief_stream
+    stream_run = chat.run
+    monkeypatch.setattr(chat, "run", lambda *a, **kw: (lambda sid, err: (sid and f"sid-{chat.TURN['subscription']}", err))(
+        *stream_run(*a, **kw)))
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": {"subscriptions": [
+        {"id": "a", "home": str(gl_home / "codex-a")}, {"id": "b", "home": str(gl_home / "codex-b")}]}})
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    chat.turn("remember orchid", "codex", None)
+    harness.record_limit("codex#a", "You've hit your usage limit")
+    chat.turn("remember tulip", "codex", None)
+    harness.clear_limit("codex#a")
+    chat.turn("remember lily", "codex", None)  # back on a: sid-a saw orchid, not tulip
+    assert "sid-a" in calls[-1][1] and "tulip" in calls[-1][2] and "orchid" not in calls[-1][2]
+    chat.TURN.clear()
+    chat.dispatch(["compact", "--model", "codex"])
+    assert events[-1]["ok"], events[-1]
+    assert chat.session("codex", subscription="a") is None and chat.session("codex", subscription="b") is None
+    chat.turn("continue", "codex", None)
+    assert chat.TURN["subscription"] == "a" and not any(s in str(calls[-1][1]) for s in ("sid-a", "sid-b"))
+    assert all(word in calls[-1][2] for word in ("orchid", "tulip", "lily")), "a fresh session gets the recent exchanges"
+
+
+def test_chief_compact_also_starts_a_removed_login_fresh(gl_home, chief_stream, monkeypatch):
+    """A login taken off the list keeps its session file: Compact clears it too, or listing it again resumes it."""
+    import greenlight
+    import harness
+
+    chief_stream[0].clear()
+    logins = [{"id": "a", "home": str(gl_home / "codex-a")}, {"id": "b", "home": str(gl_home / "codex-b")}]
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": {"subscriptions": logins}})
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    chat.session("codex", "sid-a", subscription="a")
+    harness.record_limit("codex#a", "You've hit your usage limit")
+    chat.turn("remember orchid", "codex", None)
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": {"subscriptions": logins[1:]}})
+    chat.TURN.clear()
+    chat.dispatch(["compact", "--model", "codex"])
+    assert chief_stream[1][-1]["ok"] and chat._session_files("codex") == [chat.session_path("codex", "default")]
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": {"subscriptions": logins}})
+    assert chat.session("codex", subscription="a") is None
+
+
+def test_chief_sends_no_exchange_back_to_the_legacy_session_it_adopts(gl_home, chief_stream, monkeypatch, tmp_path):
+    """Listing ~/.claude moves the window's session to that login: it already saw its own exchanges."""
+    import greenlight
+
+    calls, _ = chief_stream
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    chat.turn("remember orchid", "codex", None)
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": {"subscriptions": [{"id": "me", "home": "~/.codex"}]}})
+    chat.turn("go on", "codex", None)
+    assert chat.TURN["subscription"] == "me" and "codex-private" in str(calls[-1][1]) and "orchid" not in calls[-1][2]
+
+
 def test_chief_compact_restarts_the_session_of_the_login_that_ran_it(gl_home, chief_stream, monkeypatch):
     import greenlight
     import harness
@@ -5399,6 +5460,7 @@ def test_chief_compact_restarts_the_session_of_the_login_that_ran_it(gl_home, ch
     chat.turn("remember orchid", "codex", None)
     assert chat.session("codex", subscription="b") == "codex-private" and chat.session("codex", subscription="a") is None
     assert chat.session_owner("codex") == "b"
+    chat.TURN.clear()  # `chat.py compact` runs in a fresh process: no login left over from the turn
     chat.dispatch(["compact", "--model", "codex"])  # #574's fresh-session compact, on the login that holds the session
     assert events[-1]["ok"] and chat.session("codex", subscription="b") is None
     chat.turn("continue", "codex", None)

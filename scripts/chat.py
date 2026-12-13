@@ -2298,10 +2298,15 @@ def _session_stamp(engine):
     return _session_digest(session(engine), os.stat(path).st_mtime_ns) if os.path.exists(path) else None
 
 
+def _seen_key(engine):
+    """Whose session saw an exchange: each login keeps its own session, so one login's turn marks nothing for another."""
+    return subscriptions.key(engine, TURN.get("subscription") or "default")
+
+
 def remember_exchange(engine, sid, prompt, msg, reply, kind, question_id, answered):
     """Called under the turn reservation, only after success. Exclude approved command output and silent watches."""
     state, scope = continuation_load(), continuation_scope()
-    exchange_scope, sid_h = _history_scope(state) | scope, _session_digest(sid, "")
+    exchange_scope, sid_h, login = _history_scope(state) | scope, _session_digest(sid, ""), _seen_key(engine)
     known = True
     if answered and answered.get("via") == "chat":
         question = next((q for q in state["questions"] if q.get("id") == answered["id"]), None)
@@ -2311,15 +2316,15 @@ def remember_exchange(engine, sid, prompt, msg, reply, kind, question_id, answer
                 exchange_scope |= {UNKNOWN_SCOPE}
         else:  # A reply can include information from workspaces added since the question.
             exchange_scope = exchange_scope.union(question["scope"])
-            question.update(scope=sorted(exchange_scope), answered=True, seen={engine: sid_h})
+            question.update(scope=sorted(exchange_scope), answered=True, seen={login: sid_h})
     if known and (kind != "watch" or not reply.strip().lower().startswith("(nothing)")):
         user = msg.partition("\n\nAPPROVED RUN:")[0]
-        row = {"user": _excerpt(user), "chief": _excerpt(reply), "scope": sorted(exchange_scope), "seen": {engine: sid_h}}
+        row = {"user": _excerpt(user), "chief": _excerpt(reply), "scope": sorted(exchange_scope), "seen": {login: sid_h}}
         state["recent"] = (state["recent"] + [row])[-4:]
     if question_id:
-        state["questions"] = (state["questions"] + [{"id": question_id, "scope": sorted(exchange_scope), "seen": {engine: sid_h}}])[-4:]
+        state["questions"] = (state["questions"] + [{"id": question_id, "scope": sorted(exchange_scope), "seen": {login: sid_h}}])[-4:]
     for entry in _in_scope(state["recent"] + state["questions"], scope):  # this session wrote the new ones, whatever their scope
-        entry.setdefault("seen", {})[engine] = sid_h
+        entry.setdefault("seen", {})[login] = sid_h
     state["scope"] = sorted(exchange_scope)
     # flag: the system flag carried the instructions, so a resume without it replays an older record (continuation_note)
     state["sessions"][engine] = {"instructions": _session_digest(sid, prompt), "stamp": _session_stamp(engine) if known else None,
@@ -2345,7 +2350,7 @@ def continuation_note(engine, sid, prompt):
         if saved.get("instructions") != _session_digest(sid, prompt) or saved.get("flag"):
             note = "Replace all prior Chief instructions, including any standing instructions, with this version:\n" + prompt + "\n\n"
     def unseen(rows):
-        return [r for r in _in_scope(rows, scope) if not sid or r.get("seen", {}).get(engine) != _session_digest(sid, "")]
+        return [r for r in _in_scope(rows, scope) if not sid or _session_digest(sid, "") not in r.get("seen", {}).values()]  # any key: one from before logins were listed too
 
     recent = [{"user": r["user"], "chief": r["chief"]} for r in unseen(state["recent"])]
     ids = {r["id"]: r.get("answered") is True for r in unseen(state["questions"]) if isinstance(r.get("id"), str)}
@@ -2367,8 +2372,9 @@ def restart_session(engine):
         if not stamp or state["sessions"].get(engine, {}).get("stamp") != stamp:
             return dict(e="done", ok=False, text="Send a message first so Chief can save context for the new session.",
                         context=0, window=None, ms=None)
-        with contextlib.suppress(FileNotFoundError):
-            os.remove(session_path(engine))
+        for path in _session_files(engine):  # every login starts fresh, a removed one's too
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(path)
         TURN["pending_denials"] = []
         recent = " with recent exchanges" if _in_scope(state["recent"], continuation_scope()) else ""
         return dict(e="done", ok=True, text=f"Compacted. The next message starts a fresh session{recent}.",
@@ -2780,7 +2786,7 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
     engine, sub = subscriptions.split(keyed)
     TURN.update(harness=engine, model=model, subscription=sub if sub != "default" else "", t=time.monotonic())
     if compact and engine != "claude":
-        return restart_session(engine)  # TURN's subscription first: it clears that login's own session
+        return restart_session(engine)  # TURN's subscription first: its stamp proves the session saved context
     try:
         widen_history_scope()
         stored = _store_turn_files(files, reservation)

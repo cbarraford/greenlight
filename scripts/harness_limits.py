@@ -18,6 +18,7 @@ import subscriptions
 from _gl import state_io
 
 LIMIT_COOLDOWN = 300  # default 5m cooldown after a runtime cap hit when no reset timestamp is known
+UNLISTED = "~"  # an unkeyed run's own limit key, in an inherited directory no login lists: claude#~<digest>
 MAX_COOLDOWN = 3600  # cap local runtime cooldown at 1h; usage.json tracks longer weekly windows live
 MAX_KNOWN_RESET = 8 * 86400  # a reset the CLI itself names ("Resets in 58h32m9s") is honored up to 8 days out
 RESET_IN_RE = re.compile(r"\b(?:resets?|try again|available again)\s+(?:in|after)\s+((?:\d+\s*(?:d|days?|h|hrs?|hours?|m|mins?|minutes?|s|secs?|seconds?)(?![a-z])[\s,]*(?:and\s+)?)+)", re.I)
@@ -241,11 +242,18 @@ def _model_key(name: str, model: str | None) -> str:
 
 def _unkeyed(name: str) -> str:
     """The limit key of a run with no subscription environment applied (decide's and bughunt's own CLI calls): the
-    listed login in the directory it inherits (a worker's own login, else the CLI's default), else the bare name."""
+    listed login in the directory it inherits (a worker's own login, else the CLI's default), else that directory's
+    own key, the bare name for the CLI's default."""
     if "#" in name or subscriptions.for_harness(name) == [{"id": "default", "label": "Default"}]:
         return name
-    sub = subscriptions.legacy_subscription(name, os.environ.get(subscriptions.DIRECTORY[name][1]) or None)
-    return subscriptions.key(name, sub) if sub else name
+    inherited = os.environ.get(subscriptions.DIRECTORY[name][1]) or None
+    if sub := subscriptions.legacy_subscription(name, inherited):
+        return subscriptions.key(name, sub)
+    if inherited and not subscriptions.is_default(name, os.path.expanduser(inherited)):
+        # The bare name is the CLI's default directory (its listed login's, `_limit_names`): another keeps its own.
+        digest = hashlib.sha256(os.path.realpath(os.path.expanduser(inherited)).encode()).hexdigest()[:12]
+        return f"{name}#{UNLISTED}{digest}"
+    return name
 
 
 def is_capped(name: str, model: str | None = None, now: float | None = None, *, inherited: bool = False) -> str | None:
@@ -451,6 +459,14 @@ def until_text(until: float) -> str:
     return time.strftime("until %m-%d %H:%M", time.localtime(until)) if until else "reset unknown"
 
 
+def _unlisted_keys(name: str, model: str | None, limits: dict[str, Any], wanted: bool) -> set[str]:
+    """The limit keys of unkeyed runs in directories no login lists (`_unkeyed`), for a bare clear on request."""
+    if not wanted:
+        return set()
+    logins = {k.partition(":")[0] for k in limits if k.startswith(f"{name}#{UNLISTED}")}
+    return {key for login in logins for key in _limit_keys(login, model)}
+
+
 def clear_limit(name: str, model: str | None = None, *, started: float | None = None) -> None:
     """Clear a harness on request (a bare name: each of its logins and an unkeyed run's own record), or the successful
     call's applicable limits from before it started. A success proves only the login it ran on: a bare name's is the
@@ -462,10 +478,13 @@ def clear_limit(name: str, model: str | None = None, *, started: float | None = 
             clear_limit(subscriptions.key(name, sub["id"]), model, started=started)
     all_models = model is None and started is None
     keys = _limit_keys(name, model)
-    if not all_models and not keys.intersection(_load_limits()):
+    unlisted = started is None and "#" not in name  # and the unkeyed runs' own, in directories no login lists
+    current = _load_limits()
+    if not all_models and not (keys | _unlisted_keys(name, model, current, unlisted)).intersection(current):
         return
     with contextlib.suppress(OSError), _limits_lock():
         limits = _load_limits(use_cache=False)
+        keys |= _unlisted_keys(name, model, limits, unlisted)
         if all_models:
             keys.update(k for k in limits if k.partition(":")[0] in keys)
         removed = False

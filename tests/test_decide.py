@@ -1161,10 +1161,11 @@ def test_haiku_cli_holds_back_on_its_own_limit_with_logins_listed(decide_env, mo
     ran = decide_env.fake_claude.parent / "ran"
     decide_env.fake_claude.write_text(f"#!/usr/bin/env python3\nimport os, pathlib\n"
                                       f"pathlib.Path({str(ran)!r}).write_text(os.environ.get('CLAUDE_CONFIG_DIR', 'inherited'))\n"
-                                      f"print({json.dumps({'result': '{\"q0\":{\"p_yes\":0.95}}'})!r})\n")
+                                      f"print({json.dumps({'type': 'result', 'result': '{\"q0\":{\"p_yes\":0.95}}'})!r})\n")
     harness.record_limit("claude#work", "You've hit your 5-hour limit")
     assert decide.bool("scratch", "Did the task finish?")["provider"] == "haiku" and ran.read_text() == "inherited"
     assert harness.is_capped("claude#work") == "cooldown", "a success on the inherited login clears no listed login"
     harness.record_limit("claude", "You've hit your 5-hour limit")
-    decide.bool("scratch", "Did the task finish again?")
+    again = decide.bool("scratch", "Did the task finish again?")
     assert ran.read_text() == str(tmp_path / "b"), "the inherited login's own limit sends the ask to the free listed login"
+    assert again["provider"] == "haiku" and again["value"] is True and "error" not in again, again

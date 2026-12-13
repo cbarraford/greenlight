@@ -21,6 +21,7 @@ import cleanup
 import dash
 import greenlight
 import harness
+import harness_limits
 import last_agent
 import subscriptions
 import usage
@@ -398,6 +399,52 @@ def test_an_unkeyed_run_is_the_login_whose_directory_it_inherits(logins, monkeyp
     assert harness.is_capped("claude#personal") == "cooldown" and harness.is_capped("claude", inherited=True) == "cooldown"
     harness.clear_limit("claude", started=time.time() + 1)
     assert harness.is_capped("claude#personal") is None and harness.is_capped("claude#work") == "cooldown"
+
+
+def test_an_unkeyed_run_in_an_unlisted_directory_keeps_its_own_limit(logins, monkeypatch):
+    """Work is ~/.claude, so the bare key is Work's pre-profile record. A run inheriting a directory no login lists
+    neither caps Work nor is cleared by Work's success, and Work's old record doesn't hold that run back."""
+    (logins / ".claude-unlisted").mkdir()
+    unlisted = str(logins / ".claude-unlisted")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", unlisted)
+    harness.record_limit("claude", "You've hit your 5-hour limit")
+    assert harness.is_capped("claude", inherited=True) == "cooldown"
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR")
+    assert harness.is_capped("claude#work") is None and harness.is_capped("claude#personal") is None
+    harness.clear_limit("claude#work", started=time.time() + 1)
+    harness.clear_limit("claude", started=time.time() + 1)  # Work's own unkeyed success, in ~/.claude
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", unlisted)
+    assert harness.is_capped("claude", inherited=True) == "cooldown"
+    harness.clear_limit("claude", started=time.time() + 1)  # its own success lifts it
+    assert harness.is_capped("claude", inherited=True) is None
+    harness_limits._save_limits({"claude": {"until": int(time.time()) + 600, "at": time.time(), "reason": "rate_limit"}})
+    assert harness.is_capped("claude", inherited=True) is None, "Work's pre-profile record is Work's"
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR")
+    assert harness.is_capped("claude#work") == "cooldown"
+
+
+def test_unkeyed_runs_in_two_unlisted_directories_keep_their_own_limits(two_other_logins, monkeypatch):
+    """No login is ~/.claude: a run there (the bare name) and one in another unlisted directory are still two."""
+    (two_other_logins / ".claude-unlisted").mkdir()
+    harness.record_limit("claude", "You've hit your 5-hour limit")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(two_other_logins / ".claude-unlisted"))
+    assert harness.is_capped("claude", inherited=True) is None
+    harness.record_limit("claude", "You've hit your 5-hour limit")
+    harness.clear_limit("claude", started=time.time() + 1)
+    assert harness.is_capped("claude", inherited=True) is None
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(two_other_logins / ".claude"))  # the default directory, named
+    assert harness.is_capped("claude", inherited=True) == "cooldown"
+
+
+def test_a_clear_on_request_lifts_an_unlisted_directory_s_limit(logins, monkeypatch):
+    (logins / ".claude-unlisted").mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(logins / ".claude-unlisted"))
+    harness.record_limit("claude", "You've hit your 5-hour limit")
+    harness.record_limit("claude", "You've hit your limit on this model", model="claude-opus-5-5")
+    harness.clear_limit("claude")
+    assert harness.is_capped("claude", inherited=True) is None
+    assert harness.is_capped("claude", "claude-opus-5-5", inherited=True) is None
+    assert harness_limits._load_limits(use_cache=False) == {}
 
 
 def test_a_clear_on_request_lifts_an_unkeyed_run_s_own_limit(two_other_logins):
