@@ -1040,7 +1040,7 @@ def _dispatch_candidates(r, card, first, exhausted, pick):
     guardrails.emit_quota([(a, m, "cap") for a, m, _ in capped], step)
     if not order:
         return [], "rejected: " + out_of_quota(capped)
-    eligible, skips = harness.eligible([(a, m, None) for a, m in order], quota_checked=True)
+    eligible, skips = harness.eligible([(a, m, None) for a, m in order], quota_checked=True, local=greenlight.is_local(r))
     if not eligible:
         return [], "rejected: no eligible agents: " + ", ".join(skips)
     order = [(a, m) for a, m, _ in eligible]

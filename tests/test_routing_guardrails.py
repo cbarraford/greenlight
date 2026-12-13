@@ -1252,6 +1252,9 @@ def test_missing_and_signed_out_fallback_across_workflows(stock_agents, monkeypa
     assert dash._launch_available(lambda *a, **kw: "started", "claude") == ("agy", "started")
     # Another host's workspace: this machine's missing binary and logins don't speak for that host.
     assert dash._launch_available(lambda *a, **kw: "started", "claude", local=False) == ("claude", "started")
+    launched.clear()
+    assert orchestrate.dispatch(row("remote", hostId="paired-host"), ws_state.load("remote")) == ("claude", "")
+    assert launched == [("claude", None)]
     auto.save({"job": {"schedule": "* * * * *", "prompt": "check"}})
     auto.execute("job")
     rec = json.loads((auto.DIR / "runs.jsonl").read_text())

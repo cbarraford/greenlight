@@ -4057,6 +4057,7 @@ def workspace_row(w, branch, forge, project, backfills):
                                goal == backfills[w["worktreeId"]].get("goal") and (not comment or STATUS_LINE_RE.search(comment))),
         "comment": comment,
         "pinned": w.get("isPinned"), "linked_mr": linked,
+        **({} if is_local(w) else {"hostId": w["hostId"]}),  # another paired host's: its agents run there (is_local)
         "agent": {"state": ag.get("state", "none"), "type": canonical_agent(ag.get("agentType")),
                   **({"model": ag["model"]} if isinstance(ag.get("model"), str) and ag["model"] else {}),
                   # any outside agent, even behind our own (an auto-merge must not land under it)
