@@ -270,6 +270,38 @@ def test_dash_ask_with_no_agent_waiting_writes_greenlights_question(member, monk
         assert json.loads(capsys.readouterr().out) == want
 
 
+def test_dash_ask_write_writes_greenlights_question_though_a_finished_agent_has_a_last_message(member, monkeypatch, capsys):
+    """Issue 605: the card asks with --write. A finished ("done") agent's last message is no question Greenlight wrote, so it never
+    stands in for one; every --write reply says it answers a write."""
+    monkeypatch.setattr(dash, "ask_user", lambda name, **kw: {"name": name, "question": "Rebased locally. Push it?", "kind": "prompt", "options": []})
+    monkeypatch.setattr(asks, "write_for", lambda name: {"name": name, "kind": "written"} if name == "footer" else None)
+    for argv, want in [(["footer", "--write"], {"name": "footer", "kind": "written", "write": True}),
+                       (["other", "--write"], {"name": "other", "error": "nothing of yours is waiting there", "write": True}),
+                       (["footer"], {"name": "footer", "question": "Rebased locally. Push it?", "kind": "prompt", "options": []})]:
+        monkeypatch.setattr("sys.argv", ["dash.py", "ask", *argv])
+        dash.main()
+        assert json.loads(capsys.readouterr().out) == want, argv
+
+
+@pytest.mark.parametrize("sent", [None, {"held": {"kind": "asked"}}, {"auto": "Leave it", "id": "a1"}, {"asked": None}])
+def test_write_for_says_written_only_when_a_question_went_out(member, gl_home, monkeypatch, sent):
+    r, say = member
+    monkeypatch.setattr(greenlight, "ping", lambda *a, **k: sent)
+    got = asks.write_for("footer")
+    assert got.get("kind") != "written" and got.get("error"), got
+
+
+def test_write_for_says_written_only_when_the_question_names_this_workspace(member, gl_home, monkeypatch):
+    r, say = member
+    real = greenlight.ping
+    monkeypatch.setattr(greenlight, "scanned_names", lambda: {"w1": "footer-on-another-host"})  # the outbox names another puck
+    got = asks.write_for("footer")
+    assert got.get("kind") != "written" and got.get("error"), got
+    monkeypatch.setattr(greenlight, "scanned_names", lambda: {"w1": "footer", "footer": "footer"})
+    monkeypatch.setattr(greenlight, "ping", real)
+    assert asks.write_for("footer") == {"name": "footer", "kind": "written"}
+
+
 def test_phase_me_asks_again_when_the_situation_changes_at_the_same_commit(member, monkeypatch):
     r, say = member
     monkeypatch.setattr(greenlight, "orca", lambda *a: {"worktrees": [{"worktreeId": "w1", "agents": []}]})

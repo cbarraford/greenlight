@@ -34,7 +34,8 @@
                                                     the diff (stdin: head | branch); feedback: the Diff's review notes (stdin) to the
                                                     agent's live pane, else a new agent; hold: a merge hold in the goal (stdin: on | off)
     dash.py ask <ws> [--model M] [--effort E]       one JSON line: the waiting agent's question and the answers to offer
-                                                    (a "done" agent: its last message in full, for a chat's reply)
+                                                    (a "done" agent: its last message in full, for a chat's reply); --write: a Full
+                                                    send workspace that needs you gets Greenlight's question written ("write": true)
     dash.py answer <ws> [--chat] [--pick] < text    answer the waiting agent (a menu choice number, or a reply + Enter);
                                                     --chat: talk its question over ("Chat about this"), also once it replied ("done")
     dash.py park <ws> on|off                        add or drop "(parked)" on that workspace's goal (the left dock)
@@ -4237,12 +4238,16 @@ def _cli_ask_answer(a):
     opt = _model_opts(a)
     try:
         if a[0] == "ask":
-            sug = "--suggest" in a[2:]
+            sug, write = "--suggest" in a[2:], "--write" in a[2:]
             with diag.span("ask") as sp:
-                r = ask_user(a[1], suggest=sug, **opt)
-                if r.get("error") and not sug:  # no agent waits: a Full send workspace that needs you gets a question written
+                if write:  # the Full send card: Greenlight's question, never a finished agent's last words (issue 605)
                     import asks  # noqa: PLC0415
-                    r = asks.write_for(a[1]) or r
+                    r = (asks.write_for(a[1]) or {"name": a[1], "error": "nothing of yours is waiting there"}) | {"write": True}
+                else:
+                    r = ask_user(a[1], suggest=sug, **opt)
+                    if r.get("error") and not sug:  # no agent waits: a Full send workspace that needs you gets a question written
+                        import asks  # noqa: PLC0415
+                        r = asks.write_for(a[1]) or r
                 sp["op"] = "error" if r.get("error") else "suggest" if sug else r.get("kind")
             print(json.dumps(r))
             return

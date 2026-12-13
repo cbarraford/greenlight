@@ -3976,14 +3976,22 @@ function openAnswer(name){ ui.answering = name; ui.answerNote = null; render(); 
 /* a Full send workspace that needs you with no question open (answered, dismissed, or held back as a repeat): dash.py ask has
    Greenlight write one (asks.write_for); it comes like any other, and the sheet shows it in place of this */
 const fsWrites = p => { const a = ui.ask[p.name]; return !!p.full_send && fsNeeds(p) && !asking(p) && !(a && (a.sending || chatLive(a))) };  // never over a reply being sent or a chat
+/* each wait has a deadline (issue 605): a reply that never comes (an older backend, a dropped ssh), or a question written that never
+   shows on this puck, falls back to the terminal like an error does. A question that comes later still replaces it */
+const FS_WRITING_MS = 120e3, FS_WRITTEN_MS = 45e3;
+function fsWriteBy(name, st, ms){
+  const at = st.at = Date.now();
+  setTimeout(() => { if (ui.fsWrite[name] === st && st.at === at && !st.err) { Object.assign(st, {loading: false, late: true}); render() } }, ms);
+}
 function fsNeedsBox(p){
   const st = ui.fsWrite[p.name] ||= {}, sig = [p.state, p.step, p.why, p.action].join("\n");
-  if (st.wrote !== sig && !st.loading) Object.assign(st, {wrote: sig, loading: true, resp: null, err: null}), post({cmd: "ask", name: p.name});
+  if (st.wrote !== sig && !st.loading) Object.assign(st, {wrote: sig, loading: true, resp: null, err: null, late: false}), post({cmd: "ask", name: p.name, write: true}), fsWriteBy(p.name, st, FS_WRITING_MS);
   const what = p.full_send_status || p.action || p.why || "", done = st.resp && !st.loading;
   return h("div", {class:"abox"},
     h("div", {class:"shd"}, statusPill("orange", "Needs you"), h("small", {style:"flex-grow:1"}, "No question is open, so greenlight is writing one")),
     what ? h("p", {class:"aq"}, short(what, 400)) : null,
     st.err ? h("div", {class:"ast err"}, `The question couldn't be written: ${short(st.err, 200)}. Jump to its terminal to see what it needs.`)
+      : st.late ? h("div", {class:"ast err"}, "The question hasn't shown up here. Jump to its terminal to see what it needs.")
       : h("div", {class:"ast", role:"status"}, h("span", {class:"spin", style:"width:11px;height:11px;display:inline-block;vertical-align:-1px;margin-right:6px"}),
           done ? "Written: it shows here in a moment." : "Writing the question with what it needs from you…"));
 }
@@ -6667,7 +6675,10 @@ window.mc = {
   },
   asked(r){
     const w = ui.fsWrite[r.name];
-    if (w && w.loading && !r.suggest) { Object.assign(w, {loading: false, resp: r.error ? null : r, err: r.error || null}); return render() }  // fsNeedsBox's: a question written
+    if (r.write) {  // fsNeedsBox's: a question written, only ever its own write's reply (a finished agent's last words are none: issue 605)
+      if (w && w.loading) { Object.assign(w, {loading: false, resp: r.error ? null : r, err: r.error || null}); if (!r.error) fsWriteBy(r.name, w, FS_WRITTEN_MS) }
+      return render();
+    }
     const st = ui.ask[r.name]; if (!st) return;
     if (st.suggesting && !st.loading && !r.suggest && (r.error || r.kind === "prompt")) {  // the second ask: the reply suggestions, after the message already showed (a failed one keeps it)
       st.suggesting = false;

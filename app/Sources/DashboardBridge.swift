@@ -222,14 +222,17 @@ extension App {
             let pick = b["pick"] as? Bool == true  // a menu option's key: refused once the menu is gone
             let batch = b["batch"] as? Bool == true  // every question of a picker at once: text is {"answers": [...]}
             let suggest = b["suggest"] as? Bool == true  // the second ask for an end-of-turn message: its reply suggestions (a model call)
+            let write = b["write"] as? Bool == true  // the Full send card: Greenlight writes its question, never the agent's last words
             let designFbs = fallbackCLIArgs(greenlight.activeDesignFallbacks, explicit: greenlight.designFallbacks != nil)
             let remote = cmd == "answer" ? "\(pyH)/dash.py answer \(shellQuote(name))\(chat ? " --chat" : "")\(pick ? " --pick" : "")\(batch ? " --batch" : "")"
-                : "\(pyH)/dash.py ask \(shellQuote(name))\(suggest ? " --suggest" : "") --model \(shellQuote(greenlight.designModel)) --effort \(shellQuote(greenlight.designEffort))\(designFbs)"
+                : "\(pyH)/dash.py ask \(shellQuote(name))\(suggest ? " --suggest" : "")\(write ? " --write" : "") --model \(shellQuote(greenlight.designModel)) --effort \(shellQuote(greenlight.designEffort))\(designFbs)"
             var out = ""
             if cmd == "answer" { greenlight.log(.greenlight, name, .action, "\(chat ? "chatting with" : "answering") its agent: \(batch ? "\(text.count) characters of answers" : text)") }
             ssh(remote, on: h, stdin: text, onLine: { out += $0 }, onExit: { code in
                 if cmd == "answer" { chief.acted(name, "answer its agent", code, out) }
-                let js = safeJSONPayload(out, fallback: ["name": name, "error": noAnswer(h, code)])
+                var fb: [String: Any] = ["name": name, "error": noAnswer(h, code)]
+                if write { fb["write"] = true }  // a failed write is the card's to show
+                let js = safeJSONPayload(out, fallback: fb)
                 from.callJSRawJSON(cmd == "ask" ? "window.mc && mc.asked" : "window.mc && mc.answered", js)
             })
         }
