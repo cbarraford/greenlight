@@ -1587,6 +1587,30 @@ def verify_triage(project, iid, sha, provable, rig_only=None):
     return rec
 
 
+def verify_answer(project, iid, sha, act, by):
+    """Your (or Full send's) answer to an escalated verdict given at sha. "fix" and "verify" start the rounds over: its list goes back
+    to the builder, or a fresh verifier takes the commits since. "accept": it counts as a pass. False when the verdict is no longer that one."""
+    key, f = f"{project}#{iid}", STATE / "verify.json"
+    with (STATE / "verify.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        vs = verifications()
+        rec = vs.get(key)
+        if not rec or rec.get("sha") != sha or rec.get("verdict") not in ("fail", "uncertain"):
+            return False
+        if act == "accept":
+            rec["accepted"] = {"by": by, "ts": int(time.time()), "was": rec["verdict"], "gaps": list(rec.get("unproven") or [])}
+            rec["verdict"] = "pass"
+        else:
+            rec["rounds_reset"] = {"by": by, "ts": int(time.time()), "from": rec.get("round")}
+            rec["round"] = 0
+            if act == "fix" and rec["verdict"] == "uncertain":
+                rec["fs_triage"] = {"sha": sha, "provable": [u for u in rec.get("unproven") or () if isinstance(u, str) and u.strip()], "ts": int(time.time())}
+        tmp = f.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        tmp.write_text(json.dumps(vs, indent=1))
+        os.replace(tmp, f)
+    return True
+
+
 def verify_html(project, iid, rec):
     """A standalone HTML evidence dossier for one verification run; returns its path."""
     import verify_grade
@@ -4603,13 +4627,22 @@ def pinged(update=None):
     os.replace(tmp, f)
 
 
-def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False):
-    """Serialize the decision, audit and outbox path across concurrent scans."""
+def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None):
+    """Serialize the decision, audit and outbox path across concurrent scans. A question about a Full send workspace goes out as
+    asks.compose writes it. auto_ok: its first option may be given for you though it's an `ask`. reuse: a record whose answers this repeats."""
     _ensure_state_dir()
+    q = None
+    if reuse and reuse.get("acts"):
+        q = {f: reuse[f] for f in ("options", "shown", "acts")} | {"text": f"{text}\nOptions: {' | '.join(reuse['shown'])}", "raw": text, "auto": None}
+    elif not proactive and not (key or "").startswith("@undo:") and _full_send_of([*([key] if key and not key.startswith("@") else []), *ws]):
+        try:  # before the lock: a model writes it
+            q = _mod("asks").compose(text, key, ws, kind, ask, auto_ok)
+        except Exception as e:  # noqa: BLE001 - the caller's own question still goes out
+            diag.event("ping", ping_kind=kind, op="compose", err=type(e).__name__)
     with (STATE / "ping.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         diag.event("ping", ping_kind=kind, ws_n=len(ws or ()), proactive=proactive, ask=ask)
-        return _ping(text, key, ws, kind, proactive, ask)
+        return _ping(text, key, ws, kind, proactive, ask, q)
 
 
 def _full_send_of(keys, *, generation=False):
@@ -4636,91 +4669,140 @@ def _log_full_send_call(fs, prop, kind, audit_id):
         print(f"full send log: {e}", file=sys.stderr)
 
 
-def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False):
+def _send_composed(q, key, display_ws, decision_ws, kind):
+    """Record and deliver asks.compose's question, or the answer it gives itself. An answer that is the caller's own option comes
+    back as {"auto": option}, for the caller to act on; any other is carried out by asks.run_answers."""
+    decisions_mod = _mod("decisions")
+    ev = {"text": q["text"], "raw": q["raw"]} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {})
+    rid = decisions_mod.asked(q["text"], "ping", key, decision_ws, kind, extra={f: q[f] for f in ("options", "shown", "acts", "raw")})
+    if q["auto"] is not None:
+        act = q["acts"][q["auto"]]
+        a = _mod("autonomy").act(rid, {"choice": act["label"], "kind": kind, "prob": None, "provider": "fullsend"}, q["text"], key, display_ws)
+        outbox({"record": rid, "auto": {"id": a["id"], "choice": act["label"]}} | ev)
+        _log_full_send_call(_full_send_of(decision_ws), {"choice": act["label"]}, kind, a["id"])
+        if act["id"].startswith("o"):
+            return {"auto": act["label"], "id": a["id"]}
+    else:
+        outbox({"record": rid} | ev)
+    if key:
+        pinged(pinged() | {key: int(time.time())})
+    return {"asked": rid}
+
+
+def _recover_auto(text, key, decisions_mod, autonomy_mod):
+    """Recover a committed auto answer whose outbox append failed, without making another decision."""
+    records = {r["id"]: r for r in decisions_mod.load()}
+    for a in reversed(autonomy_mod.audit_log()):
+        r = records.get(a.get("record"))
+        if (a.get("act") == "auto" and not a.get("undone") and not a.get("cancelled") and a.get("key") == key
+                and text in (a.get("text"), r and r.get("raw"))  # a composed question's audit holds the text asks.py wrote
+                and a.get("ts", 0) > time.time() - FLAP and r and r.get("answer_via") == "auto"):
+            if any(e.get("auto", {}).get("id") == a["id"] for e in outbox_events()):
+                return None
+            outbox({"text": text, "key": key, "ws": a.get("ws") or [],
+                    "auto": {"id": a["id"], "choice": a["choice"], "prob": a["prob"]}})
+            print(f"auto: {a['choice']}  (recovered; undo: autonomy.py undo {a['id']}). Act on it now as the user's answer.")
+            return {"auto": a["choice"], "id": a["id"]}
+    return None
+
+
+def _asked_lately(text, key):
+    """Why a keyed question isn't sent again now, or ""."""
+    if key.startswith("@") and key in recent_keys():  # puck blocks flap in and out of its list (an undo asks regardless)
+        return f"{key} was pinged in the last {FLAP // 3600}h"
+    # A scan may ask the same workspace question again; don't repeatedly answer it for the user.
+    if any(e.get("key") == key and e.get("raw", e.get("text")) == text and e.get("auto") and e.get("ts", 0) > time.time() - FLAP
+           for e in outbox_events()):
+        return f"{key} was answered for you in the last {FLAP // 3600}h"
+    return ""
+
+
+def _held_by_gate(slug, text, key, autonomy_mod):
+    """autonomy.gate()'s refusal of a proactive question, logged and said, or None when it may interrupt."""
+    try:
+        g = autonomy_mod.gate(slug or "proactive", text)
+    except Exception as e:  # a broken gate never swallows a question
+        print(f"autonomy: {e}", file=sys.stderr)
+        return None
+    if g["ok"]:
+        return None
+    autonomy_mod.audit({"act": "held", "kind": g["kind"], "score": g["score"], "threshold": g["threshold"], "text": text, "key": key})
+    print(f"held: {g['kind']} scores {g['score']} < {g['threshold']} (acted on {g['acted']}, dismissed {g['dismissed']}, "
+          f"{g['waiting']} waiting); nothing sent")
+    return g
+
+
+def _answer_for_you(ev, prop, fs, slug, kind, decision_ws):
+    """Tier 1: the proposal recorded and sent as the answer, or None when it couldn't be logged (the question is asked)."""
+    text, key = ev["text"], ev.get("key")
+    try:
+        with _mod("fullsend")._lock() if fs else contextlib.nullcontext():
+            if fs and fs != _full_send_of(decision_ws, generation=True):
+                raise ValueError("full send changed while deciding")
+            rid = _mod("decisions").asked(text, "ping", key, decision_ws, kind, proposal=prop)
+            a = _mod("autonomy").act(rid, prop, text, key, ev.get("ws") or [])
+    except Exception as e:  # couldn't log it: ask instead
+        print(f"autonomy: {e}", file=sys.stderr)
+        return None
+    outbox({"record": rid, "auto": {"id": a["id"], "choice": prop["choice"], "prob": prop["prob"], "count": prop["count"], "agree": prop["agree"]}} | ev)
+    if fs:
+        _log_full_send_call(fs, prop, slug, a["id"])
+    print(f"auto: {prop['choice']}  (P {prop['prob']}, {prop['agree']} of {prop['count']} past {slug} answers; "
+          f"undo: autonomy.py undo {a['id']}). Act on it now as the user's answer.")
+    return {"auto": prop["choice"], "id": a["id"]}
+
+
+def _deliver(ev, decision_ws, kind, prop, ask):
+    """Record the question and send it to the app."""
+    key, text = ev.get("key"), ev["text"]
+    # Undo must be able to link the user's eventual answer before the app sees this re-ask.
+    rid = _mod("decisions").asked(text, "ping", key, decision_ws, kind, proposal=prop)
+    # a crash after this exact decision was already delivered: only its key is missing
+    sent = not ask and key and not key.startswith("@") and any(
+        e.get("record") == rid and e.get("key") == key and e.get("text") == text and e.get("ts", 0) > time.time() - FLAP for e in outbox_events())
+    if not sent:
+        outbox({"record": rid} | ev)
+    if key:
+        pinged(pinged() | {key: int(time.time())})
+    return {"asked": rid} if rid or ask else None
+
+
+def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None):
     """ws: the workspaces (names) it's about; a workspace key counts as one. The app lifts their hexes until it's answered.
     kind: the sort of question, for the decision record (decisions.py); guessed from the key or the lifecycle step when not given.
     A kind autonomy.py knows gets its proposal (tier 1: answered for you and returned as {"auto": option, "id": audit id};
     tier 2: preselected in the app). proactive: only when autonomy.gate() lets it interrupt; held: returns {"held": gate}.
     ask: always ask, no proposal (an undo asking again)."""
     decisions_mod, autonomy_mod = _mod("decisions"), _mod("autonomy")
-    if not ask and key:
-        # Recover a committed auto answer whose outbox append failed, without making another decision.
-        records = {r["id"]: r for r in decisions_mod.load()}
-        for a in reversed(autonomy_mod.audit_log()):
-            r = records.get(a.get("record"))
-            if (a.get("act") == "auto" and not a.get("undone") and not a.get("cancelled") and a.get("key") == key and a.get("text") == text
-                    and a.get("ts", 0) > time.time() - FLAP and r and r.get("answer_via") == "auto"):
-                if not any(e.get("auto", {}).get("id") == a["id"] for e in outbox_events()):
-                    outbox({"text": text, "key": key, "ws": a.get("ws") or [],
-                            "auto": {"id": a["id"], "choice": a["choice"], "prob": a["prob"]}})
-                    print(f"auto: {a['choice']}  (recovered; undo: autonomy.py undo {a['id']}). Act on it now as the user's answer.")
-                    return {"auto": a["choice"], "id": a["id"]}
-                break
-    if not ask and key and key.startswith("@") and key in recent_keys():  # puck blocks flap in and out of its list (an undo asks regardless)
-        print(f"skipped: {key} was pinged in the last {FLAP // 3600}h")
-        return
-    # A scan may ask the same workspace question again; don't repeatedly answer it for the user.
-    if not ask and key and any(e.get("key") == key and e.get("text") == text and e.get("auto") and e.get("ts", 0) > time.time() - FLAP
-                               for e in outbox_events()):
-        print(f"skipped: {key} was answered for you in the last {FLAP // 3600}h")
-        return
-    names = scanned_names()
-    raw_ws = list(ws)
-    mine = [names.get(key, key)] if key and not key.startswith("@") else []
-    display_ws = list(dict.fromkeys(mine + [names.get(w, w) for w in raw_ws]))
-    decision_ws = list(dict.fromkeys(([key] if key and not key.startswith("@") else []) + raw_ws))
+    if key and not ask:
+        if back := _recover_auto(text, key, decisions_mod, autonomy_mod):
+            return back
+        if why := _asked_lately(text, key):
+            print(f"skipped: {why}")
+            return None
+    names, raw_ws = scanned_names(), list(ws)
+    own = [key] if key and not key.startswith("@") else []
+    display_ws = list(dict.fromkeys([names.get(w, w) for w in own + raw_ws]))
+    decision_ws = list(dict.fromkeys(own + raw_ws))
     slug = decisions_mod.slug(kind) if kind else None
     if proactive and not slug:
         kind = slug = "proactive"
-    if proactive or slug in autonomy_mod.PROACTIVE:
-        try:
-            g = autonomy_mod.gate(slug or "proactive", text)
-        except Exception as e:  # a broken gate never swallows a question
-            print(f"autonomy: {e}", file=sys.stderr)
-            g = {"ok": True}
-        if not g["ok"]:
-            autonomy_mod.audit({"act": "held", "kind": g["kind"], "score": g["score"], "threshold": g["threshold"], "text": text, "key": key})
-            print(f"held: {g['kind']} scores {g['score']} < {g['threshold']} (acted on {g['acted']}, dismissed {g['dismissed']}, "
-                  f"{g['waiting']} waiting); nothing sent")
-            return {"held": g}
+    if (proactive or slug in autonomy_mod.PROACTIVE) and (g := _held_by_gate(slug, text, key, autonomy_mod)):
+        return {"held": g}
+    if q and (ask or not slug):
+        return _send_composed(q, key, display_ws, decision_ws, kind)
     fs = _full_send_of(decision_ws, generation=True) if slug and not ask else None
     prop = None if ask or not slug else autonomy_mod.quiet_propose(slug, text, full_send=fs and fs[1])
     ev = {"text": text} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {})
     if prop and prop["tier"] == 1:
-        try:
-            with _mod("fullsend")._lock() if fs else contextlib.nullcontext():
-                if fs and fs != _full_send_of(decision_ws, generation=True):
-                    raise ValueError("full send changed while deciding")
-                rid = decisions_mod.asked(text, "ping", key, decision_ws, kind, proposal=prop)
-                a = autonomy_mod.act(rid, prop, text, key, display_ws)
-        except Exception as e:  # couldn't log it: ask instead
-            prop = None
-            print(f"autonomy: {e}", file=sys.stderr)
-        else:
-            outbox({"record": rid, "auto": {"id": a["id"], "choice": prop["choice"], "prob": prop["prob"], "count": prop["count"], "agree": prop["agree"]}} | ev)
-            if fs:
-                _log_full_send_call(fs, prop, slug, a["id"])
-            print(f"auto: {prop['choice']}  (P {prop['prob']}, {prop['agree']} of {prop['count']} past {slug} answers; "
-                  f"undo: autonomy.py undo {a['id']}). Act on it now as the user's answer.")
-            return {"auto": prop["choice"], "id": a["id"]}
+        if done := _answer_for_you(ev, prop, fs, slug, kind, decision_ws):
+            return done
+        prop = None
+    if q:  # no tier-1 answer for the caller's own options: the question asks.py wrote (or its plain one)
+        return _send_composed(q, key, display_ws, decision_ws, kind)
     if prop and prop["tier"] == 2:
         ev["suggest"] = {f: prop[f] for f in ("choice", "index", "prob", "count", "agree")}
-    if ask:
-        # Undo must be able to link the user's eventual answer before the app sees this re-ask.
-        rid = decisions_mod.asked(text, "ping", key, decision_ws, kind)
-        outbox({"record": rid} | ev)
-        if key:
-            pinged(pinged() | {key: int(time.time())})
-        return {"asked": rid}
-    rid = decisions_mod.asked(text, "ping", key, decision_ws, kind, proposal=prop)
-    if key and not key.startswith("@") and any(e.get("record") == rid and e.get("key") == key and e.get("text") == text and
-                                                   e.get("ts", 0) > time.time() - FLAP for e in outbox_events()):
-        pinged(pinged() | {key: int(time.time())})  # recover a crash after this exact decision was already delivered
-        return {"asked": rid}
-    outbox({"record": rid} | ev)
-    if key:
-        pinged(pinged() | {key: int(time.time())})
-    return {"asked": rid} if rid else None
+    return _deliver(ev, decision_ws, kind, prop, ask)
 
 
 FLAP = 24 * 3600
@@ -4845,7 +4927,7 @@ def stuck_moot(key, rec, row, card):
     working = "an agent is working on it again" if (  # asked only while its agent sat idle: someone set it going again
         ag.get("state") == "working" and screen.get("state") == "working" and isinstance(prob, int | float) and prob >= SURE) else ""
     if ":publish@" in key:  # about one commit in one state; once answered, only a change of either lets it be asked again
-        if working and not rec.get("answered"):
+        if working and (not rec.get("answered") or rec.get("answer_via") == "auto"):
             return working
         import fullsend  # noqa: PLC0415
         import local_gates  # noqa: PLC0415

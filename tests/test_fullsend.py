@@ -1933,6 +1933,43 @@ def test_approved_push_runs_once_and_passes_the_real_gate(rewritten, monkeypatch
     assert audit._cmd_gate_push(r["path"], None, True, True, True) == 4
 
 
+def test_an_answer_that_finishes_and_pushes_covers_the_commits_it_adds(rewritten, monkeypatch):
+    import asks
+    import audit
+    import harness
+    r, git, tick = rewritten
+    head, target = git("rev-parse", "HEAD"), git("rev-parse", "origin/main")
+    monkeypatch.setattr(asks, "_spent", [0.0])
+    say = {"question": "Push the fixed branch?", "confidence": 0.5, "answers": [
+        {"id": "tell", "label": "Fix, then push", "say": "Fix and push.", "pushes": True}, {"id": "tell", "label": "Look first", "say": "Report."}, {"id": "o0"}]}
+    monkeypatch.setattr(harness, "ask", lambda *a, **kw: json.dumps(say))
+    tick()
+    _reply("Fix, then push")
+    assert fullsend.push_approval(r, head) and tick(act=False)["do"] == "skip"  # its own agent pushes: no second launch
+    (Path(r["path"]) / "fix").write_text("x")
+    git("add", "fix")
+    git("commit", "-m", "Fix it")
+    assert audit._recorded_push_allowed(r, git("rev-parse", "HEAD"), target)
+    git("commit", "--amend", "-m", "Rewritten")
+    assert audit._recorded_push_allowed(r, git("rev-parse", "HEAD"), target)
+    git("reset", "--hard", "origin/main")
+    assert not fullsend.push_approval(r, git("rev-parse", "HEAD"))  # not built on what you approved
+    git("reset", "--hard", head)
+    with decisions.book() as recs:
+        recs[-1].update(decisions._pick(recs[-1], "Look first"), answer="Look first")
+    assert not fullsend.push_approval(r, head)
+
+
+def test_a_sure_model_may_push_the_rewritten_branch_itself(rewritten, monkeypatch):
+    import asks
+    import harness
+    r, git, tick = rewritten
+    monkeypatch.setattr(asks, "_spent", [0.0])
+    monkeypatch.setattr(harness, "ask", lambda *a, **kw: json.dumps({"question": "Push?", "confidence": 0.95, "answers": [{"id": "o0"}, {"id": "o1"}]}))
+    assert tick()["do"] == "skip" and _asks()[-1]["answer_via"] == "auto"
+    assert tick()["do"] == "dispatch"
+
+
 def test_leave_it_stays_left_and_a_changed_branch_asks_afresh(rewritten):
     r, git, tick = rewritten
     tick()

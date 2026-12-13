@@ -22,6 +22,7 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -357,15 +358,28 @@ def hold_key(row, head, status):
 
 
 def push_approval(row, sha):
-    """Your "Push it" for exactly this commit over this PR head, given during this hand-off, or None. Your newest answer
+    """Your yes to pushing this commit over this PR head, given during this hand-off, or None: "Push it" for exactly that commit, or
+    an answer that sends an agent to finish the branch and push it, for that commit and what it adds on top. Your newest answer
     decides: a question still open takes nothing back, since the push you approved may be running behind it."""
+    import asks  # noqa: PLC0415
     import decisions  # noqa: PLC0415
-    m, mr, prefix = entry(row), row.get("mr") or {}, hold_key(row, sha, "diverged")
+    import local_gates  # noqa: PLC0415
+    m, mr = entry(row), row.get("mr") or {}
     if not m or not sha or not mr.get("sha"):
         return None
-    rec = next((d for d in reversed(decisions.load()) if d.get("answer") is not None and str(d.get("key") or "").startswith(prefix)), None)
-    said = " ".join(str((rec or {}).get("answer") or "").split()).lower()
-    ok = (rec and said == PUSH_IT.lower() and PUSH_IT in (rec.get("options") or []) and rec.get("answer_via") in decisions.REPLY and (rec.get("answered") or 0) >= (m.get("since") or 0)
+    asked = re.compile(re.escape(hold_key(row, "", "diverged")).replace("publish@:", "publish@([0-9a-f]+):", 1))
+    hit = next(((d, k) for d in reversed(decisions.load()) if d.get("answer") is not None and d.get("did") != "undone"
+                and (k := asked.match(str(d.get("key") or "")))), None)
+    if not hit:
+        return None
+    rec, head = hit[0], hit[1][1]
+    act = asks.chosen(rec) or {}
+    yes = rec.get("choice") == 0 and (rec.get("options") or [""])[0] == PUSH_IT
+    covers = head == sha and (yes or act.get("pushes")) or act.get("pushes") and \
+        local_gates._git(row["path"], "merge-base", "--is-ancestor", head, sha) is not None
+    # its own "auto" only from asks.compose: the Full send model judged this very branch and was sure
+    via = rec.get("answer_via") in decisions.REPLY or rec.get("answer_via") == "auto" and rec.get("acts")
+    ok = (covers and via and (rec.get("answered") or 0) >= (m.get("since") or 0)
           and (rec.get("worktree_id"), rec.get("goal"), rec.get("target_branch")) == (row.get("id"), row.get("goal"), mr.get("target_branch")))
     return rec if ok else None
 

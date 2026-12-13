@@ -293,13 +293,13 @@ The Basement can launch and detect all three and show alerts. View transcripts i
 
 | CLI | Model source | Chief images | Recovery after tmux loss |
 |---|---|---|---|
-| Claude Code (`claude`) | Bundled list | Needs a file tool that can read the image | Uses the recorded interactive session ID or tries the latest conversation in that directory |
-| Antigravity (`agy`) | `agy models`, cached for a day | Needs a file tool that can read the image | Can reopen the latest conversation |
+| Claude Code (`claude`) | Bundled list | Sent with the message | Uses the recorded interactive session ID or tries the latest conversation in that directory |
+| Antigravity (`agy`) | `agy models`, cached for a day | Must open each image with its file tool, or the reply fails | Can reopen the latest conversation |
 | Codex (`codex`) | Local model cache and configured pin | Passed directly with `--image` | Can reopen the latest conversation |
 
 When several sessions share a directory, check the conversation before continuing work. If a
 question has no reply card, answer in the terminal. For image tasks, choose a model that can
-interpret images and confirm it can describe the contents.
+interpret images and confirm it can describe the contents. Chief sends images only to these three.
 
 Chief sends the scoped board and a handoff on fallback. Keep key decisions in workspace notes
 because native conversation history stays with the original provider. After changing standing

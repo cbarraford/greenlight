@@ -56,6 +56,7 @@ def _patch_loaded_modules(monkeypatch, home: Path) -> None:
         "ade_basement": {"HOME": home, "REPOS": home / "repos.json", "BRIEFS": home / "briefs",
                          "STARTS": home / "work-starts.json", "RUN_STARTS": home / "run-starts.json"},
         "adopt": {"DISMISSED": home / "dismissed.json", "STATE_FILE": home / "adopt.json", "LOG": home / "log.jsonl"},
+        "asks": {"STATE": home, "_spent": [float("inf")]},  # no model call from a test that didn't ask for one
         "auto": {"STATE": home, "FILE": home / "automations.json", "DIR": home / "auto"},
         "autonomy": {"STATE": home, "MEMORY": home / "MEMORY.md"},
         "blocking": {"FILE": home / "blocks.json"},

@@ -1,5 +1,6 @@
 """Pytest suite for scripts/attach.py (validation, safe naming, storage permissions, pruning, and redaction)."""
 import base64
+import binascii
 import os
 import stat
 import sys
@@ -12,7 +13,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import attach
 
-PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+PNG_BYTES = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP4z8DA8J8BAAf/Af8Bf4mnAAAAAElFTkSuQmCC")
 JPEG_BYTES = b"\xff\xd8\xff\xe0" + b"\x00" * 12
 GIF_BYTES = b"GIF89a" + b"\x00" * 10
 WEBP_BYTES = b"RIFF\x00\x00\x00\x00WEBP" + b"\x00" * 8
@@ -74,6 +75,41 @@ def test_check_validates_shape_count_encoding_empty_type_and_limits():
     assert [(n, k) for n, k, _ in checked] == [("shot.png", "image"), ("notes.txt", "text")]
 
 
+def chunk(tag, body=b"", crc=None):
+    crc = binascii.crc32(tag + body) if crc is None else crc
+    return len(body).to_bytes(4, "big") + tag + body + crc.to_bytes(4, "big")
+
+
+def png(*chunks):
+    return PNG_BYTES[:8] + b"".join(chunks)
+
+
+IHDR, IDAT = PNG_BYTES[16:29], PNG_BYTES[41:56]
+
+
+@pytest.mark.parametrize("data", [
+    JPEG_BYTES, GIF_BYTES, WEBP_BYTES, PNG_BYTES, PNG_BYTES + b"trailing",
+    png(chunk(b"IHDR", IHDR), chunk(b"tEXt", b"Comment\0hi", crc=0), chunk(b"IDAT", IDAT), chunk(b"IEND")),
+])
+def test_check_accepts_readable_images(data):
+    assert attach.check([{"name": "shot", "data": b64(data)}]) == [("shot", "image", data)]
+
+
+@pytest.mark.parametrize("chunks", [
+    [chunk(b"IDAT", IDAT), chunk(b"IEND")],
+    [chunk(b"IHDR", IHDR), chunk(b"IEND")],
+    [chunk(b"IHDR", IHDR), chunk(b"IDAT"), chunk(b"IEND")],
+    [chunk(b"IHDR", IHDR), chunk(b"IDAT", IDAT), chunk(b"IEND", b"x")],
+    [chunk(b"IHDR", IHDR), chunk(b"IDAT", IDAT)],
+    [chunk(b"IHDR", IHDR, crc=0), chunk(b"IDAT", IDAT), chunk(b"IEND")],
+    [chunk(b"IHDR", IHDR), chunk(b"IDAT", IDAT, crc=0), chunk(b"IEND")],
+    [chunk(b"IHDR", IHDR), chunk(b"tEXt", b"Comment\0hi", crc=0)[:-6]],
+])
+def test_check_refuses_damaged_pngs(chunks):
+    with pytest.raises(attach.Rejected, match="damaged or incomplete PNG"):
+        attach.check([{"name": "bad.png", "data": b64(png(*chunks))}])
+
+
 def test_store_permissions_dedup_note_prune_and_clear(tmp_path):
     checked = [
         ("dup.txt", "text", b"short inline secret text line here"),
@@ -92,10 +128,10 @@ def test_store_permissions_dedup_note_prune_and_clear(tmp_path):
     assert top_mode == 0o700 and file_mode == 0o600
 
     # Verify note() inlines short text with randomized fence and omits binary contents
-    rendered = attach.note(stored)
+    rendered = attach.note(stored, "[unreadable]")
     assert "ATTACHED FILES" in rendered
     assert "short inline secret text line here" in rendered
-    assert "open it with your file-reading tool" in rendered
+    assert "open it with your file-reading tool" in rendered and 'reply exactly "[unreadable]".' in rendered
 
     # Prune old directories and clear all
     old_dir = Path(attach.root(str(tmp_path))) / "20200101-000000-abcdef"

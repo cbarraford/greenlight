@@ -909,6 +909,8 @@ body.gl-hidden *,body.paused *{animation-play-state:paused !important}
 .abox .afq{font-size:var(--fs-3);line-height:var(--lh-3);font-weight:400;color:var(--text2)}
 .aq{margin:0;font-size:var(--fs-4);line-height:var(--lh-4);font-weight:600;white-space:pre-wrap;max-height:40vh;overflow:auto;max-width:68ch}
 .afull summary{display:flex;align-items:center;gap:var(--sp-1);list-style:none;font-size:var(--fs-2);color:var(--text2)}.afull summary::-webkit-details-marker{display:none}.afull[open] summary .ic{transform:rotate(90deg)} .afull .aq{margin-top:var(--sp-2);font-size:var(--fs-3);line-height:var(--lh-3);font-weight:400;color:var(--text2)}
+.sheet:has(.askwhy){width:min(720px,100%)} .sheet .abox:has(.askwhy){min-height:0} .sheet .abox:has(.askwhy)>*{flex-shrink:0} .sheet .abox>.askwhy{flex-shrink:1;min-height:120px;max-height:none;max-width:none}  /* what led to it scrolls; the answers stay in view */
+.askwhy p{margin:0 0 var(--sp-2)} .askwhy p:last-child{margin:0} .askwhy b{font-weight:600;color:var(--text)}
 .aopts{display:flex;flex-direction:column;gap:var(--sp-1)}
 .ahint{font-size:var(--fs-2);line-height:var(--lh-2);font-weight:500;color:var(--text2);margin-bottom:calc(-1 * var(--sp-1))}
 .aopts .ot{display:flex;flex-direction:column;gap:2px;flex-grow:1;min-width:0} .aopts .osend{display:flex;align-items:center;gap:var(--sp-1);flex-shrink:0;font-size:var(--fs-2);font-weight:600;color:var(--accent-fg)}
@@ -3063,12 +3065,12 @@ function fsNow(p){  // what it's on: its agent's question, Chief's, else Chief's
   const e = newest(arr(p.activity))[0];
   return short(e ? e.summary || e.kind : sayOf(p), 200);
 }
-function fsGo(p, primary){  // issue 421: Answer when something asks (its agent, or Chief), else Jump. Both go down to its session in the Basement (toBasement: attach,
-  // continue, or a shell in its worktree). Chief's own ask (a ping) with its agent not asking has nothing to answer down there: its page holds that box
-  const ping = p.asked && !asking(p), l = asking(p) || p.asked ? "Answer" : "Jump";
-  if (!ping && !p.path) return null;  // no worktree: toBasement would do nothing
-  return h("button", {type: "button", id: "fsans-" + cssId(p.name), class: "btn sm " + (primary ? "primary" : "sec"), "aria-label": `${l} ${p.name}`,
-    title: ping ? `Answer Chief on ${p.name}'s page` : basementTip(p), onclick: e => { e.stopPropagation(); if (ping) openPage(p.name); else toBasement(p.name) }}, l);
+function fsGo(p, primary){  // a Full send row that needs you always reads Answer and opens its question over the view, Jump inside it; one that doesn't
+  // reads Jump (issue 421): down to its session in the Basement (toBasement: attach, continue, or a shell in its worktree)
+  const ask = fsNeeds(p) || !!p.asked, l = ask ? "Answer" : "Jump";
+  if (!ask && !p.path) return null;  // no worktree: toBasement would do nothing
+  return h("button", {type: "button", id: "fsans-" + cssId(p.name), class: "btn sm " + (primary ? "primary" : "sec"), "aria-label": `${l} ${p.name}`, "aria-haspopup": ask ? "dialog" : null,
+    title: ask ? "See what it needs and answer it" : basementTip(p), onclick: e => { e.stopPropagation(); if (ask) openAnswer(p.name); else toBasement(p.name) }}, l);
 }
 function fsCur(p){  // where it is on its own lifecycle, never all done unless it is. Off it, its dot is a guess, so the row says its step itself: dash.py's progress() sends
   // no step_index for a step it doesn't list, and one past the end for a goal reached whose row isn't done yet (its agent works, waits, or crashed)
@@ -3208,8 +3210,8 @@ function fsPanel(all){  // the selected workspace's log, or Chief's latest moves
       h("button", {type: "button", id: "fs-pret", class: "btn quiet sm", onclick: () => fullSend([p.name], false, [p])}, icon("undo", 14), "Return to the board"),
       h("button", {type: "button", id: "fs-close", class: "btn ico", "aria-label": "Close the log", title: "Close the log", onclick: () => { ui.fsSel = null; renderMain() }}, icon("close", 16))], [
     p.full_send_status ? h("div", {class: "fsask"}, icon(fsNeeds(p) ? fsGlyph(p)[0] : "info", 16), h("span", {}, p.full_send_status)) : null,
-    ask ? h("div", {class: "fsask"}, icon("needs-fill", 16), h("span", {}, short(ask, 400))) : null,
-    asking(p) && !ui.answering ? h("section", {class: "needs fsans"}, answerBox(p, true)) : null,  // the sheet, open on any workspace, is the one box: never two with the same ids
+    ask && ui.answering ? h("div", {class: "fsask"}, icon("needs-fill", 16), h("span", {}, short(ask, 400))) : null,  // the box below says it in full
+    (asking(p) || p.asked) && !ui.answering ? h("section", {class: "needs fsans"}, pingAsks(p) ? pingBox(p.asked, p.name) : answerBox(p, true)) : null,  // the sheet, open on any workspace, is the one box: never two with the same ids
       h("div", {class: "fsstat"}, h("div", {class: "fstiles"}, tile("Agents working", dur(of("agent_done").reduce((n, e) => n + num(e.secs), 0))), tile("Agent runs", String(of("dispatch").length)),
           tile("Chief's calls", String(of("decided").length)), tile("Retries", String(of("attempt").length))),
         h("div", {class: "fsfilt"}, h("div", {class: "seg", role: "group", "aria-label": "Show"}, Object.entries(FS_FILTER).map(([k, [t]]) =>
@@ -3447,7 +3449,7 @@ function renderPage(main){
 .flatMap((x, k) => k ? [h("span", {}, "·"), typeof x === "string" ? h("span", {}, x) : x] : [typeof x === "string" ? h("span", {}, x) : x])))),
     box ? null : h("div", {class:"panel now" + (st === "raised" ? " yellow" : "")}, h("div", {class:"tx"}, h("b", {}, brief), fl ? h("span", {class:"why"}, fl) : null),
       safeHttpUrl(mr.web_url) ? h("a", {class:"btn nact" + (st === "raised" ? " yellow" : ""), href: mr.web_url}, `${you ? "Review" : "Open"} in ${forgeName(mr)}`, icon("external", 13)) : null),
-    p.asked ? h("section", {class:"needs"}, pingBox(p.asked)) : null,
+    p.asked ? h("section", {class:"needs"}, pingBox(p.asked, p.name)) : null,
     box ? h("section", {class:"needs"}, answerBox(p, true)) : null,
     pageBar(p), ui.page.goal ? goalBox(p) : null, ui.page.del ? delBox(p) : null,
     pageTabs(p),
@@ -3780,10 +3782,10 @@ function batchReview(st, qs, busy){
    click does), ←/→ move between questions, ⌘↵ sends them all, J goes to the next agent that needs you */
 function answerKeys(e){
   const p = ui.answering && puckOf(ui.answering); if (!p || e.altKey) return;
-  const st = ui.ask[p.name] || {}, qs = !st.loading && asking(p) && !trustSheet(p) ? batchQs(st) : null, b = qs && bState(st);  // never a stale picker under a trust prompt
+  const st = ui.ask[p.name] || {}, qs = !st.loading && asking(p) && !trustSheet(p) && !pingAsks(p) ? batchQs(st) : null, b = qs && bState(st);  // never a stale picker under a trust prompt
   if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { if (qs) { e.preventDefault(); bSend(p, st, qs) } return }
   if (isTyping(e.target) || e.metaKey || e.ctrlKey) return;
-  if (e.key === "Enter" && e.target.tagName !== "BUTTON" && trustSheet(p)) { e.preventDefault(); closeAnswer(); return openPage(p.name) }  // its one action: answered in the workspace, never sent from here
+  if (e.key === "Enter" && e.target.tagName !== "BUTTON" && trustSheet(p)) { e.preventDefault(); closeAnswer(); return p.full_send ? toBasement(p.name) : openPage(p.name) }  // its one action: answered in the workspace, never sent from here
   if (qs && (e.key === "ArrowRight" || e.key === "ArrowLeft")) { e.preventDefault(); b.step = Math.max(0, Math.min(qs.length, b.step + (e.key === "ArrowRight" ? 1 : -1))); return bNext() }
   if (e.key === "j" || e.key === "J") { const nx = nextWaiting(p.name); if (nx && !e.repeat) { e.preventDefault(); ui.answering = nx.name; ui.afull = false; ui.answerAt = Date.now(); render(); document.getElementById("ahead")?.focus() } return }
   if (!/^[1-9]$/.test(e.key) || e.repeat || justSwapped()) return;  // a held key or a double tap never answers the agent that just came up
@@ -3827,7 +3829,8 @@ function answerBox(p, onPage){
       h("small", {style:"flex-grow:1"}, `${ag.name} is waiting on a trust prompt`, mins != null ? h("span", {class:"el"}, ` · ${mins < 1 ? "just now" : ago(mins / 60) + " ago"}`) : null)),
     h("p", {class:"aq", id:"aq"}, q || "Trust prompt"),
     h("div", {class:"ast"}, "Confirm or decline this trust prompt in the workspace terminal."),
-    !(ui.page && ui.page.name === p.name) ? h("div", {class:"srow"}, h("button", {type:"button", id:"atrust", class: onPage ? "btn" : "btn primary", onclick: () => { closeAnswer(); openPage(p.name) }}, "Open workspace")) : null,  // the sheet and Full send's log (its row holds the view's primary), never its own page
+    !(ui.page && ui.page.name === p.name) ? h("div", {class:"srow"}, h("button", {type:"button", id:"atrust", class: onPage ? "btn" : "btn primary", onclick: () => { closeAnswer(); if (p.full_send) toBasement(p.name); else openPage(p.name) }},
+      p.full_send ? "Jump to answer it" : "Open workspace")) : null,  // Full send never leaves its view for a page: the terminal is where a trust prompt is answered  // the sheet and Full send's log (its row holds the view's primary), never its own page
     onPage && sessionInfo(p) ? h("div", {class:"afoot"}, sessionControls(p, "wp")) : null);
   const qs = !st.loading && batchQs(st); if (qs) return batchBox(p, st, qs, onPage);
   const opts = arr(rs.options), menu = rs.kind === "menu", talking = !!st.chat, fresh = talking && !st.chat.thread.length, canChat = menu && !!rs.chat && !talking;
@@ -3869,45 +3872,77 @@ function answerBox(p, onPage){
     st.err ? h("div", {class:"ast err"}, st.err) : st.sending ? h("div", {class:"ast"}, "Sending…") : sent ? h("div", {class:"ast"}, `Sent “${short(st.sentText, 60)}”. Waiting for the agent to pick it up…`) : null,
     onPage && sessionInfo(p) ? h("div", {class:"afoot"}, sessionControls(p, "wp")) : null);
 }
-/* greenlight's question about this workspace (a bell ping that names it): its options, or a reply field; answering = answering in the bell */
-function pingBox(q){
-  const t = String(q.text || "").trim(), [head, ...more] = (t.length > 2400 ? t.slice(0, 2399) + "…" : t).split("\n");  // not short(): it folds the lines away
-  const st = ui.pingAns[q.id] ||= {draft: ""}, opts = arr(q.options), others = arr(q.ws).filter(n => n !== ui.page.name), go = t => {
+/* greenlight's question about a workspace (a bell ping that names it): the question, what led to it, its answers with what each does
+   (asks.py's "If you pick:" section), and a reply field; answering = answering in the bell. On its page and in the answer sheet */
+const ASK_PART = /^(Goal|Stage|Tried|Why you|Checks|Its agent says|Its agent's last message|The verifier's list|Recommended):\s*/;
+function askParts(q){
+  const t = String(q.text || "").trim(), [head, ...more] = (t.length > 9000 ? t.slice(0, 8999) + "…" : t).split("\n");  // not short(): it folds the lines away
+  const parts = more.join("\n").split(/\n{2,}/).map(x => x.trim()).filter(Boolean), does = {}, at = parts.findIndex(x => x.startsWith("If you pick:\n"));
+  if (at >= 0) for (const l of parts.splice(at, 1)[0].split("\n").slice(1)) { const o = arr(q.options).find(o => l.startsWith(`- ${o}: `)); if (o) does[o] = l.slice(o.length + 4) }
+  const b = at < 0 ? -1 : parts.findIndex(x => x.startsWith("Recommended: ")), best = b < 0 ? "" : parts.splice(b, 1)[0].slice(13);  // said on its button, where it's in view
+  return {head, parts, does, best};
+}
+const askPara = x => safeHttpUrl(x) && !/\s/.test(x) ? h("p", {}, h("a", {href: x}, x)) : h("p", {}, x.split("\n").flatMap((l, i) => { const m = ASK_PART.exec(l), nl = i ? "\n" : ""; return m ? [nl, h("b", {}, m[1] + ":"), l.slice(m[0].trimEnd().length)] : [nl + l] }));
+function pingBox(q, name){
+  const {head, parts, does, best} = askParts(q), inSheet = ui.answering === name, rich = Object.keys(does).length > 0;
+  const st = ui.pingAns[q.id] ||= {draft: ""}, opts = arr(q.options), others = arr(q.ws).filter(n => n !== name), go = t => {
     if (st.sending || !String(t).trim()) return;
-    st.sending = true; st.sentText = t; post({cmd: "answerPing", id: q.id, text: t}); render();
+    st.sending = true; st.sentText = t; post({cmd: "answerPing", id: q.id, text: t}); if (inSheet) closeAnswer(); else render();
   };
   return h("div", {class:"abox"},
     h("div", {class:"shd"}, statusPill("orange", "Needs you"),
       h("small", {style:"flex-grow:1"}, "greenlight asked" + (q.ts ? ((a) => a === "now" ? " just now" : ` ${a} ago`)(ago(Math.max(0, Date.now() / 1000 - q.ts) / 3600)) : "") + (others.length ? ` · also about ${others.join(", ")}` : "")),
       h("span", {style:`color:${ink("--orange")};display:flex`}, bellSvg(15, true)),
-      h("button", {class:"btn ico", "aria-label":"Dismiss", title:"Dismiss without answering", disabled: st.sending,
-        onclick: () => { st.sending = true; st.sentText = "(dismissed)"; post({cmd: "answerPing", id: q.id, text: "-", dismiss: true}); render() }}, icon("close"))),
-    h("p", {class:"aq"}, head), more.length ? h("p", {class:"aq afq"}, more.join("\n").trim()) : null,  // the question leads; what happened and why reads under it
-    opts.length ? h("div", {class:"pchips", role:"group", "aria-label":"Answers"}, opts.map((o, i) =>
+      h("button", {class: inSheet ? "btn quiet sm" : "btn ico", "aria-label":"Dismiss", title:"Dismiss without answering", disabled: st.sending,
+        onclick: () => { st.sending = true; st.sentText = "(dismissed)"; post({cmd: "answerPing", id: q.id, text: "-", dismiss: true}); if (inSheet) closeAnswer(); else render() }}, inSheet ? "Dismiss" : icon("close"))),  // the sheet has its own ✕, which only closes it
+    h("p", {class:"aq"}, head), parts.length ? h("div", {class:"aq afq askwhy", tabindex:"0", role:"group", "aria-label":"What led to this"}, parts.map(askPara)) : null,
+    opts.length && rich ? h("div", {class:"aopts menu", role:"group", "aria-label":"Answers"}, opts.map((o, i) =>
+      h("button", {class: st.sentText === o ? "on" : null, disabled: st.sending, onclick: () => !justSwapped() && go(o)}, i < 9 ? h("kbd", {}, String(i + 1)) : null,
+        h("span", {class:"ot"}, h("span", {class:"lt"}, h("b", {class:"lbl"}, o), best && !i ? h("span", {class:"tag"}, "Recommended") : null), does[o] ? h("span", {class:"det"}, does[o]) : null, best && !i ? h("span", {class:"det"}, h("b", {}, "Why: "), best) : null))))
+      : opts.length ? h("div", {class:"pchips", role:"group", "aria-label":"Answers"}, opts.map((o, i) =>
       h("button", {class: i ? "" : "first", disabled: st.sending, onclick: () => go(o)}, o))) : null,
-    opts.length ? null : h("form", {class:"areply", onsubmit: e => { e.preventDefault(); go(st.draft) }},
-      h("input", {id:"preply", type:"text", placeholder:"Reply to greenlight…", value: st.draft || "", "aria-label":"Reply to greenlight", disabled: st.sending,
+    opts.length && !rich ? null : h("form", {class:"areply", onsubmit: e => { e.preventDefault(); go(st.draft) }},
+      h("input", {id:"preply", type:"text", placeholder: opts.length ? "Or tell greenlight what to do…" : "Reply to greenlight…", value: st.draft || "", "aria-label":"Reply to greenlight", disabled: st.sending,
         oninput: e => { st.draft = e.target.value }}),
       h("button", {type:"submit", class:"btn", disabled: st.sending}, "Send")),
     st.sending ? h("div", {class:"ast"}, `Sending “${short(st.sentText, 60)}”…`) : null);
 }
 function openAnswer(name){ ui.answering = name; ui.answerNote = null; render(); const i = document.querySelector(".abox .aopts button") ? document.getElementById("ahead") : document.getElementById("areply") || document.getElementById("atrust"); if (i) i.focus() }  // options: read the question first, nothing sends by accident
+/* a Full send workspace that needs you with no question open (answered, dismissed, or held back as a repeat): dash.py ask has
+   Greenlight write one (asks.write_for); it comes like any other, and the sheet shows it in place of this */
+const fsWrites = p => { const a = ui.ask[p.name]; return !!p.full_send && fsNeeds(p) && !asking(p) && !(a && (a.sending || chatLive(a))) };  // never over a reply being sent or a chat
+function fsNeedsBox(p){
+  const st = ui.fsWrite[p.name] ||= {}, sig = [p.state, p.step, p.why, p.action].join("\n");
+  if (st.wrote !== sig && !st.loading) Object.assign(st, {wrote: sig, loading: true, resp: null, err: null}), post({cmd: "ask", name: p.name});
+  const what = p.full_send_status || p.action || p.why || "", done = st.resp && !st.loading;
+  return h("div", {class:"abox"},
+    h("div", {class:"shd"}, statusPill("orange", "Needs you"), h("small", {style:"flex-grow:1"}, "No question is open, so greenlight is writing one")),
+    what ? h("p", {class:"aq"}, short(what, 400)) : null,
+    st.err ? h("div", {class:"ast err"}, `The question couldn't be written: ${short(st.err, 200)}. Jump to its terminal to see what it needs.`)
+      : h("div", {class:"ast", role:"status"}, h("span", {class:"spin", style:"width:11px;height:11px;display:inline-block;vertical-align:-1px;margin-right:6px"}),
+          done ? "Written: it shows here in a moment." : "Writing the question with what it needs from you…"));
+}
+// a Full send workspace's question from greenlight says it all, its agent's own included; not one about several workspaces while its agent
+// asks, nor on the board, where a ping can be about something else. A trust prompt is only ever the terminal's
+const pingAsks = p => !!p.asked && !trustSheet(p) && (!asking(p) || !!p.full_send && arr(p.asked.ws).length < 2);
 function answerSheet(){
   const p = ui.answering && puckOf(ui.answering);
   if (!p || ui.page) { ui.answering = null; return null }
-  const nx = nextWaiting(p.name), waiting = waitingQueue().length;
+  const nx = nextWaiting(p.name), waiting = waitingQueue().length, ping = pingAsks(p);
   return h("div", {class:"sheetbg", onclick: e => e.target === e.currentTarget && closeAnswer()},
-    h("div", {class:"sheet", role:"dialog", "aria-label":`${trustSheet(p) ? "Trust prompt" : "Answer the agent"} on ${mrTitle(p)}`, onkeydown: answerKeys},
+    h("div", {class:"sheet", role:"dialog", "aria-label":`${trustSheet(p) ? "Trust prompt" : ping ? "Answer greenlight" : "Answer the agent"} on ${mrTitle(p)}`, onkeydown: answerKeys},
       h("div", {class:"shd"}, h("h2", {id:"ahead", tabindex:"-1", style:"flex-grow:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;outline:0"}, mrTitle(p)),
         waiting > 1 ? h("span", {class:"awaitn"}, `${waiting} waiting`) : null,
         nx ? h("button", {class:"btn ico", id:"anext", "aria-label":`Next agent that needs you: ${mrTitle(nx)}`, title:"Next agent that needs you (J)",
           onclick: () => { ui.answering = nx.name; ui.afull = false; ui.answerAt = Date.now(); render(); document.getElementById("ahead")?.focus() }}, icon("chevron-down", 14)) : null,
+        p.path ? h("button", {class:"btn sm", id:"ajump", title: basementTip(p), onclick: () => { closeAnswer(); toBasement(p.name) }}, icon("terminal", 12), "Jump") : null,
         trustSheet(p) ? null : h("button", {class:"btn sm", onclick: () => { closeAnswer(); openPage(p.name) }}, "Open workspace"),  // a trust sheet's body has it as its one action
         h("button", {class:"btn ico", "aria-label":"Close", onclick: closeAnswer}, icon("close", 14))),
       answerNoteEl(),
-      answerBox(p)));
+      ping ? pingBox(p.asked, p.name) : fsWrites(p) ? fsNeedsBox(p) : answerBox(p)));
 }
 function closeAnswer(){
+  const n = ui.answering, w = n && ui.fsWrite[n]; if (w && !w.loading) delete ui.fsWrite[n];  // Answer again asks again (the same state after a dismiss, or an error)
   const back = ui.answerBack; ui.answering = ui.answerBack = ui.answerNote = null; render();
   ringBack(back);  // a (from j/k): back where it was
 }
@@ -5041,7 +5076,8 @@ function sheetSpec(){
       return {key: "ans:" + p.name, sig: JSON.stringify([mrTitle(p), p.state, p.action || "", p.why || "",
         a.type, a.state, a.last || "", mins, !!st.loading, !!st.sending, !!st.sent, st.sentText || "",
         st.err || "", !!st.failed, st.resp || null, chat, !!ui.afull, st.b || null, !!st.suggesting,
-        ui.answerNote ? [ui.answerNote.name, ui.answerNote.state, ui.answerNote.err || ""] : null, waitingQueue().map(x => x.name)])};
+        ui.answerNote ? [ui.answerNote.name, ui.answerNote.state, ui.answerNote.err || ""] : null, waitingQueue().map(x => x.name), p.asked ? [p.asked.id, p.asked.text, !!ui.pingAns[p.asked.id]?.sending] : 0,
+        ui.fsWrite[p.name] || null])};
     }
   }
   return null;
@@ -5984,7 +6020,7 @@ document.addEventListener("keydown", dqKeys, true);
 document.addEventListener("focusin", e => { if (ui.dq.open && e.target && e.target.closest && !e.target.closest(".dqbg")) dqFocus() });  // focus stays in the queue while it's open
 
 /* ---------- windows: any view can live in its own window (same page, told by mc.mode what to show) ---------- */
-ui.only = null; ui.away = []; ui.bell = {n: 0, open: false, asked: []}; ui.pingAns = {}; ui.chat = {open: true, n: 0};  // bell: the app's inbox (questions waiting), pushed by mc.bell  // only: this window is just that view; away: views the main window gave to their own windows
+ui.only = null; ui.away = []; ui.bell = {n: 0, open: false, asked: []}; ui.fsWrite = {}; ui.pingAns = {}; ui.chat = {open: true, n: 0};  // bell: the app's inbox (questions waiting), pushed by mc.bell  // only: this window is just that view; away: views the main window gave to their own windows
 function shows(v){ return ui.only ? ui.only === v : !ui.away.includes(v) }
 function popBtn(v){ return ui.only ? document.createTextNode("") : h("button", {class:"pop", title:"Move to its own window (close it to bring it back)", "aria-label":"Move to its own window", onclick: () => post({cmd: "detach", view: v})}, icon("window", 14)) }
 
@@ -6353,6 +6389,8 @@ window.mc = {
   },
   update(snap){ receiveBoard(snap) },
   asked(r){
+    const w = ui.fsWrite[r.name];
+    if (w && w.loading && !r.suggest) { Object.assign(w, {loading: false, resp: r.error ? null : r, err: r.error || null}); return render() }  // fsNeedsBox's: a question written
     const st = ui.ask[r.name]; if (!st) return;
     if (st.suggesting && !st.loading && !r.suggest && (r.error || r.kind === "prompt")) {  // the second ask: the reply suggestions, after the message already showed (a failed one keeps it)
       st.suggesting = false;

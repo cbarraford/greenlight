@@ -62,6 +62,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import asks  # noqa: E402
 import bins  # noqa: E402
 import ci_intel  # noqa: E402
 import conflict_radar  # noqa: E402
@@ -2531,7 +2532,13 @@ def _open_question_matches(r, question_text, generated_file, decisions):
             cur.get("target_branch") == (r.get("mr") or {}).get("target_branch")):
         return False
     old_generated = generated_file.read_text() if generated_file.exists() else None
-    return cur.get("question") == question_text.strip() or cur.get("question") != old_generated
+    asked = decisions_raw(cur)
+    return asked == question_text.strip() or asked != old_generated
+
+
+def decisions_raw(rec):
+    """The question as its caller put it: asks.compose sends a longer one."""
+    return greenlight.decisions.split_options(rec["raw"])[0] if rec.get("raw") else rec.get("question")
 
 
 def _seed_asked_repos(rows, cards, open_keys, live_snapshot, load_decisions):
@@ -3027,7 +3034,7 @@ def _recover_local(r, card):
         return {"do": "dispatch", "sig": token, "publish": head, "fast_forward": True}
     key = fullsend.hold_key(r, head, status) + (f":{tried}" if tried else "")  # each push that didn't land is asked about afresh
     yes = fullsend.push_approval(r, head) if status == "diverged" else None
-    if ok and status == "diverged" and (yes["key"] == key if yes else not tried) and fullsend.rebase_matches(r, head, target):
+    if ok and status == "diverged" and (yes["key"] == key and yes.get("choice") == 0 if yes else not tried) and fullsend.rebase_matches(r, head, target):
         return {"do": "dispatch", "sig": token, "publish": head}
     return {"do": "skip", "why": LOCAL_HOLDS[status], "local_hold": key, "hold": {"status": status, "head": head, "tried": tried}}
 
@@ -3045,7 +3052,7 @@ def _ask_local_hold(r, a):
     text = fullsend.hold_question(r, a["hold"]["status"], a["hold"]["head"], a["hold"]["tried"], blocked)
     for old in [k for k in open_keys if k.startswith(f"@stuck:{r['card']}:publish@")]:
         greenlight.resolve(old, "its local work changed")
-    greenlight.ping(text, key=a["local_hold"], ws=[r["id"]], kind="agent-stuck", ask=True)
+    greenlight.ping(text, key=a["local_hold"], ws=[r["id"]], kind="agent-stuck", ask=True, auto_ok=True)
     diag.event("guard", guard="recovery", did="ask")
 
 
@@ -3517,6 +3524,10 @@ def tick(workspace=None, generation=None):
     cards, moved = phase_cards(rows)
     card_failures = [r for r in rows if r.get("_card_error")]
     out["phases"]["cards"] = {"ok": not card_failures, "moved": moved}
+    try:  # first: an answer moves its workspace off the user before anything asks about it again
+        out["phases"]["answers"] = {"ok": True, "done": asks.run_answers(rows)}
+    except Exception as e:  # noqa: BLE001 - one answer that can't be carried out never stops the tick
+        out["phases"]["answers"] = {"ok": False, "error": str(e)[:200]}
     try:  # before `me` and the plan: a stalled agent's workspace is the user's this tick
         out["phases"]["watchdog"] = {"ok": True, "done": guardrails.watchdog(rows, cards, OPTS, full=not workspace)}
     except Exception as e:  # noqa: BLE001 - a watchdog failure never stops the tick

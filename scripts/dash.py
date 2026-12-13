@@ -2352,7 +2352,7 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
         card = ws_state.load(card_key)
         if note := ws_state.retry_context(card, ws_state.stage_attempts(card, row, check_local=True)):
             prompt = f"{prompt}\n\n{note}"
-    pick = fullsend.route() if saved and kind != "verify" and fullsend.is_member(row) else \
+    pick = fullsend.route() if (saved and kind != "verify" or source == "ask") and fullsend.is_member(row) else \
         prompt_agent(row["project"].rsplit("/", 1)[-1], kind) if kind in KINDS and row.get("project") else None  # full send: its model first (orchestrate.route_order)
     rest, scan_pick = greenlight.CONFIG["agents"], (row.get("next") or {}).get("agent")  # a usage limit falls through rest
     builder = None
@@ -4442,6 +4442,9 @@ def _cli_ask_answer(a):
             sug = "--suggest" in a[2:]
             with diag.span("ask") as sp:
                 r = ask_user(a[1], suggest=sug, **opt)
+                if r.get("error") and not sug:  # no agent waits: a Full send workspace that needs you gets a question written
+                    import asks  # noqa: PLC0415
+                    r = asks.write_for(a[1]) or r
                 sp["op"] = "error" if r.get("error") else "suggest" if sug else r.get("kind")
             print(json.dumps(r))
             return

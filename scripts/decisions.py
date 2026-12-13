@@ -178,11 +178,11 @@ def is_open(r):
     return r["answer"] is None and not r["closed"]
 
 
-def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None, infer_ws=True):
+def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None, infer_ws=True, extra=None):
     """Greenlight asked something. Returns the record's id. A newer ping on the same key supersedes the open one;
     chat questions remain independently answerable. The same open ping asked again isn't recorded twice.
     chat: which chat asked (chat.py's CHAT_DIR name, a second L1 window's); None: the main one."""
-    rec = record(text, via, key, ws, kind, infer_ws=infer_ws) | ({"chat": chat} if chat else {}) | ({"proposal": proposal} if proposal else {})
+    rec = record(text, via, key, ws, kind, infer_ws=infer_ws) | ({"chat": chat} if chat else {}) | ({"proposal": proposal} if proposal else {}) | (extra or {})
     with book() as recs:
         for r in recs:
             if not is_open(r) or r["via"] != via:
@@ -217,8 +217,18 @@ def backfilled_goal(worktree_id, mr_ref, goal, repo=None, forge=None):
                     t["goal"] = goal
 
 
+def _pick(r, text):
+    """A question asks.py wrote: which of the answers it showed this is. `choice` stays the caller's own option, None for any other."""
+    if r.get("acts"):
+        r["picked"] = choice(r["shown"], text)
+        act = r["acts"][r["picked"]]["id"] if r["picked"] is not None else ""
+        r["choice"] = int(act[1:]) if act[:1] == "o" and act[1:].isdigit() else None
+    return r
+
+
 def settle(r, text, via):
     r.update(answer=text, answered=int(time.time()), answer_via=via, choice=choice(r["options"], text), closed=None)
+    _pick(r, text)
     with contextlib.suppress(Exception):  # an answer moves its workspace within a minute, not at the next scheduled tick
         import microtick  # noqa: PLC0415 - stdlib + diag only, like this module
         if not microtick.orchestrator_enabled():
@@ -246,6 +256,35 @@ def chat_reply_target(message, recs=None, chat=None):
     return candidates[index] if 0 <= index < len(candidates) else None
 
 
+def _quoted(message, prefix, recs):
+    """(record, answer) of the unanswered ping a reply quotes, or None."""
+    pings = [r for r in recs if r["via"] == "ping" and r["answer"] is None]
+    # the question is quoted whole and may itself hold quotes and newlines: match it against what was asked
+    for r in sorted(pings, key=lambda r: (is_open(r), r["ts"]), reverse=True):  # an open one first, then a closed one answered late
+        head = f'{prefix}{r["question"]}")\n'
+        if message.startswith(head) and message[len(head):].strip():
+            return r, message[len(head):].strip()
+    return None
+
+
+def tick_answer(message):
+    """A reply that picks an answer the orchestrator's tick carries out: recorded here, and what it does returned for the chat to
+    say, so no Chief turn acts on it as well. None: a reply for Chief (typed words, a kind the tick doesn't read, no orchestrator)."""
+    import asks  # noqa: PLC0415
+    import microtick  # noqa: PLC0415
+    message = message.strip()
+    via, prefix = next(((v, p) for v, p in REPLY.items() if message.startswith(p)), (None, None))
+    if not via or not microtick.orchestrator_enabled():
+        return None
+    with book() as recs:
+        hit = _quoted(message, prefix, recs)
+        if not hit or not is_open(hit[0]) or not asks.by_tick(_pick(dict(hit[0]), hit[1])):
+            return None
+        settle(hit[0], hit[1], via)
+        act = asks.chosen(hit[0])
+    return f"{act['label']}: {act['does']}" if act.get("does") else f"{act['label']}: noted."
+
+
 def heard(message, chat=None):
     """A message from the user arrived in the menubar chat. If it answers a question, write the answer into that
     question's record and return it. Otherwise (plain chat, nothing open) return None."""
@@ -262,13 +301,12 @@ def heard(message, chat=None):
         if not message.startswith(prefix):
             continue
         with book() as recs:
-            pings = [r for r in recs if r["via"] == "ping" and r["answer"] is None]
-            # the question is quoted whole and may itself hold quotes and newlines: match it against what was asked
-            for r in sorted(pings, key=lambda r: (is_open(r), r["ts"]), reverse=True):  # an open one first, then a closed one answered late
-                head = f'{prefix}{r["question"]}")\n'
-                if message.startswith(head) and message[len(head):].strip():
-                    settle(r, message[len(head):].strip(), via)
-                    return r
+            if hit := _quoted(message, prefix, recs):
+                late = not is_open(hit[0])
+                settle(hit[0], hit[1], via)
+                if late and hit[0].get("acts"):  # closed before you answered: Chief weighs it, the tick never carries it out
+                    hit[0]["did"] = "late"
+                return hit[0]
             m = REPLY_RE.fullmatch(message)  # asked before this record existed: keep the answer anyway
             if not m or not m[2].strip():
                 return None

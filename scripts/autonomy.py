@@ -386,10 +386,16 @@ def undo(aid):
         return e
     import greenlight  # lazily: its import reads config
     q, opts = decisions.split_options(e["text"])
-    asked = greenlight.ping(f"Undo: greenlight answered {e['choice']!r} for you; it's yours now.\n{q}\nOptions: {' | '.join(opts)}",
-                            f"@undo:{aid}", e.get("ws") or (), e["kind"], ask=True)
+    rec = next((r for r in decisions.load() if r["id"] == e["record"] and r.get("acts")), None)  # asks.py's: the same answers, doing the same
+    asked = greenlight.ping(f"Undo: greenlight answered {e['choice']!r} for you; it's yours now.\n{q}" + ("" if rec else f"\nOptions: {' | '.join(opts)}"),
+                            f"@undo:{aid}", e.get("ws") or (), e["kind"], ask=True, reuse=rec)
     if not asked or not asked.get("asked"):
         raise RuntimeError("re-ask was not recorded")
+    if rec:  # the tick hasn't carried it out yet: now it never will (asks.run_answers, fullsend.push_approval)
+        with decisions.book() as book:
+            for r in book:
+                if r["id"] == rec["id"] and not r.get("did"):
+                    r.update(did="undone", did_at=int(time.time()))
     return amend_audit(aid, undone=int(time.time()), reasked_record=asked["asked"])
 
 
