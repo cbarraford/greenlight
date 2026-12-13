@@ -1413,3 +1413,18 @@ def test_finished_verifier_does_not_hold_mark_ready():
         assert _verifier_overlay(spin, "working")["next"]["owner"] == "working", under
     perm = [*report, *AGY_RUN[1:]]
     assert _verifier_overlay(perm, "finished")["next"]["owner"] == "me"
+
+
+def test_a_draft_typed_after_the_turn_holds_mark_ready_and_merge():
+    """An agent whose turn ended (done) with text typed into its box: what it says may be "don't merge yet", so the
+    mechanical step waits on the user. Claude's grey suggestion, read with its colours as the Basement reads it, holds nothing."""
+    typed = ["⏺ Pushed the fix and CI is green.", RULE, "❯ hold off, I want to check the logs", *CLAUDE_FOOTER]
+    seen, ws = _claude_overlay(typed, state="done", owner="greenlight")  # its step: merge
+    assert seen["state"] == "unsent_draft" and ws["next"]["owner"] == "me", (seen, ws)
+    assert "unsent" in ws["next"]["action"] and "%7" in ws["next"]["action"], ws
+    ghost = ["⏺ Pushed the fix and CI is green.", RULE, "\x1b[39m❯ \x1b[2mmerge main again\x1b[0m", *CLAUDE_FOOTER]
+    seen, ws = _claude_overlay([ade_common.screen_line(x) for x in ghost], state="done", owner="greenlight")
+    assert seen["state"] == "finished" and ws["next"]["owner"] == "greenlight", (seen, ws)
+    # agy's box too
+    seen, ws = _claude_overlay([*AGY_REPORT[:-3], "> leave it as a draft", RULE, AGY_BAR], state="done", owner="greenlight")
+    assert ws["next"]["owner"] == "me", (seen, ws)

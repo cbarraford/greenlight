@@ -3617,6 +3617,8 @@ def _mechanical_step(ws, state, idle):
             ag["state"] = nxt["owner"] = "working"
         elif state == "waiting_for_user":
             _wait_at_prompt(ws)
+        elif state == "unsent_draft":  # typed after the turn ended (the Basement's read drops Claude's grey suggestion):
+            nxt.update(owner="me", action=_interruption_action(ag, state))  # it may say "don't merge yet"
         return
     if state in ("logged_out", "rate_limited", "unsent_draft", "waiting_for_user", "stuck_looping"):
         ag["state"] = "waiting" if state == "waiting_for_user" else "done"
