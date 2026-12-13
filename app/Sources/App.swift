@@ -2213,7 +2213,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 }
                 // a tool-free run that took a tool step: its text is the model's, never a quota or sign-in error
                 if code == 0 && toollessTookTool(inv.harness, rawOut) { done(""); return }
-                let combined = rawErr + "\n" + rawOut
+                let combined = toollessFailureText(inv.harness, out: rawOut, err: rawErr)
                 let limited = isLimitErrorText(combined)
                 if limited {
                     let scoped = combined.range(of: #"\bon this model\b|\bmodel_capacity_exhausted\b|\bcapacity exhausted\b"#,
@@ -2235,7 +2235,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 let p = Process(), inPipe = Pipe(), out = Pipe(), err = Pipe()
                 p.executableURL = URL(fileURLWithPath: inv.bin)
                 p.arguments = inv.args
-                p.currentDirectoryURL = FileManager.default.temporaryDirectory
+                // a private, empty directory per run (harness.restricted_workspace): agy's workspace is its cwd
+                let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("greenlight-llm-\(UUID().uuidString)")
+                try? FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                defer { try? FileManager.default.removeItem(at: scratch) }
+                p.currentDirectoryURL = scratch
                 var env = ProcessInfo.processInfo.environment
                 env["PATH"] = "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
                 p.environment = env

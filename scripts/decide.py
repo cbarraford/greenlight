@@ -479,13 +479,18 @@ def _haiku_cli(h, model, api_model, text, schema, qs, keys, c):
         d = json.loads(p.stdout)
     except ValueError:
         d = None
+    if not isinstance(d, dict):  # its result event after progress events, as harness.ask reads a fallback claude's
+        d = harness.claude_result(p.stdout)
+    if p.returncode == 0 and d is None and harness.has_json_event(p.stdout):  # events but no result: model output, no CLI error
+        raise RuntimeError("haiku via claude -p: expected a complete text result")
     if p.returncode == 0 and isinstance(d, dict) and not d.get("is_error"):
         # Never treat login or limit messages quoted in the model's prose as CLI errors.
         try:
             answers = haiku_parse(qs, keys, schema, _claude_answers(d))
         except RuntimeError:  # a complete but malformed reply (the schema sent back, a field left out) is asked once more,
             # on every route (agent_answer too); an interrupted turn isn't. A second bad reply leaves the batch to local.
-            if c.get("_asked_again") or not harness.complete_text_result(d):
+            # An empty reply is no answer to re-ask, as agent_answer's isn't.
+            if c.get("_asked_again") or not harness.complete_text_result(d) or not d["result"].strip():
                 raise
             return _haiku_cli(h, model, api_model, text, schema, qs, keys, c | {"_asked_again": True})
         harness.clear_limit("claude", api_model, started=started)

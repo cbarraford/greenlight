@@ -482,7 +482,9 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && llmInvocation("hi", model: "gpt-6-luna", effort: "max").args.contains("model_reasoning_effort=high")
           && llmInvocation("hi", model: "claude-haiku-5-5").args.contains("--safe-mode")
           && llmInvocation("hi", model: "gpt-6-luna").args.contains("shell_tool") && llmInvocation("hi", model: "gpt-6-luna").args.contains("--json")
-          && !llmInvocation("hi", model: "gpt-6-luna").args.contains("sandbox_mode=workspace-write")
+          && llmInvocation("hi", model: "gpt-6-luna").args.joined(separator: " ").contains("-s read-only")
+          && llmInvocation("hi", model: "gpt-6-luna").shell.hasPrefix(#"d=$(mktemp -d)"#)
+          && toollessReply("codex", #"{"item":{"type":"command_execution"}}"# + "\n" + #"{"type":"turn.completed"}"#) == ""
           && llmInvocation("hi", model: "gpt-6-luna").shell.contains(shellQuote(#"permissions.none.filesystem={":minimal"="none"}"#))
           && llmInvocation("hi", model: "agy:claude-sonnet-5-5-low").harness == "agy"
           && llmInvocation("hi", model: "agy:claude-sonnet-5-5-low").args.joined(separator: " ").contains("run_command(*)")
@@ -493,6 +495,9 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && toollessReply("agy", #"{"event":"step_update","step_update":{"step_type":"tool"}}"# + "\n"
                            + #"{"event":"result","result":{"status":"SUCCESS","response":"ok"}}"#) == ""
           && toollessReply("claude", "plain") == "plain"
+          && !isLimitErrorText(toollessFailureText("codex", out: #"{"type":"item.completed","item":{"type":"agent_message","text":"You've hit your usage limit"}}"#, err: ""))
+          && isLimitErrorText(toollessFailureText("codex", out: #"{"type":"turn.failed","error":{"message":"You've hit your usage limit"}}"#, err: ""))
+          && isLimitErrorText(toollessFailureText("codex", out: "", err: "HTTP 429 Too Many Requests"))
           && isAuthErrorText("error: authentication failed or timed out")
           && !isAuthErrorText("fatal: Authentication failed for 'https://github.com/o/r.git/'")
           && parseAgyStreamResult("{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"ok\"}}") == "ok"
@@ -786,6 +791,11 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
                                "pools": [["label": "Gemini", "pct": 10], ["label": "5h", "pct": 100, "resets": now + 300, "family": "Claude"]]]])
         check("a full Antigravity Claude pool, seen only in pools, skips its Claude model and keeps Gemini",
               core.helperChain(.look) == [agy, codex])
+        // a Gemini group's full 5h (its family in pools) holds Gemini models only, not the whole harness
+        core.updateUsageCaps([["id": "agy", "at": now, "windows": [["label": "5h", "pct": 100, "resets": now + 300]],
+                               "pools": [["label": "5h", "pct": 100, "resets": now + 300, "family": "Gemini"]]]])
+        check("a Gemini-scoped 5h window leaves Antigravity's Claude model usable",
+              core.helperChain(.look) == [claudeOnAgy, codex] && core.isLocallyCapped("agy", model: "gemini-4-neon-low"))
         core.modelFallbacks = [codex]
         core.updateUsageCaps(pool("Gemini", resets: now - 1))
         check("the model comes back once its pool resets", core.helperChain(.look) == [agy, codex] && core.helperChain(.status) == [agy, codex])

@@ -668,7 +668,8 @@ def took_tool_step(h, out):
                 return True
             continue
         item, step = e.get("item"), e.get("step_update")
-        if h == "codex" and str(e.get("type")).startswith("item.") and (not isinstance(item, dict) or item.get("type") not in _CODEX_TEXT_ITEMS):
+        if h == "codex" and (not isinstance(e.get("type"), str) or (  # an event without a type can't be read
+                e["type"].startswith("item.") and (not isinstance(item, dict) or item.get("type") not in _CODEX_TEXT_ITEMS))):
             return True
         if h == "agy" and isinstance(step, dict) and step.get("step_type") == "tool":
             return True
@@ -690,12 +691,8 @@ def _codex_toolless_answer(out):
 
 
 def _agy_result(out):
-    for line in reversed(out.splitlines()):
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(event, dict) and event.get("event") == "result" and isinstance(result := event.get("result"), dict):
+    for event in reversed(list(_events(out))):  # newlines only, as _events: a U+2028 or U+0085 in the reply is no line break
+        if event is not _MALFORMED and event.get("event") == "result" and isinstance(result := event.get("result"), dict):
             return result
     return None
 
@@ -835,9 +832,18 @@ def available_fallbacks(chain: Sequence[Candidate]) -> list[Candidate]:
     return ready
 
 
+def has_json_event(out):
+    """Whether stdout holds any JSON event line (model output of some kind, not a bare CLI error line)."""
+    return any(e is not _MALFORMED for e in _events(out or ""))
+
+
+def claude_result(out):
+    return _claude_result(out)
+
+
 def _claude_result(out):
     """`claude -p --output-format json`'s result object (the whole stdout, else its last line that is one), or None."""
-    for chunk in (out or "", *reversed((out or "").splitlines())):
+    for chunk in (out or "", *reversed((out or "").split("\n"))):  # newlines only, as _events
         try:
             d = json.loads(chunk)
         except ValueError:
@@ -966,8 +972,7 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
         # below: a plain "HTTP 429" at exit 0 holds the provider in a fallback, as it does as the primary.
         reply = _claude_result(p.stdout) if slot == "decide" and h == "claude" else None
         incomplete = slot == "decide" and h == "claude" and not complete_text_result(reply)
-        if p.returncode == 0 and incomplete and not (reply and reply.get("is_error")) and any(
-                e is not _MALFORMED for e in _events(p.stdout or "")):
+        if p.returncode == 0 and incomplete and not (reply and reply.get("is_error")) and has_json_event(p.stdout):
             return ""
         if p.returncode == 0 and not incomplete and (ans := answer(h, p.stdout, timed=True)):
             clear_limit(h, m, started=started)

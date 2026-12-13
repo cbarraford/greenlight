@@ -1031,6 +1031,28 @@ def test_haiku_cli_asks_once_more_after_a_malformed_reply(decide_env, monkeypatc
     assert decide.bool("scratch", "Did the task finish?")["provider"] == "haiku" and n.read_text() == "2"
 
 
+@pytest.mark.parametrize(("lines", "provider", "runs", "held"), [
+    # progress events before the result: the answer, as a fallback claude's is read
+    (['{"type":"progress","message":"thinking"}', '{"type":"result","result":"{\\"q0\\":{\\"p_yes\\":0.95}}"}'], "haiku", 1, False),
+    # progress events quoting a 429 and no result: model output, never a quota hold
+    (['{"type":"progress","message":"HTTP 429 Too Many Requests"}'], "local", 1, False),
+    # a completed empty reply: no answer, and not asked again (agent_answer's empty reply isn't either)
+    (['{"type":"result","result":""}'], "local", 1, False),
+    # the CLI's own quota line, no envelope: held (the next provider may answer)
+    (["HTTP 429 Too Many Requests"], None, 1, True),
+])
+def test_claude_first_reads_its_output_as_a_fallback_claude_does(decide_env, monkeypatch, lines, provider, runs, held):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setitem(harness.CONFIG, "model_fallbacks", {"decide": []})
+    decide_env.configure(provider="haiku")
+    n = decide_env.fake_claude.parent / "n"
+    decide_env.fake_claude.write_text(f"#!/usr/bin/env python3\nimport pathlib\np = pathlib.Path({str(n)!r})\n"
+                                      f"p.write_text(str(int(p.read_text()) + 1 if p.exists() else 1))\nprint({chr(10).join(lines)!r})\n")
+    got = decide.bool("scratch", "Did the task finish?")["provider"]
+    assert (provider is None or got == provider) and n.read_text() == str(runs)
+    assert bool(harness.is_capped("claude")) == held
+
+
 @pytest.mark.parametrize("prose", ["The pane says:\nAPI Error: 401 Unauthorized\nso its agent is logged out.",
                                    "Not logged in \u00b7 Please run /login, the pane says"])
 def test_a_prose_reply_is_no_login_failure(outage, monkeypatch, prose):

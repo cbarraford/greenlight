@@ -109,7 +109,9 @@ func llmInvocation(_ prompt: String, model: String, effort: String = "low") -> (
     } else {
         args = ["-p"] + toollessControls(h) + ["--model", routed.id ?? "claude-haiku-5-5", "--effort", effort]
     }
-    return (h, bin, args, stdin, "cd /tmp && exec \(h) " + args.map(shellQuote).joined(separator: " "))
+    // the host's run gets a private, empty directory too, removed when it ends
+    let run = "\(h) " + args.map(shellQuote).joined(separator: " ")
+    return (h, bin, args, stdin, #"d=$(mktemp -d) || exit 1; cd "$d" || exit 1; "# + run + #"; rc=$?; cd / && rm -rf "$d"; exit "$rc""#)
 }
 private func toollessEvents(_ output: String) -> [[String: Any]?] {
     // newlines only: a U+2028 inside a JSON string is no line break (harness._events)
@@ -123,8 +125,8 @@ func toollessTookTool(_ harness: String, _ output: String) -> Bool {
     toollessEvents(output).contains { e in
         switch harness {
         case "codex":
-            guard let e else { return true }
-            guard (e["type"] as? String ?? "").hasPrefix("item.") else { return false }
+            guard let e, let kind = e["type"] as? String else { return true }  // an event without a type can't be read
+            guard kind.hasPrefix("item.") else { return false }
             return !["agent_message", "reasoning", "error"].contains((e["item"] as? [String: Any])?["type"] as? String ?? "")
         case "agy": return (e?["step_update"] as? [String: Any])?["step_type"] as? String == "tool"
         default: return false
@@ -147,6 +149,17 @@ func toollessReply(_ harness: String, _ output: String) -> String {
     case "agy": return parseAgyStreamResult(output)
     default: return output
     }
+}
+/// A failed toolless run's text for the quota and sign-in checks (harness.failure_text): codex's `--json` events give only
+/// their error messages, each on its own line, never the model's prose; other CLIs give stderr and stdout.
+func toollessFailureText(_ harness: String, out: String, err: String) -> String {
+    guard harness == "codex" else { return err + "\n" + out }
+    let notes = out.components(separatedBy: "\n").compactMap { line -> String? in
+        guard let e = (line.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) }) as? [String: Any] else { return line }
+        if e["type"] as? String == "error" { return e["message"] as? String }
+        return (e["error"] as? [String: Any])?["message"] as? String
+    }
+    return ([err] + notes).joined(separator: "\n")
 }
 /// Extract the final text response from `agy --output-format stream-json` output ("" on failure).
 func parseAgyStreamResult(_ output: String) -> String {
@@ -686,7 +699,7 @@ func usageWindowApplies(_ harness: String, label: String, note: String, model: S
 /// `pools` (usage.view) holds agy's routing windows, its Claude and GPT pools and each one's family among them;
 /// an older backend sends only `windows`.
 func usageCapsModel(_ usage: [[String: Any]]?, harness: String, model: String?, now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
-    guard let usage, let model, !model.isEmpty else { return false }
+    guard let usage else { return false }
     for entry in usage where entry["id"] as? String == harness {
         let note = entry["note"] as? String ?? ""
         let fresh = ((entry["at"] as? NSNumber)?.doubleValue).map { (now - $0) < 900 } ?? false
