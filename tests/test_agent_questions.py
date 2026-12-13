@@ -1032,6 +1032,21 @@ def test_codex_batch_records_each_choice_against_its_structured_options(gl_home,
     assert r["ok"]
     assert [(x["answer"], x["choice"], x["options"]) for x in decisions.load()] == [
         ("Green", 1, ["Blue (Recommended)", "Green"]), ("Medium", None, ["Small", "Large"])]
+    # the sheet sends the recommended option without its tag: the record keeps the structured label and its index
+    rollout.write_text("".join(json.dumps({"type": ty, "payload": data}) + "\n" for ty, data in [("session_meta", meta), ("response_item", call)]))
+    with mock.patch.object(dash, "waiting_term", return_value=term), mock.patch.object(greenlight, "orca", side_effect=send):
+        assert dash.answer_batch("demo", [{"question": qs[0]["question"], "keys": ["1"], "labels": ["Blue"]},
+                                          {"question": qs[1]["question"], "keys": ["2"], "labels": ["Large"]}])["ok"]
+    assert [(x["answer"], x["choice"]) for x in decisions.load()[-2:]] == [("Blue (Recommended)", 0), ("Large", 1)]
+    # a transcript with malformed options never costs the answer: it goes, recorded without options
+    bad = {**call, "arguments": json.dumps({"questions": [qs[0], {**qs[1], "options": 5}]})}
+    rollout.write_text("".join(json.dumps({"type": ty, "payload": data}) + "\n" for ty, data in [("session_meta", meta), ("response_item", bad)]))
+    with mock.patch.object(dash, "waiting_term", return_value=term), mock.patch.object(greenlight, "orca", side_effect=send) as sent:
+        assert dash.answer_batch("demo", [{"question": qs[0]["question"], "keys": ["2"], "labels": ["Green"]},
+                                          {"question": qs[1]["question"], "text": "Medium"}])["ok"]
+        assert sent.called
+    assert [(x["answer"], x["choice"], x["options"]) for x in decisions.load()[-2:]] == [
+        ("Green", 1, ["Blue (Recommended)", "Green"]), ("Medium", None, [])]
 
 
 def test_agy_batch_records_each_choice_against_its_picker(gl_home, monkeypatch):

@@ -3051,7 +3051,7 @@ def answer_batch(name, answers):
         return {"error": "there's unsent text in that agent's input box; answer it in its workspace"}
     if (_live_ask(ag, rd.get("tail") or []) or {}).get("kind") == "trust":  # keys would answer the trust prompt itself
         return {"error": "confirm or decline this trust prompt in the workspace terminal"}
-    shown = _batch_options(w, ag, rd.get("tail") or [])
+    shown = _batch_options(w, ag, rd.get("tail") or [], agy)
     if agy:
         if len(answers) > max(1, agy["total"] - agy["index"] + 1):  # some were answered since, and two may share their words
             return {"error": "the agent is asking something else now; open it again to answer that"}
@@ -3088,18 +3088,29 @@ def _note_answer(name, what, text):
         f.write(f"- {time.strftime('%Y-%m-%d %H:%M')} you {what}: {' '.join(text.split())[:300]}\n")
 
 
-def _batch_options(w, ag, tail):
-    """The option labels of the structured questions on screen, in order: [(question, [label, ...])]. Read before any key
-    goes in, since an answered question is no longer pending."""
-    def label(o):  # Codex and Claude give {label, description}; Antigravity gives the label alone
-        return o if isinstance(o, str) else str(o.get("label") or "") if isinstance(o, dict) else ""
-    qs = _agy_live(w, ag, tail)[1] if ade_common.agy_question(tail) else _workspace_questions(w, ag, tail, None)
-    return [(q["question"], [label(o) for o in q.get("options") or []]) for q in qs or [] if isinstance(q, dict)]
+def _batch_options(w, ag, tail, agy):
+    """The option labels of the structured questions on screen that offer options (the sheet's batch drops the others), in
+    order: [(question, [label, ...])]. Read before any key goes in, since an answered question is no longer pending. Never
+    costs the answer: an unreadable transcript records the answers without options."""
+    try:
+        qs = _agy_live(w, ag, tail)[1] if agy else _workspace_questions(w, ag, tail, None)
+        return [(q["question"], [o if isinstance(o, str) else str(o.get("label") or "") if isinstance(o, dict) else ""
+                                 for o in q["options"]]) for q in qs if isinstance(q.get("options"), list) and q["options"]]
+    except Exception:  # noqa: BLE001 - a recording detail: the answer still goes
+        return []
 
 
-def _record_batch(name, answers, shown=()):
-    """One record per answer. shown: _batch_options, so a picked option's record carries its question's options and
-    its index (`choice`), matched in order: two questions may share their words."""
+def _picked_labels(a, opts):
+    """The sheet's labels, each swapped for the structured option its key picks when the key has one."""
+    if len(a["keys"]) != len(a["labels"]):
+        return a["labels"]
+    return [opts[int(k) - 1] if int(k) <= len(opts) and opts[int(k) - 1] else lb for k, lb in zip(a["keys"], a["labels"], strict=True)]
+
+
+def _record_batch(name, answers, shown):
+    """One record per answer, matched in order to shown (_batch_options): two questions may share their words. A picked
+    key records the structured option at its place, not the sheet's label (which drops "(Recommended)" and is cut at
+    200 characters), so a single pick gets its `choice` index."""
     import decisions
     rest, rows = list(shown), []
     for a in answers:
@@ -3107,7 +3118,7 @@ def _record_batch(name, answers, shown=()):
         at = next((i for i, (text, _) in enumerate(rest) if _same_text(text, q)), None)
         opts = rest[at][1] if at is not None else []
         rest = rest[at + 1:] if at is not None else rest
-        rows.append((q, opts, _batch_value(a)))
+        rows.append((q, opts, _batch_value({**a, "labels": _picked_labels(a, opts)})))
     decisions.quiet("workspace_answers", name, rows)
 
 
