@@ -38,6 +38,7 @@ AUTH_ERR_RE = re.compile(
     re.I | re.M,
 )
 SPEC_RE = re.compile(r"[A-Za-z0-9_][\w.:/-]{0,79}(?:@[A-Za-z0-9_][\w.-]{0,39})?\Z")
+REASON_RES = (ade_common.LIMIT_RE, EXTRA_LIMIT_RE, ade_common.DEAD_RE, AUTH_ERR_RE)  # what fallback_reason reads a reason from
 _SHARED_WINDOWS = {"5h", "week", "day", "limit"}
 _MODEL_POOLS = {"opus", "sonnet", "fable", "haiku"}
 KNOWN_HARNESSES = ("claude", "codex", "opencode", "pi", "gemini", "agy")

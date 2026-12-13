@@ -49,6 +49,7 @@ import worktree_trust
 from greenlight import CONFIG
 from harness_limits import (
     LIMIT_COOLDOWN as LIMIT_COOLDOWN,
+    REASON_RES as REASON_RES,
     USAGE_STALE as USAGE_STALE,
     _window_applies as _window_applies,
     clear_limit as clear_limit,

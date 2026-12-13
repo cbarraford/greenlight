@@ -331,13 +331,31 @@ def without_paths(chat_dir, value, stored):
                      for line in named(chat_dir, value, stored).split("\n"))
 
 
-def without_names(chat_dir, text, stored):
-    """Text to look for a reason in: what a file is called isn't one. A name of one plain word, like "image", stays: it's a word too."""
+def without_names(chat_dir, text, stored, reasons=()):
+    """Text to look for a reason in: what a file is called isn't one. A name of one plain word, like "image", stays: it's a word too.
+    A name stays where one of `reasons` (the patterns a reason is read from) runs past it: a file called "Rate limit" doesn't
+    hide the provider's own "Rate limit exceeded", but a file called "Rate limit exceeded" is no reason wherever it's shown."""
     text = named(chat_dir, text, [{**f, "name": "file"} for f in stored])
     names = {form for f in stored for n in (f["name"], os.path.basename(f["path"])) if re.search(r"\W", n) for form in {n, *quoted(n)}}
     for name in sorted(names, key=len, reverse=True):
-        text = text.replace(name, "file")
+        said = [m.span() for r in reasons for m in r.finditer(text)]
+        out, at = [], 0
+        for m in re.finditer(re.escape(name), text):
+            s, e = m.span()
+            if not any(a < e and b > s and _past(text[a:s], text[e:b]) for a, b in said):
+                out += [text[at:s], "file"]
+                at = e
+        text = "".join(out) + text[at:]
     return text
+
+
+LEAD = re.compile(r"\W*(?:(?:API\s+)?error|status|code|http(?:/[\d.]+)?)?\W*", re.I)  # what a reason may start with before a name
+
+
+def _past(before, after):
+    """True if a reason's match takes in words beside a name: then the name's words are the provider's too. Quotes,
+    bullets or a bare "Error:" in front of it don't count."""
+    return bool(re.search(r"\w", after)) or not LEAD.fullmatch(before)
 
 
 def images(stored):

@@ -4484,6 +4484,36 @@ def test_a_name_inside_another_is_taken_out_last(tmp_path):
     assert attach.without_names(str(tmp_path), "Permission denied: Too many requests a.png", stored) == "Permission denied: file"
 
 
+@pytest.mark.parametrize(("name", "error", "limited"), [
+    ("Rate limit", "Rate limit exceeded. Try again in 15 minutes", True),  # the provider's own words run past the file's
+    ("Rate limit", 'Rate limit exceeded for "Rate limit"', True),
+    ("Too many requests", "429 Too many requests", True),
+    ("Rate limit exceeded", 'Permission denied for "Rate limit exceeded"', False),  # the words are all the file's
+    ("Rate limit exceeded", "Permission denied for \u201cRate limit exceeded\u201d", False),
+    ("Rate limit exceeded", "Permission denied for `Rate limit exceeded`", False),
+    ("Rate limit exceeded", "Permission denied: Rate limit exceeded", False),
+    ("Rate limit exceeded", "Image Rate limit exceeded could not be read", False),
+    ("Too many requests", "Permission denied: Too many requests", False),
+    ("Rate limit.png", "Permission denied for Rate limit.png", False),
+    ("Weekly limit", '"Weekly limit" could not be read', False),  # a quote, a bullet or a bare "Error:" before it adds no words
+    ("Weekly limit", "- Weekly limit: no such file", False),
+    ("usage limit.png", "Error: usage limit.png: permission denied", False),
+    ("limit reached.png", "Error: limit reached.png is not a PNG", False),
+    ("429 receipt.png", "error: 429 receipt.png not found", False),
+    ("Rate limit", "Image Rate limit exceeded the maximum size", True),  # can't be told from the provider's own words: a cooldown, not a lost one
+])
+def test_a_name_hides_only_the_words_that_are_all_its_own(tmp_path, monkeypatch, name, error, limited):
+    events = image_turn(tmp_path, monkeypatch, "agy", f"emit(event='result', result=dict(status='ERROR', error={error!r}))\n", [name])
+    assert any(e["e"] == "limit" for e in events) == limited, events
+
+
+def test_a_name_quoted_as_json_in_json_is_no_reason(tmp_path):
+    stored = [{"name": "Rate limit exceeded", "path": f"{tmp_path}/attachments/one/Rate limit exceeded"}]
+    once = json.dumps({"error": 'denied "Rate limit exceeded"'})
+    for text in (once, json.dumps({"error": once})):
+        assert chat.harness.fallback_reason(attach.without_names(str(tmp_path), text, stored, chat.harness.REASON_RES)) is None, text
+
+
 @pytest.mark.parametrize(("quoted", "shown"), [
     ("'\"' + __import__('urllib.parse').parse.quote(path) + '\"'", str),
     ("'\"' + __import__('urllib.parse').parse.quote(path, safe='/&()') + '\"'", str),

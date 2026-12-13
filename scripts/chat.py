@@ -2151,7 +2151,7 @@ def _attempt_err_text(err, norm):
     if err == "model failed" and isinstance(getattr(norm, "pending_done", None), dict):
         said = norm.pending_done.get("text") or ""
         text = "\n".join(filter(None, (_reason_text(said) if norm.images else str(said), str(norm.error or ""))))
-    return attach.without_names(DIR, text, norm.stored) if norm.images else text
+    return attach.without_names(DIR, text, norm.stored, harness.REASON_RES) if norm.images else text
 
 
 class _TurnRejected(Exception):
