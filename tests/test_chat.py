@@ -5287,3 +5287,23 @@ def test_compact_never_uses_legacy_session_for_named_login(gl_home, monkeypatch)
     monkeypatch.setattr(chat, "turn", lambda *a, **kw: pytest.fail("compacted an unrelated profile"))
     chat.dispatch(["compact", "--model", "claude-haiku-5-5"])
     assert events[-1]["text"] == "Nothing to compact yet."
+
+
+def test_chief_compact_restarts_the_session_of_the_login_that_ran_it(gl_home, chief_stream, monkeypatch):
+    import greenlight
+    import harness
+
+    calls, events = chief_stream
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": {"subscriptions": [
+        {"id": "a", "home": str(gl_home / "codex-a")},
+        {"id": "b", "home": str(gl_home / "codex-b")},
+    ]}})
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    harness.record_limit("codex#a", "You've hit your usage limit")
+    chat.turn("remember orchid", "codex", None)
+    assert chat.session("codex", subscription="b") == "codex-private" and chat.session("codex", subscription="a") is None
+    assert chat.session_owner("codex") == "b"
+    chat.dispatch(["compact", "--model", "codex"])  # #574's fresh-session compact, on the login that holds the session
+    assert events[-1]["ok"] and chat.session("codex", subscription="b") is None
+    chat.turn("continue", "codex", None)
+    assert "codex-private" not in str(calls[-1][1]) and "orchid" in calls[-1][2]
