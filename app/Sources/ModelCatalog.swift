@@ -700,8 +700,8 @@ func usageWindowApplies(_ harness: String, label: String, note: String, model: S
 
 /// Whether the usage snapshot shows a full window that caps `model` on `harness` and hasn't reset: the model's own pool
 /// as well as the shared ones cappedHarnessesFromUsage reads.
-/// `pools` (usage.view) holds agy's routing windows, its Claude and GPT pools and each one's family among them;
-/// an older backend sends only `windows`.
+/// `pools` (usage.view, agy only) holds its card windows and its Claude and GPT pools, each with its `family`;
+/// other harnesses and older backends send only `windows`.
 func usageCapsModel(_ usage: [[String: Any]]?, harness: String, model: String?, now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
     guard let usage else { return false }
     for entry in usage where entry["id"] as? String == harness {
