@@ -376,7 +376,7 @@ def haiku_parse(qs, keys, schema, d):
         else:
             raw = [a[k] for k in fields]
         out[n] = finish(q, raw, "haiku")
-        if q.get("evidence"):
+        if "evidence" in fields:  # haiku_prompt asks for it on bool questions only
             out[n]["evidence"] = a["evidence"][:500]
     return out
 

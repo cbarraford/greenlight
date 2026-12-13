@@ -507,6 +507,15 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && parseAgyStreamResult("{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"response\":\"no\"}}") == ""
           && effortName("xhigh") == "Extra high" && effortName("low") == "Low"
           && !fontChoices.isEmpty && !models.isEmpty && !accents.isEmpty)
+    check("toolless: a plain quota or sign-in line at exit 0 is no tool step; a host run's stdout and stderr split at its mark",
+          !toollessExitTookTool("codex", "HTTP 429 Too Many Requests") && toollessTookTool("codex", "HTTP 429 Too Many Requests")
+          && !toollessExitTookTool("codex", "warning: config file ignored\nNot logged in \u{00B7} Please run /login")
+          && !toollessExitTookTool("agy", "HTTP 429 Too Many Requests")
+          && toollessExitTookTool("codex", #"{"type":"item.started","item":{"type":"command_execution"}}"#)
+          && toollessExitTookTool("codex", "noise\n" + #"{"type":"thread.started","thread_id":"t"}"#)
+          && isAuthErrorText(toollessFailureText("codex", out: "Not logged in \u{00B7} Please run /login", err: ""))
+          && hostCLISplit("a\nb\n\nM\nerr\n", mark: "M") == ("a\nb\n", "err\n") && hostCLISplit("\nM\n", mark: "M") == ("", "")
+          && hostCLISplit("lost", mark: "M") == ("lost", "") && hostCLISplit("M\nerr", mark: "M") == ("", "err"))
     _ = (StatusInk.needs, StatusInk.yourMove, StatusInk.working, StatusInk.crashed, StatusInk.queued, StatusInk.done,
          StatusInk.needsInk, StatusInk.crashedInk, StatusInk.workingInk, bg, fg, card, surface, line, edge, dim, sub, bubble, accent,
          sys(size: 13), sys(size: 13, design: .monospaced), sys(size: 13, face: "Menlo"), chatFace(size: 13))
@@ -3074,6 +3083,46 @@ func runDesktopAnswerTests(check: (String, Bool) -> Void) {
         try install("codex", "echo 'HTTP 429' >&2; exit 1")
         check("desktop helpers retry after a quota error", reply([codex, agy]) == "Antigravity" && app.greenlight.isLocallyCapped("codex"))
         app.greenlight.localLimitUntil = [:]
+        // a plain quota or sign-in line at exit 0 is codex's own, never a tool step: it holds codex or moves on
+        try install("codex", "echo 'HTTP 429 Too Many Requests'")
+        check("desktop helpers retry after a plain quota line at exit 0", reply([codex, agy]) == "Antigravity" && app.greenlight.isLocallyCapped("codex"))
+        app.greenlight.localLimitUntil = [:]
+        try install("codex", "echo 'warning: config file ignored'; echo 'Not logged in \u{00B7} Please run /login' >&2")
+        check("desktop helpers move on from a plain sign-in line at exit 0", reply([codex, agy]) == "Antigravity" && !app.greenlight.isLocallyCapped("codex"))
+        // a dev copy's run on the host's CLI, through the real shell template (under noclobber, as a login profile may set):
+        // its stderr comes back apart from the reply
+        let fakeShell = dir.appendingPathComponent("loginsh")
+        try "#!/bin/sh\nset -C\neval \"$2\"\n".write(to: fakeShell, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeShell.path)
+        let savedSsh = sshOverride
+        defer { sshOverride = savedSsh }
+        sshOverride = { remote, _, stdin, onLine, onExit in
+            let p = Process(), inPipe = Pipe(), outPipe = Pipe()
+            p.executableURL = URL(fileURLWithPath: "/bin/sh"); p.arguments = ["-c", remote]
+            p.environment = ["SHELL": fakeShell.path, "PATH": dir.path + ":/usr/bin:/bin", "HOME": NSHomeDirectory()]
+            p.standardInput = inPipe; p.standardOutput = outPipe; p.standardError = FileHandle.nullDevice
+            guard (try? p.run()) != nil else { onExit(-1); return p }
+            inPipe.fileHandleForWriting.write(Data(stdin.utf8)); try? inPipe.fileHandleForWriting.close()
+            let text = String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            p.waitUntilExit()
+            var lines = text.components(separatedBy: "\n")
+            if lines.last == "" { lines.removeLast() }
+            lines.forEach(onLine); onExit(p.terminationStatus)
+            return p
+        }
+        func hostRun(_ body: String) throws -> (code: Int32, out: String, err: String) {
+            try install("codex", body)
+            let inv = llmInvocation("Write a status", model: "codex")
+            var got: (Int32, String, String)?
+            askHostCLI(inv.shell, stdin: inv.stdin, on: "devbox") { got = ($0, $1, $2) }
+            return got ?? (-1, "", "")
+        }
+        let ok = try hostRun("echo 'Reading prompt from stdin...' >&2; " + codexSays(#""{\"line\":\"Codex\"}""#))
+        let hostSignedOut = try hostRun("echo 'Error: Not logged in. Run `codex login`' >&2; exit 1")
+        check("a dev copy's host CLI run keeps stderr out of the reply and hands it to the sign-in check",
+              ok.code == 0 && statusReply(toollessReply("codex", ok.out)) == "Codex" && ok.err.contains("Reading prompt")
+              && hostSignedOut.code == 1 && hostSignedOut.out.isEmpty && isAuthErrorText(toollessFailureText("codex", out: hostSignedOut.out, err: hostSignedOut.err)))
+        try install("codex", codexSays(#""{\"line\":\"Codex\"}""#))
         try install("codex", codexSays(#""palette""#))
         try install("agy", #"echo '{"event":"result","result":{"status":"ERROR","error":"Individual quota reached"}}'"#)
         var look: String?

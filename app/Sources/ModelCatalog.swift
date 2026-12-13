@@ -133,6 +133,31 @@ func toollessTookTool(_ harness: String, _ output: String) -> Bool {
         }
     }
 }
+/// Whether a tool-free run that exited 0 took a tool step: only when its output holds a JSON event at all (harness.ask);
+/// plain lines alone are the CLI's own, such as a quota or sign-in error, and go to the fallback checks.
+func toollessExitTookTool(_ harness: String, _ output: String) -> Bool {
+    toollessEvents(output).contains { $0 != nil } && toollessTookTool(harness, output)
+}
+/// A dev copy's command for the host's CLI. SSH hands back stdout only, so the CLI's stderr follows it after a line
+/// holding `mark`: the quota and sign-in checks read it as they read a local run's, and it never joins a reply.
+/// `2>|`: mktemp made the file, and a login profile may set noclobber.
+func hostCLICommand(_ shell: String, mark: String) -> String {
+    #"e=$(mktemp) || exit 1; ("# + shell + #") 2>|"$e"; rc=$?; printf '\n%s\n' "# + shellQuote(mark)
+        + #"; cat "$e"; rm -f "$e"; exit "$rc""#
+}
+/// hostCLICommand's output split back into the CLI's stdout and stderr (all stdout when the mark never came).
+func hostCLISplit(_ output: String, mark: String) -> (out: String, err: String) {
+    let lines = output.components(separatedBy: "\n")
+    guard let i = lines.firstIndex(of: mark) else { return (output, "") }
+    return (lines[..<i].joined(separator: "\n"), lines[(i + 1)...].joined(separator: "\n"))
+}
+/// One toolless run (llmInvocation's `shell` and `stdin`) on `h`'s CLI over SSH: done(exit code, stdout, stderr).
+func askHostCLI(_ shell: String, stdin: String, on h: String, done: @escaping (Int32, String, String) -> Void) {
+    let mark = "greenlight-stderr-" + UUID().uuidString  // per run: no reply or prompt can hold it
+    var out = ""
+    ssh("exec $SHELL -lc " + shellQuote(hostCLICommand(shell, mark: mark)), on: h, stdin: stdin,
+        onLine: { out += $0 + "\n" }, onExit: { code in let split = hostCLISplit(out, mark: mark); done(code, split.out, split.err) })
+}
 /// A toolless run's reply ("" when it failed or took a tool step anyway), as harness.answer reads a timed run: codex
 /// prints `--json` events, agy stream-json, claude the reply.
 func toollessReply(_ harness: String, _ output: String) -> String {

@@ -841,6 +841,15 @@ def test_mixed_audit_keeps_evidence_on_requested_questions_only():
         decide._claude_answers({"result": '{"q0":{"p_yes":1,"evidence":""},"q1":{"p_yes":1,"evidence":""}}'}, schema)
 
 
+def test_evidence_on_a_choice_or_scale_question_is_ignored():
+    # only bool questions get an evidence field: evidence=True elsewhere is ignored, as on main, never a KeyError
+    qs = {"c": {**decide.norm_q({"question": "which?", "options": ["a", "b"]}), "evidence": True},  # norm_q drops it: put it back
+          "s": {**decide.norm_q({"rubric": ["no", "yes"]}), "evidence": True}}
+    _, schema, keys = decide.haiku_prompt("change", qs)
+    got = decide.haiku_parse(qs, keys, schema, {keys["c"]: {"o0": 0.2, "o1": 0.8}, keys["s"]: {"o0": 0.1, "o1": 0.9}})
+    assert got["c"]["choice"] == "b" and got["s"]["score"] > 0.5 and "evidence" not in got["c"] and "evidence" not in got["s"]
+
+
 def test_haiku_cli_respects_deadline_cap(decide_env, monkeypatch):
     # BUG-CORE-11: haiku() claude -p subprocess caps timeout with c.get("_deadline")
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
@@ -1229,6 +1238,13 @@ if mode == name:
 if mode == 'plain429':  # a quota line on stdout at exit 0, no envelope
     print('HTTP 429 Too Many Requests')
     sys.exit(0)
+if mode == 'plainauth':  # a sign-in line on stdout at exit 0, no envelope
+    print('Not logged in \u00b7 Please run /login')
+    sys.exit(0)
+if mode == 'mixed429':  # a plain warning on stdout, the quota line on stderr, exit 0
+    print('warning: config file ignored')
+    print('HTTP 429 Too Many Requests', file=sys.stderr)
+    sys.exit(0)
 data = {'q0': {'p_yes': 0.9}, 'q1': {'o0': 0.1, 'o1': 0.9}, 'q2': {'o1': 0.8, 'o0': 0.2}}
 if mode == 'huge': data['q0']['p_yes'] = 10 ** 400
 if mode == 'extra': data['q3'] = {}
@@ -1296,6 +1312,15 @@ else:
         harness.clear_limit("claude")
         assert {r["provider"] for r in ask("plain429").values()} == {"local"}
         assert harness.is_capped("claude"), "a plain quota line at exit 0 holds the backup too"
+    # every writer, primary and backup: a plain quota or sign-in line at exit 0 is a provider error, never a tool step
+    monkeypatch.setattr(harness, "installed", lambda h: h in (primary, backup))  # never this machine's own CLIs
+    for mode, capped in (("plain429", True), ("plainauth", False), ("mixed429", True)):
+        harness.clear_limit(primary)
+        harness.clear_limit(backup)
+        calls = (home / "calls").read_text().splitlines()
+        assert {r["provider"] for r in ask(mode, f"{mode} every writer").values()} == {"local"}, mode
+        assert (home / "calls").read_text().splitlines() == [*calls, f"{mode} {primary}", f"{mode} {backup}"], mode
+        assert bool(harness.is_capped(primary)) is capped and bool(harness.is_capped(backup)) is capped, mode
     paths = (home / "paths").read_text().splitlines()
     assert len(paths) == len((home / "calls").read_text().splitlines())
     assert all(not Path(path).exists() for path in paths)

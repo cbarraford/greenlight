@@ -973,7 +973,8 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
                 continue
             return ""
         # A tool-free run that took a tool step anyway is no answer, and its prose is the model's, never a provider error.
-        if p.returncode == 0 and h in ("codex", "agy") and took_tool_step(h, p.stdout):
+        # Output with no JSON event at all is the CLI's own (a plain "HTTP 429" at exit 0): the quota checks below read it.
+        if p.returncode == 0 and h in ("codex", "agy") and has_json_event(p.stdout) and took_tool_step(h, p.stdout):
             return ""
         # A decision needs a complete Claude turn. An interrupted or structured one, or any other JSON event (progress),
         # is model text, never a provider error; output that is no JSON at all still gets the quota and login handling

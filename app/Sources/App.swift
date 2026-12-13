@@ -2212,7 +2212,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     return
                 }
                 // a tool-free run that took a tool step: its text is the model's, never a quota or sign-in error
-                if code == 0 && toollessTookTool(inv.harness, rawOut) { done(""); return }
+                if code == 0 && toollessExitTookTool(inv.harness, rawOut) { done(""); return }
                 let combined = toollessFailureText(inv.harness, out: rawOut, err: rawErr)
                 let limited = isLimitErrorText(combined)
                 if limited {
@@ -2223,9 +2223,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 if missing || limited || isAuthErrorText(combined) { attempt(idx + 1) } else { done("") }
             }
             if !devSsh(host).isEmpty {  // a dev copy asks the host's CLI: one here would connect in the copy's name
-                var out = ""
-                ssh("exec $SHELL -lc " + shellQuote(inv.shell + " 2>&1"), stdin: inv.stdin,
-                    onLine: { out += $0 + "\n" }, onExit: { handle($0, out, "", $0 == 127) })
+                askHostCLI(inv.shell, stdin: inv.stdin, on: host) { handle($0, $1, $2, $0 == 127) }
                 return
             }
             DispatchQueue.global().async {
