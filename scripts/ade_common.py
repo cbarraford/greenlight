@@ -212,7 +212,7 @@ _LIMIT_NOTICE = re.compile(rf"^\s*⚠\ufe0f?\s*{_LIMIT_LEFT}(?:\s*· resets at [
 LIMIT_RE = re.compile(r"^\s*\W{0,3}\s*(?:(?:API )?Error:?\s*)?"
                       rf"(?!{_LIMIT_LEFT})(?:(?:You've hit your )?(?:(?:5-?hour|weekly|daily) )?usage limit"
                       r"|limit reached|5-hour limit|weekly limit|out of (?:extra )?usage"
-                      r"|(?:weekly|5-?hour|5h|daily)(?:(?: usage)? limit:)?[ \t]*0% left\b"  # a cut notice at none left
+                      r"|(?:weekly|5-?hour|5h|daily)(?:(?: usage)? limit:)?[ \t]*(?:only[ \t]+)?0% left\b"  # a cut notice at none left
                       r"|exceeded your current quota|insufficient_quota|(?:Individual |Team |Daily |Weekly )?quota reached"
                       r"|(?:You have )?exhausted your daily quota|(?:Your )?quota will reset after)", re.I | re.M)  # a bare RESOURCE_EXHAUSTED is any gRPC error
 BUSY_RE = re.compile(r"esc to interrupt|esc interrupt|\(esc to cancel\b|ctrl\+c to (?:interrupt|stop|cancel)|"

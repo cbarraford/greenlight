@@ -1808,7 +1808,8 @@ def _recorded_push_allowed(row, sha, target_oid, *, force=True):
     if force and current["id"] in orchestrate._deferrals(peers, {})[0]:
         return False
     return (not orchestrate.target_unconfirmed(current) and not orchestrate.open_question(current)
-            and not orchestrate.peer_left_push(current, peers) and not dash._live_goal_guard(row["path"], current, push=True))
+            and not orchestrate.peer_left_push(current, peers) and not dash._live_goal_guard(row["path"], current, push=True)
+            and not fullsend.left_local(current, sha, "diverged" if force else "ahead"))  # you left it while this worker ran
 
 
 def _cmd_gate_push(path, requested_target, execute, force, recorded=False, expected=None):

@@ -357,10 +357,20 @@ def index_write_lock():
         yield
 
 
+PUBLISH_KEEP = 6  # publish turns the Full send attempt limit counts, kept past the cap so other launches can't evict them
+
+
+def _cap_dispatches(ds, n):
+    """The newest n dispatches, plus the newest PUBLISH_KEEP publish turns among the rest (in order)."""
+    ds = list(ds)
+    keep = {id(d) for d in ds[:n]} | {id(d) for d in [d for d in ds if str(d.get("sig") or "").startswith("publish@")][:PUBLISH_KEEP]}
+    return [d for d in ds if id(d) in keep]
+
+
 def save(card):
     card["updated"] = int(time.time())
     for k, n in CAPS.items():
-        card[k] = list(card.get(k) or [])[:n]
+        card[k] = list(card.get(k) or [])[:n] if k != "dispatches" else _cap_dispatches(card.get(k) or [], n)
     DIR.mkdir(parents=True, exist_ok=True)
     with index_write_lock():
         index_missing = not (DIR / "index.sqlite").exists()

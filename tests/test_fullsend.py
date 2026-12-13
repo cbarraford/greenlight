@@ -1535,11 +1535,14 @@ def test_fullsend_push_ignores_ordinary_autorun_settings(gl_home, git_repo, monk
             if reply(live["agent"]) or (screen and screen["prob"] == 1):
                 assert live["next"]["owner"] == "me", screen
     for lead in ("Choose the retry limit, 5 or 10.", "Please decide if the old table should be dropped.", "Reply with A or B for the migration.",
-                 "The migration needs your approval.", "I need your decision on the migration.", "Let me know which limit to keep."):
+                 "The migration needs your approval.", "I need your decision on the migration.", "Let me know which limit to keep.",
+                 "Approve dropping commit abc first.", "This needs approval before the force-push.", "You must confirm the migration first.",
+                 "I was not sure whether the limit should be 5 or 10.", "This needs your review before it goes out."):
         assert not greenlight.push_only(f"{lead} Should I push these commits?"), lead  # each on its own: no remembered question
     assert greenlight.push_only("Fixed the menu so Escape closes it when you select a row. Should I push?")
     for report in ("Rebased onto main; tests confirm the fix.", "The test now checks whether the cache clears.",
-                   "Approval flow fixed.", "Updated the confirm dialog copy."):
+                   "Approval flow fixed.", "Updated the confirm dialog copy.", "Reviewed the diff and fixed two typos.",
+                   "Checked whether the cache clears or not; it does."):
         assert greenlight.push_only(f"{report} Should I push?"), report  # report wording, not a request
     mixed = {**row, "agent": {"state": "done", "said": "Which policy should I keep?\n\nMay I push?"}}
     assert not greenlight._full_send_push_question(mixed, "May I push?")
@@ -1606,18 +1609,51 @@ def test_a_publish_turn_launches_and_is_bounded_while_main_moves(unpublished, mo
     assert asked and len(asked) <= orchestrate.MAX_AUTO_ATTEMPTS and not any(others for _, others in asked)  # never two at once
 
 
-def test_leave_it_holds_when_main_moves(unpublished):
-    row, launches, tick, _, advance_main = unpublished
+@pytest.mark.parametrize("answer", ["Leave it", "I'll push them myself"])
+def test_leave_it_holds_when_main_moves(unpublished, answer):
+    import audit
+    row, launches, tick, git, advance_main = unpublished
     tick()
     row["agent"]["state"] = "done"
     for _ in range(3):
         tick()
     assert len(launches) == 1 and _asks()
-    _reply("Leave it")
+    head = git("rev-parse", "HEAD")
+    assert audit._recorded_push_allowed(row, head, "", force=False)
+    _reply(answer)
+    assert not audit._recorded_push_allowed(row, head, "", force=False)  # a worker still running can't push past it
     for _ in range(3):
         advance_main()
         tick()
     assert len(launches) == 1  # your answer stands; a target move is no new question
+
+
+def test_a_retry_that_never_launches_leaves_the_question_open(unpublished, monkeypatch):
+    row, launches, tick, _, advance_main = unpublished
+    tick()
+    row["agent"]["state"] = "done"
+    tick()
+    assert [k for k in greenlight.pinged() if k.startswith("@stuck:")]
+    def rejected(*a, **kw):
+        raise RuntimeError("worktree not found")
+
+    monkeypatch.setattr(orchestrate, "launch", rejected)  # every candidate refuses the launch
+    advance_main()
+    tick()
+    assert len(launches) == 1 and [k for k in greenlight.pinged() if k.startswith("@stuck:")]  # nothing took it over
+
+
+def test_a_models_leave_it_never_stops_the_work_for_good(unpublished):
+    row, launches, tick, _, advance_main = unpublished
+    tick()
+    row["agent"]["state"] = "done"
+    tick()
+    with decisions.book() as recs:
+        next(d for d in reversed(recs) if str(d.get("key")).startswith("@stuck:")).update(
+            answer="Leave it", answered=int(time.time()), answer_via="auto")
+    advance_main()
+    tick()
+    assert len(launches) == 2  # only your own reply leaves it
 
 
 def test_a_dirty_checkout_asks_once_while_main_moves(unpublished, tmp_path):
@@ -1659,6 +1695,45 @@ def test_a_quick_quota_death_stays_refunded_after_the_target_moves(unpublished):
     advance_main()
     tick(10)
     assert [a for a, _ in launches] == [first, other, first]  # the quota death never counted toward the limit
+
+
+def _spend_publish_attempts(row, launches, tick, advance_main):
+    tick()
+    row["agent"]["state"] = "done"
+    while len(launches) < orchestrate.MAX_AUTO_ATTEMPTS:
+        advance_main()
+        tick()
+    return [d for d in ws_state.load(row["card"])["dispatches"] if d["sig"].startswith("publish@")]
+
+
+def test_other_launches_never_evict_the_publish_attempts(unpublished):
+    row, launches, tick, _, advance_main = unpublished
+    spent = _spend_publish_attempts(row, launches, tick, advance_main)
+    for i in range(ws_state.CAPS["dispatches"] + 2):  # the Center keeps launching other steps
+        ws_state.record_attempt(row["card"], step="verified", sig=f"verified@{i}", source="center")
+    kept = ws_state.load(row["card"])["dispatches"]
+    assert len(kept) == ws_state.CAPS["dispatches"] + len(spent) and [d for d in kept if d["sig"].startswith("publish@")] == spent
+    advance_main()
+    tick()
+    assert len(launches) == orchestrate.MAX_AUTO_ATTEMPTS  # still at the limit: no third publication
+
+
+def test_a_judged_publish_is_not_refunded_by_a_later_quota_notice(unpublished):
+    row, launches, tick, _, advance_main = unpublished
+    spent = _spend_publish_attempts(row, launches, tick, advance_main)
+    with ws_state.lock():
+        card = ws_state.load(row["card"])
+        for d in card["dispatches"]:
+            d["judged"] = True  # each failed on the work itself
+        ws_state.save(card)
+    agent = spent[0]["agent"]  # its harness is now out of tokens on some later, unrelated run
+    row["agent"].update(type=agent, state="done")
+    row["next"].update(action=f"fix failed CI [{agent} out of tokens: dispatch with other]")
+    card = orchestrate._mark_publish_quota(row, ws_state.load(row["card"]))
+    assert not any(d.get("quota") for d in card["dispatches"])
+    advance_main()
+    tick()
+    assert len(launches) == orchestrate.MAX_AUTO_ATTEMPTS
 
 
 @pytest.mark.parametrize("change", ["parked", "committed"])
@@ -1871,6 +1946,9 @@ def test_finished_verifier_hands_back_a_failure_without_answering_questions(gl_h
     assert owner("") == "me"
     tail[2] = "● This is a later reply."
     assert owner("") == "me"
+    for after in ("  Please confirm the migration with me first.", "  Approve the migration before the builder proceeds."):
+        tail[2] = after  # a request right under the handoff line, in the same message
+        assert owner("") == "me", after
     tail[:] = ["● Recorded a failed verification.", "❯ "]
     assert owner(phase="escalated") == owner(stale=True) == owner(sha="previous") == "me"
     tail[-1] = "Allow this action?"
@@ -2844,14 +2922,32 @@ def test_a_replacement_worker_never_clears_the_question_it_was_handed(unpublishe
         return orchestrate.open_question(row)
 
     assert seen("working", later) == q  # the replacement starting (or the gate's own rescan seeing it) answers nothing
-    assert seen("finished", later) == q  # nor does it stopping without asking
+    assert seen("finished", later) == q  # nor does a session nobody handed it to stopping without asking
     assert orchestrate._recover_local(row, ws_state.load(row["card"])) is None
+    greenlight.remember_ask(row["id"], "Do you trust the files in this folder?", later, kind="trust")
+    assert orchestrate.open_question(row) == q  # a replacement's own trust prompt never replaces the question it carries
+    assert q in orchestrate._lost_question(row, any_state=True)  # handed to the next worker's brief
+    handed_ms = greenlight.asked()[row["id"]]["handed"] * 1000
+    assert seen("working", handed_ms + 60_000) == q  # that worker starting answers nothing
+    assert seen("finished", handed_ms + 60_000) == ""  # ending a turn without asking it again does: it was answered or moot
     greenlight.remember_ask(row["id"], q, later)  # it asks it again: now its own
     assert seen("finished", later) == ""  # and its next turn ends on the answer
     greenlight.remember_ask(row["id"], q)
     assert seen("working", asked_ms - 60_000) == ""  # the session that asked, working again: answered
     greenlight.remember_ask(row["id"], q)
     assert seen("working", None) == ""  # an older scan with no session start keeps the old rule
+
+
+def test_an_older_pane_never_clears_a_newer_sessions_question(unpublished):
+    row, _, _, _, _ = unpublished
+    q = "Which schema should I keep, A or B?"
+    now_ms = int(time.time()) * 1000
+    greenlight.remember_ask(row["id"], q, now_ms)  # a new Claude pane asks, then closes
+    ws = {**row, "agent": {"created": now_ms - 3_600_000}}  # an idle Codex pane from an hour before stays
+    greenlight._forget_ask(ws, finished=True)
+    assert orchestrate.open_question(row) == q
+    greenlight._forget_ask({**row, "agent": {"created": now_ms}})  # the asker itself went on: answered
+    assert not orchestrate.open_question(row)
 
 
 def test_a_step_change_keeps_the_publish_limit(unpublished):
@@ -2911,6 +3007,27 @@ def test_a_linked_workspaces_answered_decision_releases_a_publish(unpublished, m
     monkeypatch.setattr(ws_state, "decision_records", lambda: [{"key": "pk", "answered": time.time(), "choice": 0}])
     orchestrate.act_one(row, row["name"], act, {}, None, [row, peer])
     assert len(launches) == 1  # you said "dispatch again" there
+
+
+def test_your_retry_clears_every_linked_decision_the_gate_reads(unpublished, monkeypatch):
+    row, _, _, _, _ = unpublished
+    row["next"].update(step="verified", action="Verify")
+    peer = {**row, "id": "wt-8", "name": "ws-8", "card": "ws-8", "path": "/nope", "mr": dict(row["mr"]), "next": {**row["next"], "step": "threads"}}
+    ws_state.observe(peer)
+    card = ws_state.load("ws-8")
+    card["forks"][orchestrate.sig(peer)] = {"choice": orchestrate.FORK[-1], "done": True, "provider": "user"}  # under its own step
+    ws_state.save(card)
+    monkeypatch.setattr(orchestrate, "_linked_peers", lambda *a: [peer])
+    monkeypatch.setattr(orchestrate, "live_worktree", lambda *a: {"agents": []})
+    monkeypatch.setattr(orchestrate, "_check_dispatch_mr_fresh", lambda *a: None)
+    monkeypatch.setattr(orchestrate, "_check_dispatch_newly_linked", lambda *a: None)
+    assert orchestrate.peer_left_push(row, [peer])
+    yours = {"provider": "user", "choice": orchestrate.FORK[0]}  # "dispatch again" here, after the peer's "leave it"
+    act = {"do": "dispatch", "sig": orchestrate.sig(row)}
+    supersede, err = orchestrate._check_dispatch_mr_and_peers(row, row["name"], act, {}, yours, row, [peer])
+    assert not err and supersede == [("ws-8", orchestrate.sig(peer))]
+    orchestrate._clear_superseded_peers(supersede)
+    assert not orchestrate.peer_left_push(row, [peer])  # the worker's gate push is no longer refused
 
 
 def test_a_codex_push_question_is_read_past_its_trailers(unpublished, monkeypatch):
@@ -2992,6 +3109,24 @@ def test_an_answered_menu_leaves_your_move(gl_home):
     dash.update_agent(row, {}, {"state": "done"}, 0, False)
     assert row["next"]["action"] == dash_rows.NEXT_SCAN and row["next"]["owner"] == "greenlight"
     assert dash.state_of(row, {}) == ("queued", dash_rows.NEXT_SCAN)
+
+
+def test_a_whitespace_edit_changes_a_commits_patch(gl_home, git_repo):
+    root = git_repo()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(root), "-c", "core.hooksPath=/dev/null", *args], text=True).strip()
+
+    (root / "f.py").write_text("")
+    git("add", "f.py")
+    git("commit", "-qm", "base")
+    base, ids = git("rev-parse", "HEAD"), []
+    for body in ("if x:\n    return a\n", "if x:\n    return a\n", "if x:\n  return a\n", "if x:\n    return  a\n"):
+        git("checkout", "-q", "--detach", base)
+        (root / "f.py").write_text(body)
+        git("commit", "-qam", "change")
+        ids.append(fullsend._patch_ids(str(root), f"{base}..HEAD"))
+    assert ids[0] and ids[0] == ids[1] and ids[0] != ids[2] and ids[0] != ids[3]  # an indent or a space is a different change
 
 
 def test_a_rebase_through_a_merge_is_not_proof(gl_home, git_repo):

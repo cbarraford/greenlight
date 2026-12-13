@@ -284,7 +284,8 @@ def rebase_identity(row):
 
 def _patch_ids(path, rng):
     """Each commit's change, in order: a clean rebase keeps every one, and an edit, a drop or a swap doesn't. Nothing
-    for a range with a merge in it. No context lines: a target edit near a hunk changes its context, not the commit."""
+    for a range with a merge in it. No context lines: a target edit near a hunk changes its context, not the commit.
+    Whitespace counts (--verbatim): an indent is code."""
     import subprocess  # noqa: PLC0415
 
     import bins  # noqa: PLC0415
@@ -295,7 +296,7 @@ def _patch_ids(path, rng):
             return []
         log = subprocess.run(bins.argv(["git", "-C", path, "log", "--topo-order", "-p", "-U0", "--no-color", "--format=commit %H", rng]),
                              capture_output=True, timeout=30, check=False)
-        ids = subprocess.run(bins.argv(["git", "-C", path, "patch-id", "--stable"]), input=log.stdout,
+        ids = subprocess.run(bins.argv(["git", "-C", path, "patch-id", "--verbatim"]), input=log.stdout,
                              capture_output=True, timeout=30, check=False) if log.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         return []
@@ -412,16 +413,17 @@ def push_approval(row, sha):
 
 
 def left_local(row, sha, status):
-    """Your newest answer about this commit over this PR head, in this state, during this hand-off, was "Leave it": no
-    automatic retry takes it back when the target moves (a new commit, PR head or state asks afresh)."""
+    """Your newest answer about this commit over this PR head, in this state, during this hand-off, was anything but
+    "Push it" ("Leave it", "I'll push them myself"): no automatic retry takes it back when the target moves (a new commit,
+    PR head or state asks afresh). Only your reply counts: a model answering for you never stops the work for good."""
     import decisions  # noqa: PLC0415
     m, prefix = entry(row), hold_key(row, sha, status)
     if not m or not sha:
         return False
     rec = next((d for d in reversed(decisions.load()) if d.get("answer") is not None and str(d.get("key") or "").startswith(prefix)), None)
     said = " ".join(str((rec or {}).get("answer") or "").split()).lower()
-    return bool(rec and said == LEAVE_IT.lower() and (rec.get("answered") or 0) >= (m.get("since") or 0)
-                and rec.get("worktree_id") in (None, row.get("id")))
+    return bool(rec and said and said != PUSH_IT.lower() and rec.get("answer_via") in decisions.REPLY
+                and (rec.get("answered") or 0) >= (m.get("since") or 0) and rec.get("worktree_id") in (None, row.get("id")))
 
 
 def _push_reason(row, head, tried, blocked):

@@ -409,6 +409,7 @@ def _lost_question(r, any_state=False):
         return ""
     if fullsend.is_member(r) and not open_question(r):
         return ""  # Full send answered that one: publishing is the authorized move
+    greenlight.mark_handed(r.get("id"))  # a session started from now on that ends a turn without asking it answered it
     return ("\n\nThe last agent here stopped to ask the user this, and its session ended before an answer reached it:\n"
             f"> {q}\nIf the user's answer isn't in this brief, ask it again with the AskUserQuestion tool (agy: ask_question; in plain text, ending your last message on the question, if you have neither) and act on the answer; don't guess.")
 
@@ -1001,10 +1002,20 @@ def _launch_rejected(err):
 def _peer_left(peer_card, peer, s, pushes):
     """A linked workspace holds your "leave it" on situation s, or, for a turn that pushes, on its own step (a publish has
     its own sig; the decision sits under the peer's). Answering its question "dispatch again" releases it."""
-    forks = peer_card.get("forks", {})
-    verdict = forks.get(s) or (forks.get(sig(peer)) if pushes and peer.get("next") else None) or {}
-    return bool(verdict.get("choice") == FORK[-1] and verdict.get("done")
-                and not ((ans := fork_answer(verdict, ws_state.decision_records())) and ans.get("choice") == 0))
+    return bool(_peer_left_keys(peer_card, peer, s, pushes))
+
+
+def _peer_left_keys(peer_card, peer, s, pushes):
+    """The situations in peer_card that hold your "leave it" (see _peer_left): a supersede clears each of them."""
+    forks, records = peer_card.get("forks", {}), None
+    out = []
+    for k in dict.fromkeys([s, *([sig(peer)] if pushes and peer.get("next") else [])]):
+        verdict = forks.get(k) or {}
+        if verdict.get("choice") == FORK[-1] and verdict.get("done"):
+            records = ws_state.decision_records() if records is None else records
+            if not ((ans := fork_answer(verdict, records)) and ans.get("choice") == 0):
+                out.append(k)
+    return out
 
 
 def peer_left_push(r, peers):
@@ -2046,7 +2057,7 @@ def _mark_publish_quota(r, c):
     """A publish turn out of quota is marked as soon as a scan says so, not only once failed_dispatches judges it (after
     120 s): a moved target sends a fallback sooner, and the "out of tokens" handoff it reads is gone after that."""
     dead = [d for d in c["dispatches"] if str(d.get("sig") or "").startswith("publish@") and not d.get("quota")
-            and ws_state.died_on_quota(d, r, c["dispatches"])]
+            and not d.get("judged") and ws_state.died_on_quota(d, r, c["dispatches"])]
     if not dead:
         return c
     with ws_state.lock():
@@ -3041,7 +3052,7 @@ def _check_dispatch_mr_and_peers(r, name, a, live, v, current, peers):
         return None, err
     if not (r.get("mr") or {}).get("iid"):
         return [], None
-    supersede_peers: list[str] = []
+    supersede_peers: list[tuple[str, str]] = []
     for peer in _linked_peers(r, peers):
         try:
             other = live_worktree(peer)
@@ -3053,9 +3064,9 @@ def _check_dispatch_mr_and_peers(r, name, a, live, v, current, peers):
         if any(d.get("pending") for d in peer_card["dispatches"]):
             return None, [f"left {name}: another workspace has a pending launch for this MR"]
         pushes = a.get("publish") or (r["next"].get("step") == "verified" and may_push(r) and bool(local_ahead(r)))
-        if _peer_left(peer_card, peer, a["sig"], pushes):
+        if left := _peer_left_keys(peer_card, peer, a["sig"], pushes):
             if v and v.get("provider") == "user" and v.get("choice") != FORK[-1]:
-                supersede_peers.append(peer["card"])
+                supersede_peers += [(peer["card"], k) for k in left]  # the gate reads each of them: clear each
                 continue
             return None, [f"left {name}: another workspace has a user decision about this MR"]
     err = _check_dispatch_newly_linked(r, name, live)
@@ -3095,9 +3106,10 @@ def _recover_local(r, card):
         return {"do": "skip", "why": "recent push still settling"}
     if fullsend.left_local(r, head, status):
         return {"do": "skip", "why": "you left this local work"}
-    # A moved target earns a fresh audit, within the attempt limit. A worker out of quota before it worked is refunded.
+    # A moved target earns a fresh audit, within the attempt limit. A worker out of quota before it worked is refunded
+    # (once judged, only the quota mark failed_dispatches left on it says so).
     spent = [d for d in card["dispatches"] if str(d.get("sig") or "").startswith(situation + ":")
-             and not ws_state.died_on_quota(d, r, card["dispatches"])]
+             and not (d.get("quota") or (not d.get("judged") and ws_state.died_on_quota(d, r, card["dispatches"])))]
     here = any(d.get("sig") == token for d in spent)
     tried, ok = len(spent), bool(head) and may_push(r) and not held(r)
     fresh = ok and not here and tried < MAX_AUTO_ATTEMPTS
@@ -3183,8 +3195,11 @@ def _record_dispatch_success(r, name, a, key, ref, agent, v, assignment, gate, t
             return done
         if v and v.get("rejudged") and (old := v.get("ping_key")) and old in greenlight.pinged():
             greenlight.resolve(old, "full send: its model judged it again and acted")
+        if a.get("publish"):  # once it launched: one question open at a time, never a stale one, never none
+            for old in [k for k in greenlight.pinged() if k.startswith(f"@stuck:{r['card']}:publish@")]:
+                greenlight.resolve(old, "a fresh audit took it over")
         _log_precheck_failure(name, key, ref, r, gate, tryout_failed)
-        _clear_superseded_peers(a["sig"], supersede_peers if (r.get("mr") or {}).get("iid") else [])
+        _clear_superseded_peers(supersede_peers if (r.get("mr") or {}).get("iid") else [])
         model = launched_model(agent)
         log({"ws": name, "mr": ref, "did": f"dispatched {agent}", "step": r["next"]["step"], "model": model}, row=r)
         ws_state.record_activity(
@@ -3219,13 +3234,13 @@ def _log_precheck_failure(name, key, ref, r, gate, tryout_failed):
         )
 
 
-def _clear_superseded_peers(sig, supersede_peers):
-    for peer_key in supersede_peers:
+def _clear_superseded_peers(supersede_peers):
+    for peer_key, s in supersede_peers:
         with ws_state.lock():
             current_peer = ws_state.load(peer_key)
-            latest_verdict = current_peer.get("forks", {}).get(sig) or {}
+            latest_verdict = current_peer.get("forks", {}).get(s) or {}
             if latest_verdict.get("choice") == FORK[-1] and latest_verdict.get("done"):
-                current_peer["forks"].pop(sig, None)
+                current_peer["forks"].pop(s, None)
                 ws_state.save(current_peer)
                 if latest_verdict.get("ping_key"):
                     greenlight.resolve(latest_verdict["ping_key"], "superseded by retry answer on linked workspace")
@@ -3286,8 +3301,6 @@ def _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers):
         planned = {k: a[k] for k in ("do", "sig", "publish", "fast_forward") if k in a}
         if _recover_local(r, card) != planned or parked(r, {key: card}, ws_state.decision_records()):
             return [f"left {name}: local publication evidence changed"]
-        for old in [k for k in greenlight.pinged() if k.startswith(f"@stuck:{r['card']}:publish@")]:
-            greenlight.resolve(old, "a fresh audit took it over")  # one question open at a time, never a stale one
         field = "_publish_head" if a.get("fast_forward") else "_publish_rebase"
         r = {**as_push_turn(r, 1), field: a["publish"]}
         return _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, rate_limit_handoff, None, [], supersede_peers, peers)
