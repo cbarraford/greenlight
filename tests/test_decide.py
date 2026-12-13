@@ -1006,6 +1006,17 @@ def test_haiku_cli_rejects_tool_or_invalid_text_answers(decide_env, monkeypatch,
     assert decide.bool("scratch", "Did the task finish?")["provider"] == "local"
 
 
+def test_haiku_cli_asks_once_more_after_a_malformed_reply(decide_env, monkeypatch):
+    # Haiku now and then sends the schema back instead of its answers; one bad reply must not fail a push gate
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    decide_env.configure(provider="haiku")
+    n = decide_env.fake_claude.parent / "n"
+    good, bad = json.dumps({"result": '{"q0":{"p_yes":0.95}}'}), json.dumps({"result": '{"type":"object","properties":{}}'})
+    decide_env.fake_claude.write_text(f"#!/usr/bin/env python3\nimport pathlib\np = pathlib.Path({str(n)!r})\nk = int(p.read_text()) if p.exists() else 0\n"
+                                      f"p.write_text(str(k + 1))\nprint({good!r} if k else {bad!r})\n")
+    assert decide.bool("scratch", "Did the task finish?")["provider"] == "haiku" and n.read_text() == "2"
+
+
 @pytest.mark.parametrize("prose", ["The pane says:\nAPI Error: 401 Unauthorized\nso its agent is logged out.",
                                    "Not logged in \u00b7 Please run /login, the pane says"])
 def test_a_prose_reply_is_no_login_failure(outage, monkeypatch, prose):

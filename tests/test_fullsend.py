@@ -1582,6 +1582,27 @@ def test_scope_review_evidence_and_cache(gl_home, monkeypatch):
     assert decide.haiku_parse(q, keys, raw)["q"]["evidence"] == evidence
 
 
+def test_each_question_says_which_fields_it_answers_with():
+    # the evidence instruction on its own line read as everyone's: Haiku added evidence to every question, and the strict
+    # parser (an unasked field is refused) threw the whole audit away
+    import decide
+    qs = {"scope": decide.norm_q({"type": "bool", "evidence": True}), "safe": decide.norm_q({"type": "bool"})}
+    text, schema, keys = decide.haiku_prompt({}, qs)
+    q0, q1 = (next(line for line in text.splitlines() if line.startswith(k + ":")) for k in ("q0", "q1"))
+    assert "evidence" in q0 and "evidence" not in q1 and "no other field" in q1
+    assert not any("evidence" in line and not line.startswith("q0:") for line in text.split("QUESTIONS:")[1].splitlines())
+    assert decide._claude_answers({"result": json.dumps({"q0": {"p_yes": 0.3, "evidence": ""}, "q1": {"p_yes": 0.9}})}, schema)
+    assert decide._claude_answers({"result": json.dumps({"q0": {"p_yes": 0.3}, "q1": {"p_yes": 0.9}})}, schema)["q0"] == {"p_yes": 0.3, "evidence": ""}
+    long = {"scope": decide.norm_q({"type": "bool", "evidence": True, "context": "diff --git a/x b/x\n" + "+line\n" * 500})}
+    line = decide.haiku_prompt({}, long)[0].split("QUESTIONS:\n")[1].splitlines()[0]
+    assert "evidence" in line and line.index("evidence") < line.index("diff --git"), "the field instructions come after the diff they belong to"
+    for bad in ({"q0": {"evidence": "x"}, "q1": {"p_yes": 0.9}}, {"q0": {"p_yes": 0.3}, "q1": {}}):  # a probability is never filled in
+        with pytest.raises(RuntimeError):
+            decide._claude_answers({"result": json.dumps(bad)}, schema)
+    with pytest.raises(RuntimeError):
+        decide._claude_answers({"result": json.dumps({"q0": {"p_yes": 0.3, "evidence": ""}, "q1": {"p_yes": 0.9, "evidence": ""}})}, schema)
+
+
 def test_new_target_pass_releases_only_matching_outage(gl_home, monkeypatch):
     import ci_intel
     import datetime
