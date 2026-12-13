@@ -379,3 +379,122 @@ def test_every_section_asks_writes_is_one_the_answer_sheet_reads():
     heads = {m[1] for p in paras for line in p.split("\n") if (m := re.match(r"^([A-Z][\w' ]+):", line))} - {"If you pick", "Recommended"}
     assert heads and heads <= known, heads - known
     assert any(p.startswith("If you pick:\n") for p in paras) and any(p.startswith("Recommended: ") for p in paras)
+
+
+NOTE = '(Greenlight, not typed by the user: they were last in the dashboard (fullsend). "This", "here" or "it" likely means that.)\n'
+
+
+def _msg(rec, text, note=""):
+    return f'{note}{decisions.REPLY["inbox"]}{rec["question"]}")\n{text}'
+
+
+def test_deliver_records_a_pick_and_starts_its_tick_now(member, monkeypatch):
+    import auto
+    r, say = member
+    drained = []
+    monkeypatch.setattr(auto, "drain_microticks", lambda *a: drained.append(1) or True)
+    _ask(r)
+    rec = decisions.load()[-1]
+    out = decisions.deliver(_msg(rec, "Pin the footer / below", NOTE))  # the app's note above the reply no longer hides it
+    assert (out["did"], out["id"], out["agent"]) == ("tick", rec["id"], True) and out["said"].startswith("Pin the footer / below: An agent")
+    assert decisions.load()[-1]["answer"] == "Pin the footer / below" and drained == [1]
+    assert [e["due"] <= time.time() for e in microtick.entries()] == [True]  # due now, not after the debounce or the minute's timer
+    assert decisions.deliver(_msg(rec, "Pin the footer / below"))["did"] == "tick"  # a Retry of what already landed
+    assert decisions.heard(_msg(rec, "Pin the footer / below", NOTE)) is None  # Chief's turn never records it a second time
+    assert len(decisions.load()) == 1 and decisions.load()[-1]["answered"]
+
+
+def test_deliver_hands_chief_what_only_chief_does_and_refuses_a_stale_question(member, monkeypatch):
+    r, say = member
+    _ask(r)
+    rec = decisions.load()[-1]
+    assert decisions.deliver(_msg(rec, "use a grid instead")) == {"did": "chief", "id": rec["id"]}  # typed words: recorded, Chief acts
+    assert decisions.load()[-1]["answer"] == "use a grid instead"
+    assert decisions.deliver(_msg(rec, "Looks great")) == {"did": "stale", "why": "it was already answered"}
+    assert decisions.load()[-1]["answer"] == "use a grid instead"
+    assert decisions.deliver('(Replying to your question: "never recorded")\nyes') == {"did": "chief"}  # heard keeps it from the turn
+    assert decisions.deliver('(Replying to your chat question #1: "Add it?")\nyes') == {"did": "chief"}
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: False)
+    _ask(r, "footer: stuck\nOptions: dispatch again | leave it", key="@stuck:footer:x", kind="agent-stuck", ask=True)
+    assert decisions.deliver(_msg(decisions.load()[-1], "dispatch again"))["did"] == "chief"  # no tick would carry it out
+
+
+def test_deliver_never_records_an_answer_to_a_closed_question(member):
+    r, say = member
+    _ask(r)
+    rec = decisions.load()[-1]
+    decisions.resolve(rec["key"], "now working: Rebase Branch")
+    assert decisions.deliver(_msg(rec, "Pin the footer / below")) == {"did": "stale", "why": "now working: Rebase Branch"}
+    assert decisions.load()[-1]["answer"] is None and microtick.entries() == []
+
+
+def test_the_apps_note_above_a_reply_still_takes_the_tick_path(member):
+    r, say = member
+    _ask(r)
+    rec = decisions.load()[-1]
+    assert decisions.tick_answer(_msg(rec, "Pin the footer / below", NOTE)).startswith("Pin the footer / below: ")
+    assert decisions.load()[-1]["answer"] == "Pin the footer / below"
+
+
+def test_an_answer_its_pr_moved_under_is_asked_again_with_why(member, monkeypatch):
+    r, say = member
+    ran = []
+    monkeypatch.setattr(dash, "run", lambda *a, **kw: ran.append(1) or {"ok": True})
+    _ask(r)
+    _answer("Pin the footer / below")
+    moved = {**r, "mr": {**r["mr"], "sha": "fffffff"}}
+    old, n = decisions.load()[-1], len(say["prompts"])
+    assert asks.run_answers([moved]) == [] and ran == []  # the head check still holds: nothing ran
+    rec = decisions.load()[-1]
+    assert decisions.is_open(rec) and "couldn't do “Pin the footer / below”: its PR or goal changed" in rec["raw"]
+    assert len(say["prompts"]) == n + 1 and "its PR or goal changed" in say["prompts"][-1], "the old head's answers were offered again as they were"
+    assert rec["id"] != old["id"] and not rec.get("did")
+    asks.run_answers([moved])
+    assert len(decisions.load()) == 2, "the stale one was told twice"
+
+
+def test_a_reply_quoted_below_other_words_is_no_answer(member):
+    r, say = member
+    _ask(r)
+    rec = decisions.load()[-1]
+    pasted = "Look at what it asked earlier:\n" + _msg(rec, "Pin the footer / below")
+    assert decisions.deliver(pasted) == {"did": "chief"} and decisions.tick_answer(pasted) is None
+    assert decisions.load()[-1]["answer"] is None
+
+
+def test_an_answer_carried_out_pokes_the_board_streams(member, monkeypatch):
+    r, say = member
+    poked = []
+    monkeypatch.setattr(dash, "run", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(dash, "poke_streams", lambda: poked.append(1))
+    _ask(r)
+    _answer("Pin the footer / below")
+    asks.run_answers([r])
+    assert poked == [1]
+
+
+def test_poke_streams_signals_only_this_users_python_streams(monkeypatch):
+    import os
+    import signal
+    import subprocess
+    uid = os.getuid()
+    ps = (f"11 {uid} /usr/bin/python3 /x/scripts/dash.py stream 5 --trees\n12 {uid} sh -c GREENLIGHT_HOME=/h python3 /x/scripts/dash.py stream 5\n"
+          f"13 {uid + 1} python3 /x/scripts/dash.py stream 5\n14 {uid} python3 /x/scripts/dash.py trees\n")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0, ps, ""))
+    killed = []
+    monkeypatch.setattr(os, "kill", lambda pid, sig: killed.append((pid, sig)))
+    dash.poke_streams()
+    assert killed == [(11, signal.SIGUSR1)]  # never the sh -c (USR1 would end it), another user's, or another command
+
+
+def test_answer_cli_prints_what_became_of_it(member, monkeypatch, capsys):
+    import io
+    import sys
+    monkeypatch.setattr(sys, "argv", ["decisions.py", "answer"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO("just chat"))
+    decisions.main()
+    assert json.loads(capsys.readouterr().out) == {"did": "chief"}
+    monkeypatch.setattr(sys, "stdin", io.StringIO("x"))
+    monkeypatch.setattr(decisions, "deliver", lambda m: {}["boom"])
+    decisions.main()
+    assert json.loads(capsys.readouterr().out) == {"did": "error", "why": "KeyError: 'boom'"}

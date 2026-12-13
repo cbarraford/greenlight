@@ -115,6 +115,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             self.web(showing: "hex").callJS("window.mc && mc.dock", [name])
         }
         greenlight.reloadFluid = { [weak self] in self?.loadFluid() }
+        greenlight.onAnswer = { [weak self] q, text, state, why in  // the rows it's about leave "needs you" now, and hear each step
+            guard let self else { return }
+            let ws = q.ws ?? q.rows ?? q.about.map { [$0] } ?? []
+            self.broadcastJS("window.mc && mc.answerState", [["id": q.id.uuidString, "ws": ws, "q": q.text, "text": text, "options": q.options, "state": state,
+                                                              "why": why as Any? ?? NSNull()].merging(self.greenlight.hostFields(q)) { $1 }])
+        }
         greenlight.unattach = { [weak self] key in
             self?.mainWebs.forEach { $0.callJS("window.mc && mc.undock", [key]) }
         }

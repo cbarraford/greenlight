@@ -3928,6 +3928,18 @@ def _poke(*_):
     _poked = True
 
 
+def poke_streams():
+    """This user's `dash.py stream`s send their next frame now (SIGUSR1, _poke): after something the board must show at once,
+    such as an answer reaching its agent. Only the python processes: USR1 would end the `sh -c` an app's ssh wraps one in."""
+    with contextlib.suppress(Exception):
+        ps = subprocess.run(["ps", "-axo", "pid=,uid=,command="], capture_output=True, text=True, timeout=5).stdout
+        for pid, uid, cmd in (r.split(None, 2) for r in ps.splitlines() if len(r.split(None, 2)) == 3):
+            argv = cmd.split()
+            if int(uid) == os.getuid() and os.path.basename(argv[0]).startswith("python") and len(argv) > 2 \
+                    and argv[1].endswith("dash.py") and argv[2] == "stream":
+                os.kill(int(pid), signal.SIGUSR1)
+
+
 def _take_stdin():
     """The stream's stdin as a private fd for the app's pokes, and fd 0 /dev/null: our children (tmux, git, an ADE's CLI) never
     read the app's pipe or wait on it. None when there's no stdin to take."""

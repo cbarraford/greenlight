@@ -1757,8 +1757,41 @@ function questionsByWorkspace(asked){
   return byName;
 }
 function lift(p, questions){
-  const q = questions.get(p.name)?.find(q => askedHere(q, p));
-  return q ? Object.assign({}, p, {state: "needs", was: p.state, why: "greenlight asked: " + String(q.text).split("\n")[0], asked: q}) : p;
+  const a = ui.ansd[p.name], mine = a && askedHere(a, p), back = mine && ANS_BACK.includes(a.state);
+  if (mine && !back) return Object.assign({}, p, {state: a.state === "working" ? "working" : "queued", was: p.state, why: ansSay(a), action: ansSay(a), asked: null,
+    answering: a, agent: {...p.agent, state: a.state === "working" ? "working" : "none"}});  // its question is answered: never "needs you" again from an older frame
+  const q = questions.get(p.name)?.find(q => askedHere(q, p)) || (back && a.state === "failed" ? ansQ(a, p.name) : null);  // stale: closed there, so not offered again
+  const l = q ? Object.assign({}, p, {state: "needs", was: p.state, why: "greenlight asked: " + String(q.text).split("\n")[0], asked: q}) : p;
+  return back ? {...l, answerErr: a} : l;
+}
+/* an answer on its way, by workspace (the click, then mc.answerState from Core.answer): its rows and hexes leave "needs you" at once and
+   say Sending, then Sent once the asking host recorded it, then Agent working once a frame shows its agent at it. Only that, the
+   snapshot no longer needing you, or a new question lets go, so an older frame never brings the answered one back. failed/stale:
+   it didn't land (the question is back, with why and Retry), or its question was closed or answered there (why, and Ask again:
+   the sheet has one written for where it is now) */
+const ANS_BACK = ["failed", "stale"], ANS_HOLD = 300e3, ANS_DONE = 3000;  // ms: no word for this long (a tick that never ran), the snapshot has the row again; Sent shows this long when nothing follows
+function ansSay(a){
+  const t = `“${short(a.text, 60)}”`;
+  return a.state === "sending" ? `Sending ${t}…` : a.state === "working" ? `Agent working on ${t}` : a.state === "stale" ? `Not sent: ${t} answers a question that changed (${short(a.why || "", 140)})`
+    : a.state === "failed" ? `Didn't send ${t}: ${short(a.why || "", 160)}` : `Sent ${t}`;
+}
+const ansPuck = (n, a) => arr(ui.raw?.pucks).find(p => p.name === n && askedHere(a, p));  // this frame's, on the asking host: never its twin on another
+function ansStart(q, text){  // the click: within this frame, not after a round trip
+  for (const n of arr(q.ws)) ui.ansd[n] = {id: q.id, q: q.text, options: q.options, text, host: q.host, primary: q.primary, state: "sending", at: Date.now(), was: ansPuck(n, q)?.agent?.state};
+  relift(); render();
+}
+const ansQ = (a, name) => ({id: a.id, text: a.q, options: a.options, ws: [name], host: a.host, primary: a.primary});  // the question an answer on its way answered
+function ansPost(q, text){ ansStart(q, text); post({cmd: "answerPing", id: q.id, text}) }
+function ansSettle(questions){  // before the rows lift: what the latest frame and bell say about each answer on its way
+  for (const [n, a] of Object.entries(ui.ansd)) {
+    const p = ansPuck(n, a), qs = questions.get(n) || [], inBell = qs.some(q => q.id === a.id);
+    if (!p || qs.some(q => q.id !== a.id) || Date.now() - a.at > ANS_HOLD) { delete ui.ansd[n]; continue }  // gone, or a new question (one asked again too): it shows
+    if (a.state === "stale") continue;
+    if (a.state === "failed") { if (inBell) a.inBell = true; else if (a.inBell) delete ui.ansd[n]; continue }  // dismissed or resolved since
+    if (p.agent?.state === "working" && a.was !== "working" && a.state !== "sending") a.state = "working";
+    const since = a.ack && ui.frameAt > a.ack, moved = since && a.state === "sent" && p.agent?.state !== a.was && p.agent?.state !== "working";
+    if (moved || (a.state === "working" || a.was === "working" && since) && !fsNeeds(p)) delete ui.ansd[n];  // a frame since agrees (or its agent already did it, between frames): its own row says it
+  }
 }
 /* the ping's host is the puck's (a same-named twin on the other host isn't asked); a puck with no _runHost (one host's snapshot,
    unmerged) is greenlight's own host's, as Swift's askedKey() reads it */
@@ -1769,6 +1802,7 @@ function relift(){
   if (!ui.raw) return;
   searchStale();  // after mc.steward / mc.fullsend change a puck in place
   const questions = questionsByWorkspace(ui.bell.asked || []);
+  ansSettle(questions);
   ui.snap = {...ui.raw, pucks: ui.raw.pucks.map(p => lift(p, questions))};
   const rm = new Map(), sm = new Map(), tm = new Map();
   for (const p of ui.raw.pucks) if (!rm.has(p.name)) rm.set(p.name, p);
@@ -3076,7 +3110,8 @@ function fsGlyph(p){  // its state as glyph and colour together (§2.4): [icon, 
   if (p.state === "working" || p.agent.state === "working") return ["working", "working", "Working"];
   return p.state === "queued" ? ["queued", "queued", "Queued"] : ["waiting", "waiting", "Waiting"];
 }
-function fsNow(p){  // what it's on: its agent's question, Chief's, else Chief's latest move, else what the scan says
+function fsNow(p){  // what it's on: your answer on its way, its agent's question, Chief's, else Chief's latest move, else what the scan says
+  if (p.answering || p.answerErr) return ansSay(p.answering || p.answerErr);
   if (asking(p)) return short(agentAsk(p) || p.why, 200);
   if (p.full_send_status) return short(p.full_send_status, 200);
   if (p.asked) return short(p.why, 200);
@@ -3085,7 +3120,9 @@ function fsNow(p){  // what it's on: its agent's question, Chief's, else Chief's
 }
 function fsGo(p, primary){  // a Full send row that needs you always reads Answer and opens its question over the view, Jump inside it; one that doesn't
   // reads Jump (issue 421): down to its session in the Basement (toBasement: attach, continue, or a shell in its worktree)
-  const ask = fsNeeds(p) || !!p.asked, l = ask ? "Answer" : "Jump";
+  const ask = fsNeeds(p) || !!p.asked, l = ask ? "Answer" : "Jump", e = p.answerErr;
+  if (e) return h("button", {type: "button", id: "fsans-" + cssId(p.name), class: "btn sm " + (primary ? "primary" : "sec"), "aria-label": `${e.state === "stale" ? "Ask again about" : "Retry your answer on"} ${p.name}`,
+    "aria-haspopup": e.state === "stale" ? "dialog" : null, title: ansSay(e), onclick: ev => { ev.stopPropagation(); if (e.state === "stale") openAnswer(p.name); else ansPost(p.asked, e.text) }}, e.state === "stale" ? "Ask again" : "Retry");
   if (!ask && !p.path) return null;  // no worktree: toBasement would do nothing
   return h("button", {type: "button", id: "fsans-" + cssId(p.name), class: "btn sm " + (primary ? "primary" : "sec"), "aria-label": `${l} ${p.name}`, "aria-haspopup": ask ? "dialog" : null,
     title: ask ? "See what it needs and answer it" : basementTip(p), onclick: e => { e.stopPropagation(); if (ask) openAnswer(p.name); else toBasement(p.name) }}, l);
@@ -3467,7 +3504,7 @@ function renderPage(main){
 .flatMap((x, k) => k ? [h("span", {}, "·"), typeof x === "string" ? h("span", {}, x) : x] : [typeof x === "string" ? h("span", {}, x) : x])))),
     box ? null : h("div", {class:"panel now" + (st === "raised" ? " yellow" : "")}, h("div", {class:"tx"}, h("b", {}, brief), fl ? h("span", {class:"why"}, fl) : null),
       safeHttpUrl(mr.web_url) ? h("a", {class:"btn nact" + (st === "raised" ? " yellow" : ""), href: mr.web_url}, `${you ? "Review" : "Open"} in ${forgeName(mr)}`, icon("external", 13)) : null),
-    p.asked ? h("section", {class:"needs"}, pingBox(p.asked, p.name)) : null,
+    p.asked || p.answering?.state === "sending" ? h("section", {class:"needs"}, pingBox(p.asked || ansQ(p.answering, p.name), p.name)) : null,  // where you answered: held, unclickable, until the host has it
     box ? h("section", {class:"needs"}, answerBox(p, true)) : null,
     pageBar(p), ui.page.goal ? goalBox(p) : null, ui.page.del ? delBox(p) : null,
     pageTabs(p),
@@ -3905,14 +3942,15 @@ function pingBox(q, name){
   const {head, parts, does, best} = askParts(q), inSheet = ui.answering === name, rich = Object.keys(does).length > 0;
   const st = ui.pingAns[q.id] ||= {draft: ""}, opts = arr(q.options), others = arr(q.ws).filter(n => n !== name), go = t => {
     if (st.sending || !String(t).trim()) return;
-    st.sending = true; st.sentText = t; post({cmd: "answerPing", id: q.id, text: t}); if (inSheet) closeAnswer(); else render();
-  };
+    st.sending = true; st.sentText = t; ansPost(q, t); if (inSheet) closeAnswer();
+  }, err = ui.ansd[name]?.id === q.id && ui.ansd[name].state === "failed" ? ui.ansd[name] : null;
   return h("div", {class:"abox"},
     h("div", {class:"shd"}, statusPill("orange", "Needs you"),
       h("small", {style:"flex-grow:1"}, "greenlight asked" + (q.ts ? ((a) => a === "now" ? " just now" : ` ${a} ago`)(ago(Math.max(0, Date.now() / 1000 - q.ts) / 3600)) : "") + (others.length ? ` · also about ${others.join(", ")}` : "")),
       h("span", {style:`color:${ink("--orange")};display:flex`}, bellSvg(15, true)),
       h("button", {class: inSheet ? "btn quiet sm" : "btn ico", "aria-label":"Dismiss", title:"Dismiss without answering", disabled: st.sending,
-        onclick: () => { st.sending = true; st.sentText = "(dismissed)"; post({cmd: "answerPing", id: q.id, text: "-", dismiss: true}); if (inSheet) closeAnswer(); else render() }}, inSheet ? "Dismiss" : icon("close"))),  // the sheet has its own ✕, which only closes it
+        onclick: () => { st.sending = true; st.sentText = "(dismissed)"; delete ui.ansd[name]; post({cmd: "answerPing", id: q.id, text: "-", dismiss: true}); if (inSheet) closeAnswer(); else render() }}, inSheet ? "Dismiss" : icon("close"))),  // the sheet has its own ✕, which only closes it
+    err ? h("div", {class:"ast err", role:"alert"}, ansSay(err), " ", h("button", {type:"button", id:"aretry", class:"btn sm", disabled: st.sending, onclick: () => go(err.text)}, "Retry")) : null,
     h("p", {class:"aq"}, head), parts.length ? h("div", {class:"aq afq askwhy", tabindex:"0", role:"group", "aria-label":"What led to this"}, parts.map(askPara)) : null,
     opts.length && rich ? h("div", {class:"aopts menu", role:"group", "aria-label":"Answers"}, opts.map((o, i) =>
       h("button", {class: st.sentText === o ? "on" : null, disabled: st.sending, onclick: () => !justSwapped() && go(o)}, i < 9 ? h("kbd", {}, String(i + 1)) : null,
@@ -5847,7 +5885,7 @@ function dqPings(){
   return d ? arr(d.pings) : arr(ui.bell.asked).map(q => ({...q, ping: true}));
 }
 function dqPingItem(q){
-  const opts = arr(q.options).map(String), info = q.ping !== false && !opts.length, ws = arr(q.ws), send = t => post({cmd: "answerPing", id: q.id, text: t});
+  const opts = arr(q.options).map(String), info = q.ping !== false && !opts.length, ws = arr(q.ws), send = t => ansPost({...q, ws}, t);
   const sug = q.suggest && typeof q.suggest === "object" && q.suggest.choice ? q.suggest : null;
   const noteText = sug ? (sug.count ? `Suggested: ${sug.choice} (${sug.agree}/${sug.count} before)` : `Suggested: ${sug.choice}`) : null;
   return {key: "q:" + q.id, sig: q.id, tier: info ? "info" : "ask", glyph: info ? "info" : "needs-fill", tone: info ? null : "--orange",
@@ -5905,7 +5943,7 @@ function dqAll(){  // every item, in queue order, before skips and snoozes
     if (isParked(p) || ui.acting[p.name]) continue;  // one in flight left with its click, as its hex did
     if (p.agent && p.agent.state === "waiting") out.push(dqAgentItem(p));
     if (p.steward_drift) out.push(dqDriftItem(p));
-    if (p.state === "raised") out.push(dqLandItem(p));
+    if ((p.answering ? p.was : p.state) === "raised") out.push(dqLandItem(p));  // a question answered on it leaves its merge or sign-off waiting
   }
   const tier = Object.fromEntries(DQ_TIERS.map(([k], i) => [k, i]));
   return out.filter(it => ui.dq.done[it.key] !== it.sig).sort((a, b) => tier[a.tier] - tier[b.tier] || a.ts - b.ts);
@@ -6045,7 +6083,7 @@ document.addEventListener("keydown", dqKeys, true);
 document.addEventListener("focusin", e => { if (ui.dq.open && e.target && e.target.closest && !e.target.closest(".dqbg")) dqFocus() });  // focus stays in the queue while it's open
 
 /* ---------- windows: any view can live in its own window (same page, told by mc.mode what to show) ---------- */
-ui.only = null; ui.away = []; ui.bell = {n: 0, open: false, asked: []}; ui.fsWrite = {}; ui.pingAns = {}; ui.chat = {open: true, n: 0};  // bell: the app's inbox (questions waiting), pushed by mc.bell  // only: this window is just that view; away: views the main window gave to their own windows
+ui.only = null; ui.away = []; ui.bell = {n: 0, open: false, asked: []}; ui.fsWrite = {}; ui.ansd = {}; ui.frameAt = 0; ui.pingAns = {}; ui.chat = {open: true, n: 0};  // bell: the app's inbox (questions waiting), pushed by mc.bell  // only: this window is just that view; away: views the main window gave to their own windows
 function shows(v){ return ui.only ? ui.only === v : !ui.away.includes(v) }
 function popBtn(v){ return ui.only ? document.createTextNode("") : h("button", {class:"pop", title:"Move to its own window (close it to bring it back)", "aria-label":"Move to its own window", onclick: () => post({cmd: "detach", view: v})}, icon("window", 14)) }
 
@@ -6244,7 +6282,7 @@ function receiveBoard(snap, sameRows = false){
   const prevAct = Object.keys(ui.acting).join(","), prevPark = Object.keys(ui.parking).join(","), prevPick = ui.picked.size, prevFs = Object.keys(ui.fsing).join(",");
   const prevRescan = ui.rescan, prevRescanErr = ui.rescanErr;
   const prevPagePuck = ui.page ? JSON.stringify(puckOf(ui.page.name) || null) : null;
-  ui.raw = snap;
+  ui.raw = snap; ui.frameAt = Date.now();
   // Compact ticks still settle actions, advance clocks and refresh meters.
   // A bell change has already re-lifted the rows. Any local edit restores
   // the authoritative rows first, which also rebuilds the search index.
@@ -6413,6 +6451,17 @@ window.mc = {
     receiveBoard(snap, sameRows);
   },
   update(snap){ receiveBoard(snap) },
+  answerState(r){  // Core.answer: an answer's sending/sent/done (no agent work)/failed/stale, for each workspace it's about
+    if (!r || typeof r !== "object" || typeof r.id !== "string") return;
+    for (const n of arr(r.ws).map(String)) {
+      const a = ui.ansd[n], keep = a && a.id === r.id && a.state === "working" && ["sent", "done"].includes(r.state);  // never back from what a frame showed
+      ui.ansd[n] = {...(a && a.id === r.id ? a : {at: Date.now(), was: ui.rawPuckMap?.get(n)?.agent?.state}), id: r.id, q: String(r.q || ""), text: String(r.text || ""), options: arr(r.options).map(String),
+        host: r.host, primary: r.primary, state: keep ? "working" : String(r.state), why: r.why || null, ack: r.state === "sending" ? null : Date.now(), inBell: false};
+      if (ui.pingAns[r.id] && ANS_BACK.includes(r.state)) ui.pingAns[r.id].sending = false;  // Retry is live again
+      if (r.state === "done" && !keep) setTimeout(() => { if (ui.ansd[n]?.state === "done" && ui.ansd[n].id === r.id) { delete ui.ansd[n]; relift(); render() } }, ANS_DONE);  // nothing more to wait for
+    }
+    relift(); render();
+  },
   asked(r){
     const w = ui.fsWrite[r.name];
     if (w && w.loading && !r.suggest) { Object.assign(w, {loading: false, resp: r.error ? null : r, err: r.error || null}); return render() }  // fsNeedsBox's: a question written

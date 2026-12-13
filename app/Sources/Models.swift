@@ -107,7 +107,10 @@ struct Question: Codable, Identifiable {
     var suggest: Suggest? = nil  // autonomy.py's tier 2: the option you'd likely pick, preselected with a badge
     var auto: String? = nil  // autonomy.py's tier 1: greenlight answered it for you; the audit id Undo sends back
     var host: String? = nil  // the host whose outbox sent the ping: its reply goes to that host's Chief, wherever the chat is switched
+    var rows: [String]? = nil  // a chat question's: the workspaces Chief tagged ([hexes: …]), whose dashboard rows show its answer going out
 }
+/// An answer on its way (Core.answer): the dashboard's rows hear when it lands or fails.
+struct Answering { let q: Question; let text: String }
 
 /// autonomy.py's guess at a ping's answer: the option, how likely, and how many past answers of its kind (agree: picked it).
 struct Suggest: Codable { let choice: String; let prob: Double; let count: Int; let agree: Int }
@@ -277,6 +280,7 @@ final class Run: ObservableObject {
     /// (`typed`: it'd take their keys), nor after a move to done (also what a draft after Esc or "No, tell it…" reads): named instead.
     var carry: Pointed?
     var superseded = false  // a newer message came in while it ran: its [console: …] opens, but arms nothing (Core.newerMessage)
+    var answering: Answering?  // the chat question this turn answers: Sent once its reply came, else back with the reason
     var told: [String] = []  // the buttons this turn told Chief about (Core.acted, chat.py --done): back in the queue if it fails
     var meterStale = false  // Clear or a harness change mid-turn: its usage is the old conversation's, not the meter's
     var files: [ChatFile] = [], text = ""  // what it sent; a failed turn puts them back in the composer

@@ -2482,7 +2482,7 @@ def _save_turn_session_unlocked(result, compact):
 
 def _record_reply_unlocked(request, result, question, forge_current, live_worktrees):
     if ((not request.kind and not request.stale_note)
-            or request.text.strip().startswith(tuple(decisions.REPLY.values()))):
+            or decisions.reply_of(request.text).startswith(tuple(decisions.REPLY.values()))):
         decisions.quiet("heard", request.text, chat=chat_identity())
     saved = None
     status = "none"
@@ -2528,7 +2528,7 @@ def _commit_turn(request, result):
 def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, files=None, reservation=None):
     """Prepare the reserved turn, run the providers and commit only while we still own the chat."""
     stale_note = str(TURN.pop("stale_note", "") or "")
-    if not compact and not files and text.strip().startswith(tuple(decisions.REPLY.values())) and (said := decisions.quiet("tick_answer", text)):  # needs no model, so a spent one can't hold it up
+    if not compact and not files and decisions.reply_of(text).startswith(tuple(decisions.REPLY.values())) and (said := decisions.quiet("tick_answer", text)):  # needs no model, so a spent one can't hold it up
         return {"e": "done", "ok": True, "text": said, "context": 0, "window": None, "ms": None}
     ordered, proactive = _chat_candidates(model, effort, compact)
     if not ordered:

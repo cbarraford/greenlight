@@ -2635,6 +2635,67 @@ def verify_native_pointer(ui: uitest.UITestSession) -> None:
         ui.eval("dashboard", "(() => { document.getElementById('uitest-probe')?.remove(); removeEventListener('keydown', window.__probeKey, true); return true })()")
 
 
+SEED_PLAIN = "import sys, decisions; print(decisions.asked(sys.argv[1], 'ping', sys.argv[2], [sys.argv[3]], 'agent-waiting'))"
+RESOLVE = "import sys, decisions; decisions.resolve(sys.argv[1], sys.argv[2])"
+
+
+def verify_answer_round_trip(ui: uitest.UITestSession) -> None:
+    """A Full send answer through the real app (Core.answer → decisions.py answer on the host that asked → mc.answerState): one
+    whose question its host closed meanwhile comes back stale and stays unrecorded; one that can't reach the server comes back
+    failed with the question waiting again, and its Retry lands in the server's decisions.jsonl after Sending and Sent."""
+    meta = json.loads((ui.root / "dual-host.json").read_text())
+    homes = {"local": meta["local_home"], "server": meta["remote_home"]}
+    assert ui.wait_for("dashboard", "typeof mc === 'object' && !!mc.answerState && !!ui.raw", timeout=30)  # on its own, the page may not be up yet
+    assert ui.eval("dashboard", "(() => { const f = mc.answerState; window.__ans = []; mc.answerState = r => { window.__ans.push([r.state, (r.ws || []).join(), Date.now()]); "
+                   "return f(r) }; return true })()")["result"]
+
+    def ask(who: str, ws: str, said: str, key: str) -> str:
+        rid = _in_home(homes[who], SEED_PLAIN, said, key, ws).strip()
+        with open(Path(homes[who]) / "outbox.jsonl", "a") as f:
+            f.write(json.dumps({"ts": time.time(), "record": rid, "text": f"{said}\nOptions: Keep them | Leave it", "key": key, "ws": [ws]}) + "\n")
+        ui.wait_for("dashboard", f"(ui.bell.asked || []).some(q => q.text === {json.dumps(said)})", timeout=20)
+        return rid
+
+    def answer(said: str) -> None:
+        q = f"(ui.bell.asked || []).find(q => q.text === {json.dumps(said)})"
+        assert ui.eval("dashboard", f"(q => !!q && (ansPost(q, 'Keep them'), true))({q})")["result"]
+
+    def states(ws: str) -> list[str]:
+        return [s for s, w, _ in ui.eval("dashboard", "window.__ans")["result"] if w == ws]
+
+    def record(who: str, rid: str) -> dict:
+        return next(r for r in _jsonl(Path(homes[who]) / "decisions.jsonl") if r["id"] == rid)
+
+    said = "local-auth: keep the old assertions and re-run the gate?"
+    rid = ask("local", "local-auth", said, "@ans-stale")
+    _in_home(homes["local"], RESOLVE, "@ans-stale", "now working: Rebase Branch")  # closed there, the app not told yet
+    answer(said)
+    ui.wait_for("dashboard", "(window.__ans || []).some(([s, w]) => s === 'stale' && w === 'local-auth')", timeout=20)
+    assert states("local-auth") == ["sending", "stale"] and record("local", rid)["answer"] is None
+    ui.wait_for("dashboard", f"!(ui.bell.asked || []).some(q => q.text === {json.dumps(said)})", timeout=10)  # closed here too, never offered again
+
+    said = "remote-payments: keep the old assertions and re-run the gate?"
+    rid = ask("server", "remote-payments", said, "@ans-retry")
+    assert ui.ssh_toggle is not None
+    ui.ssh_toggle.write_text("exit255\n")
+    try:
+        answer(said)
+        ui.wait_for("dashboard", "(window.__ans || []).some(([s, w]) => s === 'failed' && w === 'remote-payments')", timeout=20)
+    finally:
+        ui.ssh_toggle.write_text("ok\n")
+    ui.wait_for("dashboard", f"(ui.bell.asked || []).some(q => q.text === {json.dumps(said)})", timeout=10)  # waiting again, to Retry
+    assert record("server", rid)["answer"] is None
+    answer(said)
+    deadline = time.time() + 20
+    while record("server", rid)["answer"] != "Keep them" and time.time() < deadline:
+        time.sleep(0.2)
+    assert record("server", rid)["answer"] == "Keep them", "the Retry never reached the server"
+    ui.wait_for("dashboard", "(window.__ans || []).filter(([s, w]) => w === 'remote-payments').length >= 4", timeout=20)
+    got = [x for x in ui.eval("dashboard", "window.__ans")["result"] if x[1] == "remote-payments"]
+    assert [s for s, _, _ in got][:4] == ["sending", "failed", "sending", "sent"], got
+    print(f"ok  answers: stale comes back unrecorded; a failed one waits again and its Retry lands, Sent {got[3][2] - got[2][2]} ms after the click")
+
+
 def verify_native_focus(ui: uitest.UITestSession) -> None:
     """Background is the default (document.hasFocus() false); a key with focus: true, opt-in, first makes the app active and
     the window key from the background, so the page has focus, and its reply's "focus" says so; the focus RPC reports the
@@ -2657,6 +2718,7 @@ def verify_dual_host(binary: Path) -> None:
     with uitest.UITestSession(fixture="dual-host", binary=binary, server=True) as ui3:
         verify_two_host_feed(ui3)
         verify_two_host_inbox(ui3)
+        verify_answer_round_trip(ui3)
 
 
 def main() -> None:

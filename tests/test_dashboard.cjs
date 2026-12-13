@@ -1993,6 +1993,124 @@ test("full send: a written question shows what led to it, what each answer does,
   assert.deepEqual((await posts(page, "answerPing")).map(m => m.text), ["Leave it", "Ask the reviewer first"]);
   assert.deepEqual(page._errs || [], []);
 });
+// an answer on its way (Core.answer → mc.answerState): plan-c's agent waits on Chief's question, which names it
+const ansFix = () => {
+  const s = fsSnap(), q = [{id: "q1", text: "plan-c: Keep the old assertions and re-run the gate?", options: ["Keep old assertions, re-run gate", "Leave it"], ws: ["plan-c"], ts: 1, host: "srv", primary: true}];
+  Object.assign(s.pucks[2], {state: "needs", agent: {...s.pucks[2].agent, state: "waiting"}});
+  return {s, q, st: (state, why) => ({id: "q1", ws: ["plan-c"], q: q[0].text, text: "Keep old assertions, re-run gate", options: q[0].options, state, why: why || null, host: "srv", primary: true})};
+};
+const fsNowOf = page => page.textContent("#fs-plan-c .fsnow");
+const pickTimed = page => page.evaluate(async () => {  // the click to the first painted frame of the row, in this page's clock
+  const b = [...document.querySelectorAll(".sheet .aopts button, .sheet .pchips button")].find(b => b.textContent.includes("Keep old assertions")), t = performance.now();
+  b.click();
+  await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+  return {ms: performance.now() - t, now: document.querySelector("#fs-plan-c .fsnow").textContent, asks: document.querySelector("#fs-plan-c").classList.contains("asks")};
+});
+test("full send: an answer leaves needs-you within 100 ms, says Sent only when the host does, then Agent working, and no older frame brings the question back", async page => {
+  const {s, q, st} = ansFix();
+  await page.evaluate(([s, q]) => { mc.update(s); mc.bell(1, false, q); mc.paletteAction("view", "fullsend") }, [s, q]);
+  assert.equal(await page.textContent("#fsans-plan-c"), "Answer");
+  await page.click("#fsans-plan-c");
+  const t = await pickTimed(page);
+  assert.ok(t.ms < 100, `the row took ${t.ms} ms to change`);
+  assert.deepEqual([t.now, t.asks], ["Sending “Keep old assertions, re-run gate”…", false]);
+  assert.deepEqual(await posts(page, "answerPing"), [{cmd: "answerPing", id: "q1", text: "Keep old assertions, re-run gate"}]);
+  assert.equal(await page.textContent("#fsans-plan-c"), "Jump", "it still offers Answer");
+  assert.notEqual(await page.evaluate(() => puckOf("plan-c").state), "needs", "the hex still needs you");
+  // the app's own echo, its bell without the question, and a frame from before the host heard: none of them say Sent or bring it back
+  await page.evaluate(([s, a]) => { mc.answerState(a); mc.bell(0, false, []); mc.update({...s, ts: 2}) }, [s, st("sending")]);
+  assert.equal(await fsNowOf(page), "Sending “Keep old assertions, re-run gate”…");
+  await page.evaluate(([s, q]) => { mc.bell(1, false, q); mc.update({...s, ts: 3}) }, [s, q]);  // a bell pushed before the app dropped it, then an older frame
+  assert.equal(await fsNowOf(page), "Sending “Keep old assertions, re-run gate”…", "the answered question came back");
+  await page.evaluate(a => mc.answerState(a), st("sent"));
+  assert.equal(await fsNowOf(page), "Sent “Keep old assertions, re-run gate”");
+  await page.evaluate(s => mc.update({...s, ts: 4}), s);  // the tick hasn't run: its agent still waits
+  assert.equal(await fsNowOf(page), "Sent “Keep old assertions, re-run gate”");
+  const working = JSON.parse(JSON.stringify(s)); working.pucks[2].agent.state = "working";
+  await page.evaluate(s => mc.update({...s, ts: 5}), working);  // its agent took it; the scan still says it needs you
+  assert.equal(await fsNowOf(page), "Agent working on “Keep old assertions, re-run gate”");
+  await page.evaluate(a => mc.answerState(a), st("sent"));
+  assert.equal(await fsNowOf(page), "Agent working on “Keep old assertions, re-run gate”", "a late Sent took back what a frame showed");
+  working.pucks[2].state = "working";
+  await page.evaluate(s => { mc.bell(0, false, []); mc.update({...s, ts: 6}) }, working);
+  assert.deepEqual(await page.evaluate(() => [Object.keys(ui.ansd), puckOf("plan-c").state]), [[], "working"], "the snapshot agrees, so its own row speaks");
+  assert.deepEqual(page._errs || [], []);
+});
+test("full send: an answer that didn't land, or whose question went stale, comes back with why and Retry", async page => {
+  const {s, q, st} = ansFix();
+  await page.evaluate(([s, q]) => { mc.update(s); mc.bell(1, false, q); mc.paletteAction("view", "fullsend") }, [s, q]);
+  await page.click("#fsans-plan-c");
+  await pickTimed(page);
+  await page.evaluate(a => { mc.bell(0, false, []); mc.answerState(a) }, st("failed", "the server didn't answer (exit 255)"));
+  assert.equal(await fsNowOf(page), "Didn't send “Keep old assertions, re-run gate”: the server didn't answer (exit 255)");
+  assert.equal(await page.textContent("#fsans-plan-c"), "Retry");
+  assert.ok(await page.evaluate(() => document.querySelector("#fs-plan-c").classList.contains("asks")), "a failed answer hid that it needs you");
+  await page.evaluate(q => mc.bell(1, false, q), q);  // the app has it waiting again
+  await page.click("#fsans-plan-c");
+  assert.equal(await fsNowOf(page), "Sending “Keep old assertions, re-run gate”…");
+  assert.equal((await posts(page, "answerPing")).length, 2, "Retry didn't send it again");
+  await page.evaluate(([a, q]) => { mc.answerState(a); mc.bell(1, false, q) }, [st("failed", "the server didn't answer (exit 255)"), q]);  // failed again: the sheet's own Retry
+  await page.evaluate(() => openAnswer("plan-c"));
+  assert.match(await page.textContent(".sheet .ast.err"), /^Didn't send/);
+  await page.click("#aretry");
+  assert.equal((await posts(page, "answerPing")).length, 3, "the sheet's Retry didn't send it again");
+  // stale: the question was closed (or answered) where it was asked, so it isn't offered again; Ask again writes one for now
+  await page.evaluate(a => { mc.bell(0, false, []); mc.answerState(a) }, st("stale", "now working: Rebase Branch (merge conflicts)"));
+  assert.match(await fsNowOf(page), /^Not sent: “Keep old assertions, re-run gate” answers a question that changed \(now working: Rebase Branch/);
+  assert.ok(await page.evaluate(() => document.querySelector("#fs-plan-c").classList.contains("asks")), "a stale answer hid that it needs you");
+  await page.evaluate(s => mc.update({...s, ts: 7}), s);
+  assert.equal(await page.textContent("#fsans-plan-c"), "Ask again", "a frame dropped the stale note");
+  await page.click("#fsans-plan-c");
+  assert.equal(await page.evaluate(() => ui.answering), "plan-c");
+  assert.equal((await posts(page, "answerPing")).length, 3, "Ask again re-sent the stale answer");
+  await page.evaluate(() => closeAnswer());
+  await page.evaluate(q => mc.bell(1, false, q), [{...q[0], id: "q2", text: "plan-c: The rebase is pushed; re-run the gate?"}]);  // the one written for now
+  assert.deepEqual(await page.evaluate(() => Object.keys(ui.ansd)), [], "the new question stayed behind the stale note");
+  assert.match(await fsNowOf(page), /re-run the gate\?/);
+  assert.deepEqual(page._errs || [], []);
+});
+test("full send: an answer from the bell, the queue or a chat question's chips moves the rows it names the same way", async page => {
+  const {s} = ansFix();
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  await page.evaluate(() => mc.answerState({id: "c1", ws: ["plan-c"], q: "Add the test commit?", text: "Add the test commit", options: [], state: "sending", host: "srv", primary: true}));
+  assert.equal(await fsNowOf(page), "Sending “Add the test commit”…");
+  await page.evaluate(() => mc.answerState({id: "c1", ws: ["plan-c"], q: "Add the test commit?", text: "Add the test commit", state: "done", host: "srv", primary: true}));
+  assert.equal(await fsNowOf(page), "Sent “Add the test commit”");
+  await page.waitForFunction(() => !Object.keys(ui.ansd).length, null, {timeout: 6000});  // Leave it, or Chief's turn ended with no agent at work: nothing more to wait for
+  assert.equal(await fsNowOf(page), "", "its row doesn't speak for itself again");
+  assert.deepEqual(page._errs || [], []);
+});
+test("full send: a row raised to you (not its agent asking) leaves needs-you on the answer, and lets go once its agent got it done between frames", async page => {
+  const {s, q, st} = ansFix();
+  Object.assign(s.pucks[2], {state: "raised", agent: {...s.pucks[2].agent, state: "idle"}});
+  await page.evaluate(([s, q]) => { mc.update(s); mc.bell(1, false, q); mc.paletteAction("view", "fullsend") }, [s, q]);
+  await page.evaluate(() => openAnswer("plan-c"));
+  const t = await pickTimed(page);
+  assert.ok(t.ms < 100 && !t.asks && /^Sending “Keep old assertions, re-run gate”…$/.test(t.now), JSON.stringify(t));
+  await page.evaluate(q => mc.bell(1, false, q), q);  // a bell from before the app dropped it
+  assert.equal(await page.evaluate(() => document.querySelector("#fs-plan-c").classList.contains("asks")), false, "an older bell lifted it back");
+  await page.evaluate(a => { mc.bell(0, false, []); mc.answerState(a) }, st("sent"));
+  assert.match(await fsNowOf(page), /^Sent “/);
+  await page.evaluate(s => mc.update({...s, ts: 3}), s);  // its agent hasn't moved yet: Sent holds
+  assert.match(await fsNowOf(page), /^Sent “/);
+  s.pucks[2] = {...s.pucks[2], state: "verified", agent: {...s.pucks[2].agent, state: "done"}};
+  await page.evaluate(s => mc.update({...s, ts: 4}), s);  // it worked and finished between frames
+  assert.deepEqual(await page.evaluate(() => Object.keys(ui.ansd)), [], "Sent outlived the agent's work on it");
+  assert.deepEqual(page._errs || [], []);
+});
+test("full send: an answer on one host's twin moves only that row; the other host's working agent never says it's working on it", async page => {
+  const {s} = ansFix(), twin = {...JSON.parse(JSON.stringify(s.pucks[2])), _runHost: "mac"};
+  s.pucks[2]._runHost = "srv";
+  twin.agent.state = "working";
+  s.pucks.push(twin);
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  await page.evaluate(() => { mc.answerState({id: "q9", ws: ["plan-c"], q: "Keep them?", text: "Keep them", options: [], state: "sending", host: "srv", primary: false});
+    mc.answerState({id: "q9", ws: ["plan-c"], q: "Keep them?", text: "Keep them", options: [], state: "sent", host: "srv", primary: false}) });
+  await page.evaluate(s => mc.update({...s, ts: 2}), s);
+  assert.deepEqual(await page.evaluate(() => [ui.ansd["plan-c"].state, ui.snap.pucks.filter(p => p.name === "plan-c").map(p => [p._runHost, p.answering?.state || null])]),
+    ["sent", [["srv", "sent"], ["mac", null]]], "the Mac's twin took the server's answer");
+  assert.deepEqual(page._errs || [], []);
+});
 test("full send: a long question scrolls on its own, with every answer, the reply field and Jump in view", async page => {
   const opts = ["Push it", "Compare first", "Fix it first", "Leave it"], text = "plan-c: Push the fix?\n\n" + Array.from({length: 30}, (_, i) => `Line ${i} of what happened before this question was asked.`).join("\n\n") +
     "\n\nRecommended: It is ready.\n\nIf you pick:\n" + opts.map(o => `- ${o}: ${"What this does, said in a sentence that wraps. ".repeat(2)}`).join("\n");

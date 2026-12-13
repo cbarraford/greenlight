@@ -226,7 +226,8 @@ def _pick(r, text):
     return r
 
 
-def settle(r, text, via):
+def settle(r, text, via, now=False):
+    """Record the answer. now: its workspace's micro-tick is due at once (deliver: the tick carries it out), not debounced."""
     r.update(answer=text, answered=int(time.time()), answer_via=via, choice=choice(r["options"], text), closed=None)
     _pick(r, text)
     with contextlib.suppress(Exception):  # an answer moves its workspace within a minute, not at the next scheduled tick
@@ -236,7 +237,7 @@ def settle(r, text, via):
         ids = {w.get("worktree_id") for w in [r, *(r.get("workspaces") or [])]} - {None}
         for row in rows():
             if row.get("id") in ids and row.get("path"):  # greenlight answering itself counts toward CHAIN_MAX
-                microtick.enqueue(row["path"], "auto_answer" if via == "auto" else "answer", blocking=False)
+                microtick.enqueue(row["path"], "auto_answer" if via == "auto" else "answer", blocking=now, immediate=now)
 
 
 def chat_reply_target(message, recs=None, chat=None):
@@ -267,12 +268,56 @@ def _quoted(message, prefix, recs):
     return None
 
 
+def reply_of(message):
+    """A chat message without the app's own notes above a reply ("(Greenlight, not typed by the user: …)" lines: where the user
+    was, voice). Only those: a reply quoted further down (pasted, an agent's words) is no answer."""
+    lines = message.strip().split("\n")
+    while len(lines) > 1 and lines[0].startswith("(Greenlight") and not lines[0].startswith(tuple(REPLY.values())):
+        lines.pop(0)
+    return "\n".join(lines)
+
+
+def _said(act):
+    return f"{act['label']}: {act['does']}" if act.get("does") else f"{act['label']}: noted."
+
+
+def deliver(message):
+    """The app's answer to a ping, recorded before any chat turn so the dashboard hears at once what became of it:
+    {"did": "tick", "said", "agent"}: the tick carries it out, due now (agent: an agent gets work from it); {"did": "chief"}: Chief
+    acts on it, so the app sends it to the chat as well (recorded already unless it isn't a ping's); {"did": "stale", "why"}: not
+    recorded, that question no longer stands. Its head and goal are checked again when the tick carries it out (asks.run_answers)."""
+    import asks  # noqa: PLC0415
+    import microtick  # noqa: PLC0415
+    message = reply_of(message)
+    via, prefix = next(((v, p) for v, p in REPLY.items() if message.startswith(p)), (None, None))
+    with book() as recs:
+        hits = [r for r in recs if via and r["via"] == "ping" and message.startswith(f'{prefix}{r["question"]}")\n')]
+        r = max(hits, key=lambda r: (is_open(r), r["ts"]), default=None)  # an open one first, then the newest
+        answer = message[len(f'{prefix}{r["question"]}")\n'):].strip() if r else ""
+        if not r or not answer:
+            return {"did": "chief"}  # a chat question's, or one asked before its record: Chief's turn records it (heard)
+        if r["answer"] is not None and r["answer"] != answer:
+            return {"did": "stale", "why": "it was already answered"}
+        if r["answer"] is None and r["closed"]:
+            return {"did": "stale", "why": str(r["closed"]).removeprefix("resolved: ")}
+        tick = asks.by_tick(_pick(dict(r), answer)) and microtick.orchestrator_enabled()
+        if r["answer"] is None:  # else a retry of what's recorded: it stands, and runs once (run_answers claims it)
+            settle(r, answer, via, now=tick)
+        act = asks.chosen(r)
+    if not tick:
+        return {"did": "chief", "id": r["id"]}
+    with contextlib.suppress(Exception):
+        import auto  # noqa: PLC0415
+        auto.drain_microticks()  # the tick that carries it out starts now, not at the next minute's timer
+    return {"did": "tick", "id": r["id"], "said": _said(act), "agent": act["id"] in ("tell", "fix", "verify")}
+
+
 def tick_answer(message):
     """A reply that picks an answer the orchestrator's tick carries out: recorded here, and what it does returned for the chat to
     say, so no Chief turn acts on it as well. None: a reply for Chief (typed words, a kind the tick doesn't read, no orchestrator)."""
     import asks  # noqa: PLC0415
     import microtick  # noqa: PLC0415
-    message = message.strip()
+    message = reply_of(message)
     via, prefix = next(((v, p) for v, p in REPLY.items() if message.startswith(p)), (None, None))
     if not via or not microtick.orchestrator_enabled():
         return None
@@ -282,13 +327,13 @@ def tick_answer(message):
             return None
         settle(hit[0], hit[1], via)
         act = asks.chosen(hit[0])
-    return f"{act['label']}: {act['does']}" if act.get("does") else f"{act['label']}: noted."
+    return _said(act)
 
 
 def heard(message, chat=None):
     """A message from the user arrived in the menubar chat. If it answers a question, write the answer into that
     question's record and return it. Otherwise (plain chat, nothing open) return None."""
-    message = message.strip()
+    message = reply_of(message)
     if re.search(r'(?m)^\(Replying to your chat question #', message):
         with book() as recs:
             target = chat_reply_target(message, recs, chat)
@@ -310,6 +355,8 @@ def heard(message, chat=None):
             m = REPLY_RE.fullmatch(message)  # asked before this record existed: keep the answer anyway
             if not m or not m[2].strip():
                 return None
+            if any(r["via"] == "ping" and r["question"] == m[1] and r["answer"] == m[2].strip() for r in recs):
+                return None  # the app's deliver() recorded it before this turn
             r = record(m[1], "ping")
             settle(r, m[2].strip(), via)
             recs.append(r)
@@ -469,6 +516,12 @@ def main():
                         "cleared" if q.get("reason") == "cleared" else "dismissed", q.get("decision_id"), q.get("ordinal", 0))
         except Exception as e:
             print(f"decision record: {e}", file=sys.stderr)
+        return
+    if cmd == "answer":  # the app's answer to a ping (Core.deliver): what became of it, as JSON
+        try:
+            print(json.dumps(deliver(sys.stdin.read())))
+        except Exception as e:  # noqa: BLE001 - the app shows the reason and offers Retry
+            print(json.dumps({"did": "error", "why": f"{type(e).__name__}: {e}"[:300]}))
         return
     if cmd == "calibrate":
         cal = calibrate()

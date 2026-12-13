@@ -347,11 +347,22 @@ def _ask_again(rec, row, recs):
     return True
 
 
+def _say_back(rec, row, act, why, fresh=False):
+    """An answer that wasn't carried out: its question again, with why first. fresh: the situation moved, so its answers (written
+    for the old head) are written again for where it is now, never offered as they were."""
+    import greenlight  # noqa: PLC0415
+    if fresh:
+        return greenlight.ping(f"{row['name']}: couldn't do “{act['label']}”: {why}. {row['next'].get('action') or ''}".strip(), rec.get("key"), [row["id"]],
+                               rec.get("kind"), ask=True)
+    return greenlight.ping(f"{row['name']}: couldn't do “{act['label']}”: {why}.\n\n{rec['question']}", rec.get("key"), [row["id"]], rec.get("kind"),
+                           ask=True, reuse=rec)
+
+
 def run_answers(rows):
     """Carry out each answered question's action, once: claimed on its record before anything runs. One that couldn't be done
     is asked again with the reason."""
+    import dash  # noqa: PLC0415
     import fullsend  # noqa: PLC0415
-    import greenlight  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
     by, done = {r["id"]: r for r in rows}, []
     for rec in (recs := decisions.load()):
@@ -367,6 +378,8 @@ def run_answers(rows):
             mine = next((r for r in book if r["id"] == rec["id"] and not r.get("did")), None)
             if mine:  # before anything runs: a crash here loses the answer, never runs it twice
                 mine.update(did="stale" if stale else "done", did_at=int(time.time()))
+        if mine and stale and not late:  # it moved between your answer and this tick: you hear why, and answer for where it is now
+            _say_back(rec, row, act, "its PR or goal changed since you were asked", fresh=True)
         if not mine or stale:
             continue
         auto = rec.get("answer_via") == "auto"
@@ -375,10 +388,10 @@ def run_answers(rows):
         except Exception as e:  # noqa: BLE001 - the reason goes back to the user with the question
             with decisions.book() as book:
                 next(r for r in book if r["id"] == rec["id"])["did"] = "failed"
-            greenlight.ping(f"{row['name']}: couldn't do “{act['label']}”: {_line(e, 200)}.\n\n{rec['question']}", rec.get("key"), [row["id"]], rec.get("kind"),
-                            ask=True, reuse=rec)
+            _say_back(rec, row, act, _line(e, 200))
             done.append(f"answer failed on {row['name']}: {_line(e, 120)}")
             continue
+        dash.poke_streams()  # the frame that shows its agent taking it now, not up to 5 s on
         ws_state.record_activity(row["card"], f"{'Chief' if auto else 'You'} chose: {act['label']}", kind="decided", step=row["next"]["step"],
                                  detail=act.get("does") or "", ok=True)
         done.append(f"{row['name']}: {act['label']}")
