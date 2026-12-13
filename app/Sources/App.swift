@@ -2224,10 +2224,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
             if !devSsh(host).isEmpty {  // a dev copy asks the host's CLI: one here would connect in the copy's name
                 var out = ""
-                // Codex logs the prompt and progress to stderr. Keep it out of a successful reply.
-                let command = #"err=$(mktemp) || exit 1; trap 'rm -f "$err"' EXIT; ("# + inv.shell
-                    + #") 2>"$err" || { rc=$?; cat "$err"; exit "$rc"; }"#
-                ssh("exec $SHELL -lc " + shellQuote(command), stdin: inv.stdin,
+                ssh("exec $SHELL -lc " + shellQuote(inv.shell + " 2>&1"), stdin: inv.stdin,
                     onLine: { out += $0 + "\n" }, onExit: { handle($0, out, "", $0 == 127) })
                 return
             }
