@@ -3065,12 +3065,12 @@ function fsNow(p){  // what it's on: its agent's question, Chief's, else Chief's
   const e = newest(arr(p.activity))[0];
   return short(e ? e.summary || e.kind : sayOf(p), 200);
 }
-function fsGo(p, primary){  // Answer when something asks (its agent, or Chief): the question opens over the view, with Jump in it. Else Jump (issue 421): down to its
-  // session in the Basement (toBasement: attach, continue, or a shell in its worktree), where a trust prompt is answered too
-  const ask = !!p.asked || asking(p), l = ask ? "Answer" : "Jump", down = !ask || trustAsking(p);
-  if (down && !p.path) return null;  // no worktree: toBasement would do nothing
-  return h("button", {type: "button", id: "fsans-" + cssId(p.name), class: "btn sm " + (primary ? "primary" : "sec"), "aria-label": `${l} ${p.name}`, "aria-haspopup": down ? null : "dialog",
-    title: down ? basementTip(p) : "See the question and its answers", onclick: e => { e.stopPropagation(); if (down) toBasement(p.name); else openAnswer(p.name) }}, l);
+function fsGo(p, primary){  // a Full send row that needs you always reads Answer and opens its question over the view, Jump inside it; one that doesn't
+  // reads Jump (issue 421): down to its session in the Basement (toBasement: attach, continue, or a shell in its worktree)
+  const ask = fsNeeds(p) || !!p.asked, l = ask ? "Answer" : "Jump";
+  if (!ask && !p.path) return null;  // no worktree: toBasement would do nothing
+  return h("button", {type: "button", id: "fsans-" + cssId(p.name), class: "btn sm " + (primary ? "primary" : "sec"), "aria-label": `${l} ${p.name}`, "aria-haspopup": ask ? "dialog" : null,
+    title: ask ? "See what it needs and answer it" : basementTip(p), onclick: e => { e.stopPropagation(); if (ask) openAnswer(p.name); else toBasement(p.name) }}, l);
 }
 function fsCur(p){  // where it is on its own lifecycle, never all done unless it is. Off it, its dot is a guess, so the row says its step itself: dash.py's progress() sends
   // no step_index for a step it doesn't list, and one past the end for a goal reached whose row isn't done yet (its agent works, waits, or crashed)
@@ -3785,7 +3785,7 @@ function answerKeys(e){
   const st = ui.ask[p.name] || {}, qs = !st.loading && asking(p) && !trustSheet(p) && !pingAsks(p) ? batchQs(st) : null, b = qs && bState(st);  // never a stale picker under a trust prompt
   if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { if (qs) { e.preventDefault(); bSend(p, st, qs) } return }
   if (isTyping(e.target) || e.metaKey || e.ctrlKey) return;
-  if (e.key === "Enter" && e.target.tagName !== "BUTTON" && trustSheet(p)) { e.preventDefault(); closeAnswer(); return openPage(p.name) }  // its one action: answered in the workspace, never sent from here
+  if (e.key === "Enter" && e.target.tagName !== "BUTTON" && trustSheet(p)) { e.preventDefault(); closeAnswer(); return p.full_send ? toBasement(p.name) : openPage(p.name) }  // its one action: answered in the workspace, never sent from here
   if (qs && (e.key === "ArrowRight" || e.key === "ArrowLeft")) { e.preventDefault(); b.step = Math.max(0, Math.min(qs.length, b.step + (e.key === "ArrowRight" ? 1 : -1))); return bNext() }
   if (e.key === "j" || e.key === "J") { const nx = nextWaiting(p.name); if (nx && !e.repeat) { e.preventDefault(); ui.answering = nx.name; ui.afull = false; ui.answerAt = Date.now(); render(); document.getElementById("ahead")?.focus() } return }
   if (!/^[1-9]$/.test(e.key) || e.repeat || justSwapped()) return;  // a held key or a double tap never answers the agent that just came up
@@ -3829,7 +3829,8 @@ function answerBox(p, onPage){
       h("small", {style:"flex-grow:1"}, `${ag.name} is waiting on a trust prompt`, mins != null ? h("span", {class:"el"}, ` · ${mins < 1 ? "just now" : ago(mins / 60) + " ago"}`) : null)),
     h("p", {class:"aq", id:"aq"}, q || "Trust prompt"),
     h("div", {class:"ast"}, "Confirm or decline this trust prompt in the workspace terminal."),
-    !(ui.page && ui.page.name === p.name) ? h("div", {class:"srow"}, h("button", {type:"button", id:"atrust", class: onPage ? "btn" : "btn primary", onclick: () => { closeAnswer(); openPage(p.name) }}, "Open workspace")) : null,  // the sheet and Full send's log (its row holds the view's primary), never its own page
+    !(ui.page && ui.page.name === p.name) ? h("div", {class:"srow"}, h("button", {type:"button", id:"atrust", class: onPage ? "btn" : "btn primary", onclick: () => { closeAnswer(); if (p.full_send) toBasement(p.name); else openPage(p.name) }},
+      p.full_send ? "Jump to answer it" : "Open workspace")) : null,  // Full send never leaves its view for a page: the terminal is where a trust prompt is answered  // the sheet and Full send's log (its row holds the view's primary), never its own page
     onPage && sessionInfo(p) ? h("div", {class:"afoot"}, sessionControls(p, "wp")) : null);
   const qs = !st.loading && batchQs(st); if (qs) return batchBox(p, st, qs, onPage);
   const opts = arr(rs.options), menu = rs.kind === "menu", talking = !!st.chat, fresh = talking && !st.chat.thread.length, canChat = menu && !!rs.chat && !talking;
@@ -3907,6 +3908,20 @@ function pingBox(q, name){
     st.sending ? h("div", {class:"ast"}, `Sending “${short(st.sentText, 60)}”…`) : null);
 }
 function openAnswer(name){ ui.answering = name; ui.answerNote = null; render(); const i = document.querySelector(".abox .aopts button") ? document.getElementById("ahead") : document.getElementById("areply") || document.getElementById("atrust"); if (i) i.focus() }  // options: read the question first, nothing sends by accident
+/* a Full send workspace that needs you with no question open (answered, dismissed, or held back as a repeat): dash.py ask has
+   Greenlight write one (asks.write_for); it comes like any other, and the sheet shows it in place of this */
+const fsWrites = p => { const a = ui.ask[p.name]; return !!p.full_send && fsNeeds(p) && !asking(p) && !(a && (a.sending || chatLive(a))) };  // never over a reply being sent or a chat
+function fsNeedsBox(p){
+  const st = ui.fsWrite[p.name] ||= {}, sig = [p.state, p.step, p.why, p.action].join("\n");
+  if (st.wrote !== sig && !st.loading) Object.assign(st, {wrote: sig, loading: true, resp: null, err: null}), post({cmd: "ask", name: p.name});
+  const what = p.full_send_status || p.action || p.why || "", done = st.resp && !st.loading;
+  return h("div", {class:"abox"},
+    h("div", {class:"shd"}, statusPill("orange", "Needs you"), h("small", {style:"flex-grow:1"}, "No question is open, so greenlight is writing one")),
+    what ? h("p", {class:"aq"}, short(what, 400)) : null,
+    st.err ? h("div", {class:"ast err"}, `The question couldn't be written: ${short(st.err, 200)}. Jump to its terminal to see what it needs.`)
+      : h("div", {class:"ast", role:"status"}, h("span", {class:"spin", style:"width:11px;height:11px;display:inline-block;vertical-align:-1px;margin-right:6px"}),
+          done ? "Written: it shows here in a moment." : "Writing the question with what it needs from you…"));
+}
 // a Full send workspace's question from greenlight says it all, its agent's own included; not one about several workspaces while its agent
 // asks, nor on the board, where a ping can be about something else. A trust prompt is only ever the terminal's
 const pingAsks = p => !!p.asked && !trustSheet(p) && (!asking(p) || !!p.full_send && arr(p.asked.ws).length < 2);
@@ -3924,7 +3939,7 @@ function answerSheet(){
         trustSheet(p) ? null : h("button", {class:"btn sm", onclick: () => { closeAnswer(); openPage(p.name) }}, "Open workspace"),  // a trust sheet's body has it as its one action
         h("button", {class:"btn ico", "aria-label":"Close", onclick: closeAnswer}, icon("close", 14))),
       answerNoteEl(),
-      ping ? pingBox(p.asked, p.name) : answerBox(p)));
+      ping ? pingBox(p.asked, p.name) : fsWrites(p) ? fsNeedsBox(p) : answerBox(p)));
 }
 function closeAnswer(){
   const back = ui.answerBack; ui.answering = ui.answerBack = ui.answerNote = null; render();
@@ -5060,7 +5075,8 @@ function sheetSpec(){
       return {key: "ans:" + p.name, sig: JSON.stringify([mrTitle(p), p.state, p.action || "", p.why || "",
         a.type, a.state, a.last || "", mins, !!st.loading, !!st.sending, !!st.sent, st.sentText || "",
         st.err || "", !!st.failed, st.resp || null, chat, !!ui.afull, st.b || null, !!st.suggesting,
-        ui.answerNote ? [ui.answerNote.name, ui.answerNote.state, ui.answerNote.err || ""] : null, waitingQueue().map(x => x.name), p.asked ? [p.asked.id, p.asked.text, !!ui.pingAns[p.asked.id]?.sending] : 0])};
+        ui.answerNote ? [ui.answerNote.name, ui.answerNote.state, ui.answerNote.err || ""] : null, waitingQueue().map(x => x.name), p.asked ? [p.asked.id, p.asked.text, !!ui.pingAns[p.asked.id]?.sending] : 0,
+        ui.fsWrite[p.name] || null])};
     }
   }
   return null;
@@ -6003,7 +6019,7 @@ document.addEventListener("keydown", dqKeys, true);
 document.addEventListener("focusin", e => { if (ui.dq.open && e.target && e.target.closest && !e.target.closest(".dqbg")) dqFocus() });  // focus stays in the queue while it's open
 
 /* ---------- windows: any view can live in its own window (same page, told by mc.mode what to show) ---------- */
-ui.only = null; ui.away = []; ui.bell = {n: 0, open: false, asked: []}; ui.pingAns = {}; ui.chat = {open: true, n: 0};  // bell: the app's inbox (questions waiting), pushed by mc.bell  // only: this window is just that view; away: views the main window gave to their own windows
+ui.only = null; ui.away = []; ui.bell = {n: 0, open: false, asked: []}; ui.fsWrite = {}; ui.pingAns = {}; ui.chat = {open: true, n: 0};  // bell: the app's inbox (questions waiting), pushed by mc.bell  // only: this window is just that view; away: views the main window gave to their own windows
 function shows(v){ return ui.only ? ui.only === v : !ui.away.includes(v) }
 function popBtn(v){ return ui.only ? document.createTextNode("") : h("button", {class:"pop", title:"Move to its own window (close it to bring it back)", "aria-label":"Move to its own window", onclick: () => post({cmd: "detach", view: v})}, icon("window", 14)) }
 
@@ -6372,6 +6388,8 @@ window.mc = {
   },
   update(snap){ receiveBoard(snap) },
   asked(r){
+    const w = ui.fsWrite[r.name];
+    if (w && w.loading && !r.suggest) { Object.assign(w, {loading: false, resp: r.error ? null : r, err: r.error || null}); return render() }  // fsNeedsBox's: a question written
     const st = ui.ask[r.name]; if (!st) return;
     if (st.suggesting && !st.loading && !r.suggest && (r.error || r.kind === "prompt")) {  // the second ask: the reply suggestions, after the message already showed (a failed one keeps it)
       st.suggesting = false;

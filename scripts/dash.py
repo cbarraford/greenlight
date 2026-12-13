@@ -4167,6 +4167,9 @@ def _cli_ask_answer(a):
             sug = "--suggest" in a[2:]
             with diag.span("ask") as sp:
                 r = ask_user(a[1], suggest=sug, **opt)
+                if r.get("error") and not sug:  # no agent waits: a Full send workspace that needs you gets a question written
+                    import asks  # noqa: PLC0415
+                    r = asks.write_for(a[1]) or r
                 sp["op"] = "error" if r.get("error") else "suggest" if sug else r.get("kind")
             print(json.dumps(r))
             return

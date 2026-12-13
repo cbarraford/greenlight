@@ -1692,20 +1692,20 @@ test("full send: each row's right-hand button reads Answer (its question, over t
   s.pucks.push({...puck("plan-e", "Echo", "working"), full_send: true, path: ""});  // no worktree
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
   const btn = n => page.$eval(`#fsans-${n}`, b => [b.textContent, b.title, /\bprimary\b/.test(b.className)]);
-  assert.deepEqual(await btn("plan-a"), ["Answer", "See the question and its answers", true]);
+  assert.deepEqual(await btn("plan-a"), ["Answer", "See what it needs and answer it", true]);
   assert.deepEqual(await btn("plan-b"), ["Jump", "Continue its last Codex session in the Basement (B1)", false]);
   assert.deepEqual(await btn("plan-c"), ["Jump", "Open this workspace in the Basement (B1)", false]);
-  assert.deepEqual(await btn("plan-d"), ["Jump", "Open this workspace in the Basement (B1)", false], "a crash isn't a question: it jumps");
+  assert.deepEqual(await btn("plan-d"), ["Answer", "See what it needs and answer it", false], "a crash needs you too: never Jump");
   assert.equal(await page.locator("#fsans-plan-e").count(), 0, "a row with no worktree has a button that does nothing");
   assert.equal(await page.locator(".fsrow[data-fs='plan-e'] .fsret").count(), 1, "Return to the board went with it");
-  for (const n of ["plan-b", "plan-d"]) await page.click(`#fsans-${n}`);
+  await page.click("#fsans-plan-b");
   assert.equal(await page.evaluate(() => ui.answering || null), null, "Jump opened the answer sheet");
   await page.click("#fsans-plan-a");
   assert.equal(await page.evaluate(() => ui.answering), "plan-a");
   assert.equal(await page.getAttribute("#ajump", "title"), "Attach to its Claude Code session in the Basement (B1)");
   await page.click("#ajump");
   assert.deepEqual((await posts(page, "basement")).map(m => [m.path, m.resume]),
-    [["/w/plan-b", {harness: "codex"}], ["/w/plan-d", {}], ["/w/plan-a", {harness: "claude", session: "mc-1a2b3c4d"}]]);
+    [["/w/plan-b", {harness: "codex"}], ["/w/plan-a", {harness: "claude", session: "mc-1a2b3c4d"}]]);
   assert.equal(await page.evaluate(() => ui.fsSel), null, "the button also selected its row");
   assert.deepEqual(page._errs || [], []);
 });
@@ -2090,7 +2090,7 @@ test("full send: a failed answer from the log toasts when the log can't show it 
   await page.evaluate(() => mc.answered({name: "plan-c", error: "its agent isn't waiting on you any more"}));
   assert.match(await page.textContent(".toast"), /isn't waiting on you any more/, "a failed answer with no box to show it in showed nowhere");
 });
-test("full send: an agent at a trust prompt has its log's Open workspace, and nothing to answer there", async page => {
+test("full send: an agent at a trust prompt reads Answer, and its question's one action jumps to the terminal, never a page", async page => {
   const s = fsSnap();
   Object.assign(s.pucks[2], {state: "needs", agent: {...s.pucks[2].agent, state: "waiting", last: "", asking: {agent: "claude", kind: "trust", text: "Do you trust the files in this folder?", cmd: ""}}});
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
@@ -2098,10 +2098,53 @@ test("full send: an agent at a trust prompt has its log's Open workspace, and no
   assert.match(await page.textContent(".fslog .fsans"), /Do you trust the files in this folder\?.*workspace terminal/);
   assert.equal(await page.locator(".fslog .fsans #areply, .fslog .fsans .aopts").count(), 0, "a trust prompt takes no answer from the log");
   assert.equal(await page.locator("#main .btn.primary:visible").count(), 1, "two primaries: the row's and the log's");
+  assert.equal(await page.textContent("#fsans-plan-c"), "Answer");
+  assert.equal(await page.textContent(".fslog .fsans #atrust"), "Jump to answer it");
   await page.click(".fslog .fsans #atrust");
-  assert.equal(await page.evaluate(() => ui.page && ui.page.name), "plan-c");
-  assert.equal(await page.locator("#main .abox #atrust").count(), 0, "its own page needs no Open workspace");
+  assert.deepEqual([await page.evaluate(() => ui.page), (await posts(page, "basement")).map(m => m.path)], [null, ["/w/plan-c"]]);
+  await page.click("#fsans-plan-c");
+  assert.match(await page.textContent(".sheet .abox"), /Do you trust the files in this folder\?/);
+  await page.click(".sheet #atrust");
+  assert.deepEqual([await page.evaluate(() => [ui.page, ui.answering]), (await posts(page, "basement")).length], [[null, null], 2]);
   assert.equal((await posts(page, "answer")).length, 0);
+});
+test("full send: a row that needs you with no question open asks for one, waits for it, then shows it in the same window", async page => {
+  const s = fsSnap();
+  Object.assign(s.pucks[2], {state: "raised", why: "your move", action: "waiting on your answer: a dispatch didn't move it", agent: {...s.pucks[2].agent, state: "done", asking: null}});
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  assert.equal(await page.textContent("#fsans-plan-c"), "Answer");
+  await page.click("#fsans-plan-c");
+  assert.deepEqual([await page.evaluate(() => [ui.page, ui.answering])], [[null, "plan-c"]]);
+  const asks = async () => (await posts(page, "ask")).filter(m => m.name === "plan-c");
+  assert.equal((await asks()).length, 1, "it didn't ask for the question to be written");
+  assert.match(await page.textContent(".sheet .abox"), /waiting on your answer: a dispatch didn't move it.*Writing the question/s);
+  await page.evaluate(() => mc.asked({name: "plan-c", kind: "written"}));
+  assert.match(await page.textContent(".sheet .abox"), /Written: it shows here in a moment/);
+  await page.evaluate(s => mc.update({...s, ts: 2}), s);
+  assert.equal((await asks()).length, 1, "a refresh asked again");
+  await page.evaluate(() => mc.bell(1, false, [{id: "w1", text: "plan-c: Send it back to the builder?\n\nWhy you: the fix didn't move it.\n\nIf you pick:\n- Send it back: A builder gets the list.\n- Leave it: Nothing happens.", options: ["Send it back", "Leave it"], ws: ["plan-c"], ts: 1}]));
+  assert.deepEqual(await page.$$eval(".sheet .aopts .lbl", bs => bs.map(b => b.textContent)), ["Send it back", "Leave it"]);
+  await page.evaluate(() => { closeAnswer(); mc.bell(0, false, []) });
+  await page.evaluate(s => { s.pucks[2].step = "verified"; mc.update(s) }, s);
+  await page.click("#fsans-plan-c");
+  await page.evaluate(() => mc.asked({name: "plan-c", error: "the model didn't answer"}));
+  assert.match(await page.textContent(".sheet .abox"), /couldn't be written: the model didn't answer\. Jump to its terminal/);
+  assert.deepEqual(page._errs || [], []);
+});
+test("full send: a reply being sent or a chat keeps its own box once its agent stops waiting; nothing is written over it", async page => {
+  const s = fsSnap();
+  Object.assign(s.pucks[2], {state: "needs", agent: {...s.pucks[2].agent, state: "waiting", last: "Which units?", asking: {agent: "claude", kind: "reply", text: "Which units?", cmd: ""}}});
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  await page.click("#fsans-plan-c");
+  await page.evaluate(() => mc.asked({name: "plan-c", kind: "prompt", question: "Which units?", options: []}));
+  await page.evaluate(() => { ui.ask["plan-c"].sending = true });
+  await page.evaluate(s => { Object.assign(s.pucks[2], {state: "raised", agent: {...s.pucks[2].agent, state: "working", asking: null}}); mc.update({...s, ts: 3}) }, s);
+  assert.equal((await posts(page, "ask")).filter(m => m.name === "plan-c").length, 1, "a question was written over the reply being sent");
+  assert.equal(await page.locator(".sheet .abox .shd small").filter({hasText: "greenlight is writing one"}).count(), 0);
+  await page.evaluate(() => { ui.ask["plan-c"].sending = false; ui.ask["plan-c"].chat = {thread: [], tried: true, at: Date.now()} });
+  await page.evaluate(s => mc.update({...s, ts: 4}), s);
+  assert.equal((await posts(page, "ask")).filter(m => m.name === "plan-c").length, 1, "a question was written over the chat");
+  assert.deepEqual(page._errs || [], []);
 });
 test("answer: a long reply keeps its closing question in view (Full send and the workspace page); Full message shows the rest", async page => {
   const s = fsSnap(), ask = "Which units do you choose for queue latency metrics: milliseconds or seconds?";

@@ -238,3 +238,33 @@ def test_phase_me_does_not_ask_the_same_situation_twice(member, monkeypatch):
     cards = {r["card"]: ws_state.load(r["card"])}
     assert orchestrate.phase_me([r], cards) == ["footer"] and orchestrate.phase_me([r], cards) == []
     assert len(decisions.load()) == 1 and time.time() - decisions.load()[0]["ts"] < 60
+
+
+def test_opening_answer_with_no_question_open_writes_one_and_never_answers_it(member, gl_home):
+    r, say = member
+    r["next"]["owner"] = "me"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    say["out"] = _reply(confidence=0.99)
+    assert asks.write_for("footer") == {"name": "footer", "kind": "written"}
+    d = decisions.load()[-1]
+    assert (d["kind"], d["key"], d["worktree_id"], d["answer"]) == ("asked", "w1", "w1", None) and "Pin the footer / below" in d["shown"]
+    assert "Verification failed 3/3 rounds. What should happen next?" in say["prompts"][0]
+    assert asks.write_for("footer") == {"name": "footer", "kind": "written"}, "the open one wasn't sent again"
+    sent = [e for e in greenlight.outbox_events() if e.get("record") == d["id"]]
+    assert len(say["prompts"]) == 1 and len(sent) == 2 and sent[1]["text"].count("\nOptions: ") == 1 and sent[1]["text"] == sent[0]["text"]
+    greenlight.close_stale([r | {"next": r["next"] | {"owner": "working", "action": "agent working"}}])
+    assert "w1" not in greenlight.pinged(), "it stayed open once the workspace stopped waiting on you"
+    r["next"]["owner"] = "working"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    assert asks.write_for("footer") is None, "written for a workspace that isn't waiting on you"
+    fullsend.set_member(r["path"], r["name"], r["card"], False, wid="w1", branch="b7")
+    assert asks.write_for("footer") is None and asks.write_for("nope") is None
+
+
+def test_dash_ask_with_no_agent_waiting_writes_greenlights_question(member, monkeypatch, capsys):
+    monkeypatch.setattr(dash, "ask_user", lambda name, **kw: {"name": name, "error": "no agent is waiting"})
+    monkeypatch.setattr(asks, "write_for", lambda name: {"name": name, "kind": "written"} if name == "footer" else None)
+    for name, want in [("footer", {"name": "footer", "kind": "written"}), ("other", {"name": "other", "error": "no agent is waiting"})]:
+        monkeypatch.setattr("sys.argv", ["dash.py", "ask", name])
+        dash.main()
+        assert json.loads(capsys.readouterr().out) == want
