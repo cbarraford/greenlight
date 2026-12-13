@@ -277,7 +277,7 @@ def _auto_chain(a):
 
 def _run_candidates(a, log):
     chain = _auto_chain(a)
-    candidates, skips = harness.eligible(chain)
+    candidates, skips = harness.eligible(chain, record=True)
     for reason in skips:
         print(f"Skipping {reason}", file=log)
     rec = {"status": "failed", "engine": chain[0][0], "summary": "No eligible automation models: " + ", ".join(skips)}

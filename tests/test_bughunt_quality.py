@@ -328,6 +328,14 @@ def test_review_and_grade_patch_fail_closed_on_critical_contract(git_repo, monke
     assert res["verdict"] == "demote"
     assert res["gates_failed"] >= 1
     assert not called
+    # The label names the reviewer that would run, not an unready configured harness.
+    monkeypatch.setattr(harness, "unavailable", lambda eng: None if eng == "claude" else "missing")
+    fallbacks: list[tuple] = []
+    monkeypatch.setattr(harness, "_emit_fallback", lambda *args: fallbacks.append(args))
+    res_missing = bq.review_and_grade_patch(wt, "base-ref", finding, "claude", runner=should_not_run, agents=["claude", "codex"])
+    assert (res_missing["reviewer"], res_missing["cross_model"]) == ("claude", False)
+    assert "same-model fallback" in res_missing["summary_md"] and not called
+    assert fallbacks == []  # naming a reviewer launches nothing, so it records no model_fallback
 
     # Non-critical NoScopeCreep contract failure -> repair with gates_failed=1
     wt2 = _make_patch_repo(git_repo, "rev-scope", "scripts/foo.py", "def fix():\n    return 2\n")

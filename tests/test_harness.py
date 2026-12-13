@@ -1118,3 +1118,23 @@ def test_catalog_sources_and_stale_discovery(gl_home, monkeypatch):
     rows = {m["id"]: m for m in harness.models()}
     assert rows["agy"]["source"] == rows["codex"]["source"] == "unavailable"
     assert rows["opencode:vendor/model"]["source"] == "cached"
+
+
+def test_eligible_records_a_fallback_when_the_first_choice_is_skipped(gl_home, monkeypatch):
+    events = []
+    monkeypatch.setattr(harness, "_emit_fallback", lambda *args: events.append(args))
+    monkeypatch.setattr(harness, "unavailable", lambda h: "auth" if h == "claude" else None)
+    chain = [("claude", "opus", None), ("codex", "gpt-test", None)]
+    assert harness.eligible(chain)[0] == [("codex", "gpt-test", None)] and not events  # a lookup launches nothing
+    assert harness.eligible(chain, record=True)[0] == [("codex", "gpt-test", None)]
+    assert events == [("claude", "codex", "gpt-test", "auth")]
+    events.clear()
+    monkeypatch.setattr(harness, "unavailable", lambda h: None)
+    monkeypatch.setattr(harness, "is_capped", lambda h, m, now=None: "cooldown" if m == "opus" else None)
+    assert harness.eligible(chain, record=True)[0] == [("codex", "gpt-test", None)]
+    assert events == [("claude", "codex", "gpt-test", "cooldown")]
+    events.clear()
+    monkeypatch.setattr(harness, "is_capped", lambda h, m, now=None: None)
+    assert harness.eligible(chain, record=True)[0] == chain and not events  # first choice launches: no fallback
+    monkeypatch.setattr(harness, "unavailable", lambda h: "missing")
+    assert harness.eligible(chain, record=True)[0] == [] and not events  # nothing launches: nothing to fall back to

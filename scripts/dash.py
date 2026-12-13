@@ -1556,7 +1556,7 @@ def _launch_available(launch, agent, pick=None, fallback_order=None, defer_agent
         chain = fullsend.verifier_candidates(verifier, chain)
         if not chain:
             return None, {"error": "Choose a verifier model different from the Full send model."}
-    ready, skips = harness.eligible(chain)
+    ready, skips = harness.eligible(chain, record=True)
     error = "No eligible workspace models: " + ", ".join(skips)
     for i, (engine, model, effort) in enumerate(ready):
         try:

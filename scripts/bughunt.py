@@ -2190,7 +2190,9 @@ def _augment_agent_cmd(
     return [*cmd, *extra]
 
 
-def agent_candidates(agents: list[str] | None, mode: str, author: str | None = None) -> list[tuple[str, str | None, str | None]]:
+def agent_candidates(
+    agents: list[str] | None, mode: str, author: str | None = None, *, record: bool = False,
+) -> list[tuple[str, str | None, str | None]]:
     if agents == []:
         return []
     configured = agents or list(CONFIG.get("agents") or DEFAULT_AGENTS)
@@ -2207,7 +2209,7 @@ def agent_candidates(agents: list[str] | None, mode: str, author: str | None = N
     if slot == "review" and author:
         # The patch author's harness is last even if review fallbacks list one of its models.
         chain.sort(key=lambda entry: entry[0] == author)
-    eligible, skips = harness.eligible(chain)
+    eligible, skips = harness.eligible(chain, record=record)
     for reason in skips:
         print(f"Skipping {reason}", file=sys.stderr)
     return eligible
@@ -2244,7 +2246,7 @@ def run_agent_with_fallback(
     """Run an agent prompt across configured harnesses, falling back on auth, missing binary, or usage limits."""
     if harness is None:
         return "harness module unavailable", 127, "none"
-    candidates = agent_candidates(agents, mode, author)
+    candidates = agent_candidates(agents, mode, author, record=True)
     last_out, last_rc, last_eng = "No eligible models. See candidate_skip diagnostics for login, installation and quota details.", 1, "none"
     if mode == "review" and not candidates:
         return _no_reviewer(agents)

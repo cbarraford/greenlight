@@ -710,8 +710,9 @@ def order_by_availability(
     return ready, reasons
 
 
-def eligible(chain: Sequence[Candidate], *, quota_checked: bool = False) -> tuple[list[Candidate], list[str]]:
-    """Filter a launch plan without losing model pins or probing a harness twice."""
+def eligible(chain: Sequence[Candidate], *, quota_checked: bool = False, record: bool = False) -> tuple[list[Candidate], list[str]]:
+    """Filter a launch plan without losing model pins or probing a harness twice.
+    `record`: the caller launches the result, so a skipped first choice is a `model_fallback`."""
     ready, skipped = (list(chain), {}) if quota_checked else order_by_availability(chain)
     checks = {h: unavailable(h) for h in dict.fromkeys(entry[0] for entry in ready)}
     reasons = []
@@ -720,7 +721,10 @@ def eligible(chain: Sequence[Candidate], *, quota_checked: bool = False) -> tupl
         if why := skipped.get(entry) or checks.get(h):
             diag.event("candidate_skip", harness=canonical(h) if canonical(h) in H else "unknown", reason=why)
             reasons.append(f"{h}:{model} ({why})" if model else f"{h} ({why})")
-    return [entry for entry in ready if not checks[entry[0]]], reasons
+    launch = [entry for entry in ready if not checks[entry[0]]]
+    if record and launch and chain and launch[0] != chain[0] and (why := skipped.get(chain[0]) or checks.get(chain[0][0])):
+        _emit_fallback(chain[0][0], launch[0][0], launch[0][1], why)
+    return launch, reasons
 
 
 def available_fallbacks(chain: Sequence[Candidate]) -> list[Candidate]:

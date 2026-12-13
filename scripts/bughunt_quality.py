@@ -764,8 +764,6 @@ def review_and_grade_patch(
     wt = Path(wt_dir)
     safe_base = _validate_git_ref(base_ref)
     reviewers, author = _reviewer_order(author_engine, agents)
-    reviewer = reviewers[0] if reviewers else "none"
-    cross_model = reviewer not in ("none", author)
     diff_text = _git_stdout(wt, "diff", f"{safe_base}..HEAD", "--", timeout=30)
     touched = [line.strip() for line in _git_stdout(wt, "diff", "--name-only", f"{safe_base}..HEAD", "--", timeout=15).splitlines() if line.strip()]
     tier_info = verify_grade.classify_diff(touched)
@@ -775,6 +773,8 @@ def review_and_grade_patch(
 
     contracts_ok, critical_contract, contract_reasons = _run_patch_contracts(diff_text, goal, touched, finding=finding)
     if critical_contract:
+        # No review ran: name the reviewer that would have, not an unchecked configured harness.
+        reviewer, cross_model = pick_cross_model_reviewer(author_engine, agents)
         fb = "; ".join(contract_reasons)
         md = _format_review_summary_md("demote", 0.0, reviewer, cross_model, author_engine, {}, contract_reasons, fb, wt)
         return {
