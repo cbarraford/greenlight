@@ -337,8 +337,9 @@ def _live_goal_guard(path, r, push=False):
     scanned_comment = ((r.get("comment") if "comment" in r else r.get("goal")) or "").strip()
     if live_goal:
         ws = {**r, "goal": live_goal, "comment": live_goal}
-        text = greenlight.said(ws, r.get("mr") or {}, publish=True) if push else live_goal
-        if greenlight.HOLD_RE.search(text) or greenlight.PARKED_RE.search(text) or greenlight.AUTOMATION_RE.search(text):
+        stop = greenlight.publish_stop(ws, r.get("mr") or {}) if push else any(
+            rx.search(live_goal) for rx in (greenlight.HOLD_RE, greenlight.PARKED_RE, greenlight.AUTOMATION_RE))
+        if stop:
             return "workspace goal is held or parked"
         ws.pop("_intents", None)
         live_intents = greenlight.intents(ws, r.get("mr") or {})

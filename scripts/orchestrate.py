@@ -634,7 +634,8 @@ def may_push(r):
         intents = greenlight.intents(r, mr)
         return (mr.get("role") == "author" and mr.get("state") == "opened" and bool(mr.get("source_branch"))
                 and mr.get("source_branch") != mr.get("target_branch") and not r.get("_stale_forge")
-                and (r.get("next") or {}).get("owner") != "parked" and not (intents.get("is_held") or intents.get("is_parked")))
+                and (r.get("next") or {}).get("owner") != "parked" and not (intents.get("is_held") or intents.get("is_parked"))
+                and not greenlight.publish_stop(r, mr))  # the gate's reading: a title with "(parked)" can't hide your own
     import prompt_store  # noqa: PLC0415
     picked = prompt_store._effective_autorun().get((r.get("project") or "").rsplit("/", 1)[-1], {})
     return not any(picked.get(k) == 0 for k in ("ci", "conflicts", "threads", "verify"))
@@ -1224,8 +1225,7 @@ def target_unconfirmed(r):
         return False
     if card.get("steward_target") and target and target != card["steward_target"]:
         return True  # live forge state: no stale-scan grace for a push
-    act = _steward_drift_action(card, mr.get("sha") or "", target, drift)
-    return act is not None and "target_changed" in (act.get("kind"), (drift or {}).get("kind"))
+    return (drift or {}).get("kind") == "target_changed"  # a live target change returned above
 
 
 def _interrupted_rereview_guard(r, card, sha, target, records):
@@ -3087,7 +3087,8 @@ def _ask_local_hold(r, a):
     open_keys = greenlight.pinged()
     if a["local_hold"] in open_keys or (r.get("agent") or {}).get("state") == "working":  # mid-work its tree is its own business
         return
-    blocked = "The goal says hold." if held(r) else "" if may_push(r) else "This repo's Auto-run is set to stop before a push."
+    blocked = ("The goal says hold." if held(r) else "" if may_push(r) else "The goal says hold or parked."
+               if fullsend.is_member(r) and greenlight.publish_stop(r) else "This repo's Auto-run is set to stop before a push.")
     text = fullsend.hold_question(r, a["hold"]["status"], a["hold"]["head"], a["hold"]["tried"], blocked)
     for old in [k for k in open_keys if k.startswith(f"@stuck:{r['card']}:publish@")]:
         greenlight.resolve(old, "its local work changed")

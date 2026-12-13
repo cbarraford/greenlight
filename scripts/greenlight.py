@@ -2531,6 +2531,13 @@ def said(ws, mr, publish=False):
     return "\n".join(texts)
 
 
+def publish_stop(ws, mr=None):
+    """The goal holds, parks or automates a push, read as the push gate reads it: a title the goal copies in that
+    carries such a marker counts (said(publish=True)). The orchestrator, the gate and saved fixes share this one reading."""
+    text = said(ws, mr if mr is not None else ws.get("mr") or {}, publish=True)
+    return any(rx.search(text) for rx in (HOLD_RE, PARKED_RE, AUTOMATION_RE))
+
+
 def when(text, today=None):
     """The first date mentioned in a goal, as YYYY-MM-DD. None when it cannot be resolved."""
     import calendar
@@ -3168,7 +3175,8 @@ def _completed_handoff(ws, visible):
     marker = rf"Next: /goal Fix the verifier's defects on PR #{re.escape(str(mr.get('iid')))}\b"
     nxt_row = next((x for x in reversed(msg) if x.startswith("Next:")), "")
     # a report names its defects in any words; a question or an imperative sentence asks you something
-    if not reply and re.match(marker, nxt_row) and not any("?" in x for x in msg) and not DIRECTIVE_RE.search(" ".join(msg)):
+    report = " ".join(x for x in msg if x != nxt_row)  # the handoff line itself names the fix, not a question
+    if not reply and re.match(marker, nxt_row) and not any("?" in x for x in msg) and not DIRECTIVE_RE.search(report):
         # The ADE can retire the final reply before a sibling finishes verification, and keeps none for Codex.
         reply = nxt_row
     if (nxt.get("owner") != "agent" or nxt.get("step") != "verified" or ag.get("state") != "done"
@@ -3181,8 +3189,13 @@ def _completed_handoff(ws, visible):
 
 
 # a statement before a push question can still hand the user a decision
+# (an imperative sentence, or one that names your part; "whether", "approval" or "a decision" alone is report wording)
 DIRECTIVE_RE = re.compile(r"(?:^|[.!:;]\s+)(?:please|choose|pick|select|decide|confirm|reply|answer|respond|tell|let me)\b|"
-                          r"\b(?:decide|decision|whether|approv\w*|needs? (?:you|your)|wait(?:ing)? (?:for|on) (?:you|your))\b", re.I)
+                          r"\b(?:your (?:decision|approval|answer|input|call|go-ahead|sign-off|ok)|needs? you\b|"
+                          r"wait(?:ing)? (?:for|on) (?:you|your)|(?:if|once|when) you (?:approve|agree|decide|confirm|choose))\b", re.I)
+# REPLY_ASKS_RE without its bare "confirm"/"approve": "tests confirm the fix" before a push question is a report
+LEAD_ASKS_RE = re.compile(r"\?|\b(?:tell me|let me know|your call|you decide|up to you|should I|shall I|do you want|want me to|"
+                          r"which (?:one|option|way)|or I can)\b", re.I)
 PUSH_ASK_RE = re.compile(r"(?P<lead>.*[.!:]\s+)?(?:Waiting for confirmation to proceed with the rebased history\.|"
                          r"(?:Should I|May I|Can I|Do you want me to|Would you like me to) push"
                          r"(?: (?:it|this|these commits|the commits|the changes|the branch|the rebased branch))?(?: now)?\?)", re.I | re.S)
@@ -3193,7 +3206,7 @@ def push_only(question, said=""):
     question = re.sub(r"\s+Next: none$", "", (question or "").strip()).strip()  # a stored question is flattened
     ask = PUSH_ASK_RE.fullmatch(question)
     rest = [(said or "").removesuffix(question).strip(), (ask["lead"] or "").strip() if ask else ""]
-    return bool(ask) and not any(REPLY_ASKS_RE.search(x) or DIRECTIVE_RE.search(x) for x in rest)
+    return bool(ask) and not any(LEAD_ASKS_RE.search(x) or DIRECTIVE_RE.search(x) for x in rest)
 
 
 def _full_send_push_question(ws, question):

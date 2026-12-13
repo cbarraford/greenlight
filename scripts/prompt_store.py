@@ -288,7 +288,7 @@ def _auto_gates(r, nxt, repo, on, full_send, autorun_config):
     intents = r.get("_intents") or {}
     held_or_parked = (
         # full send fixes a PR titled "Hold the connection open": a title the goal copies in is a name, not a hold
-        (says_stop(greenlight.said(r, r.get("mr") or {}, publish=True)) if full_send else stop_words)
+        (greenlight.publish_stop(r, r.get("mr") or {}) if full_send else stop_words)
         or intents.get("is_held") or intents.get("is_parked")
         or nxt.get("owner") == "parked" or "goal says hold" in (nxt.get("action") or "").lower()
     )

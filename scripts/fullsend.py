@@ -323,7 +323,7 @@ def _trace_branch(path, branch, sha, base, target=None):
                 return False
             before = _patch_ids(path, f"{onto}..{previous}")
             if not before or before != _patch_ids(path, f"{onto}..{tip}"):
-                return False  # a rebase can finish after dropping, swapping or editing commits (or resolving a conflict)
+                return False  # a rebase can finish after dropping, swapping or editing commits (a resolution that edits a commit's own lines too)
             rebased = True
         elif not action.startswith("commit: ") or (git(path, "rev-parse", f"{tip}^") or "").strip() != previous:
             return False

@@ -1665,6 +1665,9 @@ def moved_on(d, row, dispatches=()):
     same = lambda a, b: bool(a and b) and (a.startswith(b) or b.startswith(a))  # noqa: E731 - a short sha names its commit too
     if kind == "verified-fix":
         return bool(at and head) and not same(at, head)
+    if kind == "publish":  # publish@<local head>:<PR sha>:<target>: it landed once the PR is off the sha it saw
+        pr = at.split(":")[1] if at.count(":") >= 1 else ""
+        return bool(pr and head) and not same(pr, head)
     if kind == "verified" and at:
         t = int(d.get("ts") or 0)  # a verdict or fix stamped before this dispatch, or in its second, says nothing about it (a re-send that recorded nothing)
         stamps = lambda sig: [int(x.get("ts") or 0) for x in dispatches if x.get("sig") == sig]  # noqa: E731
@@ -1765,7 +1768,8 @@ def record_attempt(card_key, *, step, sig="", agent="agent", source="center", ki
     with lock():
         c = load(card_key)
         kept = [d for d in c.get("dispatches") or []
-                if d.get("pending") or (d.get("step") == step and (mr_iid is None or d.get("mr_iid") in (None, mr_iid)))]
+                if d.get("pending") or ((d.get("step") == step or str(d.get("sig") or "").startswith("publish@"))  # its limit spans steps
+                                        and (mr_iid is None or d.get("mr_iid") in (None, mr_iid)))]
         c["dispatches"] = [entry] + kept
         label = kind or step.replace("_", " ")
         append_activity(c, started_line(label, entry["agent"], entry["source"]), kind="attempt", step=step, sha=sha,

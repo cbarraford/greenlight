@@ -1538,6 +1538,9 @@ def test_fullsend_push_ignores_ordinary_autorun_settings(gl_home, git_repo, monk
                  "The migration needs your approval.", "I need your decision on the migration.", "Let me know which limit to keep."):
         assert not greenlight.push_only(f"{lead} Should I push these commits?"), lead  # each on its own: no remembered question
     assert greenlight.push_only("Fixed the menu so Escape closes it when you select a row. Should I push?")
+    for report in ("Rebased onto main; tests confirm the fix.", "The test now checks whether the cache clears.",
+                   "Approval flow fixed.", "Updated the confirm dialog copy."):
+        assert greenlight.push_only(f"{report} Should I push?"), report  # report wording, not a request
     mixed = {**row, "agent": {"state": "done", "said": "Which policy should I keep?\n\nMay I push?"}}
     assert not greenlight._full_send_push_question(mixed, "May I push?")
     assert orchestrate._recover_local(row, {"dispatches": [act]})["do"] == "skip"
@@ -1716,6 +1719,10 @@ def test_a_title_that_says_hold_is_not_a_hold(unpublished, gl_home, monkeypatch)
     row["goal"] = row["comment"] = f"Merge #7: {title} (parked)"
     assert check()[:2] == (False, False)
     assert not prompt_store._auto_gates(row, row["next"], "greenlight", {}, True, None)
+    # the orchestrator reads it as the gate does: no publish turn the gate would refuse, and the question says why
+    row.pop("_intents", None)
+    assert not orchestrate.may_push(row)
+    assert not orchestrate.plan([row], {}, judge=False)[0].get("publish")
 
 
 def test_a_pending_decision_stops_publication_planning(unpublished, monkeypatch):
@@ -2764,6 +2771,41 @@ def test_a_step_change_keeps_the_publish_limit(unpublished):
     assert len(launches) == 1  # the same commit pair, whatever step the scan shows in between
 
 
+def test_a_landed_publish_never_counts_against_the_step_it_returns_to(unpublished):
+    row, launches, tick, git, _ = unpublished
+    row["next"]["step"] = "verified"
+    ws_state.observe(row)
+    tick()
+    assert len(launches) == 1
+    sent = ws_state.load(row["card"])["dispatches"][0]
+    assert sent["sig"].startswith("publish@") and sent["step"] == "verified"
+    old_ts = int(time.time()) - 600
+    card = ws_state.load(row["card"])
+    card["dispatches"][0]["ts"] = old_ts
+    ws_state.save(card)
+    landed = git("rev-parse", "HEAD")
+    for step, sha in (("ci_green", landed), ("verified", landed)):  # the push landed: a new PR head, a detour and back
+        row["mr"]["sha"], row["next"]["step"] = sha, step
+        ws_state.observe(row)
+    card = ws_state.load(row["card"])
+    kept = [d for d in card["dispatches"] if str(d.get("sig")).startswith("publish@")]
+    assert kept and ws_state.moved_on(kept[0], row, card["dispatches"])
+    live = {**row, "agent": {"state": "done"}, "next": {**row["next"], "owner": "agent"}}
+    assert orchestrate.failed_dispatches(live, card) is None  # never written up as a failed approach
+    two = {**card, "dispatches": [dict(kept[0], ts=old_ts - i) for i in range(2)]}
+    assert orchestrate.fork(live, two) is None  # nor counted toward MAX_SAME_STEP
+    unlanded = {**row, "mr": {**row["mr"], "sha": kept[0]["sig"].split(":")[1]}}
+    assert not ws_state.moved_on(kept[0], unlanded, card["dispatches"])  # a push that didn't land still counts
+
+
+def test_a_center_launch_keeps_the_publish_limit(unpublished):
+    row, launches, tick, _, _ = unpublished
+    tick()
+    assert len(launches) == 1
+    ws_state.record_attempt(row["card"], step="verified", kind="verify", sha=row["mr"]["sha"], mr_iid=row["mr"].get("iid"))
+    assert any(str(d.get("sig")).startswith("publish@") for d in ws_state.load(row["card"])["dispatches"])
+
+
 def test_a_linked_workspaces_answered_decision_releases_a_publish(unpublished, monkeypatch):
     row, launches, _, _, _ = unpublished
     peer = {**row, "id": "wt-8", "name": "ws-8", "card": "ws-8", "path": "/nope", "mr": dict(row["mr"])}
@@ -2818,9 +2860,13 @@ def test_a_codex_verifier_handoff_holds_an_imperative_request(gl_home, monkeypat
         return live["next"]["owner"]
 
     assert owner("• Recorded a failed verification.", fix) == "agent"  # your earlier question isn't its question
-    for report in ("I couldn't confirm the WebKit fix on the mini.", "Escape doesn't close the menu when you select a row."):
+    for report in ("I couldn't confirm the WebKit fix on the mini.", "Escape doesn't close the menu when you select a row.",
+                   "The test never checks whether the cache is cleared.", "Approval flow still drops the token.",
+                   "The decision icon keeps its old focus."):
         assert owner("• Recorded a failed verification.", "  " + report, fix) == "agent"  # defects, in any words
     assert owner("• Please confirm the migration before the builder proceeds.", fix) == "me"
+    assert owner("• The migration needs your decision first.", fix) == "me"
+    assert owner("• Recorded a failed verification.", fix.replace(".", " (decision flow).")) == "agent"  # the handoff names it
     assert owner("• Recorded a failed verification.", fix, "› Hold further work until I sign off.") == "me"  # you wrote since
     assert owner("• Recorded a failed verification.", fix, "■ Conversation interrupted - tell the model what to do differently.") == "me"
 
