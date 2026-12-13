@@ -1587,7 +1587,12 @@ def local_twin(w, twins):
 
 
 def _launch_available(launch, agent, pick=None, fallback_order=None, defer_agent=None, verifier=None, local=True):
-    """Start a workspace agent on a configured model with quota left."""
+    """Start a workspace agent on a configured model with quota left: (engine, result), engine None on failure."""
+    return _launch_with_login(launch, agent, pick, fallback_order, defer_agent, verifier, local)[:2]
+
+
+def _launch_with_login(launch, agent, pick=None, fallback_order=None, defer_agent=None, verifier=None, local=True):
+    """_launch_available, and the login it started on: (engine, result, subscription)."""
     chain = workspace_chain(pick or (harness.canonical(agent), None, None))
     if fallback_order:
         ranks = {name: i for i, name in enumerate(fallback_order)}
@@ -2435,8 +2440,8 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
         return greenlight.orca("agent", "launch", "--agent", engine, "--worktree", f"id:{w['worktreeId']}",
                                "--prompt", prompt + push_rule, *launch_flags((engine, model, effort)),
                                *(["--subscription", subscription] if subscription else []))
-    a, result, sub = _launch_available(launch, agent, pick, fallback_order=rest if kind == "verify" else None,
-                                       defer_agent=builder, verifier=row if kind == "verify" else None, local=greenlight.is_local(w))
+    a, result, sub = _launch_with_login(launch, agent, pick, fallback_order=rest if kind == "verify" else None,
+                                        defer_agent=builder, verifier=row if kind == "verify" else None, local=greenlight.is_local(w))
     if a is None:
         return result
     if step := _attempt_step(row, kind, saved):

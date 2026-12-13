@@ -1380,13 +1380,13 @@ def test_fresh_verifier_filters_picks_defaults_and_fallbacks(gl_home, tmp_path, 
     assert orchestrate.route_order(row, ws_state.blank("ws-7"), exhausted=["codex"]) == []
     monkeypatch.setattr(dash, "workspace_chain", lambda p: [pick, ("claude", None, None)])
     assert dash._launch_available(lambda *a, **kw: pytest.fail("self-grading"), "claude", pick, verifier=row)[0] is None
-    blocked = dash._launch_available(lambda *a, **kw: pytest.fail("self-grading"), "claude", pick, verifier=row)
+    blocked = dash._launch_with_login(lambda *a, **kw: pytest.fail("self-grading"), "claude", pick, verifier=row)
     assert blocked == (None, {"error": "Choose a verifier model different from the Full send model."}, None)
     monkeypatch.setitem(greenlight.CONFIG["harnesses"], "codex", {"subscriptions": [
         {"id": "independent", "home": str(tmp_path / "codex")},
     ]})
     monkeypatch.setattr(dash, "workspace_chain", lambda p: [pick, ("codex", None, None)])
-    launched = dash._launch_available(lambda engine, *a, **kw: kw["subscription"], "claude", pick, verifier=row)
+    launched = dash._launch_with_login(lambda engine, *a, **kw: kw["subscription"], "claude", pick, verifier=row)
     assert launched == ("codex", "independent", "independent")
     monkeypatch.setattr(prompt_store, "workspace_chain", lambda p: [pick])
     assert prompt_store.move_launch(row, pick, order=["claude"]) == ("", [], False)
@@ -1436,8 +1436,8 @@ def test_verifier_ignores_effort_and_aliases(gl_home, tmp_path, monkeypatch, bui
     assert [m["agent"] for m in dash.moves(row) if m["kind"] == "verify"] == ["codex"]
     pick = (agent, variant, None)
     assert prompt_store.move_launch(row, pick, order=agents)[0] == "codex"
-    assert dash._launch_available(lambda engine, *a, **kw: engine, agent, pick, verifier=row)[:2] == ("codex", "codex")
-    assert dash._launch_available(lambda engine, *a, **kw: engine, agent, pick, verifier=row) == ("codex", "codex", "default")
+    assert dash._launch_available(lambda engine, *a, **kw: engine, agent, pick, verifier=row) == ("codex", "codex")
+    assert dash._launch_with_login(lambda engine, *a, **kw: engine, agent, pick, verifier=row) == ("codex", "codex", "default")
 
 
 def test_codex_max_is_a_distinct_verifier(gl_home, tmp_path, monkeypatch):

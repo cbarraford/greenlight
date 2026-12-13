@@ -1338,9 +1338,11 @@ def test_missing_and_signed_out_fallback_across_workflows(stock_agents, monkeypa
     _dispatch_env(monkeypatch, launched)
     assert orchestrate.dispatch(row("ws"), ws_state.load("ws")) == ("agy", "")
     assert launched == [("agy", None)]
-    assert dash._launch_available(lambda *a, **kw: "started", "claude") == ("agy", "started", "default")
+    assert dash._launch_available(lambda *a, **kw: "started", "claude") == ("agy", "started")
+    assert dash._launch_with_login(lambda *a, **kw: "started", "claude") == ("agy", "started", "default")
     # Another host's workspace: this machine's missing binary and logins don't speak for that host.
-    assert dash._launch_available(lambda *a, **kw: "started", "claude", local=False) == ("claude", "started", "default")
+    assert dash._launch_available(lambda *a, **kw: "started", "claude", local=False) == ("claude", "started")
+    assert dash._launch_with_login(lambda *a, **kw: "started", "claude", local=False) == ("claude", "started", "default")
     launched.clear()
     assert orchestrate.dispatch(row("remote", hostId="paired-host"), ws_state.load("remote")) == ("claude", "")
     assert launched == [("claude", None)]
