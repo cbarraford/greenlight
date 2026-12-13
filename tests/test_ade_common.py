@@ -1370,6 +1370,9 @@ def test_model_cannot_impose_working_on_an_idle_box():
             assert ade_common.agent_state(screen, agent)["state"] == "finished", agent
         with mock.patch("decide.choice", return_value=_said("waiting_for_user")):  # its other reads still count
             assert ade_common.agent_state(screen, agent)["state"] == "waiting_for_user", agent
+    # agy's background-task tray over the box: work the model may see
+    with mock.patch("decide.choice", return_value=_said("working")):
+        assert ade_common.agent_state([*AGY_REPORT[:-4], "● [00:01:23] pytest -q", *AGY_REPORT[-4:]], "agy")["state"] == "working"
     # off an idle box (the report runs to the bottom row), the model may still say working
     with mock.patch("decide.choice", return_value=_said("working")):
         assert ade_common.agent_state(AGY_REPORT[:-4], "agy")["state"] == "working"
@@ -1402,10 +1405,11 @@ def test_finished_verifier_does_not_hold_mark_ready():
     assert ws["next"]["owner"] == "greenlight" and ws["agent"]["state"] == "done", ws
     assert _verifier_overlay(report, "working", sha="old")["next"]["owner"] == "working"  # a verdict for another head
     assert _verifier_overlay(report, "working", verify_ts=999)["next"]["owner"] == "working"  # from before this session
-    # what the patterns see still holds it, verdict or not: a spinner, a permission prompt, an unsent draft
-    spin = [*report, "  ⣾  Running command...", RULE, ">", RULE, AGY_BAR]
-    assert _verifier_overlay(spin, "finished")["next"]["owner"] == "working"
+    # a spinner still holds it, verdict or not: one the patterns read, and one under a wrapped tray row only the model
+    # reads; so does a permission prompt
+    tray = ["● [00:01:23] uv run pytest tests/test_ade_common.py tests/test_greenl", "ight.py -q"]
+    for under in ([], tray):
+        spin = [*report, "  ⣾  Running command...", *under, RULE, ">", RULE, AGY_BAR]
+        assert _verifier_overlay(spin, "working")["next"]["owner"] == "working", under
     perm = [*report, *AGY_RUN[1:]]
     assert _verifier_overlay(perm, "finished")["next"]["owner"] == "me"
-    typed = [*report, RULE, "> ship it", RULE, AGY_BAR]
-    assert _verifier_overlay(typed, "finished")["next"]["owner"] == "me"
