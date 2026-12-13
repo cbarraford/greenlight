@@ -4806,7 +4806,8 @@ def pinged(update=None):
 def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False):
     """Serialize the decision, audit and outbox path across concurrent scans. A question about a Full send workspace goes out as
     asks.compose writes it. auto_ok: its first option may be given for you though it's an `ask`. reuse: a record whose answers this repeats.
-    never_auto: always asked, never answered for you (you opened its answer window: asks.write_for)."""
+    never_auto: an `ask` whose written answers are never given for you either (you opened its answer window: asks.write_for)."""
+    ask = ask or never_auto
     _ensure_state_dir()
     q = None
     if reuse and reuse.get("acts"):

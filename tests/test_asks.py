@@ -301,21 +301,17 @@ def test_write_for_never_says_written_for_an_outbox_line_answered_for_you(member
 
 
 @pytest.mark.parametrize("sent", [None, {"held": {"kind": "asked"}}, {"auto": "Leave it", "id": "a1"}, {"asked": None}])
-def test_write_for_says_written_only_when_a_question_went_out(member, gl_home, monkeypatch, sent):
-    r, say = member
+def test_write_for_says_written_only_when_a_question_went_out(member, monkeypatch, sent):
     monkeypatch.setattr(greenlight, "ping", lambda *a, **k: sent)
     got = asks.write_for("footer")
     assert got.get("kind") != "written" and got.get("error"), got
 
 
-def test_write_for_says_written_only_when_the_question_names_this_workspace(member, gl_home, monkeypatch):
-    r, say = member
-    real = greenlight.ping
+def test_write_for_says_written_only_when_the_question_names_this_workspace(member, monkeypatch):
     monkeypatch.setattr(greenlight, "scanned_names", lambda: {"w1": "footer-on-another-host"})  # the outbox names another puck
     got = asks.write_for("footer")
     assert got.get("kind") != "written" and got.get("error"), got
     monkeypatch.setattr(greenlight, "scanned_names", lambda: {"w1": "footer", "footer": "footer"})
-    monkeypatch.setattr(greenlight, "ping", real)
     assert asks.write_for("footer") == {"name": "footer", "kind": "written"}
 
 
@@ -332,9 +328,9 @@ def test_phase_me_asks_again_when_the_situation_changes_at_the_same_commit(membe
     assert not decisions.is_open(next(d for d in decisions.load() if d["id"] == first["id"])) and decisions.is_open(decisions.load()[-1])
 
 
-def test_write_for_never_says_written_for_a_question_answered_for_you(member, monkeypatch):
+def test_write_for_asks_though_the_model_is_sure_of_an_answer_greenlight_could_give_itself(member, monkeypatch):
     """The real ping, no stand-in: an open question with no answers of its own is written again by the model, which is sure of
-    an answer Greenlight can give itself. That goes out answered ("Auto: …" in the app, never on the puck): no question to show."""
+    an answer Greenlight could give itself. Answered for you, it would be filed under Answered, never on the puck: write_for asks."""
     r, say = member
     compose = asks.compose
     monkeypatch.setattr(asks, "compose", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("model down")))

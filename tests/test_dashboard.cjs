@@ -2874,6 +2874,14 @@ test("full send: a written question that never shows, or a write that never answ
   assert.match(await page.textContent(".sheet .abox"), /Writing the question/, "Answer again after the deadline didn't ask again");
   await fsWrote(page, "plan-c", {kind: "prompt", question: "Rebased locally. Push it?", options: []});
   assert.match(await page.textContent(".sheet .abox"), /couldn't be written: nothing was written\. Jump to its terminal/);
+  await page.keyboard.press("Escape");
+  await page.evaluate(s => { s.pucks[0].agent = {...s.pucks[0].agent, state: "waiting", last: "Which units?"}; mc.update({...s, ts: 9}) }, s);
+  await page.click("#fsans-plan-c");
+  await fsWrote(page, "plan-c", {kind: "written"});
+  assert.equal(await page.evaluate(() => !!ui.fsWrite["plan-c"]?.timer), true);
+  await page.focus("#ahead");
+  await page.keyboard.press("j");  // on to the next agent waiting: the card it leaves is settled, so it goes, with no timer left behind
+  assert.deepEqual(await page.evaluate(() => [ui.answering, ui.fsWrite["plan-c"] === undefined]), ["plan-a", true]);
   assert.deepEqual(page._errs || [], []);
 });
 test("full send: a reply being sent or a chat keeps its own box once its agent stops waiting; nothing is written over it", async page => {
