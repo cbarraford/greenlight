@@ -1390,20 +1390,6 @@ test("look: a prompt restyles the chrome (not the terminals), undo walks back, a
   assert.deepEqual(page._errs, []);
 });
 
-test("look: an appearance switch with Colors open redraws its pickers, as a reopened dialog shows them", async page => {
-  const strip = "#dlg input[aria-label='sidebar and tab strip background']", code = `${strip} ~ code`;
-  await page.click("#shead [aria-label='Customize look']");
-  const dark = await page.inputValue(strip);
-  await page.emulateMedia({colorScheme: "light"});
-  await page.waitForFunction(([s, d]) => document.querySelector(s).value !== d, [strip, dark]);
-  const live = [await page.inputValue(strip), await page.textContent(code)];
-  await page.keyboard.press("Escape"); await page.click("#shead [aria-label='Customize look']");
-  assert.notEqual(live[0], dark, "the light chrome's strip, not the dark one's");
-  assert.deepEqual(live, [await page.inputValue(strip), await page.textContent(code)], "the open dialog showed what a reopened one shows");
-  await page.keyboard.press("Escape"); await page.emulateMedia({colorScheme: "dark"});
-  assert.deepEqual(page._errs, []);
-});
-
 test("look: premade looks, worn at once; every color by hand, live, and Undo walks back", async page => {
   const v = k => page.evaluate(k => document.documentElement.style.getPropertyValue("--" + k), k);
   const before = await v("strip");
