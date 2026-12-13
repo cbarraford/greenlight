@@ -2765,6 +2765,14 @@ def _transcript_id(f, kind):
     return _transcript_stem(f, kind)
 
 
+def _agy_home():
+    return Path(os.environ.get("AGY_HOME") or Path.home() / ".gemini/antigravity-cli")
+
+
+def _agy_transcript_path(sid):
+    return _agy_home() / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
+
+
 def pending_questions(path, agent_type=None, sid=None):
     """Only the waiting pane's harness and, when known, its exact conversation."""
     readers = {"claude": _claude_pending_questions, "agy": _agy_pending_questions, "codex": _codex_pending_questions}
@@ -2773,6 +2781,8 @@ def pending_questions(path, agent_type=None, sid=None):
         return None
     fs = [(f, kind) for f, kind in transcript_files(path) if kind in readers and (not want or kind == want)
           and (not sid or _transcript_id(f, kind) == sid)]
+    if want == "agy" and not fs and (sid_s := _valid_session_id(sid)):
+        fs = [(_agy_transcript_path(sid_s), "agy")]
     for f, kind in fs[:5]:
         qs = readers[kind](f)
         if isinstance(qs, list) and qs and all(isinstance(q, dict) and isinstance(q.get("question"), str) for q in qs):
@@ -3547,7 +3557,7 @@ def _agy_entries(f):
 
 def _agy_transcript_files(path, cutoff):
     from urllib.parse import unquote
-    root = Path(os.environ.get("AGY_HOME") or Path.home() / ".gemini/antigravity-cli")
+    root = _agy_home()
     db_path = root / "conversation_summaries.db"
     if not db_path.is_file():
         return []
@@ -3575,7 +3585,7 @@ def _agy_transcript_files(path, cutoff):
             uris = []
         if not any(isinstance(u, str) and (u.rstrip("/") in want or unquote(u).rstrip("/") in want) for u in uris):
             continue
-        tr = root / "brain" / cid_s / ".system_generated" / "logs" / "transcript.jsonl"
+        tr = _agy_transcript_path(cid_s)
         try:
             mt = tr.stat().st_mtime
             if mt > cutoff:

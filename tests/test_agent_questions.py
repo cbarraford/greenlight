@@ -1057,3 +1057,64 @@ def test_agy_batch_records_each_choice_against_its_picker(gl_home, monkeypatch):
                                       {"question": checks, "keys": ["1"], "labels": ["Lint"], "multi": True}])["via"] == "keys"
     assert [(x["answer"], x["choice"], x["options"]) for x in decisions.load()] == [
         ("Fail fast", 1, [AGY_LONG, "Fail fast"]), ("Lint", 0, ["Lint", "Unit tests", "Types"])]
+
+
+def test_agy_explicit_sid_reads_transcript_when_workspace_uris_empty(gl_home, monkeypatch):
+    """A live Antigravity session whose summary row has empty workspace_uris still loads its transcript by explicit sid."""
+    import sqlite3
+    import decisions
+    monkeypatch.setattr(decisions, "STATE", gl_home)
+    monkeypatch.setenv("AGY_HOME", str(gl_home))
+    ws = gl_home / "repo"
+    ws.mkdir()
+    sid = "1a3b562e-a076-4d84-926c-f02d3de95359"
+    db_path = gl_home / "conversation_summaries.db"
+    with sqlite3.connect(db_path) as db:
+        db.execute("create table conversation_summaries (conversation_id text, workspace_uris text)")
+        db.execute("insert into conversation_summaries values (?, ?)", (sid, ""))
+    checks = "Which checks should run?"
+    raw_qs = [
+        {"question": AGY_RETRY, "options": [AGY_LONG, "Fail fast"], "is_multi_select": False},
+        {"question": checks, "options": ["Lint", "Unit tests", "Types"], "is_multi_select": True},
+    ]
+    tr = gl_home / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
+    tr.parent.mkdir(parents=True)
+    planner = {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "ask_question", "args": {"questions": json.dumps(raw_qs)}}]}
+    tr.write_text(json.dumps(planner) + "\n")
+
+    fake = FakeAgy(AGY_TWO, "multi")
+    monkeypatch.setattr(greenlight, "orca", fake.orca)
+    monkeypatch.setattr(dash.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(dash, "waiting_term", lambda _n, done_ok=False: (
+        {"path": str(ws)}, {"state": "waiting", "agentType": "agy", "sessionId": sid, "sessionCwd": str(ws)}, "%1",
+        fake.orca("terminal", "read")["terminal"]))
+
+    sheet = dash.ask_user("demo")
+    assert [q["question"] for q in sheet["questions"]] == [AGY_RETRY, checks]
+    assert sheet["questions"][1]["options"] == ["Lint", "Unit tests", "Types"]
+    assert sheet["questions"][1]["multiSelect"] is True
+
+    res = dash.answer_batch("demo", [{"question": AGY_RETRY, "text": "Custom retry"},
+                                     {"question": checks, "keys": ["2"], "labels": ["Unit tests"], "multi": True}])
+    assert res["ok"] and res["via"] == "keys"
+    assert [(x["answer"], x["choice"], x["options"]) for x in decisions.load()] == [
+        ("Custom retry", None, [AGY_LONG, "Fail fast"]), ("Unit tests", 1, ["Lint", "Unit tests", "Types"])]
+
+    # Malformed session IDs are rejected without reading disk (even when an escaped path exists).
+    escaped = gl_home / "escape" / ".system_generated" / "logs" / "transcript.jsonl"
+    escaped.parent.mkdir(parents=True)
+    escaped.write_text(json.dumps(planner) + "\n")
+    reads = []
+    orig_reader = dash._agy_pending_questions
+    monkeypatch.setattr(dash, "_agy_pending_questions", lambda f: (reads.append(f), orig_reader(f))[1])
+    for bad in ("../escape", "bad/id", ""):
+        assert dash.pending_questions(str(ws), "agy", bad) is None
+    assert reads == []
+
+    # A transcript already matched through workspace_uris is never read twice, even when no question is pending.
+    with sqlite3.connect(db_path) as db:
+        db.execute("update conversation_summaries set workspace_uris = ? where conversation_id = ?",
+                   (json.dumps([ws.as_uri()]), sid))
+    tr.write_text(json.dumps(planner) + "\n" + json.dumps({"type": "GENERIC", "content": "A1: Fail fast"}) + "\n")
+    assert dash.pending_questions(str(ws), "agy", sid) is None
+    assert reads == [tr]
