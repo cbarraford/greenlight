@@ -1509,10 +1509,12 @@ def test_fullsend_push_ignores_ordinary_autorun_settings(gl_home, git_repo, monk
     for question, expected in (("Should I push these commits?", "agent"), ("All checks passed. Should I push?", "agent"),
                                ("All checks passed.\n\nShould I push?\n\nNext: none", "agent"),
                                ("Should I push?\nNext: none", "agent"),
+                               ("Fixed the menu so Escape closes it when you select a row. Should I push?", "agent"),
                                ("Let me know which limit to keep. Should I push?", "me"),
                                ("Choose the retry limit, 5 or 10. Should I push?", "me"),
                                ("Please decide if the old table should be dropped. Should I push?", "me"),
                                ("I need your decision on the migration. Should I push?", "me"),
+                               ("Pick a retry limit for the client: 5 or 10. Should I push?", "me"),
                                ("Should the migration stay? Should I push?", "me"),
                                ("Should I push and merge?", "me"), ("Should I push to main?", "me")):
         live = {**row, "next": dict(row["next"]), "agent": {"state": "done", "terminal": "%7", "said": question}}
@@ -2464,6 +2466,7 @@ def test_saved_fix_rechecks_author_head_goal_and_outage(gl_home, monkeypatch):
     gate = "gate push --execute --full-send-generation " + fullsend.generation(row)
     assert gate in prompt and "gate push --execute" not in prompt.replace(gate, "")
     greenlight.remember_ask(row["id"], "Should the old table be dropped, yes or no?")
+    row["agent"].update(state="done", said="Should the old table be dropped, yes or no?")  # its session is still there
     assert dash.run(row["name"], "", kind="ci", saved=True)["agent"]
     prompt = launches[-1][launches[-1].index("--prompt") + 1]
     assert "Should the old table be dropped, yes or no?" in prompt and "ask it again" in prompt
@@ -2727,6 +2730,7 @@ def test_an_unanswered_question_holds_publication(unpublished, gl_home, monkeypa
     assert orchestrate.open_question(row) and orchestrate._recover_local(row, ws_state.load(row["card"])) is None
     (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
     assert not audit._recorded_push_allowed(row, git("rev-parse", "HEAD"), "", force=False)
+    assert audit.push_scan_stale(row["path"], row)  # the gate rescans first: the worker may have had its answer since
     tick()
     assert "Should the users-table migration" in BRIEF(row, ws_state.load(row["card"]))  # the step's worker asks it again
     assert not any(d["sig"].startswith("publish@") for d in ws_state.load(row["card"])["dispatches"])
@@ -2800,6 +2804,8 @@ def test_a_codex_verifier_handoff_holds_an_imperative_request(gl_home, monkeypat
         return live["next"]["owner"]
 
     assert owner("• Recorded a failed verification.", fix) == "agent"  # your earlier question isn't its question
+    for report in ("I couldn't confirm the WebKit fix on the mini.", "Escape doesn't close the menu when you select a row."):
+        assert owner("• Recorded a failed verification.", "  " + report, fix) == "agent"  # defects, in any words
     assert owner("• Please confirm the migration before the builder proceeds.", fix) == "me"
 
 
@@ -2819,10 +2825,14 @@ def test_a_live_prompt_outranks_a_push_reply(unpublished, monkeypatch):
 
 
 def test_an_answered_menu_leaves_your_move(gl_home):
+    w = {"worktreeId": "wt-9", "displayName": "ws-9", "path": "/w", "repoId": "/r", "branch": "refs/heads/b9", "comment": "Fix it",
+         "agents": [{"state": "waiting", "agentType": "claude", "menu_h": "m1", "paneKey": "basement:%3"}]}
     row = _row("/w")
-    agent = row["agent"]
-    agent.update(state="waiting", type="claude", menu_h="m1")
+    row["agent"] = greenlight.workspace_row(w, "b9", "github", "o/r", {})[0]["agent"]  # what a scan records
+    assert row["agent"]["menu_h"] == "m1"
     row["next"].update(owner="me", action="agent is waiting on you in %3")
+    dash.update_agent(row, {}, {"state": "waiting", "menu_h": "m1"}, 0, False)
+    assert row["next"]["action"] == "agent is waiting on you in %3"  # the same menu keeps the scan's words
     dash.update_agent(row, {}, {"state": "done"}, 0, False)
     assert row["next"]["action"] == dash_rows.NEXT_SCAN and row["next"]["owner"] == "greenlight"
     assert dash.state_of(row, {}) == ("queued", dash_rows.NEXT_SCAN)
@@ -2857,4 +2867,31 @@ def test_a_rebase_that_edits_a_commit_is_not_proof(gl_home, git_repo):
     assert not fullsend.rebase_matches(r, head, target)
     git("reset", "-q", "--hard", remote)
     git("rebase", "-q", target)  # the same rebase without the edit is proof
+    assert fullsend.rebase_matches(r, git("rev-parse", "HEAD"), target)
+
+
+def test_a_clean_rebase_near_a_target_edit_is_proof(gl_home, git_repo):
+    root = git_repo()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(root), "-c", "core.hooksPath=/dev/null", *args], text=True).strip()
+
+    lines = [str(i) for i in range(1, 21)]
+    (root / "f").write_text("\n".join(lines) + "\n")
+    git("add", "f")
+    git("commit", "-qm", "f")
+    base = git("rev-parse", "HEAD")
+    (root / "f").write_text("\n".join(lines[:11] + ["twelve"] + lines[12:]) + "\n")
+    git("commit", "-qam", "main")
+    target = git("rev-parse", "HEAD")
+    git("update-ref", "refs/remotes/origin/main", target)
+    git("checkout", "-qb", "b7", base)
+    (root / "f").write_text("\n".join(lines[:9] + ["ten"] + lines[10:]) + "\n")
+    git("commit", "-qam", "ten")
+    remote = git("rev-parse", "HEAD")
+    git("update-ref", "refs/remotes/origin/b7", remote)
+    r = _row(str(root), step="no_conflicts")
+    r["mr"].update(role="author", sha=remote)
+    fullsend.set_member(str(root), r["name"], r["card"], True, wid=r["id"], branch="b7")
+    git("rebase", "-q", target)  # no conflict, but the hunk's context now holds the target's line 12
     assert fullsend.rebase_matches(r, git("rev-parse", "HEAD"), target)

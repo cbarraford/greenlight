@@ -283,12 +283,13 @@ def rebase_identity(row):
 
 
 def _patch_ids(path, rng):
-    """Each commit's change, in order: a clean rebase keeps every one, and an edit, a drop or a swap doesn't."""
+    """Each commit's change, in order: a clean rebase keeps every one, and an edit, a drop or a swap doesn't.
+    No context lines: a target edit near a hunk changes its context, not the commit."""
     import subprocess  # noqa: PLC0415
 
     import bins  # noqa: PLC0415
     try:
-        log = subprocess.run(bins.argv(["git", "-C", path, "log", "--topo-order", "-p", "--no-color", "--format=commit %H", rng]),
+        log = subprocess.run(bins.argv(["git", "-C", path, "log", "--topo-order", "-p", "-U0", "--no-color", "--format=commit %H", rng]),
                              capture_output=True, timeout=30, check=False)
         ids = subprocess.run(bins.argv(["git", "-C", path, "patch-id", "--stable"]), input=log.stdout,
                              capture_output=True, timeout=30, check=False) if log.returncode == 0 else None

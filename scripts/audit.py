@@ -746,6 +746,9 @@ def push_scan_stale(path, row, execute=False):
     mr = row.get("mr") or {}
     if not str(row.get("goal") or "").strip() or unread_row(row):  # a forge read failed: its MR facts can't be trusted
         return True
+    import orchestrate  # noqa: PLC0415
+    if orchestrate.open_question(row):  # the pushing worker may have asked it again and had its answer since that scan
+        return True
     if not (row.get("project") and row.get("forge") and mr.get("iid") and mr.get("target_branch")):
         return False
     refs = forge_refs(row["project"], mr["iid"], row["forge"])

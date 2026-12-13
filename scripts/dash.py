@@ -2352,8 +2352,8 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
         prompt, err = _saved_prompt(row, name, kind, prompt, unattended)
         if err:
             return {"error": err}
-        if generation:
-            prompt += orchestrate._lost_question(row)  # a fix that may publish asks the unanswered question first
+        if generation:  # a fix that may publish asks the unanswered question first, whatever the last agent's state
+            prompt += orchestrate._lost_question(row, any_state=True)
     card_key = row.get("card") or name
     if row and "Prior attempt failed" not in prompt and (not saved or _attempt_step(row, kind, saved)):  # never another stage's failures
         card = ws_state.load(card_key)

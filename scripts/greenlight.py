@@ -3152,10 +3152,6 @@ def _final_message(ag, visible):
     return out
 
 
-def _asks_beyond(text):
-    return bool(REPLY_ASKS_RE.search(text) or DIRECTIVE_RE.search(text))
-
-
 def _completed_handoff(ws, visible):
     """A model can mistake a completed handoff to the builder for an interactive prompt."""
     ag, nxt, mr = ws["agent"], ws["next"], ws.get("mr") or {}
@@ -3168,7 +3164,8 @@ def _completed_handoff(ws, visible):
     v, reply = mr.get("verify") or {}, (ag.get("said") or "").strip()
     marker = rf"Next: /goal Fix the verifier's defects on PR #{re.escape(str(mr.get('iid')))}\b"
     nxt_row = next((x for x in reversed(msg) if x.startswith("Next:")), "")
-    if not reply and re.match(marker, nxt_row) and not _asks_beyond(" ".join(x for x in msg if x != nxt_row)):
+    # a report names its defects in any words; a question or an imperative sentence asks you something
+    if not reply and re.match(marker, nxt_row) and not any("?" in x for x in msg) and not DIRECTIVE_RE.search(" ".join(msg)):
         # The ADE can retire the final reply before a sibling finishes verification, and keeps none for Codex.
         reply = nxt_row
     if (nxt.get("owner") != "agent" or nxt.get("step") != "verified" or ag.get("state") != "done"
@@ -3181,8 +3178,8 @@ def _completed_handoff(ws, visible):
 
 
 # a statement before a push question can still hand the user a decision
-DIRECTIVE_RE = re.compile(r"\b(?:choose|decide|decision|pick|select|prefer|please|whether|need (?:you|your)|before I|"
-                          r"once you|when you|wait(?:ing)? (?:for|on) (?:you|your))\b", re.I)
+DIRECTIVE_RE = re.compile(r"(?:^|[.!:;]\s+)(?:please|choose|pick|select|decide|confirm)\b|"  # an imperative sentence
+                          r"\b(?:decide|decision|whether|need (?:you|your)|wait(?:ing)? (?:for|on) (?:you|your))\b", re.I)
 PUSH_ASK_RE = re.compile(r"(?P<lead>.*[.!:]\s+)?(?:Waiting for confirmation to proceed with the rebased history\.|"
                          r"(?:Should I|May I|Can I|Do you want me to|Would you like me to) push"
                          r"(?: (?:it|this|these commits|the commits|the changes|the branch|the rebased branch))?(?: now)?\?)", re.I | re.S)
@@ -3192,8 +3189,8 @@ def push_only(question, said=""):
     """The question, and the reply it ends, ask nothing but push approval (Full send gives that)."""
     question = re.sub(r"\n\s*Next: none$", "", (question or "").strip()).strip()
     ask = PUSH_ASK_RE.fullmatch(question)
-    rest = (said or "").removesuffix(question) + " " + (ask["lead"] or "" if ask else "")
-    return bool(ask) and not REPLY_ASKS_RE.search(rest) and not DIRECTIVE_RE.search(rest)
+    rest = [(said or "").removesuffix(question).strip(), (ask["lead"] or "").strip() if ask else ""]
+    return bool(ask) and not any(REPLY_ASKS_RE.search(x) or DIRECTIVE_RE.search(x) for x in rest)
 
 
 def _full_send_push_question(ws, question):
@@ -4117,6 +4114,7 @@ def workspace_row(w, branch, forge, project, backfills):
         "pinned": w.get("isPinned"), "linked_mr": linked,
         "agent": {"state": ag.get("state", "none"), "type": canonical_agent(ag.get("agentType")),
                   **({"model": ag["model"]} if isinstance(ag.get("model"), str) and ag["model"] else {}),
+                  **({"menu_h": ag["menu_h"]} if ag.get("menu_h") else {}),  # the live view tells an answered menu by it
                   # any outside agent, even behind our own (an auto-merge must not land under it)
                   **({"external": True, "since": ext.get("stateStartedAt"), "ext_type": canonical_agent(ext.get("agentType"))}
                      if (ext := next((a for a in w.get("agents") or [] if a.get("external")), None)) else {}),

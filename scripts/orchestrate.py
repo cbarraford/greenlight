@@ -402,9 +402,10 @@ def open_question(r):
     return "" if not q or greenlight.push_only(q) else q
 
 
-def _lost_question(r):
-    """A question whose session ended unanswered goes to the next worker, whatever its turn is for."""
-    if (r.get("agent") or {}).get("state") not in (None, "", "none") or not (q := (greenlight.asked().get(r.get("id")) or {}).get("q")):
+def _lost_question(r, any_state=False):
+    """A question whose session ended unanswered goes to the next worker, whatever its turn is for.
+    any_state: a new worker beside a finished one (a Center launch opens a new tab)."""
+    if (not any_state and (r.get("agent") or {}).get("state") not in (None, "", "none")) or not (q := (greenlight.asked().get(r.get("id")) or {}).get("q")):
         return ""
     if fullsend.is_member(r) and not open_question(r):
         return ""  # Full send answered that one: publishing is the authorized move
