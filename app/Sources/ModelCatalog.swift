@@ -708,8 +708,8 @@ func usageCapsModel(_ usage: [[String: Any]]?, harness: String, model: String?, 
         let note = entry["note"] as? String ?? ""
         let fresh = ((entry["at"] as? NSNumber)?.doubleValue).map { (now - $0) < 900 } ?? false
         for w in entry["pools"] as? [[String: Any]] ?? entry["windows"] as? [[String: Any]] ?? [] {
-            // a pool's `family` ("Claude + GPT") names the models its scope counts; usage.view leaves the scope text out
-            let scope = (w["scope"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? w["family"] as? String ?? note
+            // a pool's `family` ("Claude + GPT") names the models its scope counts (usage.view leaves the scope text out)
+            let scope = w["family"] as? String ?? note
             guard let pct = (w["pct"] as? NSNumber)?.doubleValue, pct >= 99.5,
                   usageWindowApplies(harness, label: w["label"] as? String ?? "", note: scope, model: model) else { continue }
             if let resets = (w["resets"] as? NSNumber)?.doubleValue { if resets > now { return true } } else if fresh { return true }
