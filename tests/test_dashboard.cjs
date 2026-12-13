@@ -107,6 +107,31 @@ test("failed CI: a passive reply during a newer live failure isn't recorded as a
   assert.deepEqual(await posts(page, "run"), []);
 });
 
+test("failed CI: passive replies under a newer live failure don't make the open card ask again", async page => {
+  const snap = failedSnapshot(), puck = snap.pucks[0], url = "https://ci.example/next";
+  puck.advice = null;  // no rule for this step: the card's recommendation waits on the suggestion
+  await page.evaluate(s => mc.update(s), snap);
+  await page.click(".cell[data-name='plan-a']");
+  const req = (await posts(page, "page")).at(-1).req;
+  await page.evaluate(({req, puck, url}) => {
+    mc.page({name:puck.name, req, facts:{history:[], puck, mr_live:{pipeline:"failed", pipeline_url:url, jobs:[{status:"failed"}]}}});
+  }, {req, puck, url});
+  await page.click("#bar .back");
+  await page.hover(".cell[data-name='plan-a']");
+  await page.waitForSelector("#hcard[data-name='plan-a']");
+  const replies = await page.evaluate(() => {
+    const asks = () => window.__posts.filter(m => m.cmd === "suggest").length, before = asks(), card = document.getElementById("hcard");
+    for (let i = 0; i < 3; i++) mc.suggest({name:"plan-a", key:"ci", label:"Fix lint", prompt:"Old fix."}, "");  // the queue's or another window's asks
+    return {before, after: asks(), open: card.isConnected};
+  });
+  assert.ok(replies.open, "the card stayed open through the replies");
+  assert.equal(replies.after, replies.before, "a superseded pipeline's replies never re-ask Chief");
+  assert.deepEqual(await posts(page, "run"), []);
+  puck.mr.pipeline_url = url;  // the board catches up: asks again once
+  await page.evaluate(s => mc.update(s), snap);
+  assert.equal((await posts(page, "suggest")).length, replies.after + 1);
+});
+
 test("failed CI: hover recovers a timed-out agent recheck after Back", async page => {
   const snap = failedSnapshot(), {req} = await retryFromPage(page, snap), puck = snap.pucks[0];
   await page.evaluate(({req, puck}) => {

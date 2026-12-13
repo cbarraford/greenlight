@@ -5278,7 +5278,8 @@ function hoverCard(p, tab = "overview"){
 function recEl(p){
   if (p.advice === "" || p.advice === undefined) return null;
   const s0 = ui.sug[p.name] || {}, sg = s0.sig === skey(p) && !s0.stale ? s0 : {}, say = p.advice || sg.advice;  // an older step's advice is stale
-  if (!say && !sg.prompt && !sg.error) suggestCon(p.name);  // normally written ahead with the next step
+  // normally written ahead with the next step; a replaced pipeline waits for the board, as nextBtn does, or each passive reply re-asks
+  if (!say && !sg.prompt && !sg.error && !(fixCI(p) && supersededCI(p))) suggestCon(p.name);
   if (!say && (sg.prompt || sg.error)) return null;  // the model had nothing to add: the next-step button stands
   return h("div", {class: "rec" + (say ? "" : " wait"), role: "note"}, h("span", {class: "hk"}, "Recommended"), say || "Working one out…");
 }
