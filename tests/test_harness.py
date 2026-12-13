@@ -1084,6 +1084,8 @@ else:
     def review(agents):
         return bughunt.run_agent_with_fallback(prompt, repo, agents=agents, mode="review", add_dirs=[repo])
 
+    for name in ("gemini", "opencode", "pi"):  # no tool-free controls: still refused
+        assert harness.ask(prompt, name, cwd=repo, fallbacks=[]) == ""
     for name in ("codex", "agy"):
         scratch = harness.ask(prompt, name, cwd=repo, fallbacks=[])
         assert Path(scratch.strip()).name.startswith("greenlight-llm-") and not Path(scratch.strip()).exists(), name
