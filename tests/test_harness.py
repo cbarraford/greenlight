@@ -971,7 +971,7 @@ def test_restricted_argv_rejects_extra_inputs_and_unsupported_runners(harness_en
         for policy in ({"tools": False}, {"review": True}):
             if name in ("codex", "agy") and policy == {"tools": False}:  # tool-free text has controls; prompt-only review doesn't
                 cmd = harness.argv(name, "untrusted", **policy)[0]
-                assert not {"--dangerously-bypass-approvals-and-sandbox", "--dangerously-skip-permissions"} & set(cmd), cmd
+                assert not set(harness.H["codex"]["bypass"] + harness.H["agy"]["bypass"]) & set(cmd), cmd
                 continue
             with pytest.raises(ValueError, match="cannot enforce"):
                 harness.argv(name, "untrusted", **policy)
@@ -1102,6 +1102,7 @@ else:
     assert harness.ask(prompt, "claude", fallbacks=["agy"]) == ""
     assert review(["claude", "codex"])[1:] == (1, "claude")
     harness.record_limit("claude", "You've hit your weekly usage limit")
+    assert harness.ask(prompt, "claude", fallbacks=["gemini"]) == ""  # a fallback without tool-free controls: still nothing
     assert Path(harness.ask(prompt, "claude", fallbacks=["agy"]).strip()).name.startswith("greenlight-llm-")  # agy, tool-free
     assert review(["claude", "codex"])[1:] == (127, "none")
     assert not marker.exists()
@@ -1207,7 +1208,9 @@ def test_sec3_toolless_gemini_skip_trust_and_isolated_cwd(harness_env, tmp_path,
     for name in ("gemini", "opencode", "pi"):
         assert harness.ask("hi", model=name, cwd=repo, fallbacks=[]) == ""
         assert seen == []
-    for name in ("claude", "codex", "agy"):
+    assert harness.ask("hi", model="claude", cwd=repo, fallbacks=[]) == "ok"
+    assert seen == ["claude"]
+    for name in ("codex", "agy"):  # tool-free text now has real controls for these too
         assert harness.ask("hi", model=name, cwd=repo, fallbacks=[]) == "ok"
     assert seen == ["claude", "codex", "agy"]
 
