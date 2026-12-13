@@ -237,11 +237,13 @@ def test_models_lists_every_installed_harness(harness_env, gl_home, monkeypatch)
         return harness.subprocess.CompletedProcess(cmd, 0, stdout=agy_out, stderr="")
     monkeypatch.setattr(harness.subprocess, "run", run)
     ms = {m["id"]: m for m in harness.models()}
-    assert ms["claude-opus-5-5"]["harness"] == "claude" and ms["gpt-6-luna"] == {"id": "gpt-6-luna", "name": "GPT-6-Luna", "harness": "codex", "source": "cached"}
+    sources = {i: m.pop("source") for i, m in ms.items()}  # every row names where it came from (KeyError otherwise)
+    assert sources["gpt-6-luna"] == "cached" and sources["agy:claude-opus-5-5-high"] == sources["agy"] == "live"
+    assert ms["claude-opus-5-5"]["harness"] == "claude" and ms["gpt-6-luna"] == {"id": "gpt-6-luna", "name": "GPT-6-Luna", "harness": "codex"}
     assert "secret" not in ms and "codex:secret" not in ms and ms["codex:astra-9"]["harness"] == "codex" and "codex" in ms
     assert ms["gemini-4-neon-low"]["name"] == "Gemini 4 Neon (Low)"
-    assert ms["agy:claude-opus-5-5-high"] == {"id": "agy:claude-opus-5-5-high", "name": "Claude Opus 5.5 (High) · agy", "harness": "agy", "source": "live"}
-    assert ms["agy"] == {"id": "agy", "name": "Antigravity default", "harness": "agy", "source": "live"}
+    assert ms["agy:claude-opus-5-5-high"] == {"id": "agy:claude-opus-5-5-high", "name": "Claude Opus 5.5 (High) · agy", "harness": "agy"}
+    assert ms["agy"] == {"id": "agy", "name": "Antigravity default", "harness": "agy"}
     assert "opencode" not in ms and all(harness.route(i)[0] == m["harness"] for i, m in ms.items())
     harness.models()
     assert len(calls) == 1  # agy's list is cached for a day
