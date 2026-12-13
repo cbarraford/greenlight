@@ -307,6 +307,7 @@ def test_basement_launch_and_ade_dispatch_pass_model(gl_home, tmp_path, monkeypa
     b = mock.Mock(launch=lambda *a, **k: calls.append((a, k)) or {})
     ade.dispatch(b, "agent", "launch", "--worktree", "id:/w", "--agent", "claude", "--prompt", "go", "--model", "opus")
     ade.dispatch(b, "agent", "launch", "--worktree", "id:/w", "--agent", "codex", "--prompt", "go")
+    assert calls == [(("/w", "claude", "go"), {"model": "opus"}), (("/w", "codex", "go"), {})]
     ade.dispatch(b, "agent", "launch", "--worktree", "id:/w", "--agent", "claude", "--subscription", "b")
     assert calls == [(("/w", "claude", "go"), {"model": "opus"}), (("/w", "codex", "go"), {}),
                      (("/w", "claude", ""), {"subscription": "b"})]
