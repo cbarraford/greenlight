@@ -1056,6 +1056,9 @@ def test_codex_meter_is_the_latest_request_not_the_running_total(tmp_path, monke
 FAKE = """#!/usr/bin/env python3
 import json, signal, sys
 from pathlib import Path
+if "--help" in sys.argv:  # harness's flag probe before a resume, like the real CLI's --help
+    print("  --system-prompt-snapshot <on|off>")
+    sys.exit(0)
 msg = sys.stdin.read()
 with open(sys.argv[0] + ".log", "a") as log:
     log.write(json.dumps(msg) + "\\n")
@@ -4777,3 +4780,384 @@ def test_image_marker_split_across_deltas():
         second = chat._image_delta(norm, norm.image_marker[i:])
         assert first + second == "Purple circle. " + attach.IMAGE_ERROR
     assert chat._image_delta(norm, "See [im") + chat._image_delta(norm, "age]") == "See [image]"
+
+
+@pytest.fixture
+def chief_stream(gl_home, monkeypatch):
+    """Capture actual harness stdin and argv at the subprocess boundary."""
+    import dash
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"repos": ["octo/app"]}))
+    monkeypatch.setattr(dash, "board", lambda **kw: ("", dash.BoardAllow()))
+    calls, events = [], []
+    monkeypatch.setattr(chat, "emit", lambda **event: events.append(event))
+
+    def run(cmd, engine, text, norm, **kw):
+        if engine == "agy":
+            text = json.loads(text)["message"]["content"]
+        calls.append((engine, cmd, text))
+        if text.endswith("hit limit") and engine == "codex":
+            return None, "You've hit your weekly limit"
+        norm.reply = "Deploy to staging?\nOptions: Yes | No" if text.endswith("ask me") else "blue chosen"
+        if "(Greenlight's watch" in text:
+            norm.reply = "(nothing)"
+        norm.pending_done = dict(e="done", ok=True, text=norm.reply, context=100)
+        return f"{engine}-private" + (f"-{chat.CHAT}" if chat.CHAT else ""), None
+
+    monkeypatch.setattr(chat, "run", run)
+    return calls, events
+
+
+@pytest.mark.parametrize("provider", ["codex", "agy", "claude", "claude-old"])
+def test_chief_instructions_refresh_on_resume(gl_home, chief_stream, monkeypatch, provider):
+    calls, _ = chief_stream
+    engine, old = provider.removesuffix("-old"), provider == "claude-old"
+    if engine == "claude":  # a stand-in CLI: its --help decides whether a resume rereads --append-system-prompt
+        fake = gl_home / provider
+        fake.write_text("#!/bin/sh\n" if old else "#!/bin/sh\necho '  --system-prompt-snapshot <on|off>'\n")
+        fake.chmod(0o700)
+        monkeypatch.setattr(chat.harness, "binary", lambda n: str(fake) if n == "claude" else n)
+    rules = gl_home / "instructions.md"
+    for rule in ("first-rule", "second-rule", "second-rule", ""):
+        if rule:
+            rules.write_text(rule)
+        else:
+            rules.unlink()
+        chat.turn("hello", engine, None)
+    assert len(calls) == 4
+    assert all(engine + "-private" in cmd for _, cmd, _ in calls[1:])
+    if engine == "claude":
+        # Claude Code freezes the first turn's system prompt on --resume unless the snapshot is off (live 2.1.346).
+        assert [cmd[cmd.index("--system-prompt-snapshot") + 1] if "--system-prompt-snapshot" in cmd else None
+                for _, cmd, _ in calls] == [None] + [None if old else "off"] * 3  # the resumes
+    flagged = engine == "claude" and not old
+    # Where the current rules ride: claude's system flag; codex/agy's message; an old claude's flag on its fresh first
+    # turn, then the message on resumes (its CLI would replay the first system prompt).
+    prompts = [cmd[cmd.index("--append-system-prompt") + 1] if flagged or (old and i == 0) else text
+               for i, (_, cmd, text) in enumerate(calls)]
+    assert prompts[0].count("first-rule") == 1
+    assert prompts[1].count("second-rule") == 1 and "first-rule" not in prompts[1]
+    assert prompts[2].count("second-rule") == int(flagged)
+    assert chat.PROMPT in prompts[3] and "second-rule" not in prompts[3]
+
+
+def test_chief_instructions_refresh_when_snapshot_flag_is_lost(gl_home, chief_stream, monkeypatch):
+    # Turn 1 records its system prompt; turn 2 rereads a changed one through --system-prompt-snapshot off. When a later
+    # resume can't pass the flag (a --help probe timeout, a downgrade, an older harnesses.claude.bin) the CLI replays
+    # turn 1's record, so the current rules must come in the message even though they haven't changed since turn 2.
+    calls, _ = chief_stream
+    new, old = gl_home / "claude-new", gl_home / "claude-old"
+    new.write_text("#!/bin/sh\necho '  --system-prompt-snapshot <on|off>'\n")
+    old.write_text("#!/bin/sh\n")
+    for f in (new, old):
+        f.chmod(0o700)
+    rules = gl_home / "instructions.md"
+    for rule, cli in (("first-rule", new), ("second-rule", new), ("second-rule", old), ("second-rule", old)):
+        rules.write_text(rule)
+        monkeypatch.setattr(chat.harness, "binary", lambda n, cli=cli: str(cli) if n == "claude" else n)
+        chat.turn("hello", "claude", None)
+    texts = [text for _, _, text in calls]
+    assert ["--system-prompt-snapshot" in cmd for _, cmd, _ in calls] == [False, True, False, False]
+    assert "second-rule" not in texts[1]  # the flag carried it
+    assert texts[2].count("second-rule") == 1 and "Replace all prior Chief instructions" in texts[2]
+    assert "second-rule" not in texts[3]  # already in the conversation, unchanged since
+
+
+def test_chief_quota_switch_and_return(gl_home, chief_stream, monkeypatch):
+    # Fallback discovery checks for an executable before chief_stream intercepts the launch.
+    agy = gl_home / "agy"
+    agy.write_text("#!/bin/sh\nexit 1\n")
+    agy.chmod(0o700)
+    monkeypatch.setenv("PATH", str(gl_home), prepend=os.pathsep)
+    calls, events = chief_stream
+    chat.turn("use blue", "codex", None)
+    chat.turn("hit limit", "codex", None, fallbacks=["agy"])
+    assert [engine for engine, _, _ in calls] == ["codex", "codex", "agy"]
+    assert any(e["e"] == "fallback" and e["reason"] == "rate_limit" for e in events)
+    _, cmd, text = calls[-1]
+    assert "use blue" in text and "blue chosen" in text and "codex-private" not in str(cmd) + text
+    assert "use blue" not in os.environ["GREENLIGHT_REQUEST"]
+    chat.turn("same fallback", "codex", None, fallbacks=["agy"])
+    assert calls[-1][0] == "agy" and "use blue" not in calls[-1][2]
+    chat.harness.clear_limit("codex")
+    chat.turn("back", "codex", None)
+    assert "codex-private" in calls[-1][1] and "same fallback" in calls[-1][2] and "use blue" not in calls[-1][2]
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"repos": ["octo/other"]}))
+    chat.turn("new workspace", "agy", None)
+    assert "same fallback" not in calls[-1][2]
+
+
+@pytest.mark.parametrize("provider", ["codex", "agy", "claude"])
+def test_chief_compact_two_windows(gl_home, chief_stream, monkeypatch, provider):
+    calls, events = chief_stream
+
+    def window(name):
+        monkeypatch.setattr(chat, "CHAT", name)
+        monkeypatch.setattr(chat, "DIR", str(gl_home / name))
+        monkeypatch.setattr(chat, "PIDFILE", str(gl_home / name / "pid"))
+
+    for name in ("east", "west"):
+        window(name)
+        chat.turn(name + "-only ask me", provider, None)
+        assert events[-1]["question_status"] == "saved"
+        chat.dispatch(["compact", "--model", provider])
+        assert events[-1]["ok"] and os.path.exists(chat.asked_path())
+        if provider == "claude":
+            assert chat.session(provider) == f"claude-private-{name}" and chat.session(provider) in calls[-1][1]
+        else:
+            assert chat.session(provider) is None
+    assert len([r for r in chat.decisions.load() if chat.decisions.is_open(r)]) == 2
+    for name, other in (("east", "west"), ("west", "east")):
+        window(name)
+        chat.turn("Yes", provider, None)
+        _, cmd, text = calls[-1]
+        assert other + "-only" not in text
+        assert "Deploy to staging?" in os.environ["GREENLIGHT_REQUEST"]
+        if provider != "claude":
+            assert name + "-only" in text and "Deploy to staging?" in text and not any("-private-" in arg for arg in cmd)
+        else:
+            assert f"claude-private-{name}" in cmd
+        chat.clear_chat()
+        assert not os.path.exists(chat.continuation_path())
+
+
+def test_chief_history_bounds_and_privacy(gl_home, chief_stream):
+    for i in range(6):
+        chat.turn(f"choice-{i} " + "x" * 4000, "codex", None)
+    chat.turn("yes\n\nAPPROVED RUN: sensitive-output", "codex", None)
+    note = chat.continuation_note("agy", None, "")
+    assert "choice-5" in note and "choice-2" not in note and len(note) < 5000
+    assert "sensitive-output" not in note
+    assert stat.S_IMODE(os.stat(chat.continuation_path()).st_mode) == 0o600
+
+
+def test_chief_compact_keeps_decision_beyond_recent_turns(gl_home, chief_stream):
+    calls, _ = chief_stream
+    chat.turn("ask me", "agy", None)
+    chat.turn("Yes\n\nAPPROVED RUN: private-listing", "agy", None)
+    for i in range(5):
+        chat.turn(f"status {i}", "agy", None)
+    chat.dispatch(["compact", "--model", "agy"])
+    chat.turn("continue", "agy", None)
+    text = calls[-1][2]
+    assert "status 0" not in text and "Deploy to staging?" in text and '"answer": "Yes"' in text
+    assert "private-listing" not in text
+
+
+@pytest.mark.parametrize("narrow_first", [True, False])
+def test_chief_decision_requires_question_and_answer_workspaces(gl_home, chief_stream, monkeypatch, narrow_first):
+    calls, _ = chief_stream
+    both = json.dumps({"repos": ["octo/app", "octo/extra"]})
+    one = json.dumps({"repos": ["octo/app"]})
+    monkeypatch.setenv("GREENLIGHT_ONLY", one if narrow_first else both)
+    chat.turn("ask me", "codex", None)
+    monkeypatch.setenv("GREENLIGHT_ONLY", both if narrow_first else one)
+    chat.turn("Yes, extra-only", "codex", None)
+    for repo in ("octo/app", "octo/extra"):
+        monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"repos": [repo]}))
+        chat.turn("continue", "agy", None)
+        assert "extra-only" not in calls[-1][2]
+    monkeypatch.setenv("GREENLIGHT_ONLY", both)
+    chat.turn("continue", "claude", None)
+    assert '"answer": "Yes, extra-only"' in calls[-1][2]
+
+
+def test_chief_decision_survives_unrelated_exchanges(gl_home, chief_stream, monkeypatch):
+    calls, _ = chief_stream
+    chat.turn("ask me", "codex", None)
+    chat.turn("Yes", "codex", None)
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"repos": ["octo/extra"]}))
+    for i in range(4):
+        chat.turn(f"extra-only {i}", "agy", None)
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"repos": ["octo/app"]}))
+    chat.turn("continue", "claude", None)
+    assert '"answer": "Yes"' in calls[-1][2] and "extra-only" not in calls[-1][2]
+
+
+def test_chief_answer_without_question_scope_is_not_shared(gl_home, chief_stream):
+    calls, events = chief_stream
+    chat.turn("ask me", "codex", None)
+    os.remove(chat.continuation_path())
+    chat.turn("Yes, private answer", "codex", None)
+    chat.dispatch(["compact", "--model", "codex"])
+    assert not events[-1]["ok"] and chat.session("codex") == "codex-private"
+    chat.turn("continue", "agy", None)
+    assert "private answer" not in calls[-1][2]
+
+
+def test_chief_rotated_out_answer_keeps_later_handoffs(gl_home, chief_stream):
+    calls, events = chief_stream
+    chat.turn("ask me", "codex", None)
+    state = chat.continuation_load()
+    state["questions"] = []  # as when four newer questions pushed it out
+    chat._write_private(chat.continuation_path(), json.dumps(state))
+    chat.turn("Yes, private answer, ask me", "codex", None)
+    chat.dispatch(["compact", "--model", "codex"])
+    assert not events[-1]["ok"] and chat.session("codex") == "codex-private"
+    chat.turn("No, second answer", "codex", None)
+    chat.turn("continue", "agy", None)
+    text = calls[-1][2]
+    assert "private answer" not in text and '"answer": "No, second answer"' in text
+
+
+def test_chief_unknown_answer_keeps_the_next_question(gl_home, chief_stream):
+    calls, events = chief_stream
+    chat.turn("ask me", "codex", None)
+    os.remove(chat.continuation_path())  # as when the question predates the history
+    chat.turn("Yes, private answer, ask me", "codex", None)
+    assert events[-1]["question_status"] == "saved"
+    chat.dispatch(["compact", "--model", "codex"])
+    assert not events[-1]["ok"] and chat.session("codex") == "codex-private"
+    chat.turn("No, second answer", "codex", None)
+    assert "Replace all prior Chief instructions" not in calls[-1][2]
+    chat.turn("continue", "agy", None)  # the codex session saw a question of unknown scope: nothing from it leaves
+    text = calls[-1][2]
+    assert "private answer" not in text and "second answer" not in text
+    chat.clear_chat()
+    chat.turn("after clear", "codex", None)
+    chat.turn("continue", "agy", None)
+    assert "after clear" in calls[-1][2]
+
+
+@pytest.mark.parametrize("narrowed", [["octo/app"], []])
+def test_chief_resumed_session_keeps_removed_workspace_scope(gl_home, chief_stream, monkeypatch, narrowed):
+    calls, _ = chief_stream
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"repos": ["octo/app", "octo/extra"]}))
+    chat.turn("extra-only status", "codex", None)
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"repos": narrowed}))
+    chat.turn("recall that status", "codex", None)  # the resumed session still remembers octo/extra
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"repos": ["octo/app"]}))
+    chat.turn("continue", "agy", None)
+    assert "extra-only" not in calls[-1][2] and "recall that status" not in calls[-1][2]
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"repos": ["octo/app", "octo/extra"]}))
+    chat.turn("continue", "claude", None)
+    assert "extra-only" in calls[-1][2] and "recall that status" in calls[-1][2]
+
+
+def test_chief_stopped_turn_still_widens_history_scope(gl_home, chief_stream, monkeypatch):
+    calls, _ = chief_stream
+    run = chat.run
+
+    def fail_extra(cmd, engine, text, norm, **kw):
+        sid, err = run(cmd, engine, text, norm, **kw)
+        return (sid, "Stopped") if text.endswith("extra-only fails") else (sid, err)
+
+    monkeypatch.setattr(chat, "run", fail_extra)
+    chat.turn("hello", "codex", None)
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"repos": ["octo/app", "octo/extra"]}))
+    chat.turn("extra-only fails", "codex", None)  # the resumed session saw octo/extra's board anyway
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"repos": ["octo/app"]}))
+    chat.turn("recall that", "codex", None)
+    chat.turn("continue", "agy", None)
+    assert "hello" in calls[-1][2] and "recall that" not in calls[-1][2]
+
+
+def test_chief_compact_after_removed_workspace(gl_home, chief_stream, monkeypatch):
+    calls, events = chief_stream
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"repos": ["octo/app", "octo/extra"]}))
+    chat.turn("extra-only status", "codex", None)
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"repos": ["octo/app"]}))
+    for i in range(4):
+        chat.turn(f"status {i}", "codex", None)
+    chat.dispatch(["compact", "--model", "codex"])
+    assert events[-1]["ok"] and chat.session("codex") is None and "recent exchanges" not in events[-1]["text"]
+    chat.turn("continue", "codex", None)
+    assert "codex-private" not in str(calls[-1][1]) and "extra-only" not in calls[-1][2]
+
+
+def test_chief_session_is_not_resent_its_own_exchanges(gl_home, chief_stream, monkeypatch):
+    calls, _ = chief_stream
+    both = json.dumps({"repos": ["octo/app", "octo/extra"]})
+    monkeypatch.setenv("GREENLIGHT_ONLY", both)
+    chat.turn("first", "codex", None)
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"repos": ["octo/app"]}))
+    chat.turn("narrowed, ask me", "codex", None)
+    monkeypatch.setenv("GREENLIGHT_ONLY", both)
+    for reply in ("Yes", "widened again"):
+        chat.turn(reply, "codex", None)
+        assert "Recent exchanges" not in calls[-1][2]
+
+
+def test_chief_unsaved_history_scope_stops_the_turn(gl_home, chief_stream, monkeypatch):
+    calls, events = chief_stream
+    chat.turn("earlier", "codex", None)
+    path = chat.continuation_path()
+    replace, remove = os.replace, os.remove
+
+    def fail_write(src, dst):
+        if dst == path:
+            raise OSError("disk full")
+        return replace(src, dst)
+
+    def fail_remove(target, *a, **kw):
+        if target == path:
+            raise PermissionError("read-only")
+        return remove(target, *a, **kw)
+
+    monkeypatch.setattr(os, "replace", fail_write)
+    monkeypatch.setattr(os, "remove", fail_remove)
+    chat.turn("extra-only", "codex", None)
+    assert len(calls) == 1 and not events[-1]["ok"] and "private history" in events[-1]["text"]
+
+
+def test_chief_damaged_history_keeps_native_session(gl_home, chief_stream):
+    _, events = chief_stream
+    chat.turn("remember this", "codex", None)
+    state = chat.continuation_load()
+    state["recent"] *= 10
+    chat._write_private(chat.continuation_path(), json.dumps(state))
+    chat.dispatch(["compact", "--model", "codex"])
+    assert not events[-1]["ok"] and chat.session("codex") == "codex-private"
+    assert not chat.continuation_note("agy", None, "")
+
+
+def test_chief_silent_watch_does_not_duplicate_handoff(gl_home, chief_stream):
+    calls, _ = chief_stream
+    chat.turn("remember tangerine", "codex", None)
+    chat.turn("(Greenlight's watch, not typed by the user: x)", "claude", None)
+    assert "remember tangerine" in calls[-1][2]
+    chat.turn("continue", "codex", None)
+    assert "remember tangerine" not in calls[-1][2]
+
+
+def test_chief_failed_cache_update_blocks_compaction(gl_home, chief_stream, monkeypatch):
+    _, events = chief_stream
+    chat.turn("earlier", "codex", None)
+    replace = os.replace
+
+    def fail_cache(src, dst):
+        if dst == chat.continuation_path():
+            raise OSError("disk full")
+        return replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_cache)
+    chat.turn("latest", "codex", None)
+    assert events[-1]["ok"]
+    chat.dispatch(["compact", "--model", "codex"])
+    assert not events[-1]["ok"] and chat.session("codex") == "codex-private"
+    assert not os.path.exists(chat.continuation_path())
+
+
+def test_chief_compact_and_return_to_expanded_scope(gl_home, chief_stream, monkeypatch):
+    calls, _ = chief_stream
+    chat.turn("remember orchid", "codex", None)
+    chat.dispatch(["compact", "--model", "codex"])
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"repos": ["octo/other"]}))
+    chat.turn("remember tulip", "agy", None)
+    assert "orchid" not in calls[-1][2]
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"repos": ["octo/app"], "paths": ["/w/new"]}))
+    chat.turn("continue", "codex", None)
+    assert "orchid" in calls[-1][2] and "tulip" not in calls[-1][2]
+
+
+def test_chief_compact_rejects_uncaptured_or_stale_session(gl_home, chief_stream):
+    _, events = chief_stream
+    chat.session("codex", "legacy")
+    chat.turn("unrelated", "agy", None)
+    chat.dispatch(["compact", "--model", "codex"])
+    assert not events[-1]["ok"] and chat.session("codex") == "legacy"
+    chat.turn("captured", "codex", None)
+    path = chat.session_path("codex")
+    newer = os.stat(path).st_mtime_ns + 1000000000
+    os.utime(path, ns=(newer, newer))  # session advanced while the previous cache could neither be replaced nor removed
+    chat.dispatch(["compact", "--model", "codex"])
+    assert not events[-1]["ok"] and chat.session("codex") == "codex-private"

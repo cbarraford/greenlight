@@ -161,7 +161,7 @@ State and config live in `$GREENLIGHT_HOME` (default `~/.greenlight`). `config.j
 |---|---|---|
 | `me` | asked from `glab`/`gh` once | your forge username |
 | `review_bot` | `null` | a bot the `review_bot` lifecycle step assigns; `null` skips the step |
-| `agents` | `["claude", "codex"]` | dispatch order; on a usage limit Greenlight moves to the next |
+| `agents` | `["claude", "codex", "agy"]` | dispatch order for Claude Code, Codex and Antigravity |
 | `bins` | `{}` | paths for CLIs the backend can't find on its PATH, e.g. `{"wt": "~/tools/wt"}`; it already looks in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.cargo/bin`, `/opt/local/bin`, Nix profiles, and `~/bin` |
 | `harnesses` | `{}` | per agent: `{"bypass": true}` for full access, `{"bin": "/path"}` |
 | `llm_harness` | `"claude"` | runs the dashboard's own LLM calls (page design, suggestions) |
@@ -301,10 +301,14 @@ When several sessions share a directory, check the conversation before continuin
 question has no reply card, answer in the terminal. For image tasks, choose a model that can
 interpret images and confirm it can describe the contents. Chief sends images only to these three.
 
-Chief sends the scoped board and a handoff on fallback. Keep key decisions in workspace notes
-because native conversation history stays with the original provider. After changing standing
-instructions, start a fresh Codex or Antigravity conversation to pick up the new text. Claude Code
-receives the instructions on each turn. Only Claude Code supports Chief's Compact action.
+Chief refreshes standing instructions when you resume a conversation. When you switch providers
+or quota fallback kicks in, Chief shares the scoped board and excerpts from up to four recent
+exchanges in the same window and workspace selection. After a workspace leaves the window, later
+exchanges stay with their provider until you add it back or Clear, which removes this local
+history. Keep key decisions in workspace notes because native conversation history stays with the
+original provider.
+Under **Context**, **Compact** uses Claude Code’s built-in summary. On other providers it starts
+a fresh session with those excerpts.
 
 Chief's Claude permission profile can turn supported denials into approval cards. On Codex and
 Antigravity, check the CLI permissions if a read fails without a card. Leave bypass off. A
@@ -321,6 +325,10 @@ local and SSH verification.
 - opencode, pi and Gemini CLI: dispatch, automations, the menubar chat, limit fallback, and Basement tmux launch/detection under native mode (`ade_basement.py` detects `claude`, `codex`, `agy`, `gemini`, `opencode`, and `pi`). The plain **Gemini CLI** entry runs that CLI's default model; `gemini-*` model IDs run through `agy`.
 - All six: Greenlight reads an agent's terminal (its last ~60 lines, `ade_common.agent_state`) as one of working, waiting for you, finished, stuck in a loop, rate limited, logged out or an unsent draft. Claude, Codex, agy and Gemini drafts are recognised (`ade_common.draft`); opencode and pi drafts read as empty.
 
+In Settings, the model selector shows where the selected catalog came from. Claude and Gemini CLI use bundled choices. Codex reads its local cache. Antigravity, OpenCode and Pi query their CLIs and cache the result for a day. A stale catalog stays selectable if refresh fails. Each harness also has a default that respects its configured model. Search appears for groups with more than 20 choices.
+
+The footer shows signed-in accounts in fallback order, followed by other installed accounts. Open a meter to see family limits and retained readings. A dash means the reading is unavailable or has reset. In All output, hover the token count for each transcript’s input and output. Input includes cache reads. Partial totals exclude missing readings, and an estimated cost appears only for complete usage with known Claude pricing.
+
 ### Restricted calls
 
 Background text generation (including suggestions, page design and System One CLI calls) runs without tools. Nightly patch review receives only the supplied prompt and diff. Both use a fresh directory and ignore `bypass`. Only Claude Code currently qualifies. It must support safe mode, strict MCP configuration, disabled commands, an empty tool list and explicit file read denial to prevent automatic `@file` expansion. Greenlight skips other CLIs, including Codex and Antigravity, even when selected as the primary. Without an eligible runner, generation returns no answer and review fails.
@@ -328,6 +336,8 @@ Background text generation (including suggestions, page design and System One CL
 ## Quota fallback
 
 Greenlight tries available models in order for Chief, automations, workspace launches, reviews, suggestions, and page design. It uses the cached usage windows and remembers quota errors across requests. A model-specific limit leaves other models eligible, while a subscription-wide limit pauses that account's candidates. The primary becomes eligible again when the window resets or the cooldown expires.
+
+Background dispatch, automations and nightly reviews skip missing CLIs and check local sign-in for Claude Code, Codex and Antigravity. Run `python3 scripts/bughunt_quality.py pick-reviewer claude --all` to see eligible lifecycle reviewers for a Claude-authored patch. Omit `--all` to pick a single [prompt-only nightly reviewer](#restricted-calls). It prints skips to stderr and lists the author’s harness last if configured. An empty list means no reviewer is available. For dispatch diagnostics, run `python3 scripts/diag.py tail --kind candidate_skip`.
 
 Set `agents` to the harnesses you want Greenlight to use. In `config.json`, `model_fallbacks` accepts an ordered list of model IDs, with optional `@effort`, for each workflow. For example:
 
@@ -373,7 +383,7 @@ Full send authorizes audited pushes to your PR branch even when the repository�
 This also applies to saved CI, conflict and review-thread fixes you launch from Center. Your saved prompts stay unchanged.
 Chief checks that the worktree is clean and the remote head is unchanged. A rewritten branch requires an explicit lease and
 a matching Greenlight rebase record or a Git reflog tracing the rebase back to the PR head. A target branch that moves
-forward gets a fresh audit. Missing evidence, a changed PR head, a failed audit, or a separate human decision still
+forward gets a fresh audit, up to two publishing agents for the same commit before Chief asks you. Missing evidence, a changed PR head, a failed audit, or a separate human decision still
 blocks publication. Withdrawing a workspace cancels its queued push authorization.
 
 If two agent launches leave the same step stuck on the same evidence, Chief pauses and asks once. **Dispatch again**

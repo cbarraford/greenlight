@@ -283,9 +283,12 @@ def filled_prompt(r, kind, vals=None):
 
 def _auto_gates(r, nxt, repo, on, full_send, autorun_config):
     goal = r.get("goal") or ""
+    says_stop = lambda text: any(rx.search(text) for rx in (greenlight.HOLD_RE, greenlight.PARKED_RE, greenlight.AUTOMATION_RE))  # noqa: E731
+    stop_words = says_stop(goal)
     intents = r.get("_intents") or {}
     held_or_parked = (
-        greenlight.HOLD_RE.search(goal) or greenlight.PARKED_RE.search(goal) or greenlight.AUTOMATION_RE.search(goal)
+        # full send fixes a PR titled "Hold the connection open": a title the goal copies in is a name, not a hold
+        (greenlight.publish_stop(r, r.get("mr") or {}) if full_send else stop_words)
         or intents.get("is_held") or intents.get("is_parked")
         or nxt.get("owner") == "parked" or "goal says hold" in (nxt.get("action") or "").lower()
     )
@@ -293,7 +296,8 @@ def _auto_gates(r, nxt, repo, on, full_send, autorun_config):
     if not held_or_parked and not r.get("_stale_forge"):
         # Display readers can share preferences for one refresh. Dispatch and membership checks read live state.
         config = _effective_autorun() if autorun_config is None else autorun_config
-        on_auto = {**config.get(repo, {}), **(FULL_SEND_AUTO if full_send else {})}
+        # but such a title still keeps Auto-run's own moves, like merge, off
+        on_auto = {**({} if stop_words else config.get(repo, {})), **(FULL_SEND_AUTO if full_send else {})}
     if not full_send and any(on[k] for k in FULL_SEND_AUTO if k in on_auto) and _in_full_send(r):
         on_auto = {k: g for k, g in on_auto.items() if k not in FULL_SEND_AUTO}  # the orchestrator drives a member's fixes: two drivers launched twice on one commit; merge and review stay Auto-run's
     return on_auto

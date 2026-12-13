@@ -1,12 +1,21 @@
 import Foundation
 
+enum ModelDiscovery {
+    case idle, loading, loaded, failed
+
+    func caption(source: String?) -> String? {
+        if let source { return "Catalog · \(source)" }
+        return self == .failed ? "Bundled · discovery unavailable" : nil
+    }
+}
+
 let models = [("Opus 5.5", "claude-opus-5-5"), ("Sonnet 5.5", "claude-sonnet-5-5"), ("Haiku 5.5", "claude-haiku-5-5"),
               ("Fable 5.1", "claude-fable-5-1"),
               ("Gemini 4 Neon · Low", "gemini-4-neon-low"), ("Gemini 4 Neon · Medium", "gemini-4-neon-medium"),
               ("Gemini 4 Neon · High", "gemini-4-neon-high"), ("Gemini 4 Neon · Extra high", "gemini-4-neon-xhigh"),
               ("Gemini 4 Argon · Medium", "gemini-4-argon-medium"), ("Gemini 4 Hydrogen · Medium", "gemini-4-hydrogen-medium"),
               ("Gemini 3.8 Flash · Medium", "gemini-3.8-flash-medium"),
-              ("Codex", "codex"), ("Antigravity", "agy"), ("OpenCode", "opencode"), ("Pi", "pi"), ("Gemini CLI", "gemini")]
+              ("Claude default", "claude"), ("Codex", "codex"), ("Antigravity", "agy"), ("OpenCode", "opencode"), ("Pi", "pi"), ("Gemini CLI", "gemini")]
 let knownHarnesses: Set<String> = ["claude", "codex", "agy", "opencode", "pi", "gemini"]
 let effortSuffixes = ["-low", "-medium", "-high", "-xhigh", "-max"]
 /// Which harness runs `model` (mirrors `harness.harness_of`): claude-*, gpt-*/codex-*/o<N>, gemini-*/gpt-oss-*, <harness>:<model>, or a harness name.
@@ -302,6 +311,13 @@ struct ModelGroup: Identifiable, Equatable, Sendable {
     var id: ModelManufacturer { manufacturer }
     let manufacturer: ModelManufacturer
     let choices: [ModelChoice]
+
+    func matching(_ query: String) -> [ModelChoice] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return q.isEmpty ? choices : choices.filter {
+            $0.name.localizedCaseInsensitiveContains(q) || $0.id.localizedCaseInsensitiveContains(q)
+        }
+    }
 }
 
 /// Groups raw `(name, id)` options into Manufacturer -> Model choices, collapsing baked-effort variants
@@ -318,7 +334,7 @@ func buildModelCatalog(from rawOptions: [(String, String)], current: String, whe
         let h = harnessOf(id)
         let mfg = ModelManufacturer.of(id)
         let (baseID, rawBaseName, baked) = splitBakedEffort(id: id, name: name)
-        let displayName = (mfg == .anthropic && rawBaseName.hasPrefix("Claude ")) ? String(rawBaseName.dropFirst(7)) : rawBaseName
+        let displayName = (id != "claude" && mfg == .anthropic && rawBaseName.hasPrefix("Claude ")) ? String(rawBaseName.dropFirst(7)) : rawBaseName
         if let baked {
             if grouped[baseID] == nil {
                 order.append(baseID)
@@ -483,7 +499,13 @@ func resolvedModelFallbacks(
     }
     let others = configuredHarnesses(in: rawOptions, where: keep).filter { $0 != primaryHarness }
     guard let saved else {
-        return others.compactMap { defaultFallbackChoice(for: $0, in: rawOptions, tier: tier) }
+        // Discovery can list several third-party providers. Keep the CLI's default until the user picks one.
+        return others.compactMap { h in
+            if ["opencode", "pi", "gemini"].contains(h), rawOptions.contains(where: { $0.1 == h }) {
+                return ModelFallback(harness: h, model: h, effort: "")
+            }
+            return defaultFallbackChoice(for: h, in: rawOptions, tier: tier)
+        }
     }
     var seen = Set<String>()
     var out = [ModelFallback]()
@@ -535,7 +557,7 @@ func cappedHarnessesFromUsage(_ usage: [[String: Any]]?, now: TimeInterval = Dat
     var capped = Set<String>()
     for entry in usage {
         guard let id = entry["id"] as? String, knownHarnesses.contains(id),
-              let windows = entry["windows"] as? [[String: Any]] else { continue }
+              let windows = (entry["pools"] ?? entry["windows"]) as? [[String: Any]] else { continue }
         let note = (entry["note"] as? String ?? "").lowercased()
         let at = (entry["at"] as? NSNumber)?.doubleValue
         let fresh = at.map { (now - $0) < 900 } ?? false
@@ -544,8 +566,10 @@ func cappedHarnessesFromUsage(_ usage: [[String: Any]]?, now: TimeInterval = Dat
             let low = (w["label"] as? String ?? "").trimmingCharacters(in: .whitespaces).lowercased()
             let tokens = Set(low.split { !$0.isLetter && !$0.isNumber }.map(String.init))
             let isShared = !tokens.isDisjoint(with: shared)
-            let scopedToSubset = id == "agy" && (!tokens.isDisjoint(with: familyWords)
-                || ((note.contains("claude") || note.contains("gpt")) && !note.contains("gemini")))
+            // A pool's family is authoritative: one that counts Gemini (agy's own quota) caps the harness.
+            let family = (w["family"] as? String)?.lowercased()
+            let scopedToSubset = id == "agy" && (family.map { !$0.contains("gemini") } ?? (!tokens.isDisjoint(with: familyWords)
+                || ((note.contains("claude") || note.contains("gpt")) && !note.contains("gemini"))))
             let applies = id == "codex" || id == "opencode" || (isShared && !scopedToSubset)
             guard applies else { continue }
             if let resets = (w["resets"] as? NSNumber)?.doubleValue {

@@ -209,6 +209,9 @@ def test_usage_rollup_and_auto_reply_and_execute(diag_env, monkeypatch):
     for x in ("claude", "codex"):
         (bin_ / x).chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_}:/usr/bin:/bin")
+    monkeypatch.setitem(auto.CONFIG, "agents", ["claude", "codex"])
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
     (diag_env / "automations.json").write_text(json.dumps({"t": {"schedule": "0 3 * * *", "prompt": "hi", "provider": "claude", "model": "opus"}}))
 
     auto.execute("t")

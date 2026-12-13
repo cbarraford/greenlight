@@ -209,6 +209,8 @@ with mock.patch.object(dash, "live_agents", return_value={}):
 _row = {"project": "octo/widgets", "name": "ws", "next": {"step": "ci_green"}}
 dash.settings("prompt-agent-set", "widgets/ci", json.dumps({"model": "codex:gpt-5.5", "effort": "low"}))
 _live = {"w1": ({"displayName": "ws", "worktreeId": "w1"}, {"state": "done"})}
+_signed_in = mock.patch.object(dash.harness, "unavailable", return_value=None)
+_signed_in.start()  # simulated launches, independent of local logins
 _launches = []
 def _fake_launch(*a):
     _launches.append(a)
@@ -348,6 +350,7 @@ with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.obje
     assert dash.run("ws", "", kind="threads", saved=True)["agent"] == "claude" and _launches[0][-4:] == ("--model", "claude-opus-5-5", "--effort", "high"), _launches
     assert dash.AUTO_HEAD in _launches[0][_launches[0].index("--prompt") + 1]
     assert "Don't push, post, resolve or retry" not in _launches[0][_launches[0].index("--prompt") + 1]
+_signed_in.stop()
 assert dash._attempt_step({"next": {"step": "review"}}, "review", True) == "review" and dash._attempt_step({"next": {"step": "threads"}}, "verify", True) is None
 assert "stack cascade" in dash._saved_prompt({**_vrow, "next": {"step": "no_conflicts", "cascade": "rebase"}}, "ws", "conflicts", "")[1]
 # --unattended: an automation's CI fix goes out under your Auto-run gate (orchestrate._fix_prompt), not "until I say so"
@@ -614,7 +617,7 @@ for _a in ("cmux", "herdr", "t3"):
 _last = (dash.greenlight.STATE / "last.json").read_text()
 (dash.greenlight.STATE / "last.json").write_text(json.dumps({"ts": 1, "rows": [{"path": "/r/a", "name": "r-a", "project": "r",
     "agent": {"state": "waiting"}, "next": {"step": "ci_green", "owner": "agent", "action": ""}, "life": {"stage_name": "Review", "sub_name": "Respond"},
-    "mr": {"ref": "!7", "state": "opened", "pipeline": "failed", "threads": 2, "rebase": True, "author": "x", "by": {"name": "x", "avatar": "u"}}}]}))
+    "mr": {"ref": "!7", "state": "opened", "pipeline": "failed", "pipeline_url": "https://ci/7", "threads": 2, "rebase": True, "author": "x", "by": {"name": "x", "avatar": "u"}}}]}))
 dash.ADES = ("orca", "cmux", "herdr", "t3")  # every ADE listed (as ades() does on Orca; pinned so a native default can't change it)
 _t = dash.trees()
 dash.ADES = None
@@ -625,6 +628,7 @@ assert all(t["flags"] == dash.harness.interactive("claude", None, cwd=t["path"])
 for _x in _t:
     _x.pop("flags")
 _mr = _t[-1].pop("mr")
+assert _mr["pipeline_url"] == "https://ci/7"
 assert [m["kind"] for m in _t[-1].pop("moves")] == ["ci"]  # its pipeline failed: Fix CI, though the MR isn't yours
 assert _mr["ref"] == "!7" and _mr["threads"] == 2 and _mr["rebase"] and "author" not in _mr and _mr["by"] == {"name": "x", "avatar": "u"}, _mr  # the card byline
 # the card's next step is cached under Center's key (dash.suggest_key, the same inputs as the puck's)

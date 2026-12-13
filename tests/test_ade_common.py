@@ -174,7 +174,7 @@ def test_codex_quota_notice_is_not_an_exhausted_limit():
     timer = "◦ Working (16m 53s • esc to interrupt) · 1 background terminal running"
     notice = "⚠ weekly limit: 25% left · resets at 11:00 PM on 18 Dec · /status"
     footer = ["› ", "GPT-6 medium · Context 41% used", "← for agents · ? for shortcuts"]
-    for msg in (notice, notice.replace("weekly", "5-hour").replace("25%", "1%")):
+    for msg in (notice, notice.replace("weekly", "5-hour").replace("25%", "1%"), notice.replace("25%", "only 4%")):
         assert not harness_limits.is_limit_error(msg)
         assert ade_common.screen_state([timer, msg, *footer])["state"] == "working"
         assert ade_common.screen_state(["• Done.", msg, *footer])["state"] == "finished"
@@ -182,6 +182,30 @@ def test_codex_quota_notice_is_not_an_exhausted_limit():
     for error in (notice.replace("25%", "0%"), "Weekly limit reached", "You've hit your usage limit"):
         assert harness_limits.is_limit_error(error)
         assert ade_common.screen_state([timer, notice, error, *footer])["state"] == "rate_limited"
+
+
+def test_codex_rows_cut_to_a_narrow_pane_keep_it_working():
+    # Codex 0.177.1 resized from 148 to 32 columns: it cuts rows, it doesn't wrap them
+    for timer, notice in (
+        ("◦ Waiting for background terminal (1m 09s • esc to interrupt) · 1 background te…", "⚠ 5h limit: 25% left"),
+        ("• Waiting for background terminal (1m 14s • esc to interrup…", "⚠ weekly limit: 25% left"),
+        ("◦ Waiting for background terminal (1m 1…", "⚠ weekly 25% left"),
+        ("◦ Waiting for background termin…", "⚠ weekly 25% left"),
+    ):
+        pane = [timer, "  └ sleep 100 && UV_PYTHON=3.12…", "", "              " + notice, "─" * 32, "› Ask Codex to do anything", "─" * 32,
+                "  gpt-5.1-codex default · /srv/w", "  ← for agents         ⚠ 2 · f2"]
+        assert ade_common.screen_state(pane)["state"] == "working"
+        assert ade_common.screen_state(["• Working (1m 19s • esc to inter…", *pane[2:]])["state"] == "working"
+        assert ade_common.screen_state([*pane[:2], "• Tests passed.", *pane[2:]])["state"] == "finished"
+        assert ade_common.screen_state([timer, *pane[2:]])["state"] == ("working" if "interrupt)" in timer else "finished")  # no command under it
+        assert ade_common.screen_state([*pane[:4], *CODEX_RUN])["state"] == "waiting_for_user"
+        assert ade_common.screen_state([*pane[:2], "⚠ weekly limit: 0% left", "Weekly limit reached", *pane[4:]])["state"] == "rate_limited"
+        for spent in ("⚠ weekly 0% left", "⚠ 5h limit: 0% left", "⚠ 5h limit: 0% left · resets at 11:00 PM",
+                      "⚠ 5h limit: only 0% left"):  # cut, none left
+            assert ade_common.screen_state([*pane[:2], "", "              " + spent, *pane[4:]])["state"] == "rate_limited", spent
+        heads_up = "⚠ Heads up, you have less than 5% of your weekly limit left. Run /status for a breakdown."
+        if "interrupt)" in timer:  # real panes print both notices under a running wait
+            assert ade_common.screen_state([*pane[:2], heads_up, "    ⚠ weekly limit: only 4% left · resets at 11:00 PM on 18 Dec · /status", *pane[4:]])["state"] == "working"
 
 
 def test_codex_hooks_menu_survives_wrapped_choice():
@@ -347,6 +371,26 @@ def test_codex_background_terminal_wait_keeps_the_pane_working():
             assert ask["agent"] == "codex" and ask["cmd"] == "make lint"
         else:
             assert ask is None
+
+
+def test_codex_background_terminal_wait_survives_a_narrow_pane():
+    timer = "◦ Waiting for background terminal (15m 23s • esc to interrupt) · 1 background terminal running"
+    command = "  └ uv run --no-project python scripts/tryout.py run --base origin/main --host mini --gates test-webkit --screenshots"
+
+    def wrap(width, *rows):  # as tmux reflows a pane: at the edge, mid-word, its trailing space dropped
+        return [row[i:i + width].rstrip() for row in rows for i in range(0, len(row), width)]
+
+    label = lambda rows: ade_common.screen_state(rows)["state"]
+    for width in range(48, 149):
+        for cmd in ("  └ make test-ui", command):
+            rows = wrap(width, timer, cmd, "  └ Tip: Use /mcp")
+            assert label([*rows, "› "]) == "working", (width, rows)
+            assert label([*rows, "• Tests passed.", "› "]) == "finished", (width, rows)
+            assert label([*rows, *CODEX_RUN]) == "waiting_for_user", (width, rows)
+    assert label([timer, "  └ uv run a very long command", "    --with its wrapped rest", "› "]) == "working"  # Codex's own wrap
+    assert label([*wrap(80, timer), "Tests passed.", "› "]) == "finished"  # not the timer's text
+    assert label([timer, "  └ make test-ui", "Tests passed.", "› "]) == "finished"  # the command's row had room left
+    assert label([*wrap(80, timer.replace("◦ Waiting", "Waiting")), "› "]) == "finished"  # a reply quoting it
 
 
 def test_basement_listing_carries_the_prompt():

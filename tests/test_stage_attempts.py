@@ -160,7 +160,7 @@ def test_moves_enriches_prompt_and_suppresses_auto_when_stuck(gl_home: Path, mon
     assert "auto" not in mvs[0], "auto-run must not loop on a stuck stage"
 
 
-def test_unified_center_basement_and_orchestrate_sharing(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_unified_center_basement_and_orchestrate_sharing(signed_in_agents, gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     r = _row(sha="sha1")
     (gl_home / "last.json").write_text(json.dumps({"ts": 1000, "rows": [r]}))
 

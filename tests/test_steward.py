@@ -21,6 +21,9 @@ import greenlight  # noqa: E402
 import orchestrate  # noqa: E402
 import ws_state  # noqa: E402
 
+# Steward's repair tests simulate launches, so this machine's agent installs and logins must not decide them.
+pytestmark = pytest.mark.usefixtures("signed_in_agents")
+
 
 def _make_row(
     iid: int,

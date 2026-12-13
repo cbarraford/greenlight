@@ -1179,6 +1179,39 @@ def test_ci_busy_desktop_timeout_is_retryable(isolated_env, tmp_path, monkeypatc
     assert ci_intel.classify("macos-swift (native-ui)", log)["infra"] == "runner"
 
 
+def test_ci_queues_ahead_of_tryouts_for_the_desktop(isolated_env, tmp_path):
+    """A CI job that arrives after a waiting tryout still gets the desktop next; the holder is never cut off."""
+    from concurrent.futures import ThreadPoolExecutor
+    _, _, tryout, *_ = isolated_env
+    folder = tmp_path / "locks/gui"
+    order: list[str] = []
+
+    def enter(label, first=False):
+        with tryout.acquire_slot(folder, wait_secs=10, label=label, first=first):
+            order.append(label)
+
+    def queued(n):
+        deadline = time.monotonic() + 5
+        while len(tryout.gui_waiters(folder)) < n:
+            assert time.monotonic() < deadline, "waiter never queued"
+            time.sleep(0.02)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        with tryout.acquire_slot(folder, label="holder"):
+            futs = [pool.submit(enter, "tryout-1")]
+            queued(1)
+            futs.append(pool.submit(enter, "ci", True))
+            queued(2)
+            futs.append(pool.submit(enter, "tryout-2"))
+            queued(3)
+            assert [w["label"] for w in tryout.gui_waiters(folder)] == ["ci", "tryout-1", "tryout-2"]
+            assert [w["position"] for w in tryout.gui_waiters(folder)] == [1, 2, 3]
+            order.append("holder")
+        for f in futs:
+            f.result()
+    assert order == ["holder", "ci", "tryout-1", "tryout-2"]
+
+
 def test_tryout_gui_queue_keeps_explicit_limits(isolated_env, tmp_path):
     _, _, tryout, *_ = isolated_env
 
@@ -1209,6 +1242,23 @@ def test_mixed_pool_default_waits(isolated_env, tmp_path, monkeypatch, split):
         tryout.exec_local(tmp_path, tmp_path / "out", ["typecheck", "test-ui"], "swift",
                           tmp_path / "locks", min_free_gb=0, split_pools=split)
     assert [call.kwargs["wait_secs"] for call in acquire.call_args_list] == [600, 1800]
+
+
+def test_local_status_of_a_custom_root_shows_the_shared_desktop(isolated_env, tmp_path, monkeypatch):
+    _, _, tryout, *_ = isolated_env
+    monkeypatch.setenv("HOME", str(tmp_path))
+    gui, custom = tmp_path / ".greenlight-tryout/locks/gui", tmp_path / "custom"
+    probe = lambda root, pool, cap=1: tryout._probe_host_slot("local", str(root), pool, cap)["busy"]
+    assert not tryout.remote_status("local", str(custom))["busy"] and not probe(custom, "gui")
+    with tryout.acquire_slot(gui, label="holder"):
+        (gui / "wait-1.json").write_text(json.dumps({"pid": os.getpid(), "label": "next"}))
+        status = tryout.remote_status("local", str(custom))
+        assert status["busy"] and [s["label"] for s in status["pools"]["gui"]] == ["holder"]
+        assert [w["label"] for w in status["gui_queue"]] == ["next"]
+        assert probe(custom, "gui") and not probe(custom, "cpu")
+        assert not probe(custom, "gui", 2)  # one holder, however many roots are read
+        (gui / "wait-1.json").unlink()
+    assert not probe(custom, "gui")
 
 
 def test_ci_native_suites_share_one_tryout_gui_slot(isolated_env, tmp_path, monkeypatch):

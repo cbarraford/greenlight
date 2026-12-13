@@ -47,6 +47,9 @@ def held_row(r, reply, ag):
     return r if agent == r["agent"] else {**r, "agent": agent}
 
 
+NEXT_SCAN = "Waiting for the next scan"  # the prompt it stopped on is gone, and only a scan knows whose move it is now
+
+
 def state_of(r, blk=None):
     """(state, why) from greenlight's next step plus the live agent and what I'm blocking."""
     nxt, ag = r["next"], r["agent"]
@@ -65,6 +68,8 @@ def state_of(r, blk=None):
         return "done", "goal reached"  # merged, nothing left: the shelf, not a hex, even while an agent finishes its turn (cleanup waits on it)
     if ag["state"] == "working" or nxt["owner"] in ("working", "ci"):
         return "working", "agent working" if ag["state"] == "working" else "CI running"
+    if nxt.get("action") == NEXT_SCAN:
+        return "queued", NEXT_SCAN
     if nxt["owner"] == "me":
         return "raised", "your move"
     if nxt["owner"] in ("greenlight", "agent"):
@@ -247,7 +252,7 @@ def update_agent(r, w, ag, now, full):
     """Center keeps the live message and any unanswered question. Detail pages need more than the stream tail."""
     agent = r["agent"]
     reply = scanned_reply(agent)
-    scanned_ask = agent.get("asking")
+    scanned_ask, scanned_menu = agent.get("asking"), agent.get("menu_h")
     if ag:
         agent.update(state=live_state(agent, ag, w), type=greenlight.canonical_agent(ag.get("agentType")) or agent["type"],
                      last=(ag.get("lastAssistantMessage") or ag.get("said") or agent["last"] or "")[-(20000 if full else 400):],
@@ -262,9 +267,11 @@ def update_agent(r, w, ag, now, full):
         agent.pop("menu_h", None)
     hold_reply(agent, reply, ag)
     nxt = r["next"]
-    if scanned_ask != agent.get("asking") and nxt.get("owner") == "me" and (nxt.get("action") or "").startswith("agent is waiting"):
-        action = greenlight.waiting_action(agent) if agent.get("state") == "waiting" else "Waiting for the next scan"
-        r["next"] = {**nxt, "action": action}
+    if ((scanned_ask, scanned_menu) != (agent.get("asking"), agent.get("menu_h")) and nxt.get("owner") == "me"
+            and (nxt.get("action") or "").startswith("agent is waiting")):
+        waiting = agent.get("state") == "waiting"  # else the prompt was answered: whose move it is now is the next scan's
+        r["next"] = {**nxt, "action": greenlight.waiting_action(agent) if waiting else NEXT_SCAN,
+                     "owner": "me" if waiting else "greenlight"}
     agent["idle_h"] = w.get("lastOutputAt") and round((now - w["lastOutputAt"]) / 3.6e6, 1)
     agent["last_output_at"] = w.get("lastOutputAt")
 

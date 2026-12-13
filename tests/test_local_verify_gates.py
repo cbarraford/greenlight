@@ -363,7 +363,7 @@ def test_local_gate_failure_only_at_the_judged_commit(branch, gl_home):
         assert orchestrate.local_gate_failure(r) is None  # a gate that can't run never blocks the verifier
 
 
-def test_verified_dispatch_goes_to_the_builder_when_a_gate_fails(branch, gl_home, monkeypatch):
+def test_verified_dispatch_goes_to_the_builder_when_a_gate_fails(signed_in_agents, branch, gl_home, monkeypatch):
     _lifecycle(gl_home, "- `unit` — `python3 -c \"print('AssertionError in test_tool'); raise SystemExit(1)\"`")
     monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
     r = _row(branch)
@@ -384,7 +384,7 @@ def test_verified_dispatch_goes_to_the_builder_when_a_gate_fails(branch, gl_home
     assert any(e.get("kind") == "local_gate" and not e["ok"] for e in card.get("activity") or [])
 
 
-def test_verified_dispatch_runs_the_verifier_when_gates_pass(branch, gl_home, monkeypatch):
+def test_verified_dispatch_runs_the_verifier_when_gates_pass(signed_in_agents, branch, gl_home, monkeypatch):
     _lifecycle(gl_home, "- `unit` — `true`")
     monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
     r = _row(branch)
@@ -820,7 +820,7 @@ def test_local_ahead_is_strict(branch):
     assert orchestrate.local_ahead(r) is None  # behind the PR head
 
 
-def test_verified_dispatch_pushes_when_local_is_ahead_and_clean(branch, gl_home, monkeypatch):
+def test_verified_dispatch_pushes_when_local_is_ahead_and_clean(signed_in_agents, branch, gl_home, monkeypatch):
     _lifecycle(gl_home, "- `unit` — `false`")  # gates judge the PR head; never reached here
     monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
     r = _row(branch)
@@ -837,7 +837,7 @@ def test_verified_dispatch_pushes_when_local_is_ahead_and_clean(branch, gl_home,
     assert ws_state.load("v")["dispatches"][0]["agent"] == "claude"
 
 
-def test_verified_dispatch_under_hold_still_pushes_first(branch, gl_home, monkeypatch):
+def test_verified_dispatch_under_hold_still_pushes_first(signed_in_agents, branch, gl_home, monkeypatch):
     monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
     r = {**_row(branch), "goal": "Merge #1: tool (hold)"}
     assert orchestrate.held(r)
@@ -848,7 +848,7 @@ def test_verified_dispatch_under_hold_still_pushes_first(branch, gl_home, monkey
 
 
 @pytest.mark.parametrize("picked", [{"verify": 0}, {"ci": 0}])
-def test_verified_dispatch_keeps_the_verifier_when_auto_run_says_stop_before_push(branch, gl_home, monkeypatch, picked):
+def test_verified_dispatch_keeps_the_verifier_when_auto_run_says_stop_before_push(signed_in_agents, branch, gl_home, monkeypatch, picked):
     monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
     monkeypatch.setattr(dash, "autorun", lambda: {"app": picked})  # "Report only" / "Stop before push": no unattended push
     r = _row(branch)
@@ -861,7 +861,7 @@ def test_verified_dispatch_keeps_the_verifier_when_auto_run_says_stop_before_pus
     assert orchestrate.may_push(r) is True
 
 
-def test_verified_dispatch_does_nothing_when_ahead_and_dirty(branch, gl_home, monkeypatch):
+def test_verified_dispatch_does_nothing_when_ahead_and_dirty(signed_in_agents, branch, gl_home, monkeypatch):
     monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
     r = _row(branch)
     _commit_ahead(branch)
@@ -877,7 +877,7 @@ def test_verified_dispatch_does_nothing_when_ahead_and_dirty(branch, gl_home, mo
     again.assert_not_called()
 
 
-def test_verified_dispatch_does_nothing_while_an_agent_works(branch, gl_home, monkeypatch):
+def test_verified_dispatch_does_nothing_while_an_agent_works(signed_in_agents, branch, gl_home, monkeypatch):
     monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
     r = _row(branch)
     _commit_ahead(branch)
@@ -886,7 +886,7 @@ def test_verified_dispatch_does_nothing_while_an_agent_works(branch, gl_home, mo
     assert launched == [] and out and "agent started" in out[0], out
 
 
-def test_verified_dispatch_still_verifies_a_diverged_branch(branch, gl_home, monkeypatch):
+def test_verified_dispatch_still_verifies_a_diverged_branch(signed_in_agents, branch, gl_home, monkeypatch):
     monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
     r = _row(branch)
     _git(branch, "reset", "-q", "--hard", "HEAD~1")

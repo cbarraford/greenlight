@@ -35,6 +35,577 @@ async function boot(browser, store = {}){
   return page;
 }
 const posts = (page, cmd) => page.evaluate(c => window.__posts.filter(m => m.cmd === c), cmd);
+function failedSnapshot(){
+  const snap = structuredClone(SNAP), p = snap.pucks[0];
+  Object.assign(p, {step:"ci_green", steps:["ci_green", "threads"], suggest_key:"ci", advice:"",
+    mr:{iid:7, state:"opened", pipeline:"failed", pipeline_url:"https://ci.example/job", sha:"abc", target_branch:"main", approvals_required:1}});
+  p.agent.state = "idle";
+  return snap;
+}
+async function nextFactsRequest(page, snap, prev){
+  // A thread count change refreshes facts without changing the CI target.
+  const mr = snap.pucks[0].mr;
+  mr.threads = (mr.threads || 0) + 1;
+  await page.evaluate(s => mc.update(s), snap);
+  const call = (await posts(page, "page")).at(-1);
+  assert.ok(call.quick && call.req !== prev);
+  return call.req;
+}
+test("failed CI: a split verdict expires the click and matching facts restore only the button", async page => {
+  const snap = failedSnapshot(), {req, retry} = await retryFromPage(page, snap);
+  const puck = snap.pucks[0];
+  const facts = (req, mr_live) => page.evaluate(({req, puck, mr_live}) => {
+    mc.page({name:puck.name, req, facts:{history:[], puck, mr_live}});
+  }, {req, puck, mr_live});
+  await facts(req, {pipeline_url:"https://ci.example/other"});
+  const update = await nextFactsRequest(page, snap, req);
+  await facts(update, {pipeline:"failed"});
+  assert.equal(await page.$("#wp-next"), null);
+  await facts(await nextFactsRequest(page, snap, update), {pipeline:"failed", pipeline_url:puck.mr.pipeline_url});
+  assert.ok(await page.$("#wp-next"));
+  await page.evaluate(t => mc.suggest({name:"plan-a", key:"ci", prompt:"Expired"}, t), retry);
+  assert.deepEqual(await posts(page, "run"), []);
+});
+
+test("failed CI: a newer live failure blocks the old retry until the board catches up", async page => {
+  const snap = failedSnapshot(), {req, retry} = await retryFromPage(page, snap);
+  const puck = snap.pucks[0], url = "https://ci.example/next";
+  await page.evaluate(({req, puck, url}) => {
+    mc.page({name:puck.name, req, facts:{history:[], puck, mr_live:{pipeline:"failed", pipeline_url:url, jobs:[{status:"failed"}]}}});
+  }, {req, puck, url});
+  await page.evaluate(({req, retry, puck}) => {
+    mc.page({name:puck.name, req, facts:{history:[], puck, mr_live:{pipeline:"failed"}}});
+    mc.suggest({name:puck.name, key:"ci", prompt:"Old fix"}, retry);
+  }, {req:await nextFactsRequest(page, snap, req), retry, puck});
+  assert.deepEqual(await posts(page, "run"), []);
+  assert.equal(await page.getAttribute("#ci-link", "href"), url);
+  assert.match(await page.textContent(".facts"), /1 failed/);
+  assert.equal(await page.$("#wp-next"), null);
+  puck.mr.pipeline_url = url;
+  puck.suggest_key = "new";
+  await page.evaluate(s => mc.update(s), snap);
+  assert.ok(await page.$("#wp-next"));
+});
+
+test("failed CI: a passive reply during a newer live failure isn't recorded as an expired click", async page => {
+  const snap = failedSnapshot(), puck = snap.pucks[0], url = "https://ci.example/next";
+  await page.evaluate(s => mc.update(s), snap);
+  await page.click(".cell[data-name='plan-a']");
+  const req = (await posts(page, "page")).at(-1).req;
+  await page.evaluate(({req, puck, url}) => {
+    mc.page({name:puck.name, req, facts:{history:[], puck, mr_live:{pipeline:"failed", pipeline_url:url, jobs:[{status:"failed"}]}}});
+    mc.suggest({name:puck.name, key:"ci", label:"Fix lint", prompt:"Old fix."}, "");  // another window's or the queue's ask, not a click here
+  }, {req, puck, url});
+  assert.equal(await page.$("#wp-next"), null);
+  puck.mr.pipeline_url = url;  // the board catches up: same jobs fail on the same head, so the key stays
+  await page.evaluate(s => mc.update(s), snap);
+  assert.equal(await page.textContent("#wp-next"), "Preparing fix prompt");
+  const asks = await posts(page, "suggest");
+  assert.ok(asks.length && !asks.at(-1).retry, "a fresh passive ask replaces the one that answered under the old pipeline");
+  await page.evaluate(() => mc.suggest({name:"plan-a", key:"ci", label:"Fix lint", prompt:"Fix lint."}, ""));
+  assert.equal(await page.textContent("#wp-next"), "Fix lint");
+  assert.deepEqual(await posts(page, "run"), []);
+});
+
+test("failed CI: passive replies under a newer live failure don't make the open card ask again", async page => {
+  const snap = failedSnapshot(), puck = snap.pucks[0], url = "https://ci.example/next";
+  puck.advice = null;  // no rule for this step: the card's recommendation waits on the suggestion
+  await page.evaluate(s => mc.update(s), snap);
+  await page.click(".cell[data-name='plan-a']");
+  const req = (await posts(page, "page")).at(-1).req;
+  await page.evaluate(({req, puck, url}) => {
+    mc.page({name:puck.name, req, facts:{history:[], puck, mr_live:{pipeline:"failed", pipeline_url:url, jobs:[{status:"failed"}]}}});
+  }, {req, puck, url});
+  await page.click("#bar .back");
+  await page.hover(".cell[data-name='plan-a']");
+  await page.waitForSelector("#hcard[data-name='plan-a']");
+  const replies = await page.evaluate(() => {
+    const asks = () => window.__posts.filter(m => m.cmd === "suggest").length, before = asks(), card = document.getElementById("hcard");
+    for (let i = 0; i < 3; i++) mc.suggest({name:"plan-a", key:"ci", label:"Fix lint", prompt:"Old fix."}, "");  // the queue's or another window's asks
+    return {before, after: asks(), open: card.isConnected};
+  });
+  assert.ok(replies.open, "the card stayed open through the replies");
+  assert.equal(replies.after, replies.before, "a superseded pipeline's replies never re-ask Chief");
+  assert.deepEqual(await posts(page, "run"), []);
+  puck.mr.pipeline_url = url;  // the board catches up: asks again once
+  await page.evaluate(s => mc.update(s), snap);
+  assert.equal((await posts(page, "suggest")).length, replies.after + 1);
+});
+
+test("failed CI: hover recovers a timed-out agent recheck after Back", async page => {
+  const snap = failedSnapshot(), {req} = await retryFromPage(page, snap), puck = snap.pucks[0];
+  await page.evaluate(({req, puck}) => {
+    puck.agent.state = "working";
+    mc.page({name:puck.name, req, facts:{history:[], puck}});
+    mc.heartbeat({ts:2});
+  }, {req, puck});
+  const check = (await posts(page, "page")).at(-1).req;
+  assert.notEqual(check, req);
+  await page.click("#bar .back");
+  await page.evaluate(req => mc.page({name:"plan-a", req, error:"Timeout"}), check);
+  await page.hover(".cell[data-name='plan-a']");
+  await page.waitForSelector("#hcard");
+  const again = (await posts(page, "page")).at(-1);
+  assert.ok(again.quick && again.req !== check);
+  assert.equal(await page.$("#hcard .nx"), null);
+  await page.evaluate(({req, puck}) => mc.page({name:puck.name, req, facts:{history:[], puck}}), {req:again.req, puck});
+  assert.ok(await page.$("#hcard .nx"));
+});
+
+test("failed CI: hover recovers an agent recheck that failed before Back", async page => {
+  const snap = failedSnapshot(), {req} = await retryFromPage(page, snap), puck = snap.pucks[0];
+  await page.evaluate(({req, puck}) => {
+    const fresh = structuredClone(puck);
+    fresh.agent.state = "working";
+    mc.page({name:puck.name, req, facts:{history:[], puck:fresh}});
+    mc.heartbeat({ts:2});
+  }, {req, puck});
+  const check = (await posts(page, "page")).at(-1).req;
+  assert.notEqual(check, req);
+  await page.evaluate(req => mc.page({name:"plan-a", req, error:"Timeout"}), check);  // the page is still open
+  await page.click("#bar .back");
+  await page.hover(".cell[data-name='plan-a']");
+  await page.waitForSelector("#hcard");
+  const again = (await posts(page, "page")).at(-1);
+  assert.ok(again.quick && again.req !== check, "the hover asks again");
+  await page.evaluate(({req, puck}) => mc.page({name:puck.name, req, facts:{history:[], puck}}), {req:again.req, puck});
+  assert.ok(await page.$("#hcard .nx"));
+  assert.deepEqual(await posts(page, "run"), []);
+});
+
+test("failed CI: a hover recheck answered for an older board is dropped and the next hover asks again", async page => {
+  const snap = failedSnapshot(), {req} = await retryFromPage(page, snap), puck = snap.pucks[0];
+  const old = structuredClone(puck);
+  await page.evaluate(({req, puck}) => {
+    const fresh = structuredClone(puck);
+    fresh.agent.state = "working";
+    mc.page({name:puck.name, req, facts:{history:[], puck:fresh}});
+  }, {req, puck});
+  await page.click("#bar .back");
+  await page.hover(".cell[data-name='plan-a']");
+  await page.waitForSelector("#hcard");
+  const first = (await posts(page, "page")).at(-1);
+  assert.ok(first.quick && first.req !== req);
+  puck.suggest_key = "k2";  // the board moves on while the recheck is out
+  await page.evaluate(s => mc.update(s), snap);
+  await page.evaluate(({req, old}) => mc.page({name:old.name, req, facts:{history:[], puck:old}}), {req:first.req, old});
+  await page.mouse.move(5, 5);
+  await page.waitForSelector("#hcard", {state:"detached"});
+  await page.hover(".cell[data-name='plan-a']");
+  await page.waitForSelector("#hcard");
+  const again = (await posts(page, "page")).at(-1);
+  assert.ok(again.quick && again.req !== first.req, "the old board's answer leaves the hover free to ask again");
+  await page.evaluate(({req, puck}) => mc.page({name:puck.name, req, facts:{history:[], puck}}), {req:again.req, puck});
+  assert.ok(await page.$("#hcard .nx"));
+  assert.deepEqual(await posts(page, "run"), []);
+});
+
+for (const [stale, late] of [[false, false], [true, false], [false, true]]) test("failed CI: a retry that fails after a brief agent turn shows the expiry and asks nothing more"
+    + (stale ? ", across a tick that greys the last prompt" : late ? ", after the recheck clears the turn" : ""), async page => {
+  const snap = failedSnapshot(), puck = snap.pucks[0];
+  if (stale) puck.suggestion_stale = {label:"Fix CI", prompt:"Old fix."};  // dash.py: a cached prompt for an earlier key
+  const {req, retry} = await retryFromPage(page, snap);
+  await page.evaluate(({req, puck}) => {
+    const fresh = structuredClone(puck);
+    fresh.agent.state = "working";
+    mc.page({name:puck.name, req, facts:{history:[], puck:fresh}});
+  }, {req, puck});
+  const asks = (await posts(page, "suggest")).length;
+  const fail = () => page.evaluate(retry => mc.suggest({name:"plan-a", key:"ci", error:"Timeout"}, retry), retry);
+  if (!stale && !late) await fail();
+  await page.evaluate(() => mc.heartbeat({ts:2}));  // the tick also starts the recheck
+  if (stale) await fail();
+  const check = (await posts(page, "page")).at(-1).req;
+  await page.evaluate(({req, puck}) => mc.page({name:puck.name, req, facts:{history:[], puck}}), {req:check, puck});
+  if (late) await fail();  // the model call outlasts the quick facts check
+  assert.equal(await page.textContent("#wp-next"), "Retry Fix CI");
+  // Once the recheck clears the turn, the late answer is current: it shows as itself and still asks nothing.
+  if (!late) assert.equal(await page.getAttribute("#wp-next", "title"), "Fix CI request expired");
+  assert.equal((await posts(page, "suggest")).length, asks, "no ask nobody clicked for");
+  assert.deepEqual(await posts(page, "run"), []);
+});
+
+test("failed CI: a second brief agent turn on the same failure gets its own fresh check", async page => {
+  const snap = failedSnapshot(), {req} = await retryFromPage(page, snap), puck = snap.pucks[0];
+  const working = req => page.evaluate(({req, puck}) => {
+    const fresh = structuredClone(puck);
+    fresh.agent.state = "working";
+    mc.page({name:puck.name, req, facts:{history:[], puck:fresh}});
+    mc.heartbeat({ts:Date.now()});
+  }, {req, puck});
+  await working(req);
+  const first = (await posts(page, "page")).at(-1).req;
+  assert.notEqual(first, req);
+  await page.evaluate(({req, puck}) => mc.page({name:puck.name, req, facts:{history:[], puck}}), {req:first, puck});  // idle again: agrees with the board
+  const next = await nextFactsRequest(page, snap, first);
+  await working(next);
+  const second = (await posts(page, "page")).at(-1);
+  assert.ok(second.quick && second.req !== next, "the second turn is checked too");
+  assert.deepEqual(await posts(page, "run"), []);
+});
+
+for (const started of [false, true]) {
+  test("failed CI: Back " + (started ? "during" : "before") + " a transient agent recheck restores the card only after fresh facts", async page => {
+    const snap = failedSnapshot(), {req, retry} = await retryFromPage(page, snap);
+    const puck = snap.pucks[0];
+    await page.evaluate(({req, puck}) => {
+      puck.agent.state = "working";
+      mc.page({name:puck.name, req, facts:{history:[], puck}});
+    }, {req, puck});
+    if (started) await page.evaluate(() => mc.heartbeat({ts:2}));
+    await page.click("#bar .back");
+    await page.hover(".cell[data-name='plan-a']");
+    await page.waitForSelector("#hcard");
+    assert.equal(await page.$("#hcard .nx"), null);
+    const calls = await posts(page, "page");
+    assert.equal(calls.length, 2);
+    assert.ok(calls[1].quick && calls[1].req !== req);
+    await page.evaluate(({req, puck, retry}) => {
+      mc.page({name:puck.name, req, facts:{history:[], puck}});
+      mc.suggest({name:puck.name, key:"ci", label:"Fix lint", prompt:"Fix lint."}, retry);
+    }, {req:calls[1].req, puck, retry});
+    assert.deepEqual(await posts(page, "run"), []);
+    assert.equal(await cardNext(page), "Fix lint");
+    await page.click("#hcard .nx");
+    assert.equal((await posts(page, "run")).length, 1);
+  });
+}
+
+test("failed CI: newer pipeline URL on the same head updates links but cancels the old retry", async page => {
+  const snap = failedSnapshot(), {req, retry} = await retryFromPage(page, snap);
+  const puck = snap.pucks[0], url = puck.mr.pipeline_url = "https://ci.example/new";
+  await page.evaluate(({req, retry, puck}) => {
+    mc.page({name:puck.name, req, facts:{history:[], mr_live:{pipeline:"success"}}});
+    mc.page({name:puck.name, req, facts:{history:[], puck, mr_live:{pipeline_url:puck.mr.pipeline_url}}});
+    mc.suggest({name:puck.name, key:"ci", prompt:"Old fix"}, retry);
+  }, {req, retry, puck});
+  assert.equal(await page.getAttribute("#ci-link", "href"), url);
+  assert.match(await page.textContent(".facts"), /failed/i);
+  assert.ok(await page.locator('a[href="https://ci.example/new"]').count() >= 2);
+  assert.deepEqual(await posts(page, "run"), []);
+});
+
+test("failed CI: a brief agent turn between board ticks gets a single fresh check", async page => {
+  const snap = failedSnapshot(), {req, retry} = await retryFromPage(page, snap);
+  await page.evaluate(({snap, req}) => {
+    const puck = structuredClone(snap.pucks[0]);
+    puck.agent.state = "working";
+    mc.page({name:puck.name, req, facts:{history:[], puck}});
+    mc.heartbeat({ts:2});
+    mc.heartbeat({ts:3});
+  }, {snap, req});
+  const calls = await posts(page, "page");
+  assert.equal(calls.length, 2);
+  assert.ok(calls[1].quick);
+  await page.evaluate(({puck, req, retry}) => {
+    mc.page({name:puck.name, req, facts:{history:[], puck}});
+    mc.suggest({name:puck.name, key:"ci", prompt:"Old fix"}, retry);
+  }, {puck:snap.pucks[0], req:calls[1].req, retry});
+  assert.ok(await page.$("#wp-next"));
+  assert.deepEqual(await posts(page, "run"), []);
+});
+
+test("failed CI: retiring the only move never exposes an inert suggestion for a different step", async page => {
+  const snap = failedSnapshot(), p = snap.pucks[0];
+  Object.assign(p, {state:"raised", step:"threads", moves:[{kind:"ci", prompt:"Fix."}]});
+  await page.evaluate(s => mc.update(s), snap);
+  await page.click(".cell[data-name='plan-a']");
+  const req = (await posts(page, "page")).at(-1).req;
+  await page.evaluate(req => mc.page({name:"plan-a", req, facts:{history:[], mr_live:{pipeline:"success"}}}), req);
+  await page.click("#bar .back");
+  await page.hover(".cell[data-name='plan-a']");
+  await page.waitForSelector("#hcard");
+  assert.equal(await page.$("#hcard .nx, #hcard .mv"), null);
+});
+
+test("failed CI: a retry displaced by another window can be tried again", async page => {
+  const {retry} = await retryFromPage(page, failedSnapshot());
+  await page.evaluate(old => mc.suggest({name:"plan-a", key:"ci", error:"Timeout"}, "other", [old]), retry);
+  assert.equal(await page.textContent("#wp-next"), "Retry Fix CI");
+  await page.click("#wp-next");
+  const next = (await posts(page, "suggest")).at(-1).retry;
+  assert.ok(next && next !== retry);
+  assert.deepEqual(await posts(page, "run"), []);
+});
+
+test("failed CI: a failed answer while absent allows another request on return", async page => {
+  const snap = failedSnapshot();
+  await page.evaluate(s => mc.update(s), snap);
+  await page.hover(".cell[data-name='plan-a']");
+  assert.equal(await cardNext(page), "Preparing fix prompt");
+  await page.mouse.move(0, 0);
+  await page.evaluate(s => {
+    mc.update({...s, pucks:s.pucks.slice(1)});
+    mc.suggest({name:"plan-a", key:"ci", error:"Timeout"}, "");
+    mc.update(s);
+  }, snap);
+  await page.hover(".cell[data-name='plan-a']");
+  assert.equal(await cardNext(page), "Preparing fix prompt");
+  assert.equal((await posts(page, "suggest")).filter(m => m.name === "plan-a").length, 2);
+});
+
+test("failed CI: page facts with reordered move fields keep the configured fix", async page => {
+  const snap = failedSnapshot(), p = snap.pucks[0];
+  p.moves = [{kind:"ci", prompt:"Run repo checks."}];
+  await page.evaluate(s => mc.update(s), snap);
+  await page.click(".cell[data-name='plan-a']");
+  const req = (await posts(page, "page")).at(-1).req;
+  p.moves = [{prompt:"Run repo checks.", kind:"ci"}];
+  await page.evaluate(({req,p}) => mc.page({name:p.name, req, facts:{history:[], puck:p, mr_live:{pipeline:"failed"}}}), {req,p});
+  assert.equal(await page.locator("#bar button:has-text('Fix CI')").count(), 1);
+  await page.click("#bar button:has-text('Fix CI')");
+  assert.equal((await posts(page, "run")).at(-1).prompt, "Run repo checks.");
+});
+
+test("failed CI: snapshot actions work during slow facts and prompt, enrichment keeps focus", async page => {
+  const snap = failedSnapshot();
+  await page.evaluate(s => mc.update(s), snap);
+  await page.hover(".cell[data-name='plan-a']");
+  assert.equal(await cardNext(page), "Preparing fix prompt");
+  await page.getByText("View diff", {exact:true}).click();
+  assert.equal((await posts(page, "tree")).at(-1).op, "diff");
+  assert.equal(await page.getAttribute("#ci-link", "href"), "https://ci.example/job");
+  await page.click("#bar button:has-text('Basement')");
+  assert.equal((await posts(page, "basement")).at(-1).path, "/w/plan-a");
+  await page.focus("#wp-tab-overview");
+  await page.waitForTimeout(10000);
+  assert.equal((await posts(page, "suggest")).length, 1);
+  const reqs = await posts(page, "page");
+  assert.equal(reqs.length, 1);
+  await page.evaluate(req => mc.page({name:"plan-a", req, facts:{history:[]}}), reqs[0].req);
+  await page.evaluate(() => mc.suggest({name:"plan-a", key:"ci", label:"Fix lint", prompt:"Fix lint."}));
+  assert.equal(await page.textContent("#wp-next"), "Fix lint");
+  assert.ok(await page.$("#wp-tab-overview:focus"));
+  assert.equal(await page.getAttribute("#wp-tab-diff", "aria-selected"), "true");
+  assert.deepEqual(await posts(page, "run"), []);
+});
+test("failed CI: late link keeps hover focus, empty and stale replies allow retry without running", async page => {
+  const snap = failedSnapshot();
+  delete snap.pucks[0].mr.pipeline_url;
+  await page.evaluate(s => mc.update(s), snap);
+  await page.hover(".cell[data-name='plan-a']");
+  await page.focus("#ci-terminal");
+  await page.evaluate(s => mc.update(s), failedSnapshot());
+  assert.ok(await page.$("#ci-terminal:focus"));
+  await page.evaluate(() => mc.suggest({name:"plan-a", key:"ci", prompt:""}));
+  await page.getByRole("button", {name:"Retry Fix CI"}).click();
+  const retry = (await posts(page, "suggest")).at(-1).retry;
+  await page.evaluate(ticket => mc.suggest({name:"plan-a", key:"ci", prompt:"Old", stale:true}, ticket), retry);
+  assert.equal(await cardNext(page), "Retry Fix CI");
+  await page.click("#hcard .nx");
+  const again = (await posts(page, "suggest")).at(-1).retry;
+  await page.evaluate(ticket => mc.suggest({name:"plan-a", prompt:"Missing key"}, ticket), again);
+  assert.equal(await cardNext(page), "Retry Fix CI");
+  assert.deepEqual(await posts(page, "run"), []);
+});
+
+async function retryFromPage(page, snap){
+  await page.evaluate(s => mc.update(s), snap);
+  await page.click(".cell[data-name='plan-a']");
+  const req = (await posts(page, "page")).at(-1).req;
+  await page.evaluate(() => mc.suggest({name:"plan-a", key:"ci", error:"Timeout"}, ""));
+  await page.getByRole("button", {name:"Retry Fix CI"}).click();
+  const retry = (await posts(page, "suggest")).at(-1).retry;
+  assert.ok(retry);
+  return {req, retry};
+}
+
+for (const reopen of [false, true]) {
+  test("failed CI: Back before passing facts expires the retry" + (reopen ? " even after reopening" : ""), async page => {
+    const pending = await retryFromPage(page, failedSnapshot());
+    await page.click("#bar .back");
+    if (reopen) await page.click(".cell[data-name='plan-a']");
+    await page.evaluate(({req, retry}) => {
+      mc.page({name:"plan-a", req, facts:{history:[], mr_live:{pipeline:"success"}}});
+      mc.suggest({name:"plan-a", key:"ci", prompt:"Fix lint."}, retry);
+    }, pending);
+    assert.deepEqual(await posts(page, "run"), []);
+    if (reopen) assert.equal(await page.textContent("#wp-next"), "Retry Fix CI");
+  });
+}
+
+test("failed CI: passing facts survive a simultaneous visibility change", async page => {
+  const snap = failedSnapshot();
+  const pending = await retryFromPage(page, snap);
+  snap.pucks[0].hidden = true;
+  await page.evaluate(({req, retry, snap}) => {
+    mc.page({name:"plan-a", req, facts:{history:[], puck:snap.pucks[0], mr_live:{pipeline:"success"}}});
+    mc.update(snap);
+    mc.suggest({name:"plan-a", key:"ci", prompt:"Fix lint."}, retry);
+  }, {...pending, snap});
+  assert.deepEqual(await posts(page, "run"), []);
+  assert.equal(await page.$("#wp-next"), null);
+});
+
+for (const [change, mutate] of Object.entries({
+  sha: p => p.mr.sha = "def",
+  target_branch: p => p.mr.target_branch = "dev",
+  approvals_required: p => p.mr.approvals_required = 2,
+  pipeline_url: p => p.mr.pipeline_url = "https://ci.example/replacement",
+  key: p => p.suggest_key = "new",
+  unchanged: () => {},
+})) {
+  test("failed CI: page facts before the next snapshot — " + change, async page => {
+    const snap = failedSnapshot();
+    snap.pucks[0].mr.approved_by = ["a", "b"];
+    const pending = await retryFromPage(page, snap);
+    const puck = structuredClone(snap.pucks[0]);
+    puck.mr.approved_by.reverse();  // Order alone doesn't change the approval gate.
+    mutate(puck);
+    const facts = {history:[], puck, mr_live:{pipeline:"failed"}};
+    await page.evaluate(({req, facts, retry}) => {
+      mc.page({name:"plan-a", req, facts});
+      mc.page({name:"plan-a", req, facts:{history:[], mr_live:{pipeline_url:"https://ci.example/new"}}});
+      mc.suggest({name:"plan-a", key:"ci", prompt:"Fix lint."}, retry);
+    }, {...pending, facts});
+    assert.deepEqual((await posts(page, "run")).map(x => x.prompt), change === "unchanged" ? ["Fix lint."] : []);
+    if (change === "unchanged") return;
+    assert.equal(await page.$("#wp-next"), null);
+    snap.pucks[0].hidden = true;
+    snap.pucks[0].mr.approvals = 1;
+    await page.evaluate(s => mc.update(s), snap);
+    assert.equal(await page.$("#wp-next"), null);
+    await page.evaluate(s => mc.update(s), {...snap, pucks:[puck]});
+    assert.ok(await page.$("#wp-next"));
+  });
+}
+
+test("failed CI: keyboard retry keeps focus and current facts supersede a matching ticket", async page => {
+  await page.evaluate(s => mc.update(s), failedSnapshot());
+  await page.click(".cell[data-name='plan-a']");
+  const req = (await posts(page, "page")).at(-1).req;
+  const error = ticket => page.evaluate(t => mc.suggest({name:"plan-a", key:"ci", error:"Timeout"}, t), ticket);
+  await error("");
+  await page.focus("#ci-link");
+  // On macOS WebKit, Option includes buttons in native keyboard navigation.
+  await page.keyboard.press(ENGINE === "webkit" && process.platform === "darwin" ? "Shift+Alt+Tab" : "Shift+Tab");
+  assert.ok(await page.$("#wp-next:focus"));
+  await page.keyboard.press("Enter");
+  assert.ok(await page.$("#wp-next:focus[aria-disabled=true]"));
+  await page.keyboard.press("Enter");
+  assert.equal((await posts(page, "suggest")).length, 2);
+  await error((await posts(page, "suggest")).at(-1).retry);
+  assert.ok(await page.$("#wp-next:focus"));
+  await page.keyboard.press("Enter");
+  const retry = (await posts(page, "suggest")).at(-1).retry;
+  assert.ok(retry);
+  await page.evaluate(req => mc.page({name:"plan-a", req, facts:{history:[], mr_live:{
+    pipeline:"success", pipeline_url:"https://ci.example/new", jobs:[{name:"lint", status:"success"}]}}}), req);
+  assert.equal(await page.getAttribute("#ci-link", "href"), "https://ci.example/new");
+  assert.equal(await page.$("#wp-next"), null);
+  assert.ok(await page.$("#ci-link:focus"));
+  assert.equal(await page.textContent(".rail li:first-child b"), "CI green");
+  await page.evaluate(t => mc.suggest({name:"plan-a", key:"ci", prompt:"Fix lint."}, t), retry);
+  assert.deepEqual(await posts(page, "run"), []);
+});
+
+test("failed CI: passing checks retire configured fixes across Back until the head changes", async page => {
+  const snap = failedSnapshot(), p = snap.pucks[0];
+  p.moves = [{kind:"ci", prompt:"Run repo checks."}];
+  await page.evaluate(s => mc.update(s), snap);
+  await page.click(".cell[data-name='plan-a']");
+  const req = (await posts(page, "page")).at(-1).req;
+  await page.evaluate(req => mc.page({name:"plan-a", req, facts:{history:[], mr_live:{
+    jobs:[{name:"lint", status:"success"}], pipeline_url:"https://ci.example/new"}}}), req);
+  assert.equal(await page.$("#bar button:has-text('Fix CI')"), null);
+  await page.evaluate(({req, p}) => mc.page({name:"plan-a", req, facts:{history:[], puck:p, mr_live:{
+    pipeline_url:"https://ci.example/new"}}}), {req, p});
+  assert.match(await page.textContent(".facts"), /1 of 1/);
+  await page.evaluate(req => mc.page({name:"plan-a", req, facts:{history:[], mr_live:{
+    pipeline_url:"https://ci.example/latest"}}}), req);
+  p.suggest_key = "changed-goal";
+  await page.evaluate(s => mc.update(s), snap);
+  assert.equal(await page.$("#bar button:has-text('Fix CI')"), null);
+  await page.click("#bar .back");
+  await page.hover(".cell[data-name='plan-a']");
+  await page.waitForSelector("#hcard");
+  assert.equal(await page.$("#hcard .nx, #hcard .mv"), null);
+  assert.match(await page.textContent("#hcard .hts"), /CIPassed/);
+  assert.equal(await page.getAttribute("#ci-link", "href"), "https://ci.example/latest");
+  p.mr.sha = "new";
+  await page.evaluate(s => mc.update(s), snap);
+  await page.click(".cell[data-name='plan-a']");
+  assert.equal(await page.locator('a[href="https://ci.example/latest"]').count(), 0);
+  const fresh = (await posts(page, "page")).at(-1).req;
+  await page.evaluate(req => mc.page({name:"plan-a", req, facts:{history:[], mr_live:{
+    jobs:[{name:"lint", status:"pending"}]}}}), fresh);
+  await page.click("#bar button:has-text('Fix CI')");
+  assert.equal((await posts(page, "run")).at(-1).prompt, "Run repo checks.");
+});
+
+test("failed CI: passing facts retire only the CI move during other steps", async page => {
+  const snap = failedSnapshot(), p = snap.pucks[0];
+  p.step = "threads";
+  p.moves = [{kind:"ci", prompt:"Fix lint."}, {kind:"threads", n:1, prompt:"Resolve feedback."}];
+  await page.evaluate(s => mc.update(s), snap);
+  await page.click(".cell[data-name='plan-a']");
+  const req = (await posts(page, "page")).at(-1).req;
+  assert.ok(await page.$("#bar button:has-text('Fix CI')"));
+  for (const mr_live of [{pipeline:"success"}, {jobs:[{name:"optional", status:"failed"}]}]) {
+    await page.evaluate(({req, mr_live}) => mc.page({name:"plan-a", req, facts:{history:[], mr_live}}), {req, mr_live});
+    assert.equal(await page.$("#bar button:has-text('Fix CI')"), null);
+  }
+  await page.click("#bar button:has-text('thread')");
+  assert.deepEqual((await posts(page, "run")).map(x => x.prompt), ["Resolve feedback."]);
+});
+
+test("failed CI: switching workspaces leaves late facts and a superseded retry behind", async page => {
+  const snap = failedSnapshot();
+  await page.evaluate(s => mc.update(s), snap);
+  await page.click(".cell[data-name='plan-a']");
+  const req = (await posts(page, "page")).at(-1).req;
+  await page.evaluate(() => mc.suggest({name:"plan-a", key:"old", prompt:"Previous state"}, ""));
+  assert.equal(await page.textContent("#wp-next"), "Retry Fix CI");
+  await page.click("#wp-next");
+  const retry = (await posts(page, "suggest")).at(-1).retry;
+  await page.click("#bar .back");
+  await page.click(".cell[data-name='plan-b']");
+  await page.focus("#wp-goal");
+  Object.assign(snap.pucks[0], {step:"threads", suggest_key:"review"});
+  await page.evaluate(({snap, req, retry}) => {
+    mc.update(snap);
+    mc.page({name:"plan-a", req, facts:{history:[]}});
+    mc.suggest({name:"plan-a", key:"ci", prompt:"Stale"}, retry);
+  }, {snap, req, retry});
+  assert.equal(await page.textContent(".bcrumb"), "plan-b");
+  assert.ok(await page.$("#wp-goal:focus"));
+  assert.deepEqual(await posts(page, "run"), []);
+});
+
+test("failed CI: configured prompt runs from the page without enrichment", async page => {
+  const snap = failedSnapshot();
+  snap.pucks[0].moves = [{kind:"ci", prompt:"Run repo checks."}];
+  await page.evaluate(s => mc.update(s), snap);
+  await page.click(".cell[data-name='plan-a']");
+  assert.equal(await page.getByRole("button", {name:"Fix CI", exact:true}).count(), 1);
+  await page.click("#bar button:has-text('Fix CI')");
+  assert.equal((await posts(page, "run")).at(-1).prompt, "Run repo checks.");
+  assert.deepEqual(await posts(page, "suggest"), []);
+});
+test("failed CI: retry is one-shot and invalidated by each change of action or target", async page => {
+  const snap = failedSnapshot(), p = snap.pucks[0];
+  const update = () => page.evaluate(s => mc.update(s), snap);
+  await update();
+  await page.click(".cell[data-name='plan-a']");
+  for (const [obj, field, value] of [[p,"step","threads"], [p,"suggest_key","threads"], [p.mr,"sha","def"],
+      [p.mr,"pipeline_url","https://ci.example/replacement"], [p.mr,"target_branch","dev"], [p.mr,"approvals_required",2], [p.agent,"state","working"], [p,"step",null]]) {
+    await page.evaluate(() => mc.suggest({name:"plan-a", key:"ci", error:"Timeout"}));
+    await page.getByRole("button", {name:"Retry Fix CI"}).click();
+    const retry = (await posts(page, "suggest")).at(-1).retry;
+    assert.ok(retry);
+    const before = obj[field];
+    if (value) { obj[field] = value; await update(); obj[field] = before; await update() }
+    await page.evaluate(ticket => {
+      mc.suggest({name:"plan-a", key:"old", prompt:"Wrong key"}, "");
+      mc.suggest({name:"plan-a", key:"ci", prompt:"Passive"}, "");
+      mc.suggest({name:"plan-a", key:"ci", prompt:"Older retry"}, "old-ticket");
+      mc.suggest({name:"plan-a", key:"ci", prompt:"Fix lint."}, ticket);
+      mc.suggest({name:"plan-a", key:"ci", prompt:"Duplicate"}, ticket);
+    }, retry);
+    assert.deepEqual((await posts(page, "run")).map(x => x.prompt), value ? [] : ["Fix lint."], field);
+  }
+});
+
 test("agent avatars use the OpenAI and Claude logos", async page => {
   await page.evaluate(s => {
     s.pucks[0].state = "working";
@@ -1993,6 +2564,124 @@ test("full send: a written question shows what led to it, what each answer does,
   assert.deepEqual((await posts(page, "answerPing")).map(m => m.text), ["Leave it", "Ask the reviewer first"]);
   assert.deepEqual(page._errs || [], []);
 });
+// an answer on its way (Core.answer → mc.answerState): plan-c's agent waits on Chief's question, which names it
+const ansFix = () => {
+  const s = fsSnap(), q = [{id: "q1", text: "plan-c: Keep the old assertions and re-run the gate?", options: ["Keep old assertions, re-run gate", "Leave it"], ws: ["plan-c"], ts: 1, host: "srv", primary: true}];
+  Object.assign(s.pucks[2], {state: "needs", agent: {...s.pucks[2].agent, state: "waiting"}});
+  return {s, q, st: (state, why) => ({id: "q1", ws: ["plan-c"], q: q[0].text, text: "Keep old assertions, re-run gate", options: q[0].options, state, why: why || null, host: "srv", primary: true})};
+};
+const fsNowOf = page => page.textContent("#fs-plan-c .fsnow");
+const pickTimed = page => page.evaluate(async () => {  // the click to the first painted frame of the row, in this page's clock
+  const b = [...document.querySelectorAll(".sheet .aopts button, .sheet .pchips button")].find(b => b.textContent.includes("Keep old assertions")), t = performance.now();
+  b.click();
+  await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+  return {ms: performance.now() - t, now: document.querySelector("#fs-plan-c .fsnow").textContent, asks: document.querySelector("#fs-plan-c").classList.contains("asks")};
+});
+test("full send: an answer leaves needs-you within 100 ms, says Sent only when the host does, then Agent working, and no older frame brings the question back", async page => {
+  const {s, q, st} = ansFix();
+  await page.evaluate(([s, q]) => { mc.update(s); mc.bell(1, false, q); mc.paletteAction("view", "fullsend") }, [s, q]);
+  assert.equal(await page.textContent("#fsans-plan-c"), "Answer");
+  await page.click("#fsans-plan-c");
+  const t = await pickTimed(page);
+  assert.ok(t.ms < 100, `the row took ${t.ms} ms to change`);
+  assert.deepEqual([t.now, t.asks], ["Sending “Keep old assertions, re-run gate”…", false]);
+  assert.deepEqual(await posts(page, "answerPing"), [{cmd: "answerPing", id: "q1", text: "Keep old assertions, re-run gate"}]);
+  assert.equal(await page.textContent("#fsans-plan-c"), "Jump", "it still offers Answer");
+  assert.notEqual(await page.evaluate(() => puckOf("plan-c").state), "needs", "the hex still needs you");
+  // the app's own echo, its bell without the question, and a frame from before the host heard: none of them say Sent or bring it back
+  await page.evaluate(([s, a]) => { mc.answerState(a); mc.bell(0, false, []); mc.update({...s, ts: 2}) }, [s, st("sending")]);
+  assert.equal(await fsNowOf(page), "Sending “Keep old assertions, re-run gate”…");
+  await page.evaluate(([s, q]) => { mc.bell(1, false, q); mc.update({...s, ts: 3}) }, [s, q]);  // a bell pushed before the app dropped it, then an older frame
+  assert.equal(await fsNowOf(page), "Sending “Keep old assertions, re-run gate”…", "the answered question came back");
+  await page.evaluate(a => mc.answerState(a), st("sent"));
+  assert.equal(await fsNowOf(page), "Sent “Keep old assertions, re-run gate”");
+  await page.evaluate(s => mc.update({...s, ts: 4}), s);  // the tick hasn't run: its agent still waits
+  assert.equal(await fsNowOf(page), "Sent “Keep old assertions, re-run gate”");
+  const working = JSON.parse(JSON.stringify(s)); working.pucks[2].agent.state = "working";
+  await page.evaluate(s => mc.update({...s, ts: 5}), working);  // its agent took it; the scan still says it needs you
+  assert.equal(await fsNowOf(page), "Agent working on “Keep old assertions, re-run gate”");
+  await page.evaluate(a => mc.answerState(a), st("sent"));
+  assert.equal(await fsNowOf(page), "Agent working on “Keep old assertions, re-run gate”", "a late Sent took back what a frame showed");
+  working.pucks[2].state = "working";
+  await page.evaluate(s => { mc.bell(0, false, []); mc.update({...s, ts: 6}) }, working);
+  assert.deepEqual(await page.evaluate(() => [Object.keys(ui.ansd), puckOf("plan-c").state]), [[], "working"], "the snapshot agrees, so its own row speaks");
+  assert.deepEqual(page._errs || [], []);
+});
+test("full send: an answer that didn't land, or whose question went stale, comes back with why and Retry", async page => {
+  const {s, q, st} = ansFix();
+  await page.evaluate(([s, q]) => { mc.update(s); mc.bell(1, false, q); mc.paletteAction("view", "fullsend") }, [s, q]);
+  await page.click("#fsans-plan-c");
+  await pickTimed(page);
+  await page.evaluate(a => { mc.bell(0, false, []); mc.answerState(a) }, st("failed", "the server didn't answer (exit 255)"));
+  assert.equal(await fsNowOf(page), "Didn't send “Keep old assertions, re-run gate”: the server didn't answer (exit 255)");
+  assert.equal(await page.textContent("#fsans-plan-c"), "Retry");
+  assert.ok(await page.evaluate(() => document.querySelector("#fs-plan-c").classList.contains("asks")), "a failed answer hid that it needs you");
+  await page.evaluate(q => mc.bell(1, false, q), q);  // the app has it waiting again
+  await page.click("#fsans-plan-c");
+  assert.equal(await fsNowOf(page), "Sending “Keep old assertions, re-run gate”…");
+  assert.equal((await posts(page, "answerPing")).length, 2, "Retry didn't send it again");
+  await page.evaluate(([a, q]) => { mc.answerState(a); mc.bell(1, false, q) }, [st("failed", "the server didn't answer (exit 255)"), q]);  // failed again: the sheet's own Retry
+  await page.evaluate(() => openAnswer("plan-c"));
+  assert.match(await page.textContent(".sheet .ast.err"), /^Didn't send/);
+  await page.click("#aretry");
+  assert.equal((await posts(page, "answerPing")).length, 3, "the sheet's Retry didn't send it again");
+  // stale: the question was closed (or answered) where it was asked, so it isn't offered again; Ask again writes one for now
+  await page.evaluate(a => { mc.bell(0, false, []); mc.answerState(a) }, st("stale", "now working: Rebase Branch (merge conflicts)"));
+  assert.match(await fsNowOf(page), /^Not sent: “Keep old assertions, re-run gate” answers a question that changed \(now working: Rebase Branch/);
+  assert.ok(await page.evaluate(() => document.querySelector("#fs-plan-c").classList.contains("asks")), "a stale answer hid that it needs you");
+  await page.evaluate(s => mc.update({...s, ts: 7}), s);
+  assert.equal(await page.textContent("#fsans-plan-c"), "Ask again", "a frame dropped the stale note");
+  await page.click("#fsans-plan-c");
+  assert.equal(await page.evaluate(() => ui.answering), "plan-c");
+  assert.equal((await posts(page, "answerPing")).length, 3, "Ask again re-sent the stale answer");
+  await page.evaluate(() => closeAnswer());
+  await page.evaluate(q => mc.bell(1, false, q), [{...q[0], id: "q2", text: "plan-c: The rebase is pushed; re-run the gate?"}]);  // the one written for now
+  assert.deepEqual(await page.evaluate(() => Object.keys(ui.ansd)), [], "the new question stayed behind the stale note");
+  assert.match(await fsNowOf(page), /re-run the gate\?/);
+  assert.deepEqual(page._errs || [], []);
+});
+test("full send: an answer from the bell, the queue or a chat question's chips moves the rows it names the same way", async page => {
+  const {s} = ansFix();
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  await page.evaluate(() => mc.answerState({id: "c1", ws: ["plan-c"], q: "Add the test commit?", text: "Add the test commit", options: [], state: "sending", host: "srv", primary: true}));
+  assert.equal(await fsNowOf(page), "Sending “Add the test commit”…");
+  await page.evaluate(() => mc.answerState({id: "c1", ws: ["plan-c"], q: "Add the test commit?", text: "Add the test commit", state: "done", host: "srv", primary: true}));
+  assert.equal(await fsNowOf(page), "Sent “Add the test commit”");
+  await page.waitForFunction(() => !Object.keys(ui.ansd).length, null, {timeout: 6000});  // Leave it, or Chief's turn ended with no agent at work: nothing more to wait for
+  assert.equal(await fsNowOf(page), "", "its row doesn't speak for itself again");
+  assert.deepEqual(page._errs || [], []);
+});
+test("full send: a row raised to you (not its agent asking) leaves needs-you on the answer, and lets go once its agent got it done between frames", async page => {
+  const {s, q, st} = ansFix();
+  Object.assign(s.pucks[2], {state: "raised", agent: {...s.pucks[2].agent, state: "idle"}});
+  await page.evaluate(([s, q]) => { mc.update(s); mc.bell(1, false, q); mc.paletteAction("view", "fullsend") }, [s, q]);
+  await page.evaluate(() => openAnswer("plan-c"));
+  const t = await pickTimed(page);
+  assert.ok(t.ms < 100 && !t.asks && /^Sending “Keep old assertions, re-run gate”…$/.test(t.now), JSON.stringify(t));
+  await page.evaluate(q => mc.bell(1, false, q), q);  // a bell from before the app dropped it
+  assert.equal(await page.evaluate(() => document.querySelector("#fs-plan-c").classList.contains("asks")), false, "an older bell lifted it back");
+  await page.evaluate(a => { mc.bell(0, false, []); mc.answerState(a) }, st("sent"));
+  assert.match(await fsNowOf(page), /^Sent “/);
+  await page.evaluate(s => mc.update({...s, ts: 3}), s);  // its agent hasn't moved yet: Sent holds
+  assert.match(await fsNowOf(page), /^Sent “/);
+  s.pucks[2] = {...s.pucks[2], state: "verified", agent: {...s.pucks[2].agent, state: "done"}};
+  await page.evaluate(s => mc.update({...s, ts: 4}), s);  // it worked and finished between frames
+  assert.deepEqual(await page.evaluate(() => Object.keys(ui.ansd)), [], "Sent outlived the agent's work on it");
+  assert.deepEqual(page._errs || [], []);
+});
+test("full send: an answer on one host's twin moves only that row; the other host's working agent never says it's working on it", async page => {
+  const {s} = ansFix(), twin = {...JSON.parse(JSON.stringify(s.pucks[2])), _runHost: "mac"};
+  s.pucks[2]._runHost = "srv";
+  twin.agent.state = "working";
+  s.pucks.push(twin);
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  await page.evaluate(() => { mc.answerState({id: "q9", ws: ["plan-c"], q: "Keep them?", text: "Keep them", options: [], state: "sending", host: "srv", primary: false});
+    mc.answerState({id: "q9", ws: ["plan-c"], q: "Keep them?", text: "Keep them", options: [], state: "sent", host: "srv", primary: false}) });
+  await page.evaluate(s => mc.update({...s, ts: 2}), s);
+  assert.deepEqual(await page.evaluate(() => [ui.ansd["plan-c"].state, ui.snap.pucks.filter(p => p.name === "plan-c").map(p => [p._runHost, p.answering?.state || null])]),
+    ["sent", [["srv", "sent"], ["mac", null]]], "the Mac's twin took the server's answer");
+  assert.deepEqual(page._errs || [], []);
+});
 test("full send: a long question scrolls on its own, with every answer, the reply field and Jump in view", async page => {
   const opts = ["Push it", "Compare first", "Fix it first", "Leave it"], text = "plan-c: Push the fix?\n\n" + Array.from({length: 30}, (_, i) => `Line ${i} of what happened before this question was asked.`).join("\n\n") +
     "\n\nRecommended: It is ready.\n\nIf you pick:\n" + opts.map(o => `- ${o}: ${"What this does, said in a sentence that wraps. ".repeat(2)}`).join("\n");
@@ -2326,6 +3015,18 @@ test("hover card: Answer opens the question's sheet; Tab from the hex enters the
   await page.evaluate(() => document.body.append(hoverCard(puckOf("plan-a"))));
   await page.focus("#hcard .hacts button:has-text('Answer')"); await page.keyboard.press("Enter");  // no mouse: a pointer crossing a hex swaps the card under the click (the flake)
   assert.equal(await page.evaluate(() => [!!document.getElementById("hcard"), !!document.getElementById("areply")].join()), "false,true");
+});
+
+test("hover card: it closes when WebKit reports the pointer leaving a hex redrawn under it from an ancestor", async page => {
+  await page.hover(".cell[data-name='plan-a']");
+  await page.waitForSelector("#hcard[data-name='plan-a']");
+  // WebKit sends no mouseover to a node redrawn under a still pointer, so leaving it, the mouseout comes from <main>, not from inside the hex.
+  await page.evaluate(() => {
+    const main = document.getElementById("main"), bar = document.getElementById("bar"), at = {bubbles: true, clientX: 5, clientY: 5};
+    main.dispatchEvent(new MouseEvent("mouseout", {...at, relatedTarget: bar}));
+    bar.dispatchEvent(new MouseEvent("mouseover", {...at, relatedTarget: main}));
+  });
+  await page.waitForSelector("#hcard", {state: "detached", timeout: 2000});
 });
 
 test("widgets: a small text tile offers More only when its text is cut, and More opens all of it", async page => {
@@ -3713,6 +4414,36 @@ const USAGE = () => [
 const meters = page => page.$$eval("#foot .um", bs => bs.map(b => ({id: b.dataset.id, state: b.dataset.state, text: b.textContent, title: b.title,
   tone: b.querySelector(".ubar")?.dataset.tone || "", err: !!b.querySelector(".uerr"), stale: b.classList.contains("stale")})));
 
+test("quota card explains scoped pools and distinguishes unknown from zero", async page => {
+  const usage = [{id: "agy", name: "Antigravity", state: "ok", windows: [], pools: [
+    {label: "5h", family: "Claude + GPT", pct: 0}, {label: "Week", family: "Gemini", pct: 100, retained: true}, {label: "Flash"}]}];
+  await page.evaluate(u => mc.update({...u, ts: Date.now() / 1000}), {...SNAP, usage});
+  await page.click("#foot .um[data-id=agy]");
+  assert.deepEqual(await page.locator("#umpop .uwin .upct").allTextContents(), ["0%", "100%", "—"]);
+  assert.match(await page.textContent("#umpop"), /Claude \+ GPT.*Gemini · Last known limit.*Other poolsFlash.*unavailable.*routing skips/);
+  await page.keyboard.press("Escape");
+});
+
+test("Antigravity's meter reads its own windows: a full Claude + GPT pool stays in the popover, not the headline", async page => {
+  const resets = NOW_S() + 3600, usage = [{id: "agy", name: "Antigravity", state: "ok", at: NOW_S(), windows: [{label: "Flash", pct: 10, resets}],
+    pools: [{label: "Flash", pct: 10, resets}, {label: "5h", family: "Claude + GPT", pct: 100, resets: NOW_S() + 7200}]}];
+  await page.evaluate(u => mc.update({...u, ts: Date.now() / 1000}), {...SNAP, usage});
+  const [m] = (await meters(page)).filter(x => x.id === "agy");
+  assert.match(m.text, /^10%/); assert.equal(m.tone, "", "not red for the Claude + GPT pool");
+  await page.click("#foot .um[data-id=agy]");
+  assert.deepEqual(await page.locator("#umpop .uwin .upct").allTextContents(), ["10%", "100%"], "the popover still lists both pools");
+  await page.keyboard.press("Escape");
+  // a retained Gemini limit (the summary call failed) caps Gemini routing, so it does fill the meter, even with no windows of its own
+  usage[0].windows = []; usage[0].pools = [{label: "Flash", pct: 10, resets}, {label: "5h", family: "Claude + GPT", pct: 100, resets},
+    {label: "Week", family: "Gemini", pct: 100, resets, retained: true}];
+  await page.evaluate(u => mc.update({...u, ts: Date.now() / 1000}), {...SNAP, usage});
+  const [r] = (await meters(page)).filter(x => x.id === "agy");
+  assert.match(r.text, /^100%/); assert.equal(r.tone, "full"); assert.doesNotMatch(r.title, /n\/a/, "pools without windows still read");
+  await page.click("#foot .um[data-id=agy]");
+  assert.doesNotMatch(await page.textContent("#umpop"), /No limit windows/);
+  await page.keyboard.press("Escape");
+});
+
 test("usage meters: one per agent at the footer's right end, in config order: normal, near the limit, n/a and failed", async page => {
   await page.evaluate(u => mc.update({ts: Date.now() / 1000, scanned: 1, pucks: [], usage: u}), USAGE());
   const m = await meters(page);
@@ -4154,6 +4885,22 @@ test("log view: parametrized tests aren't a loop; Previous jumps skip folded row
 const EXTRAS = {name: "plan-b", usage: {in_tokens: 1820400, out_tokens: 41200, cache_read: 1700000, sessions: 2, cost_cents: 142.3, models: ["claude-opus-5-5"], estimated: true},
   files: {mode: "branch", base: "main", files: [["scripts/queue.py", "3", "1"], ["tests/{old_test.py => new_test.py}", "2", "0"], ["logo.png", "-", "-"]], status: ["M", "R", "A"], cut: false,
     patch: "diff --git a/scripts/queue.py b/scripts/queue.py\nindex 1..2\n--- a/scripts/queue.py\n+++ b/scripts/queue.py\n@@ -1,3 +1,5 @@\n keep\n-old\n+new\n+newer\n+newest\ndiff --git a/tests/new_test.py b/tests/new_test.py\nnew file\n@@ -0,0 +1,2 @@\n+a\n+b\n"}};
+
+test("All output labels unavailable and partial totals", async page => {
+  await page.click(".acard[data-name=plan-b] button.aline");
+  const usage = {missing: 1, breakdown: [{harness: "agy", in_tokens: null}]};
+  await page.evaluate(r => mc.logextras(r), {...EXTRAS, usage});
+  const strip = page.locator("#aout-strip .aos-cost");
+  assert.equal(await strip.textContent(), "Tokens unavailable");
+  await page.evaluate(r => mc.logextras(r), {...EXTRAS, usage: {...usage, sessions: 1, in_tokens: 50, cost_cents: 10}});
+  await strip.hover();
+  assert.equal(await strip.textContent(), "50 tokens (partial)");
+  assert.match(await strip.getAttribute("title"), /agy · tokens unavailable/);
+  const breakdown = [...usage.breakdown, {harness: "claude", in_tokens: 30, out_tokens: 10},
+    {harness: "claude-sub", in_tokens: 5, out_tokens: 5}];
+  await page.evaluate(r => mc.logextras(r), {...EXTRAS, usage: {...usage, breakdown, sessions: 1, in_tokens: 35, out_tokens: 15}});
+  assert.match(await strip.getAttribute("title"), /1 of 2 sessions with readings/);
+});
 
 test("log view: the sessions' cost and tokens in the strip; Files shows what the branch changes, with each file's diff", async page => {
   await openLog(page);

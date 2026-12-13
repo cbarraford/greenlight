@@ -282,6 +282,32 @@ def rebase_identity(row):
             "target": mr.get("target_branch"), "goal": row.get("goal")}
 
 
+def _patch_ids(path, rng):
+    """Each commit's change, in order: a clean rebase keeps every one, and an edit, a drop or a swap doesn't. Nothing
+    for a range with a merge in it. No context lines: a target edit near a hunk changes its context, not the commit.
+    Whitespace counts (--verbatim): an indent is code."""
+    import subprocess  # noqa: PLC0415
+
+    import bins  # noqa: PLC0415
+    try:
+        # a merge's own resolution has no patch here: a history with one proves nothing (the user is asked instead)
+        merges = subprocess.run(bins.argv(["git", "-C", path, "rev-list", "--merges", rng]), capture_output=True, timeout=30, check=False)
+        if merges.returncode or merges.stdout.strip():
+            return []
+        log = subprocess.run(bins.argv(["git", "-C", path, "log", "--topo-order", "-p", "-U0", "--no-color", "--format=commit %H", rng]),
+                             capture_output=True, timeout=30, check=False)
+        ids = subprocess.run(bins.argv(["git", "-C", path, "patch-id", "--verbatim"]), input=log.stdout,
+                             capture_output=True, timeout=30, check=False) if log.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if not ids or ids.returncode:
+        return []
+    # an empty commit has no patch: its place in the list still counts
+    commits = [ln[7:] for ln in log.stdout.decode(errors="replace").splitlines() if ln.startswith("commit ")]
+    patches = {f[1]: f[0] for f in (ln.split() for ln in ids.stdout.decode(errors="replace").splitlines()) if len(f) == 2}
+    return [patches.get(c, "empty") for c in commits]
+
+
 def _trace_branch(path, branch, sha, base, target=None):
     """Require ordinary commits back to a receipt, or completed rebases onto target history back to the PR tip."""
     import local_gates  # noqa: PLC0415
@@ -300,9 +326,9 @@ def _trace_branch(path, branch, sha, base, target=None):
                     or git(path, "merge-base", "--is-ancestor", onto, target) is None
                     or git(path, "merge-base", "--is-ancestor", onto, tip) is None):
                 return False
-            before = git(path, "rev-list", "--count", f"{onto}..{previous}")
-            if not before or before != git(path, "rev-list", "--count", f"{onto}..{tip}"):
-                return False  # a rebase can finish even after dropping commits
+            before = _patch_ids(path, f"{onto}..{previous}")
+            if not before or before != _patch_ids(path, f"{onto}..{tip}"):
+                return False  # a rebase can finish after dropping, swapping or editing commits (a resolution that edits a commit's own lines too)
             rebased = True
         elif not action.startswith("commit: ") or (git(path, "rev-parse", f"{tip}^") or "").strip() != previous:
             return False
@@ -334,9 +360,11 @@ def rebase_matches(row, sha, target_oid):
 
 def _proven(row, sha, target_oid):
     member_entry = entry(row)
-    if member_entry and "rebase" not in member_entry:
-        return _git_rebase_matches(row, sha, target_oid)
     record = (member_entry or {}).get("rebase") or {}
+    # A finished record for an earlier PR head says nothing about this one, so the reflog must trace back to the current head.
+    used = record.get("result") and (record.get("identity") or {}).get("remote") != (row.get("mr") or {}).get("sha")
+    if member_entry and ("rebase" not in member_entry or used):
+        return _git_rebase_matches(row, sha, target_oid)
     result, onto = record.get("result"), record.get("onto")
     if (not sha or not result or not target_oid or not onto or not record.get("assignment") or not record.get("original")
             or record.get("identity") != rebase_identity(row)):
@@ -382,6 +410,26 @@ def push_approval(row, sha):
     ok = (covers and via and (rec.get("answered") or 0) >= (m.get("since") or 0)
           and (rec.get("worktree_id"), rec.get("goal"), rec.get("target_branch")) == (row.get("id"), row.get("goal"), mr.get("target_branch")))
     return rec if ok else None
+
+
+def left_local(row, sha, status):
+    """Your newest answer about this commit over this PR head, in this state, during this hand-off, was anything that
+    doesn't push ("Leave it", "I'll push them myself", or a non-pushing reply): no automatic retry takes it back when the
+    target moves (a new commit, PR head or state asks afresh). Only your reply counts: a model answering for you never
+    stops the work for good."""
+    import asks  # noqa: PLC0415
+    import decisions  # noqa: PLC0415
+    m, prefix = entry(row), hold_key(row, sha, status)
+    if not m or not sha:
+        return False
+    rec = next((d for d in reversed(decisions.load()) if d.get("answer") is not None and d.get("did") != "undone"
+                and str(d.get("key") or "").startswith(prefix)), None)
+    said = " ".join(str((rec or {}).get("answer") or "").split()).lower()
+    pushes = bool(rec and (said == PUSH_IT.lower()
+                           or rec.get("choice") == 0 and (rec.get("options") or [""])[0] == PUSH_IT
+                           or (asks.chosen(rec) or {}).get("pushes")))
+    return bool(rec and said and not pushes and rec.get("answer_via") in decisions.REPLY
+                and (rec.get("answered") or 0) >= (m.get("since") or 0) and rec.get("worktree_id") in (None, row.get("id")))
 
 
 def _push_reason(row, head, tried, blocked):

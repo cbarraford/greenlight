@@ -13,6 +13,7 @@ import ade_common, greenlight, harness, harness_limits, orchestrate, ws_state
 
 HOME = pathlib.Path(os.environ["GREENLIGHT_HOME"])
 greenlight.CONFIG["agents"] = ["agy", "claude", "codex"]
+orchestrate.harness.unavailable = lambda name: None  # simulated launches, independent of local logins
 orchestrate.current_mr_state = orchestrate.scanned_mr_state
 orchestrate.branch_has_open_mr = lambda r: False
 # agy's own screen on 2026-12-10, as Orca's terminal read returns it

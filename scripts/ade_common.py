@@ -10,6 +10,7 @@ import re
 import subprocess
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 
 import bins
@@ -235,15 +236,18 @@ QUESTION = ("This is the bottom of a coding agent's terminal (Claude Code, Codex
 DEAD_RE = re.compile(r"^\s*\W{0,3}\s*(?:(?:API Error:\s*401\s+)?OAuth access token has been revoked|Please run /login|"
                      r"(?:Not logged in\.\s*)?Run `?(?:codex|claude|agy|gemini|opencode|pi) login`?|login expired|"
                      r"API key (?:has expired|is invalid|not valid|expired)|Invalid API key|authentication_error)", re.I)
-_LIMIT_LEFT = r"(?:weekly|5-?hour|daily)(?: usage)? limit:[ \t]*(?:[1-9]\d?|100)% left\b"
+# Codex shortens the notice to fit: "⚠ 5h limit: 25% left · resets at …", then "⚠ weekly 25% left" in a narrow pane.
+_LIMIT_LEFT = r"(?:weekly|5-?hour|5h|daily)(?:(?: usage)? limit:)?[ \t]*(?:only[ \t]+)?(?:[1-9]\d?|100)% left\b"
+_HEADS_UP = re.compile(r"^\s*⚠\ufe0f?\s*Heads up, you have less than \d+% of your [\w-]+ limit left\.(?: Run /status for a breakdown\.)?\s*$", re.I)
 _LIMIT_NOTICE = re.compile(rf"^\s*⚠\ufe0f?\s*{_LIMIT_LEFT}(?:\s*· resets at [^·]+(?:· /status)?)?\s*$", re.I)
 LIMIT_RE = re.compile(r"^\s*\W{0,3}\s*(?:(?:API )?Error:?\s*)?"
                       rf"(?!{_LIMIT_LEFT})(?:(?:You've hit your )?(?:(?:5-?hour|weekly|daily) )?usage limit"
                       r"|limit reached|5-hour limit|weekly limit|out of (?:extra )?usage"
+                      r"|(?:weekly|5-?hour|5h|daily)(?:(?: usage)? limit:)?[ \t]*(?:only[ \t]+)?0% left\b"  # a cut notice at none left
                       r"|exceeded your current quota|insufficient_quota|(?:Individual |Team |Daily |Weekly )?quota reached"
                       r"|(?:You have )?exhausted your daily quota|(?:Your )?quota will reset after)", re.I | re.M)  # a bare RESOURCE_EXHAUSTED is any gRPC error
 BUSY_RE = re.compile(r"esc to interrupt|esc interrupt|\(esc to cancel\b|ctrl\+c to (?:interrupt|stop|cancel)|"
-                     r"^\W{0,3}\S[^(]{0,40}…\s*\(\d+[smh]\b|^\s*[⠀-⣿]\s|\bWorking\s*\(\d+s\b", re.I | re.M)  # spinners and timers
+                     r"^\W{0,3}\S[^(]{0,40}…\s*\(\d+[smh]\b|^\s*[⠀-⣿]\s|\bWorking\s*\((?:\d+[hm] )*\d+[hms]", re.I | re.M)  # spinners and timers
 STATUS_BAR_RE = re.compile(
     r"^\s*\[[^\]\n]{2,60}\]\s*(?:[█▓▒░]{2,}(?:\s*\d+%)?|\d+%\s*\||\S.*\s\|\s*(?:[🖥📁✏️🚀]|\+\d+\s+-\d+|\d+(?:\.\d+)?\s*tok/s))"
 )  # agy/Claude/TUI bottom status bar
@@ -713,10 +717,13 @@ def _state_result(label, p, ask=None):
 
 
 def _join_terminal_wait(rows):
-    """The terminal can wrap even before the clock starts. Join only the timer above a command."""
-    for i in range(len(rows) - 1, 1, -1):
+    """The timer above a command can be wrapped by the terminal, or cut with "…" by Codex, even before its clock starts."""
+    for i in range(len(rows) - 1, 0, -1):
         if not re.match(r"^  └ \S", rows[i]):
             continue
+        if re.match(r"^[◦•] Waiting for background termin[^)]*…$", rows[i - 1]):
+            rows[i - 1] = f"{rows[i - 1][0]} Waiting for background terminal (0s • esc to interrupt)"
+            return
         for j in range(i - 2, max(-1, i - 5), -1):
             if not rows[j].startswith(("◦ Waiting for background", "• Waiting for background")):
                 continue
@@ -733,7 +740,7 @@ def _trim_tail(lines):
     ls = [screen_line(str(x)).rstrip() for x in lines]
     while ls and not ls[-1].strip():
         ls.pop()
-    return [x for x in ls[-60:] if not _LIMIT_NOTICE.match(x)]
+    return [x for x in ls[-60:] if not _LIMIT_NOTICE.match(x) and not _HEADS_UP.match(x)]
 
 
 def _find_ask(nonblank, prompt, idle, passive, ask):
@@ -750,14 +757,53 @@ def _find_ask(nonblank, prompt, idle, passive, ask):
     return ask
 
 
-def _busy_tail_start(rows, busy):
-    """Codex puts the active terminal's command directly below its interruptible wait timer."""
+def _cells(text):
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+
+
+def pane_width(rows):
+    """The widest row, which is the pane's width when one fills it (a wrapped row does, so does Codex's box). ponytail: one
+    less when a space was cut off the end of every full row, so a joined line can miss that space."""
+    return max((_cells(x) for x in rows), default=0)
+
+
+def wrapped_rest(prev, row, width):
+    """What row adds when the pane split prev's line into it (a space cut off at the edge comes back), else ""."""
+    if not row.strip() or re.match(r"^\s*[•◦›❯└─]", row) or _cells(prev) < width - 1:
+        return ""
+    return row if _cells(prev) >= width else " " + row
+
+
+# Codex's timer row without its spaces: a pane narrower than the row wraps it anywhere, dropping a space at the edge.
+CODEX_TIMER_RE = re.compile(r"[◦•][^()]{1,80}\((?:\d+[hms])+•esctointerrupt\)(?:·\d+backgroundterminals?running(?:·/pstoview)?(?:·/stoptoclose)?)?")
+CODEX_WAIT_RE = re.compile(r"^[◦•] Waiting for background terminal \(\d+[hms]\b.*esc to interrupt\)")
+WRAPPED_MAX = 6  # rows one wrapped timer or command may take
+
+
+def _join_codex_timer(rows):
+    """The last Codex timer on one row again when the pane wrapped it. Only its own text joins: any other row stays."""
+    i = next((i for i in range(len(rows) - 1, -1, -1) if re.match(r"^[◦•] [^()]{1,80}\(\d", rows[i])), -1)
+    if i < 0:
+        return rows
+    for n in range(min(WRAPPED_MAX, len(rows) - i), 1, -1):
+        if CODEX_TIMER_RE.fullmatch("".join("".join(rows[i:i + n]).split())):
+            label, _, rest = "".join(rows[i:i + n]).partition("(")
+            clock = " ".join(re.findall(r"\d+[hms]", rest.partition("•")[0]))
+            return [*rows[:i], f"{label.rstrip()} ({clock} • esc to interrupt)", *rows[i + n:]]
+    return rows
+
+
+def _busy_tail_start(rows, busy, width):
+    """Codex puts the active terminal's command directly below its interruptible wait timer. A row that fills the pane
+    (width) goes on in the next one. Codex's own wrapping indents what follows instead."""
     start = busy + 1
-    if (busy >= 0 and start < len(rows)
-            and re.match(r"^[◦•] Waiting for background terminal \(\d+[hms]\b.*esc to interrupt\)", rows[busy])
-            and re.match(r"^  └ \S", rows[start])):
-        return start + 1
-    return start
+    if not (busy >= 0 and start < len(rows) and CODEX_WAIT_RE.match(rows[busy]) and re.match(r"^  └ \S", rows[start])):
+        return start
+    end = start + 1
+    while end < min(len(rows), start + WRAPPED_MAX) and (
+            re.match(r"^    \s*[^\s•◦›❯└─]", rows[end]) or wrapped_rest(rows[end - 1], rows[end], width)):
+        end += 1
+    return end
 
 
 def screen_state(lines, _ask_checked=False):
@@ -768,6 +814,7 @@ def screen_state(lines, _ask_checked=False):
     nonblank = [x for x in ls if x.strip()]
     _join_terminal_wait(nonblank)  # preserve the physical pane rows for command wrapping
     nonblank = nonblank[:footer_start(nonblank)]  # what's under the input box (a status line) is neither output nor the box
+    nonblank = _join_codex_timer(nonblank)
     at = lambda rx: max((i for i, x in enumerate(nonblank) if rx.search(x)), default=-1)
     busy = at(BUSY_RE)
     # A loop is current only if the repeated output is the latest substantive output.
@@ -804,7 +851,7 @@ def screen_state(lines, _ask_checked=False):
                     (x.strip()[:1] in "❯›>" or (BOX_RE.search(x.strip()) and BOX_RE.sub("", x.strip()).strip().startswith(">")))), default=-1)
     menu_tail = lambda x: bool(passive(x) or re.match(r"^\s*\d+\.\s+\S", x) or re.fullmatch(r"Esc to cancel", x.strip(), re.I))
     ask_live = ask >= 0 and ask > answered and ask >= len(nonblank) - 15 and all(menu_tail(x) for x in nonblank[ask + 1:])
-    if busy >= 0 and all(busy_tail(x) for x in nonblank[_busy_tail_start(nonblank, busy):]) and busy > max(dead, limited):
+    if busy >= 0 and all(busy_tail(x) for x in nonblank[_busy_tail_start(nonblank, busy, pane_width(ls)):]) and busy > max(dead, limited):
         label = "working"
     elif error_live(dead) and dead > max(recovered, ask, typed_at, limited):
         label = "logged_out"

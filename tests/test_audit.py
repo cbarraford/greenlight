@@ -839,6 +839,9 @@ with mock.patch.object(audit, "_cmd_gate_push", side_effect=AssertionError("help
         code, out = cli("gate", "push", flag)
         assert code == 0 and "--force-with-lease" in out and "--recorded-rebase" in out
         assert cli("gate", "push", "--execute", flag)[0] == 2
+        for option in ("--kind", "--req", "--target", "--path", "--full-send-generation"):  # never read as an option's value
+            assert cli("gate", "push", "--execute", option, flag)[0] == 2 and cli("gate", "push", option, flag)[0] == 0
+            assert cli("--execute", "gate", "push", option, flag)[0] == 2 and cli("--path", ".", "gate", "push", "--execute", option, flag)[0] == 2
     assert cli("gate", "push", "--unknown", "--execute")[0] == 2
 
 code, out = cli("gate", "push", "--path", wt)

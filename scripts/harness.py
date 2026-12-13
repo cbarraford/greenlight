@@ -46,7 +46,7 @@ import bins
 import diag
 import harness_limits
 import worktree_trust
-from greenlight import CONFIG
+from greenlight import CONFIG, DEFAULT_AGENTS
 from harness_limits import (
     LIMIT_COOLDOWN as LIMIT_COOLDOWN,
     REASON_RES as REASON_RES,
@@ -165,6 +165,25 @@ def binary(name):
     return bins.find(name, override=conf(name).get("bin")) or (alt if bins.is_executable(alt) else name)
 
 
+@functools.lru_cache(maxsize=8)
+def _takes_flag(b, flag):
+    """Whether the CLI at `b` lists `flag` in its --help (older builds reject unknown flags)."""
+    try:
+        out = subprocess.run([b, "--help"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return flag in out
+
+
+def system_follows_resume(name):
+    """Whether a resumed session reads the system flag again on every turn. Claude Code records the first turn's
+    system prompt and replays it on --resume unless --system-prompt-snapshot is off; builds without that flag
+    can't refresh it, so Chief resends changed instructions in the message instead."""
+    if not H[name]["system"]:
+        return False
+    return name != "claude" or _takes_flag(binary(name), "--system-prompt-snapshot")
+
+
 def permissions(name):
     """The permission args for a tool-using run of `name`, headless or interactive: its bypass ones when config.json sets
     harnesses.<name>.bypass to exactly true, else its safe ones (None: it has no sandbox)."""
@@ -226,7 +245,9 @@ def argv(name, text, model=None, effort=None, sid=None, system=None, stream=Fals
             text = json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n"
         cmd = [b, "-p", *perms, *(["--input-format", "stream-json"] if images else []),
                *(["--output-format", "stream-json", "--verbose", "--include-partial-messages"] if stream or images else []),
-               *opt("--append-system-prompt", system), *opt("--model", model), *opt("--effort", effort), *opt("--resume", sid),
+               *opt("--append-system-prompt", system),
+               *(["--system-prompt-snapshot", "off"] if system and sid and system_follows_resume(name) else []),  # resumes only: no probe for a fresh call
+               *opt("--model", model), *opt("--effort", effort), *opt("--resume", sid),
                *(["--settings", json.dumps(settings)] if settings and tools else []),
                *(["--allowedTools", *allow] if allow and tools else [])]  # last: it takes every argument after it
     elif name == "codex":
@@ -383,9 +404,13 @@ def clear_caches() -> None:
     harness_limits.clear_caches()
 
 
+def _codex_path():
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "models_cache.json"
+
+
 def _codex_cache():
     global _CODEX_CACHE_STATE
-    path = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "models_cache.json"
+    path = _codex_path()
     try:
         st = path.stat()
         key = (str(path), *diag.stat_key(path, st))
@@ -400,7 +425,9 @@ def _codex_cache():
     except (OSError, ValueError):
         return []
     ms = d.get("models") if isinstance(d, dict) else d
-    parsed = [m for m in ms or [] if isinstance(m, dict) and isinstance(m.get("slug"), str)]
+    if not isinstance(ms, list):
+        return []
+    parsed = [m for m in ms if isinstance(m, dict) and isinstance(m.get("slug"), str)]
     with _CODEX_CACHE_LOCK:
         _CODEX_CACHE_STATE = (key, [dict(m) for m in parsed])
     return parsed
@@ -429,53 +456,145 @@ def installed(name):
     return bins.is_executable(b) if os.sep in b else bool(shutil.which(b))
 
 
-def _id(h, slug):
-    return slug if harness_of(slug) == h else f"{h}:{slug}"
-
-
-def _agy_models():
-    """`agy models` (slug, tab, name), cached for a day: it asks the network."""
-    from greenlight import STATE
-    cache = STATE / "models-agy.json"
+def _probe_login(name: str) -> bool:
+    # A fallback probe also runs before the primary starts. Bound its cost, and
+    # keep all output private (login status can print part of an API key).
+    command = "login" if name == "codex" else "auth"
     try:
-        with open(cache) as f:
+        p = subprocess.run([binary(name), command, "status"], capture_output=True, text=True, timeout=10 if name == "claude" else 2)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return False
+    stdout = (p.stdout or "").strip()
+    combined = f"{stdout}\n{p.stderr or ''}"
+    if name == "codex":
+        return p.returncode == 0 and any(line.strip().lower().startswith("logged in") for line in combined.splitlines())
+    if stdout:
+        with contextlib.suppress(ValueError):
+            data = json.loads(stdout)
+            if isinstance(data, dict) and "loggedIn" in data:
+                return data["loggedIn"] is True
+    return p.returncode == 0 and not is_unavailable_error(combined)
+
+
+def _credentials(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _has_token(data: Any, *keys: str) -> bool:
+    return isinstance(data, dict) and any(isinstance(data.get(k), str) and data[k].strip() for k in keys)
+
+
+def unavailable(name: str) -> str | None:
+    """Local preflight, independent of model quota. Never start a paid turn to probe login."""
+    name = canonical(name)
+    if name not in H or not installed(name):
+        return "missing"
+    if name == "claude":
+        if not (os.environ.get("ANTHROPIC_API_KEY", "").strip() or os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
+                or _probe_login(name)):
+            return "auth"
+    elif name == "codex" and not os.environ.get("OPENAI_API_KEY", "").strip():
+        auth = _credentials(Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "auth.json")
+        if not (_has_token(auth, "OPENAI_API_KEY", "token") or _has_token(auth.get("tokens"), "access_token", "refresh_token")):
+            return None if _probe_login(name) else "auth"  # Codex can keep credentials in the OS keyring
+    elif name == "agy":
+        token = _credentials(Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").get("token")
+        if not _has_token(token, "access_token", "refresh_token"):
+            return "auth"
+    return None
+
+
+def _id(h, slug):
+    return slug if route(slug) == (h, slug) else f"{h}:{slug}"
+
+
+def _cli_rows(h, text):
+    for line in text.splitlines():
+        if h == "agy":
+            slug, sep, label = line.partition("\t")
+            if sep:
+                yield slug.strip(), label.strip() or slug.strip()
+        elif h == "opencode":
+            if "/" in line:
+                yield line.strip(), line.strip()
+        else:  # pi --list-models: provider, model, context, ...
+            cols = line.split()
+            if len(cols) >= 3 and cols[0].lower() != "provider" and cols[2][:1].isdigit():
+                slug = "/".join(cols[:2])
+                yield slug, slug
+
+
+def _valid_rows(rows):
+    if not isinstance(rows, list):
+        return []
+    return [(r[0], r[1]) for r in rows if isinstance(r, (tuple, list)) and len(r) == 2
+            and isinstance(r[0], str) and MODEL_RE.fullmatch(r[0]) and isinstance(r[1], str) and r[1].strip()]
+
+
+def _cli_models(h):
+    """Keep the last usable catalog if discovery fails after the daily refresh."""
+    from greenlight import STATE
+    cache = STATE / f"models-{h}.json"
+    previous = []
+    try:
+        with cache.open() as f:
             d = json.load(f)
-        if time.time() - d["t"] < 86400:
-            return d["models"]
+        previous = _valid_rows(d["models"])
+        if previous and 0 <= time.time() - d["t"] < 86400:
+            return previous, "cached"
     except (OSError, ValueError, KeyError, TypeError):
         pass
     try:
-        out = subprocess.run([binary("agy"), "models"], capture_output=True, text=True, timeout=45).stdout
-    except (OSError, subprocess.SubprocessError):
-        return []
-    ms = [line.split("\t", 1) for line in out.splitlines() if "\t" in line]
-    ms = [[a.strip(), b.strip()] for a, b in ms if a.strip()]
-    if ms:
-        from _gl import state_io  # noqa: PLC0415
-        state_io.write_json_atomic(cache, {"t": time.time(), "models": ms})
-    return ms
+        cmd = [binary(h), "--list-models" if h == "pi" else "models"]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=15, cwd=Path.home())
+        rows = _valid_rows(list(_cli_rows(h, result.stdout))) if result.returncode == 0 else []
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        rows = []
+    if not rows:
+        return previous, "stale cache" if previous else "unavailable"
+    from _gl import state_io  # noqa: PLC0415
+    with contextlib.suppress(OSError):
+        state_io.write_json_atomic(cache, {"t": time.time(), "models": rows})
+    return rows, "live"
+
+
+def _catalog(h):
+    if h == "claude":
+        return CLAUDE_MODELS, "bundled"
+    if h == "gemini":
+        return [("auto", "Auto"), ("pro", "Pro"), ("flash", "Flash")], "bundled"
+    if h != "codex":
+        return _cli_models(h)
+    rows = _valid_rows([(m["slug"], m.get("display_name") or m["slug"]) for m in _codex_cache()
+                        if m.get("visibility", "list") == "list"])
+    try:
+        age = time.time() - _codex_path().stat().st_mtime
+    except OSError:
+        age = float("inf")
+    return rows, ("cached" if 0 <= age < 86400 else "stale cache") if rows else "unavailable"
 
 
 def models():
-    """Every model the installed harnesses offer: [{id, name, harness}], ids as route() takes them."""
+    """Routable choices and a default per installed harness. Source describes the catalog on the default row."""
     out = []
-    if installed("claude"):
-        out += [{"id": i, "name": n, "harness": "claude"} for i, n in CLAUDE_MODELS]
-    if installed("codex"):
-        cached = _codex_cache()
-        # Older Codex sessions can overwrite the shared catalog. Respect explicit hidden entries.
-        pinned = conf("codex").get("model")
-        if isinstance(pinned, str) and MODEL_RE.fullmatch(pinned) and not any(m["slug"] == pinned for m in cached):
-            cached.insert(0, {"slug": pinned})
-        out += [{"id": _id("codex", m["slug"]), "name": m.get("display_name") or m["slug"], "harness": "codex"}
-                for m in cached if m.get("visibility", "list") == "list"]
-        out.append({"id": "codex", "name": "Codex default", "harness": "codex"})
-    if installed("agy"):
-        out += [{"id": _id("agy", s), "name": n if s.startswith("gemini-") else f"{n} · agy", "harness": "agy"} for s, n in _agy_models()]
-        out.append({"id": "agy", "name": "Antigravity default", "harness": "agy"})
-    for h, n in (("opencode", "OpenCode"), ("pi", "Pi"), ("gemini", "Gemini CLI")):
+    for h, n in (("claude", "Claude"), ("codex", "Codex"), ("agy", "Antigravity"),
+                 ("opencode", "OpenCode"), ("pi", "Pi"), ("gemini", "Gemini CLI")):
         if installed(h):
-            out.append({"id": h, "name": n, "harness": h})
+            rows, source = _catalog(h)
+            choices = dict(rows)
+            pinned = conf(h).get("model")
+            if isinstance(pinned, str) and MODEL_RE.fullmatch(pinned) and pinned not in choices:
+                if h != "codex" or not any(m["slug"] == pinned for m in _codex_cache()):
+                    out.append({"id": _id(h, pinned), "name": pinned, "harness": h, "source": "configured"})
+            for slug, label in choices.items():
+                if h == "agy" and not slug.startswith("gemini-"):
+                    label += " · agy"
+                out.append({"id": _id(h, slug), "name": label, "harness": h, "source": source})
+            out.append({"id": h, "name": f"{n} default", "harness": h, "source": source})
     return out
 
 
@@ -582,7 +701,7 @@ def fallback_chain(
         chain.append((fh, fm, fb_e if fb_e is not None else effort))
     if fallbacks is not None:
         return chain
-    configured = agents if agents is not None else [*(CONFIG.get("agents") or ("claude", "codex")), *(CONFIG.get("harnesses") or {}), default]
+    configured = agents if agents is not None else [*(CONFIG.get("agents") or DEFAULT_AGENTS), *(CONFIG.get("harnesses") or {}), default]
     used = {h for h, _ in seen} | set(exclude)
     for raw_h in configured:
         fh = canonical(raw_h)
@@ -604,12 +723,32 @@ def order_by_availability(
     ready: list[Candidate] = []
     reasons: dict[Candidate, str] = {}
     for entry in chain:
-        why = is_capped(entry[0], entry[1], now=now)
+        why = is_capped(canonical(entry[0]), entry[1], now=now)
         if why:
             reasons[entry] = why
         else:
             ready.append(entry)
     return ready, reasons
+
+
+def eligible(
+    chain: Sequence[Candidate], *, quota_checked: bool = False, record: bool = False, local: bool = True,
+) -> tuple[list[Candidate], list[str]]:
+    """Filter a launch plan without losing model pins or probing a harness twice.
+    `record`: the caller launches the result, so a skipped first choice is a `model_fallback`.
+    `local=False`: the agent runs on another host, so this machine's binaries and logins say nothing about it (quota still does)."""
+    ready, skipped = (list(chain), {}) if quota_checked else order_by_availability(chain)
+    checks = {h: unavailable(h) if local else None for h in dict.fromkeys(entry[0] for entry in ready)}
+    reasons = []
+    for entry in chain:
+        h, model, _ = entry
+        if why := skipped.get(entry) or checks.get(h):
+            diag.event("candidate_skip", harness=canonical(h) if canonical(h) in H else "unknown", reason=why)
+            reasons.append(f"{h}:{model} ({why})" if model else f"{h} ({why})")
+    launch = [entry for entry in ready if not checks[entry[0]]]
+    if record and launch and chain and launch[0] != chain[0] and (why := skipped.get(chain[0]) or checks.get(chain[0][0])):
+        _emit_fallback(chain[0][0], launch[0][0], launch[0][1], why)
+    return launch, reasons
 
 
 def available_fallbacks(chain: Sequence[Candidate]) -> list[Candidate]:

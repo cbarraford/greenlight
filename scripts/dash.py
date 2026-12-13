@@ -329,15 +329,18 @@ from prompt_store import (
     workspace_chain,
 )
 
-def _live_goal_guard(path, r):
-    """Re-read the live goal before an automatic merge or push. Return an error if held, parked or changed."""
+def _live_goal_guard(path, r, push=False):
+    """Re-read the live goal before an automatic merge or push. Return an error if held, parked or changed.
+    push: the PR title a "Merge #N: <title>" goal copies in is a name, not a hold. A merge stays strict about it."""
     live_goals = ade_common.goals()
     live_goal = (live_goals.get(path) or "").strip() if isinstance(live_goals, dict) else ""
     scanned_comment = ((r.get("comment") if "comment" in r else r.get("goal")) or "").strip()
     if live_goal:
-        if greenlight.HOLD_RE.search(live_goal) or greenlight.PARKED_RE.search(live_goal) or greenlight.AUTOMATION_RE.search(live_goal):
-            return "workspace goal is held or parked"
         ws = {**r, "goal": live_goal, "comment": live_goal}
+        stop = greenlight.publish_stop(ws, r.get("mr") or {}) if push else any(
+            rx.search(live_goal) for rx in (greenlight.HOLD_RE, greenlight.PARKED_RE, greenlight.AUTOMATION_RE))
+        if stop:
+            return "workspace goal is held or parked"
         ws.pop("_intents", None)
         live_intents = greenlight.intents(ws, r.get("mr") or {})
         if live_intents.get("is_held") or live_intents.get("is_parked"):
@@ -925,21 +928,44 @@ def _puck_mr(r, frame):
     return mr_out
 
 
+def _printed_since_scan(agent):
+    """The worktree printed after the scan read its screen, so a question from that reading may be answered."""
+    read, now = agent.get("read_at"), agent.get("last_output_at")
+    return agent.get("state") == "none" or bool(read and now and read != now)
+
+
+def _live_wait(row, agent):
+    """The prompt the agent is stopped on now. The scan's wording holds only while the screen it read is still there."""
+    action, state = (row.get("next") or {}).get("action") or "", agent.get("state")
+    scanned = action if (row.get("next") or {}).get("owner") == "me" and action.startswith("agent is waiting") else ""
+    asks = greenlight.prompt_text(agent)[:300] if state == "waiting" else ""
+    if state == "working" or not (asks or scanned):
+        return ""
+    if asks:
+        return scanned if scanned.endswith(": " + asks) else greenlight.waiting_action(agent)
+    if not _printed_since_scan(agent):
+        return scanned
+    note = greenlight.DIVERGED_NOTE if scanned.endswith(greenlight.DIVERGED_NOTE) else ""
+    return greenlight.waiting_action(agent) + note if state == "waiting" else ""
+
+
 def _full_send_status(row, card, agent):
     mr = row.get("mr") or {}
+    wait = _live_wait(row, agent)
     if rebase := row.get("rebase"):
         files = rebase["files"]
         prefix = "Rebasing" if agent.get("state") == "working" else "Rebase interrupted"
-        if rebase.get("question") and agent.get("state") != "working":
+        if wait:
+            return f"Decision required · {wait} · {prefix} · {', '.join(files)}"
+        if rebase.get("question") and agent.get("state") != "working" and not _printed_since_scan(agent):
             return f"Decision required · {rebase['question']} · {prefix} · {', '.join(files)}"
         risks = [s for s in card.get("open_risks") or [] if isinstance(s, str)]
         if agent.get("last"):
             risks.append(agent["last"][-500:])
         detail = " · ".join([", ".join(files), *risks[-2:]])
         return f"{prefix} · {len(files)} unresolved files · {detail}".rstrip(" ·")
-    nxt = row.get("next") or {}
-    if nxt.get("owner") == "me" and (nxt.get("action") or "").startswith("agent is waiting") and agent.get("state") != "working":
-        return "Decision required · " + nxt["action"]
+    if wait:
+        return "Decision required · " + wait
     hold = card.get("rereview_hold") or {}
     if hold.get("sha") and hold["sha"] == mr.get("sha") and hold.get("target") == mr.get("target_branch"):
         detail = hold.get("summary") or next((e.get("detail") for e in card.get("activity") or []
@@ -1201,7 +1227,7 @@ def _apply_sidebar_scan(item, r, w, ag, frame, blk):
         if mr.get("state") in ("merged", "closed"):  # done: Center shows it, no longer parked
             item.pop("parked", None)
         item["mr"] = {k: mr.get(k) for k in ("ref", "web_url", "title", "state", "draft", "pipeline", "conflicts",
-                                                 "rebase", "threads", "mergeable", "by", "assignees",
+                                                 "rebase", "threads", "mergeable", "by", "assignees", "pipeline_url",
                                                  "target_branch", "labels", "milestone", "description", "sha", "verify")}
 
 
@@ -1545,9 +1571,9 @@ def local_twin(w, twins):
     return next((x for x in twins if greenlight.is_local(x) and same(x)), w)
 
 
-def _launch_available(launch, agent, pick=None, fallback_order=None, defer_agent=None, verifier=None):
+def _launch_available(launch, agent, pick=None, fallback_order=None, defer_agent=None, verifier=None, local=True):
     """Start a workspace agent on a configured model with quota left."""
-    chain = workspace_chain(pick or (agent, None, None))
+    chain = workspace_chain(pick or (harness.canonical(agent), None, None))
     if fallback_order:
         ranks = {name: i for i, name in enumerate(fallback_order)}
         ordered = sorted(chain[1:] if pick else chain,
@@ -1557,8 +1583,8 @@ def _launch_available(launch, agent, pick=None, fallback_order=None, defer_agent
         chain = fullsend.verifier_candidates(verifier, chain)
         if not chain:
             return None, {"error": "Choose a verifier model different from the Full send model."}
-    ready = harness.available_fallbacks(chain)
-    error = "All configured workspace models are at their usage limits."
+    ready, skips = harness.eligible(chain, record=True, local=local)
+    error = "No eligible workspace models: " + ", ".join(skips)
     for i, (engine, model, effort) in enumerate(ready):
         try:
             result = launch(engine, model, effort, retry=i > 0)
@@ -1599,7 +1625,7 @@ def _tree_new_launch(call, w, new, wid, goal, gate):
     def launch_remote(engine, model, effort, **_):
         return call("agent", "launch", "--agent", engine, "--worktree", f"id:{wid}",
                     *(["--prompt", prompt] if goal else []), *launch_flags((engine, model, effort)))
-    return _launch_available(launch_remote, agent)[1]
+    return _launch_available(launch_remote, agent, local=False)[1]
 
 
 def tree_new(path, o):
@@ -2016,7 +2042,7 @@ def suggest(name, model=None, effort="low", fallbacks=None):
             return {"name": name, "error": f"no workspace {name}"}
         cache, s, key = DASH / "suggest" / f"{safe(name)}.json", p["sig"], p.get("suggest_key") or p["sig"]
         cached = cached_suggest(name)
-        if fresh_suggest(cached, p):
+        if usable_suggest(cached, p):
             sp["op"] = "hit"
             if "key" not in cached and p.get("suggest_key"):  # an entry from before suggest_key: keyed from now on
                 with contextlib.suppress(OSError):
@@ -2138,6 +2164,12 @@ def fresh_suggest(sg, p):
             and (p.get("advice") is not None or "advice" in sg))
 
 
+def usable_suggest(sg, p):
+    """Both the snapshot and a direct reply must have a current, runnable prompt."""
+    prompt = sg.get("prompt")
+    return isinstance(prompt, str) and bool(prompt.strip()) and not sg.get("stale") and not sg.get("error") and fresh_suggest(sg, p)
+
+
 def suggest_key(r, att=None, adv=None, blk=None):
     """What a next step is written from: the step, who holds it and the lifecycle's move (the scan's, before the agent's
     state is laid over it), the MR's state, CI, conflicts, threads and verdict, the attempts on this stage, and the goal.
@@ -2155,6 +2187,8 @@ def suggest_key(r, att=None, adv=None, blk=None):
         nx.get("step"), nx.get("owner"), "logged out" in (nx.get("action") or ""), life.get("at"), life.get("by"),
         (lifestage.block_of(r, blk) or {}).get("reason"), (r.get("goal") or "").strip(),
         mr.get("iid"), mr.get("state"), mr.get("draft"), failed, jobs, bool(mr.get("conflicts")), bool(mr.get("threads")),
+        # A failed job can recur on another head. Never reuse a fix across a change of target or approval gate.
+        *([mr.get("sha"), mr.get("target_branch"), mr.get("approvals_required"), mr.get("approvals")] if failed else []),
         mr.get("threads_fingerprint") if mr.get("threads") else None,
         v.get("verdict"), v.get("stale"), v.get("round"), att.get("count", 0), bool(att.get("stuck")), adv is None,
     ], default=str).encode()).hexdigest()[:12]
@@ -2174,7 +2208,7 @@ def suggestion_fields(name, r, att, adv, blk, s=None, *, frame=None):
             frame.suggestions[name] = cached_suggest(name)
         sg = frame.suggestions[name]
     out: dict = {"suggest_key": key, "suggestion": None}
-    if isinstance(sg.get("prompt"), str) and sg["prompt"] and fresh_suggest(sg, {"sig": s, "suggest_key": key, "advice": adv}):
+    if usable_suggest(sg, {"sig": s, "suggest_key": key, "advice": adv}):
         out["suggestion"] = {"label": sg["label"], "prompt": sg["prompt"], "advice": sg.get("advice") or ""}
         return out
     for old in _stale_candidates(name, sg, frame):
@@ -2312,6 +2346,10 @@ def _check_saved_fix(row, w):
         return "Inspect local work before starting a Full send fix."
     if row.get("card") and orchestrate.parked(row, {}, ws_state.decision_records()):
         return "Answer the pending decision before starting a Full send fix."
+    if orchestrate.target_unconfirmed(row):
+        return "Confirm the request's new target branch before starting a Full send fix."
+    if orchestrate.peer_left_push(row, state_io.read_json(greenlight.STATE / "last.json", {}).get("rows") or []):
+        return "Another workspace has your decision about this request. Answer it there first."
     try:
         if orchestrate.current_mr_state(row) != orchestrate.scanned_mr_state(row):
             return "The request changed. Refresh before starting a fix."
@@ -2347,6 +2385,8 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
         prompt, err = _saved_prompt(row, name, kind, prompt, unattended)
         if err:
             return {"error": err}
+        if generation:  # a fix that may publish asks the unanswered question first, whatever the last agent's state
+            prompt += orchestrate._lost_question(row, any_state=True)
     card_key = row.get("card") or name
     if row and "Prior attempt failed" not in prompt and (not saved or _attempt_step(row, kind, saved)):  # never another stage's failures
         card = ws_state.load(card_key)
@@ -2376,7 +2416,7 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
         return greenlight.orca("agent", "launch", "--agent", engine, "--worktree", f"id:{w['worktreeId']}",
                                "--prompt", prompt + push_rule, *launch_flags((engine, model, effort)))
     a, result = _launch_available(launch, agent, pick, fallback_order=rest if kind == "verify" else None,
-                                  defer_agent=builder, verifier=row if kind == "verify" else None)
+                                  defer_agent=builder, verifier=row if kind == "verify" else None, local=greenlight.is_local(w))
     if a is None:
         return result
     if step := _attempt_step(row, kind, saved):
@@ -4143,7 +4183,7 @@ def trees_payload(listings=None, listed_at=None, *, frame=None, board=None):
             ug, hm = f_ug.result(), f_hm.result()
     # listOk: the listing is complete (tmux and every ADE answered): a worktree or session it lacks may still be there
     return {"trees": ts, "listOk": tmux_ok and not failed, "listedAt": at, "panes": bp, "repoHosts": rh,
-            "agents": harness.uncapped_first(greenlight.CONFIG.get("agents") or ["claude", "codex"]),  # the page's default: one with quota
+            "agents": harness.uncapped_first(greenlight.CONFIG.get("agents") or greenlight.DEFAULT_AGENTS),  # the page's default: one with quota
             "usage": ug,
             **({"hostMetrics": hm} if hm else {}), **({"pane_events": pe} if pe else {}), **sf}
 
@@ -4190,6 +4230,18 @@ _RELAY_LAST: dict[tuple[str, str, str], float] = {}
 def _poke(*_):
     global _poked
     _poked = True
+
+
+def poke_streams():
+    """This user's `dash.py stream`s send their next frame now (SIGUSR1, _poke): after something the board must show at once,
+    such as an answer reaching its agent. Only the python processes: USR1 would end the `sh -c` an app's ssh wraps one in."""
+    with contextlib.suppress(Exception):
+        ps = subprocess.run(["ps", "-axo", "pid=,uid=,command="], capture_output=True, text=True, timeout=5).stdout
+        for pid, uid, cmd in (r.split(None, 2) for r in ps.splitlines() if len(r.split(None, 2)) == 3):
+            argv = cmd.split()
+            if int(uid) == os.getuid() and os.path.basename(argv[0]).startswith("python") and len(argv) > 2 \
+                    and argv[1].endswith("dash.py") and argv[2] == "stream":
+                os.kill(int(pid), signal.SIGUSR1)
 
 
 def _take_stdin():

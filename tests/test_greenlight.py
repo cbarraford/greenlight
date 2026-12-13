@@ -133,6 +133,12 @@ remembered = {"wid": {"comment": "", "goal": "Merge !12: old", "branch": "featur
 assert greenlight.goal_with_backfill("", "wid", remembered, "feature", 34) == ("", True)
 assert greenlight.goal_with_backfill("", "wid", remembered, "other-branch", 12) == ("", True)
 scoped_backfill = {"wid": remembered["wid"] | {"forge": "github", "project": "octo/a"}}
+# A paired host's worktree keeps its host in the scan row (its agents run there); this machine's leave the key out.
+_wt = {"worktreeId": "wid", "displayName": "x", "path": "/x", "repoId": "r", "agents": []}
+assert greenlight.workspace_row(_wt | {"hostId": "paired"}, "x", "github", "octo/a", {})[0]["hostId"] == "paired"
+assert not greenlight.is_local(greenlight.workspace_row(_wt | {"hostId": "paired"}, "x", "github", "octo/a", {})[0])
+for _local in ({}, {"hostId": "local"}, {"hostId": None}):
+    assert "hostId" not in greenlight.workspace_row(_wt | _local, "x", "github", "octo/a", {})[0]
 assert greenlight.goal_with_backfill("", "wid", scoped_backfill, "feature", 12, "github", "octo/a")[1] is False
 assert greenlight.goal_with_backfill("", "wid", scoped_backfill, "feature", 12, "github", "octo/b")[1] is True
 assert greenlight.goal_with_backfill("", "wid", remembered, "feature", 12, "github", "octo/a")[1] is True
@@ -830,7 +836,7 @@ print("github ok")
 
 # --- config.json knobs
 (greenlight.STATE / "config.json").write_text('{"merge_method": "squash"}')
-assert greenlight.config()["merge_method"] == "squash" and greenlight.config()["agents"] == ["claude", "codex"]
+assert greenlight.config()["merge_method"] == "squash" and greenlight.config()["agents"] == ["claude", "codex", "agy"]
 cfg, greenlight.CONFIG = greenlight.CONFIG, greenlight.config()
 with mock.patch.object(audit, "merge_verdict", return_value={"ok": True, "failed": [], "target_oid": "base1"}):
     assert greenlight.evaluate(ws(), mr(), None)["cmd"][-1] == "--squash"

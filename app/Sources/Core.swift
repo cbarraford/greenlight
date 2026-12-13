@@ -189,7 +189,7 @@ final class Core: ObservableObject {
     @Published var queue: [Queued] = []
     /// spoken: a voice-mode turn. It takes the tray's files (and refusals) when said; waits: files were still being read then, so it takes
     /// the tray's files when it goes, and holds until they're read.
-    struct Queued { let text: String; var shown: String? = nil; var files: [ChatFile] = []; var spoken = false, waits = false; var refused: [String] = []; var note = ""; var on: String? = nil; var call: String? = nil; var display: String { shown ?? text } }  // note: for Chief, not shown; on: a host other than chatHost; call: Run.handOff
+    struct Queued { let text: String; var shown: String? = nil; var files: [ChatFile] = []; var spoken = false, waits = false; var refused: [String] = []; var note = ""; var on: String? = nil; var call: String? = nil; var answering: Answering? = nil; var display: String { shown ?? text } }  // note: for Chief, not shown; on: a host other than chatHost; call: Run.handOff
     @Published var files: [ChatFile] = []  // attached in the composer, sent with the next message
     @Published var fileNote = ""  // why the last file didn't attach; clears itself
     @Published var dropping = false  // files dragged over the chat
@@ -343,7 +343,7 @@ final class Core: ObservableObject {
                     })
                 }
                 approvalsRev &+= 1  // the issuing provider may now be selected
-                msgs.append(Msg(.note, isClaude ? "Back to the Claude conversation." : "\(modelName) keeps its own conversation, separate from Claude's."))
+                msgs.append(Msg(.note, "\(modelName) will continue with recent exchanges from this chat."))
                 context = 0; window = 0; run?.meterStale = true  // the meter was the other harness's: tokens only until this one reports
                 if run == nil && !hasPendingApproval { next() }
             }
@@ -582,29 +582,34 @@ final class Core: ObservableObject {
         look += 1
     }
 
+    var modelSources = [String: String]()
     @Published var availableModels: [(String, String)] = models
-    var modelsLoaded = false
-    var modelsLoading = false
+    @Published var modelDiscovery = ModelDiscovery.idle
     func loadModels() {
-        guard !modelsLoaded && !modelsLoading else { return }
-        modelsLoading = true
+        guard modelDiscovery == .idle || modelDiscovery == .failed else { return }
+        modelDiscovery = .loading
         var out = ""
         ssh("\(py)/harness.py models", onLine: { out += $0 }, onExit: { [weak self] code in
             let parsed: [(String, String)]
+            let sources: [String: String]
             if code == 0, let data = out.data(using: .utf8),
                let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                sources = rows.reduce(into: [:]) { map, row in
+                    if let id = row["id"] as? String { map[id] = row["source"] as? String }
+                }
                 parsed = rows.compactMap { r in
                     guard let id = r["id"] as? String, !id.isEmpty, let name = r["name"] as? String, !name.isEmpty else { return nil }
                     return (name, id)
                 }
             } else {
+                sources = [:]
                 parsed = []
             }
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.modelsLoading = false
+                self.modelDiscovery = parsed.isEmpty ? .failed : .loaded
                 if !parsed.isEmpty {
-                    self.modelsLoaded = true
+                    self.modelSources = sources
                     self.availableModels = parsed
                 }
             }
@@ -640,6 +645,7 @@ final class Core: ObservableObject {
     @Published var ctxOpen = false  // the chat footer's Context popover
     @Published var hostMetricsOpen = false  // the chat header's host resource metrics popover
     var reloadFluid: () -> Void = {}
+    var onAnswer: (_ q: Question, _ text: String, _ state: String, _ why: String?) -> Void = { _, _, _, _ in }  // App: the dashboard's mc.answerState
     // Empty: the bundled dashboard.html.
     @Published var customPage = false  // Settings' Source is Custom while its location field is still empty
     @Published var fluidURL = ud.string(forKey: "customPageURL") ?? "" { didSet { ud.set(fluidURL, forKey: "customPageURL") } }
@@ -915,9 +921,39 @@ final class Core: ObservableObject {
         if doSend {
             let tag = q.decisionID.map { "@\($0)" } ?? ""
             let prefix = q.ping ? "(Replying to your question: " : "(Replying to your chat question #\(number)\(tag): "
-            send("\(prefix)\"\(q.text)\")\n\(text)", shown: text, on: q.host ?? (q.ping ? host : nil))
+            let msg = "\(prefix)\"\(q.text)\")\n\(text)", on = q.host ?? (q.ping ? host : nil)
+            onAnswer(q, text, "sending", nil)
+            if q.ping && !selftest { return deliver(q, text, msg, on: on ?? host) }
+            send(msg, shown: text, on: on, answering: Answering(q: q, text: text))
         }
         if !doSend && text == "(dismissed)" && !selftest { dismissOn([q]) }  // the ✕: autonomy.py's gate counts it against its kind
+    }
+    /// A ping's answer is recorded by the host that asked before anything else (decisions.py deliver, about a second, never behind a
+    /// running turn): one the tick carries out starts there now with no Chief turn; Chief still gets a typed reply, or a kind only it
+    /// acts on. One that didn't land, or whose question no longer stands, comes back to answer again with the reason.
+    private func deliver(_ q: Question, _ text: String, _ msg: String, on h: String) {
+        var out = ""
+        _ = ssh("\(pyCmd(on: h))/decisions.py answer", on: h, stdin: msg, onLine: { out += $0 }, onExit: { [weak self] rc in
+            guard let self else { return }
+            let r = out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+            switch rc == 0 ? r["did"] as? String : nil {
+            case "tick":
+                self.msgs.append(Msg(.you, text)); self.msgs.append(Msg(.note, r["said"] as? String ?? "Sent."))
+                self.onAnswer(q, text, r["agent"] as? Bool == true ? "sent" : "done", nil)
+            case "chief":  // recorded (an id), or Chief's turn records it: Sent once it has; its turn's end is the last word
+                if r["id"] != nil { self.onAnswer(q, text, "sent", nil) }
+                self.send(msg, shown: text, on: h, answering: Answering(q: q, text: text))
+            case "stale":  // closed or answered otherwise there: it stays closed here too; the dashboard offers a question written for now
+                for i in self.questions.indices where self.questions[i].id == q.id { self.questions[i].answer = "(resolved: \(r["why"] as? String ?? "changed"))" }
+                self.onAnswer(q, text, "stale", r["why"] as? String ?? "the question changed")
+            default: self.answerBack(q, text, "failed", r["why"] as? String ?? "\(hostDisplayName(h)) didn't answer (exit \(rc))")
+            }
+        })
+    }
+    /// Not delivered: the question waits again, and the dashboard says why with Retry.
+    func answerBack(_ q: Question, _ text: String, _ state: String, _ why: String) {
+        for i in questions.indices where questions[i].id == q.id && questions[i].answer == text { questions[i].answer = nil }
+        onAnswer(q, text, state, why)
     }
     private func dismissal(_ q: Question, _ reason: String = "dismissed", ordinal: Bool = false) -> [String: Any] {
         let same = questions.filter { !$0.ping && ($0.answer == nil || $0.id == q.id) && $0.text == q.text && sameHost(askedOn($0), askedOn(q)) }
@@ -1213,21 +1249,22 @@ final class Core: ObservableObject {
         let fs = q.waits ? files : q.files, no = q.waits ? refused : q.refused
         if q.waits { files = []; refused = [] }
         let told = no.isEmpty ? "" : "(Greenlight, not said by the user: files they tried to attach weren't: \(no.joined(separator: " ")) Tell them briefly.)\n"
-        send(told + q.note + q.text, shown: q.display, files: fs, spoken: q.spoken, on: q.on, call: q.call)  // send() adds voiceNote
+        send(told + q.note + q.text, shown: q.display, files: fs, spoken: q.spoken, on: q.on, call: q.call, answering: q.answering)  // send() adds voiceNote
     }
 
     /// on: the host whose Chief takes this turn (an inbox ping's, which may not be the one the chat is switched to); nil: chatHost.
-    func send(_ text: String, shown: String? = nil, files fs: [ChatFile] = [], spoken: Bool = false, on target: String? = nil, call: String? = nil) {
+    func send(_ text: String, shown: String? = nil, files fs: [ChatFile] = [], spoken: Bool = false, on target: String? = nil, call: String? = nil,
+              answering: Answering? = nil) {
         active()
         newerMessage()  // a newer message: the user moved on, or told Chief themselves
         let h = target ?? chatHost
-        if run != nil || clearingCount(on: h) > 0 { queue.append(Queued(text: text, shown: shown, files: fs, spoken: spoken, on: target, call: call)); return }  // after Clear's `new`: it deletes attachments
+        if run != nil || clearingCount(on: h) > 0 { queue.append(Queued(text: text, shown: shown, files: fs, spoken: spoken, on: target, call: call, answering: answering)); return }  // after Clear's `new`: it deletes attachments
         expireApprovals(as: "expired_replaced", save: false, only: { sameHost($0.host ?? chatHost, h) })
         let you = [shown ?? text, fs.map { "📎 \($0.name)" }.joined(separator: "  ")].filter { !$0.isEmpty }.joined(separator: "\n")
         msgs.append(Msg(.you, you))
         if !sameHost(h, chatHost) {  // the asking host's Chief gets the bare reply decisions.heard matches: not this chat's hexes, focus, --done or --only
             msgs.append(Msg(.note, "Answered on \(hostDisplayName(h)), where the question was asked."))
-            let r = Run(shown ?? text, on: h); r.spoken = spoken; r.handOff = call; r.meterStale = true
+            let r = Run(shown ?? text, on: h); r.spoken = spoken; r.handOff = call; r.meterStale = true; r.answering = answering
             return start(r, chatSend(on: h, scoped: false), tellDone: false, stdin: text)
         }
         var payload = voice.on ? voiceNote + text : text
@@ -1241,7 +1278,7 @@ final class Core: ObservableObject {
             payload = "(Greenlight, not typed by the user: they were last in \(focus). \"This\", \"here\" or \"it\" likely means that.)\n" + payload
             focusSent = focus
         }
-        if fs.isEmpty { let r = Run(shown ?? text, on: h); r.spoken = spoken; r.handOff = call; return start(r, chatSend(on: h), stdin: payload) }  // spoken: began() draws its instant card
+        if fs.isEmpty { let r = Run(shown ?? text, on: h); r.spoken = spoken; r.handOff = call; r.answering = answering; return start(r, chatSend(on: h), stdin: payload) }  // spoken: began() draws its instant card
         // chat.py send --attach: the message and the files as one JSON object (attach.py)
         let body = (try? JSONSerialization.data(withJSONObject: ["text": payload, "files": fs.map(\.json)])).map { String(decoding: $0, as: UTF8.self) } ?? ""
         let r = Run(you, on: h); r.files = fs; r.text = shown ?? text; r.spoken = spoken; r.handOff = call
@@ -1336,8 +1373,11 @@ final class Core: ObservableObject {
         }
     }
 
+    // A provider switch resets the meter even when that provider has a session to compact.
+    var canCompact: Bool { run == nil && clearing == 0 }
+
     func compact() {
-        guard run == nil, clearing == 0, isClaude else { return }
+        guard canCompact else { return }
         let only = scope().map { " --only \(shellQuote($0))" } ?? ""  // the window's session, the one `send` resumes (#168)
         start(Run("Compact context", on: chatHost), "\(chief) compact --model \(shellQuote(model))" + only, tellDone: false, stdin: "")
     }
@@ -1595,7 +1635,10 @@ final class Core: ObservableObject {
             if w > 0 || ok, !r.meterStale { window = w }  // a good turn without a window (codex unread, opencode, pi): unknown, not the last harness's
             var text = j["text"] as? String ?? ""
             if !ok, let note = staleBackendNote(model: r.model, error: text, host: r.runHost, code: hostPaths(for: r.runHost).code) { text = note }
-            if r.question == "Compact context" { text = text.isEmpty ? "Compacted. Context is now \(kfmt(context))." : text }
+            if r.question == "Compact context" {
+                if ok, !r.meterStale, j["context"] as? Int == 0 { context = 0 }
+                if text.isEmpty { text = "Compacted. Context is now \(kfmt(context))." }
+            }
             finish(r, ok: ok, text: r.stopping ? "Stopped." : text, questionStatus: j["question_status"] as? String,
                    questionID: j["question_id"] as? String)
         default: break
@@ -1604,6 +1647,7 @@ final class Core: ObservableObject {
 
     private func finish(_ r: Run, ok: Bool, text: String, questionStatus: String? = nil, questionID: String? = nil) {
         ud.removeObject(forKey: pendingKey)
+        if let a = r.answering { if ok && !r.stopping { onAnswer(a.q, a.text, "done", nil) } else { answerBack(a.q, a.text, "failed", String(text.prefix(200))) } }
         if !ok { keepDone(r.told + doneSince); r.told = [] }  // Chief may not have heard them: the next turn says them again
         log(.chief, name, ok ? .status : .failed, (ok ? "replied in \(fmt(Date().timeIntervalSince(r.start)))" : "ended: \(text)")
             + (outTok > 0 ? " · ↓ \(kfmt(outTok)) tokens" : "") + (ok && r.watch && text.lowercased().hasPrefix("(nothing)") ? " · nothing to ask" : ""))
@@ -1655,6 +1699,7 @@ final class Core: ObservableObject {
         if ok && !options.isEmpty {
             var q = Question(text: body, options: options, ping: false)
             q.host = r.runHost  // retain the asking host when this window later switches projects
+            q.rows = st.hexes.map { resolveHexes($0, pucks, scope: onChat ? scope() : nil) }
             q.decisionID = questionID
             questions.append(q); chatQ = q
         }

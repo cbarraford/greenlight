@@ -14,6 +14,7 @@ from chat import Norm
 @pytest.fixture()
 def harness_env(gl_home, monkeypatch):
     monkeypatch.setattr(harness, "binary", lambda n: n)
+    monkeypatch.setattr(harness, "_takes_flag", lambda b, flag: True)  # the installed CLI's --help: see test_claude_snapshot_probe
     monkeypatch.setattr(harness.diag, "version", lambda: "deadbeef")
     monkeypatch.setenv("CODEX_HOME", str(gl_home / "codex"))  # no models cache: an effort passes as asked
     return harness.CONFIG.setdefault("harnesses", {})
@@ -21,7 +22,8 @@ def harness_env(gl_home, monkeypatch):
 
 def test_argv_safe_defaults(harness_env):
     assert harness.argv("claude", "hi", model="m", sid="s1", system="SYS")[0] == [
-        "claude", "-p", "--permission-mode", "acceptEdits", "--append-system-prompt", "SYS", "--model", "m", "--resume", "s1",
+        "claude", "-p", "--permission-mode", "acceptEdits", "--append-system-prompt", "SYS", "--system-prompt-snapshot", "off",
+        "--model", "m", "--resume", "s1",
     ]
     cmd, text = harness.argv("codex", "hi", effort="max", system="SYS", stream=True)
     assert cmd == [
@@ -38,6 +40,25 @@ def test_argv_safe_defaults(harness_env):
     ]
     with pytest.raises(ValueError, match="bypass"):
         harness.argv("pi", "hi")
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_claude_snapshot_probe(gl_home, monkeypatch, supported):
+    # Claude Code replays the first turn's system prompt on --resume unless --system-prompt-snapshot is off; a build
+    # whose --help lacks the flag would reject it, so argv drops it and Chief refreshes instructions in the message.
+    fake = gl_home / ("claude-new" if supported else "claude-old")
+    flag = "  --system-prompt-snapshot <on|off>  Record the system prompt once" if supported else "  --model <model>"
+    fake.write_text(f"#!/bin/sh\ncat <<'EOF'\n{flag}\nEOF\n")
+    fake.chmod(0o700)
+    monkeypatch.setattr(harness, "binary", lambda n: str(fake))
+    cmd = harness.argv("claude", "hi", sid="s1", system="SYS")[0]
+    assert ("--system-prompt-snapshot" in cmd) is supported
+    if supported:
+        assert cmd[cmd.index("--system-prompt-snapshot") + 1] == "off"
+    assert harness.system_follows_resume("claude") is supported
+    assert "--system-prompt-snapshot" not in harness.argv("claude", "hi", sid="s1")[0]  # no system prompt, nothing to refresh
+    assert "--system-prompt-snapshot" not in harness.argv("claude", "hi", system="SYS")[0]  # a fresh call reads it anyway
+    assert harness.system_follows_resume("codex") is False
 
 
 def test_argv_bypass_and_interactive(harness_env):
@@ -237,6 +258,8 @@ def test_models_lists_every_installed_harness(harness_env, gl_home, monkeypatch)
         return harness.subprocess.CompletedProcess(cmd, 0, stdout=agy_out, stderr="")
     monkeypatch.setattr(harness.subprocess, "run", run)
     ms = {m["id"]: m for m in harness.models()}
+    sources = {i: m.pop("source") for i, m in ms.items()}  # every row names where it came from (KeyError otherwise)
+    assert sources["gpt-6-luna"] == "cached" and sources["agy:claude-opus-5-5-high"] == sources["agy"] == "live"
     assert ms["claude-opus-5-5"]["harness"] == "claude" and ms["gpt-6-luna"] == {"id": "gpt-6-luna", "name": "GPT-6-Luna", "harness": "codex"}
     assert "secret" not in ms and "codex:secret" not in ms and ms["codex:astra-9"]["harness"] == "codex" and "codex" in ms
     assert ms["gemini-4-neon-low"]["name"] == "Gemini 4 Neon (Low)"
@@ -596,7 +619,7 @@ def test_ask_reactive_multi_provider_and_proactive_fallback(synthetic_controls, 
     assert seen == ["claude"]
 
 
-def test_chat_and_decide_and_dash_fallback(harness_env, gl_home, monkeypatch):
+def test_chat_and_decide_and_dash_fallback(signed_in_agents, harness_env, gl_home, monkeypatch):
     import auto
     import chat
     import dash
@@ -918,6 +941,7 @@ def test_prompt_only_runners_in_scratch_worktree(gl_home, git_repo, monkeypatch)
     import bughunt
 
     repo = git_repo()
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture")
     marker = repo / "modified"
     private = repo / "CLAUDE.md"
     private.write_text("private instructions")
@@ -1075,6 +1099,7 @@ def test_sec3_toolless_gemini_skip_trust_and_isolated_cwd(harness_env, tmp_path,
 def test_restricted_fallback_distinguishes_missing_from_non_executable(gl_home, monkeypatch):
     import bughunt
 
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture")
     cli = gl_home / "claude"
     monkeypatch.setitem(harness.CONFIG, "harnesses", {"claude": {"bin": str(cli)}})
     monkeypatch.setitem(harness.CONFIG, "model_fallbacks", {"review": ["claude:sonnet"]})
@@ -1088,3 +1113,58 @@ def test_restricted_fallback_distinguishes_missing_from_non_executable(gl_home, 
         assert reasons == [reason, reason]
         reasons.clear()
         cli.touch()
+
+
+def test_catalog_sources_and_stale_discovery(gl_home, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(gl_home))
+    monkeypatch.setattr(harness, "CONFIG", {"harnesses": {}})
+    for name, output in (("agy", "bad"), ("opencode", "vendor/model"), ("pi", "provider model context\nvendor lite 128K")):
+        exe = gl_home / name
+        exe.write_text(f"#!/bin/sh\necho '{output}'\n")
+        exe.chmod(0o700)
+        harness.CONFIG["harnesses"][name] = {"bin": str(exe)}
+    monkeypatch.setattr(harness, "installed", lambda h: True)
+    (gl_home / "models-agy.json").write_text(json.dumps({"t": 1, "models": [["gemini-test", "Test"], ["--flag", "bad"], 5]}))
+    cache = gl_home / "models_cache.json"
+    cache.write_text(json.dumps({"models": [{"slug": "gpt-test"}, {"slug": "bad space"}]}))
+    harness.os.utime(cache, (1, 1))
+    rows = {m["id"]: m for m in harness.models()}
+    assert all(harness.route(h) == (h, None) and h in rows for h in harness.H)
+    assert rows["gemini-test"]["source"] == rows["gpt-test"]["source"] == "stale cache"
+    assert rows["claude"]["source"] == rows["gemini:flash"]["source"] == "bundled"
+    assert rows["pi:vendor/lite"]["source"] == rows["opencode:vendor/model"]["source"] == "live"
+    assert "agy:--flag" not in rows and "codex:bad space" not in rows
+    cache.write_text('{"models":42}')
+    (gl_home / "models-agy.json").unlink()
+    rows = {m["id"]: m for m in harness.models()}
+    assert rows["agy"]["source"] == rows["codex"]["source"] == "unavailable"
+    assert rows["opencode:vendor/model"]["source"] == "cached"
+
+
+def test_eligible_records_a_fallback_when_the_first_choice_is_skipped(gl_home, monkeypatch):
+    events = []
+    monkeypatch.setattr(harness, "_emit_fallback", lambda *args: events.append(args))
+    monkeypatch.setattr(harness, "unavailable", lambda h: "auth" if h == "claude" else None)
+    chain = [("claude", "opus", None), ("codex", "gpt-test", None)]
+    assert harness.eligible(chain)[0] == [("codex", "gpt-test", None)] and not events  # a lookup launches nothing
+    assert harness.eligible(chain, record=True)[0] == [("codex", "gpt-test", None)]
+    assert events == [("claude", "codex", "gpt-test", "auth")]
+    events.clear()
+    monkeypatch.setattr(harness, "unavailable", lambda h: None)
+    monkeypatch.setattr(harness, "is_capped", lambda h, m, now=None: "cooldown" if m == "opus" else None)
+    assert harness.eligible(chain, record=True)[0] == [("codex", "gpt-test", None)]
+    assert events == [("claude", "codex", "gpt-test", "cooldown")]
+    events.clear()
+    monkeypatch.setattr(harness, "is_capped", lambda h, m, now=None: None)
+    assert harness.eligible(chain, record=True)[0] == chain and not events  # first choice launches: no fallback
+    monkeypatch.setattr(harness, "unavailable", lambda h: "missing")
+    assert harness.eligible(chain, record=True)[0] == [] and not events  # nothing launches: nothing to fall back to
+
+
+def test_eligible_on_another_host_skips_local_checks_but_keeps_quota(gl_home, monkeypatch):
+    monkeypatch.setattr(harness, "unavailable", lambda h: "missing")
+    chain = [("claude", "opus", None), ("codex", "gpt-test", None)]
+    assert harness.eligible(chain)[0] == []
+    assert harness.eligible(chain, local=False) == (chain, [])
+    monkeypatch.setattr(harness, "is_capped", lambda h, m, now=None: "cooldown" if h == "claude" else None)
+    assert harness.eligible(chain, local=False) == ([("codex", "gpt-test", None)], ["claude:opus (cooldown)"])

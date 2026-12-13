@@ -112,7 +112,7 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .btn{height:28px;padding:0 var(--sp-3);border-radius:var(--r-1);border:0;background:var(--fill);color:var(--text);font-size:var(--fs-2);font-weight:500;display:flex;align-items:center;gap:6px;white-space:nowrap;
   transition:transform var(--t-press) var(--ease)}  /* colour changes are instant: a theme switch never animates */
 .btn:hover:not(:disabled){background:var(--fill-hover)} .btn:active:not(:disabled){background:var(--fill-active);transform:scale(.97)}
-.btn:disabled{color:var(--faint);cursor:default}
+.btn:disabled,.btn.nx[aria-disabled=true]{color:var(--faint);cursor:default}
 .btn.go,.btn.primary,.btn.ans{background:var(--accent-solid);color:var(--on-accent);font-weight:600}
 .btn.go:hover:not(:disabled),.btn.primary:hover:not(:disabled),.btn.ans:hover:not(:disabled){background:var(--accent-hover)}
 .btn.go:disabled,.btn.primary:disabled,.btn.ans:disabled{background:var(--fill);color:var(--faint)}
@@ -159,12 +159,13 @@ body.hasdock main{padding-right:var(--dock-w)}
 .urow .uplan{color:var(--ds-fg-muted);font:var(--ds-type-caption);overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .urow .sp{flex:1}
 .urow .urr,.urow .ur{color:var(--ds-fg-muted);font:var(--ds-type-caption);white-space:nowrap}
 .urow .uwin{display:grid;grid-template-columns:56px 1fr 36px 64px;align-items:center;gap:var(--ds-space-8);padding-left:var(--ds-space-24);font:var(--ds-type-caption)}
+.urow .uwin .ul{overflow-wrap:anywhere}
 .urow .uwin .ubar{width:100%} .urow .uwin .upct{text-align:right} .urow .uwin .ur{text-align:right}
 .urow .unote{display:flex;gap:var(--ds-space-4);align-items:flex-start;padding-left:var(--ds-space-24);color:var(--ds-fg-muted);font:var(--ds-type-caption)}
 .urow .unote.bad{color:var(--ds-status-crashed-fg)} .urow .unote .dsi{flex-shrink:0;margin-top:1px}
 .umpop .ufoot{color:var(--ds-fg-faint);font:var(--ds-type-caption)}
 /* usage-meters:end */
-#umpop{z-index:40} .foot .ums{margin-left:auto} .foot.tightest .ums{flex-shrink:1;min-width:0;overflow:hidden}  /* the meters end the footer (issue 393), on a workspace page too (no spacer there) */
+#umpop{z-index:40} .foot .ums{margin-left:auto} .foot.tightest .ums{flex-shrink:1;min-width:0;overflow-x:auto;scrollbar-width:none}  /* the meters end the footer (issue 393), on a workspace page too (no spacer there) */
 .live::before{content:"";display:inline-block;width:6px;height:6px;border-radius:var(--r-full);background:var(--accent);margin-right:6px;vertical-align:1px}
 .live.off::before{background:var(--gray)}
 .live.connecting::before{background:var(--blue)} .live.bad{color:var(--red-ink)} .live.bad::before{background:var(--red)}
@@ -664,7 +665,7 @@ body.parkhot #park .dslot.target .sock polygon{fill:var(--fill-hover)}
 #hcard .hacts .btn:not(.go):not(.ans){background:var(--fill);color:var(--text)}
 #hcard .btn.nx{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;row-gap:2px;width:100%;height:auto;padding:var(--sp-2) var(--sp-3);border:0;background:var(--fill);color:var(--text);font-weight:500;text-align:left}
 #hcard .btn.nx::before{content:"Next step";grid-row:1;grid-column:1;font-size:var(--fs-1);font-weight:500;color:var(--text3)} #hcard .btn.nx::after{content:"›";grid-row:1/3;grid-column:2;color:var(--text3)} #hcard .btn.nx:hover:not(:disabled){background:var(--fill-hover)}
-#hcard .btn.nx:disabled{color:var(--text3)} #hcard .btn.nx.old::before{content:"Next step · Updating…"} #hcard .btn.nx.old::after{visibility:hidden}
+#hcard .btn.nx:is(:disabled,[aria-disabled=true]){color:var(--text3)} #hcard .btn.nx.old::before{content:"Next step · Updating…"} #hcard .btn.nx.old::after{visibility:hidden}
 /* moves: the most urgent is the view's primary; the rest sit under "Also" */
 #hcard .mvs{display:flex;flex-direction:column;gap:var(--sp-2)}
 #hcard .mv{display:flex;border-radius:var(--r-1)} #hcard .mv button{border:0;font:inherit;background:var(--accent-solid);color:var(--on-accent)}
@@ -1756,8 +1757,41 @@ function questionsByWorkspace(asked){
   return byName;
 }
 function lift(p, questions){
-  const q = questions.get(p.name)?.find(q => askedHere(q, p));
-  return q ? Object.assign({}, p, {state: "needs", was: p.state, why: "greenlight asked: " + String(q.text).split("\n")[0], asked: q}) : p;
+  const a = ui.ansd[p.name], mine = a && askedHere(a, p), back = mine && ANS_BACK.includes(a.state);
+  if (mine && !back) return Object.assign({}, p, {state: a.state === "working" ? "working" : "queued", was: p.state, why: ansSay(a), action: ansSay(a), asked: null,
+    answering: a, agent: {...p.agent, state: a.state === "working" ? "working" : "none"}});  // its question is answered: never "needs you" again from an older frame
+  const q = questions.get(p.name)?.find(q => askedHere(q, p)) || (back && a.state === "failed" ? ansQ(a, p.name) : null);  // stale: closed there, so not offered again
+  const l = q ? Object.assign({}, p, {state: "needs", was: p.state, why: "greenlight asked: " + String(q.text).split("\n")[0], asked: q}) : p;
+  return back ? {...l, answerErr: a} : l;
+}
+/* an answer on its way, by workspace (the click, then mc.answerState from Core.answer): its rows and hexes leave "needs you" at once and
+   say Sending, then Sent once the asking host recorded it, then Agent working once a frame shows its agent at it. Only that, the
+   snapshot no longer needing you, or a new question lets go, so an older frame never brings the answered one back. failed/stale:
+   it didn't land (the question is back, with why and Retry), or its question was closed or answered there (why, and Ask again:
+   the sheet has one written for where it is now) */
+const ANS_BACK = ["failed", "stale"], ANS_HOLD = 300e3, ANS_DONE = 3000;  // ms: no word for this long (a tick that never ran), the snapshot has the row again; Sent shows this long when nothing follows
+function ansSay(a){
+  const t = `“${short(a.text, 60)}”`;
+  return a.state === "sending" ? `Sending ${t}…` : a.state === "working" ? `Agent working on ${t}` : a.state === "stale" ? `Not sent: ${t} answers a question that changed (${short(a.why || "", 140)})`
+    : a.state === "failed" ? `Didn't send ${t}: ${short(a.why || "", 160)}` : `Sent ${t}`;
+}
+const ansPuck = (n, a) => arr(ui.raw?.pucks).find(p => p.name === n && askedHere(a, p));  // this frame's, on the asking host: never its twin on another
+function ansStart(q, text){  // the click: within this frame, not after a round trip
+  for (const n of arr(q.ws)) ui.ansd[n] = {id: q.id, q: q.text, options: q.options, text, host: q.host, primary: q.primary, state: "sending", at: Date.now(), was: ansPuck(n, q)?.agent?.state};
+  relift(); render();
+}
+const ansQ = (a, name) => ({id: a.id, text: a.q, options: a.options, ws: [name], host: a.host, primary: a.primary});  // the question an answer on its way answered
+function ansPost(q, text){ ansStart(q, text); post({cmd: "answerPing", id: q.id, text}) }
+function ansSettle(questions){  // before the rows lift: what the latest frame and bell say about each answer on its way
+  for (const [n, a] of Object.entries(ui.ansd)) {
+    const p = ansPuck(n, a), qs = questions.get(n) || [], inBell = qs.some(q => q.id === a.id);
+    if (!p || qs.some(q => q.id !== a.id) || Date.now() - a.at > ANS_HOLD) { delete ui.ansd[n]; continue }  // gone, or a new question (one asked again too): it shows
+    if (a.state === "stale") continue;
+    if (a.state === "failed") { if (inBell) a.inBell = true; else if (a.inBell) delete ui.ansd[n]; continue }  // dismissed or resolved since
+    if (p.agent?.state === "working" && a.was !== "working" && a.state !== "sending") a.state = "working";
+    const since = a.ack && ui.frameAt > a.ack, moved = since && a.state === "sent" && p.agent?.state !== a.was && p.agent?.state !== "working";
+    if (moved || (a.state === "working" || a.was === "working" && since) && !fsNeeds(p)) delete ui.ansd[n];  // a frame since agrees (or its agent already did it, between frames): its own row says it
+  }
 }
 /* the ping's host is the puck's (a same-named twin on the other host isn't asked); a puck with no _runHost (one host's snapshot,
    unmerged) is greenlight's own host's, as Swift's askedKey() reads it */
@@ -1768,6 +1802,7 @@ function relift(){
   if (!ui.raw) return;
   searchStale();  // after mc.steward / mc.fullsend change a puck in place
   const questions = questionsByWorkspace(ui.bell.asked || []);
+  ansSettle(questions);
   ui.snap = {...ui.raw, pucks: ui.raw.pucks.map(p => lift(p, questions))};
   const rm = new Map(), sm = new Map(), tm = new Map();
   for (const p of ui.raw.pucks) if (!rm.has(p.name)) rm.set(p.name, p);
@@ -1969,7 +2004,7 @@ const mrRef = mr => mr.ref || "!" + mr.iid;  // "!5131" (GitLab MR) or "#23" (Gi
 const forgeName = mr => mr.forge === "github" ? "GitHub" : "GitLab";
 function hexLabel(p){
   return {num: p.mr && p.mr.iid ? mrRef(p.mr) : "No MR",
-    sub: p.state === "needs" && p.step !== "review" ? (p.agent && p.agent.state === "waiting" ? (trustAsking(p) ? "Open" : "Answer") : "Needs you") : p.state === "crashed" ? "Crashed" : fixCI(p) ? "Fix CI" : !(p.mr && p.mr.iid) ? "Goal" : HEXSUB[p.step] || STEP_NAMES[p.step] || p.step || ""};
+    sub: p.state === "needs" && p.step !== "review" ? (p.agent && p.agent.state === "waiting" ? (trustAsking(p) ? "Open" : "Answer") : "Needs you") : p.state === "crashed" ? "Crashed" : showFixCI(p) ? "Fix CI" : !(p.mr && p.mr.iid) ? "Goal" : HEXSUB[p.step] || STEP_NAMES[p.step] || p.step || ""};
 }
 const fixCI = p => p.step === "ci_green" && p.mr && p.mr.pipeline === "failed";  // the step is green CI and the last pipeline failed
 /* opts: {num, sub} override the label, stacked draws two cards behind, compact = number only, who = the workspace's name in place of the number */
@@ -2397,7 +2432,7 @@ function topBar(fsAll){
       h("span", {class:"muted", "aria-hidden":"true"}, "›"), h("span", {class:"mono bcrumb", title: ui.page.name}, ui.page.name),
       h("span", {style:"flex-grow:1"}));
     const busy = p && p.agent && p.agent.state === "working" ? "Its agent is working" : null;
-    if (p && mr.iid) for (const y of arr(p.moves).filter(y => Object.hasOwn(MOVE, y.kind) && y.kind !== "review")) {  // the MR's fixes, as on the hover card: threads, CI, conflicts
+    if (p && mr.iid) for (const y of currentMoves(p).filter(y => Object.hasOwn(MOVE, y.kind) && y.kind !== "review")) {  // the MR's fixes, as on the hover card: threads, CI, conflicts
       const [l, sub, short] = MOVE[y.kind](mr, y);
       bar.append(h("button", {class:"btn", disabled: !!busy, title: busy || `${l}\n${sub}`, onclick: () => post(moveRequest(p, y))}, h("i", {class:"mdot", style:"background:" + DOT[y.kind]}), y.kind === "threads" ? l : short));
     }
@@ -2495,15 +2530,25 @@ const UM_STALE = 600;  // seconds: older windows say how old they are
 function umEl(tag, cls, ...kids){ const e = document.createElement(tag); if (cls) e.className = cls; for (const k of kids) if (k != null && k !== false) e.append(k); return e }
 const umMark = id => ({claude: "claude", codex: "openai", agy: "agy", gemini: "agy"}[id] || "terminal");
 const umTone = pct => { const r = Math.round(pct); return r >= 100 ? "full" : r >= 80 ? "near" : "" };  // amber near the limit, red at it
-const umWins = p => Array.isArray(p.windows) ? p.windows.filter(w => w && typeof w === "object") : [];
+function umWins(p){
+  const wins = Array.isArray(p.pools) ? p.pools : p.windows;
+  return Array.isArray(wins) ? wins.filter(w => w && typeof w === "object") : [];
+}
+const umScope = x => [x.family, x.retained ? "Last known limit" : ""].filter(Boolean).join(" · ");
+const umMissing = x => x.resets > 0 && x.resets <= Date.now() / 1000 ? "reset" : "unavailable";
 // a window that has reset since it was read: its old % no longer holds and there is no new reading yet (null: shown as "—")
 function umPct(w){
   if (!w || typeof w !== "object" || (w.resets > 0 && w.resets <= Date.now() / 1000)) return null;
   return Number.isFinite(w.pct) ? Math.max(0, Math.min(100, w.pct)) : null;
 }
 const umPctText = pct => pct == null ? "—" : `${Math.round(pct)}%`;
+// the headline (meter %, colour, reset): the pools that count the card's own quota, as usage.counts_gemini() splits them. agy's
+// Claude- or GPT-only pools show in the popover but don't fill the Antigravity meter (routing still sends it Gemini work); a
+// retained Gemini limit does. Without pools: the windows.
+const umGemini = w => w.family ? /\bGemini\b/.test(w.family) : !/^(claude|gpt)/i.test(String(w.label || ""));
+const umCard = p => Array.isArray(p.pools) ? umWins(p).filter(umGemini) : umWins(p);
 function umTight(p){  // the fullest window; of two that read the same %, the one that resets later (it holds you longer)
-  const ws = umWins(p); let best = null, bestPct = -1;
+  const ws = umCard(p); let best = null, bestPct = -1;
   for (const w of ws) {
     const pct = umPct(w), r = Math.round(pct ?? -1), b = Math.round(bestPct);
     if (pct != null && (best == null || r > b || (r === b && (w.resets || 0) > (best.resets || 0)))) { best = w; bestPct = pct }
@@ -2523,7 +2568,8 @@ function umSays(p){  // a meter's words: its tooltip and accessible label
   const w = umTight(p), name = p.name + (p.plan ? ` (${p.plan})` : "");
   if (p.state === "na" || (p.state !== "failed" && !w)) return `${name}: usage n/a` + (p.note ? `\n${p.note}` : "");
   if (p.state === "failed" && !w) return `${name}: refresh failed` + (p.note ? `\n${p.note}` : "");
-  const lines = [name, ...umWins(p).map(x => { const pct = umPct(x), left = umIn(x.resets); return pct == null ? `${x.label}: reset since, no new reading` : `${x.label}: ${umPctText(pct)} used` + (left ? `, resets in ${left}` : "") })];
+  const lines = [name, ...umWins(p).map(x => { const pct = umPct(x), left = umIn(x.resets), label = [umScope(x), x.label].filter(Boolean).join(" ");
+    return pct == null ? `${label}: ${umMissing(x) === "reset" ? "reset since, no new reading" : "unavailable"}` : `${label}: ${umPctText(pct)} used` + (left ? `, resets in ${left}` : "") })];
   const ago = umAgo(p.at);
   if (p.state === "failed") lines.push(`Refresh failed: ${p.note || "no answer"}.` + (ago ? ` These are from ${ago}.` : ""));
   else if (umStale(p)) lines.push(`As of ${ago}` + (p.note ? ` (${p.note})` : ""));
@@ -2567,10 +2613,16 @@ function umRow(p){
   const wLeft = w && p.state !== "na" ? umIn(w.resets) : "";
   r.append(umEl("div", "urh", dsIcon(umMark(p.id), 16, {cls: "umk"}), umEl("b", "", p.name), p.plan ? umEl("span", "uplan", p.plan) : null, umEl("span", "sp"),
     wLeft ? umEl("span", "urr", `Resets in ${wLeft}`) : null));
+  let scope = "";
   if (p.state !== "na") for (const x of umWins(p)) {
     const pct = umPct(x), left = umIn(x.resets);
-    r.append(umEl("div", "uwin", umEl("span", "ul", x.label), umBar(pct ?? 0), umEl("span", "upct", umPctText(pct)), umEl("span", "ur", pct == null ? "reset" : left ? `in ${left}` : "")));
+    const next = umScope(x);
+    if (next !== scope) r.append(umEl("div", "unote", next || "Other pools"));
+    scope = next;
+    r.append(umEl("div", "uwin", umEl("span", "ul", x.label), umBar(pct ?? 0), umEl("span", "upct", umPctText(pct)), umEl("span", "ur", pct == null ? umMissing(x) : left ? `in ${left}` : "")));
   }
+  if (umWins(p).some(x => x.family) || ["agy", "claude", "pi", "gemini"].includes(p.id) && umWins(p).some(x => /^(opus|sonnet|fable|haiku|claude|gpt|gemini|flash|pro|lite)$/i.test(x.label)))
+    r.append(umEl("div", "unote", "When a family pool is full, routing skips its models until reset."));
   const n = umNote(p, w); if (n) r.append(n);
   return r;
 }
@@ -2777,7 +2829,7 @@ function listSignals(p){
     p.step === "milestone" ? sig("flag", "No milestone") : null,
     need ? sig("pips", [pips(appr, need), `${appr}/${need} approvals`], appr >= need ? "--green" : null) : null);
 }
-const stepTag = p => p.state === "crashed" ? "Crashed" : fixCI(p) ? "Fix CI" : HEXSUB[p.step] || STEP_NAMES[p.step] || p.step || "";
+const stepTag = p => p.state === "crashed" ? "Crashed" : showFixCI(p) ? "Fix CI" : HEXSUB[p.step] || STEP_NAMES[p.step] || p.step || "";
 function listAgent(p){
   const a = p.agent, t0 = agentSince(p), go = e => { e.stopPropagation(); openPage(p.name) };
   const av = () => a.type ? agentAv(a.type, 9, "av xs") : null;
@@ -3058,7 +3110,8 @@ function fsGlyph(p){  // its state as glyph and colour together (§2.4): [icon, 
   if (p.state === "working" || p.agent.state === "working") return ["working", "working", "Working"];
   return p.state === "queued" ? ["queued", "queued", "Queued"] : ["waiting", "waiting", "Waiting"];
 }
-function fsNow(p){  // what it's on: its agent's question, Chief's, else Chief's latest move, else what the scan says
+function fsNow(p){  // what it's on: your answer on its way, its agent's question, Chief's, else Chief's latest move, else what the scan says
+  if (p.answering || p.answerErr) return ansSay(p.answering || p.answerErr);
   if (asking(p)) return short(agentAsk(p) || p.why, 200);
   if (p.full_send_status) return short(p.full_send_status, 200);
   if (p.asked) return short(p.why, 200);
@@ -3067,7 +3120,9 @@ function fsNow(p){  // what it's on: its agent's question, Chief's, else Chief's
 }
 function fsGo(p, primary){  // a Full send row that needs you always reads Answer and opens its question over the view, Jump inside it; one that doesn't
   // reads Jump (issue 421): down to its session in the Basement (toBasement: attach, continue, or a shell in its worktree)
-  const ask = fsNeeds(p) || !!p.asked, l = ask ? "Answer" : "Jump";
+  const ask = fsNeeds(p) || !!p.asked, l = ask ? "Answer" : "Jump", e = p.answerErr;
+  if (e) return h("button", {type: "button", id: "fsans-" + cssId(p.name), class: "btn sm " + (primary ? "primary" : "sec"), "aria-label": `${e.state === "stale" ? "Ask again about" : "Retry your answer on"} ${p.name}`,
+    "aria-haspopup": e.state === "stale" ? "dialog" : null, title: ansSay(e), onclick: ev => { ev.stopPropagation(); if (e.state === "stale") openAnswer(p.name); else ansPost(p.asked, e.text) }}, e.state === "stale" ? "Ask again" : "Retry");
   if (!ask && !p.path) return null;  // no worktree: toBasement would do nothing
   return h("button", {type: "button", id: "fsans-" + cssId(p.name), class: "btn sm " + (primary ? "primary" : "sec"), "aria-label": `${l} ${p.name}`, "aria-haspopup": ask ? "dialog" : null,
     title: ask ? "See what it needs and answer it" : basementTip(p), onclick: e => { e.stopPropagation(); if (ask) openAnswer(p.name); else toBasement(p.name) }}, l);
@@ -3294,7 +3349,7 @@ function lifecycle(p, ml){
     const mark = t === "ok" && !now ? icon("check", 12) : t === "bad" ? icon("close", 12) : t === "run" ? icon("working", 12) : null;
     return h("li", {"aria-current": now ? "step" : null, style: (tok ? `--c:${c(tok)};` : "") + (i <= cur && t === "ok" ? `--lc:${c("--green")}` : "")},
       h("span", {class:"rb" + (t === "ok" && !now ? " ok" : tok ? " on" : "")}, mark),
-      h("b", {style: now ? `color:${ink(tok)}` : ""}, STEP_GOALS[k] || STEP_NAMES[k] || cap(String(k).replace(/_/g, " "))),
+      h("b", {style: now ? `color:${ink(tok)}` : ""}, now && showFixCI(p) && k === "ci_green" ? "Fix CI" : STEP_GOALS[k] || STEP_NAMES[k] || cap(String(k).replace(/_/g, " "))),
       h("span", {class:"n", title: k === "ci_green" ? ciSay(ml, p.mr || {})[0] : note, style: tok && tok !== "--green" ? `color:${ink(tok)}` : ""}, now && !mark && !t && (wait || p.state === "raised") ? "waiting on you" : note));
   })));
 }
@@ -3328,7 +3383,7 @@ function insights(r){
 }
 function ciSay(ml, mr){  // [text, tone, icon]
   const jobs = arr(ml.jobs), ok = jobs.filter(j => j.status === "success").length, run = jobs.filter(j => ["running", "pending"].includes(j.status)).length, bad = jobs.filter(j => j.status === "failed").length;
-  if (!jobs.length) { const pl = mr.pipeline, r = ["running", "pending", "created", "preparing", "waiting_for_resource"].includes(pl);
+  if (!jobs.length) { const pl = ml.pipeline || mr.pipeline, r = ["running", "pending", "created", "preparing", "waiting_for_resource"].includes(pl);
     return [pl || "no pipeline", pl === "failed" ? "bad" : pl === "success" ? "ok" : r ? "run" : null, pl === "failed" ? "crashed" : pl === "success" ? "done" : "working"] }
   return [`${ok} of ${jobs.length}${bad ? ` · ${bad} failed` : run ? ` · ${run} running` : ""}`, bad ? "bad" : run ? "run" : "ok", bad ? "crashed" : run ? "working" : "done"];
 }
@@ -3390,7 +3445,7 @@ function mrFacts(p, ml){
     icon(ic, 14), (tn === "run" ? "running" : tn === "bad" ? "failed" : tn === "ok" ? "passed" : "") + (tn && arr(ml.jobs).length ? " · " : "") + (arr(ml.jobs).length || !tn ? ci : ""));
   const appr = ml.approved_by || [], need = Math.max(mr.approvals_required || 0, appr.length), un = ml.unresolved != null ? ml.unresolved : mr.threads || 0;
   const rows = [
-    ["Pipeline", safeHttpUrl(ml.pipeline_url) ? h("a", {href: ml.pipeline_url}, cis) : cis],
+    ["Pipeline", safeHttpUrl(ml.pipeline_url || mr.pipeline_url) ? h("a", {href: ml.pipeline_url || mr.pipeline_url}, cis) : cis],
     ["Conflicts", (ml.conflicts != null ? ml.conflicts : mr.conflicts) ? h("span", {style:`color:${ink("--orange")}`}, "yes, with the target branch") : "none"],
     ["Threads", h("span", {style: un ? `color:${ink("--orange")}` : null}, `${un} unresolved` + (mr.threads_total ? ` of ${mr.threads_total}` : ""))],
     ["Approvals", appr.length ? h("span", {}, h("span", {style: need ? `color:${ink(appr.length >= need ? "--green" : "--orange")}` : null}, need ? `${appr.length} of ${need}` + (appr.length < need ? ` · ${need - appr.length} needed` : "") : `${appr.length}`), ` · ${appr.join(", ")}`) : need ? `0 of ${need} · nobody yet` : "nobody yet"],
@@ -3436,7 +3491,15 @@ function activity(r){
 function renderPage(main){
   const p = ui.snap.pucks.find(x => x.name === ui.page.name);
   if (!p) { main.append(h("div", {class:"empty"}, "This workspace was deleted or archived.")); return }
-  const r = pageResp(), ml = (r && r.facts.mr_live) || {}, st = p.asked ? p.was : p.state, wait = asking(p), box = wait || chatOn(p), mr = p.mr || {};  // box: a chat shows while the agent replies
+  const r = pageResp(), ml = {...r?.facts?.mr_live};
+  // A cached layout may belong to a previous head. Keep the facts row and actions on one pipeline.
+  if (p.mr?.pipeline === "failed") {
+    const live = liveCI.get(p.name);
+    ml.pipeline = live?.pipeline;
+    ml.pipeline_url = live?.pipeline_url;
+    ml.jobs = live?.jobs;
+  }
+  const st = p.asked ? p.was : p.state, wait = asking(p), box = wait || chatOn(p), mr = p.mr || {};  // box: a chat shows while the agent replies
   const t = mrTitle(p), m = t.match(/^(\w+(?:\([^)]*\))?!?):\s+(.+)$/);
   const pill = wait ? ["Needs you", "wait"] : st === "crashed" ? ["Crashed", "red"] : st === "done" ? ["Done", "green"]
     : p.agent.state === "working" ? [DOING[p.step] || STEP_NAMES[p.step] || p.step, "blue"] : [STATE[st].label, st === "raised" ? "yellow" : st === "quiet" ? "purple" : "blue"];
@@ -3449,8 +3512,9 @@ function renderPage(main){
 .flatMap((x, k) => k ? [h("span", {}, "·"), typeof x === "string" ? h("span", {}, x) : x] : [typeof x === "string" ? h("span", {}, x) : x])))),
     box ? null : h("div", {class:"panel now" + (st === "raised" ? " yellow" : "")}, h("div", {class:"tx"}, h("b", {}, brief), fl ? h("span", {class:"why"}, fl) : null),
       safeHttpUrl(mr.web_url) ? h("a", {class:"btn nact" + (st === "raised" ? " yellow" : ""), href: mr.web_url}, `${you ? "Review" : "Open"} in ${forgeName(mr)}`, icon("external", 13)) : null),
-    p.asked ? h("section", {class:"needs"}, pingBox(p.asked, p.name)) : null,
+    p.asked || p.answering?.state === "sending" ? h("section", {class:"needs"}, pingBox(p.asked || ansQ(p.answering, p.name), p.name)) : null,  // where you answered: held, unclickable, until the host has it
     box ? h("section", {class:"needs"}, answerBox(p, true)) : null,
+    fixCI(p) ? ciActions(p, true) : null,
     pageBar(p), ui.page.goal ? goalBox(p) : null, ui.page.del ? delBox(p) : null,
     pageTabs(p),
     ...(ui.page.tab === "diff" ? [diffPanel(p)] : [
@@ -3887,14 +3951,15 @@ function pingBox(q, name){
   const {head, parts, does, best} = askParts(q), inSheet = ui.answering === name, rich = Object.keys(does).length > 0;
   const st = ui.pingAns[q.id] ||= {draft: ""}, opts = arr(q.options), others = arr(q.ws).filter(n => n !== name), go = t => {
     if (st.sending || !String(t).trim()) return;
-    st.sending = true; st.sentText = t; post({cmd: "answerPing", id: q.id, text: t}); if (inSheet) closeAnswer(); else render();
-  };
+    st.sending = true; st.sentText = t; ansPost(q, t); if (inSheet) closeAnswer();
+  }, err = ui.ansd[name]?.id === q.id && ui.ansd[name].state === "failed" ? ui.ansd[name] : null;
   return h("div", {class:"abox"},
     h("div", {class:"shd"}, statusPill("orange", "Needs you"),
       h("small", {style:"flex-grow:1"}, "greenlight asked" + (q.ts ? ((a) => a === "now" ? " just now" : ` ${a} ago`)(ago(Math.max(0, Date.now() / 1000 - q.ts) / 3600)) : "") + (others.length ? ` · also about ${others.join(", ")}` : "")),
       h("span", {style:`color:${ink("--orange")};display:flex`}, bellSvg(15, true)),
       h("button", {class: inSheet ? "btn quiet sm" : "btn ico", "aria-label":"Dismiss", title:"Dismiss without answering", disabled: st.sending,
-        onclick: () => { st.sending = true; st.sentText = "(dismissed)"; post({cmd: "answerPing", id: q.id, text: "-", dismiss: true}); if (inSheet) closeAnswer(); else render() }}, inSheet ? "Dismiss" : icon("close"))),  // the sheet has its own ✕, which only closes it
+        onclick: () => { st.sending = true; st.sentText = "(dismissed)"; delete ui.ansd[name]; post({cmd: "answerPing", id: q.id, text: "-", dismiss: true}); if (inSheet) closeAnswer(); else render() }}, inSheet ? "Dismiss" : icon("close"))),  // the sheet has its own ✕, which only closes it
+    err ? h("div", {class:"ast err", role:"alert"}, ansSay(err), " ", h("button", {type:"button", id:"aretry", class:"btn sm", disabled: st.sending, onclick: () => go(err.text)}, "Retry")) : null,
     h("p", {class:"aq"}, head), parts.length ? h("div", {class:"aq afq askwhy", tabindex:"0", role:"group", "aria-label":"What led to this"}, parts.map(askPara)) : null,
     opts.length && rich ? h("div", {class:"aopts menu", role:"group", "aria-label":"Answers"}, opts.map((o, i) =>
       h("button", {class: st.sentText === o ? "on" : null, disabled: st.sending, onclick: () => !justSwapped() && go(o)}, i < 9 ? h("kbd", {}, String(i + 1)) : null,
@@ -4861,12 +4926,19 @@ function gotExtras(r){
 }
 function fmtTokens(n){ return n < 1000 ? String(n) : n < 1e6 ? `${(n / 1e3).toFixed(n < 1e4 ? 1 : 0)}k` : `${(n / 1e6).toFixed(n < 1e7 ? 2 : 1)}M` }
 function outCost(o){  // [text, title] for the strip, or null
-  const u = o.extras && o.extras.usage; if (!u || !(u.in_tokens || u.out_tokens)) return null;
-  const tok = `${fmtTokens((u.in_tokens || 0) + (u.out_tokens || 0))} tokens`, c = typeof u.cost_cents === "number" && isFinite(u.cost_cents) ? u.cost_cents : null;
+  const u = o.extras && o.extras.usage; if (!u || !(u.sessions || u.missing || u.in_tokens || u.out_tokens)) return null;
+  const total = arr(u.breakdown).filter(s => s.harness !== "claude-sub").length;
+  const count = total > u.sessions ? `${u.sessions} of ${total} session${total === 1 ? "" : "s"} with readings` : `${u.sessions} session${u.sessions === 1 ? "" : "s"}`;
+  const details = arr(u.breakdown).map((s, i) => {
+    const totals = s.in_tokens == null ? "tokens unavailable" : `${s.in_tokens.toLocaleString()} in, ${s.out_tokens.toLocaleString()} out${s.partial ? " (partial)" : ""}`;
+    return `${i + 1}. ${s.harness} · ${totals}`;
+  });
+  if (u.missing && !u.sessions && !u.in_tokens && !u.out_tokens) return ["", "Tokens unavailable", details.join("\n")];
+  const tok = `${fmtTokens((u.in_tokens || 0) + (u.out_tokens || 0))} tokens${u.missing ? " (partial)" : ""}`, c = !u.missing && typeof u.cost_cents === "number" && isFinite(u.cost_cents) ? u.cost_cents : null;
   const money = c == null ? "" : `≈$${(c / 100).toFixed(c < 100 ? 2 : c < 10000 ? 2 : 0)}`;
   const title = [`${(u.in_tokens || 0).toLocaleString()} in (${(u.cache_read || 0).toLocaleString()} from cache), ${(u.out_tokens || 0).toLocaleString()} out`,
-    `${u.sessions} session${u.sessions === 1 ? "" : "s"}${arr(u.models).length ? " · " + arr(u.models).join(", ") : ""}`,
-    c == null ? "No cost: the agent doesn't report one" : "Estimated from list prices"].join("\n");
+    `${count}${arr(u.models).length ? " · " + arr(u.models).join(", ") : ""}`,
+    ...details, c == null ? "Cost unavailable · missing usage or pricing" : "Estimated from list prices"].join("\n");
   return [money, tok, title];
 }
 function outFiles(open){
@@ -5062,7 +5134,13 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   const fsv2 = fsKeep && main.querySelector(".fsv");
   if (fsv2) { const tw = fsv2.querySelector(".fstw"), pb = fsv2.querySelector(".fspb"); if (tw) tw.scrollTop = fsKeep.tw; if (pb && ui.fsPb && fsv2.dataset.k === ui.fsPb[0]) pb.scrollTop = ui.fsPb[1] }  // ponytail: matched by order; key them if a layout ever reorders logs
   // a Full send row, Retry: never focus() with the keys in the composer; a Connect that now waits hands it to its Copy beside it
-  if (fid) keysHere(() => { let fi = document.getElementById(fid); if (!fi && fsName) fi = fsKeysFor(fsName); if (fi?.disabled && fi.classList.contains("aconn")) fi = fi.parentElement.querySelector(".asid"); if (fi) { fi.focus({preventScroll: true}); try { fi.setSelectionRange(...fsel) } catch {} } });
+  if (fid) keysHere(() => {
+    let fi = document.getElementById(fid);
+    if (!fi && fid === "wp-next") fi = document.getElementById("ci-link") || document.getElementById("wp-goal");
+    if (!fi && fsName) fi = fsKeysFor(fsName);
+    if (fi?.disabled && fi.classList.contains("aconn")) fi = fi.parentElement.querySelector(".asid");
+    if (fi) { fi.focus({preventScroll: true}); try { fi.setSelectionRange(...fsel) } catch {} }
+  });
   if (fname && keysAway && navEl(fname)) ringLater = fname;  // the keys are elsewhere: rung once they're back
   else if (ringLater && !navEl(ringLater)) ringLater = "";  // its workspace is gone (or out of view): nothing waits
   else if (fname) ringBack(fname, false);  // the same hex (no card replayed), never scrolled
@@ -5167,13 +5245,14 @@ function factsOf(p){
 const PAGE_MEMO = new Map(), PAGE_MEMO_MAX = 24;  // each workspace's last good reply: a reopen paints it while the new one comes
 function pageMemo(resp){ PAGE_MEMO.delete(resp.name); PAGE_MEMO.set(resp.name, resp); if (PAGE_MEMO.size > PAGE_MEMO_MAX) PAGE_MEMO.delete(PAGE_MEMO.keys().next().value) }
 function pageResp(){ return ui.page.resp || ui.page.prev }  // this open's reply, else the workspace's last one (stale until it comes)
-function openPage(name){
+function openPage(name, diff = false){
   if (!shows("hex")) return post({cmd: "openPage", name});  // the workspaces live in another window: open it there
   if (ui.stats) statsOpen(false);
   hideCard();  // ↵ on a ringed hex: its hover card mustn't sit over the page (and eat the first Esc)
   ui.page = {name, resp: null, prev: PAGE_MEMO.get(name) || null, loading: false, req: 0, back: ringNow()};
   const p = ui.snap.pucks.find(x => x.name === name); ui.page.sig = sigOf(p); ui.page.fk = factsOf(p);
   document.getElementById("main").scrollTop = 0;
+  if (diff && p) { ui.page.tab = "diff"; loadDiff(p) }
   requestPage(false);
 }
 function requestPage(fresh, quick = !fresh){  // quick: the facts without waiting on the designer; a stale layout asks again (mc.page)
@@ -5182,6 +5261,7 @@ function requestPage(fresh, quick = !fresh){  // quick: the facts without waitin
   ui.page.loading = true;
   ui.page.designing = !fresh && !quick;  // only the designer is out: the facts are in, and a move may refetch them meanwhile
   ui.page.req = req;
+  ui.page.ciTarget = ciTarget(puckOf(ui.page.name));
   if (fresh) ui.page.resp = ui.page.prev = null;
   post({cmd: "page", name: ui.page.name, fresh, quick, req});
   render();
@@ -5227,7 +5307,8 @@ function hoverCard(p, tab = "overview"){
     h("div", {class: "he"}, h("b", {}, "No merge request yet"), h("span", {class: "hm"}, p.action || "CI, approvals, threads, labels and milestone show up once one is open."))];
   else if (mr.state !== "opened") body = [h("div", {class: "ms"}, h("span", {class: "hm"}, mrRef(mr)), h("span", {style: `color:${ink(STATE[p.state].color)}`}, `MR ${mr.state}`))];
   else {
-    const [ct, ci] = CI_SAY[mr.pipeline] || [mr.pipeline || "No pipeline", null];
+    const pipeline = liveCI.get(p.name)?.pipeline || mr.pipeline;
+    const [ct, ci] = CI_SAY[pipeline] || [pipeline || "No pipeline", null];
     const appr = mr.approvals || 0, need = Math.max(mr.approvals_required || 0, appr), by = arr(mr.approved_by);
     body = [h("div", {class: "hts"},  // what a human owes first: threads and approvals, then CI and merge
       tile("Threads", mr.threads ? `${mr.threads}${mr.threads_total ? ` of ${mr.threads_total}` : ""} unresolved` : "none", null, mr.threads ? "--orange" : null),
@@ -5236,7 +5317,7 @@ function hoverCard(p, tab = "overview"){
       tile("CI", ct, null, ci),
       tile(mr.mergeable && !mr.conflicts ? "Merge" : "Conflicts", mr.conflicts ? "Has conflicts" : mr.mergeable ? "Mergeable" : "None", null, mr.conflicts ? "--orange" : mr.mergeable ? "--green" : null))];
   }
-  const mv = arr(p.moves);  // open MRs' moves, pre-MR signoffs, and post-merge steps (dash.py moves)  // dash.py moves: the smart button replaces the next step
+  const mv = currentMoves(p);  // open MRs' moves, pre-MR signoffs, and post-merge steps (dash.py moves)  // dash.py moves: the smart button replaces the next step
   const open = h("button", {class: "btn sm", onclick: () => { hideCard(); openPage(p.name) }}, "Open workspace");
   const acts = asking(p) ? (trustAsking(p)
         ? h("div", {class: "hacts"}, h("button", {class: "btn sm ans", onclick: () => { hideCard(); openPage(p.name) }}, "Open workspace"))
@@ -5269,12 +5350,13 @@ function hoverCard(p, tab = "overview"){
     driftBar,
     recEl(p),  // what to do about it, when that's you (or an agent step nobody's on)
     mv.length ? movesEl(p, mv) : null, acts,  // the smart button on top, then the response, right under its reason
+    fixCI(p) ? ciActions(p, false) : null,
     tabs,
     arr(p.steps).length ? stepsEl(p) : null,  // a goal-only tree has no lifecycle
     verifyThumbsEl(mr && mr.verify),
     ...body,
   ];
-  return h("div", {id: "hcard", role: "dialog", "aria-modal": "false", "aria-label": `${mr ? mrRef(mr) + " " : ""}${mr ? mr.title : p.name}`, "data-name": p.name, "data-tab": tab},
+  const card = h("div", {id: "hcard", role: "dialog", "aria-modal": "false", "aria-label": `${mr ? mrRef(mr) + " " : ""}${mr ? mr.title : p.name}`, "data-name": p.name, "data-tab": tab},
     h("div", {class: "row"}, statusPill(STATE[p.state].color.slice(2), STATE[p.state].label),
       h("span", {class: "hm"}, !sa ? "not scanned yet" : sa === "now" ? "scanned just now" : `scanned ${sa} ago`)),
     h("div", {class: "hhd"}, mr ? h("div", {class: "id"}, h("b", {}, mrRef(mr)), h("span", {class: "hm"}, [p.project, mr.author].filter(Boolean).join(" · "))) : h("span", {class: "hm"}, p.project),
@@ -5287,12 +5369,16 @@ function hoverCard(p, tab = "overview"){
       h("span", {class: "hfx"}, gs === "crashed" ? `${a.type ? who : "Agent"} crashed` : a.type ? `${who} ${{working: "is working", waiting: "is waiting"}[a.state] || "is idle"}` : "No agent",
         a.type && a.state !== "working" && a.idle_h != null ? h("span", {class: "hm"}, ` · ${ago(a.idle_h)}`) : null),
       mr && safeHttpUrl(mr.web_url) ? h("a", {class: "lk", href: mr.web_url}, "Open ", h("span", {}, mrRef(mr)), h("span", {"aria-hidden": "true"}, "↗")) : null));
+  card._target = cardTarget(p);
+  card._pipeline = mr?.pipeline_url;
+  return card;
 }
 // the recommendation: dash.py's rule (p.advice), or when no rule covers the step (null) the suggestion's advice line
 function recEl(p){
   if (p.advice === "" || p.advice === undefined) return null;
   const s0 = ui.sug[p.name] || {}, sg = s0.sig === skey(p) && !s0.stale ? s0 : {}, say = p.advice || sg.advice;  // an older step's advice is stale
-  if (!say && !sg.prompt && !sg.error) suggestCon(p.name);  // normally written ahead with the next step
+  // normally written ahead with the next step; a replaced pipeline waits for the board, as nextBtn does, or each passive reply re-asks
+  if (!say && !sg.prompt && !sg.error && !(fixCI(p) && supersededCI(p))) suggestCon(p.name);
   if (!say && (sg.prompt || sg.error)) return null;  // the model had nothing to add: the next-step button stands
   return h("div", {class: "rec" + (say ? "" : " wait"), role: "note"}, h("span", {class: "hk"}, "Recommended"), say || "Working one out…");
 }
@@ -5306,7 +5392,7 @@ function stepsEl(p){
         const card = document.getElementById("hcard");
         if (card) { const r = card.getBoundingClientRect(); card.style.top = `${Math.max(8, Math.min(r.top, innerHeight - 40 - card.offsetHeight))}px` } }},  // taller: keep it on screen
     h("div", {class: "steps", style: `--n:${n}`}, Array.from({length: n}, (_, k) => h("i", {class: k === i ? "cur" : null, style: k < i ? `background:${c("--green")}` : k === i ? `background:${col}` : null}))),  // done green, here in its state color, ahead on the track
-    h("span", {class: "sl"}, `Step ${Math.min(i + 1, n)} of ${n} · `, h("b", {style: `color:${ink(STATE[p.state].color)}`}, fixCI(p) ? "Fix CI" : STEP_NAMES[p.step] || cap(String(p.step || "").replace(/_/g, " "))), lifeLine(p)));
+    h("span", {class: "sl"}, `Step ${Math.min(i + 1, n)} of ${n} · `, h("b", {style: `color:${ink(STATE[p.state].color)}`}, showFixCI(p) ? "Fix CI" : STEP_NAMES[p.step] || cap(String(p.step || "").replace(/_/g, " "))), lifeLine(p)));
   const list = () => h("ol", {class: "chk"}, st.flatMap((k, j) => [
     j === after + 1 && after >= 0 ? h("li", {class: "sep", "aria-hidden": "true"}, "After merge") : null,
     h("li", {class: j < i ? "ok" : j === i ? "cur" : null},
@@ -5415,14 +5501,76 @@ function lifeLine(p){
   return h("span", {class: "lf"}, h("b", {}, l.stage_name), l.sub_name ? ` › ${l.sub_name}` : "",
     l.holder ? h("span", {class: "hm"}, ` · held by ${l.holder}`) : null);
 }
-// the button names the step in 1-4 words (dash.py suggest's label: what the prompt a click sends will do; the full prompt on hover).
-// The app writes it ahead, whenever the puck's state moves, and the snapshot carries it; until it's there the button is greyed
-// out and says the lifecycle's move (lifestage.py's p.life.suggestion) rather than just "Please wait…". A step written for an
-// earlier state (sg.stale: the snapshot's suggestion_stale) shows its label greyed out under "Updating…": a click sends at once,
-// so it never runs a step the workspace has moved past; the new one replaces it when it lands
-function nextBtn(p){
+// Keep a newer pipeline result across Back and hover, only for the snapshot that requested it.
+const liveCI = new Map();
+function ciHead(p){
+  return p?.mr && JSON.stringify([p._runHost, p.path, p.project, p.mr.iid, p.mr.sha || skey(p), p.mr.target_branch]);
+}
+function ciTarget(p){
+  return p?.mr?.pipeline === "failed" ? JSON.stringify([ciHead(p), p.mr.pipeline_url]) : null;
+}
+function rememberCI(p, target, facts){
+  if (!target || target !== ciTarget(p)) return;
+  // Page facts take their own snapshot. Never attach another action's result to this one.
+  const live = facts?.mr_live, previous = liveCI.get(p.name);
+  const fresh = facts?.puck && {...facts.puck, _runHost:facts.puck._runHost ?? p._runHost};
+  const result = {...previous, target};
+  if (fresh) {
+    // Remember only fields that changed. A snapshot can skip the replacement
+    // value, but unrelated changes must not revive the old action.
+    const raw = puckOf(p.name, true), before = targetFields(raw), after = targetFields(fresh);
+    // A short agent turn can start and finish between board ticks. Confirm once on the next tick.
+    if (fresh.agent?.state === raw.agent?.state) delete result.rechecked;
+    result.recheck = fresh.agent?.state !== raw.agent?.state && !previous?.rechecked;
+    result.blocked = before.flatMap((value, i) => value === after[i] ? [] : [[i, value]]);
+  }
+  // A replacement pipeline on this head changes the links, but still invalidates the old retry above.
+  const sameHead = fresh && ciHead(fresh) === ciHead(p);
+  if (live && !live.error && (fresh ? sameHead : !previous?.blocked?.length)) {
+    const jobs = arr(live.jobs);
+    const url = fresh?.mr?.pipeline_url;
+    const replacement = url && url !== p.mr.pipeline_url && url !== previous?.pipeline_url && (!live.pipeline_url || live.pipeline_url === url);
+    const fallback = replacement ? fresh.mr.pipeline : previous?.pipeline;
+    // A partial response may update only the link. Don't undo an earlier verdict.
+    result.pipeline = live.pipeline || (jobs.length && jobs.every(j => j.status === "success") ? "success" : fallback);
+    const changedLink = live.pipeline_url && live.pipeline_url !== (previous?.pipeline_url || p.mr.pipeline_url);
+    if (Array.isArray(live.jobs) || result.pipeline !== previous?.pipeline || replacement || changedLink) result.jobs = jobs;
+    // A forge verdict can arrive ahead of both snapshots. A link by itself is only enrichment.
+    result.pipeline_url = live.pipeline_url || (replacement ? fresh.mr.pipeline_url : previous?.pipeline_url);
+    if (live.pipeline === "failed" && p.mr.pipeline_url && result.pipeline_url) {
+      if (result.pipeline_url !== p.mr.pipeline_url) result.replaced = true;
+      else if (live.pipeline_url) delete result.replaced;
+    }
+  }
+  liveCI.set(p.name, result);
+  // The click expired here. Its late answer must say so, not pass as an answer nobody asked for.
+  if (fixCI(p) && supersededCI(p) && ui.autorun.delete(p.name) && ui.sug[p.name]?.loading) ui.sug[p.name].expired = true;
+}
+function supersededCI(p){
+  const live = liveCI.get(p.name);
+  return !!live?.replaced || !!live?.blocked?.length || (!!live?.pipeline && live.pipeline !== "failed");
+}
+const showFixCI = p => fixCI(p) && !supersededCI(p);
+function currentMoves(p){
+  return arr(p.moves).filter(y => y.kind !== "ci" || !supersededCI(p));
+}
+function ciActions(p, page){
+  const url = liveCI.get(p.name)?.pipeline_url || p.mr.pipeline_url;
+  // The workspace toolbar already offers configured moves and Basement.
+  const prepare = page && !supersededCI(p) && !ui.acting[p.name] && !asking(p) && p.agent.state !== "working" && !p.attempts?.stuck && !arr(p.moves).length;
+  if (page && !prepare && !safeHttpUrl(url)) return null;
+  return h("div", {class: page ? "wgrp" : "hacts"},
+    prepare ? nextBtn(p, true) : null,
+    !page && p.path ? h("button", {id:"ci-terminal", class:"btn sm", onclick: () => toBasement(p.name)}, "Open terminal") : null,
+    !page && !badTreePath(p.path) ? h("button", {class:"btn sm", onclick: () => {
+      openPage(p.name, true);
+    }}, "View diff") : null,
+    safeHttpUrl(url) ? h("a", {id:"ci-link", class:"btn sm", href:url}, "View CI") : null);
+}
+function nextBtn(p, page = false){
+  if (arr(p.moves).length || (fixCI(p) && supersededCI(p))) return null;
   suggestCon(p.name);  // normally already written or on its way; the app never asks twice at once
-  const sg = ui.sug[p.name] || {}, ready = !sg.stale && !!(sg.prompt || sg.error), mv = p.life && p.life.suggestion || {};
+  const sg = ui.sug[p.name]?.sig === skey(p) ? ui.sug[p.name] : {}, ready = !sg.stale && !!(sg.prompt || sg.error), mv = p.life && p.life.suggestion || {};
   const att = p.attempts || null;
   if (att && att.stuck) {
     const label = (!sg.stale && sg.label) || mv.label || stepTitle(p.step || "next step");
@@ -5432,32 +5580,69 @@ function nextBtn(p){
           icon("chat", 20, ""),
           h("span", {}, h("b", {}, "Ask Chief"), h("small", {}, `${label} · ${att.reason}`)))),
       h("div", {class: "also"}, h("span", {}, "Also"),
-        h("button", {class: "btn sm", title: ready ? sg.prompt || "" : "", disabled: !ready, onclick: () => { act(p, "The agent didn't start"); nextStep(p.name) }}, "Retry anyway"),
+        h("button", {class: "btn sm", title: ready ? sg.prompt || "" : "", disabled: !ready, onclick: () => { nextStep(p.name) }}, "Retry anyway"),
         h("button", {class: "btn sm", title: "Clear recorded failures for this stage", onclick: () => resetAttemptsFor(p)}, "Reset")));
   }
+  if (fixCI(p)) return h("button", {id: page ? "wp-next" : null, class:"btn sm nx", "aria-disabled":ready ? null : "true",
+    title: ready ? sg.prompt || sg.error : "", "aria-busy": ready ? null : "true", onclick: () => ready && nextStep(p.name)},
+    !ready ? "Preparing fix prompt" : sg.error ? "Retry Fix CI" : sg.label || "Fix CI");
   if (sg.stale) return h("button", {class: "btn sm go nx old", title: `Out of date, updating: ${sg.prompt || ""}`, disabled: true, "aria-busy": "true"},
     sg.label || mv.label || "Please wait…");
   return h("button", {class: "btn sm go nx", title: sg.prompt || "", disabled: !ready, "aria-busy": ready ? null : "true",
-    onclick: () => { act(p, "The agent didn't start"); nextStep(p.name) }},
+    onclick: () => { nextStep(p.name) }},
     sg.prompt ? sg.label || mv.label || "Run next step" : sg.error ? mv.label || "Run next step" : mv.label || "Please wait…");
 }
 function relabelCard(name){  // the open card's button now says what it will send
   const card = document.getElementById("hcard"), b = card && card.dataset.name === name && card.querySelector(".nx"), p = b && puckOf(name);
-  if (p) b.replaceWith(nextBtn(p));
+  const update = (el, fresh) => {
+    if (!fresh) return el.remove();
+    const focused = document.activeElement === el;
+    el.replaceWith(fresh);
+    if (focused) fresh.focus({preventScroll:true});
+  };
+  if (p) update(b, nextBtn(p));
+  const wp = ui.page?.name === name && document.querySelector("#wp-next");
+  if (wp && puckOf(name)) update(wp, nextBtn(puckOf(name), true));
   const rec = card && card.dataset.name === name && card.querySelector(".rec"), q = rec && puckOf(name);
   if (q) rec.replaceWith(recEl(q) || "");
 }
-// the hover card's Next step: greenlight's suggested next step for this workspace, run in the background as soon as it's written 
+// The cache key intentionally survives some scans (including agent changes). A retry grants
+// permission for just this action on this target, even if the cached text is still useful.
+function nextTarget(p){
+  if (!p || (fixCI(p) && supersededCI(p)) || !skey(p) || asking(p) || p.agent.state === "working" || arr(p.moves).length) return null;
+  return cardTarget(p);
+}
+// Swift encodes board and page dictionaries independently. Only array order is significant.
+function orderedFields(_, value){
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]])) : value;
+}
+function targetFields(p){
+  const m = p.mr || {};
+  return [p._runHost, p.path, p.project, p.branch, skey(p), p.step, p.owner, p.state, p.blocking,
+    p.steward_drift, p.hidden, p.full_send, p.agent?.state, p.moves, m.pipeline, m.pipeline === "failed" ? m.pipeline_url : null,
+    m.iid, m.state, m.sha, m.target_branch, m.approvals_required, m.approvals, [...arr(m.approved_by)].sort()]
+    .map(value => JSON.stringify(value ?? null, orderedFields));
+}
+const cardTarget = p => JSON.stringify(targetFields(p));
 function nextStep(name){
-  const sg = ui.sug[name];
-  if (sg && sg.prompt && !sg.stale) runFor(name, sg.prompt); else { if (sg && sg.error) delete ui.sug[name]; ui.autorun.add(name); suggestCon(name) }
+  const p = puckOf(name), target = nextTarget(p), sg = ui.sug[name];
+  if (!target || ui.acting[name] || ui.autorun.has(name)) return;
+  if (sg?.sig === skey(p) && sg.prompt && !sg.stale) return act(p, "The agent didn't start", {cmd:"run", name, kind:"suggest", prompt:sg.prompt});
+  if (sg?.error) delete ui.sug[name];
+  const retry = crypto.getRandomValues(new Uint32Array(4)).join("-");
+  // Leaving this page drops its facts callbacks, so its retry must expire too.
+  const page = fixCI(p) && ui.page?.name === name ? ui.page : null;
+  ui.autorun.set(name, {target, retry, page});
+  suggestCon(name, retry);
+  relabelCard(name);
 }
 // When the card comes and goes. The first one waits for the pointer to settle on a hex (open); once a card is up, or just went, the next hex's
 // swaps in at once (warm). A pointer heading for the open card (inside the triangle from where it left its hex to the card's near edge) may cross
 // other hexes on the way: their card waits until it rests (rest) or turns off course, and the open one holds a little longer (aim). The hex
 // a card already shows never rebuilds it: the refresh that redraws the hive under a still pointer leaves the card alone.
 const HC = {open: 240, warm: 40, warmFor: 450, leave: 140, aim: 450, rest: 110};
-let hcT, hcGone = -1e9, hcFrom = null, hcPt = [0, 0], hcPend = null;  // hcGone: when the last card went; hcFrom: where the pointer left the card's hex; hcPend: a swap held while aiming
+let hcT, hcGone = -1e9, hcFrom = null, hcPt = [0, 0], hcPend = null, hcOn = null;  // hcGone: when the last card went; hcFrom: where the pointer left the card's hex; hcPend: a swap held while aiming; hcOn: the hex the pointer is on
 const cardEl = () => document.getElementById("hcard");
 function hideCard(){ clearTimeout(hcT); hcPend = null; hcFrom = null; const e = cardEl(); if (e) { e.remove(); hcGone = performance.now() } }
 function leaveCard(){ clearTimeout(hcT); hcPend = null; hcT = setTimeout(hideCard, aiming() ? HC.aim : HC.leave) }  // time to cross the gap into the card
@@ -5487,8 +5672,11 @@ function orphanCard(){  // after a refresh: a card whose hex is gone (workspace 
 }
 document.addEventListener("mouseover", e => {
   hcPt = [e.clientX, e.clientY];
-  if (e.target.closest("#hcard")) { hcPend = null; hcFrom = null; return clearTimeout(hcT) }
+  if (e.target.closest("#hcard")) { hcOn = null; hcPend = null; hcFrom = null; return clearTimeout(hcT) }
   const el = e.target.closest(".cell[data-dock],.fp[data-dock]"), p = el && ui.dk[el.dataset.dock];
+  // WebKit sends no mouseover for a node redrawn under a still pointer, so its later mouseout comes from an ancestor: count that as leaving the hex.
+  if (!el) { if (hcOn) leaveHex(hcOn); return }
+  hcOn = el;
   if (!p || p.members || el.contains(e.relatedTarget)) return;
   const card = cardEl();
   clearTimeout(hcT); hcPend = null;
@@ -5501,8 +5689,29 @@ function placeCard(card, el){  // beside its hex, right if there's room, else le
   card.style.left = `${Math.max(8, Math.min(r.right + 10 + w < innerWidth - 8 ? r.right + 10 : r.left - 10 - w, innerWidth - w - 8))}px`;
   card.style.top = `${Math.max(8, Math.min(r.top + r.height / 2 - ht / 2, innerHeight - 32 - 8 - ht))}px`;  // clear of the 32px footer
 }
+function refreshActionCard(refreshed){
+  const card = cardEl(), current = card && puckOf(card.dataset.name);
+  if (current && (current.name === refreshed || (card.querySelector(".nx, #ci-terminal") || fixCI(current)) && (card._target !== cardTarget(current) || card._pipeline !== current.mr?.pipeline_url))) {
+    const fresh = hoverCard(current, card.dataset.tab);
+    fresh.addEventListener("mouseleave", leaveCard);
+    const focused = document.activeElement;
+    const match = card.contains(focused) && [...fresh.querySelectorAll("button,a")].find(el =>
+      focused.id ? el.id === focused.id : el.className === focused.className && el.textContent === focused.textContent);
+    card.replaceWith(fresh);
+    orphanCard();
+    if (match) match.focus({preventScroll:true});
+  }
+}
 function showCard(el, p){
   if (ui.drag || !el.isConnected) return;
+  // Back can close the page before the board observes a short agent turn.
+  // The page and card share one native request slot, so never interrupt an open page.
+  const live = liveCI.get(p.name);
+  if (!ui.page && live?.recheck && live.blocked?.length && (!live.hoverReq || live.hoverReq !== requestPage.seq)) {
+    live.hoverReq = requestPage.seq = (requestPage.seq || 0) + 1;
+    live.hoverTarget = cardTarget(puckOf(p.name, true));
+    post({cmd:"page", name:p.name, req:live.hoverReq, quick:true, fresh:false});
+  }
   const old = cardEl(), card = hoverCard(p);
   card.addEventListener("mouseleave", leaveCard);
   if (old) { card.style.animation = "none"; old.replaceWith(card) } else document.body.append(card);  // a swap is one card changing, not one fading out and one in
@@ -5514,13 +5723,18 @@ document.addEventListener("focusin", e => {  // a hex reached by Tab shows its c
   if (p && !p.members && el.matches(":focus-visible") && !ui.cardBack) { clearTimeout(hcT); showCard(el, p) }
 });
 document.addEventListener("focusout", e => { if (e.target.closest && e.target.closest(".cell[data-dock],.fp[data-dock]") && !(e.relatedTarget && e.relatedTarget.closest && e.relatedTarget.closest("#hcard"))) leaveCard() });
-document.addEventListener("mouseout", e => {
-  const el = e.target.closest(".cell[data-dock],.fp[data-dock]");
-  if (!el || el.contains(e.relatedTarget) || e.relatedTarget && e.relatedTarget.closest && e.relatedTarget.closest("#hcard")) return;
-  hcPt = [e.clientX, e.clientY];
+function leaveHex(el){
+  hcOn = null;
   const card = cardEl();
   if (card && card.dataset.name === el.dataset.dock) hcFrom = hcPt;  // leaving the card's own hex: the aim starts here
   leaveCard();
+}
+document.addEventListener("mouseout", e => {
+  const el = e.target.closest(".cell[data-dock],.fp[data-dock]");
+  if (!el || el.contains(e.relatedTarget)) return;
+  if (e.relatedTarget && e.relatedTarget.closest && e.relatedTarget.closest("#hcard")) { hcOn = null; return }
+  hcPt = [e.clientX, e.clientY];
+  leaveHex(el);
 });
 addEventListener("wheel", e => { if (!(e.target.closest && e.target.closest("#hcard"))) hideCard() }, {passive: true});  // the hive scrolls out from under it
 document.addEventListener("pointerdown", e => { if (!e.target.closest("#hcard")) hideCard() }, true);
@@ -5683,7 +5897,7 @@ document.addEventListener("pointerdown", e => {
 
 /* ---------- to the Basement: Basement on a page ---------- */
 // B1 opens on the workspace's worktree: its latest tab there, or a new shell in it (App.swift: basement).
-ui.sug = {}; ui.autorun = new Set();  // sug: greenlight's next step per workspace (the hover card's Next step); autorun: ones to run once it's written
+ui.sug = {}; ui.autorun = new Map();  // sug: greenlight's next step per workspace (the hover card's Next step); autorun: ones to run once it's written
 // resume (dash.py add_resume, issue 157): its last agent's tmux session to attach to, or the harness to continue there (terminal.html openWs)
 function toBasement(name){ const path = pathOf(name), r = (puckOf(name) || {}).resume; if (path) post({cmd: "basement", path, resume: r && typeof r === "object" ? r : {}}) }
 const HARNESS = {claude: "Claude Code", codex: "Codex", opencode: "opencode", gemini: "Gemini CLI", pi: "pi", agy: "Antigravity"};
@@ -5702,11 +5916,11 @@ function puckOf(name, raw){
 const pathOf = t => !t ? null : t[0] === "/" ? t : (puckOf(t) || {}).path || null;  // a tab is a puck's name or a worktree's path
 // a puck's suggestion key: what its next step is written from (dash.py suggest_key), or a host's older dash.py's sig
 const skey = p => p.suggest_key || p.sig;
-function suggestCon(name){
+function suggestCon(name, retry){
   const p = puckOf(name), sg = ui.sug[name];
   if (!p || (sg && (sg.loading || sg.sig === skey(p)))) return;
   ui.sug[name] = {...(sg && sg.prompt ? {label: sg.label, prompt: sg.prompt, stale: true} : {}), loading: true, sig: skey(p)};  // the last one stays up, greyed, meanwhile
-  post({cmd: "suggest", name});
+  post({cmd: "suggest", name, retry});
 }
 const cap = t => String(t || "").replace(/^./, m => m.toUpperCase());
 function runFor(name, text, kind = "suggest"){ post({cmd: "run", name, prompt: text, kind}) }
@@ -5822,7 +6036,7 @@ function dqPings(){
   return d ? arr(d.pings) : arr(ui.bell.asked).map(q => ({...q, ping: true}));
 }
 function dqPingItem(q){
-  const opts = arr(q.options).map(String), info = q.ping !== false && !opts.length, ws = arr(q.ws), send = t => post({cmd: "answerPing", id: q.id, text: t});
+  const opts = arr(q.options).map(String), info = q.ping !== false && !opts.length, ws = arr(q.ws), send = t => ansPost({...q, ws}, t);
   const sug = q.suggest && typeof q.suggest === "object" && q.suggest.choice ? q.suggest : null;
   const noteText = sug ? (sug.count ? `Suggested: ${sug.choice} (${sug.agree}/${sug.count} before)` : `Suggested: ${sug.choice}`) : null;
   return {key: "q:" + q.id, sig: q.id, tier: info ? "info" : "ask", glyph: info ? "info" : "needs-fill", tone: info ? null : "--orange",
@@ -5880,7 +6094,7 @@ function dqAll(){  // every item, in queue order, before skips and snoozes
     if (isParked(p) || ui.acting[p.name]) continue;  // one in flight left with its click, as its hex did
     if (p.agent && p.agent.state === "waiting") out.push(dqAgentItem(p));
     if (p.steward_drift) out.push(dqDriftItem(p));
-    if (p.state === "raised") out.push(dqLandItem(p));
+    if ((p.answering ? p.was : p.state) === "raised") out.push(dqLandItem(p));  // a question answered on it leaves its merge or sign-off waiting
   }
   const tier = Object.fromEntries(DQ_TIERS.map(([k], i) => [k, i]));
   return out.filter(it => ui.dq.done[it.key] !== it.sig).sort((a, b) => tier[a.tier] - tier[b.tier] || a.ts - b.ts);
@@ -6020,7 +6234,7 @@ document.addEventListener("keydown", dqKeys, true);
 document.addEventListener("focusin", e => { if (ui.dq.open && e.target && e.target.closest && !e.target.closest(".dqbg")) dqFocus() });  // focus stays in the queue while it's open
 
 /* ---------- windows: any view can live in its own window (same page, told by mc.mode what to show) ---------- */
-ui.only = null; ui.away = []; ui.bell = {n: 0, open: false, asked: []}; ui.fsWrite = {}; ui.pingAns = {}; ui.chat = {open: true, n: 0};  // bell: the app's inbox (questions waiting), pushed by mc.bell  // only: this window is just that view; away: views the main window gave to their own windows
+ui.only = null; ui.away = []; ui.bell = {n: 0, open: false, asked: []}; ui.fsWrite = {}; ui.ansd = {}; ui.frameAt = 0; ui.pingAns = {}; ui.chat = {open: true, n: 0};  // bell: the app's inbox (questions waiting), pushed by mc.bell  // only: this window is just that view; away: views the main window gave to their own windows
 function shows(v){ return ui.only ? ui.only === v : !ui.away.includes(v) }
 function popBtn(v){ return ui.only ? document.createTextNode("") : h("button", {class:"pop", title:"Move to its own window (close it to bring it back)", "aria-label":"Move to its own window", onclick: () => post({cmd: "detach", view: v})}, icon("window", 14)) }
 
@@ -6182,7 +6396,7 @@ function reconcilePending(snap){
     const sg = ui.sug[p.name], k = skey(p), old = !p.suggestion && p.suggestion_stale;
     if (p.suggestion && (!sg || sg.sig !== k || !sg.prompt || sg.stale)) { ui.sug[p.name] = {name: p.name, sig: k, ...p.suggestion}; relabelCard(p.name) }
     else if (old && old.prompt && !(sg && sg.sig === k && !sg.stale && (sg.prompt || sg.error)) && !(sg && sg.stale && sg.prompt === old.prompt)) {
-      ui.sug[p.name] = {name: p.name, label: old.label, prompt: old.prompt, stale: true, ...(sg && sg.loading ? {loading: true, sig: sg.sig} : {})};  // the last step, greyed until the new one lands
+      ui.sug[p.name] = {name: p.name, label: old.label, prompt: old.prompt, stale: true, ...(sg && sg.loading ? {loading: true, sig: sg.sig, ...(sg.expired ? {expired: true} : {})} : {})};  // the last step, greyed until the new one lands
       relabelCard(p.name);
     }
   }
@@ -6219,13 +6433,25 @@ function receiveBoard(snap, sameRows = false){
   const prevAct = Object.keys(ui.acting).join(","), prevPark = Object.keys(ui.parking).join(","), prevPick = ui.picked.size, prevFs = Object.keys(ui.fsing).join(",");
   const prevRescan = ui.rescan, prevRescanErr = ui.rescanErr;
   const prevPagePuck = ui.page ? JSON.stringify(puckOf(ui.page.name) || null) : null;
-  ui.raw = snap;
+  ui.raw = snap; ui.frameAt = Date.now();
   // Compact ticks still settle actions, advance clocks and refresh meters.
   // A bell change has already re-lifted the rows. Any local edit restores
   // the authoritative rows first, which also rebuilds the search index.
   if (sameRows && hadSnap) ui.snap = {...snap, pucks: ui.snap.pucks};
   else relift();
   dropGone();
+  for (const [name, live] of liveCI) {
+    const p = puckOf(name);
+    if (live.target !== ciTarget(p)) liveCI.delete(name);
+    else if (live.blocked?.length) {
+      const current = targetFields(puckOf(name, true));
+      if (live.blocked.every(([i, value]) => value !== current[i])) delete live.blocked;
+    }
+  }
+  for (const [name, {target}] of ui.autorun) {
+    if (nextTarget(puckOf(name)) !== target || ui.acting[name]) ui.autorun.delete(name);
+  }
+  refreshActionCard();
   reconcilePending(snap);
   const nextSig = boardSignature(snap);
   const stateChanged = !hadSnap || nextSig !== ui.lastSnapSig
@@ -6237,8 +6463,15 @@ function receiveBoard(snap, sameRows = false){
     // it moved: refresh facts + layout (only the facts moved, the MR, state, owner or agent's turn: the quick ask is a hit,
     // no design). A designer still out (hung, or slow) never holds the facts back: the newer ask supersedes its reply, and
     // dash.py lets the design finish into the cache for that ask's follow-up.
-    if (sg && (sg !== ui.page.sig || fk !== ui.page.fk) && (!ui.page.loading || ui.page.designing)) {
-      ui.page.sig = sg; ui.page.fk = fk; requestPage(false); outHead(); orphanCard(); return;
+    const live = liveCI.get(ui.page.name);
+    const recheck = live?.recheck && !live.rechecked && !ui.page.loading;
+    const changedCI = ui.page.ciTarget !== ciTarget(pp);
+    if (sg && (recheck || changedCI || ((sg !== ui.page.sig || fk !== ui.page.fk) && (!ui.page.loading || ui.page.designing)))) {
+      // Spend the automatic check once. A later hover can recover a canceled or failed request.
+      if (recheck) live.rechecked = true;
+      ui.page.sig = sg; ui.page.fk = fk; requestPage(false);
+      if (recheck) Object.assign(live, {hoverReq: ui.page.req, hoverTarget: cardTarget(pp)});  // Back can leave this check in flight for the card.
+      outHead(); orphanCard(); return;
     }
     // Another workspace's tick mustn't tear down this page (e.g. its answer box) while this workspace didn't change.
     if (hadSnap && (!stateChanged || (JSON.stringify(puckOf(ui.page.name) || null) === prevPagePuck
@@ -6301,9 +6534,42 @@ window.mc = {
   undock(key){ ui.dock = ui.dock.filter(d => d.key !== key); renderDock(); if (ui.snap) renderMain() },  // × on the chat's chip
   dock(name){ const p = puckOf(name); if (!p || inDock(p)) return; ui.dock = [...ui.dock, {key: p.name, item: ui.dk[p.name] || p}]; dockSync() },  // the stage's attach link (#14)
   builds(b){ ui.builds = b; footer() },
-  suggest(r){ const p = puckOf(r.name); ui.sug[r.name] = r.error ? {error: r.error, sig: p ? skey(p) : undefined} : {...r, sig: r.key || r.sig};
-    if (ui.autorun.delete(r.name)) { if (r.prompt) runFor(r.name, r.prompt); else acted(r.name, r.error || "greenlight found no next step") }  // the hover card's Next step was waiting on it
-    relabelCard(r.name) },
+  suggest(r, ticket, displaced = []){
+    const name = r.name, p = puckOf(name), pending = ui.autorun.get(name), key = r.key || r.sig;
+    if (!p) { delete ui.sug[name]; return }
+    const sg = ui.sug[name];
+    // Current bridges always send a ticket (empty for passive replies). Only legacy
+    // non-CI actions still accept a callback with no second argument.
+    const requested = pending && (pending.retry === ticket || (ticket === undefined && !fixCI(p)));
+    // A newer click in another window owns the launch. Settle this one as a passive reply.
+    if (pending && !requested && !displaced.includes(pending.retry)) return;
+    if (pending) ui.autorun.delete(name);
+    if (!pending && fixCI(p) && supersededCI(p)) {
+      // A passive answer for a replaced pipeline. No click expired, so ask again once the board catches up.
+      if (sg?.expired) ui.sug[name] = {error:"Fix CI request expired", sig:skey(p)};
+      else if (sg?.loading) delete ui.sug[name];
+      relabelCard(name); return;
+    }
+    if (pending && (pending.page && pending.page !== ui.page || fixCI(p) && supersededCI(p))) {
+      ui.sug[name] = {error:"Fix CI request expired", sig:skey(p)};
+      relabelCard(name); return;
+    }
+    if (key !== skey(p) || !key) {
+      if (!requested && !sg?.loading) return;
+      if (sg?.loading && sg.sig !== skey(p)) {
+        // Native joined the old ask. Its completion frees the slot for this state.
+        delete ui.sug[name];
+      } else {
+        ui.sug[name] = {error:r.error || "No current prompt received", sig:skey(p)};
+      }
+      relabelCard(name); return;
+    }
+    const valid = !r.stale && !r.error && typeof r.prompt === "string" && r.prompt.trim();
+    ui.sug[name] = valid ? {...r, sig:skey(p)} : {error:r.error || "No prompt received", sig:skey(p)};
+    if (requested && pending.target === nextTarget(p) && valid && !ui.acting[name])
+      act(p, "The agent didn't start", {cmd:"run", name, kind:"suggest", prompt:r.prompt});
+    relabelCard(name);
+  },
   merged(o){ merged(o) },
   tree(o){ if (o && typeof o === "object") pageTree(o) },  // the workspace page's Diff, goal, Hold and Delete (dash.py tree)
   ran(r){ if (r.ok) delete ui.sug[r.name];  // the agent changes the state; the next suggestion follows it
@@ -6388,6 +6654,17 @@ window.mc = {
     receiveBoard(snap, sameRows);
   },
   update(snap){ receiveBoard(snap) },
+  answerState(r){  // Core.answer: an answer's sending/sent/done (no agent work)/failed/stale, for each workspace it's about
+    if (!r || typeof r !== "object" || typeof r.id !== "string") return;
+    for (const n of arr(r.ws).map(String)) {
+      const a = ui.ansd[n], keep = a && a.id === r.id && a.state === "working" && ["sent", "done"].includes(r.state);  // never back from what a frame showed
+      ui.ansd[n] = {...(a && a.id === r.id ? a : {at: Date.now(), was: ui.rawPuckMap?.get(n)?.agent?.state}), id: r.id, q: String(r.q || ""), text: String(r.text || ""), options: arr(r.options).map(String),
+        host: r.host, primary: r.primary, state: keep ? "working" : String(r.state), why: r.why || null, ack: r.state === "sending" ? null : Date.now(), inBell: false};
+      if (ui.pingAns[r.id] && ANS_BACK.includes(r.state)) ui.pingAns[r.id].sending = false;  // Retry is live again
+      if (r.state === "done" && !keep) setTimeout(() => { if (ui.ansd[n]?.state === "done" && ui.ansd[n].id === r.id) { delete ui.ansd[n]; relift(); render() } }, ANS_DONE);  // nothing more to wait for
+    }
+    relift(); render();
+  },
   asked(r){
     const w = ui.fsWrite[r.name];
     if (w && w.loading && !r.suggest) { Object.assign(w, {loading: false, resp: r.error ? null : r, err: r.error || null}); return render() }  // fsNeedsBox's: a question written
@@ -6426,6 +6703,19 @@ window.mc = {
   logshared(r){ gotShare(r) },  // Share log…'s redacted text
   saved(r){ const sh = ui.out && ui.out.share; if (sh && r) { sh.saved = {ok: !!r.ok, error: r.error}; outShareRender() } },  // Save as file…'s outcome
   page(resp){
+    const live = liveCI.get(resp.name);
+    if (!ui.page && resp.req && resp.req === live?.hoverReq && resp.req === requestPage.seq) {
+      delete live.hoverReq;
+      // Facts asked for under an older board can't tell which fields moved since. The next hover asks again.
+      if (resp.facts?.puck && !resp.error && live.hoverTarget === cardTarget(puckOf(resp.name, true))) {
+        live.rechecked = true;
+        rememberCI(puckOf(resp.name), live.target, resp.facts);
+        refreshActionCard(resp.name);
+      }
+      return;
+    }
+    // The automatic recheck answered on the page (a failure too): a later hover can ask again after Back.
+    if (live && resp.req != null && resp.req === live.hoverReq) delete live.hoverReq;
     if (!ui.page || resp.name !== ui.page.name) return;
     if (resp.req != null && resp.req !== ui.page.req) return;  // ignore stale responses from superseded or pre-close requests
     if (resp.req == null && ui.page.resp && typeof ui.page.resp.designed === "number" && typeof resp.designed === "number" && resp.designed < ui.page.resp.designed) {
@@ -6441,6 +6731,7 @@ window.mc = {
       render(); return;
     }
     ui.page.resp = resp;
+    rememberCI(puckOf(resp.name), ui.page.ciTarget, resp.facts);
     if (!resp.error && resp.facts) pageMemo(resp);
     if (resp.stale && !resp.error) { requestPage(false, false); return }  // the facts are in; now the designer, behind the cached layout
     render();

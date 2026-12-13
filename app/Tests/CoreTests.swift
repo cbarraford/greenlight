@@ -575,6 +575,18 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
             ("OpenCode", "opencode"),
         ]
         let fullCat = buildModelCatalog(from: sampleRaw, current: "gemini-4-neon-high")
+        check("catalog only reports discovery failure after an unsuccessful lookup",
+              ModelDiscovery.idle.caption(source: nil) == nil
+              && ModelDiscovery.loading.caption(source: nil) == nil
+              && ModelDiscovery.failed.caption(source: nil) == "Bundled · discovery unavailable"
+              && ModelDiscovery.loaded.caption(source: "live") == "Catalog · live")
+        let extra = [("OpenCode default", "opencode"), ("Vendor model", "opencode:vendor/small")]
+        let group = buildModelCatalog(from: extra, current: "opencode").first
+        check("catalog search by name and id keeps provider defaults automatic",
+              group?.matching("SMALL").first?.id == "opencode:vendor/small"
+              && group?.matching("default").first?.id == "opencode"
+              && group?.matching("absent").isEmpty == true
+              && resolvedModelFallbacks(saved: nil, primaryModel: "claude", rawOptions: extra, tier: .fast).first?.model == "opencode")
         let writerCat = buildModelCatalog(from: sampleRaw, current: "claude-haiku-5-5") { writerHarnesses.contains(harnessOf($0)) }
         let anthropic = fullCat.first { $0.manufacturer == .anthropic }
         let openai = fullCat.first { $0.manufacturer == .openai }
@@ -690,6 +702,13 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         _ = fbSub
         selCore.modelFallbacks = nil
         selCore.recordLocalLimit("claude", now: Date(timeIntervalSince1970: nowEpoch))
+        func agyPools(gemini: Double) -> [[String: Any]] {
+            [["id": "agy", "at": nowEpoch, "windows": [["label": "5h", "pct": gemini]],
+              "pools": [["label": "5h", "pct": gemini, "family": "Gemini"], ["label": "Week", "pct": 100, "family": "Claude + GPT"]]]]
+        }
+        check("a full Claude + GPT pool does not cap Antigravity's Gemini models",
+              cappedHarnessesFromUsage(agyPools(gemini: 40), now: nowEpoch).isEmpty)
+        check("a full Gemini pool caps Antigravity", cappedHarnessesFromUsage(agyPools(gemini: 100), now: nowEpoch) == ["agy"])
         let cappedNow = selCore.isLocallyCapped("claude", now: Date(timeIntervalSince1970: nowEpoch + 60))
         let uncappedAfterReset = !selCore.isLocallyCapped("claude", now: Date(timeIntervalSince1970: nowEpoch + 301))
         selCore.recordLocalLimit("agy", model: "gemini-4-neon-high", now: Date(timeIntervalSince1970: nowEpoch))
@@ -1080,7 +1099,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.fed([["name": "w1", "state": "working", "step": "ci", "owner": "agent"]])
     mainC.fed([["name": "w1", "state": "needs", "step": "review", "owner": "me"]])
     mainC.model = "codex"
-    let switchedNote = mainC.msgs.last?.text.contains("separate from Claude") == true
+    let switchedNote = mainC.msgs.last?.text.contains("recent exchanges from this chat") == true
     mainC.model = "claude-opus-5-5"
     check("core: follow syncs settings bidirectionally, restyle bumps look, acted/fed log, model switch resets meter",
           syncedEffort && syncedName && mainC.look == look0 + 1 && switchedNote && mainC.context == 0
@@ -1200,6 +1219,24 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     check("core: chat streaming handles all event kinds, options, context meter, and compact",
           chatMsg?.text == "Done." && chatMsg?.options == ["yes", "no"] && keptAskingHost && matchedQ?.decisionID == "feed-cafe"
           && mainC.context == 1200 && mainC.window == 200000 && compactMsg.contains("Compacted"))
+
+    for provider in ["codex", "gemini-4-neon-high"] {
+        mainC.model = provider
+        mainC.context = 8500
+        responder = { r, _, _ in
+            if r.contains("chat.py compact --model") && r.contains(provider) {
+                return ([#"{"e":"done","ok":true,"context":0,"text":"Fresh session."}"#], 0)
+            }
+            return ([], 1)
+        }
+        mainC.compact()
+        check("core: compact on \(provider) resets the meter and keeps the pending question",
+              mainC.context == 0 && mainC.msgs.last?.text == "Fresh session."
+              && chatMsg.flatMap { mainC.question(for: $0) }?.decisionID == "feed-cafe")
+    }
+    mainC.model = "claude-opus-5-5"
+
+    check("core: Claude Compact stays available on return before a new usage report", mainC.context == 0 && mainC.canCompact)
 
     let waitingBeforeExpired = mainC.waiting.count
     responder = { r, _, _ in

@@ -62,6 +62,111 @@ test("workspace host labels distinguish the same branch across hosts only", asyn
   assert.deepEqual(await labels(), []);
 }, "?host=build-server");
 
+test("workspace card: a legacy answer in flight across a key change must be requested again", async page => {
+  const tree = key => page.evaluate(suggest_key => term.workspaces({trees:[{ade:"cmux", project:"octo/greenlight",
+    name:"sidebar", path:"/w/sidebar", branch:"b", agent:"done", state:"raised", step:"threads", suggest_key}]}), key);
+  await tree("old");
+  await page.locator(".ws", {hasText:"sidebar"}).first().click({button:"right"});
+  await tree("new");
+  const asked = (await posts(page, "suggest")).length;
+  await page.evaluate(() => term.suggest({name:"sidebar", sig:"previous", prompt:"Old step"}));
+  assert.equal((await posts(page, "suggest")).length, asked + 1);
+  assert.ok(await page.isDisabled("#card .nx"));
+  await page.evaluate(() => term.suggest({name:"sidebar", prompt:"Current step"}));
+  await page.click("#card .nx");
+  assert.match((await posts(page, "in")).at(-1).d, /Current step/);
+});
+
+test("failed CI: stuck retry requires the current key even after a card refresh", async page => {
+  const w = {ade:"cmux", project:"octo/greenlight", name:"sidebar", path:"/w/sidebar", branch:"b", agent:"done",
+    attempts:{stuck:true, reason:"Failed twice"}, state:"raised", step:"ci_green", suggest_key:"ci", mr:{state:"opened", pipeline:"failed"}};
+  const update = () => page.evaluate(w => term.workspaces({trees:[w]}), w);
+  await update();
+  await page.locator(".ws", {hasText:"sidebar"}).first().click({button:"right"});
+  await page.evaluate(() => term.suggest({name:"sidebar", prompt:"Missing key"}));
+  await page.click("#card .rv .mn");
+  assert.doesNotMatch(await page.textContent("#menu"), /Retry next step anyway/);
+  await page.keyboard.press("Escape");
+  w.suggest_key = "new";
+  await update();
+  await page.evaluate(() => term.suggest({name:"sidebar", key:"new", prompt:"Current fix."}));
+  await page.click("#card .rv .mn");
+  await page.evaluate(() => term.suggest({name:"sidebar", key:"new", prompt:"Current fix."}));
+  await page.click("#menu button:has-text('Retry next step anyway')");
+  assert.match((await posts(page, "in")).at(-1).d, /Current fix/);
+});
+
+test("failed CI: a stuck retry picked after a newer prompt runs nothing and keeps the card and keys", async page => {
+  const w = {ade:"cmux", project:"octo/greenlight", name:"sidebar", path:"/w/sidebar", branch:"b", agent:"done",
+    attempts:{stuck:true, reason:"Failed twice"}, state:"raised", step:"ci_green", suggest_key:"ci", mr:{state:"opened", pipeline:"failed"}};
+  await page.evaluate(w => term.workspaces({trees:[w]}), w);
+  await page.locator(".ws", {hasText:"sidebar"}).first().click({button:"right"});
+  await page.evaluate(() => term.suggest({name:"sidebar", key:"ci", prompt:"Old fix."}));
+  await page.click("#card .rv .mn");
+  assert.ok(await page.$("#menu button:focus:has-text('Retry next step anyway')"));
+  await page.evaluate(() => term.suggest({name:"sidebar", key:"ci", prompt:"Newer fix."}));  // same key, the menu still offers the old one
+  await page.keyboard.press("Enter");
+  assert.deepEqual(await posts(page, "in"), []);
+  assert.equal(await page.isHidden("#card"), false);
+  assert.ok(await page.$("#card .rv .mn:focus"));
+  await page.keyboard.press("Enter");  // the ▾ again: the current prompt runs
+  await page.click("#menu button:has-text('Retry next step anyway')");
+  assert.match((await posts(page, "in")).at(-1).d, /Newer fix/);
+});
+
+test("failed CI: delayed facts and suggestions leave the workspace usable, retry prepares a current prompt", async page => {
+  const w = {ade:"cmux", project:"octo/greenlight", name:"sidebar", path:"/w/sidebar", branch:"b", agent:"done",
+    state:"raised", step:"ci_green", suggest_key:"ci", advice:"", mr:{state:"opened", pipeline:"failed", pipeline_url:"https://ci.example/job"}};
+  const update = () => page.evaluate(w => term.workspaces({trees:[w]}), w);
+  await update();
+  const open = () => page.locator(".ws", {hasText:"sidebar"}).first().click({button:"right"});
+  await open();
+  assert.match(await page.textContent("#card .nx"), /Preparing fix prompt/);
+  await page.click("#card [data-k=ci]");
+  assert.equal((await posts(page, "url")).at(-1).url, w.mr.pipeline_url);
+  await open();
+  await page.focus("#card .df");
+  delete w.mr.pipeline_url;
+  await update();
+  assert.equal(await page.$("#card [data-k=ci]"), null);
+  w.mr.pipeline_url = "https://ci.example/current";
+  await update();
+  assert.ok(await page.$("#card [data-k=ci]"));
+  await page.waitForTimeout(10000);
+  assert.equal((await posts(page, "suggest")).length, 1);
+  assert.equal((await posts(page, "tree")).filter(x => x.op === "info").length, 1);
+  await page.evaluate(() => {
+    term.tree({op:"info", path:"/w/sidebar", added:7});
+    term.suggest({name:"sidebar", key:"old", prompt:"Previous state"});
+  });
+  assert.ok(await page.$("#card .df:focus"));
+  await page.focus("#card .goal");
+  await page.keyboard.press("Tab");
+  assert.ok(await page.$("#card .nx:focus"));
+  await page.keyboard.press("Enter");
+  assert.ok(await page.$("#card .nx:focus[aria-disabled=true]"));
+  await page.keyboard.press("Enter");
+  assert.equal((await posts(page, "suggest")).length, 2);
+  await page.keyboard.press("Tab");
+  assert.ok(await page.$("#card .acts button:first-child:focus"));
+  await page.keyboard.press("Shift+Tab");
+  for (const reply of [{error:"Timeout"}, {prompt:""}, {prompt:"   "}, {prompt:7}, {key:null, prompt:"Missing key"}]) {
+    await page.evaluate(r => term.suggest({name:"sidebar", key:"ci", ...r}), reply);
+    assert.ok(await page.$("#card .nx:focus"));
+    await page.getByText("Retry preparing fix prompt").click();
+  }
+  const n = (await posts(page, "in")).length;
+  w.suggest_key = "new";
+  await update();
+  await page.evaluate(() => {
+    term.suggest({name:"sidebar", key:"new", label:"Fix lint", prompt:"Fix lint."});
+    term.suggest({name:"sidebar", key:"ci", prompt:"Stale"});
+  });
+  assert.equal((await posts(page, "in")).length, n);
+  await page.click("#card .nx");
+  assert.match((await posts(page, "in")).at(-1).d, /Fix lint/);
+});
+
 test("footer: live, the last scan with ↻ (a click asks the app, then spins until it's done), why a scan died; the window's workspaces by state in the sidebar's footer; not in the Pipe", async page => {
   const now = Math.floor(Date.now() / 1000);
   page = await boot(page.context().browser(), null, "", {...TREES, ts: now, scanned: now - 3 * 60});
@@ -4413,10 +4518,64 @@ test("weighted split balancing: 3 panes in a row equalize to equal widths (1:1:1
   await page.keyboard.press("Meta+d");
   await page.keyboard.press("Meta+d");
   assert.equal(await page.$$eval("#stage .pane", p => p.length), 3);
+  await page.keyboard.press("Meta+Control+ArrowLeft");  // a split is already even: move a divider first
+  const uneven = await page.$$eval("#stage .pane", ps => ps.map(p => p.getBoundingClientRect().width));
+  assert.ok(Math.max(...uneven) - Math.min(...uneven) > 30, `nudged: ${uneven}`);
   await page.keyboard.press("Meta+Control+=");
   await page.waitForTimeout(120);
   const widths = await page.$$eval("#stage .pane", ps => ps.map(p => Math.round(p.getBoundingClientRect().width)));
   assert.ok(Math.abs(widths[0] - widths[1]) <= 4 && Math.abs(widths[1] - widths[2]) <= 4, `expected equal widths, got ${widths}`);
+});
+
+test("a split shares its row or column equally, a close shares out what's left, and splits the other way keep their sizes", async page => {
+  const sizes = dim => page.evaluate(d => paneOf(cur).map(p => p.box.getBoundingClientRect()[d]), dim);
+  const even = async (dim, n, msg) => { const s = await sizes(dim); assert.equal(s.length, n, msg); assert.ok(Math.max(...s) - Math.min(...s) <= 1, `${msg}: ${s}`) };
+  await page.keyboard.press("Meta+d"); await even("width", 2, "two side by side");
+  await page.keyboard.press("Meta+d"); await even("width", 3, "three side by side");
+  await page.evaluate(() => focusPane([...document.querySelectorAll(".root:not([hidden]) .pane")].map(b => paneOf(cur).find(p => p.box === b))[0]));
+  await page.keyboard.press("Meta+d"); await even("width", 4, "the first of three split: four side by side");
+  await page.evaluate(() => closePane(cur.focus)); await even("width", 3, "one of four closed");
+  const st = await lastSave(page), again = await boot(page.context().browser(), st);
+  const back = await again.evaluate(() => paneOf(cur).map(p => p.box.getBoundingClientRect().width));
+  assert.ok(back.length === 3 && Math.max(...back) - Math.min(...back) <= 1, `restored: ${back}`); await again.close();
+  await page.evaluate(() => closePane(cur.focus)); await even("width", 2, "one of three closed");
+  // a divider moved by hand, then the row's first pane closed (the outermost split goes): the two left are even, at the top and inside a column
+  const closeFirst = async () => {
+    await page.keyboard.press("Meta+d"); await page.keyboard.press("Meta+Control+ArrowLeft");
+    await page.evaluate(() => { let r = cur.focus.box; while (r.parentElement.matches(".split:not(.col)")) r = r.parentElement; focusPane(r.querySelector(".pane")._p); closePane(cur.focus) });
+  };
+  await closeFirst(); await even("width", 2, "the first of three closed, a divider moved");
+  await page.keyboard.press("Meta+Shift+d"); await page.keyboard.press("Meta+d"); await closeFirst();
+  const nested = await page.evaluate(() => [...cur.r.querySelectorAll(".split.col .split .pane")].map(b => b.getBoundingClientRect().width));
+  assert.ok(nested.length === 2 && Math.abs(nested[0] - nested[1]) <= 1, `the same in a row inside a column: ${nested}`);
+  await page.evaluate(() => { for (const b of [...cur.r.querySelectorAll(".split.col .split .pane")]) closePane(b._p) }); await even("width", 2, "back to two");
+  // the row's divider moved by hand: splitting one side down, and closing there again, leaves it where it is
+  await page.evaluate(() => nudge(cur.focus, "ArrowLeft"));
+  const row = () => page.evaluate(() => [...cur.r.firstElementChild.children].filter(x => !x.matches(".dv")).map(x => Math.round(x.getBoundingClientRect().width)));
+  const before = await row(); assert.ok(before[1] - before[0] > 60, `nudged: ${before}`);
+  await page.keyboard.press("Meta+Shift+d"); await page.keyboard.press("Meta+Shift+d");
+  const hs = await page.evaluate(() => [...cur.focus.box.parentElement.parentElement.querySelectorAll(".pane")].map(b => b.getBoundingClientRect().height));
+  assert.ok(hs.length === 3 && Math.max(...hs) - Math.min(...hs) <= 1, `three stacked: ${hs}`);
+  assert.deepEqual(await row(), before, "the row keeps its sizes as one side splits down");
+  await page.evaluate(() => { closePane(cur.focus); closePane(cur.focus) });
+  assert.deepEqual(await row(), before, "and as those panes close");
+});
+
+test("a tab dragged onto a pane in a row or column: the lit area is where it lands", async page => {
+  for (const down of [false, true]) for (const [i, side] of [[0, 0], [0, 1], [1, 0], [1, 1]]) {
+    const at = await page.evaluate(([down, i, side]) => {
+      newTab("/w/fix-login", undefined, true); cur.name = "row"; split(cur.focus, down); const row = cur;
+      newTab("/w/fix-login"); cur.name = "in"; split(cur.focus, down); show(row); render();  // the tab that goes in is a split itself
+      const b = paneOf(row)[i].box.getBoundingClientRect(), t = [...document.querySelectorAll("#tabs .tab")].find(t => t.querySelector(".nm").textContent === "in").getBoundingClientRect(), f = side ? .9 : .1;
+      return {from: [t.x + t.width / 2, t.y + t.height / 2], to: [b.x + b.width * (down ? .5 : f), b.y + b.height * (down ? f : .5)]};
+    }, [down, i, side]);
+    await page.mouse.move(...at.from); await page.mouse.down(); await page.mouse.move(at.from[0], at.from[1] + 10, {steps: 3}); await page.mouse.move(...at.to, {steps: 10});
+    const rect = sel => page.evaluate(s => { const rs = (s ? [$(s)] : paneOf(cur).slice(-2).map(p => p.box)).map(e => e.getBoundingClientRect());
+      return [Math.min(...rs.map(r => r.left)), Math.min(...rs.map(r => r.top)), Math.max(...rs.map(r => r.right)), Math.max(...rs.map(r => r.bottom))] }, sel);
+    const lit = await rect("sph"); await page.mouse.up(); await page.waitForTimeout(150);
+    assert.equal(await page.evaluate(() => paneOf(cur).length), 4, "it went in");
+    const got = await rect(); assert.ok(lit.every((v, j) => Math.abs(v - got[j]) <= 6), `${down ? "column" : "row"}, pane ${i}, side ${side}: lit ${lit}, landed ${got}`);
+  }
 });
 
 test("OSC 7501 Program Status Protocol: working, blocked (with kind/msg), done, idle/133;A clearing, and syncPanes", async page => {

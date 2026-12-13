@@ -151,3 +151,10 @@ def synthetic_controls(monkeypatch):
     for name in ("agy", "gemini", "codex"):
         monkeypatch.setitem(harness.TEXT_CONTROLS, name, ["--synthetic-no-tools"])
         monkeypatch.setitem(harness.REVIEW_CONTROLS, name, ["--synthetic-no-tools"])
+
+
+@pytest.fixture()
+def signed_in_agents(monkeypatch):
+    """Tests simulating agent launches need no local installations or sign-ins."""
+    import harness
+    monkeypatch.setattr(harness, "unavailable", lambda name: None)
