@@ -608,7 +608,17 @@ def test_ask_never_reads_model_prose_or_events_as_provider_errors(harness_env, g
     monkeypatch.setattr(harness.subprocess, "run", lambda cmd, **kw: harness.subprocess.CompletedProcess(cmd, 0, stdout=outs[cmd[0]], stderr=""))
     assert harness.ask("p", "agy:gemini-4-neon-low", fallbacks=[]) == "" and not harness.is_capped("agy")
     assert harness.ask("p", "claude-haiku-5-5", fallbacks=[], slot="decide") == "" and not harness.is_capped("claude")
+    # progress events quoting a 429 at a failed exit, and a codex event cut short after a 429 in its text: model text
+    progress = '{"type":"progress","message":"HTTP 429 Too Many Requests"}\n' * 2
+    monkeypatch.setattr(harness.subprocess, "run", lambda cmd, **kw: harness.subprocess.CompletedProcess(cmd, 1, stdout=(
+        progress if cmd[0] == "claude" else '{"type":"item.completed","item":{"type":"agent_message","text":"HTTP 429'), stderr=""))
+    assert harness.ask("p", "claude-haiku-5-5", fallbacks=[], slot="decide") == "" and not harness.is_capped("claude")
+    assert harness.ask("p", "codex:gpt-6-luna", fallbacks=[]) == "" and not harness.is_capped("codex")
+    monkeypatch.setattr(harness.subprocess, "run", lambda cmd, **kw: harness.subprocess.CompletedProcess(cmd, 0, stdout=outs[cmd[0]], stderr=""))
     outs["claude"] = "HTTP 429 Too Many Requests\n"  # no envelope at all: the CLI's own line
+    assert harness.ask("p", "claude-haiku-5-5", fallbacks=[], slot="decide") == "" and harness.is_capped("claude")
+    harness.clear_limit("claude")
+    outs["claude"] = '{"is_error":true,"result":"HTTP 429 Too Many Requests"}'  # an untyped error result, as claude -p first reads it
     assert harness.ask("p", "claude-haiku-5-5", fallbacks=[], slot="decide") == "" and harness.is_capped("claude")
 
 
@@ -620,6 +630,7 @@ def test_codex_events_split_on_newlines_only():
     assert harness.answer("codex", _codex_events("a\u2028b").replace("\\u2028", "\u2028"), timed=True) == "a\u2028b"
     assert harness.took_tool_step("codex", "not an event\n" + _codex_events("hi")), "codex --json prints events only"
     assert harness.took_tool_step("codex", '{"item":{"type":"command_execution"}}\n' + _codex_events("hi")), "an event without a type"
+    assert harness.took_tool_step("codex", '{"type":"","item":{"type":"command_execution"}}\n' + _codex_events("hi")), "an item, any type"
     claude = json.dumps({"type": "result", "result": "a\u2028b"}, ensure_ascii=False)
     assert harness.answer("claude", '{"type":"progress"}\n' + claude, timed=True) == "a\u2028b"
     assert not harness.took_tool_step("agy", "jetski: a plain line\n" + '{"event":"result","result":{"status":"SUCCESS"}}')

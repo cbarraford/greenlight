@@ -668,8 +668,9 @@ def took_tool_step(h, out):
                 return True
             continue
         item, step = e.get("item"), e.get("step_update")
-        if h == "codex" and (not isinstance(e.get("type"), str) or (  # an event without a type can't be read
-                e["type"].startswith("item.") and (not isinstance(item, dict) or item.get("type") not in _CODEX_TEXT_ITEMS))):
+        kind = e.get("type")
+        if h == "codex" and (not isinstance(kind, str) or (  # an event without a type can't be read; any item must be text
+                (kind.startswith("item.") or "item" in e) and (not isinstance(item, dict) or item.get("type") not in _CODEX_TEXT_ITEMS))):
             return True
         if h == "agy" and isinstance(step, dict) and step.get("step_type") == "tool":
             return True
@@ -691,8 +692,12 @@ def _codex_toolless_answer(out):
 
 
 def _agy_result(out):
-    for event in reversed(list(_events(out))):  # newlines only, as _events: a U+2028 or U+0085 in the reply is no line break
-        if event is not _MALFORMED and event.get("event") == "result" and isinstance(result := event.get("result"), dict):
+    for line in reversed(out.split("\n")):  # newlines only, as _events: a U+2028 or U+0085 in the reply is no line break
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("event") == "result" and isinstance(result := event.get("result"), dict):
             return result
     return None
 
@@ -837,18 +842,24 @@ def has_json_event(out):
     return any(e is not _MALFORMED for e in _events(out or ""))
 
 
+def diagnostic_lines(out):
+    """stdout's lines that aren't JSON (an event, or one cut short): a CLI's own error lines, never the model's text."""
+    return [line for line in (out or "").split("\n") if line.strip() and not line.lstrip().startswith(("{", "["))]
+
+
 def claude_result(out):
     return _claude_result(out)
 
 
 def _claude_result(out):
-    """`claude -p --output-format json`'s result object (the whole stdout, else its last line that is one), or None."""
+    """`claude -p --output-format json`'s result object (the whole stdout, else its last line that is one), or None. An
+    object with a `result` and no `type` counts too: decide reads claude -p first and asks it as a fallback alike."""
     for chunk in (out or "", *reversed((out or "").split("\n"))):  # newlines only, as _events
         try:
             d = json.loads(chunk)
         except ValueError:
             continue
-        if isinstance(d, dict) and d.get("type") == "result":
+        if isinstance(d, dict) and (d.get("type") == "result" or ("type" not in d and "result" in d)):
             return d
     return None
 
@@ -860,16 +871,13 @@ def failure_text(h, p, timed=False):
     d = _claude_result(p.stdout) if h == "claude" and timed else None
     if d is not None and isinstance(d.get("result"), str):
         return f"{p.stderr}\n{d['result']}"
+    if h == "claude" and timed:  # no result: its own lines, not progress events (model text)
+        return "\n".join([p.stderr or "", *diagnostic_lines(p.stdout)])
     if h == "codex" and timed:  # --json events: their error messages, each on its own line; the model's prose is no error
-        notes = []
-        for line in (p.stdout or "").split("\n"):
-            try:
-                e = json.loads(line)
-            except ValueError:
-                notes.append(line)
-                continue
-            err = e.get("error") if isinstance(e, dict) else None
-            msg = e.get("message") if isinstance(e, dict) and e.get("type") == "error" else err.get("message") if isinstance(err, dict) else None
+        notes = diagnostic_lines(p.stdout)
+        for e in _events(p.stdout or ""):
+            err = e.get("error") if e is not _MALFORMED else None
+            msg = e.get("message") if e is not _MALFORMED and e.get("type") == "error" else err.get("message") if isinstance(err, dict) else None
             if isinstance(msg, str):
                 notes.append(msg)
         return "\n".join([p.stderr or "", *notes])

@@ -126,7 +126,7 @@ func toollessTookTool(_ harness: String, _ output: String) -> Bool {
         switch harness {
         case "codex":
             guard let e, let kind = e["type"] as? String else { return true }  // an event without a type can't be read
-            guard kind.hasPrefix("item.") else { return false }
+            guard kind.hasPrefix("item.") || e["item"] != nil else { return false }  // any item must be text
             return !["agent_message", "reasoning", "error"].contains((e["item"] as? [String: Any])?["type"] as? String ?? "")
         case "agy": return (e?["step_update"] as? [String: Any])?["step_type"] as? String == "tool"
         default: return false
@@ -155,7 +155,11 @@ func toollessReply(_ harness: String, _ output: String) -> String {
 func toollessFailureText(_ harness: String, out: String, err: String) -> String {
     guard harness == "codex" else { return err + "\n" + out }
     let notes = out.components(separatedBy: "\n").compactMap { line -> String? in
-        guard let e = (line.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) }) as? [String: Any] else { return line }
+        guard let e = (line.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) }) as? [String: Any] else {
+            // a CLI's own line; one that starts like JSON is an event cut short, whose text may be the model's
+            let t = line.trimmingCharacters(in: .whitespaces)
+            return t.hasPrefix("{") || t.hasPrefix("[") ? nil : line
+        }
         if e["type"] as? String == "error" { return e["message"] as? String }
         return (e["error"] as? [String: Any])?["message"] as? String
     }

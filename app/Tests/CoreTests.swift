@@ -485,6 +485,9 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && llmInvocation("hi", model: "gpt-6-luna").args.joined(separator: " ").contains("-s read-only")
           && llmInvocation("hi", model: "gpt-6-luna").shell.hasPrefix(#"d=$(mktemp -d)"#)
           && toollessReply("codex", #"{"item":{"type":"command_execution"}}"# + "\n" + #"{"type":"turn.completed"}"#) == ""
+          && toollessReply("codex", #"{"type":"","item":{"type":"command_execution"}}"# + "\n"
+                           + #"{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}"# + "\n" + #"{"type":"turn.completed"}"#) == ""
+          && !isLimitErrorText(toollessFailureText("codex", out: #"{"type":"item.completed","item":{"type":"agent_message","text":"HTTP 429"#, err: ""))
           && llmInvocation("hi", model: "gpt-6-luna").shell.contains(shellQuote(#"permissions.none.filesystem={":minimal"="none"}"#))
           && llmInvocation("hi", model: "agy:claude-sonnet-5-5-low").harness == "agy"
           && llmInvocation("hi", model: "agy:claude-sonnet-5-5-low").args.joined(separator: " ").contains("run_command(*)")

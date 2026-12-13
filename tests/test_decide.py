@@ -1036,20 +1036,27 @@ def test_haiku_cli_asks_once_more_after_a_malformed_reply(decide_env, monkeypatc
     (['{"type":"progress","message":"thinking"}', '{"type":"result","result":"{\\"q0\\":{\\"p_yes\\":0.95}}"}'], "haiku", 1, False),
     # progress events quoting a 429 and no result: model output, never a quota hold
     (['{"type":"progress","message":"HTTP 429 Too Many Requests"}'], "local", 1, False),
+    # the same at a failed exit, one event or several: still model output, not the CLI's
+    (['{"type":"progress","message":"HTTP 429 Too Many Requests"}', "EXIT1"], "local", 1, False),
+    (['{"type":"progress","message":"thinking"}', '{"type":"progress","message":"HTTP 429 Too Many Requests"}', "EXIT1"], "local", 1, False),
     # a completed empty reply: no answer, and not asked again (agent_answer's empty reply isn't either)
     (['{"type":"result","result":""}'], "local", 1, False),
-    # the CLI's own quota line, no envelope: held (the next provider may answer)
-    (["HTTP 429 Too Many Requests"], None, 1, True),
+    # the CLI's own quota line, no envelope: held
+    (["HTTP 429 Too Many Requests"], "local", 1, True),
+    # an error result without a type: held, as a fallback claude's is
+    (['{"is_error":true,"result":"HTTP 429 Too Many Requests"}'], "local", 1, True),
 ])
 def test_claude_first_reads_its_output_as_a_fallback_claude_does(decide_env, monkeypatch, lines, provider, runs, held):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.setitem(harness.CONFIG, "model_fallbacks", {"decide": []})
+    monkeypatch.setitem(harness.CONFIG, "agents", ["claude"])  # no installed codex or agy to fall back to
+    monkeypatch.setattr(harness, "installed", lambda name: name == "claude")
     decide_env.configure(provider="haiku")
     n = decide_env.fake_claude.parent / "n"
     decide_env.fake_claude.write_text(f"#!/usr/bin/env python3\nimport pathlib\np = pathlib.Path({str(n)!r})\n"
-                                      f"p.write_text(str(int(p.read_text()) + 1 if p.exists() else 1))\nprint({chr(10).join(lines)!r})\n")
-    got = decide.bool("scratch", "Did the task finish?")["provider"]
-    assert (provider is None or got == provider) and n.read_text() == str(runs)
+                                      f"p.write_text(str(int(p.read_text()) + 1 if p.exists() else 1))\nprint({chr(10).join(x for x in lines if x != 'EXIT1')!r})\n"
+                                      + ("raise SystemExit(1)\n" if "EXIT1" in lines else ""))
+    assert decide.bool("scratch", "Did the task finish?")["provider"] == provider and n.read_text() == str(runs)
     assert bool(harness.is_capped("claude")) == held
 
 
@@ -1232,6 +1239,7 @@ if mode == 'extra_field': data['q0']['explanation'] = 42
 if mode == 'bool': data['q2']['o0'] = True
 cut, tool = mode == 'cut', mode == 'tool'
 body = ('Sure:\\n' if mode == 'ack' else '[' if mode == 'array' else 'Interrupted: ' if mode == 'prose' else '') + json.dumps(data)
+if mode == 'blank': body = '  '
 if name == 'claude':
     print(json.dumps({'type':'result', 'subtype':'error_max_turns' if cut else 'success', 'result':body}))
 elif name == 'agy':
@@ -1257,7 +1265,7 @@ else:
         monkeypatch.setenv("MODE", mode)
         return decide.batch(state or mode, questions)
 
-    malformed = ("extra", "wrong", "missing", "null", "extra_field", "bool", "cut", "array", "prose", "huge",
+    malformed = ("extra", "wrong", "missing", "null", "extra_field", "bool", "cut", "array", "prose", "huge", "blank",
                  *(("tool",) if primary != "claude" else ()))
     for mode in malformed:
         assert {r["provider"] for r in ask(mode).values()} == {"local"}, mode
@@ -1267,7 +1275,7 @@ else:
         assert got["b"]["prob"] == 0.9 and got["c"]["choice"] == "b" and got["s"]["score"] == 0.8, got
     calls = (home / "calls").read_text().splitlines()
     # a complete but malformed reply is asked once more (#597) whichever provider gave it; an interrupted or tool-using run isn't
-    again = {m: 1 if m in ("cut", "tool") else 2 for m in malformed}
+    again = {m: 1 if m in ("cut", "tool", "blank") else 2 for m in malformed}  # an empty reply isn't re-asked either
     assert calls == [f"{mode} {primary}" for mode in malformed for _ in range(again[mode])] + [
         f"valid {primary}", f"{primary} {primary}", f"{primary} {backup}", f"held {backup}",
     ]

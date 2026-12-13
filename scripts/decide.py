@@ -475,12 +475,7 @@ def _haiku_cli(h, model, api_model, text, schema, qs, keys, c):
         return agent_answer(h, model, text, schema, qs, keys, c, exclude=("claude",))
     except (OSError, subprocess.SubprocessError) as e:
         raise RuntimeError(f"haiku via claude -p: {e}") from None
-    try:
-        d = json.loads(p.stdout)
-    except ValueError:
-        d = None
-    if not isinstance(d, dict):  # its result event after progress events, as harness.ask reads a fallback claude's
-        d = harness.claude_result(p.stdout)
+    d = harness.claude_result(p.stdout)  # its result, after any progress events: as harness.ask reads a fallback claude's
     if p.returncode == 0 and d is None and harness.has_json_event(p.stdout):  # events but no result: model output, no CLI error
         raise RuntimeError("haiku via claude -p: expected a complete text result")
     if p.returncode == 0 and isinstance(d, dict) and not d.get("is_error"):
@@ -495,7 +490,7 @@ def _haiku_cli(h, model, api_model, text, schema, qs, keys, c):
             return _haiku_cli(h, model, api_model, text, schema, qs, keys, c | {"_asked_again": True})
         harness.clear_limit("claude", api_model, started=started)
         return answers
-    detail = (d.get("result") or d.get("subtype") or "") if isinstance(d, dict) else p.stdout
+    detail = (d.get("result") or d.get("subtype") or "") if isinstance(d, dict) else "\n".join(harness.diagnostic_lines(p.stdout))
     err_text = f"{p.stderr}\n{detail}".strip()
     limited, logged_out = harness.is_limit_error(err_text), _login_failed(err_text)
     if not (limited or logged_out):
@@ -535,7 +530,7 @@ def agent_answer(h, model, text, schema, qs, keys, c, exclude=()):
             raise RuntimeError(f"haiku via {h}: reply wasn't JSON")
         return haiku_parse(qs, keys, schema, d)
     except RuntimeError:  # a malformed reply is asked once more, as claude -p's is (#597), whichever provider answered
-        if not out or c.get("_asked_again"):
+        if not out.strip() or c.get("_asked_again"):  # an empty reply is no answer to re-ask, as claude -p's isn't
             raise
         return agent_answer(h, model, text, schema, qs, keys, c | {"_asked_again": True}, exclude)
 

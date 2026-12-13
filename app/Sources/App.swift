@@ -2237,9 +2237,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 p.arguments = inv.args
                 // a private, empty directory per run (harness.restricted_workspace): agy's workspace is its cwd
                 let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("greenlight-llm-\(UUID().uuidString)")
-                try? FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-                defer { try? FileManager.default.removeItem(at: scratch) }
-                p.currentDirectoryURL = scratch
+                let made = (try? FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false,
+                                                                    attributes: [.posixPermissions: 0o700])) != nil
+                defer { if made { try? FileManager.default.removeItem(at: scratch) } }
+                p.currentDirectoryURL = made ? scratch : FileManager.default.temporaryDirectory  // never a "missing CLI" for a failed mkdir
                 var env = ProcessInfo.processInfo.environment
                 env["PATH"] = "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
                 p.environment = env
