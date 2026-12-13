@@ -1912,6 +1912,21 @@ ANSWER_PROBE = (ROOT / "tests" / "answer_probe.js").read_text()
 BATCH = "batch-probe"
 
 
+def open_answer_sheet(ui1: uitest.UITestSession, name: str) -> None:
+    """A real click on the probe card's Answer, then its sheet open with the ask's reply in. A timeout says which part
+    didn't come: the sheet (ui.answering, a page over it, what's now under the click) or the reply (ui.ask's state)."""
+    click = ui1.native_click("dashboard", f".acard[data-name={name}] .open")
+    assert click["ok"], click
+    try:
+        ui1.wait_for("dashboard", f"Boolean(document.querySelector('.sheet') && ui.ask[{name!r}] && !ui.ask[{name!r}].loading)", timeout=15)
+    except TimeoutError:
+        where = ui1.eval("dashboard", f"(() => {{ const a = ui.ask[{name!r}], e = document.elementFromPoint({click.get('x', 0)}, {click.get('y', 0)}); "
+                         "return {sheet: Boolean(document.querySelector('.sheet')), answering: ui.answering, page: ui.page && ui.page.name, "
+                         f"card: Boolean(document.querySelector('.acard[data-name={name}] .open.ans')), hit: e && (e.id || String(e.className) || e.tagName), "
+                         "ask: a ? {loading: Boolean(a.loading), err: a.err || null, sending: Boolean(a.sending)} : null} })()")
+        raise AssertionError(f"{name}: the answer sheet didn't open with its ask loaded (click {click}; now {where})") from None
+
+
 def verify_batch_keys(ui1: uitest.UITestSession) -> None:
     """The answer sheet's batch picker through real keys: → and ← move between its questions, digits pick, ⌘↵ sends nothing
     while a question is unanswered and sends every answer at once when all are (uitest's nativeKey left/right and ⌘)."""
@@ -1940,8 +1955,7 @@ def verify_batch_keys(ui1: uitest.UITestSession) -> None:
            f"{ANSWER_PROBE}"
            "window.__sent = []; window.__post = post; post = m => m.cmd === 'answer' ? __sent.push(m) : __post(m); mc.update(ui.raw)")
         ui1.wait_for("dashboard", f"Boolean(document.querySelector('.acard[data-name={BATCH}] .open.ans'))", timeout=10)
-        assert ui1.native_click("dashboard", f".acard[data-name={BATCH}] .open")["ok"]
-        ui1.wait_for("dashboard", f"Boolean(document.querySelector('.sheet') && ui.ask[{BATCH!r}] && !ui.ask[{BATCH!r}].loading)", timeout=15)
+        open_answer_sheet(ui1, BATCH)
         ok(f"mc.asked({{name: {BATCH!r}, kind: 'menu', question: 'Pick one', options: [{{key: '1', label: 'A'}}, {{key: '2', label: 'B'}}], "
            "questions: [{header: 'Q1', question: 'First?', options: ['A', 'B']}, {header: 'Q2', question: 'Second?', options: ['C', 'D']}]})")
         ui1.wait_for("dashboard", "Boolean(document.querySelector('.sheet .aopts button'))", timeout=5)
@@ -2016,8 +2030,7 @@ def verify_trust_prompt(ui1: uitest.UITestSession, shot_dir: Path) -> None:
            f"{ANSWER_PROBE}"
            "window.__sent = []; window.__post = post; post = m => { __sent.push(m); __post(m) }; mc.update(ui.raw)")
         ui1.wait_for("dashboard", f"Boolean(document.querySelector('.acard[data-name={TRUST}] .open.ans'))", timeout=10)
-        assert ui1.native_click("dashboard", f".acard[data-name={TRUST}] .open")["ok"]
-        ui1.wait_for("dashboard", f"Boolean(document.querySelector('.sheet') && ui.ask[{TRUST!r}] && !ui.ask[{TRUST!r}].loading)", timeout=15)
+        open_answer_sheet(ui1, TRUST)
         ok(f"mc.asked({{name: {TRUST!r}, kind: 'menu', question: 'Pick one', options: [{{key: '1', label: 'Old A'}}, {{key: '2', label: 'Old B'}}], "
            "questions: [{header: 'Q1', question: 'First?', options: ['A', 'B']}, {header: 'Q2', question: 'Second?', options: ['C', 'D']}]})")
         ui1.wait_for("dashboard", "Boolean(document.querySelector('.sheet .aopts button'))", timeout=5)  # the picker, about to go stale
