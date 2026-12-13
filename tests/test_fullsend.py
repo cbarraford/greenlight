@@ -1777,7 +1777,8 @@ def test_each_question_says_which_fields_it_answers_with():
     text, schema, keys = decide.haiku_prompt({}, qs)
     q0, q1 = (next(line for line in text.splitlines() if line.startswith(k + ":")) for k in ("q0", "q1"))
     assert "evidence" in q0 and "evidence" not in q1 and "no other field" in q1
-    assert not any("evidence" in line and not line.startswith("q0:") for line in text.split("QUESTIONS:")[1].splitlines())
+    rest = [line for line in text.split("QUESTIONS:")[1].splitlines() if line and not line.startswith(("q0:", "Use exactly these fields"))]
+    assert rest and not any("evidence" in line for line in rest)  # #596's closing line states the rule for all; no other question asks for it
     assert decide._claude_answers({"result": json.dumps({"q0": {"p_yes": 0.3, "evidence": ""}, "q1": {"p_yes": 0.9}})}, schema)
     assert decide._claude_answers({"result": json.dumps({"q0": {"p_yes": 0.3}, "q1": {"p_yes": 0.9}})}, schema)["q0"] == {"p_yes": 0.3, "evidence": ""}
     long = {"scope": decide.norm_q({"type": "bool", "evidence": True, "context": "diff --git a/x b/x\n" + "+line\n" * 500})}
