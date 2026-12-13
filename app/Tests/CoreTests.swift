@@ -702,9 +702,13 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         _ = fbSub
         selCore.modelFallbacks = nil
         selCore.recordLocalLimit("claude", now: Date(timeIntervalSince1970: nowEpoch))
-        let scopedPools: [[String: Any]] = [["id": "agy", "at": nowEpoch, "windows": [["label": "5h", "pct": 100]],
-            "pools": [["label": "5h", "pct": 100, "family": "Gemini"], ["label": "Week", "pct": 100, "family": "Claude + GPT"]]]]
-        check("family pools do not cap all Antigravity models", cappedHarnessesFromUsage(scopedPools, now: nowEpoch).isEmpty)
+        func agyPools(gemini: Double) -> [[String: Any]] {
+            [["id": "agy", "at": nowEpoch, "windows": [["label": "5h", "pct": gemini]],
+              "pools": [["label": "5h", "pct": gemini, "family": "Gemini"], ["label": "Week", "pct": 100, "family": "Claude + GPT"]]]]
+        }
+        check("a full Claude + GPT pool does not cap Antigravity's Gemini models",
+              cappedHarnessesFromUsage(agyPools(gemini: 40), now: nowEpoch).isEmpty)
+        check("a full Gemini pool caps Antigravity", cappedHarnessesFromUsage(agyPools(gemini: 100), now: nowEpoch) == ["agy"])
         let cappedNow = selCore.isLocallyCapped("claude", now: Date(timeIntervalSince1970: nowEpoch + 60))
         let uncappedAfterReset = !selCore.isLocallyCapped("claude", now: Date(timeIntervalSince1970: nowEpoch + 301))
         selCore.recordLocalLimit("agy", model: "gemini-4-neon-high", now: Date(timeIntervalSince1970: nowEpoch))

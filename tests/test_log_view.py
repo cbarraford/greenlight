@@ -455,3 +455,12 @@ def test_resumed_missing_usage_matches_only_stable_ids(gl_home):
     second = _write(gl_home / "second", [_claude_msg("", "claude-opus-5-5", 9, 2)])
     u = log_view.usage([(anonymous, "claude"), (second, "claude")])
     assert (u["in_tokens"], u["out_tokens"], u["missing"]) == (109, 12, 0)
+
+
+def test_request_blob_lines_are_not_replies_missing_usage(gl_home):
+    blobs = [{"type": "api-request-blob", "message": {"role": r, "content": "x"}} for r in ("assistant", "user", "system")]
+    f = _write(gl_home / "blobs", [*blobs, _claude_msg("a", "claude-opus-5-5", 1000, 100), *blobs])
+    u = log_view.usage([(f, "claude")])
+    assert (u["missing"], u["in_tokens"], u["sessions"]) == (0, 1000, 1) and u["estimated"]
+    legacy = _write(gl_home / "legacy", [{"message": {"id": "b", "role": "assistant"}}])  # no line type: a reply without usage
+    assert log_view.usage([(legacy, "claude")])["missing"] == 1

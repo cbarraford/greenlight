@@ -46,7 +46,7 @@ PRICES = (  # the first prefix that matches a model id wins: keep the longer ids
     ("claude-haiku-4", (1.0, 5.0, 0.10)),
 )
 CACHE_WRITE = 1.25
-CACHE_VERSION = 3  # anonymous Claude message keys are now scoped to their transcript
+CACHE_VERSION = 4  # request-blob lines no longer read as replies missing their usage
 CACHE_DAYS = 14  # a transcript nobody polled this long leaves the usage cache
 CACHE_TOUCH = 86400  # an unchanged entry's last-seen time is refreshed (and the cache rewritten) at most this often
 TAIL = 512 << 20  # a first read of a transcript past this size starts this far from its end; later reads go on from there
@@ -135,7 +135,9 @@ def claude_scan(path: Path, st: dict[str, Any] | None = None) -> dict[str, Any]:
     missing = st.setdefault("missing", {})
     for d in objs:
         m = d.get("message")
-        if not isinstance(m, dict) or not (d.get("type") == "assistant" or m.get("role") == "assistant" or "usage" in m):
+        # A reply line, or one carrying usage. Other line types (Claude Code's api-request-blob) echo the assistant
+        # role without usage: they aren't replies and never get a reading.
+        if not isinstance(m, dict) or not ("usage" in m or d.get("type", m.get("role")) == "assistant"):
             continue
         ident = m.get("id") or d.get("uuid") or f"{path}#{len(msgs) + len(missing)}"
         mid = hashlib.sha256(str(ident).encode()).hexdigest()[:12]

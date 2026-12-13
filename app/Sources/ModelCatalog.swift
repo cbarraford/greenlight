@@ -566,8 +566,10 @@ func cappedHarnessesFromUsage(_ usage: [[String: Any]]?, now: TimeInterval = Dat
             let low = (w["label"] as? String ?? "").trimmingCharacters(in: .whitespaces).lowercased()
             let tokens = Set(low.split { !$0.isLetter && !$0.isNumber }.map(String.init))
             let isShared = !tokens.isDisjoint(with: shared)
-            let scopedToSubset = id == "agy" && (w["family"] != nil || !tokens.isDisjoint(with: familyWords)
-                || ((note.contains("claude") || note.contains("gpt")) && !note.contains("gemini")))
+            // A pool's family is authoritative: one that counts Gemini (agy's own quota) caps the harness.
+            let family = (w["family"] as? String)?.lowercased()
+            let scopedToSubset = id == "agy" && (family.map { !$0.contains("gemini") } ?? (!tokens.isDisjoint(with: familyWords)
+                || ((note.contains("claude") || note.contains("gpt")) && !note.contains("gemini"))))
             let applies = id == "codex" || id == "opencode" || (isShared && !scopedToSubset)
             guard applies else { continue }
             if let resets = (w["resets"] as? NSNumber)?.doubleValue {
