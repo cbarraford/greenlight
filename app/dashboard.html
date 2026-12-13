@@ -3942,6 +3942,7 @@ function answerSheet(){
       ping ? pingBox(p.asked, p.name) : fsWrites(p) ? fsNeedsBox(p) : answerBox(p)));
 }
 function closeAnswer(){
+  const n = ui.answering, w = n && ui.fsWrite[n]; if (w && !w.loading) delete ui.fsWrite[n];  // Answer again asks again (the same state after a dismiss, or an error)
   const back = ui.answerBack; ui.answering = ui.answerBack = ui.answerNote = null; render();
   ringBack(back);  // a (from j/k): back where it was
 }

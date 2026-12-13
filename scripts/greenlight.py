@@ -4674,7 +4674,7 @@ def _send_composed(q, key, display_ws, decision_ws, kind):
     back as {"auto": option}, for the caller to act on; any other is carried out by asks.run_answers."""
     decisions_mod = _mod("decisions")
     ev = {"text": q["text"], "raw": q["raw"]} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {})
-    rid = decisions_mod.asked(q["text"], "ping", key, decision_ws, kind, extra={f: q[f] for f in ("options", "shown", "acts")})
+    rid = decisions_mod.asked(q["text"], "ping", key, decision_ws, kind, extra={f: q[f] for f in ("options", "shown", "acts", "raw")})
     if q["auto"] is not None:
         act = q["acts"][q["auto"]]
         a = _mod("autonomy").act(rid, {"choice": act["label"], "kind": kind, "prob": None, "provider": "fullsend"}, q["text"], key, display_ws)
@@ -4694,7 +4694,8 @@ def _recover_auto(text, key, decisions_mod, autonomy_mod):
     records = {r["id"]: r for r in decisions_mod.load()}
     for a in reversed(autonomy_mod.audit_log()):
         r = records.get(a.get("record"))
-        if (a.get("act") == "auto" and not a.get("undone") and not a.get("cancelled") and a.get("key") == key and a.get("text") == text
+        if (a.get("act") == "auto" and not a.get("undone") and not a.get("cancelled") and a.get("key") == key
+                and text in (a.get("text"), r and r.get("raw"))  # a composed question's audit holds the text asks.py wrote
                 and a.get("ts", 0) > time.time() - FLAP and r and r.get("answer_via") == "auto"):
             if any(e.get("auto", {}).get("id") == a["id"] for e in outbox_events()):
                 return None
@@ -4784,12 +4785,12 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None):
     display_ws = list(dict.fromkeys([names.get(w, w) for w in own + raw_ws]))
     decision_ws = list(dict.fromkeys(own + raw_ws))
     slug = decisions_mod.slug(kind) if kind else None
-    if q and (ask or not slug or q.get("written")):
-        return _send_composed(q, key, display_ws, decision_ws, kind)
     if proactive and not slug:
         kind = slug = "proactive"
     if (proactive or slug in autonomy_mod.PROACTIVE) and (g := _held_by_gate(slug, text, key, autonomy_mod)):
         return {"held": g}
+    if q and (ask or not slug):
+        return _send_composed(q, key, display_ws, decision_ws, kind)
     fs = _full_send_of(decision_ws, generation=True) if slug and not ask else None
     prop = None if ask or not slug else autonomy_mod.quiet_propose(slug, text, full_send=fs and fs[1])
     ev = {"text": text} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {})
@@ -4797,7 +4798,7 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None):
         if done := _answer_for_you(ev, prop, fs, slug, kind, decision_ws):
             return done
         prop = None
-    if q:  # no model wrote it and none was sure of an answer
+    if q:  # no tier-1 answer for the caller's own options: the question asks.py wrote (or its plain one)
         return _send_composed(q, key, display_ws, decision_ws, kind)
     if prop and prop["tier"] == 2:
         ev["suggest"] = {f: prop[f] for f in ("choice", "index", "prob", "count", "agree")}

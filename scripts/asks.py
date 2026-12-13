@@ -209,11 +209,12 @@ def _text(row, f, q):
     return "\n\n".join(p for p in parts if p)
 
 
-def _ask_model(f, acts, key, raw):
+def _ask_model(f, acts, key, raw, sha=None):
     import diag  # noqa: PLC0415
     import fullsend  # noqa: PLC0415
     import harness  # noqa: PLC0415
-    cache = STATE / "asks" / (hashlib.sha256(json.dumps([key, raw, f.get("goal"), f.get("stage"), [a["id"] for a in acts]]).encode()).hexdigest()[:24] + ".json")
+    cache = STATE / "asks" / (hashlib.sha256(json.dumps([key, raw, sha, f.get("goal"), f.get("stage"), f.get("verification"),
+                                                                     (f.get("agent") or {}).get("state"), [a["id"] for a in acts]]).encode()).hexdigest()[:24] + ".json")
     with contextlib.suppress(OSError, ValueError):
         if time.time() - cache.stat().st_mtime < CACHE_SECS:
             return json.loads(cache.read_text())
@@ -251,7 +252,7 @@ def compose(text, key, ws, kind, ask, auto_ok=False):
     raw, native = decisions.split_options(text)
     f = facts(row, ws_state.load(row["card"]) if row.get("card") else {}, raw)
     acts = allowed(row, native)
-    written = _ask_model(f, acts, key, raw)
+    written = _ask_model(f, acts, key, raw, (row.get("mr") or {}).get("sha"))
     q = written or _plain(row, f, raw, acts)
     answers = q["answers"]
     if answers and overrides(answers[0], raw):
@@ -283,7 +284,9 @@ def write_for(name):
     rec = next((r for r in reversed(decisions.load()) if r.get("worktree_id") == row["id"] and r.get("key") in pend and r.get("answer") is None
                 and not r.get("closed")), None)
     if rec:
-        greenlight.ping(rec["question"].split("\nOptions: ")[0], rec["key"], [row["id"]], rec.get("kind"), ask=True, reuse=rec)
+        # without answers of its own, the caller's options go out again: its reader takes `choice` from them
+        opts = "" if rec.get("acts") or not rec.get("options") else f"\nOptions: {' | '.join(rec['options'])}"
+        greenlight.ping(rec["question"] + opts, rec["key"], [row["id"]], rec.get("kind"), ask=True, reuse=rec)
     else:
         what = nx.get("action") or "it needs you"
         greenlight.ping(f"{row['name']}: {what[0].upper()}{what[1:]}. What should happen next?", key=row["id"], ws=[row["id"]], kind="asked", ask=True)
@@ -302,6 +305,8 @@ def chosen(rec):
 def by_tick(rec):
     """Whether the tick carries this answer out, so Chief must not."""
     act = chosen(rec)
+    if act and str(rec.get("key") or "").startswith("@undo:") and act["id"] not in (*OWN, "leave"):
+        return False  # the caller's readers look under the original key, never the undo's: Chief takes this one
     return bool(act and (act["id"] in (*OWN, "leave") or rec.get("kind") in TICK_KINDS))
 
 

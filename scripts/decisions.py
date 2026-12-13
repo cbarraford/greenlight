@@ -282,7 +282,7 @@ def tick_answer(message):
             return None
         settle(hit[0], hit[1], via)
         act = asks.chosen(hit[0])
-    return f"{act['label']}: {act['does']}" if act.get("does") else f"{act['label']}: Greenlight is on it."
+    return f"{act['label']}: {act['does']}" if act.get("does") else f"{act['label']}: noted."
 
 
 def heard(message, chat=None):
@@ -302,7 +302,10 @@ def heard(message, chat=None):
             continue
         with book() as recs:
             if hit := _quoted(message, prefix, recs):
+                late = not is_open(hit[0])
                 settle(hit[0], hit[1], via)
+                if late and hit[0].get("acts"):  # closed before you answered: Chief weighs it, the tick never carries it out
+                    hit[0]["did"] = "late"
                 return hit[0]
             m = REPLY_RE.fullmatch(message)  # asked before this record existed: keep the answer anyway
             if not m or not m[2].strip():

@@ -268,3 +268,114 @@ def test_dash_ask_with_no_agent_waiting_writes_greenlights_question(member, monk
         monkeypatch.setattr("sys.argv", ["dash.py", "ask", name])
         dash.main()
         assert json.loads(capsys.readouterr().out) == want
+
+
+def test_phase_me_asks_again_when_the_situation_changes_at_the_same_commit(member, monkeypatch):
+    r, say = member
+    monkeypatch.setattr(greenlight, "orca", lambda *a: {"worktrees": [{"worktreeId": "w1", "agents": []}]})
+    monkeypatch.setattr(orchestrate, "_me_live_ok", lambda *a: True)
+    cards = {r["card"]: ws_state.load(r["card"])}
+    assert orchestrate.phase_me([r], cards) == ["footer"]
+    first = decisions.load()[-1]
+    assert orchestrate.decisions_raw(first) == orchestrate._me_question_text(r).strip()  # the caller's words, not the longer one sent
+    r["next"]["action"] = "verification failed: the footer now hides two rows"
+    assert orchestrate.phase_me([r], cards) == ["footer"]
+    assert not decisions.is_open(next(d for d in decisions.load() if d["id"] == first["id"])) and decisions.is_open(decisions.load()[-1])
+
+
+def test_written_on_demand_keeps_the_callers_options_when_its_question_had_no_answers(member, monkeypatch):
+    r, say = member
+    compose = asks.compose
+    monkeypatch.setattr(asks, "compose", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("model down")))
+    _ask(r, "footer: stuck.\nOptions: dispatch again | leave it", key="@stuck:footer:x", kind="agent-stuck", ask=True)
+    assert not decisions.load()[-1].get("acts") and decisions.load()[-1]["options"] == ["dispatch again", "leave it"]
+    monkeypatch.setattr(asks, "compose", compose)
+    say["out"] = _reply(answers=[{"id": "tell", "label": "Try another way", "say": "Use a grid."}, {"id": "o0"}, {"id": "o1"}])
+    asks.write_for("footer")
+    d = decisions.load()[-1]
+    assert d["options"] == ["dispatch again", "leave it"] and {"dispatch again", "leave it"} <= set(d["shown"])
+    _answer("dispatch again")
+    assert decisions.load()[-1]["choice"] == 0  # its reader can still act on it
+
+
+def test_a_composed_auto_answer_whose_delivery_failed_is_recovered(member):
+    r, say = member
+    say["out"] = json.dumps({"question": "Push it?", "answers": [{"id": "o0", "label": "Push it", "does": "Pushes."}], "confidence": 1.0})
+    text = "footer: pushed nothing.\nOptions: push it | leave it"
+    got = _ask(r, text, key="@stuck:footer:p", kind="agent-stuck")
+    assert got["auto"] == "push it"
+    (asks.STATE / "outbox.jsonl").write_text("")  # the append after the answer was lost
+    assert _ask(r, text, key="@stuck:footer:p", kind="agent-stuck") == got
+
+
+def test_undo_before_the_tick_stops_the_automatic_answer(member, monkeypatch):
+    import autonomy
+    r, say = member
+    say["out"], ran = _reply(confidence=1.0), []
+    monkeypatch.setattr(dash, "run", lambda name, prompt, **kw: ran.append(prompt) or {"ok": True})
+    _ask(r)
+    orig = decisions.load()[-1]["id"]
+    autonomy.undo(greenlight.outbox_events()[-1]["auto"]["id"])
+    assert next(d for d in decisions.load() if d["id"] == orig)["did"] == "undone"
+    asks.run_answers([r])
+    assert ran == []
+
+
+def test_a_pick_on_an_undo_of_a_callers_option_goes_to_chief(member):
+    import autonomy
+    r, say = member
+    say["out"] = json.dumps({"question": "Retry the review?", "answers": [{"id": "o0", "label": "x", "does": "Retries next tick."}], "confidence": 1.0})
+    greenlight.ping("footer: re-review failed\nOptions: retry on next tick | leave it", key="@rereview:footer:abc", ws=[r["id"]], kind="agent-stuck", ask=True, auto_ok=True)
+    autonomy.undo(greenlight.outbox_events()[-1]["auto"]["id"])
+    assert decisions.load()[-1]["key"].startswith("@undo:")
+    assert _answer("retry on next tick") is None  # no tick reader looks under the undo's key
+
+
+def test_a_question_closed_before_you_answered_is_never_carried_out_by_the_tick(member, monkeypatch):
+    r, say = member
+    ran = []
+    monkeypatch.setattr(dash, "run", lambda name, prompt, **kw: ran.append(prompt) or {"ok": True})
+    _ask(r)
+    rec = decisions.load()[-1]
+    decisions.resolve(rec["key"], "moot")
+    msg = f'{decisions.REPLY["inbox"]}{rec["question"]}")\nPin the footer / below'
+    assert decisions.tick_answer(msg) is None
+    assert decisions.heard(msg)["did"] == "late"
+    asks.run_answers([r])
+    assert ran == []
+
+
+def test_a_sure_rule_still_answers_a_written_question_and_the_gate_still_holds(member, monkeypatch):
+    import autonomy
+    r, say = member
+    prop = {"tier": 1, "kind": "keep-draft", "provider": "rule", "choice": "mark ready", "index": 0, "prob": 0.99, "count": 9, "agree": 9}
+    monkeypatch.setattr(autonomy, "quiet_propose", lambda *a, **k: prop)
+    assert _ask(r, "footer: ready?\nOptions: mark ready | keep draft", kind="keep-draft")["auto"] == "mark ready"
+    assert say["prompts"], "the model wrote it, and the rule still answered"
+    monkeypatch.setattr(autonomy, "gate", lambda *a, **k: {"ok": False, "kind": "watch", "score": 0, "threshold": 1, "acted": 0, "dismissed": 0, "waiting": 0})
+    assert "held" in _ask(r, "footer: anything?", key=None, kind="watch")
+
+
+def test_a_new_commit_gets_a_question_written_for_it(member):
+    r, say = member
+    _ask(r)
+    r["mr"]["sha"] = "fed7654321"
+    (asks.STATE / "last.json").write_text(json.dumps({"rows": [r]}))
+    _ask(r)
+    assert len(say["prompts"]) == 2  # not the old commit's, from the cache
+
+
+def test_every_section_asks_writes_is_one_the_answer_sheet_reads():
+    import pathlib
+    import re
+    html = (pathlib.Path(__file__).resolve().parent.parent / "app" / "dashboard.html").read_text()
+    known = set(re.search(r"const ASK_PART = /\^\(([^)]*)\)", html)[1].split("|"))
+    assert 'startsWith("If you pick:\\n")' in html and 'startsWith("Recommended: ")' in html  # askParts' two literal markers
+    q = {"question": "Q?", "about": "A goal", "now": "Now.", "why_you": "Why.", "tried": ["one"], "checked": "Lint passed.", "agent": "Said.",
+         "because": "Best.", "answers": [{"id": "tell", "label": "Do it", "does": "It does."}]}
+    body = asks._text({"name": "w", "mr": {}}, {"stage": "verified"}, q)
+    plain = asks._plain({"name": "w"}, {"verification": {"defects": ["d"]}}, "w: failed", [])["now"]
+    paras = [p for p in f"{body}\n\n{plain}".split("\n\n")[1:]]
+    heads = {m[1] for p in paras for line in p.split("\n") if (m := re.match(r"^([A-Z][\w' ]+):", line))} - {"If you pick", "Recommended"}
+    assert heads and heads <= known, heads - known
+    assert any(p.startswith("If you pick:\n") for p in paras) and any(p.startswith("Recommended: ") for p in paras)

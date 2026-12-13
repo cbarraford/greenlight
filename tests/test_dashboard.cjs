@@ -2124,11 +2124,20 @@ test("full send: a row that needs you with no question open asks for one, waits 
   assert.equal((await asks()).length, 1, "a refresh asked again");
   await page.evaluate(() => mc.bell(1, false, [{id: "w1", text: "plan-c: Send it back to the builder?\n\nWhy you: the fix didn't move it.\n\nIf you pick:\n- Send it back: A builder gets the list.\n- Leave it: Nothing happens.", options: ["Send it back", "Leave it"], ws: ["plan-c"], ts: 1}]));
   assert.deepEqual(await page.$$eval(".sheet .aopts .lbl", bs => bs.map(b => b.textContent)), ["Send it back", "Leave it"]);
-  await page.evaluate(() => { closeAnswer(); mc.bell(0, false, []) });
+  await page.click(".sheet .abox button:has-text('Dismiss')");  // dismissed: the workspace still needs you, in the same state
+  await page.evaluate(() => mc.bell(0, false, []));
+  await page.click("#fsans-plan-c");
+  assert.equal((await asks()).length, 2, "Answer again on the same state didn't ask for the question again");
+  assert.match(await page.textContent(".sheet .abox"), /Writing the question/);
+  await page.evaluate(() => mc.asked({name: "plan-c", kind: "written"}));
+  await page.keyboard.press("Escape");
   await page.evaluate(s => { s.pucks[2].step = "verified"; mc.update(s) }, s);
   await page.click("#fsans-plan-c");
   await page.evaluate(() => mc.asked({name: "plan-c", error: "the model didn't answer"}));
   assert.match(await page.textContent(".sheet .abox"), /couldn't be written: the model didn't answer\. Jump to its terminal/);
+  await page.keyboard.press("Escape");
+  await page.click("#fsans-plan-c");
+  assert.equal((await asks()).length, 4, "an error stuck: Answer again didn't retry");
   assert.deepEqual(page._errs || [], []);
 });
 test("full send: a reply being sent or a chat keeps its own box once its agent stops waiting; nothing is written over it", async page => {

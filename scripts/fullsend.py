@@ -368,7 +368,8 @@ def push_approval(row, sha):
     if not m or not sha or not mr.get("sha"):
         return None
     asked = re.compile(re.escape(hold_key(row, "", "diverged")).replace("publish@:", "publish@([0-9a-f]+):", 1))
-    hit = next(((d, k) for d in reversed(decisions.load()) if d.get("answer") is not None and (k := asked.match(str(d.get("key") or "")))), None)
+    hit = next(((d, k) for d in reversed(decisions.load()) if d.get("answer") is not None and d.get("did") != "undone"
+                and (k := asked.match(str(d.get("key") or "")))), None)
     if not hit:
         return None
     rec, head = hit[0], hit[1][1]
