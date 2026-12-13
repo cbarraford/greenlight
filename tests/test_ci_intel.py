@@ -48,11 +48,19 @@ assert ci_intel.job_key("test 2/4") == ci_intel.job_key("test 3/4") == "test"
 for log, cls in (("make test\nKilled\nERROR: Job failed: exit code 137", "oom"),
                  ("ERROR: Job failed: execution took longer than 1h0m0s seconds", "runner"),
                  ("ERROR: Job failed (system failure): runner system failure", "runner"),
+                 ('"error": "all 1 tryout slot(s) busy in /tmp/runner/.greenlight-tryout/locks/gui after 600s"', "runner"),
                  ("fatal: unable to access 'https://x/': The requested URL returned error: 502 Bad Gateway", "network"),
                  ("error: RPC failed; curl 56 unexpected EOF", "network"),
                  ("ERROR: Job failed: failed to pull image \"registry/x:1\": toomanyrequests", "registry")):
     c = ci_intel.classify("build", log)
     assert c["kind"] == "infra" and c["infra"] == cls, (log, c)
+# Old, unknown classifications can recover from local evidence without another forge call.
+job = {"name": "native", "url": "https://example.net/actions/runs/12/job/34"}
+busy_log = '"error": "all 1 tryout slot(s) busy in /opt/ci/.greenlight-tryout/locks/gui after 600s"'
+cached = {"jobs": {"proj|34": {"sig": "old"}},
+          "sigs": {"old": {"kind": "unknown", "line": ci_intel.normalize(busy_log)}}}
+ci_intel._cache_log("proj", "34", busy_log)
+assert ci_intel._job_info(cached, "github", "proj", job, ci_intel.Budget(0), None, 1)["infra"] == "runner"
 go = ci_intel.classify("go-test", "=== RUN TestPool\n--- FAIL: TestPool/sub_case (0.31s)\n    pool_test.go:88: want 3 got 2\nFAIL\tgitlab.com/o/r/x/pool\t0.4s")
 assert go["kind"] == "test" and "TestPool/sub_case" in go["tests"] and "gitlab.com/o/r/x/pool" in go["tests"], go
 assert "x/pool" in go["paths"] and "pool_test.go" in go["paths"], go["paths"]

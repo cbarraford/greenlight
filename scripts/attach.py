@@ -5,9 +5,9 @@ The app runs `chat.py send --attach` with one JSON object on stdin:
 Only the file's own name comes over, never the folder it was in on the Mac. Each message's files land in
 <chat dir>/attachments/<stamp>/ (0700 folders, 0600 files), and are deleted after KEEP_DAYS or on Clear.
 Nothing here prints a file's path or contents: the only things said about a file are its name, kind and size.
-The app checks the same rules first (Greenlight.swift's chatFile), so a rejection here is a backstop.
+The app checks the kind and size rules first (ChatAttachments.swift's chatFile). Only this side checks that a PNG is whole.
 """
-import base64, binascii, json, os, re, secrets, shutil, time
+import base64, binascii, json, os, re, secrets, shutil, time, urllib.parse
 
 MB = 1 << 20
 LIMITS = {"image": 5 * MB, "pdf": 10 * MB, "text": 1 * MB}  # image: what Claude takes per image
@@ -50,9 +50,55 @@ def safe_name(name):
     return n if n and n not in (".", "..") else "file"  # codex's --image splits its value on commas
 
 
+def image_type(data):
+    for signature, mime in ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"),
+                            (b"GIF87a", "image/gif"), (b"GIF89a", "image/gif")):
+        if data.startswith(signature):
+            return mime
+    return "image/webp" if data[:4] == b"RIFF" and data[8:12] == b"WEBP" else None
+
+
+IMAGE_ERROR = "I couldn't read the image attachment. Try another image or a model with image support."
+
+
+def _complete_png(data):
+    """Check chunk boundaries and critical chunks' CRCs without inflating untrusted image data."""
+    offset = 8
+    pixels = False
+    if data[8:16] != b"\x00\x00\x00\rIHDR":
+        return False
+    while offset + 12 <= len(data):
+        size = int.from_bytes(data[offset:offset + 4], "big")
+        tag = data[offset + 4:offset + 8]
+        end = offset + 8 + size
+        if end + 4 > len(data):
+            return False
+        ancillary = tag[0] & 0x20  # metadata: a decoder may skip it, so a wrong CRC there doesn't make the image unreadable
+        if not ancillary and binascii.crc32(data[offset + 4:end]) != int.from_bytes(data[end:end + 4], "big"):
+            return False
+        if tag == b"IEND":
+            return pixels and size == 0
+        if tag == b"IDAT" and size:
+            pixels = True
+        offset = end + 4
+    return False
+
+
+def image_block(path):
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(LIMITS["image"] + 1)
+    except OSError:
+        raise Rejected(IMAGE_ERROR) from None
+    mime = image_type(data)
+    if not mime or len(data) > LIMITS["image"]:
+        raise Rejected(IMAGE_ERROR)
+    return {"type": "image", "source": {"type": "base64", "media_type": mime, "data": base64.b64encode(data).decode()}}
+
+
 def kind(data):
     """image | pdf | text from the bytes themselves (never the name), or None."""
-    if data.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a")) or (data[:4] == b"RIFF" and data[8:12] == b"WEBP"):
+    if image_type(data):
         return "image"
     if data.startswith(b"%PDF-"):
         return "pdf"
@@ -85,6 +131,8 @@ def check(files):
             raise Rejected(f"{name} isn't a file the chat can use: attach {SUPPORTED}.")
         if len(data) > LIMITS[k]:
             raise Rejected(f"{name} is {size(len(data))}: {KINDS[k]}s can be up to {size(LIMITS[k])}.")
+        if image_type(data) == "image/png" and not _complete_png(data):
+            raise Rejected(f"{name} is a damaged or incomplete PNG. Attach another copy.")
         total += len(data)
         if total > MAX_TOTAL:
             raise Rejected(f"These files come to more than {size(MAX_TOTAL)}: send fewer at a time.")
@@ -144,7 +192,7 @@ def clear(chat_dir):
     shutil.rmtree(root(chat_dir), ignore_errors=True)
 
 
-def note(stored):
+def note(stored, image_marker):
     """What the agent reads after the user's message: each file's name, kind, size and where it is; short text inline."""
     if not stored:
         return ""
@@ -159,9 +207,16 @@ def note(stored):
             lines += [head + ", its contents:", f"<<<{mark}", body.rstrip("\n"), f"{mark}>>>"]
         elif f["kind"] == "text":
             lines.append(head + ": too long to include here, read the file.")
+        elif f["kind"] == "image":
+            lines.append(head + f': use the supplied image or open it with your file-reading tool. If unreadable, reply exactly "{image_marker}".')
         else:
             lines.append(head + ": open it with your file-reading tool to see it.")
     return "\n".join(lines)
+
+
+def roots(chat_dir):
+    """The folder's absolute path as given, and with its links resolved: a CLI reports either."""
+    return {root(chat_dir), os.path.realpath(root(chat_dir))}
 
 
 SEGMENT = re.compile(r"(?<![\w./-])(\./)?attachments/")  # a relative path into the folder (grep -R prints ./attachments/…; after a space, <, |, ;…), not app/attachments/ or a URL
@@ -170,7 +225,7 @@ SEGMENT = re.compile(r"(?<![\w./-])(\./)?attachments/")  # a relative path into 
 def mentions(chat_dir, step):
     """Does a step event (a tool call) touch the attachments? By its absolute path, or a relative one (the chat dir is the agent's cwd)."""
     s = " ".join(str(step.get(k) or "") for k in ("detail", "input", "call"))
-    return root(chat_dir) in s or SEGMENT.search(s) is not None
+    return any(r in s for r in roots(chat_dir)) or SEGMENT.search(s) is not None
 
 
 KEY = 16  # characters: the shortest attached line looked for, and the length of the keys that index them
@@ -229,12 +284,12 @@ def hide(chat_dir, e, needles):
     """A step event with what it shows of an attachment taken out, line by line: a line that names a path into the folder
     or holds the start or end of a line of an attached text file (so a line an output cut short is caught from the side
     that shows). Other lines stay. True if anything was taken."""
-    took = False
+    took, tops = False, roots(chat_dir)
     def clean(text, lines):
         nonlocal took
         out = []
         for l in (text.split("\n") if lines else [text]):
-            if l.strip() and (root(chat_dir) in l or SEGMENT.search(l) or showing(l, needles)):
+            if l.strip() and (any(r in l for r in tops) or SEGMENT.search(l) or showing(l, needles)):
                 took = True
                 l = HIDDEN
             out.append(l)
@@ -243,6 +298,64 @@ def hide(chat_dir, e, needles):
         if isinstance(e.get(k), str) and e[k]:
             e[k] = clean(e[k], lines)
     return took
+
+
+def quoted(text):
+    """Text as a file URL has it (Node leaves some signs alone) and as JSON does (Go also escapes &, < and >)."""
+    plain = json.dumps(text, ensure_ascii=False)[1:-1]
+    return {urllib.parse.quote(text), urllib.parse.quote(text, safe="/!$&'()*+,:;=@"), json.dumps(text)[1:-1], plain, plain.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")}
+
+
+def named(chat_dir, text, stored):
+    """Text with each stored file's path, in the forms a CLI is known to report, shown as its name."""
+    paths = {path: f["name"] for f in stored
+             for path in (os.path.realpath(f["path"]), f["path"], os.path.relpath(f["path"], chat_dir))}
+    names = {form: name for path, name in paths.items() for form in quoted(path)} | paths  # a path as it is beats another's quoted form
+    if not names:
+        return text
+    forms = "|".join(map(re.escape, sorted(names, key=len, reverse=True)))  # longest first: one name can start another
+    return re.sub(rf"(?<![\w./~-])(?:\./)?({forms})(?![\w-]|\.\w)", lambda m: names[m[1]], text)
+
+
+def without_paths(chat_dir, value, stored):
+    """A provider's error, or a denied call's input, with the stored files' paths as names. A line that names the folder any other way is hidden."""
+    if isinstance(value, dict):
+        return {without_paths(chat_dir, k, stored): without_paths(chat_dir, v, stored) for k, v in value.items()}
+    if isinstance(value, list):
+        return [without_paths(chat_dir, v, stored) for v in value]
+    if not isinstance(value, str):
+        return value
+    if len({f["name"] for f in stored}) < len(stored):  # two have one name: show them as they're stored, so they can be told apart
+        stored = [{**f, "name": os.path.basename(f["path"])} for f in stored]
+    return "\n".join(HIDDEN if re.search(r"(?:(?<![\w.-])|(?<=\\[nrt])|(?<=%[0-9A-Fa-f]{2}))attachments(?:\\*/|%2[Ff])|/attachments(?![\w-]|\.\w)|%2[Ff]attachments(?![\w.-])", line) else line
+                     for line in named(chat_dir, value, stored).split("\n"))
+
+
+def without_names(chat_dir, text, stored, reasons=()):
+    """Text to look for a reason in: what a file is called isn't one. A name of one plain word, like "image", stays: it's a word too.
+    A name stays where one of `reasons` (the patterns a reason is read from) runs past it: a file called "Rate limit" doesn't
+    hide the provider's own "Rate limit exceeded", but a file called "Rate limit exceeded" is no reason wherever it's shown."""
+    text = named(chat_dir, text, [{**f, "name": "file"} for f in stored])
+    names = {form for f in stored for n in (f["name"], os.path.basename(f["path"])) if re.search(r"\W", n) for form in {n, *quoted(n)}}
+    for name in sorted(names, key=len, reverse=True):
+        said = [m.span() for r in reasons for m in r.finditer(text)]
+        out, at = [], 0
+        for m in re.finditer(re.escape(name), text):
+            s, e = m.span()
+            if not any(a < e and b > s and _past(text[a:s], text[e:b]) for a, b in said):
+                out += [text[at:s], "file"]
+                at = e
+        text = "".join(out) + text[at:]
+    return text
+
+
+LEAD = re.compile(r"\W*(?:(?:API\s+)?error|status|code|http(?:/[\d.]+)?)?\W*", re.I)  # what a reason may start with before a name
+
+
+def _past(before, after):
+    """True if a reason's match takes in words beside a name: then the name's words are the provider's too. Quotes,
+    bullets or a bare "Error:" in front of it don't count."""
+    return bool(re.search(r"\w", after)) or not LEAD.fullmatch(before)
 
 
 def images(stored):

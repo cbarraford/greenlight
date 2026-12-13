@@ -373,6 +373,14 @@ weak = """diff --git a/tests/test_x.py b/tests/test_x.py
 sig = audit.test_signals(weak)
 assert sig.startswith("Test files: 2 assertion lines removed, 1 added.") and 'tests/test_x.py: @unittest.skip("flaky")' in sig, sig
 assert audit.test_signals(DIFF) == ""
+# A scheduler action is the expected result. A real decorator or call still matters, even on a line with a comparison.
+outcome = skip_diff.partition("+@")[0] + '+    assert act["do"] == "skip"\n'
+assert audit.test_signals(outcome) == "Test files: 0 assertion lines removed, 1 added."
+reverse = outcome.replace('act["do"] == "skip"', '"skip" == act["do"]')
+assert audit.test_signals(reverse) == audit.test_signals(outcome)
+assert "Skip/only added:" in audit.test_signals(reverse.rstrip() + ' or pytest.skip("unavailable")\n')
+assert "Skip/only added:" in audit.test_signals(outcome + skip_diff)
+assert "Skip/only added:" in audit.test_signals(outcome.rstrip() + ' or pytest.skip("unavailable")\n')
 gone = "diff --git a/tests/test_y.py b/tests/test_y.py\ndeleted file mode 100644\n--- a/tests/test_y.py\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-def test_y():\n-    assert y()\n"
 assert audit.test_signals(gone) == "Test files: 1 assertion lines removed, 0 added."  # deleting the whole test file counts
 sql = "diff --git a/tests/q.sql b/tests/q.sql\n--- a/tests/q.sql\n+++ b/tests/q.sql\n@@ -1,2 +1,1 @@\n--- assert rows\n-select 1;\n"
@@ -461,6 +469,14 @@ with mock.patch.object(fake, "batch", side_effect=lambda state, qs: (safe_calls.
     r = audit.contracts({}, ("no_secrets_or_pii",), diff="".join(file_blk(i) for i in range(5)))
 safe_keys = [k for k in r["checks"] if k.startswith("no_secrets_or_pii")]
 assert len(safe_keys) > 1 and sorted(safe_calls) == sorted([k] for k in safe_keys), (safe_keys, safe_calls)
+# Several parts in one GenuineFix request got the same wrong verdict. A rejection in the last part must still block.
+calls.clear()
+fake.bool = lambda s, q, *, context="": _bool(s, q + context, context=context)
+ans["part 4 of 4"] = {"value": False, "prob": 0.02, "provider": "jev"}
+r = audit.contracts({}, ("tests_not_weakened",), diff="".join(file_blk(i) for i in range(4)))
+assert sorted(c[1] for c in calls if c[0] == "batch") == [[k] for k in sorted(r["checks"])]
+assert not r["ok"] and [f["check"] for f in r["failed"]] == ["tests_not_weakened@4"]
+ans.clear(); fake.bool = _bool
 print("tests/threads ok")
 
 # ---- the outbound scorer: post only high precision, keep medium as drafts, drop weak nits
@@ -817,6 +833,13 @@ def cli(*a):
         code = audit.main(list(a))
     return code, out.getvalue().strip()
 
+
+with mock.patch.object(audit, "_cmd_gate_push", side_effect=AssertionError("help must never audit or push")):
+    for flag in ("--help", "-h"):
+        code, out = cli("gate", "push", flag)
+        assert code == 0 and "--force-with-lease" in out and "--recorded-rebase" in out
+        assert cli("gate", "push", "--execute", flag)[0] == 2
+    assert cli("gate", "push", "--unknown", "--execute")[0] == 2
 
 code, out = cli("gate", "push", "--path", wt)
 assert code == 4 and "no principal goal" in out, out

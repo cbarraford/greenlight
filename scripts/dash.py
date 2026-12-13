@@ -330,7 +330,7 @@ from prompt_store import (
 )
 
 def _live_goal_guard(path, r):
-    """Re-read the live goal for `path` before an automatic merge; return an error string if held/parked or changed."""
+    """Re-read the live goal before an automatic merge or push. Return an error if held, parked or changed."""
     live_goals = ade_common.goals()
     live_goal = (live_goals.get(path) or "").strip() if isinstance(live_goals, dict) else ""
     scanned_comment = ((r.get("comment") if "comment" in r else r.get("goal")) or "").strip()
@@ -930,14 +930,22 @@ def _full_send_status(row, card, agent):
     if rebase := row.get("rebase"):
         files = rebase["files"]
         prefix = "Rebasing" if agent.get("state") == "working" else "Rebase interrupted"
+        if rebase.get("question") and agent.get("state") != "working":
+            return f"Decision required · {rebase['question']} · {prefix} · {', '.join(files)}"
         risks = [s for s in card.get("open_risks") or [] if isinstance(s, str)]
         if agent.get("last"):
             risks.append(agent["last"][-500:])
         detail = " · ".join([", ".join(files), *risks[-2:]])
         return f"{prefix} · {len(files)} unresolved files · {detail}".rstrip(" ·")
+    nxt = row.get("next") or {}
+    if nxt.get("owner") == "me" and (nxt.get("action") or "").startswith("agent is waiting") and agent.get("state") != "working":
+        return "Decision required · " + nxt["action"]
     hold = card.get("rereview_hold") or {}
     if hold.get("sha") and hold["sha"] == mr.get("sha") and hold.get("target") == mr.get("target_branch"):
-        return "Audit blocked · " + (hold.get("summary") or "Review the audit and choose whether to retry")
+        detail = hold.get("summary") or next((e.get("detail") for e in card.get("activity") or []
+                                             if e.get("kind") == "rereview" and e.get("ok") is False
+                                             and e.get("sha") == mr["sha"][:12] and e.get("target") == hold.get("target")), "")
+        return "Audit blocked · " + (detail or "Review the audit and choose whether to retry")
     queue = card.get("gui_queue") or {}
     if time.time() - queue.get("ts", 0) < 20 and queue.get("generation") == fullsend.generation(row):
         return f"Waiting for test Mac · Position {queue['position']}"
@@ -2349,8 +2357,12 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
     if row.get("rebase") or (not w.get("branch") and fullsend.interrupted(w.get("path"), w["worktreeId"])):
         return {"error": "Resolve the interrupted rebase before launching another agent."}
     generation = fullsend.generation(row) if saved and kind in ("ci", "conflicts", "threads") else ""
-    if generation and (error := _check_saved_fix(row, w)):
-        return {"error": error}
+    push_rule = PUSH_RULE
+    if generation:
+        import orchestrate  # noqa: PLC0415
+        if error := _check_saved_fix(row, w):
+            return {"error": error}
+        push_rule = orchestrate._pin_push(row, PUSH_RULE)
     if saved:
         prompt, err = _saved_prompt(row, name, kind, prompt, unattended)
         if err:
@@ -2382,7 +2394,7 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
                     or (active or {}).get("state") in ("working", "waiting")):
                 raise RuntimeError("The workspace changed before the fallback could start")
         return greenlight.orca("agent", "launch", "--agent", engine, "--worktree", f"id:{w['worktreeId']}",
-                               "--prompt", prompt + PUSH_RULE, *launch_flags((engine, model, effort)))
+                               "--prompt", prompt + push_rule, *launch_flags((engine, model, effort)))
     a, result = _launch_available(launch, agent, pick, fallback_order=rest if kind == "verify" else None,
                                   defer_agent=builder, verifier=row if kind == "verify" else None)
     if a is None:
@@ -3288,6 +3300,20 @@ def transcript_files(path):
                 fs.append((st.st_mtime, ep, "codex"))
     fs.extend(_agy_transcript_files(path, cutoff))
     return [(f, kind) for _, f, kind in sorted(fs, key=lambda x: x[0], reverse=True)[:40]]
+
+
+def last_said(path, limit=700):
+    """The end of the last reply of the newest agent session in `path`, as plain text: whole paragraphs where they fit.
+    ponytail: the newest file, so a review the agent started wins while it's the last to write."""
+    for f, kind in transcript_files(path)[:1]:
+        said = next((t for role, t, _ in reversed(_entries_with_ts(f, kind)) if role == "assistant"), "")
+        said = re.sub(r"\[([^\]\n]+)\]\([^)\s]+\)", r"\1", re.sub(r"```\w*|\*\*|`", "", said))  # a link reads as its text
+        paras = [p.strip() for p in re.split(r"\n\s*\n", re.sub(r"\s*\bNext: none\.?\s*$", "", said, flags=re.I)) if p.strip()]
+        out = paras.pop() if paras else ""
+        while paras and len(out) + len(paras[-1]) + 2 <= limit:
+            out = paras.pop() + "\n\n" + out
+        return out if len(out) <= limit else "…" + out[-(limit - 1):]
+    return ""
 
 
 RECENT = 300  # seconds

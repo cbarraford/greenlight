@@ -50,10 +50,13 @@ import verify_grade  # noqa: E402
 _HOST_RE = re.compile(r"^[A-Za-z0-9@._:-]{1,128}\Z")
 REMOTE_PATH_EXPORT = 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; export PATH; '
 DEFAULT_REMOTE_ROOT = "~/.greenlight-tryout"
+# The desktop belongs to the runner account, even when clients store mirrors under different roots.
+REMOTE_GUI_DIR = DEFAULT_REMOTE_ROOT + "/locks/gui"
 DEFAULT_MAX_SLOTS = 1
 DEFAULT_MIN_FREE_GB = 5.0
 DEFAULT_GC_HOURS = 24.0
 DEFAULT_SLOT_WAIT_SECS = 600
+GUI_WAIT_SECS = 30 * 60  # The single desktop serves CI and local suites in arrival order.
 SYNC_EXCLUDES = (
     ".git", "DerivedData", ".build", "Pods", "node_modules", ".swiftpm", "Carthage",
     "*.xcresult", ".DS_Store", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache",
@@ -154,7 +157,6 @@ def load_config(cwd: str | Path = ".") -> dict[str, Any]:
         "local_max_slots": default_local_max_slots(),
         "min_free_gb": DEFAULT_MIN_FREE_GB,
         "gc_hours": DEFAULT_GC_HOURS,
-        "slot_wait_secs": DEFAULT_SLOT_WAIT_SECS,
         "reuse_ci": False,
         "fail_fast": True,
         "split_pools": True,
@@ -862,8 +864,8 @@ def _run_pool_phase(
 
 
 def _run_gui_pool(
-    slot_dir: Path, gui_gates: list[str], want_screenshots: bool, cwd: Path, out_dir: Path,
-    max_slots: int, slot_wait_secs: int, fail_fast: bool, extra_env: dict[str, str] | None,
+    gui_gates: list[str], want_screenshots: bool, cwd: Path, out_dir: Path,
+    slot_wait_secs: int, fail_fast: bool, extra_env: dict[str, str] | None,
     gate_timeout: int | None, deadline: float | None,
 ) -> tuple[list[dict[str, Any]], list[str], list[str], list[str], list[str], dict[str, Any]]:
     rem_wait = _remaining_timeout(deadline, slot_wait_secs)
@@ -877,7 +879,8 @@ def _run_gui_pool(
     tel: dict[str, Any] = {}
     aborted = False
     label = os.environ.get("GREENLIGHT_GUI_ASSIGNMENT") or cwd.name
-    with _try_acquire_slot(slot_dir / "gui", max_slots=1, wait_secs=rem_wait or max(1, slot_wait_secs), label=label, deadline=deadline) as acquired:
+    folder = Path(REMOTE_GUI_DIR).expanduser()
+    with _try_acquire_slot(folder, max_slots=1, wait_secs=rem_wait or max(1, slot_wait_secs), label=label, deadline=deadline) as acquired:
         if not acquired:
             diag.event("tryout", op="gui_busy")
             return [], [], ["gui slot busy within budget"], list(gui_gates), [], {"budget_exceeded": True, "gui_busy": True}
@@ -900,7 +903,7 @@ def _exec_split_pools(
     cwd: Path, out_dir: Path, gate_list: list[str], slot_dir: Path, max_slots: int,
     want_screenshots: bool, fail_fast: bool, extra_env: dict[str, str] | None,
     slot_wait_secs: int = DEFAULT_SLOT_WAIT_SECS, gate_timeout: int | None = None,
-    deadline: float | None = None,
+    deadline: float | None = None, *, gui_wait_secs: int = GUI_WAIT_SECS,
 ) -> tuple[list[dict[str, Any]], list[str], list[str], list[str], list[str], dict[str, Any]]:
     """Run CPU gates (`typecheck`, `test-swift`) and GUI/browser gates (`test-ui`, `test-webkit`, shots) under separate pools."""
     cpu_gates = [g for g in gate_list if g in CPU_REMOTE_GATES]
@@ -930,7 +933,7 @@ def _exec_split_pools(
         skipped.extend(gui_gates)
     elif gui_gates or want_screenshots:
         gr, gd, gu, gsk, gsh, gtel = _run_gui_pool(
-            slot_dir, gui_gates, want_screenshots, cwd, out_dir, max_slots, slot_wait_secs, fail_fast, extra_env, gate_timeout, deadline,
+            gui_gates, want_screenshots, cwd, out_dir, gui_wait_secs, fail_fast, extra_env, gate_timeout, deadline,
         )
         results.extend(gr)
         defects.extend(gd)
@@ -955,7 +958,7 @@ def exec_local(
     runner_label: str = "local",
     fail_fast: bool = True,
     split_pools: bool = False,
-    slot_wait_secs: int = DEFAULT_SLOT_WAIT_SECS,
+    slot_wait_secs: int | None = None,
     gate_timeout: int | None = None,
     budget_secs: float | None = None,
 ) -> dict[str, Any]:
@@ -967,6 +970,9 @@ def exec_local(
     if free_gb < min_free_gb:
         return {"ok": False, "error": f"insufficient disk space on {runner_label}: {free_gb} GB free < {min_free_gb} GB"}
 
+    gui_wait = GUI_WAIT_SECS if slot_wait_secs is None else slot_wait_secs
+    if slot_wait_secs is None:
+        slot_wait_secs = DEFAULT_SLOT_WAIT_SECS
     gate_list = list(gates)
     if want_fuzz and "bughunt-fuzz" not in gate_list:
         gate_list.append("bughunt-fuzz")
@@ -982,7 +988,8 @@ def exec_local(
         if split_pools:
             results, defects, unproven, skipped, shots, extra_tel = _exec_split_pools(
                 cwd, out_dir, gate_list, slot_dir, max_slots, want_screenshots, fail_fast,
-                swift_env or None, slot_wait_secs=slot_wait_secs, gate_timeout=gate_timeout, deadline=deadline,
+                swift_env or None, slot_wait_secs=slot_wait_secs, gui_wait_secs=gui_wait,
+                gate_timeout=gate_timeout, deadline=deadline,
             )
             telemetry.update(extra_tel)
         else:
@@ -998,15 +1005,17 @@ def exec_local(
                         unproven.append("tryout slot busy within budget")
                         skipped.extend(gate_list)
                         telemetry["budget_exceeded"] = True
+                    elif want_screenshots or GUI_REMOTE_GATES.intersection(gate_list):
+                        # Flat runs retain their host capacity limit and also reserve the shared desktop.
+                        results, defects, unproven, skipped, shots, extra_tel = _run_gui_pool(
+                            gate_list, want_screenshots, cwd, out_dir, gui_wait, fail_fast,
+                            swift_env or None, gate_timeout, deadline,
+                        )
+                        telemetry.update(extra_tel)
                     else:
-                        results, defects, unproven, skipped, had_fail = _run_gate_batch(
+                        results, defects, unproven, skipped, _ = _run_gate_batch(
                             cwd, gate_list, fail_fast=fail_fast, extra_env=swift_env or None, gate_timeout=gate_timeout, deadline=deadline,
                         )
-                        if want_screenshots and not (fail_fast and had_fail):
-                            s_paths, s_tel, s_unp = _capture_shots_budgeted(cwd, out_dir, swift_env or None, deadline)
-                            shots.extend(s_paths)
-                            telemetry.update(s_tel)
-                            unproven.extend(s_unp)
 
     telemetry["duration_secs"] = round(time.monotonic() - t0, 2)
     telemetry["gates_passed"] = sum(1 for r in results if r["ok"])
@@ -1158,7 +1167,8 @@ def remote_doctor(host: str, min_free_gb: float = DEFAULT_MIN_FREE_GB, remote_ro
         "p=subprocess.run(['sysctl','-n','hw.memsize'],capture_output=True,text=True) if is_mac else None;"
         "ram=round(int(p.stdout.strip())/(1<<30),2) if p and p.returncode==0 and p.stdout.strip().isdigit() else None;"
         "ws=(subprocess.run(['pgrep','-x','WindowServer'],capture_output=True).returncode==0) if is_mac else None;"
-        "locks=root/'locks'; busy=any(any(b.glob('slot-*.lock')) for b in (locks,locks/'cpu',locks/'gui') if b.is_dir());"
+        f"gui=Path({REMOTE_GUI_DIR!r}).expanduser();"
+        "locks=root/'locks'; busy=any(any(b.glob('slot-*.lock')) for b in (locks,locks/'cpu',gui) if b.is_dir());"
         f"disk_ok=free_gb>={float(min_free_gb)};"
         "ok=disk_ok and tools['python3'] and tools['git'] and ((not is_mac) or (tools['swiftc'] and bool(ws)));"
         f"print(json.dumps({{'ok':ok,'os':platform.system(),'arch':platform.machine(),'ram_gb':ram,'cpus':os.cpu_count() or 1,'free_gb':free_gb,'min_free_gb':{float(min_free_gb)},'disk_ok':disk_ok,'window_server':ws,'tools':tools,'busy':busy}}))"
@@ -1174,8 +1184,9 @@ def remote_status(host: str, remote_root: str = DEFAULT_REMOTE_ROOT) -> dict[str
     body = (
         "import json,os,shutil; from pathlib import Path;"
         f"root=Path({remote_root!r}).expanduser();"
+        f"gui=Path({REMOTE_GUI_DIR!r}).expanduser();"
         "locks=root/'locks'; active=[]; pools={'cpu':[],'gui':[]}\n"
-        "for pool,b in (('',locks),('cpu',locks/'cpu'),('gui',locks/'gui')):\n"
+        "for pool,b in (('',locks),('cpu',locks/'cpu'),('gui',gui)):\n"
         " if not b.is_dir(): continue\n"
         " for d in sorted(b.glob('slot-*.lock')):\n"
         "  m={}\n"
@@ -1185,7 +1196,7 @@ def remote_status(host: str, remote_root: str = DEFAULT_REMOTE_ROOT) -> dict[str
         "  active.append(e)\n"
         "  if pool in pools: pools[pool].append(e)\n"
         "queue=[]\n"
-        "for f in sorted((locks/'gui').glob('wait-*.json')):\n"
+        "for f in sorted(gui.glob('wait-*.json')):\n"
         " try: m=json.loads(f.read_text()); os.kill(m['pid'],0); queue.append(dict(m,position=len(queue)+1))\n"
         " except (OSError,ValueError,KeyError): pass\n"
         "mirrors=sorted(p.name for p in (root/'mirrors').iterdir() if p.is_dir()) if (root/'mirrors').is_dir() else []\n"
@@ -1406,10 +1417,11 @@ def _probe_host_slot(host: str, remote_root: str, pool: str = "", max_slots: int
             flat_n = sum(1 for s in (st.get("active_slots") or ()) if not s.get("pool"))
             active_n += (flat_n + len((st.get("pools") or {}).get(pool) or ())) if pool in ("cpu", "gui") else len(st.get("active_slots") or ())
         return {"host": "local", "reachable": True, "busy": active_n >= cap}
-    dirs_expr = f"(locks, locks/{pool!r})" if pool in ("cpu", "gui") else "(locks, locks/'cpu', locks/'gui')"
+    dirs_expr = {"cpu": "(locks, locks/'cpu')", "gui": "(locks, gui)"}.get(pool, "(locks, locks/'cpu', gui)")
     body = (
         "import json,os,shutil,time; from pathlib import Path;"
         f"root=Path({remote_root!r}).expanduser(); locks=root/'locks'; live=0; now=time.time()\n"
+        f"gui=Path({REMOTE_GUI_DIR!r}).expanduser()\n"
         f"for base in {dirs_expr}:\n"
         " for d in sorted(base.glob('slot-*.lock')) if base.is_dir() else []:\n"
         "  meta=d/'meta.json'\n"
@@ -1593,11 +1605,18 @@ def _execute_pending_gates(
     min_free = float(cfg.get("min_free_gb") or DEFAULT_MIN_FREE_GB)
     gc_hours = float(cfg.get("gc_hours") or DEFAULT_GC_HOURS)
     split_pools = bool(cfg.get("split_pools", True))
-    cfg_wait = max(1, int(cfg.get("slot_wait_secs") or DEFAULT_SLOT_WAIT_SECS))
+    # Unset lets each pool use its own default. Explicit zero keeps the old fallback.
+    cfg_wait = max(1, int(cfg["slot_wait_secs"] or DEFAULT_SLOT_WAIT_SECS)) if "slot_wait_secs" in cfg else None
     eff_budget = _finite_budget(budget_secs)
     slot_wait = min(15, max(1, int(eff_budget // 4))) if eff_budget is not None else cfg_wait
     gate_to = max(10, int(eff_budget)) if eff_budget is not None else None
     ssh_to = max(15, int(eff_budget)) if eff_budget is not None else 1200
+    if eff_budget is None and (want_screenshots or want_fuzz or GUI_REMOTE_GATES.intersection(pending)):
+        # Flat runs acquire host capacity before the desktop. Split runs may queue in two other pools.
+        cpu_pool = bool(CPU_REMOTE_GATES.intersection(pending))
+        other_pool = gates_override is not None and bool(set(pending) - CPU_REMOTE_GATES - GUI_REMOTE_GATES)
+        pools = int(cpu_pool) + int(other_pool) if split_pools else 1
+        ssh_to += (slot_wait or GUI_WAIT_SECS) + pools * (slot_wait or DEFAULT_SLOT_WAIT_SECS)
     if not pending and not want_screenshots and not want_fuzz:
         return {"ok": True, "tier": tier, "runner": "cache", "gates": [], "screenshots": [],
                 "defects": [], "unproven": [], "telemetry": {"runner_os": platform.system()}, "ts": int(time.time())}
@@ -1973,6 +1992,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--require", action="store_true", help="Fail unless every --gates (or diff-required) gate passed and nothing went unproven")
     p_run.add_argument("--json", action="store_true")
 
+    sub.add_parser("_ci-ui")
     p_ex = sub.add_parser("_exec-local")
     p_ex.add_argument("--cwd", required=True)
     p_ex.add_argument("--out", required=True)
@@ -2023,6 +2043,25 @@ def _require_gates(res: dict[str, Any], gates: list[str], *, want_screenshots: b
         res["error"] = "required screenshots were not captured"
 
 
+@_unwind_on_kill()
+def _ci_ui() -> int:
+    """Keep the self-hosted runner and remote tryouts off each other's desktop."""
+    from run_py_tests import run_in_group
+
+    folder = Path(REMOTE_GUI_DIR).expanduser()
+    print("Waiting for the native test desktop")
+    with acquire_slot(folder, wait_secs=GUI_WAIT_SECS, label=f"ci-{os.getpid()}"):
+        for suffix, timeout in (("", 420), ("_l1", 300), ("_palette", 300)):
+            suite = f"tests/test_uitest{suffix}.py"
+            print(f"Running {suite}")
+            rc, _, _, timed_out = run_in_group([sys.executable, "-u", suite], timeout=timeout, stream=True)
+            if timed_out:
+                raise TimeoutError(f"{suite} exceeded {timeout}s")
+            if rc:
+                return rc
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     a = _build_parser().parse_args(argv)
     if a.cmd == "profile":
@@ -2030,6 +2069,8 @@ def main(argv: list[str] | None = None) -> int:
         return workbench.main(["check", a.name, "--cwd", a.cwd, "--base", a.base])
     cfg = load_config(getattr(a, "cwd", "."))
     try:
+        if a.cmd == "_ci-ui":
+            return _ci_ui()
         if a.cmd == "doctor":
             res = remote_doctor(a.host or (configured_hosts(cfg)[:1] or ["local"])[0], min_free_gb=a.min_free_gb, remote_root=cfg["remote_root"])
         elif a.cmd == "status":
@@ -2042,7 +2083,7 @@ def main(argv: list[str] | None = None) -> int:
             gates = [g.strip() for g in a.gates.split(",") if g.strip()]
             env_split = os.environ.get("GREENLIGHT_TRYOUT_SPLIT_POOLS") == "1"
             env_ff = os.environ.get("GREENLIGHT_TRYOUT_FAIL_FAST") != "0"
-            env_wait = DEFAULT_SLOT_WAIT_SECS
+            env_wait = None
             env_budget: float | None = None
             with contextlib.suppress(ValueError):
                 if os.environ.get("GREENLIGHT_TRYOUT_SLOT_WAIT"):

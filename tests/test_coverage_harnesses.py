@@ -160,6 +160,12 @@ def test_swift_coverage_parser_stub_and_cli(tmp_path, monkeypatch):
     stub_env = swift_coverage._setup_stub_home(tmp_path)
     assert (tmp_path / "bin" / "claude").is_file()
     assert stub_env["GREENLIGHT_HOME"] == str(tmp_path / "home")
+    runs = swift_coverage._build_runs(tmp_path / "binary", tmp_path, stub_env, False, True)
+    assert len(runs) == 4
+    _, ui_cmd, env = runs[-1]
+    assert Path(ui_cmd[-2]).name == "tryout.py" and ui_cmd[-1] == "_ci-ui"
+    assert env["UITEST_BINARY"] == str(tmp_path / "binary")
+    assert env["LLVM_PROFILE_FILE"] == str(tmp_path / "ui-%p.profraw")
 
     # Non-darwin returns 0 skip
     monkeypatch.setattr(swift_coverage.sys, "platform", "linux")
@@ -237,7 +243,8 @@ def test_run_js_tests_shards_long_files_and_reports_failures(tmp_path, monkeypat
     (tmp_path / "test_small.cjs").write_text("fail\n")
     node = tmp_path / "node"
     node.write_text(f"#!{sys.executable}\nimport os, sys\nprint('shard', os.environ.get('SHARD', '-'))\n"
-                    "sys.exit(1 if 'fail' in open(sys.argv[1]).read() else 0)\n")
+                    "if 'fail' in open(sys.argv[1]).read():\n"
+                    "    print('FAIL keyboard navigation')\n    print('ok later test\\n'*15)\n    sys.exit(1)\n")
     node.chmod(0o755)
     jobs = run_js_tests.js_jobs(str(node), tmp_path)
     assert [j[0].removeprefix(f"{tmp_path}/") for j in jobs] == ["test_dashboard.cjs [1/3]", "test_dashboard.cjs [2/3]",
@@ -246,6 +253,7 @@ def test_run_js_tests_shards_long_files_and_reports_failures(tmp_path, monkeypat
     assert run_js_tests.main(["--jobs", "3", "--node", str(node), "--tests-dir", str(tmp_path)]) == 1
     out = capsys.readouterr()
     assert "shard 2/3" in out.out and "FAIL " in out.err and "test_small.cjs" in out.err
+    assert "keyboard navigation" in out.err.strip().splitlines()[-1][-240:]
     (tmp_path / "test_small.cjs").write_text("ok\n")
     assert run_js_tests.main(["--jobs", "2", "--node", str(node), "--tests-dir", str(tmp_path)]) == 0
     monkeypatch.setenv("GREENLIGHT_TEST_JOBS", "7")

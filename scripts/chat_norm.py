@@ -219,6 +219,13 @@ class Norm:
 
     def __init__(self, verbose=False):
         self.verbose = verbose
+        self.images: list[str] = []
+        self.stored: list[dict[str, Any]] = []  # the files this message attached, its images among them
+        self.unfinished = False  # an image turn's CLI exited cleanly with no final event
+        self.pending_done: dict[str, Any] | None = None
+        self.image_marker = ""
+        self.image_refused = False  # the reply held the marker, in any of its messages
+        self.image_partial = ""
         self.msg_t = None
         self.chars = 0
         self.out, self.msg_out = 0, 0
@@ -660,8 +667,8 @@ class Norm:
                 out.append({"e": "text", "delta": delta})
             usage = step.get("usage") or {}
             if usage:
-                self.context = usage.get("input_tokens", 0) + usage.get("cache_read_tokens", 0) or self.context
-                self.tin, self.tout = self.tin + usage.get("input_tokens", 0) + usage.get("cache_read_tokens", 0), self.tout + usage.get("output_tokens", 0)
+                read, wrote = (usage.get("input_tokens") or 0) + (usage.get("cache_read_tokens") or 0), usage.get("output_tokens") or 0
+                self.context, self.tin, self.tout = read or self.context, self.tin + read, self.tout + wrote
                 out.append({"e": "usage", "context": self.context})
         elif event == "step_update" and step.get("step_type") == "tool":
             return self._agy_tool(step)

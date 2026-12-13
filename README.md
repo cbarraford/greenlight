@@ -293,13 +293,13 @@ The Basement can launch and detect all three and show alerts. View transcripts i
 
 | CLI | Model source | Chief images | Recovery after tmux loss |
 |---|---|---|---|
-| Claude Code (`claude`) | Bundled list | Needs a file tool that can read the image | Uses the recorded interactive session ID or tries the latest conversation in that directory |
-| Antigravity (`agy`) | `agy models`, cached for a day | Needs a file tool that can read the image | Can reopen the latest conversation |
+| Claude Code (`claude`) | Bundled list | Sent with the message | Uses the recorded interactive session ID or tries the latest conversation in that directory |
+| Antigravity (`agy`) | `agy models`, cached for a day | Must open each image with its file tool, or the reply fails | Can reopen the latest conversation |
 | Codex (`codex`) | Local model cache and configured pin | Passed directly with `--image` | Can reopen the latest conversation |
 
 When several sessions share a directory, check the conversation before continuing work. If a
 question has no reply card, answer in the terminal. For image tasks, choose a model that can
-interpret images and confirm it can describe the contents.
+interpret images and confirm it can describe the contents. Chief sends images only to these three.
 
 Chief sends the scoped board and a handoff on fallback. Keep key decisions in workspace notes
 because native conversation history stays with the original provider. After changing standing
@@ -368,6 +368,13 @@ you trust, and into the default branch. It still stops for a sign-off, a merge y
 requires a human approval, and any call Chief isn't sure of. A question is answered for you (and logged, with its undo) only
 when the model is sure, your past answers agree, and neither the question nor the answer is a merge, delete, stop or reset.
 Return it to the board from its row; it leaves on its own once it's merged.
+
+Full send authorizes audited pushes to your PR branch even when the repository’s ordinary Auto-run setting stops before a push.
+This also applies to saved CI, conflict and review-thread fixes you launch from Center. Your saved prompts stay unchanged.
+Chief checks that the worktree is clean and the remote head is unchanged. A rewritten branch requires an explicit lease and
+a matching Greenlight rebase record or a Git reflog tracing the rebase back to the PR head. A target branch that moves
+forward gets a fresh audit. Missing evidence, a changed PR head, a failed audit, or a separate human decision still
+blocks publication. Withdrawing a workspace cancels its queued push authorization.
 
 If two agent launches leave the same step stuck on the same evidence, Chief pauses and asks once. **Dispatch again**
 allows one more attempt. **Leave it** keeps work paused. A new failed CI run can reopen an automatic decision, while

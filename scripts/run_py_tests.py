@@ -248,12 +248,13 @@ def host_test_lock(label, slots: int = 1):
             os.environ.pop(LOCK_ENV, None)
 
 
-def run_in_group(cmd, timeout=None, **kw):
+def run_in_group(cmd, timeout=None, *, stream=False, **kw):
     """`subprocess.run` for a try-out gate, in a session of its own: on a timeout or an interrupt the whole tree goes
     (make, the runner, its jobs, node), so nothing orphaned keeps the host test lock or runs in a deleted tree.
-    Output goes to temp files, so no grandchild holding a pipe can keep it waiting. Returns (rc, out, err, timed_out)."""
+    Unless streamed live, output goes to temp files, so no grandchild holding a pipe can keep it waiting. Returns (rc, out, err, timed_out)."""
     with tempfile.TemporaryFile() as fo, tempfile.TemporaryFile() as fe:
-        with subprocess.Popen(cmd, start_new_session=True, stdout=fo, stderr=fe, **kw) as p:
+        with subprocess.Popen(cmd, start_new_session=True, stdout=None if stream else fo,
+                              stderr=None if stream else fe, **kw) as p:
             try:
                 p.wait(timeout)
                 timed_out = False
@@ -488,6 +489,11 @@ def _report(label, rc, out, secs, gh, failed):
     print(f"::group::{label} ({secs:.0f}s)" if gh else f"--- {label} ({secs:.0f}s)", flush=True)
     print(out, end="" if out.endswith("\n") or not out else "\n", flush=True)
     if rc != 0:
+        # WebKit tryouts only retain a short tail, often many successes after the failing case.
+        if not gh and ".cjs" in label:
+            case = next((line[5:].strip() for line in out.splitlines() if line.startswith("FAIL ")), "")
+            if case:
+                label = f"{label} ({case[:70]})"
         failed.append(label)
         if gh:
             print(f"::error::{label} failed", flush=True)

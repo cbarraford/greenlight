@@ -830,6 +830,14 @@ def test_config_sets_haiku_model(decide_env, capsys):
     assert decide.conf()["haiku_model"] == "gpt-6-luna"
 
 
+def test_mixed_audit_keeps_evidence_on_requested_questions_only():
+    qs = {k: decide.norm_q({"type": "bool", "question": k, "evidence": k == "scope"}) for k in ("scope", "tests")}
+    prompt, schema, _ = decide.haiku_prompt("change", qs)
+    assert prompt.endswith("q0: p_yes, evidence\nq1: p_yes")
+    with pytest.raises(RuntimeError, match="invalid probability fields"):
+        decide._claude_answers({"result": '{"q0":{"p_yes":1,"evidence":""},"q1":{"p_yes":1,"evidence":""}}'}, schema)
+
+
 def test_haiku_cli_respects_deadline_cap(decide_env, monkeypatch):
     # BUG-CORE-11: haiku() claude -p subprocess caps timeout with c.get("_deadline")
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
@@ -1004,6 +1012,17 @@ def test_haiku_cli_rejects_tool_or_invalid_text_answers(decide_env, monkeypatch,
     decide_env.configure(provider="haiku")
     decide_env.fake_claude.write_text(f"#!/usr/bin/env python3\nprint({json.dumps(reply)!r})\n")
     assert decide.bool("scratch", "Did the task finish?")["provider"] == "local"
+
+
+def test_haiku_cli_asks_once_more_after_a_malformed_reply(decide_env, monkeypatch):
+    # Haiku now and then sends the schema back instead of its answers; one bad reply must not fail a push gate
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    decide_env.configure(provider="haiku")
+    n = decide_env.fake_claude.parent / "n"
+    good, bad = json.dumps({"result": '{"q0":{"p_yes":0.95}}'}), json.dumps({"result": '{"type":"object","properties":{}}'})
+    decide_env.fake_claude.write_text(f"#!/usr/bin/env python3\nimport pathlib\np = pathlib.Path({str(n)!r})\nk = int(p.read_text()) if p.exists() else 0\n"
+                                      f"p.write_text(str(k + 1))\nprint({good!r} if k else {bad!r})\n")
+    assert decide.bool("scratch", "Did the task finish?")["provider"] == "haiku" and n.read_text() == "2"
 
 
 @pytest.mark.parametrize("prose", ["The pane says:\nAPI Error: 401 Unauthorized\nso its agent is logged out.",

@@ -50,7 +50,7 @@ jobs:
           # Hosted Swift checks still cover all scripts. Nightly runs the full UI suite.
           native=$(changed "${shared[@]}" app/{Sources,web,vendor}/ app/*.html app/{diff.js,kokoro.py} \
             scripts/_gl/ scripts/{ade*,attach,auto,autonomy,chat*,cleanup,dash*,decide,decisions,diag,dwim,fullsend,greenlight}.py \
-            scripts/{harness*,pane,pane_log,peers,term_bridge,tmux_server,uitest,usage,ws_state}.py)
+            scripts/{harness*,pane,pane_log,peers,run_py_tests,term_bridge,tmux_server,tryout,uitest,usage,ws_state}.py)
           echo "native=$native" >> "$GITHUB_OUTPUT"
 
   python-and-lint:
@@ -256,7 +256,7 @@ jobs:
       (needs.native-dispatch.result == 'success' || needs.native-dispatch.result == 'skipped')
     # The hosted desktops failed native keyboard/window checks in the pilot.
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "macOS"]') || 'macos-latest' }}
-    timeout-minutes: 13
+    timeout-minutes: 55  # 30 min in the queue, 17 for the suites, 8 for setup and runner overhead
     # Replace only the pending first-attempt main job. Reruns of older commits use their own groups.
     concurrency:
       group: ${{ github.event_name == 'push' && github.run_attempt == 1 && 'tests-main-native-ui' || format('tests-native-{0}-{1}', github.run_id, github.run_attempt) }}
@@ -265,18 +265,8 @@ jobs:
       - *mac-checkout
       - *mac-tmux
       - *mac-compile
-      - name: Run parallel background macOS --uitest E2E suite
-        timeout-minutes: 7  # ~4.5 min when healthy
-        run: |
-          # -u: each "ok" line lands when its check ends, so the log's timestamps show which check is slow
-          # exec: a step timeout signals the step's shell only, so the suite gets the signal and stops its tmux servers itself
-          UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" exec python3 -u tests/test_uitest.py
-      - name: Run macOS --uitest L1 multi-window suite
-        timeout-minutes: 5
-        run: UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" exec python3 -u tests/test_uitest_l1.py
-      - name: Run macOS --uitest native palette suite
-        timeout-minutes: 5
-        run: UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" exec python3 -u tests/test_uitest_palette.py
+      - name: Run native --uitest, L1 multi-window and palette suites
+        run: UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" exec python3 -u scripts/tryout.py _ci-ui
 
   ci-gate:
     needs: [changes, python-and-lint, js-playwright, macos-swift, macos-native-ui]

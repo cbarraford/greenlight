@@ -820,6 +820,23 @@ test("full send: recovery status is visible in the row and log as plain text", a
   assert.equal(await page.textContent(".fsask span"), p.full_send_status);
   assert.equal(await page.locator(".fsask img").count(), 0);
 });
+test("full send: the decision banner uses the same status glyph as its row", async page => {
+  const s = fsSnap(), p = s.pucks.at(-1);
+  p.full_send_status = "Waiting for test Mac";
+  await page.evaluate(s => mc.update(s), s);
+  await page.click("#bar .seg button[data-view=fullsend]");
+  await page.click("#fs-plan-c");
+  const glyph = () => page.getAttribute(".fsask svg", "data-icon");
+  assert.equal(await glyph(), "info");
+  p.state = "needs";
+  p.agent.state = "waiting";
+  p.full_send_status = "Decision required · Allow command? make test-py";
+  await page.evaluate(s => mc.update(s), s);
+  assert.equal(await glyph(), "needs-fill");
+  assert.equal(await glyph(), await page.getAttribute("#fs-plan-c .fsgl svg", "data-icon"));
+  assert.equal(await page.textContent(".fsask span"), p.full_send_status);
+});
+
 const fsDrag = async (page, from) => {  // a pointer drag from an element onto the Full send box
   const b = await page.locator(from).first().boundingBox();
   await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2); await page.mouse.down();
@@ -4251,6 +4268,28 @@ test("detached Agents window fills the full height (no 240px cap or empty box be
   } finally { await det.close() }
 });
 
+test("a replacement menu or command in the same second refreshes the answer sheet once", async page => {
+  await page.click(".acard.wait .open.ans");
+  const show = label => page.evaluate(s => mc.asked({name: "plan-a", kind: "menu", question: "Which one?",
+    options: [{key: "1", label: s}, {key: "2", label: "Later"}]}), label);
+  await show("Proceed");
+  const snap = JSON.parse(JSON.stringify(SNAP));
+  const a = snap.pucks[0].agent;
+  const count = async () => (await posts(page, "ask")).length;
+  for (const update of [{menu_h: "first"}, {menu_h: "second"}, {asking: {kind: "permission", cmd: "make lint"}},
+    {asking: {kind: "permission", cmd: "make test"}}]) {
+    const n = await count();
+    Object.assign(a, update);
+    await page.evaluate(s => mc.update(s), snap);
+    assert.equal(await count(), n + 1);
+    const label = a.asking?.cmd || a.menu_h;
+    await show(label);
+    await page.evaluate(s => mc.update(s), snap);
+    assert.equal(await count(), n + 1);
+    assert.ok((await page.innerText(".sheetbg .aopts")).includes(label));
+  }
+});
+
 test("issue 236: 5s stream updates do not tear down or flicker the answer sheet or workspace page answer box", async page => {
   const snap = JSON.parse(JSON.stringify(SNAP));
   snap.pucks[0].state = "needs";
@@ -4591,6 +4630,18 @@ test("hoverCard handles scanned:0 and host clock skew via hostNow() (BUG-UI-1)",
   assert.equal(await page.textContent("#hcard .row .hm"), "scanned 3h ago");
 });
 
+test("outJumpMenu closes on an outside pointerdown in the same turn it opens", async page => {
+  await openLog(page);
+  const state = await page.evaluate(() => {
+    const button = document.getElementById("aout-jumpbtn");
+    button.click();
+    const opened = !!document.getElementById("aout-jump");
+    document.getElementById("aout-log").dispatchEvent(new PointerEvent("pointerdown", {bubbles: true}));
+    return {opened, closed: !document.getElementById("aout-jump"), expanded: button.getAttribute("aria-expanded")};
+  });
+  assert.deepStrictEqual(state, {opened: true, closed: true, expanded: "false"});
+});
+
 test("outJumpMenu keeps away listener active after inside click and cleans up on Escape/closeOut (BUG-UI-2)", async page => {
   await openLog(page);
   await page.click("#aout-jumpbtn");
@@ -4921,6 +4972,15 @@ test("workspace page pingBox (option click, free-text submit, dismiss, double-su
   assert.equal(sent1.length, 1);
   assert.deepEqual(sent1[0], {cmd: "answerPing", id: "p1", text: "Yes"});
   assert.equal(await page.isDisabled(".needs .pchips button:text-is('Hold')"), true, "double-submit guard disables options while sending");
+  // Full send's question about local work: the question leads, what happened reads under it, and its buttons answer it
+  await page.evaluate(ts => {
+    window.mc.bell(1, false, [{id: "p4", text: "plan-a: replace the commits on #7 with the local branch?\n\nWhy you: no record of this rebase.\n\nIts agent's last message:\nWaiting to push.",
+      options: ["Push it", "Leave it"], ts, ws: ["plan-a"]}]);
+  }, nowSec);
+  assert.deepEqual(await page.$$eval(".needs .abox:has(.pchips button.first) .aq", ps => ps.filter(p => !/Which one/.test(p.textContent)).map(p => [p.textContent, getComputedStyle(p).fontWeight])),
+    [["plan-a: replace the commits on #7 with the local branch?", "600"], ["Why you: no record of this rebase.\n\nIts agent's last message:\nWaiting to push.", "400"]]);
+  await page.click(".needs .pchips button:text-is('Push it')");
+  assert.deepEqual(await page.evaluate(() => window.__posts.filter(m => m.cmd === "answerPing" && m.id === "p4")), [{cmd: "answerPing", id: "p4", text: "Push it"}]);
   // Dismiss button on a second ping
   await page.evaluate(ts => {
     window.mc.bell(1, false, [{id: "p2", text: "Provide release note", options: [], ts, ws: ["plan-a"]}]);

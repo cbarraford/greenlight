@@ -1160,3 +1160,106 @@ def test_sync_preserves_tracked_directory_alias_without_collecting_ignored_child
     (repo / "broken").symlink_to("missing")
     candidates = tryout._collect_sync_files(repo)
     assert not {"external", "absolute", "loop", "broken"} & {str(p) for p in candidates}
+
+
+def test_ci_busy_desktop_timeout_is_retryable(isolated_env, tmp_path, monkeypatch, capsys):
+    import ci_intel
+    _, _, tryout, *_ = isolated_env
+    monkeypatch.setenv("HOME", str(tmp_path))
+    folder = tmp_path / ".greenlight-tryout/locks/gui"
+    with tryout.acquire_slot(folder, label="holder"), mock.patch.object(tryout, "time", wraps=tryout.time) as clock:
+        clock.monotonic.side_effect = [0, 601, 1801]
+        clock.time_ns.return_value = 1
+        clock.sleep.return_value = None
+        assert tryout.main(["_ci-ui"]) == 1
+        clock.sleep.assert_called_once()
+        assert not tryout.gui_waiters(folder)
+    log = capsys.readouterr().out
+    assert "after 1800s" in log
+    assert ci_intel.classify("macos-swift (native-ui)", log)["infra"] == "runner"
+
+
+def test_tryout_gui_queue_keeps_explicit_limits(isolated_env, tmp_path):
+    _, _, tryout, *_ = isolated_env
+
+    def limits(gates, cfg, budget=None):
+        with mock.patch.object(tryout, "_run_remote_tryout") as remote:
+            tryout._execute_pending_gates("mini", tmp_path, tmp_path, gates, "full", "remote",
+                                           cfg, gates, False, False, True, budget_secs=budget)
+        kw = remote.call_args.kwargs
+        return kw["slot_wait_secs"], kw["ssh_timeout"]
+
+    assert limits(["test-ui"], tryout.load_config(tmp_path)) == (None, 3000)
+    assert limits(["test-ui"], {"split_pools": False}) == (None, 3600)
+    assert limits(["typecheck", "test-ui"], {}) == (None, 3600)
+    assert limits(["lint", "typecheck", "test-ui"], {}) == (None, 4200)
+    (tmp_path / ".greenlight-tryout.json").write_text('{"slot_wait_secs": 42}')
+    assert limits(["test-ui"], tryout.load_config(tmp_path))[0] == 42
+    assert limits(["test-ui"], {"slot_wait_secs": 0})[0] == 600
+    assert limits(["test-ui"], {}, 40) == (10, 40)
+    assert limits(["typecheck"], {}) == (None, 1200)
+
+
+@pytest.mark.parametrize("split", [True, False])
+def test_mixed_pool_default_waits(isolated_env, tmp_path, monkeypatch, split):
+    _, _, tryout, *_ = isolated_env
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with mock.patch.object(tryout, "acquire_slot", wraps=tryout.acquire_slot) as acquire, \
+         mock.patch.object(tryout, "_run_gate_batch", return_value=([], [], [], [], False)):
+        tryout.exec_local(tmp_path, tmp_path / "out", ["typecheck", "test-ui"], "swift",
+                          tmp_path / "locks", min_free_gb=0, split_pools=split)
+    assert [call.kwargs["wait_secs"] for call in acquire.call_args_list] == [600, 1800]
+
+
+def test_ci_native_suites_share_one_tryout_gui_slot(isolated_env, tmp_path, monkeypatch):
+    _, _, tryout, *_ = isolated_env
+    monkeypatch.setenv("HOME", str(tmp_path))
+    folder = tmp_path / ".greenlight-tryout/locks/gui"
+    slot = folder / "slot-1.lock"
+    monkeypatch.setenv("GREENLIGHT_GUI_ASSIGNMENT", "remote")
+    def remote(host, body, timeout):
+        return json.loads(subprocess.check_output([sys.executable, "-c", body], text=True, timeout=timeout))
+
+    monkeypatch.setattr(tryout, "_remote_inline_py", remote)
+    with tryout.acquire_slot(folder, label="ci"):
+        custom = str(tmp_path / "custom")
+        assert tryout.remote_doctor("mini", remote_root=custom)["busy"]
+        assert tryout.remote_status("mini", custom)["pools"]["gui"][0]["label"] == "ci"
+        assert tryout._probe_host_slot("mini", custom, "gui")["busy"]
+        for split, assigned in ((True, True), (True, False), (False, False)):
+            if not assigned:
+                monkeypatch.delenv("GREENLIGHT_GUI_ASSIGNMENT", raising=False)
+            bundle = tryout.exec_local(tmp_path, tmp_path / "out", ["test-ui"], "swift", Path(custom) / "locks",
+                                       min_free_gb=0, slot_wait_secs=1, split_pools=split)
+            assert not bundle["ok"] and bundle["telemetry"]["gui_busy"]
+            assert not bundle["gates"]
+    seen = []
+
+    def suite(cmd, *, timeout, stream):
+        assert slot.is_dir() and stream
+        with pytest.raises(TimeoutError), tryout.acquire_slot(folder, wait_secs=0, label="other"):
+            pytest.fail("two native jobs on one desktop")
+        seen.append((cmd, timeout))
+        return 0, "", "", False
+
+    monkeypatch.setattr("run_py_tests.run_in_group", suite)
+    assert tryout.main(["_ci-ui"]) == 0
+    assert seen == [([sys.executable, "-u", f"tests/test_uitest{suffix}.py"], timeout)
+                    for suffix, timeout in [("", 420), ("_l1", 300), ("_palette", 300)]]
+    assert not slot.exists()
+    with mock.patch("run_py_tests.run_in_group", return_value=(0, "", "", True)) as run:
+        assert tryout.main(["_ci-ui"]) != 0
+        run.assert_called_once()
+    assert not slot.exists()
+    with mock.patch("run_py_tests.run_in_group", return_value=(3, "", "", False)) as run:
+        assert tryout.main(["_ci-ui"]) == 3
+        run.assert_called_once()
+    assert not slot.exists()
+
+
+def test_native_ci_streams_live_output(isolated_env, capfd):
+    from run_py_tests import run_in_group
+
+    rc, out, err, timed_out = run_in_group([sys.executable, "-c", "print('check completed')"], stream=True)
+    assert (rc, out, err, timed_out) == (0, "", "", False)
+    assert "check completed" in capfd.readouterr().out

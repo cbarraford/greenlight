@@ -333,8 +333,8 @@ def moves(r, blk=None, card=None, attempts=None, full_send=False, *, autorun_con
     """Both hover cards' (and the page's) buttons for this row's open MR, most urgent first: conflicts › ci › threads (the MR's fixes) ›
     review (your review is the next move) › merge (greenlight can merge now; never beside a fix) › ready (take it out of
     draft, when that waits on you) › signoff (a custom sign-off stage). None → the card
-    shows greenlight's generated next step instead. Each prompt's {vars} filled in. full_send: the orchestrator's dispatch for a
-    full-send workspace (scripts/fullsend.py), whose fixes run unattended at the top gate (FULL_SEND_AUTO); never the dashboard's."""
+    shows greenlight's generated next step instead. Each prompt's {vars} filled in. full_send selects FULL_SEND_AUTO for
+    the orchestrator and saved CI, conflict and thread fixes launched from Center. Display-only calls leave it off."""
     mr, nxt = r.get("mr") or {}, r.get("next") or {}
     stale_forge = bool(r.get("_stale_forge"))
     if not mr or mr.get("state") == "merged":

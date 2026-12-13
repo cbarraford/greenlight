@@ -116,7 +116,7 @@ jobs:
 
   macos-swift-coverage:
     runs-on: [self-hosted, macOS]
-    timeout-minutes: 20
+    timeout-minutes: 60  # 30 min queue, 17 for UI, 13 for the build, core suites and coverage
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - run: command -v tmux >/dev/null 2>&1 || { echo "::error::tmux is not on the runner PATH (actions-runner/.path); install it on the host, CI does not"; exit 1; }

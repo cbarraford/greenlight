@@ -369,6 +369,13 @@ def fork(r, card):
     return None
 
 
+def _pin_push(r, text):
+    generation = r.get("_fs_generation") or fullsend.generation(r)
+    if not generation:
+        return text
+    return text.replace("gate push --execute", "gate push --execute --full-send-generation " + shlex.quote(generation))
+
+
 def _repair_brief(r, card, handoff):
     """A contract repair has its own builder assignment, independent of the current lifecycle step."""
     import prompt_store  # noqa: PLC0415
@@ -378,7 +385,7 @@ def _repair_brief(r, card, handoff):
     instruction = ("Check the existing local commits against the failure. Push only those commits if they fix it. "
                    "Do not change code or create another commit." if repair["push_only"] else
                    "Inspect the previous attempt and local changes first. Fix the contract failure and test the fix.")
-    push = (prompt_store.PUSH_RULE if repair["may_push"] else
+    push = (_pin_push(r, prompt_store.PUSH_RULE) if repair["may_push"] else
             " Keep your fix local and report it. Do not push.")
     return (f"/goal Repair the diff for {mr.get('web_url') or ref_of(r)} at {mr['sha']} as the builder.\n"
             f"Original goal: {r.get('goal') or mr.get('title') or ''}\n"
@@ -390,11 +397,17 @@ def _repair_brief(r, card, handoff):
 
 def brief(r, card, handoff=""):
     """The templated dispatch prompt."""
-    if r.get("_publish_rebase"):
-        return (f"/goal Publish only the recorded rebase at {r['_publish_rebase']}. Do not change code, rebase or commit. "
-                "Run the repository checks and required independent reviews. Stop if anything changed or failed. "
-                "Use only `python3 ~/.claude/skills/greenlight/scripts/audit.py gate push --execute "
-                "--force-with-lease --recorded-rebase`. Report any refusal and stop. Do not merge.")
+    if head := r.get("_publish_rebase") or r.get("_publish_head"):
+        flags = " --force-with-lease --recorded-rebase" if r.get("_publish_rebase") else ""
+        flags += " --full-send-generation " + shlex.quote(fullsend.generation(r))
+        return (f"/goal Full send authorizes publishing only {head} without asking for push approval. "
+                f"Confirm a clean checkout, unchanged PR head {r['mr']['sha']} and no hold. Never amend or rebase. "
+                "Run all repository checks and required independent reviews. Verify findings and fix confirmed "
+                "in-scope defects with regression tests. After any repair, repeat checks and reviews, commit normally "
+                "and stop for a fresh audited push turn on the new head. Stop on other changes or unresolved failures. "
+                "For the unchanged clean head, refresh the workspace scan. "
+                f"Use only `python3 ~/.claude/skills/greenlight/scripts/audit.py gate push --execute{flags}`. "
+                "Report any refusal and stop. Do not merge.")
     if r.get("_repair"):
         return _repair_brief(r, card, handoff)
     nxt, mr = r["next"], r.get("mr") or {}
@@ -440,7 +453,7 @@ def brief(r, card, handoff=""):
         body = BRIEF.format(goal=r.get("goal") or mr.get("title") or nxt["action"], name=r["name"], project=r.get("project"),
                             lifecycle=_lifecycle_ref(doc), custom_hint=_custom_hint(doc),
                             step=nxt["step"], action=nxt["action"], url=mr.get("web_url") or "(none yet)",
-                            extra=extra, rules=_brief_rules(doc), repo_rules=f"\n\nThe repo's standing rules:\n{doc['rules']}" if doc["rules"] else "")
+                            extra=_pin_push(r, extra), rules=_pin_push(r, _brief_rules(doc)), repo_rules=f"\n\nThe repo's standing rules:\n{doc['rules']}" if doc["rules"] else "")
     if nxt["step"] == "ci_green" and (card.get("ci_receipts") or {}):
         receipts = card["ci_receipts"]
         if any((rec := receipts.get(ci_intel.job_ref(j)[1])) and rec.get("status") in ("reserved", "unknown")
@@ -485,26 +498,31 @@ def _fix_prompt(r, m):
     """A fix move's prompt for an unattended dispatch: the Auto-run gate the user picked for it (even "Stop before push"),
     else Auto-run's push gate, unless the goal says hold. The bundled prompt's own "don't push until I say so" lines
     defer to a push gate: left in, they kept fixes local, and the verifier after them found the PR head behind.
-    Your per-repo prompt (~/.greenlight/prompts/<repo>/) is kept as written."""
+    A saved prompt gets the same Full send gate as the bundled one. Never edit the saved file."""
     if m["kind"] not in ("ci", "conflicts", "threads"):
         return m.get("auto") or m["prompt"]
     if held(r) or (r.get("mr") or {}).get("role") != "author" or r.get("_stale_forge"):
         return m["prompt"]
-    if m.get("own"):
-        return m["prompt"] if fullsend.is_member(r) else m.get("auto") or m["prompt"]
+    member = fullsend.is_member(r)
+    if member and not m.get("auto"):
+        return m["prompt"]
+    if m.get("own") and not member:
+        return m.get("auto") or m["prompt"]
     import prompt_store  # noqa: PLC0415
-    g = prompt_store._effective_autorun().get(m.get("repo"), {}).get(m["kind"])  # read here: moves() drops it when an MR title in the goal says "hold"
+    gates = prompt_store.FULL_SEND_AUTO if member else prompt_store._effective_autorun().get(m.get("repo"), {})
+    g = gates.get(m["kind"])
     g = g if isinstance(g, int) and 0 <= g < len(prompt_store.AUTO[m["kind"]][1]) else 1
     text = m.get("auto") or prompt_store.auto_prompt(m["kind"], g, m["prompt"])
     for old, new in NO_PUSH_LINES if g else ():
         text = text.replace(old, new)
-    if m.get("auto") and fullsend.is_member(r) and not r.get("next", {}).get("cascade"):
-        text += ("\nIf rebasing, use the installed `python3 ~/.claude/skills/greenlight/scripts/fullsend.py rebase` "
+    if member and not r.get("next", {}).get("cascade"):
+        text += ("\nFull send authorizes audited pushes to this PR without asking for push approval. "
+                 "If rebasing, use the installed `python3 ~/.claude/skills/greenlight/scripts/fullsend.py rebase` "
                  "and the same command with --continue after resolving each conflict. Never skip commits. "
-                 "Use --force-with-lease --recorded-rebase together only after a recorded rebase. For a normal push omit both. "
-                 "If the recorded rebase fails validation, stop and report it.")
-        text = text.replace("gate push --execute --force-with-lease", "gate push --execute --force-with-lease --recorded-rebase")
-    return text
+                 "Use --force-with-lease --recorded-rebase together only after a rebase recorded by Greenlight or Git. "
+                 "For a normal push omit both. Stop if the audit or lease check fails.")
+        text = re.sub(r"gate push --execute --force-with-lease(?! --recorded-rebase)", r"\g<0> --recorded-rebase", text)
+    return _pin_push(r, text) if member else text
 
 
 def _tryout_prebake_context(r):
@@ -595,8 +613,13 @@ def local_ahead(r):
 
 
 def may_push(r):
-    """Whether greenlight may send the builder to push unattended: not when the repo's Auto-run picked "Stop before push"
-    for a fix or "Report only" for verification; then the verifier checks the PR head. A hold stops the merge, not this."""
+    """Full send authorizes the author's pushes independently of ordinary Auto-run preferences."""
+    if fullsend.is_member(r):
+        mr = r.get("mr") or {}
+        intents = greenlight.intents(r, mr)
+        return (mr.get("role") == "author" and mr.get("state") == "opened" and bool(mr.get("source_branch"))
+                and mr.get("source_branch") != mr.get("target_branch") and not r.get("_stale_forge")
+                and (r.get("next") or {}).get("owner") != "parked" and not (intents.get("is_held") or intents.get("is_parked")))
     import prompt_store  # noqa: PLC0415
     picked = prompt_store._effective_autorun().get((r.get("project") or "").rsplit("/", 1)[-1], {})
     return not any(picked.get(k) == 0 for k in ("ci", "conflicts", "threads", "verify"))
@@ -1880,7 +1903,7 @@ def _judge_new_fork(r, card, nxt, s, why, stale, generation):
 def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
     """Plan an agent-owned step: CI superseding, pending launch, settling, fleet cap, or fork."""
     s, why = sig(r), fork(r, card)
-    if (f := card["forks"].get(s)) and f.get("ci") and f.get("ping_key") and records is None:
+    if (f := card["forks"].get(s)) and (generation or f.get("ci")) and f.get("ping_key") and records is None:
         records = ws_state.decision_records()
     if ci_superseded(r, f, records or []):
         if judge and not drop_superseded(r, s, f, card):
@@ -1888,19 +1911,30 @@ def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
         card = {**card, "forks": {k: v for k, v in card["forks"].items() if k != s}}
     if pending := next((d for d in card["dispatches"] if d.get("pending")), None):
         return _plan_pending_interrupted(r, card, pending), False, records
-    if ci_act := ci_intel.gate(r, card):
-        return ci_act, False, records
+    waiting = generation and parked(r, {r["card"]: card}, records or [])
+    recovery = _recover_local(r, card) if generation and not waiting else None
+    if not waiting and (ci_act := ci_intel.gate(r, card)):
+        if recovery and recovery.get("local_hold"):
+            return recovery, False, records
+        if ci_act["do"] != "ci_retry" or not generation:
+            return ci_act, False, records
+        if not recovery:
+            relation = fullsend.relation(r)
+            if relation in ("synchronized", "behind"):
+                return ci_act, False, records
+            if relation != "ahead":
+                why = "Waiting to compare the checkout with the PR head before retrying CI"
+                return {"do": "skip", "why": why, "checkout_wait": True}, False, records
     latest = next((d for d in card["dispatches"] if d.get("sig") == s), None)
     if latest and time.time() - latest.get("ts", 0) < 120 and not latest.get("judged") and not (
             "out of tokens" in nxt["action"] and nxt.get("agent") and nxt["agent"] != latest.get("agent")):
         return {"do": "skip", "why": "recent dispatch still settling"}, False, records
     if r.get("_deferred"):
         return {"do": "skip", "why": r["_deferred"]}, False, records
-    if generation and not parked(r, {r["card"]: card}, records or []):
-        if recovery := _recover_local(r, card):
-            if recovery["do"] == "dispatch" and n >= limit:
-                return {"do": "skip", "why": limit_why}, False, records
-            return recovery, recovery["do"] == "dispatch", records
+    if recovery:
+        if recovery["do"] == "dispatch" and n >= limit:
+            return {"do": "skip", "why": limit_why}, False, records
+        return recovery, recovery["do"] == "dispatch", records
     token_switch = (
         latest and "out of tokens" in nxt["action"] and nxt.get("agent")
         and nxt["agent"] not in {d.get("agent") for d in card["dispatches"] if d.get("sig") == s}
@@ -2870,8 +2904,14 @@ def _act_fork_ask_user(r, name, a, key, ref, v, expected):
     if not set_fork(key, a["sig"], v | {"ping_key": ping_key}, expected):
         return [f"left {name}: card changed before asking; retry from current situation"]
     nonagent = r["next"]["owner"] != "agent"
+    said = ""
+    if v.get("human_only"):  # only you read this one: a model answering for you keeps judging on the facts alone
+        import dash  # noqa: PLC0415
+        with contextlib.suppress(Exception):
+            said = dash.last_said(r["path"])
     sent_ping = greenlight.ping(
         f"{name}: {a['why']}. Next step: {r['next']['action'][:200]} {url}"
+        + (f"\n\nIts agent's last message:\n{said}\n" if said else "")
         + ("" if nonagent else "\nShould Greenlight send another agent to retry this step or leave it paused?")
         + ("\nOptions: continue | leave it" if nonagent else "\nOptions: dispatch again | leave it"),
         key=ping_key, ws=[r["id"]], kind="agent-stuck", **({"ask": True} if v.get("human_only") else {}),
@@ -2882,7 +2922,8 @@ def _act_fork_ask_user(r, name, a, key, ref, v, expected):
         v = v | {"auto_id": sent_ping["id"]}
     if any(d.get("sig") == (a.get("pending_sig") or a["sig"]) and d.get("pending") for d in card["dispatches"]):
         mark_interrupted(r, a.get("pending_sig") or a["sig"])
-    greenlight.note(name, f"{ref} stuck: {a['why']} → asked the user (orchestrator)")
+    by_chief = sent_ping.get("auto") if isinstance(sent_ping, dict) else None
+    greenlight.note(name, f"{ref} stuck: {a['why']} → {f'Chief answered: {by_chief}' if by_chief else 'asked the user'} (orchestrator)")
     set_fork(key, a["sig"], v | {"done": True, "ping_key": ping_key, "awaiting_nonagent": nonagent}, expected)
     return [f"asked about {name}: {a['why']}"]
 
@@ -2969,19 +3010,43 @@ def _check_dispatch_newly_linked(r, name, live):
 def _recover_local(r, card):
     mr = r.get("mr") or {}
     if (not fullsend.is_member(r) or mr.get("role") != "author" or not mr.get("sha")
-            or r["next"]["step"] not in ("ci_green", "no_conflicts", "verified", "threads")):
+            or r["next"]["step"] not in ("ci_green", "no_conflicts", "reviewed", "verified", "threads")):
         return None
     status = fullsend.relation(r)
-    if status not in ("dirty", "diverged", "rebase"):
+    if status not in ("dirty", "diverged", "rebase", "ahead"):
         return None
     import local_gates  # noqa: PLC0415
     head = local_gates.head_sha(r["path"])
     target = (local_gates._git(r["path"], "rev-parse", "--verify", f"refs/remotes/origin/{mr.get('target_branch')}") or "").strip()
-    token = f"publish@{head}:{mr['sha']}"
-    if (status == "diverged" and fullsend.rebase_matches(r, head, target) and may_push(r) and not held(r)
-            and not any(d.get("sig") == token for d in card["dispatches"])):
+    token = f"publish@{head}:{mr['sha']}:{target}"
+    sent = [d for d in card["dispatches"] if d.get("sig") == token]
+    if sent and time.time() - sent[0].get("ts", 0) < 120:
+        return {"do": "skip", "why": "recent push still settling"}
+    tried, ok = len(sent), bool(head) and may_push(r) and not held(r)
+    if ok and status == "ahead" and not tried:
+        return {"do": "dispatch", "sig": token, "publish": head, "fast_forward": True}
+    key = fullsend.hold_key(r, head, status) + (f":{tried}" if tried else "")  # each push that didn't land is asked about afresh
+    yes = fullsend.push_approval(r, head) if status == "diverged" else None
+    if ok and status == "diverged" and (yes["key"] == key if yes else not tried) and fullsend.rebase_matches(r, head, target):
         return {"do": "dispatch", "sig": token, "publish": head}
-    return {"do": "skip", "why": f"Local work is {status}. Inspect it before publishing or retrying.", "local_hold": token}
+    return {"do": "skip", "why": LOCAL_HOLDS[status], "local_hold": key, "hold": {"status": status, "head": head, "tried": tried}}
+
+
+LOCAL_HOLDS = {"diverged": "Push the local branch? It and the PR have diverged", "ahead": "Push the commits made here? The PR doesn't have them yet", "dirty": "Commit or undo the uncommitted changes in its worktree",
+               "rebase": "Finish or abort the rebase left halfway"}
+
+
+def _ask_local_hold(r, a):
+    """One question per commit and state; an older one about this workspace's local work closes with it."""
+    open_keys = greenlight.pinged()
+    if a["local_hold"] in open_keys or (r.get("agent") or {}).get("state") == "working":  # mid-work its tree is its own business
+        return
+    blocked = "The goal says hold." if held(r) else "" if may_push(r) else "This repo's Auto-run is set to stop before a push."
+    text = fullsend.hold_question(r, a["hold"]["status"], a["hold"]["head"], a["hold"]["tried"], blocked)
+    for old in [k for k in open_keys if k.startswith(f"@stuck:{r['card']}:publish@")]:
+        greenlight.resolve(old, "its local work changed")
+    greenlight.ping(text, key=a["local_hold"], ws=[r["id"]], kind="agent-stuck", ask=True)
+    diag.event("guard", guard="recovery", did="ask")
 
 
 def _prepare_verified_turn(r, name, key, ref, v):
@@ -3138,9 +3203,11 @@ def _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers):
     if left_it(v):
         return [f"left {name}: the user left it"]
     if a.get("publish"):
-        if _recover_local(r, card) != {"do": "dispatch", "sig": a["sig"], "publish": a["publish"]}:
+        planned = {k: a[k] for k in ("do", "sig", "publish", "fast_forward") if k in a}
+        if _recover_local(r, card) != planned or parked(r, {key: card}, ws_state.decision_records()):
             return [f"left {name}: local publication evidence changed"]
-        r = {**as_push_turn(r, 1), "_publish_rebase": a["publish"]}
+        field = "_publish_head" if a.get("fast_forward") else "_publish_rebase"
+        r = {**as_push_turn(r, 1), field: a["publish"]}
         return _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, rate_limit_handoff, None, [], supersede_peers, peers)
     r, gate, tryout_failed, early = _prepare_verified_turn(r, name, key, ref, v)
     if early:
@@ -3199,8 +3266,10 @@ def _record_wait(r, a):
     why = ""
     if a.get("local_hold"):
         why = "Decision required · " + a["why"]
+    elif a.get("checkout_wait"):
+        why = a["why"]
     elif a.get("publish"):
-        why = "Ready to publish · Recorded rebase awaiting audited push"
+        why = "Ready to publish · Awaiting audited push"
     elif a.get("do") == "ci_hold":
         why = "CI outage · " + a["why"]
     elif r.get("_deferred"):
@@ -3241,10 +3310,7 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
         return _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers)
     if a["do"] in ("skip", "fork"):
         if a.get("local_hold"):
-            ping_key = f"@stuck:{key}:{a['local_hold']}"
-            if ping_key not in greenlight.pinged():
-                greenlight.ping(f"{name}: {a['why']}", key=ping_key, ws=[r["id"]], kind="agent-stuck", ask=True)
-                diag.event("guard", guard="recovery", did="ask")
+            _ask_local_hold(r, a)
         if a.get("recheck_at"):
             fullsend.wake(r, a["recheck_at"])
         return [f"left {name}: {a.get('why')}"]
@@ -3287,6 +3353,8 @@ def _retry_job(r, cmd):
 
 def _act_ci_retry(r, name, a):
     """Retry the failed jobs once per (sha, job): the counter is on the card before the forge call, so a crash can't loop."""
+    if a.get("generation") and fullsend.relation(r) not in ("synchronized", "behind"):
+        return [f"left {name}: checkout changed or unreadable before CI retry"]
     o, key = ci_intel.opts(), r["card"]
     jobs = {ci_intel.job_ref(j)[1]: j for j in a["jobs"]}
     if not jobs or None in jobs:

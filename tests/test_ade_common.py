@@ -169,6 +169,21 @@ def test_codex_hooks_prompt_names_risk_and_offers_only_manual_choices():
         (dash._hooks_key(ask, i, "%7", 1000, older_list), label) for i, label in enumerate(ask["options"], 1)]
 
 
+def test_codex_quota_notice_is_not_an_exhausted_limit():
+    import harness_limits
+    timer = "◦ Working (16m 53s • esc to interrupt) · 1 background terminal running"
+    notice = "⚠ weekly limit: 25% left · resets at 11:00 PM on 18 Dec · /status"
+    footer = ["› ", "GPT-6 medium · Context 41% used", "← for agents · ? for shortcuts"]
+    for msg in (notice, notice.replace("weekly", "5-hour").replace("25%", "1%")):
+        assert not harness_limits.is_limit_error(msg)
+        assert ade_common.screen_state([timer, msg, *footer])["state"] == "working"
+        assert ade_common.screen_state(["• Done.", msg, *footer])["state"] == "finished"
+        assert ade_common.screen_state([msg, *CODEX_RUN])["state"] == "waiting_for_user"
+    for error in (notice.replace("25%", "0%"), "Weekly limit reached", "You've hit your usage limit"):
+        assert harness_limits.is_limit_error(error)
+        assert ade_common.screen_state([timer, notice, error, *footer])["state"] == "rate_limited"
+
+
 def test_codex_hooks_menu_survives_wrapped_choice():
     narrow = CODEX_HOOKS[:5] + ["  3. Continue without trusting", "     (hooks won't run)", *CODEX_HOOKS[6:]]
     ask = ade_common.prompt_ask(narrow)
@@ -288,6 +303,50 @@ def test_basement_state_never_done_on_a_prompt():
                               ("widgets", "agy", AGY_TRUST), ("✳ Tests", "claude", CLAUDE_BASH), ("x", "codex", CODEX_UPDATE)):
         assert ade_basement.state(title, lines, cmd) == "waiting", (title, cmd)
     assert ade_basement.state("x", CODEX_ANSWERED, "codex") == "done"
+
+
+def test_codex_spinner_does_not_hide_a_permission_prompt():
+    pane = {"handle": "%7", "title": "⠋ Reviewing changes", "cmd": "codex"}
+    for cmd in ("claude", ""):
+        assert ade_basement._pane_agent({**pane, "cmd": cmd}) == ("claude", "working", None, False)
+    with mock.patch.object(ade_basement, "screen", return_value=CODEX_RUN):
+        kind, state, ask, _ = ade_basement._pane_agent(pane)
+    assert (kind, state) == ("codex", "waiting")
+    assert ask["agent"] == "codex" and ask["cmd"] == "make lint"
+    with mock.patch.object(ade_basement, "screen", return_value=["◦ Working (1m 32s • esc to interrupt)"]):
+        assert ade_basement._pane_agent(pane) == ("codex", "working", None, False)
+
+
+def test_codex_background_terminal_wait_keeps_the_pane_working():
+    pane = {"handle": "%7", "title": "⠋ Reviewing changes", "cmd": "codex"}
+    timer = "◦ Waiting for background terminal (15m 23s • esc to interrupt) · 1 background terminal running"
+    detail = ["  └ make test-ui", "  └ Tip: Use /mcp"]
+    running = [timer, *detail]
+    long_timer = timer + " · /ps to view · /stop to close"
+    wrapped = [long_timer[:80], long_timer[80:], *detail]
+    narrow = [long_timer[i:i+32] for i in range(0, len(long_timer), 32)]
+    # Physical widths still matter to the command below the timer.
+    assert ade_common._trim_tail(wrapped) == [line.rstrip() for line in wrapped]
+    for lines, label, state in (
+        ([*running, "› "], "working", "working"),
+        ([*wrapped, "› "], "working", "working"),
+        ([*narrow, *detail, "› "], "working", "working"),
+        ([*wrapped, "• Tests passed.", "› "], "finished", "done"),
+        ([timer, "• Tests passed.", *detail, "› "], "finished", "done"),
+        ([*wrapped, *CODEX_RUN], "waiting_for_user", "waiting"),
+        ([*running, "• Tests passed.", "› "], "finished", "done"),
+        ([*detail, "› "], "finished", "done"),
+        (["• Working (12s • esc to interrupt)", *detail, "› "], "finished", "done"),
+        ([*running, *CODEX_RUN], "waiting_for_user", "waiting"),
+    ):
+        assert ade_common.screen_state(lines)["state"] == label
+        with mock.patch.object(ade_basement, "screen", return_value=lines):
+            kind, actual, ask, _ = ade_basement._pane_agent(pane)
+        assert (kind, actual) == ("codex", state)
+        if state == "waiting":
+            assert ask["agent"] == "codex" and ask["cmd"] == "make lint"
+        else:
+            assert ask is None
 
 
 def test_basement_listing_carries_the_prompt():

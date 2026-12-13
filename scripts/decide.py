@@ -308,15 +308,17 @@ HAIKU_SYSTEM = (
 
 def haiku_prompt(state, qs):
     """(user text, JSON schema, keys): every question gets a field of probabilities keyed by option/level index."""
-    props, lines, keys = {}, [], {}
+    props: dict[str, dict] = {}
+    lines, keys = [], {}
     for i, (n, q) in enumerate(qs.items()):
         k = keys[n] = f"q{i}"
         ctx = f" (context: {q['context']})" if q["context"] else ""
         if q["type"] == "bool":
-            lines.append(f"{k}: yes/no: {q['question']}{ctx}. Give p_yes, the probability the answer is yes.")
+            ev = (" Also give evidence: if rejecting, 'file or changed symbol: why outside the goal', else an empty string."
+                  if q.get("evidence") else " Give no other field.")  # on its own question's line: alone, Haiku gave evidence everywhere
+            lines.append(f"{k}: yes/no: {q['question']} Give p_yes, the probability the answer is yes.{ev}{ctx}")  # before the context: a diff buries it
             fields = {"p_yes": {"type": "number"}}
             if q.get("evidence"):
-                lines.append("If rejecting, give evidence as 'file or changed symbol: why outside the goal'. Otherwise use an empty string.")
                 fields["evidence"] = {"type": "string"}
             props[k] = {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
             continue
@@ -326,6 +328,9 @@ def haiku_prompt(state, qs):
                      + "\n".join(f"  o{j} = {name}{f': {d}' if d else ''}" for j, (name, d) in enumerate(items)))
         sub = {f"o{j}": {"type": "number"} for j in range(len(items))}
         props[k] = {"type": "object", "properties": sub, "required": list(sub), "additionalProperties": False}
+    if any(q.get("evidence") for q in qs.values()):
+        lines.append("Use exactly these fields for each answer. Omit evidence where it is not listed.")
+        lines.extend(f"{k}: {', '.join(spec['required'])}" for k, spec in props.items())
     schema = {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
     st = state if isinstance(state, str) else json.dumps(state, indent=1)
     mark = __import__("secrets").token_hex(4)
@@ -400,12 +405,13 @@ def _cli_timeout(c, default):
 
 
 def _json_prompt(text, schema):
-    return ("Reply with only a JSON object matching this JSON schema, no prose and no code fence:\n"
+    return ("Reply with only your answers, never the schema itself: a JSON object matching this JSON schema, no prose and no code fence:\n"
             + json.dumps(schema) + "\n\n" + text)
 
 
 def _claude_answers(reply, schema):
-    """Validate the exact question and probability fields previously enforced by Claude's schema tool."""
+    """Validate the exact question and probability fields previously enforced by Claude's schema tool. A missing evidence string
+    counts as empty; a field nobody asked for is still refused."""
     def unique_fields(pairs):
         fields = dict(pairs)
         if len(fields) != len(pairs):
@@ -423,7 +429,10 @@ def _claude_answers(reply, schema):
     if not isinstance(answers, dict) or answers.keys() != props.keys():
         raise RuntimeError("haiku via claude -p: invalid question fields")
     for key, values in answers.items():
-        if not isinstance(values, dict) or values.keys() != props[key]["properties"].keys():
+        want = props[key]["properties"]
+        if isinstance(values, dict):  # a missing text field (evidence) is an empty one: a rejection without it is inconclusive anyway
+            values.update({k: "" for k in want.keys() - values.keys() if want[k]["type"] == "string"})
+        if not isinstance(values, dict) or values.keys() != want.keys():
             raise RuntimeError("haiku via claude -p: invalid probability fields")
         if any(not isinstance(v, str) if props[key]["properties"][k]["type"] == "string"
                else isinstance(v, _BOOL) or not isinstance(v, int | float) for k, v in values.items()):
@@ -455,7 +464,12 @@ def _haiku_cli(h, model, api_model, text, schema, qs, keys, c):
         d = None
     if p.returncode == 0 and isinstance(d, dict) and not d.get("is_error"):
         # Never treat login or limit messages quoted in the model's prose as CLI errors.
-        answers = haiku_parse(qs, keys, _claude_answers(d, schema))
+        try:
+            answers = haiku_parse(qs, keys, _claude_answers(d, schema))
+        except RuntimeError:  # a malformed reply (the schema sent back, a field left out): once more, then the next provider
+            if c.get("_asked_again"):
+                raise
+            return _haiku_cli(h, model, api_model, text, schema, qs, keys, c | {"_asked_again": True})
         harness.clear_limit("claude", api_model, started=started)
         return answers
     detail = (d.get("result") or d.get("subtype") or "") if isinstance(d, dict) else p.stdout

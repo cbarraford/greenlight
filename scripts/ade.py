@@ -12,7 +12,7 @@ The contract (what core code may ask of a backend; rows are in Orca's worktree/t
 
     worktrees()                         [worktree row]: path, branch, repoId, comment (the goal), agents, …
     terminals()                         [{handle, worktreeId, agentIdentity, lastOutputAt, …}]
-    read(handle, limit)                 {"terminal": {handle, tail, draft}}
+    read(handle, limit, join=False)     {"terminal": {handle, tail, draft}}
     send(handle, text, enter)           type text into a terminal; enter submits it as one message
     launch(worktree_id, agent, prompt)  {"terminal": {handle, …}}: a new agent session in that worktree
     set_goal(worktree_id, goal)         the workspace's goal ("" clears it)
@@ -149,6 +149,8 @@ def dispatch(b, *args):
     if noun == "terminal" and verb == "list":
         return {"terminals": b.terminals()}
     if noun == "terminal" and verb == "read":
+        if "join-wrapped" in f:
+            return b.read(f["terminal"], f.get("limit", 200), join=True)
         return b.read(f["terminal"], f.get("limit", 200))
     if noun == "terminal" and verb == "send":
         b.send(f["terminal"], f.get("text", ""), "enter" in f)

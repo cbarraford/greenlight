@@ -247,6 +247,7 @@ def update_agent(r, w, ag, now, full):
     """Center keeps the live message and any unanswered question. Detail pages need more than the stream tail."""
     agent = r["agent"]
     reply = scanned_reply(agent)
+    scanned_ask = agent.get("asking")
     if ag:
         agent.update(state=live_state(agent, ag, w), type=greenlight.canonical_agent(ag.get("agentType")) or agent["type"],
                      last=(ag.get("lastAssistantMessage") or ag.get("said") or agent["last"] or "")[-(20000 if full else 400):],
@@ -255,7 +256,15 @@ def update_agent(r, w, ag, now, full):
     elif isinstance(w.get("agents"), list):
         agent.update(state="none", since=None, run_since=None)
     live_asking(agent, ag)
+    if ag and ag.get("menu_h"):
+        agent["menu_h"] = ag["menu_h"]
+    else:
+        agent.pop("menu_h", None)
     hold_reply(agent, reply, ag)
+    nxt = r["next"]
+    if scanned_ask != agent.get("asking") and nxt.get("owner") == "me" and (nxt.get("action") or "").startswith("agent is waiting"):
+        action = greenlight.waiting_action(agent) if agent.get("state") == "waiting" else "Waiting for the next scan"
+        r["next"] = {**nxt, "action": action}
     agent["idle_h"] = w.get("lastOutputAt") and round((now - w["lastOutputAt"]) / 3.6e6, 1)
     agent["last_output_at"] = w.get("lastOutputAt")
 

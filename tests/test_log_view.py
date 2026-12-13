@@ -145,6 +145,15 @@ def test_redact_takes_out_credential_assignments_whatever_the_value():
     assert out == "mysql --password [secret] -u root; gh --token [secret] --verbose", out
 
 
+def test_redact_preserves_long_flag_names_and_counts_only_the_values():
+    longest = "--" + "a" * 64 + "passphrase" + "b" * 64
+    repeated = "--api-key-" * 10_000
+    assert log_view.redact(longest + "\tvalue") == (longest + "\t[secret]", 1)
+    assert log_view.redact(repeated + " value") == (repeated + " [secret]", 1)
+    command = f"tool {longest}\tfirst {repeated} second --verbose"
+    assert log_view.redact(command) == (f"tool {longest}\t[secret] {repeated} [secret] --verbose", 2)
+
+
 def test_redact_takes_out_a_credential_name_with_a_prefix():
     # A dash- or word-prefixed name is still a credential; a lookbehind on FLAG_RE once let these through.
     for name, value in (("client-secret", "abc123xyz"), ("db-password", "hunter2"), ("X-Api-Key", "hunter2xyz"), ("my-secret", "value99"), ("foo--password", "hunter2")):

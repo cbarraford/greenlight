@@ -3105,6 +3105,102 @@ def _own_reflog(path, branch):
     return own
 
 
+def _completed_handoff(ws, visible):
+    """A model can mistake a completed handoff to the builder for an interactive prompt."""
+    ag, nxt, mr = ws["agent"], ws["next"], ws.get("mr") or {}
+    if (ag.get("type") == "codex" and len(visible) >= 3 and visible[-2].strip() == "Next: none"):
+        return _full_send_push_question(ws, visible[-3].strip().removeprefix("• "))
+    v, reply = mr.get("verify") or {}, (ag.get("said") or "").strip()
+    if not reply and ag.get("type") == "claude" and len(visible) >= 3 and " · done " in visible[-2]:
+        # The ADE can retire the final reply before a sibling finishes verification.
+        marker = rf"Next: /goal Fix the verifier's defects on PR #{re.escape(str(mr.get('iid')))}\b"
+        for line in reversed(visible[:-2]):
+            if not line.startswith("  "):
+                break
+            if line.strip().startswith("Next:"):
+                if re.match(marker, line.strip()) and not any("?" in x for x in visible):
+                    reply = line.strip()
+                break
+    if (nxt.get("owner") != "agent" or nxt.get("step") != "verified" or ag.get("state") != "done"
+            or ag.get("asking") or ag.get("shells") or ag.get("external") or "?" in reply
+            or not reply.rsplit("\n", 1)[-1].startswith("Next: /goal Fix ")):
+        return False
+    import fullsend  # noqa: PLC0415
+    return (mr.get("role") == "author" and v.get("phase") == "fix" and v.get("verdict") == "fail"
+            and not v.get("stale") and bool(v.get("sha")) and v["sha"] == mr.get("sha") and fullsend.is_member(ws))
+
+
+def _full_send_push_question(ws, question):
+    """A completed push-only question can yield to a gated publish turn. Never answer a live prompt."""
+    ag = ws["agent"]
+    if (ws["next"]["owner"] != "agent" or ag.get("state") != "done" or ag.get("asking")
+            or "?" in (ag.get("said") or "").strip().removesuffix(question.strip())
+            or ag.get("shells") or ag.get("external") or not re.fullmatch(
+                r"Waiting for confirmation to proceed with the rebased history\.|"
+                r"(?:Should I|May I|Can I|Do you want me to|Would you like me to) push"
+                r"(?: (?:it|this|these commits|the commits|the changes|the branch|the rebased branch))?(?: now)?\?",
+                question.strip(), re.I)):
+        return False
+    import fullsend  # noqa: PLC0415
+    import orchestrate  # noqa: PLC0415
+    import ws_state  # noqa: PLC0415
+    key = (fullsend.entry(ws) or {}).get("card")
+    if not key:
+        return False
+    plan = orchestrate._recover_local(ws, ws_state.load(key))
+    return bool(plan and plan.get("publish") and not (plan.get("fast_forward") and "rebased history" in question.lower()))
+
+
+def _rebase_question(row, terminals):
+    """Display a stopped Codex turn's choice without turning it into an answerable terminal prompt."""
+    ag = row.get("agent") or {}
+    if ag.get("state") not in ("waiting", "done") or ag.get("type") != "codex" or not ag.get("pane_key"):
+        return
+    term = next((t for t in terminals.get(row["id"], [])
+                 if f"{t.get('tabId')}:{t.get('leafId')}" == ag["pane_key"]), None)
+    if not term or not term.get("handle"):
+        return
+    try:
+        tail = orca("terminal", "read", "--terminal", term["handle"], "--limit", "60", "--join-wrapped")["terminal"]["tail"]
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError):
+        return
+    if not isinstance(tail, str | list):
+        return
+    lines = [ade_common.screen_line(str(line)).rstrip() for line in (tail.splitlines() if isinstance(tail, str) else tail)]
+    row["rebase"].pop("question", None)
+    if question := _last_rebase_choice(lines):
+        row["rebase"]["question"] = question
+
+
+def _last_rebase_choice(lines):
+    """Only keep the latest turn. A composer with a footer or placeholder is still unsent."""
+    for i in range(len(lines) - 1, -1, -1):
+        text = lines[i]
+        if text.startswith("› "):
+            # A bordered composer separates the draft from its status line with a rule instead of a blank.
+            under = ["" if ade_common.CLOSE_RE.fullmatch(line.strip().replace(" ", "")) else line
+                     for line in lines[i + 1:]]
+            if any(line.startswith(("›", "• ")) for line in under):
+                return ""
+            if not ade_common.PLACEHOLDER_RE.fullmatch(text[2:]) and ade_common._codex_footer(under, True) == len(under):
+                return ""
+        if text.startswith("? ") and text != "? for shortcuts":
+            break
+    else:
+        return ""
+    parts = [text[2:]]
+    for line in lines[i + 1:]:
+        if line.startswith(("• ", "›")):
+            break
+        if line.startswith("  • "):
+            parts.append(line.strip())
+        elif line.startswith("  "):
+            parts[-1] += " " + line.strip()
+    if len(parts) >= 3 and parts[0].endswith("?"):
+        return ade_common.clean_prompt_str(" ".join(parts))[:1000]
+    return ""
+
+
 def screen(ws, terminals):
     """What the workspace's newest agent terminal shows (ade_common.agent_state over its last 60 lines), or None."""
     agent_type, pane = canonical_agent(ws["agent"].get("type")), ws["agent"].get("pane_key")
@@ -3123,17 +3219,20 @@ def screen(ws, terminals):
         return None
     lines = tail.splitlines() if isinstance(tail, str) else [str(x) for x in tail]
     seen = ade_common.agent_state(lines, ws["agent"].get("type") or terms[0].get("agentIdentity") or "")
-    shown = [ade_common.screen_line(str(x)) for x in lines]  # a dim prompt suggestion in the box isn't a draft
+    shown = ade_common._trim_tail(lines)  # use the same view of the composer as the state classifier
     rows = [x.rstrip() for x in shown if (t := x.strip()) and t.lower() != "? for shortcuts"]  # indents kept: see below
     visible = [x for x in rows[:ade_common.footer_start(rows)]  # the input box, not the status line under it
                if (t := x.strip()) == "┃" and agent_type == "opencode" or not re.fullmatch(r"[│┃|\s─━═\-–—╭╮╰╯]+", t)]
-    if seen["state"] == "finished" and visible:
+    if seen["state"] in ("finished", "waiting_for_user") and visible:
         prompt = visible[-1].strip()
         inner = ade_common.BOX_RE.sub("", prompt).strip() if ade_common.BOX_RE.search(prompt) else prompt
         idle_prompt = not ade_common.spinner_above(shown) and not visible[-1][:1].isspace() and (  # running; a draft's
             # indented "  > " line; a picker's row: none of them is an empty box
             (prompt == "┃" and agent_type == "opencode") or
             (inner[:1] in "❯›>" and not ade_common.OPTION_RE.match(inner) and not ade_common.draft(shown)))
+        if (seen["state"] == "waiting_for_user" and not seen.get("ask") and idle_prompt
+                and prompt in ("❯", "›") and _completed_handoff(ws, visible)):
+            seen["state"] = "finished"
         seen["idle_prompt"] = bool(idle_prompt)
         if len(visible) >= 2:
             completed = re.match(r"^(?:I )?(?:Done|Fixed|Added|Updated|Implemented|Completed|Resolved|Built|Verified|Repaired|Refactored|Wrote|Ran|Finished|Changes complete|Tests passed|"
@@ -3329,6 +3428,10 @@ def _wait_at_prompt(ws):
     ag = ws["agent"]
     ag["state"] = "waiting"
     ws["next"].update(owner="me", action=waiting_action(ag, f" in {ag['terminal']}"))
+    if not ag.get("asking") and ws.get("mr"):
+        import fullsend  # noqa: PLC0415
+        if fullsend.is_member(ws) and fullsend.relation(ws) == "diverged":
+            ws["next"]["action"] += " · Local and remote histories have diverged. Review both before publishing."
     remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "")
 
 
@@ -3400,6 +3503,8 @@ def _dispatch_step(ws, state, idle):
         nxt.update(owner="me", action=f"a draft sits unsent in {h}'s input box: send or clear it, then greenlight dispatches")
     elif state == "waiting_for_user":
         if ag["state"] == "done" and not ag.get("asking") and (q := ask_para(ag.get("said"))):
+            if _full_send_push_question(ws, q):
+                return
             reply_asking(ag, q)  # the screen, not reply_ask, saw its reply ask: same ask, so the dashboard holds it too
         _wait_at_prompt(ws)
 
@@ -3407,7 +3512,7 @@ def _dispatch_step(ws, state, idle):
 def agent_overlay(ws, terminals):
     """Reconcile the lifecycle owner and agent using at most one reading of the terminal."""
     nxt, ag = ws["next"], ws["agent"]
-    if ag.get("state") == "done" and (q := reply_ask(ag)):  # its turn ended on a question for you: it waits as a prompt would
+    if ag.get("state") == "done" and (q := reply_ask(ag)) and not _full_send_push_question(ws, q):
         reply_asking(ag, q)
         nxt.update(owner="me", action=waiting_action(ag))  # nothing dispatches over it: the next worker wouldn't know what was asked
         remember_ask(ws.get("id"), prompt_text(ag))
@@ -4343,6 +4448,9 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
     # One open-MR/PR listing per project resolves most branches without per-branch lookups.
     local_rows = [r for r in rows if r.get("local") or r.get("rebase")]
     rows = [r for r in rows if not r.get("local") and not r.get("rebase")]
+    for r in local_rows:
+        if r.get("rebase"):
+            _rebase_question(r, terminals)
     pairs = {(r["forge"], r["project"]) for r in rows}
     with diag.span("scan_phase", name="listings", one=only is not None):
         open_by_branch, closes, milestones, listed, failed = list_projects(pairs, notify=only is None, strict=only is not None)
@@ -4730,6 +4838,20 @@ def stuck_moot(key, rec, row, card):
         if not fullsend.is_member(row) or not orchestrate.fresh_verifier(row):
             return "no longer awaiting Full send verification"
         return "independent verifier configured" if orchestrate.route_order(row, card) else ""
+    ag = row.get("agent") or {}
+    screen = ag.get("screen")
+    screen = screen if isinstance(screen, dict) else {}
+    prob = screen.get("prob")
+    working = "an agent is working on it again" if (  # asked only while its agent sat idle: someone set it going again
+        ag.get("state") == "working" and screen.get("state") == "working" and isinstance(prob, int | float) and prob >= SURE) else ""
+    if ":publish@" in key:  # about one commit in one state; once answered, only a change of either lets it be asked again
+        if working and not rec.get("answered"):
+            return working
+        import fullsend  # noqa: PLC0415
+        import local_gates  # noqa: PLC0415
+        if (status := fullsend.relation(row)) in ("", "unknown"):
+            return ""
+        return "" if key.startswith(fullsend.hold_key(row, local_gates.head_sha(row["path"]), status)) else "its local work changed"
     moved = ""
     if mr.get("sha"):
         fork_sig, _ = _asked_fork(card, key)
@@ -4742,12 +4864,8 @@ def stuck_moot(key, rec, row, card):
         return moved if "new head" in moved else ""
     if moved:
         return moved
-    ag = row.get("agent") or {}
-    screen = ag.get("screen")
-    screen = screen if isinstance(screen, dict) else {}
-    prob = screen.get("prob")
-    if ag.get("state") == "working" and screen.get("state") == "working" and isinstance(prob, (int, float)) and prob >= SURE:
-        return "an agent is working on it again"  # asked only while its agent sat idle: someone set it going again
+    if working:
+        return working
     if any(isinstance(d, dict) and not d.get("pending") and _is_num(d.get("ts")) and d["ts"] > since for d in card.get("dispatches") or []):
         return "dispatched again since it was asked"
     return ""
