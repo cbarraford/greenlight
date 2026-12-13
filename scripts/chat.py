@@ -2292,10 +2292,25 @@ def _session_digest(sid, prompt):
     return hashlib.sha256(json.dumps([sid, prompt]).encode()).hexdigest()
 
 
-def _session_stamp(engine):
+def _session_stamp(engine, path=None):
     """Native session files are rewritten on success. A failed cache update must never enable a stale Compact."""
-    path = session_path(engine)
-    return _session_digest(session(engine), os.stat(path).st_mtime_ns) if os.path.exists(path) else None
+    path = path or session_path(engine)
+    try:
+        with open(path) as fh:
+            return _session_digest(fh.read().strip(), os.stat(path).st_mtime_ns)
+    except FileNotFoundError:
+        return None
+
+
+def _newest_session_stamp(engine):
+    """The last turn wrote the newest session file, whichever login ran it (one since taken off the list too). Two files
+    at the newest mtime (a coarse clock) leave which ran last unknown: no stamp, so Compact waits for the next turn."""
+    stamped = []
+    for path in _session_files(engine):
+        with contextlib.suppress(FileNotFoundError):
+            stamped.append((os.stat(path).st_mtime_ns, path))
+    newest = [path for mtime, path in stamped if mtime == max(stamped)[0]] if stamped else []
+    return _session_stamp(engine, newest[0]) if len(newest) == 1 else None
 
 
 def _seen_key(engine):
@@ -2367,7 +2382,7 @@ def restart_session(engine):
         if not scope_current_unlocked():
             return dict(e="done", ok=False, text="Stopped", context=0, window=None, ms=None)
         state = continuation_load()
-        stamp = _session_stamp(engine)
+        stamp = _newest_session_stamp(engine)
         # Excerpts from a removed workspace stay out of the fresh session, which is safe.
         if not stamp or state["sessions"].get(engine, {}).get("stamp") != stamp:
             return dict(e="done", ok=False, text="Send a message first so Chief can save context for the new session.",
@@ -2482,8 +2497,11 @@ def _chat_candidates(model, effort, compact):
         if owner := TURN.get("approval_login") or session_owner(primary_engine):
             return [(subscriptions.key(primary_engine, owner), *one[1:])], False
         ready = harness.subscription_fallbacks([one])
-        first = (subscriptions.key(primary_engine, subscriptions.for_harness(primary_engine)[0]["id"]), *one[1:])
-        return (ready[:1] or [first]), False
+        listed = [(subscriptions.key(primary_engine, e["id"]), *one[1:]) for e in subscriptions.for_harness(primary_engine)]
+        if compact and primary_engine == "claude":  # no owner (taken off the list, or none yet): a login with a session,
+            held = (c for c in (*ready, *listed) if session(primary_engine, subscription=subscriptions.split(c[0])[1]))
+            return [next(held, listed[0])], False  # an uncapped one first, a capped one as the owner would be
+        return (ready[:1] or listed[:1]), False
     chain = harness.fallback_chain(model, effort, fallbacks=TURN.get("fallbacks"), slot="chat")
     ordered = harness.subscription_fallbacks(chain)
     first = subscriptions.key(chain[0][0], subscriptions.for_harness(chain[0][0])[0]["id"])
@@ -3045,12 +3063,15 @@ def dispatch(args):
                 adopt_legacy_login_session_unlocked()
         compact_engine = harness.route(opt("--model"))[0]
         try:
+            listed = [e["id"] for e in subscriptions.for_harness(compact_engine)]
             owner = session_owner(compact_engine)
-            if not owner and subscriptions.for_harness(compact_engine)[0]["id"] == "default":
-                owner = "default"
         except subscriptions.ConfigError as exc:
             return emit(e="done", ok=False, text=str(exc), context=0, window=None, ms=None)
-        if not owner or not session(compact_engine, subscription=owner):
+        if compact_engine != "claude":  # every login starts fresh, even when the one that ran last was taken off the list
+            found = any(os.path.exists(p) for p in _session_files(compact_engine))
+        else:  # a native compact needs a session: the owner's, or a listed login's when there is none (or it was unlisted)
+            found = any(session(compact_engine, subscription=sub) for sub in ([owner] if owner else listed))
+        if not found:
             emit(e="done", ok=True, text="Nothing to compact yet.", context=0, window=None, ms=None)
         else:
             turn("/compact", opt("--model"), None, compact=True)
