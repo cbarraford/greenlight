@@ -357,6 +357,12 @@ def _osc_status_for(session, osc_states, *, cmd="", detected_agent=None):
     return mapped, osc_app, st
 
 
+def _osc_or_screen(osc_st, osc_raw, det_s):
+    """The OSC 7501 state over the screen's, but an error report (Codex out of quota) asks nothing the screen doesn't
+    show: over a finished screen it's done, and the scan reads which it is (rate_limited, logged_out)."""
+    return "done" if (osc_raw or {}).get("state") == "error" and det_s == "done" else osc_st or det_s
+
+
 def pane_states(listing=None):
     """Map Basement tmux session -> {state, title, ...} for every agent or OSC 7501 pane on TMUX_SOCKET."""
     out: dict[str, dict[str, str]] = {}
@@ -373,7 +379,7 @@ def pane_states(listing=None):
             continue
         osc_st, osc_app, osc_raw = _osc_status_for(p.get("session", ""), osc_states, cmd=p.get("cmd", ""), detected_agent=detected)
         kind = detected or osc_app
-        s = osc_st or det_s
+        s = _osc_or_screen(osc_st, osc_raw, det_s)
         if shells and s == "done":
             s = "working"
         if not s or (not kind and not osc_st):
@@ -808,10 +814,10 @@ def _build_worktree_agents(path, mine, status_by_handle, osc_states, ext_list, b
             gone_handles.add(p["handle"])
             continue
         live_mine.append(p)
-        osc_st, osc_app, _ = _osc_status_for(p.get("session", ""), osc_states, cmd=p.get("cmd", ""), detected_agent=detected)
+        osc_st, osc_app, osc_raw = _osc_status_for(p.get("session", ""), osc_states, cmd=p.get("cmd", ""), detected_agent=detected)
         # Never promote a bare interactive shell into worktrees()["agents"] via a stale/spoofed OSC 7501 sidecar
         kind = detected or (osc_app if osc_app in ("claude", "codex", "agy", "gemini", "opencode", "pi") else None)
-        s = osc_st or det_s
+        s = _osc_or_screen(osc_st, osc_raw, det_s)
         if shells and s == "done":
             s = "working"
         if kind and s:

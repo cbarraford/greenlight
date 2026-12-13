@@ -179,7 +179,7 @@ def test_codex_quota_notice_is_not_an_exhausted_limit():
         assert ade_common.screen_state([timer, msg, *footer])["state"] == "working"
         assert ade_common.screen_state(["• Done.", msg, *footer])["state"] == "finished"
         assert ade_common.screen_state([msg, *CODEX_RUN])["state"] == "waiting_for_user"
-    for error in (notice.replace("25%", "0%"), "Weekly limit reached", "You've hit your usage limit"):
+    for error in (notice.replace("25%", "0%"), "Weekly limit reached", "You've hit your usage limit", "■ You’ve hit your usage limit"):
         assert harness_limits.is_limit_error(error)
         assert ade_common.screen_state([timer, notice, error, *footer])["state"] == "rate_limited"
 

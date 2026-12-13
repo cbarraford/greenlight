@@ -303,4 +303,20 @@ assert orchestrate.fork(quiet, card) is None
 for d in card["dispatches"]:
     d.pop("quota")
 assert "dispatches for step ci_green" in (orchestrate.fork(quiet, card) or "")
+# #563: Codex out of its weekly quota prints a curly "You’ve", and its hook's error report is no question (ade_basement:
+# done), so greenlight's own step goes on, never "agent is waiting on you" with nothing to ask
+reset()
+CODEX_OUT = ["› Verification passed. Take PR #563 out of draft.",
+             "■ You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 18th, 2026 11:00 PM.",
+             "──────────", "› Ask Codex to do anything", "──────────",
+             "  GPT-6.3-Astra persistent · Context 60% used · host · ws · ws", "  ← for agents · ? for shortcuts"]
+assert ade_common.screen_state(CODEX_OUT)["state"] == "rate_limited"
+terms = {"w": [{"handle": "%1", "agentIdentity": "codex", "tabId": "basement", "leafId": "%1", "lastOutputAt": int(time.time() * 1000)}]}
+w = {"id": "w", "next": {"step": "ready", "owner": "greenlight", "action": "mark ready for review"},
+     "agent": {"state": "done", "type": "codex", "pane_key": "basement:%1", "last": ""}}
+with mock.patch.object(greenlight, "orca", return_value={"terminal": {"tail": CODEX_OUT}}):
+    greenlight.agent_overlay(w, terms)
+assert w["agent"]["screen"]["state"] == "rate_limited" and w["agent"]["state"] == "done", w
+assert w["next"]["owner"] == "greenlight" and w["next"]["action"] == "mark ready for review", w["next"]
+harness_limits.clear_limit("codex")
 print("ok")

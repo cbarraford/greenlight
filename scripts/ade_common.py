@@ -211,7 +211,7 @@ _LIMIT_LEFT = r"(?:weekly|5-?hour|5h|daily)(?:(?: usage)? limit:)?[ \t]*(?:only[
 _HEADS_UP = re.compile(r"^\s*⚠\ufe0f?\s*Heads up, you have less than \d+% of your [\w-]+ limit left\.(?: Run /status for a breakdown\.)?\s*$", re.I)
 _LIMIT_NOTICE = re.compile(rf"^\s*⚠\ufe0f?\s*{_LIMIT_LEFT}(?:\s*· resets at [^·]+(?:· /status)?)?\s*$", re.I)
 LIMIT_RE = re.compile(r"^\s*\W{0,3}\s*(?:(?:API )?Error:?\s*)?"
-                      rf"(?!{_LIMIT_LEFT})(?:(?:You've hit your )?(?:(?:5-?hour|weekly|daily) )?usage limit"
+                      rf"(?!{_LIMIT_LEFT})(?:(?:You['’]ve hit your )?(?:(?:5-?hour|weekly|daily) )?usage limit"
                       r"|limit reached|5-hour limit|weekly limit|out of (?:extra )?usage"
                       r"|(?:weekly|5-?hour|5h|daily)(?:(?: usage)? limit:)?[ \t]*(?:only[ \t]+)?0% left\b"  # a cut notice at none left
                       r"|exceeded your current quota|insufficient_quota|(?:Individual |Team |Daily |Weekly )?quota reached"

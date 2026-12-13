@@ -235,6 +235,18 @@ def test_ade_basement_uses_osc7501_sidecar():
         assert ps["mc-9999"]["msg"] == "Run make?"
         # Bare shell pane is NOT promoted by a stale OSC 7501 sidecar
         assert "mc-shell" not in ps
+        # An error report over a screen with no question is no "waiting": Codex out of quota (#563's empty "Needs you")
+        osc.save_session_state("mc-err", {"status": {"state": "error", "app": "codex"}}, home=home)
+        limit = ["■ You’ve hit your usage limit. Try again at Dec 18th, 2026 11:00 PM.", "› Ask Codex to do anything",
+                 "  GPT-6 medium · Context 60% used"]
+        err_pane = [{"handle": "%11", "session": "mc-err", "cwd": "/tmp", "title": "ws", "at": str(int(time.time())), "cmd": "codex"}]
+        for screen, want in ((limit, "done"), (["Allow running make?", "› 1. Yes", "  2. No"], "waiting")):
+            with (
+                mock.patch.object(ade_basement, "HOME", home),
+                mock.patch.object(ade_basement, "panes", return_value=err_pane),
+                mock.patch.object(ade_basement, "screen", return_value=screen),
+            ):
+                assert ade_basement.pane_states()["mc-err"]["state"] == want, (screen, want)
 
 
 if __name__ == "__main__":
