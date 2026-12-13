@@ -1242,3 +1242,37 @@ def test_eligible_on_another_host_skips_local_checks_but_keeps_quota(gl_home, mo
     assert harness.eligible(chain, local=False) == (chain, [])
     monkeypatch.setattr(harness, "is_capped", lambda h, m, now=None: "cooldown" if h == "claude" else None)
     assert harness.eligible(chain, local=False) == ([("codex", "gpt-test", None)], ["claude:opus (cooldown)"])
+
+
+def test_subscription_eligible_checks_each_login_in_its_own_directory(harness_env, gl_home, monkeypatch):
+    harness_env["codex"] = {"subscriptions": [
+        {"id": "a", "home": str(gl_home / "codex-a")},
+        {"id": "b", "home": str(gl_home / "codex-b")},
+    ]}
+    harness_env["claude"] = {"subscriptions": [{"id": "work", "config_dir": str(gl_home / "claude-work")}]}
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    monkeypatch.setattr(harness, "installed", lambda name: name in ("codex", "claude"))
+    (gl_home / "codex-b").mkdir()
+    (gl_home / "codex-b" / "auth.json").write_text(json.dumps({"tokens": {"access_token": "synthetic"}}))
+    probes = []
+
+    def run(cmd, **kw):
+        home = (kw.get("env") or {}).get("CLAUDE_CONFIG_DIR" if cmd[0] == "claude" else "CODEX_HOME")
+        probes.append((cmd[0], home))
+        ok = home == str((gl_home / "claude-work").resolve())
+        return harness.subprocess.CompletedProcess(cmd, 0 if ok else 1, json.dumps({"loggedIn": ok}) if cmd[0] == "claude" else "", "")
+
+    monkeypatch.setattr(harness.subprocess, "run", run)
+    events = []
+    monkeypatch.setattr(harness, "_emit_fallback", lambda *args: events.append(args))
+    ready, skips = harness.subscription_eligible([("codex", "gpt-test", None), ("claude", None, None)], record=True)
+    # codex#a has no token and its own login probe fails; codex#b's own auth.json answers without a probe
+    assert ready == [("codex#b", "gpt-test", None), ("claude#work", None, None)]
+    assert skips == ["codex#a:gpt-test (auth)"]
+    assert probes == [("codex", str((gl_home / "codex-a").resolve())), ("claude", str((gl_home / "claude-work").resolve()))]
+    assert events == [("codex", "codex", "gpt-test", "auth")]
+    assert harness.unavailable("codex", "missing-id") == "missing"
+    assert harness.subscription_eligible([("codex", "gpt-test", None)], local=False)[0] == [
+        ("codex#a", "gpt-test", None), ("codex#b", "gpt-test", None)]
