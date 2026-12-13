@@ -21,6 +21,9 @@ import greenlight  # noqa: E402
 import orchestrate  # noqa: E402
 import ws_state  # noqa: E402
 
+# Steward's repair tests simulate launches, so this machine's agent installs and logins must not decide them.
+pytestmark = pytest.mark.usefixtures("signed_in_agents")
+
 
 def _make_row(
     iid: int,
@@ -118,7 +121,6 @@ def test_steward_card_flag_lifecycle_and_cli(
 
 
 def test_rereview_guard_fail_closed_contract_fix_and_pass(
-    signed_in_agents,
     gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     wt = tmp_path / "wt-20"
