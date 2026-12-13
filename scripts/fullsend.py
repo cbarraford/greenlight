@@ -20,6 +20,7 @@ provable gaps go back to the builder once (orchestrate.fullsend_triage); SKILL.m
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import sys
@@ -327,8 +328,12 @@ def _git_rebase_matches(row, sha, target_oid):
 
 def rebase_matches(row, sha, target_oid):
     """Whether `sha` may replace the PR's head: history Full send can prove (its recorded rebase, or Git's rebase trail back to
-    the PR head), or the commit you said to push."""
-    return bool(sha and target_oid and (_proven(row, sha, target_oid) or push_approval(row, sha)))
+    the PR head), or the commit you said to push. Your "Leave it" outranks the proof."""
+    if not (sha and target_oid):
+        return False
+    if push_approval(row, sha):
+        return True
+    return _said(_answered(row, sha)) != LEAVE_IT.lower() and _proven(row, sha, target_oid)
 
 
 def _proven(row, sha, target_oid):
@@ -348,25 +353,68 @@ def _proven(row, sha, target_oid):
     return result == sha or _trace_branch(row["path"], _branch(row), sha, result)
 
 
+def _said(rec):
+    """What you answered, normalized; "" for no answer or one you didn't give (Chief's, an automatic one)."""
+    import decisions  # noqa: PLC0415
+    return " ".join(str(rec.get("answer") or "").split()).lower() if rec and rec.get("answer_via") in decisions.REPLY else ""
+
+
+def _answered(row, sha):
+    """The newest answered question about pushing `sha` over this PR head in this hand-off, or None."""
+    import decisions  # noqa: PLC0415
+    if not sha or not (row.get("mr") or {}).get("sha"):
+        return None
+    prefix = hold_key(row, sha, "diverged")
+    return next((d for d in reversed(decisions.load()) if d.get("answer") is not None and str(d.get("key") or "").startswith(prefix)), None)
+
+
 PUSH_IT, LEAVE_IT = "Push it", "Leave it"
 
 
+def hold_prefix(row):
+    """What every question about this workspace's local work starts with."""
+    return f"@stuck:{row.get('card')}:publish@"
+
+
 def hold_key(row, head, status):
-    """The key of the question about local work that can't go out by itself: this commit, over this PR head, in this state."""
-    return f"@stuck:{row.get('card')}:publish@{head}:{(row.get('mr') or {}).get('sha')}:{status}"
+    """The key of the question about local work that can't go out by itself: this commit, over this PR head, in this state,
+    in this hand-off (its goal, target branch and Full send generation: a change of any is a new question)."""
+    mr = row.get("mr") or {}
+    handoff = hashlib.sha256(f"{generation(row)}\0{row.get('goal') or ''}\0{mr.get('target_branch') or ''}".encode()).hexdigest()[:10]
+    return f"{hold_prefix(row)}{head}:{mr.get('sha')}:{status}:{handoff}"
+
+
+def pushes(row, sig):
+    """How many agents this hand-off sent to publish `sig`: kept on the member, which a card reset or a step change doesn't prune."""
+    return ((entry(row) or {}).get("pushes") or {}).get(sig, 0)
+
+
+def note_push(row, sig):
+    """Count one launched publish of `sig` for this hand-off."""
+    with _lock():
+        data = load()
+        m = data["members"].get(norm(row["path"]))
+        if not m:
+            return
+        counts = m.setdefault("pushes", {})  # per commit: a push of another one, then a reset back, still counts this one's
+        counts[sig] = counts.get(sig, 0) + 1
+        _write(FILE, data)
+
+
+def last_asked(row, sha):
+    """The newest question asked about pushing `sha` over this PR head in this hand-off, answered or not, or None."""
+    import decisions  # noqa: PLC0415
+    prefix = hold_key(row, sha, "diverged")
+    return next((d for d in reversed(decisions.load()) if str(d.get("key") or "").startswith(prefix)), None)
 
 
 def push_approval(row, sha):
-    """Your "Push it" for exactly this commit over this PR head, given during this hand-off, or None. Your newest answer
-    decides: a question still open takes nothing back, since the push you approved may be running behind it."""
-    import decisions  # noqa: PLC0415
-    m, mr, prefix = entry(row), row.get("mr") or {}, hold_key(row, sha, "diverged")
-    if not m or not sha or not mr.get("sha"):
-        return None
-    rec = next((d for d in reversed(decisions.load()) if d.get("answer") is not None and str(d.get("key") or "").startswith(prefix)), None)
-    said = " ".join(str((rec or {}).get("answer") or "").split()).lower()
-    ok = (rec and said == PUSH_IT.lower() and PUSH_IT in (rec.get("options") or []) and rec.get("answer_via") in decisions.REPLY and (rec.get("answered") or 0) >= (m.get("since") or 0)
-          and (rec.get("worktree_id"), rec.get("goal"), rec.get("target_branch")) == (row.get("id"), row.get("goal"), mr.get("target_branch")))
+    """Your "Push it" for exactly this commit over this PR head, given during this hand-off, or None. The newest of these
+    questions you answered decides: a question still open takes nothing back, since the push you approved may be running behind it."""
+    m, mr, rec = entry(row), row.get("mr") or {}, _answered(row, sha)
+    ok = (m and rec and _said(rec) == PUSH_IT.lower() and PUSH_IT in (rec.get("options") or []) and (rec.get("answered") or 0) >= (m.get("since") or 0)
+          and (rec.get("worktree_id"), rec.get("goal"), rec.get("target_branch"), rec.get("mr"))
+          == (row.get("id"), row.get("goal"), mr.get("target_branch"), mr.get("ref")))
     return rec if ok else None
 
 
@@ -397,7 +445,12 @@ def hold_question(row, status, head, tried=0, blocked=""):
     git = lambda *a: [x for x in (local_gates._git(row["path"], *a) or "").splitlines() if x.strip()]  # noqa: E731
     mr, name = row.get("mr") or {}, row["name"]
     ref, sha, target = mr.get("ref") or f"#{mr.get('iid')}", mr.get("sha") or "", f"refs/remotes/origin/{mr.get('target_branch')}"
-    if status == "diverged":
+    if status == "diverged" and not git("rev-parse", "--verify", target):
+        parts = [f"{name}: replace the commits on {ref} with the local branch?",
+                 f"The branch was rewritten here and isn't pushed, and {mr.get('target_branch')} isn't fetched in its worktree, "
+                 f"so Greenlight can't tell what the push would drop from {ref} ({sha[:8]}) or check it. Fetch it, or push it yourself."]
+        options = f"I'll push it myself | {LEAVE_IT}"
+    elif status == "diverged":
         mine = git("log", "--format=%s", f"{target}..{head}")
         gone = git("log", "--format=%s", "--no-merges", "--cherry-pick", "--right-only", f"{head}...{sha}", f"^{target}")
         parts = [f"{name}: replace the commits on {ref} with the local branch?",

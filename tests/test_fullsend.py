@@ -1861,6 +1861,7 @@ def test_push_approval_covers_one_commit_one_try_and_this_handoff(rewritten, gl_
     assert fullsend.push_approval(r, head)
     assert not fullsend.push_approval({**r, "goal": "another"}, head) and not fullsend.push_approval(r, "f" * 40)
     assert not fullsend.push_approval({**r, "mr": {**r["mr"], "sha": "e" * 40}}, head)
+    assert not fullsend.push_approval({**r, "mr": {**r["mr"], "ref": "#8", "iid": 8}}, head)  # another PR on the same branch
     # the push ran and the PR didn't move: asked again, and the first yes no longer counts
     card = ws_state.load(r["card"])
     card["dispatches"] = [{"sig": f"publish@{head}:{r['mr']['sha']}:{git('rev-parse', 'origin/main')}", "ts": time.time() - 200, "agent": "codex"}]
@@ -1961,6 +1962,117 @@ def test_held_goal_never_offers_a_push(rewritten, monkeypatch):
     _reply("Push it")  # typed, though it wasn't offered
     monkeypatch.setattr(orchestrate, "held", lambda row: False)
     assert tick()["do"] == "skip"  # that answer approved nothing
+
+
+@pytest.mark.parametrize("change", ["goal", "rejoin", "target"])
+def test_a_new_handoff_asks_again_after_push_it(rewritten, gl_home, change):
+    """Review finding: the old "Push it" no longer counts, so its question must close and a new one must be asked."""
+    r, git, tick = rewritten
+    tick()
+    _reply("Push it")
+    if change == "goal":
+        r["goal"] = "another goal"
+    elif change == "target":
+        r["mr"]["target_branch"] = "release"
+    else:
+        f = gl_home / "fullsend.json"
+        data = json.loads(f.read_text())
+        next(iter(data["members"].values())).update(since=int(time.time()), generation="g2")
+        f.write_text(json.dumps(data))
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))  # what the next scan sees
+    greenlight.close_stale([r])
+    assert not [k for k in greenlight.pinged() if k.startswith(fullsend.hold_prefix(r)) and decisions.is_open(
+        next(d for d in decisions.load() if d.get("key") == k))]
+    assert tick()["do"] == "skip" and len(_asks()) == 2 and decisions.is_open(_asks()[-1])
+    if change != "target":  # a missing target ref is asked about without "Push it"
+        _reply("Push it")
+        assert tick()["do"] == "dispatch"
+
+
+def test_lifting_a_hold_asks_for_a_yes(rewritten, monkeypatch):
+    r, git, tick = rewritten
+    monkeypatch.setattr(orchestrate, "held", lambda row: True)
+    tick()
+    _reply("I'll push it myself")
+    monkeypatch.setattr(orchestrate, "held", lambda row: False)
+    assert tick()["do"] == "skip"
+    ask = _asks()[-1]
+    assert len(_asks()) == 2 and ask["options"] == ["Push it", "Leave it"] and decisions.is_open(ask)
+    _reply("Push it")
+    assert tick()["do"] == "dispatch"
+
+
+def test_one_yes_one_push_survives_a_card_reset(rewritten):
+    """Review finding: the try count came from the card's dispatches, which a reset or a step change prunes."""
+    r, git, tick = rewritten
+    tick()
+    _reply("Push it")
+    head = git("rev-parse", "HEAD")
+    a = tick()
+    assert a["do"] == "dispatch"
+    done = orchestrate._record_dispatch_success(r, r["name"], a, r["card"], "#7", "codex", None, None, None, [], [])
+    assert done[0].startswith("dispatched codex") and fullsend.pushes(r, a["sig"]) == 1  # counted though the card refused it
+    card = ws_state.load(r["card"])
+    card["dispatches"] = [{"sig": a["sig"], "ts": time.time() - 200, "agent": "codex"}]
+    ws_state.save(card)
+    assert tick()["do"] == "skip" and len(_asks()) == 2
+    card["dispatches"] = []  # Reset attempts
+    ws_state.save(card)
+    assert tick()["do"] == "skip" and len(_asks()) == 2  # still the second question, and no second push
+    assert fullsend.push_approval(r, head)["key"] != tick(act=False)["local_hold"]
+    _reply("Push it")
+    assert tick()["do"] == "dispatch"
+
+
+def test_leave_it_outranks_a_recorded_rebase(rewritten, gl_home):
+    """Review finding: after a recorded rebase's push didn't land, "Leave it" must stop the gate too, not only the next launch."""
+    r, git, tick = rewritten
+    head, onto = git("rev-parse", "HEAD"), git("rev-parse", "origin/main")
+    f = gl_home / "fullsend.json"
+    data = json.loads(f.read_text())
+    next(iter(data["members"].values()))["rebase"] = {"assignment": "a1", "original": r["mr"]["sha"], "identity": fullsend.rebase_identity(r),
+                                                      "result": head, "onto": onto}
+    f.write_text(json.dumps(data))
+    assert fullsend.rebase_matches(r, head, onto) and tick()["do"] == "dispatch" and not _asks()
+    card = ws_state.load(r["card"])
+    card["dispatches"] = [{"sig": f"publish@{head}:{r['mr']['sha']}:{onto}", "ts": time.time() - 200, "agent": "codex"}]
+    ws_state.save(card)
+    tick()  # the push didn't land: asked again
+    _reply("Leave it")
+    assert not fullsend.rebase_matches(r, head, onto) and tick()["do"] == "skip"
+
+
+def test_a_block_raised_after_push_it_needs_a_new_yes(rewritten, monkeypatch):
+    """Fix-diff review: Auto-run set to stop and back between your yes and the launch brings the old key back."""
+    r, git, tick = rewritten
+    tick()
+    _reply("Push it")
+    monkeypatch.setattr(orchestrate, "may_push", lambda row: False)
+    assert tick()["do"] == "skip" and len(_asks()) == 2
+    monkeypatch.setattr(orchestrate, "may_push", lambda row: True)
+    assert tick()["do"] == "skip" and len(_asks()) == 3 and _asks()[-1]["options"] == ["Push it", "Leave it"]
+    _reply("Push it")
+    assert tick()["do"] == "dispatch"
+
+
+def test_push_counts_are_per_commit(rewritten):
+    """Fix-diff review: a push of another commit must not wipe the count for this one."""
+    r, git, tick = rewritten
+    fullsend.note_push(r, "publish@a:b")
+    fullsend.note_push(r, "publish@c:b")
+    fullsend.note_push(r, "publish@c:b")
+    assert (fullsend.pushes(r, "publish@a:b"), fullsend.pushes(r, "publish@c:b"), fullsend.pushes(r, "publish@d:b")) == (1, 2, 0)
+
+
+def test_an_unfetched_target_never_claims_nothing_is_lost(rewritten):
+    r, git, tick = rewritten
+    git("update-ref", "-d", "refs/remotes/origin/main")
+    assert tick()["do"] == "skip"
+    ask, = _asks()
+    assert "isn't fetched" in ask["question"] and "unchanged" not in ask["question"] and "0 commits" not in ask["question"]
+    assert ask["options"] == ["I'll push it myself", "Leave it"]
+    _reply("Push it")  # typed, though it wasn't offered
+    assert tick()["do"] == "skip"
 
 
 @pytest.mark.parametrize("sent, human, line", [({"asked": "r1"}, True, "asked the user"),

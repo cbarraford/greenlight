@@ -3022,18 +3022,27 @@ def _recover_local(r, card):
     sent = [d for d in card["dispatches"] if d.get("sig") == token]
     if sent and time.time() - sent[0].get("ts", 0) < 120:
         return {"do": "skip", "why": "recent push still settling"}
-    tried, ok = len(sent), bool(head) and may_push(r) and not held(r)
-    if ok and status == "ahead" and not tried:
+    tried = max(len(sent), fullsend.pushes(r, token))
+    blocked = ("" if status not in ("diverged", "ahead") else "held" if held(r) else "autorun" if not may_push(r)
+               else "" if target or status == "ahead" else "notarget")
+    if head and not blocked and status == "ahead" and not tried:
         return {"do": "dispatch", "sig": token, "publish": head, "fast_forward": True}
-    key = fullsend.hold_key(r, head, status) + (f":{tried}" if tried else "")  # each push that didn't land is asked about afresh
+    key = (fullsend.hold_key(r, head, status) + (f":{tried}" if tried else "")  # each push that didn't land is asked about afresh
+           + (f":{blocked}" if blocked else ""))  # and once what stopped Greenlight pushing goes, you're asked for a yes
     yes = fullsend.push_approval(r, head) if status == "diverged" else None
-    if ok and status == "diverged" and (yes["key"] == key if yes else not tried) and fullsend.rebase_matches(r, head, target):
+    # a launch takes your yes only while its question is the last one asked: a block raised since needs a new one
+    fresh = yes is not None and yes["key"] == key and (fullsend.last_asked(r, head) or {}).get("id") == yes.get("id")
+    if head and status == "diverged" and not blocked and (fresh if yes else not tried) and fullsend.rebase_matches(r, head, target):
         return {"do": "dispatch", "sig": token, "publish": head}
-    return {"do": "skip", "why": LOCAL_HOLDS[status], "local_hold": key, "hold": {"status": status, "head": head, "tried": tried}}
+    return {"do": "skip", "why": LOCAL_HOLDS[status], "local_hold": key,
+            "hold": {"status": status, "head": head, "tried": tried, "blocked": blocked}}
 
 
 LOCAL_HOLDS = {"diverged": "Push the local branch? It and the PR have diverged", "ahead": "Push the commits made here? The PR doesn't have them yet", "dirty": "Commit or undo the uncommitted changes in its worktree",
                "rebase": "Finish or abort the rebase left halfway"}
+
+
+BLOCKED = {"held": "The goal says hold.", "autorun": "This repo's Auto-run is set to stop before a push."}
 
 
 def _ask_local_hold(r, a):
@@ -3041,9 +3050,9 @@ def _ask_local_hold(r, a):
     open_keys = greenlight.pinged()
     if a["local_hold"] in open_keys or (r.get("agent") or {}).get("state") == "working":  # mid-work its tree is its own business
         return
-    blocked = "The goal says hold." if held(r) else "" if may_push(r) else "This repo's Auto-run is set to stop before a push."
+    blocked = BLOCKED.get(a["hold"].get("blocked") or "", "")
     text = fullsend.hold_question(r, a["hold"]["status"], a["hold"]["head"], a["hold"]["tried"], blocked)
-    for old in [k for k in open_keys if k.startswith(f"@stuck:{r['card']}:publish@")]:
+    for old in [k for k in open_keys if k.startswith(fullsend.hold_prefix(r))]:
         greenlight.resolve(old, "its local work changed")
     greenlight.ping(text, key=a["local_hold"], ws=[r["id"]], kind="agent-stuck", ask=True)
     diag.event("guard", guard="recovery", did="ask")
@@ -3098,7 +3107,11 @@ def _record_dispatch_success(r, name, a, key, ref, agent, v, assignment, gate, t
         dispatch_desc = r["next"]["action"][:80]
     done = [f"dispatched {agent} to {name}: {dispatch_desc}"]
     try:
-        if record_dispatch(r, a["sig"], agent, v, expected=assignment) is False:
+        recorded = record_dispatch(r, a["sig"], agent, v, expected=assignment)
+        if a.get("publish"):  # launched, recorded on the card or not: one yes, one push
+            with contextlib.suppress(Exception):  # the card's own record still counts it
+                fullsend.note_push(r, a["sig"])
+        if recorded is False:
             done.append(f"dispatch recording failed on {name}: accepted launch belongs to an older card assignment")
             return done
         if v and v.get("rejudged") and (old := v.get("ping_key")) and old in greenlight.pinged():
