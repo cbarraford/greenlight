@@ -3570,7 +3570,7 @@ function renderPage(main){
   const r = pageResp(), ml = {...r?.facts?.mr_live};
   // A cached layout may belong to a previous head. Keep the facts row and actions on one pipeline.
   if (p.mr?.pipeline === "failed") {
-    const live = liveCI.get(p.name);
+    const live = liveCIFor(p);
     ml.pipeline = live?.pipeline;
     ml.pipeline_url = live?.pipeline_url;
     ml.jobs = live?.jobs;
@@ -5393,18 +5393,17 @@ function factsOf(p){
     mr.pipeline, mr.threads, mr.threads_total, mr.approvals, mr.conflicts, mr.sha]);
 }
 const PAGE_MEMO = new Map(), PAGE_MEMO_MAX = 24;  // each workspace's last good reply: a reopen paints it while the new one comes
-function pageMemo(resp){ PAGE_MEMO.delete(ui.page.key); PAGE_MEMO.set(ui.page.key, resp); if (PAGE_MEMO.size > PAGE_MEMO_MAX) PAGE_MEMO.delete(PAGE_MEMO.keys().next().value) }
+function pageMemo(resp){ if (!ui.page?.key) return; PAGE_MEMO.delete(ui.page.key); PAGE_MEMO.set(ui.page.key, resp); if (PAGE_MEMO.size > PAGE_MEMO_MAX) PAGE_MEMO.delete(PAGE_MEMO.keys().next().value) }
 function pageResp(){ return ui.page.resp || ui.page.prev }  // this open's reply, else the workspace's last one (stale until it comes)
 function openPage(name, target = {}){
-  if (target === true) target = {tab: "diff"};
-  else if (!target || typeof target !== "object") target = {};
+  if (!target || typeof target !== "object") target = {};
   if (!shows("hex")) return post({cmd: "openPage", name, target});  // the workspaces live in another window: open it there
   if (ui.stats) statsOpen(false);
   hideCard();  // ↵ on a ringed hex: its hover card mustn't sit over the page (and eat the first Esc)
   const p = ui.snap?.pucks.find(x => x.name === name && (!target.host || reviewHost(x) === target.host));
   const key = p && reviewKey(p), review = p && reviewFor(p);
   const tab = target.file ? "diff" : target.tab || review?.tab || "overview";
-  ui.page = {name, key, host: target.host || "", tab, resp: null, prev: PAGE_MEMO.get(key) || null, loading: false, req: 0, back: ringNow()};
+  ui.page = {name, key, host: target.host || "", tab, resp: null, prev: key ? PAGE_MEMO.get(key) || null : null, loading: false, req: 0, back: ringNow()};
   ui.page.sig = sigOf(p); ui.page.fk = factsOf(p);
   if (review) review.tab = tab;
   if (p && tab === "diff") loadDiff(p, target.mode, target.file ? {file: target.file, line: target.line, side: target.side} : null);
@@ -5464,7 +5463,7 @@ function hoverCard(p, tab = "overview"){
     h("div", {class: "he"}, h("b", {}, "No merge request yet"), h("span", {class: "hm"}, p.action || "CI, approvals, threads, labels and milestone show up once one is open."))];
   else if (mr.state !== "opened") body = [h("div", {class: "ms"}, h("span", {class: "hm"}, mrRef(mr)), h("span", {style: `color:${ink(STATE[p.state].color)}`}, `MR ${mr.state}`))];
   else {
-    const pipeline = liveCI.get(p.name)?.pipeline || mr.pipeline;
+    const pipeline = liveCIFor(p)?.pipeline || mr.pipeline;
     const [ct, ci] = CI_SAY[pipeline] || [pipeline || "No pipeline", null];
     const appr = mr.approvals || 0, need = Math.max(mr.approvals_required || 0, appr), by = arr(mr.approved_by);
     body = [h("div", {class: "hts"},  // what a human owes first: threads and approvals, then CI and merge
@@ -5660,6 +5659,8 @@ function lifeLine(p){
 }
 // Keep a newer pipeline result across Back and hover, only for the snapshot that requested it.
 const liveCI = new Map();
+const rawPuckFor = p => (p && arr(ui.raw?.pucks).find(x => x.name === p.name && reviewKey(x) === reviewKey(p))) || (p && puckOf(p.name, true)) || p;
+const liveCIFor = p => p ? liveCI.get(reviewKey(p)) : undefined;
 function ciHead(p){
   return p?.mr && JSON.stringify([p._runHost, p.path, p.project, p.mr.iid, p.mr.sha || skey(p), p.mr.target_branch]);
 }
@@ -5669,13 +5670,13 @@ function ciTarget(p){
 function rememberCI(p, target, facts){
   if (!target || target !== ciTarget(p)) return;
   // Page facts take their own snapshot. Never attach another action's result to this one.
-  const live = facts?.mr_live, previous = liveCI.get(p.name);
+  const key = reviewKey(p), live = facts?.mr_live, previous = liveCI.get(key);
   const fresh = facts?.puck && {...facts.puck, _runHost:facts.puck._runHost ?? p._runHost};
   const result = {...previous, target};
   if (fresh) {
     // Remember only fields that changed. A snapshot can skip the replacement
     // value, but unrelated changes must not revive the old action.
-    const raw = puckOf(p.name, true), before = targetFields(raw), after = targetFields(fresh);
+    const raw = rawPuckFor(p), before = targetFields(raw), after = targetFields(fresh);
     // A short agent turn can start and finish between board ticks. Confirm once on the next tick.
     if (fresh.agent?.state === raw.agent?.state) delete result.rechecked;
     result.recheck = fresh.agent?.state !== raw.agent?.state && !previous?.rechecked;
@@ -5699,12 +5700,12 @@ function rememberCI(p, target, facts){
       else if (live.pipeline_url) delete result.replaced;
     }
   }
-  liveCI.set(p.name, result);
+  liveCI.set(key, result);
   // The click expired here. Its late answer must say so, not pass as an answer nobody asked for.
   if (fixCI(p) && supersededCI(p) && ui.autorun.delete(p.name) && ui.sug[p.name]?.loading) ui.sug[p.name].expired = true;
 }
 function supersededCI(p){
-  const live = liveCI.get(p.name);
+  const live = liveCIFor(p);
   return !!live?.replaced || !!live?.blocked?.length || (!!live?.pipeline && live.pipeline !== "failed");
 }
 const showFixCI = p => fixCI(p) && !supersededCI(p);
@@ -5712,7 +5713,7 @@ function currentMoves(p){
   return arr(p.moves).filter(y => y.kind !== "ci" || !supersededCI(p));
 }
 function ciActions(p, page){
-  const url = liveCI.get(p.name)?.pipeline_url || p.mr.pipeline_url;
+  const url = liveCIFor(p)?.pipeline_url || p.mr.pipeline_url;
   // The workspace toolbar already offers configured moves and Basement.
   const prepare = page && !supersededCI(p) && !ui.acting[p.name] && !asking(p) && p.agent.state !== "working" && !p.attempts?.stuck && !arr(p.moves).length;
   if (page && !prepare && !safeHttpUrl(url)) return null;
@@ -5863,11 +5864,12 @@ function showCard(el, p){
   if (ui.drag || !el.isConnected) return;
   // Back can close the page before the board observes a short agent turn.
   // The page and card share one native request slot, so never interrupt an open page.
-  const live = liveCI.get(p.name);
+  const live = liveCIFor(p);
   if (!ui.page && live?.recheck && live.blocked?.length && (!live.hoverReq || live.hoverReq !== requestPage.seq)) {
     live.hoverReq = requestPage.seq = (requestPage.seq || 0) + 1;
-    live.hoverTarget = cardTarget(puckOf(p.name, true));
-    post({cmd:"page", name:p.name, req:live.hoverReq, quick:true, fresh:false});
+    live.hoverTarget = cardTarget(rawPuckFor(p));
+    const host = reviewHost(p);
+    post({cmd:"page", name:p.name, req:live.hoverReq, quick:true, fresh:false, ...(host && {host})});
   }
   const old = cardEl(), card = hoverCard(p);
   card.addEventListener("mouseleave", leaveCard);
@@ -6597,11 +6599,11 @@ function receiveBoard(snap, sameRows = false){
   if (sameRows && hadSnap) ui.snap = {...snap, pucks: ui.snap.pucks};
   else relift();
   dropGone();
-  for (const [name, live] of liveCI) {
-    const p = puckOf(name);
-    if (live.target !== ciTarget(p)) liveCI.delete(name);
+  for (const [key, live] of liveCI) {
+    const p = arr(ui.snap?.pucks).find(x => reviewKey(x) === key);
+    if (live.target !== ciTarget(p)) liveCI.delete(key);
     else if (live.blocked?.length) {
-      const current = targetFields(puckOf(name, true));
+      const current = targetFields(rawPuckFor(p));
       if (live.blocked.every(([i, value]) => value !== current[i])) delete live.blocked;
     }
   }
@@ -6616,11 +6618,11 @@ function receiveBoard(snap, sameRows = false){
     || ui.picked.size !== prevPick || ui.rescan !== prevRescan || ui.rescanErr !== prevRescanErr;
   ui.lastSnapSig = nextSig;
   if (ui.page) {
-    const pp = pagePuck(), raw = pagePuck(true) || pp, sg = sigOf(raw), fk = factsOf(raw);
+    const pp = pagePuck(), raw = pagePuck(true), sg = sigOf(raw), fk = factsOf(raw);
     // it moved: refresh facts + layout (only the facts moved, the MR, state, owner or agent's turn: the quick ask is a hit,
     // no design). A designer still out (hung, or slow) never holds the facts back: the newer ask supersedes its reply, and
     // dash.py lets the design finish into the cache for that ask's follow-up.
-    const live = liveCI.get(ui.page.name);
+    const live = liveCIFor(pp);
     const recheck = live?.recheck && !live.rechecked && !ui.page.loading;
     const changedCI = ui.page.ciTarget !== ciTarget(raw);
     if (sg && (recheck || changedCI || ((sg !== ui.page.sig || fk !== ui.page.fk) && (!ui.page.loading || ui.page.designing)))) {
@@ -6860,19 +6862,20 @@ window.mc = {
   logshared(r){ gotShare(r) },  // Share log…'s redacted text
   saved(r){ const sh = ui.out && ui.out.share; if (sh && r) { sh.saved = {ok: !!r.ok, error: r.error}; outShareRender() } },  // Save as file…'s outcome
   page(resp){
-    const live = liveCI.get(resp.name);
-    if (!ui.page && resp.req && resp.req === live?.hoverReq && resp.req === requestPage.seq) {
+    const hover = resp.req != null ? [...liveCI.entries()].find(([, v]) => v.hoverReq === resp.req) : null;
+    if (!ui.page && hover && resp.req === requestPage.seq) {
+      const [key, live] = hover, hp = arr(ui.snap?.pucks).find(x => x.name === resp.name && reviewKey(x) === key);
       delete live.hoverReq;
       // Facts asked for under an older board can't tell which fields moved since. The next hover asks again.
-      if (resp.facts?.puck && !resp.error && live.hoverTarget === cardTarget(puckOf(resp.name, true))) {
+      if (hp && resp.facts?.puck && !resp.error && live.hoverTarget === cardTarget(rawPuckFor(hp))) {
         live.rechecked = true;
-        rememberCI(puckOf(resp.name), live.target, resp.facts);
+        rememberCI(hp, live.target, resp.facts);
         refreshActionCard(resp.name);
       }
       return;
     }
     // The automatic recheck answered on the page (a failure too): a later hover can ask again after Back.
-    if (live && resp.req != null && resp.req === live.hoverReq) delete live.hoverReq;
+    if (hover) delete hover[1].hoverReq;
     if (!ui.page || resp.name !== ui.page.name) return;
     if (resp.req != null && resp.req !== ui.page.req) return;  // ignore stale responses from superseded or pre-close requests
     if (resp.req == null && ui.page.resp && typeof ui.page.resp.designed === "number" && typeof resp.designed === "number" && resp.designed < ui.page.resp.designed) {

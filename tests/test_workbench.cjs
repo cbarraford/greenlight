@@ -528,6 +528,50 @@ test("list rows open the clicked host twin and heartbeats keep an open twin page
   assert.equal((await lastPost(page, "page")).host, "remote");
 });
 
+test("live CI verdicts stay scoped to the open host twin and unkeyed arrivals never share PAGE_MEMO", async page => {
+  const failed = host => puck("feat-x", {
+    _runHost: host, step: "ci_green", state: "needs", moves: [],
+    mr: {iid: 42, title: "Fix login", state: "opened", draft: false, source_branch: "feat-x",
+      target_branch: "main", pipeline: "failed", pipeline_url: `https://ci.example/${host}/old`, sha: "abc123"},
+  });
+  const baseSnap = {...SNAP, ts: 2, rev: "s:1", pucks: [failed("local"), failed("remote")]};
+  await page.evaluate(s => mc.update(s), baseSnap);
+  await page.click("#bar .seg button[data-view=list]");
+  await page.locator("article.lrow[data-name='feat-x'][data-host='remote']").click();
+  // Unchanged remote facts must not compare against local's _runHost and falsely hide Fix CI.
+  await page.evaluate(remotePuck => {
+    const req = window.__posts.filter(m => m.cmd === "page").pop().req;
+    mc.page({name: "feat-x", req, kind: "mr",
+      facts: {branch: "feat-x", puck: remotePuck, mr_live: {pipeline: "failed", pipeline_url: "https://ci.example/remote/old"}},
+      layout: {brief: "Remote twin", sections: []}});
+  }, failed("remote"));
+  assert.equal(await page.locator("#wp-next").count(), 1);
+  // A newer passing verdict on the remote twin must survive board ticks and heartbeats.
+  await page.evaluate(remotePuck => {
+    const req = window.__posts.filter(m => m.cmd === "page").pop().req;
+    mc.page({name: "feat-x", req, kind: "mr",
+      facts: {branch: "feat-x", puck: remotePuck, mr_live: {pipeline: "success", pipeline_url: "https://ci.example/remote/pass"}},
+      layout: {brief: "Remote twin", sections: []}});
+  }, failed("remote"));
+  await page.evaluate(s => mc.update(s), {...baseSnap, ts: 3, rev: "s:2"});
+  await page.evaluate(() => mc.heartbeat({ts: 4}));
+  assert.equal(await page.locator("#wp-next").count(), 0);
+  assert.equal(await page.locator("#ci-link").getAttribute("href"), "https://ci.example/remote/pass");
+  // The local twin must still offer its own failed pipeline untouched.
+  await page.click("#bar .back");
+  await page.locator("article.lrow[data-name='feat-x'][data-host='local']").click();
+  assert.equal(await page.locator("#wp-next").count(), 1);
+  // Two workspaces opened before appearing in a snapshot must not share PAGE_MEMO under undefined.
+  await page.click("#bar .back");
+  await page.evaluate(() => {
+    mc.openPage("arriving-a");
+    const req = window.__posts.filter(m => m.cmd === "page").pop().req;
+    mc.page({name: "arriving-a", req, kind: "mr", facts: {branch: "arriving-a"}, layout: {brief: "Only A", sections: []}});
+    mc.openPage("arriving-b");
+  });
+  assert.equal(await page.evaluate(() => ui.page.prev), null);
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;
