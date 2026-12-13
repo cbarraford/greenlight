@@ -1984,17 +1984,19 @@ test("full send: with no workspace picked, every workspace is a lane on one cloc
   Object.assign(p, {steps: ["mr_open", "ci_green", "no_conflicts", "verified", "merge"], step: "ci_green", step_index: 1, full_send_since: now - 19 * 3600, activity: swimLog(now),
     mr: {iid: 563, ref: "#563", title: "Helpers", web_url: "https://example.invalid/pr/563"}});
   s.pucks.push({...puck("plan-d", "Delta", "needs"), full_send: true, full_send_since: now - 3600, sig: "plan-d",
-    agent: {...p.agent, state: "waiting", last: "", asking: {agent: "claude", kind: "question", text: q, cmd: ""}}, activity: [{ts: now - 600, kind: "stage", summary: "(new) → 3.1 ci_green/ci", step: "ci_green"}]});
+    agent: {...p.agent, state: "waiting", since: (now - 12 * 60) * 1000, last: "", asking: {agent: "claude", kind: "question", text: q, cmd: ""}}, activity: [{ts: now - 600, kind: "stage", summary: "(new) → 3.1 ci_green/ci", step: "ci_green"}]});
   s.pucks.push({...puck("plan-e", "Epsilon", "working"), state: "needs", why: "Chief pinged you about the release note", full_send: true, full_send_since: now - 3600, sig: "plan-e", activity: []}); s.pucks.at(-1).agent = {...s.pucks.at(-1).agent, state: "idle"};  // needs you with no agent asking: as the rows above count it
   p.agent = {...p.agent, state: "working", type: "claude", since: (now - 300) * 1000};
   await resizeTo(page, 1300, 1000);
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
   assert.match(await page.textContent(".fsfask"), /plan-d is waiting on you: Push the local branch/, "the banner doesn't say who waits and on what");
+  assert.equal(await page.textContent(".fsfask .fsfwait"), "waited 12m", "the banner doesn't say how long it waited");
   assert.deepEqual(await page.$$eval(".fsfleet .fsfh", es => es.map(e => e.textContent)), ["Needs you", "Off"]);
   assert.deepEqual(await page.$$eval(".fsfl[data-fs]", es => es.map(e => e.dataset.fs)), ["plan-d", "plan-e", "plan-c"], "who waits on you doesn't lead");
-  assert.equal(await page.textContent(".fsfl[data-fs='plan-d'] .fsfnow"), "Asked you");
+  assert.equal(await page.textContent(".fsfl[data-fs='plan-d'] .fsfnow"), "Asked you 12m ago");
+  assert.equal(await page.textContent(".fsfl[data-fs='plan-e'] .fsfnow"), "Asked you");
   assert.equal(await page.textContent(".fsfl[data-fs='plan-c'] .fsfnow"), "Claude Code · 5m", "Now doesn't say who works on it and for how long");
-  assert.match(await page.textContent(".fsfask"), / · 1 more waiting/);
+  assert.match(await page.textContent(".fsfask"), / · \+1 more waiting/);
   assert.match(await page.textContent("#fs-fsum"), /^2 need you · 5 off in 1 workspace · 1 agent working · 0 waiting for the test Mac · \d+ moves in 6h$/);
   assert.equal(await page.getAttribute("#fsfw-6h", "aria-pressed"), "true", "the window isn't 6h by default");
   assert.deepEqual(await page.$$eval(".fsoff b", es => es.map(e => e.textContent)), ["Sent Claude Code, not Antigravity", "Sent Claude Code, not Antigravity",
@@ -2017,8 +2019,89 @@ test("full send: with no workspace picked, every workspace is a lane on one cloc
   await page.focus(".fsfl[data-fs='plan-d'] .fsfn"); await page.keyboard.press("Enter");
   assert.equal(await page.textContent(".fslog h3"), "plan-d", "Enter on a lane didn't open it");
   await page.click("#fs-close");
-  await page.click("#fsf-answer");
-  assert.equal(await page.evaluate(() => ui.fsSel), "plan-d", "Answer… doesn't open the one who asks");
+  await page.click("#fsf-more");
+  assert.equal(await page.evaluate(() => ui.fsSel), "plan-e", "+N more waiting link didn't select the next waiting workspace");
+  await page.click("#fs-close");
+  await page.click("#fsf-answer");  // issue 616: Answer… opens the answer sheet (same box as the workspace log) and hides the banner while open
+  assert.equal(await page.evaluate(() => ui.answering), "plan-d", "Answer… didn't open the answer sheet for the longest-waiting ask");
+  assert.equal(await page.locator(".fsfask").count(), 0, "the banner stayed visible while the answer box is open");
+  assert.match(await page.textContent(".sheet .abox"), /Push the local branch/, "Answer… didn't open the same answer box");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator(".fsfask").count(), 1, "closing the answer sheet didn't bring the banner back");
+  assert.deepEqual(page._errs, []);
+});
+test("full send: fleet cap, longest-waiting banner + wait time, slow running steps, card scroll-to-card, and fleet scroll on return (issue 616)", async page => {
+  const now = Math.floor(Date.now() / 1000), s = fsSnap(), p = s.pucks[2];
+  s.max_concurrent_agents = 4;
+  Object.assign(p, {steps: ["mr_open", "ci_green", "no_conflicts", "verified", "merge"], step: "ci_green", step_index: 1, full_send_since: now - 19 * 3600, activity: swimLog(now),
+    mr: {iid: 563, ref: "#563", title: "Helpers", web_url: "https://example.invalid/pr/563"}});
+  p.agent = {...p.agent, state: "working", type: "claude", since: (now - 300) * 1000};
+  // Three waiting workspaces: a crash (lower rank), a recent ask (10m), and an older ask (42m) added last
+  s.pucks.push({...puck("crash-z", "Crashed", "idle"), state: "crashed", full_send: true, full_send_since: now - 7200, sig: "crash-z", activity: [{ts: now - 5400, kind: "stage", summary: "(new) → 3.1 ci_green/me", step: "ci_green"}]});
+  s.pucks.push({...puck("ask-short", "Short wait", "needs"), full_send: true, full_send_since: now - 3600, sig: "ask-short",
+    agent: {...p.agent, state: "waiting", since: (now - 600) * 1000, asking: {agent: "claude", kind: "question", text: "Keep the flag?", cmd: ""}}, activity: []});
+  s.pucks.push({...puck("ask-long", "Long wait", "needs"), full_send: true, full_send_since: now - 3600, sig: "ask-long",
+    agent: {...p.agent, state: "waiting", since: (now - 42 * 60) * 1000, asking: {agent: "claude", kind: "question", text: "Rebase onto main?", cmd: ""}}, activity: []});
+  // Slow running (open) CI step (2h 40m > 5x 10m median and +1h over) MUST flag; an open step waiting on `me` for 2h 40m MUST NOT flag; a merged workspace MUST NOT flag
+  s.pucks.push({...puck("slow-run", "Slow CI", "working"), full_send: true, full_send_since: now - 4 * 3600, sig: "slow-run", step: "ci_green",
+    agent: {...p.agent, state: "idle"}, activity: [{ts: now - 160 * 60, kind: "stage", summary: "3.0 mr_open/agent → 3.1 ci_green/ci", step: "ci_green"}]});
+  s.pucks.push({...puck("wait-me", "Wait on me", "working"), full_send: true, full_send_since: now - 4 * 3600, sig: "wait-me", step: "ci_green",
+    agent: {...p.agent, state: "idle"}, activity: [{ts: now - 160 * 60, kind: "stage", summary: "3.0 mr_open/agent → 3.1 ci_green/me", step: "ci_green"}]});
+  s.pucks.push({...puck("done-late", "Merged", "done"), state: "done", full_send: true, full_send_since: now - 4 * 3600, sig: "done-late", step: "merge",
+    agent: {...p.agent, state: "idle"}, activity: [{ts: now - 10 * 60, kind: "merge", summary: "Merged #99"}, {ts: now - 160 * 60, kind: "stage", summary: "3.0 mr_open/agent → 3.9 merge/greenlight", step: "merge"}]});
+  // Extra workspaces so the fleet panel overflows and scrolls
+  for (let k = 0; k < 10; k++) s.pucks.push({...puck("extra-" + k, "Extra " + k, "working"), full_send: true, full_send_since: now - 3600, sig: "extra-" + k,
+    agent: {...p.agent, state: "idle"}, activity: [{ts: now - 600, kind: "stage", summary: "(new) → 3.1 ci_green/ci", step: "ci_green"}]});
+  await resizeTo(page, 1300, 620);
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  // 1. Agent cap in summary line
+  assert.match(await page.textContent("#fs-fsum"), / · 1 of 4 agents working · /, "max_concurrent_agents cap missing from summary line");
+  // 2. Longest-waiting ask leads banner (ahead of crash and shorter wait), with wait time in needs foreground
+  assert.match(await page.textContent(".fsfask"), /ask-long is waiting on you: Rebase onto main\?/, "longest-waiting ask didn't lead banner");
+  assert.equal(await page.textContent(".fsfask .fsfwait"), "waited 42m", "banner wait time missing");
+  assert.equal(await page.textContent("#fsf-more"), "+2 more waiting");
+  assert.equal(await page.textContent(".fsfl[data-fs='ask-long'] .fsfnow"), "Asked you 42m ago");
+  assert.equal(await page.textContent(".fsfl[data-fs='ask-short'] .fsfnow"), "Asked you 10m ago");
+  assert.deepEqual((await page.$$eval(".fsfl[data-fs]", es => es.map(e => e.dataset.fs))).slice(0, 3), ["ask-long", "ask-short", "crash-z"], "Needs you group order wrong");
+  // 3. Slow running step flags `slow-run` under Off, while `wait-me` stays in Moving and `done-late` stays in Done
+  const offTitles = await page.$$eval(".fsoff b", es => es.map(e => e.textContent));
+  assert.ok(offTitles.some(t => /^CI pending taking 2h 40m, usually 10m$/.test(t)), "slow running step not flagged: " + offTitles.join("; "));
+  const slowCardText = await page.$$eval(".fsoff", es => es.map(e => e.textContent).find(t => t.includes("slow-run")));
+  assert.ok(slowCardText && /Since /.test(slowCardText), "slow running step card missing 'Since ...' evidence");
+  assert.equal(await page.locator(".fsfl[data-fs='wait-me'] .fspin").count(), 0, "open step waiting on me must not flag as slow");
+  assert.equal(await page.locator(".fsfl[data-fs='done-late'] .fspin").count(), 0, "merged workspace must not flag as slow");
+  // 4. Fleet scroll kept on return (both #fs-close and Escape), AND card click scrolls to its matching card (widening window if needed)
+  // Also add an older off hit (4h ago, outside workspace's 2h 30m default window) to verify window widening + >6 cards "+N more" link
+  s.pucks.push({...puck("old-off", "Older off", "working"), full_send: true, full_send_since: now - 6 * 3600, sig: "old-off", step: "ci_green",
+    agent: {...p.agent, state: "idle"}, activity: [
+      {ts: now - 4 * 3600, kind: "dispatch", step: "no_conflicts", agent: "claude", summary: "Dispatched claude", detail: "[codex out of tokens: dispatch with agy]"},
+      {ts: now - 5 * 3600, kind: "stage", summary: "(new) → 1.0 mr_open/agent", step: "mr_open"},
+      {ts: now - 10 * 60, kind: "decided", summary: "Kept watching MR"}]});  // recent move keeps workspace default at 2h 30m unless widened
+  await page.evaluate(s => mc.update({...s, ts: s.ts + 1}), s);
+  assert.match(await page.textContent("#fsf-more-off"), /^\+1 more$/, "7th off card didn't render +1 more link");
+  // Click the 4h-old off card on `old-off` (outside workspace's 2h 30m default window): must widen window to 6h and focus the card
+  const oldOffId = await page.$$eval(".fsoff", es => es.find(e => e.textContent.includes("old-off"))?.id);
+  assert.ok(oldOffId, "couldn't find 4h-old off card");
+  await page.locator("#" + oldOffId).scrollIntoViewIfNeeded();
+  const cardScroll = await page.$eval("#fslog-b", e => e.scrollTop);
+  assert.ok(cardScroll > 50, "fleet panel didn't scroll to the off cards");
+  await page.click("#" + oldOffId);  // clicking the card itself, not just its button
+  assert.equal(await page.textContent(".fslog h3"), "old-off");
+  assert.equal(await page.getAttribute("#fsw-6h", "aria-pressed"), "true", "clicking a 4h-old card didn't widen workspace window to 6h");
+  assert.match(await page.evaluate(() => document.activeElement?.textContent || ""), /Sent Claude Code, not Antigravity/, "card click didn't focus and scroll to the same card");
+  await page.click("#fsf-agents");  // change workspace filter before closing: fleet scroll must still come back
+  await page.click("#fs-close");
+  assert.equal(await page.textContent(".fslog h3"), "Chief's moves");
+  assert.equal(await page.$eval("#fslog-b", e => e.scrollTop), cardScroll, "closing workspace lanes didn't return to the same fleet scroll");
+  // Clicking "+1 more" opens the hidden 7th card's workspace and focuses its card, and Escape returns to the same fleet scroll
+  await page.locator("#fsf-more-off").scrollIntoViewIfNeeded();
+  const moreScroll = await page.$eval("#fslog-b", e => e.scrollTop);
+  await page.click("#fsf-more-off");
+  assert.equal(await page.textContent(".fslog h3"), "plan-c", "+1 more didn't open the first hidden card's workspace");
+  assert.match(await page.evaluate(() => document.activeElement?.textContent || ""), /Waiting for test Mac flipped/, "+1 more didn't scroll to the hidden card");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.textContent(".fslog h3"), "Chief's moves");
+  assert.equal(await page.$eval("#fslog-b", e => e.scrollTop), moreScroll, "Escape didn't return to the same fleet scroll");
   assert.deepEqual(page._errs, []);
 });
 test("full send: Chief's moves sit in a panel along the bottom that folds to its header bar, kept across a refresh and a reload", async page => {
@@ -3059,22 +3142,29 @@ test("full send: a failed return puts the row back", async page => {
 test("full send: a full kept log says its tiles count only it; Esc clears the selection before a hidden Overview drill", async page => {
   const s = fsSnap(), now = Math.floor(Date.now() / 1000);
   s.pucks.push(...["s-1", "s-2", "s-3"].map(n => puck(n, n, "working")));
-  s.pucks[2].activity = Array.from({length: 100}, (_, k) => ({ts: now - k * 60, kind: "dispatch", summary: "run " + k}));
+  s.pucks[2].activity = Array.from({length: 500}, (_, k) => ({ts: now - k * 20, kind: "dispatch", summary: "run " + k}));  // issue 616: FS_KEPT raised from 100 to 500
   await page.evaluate(s => mc.update(s), s);
   await page.click("#main .fan .hub");  // into the stack (or open it: then drill in as its breadcrumb would)
   if (!(await page.evaluate(() => ui.drill))) await page.evaluate(() => drill(stackUp(shown()).find(p => p.members).name));
   const d = await page.evaluate(() => ui.drill);
   assert.ok(d, "no drill to keep");
   await page.click("#bar .seg button[data-view=fullsend]");
+  assert.equal(await page.locator(".fsfl[data-fs='plan-c'] .fsbar.cut").count(), 1, "a fleet row cut short at 500 moves has no dashed start");
   await page.click(".fsrow[data-fs='plan-c']");
-  assert.equal(await page.textContent(".fskept"), "From the last 100 moves");
-  assert.match(await page.textContent("#fs-sum"), / · 100 runs · /);
-  assert.match(await page.textContent(".fswh b"), /in the last 100 moves$/, "a full kept log says where the strip starts");
+  assert.equal(await page.textContent(".fskept"), "From the last 500 moves");
+  assert.match(await page.textContent("#fs-sum"), / · 500 runs · /);
+  assert.match(await page.textContent(".fswh b"), /in the last 500 moves$/, "a full kept log says where the strip starts");
   await page.keyboard.press("Escape");
   assert.equal(await page.evaluate(() => ui.fsSel), null, "Esc went to the hidden drill");
   assert.equal(await page.evaluate(() => ui.drill), d);
-  s.pucks[2].activity = s.pucks[2].activity.slice(0, 40);
+  s.pucks[2].activity = s.pucks[2].activity.slice(0, 150);  // past old 100-move cap: still not truncated
   await page.evaluate(s => mc.update({...s, ts: 5}), s);
+  assert.equal(await page.locator(".fsfl[data-fs='plan-c'] .fsbar.cut").count(), 0, "150 moves is under the 500-move cap");
+  await page.click(".fsrow[data-fs='plan-c']");
+  assert.equal(await page.locator(".fskept").count(), 0, "a 150-move log isn't truncated");
+  await page.keyboard.press("Escape");
+  s.pucks[2].activity = s.pucks[2].activity.slice(0, 40);
+  await page.evaluate(s => mc.update({...s, ts: 6}), s);
   await page.click(".fsrow[data-fs='plan-c']");
   assert.equal(await page.locator(".fskept").count(), 0, "a short log isn't a total");
 });

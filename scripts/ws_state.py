@@ -64,7 +64,7 @@ DIR = STATE / "state"
 ROOT = Path(__file__).resolve().parent.parent  # the skill dir
 MEMORY = Path(os.environ.get("GREENLIGHT_MEMORY") or ROOT / "memory")  # the owner's notes (SKILL.md)
 CAPS = {"decisions_made": 15, "noted_decisions": 15, "failed_approaches": 10, "touched_files": 40, "open_risks": 12, "noted_risks": 8,
-        "touched_committed": 40, "touched_dirty": 40, "transitions": 20, "dispatches": 12, "activity": 100}
+        "touched_committed": 40, "touched_dirty": 40, "transitions": 20, "dispatches": 12, "activity": 500}
 FIELDS = ("goal_contract", "current_hypothesis", "decisions_made", "failed_approaches", "touched_files", "open_risks", "last_stage")
 BRIEF_CAP = 3000  # chars of card in a dispatch prompt
 STOP = set("the a an and or of to in on for is are was be it its this that with by at as from not no do does did what which "

@@ -290,8 +290,12 @@ def test_ws_state_activity_cap_used_consistently():
     import ws_state
 
     assert isinstance(ws_state.CAPS.get("activity"), int) and ws_state.CAPS["activity"] >= 40
+    assert ws_state.CAPS["activity"] >= 500
     dash_src = _read("scripts/dash.py")
     assert 'ws_state.CAPS["activity"]' in dash_src
+    html = _read("app/dashboard.html")
+    m = re.search(r"const FS_KEPT\s*=\s*(\d+);", html)
+    assert m and int(m.group(1)) == ws_state.CAPS["activity"], f"FS_KEPT drifted from ws_state.CAPS['activity']: {m and m.group(1)}"
 
 
 # Every place that lists *all* harnesses, so adding one to harness.H fails here with each site it still misses

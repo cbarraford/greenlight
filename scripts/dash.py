@@ -1046,10 +1046,12 @@ def _board_snapshot(snap, live, pucks, ms):
                    key=lambda x: (not x["main"], x["project"], x["name"]))
     hm = host_metrics_now()
     ug = usage_now(since=snap.get("started") or snap.get("ts") or 0)
+    cap = _max_concurrent_agents()
     return {"ts": int(time.time()), "scanned": snap["ts"], "scan_started": snap.get("started"), "pucks": pucks, "trees": trees,
             "usage": ug,
             **({"hostMetrics": hm} if hm else {}),
             "full_send": _full_send_conf(),
+            **({"max_concurrent_agents": cap} if cap is not None else {}),
             **({"scan_error": err} if (err := scan_error(snap["ts"], snap.get("started"))) else {})}
 
 
@@ -4147,6 +4149,17 @@ def steward_op(op, arg):
 def _full_send_conf():
     c = fullsend.conf()
     return {**c, "label": fullsend.label(c)}
+
+
+def _max_concurrent_agents():
+    """Configured fleet-wide live-agent cap (config.json orchestrator.max_concurrent_agents), or None."""
+    try:
+        raw = json.loads((greenlight.STATE / "config.json").read_text())
+    except (OSError, ValueError):
+        return None
+    orch = raw.get("orchestrator") if isinstance(raw, dict) else None
+    cap = orch.get("max_concurrent_agents") if isinstance(orch, dict) else None
+    return cap if isinstance(cap, int) and not isinstance(cap, bool) and cap >= 0 else None
 
 
 def _full_send_fields(r, members=None):

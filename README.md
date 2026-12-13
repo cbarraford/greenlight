@@ -398,8 +398,7 @@ queue a fresh check of that workspace.
 
 The model is any id or `harness:model` (a `gemini-*` id runs on agy); set it in Settings › Automation › Full send (saved on
 greenlight's host and on this Mac) or with `fullsend.py config --model M --effort E`. The effort applies to the coding agents;
-Chief's calls use the model with System One's own call settings. `fullsend.py on|off <ws>` and `list` do the rest from a shell. Each workspace's log
-(its row in the tab) records what Chief did, which agent and model, how long each step and agent run took, and how sure each call was.
+Chief's calls use the model with System One's own call settings. `fullsend.py on|off <ws>` and `list` do the rest from a shell. With no workspace selected, Chief's moves draws fleet lanes across every full-send workspace (up to 500 kept moves each) with a longest-waiting needs-you banner, optional `max_concurrent_agents` cap in the summary line, and numbered cards for anything off (including slow running steps). Picking a lane or card opens that workspace's own swimlanes and log, recording what Chief did, which agent and model, how long each step and agent run took, and how sure each call was; closing it returns to the fleet at the same scroll.
 
 ## Diagnostics & privacy
 
