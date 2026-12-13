@@ -243,7 +243,7 @@ async function checkDashboard(browser) {
       await assertLayoutInvariants(
         page,
         `dashboard[fullsend ${theme} ${vp.name} ${vp.width}x${vp.height}]`,
-        ["#bar", "#bar .seg", "#main", "#foot", ".fstw", ".fsgh", ".fsrow", ".fslog", ".fstile"]
+        ["#bar", "#bar .seg", "#main", "#foot", ".fstw", ".fsgh", ".fsrow", ".fslog", ".fslanes"]
       );
       await page.click("#fs-logtog");
       await assertLayoutInvariants(
