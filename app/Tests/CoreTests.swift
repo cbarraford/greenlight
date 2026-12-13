@@ -480,8 +480,21 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && modelSupportsEffort("agy") && !modelSupportsEffort("gemini-4-neon-high")
           && llmInvocation("hi", model: "claude-haiku-5-5").args.contains("--tools")
           && llmInvocation("hi", model: "gpt-6-luna", effort: "max").args.contains("model_reasoning_effort=high")
-          && llmInvocation("hi", model: "gpt-6-luna").args.contains("sandbox_mode=read-only")
+          && llmInvocation("hi", model: "claude-haiku-5-5").args.contains("--safe-mode")
+          && llmInvocation("hi", model: "gpt-6-luna").args.contains("shell_tool") && llmInvocation("hi", model: "gpt-6-luna").args.contains("--json")
+          && !llmInvocation("hi", model: "gpt-6-luna").args.contains("sandbox_mode=workspace-write")
+          && llmInvocation("hi", model: "gpt-6-luna").shell.contains(shellQuote(#"permissions.none.filesystem={":minimal"="none"}"#))
           && llmInvocation("hi", model: "agy:claude-sonnet-5-5-low").harness == "agy"
+          && llmInvocation("hi", model: "agy:claude-sonnet-5-5-low").args.joined(separator: " ").contains("run_command(*)")
+          && toollessReply("codex", #"{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}"# + "\n" + #"{"type":"turn.completed"}"#) == "ok"
+          && toollessReply("codex", #"{"type":"item.started","item":{"type":"command_execution"}}"# + "\n"
+                           + #"{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}"# + "\n" + #"{"type":"turn.completed"}"#) == ""
+          && toollessReply("codex", #"{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}"#) == ""
+          && toollessReply("agy", #"{"event":"step_update","step_update":{"step_type":"tool"}}"# + "\n"
+                           + #"{"event":"result","result":{"status":"SUCCESS","response":"ok"}}"#) == ""
+          && toollessReply("claude", "plain") == "plain"
+          && isAuthErrorText("error: authentication failed or timed out")
+          && !isAuthErrorText("fatal: Authentication failed for 'https://github.com/o/r.git/'")
           && parseAgyStreamResult("{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"ok\"}}") == "ok"
           && parseAgyStreamResult("{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"response\":\"no\"}}") == ""
           && effortName("xhigh") == "Extra high" && effortName("low") == "Low"
@@ -766,6 +779,14 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               core.helperChain(.look) == [codex] && core.helperChain(.status) == [codex])
         core.updateUsageCaps(pool("Claude", resets: now + 300))
         check("a full pool of another family leaves the model usable", core.helperChain(.look) == [agy, codex])
+        // agy's Claude and GPT pools come only in `pools` (usage.view), with their family; the meters' `windows` don't show them
+        let claudeOnAgy = ModelFallback(harness: "agy", model: "agy:claude-sonnet-5-5-low", effort: "low")
+        core.modelFallbacks = [claudeOnAgy, codex]
+        core.updateUsageCaps([["id": "agy", "at": now, "windows": [["label": "Gemini", "pct": 10]],
+                               "pools": [["label": "Gemini", "pct": 10], ["label": "5h", "pct": 100, "resets": now + 300, "family": "Claude"]]]])
+        check("a full Antigravity Claude pool, seen only in pools, skips its Claude model and keeps Gemini",
+              core.helperChain(.look) == [agy, codex])
+        core.modelFallbacks = [codex]
         core.updateUsageCaps(pool("Gemini", resets: now - 1))
         check("the model comes back once its pool resets", core.helperChain(.look) == [agy, codex] && core.helperChain(.status) == [agy, codex])
         check("usage pools follow harness_limits' family rules",
@@ -3030,13 +3051,17 @@ func runDesktopAnswerTests(check: (String, Bool) -> Void) {
             app.desktopAnswer("Write a status", chain: chain) { result = $0 }
             return spin(until: { result != nil }) ? statusReply(result ?? "") : nil
         }
-        try install("codex", #"echo '{"line":"Codex"}'"#)
+        func codexSays(_ text: String) -> String {  // codex exec --json's stdout for one reply
+            let message = #"{"type":"item.completed","item":{"type":"agent_message","text":"# + text + "}}"
+            return "echo " + shellQuote(message) + "; echo " + shellQuote(#"{"type":"turn.completed"}"#)
+        }
+        try install("codex", codexSays(#""{\"line\":\"Codex\"}""#))
         try install("agy", #"echo '{"event":"result","result":{"status":"SUCCESS","response":"{\"line\":\"Antigravity\"}"}}'"#)
         check("desktop helpers read each CLI alone", reply([codex]) == "Codex" && reply([agy]) == "Antigravity")
         try install("codex", "echo 'HTTP 429' >&2; exit 1")
         check("desktop helpers retry after a quota error", reply([codex, agy]) == "Antigravity" && app.greenlight.isLocallyCapped("codex"))
         app.greenlight.localLimitUntil = [:]
-        try install("codex", "echo palette")
+        try install("codex", codexSays(#""palette""#))
         try install("agy", #"echo '{"event":"result","result":{"status":"ERROR","error":"Individual quota reached"}}'"#)
         var look: String?
         app.desktopAnswer("Restyle", chain: [agy, codex]) { look = $0 }

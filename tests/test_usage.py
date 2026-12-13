@@ -299,6 +299,13 @@ def test_agy_summary_group_scope_routes_and_stays_off_the_page(provider_home, mo
     a = usage.fetch("agy")
     assert [(w["label"], w["pct"], w["scope"]) for w in a["windows"]] == [("5h", 100.0, "Gemini models")] and a["other"] == []
     assert usage.view(a)["windows"] == [{"label": "5h", "pct": 100.0, "resets": a["windows"][0]["resets"]}]  # the page gets no scope
+    # the app's desktop helpers route on `pools`: the card's windows and agy's `other` (its Claude and GPT pools), each with
+    # its scope's `family` (the provider's description itself stays off the page)
+    b = {"id": "agy", "windows": [{"label": "Gemini", "pct": 10.0, "resets": None}],
+         "other": [{"label": "5h", "pct": 100.0, "resets": 2**32, "scope": "Claude models"}]}
+    assert "other" not in usage.view(b) and usage.view(b)["windows"] == b["windows"]
+    assert usage.view(b)["pools"] == [b["windows"][0], {"label": "5h", "pct": 100.0, "resets": 2**32, "family": "Claude"}]
+    assert usage.view(a)["pools"][0] == {"label": "5h", "pct": 100.0, "resets": a["windows"][0]["resets"], "family": "Gemini"}
     _routing_reads({"agy": a})
     monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
     now = time.time()

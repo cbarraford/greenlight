@@ -633,39 +633,55 @@ def answer(h, out, timed=False):
             return "" if out.lstrip().startswith(("{", "[")) or '"type":' in out else out
         return "" if d.get("is_error") or not isinstance(d.get("result"), str) else d["result"]
     if h == "codex" and timed:
-        return _codex_toolless_answer(out)
+        return "" if took_tool_step(h, out) else _codex_toolless_answer(out)
     if h != "agy":
         return out
-    if timed and any(isinstance(e, dict) and isinstance(e.get("step_update"), dict) and e["step_update"].get("step_type") == "tool"
-                     for e in _json_lines(out)):
+    if timed and took_tool_step(h, out):
         return ""
     result = _agy_result(out) or {}
     return result.get("response", "") if result.get("status") == "SUCCESS" else ""
 
 
-def _json_lines(out):
-    for line in out.splitlines():
-        try:
-            yield json.loads(line)
-        except ValueError:
-            continue
+_MALFORMED = object()  # an event line that isn't a JSON object
+
+
+def _events(out):
+    """JSONL events, split on newlines only: splitlines() also breaks at U+2028 inside a JSON string."""
+    for line in out.split("\n"):
+        if line.strip():
+            try:
+                e = json.loads(line)
+            except ValueError:
+                e = None
+            yield e if isinstance(e, dict) else _MALFORMED
 
 
 _CODEX_TEXT_ITEMS = ("agent_message", "reasoning", "error")  # error: a startup notice (code mode off); a failed turn is turn.failed
 
 
+def took_tool_step(h, out):
+    """Whether a tool-free codex or agy run's events show a tool step. A codex line that isn't an event counts as one:
+    `--json` prints events only, so it can't be read. agy may print plain lines around its stream."""
+    for e in _events(out or ""):
+        if e is _MALFORMED:
+            if h == "codex":
+                return True
+            continue
+        item, step = e.get("item"), e.get("step_update")
+        if h == "codex" and str(e.get("type")).startswith("item.") and (not isinstance(item, dict) or item.get("type") not in _CODEX_TEXT_ITEMS):
+            return True
+        if h == "agy" and isinstance(step, dict) and step.get("step_type") == "tool":
+            return True
+    return False
+
+
 def _codex_toolless_answer(out):
-    """`codex exec --json` events → the final message of a completed turn that took no tool step, else ""."""
+    """`codex exec --json` events → the final message of a completed turn, else "" (took_tool_step checks the items)."""
     text, completed = "", False
-    for e in _json_lines(out):
-        if not isinstance(e, dict):
-            return ""
-        kind, item = e.get("type"), e.get("item")
-        if isinstance(kind, str) and kind.startswith("item."):
-            if not isinstance(item, dict) or item.get("type") not in _CODEX_TEXT_ITEMS:
-                return ""
-            if kind == "item.completed" and item["type"] == "agent_message" and isinstance(item.get("text"), str):
-                text = item["text"]
+    for e in _events(out):
+        kind, item = (e.get("type"), e.get("item")) if e is not _MALFORMED else (None, None)
+        if kind == "item.completed" and isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+            text = item["text"]
         elif kind == "turn.completed":
             completed = True
         elif kind == "turn.failed":  # a top-level "error" can be a retry notice before a completed turn
@@ -840,7 +856,7 @@ def failure_text(h, p, timed=False):
         return f"{p.stderr}\n{d['result']}"
     if h == "codex" and timed:  # --json events: their error messages, each on its own line; the model's prose is no error
         notes = []
-        for line in (p.stdout or "").splitlines():
+        for line in (p.stdout or "").split("\n"):
             try:
                 e = json.loads(line)
             except ValueError:
@@ -942,13 +958,17 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
                 _emit_fallback(h, ordered[idx + 1][0], ordered[idx + 1][1], reason)
                 continue
             return ""
-        # A decision needs a complete Claude turn. An interrupted or structured one is model text, never a provider
-        # error; output that is no result at all still gets the quota and login handling below: a plain "HTTP 429" at
-        # exit 0 holds the provider in a fallback, as it does as the primary.
-        reply = _claude_result(p.stdout) if slot == "decide" and h == "claude" else None
-        if p.returncode == 0 and reply is not None and not reply.get("is_error") and not complete_text_result(reply):
+        # A tool-free run that took a tool step anyway is no answer, and its prose is the model's, never a provider error.
+        if p.returncode == 0 and h in ("codex", "agy") and took_tool_step(h, p.stdout):
             return ""
+        # A decision needs a complete Claude turn. An interrupted or structured one, or any other JSON event (progress),
+        # is model text, never a provider error; output that is no JSON at all still gets the quota and login handling
+        # below: a plain "HTTP 429" at exit 0 holds the provider in a fallback, as it does as the primary.
+        reply = _claude_result(p.stdout) if slot == "decide" and h == "claude" else None
         incomplete = slot == "decide" and h == "claude" and not complete_text_result(reply)
+        if p.returncode == 0 and incomplete and not (reply and reply.get("is_error")) and any(
+                e is not _MALFORMED for e in _events(p.stdout or "")):
+            return ""
         if p.returncode == 0 and not incomplete and (ans := answer(h, p.stdout, timed=True)):
             clear_limit(h, m, started=started)
             return ans

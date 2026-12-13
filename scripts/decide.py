@@ -483,8 +483,9 @@ def _haiku_cli(h, model, api_model, text, schema, qs, keys, c):
         # Never treat login or limit messages quoted in the model's prose as CLI errors.
         try:
             answers = haiku_parse(qs, keys, schema, _claude_answers(d))
-        except RuntimeError:  # a malformed reply (the schema sent back, a field left out): once more, then the next provider
-            if c.get("_asked_again"):
+        except RuntimeError:  # a complete but malformed reply (the schema sent back, a field left out) is asked once more,
+            # on every route (agent_answer too); an interrupted turn isn't. A second bad reply leaves the batch to local.
+            if c.get("_asked_again") or not harness.complete_text_result(d):
                 raise
             return _haiku_cli(h, model, api_model, text, schema, qs, keys, c | {"_asked_again": True})
         harness.clear_limit("claude", api_model, started=started)
@@ -524,9 +525,14 @@ def agent_answer(h, model, text, schema, qs, keys, c, exclude=()):
         d = _reply_json(out)
     except ValueError:
         d = None
-    if not isinstance(d, dict):
-        raise RuntimeError(f"haiku via {h}: reply wasn't JSON")
-    return haiku_parse(qs, keys, schema, d)
+    try:
+        if not isinstance(d, dict):
+            raise RuntimeError(f"haiku via {h}: reply wasn't JSON")
+        return haiku_parse(qs, keys, schema, d)
+    except RuntimeError:  # a malformed reply is asked once more, as claude -p's is (#597), whichever provider answered
+        if not out or c.get("_asked_again"):
+            raise
+        return agent_answer(h, model, text, schema, qs, keys, c | {"_asked_again": True}, exclude)
 
 
 BACKENDS = {"jev": jev, "haiku": haiku}

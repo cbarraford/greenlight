@@ -2204,13 +2204,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             let inv = llmInvocation(prompt, model: pick.model, effort: pick.effort)
             let id = routeModel(pick.model).id ?? (inv.harness == "claude" ? "claude-haiku-5-5" : nil)
             if greenlight.isLocallyCapped(inv.harness, model: id) { attempt(idx + 1); return }
-            let finish: (String) -> String = { inv.harness == "agy" ? parseAgyStreamResult($0) : $0 }
+            let finish: (String) -> String = { toollessReply(inv.harness, $0) }
             let handle: (Int32, String, String, Bool) -> Void = { [weak self] code, rawOut, rawErr, missing in
                 let text = code == 0 ? finish(rawOut) : ""
                 if !text.isEmpty {
                     done(text)
                     return
                 }
+                // a tool-free run that took a tool step: its text is the model's, never a quota or sign-in error
+                if code == 0 && toollessTookTool(inv.harness, rawOut) { done(""); return }
                 let combined = rawErr + "\n" + rawOut
                 let limited = isLimitErrorText(combined)
                 if limited {

@@ -35,7 +35,7 @@ AUTH_ERR_RE = re.compile(
     r"(?:OAuth access token has been revoked|Please run /login|not logged in|"
     r"Run `?(?:codex|claude|agy|gemini|opencode|pi) login`?|login expired|"
     r"API key (?:has expired|is invalid|not valid|expired)|Invalid API key|authentication_error|"
-    r"authentication (?:required|failed))",  # agy signed out: "authentication required", "authentication failed or timed out"
+    r"Error: authentication required\. Run 'agy'|authentication failed or timed out)",  # agy signed out: its exact lines, not git's
     re.I | re.M,
 )
 SPEC_RE = re.compile(r"[A-Za-z0-9_][\w.:/-]{0,79}(?:@[A-Za-z0-9_][\w.-]{0,39})?\Z")

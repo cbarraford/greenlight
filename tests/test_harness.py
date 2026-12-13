@@ -597,6 +597,56 @@ def test_agy_other_windows_cap_claude_models_only(harness_env, gl_home, monkeypa
     assert harness.is_capped("agy", "claude-opus-5-5-high", now=now) is None
 
 
+def test_ask_never_reads_model_prose_or_events_as_provider_errors(harness_env, gl_home, monkeypatch):
+    """A tool-free run discarded for a tool step, and a Claude progress event, hold no provider: only output that is no
+    reply at all gets the quota and sign-in handling."""
+    monkeypatch.setattr(harness, "installed", lambda n: True)
+    tool_step = '{"event":"step_update","step_update":{"step_type":"tool","tool_name":"read_file"}}\n'
+    prose = "I could not read it.\nYou've hit your weekly limit, resets in 3 days\nerror: authentication failed or timed out"
+    outs = {"agy": tool_step + json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": prose}}),
+            "claude": json.dumps({"type": "progress", "message": "HTTP 429 Too Many Requests"}) + "\n"}
+    monkeypatch.setattr(harness.subprocess, "run", lambda cmd, **kw: harness.subprocess.CompletedProcess(cmd, 0, stdout=outs[cmd[0]], stderr=""))
+    assert harness.ask("p", "agy:gemini-4-neon-low", fallbacks=[]) == "" and not harness.is_capped("agy")
+    assert harness.ask("p", "claude-haiku-5-5", fallbacks=[], slot="decide") == "" and not harness.is_capped("claude")
+    outs["claude"] = "HTTP 429 Too Many Requests\n"  # no envelope at all: the CLI's own line
+    assert harness.ask("p", "claude-haiku-5-5", fallbacks=[], slot="decide") == "" and harness.is_capped("claude")
+
+
+def test_codex_events_split_on_newlines_only():
+    """U+2028 inside a JSON string is no line break: splitting there would drop the event and hide what follows it."""
+    item = {"type": "command_execution", "command": "cat x\u2028y"}
+    out = json.dumps({"type": "item.started", "item": item}, ensure_ascii=False) + "\n" + _codex_events("hi")
+    assert "\u2028" in out and harness.took_tool_step("codex", out) and harness.answer("codex", out, timed=True) == ""
+    assert harness.answer("codex", _codex_events("a\u2028b").replace("\\u2028", "\u2028"), timed=True) == "a\u2028b"
+    assert harness.took_tool_step("codex", "not an event\n" + _codex_events("hi")), "codex --json prints events only"
+    assert not harness.took_tool_step("agy", "jetski: a plain line\n" + '{"event":"result","result":{"status":"SUCCESS"}}')
+
+
+def test_desktop_helpers_use_the_same_tool_free_controls():
+    """The app launches codex, agy and claude for its helpers (ModelCatalog.swift toollessControls): the same lists."""
+    import re
+    src = (Path(harness.__file__).parent.parent / "app" / "Sources" / "ModelCatalog.swift").read_text()
+    def swift_list(name):
+        return re.findall(r'"([^"]+)"', re.search(rf"let {name} = \[(.*?)\]", src, re.S)[1])
+    assert tuple(swift_list("codexToolFeatures")) == harness._CODEX_TOOL_FEATURES
+    assert tuple(swift_list("agyTools")) == harness._AGY_TOOLS
+    controls = re.search(r'case "codex":\s*return \[(.*?)\] \+ codexToolFeatures', src, re.S)[1]
+    codex = [a for a in harness.TEXT_CONTROLS["codex"] if a != "--disable" and a not in harness._CODEX_TOOL_FEATURES]
+    assert [raw or plain for raw, plain in re.findall(r'#"(.*?)"#|"([^"]*)"', controls)] == codex  # Swift raw strings, then plain ones
+    agy = json.loads(harness.TEXT_CONTROLS["agy"][2])
+    assert agy == {"toolPermission": "request-review", "allowNonWorkspaceAccess": False,
+                   "permissions": {"allow": [], "deny": [f"{t}(*)" for t in swift_list("agyTools")]}}
+    assert '#"{"permissions":{"deny":["Read","Bash","Write","Edit"]}}"#' in src
+    assert json.loads(harness.TEXT_CONTROLS["claude"][-1]) == {"permissions": {"deny": ["Read", "Bash", "Write", "Edit"]}}
+
+
+def test_auth_pattern_is_agys_sign_in_not_gits():
+    assert harness.fallback_reason("Error: authentication required. Run 'agy' to log in, then retry.") == "auth"
+    assert harness.fallback_reason("error: authentication failed or timed out") == "auth"
+    assert harness.fallback_reason("fatal: Authentication failed for 'https://github.com/o/r.git/'") is None
+    assert harness.fallback_reason("test_login: asserts authentication required for /admin") is None
+
+
 def test_ask_reactive_multi_provider_and_proactive_fallback(harness_env, gl_home, monkeypatch):
     monkeypatch.setattr(harness, "installed", lambda n: n in ("claude", "agy", "codex"))
     seen = []

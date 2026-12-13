@@ -1192,9 +1192,6 @@ assert 'QUESTIONS' in text
 mode = os.environ['MODE']
 with (exe.parent / 'calls').open('a') as f:
     print(mode, name, file=f)
-if mode in ('array', 'prose'):
-    print(('[' if mode == 'array' else 'Interrupted: ') + '{"q0":{"p_yes":0.9},"q1":{"o0":0.1,"o1":0.9},"q2":{"o0":0.2,"o1":0.8}}')
-    sys.exit(0)
 if mode == 'quota' and name == 'claude':
     print(json.dumps({'type':'result','is_error':True,'result':'HTTP 429 Too Many Requests'}))
     sys.exit(0)
@@ -1212,7 +1209,7 @@ if mode == 'null': data['q1']['o1'] = None
 if mode == 'extra_field': data['q0']['explanation'] = 42
 if mode == 'bool': data['q2']['o0'] = True
 cut, tool = mode == 'cut', mode == 'tool'
-body = ('Sure:\\n' if mode == 'ack' else '') + json.dumps(data)
+body = ('Sure:\\n' if mode == 'ack' else '[' if mode == 'array' else 'Interrupted: ' if mode == 'prose' else '') + json.dumps(data)
 if name == 'claude':
     print(json.dumps({'type':'result', 'subtype':'error_max_turns' if cut else 'success', 'result':body}))
 elif name == 'agy':
@@ -1226,7 +1223,6 @@ else:
         print(json.dumps({'type':'item.started','item':{'id':'item_1','type':'command_execution','command':'cat x'}}))
     print(json.dumps({'type':'item.completed','item':{'id':'item_2','type':'agent_message','text':body}}))
     print(json.dumps({'type':'turn.failed','error':{'message':'stream cut'}} if cut else {'type':'turn.completed','usage':{}}))
-    sys.exit(1 if cut else 0)
 """)
         exe.chmod(0o700)
     monkeypatch.setitem(harness.CONFIG, "harnesses", {h: {"bin": str(home / h)} for h in (primary, backup)})
@@ -1248,8 +1244,8 @@ else:
         got = ask(mode)
         assert got["b"]["prob"] == 0.9 and got["c"]["choice"] == "b" and got["s"]["score"] == 0.8, got
     calls = (home / "calls").read_text().splitlines()
-    # claude -p is asked once more after a malformed reply (#597); text that isn't its JSON envelope is no reply to retry
-    again = {m: 2 if primary == "claude" and m not in ("array", "prose") else 1 for m in malformed}
+    # a complete but malformed reply is asked once more (#597) whichever provider gave it; an interrupted or tool-using run isn't
+    again = {m: 1 if m in ("cut", "tool") else 2 for m in malformed}
     assert calls == [f"{mode} {primary}" for mode in malformed for _ in range(again[mode])] + [
         f"valid {primary}", f"{primary} {primary}", f"{primary} {backup}", f"held {backup}",
     ]
