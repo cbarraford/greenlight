@@ -165,6 +165,25 @@ def binary(name):
     return bins.find(name, override=conf(name).get("bin")) or (alt if bins.is_executable(alt) else name)
 
 
+@functools.lru_cache(maxsize=8)
+def _takes_flag(b, flag):
+    """Whether the CLI at `b` lists `flag` in its --help (older builds reject unknown flags)."""
+    try:
+        out = subprocess.run([b, "--help"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return flag in out
+
+
+def system_follows_resume(name):
+    """Whether a resumed session reads the system flag again on every turn. Claude Code records the first turn's
+    system prompt and replays it on --resume unless --system-prompt-snapshot is off; builds without that flag
+    can't refresh it, so Chief resends changed instructions in the message instead."""
+    if not H[name]["system"]:
+        return False
+    return name != "claude" or _takes_flag(binary(name), "--system-prompt-snapshot")
+
+
 def permissions(name):
     """The permission args for a tool-using run of `name`, headless or interactive: its bypass ones when config.json sets
     harnesses.<name>.bypass to exactly true, else its safe ones (None: it has no sandbox)."""
@@ -226,7 +245,9 @@ def argv(name, text, model=None, effort=None, sid=None, system=None, stream=Fals
             text = json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n"
         cmd = [b, "-p", *perms, *(["--input-format", "stream-json"] if images else []),
                *(["--output-format", "stream-json", "--verbose", "--include-partial-messages"] if stream or images else []),
-               *opt("--append-system-prompt", system), *opt("--model", model), *opt("--effort", effort), *opt("--resume", sid),
+               *opt("--append-system-prompt", system),
+               *(["--system-prompt-snapshot", "off"] if system and sid and system_follows_resume(name) else []),  # resumes only: no probe for a fresh call
+               *opt("--model", model), *opt("--effort", effort), *opt("--resume", sid),
                *(["--settings", json.dumps(settings)] if settings and tools else []),
                *(["--allowedTools", *allow] if allow and tools else [])]  # last: it takes every argument after it
     elif name == "codex":

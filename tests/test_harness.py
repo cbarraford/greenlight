@@ -14,6 +14,7 @@ from chat import Norm
 @pytest.fixture()
 def harness_env(gl_home, monkeypatch):
     monkeypatch.setattr(harness, "binary", lambda n: n)
+    monkeypatch.setattr(harness, "_takes_flag", lambda b, flag: True)  # the installed CLI's --help: see test_claude_snapshot_probe
     monkeypatch.setattr(harness.diag, "version", lambda: "deadbeef")
     monkeypatch.setenv("CODEX_HOME", str(gl_home / "codex"))  # no models cache: an effort passes as asked
     return harness.CONFIG.setdefault("harnesses", {})
@@ -21,7 +22,8 @@ def harness_env(gl_home, monkeypatch):
 
 def test_argv_safe_defaults(harness_env):
     assert harness.argv("claude", "hi", model="m", sid="s1", system="SYS")[0] == [
-        "claude", "-p", "--permission-mode", "acceptEdits", "--append-system-prompt", "SYS", "--model", "m", "--resume", "s1",
+        "claude", "-p", "--permission-mode", "acceptEdits", "--append-system-prompt", "SYS", "--system-prompt-snapshot", "off",
+        "--model", "m", "--resume", "s1",
     ]
     cmd, text = harness.argv("codex", "hi", effort="max", system="SYS", stream=True)
     assert cmd == [
@@ -38,6 +40,25 @@ def test_argv_safe_defaults(harness_env):
     ]
     with pytest.raises(ValueError, match="bypass"):
         harness.argv("pi", "hi")
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_claude_snapshot_probe(gl_home, monkeypatch, supported):
+    # Claude Code replays the first turn's system prompt on --resume unless --system-prompt-snapshot is off; a build
+    # whose --help lacks the flag would reject it, so argv drops it and Chief refreshes instructions in the message.
+    fake = gl_home / ("claude-new" if supported else "claude-old")
+    flag = "  --system-prompt-snapshot <on|off>  Record the system prompt once" if supported else "  --model <model>"
+    fake.write_text(f"#!/bin/sh\ncat <<'EOF'\n{flag}\nEOF\n")
+    fake.chmod(0o700)
+    monkeypatch.setattr(harness, "binary", lambda n: str(fake))
+    cmd = harness.argv("claude", "hi", sid="s1", system="SYS")[0]
+    assert ("--system-prompt-snapshot" in cmd) is supported
+    if supported:
+        assert cmd[cmd.index("--system-prompt-snapshot") + 1] == "off"
+    assert harness.system_follows_resume("claude") is supported
+    assert "--system-prompt-snapshot" not in harness.argv("claude", "hi", sid="s1")[0]  # no system prompt, nothing to refresh
+    assert "--system-prompt-snapshot" not in harness.argv("claude", "hi", system="SYS")[0]  # a fresh call reads it anyway
+    assert harness.system_follows_resume("codex") is False
 
 
 def test_argv_bypass_and_interactive(harness_env):

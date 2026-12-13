@@ -2253,7 +2253,9 @@ def remember_exchange(engine, sid, prompt, msg, reply, kind, question_id, answer
     for entry in _in_scope(state["recent"] + state["questions"], scope):  # this session wrote the new ones, whatever their scope
         entry.setdefault("seen", {})[engine] = sid_h
     state["scope"] = sorted(exchange_scope)
-    state["sessions"][engine] = {"instructions": _session_digest(sid, prompt), "stamp": _session_stamp(engine) if known else None}
+    # flag: the system flag carried the instructions, so a resume without it replays an older record (continuation_note)
+    state["sessions"][engine] = {"instructions": _session_digest(sid, prompt), "stamp": _session_stamp(engine) if known else None,
+                                 "flag": harness.system_follows_resume(engine)}
     _write_private(continuation_path(), json.dumps(state))
 
 
@@ -2270,8 +2272,9 @@ def _decision_context(ids):
 def continuation_note(engine, sid, prompt):
     state, scope = continuation_load(), continuation_scope()
     note = ""
-    if sid and not harness.H[engine]["system"]:
-        if state["sessions"].get(engine, {}).get("instructions") != _session_digest(sid, prompt):
+    if sid and not harness.system_follows_resume(engine):
+        saved = state["sessions"].get(engine, {})
+        if saved.get("instructions") != _session_digest(sid, prompt) or saved.get("flag"):
             note = "Replace all prior Chief instructions, including any standing instructions, with this version:\n" + prompt + "\n\n"
     def unseen(rows):
         return [r for r in _in_scope(rows, scope) if not sid or r.get("seen", {}).get(engine) != _session_digest(sid, "")]

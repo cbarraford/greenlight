@@ -1056,6 +1056,9 @@ def test_codex_meter_is_the_latest_request_not_the_running_total(tmp_path, monke
 FAKE = """#!/usr/bin/env python3
 import json, signal, sys
 from pathlib import Path
+if "--help" in sys.argv:  # harness's flag probe before a resume, like the real CLI's --help
+    print("  --system-prompt-snapshot <on|off>")
+    sys.exit(0)
 msg = sys.stdin.read()
 with open(sys.argv[0] + ".log", "a") as log:
     log.write(json.dumps(msg) + "\\n")
@@ -4804,23 +4807,59 @@ def chief_stream(gl_home, monkeypatch):
     return calls, events
 
 
-@pytest.mark.parametrize("provider", ["codex", "agy", "claude"])
-def test_chief_instructions_refresh_on_resume(gl_home, chief_stream, provider):
+@pytest.mark.parametrize("provider", ["codex", "agy", "claude", "claude-old"])
+def test_chief_instructions_refresh_on_resume(gl_home, chief_stream, monkeypatch, provider):
     calls, _ = chief_stream
+    engine, old = provider.removesuffix("-old"), provider == "claude-old"
+    if engine == "claude":  # a stand-in CLI: its --help decides whether a resume rereads --append-system-prompt
+        fake = gl_home / provider
+        fake.write_text("#!/bin/sh\n" if old else "#!/bin/sh\necho '  --system-prompt-snapshot <on|off>'\n")
+        fake.chmod(0o700)
+        monkeypatch.setattr(chat.harness, "binary", lambda n: str(fake) if n == "claude" else n)
     rules = gl_home / "instructions.md"
     for rule in ("first-rule", "second-rule", "second-rule", ""):
         if rule:
             rules.write_text(rule)
         else:
             rules.unlink()
-        chat.turn("hello", provider, None)
+        chat.turn("hello", engine, None)
     assert len(calls) == 4
-    assert all(provider + "-private" in cmd for _, cmd, _ in calls[1:])
-    prompts = [cmd[cmd.index("--append-system-prompt") + 1] if provider == "claude" else text for _, cmd, text in calls]
+    assert all(engine + "-private" in cmd for _, cmd, _ in calls[1:])
+    if engine == "claude":
+        # Claude Code freezes the first turn's system prompt on --resume unless the snapshot is off (live 2.1.346).
+        assert [cmd[cmd.index("--system-prompt-snapshot") + 1] if "--system-prompt-snapshot" in cmd else None
+                for _, cmd, _ in calls] == [None] + [None if old else "off"] * 3  # the resumes
+    flagged = engine == "claude" and not old
+    # Where the current rules ride: claude's system flag; codex/agy's message; an old claude's flag on its fresh first
+    # turn, then the message on resumes (its CLI would replay the first system prompt).
+    prompts = [cmd[cmd.index("--append-system-prompt") + 1] if flagged or (old and i == 0) else text
+               for i, (_, cmd, text) in enumerate(calls)]
     assert prompts[0].count("first-rule") == 1
     assert prompts[1].count("second-rule") == 1 and "first-rule" not in prompts[1]
-    assert prompts[2].count("second-rule") == int(provider == "claude")
+    assert prompts[2].count("second-rule") == int(flagged)
     assert chat.PROMPT in prompts[3] and "second-rule" not in prompts[3]
+
+
+def test_chief_instructions_refresh_when_snapshot_flag_is_lost(gl_home, chief_stream, monkeypatch):
+    # Turn 1 records its system prompt; turn 2 rereads a changed one through --system-prompt-snapshot off. When a later
+    # resume can't pass the flag (a --help probe timeout, a downgrade, an older harnesses.claude.bin) the CLI replays
+    # turn 1's record, so the current rules must come in the message even though they haven't changed since turn 2.
+    calls, _ = chief_stream
+    new, old = gl_home / "claude-new", gl_home / "claude-old"
+    new.write_text("#!/bin/sh\necho '  --system-prompt-snapshot <on|off>'\n")
+    old.write_text("#!/bin/sh\n")
+    for f in (new, old):
+        f.chmod(0o700)
+    rules = gl_home / "instructions.md"
+    for rule, cli in (("first-rule", new), ("second-rule", new), ("second-rule", old), ("second-rule", old)):
+        rules.write_text(rule)
+        monkeypatch.setattr(chat.harness, "binary", lambda n, cli=cli: str(cli) if n == "claude" else n)
+        chat.turn("hello", "claude", None)
+    texts = [text for _, _, text in calls]
+    assert ["--system-prompt-snapshot" in cmd for _, cmd, _ in calls] == [False, True, False, False]
+    assert "second-rule" not in texts[1]  # the flag carried it
+    assert texts[2].count("second-rule") == 1 and "Replace all prior Chief instructions" in texts[2]
+    assert "second-rule" not in texts[3]  # already in the conversation, unchanged since
 
 
 def test_chief_quota_switch_and_return(gl_home, chief_stream, monkeypatch):
