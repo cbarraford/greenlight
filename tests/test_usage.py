@@ -158,7 +158,6 @@ def test_providers_happy_near_and_failures(provider_home, monkeypatch):
 
     monkeypatch.setattr(usage, "_get", _answers({usage.CLAUDE_URL: CLAUDE_NEAR, usage.CODEX_URL: CODEX_5H})[0])
     assert [(w["label"], w["pct"]) for w in usage.fetch("claude")["windows"]] == [("5h", 92.0), ("Week", 100.0)]
-
     assert [(w["label"], w["pct"]) for w in usage.fetch("codex")["windows"]] == [("5h", 81.0), ("Week", 30.0)]
 
     # 429 rate limit backs off 5m and merge() keeps prior windows

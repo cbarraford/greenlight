@@ -962,7 +962,6 @@ def route_order(r, card, first=None, exhausted=(), *, pick=_UNREAD_PICK):
 
 
 def _label(pair):
-
     name = subscriptions.label(pair[0])
     return f"{name}:{pair[1]}" if pair[1] else name
 
@@ -1644,7 +1643,6 @@ def exhausted_of(r):
     agent = r.get("agent") or {}
     a, model = agent.get("type"), agent.get("model")
     try:
-
         name = harness.canonical(a)
         if subscriptions.for_harness(name) != [{"id": "default", "label": "Default"}]:
             return set()
@@ -1663,7 +1661,6 @@ def out_of_quota(capped):
 
 def quota_hold(r, card, exhausted=(), order=None):
     """Why every candidate for this launch is out of quota until a known reset (it waits, asking no one), else None."""
-
     order = subscriptions.expand_order(route_order(r, card, exhausted=exhausted)) if order is None else order
     ready, capped = harness.split_capped(order)
     if not order or ready:
@@ -1676,7 +1673,6 @@ def quota_hold(r, card, exhausted=(), order=None):
 
 def launch_hold(r, card, exhausted=()):
     """Why this launch waits: every candidate out of quota, or over its quota_throttle_pct headroom; else None."""
-
     order = subscriptions.expand_order(route_order(r, card, exhausted=exhausted))
     ready = harness.split_capped(order)[0]  # as dispatch: capped candidates are dropped before the throttle
     return quota_hold(r, card, order=order) or throttle_hold(r, card, order=ready)
@@ -1685,7 +1681,6 @@ def launch_hold(r, card, exhausted=()):
 def throttle_hold(r, card, exhausted=(), order=None):
     """Why every candidate for this launch is over its quota_throttle_pct headroom (it waits), else None."""
     cfg = OPTS.get("quota_throttle_pct")
-
     order = (subscriptions.expand_order(route_order(r, card, exhausted=exhausted)) if order is None else order) if cfg else []
     ready, held_back = guardrails.split_throttled(order, cfg, r["next"].get("step"), did=None)
     if not order or ready:
@@ -3205,7 +3200,6 @@ def _prepare_verified_turn(r, name, key, ref, v):
 
 
 def _record_dispatch_success(r, name, a, key, ref, agent, v, assignment, gate, tryout_failed, supersede_peers):
-
     if gate:
         dispatch_desc = f"fix local gate {gate['failed']['name']} (no verifier)"
     elif tryout_failed:
