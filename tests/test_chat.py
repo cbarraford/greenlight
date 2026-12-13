@@ -5289,6 +5289,102 @@ def test_compact_never_uses_legacy_session_for_named_login(gl_home, monkeypatch)
     assert events[-1]["text"] == "Nothing to compact yet."
 
 
+def test_compact_keeps_the_legacy_session_of_the_login_in_the_default_directory(gl_home, monkeypatch, tmp_path):
+    # listing ~/.claude itself as a login: the pre-subscription session ran there, so Chief keeps it (and Compact finds it)
+    import greenlight
+
+    _isolate_approvals(gl_home, monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    monkeypatch.setattr(chat, "TURN", {})
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"subscriptions": [
+        {"id": "other", "config_dir": "~/.claude-two"}, {"id": "me", "config_dir": "~/.claude"}]}})
+    chat.session("claude", "old-session", subscription="default")
+    os.utime(chat.session_path("claude", "default"), ns=(1_000_000_000, 1_000_000_000))
+    compacted = []
+    monkeypatch.setattr(chat, "emit", lambda **e: pytest.fail(f"nothing to compact: {e}"))
+    monkeypatch.setattr(chat, "turn", lambda *a, **kw: compacted.append(kw))
+    chat.dispatch(["compact", "--model", "claude-haiku-5-5"])
+    assert compacted == [{"compact": True}]
+    assert os.stat(chat.session_path("claude", "me")).st_mtime_ns == 1_000_000_000, "Compact's stamp: the same session"
+    assert chat.session("claude", subscription="me") == "old-session" and chat.session_owner("claude") == "me"
+    assert chat.session("claude", subscription="other") is None
+    assert chat.session("claude", subscription="default") is None, "moved, not copied: Compact can't be undone by a copy"
+    chat.session("claude", "another", subscription="default")
+    with chat.scope_lock():
+        chat.adopt_legacy_login_session_unlocked()  # once only: a session the login already holds is never replaced
+    assert chat.session("claude", subscription="me") == "old-session"
+    with open(os.path.join(chat.DIR, "session_owner_claude"), "w") as fh:
+        fh.write("removed")  # an owner since taken out of Settings names no login: still never over me's own session
+    with chat.scope_lock():
+        chat.adopt_legacy_login_session_unlocked()
+    assert chat.session("claude", subscription="me") == "old-session" and chat.session("claude", subscription="default") == "another"
+
+
+def test_a_live_login_s_conversation_is_never_replaced_by_the_legacy_one(gl_home, monkeypatch, tmp_path):
+    # Chief already runs on another login: listing ~/.claude later must not make the stale pre-subscription session its own
+    import greenlight
+
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    monkeypatch.setattr(chat, "TURN", {})
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"subscriptions": [
+        {"id": "other", "config_dir": "~/.claude-two"}, {"id": "me", "config_dir": "~/.claude"}]}})
+    chat.session("claude", "stale", subscription="default")
+    chat.session("claude", "live", subscription="other")
+    chat._write_private(os.path.join(chat.DIR, "session_owner_claude"), "other")
+    with chat.scope_lock():
+        chat.adopt_legacy_login_session_unlocked()
+    assert chat.session_owner("claude") == "other" and chat.session("claude", subscription="me") is None
+
+
+def test_no_legacy_session_moves_under_a_running_turn(gl_home, monkeypatch, tmp_path):
+    # a turn started before ~/.claude was listed saves its session where it started: moving it under that turn strands it
+    import greenlight
+
+    _isolate_approvals(gl_home, monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    monkeypatch.setattr(chat, "TURN", {})
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"subscriptions": [{"id": "me", "config_dir": "~/.claude"}]}})
+    chat.session("claude", "old-session", subscription="default")
+    os.makedirs(chat.DIR, exist_ok=True)
+    with open(os.path.join(chat.DIR, chat.ACTIVE_TURN), "w") as fh:
+        json.dump({"pid": os.getpid(), "birth": chat.auto.process_start(os.getpid())}, fh)
+    monkeypatch.setattr(chat, "emit", lambda **e: None)
+    monkeypatch.setattr(chat, "turn", lambda *a, **kw: None)
+    chat.dispatch(["compact", "--model", "claude-haiku-5-5"])
+    with chat.scope_lock():
+        assert chat._check_turn_ready_unlocked(os.path.join(chat.DIR, chat.ACTIVE_TURN), None, ())[1] == \
+            "Another message is still running in this chat."
+    assert chat.session("claude", subscription="default") == "old-session" and chat.session_owner("claude") is None
+
+
+def test_another_login_s_session_still_marks_the_window_s_history_unknown(gl_home, monkeypatch):
+    # with no scope on record, any login's resumable session may remember a workspace since removed from the window
+    import greenlight
+
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": {"subscriptions": [
+        {"id": "work", "home": str(gl_home / "cw")}, {"id": "personal", "home": str(gl_home / "cp")}]}})
+    monkeypatch.setattr(chat, "TURN", {"subscription": "personal"})
+    assert chat._history_scope({}) == set()
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"repos": ["octo/app"]}))
+    chat.session("codex", "window-session", subscription="work")  # the scoped window's session: not this chat's
+    monkeypatch.delenv("GREENLIGHT_ONLY")
+    assert chat._history_scope({}) == set()
+    chat.session("codex", "work-session", subscription="work")
+    assert chat._history_scope({}) == {chat.UNKNOWN_SCOPE}
+
+
+def test_chief_resumes_its_legacy_session_on_the_login_in_the_default_directory(gl_home, chief_stream, monkeypatch, tmp_path):
+    import greenlight
+
+    calls, _ = chief_stream
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    monkeypatch.delenv("GREENLIGHT_USAGE", raising=False)
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"claude": {"subscriptions": [{"id": "me", "config_dir": "~/.claude"}]}})
+    chat.session("claude", "old-claude-sid", subscription="default")
+    chat.turn("go on", "claude", None)
+    assert "old-claude-sid" in calls[-1][1], "the first turn after listing ~/.claude resumes the conversation it ran"
+
+
 def test_chief_compact_restarts_the_session_of_the_login_that_ran_it(gl_home, chief_stream, monkeypatch):
     import greenlight
     import harness

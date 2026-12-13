@@ -866,6 +866,20 @@ def session_owner(engine):
     return sub if sub in {entry["id"] for entry in subscriptions.for_harness(engine)} else None
 
 
+def adopt_legacy_login_session_unlocked():
+    """Upgrading to subscriptions, under scope_lock with no turn running: a window's pre-subscription session moves once
+    to the listed login in the CLI's default directory (the one it ran on), which resumes it whenever it runs Chief (and
+    Compact finds it). Any other list leaves it."""
+    for engine in subscriptions.DIRECTORY:
+        with contextlib.suppress(subscriptions.ConfigError):
+            if not (sub := subscriptions.legacy_subscription(engine)) or session_owner(engine):
+                continue
+            old, new = session_path(engine, "default"), session_path(engine, sub)
+            if os.path.exists(old) and not os.path.exists(new):  # moved, never copied: a copy would outlive a Compact
+                os.replace(old, new)  # keeps its mtime: Compact's stamp of the same session
+                _write_private(os.path.join(DIR, f"session_owner_{engine}" + scope_suffix()), sub)
+
+
 def adopt_legacy_scope_unlocked():
     """Upgrading from a hash-keyed scope (#168), under scope_lock so a Clear can't interleave: a scoped window resumes the
     newest of its old sessions (per engine) once. Its old pending questions (an asked file or a delivery marker) are closed
@@ -1910,6 +1924,18 @@ def _approval_login(engine, approve_ids):
     return owner or "default"
 
 
+def _turn_running_unlocked(path=None):
+    """Whether another turn of this chat is still running (caller holds scope_lock)."""
+    try:
+        with open(path or os.path.join(DIR, ACTIVE_TURN)) as af:
+            active = json.load(af)
+        if active.get("birth") and auto.process_start(int(active["pid"])) == active["birth"]:
+            return True
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return bool(pid_matches(pid_record()))
+
+
 def _check_turn_ready_unlocked(path, model, approve_ids):
     """Verify the chat is free to start a turn (caller holds scope_lock); returns (birth, None) or (None, err_text)."""
     if os.path.exists(os.path.join(DIR, RESETTING)):
@@ -1917,15 +1943,9 @@ def _check_turn_ready_unlocked(path, model, approve_ids):
     if (sent_in := os.environ.pop(TURN_GEN, "")) and sent_in != generation_unlocked():  # a Clear came after send started it
         return None, "Cleared before it started."
     adopt_legacy_scope_unlocked()
-    try:
-        with open(path) as af:
-            active = json.load(af)
-        if active.get("birth") and auto.process_start(int(active["pid"])) == active["birth"]:
-            return None, "Another message is still running in this chat."
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    if pid_matches(pid_record()):
+    if _turn_running_unlocked(path):
         return None, "Another message is still running in this chat."
+    adopt_legacy_login_session_unlocked()  # never under a running turn, which saves its session where it started
     if approve_ids:
         engine, selected = harness.route(model)
         try:
@@ -2232,7 +2252,15 @@ def _history_scope(state):
     so a reply can repeat a removed workspace's details. Without a record, an existing session's past is unknown."""
     if "scope" in state:
         return set(state["scope"])
-    return {UNKNOWN_SCOPE} if any(os.path.exists(session_path(e)) for e in harness.H) else set()
+    return {UNKNOWN_SCOPE} if any(os.path.exists(p) for e in harness.H for p in _session_files(e)) else set()
+
+
+def _session_files(engine):
+    """Every login's session file for this engine and window, not only the current turn's (a removed login's too)."""
+    named = re.compile(re.escape(f"session_{engine}.") + "[0-9a-f]+" + re.escape(scope_suffix()) + r"\Z")  # not the other chat's
+    with contextlib.suppress(FileNotFoundError):
+        return [session_path(engine, "default"), *(os.path.join(DIR, f) for f in os.listdir(DIR) if named.match(f))]
+    return []
 
 
 def widen_history_scope():
@@ -3007,6 +3035,8 @@ def dispatch(args):
         apply_only(opt)  # the window's own session, as `send` resumes it; without --only, the every-project one
         with scope_lock():
             adopt_legacy_scope_unlocked()  # a first Compact after upgrading still finds the window's old session
+            if not _turn_running_unlocked():
+                adopt_legacy_login_session_unlocked()
         compact_engine = harness.route(opt("--model"))[0]
         try:
             owner = session_owner(compact_engine)

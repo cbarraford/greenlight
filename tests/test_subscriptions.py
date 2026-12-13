@@ -211,6 +211,12 @@ def test_real_tmux_tabs_you_opened_belong_to_their_login(logins, tmp_path, monke
         record(logins / ".claude", "mc-0a1b2c3d", OLD, 1000)
         assert ab.session_home("mc-0a1b2c3d", "claude") == str(logins / ".claude")
         assert ab.session_home("mc-0a1b2c3d", "codex") == str(logins / ".codex-two")
+        assert live("mc-0a1b2c3d", "✳ Claude Code") == ("work", OLD), "its session ID too, read from Work's directory"
+        assert ab.session_subscription("mc-0a1b2c3d", "claude") is None and ab.session_subscription("mc-0a1b2c3d", "codex") == "personal"
+        with monkeypatch.context() as m:
+            m.setattr(ab, "panes", lambda: [{"session": "mc-0a1b2c3d", "cwd": str(w), "cmd": "sleep", "title": "✳ Claude Code",
+                                             "handle": "%9", "at": 0}])
+            assert [t.get("subscription") for t in ab.terminals([str(w)])] == [None], "a limit there caps no Personal login"
         record(logins / ".claude", "mc-tab4", OLD, 2500)
         assert live("mc-tab4", "✳ Claude Code") == ("work", OLD)
         ab.tmux("set-environment", "-t", "mc-tab4", "CODEX_HOME", "")  # Connect, to Work's
@@ -320,3 +326,141 @@ def test_readers_outlive_a_malformed_list(logins, tmp_path):
         if isinstance(bad, dict):
             assert subscriptions.legacy_subscription("claude") is None
         assert dash.transcript_files(str(w)) == [(f, "claude")], bad
+
+
+@pytest.fixture
+def two_other_logins(logins, monkeypatch):
+    """Two Claude logins, neither in ~/.claude: an unkeyed `claude -p` (decide, bughunt) runs on neither."""
+    (logins / ".claude-three").mkdir()
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {
+        "claude": {"subscriptions": [{"id": "work", "config_dir": "~/.claude-two"}, {"id": "personal", "config_dir": "~/.claude-three"}]}})
+    return logins
+
+
+def test_an_unkeyed_success_clears_no_login_s_cap(two_other_logins):
+    """decide's `claude -p` succeeding under the inherited login proves nothing about Work, which stays capped."""
+    harness.record_limit("claude#work", "You've hit your 5-hour limit")
+    assert harness.is_capped("claude#work") == "cooldown"
+    harness.clear_limit("claude", "claude-haiku-5-5", started=time.time() + 1)
+    assert harness.is_capped("claude#work") == "cooldown"
+    harness.clear_limit("claude")  # a clear on request still clears every login
+    assert harness.is_capped("claude#work") is None
+
+
+def test_an_unkeyed_run_s_own_limit_holds_it_back(two_other_logins):
+    """decide's precheck reads the limit its own run recorded; routing's "every login" answer doesn't take it."""
+    harness.record_limit("claude", "You've hit your 5-hour limit", model="claude-haiku-5-5")
+    assert harness.is_capped("claude", "claude-haiku-5-5", inherited=True) == "cooldown"
+    assert harness.is_capped("claude", "claude-haiku-5-5") is None
+    assert harness.is_capped("claude#work", "claude-haiku-5-5") is None
+    harness.clear_limit("claude", "claude-haiku-5-5", started=time.time() + 1)
+    assert harness.is_capped("claude", "claude-haiku-5-5", inherited=True) is None
+
+
+def test_an_unkeyed_run_is_the_login_in_the_default_directory(logins):
+    """With ~/.claude listed (Work), the unkeyed run is Work: its limit caps Work, its success clears Work, not Personal."""
+    harness.record_limit("claude", "You've hit your 5-hour limit")
+    assert harness.is_capped("claude#work") == "cooldown"
+    assert harness.is_capped("claude", inherited=True) == "cooldown"
+    harness.record_limit("claude#personal", "You've hit your 5-hour limit")
+    harness.clear_limit("claude", started=time.time() + 1)
+    assert harness.is_capped("claude#work") is None
+    assert harness.is_capped("claude#personal") == "cooldown"
+
+
+def test_bughunt_skips_a_harness_whose_own_login_is_capped(two_other_logins, monkeypatch):
+    """bughunt runs `claude` on no listed login: its own run's limit holds it back, though both listed logins are free."""
+    import bughunt
+
+    monkeypatch.setattr(harness, "unavailable", lambda *a, **kw: None)  # installed and signed in
+    monkeypatch.setattr(harness, "installed", lambda *a, **kw: True)
+    assert [e[0] for e in bughunt.agent_candidates(["claude"], "bughunt")] == ["claude"]
+    harness.record_limit("claude", "You've hit your 5-hour limit")
+    assert harness.is_capped("claude") is None, "routing's answer: a listed login is free"
+    assert bughunt.agent_candidates(["claude"], "bughunt") == []
+    assert bughunt._probe_agent_auth("claude") == (False, "capped (cooldown)")
+    harness.clear_limit("claude")
+    for login in ("claude#work", "claude#personal"):  # every listed login out, bughunt's own free: it runs, and doctor agrees
+        harness.record_limit(login, "You've hit your 5-hour limit")
+    assert harness.is_capped("claude") == "cooldown"
+    assert [e[0] for e in bughunt.agent_candidates(["claude"], "bughunt")] == ["claude"]
+    assert bughunt._probe_agent_auth("claude") == (True, "installed+auth")
+
+
+def test_an_unkeyed_run_is_the_login_whose_directory_it_inherits(logins, monkeypatch):
+    """A worker on Personal runs the push gate: decide's `claude -p` inherits Personal's directory, so its limit and its
+    success are Personal's, never Work's (the CLI's default directory)."""
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(logins / ".claude-two"))
+    harness.record_limit("claude#work", "You've hit your 5-hour limit")
+    harness.clear_limit("claude", started=time.time() + 1)
+    assert harness.is_capped("claude#work") == "cooldown"
+    harness.record_limit("claude", "You've hit your 5-hour limit")
+    assert harness.is_capped("claude#personal") == "cooldown" and harness.is_capped("claude", inherited=True) == "cooldown"
+    harness.clear_limit("claude", started=time.time() + 1)
+    assert harness.is_capped("claude#personal") is None and harness.is_capped("claude#work") == "cooldown"
+
+
+def test_a_clear_on_request_lifts_an_unkeyed_run_s_own_limit(two_other_logins):
+    harness.record_limit("claude", "You've hit your 5-hour limit")
+    harness.record_limit("claude#work", "You've hit your 5-hour limit")
+    harness.clear_limit("claude")
+    assert harness.is_capped("claude", inherited=True) is None and harness.is_capped("claude#work") is None
+
+
+def test_bughunt_moves_past_its_own_capped_login_mid_run(two_other_logins, monkeypatch):
+    """A limit on bughunt's own `claude` run skips that harness's other models too, though both listed logins are free."""
+    import bughunt
+
+    ran = []
+    monkeypatch.setattr(harness, "unavailable", lambda *a, **kw: None)
+    monkeypatch.setattr(bughunt, "agent_candidates", lambda *a, **kw: [("claude", "claude-opus-5-5", None),
+                                                                       ("claude", "claude-sonnet-5-5", None), ("codex", None, None)])
+    monkeypatch.setattr(harness, "argv", lambda eng, p, **kw: ([eng, "-"], p))
+    monkeypatch.setattr(harness, "trust", lambda *a, **kw: [])
+
+    def run(cmd, **kw):
+        if cmd[0] == "git":  # bughunt's own checks of the worktree
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        ran.append(cmd[0])
+        out = "You've hit your 5-hour limit" if cmd[0] == "claude" else "fixed by codex"
+        return subprocess.CompletedProcess(cmd, int(cmd[0] == "claude"), stdout=out, stderr="")
+
+    monkeypatch.setattr(bughunt.subprocess, "run", run)
+    out, rc, eng = bughunt.run_agent_with_fallback("fix bug", cwd=two_other_logins, agents=["claude", "codex"])
+    assert (rc, eng, ran) == (0, "codex", ["claude", "codex"])
+
+
+def test_an_ade_s_name_for_a_harness_routes_through_its_logins(logins):
+    """Orca's `claude-code` in `agents` is Claude: each of its logins is tried, not a plain launch of the first."""
+    assert subscriptions.expand_order([("claude-code", None), ("agy", "m")]) == [
+        ("claude#work", None), ("claude#personal", None), ("agy", "m")]
+    assert subscriptions.expand_order([("claude", None), ("claude-code", None)]) == [("claude#work", None), ("claude#personal", None)]
+    greenlight.CONFIG["harnesses"] = {}
+    assert subscriptions.expand_order([("claude-code", None)]) == [("claude-code", None)], "no logins listed: as routed"
+
+
+def test_bughunt_reports_its_own_login_s_cap_as_a_candidate_skip(two_other_logins, monkeypatch):
+    import bughunt
+
+    events = []
+    monkeypatch.setattr(bughunt.diag, "event", lambda kind, **kw: events.append((kind, kw)))
+    monkeypatch.setattr(harness, "unavailable", lambda *a, **kw: None)
+    harness.record_limit("claude", "You've hit your 5-hour limit")
+    assert bughunt.agent_candidates(["claude"], "bughunt") == []
+    assert ("candidate_skip", {"harness": "claude", "reason": "cooldown"}) in events
+
+
+def test_bughunt_records_the_fallback_past_its_own_capped_login(two_other_logins, monkeypatch):
+    import bughunt
+
+    fell = []
+    monkeypatch.setattr(harness, "unavailable", lambda *a, **kw: None)
+    monkeypatch.setattr(harness, "emit_fallback", lambda *a: fell.append(a))
+    monkeypatch.setattr(harness, "_emit_fallback", lambda *a: fell.append(a))  # eligible()'s own
+    harness.record_limit("claude", "You've hit your 5-hour limit")
+    assert [e[0] for e in bughunt.agent_candidates(["claude", "codex"], "bughunt", record=True)] == ["codex"]
+    assert fell == [("claude", "codex", None, "cooldown")]
+    monkeypatch.setattr(harness, "unavailable", lambda name, *a, **kw: "auth" if name == "codex" else None)
+    fell.clear()
+    assert [e[0] for e in bughunt.agent_candidates(["claude", "codex", "agy"], "bughunt", record=True)] == ["agy"]
+    assert fell == [("claude", "agy", None, "cooldown")], "one event, from the first choice"

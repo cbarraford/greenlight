@@ -107,8 +107,16 @@ def transcripts(name):
 
 
 def expand_order(order):
-    """Try each subscription of a routed harness before the next harness."""
-    return [(key(name, sub["id"]), model) for name, model in order for sub in for_harness(name)]
+    """Try each subscription of a routed harness before the next harness. An ADE's name for it (claude-code) is that
+    harness's logins too; with none listed it stays as routed."""
+    import harness  # noqa: PLC0415 - it imports this module
+
+    out = []
+    for name, model in order:
+        canon = harness.canonical(name)
+        subs = for_harness(canon)
+        out += [(name, model)] if subs == [{"id": "default", "label": "Default"}] else [(key(canon, s["id"]), model) for s in subs]
+    return list(dict.fromkeys(out))  # claude-code beside claude: each login once
 
 
 def label(keyed):

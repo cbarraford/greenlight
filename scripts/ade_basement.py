@@ -1291,18 +1291,29 @@ def _claude_records(root):
                 yield at, s, sid
 
 
-def session_subscription(session, *, strict=False):
-    """The credential profile a live tmux session was launched with, if any."""
-    if not isinstance(session, str) or not LAUNCHED_RE.fullmatch(session):
-        return None
+def _session_var(session, var, strict):
+    """A tmux session's own environment variable: None when unset (or, unless strict, when tmux didn't answer)."""
     try:
-        line = tmux("show-environment", "-t", session, "GREENLIGHT_SUBSCRIPTION").strip()
+        line = tmux("show-environment", "-t", session, var).strip()
     except (RuntimeError, subprocess.TimeoutExpired) as exc:
-        if strict and "unknown variable: GREENLIGHT_SUBSCRIPTION" not in str(exc):
+        if strict and f"unknown variable: {var}" not in str(exc):
             raise
         return None
-    value = line.removeprefix("GREENLIGHT_SUBSCRIPTION=") if line.startswith("GREENLIGHT_SUBSCRIPTION=") else ""
-    return value if subscriptions.ID_RE.fullmatch(value) else None
+    return line.removeprefix(f"{var}=") if line.startswith(f"{var}=") else None
+
+
+def session_subscription(session, name=None, *, strict=False):
+    """The credential profile a live tmux session was launched with, if any. With `name`, only for that harness: the
+    marker names none, so it counts only where the session holds that harness's own directory variable (as session_home)."""
+    if not isinstance(session, str) or not LAUNCHED_RE.fullmatch(session):
+        return None
+    value = _session_var(session, "GREENLIGHT_SUBSCRIPTION", strict) or ""
+    if not subscriptions.ID_RE.fullmatch(value):
+        return None
+    if name is not None and (name not in subscriptions.DIRECTORY
+                             or _session_var(session, subscriptions.DIRECTORY[name][1], strict) is None):
+        return None
+    return value
 
 
 def session_home(session, name):
@@ -1341,7 +1352,7 @@ def _live(ps, pm, recs):
             continue
         try:
             subscriptions.for_harness(kind)  # a broken list says nothing of whose login this is: raises, so _note_live keeps its record
-            sub = session_subscription(s, strict=True)
+            sub = session_subscription(s, kind, strict=True)
             if not sub and (home := session_home(s, kind)):
                 sub = subscriptions.legacy_subscription(kind, home)
         except (RuntimeError, subprocess.TimeoutExpired):
@@ -1502,12 +1513,12 @@ def terminals(paths=None, *, worktree=None):
             continue
         kind = _pane_kind(p, owner, recs, now_ms)
         session = p.get("session") or ""
-        if session not in subs:
-            subs[session] = session_subscription(session) if LAUNCHED_RE.fullmatch(session) else None
+        if (session, kind) not in subs:
+            subs[session, kind] = session_subscription(session, kind) if LAUNCHED_RE.fullmatch(session) and kind else None
         out.append({"handle": p["handle"], "title": p["title"], "lastOutputAt": int(p["at"] or 0) * 1000,
                     "agentIdentity": kind, "worktreeId": owner, "tabId": "basement",
                     "leafId": p["handle"], "session": p.get("session"),
-                    **({"subscription": subs[session]} if subs[session] else {})})
+                    **({"subscription": sub} if (sub := subs[session, kind]) else {})})
     return out
 
 

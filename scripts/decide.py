@@ -444,7 +444,7 @@ def _haiku_cli(h, model, api_model, text, schema, qs, keys, c):
     import harness  # noqa: PLC0415
     if c.get("_deadline") is not None and c["_deadline"] < 2.0:
         raise RuntimeError("haiku via claude -p: deadline too short for CLI startup")
-    if h != "claude" or harness.is_capped("claude", api_model):
+    if h != "claude" or harness.is_capped("claude", api_model, inherited=True):
         return agent_answer(h, api_model if h == "claude" else model, text, schema, qs, keys, c)
     # --json-schema registers StructuredOutput even with --tools "".
     cmd, prompt = harness.argv("claude", _json_prompt(text, schema), model=api_model, tools=False, system=HAIKU_SYSTEM)

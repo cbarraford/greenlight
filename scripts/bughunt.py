@@ -2209,10 +2209,33 @@ def agent_candidates(
     if slot == "review" and author:
         # The patch author's harness is last even if review fallbacks list one of its models.
         chain.sort(key=lambda entry: entry[0] == author)
-    eligible, skips = harness.eligible(chain, record=record)
+    if _logins_listed(chain):  # quota by bughunt's own login: local checks only in eligible()
+        ready, held = _own_login_free(chain)
+        eligible, skips = harness.eligible(ready, quota_checked=True, record=record and chain[0] not in held)
+        if record and eligible and (why := held.get(chain[0])):  # as eligible() reports a skipped first choice
+            harness.emit_fallback(harness.canonical(chain[0][0]), harness.canonical(eligible[0][0]), eligible[0][1], why)
+        skips = [f"{h}:{m} ({why})" if m else f"{h} ({why})" for (h, m, _), why in held.items()] + skips
+    else:
+        eligible, skips = harness.eligible(chain, record=record)
     for reason in skips:
         print(f"Skipping {reason}", file=sys.stderr)
     return eligible
+
+
+def _logins_listed(entries):
+    """Whether any candidate's harness has subscriptions listed. bughunt runs each CLI with no subscription environment,
+    so for those its quota is its own (inherited) login's, not routing's "is any listed login free"."""
+    import subscriptions  # noqa: PLC0415 - beside harness, which agent_candidates' guard found
+
+    return any(subscriptions.for_harness(harness.canonical(e[0])) != [{"id": "default", "label": "Default"}] for e in entries)
+
+
+def _own_login_free(entries):
+    """(entries, {held entry: reason}): the candidates whose own (inherited) login no known limit holds."""
+    held = {entry: why for entry in entries if (why := harness.is_capped(entry[0], entry[1], inherited=True))}
+    for (h, _, _), why in held.items():  # as eligible() reports its own skips
+        diag.event("candidate_skip", harness=base if (base := harness.canonical(h)) in harness.H else "unknown", reason=why)
+    return [e for e in entries if e not in held], held
 
 
 def _agent_fallback_why(out: str, rc: int) -> str | None:
@@ -2305,7 +2328,8 @@ def run_agent_with_fallback(
         why = _agent_fallback_why(last_out, last_rc)
         if why == "rate_limit" and hasattr(harness, "record_limit"):
             harness.record_limit(eng, last_out, model=model)
-            candidates[idx + 1:], _ = harness.order_by_availability(candidates[idx + 1:])
+            rest = candidates[idx + 1:]
+            candidates[idx + 1:], _ = _own_login_free(rest) if _logins_listed(rest) else harness.order_by_availability(rest)
         if why and idx + 1 < len(candidates):
             if hasattr(harness, "emit_fallback"):
                 harness.emit_fallback(eng, candidates[idx + 1][0], candidates[idx + 1][1], why)
@@ -4303,7 +4327,7 @@ def _probe_agent_auth(eng: str) -> tuple[bool, str]:
     if harness is None:
         return False, "not installed"
     eng = harness.canonical(eng)
-    if capped := harness.is_capped(eng):
+    if capped := harness.is_capped(eng, inherited=True):
         if not harness.installed(eng):
             return False, "not installed"
         # A model-specific hold need not prevent the nightly builder from running.

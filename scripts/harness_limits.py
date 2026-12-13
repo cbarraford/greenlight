@@ -239,10 +239,22 @@ def _model_key(name: str, model: str | None) -> str:
     return f"{name}:{model.lower()}" if model else f"{name}:@default"
 
 
-def is_capped(name: str, model: str | None = None, now: float | None = None) -> str | None:
-    """Return 'cooldown' or 'usage_cap' if provider `name` is currently known to be capped, else None."""
+def _unkeyed(name: str) -> str:
+    """The limit key of a run with no subscription environment applied (decide's and bughunt's own CLI calls): the
+    listed login in the directory it inherits (a worker's own login, else the CLI's default), else the bare name."""
+    if "#" in name or subscriptions.for_harness(name) == [{"id": "default", "label": "Default"}]:
+        return name
+    sub = subscriptions.legacy_subscription(name, os.environ.get(subscriptions.DIRECTORY[name][1]) or None)
+    return subscriptions.key(name, sub) if sub else name
+
+
+def is_capped(name: str, model: str | None = None, now: float | None = None, *, inherited: bool = False) -> str | None:
+    """Return 'cooldown' or 'usage_cap' if provider `name` is currently known to be capped, else None. A bare name with
+    subscriptions configured means every login is capped; `inherited` asks instead about a run that applies none."""
     t = time.time() if now is None else now
-    if "#" not in name and (subs := subscriptions.for_harness(name)) != [{"id": "default", "label": "Default"}]:
+    if inherited:
+        name = _unkeyed(name)
+    elif "#" not in name and (subs := subscriptions.for_harness(name)) != [{"id": "default", "label": "Default"}]:
         reasons = [is_capped(subscriptions.key(name, sub["id"]), model, t) for sub in subs]
         return ("cooldown" if "cooldown" in reasons else "usage_cap") if all(reasons) else None
     model = effective_model(name, model)
@@ -346,6 +358,7 @@ def record_limit(name: str, text: str = "", model: str | None = None, now: float
     usage.json's, capped at an hour, which never shortens a limit still holding. The screens and backoff step
     note_screen_limit keeps stay."""
     t = time.time() if now is None else now
+    name = _unkeyed(name)
     model = effective_model(name, model)
     tail = limit_tail(text).partition("\n")[0]
     key = _model_key(name, model) if MODEL_LIMIT_RE.search(tail) else name
@@ -439,11 +452,14 @@ def until_text(until: float) -> str:
 
 
 def clear_limit(name: str, model: str | None = None, *, started: float | None = None) -> None:
-    """Clear a harness on request, or the successful call's applicable limits from before it started."""
-    if "#" not in name and (subs := subscriptions.for_harness(name)) != [{"id": "default", "label": "Default"}]:
+    """Clear a harness on request (a bare name: each of its logins and an unkeyed run's own record), or the successful
+    call's applicable limits from before it started. A success proves only the login it ran on: a bare name's is the
+    unkeyed run's (`_unkeyed`)."""
+    if started is not None:
+        name = _unkeyed(name)
+    elif "#" not in name and (subs := subscriptions.for_harness(name)) != [{"id": "default", "label": "Default"}]:
         for sub in subs:
             clear_limit(subscriptions.key(name, sub["id"]), model, started=started)
-        return
     all_models = model is None and started is None
     keys = _limit_keys(name, model)
     if not all_models and not keys.intersection(_load_limits()):
