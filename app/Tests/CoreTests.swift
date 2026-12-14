@@ -3183,8 +3183,13 @@ func runDesktopAnswerTests(check: (String, Bool) -> Void) {
         var abortCode: Int32 = -1
         askHostCLI("kill -TERM $$", stdin: "", on: "devbox") { code, _, _ in abortCode = code }
         let hostTmpClean = (try? FileManager.default.contentsOfDirectory(atPath: hostTmp.path))?.isEmpty == true
-        check("a dev copy's host CLI run cleans its temp files on normal exit and SIGTERM",
+        check("a dev copy's host CLI run cleans its temp files on normal exit and on a SIGTERM to its shell",
               sawTmp.code == 0 && statusReply(toollessReply("codex", sawTmp.out)) == "Tmp" && abortCode == 143 && hostTmpClean)
+        // a mark line that never got written (printf failed on a still-open stdout): its stderr stays out of the reply
+        try "#!/bin/sh\nset -eC\nprintf() { return 1; }\neval \"$2\"\n".write(to: fakeShell, atomically: true, encoding: .utf8)
+        let noMark = try hostRun("echo 'Reading prompt from stdin...' >&2; " + codexSays(#""{\"line\":\"NoMark\"}""#))
+        check("a dev copy's host CLI run drops stderr when its mark line fails",
+              noMark.code == 0 && statusReply(toollessReply("codex", noMark.out)) == "NoMark" && !noMark.out.contains("Reading prompt") && noMark.err.isEmpty)
         // also exercise zsh -f (macOS default login shell) under errexit + noclobber and SIGTERM cleanup
         try "#!/bin/zsh -f\nset -eC\neval \"$2\"\n".write(to: fakeShell, atomically: true, encoding: .utf8)
         let zshQuota = try hostRun("echo 'HTTP 429 Too Many Requests' >&2; exit 1")
