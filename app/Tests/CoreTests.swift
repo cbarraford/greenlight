@@ -1127,6 +1127,59 @@ func runInboxUnitTests(_ c: Core, check: (String, Bool) -> Void) {
           c.seen(mac) == 8 && c.seen() == seenServer + 2 && left.count == 1 && left[0].host == mac && left[0].text == "mac-ws: stuck?")
     c.ping(#"{"resolve": "@stuck"}"#, from: mac)
     check("inbox: its own resolve closes its ping", c.waiting.allSatisfy { $0.key != "@stuck" })
+
+    // Delivery policy (issue #636): banner vs desk vs board, quiet on top, AutonomyReport decode, Settings search
+    c.questions = []; c.unread = 0; c.lastBanner = nil
+    let prevQuiet = ud.bool(forKey: "quiet"); defer { ud.set(prevQuiet, forKey: "quiet") }
+    ud.set(false, forKey: "quiet")
+    // 1. banner (and omitted delivery -> banner): raises banner, in waiting/decisions/asked, bumps unread
+    c.ping(#"{"text": "ws-b: watch check?\nOptions: Yes | No", "key": "ws-b", "ws": ["ws-b"], "delivery": "banner"}"#)
+    check("delivery: banner raises notification, waits in queue, bumps unread",
+          c.lastBanner?["text"] as? String == "ws-b: watch check?" && c.waiting.count == 1 && c.unread == 1
+          && ((c.decisions["pings"] as? [[String: Any]])?.count == 1)
+          && (c.asked.first?["delivery"] as? String == "banner"))
+    // 2. desk: no banner, still in waiting, decisions, asked, glance count, and bumps unread
+    c.lastBanner = nil
+    c.ping(#"{"text": "ws-d: review verdict?\nOptions: Approve | Hold", "key": "ws-d", "ws": ["ws-d"], "delivery": "desk"}"#)
+    let dqPingsAfterDesk = (c.decisions["pings"] as? [[String: Any]]) ?? []
+    check("delivery: desk skips banner but stays in waiting, Decision Queue, asked and unread",
+          c.lastBanner == nil && c.waiting.count == 2 && c.unread == 2
+          && dqPingsAfterDesk.contains { ($0["text"] as? String) == "ws-d: review verdict?" && ($0["delivery"] as? String) == "desk" }
+          && c.asked.contains { ($0["text"] as? String) == "ws-d: review verdict?" && ($0["delivery"] as? String) == "desk" })
+    // 3. board: no banner, NOT in waiting or Decision Queue or unread, STILL in openQuestions & asked (workspace card/hex only)
+    c.lastBanner = nil
+    c.ping(#"{"text": "ws-o: board note\nOptions: OK | Ignore", "key": "ws-o", "ws": ["ws-o"], "delivery": "board"}"#)
+    let dqPingsAfterBoard = (c.decisions["pings"] as? [[String: Any]]) ?? []
+    check("delivery: board skips banner, waiting, Decision Queue and unread, but stays on workspace card (asked/openQuestions)",
+          c.lastBanner == nil && c.waiting.count == 2 && c.unread == 2
+          && !dqPingsAfterBoard.contains { ($0["text"] as? String) == "ws-o: board note" }
+          && c.openQuestions.contains { $0.text == "ws-o: board note" && $0.deliveryPolicy == "board" }
+          && c.asked.contains { ($0["text"] as? String) == "ws-o: board note" && ($0["delivery"] as? String) == "board" })
+    // Clear all in inbox clears banner+desk but leaves board-only workspace card ping untouched
+    c.clearInbox()
+    check("delivery: clearInbox leaves board-only ping open on workspace card",
+          c.waiting.isEmpty && c.openQuestions.count == 1 && c.openQuestions[0].text == "ws-o: board note")
+    c.ping(#"{"resolve": "ws-o", "why": "done"}"#)
+    check("delivery: resolve closes board-only ping", c.openQuestions.isEmpty && c.asked.isEmpty)
+    // 4. unknown delivery value defaults to banner; quiet silences banner on top
+    c.lastBanner = nil
+    c.ping(#"{"text": "ws-u: unknown policy?", "key": "ws-u", "delivery": "future-mode"}"#)
+    check("delivery: unknown policy defaults to banner",
+          c.lastBanner?["text"] as? String == "ws-u: unknown policy?" && c.waiting.last?.deliveryPolicy == "banner")
+    c.lastBanner = nil; ud.set(true, forKey: "quiet")
+    c.ping(#"{"text": "ws-q: silenced by quiet?", "key": "ws-q", "delivery": "banner"}"#)
+    check("delivery: Quiet suppresses banner on top of banner policy",
+          c.lastBanner == nil && c.waiting.contains { $0.text == "ws-q: silenced by quiet?" })
+    ud.set(false, forKey: "quiet")
+    // 5. AutonomyReport decodes both with and without delivery (older host compatibility), and Settings search matches "notifications"
+    let withDelivery = try? JSONDecoder().decode(AutonomyReport.self, from: Data(#"{"auto":[],"gate":0.35,"kinds":[],"candidates":[],"recent":[],"delivery":[{"kind":"review-verdict","policy":"desk","default":"desk"}]}"#.utf8))
+    let withoutDelivery = try? JSONDecoder().decode(AutonomyReport.self, from: Data(#"{"auto":[],"gate":0.35,"kinds":[],"candidates":[],"recent":[]}"#.utf8))
+    check("delivery: AutonomyReport decodes delivery list and stays backward-compatible without it",
+          withDelivery?.delivery?.first == AutonomyReport.Delivery(kind: "review-verdict", policy: "desk", defaultPolicy: "desk")
+          && withoutDelivery != nil && withoutDelivery?.delivery == nil)
+    check("delivery: Settings search for notifications finds Autonomy",
+          SettingsView.matches(SettingsView.gl, query: "notifications").contains { $0.0 == "Autonomy" })
+
     c.name = "  Jarvis "; c.doneNaming()
     check("core: rename trims and persists", c.name == "Jarvis" && !c.editingName && ud.string(forKey: "name") == "Jarvis")
     c.name = " "; c.doneNaming()
@@ -1246,14 +1299,14 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.setAutonomy(["--gate", "0.4"])
     mainC.undoAuto(qAuto)
     var gateHeld: Bool?
-    mainC.gate("watch", text: "ping?") { gateHeld = !$0 }
-    responder = { _, _, _ in ([#"{"ok": true}"#], 0) }
-    var gateAllowed: Bool?
-    mainC.gate("watch", text: "ping?") { gateAllowed = $0 }
+    mainC.gate("watch", text: "ping?") { ok, _ in gateHeld = !ok }
+    responder = { _, _, _ in ([#"{"ok": true, "delivery": "desk"}"#], 0) }
+    var gateAllowed: Bool?, gateDelivery: String?
+    mainC.gate("watch", text: "ping?") { ok, delivery in gateAllowed = ok; gateDelivery = delivery }
     check("core: autonomy load/set/undoAudit and gate held/allowed work cleanly",
           mainC.autonomy?.gate == 0.4 && mainC.questions.first?.auto == nil
           && mainC.questions.first?.answer?.hasPrefix("Reconsidering:") == true
-          && gateHeld == true && gateAllowed == true)
+          && gateHeld == true && gateAllowed == true && gateDelivery == "desk")
     var qOther = qAuto; qOther.id = UUID(); qOther.auto = "aud-2"; qOther.host = isLocalHost(host) ? "other-host" : "local"
     mainC.questions = [qOther]
     let undoFrom = sshLog.count

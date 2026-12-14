@@ -96,7 +96,7 @@ extension App {
         // An answer from a lifted workspace's page: the same as answering that question in the bell.
         if cmd == "answerPing", let id = b["id"] as? String, let text = b["text"] as? String,
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            if let q = greenlight.waiting.first(where: { $0.id.uuidString == id }) { b["dismiss"] as? Bool == true ? greenlight.answer(q, "(dismissed)", send: false) : greenlight.answer(q, text) }
+            if let q = greenlight.openQuestions.first(where: { $0.id.uuidString == id }) { b["dismiss"] as? Bool == true ? greenlight.answer(q, "(dismissed)", send: false) : greenlight.answer(q, text) }
             pushedBell = ""; pushedDecisions = ""; tick()  // re-push even when it was already answered elsewhere, so the page drops its "Sending…"
         }
         if cmd == "toggleChat" { toggleChat(in: l) }  // the window's own chat

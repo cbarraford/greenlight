@@ -370,6 +370,62 @@ test("Enter on Close/footer buttons activates them instead of picking option 1; 
   await page.evaluate(() => { ui.out = null });
 });
 
+test("delivery policy: Decision Queue lists banner and desk pings and drops board pings; board still shows on workspace card", async page => {
+  await page.evaluate(() => {
+    window.mc.update({ts: 10, scanned: 10, pucks: [
+      {name: "ws-desk", path: "/w/ws-desk", project: "acme/widgets", goal: "Desk work", state: "quiet", why: "", progress: 0, steps: [], step_index: 0,
+        step: "merge", owner: "me", hidden: false, action: "", changed: null, agent: {state: "idle", type: "claude", last: "", since: 1700000000000, task: "", tool: "", input: ""},
+        mr: null, branch: "b-desk", puck: null, sig: "ws-desk", built: true},
+      {name: "ws-board", path: "/w/ws-board", project: "acme/widgets", goal: "Board work", state: "quiet", why: "", progress: 0, steps: [], step_index: 0,
+        step: "review", owner: "me", hidden: false, action: "", changed: null, agent: {state: "idle", type: "claude", last: "", since: 1700000000000, task: "", tool: "", input: ""},
+        mr: null, branch: "b-board", puck: null, sig: "ws-board", built: true},
+    ]});
+    window.mc.bell(2, false, [
+      {id: "p-banner", text: "Watch: check prod?", options: ["Check", "Skip"], ts: 10, ws: ["ws-desk"], delivery: "banner"},
+      {id: "p-desk", text: "Review verdict ready", options: ["Approve", "Hold"], ts: 20, ws: ["ws-desk"], delivery: "desk"},
+      {id: "p-board", text: "Board-only note on ws-board", options: ["Got it", "Ignore"], ts: 30, ws: ["ws-board"], delivery: "board"},
+    ]);
+    window.mc.decisions({busy: false, claude: true, approvals: [], pings: [
+      {id: "p-banner", text: "Watch: check prod?", options: ["Check", "Skip"], ts: 10, ws: ["ws-desk"], ping: true, delivery: "banner"},
+      {id: "p-desk", text: "Review verdict ready", options: ["Approve", "Hold"], ts: 20, ws: ["ws-desk"], ping: true, delivery: "desk"},
+      {id: "p-legacy", text: "Legacy ping without delivery field", options: ["OK"], ts: 25, ws: [], ping: true},
+      {id: "p-board", text: "Board-only note on ws-board", options: ["Got it", "Ignore"], ts: 30, ws: ["ws-board"], ping: true, delivery: "board"},
+    ]});
+  });
+  assert.equal(await page.textContent(".dqbtn .badge"), "3", "badge counts banner, desk, and legacy pings — never board");
+  await open(page);
+  assert.deepEqual((await rows(page)).map(r => r.key), ["q:p-banner", "q:p-desk", "q:p-legacy"],
+    "Decision Queue lists banner, desk, and omitted-delivery pings and drops board");
+  // Navigate to the desk ping and answer it with a real key press
+  await page.keyboard.press("j");
+  assert.equal((await sel(page)).key, "q:p-desk");
+  await page.keyboard.press("1");
+  assert.deepEqual((await posts(page, "answerPing")).map(m => [m.id, m.text]), [["p-desk", "Approve"]]);
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$("#dq"), null);
+
+  // Even when mc.decisions is null (older app fallback to ui.bell.asked), desk stays and board stays out of Decision Queue
+  await page.evaluate(() => {
+    window.mc.decisions(null);
+    window.mc.bell(2, false, [
+      {id: "p-banner", text: "Watch: check prod?", options: ["Check", "Skip"], ts: 10, ws: ["ws-desk"], delivery: "banner"},
+      {id: "p-desk-2", text: "Second desk verdict", options: ["Approve", "Hold"], ts: 22, ws: ["ws-desk"], delivery: "desk"},
+      {id: "p-board", text: "Board-only note on ws-board", options: ["Got it", "Ignore"], ts: 30, ws: ["ws-board"], delivery: "board"},
+    ]);
+  });
+  assert.equal(await page.textContent(".dqbtn .badge"), "2", "fallback badge counts banner + desk and excludes board");
+  await page.click(".dqbtn");
+  assert.deepEqual((await rows(page)).map(r => r.key), ["q:p-banner", "q:p-desk-2"], "fallback Decision Queue keeps desk and drops board");
+  await page.keyboard.press("Escape");
+
+  // Meanwhile the board ping is still rendered on ws-board's workspace card and answerable there
+  await page.click(".cell[data-name='ws-board']");
+  await page.waitForSelector(".abox .aq");
+  assert.match(await page.textContent(".abox .aq"), /Board-only note on ws-board/);
+  await page.click(".abox .pchips button:first-child");
+  assert.deepEqual((await posts(page, "answerPing")).slice(-1).map(m => [m.id, m.text]), [["p-board", "Got it"]]);
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

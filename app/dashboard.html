@@ -6532,7 +6532,8 @@ function dqWs(name, q){  // the asking host's workspace of that name, not a same
 }
 function dqPings(){
   const d = ui.decisions;
-  return d ? arr(d.pings) : arr(ui.bell.asked).map(q => ({...q, ping: true}));
+  const list = d ? arr(d.pings) : arr(ui.bell.asked).map(q => ({...q, ping: true}));
+  return list.filter(q => q && q.delivery !== "board");
 }
 function dqPingItem(q){
   const opts = arr(q.options).map(String), info = q.ping !== false && !opts.length, ws = arr(q.ws), send = t => ansPost({...q, ws}, t);

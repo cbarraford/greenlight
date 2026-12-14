@@ -19,8 +19,8 @@ kinds can't be opted in at all (not even their "not yet"): the lifecycle's human
     autonomy.py propose --kind K <text ending in an Options line>   # the proposal, JSON (nothing saved)
     autonomy.py calibrate [--json]      # per kind: how often proposals were right, by tier; graduation candidates
     autonomy.py gate --kind K [<text>]  # may a proactive question go out now? JSON {ok, score, ...}; exit 1 when held
-    autonomy.py settings [--json]       # opted-in kinds, gate threshold, calibration, candidates, recent auto acts
-    autonomy.py set [--auto K on|off]... [--gate 0.35]
+    autonomy.py settings [--json]       # opted-in kinds, gate threshold, calibration, candidates, recent auto acts, delivery policy
+    autonomy.py set [--auto K on|off]... [--gate 0.35] [--delivery K banner|desk|board]...
     autonomy.py undo <audit id>         # ask again after an auto answer; does not reverse an action
     autonomy.py log [--json]            # autonomy.jsonl: auto answers, held pings, undos
 
@@ -40,6 +40,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import decisions  # noqa: E402
+from _gl import state_io  # noqa: E402
 
 decide: Any
 try:
@@ -53,6 +54,32 @@ MEMORY = ROOT / "memory" / "MEMORY.md"
 KINDS = ("delete-workspace", "keep-draft", "merge-held", "milestone", "agent-stuck", "signoff")
 GATES = ("signoff", "merge-held")  # the lifecycle's human gates: never answered for you, whatever the history says
 PROACTIVE = ("check-in", "watch")  # questions greenlight raises on its own, gated by gate()
+DELIVERY_MODES = ("banner", "desk", "board")
+DELIVERY_DEFAULT = "banner"
+DELIVERY_DEFAULTS: dict[str, str] = {
+    "review-verdict": "desk",
+    "merge-held": "desk",
+    "goal": "desk",
+    "audit-blocked": "desk",
+    "delete-workspace": "desk",
+    "cleanup": "desk",
+    "agent-waiting": "desk",
+}
+DELIVERY_KINDS = (
+    "review-verdict",
+    "merge-held",
+    "goal",
+    "audit-blocked",
+    "delete-workspace",
+    "cleanup",
+    "agent-waiting",
+    "agent-stuck",
+    "keep-draft",
+    "milestone",
+    "signoff",
+    "watch",
+    "check-in",
+)
 T1, T2 = decisions.T1, decisions.T2
 MODEL_WEIGHT = 4      # the model's pick counts as this many past answers
 MIN_BAND = 5          # proposals in a tier before its measured accuracy caps P
@@ -98,6 +125,68 @@ def save_settings(s):
     tmp = STATE / f"autonomy.json.{os.getpid()}.{time.time_ns()}.tmp"
     tmp.write_text(json.dumps(s, indent=1))
     os.replace(tmp, STATE / "autonomy.json")
+
+
+def delivery_overrides(cfg=None, *, state=None):
+    """Normalized {kind: policy} overrides from config.json's `delivery` map (or `cfg` when given)."""
+    if cfg is None:
+        raw = state_io.read_json((state or STATE) / "config.json", {})
+        raw_map = raw.get("delivery") if isinstance(raw, dict) else None
+    elif isinstance(cfg, dict) and isinstance(cfg.get("delivery"), dict):
+        raw_map = cfg.get("delivery")
+    else:
+        raw_map = None
+    if not isinstance(raw_map, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw_map.items():
+        slug = decisions.slug(k)
+        if slug and isinstance(v, str) and v in DELIVERY_MODES:
+            out[slug] = v
+    return out
+
+
+def delivery_policy(kind, cfg=None, *, state=None):
+    """Delivery policy ('banner', 'desk', or 'board') for a ping kind. Unknown kinds default to 'banner'."""
+    slug = decisions.slug(kind) if kind else ""
+    if not slug:
+        return DELIVERY_DEFAULT
+    overrides = delivery_overrides(cfg, state=state)
+    if slug in overrides:
+        return overrides[slug]
+    return DELIVERY_DEFAULTS.get(slug, DELIVERY_DEFAULT)
+
+
+def delivery_kinds(cfg=None, *, state=None):
+    """Ordered ping kinds shown in Settings: standard kinds plus any custom overrides in config.json."""
+    extra = sorted(k for k in delivery_overrides(cfg, state=state) if k not in DELIVERY_KINDS)
+    return [*DELIVERY_KINDS, *extra]
+
+
+def set_delivery(updates, *, state=None):
+    """Update config.json's `delivery` map atomically under config.lock, preserving all other keys."""
+    base = state or STATE
+    cfg_path = base / "config.json"
+    normalized: list[tuple[str, str]] = []
+    for kind, mode in updates:
+        slug = decisions.slug(kind or "")
+        if not slug or mode not in DELIVERY_MODES:
+            raise ValueError(f"delivery policy must be <kind> {'|'.join(DELIVERY_MODES)}")
+        normalized.append((slug, mode))
+    with state_io.file_lock(cfg_path.with_suffix(".lock"), mode=0o600):
+        if cfg_path.exists():
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("config.json must contain a JSON object")
+        else:
+            data = {}
+        cur = data.get("delivery")
+        delivery = dict(cur) if isinstance(cur, dict) else {}
+        for slug, mode in normalized:
+            delivery[slug] = mode
+        data["delivery"] = delivery
+        state_io.write_json_atomic(cfg_path, data, indent=2, mode=0o600, trailing_newline=True)
+    return delivery
 
 
 @contextlib.contextmanager
@@ -351,7 +440,7 @@ def gate(kind, text="", recs=None, s=None, now=None):
             print(f"autonomy: decide.score: {e}", file=sys.stderr)
     ok = score >= s["gate"]
     return {"ok": ok, "kind": kind, "score": round(score, 3), "threshold": s["gate"], "acted": round(acted, 2),
-            "dismissed": round(dismissed, 2), "waiting": waiting, "provider": provider}
+            "dismissed": round(dismissed, 2), "waiting": waiting, "provider": provider, "delivery": delivery_policy(kind)}
 
 
 def act(rec_id, prop, text, key=None, ws=()):
@@ -403,9 +492,36 @@ def report(s=None):
     s = settings() if s is None else s
     cal = calibrate()
     recent = [e for e in audit_log() if e.get("act") == "auto" and not e.get("cancelled")][-20:]
+    delivery = [{"kind": k, "policy": delivery_policy(k), "default": DELIVERY_DEFAULTS.get(k, DELIVERY_DEFAULT)}
+                for k in delivery_kinds()]
     return {"auto": s["auto"], "gate": s["gate"], "kinds": [{"kind": k, "eligible": k not in GATES, "opted": k in s["auto"] and k not in GATES,
             **{f: cal.get(k, {}).get(f) for f in ("n", "right", "acc")}, "bands": cal.get(k, {}).get("bands")} for k in KINDS],
-            "candidates": candidates(cal, s), "recent": recent[::-1]}
+            "candidates": candidates(cal, s), "recent": recent[::-1], "delivery": delivery}
+
+
+def _cmd_set(opt):
+    auto_updates = opt("--auto") or []
+    gate_opt = opt("--gate")
+    delivery_updates = opt("--delivery") or []
+    s = settings()
+    if auto_updates or gate_opt is not None or not delivery_updates:
+        with settings_lock():
+            s = settings()
+            for kind, on in auto_updates:
+                if kind not in KINDS or kind in GATES or on not in ("on", "off"):
+                    sys.exit(f"autonomy.py set --auto: one of {', '.join(k for k in KINDS if k not in GATES)}, then on|off")
+                s["auto"] = sorted(set(s["auto"]) | {kind}) if on == "on" else [k for k in s["auto"] if k != kind]
+            if gate_opt is not None:
+                s["gate"] = max(0.0, min(1.0, float(gate_opt)))
+            save_settings(s)
+    if delivery_updates:
+        try:
+            delivery = set_delivery(delivery_updates)
+        except (OSError, ValueError) as e:
+            sys.exit(f"autonomy.py set --delivery: {e}")
+        print(json.dumps(s | {"delivery": delivery}))
+        return
+    print(json.dumps(s))
 
 
 def main():
@@ -416,7 +532,7 @@ def main():
     for x in it:
         if x in ("--kind", "--gate", "--key"):
             flags[x] = next(it, None)
-        elif x == "--auto":  # --auto <kind> on|off, repeatable
+        elif x in ("--auto", "--delivery"):  # repeatable two-arg flags
             flags.setdefault(x, []).append((next(it, None), next(it, None)))
         elif x.startswith("--"):
             flags[x] = True
@@ -440,17 +556,7 @@ def main():
         for c in candidates(cal):
             print(f"graduate? {c['kind']}: {c['right']} of {c['n']} tier-1 proposals right; `autonomy.py set --auto {c['kind']} on`")
     elif cmd == "set":
-        with settings_lock():
-            s = settings()
-            for kind, on in opt("--auto") or []:
-                if kind not in KINDS or kind in GATES or on not in ("on", "off"):
-                    sys.exit(f"autonomy.py set --auto: one of {', '.join(k for k in KINDS if k not in GATES)}, then on|off")
-                s["auto"] = sorted(set(s["auto"]) | {kind}) if on == "on" else [k for k in s["auto"] if k != kind]
-            gate_opt = opt("--gate")
-            if gate_opt is not None:
-                s["gate"] = max(0.0, min(1.0, float(gate_opt)))
-            save_settings(s)
-        print(json.dumps(s))
+        _cmd_set(opt)
     elif cmd == "undo":
         if not pos:
             sys.exit("autonomy.py undo <audit id>")
@@ -471,6 +577,9 @@ def main():
         print(f"auto answers: {', '.join(r['auto']) or 'none'}   ping gate: {r['gate']}")
         for k in r["kinds"]:
             print(f"  {k['kind']:18} {'on ' if k['opted'] else 'off'}  {k['right'] or 0}/{k['n'] or 0} proposals right")
+        print("ping delivery:")
+        for d in r["delivery"]:
+            print(f"  {d['kind']:18} {d['policy']}")
 
 
 if __name__ == "__main__":

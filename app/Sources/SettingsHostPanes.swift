@@ -92,6 +92,11 @@ extension SettingsView {
 
     static let kindTitle = ["delete-workspace": "Delete a finished workspace", "keep-draft": "Keep a PR as a draft", "merge-held": "Merge a held PR",
                             "milestone": "Set a milestone", "agent-stuck": "Unstick an agent", "signoff": "Sign off a step"]
+    static let deliveryTitle = ["review-verdict": "Review verdict", "merge-held": "Merge held", "goal": "Workspace goal",
+                                "audit-blocked": "Audit blocked", "delete-workspace": "Delete a finished workspace",
+                                "cleanup": "Cleanup", "agent-waiting": "Agent waiting", "agent-stuck": "Unstick an agent",
+                                "keep-draft": "Keep a PR as a draft", "milestone": "Set a milestone", "signoff": "Sign off a step",
+                                "watch": "Watch workspaces", "check-in": "Idle check-in"]
     func kindStats(_ k: AutonomyReport.Kind) -> String? {
         let past = k.n.map { n in "\(k.right ?? 0) of \(n) guesses matched your answer." }  // none checked yet: no hint, the section says it once
         return k.eligible ? past : "A human gate: Greenlight never answers this for you, nor preselects it."
@@ -122,6 +127,23 @@ extension SettingsView {
                         Picker("Ping gate", selection: Binding(get: { r.gate }, set: { c.setAutonomy(["--gate", "\($0)"]) })) {
                             Text("Off").tag(0.0); Text("Lenient").tag(0.25); Text("Balanced").tag(0.35); Text("Strict").tag(0.5)
                         }.labelsHidden().fixedSize()
+                    }
+                }
+                if let delivery = r.delivery, !delivery.isEmpty {
+                    box("Ping delivery", aside: "Banner raises a notification. Desk lists it in the Decision Queue and glance count with no banner. Board shows it on the workspace's card only. Quiet silences all banners.") {
+                        ForEach(delivery, id: \.kind) { item in
+                            let title = Self.deliveryTitle[item.kind] ?? Self.kindTitle[item.kind] ?? item.kind
+                            row(title, item.kind) {
+                                Picker("\(title) delivery", selection: Binding(
+                                    get: { item.policy },
+                                    set: { c.setAutonomy(["--delivery", item.kind, $0]) }
+                                )) {
+                                    Text("Banner").tag("banner")
+                                    Text("Desk").tag("desk")
+                                    Text("Board").tag("board")
+                                }.labelsHidden().pickerStyle(.segmented).fixedSize()
+                            }
+                        }
                     }
                 }
                 if !r.recent.isEmpty {

@@ -108,6 +108,16 @@ struct Question: Codable, Identifiable {
     var auto: String? = nil  // autonomy.py's tier 1: greenlight answered it for you; the audit id Undo sends back
     var host: String? = nil  // the host whose outbox sent the ping: its reply goes to that host's Chief, wherever the chat is switched
     var rows: [String]? = nil  // a chat question's: the workspaces Chief tagged ([hexes: …]), whose dashboard rows show its answer going out
+    var delivery: String? = nil  // "banner" (default), "desk" (Decision Queue + glance, no banner), "board" (workspace card/hex only)
+    var deliveryPolicy: String { normalizeDelivery(delivery) }
+    var raisesBanner: Bool { deliveryPolicy == "banner" }
+    var inQueue: Bool { deliveryPolicy != "board" }
+}
+func normalizeDelivery(_ raw: String?) -> String {
+    switch raw {
+    case "desk", "board", "banner": return raw!
+    default: return "banner"
+    }
 }
 /// An answer on its way (Core.answer): the dashboard's rows hear when it lands or fails.
 struct Answering { let q: Question; let text: String }
@@ -120,7 +130,14 @@ struct AutonomyReport: Decodable {
     struct Kind: Decodable { let kind: String; let eligible: Bool; let opted: Bool; let n: Int?; let right: Int?; let acc: Double? }
     struct Candidate: Decodable { let kind: String; let n: Int; let right: Int }
     struct Act: Decodable, Identifiable { let id: String; let ts: Double; let kind: String; let choice: String; let prob: Double; let text: String?; let undone: Double? }
+    struct Delivery: Decodable, Equatable {
+        let kind: String
+        let policy: String
+        let defaultPolicy: String?
+        enum CodingKeys: String, CodingKey { case kind, policy, defaultPolicy = "default" }
+    }
     let auto: [String], gate: Double, kinds: [Kind], candidates: [Candidate], recent: [Act]
+    let delivery: [Delivery]?
 }
 
 /// The transcript survives restarts; the conversation itself lives in chat.py's session file on greenlight's host.
@@ -275,6 +292,7 @@ final class Run: ObservableObject {
     var approvals: [Approval] = []  // calls it was denied (chat.py's approval event), shown under its reply
     var pendingApproval: (card: Msg, decision: String)?
     var gotDone = false, checkIn = false, watch = false
+    var delivery = "banner"  // check-in/watch delivery policy from autonomy.py gate ("banner" | "desk" | "board")
     var handOff: String?  // Gemini Live: the hand-off this spoken turn answers (its lines are read under it)
     /// Core.carryOn's turn, from the agent it carries on from. Its [console: …] doesn't open after a Basement key since their answer
     /// (`typed`: it'd take their keys), nor after a move to done (also what a draft after Esc or "No, tell it…" reads): named instead.
