@@ -1754,13 +1754,24 @@ try:
     assert "[codex out of tokens: dispatch with agy]" in _fs_oot_row["next"]["action"], _fs_oot_row["next"]
     _oot_card = ws_state.load("fs-oot-607")
     with mock.patch.object(fullsend, "route", return_value=("claude", "claude-opus-5-5", "medium")):
-        # Both route_order directly (no first) and _dispatch_handoff + route_order lead with agy, not Full send's claude.
+        # route_order leads with agy (not Full send's claude) while keeping Full send's claude next as fallback.
         _direct = orchestrate.route_order(_fs_oot_row, _oot_card, exhausted={"codex"})
         assert _direct[0] == ("agy", None) and ("claude", "claude-opus-5-5") in _direct[1:], _direct
         _first, _why = orchestrate._dispatch_handoff(_fs_oot_row, {"sig": "no_conflicts@abc"}, _oot_card, None)
-        assert _first == "agy" and "codex" in _why, (_first, _why)
+        assert _first is None and "codex" in _why, (_first, _why)
         _order = orchestrate.route_order(_fs_oot_row, _oot_card, first=_first, exhausted={"codex"})
         assert _order[0] == ("agy", None), _order
+        # Config alias ("antigravity") with routed canonical ("agy", model) keeps the routed model first without duplicating the harness before Full send.
+        _alias_row = row("fs-oot-alias", step="no_conflicts",
+                         action="Rebase Branch [codex out of tokens: dispatch with antigravity]",
+                         path=_fs_oot_path, nxt={"agent": "antigravity"},
+                         agent={"state": "done", "type": "codex", "last": ""},
+                         mrx={"source_branch": _fs_oot_row["branch"]})
+        _alias_row["id"], _alias_row["branch"] = _fs_oot_row["id"], _fs_oot_row["branch"]
+        with mock.patch.object(orchestrate.guardrails, "candidates",
+                               return_value=([("agy", "gemini-4-neon"), ("claude", None)], "routing")):
+            _alias_order = orchestrate.route_order(_alias_row, _oot_card, exhausted={"codex"})
+        assert _alias_order[:2] == [("agy", "gemini-4-neon"), ("claude", "claude-opus-5-5")], _alias_order
         # Full _launch_and_record_dispatch launches agy and logs matching detail + structured handoff_from/routed fields.
         _launched = []
         _live_oot = {"branch": f"refs/heads/{_fs_oot_row['branch']}", "linkedPR": 1, "comment": "", "agents": []}

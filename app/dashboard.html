@@ -3414,8 +3414,7 @@ function fsOff(acts, sp, usual, steps = []){  // what's off, worst first: [{rank
     const from = r.e.handoff_from || m?.[1], to = r.e.routed || m?.[2];
     if (r.e.kind === "dispatch" && to && r.e.agent && fsNorm(r.e.agent) !== fsNorm(to))
       out.push({rank: 1, lane: "agents", at: r.t0, es: [r.e], act: "session", title: `Sent ${fsWho(r.e.agent)}, not ${fsWho(to)}`,
-        ev: r.e.routed ? `${fsWho(from || "the last agent")} ran out of tokens; routed ${fsWho(to)}, launched ${fsWho(r.e.agent)}`
-          : `The note says ${fsWho(m[1])} ran out of tokens and names ${fsWho(m[2])}; ${fsWho(r.e.agent)} launched`});
+        ev: `${fsWho(from || "the last agent")} ran out of tokens; routed ${fsWho(to)}, launched ${fsWho(r.e.agent)}`});
   }
   const backs = sp.stages.filter(s => s.from && s.step !== "ci_green" && before(s.step, s.from)), back = {};  // 2. back to an earlier step (every push re-enters CI: not that)
   for (const s of backs) { const n = backs.filter(x => x.step === s.step && x.t0 <= s.t0 && s.t0 - x.t0 < 21600); if (n.length >= 2) back[s.step] = {s, n: n.length, first: n[0]} }  // from the second time inside 6h

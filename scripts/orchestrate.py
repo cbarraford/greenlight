@@ -938,20 +938,20 @@ def _rate_limit_handoff(r):
 
 
 def _fullsend_route_seq(r, seq, first):
-    """Apply Full send's model preference on non-verifier steps: its model leads normally, while an out-of-tokens
-    handoff keeps its named agent first (upgrading it to Full send's model when they share a harness, else keeping
-    Full send's model next as fallback)."""
+    """Apply Full send's model preference on non-verifier steps: explicit `first` (FORK[1]) wins as-is;
+    an out-of-tokens handoff keeps its named agent first (upgrading it to Full send's model when they share
+    a harness, else keeping Full send's model next as fallback); otherwise Full send's model leads."""
+    if first:
+        return seq
+    fs_pair = fullsend.route()[:2]
     handoff = _rate_limit_handoff(r)
-    if not (first or handoff):
-        return [fullsend.route()[:2], *seq]
-    if handoff and (not first or harness.canonical(first) == harness.canonical(handoff)):
-        fs_pair = fullsend.route()[:2]
-        if harness.canonical(handoff) == harness.canonical(fs_pair[0]):
-            out = [fs_pair if harness.canonical(p[0]) == harness.canonical(fs_pair[0]) and p[1] is None else p for p in seq]
-            return [fs_pair, *out]
-        head = [p for p in seq if harness.canonical(p[0]) == harness.canonical(handoff)]
-        return [*head, fs_pair, *(p for p in seq if p not in head)]
-    return seq
+    if not handoff:
+        return [fs_pair, *seq]
+    handoff_c, fs_c = harness.canonical(handoff), harness.canonical(fs_pair[0])
+    if handoff_c == fs_c:
+        return [fs_pair, *(fs_pair if harness.canonical(p[0]) == fs_c and p[1] is None else p for p in seq)]
+    head = [p for p in seq if harness.canonical(p[0]) == handoff_c]
+    return [*head, fs_pair, *(p for p in seq if p not in head)]
 
 
 def route_order(r, card, first=None, exhausted=(), *, pick=_UNREAD_PICK):
@@ -963,7 +963,8 @@ def route_order(r, card, first=None, exhausted=(), *, pick=_UNREAD_PICK):
     if pick is _UNREAD_PICK:
         pick = prompt_pick(r)
     lead = first or r["next"].get("agent") or (pick or (None,))[0] or _cross_model_verifier(r, card, names) or (names[0] if names else None)
-    lead_pairs = [p for p in routes if p[0] == lead] or ([(lead, None)] if lead else [])
+    lead_c = harness.canonical(lead) if lead else None
+    lead_pairs = [p for p in routes if harness.canonical(p[0]) == lead_c] or ([(lead, None)] if lead else [])
     seq = [*lead_pairs, *routes]
     if pick:  # routing's own (harness, model) entries stay as they are
         seq = [pick[:2] if p == (pick[0], None) else p for p in ([pick[:2]] if lead == pick[0] else []) + seq]
@@ -3051,8 +3052,7 @@ def _dispatch_handoff(r, a, card, v):
         return None, f"An earlier attempt didn't move the step ({a['why']}): read the failed approaches below and try something else."
     if "out of tokens" in r["next"]["action"]:
         prev = (r.get("agent") or {}).get("type") or "the last agent"
-        first = None if fresh_verifier(r) or (a or {}).get("publish") else r["next"].get("agent")
-        return first, f"You take over from {prev}, which ran out of tokens mid-task. The card below has its last message as the hypothesis."
+        return None, f"You take over from {prev}, which ran out of tokens mid-task. The card below has its last message as the hypothesis."
     return None, ""
 
 
@@ -3218,8 +3218,6 @@ def _dispatch_handoff_meta(r, agent):
         if harness.canonical(agent) != harness.canonical(routed):
             action = action.replace(m[0], f" [{handoff_from} out of tokens: dispatch with {agent}]", 1)
         return action, handoff_from, routed
-    if "out of tokens" in action:
-        return action, (r.get("agent") or {}).get("type") or "", r["next"].get("agent") or ""
     return action, "", ""
 
 
