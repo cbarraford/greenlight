@@ -16,7 +16,9 @@ Stdlib only.
 import contextlib
 import hashlib
 import re
+import subprocess
 import time
+import uuid
 from typing import NamedTuple
 
 import ade_common
@@ -35,22 +37,26 @@ YES_RE = re.compile(r"^yes\b", re.I)
 NO_RE = re.compile(r"^no\b", re.I)
 RULE_TOP_RE = re.compile(r"^[─━═╭╰]+[─━═╭╮╰╯]*$")
 DASHED_RE = re.compile(r"^[╌┄┈]+$")
-QUEUE_RE = re.compile(r"\b\d+ of \d+\b")
-QUEUE_NUM_RE = re.compile(r"(\d+) of (\d+)")
+QUEUE_RE = re.compile(r"\b\d+\s+of\s+\d+\b")
+QUEUE_NUM_RE = re.compile(r"(\d+)\s+of\s+(\d+)")
 PICKER_CHIP_RE = re.compile(r"^\s*(?:☐|☒|Ask · )")
 PICKER_OPT_RE = re.compile(r"^(?:type something(?: else)?\.?|chat about (?:this|it)\.?)$", re.I)
 PICKER_FOOT_RE = re.compile(r"enter to select\b|↑/↓ to navigate\b|enter continue\b", re.I)
-COUNTDOWN_RE = re.compile(r"will automatically block this request in\b", re.I)
+COUNTDOWN_RE = re.compile(
+    r"(?:⚠\s*)?(?:Claude Code\s+)?will automatically block this request in\s+(?:\d+:\d+|\d+s)"
+    r"(?:,\s*to avoid holding up an unattended session\.?)?",
+    re.I,
+)
 
 
 class _Loc(NamedTuple):
     raw: list[str]
     clean: list[str]
     top: int
-    prev_bound: int
+    out_bound: int
+    body_start: int
     dashes: list[int]
     q_start: int
-    q_end: int
     last: int
     opts: list[tuple[str, str]]
 
@@ -131,19 +137,26 @@ def _locate(tail):
     opts = [(m[1], m[2].strip()) for x in clean[q_end + 1:last + 1] if (m := ade_common.OPTION_RE.match(x))]
     if len(opts) < 2 or [int(k) for k, _ in opts] != list(range(1, len(opts) + 1)):
         return None
-    prev_bound = max((i for i in range(q_start) if ade_common.OPTION_RE.match(raw[i]) or ade_common.OUTPUT_RE.match(raw[i])), default=-1)
-    dashes = [i for i in range(max(prev_bound + 1, q_start - 40), q_start) if DASHED_RE.fullmatch(raw[i].strip())]
+    out_bound = max((i for i in range(q_start) if ade_common.OUTPUT_RE.match(raw[i])), default=-1)
+    dashes = [i for i in range(max(out_bound + 1, q_start - 40), q_start) if DASHED_RE.fullmatch(raw[i].strip())]
+    if dashes and any(RULE_TOP_RE.fullmatch(raw[i].strip()) for i in range(dashes[-1] + 1, q_start)):
+        dashes = []
     rule_bound = dashes[-2] if len(dashes) >= 2 else q_start
-    top = max((i for i in range(prev_bound + 1, rule_bound) if RULE_TOP_RE.fullmatch(raw[i].strip())), default=-1)
-    return _Loc(raw, clean, top, prev_bound, dashes, q_start, q_end, last, opts)
+    top = max((i for i in range(out_bound + 1, rule_bound) if RULE_TOP_RE.fullmatch(raw[i].strip())), default=-1)
+    if top >= 0:
+        body_start = top + 1
+        dashes = [i for i in dashes if i > top]
+    else:
+        prev_opt = max((i for i in range(out_bound + 1, q_start) if ade_common.OPTION_RE.match(raw[i])), default=out_bound)
+        body_start = prev_opt + 1
+        dashes = [i for i in dashes if i >= body_start]
+    return _Loc(raw, clean, top, out_bound, body_start, dashes, q_start, last, opts)
 
 
 def _is_picker(loc, tail, path, login):
     """True when the located prompt is an AskUserQuestion picker rather than a permission prompt."""
-    floor = loc.top + 1 if loc.top >= 0 else max(loc.prev_bound + 1, loc.q_start - 15)
-    prev = max((i for i in range(floor, loc.q_start)
-                if ade_common.OPTION_RE.match(loc.raw[i]) or ade_common.OUTPUT_RE.match(loc.raw[i])), default=floor - 1)
-    if any(PICKER_CHIP_RE.match(x) or ade_common.TABS_RE.match(x) for x in loc.raw[prev + 1:loc.q_start + 1]):
+    floor = loc.top + 1 if loc.top >= 0 else max(loc.out_bound + 1, loc.q_start - 15)
+    if any(PICKER_CHIP_RE.match(x) or ade_common.TABS_RE.match(x) for x in loc.raw[floor:loc.q_start + 1]):
         return True
     if any(PICKER_OPT_RE.match(label) for _, label in loc.opts):
         return True
@@ -152,27 +165,22 @@ def _is_picker(loc, tail, path, login):
     return bool(path and ade_common.claude_ask(path, tail, login=login))
 
 
-def _body_start(loc):
-    return max(loc.top, loc.prev_bound) + 1
-
-
 def _queue_counter(loc):
-    start = _body_start(loc)
-    end = loc.dashes[-2] if len(loc.dashes) >= 2 and loc.dashes[-2] > loc.top else loc.q_start
-    m = QUEUE_RE.search("\n".join(loc.raw[start:end]))
-    return m.group(0) if m else ""
+    end = loc.dashes[-2] if len(loc.dashes) >= 2 else loc.q_start
+    m = QUEUE_RE.search(" ".join(loc.clean[loc.body_start:end]))
+    return " ".join(m.group(0).split()) if m else ""
 
 
 def _hash_loc(ask, loc):
     """Stable identity for a located prompt: its full command body, free of queue counters, countdowns and status bars."""
-    if len(loc.dashes) >= 2 and loc.dashes[-2] > loc.top:
-        body = loc.raw[loc.dashes[-2] + 1:loc.dashes[-1]]
-    else:
-        body = [x for x in loc.raw[_body_start(loc):loc.q_start] if not COUNTDOWN_RE.search(x)]
-    text = re.sub(r"\s*·?\s*\b\d+ of \d+\b", "", "\n".join(body))
-    if not " ".join(text.split()):
-        text = str(ask.get("cmd") or ask.get("text") or loc.clean[loc.q_start])
-    return hashlib.sha1(" ".join(text.split()).encode()).hexdigest()[:12]
+    lines = loc.clean[loc.dashes[-2] + 1:loc.dashes[-1]] if len(loc.dashes) >= 2 else loc.clean[loc.body_start:loc.q_start]
+    text = " ".join(" ".join(lines).split())
+    text = COUNTDOWN_RE.sub("", text)
+    text = re.sub(r"\s*·?\s*\b\d+\s+of\s+\d+\b", "", text)
+    text = " ".join(text.split())
+    if not text:
+        text = " ".join(str(ask.get("cmd") or ask.get("text") or loc.clean[loc.q_start]).split())
+    return hashlib.sha1(text.encode()).hexdigest()[:12]
 
 
 def parse_prompt(rd, *, path="", login=None):
@@ -222,30 +230,49 @@ def decide(s, h, now):
     return ("deny", "") if queue or now - seen >= GRACE else ("wait", "")
 
 
-def _check_step(r, h, now):
-    """Run decide() under the card lock. Persists seen/handback now; denials are committed only after send succeeds."""
+def _check_step(r, h, now, *, gen=None):
+    """Run decide() under the card lock. Persists seen, handback, or a nonced denial reservation before send."""
+    nonce = ""
     with ws_state.lock():
         card = ws_state.load(r["card"])
         s = _session_rec(card, r)
         was = bool(s.get("handback"))
         verdict, why = decide(s, h, now)
         wait_until = s["seen"][h] + GRACE if verdict == "wait" else 0.0
-        if verdict != "deny":
-            if verdict == "user" and not was:
-                ws_state.append_activity(card, f"Safety prompt left for you: {why}", kind="full_send", ok=False)
-            card["safety"] = s
-            ws_state.save(card)
+        if verdict == "deny":
+            if gen is not None and not _enrolled(r, gen):
+                return "", 0.0, ""
+            nonce = uuid.uuid4().hex[:12]
+            s.setdefault("denies", []).append({"ts": now, "h": h, "nonce": nonce})
+        elif verdict == "user" and not was:
+            ws_state.append_activity(card, f"Safety prompt left for you: {why}", kind="full_send", ok=False)
+        card["safety"] = s
+        ws_state.save(card)
     if verdict == "user" and not was:
         diag.event("guard", guard="safety", did="ask")
-    return verdict, wait_until
+    return verdict, wait_until, nonce
 
 
-def _record_deny(r, h, now):
-    """Commit a refusal after the key was delivered to the terminal."""
+def _rollback_deny(r, nonce):
+    """Undo a pre-send denial reservation after a definite send failure."""
     with ws_state.lock():
         card = ws_state.load(r["card"])
         s = _session_rec(card, r)
-        s.setdefault("denies", []).append({"ts": now, "h": h})
+        denies = s.get("denies")
+        if isinstance(denies, list):
+            s["denies"] = [d for d in denies if d.get("nonce") != nonce]
+            card["safety"] = s
+            ws_state.save(card)
+
+
+def _commit_deny(r, nonce):
+    """Finalize a delivered denial: record activity and drop the temporary reservation nonce."""
+    with ws_state.lock():
+        card = ws_state.load(r["card"])
+        s = _session_rec(card, r)
+        for d in s.get("denies") or ():
+            if d.get("nonce") == nonce:
+                d.pop("nonce", None)
         ws_state.append_activity(card, "Refused a Claude Code safety prompt", kind="full_send")
         card["safety"] = s
         ws_state.save(card)
@@ -289,13 +316,13 @@ def _screen_waiting(rd, *, path="", login=None):
 
 
 def _queue_advanced(prev, cur):
-    """True when the "i of M" counter moved past the refused prompt: i rose, or M fell at the same i.
-    M rising at the same i is a new prompt queued behind the one still on screen, not the next one."""
+    """True when the "i of M" counter moved past the refused prompt: M fell (including tail shrink 2 of 2 -> 1 of 1),
+    or i rose strictly faster than M grew (ignoring appended 1 of 3 -> 1 of 4 and prepended 1 of 2 -> 2 of 3)."""
     a, b = QUEUE_NUM_RE.fullmatch(prev or ""), QUEUE_NUM_RE.fullmatch(cur or "")
     if not a or not b:
         return False
     (i0, m0), (i1, m1) = (int(a[1]), int(a[2])), (int(b[1]), int(b[2]))
-    return i1 > i0 or (i1 == i0 and m1 < m0)
+    return m1 < m0 or (i1 - i0) > (m1 - m0)
 
 
 def _wait_next(r, handle, prev_h, prev_queue, settle, *, path="", login=None):
@@ -320,26 +347,29 @@ def _wait_next(r, handle, prev_h, prev_queue, settle, *, path="", login=None):
     return "stuck", rd, None
 
 
-def deny_one(r, term, now, *, path="", login=None, gen=None, parsed=None):
+def deny_one(r, handle, rd, now, *, path="", login=None, gen=None, parsed=None):
     """Refuse the prompt on screen: ("deny"|"sent_err"|"wait"|"user"|"", parsed | None)."""
-    _w, _ag, handle, rd = term
     parsed = parsed or parse_prompt(rd, path=path, login=login)
     if not parsed:
         return "", None
-    verdict, wait_until = _check_step(r, parsed.h, now)
+    verdict, wait_until, nonce = _check_step(r, parsed.h, now, gen=gen)
     if verdict == "wait":
         fullsend.wake(r, wait_until)
     elif verdict == "deny":
-        if gen is not None and not _enrolled(r, gen):
-            return "", parsed
-        greenlight.orca("terminal", "send", "--terminal", handle, "--text", parsed.no)
         try:
-            _record_deny(r, parsed.h, now)
-        except Exception as e:  # noqa: BLE001 - key was already sent; record failure must halt loop but count refusal
+            greenlight.orca("terminal", "send", "--terminal", handle, "--text", parsed.no)
+        except Exception as e:  # noqa: BLE001
+            if not isinstance(e, subprocess.TimeoutExpired):
+                try:
+                    _rollback_deny(r, nonce)
+                except Exception as rb:  # noqa: BLE001 - fail closed: keep the reservation counted
+                    _diag_err(r, rb)
+            raise
+        try:
+            _commit_deny(r, nonce)
+        except Exception as e:  # noqa: BLE001 - key was already sent; reservation stays persisted, halt loop
             _diag_err(r, e)
-            with contextlib.suppress(OSError):
-                greenlight.note(r["name"], f"full send refused a Claude Code safety prompt: {str(parsed.ask.get('text') or '')[:200]}")
-            return "sent_err", parsed
+            verdict = "sent_err"
         with contextlib.suppress(OSError):
             greenlight.note(r["name"], f"full send refused a Claude Code safety prompt: {str(parsed.ask.get('text') or '')[:200]}")
     return verdict, parsed
@@ -361,15 +391,14 @@ def _run_row(r, dash, settle):
         if not _enrolled(r, gen):
             return n, "", True
         try:
-            verdict, parsed = deny_one(r, (w, ag, handle, rd), time.time(), path=path, login=login, gen=gen, parsed=parsed)
+            verdict, parsed = deny_one(r, handle, rd, time.time(), path=path, login=login, gen=gen, parsed=parsed)
         except Exception as e:  # noqa: BLE001 - a failed send leaves the prompt untouched for the next tick/user
             _diag_err(r, e)
             return n, "", True
         if verdict == "sent_err":
             return n + 1, "", True
         if verdict != "deny":
-            still_waiting = verdict == "user" or (verdict == "" and _screen_waiting(rd, path=path, login=login))
-            return n, verdict, still_waiting
+            return n, verdict, True
         n += 1
         status, rd, parsed = _wait_next(r, handle, parsed.h, parsed.queue, settle, path=path, login=login)
         if status == "gone":
@@ -398,6 +427,6 @@ def run(rows, settle=1.5):
                 r["agent"] = {**r["agent"], "state": "working"}
                 r["next"] = {**r["next"], "owner": "working"}
             done.append(f"refused {n} safety prompt(s) for {r['name']}")
-        elif verdict == "wait":
+        if verdict == "wait":
             r["next"] = {**r["next"], "asked": True}  # phase_me skips it: the woken tick refuses it, or asks you then
     return done

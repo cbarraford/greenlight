@@ -1,6 +1,7 @@
 import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
 import tempfile; os.environ["GREENLIGHT_HOME"] = tempfile.mkdtemp()  # before greenlight: never the real ~/.greenlight
 import json
+import subprocess
 from pathlib import Path
 import ade_basement
 import ade_common
@@ -89,7 +90,7 @@ assert (sp.parse_prompt({"tail": screen(post=status_bar_1)}).h
 s_multi_a = screen("cd ~/work;", body_extra=("│ rm -rf /tmp/one",))
 s_multi_b = screen("cd ~/work;", body_extra=("│ rm -rf /tmp/two",))
 assert sp.parse_prompt({"tail": s_multi_a}).h != sp.parse_prompt({"tail": s_multi_b}).h
-# Countdown timer changing between ticks on an unboxed prompt must keep the same hash
+# Countdown timer changing between ticks on an unboxed prompt must keep the same hash (including 32-col narrow wraps)
 cd_1 = [RULE, " Bash command", "   rm -rf /tmp/z",
         " ⚠ Claude Code will automatically block this request in 1:09, to avoid holding up an unattended session",
         " Do you want to proceed?", " ❯ 1. Yes", "   2. No"]
@@ -97,17 +98,40 @@ cd_2 = [RULE, " Bash command", "   rm -rf /tmp/z",
         " ⚠ Claude Code will automatically block this request in 0:31, to avoid holding up an unattended session",
         " Do you want to proceed?", " ❯ 1. Yes", "   2. No"]
 assert sp.parse_prompt({"tail": cd_1}).h == sp.parse_prompt({"tail": cd_2}).h
-# R2.3: missing top rule (or numbered body line below top rule) must NOT hash changing scrollback above prev_bound
+cd_narrow_1 = [RULE, " Bash command · 1 of", " 2", "   rm -rf /tmp/z",
+               " ⚠ Claude Code will", " automatically block this", " request in 1:09, to avoid",
+               " holding up an unattended", " session", " Do you want to proceed?", " ❯ 1. Yes", "   2. No"]
+cd_narrow_2 = [RULE, " Bash command · 2 of", " 2", "   rm -rf /tmp/z",
+               " ⚠ Claude Code will", " automatically block this", " request in 0:31, to avoid",
+               " holding up an unattended", " session", " Do you want to proceed?", " ❯ 1. Yes", "   2. No"]
+p_n1, p_n2 = sp.parse_prompt({"tail": cd_narrow_1}), sp.parse_prompt({"tail": cd_narrow_2})
+assert p_n1 and p_n2 and p_n1.h == p_n2.h == sp.parse_prompt({"tail": cd_1}).h
+assert p_n1.queue == "1 of 2" and p_n2.queue == "2 of 2"
+# Boxed narrow wrap (│ borders on every line) also strips wrapped countdown cleanly
+cd_boxed_1 = ["╭──────────────────────────────╮", "│ Bash command                 │", "│   rm -rf /tmp/z              │",
+              "│ ⚠ Claude Code will           │", "│ automatically block this     │", "│ request in 1:09, to avoid    │",
+              "│ holding up an unattended     │", "│ session                      │", "│ Do you want to proceed?      │",
+              "│ ❯ 1. Yes                     │", "│   2. No                      │", "╰──────────────────────────────╯"]
+cd_boxed_2 = [x.replace("1:09", "0:42") for x in cd_boxed_1]
+assert sp.parse_prompt({"tail": cd_boxed_1}).h == sp.parse_prompt({"tail": cd_boxed_2}).h == sp.parse_prompt({"tail": cd_1}).h
+# R2.3 + R4: missing top rule (or numbered body line below top rule) must NOT hash scrollback above RULE/OUTPUT_RE,
+# and numbered lines inside an unboxed body must NOT shadow RULE, N of M, command lines above them, or picker chips
 no_rule_1 = ["✻ Waiting for 2 background agents… (3m 12s)", "● Ran pytest -q", " Bash command", "   rm -rf /tmp/norule",
              "Do you want to proceed?", "❯ 1. Yes", "  2. No"]
 no_rule_2 = ["✻ Waiting for 2 background agents… (3m 45s)", "● Ran pytest -q", " Bash command", "   rm -rf /tmp/norule",
              "Do you want to proceed?", "❯ 1. Yes", "  2. No"]
 assert sp.parse_prompt({"tail": no_rule_1}).h == sp.parse_prompt({"tail": no_rule_2}).h
-numbered_body_1 = ["✻ Waiting (1m 01s)", RULE, " Bash command", "1. first step", "   rm -rf /tmp/numbody",
+numbered_body_1 = ["✻ Waiting (1m 01s)", RULE, " Bash command · 1 of 2", "1. first step", "   rm -rf /tmp/numbody",
                    "Do you want to proceed?", "❯ 1. Yes", "  2. No"]
-numbered_body_2 = ["✻ Waiting (1m 35s)", RULE, " Bash command", "1. first step", "   rm -rf /tmp/numbody",
+numbered_body_2 = ["✻ Waiting (1m 35s)", RULE, " Bash command · 1 of 2", "1. first step", "   rm -rf /tmp/numbody",
                    "Do you want to proceed?", "❯ 1. Yes", "  2. No"]
-assert sp.parse_prompt({"tail": numbered_body_1}).h == sp.parse_prompt({"tail": numbered_body_2}).h
+numbered_body_diff = ["✻ Waiting (1m 35s)", RULE, " Bash command · 1 of 2", "1. other step", "   rm -rf /tmp/numbody",
+                      "Do you want to proceed?", "❯ 1. Yes", "  2. No"]
+p_nb1, p_nb2, p_nbd = (sp.parse_prompt({"tail": t}) for t in (numbered_body_1, numbered_body_2, numbered_body_diff))
+assert p_nb1 and p_nb2 and p_nbd and p_nb1.h == p_nb2.h != p_nbd.h and p_nb1.queue == "1 of 2"
+picker_with_numbered = [RULE, "☐ Push", "Steps:", "1. Build release", "Do you want to proceed?", "❯ 1. Yes", "  2. No"]
+assert sp.parse_prompt({"tail": picker_with_numbered}) is None
+assert sp.parse_prompt({"tail": picker_with_numbered[1:]}) is None  # even without RULE above ☐ Push
 
 clock = [1_000_000.0]
 sp.time.time = lambda: clock[0]
@@ -355,11 +379,27 @@ dup_card = ws_state.load("wdup")
 assert (dup_card.get("safety") or {}).get("handback")
 assert any("same command again" in a["summary"] for a in dup_card["activity"])
 
-# PR 628 review: the refused prompt still on screen while a parallel subagent queues another ("1 of 3" -> "1 of 4") is not
-# the next prompt: no second refusal of the same hash, so no loop-guard hand-back; the tick backs off still waiting
+# PR 628 review + R4: queue counter progression — tail shrinks (2 of 2 -> 1 of 1) advance; appended (1 of 3 -> 1 of 4)
+# and prepended (1 of 2 -> 2 of 3) growth do not advance
 assert sp._queue_advanced("1 of 3", "2 of 3") and sp._queue_advanced("1 of 3", "1 of 2")
+assert sp._queue_advanced("2 of 2", "1 of 1") and sp._queue_advanced("3 of 3", "2 of 2") and sp._queue_advanced("2 of 3", "1 of 2")
 assert not sp._queue_advanced("1 of 3", "1 of 4") and not sp._queue_advanced("1 of 3", "1 of 3")
+assert not sp._queue_advanced("1 of 2", "2 of 3") and not sp._queue_advanced("2 of 2", "2 of 3")
 assert not sp._queue_advanced("", "1 of 2") and not sp._queue_advanced("1 of 2", "")
+r_tail = make_row("wtail")
+drive([screen("rm -rf /tmp/tail", "2 of 2"), screen("rm -rf /tmp/tail", "1 of 1")], wid="/x/wtail", pane_key="basement:%wtail")
+tick(r_tail, 0)
+r_tail = make_row("wtail")
+drive([screen("rm -rf /tmp/tail", "2 of 2"), screen("rm -rf /tmp/tail", "1 of 1")], wid="/x/wtail", pane_key="basement:%wtail")
+tail_polls = [0]
+orig_orca_tail = greenlight.orca
+def tail_reads_orca(*a):
+    if a[:2] == ("terminal", "read"):
+        tail_polls[0] += 1
+    return orig_orca_tail(*a)
+greenlight.orca = tail_reads_orca
+assert tick(r_tail, sp.GRACE) == ["refused 1 safety prompt(s) for wtail"] and len(sent) == 1
+assert tail_polls[0] == 1 and (ws_state.load("wtail").get("safety") or {}).get("handback")
 r_race = make_row("wrace")
 drive([screen("rm -rf /tmp/race", "1 of 3")], wid="/x/wrace", pane_key="basement:%wrace")
 tick(r_race, 0)
@@ -371,26 +411,80 @@ race_card = ws_state.load("wrace")
 assert not (race_card.get("safety") or {}).get("handback"), race_card.get("safety")
 assert not any("same command again" in a["summary"] for a in race_card["activity"])
 
-# R1.3/R2.1/R3.7: post-send _record_deny failure still counts the refusal, halts the loop, keeps waiting, and logs diag error
+# R4: pre-send reservation fails closed when save fails (never sends an unrecorded keystroke); post-send commit failure
+# still keeps the persisted refusal in denies, halts the loop, keeps waiting, and logs diag error; TimeoutExpired keeps reservation
 diag_events = []
 orig_diag_event = diag.event
 diag.event = lambda kind, **kw: (diag_events.append((kind, kw)), orig_diag_event(kind, **kw))
 try:
-    r_rec = make_row("wrec")
-    drive([screen("rm -rf /tmp/rec1"), screen("rm -rf /tmp/rec2", "2 of 2")], wid="/x/wrec", pane_key="basement:%wrec")
-    tick(r_rec, 0)
-    r_rec = make_row("wrec")
-    drive([screen("rm -rf /tmp/rec1"), screen("rm -rf /tmp/rec2", "2 of 2")], wid="/x/wrec", pane_key="basement:%wrec")
+    r_pre = make_row("wpre")
+    drive([screen("rm -rf /tmp/pre1")], wid="/x/wpre", pane_key="basement:%wpre")
+    tick(r_pre, 0)
+    r_pre = make_row("wpre")
+    drive([screen("rm -rf /tmp/pre1")], wid="/x/wpre", pane_key="basement:%wpre")
     orig_save = ws_state.save
     def fail_save(card):
         raise OSError("disk full")
     ws_state.save = fail_save
     try:
-        assert tick(r_rec, sp.GRACE) == ["refused 1 safety prompt(s) for wrec"] and len(sent) == 1
-        assert r_rec["agent"]["state"] == "waiting" and r_rec["next"]["owner"] == "me"
+        assert tick(r_pre, sp.GRACE) == [] and not sent  # no unrecorded keystroke sent
+        assert r_pre["agent"]["state"] == "waiting" and r_pre["next"]["owner"] == "me"
         assert any(k == "guard" and kw.get("did") == "error" and kw.get("err") == "OSError" for k, kw in diag_events), diag_events
     finally:
         ws_state.save = orig_save
+
+    diag_events.clear()
+    r_rec = make_row("wrec")
+    drive([screen("rm -rf /tmp/rec1"), screen("rm -rf /tmp/rec2", "2 of 2")], wid="/x/wrec", pane_key="basement:%wrec")
+    tick(r_rec, 0)
+    r_rec = make_row("wrec")
+    drive([screen("rm -rf /tmp/rec1"), screen("rm -rf /tmp/rec2", "2 of 2")], wid="/x/wrec", pane_key="basement:%wrec")
+    save_calls = [0]
+    def fail_commit_save(card):
+        save_calls[0] += 1
+        if save_calls[0] >= 2:  # pre-send reservation succeeds; post-send _commit_deny fails
+            raise OSError("disk full on commit")
+        return orig_save(card)
+    ws_state.save = fail_commit_save
+    try:
+        assert tick(r_rec, sp.GRACE) == ["refused 1 safety prompt(s) for wrec"] and len(sent) == 1
+        assert r_rec["agent"]["state"] == "waiting" and r_rec["next"]["owner"] == "me"
+        assert len((ws_state.load("wrec").get("safety") or {}).get("denies") or []) == 1  # reservation persisted
+        assert any(k == "guard" and kw.get("did") == "error" and kw.get("err") == "OSError" for k, kw in diag_events), diag_events
+    finally:
+        ws_state.save = orig_save
+
+    # TimeoutExpired on terminal send is uncertain delivery -> fail-closed (keeps reservation in denies)
+    diag_events.clear()
+    r_to = make_row("wto")
+    drive([screen("rm -rf /tmp/to1")], wid="/x/wto", pane_key="basement:%wto")
+    tick(r_to, 0)
+    r_to = make_row("wto")
+    drive([screen("rm -rf /tmp/to1")], wid="/x/wto", pane_key="basement:%wto")
+    orig_orca_to = greenlight.orca
+    def timeout_send(*a):
+        if a[:2] == ("terminal", "send"):
+            raise subprocess.TimeoutExpired(["tmux"], 20)
+        return orig_orca_to(*a)
+    greenlight.orca = timeout_send
+    assert tick(r_to, sp.GRACE) == [] and not sent
+    assert len((ws_state.load("wto").get("safety") or {}).get("denies") or []) == 1
+    assert any(k == "guard" and kw.get("did") == "error" and kw.get("err") == "TimeoutExpired" for k, kw in diag_events), diag_events
+
+    # R4: wall-clock jump >= 2 * GRACE mid-queue returns verdict="wait" with n > 0 -> keeps waiting + sets asked
+    r_jmp = make_row("wjmp")
+    drive([screen("rm -rf /tmp/j1", "1 of 2"), screen("rm -rf /tmp/j2", "2 of 2")], wid="/x/wjmp", pane_key="basement:%wjmp")
+    tick(r_jmp, 0)
+    r_jmp = make_row("wjmp")
+    drive([screen("rm -rf /tmp/j1", "1 of 2"), screen("rm -rf /tmp/j2", "2 of 2")], wid="/x/wjmp", pane_key="basement:%wjmp")
+    orig_orca_j = greenlight.orca
+    def jump_on_read(*a):
+        if a[:2] == ("terminal", "read"):
+            clock[0] += 3 * sp.GRACE  # simulates slow read / sleep exceeding 2 * GRACE
+        return orig_orca_j(*a)
+    greenlight.orca = jump_on_read
+    assert tick(r_jmp, sp.GRACE) == ["refused 1 safety prompt(s) for wjmp"] and len(sent) == 1
+    assert r_jmp["agent"]["state"] == "waiting" and r_jmp["next"]["owner"] == "me" and r_jmp["next"].get("asked")
 
     # R3.6/R3.7: TargetGone in _wait_next clears waiting with no diag error; other read error keeps waiting and logs diag error
     diag_events.clear()
