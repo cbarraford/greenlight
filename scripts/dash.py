@@ -2470,7 +2470,7 @@ def _pick_run_agent(row, card_key, kind, source, saved, avoid_agent):
 
 
 def _prepare_run(name, prompt, worktree_id, kind, saved, unattended):
-    """Validate live worktree/agent state for `run()` (split out for C901/PLR0912 when adding `avoid_agent` for #639)."""
+    """Validate live worktree/agent state and build the launch context for `run()`."""
     w, ag = next(((w, ag) for w, ag in live_agents().values() if w["worktreeId"] == worktree_id), (None, None)) if worktree_id else \
         next(((w, ag) for w, ag in live_agents().values() if w["displayName"] == name), (None, None))
     if not w:
