@@ -156,11 +156,12 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           staged(manyLinks).open == nil && Date().timeIntervalSince(reT0) < 0.5 && staged("Here. [open: [").text == "Here." && staged("Here. [open: [!3").text == "Here.")
     let taskVoice = staged("On it, I'll check back after CI.\n[screen]\nTracking **fix-ci**.\n[task: Check CI | done when: ci_green | links: fix-ci, [#42](https://github.com/acme/repo/pull/42)]\n[task: Follow up Friday | done when: time:2026-12-18T09:00:00Z | source: promise]\n[hexes: fix-ci]")
     let manyTasks = "On it.\n[task: " + (1...12).map { "[!\($0)](https://gitlab.com/acme/widgets/-/merge_requests/\($0))" }.joined(separator: ", ") + "\nMore.", taskT0 = Date()
-    check("[task: …] hidden in chat and voice (single, multiple, malformed, streaming, nested links), quoted code kept",
+    check("[task: …] hidden on marker lines in chat and voice (single, multiple, malformed, streaming, nested links), inline prose and code kept",
           staged("On it.\nOptions: ok | wait\n[task: Fix flaky test | done when: mr_merged | links: fix-flaky]\n[hexes: fix-flaky]")
               == Staged(text: "On it.\nOptions: ok | wait", stage: nil, hexes: ["fix-flaky"])
+          && staged("On it.\n[task: A | done when: ci_green] [hexes: fix-flaky]") == Staged(text: "On it.", stage: nil, hexes: ["fix-flaky"])
           && staged("On it.\n[task: Fix flaky").text == "On it."
-          && staged("Hi [task: Fix").text == "Hi"
+          && staged("Hi [task: Fix").text == "Hi [task: Fix"
           && staged("Done.\n[task:]\n[task: | done when: bogus]\n[hexes:]").text == "Done."
           && taskVoice.text == "On it, I'll check back after CI." && taskVoice.screen == "Tracking **fix-ci**." && taskVoice.hexes == ["fix-ci"]
           && !taskVoice.shown.contains("[task:") && !spokenSoFar(taskVoice.text).contains("[task:")

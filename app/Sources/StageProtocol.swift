@@ -31,10 +31,11 @@ struct Staged: Equatable {
     }
 }
 private let taskFenceRe = try! NSRegularExpression(pattern: #"^[ \t]*(`{3,}|~{3,})"#)
-private let taskMarkerRe = try! NSRegularExpression(pattern: #"\[task:(?:[^\[\]\n]|\[[^\]\n]*+(?:\]|$))*+(?:\]|$)"#, options: [.caseInsensitive])
+private let closedMarkerRe = try! NSRegularExpression(pattern: #"\[[a-z]+:(?:[^\[\]\n]|\[[^\[\]\n]*+\])*+\]"#, options: [.caseInsensitive])
+private let taskMarkerRe = try! NSRegularExpression(pattern: #"\[task:(?:[^\[\]\n]|\[[^\[\]\n]*+(?:\]|$))*+(?:\]|$)"#, options: [.caseInsensitive])
 
-/// Strips hidden `[task: …]` ledger markers (closed or still streaming) outside fenced code blocks and inline backticks,
-/// removing the whole line when the marker stood alone on it.
+/// Strips hidden `[task: …]` ledger markers on marker-only lines (closed or still streaming) outside fenced code blocks,
+/// matching Python's `tasks.parse_markers` grammar so inline prose is never silently mangled.
 func stripTaskMarkers(_ s: String) -> String {
     guard s.range(of: "[task:", options: .caseInsensitive) != nil else { return s }
     let lines = s.components(separatedBy: "\n")
@@ -47,21 +48,13 @@ func stripTaskMarkers(_ s: String) -> String {
             else if fence!.ch == ch, tok.count >= fence!.len, line[r.upperBound...].allSatisfy(\.isWhitespace) { fence = nil }
             out.append(line); continue
         }
-        if fence != nil { out.append(line); continue }
-        let matches = taskMarkerRe.matches(in: line, range: full)
-        if matches.isEmpty { out.append(line); continue }
-        var keep = [NSRange]()
-        for m in matches {
-            let prefix = ns.substring(to: m.range.location)
-            if prefix.filter({ $0 == "`" }).count % 2 == 0 { keep.append(m.range) }
-        }
-        if keep.isEmpty { out.append(line); continue }
-        var cleaned = line
-        for r in keep.reversed() {
-            if let sr = Range(r, in: cleaned) { cleaned.removeSubrange(sr) }
-        }
+        if fence != nil || line.range(of: "[task:", options: .caseInsensitive) == nil { out.append(line); continue }
+        let noClosed = closedMarkerRe.stringByReplacingMatches(in: line, range: full, withTemplate: "")
+        let noOpen = taskMarkerRe.stringByReplacingMatches(in: noClosed, range: NSRange(location: 0, length: (noClosed as NSString).length), withTemplate: "")
+        if !noOpen.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { out.append(line); continue }
+        let cleaned = taskMarkerRe.stringByReplacingMatches(in: line, range: full, withTemplate: "")
         if cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
-        out.append(cleaned.replacingOccurrences(of: #"[ \t]+$"#, with: "", options: .regularExpression))
+        out.append(cleaned.trimmingCharacters(in: .whitespaces))
     }
     return out.joined(separator: "\n")
 }

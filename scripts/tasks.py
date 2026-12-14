@@ -163,7 +163,44 @@ def _board_mr_refs(board_rows: list[dict[str, Any]] | None = None) -> set[str]:
     return refs
 
 
-def _classify_link_token(tok: str, done_when: str, mr_refs: set[str] | None) -> tuple[str, str] | None:
+def _clean(value: str | None) -> str | None:
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _split_csv_links(raw: str) -> list[str]:
+    """Split comma-separated links while preserving commas inside [...] or (...)."""
+    parts: list[str] = []
+    cur: list[str] = []
+    bracket = 0
+    paren = 0
+    for ch in raw:
+        if ch == "[":
+            bracket += 1
+        elif ch == "]" and bracket > 0:
+            bracket -= 1
+        elif ch == "(":
+            paren += 1
+        elif ch == ")" and paren > 0:
+            paren -= 1
+        elif ch == "," and bracket == 0 and paren == 0:
+            tok = "".join(cur).strip()
+            if tok:
+                parts.append(tok)
+            cur = []
+            continue
+        cur.append(ch)
+    tok = "".join(cur).strip()
+    if tok:
+        parts.append(tok)
+    return parts
+
+
+def _classify_link_token(
+    tok: str,
+    done_when: str,
+    mr_refs_cache: list[set[str] | None],
+    board_rows: list[dict[str, Any]] | None,
+) -> tuple[str, str] | None:
     """Classify one link token into ('mr'|'issue'|'chat'|'ws', normalized_value), or None."""
     t = tok.strip().strip("`")
     if t.lower() in _EMPTY_LINK_TOKENS:
@@ -187,16 +224,19 @@ def _classify_link_token(tok: str, done_when: str, mr_refs: set[str] | None) -> 
             return "issue", t
         if done_when in ("mr_merged", "ci_green"):
             return "mr", t
-        return ("mr", t) if (mr_refs is not None and t in mr_refs) else ("issue", t)
+        refs = mr_refs_cache[0]
+        if refs is None:
+            refs = _board_mr_refs(board_rows)
+            mr_refs_cache[0] = refs
+        return ("mr", t) if t in refs else ("issue", t)
     return "ws", t
 
 
 def _merge_link_dict(out: dict[str, Any], raw: dict[str, Any]) -> None:
     out["workspaces"].extend(w.strip() for w in (raw.get("workspaces") or ()) if isinstance(w, str) and w.strip())
     for key in ("mr", "issue", "chat"):
-        v = raw.get(key)
-        if isinstance(v, str) and v.strip():
-            out[key] = v.strip()
+        if v := _clean(raw.get(key)):
+            out[key] = v
 
 
 def _apply_link_tokens(
@@ -205,11 +245,9 @@ def _apply_link_tokens(
     done_when: str,
     board_rows: list[dict[str, Any]] | None,
 ) -> None:
-    mr_refs: set[str] | None = None
+    mr_refs_cache: list[set[str] | None] = [None]
     for tok in tokens:
-        if _HASH_REF_RE.fullmatch(tok.strip().strip("`")) and mr_refs is None and done_when not in ("issue_closed", "mr_merged", "ci_green"):
-            mr_refs = _board_mr_refs(board_rows)
-        classified = _classify_link_token(tok, done_when, mr_refs)
+        classified = _classify_link_token(tok, done_when, mr_refs_cache, board_rows)
         if not classified:
             continue
         kind, val = classified
@@ -234,14 +272,14 @@ def parse_links(
     if isinstance(raw_links, dict):
         _merge_link_dict(out, raw_links)
     elif isinstance(raw_links, str):
-        _apply_link_tokens(out, [p.strip() for p in raw_links.split(",") if p.strip()], done_when, board_rows)
+        _apply_link_tokens(out, _split_csv_links(raw_links), done_when, board_rows)
     elif raw_links is not None:
         _apply_link_tokens(out, [str(p).strip() for p in raw_links if str(p).strip()], done_when, board_rows)
 
     out["workspaces"].extend(w.strip() for w in workspaces if isinstance(w, str) and w.strip())
     for key, val in (("mr", mr), ("issue", issue), ("chat", chat)):
-        if isinstance(val, str) and val.strip():
-            out[key] = val.strip()
+        if cleaned := _clean(val):
+            out[key] = cleaned
     out["workspaces"] = list(dict.fromkeys(out["workspaces"]))
     return out
 
@@ -249,7 +287,7 @@ def parse_links(
 def _parse_marker_body(body: str, board_rows: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
     """Parse the inside of one [task: ...] marker. Returns None when malformed."""
     parts = [p.strip() for p in body.split("|")]
-    title = parts[0] if parts else ""
+    title = parts[0]
     if not title:
         return None
     fields: dict[str, str] = {}
@@ -319,21 +357,24 @@ def parse_markers(reply: str | None, *, board_rows: list[dict[str, Any]] | None 
     return out
 
 
-def _load_unlocked() -> list[dict[str, Any]]:
+def _load_strict() -> list[dict[str, Any]]:
+    """Read tasks.json for writing; raises on unreadable or malformed existing files so writes never wipe data."""
     f = file()
-    try:
-        raw = json.loads(f.read_text()) if f.exists() else {}
-    except (OSError, ValueError):
+    if not f.exists():
         return []
+    raw = json.loads(f.read_text())
     items = raw.get("tasks") if isinstance(raw, dict) else None
     if not isinstance(items, list):
-        return []
+        raise ValueError(f"corrupt task ledger: {f.name} must contain a JSON object with a 'tasks' list")
     return [dict(t) for t in items if isinstance(t, dict) and isinstance(t.get("id"), str)]
 
 
 def load() -> list[dict[str, Any]]:
-    """Load all tasks from $GREENLIGHT_HOME/tasks.json, oldest first."""
-    return _load_unlocked()
+    """Load all tasks from $GREENLIGHT_HOME/tasks.json, oldest first (tolerant of missing or corrupt files)."""
+    try:
+        return _load_strict()
+    except (OSError, ValueError):
+        return []
 
 
 def _write_unlocked(recs: list[dict[str, Any]]) -> None:
@@ -346,7 +387,7 @@ def _write_unlocked(recs: list[dict[str, Any]]) -> None:
             json.dump({"tasks": recs}, fh, indent=1)
             fh.write("\n")
         with contextlib.suppress(OSError):
-            os.chmod(tmp, 0o600)
+            os.chmod(tmp, 0o600)  # guard against a restrictive umask
         os.replace(tmp, f)
     finally:
         with contextlib.suppress(OSError):
@@ -360,7 +401,7 @@ def _book() -> Iterator[list[dict[str, Any]]]:
         os.chmod(STATE, 0o700)
     with open(STATE / "tasks.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        recs = _load_unlocked()
+        recs = _load_strict()
         before = json.dumps(recs, sort_keys=True)
         yield recs
         if json.dumps(recs, sort_keys=True) != before:
@@ -388,12 +429,80 @@ def _find_index(recs: list[dict[str, Any]], task_id: str) -> int:
     for i, r in enumerate(recs):
         if r.get("id") == key:
             return i
+    if len(key.removeprefix("t-")) < 4:
+        raise KeyError(f"task not found: {key!r} (use full id or at least 4 hex chars after 't-')")
     matches = [i for i, r in enumerate(recs) if str(r.get("id", "")).startswith(key)]
     if len(matches) == 1:
         return matches[0]
     if len(matches) > 1:
         raise ValueError(f"ambiguous task id prefix {key!r}")
     raise KeyError(f"task not found: {key!r}")
+
+
+def _task_dedupe_key(task: dict[str, Any]) -> tuple[Any, ...]:
+    links = task.get("links") or {}
+    return (
+        str(task.get("text") or "").strip().casefold(),
+        str(task.get("done_when") or ""),
+        tuple(sorted(links.get("workspaces") or ())),
+        links.get("mr"),
+        links.get("issue"),
+        task.get("due"),
+    )
+
+
+def _build_task(
+    recs: list[dict[str, Any]],
+    text: str,
+    *,
+    source: str,
+    status: str,
+    done_when: str,
+    links: str | Iterable[str] | dict[str, Any] | None,
+    workspaces: Iterable[str],
+    mr: str | None,
+    issue: str | None,
+    chat: str | None,
+    due: str | None,
+    next_check: str | int | float | None,
+    note: str | None,
+    now: int | float | None,
+) -> dict[str, Any]:
+    clean_text = _clean(text)
+    if not clean_text:
+        raise ValueError("task text must be non-empty")
+    if source not in SOURCES:
+        raise ValueError(f"invalid source {source!r}; expected one of {SOURCES}")
+    if status not in STATUSES:
+        raise ValueError(f"invalid status {status!r}; expected one of {STATUSES}")
+    norm_done_when = validate_done_when(done_when)
+    clean_due = _clean(due)
+    norm_due = parse_iso(clean_due)[0] if clean_due else None
+    dw_time = done_when_time(norm_done_when)
+    if norm_due is None and dw_time is not None:
+        norm_due = dw_time[0]
+    ts = int(time.time() if now is None else now)
+    if next_check is not None:
+        norm_next = parse_when(next_check)
+    elif status in ACTIVE_STATUSES:
+        norm_next = dw_time[1] if dw_time is not None else ts
+    else:
+        norm_next = None
+    norm_links = parse_links(links, done_when=norm_done_when, workspaces=workspaces, mr=mr, issue=issue, chat=chat)
+    init_note = _clean(note) or "created"
+    return {
+        "id": _new_id(recs),
+        "ts": ts,
+        "source": source,
+        "text": clean_text,
+        "status": status,
+        "links": norm_links,
+        "done_when": norm_done_when,
+        "next_check": norm_next,
+        "due": norm_due,
+        "evidence": None,
+        "history": [{"ts": ts, "note": init_note}],
+    }
 
 
 def add(
@@ -413,42 +522,12 @@ def add(
     now: int | float | None = None,
 ) -> dict[str, Any]:
     """Create and persist a task, emitting one token-only diag event."""
-    clean_text = (text or "").strip()
-    if not clean_text:
-        raise ValueError("task text must be non-empty")
-    if source not in SOURCES:
-        raise ValueError(f"invalid source {source!r}; expected one of {SOURCES}")
-    if status not in STATUSES:
-        raise ValueError(f"invalid status {status!r}; expected one of {STATUSES}")
-    norm_done_when = validate_done_when(done_when)
-    norm_due = parse_iso(due)[0] if due is not None and str(due).strip() else None
-    dw_time = done_when_time(norm_done_when)
-    if norm_due is None and dw_time is not None:
-        norm_due = dw_time[0]
-    ts = int(time.time() if now is None else now)
-    if next_check is not None:
-        norm_next = parse_when(next_check)
-    elif status in ACTIVE_STATUSES:
-        norm_next = dw_time[1] if dw_time is not None else ts
-    else:
-        norm_next = None
-    norm_links = parse_links(links, done_when=norm_done_when, workspaces=workspaces, mr=mr, issue=issue, chat=chat)
-    init_note = note.strip() if isinstance(note, str) and note.strip() else "created"
-
     with _book() as recs:
-        task: dict[str, Any] = {
-            "id": _new_id(recs),
-            "ts": ts,
-            "source": source,
-            "text": clean_text,
-            "status": status,
-            "links": norm_links,
-            "done_when": norm_done_when,
-            "next_check": norm_next,
-            "due": norm_due,
-            "evidence": None,
-            "history": [{"ts": ts, "note": init_note}],
-        }
+        task = _build_task(
+            recs, text, source=source, status=status, done_when=done_when,
+            links=links, workspaces=workspaces, mr=mr, issue=issue, chat=chat,
+            due=due, next_check=next_check, note=note, now=now,
+        )
         recs.append(task)
     _emit_diag("add", source, status)
     return dict(task)
@@ -461,25 +540,31 @@ def capture_reply(
     chat: str | None = None,
     now: int | float | None = None,
 ) -> list[dict[str, Any]]:
-    """Parse any hidden [task: ...] markers from a Chief reply and persist them."""
+    """Parse hidden [task: ...] markers from a Chief reply and persist new active tasks (deduping active duplicates)."""
     specs = parse_markers(reply)
     if not specs:
         return []
     src_fallback = default_source if default_source in SOURCES else "chat"
     created: list[dict[str, Any]] = []
-    for spec in specs:
-        links = dict(spec["links"])
-        if chat and not links.get("chat"):
-            links["chat"] = chat
-        created.append(add(
-            spec["text"],
-            source=spec["source"] or src_fallback,
-            status=spec["status"],
-            done_when=spec["done_when"],
-            links=links,
-            due=spec["due"],
-            now=now,
-        ))
+    with _book() as recs:
+        active_keys = {_task_dedupe_key(r) for r in recs if r.get("status") in ACTIVE_STATUSES}
+        for spec in specs:
+            links = dict(spec["links"])
+            if chat and not links.get("chat"):
+                links["chat"] = chat
+            task = _build_task(
+                recs, spec["text"], source=spec["source"] or src_fallback, status=spec["status"],
+                done_when=spec["done_when"], links=links, workspaces=(), mr=None, issue=None,
+                chat=None, due=spec["due"], next_check=None, note=None, now=now,
+            )
+            key = _task_dedupe_key(task)
+            if key in active_keys:
+                continue
+            active_keys.add(key)
+            recs.append(task)
+            created.append(dict(task))
+    for task in created:
+        _emit_diag("add", task["source"], task["status"])
     return created
 
 
@@ -535,19 +620,20 @@ def close(
 ) -> dict[str, Any]:
     """Mark a task done with optional evidence."""
     ts = int(time.time() if now is None else now)
-    ev = evidence.strip() if isinstance(evidence, str) and evidence.strip() else None
-    nt = note.strip() if isinstance(note, str) and note.strip() else None
+    ev, nt = _clean(evidence), _clean(note)
     with _book() as recs:
         task = recs[_find_index(recs, task_id)]
+        prev = task.get("status")
         task["status"] = "done"
         if ev is not None:
             task["evidence"] = ev
         task["next_check"] = None
-        detail = nt or ev
-        hist_note = f"closed: {detail}" if detail else "closed"
-        task.setdefault("history", []).append({"ts": ts, "note": hist_note})
+        if prev != "done" or ev is not None or nt is not None:
+            detail = nt or ev
+            task.setdefault("history", []).append({"ts": ts, "note": f"closed: {detail}" if detail else "closed"})
         out = dict(task)
-    _emit_diag("close", str(out.get("source") or "chat"), "done")
+    if prev != "done":
+        _emit_diag("close", str(out.get("source") or "chat"), "done")
     return out
 
 
@@ -563,9 +649,10 @@ def reopen(
     if status not in ACTIVE_STATUSES:
         raise ValueError(f"reopen status must be one of {ACTIVE_STATUSES}")
     ts = int(time.time() if now is None else now)
-    nt = note.strip() if isinstance(note, str) and note.strip() else None
+    nt = _clean(note)
     with _book() as recs:
         task = recs[_find_index(recs, task_id)]
+        prev = task.get("status")
         task["status"] = status
         task["evidence"] = None
         if next_check is not None:
@@ -573,10 +660,11 @@ def reopen(
         else:
             dw_time = done_when_time(str(task.get("done_when") or ""))
             task["next_check"] = dw_time[1] if dw_time is not None else ts
-        hist_note = f"reopened: {nt}" if nt else "reopened"
-        task.setdefault("history", []).append({"ts": ts, "note": hist_note})
+        if prev not in ACTIVE_STATUSES or prev != status or nt is not None:
+            task.setdefault("history", []).append({"ts": ts, "note": f"reopened: {nt}" if nt else "reopened"})
         out = dict(task)
-    _emit_diag("reopen", str(out.get("source") or "chat"), status)
+    if prev not in ACTIVE_STATUSES:
+        _emit_diag("reopen", str(out.get("source") or "chat"), status)
     return out
 
 
@@ -588,15 +676,17 @@ def drop(
 ) -> dict[str, Any]:
     """Drop a task without completing it."""
     ts = int(time.time() if now is None else now)
-    rs = reason.strip() if isinstance(reason, str) and reason.strip() else None
+    rs = _clean(reason)
     with _book() as recs:
         task = recs[_find_index(recs, task_id)]
+        prev = task.get("status")
         task["status"] = "dropped"
         task["next_check"] = None
-        hist_note = f"dropped: {rs}" if rs else "dropped"
-        task.setdefault("history", []).append({"ts": ts, "note": hist_note})
+        if prev != "dropped" or rs is not None:
+            task.setdefault("history", []).append({"ts": ts, "note": f"dropped: {rs}" if rs else "dropped"})
         out = dict(task)
-    _emit_diag("drop", str(out.get("source") or "chat"), "dropped")
+    if prev != "dropped":
+        _emit_diag("drop", str(out.get("source") or "chat"), "dropped")
     return out
 
 
@@ -609,7 +699,7 @@ def add_note(
     now: int | float | None = None,
 ) -> dict[str, Any]:
     """Append a history note to a task (and optionally update active status or next_check)."""
-    clean = (text or "").strip()
+    clean = _clean(text)
     if not clean:
         raise ValueError("note text must be non-empty")
     if status is not None and status not in ACTIVE_STATUSES:
@@ -693,7 +783,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_list = sub.add_parser("list", help="List tasks")
     p_list.add_argument("--status", choices=(*STATUSES, "all"), help="Filter by status")
     p_list.add_argument("--all", dest="include_all", action="store_true", help="Include done and dropped tasks")
-    p_list.add_argument("--open", dest="only_open", action="store_true", help="Only active tasks (default)")
     p_list.add_argument("--source", choices=SOURCES, help="Filter by source")
     p_list.add_argument("--ws", "--workspace", dest="ws", help="Filter by linked workspace")
     p_list.add_argument("--json", action="store_true", help="Output JSON")
@@ -740,7 +829,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         return 0
     if args.cmd == "list":
         rows = list_tasks(
-            status=args.status, include_all=args.include_all and not args.only_open,
+            status=args.status, include_all=args.include_all,
             source=args.source, workspace=args.ws,
         )
         if args.json:
@@ -766,23 +855,22 @@ def _dispatch(args: argparse.Namespace) -> int:
         task = drop(args.id, reason=args.reason)
         print(json.dumps(task) if args.json else f"dropped {_format_line(task)}")
         return 0
-    if args.cmd == "note":
-        task = add_note(args.id, args.text, status=args.status, next_check=args.next_check)
-        print(json.dumps(task) if args.json else f"noted {_format_line(task)}")
-        return 0
-    raise ValueError(f"unknown command: {args.cmd}")
+    task = add_note(args.id, args.text, status=args.status, next_check=args.next_check)
+    print(json.dumps(task) if args.json else f"noted {_format_line(task)}")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    diag.install("tasks")
     parser = _build_parser()
     args = parser.parse_args(argv)
     try:
         return _dispatch(args)
-    except (KeyError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+    except (KeyError, ValueError, OSError) as exc:
+        msg = exc.args[0] if isinstance(exc, KeyError) and exc.args else exc
+        print(f"error: {msg}", file=sys.stderr)
         return 1
 
 
 if __name__ == "__main__":
+    diag.install("tasks")
     sys.exit(main())

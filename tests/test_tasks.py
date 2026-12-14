@@ -48,13 +48,11 @@ def test_done_when_validation():
         "workspace_removed",
         "issue_closed",
         "answer_given",
-        "time:2026-12-18",
-        "time:2026-12-18T09:00:00Z",
-        "time:2026-12-18T09:00:00-05:00",
         "manual",
     ):
-        norm = tasks.validate_done_when(ok)
-        assert norm == ok.strip().lower() if not ok.lower().startswith("time:") else norm.startswith("time:2026-12-18")
+        assert tasks.validate_done_when(ok) == ok.strip().lower()
+    for ok_time in ("time:2026-12-18", "time:2026-12-18T09:00:00Z", "time:2026-12-18T09:00:00-05:00"):
+        assert tasks.validate_done_when(ok_time) == ok_time
 
     for bad in ("", "   ", "whenever", "step_reached:", "step_reached:has space", "time:", "time:friday", "time:2026-99-99"):
         with pytest.raises(ValueError):
@@ -159,9 +157,13 @@ def test_storage_permissions_schema_and_corrupt_tolerance(gl_home):
     assert t["history"] == [{"ts": 1700000000, "note": "created"}]
     assert t["links"] == {"workspaces": ["fix-flaky"], "mr": "!42", "issue": "#640", "chat": "main"}
 
-    # Corrupt file is tolerated on load without crashing.
-    path.write_text("{not valid json")
+    # Corrupt file is tolerated on load, and writes refuse to overwrite it.
+    corrupt = "{not valid json"
+    path.write_text(corrupt)
     assert tasks.load() == []
+    with pytest.raises(ValueError):
+        tasks.add("Should not clobber corrupt ledger")
+    assert path.read_text() == corrupt
 
 
 def test_cli_round_trip(gl_home):
@@ -429,12 +431,17 @@ def test_edge_cases_links_ambiguous_prefix_quiet_and_human_cli(gl_home, monkeypa
     assert "reopened t-" in _run_cli(gl_home, "reopen", tid, "--status", "waiting", "--next-check", "1700000500").stdout
     assert "dropped t-" in _run_cli(gl_home, "drop", tid, "--reason", "No longer needed").stdout
 
-    # Ambiguous prefix fails cleanly
+    # Short prefix (< 4 hex chars after 't-') is rejected; ambiguous 4-char prefix fails with ValueError.
     t1 = tasks.add("First", now=100)
-    t2 = tasks.add("Second", now=101)
-    assert t1["id"].startswith("t-") and t2["id"].startswith("t-")
-    with pytest.raises(ValueError, match="ambiguous"):
+    with pytest.raises(KeyError, match="at least 4 hex chars"):
+        tasks.show("t")
+    with pytest.raises(KeyError, match="at least 4 hex chars"):
         tasks.show("t-")
+    with pytest.raises(KeyError, match="at least 4 hex chars"):
+        tasks.show(t1["id"][:5])
+    assert tasks._find_index([{"id": "t-abcd1111"}, {"id": "t-abcd2222"}], "t-abcd1111") == 0
+    with pytest.raises(ValueError, match="ambiguous"):
+        tasks._find_index([{"id": "t-abcd1111"}, {"id": "t-abcd2222"}], "t-abcd")
 
     # Validation errors on add / reopen / add_note / list_tasks
     with pytest.raises(ValueError):
@@ -508,11 +515,14 @@ def test_main_in_process_coverage_and_errors(gl_home, capsys):
     assert "dropped " in capsys.readouterr().out
 
     assert tasks.main(["show", "t-missing"]) == 1
-    assert "error:" in capsys.readouterr().err
+    err_out = capsys.readouterr().err
+    assert err_out.startswith("error: task not found:") and not err_out.startswith('error: "')
 
-    # Non-list / malformed tasks.json shapes are handled safely
+    # Non-list / malformed tasks.json shapes are handled safely on load and blocked on write
     (gl_home / "tasks.json").write_text(json.dumps({"tasks": "bad"}))
     assert tasks.load() == []
+    assert tasks.main(["add", "Will not overwrite"]) == 1
+    assert "corrupt task ledger" in capsys.readouterr().err
     assert tasks.parse_markers("") == []
     assert tasks.parse_markers(None) == []
     assert tasks.capture_reply("No markers here.") == []
@@ -520,3 +530,67 @@ def test_main_in_process_coverage_and_errors(gl_home, capsys):
         tasks.parse_iso(123)  # type: ignore[arg-type]
     with pytest.raises(KeyError):
         tasks.show("")
+
+
+def test_review_regressions_dedupe_markdown_links_proactive_and_transitions(gl_home, monkeypatch, capsys):
+    # 1. Markdown links with commas and [PR](#77) board disambiguation
+    (gl_home / "last.json").write_text(json.dumps({
+        "rows": [{"name": "api-v2", "project": "acme/api", "mr": {"ref": "#77"}}],
+    }))
+    links = tasks.parse_links(
+        "fix-ci, [PR #42, auth fix](https://github.com/acme/api/pull/42)",
+        done_when="manual",
+    )
+    assert links == {"workspaces": ["fix-ci"], "mr": "acme/api#42", "issue": None, "chat": None}
+    board_md = tasks.parse_links("[PR](#77)", done_when="manual")
+    assert board_md["mr"] == "#77" and board_md["issue"] is None
+
+    # 2. capture_reply dedupes repeated markers against active tasks (both within one reply and across turns)
+    reply = (
+        "On it.\n"
+        "[task: Fix flaky test | done when: mr_merged | links: fix-flaky, !42]\n"
+        "[task: fix flaky test | done when: mr_merged | links: fix-flaky, !42]\n"
+        "[hexes: fix-flaky]"
+    )
+    first = tasks.capture_reply(reply, default_source="chat", chat="main")
+    second = tasks.capture_reply(reply, default_source="chat", chat="main")
+    assert len(first) == 1 and second == []
+    assert len(tasks.load()) == 1
+    # Once closed, a new capture of the same marker creates a fresh task.
+    tasks.close(first[0]["id"], evidence="merged")
+    third = tasks.capture_reply(reply, default_source="chat", chat="main")
+    assert len(third) == 1 and third[0]["id"] != first[0]["id"]
+
+    # 3. Idempotent close/reopen/drop do not emit duplicate diag lifecycle events
+    tid = third[0]["id"]
+    before_ev = len([e for e in _diag_events(gl_home) if e.get("kind") == "task"])
+    tasks.close(tid, evidence="done once")
+    tasks.close(tid)
+    tasks.reopen(tid)
+    tasks.reopen(tid)
+    tasks.drop(tid, reason="not needed")
+    tasks.drop(tid)
+    after_ev = [e for e in _diag_events(gl_home) if e.get("kind") == "task"][before_ev:]
+    assert [(e["op"], e["status"]) for e in after_ev] == [
+        ("close", "done"),
+        ("reopen", "open"),
+        ("drop", "dropped"),
+    ]
+
+    # 4. Proactive watch/check-in turns default source to 'promise'
+    _stub_chat_turn(
+        gl_home,
+        monkeypatch,
+        "I'll check back after CI.\n[task: Watch CI proactively | done when: ci_green | links: api-v2]\n[hexes: api-v2]",
+    )
+    chat.turn("(Greenlight's watch: anything need the user?)", "claude-haiku-5-5", None)
+    assert tasks.load()[-1]["source"] == "promise"
+
+    # 5. asked_question preserves capitalized prose tags like [Note: ...] while stripping [Task: ...]
+    assert chat.asked_question("Proceed?\n[Note: see PR 42]") is None
+    assert chat.asked_question("Proceed?\n[Task: Track PR | done when: mr_merged]\n[hexes: ws]") == "Proceed?"
+
+    # 6. CLI catches OSError cleanly with exit 1
+    monkeypatch.setattr(tasks, "add", lambda *a, **kw: (_ for _ in ()).throw(PermissionError("read-only")))
+    assert tasks.main(["add", "Blocked write"]) == 1
+    assert "read-only" in capsys.readouterr().err

@@ -1807,7 +1807,11 @@ def _split_screen(text):
 def asked_question(reply):
     """The end of a reply that ends on a question (a `?` or the Options line, under the app's [hexes:] lines), else None:
     the question with the offer above it, "I can add a meter.\n\nWhere should it go?"."""
-    text = re.sub(r"(?:\s*\[[a-z]+:(?:[^\[\]\n]|\[[^\[\]\n]*\])*\])+\s*\Z", "", _STAGE_RE.sub("", reply or ""), flags=re.I).strip()
+    text = re.sub(
+        r"(?:\s*\[(?:(?i:task|hexe?s?|voice|console|open|chat|stage)|[a-z]+):(?:[^\[\]\n]|\[[^\[\]\n]*\])*\])+\s*\Z",
+        "",
+        _STAGE_RE.sub("", reply or ""),
+    ).strip()
     gist, detail = _split_screen(text)
     if detail is not None:
         g_body, g_opts = decisions.split_options(gist)
@@ -2801,7 +2805,8 @@ def _record_reply_unlocked(request, result, question, forge_current, live_worktr
             os.remove(continuation_path())
     silent_watch = request.kind == "watch" and (norm.reply or "").strip().lower().startswith("(nothing)")
     if not silent_watch:
-        tasks.quiet("capture_reply", norm.reply or "", default_source=turn_source(request.text), chat=chat_identity() or "main")
+        src = "promise" if request.kind else turn_source(request.text)
+        tasks.quiet("capture_reply", norm.reply or "", default_source=src, chat=chat_identity() or "main")
         TURN["pending_denials"] = list(norm.denials)
 
 
