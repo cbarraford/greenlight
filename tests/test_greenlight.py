@@ -648,6 +648,10 @@ e_unr = ev(gh_pr(labels={"nodes": []}))
 assert (e_unr["step"], e_unr["owner"], e_unr["lifecycle"]) == ("reviewed", "agent", "greenlight.md")
 e_unv = ev(gh_pr(labels={"nodes": [{"name": "reviewed"}]}))
 assert (e_unv["step"], e_unv["owner"], e_unv["lifecycle"]) == ("verified", "agent", "greenlight.md")
+# verified comes after every step that can push a commit: the reviews don't wait on CI, a conflict and a running CI come first
+assert ev(gh_pr(labels={"nodes": []}, commits=roll("PENDING", run_("unit", "IN_PROGRESS"))))["step"] == "reviewed"
+assert ev(gh_pr(commits=roll("PENDING", run_("unit", "IN_PROGRESS"))))["step"] == "ci_green"
+assert ev(gh_pr(mergeable="CONFLICTING", mergeStateStatus="DIRTY", commits=roll("PENDING", run_("unit", "IN_PROGRESS"))))["step"] == "no_conflicts"
 greenlight.verify_record("octo/greenlight", 23, "pass", sha="abc", summary="verified end to end", **GRADED)
 assert ev(gh_pr(isDraft=True, labels={"nodes": []}))["step"] == "reviewed"  # a verify pass never skips the reviews
 e = ev(gh_pr(isDraft=True))
