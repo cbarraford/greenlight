@@ -1175,8 +1175,9 @@ def launch(path, agent, prompt, model=None, effort=None, subscription=None):
     extra_env = {**subscriptions.environment(provider, chosen),
                  **({"GREENLIGHT_SUBSCRIPTION": chosen} if chosen != "default" else {})}
     argv = harness.interactive(agent, prompt, cwd=path, model=model, effort=effort)
+    unset_env = subscriptions.unset(provider, chosen)
     try:
-        _spawn(s, path, agent, argv, extra_env=extra_env)
+        _spawn(s, path, agent, argv, extra_env=extra_env, unset_env=unset_env)
     except subprocess.TimeoutExpired:
         # A timed-out client can leave a running agent. Match our exact session and its launch directory,
         # never a different worker in the same tree. Avoid putting TimeoutExpired's argv in the card.
@@ -1196,14 +1197,16 @@ def launch(path, agent, prompt, model=None, effort=None, subscription=None):
     return {"terminal": {"handle": handle, "session": s}}
 
 
-def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None):
+def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None, unset_env=()):
     """Run argv (an agent's command line) in path as tmux session s: a new detached one, or respawn: in place of the bare
     shell s runs now (a tab the app reopened after a reboot, `new-session -A`). env_path: the worktree whose isolation env
-    (ios, macos_app, web_env) it gets, when path is a folder inside it."""
+    (ios, macos_app, web_env) it gets, when path is a folder inside it. unset_env: variables the agent must not inherit from
+    tmux or your shell's startup files (subscriptions.unset), removed in the session too so a respawn or a scan agrees."""
     # -i: the agent's PATH (~/.local/bin for claude) is set in .zshrc/.bashrc, which a bare `sh -c` from tmux never reads
     # cd guard: if the worktree vanishes between check and tmux spawn, fail instead of launching in $HOME
     abs_path = os.path.abspath(path)
-    inner_cmd = f"cd -- {shlex.quote(abs_path)} || exit 1; " + shlex.join(argv)
+    unsets = "".join(f"unset {var}; " for var in unset_env if re.fullmatch(r"[A-Z_][A-Z0-9_]*", var))
+    inner_cmd = f"{unsets}cd -- {shlex.quote(abs_path)} || exit 1; " + shlex.join(argv)
     shell_cmd = "$SHELL -lic " + shlex.quote(inner_cmd) + "; exec $SHELL -l"
     env_flags: list[str] = []
     env_map: dict[str, str] = {"GREENLIGHT_SESSION": s, "GREENLIGHT_TMUX_SOCKET": TMUX_SOCKET,
@@ -1231,9 +1234,11 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None):
         if existing and existing != marker:
             raise RuntimeError("Cannot revive a tab belonging to another subscription")
         persist = [a for k, v in (extra_env or {}).items() for a in (";", "set-environment", "-t", f"={s}", k, v)] if marker else []
+        persist += [a for var in unset_env for a in (";", "set-environment", "-r", "-t", f"={s}", var)]
         tmux("respawn-pane", "-k", "-t", f"={s}:", "-c", path, *env_flags, shell_cmd, *persist)
         return
-    tmux_args = ["new-session", "-d", "-s", s, "-c", path, *env_flags, shell_cmd]
+    tmux_args = ["new-session", "-d", "-s", s, "-c", path, *env_flags, shell_cmd,
+                 *[a for var in unset_env for a in (";", "set-environment", "-r", "-t", f"={s}", var)]]
     try:
         import pane_log
 
@@ -1292,13 +1297,16 @@ def _claude_records(root):
 
 
 def _session_var(session, var, strict):
-    """A tmux session's own environment variable: None when unset (or, unless strict, when tmux didn't answer)."""
+    """A tmux session's own environment variable: None when unset (or, unless strict, when tmux didn't answer); "" when the
+    session removes it ("-VAR", _spawn's unset_env: a login at the CLI's own default directory)."""
     try:
         line = tmux("show-environment", "-t", session, var).strip()
     except (RuntimeError, subprocess.TimeoutExpired) as exc:
         if strict and f"unknown variable: {var}" not in str(exc):
             raise
         return None
+    if line == f"-{var}":
+        return ""
     return line.removeprefix(f"{var}=") if line.startswith(f"{var}=") else None
 
 
@@ -1322,7 +1330,10 @@ def session_home(session, name):
     session names (terminal.html's inLogin, revive). None: there is one login, or nothing tells. Raises as tmux() does."""
     if not session or name not in subscriptions.DIRECTORY or len(logins := subscriptions.directories(name)) < 2:
         return None
-    env = dict(line.split("=", 1) for line in tmux("show-environment", "-t", session).splitlines() if "=" in line)
+    # "-VAR": removed for the session (_spawn's unset_env), a login at the CLI's own default directory: the same as empty
+    lines = tmux("show-environment", "-t", session).splitlines()
+    env = {line[1:]: "" for line in lines if line.startswith("-")}
+    env.update(line.split("=", 1) for line in lines if "=" in line)
     if LAUNCHED_RE.fullmatch(session) and subscriptions.DIRECTORY[name][1] in env:  # launched as this harness: the marker names no harness
         with contextlib.suppress(ValueError):  # a login since removed: its directory is still in the session
             if sub := env.get("GREENLIGHT_SUBSCRIPTION"):
@@ -1412,13 +1423,14 @@ def _revive_one(s, a, ps):
         return "busy"  # you're using the tab the app reopened under that name
     sub = a.get("subscription") if isinstance(a.get("subscription"), str) else None
     extra_env = {**subscriptions.environment(kind, sub), "GREENLIGHT_SUBSCRIPTION": sub} if sub else None
+    login = {"extra_env": extra_env, "unset_env": subscriptions.unset(kind, sub)} if extra_env else {}
     try:
-        _spawn(s, cwd, kind, argv, respawn=tab == "shell", env_path=path, **({"extra_env": extra_env} if extra_env else {}))
+        _spawn(s, cwd, kind, argv, respawn=tab == "shell", env_path=path, **login)
     except RuntimeError as e:  # the app's `new-session -A` won the race for the name: take its bare shell instead
         if tab or "duplicate session" not in str(e) or _tab(s) != "shell":
             raise
         tab = "shell"
-        _spawn(s, cwd, kind, argv, respawn=True, env_path=path, **({"extra_env": extra_env} if extra_env else {}))
+        _spawn(s, cwd, kind, argv, respawn=True, env_path=path, **login)
     with contextlib.suppress(OSError):  # a fresh record: the scan counts it as working while it starts (_pane_kind)
         last_agent.note({path: (kind, s, int(time.time() * 1000))}, force=True)
     return "respawn" if tab else "start"

@@ -81,11 +81,27 @@ def is_default(name, location):
 
 
 def environment(name, sub="default"):
-    """What a run under this subscription adds to its environment; the implicit login adds nothing. The CLI's own default
-    directory gets an empty variable, which both CLIs read as unset: naming ~/.claude makes Claude look for its state in
-    ~/.claude/.claude.json instead of ~/.claude.json and open its first-run setup. Empty also beats an inherited value."""
+    """What a run under this subscription adds to its environment; the implicit login adds nothing, and neither does one
+    at the CLI's own default directory: that one runs with the variable unset (unset()). Naming ~/.claude makes Claude look
+    for its state in ~/.claude/.claude.json instead of ~/.claude.json and open its first-run setup, and Claude counts a
+    variable that is set at all, even empty, as moved."""
     location = directory(name, sub)
-    return {DIRECTORY[name][1]: "" if is_default(name, location) else location} if location else {}
+    return {DIRECTORY[name][1]: location} if location and not is_default(name, location) else {}
+
+
+def unset(name, sub="default"):
+    """Variables a run under this subscription must not inherit: the directory variable of a login at the CLI's own default
+    directory, so an inherited value can't send it to another login."""
+    location = directory(name, sub)
+    return [DIRECTORY[name][1]] if location and is_default(name, location) else []
+
+
+def child_env(base, name, sub="default"):
+    """base (os.environ or a copy) for a process under this subscription: its directory set, or the variable removed."""
+    env = {**base, **environment(name, sub)}
+    for var in unset(name, sub):
+        env.pop(var, None)
+    return env
 
 
 def directories(name):

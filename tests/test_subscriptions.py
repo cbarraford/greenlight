@@ -69,6 +69,7 @@ def test_a_second_claude_login_s_sessions_are_read_and_resumed_there(logins, tmp
     w.mkdir()
     old = claude_session(logins / ".claude", w, OLD, "Work's old reply.", now - 600)
     new = claude_session(logins / ".claude-two", w, NEW, QUESTION, now)
+    assert ade_common.claude_projects() == [logins / ".claude" / "projects", logins / ".claude-two" / "projects"]
     assert ade_common.claude_turn(str(w)) == (None, QUESTION)
     assert dash.transcript_files(str(w)) == [(new, "claude"), (old, "claude")]
     assert cleanup.last_turn_ms(str(w)) == int(now) * 1000
@@ -273,23 +274,79 @@ def test_keychain_item_is_the_one_the_claude_cli_uses(logins, tmp_path, monkeypa
 
 
 def test_the_default_directory_runs_as_the_cli_s_own_default(logins, tmp_path, monkeypatch):
-    """CLAUDE_CONFIG_DIR=~/.claude opens Claude's first-run setup, so that login gets an empty variable, also over an inherited one."""
+    """CLAUDE_CONFIG_DIR=~/.claude opens Claude's first-run setup, and Claude counts the variable as moved when it's set at all,
+    even empty: that login runs with it unset, also over an inherited one."""
     (logins / "link").symlink_to(logins / ".claude-two")
     greenlight.CONFIG["harnesses"]["claude"]["subscriptions"].append({"id": "link", "config_dir": str(logins / "link")})
-    assert subscriptions.environment("claude", "work") == {"CLAUDE_CONFIG_DIR": ""}
-    assert subscriptions.environment("codex", "work") == {"CODEX_HOME": ""}
+    assert subscriptions.environment("claude", "work") == {} and subscriptions.unset("claude", "work") == ["CLAUDE_CONFIG_DIR"]
+    assert subscriptions.environment("codex", "work") == {} and subscriptions.unset("codex", "work") == ["CODEX_HOME"]
     assert subscriptions.environment("claude", "link") == {"CLAUDE_CONFIG_DIR": str(logins / "link")}
+    assert subscriptions.unset("claude", "link") == []
+    inherited = {"CLAUDE_CONFIG_DIR": "/inherited/other", "KEEP": "1"}
+    assert subscriptions.child_env(inherited, "claude", "work") == {"KEEP": "1"}
+    assert subscriptions.child_env(inherited, "claude", "link") == {"CLAUDE_CONFIG_DIR": str(logins / "link"), "KEEP": "1"}
+    assert inherited == {"CLAUDE_CONFIG_DIR": "/inherited/other", "KEEP": "1"}, "the base is left alone"
+    with monkeypatch.context() as m:
+        m.setitem(greenlight.CONFIG, "harnesses", {})
+        assert subscriptions.unset("claude") == [] and subscriptions.child_env(inherited, "claude") == inherited, "no list: inherits as before"
     fake = tmp_path / "claude"
-    fake.write_text('#!/bin/sh\ncat >/dev/null\necho "ran in [$CLAUDE_CONFIG_DIR]"\n')
+    fake.write_text('#!/bin/sh\ncat >/dev/null\necho "ran in [${CLAUDE_CONFIG_DIR-unset}]"\n')
     fake.chmod(0o755)
     greenlight.CONFIG["harnesses"]["claude"]["bin"] = str(fake)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/inherited/other")
-    assert harness.ask("hi", fallbacks=[]).strip() == "ran in []"
+    assert harness.ask("hi", fallbacks=[]).strip() == "ran in [unset]"
     spawned = []
     monkeypatch.setattr(ab, "outside", lambda path, paths=None, idle_ok=False: None)
     monkeypatch.setattr(ab, "tmux", lambda *a: spawned.append(a) or "")
     ab.launch(str(tmp_path), "claude", "hi", subscription="work")
-    assert "CLAUDE_CONFIG_DIR=" in next(a for a in spawned if a[0] == "new-session")
+    new_session = next(a for a in spawned if a[0] == "new-session")
+    assert not any(str(a).startswith("CLAUDE_CONFIG_DIR=") for a in new_session), "no -e for the default directory"
+    assert any("unset CLAUDE_CONFIG_DIR; cd -- " in str(a) for a in new_session)
+    assert ("set-environment", "-r", "-t", f"={new_session[3]}", "CLAUDE_CONFIG_DIR") in {tuple(new_session[i:i + 5]) for i in range(len(new_session))}
+    spawned.clear()
+    ab.launch(str(tmp_path), "claude", "hi", subscription="link")
+    new_session = next(a for a in spawned if a[0] == "new-session")
+    assert f"CLAUDE_CONFIG_DIR={logins / 'link'}" in new_session and not any("unset " in str(a) for a in new_session)
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="needs tmux")
+def test_real_tmux_a_default_directory_login_runs_with_the_variable_unset(logins, tmp_path, monkeypatch):
+    """A tab launched or revived under the login at ~/.codex: no CODEX_HOME reaches the agent, even one tmux inherited, and
+    the session still says whose it is."""
+    monkeypatch.setattr(ab, "TMUX_SOCKET", f"gl-subu-{os.getpid()}")
+    monkeypatch.setenv("SHELL", "/bin/sh")
+    monkeypatch.setenv("CODEX_HOME", "/inherited/other")  # the tmux server's global environment starts with it
+    w = tmp_path.resolve() / "w"
+    w.mkdir()
+
+    def seen(name):
+        deadline = time.time() + 10
+        while time.time() < deadline and not (w / name).exists():
+            time.sleep(0.05)
+        return (w / name).read_text().strip()
+
+    def probe(name):
+        return ["sh", "-c", f'echo "[${{CODEX_HOME-unset}}]" > {name}; exec sleep 300']
+
+    try:
+        work = {"GREENLIGHT_SUBSCRIPTION": "work", **subscriptions.environment("codex", "work")}
+        ab._spawn("mc-0a1b2c3d", str(w), "codex", probe("launched"), extra_env=work, unset_env=subscriptions.unset("codex", "work"))
+        assert seen("launched") == "[unset]"
+        assert ab._session_var("mc-0a1b2c3d", "CODEX_HOME", True) == ""
+        assert ab.session_subscription("mc-0a1b2c3d", "codex") == "work"
+        assert ab.session_home("mc-0a1b2c3d", "codex") == str(logins / ".codex")
+        ab.tmux("new-session", "-d", "-s", "mc-tab5", "-c", str(w), "exec sleep 300")
+        assert ab._session_var("mc-tab5", "CODEX_HOME", True) is None and ab.session_home("mc-tab5", "codex") is None
+        ab._spawn("mc-tab5", str(w), "codex", probe("revived"), respawn=True, extra_env=work,
+                  unset_env=subscriptions.unset("codex", "work"))
+        assert seen("revived") == "[unset]"
+        assert ab.session_home("mc-tab5", "codex") == str(logins / ".codex"), "removed in the session: the default directory"
+        personal = {"GREENLIGHT_SUBSCRIPTION": "personal", **subscriptions.environment("codex", "personal")}
+        ab._spawn("mc-0e0f0a0b", str(w), "codex", probe("second"), extra_env=personal, unset_env=subscriptions.unset("codex", "personal"))
+        assert seen("second") == f"[{logins / '.codex-two'}]"
+        assert ab.session_home("mc-0e0f0a0b", "codex") == str(logins / ".codex-two")
+    finally:
+        subprocess.run(["tmux", "-L", ab.TMUX_SOCKET, "kill-server"], capture_output=True)
 
 
 @pytest.mark.parametrize(("subs", "says"), [

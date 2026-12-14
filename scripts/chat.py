@@ -2559,7 +2559,7 @@ def _run_chat_candidates(ordered, proactive, request):
     for idx, (keyed, model, effort) in enumerate(ordered):
         engine, sub = subscriptions.split(keyed)
         TURN.update(harness=engine, model=model, subscription=sub if sub != "default" else "",
-                    run_env={**os.environ, **subscriptions.environment(engine, sub)}, t=time.monotonic())
+                    run_env=subscriptions.child_env(os.environ, engine, sub), t=time.monotonic())
         _require_reservation(request.reservation)
         started = time.time()
         handoff = ("(You are continuing this turn as the configured fallback. Check current workspace state "

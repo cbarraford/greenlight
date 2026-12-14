@@ -37,7 +37,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -457,14 +457,14 @@ def installed(name):
     return bins.is_executable(b) if os.sep in b else bool(shutil.which(b))
 
 
-def _probe_login(name: str, env: dict[str, str] | None = None) -> bool:
+def _probe_login(name: str, env: Mapping[str, str] | None = None) -> bool:
     # A fallback probe also runs before the primary starts. Bound its cost, and
     # keep all output private (login status can print part of an API key).
-    # `env`: a subscription's credential directory, so its own login answers.
+    # `env`: the whole environment of a subscription's run (subscriptions.child_env), so its own login answers.
     command = "login" if name == "codex" else "auth"
     try:
         p = subprocess.run([binary(name), command, "status"], capture_output=True, text=True, timeout=10 if name == "claude" else 2,
-                           env={**os.environ, **env} if env else None)
+                           env=dict(env) if env is not None else None)
     except (OSError, subprocess.SubprocessError, UnicodeError):
         return False
     stdout = (p.stdout or "").strip()
@@ -498,7 +498,7 @@ def unavailable(name: str, sub: str = "default") -> str | None:
     if name not in H or not installed(name):
         return "missing"
     try:
-        env = subscriptions.environment(name, sub) if sub != "default" else {}
+        env = subscriptions.child_env(os.environ, name, sub) if sub != "default" else None
     except ValueError:
         return "missing"
     if name == "claude":
@@ -506,8 +506,8 @@ def unavailable(name: str, sub: str = "default") -> str | None:
                 or _probe_login(name, env)):
             return "auth"
     elif name == "codex" and not os.environ.get("OPENAI_API_KEY", "").strip():
-        # A subscription at the CLI's own default directory sets CODEX_HOME empty (subscriptions.environment): that's ~/.codex.
-        home = env["CODEX_HOME"] if "CODEX_HOME" in env else os.environ.get("CODEX_HOME")
+        # A subscription at the CLI's own default directory runs with CODEX_HOME unset (subscriptions.child_env): ~/.codex.
+        home = (os.environ if env is None else env).get("CODEX_HOME")
         auth = _credentials(Path(home or Path.home() / ".codex") / "auth.json")
         if not (_has_token(auth, "OPENAI_API_KEY", "token") or _has_token(auth.get("tokens"), "access_token", "refresh_token")):
             return None if _probe_login(name, env) else "auth"  # Codex can keep credentials in the OS keyring
@@ -890,7 +890,7 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
         if remaining <= 0:
             return ""
         try:
-            run_env = {**(os.environ if env is None else env), **subscriptions.environment(h, sub)}
+            run_env = subscriptions.child_env(os.environ if env is None else env, h, sub)
             if timing is not None:
                 timing["sub_h"] = diag.h(sub)
             with restricted_workspace("greenlight-llm-", run_env) as (empty, child):
