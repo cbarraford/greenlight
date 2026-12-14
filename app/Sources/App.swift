@@ -1413,24 +1413,31 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         (l?.c ?? greenlight).switchProject(to: target, label: projectChip(only: only, projList: list, projectsLoaded: true).text)
         ensureLocalDashIfNeeded()
     }
-    /// A pick made for window `k` (the palette's): a terminal window's, an L1's or the main Center's (its views, its docked chat). A window with
-    /// no pick of its own (Settings, one closed under the palette): the main window's floor that's up.
-    func setPick(_ only: [String]?, window k: NSWindow?) {
+    private enum PickTarget { case center(L1?), terminal(Int) }
+    /// Which window's project pick `k` acts on: a terminal window's, an L1's or the main Center's (its views, its docked chat).
+    /// A popped-out main chat or a window with no pick of its own (Settings, one closed under the palette) follows the main floor that's up.
+    private func pickTarget(_ k: NSWindow?) -> PickTarget {
         // Popped out, the chat serves both floors: ⌘J picks for the one that's up (⌘N from it still copies Center's). Docked, it's the Center's
         let k = greenlight.chatOut && chatWindowLoaded && k === chatWindow ? nil : k
-        if let c = l1Of(k) { return setPick(only, in: c.l) }
-        guard let wid = termWins.first(where: { $0.value === k })?.key ?? (upstairs ? nil : 0) else { return setPick(only) }
-        setTermOnly(wid, only)
-        (termWins[wid]?.contentView as? WKWebView)?.callJS("window.term && term.only", [livePick(only, known: nil) ?? NSNull()])
+        if let c = l1Of(k) { return .center(c.l) }
+        if let wid = termWins.first(where: { $0.value === k })?.key ?? (upstairs ? nil : 0) { return .terminal(wid) }
+        return .center(nil)
     }
-    /// The project pick of window `k` (same resolution as `setPick(_:window:)`): a terminal window's, an L1's,
-    /// or the main Center's (its views, its docked chat); a popped-out main chat or a window with no pick of its own
-    /// follows the main window's floor that's up.
+    /// A pick made for window `k` (the palette's), routed via `pickTarget(_:)`.
+    func setPick(_ only: [String]?, window k: NSWindow?) {
+        switch pickTarget(k) {
+        case let .center(l): setPick(only, in: l)
+        case let .terminal(wid):
+            setTermOnly(wid, only)
+            (termWins[wid]?.contentView as? WKWebView)?.callJS("window.term && term.only", [livePick(only, known: nil) ?? NSNull()])
+        }
+    }
+    /// The project pick of window `k`, routed identically to `setPick(_:window:)`.
     func windowPick(_ k: NSWindow?) -> [String]? {
-        let k = greenlight.chatOut && chatWindowLoaded && k === chatWindow ? nil : k
-        if let c = l1Of(k) { return c.l.map(\.only) ?? mainOnly }
-        guard let wid = termWins.first(where: { $0.value === k })?.key ?? (upstairs ? nil : 0) else { return mainOnly }
-        return termOnly(wid)
+        switch pickTarget(k) {
+        case let .center(l): return l.map(\.only) ?? mainOnly
+        case let .terminal(wid): return termOnly(wid)
+        }
     }
     var l1Only: [String]? { live(mainOnly) }  // nil until projects are listed
     /// A pick as the windows show it, against the listed projects: nil (all) until listed, and for a pick none of whose

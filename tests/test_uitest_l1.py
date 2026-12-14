@@ -807,7 +807,7 @@ def main():
         print(f"ok  ⌘N in L1 {f} (All projects) opened another on All projects, not the main window's Metrics")
 
         # 4g. Issue #603: Jump (⌘J) lists and matches only the window's selected projects (everything when All)
-        def pal_check(target, expect_in, expect_out, missing_query=None, wait_tabs=False):
+        def pal_check(target, expect_in, expect_out, missing_ws=None, missing_goal=None, wait_tabs=False):
             open_palette(ui, target)
             try:
                 if wait_tabs:
@@ -819,16 +819,25 @@ def main():
                     assert any(want in i for i in ws_and_tabs), (target, want, ws_and_tabs)
                 for nope in expect_out:
                     assert not any(nope in i for i in ws_and_tabs), (target, nope, ws_and_tabs)
-                if missing_query:
-                    wait(lambda: ui.action("paletteText", text=missing_query)["ok"], what=f"palette input over {target}")
-                    wait(lambda: ui.action("paletteState")["query"] == missing_query, what=f"query '{missing_query}'")
+                for query, forbid_all in ((missing_ws, False), (missing_goal, True)):
+                    if not query:
+                        continue
+                    wait(lambda q=query: ui.action("paletteText", text=q)["ok"], what=f"palette input over {target}")
+                    wait(lambda q=query: ui.action("paletteState")["query"] == q, what=f"query '{query}'")
                     ranked = ui.action("paletteState")["ranked"]
-                    assert not any(i.startswith(("ws:", "tab:")) for i in ranked), (target, missing_query, ranked)
+                    if forbid_all:
+                        assert ranked == [], (target, query, ranked)
+                    else:
+                        assert not any(i.startswith(("ws:", "tab:", "termAct:", "savedCmd:")) for i in ranked), (target, query, ranked)
                     assert ui.key("palette", "escape")["ok"]
                     wait(lambda: ui.action("paletteState")["query"] == "", what="clear query")
             finally:
-                assert ui.key("palette", "escape")["ok"]
-                wait(lambda: not ui.action("paletteState")["visible"], what=f"close palette over {target}")
+                if ui.action("paletteState")["query"]:
+                    ui.key("palette", "escape")
+                    wait(lambda: ui.action("paletteState")["query"] == "", what=f"clear query over {target}")
+                if ui.action("paletteState")["visible"]:
+                    assert ui.key("palette", "escape")["ok"]
+                    wait(lambda: not ui.action("paletteState")["visible"], what=f"close palette over {target}")
 
         # Open both an Auth tab and a Metrics tab in the Auth-filtered main Basement so cross-project tabs are proven filtered
         metrics_ws = ui.eval("dashboard", "ui.snap.pucks.find(p => p.name === 'add-metrics').path")["result"]
@@ -838,10 +847,10 @@ def main():
         ui.wait_for("terminal", f"tabs.some(t => t.ws === {json.dumps(metrics_ws)}) && tabs.some(t => t.ws === {json.dumps(auth_ws)})")
         auth_tab = "tab:" + ui.eval("terminal", f"String(tabs.find(t => t.ws === {json.dumps(auth_ws)}).key)")["result"]
         metrics_tab = "tab:" + ui.eval("terminal", f"String(tabs.find(t => t.ws === {json.dumps(metrics_ws)}).key)")["result"]
-        pal_check(f"l1:{a}", ["fix-auth"], ["add-metrics"], missing_query="add-metrics")
-        pal_check("dashboard", ["add-metrics", metrics_tab], ["fix-auth", auth_tab], missing_query="fix-auth", wait_tabs=True)
-        pal_check("terminal", ["fix-auth", auth_tab], ["add-metrics", metrics_tab], missing_query="add-metrics", wait_tabs=True)
-        pal_check(f"terminal:{t}", ["add-metrics"], ["fix-auth"], missing_query="fix-auth")
+        pal_check(f"l1:{a}", ["fix-auth"], ["add-metrics"], missing_ws="add-metrics", missing_goal="prometheus")
+        pal_check("dashboard", ["add-metrics", metrics_tab], ["fix-auth", auth_tab], missing_ws="fix-auth", missing_goal="oauth", wait_tabs=True)
+        pal_check("terminal", ["fix-auth", auth_tab], ["add-metrics", metrics_tab], missing_ws="add-metrics", missing_goal="prometheus", wait_tabs=True)
+        pal_check(f"terminal:{t}", ["add-metrics"], ["fix-auth"], missing_ws="fix-auth", missing_goal="oauth")
         pal_check(f"l1:{f}", ["fix-auth", "add-metrics"], [])
         print("ok  Jump (⌘J) lists and matches only the window's selected projects across Center, L1, and Basement (and everything on All) (#603)")
 

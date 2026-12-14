@@ -248,23 +248,32 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
         "commands": [
             ["id": "cmd:0", "name": "Metrics only cmd", "run": "make metrics", "agent": false, "cfgFile": ".greenlight.json"],
         ],
+        "actions": [
+            ["id": "splitRight", "group": "This tab", "title": "Split right", "desc": "Opens a shell beside the pane you're in, in shared-name."],
+            ["id": "newTab", "group": "Basement", "title": "New tab", "desc": "A shell in shared-name."],
+            ["id": "newWs", "group": "Basement", "title": "New workspace…", "desc": "A git worktree on a new branch."],
+            ["id": "histBack", "group": "Go to", "title": "Back", "ws": "/w/metrics/shared-name", "repo": "acme/metrics",
+             "desc": "Back to metrics shell in shared-name, the terminal you were on."],
+            ["id": "histForward", "group": "Go to", "title": "Forward", "ws": "/w/auth/auth-fix", "repo": "acme/auth",
+             "desc": "Forward to auth shell in auth-fix, the terminal you were on."],
+        ],
     ]
     let cfgProjs: [[String: Any]] = [
         ["id": "pauth", "name": "Auth", "repos": ["acme/auth", "acme/auth-extra"], "dirs": ["/w/notes"]],
         ["id": "pmetrics", "name": "Metrics", "repos": ["acme/metrics"], "dirs": []],
     ]
     let builtProjList = buildProjectList(saved: cfgProjs, trees: (multiTrees["trees"] as? [[String: Any]]) ?? [], dark: true)
-    func buildFor(_ only: [String]?) -> [PaletteItem] {
+    func buildFor(_ only: [String]?, floor: String = "center", pucks: [[String: Any]] = multiPucks, trees: [String: Any] = multiTrees) -> [PaletteItem] {
         PaletteBuilder.buildItems(
-            pucks: multiPucks,
-            treesObj: multiTrees,
+            pucks: pucks,
+            treesObj: trees,
             termSnap: multiTabs,
             sshHosts: ["devbox", "gpu-box"],
             primaryHost: "devbox",
             localHostLabel: "Studio Mac",
             savedProjects: builtProjList,
             forwardedPorts: [],
-            currentFloor: "center",
+            currentFloor: floor,
             settingsMac: SettingsView.mac,
             settingsGl: SettingsView.gl,
             selectedProjects: only,
@@ -279,10 +288,11 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
           allIds.contains("ws:/w/auth/auth-fix") && allIds.contains("ws:/w/metrics/shared-name")
           && allIds.contains("ws:/w/loose/puck") && allIds.contains("ws:/w/auto/main")
           && allIds.contains("tab:t-auth") && allIds.contains("tab:t-metrics") && allIds.contains("tab:t-loose")
-          && allIds.contains("host:@gpu-box") && allIds.contains("savedCmd:cmd:0"))
+          && allIds.contains("host:@gpu-box") && allIds.contains("savedCmd:cmd:0")
+          && allIds.contains("termAct:splitRight") && allIds.contains("termAct:histBack"))
 
     // Subset ["pauth"]: only Auth workspaces (incl. configured-only repo & dir & same-named tree not shadowed by metrics puck),
-    // only Auth + dir + host tabs, no Metrics/Auto/No-Man's-Land items, no Metrics saved command, honors cfg.hosts
+    // only Auth + dir + host tabs, no Metrics/Auto/No-Man's-Land items, no Metrics saved command or curWs-bound Center actions, honors cfg.hosts
     let authItems = buildFor(["pauth"])
     let authIds = Set(authItems.map(\.id))
     let authModel = PaletteModel()
@@ -291,11 +301,21 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
     let noMetricsAuthorMatch = authModel.ranked.isEmpty
     authModel.query = "metrics-branch"  // branch from Metrics must not match
     let noMetricsBranchMatch = authModel.ranked.isEmpty
-    authModel.query = "t-metrics"
-    let noMetricsTabMatch = !authModel.ranked.contains { $0.item.id == "tab:t-metrics" }
+    authModel.query = "metrics shell"  // histBack desc referencing Metrics must not match
+    let noMetricsHistMatch = authModel.ranked.isEmpty
     let devboxHostFacts = authItems.first { $0.id == "host:@devbox" }?.facts ?? []
     let devboxWsFact = devboxHostFacts.first { $0.label == "Workspaces" }?.value
-    check("palette project scope: single project filters workspaces, tabs, saved commands, host counts and cfg.hosts; out-of-scope puck never shadows same-named tree",
+    // In Basement on an out-of-scope open tab, This tab actions stay usable while out-of-scope histBack and savedCmd stay hidden
+    let authBasementIds = Set(buildFor(["pauth"], floor: "basement").map(\.id))
+    // A pathless puck with no repo and an ambiguous name shared by trees in Auth and Metrics is not misattributed to either
+    let ambigPucks = multiPucks + [["name": "shared-name", "path": "", "repo": "", "state": "working"]]
+    let ambigTrees: [String: Any] = ["trees": ((multiTrees["trees"] as? [[String: Any]]) ?? []) + [
+        ["name": "shared-name", "path": "/w/metrics/shared-name", "project": "acme/metrics", "branch": "metrics-branch", "host": "devbox"],
+    ]]
+    let ambigAuthIds = Set(buildFor(["pauth"], pucks: ambigPucks, trees: ambigTrees).map(\.id))
+    let ambigMetricsIds = Set(buildFor(["pmetrics"], pucks: ambigPucks, trees: ambigTrees).map(\.id))
+    let ambigNmlIds = Set(buildFor([""], pucks: ambigPucks, trees: ambigTrees).map(\.id))
+    check("palette project scope: single project filters workspaces, tabs, curWs-bound actions, history, saved commands, host counts and cfg.hosts",
           authIds.contains("ws:/w/auth/auth-fix") && authIds.contains("ws:/w/auth/shared-name")
           && authIds.contains("ws:/w/auth/remote-only") && authIds.contains("ws:/w/notes/sub")
           && !authIds.contains("ws:/w/metrics/shared-name") && !authIds.contains("ws:/w/metrics/tree")
@@ -303,10 +323,14 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
           && authIds.contains("tab:t-auth") && authIds.contains("tab:t-dir") && authIds.contains("tab:t-host")
           && !authIds.contains("tab:t-metrics") && !authIds.contains("tab:t-loose")
           && !authIds.contains("savedCmd:cmd:0")
+          && !authIds.contains("termAct:splitRight") && !authIds.contains("termAct:newTab")
+          && authIds.contains("termAct:newWs") && !authIds.contains("termAct:histBack") && authIds.contains("termAct:histForward")
+          && authBasementIds.contains("termAct:splitRight") && !authBasementIds.contains("termAct:histBack") && !authBasementIds.contains("savedCmd:cmd:0")
+          && !ambigAuthIds.contains("ws:shared-name") && !ambigMetricsIds.contains("ws:shared-name") && ambigNmlIds.contains("ws:shared-name")
           && authIds.contains("host:@local") && authIds.contains("host:@devbox") && !authIds.contains("host:@gpu-box")
           && authIds.contains("proj:__all__") && authIds.contains("proj:pmetrics")
           && devboxWsFact == "2"
-          && noMetricsAuthorMatch && noMetricsBranchMatch && noMetricsTabMatch)
+          && noMetricsAuthorMatch && noMetricsBranchMatch && noMetricsHistMatch)
 
     // Multiple projects ["pauth", "pmetrics"]: includes both (plus Metrics saved command since curWs is in pmetrics), excludes Auto & No Man's Land
     let pairIds = Set(buildFor(["pauth", "pmetrics"]).map(\.id))
