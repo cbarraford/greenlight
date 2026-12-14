@@ -588,6 +588,7 @@ def test_loop_breaker_propose_sequence_and_config(autonomy_env, tmp_path, monkey
     assert "Started ci (claude via auto)" in rec["question"]
     ev = _outbox(home)[-1]
     assert "auto" not in ev and decisions.split_options(ev["text"])[1] == rec["options"]
+    assert ev["kind"] == "agent-stuck" and ev["delivery"] == greenlight.delivery_policy("agent-stuck")  # #636 delivery survives the hold
 
     # Guard diag event (zero dropped fields) and autonomy.jsonl held entry
     guards = [e for e in _diag_events(home) if e.get("kind") == "guard" and e.get("guard") == "loop"]
