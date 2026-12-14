@@ -850,6 +850,9 @@ def main():
         pal_check(f"l1:{a}", ["fix-auth"], ["add-metrics"], missing_ws="add-metrics", missing_goal="prometheus")
         pal_check("dashboard", ["add-metrics", metrics_tab], ["fix-auth", auth_tab], missing_ws="fix-auth", missing_goal="oauth", wait_tabs=True)
         pal_check("terminal", ["fix-auth", auth_tab], ["add-metrics", metrics_tab], missing_ws="add-metrics", missing_goal="prometheus", wait_tabs=True)
+        # The Auth-filtered Basement on an active Metrics tab: its name matches no tab action (Diff, Split right, New tab)
+        assert ui.eval("terminal", f"(openWs({json.dumps(metrics_ws)}), curWs === {json.dumps(metrics_ws)})")["result"] is True
+        pal_check("terminal", ["fix-auth", auth_tab], ["add-metrics", metrics_tab], missing_ws="add-metrics", wait_tabs=True)
         pal_check(f"terminal:{t}", ["add-metrics"], ["fix-auth"], missing_ws="fix-auth", missing_goal="oauth")
         pal_check(f"l1:{f}", ["fix-auth", "add-metrics"], [])
         print("ok  Jump (⌘J) lists and matches only the window's selected projects across Center, L1, and Basement (and everything on All) (#603)")

@@ -238,6 +238,7 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
     ]
     let multiTabs: [String: Any] = [
         "curWs": "/w/metrics/shared-name",
+        "curWsName": "shared-name",
         "tabs": [
             ["key": "t-auth", "name": "auth shell", "ws": "/w/auth/auth-fix", "wsName": "auth-fix", "used": 300],
             ["key": "t-dir", "name": "notes shell", "ws": "/w/notes/todo", "wsName": "todo", "used": 250],
@@ -338,6 +339,26 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
           && authIds.contains("proj:__all__") && authIds.contains("proj:pmetrics")
           && devboxWsFact == "2"
           && noMetricsAuthorMatch && noMetricsBranchMatch && noMetricsHistMatch)
+
+    // Basement or Pipe on an out-of-scope active tab (curWs in Metrics, window narrowed to Auth): typing that workspace's
+    // name ranks no curWs-bound action whose description names it, though the actions stay listed and match by title
+    for floor in ["basement", "pipe"] {
+        let floorModel = PaletteModel()
+        floorModel.reset(items: buildFor(["pauth"], floor: floor), actionsMode: false)
+        floorModel.query = "in shared-name"
+        let byDesc = floorModel.ranked.map(\.id).filter { $0.hasPrefix("termAct:") }
+        floorModel.query = "split right"
+        let byTitle = floorModel.ranked.first?.id
+        floorModel.query = "beside the pane"  // the rest of a description still matches
+        let byRestOfDesc = floorModel.ranked.first?.id
+        check("palette project scope: \(floor) out-of-scope curWs name does not match its tab actions",
+              byDesc.isEmpty && byTitle == "termAct:splitRight" && byRestOfDesc == "termAct:splitRight")
+    }
+    let allBasementModel = PaletteModel()
+    allBasementModel.reset(items: buildFor(nil, floor: "basement"), actionsMode: false)
+    allBasementModel.query = "in shared-name"
+    check("palette project scope: All projects still matches tab actions by their description",
+          allBasementModel.ranked.contains { $0.id == "termAct:splitRight" })
 
     // Multiple projects ["pauth", "pmetrics"]: includes both (plus Metrics saved command since curWs is in pmetrics), excludes Auto & No Man's Land
     let pairIds = Set(buildFor(["pauth", "pmetrics"]).map(\.id))

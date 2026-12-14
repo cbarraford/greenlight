@@ -919,6 +919,42 @@ test("Jump (⌘J) lists and matches only workspaces and tabs in the window's pro
   assert.deepEqual(page._errs, []);
 });
 
+test("Jump (⌘J) in a narrowed window hides an out-of-scope active tab's saved commands and history targets", async page => {
+  await page.evaluate(p => {
+    term.projects(p);
+    term.workspaces({...window.__T, trees: [...window.__T.trees,
+      {ade: "cmux", project: "octo/greenlight", name: "gl-main", path: "/w/gl-main", branch: "main", main: true, agent: "none",
+       cfg: {commands: [{name: "Deploy greenlight secret", run: "make deploy"}]}}]});
+    openWs("/w/fix-login");
+    openWs("/w/sidebar");
+  }, PROJ);
+  const jump = async q => {
+    await page.keyboard.press("Meta+j");
+    await page.waitForSelector("#pal:not([hidden])");
+    await page.fill("#pq", q);
+    const got = await page.$$eval("#pres .r .m, #pres .hit .m", els => els.map(e => e.textContent));
+    await page.keyboard.press("Escape"); await page.keyboard.press("Escape");
+    return got;
+  };
+  assert.ok((await jump("deploy")).includes("Deploy greenlight secret"), "All projects: the active tab's saved command matches");
+  // Narrow to Platform with the real project selector while the octo/greenlight tab stays active
+  await page.click("#shead .ttl");
+  await page.click("#dlg label:has-text('Platform') input");
+  await page.click("#dlg button.pri");
+  assert.equal(await page.textContent("#shead .ttl"), "Platform");
+  assert.equal(await page.evaluate(() => curWs), "/w/sidebar", "the out-of-scope tab is still the active one");
+  const deploy = await jump("deploy");
+  assert.ok(!deploy.includes("Deploy greenlight secret"), "an out-of-scope workspace's saved command does not match: " + deploy.join(","));
+  assert.ok((await jump("back")).includes("Back"), "Back to fix-login (in Platform) still listed");
+  // Go to fix-login by clicking it in the sidebar: now Back points at the out-of-scope sidebar tab
+  await page.click("#tree .ws:has(.wn:text-is('fix-login'))");
+  assert.equal(await page.evaluate(() => curWs), "/w/fix-login");
+  assert.equal(await page.evaluate(() => histNext(-1)?.ws), "/w/sidebar");
+  const back = await jump("back");
+  assert.ok(!back.includes("Back"), "Back to an out-of-scope tab is not listed: " + back.join(","));
+  assert.deepEqual(page._errs, []);
+});
+
 test("new window: the picker posts All, or the projects you tick", async page => {
   await page.evaluate(p => term.projects(p), PROJ);
   assert.equal(await page.$("#shead [aria-label='New window']"), null, "the sidebar head has no New window button: ⌘⇧N, or the picker");

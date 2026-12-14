@@ -1225,12 +1225,14 @@ enum PaletteBuilder {
 
         // Basement tab-local actions reported by term.paletteSnapshot()
         if let rawActs = termSnap?["actions"] as? [[String: Any]] {
+            let curWsName = curWsInScope ? "" : ((termSnap?["curWsName"] as? String) ?? "")
             for a in rawActs {
                 guard let id = a["id"] as? String, let title = a["title"] as? String else { continue }
                 let group = (a["group"] as? String) ?? "Basement"
                 // When Jump opens from Center over a Basement sitting on an out-of-scope workspace,
                 // omit curWs-bound actions so another project's workspace name never matches or leaks.
-                if !curWsInScope && currentFloor == "center" && (group == "This tab" || id == "newTab" || id == "newSet") {
+                let curWsBound = group == "This tab" || id == "newTab" || id == "newSet"
+                if !curWsInScope && currentFloor == "center" && curWsBound {
                     continue
                 }
                 if let scope = projectScope, let targetWs = a["ws"] as? String {
@@ -1251,7 +1253,9 @@ enum PaletteBuilder {
                     statusTone: nil,
                     shortcut: shortcut,
                     sideNote: "",
-                    searchFields: [PaletteField(label: "Action", value: "\(title) \(desc)")],
+                    // On the Basement or Pipe an out-of-scope tab's actions stay usable, but the workspace
+                    // name inside a description (Split right, Diff, New tab) must not match.
+                    searchFields: [PaletteField(label: "Action", value: "\(title) \(curWsName.isEmpty ? desc : desc.replacingOccurrences(of: curWsName, with: ""))")],
                     facts: shortcut.isEmpty ? [] : [PaletteFact("Shortcut", shortcut)],
                     previewKind: "Action · \(group.lowercased())",
                     previewTitle: desc.isEmpty ? "" : "Description",

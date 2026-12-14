@@ -4630,14 +4630,14 @@ function palActs(){
     cur && ["This tab", "Clear", ico("clear", 16), "⌘K", "Clears the screen and scrollback; the shell draws its prompt again.", () => clearPane(cur.focus)],
     wsInfo(curWs)?.ade && ["This tab", "Diff…", ico("diff", 16), "", `What ${wsName(curWs)} changes; click a line to leave Claude a note.`, () => diffOpen(curWs)],
     wsInfo(curWs)?.ade && ["This tab", `Open in ${EDITOR}`, I.edit(16), "", "Zed, Cursor or VS Code, whichever you have; over ssh for a remote host.", () => post({cmd: "edit", ws: curWs})],
-    ...cmdsOf(curWs).map(c => ["Commands", c.name, c.agent ? agentIcon(defAgent, 16) : I.shell(16), "", c.agent ? `Pastes into ${wsName(curWs)}'s ${agentLabel(defAgent)} for you to send.` : "Runs in a new tab.",
+    ...(curWs && tabInView({ws: curWs}) ? cmdsOf(curWs) : []).map(c => ["Commands", c.name, c.agent ? agentIcon(defAgent, 16) : I.shell(16), "", c.agent ? `Pastes into ${wsName(curWs)}'s ${agentLabel(defAgent)} for you to send.` : "Runs in a new tab.",
       () => c.agent ? toAgent(curWs, c.run) : newTab(curWs, c.run), {sub: c.run, side: c.agent ? `Paste into ${agentLabel(defAgent)}` : "Run in new tab", cmd: c}]),  // .greenlight.json "commands": [{name, run, agent?}]
     ["Basement", "New workspace…", I.plus(16), "", `A git worktree on a new branch: its repo's setup runs, then ${agentLabel(defAgent)} starts on the goal.`, newWsDialog],
     ["Basement", "New tab", I.plus(16), "⌘T", `A shell in ${wsName(curWs)}, in the set of tabs you're in.`, () => newTab()],
     ["Basement", "New set of tabs in this workspace", I.plus(16), "", "A fresh tab strip in the same workspace; the set you're in stays as it is.", () => newTab(curWs, undefined, true)],
     ["Basement", side ? "Show the sidebar (the Basement)" : "Hide the sidebar (the Pipe)", I.sidebar(16), "⌘B", "Slides the sidebar in or out.", () => toggleSide()],
     ["Basement", "Rename this Mac…", I.edit(16), "", `How ${LOCALNAME} shows in Hosts. Empty: its hostname.`, renameLocal],
-    ...histActs().map(a => ["Go to", a.title, ico(a.icon, 16), a.shortcut, a.desc, () => histGo(a.d)]),
+    ...histActs().filter(tabInView).map(a => ["Go to", a.title, ico(a.icon, 16), a.shortcut, a.desc, () => histGo(a.d)]),
     ["Go to", "Greenlight Center", up, "", "Rides up to the dashboard and the chat.", () => post({cmd: "up"})],
     ["Go to", "Settings", gear, "⌘,", "Opens Settings over the floor you're on.", () => post({cmd: "settings"})],
   ].filter(Boolean).map(([where, main, icon, key, desc, go, more]) => ({kind: "act", group: "act", where, main, sub: "", icon, key, desc, go, ...more}));
