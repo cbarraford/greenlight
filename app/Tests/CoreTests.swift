@@ -1270,13 +1270,14 @@ func runNotifyDiagUnitTests(check: (String, Bool) -> Void) {
     let afterSup = readDiagEvents().count
     mainC.ping(#"{"ts": 1796000030, "text": "desk-ws: verdict?\nOptions: ok | hold", "key": "desk-ws", "kind": "deploy_secret_corp", "ping_kind": "custom", "delivery": "desk"}"#)
     mainC.ping(#"{"ts": 1796000031, "text": "board-ws: note?\nOptions: ok | hold", "key": "board-ws", "kind": "review-verdict", "ping_kind": "review-verdict", "delivery": "board"}"#)
+    mainC.ping(#"{"ts": 1796000031, "text": "board-ws: note?\nOptions: ok | hold", "key": "board-ws", "kind": "review-verdict", "ping_kind": "review-verdict", "delivery": "board"}"#)  // a repeat: still policy_board, not replaced
     mainC.ping(#"{"ts": 1796000032, "text": "raw-ws: legacy?\nOptions: ok | hold", "key": "raw-ws", "kind": "deploy_secret_corp"}"#)
     let polEvs = Array(readDiagEvents().dropFirst(afterSup)).filter { $0["kind"] as? String == "notify" }
     let polJSON = (try? JSONSerialization.data(withJSONObject: polEvs)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
     check("notify diag: desk/board delivery log policy_desk/policy_board; ping_kind from the outbox's sanitized field only",
-          polEvs.map { $0["why"] as? String ?? "" } == ["policy_desk", "policy_board", "shown"]
-          && polEvs.map { $0["shown"] as? Bool ?? true } == [false, false, true]
-          && polEvs.map { $0["ping_kind"] as? String ?? "" } == ["custom", "review-verdict", "other"]
+          polEvs.map { $0["why"] as? String ?? "" } == ["policy_desk", "policy_board", "policy_board", "shown"]
+          && polEvs.map { $0["shown"] as? Bool ?? true } == [false, false, false, true]
+          && polEvs.map { $0["ping_kind"] as? String ?? "" } == ["custom", "review-verdict", "review-verdict", "other"]
           && !polJSON.contains("deploy_secret_corp"))
 
     // ping_open: banner, glance, queue, first-open deduplication, and non-Question terminal banner

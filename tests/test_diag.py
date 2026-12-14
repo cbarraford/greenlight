@@ -811,3 +811,17 @@ def test_outbox_carries_privacy_safe_kind(diag_env, monkeypatch):
     # the app logs ping_kind; the outbox's raw `kind` is #636's delivery-policy key (a private journal, never in the trail)
     safe = json.dumps([e["ping_kind"] for e in evs[-2:]])
     assert "deploy_secret_corp" not in safe and "deploy-secret-corp" not in safe
+    # nor does greenlight.py's own `ping` trail event carry the custom step (inferred or passed in)
+    greenlight.ping("Explicit custom kind\nOptions: go | wait", key="ws-secret2", kind="deploy_secret_corp")
+    trail = [e for e in diag.read(0) if e.get("kind") == "ping"]
+    assert [e.get("ping_kind") for e in trail[-5:]] == ["agent-stuck", "held-merges", "custom", "custom", "custom"], trail[-5:]
+    assert "deploy_secret_corp" not in json.dumps(trail) and "deploy-secret-corp" not in json.dumps(trail)
+    # an @-key repeat takes the early "skipped" exit, whose trail event is sanitized too
+    greenlight.ping("Custom repeat\nOptions: go | wait", key="@deploy_secret_corp", kind="deploy_secret_corp")
+    assert greenlight.ping("Custom repeat again\nOptions: go | wait", key="@deploy_secret_corp", kind="deploy_secret_corp") is None
+    skipped = [e for e in diag.read(0) if e.get("kind") == "ping" and e.get("outcome") == "skipped"]
+    assert [e.get("ping_kind") for e in skipped] == ["custom"], skipped
+    # built-in kinds callers pass (ade_basement's trust-prompt, SKILL.md's review-request) keep their own token
+    greenlight.ping("Trust this folder?\nOptions: yes | no", key="ws-t", kind="trust-prompt", ask=True)
+    greenlight.ping("Review requested\nOptions: look | later", key="ws-r", kind="review-request", ask=True)
+    assert [e.get("ping_kind") for e in greenlight.outbox_events()[-2:]] == ["trust-prompt", "review-request"]

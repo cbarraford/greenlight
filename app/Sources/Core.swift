@@ -1845,7 +1845,7 @@ final class Core: ObservableObject {
         let delivery = normalizeDelivery(j["delivery"] as? String)
         let auto = j["auto"] as? [String: Any], aid = auto?["id"] as? String, chose = auto?["choice"] as? String
         if aid == nil, questions.contains(where: { mine($0) && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key && $0.deliveryPolicy == delivery }) {
-            logNotify(pingKind: pk, shown: false, why: "replaced", reply: session == 0)
+            logNotify(pingKind: pk, shown: false, why: delivery == "banner" ? "replaced" : "policy_\(delivery)", reply: session == 0)  // a desk/board repeat never had a banner to replace
             return
         }
         var fresh = true  // a newer ping about the same workspace replaces the open one
