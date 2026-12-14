@@ -1,5 +1,7 @@
 import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
 import tempfile; os.environ["GREENLIGHT_HOME"] = tempfile.mkdtemp()  # before greenlight: never the real ~/.greenlight
+import json
+from pathlib import Path
 import ade_common
 import dash
 import fullsend
@@ -9,43 +11,141 @@ import safety_prompts as sp
 import ws_state
 
 RULE, DASHED = "─" * 160, "╌" * 160
+LAUNCHED = "mc-a1b2c3d4"
 
 
-def screen(cmd='mkdir -p /tmp/v622 && cd /tmp/v622 && cat > cmd.sh <<\'EOF\'', n="2 of 2"):
+def screen(cmd='mkdir -p /tmp/v622 && cd /tmp/v622 && cat > cmd.sh <<\'EOF\'', n="2 of 2", *,
+           body_extra=(), pre=(), post=(), opts=("❯ 1. Yes", " 2. No")):
     """The screen a full-send agent sat on for 9 h (2026-12-13): a subagent's Bash command caught by Claude Code's own rm
     check under bypassPermissions, as the pane drew it."""
-    return ["● Both refuters are running. I'll wait for their verdicts.", "✻ Waiting for 2 background agents to finish", RULE,
+    return [*pre, "● Both refuters are running. I'll wait for their verdicts.", "✻ Waiting for 2 background agents to finish", RULE,
             f" Bash command · from the general-purpose agent                                       ctrl+x r to report unwanted prompt · {n}",
-            "Run shell command", DASHED, f"│ {cmd}", "│ e=$(mktemp) || exit 1; trap 'rm -f \"$e\"' EXIT; rc=0", "│ EOF", DASHED,
-            " This shell -c script runs rm and could not be checked", "Do you want to proceed?", "❯ 1. Yes", " 2. No",
-            "tab to amend · ctrl+x ctrl+k twice to stop background agents · esc to cancel"]
+            "Run shell command", DASHED, f"│ {cmd}", "│ e=$(mktemp) || exit 1; trap 'rm -f \"$e\"' EXIT; rc=0", *body_extra, "│ EOF", DASHED,
+            " This shell -c script runs rm and could not be checked", "Do you want to proceed?", *opts,
+            "tab to amend · ctrl+x ctrl+k twice to stop background agents · esc to cancel", *post]
 
 
 PICKER = ["☐ Push", "", "Do you want to proceed with the push?", "", "❯ 1. Yes, push it", "  2. No, keep it local", "  3. Type something.",
           "", "Enter to select · ↑/↓ to navigate · Esc to cancel"]
+PICKER_SCROLLED_HEADER = ["Long question body continued...", "Do you want to proceed with the push?", "",
+                          "❯ 1. Yes, push it", "  2. No, keep it local", "  3. Type something.",
+                          "", "Enter to select · ↑/↓ to navigate · Esc to cancel"]
+PICKER_FOOTER_ONLY = ["Some question?", "Do you want to proceed with this?", "❯ 1. Yes", "  2. No",
+                      "Enter to select · ↑/↓ to navigate · Esc to cancel"]
+CLAUDE_3OPT = [
+    "╭──────────────────────────────────────────────────────────────╮",
+    "│ Bash command                                                 │",
+    "│   rm -rf /tmp/foo                                            │",
+    "│ Do you want to proceed?                                      │",
+    "│ ❯ 1. Yes                                                     │",
+    "│   2. Yes, and don't ask again for rm commands                │",
+    "│   3. No, and tell Claude what to do differently (esc)        │",
+    "╰──────────────────────────────────────────────────────────────╯",
+]
 
+# Basic prompt parsing and exclusions
 assert ade_common.prompt_ask(screen())["kind"] == "permission" and dash.menu(screen()) == [("1", "Yes"), ("2", "No")]
-assert sp.safety_ask({"tail": PICKER}) is None  # an AskUserQuestion with the same words is a question for you
+assert sp.safety_ask({"tail": PICKER}) is None  # AskUserQuestion with header chip
+assert sp.safety_ask({"tail": PICKER_SCROLLED_HEADER}) is None  # AskUserQuestion whose header scrolled off (Type something + footer)
+assert sp.safety_ask({"tail": PICKER_FOOTER_ONLY}) is None  # AskUserQuestion identified by picker footer alone
 assert sp.safety_ask({"tail": screen(), "draft": "wait, "}) is None  # your unsent text: hands off
+
+# F1: numbered prose starting with "No..." above the dialog must NEVER select option "1" (Yes) or "2" (Yes, always)
+prose_above = ["Summary of checks:", "1. No regressions found in tests", "2. No lint warnings"]
+parsed_2opt = sp._parse_prompt({"tail": screen(pre=prose_above)})
+assert parsed_2opt is not None and parsed_2opt[1] == "2", parsed_2opt
+parsed_3opt = sp._parse_prompt({"tail": prose_above + CLAUDE_3OPT})
+assert parsed_3opt is not None and parsed_3opt[1] == "3", parsed_3opt
+
+# F7a: older scrollback with ☐ / ☒ / ← above the dialog's top rule must NOT suppress a real safety prompt
+scrollback = ["☐ Old answered task", "← Previous tab output", "☒ Completed check"]
+assert sp.safety_ask({"tail": screen(pre=scrollback)}) is not None
+
+# F7b: transcript-backed AskUserQuestion on screen suppresses refusal even without picker chrome
+with tempfile.TemporaryDirectory() as claude_home:
+    wt_path = str(Path(claude_home) / "wt")
+    folder = Path(claude_home) / "projects" / wt_path.replace("/", "-").replace("_", "-").replace(".", "-")
+    folder.mkdir(parents=True)
+    transcript = folder / "sess.jsonl"
+    transcript.write_text(json.dumps({
+        "type": "assistant",
+        "message": {"content": [{"type": "tool_use", "id": "tu1", "name": "AskUserQuestion",
+                                 "input": {"questions": [{"question": "Do you want to proceed with release v2?"}]}}]},
+    }) + "\n")
+    bare_q = ["Do you want to proceed with release v2?", "❯ 1. Yes", "  2. No"]
+    assert sp.safety_ask({"tail": bare_q}, path=wt_path, login=claude_home) is None
+
+# F6a/b/c: prompt_h ignores queue counters, custom status bars, and countdowns, and distinguishes multi-line scripts
 ask = sp.safety_ask({"tail": screen()})
 assert sp.prompt_h(ask, screen(n="1 of 4")) == sp.prompt_h(ask, screen(n="3 of 4")) != sp.prompt_h(ask, screen("rm -rf /tmp/x"))
+status_bar_1 = [RULE, "  ★ custom-status · 12:34 · 45%"]
+status_bar_2 = [RULE, "  ★ custom-status · 12:35 · 48%"]
+assert sp.prompt_h(ask, screen(post=status_bar_1)) == sp.prompt_h(ask, screen(post=status_bar_2)) == sp.prompt_h(ask, screen())
+# Multi-line scripts sharing a first line (like `cd ~/work;`) must hash differently
+s_multi_a = screen("cd ~/work;", body_extra=("│ rm -rf /tmp/one",))
+s_multi_b = screen("cd ~/work;", body_extra=("│ rm -rf /tmp/two",))
+assert sp.prompt_h(sp.safety_ask({"tail": s_multi_a}), s_multi_a) != sp.prompt_h(sp.safety_ask({"tail": s_multi_b}), s_multi_b)
+# Countdown timer changing between ticks on an unboxed prompt must keep the same hash
+cd_1 = [RULE, " Bash command", "   rm -rf /tmp/z",
+        " ⚠ Claude Code will automatically block this request in 1:09, to avoid holding up an unattended session",
+        " Do you want to proceed?", " ❯ 1. Yes", "   2. No"]
+cd_2 = [RULE, " Bash command", "   rm -rf /tmp/z",
+        " ⚠ Claude Code will automatically block this request in 0:31, to avoid holding up an unattended session",
+        " Do you want to proceed?", " ❯ 1. Yes", "   2. No"]
+assert sp.prompt_h(sp.safety_ask({"tail": cd_1}), cd_1) == sp.prompt_h(sp.safety_ask({"tail": cd_2}), cd_2)
 
 clock = [1_000_000.0]
 sp.time.time = lambda: clock[0]
 sp.time.sleep = lambda s: None
-fullsend.is_member = lambda r: True
+sp._session_login = lambda ag: None
 harness.conf = lambda name: {"bypass": True}
+real_waiting_term = dash.waiting_term
 woken, sent = [], []
 fullsend.wake = lambda r, at=None, **k: woken.append(at)
-row = lambda name="ws", created=1: {"name": name, "card": name, "path": "/x/" + name, "next": {"step": "reviewed", "owner": "me"},
-                                    "agent": {"state": "waiting", "type": "claude", "created": created}}
+
+# Helper to enroll a row in real fullsend state (or customize)
+def make_row(name="ws", created=1, wid=None, member=True, **extra):
+    path = wid or f"/x/{name}"
+    r = {"id": path, "name": name, "card": name, "path": path, "branch": "feat",
+         "next": {"step": "reviewed", "owner": "me"},
+         "agent": {"state": "waiting", "type": "claude", "created": created, "pane_key": f"basement:%{name}"}}
+    r.update(extra)
+    fullsend.set_member(path, name, name, member, wid=path, branch="feat")
+    return r
 
 
-def drive(screens):
-    """The agent's terminal on a queue of screens; a key sent pops one. Only orca is stubbed: the real menu reading runs."""
+def drive(screens, *, wid="/x/ws", session=LAUNCHED, agent_type="claude", pane_key="basement:%ws", created=1,
+          external=False, post_screen=None, fail_send_at=None):
+    """The agent's terminal on a queue of screens; a key sent pops one. Exercises real menu reading + terminal read."""
+    ret_wid = wid
     queue = list(screens)
-    dash.waiting_term = lambda name, done_ok=False: ({}, {"state": "waiting"}, "term-1", {"tail": queue[0]}) if queue else "not waiting"
-    greenlight.orca = lambda *a: (sent.append(a), queue.pop(0))[0]
+    working_tail = post_screen if post_screen is not None else ["✻ Working on fix…"]
+    send_count = [0]
+
+    def fake_wt(name, done_ok=False, *, wid=None):
+        if not queue:
+            return "not waiting"
+        w = {"worktreeId": ret_wid, "displayName": name, "path": ret_wid}
+        ag = {"state": "waiting", "agentType": agent_type, "session": session, "paneKey": pane_key, "createdAt": created,
+              **({"external": True} if external else {})}
+        return w, ag, "term-1", {"tail": queue[0]}
+
+    def fake_orca(*a):
+        if a[:2] == ("terminal", "send"):
+            send_count[0] += 1
+            if fail_send_at == send_count[0]:
+                raise RuntimeError("transient tmux error")
+            sent.append(a)
+            if queue:
+                queue.pop(0)
+            return {}
+        if a[:2] == ("terminal", "read"):
+            tail = queue[0] if queue else working_tail
+            return {"terminal": {"handle": "term-1", "tail": tail, "draft": ""}}
+        raise AssertionError(f"unexpected orca call: {a}")
+
+    dash.waiting_term = fake_wt
+    greenlight.orca = fake_orca
     sent.clear()
 
 
@@ -54,48 +154,191 @@ def tick(r, wait=0):
     return sp.run([r])
 
 
-# first sight: GRACE to answer it yourself; the row is off your queue this tick and the tick wakes for then
+# first sight: GRACE to answer it yourself; the row is off your queue this tick and the tick wakes for seen + GRACE
+r = make_row()
 drive([screen()])
-r = row()
 assert tick(r) == [] and not sent and r["next"]["asked"] and woken[-1] == clock[0] + sp.GRACE
+first_seen = clock[0]
+
+# F11: an intervening micro-tick partway through GRACE wakes at first_seen + GRACE, NOT now + GRACE
+r = make_row()
+drive([screen()])
+assert tick(r, 25) == [] and not sent and woken[-1] == first_seen + sp.GRACE
+
 # GRACE later: a queue of three from parallel subagents goes in one pass, each with its "No" key, as full send's answer
+r = make_row()
 drive([screen(), screen("rm -rf /tmp/a1", "2 of 3"), screen("rm -rf /tmp/a2", "3 of 3")])
-r = row()
-assert tick(r, sp.GRACE) == ["refused 3 safety prompt(s) for ws"], sent
+assert tick(r, sp.GRACE - 25) == ["refused 3 safety prompt(s) for ws"], sent
 assert sent == [("terminal", "send", "--terminal", "term-1", "--text", "2")] * 3
 assert r["agent"]["state"] == "working" and r["next"]["owner"] == "working"
 hist = greenlight.history_file("ws").read_text()
 assert hist.count("full send refused a Claude Code safety prompt") == 3 and "you answered" not in hist
 
 # loop guard: the same command again is yours, and so is every later prompt of that agent session, however long after
+r = make_row()
 drive([screen("rm -rf /tmp/a1")])
-r = row()
 assert tick(r, 30) == [] and not sent and r["next"]["owner"] == "me" and not r["next"].get("asked")
 card = ws_state.load("ws")
 assert any("same command again" in a["summary"] for a in card["activity"])
 for later in (sp.GRACE, 24 * 3600):
     drive([screen(f"rm -rf /tmp/new{later}")])
-    assert tick(row(), later) == [] and not sent, later  # sticky: not a rate limit that refills
+    assert tick(make_row(), later) == [] and not sent, later  # sticky: not a rate limit that refills
 assert sum("left for you" in a["summary"] for a in ws_state.load("ws")["activity"]) == 1  # told once
-# a new dispatch is a new session: its prompts are refused again
-drive([screen("rm -rf /tmp/a1")])
-assert tick(row(created=2), 0) == [] and not sent  # first sight in the new session: grace
-assert tick(row(created=2), sp.GRACE) == ["refused 1 safety prompt(s) for ws"]
 
-# a stream of new commands: MAX_DENIES refused, then the session is yours
-drive([screen(f"rm -rf /tmp/b{i}") for i in range(10)])
-tick(row("w2"), 0)
-assert tick(row("w2"), sp.GRACE) and len(sent) == sp.MAX_DENIES, len(sent)
+# a new dispatch is a new session: its prompts are refused again
+r = make_row(created=2)
+drive([screen("rm -rf /tmp/a1")], created=2)
+assert tick(r, 0) == [] and not sent  # first sight in the new session: grace
+r = make_row(created=2)
+drive([screen("rm -rf /tmp/a1")], created=2)
+assert tick(r, sp.GRACE) == ["refused 1 safety prompt(s) for ws"]
+
+# F4: hitting MAX_DENIES mid-queue leaves r waiting / owner="me" so phase_me notifies the user immediately
+r2 = make_row("w2")
+drive([screen(f"rm -rf /tmp/b{i}") for i in range(10)], wid="/x/w2", pane_key="basement:%w2")
+tick(r2, 0)
+r2 = make_row("w2")
+assert tick(r2, sp.GRACE) == [f"refused {sp.MAX_DENIES} safety prompt(s) for w2"] and len(sent) == sp.MAX_DENIES, len(sent)
+assert r2["agent"]["state"] == "waiting" and r2["next"]["owner"] == "me"
 assert any("refused for this agent already" in a["summary"] for a in ws_state.load("w2")["activity"])
 
-# only a waiting full-send bypass Claude agent, never a question
-drive([screen("rm -rf /tmp/d")])
-for r, conf, member in ((row("w4"), {}, True), (row("w4"), {"bypass": True}, False),
-                        ({**row("w4"), "agent": {"state": "waiting", "type": "codex"}}, {"bypass": True}, True),
-                        ({**row("w4"), "agent": {"state": "waiting", "type": "claude", "asking": {"kind": "question"}}}, {"bypass": True}, True)):
-    harness.conf, fullsend.is_member = (lambda name, c=conf: c), (lambda x, m=member: m)
-    assert tick(r, sp.GRACE) == [] and not sent
-harness.conf, fullsend.is_member = (lambda name: {"bypass": True}), (lambda x: True)
-drive([PICKER])
-assert tick(row("w5"), sp.GRACE) == [] and not sent and tick(row("w5"), sp.GRACE) == [] and not sent
+# F4: queue of 1 safety prompt followed by an AskUserQuestion picker keeps r waiting / owner="me"
+r_pick = make_row("wpick")
+drive([screen("rm -rf /tmp/p1")], wid="/x/wpick", pane_key="basement:%wpick", post_screen=PICKER)
+tick(r_pick, 0)
+r_pick = make_row("wpick")
+assert tick(r_pick, sp.GRACE) == ["refused 1 safety prompt(s) for wpick"]
+assert r_pick["agent"]["state"] == "waiting" and r_pick["next"]["owner"] == "me"
+
+# F5a: failed terminal send must NOT record denial or falsely trip "same command again" on the next tick
+r_err = make_row("werr")
+drive([screen("rm -rf /tmp/transient")], wid="/x/werr", pane_key="basement:%werr", fail_send_at=1)
+tick(r_err, 0)
+r_err = make_row("werr")
+assert tick(r_err, sp.GRACE) == [] and not sent
+assert not (ws_state.load("werr").get("safety") or {}).get("denies")
+assert not (ws_state.load("werr").get("safety") or {}).get("handback")
+# Next tick succeeds cleanly!
+r_err = make_row("werr")
+drive([screen("rm -rf /tmp/transient")], wid="/x/werr", pane_key="basement:%werr")
+assert tick(r_err, 10) == ["refused 1 safety prompt(s) for werr"]
+
+# F5b: exception in one workspace does NOT abort subsequent full-send rows in the same tick
+r_bad = make_row("wbad")
+r_good = make_row("wgood")
+# Prime grace for both
+drive([screen("rm -rf /tmp/g1")], wid="/x/wgood", pane_key="basement:%wgood")
+tick(r_good, 0)
+clock[0] += sp.GRACE
+orig_wt = dash.waiting_term
+def bad_then_good_wt(name, done_ok=False, *, wid=None):
+    if name == "wbad":
+        raise RuntimeError("boom on wbad")
+    return orig_wt(name, done_ok=done_ok, wid=wid)
+dash.waiting_term = bad_then_good_wt
+assert sp.run([r_bad, r_good]) == ["refused 1 safety prompt(s) for wgood"]
+
+# F8: slow redraw (screen still shows same prompt for 2 polls before clearing) must NOT trip duplicate-command handback
+r_slow = make_row("wslow")
+slow_reads = [screen("rm -rf /tmp/slow1"), screen("rm -rf /tmp/slow1"), ["✻ Working…"]]
+drive([screen("rm -rf /tmp/slow1")], wid="/x/wslow", pane_key="basement:%wslow")
+tick(r_slow, 0)
+r_slow = make_row("wslow")
+drive([screen("rm -rf /tmp/slow1")], wid="/x/wslow", pane_key="basement:%wslow")
+orig_orca = greenlight.orca
+def slow_orca(*a):
+    if a[:2] == ("terminal", "read"):
+        return {"terminal": {"handle": "term-1", "tail": slow_reads.pop(0), "draft": ""}}
+    return orig_orca(*a)
+greenlight.orca = slow_orca
+assert tick(r_slow, sp.GRACE) == ["refused 1 safety prompt(s) for wslow"]
+assert r_slow["agent"]["state"] == "working" and not (ws_state.load("wslow").get("safety") or {}).get("handback")
+
+# F8: truly stuck on same prompt past POLL_TRIES backs off without tripping duplicate-command handback in the same tick
+r_stuck = make_row("wstuck")
+drive([screen("rm -rf /tmp/stuck1")], wid="/x/wstuck", pane_key="basement:%wstuck", post_screen=screen("rm -rf /tmp/stuck1"))
+tick(r_stuck, 0)
+r_stuck = make_row("wstuck")
+assert tick(r_stuck, sp.GRACE) == ["refused 1 safety prompt(s) for wstuck"]
+assert r_stuck["agent"]["state"] == "waiting" and r_stuck["next"]["owner"] == "me"
+assert not (ws_state.load("wstuck").get("safety") or {}).get("handback")
+
+# F3: manually opened Basement tab (mc-<base36>) and external agents are never refused
+r_manual = make_row("wman")
+drive([screen("rm -rf /tmp/manual")], wid="/x/wman", pane_key="basement:%wman", session="mc-zz99k")
+assert tick(r_manual, 0) == [] and tick(r_manual, sp.GRACE) == [] and not sent
+
+# F2: dash.waiting_term(name, wid=...) disambiguates two repos sharing a displayName
+orig_live = dash.live_agents
+try:
+    w_a = {"worktreeId": "/repo-a/fix-ci", "displayName": "fix-ci", "path": "/repo-a/fix-ci"}
+    w_b = {"worktreeId": "/repo-b/fix-ci", "displayName": "fix-ci", "path": "/repo-b/fix-ci"}
+    ag_a = {"state": "waiting", "agentType": "claude", "session": LAUNCHED, "paneKey": "basement:%1", "createdAt": 1}
+    ag_b = {"state": "waiting", "agentType": "claude", "session": LAUNCHED, "paneKey": "basement:%2", "createdAt": 2}
+    dash.waiting_term = real_waiting_term
+    dash.live_agents = lambda: {"/repo-a/fix-ci": (w_a, ag_a), "/repo-b/fix-ci": (w_b, ag_b)}
+    def orca_two(*a):
+        if a[:2] == ("terminal", "list"):
+            return {"terminals": [
+                {"worktreeId": "/repo-a/fix-ci", "tabId": "basement", "leafId": "%1", "handle": "%1", "lastOutputAt": 10},
+                {"worktreeId": "/repo-b/fix-ci", "tabId": "basement", "leafId": "%2", "handle": "%2", "lastOutputAt": 20},
+            ]}
+        if a[:2] == ("terminal", "read"):
+            return {"terminal": {"handle": a[3], "tail": screen("rm -rf /tmp/repo-b"), "draft": ""}}
+        raise AssertionError(a)
+    greenlight.orca = orca_two
+    wt_b = dash.waiting_term("fix-ci", wid="/repo-b/fix-ci")
+    assert not isinstance(wt_b, str) and wt_b[0]["worktreeId"] == "/repo-b/fix-ci" and wt_b[2] == "%2", wt_b
+finally:
+    dash.live_agents = orig_live
+
+# F2/F3: _live_matches rejects mismatched worktreeId, non-claude live agent, mismatched pane/session, and external
+r_m = make_row("wmatch")
+for overrides in ({"wid": "/x/other"}, {"agent_type": "codex"}, {"pane_key": "basement:%other"}, {"created": 99}, {"external": True}):
+    drive([screen("rm -rf /tmp/m")], **{"wid": "/x/wmatch", "pane_key": "basement:%wmatch", **overrides})
+    assert tick(r_m, 0) == [] and tick(r_m, sp.GRACE) == [] and not sent, overrides
+
+# F9a: turning Full send off mid-queue halts subsequent queued refusals
+r_opt = make_row("wopt")
+drive([screen("rm -rf /tmp/o1"), screen("rm -rf /tmp/o2", "2 of 2")], wid="/x/wopt", pane_key="basement:%wopt")
+tick(r_opt, 0)
+r_opt = make_row("wopt")
+drive([screen("rm -rf /tmp/o1"), screen("rm -rf /tmp/o2", "2 of 2")], wid="/x/wopt", pane_key="basement:%wopt")
+orig_orca2 = greenlight.orca
+def opt_out_after_first(*a):
+    res = orig_orca2(*a)
+    if a[:2] == ("terminal", "send"):
+        fullsend.set_member("/x/wopt", "wopt", "wopt", False, wid="/x/wopt", branch="feat")
+    return res
+greenlight.orca = opt_out_after_first
+assert tick(r_opt, sp.GRACE) == ["refused 1 safety prompt(s) for wopt"] and len(sent) == 1
+assert r_opt["agent"]["state"] == "waiting" and r_opt["next"]["owner"] == "me"
+
+# Wrapped 2-line Claude permission question is still parsed cleanly
+wrapped_q = [RULE, " Edit file", " scripts/safety_prompts.py",
+             "Do you want to make this edit to", "scripts/safety_prompts.py?", "❯ 1. Yes", "  2. No"]
+parsed_w = sp._parse_prompt({"tail": wrapped_q})
+assert parsed_w is not None and parsed_w[1] == "2", parsed_w
+
+# F9a/b: stale _fs_generation, _card_error, and non-candidates are skipped
+r_gen = make_row("wgen")
+drive([screen("rm -rf /tmp/gen")], wid="/x/wgen", pane_key="basement:%wgen")
+assert tick({**r_gen, "_fs_generation": "stale-gen"}, sp.GRACE) == [] and not sent
+assert tick({**r_gen, "_card_error": True}, sp.GRACE) == [] and not sent
+
+# only a waiting full-send bypass Claude agent, never external or a question
+drive([screen("rm -rf /tmp/d")], wid="/x/w4", pane_key="basement:%w4")
+for r_case, conf, member in (
+    (make_row("w4", member=True), {}, True),
+    (make_row("w4", member=False), {"bypass": True}, False),
+    ({**make_row("w4", member=True), "agent": {"state": "waiting", "type": "codex", "created": 1}}, {"bypass": True}, True),
+    ({**make_row("w4", member=True), "agent": {"state": "waiting", "type": "claude", "external": True, "created": 1}}, {"bypass": True}, True),
+    ({**make_row("w4", member=True), "agent": {"state": "waiting", "type": "claude", "asking": {"kind": "question"}, "created": 1}}, {"bypass": True}, True),
+):
+    harness.conf = lambda name, c=conf: c
+    assert tick(r_case, sp.GRACE) == [] and not sent
+harness.conf = lambda name: {"bypass": True}
+r5 = make_row("w5")
+drive([PICKER], wid="/x/w5", pane_key="basement:%w5")
+assert tick(r5, sp.GRACE) == [] and not sent and tick(r5, sp.GRACE) == [] and not sent
 print("ok")

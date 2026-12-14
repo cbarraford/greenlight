@@ -2538,10 +2538,15 @@ MENU_RE = re.compile(r"^\s*(?:[❯›●▸>]\s*)?(\d)\.\s+(\S.*)$")
 MENU_KEY_RE = re.compile(r"\d")  # what an option click sends: its digit, nothing else
 
 
-def waiting_term(name, done_ok=False):
+def waiting_term(name, done_ok=False, *, wid=None):
     """(worktree, agent, terminal handle, terminal read) for the workspace's waiting agent, or an error string.
-    done_ok: an agent that ended its turn at its prompt ("done") counts too: a chat's reply ends that way."""
-    w, ag = next(((w, ag) for w, ag in live_agents().values() if w["displayName"] == name), (None, None))
+    done_ok: an agent that ended its turn at its prompt ("done") counts too: a chat's reply ends that way.
+    wid: resolve by unique worktreeId instead of bare displayName (required when callers must not collide across repos)."""
+    live = live_agents()
+    if wid:
+        w, ag = live.get(wid) or next(((w, ag) for w, ag in live.values() if w.get("worktreeId") == wid), (None, None))
+    else:
+        w, ag = next(((w, ag) for w, ag in live.values() if w["displayName"] == name), (None, None))
     if not w:
         return f"no workspace {name}"
     state = (ag or {}).get("state")
