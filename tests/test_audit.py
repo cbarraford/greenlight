@@ -633,6 +633,12 @@ g("update-ref", "refs/remotes/origin/main", old_target)
 with mock.patch.object(audit, "forge_diff", return_value=None) as fd:
     e = audit.merge_audit(wt, sha="0" * 40, target="main", goal="Merge #1", project="octo/x", iid=3)
 assert not e["ok"] and "no diff" in e["error"] and fd.call_args.args == ("octo/x", 3, None, "0" * 40) and "couldn't run" in audit.summary(e), e
+# an inconclusive scope audit still shows the parts that named a file and reason (#533's hold hid them)
+fail = lambda c, ev: {"contract": "NoScopeCreep", "check": c, "p_broken": 0.8, "evidence": ev}
+s = audit.summary({"inconclusive": True, "failed": [fail("diff_matches_goal", ""), fail("diff_matches_goal@2", "scripts/chat.py: refactor beyond the goal")]})
+assert s.startswith("Scope audit inconclusive") and "diff_matches_goal@2, p=0.80) scripts/chat.py: refactor beyond the goal" in s, s
+assert "(diff_matches_goal," not in s, s  # the part with no reason isn't listed as a finding
+assert not audit.summary({"inconclusive": True, "failed": [fail("diff_matches_goal", "")]}).endswith("."), "greenlight appends '. Merge anyway?'"
 calls.clear()
 assert audit.merge_audit(wt, sha="0" * 40)["error"] and not calls  # a fresh error is cached too (no hammering)...
 f = audit.state_dir() / f"{audit.key(wt, '0' * 40)}.json"

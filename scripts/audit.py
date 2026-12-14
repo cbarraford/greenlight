@@ -1509,14 +1509,19 @@ def merge_verdict(ws, mr):
     return {"ok": False, "failed": [], "pending": True}
 
 
+def _failures(failed):
+    return "; ".join(f"{f['contract']} ({f['check']}, p={f['p_broken']:.2f})" + (f" {f['evidence']}" if f.get("evidence") else "") for f in failed)
+
+
 def summary(res):
-    if res.get("inconclusive"):
-        return "Scope audit inconclusive after reassessment. A file or change and reason are missing."
+    if res.get("inconclusive"):  # the parts that did name a file and reason still show: they're the actionable ones
+        found = _failures([f for f in res.get("failed") or [] if f.get("evidence")])
+        return "Scope audit inconclusive after reassessment: a file or change and reason are missing" + (f". Found: {found}" if found else "")
     if res.get("pending"):
         return "auditing"
     if res.get("error"):
         return f"the audit couldn't run ({res['error']})"
-    return "; ".join(f"{f['contract']} ({f['check']}, p={f['p_broken']:.2f})" + (f" {f['evidence']}" if f.get("evidence") else "") for f in res["failed"]) or "passed"
+    return _failures(res["failed"]) or "passed"
 
 
 def once(f, stale=None):
