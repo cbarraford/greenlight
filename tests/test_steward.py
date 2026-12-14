@@ -777,3 +777,36 @@ def test_full_send_member_head_drift_is_confirmed_by_chief(
     moved3 = {**r3, "mr": {**r3["mr"], "sha": "new4444"}}
     orchestrate.act([moved3], {r3["card"]: ws_state.load(r3["card"])}, orchestrate.plan([moved3], {r3["card"]: ws_state.load(r3["card"])}, judge=False))
     assert pings[-1][1] == "merge-held" and ws_state.load(r3["card"])["steward_drift"]["kind"] == "head_changed"
+
+
+def test_rereview_inconclusive_preserves_evidenced_findings_in_ping_and_note(
+    gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pings: list[str] = []
+    monkeypatch.setattr(greenlight, "ping", lambda text, **kw: pings.append(text) or {"asked": "1"})
+    monkeypatch.setattr(greenlight, "pinged", dict)
+    monkeypatch.setattr(orchestrate, "local_gate_failure", lambda *a, **kw: None)
+    wt = tmp_path / "wt-inconclusive"
+    wt.mkdir()
+    r = _make_row(63, sha="deadbeef1234", path=str(wt))
+    _write_last(gl_home, [r])
+    ws_state.observe(r)
+    ws_state.set_steward(r["card"], True, row=r)
+    long_reason = "scripts/agent_sessions.py: unrelated session refactor " + ("detail " * 60) + "end."
+    verdict = {
+        "ok": False,
+        "inconclusive": True,
+        "failed": [
+            {"contract": "NoScopeCreep", "check": "diff_matches_goal", "p_broken": 0.8, "evidence": ""},
+            {"contract": "NoScopeCreep", "check": "diff_matches_goal@2", "p_broken": 0.85, "evidence": long_reason},
+            {"contract": "SafeToPublish", "check": "no_secrets_or_pii", "p_broken": 0.9, "evidence": ""},
+        ],
+    }
+    monkeypatch.setattr(audit, "merge_audit", lambda *a, **kw: verdict)
+    out = orchestrate._act_rereview(r, r["name"], {"sha": "deadbeef1234", "target": "main"})
+    expected_scope = "scripts/agent_sessions.py: unrelated session refactor"
+    expected_secret = "SafeToPublish (no_secrets_or_pii, p=0.90)"
+    assert pings and expected_secret in pings[0] and expected_scope in pings[0], pings
+    assert out and expected_secret in out[0] and expected_scope in out[0], out
+    assert pings[0].index(expected_secret) < pings[0].index(expected_scope), pings
+    assert "(diff_matches_goal," not in pings[0] and ".; " not in pings[0] and ".)." not in pings[0], pings

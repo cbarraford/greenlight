@@ -1517,7 +1517,7 @@ def _rereview_fail_closed(r, name, sha, target, summary, reason):
         ws_state.save(c)
     if r.get("_retry_review") or not _review_question_delivered(hold):
         url = mr.get("web_url") or ""
-        sent = greenlight.ping(f"{name}: {reason.lower()} at {sha[:8]} ({summary[:160]}). {url}\nOptions: retry on next tick | leave it",
+        sent = greenlight.ping(f"{name}: {reason.lower()} at {sha[:8]} ({hold['summary']}). {url}\nOptions: retry on next tick | leave it",
                                key=ping_key, ws=[r["id"]], kind="agent-stuck", ask=True)
         if not sent:
             return [f"left {name}: diff re-review failed closed, retry question could not be delivered"]
@@ -1529,7 +1529,7 @@ def _rereview_fail_closed(r, name, sha, target, summary, reason):
     if hold.get("retry_at"):
         fullsend.wake(r, hold["retry_at"])
     log({"ws": name, "mr": ref, "did": "rereview held", "ok": False})
-    return [f"left {name}: {reason.lower()} (fail-closed): {summary[:120]}"]
+    return [f"left {name}: {reason.lower()} (fail-closed): {hold['summary']}"]
 
 
 def _repair_row(r):
