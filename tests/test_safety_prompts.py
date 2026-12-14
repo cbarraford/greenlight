@@ -355,6 +355,22 @@ dup_card = ws_state.load("wdup")
 assert (dup_card.get("safety") or {}).get("handback")
 assert any("same command again" in a["summary"] for a in dup_card["activity"])
 
+# PR 628 review: the refused prompt still on screen while a parallel subagent queues another ("1 of 3" -> "1 of 4") is not
+# the next prompt: no second refusal of the same hash, so no loop-guard hand-back; the tick backs off still waiting
+assert sp._queue_advanced("1 of 3", "2 of 3") and sp._queue_advanced("1 of 3", "1 of 2")
+assert not sp._queue_advanced("1 of 3", "1 of 4") and not sp._queue_advanced("1 of 3", "1 of 3")
+assert not sp._queue_advanced("", "1 of 2") and not sp._queue_advanced("1 of 2", "")
+r_race = make_row("wrace")
+drive([screen("rm -rf /tmp/race", "1 of 3")], wid="/x/wrace", pane_key="basement:%wrace")
+tick(r_race, 0)
+r_race = make_row("wrace")
+drive([screen("rm -rf /tmp/race", "1 of 3"), screen("rm -rf /tmp/race", "1 of 4")], wid="/x/wrace", pane_key="basement:%wrace")
+assert tick(r_race, sp.GRACE) == ["refused 1 safety prompt(s) for wrace"] and len(sent) == 1, sent
+assert r_race["agent"]["state"] == "waiting" and r_race["next"]["owner"] == "me"
+race_card = ws_state.load("wrace")
+assert not (race_card.get("safety") or {}).get("handback"), race_card.get("safety")
+assert not any("same command again" in a["summary"] for a in race_card["activity"])
+
 # R1.3/R2.1/R3.7: post-send _record_deny failure still counts the refusal, halts the loop, keeps waiting, and logs diag error
 diag_events = []
 orig_diag_event = diag.event

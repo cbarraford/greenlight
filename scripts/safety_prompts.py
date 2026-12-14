@@ -36,6 +36,7 @@ NO_RE = re.compile(r"^no\b", re.I)
 RULE_TOP_RE = re.compile(r"^[─━═╭╰]+[─━═╭╮╰╯]*$")
 DASHED_RE = re.compile(r"^[╌┄┈]+$")
 QUEUE_RE = re.compile(r"\b\d+ of \d+\b")
+QUEUE_NUM_RE = re.compile(r"(\d+) of (\d+)")
 PICKER_CHIP_RE = re.compile(r"^\s*(?:☐|☒|Ask · )")
 PICKER_OPT_RE = re.compile(r"^(?:type something(?: else)?\.?|chat about (?:this|it)\.?)$", re.I)
 PICKER_FOOT_RE = re.compile(r"enter to select\b|↑/↓ to navigate\b|enter continue\b", re.I)
@@ -287,6 +288,16 @@ def _screen_waiting(rd, *, path="", login=None):
     return ade_common.screen_state(tail, _ask_checked=True).get("state") in ("waiting_for_user", "unsent_draft")
 
 
+def _queue_advanced(prev, cur):
+    """True when the "i of M" counter moved past the refused prompt: i rose, or M fell at the same i.
+    M rising at the same i is a new prompt queued behind the one still on screen, not the next one."""
+    a, b = QUEUE_NUM_RE.fullmatch(prev or ""), QUEUE_NUM_RE.fullmatch(cur or "")
+    if not a or not b:
+        return False
+    (i0, m0), (i1, m1) = (int(a[1]), int(a[2])), (int(b[1]), int(b[2]))
+    return i1 > i0 or (i1 == i0 and m1 < m0)
+
+
 def _wait_next(r, handle, prev_h, prev_queue, settle, *, path="", login=None):
     """Wait for the just-refused prompt to clear or advance.
     Returns (status, rd, parsed) where status is 'gone' | 'error' | 'stuck' | 'cleared' | 'next'."""
@@ -304,7 +315,7 @@ def _wait_next(r, handle, prev_h, prev_queue, settle, *, path="", login=None):
         parsed = parse_prompt(rd, path=path, login=login)
         if parsed is None:
             return "cleared", rd, None
-        if parsed.h != prev_h or parsed.queue != prev_queue:
+        if parsed.h != prev_h or _queue_advanced(prev_queue, parsed.queue):
             return "next", rd, parsed
     return "stuck", rd, None
 

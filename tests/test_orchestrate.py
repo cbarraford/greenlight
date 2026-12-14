@@ -1851,4 +1851,46 @@ finally:
     fullsend.set_member(_fs_oot_path, "fs-oot-607", "fs-oot-607", False)
     greenlight.CONFIG["agents"] = _prev_agents
 
+# ---- tick: the safety step runs before `me`; a safety prompt in its GRACE asks nothing, a hand-back asks you (PR 628 review)
+import safety_prompts
+_sp_row = row("safety-tick", step="verified", owner="me", action="Answer the agent's safety prompt",
+              agent={"state": "waiting", "type": "claude", "last": ""}) | {"card": "safety-tick"}
+_sp_order, _sp_verdict, _sp_pings = [], ["wait"], []
+_real_sp_run, _real_phase_me, _real_script = safety_prompts.run, orchestrate.phase_me, orchestrate.script
+def _sp_traced_run(rows):
+    _sp_order.append("safety")
+    return _real_sp_run(rows)
+def _sp_traced_me(rows, cards):
+    _sp_order.append("me")
+    return _real_phase_me(rows, cards)
+def _sp_orca(*a, **kw):
+    if a[:2] == ("worktree", "ps"):
+        return {"worktrees": [{"worktreeId": _sp_row["id"], "comment": "", "branch": _sp_row["branch"], "linkedPR": 1, "agents": []}]}
+    return {}
+(HOME / "last.json").write_text(json.dumps({"rows": [_sp_row]}))
+orchestrate.script = lambda *a, **kw: (0, "")
+try:
+    with mock.patch.object(safety_prompts, "candidate", return_value=True), \
+            mock.patch.object(safety_prompts, "_run_row", side_effect=lambda r, dash, settle: (0, _sp_verdict[0], True)), \
+            mock.patch.object(orchestrate.safety_prompts, "run", side_effect=_sp_traced_run), \
+            mock.patch.object(orchestrate, "phase_me", side_effect=_sp_traced_me), \
+            mock.patch.object(orchestrate, "act", return_value=[]), \
+            mock.patch.object(orchestrate, "current_mr_state", side_effect=orchestrate.scanned_mr_state), \
+            mock.patch.object(orchestrate, "live_worktree", side_effect=lambda r, snapshot=None: (snapshot or {}).get(r["id"])), \
+            mock.patch.object(greenlight, "orca", side_effect=_sp_orca), \
+            mock.patch.object(greenlight, "pinged", return_value={}), \
+            mock.patch.object(greenlight, "ping", side_effect=lambda text, key=None, ws=(), kind=None:
+                              (_sp_pings.append(key), {"asked": "test"})[1]):
+        _sp_out = orchestrate.tick()  # first sight: in GRACE, the next tick refuses it, so nobody is pinged
+        assert _sp_order == ["safety", "me"] and _sp_out["phases"]["safety"]["ok"], (_sp_order, _sp_out)
+        assert _sp_out["phases"]["me"] == {"ok": True, "pinged": []} and not _sp_pings, (_sp_out, _sp_pings)
+        _sp_order.clear()
+        _sp_verdict[0] = "user"  # hand-back: the loop guard gave it to you, so `me` asks
+        _sp_out = orchestrate.tick()
+        assert _sp_order == ["safety", "me"] and _sp_out["phases"]["me"]["pinged"] == ["safety-tick"], (_sp_order, _sp_out)
+        assert _sp_pings == [_sp_row["id"]], _sp_pings
+finally:
+    orchestrate.script = _real_script
+print("safety tick ok")
+
 print("test_orchestrate ok")
