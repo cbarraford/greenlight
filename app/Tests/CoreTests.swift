@@ -3130,13 +3130,17 @@ func runDesktopAnswerTests(check: (String, Bool) -> Void) {
         app.greenlight.localLimitUntil = [:]
         try install("codex", "echo 'warning: config file ignored'; echo 'Not logged in \u{00B7} Please run /login' >&2")
         check("desktop helpers move on from a plain sign-in line at exit 0", reply([codex, agy]) == "Antigravity" && !app.greenlight.isLocallyCapped("codex"))
-        // a dev copy's run on the host's CLI, through the real shell template (under noclobber, as a login profile may set):
+        // a dev copy's run on the host's CLI, through the real shell template (under errexit + noclobber, as a login profile may set):
         // its stderr comes back apart from the reply
         let fakeShell = dir.appendingPathComponent("loginsh")
-        try "#!/bin/sh\nset -C\neval \"$2\"\n".write(to: fakeShell, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\nset -eC\neval \"$2\"\n".write(to: fakeShell, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeShell.path)
         let hostTmp = dir.appendingPathComponent("host-tmp")
         try FileManager.default.createDirectory(at: hostTmp, withIntermediateDirectories: false)
+        // macOS /usr/bin/mktemp ignores TMPDIR without -p, so route the test's mktemp calls into hostTmp
+        let fakeMktemp = dir.appendingPathComponent("mktemp")
+        try "#!/bin/sh\nexec /usr/bin/mktemp -p \"$TMPDIR\" \"$@\"\n".write(to: fakeMktemp, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeMktemp.path)
         let savedSsh = sshOverride
         defer { sshOverride = savedSsh }
         sshOverride = { remote, _, stdin, onLine, onExit in
@@ -3166,16 +3170,21 @@ func runDesktopAnswerTests(check: (String, Bool) -> Void) {
               ok.code == 0 && statusReply(toollessReply("codex", ok.out)) == "Codex" && ok.err.contains("Reading prompt")
               && hostSignedOut.code == 1 && hostSignedOut.out.isEmpty && isAuthErrorText(toollessFailureText("codex", out: hostSignedOut.out, err: hostSignedOut.err)))
         let hostQuotaFail = try hostRun("echo 'HTTP 429 Too Many Requests' >&2; exit 1")
+        check("a dev copy's host CLI run surfaces a failed quota line even under errexit",
+              hostQuotaFail.code == 1 && hostQuotaFail.out.isEmpty && isLimitErrorText(toollessFailureText("codex", out: hostQuotaFail.out, err: hostQuotaFail.err)))
         let hostQuotaErr0 = try hostRun("echo 'HTTP 429 Too Many Requests' >&2")
+        check("a dev copy's host CLI run surfaces an exit-0 quota line on stderr",
+              hostQuotaErr0.code == 0 && hostQuotaErr0.out.isEmpty && isLimitErrorText(toollessFailureText("codex", out: hostQuotaErr0.out, err: hostQuotaErr0.err)))
         let hostQuotaOut0 = try hostRun("echo 'Reading prompt from stdin...' >&2; echo 'HTTP 429 Too Many Requests'")
+        check("a dev copy's host CLI run surfaces an exit-0 quota line on stdout",
+              hostQuotaOut0.code == 0 && toollessReply("codex", hostQuotaOut0.out).isEmpty && !toollessExitTookTool("codex", hostQuotaOut0.out)
+              && isLimitErrorText(toollessFailureText("codex", out: hostQuotaOut0.out, err: hostQuotaOut0.err)))
+        let sawTmp = try hostRun(#"test -n "$(ls -A "$TMPDIR")" && "# + codexSays(#""{\"line\":\"Tmp\"}""#))
+        var abortCode: Int32 = -1
+        askHostCLI("kill -TERM $$", stdin: "", on: "devbox") { code, _, _ in abortCode = code }
         let hostTmpClean = (try? FileManager.default.contentsOfDirectory(atPath: hostTmp.path))?.isEmpty == true
-        check("a dev copy's host CLI run surfaces failed and exit-0 quota lines and cleans its temp files",
-              hostQuotaFail.code == 1 && hostQuotaFail.out.isEmpty && isLimitErrorText(toollessFailureText("codex", out: hostQuotaFail.out, err: hostQuotaFail.err))
-              && hostQuotaErr0.code == 0 && hostQuotaErr0.out.isEmpty && !toollessExitTookTool("codex", hostQuotaErr0.out)
-              && isLimitErrorText(toollessFailureText("codex", out: hostQuotaErr0.out, err: hostQuotaErr0.err))
-              && hostQuotaOut0.code == 0 && toollessReply("codex", hostQuotaOut0.out).isEmpty && !toollessExitTookTool("codex", hostQuotaOut0.out)
-              && isLimitErrorText(toollessFailureText("codex", out: hostQuotaOut0.out, err: hostQuotaOut0.err))
-              && hostTmpClean)
+        check("a dev copy's host CLI run cleans its temp files on normal exit and SIGTERM",
+              sawTmp.code == 0 && statusReply(toollessReply("codex", sawTmp.out)) == "Tmp" && abortCode == 143 && hostTmpClean)
         try install("codex", codexSays(#""{\"line\":\"Codex\"}""#))
         try install("codex", codexSays(#""palette""#))
         try install("agy", #"echo '{"event":"result","result":{"status":"ERROR","error":"Individual quota reached"}}'"#)
