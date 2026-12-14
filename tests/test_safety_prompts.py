@@ -52,6 +52,10 @@ assert sp.parse_prompt({"tail": PICKER}) is None  # AskUserQuestion with header 
 assert sp.parse_prompt({"tail": PICKER_SCROLLED_HEADER}) is None  # AskUserQuestion whose header scrolled off (Type something + footer)
 assert sp.parse_prompt({"tail": PICKER_FOOTER_ONLY}) is None  # AskUserQuestion identified by picker footer alone
 assert sp.parse_prompt({"tail": screen(), "draft": "wait, "}) is None  # your unsent text: hands off
+# R4.F: a picker's footer below a long option description, a blank and a rule is still seen
+PICKER_FOOTER_LOW = ["Some question?", "Do you want to proceed with this?", "❯ 1. Yes", "     ship it now", "  2. No",
+                     "     keep it local and", "     wait for the review", "", RULE, "Enter to select · ↑/↓ to navigate · Esc to cancel"]
+assert sp.parse_prompt({"tail": PICKER_FOOTER_LOW}) is None
 
 # F1: numbered prose starting with "No..." above the dialog must NEVER select option "1" (Yes) or "2" (Yes, always)
 prose_above = ["Summary of checks:", "1. No regressions found in tests", "2. No lint warnings"]
@@ -204,12 +208,15 @@ r = make_row()
 drive([screen()])
 assert tick(r, 25) == [] and not sent and woken[-1] == first_seen + sp.GRACE
 
+greenlight.remember_ask("/x/ws", "Bash command: mkdir -p /tmp/v622", 1, kind="permission")
+assert "/x/ws" in greenlight.asked()
 # GRACE later: a queue of three from parallel subagents goes in one pass, each with its "No" key, as full send's answer
 r = make_row()
 drive([screen(), screen("rm -rf /tmp/a1", "2 of 3"), screen("rm -rf /tmp/a2", "3 of 3")])
 assert tick(r, sp.GRACE - 25) == ["refused 3 safety prompt(s) for ws"], sent
 assert sent == [("terminal", "send", "--terminal", "term-1", "--text", "2")] * 3
 assert r["agent"]["state"] == "working" and r["next"]["owner"] == "working"
+assert "/x/ws" not in greenlight.asked()  # R4.E: the scan's saved question is a refused prompt: never into a later brief
 hist = greenlight.history_file("ws").read_text()
 assert hist.count("full send refused a Claude Code safety prompt") == 3 and "you answered" not in hist
 
@@ -238,7 +245,7 @@ drive([screen(f"rm -rf /tmp/b{i}") for i in range(10)], wid="/x/w2", pane_key="b
 tick(r2, 0)
 r2 = make_row("w2")
 assert tick(r2, sp.GRACE) == [f"refused {sp.MAX_DENIES} safety prompt(s) for w2"] and len(sent) == sp.MAX_DENIES, len(sent)
-assert r2["agent"]["state"] == "waiting" and r2["next"]["owner"] == "me"
+assert r2["agent"]["state"] == "waiting" and r2["next"]["owner"] == "me" and r2["next"]["asked"] and woken[-1] is None
 assert any("refused for this agent already" in a["summary"] for a in ws_state.load("w2")["activity"])
 
 # F4: queue of 1 safety prompt followed by an AskUserQuestion picker keeps r waiting / owner="me"
@@ -248,6 +255,8 @@ tick(r_pick, 0)
 r_pick = make_row("wpick")
 assert tick(r_pick, sp.GRACE) == ["refused 1 safety prompt(s) for wpick"]
 assert r_pick["agent"]["state"] == "waiting" and r_pick["next"]["owner"] == "me"
+# R4.A: the scan's question names the refused prompt, not the picker: phase_me holds off and a fresh scan asks
+assert r_pick["next"]["asked"] and woken[-1] is None
 
 # F5a: failed terminal send must NOT record denial or falsely trip "same command again" on the next tick
 r_err = make_row("werr")

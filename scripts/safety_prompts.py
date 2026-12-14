@@ -31,7 +31,6 @@ import ws_state
 GRACE = 60       # seconds a prompt stays up first: you may be at the pane
 MAX_DENIES = 6   # refusals per agent session; the next prompt is yours: room for a queue of parallel subagents
 POLL_TRIES = 4   # max redraw checks after sending "No" before backing off without tripping the duplicate guard
-LAUNCHED_RE = re.compile(r"mc-[0-9a-f]{8}")  # Greenlight-launched sessions only (never manual mc-<base36> tabs)
 PERM_Q_RE = next(rx for h, k, rx in ade_common.PROMPT_RES if (h, k) == ("claude", "permission"))
 YES_RE = re.compile(r"^yes\b", re.I)
 NO_RE = re.compile(r"^no\b", re.I)
@@ -40,7 +39,8 @@ DASHED_RE = re.compile(r"^[╌┄┈]+$")
 QUEUE_RE = re.compile(r"\b\d+\s+of\s+\d+\b")
 QUEUE_NUM_RE = re.compile(r"(\d+)\s+of\s+(\d+)")
 PICKER_CHIP_RE = re.compile(r"^\s*(?:☐|☒|Ask · )")
-PICKER_OPT_RE = re.compile(r"^(?:type something(?: else)?\.?|chat about (?:this|it)\.?)$", re.I)
+PICKER_OPT_RE = re.compile(  # dash.TYPE_RE | dash.CHAT_RE: dash is too heavy to import here
+    r"^(?:type something(?: else)?\.?|chat about (?:this|it)\.?)$", re.I)
 PICKER_FOOT_RE = re.compile(r"enter to select\b|↑/↓ to navigate\b|enter continue\b", re.I)
 COUNTDOWN_RE = re.compile(
     r"(?:⚠\s*)?(?:Claude Code\s+)?will automatically block this request in\s+(?:\d+:\d+|\d+s)"
@@ -160,7 +160,7 @@ def _is_picker(loc, tail, path, login):
         return True
     if any(PICKER_OPT_RE.match(label) for _, label in loc.opts):
         return True
-    if any(PICKER_FOOT_RE.search(x) for x in loc.raw[loc.last + 1:loc.last + 5]):
+    if any(PICKER_FOOT_RE.search(x) for x in loc.raw[loc.last + 1:]):  # prompt_ask allows nothing but the menu below
         return True
     return bool(path and ade_common.claude_ask(path, tail, login=login))
 
@@ -286,7 +286,8 @@ def _live_matches(r, w, ag):
         return False
     if ag.get("state") != "waiting" or ag.get("external") or greenlight.canonical_agent(ag.get("agentType")) != "claude":
         return False
-    if not LAUNCHED_RE.fullmatch(str(ag.get("session") or "")):
+    import ade_basement  # noqa: PLC0415 - reads env at import
+    if not ade_basement.LAUNCHED_RE.fullmatch(str(ag.get("session") or "")):
         return False
     rag = r.get("agent") or {}
     if rag.get("pane_key") and ag.get("paneKey") and ag["paneKey"] != rag["pane_key"]:
@@ -375,6 +376,12 @@ def deny_one(r, handle, rd, now, *, path="", login=None, gen=None, parsed=None):
     return verdict, parsed
 
 
+def _rescan(r):
+    """Refused some, and something else is up now: the scan's question names a refused prompt. Ask after a fresh scan."""
+    r["next"] = {**r["next"], "asked": True}
+    fullsend.wake(r)
+
+
 def _run_row(r, dash, settle):
     """Refuse one row's queue of safety prompts. Returns (refused_count, last_verdict, still_waiting)."""
     gen = fullsend.generation(r)
@@ -398,6 +405,8 @@ def _run_row(r, dash, settle):
         if verdict == "sent_err":
             return n + 1, "", True
         if verdict != "deny":
+            if n and verdict == "user":
+                _rescan(r)
             return n, verdict, True
         n += 1
         status, rd, parsed = _wait_next(r, handle, parsed.h, parsed.queue, settle, path=path, login=login)
@@ -406,7 +415,9 @@ def _run_row(r, dash, settle):
         if status in ("error", "stuck"):
             return n, verdict, True
         if status == "cleared":
-            return n, verdict, _screen_waiting(rd, path=path, login=login)
+            if still := _screen_waiting(rd, path=path, login=login):
+                _rescan(r)
+            return n, verdict, still
     return n, verdict, True
 
 
@@ -426,6 +437,7 @@ def run(rows, settle=1.5):
             if not still_waiting:
                 r["agent"] = {**r["agent"], "state": "working"}
                 r["next"] = {**r["next"], "owner": "working"}
+                greenlight._forget_ask(r)  # it went on (or its pane is gone): never carry a refused prompt into a brief
             done.append(f"refused {n} safety prompt(s) for {r['name']}")
         if verdict == "wait":
             r["next"] = {**r["next"], "asked": True}  # phase_me skips it: the woken tick refuses it, or asks you then
