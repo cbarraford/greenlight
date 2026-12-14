@@ -1172,12 +1172,13 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.verbose = true
     mainC.acted("ws1", "merge", 0, "{}")
     mainC.acted("ws1", "merge", 1, #"{"error":"conflict"}"#)
+    mainC.acted("ws1", "start an agent", 0, #"{"ok":false,"waiting":"trust","status":"sent, waiting on a trust prompt"}"#)
     // #175: each button that did something waits for Chief's next turn; a rescan, a confirm or a preflight question doesn't
     mainC.acted("Greenlight", "rescan", 0, "", tell: false)
     mainC.acted("ws1", "delete the workspace", 0, #"{"risks":["it's pinned"]}"#)
     mainC.acted("ws1", "start a task", 0, #"{"paused":true}"#)
     check("core: acted queues what each button did for Chief, not a rescan, a confirm or a preflight question",
-          mainC.doneSince == ["- merge on ws1: done", "- merge on ws1: failed: conflict"])
+          mainC.doneSince == ["- merge on ws1: done", "- merge on ws1: failed: conflict", "- start an agent on ws1: failed: sent, waiting on a trust prompt"])
     check("core: actedLine names the MR and head (dash.py's, else the board row's) and cuts a long error short",
           actedLine("ws1", "merge", nil, ["ref": "#153", "sha": "0123456789abcdef"]) == "- merge on ws1 (#153, head 0123456789ab): done"
           && actedLine("ws1", "merge", "drift", ["error": "drift"], ["ref": "#9", "sha": "feedbeef"]) == "- merge on ws1 (#9, head feedbeef): failed: drift"

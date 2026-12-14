@@ -899,7 +899,8 @@ def adopt_legacy_scope_unlocked():
     for suffix in suffixes:
         decisions.forget_chat(chat=(CHAT or "main") + suffix)
     deliveries = [p for p in glob.glob(os.path.join(DIR, QUESTION_DELIVERY + "_scope-*")) if LEGACY_SCOPE.search(p)]
-    for p in asked + deliveries:
+    reasons = [p for p in glob.glob(os.path.join(DIR, QUESTION_STALE_REASON + "_scope-*")) if LEGACY_SCOPE.search(p)]
+    for p in asked + deliveries + reasons:
         os.remove(p)
     if asked or deliveries:  # a marker alone is a question already found stale, or one cut off before it was saved
         _mark_question_stale_unlocked()
@@ -913,6 +914,7 @@ GENERATION = "conversation.gen"
 ACTIVE_TURN = "turn.active"
 RESETTING = "conversation.reset"
 QUESTION_DELIVERY = "question.delivery"
+QUESTION_STALE_REASON = "question.stale_reason"
 
 
 def generation_unlocked():
@@ -1170,26 +1172,71 @@ def _rec_head_bound(rec):
     return head_bound(rec.get("question") or "", rec.get("options") or [])
 
 
-def _target_stale(target, identity, backfilled, bound=True):
-    if identity is None or (target.get("mr") or "") != identity[2] or \
-            (bound and (target.get("sha") or "") != identity[3]) or \
-            (bound and (target.get("target_branch") or "") != identity[5]) or \
-            target.get("repo") not in (None, identity[1]) or target.get("forge") not in (None, identity[0]) or \
-            (target.get("goal") is not None and target.get("goal") != identity[4] and
-             not (target.get("goal") == "" and target.get("worktree_id") in backfilled)) or \
-            (target.get("branch") is not None and len(identity) > 7 and target["branch"] != identity[7]):
-        return True
+_STALE_FIELD_LABEL = {
+    "missing": "workspace disappeared",
+    "mr": "MR changed",
+    "sha": "head commit changed",
+    "target_branch": "target branch changed",
+    "repo": "repository changed",
+    "forge": "forge changed",
+    "goal": "goal changed",
+    "branch": "branch changed",
+    "done": "workspace finished or reopened",
+    "stage": "lifecycle step changed",
+    "shape": "workspace state changed",
+    "extra": "workspace state changed",
+}
+
+
+def _log_question_stale(phase, check, changed=None, *, bound=None, target=None, mr=None, exc=None):
+    """Record a privacy-safe diagnostic event explaining why a chat question expired or was invalidated."""
+    extra = {}
+    if changed:
+        extra["changed"] = changed
+    if bound is not None:
+        extra["bound"] = bool(bound)
+    if target:
+        extra["ws_h"] = diag.h(str(target))
+    if mr:
+        extra["mr_h"] = diag.h(str(mr))
+    if exc is not None:
+        extra.update(diag.failure(exc))
+    diag.event("question_stale", phase=phase, check=check, **extra)
+
+
+def _target_stale_field(target, identity, backfilled, bound=True):
+    if identity is None:
+        return "missing"
+    if (target.get("mr") or "") != identity[2]:
+        return "mr"
+    if bound and (target.get("sha") or "") != identity[3]:
+        return "sha"
+    if bound and (target.get("target_branch") or "") != identity[5]:
+        return "target_branch"
+    if target.get("repo") not in (None, identity[1]):
+        return "repo"
+    if target.get("forge") not in (None, identity[0]):
+        return "forge"
+    if target.get("goal") is not None and target.get("goal") != identity[4] and \
+            not (target.get("goal") == "" and target.get("worktree_id") in backfilled):
+        return "goal"
+    if target.get("branch") is not None and len(identity) > 7 and target["branch"] != identity[7]:
+        return "branch"
     if (target.get("step") is not None or target.get("owner") is not None) and len(identity) > 8 and identity[8]:
         asked_done = target.get("step") == "done" or target.get("owner") == "done"
         if asked_done != _stage_done(identity[8]):
-            return True
-    return False
+            return "done"
+    return None
 
 
-def stale_pending_question(snapshot):
-    """A yes/no answer may only settle a chat question about the current request head and target."""
+def _target_stale(target, identity, backfilled, bound=True):
+    return _target_stale_field(target, identity, backfilled, bound) is not None
+
+
+def _stale_pending_detail(snapshot):
+    """Return (label, field, worktree_id, mr_ref, bound) for the first stale open chat target, else None."""
     if snapshot is None:
-        return False
+        return None
     allow = snapshot[1]
     current = {identity[6]: identity for identity in _allow_identities(allow).values() if isinstance(identity, tuple) and len(identity) > 6}
     backfilled = set()
@@ -1214,9 +1261,16 @@ def stale_pending_question(snapshot):
         for target in [rec] + (rec.get("workspaces") or []):
             if not target.get("worktree_id"):
                 continue
-            if _target_stale(target, current.get(target.get("worktree_id")), backfilled, bound):
-                return True
-    return False
+            field = _target_stale_field(target, current.get(target.get("worktree_id")), backfilled, bound)
+            if field:
+                label = target.get("workspace") or target.get("mr") or target.get("worktree_id")
+                return label, field, target.get("worktree_id"), target.get("mr") or "", bound
+    return None
+
+
+def stale_pending_question(snapshot):
+    """A yes/no answer may only settle a chat question about the current request head and target."""
+    return _stale_pending_detail(snapshot) is not None
 
 
 def has_request_question():
@@ -1267,16 +1321,79 @@ def new_instruction(message):
     return not head_bound(flat)
 
 
-def question_targets(question, allow):
-    """Select only the cards explicitly named by a question; untargeted questions bind to no workspace."""
-    hits = {}
+_STATUS_LINE_RE = re.compile(
+    r"^(?:[-*•>]\s*)?(?:still\s+(?:reviewing|running|waiting|building|testing|verifying|working|in\s+progress)|"
+    r"waiting\s+on\s+(?:ci|reviewers?|author|checks?|pipeline|dependency|merge|others?)|"
+    r"(?:in\s+progress|in\s+review|working(?:\s+on)?|running|reviewing|building|verifying|"
+    r"approved|merged|closed|done|parked|blocked\s+on\s+(?:ci|reviewers?|author|dependency)|on\s+ci|"
+    r"other\s+(?:mrs?|prs?|workspaces?)|others|elsewhere|background|no\s+action(?:\s+needed)?|nothing\s+needed))\b\s*[:—–-]",
+    re.I,
+)
+_STATUS_SENT_RE = re.compile(
+    r"^(?:meanwhile,?\s+|elsewhere,?\s+|also,?\s+|and\s+|while\s+)?"
+    r"(?:(?:mrs?|prs?|workspaces?)\s+)?(?:[#!]?\d+|\S+)(?:(?:\s*,\s*|\s+and\s+)(?:[#!]?\d+|\S+))*\s+"
+    r"(?:is|are|was|were)\s+(?:still\s+|already\s+|currently\s+)?"
+    r"(?:being\s+)?(?:review(?:ed|ing)|running|waiting(?:\s+on\s+(?:ci|reviewers?|author|checks?|pipeline|dependency))?|"
+    r"in\s+progress|in\s+review|working|building|verifying|approved|merged|closed|done|parked)\b",
+    re.I,
+)
+_ACTION_CUE_RE = re.compile(
+    r"\b(?:needs?\s+you(?:r\b)?|waiting\s+on\s+you|blocked\s+on\s+you|your\s+(?:turn|decision|sign[- ]?off|review|call|approval)|"
+    r"ready\s+for\s+you|decision\s+needed)\b",
+    re.I,
+)
+
+
+def _scan_targets(text, allow):
+    hits: dict = {}
+    if not text:
+        return hits
     for name, identity in allow.items():
         ref = identity[2] if isinstance(identity, tuple) and len(identity) > 2 else ""
         display = name.split("@id-")[0]
-        if (ref and re.search(rf"(?<![\w#!]){re.escape(ref)}(?!\d)", question)) or \
-                (len(display) > 3 and re.search(rf"(?<![\w/.-]){re.escape(display)}(?![\w/-])", question)):
+        if (ref and re.search(rf"(?<![\w#!]){re.escape(ref)}(?!\d)", text)) or \
+                (len(display) > 3 and re.search(rf"(?<![\w/.-]){re.escape(display)}(?![\w/-])", text)):
             hits[name] = identity
     return hits
+
+
+def _question_scopes(question):
+    """Order candidate text slices from narrowest (question sentence + Options) to widest (full text), skipping status-only
+    MR mentions unless they are the only targets named anywhere in the question."""
+    ask_parts: list[str] = []
+    action_parts: list[str] = []
+    non_status_parts: list[str] = []
+    for raw_line in (question or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        plain_line = re.sub(r"[`*_]", "", re.sub(r"\[([^\]\n]*)\]\([^)\s]*\)", r"\1", line)).strip()
+        if re.match(r"^options:\s*", plain_line, re.I):
+            ask_parts.append(line)
+            continue
+        if _STATUS_LINE_RE.match(plain_line):
+            continue
+        sents = [s.strip() for s in re.split(r"(?<=[.?!])\s+", line) if s.strip()]
+        line_action = bool(_ACTION_CUE_RE.search(plain_line))
+        for s in sents:
+            plain_s = re.sub(r"[`*_]", "", re.sub(r"\[([^\]\n]*)\]\([^)\s]*\)", r"\1", s)).strip()
+            if "?" in plain_s:
+                ask_parts.append(s)
+            if _STATUS_SENT_RE.match(plain_s):
+                continue
+            non_status_parts.append(s)
+            if line_action or _ACTION_CUE_RE.search(plain_s) or _OFFER_RE.search(plain_s.lower()):
+                action_parts.append(s)
+    return ("\n".join(ask_parts), "\n".join(action_parts), "\n".join(non_status_parts), question or "")
+
+
+def question_targets(question, allow):
+    """Select only the cards the question actually asks about: prefer the question sentence and its options, then action/offer
+    lines excluding status-only mentions, falling back to the wider text only when narrower scopes name no targets."""
+    for scope in _question_scopes(question):
+        if hits := _scan_targets(scope, allow):
+            return hits
+    return {}
 
 
 def live_question_status(snapshot):
@@ -1976,19 +2093,31 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
         if ready_err:
             return emit(e="done", ok=False, text=ready_err, context=0, window=None, ms=None)
         delivery = os.path.join(DIR, QUESTION_DELIVERY + scope_suffix())
+        stale_reason_path = _stale_reason_path()
         TURN["stale_note"] = ""
         TURN["stale_cleared"] = False
+        TURN["stale_reason"] = None
         if not compact and os.path.exists(delivery):
             try:
                 with open(delivery) as df:
                     delivery_state = df.read().strip()
+                saved_reason = ""
+                if delivery_state == "stale" and os.path.exists(stale_reason_path):
+                    with open(stale_reason_path) as rf:
+                        saved_reason = rf.read().strip()
                 clear_stale_question_unlocked()
                 os.remove(delivery)
+                with contextlib.suppress(OSError):
+                    os.remove(stale_reason_path)
             except OSError as e:
                 return emit(e="done", ok=False, text=f"The interrupted question could not be closed ({e}); clear this chat.",
                             context=0, window=None, ms=None)
-            reason = ("the previous question could not be verified or its target changed while it was composed"
-                      if delivery_state == "stale" else "the previous reply was interrupted before its question reached the user")
+            if delivery_state == "stale":
+                reason = saved_reason or "the previous question could not be verified or its target changed while it was composed"
+                TURN["stale_reason"] = saved_reason or None
+            else:
+                reason = "the previous reply was interrupted before its question reached the user"
+                _log_question_stale("load", "delivery", "interrupted")
             TURN["stale_note"] = stale_question_notice(reason)
             TURN["stale_cleared"] = True
         if approve_ids and always and harness.route(model)[0] != "claude":
@@ -2030,6 +2159,7 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
             if SCOPE_TURN_TOKEN == token:
                 SCOPE_TURN_TOKEN = None
             had_stale = TURN.pop("stale_cleared", False)
+            stale_reason = TURN.pop("stale_reason", None)
             TURN.pop("stale_note", None)
             TURN.pop("allow", None)
             TURN.pop("approved_exec", None)
@@ -2037,17 +2167,17 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
             TURN.pop("done", None)
             TURN.pop("fallbacks", None)
             pending_denials = TURN.pop("pending_denials", None)
-            _finalize_turn_unlocked(terminal, owned, had_stale, reserved_gen, delivery, token, pending_denials)
+            _finalize_turn_unlocked(terminal, owned, had_stale, reserved_gen, delivery, token, pending_denials, stale_reason)
 
 
-def _finalize_turn_unlocked(terminal, owned, had_stale, reserved_gen, delivery, token, pending_denials=None):
+def _finalize_turn_unlocked(terminal, owned, had_stale, reserved_gen, delivery, token, pending_denials=None, stale_reason=None):
     if terminal and terminal.get("ok") and not owned:
         terminal = {"e": "done", "ok": False, "text": "Stopped",
                     "context": 0, "window": None, "ms": None}
     stale_rearm = (had_stale and not os.path.exists(os.path.join(DIR, RESETTING))
                    and generation_unlocked() == reserved_gen)
     if stale_rearm and (not terminal or not terminal.get("ok")) and not os.path.exists(delivery):
-        _mark_question_stale_unlocked()
+        _mark_question_stale_unlocked(stale_reason)
     if terminal:
         items = (save_denials_unlocked(pending_denials, TURN.get("harness", "claude"), TURN.get("subscription") or "default")
                  if owned and pending_denials is not None and scope_current_unlocked() and generation_unlocked() == reserved_gen else [])
@@ -2057,13 +2187,15 @@ def _finalize_turn_unlocked(terminal, owned, had_stale, reserved_gen, delivery, 
             emit(**terminal)
         except BaseException:
             if stale_rearm and not os.path.exists(delivery):
-                _mark_question_stale_unlocked()
+                _mark_question_stale_unlocked(stale_reason)
             raise
         if terminal.get("ok"):
             try:
                 with open(delivery) as df:
                     if df.read() == token:
                         os.remove(delivery)
+                        with contextlib.suppress(OSError):
+                            os.remove(_stale_reason_path())
             except OSError:
                 pass
 
@@ -2082,10 +2214,21 @@ def reservation_current_unlocked(token, generation):
         return False
 
 
-def _mark_question_stale_unlocked():
+def _stale_reason_path():
+    return os.path.join(DIR, QUESTION_STALE_REASON + scope_suffix())
+
+
+def _mark_question_stale_unlocked(reason=None):
     """Leave a scoped marker so the next turn injects a STALE QUESTION notice for a dropped question."""
     with contextlib.suppress(OSError), open(os.path.join(DIR, QUESTION_DELIVERY + scope_suffix()), "w") as df:
         df.write("stale")
+    reason_path = _stale_reason_path()
+    if reason:
+        with contextlib.suppress(OSError):
+            _write_private(reason_path, str(reason)[:300])
+    else:
+        with contextlib.suppress(OSError):
+            os.remove(reason_path)
 
 
 def _question_key(identity, bound):
@@ -2094,15 +2237,34 @@ def _question_key(identity, bound):
     return target + identity[6:8] + tuple(_stage_done(s) for s in identity[8:9]) + identity[9:]
 
 
+def _identity_change(fresh, identity, bound):
+    """Which field on a named card changed in a way that invalidates the question while composed, else None."""
+    if not isinstance(fresh, tuple) or not isinstance(identity, tuple) or len(fresh) != len(identity) or len(identity) < 6:
+        if fresh == identity:
+            return None
+        return "missing" if fresh is None else "shape"
+    checks: list[tuple[int, str]] = [(0, "forge"), (1, "repo"), (2, "mr"), (4, "goal")]
+    if bound:
+        checks.extend(((3, "sha"), (5, "target_branch")))
+    checks.extend((i, label) for i, label in ((6, "worktree"), (7, "branch")) if i < len(identity))
+    for i, label in checks:
+        if fresh[i] != identity[i]:
+            return label
+    if len(identity) > 8:
+        if _stage_done(fresh[8]) != _stage_done(identity[8]):
+            return "done"
+        if bound and fresh[8] != identity[8]:
+            before, after = _question_step(identity[8]), _question_step(fresh[8])
+            if before != after and (before, after) != ("ready", "merge"):
+                return "stage"
+    if fresh[9:] != identity[9:]:
+        return "extra"
+    return None
+
+
 def _identity_moved(fresh, identity, bound):
     """A named card changed in a way that invalidates the question while the reply was composed."""
-    if not isinstance(fresh, tuple) or not isinstance(identity, tuple) or len(fresh) != len(identity) or len(identity) < 6:
-        return fresh != identity
-    if bound and fresh[8:9] != identity[8:9]:
-        before, after = _question_step(identity[8]), _question_step(fresh[8])
-        if (before, after) != ("ready", "merge"):
-            return True
-    return _question_key(fresh, bound) != _question_key(identity, bound)
+    return _identity_change(fresh, identity, bound) is not None
 
 
 def _question_step(stage):
@@ -2170,31 +2332,55 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind,
     if request_snapshot is None:
         with contextlib.suppress(OSError):
             os.remove(asked)
-        _mark_question_stale_unlocked()
+        _log_question_stale("save", "snapshot", "unavailable")
+        _mark_question_stale_unlocked("no board snapshot was available to verify the previous question while it was composed")
         return False
     try:
         import dash
         fresh = dash.board(with_ids=True)
         pool, fresh_pool = _allow_identities(request_snapshot[1]), _allow_identities(fresh[1])
         targets, bound = question_targets(question, pool), head_bound(question)
-        if any(_identity_moved(fresh_pool.get(name), identity, bound) for name, identity in targets.items()):
-            with contextlib.suppress(OSError):
-                os.remove(asked)
-            _mark_question_stale_unlocked()
-            return False
+        for name, identity in targets.items():
+            if field := _identity_change(fresh_pool.get(name), identity, bound):
+                with contextlib.suppress(OSError):
+                    os.remove(asked)
+                wid = identity[6] if isinstance(identity, tuple) and len(identity) > 6 and identity[6] else name
+                mr = identity[2] if isinstance(identity, tuple) and len(identity) > 2 else ""
+                label = name.split("@id-")[0]
+                _log_question_stale("save", "identity", field, bound=bound, target=wid, mr=mr)
+                _mark_question_stale_unlocked(
+                    f"target {label}'s {_STALE_FIELD_LABEL.get(field, field)} while the previous question was composed"
+                )
+                return False
+        with contextlib.suppress(OSError):
+            os.remove(_stale_reason_path())
         _write_private(os.path.join(DIR, QUESTION_DELIVERY + scope_suffix()), reservation[0] if reservation else "pending")
         _write_private(asked, (os.environ.get("GREENLIGHT_REQUEST", "") + ASKED + question)[-16384:])
         target_ids = [identity[6] if isinstance(identity, tuple) and len(identity) > 6 and identity[6] else name
                       for name, identity in targets.items()]
         record_id = decisions.asked(question, via="chat", chat=chat_identity(), kind=kind, ws=target_ids, infer_ws=False)
-        if not forge_current or stale_pending_question(request_snapshot) or (
-            live_worktrees and not live_worktrees <= _recorded_worktrees(record_id)
-        ):
+        pending_is_stale = stale_pending_question(request_snapshot)
+        unrecorded = bool(live_worktrees and not live_worktrees <= _recorded_worktrees(record_id))
+        if not forge_current or pending_is_stale or unrecorded:
+            if not forge_current:
+                _log_question_stale("save", "forge", "sha", bound=bound)
+                reason = "live forge state changed or could not be verified while the previous question was composed"
+            elif pending_is_stale:
+                if detail := _stale_pending_detail(request_snapshot):
+                    p_label, p_field, p_wid, p_mr, p_bound = detail
+                    _log_question_stale("save", "pending", p_field, bound=p_bound, target=p_wid, mr=p_mr)
+                    reason = f"target {p_label}'s {_STALE_FIELD_LABEL.get(p_field, p_field)} while the previous question was composed"
+                else:
+                    _log_question_stale("save", "pending", "unknown", bound=bound)
+                    reason = "a pending target changed while the previous question was composed"
+            else:
+                _log_question_stale("save", "recorded", "missing", bound=bound)
+                reason = "a merge target could not be recorded while the previous question was composed"
             clear_stale_question_unlocked()
-            _mark_question_stale_unlocked()
+            _mark_question_stale_unlocked(reason)
             return False
         return record_id
-    except Exception:
+    except Exception as e:
         with contextlib.suppress(OSError):
             os.remove(asked)
         try:
@@ -2202,7 +2388,8 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind,
         except OSError:
             with open(os.path.join(DIR, RESETTING), "w") as rf:
                 rf.write("question recovery needed")
-        _mark_question_stale_unlocked()
+        _log_question_stale("save", "save_error", exc=e)
+        _mark_question_stale_unlocked(f"saving the previous question failed ({type(e).__name__}) while it was composed")
         return False
 
 
@@ -2661,8 +2848,15 @@ def _refresh_question_unlocked(snapshot):
         if not stale_pending_question(fresh):
             return fresh, fresh, ""
         snapshot = fresh
-        reason = "the pending question referred to an earlier request, commit, branch, or goal"
+        if detail := _stale_pending_detail(fresh):
+            p_label, p_field, p_wid, p_mr, p_bound = detail
+            _log_question_stale("load", "board", p_field, bound=p_bound, target=p_wid, mr=p_mr)
+            reason = f"target {p_label}'s {_STALE_FIELD_LABEL.get(p_field, p_field)} since the previous question"
+        else:
+            _log_question_stale("load", "board", "unknown")
+            reason = "the pending question referred to an earlier request, commit, branch, or goal"
     elif has_request_question():
+        _log_question_stale("load", "board", "unavailable")
         reason = "the current board could not be checked to verify the previous question"
     else:
         # The question disappeared while we were waiting for the lock.
@@ -2684,6 +2878,7 @@ def _answer_context_unlocked(text, kind):
             with open(asked) as af:
                 context = af.read()
         else:
+            _log_question_stale("load", "orphan", "missing")
             os.remove(asked)
             TURN["stale_cleared"] = True
             notice = stale_question_notice("the previous question had no open decision record")
@@ -2709,6 +2904,7 @@ def _prepare_answer(snapshot, text, kind, stale_note):
     with scope_lock():
         _require_scope_unlocked()
         if live_status in ("stale", "unavailable"):
+            _log_question_stale("load", "live", live_status)
             clear_stale_question_unlocked()
             reason = ("the pending question referred to an earlier commit, target branch, goal, or MR state"
                       if live_status == "stale" else "live state for the previous question could not be verified")
@@ -2985,6 +3181,7 @@ def clear_chat():
         for f in [SEEN, "board", "continuation.json", "continuation_window.json"] + [os.path.basename(p) for p in glob.glob(os.path.join(DIR, "session*")) +
                                                         glob.glob(os.path.join(DIR, "asked*")) + glob.glob(os.path.join(DIR, "members_scope-*")) +
                                                         glob.glob(os.path.join(DIR, QUESTION_DELIVERY + "*")) +
+                                                        glob.glob(os.path.join(DIR, QUESTION_STALE_REASON + "*")) +
                                                         glob.glob(os.path.join(DIR, APPROVALS + "*"))]:
             if os.path.exists(os.path.join(DIR, f)):
                 os.remove(os.path.join(DIR, f))

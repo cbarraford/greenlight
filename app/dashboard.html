@@ -7076,8 +7076,9 @@ window.mc = {
   },
   merged(o){ merged(o) },
   tree(o){ if (o && typeof o === "object") pageTree(o) },  // the workspace page's Diff, goal, Hold and Delete (dash.py tree)
-  ran(r){ if (r.ok) delete ui.sug[r.name];  // the agent changes the state; the next suggestion follows it
-    acted(r.name, r.ok ? null : r.error || "it didn't start") },
+  ran(r){ if (r.ok || r.waiting === "trust") delete ui.sug[r.name];  // the agent changes the state; the next suggestion follows it
+    if (r.waiting === "trust" && ui.acting[r.name]) ui.acting[r.name].fail = `${r.name}: waiting on a trust prompt`;
+    acted(r.name, r.ok ? null : r.status || r.error || "it didn't start") },
   parked(r){  // the goal is set; the next snapshot carries it. A failure puts the hex back
     if (r.error) { delete ui.parking[r.name]; render() }
   },

@@ -963,6 +963,159 @@ class SessionTrustTests(unittest.TestCase):
                 self.assertIn("trust prompt", puck["life"]["do"].lower())
                 self.assertIn("trust prompt", puck["advice"].lower())
 
+    def test_dispatch_detects_trust_prompt_and_surfaces_board_and_notification(self) -> None:
+        import hook_relay
+
+        review_wt = ade_basement.create(str(self.repo), "mr-42", self.sha, "Review !42: External PR", hooks=False)["worktree"]["path"]
+        board_cache = self.home / "dash" / "board-agents.json"
+        board_cache.parent.mkdir(parents=True, exist_ok=True)
+        board_cache.write_text(json.dumps({"observed": 1e12, "socket": "greenlight", "rows": {}}))
+        (self.home / "config.json").write_text("{}")  # external hook_relay disabled; internal dispatch poke still wakes stream
+
+        captures = [[], AGY_REAL_TRUST]  # empty on first capture while shell starts, trust prompt on second
+        seen_cmds: list[tuple[str, ...]] = []
+
+        def fake_tmux(*args: str) -> str:
+            seen_cmds.append(args)
+            if args and args[0] == "display-message":
+                return "%9\n"
+            if args and args[0] == "capture-pane":
+                lines = captures.pop(0) if captures else AGY_REAL_TRUST
+                return "\n".join(lines)
+            return ""
+
+        sock = hook_relay.listen()
+        self.assertIsNotNone(sock)
+        try:
+            with (
+                mock.patch.object(ade_basement, "tmux", side_effect=fake_tmux),
+                mock.patch.object(ade_basement, "outside", return_value=None),
+                mock.patch.object(ade_basement, "TRUST_POLL", 0.01),
+                mock.patch.object(ade_basement, "TRUST_WAIT", 1.0),
+            ):
+                res = ade_basement.launch(review_wt, "agy", "review !42")
+
+            # 1. Never auto-trusted other people's code
+            new_sess = next(c for c in seen_cmds if c and c[0] == "new-session")
+            rev_shell = next(a for a in new_sess if "agy" in a)
+            self.assertNotIn("trustedWorkspaces", rev_shell)
+
+            # 2. Returned trust-prompt status instead of plain ok
+            self.assertEqual(res["status"], "sent, waiting on a trust prompt")
+            self.assertEqual(res["waiting"], "trust")
+            self.assertEqual(res["asking"]["kind"], "trust")
+            self.assertEqual(res["asking"]["agent"], "agy")
+            self.assertEqual(res["terminal"]["handle"], "%9")
+
+            # 3. Surfaced immediately on the board (cache invalidated + stream poked)
+            self.assertFalse(board_cache.exists())
+            pokes = hook_relay.receive(sock)
+            self.assertEqual(len(pokes), 1)
+            self.assertEqual(pokes[0]["event"], "start")
+            self.assertEqual(pokes[0]["ws"], review_wt)
+            self.assertEqual(pokes[0]["session"], res["terminal"]["session"])
+
+            # 4. Surfaced immediately as a notification (outbox + pinged, never auto-answered)
+            key = f"@trust:{review_wt}"
+            self.assertIn(key, greenlight.pinged())
+            evs = [e for e in greenlight.outbox_events() if e.get("key") == key]
+            self.assertEqual(len(evs), 1)
+            self.assertIn("waiting on a trust prompt", evs[0]["text"])
+            self.assertEqual(evs[0]["ws"], [Path(review_wt).name])
+            self.assertNotIn("auto", evs[0])
+
+            # 5. Re-surfacing while already open does not duplicate the notification
+            ade_basement.surface_trust_prompt(review_wt, "agy", res["asking"], session=res["terminal"]["session"], wid=review_wt)
+            evs_after = [e for e in greenlight.outbox_events() if e.get("key") == key]
+            self.assertEqual(len(evs_after), 1)
+
+            # 6. close_stale keeps @trust: open while trust prompt is active, resolves once answered
+            row_waiting = {"id": review_wt, "name": "mr-42", "next": {"step": "review", "owner": "me", "action": "waiting"},
+                           "agent": {"state": "waiting", "asking": res["asking"]}}
+            greenlight.close_stale([row_waiting])
+            self.assertIn(key, greenlight.pinged())
+
+            row_working = {"id": review_wt, "name": "mr-42", "next": {"step": "review", "owner": "working", "action": "working"},
+                           "agent": {"state": "working", "asking": None}}
+            greenlight.close_stale([row_working])
+            self.assertNotIn(key, greenlight.pinged())
+        finally:
+            hook_relay.close(sock)
+
+        # Early exit when agent starts working without a trust prompt -> plain terminal result, no notification
+        def fake_tmux_working(*args: str) -> str:
+            if args and args[0] == "display-message":
+                return "%10\n"
+            if args and args[0] == "capture-pane":
+                return "⠋ Thinking (1s)"
+            return ""
+
+        with (
+            mock.patch.object(ade_basement, "tmux", side_effect=fake_tmux_working),
+            mock.patch.object(ade_basement, "outside", return_value=None),
+            mock.patch.object(ade_basement, "TRUST_WAIT", 1.0),
+        ):
+            ok_res = ade_basement.launch(review_wt, "agy", "review !42")
+        self.assertNotIn("waiting", ok_res)
+        self.assertNotIn("status", ok_res)
+        self.assertNotIn(f"@trust:{review_wt}", greenlight.pinged())
+
+    def test_dash_run_and_orchestrate_report_trust_prompt_instead_of_ok(self) -> None:
+        import orchestrate
+        import ws_state
+
+        review_wt = ade_basement.create(str(self.repo), "mr-42", self.sha, "Review !42: External PR", hooks=False)["worktree"]["path"]
+        ask = {"agent": "agy", "kind": "trust", "text": "Do you trust the contents of this project?", "cmd": ""}
+        live_wt = {"worktreeId": review_wt, "id": review_wt, "displayName": "mr-42", "path": review_wt,
+                   "repo": "repo", "branch": "refs/heads/mr-42", "comment": "Review !42: External PR", "agents": []}
+        launch_out = {"terminal": {"handle": "%9", "session": "mc-1234abcd"}, "status": "sent, waiting on a trust prompt",
+                      "waiting": "trust", "asking": ask}
+        with (
+            mock.patch.object(dash, "live_agents", return_value={review_wt: (live_wt, {})}),
+            mock.patch.object(dash, "_scanned_row_for", return_value={"id": review_wt, "name": "mr-42", "card": "mr-42",
+                                                                      "project": "acme/repo", "mr": {"iid": 42, "ref": "!42", "sha": self.sha},
+                                                                      "next": {"step": "review", "owner": "agent", "action": "review it"}}),
+            mock.patch.object(greenlight, "orca", return_value=launch_out),
+            mock.patch.object(greenlight, "CONFIG", {**greenlight.CONFIG, "agents": ["agy"]}),
+        ):
+            r = dash.run("mr-42", "review it", worktree_id=review_wt, kind="review")
+        self.assertIs(r["ok"], False)
+        self.assertEqual(r["status"], "sent, waiting on a trust prompt")
+        self.assertEqual(r["waiting"], "trust")
+        self.assertEqual(r["agent"], "agy")
+        self.assertIn(f"@trust:{review_wt}", greenlight.pinged())
+        self.assertIn("sent, waiting on a trust prompt", greenlight.history_file("mr-42").read_text())
+
+        # Orchestrator dispatch also reports trust prompt and phase_me avoids double-pinging while @trust: is open
+        row = {
+            "id": review_wt, "name": "mr-42", "card": "mr-42", "path": review_wt, "project": "acme/repo", "forge": "gitlab",
+            "branch": "mr-42", "comment": "Review !42: External PR", "goal": "Review !42: External PR",
+            "mr": {"iid": 42, "ref": "!42", "sha": self.sha, "target_branch": "main", "state": "opened", "role": "review"},
+            "next": {"step": "review", "owner": "agent", "action": "review !42"},
+            "agent": {"state": "none", "asking": None},
+        }
+        card = ws_state.load("mr-42")
+        with (
+            mock.patch.object(orchestrate, "launch", return_value=launch_out),
+            mock.patch.object(orchestrate, "route_order", return_value=[("agy", None)]),
+            mock.patch.object(orchestrate, "prompt_pick", return_value=None),
+            mock.patch.object(orchestrate, "brief", return_value="review it"),
+        ):
+            agent, err = orchestrate.dispatch(row, card)
+        self.assertEqual((agent, err), ("agy", ""))
+        self.assertEqual(orchestrate.LAST_LAUNCH.get("waiting"), "trust")
+        self.assertEqual(orchestrate.LAST_LAUNCH.get("status"), "sent, waiting on a trust prompt")
+        with mock.patch.object(orchestrate, "record_dispatch", return_value="tok"):
+            lines = orchestrate._record_dispatch_success(row, "mr-42", {"sig": "s1"}, None, "!42", "agy", None, "tok", None, None, [])
+        self.assertTrue(any("sent, waiting on a trust prompt" in line for line in lines), lines)
+
+        # phase_me skips double-pinging when @trust:<id> is already open
+        me_row = {**row, "next": {"step": "review", "owner": "me", "action": "agent is waiting on a trust prompt"},
+                  "agent": {"state": "waiting", "asking": ask}}
+        with mock.patch.object(greenlight, "orca", return_value={"worktrees": [live_wt]}):
+            sent = orchestrate.phase_me([me_row], {"mr-42": card})
+        self.assertEqual(sent, [])
+
 
 if __name__ == "__main__":
     unittest.main()

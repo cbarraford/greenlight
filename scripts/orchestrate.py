@@ -769,9 +769,9 @@ def _try_docs_fasttrack(r, name, key, ref, bundle):
 
 
 def launch(agent, wid, prompt, model=None, effort=None, subscription=None):
-    greenlight.orca("agent", "launch", "--agent", agent, "--worktree", f"id:{wid}", "--prompt", prompt,
-                    *(["--model", model] if model else []), *(["--effort", effort] if effort else []),
-                    *(["--subscription", subscription] if subscription else []))
+    return greenlight.orca("agent", "launch", "--agent", agent, "--worktree", f"id:{wid}", "--prompt", prompt,
+                           *(["--model", model] if model else []), *(["--effort", effort] if effort else []),
+                           *(["--subscription", subscription] if subscription else []))
 
 
 def prompt_pick(r):
@@ -1196,14 +1196,19 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
             return None, reason
         mine = pick is not None and (agent, model) == pick[:2]
         effort = full_send[2] if full_send else pick[2] if mine else None
+        LAST_LAUNCH.pop("waiting", None)
+        LAST_LAUNCH.pop("status", None)
         LAST_LAUNCH.update(model=model or "", effort=effort or "")
         if sub != "default":
             LAST_LAUNCH["subscription"] = sub
         else:
             LAST_LAUNCH.pop("subscription", None)
         try:
-            launch(agent, r["id"], prompt, **({"model": model} if model else {}), **({"effort": effort} if effort else {}),
-                   **({"subscription": sub} if sub != "default" else {}))
+            res = launch(agent, r["id"], prompt, **({"model": model} if model else {}), **({"effort": effort} if effort else {}),
+                         **({"subscription": sub} if sub != "default" else {}))
+            if isinstance(res, dict) and res.get("waiting") == "trust":
+                LAST_LAUNCH["waiting"] = "trust"
+                LAST_LAUNCH["status"] = res.get("status") or "sent, waiting on a trust prompt"
         except Exception as exc:
             failure = str(exc)
             if not _launch_rejected(failure):
@@ -2779,6 +2784,8 @@ def phase_me(rows, cards):
     for r in rows:
         if r.get("_watchdog") or r["next"].get("asked"):
             continue  # the watchdog, or the stuck-agent fork (greenlight.asking_holds), asked its own keyed question
+        if ((r.get("agent") or {}).get("asking") or {}).get("kind") == "trust" and f"@trust:{r['id']}" in open_keys:
+            continue  # already notified immediately on dispatch with a dedicated @trust: ping
         if r["next"]["owner"] != "me":
             (greenlight.STATE / "me-pings" / ws_state.safe(r["id"])).unlink(missing_ok=True)
             (greenlight.STATE / "me-pings" / (ws_state.safe(r["id"]) + ".generated")).unlink(missing_ok=True)
@@ -3243,7 +3250,11 @@ def _record_dispatch_success(r, name, a, key, ref, agent, v, assignment, gate, t
         dispatch_desc = f"fix tryout gate {tryout_failed[0]} (no verifier)"
     else:
         dispatch_desc = action[:80]
-    done = [f"dispatched {agent} to {name}: {dispatch_desc}"]
+    trust_status = LAST_LAUNCH.get("status") if LAST_LAUNCH.get("waiting") == "trust" else ""
+    if trust_status:
+        done = [f"dispatched {agent} to {name}: {trust_status} ({dispatch_desc})"]
+    else:
+        done = [f"dispatched {agent} to {name}: {dispatch_desc}"]
     try:
         if record_dispatch(r, a["sig"], agent, v, expected=assignment) is False:
             done.append(f"dispatch recording failed on {name}: accepted launch belongs to an older card assignment")
@@ -3257,17 +3268,20 @@ def _record_dispatch_success(r, name, a, key, ref, agent, v, assignment, gate, t
         _clear_superseded_peers(supersede_peers if (r.get("mr") or {}).get("iid") else [])
         model = launched_model(agent)
         sub = LAST_LAUNCH.get("subscription")
-        log({"ws": name, "mr": ref, "did": f"dispatched {agent}", "step": r["next"]["step"], "model": model,
-             "subscription": sub}, row=r)
+        log({"ws": name, "mr": ref, "did": f"dispatched {agent}" + (f" ({trust_status})" if trust_status else ""),
+             "step": r["next"]["step"], "model": model, "subscription": sub}, row=r)
+        label = subscriptions.label(subscriptions.key(agent, sub)) if sub else agent
+        activity_msg = f"Dispatched {label} for {r['next']['step']}" + (f" ({trust_status})" if trust_status else "")
         ws_state.record_activity(
-            key, f"Dispatched {subscriptions.label(subscriptions.key(agent, sub)) if sub else agent} for {r['next']['step']}", kind="dispatch",
+            key, activity_msg, kind="dispatch",
             step=r["next"]["step"], sha=(r.get("mr") or {}).get("sha") or "",
             target=(r.get("mr") or {}).get("target_branch") or "",
-            detail=action[:160], ok=True, agent=agent,
+            detail=(trust_status or action)[:160], ok=not trust_status, agent=agent,
             model=model, effort=LAST_LAUNCH.get("effort"), subscription=sub, role=dispatch_role(r),
             handoff_from=handoff_from, routed=routed,
         )
-        greenlight.note(name, f"{ref} {r['next']['step']}: {action[:160]} → dispatched {agent} with its state card (orchestrator)")
+        note_suffix = f" ({trust_status})" if trust_status else ""
+        greenlight.note(name, f"{ref} {r['next']['step']}: {action[:160]} → dispatched {agent} with its state card{note_suffix} (orchestrator)")
     except Exception as e:
         done.append(f"dispatch recording failed on {name}: {type(e).__name__}: {str(e)[:100]}")
     return done

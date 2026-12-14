@@ -5290,7 +5290,7 @@ def close_stale(rows):
     if not open_pings:
         return
     by_key = {r["name"]: r for r in rows} | {r["id"]: r for r in rows}
-    ws_prefixes = ("@stuck:", "@drift:", "@rereview:", "@watchdog:")
+    ws_prefixes = ("@stuck:", "@drift:", "@rereview:", "@watchdog:", "@trust:")
     undo_ws, stuck_ws, stuck_ids, group_ws, asked = {}, {}, {}, {}, {}
     if any(k.startswith("@") for k in open_pings):
         for e in outbox_events():
@@ -5312,6 +5312,15 @@ def close_stale(rows):
                      for r in all_decs if str(r.get("key", "")).startswith(ws_prefixes)}
         stuck_recs = {r["key"]: r for r in all_decs if str(r.get("key", "")).startswith("@stuck:")}  # the latest record wins
     for key in open_pings:
+        if key.startswith("@trust:"):
+            target_id = key.removeprefix("@trust:")
+            names = [target_id, *(stuck_ids.get(key) or stuck_ws.get(key, []))]
+            r = next((by_key[n] for n in names if n in by_key), None)
+            if r is None:
+                resolve(key, "workspace removed")
+            elif ((r.get("agent") or {}).get("asking") or {}).get("kind") != "trust":
+                resolve(key, "trust prompt no longer active")
+            continue
         if key.startswith(ws_prefixes):
             names = stuck_ids.get(key) or stuck_ws.get(key, [])
             if names and not any(name in by_key for name in names):

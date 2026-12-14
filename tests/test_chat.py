@@ -5585,3 +5585,125 @@ def test_chief_compact_restarts_the_session_of_the_login_that_ran_it(gl_home, ch
     assert events[-1]["ok"] and chat.session("codex", subscription="b") is None
     chat.turn("continue", "codex", None)
     assert "codex-private" not in str(calls[-1][1]) and "orchid" in calls[-1][2]
+
+
+def test_issue_632_status_mentions_and_substep_or_owner_changes_keep_question():
+    def ident(n, stage, *, sha="a" * 40, target="main", goal="goal"):
+        return ("gitlab", "g/p", f"!{n}", sha, goal, target, f"/w/mr-{n}", f"mr-{n}", stage)
+
+    pool = {f"mr-{n}": ident(n, "4.2 review/me") for n in (1, 2, 3)}
+    reply = ("Shall I have your sign-off posted?\n[screen]\n"
+             "Needs you: !1. I recommend option 1, with no merge.\n"
+             "Still reviewing: !2 and !3.\nOptions: Go with option 1 | Not yet\n[hexes: mr-1]")
+
+    q = chat.asked_question(reply)
+    targets = chat.question_targets(q, pool)
+    bound = chat.head_bound(q)
+    assert list(targets) == ["mr-1"]
+    assert bound is True
+
+    # Sub-step and owner changes on the same step do not invalidate the question
+    for after in ("4.4 review/me", "4.2 review/working", "4.4 review/working"):
+        assert not chat._identity_moved(ident(2, after), pool["mr-2"], bound)
+        assert not chat._identity_moved(ident(1, after), pool["mr-1"], bound)
+
+    # Head, target branch, goal, done, and lifecycle step changes still invalidate it
+    assert chat._identity_change(ident(1, "4.2 review/me", sha="b" * 40), pool["mr-1"], bound) == "sha"
+    assert chat._identity_moved(ident(1, "4.2 review/me", sha="b" * 40), pool["mr-1"], bound)
+    assert chat._identity_change(ident(1, "4.2 review/me", target="release"), pool["mr-1"], bound) == "target_branch"
+    assert chat._identity_moved(ident(1, "4.2 review/me", target="release"), pool["mr-1"], bound)
+    assert chat._identity_change(ident(1, "4.2 review/me", goal="other goal"), pool["mr-1"], bound) == "goal"
+    assert chat._identity_moved(ident(1, "4.2 review/me", goal="other goal"), pool["mr-1"], bound)
+    assert chat._identity_change(ident(1, "4.2 review/done"), pool["mr-1"], bound) == "done"
+    assert chat._identity_change(ident(1, "3.1 ci/agent"), pool["mr-1"], bound) == "stage"
+
+
+def test_question_targets_prefers_question_and_options_over_status_lines():
+    def ident(n):
+        return ("gitlab", "g/p", f"!{n}", "a" * 40, "goal", "main", f"/w/mr-{n}", f"mr-{n}", "4.2 review/me")
+
+    pool = {f"mr-{n}": ident(n) for n in (1, 2, 3, 4)}
+    # Question sentence names !1; status sentences mention !2, !3, !4
+    q_inline = ("MR !1 needs your decision, shall I post option 1? !2 is approved. "
+                "!3 and !4 are still being reviewed.\nOptions: Go with option 1 | Show me the review")
+    assert list(chat.question_targets(q_inline, pool)) == ["mr-1"]
+    # Options name !1 even though both !1 and !2 appear in the lead
+    q_opts = "Needs you: !1 and !2.\n\nGo ahead?\nOptions: Merge !1 | Skip"
+    assert list(chat.question_targets(q_opts, pool)) == ["mr-1"]
+    # Fail-closed fallback: when only a status-like line names an MR, still bind to it
+    q_only_status = "!2 is merged.\n\nWant me to delete its workspace?\nOptions: Delete | Keep"
+    assert list(chat.question_targets(q_only_status, pool)) == ["mr-2"]
+
+
+def test_status_reply_survives_unrelated_stage_move_and_logs_exact_expiry_reason(tmp_path, monkeypatch):
+    import dash, decisions, diag
+
+    def ident(n, stage, *, sha="a" * 40, target="main", goal="goal"):
+        return ("gitlab", "g/p", f"!{n}", sha, goal, target, f"/w/mr-{n}", f"mr-{n}", stage)
+
+    monkeypatch.setattr(chat, "DIR", str(tmp_path))
+    monkeypatch.setattr(chat, "PIDFILE", str(tmp_path / "pid"))
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
+    monkeypatch.setattr(decisions, "STATE", tmp_path)
+    monkeypatch.delenv("GREENLIGHT_ONLY", raising=False)
+    reply_text = ("Shall I have your sign-off posted?\n[screen]\n"
+                  "Needs you: !1. I recommend option 1, with no merge.\n"
+                  "Still reviewing: !2 and !3.\nOptions: Go with option 1 | Not yet\n[hexes: mr-1]")
+
+    def make_rows(pool):
+        return [
+            {"id": v[6], "name": k, "forge": v[0], "project": v[1], "branch": v[7], "goal": v[4],
+             "mr": {"ref": v[2], "sha": v[3], "target_branch": v[5]},
+             "next": {"step": v[8].rsplit(" ", 1)[-1].partition("/")[0], "owner": v[8].partition("/")[2]}}
+            for k, v in pool.items()
+        ]
+
+    # 1. Unrelated !2 moves to another stage and !1 changes sub-step/owner -> question is saved, bound only to mr-1
+    start_pool = dash.BoardAllow({f"mr-{n}": ident(n, "4.2 review/me") for n in (1, 2, 3)})
+    moved_unrelated = dash.BoardAllow({
+        "mr-1": ident(1, "4.4 review/working"),
+        "mr-2": ident(2, "5.1 merge/greenlight"),
+        "mr-3": ident(3, "4.4 review/working"),
+    })
+    (tmp_path / "last.json").write_text(json.dumps({"rows": make_rows(start_pool)}))
+    snaps = [("", start_pool), ("", moved_unrelated)]
+    monkeypatch.setattr(dash, "board", lambda **kw: snaps.pop(0) if snaps else ("", moved_unrelated))
+    monkeypatch.setattr(chat, "_check_live_merge", lambda targets: True)
+
+    def fake_run(cmd, engine, text, norm, **kw):
+        norm.reply = reply_text
+        norm.pending_done = {"e": "done", "ok": True, "text": norm.reply, "context": 0, "window": None, "ms": None}
+        return None, None
+
+    monkeypatch.setattr(chat, "run", fake_run)
+    events = []
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    chat.turn("what is next?", "claude-haiku-5-5", None)
+    assert events[-1]["question_status"] == "saved"
+    open_recs = [r for r in decisions.load() if r.get("via") == "chat" and decisions.is_open(r)]
+    assert len(open_recs) == 1 and open_recs[0]["worktree_id"] == "/w/mr-1"
+    assert not open_recs[0].get("workspaces")
+
+    # 2. Head SHA change on !1 while composing -> expires, logs exact check/field/target, and names it in next turn's notice
+    decisions.forget_chat(chat=chat.chat_identity())
+    (tmp_path / "asked").unlink(missing_ok=True)
+    head_moved = dash.BoardAllow({**start_pool, "mr-1": ident(1, "4.2 review/me", sha="b" * 40)})
+    snaps = [("", start_pool), ("", head_moved)]
+    logged = []
+    orig_event = diag.event
+    monkeypatch.setattr(diag, "event", lambda kind, **kw: (logged.append((kind, kw)), orig_event(kind, **kw)))
+    events = []
+    chat.turn("what is next?", "claude-haiku-5-5", None)
+    assert events[-1]["question_status"] == "expired"
+    assert (tmp_path / chat.QUESTION_DELIVERY).read_text() == "stale"
+    stale_evs = [kw for k, kw in logged if k == "question_stale"]
+    assert stale_evs and stale_evs[-1]["phase"] == "save" and stale_evs[-1]["check"] == "identity"
+    assert stale_evs[-1]["changed"] == "sha" and stale_evs[-1]["bound"] is True
+    assert stale_evs[-1]["ws_h"] == diag.h("/w/mr-1") and stale_evs[-1]["mr_h"] == diag.h("!1")
+
+    captured = []
+    _stub_run(monkeypatch, captured)
+    snaps = [("", head_moved)]
+    chat.turn("Go with option 1", "claude-haiku-5-5", None)
+    assert captured and "STALE QUESTION" in captured[0]["text"]
+    assert "mr-1" in captured[0]["text"] and "head commit changed" in captured[0]["text"] and "composed" in captured[0]["text"]

@@ -81,12 +81,8 @@ def close(sock: socket.socket | None) -> None:
         Path(path).unlink()
 
 
-def send(event: str) -> bool:
-    """Never read hook stdin. Only our launch environment and an allowlisted event cross the socket."""
-    ws = os.environ.get("GREENLIGHT_WORKSPACE") or ""
-    session = os.environ.get("GREENLIGHT_SESSION") or ""
-    if (event not in EVENTS or not enabled() or not SESSION.fullmatch(session) or not ws.startswith("/")
-            or not Path(ws).is_dir()):
+def _send_packet(ws: str, session: str, event: str, op: str) -> bool:
+    if event not in EVENTS or not SESSION.fullmatch(session) or not ws.startswith("/") or not Path(ws).is_dir():
         return False
     root = directory()
     try:
@@ -106,8 +102,22 @@ def send(event: str) -> bool:
             with contextlib.suppress(OSError):
                 sock.sendto(packet, str(path))
                 sent = True
-    diag.event("relay", op="send", reason=event, ws_h=diag.h(ws), ok=sent)
+    diag.event("relay", op=op, reason=event, ws_h=diag.h(ws), ok=sent)
     return sent
+
+
+def send(event: str) -> bool:
+    """Never read hook stdin. Only our launch environment and an allowlisted event cross the socket."""
+    if not enabled():
+        return False
+    ws = os.environ.get("GREENLIGHT_WORKSPACE") or ""
+    session = os.environ.get("GREENLIGHT_SESSION") or ""
+    return _send_packet(ws, session, event, "send")
+
+
+def poke(ws: str, session: str, event: str = "start") -> bool:
+    """Wake local dashboard streams after an internal Greenlight dispatch (does not require external hook_relay opt-in)."""
+    return _send_packet(ws, session, event, "poke")
 
 
 def artifact_ready(ws_path: str | Path) -> bool:

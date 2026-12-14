@@ -852,6 +852,14 @@ test("card actions: the hex leaves on the click, comes back when its state moves
   assert.equal(await hex(), true, "a failed action left the hex hidden");
   assert.equal(await page.textContent(".toast.bad .tmsg b"), "The agent didn't start");
   assert.equal(await page.textContent(".toast.bad .tmsg code"), "the workspace is gone");
+  // a dispatch stopped on a trust prompt: clears acting and reports the trust prompt status (not "it didn't start")
+  await page.click(".toast button[aria-label='Dismiss']");
+  await card(); await page.click("#hcard .mv .go");
+  assert.equal(await hex(), false);
+  await page.evaluate(() => window.mc.ran({name: "plan-a", ok: false, waiting: "trust", status: "sent, waiting on a trust prompt"}));
+  assert.equal(await hex(), true, "a trust-prompt dispatch left the hex hidden");
+  assert.equal(await page.textContent(".toast.bad .tmsg b"), "plan-a: waiting on a trust prompt");
+  assert.equal(await page.textContent(".toast.bad .tmsg code"), "sent, waiting on a trust prompt");
   // it worked but nothing moved: a scan begun after the reply that still has it on you brings it back
   await card(); await page.click("#hcard .mv .go");
   await page.evaluate(() => window.mc.ran({name: "plan-a", ok: true}));

@@ -1167,6 +1167,65 @@ def outside(path, paths=None, idle_ok=False):
                                  quiet=cleanup.ACTIVE_MINUTES * 60 if idle_ok else None)
 
 
+TRUST_STATUS = "sent, waiting on a trust prompt"
+TRUST_WAIT = 4.0  # seconds to poll a newly launched pane when session trust args were not passed
+TRUST_POLL = 0.15
+_TRUST_AGENTS = frozenset(agent for agent, kind, _ in ade_common.PROMPTS if kind == "trust")
+
+
+def _wait_trust_prompt(handle, agent, path, *, timeout=None, poll=None):
+    """After launching an agent, briefly check its pane for a folder-trust prompt so callers report it instead of ok."""
+    canon = harness.canonical(agent)
+    if not handle:
+        return None
+    if timeout is None:
+        wait = TRUST_WAIT if canon in _TRUST_AGENTS and not harness.trust(canon, path) else 0.0
+    else:
+        wait = max(0.0, float(timeout))
+    step = TRUST_POLL if poll is None else max(0.01, float(poll))
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            lines = screen(handle)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            return None
+        if lines is None:
+            return None
+        if ask := prompt_ask(lines):
+            return {**ask, "agent": canon} if ask.get("kind") == "trust" else None
+        if lines:
+            seen = screen_state(lines, _ask_checked=True)["state"]
+            if seen in ("working", "waiting_for_user", "logged_out", "rate_limited") or any(ade_common._empty_prompt(x) for x in lines):
+                return None
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return None
+        time.sleep(min(step, rem))
+
+
+def surface_trust_prompt(path, agent, ask, *, session=None, name=None, wid=None):
+    """Surface a post-dispatch trust prompt at once on the board (live stream + board cache) and as a notification."""
+    ws_id = wid or path
+    with contextlib.suppress(Exception):
+        import greenlight  # noqa: PLC0415 - avoids circular import at module load
+
+        (greenlight.STATE / "dash" / "board-agents.json").unlink(missing_ok=True)
+        names = greenlight.scanned_names()
+        ws_label = name or names.get(ws_id) or Path(path).name
+        key = f"@trust:{ws_id}"
+        if key not in greenlight.pinged():
+            excerpt = (ask.get("text") or "").strip()[:160]
+            detail = f" ({excerpt})" if excerpt else ""
+            text = f"{ws_label}: {agent} is waiting on a trust prompt — open its terminal to confirm or decline.{detail}"
+            ws_arg = [ws_id] if ws_id in names else [ws_label]
+            greenlight.ping(text, key=key, ws=ws_arg, kind="trust-prompt", ask=True)
+    if session and path:
+        with contextlib.suppress(Exception):
+            import hook_relay  # noqa: PLC0415
+
+            hook_relay.poke(path, session, "start")
+
+
 def launch(path, agent, prompt, model=None, effort=None, subscription=None):
     """A detached tmux session in the worktree running the agent; the page attaches a tab to it (mc-… is the page's own naming).
     Never beside an agent another ADE or terminal runs there (a second agent would fight it). model: a routed model id
@@ -1209,7 +1268,11 @@ def launch(path, agent, prompt, model=None, effort=None, subscription=None):
         handle = tmux("display-message", "-p", "-t", f"={s}:", "#{pane_id}").strip()
     if handle:
         _note_run_start(f"{s}:{handle}", launch_ms)
-    return {"terminal": {"handle": handle, "session": s}}
+    res: dict = {"terminal": {"handle": handle, "session": s}}
+    if handle and (ask := _wait_trust_prompt(handle, agent, path)):
+        surface_trust_prompt(path, ask["agent"], ask, session=s, wid=path)
+        res.update(status=TRUST_STATUS, waiting="trust", asking=ask)
+    return res
 
 
 def _pane_argv(agent, argv):
@@ -1895,7 +1958,10 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True)
         return out
     if agent:
         try:
-            out["terminal"] = launch(path, agent, prompt)["terminal"]
+            launched = launch(path, agent, prompt)
+            out["terminal"] = launched["terminal"]
+            if launched.get("waiting") == "trust":
+                out.update(status=launched["status"], waiting="trust", asking=launched["asking"])
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:  # ValueError: a harness name harness.py lacks
             out["error"] = f"the workspace was made, but {agent} didn't start: {str(e)[:300]}"
     return out

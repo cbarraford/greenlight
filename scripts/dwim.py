@@ -567,7 +567,10 @@ def apply(o):
                     r = dash.run(a["ws"], move.get("prompt") or "", w["worktreeId"])
                 if r.get("error"):
                     reserve.unlink(missing_ok=True)
-                return {"ws": a["ws"], **({"error": r["error"]} if r.get("error") else {"agent": r.get("agent")})}
+                    return {"ws": a["ws"], "error": r["error"]}
+                extra = ({"waiting": "trust", "status": r.get("status") or "sent, waiting on a trust prompt"}
+                         if r.get("waiting") == "trust" else {})
+                return {"ws": a["ws"], "agent": r.get("agent"), **extra}
         with _lock_for(w["worktreeId"]).open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             fresh = dash.live_agents().get(w["worktreeId"])

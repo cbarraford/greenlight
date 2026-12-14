@@ -217,3 +217,28 @@ def test_artifact_capture_accepts_launch_path_symlink(tmp_path, monkeypatch):
     finally:
         hook_relay.close(sock)
         link.unlink()
+
+
+def test_poke_wakes_stream_even_when_hook_relay_disabled(tmp_path, monkeypatch):
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
+    (tmp_path / "config.json").write_text("{}")  # external hook_relay opt-in is off
+    sock = hook_relay.listen()
+    assert sock is not None
+    try:
+        dash._RELAY_SOCK = sock
+        dash._RELAY_EVENTS.clear()
+        dash._RELAY_LAST.clear()
+        assert not hook_relay.send("permission")
+        start = time.monotonic()
+        sender = threading.Thread(target=lambda: (time.sleep(0.03), hook_relay.poke(str(tmp_path), "mc-1234abcd")))
+        sender.start()
+        dash._nap(3)
+        sender.join()
+        assert time.monotonic() - start < 1
+        assert [ev["event"] for ev in dash._RELAY_EVENTS] == ["start"]
+        assert dash._RELAY_EVENTS[0]["ws"] == str(tmp_path)
+    finally:
+        dash._RELAY_SOCK = None
+        dash._RELAY_EVENTS.clear()
+        dash._RELAY_LAST.clear()
+        hook_relay.close(sock)
