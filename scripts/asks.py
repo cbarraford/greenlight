@@ -35,11 +35,11 @@ OVERRIDE_RE = re.compile(r"\b(?:anyway|despite|bypass|override|skip|discard|acce
 PAST_GATE_RE = re.compile(r"\b(?:anyway|despite|bypass|override|skip|past)\b", re.I)  # with a push: the audit refuses it whoever asks
 RISKY_SAY_RE = re.compile(r"reset --hard|checkout -- |clean -[a-z]*f|--no-verify|\bgh pr merge|glab mr merge", re.I)
 OWN = ("tell", "fix", "verify", "accept", "fresh", "park")  # run_answers carries these out
+AGENT_ACTS = ("tell", "fix", "verify", "fresh")  # answers that start an agent
 AGAIN_SECS = 180  # an answer's agent that isn't working this long after it was sent has finished
 LEAVE = {"id": "leave", "label": "Leave it", "does": "Nothing happens until you or an agent changes something."}
 LOOP_FAILED_N = 5
 LOOP_ACTIVITY_N = 5
-LOOP_SKIP_KINDS = (*NEVER_AUTO, "keep-draft", "delete-workspace", "milestone")
 _spent = [0.0]
 
 
@@ -277,6 +277,7 @@ def _loop_tried(card):
 
 def diagnostic_ask(row=None, card=None, raw="", *, loop=None, ws=()):
     """Diagnostic ask that replaces auto-dispatch when a workspace + step keeps re-sticking."""
+    import autonomy  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
     loop = dict(loop or {})
     if row is None:
@@ -291,12 +292,13 @@ def diagnostic_ask(row=None, card=None, raw="", *, loop=None, ws=()):
         wid = row.get("id") or loop.get("worktree_id")
         card = {} if wid and loaded.get("id") and loaded["id"] != wid else loaded
     step = loop.get("step") or (row.get("next") or {}).get("step") or ""
-    count, limit = int(loop.get("count") or 0), int(loop.get("limit") or 2)
+    count = int(loop.get("count") or 0)
+    limit = int(loop["limit"]) if loop.get("limit") is not None else autonomy.loop_limit()
     failed, tried = _loop_tried(card)
     prev, alt = _alt_agent(row, card)
-    fresh_does = (f"Starts a fresh {alt} agent (switching off {prev}) with the failed approaches above."
-                  if alt and prev else f"Starts a fresh {alt} agent with the failed approaches above."
-                  if alt else "Starts a fresh agent on another harness or model with the failed approaches above.")
+    switch = f" (switching off {prev})" if alt and prev else ""
+    fresh_does = (f"Starts a fresh {alt} agent{switch} with the failed approaches above." if alt
+                  else "Starts a fresh agent on another harness or model with the failed approaches above.")
     failed_block = "\n".join(f"- {x}" for x in failed) or "- (none recorded)"
     fresh_say = (f"This workspace has re-stuck {count} times on step {step or 'current'} in 24h. "
                  f"Take a fresh approach instead of repeating what already failed.\n\n"
@@ -304,7 +306,7 @@ def diagnostic_ask(row=None, card=None, raw="", *, loop=None, ws=()):
                  f"Next step: {(row.get('next') or {}).get('action') or 'move the workspace past this step'}")
     answers = [
         {"id": "fresh", "label": "Try another harness or model", "does": fresh_does, "say": fresh_say,
-         **({"avoid_agent": prev} if prev else {}), **({"agent": alt} if alt else {})},
+         **({"avoid_agent": prev} if prev else {})},
         {"id": "narrow", "label": "Narrow the goal", "does": "Ask Chief to narrow or split this workspace's goal before trying again."},
         {"id": "park", "label": "Park it", "does": "Adds (parked) to the goal so Greenlight stops dispatching until you unpark it."},
         {"id": "hint", "label": "Give a hint", "does": "Reply with a free-text hint to steer the next attempt."},
@@ -337,9 +339,8 @@ def compose(text, key, ws, kind, ask, auto_ok=False, *, never_auto=False):
     raw, native = decisions.split_options(text)
     card = ws_state.load(row["card"]) if row.get("card") else {}
     slug = decisions.slug(kind or "")
-    if not never_auto and slug not in LOOP_SKIP_KINDS:
-        loop = autonomy.loop_state(slug or "agent-stuck", ws=ws, text=raw, row=row, card=card, check_card=(slug == "agent-stuck"))
-        if loop:
+    if not never_auto and slug == "agent-stuck":
+        if loop := autonomy.loop_state(slug, ws=ws, text=raw, row=row, card=card):
             return diagnostic_ask(row, card, text, loop=loop)
     f = facts(row, card, raw)
     acts = allowed(row, native)
@@ -494,9 +495,10 @@ def run_answers(rows):
     for rec in (recs := decisions.load()):
         act, row = chosen(rec), by.get(rec.get("worktree_id"))
         if act and row and rec.get("did") == "done" and not row.get("_stale_forge"):
-            _ask_again(rec, row, recs)
+            if act["id"] in AGENT_ACTS:
+                _ask_again(rec, row, recs)
             continue
-        if not act or act["id"] not in OWN or rec.get("did") or not row or not fullsend.is_member(row) or row.get("_stale_forge"):
+        if not act or act["id"] not in OWN or rec.get("did") or not row or not (fullsend.is_member(row) or rec.get("loop_breaker")) or row.get("_stale_forge"):
             continue
         mr, late = row.get("mr") or {}, time.time() - (rec.get("answered") or 0) > LATE_SECS
         stale = late or (rec.get("sha"), rec.get("goal")) != (mr.get("sha"), row.get("goal"))

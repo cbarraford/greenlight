@@ -1865,7 +1865,7 @@ def left_it(v):
     if not v or not v.get("ping_key"):
         return False
     ans = fork_answer(v, ws_state.decision_records())
-    if v.get("provider") in ("auto", "user") and v.get("choice") in (FORK[0], FORK[1]) and not ans:
+    if v.get("provider") in ("auto", "user") and v.get("choice") == FORK[0] and not ans:
         return True
     return bool(ans and ans.get("choice") != 0)
 
@@ -1971,9 +1971,7 @@ def _plan_agent_fork(r, card, nxt, s, why, judge, records, attempts, generation)
         return {"do": "fork", "sig": s, "why": limit["why"], "verdict": limit}, False, records
     if cached and cached["choice"] == FORK[-1] and answered and answered.get("choice") == 0:
         provider = "auto" if answered.get("answer_via") == "auto" else "user"
-        handoff = bool(answered.get("loop_breaker"))
-        cached = {**cached, "choice": FORK[1] if handoff else FORK[0], "provider": provider, "done": False,
-                  "why": f"{provider} chose another harness or model" if handoff else f"{provider} chose dispatch again"}
+        cached = {**cached, "choice": FORK[0], "provider": provider, "done": False, "why": f"{provider} chose dispatch again"}
     latest = next((d for d in card["dispatches"] if d.get("sig") == s), None)
     if cached and cached.get("done") and cached["choice"] != FORK[-1] and latest and latest.get("judged"):
         why = f"greenlight's judged '{cached['choice']}' didn't move it either"

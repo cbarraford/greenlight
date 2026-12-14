@@ -114,13 +114,16 @@ def _config_loop_limit():
     return _valid_limit(aut.get("loop_limit")) if isinstance(aut, dict) else None
 
 
-def settings():
+def _raw_settings():
     try:
         s = json.loads((STATE / "autonomy.json").read_text())
+        return s if isinstance(s, dict) else {}
     except (OSError, ValueError):
-        s = {}
-    if not isinstance(s, dict):
-        s = {}
+        return {}
+
+
+def settings():
+    s = _raw_settings()
     out = dict(DEFAULTS)
     if (cfg_limit := _config_loop_limit()) is not None:
         out["loop_limit"] = cfg_limit
@@ -399,14 +402,31 @@ def _is_dispatch_answer(r):
     return not LOOP_NON_DISPATCH_RE.match(norm(r.get("answer") or ""))
 
 
-def _count_auto_loops(recs, slug, wid, ws_name, step, cutoff):
-    """Prior auto-answered dispatch records for the same workspace + step within the loop window."""
-    kinds = {"agent-stuck", slug} if slug else {"agent-stuck"}
+def _last_loop_reset(recs, wid, ws_name, step, cutoff):
+    """Newest valid human answer to a loop-breaker ask for this workspace + step within the window, else 0."""
+    latest = 0
+    for r in recs:
+        if not r.get("loop_breaker") or not human(r) or r.get("did") in ("failed", "stale", "late"):
+            continue
+        if not _same_ws(r, wid, ws_name):
+            continue
+        r_step = r.get("step") or ""
+        if (step and r_step != step) or (not step and r_step):
+            continue
+        ts = int(r.get("answered") or r.get("ts") or 0)
+        if ts >= cutoff and ts > latest:
+            latest = ts
+    return latest
+
+
+def _count_auto_loops(recs, wid, ws_name, step, cutoff, reset_ts=0):
+    """Prior auto-answered agent-stuck dispatch records for the same workspace + step within the loop window."""
     n = 0
     for r in recs:
-        if r.get("answer_via") != "auto" or r.get("kind") not in kinds:
+        if r.get("answer_via") != "auto" or r.get("kind") != "agent-stuck":
             continue
-        if (r.get("answered") or r.get("ts") or 0) < cutoff or not _same_ws(r, wid, ws_name):
+        ts = r.get("answered") or r.get("ts") or 0
+        if ts < cutoff or (reset_ts and ts <= reset_ts) or not _same_ws(r, wid, ws_name):
             continue
         r_step = r.get("step") or ""
         if (step and r_step != step) or (not step and r_step):
@@ -416,8 +436,8 @@ def _count_auto_loops(recs, slug, wid, ws_name, step, cutoff):
     return n
 
 
-def _count_card_restucks(card_key, wid, step, cutoff, row=None, card=None):
-    """Re-stucks on `step` within the window from ws_state dispatches (initial dispatch doesn't count as a re-stuck)."""
+def _count_card_restucks(card_key, wid, step, cutoff, row=None, card=None, reset_ts=0):
+    """Re-stucks on `step` within the window from ws_state dispatches (an in-window initial dispatch isn't a re-stuck)."""
     import ws_state  # noqa: PLC0415
     if card is None:
         if not card_key or not ws_state.path(card_key).exists():
@@ -426,24 +446,31 @@ def _count_card_restucks(card_key, wid, step, cutoff, row=None, card=None):
     if wid and card.get("id") and card["id"] != wid:
         return 0
     dispatches = card.get("dispatches") or []
-    failed = 0
+    in_window = prior = 0
     for d in dispatches:
-        if not isinstance(d, dict) or d.get("pending") or d.get("step") != step or (d.get("ts") or 0) < cutoff:
+        if not isinstance(d, dict) or d.get("pending") or d.get("step") != step:
+            continue
+        if d.get("agent") in ("launch interrupted", "launch pending"):
             continue
         if d.get("quota") or (row and ws_state.died_on_quota(d, row, dispatches)):
             continue
         if row and ws_state.moved_on(d, row, dispatches):
             continue
-        failed += 1
-    return max(0, failed - 1)
+        ts = d.get("ts") or 0
+        if reset_ts and ts <= reset_ts:
+            continue
+        if ts >= cutoff:
+            in_window += 1
+        else:
+            prior += 1
+    return in_window if prior else max(0, in_window - 1)
 
 
-def loop_state(kind, *, ws=(), text="", step=None, recs=None, s=None, now=None, row=None, card=None, check_card=True):
+def loop_state(kind, *, ws=(), text="", step=None, recs=None, s=None, now=None, row=None, card=None):
     """Loop-breaker info when the same workspace + step re-stuck >= loop_limit times in 24h after a dispatch, else None."""
     lim = loop_limit(s)
-    if lim <= 0:
+    if lim <= 0 or decisions.slug(kind or "") != "agent-stuck":
         return None
-    slug = decisions.slug(kind or "")
     ws_list = [ws] if isinstance(ws, str) else list(ws or ())
     row = _resolve_row(ws_list, text) if row is None else row
     wid = (row or {}).get("id") or (ws_list[0] if len(ws_list) == 1 else "")
@@ -455,9 +482,10 @@ def loop_state(kind, *, ws=(), text="", step=None, recs=None, s=None, now=None, 
     now = time.time() if now is None else now
     cutoff = now - LOOP_WINDOW
     recs = decisions.load() if recs is None else recs
-    auto_n = _count_auto_loops(recs, slug, wid, ws_name, step, cutoff)
-    card_n = (_count_card_restucks(card_key, wid, step, cutoff, row=row, card=card)
-              if check_card and slug == "agent-stuck" and step and (card is not None or card_key) else 0)
+    reset_ts = _last_loop_reset(recs, wid, ws_name, step, cutoff)
+    auto_n = _count_auto_loops(recs, wid, ws_name, step, cutoff, reset_ts=reset_ts)
+    card_n = (_count_card_restucks(card_key, wid, step, cutoff, row=row, card=card, reset_ts=reset_ts)
+              if step and (card is not None or card_key) else 0)
     count = max(auto_n, card_n)
     if count < lim:
         return None
@@ -673,7 +701,10 @@ def _cmd_set(opt):
             sys.exit(f"autonomy.py set --delivery: {e}")
     if auto_updates or gate_val is not None or lim_val is not None:
         with settings_lock():
-            s = settings()
+            raw, cur = _raw_settings(), settings()
+            s: dict[str, Any] = {"auto": list(cur["auto"]), "gate": cur["gate"]}
+            if "loop_limit" in raw:
+                s["loop_limit"] = cur["loop_limit"]
             for kind, on in auto_updates:
                 s["auto"] = sorted(set(s["auto"]) | {kind}) if on == "on" else [k for k in s["auto"] if k != kind]
             if gate_val is not None:
@@ -681,9 +712,7 @@ def _cmd_set(opt):
             if lim_val is not None:
                 s["loop_limit"] = lim_val
             save_settings(s)
-    else:
-        s = settings()
-    out = dict(s)
+    out = dict(settings())
     if delivery_updates:
         try:
             out["delivery"] = set_delivery(delivery_updates)

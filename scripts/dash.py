@@ -2447,81 +2447,72 @@ def _run_trust_result(w, name, agent, result):
     return out
 
 
-def _apply_avoid_agent(avoid_agent, pick, scan_pick, rest):
-    """Rotate `rest` and drop `pick`/`scan_pick` when they match `avoid_agent`, preferring another harness."""
-    avoid = harness.canonical(avoid_agent)
-    ordered = [a for a in rest if harness.canonical(a) != avoid] + [a for a in rest if harness.canonical(a) == avoid]
-    has_alt = bool(ordered and harness.canonical(ordered[0]) != avoid)
-    if has_alt and pick and harness.canonical(pick[0]) == avoid:
-        pick = None
-    if has_alt and scan_pick and harness.canonical(scan_pick) == avoid:
-        scan_pick = None
-    return pick, scan_pick, ordered, avoid
-
-
 def _pick_run_agent(row, card_key, kind, source, saved, avoid_agent):
-    """Choose (agent, pick, fallback_order, defer_agent) for `dash.run`."""
+    """Choose (agent, pick, fallback_order, defer_agent) for `dash.run`, rotating off `avoid_agent` when set."""
     pick = fullsend.route() if (saved and kind != "verify" or source == "ask") and fullsend.is_member(row) else \
         prompt_agent(row["project"].rsplit("/", 1)[-1], kind) if kind in KINDS and row.get("project") else None  # full send: its model first (orchestrate.route_order)
     rest, scan_pick = greenlight.CONFIG["agents"], (row.get("next") or {}).get("agent")  # a usage limit falls through rest
-    builder = None
+    defer = None
     if kind == "verify":  # a fresh verifier on another agent than the builder's, saved or not, also before that step or over a
         import orchestrate  # noqa: PLC0415 - failed verdict; the builder's only when none is left, the one out of tokens last
         card = ws_state.load(card_key)
         rest, scan_pick = orchestrate.verifier_order(row, card, rest), None  # the card now: a scan's pick goes stale
-        builder = harness.canonical(orchestrate.last_builder(orchestrate.as_fresh_verifier(row), card,
-                                                             {*harness.H, *greenlight.CONFIG["agents"]}))
+        defer = harness.canonical(orchestrate.last_builder(orchestrate.as_fresh_verifier(row), card,
+                                                           {*harness.H, *greenlight.CONFIG["agents"]}))
     elif avoid_agent:
-        pick, scan_pick, rest, builder = _apply_avoid_agent(avoid_agent, pick, scan_pick, rest)
+        avoid = harness.canonical(avoid_agent)
+        rest = [a for a in rest if harness.canonical(a) != avoid] + [a for a in rest if harness.canonical(a) == avoid]
+        if rest and harness.canonical(rest[0]) != avoid:
+            pick = scan_pick = None
+        defer = avoid
     agent = (pick or (None,))[0] or scan_pick or rest[0]  # the prompt's own pick first
-    return agent, pick, (rest if kind == "verify" or avoid_agent else None), builder
+    return agent, pick, (rest if kind == "verify" or avoid_agent else None), defer
 
 
 def _prepare_run(name, prompt, worktree_id, kind, saved, unattended):
-    """Validate live worktree/agent state and prepare (w, row, prompt, push_rule, generation) or (error_dict, ...)."""
+    """Validate live worktree/agent state for `run()` (split out for C901/PLR0912 when adding `avoid_agent` for #639)."""
     w, ag = next(((w, ag) for w, ag in live_agents().values() if w["worktreeId"] == worktree_id), (None, None)) if worktree_id else \
         next(((w, ag) for w, ag in live_agents().values() if w["displayName"] == name), (None, None))
     if not w:
         import peers  # noqa: PLC0415
-        return {"error": f"no workspace {name}{peers.hint(worktree_id or name)}"}, None, None, None, None
+        return {"error": f"no workspace {name}{peers.hint(worktree_id or name)}"}
     if ag and ag.get("state") == "working":
-        return {"error": "its agent is still working; wait for it to finish"}, None, None, None, None
+        return {"error": "its agent is still working; wait for it to finish"}
     if ag and ag.get("state") == "waiting":
-        return {"error": "its agent is waiting on an answer; answer it in its workspace or the chat"}, None, None, None, None
+        return {"error": "its agent is waiting on an answer; answer it in its workspace or the chat"}
     row = _scanned_row_for(worktree_id=w["worktreeId"])
     if row.get("rebase") or (not w.get("branch") and fullsend.interrupted(w.get("path"), w["worktreeId"])):
-        return {"error": "Resolve the interrupted rebase before launching another agent."}, None, None, None, None
+        return {"error": "Resolve the interrupted rebase before launching another agent."}
     generation = fullsend.generation(row) if saved and kind in ("ci", "conflicts", "threads") else ""
     push_rule = PUSH_RULE
     if generation:
         import orchestrate  # noqa: PLC0415
         if error := _check_saved_fix(row, w):
-            return {"error": error}, None, None, None, None
+            return {"error": error}
         push_rule = orchestrate._pin_push(row, PUSH_RULE)
     if saved:
         prompt, err = _saved_prompt(row, name, kind, prompt, unattended)
         if err:
-            return {"error": err}, None, None, None, None
+            return {"error": err}
         if generation:  # a fix that may publish asks the unanswered question first, whatever the last agent's state
-            import orchestrate  # noqa: PLC0415
             prompt += orchestrate._lost_question(row, any_state=True)
-    return None, w, row, prompt, (push_rule, generation)
+    return {"w": w, "row": row, "prompt": prompt, "push_rule": push_rule, "generation": generation}
 
 
 def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, unattended=False, avoid_agent=None):
     """Launch an agent in the workspace with `prompt`. Refuses while its agent is working or waiting on an answer.
     saved: start from kind's saved prompt filled for the workspace's MR (the card move's own, filled_prompt), with `prompt`
     appended as extra context: chat and skill dispatches send what the dashboard's buttons send (#446)."""
-    err, w, row, prompt, ctx = _prepare_run(name, prompt, worktree_id, kind, saved, unattended)
-    if err:
-        return err
-    push_rule, generation = ctx
+    prep = _prepare_run(name, prompt, worktree_id, kind, saved, unattended)
+    if prep.get("error"):
+        return prep
+    w, row, prompt, push_rule, generation = prep["w"], prep["row"], prep["prompt"], prep["push_rule"], prep["generation"]
     card_key = row.get("card") or name
     if row and "Prior attempt failed" not in prompt and (not saved or _attempt_step(row, kind, saved)):  # never another stage's failures
         card = ws_state.load(card_key)
         if note := ws_state.retry_context(card, ws_state.stage_attempts(card, row, check_local=True)):
             prompt = f"{prompt}\n\n{note}"
-    agent, pick, fallback_order, builder = _pick_run_agent(row, card_key, kind, source, saved, avoid_agent)
+    agent, pick, fallback_order, defer = _pick_run_agent(row, card_key, kind, source, saved, avoid_agent)
     # ponytail: always a new agent tab; reusing the idle one needs greenlight's empty-input-box check first
     def launch(engine, model, effort, *, retry, subscription=None):
         if generation and fullsend.generation(row) != generation:
@@ -2536,7 +2527,7 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
                                "--prompt", prompt + push_rule, *launch_flags((engine, model, effort)),
                                *(["--subscription", subscription] if subscription else []))
     a, result, sub = _launch_with_login(launch, agent, pick, fallback_order=fallback_order,
-                                        defer_agent=builder, verifier=row if kind == "verify" else None, local=greenlight.is_local(w))
+                                        defer_agent=defer, verifier=row if kind == "verify" else None, local=greenlight.is_local(w))
     if a is None:
         return result
     if step := _attempt_step(row, kind, saved):

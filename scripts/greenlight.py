@@ -4959,6 +4959,8 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
     q = None
     if reuse and reuse.get("acts"):
         q = {f: reuse[f] for f in ("options", "shown", "acts")} | {"text": f"{text}\nOptions: {' | '.join(reuse['shown'])}", "raw": text, "auto": None}
+        if reuse.get("loop_breaker"):
+            q["loop_breaker"] = True
     elif not proactive and not (key or "").startswith("@undo:") and _full_send_of([*([key] if key and not key.startswith("@") else []), *ws]):
         try:  # before the lock: a model writes it
             q = _mod("asks").compose(text, key, ws, kind, ask, auto_ok, never_auto=never_auto)
@@ -5006,7 +5008,7 @@ def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta=None):
     decisions_mod = _mod("decisions")
     ev = ({"text": q["text"], "raw": q["raw"]} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {})
           | (delivery_meta or {}))
-    extra = {f: q[f] for f in ("options", "shown", "acts", "raw")} | ({"loop_breaker": True} if q.get("loop") else {})
+    extra = {f: q[f] for f in ("options", "shown", "acts", "raw")} | ({"loop_breaker": True} if q.get("loop") or q.get("loop_breaker") else {})
     rid = decisions_mod.asked(q["text"], "ping", key, decision_ws, kind, extra=extra)
     if q["auto"] is not None:
         act = q["acts"][q["auto"]]
@@ -5087,11 +5089,11 @@ def _answer_for_you(ev, prop, fs, slug, kind, decision_ws):
     return {"auto": prop["choice"], "id": a["id"]}
 
 
-def _deliver(ev, decision_ws, kind, prop, ask, *, extra=None):
+def _deliver(ev, decision_ws, kind, prop, ask):
     """Record the question and send it to the app."""
     key, text = ev.get("key"), ev["text"]
     # Undo must be able to link the user's eventual answer before the app sees this re-ask.
-    rid = _mod("decisions").asked(text, "ping", key, decision_ws, kind, proposal=prop, extra=extra)
+    rid = _mod("decisions").asked(text, "ping", key, decision_ws, kind, proposal=prop)
     # a crash after this exact decision was already delivered: only its key is missing
     sent = not ask and key and not key.startswith("@") and any(
         e.get("record") == rid and e.get("key") == key and e.get("text") == text and e.get("ts", 0) > time.time() - FLAP for e in outbox_events())
@@ -5102,22 +5104,20 @@ def _deliver(ev, decision_ws, kind, prop, ask, *, extra=None):
     return {"asked": rid} if rid or ask else None
 
 
-def _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, fs, autonomy_mod, delivery_meta=None):
-    """Log the loop-breaker hold once and deliver the diagnostic ask (never auto-answered)."""
+def _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, autonomy_mod, delivery_meta=None):
+    """Log the loop-breaker hold once and deliver the diagnostic ask with its actions (never auto-answered)."""
     autonomy_mod.record_loop_hold(loop, slug or kind, text, key, display_ws)
     diag_q = q if q and q.get("loop") else _mod("asks").diagnostic_ask(raw=text, loop=loop, ws=decision_ws)
-    if fs or (q and q.get("loop")):
-        return _send_composed(diag_q, key, display_ws, decision_ws, kind, delivery_meta)
-    diag_ev = ({"text": diag_q["text"], "raw": text} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {})
-               | (delivery_meta or {}))
-    return _deliver(diag_ev, decision_ws, kind, None, True, extra={"loop_breaker": True, "raw": text})
+    return _send_composed(diag_q, key, display_ws, decision_ws, kind, delivery_meta)
 
 
 def _loop_for_ping(prop, slug, key, decision_ws, text, reuse, never_auto, autonomy_mod):
     """Loop-breaker state for a ping (from `prop`, or directly for an `ask=True` agent-stuck ping)."""
+    if reuse or never_auto or (key or "").startswith("@undo:"):
+        return None
     if (prop or {}).get("loop"):
         return prop["loop"]
-    if slug == "agent-stuck" and not reuse and not never_auto and not (key or "").startswith("@undo:"):
+    if slug == "agent-stuck":
         return autonomy_mod.loop_state(slug, ws=decision_ws, text=text)
     return None
 
@@ -5152,13 +5152,13 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
     diag.event("ping", ping_kind=eff_kind or kind, ws_n=len(ws or ()), proactive=proactive, ask=ask, delivery=policy)
     delivery_meta = {"delivery": policy} | ({"kind": eff_kind} if eff_kind else {})
     if q and (q.get("loop") or ask or not slug):
-        if q.get("loop"):
-            return _send_loop_hold(q["loop"], q, text, key, display_ws, decision_ws, slug, kind, True, autonomy_mod, delivery_meta)
+        if loop := (q.get("loop") or (_loop_for_ping(None, slug, key, decision_ws, text, reuse, never_auto, autonomy_mod) if q.get("auto") is not None else None)):
+            return _send_loop_hold(loop, q if q.get("loop") else None, text, key, display_ws, decision_ws, slug, kind, autonomy_mod, delivery_meta)
         return _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta)
     fs = _full_send_of(decision_ws, generation=True) if slug and not ask else None
     prop = None if ask or not slug else autonomy_mod.quiet_propose(slug, text, full_send=fs and fs[1], ws=decision_ws)
     if loop := _loop_for_ping(prop, slug, key, decision_ws, text, reuse, never_auto, autonomy_mod):
-        return _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, fs, autonomy_mod, delivery_meta)
+        return _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, autonomy_mod, delivery_meta)
     ev = {"text": text} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {}) | delivery_meta
     if prop and prop["tier"] == 1:
         if done := _answer_for_you(ev, prop, fs, slug, kind, decision_ws):

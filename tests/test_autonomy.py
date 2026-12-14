@@ -475,6 +475,12 @@ def test_autonomy_cli_corrupt_log_and_key_flag(autonomy_env, monkeypatch, capsys
     s_json = json.loads(run("settings", "--json"))
     assert "auto" in s_json and "gate" in s_json
 
+    # set --gate without --loop-limit does not freeze loop_limit in autonomy.json, so config.json edits still apply
+    set_gate = json.loads(run("set", "--gate", "0.5"))
+    assert set_gate["gate"] == 0.5 and "loop_limit" not in json.loads((autonomy_env / "autonomy.json").read_text())
+    (autonomy_env / "config.json").write_text(json.dumps({"autonomy": {"loop_limit": 5}}))
+    assert autonomy.settings()["loop_limit"] == 5
+
     # set --auto + --gate + --loop-limit + human gate rejection
     set_out = json.loads(run("set", "--auto", "delete-workspace", "on", "--gate", "0.8", "--loop-limit", "3"))
     assert "delete-workspace" in set_out["auto"] and set_out["gate"] == 0.8 and set_out["loop_limit"] == 3
@@ -651,21 +657,32 @@ def test_loop_breaker_threshold_window_step_and_card_dispatches(autonomy_env, tm
     undone_or_left = [recs[0] | {"did": "undone"}, recs[1] | {"answer": "leave it", "choice": 1}]
     assert autonomy.propose("agent-stuck", q, recs=undone_or_left, full_send="claude-opus-5-5", ws=[row["id"]], now=now)["tier"] == 1
 
-    # ws_state card dispatches: quota-lost runs don't count; 3 real failed dispatches (= 2 re-stucks) trip the breaker
+    # ws_state card dispatches: quota-lost & interrupted launches don't count; 3 real failed dispatches (= 2 re-stucks) trip the breaker
     card = ws_state.load("cfg-ws")
     card["dispatches"] = [
+        {"ts": int(now - 200), "step": "ci_green", "agent": "launch interrupted", "sig": "ci_green@aaa"},
         {"ts": int(now - 300), "step": "ci_green", "agent": "claude", "sig": "ci_green@aaa", "quota": True},
         {"ts": int(now - 600), "step": "ci_green", "agent": "claude", "sig": "ci_green@aaa"},
         {"ts": int(now - 900), "step": "ci_green", "agent": "codex", "sig": "ci_green@aaa"},
     ]
     ws_state.save(card)
     assert autonomy.propose("agent-stuck", q, recs=[], full_send="claude-opus-5-5", ws=[row["id"]], now=now)["tier"] == 1  # only 1 re-stuck
+    # An initial dispatch >24h ago followed by 2 in-window re-stucks still counts both in-window re-stucks
+    card["dispatches"].append({"ts": int(now - 30 * 3600), "step": "ci_green", "agent": "codex", "sig": "ci_green@aaa"})
+    ws_state.save(card)
+    old_init_trip = autonomy.propose("agent-stuck", q, recs=[], full_send="claude-opus-5-5", ws=[row["id"]], now=now)
+    assert old_init_trip["tier"] == 3 and old_init_trip["loop"]["count"] == 2
+    card["dispatches"].pop()
     card["dispatches"].insert(0, {"ts": int(now - 100), "step": "ci_green", "agent": "claude", "sig": "ci_green@aaa"})
     ws_state.save(card)
     card_trip = autonomy.propose("agent-stuck", q, recs=[], full_send="claude-opus-5-5", ws=[row["id"]], now=now)
     assert card_trip["tier"] == 3 and card_trip["loop"]["count"] == 2
 
-    # Non-Full-send greenlight.ping also upgrades to diagnostic ask when loop trips
+    # Non-Full-send greenlight.ping also upgrades to diagnostic ask with actions (no Chief/orchestrate double-dispatch)
+    import asks
+    import dash
+    import microtick
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
     with contextlib.redirect_stdout(io.StringIO()):
         res = greenlight.ping(q, key="@stuck:cfg-ws:diag", ws=[row["id"]], kind="agent-stuck")
     assert res and res.get("asked") and "auto" not in res
@@ -673,13 +690,26 @@ def test_loop_breaker_threshold_window_step_and_card_dispatches(autonomy_env, tm
     assert rec["loop_breaker"] is True and "tried reverting lockfile" in rec["question"]
     assert rec["options"] == ["Try another harness or model", "Narrow the goal", "Park it", "Give a hint"]
 
-    # Non-Full-send orchestrate fork consumes option 0 as FORK[1] (hand off to next agent), not FORK[0] (dispatch again)
-    import orchestrate
+    # If a non-Full-send diagnostic action fails and _say_back reuses the ask, loop_breaker is preserved and retry runs cleanly
+    monkeypatch.setattr(dash, "poke_streams", lambda: None)
+    monkeypatch.setattr(dash, "park", lambda name, on: {"error": "orca busy"})
+    deliv_fail = decisions.deliver(f'{decisions.REPLY["inbox"]}{rec["question"]}")\nPark it')
+    assert deliv_fail["did"] == "tick"
+    assert "failed" in asks.run_answers([row])[0]
+    reasked = decisions.load()[-1]
+    assert reasked.get("loop_breaker") is True and "orca busy" in reasked["question"]
+    # A failed diagnostic answer did NOT reset the loop breaker
+    assert autonomy.loop_state("agent-stuck", ws=[row["id"]], step="ci_green", now=now + 10) is not None
+
+    # Retrying "Park it" on the reused record runs dash.park and _ask_again never re-asks after parking
+    parked: list[tuple] = []
+    monkeypatch.setattr(dash, "park", lambda name, on: parked.append((name, on)) or {"ok": True})
+    deliv_ok = decisions.deliver(f'{decisions.REPLY["inbox"]}{reasked["question"]}")\nPark it')
+    assert deliv_ok["did"] == "tick" and deliv_ok["agent"] is False
+    assert asks.run_answers([row]) == ["cfg-ws: Park it"] and parked == [("cfg-ws", True)]
     with decisions.book() as book:
-        decisions.settle(book[-1], "Try another harness or model", "inbox")
-    card = ws_state.load("cfg-ws")
-    sig = orchestrate.sig(row)
-    card["forks"][sig] = {"choice": orchestrate.FORK[-1], "done": True, "ping_key": "@stuck:cfg-ws:diag", "ts": int(now - 5)}
-    ws_state.save(card)
-    act, _, _ = orchestrate._plan_agent_fork(row, card, row["next"], sig, "stuck", False, decisions.load(), 0, "")
-    assert act["verdict"]["choice"] == orchestrate.FORK[1] and "another harness" in act["verdict"]["why"]
+        book[-1]["did_at"] -= 300
+    assert asks.run_answers([row]) == [] and decisions.load()[-1]["did"] == "done"
+
+    # A valid human answer to a loop-breaker ask resets the loop window (fresh budget after intervention)
+    assert autonomy.loop_state("agent-stuck", ws=[row["id"]], step="ci_green", now=time.time() + 10) is None

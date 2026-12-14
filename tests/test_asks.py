@@ -618,6 +618,12 @@ def test_full_send_asks_compose_loop_breaker_and_diagnostic_actions(member, gl_h
     assert decisions.tick_answer(_msg(rec, "Narrow the goal")) is None
     assert decisions.tick_answer(_msg(rec, "Give a hint")) is None
 
+    # Non-agent-stuck kinds (e.g. review-verdict) are NOT hijacked by the agent-stuck loop breaker
+    say["out"] = _reply(confidence=0.5)
+    _ask(r, "footer: verification failed 3/3 rounds", key="@verdict:footer:1", kind="review-verdict")
+    verdict_rec = decisions.load()[-1]
+    assert not verdict_rec.get("loop_breaker") and "Pin the footer / below" in verdict_rec["shown"]
+
     # Option 1 ("Try another harness or model") runs via tick and passes avoid_agent="claude" to dash.run
     ran = []
     monkeypatch.setattr(dash, "run", lambda name, prompt, **kw: ran.append((name, prompt, kw)) or {"ok": True})
@@ -626,22 +632,16 @@ def test_full_send_asks_compose_loop_breaker_and_diagnostic_actions(member, gl_h
     assert asks.run_answers([r]) == ["footer: Try another harness or model"]
     assert len(ran) == 1 and ran[0][2].get("avoid_agent") == "claude" and "snapshot still clipped" in ran[0][1]
 
-    # Option 3 ("Park it") runs dash.park(name, True) via tick
-    parked = []
-    monkeypatch.setattr(dash, "park", lambda name, on: parked.append((name, on)) or {"ok": True})
-    r["mr"]["sha"] = "ddd4444444"
-    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
-    _ask(r, q_text, key="@stuck:footer:s4", kind="agent-stuck")
-    rec4 = decisions.load()[-1]
-    res_park = decisions.deliver(_msg(rec4, "Park it"))
-    assert res_park["did"] == "tick" and res_park["agent"] is False
-    assert asks.run_answers([r]) == ["footer: Park it"] and parked == [("footer", True)]
+    # Human intervention resets the loop window (fresh budget until 2 more auto-stucks happen)
+    assert autonomy.loop_state("agent-stuck", ws=[r["id"]], step="ci_green", now=time.time() + 10) is None
 
 
-def test_dash_run_avoid_agent_rotates_off_looping_harness(member, monkeypatch):
-    """Choosing a fresh agent on another harness rotates past the looping harness even for a Full send member."""
+def test_fresh_option_rotates_off_looping_harness_even_when_scan_pick_is_third_agent(member, monkeypatch):
+    """Choosing a fresh agent on another harness launches the promised alternate even when scan_pick names a third agent."""
     r, _ = member
-    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    r["next"]["agent"] = "gemini"
+    (asks.STATE / "last.json").write_text(json.dumps({"rows": [r]}))
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex", "gemini"])
     monkeypatch.setattr(dash, "live_agents", lambda: {r["id"]: ({"worktreeId": r["id"], "displayName": r["name"], "path": r["path"], "branch": r["branch"]}, None)})
     launched = []
     monkeypatch.setattr(dash, "_launch_with_login", lambda launch_fn, agent, pick, **kw: launched.append((agent, pick, kw)) or (agent, {"ok": True}, "default"))
