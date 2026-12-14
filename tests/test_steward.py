@@ -418,6 +418,32 @@ def test_repair_uses_builder_only_and_honors_both_answers(pending_repair):
     assert ws_state.load(row["card"])["steward_reviewed_sha"] == "previous"
 
 
+REWORDED = [{"id": "tell", "label": "Document every change's reason", "does": "An agent explains each change.", "say": "Add a Scope section."},
+            {"id": "leave", "label": "Leave it", "does": "Nothing happens."}]
+
+
+@pytest.mark.parametrize(("picked", "paused"), [(0, False), (1, True)])
+def test_reworded_hold_answer_releases_only_on_an_acting_pick(pending_repair, picked, paused):
+    """Issue 629: the inbox showed the hold's question with its own answers. Picking its agent action (choice None) lets
+    re-review go on, with a fresh audit; its Leave it still pauses."""
+    row, prompts, audits, tick = pending_repair
+    assert "dispatched" in tick()[0]
+    assert "fail-closed" in tick()[0]
+    assert "awaits" in tick()[0]
+    with decisions.book() as recs:
+        recs[-1].update(acts=REWORDED, shown=[a["label"] for a in REWORDED])
+        decisions.settle(recs[-1], REWORDED[picked]["label"], "inbox")
+        assert recs[-1]["choice"] is None and recs[-1]["picked"] == picked
+    seen = len(audits)
+    if paused:
+        assert "paused" in tick()[0] and len(audits) == seen
+    else:
+        assert "dispatched" in tick()[0] and len(audits) == seen + 1  # re-audited, and its builder sent, as "retry on next tick" does
+        assert len(prompts) == 2 and "rereview_hold" not in ws_state.load(row["card"])
+    assert orchestrate._answer_releases({"choice": None, "picked": 0, "acts": REWORDED}) is True
+    assert orchestrate._answer_releases({"choice": None}) is False  # a typed answer still holds
+
+
 def test_repair_respects_pause_and_revocation_during_audit(pending_repair, monkeypatch):
     row, prompts, audits, tick = pending_repair
     row["next"]["owner"] = "parked"

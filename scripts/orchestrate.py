@@ -1330,6 +1330,15 @@ def _review_question_delivered(hold):
     return rid and rid != hold["consumed"] and any(e.get("record") == rid for e in greenlight.outbox_events())
 
 
+def _answer_releases(ans):
+    """A hold's "retry on next tick | leave it" answer that lets re-review go on: the retry option, or an action picked from
+    the inbox's reworded answers (asks.OWN: an agent was sent to fix it; `choice` is None for those). Leave it holds."""
+    if ans.get("choice") is not None:
+        return ans["choice"] == 0
+    acts, i = ans.get("acts") or [], ans.get("picked")
+    return isinstance(i, int) and 0 <= i < len(acts) and acts[i].get("id") in asks.OWN
+
+
 def _review_plan(r, card, sha, target, records):
     if _review_paused(r):
         return {"do": "skip", "why": "diff re-review waits for the workspace to resume"}
@@ -1343,7 +1352,7 @@ def _review_plan(r, card, sha, target, records):
     if ans and (ans.get("id") or ans["answered"]) == hold.get("consumed"):
         ans = None
     if ans and ans.get("answer_via") != "auto":
-        if ans.get("choice") != 0:
+        if not _answer_releases(ans):
             return {"do": "skip", "why": "the user paused diff re-review"}
         return action | {"retry_review": ans.get("id") or ans["answered"]}
     if hold.get("delivering") and not _review_question_delivered(hold):
