@@ -931,6 +931,29 @@ def _cross_model_verifier(r, card, agents):
 _UNREAD_PICK = object()
 
 
+def _rate_limit_handoff(r):
+    """The scan's out-of-tokens handoff target (next.agent), or None when this row isn't a token handoff."""
+    nxt = r.get("next") or {}
+    return nxt.get("agent") if nxt.get("agent") and "out of tokens" in (nxt.get("action") or "") else None
+
+
+def _fullsend_route_seq(r, seq, first):
+    """Apply Full send's model preference on non-verifier steps: its model leads normally, while an out-of-tokens
+    handoff keeps its named agent first (upgrading it to Full send's model when they share a harness, else keeping
+    Full send's model next as fallback)."""
+    handoff = _rate_limit_handoff(r)
+    if not (first or handoff):
+        return [fullsend.route()[:2], *seq]
+    if handoff and (not first or harness.canonical(first) == harness.canonical(handoff)):
+        fs_pair = fullsend.route()[:2]
+        if harness.canonical(handoff) == harness.canonical(fs_pair[0]):
+            out = [fs_pair if harness.canonical(p[0]) == harness.canonical(fs_pair[0]) and p[1] is None else p for p in seq]
+            return [fs_pair, *out]
+        head = [p for p in seq if harness.canonical(p[0]) == harness.canonical(handoff)]
+        return [*head, fs_pair, *(p for p in seq if p not in head)]
+    return seq
+
+
 def route_order(r, card, first=None, exhausted=(), *, pick=_UNREAD_PICK):
     """[(agent, model)] a dispatch tries in order: an explicit or handed-off agent first, then the step's prompt pick
     (Settings › Repositories › Prompts), then the routed candidates (config routing: repo, then step), else config agents.
@@ -952,8 +975,8 @@ def route_order(r, card, first=None, exhausted=(), *, pick=_UNREAD_PICK):
         seq = head + sorted(rest, key=lambda p: harness.canonical(p[0]) == builder)  # stable: the others keep their order
     if fresh_verify:
         seq = fullsend.verifier_candidates(r, seq)
-    elif fullsend.is_member(r) and not first:  # full send: its model runs the agents, ahead of routing and the
-        seq = [fullsend.route()[:2], *seq]                          # prompt picks; never the fresh verifier (no self-grading)
+    elif fullsend.is_member(r):  # full send: its model runs the agents, ahead of routing and prompt picks;
+        seq = _fullsend_route_seq(r, seq, first)  # never the fresh verifier (no self-grading) or a token handoff
     tired = {harness.canonical(a) for a in exhausted}  # the row's agy is config's antigravity
     return [p for p in dict.fromkeys(seq) if harness.canonical(p[0]) not in tired]
 
@@ -3028,7 +3051,8 @@ def _dispatch_handoff(r, a, card, v):
         return None, f"An earlier attempt didn't move the step ({a['why']}): read the failed approaches below and try something else."
     if "out of tokens" in r["next"]["action"]:
         prev = (r.get("agent") or {}).get("type") or "the last agent"
-        return None, f"You take over from {prev}, which ran out of tokens mid-task. The card below has its last message as the hypothesis."
+        first = None if fresh_verifier(r) or (a or {}).get("publish") else r["next"].get("agent")
+        return first, f"You take over from {prev}, which ran out of tokens mid-task. The card below has its last message as the hypothesis."
     return None, ""
 
 
@@ -3185,13 +3209,28 @@ def _prepare_verified_turn(r, name, key, ref, v):
     return r, None, [], None
 
 
+def _dispatch_handoff_meta(r, agent):
+    """For an out-of-tokens dispatch, return (action_text, handoff_from, routed): action_text names the agent that
+    actually launched when a fallback took over; handoff_from and routed preserve the scan's handoff as fields."""
+    action = r["next"]["action"]
+    if m := greenlight.OUT_OF_TOKENS_RE.search(action):
+        handoff_from, routed = m[1], m[2]
+        if harness.canonical(agent) != harness.canonical(routed):
+            action = action.replace(m[0], f" [{handoff_from} out of tokens: dispatch with {agent}]", 1)
+        return action, handoff_from, routed
+    if "out of tokens" in action:
+        return action, (r.get("agent") or {}).get("type") or "", r["next"].get("agent") or ""
+    return action, "", ""
+
+
 def _record_dispatch_success(r, name, a, key, ref, agent, v, assignment, gate, tryout_failed, supersede_peers):
+    action, handoff_from, routed = _dispatch_handoff_meta(r, agent)
     if gate:
         dispatch_desc = f"fix local gate {gate['failed']['name']} (no verifier)"
     elif tryout_failed:
         dispatch_desc = f"fix tryout gate {tryout_failed[0]} (no verifier)"
     else:
-        dispatch_desc = r["next"]["action"][:80]
+        dispatch_desc = action[:80]
     done = [f"dispatched {agent} to {name}: {dispatch_desc}"]
     try:
         if record_dispatch(r, a["sig"], agent, v, expected=assignment) is False:
@@ -3210,10 +3249,11 @@ def _record_dispatch_success(r, name, a, key, ref, agent, v, assignment, gate, t
             key, f"Dispatched {agent} for {r['next']['step']}", kind="dispatch",
             step=r["next"]["step"], sha=(r.get("mr") or {}).get("sha") or "",
             target=(r.get("mr") or {}).get("target_branch") or "",
-            detail=r["next"]["action"][:160], ok=True, agent=agent,
+            detail=action[:160], ok=True, agent=agent,
             model=model, effort=LAST_LAUNCH.get("effort"), role=dispatch_role(r),
+            handoff_from=handoff_from, routed=routed,
         )
-        greenlight.note(name, f"{ref} {r['next']['step']}: {r['next']['action'][:160]} → dispatched {agent} with its state card (orchestrator)")
+        greenlight.note(name, f"{ref} {r['next']['step']}: {action[:160]} → dispatched {agent} with its state card (orchestrator)")
     except Exception as e:
         done.append(f"dispatch recording failed on {name}: {type(e).__name__}: {str(e)[:100]}")
     return done

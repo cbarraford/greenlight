@@ -173,6 +173,7 @@ Options: `automerge`
 - `app/Sources/UITest.swift` or `tests/test_uitest.py` (native WebKit wheel checks): Send a complete began/changed/ended wheel gesture with the pointer over a scrollable target, then assert both the wheel event and the resulting vertical or horizontal scroll position on the mini.
 - `scripts/hook_relay.py` (a relay socket under `GREENLIGHT_HOME`): Start a dashboard stream with a home path longer than macOS's Unix socket path limit, send a real hook event, and confirm the listener receives it. The opt-in config must still be read from that long home, and the short fallback directory must belong only to the current user.
 - `tests/test_uitest.py` (native controls): After an action opens a SwiftUI overlay, wait for its rendered controls before clicking.
+- `scripts/orchestrate.py` `route_order` / `_dispatch_handoff` / `_record_dispatch_success` (Full send routing or out-of-tokens handoffs): Test a Full send non-verifier workspace where one agent runs out of tokens, the scan hands off to a second harness, and the Full send model is on a third (`codex` tired, handoff `agy`, Full send `claude`): confirm `route_order(...)[0]` and the dispatched agent match the note (`agy`), that a fallback to `claude` rewrites the logged dispatch line to name `claude` while recording `handoff_from` and `routed`, and that a Full send fresh verifier still goes through `fullsend.verifier_candidates` with the builder last (#607).
 
 ## Local Checks
 

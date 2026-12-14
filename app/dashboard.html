@@ -3373,7 +3373,8 @@ const fsRep = e => { const s = String(e.summary || ""), i = s.indexOf(" · "); r
 const fsAsc = acts => acts.slice().reverse().sort((a, b) => num(a.ts) - num(b.ts));  // oldest first; the log is newest first, so a tie keeps the order it was written in
 const fsClock = t => new Date(t * 1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"});
 const fsN = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
-const fsWho = a => Object.hasOwn(HARNESS, a) ? HARNESS[a] : String(a);
+const fsNorm = a => { const s = String(a || "").trim().toLowerCase(); return Object.hasOwn(HARNESS_ALIAS, s) ? HARNESS_ALIAS[s] : s };
+const fsWho = a => { const k = fsNorm(a); return Object.hasOwn(HARNESS, k) ? HARNESS[k] : String(a) };
 function fsSpans(acts, now){  // acts oldest first → stage spans (owner changes inside a step merged), agent runs, Chief's holds and the test Mac's waits
   const stages = [], runs = [], holds = [], waits = [];
   let st = null;
@@ -3408,11 +3409,13 @@ function fsUsual(all, now){  // step → its median time across every workspace 
 }
 function fsOff(acts, sp, usual, steps = []){  // what's off, worst first: [{rank, lane, at, title, ev, act, es}]. Pure, so tests can replay a log. steps: its lifecycle, in order
   const out = [], name = fsStepName, before = (a, b) => (o => o.includes(a) && o.includes(b) && o.indexOf(a) < o.indexOf(b))(steps.includes(a) && steps.includes(b) ? steps : FS_CANON);
-  for (const r of sp.runs) {  // 1. sent a different agent than the out-of-tokens note named
+  for (const r of sp.runs) {  // 1. sent a different agent than the out-of-tokens handoff routed
     const m = FS_OOT.exec(String(r.e.detail || ""));
-    if (r.e.kind === "dispatch" && m && r.e.agent && r.e.agent !== m[2])
-      out.push({rank: 1, lane: "agents", at: r.t0, es: [r.e], act: "session", title: `Sent ${fsWho(r.e.agent)}, not ${fsWho(m[2])}`,
-        ev: `The note says ${fsWho(m[1])} ran out of tokens and names ${fsWho(m[2])}; ${fsWho(r.e.agent)} launched`});
+    const from = r.e.handoff_from || m?.[1], to = r.e.routed || m?.[2];
+    if (r.e.kind === "dispatch" && to && r.e.agent && fsNorm(r.e.agent) !== fsNorm(to))
+      out.push({rank: 1, lane: "agents", at: r.t0, es: [r.e], act: "session", title: `Sent ${fsWho(r.e.agent)}, not ${fsWho(to)}`,
+        ev: r.e.routed ? `${fsWho(from || "the last agent")} ran out of tokens; routed ${fsWho(to)}, launched ${fsWho(r.e.agent)}`
+          : `The note says ${fsWho(m[1])} ran out of tokens and names ${fsWho(m[2])}; ${fsWho(r.e.agent)} launched`});
   }
   const backs = sp.stages.filter(s => s.from && s.step !== "ci_green" && before(s.step, s.from)), back = {};  // 2. back to an earlier step (every push re-enters CI: not that)
   for (const s of backs) { const n = backs.filter(x => x.step === s.step && x.t0 <= s.t0 && s.t0 - x.t0 < 21600); if (n.length >= 2) back[s.step] = {s, n: n.length, first: n[0]} }  // from the second time inside 6h

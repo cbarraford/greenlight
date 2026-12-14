@@ -613,7 +613,7 @@ def merge(*lists):
 
 
 ACTIVITY_EXTRA = {"secs": int, "agent": str, "model": str, "effort": str, "prob": float,  # the Full send log's timing and who/how
-                  "role": str}  # a dispatch's: "verify" (a fresh verifier), "push" or "build" (orchestrate.last_builder)
+                  "role": str, "handoff_from": str, "routed": str}  # role: verify/push/build; handoff_from/routed: token handoff
 BUILD_KINDS = ("conflicts", "ci", "threads")  # the moves that change the MR's code (not verify, review, or the suggested next step):
 # orchestrate.FIX_KIND's values but "verify" (not imported here: orchestrate imports this module)
 

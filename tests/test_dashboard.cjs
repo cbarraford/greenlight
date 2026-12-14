@@ -1951,6 +1951,21 @@ test("full send: the swimlanes put a log on one clock and pin the five things of
     [1, "agents", "Sent Claude Code, not Antigravity"], [1, "agents", "Sent Claude Code, not Antigravity"], [2, "stage", "Back to Conflicts 2× in 6h"],
     [3, "ci", "CI pending took 1h 15m, usually 10m"], [4, "ci", "Waiting for test Mac flipped 4 times in 3m"]]);
   assert.equal(await page.evaluate(() => Object.keys(fsUsual([], Date.now() / 1000)).length), 0, "with too few spans to know, rule 2 says nothing");
+  // structured handoff_from/routed fields (#607): matching agent or alias is clean; mismatch is caught even when detail names the launched agent
+  assert.deepEqual(await page.evaluate(() => {
+    const now = Date.now() / 1000;
+    const mk = extra => [{ts: now - 60, kind: "dispatch", step: "no_conflicts", summary: "Dispatched", detail: "Rebase [codex out of tokens: dispatch with claude]", ...extra}];
+    const check = acts => fsOff(acts, fsSpans(acts, now), {}, []).map(o => [o.title, o.ev]);
+    return {
+      ok: check(mk({agent: "agy", detail: "Rebase [codex out of tokens: dispatch with agy]", handoff_from: "codex", routed: "agy"})),
+      alias: check(mk({agent: "agy", detail: "Rebase [codex out of tokens: dispatch with antigravity]", handoff_from: "codex", routed: "antigravity"})),
+      mismatch: check(mk({agent: "claude", handoff_from: "codex", routed: "agy"})),
+    };
+  }), {
+    ok: [],
+    alias: [],
+    mismatch: [["Sent Claude Code, not Antigravity", "Codex ran out of tokens; routed Antigravity, launched Claude Code"]],
+  });
   assert.equal(await page.textContent("#fs-sum"), "agents working 2h 59m · 9 runs · 5 off");
   assert.equal(await page.getAttribute("#fsw-2h", "aria-pressed"), "true", "the window isn't 2h 30m by default");
   assert.deepEqual(await page.$$eval(".fsoff b", es => es.map(e => e.textContent)), ["Sent Claude Code, not Antigravity", "Sent Claude Code, not Antigravity",
@@ -1977,6 +1992,26 @@ test("full send: the swimlanes put a log on one clock and pin the five things of
   const old = structuredClone(s); old.pucks[2].activity = swimLog(now - 4 * 3600); old.pucks[2].sig += "o";  // nothing in the last 2h 30m: the unpicked window opens on All
   await page.evaluate(s => mc.update({...s, ts: 7}), old);
   assert.equal(await page.getAttribute("#fsw-all", "aria-pressed"), "true", "an empty default window says nothing's off while the strip counts some");
+  // Real-click check on structured handoff_from/routed fields (#607): matching handoff stays clean; fallback mismatch renders Off 1 card
+  const s607 = fsSnap();
+  Object.assign(s607.pucks[0], {full_send: true, full_send_since: now - 3600, activity: [
+    {ts: now - 60, kind: "dispatch", step: "no_conflicts", summary: "Dispatched agy for no_conflicts",
+      detail: "Rebase Branch [codex out of tokens: dispatch with agy]", agent: "agy", handoff_from: "codex", routed: "agy", ok: true},
+  ]});
+  Object.assign(s607.pucks[1], {full_send: true, full_send_since: now - 3600, activity: [
+    {ts: now - 60, kind: "dispatch", step: "no_conflicts", summary: "Dispatched claude for no_conflicts",
+      detail: "Rebase Branch [codex out of tokens: dispatch with claude]", agent: "claude", model: "claude-opus-5-5", effort: "medium",
+      handoff_from: "codex", routed: "agy", ok: true},
+  ]});
+  await page.evaluate(s => { ui.fsWin = null; mc.update({...s, ts: 8}) }, s607);
+  await page.click(".fsrow[data-fs='plan-a']");
+  assert.equal(await page.textContent(".fsnoff"), "Nothing off in this window");
+  assert.match(await page.textContent(".fslog .fse .fsd"), /dispatch with agy/);
+  await page.click(".fsrow[data-fs='plan-b']");
+  assert.equal(await page.textContent("#fsoff-1 b"), "Sent Claude Code, not Antigravity");
+  assert.match(await page.textContent("#fsoff-1"), /Codex ran out of tokens; routed Antigravity, launched Claude Code/);
+  await page.click(".fslanes button[aria-label^='Off 1']");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "fsoff-1");
   assert.deepEqual(page._errs, []);
 });
 test("full send: with no workspace picked, every workspace is a lane on one clock, who waits on you leads, and what's off is numbered across them (issue 616)", async page => {
