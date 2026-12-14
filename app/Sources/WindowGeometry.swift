@@ -86,7 +86,7 @@ func projectChip(only: [String]?, projList: [[String: Any]], projectsLoaded: Boo
     return (o == nil ? "All projects" : names.isEmpty ? "No projects" : names, o == nil ? [] : ps.compactMap { $0["color"] as? String })
 }
 /// Builds L1's project list (`projList`) from `projects.json` and `dash.py trees` — matching terminal.html's merge + setTitle rules.
-/// Each entry has: id ("" No Man's Land last), name, color, repos, paths, busy. `fallback`: used only if `dash.py trees` failed.
+/// Each entry has: id ("" No Man's Land last), name, color, repos, dirs, paths, busy. `fallback`: used only if `dash.py trees` failed.
 func buildProjectList(saved: [[String: Any]], trees: [[String: Any]], dark: Bool, fallback: Bool = false) -> [[String: Any]] {
     struct Proj { var id: String; var name: String; var repos: [String]; var dirs: [String] }
     let nml = "No Man's Land"
@@ -132,7 +132,7 @@ func buildProjectList(saved: [[String: Any]], trees: [[String: Any]], dark: Bool
         let color = idx.map { palette[$0 % palette.count] } ?? projectChipNeutralHex
         if fallback && trees.isEmpty {
             let rs = idx.map { allP[$0].repos } ?? [], ps = idx.map { allP[$0].dirs } ?? []
-            return ["id": id, "name": name, "color": color, "repos": rs, "paths": ps, "busy": 0]
+            return ["id": id, "name": name, "color": color, "repos": rs, "dirs": ps, "paths": ps, "busy": 0]
         }
         let mine: ([String: Any]) -> Bool = { projIndex($0) == idx }
         var seenR = Set<String>(), rs = [String]()
@@ -140,8 +140,9 @@ func buildProjectList(saved: [[String: Any]], trees: [[String: Any]], dark: Bool
             guard let r = w["project"] as? String, !r.isEmpty, !seenR.contains(r), repoIn(r) == idx else { continue }
             if trees.allSatisfy({ ($0["project"] as? String != r) || mine($0) }) { seenR.insert(r); rs.append(r) }
         }
+        let dirs = idx.map { allP[$0].dirs } ?? []
         let paths = trees.filter(mine).compactMap { $0["path"] as? String }
         let busy = trees.filter { ($0["agent"] as? String == "working") && mine($0) }.count
-        return ["id": id, "name": name, "color": color, "repos": rs, "paths": paths, "busy": busy]
+        return ["id": id, "name": name, "color": color, "repos": rs, "dirs": dirs, "paths": paths, "busy": busy]
     }
 }

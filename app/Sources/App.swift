@@ -1078,6 +1078,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
         let hostsList = sshHosts()
         let projectsList = effectiveProjList()
+        let configuredList = savedProjects
+        let rawOnly = windowPick(anchorWin)
+        let activeOnly: [String]? = rawOnly.flatMap { projectsLoaded ? live($0) : $0 }
         let forwardedList = Array(tunnels.keys)
         let build: ([String: Any]?) -> [PaletteItem] = { [weak self] termSnap in
             guard let self else { return [] }
@@ -1093,7 +1096,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 currentFloor: currentFloor,
                 settingsMac: SettingsView.mac,
                 settingsGl: SettingsView.gl,
-                liveHostMetrics: self.greenlight.hostMetrics
+                liveHostMetrics: self.greenlight.hostMetrics,
+                selectedProjects: activeOnly,
+                configuredProjects: configuredList
             )
         }
 
@@ -1417,6 +1422,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         guard let wid = termWins.first(where: { $0.value === k })?.key ?? (upstairs ? nil : 0) else { return setPick(only) }
         setTermOnly(wid, only)
         (termWins[wid]?.contentView as? WKWebView)?.callJS("window.term && term.only", [livePick(only, known: nil) ?? NSNull()])
+    }
+    /// The project pick of window `k` (same resolution as `setPick(_:window:)`): a terminal window's, an L1's,
+    /// or the main Center's (its views, its docked chat); a popped-out main chat or a window with no pick of its own
+    /// follows the main window's floor that's up.
+    func windowPick(_ k: NSWindow?) -> [String]? {
+        let k = greenlight.chatOut && chatWindowLoaded && k === chatWindow ? nil : k
+        if let c = l1Of(k) { return c.l.map(\.only) ?? mainOnly }
+        guard let wid = termWins.first(where: { $0.value === k })?.key ?? (upstairs ? nil : 0) else { return mainOnly }
+        return termOnly(wid)
     }
     var l1Only: [String]? { live(mainOnly) }  // nil until projects are listed
     /// A pick as the windows show it, against the listed projects: nil (all) until listed, and for a pick none of whose

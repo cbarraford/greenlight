@@ -806,6 +806,45 @@ def main():
         extra += [f, r["newL1"][0]]
         print(f"ok  ⌘N in L1 {f} (All projects) opened another on All projects, not the main window's Metrics")
 
+        # 4g. Issue #603: Jump (⌘J) lists and matches only the window's selected projects (everything when All)
+        def pal_check(target, expect_in, expect_out, missing_query=None, wait_tabs=False):
+            open_palette(ui, target)
+            try:
+                if wait_tabs:
+                    wait(lambda: any(i.startswith("tab:") for i in ui.action("paletteState")["items"]),
+                         what=f"tab snapshot over {target}")
+                st = ui.action("paletteState")
+                ws_and_tabs = [i for i in st["items"] if i.startswith(("ws:", "tab:"))]
+                for want in expect_in:
+                    assert any(want in i for i in ws_and_tabs), (target, want, ws_and_tabs)
+                for nope in expect_out:
+                    assert not any(nope in i for i in ws_and_tabs), (target, nope, ws_and_tabs)
+                if missing_query:
+                    wait(lambda: ui.action("paletteText", text=missing_query)["ok"], what=f"palette input over {target}")
+                    wait(lambda: ui.action("paletteState")["query"] == missing_query, what=f"query '{missing_query}'")
+                    ranked = ui.action("paletteState")["ranked"]
+                    assert not any(i.startswith(("ws:", "tab:")) for i in ranked), (target, missing_query, ranked)
+                    assert ui.key("palette", "escape")["ok"]
+                    wait(lambda: ui.action("paletteState")["query"] == "", what="clear query")
+            finally:
+                assert ui.key("palette", "escape")["ok"]
+                wait(lambda: not ui.action("paletteState")["visible"], what=f"close palette over {target}")
+
+        # Open both an Auth tab and a Metrics tab in the Auth-filtered main Basement so cross-project tabs are proven filtered
+        metrics_ws = ui.eval("dashboard", "ui.snap.pucks.find(p => p.name === 'add-metrics').path")["result"]
+        auth_ws = ui.eval("dashboard", "ui.snap.pucks.find(p => p.name === 'fix-auth').path")["result"]
+        assert metrics_ws and auth_ws, (metrics_ws, auth_ws)
+        assert ui.eval("terminal", f"(openWs({json.dumps(metrics_ws)}), openWs({json.dumps(auth_ws)}), true)")["result"] is True
+        ui.wait_for("terminal", f"tabs.some(t => t.ws === {json.dumps(metrics_ws)}) && tabs.some(t => t.ws === {json.dumps(auth_ws)})")
+        auth_tab = "tab:" + ui.eval("terminal", f"String(tabs.find(t => t.ws === {json.dumps(auth_ws)}).key)")["result"]
+        metrics_tab = "tab:" + ui.eval("terminal", f"String(tabs.find(t => t.ws === {json.dumps(metrics_ws)}).key)")["result"]
+        pal_check(f"l1:{a}", ["fix-auth"], ["add-metrics"], missing_query="add-metrics")
+        pal_check("dashboard", ["add-metrics", metrics_tab], ["fix-auth", auth_tab], missing_query="fix-auth", wait_tabs=True)
+        pal_check("terminal", ["fix-auth", auth_tab], ["add-metrics", metrics_tab], missing_query="add-metrics", wait_tabs=True)
+        pal_check(f"terminal:{t}", ["add-metrics"], ["fix-auth"], missing_query="fix-auth")
+        pal_check(f"l1:{f}", ["fix-auth", "add-metrics"], [])
+        print("ok  Jump (⌘J) lists and matches only the window's selected projects across Center, L1, and Basement (and everything on All) (#603)")
+
         # 4c. a view the main window gave its own window: Open Projects… opens there; ⌘N from it is a full-size L1 window
         assert ui.eval("dashboard", "(post({cmd: 'detach', view: 'agents'}), true)")["ok"]
         wait(lambda: ui.eval("view:agents", "Boolean(window.mc)").get("result"), what="the Agents view's own window")

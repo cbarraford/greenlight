@@ -214,4 +214,113 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
     check("palette geometry: 880pt with preview on wide host, drops preview at 640pt on narrow host, positioned ~20% from top",
           wideGeom.withPreview && wideGeom.frame.width == 880 && abs(wideGeom.frame.maxY - (wideHost.maxY - wideHost.height * 0.20)) <= 1
           && !narrowGeom.withPreview && narrowGeom.frame.width == 640)
+
+    // 10. Issue #603: Jump (⌘J) lists and matches only what is within the window's selected projects
+    // (or everything when all projects are selected).
+    let multiPucks: [[String: Any]] = [
+        ["name": "auth-fix", "path": "/w/auth/auth-fix", "repo": "acme/auth", "branch": "auth-fix", "state": "needs", "host": "devbox"],
+        ["name": "shared-name", "path": "/w/metrics/shared-name", "repo": "acme/metrics", "branch": "metrics-branch", "state": "needs", "host": "devbox",
+         "mr": ["ref": "!99", "title": "Metrics dashboard", "by": ["name": "Grace Hopper"]]],
+        ["name": "remote-only", "path": "/w/auth/remote-only", "repo": "acme/auth-extra", "branch": "remote-only", "state": "working", "host": "devbox"],
+        ["name": "loose-puck", "path": "/w/loose/puck", "repo": "other/loose", "branch": "loose", "state": "working", "host": "devbox"],
+    ]
+    let multiTrees: [String: Any] = [
+        "trees": [
+            ["name": "auth-main", "path": "/w/auth/main", "project": "acme/auth", "branch": "main", "main": true, "host": "devbox",
+             "cfg": ["hosts": ["devbox"]]],
+            ["name": "shared-name", "path": "/w/auth/shared-name", "project": "acme/auth", "branch": "shared-name", "host": "devbox"],
+            ["name": "metrics-tree", "path": "/w/metrics/tree", "project": "acme/metrics", "branch": "main", "main": true, "host": "gpu-box"],
+            ["name": "auto-tree", "path": "/w/auto/main", "project": "acme/auto", "branch": "main", "main": true, "host": "devbox",
+             "cfg": ["name": "Auto"]],
+            ["name": "dir-tree", "path": "/w/notes/sub", "project": "", "branch": "", "host": "local"],
+            ["name": "loose-tree", "path": "/w/loose/tree", "project": "other/loose", "branch": "main", "host": "devbox"],
+        ],
+    ]
+    let multiTabs: [String: Any] = [
+        "curWs": "/w/metrics/shared-name",
+        "tabs": [
+            ["key": "t-auth", "name": "auth shell", "ws": "/w/auth/auth-fix", "wsName": "auth-fix", "used": 300],
+            ["key": "t-dir", "name": "notes shell", "ws": "/w/notes/todo", "wsName": "todo", "used": 250],
+            ["key": "t-metrics", "name": "metrics shell", "ws": "/w/metrics/shared-name", "wsName": "shared-name", "used": 200],
+            ["key": "t-loose", "name": "loose shell", "ws": "/w/loose/tree", "wsName": "loose-tree", "used": 150],
+            ["key": "t-host", "name": "devbox home", "ws": "", "wsName": "devbox", "used": 100],
+        ],
+        "commands": [
+            ["id": "cmd:0", "name": "Metrics only cmd", "run": "make metrics", "agent": false, "cfgFile": ".greenlight.json"],
+        ],
+    ]
+    let cfgProjs: [[String: Any]] = [
+        ["id": "pauth", "name": "Auth", "repos": ["acme/auth", "acme/auth-extra"], "dirs": ["/w/notes"]],
+        ["id": "pmetrics", "name": "Metrics", "repos": ["acme/metrics"], "dirs": []],
+    ]
+    let builtProjList = buildProjectList(saved: cfgProjs, trees: (multiTrees["trees"] as? [[String: Any]]) ?? [], dark: true)
+    func buildFor(_ only: [String]?) -> [PaletteItem] {
+        PaletteBuilder.buildItems(
+            pucks: multiPucks,
+            treesObj: multiTrees,
+            termSnap: multiTabs,
+            sshHosts: ["devbox", "gpu-box"],
+            primaryHost: "devbox",
+            localHostLabel: "Studio Mac",
+            savedProjects: builtProjList,
+            forwardedPorts: [],
+            currentFloor: "center",
+            settingsMac: SettingsView.mac,
+            settingsGl: SettingsView.gl,
+            selectedProjects: only,
+            configuredProjects: cfgProjs
+        )
+    }
+
+    // All projects (nil): lists everything across all projects, including metrics saved command & gpu-box host
+    let allScopeItems = buildFor(nil)
+    let allIds = Set(allScopeItems.map(\.id))
+    check("palette project scope: All projects lists workspaces, tabs, hosts and commands across every project",
+          allIds.contains("ws:/w/auth/auth-fix") && allIds.contains("ws:/w/metrics/shared-name")
+          && allIds.contains("ws:/w/loose/puck") && allIds.contains("ws:/w/auto/main")
+          && allIds.contains("tab:t-auth") && allIds.contains("tab:t-metrics") && allIds.contains("tab:t-loose")
+          && allIds.contains("host:@gpu-box") && allIds.contains("savedCmd:cmd:0"))
+
+    // Subset ["pauth"]: only Auth workspaces (incl. configured-only repo & dir & same-named tree not shadowed by metrics puck),
+    // only Auth + dir + host tabs, no Metrics/Auto/No-Man's-Land items, no Metrics saved command, honors cfg.hosts
+    let authItems = buildFor(["pauth"])
+    let authIds = Set(authItems.map(\.id))
+    let authModel = PaletteModel()
+    authModel.reset(items: authItems, actionsMode: false)
+    authModel.query = "grace hopper"  // MR author from Metrics must not match
+    let noMetricsAuthorMatch = authModel.ranked.isEmpty
+    authModel.query = "metrics-branch"  // branch from Metrics must not match
+    let noMetricsBranchMatch = authModel.ranked.isEmpty
+    authModel.query = "t-metrics"
+    let noMetricsTabMatch = !authModel.ranked.contains { $0.item.id == "tab:t-metrics" }
+    let devboxHostFacts = authItems.first { $0.id == "host:@devbox" }?.facts ?? []
+    let devboxWsFact = devboxHostFacts.first { $0.label == "Workspaces" }?.value
+    check("palette project scope: single project filters workspaces, tabs, saved commands, host counts and cfg.hosts; out-of-scope puck never shadows same-named tree",
+          authIds.contains("ws:/w/auth/auth-fix") && authIds.contains("ws:/w/auth/shared-name")
+          && authIds.contains("ws:/w/auth/remote-only") && authIds.contains("ws:/w/notes/sub")
+          && !authIds.contains("ws:/w/metrics/shared-name") && !authIds.contains("ws:/w/metrics/tree")
+          && !authIds.contains("ws:/w/auto/main") && !authIds.contains("ws:/w/loose/puck") && !authIds.contains("ws:/w/loose/tree")
+          && authIds.contains("tab:t-auth") && authIds.contains("tab:t-dir") && authIds.contains("tab:t-host")
+          && !authIds.contains("tab:t-metrics") && !authIds.contains("tab:t-loose")
+          && !authIds.contains("savedCmd:cmd:0")
+          && authIds.contains("host:@local") && authIds.contains("host:@devbox") && !authIds.contains("host:@gpu-box")
+          && authIds.contains("proj:__all__") && authIds.contains("proj:pmetrics")
+          && devboxWsFact == "2"
+          && noMetricsAuthorMatch && noMetricsBranchMatch && noMetricsTabMatch)
+
+    // Multiple projects ["pauth", "pmetrics"]: includes both (plus Metrics saved command since curWs is in pmetrics), excludes Auto & No Man's Land
+    let pairIds = Set(buildFor(["pauth", "pmetrics"]).map(\.id))
+    check("palette project scope: multi-project subset includes selected projects and excludes unselected & No Man's Land",
+          pairIds.contains("ws:/w/auth/auth-fix") && pairIds.contains("ws:/w/metrics/shared-name")
+          && pairIds.contains("tab:t-auth") && pairIds.contains("tab:t-metrics")
+          && pairIds.contains("savedCmd:cmd:0") && pairIds.contains("host:@gpu-box")
+          && !pairIds.contains("ws:/w/auto/main") && !pairIds.contains("ws:/w/loose/puck") && !pairIds.contains("tab:t-loose"))
+
+    // No Man's Land [""]: includes only unassigned workspaces/tabs, excludes Auth, Metrics and Auto
+    let nmlIds = Set(buildFor([""]).map(\.id))
+    check("palette project scope: No Man's Land lists only unassigned workspaces and tabs",
+          nmlIds.contains("ws:/w/loose/puck") && nmlIds.contains("ws:/w/loose/tree") && nmlIds.contains("tab:t-loose")
+          && !nmlIds.contains("ws:/w/auth/auth-fix") && !nmlIds.contains("ws:/w/auth/remote-only")
+          && !nmlIds.contains("ws:/w/metrics/shared-name") && !nmlIds.contains("ws:/w/auto/main")
+          && !nmlIds.contains("tab:t-auth") && !nmlIds.contains("tab:t-metrics"))
 }

@@ -741,6 +741,7 @@ final class UITestServer {
             case "paletteState":
                 done(["ok": true, "visible": app.palettePanel?.isVisible == true, "query": app.paletteModel.query,
                       "scope": app.paletteModel.scope.rawValue, "items": app.paletteModel.allItems.map { $0.id },
+                      "ranked": app.paletteModel.ranked.map { $0.item.id },
                       "selected": app.paletteModel.selectedItem?.item.id ?? "",
                       "termWindow": app.paletteTermWeb?.window.map { UITestServer.name($0, app) } ?? NSNull(),  // the Basement its tab items are
                       "pending": Dictionary(uniqueKeysWithValues: app.pendingPalette.map { (String($0.key), $0.value.count) })])
