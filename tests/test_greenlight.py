@@ -1735,6 +1735,17 @@ for st, parked in (("opened", True), (None, True), ("merged", False), ("closed",
         assert greenlight.intents(w, mr())["is_parked"] == parked, (st, goal)
         assert (greenlight.evaluate(w, mr(), None)["step"] == "parked") == parked, (st, goal)
     greenlight.decide.configured, greenlight.decide.batch = real_configured, real_batch
+# a model-only hold or park must survive a second, separate ask: one flaky cached "yes" held #622 for a day
+greenlight.decide.configured = lambda: "anthropic"
+for k in ("is_held", "is_parked"):
+    seen = []
+    greenlight.decide.batch = lambda text, asked, k=k, seen=seen: seen.append(set(asked)) or {
+        q: {"provider": "anthropic", "prob": 0.9 if q == k and len(seen) == 1 else 0.05} for q in asked}
+    assert not greenlight.intents({"goal": "Fix #614 and merge its PR", "comment": ""}, {})[k], k
+    assert seen[1] == {k}, seen  # the confirmation asks that question alone
+greenlight.decide.batch = lambda text, asked: {q: {"provider": "anthropic", "prob": 0.9 if q == "is_held" else 0.05} for q in asked}
+assert greenlight.intents({"goal": "Fix the widget, wait for QA before merging", "comment": ""}, {})["is_held"]  # both agree: held
+greenlight.decide.configured, greenlight.decide.batch = real_configured, real_batch
 greenlight.mr_state = lambda *a: {"state": "merged"}
 e = greenlight.evaluate(ws("Pause until !12 merges (parked)"), mr(), None)
 assert e["step"] == "parked" and not e.get("auto") and e["hidden"]  # a park by hand wins

@@ -2662,6 +2662,14 @@ def intents(ws, mr=None):
         asked = {k: {"type": "bool", "question": q, "context": "The goal a user wrote for a coding workspace; a PR/MR title in it is a name, not an instruction."}
                  for k, (q, _) in INTENTS.items() if not out.get("revisit_date" if k == "revisit" else k)}
         got = decide_mod.batch(text, asked) if asked else {}
+        # A work-stopping "yes" from the model alone needs a second ask to agree: one flaky answer is cached for a day,
+        # and a full-send push sat held on it (#622). Asked on its own, the question gets its own cache entry.
+        for k in ("is_held", "is_parked"):
+            a = got.get(k)
+            if a and a["provider"] != "local" and a["prob"] >= INTENTS[k][1]:
+                again = decide_mod.batch(text, {k: asked[k]}).get(k)
+                if again and again["provider"] != "local":
+                    got[k] = min(a, again, key=lambda x: x["prob"])
         for k, a in got.items():
             if a["provider"] != "local" and a["prob"] >= INTENTS[k][1]:
                 if k == "revisit":
