@@ -40,7 +40,7 @@ the host: the checkout is `~/.claude/skills/greenlight`.
   `msg_class` (`auth`, `rate_limit`, `timeout`, `network`, `not_found`, …) and `where` (`file.py:line:func`, our frames only).
 - `dash.py` (`ask`/`answer`, `page`) and `local_gates.py` (`local_gate`) emit spans too; see their `diag.span` calls for fields.
 - Point events: `script` and `phase` (orchestrator steps), `orch` / `adopt` / `cleanup` (what a tick did), `guard` (`guard`: `routing`,
-  `concurrency`, `quota` or `watchdog`; `did`: what it did), `automation`,
+  `concurrency`, `quota`, `watchdog` or `safety`; `did`: what it did), `automation`,
   `ping`, `dash_error`, and `uncaught` (a script's crash, with `err` and `where`).
 - `cmd` is every external command (glab, gh, orca, …) made through `greenlight.run()`: `tool`, `sub`, `rc`, `tries`.
 - Names are salted hashes (`ws_h`, `mr_h`, `name_h`): stable within one install, meaningless outside it. Ask the user

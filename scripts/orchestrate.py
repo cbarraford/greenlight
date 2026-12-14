@@ -71,6 +71,7 @@ import greenlight  # noqa: E402
 import fullsend  # noqa: E402
 import guardrails  # noqa: E402
 import harness  # noqa: E402
+import safety_prompts  # noqa: E402
 import subscriptions  # noqa: E402
 import update  # noqa: E402
 import ws_state  # noqa: E402
@@ -3709,6 +3710,10 @@ def tick(workspace=None, generation=None):
         out["phases"]["fs_triage"] = {"ok": True, "triaged": fullsend_triage(rows)}
     except Exception as e:  # noqa: BLE001 - a triage failure leaves the verdict the user's, never stops the tick
         out["phases"]["fs_triage"] = {"ok": False, "error": str(e)[:200]}
+    try:  # before `me`: a full-send agent stopped on a Claude Code safety prompt is refused, not asked about
+        out["phases"]["safety"] = {"ok": True, "done": safety_prompts.run(rows)}
+    except Exception as e:  # noqa: BLE001 - a failed refusal leaves the prompt the user's, never stops the tick
+        out["phases"]["safety"] = {"ok": False, "error": str(e)[:200]}
     try:
         out["phases"]["me"] = {"ok": True, "pinged": phase_me(rows, cards)}
     except Exception as e:
