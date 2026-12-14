@@ -34,7 +34,8 @@
                                                     the diff (stdin: head | branch); feedback: the Diff's review notes (stdin) to the
                                                     agent's live pane, else a new agent; hold: a merge hold in the goal (stdin: on | off)
     dash.py ask <ws> [--model M] [--effort E]       one JSON line: the waiting agent's question and the answers to offer
-                                                    (a "done" agent: its last message in full, for a chat's reply)
+                                                    (a "done" agent: its last message in full, for a chat's reply); --write: a Full
+                                                    send workspace that needs you gets Greenlight's question written
     dash.py answer <ws> [--chat] [--pick] < text    answer the waiting agent (a menu choice number, or a reply + Enter);
                                                     --chat: talk its question over ("Chat about this"), also once it replied ("done")
     dash.py park <ws> on|off                        add or drop "(parked)" on that workspace's goal (the left dock)
@@ -1046,10 +1047,12 @@ def _board_snapshot(snap, live, pucks, ms):
                    key=lambda x: (not x["main"], x["project"], x["name"]))
     hm = host_metrics_now()
     ug = usage_now(since=snap.get("started") or snap.get("ts") or 0)
+    cap = _max_concurrent_agents()
     return {"ts": int(time.time()), "scanned": snap["ts"], "scan_started": snap.get("started"), "pucks": pucks, "trees": trees,
             "usage": ug,
             **({"hostMetrics": hm} if hm else {}),
             "full_send": _full_send_conf(),
+            **({"max_concurrent_agents": cap} if cap is not None else {}),
             **({"scan_error": err} if (err := scan_error(snap["ts"], snap.get("started"))) else {})}
 
 
@@ -1257,6 +1260,7 @@ from agent_sessions import (
     _claude_latest_session as _claude_latest_session,
     _codex_day_dirs as _codex_day_dirs,
     _codex_rollout_head as _codex_rollout_head,
+    _explicit_session_id,
     _parse_ts_ms as _parse_ts_ms,
     _valid_session_id as _valid_session_id,
     add_sessions as add_sessions,
@@ -1475,7 +1479,9 @@ def _preview_error(out: dict) -> str:
 
 
 def tree_preview(path, payload_text=""):
-    """Live Apple app preview actions for the Basement drawer: status, run, snap, stop, appearance."""
+    """Basement preview controls and reattachable verification runs."""
+    import preview_runs
+    import web_env
     import ios
     import macos_app
 
@@ -1497,16 +1503,35 @@ def tree_preview(path, payload_text=""):
                  "device": ios_info.get("device") if want_plat == "ios" else "macOS Desktop",
                  "sim_udid": ios_info.get("sim_udid") or "", "bundle_id": (ios_info if want_plat == "ios" else mac_info).get("bundle_id") or "",
                  "isolated_bundle_id": mac_info.get("isolated_bundle_id") or ""}
-    if want_plat == "none":
-        res["shots"] = _verify_thumbs(path)
+    res["request"] = req.get("request")
+    if want_plat == "none" and web_env.is_web_project(path):
+        want_plat = "web"
+        res.update(platform="web", scheme=Path(path).name, device="Chromium", isolated_bundle_id="")
+    target = f"{res['scheme']} · {res['device']}" if want_plat != "web" else "Chromium"
+    if (action == "snap" and want_plat not in ("ios", "macos")) or (action == "verify" and want_plat != "web"):
+        return {**res, "ok": False, "error": "Preview target changed"}
+    if want_plat == "web":
+        if action == "open":
+            service = web_env.start(path, claim=True)
+            if service.get("ok"):
+                res["port"] = service["ports"]["web"]
+            else:
+                res.update(ok=False, error=service.get("error") or str(service.get("health")))
+        elif action == "stop":
+            res.update(web_env.stop(path))
+    res.update(preview_runs.request(path, action, want_plat, target, str(req.get("id", ""))))
+    if action == "result":
+        res["shots"] = _verify_thumbs("", res, limit=12)
+    if want_plat == "web":
+        return res
+    if want_plat == "none" or action in ("snap", "log", "result", "cancel") or res["run"] and action == "status":
+        if not res["run"]:
+            res["shots"] = _verify_thumbs(path)
         return res
     out: dict | None = None
     if action == "run":
         out = ios.run_app(path) if want_plat == "ios" else macos_app.run_app(path)
         res.update({k: out[k] for k in ("ok", "error", "crashes", "sim_udid", "bundle_id") if k in out})
-    elif action == "snap":
-        out = ios.snap_matrix(path) if want_plat == "ios" else macos_app.snap_windows(path)
-        res.update({k: out[k] for k in ("ok", "error", "evidence") if k in out})
     elif action == "stop":
         out = ios.sim_action("shutdown", path) if want_plat == "ios" else macos_app.stop_app(path)
         res.update({k: out[k] for k in ("ok", "error") if k in out})
@@ -1796,7 +1821,10 @@ def tree_diff(path, mode):
             patch_len += len(chunk)
     patch = "".join(patch_parts)
     renamed = lambda f: re.sub(r"\{[^{}]* => ([^{}]*)\}", r"\1", f).split(" => ")[-1].replace("//", "/")  # numstat's dir/{old => new}  # noqa: E731
-    return {"mode": mode, "base": label, "head": head, "files": files, "status": [kind.get(f) or kind.get(renamed(f), "M") for f, _, _ in files], "patch": patch[:DIFF_CAP], "cut": len(patch) > DIFF_CAP}
+    # The label alone misses a moving merge base. Include the full patch before display truncation.
+    identity = json.dumps([mode, base, label, head, files, ns_out, patch]).encode()
+    comparison = mode + ":" + hashlib.sha256(identity).hexdigest()
+    return {"comparison": comparison, "mode": mode, "base": label, "head": head, "files": files, "status": [kind.get(f) or kind.get(renamed(f), "M") for f, _, _ in files], "patch": patch[:DIFF_CAP], "cut": len(patch) > DIFF_CAP}
 
 
 FEEDBACK_MAX = 8000  # chars of review notes: a message, not a document
@@ -1822,6 +1850,16 @@ def _notes_build(w, ag):
             ws_state.record_activity(row.get("card") or row["name"], ws_state.started_line("notes", agent, "notes"),
                                      kind="attempt", step="verified", sha=(row.get("mr") or {}).get("sha") or "",
                                      agent=agent, role="build")
+
+
+def review_feedback(path, text, comparison):
+    """Center sends the comparison returned by tree_diff. Older Basement clients send plain feedback."""
+    mode = comparison.partition(":")[0]
+    if mode not in ("head", "branch") or tree_diff(path, mode).get("comparison") != comparison:
+        return {"error": "The diff changed. Review the current lines before sending", "stale": True}
+    if len(text) > FEEDBACK_MAX:
+        return {"error": "Send fewer than 8,000 characters at a time"}
+    return feedback(path, text)
 
 
 def feedback(path, text):
@@ -2531,7 +2569,7 @@ def menu(tail):
     last = max((i for i, x in enumerate(lines) if MENU_RE.match(x)), default=-1)
     if any(composer(x) for x in lines[last + 1:]):  # composer below the current menu
         return []
-    start = max((i + 1 for i, x in enumerate(lines[:last]) if composer(x)), default=0)
+    start = max((i + 1 for i, x in enumerate(lines[:last]) if composer(x) or ade_common.AGY_FOOT_RE.match(x)), default=0)
     w = rule_width(tail)
     opts = [(m[1], m[2].strip() + (" " + lines[i + 1].strip() if wraps(lines, i, w) else ""))
             for i, x in enumerate(lines) if i >= start and (m := MENU_RE.match(x))]
@@ -2601,12 +2639,13 @@ def picker(tail):
 
 def _live_ask(ag, tail):
     """The prompt dict for a live waiting agent: live screen reading first, falling back to cached ag['asking'].
-    A "done" agent has no prompt, except a trust prompt still on screen: Enter there would accept it."""
+    A "done" agent has no prompt, except a trust prompt or Antigravity's question still on screen: Enter there would accept
+    it, or pick its highlighted option."""
     live = ade_common.prompt_ask(tail)
     cached = ag.get("asking") if isinstance(ag.get("asking"), dict) else None
     ask = live or (cached if cached and cached.get("kind") != "hooks" else None)
     if ag.get("state") == "done":
-        return ask if isinstance(ask, dict) and ask.get("kind") == "trust" else None
+        return ask if isinstance(ask, dict) and ask.get("kind") == "trust" or live and live["kind"] == "question" else None
     return ask
 
 
@@ -2625,10 +2664,12 @@ def ask_user(name, model=None, effort="low", fallbacks=None, suggest=False):
     w, ag, h, rd = t
     q = (ag.get("lastAssistantMessage") or ag.get("said") or "").strip()  # said: the native engine's, from the transcript
     tail = rd.get("tail") or []
-    asking = _live_ask(ag, tail)  # a "done" agent's only one: a trust prompt still on screen
+    asking = _live_ask(ag, tail)  # a "done" agent's only ones: a trust prompt or Antigravity's question still on screen
     ask_q = ade_common.format_prompt_text(asking)  # live screen first, then ADE's cached asking (_live_ask): never a stale command
     if isinstance(asking, dict) and asking.get("kind") == "trust":
         return {"name": name, "question": (ask_q or q)[-4000:], "kind": "trust", "options": []}
+    if sheet := _agy_sheet(name, w, ag, tail):
+        return sheet
     if ag.get("state") == "done":
         return {"name": name, "question": q[-4000:], "kind": "prompt", "options": []}
     plan = isinstance(asking, dict) and asking.get("kind") == "plan"
@@ -2638,16 +2679,23 @@ def ask_user(name, model=None, effort="low", fallbacks=None, suggest=False):
         tail = ["─" * rule_width(tail)] + tail[i:]  # from its own "1.", the last one; the rule keeps the pane's width (a wrapped label)
     started = ag.get("stateStartedAt")
     opts = [(_hooks_key(asking, i, h, started, tail), label) for i, label in enumerate(asking["options"], 1)] if hooks and started else ([] if hooks else menu(tail))
+    qs = _workspace_questions(w, ag, tail, asking)
+    fallback = (qs[0]["question"] if qs else "") or _pane_question(tail)
     if opts:  # "Type something." (2.1.339: "Type something else") needs a second, typed step in the picker; that one is answered in the workspace
         pq, det = ("", {}) if hooks else picker(tail)
+        if ag.get("agentType") == "codex" and qs:
+            question, opts, details = _codex_labels(opts, qs, tail)
+            pq = question or pq
+            det.update(details)
         key = chat_key(opts)  # not an answer: the page offers it as a chat about the question (answer(chat=True)),
         chat = key if ag.get("stateStartedAt") and "lastAssistantMessage" in ag else None  # an ADE that says when a turn ends and what was said (not herdr, basement)
-        qs = pending_questions(w.get("path") or "", ag.get("agentType"))
-        return {"name": name, "question": (ask_q if plan or hooks else pq or ask_q or q)[-4000:], "kind": "menu", "chat": chat, "said": q[-4000:] if chat else "",  # said: in a chat, its reply
-                "questions": qs if _on_screen(qs, tail) else [],
+        return {"name": name, "question": (ask_q if plan or hooks else pq or ask_q or fallback or q)[-4000:], "kind": "menu", "chat": chat, "said": q[-4000:] if chat else "",  # said: in a chat, its reply
+                "questions": qs,
                 "options": [{"key": k, "label": l[:200], "detail": det.get(k, "")[:400]} for k, l in opts if not TYPE_RE.fullmatch(l) and k != key]}
+    if qs:
+        return {"name": name, "question": fallback[-4000:], "questions": qs, "kind": "prompt", "options": []}
     if ask_q or not q:  # a permission prompt names its command, never the narration before it (nor replies made from that)
-        return {"name": name, "question": (ask_q or q)[-4000:], "kind": "prompt", "options": []}
+        return {"name": name, "question": (ask_q or q or fallback)[-4000:], "kind": "prompt", "options": []}
     cache = DASH / "ask" / f"{safe(name)}.json"
     key = hashlib.sha1(q.encode()).hexdigest()[:12]
     try:
@@ -2711,31 +2759,170 @@ def _agy_pending_questions(f):
                 elif kind == "PLANNER_RESPONSE":
                     asked = next((tc for tc in (d.get("tool_calls") or [])
                                   if isinstance(tc, dict) and tc.get("name") == "ask_question"), None)
-                    raw_qs = (asked.get("args") or {}).get("questions") if asked else None
+                    args = asked.get("args") if asked else None
+                    raw_qs = args.get("questions") if isinstance(args, dict) else None
                     if isinstance(raw_qs, str):
                         try:
                             raw_qs = json.loads(raw_qs)
                         except ValueError:
                             raw_qs = None
-                    pend = raw_qs if isinstance(raw_qs, list) else None
+                    pend = [{**q, "multiSelect": True} if isinstance(q, dict) and q.get("is_multi_select") is True else q
+                            for q in raw_qs] if isinstance(raw_qs, list) else None
     except OSError:
         return None
     return pend if isinstance(pend, list) and pend else None
 
 
-def pending_questions(path, agent_type=None):
-    """The questions of an unanswered ask tool in the recent Claude or agy transcripts, else None."""
-    fs = [(f, kind) for f, kind in transcript_files(path) if kind in ("claude", "agy")] if path else []
-    if not fs:
+def _codex_pending_questions(f):
+    """A rollout pairs request_user_input with its own function_call_output by call_id."""
+    try:
+        with f.open("rb") as fh:
+            lines = _tail_lines(fh)
+    except OSError:
         return None
+    pending = None
+    for line in lines:
+        with contextlib.suppress(ValueError, AttributeError, TypeError):
+            item = json.loads(line).get("payload") or {}
+            kind = item.get("type")
+            if kind == "function_call" and item.get("name") == "request_user_input":
+                pending = item
+            elif kind in ("turn_aborted", "task_complete", "task_started", "user_message") or (
+                    kind == "function_call_output" and pending and item.get("call_id") == pending.get("call_id")):
+                pending = None
+    if pending:
+        args = pending.get("arguments")
+        with contextlib.suppress(ValueError, AttributeError):
+            data = json.loads(args) if isinstance(args, str) else args
+            return data.get("questions") if isinstance(data, dict) else None
+    return None
+
+
+def _transcript_id(f, kind):
+    if kind == "codex":
+        with contextlib.suppress(OSError):
+            st = f.stat()
+            return _codex_rollout_head(f, st.st_ino, st.st_size)[2]
+        return None
+    return _transcript_stem(f, kind)
+
+
+def _agy_home():
+    return Path(os.environ.get("AGY_HOME") or Path.home() / ".gemini/antigravity-cli")
+
+
+def _agy_transcript_path(sid):
+    return _agy_home() / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
+
+
+def pending_questions(path, agent_type=None, sid=None):
+    """Only the waiting pane's harness and, when known, its exact conversation."""
+    readers = {"claude": _claude_pending_questions, "agy": _agy_pending_questions, "codex": _codex_pending_questions}
     want = greenlight.canonical_agent(agent_type) if agent_type else None
-    if want in ("claude", "agy"):
-        fs = [x for x in fs if x[1] == want] + [x for x in fs if x[1] != want]
+    if not path or (want and want not in readers):
+        return None
+    fs = [(f, kind) for f, kind in transcript_files(path) if kind in readers and (not want or kind == want)
+          and (not sid or _transcript_id(f, kind) == sid)]
+    if want == "agy" and not fs and (sid_s := _valid_session_id(sid)):
+        fs = [(_agy_transcript_path(sid_s), "agy")]
     for f, kind in fs[:5]:
-        qs = _claude_pending_questions(f) if kind == "claude" else _agy_pending_questions(f)
-        if qs:
+        qs = readers[kind](f)
+        if isinstance(qs, list) and qs and all(isinstance(q, dict) and isinstance(q.get("question"), str) for q in qs):
             return qs
     return None
+
+
+def _workspace_questions(w, ag, tail, asking):
+    if asking and asking.get("kind") != "question":
+        return []
+    qs = pending_questions(ag.get("sessionCwd") or w.get("path"), ag.get("agentType"), _explicit_session_id(ag))
+    return qs if _on_screen(qs, tail) else []
+
+
+def _same_text(a, b):
+    """The same words, wherever the pane broke them (Codex and Antigravity also break at a hyphen); a sheet's answer carries
+    a question's first 400 characters."""
+    a, b = ("".join(x.split()) for x in (a, b))
+    return bool(a and b) and (a == b or min(len(a), len(b)) >= 200 and (a.startswith(b) or b.startswith(a)))
+
+
+def _agy_live(w, ag, tail):
+    """(Antigravity's picker on screen, its questions from this one on), or (None, []). The words are the transcript's own
+    when they match the screen, whose wraps lose whether a row broke at a space."""
+    agy = ade_common.agy_question(tail)
+    if not agy:
+        return None, []
+    qs = pending_questions(ag.get("sessionCwd") or w.get("path"), ag.get("agentType"), _explicit_session_id(ag)) or []
+    if qs and len(qs) == agy["total"] and _same_text(qs[agy["index"] - 1]["question"], agy["question"]):
+        qs = qs[agy["index"] - 1:]
+        opts = [o if isinstance(o, str) else "" for o in qs[0].get("options") or []]
+        if len(opts) == len(agy["options"]) and all(_same_text(o, v) for o, (_, v) in zip(opts, agy["options"], strict=True)):
+            agy["question"], agy["options"] = qs[0]["question"], [(k, o) for o, (k, _) in zip(opts, agy["options"], strict=True)]
+            return agy, qs  # else another conversation's: its digits would be another option's here
+    return agy, [{"question": agy["question"], "options": [v for _, v in agy["options"]], "multiSelect": agy["checked"] is not None}]
+
+
+def _agy_sheet(name, w, ag, tail):
+    """The answer sheet for Antigravity's picker, or None when it isn't on screen."""
+    agy, qs = _agy_live(w, ag, tail)
+    return agy and {"name": name, "question": ade_common.clean_prompt_str(agy["question"])[-4000:], "kind": "menu" if agy["options"] else "prompt",
+                    "chat": None, "said": "", "questions": qs,
+                    "options": [{"key": k, "label": ade_common.clean_prompt_str(v)[:200], "detail": ""} for k, v in agy["options"]]}
+
+
+def _codex_rows(tail):
+    """{digit: [label, description]}, each without its spaces: a narrow pane wraps them side by side over any number of rows,
+    indented past the digits, so a description's own "1. …" or "Enter to …" row is never an option or the footer."""
+    rows: dict[str, list[str]] = {}
+    cur, cell = None, 0
+    for x in map(str, tail):
+        if m := re.match(r"\s{0,4}(?:› )?(\d)\. (\S.*)", x):
+            cur, cell = rows.setdefault(m[1], ["", ""]), m.start(2)
+            x = " " * cell + m[2]
+        elif cur is None or len(x) - len(x.lstrip()) < cell:
+            cur = None
+            continue
+        label, _, detail = x[cell:].partition("  ")  # the label's column is empty once only the description goes on
+        cur[0] += "".join(label.split())
+        cur[1] += "".join(detail.split())
+    return rows
+
+
+def _codex_labels(opts, qs, tail):
+    """Keep the live digits. Split off descriptions only for matching rollout options."""
+    current = next(((i, m) for i, line in reversed(list(enumerate(tail))) if (m := ade_common.CODEX_QUESTION_RE.fullmatch(line.strip()))), None)
+    if not current:
+        return "", opts, {}
+    start, match = current
+    index = int(match[1]) - 1
+    end = next((i for i in range(start + 1, len(tail)) if MENU_RE.match(tail[i])), len(tail))
+    if len(qs) != int(match[2]) or not 0 <= index < len(qs):
+        return "", opts, {}
+    question = qs[index]["question"]
+    options = qs[index].get("options")
+    if not isinstance(options, list) or not _same_text(question, " ".join(tail[start + 1:end])):
+        return "", opts, {}
+    options = [*options, {"label": "None of the above", "description": "Optionally, add details in notes (tab)"}]
+    details = {}
+    labels = []
+    rows, shown = _codex_rows(tail[end:]), dict(reversed(opts))
+    for key, seen in rows.items():
+        opt = options[int(key) - 1] if int(key) <= len(options) else None
+        row = shown.get(key)  # None: above the rows menu() reads
+        if isinstance(opt, dict) and isinstance(opt.get("label"), str) and isinstance(opt.get("description"), str):
+            label, detail = opt["label"], opt["description"]
+            if label.strip() and not (CHAT_RE.fullmatch(label) or TYPE_RE.fullmatch(label)) and seen == ["".join(label.split()), "".join(detail.split())]:
+                row = label
+                details[key] = detail
+        if row:
+            labels.append((key, row))
+    return ade_common.clean_prompt_str(question), labels, details
+
+
+def _pane_question(tail):
+    """Plain TUI questions without an ADE message or a known permission header."""
+    return next((ade_common.clean_prompt_str(x) for raw in reversed(tail) if (x := ade_common.plain(str(raw)).strip()).endswith(
+        ("?", "(y/n)", "[y/N]", "[Y/n]"))), "")
 
 
 def _picker_closed(h):
@@ -2802,10 +2989,14 @@ def clean_batch(answers):
     return out
 
 
+def _batch_value(a):
+    return ", ".join([*a["labels"], *([a["text"]] if a["text"] else [])])
+
+
 def batch_text(answers):
     """Every answer as one line for the agent: "Answers to your questions. Backoff: Exponential backoff. Tests: A, B."."""
     def one(a):
-        val = ", ".join([*a["labels"], *([a["text"]] if a["text"] else [])])
+        val = _batch_value(a)
         return f"{(a['header'] or a['question'] or 'Answer').rstrip('?:. ')}: {val.rstrip('.')}."
     return "Answers to your questions. " + " ".join(one(a) for a in answers)
 
@@ -2833,31 +3024,133 @@ def _press_picker(h, keys):
     return _picker_closed(h)
 
 
+def _agy_wait(h, done):
+    """Polls ~4s for Antigravity's picker to satisfy done(picker, None once it closed)."""
+    for _ in range(20):  # ponytail
+        time.sleep(0.2)
+        if done(ade_common.agy_question(_tail(h))):
+            return True
+    return False
+
+
+def _agy_one(h, q, a):
+    """Answer the question q (agy_question) on screen with a, each key checked on screen before the next; "" or an error."""
+    def same(now):
+        return bool(now) and (now["index"], now["question"]) == (q["index"], q["question"])
+
+    def press(key, done, *enter):
+        greenlight.orca("terminal", "send", "--terminal", h, "--text", key, *enter)
+        return _agy_wait(h, done)
+
+    def moved(now):
+        return not same(now)
+
+    keys, text, one = a["keys"], a["text"], q["checked"] is None
+    ticked = q["checked"] or set()
+    presses = sorted(ticked ^ set(keys))
+    shown = {k: "".join(v.split()) for k, v in q["options"]}  # a label comes cut short, or without its "(Recommended)"
+    if ((one and len(keys) + bool(text) != 1) or not all(shown.get(k, "").startswith("".join(v.split())) for k, v in zip(keys, a["labels"], strict=True))
+            or any(len(k) > 1 for k in [*presses, *([q["write"]] if text else [])])):  # "10" is two keys: the first picks option 1
+        return "its picker can't take that answer from here; answer it in its workspace"
+    stuck = "the agent's picker didn't take the answer; check it in its workspace"
+    if one and not text:
+        return "" if press(keys[0], moved) else stuck
+    for k in presses:
+        ticked = ticked ^ {k}
+        if not press(k, lambda now, want=ticked: same(now) and now["checked"] == want):
+            return stuck
+    if text:
+        ok = press(q["write"], lambda now: same(now) and now["writing"] and not now["typed"]) and press(text, moved, "--enter")
+    else:  # Enter on the Write-in row would open its box
+        ok = (ade_common.agy_question(_tail(h)) or {}).get("cursor") not in (None, q["write"]) and press("\r", moved)
+    return "" if ok else stuck
+
+
+def _agy_press(h, answers):
+    """Answer Antigravity's picker in the picker itself, one question at a time: (how many it took, "" or an error). A digit
+    picks (toggles, when several can be picked) and typed words go in its Write-in box. Never Esc and a message, as for
+    Claude: Esc tells the agent the question was skipped and opens the next one, which would take the message as keys."""
+    if any(len(a["keys"]) != len(a["labels"]) for a in answers):  # the sheet's tenth option and on have no digit
+        return 0, "its picker can't take that answer from here; answer it in its workspace"
+    for n, a in enumerate(answers):
+        q = ade_common.agy_question(_tail(h))
+        err = ""
+        if q and not q["question"]:
+            err = "its pane is too short to show the question; answer it in its workspace"
+        elif not q or not _same_text(a["question"], q["question"]):
+            err = "the agent is asking something else now; " + ("check the answers in its workspace" if n else "open it again to answer that")
+        elif q["writing"]:
+            err = "its Write-in box is open; answer it in its workspace"
+        if err := err or _agy_one(h, q, a):
+            return n, err
+    return len(answers), ""
+
+
+def _agy_answer(name, w, ag, h, tail, text, pick, chat):
+    """One reply to the question Antigravity shows (None when it shows none): an option's digit, or words for its Write-in box."""
+    q, _ = _agy_live(w, ag, tail)
+    if not q:
+        return None
+    text, opts = " ".join(_strip_ctrl(text).split()), dict(q["options"])
+    if chat or not text:
+        return {"error": "the agent is asking something else now; answer that first" if chat else "no answer to send"}
+    if pick and text not in opts and text.isdigit():
+        return {"error": "its agent isn't showing that menu any more; answer it in words"}
+    on = text in opts
+    _, err = _agy_press(h, [{"question": q["question"], "labels": [opts[text]] if on else [], "keys": [text] if on else [], "text": "" if on else text}])
+    if err:
+        return {"error": err}
+    import decisions
+    decisions.quiet("workspace_answers", name, [(q["question"], list(opts.values()), opts.get(text, text))])
+    _note_answer(name, "answered the agent", text)
+    return {"ok": True, "since": ag.get("stateStartedAt")}
+
+
 def answer_batch(name, answers):
     """Answer every question of one picker. Single picks are pressed in the picker itself, checked key by key; multi-select,
     typed answers, a one-question picker or a screen that doesn't agree go as one message (Esc, then the line), the way a
-    typed reply always has. via: "keys" or "text"."""
+    typed reply always has. Antigravity's are all answered in its picker (_agy_press). via: "keys" or "text"."""
     answers = clean_batch(answers)
     if not answers:
         return {"error": "no answers to send"}
-    t = waiting_term(name)
+    t = waiting_term(name, done_ok=True)
     if isinstance(t, str):
         return {"error": t}
     w, ag, h, rd = t
+    agy = ade_common.agy_question(rd.get("tail") or [])
+    if ag.get("state") == "done" and not agy:
+        return {"error": "its agent isn't waiting on you any more"}
     if (rd.get("draft") or "").strip():
         return {"error": "there's unsent text in that agent's input box; answer it in its workspace"}
     if (_live_ask(ag, rd.get("tail") or []) or {}).get("kind") == "trust":  # keys would answer the trust prompt itself
         return {"error": "confirm or decline this trust prompt in the workspace terminal"}
+    shown = _batch_options(w, ag, rd.get("tail") or [], agy)
+    if agy:
+        if len(answers) > max(1, agy["total"] - agy["index"] + 1):  # some were answered since, and two may share their words
+            return {"error": "the agent is asking something else now; open it again to answer that"}
+        sent, err = _agy_press(h, answers)
+        if sent:
+            _note_answer(name, "answered the agent", batch_text(answers[:sent]))
+            _record_batch(name, answers[:sent], shown)
+        return {"error": err} if err else {"ok": True, "since": ag.get("stateStartedAt"), "via": "keys"}
     keys = [a["keys"][0] if len(a["keys"]) == 1 and not a["text"] and not a["multi"] else None for a in answers]
     pressed = _press_picker(h, keys) if all(keys) and menu(rd.get("tail") or []) else None
     if pressed is not None:  # a key went in: never a second answer by text on top
         if not pressed:
             return {"error": "the agent's picker didn't take every answer; check it in its workspace"}
         _note_answer(name, "answered the agent", batch_text(answers))
+        _record_batch(name, answers, shown)
         return {"ok": True, "since": ag.get("stateStartedAt"), "via": "keys"}
     if not _on_screen(answers, rd.get("tail") or []):  # Esc and a line would turn down whatever it's asking now
         return {"error": "the agent is asking something else now; open it again to answer that"}
-    r = answer(name, batch_text(answers))
+    fresh = waiting_term(name)
+    if isinstance(fresh, str):
+        return {"error": fresh}
+    if fresh[2] != h or not _on_screen(answers, fresh[3].get("tail") or []):
+        return {"error": "the agent is asking something else now; open it again to answer that"}
+    r = answer(name, batch_text(answers), batch_term=fresh)
+    if r.get("ok"):
+        _record_batch(name, answers, shown)
     return {**r, "via": "text"} if r.get("ok") else r
 
 
@@ -2868,22 +3161,41 @@ def _note_answer(name, what, text):
         f.write(f"- {time.strftime('%Y-%m-%d %H:%M')} you {what}: {' '.join(text.split())[:300]}\n")
 
 
-def answer(name, text, chat=False, pick=False):
-    """Answer the waiting agent. Never types over text the user left unsent in that terminal.
-    chat: the text talks its question over instead of answering it. Over a picker that offers "Chat about this", that
-    entry closes it (the agent hears you want to discuss it, not that you declined), then the text goes in as a message.
-    An answer or a chat also reaches an agent that replied and ended its turn at its prompt ("done"), not only one that's
-    "waiting": a reply that ends by asking you something (greenlight's reply ask) is answered as a message.
-    pick: the text is a menu option's key (a click), not typed words: refused once the menu is gone.
-    since: the agent's state start when the text went in; the page takes a later "done" as the agent's reply."""
-    t = waiting_term(name, done_ok=True)
-    if isinstance(t, str):
-        return {"error": t}
-    w, ag, h, rd = t
-    if (rd.get("draft") or "").strip():
-        return {"error": "there's unsent text in that agent's input box; answer it in its workspace"}
-    tail = rd.get("tail") or []
-    asking = _live_ask(ag, tail)
+def _batch_options(w, ag, tail, agy):
+    """The option labels of the structured questions on screen that offer options (the sheet's batch drops the others), in
+    order: [(question, [label, ...])]. Read before any key goes in, since an answered question is no longer pending. Never
+    costs the answer: an unreadable transcript records the answers without options."""
+    try:
+        qs = _agy_live(w, ag, tail)[1] if agy else _workspace_questions(w, ag, tail, None)
+        return [(q["question"], [o if isinstance(o, str) else str(o.get("label") or "") if isinstance(o, dict) else ""
+                                 for o in q["options"]]) for q in qs if isinstance(q.get("options"), list) and q["options"]]
+    except Exception:  # noqa: BLE001 - a recording detail: the answer still goes
+        return []
+
+
+def _picked_labels(a, opts):
+    """The sheet's labels, each swapped for the structured option its key picks when the key has one."""
+    if len(a["keys"]) != len(a["labels"]):
+        return a["labels"]
+    return [opts[int(k) - 1] if int(k) <= len(opts) and opts[int(k) - 1] else lb for k, lb in zip(a["keys"], a["labels"], strict=True)]
+
+
+def _record_batch(name, answers, shown):
+    """One record per answer, matched in order to shown (_batch_options): two questions may share their words. A picked
+    key records the structured option at its place, not the sheet's label (which drops "(Recommended)" and is cut at
+    200 characters), so a single pick gets its `choice` index."""
+    import decisions
+    rest, rows = list(shown), []
+    for a in answers:
+        q = a["question"] or a["header"]
+        at = next((i for i, (text, _) in enumerate(rest) if _same_text(text, q)), None)
+        opts = rest[at][1] if at is not None else []
+        rest = rest[at + 1:] if at is not None else rest
+        rows.append((q, opts, _batch_value({**a, "labels": _picked_labels(a, opts)})))
+    decisions.quiet("workspace_answers", name, rows)
+
+
+def _special_answer(name, text, pick, ag, h, tail, asking):
     hooks = isinstance(asking, dict) and asking.get("kind") == "hooks"
     if pick and hooks:
         started = ag.get("stateStartedAt")
@@ -2892,17 +3204,55 @@ def answer(name, text, chat=False, pick=False):
             return {"error": "the hooks choice changed; open the question again"}
         text = keys[text]
         greenlight.orca("terminal", "send", "--terminal", h, "--text", text)
+        _record_choice(name, ag, asking, tail, [(str(i), l) for i, l in enumerate(asking["options"], 1)], text)
         _note_answer(name, "answered the agent", text)
         return {"ok": True, "since": started}
     elif pick and text.startswith("hooks:"):
         return {"error": "the hooks menu is no longer on screen; open the question again"}
-    if pick and isinstance(ag.get("asking"), dict) and ag["asking"].get("kind") == "hooks" and not (
-        hooks
-    ):
+    if pick and isinstance(ag.get("asking"), dict) and ag["asking"].get("kind") == "hooks" and not hooks:
         return {"error": "the hooks menu is no longer on screen; answer it in its workspace"}
     if isinstance(asking, dict) and asking.get("kind") == "trust":
         return {"error": "confirm or decline this trust prompt in the workspace terminal"}
-    opts = [] if ag.get("state") == "done" else menu(tail)  # at its prompt, a numbered list in its reply isn't a picker
+    return None
+
+
+def _answer_menu(w, ag, asking, tail):
+    if ag.get("state") == "done":
+        return "", []  # a numbered list in its reply isn't a picker
+    opts = menu(tail)
+    if opts and ag.get("agentType") == "codex":
+        question, opts, _ = _codex_labels(opts, _workspace_questions(w, ag, tail, asking), tail)
+        return question, opts
+    return "", opts
+
+
+def _record_choice(name, ag, asking, tail, opts, text, question=""):
+    import decisions
+    question = question or ade_common.format_prompt_text(asking) or picker(tail)[0] or _pane_question(tail) or ag.get("said") or ag.get("lastAssistantMessage")
+    if question:
+        decisions.quiet("workspace_answers", name, [(question, [l for _, l in opts], dict(opts).get(text, text))])
+
+
+def answer(name, text, chat=False, pick=False, batch_term=None):
+    """Answer the waiting agent. Never types over text the user left unsent in that terminal.
+    chat: the text talks its question over instead of answering it. Over a picker that offers "Chat about this", that
+    entry closes it (the agent hears you want to discuss it, not that you declined), then the text goes in as a message.
+    An answer or a chat also reaches an agent that replied and ended its turn at its prompt ("done"), not only one that's
+    "waiting": a reply that ends by asking you something (greenlight's reply ask) is answered as a message.
+    pick: the text is a menu option's key (a click), not typed words: refused once the menu is gone.
+    since: the agent's state start when the text went in; the page takes a later "done" as the agent's reply."""
+    t = batch_term or waiting_term(name, done_ok=True)
+    if isinstance(t, str):
+        return {"error": t}
+    w, ag, h, rd = t
+    if (rd.get("draft") or "").strip():
+        return {"error": "there's unsent text in that agent's input box; answer it in its workspace"}
+    tail = rd.get("tail") or []
+    asking = _live_ask(ag, tail)
+    handled = _special_answer(name, text, pick, ag, h, tail, asking) or _agy_answer(name, w, ag, h, tail, text, pick, chat)
+    if handled:
+        return handled
+    question, opts = _answer_menu(w, ag, asking, tail)
     text = " ".join(_strip_ctrl(text).split())  # one line: a newline would submit half the answer
     if pick and MENU_KEY_RE.fullmatch(text) and text not in {k for k, _ in opts}:  # an option click on a picker answered since (whatever state the ADE still reports); a typed "3" answers a reply
         return {"error": "its agent isn't showing that menu any more; answer it in words"}
@@ -2923,6 +3273,8 @@ def answer(name, text, chat=False, pick=False):
         greenlight.orca("terminal", "send", "--terminal", h, "--text", text, "--enter")
     else:
         greenlight.orca("terminal", "send", "--terminal", h, "--text", text, "--enter")
+    if not chat and not batch_term:
+        _record_choice(name, ag, asking, tail, opts, text, question)
     _note_answer(name, "asked the agent about its question" if chat else "answered the agent", text)
     return {"ok": True, "since": ag.get("stateStartedAt")}
 
@@ -3247,7 +3599,7 @@ def _agy_entries(f):
 
 def _agy_transcript_files(path, cutoff):
     from urllib.parse import unquote
-    root = Path(os.environ.get("AGY_HOME") or Path.home() / ".gemini/antigravity-cli")
+    root = _agy_home()
     db_path = root / "conversation_summaries.db"
     if not db_path.is_file():
         return []
@@ -3275,7 +3627,7 @@ def _agy_transcript_files(path, cutoff):
             uris = []
         if not any(isinstance(u, str) and (u.rstrip("/") in want or unquote(u).rstrip("/") in want) for u in uris):
             continue
-        tr = root / "brain" / cid_s / ".system_generated" / "logs" / "transcript.jsonl"
+        tr = _agy_transcript_path(cid_s)
         try:
             mt = tr.stat().st_mtime
             if mt > cutoff:
@@ -3825,6 +4177,18 @@ def _full_send_conf():
     return {**c, "label": fullsend.label(c)}
 
 
+def _max_concurrent_agents():
+    """Configured fleet-wide live-agent cap (config.json orchestrator.max_concurrent_agents), or None.
+    Reads config.json on each call so long-lived `dash.py stream` picks up live edits (as fullsend.conf() does)."""
+    try:
+        raw = json.loads((greenlight.STATE / "config.json").read_text())
+    except (OSError, ValueError):
+        return None
+    orch = raw.get("orchestrator") if isinstance(raw, dict) else None
+    cap = orch.get("max_concurrent_agents") if isinstance(orch, dict) else None
+    return cap if isinstance(cap, int) and not isinstance(cap, bool) and cap >= 0 else None
+
+
 def _full_send_fields(r, members=None):
     """A puck's full-send flag and since-when (scripts/fullsend.py), for the Full send tab."""
     m = fullsend.member(r.get("path"), r.get("card"), r.get("id"), fullsend._branch(r), snapshot=members)
@@ -4242,12 +4606,18 @@ def _cli_ask_answer(a):
     opt = _model_opts(a)
     try:
         if a[0] == "ask":
-            sug = "--suggest" in a[2:]
+            sug, write = "--suggest" in a[2:], "--write" in a[2:]
             with diag.span("ask") as sp:
-                r = ask_user(a[1], suggest=sug, **opt)
-                if r.get("error") and not sug:  # no agent waits: a Full send workspace that needs you gets a question written
+                if write:  # the Full send card: Greenlight's question, never a finished agent's last words (issue 605)
                     import asks  # noqa: PLC0415
-                    r = asks.write_for(a[1]) or r
+                    with contextlib.redirect_stdout(sys.stderr):  # ping's notes ("held: …"): stdout is this one JSON line
+                        r = asks.write_for(a[1]) or {"name": a[1], "error": "nothing of yours is waiting there"}
+                else:
+                    r = ask_user(a[1], suggest=sug, **opt)
+                    if r.get("error") and not sug:  # no agent waits: a Full send workspace that needs you gets a question written
+                        import asks  # noqa: PLC0415
+                        with contextlib.redirect_stdout(sys.stderr):
+                            r = asks.write_for(a[1]) or r
                 sp["op"] = "error" if r.get("error") else "suggest" if sug else r.get("kind")
             print(json.dumps(r))
             return
@@ -4295,7 +4665,8 @@ def _cli_tree(a):
         "attempt": lambda: tree_attempt(arg, sys.stdin.read(2048)),
         "reset-attempts": lambda: tree_reset_attempts(arg),
         "preview": lambda: tree_preview(arg, sys.stdin.read(4096)),
-        "feedback": lambda: feedback(arg, sys.stdin.read(FEEDBACK_MAX * 2)),
+        "feedback": lambda: (review_feedback(arg, sys.stdin.read(FEEDBACK_MAX + 1), a[3]) if len(a) == 4
+                             else feedback(arg, sys.stdin.read(FEEDBACK_MAX * 2))),
         "hold": lambda: tree_hold(arg, sys.stdin.read(8).strip() == "on"),
         "cfg": lambda: tree_cfg(arg, sys.stdin.read(8193)),
     }

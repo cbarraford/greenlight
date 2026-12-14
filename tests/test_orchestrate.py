@@ -1737,4 +1737,118 @@ _rev_row = row("rules-review", step="review", owner="me", action="review it", pr
 _rev_mv = [m for m in dash.moves(_rev_row) if m["kind"] == "review"]
 assert _rev_mv and "Repo standing rules:\n" + _gl_rules in _rev_mv[0]["prompt"], _rev_mv
 
+# Issue #607: in Full send, an out-of-tokens handoff launches the handoff agent its note names
+# (not the Full send model), and the dispatch line + structured fields record what went.
+_prev_agents = list(greenlight.CONFIG["agents"])
+_fs_oot_path = tempfile.mkdtemp()
+_fs_oot_row = row("fs-oot-607", step="no_conflicts", action="Rebase Branch (merge conflicts)",
+                  path=_fs_oot_path, agent={"state": "done", "type": "codex", "last": "hit usage limit"},
+                  mrx={"pipeline": "success", "failed_jobs": [], "conflicts": True})
+_fs_oot_row["card"] = "fs-oot-607"
+ws_state.save(ws_state.blank("fs-oot-607") | {"id": _fs_oot_row["id"]})
+fullsend.set_member(_fs_oot_path, "fs-oot-607", "fs-oot-607", True, wid=_fs_oot_row["id"], branch=_fs_oot_row["branch"])
+try:
+    greenlight.CONFIG["agents"] = ["codex", "agy", "claude"]
+    greenlight._rate_limited_agent(_fs_oot_row["next"], _fs_oot_row["agent"])
+    assert _fs_oot_row["next"]["agent"] == "agy", _fs_oot_row["next"]
+    assert "[codex out of tokens: dispatch with agy]" in _fs_oot_row["next"]["action"], _fs_oot_row["next"]
+    _oot_card = ws_state.load("fs-oot-607")
+    with mock.patch.object(fullsend, "route", return_value=("claude", "claude-opus-5-5", "medium")):
+        # route_order leads with agy (not Full send's claude) while keeping Full send's claude next as fallback.
+        _direct = orchestrate.route_order(_fs_oot_row, _oot_card, exhausted={"codex"})
+        assert _direct[0] == ("agy", None) and ("claude", "claude-opus-5-5") in _direct[1:], _direct
+        _first, _why = orchestrate._dispatch_handoff(_fs_oot_row, {"sig": "no_conflicts@abc"}, _oot_card, None)
+        assert _first is None and "codex" in _why, (_first, _why)
+        _order = orchestrate.route_order(_fs_oot_row, _oot_card, first=_first, exhausted={"codex"})
+        assert _order[0] == ("agy", None), _order
+        # Config alias ("antigravity") with routed canonical ("agy", model) keeps the routed model first without duplicating the harness before Full send.
+        _alias_row = row("fs-oot-alias", step="no_conflicts",
+                         action="Rebase Branch [codex out of tokens: dispatch with antigravity]",
+                         path=_fs_oot_path, nxt={"agent": "antigravity"},
+                         agent={"state": "done", "type": "codex", "last": ""},
+                         mrx={"source_branch": _fs_oot_row["branch"]})
+        _alias_row["id"], _alias_row["branch"] = _fs_oot_row["id"], _fs_oot_row["branch"]
+        with mock.patch.object(orchestrate.guardrails, "candidates",
+                               return_value=([("agy", "gemini-4-neon"), ("claude", None)], "routing")):
+            _alias_order = orchestrate.route_order(_alias_row, _oot_card, exhausted={"codex"})
+        assert _alias_order[:2] == [("agy", "gemini-4-neon"), ("claude", "claude-opus-5-5")], _alias_order
+        # Full _launch_and_record_dispatch launches agy and logs matching detail + structured handoff_from/routed fields.
+        _launched = []
+        _live_oot = {"branch": f"refs/heads/{_fs_oot_row['branch']}", "linkedPR": 1, "comment": "", "agents": []}
+        with mock.patch.object(orchestrate, "live_worktree", return_value=_live_oot), \
+                mock.patch.object(orchestrate, "launch", side_effect=lambda a, wid, p, **kw: _launched.append((a, kw))), \
+                mock.patch.object(orchestrate, "brief", return_value="brief"):
+            _done = orchestrate._launch_and_record_dispatch(
+                _fs_oot_row, "fs-oot-607", {"sig": "no_conflicts@abc"}, "fs-oot-607", "#1",
+                _oot_card, _first, _why, None, True, None, [], [], [_fs_oot_row],
+            )
+        assert _launched == [("agy", {})], _launched
+        assert _done and _done[0].startswith("dispatched agy to fs-oot-607:") and "dispatch with agy" in _done[0], _done
+        _act = ws_state.load("fs-oot-607")["activity"][0]
+        assert (_act["agent"], _act.get("handoff_from"), _act.get("routed")) == ("agy", "codex", "agy"), _act
+        assert "[codex out of tokens: dispatch with agy]" in _act["detail"], _act
+
+        # Fallback when agy refuses launch: Full send model (claude) runs next, detail names claude,
+        # while handoff_from/routed preserve the original scan handoff.
+        _fb_row = row("fs-oot-fb", step="no_conflicts", action="Rebase Branch (merge conflicts)",
+                      path=_fs_oot_path, agent={"state": "done", "type": "codex", "last": "limit"},
+                      mrx={"pipeline": "success", "failed_jobs": [], "conflicts": True, "source_branch": _fs_oot_row["branch"]})
+        _fb_row["id"], _fb_row["branch"], _fb_row["card"] = _fs_oot_row["id"], _fs_oot_row["branch"], "fs-oot-fb"
+        ws_state.save(ws_state.blank("fs-oot-fb") | {"id": _fb_row["id"]})
+        greenlight._rate_limited_agent(_fb_row["next"], _fb_row["agent"])
+        _fb_card = ws_state.load("fs-oot-fb")
+        _fb_first, _fb_why = orchestrate._dispatch_handoff(_fb_row, {"sig": "no_conflicts@abc"}, _fb_card, None)
+        _fb_launched = []
+        def _fail_agy(a, wid, p, **kw):
+            if a == "agy":
+                raise RuntimeError("orca agent launch: usage limit reached")
+            _fb_launched.append((a, kw))
+        with mock.patch.object(orchestrate, "live_worktree", return_value=_live_oot), \
+                mock.patch.object(orchestrate, "_fallback_rejection", return_value=None), \
+                mock.patch.object(orchestrate, "launch", side_effect=_fail_agy), \
+                mock.patch.object(orchestrate, "brief", return_value="brief"):
+            _fb_done = orchestrate._launch_and_record_dispatch(
+                _fb_row, "fs-oot-fb", {"sig": "no_conflicts@abc"}, "fs-oot-fb", "#1",
+                _fb_card, _fb_first, _fb_why, None, True, None, [], [], [_fb_row],
+            )
+        assert _fb_launched == [("claude", {"model": "claude-opus-5-5", "effort": "medium"})], _fb_launched
+        assert _fb_done and _fb_done[0].startswith("dispatched claude to fs-oot-fb:") and "dispatch with claude" in _fb_done[0], _fb_done
+        _fb_act = ws_state.load("fs-oot-fb")["activity"][0]
+        assert (_fb_act["agent"], _fb_act.get("handoff_from"), _fb_act.get("routed")) == ("claude", "codex", "agy"), _fb_act
+        assert "[codex out of tokens: dispatch with claude]" in _fb_act["detail"], _fb_act
+
+        # When the handoff agent IS the Full send harness (codex tired -> claude), Full send's model & effort still apply.
+        _same_fs = row("fs-oot-same", step="no_conflicts",
+                       action="Rebase Branch [codex out of tokens: dispatch with claude]",
+                       path=_fs_oot_path, nxt={"agent": "claude"},
+                       agent={"state": "done", "type": "codex", "last": ""},
+                       mrx={"source_branch": _fs_oot_row["branch"]})
+        _same_fs["id"], _same_fs["branch"] = _fs_oot_row["id"], _fs_oot_row["branch"]
+        assert fullsend.is_member(_same_fs)
+        assert orchestrate.route_order(_same_fs, _oot_card, exhausted={"codex"})[0] == ("claude", "claude-opus-5-5")
+
+        # Fresh verifier on Full send is unchanged: _dispatch_handoff returns first=None,
+        # fullsend.verifier_candidates still removes the Full send model, and the builder stays last.
+        _fv_row = row("fs-oot-fv", step="verified",
+                      action="Verify PR [codex out of tokens: dispatch with claude]",
+                      path=_fs_oot_path, nxt={"agent": "claude"},
+                      agent={"state": "done", "type": "codex", "last": ""},
+                      mrx={"pipeline": "success", "failed_jobs": [], "labels": ["reviewed"], "source_branch": _fs_oot_row["branch"]})
+        _fv_row["id"], _fv_row["branch"] = _fs_oot_row["id"], _fs_oot_row["branch"]
+        assert fullsend.is_member(_fv_row)
+        _fv_card = {"dispatches": [{"step": "ci_green", "agent": "claude", "role": "build"}], "activity": []}
+        assert orchestrate._dispatch_handoff(_fv_row, {"sig": "verified@abc"}, _fv_card, None)[0] is None
+        with mock.patch.dict(greenlight.CONFIG, {"harnesses": {"claude": {"model": "claude-opus-5-5"}}}):
+            assert orchestrate.route_order(_fv_row, _fv_card, exhausted={"codex"}) == [("agy", None)]
+
+        # Workspace NOT in Full send is unchanged: handoff agent leads.
+        _plain_oot = row("plain-oot-607", step="no_conflicts",
+                         action="Rebase Branch [codex out of tokens: dispatch with agy]",
+                         path="/nonexistent/plain-oot-607", nxt={"agent": "agy"},
+                         agent={"state": "done", "type": "codex", "last": ""})
+        assert orchestrate.route_order(_plain_oot, ws_state.blank("plain-oot-607"), exhausted={"codex"})[0] == ("agy", None)
+finally:
+    fullsend.set_member(_fs_oot_path, "fs-oot-607", "fs-oot-607", False)
+    greenlight.CONFIG["agents"] = _prev_agents
+
 print("test_orchestrate ok")

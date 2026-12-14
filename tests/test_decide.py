@@ -818,6 +818,9 @@ def test_haiku_provider_on_codex_and_agy(decide_env, monkeypatch):
     assert decide_env.seen[0]["body"]["model"] == "claude-haiku-5-5"
     decide_env.configure(provider="haiku", haiku_model=None)
     assert decide.bool("state2", "Is it?")["provider"] == "haiku"
+    monkeypatch.setattr(harness, "ask", lambda *a, **k: 'Interrupted:\n{"q0":{"p_yes":0.9}}')
+    decide_env.configure(provider="haiku", haiku_model="opencode")
+    assert decide.bool("cut", "Is it?")["provider"] == "local"
     monkeypatch.setattr(harness, "ask", lambda *a, **k: "not json")
     decide_env.configure(provider="haiku", haiku_model="gpt-6-luna")
     r = decide.bool("state", "Is it?")
@@ -838,6 +841,15 @@ def test_mixed_audit_keeps_evidence_on_requested_questions_only():
         decide._claude_answers({"result": '{"q0":{"p_yes":1,"evidence":""},"q1":{"p_yes":1,"evidence":""}}'}, schema)
 
 
+def test_evidence_on_a_choice_or_scale_question_is_ignored():
+    # only bool questions get an evidence field: evidence=True elsewhere is ignored, as on main, never a KeyError
+    qs = {"c": {**decide.norm_q({"question": "which?", "options": ["a", "b"]}), "evidence": True},  # norm_q drops it: put it back
+          "s": {**decide.norm_q({"rubric": ["no", "yes"]}), "evidence": True}}
+    _, schema, keys = decide.haiku_prompt("change", qs)
+    got = decide.haiku_parse(qs, keys, schema, {keys["c"]: {"o0": 0.2, "o1": 0.8}, keys["s"]: {"o0": 0.1, "o1": 0.9}})
+    assert got["c"]["choice"] == "b" and got["s"]["score"] > 0.5 and "evidence" not in got["c"] and "evidence" not in got["s"]
+
+
 def test_haiku_cli_respects_deadline_cap(decide_env, monkeypatch):
     # BUG-CORE-11: haiku() claude -p subprocess caps timeout with c.get("_deadline")
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
@@ -855,7 +867,7 @@ def test_haiku_cli_respects_deadline_cap(decide_env, monkeypatch):
     assert seen_timeouts == [12.0]
 
 
-def test_audit_keeps_working_across_api_and_subscription_limits(synthetic_controls, decide_env, monkeypatch):
+def test_audit_keeps_working_across_api_and_subscription_limits(decide_env, monkeypatch):
     import audit
 
     monkeypatch.setenv("TYPESAFE_API_KEY", "jev-test")
@@ -877,7 +889,9 @@ def test_audit_keeps_working_across_api_and_subscription_limits(synthetic_contro
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"event": "result", "result": result}), "")
         schema = json.loads(input.split("no code fence:\n", 1)[1].split("\n\n", 1)[0])
         out = {k: {"p_yes": 0.9} for k in schema["properties"]}
-        return subprocess.CompletedProcess(cmd, 0, json.dumps(out), "")
+        assert "--json" in cmd and "shell_tool" in cmd  # codex exec's real tool-free controls and event stream
+        events = [{"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(out)}}, {"type": "turn.completed"}]
+        return subprocess.CompletedProcess(cmd, 0, "".join(json.dumps(e) + "\n" for e in events), "")
 
     monkeypatch.setattr(harness.subprocess, "run", cli)
     questions = {"checked": {"type": "bool", "question": "Did the check pass?"}}
@@ -1001,6 +1015,7 @@ def test_claude_s_own_401_asks_the_next_harness(outage, monkeypatch, out):  # as
     {"result": '{"q0":{"p_yes":0.1,"p_yes":0.95}}'},
     {"result": '{"q0":{"p_yes":0.1},"q0":{"p_yes":0.95}}'},
     {"result": '{"q0":{"p_yes":NaN}}'},
+    {"type": "progress", "result": '{"q0":{"p_yes":0.95}}'},
     {"structured_output": {"q0": {"p_yes": 0.95}}},
     {"structured_output": {}, "result": '{"q0":{"p_yes":0.95}}'},
     {"result": '{"q0":{"p_yes":0.95},"q1":{}}'},
@@ -1023,6 +1038,35 @@ def test_haiku_cli_asks_once_more_after_a_malformed_reply(decide_env, monkeypatc
     decide_env.fake_claude.write_text(f"#!/usr/bin/env python3\nimport pathlib\np = pathlib.Path({str(n)!r})\nk = int(p.read_text()) if p.exists() else 0\n"
                                       f"p.write_text(str(k + 1))\nprint({good!r} if k else {bad!r})\n")
     assert decide.bool("scratch", "Did the task finish?")["provider"] == "haiku" and n.read_text() == "2"
+
+
+@pytest.mark.parametrize(("lines", "provider", "runs", "held"), [
+    # progress events before the result: the answer, as a fallback claude's is read
+    (['{"type":"progress","message":"thinking"}', '{"type":"result","result":"{\\"q0\\":{\\"p_yes\\":0.95}}"}'], "haiku", 1, False),
+    # progress events quoting a 429 and no result: model output, never a quota hold
+    (['{"type":"progress","message":"HTTP 429 Too Many Requests"}'], "local", 1, False),
+    # the same at a failed exit, one event or several: still model output, not the CLI's
+    (['{"type":"progress","message":"HTTP 429 Too Many Requests"}', "EXIT1"], "local", 1, False),
+    (['{"type":"progress","message":"thinking"}', '{"type":"progress","message":"HTTP 429 Too Many Requests"}', "EXIT1"], "local", 1, False),
+    # a completed empty reply: no answer, and not asked again (agent_answer's empty reply isn't either)
+    (['{"type":"result","result":""}'], "local", 1, False),
+    # the CLI's own quota line, no envelope: held
+    (["HTTP 429 Too Many Requests"], "local", 1, True),
+    # an error result without a type: held, as a fallback claude's is
+    (['{"is_error":true,"result":"HTTP 429 Too Many Requests"}'], "local", 1, True),
+])
+def test_claude_first_reads_its_output_as_a_fallback_claude_does(decide_env, monkeypatch, lines, provider, runs, held):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setitem(harness.CONFIG, "model_fallbacks", {"decide": []})
+    monkeypatch.setitem(harness.CONFIG, "agents", ["claude"])  # no installed codex or agy to fall back to
+    monkeypatch.setattr(harness, "installed", lambda name: name == "claude")
+    decide_env.configure(provider="haiku")
+    n = decide_env.fake_claude.parent / "n"
+    decide_env.fake_claude.write_text(f"#!/usr/bin/env python3\nimport pathlib\np = pathlib.Path({str(n)!r})\n"
+                                      f"p.write_text(str(int(p.read_text()) + 1 if p.exists() else 1))\nprint({chr(10).join(x for x in lines if x != 'EXIT1')!r})\n"
+                                      + ("raise SystemExit(1)\n" if "EXIT1" in lines else ""))
+    assert decide.bool("scratch", "Did the task finish?")["provider"] == provider and n.read_text() == str(runs)
+    assert bool(harness.is_capped("claude")) == held
 
 
 @pytest.mark.parametrize("prose", ["The pane says:\nAPI Error: 401 Unauthorized\nso its agent is logged out.",
@@ -1169,3 +1213,135 @@ def test_haiku_cli_holds_back_on_its_own_limit_with_logins_listed(decide_env, mo
     again = decide.bool("scratch", "Did the task finish again?")
     assert ran.read_text() == str(tmp_path / "b"), "the inherited login's own limit sends the ask to the free listed login"
     assert again["provider"] == "haiku" and again["value"] is True and "error" not in again, again
+
+
+@pytest.mark.parametrize(("primary", "backup"), [("claude", "agy"), ("agy", "codex"), ("codex", "claude")])
+def test_tool_free_decisions_and_quota_chain(decide_env, monkeypatch, primary, backup):
+    """Exercise argv, stdin, envelopes, workspace cleanup, cooldown and cache through real subprocesses, with the production
+    tool controls (no synthetic switch): each CLI checks the flags it gets and answers in its real output format."""
+    home = decide_env.home
+    for name in (primary, backup):
+        exe = home / name
+        exe.write_text("""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv
+exe = Path(args[0])
+name = exe.name
+text = sys.stdin.read()
+assert '--output-schema' not in args and '--json-schema' not in args
+if name == 'claude':
+    assert args[args.index('--tools') + 1] == '' and '--safe-mode' in args
+elif name == 'codex':
+    off = {args[i + 1] for i, a in enumerate(args) if a == '--disable'}
+    assert {'shell_tool', 'unified_exec', 'code_mode_host', 'apps', 'plugins', 'browser_use', 'computer_use', 'multi_agent'} <= off
+    assert '--json' in args and '--ignore-user-config' in args and 'default_permissions="none"' in args
+    assert 'permissions.none.filesystem={":minimal"="none"}' in args and args[args.index('-s') + 1] == 'read-only'
+else:
+    policy = json.loads(args[args.index('--settings') + 1])
+    assert {'read_file(*)', 'view_file(*)', 'run_command(*)', 'search_web(*)', 'call_mcp_tool(*)'} <= set(policy['permissions']['deny'])
+    assert policy['allowNonWorkspaceAccess'] is False and '--disable-slash-commands' in args
+if name == 'agy':
+    text = json.loads(text)['message']['content']
+schema = json.JSONDecoder().raw_decode(text[text.index('{'):])[0]
+with (exe.parent / 'paths').open('a') as f:
+    print(Path.cwd(), file=f)
+assert schema['required'] == ['q0', 'q1', 'q2'] and not schema['additionalProperties']
+assert 'QUESTIONS' in text
+mode = os.environ['MODE']
+with (exe.parent / 'calls').open('a') as f:
+    print(mode, name, file=f)
+if mode == 'quota' and name == 'claude':
+    print(json.dumps({'type':'result','is_error':True,'result':'HTTP 429 Too Many Requests'}))
+    sys.exit(0)
+if mode == name:
+    sys.exit('HTTP 429 Too Many Requests')
+if mode == 'plain429':  # a quota line on stdout at exit 0, no envelope
+    print('HTTP 429 Too Many Requests')
+    sys.exit(0)
+if mode == 'plainauth':  # a sign-in line on stdout at exit 0, no envelope
+    print('Not logged in \u00b7 Please run /login')
+    sys.exit(0)
+if mode == 'mixed429':  # a plain warning on stdout, the quota line on stderr, exit 0
+    print('warning: config file ignored')
+    print('HTTP 429 Too Many Requests', file=sys.stderr)
+    sys.exit(0)
+data = {'q0': {'p_yes': 0.9}, 'q1': {'o0': 0.1, 'o1': 0.9}, 'q2': {'o1': 0.8, 'o0': 0.2}}
+if mode == 'huge': data['q0']['p_yes'] = 10 ** 400
+if mode == 'extra': data['q3'] = {}
+if mode == 'wrong': data['q1']['o1'] = '0.8'
+if mode == 'missing': del data['q2']['o1']
+if mode == 'null': data['q1']['o1'] = None
+if mode == 'extra_field': data['q0']['explanation'] = 42
+if mode == 'bool': data['q2']['o0'] = True
+cut, tool = mode == 'cut', mode == 'tool'
+body = ('Sure:\\n' if mode == 'ack' else '[' if mode == 'array' else 'Interrupted: ' if mode == 'prose' else '') + json.dumps(data)
+if mode == 'blank': body = '  '
+if name == 'claude':
+    print(json.dumps({'type':'result', 'subtype':'error_max_turns' if cut else 'success', 'result':body}))
+elif name == 'agy':
+    if tool:  # a denied read still ran a tool step
+        print(json.dumps({'event':'step_update','step_update':{'step_index':1,'state':'ERROR','step_type':'tool','tool_name':'read_file'}}))
+    print(json.dumps({'event':'result','result':{'status':'INTERRUPTED' if cut else 'SUCCESS','response':body}}))
+else:
+    print(json.dumps({'type':'thread.started','thread_id':'t'}))
+    print(json.dumps({'type':'item.completed','item':{'id':'item_0','type':'error','message':'Code Mode is unavailable'}}))
+    if tool:
+        print(json.dumps({'type':'item.started','item':{'id':'item_1','type':'command_execution','command':'cat x'}}))
+    print(json.dumps({'type':'item.completed','item':{'id':'item_2','type':'agent_message','text':body}}))
+    print(json.dumps({'type':'turn.failed','error':{'message':'stream cut'}} if cut else {'type':'turn.completed','usage':{}}))
+""")
+        exe.chmod(0o700)
+    monkeypatch.setitem(harness.CONFIG, "harnesses", {h: {"bin": str(home / h)} for h in (primary, backup)})
+    monkeypatch.setitem(harness.CONFIG, "agents", [primary, backup])
+    monkeypatch.setitem(harness.CONFIG, "model_fallbacks", {"decide": [backup]})
+    decide_env.configure(provider="haiku", haiku_model=primary)
+    questions = {"b": {"question": "ok?"}, "c": {"question": "which?", "options": ["a", "b"]}, "s": {"rubric": ["no", "yes"]}}
+
+    def ask(mode, state=None):
+        monkeypatch.setenv("MODE", mode)
+        return decide.batch(state or mode, questions)
+
+    malformed = ("extra", "wrong", "missing", "null", "extra_field", "bool", "cut", "array", "prose", "huge", "blank",
+                 *(("tool",) if primary != "claude" else ()))
+    for mode in malformed:
+        assert {r["provider"] for r in ask(mode).values()} == {"local"}, mode
+    assert not (home / "decide-cache.json").exists()
+    for mode in ("valid", primary, "held"):
+        got = ask(mode)
+        assert got["b"]["prob"] == 0.9 and got["c"]["choice"] == "b" and got["s"]["score"] == 0.8, got
+    calls = (home / "calls").read_text().splitlines()
+    # a complete but malformed reply is asked once more (#597) whichever provider gave it; an interrupted or tool-using run isn't
+    again = {m: 1 if m in ("cut", "tool", "blank") else 2 for m in malformed}  # an empty reply isn't re-asked either
+    assert calls == [f"{mode} {primary}" for mode in malformed for _ in range(again[mode])] + [
+        f"valid {primary}", f"{primary} {primary}", f"{primary} {backup}", f"held {backup}",
+    ]
+    assert harness.is_capped(primary) and not harness.is_capped(backup)
+    # one acknowledgment line before the object: the same answer whether the provider is asked first or as the backup
+    got = ask("ack")
+    assert {r["provider"] for r in got.values()} == {"haiku"} and got["c"]["choice"] == "b"
+    harness.clear_limit(primary)
+    got = ask("ack", "ack again")  # a new state, so no cache: the primary answers it this time
+    assert {r["provider"] for r in got.values()} == {"haiku"} and got["c"]["choice"] == "b"
+    assert (home / "calls").read_text().splitlines()[-2:] == [f"ack {backup}", f"ack {primary}"]
+    calls = (home / "calls").read_text().splitlines()
+    if backup == "claude":
+        harness.record_limit(primary, "HTTP 429 Too Many Requests")
+        assert {r["provider"] for r in ask("quota").values()} == {"local"}
+        assert (home / "calls").read_text().splitlines() == [*calls, "quota claude"]
+        assert harness.is_capped("claude")
+        harness.clear_limit("claude")
+        assert {r["provider"] for r in ask("plain429").values()} == {"local"}
+        assert harness.is_capped("claude"), "a plain quota line at exit 0 holds the backup too"
+    # every writer, primary and backup: a plain quota or sign-in line at exit 0 is a provider error, never a tool step
+    monkeypatch.setattr(harness, "installed", lambda h: h in (primary, backup))  # never this machine's own CLIs
+    for mode, capped in (("plain429", True), ("plainauth", False), ("mixed429", True)):
+        harness.clear_limit(primary)
+        harness.clear_limit(backup)
+        calls = (home / "calls").read_text().splitlines()
+        assert {r["provider"] for r in ask(mode, f"{mode} every writer").values()} == {"local"}, mode
+        assert (home / "calls").read_text().splitlines() == [*calls, f"{mode} {primary}", f"{mode} {backup}"], mode
+        assert bool(harness.is_capped(primary)) is capped and bool(harness.is_capped(backup)) is capped, mode
+    paths = (home / "paths").read_text().splitlines()
+    assert len(paths) == len((home / "calls").read_text().splitlines())
+    assert all(not Path(path).exists() for path in paths)

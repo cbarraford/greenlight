@@ -260,14 +260,29 @@ def _install_stub_harnesses(bindir: Path):
     codex_stub.write_text(
         "#!/bin/sh\n"
         "cat >/dev/null 2>&1 || true\n"
+        "printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"uitest-codex-sid\"}'\n"
         "printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Stub Codex reply (uitest offline).\"}}\\n'\n"
         "printf '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}\\n'\n"
     )
     codex_stub.chmod(0o755)
 
+    agy_stub = r"""#!/bin/sh
+cat >/dev/null 2>&1 || true
+case " $* " in
+  *' stream-json '*)
+    cat <<'EOF'
+{"event":"init","init":{"conversation_id":"uitest-agy-sid"}}
+{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"Stub agy "}}
+{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"reply (uitest offline)."}}
+{"event":"result","result":{"status":"SUCCESS","response":"Stub agy reply (uitest offline)."}}
+EOF
+    ;;
+  *) echo 'Stub agy reply (uitest offline).' ;;
+esac
+"""
     for name in ("gemini", "opencode", "pi", "agy"):
         p = bindir / name
-        p.write_text(
+        p.write_text(agy_stub if name == "agy" else
             "#!/bin/sh\n"
             "cat >/dev/null 2>&1 || true\n"
             f"printf 'Stub {name} reply (uitest offline).\\n'\n"

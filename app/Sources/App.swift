@@ -2194,36 +2194,30 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         syncOrbs()
     }
     /// A 2–4 word tab name from a tab's recent output: headless LLM call on this Mac (Settings → Terminal's model & effort); "" when it fails.
-    func aiTabName(_ text: String, model: String, effort: String = "low", fallbacks: [ModelFallback] = [], done: @escaping (String) -> Void) {
-        claudeP("Name this terminal tab in 2 to 4 words, from what is going on in it (the project, task or tool). "
-            + "Reply with only the name: no quotes, no punctuation at the end.\n\n" + String(text.suffix(6000)), model: model, effort: effort, fallbacks: fallbacks) { out in
+    func aiTabName(_ text: String, done: @escaping (String) -> Void) {
+        desktopAnswer("Name this terminal tab in 2 to 4 words, from what is going on in it (the project, task or tool). "
+            + "Reply with only the name: no quotes, no punctuation at the end.\n\n" + String(text.suffix(6000)), chain: greenlight.helperChain(.tabName)) { out in
             done(String(String(out.split(separator: "\n").first ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "\"'`*. ").union(.whitespaces)).prefix(40)))
         }
     }
     /// Headless LLM call (Claude, Codex, or agy) with quota fallback: its stdout reply, "" when all fail.
-    func claudeP(_ prompt: String, model: String, effort: String = "low", fallbacks: [ModelFallback] = [], done: @escaping (String) -> Void) {
-        var seen = Set<String>()
-        var chain = [(model: String, effort: String)]()
-        for (idx, item) in ([(model, effort)] + fallbacks.map({ ($0.model, $0.effort.isEmpty ? effort : $0.effort) })).enumerated() {
-            let h = harnessOf(item.0)
-            let effective = writerHarnesses.contains(h) ? h : (idx == 0 ? "claude" : "")
-            let id = routeModel(item.0).id ?? (effective == "claude" ? "claude-haiku-5-5" : "")
-            if !effective.isEmpty && seen.insert("\(effective):\(id)").inserted { chain.append(item) }
-        }
+    func desktopAnswer(_ prompt: String, chain: [ModelFallback], done: @escaping (String) -> Void) {
         func attempt(_ idx: Int) {
             guard idx < chain.count else { done(""); return }
             let pick = chain[idx]
             let inv = llmInvocation(prompt, model: pick.model, effort: pick.effort)
             let id = routeModel(pick.model).id ?? (inv.harness == "claude" ? "claude-haiku-5-5" : nil)
             if greenlight.isLocallyCapped(inv.harness, model: id) { attempt(idx + 1); return }
-            let finish: (String) -> String = { inv.harness == "agy" ? parseAgyStreamResult($0) : $0 }
+            let finish: (String) -> String = { toollessReply(inv.harness, $0) }
             let handle: (Int32, String, String, Bool) -> Void = { [weak self] code, rawOut, rawErr, missing in
                 let text = code == 0 ? finish(rawOut) : ""
                 if !text.isEmpty {
                     done(text)
                     return
                 }
-                let combined = rawErr + "\n" + rawOut
+                // a tool-free run that took a tool step: its text is the model's, never a quota or sign-in error
+                if code == 0 && toollessExitTookTool(inv.harness, rawOut) { done(""); return }
+                let combined = toollessFailureText(inv.harness, out: rawOut, err: rawErr)
                 let limited = isLimitErrorText(combined)
                 if limited {
                     let scoped = combined.range(of: #"\bon this model\b|\bmodel_capacity_exhausted\b|\bcapacity exhausted\b"#,
@@ -2233,16 +2227,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 if missing || limited || isAuthErrorText(combined) { attempt(idx + 1) } else { done("") }
             }
             if !devSsh(host).isEmpty {  // a dev copy asks the host's CLI: one here would connect in the copy's name
-                var out = ""
-                ssh("exec $SHELL -lc " + shellQuote(inv.shell + " 2>&1"), stdin: inv.stdin,
-                    onLine: { out += $0 + "\n" }, onExit: { handle($0, out, "", $0 == 127) })
+                askHostCLI(inv.shell, stdin: inv.stdin, on: host) { handle($0, $1, $2, $0 == 127) }
                 return
             }
             DispatchQueue.global().async {
                 let p = Process(), inPipe = Pipe(), out = Pipe(), err = Pipe()
                 p.executableURL = URL(fileURLWithPath: inv.bin)
                 p.arguments = inv.args
-                p.currentDirectoryURL = FileManager.default.temporaryDirectory
+                // a private, empty directory per run (harness.restricted_workspace): agy's workspace is its cwd
+                let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("greenlight-llm-\(UUID().uuidString)")
+                let made = (try? FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false,
+                                                                    attributes: [.posixPermissions: 0o700])) != nil
+                defer { if made { try? FileManager.default.removeItem(at: scratch) } }
+                p.currentDirectoryURL = made ? scratch : FileManager.default.temporaryDirectory  // never a "missing CLI" for a failed mkdir
                 var env = ProcessInfo.processInfo.environment
                 env["PATH"] = "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
                 p.environment = env

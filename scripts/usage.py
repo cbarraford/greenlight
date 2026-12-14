@@ -608,7 +608,9 @@ def _save(d):
 
 
 def view(e):
-    """Keep the legacy windows for older clients. Expose family names without copying provider descriptions."""
+    """Keep the legacy windows for older clients. Expose family names without copying provider descriptions. `pools` (agy only)
+    is also what the app's desktop helpers route on (Core.isLocallyCapped): its windows and its Claude and GPT pools (`other`),
+    each pool's `family` standing in for the scope harness_limits reads."""
     out = {k: e[k] for k in ("id", "name", "state", "plan", "note", "windows", "at", "src") if k in e}
     if e.get("id") == "agy":
         pools = []

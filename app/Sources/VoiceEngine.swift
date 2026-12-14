@@ -697,7 +697,7 @@ final class Voice: NSObject, ObservableObject {
         guard !statusAsking, Date().timeIntervalSince(quietSince) >= statusQuiet else { return }
         askStatus(r)
     }
-    /// Haiku's line from Chief's activity (the newest step's title without a key, or on an error or a repeat), in place on the strip.
+    /// A line from Chief's activity (the newest step's title on failure or a repeat), in place on the strip.
     func askStatus(_ r: Run) {
         statusAsking = true
         let shown = statusShown, seq = statusSeq, activity = statusActivity(r)

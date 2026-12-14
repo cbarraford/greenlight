@@ -39,6 +39,7 @@ State and config live in $GREENLIGHT_HOME (default ~/.greenlight). config.json t
 """
 
 import fcntl
+import functools
 import json
 import contextlib
 import hashlib
@@ -1546,7 +1547,8 @@ def verify_status(project, iid, head_sha, workspace=None):
         import verify_grade  # noqa: PLC0415
 
         pins = (lifestage.scenarios_for(workspace) or {}).get("items", ())
-        if pins and any(verify_grade.scenario_outcomes(pins, rec.get("scenarios"), sha)):
+        proven_at = (rec.get("carried") or {}).get("from") or sha  # a carried pass's scenarios ran on the commit it verified
+        if pins and any(verify_grade.scenario_outcomes(pins, rec.get("scenarios"), proven_at)):
             out.update(phase="verify", pins_changed=True)
     if out["phase"] == "fix" and (fs := rec.get("fs_triage") or {}).get("provable"):
         out["unproven"] = fs["provable"]  # the builder's brief: only the gaps it can prove (the rest stay on the receipt for the user)
@@ -2738,10 +2740,106 @@ def _check_custom(step, mr, ws):
     return own or "me", f"{name}: {req} Sign it off?", ["python3", str(HERE / "greenlight.py"), "signoff", proj, ref_id, step]
 
 
+def _change_lines(path, sha, target):
+    """sha's own change against its base on target: ({file: [hunk, ...]}, base), each hunk its enclosing function's name (git's
+    hunk header context) and its added/removed lines in order, no context or line numbers, so a rebase that moved only the base
+    reads the same while a line moved or reordered doesn't. None when git can't say, or on a binary file."""
+    try:
+        base = subprocess.run(["git", "-C", path, "merge-base", sha, target], capture_output=True, text=True, timeout=30).stdout.strip()
+        if not base:
+            return None
+        diff = subprocess.run(["git", "-C", path, "diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+                               "--submodule=short", base, sha, "--"],
+                              capture_output=True, text=True, timeout=60, check=True).stdout
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        return None
+    files: dict[str, list[list[str]]] = {}
+    cur: list[list[str]] | None = None
+    hunk: list[str] | None = None
+    for line in diff.splitlines():
+        if line.startswith("diff --git "):
+            cur, hunk = files.setdefault(line, [[]]), None
+        elif cur is None:
+            return None  # text before any file header (a submodule summary from someone's config): can't say
+        elif line.startswith("@@"):
+            hunk = [line.split("@@", 2)[-1].strip()]  # the function the hunk is in; its line numbers move in a rebase
+            cur.append(hunk)
+        elif hunk is not None:
+            hunk.append(line)  # -U0: every hunk line is an added or removed one, whatever it starts with after that
+        elif line.startswith("Binary files "):
+            return None  # ponytail: no carry over a binary change; compare post-image blobs if that ever matters
+        elif line.startswith(("new file mode", "deleted file mode", "old mode", "new mode")):
+            cur[0].append(line)
+    return files, base
+
+
+SHA_RE = re.compile(r"[0-9a-f]{7,40}")
+
+
+@functools.lru_cache(maxsize=256)
+def _same_change(path, old, new, target):
+    """new is old rebased with the PR's own added and removed lines untouched, in the same order and functions (a conflict
+    resolution that changed any isn't). On an unmoved base only the very same tree is. Cached per process: a scan asks once per
+    head, not once per evaluate."""
+    if not (path and SHA_RE.fullmatch(old or "") and SHA_RE.fullmatch(new or "") and os.path.isdir(path)):
+        return False
+    a, b = _change_lines(path, old, target), _change_lines(path, new, target)
+    if not (a and b and a[0] and a[0] == b[0]):
+        return False
+    if a[1] != b[1]:
+        return True
+    try:  # same base: no rebase happened, so a line moved to an equal spot elsewhere would read the same; ask for the same tree
+        trees = subprocess.run(["git", "-C", path, "rev-parse", f"{old}^{{tree}}", f"{new}^{{tree}}"],
+                               capture_output=True, text=True, timeout=30, check=True).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return len(trees) == 2 and trees[0] == trees[1]
+
+
+def _carry_verify(proj, mr, workspace):
+    """A pass whose commit was only rebased since (same change line for line, see _same_change) moves to the new head once its
+    CI is green, so a rebase that moved only the base doesn't buy a second verify. CI covers what the new base changed under it,
+    just as it does for an unrebased PR that merges onto a main that moved since its verify. "moved" when it moved the pass,
+    "wait" while the new head's CI hasn't passed yet, else None (verify again)."""
+    key, head, f = f"{proj}#{mr['iid']}", mr.get("sha") or "", STATE / "verify.json"
+    rec = verifications().get(key) or {}
+    old, target = rec.get("sha") or "", mr.get("target_branch") or ""
+    if rec.get("verdict") != "pass" or not head or not old or head.startswith(old) or old.startswith(head) or not target:
+        return None
+    if not _same_change((workspace or {}).get("path"), old, head, f"origin/{target}"):
+        return None
+    st = (mr.get("head_pipeline") or {}).get("status")
+    if st in LIVE_PIPELINE:
+        return "wait"  # the new head's CI is what vouches for the new base
+    if st != "success":
+        return None  # no CI, or a run that failed, was skipped or waits on a person: nothing vouches for the new base
+    with (STATE / "verify.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        vs = verifications()
+        cur = vs.get(key)
+        if cur and cur.get("verdict") == "pass" and cur.get("sha") == head:
+            return "moved"  # another scan carried it first
+        if not cur or cur.get("sha") != old or cur.get("verdict") != "pass":
+            return None
+        # the verifier sent to old passed: keep it on the record (ws_state.moved_on), as verify_record does
+        cur["checked"] = [c for c in [[old, cur.get("ts") or 0], *(cur.get("checked") or [])] if c[0] and c[0] != head][:10]
+        cur["carried"] = {"from": (cur.get("carried") or {}).get("from") or old, "ts": int(time.time())}
+        cur["sha"] = head
+        tmp = f.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        tmp.write_text(json.dumps(vs, indent=1))
+        os.replace(tmp, f)
+    diag.event("verify_carry", mr_h=diag.h(key), repo_h=diag.h(proj))
+    return "moved"
+
+
 def _check_verify(proj, mr, workspace=None):
     """The built-in `verified` step: a fresh verifier's SHA-pinned pass on the head commit. A fail goes back to the builder, then to a
     fresh verifier once a fix lands, up to VERIFY_MAX_ROUNDS; then (or on uncertain) to the user."""
     v = verify_status(proj, mr["iid"], mr.get("sha"), workspace)
+    if v and v["phase"] == "verify" and v.get("verdict") == "pass" and (carry := _carry_verify(proj, mr, workspace)):
+        if carry == "wait":
+            return "ci", "waiting on CI: a green run carries the verified pass over the rebase (the change is the same line for line)", None
+        v = verify_status(proj, mr["iid"], mr.get("sha"), workspace)
     if not v:
         return "agent", "Verify changes end to end (fresh verifier)", None
     if v["phase"] == "pass":
@@ -3307,6 +3405,7 @@ def screen(ws, terminals):
     lines = tail.splitlines() if isinstance(tail, str) else [str(x) for x in tail]
     seen = ade_common.agent_state(lines, ws["agent"].get("type") or terms[0].get("agentIdentity") or "")
     shown = ade_common._trim_tail(lines)  # use the same view of the composer as the state classifier
+    seen["spinner"] = ade_common.spinner_above(shown)  # agy's under a wrapped tray row: only this and the model see it
     rows = [x.rstrip() for x in shown if (t := x.strip()) and t.lower() != "? for shortcuts"]  # indents kept: see below
     visible = [x for x in rows[:ade_common.footer_start(rows)]  # the input box, not the status line under it
                if (t := x.strip()) == "┃" and agent_type == "opencode" or not re.fullmatch(r"[│┃|\s─━═\-–—╭╮╰╯]+", t)]
@@ -3641,6 +3740,8 @@ def _mechanical_step(ws, state, idle):
             ag["state"] = nxt["owner"] = "working"
         elif state == "waiting_for_user":
             _wait_at_prompt(ws)
+        elif state == "unsent_draft":  # typed after the turn ended (the Basement's read drops Claude's grey suggestion):
+            nxt.update(owner="me", action=_interruption_action(ag, state))  # it may say "don't merge yet"
         return
     if state in ("logged_out", "rate_limited", "unsent_draft", "waiting_for_user", "stuck_looping"):
         ag["state"] = "waiting" if state == "waiting_for_user" else "done"
@@ -3710,6 +3811,14 @@ def _hold_reply(ws, q):
         remember_ask(ws.get("id"), prompt_text(ag), **_born(ag))
 
 
+def _verdict_in_session(ws):
+    """A verdict is recorded for the MR's head since this agent's session started (verify ts in s, created in ms)."""
+    mr = ws.get("mr") or {}
+    v, created = mr.get("verify") or {}, ws["agent"].get("created")
+    return bool(v.get("verdict") and not v.get("stale") and v.get("sha") and v["sha"] == mr.get("sha")
+                and created and (v.get("ts") or 0) * 1000 >= created)
+
+
 def agent_overlay(ws, terminals):
     """Reconcile the lifecycle owner and agent using at most one reading of the terminal."""
     nxt, ag = ws["next"], ws["agent"]
@@ -3729,6 +3838,8 @@ def agent_overlay(ws, terminals):
         return
     seen = screen(ws, terminals)
     state = seen["state"] if seen and seen["prob"] >= SURE else None
+    if state == "working" and seen.get("provider") != "local" and not seen.get("spinner") and _verdict_in_session(ws):
+        state = None  # its verdict is in for this head: a model's "working" alone (no spinner, shells) doesn't hold the next step
     if ag["state"] == "waiting" and _waiting_agent(ws, state):
         return
     at_prompt = bool(seen and seen.get("idle_prompt") and not seen.get("ask"))
@@ -4815,9 +4926,11 @@ def pinged(update=None):
     os.replace(tmp, f)
 
 
-def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None):
+def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False):
     """Serialize the decision, audit and outbox path across concurrent scans. A question about a Full send workspace goes out as
-    asks.compose writes it. auto_ok: its first option may be given for you though it's an `ask`. reuse: a record whose answers this repeats."""
+    asks.compose writes it. auto_ok: its first option may be given for you though it's an `ask`. reuse: a record whose answers this repeats.
+    never_auto: an `ask` whose written answers are never given for you either (you opened its answer window: asks.write_for)."""
+    ask = ask or never_auto
     _ensure_state_dir()
     q = None
     if reuse and reuse.get("acts"):
@@ -4827,6 +4940,8 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
             q = _mod("asks").compose(text, key, ws, kind, ask, auto_ok)
         except Exception as e:  # noqa: BLE001 - the caller's own question still goes out
             diag.event("ping", ping_kind=kind, op="compose", err=type(e).__name__)
+    if q and never_auto:
+        q = q | {"auto": None}
     with (STATE / "ping.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         diag.event("ping", ping_kind=kind, ws_n=len(ws or ()), proactive=proactive, ask=ask)

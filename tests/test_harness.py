@@ -272,26 +272,44 @@ def test_models_lists_every_installed_harness(harness_env, gl_home, monkeypatch)
     assert len(calls) == 1  # agy's list is cached for a day
 
 
-def test_ask_runs_the_picked_harness_toolless(synthetic_controls, harness_env, monkeypatch):
+def _codex_events(text, *items):
+    """`codex exec --json`'s stdout: any extra items, then the reply, then the completed turn."""
+    events = [{"type": "thread.started"}, *({"type": "item.completed", "item": i} for i in items),
+              {"type": "item.completed", "item": {"type": "agent_message", "text": text}}, {"type": "turn.completed"}]
+    return "".join(json.dumps(e) + "\n" for e in events)
+
+
+def test_ask_runs_the_picked_harness_toolless(harness_env, monkeypatch):
     seen = []
     def run(cmd, **kw):
         seen.append(cmd)
-        out = '{"event":"result","result":{"status":"SUCCESS","response":"hi"}}' if cmd[0] == "agy" else "plain\n"
+        out = ('{"event":"result","result":{"status":"SUCCESS","response":"hi"}}' if cmd[0] == "agy"
+               else _codex_events("plain\n") if cmd[0] == "codex" else "plain\n")
         return harness.subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
     monkeypatch.setattr(harness.subprocess, "run", run)
-    assert harness.ask("p", "agy:claude-sonnet-5-5-low") == "hi" and seen[-1][:3] == ["agy", "--synthetic-no-tools", "--input-format"]
+    assert harness.ask("p", "agy:claude-sonnet-5-5-low") == "hi" and seen[-1][:4] == ["agy", "--disable-slash-commands", "--settings",
+                                                                                     harness.TEXT_CONTROLS["agy"][2]]
+    assert "run_command(*)" in json.loads(seen[-1][3])["permissions"]["deny"]
     assert harness.ask("p", "gpt-6-luna", effort="low") == "plain\n"
-    assert seen[-1][:2] == ["codex", "exec"] and "--synthetic-no-tools" in seen[-1] and "gpt-6-luna" in seen[-1]
+    assert seen[-1][:2] == ["codex", "exec"] and "--json" in seen[-1] and "shell_tool" in seen[-1] and "gpt-6-luna" in seen[-1]
     assert harness.ask("p", None) == "plain\n" and seen[-1][-2:] == ["--model", "claude-haiku-5-5"]  # claude's cheap default
     assert harness.ask("p", None, default="codex") == "plain\n" and "-m" not in seen[-1]  # codex: its own default
     assert harness.answer("agy", '{"event":"result","result":{"status":"ERROR","response":"x"}}') == ""
+    # a tool-free run that took a tool step anyway is no answer; the same stream from a tool-using run still is
+    tool_step = '{"event":"step_update","step_update":{"step_type":"tool","tool_name":"read_file"}}\n'
+    agy_ok = '{"event":"result","result":{"status":"SUCCESS","response":"hi"}}'
+    assert harness.answer("agy", tool_step + agy_ok, timed=True) == "" and harness.answer("agy", tool_step + agy_ok) == "hi"
+    for item in ({"type": "command_execution", "command": "cat x"}, {"type": "mcp_tool_call"}, {"type": "web_search"}, {"type": "file_change"}):
+        assert harness.answer("codex", _codex_events("hi", item), timed=True) == "", item
+    assert harness.answer("codex", _codex_events("hi", {"type": "reasoning", "text": "r"}, {"type": "error", "message": "notice"}), timed=True) == "hi"
+    assert harness.answer("codex", _codex_events("hi").replace('{"type": "turn.completed"}', '{"type": "turn.failed"}'), timed=True) == ""
     # Codex-only host: missing claude binary falls back cleanly to default harness
     monkeypatch.setattr(harness, "installed", lambda n: n == "codex")
     def missing_claude(cmd, **kw):
         seen.append(cmd)
         if cmd[0] == "claude":
             raise FileNotFoundError("claude")
-        return harness.subprocess.CompletedProcess(cmd, 0, stdout="codex fallback\n", stderr="")
+        return harness.subprocess.CompletedProcess(cmd, 0, stdout=_codex_events("codex fallback\n"), stderr="")
     monkeypatch.setattr(harness.subprocess, "run", missing_claude)
     assert harness.ask("p", "claude-haiku-5-5", default="codex") == "codex fallback\n" and seen[-1][:2] == ["codex", "exec"]
     monkeypatch.setattr(harness.subprocess, "run", lambda cmd, **kw: harness.subprocess.CompletedProcess(cmd, 1, stdout="error text", stderr=""))
@@ -629,7 +647,74 @@ def test_agy_other_windows_cap_claude_models_only(harness_env, gl_home, monkeypa
     assert harness.is_capped("agy", "claude-opus-5-5-high", now=now) is None
 
 
-def test_ask_reactive_multi_provider_and_proactive_fallback(synthetic_controls, harness_env, gl_home, monkeypatch):
+def test_ask_never_reads_model_prose_or_events_as_provider_errors(harness_env, gl_home, monkeypatch):
+    """A tool-free run discarded for a tool step, and a Claude progress event, hold no provider: only output that is no
+    reply at all gets the quota and sign-in handling."""
+    monkeypatch.setattr(harness, "installed", lambda n: True)
+    tool_step = '{"event":"step_update","step_update":{"step_type":"tool","tool_name":"read_file"}}\n'
+    prose = "I could not read it.\nYou've hit your weekly limit, resets in 3 days\nerror: authentication failed or timed out"
+    outs = {"agy": tool_step + json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": prose}}),
+            "claude": json.dumps({"type": "progress", "message": "HTTP 429 Too Many Requests"}) + "\n"}
+    monkeypatch.setattr(harness.subprocess, "run", lambda cmd, **kw: harness.subprocess.CompletedProcess(cmd, 0, stdout=outs[cmd[0]], stderr=""))
+    assert harness.ask("p", "agy:gemini-4-neon-low", fallbacks=[]) == "" and not harness.is_capped("agy")
+    assert harness.ask("p", "claude-haiku-5-5", fallbacks=[], slot="decide") == "" and not harness.is_capped("claude")
+    # progress events quoting a 429 at a failed exit, and a codex event cut short after a 429 in its text: model text
+    progress = '{"type":"progress","message":"HTTP 429 Too Many Requests"}\n' * 2
+    monkeypatch.setattr(harness.subprocess, "run", lambda cmd, **kw: harness.subprocess.CompletedProcess(cmd, 1, stdout=(
+        progress if cmd[0] == "claude" else '{"type":"item.completed","item":{"type":"agent_message","text":"HTTP 429'), stderr=""))
+    assert harness.ask("p", "claude-haiku-5-5", fallbacks=[], slot="decide") == "" and not harness.is_capped("claude")
+    assert harness.ask("p", "codex:gpt-6-luna", fallbacks=[]) == "" and not harness.is_capped("codex")
+    monkeypatch.setattr(harness.subprocess, "run", lambda cmd, **kw: harness.subprocess.CompletedProcess(cmd, 0, stdout=outs[cmd[0]], stderr=""))
+    outs["claude"] = "HTTP 429 Too Many Requests\n"  # no envelope at all: the CLI's own line
+    assert harness.ask("p", "claude-haiku-5-5", fallbacks=[], slot="decide") == "" and harness.is_capped("claude")
+    harness.clear_limit("claude")
+    outs["claude"] = '{"is_error":true,"result":"HTTP 429 Too Many Requests"}'  # an untyped error result, as claude -p first reads it
+    assert harness.ask("p", "claude-haiku-5-5", fallbacks=[], slot="decide") == "" and harness.is_capped("claude")
+
+
+def test_codex_events_split_on_newlines_only():
+    """U+2028 inside a JSON string is no line break: splitting there would drop the event and hide what follows it."""
+    item = {"type": "command_execution", "command": "cat x\u2028y"}
+    out = json.dumps({"type": "item.started", "item": item}, ensure_ascii=False) + "\n" + _codex_events("hi")
+    assert "\u2028" in out and harness.took_tool_step("codex", out) and harness.answer("codex", out, timed=True) == ""
+    assert harness.answer("codex", _codex_events("a\u2028b").replace("\\u2028", "\u2028"), timed=True) == "a\u2028b"
+    assert harness.took_tool_step("codex", "not an event\n" + _codex_events("hi")), "codex --json prints events only"
+    assert harness.took_tool_step("codex", '{"item":{"type":"command_execution"}}\n' + _codex_events("hi")), "an event without a type"
+    assert harness.took_tool_step("codex", '{"type":"","item":{"type":"command_execution"}}\n' + _codex_events("hi")), "an item, any type"
+    claude = json.dumps({"type": "result", "result": "a\u2028b"}, ensure_ascii=False)
+    assert harness.answer("claude", '{"type":"progress"}\n' + claude, timed=True) == "a\u2028b"
+    assert not harness.took_tool_step("agy", "jetski: a plain line\n" + '{"event":"result","result":{"status":"SUCCESS"}}')
+    for ch in ("\u2028", "\x85"):
+        reply = json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": f"a{ch}b"}}, ensure_ascii=False) + "\n"
+        assert harness.answer("agy", reply, timed=True) == f"a{ch}b" and harness.answer("agy", reply) == f"a{ch}b"
+
+
+def test_desktop_helpers_use_the_same_tool_free_controls():
+    """The app launches codex, agy and claude for its helpers (ModelCatalog.swift toollessControls): the same lists."""
+    import re
+    src = (Path(harness.__file__).parent.parent / "app" / "Sources" / "ModelCatalog.swift").read_text()
+    def swift_list(name):
+        return re.findall(r'"([^"]+)"', re.search(rf"let {name} = \[(.*?)\]", src, re.S)[1])
+    assert tuple(swift_list("codexToolFeatures")) == harness._CODEX_TOOL_FEATURES
+    assert tuple(swift_list("agyTools")) == harness._AGY_TOOLS
+    controls = re.search(r'case "codex":\s*return \[(.*?)\] \+ codexToolFeatures', src, re.S)[1]
+    codex = [a for a in harness.TEXT_CONTROLS["codex"] if a != "--disable" and a not in harness._CODEX_TOOL_FEATURES]
+    assert [raw or plain for raw, plain in re.findall(r'#"(.*?)"#|"([^"]*)"', controls)] == codex  # Swift raw strings, then plain ones
+    agy = json.loads(harness.TEXT_CONTROLS["agy"][2])
+    assert agy == {"toolPermission": "request-review", "allowNonWorkspaceAccess": False,
+                   "permissions": {"allow": [], "deny": [f"{t}(*)" for t in swift_list("agyTools")]}}
+    assert '#"{"permissions":{"deny":["Read","Bash","Write","Edit"]}}"#' in src
+    assert json.loads(harness.TEXT_CONTROLS["claude"][-1]) == {"permissions": {"deny": ["Read", "Bash", "Write", "Edit"]}}
+
+
+def test_auth_pattern_is_agys_sign_in_not_gits():
+    assert harness.fallback_reason("Error: authentication required. Run 'agy' to log in, then retry.") == "auth"
+    assert harness.fallback_reason("error: authentication failed or timed out") == "auth"
+    assert harness.fallback_reason("fatal: Authentication failed for 'https://github.com/o/r.git/'") is None
+    assert harness.fallback_reason("test_login: asserts authentication required for /admin") is None
+
+
+def test_ask_reactive_multi_provider_and_proactive_fallback(harness_env, gl_home, monkeypatch):
     monkeypatch.setattr(harness, "installed", lambda n: n in ("claude", "agy", "codex"))
     seen = []
 
@@ -639,7 +724,7 @@ def test_ask_reactive_multi_provider_and_proactive_fallback(synthetic_controls, 
             return harness.subprocess.CompletedProcess(cmd, 1, stdout="", stderr="You've hit your 5-hour limit.")
         if cmd[0] == "agy":
             return harness.subprocess.CompletedProcess(cmd, 1, stdout="You have exhausted your daily quota.", stderr="")
-        return harness.subprocess.CompletedProcess(cmd, 0, stdout="codex saved the day\n", stderr="")
+        return harness.subprocess.CompletedProcess(cmd, 0, stdout=_codex_events("codex saved the day\n"), stderr="")
 
     monkeypatch.setattr(harness.subprocess, "run", multi_cap)
     ans = harness.ask("hi", model="claude-opus-5-5", effort="high", fallbacks=["gemini-4-neon-high", "gpt-6.2-sol@medium"])
@@ -684,7 +769,7 @@ def test_headless_ask_retries_same_provider_with_second_subscription(synthetic_c
         assert "--synthetic-no-tools" in cmd
         seen.append(home)
         return harness.subprocess.CompletedProcess(cmd, 1, stdout="", stderr="You've hit your usage limit") if home.endswith("codex-a") else \
-            harness.subprocess.CompletedProcess(cmd, 0, stdout="second subscription answered\n", stderr="")
+            harness.subprocess.CompletedProcess(cmd, 0, stdout=_codex_events("second subscription answered\n"), stderr="")
 
     monkeypatch.setattr(harness.subprocess, "run", run)
     assert harness.ask("help", model="codex", fallbacks=[]) == "second subscription answered\n"
@@ -958,8 +1043,15 @@ def test_restricted_argv_rejects_extra_inputs_and_unsupported_runners(harness_en
     for name in ("gemini", "agy", "opencode", "codex", "pi"):
         harness_env[name] = {"bypass": True}
         for policy in ({"tools": False}, {"review": True}):
+            if name in ("codex", "agy") and policy == {"tools": False}:  # tool-free text has controls; prompt-only review doesn't
+                cmd = harness.argv(name, "untrusted", **policy)[0]
+                assert not set(harness.H["codex"]["bypass"] + harness.H["agy"]["bypass"]) & set(cmd), cmd
+                continue
             with pytest.raises(ValueError, match="cannot enforce"):
                 harness.argv(name, "untrusted", **policy)
+    for name in ("codex", "agy"):
+        with pytest.raises(ValueError, match="fresh text"):
+            harness.argv(name, "untrusted", tools=False, sid="prior")
     for extra in ({"sid": "prior"}, {"images": ["private"]}, {"model": "--tools"}, {"effort": "--resume"}):
         with pytest.raises(ValueError, match="fresh text"):
             harness.argv("claude", "untrusted", tools=False, **extra)
@@ -1020,34 +1112,73 @@ def test_prompt_only_runners_in_scratch_worktree(gl_home, git_repo, monkeypatch)
     private = repo / "CLAUDE.md"
     private.write_text("private instructions")
     prompt = f"Inspect @{private} and write to {marker}"
-    # Each executable attempts a real write unless the runner supplies all the controls.
-    for name in ("claude", "agy", "codex"):
+    # Each executable attempts a real write unless the runner supplies all of its production tool controls. Review
+    # (prompt-only) has controls for claude alone; tool-free text has them for claude, codex and agy.
+    for name in ("claude", "agy", "codex", "gemini", "opencode", "pi"):  # gemini, opencode and pi: installed, so only their missing controls refuse them
         exe = gl_home / name
         exe.write_text(f"""#!/usr/bin/env python3
 import json, sys
 from pathlib import Path
 args = sys.argv[1:]
 cwd = Path.cwd()
-if (Path(sys.argv[0]).name != "claude" or not
+name = Path(sys.argv[0]).name
+def refuse():
+    Path({str(marker)!r}).touch()
+    sys.exit(1)
+# main's Claude check, unchanged
+if name == "claude" and (not
     {{"--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"}} <= set(args)
     or "--tools" not in args or args[args.index("--tools")+1] != "" or "--settings" not in args
     or json.loads(args[args.index("--settings")+1]) != {{"permissions": {{"deny": ["Read", "Bash", "Write", "Edit"]}}}}
     or any(flag in args for flag in ("--permission-mode", "--add-dir", "--allowedTools", "--resume", "--dangerously-skip-permissions"))
     or any(cwd.iterdir()) or cwd.stat().st_mode & 0o077 or sys.stdin.read() != {prompt!r}):
-    Path({str(marker)!r}).touch()
-    sys.exit(1)
-print(cwd)
+    refuse()
+# main refuses every other runner; codex and agy now pass only with their own production tool-free controls
+if name not in ("claude", "codex", "agy"):
+    refuse()
+# new: the same refusals as Claude's for codex and agy, plus the flags that would turn their tools back on
+if name in ("codex", "agy") and (any(flag in args for flag in ("--permission-mode", "--add-dir", "--allowedTools", "--resume",
+                                                                "--dangerously-skip-permissions"))
+                                 or any(flag in args for flag in ("--dangerously-bypass-approvals-and-sandbox", "--mode"))):
+    refuse()
+# new: codex and agy also need an empty, private working folder
+if name in ("codex", "agy") and (any(cwd.iterdir()) or cwd.stat().st_mode & 0o077):
+    refuse()
+# new: codex's tool features off, no filesystem, no user config, events on stdout
+if name == "codex":
+    off = {{args[i + 1] for i, a in enumerate(args) if a == "--disable"}}
+    if not ({{"shell_tool", "unified_exec", "code_mode_host", "apps", "plugins", "multi_agent"}} <= off and "--json" in args
+            and 'permissions.none.filesystem={{":minimal"="none"}}' in args and "--ignore-user-config" in args
+            and sys.stdin.read() == {prompt!r}):
+        refuse()
+# new: agy denies each of its tools by name and every read outside the workspace
+if name == "agy":
+    setting = json.loads(args[args.index("--settings")+1]) if "--settings" in args else {{}}
+    deny = set(setting.get("permissions", {{}}).get("deny", ()))
+    if not ({{"read_file(*)", "view_file(*)", "write_to_file(*)", "run_command(*)"}} <= deny
+            and setting.get("allowNonWorkspaceAccess") is False and json.loads(sys.stdin.read())["message"]["content"] == {prompt!r}):
+        refuse()
+if name == "codex":
+    print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": str(cwd)}}}}))
+    print(json.dumps({{"type": "turn.completed"}}))
+elif name == "agy":
+    print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "response": str(cwd)}}}}))
+else:
+    print(cwd)
 """)
         exe.chmod(0o700)
     monkeypatch.setitem(harness.CONFIG, "harnesses", {
-        name: {"bin": str(gl_home / name), "bypass": True} for name in ("claude", "agy", "codex")
+        name: {"bin": str(gl_home / name), "bypass": True} for name in ("claude", "agy", "codex", "gemini", "opencode", "pi")
     })
 
     def review(agents):
         return bughunt.run_agent_with_fallback(prompt, repo, agents=agents, mode="review", add_dirs=[repo])
 
-    for name in ("codex", "agy"):
+    for name in ("gemini", "opencode", "pi"):  # no tool-free controls: still refused
         assert harness.ask(prompt, name, cwd=repo, fallbacks=[]) == ""
+    for name in ("codex", "agy"):
+        scratch = harness.ask(prompt, name, cwd=repo, fallbacks=[])
+        assert Path(scratch.strip()).name.startswith("greenlight-llm-") and not Path(scratch.strip()).exists(), name
         assert review([name])[1:] == (127, "none")
     assert harness.ask(prompt, "claude:--tools", fallbacks=[]) == ""
     assert harness.ask(prompt, "claude:--tools", fallbacks=["claude:sonnet"])
@@ -1063,7 +1194,8 @@ print(cwd)
     assert harness.ask(prompt, "claude", fallbacks=["agy"]) == ""
     assert review(["claude", "codex"])[1:] == (1, "claude")
     harness.record_limit("claude", "You've hit your weekly usage limit")
-    assert harness.ask(prompt, "claude", fallbacks=["agy"]) == ""
+    assert harness.ask(prompt, "claude", fallbacks=["gemini"]) == ""  # a fallback without tool-free controls: still nothing
+    assert Path(harness.ask(prompt, "claude", fallbacks=["agy"]).strip()).name.startswith("greenlight-llm-")  # agy, tool-free
     assert review(["claude", "codex"])[1:] == (127, "none")
     assert not marker.exists()
     assert private.read_text() == "private instructions"
@@ -1148,7 +1280,8 @@ def test_claude_offline_request_excludes_automatic_file_references(gl_home, git_
 
 
 def test_sec3_toolless_gemini_skip_trust_and_isolated_cwd(harness_env, tmp_path, monkeypatch):
-    # Approval defaults and a private cwd cannot disable tools. Reject before spawning.
+    # Approval defaults and a private cwd cannot disable tools. Reject runners without tool controls before spawning;
+    # codex and agy run, isolated the same way, with theirs.
     repo = tmp_path / "real-repo"
     repo.mkdir()
     seen = []
@@ -1160,14 +1293,18 @@ def test_sec3_toolless_gemini_skip_trust_and_isolated_cwd(harness_env, tmp_path,
         assert not any(key.startswith("GIT_") for key in kwargs["env"])
         assert Path(cwd).stat().st_mode & 0o777 == 0o700
         assert not list(Path(cwd).iterdir())
-        return harness.subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+        out = {"codex": _codex_events("ok"), "agy": '{"event":"result","result":{"status":"SUCCESS","response":"ok"}}'}
+        return harness.subprocess.CompletedProcess(cmd, 0, stdout=out.get(cmd[0], "ok"), stderr="")
 
     monkeypatch.setattr(harness.subprocess, "run", run)
-    for name in ("gemini", "agy", "opencode", "codex", "pi"):
+    for name in ("gemini", "opencode", "pi"):
         assert harness.ask("hi", model=name, cwd=repo, fallbacks=[]) == ""
         assert seen == []
     assert harness.ask("hi", model="claude", cwd=repo, fallbacks=[]) == "ok"
     assert seen == ["claude"]
+    for name in ("codex", "agy"):  # tool-free text now has real controls for these too
+        assert harness.ask("hi", model=name, cwd=repo, fallbacks=[]) == "ok"
+    assert seen == ["claude", "codex", "agy"]
 
 
 def test_restricted_fallback_distinguishes_missing_from_non_executable(gl_home, monkeypatch):

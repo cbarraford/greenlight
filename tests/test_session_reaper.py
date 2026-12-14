@@ -94,6 +94,30 @@ def test_background_task_detection_respects_idle_helpers_and_catches_real_jobs()
     # Idle codex with codex-code-mode helper (0 children) -> safe
     codex_procs = _idle_procs(300, 302, "codex", {303: {"ppid": 302, "state": "Sl", "comm": "codex-code-mode", "argv": ["codex-code-mode"]}})
     assert sr.has_background_tasks(300, "codex", procs=codex_procs, listeners=set()) == (False, "")
+    # Linux npm install: node wrapper -> native codex -> codex-code-mode (#612) -> safe; real work under it still blocks
+    native = "/usr/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex"
+    npm_procs = _idle_procs(300, 302, "codex", {
+        302: {"ppid": 301, "state": "Sl+", "comm": "MainThread", "argv": ["node", "/usr/bin/codex", "--dangerously-bypass-approvals-and-sandbox"]},
+        303: {"ppid": 302, "state": "Sl+", "comm": "codex", "argv": [native, "--dangerously-bypass-approvals-and-sandbox"]},
+        304: {"ppid": 303, "state": "Sl", "comm": "codex-code-mode", "argv": [native + "-code-mode", "codex-code-mode-host"]},
+    })
+    assert sr.has_background_tasks(300, "codex", procs=npm_procs, listeners=set()) == (False, "")
+    assert sr.has_background_tasks(300, None, procs=npm_procs, listeners=set()) == (False, "")
+    # the hop stops at the native binary: a helper in the package that listens or runs work still blocks
+    assert sr.has_background_tasks(300, "codex", procs=npm_procs, listeners={304}) == (True, "listening network port")
+    busy = {**npm_procs, 305: {"ppid": 304, "state": "S", "comm": "bash", "argv": ["bash"]}}
+    assert sr.has_background_tasks(300, "codex", procs=busy, listeners=set())[0] is True
+    npm_procs[305] = {"ppid": 303, "state": "S", "comm": "pytest", "argv": ["pytest", "-q"]}
+    assert sr.has_background_tasks(300, "codex", procs=npm_procs, listeners=set()) == (True, "background process running (pytest)")
+    # a nested agent the agent runs itself is work, not the agent (no hop without the node wrapper and the package path)
+    for kind, agent, nested in (("claude", "claude", ["claude", "-p", "review"]), (None, "claude", ["codex", "exec", "x"]),
+                                ("codex", "codex", ["codex", "exec", "x"])):
+        nest = _idle_procs(300, 302, agent, {303: {"ppid": 302, "state": "S", "comm": nested[0], "argv": nested}})
+        assert sr.has_background_tasks(300, kind, procs=nest, listeners=set()) == (True, f"background process running ({nested[0]})")
+    # a self-parented entry (a /proc snapshot racing pid reuse) can't loop
+    loop = {300: {"ppid": 1, "state": "Ss", "comm": "zsh", "argv": ["-zsh"], "sid": 300},
+            302: {"ppid": 302, "state": "Sl+", "comm": "node", "argv": ["node", "/usr/bin/codex"], "sid": 300}}
+    assert sr.has_background_tasks(302, "codex", procs=loop, listeners=set()) == (False, "")
 
     # Idle claude with MCP server child (0 children) -> safe
     mcp_procs = _idle_procs(200, 202, "claude", {203: {"ppid": 202, "state": "Sl", "comm": "node", "argv": ["node", "mcp-server.js"]}})
@@ -970,3 +994,32 @@ def test_cli_apply_and_cleanup_greenlight_precheck_paths(gl_home, monkeypatch, c
         greenlight.precheck_cli({"rows": [], "ts": 0})
     assert ex_g.value.code == 0
     assert "3 session(s) to close" in capsys.readouterr().out
+
+
+# A real Codex 0.177.3 idle screen (captured in a scratch tmux, path replaced), bottom rows: #612
+IDLE_CODEX_SCREEN = "\n".join([
+    "  >_ OpenAI Codex (v0.177.3)",
+    "     /tmp/ws",
+    "─" * 80,
+    "› Ask Codex to do anything",
+    "─" * 80,
+    "  GPT-6.3-Astra persistent · Context 100% left · master",
+    "  ← for agents · ? for shortcuts",
+])
+
+
+def test_idle_codex_status_line_is_footer(monkeypatch):
+    lines = IDLE_CODEX_SCREEN.splitlines()
+    assert sr._prompt_index(lines, "codex") == 3
+    used = [*lines[:-2], "  GPT-6.3-Astra medium · Context 3% used · host · ws · br",
+            "  ← for agents · ? for shortcuts                       ⚠ 4 warnings · f2 to view"]
+    assert sr._prompt_index(used, "codex") == 3
+    assert sr._prompt_index(used, None) == 3
+    monkeypatch.setattr(ade_basement, "tmux", lambda *a: IDLE_CODEX_SCREEN)
+    assert sr.screen_safe_to_close("%1", "codex", "codex") == (True, "")
+    # prose or a draft that quotes the status words isn't footer: a question under a bare prompt, an opencode draft
+    assert sr._prompt_index([">", "Should we also match Context 3% used here?"], None) == -1
+    assert sr._is_footer_line("┃ check why Context 3% used · fails", "opencode") is False
+    # a typed draft in the box still keeps the session
+    monkeypatch.setattr(ade_basement, "tmux", lambda *a: IDLE_CODEX_SCREEN.replace("Ask Codex to do anything", "fix the flaky test"))
+    assert sr.screen_safe_to_close("%1", "codex", "codex")[0] is False

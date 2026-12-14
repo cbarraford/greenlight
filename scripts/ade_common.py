@@ -126,7 +126,7 @@ CLOSE_RE = re.compile(r"[─━═╰╯]{3,}")  # an input box's bottom rule
 PLACEHOLDER_RE = re.compile(r'^(?:Type your message(?: or @path/to/file)?|Ask Codex to do anything|Ask anything|Send a message|Try "[^"]+"'
                             r'|[\w-]+ mode: [^()\n]+ \(shift\+tab to cycle\))$', re.I)  # exact known placeholders only; agy's mode hint is grey, not dim
 CODEX_HINT_RE = re.compile(r"^\s*(?:[^\w\s] for agents|\? for shortcuts|esc again to edit previous message)(?:\s|$)")  # Codex's hint row under its box ("← for agents · ? for shortcuts", or after one Escape "esc again to edit previous message"): drawn only while the box is empty
-CODEX_STATUS_RE = re.compile(r"\bcontext\s+\d+%\s+left\b|\b\d+%\s+context\s+left\b", re.I)  # Codex's status line, even wrapped on a narrow pane
+CODEX_STATUS_RE = re.compile(r"\bcontext\s+\d+%\s+(?:left|used)\b|\b\d+%\s+context\s+(?:left|used)\b", re.I)  # Codex's status line ("Context 3% used" since 0.177), even wrapped on a narrow pane
 
 
 def _codex_footer(rows, typed):
@@ -147,9 +147,33 @@ def _codex_footer(rows, typed):
     return gap if (typed or any(x.strip() for x in rows[:gap])) and (status or all(" · " in x for x in block)) else len(rows)
 
 
-def draft(lines):
+CODEX_QUESTION_RE = re.compile(r"Question ([0-9]+)/([0-9]+) \([0-9]+ unanswered\)")
+
+
+def _codex_question_menu(rows, capture):
+    """A sent prompt can run straight into an indented request_user_input picker.
+    Require its final controls as well as the cursor. A notes editor has different
+    controls. capture-pane with dim text removed also drops the separators and keys.
+    """
+    cursor = max((i for i, x in enumerate(rows) if x.strip().startswith("›")), default=-1)
+    if cursor < 0 or not MENU_ITEM_RE.match(rows[cursor].strip()):
+        return False
+    if capture is not None:
+        # A pasted transcript has the same words but lacks the live reverse-video cursor.
+        if not re.search(r"\x1b\[(?:1;)?7m›", capture[cursor - len(rows)]):
+            return False
+    elif not any(CODEX_QUESTION_RE.fullmatch(x.strip()) for x in rows[:cursor]):
+        return False
+    footer = " ".join(" ".join(rows[cursor + 1:]).split())
+    return bool(re.search(r"\btab to add notes (?:\| enter )?to submit (?:answer|all) "
+                          r"(?:(?:\| ←/→ )?to navigate questions )?(?:\| )?(?:esc )?to interrupt$", footer))
+
+
+def draft(lines, *, capture=None):
     """Text in the agent's input box the user hasn't sent: Claude's ❯ box, Codex's ›, Gemini's │ > … │ (menu rows aren't).
     A plain-text read can't tell a dim placeholder from typed text: the known placeholders read as empty."""
+    if q := agy_question(lines):
+        return q["typed"]
     box, open_ = [], False
     for i, x in enumerate(lines):
         t = x.strip()
@@ -170,7 +194,13 @@ def draft(lines):
     parts = [box[-1][1][1:].strip()]
     under = lines[box[-1][0] + 1:]
     if box[-1][1][:1] == "›" and not any(CLOSE_RE.fullmatch(x.strip().replace(" ", "")) for x in under):
+        if _codex_question_menu(under, capture):
+            return ""
         under = under[:_codex_footer(under, bool(parts[0]) and not PLACEHOLDER_RE.match(parts[0]))]  # Codex: no bottom rule
+    return _draft_text(parts, under)
+
+
+def _draft_text(parts, under):
     for x in under:
         t = x.strip()
         if t.lower() == "? for shortcuts":
@@ -211,7 +241,7 @@ _LIMIT_LEFT = r"(?:weekly|5-?hour|5h|daily)(?:(?: usage)? limit:)?[ \t]*(?:only[
 _HEADS_UP = re.compile(r"^\s*⚠\ufe0f?\s*Heads up, you have less than \d+% of your [\w-]+ limit left\.(?: Run /status for a breakdown\.)?\s*$", re.I)
 _LIMIT_NOTICE = re.compile(rf"^\s*⚠\ufe0f?\s*{_LIMIT_LEFT}(?:\s*· resets at [^·]+(?:· /status)?)?\s*$", re.I)
 LIMIT_RE = re.compile(r"^\s*\W{0,3}\s*(?:(?:API )?Error:?\s*)?"
-                      rf"(?!{_LIMIT_LEFT})(?:(?:You've hit your )?(?:(?:5-?hour|weekly|daily) )?usage limit"
+                      rf"(?!{_LIMIT_LEFT})(?:(?:You['’]ve hit your )?(?:(?:5-?hour|weekly|daily) )?usage limit"
                       r"|limit reached|5-hour limit|weekly limit|out of (?:extra )?usage"
                       r"|(?:weekly|5-?hour|5h|daily)(?:(?: usage)? limit:)?[ \t]*(?:only[ \t]+)?0% left\b"  # a cut notice at none left
                       r"|exceeded your current quota|insufficient_quota|(?:Individual |Team |Daily |Weekly )?quota reached"
@@ -236,7 +266,7 @@ PROMPTS = (
     ("codex", "edit", r"Would you like to (?:make|apply) the following edits\?"),
     ("codex", "trust", r"Trust this folder\?"),
     ("codex", "approval", r"Press enter to confirm or esc to cancel"),
-    ("codex", "update", r"Update available!(?:\s+\S+\s*->\s*\S+|\s*$)"),
+    ("codex", "update", r"Update available(?:!|\s+·)(?:\s+\S+\s*(?:->|→)\s*\S+|\s*$)"),
     ("codex", "hooks", r"Hooks need review"),
     ("codex", "model_switch", r"Switch to [a-z0-9._-]+ for lower credit usage[?]"),
     ("agy", "trust", r"Do you trust the contents of this (?:project|folder|workspace|directory)\?"),
@@ -454,9 +484,55 @@ def _prompt_cmd(rows, top, i, last, agent, kind="", text=""):
     return ""
 
 
+AGY_HEAD_RE = re.compile(r"Question (\d+)/(\d+):(?: (\S.*))?")
+AGY_OPTION_RE = re.compile(r"([> ]) (\d+)\.(?: \[([ x])\])?(?: (.*))?")
+AGY_FOOT_RE = re.compile(r"\s+(?:↑/↓ Nav|enter Submit)")  # cut short by a narrow pane; its permission prompts' starts the same
+
+
+def agy_question(lines):
+    """Antigravity's ask_question picker, when it's the last thing on screen, else None:
+    {index, total, question, options: [(digit, label)], checked: digits or None when only one can be picked, write: the digit
+    of Write-in, the last row only this picker has, cursor: the highlighted digit, writing: the Write-in box is open, typed:
+    the text in it}. Its rows wrap to the left edge, and a pane too short for it scrolls its question off (question "")."""
+    rows = [t for x in lines if (t := plain(str(x)).rstrip())]
+    feet = [i for i, x in enumerate(rows) if AGY_FOOT_RE.match(x)]
+    foot = feet[-1] if feet else -1
+    if foot < 0 or len(rows) - 1 - foot > PROMPT_TAIL or any(x.lstrip()[0] in "❯›>─●" for x in rows[foot + 1:]):
+        return None  # back at its composer, or at work
+    old = feet[-2] if len(feet) > 1 else -1  # an earlier picker's footer: what's above it isn't this one's
+    head = max((i for i in range(old + 1, foot) if AGY_HEAD_RE.fullmatch(rows[i])), default=-1)
+    start = max(old, head) + 1
+    box = next((i for i in range(start, foot) if rows[i].strip() == "Your answer:"), None)
+    m = AGY_HEAD_RE.fullmatch(rows[head]) if head >= 0 else None
+    body = rows[start:foot if box is None else box]
+    first = max((i for i, x in enumerate(body) if (o := AGY_OPTION_RE.fullmatch(x)) and o[2] == "1"), default=0)  # the question may hold a list too
+    question = " ".join([m[3] or "", *map(str.strip, body[:first])]).strip() if m else ""
+    opts: list[tuple[str, str]] = []
+    marks: list[str | None] = []
+    cursor: list[str] = []
+    for x in body[first:]:
+        o = AGY_OPTION_RE.fullmatch(x)
+        if o and opts and int(o[2]) != int(opts[-1][0]) + 1:
+            opts, marks, cursor = [], [], []  # option 1 scrolled off: a list in the reply above it
+        if o:
+            opts.append((o[2], o[4] or ""))
+            marks.append(o[3])
+            cursor += [o[2]] if o[1] == ">" else []
+        elif opts:
+            opts[-1] = (opts[-1][0], f"{opts[-1][1]} {x.strip()}".strip())
+    if len(cursor) != 1 or not re.fullmatch(r"Write-in(?:\.{3}|…)", opts[-1][1]):
+        return None
+    write = opts.pop()[0]
+    return {"index": int(m[1]) if m else 0, "total": int(m[2]) if m else 0, "question": question, "options": opts, "write": write,
+            "checked": {k for (k, _), c in zip(opts, marks, strict=False) if c == "x"} if opts and all(marks[:-1]) else None,
+            "cursor": cursor[0], "writing": box is not None, "typed": "" if box is None else " ".join(x.strip() for x in rows[box + 1:foot])}
+
+
 def prompt_ask(lines):
     """The known prompt (PROMPTS) the agent is stopped on at the bottom of its screen, else None:
     {agent, kind, text (its question), cmd (the command it asks to run, when it shows one)}."""
+    if q := agy_question(lines):
+        return {"agent": "agy", "kind": "question", "text": clean_prompt_str(q["question"])[:200], "cmd": ""}
     rows = _prompt_rows(lines)
     last = max((i for i, x in enumerate(rows) if OPTION_RE.match(x)), default=-1)
     last = max(last, _unnumbered_trust_last(rows))
@@ -576,8 +652,8 @@ def on_screen(questions, tail):
         return False
     if any(TABS_RE.match(str(x)) for x in tail):
         return True
-    screen = " ".join(" ".join(str(x).lstrip("│ ") for x in tail).split())
-    return any((w := " ".join(str(q.get("question") or "").split())[:40]) and w in screen for q in questions if isinstance(q, dict))
+    screen = "".join("".join(str(x).lstrip("│ ") for x in tail).split())  # without spaces: a row can break at a hyphen
+    return any((w := "".join(" ".join(str(q.get("question") or "").split())[:40].split())) and w in screen for q in questions if isinstance(q, dict))
 
 
 def claude_ask(path, tail, login=None):
@@ -802,7 +878,10 @@ def screen_state(lines, _ask_checked=False):
         label = "stuck_looping"
     else:
         label = "finished"
-    return _state_result(label, HEURISTIC_P if label != "finished" else 0.5)
+    out = _state_result(label, HEURISTIC_P if label != "finished" else 0.5)
+    if label == "finished" and idle and not spinner_above(ls) and not any(TRAY_RE.match(x) for x in nonblank[max(0, prompt - 4):prompt]):
+        out["idle"] = True  # an empty input box at the bottom, no spinner or agy task tray over it: the turn is over (agent_state)
+    return out
 
 
 BG_SHELLS_MAX_H = 2  # ponytail: a server an agent left running reads as work this long after its shells were first seen,
@@ -878,7 +957,9 @@ def agent_state(lines, agent=""):
     h = screen_state(ls)
     if ls and h["state"] not in ("unsent_draft", "waiting_for_user", "working", "logged_out", "rate_limited", "stuck_looping"):  # observable gates cannot be released by a model
         r = decide.choice("\n".join(ls), QUESTION, STATES, context=f"The agent is {agent}." if agent else "")
-        invented = r["choice"] == "unsent_draft" and not draft(ls)  # nor imposed: a draft the box doesn't show (a dim hint) parks no one
+        invented = (r["choice"] == "unsent_draft" and not draft(ls)  # nor imposed: a draft the box doesn't show (a dim hint) parks no one
+                    # nor work on an idle box: agy's status bar row ("… 🚀 136.3 tok/s") read as working (#567)
+                    or r["choice"] == "working" and h.get("idle"))
         if r["provider"] != "local" and r["confidence"] >= 0.7 and not invented:
             h = {"state": r["choice"], "prob": r["confidence"], "probs": r["probs"], "provider": r["provider"]}
     # its turn ended, its background shells didn't: still at it. After the model, so a question it ended on reaches you

@@ -202,6 +202,11 @@ func mergedDashboardMetadata(_ primary: [String: Any]?, _ secondary: [String: An
     }
     out["usage"] = usageOf(primary, secondary)
     if let fs = primary?["full_send"] ?? secondary?["full_send"] { out["full_send"] = fs }  // the Full send chip: greenlight's host's model
+    if let pCap = primary?["max_concurrent_agents"] as? Int, let sCap = secondary?["max_concurrent_agents"] as? Int {
+        out["max_concurrent_agents"] = pCap + sCap
+    } else if let cap = primary?["max_concurrent_agents"] ?? secondary?["max_concurrent_agents"] {
+        out["max_concurrent_agents"] = cap
+    }
     if let hm = hostMetricsOf(primary, secondary, primaryHost: primaryHost, secondaryHost: secondaryHost) {
         out["hostMetrics"] = hm
     }
@@ -754,7 +759,7 @@ struct DashStreamState {
             snap["pucks"] = pucks
             boardChanged = true
         }
-        for key in ["trees", "scanned", "scan_started", "scan_error", "full_send"] {
+        for key in ["trees", "scanned", "scan_started", "scan_error", "full_send", "max_concurrent_agents"] {
             guard let value = frame[key] else { continue }
             if !(value is NSNull) || snap[key] != nil { boardChanged = true }
             snap[key] = value is NSNull ? nil : value

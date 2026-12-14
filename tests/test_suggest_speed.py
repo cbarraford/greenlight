@@ -336,7 +336,7 @@ def test_timed_json_never_reads_as_a_limit(gl_home):
 
 @pytest.mark.parametrize("cap", ["5-hour limit reached \u2219 resets 3am", "Weekly limit reached \u2219 resets Mon",
                                  "Usage limit reached for Opus"])
-def test_timed_claude_at_its_cap_falls_back_and_records_it(synthetic_controls, gl_home, monkeypatch, cap):
+def test_timed_claude_at_its_cap_falls_back_and_records_it(gl_home, monkeypatch, cap):
     """A timed claude run prints its limit inside its JSON result (exit 1, one line): the anchored limit patterns must
     still read it, so the next harness answers and claude's cooldown is recorded."""
     monkeypatch.setattr(harness, "binary", lambda n: n)
@@ -350,7 +350,8 @@ def test_timed_claude_at_its_cap_falls_back_and_records_it(synthetic_controls, g
         seen.append(cmd[0])
         if cmd[0] == "claude":
             return harness.subprocess.CompletedProcess(cmd, 1, stdout=json.dumps(capped) + "\n", stderr="")
-        return harness.subprocess.CompletedProcess(cmd, 0, stdout="Fix lint\nDo it.\n", stderr="")
+        events = [{"type": "item.completed", "item": {"type": "agent_message", "text": "Fix lint\nDo it.\n"}}, {"type": "turn.completed"}]
+        return harness.subprocess.CompletedProcess(cmd, 0, stdout="".join(json.dumps(e) + "\n" for e in events), stderr="")  # codex exec --json
     monkeypatch.setattr(harness.subprocess, "run", run)
     timing: dict = {}
     assert harness.ask("p", "claude-haiku-5-5", effort="low", fallbacks=["gpt-6.2-sol@low"], timing=timing) == "Fix lint\nDo it.\n"

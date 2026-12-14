@@ -2160,6 +2160,48 @@ with mock.patch.object(dash, "live_agents", return_value={"rs-1": ({**_rs_wt, "a
      mock.patch.object(dash.placement, "machines", return_value={}):
     _exited_ag = dash.snapshot()["pucks"][0]["agent"]
 assert _exited_ag["state"] == "none" and _exited_ag["since"] is None and _exited_ag["run_since"] is None, _exited_ag
+
+# max_concurrent_agents in snapshot & delta stream, plus activity history past 100 moves (issue 616)
+import dashboard_stream as _ds
+_cfg_path = dash.greenlight.STATE / "config.json"
+_prev_cfg = _cfg_path.read_text() if _cfg_path.exists() else None
+try:
+    _cfg_path.write_text(json.dumps({"orchestrator": {"max_concurrent_agents": 4}}))
+    with mock.patch.object(dash, "live_agents", return_value={"rs-1": ({**_rs_wt, "agents": []}, {})}), \
+         mock.patch.object(dash.blocking, "cached", return_value={}), \
+         mock.patch.object(dash.placement, "machines", return_value={}):
+        _cap_snap = dash.snapshot()
+    assert _cap_snap.get("max_concurrent_agents") == 4, _cap_snap
+    _st = _ds.stream_state()
+    _f1 = _ds.encode_delta_frame(_cap_snap, _st)
+    assert _f1["kind"] == "full" and _f1.get("max_concurrent_agents") == 4
+    _cfg_path.write_text(json.dumps({"orchestrator": {"max_concurrent_agents": 0}}))
+    assert dash._max_concurrent_agents() == 0
+    _cfg_path.write_text(json.dumps({"orchestrator": {"max_concurrent_agents": True}}))
+    assert dash._max_concurrent_agents() is None
+    _cfg_path.write_text(json.dumps({"orchestrator": {"max_concurrent_agents": -1}}))
+    assert dash._max_concurrent_agents() is None
+    _cfg_path.write_text(json.dumps({}))
+    with mock.patch.object(dash, "live_agents", return_value={"rs-1": ({**_rs_wt, "agents": []}, {})}), \
+         mock.patch.object(dash.blocking, "cached", return_value={}), \
+         mock.patch.object(dash.placement, "machines", return_value={}):
+        _nocap_snap = dash.snapshot()
+    assert "max_concurrent_agents" not in _nocap_snap
+    _f2 = _ds.encode_delta_frame(_nocap_snap, _st)
+    assert _f2["kind"] == "delta" and "max_concurrent_agents" in _f2 and _f2["max_concurrent_agents"] is None, _f2
+finally:
+    if _prev_cfg is None:
+        _cfg_path.unlink(missing_ok=True)
+    else:
+        _cfg_path.write_text(_prev_cfg)
+
+_big_card = dash.ws_state.blank("fleet-hist")
+for _i in range(150):
+    dash.ws_state.append_activity(_big_card, f"Move {_i}", kind="decided")
+assert len(_big_card["activity"]) == 150, len(_big_card["activity"])
+dash.ws_state.save(_big_card)
+_reloaded = dash.ws_state.load("fleet-hist")
+assert len(dash.ws_state.activity_of(_reloaded, limit=dash.ws_state.CAPS["activity"])) == 150
 print("dash hardening & backfill ok")
 
 # The app tells an out-of-date host by this (Config.swift ssh → noAnswer): a command dash.py doesn't know exits 1 with its

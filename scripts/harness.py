@@ -192,6 +192,27 @@ def permissions(name):
     return h["bypass"] if conf(name).get("bypass") is True else h["safe"]
 
 
+# Codex keeps declaring an exec function with every tool feature off. With code mode off and no filesystem it fails
+# closed, and answer() drops a run whose event stream shows any tool item. --ignore-user-config drops user MCP servers.
+_CODEX_TOOL_FEATURES = ("shell_tool", "unified_exec", "code_mode_host", "apps", "plugins", "remote_plugin", "browser_use",
+                        "browser_use_external", "in_app_browser", "computer_use", "image_generation", "view_image", "hooks",
+                        "goals", "defer_goal_tools", "multi_agent", "multi_agent_v2", "sleep_tool", "tool_suggest", "shell_snapshot",
+                        "skill_mcp_dependency_install", "workspace_dependencies", "in_app_local_automation")
+# Antigravity has no deny-everything rule ("*" and "*(*)" deny nothing): every tool it declares, by name. Its temp-dir
+# reads pass allowNonWorkspaceAccess, so read_file is denied too. answer() drops a run that took any tool step.
+_AGY_TOOLS = ("ask_custom_permission", "ask_permission", "ask_question", "browser_click_element", "browser_drag_pixel_to_pixel",
+              "browser_get_dom", "browser_get_network_request", "browser_input", "browser_list_network_requests",
+              "browser_mouse_down", "browser_mouse_up", "browser_move_mouse", "browser_press_key", "browser_refresh_page",
+              "browser_resize_window", "browser_scroll", "browser_scroll_dom", "browser_select_option", "browser_subagent",
+              "call_mcp_tool", "capture_browser_console_logs", "capture_browser_screenshot", "click_browser_pixel",
+              "command", "command_status", "define_subagent", "delete_knowledge", "edit_file", "execute_browser_javascript",
+              "find_by_name", "generate_image", "grep_search", "invoke_subagent", "list_browser_pages", "list_dir",
+              "list_permissions", "list_plugin_accounts", "list_resources", "manage_inbox", "manage_subagents", "manage_task",
+              "multi_replace_file_content", "notebook_edit", "notebook_execution", "open_browser_url", "read_browser_page",
+              "read_file", "read_resource", "read_url_content", "replace_file_content", "run_command", "run_workflow",
+              "schedule", "search_marketplace", "search_web", "sed_file", "send_command_input", "send_message", "view_file",
+              "wait", "wait_5_seconds", "write_file", "write_to_file")
+
 # Text generation permits no tools. Review permits only the supplied prompt (including the diff),
 # so use the same stronger restriction in a fresh directory. A read-only shell can still read
 # unrelated files, and approval defaults or an empty cwd alone enforce neither contract.
@@ -199,8 +220,12 @@ TEXT_CONTROLS: dict[str, list[str] | None] = {
     # Claude expands @file references before the model turn even with an empty tool list.
     "claude": ["--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--tools", "", "--no-session-persistence",
                "--settings", json.dumps({"permissions": {"deny": ["Read", "Bash", "Write", "Edit"]}})],
-    "codex": None,
-    "agy": None,
+    "codex": ["--ephemeral", "--ignore-user-config", "--ignore-rules", "--json", "-s", "read-only",
+              "-c", 'approval_policy="never"', "-c", 'web_search="disabled"', "-c", 'default_permissions="none"',
+              "-c", 'permissions.none.filesystem={":minimal"="none"}', *[a for f in _CODEX_TOOL_FEATURES for a in ("--disable", f)]],
+    "agy": ["--disable-slash-commands", "--settings", json.dumps({
+        "toolPermission": "request-review", "allowNonWorkspaceAccess": False,
+        "permissions": {"allow": [], "deny": [f"{t}(*)" for t in _AGY_TOOLS]}})],
     "gemini": None,
     "opencode": None,
     "pi": None,
@@ -610,20 +635,74 @@ def models():
 
 def answer(h, out, timed=False):
     """A toolless run's stdout → its reply text ("" when it failed). agy prints stream-json; the others the reply,
-    except a timed claude run (timed_argv): its one JSON result."""
+    except a timed claude run (timed_argv): its one JSON result, and a timed codex run (TEXT_CONTROLS' --json): events.
+    A timed (toolless) codex or agy run that took any tool step is no answer."""
     if h == "claude" and timed:
         d = _claude_result(out)
         if d is None:  # JSON that isn't a usable result is no answer: never a blob sent to an agent as its task
             return "" if out.lstrip().startswith(("{", "[")) or '"type":' in out else out
         return "" if d.get("is_error") or not isinstance(d.get("result"), str) else d["result"]
+    if h == "codex" and timed:
+        return "" if took_tool_step(h, out) else _codex_toolless_answer(out)
     if h != "agy":
         return out
+    if timed and took_tool_step(h, out):
+        return ""
     result = _agy_result(out) or {}
     return result.get("response", "") if result.get("status") == "SUCCESS" else ""
 
 
+_MALFORMED = object()  # an event line that isn't a JSON object
+
+
+def _events(out):
+    """JSONL events, split on newlines only: splitlines() also breaks at U+2028 inside a JSON string."""
+    for line in out.split("\n"):
+        if line.strip():
+            try:
+                e = json.loads(line)
+            except ValueError:
+                e = None
+            yield e if isinstance(e, dict) else _MALFORMED
+
+
+_CODEX_TEXT_ITEMS = ("agent_message", "reasoning", "error")  # error: a startup notice (code mode off); a failed turn is turn.failed
+
+
+def took_tool_step(h, out):
+    """Whether a tool-free codex or agy run's events show a tool step. A codex line that isn't an event counts as one:
+    `--json` prints events only, so it can't be read. agy may print plain lines around its stream."""
+    for e in _events(out or ""):
+        if e is _MALFORMED:
+            if h == "codex":
+                return True
+            continue
+        item, step = e.get("item"), e.get("step_update")
+        kind = e.get("type")
+        if h == "codex" and (not isinstance(kind, str) or (  # an event without a type can't be read; any item must be text
+                (kind.startswith("item.") or "item" in e) and (not isinstance(item, dict) or item.get("type") not in _CODEX_TEXT_ITEMS))):
+            return True
+        if h == "agy" and isinstance(step, dict) and step.get("step_type") == "tool":
+            return True
+    return False
+
+
+def _codex_toolless_answer(out):
+    """`codex exec --json` events → the final message of a completed turn, else "" (took_tool_step checks the items)."""
+    text, completed = "", False
+    for e in _events(out):
+        kind, item = (e.get("type"), e.get("item")) if e is not _MALFORMED else (None, None)
+        if kind == "item.completed" and isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+            text = item["text"]
+        elif kind == "turn.completed":
+            completed = True
+        elif kind == "turn.failed":  # a top-level "error" can be a retry notice before a completed turn
+            return ""
+    return text if completed else ""
+
+
 def _agy_result(out):
-    for line in reversed(out.splitlines()):
+    for line in reversed(out.split("\n")):  # newlines only, as _events: a U+2028 or U+0085 in the reply is no line break
         try:
             event = json.loads(line)
         except ValueError:
@@ -795,14 +874,29 @@ def subscription_fallbacks(chain):
     return ready
 
 
+def has_json_event(out):
+    """Whether stdout holds any JSON event line (model output of some kind, not a bare CLI error line)."""
+    return any(e is not _MALFORMED for e in _events(out or ""))
+
+
+def diagnostic_lines(out):
+    """stdout's lines that aren't JSON (an event, or one cut short): a CLI's own error lines, never the model's text."""
+    return [line for line in (out or "").split("\n") if line.strip() and not line.lstrip().startswith(("{", "["))]
+
+
+def claude_result(out):
+    return _claude_result(out)
+
+
 def _claude_result(out):
-    """`claude -p --output-format json`'s result object (the whole stdout, else its last line that is one), or None."""
-    for chunk in (out or "", *reversed((out or "").splitlines())):
+    """`claude -p --output-format json`'s result object (the whole stdout, else its last line that is one), or None. An
+    object with a `result` and no `type` counts too: decide reads claude -p first and asks it as a fallback alike."""
+    for chunk in (out or "", *reversed((out or "").split("\n"))):  # newlines only, as _events
         try:
             d = json.loads(chunk)
         except ValueError:
             continue
-        if isinstance(d, dict) and d.get("type") == "result":
+        if isinstance(d, dict) and (d.get("type") == "result" or ("type" not in d and "result" in d)):
             return d
     return None
 
@@ -814,6 +908,16 @@ def failure_text(h, p, timed=False):
     d = _claude_result(p.stdout) if h == "claude" and timed else None
     if d is not None and isinstance(d.get("result"), str):
         return f"{p.stderr}\n{d['result']}"
+    if h == "claude" and timed:  # no result: its own lines, not progress events (model text)
+        return "\n".join([p.stderr or "", *diagnostic_lines(p.stdout)])
+    if h == "codex" and timed:  # --json events: their error messages, each on its own line; the model's prose is no error
+        notes = diagnostic_lines(p.stdout)
+        for e in _events(p.stdout or ""):
+            err = e.get("error") if e is not _MALFORMED else None
+            msg = e.get("message") if e is not _MALFORMED and e.get("type") == "error" else err.get("message") if isinstance(err, dict) else None
+            if isinstance(msg, str):
+                notes.append(msg)
+        return "\n".join([p.stderr or "", *notes])
     if h == "agy" and (result := _agy_result(p.stdout or "")) is not None:
         details = "\n".join(str(result[k]) for k in ("response", "error", "message", "status") if result.get(k))
         return f"{p.stderr or ''}\n{details}"
@@ -867,6 +971,14 @@ def _run_toolless(h, cmd, text, timeout, cwd, timing, env=None):
     return p
 
 
+def complete_text_result(reply):
+    """A tool-free Claude decision must be a completed text turn."""
+    return (isinstance(reply, dict) and reply.get("type", "result") == "result"
+            and not reply.get("is_error") and "structured_output" not in reply
+            and reply.get("subtype", "success") == "success" and reply.get("stop_reason") in (None, "end_turn")
+            and isinstance(reply.get("result"), str))
+
+
 def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None, fallbacks=None, slot=None, exclude=(),
         timing=None, deadline=None, env=None):
     """One toolless headless answer from whichever harness runs `model` (no model: `default` with its cheap default).
@@ -901,11 +1013,20 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
                 _emit_fallback(h, subscriptions.split(ordered[idx + 1][0])[0], ordered[idx + 1][1], reason)
                 continue
             return ""
-        if p.returncode == 0:
-            ans = answer(h, p.stdout, timed=True)
-            if ans:
-                clear_limit(keyed, m, started=started)
-                return ans
+        # A tool-free run that took a tool step anyway is no answer, and its prose is the model's, never a provider error.
+        # Output with no JSON event at all is the CLI's own (a plain "HTTP 429" at exit 0): the quota checks below read it.
+        if p.returncode == 0 and h in ("codex", "agy") and has_json_event(p.stdout) and took_tool_step(h, p.stdout):
+            return ""
+        # A decision needs a complete Claude turn. An interrupted or structured one, or any other JSON event (progress),
+        # is model text, never a provider error; output that is no JSON at all still gets the quota and login handling
+        # below: a plain "HTTP 429" at exit 0 holds the provider in a fallback, as it does as the primary.
+        reply = _claude_result(p.stdout) if slot == "decide" and h == "claude" else None
+        incomplete = slot == "decide" and h == "claude" and not complete_text_result(reply)
+        if p.returncode == 0 and incomplete and not (reply and reply.get("is_error")) and has_json_event(p.stdout):
+            return ""
+        if p.returncode == 0 and not incomplete and (ans := answer(h, p.stdout, timed=True)):
+            clear_limit(keyed, m, started=started)
+            return ans
         combined = failure_text(h, p, timed=True)
         why = fallback_reason(combined)
         if why == "rate_limit":

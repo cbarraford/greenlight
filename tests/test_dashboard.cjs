@@ -1866,13 +1866,15 @@ test("full send: a selected row shows its log, with times, models and how sure C
   assert.equal(await page.getAttribute(".fsrow[data-fs='plan-c'] .fsgl", "aria-label"), "Working", "the state's glyph has no name");
   assert.equal(await page.textContent(".fsrow[data-fs='plan-c'] .fsnow"), "<img src=x onerror=alert(1)> retrying", "the row doesn't say Chief's latest move");
   assert.match(await page.textContent(".fsrow[data-fs='plan-c'] .fsws"), /plan-c\s*!77 · widgets/);
-  assert.equal(await page.textContent(".fslog h3"), "Chief's moves", "nothing selected: the fleet feed");
-  assert.equal(await page.locator(".fslog .fse").count(), 5);
+  assert.equal(await page.textContent(".fslog h3"), "Chief's moves", "nothing selected: the fleet lanes");
+  assert.deepEqual(await page.$$eval(".fsfl[data-fs]", es => es.map(e => e.dataset.fs)), ["plan-c"], "a lane per workspace in full send");
   await page.click(".fsrow[data-fs='plan-c']");
   assert.equal(await page.textContent(".fslog h3"), "plan-c");
   assert.match(await page.textContent(".fsph .muted"), /!77 · widgets · in full send for 2h/);
-  assert.deepEqual(await page.$$eval(".fstile", es => es.map(e => [e.querySelector(".k").textContent, e.querySelector(".v").textContent])),
-    [["Agents working", "1h 12m"], ["Agent runs", "1"], ["Chief's calls", "1"], ["Retries", "1"]]);
+  assert.equal(await page.textContent("#fs-sum"), "agents working 1h 12m · 1 run · 0 off", "the whole run's facts");
+  assert.equal(await page.textContent("#fs-wsum"), "5 moves · 1 agent run · 1 Chief's call", "the window's facts");
+  assert.equal(await page.locator(".fsl[data-lane=agents] .fsbar").count(), 1, "the agent's run isn't a bar");
+  assert.equal(await page.textContent(".fsnoff"), "Nothing off in this window");
   const rows = await page.$$eval(".fslog .fse", es => es.map(e => [e.dataset.kind, e.querySelector(".fss").textContent, e.querySelector(".fsm")?.textContent || "", e.querySelector(".fsdur")?.textContent || ""]));
   assert.deepEqual(rows.map(r => r[0]), ["attempt", "verify", "decided", "agent_done", "dispatch"], "not newest first");
   assert.equal(rows[1][3], "took 4m"); assert.equal(rows[3][3], "took 1h 12m");
@@ -1904,9 +1906,260 @@ test("full send: a selected row shows its log, with times, models and how sure C
   await page.click("#fs-pret");
   assert.deepEqual((await posts(page, "fullsend")).map(m => [m.op, m.name]), [["off", "plan-c"]]);
 });
+// A synthetic replay of a full-send log with five things off (issue 606): back to Conflicts twice, a slow CI run, the wrong agent twice, a flapping test Mac wait
+function swimLog(now){
+  const m = 60, L = [], st = (t, a, b, secs) => L.push({ts: now - t, kind: "stage", step: b.split(" ")[1].split("/")[0], summary: `${a} → ${b}`, secs});
+  L.push({ts: now - 19 * 3600, kind: "full_send", summary: "Handed to Chief (full send)", detail: "driving it to merge with Opus 5.5 · high"});
+  let t = 19 * 3600 - 60;
+  st(t, "(new)", "3.1 ci_green/ci");
+  for (let k = 0; k < 5; k++) {  // five ordinary laps: CI 10m, then Verify with an agent
+    st(t - 10 * m, "3.1 ci_green/ci", "3.4 verified/agent", 600);
+    L.push({ts: now - t + 11 * m, kind: "dispatch", step: "verified", summary: "Dispatched claude for verified", detail: "Prove the change on the test Mac", agent: "claude", model: "claude-opus-5-5", effort: "high"});
+    L.push({ts: now - t + 40 * m, kind: "agent_done", step: "verified", summary: "claude finished verified", agent: "claude", model: "claude-opus-5-5", secs: 29 * m});
+    t -= 170 * m;
+    st(t, "3.4 verified/agent", "3.1 ci_green/ci", 160 * m);
+  }
+  st(280 * m, "3.1 ci_green/ci", "3.3 no_conflicts/agent", 10 * m);
+  L.push({ts: now - 279 * m, kind: "attempt", step: "no_conflicts", summary: "Started conflicts (agy via autorun)"});
+  L.push({ts: now - 265 * m, kind: "agent_done", step: "no_conflicts", summary: "agy finished no_conflicts", agent: "agy", secs: 14 * m});
+  st(221 * m, "3.3 no_conflicts/agent", "3.1 ci_green/ci", 59 * m);
+  st(146 * m, "3.1 ci_green/ci", "3.4 verified/agent", 75 * m);  // the slow one
+  L.push({ts: now - 140 * m, kind: "dispatch", step: "verified", summary: "Dispatched claude for verified", detail: "Prove the change on the test Mac", agent: "claude", model: "claude-opus-5-5", effort: "high"});
+  L.push({ts: now - 120 * m, kind: "agent_done", step: "verified", summary: "claude finished verified", agent: "claude", model: "claude-opus-5-5", secs: 20 * m});
+  L.push({ts: now - 112 * m, kind: "full_send", summary: "Waiting on sibling · hunk conflict with #566 (verifying)"});
+  st(100 * m, "3.4 verified/agent", "3.3 no_conflicts/agent", 50 * m);
+  L.push({ts: now - 99 * m, kind: "dispatch", step: "no_conflicts", summary: "Dispatched claude for no_conflicts", detail: "Rebase Branch (merge conflicts) [codex out of tokens: dispatch with agy]", agent: "claude", model: "claude-opus-5-5", effort: "high"});
+  st(80 * m, "3.3 no_conflicts/agent", "3.1 ci_green/ci", 20 * m);
+  st(72 * m, "3.1 ci_green/ci", "3.4 verified/agent", 8 * m);
+  ["GUI slot busy", "Position 1", "GUI slot busy", "Position 1"].forEach((w, k) => L.push({ts: now - 70 * m + k * 50, kind: "verify", summary: `Waiting for test Mac · ${w}`}));
+  L.push({ts: now - 60 * m, kind: "decided", step: "verified", summary: "Chief answered for you: dispatch again", model: "claude-opus-5-5", prob: 0.82});
+  st(40 * m, "3.4 verified/agent", "3.3 no_conflicts/agent", 32 * m);
+  L.push({ts: now - 39 * m, kind: "dispatch", step: "no_conflicts", summary: "Dispatched claude for no_conflicts", detail: "Rebase Branch (merge conflicts) [codex out of tokens: dispatch with agy]", agent: "claude", model: "claude-opus-5-5", effort: "high"});
+  st(20 * m, "3.3 no_conflicts/agent", "3.1 ci_green/ci", 20 * m);
+  return L.map(e => ({ok: true, sha: "", target: "main", ...e, ts: Math.round(e.ts)})).sort((a, b) => b.ts - a.ts);  // newest first, as ws_state keeps it
+}
+test("full send: the swimlanes put a log on one clock and pin the five things off in it, worst first; repeats fold to one row", async page => {
+  const now = Math.floor(Date.now() / 1000), s = fsSnap(), p = s.pucks[2];
+  Object.assign(p, {steps: ["mr_open", "ci_green", "no_conflicts", "verified", "merge"], step: "ci_green", step_index: 1, full_send_since: now - 19 * 3600, activity: swimLog(now),
+    mr: {iid: 563, ref: "#563", title: "Helpers", web_url: "https://example.invalid/pr/563"}});
+  await resizeTo(page, 1300, 1000);
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  await page.click(".fsrow[data-fs='plan-c']");
+  // the rules alone, on the same log: pure, so a replay says exactly what's off
+  assert.deepEqual(await page.evaluate(() => { const ps = fsPucks(), p = ps.find(x => x.name === "plan-c"), acts = fsAsc(p.activity), now = Date.now() / 1000;
+    return fsOff(acts, fsSpans(acts, now), fsUsual(ps, now), p.steps).map(o => [o.rank, o.lane, o.title]) }), [
+    [1, "agents", "Sent Claude Code, not Antigravity"], [1, "agents", "Sent Claude Code, not Antigravity"], [2, "stage", "Back to Conflicts 2× in 6h"],
+    [3, "ci", "CI pending took 1h 15m, usually 10m"], [4, "ci", "Waiting for test Mac flipped 4 times in 3m"]]);
+  assert.equal(await page.evaluate(() => Object.keys(fsUsual([], Date.now() / 1000)).length), 0, "with too few spans to know, rule 2 says nothing");
+  // structured handoff_from/routed fields (#607): matching agent or alias is clean; mismatch is caught even when detail names the launched agent
+  assert.deepEqual(await page.evaluate(() => {
+    const now = Date.now() / 1000;
+    const mk = extra => [{ts: now - 60, kind: "dispatch", step: "no_conflicts", summary: "Dispatched", detail: "Rebase [codex out of tokens: dispatch with claude]", ...extra}];
+    const check = acts => fsOff(acts, fsSpans(acts, now), {}, []).map(o => [o.title, o.ev]);
+    return {
+      ok: check(mk({agent: "agy", detail: "Rebase [codex out of tokens: dispatch with agy]", handoff_from: "codex", routed: "agy"})),
+      alias: check(mk({agent: "agy", detail: "Rebase [codex out of tokens: dispatch with antigravity]", handoff_from: "codex", routed: "antigravity"})),
+      mismatch: check(mk({agent: "claude", handoff_from: "codex", routed: "agy"})),
+    };
+  }), {
+    ok: [],
+    alias: [],
+    mismatch: [["Sent Claude Code, not Antigravity", "Codex ran out of tokens; routed Antigravity, launched Claude Code"]],
+  });
+  assert.equal(await page.textContent("#fs-sum"), "agents working 2h 59m · 9 runs · 5 off");
+  assert.equal(await page.getAttribute("#fsw-2h", "aria-pressed"), "true", "the window isn't 2h 30m by default");
+  assert.deepEqual(await page.$$eval(".fsoff b", es => es.map(e => e.textContent)), ["Sent Claude Code, not Antigravity", "Sent Claude Code, not Antigravity",
+    "Back to Conflicts 2× in 6h", "CI pending took 1h 15m, usually 10m", "Waiting for test Mac flipped 4 times in 3m"]);
+  assert.match(await page.textContent("#fsoff-3"), /A hold for #566 came first/, "the sibling hold before it isn't named");
+  assert.equal(await page.locator(".fsl[data-lane=agents] .fsbar.open.off").count(), 2, "the wrong agent's runs, with no finish logged, aren't dashed and off");
+  assert.equal(await page.locator("#fsoff-1 button").textContent(), "Open its session");
+  assert.equal(await page.locator("#fsoff-5 button, #fsoff-5 a").count(), 0, "an action that doesn't exist yet");
+  await page.click(".fslanes button[aria-label^='Off 5']");  // a pin focuses its card
+  assert.equal(await page.evaluate(() => document.activeElement.id), "fsoff-5");
+  const rows = await page.$$eval(".fslog .fse", es => es.map(e => e.querySelector(".fss").textContent));
+  assert.ok(rows.includes("5Waiting for test Mac ×4"), "four rows for one wait, or no pin on it: " + rows.join(" | "));
+  assert.equal(await page.textContent(".fse:has-text('Waiting for test Mac ×4') .fsd"), "GUI slot busy ⇄ Position 1 ⇄ GUI slot busy ⇄ Position 1");
+  assert.equal(rows.length, 16 - 3, "the list doesn't follow the window (16 moves, the wait's four as one)");
+  assert.match(await page.textContent("#fs-wsum"), /^16 moves · /);
+  await page.focus("#fsw-30m"); await page.keyboard.press("Enter");
+  assert.equal(await page.getAttribute("#fsw-30m", "aria-pressed"), "true");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "fsw-30m", "Enter on a window dropped the keys");
+  assert.equal(await page.textContent("#fs-wsum"), "1 move · 0 agent runs · 0 Chief's calls");
+  assert.equal(await page.textContent(".fsnoff"), "Nothing off in this window");
+  await page.click("#fsw-all");
+  assert.equal(await page.locator(".fslog .fse").count(), p.activity.length - 3, "All doesn't show every move (the wait folded to one)");
+  await page.evaluate(() => { ui.fsWin = null });
+  const old = structuredClone(s); old.pucks[2].activity = swimLog(now - 4 * 3600); old.pucks[2].sig += "o";  // nothing in the last 2h 30m: the unpicked window opens on All
+  await page.evaluate(s => mc.update({...s, ts: 7}), old);
+  assert.equal(await page.getAttribute("#fsw-all", "aria-pressed"), "true", "an empty default window says nothing's off while the strip counts some");
+  // Real-click check on structured handoff_from/routed fields (#607): matching handoff stays clean; fallback mismatch renders Off 1 card
+  const s607 = fsSnap();
+  Object.assign(s607.pucks[0], {full_send: true, full_send_since: now - 3600, activity: [
+    {ts: now - 60, kind: "dispatch", step: "no_conflicts", summary: "Dispatched agy for no_conflicts",
+      detail: "Rebase Branch [codex out of tokens: dispatch with agy]", agent: "agy", handoff_from: "codex", routed: "agy", ok: true},
+  ]});
+  Object.assign(s607.pucks[1], {full_send: true, full_send_since: now - 3600, activity: [
+    {ts: now - 60, kind: "dispatch", step: "no_conflicts", summary: "Dispatched claude for no_conflicts",
+      detail: "Rebase Branch [codex out of tokens: dispatch with claude]", agent: "claude", model: "claude-opus-5-5", effort: "medium",
+      handoff_from: "codex", routed: "agy", ok: true},
+  ]});
+  await page.evaluate(s => { ui.fsWin = null; mc.update({...s, ts: 8}) }, s607);
+  await page.click(".fsrow[data-fs='plan-a']");
+  assert.equal(await page.textContent(".fsnoff"), "Nothing off in this window");
+  assert.match(await page.textContent(".fslog .fse .fsd"), /dispatch with agy/);
+  await page.click(".fsrow[data-fs='plan-b']");
+  assert.equal(await page.textContent("#fsoff-1 b"), "Sent Claude Code, not Antigravity");
+  assert.match(await page.textContent("#fsoff-1"), /Codex ran out of tokens; routed Antigravity, launched Claude Code/);
+  await page.click(".fslanes button[aria-label^='Off 1']");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "fsoff-1");
+  assert.deepEqual(page._errs, []);
+});
+test("full send: with no workspace picked, every workspace is a lane on one clock, who waits on you leads, and what's off is numbered across them (issue 616)", async page => {
+  const now = Math.floor(Date.now() / 1000), s = fsSnap(), p = s.pucks[2], q = "Push the local branch, or reset it to the MR?";
+  Object.assign(p, {steps: ["mr_open", "ci_green", "no_conflicts", "verified", "merge"], step: "ci_green", step_index: 1, full_send_since: now - 19 * 3600, activity: swimLog(now),
+    mr: {iid: 563, ref: "#563", title: "Helpers", web_url: "https://example.invalid/pr/563"}});
+  s.pucks.push({...puck("plan-d", "Delta", "needs"), full_send: true, full_send_since: now - 3600, sig: "plan-d",
+    agent: {...p.agent, state: "waiting", since: (now - 12 * 60) * 1000, last: "", asking: {agent: "claude", kind: "question", text: q, cmd: ""}}, activity: [{ts: now - 600, kind: "stage", summary: "(new) → 3.1 ci_green/ci", step: "ci_green"}]});
+  s.pucks.push({...puck("plan-e", "Epsilon", "working"), state: "needs", why: "Chief pinged you about the release note", full_send: true, full_send_since: now - 3600, sig: "plan-e", activity: []}); s.pucks.at(-1).agent = {...s.pucks.at(-1).agent, state: "idle"};  // needs you with no agent asking: as the rows above count it
+  p.agent = {...p.agent, state: "working", type: "claude", since: (now - 300) * 1000};
+  await resizeTo(page, 1300, 1000);
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  assert.match(await page.textContent(".fsfask"), /plan-d is waiting on you: Push the local branch/, "the banner doesn't say who waits and on what");
+  assert.equal(await page.textContent(".fsfask .fsfwait"), "waited 12m", "the banner doesn't say how long it waited");
+  assert.deepEqual(await page.$$eval(".fsfleet .fsfh", es => es.map(e => e.textContent)), ["Needs you", "Off"]);
+  assert.deepEqual(await page.$$eval(".fsfl[data-fs]", es => es.map(e => e.dataset.fs)), ["plan-d", "plan-e", "plan-c"], "who waits on you doesn't lead");
+  assert.equal(await page.textContent(".fsfl[data-fs='plan-d'] .fsfnow"), "Asked you 12m ago");
+  assert.equal(await page.textContent(".fsfl[data-fs='plan-e'] .fsfnow"), "Asked you");
+  assert.equal(await page.textContent(".fsfl[data-fs='plan-c'] .fsfnow"), "Claude Code · 5m", "Now doesn't say who works on it and for how long");
+  assert.match(await page.textContent(".fsfask"), / · \+1 more waiting/);
+  assert.match(await page.textContent("#fs-fsum"), /^2 need you · 5 off in 1 workspace · 1 agent working · 0 waiting for the test Mac · \d+ moves in 6h$/);
+  assert.equal(await page.getAttribute("#fsfw-6h", "aria-pressed"), "true", "the window isn't 6h by default");
+  assert.deepEqual(await page.$$eval(".fsoff b", es => es.map(e => e.textContent)), ["Sent Claude Code, not Antigravity", "Sent Claude Code, not Antigravity",
+    "Back to Conflicts 2× in 6h", "CI pending took 1h 15m, usually 10m", "Waiting for test Mac flipped 4 times in 3m"], "the fleet's cards aren't the workspace's own, worst first");
+  assert.match(await page.textContent("#fsoff-1"), /plan-c · /, "a card doesn't name its workspace");
+  assert.deepEqual((await page.$$eval(".fsfl[data-fs='plan-c'] .fspin", es => es.map(e => +e.textContent))).sort(), [1, 2, 3, 4, 5], "a card has no pin in its lane");
+  assert.equal(await page.$$eval(".fsfl[data-fs='plan-c'] .fspin", es => { const rs = es.map(e => e.getBoundingClientRect());
+    return rs.filter((a, i) => rs.some((b, j) => j > i && a.left < b.right - 1 && b.left < a.right - 1)).length }), 0, "two pins lie on each other");
+  assert.equal(await page.locator(".fsfl[data-fs='plan-c'] .fslt > .fspin").count(), 0, "a pin floats over the bars instead of riding in one");
+  await page.click("#fsfw-1h");
+  assert.equal(await page.getAttribute("#fsfw-1h", "aria-pressed"), "true");
+  assert.match(await page.textContent("#fs-fsum"), / · 2 off in 1 workspace · .* in 1h$/, "the window doesn't narrow what's off");
+  await page.click("#fsfw-6h");
+  await page.click("#fsoff-1 button");
+  assert.equal(await page.textContent(".fslog h3"), "plan-c", "a card doesn't open its workspace");
+  await page.click("#fs-close");
+  await page.click(".fsfl[data-fs='plan-c'] .fslt");  // the lane itself, not only the name
+  assert.equal(await page.textContent(".fslog h3"), "plan-c");
+  await page.click("#fs-close");
+  await page.focus(".fsfl[data-fs='plan-d'] .fsfn"); await page.keyboard.press("Enter");
+  assert.equal(await page.textContent(".fslog h3"), "plan-d", "Enter on a lane didn't open it");
+  await page.click("#fs-close");
+  await page.click("#fsf-more");
+  assert.equal(await page.evaluate(() => ui.fsSel), "plan-e", "+N more waiting link didn't select the next waiting workspace");
+  await page.click("#fs-close");
+  await page.click("#fsf-answer");  // issue 616: Answer… opens the answer sheet (same box as the workspace log) and hides the banner while open
+  assert.equal(await page.evaluate(() => ui.answering), "plan-d", "Answer… didn't open the answer sheet for the longest-waiting ask");
+  assert.equal(await page.locator(".fsfask").count(), 0, "the banner stayed visible while the answer box is open");
+  assert.match(await page.textContent(".sheet .abox"), /Push the local branch/, "Answer… didn't open the same answer box");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator(".fsfask").count(), 1, "closing the answer sheet didn't bring the banner back");
+  assert.deepEqual(page._errs, []);
+});
+test("full send: fleet cap, longest-waiting banner + wait time, slow running steps, card scroll-to-card, and fleet scroll on return (issue 616)", async page => {
+  const now = Math.floor(Date.now() / 1000), s = fsSnap(), p = s.pucks[2];
+  s.max_concurrent_agents = 4;
+  Object.assign(p, {steps: ["mr_open", "ci_green", "no_conflicts", "verified", "merge"], step: "ci_green", step_index: 1, full_send_since: now - 19 * 3600, activity: swimLog(now),
+    mr: {iid: 563, ref: "#563", title: "Helpers", web_url: "https://example.invalid/pr/563"}});
+  p.agent = {...p.agent, state: "working", type: "claude", since: (now - 300) * 1000};
+  // Three waiting workspaces: a crash (lower rank, with stale old 'ask the user' before later work), a recent ask (10m), and an older ask (42m) added last (with open ci_green/ci >2h: must NOT double-flag as slow while asking)
+  s.pucks.push({...puck("crash-z", "Crashed", "idle"), state: "crashed", full_send: true, full_send_since: now - 7200, sig: "crash-z",
+    activity: [{ts: now - 5400, kind: "stage", summary: "(new) → 3.1 ci_green/me", step: "ci_green"}, {ts: now - 12 * 3600, kind: "decided", summary: "Chief answered: ask the user"}]});
+  s.pucks.push({...puck("ask-short", "Short wait", "needs"), full_send: true, full_send_since: now - 3600, sig: "ask-short",
+    agent: {...p.agent, state: "waiting", since: (now - 600) * 1000, asking: {agent: "claude", kind: "question", text: "Keep the flag?", cmd: ""}}, activity: []});
+  s.pucks.push({...puck("ask-long", "Long wait", "needs"), full_send: true, full_send_since: now - 3600, sig: "ask-long",
+    agent: {...p.agent, state: "waiting", since: (now - 42 * 60) * 1000, asking: {agent: "claude", kind: "question", text: "Rebase onto main?", cmd: ""}},
+    activity: [{ts: now - 160 * 60, kind: "stage", summary: "3.0 mr_open/agent → 3.1 ci_green/ci", step: "ci_green"}]});
+  // Slow running (open) CI step (2h 40m > 5x 10m median and +1h over) MUST flag; an open step waiting on `me` for 2h 40m MUST NOT flag; a merged workspace MUST NOT flag
+  s.pucks.push({...puck("slow-run", "Slow CI", "working"), full_send: true, full_send_since: now - 4 * 3600, sig: "slow-run", step: "ci_green",
+    agent: {...p.agent, state: "idle"}, activity: [{ts: now - 160 * 60, kind: "stage", summary: "3.0 mr_open/agent → 3.1 ci_green/ci", step: "ci_green"}]});
+  s.pucks.push({...puck("wait-me", "Wait on me", "working"), full_send: true, full_send_since: now - 4 * 3600, sig: "wait-me", step: "ci_green",
+    agent: {...p.agent, state: "idle"}, activity: [{ts: now - 160 * 60, kind: "stage", summary: "3.0 mr_open/agent → 3.1 ci_green/me", step: "ci_green"}]});
+  s.pucks.push({...puck("done-late", "Merged", "done"), state: "done", full_send: true, full_send_since: now - 4 * 3600, sig: "done-late", step: "merge",
+    agent: {...p.agent, state: "idle"}, activity: [{ts: now - 10 * 60, kind: "merge", summary: "Merged #99"}, {ts: now - 160 * 60, kind: "stage", summary: "3.0 mr_open/agent → 3.9 merge/greenlight", step: "merge"}]});
+  // Extra workspaces so the fleet panel overflows and scrolls
+  for (let k = 0; k < 10; k++) s.pucks.push({...puck("extra-" + k, "Extra " + k, "working"), full_send: true, full_send_since: now - 3600, sig: "extra-" + k,
+    agent: {...p.agent, state: "idle"}, activity: [{ts: now - 600, kind: "stage", summary: "(new) → 3.1 ci_green/ci", step: "ci_green"}]});
+  await resizeTo(page, 1300, 620);
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  // 1. Agent cap in summary line
+  assert.match(await page.textContent("#fs-fsum"), / · 1 of 4 agents working · /, "max_concurrent_agents cap missing from summary line");
+  assert.equal(await page.locator("#fs-fover").count(), 0, "under the cap reads as over it");
+  await page.evaluate(s => { mc.update({...s, max_concurrent_agents: 0}) }, s);  // two hosts or a manual start can run past the cap: the line says so, in the needs colour
+  assert.match(await page.textContent("#fs-fsum"), / · 1 of 0 agents working · /);
+  const over = await page.$eval("#fs-fover", e => ({t: e.textContent, title: e.title, c: getComputedStyle(e).color, base: getComputedStyle(e.parentElement).color}));
+  assert.deepEqual([over.t, over.title], ["1 of 0 agents working", "1 over the cap of 0: a second host or a manual start runs past it"]);
+  assert.notEqual(over.c, over.base, "over the cap isn't styled apart from the line");
+  await page.evaluate(s => { mc.update(s) }, s);
+  // 2. Longest-waiting ask leads banner (ahead of crash and shorter wait), with wait time in needs foreground
+  assert.match(await page.textContent(".fsfask"), /ask-long is waiting on you: Rebase onto main\?/, "longest-waiting ask didn't lead banner");
+  assert.equal(await page.textContent(".fsfask .fsfwait"), "waited 42m", "banner wait time missing");
+  assert.equal(await page.textContent("#fsf-more"), "+2 more waiting");
+  assert.equal(await page.textContent(".fsfl[data-fs='ask-long'] .fsfnow"), "Asked you 42m ago");
+  assert.equal(await page.textContent(".fsfl[data-fs='ask-short'] .fsfnow"), "Asked you 10m ago");
+  assert.equal(await page.textContent(".fsfl[data-fs='crash-z'] .fsfnow"), "Asked you 1h 30m ago", "stale decided/ask before stage move must not override current wait");
+  assert.equal(await page.locator(".fsfl[data-fs='ask-long'] .fspin").count(), 0, "asking workspace must not double-flag open step as slow");
+  assert.deepEqual((await page.$$eval(".fsfl[data-fs]", es => es.map(e => e.dataset.fs))).slice(0, 3), ["ask-long", "ask-short", "crash-z"], "Needs you group order wrong");
+  // 3. Slow running step flags `slow-run` under Off, while `wait-me` stays in Moving and `done-late` stays in Done
+  const offTitles = await page.$$eval(".fsoff b", es => es.map(e => e.textContent));
+  assert.ok(offTitles.some(t => /^CI pending taking 2h 40m, usually 10m$/.test(t)), "slow running step not flagged: " + offTitles.join("; "));
+  const slowCardText = await page.$$eval(".fsoff", es => es.map(e => e.textContent).find(t => t.includes("slow-run")));
+  assert.ok(slowCardText && /Since /.test(slowCardText), "slow running step card missing 'Since ...' evidence");
+  assert.equal(await page.locator(".fsfl[data-fs='wait-me'] .fspin").count(), 0, "open step waiting on me must not flag as slow");
+  assert.equal(await page.locator(".fsfl[data-fs='done-late'] .fspin").count(), 0, "merged workspace must not flag as slow");
+  // 4. Fleet scroll kept on return (both #fs-close and Escape), AND card click scrolls to its matching card (widening window if needed)
+  // Also add an older off hit (4h ago, outside workspace's 2h 30m default window) to verify window widening + >6 cards "+N more" link
+  s.pucks.push({...puck("old-off", "Older off", "working"), full_send: true, full_send_since: now - 6 * 3600, sig: "old-off", step: "ci_green",
+    agent: {...p.agent, state: "idle"}, activity: [
+      {ts: now - 4 * 3600, kind: "dispatch", step: "no_conflicts", agent: "claude", summary: "Dispatched claude", detail: "[codex out of tokens: dispatch with agy]"},
+      {ts: now - 5 * 3600, kind: "stage", summary: "(new) → 1.0 mr_open/agent", step: "mr_open"},
+      {ts: now - 10 * 60, kind: "decided", summary: "Kept watching MR"}]});  // recent move keeps workspace default at 2h 30m unless widened
+  await page.evaluate(s => mc.update({...s, ts: s.ts + 1}), s);
+  assert.match(await page.textContent("#fsf-more-off"), /^\+1 more$/, "7th off card didn't render +1 more link");
+  // Click the 4h-old off card on `old-off` (outside workspace's 2h 30m default window): must widen window to 6h and focus the card
+  const oldOffId = await page.$$eval(".fsoff", es => es.find(e => e.textContent.includes("old-off"))?.id);
+  assert.ok(oldOffId, "couldn't find 4h-old off card");
+  await page.locator("#" + oldOffId).scrollIntoViewIfNeeded();
+  const cardScroll = await page.$eval("#fslog-b", e => e.scrollTop);
+  assert.ok(cardScroll > 50, "fleet panel didn't scroll to the off cards");
+  await page.click("#" + oldOffId);  // clicking the card itself, not just its button
+  assert.equal(await page.textContent(".fslog h3"), "old-off");
+  assert.equal(await page.getAttribute("#fsw-6h", "aria-pressed"), "true", "clicking a 4h-old card didn't widen workspace window to 6h");
+  assert.match(await page.evaluate(() => document.activeElement?.textContent || ""), /Sent Claude Code, not Antigravity/, "card click didn't focus and scroll to the same card");
+  await page.click("#fsf-agents");  // change workspace filter before closing: fleet scroll must still come back
+  await page.click("#fs-close");
+  assert.equal(await page.textContent(".fslog h3"), "Chief's moves");
+  assert.equal(await page.$eval("#fslog-b", e => e.scrollTop), cardScroll, "closing workspace lanes didn't return to the same fleet scroll");
+  // Opening another workspace after an old card click must keep its normal 2h default, not inherit 6h
+  await page.click(".fsrow[data-fs='plan-c']");
+  assert.equal(await page.getAttribute("#fsw-2h", "aria-pressed"), "true", "card-click window widening leaked into subsequent workspace");
+  await page.click("#fs-close");
+  assert.equal(await page.$eval("#fslog-b", e => e.scrollTop), cardScroll, "fleet scroll lost after opening another workspace");
+  // Clicking "+1 more" opens the hidden 7th card's workspace and focuses its card, and Escape returns to the same fleet scroll
+  await page.locator("#fsf-more-off").scrollIntoViewIfNeeded();
+  const moreScroll = await page.$eval("#fslog-b", e => e.scrollTop);
+  await page.click("#fsf-more-off");
+  assert.equal(await page.textContent(".fslog h3"), "plan-c", "+1 more didn't open the first hidden card's workspace");
+  assert.match(await page.evaluate(() => document.activeElement?.textContent || ""), /Waiting for test Mac flipped/, "+1 more didn't scroll to the hidden card");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.textContent(".fslog h3"), "Chief's moves");
+  assert.equal(await page.$eval("#fslog-b", e => e.scrollTop), moreScroll, "Escape didn't return to the same fleet scroll");
+  assert.deepEqual(page._errs, []);
+});
 test("full send: Chief's moves sit in a panel along the bottom that folds to its header bar, kept across a refresh and a reload", async page => {
   const now = Math.floor(Date.now() / 1000), s = fsSnap();
   s.pucks[2].activity = Array.from({length: 12}, (_, k) => ({ts: now - 60 * k, kind: "decided", summary: `Move ${k}`}));
+  for (let k = 0; k < 12; k++) s.pucks.push({...puck("lane-" + k, "Lane " + k, "working"), full_send: true, full_send_since: now - 3600, sig: "lane-" + k,
+    activity: [{ts: now - 60 * k, kind: "decided", summary: `Move ${k}`}]});  // a lane each: the fleet lanes run past the panel, so it scrolls
   // A pending resize can replace the toggle between mouse down and mouse up in WebKit.
   await resizeTo(page, 1300, 560);
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
@@ -1996,6 +2249,8 @@ test("full send: Chief's moves sit in a panel along the bottom that folds to its
 test("full send: the log's top edge drags to resize it, by pointer and keys, bounded, kept across a refresh mid-drag, a fold and a reload", async page => {
   const now = Math.floor(Date.now() / 1000), s = fsSnap();
   s.pucks[2].activity = Array.from({length: 12}, (_, k) => ({ts: now - 60 * k, kind: "decided", summary: `Move ${k}`}));
+  for (let k = 0; k < 12; k++) s.pucks.push({...puck("lane-" + k, "Lane " + k, "working"), full_send: true, full_send_since: now - 3600, sig: "lane-" + k,
+    activity: [{ts: now - 60 * k, kind: "decided", summary: `Move ${k}`}]});  // a lane each: the fleet lanes run past the panel, so it scrolls
   await page.setViewportSize({width: 1300, height: 900});
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
   const geo = (pg = page) => pg.evaluate(() => { const r = q => document.querySelector(q).getBoundingClientRect();
@@ -2477,7 +2732,7 @@ test("full send: a row folded away (or its button) keeps the keys on its group's
   await page.keyboard.press("Enter");  // the keys still work from there
   assert.equal(await page.getAttribute("#fsgt-needs", "aria-expanded"), "true");
   await page.click("#fsgt-needs");  // shut again; pick the row from Chief's moves
-  await page.focus(".fse .fswsl"); await page.keyboard.press("Enter");
+  await page.focus(".fsfl[data-fs='box-ci'] .fsfn"); await page.keyboard.press("Enter");
   assert.equal(await page.textContent(".fslog h3"), "box-ci");
   assert.equal(await page.getAttribute("#fsgt-needs", "aria-expanded"), "true", "the picked row stayed folded away");
   assert.equal(await page.evaluate(() => document.activeElement.dataset.fs), "box-ci");
@@ -2797,6 +3052,11 @@ test("full send: an agent at a trust prompt reads Answer, and its question's one
   assert.deepEqual([await page.evaluate(() => [ui.page, ui.answering]), (await posts(page, "basement")).length], [[null, null], 2]);
   assert.equal((await posts(page, "answer")).length, 0);
 });
+// the reply to the card's latest write (Swift's mc.fsWrote, with that write's seq unless one is given)
+const fsWrote = async (page, name, r) => {
+  const a = (await posts(page, "ask")).filter(m => m.name === name && m.write).pop();
+  await page.evaluate(r => mc.fsWrote(r), {name, seq: a.seq, ...r});
+};
 test("full send: a row that needs you with no question open asks for one, waits for it, then shows it in the same window", async page => {
   const s = fsSnap();
   Object.assign(s.pucks[2], {state: "raised", why: "your move", action: "waiting on your answer: a dispatch didn't move it", agent: {...s.pucks[2].agent, state: "done", asking: null}});
@@ -2806,8 +3066,13 @@ test("full send: a row that needs you with no question open asks for one, waits 
   assert.deepEqual([await page.evaluate(() => [ui.page, ui.answering])], [[null, "plan-c"]]);
   const asks = async () => (await posts(page, "ask")).filter(m => m.name === "plan-c");
   assert.equal((await asks()).length, 1, "it didn't ask for the question to be written");
+  assert.equal((await asks())[0].write, true, "it asked for the agent's question, not for one to be written");
   assert.match(await page.textContent(".sheet .abox"), /waiting on your answer: a dispatch didn't move it.*Writing the question/s);
-  await page.evaluate(() => mc.asked({name: "plan-c", kind: "written"}));
+  await page.evaluate(() => mc.asked({name: "plan-c", kind: "prompt", question: "Rebased locally. Push it?", options: []}));  // a finished agent's last words (issue 605)
+  assert.match(await page.textContent(".sheet .abox"), /Writing the question/, "another ask's reply, nothing written, read as Written");
+  await fsWrote(page, "plan-c", {kind: "written", seq: -1});
+  assert.match(await page.textContent(".sheet .abox"), /Writing the question/, "an older write's late reply settled this one");
+  await fsWrote(page, "plan-c", {kind: "written"});
   assert.match(await page.textContent(".sheet .abox"), /Written: it shows here in a moment/);
   await page.evaluate(s => mc.update({...s, ts: 2}), s);
   assert.equal((await asks()).length, 1, "a refresh asked again");
@@ -2818,15 +3083,60 @@ test("full send: a row that needs you with no question open asks for one, waits 
   await page.click("#fsans-plan-c");
   assert.equal((await asks()).length, 2, "Answer again on the same state didn't ask for the question again");
   assert.match(await page.textContent(".sheet .abox"), /Writing the question/);
-  await page.evaluate(() => mc.asked({name: "plan-c", kind: "written"}));
+  await fsWrote(page, "plan-c", {kind: "written"});
   await page.keyboard.press("Escape");
   await page.evaluate(s => { s.pucks[2].step = "verified"; mc.update(s) }, s);
   await page.click("#fsans-plan-c");
-  await page.evaluate(() => mc.asked({name: "plan-c", error: "the model didn't answer"}));
+  await fsWrote(page, "plan-c", {error: "the model didn't answer"});
   assert.match(await page.textContent(".sheet .abox"), /couldn't be written: the model didn't answer\. Jump to its terminal/);
   await page.keyboard.press("Escape");
   await page.click("#fsans-plan-c");
   assert.equal((await asks()).length, 4, "an error stuck: Answer again didn't retry");
+  assert.deepEqual(page._errs || [], []);
+});
+test("full send: a written question that never shows, or a write that never answers, falls back to the terminal (issue 605)", async page => {
+  await page.clock.install();
+  const s = fsSnap();
+  Object.assign(s.pucks[2], {state: "raised", why: "your move", action: "agent is waiting on you · Local and remote histories have diverged", agent: {...s.pucks[2].agent, state: "done", asking: null}});
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  await page.click("#fsans-plan-c");
+  await fsWrote(page, "plan-c", {kind: "written"});
+  await page.clock.fastForward(45000 - 1000);
+  assert.match(await page.textContent(".sheet .abox"), /Written: it shows here in a moment/, "gave up before the question had time to come");
+  await page.clock.fastForward(2000);
+  const box = await page.textContent(".sheet .abox");
+  assert.match(box, /The question hasn't shown up here\. Jump to its terminal to see what it needs\./);
+  assert.doesNotMatch(box, /Written: it shows here/);
+  assert.equal(await page.locator(".sheet .abox .spin").count(), 0, "a spinner with nothing to wait for");
+  await page.evaluate(() => mc.bell(1, false, [{id: "w9", text: "plan-c: Push the rebased branch?", options: ["Push it", "Leave it"], ws: ["plan-c"], ts: 1}]));
+  const late = await page.textContent(".sheet");
+  assert.match(late, /plan-c: Push the rebased branch\?/, "a late question didn't replace the fallback");
+  assert.doesNotMatch(late, /hasn't shown up/);
+  const n = (await posts(page, "ask")).length;
+  await page.evaluate(() => mc.bell(0, false, []));  // dismissed or answered elsewhere, the sheet still open: a new question is written
+  assert.match(await page.textContent(".sheet .abox"), /Writing the question/, "a stale fallback stood in for a new question");
+  assert.equal((await posts(page, "ask")).length, n + 1);
+  await fsWrote(page, "plan-c", {kind: "written"});
+  await page.keyboard.press("Escape");
+  await page.evaluate(s => { s.pucks[2].step = "verified"; mc.update({...s, ts: 2}) }, s);
+  await page.click("#fsans-plan-c");  // no reply at all (an older backend, a dropped ssh): the writing spinner gives up too
+  await page.clock.fastForward(120000 + 1000);
+  assert.match(await page.textContent(".sheet .abox"), /The question hasn't shown up here\. Jump to its terminal/);
+  await fsWrote(page, "plan-c", {kind: "written"});  // a reply after the deadline doesn't bring the spinner back
+  assert.equal(await page.locator(".sheet .abox .spin").count(), 0);
+  await page.keyboard.press("Escape");
+  await page.click("#fsans-plan-c");  // an older backend ignores --write: the agent's prompt is no question written
+  assert.match(await page.textContent(".sheet .abox"), /Writing the question/, "Answer again after the deadline didn't ask again");
+  await fsWrote(page, "plan-c", {kind: "prompt", question: "Rebased locally. Push it?", options: []});
+  assert.match(await page.textContent(".sheet .abox"), /couldn't be written: nothing was written\. Jump to its terminal/);
+  await page.keyboard.press("Escape");
+  await page.evaluate(s => { s.pucks[0].agent = {...s.pucks[0].agent, state: "waiting", last: "Which units?"}; mc.update({...s, ts: 9}) }, s);
+  await page.click("#fsans-plan-c");
+  await fsWrote(page, "plan-c", {kind: "written"});
+  assert.equal(await page.evaluate(() => !!ui.fsWrite["plan-c"]?.timer), true);
+  await page.focus("#ahead");
+  await page.keyboard.press("j");  // on to the next agent waiting: the card it leaves is settled, so it goes, with no timer left behind
+  assert.deepEqual(await page.evaluate(() => [ui.answering, ui.fsWrite["plan-c"] === undefined]), ["plan-a", true]);
   assert.deepEqual(page._errs || [], []);
 });
 test("full send: a reply being sent or a chat keeps its own box once its agent stops waiting; nothing is written over it", async page => {
@@ -2883,21 +3193,29 @@ test("full send: a failed return puts the row back", async page => {
 test("full send: a full kept log says its tiles count only it; Esc clears the selection before a hidden Overview drill", async page => {
   const s = fsSnap(), now = Math.floor(Date.now() / 1000);
   s.pucks.push(...["s-1", "s-2", "s-3"].map(n => puck(n, n, "working")));
-  s.pucks[2].activity = Array.from({length: 100}, (_, k) => ({ts: now - k * 60, kind: "dispatch", summary: "run " + k}));
+  s.pucks[2].activity = Array.from({length: 500}, (_, k) => ({ts: now - k * 20, kind: "dispatch", summary: "run " + k}));  // issue 616: FS_KEPT raised from 100 to 500
   await page.evaluate(s => mc.update(s), s);
   await page.click("#main .fan .hub");  // into the stack (or open it: then drill in as its breadcrumb would)
   if (!(await page.evaluate(() => ui.drill))) await page.evaluate(() => drill(stackUp(shown()).find(p => p.members).name));
   const d = await page.evaluate(() => ui.drill);
   assert.ok(d, "no drill to keep");
   await page.click("#bar .seg button[data-view=fullsend]");
+  assert.equal(await page.locator(".fsfl[data-fs='plan-c'] .fsbar.cut").count(), 1, "a fleet row cut short at 500 moves has no dashed start");
   await page.click(".fsrow[data-fs='plan-c']");
-  assert.equal(await page.textContent(".fskept"), "From the last 100 moves");
-  assert.equal(await page.textContent(".fstile:has-text('Agent runs') .v"), "100");
+  assert.equal(await page.textContent(".fskept"), "From the last 500 moves");
+  assert.match(await page.textContent("#fs-sum"), / · 500 runs · /);
+  assert.match(await page.textContent(".fswh b"), /in the last 500 moves$/, "a full kept log says where the strip starts");
   await page.keyboard.press("Escape");
   assert.equal(await page.evaluate(() => ui.fsSel), null, "Esc went to the hidden drill");
   assert.equal(await page.evaluate(() => ui.drill), d);
-  s.pucks[2].activity = s.pucks[2].activity.slice(0, 40);
+  s.pucks[2].activity = s.pucks[2].activity.slice(0, 150);  // past old 100-move cap: still not truncated
   await page.evaluate(s => mc.update({...s, ts: 5}), s);
+  assert.equal(await page.locator(".fsfl[data-fs='plan-c'] .fsbar.cut").count(), 0, "150 moves is under the 500-move cap");
+  await page.click(".fsrow[data-fs='plan-c']");
+  assert.equal(await page.locator(".fskept").count(), 0, "a 150-move log isn't truncated");
+  await page.keyboard.press("Escape");
+  s.pucks[2].activity = s.pucks[2].activity.slice(0, 40);
+  await page.evaluate(s => mc.update({...s, ts: 6}), s);
   await page.click(".fsrow[data-fs='plan-c']");
   assert.equal(await page.locator(".fskept").count(), 0, "a short log isn't a total");
 });

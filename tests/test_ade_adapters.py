@@ -234,8 +234,9 @@ def test_basement_launch_timeout_checks_exact_session_and_workspace(tmp_path, mo
     # Use the real harness arguments and a generated path. No user brief or live session is needed.
     brief = f"Recover the interrupted job in {tmp_path}"
 
-    def spawn(s, path, agent, argv, *, extra_env):
+    def spawn(s, path, agent, argv, *, extra_env, unset_env):
         assert extra_env == expected_env
+        assert unset_env == [], "only a login at the CLI's own default directory unsets its variable"
         starts.append(s)
         assert argv[-1] == brief
         if receipt != "pane_timeout":

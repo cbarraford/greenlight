@@ -390,7 +390,29 @@ final class Core: ObservableObject {
     var activeDesignFallbacks: [ModelFallback] { activeFallbacks(for: .design, saved: designFallbacks, primary: designModel) }
     var activeNextFallbacks: [ModelFallback] { activeFallbacks(for: .next, saved: nextFallbacks, primary: nextModel) }
     var activeTermNameFallbacks: [ModelFallback] { activeFallbacks(for: .termName, saved: termNameFallbacks, primary: termNameModel) }
-    /// Providers currently flagged at 100% in usage.py's snapshot or cooling down after a local limit error (for claudeP).
+    enum DesktopHelper { case look, status, tabName }
+
+    /// Window styling follows chat, status follows next-step suggestions. Only the three
+    /// writer CLIs have a local invocation. Never reinterpret another provider as Claude.
+    func helperChain(_ helper: DesktopHelper) -> [ModelFallback] {
+        let primary: String, effort: String, backups: [ModelFallback]
+        switch helper {
+        case .look: (primary, effort, backups) = (model, self.effort, activeChatFallbacks)
+        case .status: (primary, effort, backups) = (nextModel, nextEffort, activeNextFallbacks)
+        case .tabName: (primary, effort, backups) = (termNameModel, termNameEffort, activeTermNameFallbacks)
+        }
+        let first = ModelFallback(harness: harnessOf(primary), model: primary, effort: effort)
+        var seen = Set<String>()
+        return ([first] + backups).compactMap { pick in
+            let h = harnessOf(pick.model)
+            let id = routeModel(pick.model).id ?? (h == "claude" ? "claude-haiku-5-5" : nil)
+            guard writerHarnesses.contains(h), seen.insert("\(h):\(id ?? "")").inserted,
+                  !isLocallyCapped(h, model: id) else { return nil }
+            return ModelFallback(harness: h, model: pick.model, effort: pick.effort.isEmpty ? effort : pick.effort)
+        }
+    }
+
+    /// Providers currently flagged at 100% in usage.py's snapshot or cooling down after a local limit error (for desktop helpers).
     @Published var usageSnapshot: [[String: Any]]?
     var localLimitUntil = [String: Date]()
     func updateUsageCaps(_ usage: [[String: Any]]?) { usageSnapshot = usage }
@@ -406,7 +428,12 @@ final class Core: ObservableObject {
     func isLocallyCapped(_ harness: String, model: String? = nil, now: Date = Date()) -> Bool {
         if let until = localLimitUntil[harness], until > now { return true }
         if let model, let until = localLimitUntil["\(harness):\(model)"], until > now { return true }
-        return cappedHarnessesFromUsage(usageSnapshot, now: now.timeIntervalSince1970).contains(harness)
+        // agy's `pools` (usage.view) carry each pool's family, so a known model's caps are read per model, as harness_limits
+        // does; the harness-wide check covers a model-less pick, other harnesses and older backends
+        let t = now.timeIntervalSince1970
+        let pooled = model != nil && (usageSnapshot?.contains { $0["id"] as? String == harness && $0["pools"] != nil } ?? false)
+        return (!pooled && cappedHarnessesFromUsage(usageSnapshot, now: t).contains(harness))
+            || usageCapsModel(usageSnapshot, harness: harness, model: model, now: t)
     }
     func recordLocalLimit(_ harness: String, model: String? = nil, now: Date = Date()) {
         localLimitUntil = localLimitUntil.filter { $0.value > now }

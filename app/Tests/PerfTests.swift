@@ -97,6 +97,29 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
                 && (restored?["usage"] as? [[String: Int]])?.first?["pct"] == 19
                 && (restored?["trees"] as? [[String: Any]])?.first?["path"] as? String == "/w/a")
 
+        // max_concurrent_agents survives mergeSnapshots and updates/clears across DashStreamState delta frames
+        var capStream = DashStreamState()
+        _ = capStream.apply(["kind": "full", "seq": 1, "rev": "c1", "ts": 100.0, "pucks": [], "max_concurrent_agents": 4])
+        let capFull = (capStream.lastSnap?["max_concurrent_agents"] as? Int) == 4
+        _ = capStream.apply(["kind": "delta", "seq": 2, "base_seq": 1, "rev": "c2", "ts": 105.0, "max_concurrent_agents": 6])
+        let capUpdated = (capStream.lastSnap?["max_concurrent_agents"] as? Int) == 6
+        _ = capStream.apply(["kind": "delta", "seq": 3, "base_seq": 2, "rev": "c3", "ts": 110.0, "max_concurrent_agents": NSNull()])
+        let capCleared = capStream.lastSnap?["max_concurrent_agents"] == nil
+        let mergedCap = mergeSnapshots(
+            ["ts": 100, "scanned": 90, "pucks": [], "trees": [], "max_concurrent_agents": 5],
+            ["ts": 100, "scanned": 90, "pucks": [], "trees": [], "max_concurrent_agents": 2],
+            primaryHost: "srv", secondaryHost: "local"
+        )
+        let mergedFallbackCap = mergeSnapshots(
+            ["ts": 100, "scanned": 90, "pucks": [], "trees": []],
+            ["ts": 100, "scanned": 90, "pucks": [], "trees": [], "max_concurrent_agents": 3],
+            primaryHost: "srv", secondaryHost: "local"
+        )
+        check("perf: max_concurrent_agents flows through DashStreamState deltas and mergeSnapshots",
+              capFull && capUpdated && capCleared
+                && (mergedCap?["max_concurrent_agents"] as? Int) == 7
+                && (mergedFallbackCap?["max_concurrent_agents"] as? Int) == 3)
+
         // Sequence gap on heartbeat or delta must trigger resyncNeeded
         let gapHb: [String: Any] = ["kind": "heartbeat", "seq": 9, "rev": "r2"]
         let gapDelta: [String: Any] = ["kind": "delta", "seq": 5, "base_seq": 4, "pucks": []]
@@ -457,6 +480,9 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let tOlder = app.beginCancelableRPC("1:transcript:older:ws-a:ws-a:10")
         let transcriptSeparate = app.isCurrentRPC("1:transcript:new", token: tNew)
             && app.isCurrentRPC("1:transcript:older:ws-a:ws-a:10", token: tOlder)
+        check("preview reads cannot supersede verification or service controls",
+              cancelableTreeRead("preview", previewAction: "status") &&
+              ["snap", "verify", "cancel", "open", "stop"].allSatisfy { !cancelableTreeRead("preview", previewAction: $0) })
         // Per-path tree keys: hovering/loading path B never cancels Delete/Diff for path A
         let tInfoA = app.beginCancelableRPC("term-tree:0:info:/w/a")
         let tInfoB = app.beginCancelableRPC("term-tree:0:info:/w/b")

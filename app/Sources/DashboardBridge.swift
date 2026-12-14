@@ -71,7 +71,7 @@ extension App {
         if cmd == "editProjects" { greenlight.settingsTab = "Projects"; appSettings() }  // L1's Edit projects…: Settings › Projects
         // A click in one window that belongs to a view in another: forward it there and bring that window up.
         if cmd == "openPage", let name = b["name"] as? String, isValidWorkspaceName(name) {
-            fluid.callJS("window.mc && mc.openPage", [name]); show()  // the hive lives in the main window
+            fluid.callJS("window.mc && mc.openPage", [name, b["target"] as? [String: Any] ?? [:]]); show()  // the hive lives in the main window
         }
         // A workspace's Basement button: down to B1, on that worktree.
         if cmd == "basement", let path = b["path"] as? String, isValidPosixPath(path) {
@@ -119,6 +119,7 @@ extension App {
         let badNameErr = "Unsupported characters in workspace name."
         let chief = l?.c ?? greenlight  // this window's Chief hears what its buttons did (Core.acted)
         let winHost = chief.chatHost
+        let pageHost = (b["host"] as? String).flatMap { $0 == host || $0 == "local" ? $0 : nil }
         if cmd == "page", let w = from.window { noteFocus(w) }  // a workspace opened while you're in that window
         if cmd == "page", let name = b["name"] as? String {
             let req = b["req"] as? Int
@@ -131,7 +132,7 @@ extension App {
             let fresh = b["fresh"] as? Bool == true ? " --fresh" : ""
             let quick = b["quick"] as? Bool == true ? " --quick" : ""  // facts now, the cached layout marked stale; the page asks again for a new one
             var out = ""
-            let h = workspaceHost(name: name, fallback: winHost)
+            let h = pageHost ?? workspaceHost(name: name, fallback: winHost)
             let fbs = fallbackCLIArgs(greenlight.activeDesignFallbacks, explicit: greenlight.designFallbacks != nil)
             let slotKey = "\(ObjectIdentifier(from).hashValue):page"
             let token = beginCancelableRPC(slotKey)
@@ -214,8 +215,12 @@ extension App {
         if cmd == "ask" || cmd == "answer", let name = b["name"] as? String {
             let text = b["text"] as? String ?? ""
             if cmd == "answer" && text.isEmpty { return }
+            // the Full send card's: Greenlight writes its question (never the agent's last words); its reply, error or not, goes back
+            // to that card alone (mc.fsWrote), with the card's own seq so an older write's late reply never settles a newer one
+            let write = cmd == "ask" && b["write"] as? Bool == true, seq = b["seq"] as? Int ?? 0
+            let reply = write ? "window.mc && mc.fsWrote" : cmd == "ask" ? "window.mc && mc.asked" : "window.mc && mc.answered"
             guard isWsName(name) else {
-                from.callJS(cmd == "ask" ? "window.mc && mc.asked" : "window.mc && mc.answered", [["name": name, "error": badNameErr]])
+                from.callJS(reply, [["name": name, "error": badNameErr, "seq": seq]])
                 return
             }
             let h = workspaceHost(name: name, fallback: winHost), pyH = pyCmd(on: h)
@@ -225,13 +230,18 @@ extension App {
             let suggest = b["suggest"] as? Bool == true  // the second ask for an end-of-turn message: its reply suggestions (a model call)
             let designFbs = fallbackCLIArgs(greenlight.activeDesignFallbacks, explicit: greenlight.designFallbacks != nil)
             let remote = cmd == "answer" ? "\(pyH)/dash.py answer \(shellQuote(name))\(chat ? " --chat" : "")\(pick ? " --pick" : "")\(batch ? " --batch" : "")"
-                : "\(pyH)/dash.py ask \(shellQuote(name))\(suggest ? " --suggest" : "") --model \(shellQuote(greenlight.designModel)) --effort \(shellQuote(greenlight.designEffort))\(designFbs)"
+                : "\(pyH)/dash.py ask \(shellQuote(name))\(suggest ? " --suggest" : "")\(write ? " --write" : "") --model \(shellQuote(greenlight.designModel)) --effort \(shellQuote(greenlight.designEffort))\(designFbs)"
             var out = ""
             if cmd == "answer" { greenlight.log(.greenlight, name, .action, "\(chat ? "chatting with" : "answering") its agent: \(batch ? "\(text.count) characters of answers" : text)") }
             ssh(remote, on: h, stdin: text, onLine: { out += $0 }, onExit: { code in
                 if cmd == "answer" { chief.acted(name, "answer its agent", code, out) }
-                let js = safeJSONPayload(out, fallback: ["name": name, "error": noAnswer(h, code)])
-                from.callJSRawJSON(cmd == "ask" ? "window.mc && mc.asked" : "window.mc && mc.answered", js)
+                let fb: [String: Any] = ["name": name, "error": noAnswer(h, code)]
+                if write {
+                    var r = (out.hasPrefix("{") ? (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any] : nil) ?? fb
+                    r["seq"] = seq
+                    return from.callJS(reply, [r])
+                }
+                from.callJSRawJSON(reply, safeJSONPayload(out, fallback: fb))
             })
         }
         // The hover card's Next step: greenlight's next-step prompt for a workspace, and running a prompt there as a new agent.
@@ -315,20 +325,23 @@ extension App {
         if cmd == "tree", let op = b["op"] as? String, pageTreeOps.contains(op), (b["text"] as? String)?.count ?? 0 <= 20000,
            let path = b["path"] as? String, isValidPosixPath(path) {
             var out = ""
-            let who = greenlight.wsName(path: path), h = workspaceHost(path: path, fallback: winHost)
+            let who = greenlight.wsName(path: path), h = pageHost ?? workspaceHost(path: path, fallback: winHost)
+            let req = b["req"] as? Int
+            let comparison = op == "feedback" ? " " + shellQuote(b["comparison"] as? String ?? "") : ""
             let isReadOnly = op == "info" || op == "diff"
             if !isReadOnly { greenlight.log(.greenlight, who, .action, actedVerb[op] ?? op) }
             let slotKey = isReadOnly ? "\(ObjectIdentifier(from).hashValue):tree:\(op):\(path)" : nil
             let token = slotKey.map { beginCancelableRPC($0) }
-            let proc = ssh("\(pyCmd(on: h))/dash.py tree \(op) \(shellQuote(path))\(b["force"] as? Bool == true ? " --force" : "")", on: h, stdin: b["text"] as? String ?? "",
+            let proc = ssh("\(pyCmd(on: h))/dash.py tree \(op) \(shellQuote(path))\(comparison)\(b["force"] as? Bool == true ? " --force" : "")", on: h, stdin: b["text"] as? String ?? "",
                 onLine: { out += $0 }, onExit: { [weak self, weak from] code in
                 if let slotKey, let token {
                     guard let self, self.isCurrentRPC(slotKey, token: token) else { return }
                     self.finishCancelableRPC(slotKey, token: token)
                 }
                 if !isReadOnly { chief.acted(who, actedVerb[op] ?? op, code, out); self?.wantTrees(.action, only: treesSide(of: h)) }
-                let obj = (out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
+                var obj = (out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
                     ?? ["op": op, "path": path, "error": noAnswer(h, code)]
+                if let req { obj["req"] = req }
                 from?.callJS("window.mc && mc.tree", [obj])
             })
             if let slotKey, let token { trackCancelableRPC(slotKey, token: token, proc: proc) }
@@ -337,7 +350,7 @@ extension App {
         if cmd == "edit", let path = b["path"] as? String, isValidPosixPath(path) {
             let fail = { (why: String) in from.callJS("window.mc && mc.tree", [["op": "edit", "path": path, "error": why]]) }
             guard let (bid, app, _) = editorApp() else { return fail("No Zed, Cursor or VS Code installed") }
-            let h = workspaceHost(path: path, fallback: winHost)
+            let h = pageHost ?? workspaceHost(path: path, fallback: winHost)
             if let target = editorOpen(bid: bid, host: h, cwd: path) { launchEditorTarget(target, app: app) }
             else { fail("Couldn't open it on \(hostDisplayName(h))") }
         }

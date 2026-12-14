@@ -55,33 +55,140 @@ func localHarnessBin(_ name: String) -> String {
                       "/opt/homebrew/bin/\(name)", "/usr/local/bin/\(name)"]
     return candidates.first { FileManager.default.isExecutableFile(atPath: $0) } ?? "\(NSHomeDirectory())/.local/bin/\(name)"
 }
-/// One toolless CLI invocation for Claude, Codex, or agy (used for tab naming and window restyling).
+// The tool-free controls harness.TEXT_CONTROLS gives each writer: the desktop helpers send untrusted text (terminal output)
+// too. tests/test_harness.py checks these lists against the Python ones.
+let codexToolFeatures = ["shell_tool", "unified_exec", "code_mode_host", "apps", "plugins", "remote_plugin", "browser_use",
+                         "browser_use_external", "in_app_browser", "computer_use", "image_generation", "view_image", "hooks",
+                         "goals", "defer_goal_tools", "multi_agent", "multi_agent_v2", "sleep_tool", "tool_suggest", "shell_snapshot",
+                         "skill_mcp_dependency_install", "workspace_dependencies", "in_app_local_automation"]
+let agyTools = ["ask_custom_permission", "ask_permission", "ask_question", "browser_click_element", "browser_drag_pixel_to_pixel",
+                "browser_get_dom", "browser_get_network_request", "browser_input", "browser_list_network_requests",
+                "browser_mouse_down", "browser_mouse_up", "browser_move_mouse", "browser_press_key", "browser_refresh_page",
+                "browser_resize_window", "browser_scroll", "browser_scroll_dom", "browser_select_option", "browser_subagent",
+                "call_mcp_tool", "capture_browser_console_logs", "capture_browser_screenshot", "click_browser_pixel",
+                "command", "command_status", "define_subagent", "delete_knowledge", "edit_file", "execute_browser_javascript",
+                "find_by_name", "generate_image", "grep_search", "invoke_subagent", "list_browser_pages", "list_dir",
+                "list_permissions", "list_plugin_accounts", "list_resources", "manage_inbox", "manage_subagents", "manage_task",
+                "multi_replace_file_content", "notebook_edit", "notebook_execution", "open_browser_url", "read_browser_page",
+                "read_file", "read_resource", "read_url_content", "replace_file_content", "run_command", "run_workflow",
+                "schedule", "search_marketplace", "search_web", "sed_file", "send_command_input", "send_message", "view_file",
+                "wait", "wait_5_seconds", "write_file", "write_to_file"]
+func toollessControls(_ harness: String) -> [String] {
+    switch harness {
+    case "codex":
+        return ["--ephemeral", "--ignore-user-config", "--ignore-rules", "--json", "-s", "read-only",
+                "-c", #"approval_policy="never""#, "-c", #"web_search="disabled""#, "-c", #"default_permissions="none""#,
+                "-c", #"permissions.none.filesystem={":minimal"="none"}"#] + codexToolFeatures.flatMap { ["--disable", $0] }
+    case "agy":
+        let policy: [String: Any] = ["toolPermission": "request-review", "allowNonWorkspaceAccess": false,
+                                     "permissions": ["allow": [String](), "deny": agyTools.map { "\($0)(*)" }]]
+        let json = (try? JSONSerialization.data(withJSONObject: policy, options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        return ["--disable-slash-commands", "--settings", json]
+    default:
+        return ["--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--tools", "", "--no-session-persistence",
+                "--settings", #"{"permissions":{"deny":["Read","Bash","Write","Edit"]}}"#]
+    }
+}
+/// One toolless CLI invocation for Claude, Codex, or agy (used for tab naming, window restyling and voice status), with
+/// the tool-free controls System One uses. `shell` is the same argv for a dev copy's host.
 func llmInvocation(_ prompt: String, model: String, effort: String = "low") -> (harness: String, bin: String, args: [String], stdin: String, shell: String) {
     let routed = routeModel(model)
     let h = ["claude", "codex", "agy"].contains(routed.harness) ? routed.harness : "claude"
     let bin = localHarnessBin(h)
+    var args: [String], stdin = prompt
     if h == "codex" {
         let eff = (effort == "xhigh" || effort == "max") ? "high" : effort
-        var args = ["exec", "--skip-git-repo-check", "-c", "sandbox_mode=read-only"]
-        var shell = "cd /tmp && exec codex exec --skip-git-repo-check -c sandbox_mode=read-only"
-        if let id = routed.id { args += ["-m", id]; shell += " -m \(shellQuote(id))" }
-        args += ["-c", "model_reasoning_effort=\(eff)", "-"]
-        shell += " -c model_reasoning_effort=\(shellQuote(eff)) -"
-        return (h, bin, args, prompt, shell)
-    }
-    if h == "agy" {
-        var args = ["--input-format", "stream-json", "--output-format", "stream-json"]
-        var shell = "cd /tmp && exec agy --input-format stream-json --output-format stream-json"
-        if let id = routed.id { args += ["--model", id]; shell += " --model \(shellQuote(id))" }
+        args = ["exec", "--skip-git-repo-check"] + toollessControls(h) + (routed.id.map { ["-m", $0] } ?? [])
+            + ["-c", "model_reasoning_effort=\(eff)", "-"]
+    } else if h == "agy" {
         let baked = routed.id.map { m in effortSuffixes.contains { m.hasSuffix($0) } } ?? false
-        if !baked { args += ["--effort", effort]; shell += " --effort \(shellQuote(effort))" }
+        args = toollessControls(h) + ["--input-format", "stream-json", "--output-format", "stream-json"]
+            + (routed.id.map { ["--model", $0] } ?? []) + (baked ? [] : ["--effort", effort])
         let payload: [String: Any] = ["event": "user", "message": ["role": "user", "content": prompt]]
-        let line = (try? JSONSerialization.data(withJSONObject: payload)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
-        return (h, bin, args, line + "\n", shell)
+        stdin = ((try? JSONSerialization.data(withJSONObject: payload)).flatMap { String(data: $0, encoding: .utf8) } ?? "") + "\n"
+    } else {
+        args = ["-p"] + toollessControls(h) + ["--model", routed.id ?? "claude-haiku-5-5", "--effort", effort]
     }
-    let id = routed.id ?? "claude-haiku-5-5"
-    return ("claude", bin, ["-p", "--tools", "", "--no-session-persistence", "--model", id, "--effort", effort], prompt,
-            "cd /tmp && exec claude -p --tools '' --no-session-persistence --model \(shellQuote(id)) --effort \(shellQuote(effort))")
+    // the host's run gets a private, empty directory too, removed when it ends
+    let run = "\(h) " + args.map(shellQuote).joined(separator: " ")
+    return (h, bin, args, stdin, #"d=$(mktemp -d) || exit 1; cd "$d" || exit 1; "# + run + #"; rc=$?; cd / && rm -rf "$d"; exit "$rc""#)
+}
+private func toollessEvents(_ output: String) -> [[String: Any]?] {
+    // newlines only: a U+2028 inside a JSON string is no line break (harness._events)
+    output.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.map { line in
+        (line.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) }) as? [String: Any]
+    }
+}
+/// Whether a tool-free codex or agy run's events show a tool step (harness.took_tool_step). codex `--json` prints events
+/// only, so a line that isn't one counts; agy may print plain lines around its stream.
+func toollessTookTool(_ harness: String, _ output: String) -> Bool {
+    toollessEvents(output).contains { e in
+        switch harness {
+        case "codex":
+            guard let e, let kind = e["type"] as? String else { return true }  // an event without a type can't be read
+            guard kind.hasPrefix("item.") || e["item"] != nil else { return false }  // any item must be text
+            return !["agent_message", "reasoning", "error"].contains((e["item"] as? [String: Any])?["type"] as? String ?? "")
+        case "agy": return (e?["step_update"] as? [String: Any])?["step_type"] as? String == "tool"
+        default: return false
+        }
+    }
+}
+/// Whether a tool-free run that exited 0 took a tool step: only when its output holds a JSON event at all (harness.ask);
+/// plain lines alone are the CLI's own, such as a quota or sign-in error, and go to the fallback checks.
+func toollessExitTookTool(_ harness: String, _ output: String) -> Bool {
+    toollessEvents(output).contains { $0 != nil } && toollessTookTool(harness, output)
+}
+/// A dev copy's command for the host's CLI. SSH hands back stdout only, so the CLI's stderr follows it after a line
+/// holding `mark`: the quota and sign-in checks read it as they read a local run's, and it never joins a reply.
+/// `2>|`: mktemp made the file, and a login profile may set noclobber.
+func hostCLICommand(_ shell: String, mark: String) -> String {
+    #"e=$(mktemp) || exit 1; ("# + shell + #") 2>|"$e"; rc=$?; printf '\n%s\n' "# + shellQuote(mark)
+        + #"; cat "$e"; rm -f "$e"; exit "$rc""#
+}
+/// hostCLICommand's output split back into the CLI's stdout and stderr (all stdout when the mark never came).
+func hostCLISplit(_ output: String, mark: String) -> (out: String, err: String) {
+    let lines = output.components(separatedBy: "\n")
+    guard let i = lines.firstIndex(of: mark) else { return (output, "") }
+    return (lines[..<i].joined(separator: "\n"), lines[(i + 1)...].joined(separator: "\n"))
+}
+/// One toolless run (llmInvocation's `shell` and `stdin`) on `h`'s CLI over SSH: done(exit code, stdout, stderr).
+func askHostCLI(_ shell: String, stdin: String, on h: String, done: @escaping (Int32, String, String) -> Void) {
+    let mark = "greenlight-stderr-" + UUID().uuidString  // per run: no reply or prompt can hold it
+    var out = ""
+    ssh("exec $SHELL -lc " + shellQuote(hostCLICommand(shell, mark: mark)), on: h, stdin: stdin,
+        onLine: { out += $0 + "\n" }, onExit: { code in let split = hostCLISplit(out, mark: mark); done(code, split.out, split.err) })
+}
+/// A toolless run's reply ("" when it failed or took a tool step anyway), as harness.answer reads a timed run: codex
+/// prints `--json` events, agy stream-json, claude the reply.
+func toollessReply(_ harness: String, _ output: String) -> String {
+    if toollessTookTool(harness, output) { return "" }
+    switch harness {
+    case "codex":
+        var text = "", completed = false
+        for case let e? in toollessEvents(output) {
+            let kind = e["type"] as? String ?? "", item = e["item"] as? [String: Any]
+            if kind == "item.completed", item?["type"] as? String == "agent_message", let t = item?["text"] as? String { text = t }
+            if kind == "turn.completed" { completed = true } else if kind == "turn.failed" { return "" }
+        }
+        return completed ? text : ""
+    case "agy": return parseAgyStreamResult(output)
+    default: return output
+    }
+}
+/// A failed toolless run's text for the quota and sign-in checks (harness.failure_text): codex's `--json` events give only
+/// their error messages, each on its own line, never the model's prose; other CLIs give stderr and stdout.
+func toollessFailureText(_ harness: String, out: String, err: String) -> String {
+    guard harness == "codex" else { return err + "\n" + out }
+    let notes = out.components(separatedBy: "\n").compactMap { line -> String? in
+        guard let e = (line.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) }) as? [String: Any] else {
+            // a CLI's own line; one that starts like JSON is an event cut short, whose text may be the model's
+            let t = line.trimmingCharacters(in: .whitespaces)
+            return t.hasPrefix("{") || t.hasPrefix("[") ? nil : line
+        }
+        if e["type"] as? String == "error" { return e["message"] as? String }
+        return (e["error"] as? [String: Any])?["message"] as? String
+    }
+    return ([err] + notes).joined(separator: "\n")
 }
 /// Extract the final text response from `agy --output-format stream-json` output ("" on failure).
 func parseAgyStreamResult(_ output: String) -> String {
@@ -583,12 +690,67 @@ func cappedHarnessesFromUsage(_ usage: [[String: Any]]?, now: TimeInterval = Dat
     return capped
 }
 
+/// A model's family for Antigravity's per-family usage pools (harness_limits._model_family).
+func usageModelFamily(_ model: String?) -> String {
+    let low = (model ?? "").lowercased()
+    for (needle, fam) in [("claude", "claude"), ("gpt", "gpt"), ("flash-lite", "lite"), ("flash", "flash"), ("pro", "pro")] where low.contains(needle) {
+        return fam
+    }
+    return "gemini"
+}
+
+/// Whether a usage window caps `model` on `harness`: the same rules as harness_limits._window_applies, so the desktop
+/// skips a model whose own pool is full (Antigravity's "Gemini" window, Claude's Opus pool) and keeps the others.
+func usageWindowApplies(_ harness: String, label: String, note: String, model: String?) -> Bool {
+    let low = label.trimmingCharacters(in: .whitespaces).lowercased(), m = (model ?? "").lowercased()
+    let tokens = Set(low.split { !$0.isLetter && !$0.isNumber }.map(String.init))
+    let shared = !tokens.isDisjoint(with: ["5h", "week", "day", "limit"])
+    if low.isEmpty || harness == "codex" || harness == "opencode" { return true }
+    let fam = usageModelFamily(model), geminiFamily = fam != "claude" && fam != "gpt"
+    switch harness {
+    case "claude", "pi":
+        return shared || !["opus", "sonnet", "fable", "haiku"].contains(low) || (!m.isEmpty && m.contains(low))
+    case "agy":
+        if shared {
+            let text = low + " " + note.lowercased()
+            let mentioned = Set(["claude", "gpt", "gemini"].filter { text.contains($0) })
+            return mentioned.isEmpty || (!m.isEmpty && (mentioned.contains(fam) || (geminiFamily && mentioned.contains("gemini"))))
+        }
+        return low == "models" || (!m.isEmpty && (low == fam || (low == "gemini" && geminiFamily)))
+    case "gemini":
+        return shared || low == "models" || (!m.isEmpty && (low == fam || low == "gemini" || m.contains(low)))
+    default:
+        return true
+    }
+}
+
+/// Whether the usage snapshot shows a full window that caps `model` on `harness` and hasn't reset: the model's own pool
+/// as well as the shared ones cappedHarnessesFromUsage reads.
+/// `pools` (usage.view, agy only) holds its card windows and its Claude and GPT pools, each with its `family`;
+/// other harnesses and older backends send only `windows`.
+func usageCapsModel(_ usage: [[String: Any]]?, harness: String, model: String?, now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
+    guard let usage else { return false }
+    for entry in usage where entry["id"] as? String == harness {
+        let note = entry["note"] as? String ?? ""
+        let fresh = ((entry["at"] as? NSNumber)?.doubleValue).map { (now - $0) < 900 } ?? false
+        for w in entry["pools"] as? [[String: Any]] ?? entry["windows"] as? [[String: Any]] ?? [] {
+            // a pool's `family` ("Claude + GPT") names the models its scope counts (usage.view leaves the scope text out)
+            let scope = w["family"] as? String ?? note
+            guard let pct = (w["pct"] as? NSNumber)?.doubleValue, pct >= 99.5,
+                  usageWindowApplies(harness, label: w["label"] as? String ?? "", note: scope, model: model) else { continue }
+            if let resets = (w["resets"] as? NSNumber)?.doubleValue { if resets > now { return true } } else if fresh { return true }
+        }
+    }
+    return false
+}
+
 func isLimitErrorText(_ text: String) -> Bool {
-    let pattern = #"(?:usage limit|limit reached|5-hour limit|weekly limit|out of (?:extra )?usage|exceeded your current quota|insufficient_quota|exhausted your daily quota|quota will reset after|rate.?limit(?:_error|\s+(?:exceeded|reached|hit))|(?:http(?:/[\d.]+)?|status|error|code)[:\s]+429\b|\b429\s+too many requests|\btoo many requests\b|hit your (?:5-?hour|weekly|daily|usage|rate)?\s*limit|usage_limit_reached|quota_exceeded|overloaded_error|capacity exhausted|model_capacity_exhausted|credit balance is too low)"#
+    let pattern = #"(?:usage limit|limit reached|5-hour limit|weekly limit|out of (?:extra )?usage|exceeded your current quota|insufficient_quota|individual quota reached|exhausted your daily quota|quota will reset after|rate.?limit(?:_error|\s+(?:exceeded|reached|hit))|(?:http(?:/[\d.]+)?|status|error|code)[:\s]+429\b|\b429\s+too many requests|\btoo many requests\b|hit your (?:5-?hour|weekly|daily|usage|rate)?\s*limit|usage_limit_reached|quota_exceeded|overloaded_error|capacity exhausted|model_capacity_exhausted|credit balance is too low)"#
     return text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
 }
 
 func isAuthErrorText(_ text: String) -> Bool {
-    text.range(of: #"not logged in|login expired|invalid api key|authentication_error|Please run /login"#,
+    // Antigravity signed out: its exact stderr and result lines (harness_limits.AUTH_ERR_RE), never git's "Authentication failed"
+    text.range(of: #"not logged in|login expired|invalid api key|authentication_error|Please run /login|Error: authentication required\. Run 'agy'|authentication failed or timed out"#,
                options: [.regularExpression, .caseInsensitive]) != nil
 }

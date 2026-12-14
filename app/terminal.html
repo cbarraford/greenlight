@@ -182,14 +182,15 @@ body.gl-hidden *,body.paused *,.ws[data-offscreen] svg[data-icon="working"]{anim
    Split: every pane gets a 24-tall header; the focused one is framed by a 1px accent ring, the rest dim ---- */
 #work{display:flex;flex:1;min-height:0;min-width:0}
 #stage{position:relative;flex:1;min-width:0;min-height:0;background:var(--term-bg)}
-#preview{display:flex;flex-direction:column;width:300px;min-width:240px;max-width:460px;flex-shrink:0;background:var(--surface);border-left:1px solid var(--hair);color:var(--fg);-webkit-user-select:none;user-select:none}
-#preview[hidden]{display:none}
+#preview{display:flex;flex-direction:column;flex:0 1 300px;min-width:0;max-width:460px;background:var(--surface);border-left:1px solid var(--hair);color:var(--fg);-webkit-user-select:none;user-select:none}
+#preview[hidden]{display:none} #preview:focus{outline:0} #preview:focus-visible{box-shadow:inset 0 0 0 1px var(--focus)}
 #preview .pvh{display:flex;align-items:center;gap:var(--ds-space-8);padding:var(--ds-space-8) var(--ds-space-12);border-bottom:1px solid var(--hair)}
 #preview .pvh b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:var(--ds-type-strong)}
-#preview .pva{display:flex;flex-wrap:wrap;gap:var(--ds-space-4);padding:var(--ds-space-8) var(--ds-space-12);border-bottom:1px solid var(--hair)}
-#preview .pva button{display:inline-flex;align-items:center;gap:var(--ds-space-4);height:var(--ds-layout-control-height-sm);padding:0 var(--ds-space-8);border:0;border-radius:var(--r-sm);background:var(--fill);color:var(--fg);font:var(--ds-type-label)}
-#preview .pva button:hover:not(:disabled){background:var(--fill-h)} #preview .pva button:disabled{opacity:.5}
-#preview .pvb{flex:1;overflow-y:auto;padding:var(--ds-space-12);display:flex;flex-direction:column;gap:var(--ds-space-12)}
+#preview :is(.pva,.pvl){display:flex;flex-wrap:wrap;gap:var(--ds-space-4)} #preview .pva{padding:var(--ds-space-8) var(--ds-space-12);border-bottom:1px solid var(--hair)}
+#preview :is(.pva,.pvl) button{display:inline-flex;align-items:center;gap:var(--ds-space-4);height:var(--ds-layout-control-height-sm);padding:0 var(--ds-space-8);border:0;border-radius:var(--r-sm);background:var(--fill);color:var(--fg);font:var(--ds-type-label)}
+#preview :is(.pva,.pvl) button:hover:not(:disabled){background:var(--fill-h)} #preview :is(.pva,.pvl) button:disabled{opacity:.5}
+#preview .pvb{flex:1;overflow-y:auto;overflow-wrap:anywhere;padding:var(--ds-space-12);display:flex;flex-direction:column;gap:var(--ds-space-12)}
+#preview pre{white-space:pre-wrap;margin:0;font:var(--ds-type-caption)}
 #preview .pvm{color:var(--dim);font:var(--ds-type-caption)}
 #preview .pve{padding:var(--ds-space-8);border-radius:var(--r-sm);background:var(--ds-status-crashed-bg);color:var(--ds-status-crashed-fg);font:var(--ds-type-caption)}
 #preview .pvshots{display:grid;grid-template-columns:1fr;gap:var(--ds-space-8)}
@@ -626,9 +627,15 @@ const GLDiff = (() => {
     css();
     const notes = opts.notes || [], who = opts.who || (() => "the agent"), files = parse(o), vkey = `${opts.ws || ""}@${o.head || ""}:${o.mode || ""}`;
     let viewed = viewedLoad(vkey), layout = get(PREF.layout) === "split" ? "split" : "unified", collapse = get(PREF.collapse) !== "0", last = null;
-    const st = {top: 0, nav: 0, open: new Set()};  // st.open: viewed files opened again by hand
+    let position = opts.position, moving = null;
+    const st = {top: 0, nav: position?.nav || 0, open: new Set(position?.open || [])};
+    if (position?.file) st.open.add(position.file);
+    const stale = n => n.comparison !== opts.comparison;
+    const needsReview = () => notes.some(stale);
+    const drafts = el("div", "drafts");
+
     const root = el("div", "gldiff" + (opts.page ? " page" : "")), bar = el("div", "dtb"), body = el("div", "dfb"), nav = el("nav"), view = el("section", "dfv");
-    nav.setAttribute("aria-label", "Changed files"); view.setAttribute("aria-label", "Changes"); body.append(nav, view); root.append(bar, body);
+    nav.setAttribute("aria-label", "Changed files"); view.setAttribute("aria-label", "Changes"); body.append(nav, view); root.append(bar, drafts, body);
     view.addEventListener("scroll", () => { st.top = view.scrollTop }); nav.addEventListener("scroll", () => { st.nav = nav.scrollTop });
     const isViewed = f => viewed[f.path] === f.hash;
     const nn = new Map(), heads = new Map(), fileRecs = new Map();
@@ -645,13 +652,14 @@ const GLDiff = (() => {
     const count = () => {
       let k = 0, v = 0; const perFile = new Map();
       for (const n of notes) {
+        if (stale(n)) continue;
         if (String(n.text || "").trim()) k++;
         perFile.set(n.f, (perFile.get(n.f) || 0) + 1);
       }
       for (const f of files) if (isViewed(f)) v++;
       nn.forEach((x, p) => { const m = perFile.get(p) || 0; x.textContent = m || ""; x.hidden = !m });
       badge.textContent = `${v} / ${files.length} viewed`; badge.classList.toggle("all", !!files.length && v === files.length);
-      opts.onChange?.(k);
+      opts.onChange?.(k, needsReview());
       return k;
     };
     const noteBox = (r, n) => {
@@ -662,26 +670,50 @@ const GLDiff = (() => {
       ta.onkeydown = e => { if (e.key === "Escape" && !ta.value.trim()) { e.stopPropagation(); x.click() } };
       const x = btn("lite", "Remove", () => {
         const i = notes.indexOf(n); if (i >= 0) notes.splice(i, 1);
+        if (moving === n) moving = null;
         box.remove(); root.querySelectorAll(".dl.sel").forEach(e => e.classList.remove("sel"));
-        notes.forEach(m => { if (m.end != null) mark(m) }); count();
+        notes.forEach(m => { if (!stale(m) && m.end != null) mark(m) }); count();
       });
-      col.append(lb, ta); box.append(col, x); (r.closest(".dl2") || r).after(box); return ta;
+      col.append(lb, ta); box.append(col, x);
+      if (r) (r.closest(".dl2") || r).after(box);
+      else {
+        lb.textContent = `Diff changed · ${ref(n)} needs a new line`;
+        box.append(btn("btn sm", moving === n ? "Cancel" : "Re-anchor", () => {
+          moving = moving === n ? null : n;
+          showDrafts();
+        }));
+        if (moving === n) lb.textContent = `Click a line in the diff to move the note from ${ref(n)}`;
+        lb.prepend(ico("alert", 14));
+        drafts.append(box);
+      }
+      return ta;
     };
+    function showDrafts(){
+      drafts.replaceChildren();
+      for (const n of notes) if (stale(n)) noteBox(null, n);
+    }
     const rowOf = (f, side, n) => rows.get(`${f}|${side}|${n}`);
     // a click on a line opens (or focuses) its note; shift-click another line of the same file and side: one note on the range
     const pick = (e, f, side, at) => {
       const r = rowOf(f, side, at);
       if (!r) return;
+      if (moving) {
+        // A pending send owns the original note. Even identical text at a new anchor is a new draft.
+        const n = {f, side, at, text: moving.text, comparison: opts.comparison};
+        notes[notes.indexOf(moving)] = n;
+        moving = last = null;
+        showDrafts(); noteBox(r, n).focus(); count(); return;
+      }
       if (e.shiftKey && last && last.f === f && last.side === side && last.at !== at) {
-        const lo = Math.min(last.at, at), hi = Math.max(last.at, at), n = {f, at: lo, end: hi, side, text: ""};
-        const was = notes.find(x => x.f === f && x.side === side && x.at === last.at && x.end == null && !String(x.text || "").trim());  // the click that started the range: its empty note becomes the range's
+        const lo = Math.min(last.at, at), hi = Math.max(last.at, at), n = {f, at: lo, end: hi, side, text: "", comparison: opts.comparison};
+        const was = notes.find(x => !stale(x) && x.f === f && x.side === side && x.at === last.at && x.end == null && !String(x.text || "").trim());  // the click that started the range: its empty note becomes the range's
         if (was) { notes.splice(notes.indexOf(was), 1); root.querySelector(`.dn[data-note="${was.id}"]`)?.remove() }
         notes.push(n); last = null; mark(n); noteBox(rowOf(f, side, hi) || r, n).focus(); count(); return;
       }
       last = {f, side, at};
-      const open = notes.find(n => n.f === f && n.side === side && (n.end ?? n.at) === at);
+      const open = notes.find(n => !stale(n) && n.f === f && n.side === side && (n.end ?? n.at) === at);
       if (open) { const ta = root.querySelector(`.dn[data-note="${open.id}"] textarea`); if (ta) return ta.focus() }
-      const n = {f, at, side, text: ""}; notes.push(n); noteBox(r, n).focus(); count();
+      const n = {f, at, side, text: "", comparison: opts.comparison}; notes.push(n); noteBox(r, n).focus(); count();
     };
     view.addEventListener("click", e => {
       const r = e.target.closest?.(".dl[data-at]"); if (!r) return;
@@ -709,7 +741,7 @@ const GLDiff = (() => {
       return r;
     };
     const attachFileNotes = f => {
-      for (const n of notes) if (n.f === f.path) {
+      for (const n of notes) if (!stale(n) && n.f === f.path) {
         const r = rowOf(n.f, n.side || "new", n.end ?? n.at);
         if (r) { if (n.end != null) mark(n); noteBox(r, n) }
       }
@@ -849,7 +881,38 @@ const GLDiff = (() => {
       }
     }
     for (const n of notes) n.side ||= "new";
+    showDrafts();
     draw();
+    function remember(){
+      if (!view.isConnected) return;
+      st.top = view.scrollTop; st.nav = nav.scrollTop;
+      const top = view.getBoundingClientRect().top;
+      for (const {f, sec, hd} of fileRecs.values()) {
+        if (sec.getBoundingClientRect().bottom <= top + 1) continue;
+        const edge = top + hd.offsetHeight;
+        const row = Array.from(sec.querySelectorAll(".dl[data-at]")).find(r => r.getBoundingClientRect().bottom > edge);
+        return {file: f.path, open: [...st.open], nav: st.nav, line: row?.dataset.at, side: row?.dataset.s,
+          offset: (row || sec).getBoundingClientRect().top - top};
+      }
+    }
+    function reattach(){
+      if (!view.isConnected) return;
+      if (position) {
+        const {file, line, side, offset} = position;
+        position = null;  // restore once, before any click or scroll can supersede it
+        const rec = fileRecs.get(file);
+        if (rec) {
+          for (const r of fileRecs.values()) {
+            if (r.chev.getAttribute("aria-expanded") === "true") fillFileBody(r);
+            if (r === rec) break;
+          }
+          const row = rowOf(file, side || "new", line);
+          st.top = view.scrollTop + (row || rec.sec).getBoundingClientRect().top - view.getBoundingClientRect().top
+            - (offset ?? (row ? rec.hd.offsetHeight : 0));
+        }
+      }
+      view.scrollTop = st.top; nav.scrollTop = st.nav;
+    }
     return {
       el: root, notes, count, files,
       payload: () => payload(notes, o),
@@ -859,13 +922,25 @@ const GLDiff = (() => {
         root.querySelectorAll(".dl.sel").forEach(e => e.classList.remove("sel"));
         count();
       },
-      reattach(){ view.scrollTop = st.top; nav.scrollTop = st.nav },  // a page re-render moves the node: its scroll comes back
+      remember, reattach, needsReview,
+      refreshNotes(){
+        if (!notes.includes(moving)) moving = null;
+        root.querySelectorAll(".dn").forEach(e => e.remove());
+        root.querySelectorAll(".dl.sel").forEach(e => e.classList.remove("sel"));
+        showDrafts(); files.forEach(attachFileNotes); count();
+      },
       set layout(m){ const next = m === "split" ? "split" : "unified"; if (layout === next) return; layout = next; set(PREF.layout, layout); draw() },
     };
   }
   /* tokens only (brand/DESIGN.md §10.16: code on bg.sunken, diff.add / diff.remove, hunk heads label fg.muted) */
   const CSS = `
 .gldiff{display:flex;flex-direction:column;min-height:0;min-width:0;color:var(--ds-fg-default)}
+.gldiff .drafts{max-height:35%;overflow:auto}
+.gldiff .drafts .dn{margin-inline:var(--ds-space-12);overflow-wrap:anywhere}
+.gldiff .drafts .dn>div,.gldiff .drafts textarea{min-width:0}
+.gldiff .drafts .dn .lb{display:flex;align-items:center;gap:var(--ds-space-4);color:var(--ds-fg-default)}
+.gldiff .drafts .lb svg{flex:none;color:var(--ds-yellow-11)}
+.gldiff .drafts .dn button.lite{color:var(--ds-fg-muted)}
 .gldiff .dtb{display:flex;align-items:center;gap:var(--ds-space-8);padding:var(--ds-space-8) var(--ds-space-12);box-shadow:inset 0 -1px 0 var(--ds-border-subtle)}
 .gldiff .dtb .gap{flex:1}
 .gldiff .seg{display:inline-flex;padding:var(--ds-space-2);gap:var(--ds-space-2);border-radius:var(--ds-radius-sm);background:var(--ds-element-rest)}
@@ -917,7 +992,7 @@ const GLDiff = (() => {
 <button id="jump" type="button"><span>Jump to…</span><kbd>⌘J</kbd></button>
 <div id="tree" role="tree"></div><div id="sfoot" role="group" aria-label="Workspaces by state"></div></nav><div id="lnk" role="toolbar" aria-label="Link" hidden><span id="lnkDest"></span><button type="button" id="lnkOpen">Open ↗</button><button type="button" id="lnkCopy">Copy</button></div><div id="sdv" role="separator" aria-orientation="vertical"></div>
 <div id="main"><div id="bar"><div id="tabs" role="tablist"></div><div class="tools" id="tools"></div></div>
-<div id="work"><div id="stage"><div id="drop" aria-hidden="true"></div><div id="find" role="search" hidden><input id="fq" placeholder="Find" aria-label="Find" spellcheck="false" autocomplete="off"><span id="fn"></span><button type="button" id="fhist" title="Search full tmux history  ⌥↵" aria-label="Search full tmux history">History</button><button type="button" id="fprev" title="Newer  ⇧↵" aria-label="Newer match">↑</button><button type="button" id="fnext" title="Older  ↵" aria-label="Older match">↓</button><button type="button" id="fx" title="Close  esc" aria-label="Close find">✕</button></div><div id="fres" role="region" aria-label="History matches" hidden></div><div id="cmode" role="status" hidden><b>Copy</b><span>hjkl move · v/V select · y yank · / find · Esc exit</span></div></div><aside id="preview" aria-label="App preview" hidden></aside></div><div id="bfoot" role="contentinfo" aria-label="Status"></div></div>
+<div id="work"><div id="stage"><div id="drop" aria-hidden="true"></div><div id="find" role="search" hidden><input id="fq" placeholder="Find" aria-label="Find" spellcheck="false" autocomplete="off"><span id="fn"></span><button type="button" id="fhist" title="Search full tmux history  ⌥↵" aria-label="Search full tmux history">History</button><button type="button" id="fprev" title="Newer  ⇧↵" aria-label="Newer match">↑</button><button type="button" id="fnext" title="Older  ↵" aria-label="Older match">↓</button><button type="button" id="fx" title="Close  esc" aria-label="Close find">✕</button></div><div id="fres" role="region" aria-label="History matches" hidden></div><div id="cmode" role="status" hidden><b>Copy</b><span>hjkl move · v/V select · y yank · / find · Esc exit</span></div></div><aside id="preview" aria-label="App preview" tabindex="-1" hidden></aside></div><div id="bfoot" role="contentinfo" aria-label="Status"></div></div>
 <div id="adopt" role="dialog" aria-label="Adopt this repo's colors" hidden></div><div id="resolving" role="status" hidden><span class="tx"><b>Looking for workspace…</b><small></small></span><button type="button">Cancel</button></div><div id="toast" role="status" hidden><span class="tx"><b></b><small></small></span><button type="button">Undo</button></div><div id="card" role="dialog" hidden></div><div id="menu" role="menu" hidden></div><div id="dlg" hidden></div>
 <div id="pal" hidden><div class="pbox" role="dialog" aria-label="Jump"><div class="hd"><span id="pmode" class="mode" hidden>Actions</span><input id="pq" aria-label="Jump to" role="combobox" aria-controls="pres" aria-expanded="true" autocomplete="off" spellcheck="false"><div id="pscope" class="scope" role="tablist" aria-label="Scope"></div><span id="phint" class="hint" hidden>⌫ back to Jump</span></div><div class="bd"><div id="pres" role="listbox" aria-label="Results"></div><div id="pv"></div></div><div id="pft" class="ft"></div></div></div>
 <script>
@@ -926,7 +1001,7 @@ const GLDiff = (() => {
 // The sidebar groups tabs by workspace (a worktree path; "" is Local, your home): the strip shows the current workspace's tabs.
 // Each pane is a tmux session the app keeps alive across restarts; the layout is saved through the app (terminals.json).
 // app → page: term.restore(state), term.workspaces({trees, ts, scanned, scan_error}), term.rescanned(exit code), term.turn(dash.py turn answer), term.tree(dash.py tree info|rm|goal|cfg answer), term.feed(id, b64), term.exited(id), term.closeTab(), term.named(tab, name), term.palette(open), term.ws(path), term.projects(list), term.closeAll() → [{session, ws}], term.slide(seconds), term.localName(name)
-// page → app: open/in/size/close (by pane id; open carries the tmux session and workspace), turn (a pane's session: how its agent's turn ended), name (a tab's recent output → a short name), save, trees, tree (op, path; cfg writes a repo's .greenlight.json), hide, rescan (a greenlight scan, the footer's ↻), settings (open them: {tab: "Projects"} for Edit projects…, or a repo's prompt), window (open one: {only: project ids | null}), only (this window's projects, changed in place), look (prompt → term.looked(claude's reply)), band (the strip's color for the title band), side (the sidebar opened or closed: the app shows the orb up to Greenlight Center only while it's open)
+// page → app: open/in/size/close (by pane id; open carries the tmux session and workspace), turn (a pane's session: how its agent's turn ended), name (a tab's recent output → a short name), save, trees, tree (op, path; cfg writes a repo's .greenlight.json), hide, rescan (a greenlight scan, the footer's ↻), settings (open them: {tab: "Projects"} for Edit projects…, or a repo's prompt), window (open one: {only: project ids | null}), only (this window's projects, changed in place), look (prompt → term.looked(the model's reply)), band (the strip's color for the title band), side (the sidebar opened or closed: the app shows the orb up to Greenlight Center only while it's open)
 const q = new URLSearchParams(location.search), post = m => webkit.messageHandlers.term.postMessage(m);
 // look: the app's theme with your Ghostty config's theme + colors + font over it (ghostty-web ITheme keys, plus font/size)
 const look = JSON.parse(q.get("look") || "{}"), {font, size, mode: mode0, lightBg: _lb, lightFg: _lf, optAlt, ...colors} = look, root = document.documentElement.style;
@@ -1492,6 +1567,7 @@ function newTab(ws = curWs || acct()?.dir || "", cmd, fresh, session){  // sessi
   const tab = mkTab(ws, {set: fresh ? undefined : cur?.ws === ws ? cur.set : wsTabs(ws).sort((a, b) => b.used - a.used)[0]?.set});
   shut.delete("win:" + tab.set);  // a new tab never lands in a collapsed window
   const {p, mount} = newPane(tab, cmd, session, from);
+  p.attaching = !!session;
   tab.r.append(p.box); tab.focus = p;
   showOnly(tab);  // lay out at final geometry before mount() so fit() runs once
   mount(); show(tab, true);
@@ -1537,10 +1613,7 @@ function applyPaneEvents(events){
   if (!restored) { pendingPaneEvents.push(...events); return }
   for (const ev of events) {
     if (ev?.op === "preview") {
-      if (pvOpen && ev.path === curWs) {
-        if (pvBusy) pvDirty = true;
-        else previewAction("status");
-      }
+      if (ev.path === curWs) refreshPreview();
       continue;
     }
     if (!ev || ev.op !== "split" || typeof ev.session !== "string" || !/^mc-[\w-]{1,64}$/.test(ev.session)) continue;
@@ -1869,6 +1942,11 @@ function sniff(p, s, deferRender = false){
   if (hasOsc) {
     if (s.includes(TMUX_MARK)) { p.tmux = true; p.reconnN = 0 }  // paneCmd: tmux runs here, connection succeeded
     if (s.includes(RUN_MARK)) p.run = undefined;  // paneCmd has its command: a reconnect only reattaches
+    // A session can disappear between the last listing and tmux attaching. It opened a shell here.
+    if (s.includes(FRESH_MARK) && p.attaching && !p.restoredResume) {
+      p.attaching = false;
+      toast("That session ended", {sub: `Continue in the new shell in ${wsName(p.tab.ws)}.`});
+    }
     if (s.includes(FRESH_MARK) && p.restoredResume && !p.resumeOffered) {
       p.resumeOffered = true;
       const cmd = resumeCommandFor(p.restoredResume);
@@ -2912,10 +2990,26 @@ async function treeDone(o){
     made.set(o.path, wsInfo(o.repo)?.project || ""); reveal(o.path); save(); return render();
   }
   if (o.op === "preview") {
-    if (o.path && o.path !== curWs) return;
+    if (!pvOpen || (o.path && o.path !== curWs)) return;
+    if (o.request != null && o.request !== pvRequest) {
+      // Reopening may have read status before the host admitted this start.
+      // Bridge errors carry the request number but omit the action.
+      if (o.action === "verify" || o.action === "snap" || (!o.action && o.error)) refreshPreview();
+      return;
+    }
+    clearTimeout(pvTimer);
     pvBusy = false;
+    if (!o.platform && o.error) {
+      previewUnavailable(o.error);
+      return;
+    }
+    if (o.action === "open" && o.port) post({cmd:"port", port:o.port, ws:curWs});
+    if (o.action === "status" && !o.detail && pvData?.detail && pvData.path === curWs) {
+      for (const key of ["detail", "detail_id", "report", "shots"]) o[key] = pvData[key];
+    }
     renderPreview(o);
-    if (pvDirty && pvOpen) { pvDirty = false; previewAction("status") }
+    if (pvDirty) { pvDirty = false; previewAction("status") }
+    else if (o.run?.active) pvTimer = setTimeout(() => previewAction("status"), 1800);
     return;
   }
   if (o.op === "cfg") {  // Save to repo: the file is the look now, so yours goes (Undo brings it back)
@@ -3055,57 +3149,117 @@ addEventListener("mouseover", e => {
   if (r?._ws && quiet) c.hidden ? hoverT = setTimeout(go, 350) : aiming() ? hoverT = setTimeout(go, 180) : go();
 });
 document.documentElement.addEventListener("mouseleave", () => { hoverRow = null; unhover() });
-// right side: split the focused pane + Apple app preview drawer (⌘⇧I)
-let pvOpen = false, pvData = null, pvBusy = false, pvDirty = false;
+// right side: split the focused pane + app preview drawer (⌘⇧I)
+let pvTimer, pvRequest = 0;
+const pvKnown = new Map();
+let pvOpen = false, pvData = null, pvBusy = false, pvDirty = false, pvFocusWant = "";
 const pvBtn = iconBtn("", ico("window", 16), "App preview  ⌘⇧I", () => togglePreview(), "App preview");
 pvBtn.id = "pvbtn";
 $("tools").append(pvBtn, iconBtn("", I.splitR(18), "Split right  ⌘D", () => cur && split(cur.focus, false), "Split right"), iconBtn("", I.splitD(18), "Split down  ⌘⇧D", () => cur && split(cur.focus, true), "Split down"));
+function refreshPreview(){
+  if (!pvOpen) return;
+  if (pvBusy) pvDirty = true;
+  else previewAction("status");
+}
+function previewUnavailable(error){
+  pvBusy = false;
+  renderPreview({...pvData, unknown:true, error:"Status unknown · " + error});
+  pvTimer = setTimeout(() => previewAction("status"), 4000);
+}
 function previewAction(action, extra = {}){
+  clearTimeout(pvTimer);
+  const request = ++pvRequest;
   if (!curWs || curWs.startsWith("@")) { pvBusy = false; return renderPreview({ok: true, platform: "none", path: curWs || "", shots: []}) }
   if (pvData && pvData.path !== curWs) pvDirty = false;
   pvBusy = true;
-  const base = pvData && pvData.path === curWs ? pvData : {ok: true, path: curWs, scheme: wsName(curWs)};
-  renderPreview(base);
-  post({cmd: "tree", op: "preview", path: curWs, text: JSON.stringify({action, ...extra})});
+  const base = pvData?.path === curWs ? pvData : pvKnown.get(curWs) || {ok:true, path:curWs, scheme:wsName(curWs)};
+  if (action !== "status" || !base.run?.active || base !== pvData) renderPreview(base);
+  pvTimer = setTimeout(() => previewUnavailable("No response from host"), action === "status" ? 15000 : 120000);
+  if (action === "status" && base.detail && !base.report) extra.id = base.detail_id;
+  post({cmd: "tree", op: "preview", path: curWs, text: JSON.stringify({action, request, ...extra})});
 }
 function togglePreview(force){
   pvOpen = force == null ? !pvOpen : !!force;
-  if (!pvOpen) pvDirty = false;
+  if (!pvOpen) { clearTimeout(pvTimer); pvDirty = false; pvRequest++ }
   $("preview").hidden = !pvOpen; pvBtn.classList.toggle("on", pvOpen);
   if (pvOpen) previewAction("status");
   else cur && cur.focus?.t?.focus();
   if (cur) refit(cur);
 }
 function renderPreview(o){
+  const sameWorkspace = o.path === pvData?.path;
+  const sameEvidence = sameWorkspace && o.detail_id && o.detail_id === pvData?.detail_id;
   pvData = o;
+  if (o.run) pvKnown.set(o.path, {...o, detail:null, report:null, shots:[]});
   const box = $("preview"); if (!pvOpen) return;
-  const hadFocus = box.contains(document.activeElement);
+  // Repeated labels in history must never redirect Enter to another run.
+  // A control disabled while busy parks focus on the drawer and gets it back once the reply lands.
+  const focus = sameWorkspace && box.contains(document.activeElement) && (document.activeElement.dataset.pvFocus || pvFocusWant);
+  pvFocusWant = "";
+  let restore;
+  function keyed(control, action, id = ""){
+    control.dataset.pvFocus = JSON.stringify([action, id]);
+    if (control.dataset.pvFocus === focus) restore = control;
+    return control;
+  }
+  const scroll = box.querySelector(".pvb")?.scrollTop || 0;
+  const expanded = sameWorkspace && box.querySelector(".pvhistory")?.open;
+  const reportOpen = sameEvidence && box.querySelector(".pvreport")?.open;
   box.innerHTML = "";
-  const platLabel = o.platform === "ios" ? "iOS" : o.platform === "macos" ? "macOS" : "Preview";
+  const platLabel = o.platform === "ios" ? "iOS" : o.platform === "macos" ? "macOS" : o.platform === "web" ? "Web" : "Preview";
   const hd = el("div", "pvh", `<b>${esc(o.scheme || wsName(o.path || curWs))}</b><span class="tag">${esc(platLabel)}</span>`);
-  hd.append(iconBtn("", I.x(14), "Close preview  ⌘⇧I", () => togglePreview(false), "Close preview"));
+  hd.append(keyed(iconBtn("", I.x(14), "Close preview  ⌘⇧I", () => togglePreview(false), "Close preview"), "close"));
   box.append(hd);
   const acts = el("div", "pva");
-  const addAct = (label, ic, fn, dis = false) => {
+  const addAct = (label, ic, fn, dis = false, id = "") => {
     const b = el("button", "", `${ico(ic, 14)}<span>${esc(label)}</span>`);
-    b.type = "button"; b.disabled = pvBusy || dis; b.onclick = fn; acts.append(b);
+    b.type = "button"; b.disabled = pvBusy || dis; b.onclick = fn; acts.append(keyed(b, label, id));
   };
+  const active = !!o.run?.active;
   const isApple = o.platform === "ios" || o.platform === "macos";
-  if (isApple) {
-    addAct("Run", "play", () => previewAction("run", {platform: o.platform}));
-    addAct("Capture", "refresh", () => previewAction("snap", {platform: o.platform}));
+  if (o.unknown) addAct("Reconnect", "refresh", () => previewAction("status"));
+  else if (o.platform === "web") {
+    addAct("Open preview", "play", () => previewAction("open"));
+    addAct("Verify routes", "refresh", () => previewAction("verify"), active);
+  } else if (isApple) {
+    addAct("Run", "play", () => previewAction("run", {platform: o.platform}), active);
+    addAct("Capture", "refresh", () => previewAction("snap", {platform: o.platform}), active);
     if (o.platform === "ios") {
-      addAct("Light", "contrast", () => previewAction("appearance", {platform: "ios", mode: "light"}));
-      addAct("Dark", "contrast", () => previewAction("appearance", {platform: "ios", mode: "dark"}));
+      addAct("Light", "contrast", () => previewAction("appearance", {platform: "ios", mode: "light"}), active);
+      addAct("Dark", "contrast", () => previewAction("appearance", {platform: "ios", mode: "dark"}), active);
     }
-    addAct("Stop", "stop", () => previewAction("stop", {platform: o.platform}));
   } else addAct("Refresh", "refresh", () => previewAction("status"));
+  if (!o.unknown && active && o.run.phase !== "Stopping temporary preview") addAct(o.run.canceling ? "Canceling…" : "Cancel verification", "stop",
+    () => previewAction("cancel", {id:o.run.id}), o.run.canceling, o.run.id);
+  if (!o.unknown && (isApple || o.platform === "web")) addAct("Stop preview", "stop", () => previewAction("stop", {platform:o.platform}));
   box.append(acts);
   const bd = el("div", "pvb");
   if (o.error || o.ok === false) bd.append(el("div", "pve", esc(o.error || "Preview action failed")));
+  function showRun(parent, run){
+    const revision = run.revision === "working" ? "Dirty or unversioned" : run.revision.slice(0, 12);
+    parent.append(el("b", "", esc(run.action + " · " + run.phase)),
+      el("div", "pvm", esc([run.host, run.target, revision, "#" + run.id.slice(0, 8)].join(" · "))));
+    if (run.revision_verified === false) parent.append(el("div", "pvm", run.platform === "web"
+      ? "Workspace revision shown · served pages may differ" : "Workspace revision shown · running build unconfirmed"));
+    if (run.error) parent.append(el("div", "pve", esc(run.error)));
+    const links = el("div", "pvl");
+    for (const action of run.result ? ["log", "result"] : ["log"]) {
+      const link = el("button", "", action === "log" ? "View log" : "View evidence");
+      link.disabled = pvBusy || o.unknown;
+      link.onclick = () => previewAction(action, {id:run.id});
+      links.append(keyed(link, action, run.id));
+    }
+    parent.append(links);
+  }
+  if (o.run) showRun(bd, o.run);
+  if (o.detail) {
+    const subject = [o.run, ...o.history || []].find(r => r?.id === o.detail_id);
+    if (subject) bd.append(el("div", "pvm", esc((o.report ? "Evidence" : "Log") + " · #" + subject.id.slice(0, 8) + " · " + subject.host + " · " + subject.target)));
+    if (subject?.error !== o.detail) bd.append(el("pre", "", esc(o.detail)));
+  }
   const crashes = Array.isArray(o.crashes) ? o.crashes : [];
   if (crashes.length) bd.append(el("div", "pve", `${crashes.length} crash report${crashes.length === 1 ? "" : "s"} detected (${esc(crashes[0].signal || crashes[0].exception || "crash")})`));
-  const metaBits = [o.device, o.sim_udid ? `Sim ${o.sim_udid.slice(0, 8)}` : o.isolated_bundle_id || ""].filter(Boolean);
+  const metaBits = [o.platform === "web" && o.run ? "" : o.device, o.sim_udid ? `Sim ${o.sim_udid.slice(0, 8)}` : o.isolated_bundle_id || ""].filter(Boolean);
   if (metaBits.length) bd.append(el("div", "pvm", esc(metaBits.join(" · "))));
   const shots = Array.isArray(o.shots) ? o.shots.filter(s => s && typeof s.data_uri === "string" && /^data:image\/(png|jpeg|webp);base64,/.test(s.data_uri)) : [];
   if (shots.length) {
@@ -3117,11 +3271,37 @@ function renderPreview(o){
       grid.append(fig);
     }
     bd.append(grid);
-  } else {
-    bd.append(el("div", "pvm", isApple ? "No screenshots yet. Click Run or Capture to snapshot this worktree." : "Open a native Swift iOS or macOS workspace to build, run, and preview it here."));
+  } else if (o.platform === "web" && !o.run) {
+    bd.append(el("div", "pvm", "Open the preview in your browser or check the configured routes in Chromium."));
+  } else if (!o.platform) {
+    bd.append(el("div", "pvm", "Checking preview status…"));
+  } else if (!o.run) {
+    bd.append(el("div", "pvm", isApple ? "No screenshots yet. Click Run or Capture to snapshot this worktree." : "Open an iOS, macOS or web workspace to preview it here."));
+  }
+  if (o.report) {
+    const report = el("details", "pvreport");
+    report.open = !!reportOpen;
+    report.append(keyed(el("summary", "", "Result details"), "report", o.detail_id), el("pre", "", esc(o.report)));
+    bd.append(report);
+  }
+  if (o.history?.length) {
+    const history = el("details", "pvhistory");
+    history.open = !!expanded;
+    history.append(keyed(el("summary", "", "Earlier runs"), "history"));
+    for (const run of o.history) showRun(history, run);
+    bd.append(history);
   }
   box.append(bd);
-  if (hadFocus && cur) cur.focus?.t?.focus();
+  if (restore && !restore.disabled) {
+    // Another window may have started a new run since the last poll.
+    const history = restore.matches("button") && restore.closest(".pvhistory");
+    if (history) history.open = true;
+    restore.focus({preventScroll:true});
+  } else if (restore) {
+    if (pvBusy) pvFocusWant = focus;  // only a request in flight gives it back; a run that later ends doesn't
+    box.focus({preventScroll:true});
+  }
+  if (sameWorkspace && (!o.detail || o.action === "status")) bd.scrollTop = scroll;
 }
 
 // the sidebar: Local, then each project's workspaces (from every installed ADE), each with its open terminals under it
@@ -3230,6 +3410,11 @@ function resumeWs(ws, r){
   if (!r || typeof r !== "object" || !ws.startsWith("/")) return false;
   const s = SESSION_OK(r.session) ? r.session : "", t = s && latestTab(t => t.ws === ws && paneOf(t).some(p => p.session === s));
   if (t) return show(t), true;
+  const w = wsInfo(ws), fresh = w && !stale && !w._stale && (w._listOk ?? listOk);
+  if (s && fresh && Array.isArray(w.agentSessions) && !w.agentSessions.includes(s) && w.resume?.session !== s) {
+    toast("That session is no longer listed", {sub: `Continue in ${wsName(ws)}.`});
+    return false;  // openWs can still select its current agent, latest tab or a shell
+  }
   if (s) return newTab(ws, undefined, false, s), true;
   if (r.sessionId !== undefined && r.sessionId !== "") {
     if (!SESSION_ID_OK(r.sessionId) || !Object.hasOwn(RESUME_ID, r.harness)) return false;
@@ -3307,8 +3492,18 @@ function resolveOpen({ws, r}){
   }
   // A live handoff may precede trees. On a dual-host install only a native snapshot
   // or a native listing identifies its host. The page never chooses the bridge host.
+  // A row from the other host (its own listing came first) never stands in for this handoff's host.
+  // (An _ambiguous row, both hosts' merged listing, stays unrouted as before.)
+  // The app sends a lone host's rows untagged (the other's pending or failed): those are this page's HOST.
+  const otherHost = !!(row && !row._ambiguous && r?._runHost && (row._runHost || HOST) !== r._runHost);
+  // The app routes an open by path, here to the other host, so only a tab already on this session may answer; else wait.
+  if (otherHost) {
+    const s = SESSION_OK(r.session) && latestTab(t => t.ws === ws && paneOf(t).some(p => p.session === r.session));
+    return s ? (show(s), true) : false;
+  }
   const routed = row ? !row._ambiguous && row.nativeHost !== false : HOST === "local" || !!r?._runHost;
-  if (routed && (SESSION_OK(r?.session) || r?.sessionId) && resumeWs(ws, r)) return true;
+  const tried = routed && (SESSION_OK(r?.session) || r?.sessionId);
+  if (tried && resumeWs(ws, r)) return true;
   const current = row && routed && !row._stale && !stale;
   const live = session ? ws : row?.resume?.session;
   if (current && SESSION_OK(live)) {
@@ -3317,7 +3512,7 @@ function resolveOpen({ws, r}){
     newTab(row.path, undefined, false, live); cur.focus.keep = true; return true;
   }
   const complete = current && (row._listOk ?? listOk);
-  if (complete && resumeWs(ws, r)) return true;
+  if (complete && !tried && resumeWs(ws, r)) return true;
   const existing = tab || (row && latestTab(t => t.ws === row.path));
   if (existing) return show(existing), true;
   if (!complete) return false;
@@ -4043,7 +4238,7 @@ function pickProjects(here){
 }
 function newWindow(){ pickProjects(false) }  // ⌘⇧N, or the picker's New window (the title opens it): the sidebar head has no button for it
 function newWindowIfFree(){ if (!editing && $("pal").hidden && $("dlg").hidden) newWindow() }  // the app's File › Open Projects… (⌘⇧N): never over a dialog, the palette or a rename, as the key isn't
-// Customize look: your words → Claude (the app runs claude -p) → CSS colors over this window's chrome; Undo walks back, one restyle at a time
+// Customize look: your words → the selected model → CSS colors over this window's chrome; Undo walks back, one restyle at a time
 let restyling = false, toastT;
 // opt: true (an Undo for the look), or {sub: a second line, act: [button label, its fn]}
 function toast(text, opt){
@@ -4068,7 +4263,7 @@ function offer(){
 function setLook(l, next = skin, light = skinLight){ skinHist = [...skinHist, {lights, skin}].slice(-30); lights = l; skin = next; skinLight = light; paint(); save() }
 function undoLook(){ if (!skinHist.length) return; skinLight = {};  // ponytail: undo walks the dark half only; the light one goes with it, keep pairs in skinHist if that matters
   ({lights, skin} = skinHist[skinHist.length - 1]); skinHist = skinHist.slice(0, -1); paint(); save() }
-// Colors for this window: wear the app's or the repo's; a premade look; your words (→ claude -p); or every color by hand. Each choice is worn at once and
+// Colors for this window: wear the app's or the repo's; a premade look; your words; or every color by hand. Each choice is worn at once and
 // the dialog stays (Undo walks back); the preview on the left is this window's own variables, so it's always what you're wearing
 function lookDialog(text = ""){
   const again = fn => () => { fn(); lookDialog(box.value) };
@@ -4929,16 +5124,16 @@ $("fq").onkeydown = e => {
 $("fhist").onclick = findHistory;
 $("fprev").onclick = () => findGo(-1); $("fnext").onclick = () => findGo(1); $("fx").onclick = () => find(false);
 
-function looked(out){  // claude -p's answer to a restyle: a JSON object of colors, maybe wrapped in prose or a fence
+function looked(out){  // the model's answer to a restyle: a JSON object of colors, maybe wrapped in prose or a fence
   restyling = false; let o = null; const s = String(out), a = s.indexOf("["), b = s.indexOf("{");
-  try { o = a >= 0 && a < b ? JSON.parse(s.slice(a, s.lastIndexOf("]") + 1)) : JSON.parse(s.slice(b, s.lastIndexOf("}") + 1)) } catch { }
+  try { o = a >= 0 && (b < 0 || a < b) ? JSON.parse(s.slice(a, s.lastIndexOf("]") + 1)) : JSON.parse(s.slice(b, s.lastIndexOf("}") + 1)) } catch { }
   if (Array.isArray(o)) {  // /design: options to pick from
     const opts = o.slice(0, 6).map(d => ({name: String(d?.name || "Untitled").slice(0, 40), colors: skinOk(d?.dark || d?.colors), light: skinOk(d?.light)})).filter(d => Object.keys(d.colors).length);
-    if (!opts.length) return toast("Couldn't design: Claude didn't answer with colors. Try saying it another way.");
+    if (!opts.length) return toast("Couldn't design. No usable colors came back. Try again.");
     $("toast").hidden = true; return pickDesign(opts);
   }
   const v = skinOk(half(o, "dark"));
-  if (!Object.keys(v).length) return toast("Couldn't restyle: Claude didn't answer with colors. Try saying it another way.");
+  if (!Object.keys(v).length) return toast("Couldn't restyle. No usable colors came back. Try again.");
   setLook("own", {...worn(), ...v}, {...skinLight, ...skinOk(half(o, "light"))}); toast("Restyled this window", true);
 }
 // —— the Basement's own workspace tools: New workspace, Diff, ports, alerts, file drop, saved commands ——

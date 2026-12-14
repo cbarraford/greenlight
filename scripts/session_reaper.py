@@ -617,6 +617,15 @@ def _check_peers(
     return ""
 
 
+def _is_npm_native(wrapper: dict[str, Any], kid: dict[str, Any]) -> bool:
+    """npm's `codex` is a node wrapper whose one child is the native binary of the same name, vendored in its own
+    package: that binary is the agent (#612). Not a helper in that package (codex-code-mode, rg) or a nested agent."""
+    w0, k0 = (str((p.get("argv") or [""])[0]) for p in (wrapper, kid))
+    kind = _agent_kind_of_proc(wrapper)
+    return bool(kind and os.path.basename(w0).lower() in external.LAUNCHERS and os.path.basename(k0).lower() == kind
+                and any(pkg in k0 for pkg in external.PACKAGES.get(kind, ())))
+
+
 def has_background_tasks(
     pane_pid: int,
     kind: str | None,
@@ -654,6 +663,12 @@ def has_background_tasks(
         peer_why = _check_peers(peers, procs, children, resolved_listeners, wrapper_argvs)
         return (bool(peer_why), peer_why)
 
+    kids = [c for c in children.get(cur, ()) if c in procs and not _is_zombie(procs[c]) and c not in visited]
+    if len(kids) == 1 and _is_npm_native(procs[cur], procs[kids[0]]):
+        cur = kids[0]
+        visited.add(cur)
+        kids = [c for c in children.get(cur, ()) if c in procs and not _is_zombie(procs[c]) and c not in visited]
+
     desc = _all_live_descendants(pane_pid, procs, children)
     peers = _session_peers(pane_pid, desc, procs, proc_idx=proc_idx)
     if peer_why := _check_peers(peers, procs, children, resolved_listeners, wrapper_argvs):
@@ -662,7 +677,7 @@ def has_background_tasks(
     if (desc - visited) & resolved_listeners:
         return True, "listening network port"
 
-    for kid in [c for c in children.get(cur, ()) if c in procs and not _is_zombie(procs[c])]:
+    for kid in kids:
         if not _is_idle_helper(kid, procs, children):
             comm = os.path.basename(str(procs[kid].get("comm") or "")).lstrip("-").lower()
             return True, f"background process running ({comm or kid})"
@@ -678,6 +693,8 @@ def _is_footer_line(line: str, kind: str | None = None) -> bool:
     t = line.strip()
     if not t or BORDER_RE.fullmatch(t) or STATUS_BAR_RE.search(t):
         return True
+    if kind in (None, "codex") and " · " in t and ade_common.CODEX_STATUS_RE.search(t):
+        return True  # Codex's "<model> · Context 3% used · <branch>" row (#612); not prose or a draft that quotes it
     return bool(kind == "opencode" and OPENCODE_MODE_RE.match(t))
 
 

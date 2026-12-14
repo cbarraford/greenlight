@@ -480,12 +480,42 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && modelSupportsEffort("agy") && !modelSupportsEffort("gemini-4-neon-high")
           && llmInvocation("hi", model: "claude-haiku-5-5").args.contains("--tools")
           && llmInvocation("hi", model: "gpt-6-luna", effort: "max").args.contains("model_reasoning_effort=high")
-          && llmInvocation("hi", model: "gpt-6-luna").args.contains("sandbox_mode=read-only")
+          && llmInvocation("hi", model: "claude-haiku-5-5").args.contains("--safe-mode")
+          && llmInvocation("hi", model: "gpt-6-luna").args.contains("shell_tool") && llmInvocation("hi", model: "gpt-6-luna").args.contains("--json")
+          && llmInvocation("hi", model: "gpt-6-luna").args.joined(separator: " ").contains("-s read-only")
+          && llmInvocation("hi", model: "gpt-6-luna").shell.hasPrefix(#"d=$(mktemp -d)"#)
+          && toollessReply("codex", #"{"item":{"type":"command_execution"}}"# + "\n" + #"{"type":"turn.completed"}"#) == ""
+          && toollessReply("codex", #"{"type":"","item":{"type":"command_execution"}}"# + "\n"
+                           + #"{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}"# + "\n" + #"{"type":"turn.completed"}"#) == ""
+          && !isLimitErrorText(toollessFailureText("codex", out: #"{"type":"item.completed","item":{"type":"agent_message","text":"HTTP 429"#, err: ""))
+          && llmInvocation("hi", model: "gpt-6-luna").shell.contains(shellQuote(#"permissions.none.filesystem={":minimal"="none"}"#))
           && llmInvocation("hi", model: "agy:claude-sonnet-5-5-low").harness == "agy"
+          && llmInvocation("hi", model: "agy:claude-sonnet-5-5-low").args.joined(separator: " ").contains("run_command(*)")
+          && toollessReply("codex", #"{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}"# + "\n" + #"{"type":"turn.completed"}"#) == "ok"
+          && toollessReply("codex", #"{"type":"item.started","item":{"type":"command_execution"}}"# + "\n"
+                           + #"{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}"# + "\n" + #"{"type":"turn.completed"}"#) == ""
+          && toollessReply("codex", #"{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}"#) == ""
+          && toollessReply("agy", #"{"event":"step_update","step_update":{"step_type":"tool"}}"# + "\n"
+                           + #"{"event":"result","result":{"status":"SUCCESS","response":"ok"}}"#) == ""
+          && toollessReply("claude", "plain") == "plain"
+          && !isLimitErrorText(toollessFailureText("codex", out: #"{"type":"item.completed","item":{"type":"agent_message","text":"You've hit your usage limit"}}"#, err: ""))
+          && isLimitErrorText(toollessFailureText("codex", out: #"{"type":"turn.failed","error":{"message":"You've hit your usage limit"}}"#, err: ""))
+          && isLimitErrorText(toollessFailureText("codex", out: "", err: "HTTP 429 Too Many Requests"))
+          && isAuthErrorText("error: authentication failed or timed out")
+          && !isAuthErrorText("fatal: Authentication failed for 'https://github.com/o/r.git/'")
           && parseAgyStreamResult("{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"ok\"}}") == "ok"
           && parseAgyStreamResult("{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"response\":\"no\"}}") == ""
           && effortName("xhigh") == "Extra high" && effortName("low") == "Low"
           && !fontChoices.isEmpty && !models.isEmpty && !accents.isEmpty)
+    check("toolless: a plain quota or sign-in line at exit 0 is no tool step; a host run's stdout and stderr split at its mark",
+          !toollessExitTookTool("codex", "HTTP 429 Too Many Requests") && toollessTookTool("codex", "HTTP 429 Too Many Requests")
+          && !toollessExitTookTool("codex", "warning: config file ignored\nNot logged in \u{00B7} Please run /login")
+          && !toollessExitTookTool("agy", "HTTP 429 Too Many Requests")
+          && toollessExitTookTool("codex", #"{"type":"item.started","item":{"type":"command_execution"}}"#)
+          && toollessExitTookTool("codex", "noise\n" + #"{"type":"thread.started","thread_id":"t"}"#)
+          && isAuthErrorText(toollessFailureText("codex", out: "Not logged in \u{00B7} Please run /login", err: ""))
+          && hostCLISplit("a\nb\n\nM\nerr\n", mark: "M") == ("a\nb\n", "err\n") && hostCLISplit("\nM\n", mark: "M") == ("", "")
+          && hostCLISplit("lost", mark: "M") == ("lost", "") && hostCLISplit("M\nerr", mark: "M") == ("", "err"))
     _ = (StatusInk.needs, StatusInk.yourMove, StatusInk.working, StatusInk.crashed, StatusInk.queued, StatusInk.done,
          StatusInk.needsInk, StatusInk.crashedInk, StatusInk.workingInk, bg, fg, card, surface, line, edge, dim, sub, bubble, accent,
          sys(size: 13), sys(size: 13, design: .monospaced), sys(size: 13, face: "Menlo"), chatFace(size: 13))
@@ -749,8 +779,66 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && !isLimitErrorText("line 429: syntax error")
               && !isLimitErrorText("all good")
               && isAuthErrorText("Please run /login") && !isLimitErrorText("Please run /login")
+              && isAuthErrorText("Error: authentication required. Run 'agy' to log in, then retry.")
+              && isAuthErrorText("error: authentication failed or timed out")
               && cappedNow && uncappedAfterReset && scopedCap
               && fbPersisted && noSpuriousFallbackWrite && savedModelFallbacks("modelFallbacks") == nil)
+    }
+    do {
+        let saved = ["model", "modelFallbacks", "effort", "nextModel", "nextEffort", "nextFallbacks"].map { ($0, ud.object(forKey: $0)) }
+        defer { for (k, v) in saved { if let v { ud.set(v, forKey: k) } else { ud.removeObject(forKey: k) } } }
+        let core = Core()
+        let codex = ModelFallback(harness: "codex", model: "gpt-6-luna", effort: "medium")
+        let agy = ModelFallback(harness: "agy", model: "gemini-4-neon-low", effort: "low")
+        for (first, backup) in [(codex, agy), (agy, codex)] {
+            core.localLimitUntil = [:]
+            core.model = first.model; core.effort = first.effort; core.modelFallbacks = [backup]
+            core.nextModel = backup.model; core.nextEffort = backup.effort; core.nextFallbacks = [first]
+            check("desktop helpers follow their own primary and effort (\(first.harness))",
+                  core.helperChain(.look) == [first, backup] && core.helperChain(.status) == [backup, first])
+            core.recordLocalLimit(first.harness)
+            check("desktop helpers skip a capped provider (\(first.harness))",
+                  core.helperChain(.look) == [backup] && core.helperChain(.status) == [backup])
+            core.recordLocalLimit(backup.harness)
+            check("desktop helpers stop when all are capped", core.helperChain(.look).isEmpty && core.helperChain(.status).isEmpty)
+        }
+        core.localLimitUntil = [:]
+        core.model = agy.model; core.effort = agy.effort; core.modelFallbacks = [codex]
+        core.nextModel = agy.model; core.nextEffort = agy.effort; core.nextFallbacks = [codex]
+        let now = Date().timeIntervalSince1970
+        func pool(_ label: String, resets: TimeInterval) -> [[String: Any]] {
+            [["id": "agy", "name": "Antigravity", "state": "ok", "at": now, "windows": [["label": label, "pct": 100, "resets": resets]]]]
+        }
+        core.updateUsageCaps(pool("Gemini", resets: now + 300))
+        check("desktop helpers skip a model whose own pool is full, for restyling and status",
+              core.helperChain(.look) == [codex] && core.helperChain(.status) == [codex])
+        core.updateUsageCaps(pool("Claude", resets: now + 300))
+        check("a full pool of another family leaves the model usable", core.helperChain(.look) == [agy, codex])
+        // agy's Claude and GPT pools come only in `pools` (usage.view), with their family; the meters' `windows` don't show them
+        let claudeOnAgy = ModelFallback(harness: "agy", model: "agy:claude-sonnet-5-5-low", effort: "low")
+        core.modelFallbacks = [claudeOnAgy, codex]
+        core.updateUsageCaps([["id": "agy", "at": now, "windows": [["label": "Gemini", "pct": 10]],
+                               "pools": [["label": "Gemini", "pct": 10], ["label": "5h", "pct": 100, "resets": now + 300, "family": "Claude"]]]])
+        check("a full Antigravity Claude pool, seen only in pools, skips its Claude model and keeps Gemini",
+              core.helperChain(.look) == [agy, codex])
+        // a Gemini group's full 5h (its family in pools) holds Gemini models only, not the whole harness
+        core.updateUsageCaps([["id": "agy", "at": now, "windows": [["label": "5h", "pct": 100, "resets": now + 300]],
+                               "pools": [["label": "5h", "pct": 100, "resets": now + 300, "family": "Gemini"]]]])
+        check("a Gemini-scoped 5h window leaves Antigravity's Claude model usable",
+              core.helperChain(.look) == [claudeOnAgy, codex] && core.isLocallyCapped("agy", model: "gemini-4-neon-low"))
+        core.modelFallbacks = [codex]
+        core.updateUsageCaps(pool("Gemini", resets: now - 1))
+        check("the model comes back once its pool resets", core.helperChain(.look) == [agy, codex] && core.helperChain(.status) == [agy, codex])
+        check("usage pools follow harness_limits' family rules",
+              usageWindowApplies("agy", label: "Gemini", note: "", model: "gemini-4-neon-low")
+              && !usageWindowApplies("agy", label: "Gemini", note: "", model: "claude-opus-5-5")
+              && usageWindowApplies("agy", label: "5h", note: "", model: "gpt-6-luna")
+              && !usageWindowApplies("agy", label: "5h", note: "Claude and GPT models", model: "gemini-4-neon-low")
+              && usageWindowApplies("claude", label: "Opus", note: "", model: "claude-opus-5-5")
+              && !usageWindowApplies("claude", label: "Opus", note: "", model: "claude-haiku-5-5"))
+        core.updateUsageCaps(nil)
+        core.model = "opencode"; core.modelFallbacks = [codex]
+        check("an unsupported primary skips to a writer", core.helperChain(.look) == [codex])
     }
     do {  // Settings durations: "NaN" / "∞" typed in the field, or a NaN already saved, never reach the page (a NaN boot dict dropped term.bootstrap)
         let saved = ["sidebarSlide", "rideTime"].map { ($0, ud.object(forKey: $0)) }  // --selftest runs this on the real defaults
@@ -3000,4 +3088,95 @@ func runSettingsChoiceAccessibilityTest(check: (String, Bool) -> Void) {
     let button = choice()
     check("Settings choice exposes a named button and activates through accessibility",
           button?.accessibilityRole?() == .button && button?.accessibilityPerformPress?() == true && presses == 1)
+}
+
+/// Use real pipes, exit codes and stream framing without relying on a signed-in CLI.
+func runDesktopAnswerTests(check: (String, Bool) -> Void) {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let saved = ["codexBin", "agyBin"].map { ($0, ud.object(forKey: $0)) }
+    defer {
+        try? FileManager.default.removeItem(at: dir)
+        for (k, v) in saved { if let v { ud.set(v, forKey: k) } else { ud.removeObject(forKey: k) } }
+    }
+    do {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        let app = App()
+        let codex = ModelFallback(harness: "codex", model: "codex", effort: "low")
+        let agy = ModelFallback(harness: "agy", model: "agy", effort: "low")
+        func install(_ name: String, _ body: String) throws {
+            let url = dir.appendingPathComponent(name)
+            try ("#!/bin/bash\nset -euo pipefail\ncat >/dev/null\n" + body).write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+            ud.set(url.path, forKey: name + "Bin")
+        }
+        func reply(_ chain: [ModelFallback]) -> String? {
+            var result: String?
+            app.desktopAnswer("Write a status", chain: chain) { result = $0 }
+            return spin(until: { result != nil }) ? statusReply(result ?? "") : nil
+        }
+        func codexSays(_ text: String) -> String {  // codex exec --json's stdout for one reply
+            let message = #"{"type":"item.completed","item":{"type":"agent_message","text":"# + text + "}}"
+            return "echo " + shellQuote(message) + "; echo " + shellQuote(#"{"type":"turn.completed"}"#)
+        }
+        try install("codex", codexSays(#""{\"line\":\"Codex\"}""#))
+        try install("agy", #"echo '{"event":"result","result":{"status":"SUCCESS","response":"{\"line\":\"Antigravity\"}"}}'"#)
+        check("desktop helpers read each CLI alone", reply([codex]) == "Codex" && reply([agy]) == "Antigravity")
+        try install("codex", "echo 'HTTP 429' >&2; exit 1")
+        check("desktop helpers retry after a quota error", reply([codex, agy]) == "Antigravity" && app.greenlight.isLocallyCapped("codex"))
+        app.greenlight.localLimitUntil = [:]
+        // a plain quota or sign-in line at exit 0 is codex's own, never a tool step: it holds codex or moves on
+        try install("codex", "echo 'HTTP 429 Too Many Requests'")
+        check("desktop helpers retry after a plain quota line at exit 0", reply([codex, agy]) == "Antigravity" && app.greenlight.isLocallyCapped("codex"))
+        app.greenlight.localLimitUntil = [:]
+        try install("codex", "echo 'warning: config file ignored'; echo 'Not logged in \u{00B7} Please run /login' >&2")
+        check("desktop helpers move on from a plain sign-in line at exit 0", reply([codex, agy]) == "Antigravity" && !app.greenlight.isLocallyCapped("codex"))
+        // a dev copy's run on the host's CLI, through the real shell template (under noclobber, as a login profile may set):
+        // its stderr comes back apart from the reply
+        let fakeShell = dir.appendingPathComponent("loginsh")
+        try "#!/bin/sh\nset -C\neval \"$2\"\n".write(to: fakeShell, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeShell.path)
+        let savedSsh = sshOverride
+        defer { sshOverride = savedSsh }
+        sshOverride = { remote, _, stdin, onLine, onExit in
+            let p = Process(), inPipe = Pipe(), outPipe = Pipe()
+            p.executableURL = URL(fileURLWithPath: "/bin/sh"); p.arguments = ["-c", remote]
+            p.environment = ["SHELL": fakeShell.path, "PATH": dir.path + ":/usr/bin:/bin", "HOME": NSHomeDirectory()]
+            p.standardInput = inPipe; p.standardOutput = outPipe; p.standardError = FileHandle.nullDevice
+            guard (try? p.run()) != nil else { onExit(-1); return p }
+            inPipe.fileHandleForWriting.write(Data(stdin.utf8)); try? inPipe.fileHandleForWriting.close()
+            let text = String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            p.waitUntilExit()
+            var lines = text.components(separatedBy: "\n")
+            if lines.last == "" { lines.removeLast() }
+            lines.forEach(onLine); onExit(p.terminationStatus)
+            return p
+        }
+        func hostRun(_ body: String) throws -> (code: Int32, out: String, err: String) {
+            try install("codex", body)
+            let inv = llmInvocation("Write a status", model: "codex")
+            var got: (Int32, String, String)?
+            askHostCLI(inv.shell, stdin: inv.stdin, on: "devbox") { got = ($0, $1, $2) }
+            return got ?? (-1, "", "")
+        }
+        let ok = try hostRun("echo 'Reading prompt from stdin...' >&2; " + codexSays(#""{\"line\":\"Codex\"}""#))
+        let hostSignedOut = try hostRun("echo 'Error: Not logged in. Run `codex login`' >&2; exit 1")
+        check("a dev copy's host CLI run keeps stderr out of the reply and hands it to the sign-in check",
+              ok.code == 0 && statusReply(toollessReply("codex", ok.out)) == "Codex" && ok.err.contains("Reading prompt")
+              && hostSignedOut.code == 1 && hostSignedOut.out.isEmpty && isAuthErrorText(toollessFailureText("codex", out: hostSignedOut.out, err: hostSignedOut.err)))
+        try install("codex", codexSays(#""{\"line\":\"Codex\"}""#))
+        try install("codex", codexSays(#""palette""#))
+        try install("agy", #"echo '{"event":"result","result":{"status":"ERROR","error":"Individual quota reached"}}'"#)
+        var look: String?
+        app.desktopAnswer("Restyle", chain: [agy, codex]) { look = $0 }
+        check("desktop helpers retry after a stream quota error", spin(until: { look != nil })
+              && look?.trimmingCharacters(in: .whitespacesAndNewlines) == "palette" && app.greenlight.isLocallyCapped("agy"))
+        app.greenlight.localLimitUntil = [:]
+        // Antigravity's real signed-out failure: its stderr lines and result envelope, exit 1
+        try install("agy", #"echo "Error: authentication required. Run 'agy' to log in, then retry." >&2; echo 'error: authentication failed or timed out' >&2; "#
+                    + #"echo '{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"authentication failed or timed out"}}'; exit 1"#)
+        var signedOut: String?
+        app.desktopAnswer("Restyle", chain: [agy, codex]) { signedOut = $0 }
+        check("desktop helpers move on from a signed-out Antigravity", spin(until: { signedOut != nil })
+              && signedOut?.trimmingCharacters(in: .whitespacesAndNewlines) == "palette" && !app.greenlight.isLocallyCapped("agy"))
+    } catch { check("desktop helper CLI setup", false) }
 }

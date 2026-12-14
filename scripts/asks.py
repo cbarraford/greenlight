@@ -273,7 +273,8 @@ def compose(text, key, ws, kind, ask, auto_ok=False):
 def write_for(name):
     """You opened the answer window on a Full send workspace that needs you, and the app holds no question for it (it was answered,
     dismissed, or held back as a repeat): send its open one again, or have one written. Keyed by the workspace, so close_stale closes
-    it once the workspace stops waiting on you. Greenlight never answers this one itself. {"kind": "written"}, or None when nothing
+    it once the workspace stops waiting on you. Greenlight never answers this one itself. {"kind": "written"} only once a question
+    went out to the outbox naming this workspace (the app shows it on that puck), {"error": why} when none did, or None when nothing
     of yours is waiting there."""
     import fullsend  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
@@ -286,11 +287,29 @@ def write_for(name):
     if rec:
         # without answers of its own, the caller's options go out again: its reader takes `choice` from them
         opts = "" if rec.get("acts") or not rec.get("options") else f"\nOptions: {' | '.join(rec['options'])}"
-        greenlight.ping(rec["question"] + opts, rec["key"], [row["id"]], rec.get("kind"), ask=True, reuse=rec)
+        sent = greenlight.ping(rec["question"] + opts, rec["key"], [row["id"]], rec.get("kind"), ask=True, reuse=rec, never_auto=True)
     else:
         what = nx.get("action") or "it needs you"
-        greenlight.ping(f"{row['name']}: {what[0].upper()}{what[1:]}. What should happen next?", key=row["id"], ws=[row["id"]], kind="asked", ask=True)
+        sent = greenlight.ping(f"{row['name']}: {what[0].upper()}{what[1:]}. What should happen next?", key=row["id"], ws=[row["id"]], kind="asked", ask=True,
+                               never_auto=True)
+    if why := _not_written(sent, row, greenlight.outbox_events()):
+        return {"name": name, "error": why}
     return {"name": name, "kind": "written"}
+
+
+def _not_written(sent, row, events):
+    """Why greenlight.ping's result is no question the app will show on this workspace's puck, or "" when it is one."""
+    rid = (sent or {}).get("asked")
+    if not rid:
+        return "it was held back" if (sent or {}).get("held") else "it was answered for you" if (sent or {}).get("auto") else "nothing was sent"
+    ev = next((e for e in reversed(events) if e.get("record") == rid and e.get("text")), None)
+    if not ev:
+        return "nothing was sent"
+    if ev.get("auto"):  # the app files it under Answered, never on the puck
+        return "it was answered for you"
+    if row["name"] not in (ev.get("ws") or []):
+        return "it went out for another workspace"
+    return ""
 
 
 # ---- carrying an answer out

@@ -2284,7 +2284,7 @@ def test_scope_review_evidence_and_cache(gl_home, monkeypatch):
     _, schema, keys = decide.haiku_prompt({}, q)
     raw = {"q0": {"p_yes": 0.1, "evidence": evidence}}
     assert decide._claude_answers({"result": json.dumps(raw)}, schema) == raw
-    assert decide.haiku_parse(q, keys, raw)["q"]["evidence"] == evidence
+    assert decide.haiku_parse(q, keys, schema, raw)["q"]["evidence"] == evidence
 
 
 def test_each_question_says_which_fields_it_answers_with():
@@ -3409,3 +3409,16 @@ def test_a_verified_push_turn_respects_a_linked_workspaces_decision(unpublished,
     assert orchestrate.local_ahead(row)
     done = orchestrate.act_one(row, row["name"], act, {}, None, [row, peer])
     assert not launches and "another workspace has a user decision" in done[0]
+
+
+def test_parked_worker_on_an_unchanged_failure_is_not_redispatched_every_tick(recovery, monkeypatch):
+    """#612: each worker parks idle ("already broken on main", nothing pushed) and Chief answers every question
+    "dispatch again". Ticks on the same ci_green@sha and run stop at the automatic attempt limit, not one launch per tick."""
+    row, launches, tick = recovery
+    monkeypatch.setitem(decide.BACKENDS, "haiku", lambda state, qs, cfg: {
+        k: {"choice": list(q["options"])[0], "index": 0, "confidence": .97, "provider": "haiku", "probs": {}} for k, q in qs.items()})
+    for _ in range(30):
+        tick(360)
+        if launches:
+            row["agent"].update(state="waiting", type=launches[-1][0], last="Parked until main passes native-ui. Next: none")
+    assert len(launches) == orchestrate.MAX_AUTO_ATTEMPTS
