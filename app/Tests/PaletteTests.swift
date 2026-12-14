@@ -307,14 +307,20 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
     let devboxWsFact = devboxHostFacts.first { $0.label == "Workspaces" }?.value
     // In Basement on an out-of-scope open tab, This tab actions stay usable while out-of-scope histBack and savedCmd stay hidden
     let authBasementIds = Set(buildFor(["pauth"], floor: "basement").map(\.id))
-    // A pathless puck with no repo and an ambiguous name shared by trees in Auth and Metrics is not misattributed to either
-    let ambigPucks = multiPucks + [["name": "shared-name", "path": "", "repo": "", "state": "working"]]
+    // A pathless puck with no repo and an ambiguous name shared by trees in Auth and Metrics is not misattributed to either;
+    // a pathless puck uniquely matching a dir-owned repo-less tree inherits that tree's path and belongs to Auth, not No Man's Land.
+    let ambigPucks = multiPucks + [
+        ["name": "shared-name", "path": "", "repo": "", "state": "working"],
+        ["name": "dir-tree", "path": "", "repo": "", "state": "needs"],
+    ]
     let ambigTrees: [String: Any] = ["trees": ((multiTrees["trees"] as? [[String: Any]]) ?? []) + [
         ["name": "shared-name", "path": "/w/metrics/shared-name", "project": "acme/metrics", "branch": "metrics-branch", "host": "devbox"],
     ]]
-    let ambigAuthIds = Set(buildFor(["pauth"], pucks: ambigPucks, trees: ambigTrees).map(\.id))
+    let ambigAuthItems = buildFor(["pauth"], pucks: ambigPucks, trees: ambigTrees)
+    let ambigAuthIds = Set(ambigAuthItems.map(\.id))
     let ambigMetricsIds = Set(buildFor(["pmetrics"], pucks: ambigPucks, trees: ambigTrees).map(\.id))
     let ambigNmlIds = Set(buildFor([""], pucks: ambigPucks, trees: ambigTrees).map(\.id))
+    let dirPuckMergedInAuth = ambigAuthItems.contains { $0.id == "ws:dir-tree" && $0.group == "needs" }
     check("palette project scope: single project filters workspaces, tabs, curWs-bound actions, history, saved commands, host counts and cfg.hosts",
           authIds.contains("ws:/w/auth/auth-fix") && authIds.contains("ws:/w/auth/shared-name")
           && authIds.contains("ws:/w/auth/remote-only") && authIds.contains("ws:/w/notes/sub")
@@ -327,6 +333,7 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
           && authIds.contains("termAct:newWs") && !authIds.contains("termAct:histBack") && authIds.contains("termAct:histForward")
           && authBasementIds.contains("termAct:splitRight") && !authBasementIds.contains("termAct:histBack") && !authBasementIds.contains("savedCmd:cmd:0")
           && !ambigAuthIds.contains("ws:shared-name") && !ambigMetricsIds.contains("ws:shared-name") && ambigNmlIds.contains("ws:shared-name")
+          && dirPuckMergedInAuth && !ambigNmlIds.contains("ws:dir-tree")
           && authIds.contains("host:@local") && authIds.contains("host:@devbox") && !authIds.contains("host:@gpu-box")
           && authIds.contains("proj:__all__") && authIds.contains("proj:pmetrics")
           && devboxWsFact == "2"

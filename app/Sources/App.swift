@@ -1080,7 +1080,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let projectsList = effectiveProjList()
         let configuredList = savedProjects
         let rawOnly = windowPick(anchorWin)
-        let activeOnly: [String]? = rawOnly.flatMap { projectsLoaded ? live($0) : $0 }
+        let activeOnly: [String]? = projectsLoaded ? live(rawOnly) : rawOnly
         let forwardedList = Array(tunnels.keys)
         let build: ([String: Any]?) -> [PaletteItem] = { [weak self] termSnap in
             guard let self else { return [] }

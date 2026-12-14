@@ -444,8 +444,7 @@ struct PaletteProjectScope {
                     namedProjects: projs
                 ) == onlyId
             }
-            if let home = mainTrees.first(where: { $0["cfg"] is [String: Any] }),
-               let cfg = home["cfg"] as? [String: Any],
+            if let cfg = mainTrees.lazy.compactMap({ $0["cfg"] as? [String: Any] }).first,
                let cfgHosts = cfg["hosts"] as? [String] {
                 hostRestrict = Set(cfgHosts)
             }
@@ -476,7 +475,7 @@ struct PaletteProjectScope {
     }
 
     /// Owning project id (`""` for No Man's Land) for a workspace or tab.
-    func ownerId(path: String, repo: String) -> String {
+    private func ownerId(path: String, repo: String) -> String {
         Self.ownerId(path: path, repo: repo, repoOwner: repoOwner, namedProjects: namedProjects)
     }
 
@@ -591,8 +590,9 @@ enum PaletteBuilder {
                 let path = p["path"] as? String ?? ""
                 let name = p["name"] as? String ?? ""
                 let matchedTree = !path.isEmpty ? allTrees.byPath[path] : (!name.isEmpty ? allTrees.uniqueByName[name] : nil)
+                let effectivePath = !path.isEmpty ? path : ((matchedTree?["path"] as? String) ?? "")
                 let repo = nonEmpty(p["repo"] as? String) ?? nonEmpty(matchedTree?["project"] as? String) ?? ""
-                return scope.includesWorkspace(path: path, repo: repo)
+                return scope.includesWorkspace(path: effectivePath, repo: repo)
             }
         } ?? pucks
 
@@ -1040,11 +1040,13 @@ enum PaletteBuilder {
             let canonicalTag = "@\(local ? "local" : h)"
             // terminal.html's HOMES uses "" for the primary GREENLIGHT_HOST and "@<name>" for all other hosts.
             let hostKey = isPrimary ? "" : canonicalTag
-            let hasHostTabs = rawTabs.contains {
-                let tw = ($0["ws"] as? String) ?? ""
-                return tw == hostKey || tw == canonicalTag
+            if let projectScope {
+                let hasHostTabs = rawTabs.contains {
+                    let tw = ($0["ws"] as? String) ?? ""
+                    return tw == hostKey || tw == canonicalTag
+                }
+                if !projectScope.includesHost(h, hasOpenTabs: hasHostTabs) { return nil }
             }
-            if let projectScope, !projectScope.includesHost(h, hasOpenTabs: hasHostTabs) { return nil }
             let title = local ? localHostLabel : h
             let wsCount = rawTrees.filter {
                 let th = ($0["host"] as? String) ?? primaryHost
