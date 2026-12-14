@@ -1331,12 +1331,13 @@ def _review_question_delivered(hold):
 
 
 def _answer_releases(ans):
-    """A hold's "retry on next tick | leave it" answer that lets re-review go on: the retry option, or an action picked from
-    the inbox's reworded answers (asks.OWN: an agent was sent to fix it; `choice` is None for those). Leave it holds."""
+    """A hold's "retry on next tick | leave it" answer that lets re-review go on: the retry option, or a completed action
+    picked from the inbox's reworded answers (asks.OWN: an agent ran to fix it; `choice` is None for those). Leave it holds."""
+    if ans.get("did") in ("stale", "late", "failed"):
+        return False
     if ans.get("choice") is not None:
         return ans["choice"] == 0
-    acts, i = ans.get("acts") or [], ans.get("picked")
-    return isinstance(i, int) and 0 <= i < len(acts) and acts[i].get("id") in asks.OWN
+    return (asks.chosen(ans) or {}).get("id") in asks.OWN and ans.get("did") in ("done", "over")
 
 
 def _review_plan(r, card, sha, target, records):
@@ -1349,9 +1350,11 @@ def _review_plan(r, card, sha, target, records):
     if (hold.get("sha"), hold.get("target")) != (sha, target):
         return action
     ans = fork_answer(hold, ws_state.decision_records() if records is None else records)
-    if ans and (ans.get("id") or ans["answered"]) == hold.get("consumed"):
+    if ans and ((ans.get("id") or ans["answered"]) == hold.get("consumed") or ans.get("did") in ("stale", "late", "failed")):
         ans = None
     if ans and ans.get("answer_via") != "auto":
+        if ans.get("choice") is None and (asks.chosen(ans) or {}).get("id") in asks.OWN and not ans.get("did"):
+            return {"do": "skip", "why": "diff re-review waits for the chosen action to run"}
         if not _answer_releases(ans):
             return {"do": "skip", "why": "the user paused diff re-review"}
         return action | {"retry_review": ans.get("id") or ans["answered"]}
@@ -1527,7 +1530,7 @@ def _rereview_fail_closed(r, name, sha, target, summary, reason):
     if r.get("_retry_review") or not _review_question_delivered(hold):
         url = mr.get("web_url") or ""
         sent = greenlight.ping(f"{name}: {reason.lower()} at {sha[:8]} ({hold['summary']}). {url}\nOptions: retry on next tick | leave it",
-                               key=ping_key, ws=[r["id"]], kind="agent-stuck", ask=True)
+                               key=ping_key, ws=[r["id"]], kind="agent-stuck", ask=True, never_auto=True)
         if not sent:
             return [f"left {name}: diff re-review failed closed, retry question could not be delivered"]
     with ws_state.lock():
