@@ -2741,31 +2741,36 @@ def _check_custom(step, mr, ws):
 
 
 def _change_lines(path, sha, target):
-    """sha's own change against its base on target: {file: sorted added/removed lines}, no context or line numbers, so a rebase
-    that moved only the base reads the same. None when git can't say, or a binary file's content isn't in the text."""
+    """sha's own change against its base on target: ({file: [hunk, ...]}, base), each hunk its enclosing function's name (git's
+    hunk header context) and its added/removed lines in order, no context or line numbers, so a rebase that moved only the base
+    reads the same while a line moved or reordered doesn't. None when git can't say, or on a binary file."""
     try:
         base = subprocess.run(["git", "-C", path, "merge-base", sha, target], capture_output=True, text=True, timeout=30).stdout.strip()
         if not base:
             return None
-        diff = subprocess.run(["git", "-C", path, "diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames", base, sha],
+        diff = subprocess.run(["git", "-C", path, "diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+                               "--submodule=short", base, sha, "--"],
                               capture_output=True, text=True, timeout=60, check=True).stdout
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return None
-    files: dict[str, list[str]] = {}
-    cur: list[str] = []
-    in_hunk = False
+    files: dict[str, list[list[str]]] = {}
+    cur: list[list[str]] | None = None
+    hunk: list[str] | None = None
     for line in diff.splitlines():
         if line.startswith("diff --git "):
-            cur, in_hunk = files.setdefault(line, []), False
+            cur, hunk = files.setdefault(line, [[]]), None
+        elif cur is None:
+            return None  # text before any file header (a submodule summary from someone's config): can't say
         elif line.startswith("@@"):
-            in_hunk = True
-        elif in_hunk:
-            cur.append(line)  # -U0: every hunk line is an added or removed one, whatever it starts with after that
+            hunk = [line.split("@@", 2)[-1].strip()]  # the function the hunk is in; its line numbers move in a rebase
+            cur.append(hunk)
+        elif hunk is not None:
+            hunk.append(line)  # -U0: every hunk line is an added or removed one, whatever it starts with after that
         elif line.startswith("Binary files "):
             return None  # ponytail: no carry over a binary change; compare post-image blobs if that ever matters
         elif line.startswith(("new file mode", "deleted file mode", "old mode", "new mode")):
-            cur.append(line)
-    return {f: sorted(lines) for f, lines in files.items()}
+            cur[0].append(line)
+    return files, base
 
 
 SHA_RE = re.compile(r"[0-9a-f]{7,40}")
@@ -2773,14 +2778,22 @@ SHA_RE = re.compile(r"[0-9a-f]{7,40}")
 
 @functools.lru_cache(maxsize=256)
 def _same_change(path, old, new, target):
-    """new is old rebased with the PR's own added and removed lines untouched (a conflict resolution that changed any isn't).
-    Cached per process: a scan asks once per head, not once per evaluate."""
+    """new is old rebased with the PR's own added and removed lines untouched, in the same order and functions (a conflict
+    resolution that changed any isn't). On an unmoved base only the very same tree is. Cached per process: a scan asks once per
+    head, not once per evaluate."""
     if not (path and SHA_RE.fullmatch(old or "") and SHA_RE.fullmatch(new or "") and os.path.isdir(path)):
         return False
-    if subprocess.run(["git", "-C", path, "cat-file", "-e", f"{old}^{{commit}}"], capture_output=True).returncode:
+    a, b = _change_lines(path, old, target), _change_lines(path, new, target)
+    if not (a and b and a[0] and a[0] == b[0]):
         return False
-    a = _change_lines(path, old, target)
-    return bool(a) and a == _change_lines(path, new, target)
+    if a[1] != b[1]:
+        return True
+    try:  # same base: no rebase happened, so a line moved to an equal spot elsewhere would read the same; ask for the same tree
+        trees = subprocess.run(["git", "-C", path, "rev-parse", f"{old}^{{tree}}", f"{new}^{{tree}}"],
+                               capture_output=True, text=True, timeout=30, check=True).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return len(trees) == 2 and trees[0] == trees[1]
 
 
 def _carry_verify(proj, mr, workspace):
@@ -2795,14 +2808,21 @@ def _carry_verify(proj, mr, workspace):
         return None
     if not _same_change((workspace or {}).get("path"), old, head, f"origin/{target}"):
         return None
-    if (mr.get("head_pipeline") or {}).get("status") != "success":
+    st = (mr.get("head_pipeline") or {}).get("status")
+    if st in LIVE_PIPELINE:
         return "wait"  # the new head's CI is what vouches for the new base
+    if st != "success":
+        return None  # no CI, or a run that failed, was skipped or waits on a person: nothing vouches for the new base
     with (STATE / "verify.lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         vs = verifications()
         cur = vs.get(key)
+        if cur and cur.get("verdict") == "pass" and cur.get("sha") == head:
+            return "moved"  # another scan carried it first
         if not cur or cur.get("sha") != old or cur.get("verdict") != "pass":
             return None
+        # the verifier sent to old passed: keep it on the record (ws_state.moved_on), as verify_record does
+        cur["checked"] = [c for c in [[old, cur.get("ts") or 0], *(cur.get("checked") or [])] if c[0] and c[0] != head][:10]
         cur["carried"] = {"from": (cur.get("carried") or {}).get("from") or old, "ts": int(time.time())}
         cur["sha"] = head
         tmp = f.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")

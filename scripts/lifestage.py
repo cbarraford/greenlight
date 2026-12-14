@@ -417,6 +417,8 @@ def _place_verification(nxt, mr, owner, why):
         if nxt.get("cascade"):  # stacks.py: the MR it was stacked on merged (or the stack is malformed)
             return _place_cascade(nxt["cascade"], owner, why, ref, into)
         return spot("verify", "mergeable", "author", "agent", "Fix conflicts", f"{subject} conflicts with {into}. Start an agent to rebase it.", why)
+    if owner == "ci":  # verified: a green run on the rebased head carries its pass (greenlight._carry_verify)
+        return spot("verify", "pipeline-running", "ci", "others", do=f"Waiting for the pipeline on {ref}: a green run keeps its verified pass.", why=why)
     if owner == "me":
         return spot("verify", "author-check", "author", "you", "Look at the verification",
                     f"The verifier couldn't pass {ref}. {sentence(why)} Read its evidence, then fix it and record a verdict yourself, "

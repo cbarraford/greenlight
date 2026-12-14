@@ -1440,6 +1440,15 @@ assert greenlight.verifications()["octo/carry#7"]["sha"] == _old
 assert greenlight._check_verify("octo/carry", _cmr(_new), _cws) is None  # green: the pass moved, its scenarios still count
 _cv = greenlight.verifications()["octo/carry#7"]
 assert _cv["sha"] == _new and _cv["carried"]["from"] == _old and _cv["verdict"] == "pass", _cv
+assert _cv["checked"][0][0] == _old  # the verifier sent to _old passed: ws_state.moved_on still credits it after the carry
+import ws_state
+assert ws_state.moved_on({"sig": f"verified@{_old}", "ts": 1}, {"mr": {"sha": "f" * 40, "verify": _cv}})
+assert greenlight._carry_verify("octo/carry", _cmr(_new), _cws) is None  # already at the head: nothing to carry
+_cv2 = dict(_cv, sha=_old)  # a second scan that read _old before the first one's write: the carry it lost still counts
+with mock.patch.object(greenlight, "verifications", side_effect=[{"octo/carry#7": _cv2}, greenlight.verifications()]):
+    assert greenlight._carry_verify("octo/carry", _cmr(_new), _cws) == "moved"
+_life = lifestage.place({"mr": {"ref": "!7"}, "next": {"step": "verified", "owner": "ci", "action": "waiting on CI"}})
+assert _life["pile"] == "waiting" and _life["blocker"] == "ci", _life  # waiting on CI to carry the pass is not the user's to start
 lifestage.scenarios_save(_cr, ["it counts to four", "it counts to five"])  # a pin added since: a verifier proves it
 assert greenlight._check_verify("octo/carry", _cmr(_new), _cws)[1].startswith("Verify required scenarios")
 lifestage.scenarios_save(_cr, ["it counts to four"])
@@ -1448,6 +1457,41 @@ _d1 = _commit("c.txt", "++ one\n", "c1")
 _d2 = _commit("c.txt", "++ two\n", "c2")
 assert greenlight._change_lines(_cr, _d1, "origin/main") != greenlight._change_lines(_cr, _d2, "origin/main")
 assert not greenlight._same_change(_cr, "--output=x", _d2, "origin/main")  # never a git option
+_g("reset", "-q", "--hard", _new)
+# no CI, or a run that ended any way but green, vouches for nothing: verify again rather than wait for a run that won't come
+for _st in (None, "skipped", "manual", "failed"):
+    greenlight.verify_record("octo/carry", 8, "pass", sha=_old, summary="tried it", workspace=_cr,
+                             scenarios=[{"name": "it counts to four", "ok": True, "sha": _old, "note": "counted"}], **GRADED)
+    _v8 = greenlight._check_verify("octo/carry", dict(_cmr(_new), iid=8, head_pipeline=_st and {"status": _st}), _cws)
+    assert _v8[0] == "agent" and "Re-verify" in _v8[1], (_st, _v8)
+    assert greenlight.verifications()["octo/carry#8"]["sha"] == _old, _st
+_g("reset", "-q", "--hard", _new)
+# a reordered line, or one moved into another function, is a new change; and with no rebase only the same tree carries
+_g("switch", "-q", "-c", "shape", "main")
+_commit("f.py", "def f():\n    pass\n\n\ndef g():\n    pass\n", "funcs")
+_g("update-ref", "refs/remotes/origin/main", "shape")
+_s1 = _commit("f.py", "def f():\n    pass\n    lock()\n    work()\n\n\ndef g():\n    pass\n", "s1")
+_g("reset", "-q", "--hard", "HEAD~1")
+_s2 = _commit("f.py", "def f():\n    pass\n    work()\n    lock()\n\n\ndef g():\n    pass\n", "s2")
+assert not greenlight._same_change(_cr, _s1, _s2, "origin/main")  # same lines, reordered
+_g("reset", "-q", "--hard", "HEAD~1")
+_s3 = _commit("f.py", "def f():\n    pass\n\n\ndef g():\n    pass\n    lock()\n    work()\n", "s3")
+assert not greenlight._same_change(_cr, _s1, _s3, "origin/main")  # same lines, another function
+_g("reset", "-q", "--hard", "HEAD~1")
+_g("commit", "-q", "--allow-empty", "-m", "nothing")
+_s4 = _commit("f.py", "def f():\n    pass\n    lock()\n    work()\n\n\ndef g():\n    pass\n", "s1 again")
+assert greenlight._same_change(_cr, _s1, _s4, "origin/main")  # same base, same tree: carries
+_g("switch", "-q", "feat")
+# a submodule summary or a textconv driver from the user's git config never hides part of the change
+_g("config", "diff.submodule", "log")
+_g("config", "diff.hide.textconv", "true")
+with open(os.path.join(_cr, ".git/info/attributes"), "w") as h:
+    h.write("*.bin diff=hide\n")
+_t1 = _commit("t.bin", "\0one", "bin one")
+_g("reset", "-q", "--hard", "HEAD~1")
+_t2 = _commit("t.bin", "\0two", "bin two")
+assert greenlight._change_lines(_cr, _t1, "origin/main") is None and not greenlight._same_change(_cr, _t1, _t2, "origin/main")
+_g("config", "--unset", "diff.submodule")
 _g("reset", "-q", "--hard", _new)
 # a conflict resolution that changed the PR's own lines is a new change: verified again
 _g("switch", "-q", "main")
