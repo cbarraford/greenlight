@@ -250,6 +250,9 @@ def test_basement_launch_timeout_checks_exact_session_and_workspace(tmp_path, mo
             # A workspace with the same path prefix must never count as a successful launch.
             workspace = tmp_path if receipt == "match" else tmp_path.with_name(tmp_path.name + "-other")
             return f"GREENLIGHT_WORKSPACE={workspace}\n"
+        if args[:3] == ("capture-pane", "-p", "-t"):
+            assert args[3] == "%7"
+            return "⠋ Working\n"
         assert args == ("display-message", "-p", "-t", "=" + starts[0] + ":", "#{pane_id}")
         if receipt == "pane_timeout":
             raise subprocess.TimeoutExpired("tmux", timeout=20)

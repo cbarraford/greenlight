@@ -1087,6 +1087,7 @@ class SessionTrustTests(unittest.TestCase):
                                                                       "next": {"step": "review", "owner": "agent", "action": "review it"}}),
             mock.patch.object(greenlight, "orca", return_value=launch_out),
             mock.patch.object(greenlight, "CONFIG", {**greenlight.CONFIG, "agents": ["agy"]}),
+            mock.patch.object(harness, "subscription_eligible", return_value=([("agy", None, None)], [])),
         ):
             r = dash.run("mr-42", "review it", worktree_id=review_wt, kind="review")
         self.assertIs(r["ok"], False)
