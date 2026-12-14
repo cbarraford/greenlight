@@ -75,6 +75,7 @@ def _patch_loaded_modules(monkeypatch, home: Path) -> None:
         "orchestrate": {"LOG": home / "log.jsonl"},
         "trust": {"HOME": home, "STORE": home / "trusted_playbooks.json"},
         "stacks": {"STATE": home, "FILE": home / "stacks.json"},
+        "tasks": {"STATE": home},
         "usage": {"STATE": home},
         "ws_state": {"STATE": home, "DIR": home / "state", "MEMORY": home / "memory"},
     }

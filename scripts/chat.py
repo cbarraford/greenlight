@@ -27,6 +27,7 @@ import decisions  # noqa: E402
 import diag  # noqa: E402
 import harness  # noqa: E402
 import subscriptions  # noqa: E402
+import tasks  # noqa: E402
 import auto  # noqa: E402
 
 DIR = os.path.expanduser(os.environ.get("CHAT_DIR") or os.path.join(os.environ.get("GREENLIGHT_HOME") or "~/.greenlight", "chat"))  # CHAT_DIR: tests use a scratch session
@@ -282,6 +283,15 @@ PROMPT = (
     "When you ask a question with a few likely answers, end with one final line: `Options: first | second | third`. "
     "When the user asks you to reset, clear the context or start over, say a short ok and add a line `[chat: reset]`: the app clears "
     "the conversation after your reply. "
+    "Task ledger: whenever you accept a request the user hands you (work to drive, a follow-up, a reminder) or make a promise "
+    "(\"I'll check back…\"), add one hidden marker line per task right before `[hexes: …]`: "
+    "`[task: <short title> | done when: <condition> | links: <names>]` "
+    "(add `| source: promise` when it is your own promise, and `| due: <iso>` when there is a deadline). "
+    "`<condition>` must be one of `mr_merged`, `ci_green`, `step_reached:<step>`, `workspace_removed`, `issue_closed`, "
+    "`answer_given`, `time:<iso>`, or `manual`. "
+    "Do NOT add a `[task: …]` line when you only answer a question or report status. "
+    "The app hides `[task: …]` lines (like `[hexes: …]`) and `chat.py` records them; you can also manage tasks with "
+    "`python3 " + SCRIPTS + "/tasks.py add|list|show|close|reopen|drop|note`. "
     "After everything else (even the Options line), end every reply with `[hexes: name, name]`: the workspaces the reply is about, "
     "by their exact board names, or `[hexes:]` when none. The app hides the line and lights those workspaces' hexes on the dashboard in "
     "every window until your next reply: it's how you highlight hexes when asked, and the only way. When they ask you to highlight, "
@@ -1797,7 +1807,7 @@ def _split_screen(text):
 def asked_question(reply):
     """The end of a reply that ends on a question (a `?` or the Options line, under the app's [hexes:] lines), else None:
     the question with the offer above it, "I can add a meter.\n\nWhere should it go?"."""
-    text = re.sub(r"(?:\s*\[[a-z]+:(?:[^\[\]\n]|\[[^\[\]\n]*\])*\])+\s*\Z", "", _STAGE_RE.sub("", reply or "")).strip()
+    text = re.sub(r"(?:\s*\[[a-z]+:(?:[^\[\]\n]|\[[^\[\]\n]*\])*\])+\s*\Z", "", _STAGE_RE.sub("", reply or ""), flags=re.I).strip()
     gist, detail = _split_screen(text)
     if detail is not None:
         g_body, g_opts = decisions.split_options(gist)
@@ -2738,6 +2748,34 @@ def _save_turn_session_unlocked(result, compact):
             _write_private(path, json.dumps((result.seen or {}) | {"key": f"{result.engine}:{sid}"}))
 
 
+_CHAT_REPLY_RE = re.compile(r"^\(Replying to your chat question #\d{1,5}(?:@[0-9a-f]+-[0-9a-f]+)?: \"")
+_DRAGGED_HEAD = "The user dragged these workspaces from the dashboard into the chat; this message is about them:\n"
+
+
+def turn_source(text):
+    """Infer the task ledger source ('reply', 'voice', or 'chat') from an incoming chat turn payload."""
+    body = (text or "").lstrip()
+    is_voice = False
+    while body:
+        if body.startswith("(Greenlight, "):
+            _, _, body = body.partition("\n")
+            body = body.lstrip("\n")
+        elif body.startswith(_DRAGGED_HEAD):
+            _, sep, rest = body.partition("\n\n")
+            if not sep:
+                break
+            body = rest.lstrip("\n")
+        elif body.startswith("(Voice mode: "):
+            is_voice = True
+            _, _, body = body.partition("\n")
+            body = body.lstrip("\n")
+        else:
+            break
+    if body.startswith(tuple(decisions.REPLY.values())) or _CHAT_REPLY_RE.match(body):
+        return "reply"
+    return "voice" if is_voice else "chat"
+
+
 def _record_reply_unlocked(request, result, question, forge_current, live_worktrees):
     answered = None
     if ((not request.kind and not request.stale_note)
@@ -2763,6 +2801,7 @@ def _record_reply_unlocked(request, result, question, forge_current, live_worktr
             os.remove(continuation_path())
     silent_watch = request.kind == "watch" and (norm.reply or "").strip().lower().startswith("(nothing)")
     if not silent_watch:
+        tasks.quiet("capture_reply", norm.reply or "", default_source=turn_source(request.text), chat=chat_identity() or "main")
         TURN["pending_denials"] = list(norm.denials)
 
 
