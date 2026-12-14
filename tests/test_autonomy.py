@@ -726,6 +726,20 @@ def test_loop_breaker_cli_set_and_log(autonomy_env, monkeypatch, capsys):
     with pytest.raises(SystemExit):
         run("set", "--loop-limit", "nope")
 
+    # a concurrent `set` that writes right after this one releases the lock doesn't change what this one prints
+    real_lock = autonomy.settings_lock
+
+    @contextlib.contextmanager
+    def lock_then_other_writer():
+        with real_lock():
+            yield
+        autonomy.save_settings(autonomy._raw_settings() | {"loop_limit": 0})
+
+    monkeypatch.setattr(autonomy, "settings_lock", lock_then_other_writer)
+    assert json.loads(run("set", "--loop-limit", "4"))["loop_limit"] == 4
+    assert autonomy.settings()["loop_limit"] == 0
+    monkeypatch.setattr(autonomy, "settings_lock", real_lock)
+
     # autonomy.py log formats loop-held audit entries cleanly
     autonomy.audit({"act": "held", "why": "loop", "kind": "agent-stuck", "step": "ci_green", "count": 2, "limit": 2, "text": "Loop?"})
     assert "held agent-stuck: loop (2 >= 2 on ci_green)" in run("log")

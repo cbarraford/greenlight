@@ -712,7 +712,9 @@ def _cmd_set(opt):
             if lim_val is not None:
                 s["loop_limit"] = lim_val
             save_settings(s)
-    out = dict(settings())
+            out = dict(settings())  # under the lock: a concurrent `set` can't swap in its values
+    else:
+        out = dict(settings())
     if delivery_updates:
         try:
             out["delivery"] = set_delivery(delivery_updates)
