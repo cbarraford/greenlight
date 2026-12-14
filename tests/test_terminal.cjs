@@ -887,8 +887,12 @@ test("Jump (⌘J) lists and matches only workspaces and tabs in the window's pro
     term.projects(p);
     openWs("/w/fix-login");
     openWs("/w/review");
-    term.only(["p1"]);
   }, PROJ);
+  // Narrow the window to Platform via the real project selector dialog
+  await page.click("#shead .ttl");
+  await page.click("#dlg label:has-text('Platform') input");
+  await page.click("#dlg button.pri");
+  assert.equal(await page.textContent("#shead .ttl"), "Platform");
   // Real ⌘J shortcut on the narrowed window (Platform: acme/widgets + /notes; excludes octo/greenlight's sidebar & review)
   await page.keyboard.press("Meta+j");
   await page.waitForSelector("#pal:not([hidden])");
@@ -904,8 +908,10 @@ test("Jump (⌘J) lists and matches only workspaces and tabs in the window's pro
   const snap = await page.evaluate(() => term.paletteSnapshot());
   assert.equal(snap.tabs.find(t => t.ws === "/w/review")?.repo, "octo/greenlight");
   assert.deepEqual((await posts(page, "title")).pop().list.find(p => p.id === "p1")?.dirs, ["/notes"]);
-  // Switching back to All projects restores every workspace and tab in Jump
-  await page.evaluate(() => term.only(null));
+  // Switching back to All projects via the real project selector restores every workspace and tab in Jump
+  await page.click("#shead .ttl");
+  await page.click("#dlg label:has-text('All projects') input");
+  await page.click("#dlg button.pri");
   await page.keyboard.press("Meta+j");
   await page.fill("#pq", "review");
   assert.equal(await page.$eval("#pres .hit .m", e => e.textContent), "review", "All projects matches every workspace again");
