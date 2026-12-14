@@ -627,6 +627,63 @@ def test_goal_intents_and_natural_dates(decide_env, monkeypatch):
     assert greenlight.work_resumes_on("Pause work; revisit this next Friday after Dec 3, 2099") == "2099-12-04"
 
 
+def test_confirm_model_hold_and_park_uses_separate_cache_entry(decide_env, monkeypatch):
+    monkeypatch.setenv("TYPESAFE_API_KEY", "ts-test")
+    ws = lambda goal: {"project": "acme/widgets", "goal": goal, "comment": goal, "branch": "b"}
+
+    def set_sequence(target_key, seq):
+        calls = iter(seq)
+
+        def _reply(path, body):
+            val = next(calls)
+            if val is None:
+                return (500, {"error": "down"})
+            ans = {}
+            for qid, q in body["questions"].items():
+                matched = next(k for k, (t, _) in greenlight.INTENTS.items() if t == _ins(q))
+                ans[qid] = {"type": "noul", "noul": val if matched == target_key else 0.05}
+            return (200, {"model": "jev-1", "usage": {"input_tokens": 1, "output_tokens": 1}, "answers": ans})
+
+        decide_env.reply["fn"] = _reply
+
+    # 1. Multi-intent flaky first "yes" triggers a real second HTTP ask; both cache entries are reused on repeat scans.
+    for k in ("is_held", "is_parked"):
+        decide_env.configure(provider="jev", fallback="local")
+        set_sequence(k, [0.9, 0.05])
+        assert not greenlight.intents(ws("Fix #614 and merge its PR"), {})[k], k
+        assert len(decide_env.seen) == 2
+        assert len(decide_env.seen[0]["body"]["questions"]) == 4
+        assert [_ins(q) for q in decide_env.seen[1]["body"]["questions"].values()] == [greenlight.INTENTS[k][0]]
+        assert not greenlight.intents(ws("Fix #614 and merge its PR"), {})[k], k
+        assert len(decide_env.seen) == 2  # both batch and confirmation entries came from decide-cache.json
+
+    # 2. When regexes already cover the other 3 intents (len(asked) == 1), the confirmation still misses cache.
+    for k, goal in (
+        ("is_parked", "Hold; keep draft; revisit 2099-12-03 to check status"),
+        ("is_held", "Fix bug (parked); stay draft; revisit 2099-12-03"),
+    ):
+        decide_env.configure(provider="jev", fallback="local")
+        set_sequence(k, [0.9, 0.05])
+        assert not greenlight.intents(ws(goal), {})[k], (k, goal)
+        assert len(decide_env.seen) == 2, (k, decide_env.seen)
+        assert len(decide_env.seen[0]["body"]["questions"]) == 1
+        assert len(decide_env.seen[1]["body"]["questions"]) == 1
+
+    # 3. Both asks agreeing keeps the hold/park active.
+    decide_env.configure(provider="jev", fallback="local")
+    set_sequence("is_held", [0.9, 0.9])
+    assert greenlight.intents(ws("Fix the widget, wait for QA before merging"), {})["is_held"]
+    assert len(decide_env.seen) == 2
+
+    # 4. Transient failure on confirmation fails closed (uncached "local") and recovers on the next scan.
+    decide_env.configure(provider="jev", fallback="local")
+    set_sequence("is_held", [0.9, None, 0.05])
+    assert greenlight.intents(ws("Fix #614 and merge its PR"), {})["is_held"]
+    assert len(decide_env.seen) == 2
+    assert not greenlight.intents(ws("Fix #614 and merge its PR"), {})["is_held"]
+    assert len(decide_env.seen) == 3  # batch hit cache; failed confirmation was uncached and retried
+
+
 def test_agent_overlay_local_and_model(decide_env, monkeypatch):
     monkeypatch.setenv("TYPESAFE_API_KEY", "ts-test")
     decide_env.configure(provider="local")

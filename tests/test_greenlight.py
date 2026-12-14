@@ -1729,7 +1729,7 @@ for st, parked in (("opened", True), (None, True), ("merged", False), ("closed",
     assert not parked or (e["auto"] and e["action"] == "parked until !12 merges"), e
     # the model reading "pause" as a park doesn't outlive the MR it waited on
     greenlight.decide.configured = lambda: "anthropic"
-    greenlight.decide.batch = lambda text, asked: {k: {"provider": "anthropic", "prob": 1.0 if k == "is_parked" else 0.0} for k in asked}
+    greenlight.decide.batch = lambda text, asked: {k: {"provider": "anthropic", "prob": 1.0 if k.startswith("is_parked") else 0.0} for k in asked}
     for goal in ("Fix the widget. Pause until !12 merges", "Fix the widget. Paused until !12 merges", "Fix the widget. Parked until !12 lands"):
         w = ws(goal)
         assert greenlight.intents(w, mr())["is_parked"] == parked, (st, goal)
@@ -1742,8 +1742,13 @@ for k in ("is_held", "is_parked"):
     greenlight.decide.batch = lambda text, asked, k=k, seen=seen: seen.append(set(asked)) or {
         q: {"provider": "anthropic", "prob": 0.9 if q == k and len(seen) == 1 else 0.05} for q in asked}
     assert not greenlight.intents({"goal": "Fix #614 and merge its PR", "comment": ""}, {})[k], k
-    assert seen[1] == {k}, seen  # the confirmation asks that question alone
-greenlight.decide.batch = lambda text, asked: {q: {"provider": "anthropic", "prob": 0.9 if q == "is_held" else 0.05} for q in asked}
+    assert seen[1] == {f"{k}_confirm"}, seen  # distinct key avoids cache collision even when len(asked) == 1
+    # transient local fallback on the second ask fails closed so a real hold/park isn't dropped mid-outage
+    greenlight.decide.batch = lambda text, asked, k=k: {
+        q: {"provider": "local" if q == f"{k}_confirm" else "anthropic", "prob": 0.5 if q == f"{k}_confirm" else 0.9 if q == k else 0.05}
+        for q in asked}
+    assert greenlight.intents({"goal": "Fix the widget, wait for QA before merging", "comment": ""}, {})[k], k
+greenlight.decide.batch = lambda text, asked: {q: {"provider": "anthropic", "prob": 0.9 if q.startswith("is_held") else 0.05} for q in asked}
 assert greenlight.intents({"goal": "Fix the widget, wait for QA before merging", "comment": ""}, {})["is_held"]  # both agree: held
 greenlight.decide.configured, greenlight.decide.batch = real_configured, real_batch
 greenlight.mr_state = lambda *a: {"state": "merged"}
