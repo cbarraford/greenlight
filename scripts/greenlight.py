@@ -39,6 +39,7 @@ State and config live in $GREENLIGHT_HOME (default ~/.greenlight). config.json t
 """
 
 import fcntl
+import functools
 import json
 import contextlib
 import hashlib
@@ -1546,7 +1547,8 @@ def verify_status(project, iid, head_sha, workspace=None):
         import verify_grade  # noqa: PLC0415
 
         pins = (lifestage.scenarios_for(workspace) or {}).get("items", ())
-        if pins and any(verify_grade.scenario_outcomes(pins, rec.get("scenarios"), sha)):
+        proven_at = (rec.get("carried") or {}).get("from") or sha  # a carried pass's scenarios ran on the commit it verified
+        if pins and any(verify_grade.scenario_outcomes(pins, rec.get("scenarios"), proven_at)):
             out.update(phase="verify", pins_changed=True)
     if out["phase"] == "fix" and (fs := rec.get("fs_triage") or {}).get("provable"):
         out["unproven"] = fs["provable"]  # the builder's brief: only the gaps it can prove (the rest stay on the receipt for the user)
@@ -2738,10 +2740,86 @@ def _check_custom(step, mr, ws):
     return own or "me", f"{name}: {req} Sign it off?", ["python3", str(HERE / "greenlight.py"), "signoff", proj, ref_id, step]
 
 
+def _change_lines(path, sha, target):
+    """sha's own change against its base on target: {file: sorted added/removed lines}, no context or line numbers, so a rebase
+    that moved only the base reads the same. None when git can't say, or a binary file's content isn't in the text."""
+    try:
+        base = subprocess.run(["git", "-C", path, "merge-base", sha, target], capture_output=True, text=True, timeout=30).stdout.strip()
+        if not base:
+            return None
+        diff = subprocess.run(["git", "-C", path, "diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames", base, sha],
+                              capture_output=True, text=True, timeout=60, check=True).stdout
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        return None
+    files: dict[str, list[str]] = {}
+    cur: list[str] = []
+    in_hunk = False
+    for line in diff.splitlines():
+        if line.startswith("diff --git "):
+            cur, in_hunk = files.setdefault(line, []), False
+        elif line.startswith("@@"):
+            in_hunk = True
+        elif in_hunk:
+            cur.append(line)  # -U0: every hunk line is an added or removed one, whatever it starts with after that
+        elif line.startswith("Binary files "):
+            return None  # ponytail: no carry over a binary change; compare post-image blobs if that ever matters
+        elif line.startswith(("new file mode", "deleted file mode", "old mode", "new mode")):
+            cur.append(line)
+    return {f: sorted(lines) for f, lines in files.items()}
+
+
+SHA_RE = re.compile(r"[0-9a-f]{7,40}")
+
+
+@functools.lru_cache(maxsize=256)
+def _same_change(path, old, new, target):
+    """new is old rebased with the PR's own added and removed lines untouched (a conflict resolution that changed any isn't).
+    Cached per process: a scan asks once per head, not once per evaluate."""
+    if not (path and SHA_RE.fullmatch(old or "") and SHA_RE.fullmatch(new or "") and os.path.isdir(path)):
+        return False
+    if subprocess.run(["git", "-C", path, "cat-file", "-e", f"{old}^{{commit}}"], capture_output=True).returncode:
+        return False
+    a = _change_lines(path, old, target)
+    return bool(a) and a == _change_lines(path, new, target)
+
+
+def _carry_verify(proj, mr, workspace):
+    """A pass whose commit was only rebased since (same change line for line, see _same_change) moves to the new head once its
+    CI is green, so a rebase that moved only the base doesn't buy a second verify. CI covers what the new base changed under it,
+    just as it does for an unrebased PR that merges onto a main that moved since its verify. "moved" when it moved the pass,
+    "wait" while the new head's CI hasn't passed yet, else None (verify again)."""
+    key, head, f = f"{proj}#{mr['iid']}", mr.get("sha") or "", STATE / "verify.json"
+    rec = verifications().get(key) or {}
+    old, target = rec.get("sha") or "", mr.get("target_branch") or ""
+    if rec.get("verdict") != "pass" or not head or not old or head.startswith(old) or old.startswith(head) or not target:
+        return None
+    if not _same_change((workspace or {}).get("path"), old, head, f"origin/{target}"):
+        return None
+    if (mr.get("head_pipeline") or {}).get("status") != "success":
+        return "wait"  # the new head's CI is what vouches for the new base
+    with (STATE / "verify.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        vs = verifications()
+        cur = vs.get(key)
+        if not cur or cur.get("sha") != old or cur.get("verdict") != "pass":
+            return None
+        cur["carried"] = {"from": (cur.get("carried") or {}).get("from") or old, "ts": int(time.time())}
+        cur["sha"] = head
+        tmp = f.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        tmp.write_text(json.dumps(vs, indent=1))
+        os.replace(tmp, f)
+    diag.event("verify_carry", mr_h=diag.h(key), repo_h=diag.h(proj))
+    return "moved"
+
+
 def _check_verify(proj, mr, workspace=None):
     """The built-in `verified` step: a fresh verifier's SHA-pinned pass on the head commit. A fail goes back to the builder, then to a
     fresh verifier once a fix lands, up to VERIFY_MAX_ROUNDS; then (or on uncertain) to the user."""
     v = verify_status(proj, mr["iid"], mr.get("sha"), workspace)
+    if v and v["phase"] == "verify" and v.get("verdict") == "pass" and (carry := _carry_verify(proj, mr, workspace)):
+        if carry == "wait":
+            return "ci", "waiting on CI: a green run carries the verified pass over the rebase (the change is the same line for line)", None
+        v = verify_status(proj, mr["iid"], mr.get("sha"), workspace)
     if not v:
         return "agent", "Verify changes end to end (fresh verifier)", None
     if v["phase"] == "pass":
