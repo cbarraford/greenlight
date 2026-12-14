@@ -126,7 +126,7 @@ CLOSE_RE = re.compile(r"[─━═╰╯]{3,}")  # an input box's bottom rule
 PLACEHOLDER_RE = re.compile(r'^(?:Type your message(?: or @path/to/file)?|Ask Codex to do anything|Ask anything|Send a message|Try "[^"]+"'
                             r'|[\w-]+ mode: [^()\n]+ \(shift\+tab to cycle\))$', re.I)  # exact known placeholders only; agy's mode hint is grey, not dim
 CODEX_HINT_RE = re.compile(r"^\s*(?:[^\w\s] for agents|\? for shortcuts|esc again to edit previous message)(?:\s|$)")  # Codex's hint row under its box ("← for agents · ? for shortcuts", or after one Escape "esc again to edit previous message"): drawn only while the box is empty
-CODEX_STATUS_RE = re.compile(r"\bcontext\s+\d+%\s+left\b|\b\d+%\s+context\s+left\b", re.I)  # Codex's status line, even wrapped on a narrow pane
+CODEX_STATUS_RE = re.compile(r"\bcontext\s+\d+%\s+(?:left|used)\b|\b\d+%\s+context\s+(?:left|used)\b", re.I)  # Codex's status line ("Context 3% used" since 0.177), even wrapped on a narrow pane
 
 
 def _codex_footer(rows, typed):

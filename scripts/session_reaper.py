@@ -654,6 +654,11 @@ def has_background_tasks(
         peer_why = _check_peers(peers, procs, children, resolved_listeners, wrapper_argvs)
         return (bool(peer_why), peer_why)
 
+    # npm's `codex` is a node wrapper whose one child is the native codex binary: that binary is the agent (#612)
+    while len(kids := [c for c in children.get(cur, ()) if c in procs and not _is_zombie(procs[c])]) == 1 and _is_agent_proc(procs[kids[0]], kind):
+        cur = kids[0]
+        visited.add(cur)
+
     desc = _all_live_descendants(pane_pid, procs, children)
     peers = _session_peers(pane_pid, desc, procs, proc_idx=proc_idx)
     if peer_why := _check_peers(peers, procs, children, resolved_listeners, wrapper_argvs):
@@ -676,8 +681,8 @@ def _screen_has_background_task(plain_lines: list[str]) -> bool:
 
 def _is_footer_line(line: str, kind: str | None = None) -> bool:
     t = line.strip()
-    if not t or BORDER_RE.fullmatch(t) or STATUS_BAR_RE.search(t):
-        return True
+    if not t or BORDER_RE.fullmatch(t) or STATUS_BAR_RE.search(t) or ade_common.CODEX_STATUS_RE.search(t):
+        return True  # CODEX_STATUS_RE: Codex's "<model> · Context 3% used · <branch>" row (#612)
     return bool(kind == "opencode" and OPENCODE_MODE_RE.match(t))
 
 
