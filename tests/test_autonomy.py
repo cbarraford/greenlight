@@ -475,21 +475,13 @@ def test_autonomy_cli_corrupt_log_and_key_flag(autonomy_env, monkeypatch, capsys
     s_json = json.loads(run("settings", "--json"))
     assert "auto" in s_json and "gate" in s_json
 
-    # set --gate without --loop-limit does not freeze loop_limit in autonomy.json, so config.json edits still apply
-    set_gate = json.loads(run("set", "--gate", "0.5"))
-    assert set_gate["gate"] == 0.5 and "loop_limit" not in json.loads((autonomy_env / "autonomy.json").read_text())
-    (autonomy_env / "config.json").write_text(json.dumps({"autonomy": {"loop_limit": 5}}))
-    assert autonomy.settings()["loop_limit"] == 5
-
-    # set --auto + --gate + --loop-limit + human gate rejection
-    set_out = json.loads(run("set", "--auto", "delete-workspace", "on", "--gate", "0.8", "--loop-limit", "3"))
-    assert "delete-workspace" in set_out["auto"] and set_out["gate"] == 0.8 and set_out["loop_limit"] == 3
+    # set --auto + --gate + human gate rejection
+    set_out = json.loads(run("set", "--auto", "delete-workspace", "on", "--gate", "0.8"))
+    assert "delete-workspace" in set_out["auto"] and set_out["gate"] == 0.8
     set_off = json.loads(run("set", "--auto", "delete-workspace", "off"))
     assert "delete-workspace" not in set_off["auto"]
     with pytest.raises(SystemExit):
         run("set", "--auto", "signoff", "on")
-    with pytest.raises(SystemExit):
-        run("set", "--loop-limit", "nope")
 
     # propose & gate (including --key flag consumed without corrupting prompt text)
     seen_texts = []
@@ -521,11 +513,10 @@ def test_autonomy_cli_corrupt_log_and_key_flag(autonomy_env, monkeypatch, capsys
         + "{corrupt json line\n"
         + "   \n"
         + json.dumps({"id": "a2", "ts": 1700000001, "act": "held", "kind": "watch", "score": 0.3, "threshold": 0.7, "text": "Held?"}) + "\n"
-        + json.dumps({"id": "a3", "ts": 1700000002, "act": "held", "why": "loop", "kind": "agent-stuck", "step": "ci_green", "count": 2, "limit": 2, "text": "Loop?"}) + "\n"
     )
     log_txt = run("log")
-    assert "auto delete-workspace: keep" in log_txt and "held watch: score 0.3" in log_txt and "held agent-stuck: loop (2 >= 2 on ci_green)" in log_txt
-    assert len(json.loads(run("log", "--json"))) == 3
+    assert "auto delete-workspace: keep" in log_txt and "held watch: score 0.3" in log_txt
+    assert len(json.loads(run("log", "--json"))) == 2
 
     with mock.patch.object(autonomy, "undo", return_value={"ok": True, "id": "a1"}):
         assert json.loads(run("undo", "a1"))["ok"] is True
@@ -713,3 +704,27 @@ def test_loop_breaker_threshold_window_step_and_card_dispatches(autonomy_env, tm
 
     # A valid human answer to a loop-breaker ask resets the loop window (fresh budget after intervention)
     assert autonomy.loop_state("agent-stuck", ws=[row["id"]], step="ci_green", now=time.time() + 10) is None
+
+
+def test_loop_breaker_cli_set_and_log(autonomy_env, monkeypatch, capsys):
+    """CLI --loop-limit, non-freezing --gate, and loop-held log formatting."""
+    def run(*args):
+        monkeypatch.setattr(sys, "argv", ["autonomy.py", *args])
+        autonomy.main()
+        return capsys.readouterr().out
+
+    # set --gate without --loop-limit does not freeze loop_limit in autonomy.json, so config.json edits still apply
+    set_gate = json.loads(run("set", "--gate", "0.5"))
+    assert set_gate["gate"] == 0.5 and "loop_limit" not in json.loads((autonomy_env / "autonomy.json").read_text())
+    (autonomy_env / "config.json").write_text(json.dumps({"autonomy": {"loop_limit": 5}}))
+    assert autonomy.settings()["loop_limit"] == 5
+
+    # --loop-limit persists to autonomy.json and rejects invalid values
+    set_lim = json.loads(run("set", "--loop-limit", "3"))
+    assert set_lim["loop_limit"] == 3 and "loop limit: 3" in run("settings")
+    with pytest.raises(SystemExit):
+        run("set", "--loop-limit", "nope")
+
+    # autonomy.py log formats loop-held audit entries cleanly
+    autonomy.audit({"act": "held", "why": "loop", "kind": "agent-stuck", "step": "ci_green", "count": 2, "limit": 2, "text": "Loop?"})
+    assert "held agent-stuck: loop (2 >= 2 on ci_green)" in run("log")
