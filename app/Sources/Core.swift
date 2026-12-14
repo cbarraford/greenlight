@@ -540,8 +540,17 @@ final class Core: ObservableObject {
             saveQuestions()
         }
     }
-    @Published var inboxOpen = false { didSet { if !inboxOpen { inboxConfirm = false } } }
-    @Published var inboxPick: UUID?  // the inbox's open row (inboxFocus), ↑↓ to move
+    @Published var inboxOpen = false {
+        didSet {
+            if !inboxOpen { inboxConfirm = false }
+            else if !oldValue, let q = inboxFocus { recordPingOpen(q, via: "inbox") }
+        }
+    }
+    @Published var inboxPick: UUID? {  // the inbox's open row (inboxFocus), ↑↓ to move
+        didSet {
+            if inboxOpen, let q = inboxFocus { recordPingOpen(q, via: "inbox") }
+        }
+    }
     @Published var inboxConfirm = false  // Clear all's "Dismiss all N?" in the footer
     @Published var replyingTo: UUID?
     @Published var replyText = ""
@@ -1029,10 +1038,7 @@ final class Core: ObservableObject {
         if m == .shift && k == kVK_Delete { inboxConfirm = true; return true }
         guard m.isEmpty else { return false }
         switch k {
-        case kVK_UpArrow, kVK_DownArrow:
-            let picked = w[max(0, min(w.count - 1, i + (k == kVK_UpArrow ? -1 : 1)))]
-            inboxPick = picked.id
-            recordPingOpen(picked, via: "inbox")
+        case kVK_UpArrow, kVK_DownArrow: inboxPick = w[max(0, min(w.count - 1, i + (k == kVK_UpArrow ? -1 : 1)))].id
         case kVK_Delete, kVK_ForwardDelete: dismiss(q)
         case kVK_ANSI_R: replyText = ""; replyingTo = q.id
         default:
@@ -1870,11 +1876,14 @@ final class Core: ObservableObject {
 
     static let notifyWhyTokens: Set<String> = ["shown", "quiet", "policy_desk", "policy_board", "replaced", "away", "budget"]
     static let pingOpenViaTokens: Set<String> = ["banner", "glance", "queue", "inbox", "board"]
+    private static var suppressNotifyDiag: Bool { (devDir != nil || (selftest && !unittest)) && !uitest }
 
-    /// A ping kind token safe for Diag (lowercase enum-like token, never free text or workspace names).
+    /// A ping kind token safe for Diag (lowercase enum-like token, never free text, long IDs or workspace names).
     static func normalizePingKind(_ raw: String?, key: String? = nil) -> String {
+        let isLong: (String) -> Bool = { $0.range(of: #"[a-z0-9]{25,}"#, options: .regularExpression) != nil }
         if let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-           s.range(of: #"^[a-z0-9][a-z0-9_.:+-]{0,47}$"#, options: .regularExpression) != nil {
+           s.range(of: #"^[a-z0-9][a-z0-9_.:+-]{0,47}$"#, options: .regularExpression) != nil,
+           !isLong(s) {
             return s
         }
         if let k = key, k.hasPrefix("@") {
@@ -1883,20 +1892,24 @@ final class Core: ObservableObject {
                 .replacingOccurrences(of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
                 .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
                 .replacingOccurrences(of: #"(-[\d.]+[a-z]?)+$"#, with: "", options: .regularExpression)
-            if !slug.isEmpty, slug.count <= 48 { return slug }
+            if !slug.isEmpty, slug.count <= 48, !isLong(slug) { return slug }
         }
         return "other"
     }
 
     private var activeBannerIDs = Set<String>()
     private var openedBanners = Set<String>()
+    private func rememberOpened(_ key: String) -> Bool {
+        if openedBanners.count >= 1000 { openedBanners.removeAll(keepingCapacity: false) }
+        return openedBanners.insert(key).inserted
+    }
     private func bannerKey(for q: Question) -> String {
         let h = askedOn(q)
         return (sameHost(h, host) ? "" : hostNorm(h) + ":") + (q.key ?? "question:\(q.text)")
     }
 
     func logNotify(pingKind: String, shown: Bool, why: String, reply: Bool) {
-        if devDir != nil && !selftest && !uitest { return }
+        if Self.suppressNotifyDiag { return }
         let pk = Self.normalizePingKind(pingKind)
         let reason = Self.notifyWhyTokens.contains(why) ? why : (shown ? "shown" : "other")
         Diag.event("notify", ["ping_kind": pk, "shown": shown, "why": reason, "reply": reply])
@@ -1906,7 +1919,7 @@ final class Core: ObservableObject {
     func recordPingOpen(_ q: Question, via: String, now: Date = Date()) {
         guard Self.pingOpenViaTokens.contains(via) else { return }
         guard let idx = questions.firstIndex(where: { $0.id == q.id }) else {
-            guard q.openedAt == nil else { return }
+            guard q.openedAt == nil, rememberOpened("q:\(q.id.uuidString)") else { return }
             emitPingOpen(pingKind: q.kind ?? Self.normalizePingKind(nil, key: q.key), via: via, since: q.ts, now: now)
             return
         }
@@ -1923,13 +1936,14 @@ final class Core: ObservableObject {
 
     func recordPingOpen(info: [AnyHashable: Any], via: String = "banner", now: Date = Date()) {
         if let bid = info["bannerID"] as? String { activeBannerIDs.remove(bid) }
+        guard Self.pingOpenViaTokens.contains(via) else { return }
         if let qidStr = info["questionID"] as? String, let qid = UUID(uuidString: qidStr),
            let q = questions.first(where: { $0.id == qid }) {
             recordPingOpen(q, via: via, now: now)
             return
         }
-        if let oid = (info["openID"] as? String) ?? (info["bannerID"] as? String) {
-            guard openedBanners.insert(oid).inserted else { return }
+        if let oid = info["openID"] as? String {
+            guard rememberOpened(oid) else { return }
         }
         let pk = Self.normalizePingKind(info["pingKind"] as? String)
         let ts = (info["pingTs"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
@@ -1937,14 +1951,13 @@ final class Core: ObservableObject {
     }
 
     func recordAgentPromptOpen(key: String, idleHours: Double?, via: String, now: Date = Date()) {
-        guard Self.pingOpenViaTokens.contains(via) else { return }
-        guard openedBanners.insert("prompt:\(key)").inserted else { return }
+        guard Self.pingOpenViaTokens.contains(via), rememberOpened("prompt:\(key)") else { return }
         let since = idleHours.flatMap { $0 >= 0 ? now.addingTimeInterval(-$0 * 3600) : nil }
         emitPingOpen(pingKind: "agent-waiting", via: via, since: since, now: now)
     }
 
     private func emitPingOpen(pingKind: String, via: String, since: Date?, now: Date) {
-        if devDir != nil && !selftest && !uitest { return }
+        guard !Self.suppressNotifyDiag, Self.pingOpenViaTokens.contains(via) else { return }
         var fields: [String: Any] = ["ping_kind": Self.normalizePingKind(pingKind), "via": via]
         if let since {
             let age = max(0.0, now.timeIntervalSince(since))
@@ -1957,9 +1970,9 @@ final class Core: ObservableObject {
     var lastBanner: [String: Any]?  // --uitest only: the last banner's userInfo
     func notify(title: String, body: String, subtitle: String?, reply: Bool = true, id: String? = nil, questionID: UUID? = nil, freeform: Bool = false,
                 pane: [String: Any]? = nil, delivery: String = "banner", pingKind: String = "other", suppressWhy: String? = nil, ts: Date = Date()) {  // pane: a Basement ping's {wid, pane, ws}, so a click opens that pane, not the inbox
+        if Self.suppressNotifyDiag { return }  // a dev copy or --selftest doesn't repeat Greenlight's banners or log them
         let pk = Self.normalizePingKind(pingKind)
         let canReply = reply && session == 0
-        if devDir != nil && !selftest && !uitest { return }  // a dev copy doesn't repeat Greenlight's banners or log them
         let policy = normalizeDelivery(delivery)  // desk and board pings wait in the queue or on their card, never as a banner
         if let why = suppressWhy ?? (policy == "banner" ? nil : "policy_\(policy)"), !why.isEmpty {
             logNotify(pingKind: pk, shown: false, why: why, reply: canReply)

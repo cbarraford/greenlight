@@ -1217,10 +1217,11 @@ func runNotifyDiagUnitTests(check: (String, Bool) -> Void) {
     mainC.questions = []
     ud.set(false, forKey: "quiet")
 
-    // Token normalization: safe tokens preserved, @-keys stripped to kind, workspace names and free text become "other"
-    check("notify diag: normalizePingKind keeps safe tokens and never leaks workspace names or free text",
+    // Token normalization: safe tokens preserved, @-keys stripped to kind, workspace names, free text and 25+ char IDs become "other"
+    check("notify diag: normalizePingKind keeps safe tokens and rejects free text, long IDs, and workspace names",
           Core.normalizePingKind("Agent-Stuck") == "agent-stuck"
           && Core.normalizePingKind("Fix login for ACME users") == "other"
+          && Core.normalizePingKind(String(repeating: "a", count: 25)) == "other"
           && Core.normalizePingKind(nil, key: "@no-repo:acme/secret") == "no-repo"
           && Core.normalizePingKind(nil, key: "@held-merges") == "held-merges"
           && Core.normalizePingKind(nil, key: "my-secret-workspace") == "other"
@@ -1301,6 +1302,27 @@ func runNotifyDiagUnitTests(check: (String, Bool) -> Void) {
           && opens[1]["via"] as? String == "glance" && opens[1]["ping_kind"] as? String == "watch" && opens[1]["age_s"] as? Double == 12.5
           && opens[2]["via"] as? String == "queue" && opens[2]["ping_kind"] as? String == "merge-held" && opens[2]["age_s"] as? Double == 90.0
           && opens[3]["via"] as? String == "banner" && opens[3]["ping_kind"] as? String == "agent-finished" && opens[3]["age_s"] as? Double == 18.0)
+
+    // Inbox open & pick didSet records via="inbox", stale question deduplicates, and invalid via is ignored
+    let qInbox1 = Question(text: "ws-i1: one?", options: ["ok"], ping: true, ts: t0, key: "ws-i1", kind: "agent-stuck")
+    let qInbox2 = Question(text: "ws-i2: two?", options: ["ok"], ping: true, ts: t0, key: "ws-i2", kind: "watch")
+    let qStale = Question(text: "ws-stale: gone?", options: ["ok"], ping: true, ts: t0, key: "ws-stale", kind: "merge-held")
+    mainC.questions = [qInbox1, qInbox2]
+    mainC.inboxOpen = false; mainC.inboxPick = nil
+    let beforeInbox = readDiagEvents().count
+    mainC.inboxOpen = true  // records qInbox1 via="inbox"
+    mainC.inboxPick = qInbox2.id  // records qInbox2 via="inbox"
+    mainC.inboxPick = qInbox1.id  // already opened: no duplicate
+    mainC.recordPingOpen(qStale, via: "glance", now: t0.addingTimeInterval(5.0))
+    mainC.recordPingOpen(qStale, via: "glance", now: t0.addingTimeInterval(20.0))  // stale q deduplicated
+    mainC.recordPingOpen(info: ["openID": "bad-via", "pingKind": "watch", "pingTs": t0.timeIntervalSince1970], via: "not a token")
+    mainC.inboxOpen = false; mainC.inboxPick = nil
+    let inboxOpens = Array(readDiagEvents().dropFirst(beforeInbox)).filter { $0["kind"] as? String == "ping_open" }
+    check("notify diag: inboxOpen/inboxPick didSet records once, stale q deduplicates, invalid via ignored",
+          inboxOpens.count == 3
+          && inboxOpens[0]["via"] as? String == "inbox" && inboxOpens[0]["ping_kind"] as? String == "agent-stuck"
+          && inboxOpens[1]["via"] as? String == "inbox" && inboxOpens[1]["ping_kind"] as? String == "watch"
+          && inboxOpens[2]["via"] as? String == "glance" && inboxOpens[2]["ping_kind"] as? String == "merge-held")
 
     // Backward compatibility: decoding legacy Question JSON without kind or openedAt succeeds
     let legacyJSON = #"{"id":"11111111-2222-3333-4444-555555555555","text":"old?","options":[],"ping":true,"ts":0}"#

@@ -4995,15 +4995,25 @@ def _log_full_send_call(fs, prop, kind, audit_id):
         print(f"full send log: {e}", file=sys.stderr)
 
 
+_KNOWN_PING_KINDS = frozenset(
+    diag.STEPS
+    | {s.replace("_", "-") for s in diag.STEPS}
+    | {"agent-stuck", "agent-stalled", "agent-waiting", "asked", "audit-blocked", "auth-outage", "automation-failed",
+       "bughunt-summary", "check-in", "ci-outage", "cleanup", "delete-workspace", "forge-outage", "keep-draft",
+       "merge-held", "milestone", "proactive", "review-verdict", "signoff", "trust", "watch", "custom", "other"}
+)
+
+
 def _outbox_kind(kind, key, decision_ws, text, decisions_mod):
     """The outbox's `ping_kind`: a privacy-safe token the app logs in the diag trail (never a custom lifecycle step or workspace name).
     The outbox's own `kind` stays the raw kind delivery policy keys on (#636)."""
-    if kind and (s := decisions_mod.slug(kind)) and diag.token(s):
-        return s
+    if kind:
+        s = decisions_mod.slug(kind)
+        return s if s in _KNOWN_PING_KINDS else "custom"
     k = decisions_mod.kind_of(kind, key, decisions_mod.situations(decision_ws, text))
-    if not (key and key.startswith("@")) and k != "other" and k not in diag.STEPS:
-        return "custom"
-    return k if diag.token(k) else "other"
+    if key and key.startswith("@"):
+        return k if diag.token(k) else "other"
+    return k if k in _KNOWN_PING_KINDS else "custom"
 
 
 def delivery_policy(kind, cfg=None):

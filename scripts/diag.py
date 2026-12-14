@@ -764,7 +764,7 @@ def attention(events):
     notifies = [e for e in events if e.get("kind") == "notify"]
     shown = [e for e in notifies if e.get("shown") is True]
     suppressed = [e for e in notifies if e.get("shown") is False]
-    opens = [e for e in events if e.get("kind") == "ping_open" and e.get("first") is not False]
+    opens = [e for e in events if e.get("kind") == "ping_open"]
 
     def tally(xs, k, default=None):
         out: dict[str, int] = {}
@@ -791,10 +791,10 @@ def attention(events):
         "shown": len(shown),
         "shown_per_day": {"days": len(daily), "median": pct(daily, .5), "p90": pct(daily, .9)} if daily else {"days": 0},
         "suppressed": tally(suppressed, "why", default="other"),
-        "by_kind": tally(shown, "ping_kind"),
+        "by_kind": tally(shown, "ping_kind", default="other"),
         "open": {
             "n": len(opens),
-            "via": tally(opens, "via"),
+            "via": tally(opens, "via", default="other"),
             **({"median_age_s": pct(ages, .5), "p90_age_s": pct(ages, .9)} if ages else {}),
         },
     }

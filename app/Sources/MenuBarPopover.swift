@@ -200,7 +200,7 @@ struct GlanceView: View {
                 VStack(alignment: .leading, spacing: DS.Space.s8) { answers(q, opts) }
             }
             if more > 0 {
-                Button { c.recordPingOpen(q, via: "glance"); act(.inbox) } label: { Text("+\(more) more waiting").font(ds(DS.TypeRole.caption).monospacedDigit()).foregroundColor(sub) }
+                Button { act(.inbox) } label: { Text("+\(more) more waiting").font(ds(DS.TypeRole.caption).monospacedDigit()).foregroundColor(sub) }
                     .buttonStyle(.plain).accessibilityLabel("\(more) more questions waiting: open the inbox")
             }
         }.accessibilityElement(children: .contain).accessibilityLabel("Waiting question")

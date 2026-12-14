@@ -92,11 +92,7 @@ extension App {
         }
         if cmd == "settings" { appSettings() }  // the top bar's gear: its own window, to the front
         if cmd == "palette" { openPalette(actionsMode: (b["mode"] as? String) == "actions", from: from.window) }
-        if cmd == "inbox" {
-            greenlight.settingsOpen = false
-            if l != nil { show(); greenlight.inboxOpen = true } else { greenlight.inboxOpen.toggle() }
-            if greenlight.inboxOpen, let q = greenlight.inboxFocus { greenlight.recordPingOpen(q, via: "inbox") }
-        }  // one inbox, the main window's
+        if cmd == "inbox" { greenlight.settingsOpen = false; if l != nil { show(); greenlight.inboxOpen = true } else { greenlight.inboxOpen.toggle() } }  // one inbox, the main window's
         if cmd == "pingOpen", let id = b["id"] as? String, let qid = UUID(uuidString: id) {
             let via = (b["via"] as? String).flatMap { Core.pingOpenViaTokens.contains($0) ? $0 : nil } ?? "queue"
             greenlight.recordPingOpen(id: qid, via: via)

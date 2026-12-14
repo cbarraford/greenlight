@@ -762,11 +762,10 @@ def test_attention_summary_and_privacy(diag_env, monkeypatch):
         {"ts": day3 + 50, "kind": "notify", "ping_kind": "check-in", "shown": True, "why": "shown", "reply": True},
         {"ts": day3 + 60, "kind": "notify", "ping_kind": "agent-stuck", "shown": False, "why": "replaced", "reply": True},
         {"ts": day3 + 70, "kind": "notify", "ping_kind": "watch", "shown": False, "why": "away", "reply": True},
-        # First-open latencies across banner, glance, queue; second open (first=False) excluded
+        # First-open latencies across banner, glance, queue
         {"ts": day1 + 100, "kind": "ping_open", "ping_kind": "agent-stuck", "via": "banner", "age_s": 10.0},
         {"ts": day1 + 200, "kind": "ping_open", "ping_kind": "watch", "via": "glance", "age_s": 30.0},
         {"ts": day3 + 200, "kind": "ping_open", "ping_kind": "agent-finished", "via": "queue", "age_s": 120.0},
-        {"ts": day3 + 900, "kind": "ping_open", "ping_kind": "agent-finished", "via": "queue", "age_s": 900.0, "first": False},
         # Malformed / private values must never crash or leak into summary.attention
         {"ts": 1e20, "kind": "notify", "ping_kind": "Fix login for ACME users", "shown": False, "why": "Fix login for ACME users"},
         {"ts": day3 + 250, "kind": "ping_open", "ping_kind": "agent-stuck", "via": "Fix login for ACME", "age_s": -5.0},
@@ -778,7 +777,7 @@ def test_attention_summary_and_privacy(diag_env, monkeypatch):
     assert att["shown_per_day"] == {"days": 3, "median": 2, "p90": 5}, att
     assert att["suppressed"] == {"quiet": 5, "away": 1, "budget": 1, "other": 1, "policy_board": 1, "policy_desk": 1, "replaced": 1}, att
     assert att["by_kind"] == {"agent-finished": 3, "agent-stuck": 2, "check-in": 1, "watch": 1}, att
-    assert att["open"] == {"n": 4, "via": {"banner": 1, "glance": 1, "queue": 1}, "median_age_s": 30.0, "p90_age_s": 120.0}, att
+    assert att["open"] == {"n": 4, "via": {"banner": 1, "glance": 1, "other": 1, "queue": 1}, "median_age_s": 30.0, "p90_age_s": 120.0}, att
     assert "ACME" not in json.dumps(att)
 
     # Empty trail
@@ -806,6 +805,9 @@ def test_outbox_carries_privacy_safe_kind(diag_env, monkeypatch):
     greenlight.ping("Agent stuck\nOptions: retry | stop", key="ws-1", kind="agent-stuck", ask=True)
     greenlight.ping("Held merges waiting\nOptions: merge | keep", key="@held-merges", ask=True)
     greenlight.ping("Custom step question\nOptions: go | wait", key="ws-secret", ask=True)
+    greenlight.ping("Explicit custom kind\nOptions: go | wait", key="ws-secret2", kind="deploy_secret_corp", ask=True)
     evs = greenlight.outbox_events()
-    assert [e.get("ping_kind") for e in evs[-3:]] == ["agent-stuck", "held-merges", "custom"], evs[-3:]
-    assert "deploy_secret_corp" not in json.dumps(evs[-1]["ping_kind"])  # the app logs ping_kind; `kind` is #636's raw delivery key
+    assert [e.get("ping_kind") for e in evs[-4:]] == ["agent-stuck", "held-merges", "custom", "custom"], evs[-4:]
+    # the app logs ping_kind; the outbox's raw `kind` is #636's delivery-policy key (a private journal, never in the trail)
+    safe = json.dumps([e["ping_kind"] for e in evs[-2:]])
+    assert "deploy_secret_corp" not in safe and "deploy-secret-corp" not in safe
