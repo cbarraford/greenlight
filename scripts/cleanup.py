@@ -462,6 +462,7 @@ def evaluate(wt, repo, busy):
     if any(a.get("shells") for a in wt.get("agents") or []):  # ade_basement: its turn ended, its background shells run on
         return "skip", f"{reason}, but its agent is waiting on its background shells"  # quiet too
     wt["merged_at"] = mrs[0].get("merged_at") if mrs and mrs[0]["state"] == "merged" else None
+    wt["verify_key"] = f"{repo.project}#{mrs[0]['iid']}" if mrs and mrs[0]["state"] == "merged" else None  # its receipt goes with it
     # merged, an unsent draft keeps it only as long as in_use does (its session wrote in the last ACTIVE_MINUTES, or a
     # shell printed): after that the text goes with it, and the reason says so
     draft = _unsent_draft(wt)
@@ -547,7 +548,7 @@ def scan():
             verdict, reason = "skip", f"error: {e}"
         return {"id": w["id"], "ids": w.get("ids") or [w["id"]], "name": w.get("displayName") or Path(w["path"]).name,
                 "path": w["path"], "tip": tip, "branch": (w.get("branch") or "").removeprefix("refs/heads/"),
-                "verdict": verdict, "reason": reason, "merged_at": ew.get("merged_at"),
+                "verdict": verdict, "reason": reason, "merged_at": ew.get("merged_at"), "verify_key": ew.get("verify_key"),
                 "goal_met": bool(greenlight.GOAL_MET_RE.match((w.get("comment") or "").strip())) and reason.startswith("no MR/PR")}
 
     if not wts:
@@ -736,6 +737,8 @@ def main():
                     r["member_error"] = str(e)[-300:]
                 with contextlib.suppress(Exception):
                     _record_campaign_cleanup(r)
+                with contextlib.suppress(Exception):
+                    greenlight.verify_drop(r.get("verify_key"))  # a merged MR's verify receipt: nothing reads it again
                 for mod_name in ("ios", "macos_app", "web_env"):
                     with contextlib.suppress(Exception):
                         __import__(mod_name).cleanup_workspace(r["path"])

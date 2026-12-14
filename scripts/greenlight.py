@@ -1566,6 +1566,21 @@ def fs_acceptable(rec):
     return (rec.get("grade") or {}).get("clean") is True and not any(SIGNOFF_GAP_RE.search(str(u)) for u in rec.get("unproven") or ())
 
 
+def verify_drop(key):
+    """Forget the verify receipt for `project#iid` (cleanup, once its merged MR's workspace is gone)."""
+    f = STATE / "verify.json"
+    if not key:
+        return
+    with (STATE / "verify.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        vs = verifications()
+        if vs.pop(key, None) is None:
+            return
+        tmp = f.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        tmp.write_text(json.dumps(vs, indent=1))
+        os.replace(tmp, f)
+
+
 def verify_triage(project, iid, sha, provable, rig_only=None):
     """Full send's triage of an uncertain verdict at sha: the unproven gaps a builder can prove. None, and it's a pass when
     fs_acceptable (accepted by fullsend), else the user's. Once per verdict, and never on one that follows a send-back
