@@ -480,9 +480,11 @@ def test_reworded_hold_unexecuted_pick_stays_held(pending_repair, did):
     assert "awaits" in tick()[0] and len(audits) == seen
 
 
-def test_reworded_hold_acting_pick_releases_if_workspace_leaves_fullsend_with_steward(pending_repair):
+@pytest.mark.parametrize("passed", [False, True])
+def test_reworded_hold_acting_pick_releases_if_workspace_leaves_fullsend_with_steward(pending_repair, monkeypatch, passed):
     """If steward was on before Full send (prev_steward=True) and Full send is turned off before asks.run_answers runs,
-    the pending acting pick cannot wait forever for asks.run_answers — it releases so re-review runs fresh."""
+    the pending acting pick cannot wait forever for asks.run_answers — it releases so re-review runs fresh. The re-review
+    claims that answer, so turning Full send back on never runs it a second time (whether the re-review passed or failed)."""
     row, prompts, audits, tick = pending_repair
     dash.fullsend_op("off", row["card"])
     ws_state.set_steward(row["card"], True)
@@ -493,9 +495,17 @@ def test_reworded_hold_acting_pick_releases_if_workspace_leaves_fullsend_with_st
     _settle_reworded(row, tick, REWORDED[0]["label"], picked=0)
     dash.fullsend_op("off", row["card"])
     assert ws_state.load(row["card"])["steward"] is True
-    seen = len(audits)
-    assert "dispatched" in tick()[0] and len(audits) == seen + 1
-    assert len(prompts) == 2 and "rereview_hold" not in ws_state.load(row["card"])
+    if passed:
+        monkeypatch.setattr(audit, "merge_audit", lambda *a, **kw: audits.append(kw["sha"]) or {"ok": True, "failed": []})
+    seen, picked = len(audits), decisions.load()[-1]
+    assert ("ok" if passed else "dispatched") in tick()[0] and len(audits) == seen + 1
+    assert len(prompts) == (1 if passed else 2) and "rereview_hold" not in ws_state.load(row["card"])
+    assert next(d for d in decisions.load() if d["id"] == picked["id"])["did"] == "over"
+    dash.fullsend_op("on", row["card"])
+    told = []
+    monkeypatch.setattr(dash, "run", lambda name, prompt, **kw: told.append(prompt) or {"ok": True})
+    asks.run_answers([row])
+    assert not told
 
 
 def test_rereview_fail_closed_and_stale_say_back_never_auto_answer(pending_repair, monkeypatch):

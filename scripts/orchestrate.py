@@ -1614,6 +1614,17 @@ def _rereview_dispatch_fix(r, name, sha, target, summary, peers):
     return [f"dispatch failed on {name}: {err[:150]}"]
 
 
+def _claim_hold_answer(rid):
+    """Mark the inbox answer a re-review consumes as carried out ("over", which _hold_answer still reads as a release), so
+    asks.run_answers never runs an acting pick that was left unclaimed (Full send off) once Full send comes back on."""
+    if not rid:
+        return
+    with greenlight.decisions.book() as book:
+        for d in book:
+            if d["id"] == rid and not d.get("did"):
+                d.update(did="over", did_at=int(time.time()))
+
+
 def _act_rereview(r, name, a, peers=()):
     """Re-review the diff at the head SHA via audit.merge_audit after a code agent finishes; fail closed on error."""
     import audit
@@ -1624,6 +1635,7 @@ def _act_rereview(r, name, a, peers=()):
         card = ws_state.load(key)
         if (not _review_current(r, card) or (sha, target) != (mr.get("sha"), mr.get("target_branch") or "")):
             return [f"left {name}: diff re-review assignment or answer changed"]
+        _claim_hold_answer(a.get("retry_review"))
     if clear_sig := a.get("clear_interrupted"):
         with ws_state.lock():
             c = ws_state.load(key)
