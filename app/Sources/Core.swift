@@ -413,7 +413,7 @@ final class Core: ObservableObject {
     }
 
     /// Providers currently flagged at 100% in usage.py's snapshot or cooling down after a local limit error (for desktop helpers).
-    @Published var usageSnapshot: [[String: Any]]?
+    @Published var usageSnapshot: [[String: Any]]?  // published: Settings' Subscriptions box lists each login's usage from it and redraws as it arrives
     var localLimitUntil = [String: Date]()
     func updateUsageCaps(_ usage: [[String: Any]]?) { usageSnapshot = usage }
     /// Live host resource readings keyed by host name (`"local"` or SSH host), from dash.py / term_bridge.py.

@@ -2114,7 +2114,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if let s = d["session"] as? String, s.range(of: #"^mc-[\w-]{1,64}\z"#, options: .regularExpression) != nil { out["session"] = s }  // as open's; \z: not before a final newline
         if let sid = d["sessionId"] as? String, sid.range(of: #"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\z"#, options: .regularExpression) != nil { out["sessionId"] = sid }
         if let b = d["bin"] as? String, b.range(of: #"^/[\w./@+-]{1,300}\z"#, options: .regularExpression) != nil, !b.contains("..") { out["bin"] = b }
-        // the login directory its session is in: one the page can't type resumes nothing, never another login's session
+        // the login directory its session is in: one the page can't type resumes nothing (no session, no harness), so a bad login can't start the agent under the default login instead
         if let home = d["home"] as? String {
             if home.range(of: #"^(?:~|/[\w./@+-]{1,300})\z"#, options: .regularExpression) != nil, !home.contains("..") { out["home"] = home } else { out["sessionId"] = nil; out["harness"] = nil }
         }
