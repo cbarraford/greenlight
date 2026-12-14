@@ -40,6 +40,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import decisions  # noqa: E402
+import diag  # noqa: E402
 from _gl import state_io  # noqa: E402
 
 decide: Any
@@ -72,7 +73,8 @@ MIN_BAND = 5          # proposals in a tier before its measured accuracy caps P
 GRADUATE = 10         # tier-1-strength proposals, right >= T1 of the time, before a kind is suggested for opt-in
 HALF_LIFE = 14 * 86400  # the gate forgets a dismissal (and an answer) by half every two weeks
 STALE = 24 * 3600     # a proactive question left unanswered this long was ignored
-DEFAULTS = {"auto": [], "gate": 0.35}
+LOOP_WINDOW = 24 * 3600  # window for counting repeated stucks on the same workspace + step
+DEFAULTS = {"auto": [], "gate": 0.35, "loop_limit": 2}
 RUBRIC = ("Is this message worth interrupting the user for right now? 1 when it is concrete and new: it names a "
           "specific workspace or MR, says what changed, and asks for one decision only they can make. 0 when it is "
           "filler, a status recap, a repeat, or something greenlight could do or wait out by itself.")
@@ -87,6 +89,7 @@ PREFLIGHT_RUBRICS = {
 NOOP_RE = re.compile(r"^\s*(?:keep draft|keep it a draft|keep workspace|keep the workspace)\s*[.!]?\s*$", re.I)
 HIGH_RE = re.compile(r"\b(?:merge[sd]?|deploy(?:ed)?|sign(?:ed)?[ -]?off|approve[sd]?|release[sd]?|publish(?:ed)?|force|ship)\b", re.I)
 GONE_RE = re.compile(r"\b(?:delete[sd]?|remove[sd]?|close[sd]?|discard(?:ed)?|drop(?:ped)?|kill(?:ed)?|abandon(?:ed)?|wipe[sd]?|reset|stop)\b", re.I)
+LOOP_NON_DISPATCH_RE = re.compile(r"^(?:leave|park|stop|skip|wait|hold|keep|no|cancel|abort)\b", re.I)
 
 
 def risk(option):
@@ -98,12 +101,45 @@ def risk(option):
     return "low" if NOOP_RE.fullmatch(option) else "medium"
 
 
+def _valid_limit(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+def _config_loop_limit():
+    try:
+        cfg = json.loads((STATE / "config.json").read_text())
+    except (OSError, ValueError):
+        return None
+    aut = cfg.get("autonomy") if isinstance(cfg, dict) else None
+    return _valid_limit(aut.get("loop_limit")) if isinstance(aut, dict) else None
+
+
 def settings():
     try:
         s = json.loads((STATE / "autonomy.json").read_text())
     except (OSError, ValueError):
         s = {}
-    return DEFAULTS | {k: v for k, v in s.items() if k in DEFAULTS}
+    if not isinstance(s, dict):
+        s = {}
+    out = dict(DEFAULTS)
+    if (cfg_limit := _config_loop_limit()) is not None:
+        out["loop_limit"] = cfg_limit
+    for k, v in s.items():
+        if k not in DEFAULTS:
+            continue
+        if k == "loop_limit":
+            if (lim := _valid_limit(v)) is not None:
+                out[k] = lim
+        else:
+            out[k] = v
+    return out
+
+
+def loop_limit(s=None):
+    """Configured re-stuck threshold for the loop breaker (0 disables it)."""
+    cur = settings() if s is None else s
+    lim = _valid_limit(cur.get("loop_limit")) if isinstance(cur, dict) else None
+    return DEFAULTS["loop_limit"] if lim is None else lim
 
 
 def save_settings(s):
@@ -328,7 +364,125 @@ def candidates(cal=None, s=None):
     return out
 
 
-def propose(kind, text, recs=None, s=None, full_send=None):
+def _resolve_row(ws=(), text=""):
+    """Single scan row matching `ws` (ids or names) or inferred from `text`, else None."""
+    scanned = decisions.rows()
+    by = {r["id"]: r for r in scanned if r.get("id")} | {r["name"]: r for r in scanned if r.get("name")}
+    ws_list = [ws] if isinstance(ws, str) else list(ws or ())
+    hit = [by[n] for n in ws_list if n in by]
+    if not hit and text:
+        hit = [r for r in scanned if r.get("name") and len(r["name"]) > 3
+               and re.search(rf"(?<![\w/.-]){re.escape(r['name'])}(?![\w/-])", text)]
+    uniq = list({r.get("id") or r.get("name"): r for r in hit}.values())
+    return uniq[0] if len(uniq) == 1 else None
+
+
+def _same_ws(r, wid, ws_name):
+    r_wid, r_ws = r.get("worktree_id"), r.get("workspace")
+    if wid and r_wid:
+        return r_wid == wid
+    return bool((wid and r_ws == wid) or (ws_name and r_ws == ws_name))
+
+
+def _is_dispatch_answer(r):
+    """Whether an auto-answered record dispatched work (not undone, not 'leave it' / 'park it')."""
+    if r.get("did") == "undone":
+        return False
+    if r.get("acts"):
+        p, acts = r.get("picked"), r.get("acts")
+        if isinstance(p, int) and 0 <= p < len(acts):
+            aid = acts[p].get("id")
+            if aid in ("tell", "fix", "verify", "fresh"):
+                return True
+            if aid != "o0":
+                return False
+    return not LOOP_NON_DISPATCH_RE.match(norm(r.get("answer") or ""))
+
+
+def _count_auto_loops(recs, slug, wid, ws_name, step, cutoff):
+    """Prior auto-answered dispatch records for the same workspace + step within the loop window."""
+    kinds = {"agent-stuck", slug} if slug else {"agent-stuck"}
+    n = 0
+    for r in recs:
+        if r.get("answer_via") != "auto" or r.get("kind") not in kinds:
+            continue
+        if (r.get("answered") or r.get("ts") or 0) < cutoff or not _same_ws(r, wid, ws_name):
+            continue
+        r_step = r.get("step") or ""
+        if (step and r_step != step) or (not step and r_step):
+            continue
+        if _is_dispatch_answer(r):
+            n += 1
+    return n
+
+
+def _count_card_restucks(card_key, wid, step, cutoff, row=None, card=None):
+    """Re-stucks on `step` within the window from ws_state dispatches (initial dispatch doesn't count as a re-stuck)."""
+    import ws_state  # noqa: PLC0415
+    if card is None:
+        if not card_key or not ws_state.path(card_key).exists():
+            return 0
+        card = ws_state.load(card_key)
+    if wid and card.get("id") and card["id"] != wid:
+        return 0
+    dispatches = card.get("dispatches") or []
+    failed = 0
+    for d in dispatches:
+        if not isinstance(d, dict) or d.get("pending") or d.get("step") != step or (d.get("ts") or 0) < cutoff:
+            continue
+        if d.get("quota") or (row and ws_state.died_on_quota(d, row, dispatches)):
+            continue
+        if row and ws_state.moved_on(d, row, dispatches):
+            continue
+        failed += 1
+    return max(0, failed - 1)
+
+
+def loop_state(kind, *, ws=(), text="", step=None, recs=None, s=None, now=None, row=None, card=None, check_card=True):
+    """Loop-breaker info when the same workspace + step re-stuck >= loop_limit times in 24h after a dispatch, else None."""
+    lim = loop_limit(s)
+    if lim <= 0:
+        return None
+    slug = decisions.slug(kind or "")
+    ws_list = [ws] if isinstance(ws, str) else list(ws or ())
+    row = _resolve_row(ws_list, text) if row is None else row
+    wid = (row or {}).get("id") or (ws_list[0] if len(ws_list) == 1 else "")
+    ws_name = (row or {}).get("name") or (ws_list[0] if len(ws_list) == 1 else "")
+    card_key = (row or {}).get("card") or ws_name
+    step = step if step is not None else ((row or {}).get("next") or {}).get("step") or ""
+    if not (wid or ws_name):
+        return None
+    now = time.time() if now is None else now
+    cutoff = now - LOOP_WINDOW
+    recs = decisions.load() if recs is None else recs
+    auto_n = _count_auto_loops(recs, slug, wid, ws_name, step, cutoff)
+    card_n = (_count_card_restucks(card_key, wid, step, cutoff, row=row, card=card)
+              if check_card and slug == "agent-stuck" and step and (card is not None or card_key) else 0)
+    count = max(auto_n, card_n)
+    if count < lim:
+        return None
+    return {"count": count, "limit": lim, "ws": ws_name or wid, "worktree_id": wid, "card": card_key, "step": step}
+
+
+def record_loop_hold(info, kind, text, key=None, ws=()):
+    """Record a loop-breaker hold in the diagnostic trail and autonomy.jsonl."""
+    slug = decisions.slug(kind or "") or "agent-stuck"
+    step_tok, step_h = diag.step_token(info.get("step") or "")
+    ev_fields: dict[str, Any] = {
+        "guard": "loop", "did": "held", "ping_kind": slug,
+        "ws_h": diag.h(info.get("ws") or info.get("worktree_id")),
+        "n": info["count"], "limit": info["limit"],
+    }
+    if step_tok:
+        ev_fields["step"] = step_tok
+    if step_h:
+        ev_fields["step_h"] = step_h
+    diag.event("guard", **ev_fields)
+    return audit({"act": "held", "why": "loop", "kind": slug, "step": info.get("step") or "",
+                  "count": info["count"], "limit": info["limit"], "ws": list(ws), "key": key, "text": text})
+
+
+def propose(kind, text, recs=None, s=None, full_send=None, *, ws=None, step=None, now=None):
     """The proposal for a question of this kind (text may end in an Options line), or None when it isn't one we
     propose for (an unknown kind, no options). full_send: the full-send model (scripts/fullsend.py) when the question is
     about a workspace in full send: it makes the pick, and a sure medium-risk answer is given for you (never a gate's)."""
@@ -339,9 +493,15 @@ def propose(kind, text, recs=None, s=None, full_send=None):
     recs = decisions.load() if recs is None else recs
     s = settings() if s is None else s
     counts, n = tally(kind, options, recs)
+    k = len(options)
+    if kind == "agent-stuck" and (loop := loop_state(kind, ws=ws, text=question, step=step, recs=recs, s=s, now=now)):
+        post = [(c + 1) / (n + k) for c in counts]
+        i = max(range(k), key=lambda j: (post[j], counts[j], -j))
+        msg = f"loop breaker: {loop['count']} re-stucks on {loop['step'] or 'step'} in 24h (limit {loop['limit']})"
+        return {"kind": kind, "choice": options[i], "index": i, "prob": round(post[i], 3), "tier": 3, "risk": risk(options[i]),
+                "provider": "history", "count": n, "agree": counts[i], "why": msg, "loop": loop}
     m = model_choice(question, options, notes(kind, question, recs), model=full_send)
     w = MODEL_WEIGHT if m else 0
-    k = len(options)
     # the past answers as a Dirichlet(1) posterior, with the model's pick worth w answers of its own
     post = [(c + 1 + (w * m["prob"] if m and i == m["index"] else w * (1 - m["prob"]) / (k - 1) if m else 0)) / (n + k + w)
             for i, c in enumerate(counts)]
@@ -375,10 +535,10 @@ def propose(kind, text, recs=None, s=None, full_send=None):
             "provider": m["provider"] if m else "history", "count": n, "agree": counts[i], "why": "; ".join(why)}
 
 
-def quiet_propose(kind, text, full_send=None):
+def quiet_propose(kind, text, full_send=None, *, ws=None, step=None):
     """propose() that never fails its caller: a ping still goes out, plain, when this breaks."""
     try:
-        return propose(kind, text, full_send=full_send)
+        return propose(kind, text, full_send=full_send, ws=ws, step=step)
     except Exception as e:
         print(f"autonomy: {e}", file=sys.stderr)
         return None
@@ -482,9 +642,19 @@ def report(s=None):
     recent = [e for e in audit_log() if e.get("act") == "auto" and not e.get("cancelled")][-20:]
     delivery = [{"kind": k, "policy": delivery_policy(k), "default": DELIVERY_DEFAULTS.get(k, DELIVERY_DEFAULT)}
                 for k in delivery_kinds()]
-    return {"auto": s["auto"], "gate": s["gate"], "kinds": [{"kind": k, "eligible": k not in GATES, "opted": k in s["auto"] and k not in GATES,
-            **{f: cal.get(k, {}).get(f) for f in ("n", "right", "acc")}, "bands": cal.get(k, {}).get("bands")} for k in KINDS],
+    return {"auto": s["auto"], "gate": s["gate"], "loop_limit": s["loop_limit"],
+            "kinds": [{"kind": k, "eligible": k not in GATES, "opted": k in s["auto"] and k not in GATES,
+                       **{f: cal.get(k, {}).get(f) for f in ("n", "right", "acc")}, "bands": cal.get(k, {}).get("bands")} for k in KINDS],
             "candidates": candidates(cal, s), "recent": recent[::-1], "delivery": delivery}
+
+
+def _parse_loop_limit(lim_opt):
+    if lim_opt is None:
+        return None
+    try:
+        return max(0, int(lim_opt))
+    except ValueError:
+        sys.exit("autonomy.py set --loop-limit: expected a non-negative integer")
 
 
 def _cmd_set(opt):
@@ -495,18 +665,21 @@ def _cmd_set(opt):
         if kind not in KINDS or kind in GATES or on not in ("on", "off"):
             sys.exit(f"autonomy.py set --auto: one of {', '.join(k for k in KINDS if k not in GATES)}, then on|off")
     gate_val = max(0.0, min(1.0, float(gate_opt))) if gate_opt is not None else None
+    lim_val = _parse_loop_limit(opt("--loop-limit"))
     if delivery_updates:
         try:
             _validate_delivery(delivery_updates)
         except ValueError as e:
             sys.exit(f"autonomy.py set --delivery: {e}")
-    if auto_updates or gate_val is not None:
+    if auto_updates or gate_val is not None or lim_val is not None:
         with settings_lock():
             s = settings()
             for kind, on in auto_updates:
                 s["auto"] = sorted(set(s["auto"]) | {kind}) if on == "on" else [k for k in s["auto"] if k != kind]
             if gate_val is not None:
                 s["gate"] = gate_val
+            if lim_val is not None:
+                s["loop_limit"] = lim_val
             save_settings(s)
     else:
         s = settings()
@@ -525,7 +698,7 @@ def main():
     pos: list[str] = []
     it = iter(a)
     for x in it:
-        if x in ("--kind", "--gate", "--key"):
+        if x in ("--kind", "--gate", "--key", "--loop-limit"):
             flags[x] = next(it, None)
         elif x in ("--auto", "--delivery"):  # repeatable two-arg flags
             flags.setdefault(x, []).append((next(it, None), next(it, None)))
@@ -562,14 +735,18 @@ def main():
             return print(json.dumps(log, indent=1))
         for e in log:
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(e["ts"]))
-            what = (f"auto {e['kind']}: {e['choice']} (P {e['prob']}){' UNDONE' if e.get('undone') else ''}" if e.get("act") == "auto"
-                    else f"held {e.get('kind')}: score {e.get('score')} < {e.get('threshold')}")
+            if e.get("act") == "auto":
+                what = f"auto {e['kind']}: {e['choice']} (P {e['prob']}){' UNDONE' if e.get('undone') else ''}"
+            elif e.get("why") == "loop":
+                what = f"held {e.get('kind')}: loop ({e.get('count')} >= {e.get('limit')} on {e.get('step') or '?'})"
+            else:
+                what = f"held {e.get('kind')}: score {e.get('score')} < {e.get('threshold')}"
             print(f"{when}  {e['id']}  {what}  {' '.join(str(e.get('text', '')).split())[:70]}")
     else:  # settings
         r = report()
         if opt("--json"):
             return print(json.dumps(r))
-        print(f"auto answers: {', '.join(r['auto']) or 'none'}   ping gate: {r['gate']}")
+        print(f"auto answers: {', '.join(r['auto']) or 'none'}   ping gate: {r['gate']}   loop limit: {r['loop_limit']}")
         for k in r["kinds"]:
             print(f"  {k['kind']:18} {'on ' if k['opted'] else 'off'}  {k['right'] or 0}/{k['n'] or 0} proposals right")
         print("ping delivery:")

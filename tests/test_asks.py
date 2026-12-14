@@ -435,7 +435,13 @@ def test_every_section_asks_writes_is_one_the_answer_sheet_reads():
          "because": "Best.", "answers": [{"id": "tell", "label": "Do it", "does": "It does."}]}
     body = asks._text({"name": "w", "mr": {}}, {"stage": "verified"}, q)
     plain = asks._plain({"name": "w"}, {"verification": {"defects": ["d"]}}, "w: failed", [])["now"]
-    paras = [p for p in f"{body}\n\n{plain}".split("\n\n")[1:]]
+    diag_body = asks.diagnostic_ask(
+        {"id": "w1", "name": "w", "goal": "A goal", "next": {"step": "ci_green", "action": "Fix CI"}, "mr": {}},
+        {"failed_approaches": ["Retried flake"], "activity": [{"summary": "Started ci", "detail": "exit 1"}]},
+        "w: stuck\nOptions: dispatch again | leave it",
+        loop={"count": 2, "limit": 2, "step": "ci_green", "ws": "w", "worktree_id": "w1", "card": "w"},
+    )["text"]
+    paras = [p for p in f"{body}\n\n{plain}\n\n{decisions.split_options(diag_body)[0]}".split("\n\n")[1:]]
     heads = {m[1] for p in paras for line in p.split("\n") if (m := re.match(r"^([A-Z][\w' ]+):", line))} - {"If you pick", "Recommended"}
     assert heads and heads <= known, heads - known
     assert any(p.startswith("If you pick:\n") for p in paras) and any(p.startswith("Recommended: ") for p in paras)
@@ -558,3 +564,88 @@ def test_answer_cli_prints_what_became_of_it(member, monkeypatch, capsys):
     monkeypatch.setattr(decisions, "deliver", lambda m: {}["boom"])
     decisions.main()
     assert json.loads(capsys.readouterr().out) == {"did": "error", "why": "KeyError: 'boom'"}
+
+
+def test_full_send_asks_compose_loop_breaker_and_diagnostic_actions(member, gl_home, monkeypatch):
+    """Issue #639 Full send path: 2 auto-dispatches across commits at the same step, then 3rd stuck becomes a diagnostic ask
+    whose options launch a fresh alternate harness, park the workspace, or route narrow/hint to Chief."""
+    import autonomy
+
+    r, say = member
+    r["next"] = {"owner": "agent", "step": "ci_green", "action": "Fix CI"}
+    r["agent"] = {"state": "done", "type": "claude"}
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    card = ws_state.load(r["card"])
+    card["id"] = r["id"]
+    card["failed_approaches"] = ["claude edited footer CSS — snapshot still clipped", "claude reran webkit — same offset mismatch"]
+    card["activity"] = [{"ts": int(time.time()) - 120, "kind": "attempt", "step": "ci_green", "summary": "Started ci (claude via auto)", "detail": "failed", "ok": False}]
+    ws_state.save(card)
+
+    monkeypatch.setattr(autonomy, "model_choice", lambda *a, **k: None)  # isolate asks.compose auto-answer path
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    say["out"] = _reply(confidence=0.98, answers=[{"id": "o0", "label": "dispatch again", "does": "Retries CI."}, {"id": "o1", "label": "leave it", "does": "Pauses."}])
+    q_text = "footer: stuck on CI.\nOptions: dispatch again | leave it"
+
+    # 1st stuck (sha1) -> auto, 2nd stuck (sha2) -> auto, 3rd stuck (sha3) -> loop breaker diagnostic ask
+    r1 = _ask(r, q_text, key="@stuck:footer:s1", kind="agent-stuck")
+    assert r1["auto"] == "dispatch again"
+    r["mr"]["sha"] = "bbb2222222"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    r2 = _ask(r, q_text, key="@stuck:footer:s2", kind="agent-stuck")
+    assert r2["auto"] == "dispatch again"
+    r["mr"]["sha"] = "ccc3333333"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    r3 = _ask(r, q_text, key="@stuck:footer:s3", kind="agent-stuck")
+    assert r3.get("asked") and "auto" not in r3
+    assert len(say["prompts"]) == 2  # loop breaker short-circuited without a 3rd model call
+
+    rec = decisions.load()[-1]
+    assert decisions.is_open(rec) and rec["loop_breaker"] is True
+    assert rec["shown"] == ["Try another harness or model", "Narrow the goal", "Park it", "Give a hint"]
+    assert rec["options"] == rec["shown"]
+    assert "ci_green" in rec["question"]
+    assert "claude edited footer CSS — snapshot still clipped" in rec["question"]
+    assert "Started ci (claude via auto)" in rec["question"]
+
+    # Exactly one guard diag event and one autonomy.jsonl held/loop record
+    diag_file = gl_home / "diag" / "events.jsonl"
+    guards = [json.loads(ln) for ln in diag_file.read_text().splitlines() if ln.strip() and json.loads(ln).get("guard") == "loop"]
+    assert len(guards) == 1 and guards[0]["did"] == "held" and "dropped" not in guards[0]
+    held = [e for e in autonomy.audit_log() if e.get("act") == "held" and e.get("why") == "loop"]
+    assert len(held) == 1 and held[0]["step"] == "ci_green"
+
+    # Option 2 ("Narrow the goal") and Option 4 ("Give a hint") route to Chief (not tick)
+    assert decisions.tick_answer(_msg(rec, "Narrow the goal")) is None
+    assert decisions.tick_answer(_msg(rec, "Give a hint")) is None
+
+    # Option 1 ("Try another harness or model") runs via tick and passes avoid_agent="claude" to dash.run
+    ran = []
+    monkeypatch.setattr(dash, "run", lambda name, prompt, **kw: ran.append((name, prompt, kw)) or {"ok": True})
+    monkeypatch.setattr(dash, "poke_streams", lambda: None)
+    assert decisions.deliver(_msg(rec, "Try another harness or model"))["agent"] is True
+    assert asks.run_answers([r]) == ["footer: Try another harness or model"]
+    assert len(ran) == 1 and ran[0][2].get("avoid_agent") == "claude" and "snapshot still clipped" in ran[0][1]
+
+    # Option 3 ("Park it") runs dash.park(name, True) via tick
+    parked = []
+    monkeypatch.setattr(dash, "park", lambda name, on: parked.append((name, on)) or {"ok": True})
+    r["mr"]["sha"] = "ddd4444444"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    _ask(r, q_text, key="@stuck:footer:s4", kind="agent-stuck")
+    rec4 = decisions.load()[-1]
+    res_park = decisions.deliver(_msg(rec4, "Park it"))
+    assert res_park["did"] == "tick" and res_park["agent"] is False
+    assert asks.run_answers([r]) == ["footer: Park it"] and parked == [("footer", True)]
+
+
+def test_dash_run_avoid_agent_rotates_off_looping_harness(member, monkeypatch):
+    """Choosing a fresh agent on another harness rotates past the looping harness even for a Full send member."""
+    r, _ = member
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    monkeypatch.setattr(dash, "live_agents", lambda: {r["id"]: ({"worktreeId": r["id"], "displayName": r["name"], "path": r["path"], "branch": r["branch"]}, None)})
+    launched = []
+    monkeypatch.setattr(dash, "_launch_with_login", lambda launch_fn, agent, pick, **kw: launched.append((agent, pick, kw)) or (agent, {"ok": True}, "default"))
+    monkeypatch.setattr(dash, "_clear_suggest_cache", lambda *a: None)
+    res = dash.run(r["name"], "Take a fresh approach", worktree_id=r["id"], source="ask", avoid_agent="claude")
+    assert res == {"ok": True, "agent": "codex"}
+    assert launched and launched[0][0] == "codex" and launched[0][1] is None and launched[0][2]["defer_agent"] == "claude"

@@ -475,13 +475,15 @@ def test_autonomy_cli_corrupt_log_and_key_flag(autonomy_env, monkeypatch, capsys
     s_json = json.loads(run("settings", "--json"))
     assert "auto" in s_json and "gate" in s_json
 
-    # set --auto + --gate + human gate rejection
-    set_out = json.loads(run("set", "--auto", "delete-workspace", "on", "--gate", "0.8"))
-    assert "delete-workspace" in set_out["auto"] and set_out["gate"] == 0.8
+    # set --auto + --gate + --loop-limit + human gate rejection
+    set_out = json.loads(run("set", "--auto", "delete-workspace", "on", "--gate", "0.8", "--loop-limit", "3"))
+    assert "delete-workspace" in set_out["auto"] and set_out["gate"] == 0.8 and set_out["loop_limit"] == 3
     set_off = json.loads(run("set", "--auto", "delete-workspace", "off"))
     assert "delete-workspace" not in set_off["auto"]
     with pytest.raises(SystemExit):
         run("set", "--auto", "signoff", "on")
+    with pytest.raises(SystemExit):
+        run("set", "--loop-limit", "nope")
 
     # propose & gate (including --key flag consumed without corrupting prompt text)
     seen_texts = []
@@ -513,12 +515,171 @@ def test_autonomy_cli_corrupt_log_and_key_flag(autonomy_env, monkeypatch, capsys
         + "{corrupt json line\n"
         + "   \n"
         + json.dumps({"id": "a2", "ts": 1700000001, "act": "held", "kind": "watch", "score": 0.3, "threshold": 0.7, "text": "Held?"}) + "\n"
+        + json.dumps({"id": "a3", "ts": 1700000002, "act": "held", "why": "loop", "kind": "agent-stuck", "step": "ci_green", "count": 2, "limit": 2, "text": "Loop?"}) + "\n"
     )
     log_txt = run("log")
-    assert "auto delete-workspace: keep" in log_txt and "held watch: score 0.3" in log_txt
-    assert len(json.loads(run("log", "--json"))) == 2
+    assert "auto delete-workspace: keep" in log_txt and "held watch: score 0.3" in log_txt and "held agent-stuck: loop (2 >= 2 on ci_green)" in log_txt
+    assert len(json.loads(run("log", "--json"))) == 3
 
     with mock.patch.object(autonomy, "undo", return_value={"ok": True, "id": "a1"}):
         assert json.loads(run("undo", "a1"))["ok"] is True
     with pytest.raises(SystemExit):
         run("undo")
+
+
+def _diag_events(home: Path) -> list[dict]:
+    f = home / "diag" / "events.jsonl"
+    return [json.loads(line) for line in f.read_text().splitlines() if line.strip()] if f.exists() else []
+
+
+def _seed_ws(home: Path, tmp_path: Path, name: str = "loop-ws", wid: str = "wt-loop", step: str = "ci_green",
+             *, failed: list[str] | None = None, activity: list[dict] | None = None, full_send: bool = False) -> dict:
+    import fullsend
+    import ws_state
+
+    p = tmp_path / name
+    p.mkdir(exist_ok=True)
+    row = {
+        "id": wid, "name": name, "path": str(p), "card": name, "branch": f"feat/{name}",
+        "project": "octo/greenlight", "forge": "github", "goal": "Fix flaky CI timeout",
+        "agent": {"state": "done", "type": "claude"},
+        "next": {"owner": "agent", "step": step, "action": "Fix failing CI tests"},
+        "mr": {"iid": 42, "ref": "#42", "sha": "aaa1111111", "target_branch": "main", "role": "author",
+               "web_url": "https://github.com/octo/greenlight/pull/42"},
+    }
+    rows = []
+    if (home / "last.json").exists():
+        rows = [r for r in json.loads((home / "last.json").read_text()).get("rows", []) if r.get("id") != wid]
+    rows.append(row)
+    (home / "last.json").write_text(json.dumps({"rows": rows}))
+    card = ws_state.blank(name) | {"id": wid, "failed_approaches": list(failed or []), "activity": list(activity or [])}
+    ws_state.save(card)
+    if full_send:
+        fullsend.set_member(str(p), name, name, True, wid=wid, branch=row["branch"])
+    return row
+
+
+def test_loop_breaker_propose_sequence_and_config(autonomy_env, tmp_path, monkeypatch):
+    """Issue #639: stuck -> auto -> stuck -> auto -> stuck trips the loop breaker on the 3rd stuck."""
+    home = autonomy_env
+    row = _seed_ws(
+        home, tmp_path,
+        failed=["claude retried test_auth.py without fixing the fixture race", "codex bumped timeout to 30s — still failed"],
+        activity=[{"ts": int(time.time()) - 600, "kind": "attempt", "step": "ci_green", "summary": "Started ci (claude via auto)", "detail": "exit 1", "ok": False}],
+        full_send=True,
+    )
+    monkeypatch.setattr(autonomy, "model_choice", lambda *a, **k: {"index": 0, "prob": 0.97, "provider": "opus"})
+    import asks
+    monkeypatch.setattr(asks, "_ask_model", lambda *a, **k: None)  # isolate the autonomy.propose path
+    q_text = "loop-ws: previous attempt didn't move ci_green.\nOptions: dispatch again | leave it"
+
+    # Stuck 1 -> auto 1, Stuck 2 -> auto 2, Stuck 3 -> diagnostic ask (not auto)
+    with contextlib.redirect_stdout(io.StringIO()):
+        r1 = greenlight.ping(q_text, key="@stuck:loop-ws:1", ws=[row["id"]], kind="agent-stuck")
+        r2 = greenlight.ping(q_text, key="@stuck:loop-ws:2", ws=[row["id"]], kind="agent-stuck")
+        r3 = greenlight.ping(q_text, key="@stuck:loop-ws:3", ws=[row["id"]], kind="agent-stuck")
+    assert r1["auto"] == "dispatch again" and r2["auto"] == "dispatch again"
+    assert r3 and "auto" not in r3 and r3.get("asked"), r3
+
+    rec = decisions.load()[-1]
+    assert decisions.is_open(rec) and rec.get("loop_breaker") is True
+    assert rec["options"][0] != "dispatch again" and "dispatch again" not in [o.lower() for o in rec["options"]]
+    assert rec["options"] == ["Try another harness or model", "Narrow the goal", "Park it", "Give a hint"]
+    assert "ci_green" in rec["question"]
+    assert "claude retried test_auth.py without fixing the fixture race" in rec["question"]
+    assert "codex bumped timeout to 30s — still failed" in rec["question"]
+    assert "Started ci (claude via auto)" in rec["question"]
+    ev = _outbox(home)[-1]
+    assert "auto" not in ev and decisions.split_options(ev["text"])[1] == rec["options"]
+
+    # Guard diag event (zero dropped fields) and autonomy.jsonl held entry
+    guards = [e for e in _diag_events(home) if e.get("kind") == "guard" and e.get("guard") == "loop"]
+    assert len(guards) == 1 and guards[0]["did"] == "held" and guards[0]["step"] == "ci_green"
+    assert guards[0]["n"] == 2 and guards[0]["limit"] == 2 and "dropped" not in guards[0], guards[0]
+    held_logs = [e for e in autonomy.audit_log() if e.get("act") == "held" and e.get("why") == "loop"]
+    assert len(held_logs) == 1 and held_logs[0]["kind"] == "agent-stuck" and held_logs[0]["step"] == "ci_green"
+
+    # Duplicate ping on the same key is skipped without emitting a second held event or ask
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert greenlight.ping(q_text, key="@stuck:loop-ws:3", ws=[row["id"]], kind="agent-stuck") is None
+    assert len([e for e in _diag_events(home) if e.get("kind") == "guard" and e.get("guard") == "loop"]) == 1
+    assert len([e for e in autonomy.audit_log() if e.get("act") == "held" and e.get("why") == "loop"]) == 1
+
+    # Direct autonomy.propose also refuses tier 1 and returns loop metadata
+    prop = autonomy.propose("agent-stuck", q_text, full_send="claude-opus-5-5", ws=[row["id"]])
+    assert prop["tier"] == 3 and prop["loop"]["count"] == 2 and "loop" in prop["why"]
+
+
+def test_loop_breaker_threshold_window_step_and_card_dispatches(autonomy_env, tmp_path, monkeypatch):
+    """Configurable autonomy.loop_limit (config.json & autonomy.json), 24h window, per-step scoping, and quota exclusions."""
+    import ws_state
+
+    home = autonomy_env
+    row = _seed_ws(home, tmp_path, name="cfg-ws", wid="wt-cfg", step="ci_green", failed=["tried reverting lockfile"])
+    other = _seed_ws(home, tmp_path, name="other-ws", wid="wt-other", step="ci_green")
+    monkeypatch.setattr(autonomy, "model_choice", lambda *a, **k: {"index": 0, "prob": 0.98, "provider": "opus"})
+    q = "cfg-ws: stuck.\nOptions: dispatch again | leave it"
+
+    # config.json autonomy.loop_limit = 3 allows 2 prior auto-answers and trips on 3
+    (home / "config.json").write_text(json.dumps({"autonomy": {"loop_limit": 3}}))
+    assert autonomy.settings()["loop_limit"] == 3
+    now = time.time()
+    recs = [
+        {"id": f"r{i}", "ts": int(now - 600), "answered": int(now - 500), "kind": "agent-stuck", "answer_via": "auto",
+         "worktree_id": "wt-cfg", "workspace": "cfg-ws", "step": "ci_green", "answer": "dispatch again", "choice": 0, "options": ["dispatch again", "leave it"]}
+        for i in range(2)
+    ]
+    assert autonomy.propose("agent-stuck", q, recs=recs, full_send="claude-opus-5-5", ws=[row["id"]], now=now)["tier"] == 1
+    recs.append(recs[0] | {"id": "r2"})
+    tripped = autonomy.propose("agent-stuck", q, recs=recs, full_send="claude-opus-5-5", ws=[row["id"]], now=now)
+    assert tripped["tier"] == 3 and tripped["loop"]["count"] == 3 and tripped["loop"]["limit"] == 3
+
+    # autonomy.json overrides config.json; 0 disables the loop breaker
+    autonomy.save_settings({"auto": [], "gate": 0.35, "loop_limit": 1})
+    assert autonomy.settings()["loop_limit"] == 1
+    assert autonomy.propose("agent-stuck", q, recs=recs[:1], full_send="claude-opus-5-5", ws=[row["id"]], now=now)["tier"] == 3
+    autonomy.save_settings({"auto": [], "gate": 0.35, "loop_limit": 0})
+    assert autonomy.propose("agent-stuck", q, recs=recs, full_send="claude-opus-5-5", ws=[row["id"]], now=now)["tier"] == 1
+    autonomy.save_settings({"auto": [], "gate": 0.35, "loop_limit": 2})
+
+    # Scope boundaries: different step, different workspace, > 24h old, undone, or non-dispatch ("leave it") do not trip
+    assert autonomy.propose("agent-stuck", q, recs=recs, full_send="claude-opus-5-5", ws=[row["id"]], step="verified", now=now)["tier"] == 1
+    assert autonomy.propose("agent-stuck", "other-ws: stuck.\nOptions: dispatch again | leave it",
+                            recs=recs, full_send="claude-opus-5-5", ws=[other["id"]], now=now)["tier"] == 1
+    old_recs = [r | {"ts": int(now - 25 * 3600), "answered": int(now - 25 * 3600)} for r in recs]
+    assert autonomy.propose("agent-stuck", q, recs=old_recs, full_send="claude-opus-5-5", ws=[row["id"]], now=now)["tier"] == 1
+    undone_or_left = [recs[0] | {"did": "undone"}, recs[1] | {"answer": "leave it", "choice": 1}]
+    assert autonomy.propose("agent-stuck", q, recs=undone_or_left, full_send="claude-opus-5-5", ws=[row["id"]], now=now)["tier"] == 1
+
+    # ws_state card dispatches: quota-lost runs don't count; 3 real failed dispatches (= 2 re-stucks) trip the breaker
+    card = ws_state.load("cfg-ws")
+    card["dispatches"] = [
+        {"ts": int(now - 300), "step": "ci_green", "agent": "claude", "sig": "ci_green@aaa", "quota": True},
+        {"ts": int(now - 600), "step": "ci_green", "agent": "claude", "sig": "ci_green@aaa"},
+        {"ts": int(now - 900), "step": "ci_green", "agent": "codex", "sig": "ci_green@aaa"},
+    ]
+    ws_state.save(card)
+    assert autonomy.propose("agent-stuck", q, recs=[], full_send="claude-opus-5-5", ws=[row["id"]], now=now)["tier"] == 1  # only 1 re-stuck
+    card["dispatches"].insert(0, {"ts": int(now - 100), "step": "ci_green", "agent": "claude", "sig": "ci_green@aaa"})
+    ws_state.save(card)
+    card_trip = autonomy.propose("agent-stuck", q, recs=[], full_send="claude-opus-5-5", ws=[row["id"]], now=now)
+    assert card_trip["tier"] == 3 and card_trip["loop"]["count"] == 2
+
+    # Non-Full-send greenlight.ping also upgrades to diagnostic ask when loop trips
+    with contextlib.redirect_stdout(io.StringIO()):
+        res = greenlight.ping(q, key="@stuck:cfg-ws:diag", ws=[row["id"]], kind="agent-stuck")
+    assert res and res.get("asked") and "auto" not in res
+    rec = decisions.load()[-1]
+    assert rec["loop_breaker"] is True and "tried reverting lockfile" in rec["question"]
+    assert rec["options"] == ["Try another harness or model", "Narrow the goal", "Park it", "Give a hint"]
+
+    # Non-Full-send orchestrate fork consumes option 0 as FORK[1] (hand off to next agent), not FORK[0] (dispatch again)
+    import orchestrate
+    with decisions.book() as book:
+        decisions.settle(book[-1], "Try another harness or model", "inbox")
+    card = ws_state.load("cfg-ws")
+    sig = orchestrate.sig(row)
+    card["forks"][sig] = {"choice": orchestrate.FORK[-1], "done": True, "ping_key": "@stuck:cfg-ws:diag", "ts": int(now - 5)}
+    ws_state.save(card)
+    act, _, _ = orchestrate._plan_agent_fork(row, card, row["next"], sig, "stuck", False, decisions.load(), 0, "")
+    assert act["verdict"]["choice"] == orchestrate.FORK[1] and "another harness" in act["verdict"]["why"]

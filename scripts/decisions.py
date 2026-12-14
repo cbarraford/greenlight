@@ -309,7 +309,7 @@ def deliver(message):
     with contextlib.suppress(Exception):
         import auto  # noqa: PLC0415
         auto.drain_microticks()  # the tick that carries it out starts now, not at the next minute's timer
-    return {"did": "tick", "id": r["id"], "said": _said(act), "agent": act["id"] in ("tell", "fix", "verify")}
+    return {"did": "tick", "id": r["id"], "said": _said(act), "agent": act["id"] in ("tell", "fix", "verify", "fresh")}
 
 
 def tick_answer(message):
