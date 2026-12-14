@@ -4152,7 +4152,8 @@ def _full_send_conf():
 
 
 def _max_concurrent_agents():
-    """Configured fleet-wide live-agent cap (config.json orchestrator.max_concurrent_agents), or None."""
+    """Configured fleet-wide live-agent cap (config.json orchestrator.max_concurrent_agents), or None.
+    Reads config.json on each call so long-lived `dash.py stream` picks up live edits (as fullsend.conf() does)."""
     try:
         raw = json.loads((greenlight.STATE / "config.json").read_text())
     except (OSError, ValueError):

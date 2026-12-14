@@ -1698,7 +1698,7 @@ function footFit(f, steps = ["tight", "tighter", "tightest"], force = false){
 // footer-fit:end
 const VIEWS = ["overview", "list", "fullsend"];
 const ui = {view: VIEWS.includes(localGet("view")) ? localGet("view") : "overview",  // a view no longer offered (the old CI view) opens on Overview
-  fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))),  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row and log filter
+  fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))),  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row and log filter
   goaling: null,  // a goal edit on its way (g)
   listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
 const CONN = {tries: 0, last: 0, failed: false, t: 0};  // no snapshot yet: after 15s say so, and offer Retry
@@ -3232,9 +3232,12 @@ function fsSelect(name, opts = {}){  // open a workspace's log (from the top, or
   const k = fsStageOf(name);
   if (k && ui.fsFold.delete(k)) fsFoldSave();
   if (!ui.fsSel) fsSaveFleetScroll();
+  ui.fsCardWin = null;
   if (opts.off) {
-    const age = Math.max(0, Date.now() / 1000 - num(opts.off.at)), cur = FS_WIN.find(w => w[0] === ui.fsWin) || FS_WIN[1];
-    if (cur[1] && age + 5 > cur[1]) ui.fsWin = (FS_WIN.find(w => !w[1] || age + 5 <= w[1]) || FS_WIN[FS_WIN.length - 1])[0];
+    const p = fsPucks().find(x => x.name === name), now = Date.now() / 1000;
+    const autoWin = arr(p?.activity).some(e => num(e?.ts) >= now - FS_WIN[1][1]) ? "2h" : "all";
+    const age = Math.max(0, now - num(opts.off.at)), cur = FS_WIN.find(w => w[0] === (ui.fsWin || autoWin)) || FS_WIN[1];
+    if (cur[1] && age + 5 > cur[1]) ui.fsCardWin = (FS_WIN.find(w => !w[1] || age + 5 <= w[1]) || FS_WIN[FS_WIN.length - 1])[0];
   }
   ui.fsSel = name; ui.fsLogOpen = true; ui.fsPb = null; localSet("fsLog", ""); renderMain();
   if (opts.off) {
@@ -3393,7 +3396,7 @@ function fsLog(label, title, head, body){  // the panel along the bottom: a head
 // Swimlanes (issue 606): one clock for a workspace's log, a lane per actor, and a numbered pin on whatever is off
 const FS_WIN = [["30m", 1800, "30m"], ["2h", 9000, "2h 30m"], ["6h", 21600, "6h"], ["all", 0, "All"]];
 const FS_ST = /^(?:\(new\)|(?:[\d.]+ )?([\w?]+)\/(\S+)) → (?:([\d.]+) )?([\w?]+)\/(\S+)/;  // ws_state.stage_of: "3.4 verified/agent → 3.3 no_conflicts/me": [, from, its owner, at, step, its owner]
-const FS_IDLE = new Set(["me", "parked"]), FS_WAIT_OWN = new Set(["me", "parked", "reviewers", "author", "dependency", "done"]), FS_NOSLOW = new Set(["parked", "goal", "freeform", "done"]);  // a step's time on you, parked or waiting on others isn't the step running slow
+const FS_IDLE = new Set(["me", "parked"]), FS_WAIT_OWN = new Set([...FS_IDLE, "reviewers", "author", "dependency", "done"]), FS_NOSLOW = new Set(["parked", "goal", "freeform", "done"]);  // a step's time on you, parked or waiting on others isn't the step running slow
 const fsOffKey = o => `${o.rank}\n${o.span ? o.span.step + "@" + Math.round(o.span.t0) : Math.round(o.at)}\n${o.span ? "" : o.title}`;  // stable key matching a fleet card to the same card inside its workspace's lanes
 const FS_OOT = /\[(\S+) out of tokens: dispatch with (\S+?)\]/;  // greenlight._rate_limited_agent's note on the action
 const fsStart = e => e.kind === "dispatch" || e.kind === "attempt" && /^Started /.test(String(e.summary || ""));  // an agent run begins
@@ -3452,7 +3455,7 @@ function fsOff(acts, sp, usual, steps = [], done = false){  // what's off, worst
   }
   const mergedAt = acts.reduce((m, e) => e.kind === "merge" && e.ok !== false ? Math.max(m, num(e.ts)) : m, 0);
   for (const s of sp.stages) {  // 3. a step that took (or is still taking) far longer than it usually does
-    const u = usual[s.step], idle = s.idle + (s.open && FS_IDLE.has(s.own) ? s.t1 - s.ot : 0), d = s.t1 - s.t0 - idle;
+    const u = usual[s.step], d = s.t1 - s.t0 - s.idle;
     const skipOpen = s.open && (done || FS_WAIT_OWN.has(s.own) || mergedAt >= s.t0);
     if (!skipOpen && u && !FS_NOSLOW.has(s.step) && d >= 5 * u && d - u >= 3600)  // past 5× and an hour over: step times are long-tailed, and milder hits flagged most real logs
       out.push({rank: 3, lane: s.step === "ci_green" ? "ci" : "stage", at: s.t1, span: s, es: [], act: s.step === "ci_green" ? "run" : null,
@@ -3486,8 +3489,8 @@ function fsFoldList(items){  // newest first: a repeated wait reads as one row, 
 function fsSwim(p, acts, all){  // the strip, the lanes and the cards over a workspace's log (acts oldest first)
   const now = Date.now() / 1000, full = arr(p.activity).length >= FS_KEPT, since = num(p.full_send_since);
   const r0 = Math.min(now - 60, full || !since ? num(acts[0]?.ts) || now - 60 : Math.min(since, num(acts[0]?.ts) || since));
-  const sp = fsSpans(acts, now), offs = fsOff(acts, sp, fsUsual(all, now), arr(p.steps), p.state === "done");
-  const pick = ui.fsWin || (acts.some(e => num(e.ts) >= now - FS_WIN[1][1]) ? "2h" : "all");  // unpicked: 2h 30m, or All when nothing moved in it
+  const sp = fsSpans(acts, now), offs = fsOff(acts, sp, fsUsual(all, now), arr(p.steps), p.state === "done" || fsAsks(p));
+  const pick = ui.fsCardWin || ui.fsWin || (acts.some(e => num(e.ts) >= now - FS_WIN[1][1]) ? "2h" : "all");  // unpicked: 2h 30m, or All when nothing moved in it
   const win = FS_WIN.find(w => w[0] === pick) || FS_WIN[1], w0 = win[1] ? now - win[1] : r0, w1 = now;
   const inWin = offs.filter(o => o.at >= w0), pin = new Map(inWin.map((o, i) => [o, i + 1]));
   const pos = (t, a, b) => Math.max(0, Math.min(100, (t - a) / (b - a) * 100));
@@ -3528,7 +3531,7 @@ function fsSwim(p, acts, all){  // the strip, the lanes and the cards over a wor
       h("div", {class: "fslh"}, h("h4", {}, `${fsClock(w0)} to now`),
         h("span", {class: "muted", id: "fs-wsum"}, [fsN(wa.length, "move"), fsN(wa.filter(fsStart).length, "agent run"), fsN(wa.filter(e => e.kind === "decided").length, "Chief's call")].join(" · ")),
         h("div", {class: "seg", role: "group", "aria-label": "Window"}, FS_WIN.map(([k, , t]) =>
-          h("button", {type: "button", id: "fsw-" + k, "aria-pressed": String(win[0] === k), onclick: () => { ui.fsWin = k; renderMain() }}, t)))),
+          h("button", {type: "button", id: "fsw-" + k, "aria-pressed": String(win[0] === k), onclick: () => { ui.fsCardWin = null; ui.fsWin = k; renderMain() }}, t)))),
       h("div", {class: "fslsc"}, h("div", {class: "fslin", role: "group", "aria-label": `Timeline from ${fsClock(w0)} to now`},
         h("div", {class: "fsl ax", "aria-hidden": "true"}, h("span", {}), h("div", {class: "fslt"}, ticks.map(t => h("span", {class: "fsax", style: `left:${pos(t, w0, w1)}%`}, fsClock(t))))),
         lane("stage", "Stage"), lane("chief", "Chief"), lane("agents", "Agents"), lane("ci", "CI and test Mac"), lane("you", "You")))),
@@ -3544,16 +3547,18 @@ function fsSwim(p, acts, all){  // the strip, the lanes and the cards over a wor
 const FS_FWIN = [["1h", 3600], ["6h", 21600], ["24h", 86400]];
 const fsAsks = p => fsNeeds(p) || !!p.asked;  // the rows above group on fsNeeds: the fleet says the same
 function fsAskSecs(p, sp, acts, now){  // how long a workspace has waited on you, in seconds (null when unknown)
+  const skew = hostSkewMs(p) / 1000;
   if (asking(p)) {
     const ms = since(p.agent?.since);
-    if (ms != null) return Math.max(0, now - (ms + hostSkewMs(p)) / 1000);
+    if (ms != null) return Math.max(0, now - (ms / 1000 + skew));
     if (p.agent?.idle_h != null && isFinite(Number(p.agent.idle_h))) return Math.max(0, Number(p.agent.idle_h) * 3600);
   }
-  if (p.asked && num(p.asked.ts) > 0) return Math.max(0, now - num(p.asked.ts));
-  const dec = newest(acts).find(e => e.kind === "decided" && /ask the user/i.test(String(e.summary || "")));
-  if (dec && num(dec.ts) > 0) return Math.max(0, now - num(dec.ts));
+  if (p.asked && num(p.asked.ts) > 0) return Math.max(0, now - (num(p.asked.ts) + skew));
+  const after = acts.reduce((m, e) => (e.kind === "dispatch" || e.kind === "agent_done" || e.kind === "stage") ? Math.max(m, num(e.ts)) : m, 0);
+  const dec = newest(acts).find(e => e.kind === "decided" && /ask the user/i.test(String(e.summary || "")) && num(e.ts) >= after);
+  if (dec && num(dec.ts) > 0) return Math.max(0, now - (num(dec.ts) + skew));
   const st = sp?.stages[sp.stages.length - 1];
-  if (st && st.open && st.own === "me" && num(st.ot) > 0) return Math.max(0, now - st.ot);
+  if (st && st.open && st.own === "me" && num(st.ot) > 0) return Math.max(0, now - (st.ot + skew));
   return null;
 }
 function fsNowText(p, sp, now, wait){  // the fleet row's Now: who's on it this minute and for how long
@@ -3567,14 +3572,13 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
   const now = Date.now() / 1000, usual = fsUsual(all, now), win = FS_FWIN.find(w => w[0] === ui.fsFWin) || FS_FWIN[1], w0 = now - win[1];
   const pos = t => Math.max(0, Math.min(100, (t - w0) / (now - w0) * 100)), box = (a, b) => `left:${pos(a)}%;width:${pos(b) - pos(a)}%`;
   const rows = all.map(p => { const acts = fsAsc(arr(p.activity).filter(e => e && typeof e === "object")), sp = fsSpans(acts, now);
-    return {p, acts, sp, wait: fsAsks(p) ? fsAskSecs(p, sp, acts, now) : null, offs: fsOff(acts, sp, usual, arr(p.steps), p.state === "done").filter(o => o.at >= w0)} });
+    return {p, acts, sp, wait: fsAsks(p) ? fsAskSecs(p, sp, acts, now) : null, offs: fsOff(acts, sp, usual, arr(p.steps), p.state === "done" || fsAsks(p)).filter(o => o.at >= w0)} });
   const grp = r => fsAsks(r.p) ? 0 : r.p.state === "done" ? 3 : r.offs.length ? 1 : 2;
   rows.sort((a, b) => grp(a) - grp(b) || fsRank(a.p) - fsRank(b.p) || (grp(a) === 0 ? (b.wait ?? -1) - (a.wait ?? -1) : 0));  // stable: asks before crashes, longest-waiting first in Needs you, then snapshot order
   const offs = rows.flatMap(r => r.offs.map(o => ({o, r}))).sort((a, b) => a.o.rank - b.o.rank || b.o.at - a.o.at), pin = new Map(offs.map((x, i) => [x.o, i + 1]));
-  const pinOf = o => pin.get(o);
   const asks = rows.filter(r => fsAsks(r.p)), askRow = asks[0], ask = askRow?.p, moves = rows.reduce((n, r) => n + r.acts.filter(e => num(e.ts) >= w0).length, 0);
   const mac = rows.filter(r => /^Waiting for test Mac/.test(String(newest(r.acts)[0]?.summary || ""))).length, busy = all.filter(p => p.agent.state === "working").length;
-  const cap = typeof ui.snap?.max_concurrent_agents === "number" && Number.isFinite(ui.snap.max_concurrent_agents) && ui.snap.max_concurrent_agents >= 0 ? ui.snap.max_concurrent_agents : null;
+  const cap = Number.isFinite(ui.snap?.max_concurrent_agents) && ui.snap.max_concurrent_agents >= 0 ? ui.snap.max_concurrent_agents : null;
   const busyText = cap != null ? `${busy} of ${fsN(cap, "agent")} working` : `${fsN(busy, "agent")} working`;
   const span = now - w0, step = [600, 1800, 3600, 7200, 10800, 21600].find(x => span / x <= 6) || 21600, ticks = [];
   for (let t = Math.ceil(w0 / step) * step; t < now - span * .06; t += step) ticks.push(t);
@@ -3585,9 +3589,9 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
     const cut = r.acts.length >= FS_KEPT && firstT0 > w0 + 60 ? h("span", {class: "fsbar cut", style: box(w0, firstT0), title: `From the last ${FS_KEPT} moves`}) : null;
     const bars = shown.map(s => { const os = at.get(s) || [], w = pos(s.t1) - pos(s.t0);
       return h("span", {class: "fsbar" + (FS_IDLE.has(s.own) || s.step === "no_conflicts" ? " q" : "") + (os.length ? " off" : ""), style: box(s.t0, s.t1),
-        title: [`${fsStepName(s.step)} · ${fsClock(s.t0)} to ${s.open ? "now" : fsClock(s.t1)} · ${dur(s.t1 - s.t0)}`, ...os.map(o => `Off ${pinOf(o)}: ${o.title}`)].join("\n")},
-        ...os.map(o => h("span", {class: "fspin", "aria-hidden": "true"}, String(pinOf(o)))), w >= 4 + 2 * os.length ? `${s.at ? s.at + " " : ""}${fsStepName(s.step)}` : "") });  // too short to read: its title says it
-    return [cut, ...bars, ...loose.map(o => h("span", {class: "fspin", style: `left:${pos(o.at)}%`, title: `Off ${pinOf(o)}: ${o.title}`}, String(pinOf(o)))),
+        title: [`${fsStepName(s.step)} · ${fsClock(s.t0)} to ${s.open ? "now" : fsClock(s.t1)} · ${dur(s.t1 - s.t0)}`, ...os.map(o => `Off ${pin.get(o)}: ${o.title}`)].join("\n")},
+        ...os.map(o => h("span", {class: "fspin", "aria-hidden": "true"}, String(pin.get(o)))), w >= 4 + 2 * os.length ? `${s.at ? s.at + " " : ""}${fsStepName(s.step)}` : "") });  // too short to read: its title says it
+    return [cut, ...bars, ...loose.map(o => h("span", {class: "fspin", style: `left:${pos(o.at)}%`, title: `Off ${pin.get(o)}: ${o.title}`}, String(pin.get(o)))),
       h("i", {class: "fsnowl", style: "left:calc(100% - 1px)", "aria-hidden": "true"})] };
   const heads = ["Needs you", "Off", "Moving", "Done"];
   const list = rows.flatMap((r, i) => { const g = grp(r), [nowT, nowC] = fsNowText(r.p, r.sp, now, r.wait), [gl, gc, gn] = fsGlyph(r.p);
@@ -3610,9 +3614,9 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
       h("div", {class: "fslsc"}, h("div", {class: "fslin fsfleet", role: "group", "aria-label": `Every workspace from ${fsClock(w0)} to now`},
         h("div", {class: "fsfl ax", "aria-hidden": "true"}, h("span", {}), h("div", {class: "fslt"}, ticks.map(t => h("span", {class: "fsax", style: `left:${pos(t)}%`}, fsClock(t)))), h("span", {class: "fsfnow"}, "Now")),
         ...list))),
-    offs.length ? h("div", {class: "fsoffs", role: "list", "aria-label": "What's off"}, offs.slice(0, 6).map(({o, r}) => h("div", {class: "fsoff fsfc", id: "fsoff-" + pinOf(o), role: "listitem",
+    offs.length ? h("div", {class: "fsoffs", role: "list", "aria-label": "What's off"}, offs.slice(0, 6).map(({o, r}) => h("div", {class: "fsoff fsfc", id: "fsoff-" + pin.get(o), role: "listitem",
       onclick: e => e.target.closest("button") || fsSelect(r.p.name, {off: o})},
-      h("span", {class: "fspin", "aria-hidden": "true"}, String(pinOf(o))), h("div", {}, h("b", {}, o.title), h("span", {}, `${r.p.name} · ${o.ev}`)),
+      h("span", {class: "fspin", "aria-hidden": "true"}, String(pin.get(o))), h("div", {}, h("b", {}, o.title), h("span", {}, `${r.p.name} · ${o.ev}`)),
       h("button", {type: "button", class: "btn sm sec", onclick: () => fsSelect(r.p.name, {off: o})}, "Open its lanes"))),
       offs.length > 6 ? h("p", {class: "fsnoff"}, h("button", {type: "button", id: "fsf-more-off", class: "fsflink", onclick: () => fsSelect(offs[6].r.p.name, {off: offs[6].o})}, `+${offs.length - 6} more`), " · open a workspace to see all of its own") : null) : h("p", {class: "fsnoff"}, "Nothing off in this window"),
     h("div", {class: "fsleg", "aria-hidden": "true"}, h("span", {}, h("i", {}), "Working or running"), h("span", {}, h("i", {class: "q"}), "Held, fixing or waiting"),
@@ -3628,7 +3632,7 @@ function fsPanel(all){  // the selected workspace's log, or every workspace's la
   const f = Object.hasOwn(FS_FILTER, ui.fsFilter) ? ui.fsFilter : "all", [swim, {pins, w0}] = fsSwim(p, fsAsc(acts), all);
   return fsLog(`${p.name} log`, p.name, [h("span", {class: "muted", title: meta}, meta),
       h("button", {type: "button", id: "fs-pret", class: "btn quiet sm", onclick: () => fullSend([p.name], false, [p])}, icon("undo", 14), "Return to the board"),
-      h("button", {type: "button", id: "fs-close", class: "btn ico", "aria-label": "Close the log", title: "Close the log", onclick: () => { ui.fsSel = null; renderMain() }}, icon("close", 16))], [
+      h("button", {type: "button", id: "fs-close", class: "btn ico", "aria-label": "Close the log", title: "Close the log", onclick: () => { ui.fsSel = null; ui.fsCardWin = null; renderMain() }}, icon("close", 16))], [
     p.full_send_status ? h("div", {class: "fsask"}, icon(fsNeeds(p) ? fsGlyph(p)[0] : "info", 16), h("span", {}, p.full_send_status)) : null,
     ask && ui.answering ? h("div", {class: "fsask"}, icon("needs-fill", 16), h("span", {}, short(ask, 400))) : null,  // the box below says it in full
     (asking(p) || p.asked) && !ui.answering ? h("section", {class: "needs fsans"}, pingAsks(p) ? pingBox(p.asked, p.name) : answerBox(p, true)) : null,  // the sheet, open on any workspace, is the one box: never two with the same ids
@@ -3642,16 +3646,19 @@ function fsPanel(all){  // the selected workspace's log, or every workspace's la
 }
 function renderFullSend(main){
   const all = fsPucks(), ps = all.filter(matches), conf = fsConf(), merged = fsMergedToday(all);
-  if (ui.fsSel && !all.some(p => p.name === ui.fsSel)) ui.fsSel = null;
+  if (ui.fsSel && !all.some(p => p.name === ui.fsSel)) { ui.fsSel = null; ui.fsCardWin = null }
   main.classList.add("fsmode");
   const head = h("div", {class: "fshead"}, h("h2", {}, "Full send"),
     h("span", {class: "muted"}, all.length ? `${all.length} driving` + (merged ? ` · ${merged} merged today` : "") : "None driving"), all.length ? searchNote(ps.length) : null,
     h("button", {type: "button", id: "fs-model", class: "btn quiet sm fschip", title: "The model Chief drives full send with. Change it in Settings", onclick: () => post({cmd: "fullsend", op: "settings"})},
       icon("spark", 14), h("span", {}, String(conf.label || FS_DEFAULT.label))));
-  if (!all.length) return main.append(h("div", {class: "fsv"}, h("div", {class: "fsmain"}, head,
-    h("div", {class: "fsempty"}, icon("bolt", 20, "ehx"), h("h2", {}, "Nothing in full send"),
-      h("p", {}, "Drag a workspace onto Full send, or turn it on from its page. Chief drives it to merge and asks you only when it has to."),
-      h("button", {type: "button", class: "btn", onclick: () => toView("overview")}, "Go to Overview")))));
+  if (!all.length) {
+    ui.fsFleetTop = null; ui.fsCardWin = null;
+    return main.append(h("div", {class: "fsv"}, h("div", {class: "fsmain"}, head,
+      h("div", {class: "fsempty"}, icon("bolt", 20, "ehx"), h("h2", {}, "Nothing in full send"),
+        h("p", {}, "Drag a workspace onto Full send, or turn it on from its page. Chief drives it to merge and asks you only when it has to."),
+        h("button", {type: "button", class: "btn", onclick: () => toView("overview")}, "Go to Overview")))));
+  }
   const order = ps.slice().sort((a, b) => byMatch(a, b) || fsRank(a) - fsRank(b)), gs = fsStages(order);  // a stable sort: the best match first, then the snapshot's order within a rank, so asks lead crashes
   if (searching()) {  // a search: the best match's group first, and first in it (equal scores keep the groups' order); Enter's is the first row a folded group doesn't hide
     gs.sort((a, b) => byMatch(a.rows[0], b.rows[0]));
@@ -5594,7 +5601,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   if (fsv2) {
     const tw = fsv2.querySelector(".fstw"), pb = fsv2.querySelector(".fspb");
     if (tw) tw.scrollTop = fsKeep.tw;
-    if (fsv2.dataset.k === "fleet" && fsv.dataset.k !== "fleet" && ui.fsFleetTop != null) ui.fsPb = ["fleet", ui.fsFleetTop];
+    if (fsv2.dataset.k === "fleet" && fsv.dataset.k !== "fleet" && ui.fsFleetTop != null) { ui.fsPb = ["fleet", ui.fsFleetTop]; ui.fsFleetTop = null }
     if (pb && ui.fsPb && fsv2.dataset.k === ui.fsPb[0]) pb.scrollTop = ui.fsPb[1];
   }  // ponytail: matched by order; key them if a layout ever reorders logs
   // a Full send row, Retry: never focus() with the keys in the composer; a Connect that now waits hands it to its Copy beside it
@@ -7238,7 +7245,7 @@ document.addEventListener("keydown", e => {
   else if (e.key === "Escape" && ui.answering) closeAnswer();
   else if (e.key === "Escape" && ui.page && document.activeElement?.closest?.("#main .gldiff, #main .wgoal")) document.activeElement.blur();  // a note or the goal: Esc leaves the field, not the page
   else if (e.key === "Escape" && ui.page) closePage();
-  else if (e.key === "Escape" && ui.view === "fullsend" && ui.fsSel && !ui.page) { const n = ui.fsSel; ui.fsSel = null; renderMain(); fsKeysFor(n)?.focus({preventScroll: true}) }  // its row, or its group's header when a fold or the search hides it
+  else if (e.key === "Escape" && ui.view === "fullsend" && ui.fsSel && !ui.page) { const n = ui.fsSel; ui.fsSel = null; ui.fsCardWin = null; renderMain(); fsKeysFor(n)?.focus({preventScroll: true}) }  // its row, or its group's header when a fold or the search hides it
   else if (e.key === "Escape" && ui.drill && ui.view !== "fullsend") drill(null);  // the drill is the Overview's: hidden behind Full send, Esc leaves it be
   else if (e.key === "Escape" && navName(document.activeElement)) document.activeElement.blur();  // j/k's ring goes
   else if (e.key === "/" && !ui.page && !ui.stats && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { const i = document.getElementById("q"); if (i) { e.preventDefault(); i.focus() } }

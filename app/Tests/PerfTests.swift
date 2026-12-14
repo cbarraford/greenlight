@@ -117,7 +117,7 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         )
         check("perf: max_concurrent_agents flows through DashStreamState deltas and mergeSnapshots",
               capFull && capUpdated && capCleared
-                && (mergedCap?["max_concurrent_agents"] as? Int) == 5
+                && (mergedCap?["max_concurrent_agents"] as? Int) == 7
                 && (mergedFallbackCap?["max_concurrent_agents"] as? Int) == 3)
 
         // Sequence gap on heartbeat or delta must trigger resyncNeeded

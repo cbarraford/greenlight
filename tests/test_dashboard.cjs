@@ -2036,12 +2036,14 @@ test("full send: fleet cap, longest-waiting banner + wait time, slow running ste
   Object.assign(p, {steps: ["mr_open", "ci_green", "no_conflicts", "verified", "merge"], step: "ci_green", step_index: 1, full_send_since: now - 19 * 3600, activity: swimLog(now),
     mr: {iid: 563, ref: "#563", title: "Helpers", web_url: "https://example.invalid/pr/563"}});
   p.agent = {...p.agent, state: "working", type: "claude", since: (now - 300) * 1000};
-  // Three waiting workspaces: a crash (lower rank), a recent ask (10m), and an older ask (42m) added last
-  s.pucks.push({...puck("crash-z", "Crashed", "idle"), state: "crashed", full_send: true, full_send_since: now - 7200, sig: "crash-z", activity: [{ts: now - 5400, kind: "stage", summary: "(new) → 3.1 ci_green/me", step: "ci_green"}]});
+  // Three waiting workspaces: a crash (lower rank, with stale old 'ask the user' before later work), a recent ask (10m), and an older ask (42m) added last (with open ci_green/ci >2h: must NOT double-flag as slow while asking)
+  s.pucks.push({...puck("crash-z", "Crashed", "idle"), state: "crashed", full_send: true, full_send_since: now - 7200, sig: "crash-z",
+    activity: [{ts: now - 5400, kind: "stage", summary: "(new) → 3.1 ci_green/me", step: "ci_green"}, {ts: now - 12 * 3600, kind: "decided", summary: "Chief answered: ask the user"}]});
   s.pucks.push({...puck("ask-short", "Short wait", "needs"), full_send: true, full_send_since: now - 3600, sig: "ask-short",
     agent: {...p.agent, state: "waiting", since: (now - 600) * 1000, asking: {agent: "claude", kind: "question", text: "Keep the flag?", cmd: ""}}, activity: []});
   s.pucks.push({...puck("ask-long", "Long wait", "needs"), full_send: true, full_send_since: now - 3600, sig: "ask-long",
-    agent: {...p.agent, state: "waiting", since: (now - 42 * 60) * 1000, asking: {agent: "claude", kind: "question", text: "Rebase onto main?", cmd: ""}}, activity: []});
+    agent: {...p.agent, state: "waiting", since: (now - 42 * 60) * 1000, asking: {agent: "claude", kind: "question", text: "Rebase onto main?", cmd: ""}},
+    activity: [{ts: now - 160 * 60, kind: "stage", summary: "3.0 mr_open/agent → 3.1 ci_green/ci", step: "ci_green"}]});
   // Slow running (open) CI step (2h 40m > 5x 10m median and +1h over) MUST flag; an open step waiting on `me` for 2h 40m MUST NOT flag; a merged workspace MUST NOT flag
   s.pucks.push({...puck("slow-run", "Slow CI", "working"), full_send: true, full_send_since: now - 4 * 3600, sig: "slow-run", step: "ci_green",
     agent: {...p.agent, state: "idle"}, activity: [{ts: now - 160 * 60, kind: "stage", summary: "3.0 mr_open/agent → 3.1 ci_green/ci", step: "ci_green"}]});
@@ -2062,6 +2064,8 @@ test("full send: fleet cap, longest-waiting banner + wait time, slow running ste
   assert.equal(await page.textContent("#fsf-more"), "+2 more waiting");
   assert.equal(await page.textContent(".fsfl[data-fs='ask-long'] .fsfnow"), "Asked you 42m ago");
   assert.equal(await page.textContent(".fsfl[data-fs='ask-short'] .fsfnow"), "Asked you 10m ago");
+  assert.equal(await page.textContent(".fsfl[data-fs='crash-z'] .fsfnow"), "Asked you 1h 30m ago", "stale decided/ask before stage move must not override current wait");
+  assert.equal(await page.locator(".fsfl[data-fs='ask-long'] .fspin").count(), 0, "asking workspace must not double-flag open step as slow");
   assert.deepEqual((await page.$$eval(".fsfl[data-fs]", es => es.map(e => e.dataset.fs))).slice(0, 3), ["ask-long", "ask-short", "crash-z"], "Needs you group order wrong");
   // 3. Slow running step flags `slow-run` under Off, while `wait-me` stays in Moving and `done-late` stays in Done
   const offTitles = await page.$$eval(".fsoff b", es => es.map(e => e.textContent));
@@ -2093,6 +2097,11 @@ test("full send: fleet cap, longest-waiting banner + wait time, slow running ste
   await page.click("#fs-close");
   assert.equal(await page.textContent(".fslog h3"), "Chief's moves");
   assert.equal(await page.$eval("#fslog-b", e => e.scrollTop), cardScroll, "closing workspace lanes didn't return to the same fleet scroll");
+  // Opening another workspace after an old card click must keep its normal 2h default, not inherit 6h
+  await page.click(".fsrow[data-fs='plan-c']");
+  assert.equal(await page.getAttribute("#fsw-2h", "aria-pressed"), "true", "card-click window widening leaked into subsequent workspace");
+  await page.click("#fs-close");
+  assert.equal(await page.$eval("#fslog-b", e => e.scrollTop), cardScroll, "fleet scroll lost after opening another workspace");
   // Clicking "+1 more" opens the hidden 7th card's workspace and focuses its card, and Escape returns to the same fleet scroll
   await page.locator("#fsf-more-off").scrollIntoViewIfNeeded();
   const moreScroll = await page.$eval("#fslog-b", e => e.scrollTop);
