@@ -1330,14 +1330,20 @@ def _review_question_delivered(hold):
     return rid and rid != hold["consumed"] and any(e.get("record") == rid for e in greenlight.outbox_events())
 
 
-def _answer_releases(ans):
-    """A hold's "retry on next tick | leave it" answer that lets re-review go on: the retry option, or a completed action
-    picked from the inbox's reworded answers (asks.OWN: an agent ran to fix it; `choice` is None for those). Leave it holds."""
-    if ans.get("did") in ("stale", "late", "failed"):
-        return False
+def _hold_answer(ans, hold, r):
+    """Classify a re-review hold answer: 'release', 'wait', 'paused', or None (ignored/unexecuted).
+    Releases on the native retry option (choice 0) or a completed inbox action (asks.OWN with did in done/over); waits while
+    Full send still has asks.run_answers to run it, or releases if the workspace left Full send with steward still on."""
+    if not ans or ans.get("answer_via") == "auto" or (ans.get("id") or ans["answered"]) == hold.get("consumed"):
+        return None
+    did = ans.get("did")
+    if did and did not in ("done", "over"):
+        return None
     if ans.get("choice") is not None:
-        return ans["choice"] == 0
-    return (asks.chosen(ans) or {}).get("id") in asks.OWN and ans.get("did") in ("done", "over")
+        return "release" if ans["choice"] == 0 else "paused"
+    if (asks.chosen(ans) or {}).get("id") in asks.OWN:
+        return "release" if did or not fullsend.is_member(r) else "wait"
+    return "paused"
 
 
 def _review_plan(r, card, sha, target, records):
@@ -1350,13 +1356,12 @@ def _review_plan(r, card, sha, target, records):
     if (hold.get("sha"), hold.get("target")) != (sha, target):
         return action
     ans = fork_answer(hold, ws_state.decision_records() if records is None else records)
-    if ans and ((ans.get("id") or ans["answered"]) == hold.get("consumed") or ans.get("did") in ("stale", "late", "failed")):
-        ans = None
-    if ans and ans.get("answer_via") != "auto":
-        if ans.get("choice") is None and (asks.chosen(ans) or {}).get("id") in asks.OWN and not ans.get("did"):
-            return {"do": "skip", "why": "diff re-review waits for the chosen action to run"}
-        if not _answer_releases(ans):
-            return {"do": "skip", "why": "the user paused diff re-review"}
+    verdict = _hold_answer(ans, hold, r)
+    if verdict == "wait":
+        return {"do": "skip", "why": "diff re-review waits for the chosen action to run"}
+    if verdict == "paused":
+        return {"do": "skip", "why": "the user paused diff re-review"}
+    if verdict == "release":
         return action | {"retry_review": ans.get("id") or ans["answered"]}
     if hold.get("delivering") and not _review_question_delivered(hold):
         return action  # interrupted before delivery, rerun the check and ask again
