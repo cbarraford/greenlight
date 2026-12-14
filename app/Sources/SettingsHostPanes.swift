@@ -93,9 +93,7 @@ extension SettingsView {
     static let kindTitle = ["delete-workspace": "Delete a finished workspace", "keep-draft": "Keep a PR as a draft", "merge-held": "Merge a held PR",
                             "milestone": "Set a milestone", "agent-stuck": "Unstick an agent", "signoff": "Sign off a step"]
     static let deliveryTitle = ["review-verdict": "Review verdict", "merge-held": "Merge held", "goal": "Workspace goal",
-                                "audit-blocked": "Audit blocked", "delete-workspace": "Delete a finished workspace",
-                                "cleanup": "Cleanup", "agent-waiting": "Agent waiting", "agent-stuck": "Unstick an agent",
-                                "keep-draft": "Keep a PR as a draft", "milestone": "Set a milestone", "signoff": "Sign off a step",
+                                "audit-blocked": "Audit blocked", "cleanup": "Cleanup", "agent-waiting": "Agent waiting",
                                 "watch": "Watch workspaces", "check-in": "Idle check-in"]
     func kindStats(_ k: AutonomyReport.Kind) -> String? {
         let past = k.n.map { n in "\(k.right ?? 0) of \(n) guesses matched your answer." }  // none checked yet: no hint, the section says it once

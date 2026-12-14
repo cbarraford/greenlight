@@ -110,12 +110,12 @@ struct Question: Codable, Identifiable {
     var rows: [String]? = nil  // a chat question's: the workspaces Chief tagged ([hexes: …]), whose dashboard rows show its answer going out
     var delivery: String? = nil  // "banner" (default), "desk" (Decision Queue + glance, no banner), "board" (workspace card/hex only)
     var deliveryPolicy: String { normalizeDelivery(delivery) }
-    var raisesBanner: Bool { deliveryPolicy == "banner" }
     var inQueue: Bool { deliveryPolicy != "board" }
 }
 func normalizeDelivery(_ raw: String?) -> String {
     switch raw {
-    case "desk", "board", "banner": return raw!
+    case "desk": return "desk"
+    case "board": return "board"
     default: return "banner"
     }
 }
@@ -133,8 +133,6 @@ struct AutonomyReport: Decodable {
     struct Delivery: Decodable, Equatable {
         let kind: String
         let policy: String
-        let defaultPolicy: String?
-        enum CodingKeys: String, CodingKey { case kind, policy, defaultPolicy = "default" }
     }
     let auto: [String], gate: Double, kinds: [Kind], candidates: [Candidate], recent: [Act]
     let delivery: [Delivery]?

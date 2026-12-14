@@ -993,8 +993,8 @@ final class Core: ObservableObject {
     }
     /// The inbox's Clear all: dismisses every waiting question without sending. decisions.py closes them as "cleared", which the gate doesn't count.
     func clearInbox() {
-        let w = waiting
-        questions = questions.map { var q = $0; if q.answer == nil && q.inQueue { q.answer = "(dismissed)" }; return q }  // one write, not one per question
+        let w = waiting, ids = Set(w.map(\.id))
+        questions = questions.map { var q = $0; if ids.contains(q.id) { q.answer = "(dismissed)" }; return q }  // one write, not one per question
         replyingTo = nil; replyText = ""; inboxConfirm = false; inboxPick = nil
         if !selftest { dismissOn(w, "cleared") }
     }
@@ -1045,7 +1045,7 @@ final class Core: ObservableObject {
         var out = ""
         ssh("\(py)/autonomy.py gate --kind \(shellQuote(kind)) \(shellQuote(text))", onLine: { out += $0 }, onExit: { [weak self] code in
             let j = out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-            let held = code == 1 && (j?["ok"] as? Bool == false || out.contains("\"ok\": false"))
+            let held = code == 1 && ((j?["ok"] as? Bool).map { !$0 } ?? out.contains("\"ok\": false"))
             if held, let self { self.log(.chief, self.name, .status, "\(kind) held by the ping gate: \(out)") }
             go(!held, normalizeDelivery(j?["delivery"] as? String))
         })
@@ -1342,7 +1342,7 @@ final class Core: ObservableObject {
             self.checkInTurn(delivery: delivery)
         }
     }
-    private func checkInTurn(delivery: String = "banner") {
+    private func checkInTurn(delivery: String) {
         msgs.append(Msg(.note, "Nothing done here in \(checkInMins) minutes: asking what's next."))
         let r = Run("What to work on next", on: chatHost); r.checkIn = true; r.delivery = delivery
         start(r, chatSend, stdin:
@@ -1769,11 +1769,10 @@ final class Core: ObservableObject {
         if !popoverShown() && !r.stopping {
             let said = st.questionExpired ? Staged.expiredQuestionNotice :
                 [spoken, parts.detail ?? ""].filter { !$0.isEmpty }.joined(separator: "\n\n")
-            missed += 1
+            if r.delivery != "board" { missed += 1 }
             let title = r.checkIn ? "\(name): what to work on next" : r.watch ? "\(name) asks" : "Done: \(r.question.prefix(60))"
             notify(title: title, body: String(said.prefix(240)), subtitle: r.checkIn || r.watch ? nil : fmt(m.duration),
-                   reply: !st.questionExpired, questionID: chatQ?.id, freeform: !st.questionExpired,
-                   delivery: r.checkIn || r.watch ? r.delivery : "banner")
+                   reply: !st.questionExpired, questionID: chatQ?.id, freeform: !st.questionExpired, delivery: r.delivery)
         }
         if !doReset && !hasPendingApproval { next() }  // a reset sends it once clear; pending approvals wait for a decision
     }
@@ -1865,7 +1864,7 @@ final class Core: ObservableObject {
         if freeform { info["freeform"] = true }
         if let pane { info["pane"] = pane }
         if uitest || unittest { lastBanner = info }  // the banner it would post: uitest clicks it through App.bannerClicked; unittest inspects it
-        if selftest || uitest || unittest || devDir != nil { return }  // fake pings / --uitest / --unittest shouldn't pop banners on the real Mac, nor a copy repeat Greenlight's
+        if selftest || uitest || devDir != nil { return }  // fake pings / --uitest / --unittest shouldn't pop banners on the real Mac, nor a copy repeat Greenlight's
         let c = UNMutableNotificationContent()
         c.title = title
         if let subtitle { c.subtitle = subtitle }

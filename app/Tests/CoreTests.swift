@@ -1175,7 +1175,7 @@ func runInboxUnitTests(_ c: Core, check: (String, Bool) -> Void) {
     let withDelivery = try? JSONDecoder().decode(AutonomyReport.self, from: Data(#"{"auto":[],"gate":0.35,"kinds":[],"candidates":[],"recent":[],"delivery":[{"kind":"review-verdict","policy":"desk","default":"desk"}]}"#.utf8))
     let withoutDelivery = try? JSONDecoder().decode(AutonomyReport.self, from: Data(#"{"auto":[],"gate":0.35,"kinds":[],"candidates":[],"recent":[]}"#.utf8))
     check("delivery: AutonomyReport decodes delivery list and stays backward-compatible without it",
-          withDelivery?.delivery?.first == AutonomyReport.Delivery(kind: "review-verdict", policy: "desk", defaultPolicy: "desk")
+          withDelivery?.delivery?.first == AutonomyReport.Delivery(kind: "review-verdict", policy: "desk")
           && withoutDelivery != nil && withoutDelivery?.delivery == nil)
     check("delivery: Settings search for notifications finds Autonomy",
           SettingsView.matches(SettingsView.gl, query: "notifications").contains { $0.0 == "Autonomy" })

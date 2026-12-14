@@ -4980,23 +4980,8 @@ def _log_full_send_call(fs, prop, kind, audit_id):
 
 
 def delivery_policy(kind, cfg=None):
-    """Return the delivery policy ('banner', 'desk', or 'board') for a ping kind.
-
-    Reads config.json fresh when `cfg` is omitted (falling back to in-memory CONFIG['delivery'] when
-    config.json has no delivery map), so live edits from Settings take effect without a restart.
-    """
-    autonomy_mod = _mod("autonomy")
-    if cfg is not None:
-        return autonomy_mod.delivery_policy(kind, cfg=cfg, state=STATE)
-    cfg_path = STATE / "config.json"
-    if cfg_path.exists():
-        from _gl import state_io  # noqa: PLC0415
-        raw = state_io.read_json(cfg_path, {})
-        if isinstance(raw, dict) and isinstance(raw.get("delivery"), dict):
-            return autonomy_mod.delivery_policy(kind, cfg=raw, state=STATE)
-    if isinstance(CONFIG.get("delivery"), dict) and CONFIG["delivery"]:
-        return autonomy_mod.delivery_policy(kind, cfg=CONFIG, state=STATE)
-    return autonomy_mod.delivery_policy(kind, cfg={}, state=STATE)
+    """Return the delivery policy ('banner', 'desk', or 'board') for a ping kind from config.json + defaults."""
+    return _mod("autonomy").delivery_policy(kind, cfg=cfg, state=STATE)
 
 
 def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta=None):
@@ -5030,7 +5015,7 @@ def _recover_auto(text, key, decisions_mod, autonomy_mod):
                 and a.get("ts", 0) > time.time() - FLAP and r and r.get("answer_via") == "auto"):
             if any(e.get("auto", {}).get("id") == a["id"] for e in outbox_events()):
                 return None
-            rec_kind = a.get("kind") or (r.get("kind") if r else None)
+            rec_kind = a.get("kind") or r.get("kind")
             outbox({"text": text, "key": key, "ws": a.get("ws") or [],
                     "delivery": delivery_policy(rec_kind), **({"kind": rec_kind} if rec_kind else {}),
                     "auto": {"id": a["id"], "choice": a["choice"], "prob": a["prob"]}})
@@ -5109,8 +5094,10 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None):
     decisions_mod, autonomy_mod = _mod("decisions"), _mod("autonomy")
     if key and not ask:
         if back := _recover_auto(text, key, decisions_mod, autonomy_mod):
+            diag.event("ping", ping_kind=kind, ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="recovered")
             return back
         if why := _asked_lately(text, key):
+            diag.event("ping", ping_kind=kind, ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="skipped")
             print(f"skipped: {why}")
             return None
     names, raw_ws = scanned_names(), list(ws)
@@ -5121,6 +5108,7 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None):
     if proactive and not slug:
         kind = slug = "proactive"
     if (proactive or slug in autonomy_mod.PROACTIVE) and (g := _held_by_gate(slug, text, key, autonomy_mod)):
+        diag.event("ping", ping_kind=slug or kind, ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="held")
         return {"held": g}
     eff_kind = slug or decisions_mod.kind_of(kind, key, decisions_mod.situations(decision_ws, text))
     policy = delivery_policy(eff_kind)

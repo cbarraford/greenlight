@@ -65,21 +65,7 @@ DELIVERY_DEFAULTS: dict[str, str] = {
     "cleanup": "desk",
     "agent-waiting": "desk",
 }
-DELIVERY_KINDS = (
-    "review-verdict",
-    "merge-held",
-    "goal",
-    "audit-blocked",
-    "delete-workspace",
-    "cleanup",
-    "agent-waiting",
-    "agent-stuck",
-    "keep-draft",
-    "milestone",
-    "signoff",
-    "watch",
-    "check-in",
-)
+DELIVERY_KINDS = tuple(dict.fromkeys((*DELIVERY_DEFAULTS, *KINDS, *PROACTIVE)))
 T1, T2 = decisions.T1, decisions.T2
 MODEL_WEIGHT = 4      # the model's pick counts as this many past answers
 MIN_BAND = 5          # proposals in a tier before its measured accuracy caps P
@@ -129,13 +115,8 @@ def save_settings(s):
 
 def delivery_overrides(cfg=None, *, state=None):
     """Normalized {kind: policy} overrides from config.json's `delivery` map (or `cfg` when given)."""
-    if cfg is None:
-        raw = state_io.read_json((state or STATE) / "config.json", {})
-        raw_map = raw.get("delivery") if isinstance(raw, dict) else None
-    elif isinstance(cfg, dict) and isinstance(cfg.get("delivery"), dict):
-        raw_map = cfg.get("delivery")
-    else:
-        raw_map = None
+    src = state_io.read_json((state or STATE) / "config.json", {}) if cfg is None else cfg
+    raw_map = src.get("delivery") if isinstance(src, dict) else None
     if not isinstance(raw_map, dict):
         return {}
     out: dict[str, str] = {}
@@ -163,16 +144,21 @@ def delivery_kinds(cfg=None, *, state=None):
     return [*DELIVERY_KINDS, *extra]
 
 
-def set_delivery(updates, *, state=None):
-    """Update config.json's `delivery` map atomically under config.lock, preserving all other keys."""
-    base = state or STATE
-    cfg_path = base / "config.json"
+def _validate_delivery(updates):
     normalized: list[tuple[str, str]] = []
     for kind, mode in updates:
         slug = decisions.slug(kind or "")
         if not slug or mode not in DELIVERY_MODES:
             raise ValueError(f"delivery policy must be <kind> {'|'.join(DELIVERY_MODES)}")
         normalized.append((slug, mode))
+    return normalized
+
+
+def set_delivery(updates, *, state=None):
+    """Update config.json's `delivery` map atomically under config.lock, preserving all other keys."""
+    base = state or STATE
+    cfg_path = base / "config.json"
+    normalized = _validate_delivery(updates)
     with state_io.file_lock(cfg_path.with_suffix(".lock"), mode=0o600):
         if cfg_path.exists():
             data = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -183,6 +169,8 @@ def set_delivery(updates, *, state=None):
         cur = data.get("delivery")
         delivery = dict(cur) if isinstance(cur, dict) else {}
         for slug, mode in normalized:
+            for existing in [k for k in delivery if k != slug and decisions.slug(k) == slug]:
+                del delivery[existing]
             delivery[slug] = mode
         data["delivery"] = delivery
         state_io.write_json_atomic(cfg_path, data, indent=2, mode=0o600, trailing_newline=True)
@@ -503,25 +491,32 @@ def _cmd_set(opt):
     auto_updates = opt("--auto") or []
     gate_opt = opt("--gate")
     delivery_updates = opt("--delivery") or []
-    s = settings()
-    if auto_updates or gate_opt is not None or not delivery_updates:
+    for kind, on in auto_updates:
+        if kind not in KINDS or kind in GATES or on not in ("on", "off"):
+            sys.exit(f"autonomy.py set --auto: one of {', '.join(k for k in KINDS if k not in GATES)}, then on|off")
+    gate_val = max(0.0, min(1.0, float(gate_opt))) if gate_opt is not None else None
+    if delivery_updates:
+        try:
+            _validate_delivery(delivery_updates)
+        except ValueError as e:
+            sys.exit(f"autonomy.py set --delivery: {e}")
+    if auto_updates or gate_val is not None:
         with settings_lock():
             s = settings()
             for kind, on in auto_updates:
-                if kind not in KINDS or kind in GATES or on not in ("on", "off"):
-                    sys.exit(f"autonomy.py set --auto: one of {', '.join(k for k in KINDS if k not in GATES)}, then on|off")
                 s["auto"] = sorted(set(s["auto"]) | {kind}) if on == "on" else [k for k in s["auto"] if k != kind]
-            if gate_opt is not None:
-                s["gate"] = max(0.0, min(1.0, float(gate_opt)))
+            if gate_val is not None:
+                s["gate"] = gate_val
             save_settings(s)
+    else:
+        s = settings()
+    out = dict(s)
     if delivery_updates:
         try:
-            delivery = set_delivery(delivery_updates)
+            out["delivery"] = set_delivery(delivery_updates)
         except (OSError, ValueError) as e:
             sys.exit(f"autonomy.py set --delivery: {e}")
-        print(json.dumps(s | {"delivery": delivery}))
-        return
-    print(json.dumps(s))
+    print(json.dumps(out))
 
 
 def main():

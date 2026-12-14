@@ -225,3 +225,41 @@ def test_autonomy_cli_settings_set_delivery_and_gate(gl_home, monkeypatch):
 def test_set_delivery_rejects_empty_kind(gl_home):
     with pytest.raises(ValueError, match="delivery policy"):
         autonomy.set_delivery([("!!!", "desk")])
+
+
+def test_set_delivery_removes_non_slug_aliases_and_validates_before_writing(gl_home):
+    cfg = gl_home / "config.json"
+    cfg.write_text(json.dumps({"delivery": {"audit-blocked": "desk", "Audit Blocked": "banner"}}))
+    assert autonomy.delivery_policy("audit-blocked") == "banner"
+
+    autonomy.set_delivery([("audit-blocked", "board")])
+    saved = json.loads(cfg.read_text())
+    assert saved["delivery"] == {"audit-blocked": "board"}
+    assert autonomy.delivery_policy("audit-blocked") == "board"
+
+    # Mixed --auto + invalid --delivery must not half-apply autonomy.json
+    autonomy.save_settings({"auto": [], "gate": 0.35})
+    r = _cli(gl_home, "set", "--auto", "keep-draft", "on", "--delivery", "watch", "invalid")
+    assert r.returncode != 0
+    assert autonomy.settings()["auto"] == []
+
+
+def test_ping_diag_emitted_on_early_exit_paths(gl_home, monkeypatch):
+    monkeypatch.setattr(autonomy, "decide", None)
+    events: list[tuple[str, dict]] = []
+    monkeypatch.setattr(greenlight.diag, "event", lambda kind, **kw: events.append((kind, kw)))
+
+    # Gate-held proactive ping emits diag event with outcome="held"
+    monkeypatch.setattr(autonomy, "gate", lambda *a, **k: {"ok": False, "kind": "watch", "score": 0.1, "threshold": 0.35, "acted": 0, "dismissed": 5, "waiting": 0})
+    res = greenlight.ping("watch?\nOptions: A | B", key="@watch-1", kind="watch", proactive=True)
+    assert res and "held" in res
+    assert any(k == "ping" and kw.get("outcome") == "held" for k, kw in events)
+
+    # Flap-skipped keyed ping emits diag event with outcome="skipped"
+    events.clear()
+    greenlight.ping("first?\nOptions: A | B", key="@flap-1", kind="review-verdict")
+    assert any(k == "ping" and kw.get("delivery") == "desk" for k, kw in events)
+    events.clear()
+    assert greenlight.ping("second?\nOptions: A | B", key="@flap-1", kind="review-verdict") is None
+    assert any(k == "ping" and kw.get("outcome") == "skipped" for k, kw in events)
+

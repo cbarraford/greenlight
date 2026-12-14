@@ -6533,6 +6533,7 @@ function dqWs(name, q){  // the asking host's workspace of that name, not a same
 function dqPings(){
   const d = ui.decisions;
   const list = d ? arr(d.pings) : arr(ui.bell.asked).map(q => ({...q, ping: true}));
+  // board pings stay on the workspace card/hex only (covers both mc.decisions and the ui.bell.asked fallback)
   return list.filter(q => q && q.delivery !== "board");
 }
 function dqPingItem(q){
