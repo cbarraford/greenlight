@@ -3137,9 +3137,9 @@ func runDesktopAnswerTests(check: (String, Bool) -> Void) {
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeShell.path)
         let hostTmp = dir.appendingPathComponent("host-tmp")
         try FileManager.default.createDirectory(at: hostTmp, withIntermediateDirectories: false)
-        // macOS /usr/bin/mktemp ignores TMPDIR without -p, so route the test's mktemp calls into hostTmp
+        // macOS /usr/bin/mktemp ignores TMPDIR without a template, so route the test's mktemp calls into hostTmp
         let fakeMktemp = dir.appendingPathComponent("mktemp")
-        try "#!/bin/sh\nexec /usr/bin/mktemp -p \"$TMPDIR\" \"$@\"\n".write(to: fakeMktemp, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\nexec /usr/bin/mktemp \"$@\" \"$TMPDIR/gl.XXXXXX\"\n".write(to: fakeMktemp, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeMktemp.path)
         let savedSsh = sshOverride
         defer { sshOverride = savedSsh }
@@ -3185,6 +3185,15 @@ func runDesktopAnswerTests(check: (String, Bool) -> Void) {
         let hostTmpClean = (try? FileManager.default.contentsOfDirectory(atPath: hostTmp.path))?.isEmpty == true
         check("a dev copy's host CLI run cleans its temp files on normal exit and SIGTERM",
               sawTmp.code == 0 && statusReply(toollessReply("codex", sawTmp.out)) == "Tmp" && abortCode == 143 && hostTmpClean)
+        // also exercise zsh -f (macOS default login shell) under errexit + noclobber and SIGTERM cleanup
+        try "#!/bin/zsh -f\nset -eC\neval \"$2\"\n".write(to: fakeShell, atomically: true, encoding: .utf8)
+        let zshQuota = try hostRun("echo 'HTTP 429 Too Many Requests' >&2; exit 1")
+        var zshAbort: Int32 = -1
+        askHostCLI("kill -TERM $$", stdin: "", on: "devbox") { code, _, _ in zshAbort = code }
+        let zshTmpClean = (try? FileManager.default.contentsOfDirectory(atPath: hostTmp.path))?.isEmpty == true
+        check("a dev copy's host CLI run works under zsh errexit + noclobber and cleans temp files on SIGTERM",
+              zshQuota.code == 1 && zshQuota.out.isEmpty && isLimitErrorText(toollessFailureText("codex", out: zshQuota.out, err: zshQuota.err))
+              && zshAbort == 143 && zshTmpClean)
         try install("codex", codexSays(#""{\"line\":\"Codex\"}""#))
         try install("codex", codexSays(#""palette""#))
         try install("agy", #"echo '{"event":"result","result":{"status":"ERROR","error":"Individual quota reached"}}'"#)

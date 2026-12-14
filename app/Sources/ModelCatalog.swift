@@ -144,7 +144,7 @@ func toollessExitTookTool(_ harness: String, _ output: String) -> Bool {
 /// Signal traps turn HUP/INT/PIPE/TERM into exits so the EXIT trap removes `$e` in dash, bash and zsh.
 func hostCLICommand(_ shell: String, mark: String) -> String {
     #"e=$(mktemp) || exit 1; trap 'rm -f "$e"' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 141' PIPE; trap 'exit 143' TERM; rc=0; ("#
-        + shell + #") 2>|"$e" || rc=$?; printf '\n%s\n' "# + shellQuote(mark) + #"; cat "$e"; exit "$rc""#
+        + shell + #") 2>|"$e" || rc=$?; printf '\n%s\n' "# + shellQuote(mark) + #" || :; cat "$e" || :; exit "$rc""#
 }
 /// hostCLICommand's output split back into the CLI's stdout and stderr (all stdout when the mark never came).
 func hostCLISplit(_ output: String, mark: String) -> (out: String, err: String) {
