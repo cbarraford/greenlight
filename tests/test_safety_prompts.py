@@ -2,8 +2,10 @@ import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(
 import tempfile; os.environ["GREENLIGHT_HOME"] = tempfile.mkdtemp()  # before greenlight: never the real ~/.greenlight
 import json
 from pathlib import Path
+import ade_basement
 import ade_common
 import dash
+import diag
 import fullsend
 import greenlight
 import harness
@@ -45,21 +47,21 @@ CLAUDE_3OPT = [
 
 # Basic prompt parsing and exclusions
 assert ade_common.prompt_ask(screen())["kind"] == "permission" and dash.menu(screen()) == [("1", "Yes"), ("2", "No")]
-assert sp.safety_ask({"tail": PICKER}) is None  # AskUserQuestion with header chip
-assert sp.safety_ask({"tail": PICKER_SCROLLED_HEADER}) is None  # AskUserQuestion whose header scrolled off (Type something + footer)
-assert sp.safety_ask({"tail": PICKER_FOOTER_ONLY}) is None  # AskUserQuestion identified by picker footer alone
-assert sp.safety_ask({"tail": screen(), "draft": "wait, "}) is None  # your unsent text: hands off
+assert sp.parse_prompt({"tail": PICKER}) is None  # AskUserQuestion with header chip
+assert sp.parse_prompt({"tail": PICKER_SCROLLED_HEADER}) is None  # AskUserQuestion whose header scrolled off (Type something + footer)
+assert sp.parse_prompt({"tail": PICKER_FOOTER_ONLY}) is None  # AskUserQuestion identified by picker footer alone
+assert sp.parse_prompt({"tail": screen(), "draft": "wait, "}) is None  # your unsent text: hands off
 
 # F1: numbered prose starting with "No..." above the dialog must NEVER select option "1" (Yes) or "2" (Yes, always)
 prose_above = ["Summary of checks:", "1. No regressions found in tests", "2. No lint warnings"]
-parsed_2opt = sp._parse_prompt({"tail": screen(pre=prose_above)})
-assert parsed_2opt is not None and parsed_2opt[1] == "2", parsed_2opt
-parsed_3opt = sp._parse_prompt({"tail": prose_above + CLAUDE_3OPT})
-assert parsed_3opt is not None and parsed_3opt[1] == "3", parsed_3opt
+parsed_2opt = sp.parse_prompt({"tail": screen(pre=prose_above)})
+assert parsed_2opt is not None and parsed_2opt.no == "2", parsed_2opt
+parsed_3opt = sp.parse_prompt({"tail": prose_above + CLAUDE_3OPT})
+assert parsed_3opt is not None and parsed_3opt.no == "3", parsed_3opt
 
 # F7a: older scrollback with ☐ / ☒ / ← above the dialog's top rule must NOT suppress a real safety prompt
 scrollback = ["☐ Old answered task", "← Previous tab output", "☒ Completed check"]
-assert sp.safety_ask({"tail": screen(pre=scrollback)}) is not None
+assert sp.parse_prompt({"tail": screen(pre=scrollback)}) is not None
 
 # F7b: transcript-backed AskUserQuestion on screen suppresses refusal even without picker chrome
 with tempfile.TemporaryDirectory() as claude_home:
@@ -73,18 +75,20 @@ with tempfile.TemporaryDirectory() as claude_home:
                                  "input": {"questions": [{"question": "Do you want to proceed with release v2?"}]}}]},
     }) + "\n")
     bare_q = ["Do you want to proceed with release v2?", "❯ 1. Yes", "  2. No"]
-    assert sp.safety_ask({"tail": bare_q}, path=wt_path, login=claude_home) is None
+    assert sp.parse_prompt({"tail": bare_q}, path=wt_path, login=claude_home) is None
 
-# F6a/b/c: prompt_h ignores queue counters, custom status bars, and countdowns, and distinguishes multi-line scripts
-ask = sp.safety_ask({"tail": screen()})
-assert sp.prompt_h(ask, screen(n="1 of 4")) == sp.prompt_h(ask, screen(n="3 of 4")) != sp.prompt_h(ask, screen("rm -rf /tmp/x"))
+# F6a/b/c: parse_prompt().h ignores queue counters, custom status bars, and countdowns, and distinguishes multi-line scripts
+assert sp.parse_prompt({"tail": screen(n="1 of 4")}).h == sp.parse_prompt({"tail": screen(n="3 of 4")}).h != sp.parse_prompt({"tail": screen("rm -rf /tmp/x")}).h
+assert sp.parse_prompt({"tail": screen(n="1 of 4")}).queue == "1 of 4"
 status_bar_1 = [RULE, "  ★ custom-status · 12:34 · 45%"]
 status_bar_2 = [RULE, "  ★ custom-status · 12:35 · 48%"]
-assert sp.prompt_h(ask, screen(post=status_bar_1)) == sp.prompt_h(ask, screen(post=status_bar_2)) == sp.prompt_h(ask, screen())
+assert (sp.parse_prompt({"tail": screen(post=status_bar_1)}).h
+        == sp.parse_prompt({"tail": screen(post=status_bar_2)}).h
+        == sp.parse_prompt({"tail": screen()}).h)
 # Multi-line scripts sharing a first line (like `cd ~/work;`) must hash differently
 s_multi_a = screen("cd ~/work;", body_extra=("│ rm -rf /tmp/one",))
 s_multi_b = screen("cd ~/work;", body_extra=("│ rm -rf /tmp/two",))
-assert sp.prompt_h(sp.safety_ask({"tail": s_multi_a}), s_multi_a) != sp.prompt_h(sp.safety_ask({"tail": s_multi_b}), s_multi_b)
+assert sp.parse_prompt({"tail": s_multi_a}).h != sp.parse_prompt({"tail": s_multi_b}).h
 # Countdown timer changing between ticks on an unboxed prompt must keep the same hash
 cd_1 = [RULE, " Bash command", "   rm -rf /tmp/z",
         " ⚠ Claude Code will automatically block this request in 1:09, to avoid holding up an unattended session",
@@ -92,7 +96,18 @@ cd_1 = [RULE, " Bash command", "   rm -rf /tmp/z",
 cd_2 = [RULE, " Bash command", "   rm -rf /tmp/z",
         " ⚠ Claude Code will automatically block this request in 0:31, to avoid holding up an unattended session",
         " Do you want to proceed?", " ❯ 1. Yes", "   2. No"]
-assert sp.prompt_h(sp.safety_ask({"tail": cd_1}), cd_1) == sp.prompt_h(sp.safety_ask({"tail": cd_2}), cd_2)
+assert sp.parse_prompt({"tail": cd_1}).h == sp.parse_prompt({"tail": cd_2}).h
+# R2.3: missing top rule (or numbered body line below top rule) must NOT hash changing scrollback above prev_bound
+no_rule_1 = ["✻ Waiting for 2 background agents… (3m 12s)", "● Ran pytest -q", " Bash command", "   rm -rf /tmp/norule",
+             "Do you want to proceed?", "❯ 1. Yes", "  2. No"]
+no_rule_2 = ["✻ Waiting for 2 background agents… (3m 45s)", "● Ran pytest -q", " Bash command", "   rm -rf /tmp/norule",
+             "Do you want to proceed?", "❯ 1. Yes", "  2. No"]
+assert sp.parse_prompt({"tail": no_rule_1}).h == sp.parse_prompt({"tail": no_rule_2}).h
+numbered_body_1 = ["✻ Waiting (1m 01s)", RULE, " Bash command", "1. first step", "   rm -rf /tmp/numbody",
+                   "Do you want to proceed?", "❯ 1. Yes", "  2. No"]
+numbered_body_2 = ["✻ Waiting (1m 35s)", RULE, " Bash command", "1. first step", "   rm -rf /tmp/numbody",
+                   "Do you want to proceed?", "❯ 1. Yes", "  2. No"]
+assert sp.parse_prompt({"tail": numbered_body_1}).h == sp.parse_prompt({"tail": numbered_body_2}).h
 
 clock = [1_000_000.0]
 sp.time.time = lambda: clock[0]
@@ -317,8 +332,84 @@ assert r_opt["agent"]["state"] == "waiting" and r_opt["next"]["owner"] == "me"
 # Wrapped 2-line Claude permission question is still parsed cleanly
 wrapped_q = [RULE, " Edit file", " scripts/safety_prompts.py",
              "Do you want to make this edit to", "scripts/safety_prompts.py?", "❯ 1. Yes", "  2. No"]
-parsed_w = sp._parse_prompt({"tail": wrapped_q})
-assert parsed_w is not None and parsed_w[1] == "2", parsed_w
+parsed_w = sp.parse_prompt({"tail": wrapped_q})
+assert parsed_w is not None and parsed_w.no == "2", parsed_w
+
+# R1.1/R2.2: identical queued commands (1 of 2 -> 2 of 2) advance in _wait_next immediately and record handback in the same tick
+r_dup = make_row("wdup")
+drive([screen("rm -rf /tmp/dup", "1 of 2"), screen("rm -rf /tmp/dup", "2 of 2")], wid="/x/wdup", pane_key="basement:%wdup")
+tick(r_dup, 0)
+r_dup = make_row("wdup")
+drive([screen("rm -rf /tmp/dup", "1 of 2"), screen("rm -rf /tmp/dup", "2 of 2")], wid="/x/wdup", pane_key="basement:%wdup")
+read_polls = [0]
+orig_orca_dup = greenlight.orca
+def count_reads_orca(*a):
+    if a[:2] == ("terminal", "read"):
+        read_polls[0] += 1
+    return orig_orca_dup(*a)
+greenlight.orca = count_reads_orca
+assert tick(r_dup, sp.GRACE) == ["refused 1 safety prompt(s) for wdup"] and len(sent) == 1
+assert read_polls[0] == 1, read_polls  # detected queue counter advance on first poll, not stuck for POLL_TRIES
+assert r_dup["agent"]["state"] == "waiting" and r_dup["next"]["owner"] == "me"
+dup_card = ws_state.load("wdup")
+assert (dup_card.get("safety") or {}).get("handback")
+assert any("same command again" in a["summary"] for a in dup_card["activity"])
+
+# R1.3/R2.1/R3.7: post-send _record_deny failure still counts the refusal, halts the loop, keeps waiting, and logs diag error
+diag_events = []
+orig_diag_event = diag.event
+diag.event = lambda kind, **kw: (diag_events.append((kind, kw)), orig_diag_event(kind, **kw))
+try:
+    r_rec = make_row("wrec")
+    drive([screen("rm -rf /tmp/rec1"), screen("rm -rf /tmp/rec2", "2 of 2")], wid="/x/wrec", pane_key="basement:%wrec")
+    tick(r_rec, 0)
+    r_rec = make_row("wrec")
+    drive([screen("rm -rf /tmp/rec1"), screen("rm -rf /tmp/rec2", "2 of 2")], wid="/x/wrec", pane_key="basement:%wrec")
+    orig_save = ws_state.save
+    def fail_save(card):
+        raise OSError("disk full")
+    ws_state.save = fail_save
+    try:
+        assert tick(r_rec, sp.GRACE) == ["refused 1 safety prompt(s) for wrec"] and len(sent) == 1
+        assert r_rec["agent"]["state"] == "waiting" and r_rec["next"]["owner"] == "me"
+        assert any(k == "guard" and kw.get("did") == "error" and kw.get("err") == "OSError" for k, kw in diag_events), diag_events
+    finally:
+        ws_state.save = orig_save
+
+    # R3.6/R3.7: TargetGone in _wait_next clears waiting with no diag error; other read error keeps waiting and logs diag error
+    diag_events.clear()
+    r_gone = make_row("wgone")
+    drive([screen("rm -rf /tmp/gone")], wid="/x/wgone", pane_key="basement:%wgone")
+    tick(r_gone, 0)
+    r_gone = make_row("wgone")
+    drive([screen("rm -rf /tmp/gone")], wid="/x/wgone", pane_key="basement:%wgone")
+    orig_orca_g = greenlight.orca
+    def gone_orca(*a):
+        if a[:2] == ("terminal", "read"):
+            raise ade_basement.TargetGone("can't find pane")
+        return orig_orca_g(*a)
+    greenlight.orca = gone_orca
+    assert tick(r_gone, sp.GRACE) == ["refused 1 safety prompt(s) for wgone"]
+    assert r_gone["agent"]["state"] == "working" and r_gone["next"]["owner"] == "working"
+    assert not any(kw.get("did") == "error" for _, kw in diag_events), diag_events
+
+    diag_events.clear()
+    r_rerr = make_row("wrerr")
+    drive([screen("rm -rf /tmp/rerr")], wid="/x/wrerr", pane_key="basement:%wrerr")
+    tick(r_rerr, 0)
+    r_rerr = make_row("wrerr")
+    drive([screen("rm -rf /tmp/rerr")], wid="/x/wrerr", pane_key="basement:%wrerr")
+    orig_orca_e = greenlight.orca
+    def read_err_orca(*a):
+        if a[:2] == ("terminal", "read"):
+            raise RuntimeError("tmux socket timeout")
+        return orig_orca_e(*a)
+    greenlight.orca = read_err_orca
+    assert tick(r_rerr, sp.GRACE) == ["refused 1 safety prompt(s) for wrerr"]
+    assert r_rerr["agent"]["state"] == "waiting" and r_rerr["next"]["owner"] == "me"
+    assert any(k == "guard" and kw.get("did") == "error" and kw.get("err") == "RuntimeError" for k, kw in diag_events), diag_events
+finally:
+    diag.event = orig_diag_event
 
 # F9a/b: stale _fs_generation, _card_error, and non-candidates are skipped
 r_gen = make_row("wgen")

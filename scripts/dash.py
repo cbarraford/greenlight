@@ -2544,7 +2544,7 @@ def waiting_term(name, done_ok=False, *, wid=None):
     wid: resolve by unique worktreeId instead of bare displayName (required when callers must not collide across repos)."""
     live = live_agents()
     if wid:
-        w, ag = live.get(wid) or next(((w, ag) for w, ag in live.values() if w.get("worktreeId") == wid), (None, None))
+        w, ag = live.get(wid) or (None, None)
     else:
         w, ag = next(((w, ag) for w, ag in live.values() if w["displayName"] == name), (None, None))
     if not w:
