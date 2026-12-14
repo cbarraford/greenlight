@@ -129,7 +129,7 @@ struct InboxLine: View {
     let q: Question
     @StateObject private var hover = Flag()  // not @State: see Config.swift
     var body: some View {
-        Button { c.inboxPick = q.id } label: {
+        Button { c.inboxPick = q.id; c.recordPingOpen(q, via: "inbox") } label: {
             HStack(spacing: DS.Space.s8) {
                 Image(ds: "needs-fill", size: 12).foregroundColor(StatusInk.needs)
                 Text(q.title(c.name)).font(sys(size: DS.TypeRole.label.size, weight: .semibold)).lineLimit(1).frame(width: 92, alignment: .leading)
@@ -159,10 +159,10 @@ struct QuestionRow: View {
             Text(md(said)).font(chatFace(size: DS.TypeRole.body.size)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             let chips = Group {  // equal weight, unless autonomy.py's past answers make one likely (tier 2): that one is preselected
                 ForEach(Array(q.options.enumerated()), id: \.element) { i, o in
-                    AnswerChip(title: o, key: i < 9 ? "\(i + 1)" : nil, likely: q.suggest?.choice == o) { c.answer(q, o) }
+                    AnswerChip(title: o, key: i < 9 ? "\(i + 1)" : nil, likely: q.suggest?.choice == o) { c.recordPingOpen(q, via: "inbox"); c.answer(q, o) }
                 }
                 if c.replyingTo != q.id {
-                    Button { c.replyText = ""; c.replyingTo = q.id } label: { HStack(spacing: 6) { kbd("R"); Text(q.options.isEmpty ? "Reply" : "Other…") } }
+                    Button { c.recordPingOpen(q, via: "inbox"); c.replyText = ""; c.replyingTo = q.id } label: { HStack(spacing: 6) { kbd("R"); Text(q.options.isEmpty ? "Reply" : "Other…") } }
                         .buttonStyle(.plain).font(sys(size: DS.TypeRole.label.size))
                         .padding(.horizontal, DS.Space.s8).frame(minHeight: DS.Layout.controlHeightMd)
                         .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(Color(DS.Palette.elementHover, dark: isDark))).contentShape(Rectangle())
@@ -192,9 +192,9 @@ struct QuestionRow: View {
                 Text(q.ping ? "Ping" : "Asked in the chat")
                 Spacer(minLength: DS.Space.s8)
                 if let ws = q.about {
-                    Button("Open") { c.openPage(ws) }.buttonStyle(.plain).foregroundColor(sub).help("Show \(ws) in the dashboard")
+                    Button("Open") { c.recordPingOpen(q, via: "inbox"); c.openPage(ws) }.buttonStyle(.plain).foregroundColor(sub).help("Show \(ws) in the dashboard")
                 }
-                Button("Dismiss") { c.dismiss(q) }.buttonStyle(.plain).foregroundColor(sub).padding(.leading, DS.Space.s8)
+                Button("Dismiss") { c.recordPingOpen(q, via: "inbox"); c.dismiss(q) }.buttonStyle(.plain).foregroundColor(sub).padding(.leading, DS.Space.s8)
                     .help("Dismiss without answering (⌫)")
             }.font(sys(size: DS.TypeRole.caption.size)).foregroundColor(dim)
         }.padding(.horizontal, DS.Space.s16).padding(.vertical, DS.Space.s8)  // a row in the popover, not a card inside it (§10.13)

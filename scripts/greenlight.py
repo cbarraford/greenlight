@@ -4995,6 +4995,17 @@ def _log_full_send_call(fs, prop, kind, audit_id):
         print(f"full send log: {e}", file=sys.stderr)
 
 
+def _outbox_kind(kind, key, decision_ws, text, decisions_mod):
+    """The outbox's `ping_kind`: a privacy-safe token the app logs in the diag trail (never a custom lifecycle step or workspace name).
+    The outbox's own `kind` stays the raw kind delivery policy keys on (#636)."""
+    if kind and (s := decisions_mod.slug(kind)) and diag.token(s):
+        return s
+    k = decisions_mod.kind_of(kind, key, decisions_mod.situations(decision_ws, text))
+    if not (key and key.startswith("@")) and k != "other" and k not in diag.STEPS:
+        return "custom"
+    return k if diag.token(k) else "other"
+
+
 def delivery_policy(kind, cfg=None):
     """Return the delivery policy ('banner', 'desk', or 'board') for a ping kind from config.json + defaults."""
     return _mod("autonomy").delivery_policy(kind, cfg=cfg, state=STATE)
@@ -5004,7 +5015,8 @@ def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta=None):
     """Record and deliver asks.compose's question, or the answer it gives itself. An answer that is the caller's own option comes
     back as {"auto": option}, for the caller to act on; any other is carried out by asks.run_answers."""
     decisions_mod = _mod("decisions")
-    ev = ({"text": q["text"], "raw": q["raw"]} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {})
+    ping_kind = _outbox_kind(kind, key, decision_ws, q["text"], decisions_mod)
+    ev = ({"text": q["text"], "raw": q["raw"], "ping_kind": ping_kind} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {})
           | (delivery_meta or {}))
     rid = decisions_mod.asked(q["text"], "ping", key, decision_ws, kind, extra={f: q[f] for f in ("options", "shown", "acts", "raw")})
     if q["auto"] is not None:
@@ -5034,6 +5046,7 @@ def _recover_auto(text, key, decisions_mod, autonomy_mod):
             rec_kind = a.get("kind") or r.get("kind")
             outbox({"text": text, "key": key, "ws": a.get("ws") or [],
                     "delivery": delivery_policy(rec_kind), **({"kind": rec_kind} if rec_kind else {}),
+                    "ping_kind": _outbox_kind(rec_kind, key, a.get("ws") or [], text, decisions_mod),
                     "auto": {"id": a["id"], "choice": a["choice"], "prob": a["prob"]}})
             print(f"auto: {a['choice']}  (recovered; undo: autonomy.py undo {a['id']}). Act on it now as the user's answer.")
             return {"auto": a["choice"], "id": a["id"]}
@@ -5134,7 +5147,8 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None):
         return _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta)
     fs = _full_send_of(decision_ws, generation=True) if slug and not ask else None
     prop = None if ask or not slug else autonomy_mod.quiet_propose(slug, text, full_send=fs and fs[1])
-    ev = {"text": text} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {}) | delivery_meta
+    ping_kind = _outbox_kind(kind, key, decision_ws, text, decisions_mod)
+    ev = {"text": text, "ping_kind": ping_kind} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {}) | delivery_meta
     if prop and prop["tier"] == 1:
         if done := _answer_for_you(ev, prop, fs, slug, kind, decision_ws):
             return done

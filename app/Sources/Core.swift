@@ -918,7 +918,7 @@ final class Core: ObservableObject {
         let message = "That notification is no longer open. Copy your reply below to resend it.\nNotification: \(about)\nReply: \(reply)"
         msgs.append(Msg(.note, message))
         if !popoverShown() { missed += 1 }
-        notify(title: name, body: "That notification is no longer open. Your reply is saved in chat.", subtitle: nil, reply: false, id: "expired:\(about)")
+        notify(title: name, body: "That notification is no longer open. Your reply is saved in chat.", subtitle: nil, reply: false, id: "expired:\(about)", pingKind: "expired")
     }
     func reply(to about: String, _ text: String, questionID: UUID? = nil, freeform: Bool = false) {
         if let questionID, !freeform {
@@ -947,6 +947,7 @@ final class Core: ObservableObject {
         for i in questions.indices where questions[i].id == q.id && questions[i].answer == nil {
             questions[i].answer = text
         }
+        activeBannerIDs.remove(bannerKey(for: q))
         if replyingTo == q.id { replyingTo = nil; replyText = "" }
         // a ping's reply (or its follow-up Options reply) goes to the Chief on the host that asked: its decisions.jsonl holds the question and its board the workspace
         if doSend {
@@ -995,6 +996,7 @@ final class Core: ObservableObject {
     /// The inbox's Clear all: dismisses every waiting question without sending. decisions.py closes them as "cleared", which the gate doesn't count.
     func clearInbox() {
         let w = waiting, ids = Set(w.map(\.id))
+        for q in w { activeBannerIDs.remove(bannerKey(for: q)) }
         questions = questions.map { var q = $0; if ids.contains(q.id) { q.answer = "(dismissed)" }; return q }  // one write, not one per question
         replyingTo = nil; replyText = ""; inboxConfirm = false; inboxPick = nil
         if !selftest { dismissOn(w, "cleared") }
@@ -1027,7 +1029,10 @@ final class Core: ObservableObject {
         if m == .shift && k == kVK_Delete { inboxConfirm = true; return true }
         guard m.isEmpty else { return false }
         switch k {
-        case kVK_UpArrow, kVK_DownArrow: inboxPick = w[max(0, min(w.count - 1, i + (k == kVK_UpArrow ? -1 : 1)))].id
+        case kVK_UpArrow, kVK_DownArrow:
+            let picked = w[max(0, min(w.count - 1, i + (k == kVK_UpArrow ? -1 : 1)))]
+            inboxPick = picked.id
+            recordPingOpen(picked, via: "inbox")
         case kVK_Delete, kVK_ForwardDelete: dismiss(q)
         case kVK_ANSI_R: replyText = ""; replyingTo = q.id
         default:
@@ -1728,12 +1733,14 @@ final class Core: ObservableObject {
         if drawsCanvas(r, ok: ok, voiceOn: voice.on), let call = canvasCall(st) { canvas.draw(call.f, call.arg); m.canvas = true }  // a typed reply's canvas (#208); voice mode has its stage
         msgs.append(m)
         var chatQ: Question?
+        let turnKind = r.checkIn ? "check-in" : r.watch ? "watch" : "chat"
         if ok && !options.isEmpty {
             var q = Question(text: body, options: options, ping: false)
             q.host = r.runHost  // retain the asking host when this window later switches projects
             q.rows = st.hexes.map { resolveHexes($0, pucks, scope: onChat ? scope() : nil) }
             q.decisionID = questionID
             if r.checkIn || r.watch { q.delivery = r.delivery }
+            q.kind = turnKind
             questions.append(q); chatQ = q
         }
         if ok && !r.stopping && !parts.shown.isEmpty {  // light up the hexes it's about, until the next reply (cleared now, so a failed call can't leave old ones lit)
@@ -1773,7 +1780,8 @@ final class Core: ObservableObject {
             if r.delivery != "board" { missed += 1 }
             let title = r.checkIn ? "\(name): what to work on next" : r.watch ? "\(name) asks" : "Done: \(r.question.prefix(60))"
             notify(title: title, body: String(said.prefix(240)), subtitle: r.checkIn || r.watch ? nil : fmt(m.duration),
-                   reply: !st.questionExpired, questionID: chatQ?.id, freeform: !st.questionExpired, delivery: r.delivery)
+                   reply: !st.questionExpired, questionID: chatQ?.id, freeform: !st.questionExpired, delivery: r.delivery,
+                   pingKind: turnKind, ts: chatQ?.ts ?? Date())
         }
         if !doReset && !hasPendingApproval { next() }  // a reset sends it once clear; pending approvals wait for a decision
     }
@@ -1818,6 +1826,7 @@ final class Core: ObservableObject {
             let why = j["why"] as? String ?? "no longer needed"
             for i in questions.indices where questions[i].answer == nil && questions[i].key == k && mine(questions[i]) {
                 questions[i].answer = "(resolved: \(why))"
+                activeBannerIDs.remove(bannerKey(for: questions[i]))
                 if replyingTo == questions[i].id { replyingTo = nil }
             }
             return
@@ -1825,10 +1834,14 @@ final class Core: ObservableObject {
         guard let raw = j["text"] as? String else { return }
         let (text, options) = splitOptions(raw)  // pings live in the bell inbox + banner only, not the chat
         let key = j["key"] as? String
+        let pk = Self.normalizePingKind(j["ping_kind"] as? String, key: key)
         let ws = (j["ws"] as? [String])?.filter { !$0.isEmpty }
         let delivery = normalizeDelivery(j["delivery"] as? String)
         let auto = j["auto"] as? [String: Any], aid = auto?["id"] as? String, chose = auto?["choice"] as? String
-        if aid == nil, questions.contains(where: { mine($0) && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key && $0.deliveryPolicy == delivery }) { return }
+        if aid == nil, questions.contains(where: { mine($0) && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key && $0.deliveryPolicy == delivery }) {
+            logNotify(pingKind: pk, shown: false, why: "replaced", reply: session == 0)
+            return
+        }
         var fresh = true  // a newer ping about the same workspace replaces the open one
         for i in questions.indices where mine(questions[i]) && questions[i].answer == nil &&
             ((key != nil && questions[i].key == key) || (key == nil && questions[i].key == nil && questions[i].text == text)) {
@@ -1837,13 +1850,14 @@ final class Core: ObservableObject {
             fresh = false
         }
         var q = Question(text: text, options: options, ping: true, ts: (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date(), key: key,
-                         ws: ws?.isEmpty == false ? ws : nil, delivery: delivery)
+                         ws: ws?.isEmpty == false ? ws : nil, delivery: delivery, kind: pk)
         let nid = (sameHost(h, host) ? "" : hostNorm(h) + ":") + (key ?? "question:\(text)")  // one banner per host's key
         q.host = h  // the reply goes to the host that asked; a ping saved before this field answers on `host` (answer())
         if let aid, let chose {  // answered for you (an opted-in kind, sure and inert): in Answered
             q.answer = "Auto: \(chose)"; q.auto = aid
             questions.append(q)
-            return notify(title: name, body: "Answered for you: \(chose). Ask again under Answered in the bell.\n\(text)", subtitle: nil, reply: false, id: nid, delivery: q.deliveryPolicy)
+            return notify(title: name, body: "Answered for you: \(chose). Ask again under Answered in the bell.\n\(text)", subtitle: nil, reply: false, id: nid,
+                          delivery: q.deliveryPolicy, pingKind: pk, ts: q.ts)
         }
         if let s = j["suggest"] as? [String: Any], let ch = s["choice"] as? String, options.contains(ch) {
             q.suggest = Suggest(choice: ch, prob: (s["prob"] as? NSNumber)?.doubleValue ?? 0, count: (s["count"] as? NSNumber)?.intValue ?? 0,
@@ -1851,29 +1865,128 @@ final class Core: ObservableObject {
         }
         questions.append(q)
         if !popoverShown() && fresh && q.inQueue { unread += 1; missed += 1 }
-        notify(title: name, body: text, subtitle: nil, reply: true, id: nid, questionID: q.id, delivery: q.deliveryPolicy)
+        notify(title: name, body: text, subtitle: nil, reply: true, id: nid, questionID: q.id, delivery: q.deliveryPolicy, pingKind: pk, ts: q.ts)
+    }
+
+    static let notifyWhyTokens: Set<String> = ["shown", "quiet", "policy_desk", "policy_board", "replaced", "away", "budget"]
+    static let pingOpenViaTokens: Set<String> = ["banner", "glance", "queue", "inbox", "board"]
+
+    /// A ping kind token safe for Diag (lowercase enum-like token, never free text or workspace names).
+    static func normalizePingKind(_ raw: String?, key: String? = nil) -> String {
+        if let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           s.range(of: #"^[a-z0-9][a-z0-9_.:+-]{0,47}$"#, options: .regularExpression) != nil {
+            return s
+        }
+        if let k = key, k.hasPrefix("@") {
+            let head = String(k.dropFirst()).split(maxSplits: 1, whereSeparator: { $0 == ":" || $0 == "!" }).first.map(String.init) ?? ""
+            let slug = head.lowercased()
+                .replacingOccurrences(of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+                .replacingOccurrences(of: #"(-[\d.]+[a-z]?)+$"#, with: "", options: .regularExpression)
+            if !slug.isEmpty, slug.count <= 48 { return slug }
+        }
+        return "other"
+    }
+
+    private var activeBannerIDs = Set<String>()
+    private var openedBanners = Set<String>()
+    private func bannerKey(for q: Question) -> String {
+        let h = askedOn(q)
+        return (sameHost(h, host) ? "" : hostNorm(h) + ":") + (q.key ?? "question:\(q.text)")
+    }
+
+    func logNotify(pingKind: String, shown: Bool, why: String, reply: Bool) {
+        if devDir != nil && !selftest && !uitest { return }
+        let pk = Self.normalizePingKind(pingKind)
+        let reason = Self.notifyWhyTokens.contains(why) ? why : (shown ? "shown" : "other")
+        Diag.event("notify", ["ping_kind": pk, "shown": shown, "why": reason, "reply": reply])
+    }
+
+    /// Logs `ping_open {ping_kind, via, age_s}` once per ping on first open (banner, glance, queue, inbox, board).
+    func recordPingOpen(_ q: Question, via: String, now: Date = Date()) {
+        guard Self.pingOpenViaTokens.contains(via) else { return }
+        guard let idx = questions.firstIndex(where: { $0.id == q.id }) else {
+            guard q.openedAt == nil else { return }
+            emitPingOpen(pingKind: q.kind ?? Self.normalizePingKind(nil, key: q.key), via: via, since: q.ts, now: now)
+            return
+        }
+        guard questions[idx].openedAt == nil else { return }
+        questions[idx].openedAt = now
+        activeBannerIDs.remove(bannerKey(for: questions[idx]))
+        emitPingOpen(pingKind: questions[idx].kind ?? Self.normalizePingKind(nil, key: questions[idx].key), via: via, since: questions[idx].ts, now: now)
+    }
+
+    func recordPingOpen(id: UUID, via: String, now: Date = Date()) {
+        guard let q = questions.first(where: { $0.id == id }) else { return }
+        recordPingOpen(q, via: via, now: now)
+    }
+
+    func recordPingOpen(info: [AnyHashable: Any], via: String = "banner", now: Date = Date()) {
+        if let bid = info["bannerID"] as? String { activeBannerIDs.remove(bid) }
+        if let qidStr = info["questionID"] as? String, let qid = UUID(uuidString: qidStr),
+           let q = questions.first(where: { $0.id == qid }) {
+            recordPingOpen(q, via: via, now: now)
+            return
+        }
+        if let oid = (info["openID"] as? String) ?? (info["bannerID"] as? String) {
+            guard openedBanners.insert(oid).inserted else { return }
+        }
+        let pk = Self.normalizePingKind(info["pingKind"] as? String)
+        let ts = (info["pingTs"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
+        emitPingOpen(pingKind: pk, via: via, since: ts, now: now)
+    }
+
+    func recordAgentPromptOpen(key: String, idleHours: Double?, via: String, now: Date = Date()) {
+        guard Self.pingOpenViaTokens.contains(via) else { return }
+        guard openedBanners.insert("prompt:\(key)").inserted else { return }
+        let since = idleHours.flatMap { $0 >= 0 ? now.addingTimeInterval(-$0 * 3600) : nil }
+        emitPingOpen(pingKind: "agent-waiting", via: via, since: since, now: now)
+    }
+
+    private func emitPingOpen(pingKind: String, via: String, since: Date?, now: Date) {
+        if devDir != nil && !selftest && !uitest { return }
+        var fields: [String: Any] = ["ping_kind": Self.normalizePingKind(pingKind), "via": via]
+        if let since {
+            let age = max(0.0, now.timeIntervalSince(since))
+            fields["age_s"] = (age * 10).rounded() / 10
+        }
+        Diag.event("ping_open", fields)
     }
 
     /// Same `id` (a workspace key) replaces that workspace's earlier banner in Notification Center instead of stacking.
     var lastBanner: [String: Any]?  // --uitest only: the last banner's userInfo
     func notify(title: String, body: String, subtitle: String?, reply: Bool = true, id: String? = nil, questionID: UUID? = nil, freeform: Bool = false,
-                pane: [String: Any]? = nil, delivery: String = "banner") {  // pane: a Basement ping's {wid, pane, ws}, so a click opens that pane, not the inbox
-        guard delivery == "banner" else { return }
-        if ud.bool(forKey: "quiet") { return }  // every window's chat: the glance's Quiet: the inbox and the menu bar count still say what waits
-        var info: [String: Any] = ["text": body]
+                pane: [String: Any]? = nil, delivery: String = "banner", pingKind: String = "other", suppressWhy: String? = nil, ts: Date = Date()) {  // pane: a Basement ping's {wid, pane, ws}, so a click opens that pane, not the inbox
+        let pk = Self.normalizePingKind(pingKind)
+        let canReply = reply && session == 0
+        if devDir != nil && !selftest && !uitest { return }  // a dev copy doesn't repeat Greenlight's banners or log them
+        let policy = normalizeDelivery(delivery)  // desk and board pings wait in the queue or on their card, never as a banner
+        if let why = suppressWhy ?? (policy == "banner" ? nil : "policy_\(policy)"), !why.isEmpty {
+            logNotify(pingKind: pk, shown: false, why: why, reply: canReply)
+            return
+        }
+        if ud.bool(forKey: "quiet") {  // every window's chat: the glance's Quiet: the inbox and the menu bar count still say what waits
+            logNotify(pingKind: pk, shown: false, why: "quiet", reply: canReply)
+            return
+        }
+        let bid = id ?? UUID().uuidString
+        let didReplace = id.map { activeBannerIDs.contains($0) } == true
+        if let id { activeBannerIDs.insert(id) }
+        var info: [String: Any] = ["text": body, "bannerID": bid, "openID": UUID().uuidString, "pingKind": pk, "pingTs": ts.timeIntervalSince1970]
         if let questionID { info["questionID"] = questionID.uuidString }
         if freeform { info["freeform"] = true }
         if let pane { info["pane"] = pane }
         if uitest || unittest { lastBanner = info }  // the banner it would post: uitest clicks it through App.bannerClicked; unittest inspects it
-        if selftest || uitest || devDir != nil { return }  // fake pings / --uitest / --unittest shouldn't pop banners on the real Mac, nor a copy repeat Greenlight's
+        logNotify(pingKind: pk, shown: true, why: didReplace ? "replaced" : "shown", reply: canReply)
+        if selftest || uitest { return }  // fake pings / --uitest / --unittest shouldn't pop banners on the real Mac
         let c = UNMutableNotificationContent()
         c.title = title
         if let subtitle { c.subtitle = subtitle }
         c.body = body
         c.sound = .default
-        if reply && session == 0 { c.categoryIdentifier = "greenlight" }  // a banner reply goes to the main chat: a second window's has none
+        if canReply { c.categoryIdentifier = "greenlight" }  // a banner reply goes to the main chat: a second window's has none
         c.userInfo = info
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id ?? UUID().uuidString, content: c, trigger: nil))
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: bid, content: c, trigger: nil))
     }
 
     // MARK: DWIM: board commands without a Chief turn (scripts/dwim.py)

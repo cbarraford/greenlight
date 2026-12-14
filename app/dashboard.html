@@ -6508,6 +6508,7 @@ const DQ_TIERS = [["ask", "Questions and approvals"], ["agent", "Agents waiting"
 const DQ_SNOOZE = 3600e3, DQ_ARM = 5000;
 const DQ_DESTRUCTIVE = /\b(rm|rmdir|dd|mkfs|shred|truncate|kill|pkill|killall|drop|delete|destroy|reset\s+--hard|clean\s+-\w*f|push|merge|rebase|--force)\b/i;
 ui.dq = {open: false, sel: null, idx: 0, skip: [], armed: null, reply: false, done: {}, drafts: {}, t: 0};
+ui.dqSeen = new Set();
 ui.decisions = null;  // mc.decisions: {pings: [{id, text, options, ts, ws, ping}], approvals: [{id, ts, calls: [{tool, what, kind, always}]}], busy}; null: an older app (the bell's asked only)
 function dqSnoozed(){ let m; try { m = JSON.parse(localGet("dqSnooze") || "{}") } catch { m = null } return m && typeof m === "object" ? m : {} }
 function dqSnoozeSigs(){ let m; try { m = JSON.parse(localGet("dqSnoozeSig") || "{}") } catch { m = null } return m && typeof m === "object" ? m : {} }
@@ -6709,6 +6710,11 @@ function syncQueue(){
   if (old) { fresh.querySelector(".dqp").style.animation = "none"; old.replaceWith(fresh) } else document.body.append(fresh);
   const nl = fresh.querySelector(".dqlist"); if (nl) nl.scrollTop = top;
   const s = fresh.querySelector(".dqsel"); if (s && s.scrollIntoView) s.scrollIntoView({block: "nearest"});
+  const selKey = s && s.dataset.key;
+  if (selKey && selKey.startsWith("q:")) {
+    const pid = selKey.slice(2);
+    if (!ui.dqSeen.has(pid)) { ui.dqSeen.add(pid); post({cmd: "pingOpen", id: pid, via: "queue"}) }
+  }
   if (typing) keysHere(() => { const i = document.getElementById("dq-reply"); if (i) { i.focus(); try { i.setSelectionRange(sel[0], sel[1]) } catch {} } });
   else if (old && old.contains(ae)) keysHere(dqFocus);  // with the keys in the composer, never now: focus() takes them back natively
 }

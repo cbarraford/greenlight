@@ -3307,18 +3307,20 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func userNotificationCenter(_ c: UNUserNotificationCenter, didReceive r: UNNotificationResponse,
                                 withCompletionHandler done: @escaping () -> Void) {
         DispatchQueue.main.async {
+            let info = r.notification.request.content.userInfo
             if let t = r as? UNTextInputNotificationResponse, !t.userText.isEmpty {
-                let info = r.notification.request.content.userInfo
+                self.greenlight.recordPingOpen(info: info, via: "banner")
                 let qid = (info["questionID"] as? String).flatMap { UUID(uuidString: $0) }
                 self.greenlight.reply(to: info["text"] as? String ?? "", t.userText, questionID: qid,
                                       freeform: info["freeform"] as? Bool ?? false)
-            } else { self.bannerClicked(r.notification.request.content.userInfo) }
+            } else { self.bannerClicked(info) }
         }
         done()
     }
 
     /// A banner clicked (not replied to), by its userInfo: a Basement ping's pane, else the inbox in Center.
     func bannerClicked(_ info: [AnyHashable: Any]) {
+        greenlight.recordPingOpen(info: info, via: "banner")
         if let p = info["pane"] as? [String: Any], let wid = p["wid"] as? Int, let number = p["windowNumber"] as? Int, let id = p["pane"] as? Int {
             return toPane(wid: wid, windowNumber: number, pane: id, ws: p["ws"] as? String ?? "", session: p["session"] as? String ?? "")
         }

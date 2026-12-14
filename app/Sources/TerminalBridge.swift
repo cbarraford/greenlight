@@ -205,7 +205,10 @@ extension App {
         case "notify":  // auto-run's jobs, and an agent that finished or wants you (the page sends one per change, any window)
             if let t = b["title"] as? String, let body = b["body"] as? String {
                 let pane: [String: Any]? = (b["pane"] as? Int).map { ["wid": wid, "windowNumber": web?.window?.windowNumber ?? -1, "pane": $0, "session": String((b["session"] as? String ?? "").prefix(100)), "ws": String((b["ws"] as? String ?? "").prefix(300))] }
-                greenlight.notify(title: String(t.prefix(200)), body: String(body.prefix(500)), subtitle: nil, reply: false, pane: pane)
+                let allowedKinds: Set<String> = ["agent-finished", "agent-waiting", "auto-merge", "auto-run-done", "auto-run-stuck", "terminal", "auto-run"]
+                let rawKind = (b["kind"] as? String) ?? ""
+                let pingKind = allowedKinds.contains(rawKind) ? rawKind : (pane != nil ? "terminal" : "auto-run")
+                greenlight.notify(title: String(t.prefix(200)), body: String(body.prefix(500)), subtitle: nil, reply: false, pane: pane, pingKind: pingKind)
             }
         case "copy":
             if let s = b["text"] as? String { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(s, forType: .string) }

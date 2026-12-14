@@ -1200,6 +1200,115 @@ func runInboxUnitTests(_ c: Core, check: (String, Bool) -> Void) {
     check("core: empty name falls back to Greenlight", c.name == "Greenlight")
 }
 
+/// Offline notification & ping_open diagnostic trail tests (`notify` + `ping_open`, privacy, Quiet, replacement, first open).
+func runNotifyDiagUnitTests(check: (String, Bool) -> Void) {
+    func readDiagEvents() -> [[String: Any]] {
+        Diag.q.sync {}
+        guard let raw = try? String(contentsOf: Diag.url, encoding: .utf8) else { return [] }
+        return raw.split(separator: "\n").compactMap { line in
+            (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any]
+        }
+    }
+    let mainC = Core(session: 0)
+    defer {
+        ud.removeObject(forKey: "quiet")
+        mainC.questions = []
+    }
+    mainC.questions = []
+    ud.set(false, forKey: "quiet")
+
+    // Token normalization: safe tokens preserved, @-keys stripped to kind, workspace names and free text become "other"
+    check("notify diag: normalizePingKind keeps safe tokens and never leaks workspace names or free text",
+          Core.normalizePingKind("Agent-Stuck") == "agent-stuck"
+          && Core.normalizePingKind("Fix login for ACME users") == "other"
+          && Core.normalizePingKind(nil, key: "@no-repo:acme/secret") == "no-repo"
+          && Core.normalizePingKind(nil, key: "@held-merges") == "held-merges"
+          && Core.normalizePingKind(nil, key: "my-secret-workspace") == "other"
+          && Core.normalizePingKind(nil, key: nil) == "other")
+
+    // Quiet banner logs shown: false, why: quiet, with no text or workspace name
+    let base = readDiagEvents().count
+    ud.set(true, forKey: "quiet")
+    mainC.ping(#"{"ts": 1796000000, "text": "secret-ws: approve merge?\nOptions: yes | no", "key": "secret-ws", "ping_kind": "agent-stuck"}"#)
+    let quietEvs = Array(readDiagEvents().dropFirst(base)).filter { $0["kind"] as? String == "notify" }
+    let quietJSON = (try? JSONSerialization.data(withJSONObject: quietEvs)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+    check("notify diag: Quiet banner logs shown=false, why=quiet, ping_kind=agent-stuck, reply=true with no text/ws leak",
+          quietEvs.count == 1
+          && quietEvs[0]["ping_kind"] as? String == "agent-stuck"
+          && quietEvs[0]["shown"] as? Bool == false
+          && quietEvs[0]["why"] as? String == "quiet"
+          && quietEvs[0]["reply"] as? Bool == true
+          && !quietJSON.contains("secret-ws") && !quietJSON.contains("approve merge"))
+
+    // Quiet off: first shown banner logs why=shown (Quiet one never posted), duplicate logs shown=false/why=replaced,
+    // updated ping on active banner logs shown=true/why=replaced
+    ud.set(false, forKey: "quiet")
+    let afterQuiet = readDiagEvents().count
+    mainC.ping(#"{"ts": 1796000010, "text": "secret-ws: approve merge now?\nOptions: yes | no", "key": "secret-ws", "ping_kind": "agent-stuck"}"#)
+    mainC.ping(#"{"ts": 1796000015, "text": "secret-ws: approve merge now?\nOptions: yes | no", "key": "secret-ws", "ping_kind": "agent-stuck"}"#)
+    mainC.ping(#"{"ts": 1796000020, "text": "secret-ws: updated prompt?\nOptions: go | stop", "key": "secret-ws", "ping_kind": "agent-stuck"}"#)
+    let flow = Array(readDiagEvents().dropFirst(afterQuiet)).filter { $0["kind"] as? String == "notify" }
+    check("notify diag: shown -> duplicate suppressed (replaced) -> active banner replaced",
+          flow.count == 3
+          && flow[0]["shown"] as? Bool == true && flow[0]["why"] as? String == "shown"
+          && flow[1]["shown"] as? Bool == false && flow[1]["why"] as? String == "replaced"
+          && flow[2]["shown"] as? Bool == true && flow[2]["why"] as? String == "replaced")
+
+    // Explicit suppression reasons (policy_desk, policy_board, away, budget)
+    let afterFlow = readDiagEvents().count
+    for why in ["policy_desk", "policy_board", "away", "budget"] {
+        mainC.notify(title: "t", body: "secret body", subtitle: nil, reply: true, id: "sup:\(why)", pingKind: "review-verdict", suppressWhy: why)
+    }
+    let supEvs = Array(readDiagEvents().dropFirst(afterFlow)).filter { $0["kind"] as? String == "notify" }
+    check("notify diag: suppressWhy logs policy_desk, policy_board, away, budget with shown=false",
+          supEvs.map { $0["why"] as? String ?? "" } == ["policy_desk", "policy_board", "away", "budget"]
+          && supEvs.allSatisfy { $0["shown"] as? Bool == false && $0["ping_kind"] as? String == "review-verdict" })
+
+    // Delivery policy (#636) through a real outbox ping: desk/board log policy_desk/policy_board; the diag kind comes
+    // from the outbox's sanitized "ping_kind", never its raw "kind" (a custom step name stays out of the trail)
+    let afterSup = readDiagEvents().count
+    mainC.ping(#"{"ts": 1796000030, "text": "desk-ws: verdict?\nOptions: ok | hold", "key": "desk-ws", "kind": "deploy_secret_corp", "ping_kind": "custom", "delivery": "desk"}"#)
+    mainC.ping(#"{"ts": 1796000031, "text": "board-ws: note?\nOptions: ok | hold", "key": "board-ws", "kind": "review-verdict", "ping_kind": "review-verdict", "delivery": "board"}"#)
+    mainC.ping(#"{"ts": 1796000032, "text": "raw-ws: legacy?\nOptions: ok | hold", "key": "raw-ws", "kind": "deploy_secret_corp"}"#)
+    let polEvs = Array(readDiagEvents().dropFirst(afterSup)).filter { $0["kind"] as? String == "notify" }
+    let polJSON = (try? JSONSerialization.data(withJSONObject: polEvs)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+    check("notify diag: desk/board delivery log policy_desk/policy_board; ping_kind from the outbox's sanitized field only",
+          polEvs.map { $0["why"] as? String ?? "" } == ["policy_desk", "policy_board", "shown"]
+          && polEvs.map { $0["shown"] as? Bool ?? true } == [false, false, true]
+          && polEvs.map { $0["ping_kind"] as? String ?? "" } == ["custom", "review-verdict", "other"]
+          && !polJSON.contains("deploy_secret_corp"))
+
+    // ping_open: banner, glance, queue, first-open deduplication, and non-Question terminal banner
+    let t0 = Date(timeIntervalSince1970: 1796000000)
+    var qBanner = Question(text: "ws-1: check?", options: ["ok"], ping: true, ts: t0, key: "ws-1", kind: "agent-stuck")
+    var qGlance = Question(text: "ws-2: ship?", options: ["ship"], ping: true, ts: t0, key: "ws-2", kind: "watch")
+    var qQueue = Question(text: "ws-3: merge?", options: ["merge"], ping: true, ts: t0, key: "ws-3", kind: "merge-held")
+    qBanner.host = host; qGlance.host = host; qQueue.host = host
+    mainC.questions = [qBanner, qGlance, qQueue]
+    let beforeOpen = readDiagEvents().count
+    mainC.recordPingOpen(info: ["questionID": qBanner.id.uuidString, "bannerID": "ws-1", "pingKind": "agent-stuck", "pingTs": t0.timeIntervalSince1970],
+                         via: "banner", now: t0.addingTimeInterval(45.2))
+    mainC.recordPingOpen(qBanner, via: "queue", now: t0.addingTimeInterval(300))  // second open: ignored
+    mainC.recordPingOpen(qGlance, via: "glance", now: t0.addingTimeInterval(12.5))
+    mainC.recordPingOpen(id: qQueue.id, via: "queue", now: t0.addingTimeInterval(90.0))
+    let termInfo: [AnyHashable: Any] = ["bannerID": "term-1", "openID": "open-term-1", "pingKind": "agent-finished", "pingTs": t0.timeIntervalSince1970]
+    mainC.recordPingOpen(info: termInfo, via: "banner", now: t0.addingTimeInterval(18.0))
+    mainC.recordPingOpen(info: termInfo, via: "banner", now: t0.addingTimeInterval(99.0))  // duplicate click: ignored
+    let opens = Array(readDiagEvents().dropFirst(beforeOpen)).filter { $0["kind"] as? String == "ping_open" }
+    check("notify diag: ping_open records first open across banner/glance/queue and terminal banners without duplicates",
+          opens.count == 4
+          && opens[0]["via"] as? String == "banner" && opens[0]["ping_kind"] as? String == "agent-stuck" && opens[0]["age_s"] as? Double == 45.2
+          && opens[1]["via"] as? String == "glance" && opens[1]["ping_kind"] as? String == "watch" && opens[1]["age_s"] as? Double == 12.5
+          && opens[2]["via"] as? String == "queue" && opens[2]["ping_kind"] as? String == "merge-held" && opens[2]["age_s"] as? Double == 90.0
+          && opens[3]["via"] as? String == "banner" && opens[3]["ping_kind"] as? String == "agent-finished" && opens[3]["age_s"] as? Double == 18.0)
+
+    // Backward compatibility: decoding legacy Question JSON without kind or openedAt succeeds
+    let legacyJSON = #"{"id":"11111111-2222-3333-4444-555555555555","text":"old?","options":[],"ping":true,"ts":0}"#
+    let decoded = try? JSONDecoder().decode(Question.self, from: Data(legacyJSON.utf8))
+    check("notify diag: legacy Question JSON decodes with nil kind and openedAt",
+          decoded?.text == "old?" && decoded?.kind == nil && decoded?.openedAt == nil)
+}
+
 /// Runs the main run loop until `done()` holds or `secs` pass: a fixed short spin flakes on a loaded runner, where the
 /// main-queue blocks it waits for haven't run yet. True when `done()` held.
 @discardableResult

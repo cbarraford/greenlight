@@ -49,7 +49,7 @@ extension App {
         if cmd == "error" {
             NSLog("greenlight page error: %@", String(describing: b["m"] ?? ""))
             Diag.event("js_error", ["page": "dashboard", "name": b["name"] ?? NSNull(), "line": b["line"] ?? NSNull(), "col": b["col"] ?? NSNull()])
-        } else if cmd != "ready" && cmd != "context" { Diag.event("action", ["cmd": cmd]) }  // the command, never its payload
+        } else if cmd != "ready" && cmd != "context" && cmd != "pingOpen" { Diag.event("action", ["cmd": cmd]) }  // the command, never its payload
         if ["run", "merge", "undraft", "signoff", "ask", "answer", "answerPing", "approve", "deny", "park", "basement", "connectSession", "editPrompt", "steward", "fullsend", "askChief", "resetAttempts", "tree", "goal"].contains(cmd) { greenlight.active() }
         if cmd == "detach", let v = b["view"] as? String { detach(v) }
         if cmd == "unpick" {  // a click on a lit hex clears them in every window (on its chat's)
@@ -92,11 +92,22 @@ extension App {
         }
         if cmd == "settings" { appSettings() }  // the top bar's gear: its own window, to the front
         if cmd == "palette" { openPalette(actionsMode: (b["mode"] as? String) == "actions", from: from.window) }
-        if cmd == "inbox" { greenlight.settingsOpen = false; if l != nil { show(); greenlight.inboxOpen = true } else { greenlight.inboxOpen.toggle() } }  // one inbox, the main window's
+        if cmd == "inbox" {
+            greenlight.settingsOpen = false
+            if l != nil { show(); greenlight.inboxOpen = true } else { greenlight.inboxOpen.toggle() }
+            if greenlight.inboxOpen, let q = greenlight.inboxFocus { greenlight.recordPingOpen(q, via: "inbox") }
+        }  // one inbox, the main window's
+        if cmd == "pingOpen", let id = b["id"] as? String, let qid = UUID(uuidString: id) {
+            let via = (b["via"] as? String).flatMap { Core.pingOpenViaTokens.contains($0) ? $0 : nil } ?? "queue"
+            greenlight.recordPingOpen(id: qid, via: via)
+        }
         // An answer from a lifted workspace's page: the same as answering that question in the bell.
         if cmd == "answerPing", let id = b["id"] as? String, let text = b["text"] as? String,
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            if let q = greenlight.openQuestions.first(where: { $0.id.uuidString == id }) { b["dismiss"] as? Bool == true ? greenlight.answer(q, "(dismissed)", send: false) : greenlight.answer(q, text) }
+            if let q = greenlight.openQuestions.first(where: { $0.id.uuidString == id }) {
+                greenlight.recordPingOpen(q, via: "board")
+                b["dismiss"] as? Bool == true ? greenlight.answer(q, "(dismissed)", send: false) : greenlight.answer(q, text)
+            }
             pushedBell = ""; pushedDecisions = ""; tick()  // re-push even when it was already answered elsewhere, so the page drops its "Sending…"
         }
         if cmd == "toggleChat" { toggleChat(in: l) }  // the window's own chat

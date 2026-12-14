@@ -111,6 +111,8 @@ struct Question: Codable, Identifiable {
     var delivery: String? = nil  // "banner" (default), "desk" (Decision Queue + glance, no banner), "board" (workspace card/hex only)
     var deliveryPolicy: String { normalizeDelivery(delivery) }
     var inQueue: Bool { deliveryPolicy != "board" }
+    var kind: String? = nil  // ping kind token (outbox "ping_kind", or "check-in"/"watch"/"chat" for chat questions); optional so old questions.json decodes
+    var openedAt: Date? = nil  // first time the user opened this ping (banner, glance, queue, inbox, board); optional so old questions.json decodes
 }
 func normalizeDelivery(_ raw: String?) -> String {
     switch raw {

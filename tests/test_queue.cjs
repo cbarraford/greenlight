@@ -426,6 +426,21 @@ test("delivery policy: Decision Queue lists banner and desk pings and drops boar
   assert.deepEqual((await posts(page, "answerPing")).slice(-1).map(m => [m.id, m.text]), [["p-board", "Got it"]]);
 });
 
+test("opening a ping in the Decision Queue posts pingOpen once per ping across keyboard navigation and clicks", async page => {
+  await open(page);
+  assert.deepEqual(await posts(page, "pingOpen"), [], "selected approval is not a ping");
+  await page.keyboard.press("j");
+  assert.deepEqual(await posts(page, "pingOpen"), [{cmd: "pingOpen", id: "p-q", via: "queue"}]);
+  await page.keyboard.press("k");
+  await page.keyboard.press("j");
+  assert.deepEqual(await posts(page, "pingOpen"), [{cmd: "pingOpen", id: "p-q", via: "queue"}], "stepping back onto the same ping does not re-emit pingOpen");
+  await page.click("#dq .dqrow[data-key='q:p-i']");
+  assert.deepEqual(await posts(page, "pingOpen"), [
+    {cmd: "pingOpen", id: "p-q", via: "queue"},
+    {cmd: "pingOpen", id: "p-i", via: "queue"},
+  ]);
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;
