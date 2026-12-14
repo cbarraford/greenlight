@@ -5633,6 +5633,10 @@ def test_question_targets_prefers_question_and_options_over_status_lines():
     # Fail-closed fallback: when only a status-like line names an MR, still bind to it
     q_only_status = "!2 is merged.\n\nWant me to delete its workspace?\nOptions: Delete | Keep"
     assert list(chat.question_targets(q_only_status, pool)) == ["mr-2"]
+    # Pronoun-led sentence naming a target is never dropped as a status-only mention
+    q_pronoun = "Still reviewing: !2.\nIt is approved — merge !1.\n\nGo ahead?\nOptions: Yes | No"
+    assert list(chat.question_targets(q_pronoun, pool)) == ["mr-1"]
+    assert "worktree" in chat._STALE_FIELD_LABEL
 
 
 def test_status_reply_survives_unrelated_stage_move_and_logs_exact_expiry_reason(tmp_path, monkeypatch):

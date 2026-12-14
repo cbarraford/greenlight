@@ -202,7 +202,8 @@ func actedLine(_ who: String, _ what: String, _ why: String?, _ o: [String: Any]
     let ref = o?["ref"] as? String ?? mr?["ref"] as? String, sha = o?["sha"] as? String ?? mr?["sha"] as? String
     let at = [ref.flatMap { $0.isEmpty ? nil : $0 }, sha.flatMap { $0.isEmpty ? nil : "head " + $0.prefix(12) }].compactMap { $0 }
     let cut = { (t: String) in t.split(whereSeparator: \.isNewline).joined(separator: " ").prefix(300) }
-    let end = why.map { "failed: " + cut($0) } ?? (o?["warn"] as? String).map { "done, but: " + cut($0) } ?? "done"  // warn: "no agent started"
+    let waitEnd = o?["waiting"] as? String == "trust" ? (o?["status"] as? String).map { String(cut($0)) } : nil
+    let end = why.map { "failed: " + cut($0) } ?? waitEnd ?? (o?["warn"] as? String).map { "done, but: " + cut($0) } ?? "done"  // warn: "no agent started"
     return "- \(what) on \(who)" + (at.isEmpty ? "" : " (\(at.joined(separator: ", ")))") + ": " + end
 }
 

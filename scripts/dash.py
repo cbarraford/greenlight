@@ -2424,15 +2424,16 @@ def _check_saved_fix(row, w):
 
 
 def _run_trust_result(w, name, agent, result):
-    """Build the trust-prompt response for dash.run and ensure the board + notification surface it at once."""
+    """Build the trust-prompt response for dash.run and surface if launch didn't already."""
     import ade_basement  # noqa: PLC0415
 
     ask = result.get("asking") if isinstance(result.get("asking"), dict) else {}
     term = result.get("terminal") if isinstance(result.get("terminal"), dict) else None
-    ade_basement.surface_trust_prompt(
-        w.get("path") or w["worktreeId"], agent, ask,
-        session=term.get("session") if term else None, name=name, wid=w["worktreeId"],
-    )
+    if f"@trust:{w['worktreeId']}" not in greenlight.pinged():
+        ade_basement.surface_trust_prompt(
+            w.get("path") or w["worktreeId"], agent, ask,
+            session=term.get("session") if term else None, name=name, wid=w["worktreeId"],
+        )
     out: dict = {
         "ok": False,
         "status": result.get("status") or ade_basement.TRUST_STATUS,
@@ -2516,12 +2517,11 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
         ws_state.record_activity(card_key, ws_state.started_line(kind, a, source, sub), kind="attempt", step="verified",  # attempt at
                                  sha=(row.get("mr") or {}).get("sha") or "", agent=a, role="build", subscription=sub)  # it, but a build
     _clear_suggest_cache(name)
-    (greenlight.STATE / "dash" / "board-agents.json").unlink(missing_ok=True)
     trust_wait = isinstance(result, dict) and result.get("waiting") == "trust"
     mr = f"{row['mr'].get('ref') or '!' + str(row['mr']['iid'])} " if row.get("mr") else ""
     hf = greenlight.history_file(name)
     hf.parent.mkdir(parents=True, exist_ok=True)
-    suffix = " (sent, waiting on a trust prompt)" if trust_wait else ""
+    suffix = f" ({result.get('status') or 'sent, waiting on a trust prompt'})" if trust_wait else ""
     with hf.open("a") as h:
         h.write(f"- {time.strftime('%Y-%m-%d %H:%M')} {mr}console → launched {a}{suffix}: {' '.join(prompt.split())[:300]}\n")
     if trust_wait:

@@ -1015,12 +1015,13 @@ class SessionTrustTests(unittest.TestCase):
             self.assertEqual(pokes[0]["ws"], review_wt)
             self.assertEqual(pokes[0]["session"], res["terminal"]["session"])
 
-            # 4. Surfaced immediately as a notification (outbox + pinged, never auto-answered)
+            # 4. Surfaced immediately as a notification (outbox + pinged, never auto-answered, no raw path leak)
             key = f"@trust:{review_wt}"
             self.assertIn(key, greenlight.pinged())
             evs = [e for e in greenlight.outbox_events() if e.get("key") == key]
             self.assertEqual(len(evs), 1)
             self.assertIn("waiting on a trust prompt", evs[0]["text"])
+            self.assertNotIn(review_wt, evs[0]["text"])
             self.assertEqual(evs[0]["ws"], [Path(review_wt).name])
             self.assertNotIn("auto", evs[0])
 
@@ -1029,15 +1030,24 @@ class SessionTrustTests(unittest.TestCase):
             evs_after = [e for e in greenlight.outbox_events() if e.get("key") == key]
             self.assertEqual(len(evs_after), 1)
 
-            # 6. close_stale keeps @trust: open while trust prompt is active, resolves once answered
-            row_waiting = {"id": review_wt, "name": "mr-42", "next": {"step": "review", "owner": "me", "action": "waiting"},
-                           "agent": {"state": "waiting", "asking": res["asking"]}}
-            greenlight.close_stale([row_waiting])
-            self.assertIn(key, greenlight.pinged())
-
+            # 6. close_stale guards: an older scan or partial scan of another workspace cannot close @trust:
+            ping_ts = greenlight.pinged()[key]
             row_working = {"id": review_wt, "name": "mr-42", "next": {"step": "review", "owner": "working", "action": "working"},
                            "agent": {"state": "working", "asking": None}}
-            greenlight.close_stale([row_working])
+            greenlight.close_stale([row_working], scan_started=ping_ts)  # started before/at ping
+            self.assertIn(key, greenlight.pinged())
+            greenlight.close_stale([], scan_started=ping_ts - 1)  # workspace missing in pre-dispatch scan
+            self.assertIn(key, greenlight.pinged())
+            greenlight.close_stale([row_working], scan_started=ping_ts + 5, scanned_ids={"/w/other"})  # partial scan of another ws
+            self.assertIn(key, greenlight.pinged())
+
+            # Keeps @trust: open while trust prompt is active on a fresh scan, resolves once answered on a newer scan
+            row_waiting = {"id": review_wt, "name": "mr-42", "next": {"step": "review", "owner": "me", "action": "waiting"},
+                           "agent": {"state": "waiting", "asking": res["asking"]}}
+            greenlight.close_stale([row_waiting], scan_started=ping_ts + 5)
+            self.assertIn(key, greenlight.pinged())
+
+            greenlight.close_stale([row_working], scan_started=ping_ts + 5)
             self.assertNotIn(key, greenlight.pinged())
         finally:
             hook_relay.close(sock)

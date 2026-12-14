@@ -1180,6 +1180,7 @@ _STALE_FIELD_LABEL = {
     "repo": "repository changed",
     "forge": "forge changed",
     "goal": "goal changed",
+    "worktree": "worktree changed",
     "branch": "branch changed",
     "done": "workspace finished or reopened",
     "stage": "lifecycle step changed",
@@ -1227,10 +1228,6 @@ def _target_stale_field(target, identity, backfilled, bound=True):
         if asked_done != _stage_done(identity[8]):
             return "done"
     return None
-
-
-def _target_stale(target, identity, backfilled, bound=True):
-    return _target_stale_field(target, identity, backfilled, bound) is not None
 
 
 def _stale_pending_detail(snapshot):
@@ -1331,7 +1328,8 @@ _STATUS_LINE_RE = re.compile(
 )
 _STATUS_SENT_RE = re.compile(
     r"^(?:meanwhile,?\s+|elsewhere,?\s+|also,?\s+|and\s+|while\s+)?"
-    r"(?:(?:mrs?|prs?|workspaces?)\s+)?(?:[#!]?\d+|\S+)(?:(?:\s*,\s*|\s+and\s+)(?:[#!]?\d+|\S+))*\s+"
+    r"(?:(?:mrs?|prs?|workspaces?)\s+)?(?:[#!]?\d+|[A-Za-z0-9][A-Za-z0-9._/-]*[-/_][A-Za-z0-9._/-]*)"
+    r"(?:(?:\s*,\s*|\s+and\s+)(?:[#!]?\d+|[A-Za-z0-9][A-Za-z0-9._/-]*[-/_][A-Za-z0-9._/-]*))*\s+"
     r"(?:is|are|was|were)\s+(?:still\s+|already\s+|currently\s+)?"
     r"(?:being\s+)?(?:review(?:ed|ing)|running|waiting(?:\s+on\s+(?:ci|reviewers?|author|checks?|pipeline|dependency))?|"
     r"in\s+progress|in\s+review|working|building|verifying|approved|merged|closed|done|parked)\b",
@@ -1342,6 +1340,10 @@ _ACTION_CUE_RE = re.compile(
     r"ready\s+for\s+you|decision\s+needed)\b",
     re.I,
 )
+
+
+def _plain(text):
+    return re.sub(r"[`*_]", "", re.sub(r"\[([^\]\n]*)\]\([^)\s]*\)", r"\1", text)).strip()
 
 
 def _scan_targets(text, allow):
@@ -1367,7 +1369,7 @@ def _question_scopes(question):
         line = raw_line.strip()
         if not line:
             continue
-        plain_line = re.sub(r"[`*_]", "", re.sub(r"\[([^\]\n]*)\]\([^)\s]*\)", r"\1", line)).strip()
+        plain_line = _plain(line)
         if re.match(r"^options:\s*", plain_line, re.I):
             ask_parts.append(line)
             continue
@@ -1376,13 +1378,14 @@ def _question_scopes(question):
         sents = [s.strip() for s in re.split(r"(?<=[.?!])\s+", line) if s.strip()]
         line_action = bool(_ACTION_CUE_RE.search(plain_line))
         for s in sents:
-            plain_s = re.sub(r"[`*_]", "", re.sub(r"\[([^\]\n]*)\]\([^)\s]*\)", r"\1", s)).strip()
+            plain_s = _plain(s)
             if "?" in plain_s:
                 ask_parts.append(s)
-            if _STATUS_SENT_RE.match(plain_s):
+            has_action = bool(line_action or _ACTION_CUE_RE.search(plain_s) or _OFFER_RE.search(plain_s.lower()))
+            if _STATUS_SENT_RE.match(plain_s) and not has_action:
                 continue
             non_status_parts.append(s)
-            if line_action or _ACTION_CUE_RE.search(plain_s) or _OFFER_RE.search(plain_s.lower()):
+            if has_action:
                 action_parts.append(s)
     return ("\n".join(ask_parts), "\n".join(action_parts), "\n".join(non_status_parts), question or "")
 
@@ -2231,12 +2234,6 @@ def _mark_question_stale_unlocked(reason=None):
             os.remove(reason_path)
 
 
-def _question_key(identity, bound):
-    """Match _target_stale: compare whether the workspace is done, and pin head and target for commit-bound actions."""
-    target = identity[:6] if bound else identity[:3] + identity[4:5]
-    return target + identity[6:8] + tuple(_stage_done(s) for s in identity[8:9]) + identity[9:]
-
-
 def _identity_change(fresh, identity, bound):
     """Which field on a named card changed in a way that invalidates the question while composed, else None."""
     if not isinstance(fresh, tuple) or not isinstance(identity, tuple) or len(fresh) != len(identity) or len(identity) < 6:
@@ -2363,7 +2360,7 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind,
         unrecorded = bool(live_worktrees and not live_worktrees <= _recorded_worktrees(record_id))
         if not forge_current or pending_is_stale or unrecorded:
             if not forge_current:
-                _log_question_stale("save", "forge", "sha", bound=bound)
+                _log_question_stale("save", "forge", "unverified", bound=bound)
                 reason = "live forge state changed or could not be verified while the previous question was composed"
             elif pending_is_stale:
                 if detail := _stale_pending_detail(request_snapshot):

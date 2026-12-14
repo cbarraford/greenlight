@@ -1173,16 +1173,11 @@ TRUST_POLL = 0.15
 _TRUST_AGENTS = frozenset(agent for agent, kind, _ in ade_common.PROMPTS if kind == "trust")
 
 
-def _wait_trust_prompt(handle, agent, path, *, timeout=None, poll=None):
+def _wait_trust_prompt(handle, agent, path):
     """After launching an agent, briefly check its pane for a folder-trust prompt so callers report it instead of ok."""
     canon = harness.canonical(agent)
-    if not handle:
-        return None
-    if timeout is None:
-        wait = TRUST_WAIT if canon in _TRUST_AGENTS and not harness.trust(canon, path) else 0.0
-    else:
-        wait = max(0.0, float(timeout))
-    step = TRUST_POLL if poll is None else max(0.01, float(poll))
+    wait = TRUST_WAIT if canon in _TRUST_AGENTS and not harness.trust(canon, path) else 0.0
+    step = max(0.01, float(TRUST_POLL))
     deadline = time.monotonic() + wait
     while True:
         try:
@@ -1206,7 +1201,7 @@ def _wait_trust_prompt(handle, agent, path, *, timeout=None, poll=None):
 def surface_trust_prompt(path, agent, ask, *, session=None, name=None, wid=None):
     """Surface a post-dispatch trust prompt at once on the board (live stream + board cache) and as a notification."""
     ws_id = wid or path
-    with contextlib.suppress(Exception):
+    try:
         import greenlight  # noqa: PLC0415 - avoids circular import at module load
 
         (greenlight.STATE / "dash" / "board-agents.json").unlink(missing_ok=True)
@@ -1214,16 +1209,18 @@ def surface_trust_prompt(path, agent, ask, *, session=None, name=None, wid=None)
         ws_label = name or names.get(ws_id) or Path(path).name
         key = f"@trust:{ws_id}"
         if key not in greenlight.pinged():
-            excerpt = (ask.get("text") or "").strip()[:160]
-            detail = f" ({excerpt})" if excerpt else ""
-            text = f"{ws_label}: {agent} is waiting on a trust prompt — open its terminal to confirm or decline.{detail}"
+            text = f"{ws_label}: {agent} is waiting on a trust prompt — open its terminal to confirm or decline."
             ws_arg = [ws_id] if ws_id in names else [ws_label]
             greenlight.ping(text, key=key, ws=ws_arg, kind="trust-prompt", ask=True)
+    except Exception as e:  # noqa: BLE001 - surfacing never breaks launch()
+        diag.event("trust_surface", op="ping", **diag.failure(e))
     if session and path:
-        with contextlib.suppress(Exception):
+        try:
             import hook_relay  # noqa: PLC0415
 
             hook_relay.poke(path, session, "start")
+        except Exception as e:  # noqa: BLE001 - surfacing never breaks launch()
+            diag.event("trust_surface", op="poke", **diag.failure(e))
 
 
 def launch(path, agent, prompt, model=None, effort=None, subscription=None):

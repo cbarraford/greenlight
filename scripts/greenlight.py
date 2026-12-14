@@ -4175,7 +4175,7 @@ def _newer_patch_rows(new_rows, prev, started_ns, clock_id):
     return kept
 
 
-def keep_rows(new_rows, started_ns, clock_id, expected_backfill_revision=ANY_BACKFILL_REVISION):
+def keep_rows(new_rows, started_ns, clock_id, expected_backfill_revision=ANY_BACKFILL_REVISION, started=None):
     """Merge a `scan --workspace` result into last.json: replace (or add) those rows, keep every other row, and keep the
     file's scan_id, ts and scan_started_ns (a one-row refresh is not a full scan: adopt trusts `ts`, and ws_state's card
     writes check `scan_id`). Each merged row is also kept as a row patch, so a full scan that started before it can't
@@ -4202,7 +4202,7 @@ def keep_rows(new_rows, started_ns, clock_id, expected_backfill_revision=ANY_BAC
         patches = [pt for pt in prev.get("row_patches") or [] if isinstance(pt, dict) and pt.get("id") not in ids]
         patches += [{"id": r["id"], "path": r.get("path"), "started_ns": started_ns, "clock": clock_id, "row": r} for r in fresh]
         _write_last(prev | {"rows": rows, "row_patches": patches})
-        close_stale(rows)
+        close_stale(rows, scan_started=started, scanned_ids=ids)
     return True
 
 
@@ -4740,7 +4740,8 @@ def _save_scan(result, only, backfill_read, prune_candidates, after=None):
     rows = result["rows"]
     try:
         if only is not None:
-            if not keep_rows(rows, result["scan_started_ns"], result["scan_clock_id"], expected_backfill_revision=backfill_read):
+            if not keep_rows(rows, result["scan_started_ns"], result["scan_clock_id"],
+                             expected_backfill_revision=backfill_read, started=result.get("started")):
                 return "full"
         elif not keep(result, expected_backfill_revision=backfill_read):
             return json.loads((STATE / "last.json").read_text())
@@ -4902,7 +4903,7 @@ def keep(result, expected_backfill_revision=ANY_BACKFILL_REVISION):
         for row in result["rows"]:
             row["_scan_id"] = scan_id
         _write_last(result)
-        close_stale(result["rows"])
+        close_stale(result["rows"], scan_started=result.get("started"))
     return True
 
 
@@ -5283,15 +5284,24 @@ def close_moot_stuck(key, rec, row):
     resolve(key, why)
 
 
-def close_stale(rows):
-    """Questions about a workspace close once it's gone or no longer waiting on me (an agent-stuck one: stuck_moot). Called by
-    keep()/keep_rows() under ws_state.lock()."""
-    open_pings = pinged()
-    if not open_pings:
+def _close_stale_trust(key, open_pings, by_key, stuck_ids, stuck_ws, scan_started, scanned_ids):
+    """Resolve a @trust:<id> ping only when a scan started after it shows the workspace gone or no longer on a trust prompt."""
+    target_id = key.removeprefix("@trust:")
+    if scanned_ids is not None and target_id not in scanned_ids:
         return
-    by_key = {r["name"]: r for r in rows} | {r["id"]: r for r in rows}
-    ws_prefixes = ("@stuck:", "@drift:", "@rereview:", "@watchdog:", "@trust:")
-    undo_ws, stuck_ws, stuck_ids, group_ws, asked = {}, {}, {}, {}, {}
+    ping_ts = open_pings.get(key)
+    if scan_started is not None and isinstance(ping_ts, (int, float)) and ping_ts >= scan_started:
+        return
+    names = [target_id, *(stuck_ids.get(key) or stuck_ws.get(key, []))]
+    r = next((by_key[n] for n in names if n in by_key), None)
+    if r is None:
+        resolve(key, "workspace removed")
+    elif ((r.get("agent") or {}).get("asking") or {}).get("kind") != "trust":
+        resolve(key, "trust prompt no longer active")
+
+
+def _load_stale_ping_context(open_pings, ws_prefixes):
+    undo_ws, stuck_ws, stuck_ids, group_ws, asked, stuck_recs = {}, {}, {}, {}, {}, {}
     if any(k.startswith("@") for k in open_pings):
         for e in outbox_events():
             k = str(e.get("key", ""))
@@ -5305,21 +5315,26 @@ def close_stale(rows):
     all_decs = _mod("decisions").load() if (group_ws or need_stuck) else []
     for r in all_decs if group_ws else ():
         if r.get("key") in group_ws:
-            asked[r["key"]] = [t for t in r.get("workspaces") or [r] if t.get("workspace")]  # several: their own situations, not the shared fields
-    stuck_recs = {}
+            asked[r["key"]] = [t for t in r.get("workspaces") or [r] if t.get("workspace")]
     if need_stuck:
         stuck_ids = {r.get("key"): [t.get("worktree_id") for t in [r] + (r.get("workspaces") or []) if t.get("worktree_id")]
                      for r in all_decs if str(r.get("key", "")).startswith(ws_prefixes)}
-        stuck_recs = {r["key"]: r for r in all_decs if str(r.get("key", "")).startswith("@stuck:")}  # the latest record wins
+        stuck_recs = {r["key"]: r for r in all_decs if str(r.get("key", "")).startswith("@stuck:")}
+    return undo_ws, stuck_ws, stuck_ids, group_ws, asked, stuck_recs
+
+
+def close_stale(rows, *, scan_started=None, scanned_ids=None):
+    """Questions about a workspace close once it's gone or no longer waiting on me (an agent-stuck one: stuck_moot). Called by
+    keep()/keep_rows() under ws_state.lock()."""
+    open_pings = pinged()
+    if not open_pings:
+        return
+    by_key = {r["name"]: r for r in rows} | {r["id"]: r for r in rows}
+    ws_prefixes = ("@stuck:", "@drift:", "@rereview:", "@watchdog:", "@trust:")
+    undo_ws, stuck_ws, stuck_ids, group_ws, asked, stuck_recs = _load_stale_ping_context(open_pings, ws_prefixes)
     for key in open_pings:
         if key.startswith("@trust:"):
-            target_id = key.removeprefix("@trust:")
-            names = [target_id, *(stuck_ids.get(key) or stuck_ws.get(key, []))]
-            r = next((by_key[n] for n in names if n in by_key), None)
-            if r is None:
-                resolve(key, "workspace removed")
-            elif ((r.get("agent") or {}).get("asking") or {}).get("kind") != "trust":
-                resolve(key, "trust prompt no longer active")
+            _close_stale_trust(key, open_pings, by_key, stuck_ids, stuck_ws, scan_started, scanned_ids)
             continue
         if key.startswith(ws_prefixes):
             names = stuck_ids.get(key) or stuck_ws.get(key, [])

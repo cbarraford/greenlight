@@ -456,8 +456,9 @@ final class Core: ObservableObject {
     /// for Chief's next turn, so it doesn't ask about a merge you just did or miss one that failed (#175).
     func acted(_ who: String, _ what: String, _ code: Int32, _ out: String, tell: Bool = true) {
         let o = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any]
-        let why = o?["error"] as? String ?? (o?["ok"] as? Bool == false ? o?["status"] as? String : nil) ?? (code == 0 ? nil : "exit \(code)")
-        log(.greenlight, who, why == nil ? .action : .failed, "\(what): " + (why ?? "done"))
+        let why = o?["error"] as? String ?? (code == 0 ? nil : "exit \(code)")
+        let waiting = why == nil && o?["waiting"] as? String == "trust" ? (o?["status"] as? String ?? "sent, waiting on a trust prompt") : nil
+        log(.greenlight, who, why == nil ? .action : .failed, "\(what): " + (why ?? waiting ?? "done"))
         // risks: a Delete that only asked to confirm; paused: a new workspace's preflight asking first. Neither did anything yet.
         guard tell, o?["risks"] == nil, o?["paused"] == nil else { return }
         let mr = pucks.first { $0["name"] as? String == who || $0["path"] as? String == who }?["mr"] as? [String: Any]  // a failure names no MR
