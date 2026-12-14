@@ -642,7 +642,7 @@ body.fsrsz,body.fsrsz *{cursor:row-resize;-webkit-user-select:none;user-select:n
 /* fleet lanes (issue 616): no workspace picked, one row per workspace on one clock */
 .fsfask{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);padding:var(--sp-2) var(--sp-3);border-radius:var(--ds-radius-md);background:var(--ds-status-needs-bg);font:var(--ds-type-body-copy);color:var(--ds-fg-default);overflow-wrap:anywhere}
 .fsfask>.ic{flex-shrink:0;color:var(--ds-status-needs-solid)} .fsfask>span{flex:1 1 200px;min-width:0} .fsfask b{font-weight:600} .fsfask>.btn{flex-shrink:0}
-.fsfwait{color:var(--ds-status-needs-fg);font-variant-numeric:tabular-nums;white-space:nowrap}
+.fsfover{color:var(--ds-status-needs-fg);font-weight:600} .fsfwait{color:var(--ds-status-needs-fg);font-variant-numeric:tabular-nums;white-space:nowrap}
 .fsflink{border:0;padding:0;background:none;font:inherit;color:var(--ds-status-needs-fg);text-decoration:underline;text-underline-offset:2px;cursor:pointer;border-radius:var(--ds-radius-xs)} .fsflink:hover{color:var(--ds-fg-default)} .fsflink:focus-visible{outline:none;box-shadow:var(--ds-ring)}
 .fsnoff .fsflink{color:var(--ds-fg-default)}
 .fsfsum{margin:0;font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
@@ -3580,6 +3580,7 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
   const mac = rows.filter(r => /^Waiting for test Mac/.test(String(newest(r.acts)[0]?.summary || ""))).length, busy = all.filter(p => p.agent.state === "working").length;
   const cap = Number.isFinite(ui.snap?.max_concurrent_agents) && ui.snap.max_concurrent_agents >= 0 ? ui.snap.max_concurrent_agents : null;
   const busyText = cap != null ? `${busy} of ${fsN(cap, "agent")} working` : `${fsN(busy, "agent")} working`;
+  const busyEl = cap != null && busy > cap ? h("span", {class: "fsfover", id: "fs-fover", title: `${busy - cap} over the cap of ${cap}: a second host or a manual start runs past it`}, busyText) : busyText;  // over the cap: say so, don't just print 12 of 6
   const span = now - w0, step = [600, 1800, 3600, 7200, 10800, 21600].find(x => span / x <= 6) || 21600, ticks = [];
   for (let t = Math.ceil(w0 / step) * step; t < now - span * .06; t += step) ticks.push(t);
   const lane = r => {  // each off rides in the bar it happened in (its own span, else the stage it fell in), so a pin never lands on another bar's label
@@ -3606,7 +3607,7 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
       asks.length > 1 ? [" · ", h("button", {type: "button", id: "fsf-more", class: "fsflink", title: `Open ${asks[1].p.name}'s lanes`, onclick: () => fsSelect(asks[1].p.name)}, `+${asks.length - 1} more waiting`)] : null),
       h("button", {type: "button", id: "fsf-answer", class: "btn sm sec", onclick: () => openAnswer(ask.name)}, "Answer…")) : null,
     h("p", {class: "fsfsum", id: "fs-fsum"}, [`${asks.length} need${asks.length === 1 ? "s" : ""} you`, `${offs.length} off` + (offs.length ? ` in ${fsN(new Set(offs.map(x => x.r.p.name)).size, "workspace")}` : ""),
-      busyText, `${mac} waiting for the test Mac`, `${fsN(moves, "move")} in ${win[0]}`].join(" · ")),
+      busyEl, `${mac} waiting for the test Mac`, `${fsN(moves, "move")} in ${win[0]}`].flatMap((x, i) => i ? [" · ", x] : [x])),
     h("section", {class: "fslanes"},
       h("div", {class: "fslh"}, h("h4", {}, `${fsClock(w0)} to now`), h("span", {class: "muted"}, fsN(all.length, "workspace")),
         h("div", {class: "seg", role: "group", "aria-label": "Window"}, FS_FWIN.map(([k]) =>

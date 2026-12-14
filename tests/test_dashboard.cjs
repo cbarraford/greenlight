@@ -2058,6 +2058,13 @@ test("full send: fleet cap, longest-waiting banner + wait time, slow running ste
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
   // 1. Agent cap in summary line
   assert.match(await page.textContent("#fs-fsum"), / · 1 of 4 agents working · /, "max_concurrent_agents cap missing from summary line");
+  assert.equal(await page.locator("#fs-fover").count(), 0, "under the cap reads as over it");
+  await page.evaluate(s => { mc.update({...s, max_concurrent_agents: 0}) }, s);  // two hosts or a manual start can run past the cap: the line says so, in the needs colour
+  assert.match(await page.textContent("#fs-fsum"), / · 1 of 0 agents working · /);
+  const over = await page.$eval("#fs-fover", e => ({t: e.textContent, title: e.title, c: getComputedStyle(e).color, base: getComputedStyle(e.parentElement).color}));
+  assert.deepEqual([over.t, over.title], ["1 of 0 agents working", "1 over the cap of 0: a second host or a manual start runs past it"]);
+  assert.notEqual(over.c, over.base, "over the cap isn't styled apart from the line");
+  await page.evaluate(s => { mc.update(s) }, s);
   // 2. Longest-waiting ask leads banner (ahead of crash and shorter wait), with wait time in needs foreground
   assert.match(await page.textContent(".fsfask"), /ask-long is waiting on you: Rebase onto main\?/, "longest-waiting ask didn't lead banner");
   assert.equal(await page.textContent(".fsfask .fsfwait"), "waited 42m", "banner wait time missing");
