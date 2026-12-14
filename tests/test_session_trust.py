@@ -1111,6 +1111,7 @@ class SessionTrustTests(unittest.TestCase):
             mock.patch.object(orchestrate, "route_order", return_value=[("agy", None)]),
             mock.patch.object(orchestrate, "prompt_pick", return_value=None),
             mock.patch.object(orchestrate, "brief", return_value="review it"),
+            mock.patch.object(harness, "eligible", return_value=([("agy", None, None)], [])),
         ):
             agent, err = orchestrate.dispatch(row, card)
         self.assertEqual((agent, err), ("agy", ""))
