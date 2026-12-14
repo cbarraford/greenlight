@@ -142,8 +142,8 @@ func toollessExitTookTool(_ harness: String, _ output: String) -> Bool {
 /// holding `mark`: the quota and sign-in checks read it as they read a local run's, and it never joins a reply.
 /// `2>|`: mktemp made the file, and a login profile may set noclobber.
 func hostCLICommand(_ shell: String, mark: String) -> String {
-    #"e=$(mktemp) || exit 1; ("# + shell + #") 2>|"$e"; rc=$?; printf '\n%s\n' "# + shellQuote(mark)
-        + #"; cat "$e"; rm -f "$e"; exit "$rc""#
+    #"e=$(mktemp) || exit 1; trap 'rm -f "$e"' EXIT; ("# + shell + #") 2>|"$e"; rc=$?; printf '\n%s\n' "# + shellQuote(mark)
+        + #"; cat "$e"; exit "$rc""#
 }
 /// hostCLICommand's output split back into the CLI's stdout and stderr (all stdout when the mark never came).
 func hostCLISplit(_ output: String, mark: String) -> (out: String, err: String) {

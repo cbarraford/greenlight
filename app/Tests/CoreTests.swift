@@ -3135,12 +3135,14 @@ func runDesktopAnswerTests(check: (String, Bool) -> Void) {
         let fakeShell = dir.appendingPathComponent("loginsh")
         try "#!/bin/sh\nset -C\neval \"$2\"\n".write(to: fakeShell, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeShell.path)
+        let hostTmp = dir.appendingPathComponent("host-tmp")
+        try FileManager.default.createDirectory(at: hostTmp, withIntermediateDirectories: false)
         let savedSsh = sshOverride
         defer { sshOverride = savedSsh }
         sshOverride = { remote, _, stdin, onLine, onExit in
             let p = Process(), inPipe = Pipe(), outPipe = Pipe()
             p.executableURL = URL(fileURLWithPath: "/bin/sh"); p.arguments = ["-c", remote]
-            p.environment = ["SHELL": fakeShell.path, "PATH": dir.path + ":/usr/bin:/bin", "HOME": NSHomeDirectory()]
+            p.environment = ["SHELL": fakeShell.path, "PATH": dir.path + ":/usr/bin:/bin", "HOME": NSHomeDirectory(), "TMPDIR": hostTmp.path]
             p.standardInput = inPipe; p.standardOutput = outPipe; p.standardError = FileHandle.nullDevice
             guard (try? p.run()) != nil else { onExit(-1); return p }
             inPipe.fileHandleForWriting.write(Data(stdin.utf8)); try? inPipe.fileHandleForWriting.close()
@@ -3163,6 +3165,17 @@ func runDesktopAnswerTests(check: (String, Bool) -> Void) {
         check("a dev copy's host CLI run keeps stderr out of the reply and hands it to the sign-in check",
               ok.code == 0 && statusReply(toollessReply("codex", ok.out)) == "Codex" && ok.err.contains("Reading prompt")
               && hostSignedOut.code == 1 && hostSignedOut.out.isEmpty && isAuthErrorText(toollessFailureText("codex", out: hostSignedOut.out, err: hostSignedOut.err)))
+        let hostQuotaFail = try hostRun("echo 'HTTP 429 Too Many Requests' >&2; exit 1")
+        let hostQuotaErr0 = try hostRun("echo 'HTTP 429 Too Many Requests' >&2")
+        let hostQuotaOut0 = try hostRun("echo 'Reading prompt from stdin...' >&2; echo 'HTTP 429 Too Many Requests'")
+        let hostTmpClean = (try? FileManager.default.contentsOfDirectory(atPath: hostTmp.path))?.isEmpty == true
+        check("a dev copy's host CLI run surfaces failed and exit-0 quota lines and cleans its temp files",
+              hostQuotaFail.code == 1 && hostQuotaFail.out.isEmpty && isLimitErrorText(toollessFailureText("codex", out: hostQuotaFail.out, err: hostQuotaFail.err))
+              && hostQuotaErr0.code == 0 && hostQuotaErr0.out.isEmpty && !toollessExitTookTool("codex", hostQuotaErr0.out)
+              && isLimitErrorText(toollessFailureText("codex", out: hostQuotaErr0.out, err: hostQuotaErr0.err))
+              && hostQuotaOut0.code == 0 && toollessReply("codex", hostQuotaOut0.out).isEmpty && !toollessExitTookTool("codex", hostQuotaOut0.out)
+              && isLimitErrorText(toollessFailureText("codex", out: hostQuotaOut0.out, err: hostQuotaOut0.err))
+              && hostTmpClean)
         try install("codex", codexSays(#""{\"line\":\"Codex\"}""#))
         try install("codex", codexSays(#""palette""#))
         try install("agy", #"echo '{"event":"result","result":{"status":"ERROR","error":"Individual quota reached"}}'"#)
