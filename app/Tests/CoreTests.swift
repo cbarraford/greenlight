@@ -3454,17 +3454,18 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
             .filter { $0["kind"] as? String == "notify" }.map { $0["why"] as? String ?? "" }
     }
     func diagCount() -> Int { Diag.q.sync {}; return ((try? String(contentsOf: Diag.url, encoding: .utf8)) ?? "").split(separator: "\n").count }
-    let c = Core(session: 0), side = Core(session: -9021), fresh = Core(session: -9022)
-    let grace = Core.outboxGrace
+    let c = Core(session: 0), side = Core(session: -9021), fresh = Core(session: -9022), lone = Core(session: -9023)
+    let grace = Core.outboxGrace, giveUp = Core.outboxGiveUp, outboxNow = Core.outboxNow
+    var tnow = Date()
     defer {
         for k in keys { ud.removeObject(forKey: k) }
-        for x in [c, side, fresh] { x.questions = [] }
-        ud.removeObject(forKey: "quiet"); Core.outboxGrace = grace
+        for x in [c, side, fresh, lone] { x.questions = [] }
+        ud.removeObject(forKey: "quiet"); Core.outboxGrace = grace; Core.outboxGiveUp = giveUp; Core.outboxNow = outboxNow
     }
-    Core.outboxGrace = 0
+    Core.outboxGrace = 0; Core.outboxNow = { tnow }
     ud.set(false, forKey: "quiet")
     var clock = at(4)
-    for x in [c, side, fresh] { x.awayCalendar = cal; x.awayClock = { clock } }
+    for x in [c, side, fresh, lone] { x.awayCalendar = cal; x.awayClock = { clock } }
     c.ping("#start 0"); side.ping("#start 0")  // their outboxes caught up (fresh's hasn't: a restart)
     c.awayStartMinutes = 1500  // a bad value clamps
     check("away: Settings values persist (clamped) and reach the config notify reads",
@@ -3510,7 +3511,7 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     clock = at(8)
     let n = c.flushAwayHeld()
     check("away: at 08:00 several held questions become one round-up that opens the Decision Queue: \(n)",
-          n == 2 && (c.lastBanner?["openQueue"] as? Bool) == true && c.lastBanner?["bannerID"] as? String == "away-summary:0"
+          n == 2 && (c.lastBanner?["openQueue"] as? Bool) == true && (c.lastBanner?["bannerID"] as? String)?.hasPrefix("away-summary:0:") == true
           && (c.lastBanner?["text"] as? String)?.contains("ws-b: review?") == true && c.waiting.filter { ["ws-b", "ws-c"].contains($0.key) }.count == 2)
 
     // A terminal alert held overnight keeps its own banner and its pane, beside a question in the same flush
@@ -3527,8 +3528,8 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     side.ping(#"{"text": "ws-s1: one?\nOptions: ok | no", "key": "ws-s1", "ping_kind": "goal"}"#)
     side.ping(#"{"text": "ws-s2: two?\nOptions: ok | no", "key": "ws-s2", "ping_kind": "goal"}"#)
     clock = at(8)
-    check("away: a second window's round-up has its own id and doesn't open the main window's queue",
-          side.flushAwayHeld() == 2 && side.lastBanner?["bannerID"] as? String == "away-summary:-9021" && side.lastBanner?["openQueue"] == nil)
+    check("away: a second window's round-up has its own id (each round-up does: two hosts' don't replace each other) and doesn't open the main window's queue",
+          side.flushAwayHeld() == 2 && (side.lastBanner?["bannerID"] as? String)?.hasPrefix("away-summary:-9021:") == true && side.lastBanner?["openQueue"] == nil)
 
     // A chat turn's held banner comes back as it was: its "Done:" body, freeform, its question
     clock = at(4); c.lastBanner = nil
@@ -3581,21 +3582,30 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     // A wake restarts the wait; a tail that exits waits for its next #start; each host's outbox is its own
     clock = at(4); c.lastBanner = nil
     c.ping(#"{"text": "ws-w: woke?\nOptions: ok | no", "key": "ws-w", "ping_kind": "goal"}"#)
-    clock = at(9); Core.outboxGrace = 0.5
-    Thread.sleep(forTimeInterval: 0.6)  // its outbox started longer ago than the grace: only the wake makes it wait
+    clock = at(9); Core.outboxGrace = 60; tnow += 120  // its outbox started long ago: only the wake makes it wait
     c.outboxWoke()
     check("away: right after a wake held pings wait", c.flushAwayHeld() == 0 && c.lastBanner == nil)
-    Thread.sleep(forTimeInterval: 0.6)
+    tnow += 61
     check("away: then show", c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-w: woke?")
     Core.outboxGrace = 0
+    clock = at(4)
+    c.ping(#"{"text": "ws-x2: dropped?\nOptions: ok | no", "key": "ws-x2", "ping_kind": "goal"}"#)
+    clock = at(9); c.outboxExited(host)
+    check("away: a tail that exited holds its pings back until it starts again", c.flushAwayHeld() == 0)
+    c.ping("#start 0")
+    check("away: and its #start lets them go", c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-x2: dropped?")
     let mac = isLocalHost(host) ? "other-host" : "local"
     var local = Question(text: "mac-ws: local?", options: ["ok"], ping: true, ts: at(4), key: "mac-ws", kind: "goal")
-    local.host = mac; local.awayHeldAt = at(4)
-    fresh.questions = [local]; fresh.lastBanner = nil
-    check("away: a held ping from the Mac's outbox waits for that outbox", fresh.flushAwayHeld() == 0)
-    fresh.ping("#start 0", from: mac)
-    check("away: and shows once the Mac's own outbox started, whatever the server's",
-          fresh.flushAwayHeld() == 1 && fresh.lastBanner?["text"] as? String == "mac-ws: local?")
+    var remote = Question(text: "srv-ws: server?", options: ["ok"], ping: true, ts: at(4), key: "srv-ws", kind: "goal")
+    local.host = mac; local.awayHeldAt = at(4); remote.host = host; remote.awayHeldAt = at(4)
+    lone.questions = [local, remote]
+    check("away: held pings wait for their own outbox", lone.flushAwayHeld() == 0)
+    lone.ping("#start 0", from: mac)
+    check("away: the Mac's outbox started, the server's not: only the Mac's ping shows",
+          lone.flushAwayHeld() == 1 && lone.lastBanner?["text"] as? String == "mac-ws: local?" && lone.questions.contains { $0.key == "srv-ws" && $0.awayHeldAt != nil })
+    tnow += Core.outboxGiveUp + 1
+    check("away: a host whose tail never starts (unreachable, or not configured any more) stops holding them back after outboxGiveUp",
+          lone.flushAwayHeld() == 1 && lone.lastBanner?["text"] as? String == "srv-ws: server?")
 
     // Quiet: held items wait while it's on, and show when it's off
     clock = at(4); c.lastBanner = nil
@@ -3605,13 +3615,27 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     ud.set(false, forKey: "quiet")
     check("away: Quiet off: it shows", c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-q2: quiet?")
 
-    // A repeat the backend re-classified is a new question of the new kind, not a duplicate of the old
-    clock = at(4)
+    // A repeat the backend re-classified updates the held question's kind in place (no second banner); its new kind can release it
+    clock = at(4); c.lastBanner = nil
     c.ping(#"{"text": "ws-k: kind?\nOptions: ok | no", "key": "ws-k", "ping_kind": "agent-stuck"}"#)
+    let kq = c.waiting.first { $0.key == "ws-k" }?.id
     c.ping(#"{"text": "ws-k: kind?\nOptions: ok | no", "key": "ws-k", "ping_kind": "trust-prompt"}"#)
-    check("away: a repeat with a new kind replaces the old question and takes its kind",
-          c.waiting.filter { $0.key == "ws-k" }.map { $0.kind ?? "" } == ["trust-prompt"])
-    c.ping(#"{"resolve": "ws-k"}"#)
+    check("away: a re-classified repeat keeps the one held question and takes the new kind, no banner",
+          c.lastBanner == nil && c.waiting.filter { $0.key == "ws-k" }.map { "\($0.id == kq),\($0.kind ?? ""),\($0.awayHeldAt != nil)" } == ["true,trust-prompt,true"])
+    c.awayInterruptKinds = AwayHours.defaultInterruptKinds + ["trust-prompt"]
+    check("away: its new kind interrupting lets it go", c.lastBanner?["text"] as? String == "ws-k: kind?")
+    c.awayInterruptKinds = AwayHours.defaultInterruptKinds
+
+    // The cap of 50 counts held alerts only: 51 held questions don't push out the one alert
+    clock = at(4); c.lastBanner = nil
+    c.notify(title: "Agent finished", body: "only alert", subtitle: nil, reply: false, id: "term-9", pingKind: "agent-finished")
+    for k in 0...50 {
+        var q = Question(text: "cap-\(k)?", options: ["ok"], ping: false, kind: "chat"); q.host = host
+        c.questions.append(q)
+        c.notify(title: "t", body: "b\(k)", subtitle: nil, questionID: q.id, freeform: true, pingKind: "chat")
+    }
+    clock = at(8)
+    check("away: 51 held questions and one alert: the alert still shows", c.flushAwayHeld() == 52 && c.lastBanner?["text"] as? String == "only alert")
 
     // Held flags survive a restart (questions.json) and old saved questions decode without one
     let legacy = #"{"id":"11111111-2222-3333-4444-555555555556","text":"old?","options":[],"ping":true,"ts":0}"#

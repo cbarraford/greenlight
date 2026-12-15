@@ -600,10 +600,19 @@ final class Core: ObservableObject {
     var awayHoursConfig: AwayHours { AwayHours.load(from: ud) }
     private var heldBanners: [HeldBanner] = []
     /// When each host's outbox tail last started (#start), by hostNorm: held pings from it wait `outboxGrace` after that, so a
-    /// resolve sent while the Mac was off or asleep lands first. A tail that exits clears its host; a wake restarts the wait.
-    private var outboxReady = [String: Date]()
-    static var outboxGrace: TimeInterval = 30
-    func outboxWoke() { for k in outboxReady.keys { outboxReady[k] = Date() } }  // a tail that didn't notice the sleep yet: wait again
+    /// resolve sent while the Mac was off or asleep lands first. A wake restarts the wait. A host whose tail is down (or never
+    /// started: one no longer configured) stops holding them back after `outboxGiveUp`.
+    private var outboxReady = [String: Date](), outboxDown = [String: Date]()
+    private let outboxSince = Core.outboxNow()  // launch: a host that never starts a tail is given up on outboxGiveUp after it
+    static var outboxGrace: TimeInterval = 30, outboxGiveUp: TimeInterval = 300
+    static var outboxNow: () -> Date = { Date() }  // tests move it
+    func outboxWoke() { for k in outboxReady.keys { outboxReady[k] = Self.outboxNow() } }  // a tail that didn't notice the sleep yet: wait again
+    func outboxExited(_ h: String) { outboxReady[hostNorm(h)] = nil; outboxDown[hostNorm(h)] = Self.outboxNow() }
+    private func outboxCaughtUp(_ h: String) -> Bool {
+        let k = hostNorm(h), now = Self.outboxNow()
+        if let r = outboxReady[k] { return now.timeIntervalSince(r) >= Self.outboxGrace }
+        return now.timeIntervalSince(outboxDown[k] ?? outboxSince) >= Self.outboxGiveUp
+    }
     @Published var menuClick = ud.string(forKey: "menuClick") ?? "glance" { didSet { ud.set(menuClick, forKey: "menuClick") } }  // menuClickTarget: glance | window
     @Published var termOpens = ud.string(forKey: "termOpens") ?? "pipe" { didSet { ud.set(termOpens, forKey: "termOpens") } }  // the app opens to: greenlight | basement | pipe (New windows: the Pipe)
     /// The orb's ride between floors, in seconds; 0: a cut. Was the "animations" on/off.
@@ -1852,7 +1861,7 @@ final class Core: ObservableObject {
             on: h, mux: false,
             onLine: { [weak self] l in self?.ping(l, from: h) },
             onExit: { [weak self] _ in  // network drop, sleep, host reboot: reconnect
-                self?.outboxReady[hostNorm(h)] = nil
+                self?.outboxExited(h)
                 if main { self?.serverConnected = false; self?.syncConnected() }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 15) { self?.tailOutbox(on: h) }
             })
@@ -1862,7 +1871,7 @@ final class Core: ObservableObject {
     func ping(_ l: String, from h: String = host) {
         if l.hasPrefix("#start ") {
             setSeen(Int(l.dropFirst(7).trimmingCharacters(in: .whitespaces)) ?? 0, h)
-            outboxReady[hostNorm(h)] = Date()
+            outboxReady[hostNorm(h)] = Self.outboxNow()
             if sameHost(h, host) { serverConnected = true; syncConnected() }
             return
         }
@@ -1888,7 +1897,8 @@ final class Core: ObservableObject {
         let ws = (j["ws"] as? [String])?.filter { !$0.isEmpty }
         let delivery = normalizeDelivery(j["delivery"] as? String)
         let auto = j["auto"] as? [String: Any], aid = auto?["id"] as? String, chose = auto?["choice"] as? String
-        if aid == nil, questions.contains(where: { mine($0) && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key && $0.deliveryPolicy == delivery && $0.kind == pk }) {
+        if aid == nil, let i = questions.firstIndex(where: { mine($0) && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key && $0.deliveryPolicy == delivery }) {
+            if questions[i].kind != pk { questions[i].kind = pk }  // re-classified: a held one is released by its new kind (flushAwayHeld)
             logNotify(pingKind: pk, shown: false, why: bannerSuppression(pk, delivery: delivery) ?? "replaced", reply: session == 0)  // a desk/board/quiet/away repeat never had a banner to replace
             return
         }
@@ -2046,13 +2056,12 @@ final class Core: ObservableObject {
         guard !heldBanners.isEmpty || questions.contains(where: { $0.awayHeldAt != nil }) else { return 0 }  // every tick: the cheap check first
         guard !ud.bool(forKey: "quiet") else { return 0 }  // Quiet would drop them: they wait until it's off
         let now = awayClock(), cfg = awayHoursConfig
-        let caughtUp = { (h: String) in self.outboxReady[hostNorm(h)].map { Date().timeIntervalSince($0) >= Self.outboxGrace } ?? false }
         var qs = questions, due: [Question] = [], changed = false
         for i in qs.indices {
             guard let at = qs[i].awayHeldAt else { continue }
             let q = qs[i], pk = q.kind ?? Self.normalizePingKind(nil, key: q.key)
             if q.answer == nil && q.deliveryPolicy == "banner" {
-                guard cfg.isDue(heldAt: at, pingKind: pk, at: now, calendar: awayCalendar), !q.ping || caughtUp(askedOn(q)) else { continue }
+                guard cfg.isDue(heldAt: at, pingKind: pk, at: now, calendar: awayCalendar), !q.ping || outboxCaughtUp(askedOn(q)) else { continue }
                 due.append(q)
             }
             qs[i].awayHeldAt = nil; changed = true
@@ -2078,7 +2087,7 @@ final class Core: ObservableObject {
             let lines = due.prefix(2).map { $0.text.split(whereSeparator: \.isNewline).first.map { String($0.prefix(90)) } ?? "" }
             let more = due.count > 2 ? "\n+\(due.count - 2) more in the Decision Queue." : ""
             notify(title: "\(name): \(due.count) questions waited while you were away", body: lines.joined(separator: "\n") + more, subtitle: nil,
-                   reply: false, id: "away-summary:\(session)", pingKind: "away-summary", ts: due.map(\.ts).min() ?? now,
+                   reply: false, id: "away-summary:\(session):\(UUID().uuidString)", pingKind: "away-summary", ts: due.map(\.ts).min() ?? now,
                    openQueue: session == 0, bypassAway: true)  // only the main window's: a second window's click goes where its banners always have
         }
         for b in alerts.suffix(3) { post(b) }  // a terminal alert keeps its own banner, so a click still opens its pane
