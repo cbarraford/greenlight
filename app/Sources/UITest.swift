@@ -763,7 +763,7 @@ final class UITestServer {
                 }
                 let flushed = app.greenlight.flushAwayHeld()
                 app.tick()
-                done(["ok": true, "away": app.greenlight.isAwayNow, "enabled": app.greenlight.awayHoursEnabled,
+                done(["ok": true, "away": app.greenlight.awayHoursConfig.isAway(at: app.greenlight.awayClock(), calendar: app.greenlight.awayCalendar), "enabled": app.greenlight.awayHoursEnabled,
                       "start": app.greenlight.awayStartMinutes, "end": app.greenlight.awayEndMinutes,
                       "interrupt": app.greenlight.awayInterruptKinds, "flushed": flushed,
                       "lastBanner": app.greenlight.lastBanner ?? NSNull()])

@@ -3447,12 +3447,25 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
           && AwayHours.normalizeKinds(["CI-Outage", "ci-outage", "", "two words"]) == ["ci-outage"])
 
     // Settings bind through Core to the same defaults notify reads
-    let c = Core(session: -9020)
-    defer { for k in keys { ud.removeObject(forKey: k) }; c.questions = []; ud.removeObject(forKey: "quiet") }
+    func diagNotify(since n: Int) -> [String] {
+        Diag.q.sync {}
+        let raw = (try? String(contentsOf: Diag.url, encoding: .utf8)) ?? ""
+        return raw.split(separator: "\n").dropFirst(n).compactMap { (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any] }
+            .filter { $0["kind"] as? String == "notify" }.map { $0["why"] as? String ?? "" }
+    }
+    func diagCount() -> Int { Diag.q.sync {}; return ((try? String(contentsOf: Diag.url, encoding: .utf8)) ?? "").split(separator: "\n").count }
+    let c = Core(session: 0), side = Core(session: -9021), fresh = Core(session: -9022)
+    let grace = Core.outboxGrace
+    defer {
+        for k in keys { ud.removeObject(forKey: k) }
+        for x in [c, side, fresh] { x.questions = [] }
+        ud.removeObject(forKey: "quiet"); Core.outboxGrace = grace
+    }
+    Core.outboxGrace = 0
     ud.set(false, forKey: "quiet")
-    c.awayCalendar = cal
     var clock = at(4)
-    c.awayClock = { clock }
+    for x in [c, side, fresh] { x.awayCalendar = cal; x.awayClock = { clock } }
+    c.ping("#start 0"); side.ping("#start 0")  // their outboxes caught up (fresh's hasn't: a restart)
     c.awayStartMinutes = 1500  // a bad value clamps
     check("away: Settings values persist (clamped) and reach the config notify reads",
           c.awayStartMinutes == 60 && ud.integer(forKey: AwayHours.startKey) == 60 && AwayHours.load(from: ud).startMinutes == 60)
@@ -3463,48 +3476,107 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
 
     // A ping at 04:00 makes no banner, logs why: away, and waits in the queue; an always-interrupt kind still banners
     c.questions = []; c.unread = 0; c.lastBanner = nil
+    var mark = diagCount()
     c.ping(#"{"text": "ws-a: merge held?\nOptions: merge | hold", "key": "ws-a", "ws": ["ws-a"], "ping_kind": "merge-held"}"#)
-    check("away: a ping at 04:00 makes no banner but waits in the queue, marked held",
-          c.lastBanner == nil && c.waiting.count == 1 && c.waiting[0].awayHeld == true && c.unread == 1)
+    check("away: a ping at 04:00 makes no banner, logs why: away, and waits in the queue marked held",
+          c.lastBanner == nil && diagNotify(since: mark) == ["away"] && c.waiting.count == 1 && c.waiting[0].awayHeldAt == at(4) && c.unread == 1)
+    mark = diagCount()
     c.ping(#"{"text": "ws-a: merge held?\nOptions: merge | hold", "key": "ws-a", "ws": ["ws-a"], "ping_kind": "merge-held"}"#)
-    check("away: its repeat stays held, not a second question", c.lastBanner == nil && c.waiting.count == 1)
+    check("away: its repeat logs away (not replaced) and stays one question", c.lastBanner == nil && diagNotify(since: mark) == ["away"] && c.waiting.count == 1)
     c.ping(#"{"text": "CI is down on main?\nOptions: retry | wait", "key": "@ci-outage", "ping_kind": "ci-outage"}"#)
     check("away: an always-interrupt kind (CI outage) still banners at 04:00",
           c.lastBanner?["text"] as? String == "CI is down on main?" && c.lastBanner?["pingKind"] as? String == "ci-outage")
+    c.ping(#"{"resolve": "@ci-outage"}"#)
     c.lastBanner = nil
     check("away: nothing is presented while still away", c.flushAwayHeld() == 0 && c.lastBanner == nil)
-
-    // After 08:00 the one held question banners on its own, with its question id
-    clock = at(8, 30)
     let heldID = c.waiting.first { $0.key == "ws-a" }?.id
-    check("away: after 08:00 the one held ping is shown as its own banner",
+    if let heldID { c.recordPingOpen(id: heldID, via: "queue", now: at(5)) }  // a background queue's selection opens it
+
+    // After 08:00 the one held question banners as it was asked, once, even though the queue opened it overnight
+    clock = at(8, 30)
+    check("away: after 08:00 the one held ping is shown as its own banner (opened overnight or not)",
           c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-a: merge held?"
           && c.lastBanner?["questionID"] as? String == heldID?.uuidString && c.lastBanner?["openQueue"] == nil
-          && !c.questions.contains { $0.awayHeld == true })
+          && !c.questions.contains { $0.awayHeldAt != nil })
     c.lastBanner = nil
     check("away: presented once, not every tick", c.flushAwayHeld() == 0 && c.lastBanner == nil)
 
-    // Several held: one round-up banner that opens the Decision Queue; an answered or resolved one isn't counted
+    // Several held: one round-up that opens the main window's Decision Queue; a resolved one isn't counted
     clock = at(5)
     c.ping(#"{"text": "ws-b: review?\nOptions: ok | no", "key": "ws-b", "ping_kind": "review-verdict"}"#)
     c.ping(#"{"text": "ws-c: goal?\nOptions: ok | no", "key": "ws-c", "ping_kind": "goal"}"#)
     c.ping(#"{"text": "ws-d: cleanup?\nOptions: ok | no", "key": "ws-d", "ping_kind": "cleanup"}"#)
     c.ping(#"{"resolve": "ws-d", "why": "done"}"#)
-    c.notify(title: "Agent finished", body: "pane done", subtitle: nil, reply: false, id: "term-7", pingKind: "agent-finished")
-    check("away: a terminal banner at 05:00 is held too", c.lastBanner == nil)
     clock = at(8)
     let n = c.flushAwayHeld()
-    check("away: at 08:00 several held items become one round-up that opens the Decision Queue: \(n)",
-          n == 3 && (c.lastBanner?["openQueue"] as? Bool) == true && (c.lastBanner?["awayCount"] as? Int) == 3
-          && c.lastBanner?["bannerID"] as? String == "away-summary" && (c.lastBanner?["text"] as? String)?.contains("ws-b: review?") == true
-          && c.waiting.filter { $0.key == "ws-b" || $0.key == "ws-c" }.count == 2)
+    check("away: at 08:00 several held questions become one round-up that opens the Decision Queue: \(n)",
+          n == 2 && (c.lastBanner?["openQueue"] as? Bool) == true && c.lastBanner?["bannerID"] as? String == "away-summary:0"
+          && (c.lastBanner?["text"] as? String)?.contains("ws-b: review?") == true && c.waiting.filter { ["ws-b", "ws-c"].contains($0.key) }.count == 2)
+
+    // A terminal alert held overnight keeps its own banner and its pane; a second window's round-up doesn't open the main queue
+    clock = at(5); c.lastBanner = nil
+    c.notify(title: "Agent finished", body: "pane done", subtitle: nil, reply: false, id: "term-7", pane: ["wid": 1, "pane": 2], pingKind: "agent-finished")
+    check("away: a terminal banner at 05:00 is held too", c.lastBanner == nil)
+    clock = at(8)
+    check("away: at 08:00 the held terminal alert is its own banner, pane kept",
+          c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "pane done" && (c.lastBanner?["pane"] as? [String: Any])?["pane"] as? Int == 2)
+    clock = at(5)
+    side.ping(#"{"text": "ws-s1: one?\nOptions: ok | no", "key": "ws-s1", "ping_kind": "goal"}"#)
+    side.ping(#"{"text": "ws-s2: two?\nOptions: ok | no", "key": "ws-s2", "ping_kind": "goal"}"#)
+    clock = at(8)
+    check("away: a second window's round-up has its own id and doesn't open the main window's queue",
+          side.flushAwayHeld() == 2 && side.lastBanner?["bannerID"] as? String == "away-summary:-9021" && side.lastBanner?["openQueue"] == nil)
+
+    // A chat turn's held banner comes back as it was: its "Done:" body, freeform, its question
+    clock = at(4); c.lastBanner = nil
+    var chatQ = Question(text: "Which first?", options: ["a", "b"], ping: false, kind: "chat"); chatQ.host = host
+    c.questions.append(chatQ)
+    c.notify(title: "Done: plan the week", body: "Here is the plan. Which first?", subtitle: "3s", questionID: chatQ.id, freeform: true, pingKind: "chat")
+    clock = at(8)
+    check("away: a held chat turn is replayed with its own body and reply, not rebuilt from the question",
+          c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "Here is the plan. Which first?"
+          && c.lastBanner?["freeform"] as? Bool == true && c.lastBanner?["questionID"] as? String == chatQ.id.uuidString)
+
+    // Adding a kind to Always interrupt lets its held ones go at once
+    clock = at(4); c.lastBanner = nil
+    c.ping(#"{"text": "ws-f: stuck?\nOptions: retry | stop", "key": "ws-f", "ping_kind": "agent-stuck"}"#)
+    check("away: an agent-stuck ping at 04:00 is held", c.lastBanner == nil)
+    c.awayInterruptKinds = AwayHours.defaultInterruptKinds + ["agent-stuck"]
+    check("away: adding agent-stuck to Always interrupt shows the held one at once (still 04:00)", c.lastBanner?["text"] as? String == "ws-f: stuck?")
+    c.awayInterruptKinds = AwayHours.defaultInterruptKinds
+
+    // A Mac asleep from before 08:00 into the next window still presents what the last window held
+    c.lastBanner = nil
+    c.ping(#"{"text": "ws-g: overnight?\nOptions: ok | no", "key": "ws-g", "ping_kind": "goal"}"#)
+    clock = at(4).addingTimeInterval(24 * 3600 + 30 * 60)  // 04:30 the next day: away again
+    check("away: held at 04:00, woken at 04:30 the next day: presented, not held another day",
+          c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-g: overnight?")
+
+    // A held auto-answer notice doesn't come back over a newer banner with its id
+    clock = at(4); c.lastBanner = nil
+    c.ping(#"{"text": "ws-h: keep draft?\nOptions: keep | ready", "key": "ws-h", "ping_kind": "keep-draft", "auto": {"id": "a1", "choice": "keep"}}"#)
+    c.ping(#"{"text": "ws-h: CI down?\nOptions: retry | wait", "key": "ws-h", "ping_kind": "ci-outage"}"#)
+    check("away: an interrupting banner under the same id drops the held notice", c.lastBanner?["text"] as? String == "ws-h: CI down?")
+    clock = at(8); c.lastBanner = nil
+    check("away: so nothing replaces it at 08:00", c.flushAwayHeld() == 0 && c.lastBanner == nil)
+
+    // After a restart, a held ping waits for its outbox to catch up (a resolve sent meanwhile lands first)
+    var saved = Question(text: "ws-r: restart?", options: ["ok"], ping: true, ts: at(4), key: "ws-r", kind: "goal")
+    saved.host = host; saved.awayHeldAt = at(4)
+    fresh.questions = [saved]; clock = at(9)
+    check("away: after a restart, held pings wait for the outbox", fresh.flushAwayHeld() == 0 && fresh.lastBanner == nil)
+    fresh.ping("#start 0")
+    check("away: once the outbox caught up the held ping is rebuilt from the question",
+          fresh.flushAwayHeld() == 1 && fresh.lastBanner?["text"] as? String == "ws-r: restart?"
+          && fresh.lastBanner?["questionID"] as? String == saved.id.uuidString)
 
     // Held flags survive a restart (questions.json) and old saved questions decode without one
     let legacy = #"{"id":"11111111-2222-3333-4444-555555555556","text":"old?","options":[],"ping":true,"ts":0}"#
-    var q = Question(text: "kept?", options: [], ping: true); q.awayHeld = true
+    var q = Question(text: "kept?", options: [], ping: true); q.awayHeldAt = at(4)
     let round = (try? JSONEncoder().encode(q)).flatMap { try? JSONDecoder().decode(Question.self, from: $0) }
-    check("away: awayHeld round-trips and legacy questions decode with none",
-          round?.awayHeld == true && (try? JSONDecoder().decode(Question.self, from: Data(legacy.utf8)))?.awayHeld == nil)
+    let old = try? JSONDecoder().decode(Question.self, from: Data(legacy.utf8))
+    check("away: awayHeldAt round-trips and legacy questions decode with none",
+          round?.awayHeldAt == at(4) && old != nil && old?.text == "old?" && old?.awayHeldAt == nil)
 
     // Turned off: a ping at 04:00 banners as before
     c.awayHoursEnabled = false; clock = at(4); c.lastBanner = nil

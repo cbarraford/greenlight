@@ -113,7 +113,7 @@ struct Question: Codable, Identifiable {
     var inQueue: Bool { deliveryPolicy != "board" }
     var kind: String? = nil  // ping kind token (outbox "ping_kind", or "check-in"/"watch"/"chat" for chat questions); optional so old questions.json decodes
     var openedAt: Date? = nil  // first time the user opened this ping (banner, glance, queue, inbox, board); optional so old questions.json decodes
-    var awayHeld: Bool? = nil  // held during away hours (#643); cleared and presented once away hours end. Optional so old questions.json decodes
+    var awayHeldAt: Date? = nil  // when away hours held its banner (#643): presented once that window ends. Optional so old questions.json decodes
 }
 func normalizeDelivery(_ raw: String?) -> String {
     switch raw {
@@ -199,11 +199,22 @@ struct AwayHours: Equatable {
     }
 
     static var timeStops: [Int] { Array(stride(from: 0, to: 1440, by: 30)) }
+
+    /// True when an item held at `heldAt` should be presented at `now`: away hours are over (or off), its kind interrupts now,
+    /// or the window it was held in has ended since (a Mac asleep from 07:30 to 04:30 the next day still presents it on waking).
+    func isDue(heldAt: Date, pingKind: String, at now: Date, calendar: Calendar) -> Bool {
+        guard isAway(at: now, calendar: calendar), !interrupts(pingKind) else { return true }
+        let e = Self.clampMinutes(endMinutes)
+        guard let end = calendar.nextDate(after: heldAt, matching: DateComponents(hour: e / 60, minute: e % 60), matchingPolicy: .nextTime) else { return true }
+        return end <= now
+    }
 }
 
-/// A non-Question banner held during away hours (e.g. Basement terminal alert or auto-answered notice).
-/// Question-backed pings persist `awayHeld = true` on `Question` so they survive app restarts.
+/// A banner held during away hours, kept as notify was asked to post it so the morning shows the same title, subtitle and body.
+/// A question's also sets `Question.awayHeldAt`, which survives a restart (this list doesn't: the question's banner is rebuilt then).
 struct HeldBanner {
+    var questionID: UUID?
+    let heldAt: Date
     let title: String
     let body: String
     let subtitle: String?
