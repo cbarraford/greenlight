@@ -102,7 +102,8 @@ extension App {
             let settled = max(0, (b["settled"] as? NSNumber)?.intValue ?? 0)
             let answered = max(0, (b["answered"] as? NSNumber)?.intValue ?? 0)
             let secs = max(0.0, (b["secs"] as? NSNumber)?.doubleValue ?? 0.0)
-            greenlight.recordRound(n: n, settled: settled, answered: answered, secs: secs)
+            let slot = String((b["slot"] as? String ?? "").prefix(40))
+            greenlight.recordRound(slot: slot, n: n, settled: settled, answered: answered, secs: secs)
             pushedDecisions = ""; tick()
         }
         // An answer from a lifted workspace's page: the same as answering that question in the bell.

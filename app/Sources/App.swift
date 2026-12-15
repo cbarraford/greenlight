@@ -3323,9 +3323,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func bannerClicked(_ info: [AnyHashable: Any]) {
         greenlight.recordPingOpen(info: info, via: "banner")
         if let round = info["round"] as? [String: Any] {
-            let settled = (round["settled"] as? NSNumber)?.intValue ?? 0
             let slot = round["slot"] as? String ?? ""
-            openRound(settled: settled, slot: slot)
+            openRound(settled: greenlight.roundBannerSettled(slot: slot, settled: (round["settled"] as? NSNumber)?.intValue ?? 0), slot: slot)
             return
         }
         if let p = info["pane"] as? [String: Any], let wid = p["wid"] as? Int, let number = p["windowNumber"] as? Int, let id = p["pane"] as? Int {

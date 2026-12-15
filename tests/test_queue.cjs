@@ -590,6 +590,68 @@ test("Desk round: caps at 10 items and rolls the rest over without creeping; com
   assert.equal(done2[1].answered, 0);
 });
 
+test("Desk round: an approval that needs a provider switch drafts nothing, so Enter never denies it; an approved one counts as answered", async page => {
+  await page.evaluate(() => {
+    window.mc.update({ts: 600, scanned: 600, pucks: []});
+    window.mc.decisions({busy: false, claude: true, pings: [], approvals: [
+      {id: "a-switch", ts: 10, switchTo: "Antigravity", calls: [{tool: "Read", what: "README.md", kind: "rule"}]},
+      {id: "a-ok", ts: 20, switchTo: "", calls: [{tool: "Read", what: "CHANGELOG.md", kind: "rule"}]},
+    ]});
+    window.mc.round({settled: 0, slot: "2026-12-14 16:30"});
+  });
+  await page.waitForSelector("#dq[data-mode='round']");
+  assert.equal((await sel(page)).key, "a:a-switch");
+  assert.equal(await page.$("#dq .dqsel .dqdraft"), null, "a disabled Approve leaves no drafted answer (not Deny)");
+  assert.equal(await page.$("#dq .dqsel .dqa .btn[data-draft='true']"), null);
+  await page.keyboard.press("Enter");
+  assert.deepEqual(await posts(page, "deny"), [], "Enter does nothing without a draft");
+  await page.keyboard.press("j");
+  assert.equal((await sel(page)).key, "a:a-ok");
+  assert.equal(await page.textContent("#dq .dqsel .dqdraft"), "↵ Approve & run");
+  await page.keyboard.press("Enter");
+  assert.deepEqual((await posts(page, "approve")).map(m => m.id), ["a-ok"]);
+  await page.keyboard.press("Escape");
+  const done = await posts(page, "roundDone");
+  assert.deepEqual(done.map(d => [d.slot, d.n, d.answered]), [["2026-12-14 16:30", 2, 1]], "the approval counts as answered; roundDone names its slot");
+});
+
+test("Desk round: one opened before anything waits fills with the first items to arrive", async page => {
+  await page.evaluate(() => {
+    window.mc.update({ts: 700, scanned: 700, pucks: []});
+    window.mc.decisions({busy: false, claude: true, approvals: [], pings: []});
+    window.mc.round({settled: 1, slot: "2026-12-14 08:30"});
+  });
+  await page.waitForSelector("#dq[data-mode='round']");
+  assert.match(await page.textContent("#dq .dqzero"), /Round complete/);
+  await page.evaluate(() => window.mc.decisions({busy: false, claude: true, approvals: [], pings: [
+    {id: "late", text: "Late question?", options: ["Yes", "No"], ts: 5, ws: [], ping: true, delivery: "desk", kind: "goal"}]}));
+  assert.deepEqual((await rows(page)).map(r => r.key), ["q:late"]);
+  assert.equal(await page.$("#dq .dqroll"), null, "it's in this round, not rolled over");
+  await page.keyboard.press("Enter");
+  const done = await posts(page, "roundDone");
+  assert.deepEqual(done.map(d => [d.n, d.settled, d.answered]), [[1, 1, 1]]);
+});
+
+test("Desk round: a raised workspace with nothing to land ranks behind a waiting agent; same-named twins fill one batch slot", async page => {
+  await page.evaluate(() => {
+    const mk = (name, path, state, extra = {}) => ({name, path, project: "acme/widgets", goal: "Goal", state, why: "", progress: 0, steps: [], step_index: 0, step: "goal",
+      owner: "me", hidden: false, action: "", changed: null, agent: {state: "idle", type: "claude", last: "", since: 1700000005000, task: "", tool: "", input: ""},
+      mr: null, branch: "b", puck: null, sig: name + path, built: true, ...extra});
+    const mrMove = {mr: {iid: 5, ref: "!5", state: "opened", title: "Ship 5", target_branch: "main", updated_ts: 1}, moves: [{kind: "merge", how: "Squash", target: "main"}]};
+    window.mc.update({ts: 800, scanned: 800, pucks: [
+      mk("goal-ws", "/w/goal-ws", "raised"),
+      mk("twin", "/a/twin", "raised", mrMove), mk("twin", "/b/twin", "raised", mrMove),
+    ]});
+    window.mc.decisions({busy: false, claude: true, approvals: [], pings: [
+      {id: "p-agent", text: "Agent stuck", options: ["Retry", "Stop"], ts: 50, ws: [], ping: true, delivery: "banner", kind: "agent-stuck"}]});
+    window.mc.round({settled: 0, slot: "s", limit: 3});
+  });
+  await page.waitForSelector("#dq[data-mode='round']");
+  assert.deepEqual((await rows(page)).map(r => [r.tier, r.key]), [["merge", "m:twin"], ["agent", "q:p-agent"], ["other", "m:goal-ws"]],
+    "goal-ws (raised, no move) is not 'Blocks a merge'; the twin shows once and the batch still holds 3 items");
+  assert.match(await page.textContent("#dq .dqroll"), /1 more item rolls over/, "the second twin rolls over");
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

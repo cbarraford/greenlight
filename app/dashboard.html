@@ -6613,7 +6613,8 @@ function dqAll(){  // every item, in queue order, before skips and snoozes
   return out.filter(it => ui.dq.done[it.key] !== it.sig).sort((a, b) => tier[a.tier] - tier[b.tier] || a.ts - b.ts);
 }
 function dqCostBand(it){  // Desk round ranking: blocks a merge or an agent first, then other decisions, then FYI
-  if (it.tier === "land" || it.tier === "drift") return "merge";
+  if (it.tier === "drift") return "merge";
+  if (it.tier === "land") return it.actions.some(a => !a.keep) ? "merge" : "other";  // raised on a step with nothing to land (a goal, no MR): no merge waits on it
   if (it.tier === "agent" || it.key.startsWith("a:")) return "agent";
   if (it.tier === "info") return "info";
   if (it.kind && DQ_MERGE_KINDS.has(it.kind)) return "merge";
@@ -6621,7 +6622,7 @@ function dqCostBand(it){  // Desk round ranking: blocks a merge or an agent firs
   if (it.ws && ui.snap) {
     const p = arr(ui.snap.pucks).find(x => x.name === it.ws && (!it.path || x.path === it.path));
     if (p) {
-      if (p.state === "raised" || p.step === "merge" || p.steward_drift) return "merge";
+      if ((p.state === "raised" && arr(p.moves).length) || p.step === "merge" || p.steward_drift) return "merge";
       if (p.agent && p.agent.state === "waiting") return "agent";
     }
   }
@@ -6631,31 +6632,34 @@ function dqRanked(items){
   const band = Object.fromEntries(DQ_ROUND_TIERS.map(([k], i) => [k, i]));
   return [...items].sort((a, b) => band[dqCostBand(a)] - band[dqCostBand(b)] || a.ts - b.ts);
 }
-function dqDraftIndex(it){  // Chief's drafted answer: its suggested option when present, else its first enabled option
-  if (!it || !arr(it.actions).length) return -1;
+function dqDraftIndex(it){  // Chief's drafted answer: its suggested option, else its first option; none when that one is disabled
+  if (!it || !arr(it.actions).length) return -1;  // (an approval that needs a switch would otherwise draft its Deny)
   const sug = it.actions.findIndex(a => a.suggested && !a.disabled);
-  if (sug >= 0) return sug;
-  return it.actions.findIndex(a => !a.disabled);
+  return sug >= 0 ? sug : it.actions[0].disabled ? -1 : 0;
 }
-function dqRoundView(){
+function dqLive(){  // every item not snoozed
   const snz = dqSnoozed(), sigs = dqSnoozeSigs(), now = Date.now();
-  const ranked = dqRanked(dqAll().filter(it => !dqIsSnoozed(it, snz, sigs, now)));
+  return dqAll().filter(it => !dqIsSnoozed(it, snz, sigs, now));
+}
+const dqBatch = (ranked, limit) => [...new Set(ranked.map(it => it.key))].slice(0, limit);  // keys once: same-named twins on two hosts share one
+function dqRoundView(){
   const r = ui.dq.round;
   if (!r) return {items: [], rollover: 0};
-  if (r.batch === null && ranked.length) {
-    r.batch = ranked.slice(0, r.limit).map(it => it.key);
+  const ranked = dqRanked(dqLive());
+  if (r.batch === null && ranked.length) {  // opened before anything was waiting (the page still loading): the first ones to arrive
+    r.batch = dqBatch(ranked, r.limit);
     r.initialN = r.batch.length;
   }
-  const batchSet = new Set(r.batch || []);
-  const inBatch = ranked.filter(it => batchSet.has(it.key));
+  const batchSet = new Set(r.batch || []), seen = new Set();  // a twin of one shown rolls over
+  const inBatch = ranked.filter(it => batchSet.has(it.key) && !seen.has(it.key) && seen.add(it.key));
   const rank = k => ui.dq.skip.indexOf(k);
   const items = [...inBatch.filter(it => rank(it.key) < 0), ...inBatch.filter(it => rank(it.key) >= 0).sort((a, b) => rank(a.key) - rank(b.key))];
-  const rollover = ranked.filter(it => !batchSet.has(it.key)).length;
+  const rollover = ranked.length - inBatch.length;  // outside the batch, or a twin of one in it
   return {items, rollover};
 }
 function dqItems(){
   if (ui.dq.round) return dqRoundView().items;
-  const snz = dqSnoozed(), sigs = dqSnoozeSigs(), now = Date.now(), all = dqAll().filter(it => !dqIsSnoozed(it, snz, sigs, now));
+  const all = dqLive();
   const rank = k => ui.dq.skip.indexOf(k);
   return [...all.filter(it => rank(it.key) < 0), ...all.filter(it => rank(it.key) >= 0).sort((a, b) => rank(a.key) - rank(b.key))];  // skipped: last, in the order skipped
 }
@@ -6663,10 +6667,7 @@ function dqSnoozedCount(){
   const snz = dqSnoozed(), sigs = dqSnoozeSigs(), now = Date.now();
   return dqAll().filter(it => dqIsSnoozed(it, snz, sigs, now)).length;
 }
-function dqCount(){
-  const snz = dqSnoozed(), sigs = dqSnoozeSigs(), now = Date.now();
-  return dqAll().filter(it => it.tier !== "info" && !dqIsSnoozed(it, snz, sigs, now)).length;
-}
+const dqCount = () => dqLive().filter(it => it.tier !== "info").length;
 function dqSel(){ return ui.dq.sel }
 function dqCur(items){  // the selected item: its key, else the one now at its place (the next, after one is resolved)
   if (!items.length) return null;
@@ -6680,7 +6681,7 @@ function dqFinishRound(){
   if (!r || r.logged) return;
   r.logged = true;
   const secs = Math.max(0, Math.round((Date.now() - r.startedAt) / 100) / 10);
-  post({cmd: "roundDone", n: r.initialN, settled: r.settled, answered: r.answeredKeys.size, secs});
+  post({cmd: "roundDone", slot: r.slot, n: r.initialN, settled: r.settled, answered: r.answeredKeys.size, secs});
 }
 function dqOpen(){ if (ui.dq.open) return; hideCard(); ui.dq = {...ui.dq, open: true, round: null, armed: null, reply: false, back: document.activeElement, backName: (document.activeElement.matches(NAV) || document.activeElement === document.body) && ringNow()}; ui.dq.sel = null; ui.dq.idx = 0; render(); dqFocus() }  // backName: the ring, by name (a control inside a row goes back by element)
 function dqOpenRound(opts){
@@ -6690,15 +6691,14 @@ function dqOpenRound(opts){
   const settled = o.settled != null ? Math.max(0, num(o.settled)) : Math.max(0, num(pending && pending.settled));
   const slot = String(o.slot || (pending && pending.slot) || "");
   const limit = Math.max(1, num(o.limit) || DQ_ROUND_LIMIT);
-  const snz = dqSnoozed(), sigs = dqSnoozeSigs(), now = Date.now();
-  const ranked = dqRanked(dqAll().filter(it => !dqIsSnoozed(it, snz, sigs, now)));
-  const batch = ranked.length ? ranked.slice(0, limit).map(it => it.key) : [];
+  const ranked = dqRanked(dqLive());
+  const batch = ranked.length ? dqBatch(ranked, limit) : null;  // null: filled by the first items to arrive
   const wasOpen = ui.dq.open;
   if (!wasOpen) hideCard();
   ui.dq = {
     ...ui.dq, open: true, sel: null, idx: 0, armed: null, reply: false,
     ...(wasOpen ? {} : {back: document.activeElement, backName: (document.activeElement.matches(NAV) || document.activeElement === document.body) && ringNow()}),
-    round: {settled, slot, startedAt: Date.now(), limit, batch, initialN: batch.length, answeredKeys: new Set(), logged: false},
+    round: {settled, slot, startedAt: Date.now(), limit, batch, initialN: batch ? batch.length : 0, answeredKeys: new Set(), logged: false},
   };
   render(); dqFocus();
 }
@@ -6740,6 +6740,7 @@ function dqPick(i){
   if (a.danger && !(armed && armed.key === it.key && armed.i === i)) {  // the first press only arms it
     clearTimeout(ui.dq.armT); ui.dq.armed = {key: it.key, i}; ui.dq.armT = setTimeout(dqDisarm, DQ_ARM); syncQueue(); dqFocus(); return;
   }
+  if (ui.dq.round && a.keep && it.key.startsWith("a:")) ui.dq.round.answeredKeys.add(it.key);  // an approval stays until Chief's turn takes it, but it's answered
   a.run(); if (!a.keep) dqResolve(it); else dqDisarm();
 }
 function dqSkip(){ const it = dqCur(dqItems()); if (!it) return; ui.dq.skip = [...ui.dq.skip.filter(k => k !== it.key), it.key]; ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; syncQueue(); dqFocus() }

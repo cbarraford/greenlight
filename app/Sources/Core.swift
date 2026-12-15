@@ -78,6 +78,7 @@ final class Core: ObservableObject {
         }
         both(\.model, \.$model); both(\.effort, \.$effort); both(\.modelFallbacks, \.$modelFallbacks); both(\.name, \.$name); both(\.verbose, \.$verbose)
         both(\.liveLine, \.$liveLine); both(\.vim, \.$vim); both(\.vimStart, \.$vimStart); both(\.look, \.$look); both(\.sent, \.$sent)
+        both(\.bannerBudget, \.$bannerBudget); both(\.alwaysInterrupt, \.$alwaysInterrupt); both(\.roundTimes, \.$roundTimes)  // a second Center's banners spend the same budget
         hostMetrics = m.hostMetrics
         $settingsOpen.filter { $0 }.sink { [weak self, weak m] _ in m?.settingsOpen = true; DispatchQueue.main.async { self?.settingsOpen = false } }.store(in: &subs)
     }
@@ -908,7 +909,7 @@ final class Core: ObservableObject {
              "calls": m.approvals.map { ["tool": $0.tool, "what": String($0.what.prefix(4000)), "kind": $0.kind ?? "rule", "always": $0.always ?? []] }]
         }
         var out: [String: Any] = ["pings": pings, "approvals": approvals, "busy": run != nil || clearing != 0, "claude": isClaude]
-        if let pr = pendingRound { out["round"] = ["slot": pr.slot, "n": pr.n, "settled": pr.settled] }
+        if let pr = pendingRound { out["round"] = ["slot": pr.slot, "settled": pr.settled] }
         return out
     }
     var decisionsKey: String {
@@ -1875,7 +1876,8 @@ final class Core: ObservableObject {
         }
         questions.append(q)
         if !popoverShown() && fresh && q.inQueue { unread += 1; missed += 1 }
-        notify(title: name, body: text, subtitle: nil, reply: true, id: nid, questionID: q.id, delivery: q.deliveryPolicy, pingKind: pk, ts: q.ts)
+        let exempt = (j["kind"] as? String).map { alwaysInterruptSet.contains(Self.normalizePingKind($0)) } == true  // a custom kind's ping_kind is "custom"
+        notify(title: name, body: text, subtitle: nil, reply: true, id: nid, questionID: q.id, delivery: q.deliveryPolicy, pingKind: pk, ts: q.ts, budget: !exempt)
     }
 
     static let notifyWhyTokens: Set<String> = ["shown", "quiet", "policy_desk", "policy_board", "replaced", "away", "budget"]
@@ -1981,7 +1983,6 @@ final class Core: ObservableObject {
         let slot: String
         let n: Int
         let settled: Int
-        let firedAt: Date
     }
 
     // --uitest starts with no rounds and no budget unless a test sets them: the wall clock mustn't post a round banner, or a
@@ -1989,14 +1990,14 @@ final class Core: ObservableObject {
     @Published var roundTimes: [String] = ud.stringArray(forKey: "roundTimes") ?? (uitest ? [] : Core.defaultRoundTimes) {
         didSet { ud.set(roundTimes, forKey: "roundTimes") }
     }
-    @Published var roundTimesDraft: String = (ud.stringArray(forKey: "roundTimes") ?? (uitest ? [] : Core.defaultRoundTimes)).joined(separator: ", ")
+    @Published var roundTimesDraft = ""  // the Settings field's text: syncDeskDrafts fills it when the pane appears
     @Published var bannerBudget: Int = (ud.object(forKey: "bannerBudget") as? Int) ?? (uitest ? -1 : Core.defaultBannerBudget) {
         didSet { ud.set(bannerBudget, forKey: "bannerBudget") }
     }
     @Published var alwaysInterrupt: [String] = ud.stringArray(forKey: "alwaysInterrupt") ?? Core.defaultAlwaysInterrupt {
         didSet { ud.set(alwaysInterrupt, forKey: "alwaysInterrupt") }
     }
-    @Published var alwaysInterruptDraft: String = (ud.stringArray(forKey: "alwaysInterrupt") ?? Core.defaultAlwaysInterrupt).joined(separator: ", ")
+    @Published var alwaysInterruptDraft = ""
     func syncDeskDrafts() {
         roundTimesDraft = roundTimes.joined(separator: ", ")
         alwaysInterruptDraft = alwaysInterrupt.joined(separator: ", ")
@@ -2019,7 +2020,23 @@ final class Core: ObservableObject {
         get { ud.string(forKey: "lastRoundSlot") ?? "" }
         set { ud.set(newValue, forKey: "lastRoundSlot") }
     }
-    var pendingRound: RoundState?
+    /// The round whose banner fired and whose queue hasn't been worked yet: kept in `ud`, so a restart (or a banner Quiet
+    /// held back) still opens "Start round" with its settled count.
+    var pendingRound: RoundState? {
+        get {
+            guard let d = ud.dictionary(forKey: "pendingRound"), let slot = d["slot"] as? String, !slot.isEmpty else { return nil }
+            return RoundState(slot: slot, n: max(0, d["n"] as? Int ?? 0), settled: max(0, d["settled"] as? Int ?? 0))
+        }
+        set {
+            if let r = newValue { ud.set(["slot": r.slot, "n": r.n, "settled": r.settled], forKey: "pendingRound") } else { ud.removeObject(forKey: "pendingRound") }
+        }
+    }
+    /// The last slot a round was logged for: a click on that slot's banner after it reopens the queue without its settled count again.
+    var lastRecordedRoundSlot: String {
+        get { ud.string(forKey: "lastRecordedRoundSlot") ?? "" }
+        set { ud.set(newValue, forKey: "lastRecordedRoundSlot") }
+    }
+    func roundBannerSettled(slot: String, settled: Int) -> Int { !slot.isEmpty && slot == lastRecordedRoundSlot ? 0 : max(0, settled) }
 
     var alwaysInterruptSet: Set<String> {
         Set(alwaysInterrupt.map { Self.normalizePingKind($0) })
@@ -2119,22 +2136,25 @@ final class Core: ObservableObject {
             }
         }
         guard let due, due.slotKey != lastRoundSlot else { return nil }
-        lastRoundSlot = due.slotKey
         let n = roundDecisionCount(now: now)
         let settled = deskSettledSinceLastRound
+        guard n > 0 || settled > 0 else { return nil }  // the slot stays open: a ping the outbox replays after launch or wake still gets this round
+        lastRoundSlot = due.slotKey
         deskSettledSinceLastRound = 0
-        guard n > 0 || settled > 0 else { return nil }
-        let state = RoundState(slot: due.slotKey, n: n, settled: settled, firedAt: now)
+        let state = RoundState(slot: due.slotKey, n: n, settled: settled)
         pendingRound = state
         let body = "Round: \(n) \(n == 1 ? "decision" : "decisions"), \(settled) settled without you"
         notify(title: name, body: body, subtitle: nil, reply: false, id: "round:\(due.slotKey)",
-               delivery: "banner", pingKind: "round", countsAgainstBudget: false,
-               roundMeta: ["slot": due.slotKey, "n": n, "settled": settled], now: now, calendar: calendar)
+               delivery: "banner", pingKind: "round", roundMeta: ["slot": due.slotKey, "settled": settled], now: now, calendar: calendar)
         return state
     }
 
-    func recordRound(n: Int, settled: Int, answered: Int, secs: Double) {
-        pendingRound = nil
+    /// slot: the round's slot ("" for one started by hand with none pending); only that slot's pending round clears.
+    func recordRound(slot: String = "", n: Int, settled: Int, answered: Int, secs: Double) {
+        if !slot.isEmpty {
+            if pendingRound?.slot == slot { pendingRound = nil }
+            lastRecordedRoundSlot = slot
+        }
         if Self.suppressNotifyDiag { return }
         let clampedSecs = (max(0.0, secs) * 10).rounded() / 10
         Diag.event("round", ["n": max(0, n), "settled": max(0, settled), "answered": max(0, answered), "secs": clampedSecs])
@@ -2144,7 +2164,7 @@ final class Core: ObservableObject {
     var lastBanner: [String: Any]?  // --uitest only: the last banner's userInfo
     func notify(title: String, body: String, subtitle: String?, reply: Bool = true, id: String? = nil, questionID: UUID? = nil, freeform: Bool = false,
                 pane: [String: Any]? = nil, delivery: String = "banner", pingKind: String = "other", suppressWhy: String? = nil, ts: Date = Date(),
-                countsAgainstBudget: Bool = true, roundMeta: [String: Any]? = nil, now: Date = Date(), calendar: Calendar = .current) {  // pane: a Basement ping's {wid, pane, ws}, so a click opens that pane, not the inbox
+                budget: Bool = false, roundMeta: [String: Any]? = nil, now: Date = Date(), calendar: Calendar = .current) {  // pane: a Basement ping's {wid, pane, ws}, so a click opens that pane, not the inbox
         if Self.suppressNotifyDiag { return }  // a dev copy or --selftest doesn't repeat Greenlight's banners or log them
         let pk = Self.normalizePingKind(pingKind)
         let canReply = reply && session == 0
@@ -2159,7 +2179,7 @@ final class Core: ObservableObject {
         }
         let bid = id ?? UUID().uuidString
         let didReplace = id.map { activeBannerIDs.contains($0) } == true
-        let budgetApplies = countsAgainstBudget && pk != "round" && pk != "expired" && !didReplace && !alwaysInterruptSet.contains(pk) && bannerBudget >= 0
+        let budgetApplies = budget && !didReplace && !alwaysInterruptSet.contains(pk) && bannerBudget >= 0  // budget: a decision ping, which waits for the next round
         if budgetApplies {
             let day = Self.localDayKey(now, calendar: calendar)
             let used = bannerBudgetUsed(on: now, calendar: calendar)

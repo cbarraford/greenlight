@@ -1349,10 +1349,12 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     let savedAlways = ud.object(forKey: "alwaysInterrupt")
     let savedSettled = ud.object(forKey: "deskSettled")
     let savedSlot = ud.object(forKey: "lastRoundSlot")
+    let savedPending = ud.object(forKey: "pendingRound"), savedRecorded = ud.object(forKey: "lastRecordedRoundSlot")
     defer {
         func restore(_ key: String, _ val: Any?) { if let val { ud.set(val, forKey: key) } else { ud.removeObject(forKey: key) } }
         restore("quiet", savedQuiet); restore("bannerBudget", savedBudget); restore("roundTimes", savedRounds)
         restore("alwaysInterrupt", savedAlways); restore("deskSettled", savedSettled); restore("lastRoundSlot", savedSlot)
+        restore("pendingRound", savedPending); restore("lastRecordedRoundSlot", savedRecorded)
         c.resetBannerBudget()
         c.questions = []; c.pucks = []; c.pendingRound = nil
     }
@@ -1382,44 +1384,50 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     let baseEv = readDiagEvents().count
 
     // An always-interrupt banner before regular banners does NOT consume a budget slot
-    c.notify(title: "Greenlight", body: "CI outage on release", subtitle: nil, reply: true, id: "ci-0", pingKind: "ci-outage", now: day1, calendar: cal)
+    c.notify(title: "Greenlight", body: "CI outage on release", subtitle: nil, reply: true, id: "ci-0", pingKind: "ci-outage", budget: true, now: day1, calendar: cal)
     let afterExempt0 = c.bannerBudgetUsed(on: day1, calendar: cal)
 
     // 1st, 2nd, 3rd non-exempt banners show and consume the 3 daily slots
     var shownBodies: [String] = []
     for i in 1...3 {
         c.lastBanner = nil
-        c.notify(title: "Greenlight", body: "watch \(i)", subtitle: nil, reply: true, id: "b-\(i)", pingKind: "watch", now: day1, calendar: cal)
+        c.notify(title: "Greenlight", body: "watch \(i)", subtitle: nil, reply: true, id: "b-\(i)", pingKind: "watch", budget: true, now: day1, calendar: cal)
         if let t = c.lastBanner?["text"] as? String { shownBodies.append(t) }
     }
     // Replacing active banner b-1 does NOT consume an extra slot or get blocked
     c.lastBanner = nil
-    c.notify(title: "Greenlight", body: "watch 1 updated", subtitle: nil, reply: true, id: "b-1", pingKind: "watch", now: day1, calendar: cal)
+    c.notify(title: "Greenlight", body: "watch 1 updated", subtitle: nil, reply: true, id: "b-1", pingKind: "watch", budget: true, now: day1, calendar: cal)
     let replacedShown = c.lastBanner?["text"] as? String == "watch 1 updated"
 
     // 4th distinct non-exempt banner is held by budget (logs shown=false, why=budget; lastBanner stays nil)
     c.lastBanner = nil
-    c.notify(title: "Greenlight", body: "watch 4 held", subtitle: nil, reply: true, id: "b-4", pingKind: "watch", now: day1, calendar: cal)
+    c.notify(title: "Greenlight", body: "watch 4 held", subtitle: nil, reply: true, id: "b-4", pingKind: "watch", budget: true, now: day1, calendar: cal)
     let fourthHeld = c.lastBanner == nil
 
     // Always-interrupt kind still banners even after budget is exhausted
     c.lastBanner = nil
-    c.notify(title: "Greenlight", body: "Forge down", subtitle: nil, reply: true, id: "forge-1", pingKind: "forge-outage", now: day1, calendar: cal)
+    c.notify(title: "Greenlight", body: "Forge down", subtitle: nil, reply: true, id: "forge-1", pingKind: "forge-outage", budget: true, now: day1, calendar: cal)
     let exemptAfterFull = c.lastBanner?["text"] as? String == "Forge down"
+
+    // A notice that isn't a decision ping (an agent finished, a Chief reply) never waits for a round: it shows past the budget and spends none
+    c.lastBanner = nil
+    c.notify(title: "Greenlight", body: "agent finished", subtitle: nil, reply: false, pingKind: "agent-finished", now: day1, calendar: cal)
+    let noticeShown = c.lastBanner?["text"] as? String == "agent finished" && c.bannerBudgetUsed(on: day1, calendar: cal) == 3
 
     // Next calendar day resets the budget: non-exempt banner shows again
     c.lastBanner = nil
-    c.notify(title: "Greenlight", body: "day 2 watch", subtitle: nil, reply: true, id: "b-day2", pingKind: "watch", now: day2, calendar: cal)
+    c.notify(title: "Greenlight", body: "day 2 watch", subtitle: nil, reply: true, id: "b-day2", pingKind: "watch", budget: true, now: day2, calendar: cal)
     let nextDayShown = c.lastBanner?["text"] as? String == "day 2 watch" && c.bannerBudgetUsed(on: day2, calendar: cal) == 1
 
     let budgetEvs = Array(readDiagEvents().dropFirst(baseEv)).filter { $0["kind"] as? String == "notify" }
     check("desk budget: holds 4th banner (why=budget), exempts always-interrupt, allows active replacement, resets next day",
           afterExempt0 == 0
           && shownBodies == ["watch 1", "watch 2", "watch 3"]
-          && replacedShown && fourthHeld && exemptAfterFull && nextDayShown
-          && budgetEvs.count == 8
+          && replacedShown && fourthHeld && exemptAfterFull && nextDayShown && noticeShown
+          && budgetEvs.count == 9
           && budgetEvs[5]["shown"] as? Bool == false && budgetEvs[5]["why"] as? String == "budget"
-          && budgetEvs[6]["shown"] as? Bool == true && budgetEvs[6]["why"] as? String == "shown")
+          && budgetEvs[6]["shown"] as? Bool == true && budgetEvs[6]["why"] as? String == "shown"
+          && budgetEvs[7]["ping_kind"] as? String == "agent-finished" && budgetEvs[7]["shown"] as? Bool == true)
 
     // Also test through real Core.ping(): 4th banner ping stays in waiting/decisions for the next round
     c.resetBannerBudget(); c.questions = []; c.lastBanner = nil
@@ -1429,6 +1437,12 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     }
     check("desk budget: 4th banner ping via Core.ping() suppresses banner but stays queued for the next round",
           c.lastBanner == nil && c.waiting.count == 4 && c.waiting.last?.text == "ws-4: watch?")
+    // A custom kind in Always interrupt matches the outbox's raw `kind` (its ping_kind is only "custom")
+    c.alwaysInterrupt = ["release-window"]; c.lastBanner = nil
+    c.ping(#"{"text": "ws-5: release window?\nOptions: Open | Wait", "key": "ws-5", "ping_kind": "custom", "kind": "release-window", "delivery": "banner"}"#)
+    let customExempt = (c.lastBanner?["text"] as? String)?.hasPrefix("ws-5") == true
+    c.alwaysInterrupt = Core.defaultAlwaysInterrupt
+    check("desk budget: a custom always-interrupt kind banners past the budget", customExempt)
 
     // 3. Between rounds: desk items collect quietly; resolved items increment deskSettledSinceLastRound (board does not)
     c.resetBannerBudget(); c.questions = []; c.pucks = []; c.lastBanner = nil; c.deskSettledSinceLastRound = 0; c.lastRoundSlot = ""
@@ -1467,6 +1481,13 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     c.questions = []; c.pucks = []; c.lastBanner = nil
     let emptyRound = c.checkRound(now: utc(2026, 12, 14, 12, 30), calendar: cal)
     check("desk round: silent when 0 decisions and 0 settled", emptyRound == nil && c.lastBanner == nil)
+    // ...and that slot stays open: a ping replayed a few minutes later (launch, wake) still gets the 12:30 round
+    c.ping(#"{"text": "ws-late: late?\nOptions: Yes | No", "key": "ws-late", "ping_kind": "watch", "delivery": "desk"}"#)
+    let lateRound = c.checkRound(now: utc(2026, 12, 14, 12, 40), calendar: cal)
+    let persisted = Core(session: 9).pendingRound  // kept in ud: a restart still has it
+    check("desk round: an empty slot stays open for a ping that arrives inside its window; the pending round survives a restart",
+          lateRound?.slot == "2026-12-14 12:30" && lateRound?.n == 1 && persisted?.slot == "2026-12-14 12:30" && persisted?.n == 1
+          && (c.decisions["round"] as? [String: Any])?["slot"] as? String == "2026-12-14 12:30")
 
     // Midnight-crossing catch-up: 23:50 slot checked at 00:05 next day fires once
     c.roundTimes = ["23:50"]; c.lastRoundSlot = ""; c.deskSettledSinceLastRound = 1
@@ -1476,12 +1497,24 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
 
     // 5. recordRound logs `round {n, settled, answered, secs}` and clears pendingRound
     let beforeRec = readDiagEvents().count
-    c.recordRound(n: 5, settled: 2, answered: 4, secs: 37.46)
+    c.recordRound(slot: "2026-12-14 12:30", n: 1, settled: 0, answered: 1, secs: 3)  // an older round finishing late
+    let keptNewer = c.pendingRound?.slot == "2026-12-14 23:50"
+    c.recordRound(slot: "2026-12-14 23:50", n: 5, settled: 2, answered: 4, secs: 37.46)
     let roundEvs = Array(readDiagEvents().dropFirst(beforeRec)).filter { $0["kind"] as? String == "round" }
     check("desk diag: recordRound logs round {n, settled, answered, secs} and clears pendingRound",
-          c.pendingRound == nil && roundEvs.count == 1
-          && roundEvs[0]["n"] as? Int == 5 && roundEvs[0]["settled"] as? Int == 2
-          && roundEvs[0]["answered"] as? Int == 4 && roundEvs[0]["secs"] as? Double == 37.5)
+          keptNewer && c.pendingRound == nil && roundEvs.count == 2
+          && roundEvs[1]["n"] as? Int == 5 && roundEvs[1]["settled"] as? Int == 2
+          && roundEvs[1]["answered"] as? Int == 4 && roundEvs[1]["secs"] as? Double == 37.5)
+    check("desk round: a banner clicked after its round was logged reopens without counting settled again",
+          c.roundBannerSettled(slot: "2026-12-14 23:50", settled: 2) == 0 && c.roundBannerSettled(slot: "2026-12-15 08:30", settled: 2) == 2)
+
+    // A second Center's chat follows the main one's budget and exempt list
+    let second = Core(session: 9)
+    second.follow(c)
+    c.bannerBudget = 0; c.alwaysInterrupt = ["ci-outage"]
+    check("desk settings: a second Center follows the banner budget and always-interrupt list",
+          second.bannerBudget == 0 && second.alwaysInterrupt == ["ci-outage"])
+    c.bannerBudget = Core.defaultBannerBudget; c.alwaysInterrupt = Core.defaultAlwaysInterrupt
 
     // 6. Settings search matches Desk / rounds / budget
     check("desk settings: search for desk, rounds, and budget finds Autonomy",
