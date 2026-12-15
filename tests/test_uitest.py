@@ -2182,7 +2182,8 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
 
 
 def verify_away_settings(ui: uitest.UITestSession, shot_dir: Path) -> None:
-    """Settings › Autonomy › Away hours, by real clicks: its last switch (Agent stuck) joins the always-interrupt list and leaves it."""
+    """Settings › Autonomy › Away hours, by real clicks: its last switch (Agent stuck) joins the always-interrupt list and leaves it.
+    The clicks start with the form at its top, the switch below the fold: SettingsSwitch has to scroll it into the clip first."""
     def fit(why, predicate):
         deadline = time.monotonic() + 15
         while True:
@@ -2200,6 +2201,7 @@ def verify_away_settings(ui: uitest.UITestSession, shot_dir: Path) -> None:
     shot = shot_dir / "settings-away-hours.png"
     assert ui.screenshot(shot, window="settings")["ok"]
     assert_png(shot)
+    assert ui.action("scroll", window="settings", height=0)["ok"]
     press(ui, "click:SettingsSwitch~-1@settings")  # the last switch: Agent stuck
     fit("Agent stuck always interrupts", lambda s: "agent-stuck" in s["awayKinds"])
     press(ui, "click:SettingsSwitch~-1@settings")

@@ -1352,19 +1352,29 @@ extension UITestServer {
     }
 
     /// "SettingsSwitch~n": the n-th switch in the Settings form in reading order (negative from the end), scrolled into view
-    /// first. Switches aren't key views (SettingsForm~n) unless keyboard navigation is on.
+    /// first. Switches aren't key views (SettingsForm~n) unless keyboard navigation is on. No frame when it's still outside the
+    /// form's visible clip: a click there would hit nothing. The form's clip view is scrolled here, in the same turn as the click:
+    /// SwiftUI puts back its own offset on a re-render (the `scroll` action's doesn't last), and `scrollToVisible` on a switch
+    /// sent the form to its top, the switch far below the window.
     private static func settingsSwitch(_ win: NSWindow, _ n: Int?) -> NSRect? {
         func switches(_ v: NSView) -> [NSView] { (v is NSSwitch && !v.isHiddenOrHasHiddenAncestor ? [v] : []) + v.subviews.flatMap(switches) }
-        guard let n, let root = win.contentView, let form = settingsScrolls(root).dropFirst().last?.documentView else { return nil }
+        guard let n, let root = win.contentView, let scroll = settingsScrolls(root).dropFirst().last, let form = scroll.documentView else { return nil }
+        root.layoutSubtreeIfNeeded()  // a pending re-render leaves the switches' frames stale until then
         let all = switches(form).sorted {
             let a = $0.convert($0.bounds, to: nil), b = $1.convert($1.bounds, to: nil)
             return abs(a.midY - b.midY) > 2 ? a.midY > b.midY : a.minX < b.minX
         }
         let i = n < 0 ? all.count + n : n
         guard all.indices.contains(i) else { return nil }
-        all[i].scrollToVisible(all[i].bounds)
-        win.contentView?.layoutSubtreeIfNeeded()
-        return all[i].convert(all[i].bounds, to: nil)
+        let clip = scroll.contentView, seen = clip.convert(clip.bounds, to: nil), at = all[i].convert(all[i].bounds, to: nil)
+        if !seen.contains(at) {  // centred in the clip, within the form's height (window points: the form's own run off from them)
+            let y = clip.bounds.minY + (seen.midY - at.midY) * (clip.isFlipped ? 1 : -1)
+            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: min(max(0, y), max(0, form.frame.height - clip.bounds.height))))
+            scroll.reflectScrolledClipView(clip)
+            root.layoutSubtreeIfNeeded()
+        }
+        let f = all[i].convert(all[i].bounds, to: nil)
+        return seen.contains(f) ? f : nil
     }
 
     /// The first view in a window whose class name contains `name`, breadth first from the frame view.
