@@ -4008,10 +4008,12 @@ def _native(r, monkeypatch):
     monkeypatch.setattr(orchestrate, "live_worktree", lambda row, *a: {"comment": row["comment"], "branch": row["branch"], "agents": []})
     monkeypatch.setattr(orchestrate, "current_mr_state", orchestrate.scanned_mr_state)
 
-    def scan(rows=CODEX_PUSH + CODEX_BOXES["empty"], created=1_700_000_000_000, agent="codex"):
+    def scan(rows=CODEX_PUSH + CODEX_BOXES["empty"], created=1_700_000_000_000, agent="codex", said=None):
         tail[:] = rows
         r["next"] = {"step": "ci_green", "owner": "agent", "action": "Fix CI", "cmd": None}
         r["agent"] = {"state": "waiting", "type": agent, "pane_key": "basement:%9", "created": created, "last": ""}
+        if said:  # a Claude session the ADE read a transcript for: done, with its reply
+            r["agent"].update(state="done", said=said, last=said)
         row = {k: v for k, v in r.items() if k != "card"}
         greenlight.agent_overlay(row, terms)
         r.clear()
@@ -4075,9 +4077,10 @@ def test_a_native_codex_prompt_keeps_its_ping(rewritten, monkeypatch):
 
 
 def test_an_older_sessions_push_question_never_hides_a_new_one(rewritten, monkeypatch):
-    """A Claude session asked to push and its pane ended; a new Codex session at the same head asks something else. Its own
-    question gets its ping, also once you answered "Leave it" on the publish question and ticked again: the saved push
-    question belongs to the session that asked it, not to whoever waits now."""
+    """A Claude session asked to push and its pane ended; a new Codex session at the same head asks something else, or
+    shows nothing that says what it waits on. Its own wait gets its ping, also once you answered "Leave it" on the publish
+    question and ticked again: a saved push question belongs to the session that asked it (one saved with no session
+    belongs to none), not to whoever waits now."""
     r, git, _ = rewritten
     scan = _native(r, monkeypatch)
     _record_launches(monkeypatch)
@@ -4089,11 +4092,13 @@ def test_an_older_sessions_push_question_never_hides_a_new_one(rewritten, monkey
     assert len(_asks()) == 1 and not _open(r["id"])  # the publish question for the first session's push ask, no other ping
     other = ["• Kept the retries as they were.", "", "  Should I keep the current retry limit?", "", "› "]
     unread = ["• Ran pytest -q", "  └ 12 passed", "", "› "]  # nothing on its screen says what it waits on
-    for rows in (other, unread):
+    # a later session; then one already running beside it (older than the record) when the record names no session
+    for rows, by, created in ((other, old, old + 30_000), (unread, old, old + 30_000), (unread, None, old - 30_000), (other, None, old - 30_000)):
+        (greenlight.STATE / "asked.json").write_text(json.dumps({r["id"]: {"q": "Should I push?", "ts": old // 1000, **({"by": by} if by else {})}}))
         greenlight.resolve(r["id"], "test")
         for f in (greenlight.STATE / "me-pings").glob("*"):
             f.unlink()
-        scan(rows, created=old + 30_000)
+        scan(rows, created=created)
         assert r["next"]["owner"] == "me" and not orchestrate._waits_on_push(r)
         _tick(r)
         assert [d["kind"] for d in _open(r["id"])] == ["agent-waiting"]
@@ -4102,3 +4107,33 @@ def test_an_older_sessions_push_question_never_hides_a_new_one(rewritten, monkey
         scan(other, created=old + 30_000)
         _tick(r)
         assert r["next"]["owner"] == "me" and [d["kind"] for d in _open(r["id"])] == ["agent-waiting"] and not _publishes(r)
+
+
+def test_a_native_push_reply_never_replaces_an_unanswered_question(rewritten, monkeypatch):
+    """An earlier session's question nobody answered stays saved under a native Codex push reply (the next worker is
+    handed it), as under a structured one."""
+    r, git, _ = rewritten
+    scan = _native(r, monkeypatch)
+    _record_launches(monkeypatch)
+    greenlight.remember_ask(r["id"], "Which retry limit should I keep, 5 or 10?", 1_600_000_000_000)
+    scan()
+    assert r["agent"]["asking"]["kind"] == "reply" and orchestrate.open_question(r) == "Which retry limit should I keep, 5 or 10?"
+    _tick(r)
+    assert orchestrate.open_question(r) and not _publishes(r)
+
+
+def test_a_stale_push_reply_over_a_picker_keeps_the_pickers_ping(rewritten, monkeypatch):
+    """A Claude reply that asked to push, and a picker on its screen now that no reader names: the picker is what it waits
+    on, so the row isn't handed back over the reply, and your "Push it" never closes the picker's ping."""
+    r, git, _ = rewritten
+    scan = _native(r, monkeypatch)
+    _record_launches(monkeypatch)
+    picker = ["● Rebased onto main.", "", "  Which retry limit?", "", "❯ 1. Five", "  2. Ten"]
+    scan(picker, agent="claude", said="Rebased onto main.\n\nShould I push?")
+    assert r["next"]["owner"] == "me" and "held_from" not in r["next"]
+    _tick(r)
+    _reply("Push it")
+    for _ in range(2):
+        scan(picker, agent="claude", said="Rebased onto main.\n\nShould I push?")
+        _tick(r)
+        assert r["next"]["owner"] == "me" and [d["kind"] for d in _open(r["id"])] == ["agent-waiting"]

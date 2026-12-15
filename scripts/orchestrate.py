@@ -3327,7 +3327,7 @@ def _own_saved_ask(r):
     """The saved question, only when this agent's session asked it: a later session (a replacement) or another one beside
     it may be waiting on something else entirely, which keeps its own ping."""
     rec, created = greenlight.asked().get(r.get("id")) or {}, (r.get("agent") or {}).get("created")
-    if not rec or greenlight._later(rec, created) or rec.get("by") not in (None, created):
+    if not rec or created is None or rec.get("by") != created:  # a question saved with no session proves no one's
         return ""
     return rec.get("q") or ""
 

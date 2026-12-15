@@ -3748,11 +3748,13 @@ def _waiting_agent(ws, state):
     return True
 
 
-def _wait_at_prompt(ws):
+def _wait_at_prompt(ws, keep=False):
+    """keep: a push ask never replaces a real question saved earlier (as _hold_reply's)."""
     ag = ws["agent"]
     ag["state"] = "waiting"
     ws["next"].update(owner="me", action=waiting_action(ag, f" in {ag['terminal']}") + _diverged_note(ws))
-    remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "", **_born(ag))
+    if not keep:
+        remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "", **_born(ag))
 
 
 def _interruption_action(ag, state):
@@ -3833,7 +3835,11 @@ def _wait_on_screen(ws, at_prompt):
         if at_prompt and _full_send_push_question(ws, q):
             return
         reply_asking(ag, q)  # the screen, not reply_ask, saw its reply ask: same ask, so the dashboard holds it too
-        ws["next"]["held_from"] = ws["next"].get("owner")  # the step it hands back to, as _hold_reply's
+        if at_prompt:  # its empty box shows the reply is what it waits on: the step it hands back to, as _hold_reply's
+            ws["next"]["held_from"] = ws["next"].get("owner")
+        import orchestrate  # noqa: PLC0415
+        _wait_at_prompt(ws, keep=push_only(q) and bool(orchestrate.open_question(ws)))
+        return
     _wait_at_prompt(ws)
 
 
