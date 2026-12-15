@@ -2401,6 +2401,106 @@ def test_push_approval_covers_one_commit_one_try_and_this_handoff(rewritten, gl_
     assert not fullsend.push_approval(r, head) and tick(act=False)["do"] == "skip"
 
 
+def _scan_waiting_on_push(r, monkeypatch, said="Rebased onto main and the tests pass. Should I push?"):
+    """One scan of its agent stopped on a reply asking only whether to push, at an empty input box."""
+    monkeypatch.setattr(greenlight, "screen", lambda *a: {"state": "finished", "prob": 1, "idle_prompt": True})
+    monkeypatch.setattr(greenlight, "reply_ask", lambda ag: said.rsplit(". ", 1)[-1])
+    r["next"] = {"step": "ci_green", "owner": "agent", "action": "Fix CI", "cmd": None}
+    r["agent"] = {"state": "done", "type": "codex", "terminal": "%7", "said": said, "last": said}
+    greenlight.agent_overlay(r, {})
+    return r
+
+
+def _open(key):
+    return [d for d in decisions.load() if d.get("key") == key and decisions.is_open(d)]
+
+
+def test_a_waiting_agents_push_question_goes_out_as_the_publish_question(rewritten, monkeypatch):
+    """Issue 665: rewritten head, agent waiting on you to push, row yours → the publish question, not an agent-waiting ping;
+    "Push it" on it → the push; an answer on the agent-waiting ping is never push approval."""
+    r, git, _ = rewritten
+    head, target = git("rev-parse", "HEAD"), git("rev-parse", "origin/main")
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: {"worktrees": []})
+    _scan_waiting_on_push(r, monkeypatch)
+    assert r["next"]["owner"] == "me" and r["agent"]["asking"]["kind"] == "reply"  # the gate can't push it: the user's
+    greenlight.ping("agent is waiting on you in %7: Should I push?", r["id"], [r["id"]], "agent-waiting")
+    d, = _open(r["id"])
+    assert decisions.heard(f'{decisions.REPLY["inbox"]}{d["question"]}")\nPush it')["id"] == d["id"]
+    assert not fullsend.push_approval(r, head)  # another question's "Push it" isn't the gate's yes
+    greenlight.ping("agent is waiting on you in %7: Should I push?", r["id"], [r["id"]], "agent-waiting")
+    assert _open(r["id"])
+    assert orchestrate.phase_me([r], {}) == []
+    ask, = _asks()
+    assert ask["key"] == fullsend.hold_key(r, head, "diverged") and decisions.is_open(ask)
+    assert not _open(r["id"])  # closed in its favour: one question, the one the gate reads
+    a, = orchestrate.plan([r], {}, judge=False)
+    assert a["do"] == "skip" and a["local_hold"] == ask["key"]
+    orchestrate.act_one(r, r["name"], a, {})
+    orchestrate.phase_me([r], {})
+    assert len(_asks()) == 1 and not _open(r["id"])
+    _reply("Push it")
+    assert orchestrate.phase_me([r], {}) == [] and not _open(r["id"])  # answered: no agent-waiting ping either
+    _scan_waiting_on_push(r, monkeypatch)  # the next scan hands the row back to its step
+    assert r["next"]["owner"] == "agent"
+    a, = orchestrate.plan([r], {}, judge=False)
+    assert a == {"ws": r["name"], "id": r["id"], "generation": fullsend.generation(r), "do": "dispatch",
+                 "sig": f"publish@{head}:{r['mr']['sha']}:{target}", "publish": head}
+
+
+def test_another_question_keeps_its_ping_and_a_working_agent_gets_none(rewritten, monkeypatch):
+    r, git, _ = rewritten
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: {"worktrees": []})
+    monkeypatch.setattr(orchestrate, "_me_live_ok", lambda *a: True)
+    _scan_waiting_on_push(r, monkeypatch, "Which retry limit should I keep, 5 or 10?")
+    assert r["next"]["owner"] == "me"
+    assert orchestrate.phase_me([r], {}) == [r["name"]] and not _asks()  # not about the push: its own ping
+    a, = orchestrate.plan([r], {}, judge=False)
+    orchestrate.act_one(r, r["name"], a, {})  # the publish question still goes out beside it
+    assert [d["key"] for d in _asks()] == [fullsend.hold_key(r, git("rev-parse", "HEAD"), "diverged")] and _open(r["id"])
+    r["agent"]["state"] = "working"
+    assert not orchestrate.waiting_publish(r, ws_state.load(r["card"]))
+
+
+def test_a_parked_row_still_asks_to_publish_and_push_it_launches(rewritten, monkeypatch):
+    r, git, _ = rewritten
+    head = git("rev-parse", "HEAD")
+    card = ws_state.load(r["card"])
+    card["forks"][orchestrate.sig(r)] = {"choice": orchestrate.FORK[-1], "done": True, "provider": "user", "ts": int(time.time())}
+    ws_state.save(card)
+    assert orchestrate.parked(r, {}, [])
+    r["agent"]["state"] = "working"
+    a, = orchestrate.plan([r], {}, judge=False)
+    assert not a.get("local_hold")  # a working agent's tree is its own business
+    orchestrate.act_one(r, r["name"], a, {})
+    assert not _asks()
+    r["agent"]["state"] = "done"
+    a, = orchestrate.plan([r], {}, judge=False)
+    assert a["local_hold"] == fullsend.hold_key(r, head, "diverged")
+    orchestrate.act_one(r, r["name"], a, {})
+    assert len(_asks()) == 1
+    launched = []
+    monkeypatch.setattr(orchestrate, "_launch_and_record_dispatch", lambda row, name, a, *_: launched.append(a["publish"]) or ["ok"])
+    monkeypatch.setattr(orchestrate, "_preflight_dispatch", lambda row, *a: (row, row, None))
+    monkeypatch.setattr(orchestrate, "_check_dispatch_mr_and_peers", lambda *a: ([], None))
+    _reply("Push it")
+    a, = orchestrate.plan([r], {}, judge=False)
+    assert a["publish"] == head and orchestrate.parked(r, {}, [])
+    orchestrate.act_one(r, r["name"], a, {})
+    assert launched == [head]
+
+
+def test_a_parked_row_never_publishes_without_your_yes(unpublished):
+    """Unpushed commits Full send would fast-forward on its own stay behind a parked row's question."""
+    row, launches, _, git, _ = unpublished
+    card = ws_state.load(row["card"])
+    card["forks"][orchestrate.sig(row)] = {"choice": orchestrate.FORK[-1], "done": True, "provider": "user", "ts": int(time.time())}
+    ws_state.save(card)
+    row["agent"]["state"] = "done"
+    assert orchestrate._recover_local(row, card)["publish"]
+    a, = orchestrate.plan([row], {}, judge=False)
+    assert not a.get("publish")
+
+
 def test_approved_push_runs_once_and_passes_the_real_gate(rewritten, monkeypatch):
     """Through plan and act: your yes sends one agent, the ticks right after it stay quiet, and the gate it runs goes through."""
     import audit

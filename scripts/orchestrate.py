@@ -2093,7 +2093,7 @@ def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
     if pending := next((d for d in card["dispatches"] if d.get("pending")), None):
         return _plan_pending_interrupted(r, card, pending), False, records
     waiting = generation and parked(r, {r["card"]: card}, records or [])
-    recovery = _recover_local(r, card) if generation and not waiting else None
+    recovery = (waiting_publish(r, card, dispatch=True) if waiting else _recover_local(r, card)) if generation else None
     if not waiting and (ci_act := ci_intel.gate(r, card)):
         if recovery and recovery.get("local_hold"):
             return recovery, False, records
@@ -2166,6 +2166,8 @@ def plan(rows, cards, judge=True):
             continue
         if nxt["owner"] != "agent":
             res, records = _plan_nonagent(r, card, nxt, records)
+            if res is None and generation and nxt["owner"] == "me" and _agent_waits(r):
+                res = waiting_publish(r, card)  # its question only: the push follows once the row is its step's again
             if res is not None:
                 act(**res)
         else:
@@ -2867,7 +2869,7 @@ def phase_me(rows, cards):
             (greenlight.STATE / "me-pings" / ws_state.safe(r["id"])).unlink(missing_ok=True)
             (greenlight.STATE / "me-pings" / (ws_state.safe(r["id"]) + ".generated")).unlink(missing_ok=True)
             continue
-        if me_ping_skipped(r):
+        if me_ping_skipped(r) or _publish_instead(r, cards, open_keys):
             continue
         marker, marker_file, already_sent = _me_marker(r, cards)
         generated_file = marker_file.with_name(marker_file.name + ".generated")
@@ -3249,6 +3251,53 @@ def _recover_local(r, card):
     return {"do": "skip", "why": LOCAL_HOLDS[status], "local_hold": key, "hold": {"status": status, "head": head, "tried": tried}}
 
 
+def approved_publish(r, a):
+    """A planned rebased-branch publish your own "Push it" on its question authorizes (fullsend.push_approval)."""
+    return bool(a and a.get("publish") and not a.get("fast_forward") and fullsend.push_approval(r, a["publish"]))
+
+
+def waiting_publish(r, card, dispatch=False):
+    """Issue 665: while a Full send row's agent waits (not works) on you, or its row is parked, the publish question for a
+    rewritten or unpushed branch is still asked, since the push gate reads only that one. dispatch: a parked row's plan may
+    also launch the push your "Push it" on that question approved; anything else Full send would launch by itself stays
+    behind the row's own question. Else None."""
+    if (r.get("agent") or {}).get("state") == "working" or not (a := _recover_local(r, card)):
+        return None
+    if a.get("local_hold") and a["hold"]["status"] in ("diverged", "ahead"):
+        return a
+    return a if dispatch and approved_publish(r, a) else None
+
+
+def _agent_waits(r):
+    """Its agent stopped on you: a prompt, or a reply that asks something (not one at work)."""
+    ag = r.get("agent") or {}
+    return ag.get("state") != "working" and (ag.get("state") == "waiting" or bool(ag.get("asking")))
+
+
+def _waits_on_push(r):
+    """Its agent stopped on you only to ask whether to push: the publish question asks that same thing."""
+    q = ((greenlight.asked().get(r.get("id")) or {}).get("q") or "").strip()
+    return _agent_waits(r) and bool(q) and greenlight.push_only(q)
+
+
+def _publish_instead(r, cards, open_keys):
+    """phase_me: a waiting agent's push question goes out as the publish question (the one the gate reads), and an
+    agent-waiting ping about it closes. True when the row needs no other ping this tick."""
+    if not (r.get("card") and fullsend.generation(r) and _waits_on_push(r)):
+        return False
+    card = cards.get(r["card"]) or ws_state.load(r["card"])
+    a, ag = waiting_publish(r, card), r.get("agent") or {}
+    # answered "Push it" over a reply (no live prompt): the next scan hands the row back to its step, and the push follows
+    replied = ag.get("state") == "done" or (ag.get("asking") or {}).get("kind") == "reply"
+    if not a and not (replied and approved_publish(r, _recover_local(r, card))):
+        return False
+    if a:
+        _ask_local_hold(r, a)
+    if r["id"] in open_keys:
+        greenlight.resolve(r["id"], "superseded by the publish question")
+    return True
+
+
 LOCAL_HOLDS = {"diverged": "Push the local branch? It and the PR have diverged", "ahead": "Push the commits made here? The PR doesn't have them yet", "dirty": "Commit or undo the uncommitted changes in its worktree",
                "rebase": "Finish or abort the rebase left halfway"}
 
@@ -3448,7 +3497,7 @@ def _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers):
         return [f"left {name}: the user left it"]
     if a.get("publish"):
         planned = {k: a[k] for k in ("do", "sig", "publish", "fast_forward") if k in a}
-        if _recover_local(r, card) != planned or parked(r, {key: card}, ws_state.decision_records()):
+        if _recover_local(r, card) != planned or parked(r, {key: card}, ws_state.decision_records()) and not approved_publish(r, planned):
             return [f"left {name}: local publication evidence changed"]
         field = "_publish_head" if a.get("fast_forward") else "_publish_rebase"
         r = {**as_push_turn(r, 1), field: a["publish"]}
