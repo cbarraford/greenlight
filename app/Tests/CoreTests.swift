@@ -1373,11 +1373,13 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     // An invalid time in Settings keeps the saved schedule and says why, instead of silently turning rounds off (verify send-back)
     c.roundTimes = ["08:30", "12:30"]; c.roundTimesDraft = "25:00,99:72"; c.commitRoundTimes()
     let keptBad = c.roundTimes == ["08:30", "12:30"] && (c.roundTimesError ?? "").contains("25:00, 99:72") && (c.roundTimesError ?? "").contains("Kept 08:30, 12:30")
+    c.syncDeskDrafts()  // the pane reopened: the saved times show again, not marked invalid
+    let reopenedClean = c.roundTimesDraft == "08:30, 12:30" && c.roundTimesError == nil
     c.roundTimesDraft = "9:00,\t 08:30"; c.commitRoundTimes()  // a pasted tab is a separator, not a bad time
     let fixedGood = c.roundTimes == ["08:30", "09:00"] && c.roundTimesError == nil
     c.roundTimesDraft = ""; c.commitRoundTimes()
     check("desk settings: an invalid round time keeps the schedule with a warning; a valid edit or a clear commits",
-          keptBad && fixedGood && c.roundTimes == [] && c.roundTimesError == nil)
+          keptBad && reopenedClean && fixedGood && c.roundTimes == [] && c.roundTimesError == nil)
     c.roundTimes = Core.defaultRoundTimes
 
     // 1. Parsing round times and always-interrupt lists
@@ -1389,8 +1391,8 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     // 2. Daily banner budget holds the 4th banner (why: budget), keeps item in waiting/decisions, and exempts always-interrupt kinds
     var cal = Calendar(identifier: .gregorian)
     cal.timeZone = TimeZone(secondsFromGMT: 0)!
-    func utc(_ y: Int, _ m: Int, _ d: Int, _ h: Int, _ min: Int) -> Date {
-        cal.date(from: DateComponents(year: y, month: m, day: d, hour: h, minute: min, second: 0))!
+    func utc(_ y: Int, _ m: Int, _ d: Int, _ h: Int, _ min: Int, _ sec: Int = 0) -> Date {
+        cal.date(from: DateComponents(year: y, month: m, day: d, hour: h, minute: min, second: sec))!
     }
     let day1 = utc(2026, 12, 14, 10, 0)
     let day2 = utc(2026, 12, 15, 10, 0)
@@ -1592,7 +1594,45 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     check("desk round: a launch waits for the board before announcing or emptying a slot, then catches up with every workspace",
           early == nil && untouched && stillWaiting == nil && caughtUp?.n == 3 && caughtUp?.slot == "2026-12-16 08:30"
           && (c.lastBanner?["text"] as? String) == "Round: 3 decisions, 0 settled without you" && waitedOut?.n == 3)
-    c.deskReady = true
+    // Past the wait with a host still out, an empty board isn't known empty: the slot stays open for its workspaces (review)
+    c.lastRoundSlot = ""; c.emptySlot = ""; c.pucks = []
+    let outEmpty = c.checkRound(now: utc(2026, 12, 16, 8, 50), calendar: cal)
+    let notMarked = c.emptySlot == ""
+    c.pucks = [["name": "cu-1", "state": "raised"]]; c.deskReady = true
+    let hostBack = c.checkRound(now: utc(2026, 12, 16, 8, 52), calendar: cal)
+    check("desk round: a slot checked past the wait on a missing board isn't marked empty; its workspaces get the round when the host is back",
+          outEmpty == nil && notMarked && hostBack?.n == 1 && hostBack?.slot == "2026-12-16 08:30")
+    // A launch at 08:59:58 whose inputs land after 09:00 still gets 08:30's round (the window runs from the launch)
+    c.lastRoundSlot = ""; c.pucks = []
+    let lateCore = Core(session: -9021)
+    defer { try? FileManager.default.removeItem(at: lateCore.questionsURL); try? FileManager.default.removeItem(at: lateCore.transcriptFile) }
+    lateCore.deskSince = utc(2026, 12, 16, 8, 59, 58); lateCore.pucks = [["name": "cu-1", "state": "raised"]]
+    let lateWaiting = lateCore.checkRound(now: utc(2026, 12, 16, 9, 0, 1), calendar: cal)
+    lateCore.deskReady = true
+    let launchRound = lateCore.checkRound(now: utc(2026, 12, 16, 9, 0, 3), calendar: cal)
+    lateCore.lastRoundSlot = ""
+    let afterWindow = lateCore.checkRound(now: utc(2026, 12, 16, 9, 0, 5), calendar: cal)
+    check("desk round: a slot due at launch stays due until the inputs are in, then the usual 30-minute window applies",
+          lateWaiting == nil && launchRound?.slot == "2026-12-16 08:30" && afterWindow == nil)
+    // What the App waits for: every streamed host's board, each outbox's backlog (counted from its #start line), cut-off answers checked
+    let ready = { (l: Bool, m: Bool, sb: Bool, lb: Bool, so: Bool, lo: Bool, r: Bool) in
+        Core.deskInputsReady(hostLocal: l, macSide: m, serverBoard: sb, localBoard: lb, serverOutbox: so, localOutbox: lo, reconciled: r) }
+    check("desk round: inputs are ready only with every host's board and backlog in and cut-off answers reconciled",
+          ready(true, false, false, true, true, false, true) && ready(true, false, true, false, true, false, true) && !ready(true, false, false, false, true, true, true)
+          && ready(false, false, true, false, true, false, true) && !ready(false, false, false, true, true, true, true)
+          && ready(false, true, true, true, true, true, true) && !ready(false, true, true, false, true, true, true) && !ready(false, true, true, true, true, false, true)
+          && !ready(false, false, true, false, false, false, true) && !ready(true, false, true, true, true, true, false))
+    let ob = Core(session: -9022), obHost = "desk-outbox-test"
+    defer { try? FileManager.default.removeItem(at: ob.questionsURL); try? FileManager.default.removeItem(at: ob.transcriptFile); ud.removeObject(forKey: "seen-\(obHost)") }
+    let beforeStart = ob.outboxReplayed(obHost)
+    ob.ping("#start 5 7", from: obHost)
+    let atStart = ob.outboxReplayed(obHost) || ob.seen(obHost) != 5
+    ob.ping(#"{"text": "one?\nOptions: Yes | No", "key": "ob-1", "delivery": "desk"}"#, from: obHost)
+    let midway = ob.outboxReplayed(obHost)
+    ob.ping(#"{"resolve": "ob-1", "why": "done"}"#, from: obHost)
+    check("desk round: an outbox's backlog is in once the lines it had at #start are read, not before",
+          !beforeStart && !atStart && !midway && ob.outboxReplayed(obHost))
+    c.deskReady = true; c.deskSettledSinceLastRound = 0  // ob's resolve counted as settled in the shared defaults
     // An empty slot is remembered across a relaunch: a question asked after it waits for the next slot (verify send-back: 10:49)
     c.roundTimes = ["10:49", "10:57"]; c.lastRoundSlot = ""; c.emptySlot = ""; c.questions = []; c.pucks = []; c.lastBanner = nil
     let emptyChecked = c.checkRound(now: utc(2026, 12, 16, 10, 49), calendar: cal)
@@ -1780,25 +1820,48 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     // back in the inbox to answer again; answered or closed there, or never sent from here: left as they are
     var cut = Question(text: "Review the finished build?", options: ["Review", "Later"], ping: true, key: "@build"); cut.host = host; cut.answer = "Review"; cut.delivering = true
     var landed = Question(text: "Which style for this view?", options: ["A", "B"], ping: true, key: "@choose"); landed.host = host; landed.answer = "A"; landed.delivering = true
-    var plain = Question(text: "Keep the plain one?", options: ["Yes"], ping: true, key: "@plain"); plain.host = host; plain.answer = "(dismissed)"
+    var dismissedQ = Question(text: "Keep the plain one?", options: ["Yes"], ping: true, key: "@dismissedQ"); dismissedQ.host = host; dismissedQ.answer = "(dismissed)"
     let savedCut = (try? JSONEncoder().encode(cut)).flatMap { try? JSONDecoder().decode(Question.self, from: $0) }
-    mainC.questions = [cut, landed, plain]
-    let openRecs = #"[{"via": "ping", "key": "@build", "question": "Review the finished build?"}, {"via": "ping", "key": "@plain", "question": "Keep the plain one?"}]"#
-    let t0 = Date(), listFrom = sshLog.count
+    mainC.questions = [cut, landed, dismissedQ]
+    let openRecs = #"[{"via": "ping", "key": "@build", "question": "Review the finished build?"}, {"via": "ping", "key": "@dismissedQ", "question": "Keep the plain one?"}]"#
+    let reconT0 = Date(), listFrom = sshLog.count
     responder = { _, _, _ in ([], 255) }
-    mainC.reconcileDeliveries(now: t0)
+    mainC.reconcileDeliveries(now: reconT0)
     let heldWhileDown = mainC.questions.filter { $0.delivering == true }.count == 2 && mainC.waiting.isEmpty
-    mainC.reconcileDeliveries(now: t0 + 30)
+    mainC.reconcileDeliveries(now: reconT0 + 30)
     let askedOnce = sshLog[listFrom...].filter { $0.remote.contains("decisions.py list --open --json") }.count == 1
     responder = { r, _, _ in r.contains("decisions.py list --open --json") ? ([openRecs], 0) : ([], 0) }
-    mainC.reconcileDeliveries(now: t0 + 61)
+    mainC.reconcileDeliveries(now: reconT0 + 61)
     let lists = sshLog[listFrom...].filter { $0.remote.contains("decisions.py list --open --json") }
     check("core: an answer a quit cut off comes back when its host still has it open; a landed one, or one a host can't confirm yet, stays",
           savedCut?.delivering == true && heldWhileDown && askedOnce && lists.count == 2 && sameHost(lists[1].host, host)
           && mainC.waiting.map(\.key) == ["@build"] && mainC.questions.allSatisfy { $0.delivering == nil }
-          && mainC.questions.first { $0.key == "@choose" }?.answer == "A" && mainC.questions.first { $0.key == "@plain" }?.answer == "(dismissed)")
-    mainC.reconcileDeliveries(now: t0 + 200)
+          && mainC.questions.first { $0.key == "@choose" }?.answer == "A" && mainC.questions.first { $0.key == "@dismissedQ" }?.answer == "(dismissed)")
+    mainC.reconcileDeliveries(now: reconT0 + 200)
     check("core: a reconciled answer isn't asked about again", sshLog[listFrom...].filter { $0.remote.contains("decisions.py list") }.count == 2)
+    // By record id when the outbox gave one: a record superseded there (same key and text, new options) stays answered here;
+    // one the outbox already asked again (an open twin) isn't restored beside it; a resolve while it was on its way closes it
+    let rc = Core(session: -9023)
+    defer { try? FileManager.default.removeItem(at: rc.questionsURL); try? FileManager.default.removeItem(at: rc.transcriptFile) }
+    var old1 = Question(text: "Proceed?", options: ["Ship", "Hold"], ping: true, key: "@sup"); old1.host = host; old1.record = "r-old"; old1.answer = "Ship"; old1.delivering = true
+    var new1 = Question(text: "Proceed?", options: ["Rework", "Park"], ping: true, key: "@sup"); new1.host = host; new1.record = "r-new"
+    var cut2 = Question(text: "Ship it?", options: ["Yes", "No"], ping: true); cut2.host = host; cut2.record = "r-same"; cut2.answer = "Yes"; cut2.delivering = true
+    var again2 = Question(text: "Ship it?", options: ["Yes", "No"], ping: true); again2.host = host; again2.record = "r-same"
+    var res3 = Question(text: "Rebase now?", options: ["Yes"], ping: true, key: "@res"); res3.host = host; res3.record = "r-res"; res3.answer = "Yes"; res3.delivering = true
+    rc.questions = [old1, new1, cut2, again2, res3]
+    rc.ping(#"{"resolve": "@res", "why": "merged"}"#)  // replayed before the list's answer
+    responder = { r, _, _ in r.contains("decisions.py list --open --json")
+        ? ([#"[{"id": "r-new", "via": "ping", "key": "@sup", "question": "Proceed?"}, {"id": "r-same", "via": "ping", "key": null, "question": "Ship it?"}, {"id": "r-res", "via": "ping", "key": "@res", "question": "Rebase now?"}]"#], 0) : ([], 0) }
+    rc.reconcileDeliveries(now: reconT0)
+    check("core: reconcile matches the record id, never restores beside an open twin, and a resolve while on its way closes it",
+          rc.waiting.map(\.record) == ["r-new", "r-same"] && rc.questions.first { $0.record == "r-old" }?.answer == "Ship"
+          && rc.questions.first { $0.id == cut2.id }?.answer == "Yes" && (rc.questions.first { $0.record == "r-res" }?.answer ?? "").hasPrefix("(resolved")
+          && rc.questions.allSatisfy { $0.delivering == nil })
+    // questions.json keeps an answer on its way however many newer ones were answered
+    var oldest = Question(text: "Oldest?", options: ["Yes"], ping: true, key: "@oldest"); oldest.ts = Date(timeIntervalSince1970: 1); oldest.answer = "Yes"; oldest.delivering = true
+    let answered = (0..<25).map { i -> Question in var q = Question(text: "Q\(i)?", options: ["Yes"], ping: true, key: "@k\(i)"); q.ts = Date(timeIntervalSince1970: Double(10 + i)); q.answer = "Yes"; return q }
+    let keptQs = Core.persisted([oldest] + answered)
+    check("core: questions.json keeps an answer still on its way past the last 20 answered", keptQs.count == 21 && keptQs.first?.key == "@oldest")
     mainC.questions = []
 
     // 4. System One: load, set (swap fallback), key, test

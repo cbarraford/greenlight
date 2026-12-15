@@ -122,8 +122,13 @@ final class Core: ObservableObject {
         transcriptSaveWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
+    /// What questions.json keeps: every open question, every answer still on its way (checked at launch), and the last 20 answered.
+    static func persisted(_ qs: [Question]) -> [Question] {
+        let open = qs.filter { $0.answer == nil || $0.delivering == true }
+        return (open + qs.filter { $0.answer != nil && $0.delivering != true }.suffix(20)).sorted { $0.ts < $1.ts }
+    }
     private func saveQuestions() {
-        let keep = (questions.filter { $0.answer == nil } + questions.filter { $0.answer != nil }.suffix(20)).sorted { $0.ts < $1.ts }
+        let keep = Self.persisted(questions)
         let url = questionsURL
         if unittest {
             try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
@@ -134,7 +139,7 @@ final class Core: ObservableObject {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.questionsSaveWork = nil
-            let latest = (self.questions.filter { $0.answer == nil } + self.questions.filter { $0.answer != nil }.suffix(20)).sorted { $0.ts < $1.ts }
+            let latest = Self.persisted(self.questions)
             self.persistQ.async {
                 try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
                 try? JSONEncoder().encode(latest).write(to: url, options: .atomic)
@@ -152,7 +157,7 @@ final class Core: ObservableObject {
         }
         if let w = questionsSaveWork {
             w.cancel(); questionsSaveWork = nil
-            let latest = (questions.filter { $0.answer == nil } + questions.filter { $0.answer != nil }.suffix(20)).sorted { $0.ts < $1.ts }
+            let latest = Self.persisted(questions)
             try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
             try? JSONEncoder().encode(latest).write(to: questionsURL, options: .atomic)
         }
@@ -1012,6 +1017,10 @@ final class Core: ObservableObject {
     /// An answer whose delivery never reported back (the app quit while decisions.py answer ran, or the link dropped as it closed):
     /// the asking host says what became of it. Still open there: it didn't land, so the question waits here again. Answered or
     /// closed there: it stays as it is. A host that can't say is asked again a minute later.
+    /// No cut-off answer is still waiting for its host's first word (one whose host couldn't say counts as settled).
+    var deliveriesReconciled: Bool {
+        reconciling.isEmpty && !questions.contains { $0.delivering == true && $0.answer != nil && !deliveringNow.contains($0.id) && reconcileTried[$0.host ?? host] == nil }
+    }
     func reconcileDeliveries(now: Date = Date()) {
         let stuck = questions.filter { $0.delivering == true && $0.answer != nil && !deliveringNow.contains($0.id) }
         for (h, qs) in Dictionary(grouping: stuck, by: { $0.host ?? host }) {
@@ -1023,10 +1032,15 @@ final class Core: ObservableObject {
                 guard let self else { return }
                 self.reconciling.remove(h)
                 guard rc == 0, let recs = out.data(using: .utf8).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }) else { return }
-                let open = Set(recs.filter { $0["via"] as? String == "ping" }.map { "\($0["key"] as? String ?? "")\n\($0["question"] as? String ?? "")" })
+                let pings = recs.filter { $0["via"] as? String == "ping" }
+                let openIDs = Set(pings.compactMap { $0["id"] as? String })
+                let open = Set(pings.map { "\($0["key"] as? String ?? "")\n\($0["question"] as? String ?? "")" })
                 for i in self.questions.indices where ids.contains(self.questions[i].id) && self.questions[i].delivering == true && !self.deliveringNow.contains(self.questions[i].id) {
                     self.questions[i].delivering = nil
-                    if open.contains("\(self.questions[i].key ?? "")\n\(self.questions[i].text)") { self.questions[i].answer = nil }  // never landed: back to answer
+                    let q = self.questions[i]
+                    let twin = self.questions.contains { $0.id != q.id && $0.ping && $0.answer == nil && $0.key == q.key && $0.text == q.text && sameHost(self.askedOn($0), self.askedOn(q)) }
+                    let stillOpen = q.record.map { openIDs.contains($0) } ?? open.contains("\(q.key ?? "")\n\(q.text)")  // its own record, else (an older save) key and text
+                    if stillOpen && !twin { self.questions[i].answer = nil }  // never landed: back to answer (unless the outbox already asked it again)
                 }
             })
         }
@@ -1844,7 +1858,7 @@ final class Core: ObservableObject {
     /// Tails `h`'s outbox.jsonl: the configured host's, and (macSide) this Mac's too, whose scan asks about its own workspaces.
     func tailOutbox(on h: String = host) {
         let n = seen(h), from = n < 0 ? "$(wc -l < \"$f\" | tr -d ' ')" : "\(n)", main = sameHost(h, host)
-        let p = ssh("f=\(shellPath(hostPaths(for: h).home))/outbox.jsonl; touch \"$f\"; n=\(from); echo \"#start $n\"; tail -n +$((n+1)) -F \"$f\" 2>/dev/null",
+        let p = ssh("f=\(shellPath(hostPaths(for: h).home))/outbox.jsonl; touch \"$f\"; n=\(from); echo \"#start $n $(wc -l < \"$f\" | tr -d ' ')\"; tail -n +$((n+1)) -F \"$f\" 2>/dev/null",
             on: h, mux: false,
             onLine: { [weak self] l in self?.ping(l, from: h) },
             onExit: { [weak self] _ in  // network drop, sleep, host reboot: reconnect
@@ -1856,8 +1870,9 @@ final class Core: ObservableObject {
 
     func ping(_ l: String, from h: String = host) {
         if l.hasPrefix("#start ") {
-            setSeen(Int(l.dropFirst(7).trimmingCharacters(in: .whitespaces)) ?? 0, h)
-            if outboxStartedAt[hostNorm(h)] == nil { outboxStartedAt[hostNorm(h)] = Date() }
+            let nums = l.dropFirst(7).split(separator: " ").compactMap { Int($0) }  // "#start <from> <lines then>"
+            setSeen(nums.first ?? 0, h)
+            outboxEnd[hostNorm(h)] = nums.count > 1 ? nums[1] : nums.first ?? 0  // the backlog it replays ends there
             if sameHost(h, host) { serverConnected = true; syncConnected() }
             return
         }
@@ -1866,11 +1881,12 @@ final class Core: ObservableObject {
         let mine = { (q: Question) in q.ping && sameHost(self.askedOn(q), h) }  // a line only touches the pings its own host sent
         if let k = j["resolve"] as? String {  // greenlight noticed the question no longer applies: close it quietly
             let why = j["why"] as? String ?? "no longer needed"
-            for i in questions.indices where questions[i].answer == nil && questions[i].key == k && mine(questions[i]) {
-                questions[i].answer = "(resolved: \(why))"
+            for i in questions.indices where (questions[i].answer == nil || questions[i].delivering == true) && questions[i].key == k && mine(questions[i]) {
+                let wasOpen = questions[i].answer == nil
+                questions[i].answer = "(resolved: \(why))"; questions[i].delivering = nil  // an answer cut off on its way: closed there, so never restored
                 activeBannerIDs.remove(bannerKey(for: questions[i]))
                 if replyingTo == questions[i].id { replyingTo = nil }
-                if questions[i].inQueue { noteDeskSettled(at: (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()) }
+                if wasOpen && questions[i].inQueue { noteDeskSettled(at: (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()) }
             }
             return
         }
@@ -1895,6 +1911,7 @@ final class Core: ObservableObject {
         var q = Question(text: text, options: options, ping: true, ts: (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date(), key: key,
                          ws: ws?.isEmpty == false ? ws : nil, delivery: delivery, kind: pk)
         let nid = (sameHost(h, host) ? "" : hostNorm(h) + ":") + (key ?? "question:\(text)")  // one banner per host's key
+        q.record = j["record"] as? String
         q.host = h  // the reply goes to the host that asked; a ping saved before this field answers on `host` (answer())
         if let aid, let chose {  // answered for you (an opted-in kind, sure and inert): in Answered
             q.answer = "Auto: \(chose)"; q.auto = aid
@@ -2031,7 +2048,7 @@ final class Core: ObservableObject {
     }
     @Published var alwaysInterruptDraft = ""
     func syncDeskDrafts() {
-        roundTimesDraft = roundTimes.joined(separator: ", ")
+        roundTimesDraft = roundTimes.joined(separator: ", "); roundTimesError = nil  // the saved times again: nothing invalid shows
         alwaysInterruptDraft = alwaysInterrupt.joined(separator: ", ")
     }
     /// Set when the last edit had a time that isn't one (25:00, 9:72): nothing was saved, so a typo never silently turns rounds off.
@@ -2122,9 +2139,18 @@ final class Core: ObservableObject {
     var deskReady = false
     var deskSince = Date()
     static let deskReadyWait: TimeInterval = 180
-    /// When each host's outbox tail started (its `#start` line): the backlog it replays follows within a moment.
-    private(set) var outboxStartedAt = [String: Date]()
-    func outboxReplayed(_ h: String, now: Date = Date()) -> Bool { outboxStartedAt[hostNorm(h)].map { now.timeIntervalSince($0) >= 3 } ?? false }
+    /// A slot due at launch stays due until the first check with its inputs in, however long they take (verify review: a launch
+    /// at 08:59:58 must still get 08:30's round).
+    private var deskCaughtUp = false
+    /// App.deskInputsReady's rule: the board from every host it streams (the server's, and this Mac's when macSide; with greenlight
+    /// on this Mac, either), each outbox's backlog read, and no cut-off answer still waiting for its host's word.
+    static func deskInputsReady(hostLocal: Bool, macSide: Bool, serverBoard: Bool, localBoard: Bool, serverOutbox: Bool, localOutbox: Bool, reconciled: Bool) -> Bool {
+        let board = hostLocal ? serverBoard || localBoard : serverBoard && (!macSide || localBoard)
+        return board && serverOutbox && (!macSide || localOutbox) && reconciled
+    }
+    /// Each host's outbox length when its tail started (its `#start` line): once that many lines are read, its backlog is in.
+    private(set) var outboxEnd = [String: Int]()
+    func outboxReplayed(_ h: String) -> Bool { outboxEnd[hostNorm(h)].map { seen(h) >= $0 } ?? false }
     func roundBannerSettled(slot: String, settled: Int) -> Int { !slot.isEmpty && recordedRoundSlots.contains(slot) ? 0 : max(0, settled) }
 
     var alwaysInterruptSet: Set<String> {
@@ -2211,7 +2237,10 @@ final class Core: ObservableObject {
     @discardableResult
     func checkRound(now: Date = Date(), calendar: Calendar = .current) -> RoundState? {
         let slots = Self.parseRoundTimes(roundTimes)
-        guard !slots.isEmpty, deskReady || now.timeIntervalSince(deskSince) >= Self.deskReadyWait else { return nil }
+        let timedOut = now.timeIntervalSince(deskSince) >= Self.deskReadyWait
+        guard !slots.isEmpty, deskReady || timedOut else { return nil }
+        let anchor = deskCaughtUp ? now : min(now, deskSince)  // the first check after launch: every slot due at launch
+        deskCaughtUp = true
         var due: (slotKey: String, date: Date)?
         for dayOffset in [-1, 0] {
             guard let baseDate = calendar.date(byAdding: .day, value: dayOffset, to: now) else { continue }
@@ -2222,7 +2251,7 @@ final class Core: ObservableObject {
                 comps.hour = s.hour; comps.minute = s.minute; comps.second = 0
                 guard let slotDate = calendar.date(from: comps) else { continue }
                 let delta = now.timeIntervalSince(slotDate)
-                if delta >= 0 && delta < Self.roundCatchUpSecs {
+                if delta >= 0 && anchor.timeIntervalSince(slotDate) < Self.roundCatchUpSecs {
                     if due == nil || slotDate > due!.date { due = ("\(day) \(s.label)", slotDate) }
                 }
             }
@@ -2232,7 +2261,10 @@ final class Core: ObservableObject {
         let settledTimes = deskSettledTimes, cutoff = due.date.timeIntervalSince1970
         let baseIn = deskSettledBaseTs < cutoff ? deskSettledBase : 0  // folded ones all settled before this slot, or all wait with the rest
         let settled = baseIn + settledTimes.filter { $0 < cutoff }.count  // settled at or after the slot time (whole seconds): the next round's
-        guard n > 0 || settled > 0 else { emptySlot = due.slotKey; return nil }
+        guard n > 0 || settled > 0 else {
+            if deskReady { emptySlot = due.slotKey }  // past the wait with a host still out, the board may be missing: not known empty
+            return nil
+        }
         if emptySlot == due.slotKey && settled == 0 && !waiting.contains(where: { (!$0.ping || !$0.options.isEmpty) && $0.ts <= due.date }) {
             return nil  // empty at its time, and only newer items since: they had their own banners and wait for the next round
         }

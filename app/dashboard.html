@@ -6718,7 +6718,8 @@ function dqRoundSettle(){  // on every render: a populated round is logged once 
     if (!items.length) return;
     Object.assign(r, {logged: false, settled: 0, answeredKeys: new Set(), shown: new Set(), sent: {}, startedAt: Date.now(), initialN: items.length});  // back after it was logged (a snooze restored or expired, a new drift): a new interval
   }
-  if (items.length) r.endedAt = 0;  // one came back (a failed send): the round goes on
+  if (items.some(it => !it.sending)) r.endedAt = 0;  // one came back (a failed send): the round goes on
+  else if (items.length) r.endedAt ||= Date.now();  // only sends left: its time stops here, not when they land
   for (const it of items) r.shown.add(it.key);  // n: every decision it showed (and below, each one answered again after a change), so one that came back still counts
   if (!items.length) dqFinishRound();
 }
@@ -6801,8 +6802,8 @@ function dqPick(i){
   if (a.run() === false) { dqUnanswer(it.key); dqDisarm(); return }  // refused (an agent's last answer is still sending): not answered, and it stays
   if (!a.keep) dqResolve(it); else dqDisarm();
 }
-function dqSkip(){ const it = dqCur(dqItems()); if (!it) return; ui.dq.skip = [...ui.dq.skip.filter(k => k !== it.key), it.key]; ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; syncQueue(); dqFocus() }
-function dqSnoozeCur(){ const it = dqCur(dqItems()); if (!it) return; dqSnooze(it.key, it.sig); ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; dqRoundSettle(); render(); dqFocus() }
+function dqSkip(){ const it = dqCur(dqItems()); if (!it || it.sending) return; ui.dq.skip = [...ui.dq.skip.filter(k => k !== it.key), it.key]; ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; syncQueue(); dqFocus() }
+function dqSnoozeCur(){ const it = dqCur(dqItems()); if (!it || it.sending) return; dqSnooze(it.key, it.sig); ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; dqRoundSettle(); render(); dqFocus() }
 function dqBasement(){ const it = dqCur(dqItems()); if (!it || !it.path) return; dqClose()  // as the page's Basement button: its agent's session first
   const r = ui.snap?.pucks.find(p => p.path === it.path)?.resume; post({cmd: "basement", path: it.path, resume: r && typeof r === "object" ? r : {}}) }
 function dqReply(){ const it = dqCur(dqItems()); if (!it || !it.reply) return; ui.dq.reply = true; syncQueue(); const i = document.getElementById("dq-reply"); if (i) i.focus() }
@@ -6851,7 +6852,8 @@ function queueEl(){
   const n = items.filter(it => it.tier !== "info").length, snzN = dqSnoozedCount();
   const skipped = it => ui.dq.skip.includes(it.key);  // skipped ones sit last, in their own group, so the list reads in j/k order
   const tiers = inRound ? DQ_ROUND_TIERS : DQ_TIERS;
-  const groups = [...tiers, ["skip", "Skipped"]].map(([k, label]) => [k, label, items.filter(it => k === "skip" ? skipped(it) : (inRound ? dqCostBand(it) : it.tier) === k && !skipped(it))]).filter(g => g[2].length);
+  const groups = [...tiers, ["skip", "Skipped"], ["sending", "Sending"]].map(([k, label]) => [k, label, items.filter(it => k === "sending" ? it.sending
+    : !it.sending && (k === "skip" ? skipped(it) : (inRound ? dqCostBand(it) : it.tier) === k && !skipped(it)))]).filter(g => g[2].length);  // drawn in j/k order: sending ones last
   const metaParts = inRound
     ? (items.length
       ? [dqN ? `${dqN} ${dqN === 1 ? "decision" : "decisions"}` : null, sendN ? `${sendN} sending` : null, r.settled ? `${r.settled} settled without you` : null, rollover ? `${rollover} roll over` : null].filter(Boolean)
@@ -6880,8 +6882,8 @@ function queueEl(){
       h("div", {class: "dqhd"}, h("h2", {}, inRound ? "Desk round" : "Decision queue"), h("span", {class: "dqm"}, headMeta), modeBtn,
         h("button", {type: "button", class: "btn ico", "aria-label": "Close", title: "Close  Esc", onclick: dqClose}, icon("close", 14))),
       body,
-      h("div", {class: "dqft"}, items.length ? [enterHint, h("span", {}, KBD("J"), KBD("K"), " move"), h("span", {}, KBD("1–9"), " choose"), cur && cur.reply ? h("span", {}, KBD("R"), " reply") : null,
-        h("span", {}, KBD("S"), " skip"), h("span", {}, KBD("Z"), " snooze"), h("span", {}, KBD("B"), " Basement")] : null, h("span", {}, KBD("Esc"), armedAct ? " cancel" : " close"),
+      h("div", {class: "dqft"}, items.length ? [enterHint, h("span", {}, KBD("J"), KBD("K"), " move"), ...(cur && cur.sending ? [] : [h("span", {}, KBD("1–9"), " choose"), cur && cur.reply ? h("span", {}, KBD("R"), " reply") : null,
+        h("span", {}, KBD("S"), " skip"), h("span", {}, KBD("Z"), " snooze")]), h("span", {}, KBD("B"), " Basement")] : null, h("span", {}, KBD("Esc"), armedAct ? " cancel" : " close"),
         h("span", {class: "dqfl"},
           snzN ? h("button", {type: "button", class: "lnk", title: "Show snoozed items again", onclick: dqUnsnooze}, `${snzN} snoozed`) : null,
           h("button", {type: "button", class: "lnk", onclick: () => { dqClose(); post({cmd: "inbox"}) }}, "All questions…")))));

@@ -631,9 +631,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// A round counts what the board and the outboxes hold: every host's snapshot is in (the server's and, macSide, this Mac's),
     /// and each outbox has replayed its backlog (Core.deskReady).
     var deskInputsReady: Bool {
-        let board = isLocalHost(host) ? (serverSnapObj ?? localSnapObj) != nil : serverSnapObj != nil && (!macSide || localSnapObj != nil)
-        let outboxes = greenlight.outboxReplayed(host) && (!macSide || greenlight.outboxReplayed("local"))
-        return board && outboxes
+        Core.deskInputsReady(hostLocal: isLocalHost(host), macSide: macSide, serverBoard: serverSnapObj != nil, localBoard: localSnapObj != nil,
+                             serverOutbox: greenlight.outboxReplayed(host), localOutbox: greenlight.outboxReplayed("local"),
+                             reconciled: greenlight.deliveriesReconciled)
     }
 
     private func publishDashSnap(heartbeat: Bool = false) {
@@ -2903,9 +2903,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if projectsLoaded { refreshProjects() } }
         if greenlight.run != nil { greenlight.now = Date() }
         greenlight.checkIn()
+        greenlight.reconcileDeliveries()  // an answer a quit cut off: its host says whether it landed (before the round counts)
         greenlight.deskReady = deskInputsReady
         greenlight.checkRound()
-        greenlight.reconcileDeliveries()  // an answer a quit cut off: its host says whether it landed
         greenlight.watchTurn()  // one held back by a running turn or the 5-minute gap
         if let p = treesProc, Date().timeIntervalSince(treesAt) > 60 { p.terminate() }  // hung (a dead link, a sleep): its exit marks the list stale, the next tick asks again
         if let p = localTreesProc, Date().timeIntervalSince(localTreesAt) > 60 { p.terminate() }  // the Mac's, as the server's

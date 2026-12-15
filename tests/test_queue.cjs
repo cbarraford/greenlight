@@ -1065,7 +1065,10 @@ test("Desk round: the last answer still sending keeps its row (not Round complet
   assert.match(await page.textContent("#dq .dqrow[data-key='q:last']"), /Sending “Go last”…/);
   assert.match(await page.textContent("#dq .dqhd .dqm"), /1 sending/);
   assert.doesNotMatch(await page.textContent("#dq .dqhd .dqm"), /answered/, "no answered count before it lands");
-  assert.doesNotMatch(await page.textContent("#dq .dqft"), /accept draft/, "nothing to accept on a sending row");
+  assert.doesNotMatch(await page.textContent("#dq .dqft"), /accept draft|choose|skip|snooze/, "nothing to accept, choose or put off on a sending row");
+  await page.keyboard.press("z"); await page.keyboard.press("s");  // nothing to put off: it stays, not snoozed
+  assert.deepEqual((await rows(page)).map(r => r.key), ["q:last"]);
+  assert.equal(await page.evaluate(() => localStorage.getItem("dqSnooze")), null);
   assert.deepEqual(await rounds(page), []);
   await page.evaluate(() => window.mc.answerState({id: "last", ws: [], q: "", text: "Go last", state: "failed", why: "exit 255"}));
   await page.evaluate(ps => window.mc.decisions({busy: false, claude: true, approvals: [], pings: ps}), [fping("last", 2)]);
@@ -1078,6 +1081,31 @@ test("Desk round: the last answer still sending keeps its row (not Round complet
   assert.match(await page.textContent("#dq .dqzero"), /Round complete/);
   assert.match(await page.textContent("#dq .dqhd .dqm"), /2 answered/, "the retry counts once");
   assert.deepEqual(await rounds(page), [["pending", 2, 2]]);
+});
+
+test("Desk round: a sending row sits in its own last group, so the list reads in j/k order; the round's time stops when only sends are left", async page => {
+  await page.evaluate(ps => {
+    localStorage.clear(); window.__ack = false;
+    window.mc.update({ts: 2450, scanned: 2450, pucks: []});
+    window.mc.decisions({busy: false, claude: true, approvals: [], pings: ps});
+    window.mc.round({settled: 0, slot: "order"});
+  }, [{...fping("held", 1), kind: "merge-held"}, fping("goal", 2)]);
+  await page.waitForSelector("#dq[data-mode='round']");
+  assert.equal((await sel(page)).key, "q:held");
+  await page.keyboard.press("Enter");  // the merge-blocking one: on its way
+  assert.deepEqual((await rows(page)).map(r => [r.tier, r.key]), [["other", "q:goal"], ["sending", "q:held"]]);
+  assert.equal((await sel(page)).key, "q:goal");
+  await page.keyboard.press("j");
+  assert.equal((await sel(page)).key, "q:held", "down reaches the row drawn below");
+  await page.keyboard.press("k");
+  assert.equal((await sel(page)).key, "q:goal");
+  await page.keyboard.press("Enter");
+  const stopped = await page.evaluate(() => ui.dq.round.endedAt);
+  assert.ok(stopped > 0, "only sends left: the round's time stops");
+  await page.waitForTimeout(300);
+  await page.evaluate(() => { for (const id of ["held", "goal"]) window.mc.answerState({id, ws: [], q: "", text: "x", state: "sent"}) });
+  const [d] = await posts(page, "roundDone");
+  assert.ok(d && d.answered === 2 && d.secs * 1000 <= stopped - (await page.evaluate(() => ui.dq.round.startedAt)) + 100, "secs ends at the last decision, not at delivery");
 });
 
 test("Desk round: a question that takes the place of a raised MR's sign-off keeps its merge rank; an unrelated goal workspace's stays behind", async page => {
