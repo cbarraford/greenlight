@@ -1070,6 +1070,7 @@ test("Desk round: the last answer still sending keeps its row (not Round complet
   assert.deepEqual((await rows(page)).map(r => r.key), ["q:last"]);
   assert.equal(await page.evaluate(() => localStorage.getItem("dqSnooze")), null);
   assert.deepEqual(await rounds(page), []);
+  await page.waitForTimeout(1500);  // the send hangs a while: not time spent deciding
   await page.evaluate(() => window.mc.answerState({id: "last", ws: [], q: "", text: "Go last", state: "failed", why: "exit 255"}));
   await page.evaluate(ps => window.mc.decisions({busy: false, claude: true, approvals: [], pings: ps}), [fping("last", 2)]);
   assert.deepEqual((await rows(page)).map(r => r.key), ["q:last"], "failed: back to retry");
@@ -1081,6 +1082,7 @@ test("Desk round: the last answer still sending keeps its row (not Round complet
   assert.match(await page.textContent("#dq .dqzero"), /Round complete/);
   assert.match(await page.textContent("#dq .dqhd .dqm"), /2 answered/, "the retry counts once");
   assert.deepEqual(await rounds(page), [["pending", 2, 2]]);
+  assert.ok((await posts(page, "roundDone"))[0].secs < 1.2, "the failed send's wait isn't counted in secs");
 });
 
 test("Desk round: a sending row sits in its own last group, so the list reads in j/k order; the round's time stops when only sends are left", async page => {

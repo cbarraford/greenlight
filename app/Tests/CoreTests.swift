@@ -1614,6 +1614,24 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     let afterWindow = lateCore.checkRound(now: utc(2026, 12, 16, 9, 0, 5), calendar: cal)
     check("desk round: a slot due at launch stays due until the inputs are in, then the usual 30-minute window applies",
           lateWaiting == nil && launchRound?.slot == "2026-12-16 08:30" && afterWindow == nil)
+    // ...through a timed-out check on a missing board too (host out from 08:58 to 09:04)...
+    let outCore = Core(session: -9025)
+    defer { try? FileManager.default.removeItem(at: outCore.questionsURL); try? FileManager.default.removeItem(at: outCore.transcriptFile) }
+    outCore.lastRoundSlot = ""; outCore.deskSince = utc(2026, 12, 16, 8, 58)
+    let timedOutEmpty = outCore.checkRound(now: utc(2026, 12, 16, 9, 1), calendar: cal)
+    outCore.pucks = [["name": "cu-1", "state": "raised"], ["name": "cu-2", "state": "raised"], ["name": "cu-3", "state": "raised"]]; outCore.deskReady = true
+    let backRound = outCore.checkRound(now: utc(2026, 12, 16, 9, 4), calendar: cal)
+    // ...but never a slot from before the launch once rounds are turned on later in the day
+    let offCore = Core(session: -9026)
+    defer { try? FileManager.default.removeItem(at: offCore.questionsURL); try? FileManager.default.removeItem(at: offCore.transcriptFile) }
+    offCore.roundTimes = []; offCore.lastRoundSlot = ""; offCore.deskSince = utc(2026, 12, 16, 7, 0); offCore.deskReady = true
+    let offFirst = offCore.checkRound(now: utc(2026, 12, 16, 7, 1), calendar: cal)
+    offCore.roundTimes = ["06:50"]; offCore.pucks = [["name": "cu-1", "state": "raised"]]
+    let turnedOn = offCore.checkRound(now: utc(2026, 12, 16, 12, 0), calendar: cal)
+    offCore.roundTimes = Core.defaultRoundTimes
+    check("desk round: a launch slot survives a timed-out empty check until the host is back; rounds turned on later never reach back",
+          timedOutEmpty == nil && backRound?.slot == "2026-12-16 08:30" && backRound?.n == 3 && offFirst == nil && turnedOn == nil)
+    c.lastRoundSlot = ""
     // What the App waits for: every streamed host's board, each outbox's backlog (counted from its #start line), cut-off answers checked
     let ready = { (l: Bool, m: Bool, sb: Bool, lb: Bool, so: Bool, lo: Bool, r: Bool) in
         Core.deskInputsReady(hostLocal: l, macSide: m, serverBoard: sb, localBoard: lb, serverOutbox: so, localOutbox: lo, reconciled: r) }
@@ -1853,10 +1871,35 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     responder = { r, _, _ in r.contains("decisions.py list --open --json")
         ? ([#"[{"id": "r-new", "via": "ping", "key": "@sup", "question": "Proceed?"}, {"id": "r-same", "via": "ping", "key": null, "question": "Ship it?"}, {"id": "r-res", "via": "ping", "key": "@res", "question": "Rebase now?"}]"#], 0) : ([], 0) }
     rc.reconcileDeliveries(now: reconT0)
-    check("core: reconcile matches the record id, never restores beside an open twin, and a resolve while on its way closes it",
+    check("core: reconcile matches the record id, supersedes one the outbox asked again, and a resolve while it was cut off keeps its words",
           rc.waiting.map(\.record) == ["r-new", "r-same"] && rc.questions.first { $0.record == "r-old" }?.answer == "Ship"
-          && rc.questions.first { $0.id == cut2.id }?.answer == "Yes" && (rc.questions.first { $0.record == "r-res" }?.answer ?? "").hasPrefix("(resolved")
+          && rc.questions.first { $0.id == cut2.id }?.answer == "(superseded)" && rc.questions.first { $0.record == "r-res" }?.answer == "Yes"
           && rc.questions.allSatisfy { $0.delivering == nil })
+    // An identical re-ask that the host recorded anew (the old record superseded there) moves the open question to the new id
+    rc.ping(#"{"text": "Proceed?\nOptions: Rework | Park", "key": "@sup", "record": "r-newer"}"#)
+    check("core: a repeated ask takes its new record id, without a second question",
+          rc.waiting.filter { $0.key == "@sup" }.map(\.record) == ["r-newer"])
+    // The round waits for a cut-off answer's first word: not before its host is asked, nor while the list runs; a failed or
+    // hung list counts as settled (retried a minute later), so a dead link never holds rounds back
+    var wait1 = Question(text: "Wait?", options: ["Yes"], ping: true, key: "@wait"); wait1.host = host; wait1.record = "r-wait"; wait1.answer = "Yes"; wait1.delivering = true
+    let gate = Core(session: -9024)
+    defer { try? FileManager.default.removeItem(at: gate.questionsURL); try? FileManager.default.removeItem(at: gate.transcriptFile) }
+    gate.questions = [wait1]
+    let unasked = gate.deliveriesReconciled
+    var parkedList: ((Int32) -> Void)?
+    let savedOverride = sshOverride
+    sshOverride = { remote, _, _, _, onExit in if remote.contains("decisions.py list") { parkedList = onExit; return Process() }; onExit(0); return Process() }
+    gate.reconcileDeliveries(now: reconT0)
+    let running = gate.deliveriesReconciled
+    gate.reconcileDeliveries(now: reconT0 + Core.reconcileTimeout)
+    let listGaveUp = gate.deliveriesReconciled
+    parkedList?(0)  // the hung list's late exit changes nothing
+    let lateIgnored = gate.questions.first?.delivering == true
+    sshOverride = savedOverride
+    responder = { _, _, _ in ([], 255) }
+    gate.reconcileDeliveries(now: reconT0 + 61)
+    check("core: rounds wait for a cut-off answer's host to answer once; a running list holds them, a hung or failed one doesn't",
+          !unasked && !running && listGaveUp && lateIgnored && gate.deliveriesReconciled && gate.questions.first?.delivering == true)
     // questions.json keeps an answer on its way however many newer ones were answered
     var oldest = Question(text: "Oldest?", options: ["Yes"], ping: true, key: "@oldest"); oldest.ts = Date(timeIntervalSince1970: 1); oldest.answer = "Yes"; oldest.delivering = true
     let answered = (0..<25).map { i -> Question in var q = Question(text: "Q\(i)?", options: ["Yes"], ping: true, key: "@k\(i)"); q.ts = Date(timeIntervalSince1970: Double(10 + i)); q.answer = "Yes"; return q }

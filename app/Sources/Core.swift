@@ -1013,36 +1013,48 @@ final class Core: ObservableObject {
     }
     /// Answers in flight now (deliver's ssh running): any other saved as delivering was cut off by a quit or crash.
     private var deliveringNow = Set<UUID>()
-    private var reconciling = Set<String>(), reconcileTried = [String: Date]()
-    /// An answer whose delivery never reported back (the app quit while decisions.py answer ran, or the link dropped as it closed):
-    /// the asking host says what became of it. Still open there: it didn't land, so the question waits here again. Answered or
-    /// closed there: it stays as it is. A host that can't say is asked again a minute later.
-    /// No cut-off answer is still waiting for its host's first word (one whose host couldn't say counts as settled).
+    /// Each host's list call in flight (a token, so a late exit of one given up on changes nothing), and when each was last asked.
+    private var reconciling = [String: (token: UUID, at: Date, proc: Process)](), reconcileTried = [String: Date]()
+    static let reconcileTimeout: TimeInterval = 30
+    /// No cut-off answer is still waiting for its host's first word: the round counts what that word restores. A host that
+    /// couldn't say (or a list that hung past `reconcileTimeout`) counts as settled, so a dead link never holds rounds back.
     var deliveriesReconciled: Bool {
         reconciling.isEmpty && !questions.contains { $0.delivering == true && $0.answer != nil && !deliveringNow.contains($0.id) && reconcileTried[$0.host ?? host] == nil }
     }
+    /// An answer whose delivery never reported back (the app quit while decisions.py answer ran, or the link dropped as it closed):
+    /// the asking host says what became of it, by its record id (key and text for an older save). Still open there: it didn't
+    /// land, so the question waits here again, unless the outbox already asked it again (then it's superseded). Answered or
+    /// closed there: it stays as it is. A host that can't say is asked again a minute later.
     func reconcileDeliveries(now: Date = Date()) {
+        for (h, r) in reconciling where now.timeIntervalSince(r.at) >= Self.reconcileTimeout {  // hung: give it up, try again later
+            reconciling[h] = nil
+            if r.proc.isRunning { r.proc.terminate() }
+        }
         let stuck = questions.filter { $0.delivering == true && $0.answer != nil && !deliveringNow.contains($0.id) }
         for (h, qs) in Dictionary(grouping: stuck, by: { $0.host ?? host }) {
-            guard !reconciling.contains(h), now.timeIntervalSince(reconcileTried[h] ?? .distantPast) >= 60 else { continue }
-            reconciling.insert(h); reconcileTried[h] = now
-            let ids = Set(qs.map(\.id))
+            guard reconciling[h] == nil, now.timeIntervalSince(reconcileTried[h] ?? .distantPast) >= 60 else { continue }
+            reconcileTried[h] = now
+            let ids = Set(qs.map(\.id)), token = UUID()
+            reconciling[h] = (token, now, Process())  // before the call: a synchronous exit (tests) clears it
             var out = ""
-            _ = ssh("\(pyCmd(on: h))/decisions.py list --open --json", on: h, onLine: { out += $0 + "\n" }, onExit: { [weak self] rc in
-                guard let self else { return }
-                self.reconciling.remove(h)
+            let p = ssh("\(pyCmd(on: h))/decisions.py list --open --json", on: h, onLine: { out += $0 + "\n" }, onExit: { [weak self] rc in
+                guard let self, self.reconciling[h]?.token == token else { return }  // given up on (hung): its retry decides
+                self.reconciling[h] = nil
                 guard rc == 0, let recs = out.data(using: .utf8).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }) else { return }
-                let pings = recs.filter { $0["via"] as? String == "ping" }
-                let openIDs = Set(pings.compactMap { $0["id"] as? String })
-                let open = Set(pings.map { "\($0["key"] as? String ?? "")\n\($0["question"] as? String ?? "")" })
-                for i in self.questions.indices where ids.contains(self.questions[i].id) && self.questions[i].delivering == true && !self.deliveringNow.contains(self.questions[i].id) {
-                    self.questions[i].delivering = nil
-                    let q = self.questions[i]
-                    let twin = self.questions.contains { $0.id != q.id && $0.ping && $0.answer == nil && $0.key == q.key && $0.text == q.text && sameHost(self.askedOn($0), self.askedOn(q)) }
-                    let stillOpen = q.record.map { openIDs.contains($0) } ?? open.contains("\(q.key ?? "")\n\(q.text)")  // its own record, else (an older save) key and text
-                    if stillOpen && !twin { self.questions[i].answer = nil }  // never landed: back to answer (unless the outbox already asked it again)
-                }
+                self.applyReconcile(ids, pings: recs.filter { $0["via"] as? String == "ping" })
             })
+            if reconciling[h]?.token == token { reconciling[h] = (token, now, p) }
+        }
+    }
+    private func applyReconcile(_ ids: Set<UUID>, pings: [[String: Any]]) {
+        let openIDs = Set(pings.compactMap { $0["id"] as? String })
+        let open = Set(pings.map { "\($0["key"] as? String ?? "")\n\($0["question"] as? String ?? "")" })
+        for i in questions.indices where ids.contains(questions[i].id) && questions[i].delivering == true && !deliveringNow.contains(questions[i].id) {
+            questions[i].delivering = nil
+            let q = questions[i]
+            guard q.record.map({ openIDs.contains($0) }) ?? open.contains("\(q.key ?? "")\n\(q.text)") else { continue }  // landed or closed there: as it is
+            let twin = questions.contains { $0.id != q.id && $0.ping && $0.answer == nil && $0.key == q.key && $0.text == q.text && sameHost(askedOn($0), askedOn(q)) }
+            questions[i].answer = twin ? "(superseded)" : nil  // never landed: back to answer, or the outbox's newer ask stands for it
         }
     }
     private func dismissal(_ q: Question, _ reason: String = "dismissed", ordinal: Bool = false) -> [String: Any] {
@@ -1881,12 +1893,15 @@ final class Core: ObservableObject {
         let mine = { (q: Question) in q.ping && sameHost(self.askedOn(q), h) }  // a line only touches the pings its own host sent
         if let k = j["resolve"] as? String {  // greenlight noticed the question no longer applies: close it quietly
             let why = j["why"] as? String ?? "no longer needed"
-            for i in questions.indices where (questions[i].answer == nil || questions[i].delivering == true) && questions[i].key == k && mine(questions[i]) {
-                let wasOpen = questions[i].answer == nil
-                questions[i].answer = "(resolved: \(why))"; questions[i].delivering = nil  // an answer cut off on its way: closed there, so never restored
+            for i in questions.indices where questions[i].key == k && mine(questions[i]) && questions[i].delivering == true && questions[i].answer != nil
+                && !deliveringNow.contains(questions[i].id) {
+                questions[i].delivering = nil  // an answer a quit cut off: closed there, so never restored (its words stay in Answered)
+            }
+            for i in questions.indices where questions[i].answer == nil && questions[i].key == k && mine(questions[i]) {
+                questions[i].answer = "(resolved: \(why))"
                 activeBannerIDs.remove(bannerKey(for: questions[i]))
                 if replyingTo == questions[i].id { replyingTo = nil }
-                if wasOpen && questions[i].inQueue { noteDeskSettled(at: (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()) }
+                if questions[i].inQueue { noteDeskSettled(at: (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()) }
             }
             return
         }
@@ -1897,7 +1912,8 @@ final class Core: ObservableObject {
         let ws = (j["ws"] as? [String])?.filter { !$0.isEmpty }
         let delivery = normalizeDelivery(j["delivery"] as? String)
         let auto = j["auto"] as? [String: Any], aid = auto?["id"] as? String, chose = auto?["choice"] as? String
-        if aid == nil, questions.contains(where: { mine($0) && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key && $0.deliveryPolicy == delivery }) {
+        if aid == nil, let i = questions.firstIndex(where: { mine($0) && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key && $0.deliveryPolicy == delivery }) {
+            if let rec = j["record"] as? String, rec != questions[i].record { questions[i].record = rec }  // asked again as a new record (the old one superseded there): answer and reconcile that one
             logNotify(pingKind: pk, shown: false, why: delivery == "banner" ? "replaced" : "policy_\(delivery)", reply: session == 0)  // a desk/board repeat never had a banner to replace
             return
         }
@@ -2140,7 +2156,7 @@ final class Core: ObservableObject {
     var deskSince = Date()
     static let deskReadyWait: TimeInterval = 180
     /// A slot due at launch stays due until the first check with its inputs in, however long they take (verify review: a launch
-    /// at 08:59:58 must still get 08:30's round).
+    /// at 08:59:58 must still get 08:30's round, and one whose host is out until 09:04 too). Only slots before the launch.
     private var deskCaughtUp = false
     /// App.deskInputsReady's rule: the board from every host it streams (the server's, and this Mac's when macSide; with greenlight
     /// on this Mac, either), each outbox's backlog read, and no cut-off answer still waiting for its host's word.
@@ -2238,9 +2254,9 @@ final class Core: ObservableObject {
     func checkRound(now: Date = Date(), calendar: Calendar = .current) -> RoundState? {
         let slots = Self.parseRoundTimes(roundTimes)
         let timedOut = now.timeIntervalSince(deskSince) >= Self.deskReadyWait
+        let launchWindow = !deskCaughtUp  // until a check with every input in, a slot due at launch stays due
+        if deskReady { deskCaughtUp = true }  // with rounds off too: turning them on later never reaches back to the launch
         guard !slots.isEmpty, deskReady || timedOut else { return nil }
-        let anchor = deskCaughtUp ? now : min(now, deskSince)  // the first check after launch: every slot due at launch
-        deskCaughtUp = true
         var due: (slotKey: String, date: Date)?
         for dayOffset in [-1, 0] {
             guard let baseDate = calendar.date(byAdding: .day, value: dayOffset, to: now) else { continue }
@@ -2251,7 +2267,8 @@ final class Core: ObservableObject {
                 comps.hour = s.hour; comps.minute = s.minute; comps.second = 0
                 guard let slotDate = calendar.date(from: comps) else { continue }
                 let delta = now.timeIntervalSince(slotDate)
-                if delta >= 0 && anchor.timeIntervalSince(slotDate) < Self.roundCatchUpSecs {
+                let dueAtLaunch = launchWindow && slotDate <= deskSince && deskSince.timeIntervalSince(slotDate) < Self.roundCatchUpSecs
+                if delta >= 0 && (delta < Self.roundCatchUpSecs || dueAtLaunch) {
                     if due == nil || slotDate > due!.date { due = ("\(day) \(s.label)", slotDate) }
                 }
             }

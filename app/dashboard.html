@@ -6718,7 +6718,7 @@ function dqRoundSettle(){  // on every render: a populated round is logged once 
     if (!items.length) return;
     Object.assign(r, {logged: false, settled: 0, answeredKeys: new Set(), shown: new Set(), sent: {}, startedAt: Date.now(), initialN: items.length});  // back after it was logged (a snooze restored or expired, a new drift): a new interval
   }
-  if (items.some(it => !it.sending)) r.endedAt = 0;  // one came back (a failed send): the round goes on
+  if (items.some(it => !it.sending)) { if (r.endedAt) r.startedAt += Date.now() - r.endedAt; r.endedAt = 0 }  // one came back (a failed send): the round goes on, its wait not counted
   else if (items.length) r.endedAt ||= Date.now();  // only sends left: its time stops here, not when they land
   for (const it of items) r.shown.add(it.key);  // n: every decision it showed (and below, each one answered again after a change), so one that came back still counts
   if (!items.length) dqFinishRound();
