@@ -4122,22 +4122,24 @@ def test_a_native_push_reply_never_replaces_an_unanswered_question(rewritten, mo
     assert orchestrate.open_question(r) and not _publishes(r)
 
 
-def test_a_stale_push_reply_over_a_picker_keeps_the_pickers_ping(rewritten, monkeypatch):
-    """A Claude reply that asked to push, and a picker on its screen now that no reader names: the picker is what it waits
-    on, so the row isn't handed back over the reply, and your "Push it" never closes the picker's ping."""
+@pytest.mark.parametrize("said", ["Rebased onto main.\n\nShould I push?", "Rebased onto main.\n\nShould I push?\n\nThanks."])
+def test_a_stale_push_reply_over_a_picker_keeps_the_pickers_ping(rewritten, monkeypatch, said):
+    """A Claude reply that asked to push (a thank-you after it or not), and a picker on its screen now that no reader names:
+    the picker is what it waits on, so the row isn't handed back over the reply, an earlier session's unanswered question
+    stays saved, and your "Push it" never closes the picker's ping."""
     r, git, _ = rewritten
     scan = _native(r, monkeypatch)
     _record_launches(monkeypatch)
     picker = ["● Rebased onto main.", "", "  Which retry limit?", "", "❯ 1. Five", "  2. Ten"]
     later = int(time.time() + 5) * 1000  # a session started after the question was saved
     greenlight.remember_ask(r["id"], "Which migration should stay, A or B?", 1_600_000_000_000)  # an older session's, unanswered
-    scan(picker, created=later, agent="claude", said="Rebased onto main.\n\nShould I push?")
+    scan(picker, created=later, agent="claude", said=said)
     assert r["next"]["owner"] == "me" and "held_from" not in r["next"]
     assert orchestrate.open_question(r) == "Which migration should stay, A or B?"  # the reply above the picker never replaces it
     _tick(r)
     _reply("Push it")
     for _ in range(2):
-        scan(picker, created=later, agent="claude", said="Rebased onto main.\n\nShould I push?")
+        scan(picker, created=later, agent="claude", said=said)
         _tick(r)
         ping, = _open(r["id"])  # it names the wait, not the reply's push question (only quoted as what its agent said)
         assert r["next"]["owner"] == "me" and ping["kind"] == "agent-waiting" and "push" not in ping["question"].split("\n")[0].lower()
