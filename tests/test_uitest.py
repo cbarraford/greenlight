@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -2126,7 +2127,8 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
     round-up whose click opens the Decision Queue with them in it; a Desk control waits in the queue and is never replayed.
     The pinned clock is reset however it ends."""
     assert ui1.home
-    keys = ("@away-uitest-1", "@away-uitest-2", "@away-uitest-3", "@away-uitest-ci", "@away-uitest-auto", "@away-uitest-desk")
+    run = uuid.uuid4().hex[:6]  # greenlight.py ping skips a key asked in the last day: a rerun in this session gets its own
+    keys = tuple(f"@away-uitest-{n}-{run}" for n in ("1", "2", "3", "ci", "auto", "desk"))
 
     def line(ev: dict) -> None:
         with open(ui1.home / "outbox.jsonl", "a") as f:

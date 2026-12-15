@@ -3611,7 +3611,11 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     var retried = false, closedStays = false
     if let rq = c.waiting.first(where: { $0.key == "ws-retry" }) {
         c.answer(rq, "ok", send: false); c.answerBack(rq, "ok", "failed", "exit 255")
-        if let again = c.questions.first(where: { $0.id == rq.id && $0.answer == nil }) { c.answer(again, "ok", send: false); retried = true }  // the retry lands
+        if let again = c.questions.first(where: { $0.id == rq.id && $0.answer == nil }) {
+            c.answer(again, "ok", send: false); c.answerLanded(again, "ok", "done")  // the retry lands (decisions.py tick)
+            let landed = c.questions.first { $0.id == rq.id }
+            retried = landed?.answer == "ok" && landed?.awayHeldAt == nil
+        }
     }
     if let gq = c.waiting.first(where: { $0.key == "ws-gone" }) {
         c.answer(gq, "ok", send: false)
@@ -3651,6 +3655,22 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
           heldChat?.awayHeldAt != nil && c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "Sorted. Which one?"
           && c.lastBanner?["freeform"] as? Bool == true)
     c.questions.removeAll { $0.id == failQ.id }
+    clock = at(4)
+    // ...unless the chat was cleared meanwhile ([chat: reset] with the answer still queued): it stays closed, with no banner
+    clock = at(4).addingTimeInterval(3 * 24 * 3600); c.lastBanner = nil
+    var oldQ = Question(text: "Which old one?", options: ["a", "b"], ping: false, kind: "chat"); oldQ.host = host
+    c.questions.append(oldQ)
+    c.notify(title: "Done: old turn", body: "Old. Which old one?", subtitle: nil, questionID: oldQ.id, freeform: true, pingKind: "chat")
+    let heldOld = c.questions.first { $0.id == oldQ.id }
+    let priorSSH = sshOverride
+    sshOverride = { _, _, _, _, onExit in onExit(0); return Process() }  // chat.py new
+    if let heldOld { c.answer(heldOld, "a", send: false); c.clear(keepQueue: true); c.answerBack(heldOld, "a", "failed", "the turn failed") }
+    sshOverride = priorSSH
+    clock = at(8).addingTimeInterval(3 * 24 * 3600)
+    let cleared = c.questions.first { $0.id == oldQ.id }
+    check("away: a failed answer from a cleared chat stays closed and comes back with no banner",
+          heldOld?.awayHeldAt != nil && cleared?.answer == "(cleared)" && cleared?.awayHeldAt == nil && c.flushAwayHeld() == 0 && c.lastBanner == nil)
+    c.questions.removeAll { $0.id == oldQ.id }
     clock = at(4)
 
     // A Mac asleep from before 08:00 into the next window still presents what the last window held
