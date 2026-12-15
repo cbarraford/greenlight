@@ -83,6 +83,7 @@ func unitTest() {
     runDeskUnitTests(check: check)
     runAwayHoursUnitTests(check: check)
     runAwaySendingReconcileTests(check: check)
+    runAwayBudgetTests(check: check)
     runAudioDeviceUnitTests(check: check)
     try? FileManager.default.removeItem(at: c.transcriptFile)
     try? FileManager.default.removeItem(at: c.questionsURL)

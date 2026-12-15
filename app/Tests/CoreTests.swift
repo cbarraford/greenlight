@@ -3871,8 +3871,11 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     let grace = Core.outboxGrace, giveUp = Core.outboxGiveUp, outboxNow = Core.outboxNow
     var tnow = Date()
     Core.outboxNow = { tnow }  // before the Cores: their launch time is on the test clock too
+    let savedBudget = ud.object(forKey: "bannerBudget")
+    ud.set(-1, forKey: "bannerBudget")  // before the Cores: the morning's replays here are about away hours; runAwayBudgetTests spends the budget
     let c = Core(session: 0), side = Core(session: -9021), fresh = Core(session: -9022)
     defer {
+        if let savedBudget { ud.set(savedBudget, forKey: "bannerBudget") } else { ud.removeObject(forKey: "bannerBudget") }
         for k in keys { ud.removeObject(forKey: k) }
         for x in [c, side, fresh] { x.questions = [] }
         ud.removeObject(forKey: "quiet"); Core.outboxGrace = grace; Core.outboxGiveUp = giveUp; Core.outboxNow = outboxNow
@@ -4481,4 +4484,128 @@ func runAwaySendingReconcileTests(check: (String, Bool) -> Void) {
     let kept = Core.persisted([sending, settled] + newer)
     check("away sending: questions.json keeps an answer still sending past the 20 newest answers",
           kept.count == 21 && kept.contains { $0.id == sending.id } && !kept.contains { $0.id == settled.id })
+}
+
+/// #644 over #643: a decision banner away hours held spends the daily budget when the morning finally shows it, whether
+/// replayed live or rebuilt from questions.json after a restart; Always interrupt kinds, the round-up and alerts stay exempt.
+func runAwayBudgetTests(check: (String, Bool) -> Void) {
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = TimeZone(identifier: "UTC") ?? .current
+    func at(_ h: Int, _ m: Int = 0) -> Date { cal.date(from: DateComponents(year: 2026, month: 12, day: 15, hour: h, minute: m)) ?? Date() }
+    func whys(since n: Int) -> [String] {
+        Diag.q.sync {}
+        let raw = (try? String(contentsOf: Diag.url, encoding: .utf8)) ?? ""
+        return raw.split(separator: "\n").dropFirst(n).compactMap { (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any] }
+            .filter { $0["kind"] as? String == "notify" }.map { $0["why"] as? String ?? "" }
+    }
+    func mark() -> Int { Diag.q.sync {}; return ((try? String(contentsOf: Diag.url, encoding: .utf8)) ?? "").split(separator: "\n").count }
+    let keys = [AwayHours.enabledKey, AwayHours.startKey, AwayHours.endKey, AwayHours.interruptKey, AwayHours.migratedKey]
+    let saved = ["bannerBudget", "alwaysInterrupt", "quiet"].map { ($0, ud.object(forKey: $0)) }
+    for k in keys { ud.removeObject(forKey: k) }
+    ud.set(false, forKey: "quiet")
+    let grace = Core.outboxGrace
+    Core.outboxGrace = 0
+    var clock = at(4)
+    let c = Core(session: -9041), fresh = Core(session: -9042)
+    for x in [c, fresh] { x.awayCalendar = cal; x.awayClock = { clock } }
+    defer {
+        for (k, v) in saved { if let v { ud.set(v, forKey: k) } else { ud.removeObject(forKey: k) } }
+        for k in keys { ud.removeObject(forKey: k) }
+        c.resetBannerBudget(); c.questions = []; fresh.questions = []; Core.outboxGrace = grace
+    }
+    c.questions = []; c.alwaysInterrupt = Core.defaultAlwaysInterrupt
+    c.ping("#start 0")
+    func held(_ key: String, _ kind: String) {
+        c.ping(#"{"text": "\#(key): stuck?\nOptions: ok | no", "key": "\#(key)", "ping_kind": "\#(kind)"}"#)
+    }
+
+    // Rounds only (budget 0): the one question held at 04:00 doesn't banner at 08:00; it waits in the queue for the round
+    c.bannerBudget = 0; c.resetBannerBudget(); clock = at(4); c.lastBanner = nil
+    held("ws-z", "agent-stuck")
+    clock = at(8); var m = mark()
+    check("away budget: at budget 0 a lone held decision is kept by the budget at 08:00, not shown",
+          c.flushAwayHeld() == 1 && c.lastBanner == nil && whys(since: m) == ["budget"] && c.waiting.contains { $0.key == "ws-z" && $0.awayHeldAt == nil })
+
+    // An Always interrupt kind held overnight (CI outage: held by away hours, exempt from the budget) still banners
+    clock = at(4); held("ws-ci", "ci-outage")
+    clock = at(8, 1); m = mark()
+    check("away budget: at budget 0 a held Always interrupt kind still banners at 08:00",
+          c.flushAwayHeld() == 1 && c.lastBanner?["pingKind"] as? String == "ci-outage" && whys(since: m) == ["shown"])
+
+    // Several held: the round-up that opens the Decision Queue isn't a decision banner of its own
+    clock = at(4); c.lastBanner = nil; held("ws-r1", "agent-stuck"); held("ws-r2", "goal")
+    clock = at(8, 2)
+    check("away budget: at budget 0 several held questions still get their one round-up",
+          c.flushAwayHeld() == 2 && (c.lastBanner?["bannerID"] as? String)?.hasPrefix("away-summary:") == true)
+
+    // A held alert (no decision) keeps its banner
+    clock = at(4); c.lastBanner = nil
+    c.notify(title: "Agent finished", body: "pane done", subtitle: nil, reply: false, id: "term-b", pingKind: "agent-finished")
+    clock = at(8, 3)
+    check("away budget: at budget 0 a held terminal alert still banners", c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "pane done")
+
+    // After a restart the question's banner is rebuilt from questions.json: the budget still applies, the exemption too
+    var q = Question(text: "ws-q: restart?", options: ["ok"], ping: true, ts: at(4), key: "ws-q", kind: "agent-stuck")
+    var ex = Question(text: "ws-e: forge down?", options: ["ok"], ping: true, ts: at(4), key: "ws-e", kind: "forge-outage")
+    q.host = host; q.awayHeldAt = at(4); ex.host = host; ex.awayHeldAt = at(4)
+    fresh.bannerBudget = 0; fresh.questions = [q]; fresh.lastBanner = nil; fresh.ping("#start 0"); clock = at(9); m = mark()
+    check("away budget: after a restart a lone held decision rebuilt at budget 0 is kept by the budget",
+          fresh.flushAwayHeld() == 1 && fresh.lastBanner == nil && whys(since: m) == ["budget"])
+    fresh.questions = [ex]; m = mark()
+    check("away budget: after a restart a held Always interrupt kind rebuilt at budget 0 still banners",
+          fresh.flushAwayHeld() == 1 && fresh.lastBanner?["text"] as? String == "ws-e: forge down?" && whys(since: m) == ["shown"])
+
+    // Rebuilt Chief questions: a check-in or a watch is a decision (budget), a chat turn's reply you're waiting on isn't
+    for (kind, kept) in [("check-in", true), ("watch", true), ("chat", false)] {
+        var cq = Question(text: "Which \(kind)?", options: ["a", "b"], ping: false, ts: at(4), kind: kind)
+        cq.host = host; cq.awayHeldAt = at(4); fresh.questions = [cq]; fresh.lastBanner = nil; m = mark()
+        check("away budget: after a restart a held \(kind) question rebuilt at budget 0 is \(kept ? "kept by the budget" : "shown")",
+              fresh.flushAwayHeld() == 1 && (fresh.lastBanner == nil) == kept && whys(since: m) == [kept ? "budget" : "shown"])
+    }
+
+    // A custom kind in Always interrupt (its ping_kind is "custom") keeps its exemption across a restart
+    c.alwaysInterrupt = Core.defaultAlwaysInterrupt + ["release-window"]; fresh.alwaysInterrupt = c.alwaysInterrupt
+    clock = at(4)
+    c.ping(#"{"text": "ws-rw: ship the window?\nOptions: ok | no", "key": "ws-rw", "ping_kind": "custom", "kind": "release-window"}"#)
+    guard var rw = c.waiting.first(where: { $0.key == "ws-rw" }) else { return check("away budget: the custom-kind ping was asked", false) }
+    c.ping(#"{"resolve": "ws-rw", "why": "done"}"#)  // c's copy: only the relaunched one's matters here
+    guard let data = try? JSONEncoder().encode(rw), let back = try? JSONDecoder().decode(Question.self, from: data) else {
+        return check("away budget: the custom-kind ping round-trips through questions.json's encoding", false)
+    }
+    rw = back  // as questions.json saves it
+    clock = at(9); rw.id = UUID(); fresh.questions = [rw]; fresh.lastBanner = nil; m = mark()
+    check("away budget: after a restart a held custom Always interrupt kind (saved as custom) still banners at budget 0",
+          rw.budgetExempt == true && rw.awayHeldAt == at(4) && fresh.flushAwayHeld() == 1 && fresh.lastBanner?["text"] as? String == "ws-rw: ship the window?"
+          && whys(since: m) == ["shown"])
+    var plain = Question(text: "ws-rw2: ship it?", options: ["ok"], ping: true, ts: at(4), key: "ws-rw2", kind: "custom")
+    plain.host = host; plain.awayHeldAt = at(4); fresh.questions = [plain]; fresh.lastBanner = nil
+    check("away budget: (control: the same custom ping without the exemption is kept by the budget)", fresh.flushAwayHeld() == 1 && fresh.lastBanner == nil)
+
+    // A held ping asked again under another kind takes that kind's exemption (and loses the old one), custom kinds included
+    for (n, from, to, shows) in [(1, #""ping_kind": "custom", "kind": "release-window""#, #""ping_kind": "agent-stuck""#, false),
+                                 (2, #""ping_kind": "agent-stuck""#, #""ping_kind": "custom", "kind": "release-window""#, true),
+                                 (3, #""ping_kind": "custom", "kind": "night-job""#, #""ping_kind": "custom", "kind": "release-window""#, true),
+                                 (4, #""ping_kind": "custom", "kind": "release-window""#, #""ping_kind": "custom", "kind": "night-job""#, false)] {
+        clock = at(4); c.lastBanner = nil
+        c.ping(#"{"text": "ws-k\#(n): again?\nOptions: ok | no", "key": "ws-k\#(n)", \#(from)}"#)
+        c.ping(#"{"text": "ws-k\#(n): again?\nOptions: ok | no", "key": "ws-k\#(n)", \#(to)}"#)
+        clock = at(8, 20 + n); m = mark()
+        check("away budget: a held ping re-asked as \(to) at budget 0 is \(shows ? "shown" : "kept by the budget") at 08:00",
+              c.flushAwayHeld() == 1 && (c.lastBanner != nil) == shows && whys(since: m) == [shows ? "shown" : "budget"])
+    }
+    c.alwaysInterrupt = Core.defaultAlwaysInterrupt; fresh.alwaysInterrupt = Core.defaultAlwaysInterrupt
+
+    // Budget 3: the morning's held decision is the first of the three; two fresh ones banner, the third waits for the round
+    c.bannerBudget = 3; c.resetBannerBudget(); clock = at(4); c.lastBanner = nil
+    held("ws-h3", "agent-stuck")
+    clock = at(8, 10); m = mark()
+    let shown = c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-h3: stuck?"
+    for i in 0..<3 { held("ws-f\(i)", "agent-stuck") }
+    check("away budget: at budget 3 the held decision spends one, so only two of three fresh ones banner",
+          shown && whys(since: m) == ["shown", "shown", "shown", "budget"] && c.bannerBudgetUsed() == 3)
+
+    // Rebuilt after a restart at budget 3: it spends one too
+    fresh.bannerBudget = 3; c.resetBannerBudget(); var q3 = q; q3.id = UUID(); q3.awayHeldAt = at(4); fresh.questions = [q3]; m = mark()
+    check("away budget: after a restart a rebuilt held decision spends one of the day's three",
+          fresh.flushAwayHeld() == 1 && whys(since: m) == ["shown"] && fresh.bannerBudgetUsed() == 1)
 }

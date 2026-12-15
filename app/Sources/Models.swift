@@ -114,6 +114,7 @@ struct Question: Codable, Identifiable {
     var kind: String? = nil  // ping kind token (outbox "ping_kind", or "check-in"/"watch"/"chat" for chat questions); optional so old questions.json decodes
     var openedAt: Date? = nil  // first time the user opened this ping (banner, glance, queue, inbox, board); optional so old questions.json decodes
     var awayHeldAt: Date? = nil  // when away hours held its banner (#643): presented once that window ends. Optional so old questions.json decodes
+    var budgetExempt: Bool? = nil  // a ping whose custom `kind` was Always interrupt when asked (its `kind` here is "custom"): no daily budget. Optional so old questions.json decodes
     var record: String? = nil  // a ping's decisions.jsonl id (the outbox's "record"): how a relaunch finds its decision. Optional so old questions.json decodes
     /// A ping's answer on its way to its host (#643), saved so a quit before decisions.answer returns doesn't lose the question: the
     /// next launch asks that host (Core.reconcileSending) and reopens it, with its hold, if its decision is still open. Nil once settled.
@@ -250,6 +251,7 @@ struct HeldBanner {
     let pane: [String: Any]?
     let pingKind: String
     let ts: Date
+    var budget = false  // a decision banner: spends the daily budget when it's finally shown, as it would have then (#644)
 }
 /// An answer on its way (Core.answer): the dashboard's rows hear when it lands or fails.
 struct Answering { let q: Question; let text: String; var recorded = false }  // recorded: decisions.py already holds this answer (its record id)

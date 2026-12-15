@@ -2056,10 +2056,11 @@ final class Core: ObservableObject {
         let ws = (j["ws"] as? [String])?.filter { !$0.isEmpty }
         let delivery = normalizeDelivery(j["delivery"] as? String)
         let auto = j["auto"] as? [String: Any], aid = auto?["id"] as? String, chose = auto?["choice"] as? String
+        let exempt = (j["kind"] as? String).map { alwaysInterruptSet.contains(Self.normalizePingKind($0)) } == true  // a custom kind's ping_kind is "custom"
         if aid == nil, let i = questions.firstIndex(where: { mine($0) && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key && $0.deliveryPolicy == delivery }) {
             if let r = j["record"] as? String, questions[i].record != r { questions[i].record = r }  // asked again under a new record (its head moved): answer that one
-            if questions[i].kind != pk {  // re-classified: a held one is released by its new kind, its banner rebuilt with it (flushAwayHeld)
-                questions[i].kind = pk
+            if questions[i].kind != pk || (questions[i].budgetExempt == true) != exempt {  // re-classified: a held one is released by its new kind, its banner rebuilt with it (flushAwayHeld)
+                questions[i].kind = pk; questions[i].budgetExempt = exempt ? true : nil
                 heldBanners.removeAll { $0.questionID == questions[i].id }
             }
             logNotify(pingKind: pk, shown: false, why: bannerSuppression(pk, delivery: delivery) ?? "replaced", reply: session == 0)  // a desk/board/quiet/away repeat never had a banner to replace
@@ -2090,9 +2091,9 @@ final class Core: ObservableObject {
             q.suggest = Suggest(choice: ch, prob: (s["prob"] as? NSNumber)?.doubleValue ?? 0, count: (s["count"] as? NSNumber)?.intValue ?? 0,
                                 agree: (s["agree"] as? NSNumber)?.intValue ?? 0)
         }
+        if exempt { q.budgetExempt = true }  // kept for a banner rebuilt after a restart (flushAwayHeld), which only has `kind` (pk)
         questions.append(q)
         if !popoverShown() && fresh && q.inQueue { unread += 1; missed += 1 }
-        let exempt = (j["kind"] as? String).map { alwaysInterruptSet.contains(Self.normalizePingKind($0)) } == true  // a custom kind's ping_kind is "custom"
         notify(title: name, body: text, subtitle: nil, reply: true, id: nid, questionID: q.id, delivery: q.deliveryPolicy, pingKind: pk, ts: q.ts, budget: !exempt)
     }
 
@@ -2491,7 +2492,7 @@ final class Core: ObservableObject {
 
     private func post(_ b: HeldBanner) {
         notify(title: b.title, body: b.body, subtitle: b.subtitle, reply: b.reply, id: b.id, questionID: b.questionID, freeform: b.freeform,
-               pane: b.pane, pingKind: b.pingKind, ts: b.ts, bypassAway: true)
+               pane: b.pane, pingKind: b.pingKind, ts: b.ts, budget: b.budget, bypassAway: true)
     }
 
     /// Presents what away hours held once each item is due (AwayHours.isDue): one question as the banner it would have been,
@@ -2525,9 +2526,10 @@ final class Core: ObservableObject {
             if let b = byQuestion[q.id] { post(b) } else {  // held before a restart: rebuilt from the question
                 let pk = q.kind ?? Self.normalizePingKind(nil, key: q.key)
                 let title = q.ping ? name : pk == "check-in" ? "\(name): what to work on next" : pk == "watch" ? "\(name) asks" : name
+                let budget = q.inQueue && q.budgetExempt != true && (q.ping || pk == "check-in" || pk == "watch")  // as ping() and a Chief turn spend it
                 notify(title: title,
                        body: q.ping ? q.text : String(q.text.prefix(240)), subtitle: nil, id: bannerKey(for: q), questionID: q.id,
-                       freeform: !q.ping, pingKind: pk, ts: q.ts, bypassAway: true)
+                       freeform: !q.ping, pingKind: pk, ts: q.ts, budget: budget, bypassAway: true)
             }
         } else if due.count > 1 {
             let lines = due.prefix(2).map { $0.text.split(whereSeparator: \.isNewline).first.map { String($0.prefix(90)) } ?? "" }
@@ -2555,7 +2557,7 @@ final class Core: ObservableObject {
         if let why = asked ?? bannerSuppression(pk, delivery: policy, away: !bypassAway) {
             if asked == nil && why == "away" {  // held for the morning (flushAwayHeld), as it would have been posted
                 holdForAway(HeldBanner(questionID: questionID, heldAt: awayClock(), title: title, body: body, subtitle: subtitle, reply: reply, id: bid,
-                                       freeform: freeform, pane: pane, pingKind: pk, ts: ts))
+                                       freeform: freeform, pane: pane, pingKind: pk, ts: ts, budget: budget))
             }
             logNotify(pingKind: pk, shown: false, why: why, reply: canReply)
             return
