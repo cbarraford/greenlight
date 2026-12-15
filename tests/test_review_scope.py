@@ -133,6 +133,9 @@ finally:
     os.chdir(here)
     sys.argv = argv
 assert lifestage.record("reviewed", {"name": "octo/app#1"})["base"] == base
+# the scope line never fixes the reviewer count: a later round's fix review is one or three by the step's own rule
+line = orchestrate._review_round(r, r["mr"])
+assert "give the reviewers the step calls for" in line and "three reviewers" not in line, line
 # no head sha, target, iid or project on the MR: no scope line at all
 assert orchestrate._review_round(r, r["mr"] | {"sha": ""}) == "" == orchestrate._review_round(r | {"project": ""}, r["mr"])
 
