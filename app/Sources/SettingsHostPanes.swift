@@ -101,6 +101,7 @@ extension SettingsView {
     }
     @ViewBuilder var autonomyPane: some View {
         note("Greenlight learns from past answers and asks when it’s unsure.")
+        if let r = c.autonomy, let bars = r.writtenBar { fullSendBarBox(r, bars) }  // first, above The Desk: its (?) and rows are the form's first controls
         box("The Desk", aside: "Between rounds, desk pings collect quietly and ones that settle on their own are counted in the round banner. Past the daily budget, non-exempt banner pings wait for the next round.") {
             row("Round times", "Local 24-hour times (HH:MM, comma-separated). Empty turns off scheduled rounds.") {
                 VStack(alignment: .leading, spacing: DS.Space.s4) {
@@ -135,7 +136,6 @@ extension SettingsView {
         }.onAppear(perform: c.syncDeskDrafts).onDisappear { c.commitRoundTimes(); c.commitAlwaysInterrupt() }
         Group {
             if let r = c.autonomy {
-                if let bars = r.writtenBar { fullSendBarBox(r, bars) }  // first: its (?) and rows are the form's first controls
                 ForEach(r.candidates, id: \.kind) { cand in
                     banner("graduation", "\(Self.kindTitle[cand.kind] ?? cand.kind): \(cand.right) of \(cand.n) sure guesses were right. Let Greenlight answer these itself?") {
                         Button("Turn on") { c.setAutonomy(["--auto", cand.kind, "on"]) }
