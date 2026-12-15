@@ -138,6 +138,17 @@ line = orchestrate._review_round(r, r["mr"])
 assert "give the reviewers the step calls for" in line and "three reviewers" not in line, line
 # no head sha, target, iid or project on the MR: no scope line at all
 assert orchestrate._review_round(r, r["mr"] | {"sha": ""}) == "" == orchestrate._review_round(r | {"project": ""}, r["mr"])
+# the round limit (issue 668): the bundled greenlight lifecycle words it, and the `reviewed` brief quotes it once, through
+# the step's own action (greenlight._check_custom puts the step's whole text there), so a user copy's own text is what it quotes
+import greenlight
+RULE = ("If the second re-review still confirms a blocking finding, start a third only when it confirmed fewer blocking findings "
+        "than the first re-review; otherwise ask the user. Never start a fourth: if the third still confirms one, ask the user.")
+gl = r | {"project": "cbarraford/greenlight"}
+owner, action, _ = greenlight._check_custom("reviewed", gl["mr"] | {"labels": []}, gl)
+assert owner == "agent" and RULE in action and "each round's confirmed blocking count" in action, action
+gb = orchestrate.brief(gl | {"next": {"step": "reviewed", "owner": owner, "action": action}}, ws_state.blank("rv"))
+assert gb.count("Never start a fourth") == 1 and RULE in gb and "Review scope" in gb, gb
+assert greenlight._check_custom("reviewed", gl["mr"] | {"labels": ["reviewed"]}, gl) is None  # labelled: the step is done
 
 # main edits the same line, and the author merges it in elsewhere, resolving the conflict to text in neither parent; this
 # checkout fetches only the branch, so origin/main is stale when the brief is written

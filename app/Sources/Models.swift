@@ -113,8 +113,15 @@ struct Question: Codable, Identifiable {
     var inQueue: Bool { deliveryPolicy != "board" }
     var kind: String? = nil  // ping kind token (outbox "ping_kind", or "check-in"/"watch"/"chat" for chat questions); optional so old questions.json decodes
     var openedAt: Date? = nil  // first time the user opened this ping (banner, glance, queue, inbox, board); optional so old questions.json decodes
-    var record: String? = nil  // a ping's decisions.jsonl record id (the outbox's "record"): reconcile matches it exactly
-    var delivering: Bool? = nil  // a ping's answer sent to its host that hasn't reported back (Core.deliver); one left over at launch is checked there
+    var awayHeldAt: Date? = nil  // when away hours held its banner (#643): presented once that window ends. Optional so old questions.json decodes
+    var record: String? = nil  // a ping's decisions.jsonl id (the outbox's "record"): how a relaunch finds its decision. Optional so old questions.json decodes
+    /// A ping's answer on its way to its host (#643), saved so a quit before decisions.answer returns doesn't lose the question: the
+    /// next launch asks that host (Core.reconcileSending) and reopens it, with its hold, if its decision is still open. Nil once settled.
+    var sending: PendingAnswer? = nil
+}
+struct PendingAnswer: Codable, Equatable {
+    var since: Date
+    var heldAt: Date?  // the awayHeldAt the answer cleared, restored when it reopens
 }
 func normalizeDelivery(_ raw: String?) -> String {
     switch raw {
@@ -122,6 +129,127 @@ func normalizeDelivery(_ raw: String?) -> String {
     case "board": return "board"
     default: return "banner"
     }
+}
+
+/// App-only away hours (#643): hold banners during a local time window (default 03:00–08:00),
+/// except for always-interrupt ping kinds. Questions wait in the Decision Queue and are presented
+/// when away hours end. Backend automation keeps running overnight.
+struct AwayHours: Equatable {
+    static let enabledKey = "awayHoursEnabled"
+    static let startKey = "awayStartMinutes"
+    static let endKey = "awayEndMinutes"
+    static let interruptKey = "awayInterruptKinds"
+    static let migratedKey = "awayInterruptKindsMigrated"  // #643: the earlier builds' default list, saved untouched, became the new default
+
+    static let defaultStartMinutes = 3 * 60   // 03:00 local
+    static let defaultEndMinutes = 8 * 60     // 08:00 local
+    /// Crashed automation only. #643 asked for CI or forge outages "on a release branch" too, but there is no release-branch notion
+    /// (a ci-outage groups many workspaces, a forge-outage often names none), so matching the kind alone would wake you for any branch.
+    /// Both stay one switch away in Settings.
+    static let defaultInterruptKinds = ["automation-failed"]
+    /// The list this PR's first builds defaulted to: saved untouched (any order), it reads as the current default.
+    static let legacyDefaultInterruptKinds: Set<String> = ["ci-outage", "forge-outage", "automation-failed"]
+    static let interruptChoices: [(kind: String, title: String, hint: String)] = [
+        ("ci-outage", "CI outage", "Shared CI infrastructure failure or broken base branch"),
+        ("forge-outage", "Forge outage", "GitHub or GitLab is unreachable or auth failed"),
+        ("automation-failed", "Crashed automation", "A scheduled automation exited with an error"),
+        ("auth-outage", "Auth outage", "System One model login failed"),
+        ("trust-prompt", "Trust prompt", "An agent stopped on a trust confirmation"),
+        ("agent-stuck", "Agent stuck", "An agent needs input before it can continue"),
+    ]
+
+    var enabled: Bool
+    var startMinutes: Int   // 0..<1440 (minutes since local midnight)
+    var endMinutes: Int     // 0..<1440 (minutes since local midnight)
+    var interruptKinds: [String]
+
+    static func clampMinutes(_ raw: Int) -> Int {
+        let m = raw % 1440
+        return m < 0 ? m + 1440 : m
+    }
+
+    static func normalizeKinds(_ raw: [String]) -> [String] {
+        var seen = Set<String>(), out = [String]()
+        for item in raw {
+            let k = Core.normalizePingKind(item)
+            if k != "other", seen.insert(k).inserted { out.append(k) }
+        }
+        return out
+    }
+
+    /// The saved always-interrupt list, or the default when none is saved or it is the earlier builds' default unchanged.
+    /// Migrated once (`migratedKey`), so choosing those three again later is kept.
+    static func savedKinds(_ defaults: UserDefaults = ud) -> [String] {
+        if !defaults.bool(forKey: migratedKey) {
+            defaults.set(true, forKey: migratedKey)
+            if let raw = defaults.stringArray(forKey: interruptKey), Set(normalizeKinds(raw)) == legacyDefaultInterruptKinds {
+                defaults.removeObject(forKey: interruptKey)
+            }
+        }
+        return defaults.stringArray(forKey: interruptKey).map(normalizeKinds) ?? defaultInterruptKinds
+    }
+
+    static func load(from defaults: UserDefaults = ud) -> AwayHours {
+        let enabled = defaults.object(forKey: enabledKey) as? Bool ?? true
+        let start = (defaults.object(forKey: startKey) as? Int).map(clampMinutes) ?? defaultStartMinutes
+        let end = (defaults.object(forKey: endKey) as? Int).map(clampMinutes) ?? defaultEndMinutes
+        let kinds = savedKinds(defaults)
+        return AwayHours(enabled: enabled, startMinutes: start, endMinutes: end, interruptKinds: kinds)
+    }
+
+    /// True when `now` falls in `[start, end)` in `calendar`'s local timezone.
+    /// Wraps past midnight when `start > end` (e.g. 23:00–07:00). Equal start and end never hold banners.
+    func isAway(at now: Date = Date(), calendar: Calendar = .current) -> Bool {
+        guard enabled else { return false }
+        let s = Self.clampMinutes(startMinutes), e = Self.clampMinutes(endMinutes)
+        guard s != e else { return false }
+        let comps = calendar.dateComponents([.hour, .minute], from: now)
+        let m = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
+        return s < e ? (m >= s && m < e) : (m >= s || m < e)
+    }
+
+    /// True when this ping kind bypasses away hours and banners immediately.
+    func interrupts(_ pingKind: String) -> Bool {
+        let pk = Core.normalizePingKind(pingKind)
+        return interruptKinds.contains(pk)
+    }
+
+    /// True when a banner for `pingKind` should be held right now.
+    func shouldHold(pingKind: String, at now: Date = Date(), calendar: Calendar = .current) -> Bool {
+        isAway(at: now, calendar: calendar) && !interrupts(pingKind)
+    }
+
+    static func formatMinutes(_ minutes: Int) -> String {
+        let m = clampMinutes(minutes)
+        return String(format: "%02d:%02d", m / 60, m % 60)
+    }
+
+    static var timeStops: [Int] { Array(stride(from: 0, to: 1440, by: 30)) }
+
+    /// True when an item held at `heldAt` should be presented at `now`: away hours are over (or off), its kind interrupts now,
+    /// or the window it was held in has ended since (a Mac asleep from 07:30 to 04:30 the next day still presents it on waking).
+    func isDue(heldAt: Date, pingKind: String, at now: Date, calendar: Calendar) -> Bool {
+        guard shouldHold(pingKind: pingKind, at: now, calendar: calendar) else { return true }
+        let e = Self.clampMinutes(endMinutes)
+        guard let end = calendar.nextDate(after: heldAt, matching: DateComponents(hour: e / 60, minute: e % 60), matchingPolicy: .nextTime) else { return true }
+        return end <= now
+    }
+}
+
+/// A banner held during away hours, kept as notify was asked to post it so the morning shows the same title, subtitle and body.
+/// A question's also sets `Question.awayHeldAt`, which survives a restart (this list doesn't: the question's banner is rebuilt then).
+struct HeldBanner {
+    var questionID: UUID?
+    let heldAt: Date
+    let title: String
+    let body: String
+    let subtitle: String?
+    let reply: Bool
+    let id: String
+    let freeform: Bool
+    let pane: [String: Any]?
+    let pingKind: String
+    let ts: Date
 }
 /// An answer on its way (Core.answer): the dashboard's rows hear when it lands or fails.
 struct Answering { let q: Question; let text: String; var recorded = false }  // recorded: decisions.py already holds this answer (its record id)

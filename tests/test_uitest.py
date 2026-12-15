@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -2119,6 +2120,124 @@ def verify_queue_mid_ride(ui1: uitest.UITestSession) -> None:
         print(f"ok  {what}: lands up with the queue open and the keys")
 
 
+def verify_away_hours(ui1: uitest.UITestSession) -> None:
+    """Issue 643, through real `greenlight.py ping` calls (the outbox with each kind's delivery) and the banner router: a Banner
+    kind at 04:00 makes no banner but waits in the Decision Queue; a CI outage is held too (not an always-interrupt default: no
+    release-branch notion), while a crashed automation still banners; after 08:00 the held one is shown; several held become one
+    round-up whose click opens the Decision Queue with them in it; a Desk control waits in the queue and is never replayed.
+    The pinned clock is reset however it ends."""
+    assert ui1.home
+    run = uuid.uuid4().hex[:6]  # greenlight.py ping skips a key asked in the last day: a rerun in this session gets its own
+    keys = tuple(f"@away-uitest-{n}-{run}" for n in ("1", "2", "3", "ci", "auto", "desk"))
+
+    def line(ev: dict) -> None:
+        with open(ui1.home / "outbox.jsonl", "a") as f:
+            f.write(json.dumps({"ts": time.time(), **ev}) + "\n")
+
+    def cli(*args: str) -> None:  # the CLI the backend uses (greenlight.py), under this session's home
+        out = subprocess.run([sys.executable, str(ROOT / "scripts" / "greenlight.py"), *args],
+                             env={**os.environ, "GREENLIGHT_HOME": str(ui1.home)}, capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, out.stderr
+
+    def put(text: str, key: str, kind: str, delivery: str = "banner") -> None:  # each kind with its own delivery, as the backend sends it
+        box = ui1.home / "outbox.jsonl"
+        before = box.stat().st_size if box.exists() else 0
+        cli("ping", "--key", key, "--kind", kind, f"{text}\nOptions: ok | later")
+        with open(box, "rb") as f:
+            f.seek(before)
+            new = [json.loads(b) for b in f.read().splitlines() if b.strip()]
+        sent = [e for e in new if e.get("key") == key]
+        assert sent and sent[-1].get("delivery") == delivery and sent[-1].get("ping_kind") == kind, (key, new)
+
+    def queued(texts: list[str]) -> None:  # rows in the Decision Queue itself (dqItems), not just asked
+        js = f"(() => {{ const all = JSON.stringify(dqItems()); return {json.dumps(texts)}.every(t => all.includes(t)) }})()"
+        ui1.wait_for("dashboard", js, timeout=20)
+
+    try:
+        st = ui1.action("awayClock", hour=4, clearBanner=True)
+        assert st["ok"] and st["away"] and st["enabled"] and (st["start"], st["end"]) == (180, 480), st
+        assert st["interrupt"] == ["automation-failed"], st
+        put("away-one: agent stuck?", keys[0], "agent-stuck")
+        put("away-ci: CI is down on fix-auth?", keys[3], "ci-outage")
+        queued(["away-one: agent stuck?", "away-ci: CI is down on fix-auth?"])
+        time.sleep(0.5)
+        assert ui1.action("lastBanner")["info"] is None, "a ping (or a CI outage) at 04:00 made a banner"
+        cli("resolve", keys[3], "uitest: CI back")
+        put("uitest nightly crashed?", keys[4], "automation-failed")
+        wait_state(ui1, lambda _s: (b := ui1.action("lastBanner")["info"]) and b.get("text") == "uitest nightly crashed?",
+                   "the crashed automation banner at 04:00", timeout=20.0)
+        cli("resolve", keys[4], "uitest done")
+        print("ok  away hours: a 04:00 Banner ping and a CI outage wait in the Decision Queue with no banner; a crashed automation still banners")
+
+        st = ui1.action("awayClock", hour=8, minute=30, clearBanner=True)
+        one = st["lastBanner"]
+        assert not st["away"] and st["flushed"] == 1 and one and one["text"] == "away-one: agent stuck?" and one.get("questionID"), st
+        assert ui1.action("awayClock", hour=8, minute=31)["flushed"] == 0, "presented twice"
+        print("ok  away hours: at 08:30 the held ping is shown once, as its own banner (the resolved CI outage isn't)")
+
+        ui1.action("awayClock", hour=5, clearBanner=True)
+        put("away-two: stuck again?", keys[1], "agent-stuck")
+        put("away-three: keep draft?", keys[2], "keep-draft")
+        put("away-desk: goal?", keys[5], "goal", delivery="desk")
+        queued(["away-two: stuck again?", "away-three: keep draft?", "away-desk: goal?"])
+        st = ui1.action("awayClock", hour=8)
+        summary = st["lastBanner"]
+        assert st["flushed"] == 2 and summary and summary.get("openQueue") is True and "away-two: stuck again?" in summary["text"], st
+        assert "away-three: keep draft?" in summary["text"] and "away-desk" not in summary["text"], ("the round-up's two, not the Desk ping", summary)
+        ui1.eval("dashboard", "ui.dq.open && dqClose(true)")
+        time.sleep(0.4)  # dqToggle counts presses 300 ms apart as one
+        assert ui1.action("bannerClick", info=summary)["ok"]
+        ui1.wait_for("dashboard", "ui.dq.open && ['away-two: stuck again?', 'away-three: keep draft?', 'away-desk: goal?']"
+                     ".every(t => JSON.stringify(dqItems()).includes(t))", timeout=10)
+        ui1.eval("dashboard", "dqClose(true)")
+        print("ok  away hours: two held become one round-up at 08:00; clicking it opens the Decision Queue with them; the Desk one waits there unreplayed")
+    finally:
+        for k in keys:  # greenlight.py resolve: the backend's decisions and pinged.json close too, not just the app's rows
+            try:
+                cli("resolve", k, "uitest done")
+            except Exception as e:  # noqa: BLE001 - cleanup: never mask the failure that got us here
+                print(f"warn: away-hours resolve {k}: {e}")
+                with contextlib.suppress(Exception):
+                    line({"resolve": k, "why": "uitest done"})
+        try:  # the resolves land before the clock moves on, so a ping left held by a failure isn't presented
+            texts = ["away-one", "away-ci", "away-two", "away-three", "away-desk", "uitest nightly crashed"]  # no --ws: rows in the queue, not ui.bell.asked
+            ui1.wait_for("dashboard", f"(() => {{ const all = JSON.stringify(dqItems()); return !{json.dumps(texts)}.some(t => all.includes(t)) }})()",
+                         timeout=20)
+        except Exception as e:  # noqa: BLE001 - cleanup: never mask the failure that got us here
+            print(f"warn: away-hours cleanup: {e}")
+        ui1.action("awayClock", reset=True, clearBanner=True)
+
+
+def verify_away_settings(ui: uitest.UITestSession, shot_dir: Path) -> None:
+    """Settings › Autonomy › Away hours, by real clicks: its last switch (Agent stuck) joins the always-interrupt list and leaves it.
+    The clicks start with the form at its top, the switch below the fold: SettingsSwitch has to scroll it into the clip first."""
+    def fit(why, predicate):
+        deadline = time.monotonic() + 15
+        while True:
+            state = ui.action("settingsFit")
+            if state["ok"] and predicate(state):
+                assert not state["outside"], (why, state)
+                return state
+            assert time.monotonic() < deadline, (why, state)
+            time.sleep(0.1)
+
+    assert ui.action("openSettings", tab="Autonomy")["ok"]
+    tall = ui.state()["windows"]["settings"]["height"] + 300  # the host's report loaded above it: Agent stuck, the form's last row, is below the fold at its top
+    st = fit("Autonomy with away hours", lambda s: s["tab"] == "Autonomy" and s["awayEnabled"] is True and s["switches"] >= 7 and s["formHeight"] > tall)
+    assert "agent-stuck" not in st["awayKinds"], st
+    assert ui.action("scroll", window="settings", height=1200)["ok"]
+    shot = shot_dir / "settings-away-hours.png"
+    assert ui.screenshot(shot, window="settings")["ok"]
+    assert_png(shot)
+    assert ui.action("scroll", window="settings", height=0)["ok"]
+    press(ui, "click:SettingsSwitch~-1@settings")  # the last switch: Agent stuck
+    fit("Agent stuck always interrupts", lambda s: "agent-stuck" in s["awayKinds"])
+    press(ui, "click:SettingsSwitch~-1@settings")
+    fit("Agent stuck back off", lambda s: "agent-stuck" not in s["awayKinds"])
+    assert ui.action("closeSettings")["ok"]
+    print("ok  Settings › Autonomy › Away hours: a real click on an always-interrupt switch saves it, and again clears it")
+
+
 def l1_floors(ui1: uitest.UITestSession, lid: int) -> tuple[bool, bool]:
     """(Center, Basement): which of L1 `lid`'s floors is in front."""
     o = next(o for o in ui1.action("l1State")["l1"]["others"] if o["id"] == lid)
@@ -2790,6 +2909,7 @@ def main() -> None:
         verify_composer_keeps_keys(ui1)
         verify_queue_keeps_composer_keys(ui1)
         verify_queue_mid_ride(ui1)
+        verify_away_hours(ui1)
         verify_window_floor_bars(ui1)
         verify_trees_and_ride_queues(ui1)
         verify_native_stats(ui1, shot_dir)
@@ -2865,6 +2985,7 @@ def main() -> None:
         verify_fullsend_panel(ui3, shot_dir)
         verify_sheet_keeps_control(ui3)
         verify_settings_controls(ui3, shot_dir)
+        verify_away_settings(ui3, shot_dir)
         assert_clean_web(ui3, "ui3")
         dual_host.result()
 

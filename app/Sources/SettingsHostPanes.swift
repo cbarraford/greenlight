@@ -160,7 +160,7 @@ extension SettingsView {
                     }
                 }
                 if let delivery = r.delivery, !delivery.isEmpty {
-                    box("Ping delivery", aside: "Banner raises a notification. Desk lists it in the Decision Queue and glance count with no banner. Board shows it on the workspace's card only. Quiet silences all banners.") {
+                    box("Ping delivery", aside: "Banner raises a notification. Desk lists it in the Decision Queue and glance count with no banner. Board shows it on the workspace's card only. Quiet silences banners; away hours hold them until they end.") {
                         ForEach(delivery, id: \.kind) { item in
                             let title = Self.deliveryTitle[item.kind] ?? Self.kindTitle[item.kind] ?? item.kind
                             row(title, item.kind) {
@@ -190,6 +190,57 @@ extension SettingsView {
                 banner("alert", c.autonomyNote) { Button("Retry", action: c.loadAutonomy) }
             }
         }.onAppear(perform: c.loadAutonomy)
+        awayHoursBox  // the app's own: shown before the host's autonomy loads, and when it can't
+    }
+
+    private func awayInterruptBinding(_ kind: String) -> Binding<Bool> {
+        Binding(
+            get: { c.awayInterruptKinds.contains(kind) },
+            set: { on in
+                var list = c.awayInterruptKinds
+                if on {
+                    if !list.contains(kind) { list.append(kind) }
+                } else {
+                    list.removeAll { $0 == kind }
+                }
+                c.awayInterruptKinds = list
+            }
+        )
+    }
+
+    @ViewBuilder var awayHoursBox: some View {
+        let startStops = AwayHours.timeStops.contains(c.awayStartMinutes) ? AwayHours.timeStops : (AwayHours.timeStops + [c.awayStartMinutes]).sorted()
+        let endStops = AwayHours.timeStops.contains(c.awayEndMinutes) ? AwayHours.timeStops : (AwayHours.timeStops + [c.awayEndMinutes]).sorted()
+        let sameTimes = c.awayStartMinutes == c.awayEndMinutes
+        let hoursHint = !c.awayHoursEnabled
+            ? "Local time on this Mac."
+            : sameTimes
+            ? "Start and end match — no banners are held."
+            : "Local time on this Mac. Held questions wait in the Decision Queue until \(AwayHours.formatMinutes(c.awayEndMinutes))."
+        // Off: what happens to pending questions is said on the toggle's own row, at full contrast, not in the dimmed group below (#643)
+        let toggleHint = c.awayHoursEnabled ? "Default 03:00–08:00 local time."
+            : "Off — banners aren't held, and questions held overnight are shown shortly (once Quiet is off, if it's on)."
+        box("Away hours", aside: "App only: banners are held during these hours while the backend keeps working overnight. Held questions appear when away hours end.") {
+            toggleRow("Hold banners during away hours", toggleHint, $c.awayHoursEnabled)
+            dependent(off: !c.awayHoursEnabled) {
+                row("Hours", hoursHint) {
+                    Picker("Away hours start", selection: $c.awayStartMinutes) {
+                        ForEach(startStops, id: \.self) { Text(AwayHours.formatMinutes($0)).tag($0) }
+                    }.labelsHidden().fixedSize()  // the hidden title is its one accessibility name (#643: a second label read it twice)
+                    Text("to").font(ds(DS.TypeRole.label)).foregroundColor(sub)
+                    Picker("Away hours end", selection: $c.awayEndMinutes) {
+                        ForEach(endStops, id: \.self) { Text(AwayHours.formatMinutes($0)).tag($0) }
+                    }.labelsHidden().fixedSize()
+                }
+                ruled(VStack(alignment: .leading, spacing: DS.Space.s2) {
+                    Text("Always interrupt").font(ds(DS.TypeRole.label)).foregroundColor(sub)
+                    note("These kinds still raise a banner during away hours.")
+                }.padding(.horizontal, DS.Space.s16).padding(.top, DS.Space.s12).padding(.bottom, DS.Space.s4).frame(maxWidth: .infinity, alignment: .leading))
+                ForEach(AwayHours.interruptChoices, id: \.kind) { choice in
+                    toggleRow(choice.title, choice.hint, awayInterruptBinding(choice.kind))
+                }
+            }
+        }
     }
 
     // Projects: the Basement's projects.json on this Mac ([{id, name, repos, dirs, dir?}]), saved as you change them. The one editor for them

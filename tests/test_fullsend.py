@@ -3422,3 +3422,48 @@ def test_parked_worker_on_an_unchanged_failure_is_not_redispatched_every_tick(re
         if launches:
             row["agent"].update(state="waiting", type=launches[-1][0], last="Parked until main passes native-ui. Next: none")
     assert len(launches) == orchestrate.MAX_AUTO_ATTEMPTS
+
+
+def test_a_members_worker_brief_says_not_to_ask_about_lifecycle_steps(gl_home: Path, tmp_path: Path) -> None:
+    """Issue 667: Full send workers asked the user "start a fresh verifier?" or "push now?", steps Greenlight runs itself, and
+    each became an agent-waiting question. A member's brief tells it to finish the step and end its turn; a non-member's brief
+    is unchanged. Both keep the rule to ask with AskUserQuestion when only the user can answer."""
+    wt = tmp_path / "wt7"
+    wt.mkdir()
+    r = _row(str(wt), step="freeform")
+    r["mr"] = {}
+    r["next"] = {"step": "freeform", "owner": "agent", "action": "work toward goal", "cmd": None}
+    ws_state.observe(r)
+    ask = "ask me with the AskUserQuestion tool"
+    plain = orchestrate.brief(r, ws_state.load("ws-7"))
+    assert ask in plain and orchestrate.FULL_SEND_RULE not in plain and "Full send is on" not in plain
+    fullsend.set_member(str(wt), "ws-7", "ws-7", True, wid="wt-7", branch="b7")
+    member = orchestrate.brief(r, ws_state.load("ws-7"))
+    assert ask in member and orchestrate.FULL_SEND_RULE in member
+    assert "starting a verifier" in member and "end your turn" in member and "product, scope or goal decision" in member
+    assert "Don't ask about a step the lifecycle already defines" in member  # the prohibition itself, not only the constant
+    assert plain.replace("gate push --execute", "") == member.replace(orchestrate.FULL_SEND_RULE + "\n", "").replace(
+        "gate push --execute --full-send-generation " + fullsend.generation(r), "")  # nothing else differs but the push pin
+
+
+def test_a_members_lost_step_question_is_not_asked_again(gl_home: Path, tmp_path: Path) -> None:
+    """Issue 667 review: a member's session that ended on "Should I start a fresh verifier?" left that question for the
+    next worker with "ask it again", contradicting the Full send rule. A member's replay says not to re-ask a lifecycle step: do its own part, end the turn;
+    a non-member's replay is unchanged."""
+    wt = tmp_path / "wt7"
+    wt.mkdir()
+    r = _row(str(wt), step="freeform")
+    r["mr"] = {}
+    r["next"] = {"step": "freeform", "owner": "agent", "action": "work toward goal", "cmd": None}
+    ws_state.observe(r)
+    q = "Should I start a fresh verifier?"
+    greenlight.remember_ask(r["id"], q)
+    plain = orchestrate.brief(r, ws_state.load("ws-7"))
+    again = "If the user's answer isn't in this brief, ask it again with the AskUserQuestion tool"
+    assert q in plain and again in plain and orchestrate.LOST_STEP_QUESTION not in plain
+    fullsend.set_member(str(wt), "ws-7", "ws-7", True, wid="wt-7", branch="b7")
+    member = orchestrate.brief(r, ws_state.load("ws-7"))
+    assert q in member and again in member  # a genuine user question is still asked again
+    assert "don't ask it again: do only your own brief's part and end your turn" in member
+    assert "Still ask it when the lifecycle says to ask me" in member  # the lifecycle's own escalations survive
+    assert member.index("don't ask it again") > member.index(again)  # the exception follows the replay

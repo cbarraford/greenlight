@@ -35,7 +35,9 @@ final class Core: ObservableObject {
             try? FileManager.default.createDirectory(at: transcriptFile.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? JSONEncoder().encode(msgs.suffix(300).map(\.saved)).write(to: transcriptFile, options: .atomic)
         }
-        questions = (try? JSONDecoder().decode([Question].self, from: Data(contentsOf: questionsURL))) ?? []
+        let loaded = (try? JSONDecoder().decode([Question].self, from: Data(contentsOf: questionsURL))) ?? []
+        _questions = Published(initialValue: loaded)  // not through didSet: loading isn't a change, so a file that didn't decode stays as it was
+        launchPending = Set(loaded.filter { $0.sending != nil }.map(\.id))
         context = ud.integer(forKey: meterKeys.context); window = ud.integer(forKey: meterKeys.window)
         DispatchQueue.main.async { [weak self] in self?.resumeTurn() }  // a reply that was running when the app quit
     }
@@ -58,7 +60,8 @@ final class Core: ObservableObject {
     private(set) var approvalsRev = 0
     private var shownCache: [Msg]?
     private var questionCache: [UUID: Question]?
-    private let persistQ = DispatchQueue(label: "greenlight.persist", qos: .utility)
+    let persistQ = DispatchQueue(  // internal: a test queues an older write on it
+       label: "greenlight.persist", qos: .utility)
     private var transcriptSaveWork: DispatchWorkItem?
     private var questionsSaveWork: DispatchWorkItem?
     private var sentSaveWork: DispatchWorkItem?
@@ -122,17 +125,18 @@ final class Core: ObservableObject {
         transcriptSaveWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
-    /// What questions.json keeps: every open question, every answer still on its way (checked at launch), and the last 20 answered.
+    /// What questions.json keeps: every open question and every answer still sending (#643: a relaunch reconciles it), plus the 20 newest other answers.
     static func persisted(_ qs: [Question]) -> [Question] {
-        let open = qs.filter { $0.answer == nil || $0.delivering == true }
-        return (open + qs.filter { $0.answer != nil && $0.delivering != true }.suffix(20)).sorted { $0.ts < $1.ts }
+        let kept = { (q: Question) in q.answer == nil || q.sending != nil }
+        return (qs.filter(kept) + qs.filter { !kept($0) }.suffix(20)).sorted { $0.ts < $1.ts }
     }
+    private var questionsChanged = false  // the quit flush writes questions.json only then: one that didn't load is never replaced by []
     private func saveQuestions() {
-        let keep = Self.persisted(questions)
+        questionsChanged = true
         let url = questionsURL
         if unittest {
             try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-            try? JSONEncoder().encode(keep).write(to: url, options: .atomic)
+            try? JSONEncoder().encode(Self.persisted(questions)).write(to: url, options: .atomic)
             return
         }
         questionsSaveWork?.cancel()
@@ -149,23 +153,22 @@ final class Core: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
     func flushPersistence() {
+        persistQ.sync {}  // first: an older write still queued there must not land over this final snapshot (#643: a sending mark)
         if let w = transcriptSaveWork {
             w.cancel(); transcriptSaveWork = nil
             let latest = msgs.suffix(300).map(\.saved)
             try? FileManager.default.createDirectory(at: transcriptFile.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? JSONEncoder().encode(latest).write(to: transcriptFile, options: .atomic)
         }
-        if let w = questionsSaveWork {
-            w.cancel(); questionsSaveWork = nil
-            let latest = Self.persisted(questions)
+        questionsSaveWork?.cancel(); questionsSaveWork = nil
+        if questionsChanged {  // whether or not a save is pending: the queue's last write may be older
             try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-            try? JSONEncoder().encode(latest).write(to: questionsURL, options: .atomic)
+            try? JSONEncoder().encode(Self.persisted(questions)).write(to: questionsURL, options: .atomic)
         }
         if let w = sentSaveWork {
             w.cancel(); sentSaveWork = nil
             ud.set(try? JSONEncoder().encode(sent), forKey: "sent")
         }
-        persistQ.sync {}
     }
     static let approvalTTL: TimeInterval = 3600  // matches chat.py APPROVAL_TTL
     /// A reply's choices still open in this chat, asked since you last did anything here: the chat is already asking you,
@@ -573,6 +576,163 @@ final class Core: ObservableObject {
     @Published var settingsRepo = ""  // the hover card's "Edit <repo>'s prompt…": Repositories opens on it
     @Published var orbsHidden = ud.bool(forKey: "orbsHidden") { didSet { ud.set(orbsHidden, forKey: "orbsHidden") } }
     @Published var quiet = ud.bool(forKey: "quiet") { didSet { ud.set(quiet, forKey: "quiet") } }  // the glance's Quiet: no banners; questions still wait in the inbox
+    // MARK: away hours (#643, app-only)
+    /// --uitest/--unittest pin midday so banner tests never land in the real away window; tests move it to the hour they need.
+    static let defaultAwayClock: () -> Date = (uitest || unittest)
+        ? { Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: Date()) ?? Date() } : { Date() }
+    var awayClock: () -> Date = Core.defaultAwayClock
+    var awayCalendar: Calendar = .autoupdatingCurrent  // follows a time zone change, as "local time on this Mac" says
+    @Published var awayHoursEnabled = ud.object(forKey: AwayHours.enabledKey) as? Bool ?? true {
+        didSet { ud.set(awayHoursEnabled, forKey: AwayHours.enabledKey); flushAwayHeld() }
+    }
+    @Published var awayStartMinutes = (ud.object(forKey: AwayHours.startKey) as? Int).map(AwayHours.clampMinutes) ?? AwayHours.defaultStartMinutes {
+        didSet {
+            let clamped = AwayHours.clampMinutes(awayStartMinutes)
+            if awayStartMinutes != clamped { awayStartMinutes = clamped }  // an assignment inside didSet doesn't run it again: save here
+            ud.set(clamped, forKey: AwayHours.startKey); flushAwayHeld()
+        }
+    }
+    @Published var awayEndMinutes = (ud.object(forKey: AwayHours.endKey) as? Int).map(AwayHours.clampMinutes) ?? AwayHours.defaultEndMinutes {
+        didSet {
+            let clamped = AwayHours.clampMinutes(awayEndMinutes)
+            if awayEndMinutes != clamped { awayEndMinutes = clamped }  // an assignment inside didSet doesn't run it again: save here
+            ud.set(clamped, forKey: AwayHours.endKey); flushAwayHeld()
+        }
+    }
+    @Published var awayInterruptKinds = AwayHours.savedKinds() {
+        didSet {
+            let norm = AwayHours.normalizeKinds(awayInterruptKinds)
+            if awayInterruptKinds != norm { awayInterruptKinds = norm }
+            ud.set(norm, forKey: AwayHours.interruptKey); flushAwayHeld()  // a kind that interrupts now lets its held ones go
+        }
+    }
+    var awayHoursConfig: AwayHours { AwayHours.load(from: ud) }
+    private var heldBanners: [HeldBanner] = []
+    /// An answer on its way (#643): the question's held banner, if away hours held it, and how a resolve or a newer ping closed it
+    /// meanwhile. A delivery that fails (answerBack) reopens it, held with that banner, or leaves it closed; one that lands settles it.
+    private var answersSending: [UUID: (banner: HeldBanner?, closed: String?, at: Int)] = [:], answerSeq = 0  // at: answerSeq, not a clock
+    private func settleAnswer(_ id: UUID) { answersSending.removeValue(forKey: id); unmarkSending(id) }
+    /// Its saved Question.sending goes too: this run heard how the answer ended, so a relaunch has nothing to reconcile.
+    private func unmarkSending(_ id: UUID) {
+        launchPending.remove(id)
+        for i in questions.indices where questions[i].id == id && questions[i].sending != nil { questions[i].sending = nil }
+    }
+    /// A resolve or a newer ask closed a decision whose answer an earlier run left sending: it stays answered, whatever a lookup said.
+    private func unmarkEarlierSends(where match: (Question) -> Bool) {
+        for i in questions.indices where questions[i].sending != nil && answersSending[questions[i].id] == nil && match(questions[i]) {
+            questions[i].sending = nil
+        }
+    }
+    /// The answers this launch found still sending (an earlier run quit first): the only ones it reconciles. Its own sends settle
+    /// through deliver(), even one the in-flight cap stopped tracking.
+    private var launchPending = Set<UUID>()  // set in init, from questions.json
+    private var reconciling = Set<UUID>(), reconcileBackoff: [String: TimeInterval] = [:], reconcileRetrying = Set<String>()  // by hostNorm
+    /// No answer an earlier run left sending still waits for its host's first word (Desk rounds count what that word restores).
+    /// A host whose lookup failed counts as settled: its retries go on, but a dead link never holds a round back.
+    var sendsReconciled: Bool {
+        !questions.contains { launchPending.contains($0.id) && $0.ping && $0.answer != nil && $0.sending != nil
+            && reconcileBackoff[hostNorm(askedOn($0))] == nil }
+    }
+    /// Runs a reconcile retry later (tests: capture it and run it themselves).
+    var scheduleReconcile: (TimeInterval, @escaping () -> Void) -> Void = { secs, run in DispatchQueue.main.asyncAfter(deadline: .now() + secs, execute: run) }
+    /// How long after an answer started sending a relaunch waits before asking about it: a quit's own decisions.answer may still be writing.
+    static var reconcileAfter: TimeInterval = 30
+    /// Ping answers an earlier run left sending (it quit before decisions.answer returned): once `h`'s outbox starts, ask `h` which
+    /// decisions are still open. Each one still open there comes back to the queue, with its away hold; a delivered or closed one stays
+    /// answered. A failed lookup tries again with backoff (and at the next #start). This run's own answers on their way are not touched.
+    func reconcileSending(on h: String, now: Date = Date()) {
+        let marked = questions.filter { launchPending.contains($0.id) && $0.ping && $0.answer != nil && $0.sending != nil
+            && answersSending[$0.id] == nil && !reconciling.contains($0.id) && sameHost(askedOn($0), h) }
+        let ids = marked.filter { now.timeIntervalSince($0.sending?.since ?? now) >= Self.reconcileAfter }.map(\.id)
+        if ids.count < marked.count, let soonest = marked.compactMap({ $0.sending?.since }).max() {  // too fresh: ask once they're settled
+            retryReconcile(on: h, after: Self.reconcileAfter - now.timeIntervalSince(soonest) + 1)
+        }
+        guard !ids.isEmpty else { return }
+        reconciling.formUnion(ids)
+        var out = ""
+        _ = ssh("\(pyCmd(on: h))/decisions.py list --open --json", on: h, onLine: { out += $0 + "\n" }, onExit: { [weak self] rc in
+            guard let self else { return }
+            self.reconciling.subtract(ids)
+            guard rc == 0, let recs = out.data(using: .utf8).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }) else {
+                let wait = min(600, (self.reconcileBackoff[hostNorm(h)] ?? 30) * 2)
+                self.reconcileBackoff[hostNorm(h)] = wait
+                return self.retryReconcile(on: h, after: wait)
+            }
+            self.reconcileBackoff[hostNorm(h)] = nil
+            self.reopenUnsent(Set(ids), open: recs, on: h)
+        })
+    }
+    private func retryReconcile(on h: String, after secs: TimeInterval) {  // one waiting retry per host, however many #starts fail
+        guard reconcileRetrying.insert(hostNorm(h)).inserted else { return }
+        scheduleReconcile(max(1, secs)) { [weak self] in
+            self?.reconcileRetrying.remove(hostNorm(h))
+            self?.reconcileSending(on: h)
+        }
+    }
+    /// `open`: decisions.py's open records on `h`. A marked answer whose decision is among them never landed: it waits again, held as
+    /// before, and its reply is kept in chat (a typed one has no other copy). Matched by record id; one saved without it by key and wording.
+    func reopenUnsent(_ ids: Set<UUID>, open recs: [[String: Any]], on h: String) {
+        var qs = questions, back: [(Question, String)] = []
+        for i in qs.indices where ids.contains(qs[i].id) && qs[i].sending != nil && answersSending[qs[i].id] == nil {
+            let q = qs[i], heldAt = q.sending?.heldAt
+            qs[i].sending = nil; launchPending.remove(q.id)  // settled: answered again, it is this run's own send
+            let isOpen = recs.contains { r in
+                if let id = q.record { return r["id"] as? String == id }
+                return r["via"] as? String == "ping" && r["question"] as? String == q.text && r["key"] as? String == q.key
+            }
+            guard let text = q.answer, isOpen,
+                  !qs.contains(where: { $0.id != q.id && $0.ping && $0.answer == nil && $0.key == q.key && (q.key != nil || $0.text == q.text)
+                      && sameHost(askedOn($0), h) }) else { continue }  // asked again since: that one is the open question
+            qs[i].answer = nil
+            if qs[i].awayHeldAt == nil { qs[i].awayHeldAt = heldAt }
+            back.append((qs[i], text))
+        }
+        questions = qs  // one write, not one per question
+        for (q, text) in back {
+            let why = "Greenlight quit before your answer reached \(hostDisplayName(h))"
+            let whereNow = q.inQueue ? "in the Decision Queue" : "on its workspace card"
+            msgs.append(Msg(.note, "\(why). The question is back \(whereNow).\nQuestion: \(q.text)\nYour answer: \(text)"))
+            onAnswer(q, text, "failed", why)
+        }
+    }
+    /// Delivered (decisions.py's tick, or the turn that carried it finished): it stays answered, and a failure can't reopen it any more.
+    func answerLanded(_ q: Question, _ text: String, _ state: String) { settleAnswer(q.id); onAnswer(q, text, state, nil) }
+    private func closeSending(where match: (Question) -> Bool, as closed: String) {  // the first close stands: a later resolve of its successor doesn't rename it
+        for (id, a) in answersSending where a.closed == nil && questions.contains(where: { $0.id == id && $0.answer != nil && match($0) }) {
+            answersSending[id] = (a.banner, closed, a.at)
+        }
+    }
+    /// Held pings wait for their host's outbox to catch up, so a resolve sent while the Mac was off or asleep lands first: by
+    /// hostNorm, `outboxGrace` after its tail's #start or the last wake, whichever is later, or, while it's down or never
+    /// started (a host no longer configured), `outboxGiveUp` after it went down or launch.
+    private var outboxStarted = [String: Date]()  // its tail's #start, while it runs
+    private var outboxDown = [String: Date]()  // since it last went down, kept through failed retries; ignored while it runs
+    private var outboxWokeAt: Date?
+    private var outboxSince = Core.outboxNow()  // launch; a wake moves it so the give-up comes at least one grace after the wake
+    static let defaultOutboxGrace: TimeInterval = 30
+    static var outboxGrace = defaultOutboxGrace, outboxGiveUp: TimeInterval = 300
+    static var outboxNow: () -> Date = { Date() }  // tests move it
+    /// A wake: a tail that didn't notice the sleep yet waits its grace again, and a host that's down (or never started) gets at
+    /// least that long too, to reconnect and bring the sleep's resolves, but no more: frequent wakes never hold its pings for good.
+    func outboxWoke() {
+        let now = Self.outboxNow(), cutoff = now.addingTimeInterval(Self.outboxGrace - Self.outboxGiveUp)
+        outboxWokeAt = now
+        for (k, t) in outboxDown { outboxDown[k] = max(t, cutoff) }
+        outboxSince = max(outboxSince, cutoff)
+    }
+    /// A tail exited. It counts as down from now only if it had been up past its grace since its #start (not since a wake); a
+    /// start that died at once (a retry that can't run, an unreachable host) keeps the earlier time, so the give-up still comes.
+    func outboxExited(_ h: String) {
+        let k = hostNorm(h), now = Self.outboxNow()
+        let wasUp = outboxStarted[k].map { now.timeIntervalSince($0) >= Self.outboxGrace } ?? false
+        outboxStarted[k] = nil
+        if wasUp || outboxDown[k] == nil { outboxDown[k] = now }
+    }
+    private func outboxCaughtUp(_ h: String) -> Bool {
+        let k = hostNorm(h), now = Self.outboxNow()
+        if let r = outboxStarted[k] { return now.timeIntervalSince(max(r, outboxWokeAt ?? r)) >= Self.outboxGrace }
+        return now.timeIntervalSince(outboxDown[k] ?? outboxSince) >= Self.outboxGiveUp
+    }
     @Published var menuClick = ud.string(forKey: "menuClick") ?? "glance" { didSet { ud.set(menuClick, forKey: "menuClick") } }  // menuClickTarget: glance | window
     @Published var termOpens = ud.string(forKey: "termOpens") ?? "pipe" { didSet { ud.set(termOpens, forKey: "termOpens") } }  // the app opens to: greenlight | basement | pipe (New windows: the Pipe)
     /// The orb's ride between floors, in seconds; 0: a cut. Was the "animations" on/off.
@@ -963,21 +1123,27 @@ final class Core: ObservableObject {
         let same = questions.filter { !$0.ping && $0.answer == nil && $0.text == q.text && sameHost(askedOn($0), askedOn(q)) }
         let number = (same.firstIndex { $0.id == q.id } ?? 0) + 1
         for i in questions.indices where questions[i].id == q.id && questions[i].answer == nil {
+            if q.ping && (doSend || text != "(dismissed)") { questions[i].sending = PendingAnswer(since: Date(), heldAt: questions[i].awayHeldAt) }  // a quit mid-send reconciles
             questions[i].answer = text
+            questions[i].awayHeldAt = nil
         }
         activeBannerIDs.remove(bannerKey(for: q))
         if replyingTo == q.id { replyingTo = nil; replyText = "" }
+        if q.answer == nil && (doSend || text != "(dismissed)") {  // a ✕ never sends, so never comes back
+            answerSeq += 1
+            answersSending[q.id] = (heldBanners.first { $0.questionID == q.id }, nil, answerSeq)
+            if answersSending.count > 20,  // a lost turn's or a queued one Clear kept: the oldest goes, never this one
+               let oldest = answersSending.filter({ $0.key != q.id }).min(by: { $0.value.at < $1.value.at })?.key {
+                answersSending.removeValue(forKey: oldest)  // its saved mark stays: unconfirmed, a relaunch reconciles it if this run never hears back
+            }
+        }
         // a ping's reply (or its follow-up Options reply) goes to the Chief on the host that asked: its decisions.jsonl holds the question and its board the workspace
         if doSend {
             let tag = q.decisionID.map { "@\($0)" } ?? ""
             let prefix = q.ping ? "(Replying to your question: " : "(Replying to your chat question #\(number)\(tag): "
             let msg = "\(prefix)\"\(q.text)\")\n\(text)", on = q.host ?? (q.ping ? host : nil)
             onAnswer(q, text, "sending", nil)
-            if q.ping && !selftest {
-                for i in questions.indices where questions[i].id == q.id && questions[i].answer == text { questions[i].delivering = true }  // saved: a quit before it lands is checked at launch
-                deliveringNow.insert(q.id)
-                return deliver(q, text, msg, on: on ?? host)
-            }
+            if q.ping && !selftest { return deliver(q, text, msg, on: on ?? host) }
             send(msg, shown: text, on: on, answering: Answering(q: q, text: text))
         }
         if !doSend && text == "(dismissed)" && !selftest { dismissOn([q]) }  // the ✕: autonomy.py's gate counts it against its kind
@@ -989,80 +1155,39 @@ final class Core: ObservableObject {
         var out = ""
         _ = ssh("\(pyCmd(on: h))/decisions.py answer", on: h, stdin: msg, onLine: { out += $0 }, onExit: { [weak self] rc in
             guard let self else { return }
-            self.deliveringNow.remove(q.id)
-            for i in self.questions.indices where self.questions[i].id == q.id && self.questions[i].delivering != nil { self.questions[i].delivering = nil }  // it reported back
             let r = out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
-            if rc == 0, ["tick", "chief", "stale"].contains(r["did"] as? String ?? "") { self.resolvedWhileSending[q.id] = nil }  // the host's word stands
             switch rc == 0 ? r["did"] as? String : nil {
             case "tick":
                 self.msgs.append(Msg(.you, text)); self.msgs.append(Msg(.note, r["said"] as? String ?? "Sent."))
-                self.onAnswer(q, text, r["agent"] as? Bool == true ? "sent" : "done", nil)
+                self.answerLanded(q, text, r["agent"] as? Bool == true ? "sent" : "done")
             case "chief":  // recorded (an id), or Chief's turn records it: Sent once it has; its turn's end is the last word
                 if r["id"] != nil { self.onAnswer(q, text, "sent", nil) }
                 self.send(msg, shown: text, on: h, answering: Answering(q: q, text: text, recorded: r["id"] != nil))
             case "stale":  // closed or answered otherwise there: it stays closed here too; the dashboard offers a question written for now
-                for i in self.questions.indices where self.questions[i].id == q.id { self.questions[i].answer = "(resolved: \(r["why"] as? String ?? "changed"))" }
+                let closed = self.answersSending.removeValue(forKey: q.id)?.closed  // superseded here first: that stands over a later resolve's reason
+                self.unmarkSending(q.id)
+                for i in self.questions.indices where self.questions[i].id == q.id { self.questions[i].answer = closed ?? "(resolved: \(r["why"] as? String ?? "changed"))" }
                 self.onAnswer(q, text, "stale", r["why"] as? String ?? "the question changed")
             default: self.answerBack(q, text, "failed", r["why"] as? String ?? "\(hostDisplayName(h)) didn't answer (exit \(rc))")
             }
         })
     }
     /// Not delivered: the question waits again, and the dashboard says why with Retry.
+    /// `q` is the question as it was asked, so one away hours held keeps its hold (#643): it is still presented when they end.
     func answerBack(_ q: Question, _ text: String, _ state: String, _ why: String) {
-        if let closed = resolvedWhileSending.removeValue(forKey: q.id) {  // its host closed it while the answer was on its way: closed here too
-            for i in questions.indices where questions[i].id == q.id && questions[i].answer == text { questions[i].answer = "(resolved: \(closed))"; questions[i].delivering = nil }
-            return onAnswer(q, text, "stale", closed)
+        let held = answersSending.removeValue(forKey: q.id)
+        unmarkSending(q.id)
+        if let closed = held?.closed {  // resolved or superseded while it was sending: it stays closed (no queue row, no morning banner)
+            for i in questions.indices where questions[i].id == q.id && questions[i].answer == text { questions[i].answer = closed }
+            onAnswer(q, text, "stale", "the question closed while the answer was sending")
+            return
         }
-        for i in questions.indices where questions[i].id == q.id && questions[i].answer == text { questions[i].answer = nil; questions[i].delivering = nil }
+        for i in questions.indices where questions[i].id == q.id && questions[i].answer == text {
+            questions[i].answer = nil
+            if questions[i].awayHeldAt == nil { questions[i].awayHeldAt = q.awayHeldAt }
+        }
+        if let b = held?.banner, q.awayHeldAt != nil, !heldBanners.contains(where: { $0.questionID == q.id }) { heldBanners.append(b) }  // its own banner, not a rebuild
         onAnswer(q, text, state, why)
-    }
-    /// A live send whose question its host resolved meanwhile: a failure then closes it (answerBack), a success keeps the user's words.
-    private var resolvedWhileSending = [UUID: String]()
-    /// Answers in flight now (deliver's ssh running): any other saved as delivering was cut off by a quit or crash.
-    var deliveringNow = Set<UUID>()  // internal: tests stand in for a live send
-    /// Each host's list call in flight (a token, so a late exit of one given up on changes nothing), and when each was last asked.
-    private var reconciling = [String: (token: UUID, at: Date, proc: Process?)](), reconcileTried = [String: Date]()
-    static let reconcileTimeout: TimeInterval = 30
-    /// No cut-off answer is still waiting for its host's first word: the round counts what that word restores. A host that
-    /// couldn't say (or a list that hung past `reconcileTimeout`) counts as settled, so a dead link never holds rounds back.
-    var deliveriesReconciled: Bool {
-        reconciling.isEmpty && !questions.contains { $0.delivering == true && $0.answer != nil && !deliveringNow.contains($0.id) && reconcileTried[$0.host ?? host] == nil }
-    }
-    /// An answer whose delivery never reported back (the app quit while decisions.py answer ran, or the link dropped as it closed):
-    /// the asking host says what became of it, by its record id (key and text for an older save). Still open there: it didn't
-    /// land, so the question waits here again, unless the outbox already asked it again (then it's superseded). Answered or
-    /// closed there: it stays as it is. A host that can't say is asked again a minute later.
-    func reconcileDeliveries(now: Date = Date()) {
-        for (h, r) in reconciling where now.timeIntervalSince(r.at) >= Self.reconcileTimeout {  // hung: give it up, try again later
-            reconciling[h] = nil
-            if let p = r.proc, p.isRunning { p.terminate() }
-        }
-        let stuck = questions.filter { $0.delivering == true && $0.answer != nil && !deliveringNow.contains($0.id) }
-        for (h, qs) in Dictionary(grouping: stuck, by: { $0.host ?? host }) {
-            guard reconciling[h] == nil, now.timeIntervalSince(reconcileTried[h] ?? .distantPast) >= 60 else { continue }
-            reconcileTried[h] = now
-            let ids = Set(qs.map(\.id)), token = UUID()
-            reconciling[h] = (token, now, nil)  // before the call: a synchronous exit (tests) clears it
-            var out = ""
-            let p = ssh("\(pyCmd(on: h))/decisions.py list --open --json", on: h, mux: false, onLine: { out += $0 + "\n" }, onExit: { [weak self] rc in
-                guard let self, self.reconciling[h]?.token == token else { return }  // given up on (hung): its retry decides
-                self.reconciling[h] = nil
-                guard rc == 0, let recs = out.data(using: .utf8).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }) else { return }
-                self.applyReconcile(ids, pings: recs.filter { $0["via"] as? String == "ping" })
-            })
-            if reconciling[h]?.token == token { reconciling[h] = (token, now, p) }
-        }
-    }
-    private func applyReconcile(_ ids: Set<UUID>, pings: [[String: Any]]) {
-        let openIDs = Set(pings.compactMap { $0["id"] as? String })
-        let open = Set(pings.map { "\($0["key"] as? String ?? "")\n\($0["question"] as? String ?? "")" })
-        for i in questions.indices where ids.contains(questions[i].id) && questions[i].delivering == true && !deliveringNow.contains(questions[i].id) {
-            questions[i].delivering = nil
-            let q = questions[i]
-            guard q.record.map({ openIDs.contains($0) }) ?? open.contains("\(q.key ?? "")\n\(q.text)") else { continue }  // landed or closed there: as it is
-            let twin = questions.contains { $0.id != q.id && $0.ping && $0.answer == nil && $0.key == q.key && $0.text == q.text && sameHost(askedOn($0), askedOn(q)) }
-            questions[i].answer = twin ? "(superseded)" : nil  // never landed: back to answer, or the outbox's newer ask stands for it (as any superseded ask)
-        }
     }
     private func dismissal(_ q: Question, _ reason: String = "dismissed", ordinal: Bool = false) -> [String: Any] {
         let same = questions.filter { !$0.ping && ($0.answer == nil || $0.id == q.id) && $0.text == q.text && sameHost(askedOn($0), askedOn(q)) }
@@ -1074,7 +1199,7 @@ final class Core: ObservableObject {
     func clearInbox() {
         let w = waiting, ids = Set(w.map(\.id))
         for q in w { activeBannerIDs.remove(bannerKey(for: q)) }
-        questions = questions.map { var q = $0; if ids.contains(q.id) { q.answer = "(dismissed)" }; return q }  // one write, not one per question
+        questions = questions.map { var q = $0; if ids.contains(q.id) { q.answer = "(dismissed)"; q.awayHeldAt = nil }; return q }  // one write, not one per question
         replyingTo = nil; replyText = ""; inboxConfirm = false; inboxPick = nil
         if !selftest { dismissOn(w, "cleared") }
     }
@@ -1274,7 +1399,7 @@ final class Core: ObservableObject {
         if q == nil && fs.isEmpty && attached.allSatisfy(\.sent) && dwimCandidate(t) {  // a board command: done now, or Chief's if dwim.py won't
             return dwim(t, source: "chat") { [weak self] note in self?.send(note + t, shown: t) }
         }
-        if let q, fs.isEmpty { answer(q, t) } else { if let q { answer(q, t, send: false) }; send(t, files: fs) }
+        if let q, fs.isEmpty { answer(q, t) } else { if let q { answer(q, t, send: false); settleAnswer(q.id) }; send(t, files: fs) }  // with files: no answerBack
     }
 
     var hmatches: [(s: Sent, pos: [Int])] {
@@ -1507,9 +1632,10 @@ final class Core: ObservableObject {
         launchWorks.removeAll()
         for t in toasts where t.pending { toastListeners.removeValue(forKey: t.id) }
         toasts.removeAll { $0.pending }
+        if let a = run?.answering { settleAnswer(a.q.id) }  // its turn is dropped: no answerBack will come for it
         if let r = run { r.files = []; keepDone(r.told + doneSince); r.told = []; stop(); run = nil }  // discard late events from the cleared conversation; the new one hears its buttons
         ud.removeObject(forKey: pendingKey); ud.removeObject(forKey: lostKey)
-        if !keepQueue { queue = [] }
+        if !keepQueue { for m in queue { if let a = m.answering { settleAnswer(a.q.id) } }; queue = [] }  // dropped unsent: no answerBack either
         refused = []  // about the old conversation's files
         if clearAttached {
             let old = attached
@@ -1523,6 +1649,11 @@ final class Core: ObservableObject {
         picks += 1; light([], false)  // nor lit anything
         if voice.on { voice.wait("Listening", note); if !keepQueue { voice.dropPending() }; voice.turnsGone() }
         questions.removeAll { !$0.ping && $0.answer == nil }  // their conversation is gone
+        heldBanners.removeAll { $0.freeform }  // its turns' held banners too: a reply would reach the new conversation
+        let chats = Set(questions.filter { !$0.ping }.map(\.id))  // an answer to its question still queued: a failure leaves it closed, unheld
+        answersSending = Dictionary(uniqueKeysWithValues: answersSending.map { id, a in
+            (id, chats.contains(id) ? (nil, a.closed ?? "(cleared)", a.at) : a)
+        })
         context = 0; window = 0  // the next harness reports its own window
     }
 
@@ -1759,7 +1890,7 @@ final class Core: ObservableObject {
     private func finish(_ r: Run, ok: Bool, text: String, questionStatus: String? = nil, questionID: String? = nil) {
         ud.removeObject(forKey: pendingKey)
         if let a = r.answering {  // a failed turn sends the question back, unless its host already recorded the answer (it stands there)
-            if ok && !r.stopping { onAnswer(a.q, a.text, "done", nil) } else if !a.recorded { answerBack(a.q, a.text, "failed", String(text.prefix(200))) }
+            if ok && !r.stopping { answerLanded(a.q, a.text, "done") } else if a.recorded { settleAnswer(a.q.id) } else { answerBack(a.q, a.text, "failed", String(text.prefix(200))) }
         }
         if !ok { keepDone(r.told + doneSince); r.told = [] }  // Chief may not have heard them: the next turn says them again
         log(.chief, name, ok ? .status : .failed, (ok ? "replied in \(fmt(Date().timeIntervalSince(r.start)))" : "ended: \(text)")
@@ -1883,6 +2014,7 @@ final class Core: ObservableObject {
             on: h, mux: false,
             onLine: { [weak self] l in self?.ping(l, from: h) },
             onExit: { [weak self] _ in  // network drop, sleep, host reboot: reconnect
+                self?.outboxExited(h)
                 if main { self?.serverConnected = false; self?.syncConnected() }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 15) { self?.tailOutbox(on: h) }
             })
@@ -1894,7 +2026,9 @@ final class Core: ObservableObject {
             let nums = l.dropFirst(7).split(separator: " ").compactMap { Int($0) }  // "#start <from> <lines then>"
             setSeen(nums.first ?? 0, h)
             outboxEnd[hostNorm(h)] = nums.count > 1 ? nums[1] : nums.first ?? 0  // the backlog it replays ends there
+            outboxStarted[hostNorm(h)] = Self.outboxNow()
             if sameHost(h, host) { serverConnected = true; syncConnected() }
+            reconcileSending(on: h)  // an answer the last run quit while sending
             return
         }
         setSeen(seen(h) + 1, h)
@@ -1902,12 +2036,13 @@ final class Core: ObservableObject {
         let mine = { (q: Question) in q.ping && sameHost(self.askedOn(q), h) }  // a line only touches the pings its own host sent
         if let k = j["resolve"] as? String {  // greenlight noticed the question no longer applies: close it quietly
             let why = j["why"] as? String ?? "no longer needed"
-            for i in questions.indices where questions[i].key == k && mine(questions[i]) && questions[i].delivering == true && questions[i].answer != nil {
-                if deliveringNow.contains(questions[i].id) { resolvedWhileSending[questions[i].id] = why; continue }  // live: its result decides (answerBack)
-                questions[i].delivering = nil  // an answer a quit cut off: closed there, so never restored (its words stay in Answered)
-            }
+            let resolvedBid = (sameHost(h, host) ? "" : hostNorm(h) + ":") + k
+            heldBanners.removeAll { $0.id == resolvedBid }
+            closeSending(where: { $0.key == k && mine($0) }, as: "(resolved: \(why))")
+            unmarkEarlierSends { $0.key == k && mine($0) }
             for i in questions.indices where questions[i].answer == nil && questions[i].key == k && mine(questions[i]) {
                 questions[i].answer = "(resolved: \(why))"
+                questions[i].awayHeldAt = nil
                 activeBannerIDs.remove(bannerKey(for: questions[i]))
                 if replyingTo == questions[i].id { replyingTo = nil }
                 if questions[i].inQueue { noteDeskSettled(at: (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()) }
@@ -1922,14 +2057,21 @@ final class Core: ObservableObject {
         let delivery = normalizeDelivery(j["delivery"] as? String)
         let auto = j["auto"] as? [String: Any], aid = auto?["id"] as? String, chose = auto?["choice"] as? String
         if aid == nil, let i = questions.firstIndex(where: { mine($0) && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key && $0.deliveryPolicy == delivery }) {
-            if let rec = j["record"] as? String, rec != questions[i].record { questions[i].record = rec }  // asked again as a new record (the old one superseded there): answer and reconcile that one
-            logNotify(pingKind: pk, shown: false, why: delivery == "banner" ? "replaced" : "policy_\(delivery)", reply: session == 0)  // a desk/board repeat never had a banner to replace
+            if let r = j["record"] as? String, questions[i].record != r { questions[i].record = r }  // asked again under a new record (its head moved): answer that one
+            if questions[i].kind != pk {  // re-classified: a held one is released by its new kind, its banner rebuilt with it (flushAwayHeld)
+                questions[i].kind = pk
+                heldBanners.removeAll { $0.questionID == questions[i].id }
+            }
+            logNotify(pingKind: pk, shown: false, why: bannerSuppression(pk, delivery: delivery) ?? "replaced", reply: session == 0)  // a desk/board/quiet/away repeat never had a banner to replace
             return
         }
         var fresh = true  // a newer ping about the same workspace replaces the open one
+        closeSending(where: { q in mine(q) && ((key != nil && q.key == key) || (key == nil && q.key == nil && q.text == text)) }, as: "(superseded)")
+        unmarkEarlierSends { q in mine(q) && ((key != nil && q.key == key) || (key == nil && q.key == nil && q.text == text)) }
         for i in questions.indices where mine(questions[i]) && questions[i].answer == nil &&
             ((key != nil && questions[i].key == key) || (key == nil && questions[i].key == nil && questions[i].text == text)) {
             questions[i].answer = "(superseded)"
+            questions[i].awayHeldAt = nil
             if replyingTo == questions[i].id { replyingTo = nil }
             fresh = false
         }
@@ -2004,7 +2146,7 @@ final class Core: ObservableObject {
             return
         }
         guard questions[idx].openedAt == nil else { return }
-        questions[idx].openedAt = now
+        questions[idx].openedAt = now  // a held one keeps its morning banner: a background queue's selection opens it too
         activeBannerIDs.remove(bannerKey(for: questions[idx]))
         emitPingOpen(pingKind: questions[idx].kind ?? Self.normalizePingKind(nil, key: questions[idx].key), via: via, since: questions[idx].ts, now: now)
     }
@@ -2325,24 +2467,100 @@ final class Core: ObservableObject {
         Diag.event("round", ["n": max(0, n), "settled": settledOnce, "answered": max(0, answered), "secs": clampedSecs])
     }
 
+    /// Why a banner for `pk` wouldn't show now (delivery policy, Quiet, away hours), nil if it would. `away: false` skips the away check.
+    private func bannerSuppression(_ pk: String, delivery: String, away: Bool = true) -> String? {
+        if delivery != "banner" { return "policy_\(delivery)" }
+        if ud.bool(forKey: "quiet") { return "quiet" }  // every window's chat: the glance's Quiet: the inbox and the menu bar count still say what waits
+        if away && awayHoursConfig.shouldHold(pingKind: pk, at: awayClock(), calendar: awayCalendar) { return "away" }
+        return nil
+    }
+
+    private func holdForAway(_ b: HeldBanner) {
+        var b = b
+        if let qid = b.questionID, let idx = questions.firstIndex(where: { $0.id == qid }) {
+            if questions[idx].awayHeldAt == nil { questions[idx].awayHeldAt = b.heldAt }
+        } else {
+            b.questionID = nil
+        }
+        heldBanners.removeAll { $0.id == b.id || (b.questionID != nil && $0.questionID == b.questionID) }
+        heldBanners.append(b)
+        if heldBanners.filter({ $0.questionID == nil }).count > 50, let i = heldBanners.firstIndex(where: { $0.questionID == nil }) {
+            heldBanners.remove(at: i)  // alerts only: a question's copy goes with its question; the morning shows the newest 3 alerts anyway
+        }
+    }
+
+    private func post(_ b: HeldBanner) {
+        notify(title: b.title, body: b.body, subtitle: b.subtitle, reply: b.reply, id: b.id, questionID: b.questionID, freeform: b.freeform,
+               pane: b.pane, pingKind: b.pingKind, ts: b.ts, bypassAway: true)
+    }
+
+    /// Presents what away hours held once each item is due (AwayHours.isDue): one question as the banner it would have been,
+    /// several as one round-up (the main window's opens the Decision Queue), and the newest three other alerts as their own.
+    /// Held pings wait for their host's outbox to catch up (outboxCaughtUp), so one resolved meanwhile isn't shown. Returns how many it presented.
+    @discardableResult
+    func flushAwayHeld() -> Int {
+        guard !heldBanners.isEmpty || questions.contains(where: { $0.awayHeldAt != nil }) else { return 0 }  // every tick: the cheap check first
+        guard !ud.bool(forKey: "quiet") else { return 0 }  // Quiet would drop them: they wait until it's off
+        let now = awayClock(), cfg = awayHoursConfig
+        var qs = questions, due: [Question] = [], changed = false
+        for i in qs.indices {
+            guard let at = qs[i].awayHeldAt else { continue }
+            let q = qs[i], pk = q.kind ?? Self.normalizePingKind(nil, key: q.key)
+            if q.answer == nil && q.deliveryPolicy == "banner" {
+                guard cfg.isDue(heldAt: at, pingKind: pk, at: now, calendar: awayCalendar), !q.ping || outboxCaughtUp(askedOn(q)) else { continue }
+                due.append(q)
+            }
+            qs[i].awayHeldAt = nil; changed = true
+        }
+        if changed { questions = qs }  // one write, not one per question
+        let byQuestion = Dictionary(heldBanners.compactMap { b in b.questionID.map { ($0, b) } }, uniquingKeysWith: { _, b in b })
+        let held = Set(qs.filter { $0.awayHeldAt != nil }.map(\.id))
+        var alerts: [HeldBanner] = []
+        heldBanners.removeAll { b in
+            if let qid = b.questionID { return !held.contains(qid) }  // presented now, or closed meanwhile
+            guard cfg.isDue(heldAt: b.heldAt, pingKind: b.pingKind, at: now, calendar: awayCalendar) else { return false }
+            alerts.append(b); return true
+        }
+        if due.count == 1, let q = due.first {
+            if let b = byQuestion[q.id] { post(b) } else {  // held before a restart: rebuilt from the question
+                let pk = q.kind ?? Self.normalizePingKind(nil, key: q.key)
+                let title = q.ping ? name : pk == "check-in" ? "\(name): what to work on next" : pk == "watch" ? "\(name) asks" : name
+                notify(title: title,
+                       body: q.ping ? q.text : String(q.text.prefix(240)), subtitle: nil, id: bannerKey(for: q), questionID: q.id,
+                       freeform: !q.ping, pingKind: pk, ts: q.ts, bypassAway: true)
+            }
+        } else if due.count > 1 {
+            let lines = due.prefix(2).map { $0.text.split(whereSeparator: \.isNewline).first.map { String($0.prefix(90)) } ?? "" }
+            let more = due.count > 2 ? "\n+\(due.count - 2) more in the Decision Queue." : ""
+            notify(title: "\(name): \(due.count) questions waited while you were away", body: lines.joined(separator: "\n") + more, subtitle: nil,
+                   reply: false, id: "away-summary:\(session):\(UUID().uuidString)", pingKind: "away-summary", ts: due.map(\.ts).min() ?? now,
+                   openQueue: session == 0, bypassAway: true)  // only the main window's: a second window's click goes where its banners always have
+        }
+        for b in alerts.suffix(3) { post(b) }  // a terminal alert keeps its own banner, so a click still opens its pane
+        return due.count + min(alerts.count, 3)
+    }
+
     /// Same `id` (a workspace key) replaces that workspace's earlier banner in Notification Center instead of stacking.
     var lastBanner: [String: Any]?  // --uitest only: the last banner's userInfo
     func notify(title: String, body: String, subtitle: String?, reply: Bool = true, id: String? = nil, questionID: UUID? = nil, freeform: Bool = false,
                 pane: [String: Any]? = nil, delivery: String = "banner", pingKind: String = "other", suppressWhy: String? = nil, ts: Date = Date(),
-                budget: Bool = false, roundMeta: [String: Any]? = nil, now: Date = Date(), calendar: Calendar = .current) {  // pane: a Basement ping's {wid, pane, ws}, so a click opens that pane, not the inbox
+                budget: Bool = false, roundMeta: [String: Any]? = nil, now: Date = Date(), calendar: Calendar = .current,
+                openQueue: Bool = false, bypassAway: Bool = false) {  // pane: a Basement ping's {wid, pane, ws}, so a click opens that pane, not the inbox
         if Self.suppressNotifyDiag { return }  // a dev copy or --selftest doesn't repeat Greenlight's banners or log them
         let pk = Self.normalizePingKind(pingKind)
         let canReply = reply && session == 0
         let policy = normalizeDelivery(delivery)  // desk and board pings wait in the queue or on their card, never as a banner
-        if let why = suppressWhy ?? (policy == "banner" ? nil : "policy_\(policy)"), !why.isEmpty {
+        let bid = id ?? UUID().uuidString
+        let asked = suppressWhy.flatMap { $0.isEmpty ? nil : $0 }
+        if let why = asked ?? bannerSuppression(pk, delivery: policy, away: !bypassAway) {
+            if asked == nil && why == "away" {  // held for the morning (flushAwayHeld), as it would have been posted
+                holdForAway(HeldBanner(questionID: questionID, heldAt: awayClock(), title: title, body: body, subtitle: subtitle, reply: reply, id: bid,
+                                       freeform: freeform, pane: pane, pingKind: pk, ts: ts))
+            }
             logNotify(pingKind: pk, shown: false, why: why, reply: canReply)
             return
         }
-        if ud.bool(forKey: "quiet") {  // every window's chat: the glance's Quiet: the inbox and the menu bar count still say what waits
-            logNotify(pingKind: pk, shown: false, why: "quiet", reply: canReply)
-            return
-        }
-        let bid = id ?? UUID().uuidString
+        heldBanners.removeAll { $0.id == bid }  // a newer banner under this id: a held one is stale
         let didReplace = id.map { activeBannerIDs.contains($0) } == true
         let budgetApplies = budget && !didReplace && !alwaysInterruptSet.contains(pk) && bannerBudget >= 0  // budget: a decision ping, which waits for the next round
         if budgetApplies {
@@ -2360,6 +2578,7 @@ final class Core: ObservableObject {
         if freeform { info["freeform"] = true }
         if let pane { info["pane"] = pane }
         if let roundMeta { info["round"] = roundMeta }
+        if openQueue { info["openQueue"] = true }
         if uitest || unittest { lastBanner = info }  // the banner it would post: uitest clicks it through App.bannerClicked; unittest inspects it
         logNotify(pingKind: pk, shown: true, why: didReplace ? "replaced" : "shown", reply: canReply)
         if selftest || uitest { return }  // fake pings / --uitest / --unittest shouldn't pop banners on the real Mac
