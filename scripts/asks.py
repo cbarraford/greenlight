@@ -157,9 +157,9 @@ def _parse(out, acts):
         return None
     if not isinstance(d, dict) or not isinstance(d.get("question"), str) or not d["question"].strip() or not isinstance(d.get("answers"), list):
         return None
-    menu, seen = {a["id"]: a for a in acts}, set()
+    menu, seen, first = {a["id"]: a for a in acts}, set(), False
     picked: list[dict] = []
-    for a in d["answers"]:
+    for i, a in enumerate(d["answers"]):
         base = menu.get(a.get("id")) if isinstance(a, dict) else None
         if base is None:
             continue
@@ -171,6 +171,7 @@ def _parse(out, acts):
         if not label or label.lower() in seen or tell and not say or not tell and any(p["id"] == base["id"] for p in picked):
             continue
         seen.add(label.lower())
+        first = first if picked else i == 0  # the writer's own first choice survived: its confidence and because are about it
         picked.append({"id": base["id"], "label": label, "does": _line(a.get("does") or base.get("does"), 240),
                        **({"say": say} if tell else {}), **{k: True for k in ("pushes", "loses_work") if a.get(k) is True}})
     if not picked:
@@ -180,7 +181,7 @@ def _parse(out, acts):
         out_ = [*out_[:3], dict(LEAVE)]
     return {"question": _line(d["question"], 400), **{k: _line(d.get(k), 700) for k in ("about", "now", "why_you", "checked", "agent", "because")},
             "tried": [_line(x, 400) for x in d["tried"][:5] if isinstance(x, str) and x.strip()] if isinstance(d.get("tried"), list) else [],
-            "answers": out_, "confidence": float(conf) if isinstance(conf, int | float) and not isinstance(conf, bool) and 0 <= conf <= 1 else 0.0}
+            "answers": out_, **({"first_kept": True} if first else {}), "confidence": float(conf) if isinstance(conf, int | float) and not isinstance(conf, bool) and 0 <= conf <= 1 else 0.0}
 
 
 def overrides(act, raw):
@@ -304,6 +305,8 @@ def compose(text, key, ws, kind, ask, auto_ok=False):
     written = _ask_model(f, acts, key, raw, (row.get("mr") or {}).get("sha"))
     q = written or _plain(row, f, raw, acts)
     answers, conf = q["answers"], q["confidence"]  # the writer's own, before an override that leads takes its claim away
+    if not q.get("first_kept"):  # its recommendation was filtered out (or cached before this mark): its confidence and because were about that one
+        q = q | {"because": "", "confidence": 0.0}
     if answers and overrides(answers[0], raw):
         # stable: the first that isn't leads, with no claim that it's best; leaving it only when nothing else is left
         answers = sorted(answers, key=lambda a: 2 if overrides(a, raw) else a["id"] == "leave" or bool(re.match("leave|keep", a["label"], re.I)))

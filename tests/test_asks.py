@@ -662,6 +662,55 @@ def test_a_null_repo_entry_does_not_match_a_row_without_a_project(member):
     assert _bar_case(member, [{"repo": None, "min": 0.7}], 0.72, TELL) is False
 
 
+@pytest.mark.parametrize("dropped", [
+    {"id": "tell", "label": "Skip push for now", "say": "Wait for the reviewer. Do not edit or push anything."},  # PAST_GATE_RE filters it
+    {"id": "nope", "label": "Wait for review"},                                                                  # not an allowed action
+    {"id": "tell", "label": "Wait for review"},                                                                  # a tell with no instructions
+])
+@pytest.mark.parametrize("cached", [False, True])
+def test_a_filtered_first_choice_lends_its_confidence_to_no_other_answer(member, dropped, cached):
+    """The writer's 0.72 was for its first answer; when _parse drops that one, the next isn't given for you on it (#674)."""
+    import autonomy
+    r, say = member
+    r["agent"]["state"] = "waiting"
+    (asks.STATE / "last.json").write_text(json.dumps({"rows": [r]}))
+    say["out"] = _reply(confidence=0.72, because="Wait before editing.", answers=[dropped, TELL, {"id": "leave", "label": "Leave it"}])
+    if cached:  # the reply is cached while the bar is empty, then reused once it is set
+        _ask(r, "footer: waiting on you", kind="agent-waiting")
+        assert decisions.load()[-1]["answer_via"] is None
+    autonomy.save_settings(autonomy.settings() | {"written_bar": [BAR]})
+    res = _ask(r, "footer: waiting on you", kind="agent-waiting")
+    rec = next(d for d in decisions.load() if d["id"] == res["asked"])  # this ask's own record, not the cached run's
+    assert len(say["prompts"]) == 1 and rec["shown"][0] == "Pin the footer"
+    assert rec["confidence"] == 0.72 and rec["answer_via"] is None and rec["answer"] is None, rec  # kept for calibration, not acted on
+    assert "Wait before editing." not in rec["question"]  # its because was about the dropped answer
+    assert not [a for a in autonomy.audit_log() if a.get("act") == "auto"]
+
+
+def test_a_kept_first_choice_still_meets_its_bar(member):
+    """The same reply with the writer's first answer kept is given for you at 0.72 (the bar the test above can't reach)."""
+    assert _bar_case(member, [BAR], 0.72, TELL) is True
+    assert asks._parse(_reply(answers=[TELL]), [{"id": "tell", "label": "Tell"}])["first_kept"] is True
+
+
+def test_a_reply_cached_without_the_first_choice_mark_is_never_given_for_you(member, monkeypatch):
+    """A reply the parser cached before first_kept existed can't say its first choice survived: it is asked, not answered."""
+    import autonomy
+    r, say = member
+    r["agent"]["state"] = "waiting"
+    (asks.STATE / "last.json").write_text(json.dumps({"rows": [r]}))
+    say["out"] = _reply(confidence=0.72, because="Wait before editing.", answers=[TELL, {"id": "leave", "label": "Leave it"}])
+    parse = asks._parse
+    monkeypatch.setattr(asks, "_parse", lambda out, acts: {k: v for k, v in (parse(out, acts) or {}).items() if k != "first_kept"} or None)
+    _ask(r, "footer: waiting on you", kind="agent-waiting")  # cached while the bar is empty, as the old parser wrote it
+    monkeypatch.setattr(asks, "_parse", parse)
+    autonomy.save_settings(autonomy.settings() | {"written_bar": [BAR]})
+    res = _ask(r, "footer: waiting on you", kind="agent-waiting")
+    rec = next(d for d in decisions.load() if d["id"] == res["asked"])
+    assert len(say["prompts"]) == 1 and rec["confidence"] == 0.72 and rec["answer_via"] is None, rec
+    assert "Wait before editing." not in rec["question"] and not [a for a in autonomy.audit_log() if a.get("act") == "auto"]
+
+
 def test_written_bar_matches_the_kind_its_record_gets_from_the_key(member):
     bars = [BAR | {"answers": ["tell"], "min": 0.99}, {"answers": ["tell"], "min": 0.7}]
     assert _bar_case(member, bars, 0.72, TELL, kind=None, key="@agent-waiting:w1") is False
