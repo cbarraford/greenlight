@@ -6716,7 +6716,7 @@ function dqRoundSettle(){  // on every render: a populated round is logged once 
   const items = dqRoundView().items;
   if (r.logged) {
     if (!items.length) return;
-    Object.assign(r, {logged: false, settled: 0, answeredKeys: new Set(), shown: new Set(), sent: {}, startedAt: Date.now(), initialN: items.length});  // back after it was logged (a snooze restored or expired, a new drift): a new interval
+    Object.assign(r, {logged: false, settled: 0, answeredKeys: new Set(), shown: new Set(), sent: {}, startedAt: Date.now(), endedAt: 0, initialN: items.length});  // back after it was logged (a snooze restored or expired, a new drift): a new interval
   }
   if (items.some(it => !it.sending)) { if (r.endedAt) r.startedAt += Date.now() - r.endedAt; r.endedAt = 0 }  // one came back (a failed send): the round goes on, its wait not counted
   else if (items.length) r.endedAt ||= Date.now();  // only sends left: its time stops here, not when they land

@@ -772,6 +772,29 @@ test("Desk round: restoring a snoozed item after the round logged starts a new i
     "the snoozed first pass, then the restored answer (settled counted once)");
 });
 
+test("Desk round: a decision restored after a round with a slow send logged counts its own time, not a negative one", async page => {
+  await page.evaluate(ps => {
+    localStorage.clear(); window.__ack = false;
+    window.mc.update({ts: 1250, scanned: 1250, pucks: []});
+    window.mc.decisions({busy: false, claude: true, approvals: [], pings: ps});
+    window.mc.round({settled: 0, slot: "restore"});
+  }, [fping("a", 1), fping("b", 2)]);
+  await page.waitForSelector("#dq[data-mode='round']");
+  await page.keyboard.press("z");  // a: snoozed
+  await page.keyboard.press("Enter");  // b: sending, so the round's time stops
+  await page.waitForTimeout(300);
+  await page.evaluate(() => window.mc.answerState({id: "b", ws: [], q: "", text: "Go b", state: "sent"}));
+  assert.equal((await posts(page, "roundDone")).length, 1, "the round logged once b landed");
+  await page.waitForTimeout(300);
+  await page.click("#dq .dqfl .lnk[title='Show snoozed items again']");
+  await page.waitForTimeout(400);  // deciding a
+  await page.keyboard.press("Enter");
+  await page.evaluate(() => window.mc.answerState({id: "a", ws: [], q: "", text: "Go a", state: "sent"}));
+  const done = await posts(page, "roundDone");
+  assert.equal(done.length, 2);
+  assert.ok(done[1].secs >= 0.3 && done[1].answered === 1, "the new interval's own time: " + done[1].secs);
+});
+
 test("Desk round at 480 px: the selected question shows in full, so two that differ only at the end stay apart, in both appearances", async page => {
   for (const scheme of ["light", "dark"]) {
     await page.emulateMedia({colorScheme: scheme});

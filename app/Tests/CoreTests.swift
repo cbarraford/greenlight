@@ -1629,6 +1629,28 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     offCore.roundTimes = ["06:50"]; offCore.pucks = [["name": "cu-1", "state": "raised"]]
     let turnedOn = offCore.checkRound(now: utc(2026, 12, 16, 12, 0), calendar: cal)
     offCore.roundTimes = Core.defaultRoundTimes
+    // ...nor once a round has fired or a later slot has passed: never an old slot after a newer one (re-review)
+    c.roundTimes = ["08:30", "12:30"]  // the saved schedule a launch reads (setting it on a running Core ends its launch window)
+    let goneCore = Core(session: -9027)
+    defer { try? FileManager.default.removeItem(at: goneCore.questionsURL); try? FileManager.default.removeItem(at: goneCore.transcriptFile) }
+    goneCore.lastRoundSlot = ""; goneCore.deskSince = utc(2026, 12, 16, 8, 58)
+    goneCore.pucks = [["name": "cu-1", "state": "raised"]]  // a host stays out all day: deskReady never true
+    let goneFirst = goneCore.checkRound(now: utc(2026, 12, 16, 9, 1), calendar: cal)
+    let goneNoon = goneCore.checkRound(now: utc(2026, 12, 16, 12, 30), calendar: cal)
+    let goneAfter = goneCore.checkRound(now: utc(2026, 12, 16, 13, 0), calendar: cal)
+    let changeCore = Core(session: -9028)
+    defer { try? FileManager.default.removeItem(at: changeCore.questionsURL); try? FileManager.default.removeItem(at: changeCore.transcriptFile) }
+    changeCore.lastRoundSlot = ""; changeCore.deskSince = utc(2026, 12, 16, 8, 58); changeCore.pucks = [["name": "cu-1", "state": "raised"]]
+    changeCore.roundTimes = ["08:30", "12:30"]  // edited after the launch: a schedule change ends the launch window...
+    let changedOut = changeCore.checkRound(now: utc(2026, 12, 16, 9, 1), calendar: cal)
+    let lateHost2 = Core(session: -9029)
+    defer { try? FileManager.default.removeItem(at: lateHost2.questionsURL); try? FileManager.default.removeItem(at: lateHost2.transcriptFile) }
+    lateHost2.deskSince = utc(2026, 12, 16, 8, 58); lateHost2.lastRoundSlot = ""
+    lateHost2.pucks = [["name": "cu-1", "state": "raised"]]; lateHost2.deskReady = true
+    let backAfterNoon = lateHost2.checkRound(now: utc(2026, 12, 16, 13, 5), calendar: cal)  // ...and 12:30 has passed since: 08:30 is not due
+    check("desk round: a launch slot ends when a round fires, the schedule changes or a later slot passes",
+          goneFirst?.slot == "2026-12-16 08:30" && goneNoon?.slot == "2026-12-16 12:30" && goneAfter == nil && changedOut == nil && backAfterNoon == nil)
+    goneCore.roundTimes = Core.defaultRoundTimes
     check("desk round: a launch slot survives a timed-out empty check until the host is back; rounds turned on later never reach back",
           timedOutEmpty == nil && backRound?.slot == "2026-12-16 08:30" && backRound?.n == 3 && offFirst == nil && turnedOn == nil)
     c.lastRoundSlot = ""
@@ -1893,13 +1915,31 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let running = gate.deliveriesReconciled
     gate.reconcileDeliveries(now: reconT0 + Core.reconcileTimeout)
     let listGaveUp = gate.deliveriesReconciled
-    parkedList?(0)  // the hung list's late exit changes nothing
-    let lateIgnored = gate.questions.first?.delivering == true
+    var secondList: ((Int32) -> Void)?, secondLine: ((String) -> Void)?
+    let parkOverride = sshOverride
+    sshOverride = { remote, _, _, onLine, onExit in if remote.contains("decisions.py list") { secondLine = onLine; secondList = onExit; return Process() }; onExit(0); return Process() }
+    gate.reconcileDeliveries(now: reconT0 + 61)  // the retry, while the first still hangs
+    parkedList?(0)  // the hung list's late exit (no rows: "landed") changes nothing...
+    let lateIgnored = gate.questions.first?.delivering == true && gate.questions.first?.answer == "Yes"
+    secondLine?(#"[{"id": "r-wait", "via": "ping", "key": "@wait", "question": "Wait?"}]"#); secondList?(0)  // ...the retry decides: still open
+    let retryDecided = gate.waiting.map(\.record) == ["r-wait"]
+    sshOverride = parkOverride
+    gate.questions = [wait1]
     sshOverride = savedOverride
     responder = { _, _, _ in ([], 255) }
-    gate.reconcileDeliveries(now: reconT0 + 61)
-    check("core: rounds wait for a cut-off answer's host to answer once; a running list holds them, a hung or failed one doesn't",
-          !unasked && !running && listGaveUp && lateIgnored && gate.deliveriesReconciled && gate.questions.first?.delivering == true)
+    gate.reconcileDeliveries(now: reconT0 + 200)
+    check("core: rounds wait for a cut-off answer's host to answer once; a running list holds them, a hung or failed one doesn't; a late exit never decides",
+          !unasked && !running && listGaveUp && lateIgnored && retryDecided && gate.deliveriesReconciled && gate.questions.first?.delivering == true)
+    // A resolve while an answer is still sending: a failure then closes it (never back as waiting); a success keeps the words
+    var live = Question(text: "Merge now?", options: ["Merge"], ping: true, key: "@live"); live.host = host; live.answer = "Merge"; live.delivering = true
+    gate.questions = [live]; gate.deliveringNow.insert(live.id)
+    gate.ping(#"{"resolve": "@live", "why": "merged"}"#)
+    let untouchedLive = gate.questions.first?.answer == "Merge"
+    gate.deliveringNow.remove(live.id)
+    gate.answerBack(live, "Merge", "failed", "exit 255")
+    check("core: a resolve during a live send closes it if the send then fails, instead of reopening it",
+          untouchedLive && gate.questions.first?.answer == "(resolved: merged)" && gate.waiting.isEmpty)
+    gate.questions = []
     // questions.json keeps an answer on its way however many newer ones were answered
     var oldest = Question(text: "Oldest?", options: ["Yes"], ping: true, key: "@oldest"); oldest.ts = Date(timeIntervalSince1970: 1); oldest.answer = "Yes"; oldest.delivering = true
     let answered = (0..<25).map { i -> Question in var q = Question(text: "Q\(i)?", options: ["Yes"], ping: true, key: "@k\(i)"); q.ts = Date(timeIntervalSince1970: Double(10 + i)); q.answer = "Yes"; return q }

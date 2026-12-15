@@ -992,6 +992,7 @@ final class Core: ObservableObject {
             self.deliveringNow.remove(q.id)
             for i in self.questions.indices where self.questions[i].id == q.id && self.questions[i].delivering != nil { self.questions[i].delivering = nil }  // it reported back
             let r = out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+            if rc == 0, ["tick", "chief", "stale"].contains(r["did"] as? String ?? "") { self.resolvedWhileSending[q.id] = nil }  // the host's word stands
             switch rc == 0 ? r["did"] as? String : nil {
             case "tick":
                 self.msgs.append(Msg(.you, text)); self.msgs.append(Msg(.note, r["said"] as? String ?? "Sent."))
@@ -1008,13 +1009,19 @@ final class Core: ObservableObject {
     }
     /// Not delivered: the question waits again, and the dashboard says why with Retry.
     func answerBack(_ q: Question, _ text: String, _ state: String, _ why: String) {
+        if let closed = resolvedWhileSending.removeValue(forKey: q.id) {  // its host closed it while the answer was on its way: closed here too
+            for i in questions.indices where questions[i].id == q.id && questions[i].answer == text { questions[i].answer = "(resolved: \(closed))"; questions[i].delivering = nil }
+            return onAnswer(q, text, "stale", closed)
+        }
         for i in questions.indices where questions[i].id == q.id && questions[i].answer == text { questions[i].answer = nil; questions[i].delivering = nil }
         onAnswer(q, text, state, why)
     }
+    /// A live send whose question its host resolved meanwhile: a failure then closes it (answerBack), a success keeps the user's words.
+    private var resolvedWhileSending = [UUID: String]()
     /// Answers in flight now (deliver's ssh running): any other saved as delivering was cut off by a quit or crash.
-    private var deliveringNow = Set<UUID>()
+    var deliveringNow = Set<UUID>()  // internal: tests stand in for a live send
     /// Each host's list call in flight (a token, so a late exit of one given up on changes nothing), and when each was last asked.
-    private var reconciling = [String: (token: UUID, at: Date, proc: Process)](), reconcileTried = [String: Date]()
+    private var reconciling = [String: (token: UUID, at: Date, proc: Process?)](), reconcileTried = [String: Date]()
     static let reconcileTimeout: TimeInterval = 30
     /// No cut-off answer is still waiting for its host's first word: the round counts what that word restores. A host that
     /// couldn't say (or a list that hung past `reconcileTimeout`) counts as settled, so a dead link never holds rounds back.
@@ -1028,16 +1035,16 @@ final class Core: ObservableObject {
     func reconcileDeliveries(now: Date = Date()) {
         for (h, r) in reconciling where now.timeIntervalSince(r.at) >= Self.reconcileTimeout {  // hung: give it up, try again later
             reconciling[h] = nil
-            if r.proc.isRunning { r.proc.terminate() }
+            if let p = r.proc, p.isRunning { p.terminate() }
         }
         let stuck = questions.filter { $0.delivering == true && $0.answer != nil && !deliveringNow.contains($0.id) }
         for (h, qs) in Dictionary(grouping: stuck, by: { $0.host ?? host }) {
             guard reconciling[h] == nil, now.timeIntervalSince(reconcileTried[h] ?? .distantPast) >= 60 else { continue }
             reconcileTried[h] = now
             let ids = Set(qs.map(\.id)), token = UUID()
-            reconciling[h] = (token, now, Process())  // before the call: a synchronous exit (tests) clears it
+            reconciling[h] = (token, now, nil)  // before the call: a synchronous exit (tests) clears it
             var out = ""
-            let p = ssh("\(pyCmd(on: h))/decisions.py list --open --json", on: h, onLine: { out += $0 + "\n" }, onExit: { [weak self] rc in
+            let p = ssh("\(pyCmd(on: h))/decisions.py list --open --json", on: h, mux: false, onLine: { out += $0 + "\n" }, onExit: { [weak self] rc in
                 guard let self, self.reconciling[h]?.token == token else { return }  // given up on (hung): its retry decides
                 self.reconciling[h] = nil
                 guard rc == 0, let recs = out.data(using: .utf8).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }) else { return }
@@ -1054,7 +1061,7 @@ final class Core: ObservableObject {
             let q = questions[i]
             guard q.record.map({ openIDs.contains($0) }) ?? open.contains("\(q.key ?? "")\n\(q.text)") else { continue }  // landed or closed there: as it is
             let twin = questions.contains { $0.id != q.id && $0.ping && $0.answer == nil && $0.key == q.key && $0.text == q.text && sameHost(askedOn($0), askedOn(q)) }
-            questions[i].answer = twin ? "(superseded)" : nil  // never landed: back to answer, or the outbox's newer ask stands for it
+            questions[i].answer = twin ? "(superseded)" : nil  // never landed: back to answer, or the outbox's newer ask stands for it (as any superseded ask)
         }
     }
     private func dismissal(_ q: Question, _ reason: String = "dismissed", ordinal: Bool = false) -> [String: Any] {
@@ -1893,8 +1900,8 @@ final class Core: ObservableObject {
         let mine = { (q: Question) in q.ping && sameHost(self.askedOn(q), h) }  // a line only touches the pings its own host sent
         if let k = j["resolve"] as? String {  // greenlight noticed the question no longer applies: close it quietly
             let why = j["why"] as? String ?? "no longer needed"
-            for i in questions.indices where questions[i].key == k && mine(questions[i]) && questions[i].delivering == true && questions[i].answer != nil
-                && !deliveringNow.contains(questions[i].id) {
+            for i in questions.indices where questions[i].key == k && mine(questions[i]) && questions[i].delivering == true && questions[i].answer != nil {
+                if deliveringNow.contains(questions[i].id) { resolvedWhileSending[questions[i].id] = why; continue }  // live: its result decides (answerBack)
                 questions[i].delivering = nil  // an answer a quit cut off: closed there, so never restored (its words stay in Answered)
             }
             for i in questions.indices where questions[i].answer == nil && questions[i].key == k && mine(questions[i]) {
@@ -2053,7 +2060,7 @@ final class Core: ObservableObject {
     // --uitest starts with no rounds and no budget unless a test sets them: the wall clock mustn't post a round banner, or a
     // fourth banner vanish, mid-suite (its tests read `lastBanner`).
     @Published var roundTimes: [String] = ud.stringArray(forKey: "roundTimes") ?? (uitest ? [] : Core.defaultRoundTimes) {
-        didSet { ud.set(roundTimes, forKey: "roundTimes") }
+        didSet { ud.set(roundTimes, forKey: "roundTimes"); deskCaughtUp = true }  // a schedule set now never reaches back to the launch
     }
     @Published var roundTimesDraft = ""  // the Settings field's text: syncDeskDrafts fills it when the pane appears
     @Published var bannerBudget: Int = (ud.object(forKey: "bannerBudget") as? Int) ?? (uitest ? -1 : Core.defaultBannerBudget) {
@@ -2258,6 +2265,15 @@ final class Core: ObservableObject {
         if deskReady { deskCaughtUp = true }  // with rounds off too: turning them on later never reaches back to the launch
         guard !slots.isEmpty, deskReady || timedOut else { return nil }
         var due: (slotKey: String, date: Date)?
+        var latestPast = Date.distantPast  // a launch slot stays due only while no later slot has passed
+        for dayOffset in [-1, 0] {
+            guard let baseDate = calendar.date(byAdding: .day, value: dayOffset, to: now) else { continue }
+            let dayParts = calendar.dateComponents([.year, .month, .day], from: baseDate)
+            for s in slots {
+                var comps = dayParts; comps.hour = s.hour; comps.minute = s.minute; comps.second = 0
+                if let d = calendar.date(from: comps), d <= now, d > latestPast { latestPast = d }
+            }
+        }
         for dayOffset in [-1, 0] {
             guard let baseDate = calendar.date(byAdding: .day, value: dayOffset, to: now) else { continue }
             let day = Self.localDayKey(baseDate, calendar: calendar)
@@ -2267,7 +2283,7 @@ final class Core: ObservableObject {
                 comps.hour = s.hour; comps.minute = s.minute; comps.second = 0
                 guard let slotDate = calendar.date(from: comps) else { continue }
                 let delta = now.timeIntervalSince(slotDate)
-                let dueAtLaunch = launchWindow && slotDate <= deskSince && deskSince.timeIntervalSince(slotDate) < Self.roundCatchUpSecs
+                let dueAtLaunch = launchWindow && slotDate == latestPast && slotDate <= deskSince && deskSince.timeIntervalSince(slotDate) < Self.roundCatchUpSecs
                 if delta >= 0 && (delta < Self.roundCatchUpSecs || dueAtLaunch) {
                     if due == nil || slotDate > due!.date { due = ("\(day) \(s.label)", slotDate) }
                 }
@@ -2285,7 +2301,7 @@ final class Core: ObservableObject {
         if emptySlot == due.slotKey && settled == 0 && !waiting.contains(where: { (!$0.ping || !$0.options.isEmpty) && $0.ts <= due.date }) {
             return nil  // empty at its time, and only newer items since: they had their own banners and wait for the next round
         }
-        lastRoundSlot = due.slotKey
+        lastRoundSlot = due.slotKey; deskCaughtUp = true  // fired: the launch's slot is spent
         setDeskSettled(base: deskSettledBase - baseIn, baseTs: deskSettledBaseTs, times: settledTimes.filter { $0 >= cutoff })
         let state = RoundState(slot: due.slotKey, n: n, settled: settled)
         pendingRound = state
