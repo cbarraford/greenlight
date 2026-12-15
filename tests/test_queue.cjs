@@ -773,20 +773,21 @@ test("Desk round at 480 px: the selected question shows in full, so two that dif
     await page.evaluate(slot => {
       window.mc.update({ts: 1300, scanned: 1300, pucks: []});
       window.mc.decisions({busy: false, claude: true, approvals: [], pings: ["staging", "production"].map((env, i) => (
-        {id: env, text: `Deploy the billing update to ${env}?`, options: ["Schedule the deployment", "Hold"], ts: i + 1, ws: [], ping: true, delivery: "desk", kind: "goal"}))});
+        {id: env, text: `Deploy the billing and invoicing update with the new regional tax tables to ${env}?`, options: ["Schedule the deployment", "Hold"], ts: i + 1, ws: [], ping: true, delivery: "desk", kind: "goal"}))});
       window.mc.round({settled: 0, slot});
     }, "2026-12-15 12:30 " + scheme);
     await page.waitForSelector("#dq[data-mode='round']");
     for (const env of ["staging", "production"]) {
       assert.equal((await sel(page)).key, "q:" + env);
       const t = await page.$eval("#dq .dqsel .dqt", e => ({text: e.textContent, sw: e.scrollWidth, cw: e.clientWidth, sh: e.scrollHeight, ch: e.clientHeight,
-        r: e.getBoundingClientRect().right, list: e.closest(".dqlist").getBoundingClientRect().right}));
-      assert.equal(t.text, `Deploy the billing update to ${env}?`);
+        r: e.getBoundingClientRect().right, list: e.closest(".dqlist").getBoundingClientRect().right, lines: e.getBoundingClientRect().height / parseFloat(getComputedStyle(e).lineHeight)}));
+      assert.equal(t.text, `Deploy the billing and invoicing update with the new regional tax tables to ${env}?`);
+      assert.ok(t.lines >= 1.9, `${scheme}: too long for one line at 480 px, it wraps (${t.lines})`);
       assert.ok(t.sw <= t.cw + 1 && t.sh <= t.ch + 1 && t.r <= t.list + 0.5, `${scheme}: the selected ${env} question isn't clipped (${JSON.stringify(t)})`);
       assert.equal(await page.$("#dq .dqsel .dqdraft"), null, "no chip crowding it");
       assert.equal(await page.textContent("#dq .dqsel .btn[data-draft='true'] .dql"), "Schedule the deployment");
       if (env === "staging") {
-        assert.equal(await page.getAttribute("#dq .dqrow[data-key='q:production'] .dqt", "title"), "Deploy the billing update to production?", "an unselected one has its full text as a tooltip");
+        assert.equal(await page.getAttribute("#dq .dqrow[data-key='q:production'] .dqt", "title"), "Deploy the billing and invoicing update with the new regional tax tables to production?", "an unselected one has its full text as a tooltip");
         await page.keyboard.press("j");
       }
     }
@@ -821,9 +822,48 @@ test("Desk round at 480 px: a dense header keeps each count whole", async page =
   assert.equal(await page.textContent("#dq .dqhd .dqm"), "10 decisions · 12 settled without you · 33 roll over");
   const parts = await page.$$eval("#dq .dqhd .dqmp", es => es.map(e => {
     const r = e.getBoundingClientRect(), p = e.closest(".dqp").getBoundingClientRect();
-    return {t: e.textContent, ok: e.scrollWidth <= e.clientWidth + 1 && r.right <= p.right + 0.5 && r.left >= p.left - 0.5};
+    return {t: e.textContent, ok: e.getClientRects().length === 1 && e.scrollWidth <= e.clientWidth + 1 && r.right <= p.right + 0.5 && r.left >= p.left - 0.5};
   }));
   assert.deepEqual(parts, ["10 decisions", "12 settled without you", "33 roll over"].map(t => ({t, ok: true})));
+});
+
+test("Desk round: a confirmed merge as the last decision is logged as answered (its act() renders before the round settles)", async page => {
+  await page.evaluate(() => {
+    window.mc.update({ts: 1600, scanned: 1600, pucks: [{name: "m-ws", path: "/w/m-ws", project: "acme/widgets", goal: "Land", state: "raised", why: "", progress: 0, steps: [], step_index: 0,
+      step: "merge", owner: "me", hidden: false, action: "", changed: null, agent: {state: "idle", type: "claude", last: "", since: 1, task: "", tool: "", input: ""},
+      mr: {iid: 3, ref: "!3", state: "opened", title: "Ship 3", target_branch: "main", updated_ts: 1}, moves: [{kind: "merge", how: "Squash", target: "main"}], branch: "b", puck: null, sig: "m", built: true}]});
+    window.mc.decisions({busy: false, claude: true, approvals: [], pings: []});
+    window.mc.round({settled: 0, slot: "merge-only"});
+  });
+  await page.waitForSelector("#dq[data-mode='round']");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Enter");
+  assert.equal((await posts(page, "merge")).length, 1);
+  assert.deepEqual((await posts(page, "roundDone")).map(d => [d.n, d.answered]), [[1, 1]]);
+});
+
+test("Desk round: a decision that comes back after the round logged (snooze expiry, a new drift) opens a new interval, and n covers what it showed", async page => {
+  const drift = sha => ({name: "d-ws", path: "/w/d-ws", project: "acme/widgets", goal: "Steward", state: "quiet", why: "", progress: 0, steps: [], step_index: 0, step: "goal", owner: "me",
+    hidden: false, action: "", changed: null, agent: {state: "idle", type: "claude", last: "", since: 1, task: "", tool: "", input: ""}, mr: {iid: 4, ref: "!4", state: "opened", title: "Ship 4", target_branch: "main"},
+    steward: true, steward_drift: {kind: "head_changed", sha, target: "main", ts: 1}, branch: "b", puck: null, sig: "d" + sha, built: true});
+  await page.evaluate(d => {
+    localStorage.clear();
+    window.mc.update({ts: 1700, scanned: 1700, pucks: [d]});
+    window.mc.decisions({busy: false, claude: true, approvals: [], pings: [{id: "p", text: "Keep it?", options: ["Keep", "Drop"], ts: 2, ws: [], ping: true, delivery: "desk", kind: "goal"}]});
+    window.mc.round({settled: 1, slot: "back"});
+  }, drift("aaaaaaaa"));
+  await page.waitForSelector("#dq[data-mode='round']");
+  assert.equal((await sel(page)).key, "d:d-ws");
+  await page.keyboard.press("Enter");  // confirm and keep watching
+  await page.keyboard.press("z");  // snooze the ping: the round is empty and logs
+  assert.deepEqual((await posts(page, "roundDone")).map(d => [d.n, d.settled, d.answered]), [[2, 1, 1]]);
+  await page.evaluate(() => {  // the snooze expires on its own, and a new drift comes for the same workspace
+    const m = JSON.parse(localStorage.getItem("dqSnooze") || "{}"); for (const k in m) m[k] = 1; localStorage.setItem("dqSnooze", JSON.stringify(m));
+  });
+  await page.evaluate(d => window.mc.update({ts: 1701, scanned: 1701, pucks: [d]}), drift("bbbbbbbb"));
+  assert.deepEqual((await rows(page)).map(r => r.key).sort(), ["d:d-ws", "q:p"]);
+  for (let i = 0; i < 2; i++) await page.keyboard.press("Enter");
+  assert.deepEqual((await posts(page, "roundDone")).map(d => [d.n, d.settled, d.answered]), [[2, 1, 1], [2, 0, 2]], "never more answered than shown; settled once");
 });
 
 (async () => {

@@ -6538,12 +6538,7 @@ function dqIsSnoozed(it, snz, sigs, now){
 }
 function dqUnsnooze(){
   localSet("dqSnooze", "{}"); localSet("dqSnoozeSig", "{}");
-  ui.dq.sel = null; ui.dq.idx = 0;
-  const r = ui.dq.round;
-  if (r && r.logged && r.batch && dqRoundView().items.length) {  // back after the round was logged: a new interval, so what's answered now is counted
-    r.logged = false; r.settled = 0; r.answeredKeys = new Set(); r.startedAt = Date.now(); r.initialN = dqRoundView().items.length;
-  }
-  render(); if (ui.dq.open) dqFocus();
+  ui.dq.sel = null; ui.dq.idx = 0; render(); if (ui.dq.open) dqFocus();
 }
 const dqRisky = c => /^bash$/i.test(String(c.tool || "")) || DQ_DESTRUCTIVE.test(String(c.what || ""));
 const dqLine = t => String(t || "").split("\n").map(l => l.trim()).find(Boolean) || "";
@@ -6685,16 +6680,23 @@ function dqCur(items){  // the selected item: its key, else the one now at its p
   ui.dq.idx = i; ui.dq.sel = items[i].key;
   return items[i];
 }
-function dqRoundSettle(){  // a populated round whose last item went (answered here, resolved elsewhere, snoozed): logged once, as it turns empty
+function dqRoundSettle(){  // on every render: a populated round is logged once as it turns empty (answered here, resolved elsewhere, snoozed)
   const r = ui.dq.round;
-  if (r && !r.logged && r.batch && r.batch.length && dqRoundView().items.length === 0) dqFinishRound();
+  if (!r || !r.batch || !r.batch.length) return;  // still loading: nothing to log yet
+  const items = dqRoundView().items;
+  if (r.logged) {
+    if (!items.length) return;
+    Object.assign(r, {logged: false, settled: 0, answeredKeys: new Set(), shown: new Set(), startedAt: Date.now(), initialN: items.length});  // back after it was logged (a snooze restored or expired, a new drift): a new interval
+  }
+  for (const it of items) r.shown.add(it.key);  // n: every decision it showed, so one that came back in it still counts
+  if (!items.length) dqFinishRound();
 }
 function dqFinishRound(){
   const r = ui.dq.round;
   if (!r || r.logged) return;
   r.logged = true; if (r.slot) ui.dqLoggedSlots.add(r.slot);
   const secs = Math.max(0, Math.round((Date.now() - r.startedAt) / 100) / 10);
-  post({cmd: "roundDone", slot: r.slot, n: r.initialN, settled: r.settled, answered: r.answeredKeys.size, secs});
+  post({cmd: "roundDone", slot: r.slot, n: Math.max(r.initialN, r.shown.size), settled: r.settled, answered: r.answeredKeys.size, secs});
 }
 function dqOpen(){ if (ui.dq.open) return; hideCard(); ui.dq = {...ui.dq, open: true, round: null, armed: null, reply: false, back: document.activeElement, backName: (document.activeElement.matches(NAV) || document.activeElement === document.body) && ringNow()}; ui.dq.sel = null; ui.dq.idx = 0; render(); dqFocus() }  // backName: the ring, by name (a control inside a row goes back by element)
 ui.dqLoggedSlots = new Set();  // slots whose round this page already logged: reopened, their settled count isn't counted again
@@ -6713,7 +6715,7 @@ function dqOpenRound(opts){
   ui.dq = {
     ...ui.dq, open: true, sel: null, idx: 0, armed: null, reply: false,
     ...(wasOpen ? {} : {back: document.activeElement, backName: (document.activeElement.matches(NAV) || document.activeElement === document.body) && ringNow()}),
-    round: {settled, slot, startedAt: Date.now(), limit, batch, initialN: batch ? batch.length : 0, answeredKeys: new Set(), logged: false},
+    round: {settled, slot, startedAt: Date.now(), limit, batch, initialN: batch ? batch.length : 0, answeredKeys: new Set(), shown: new Set(), logged: false},
   };
   render(); dqFocus();
 }
@@ -6755,7 +6757,7 @@ function dqPick(i){
   if (a.danger && !(armed && armed.key === it.key && armed.i === i)) {  // the first press only arms it
     clearTimeout(ui.dq.armT); ui.dq.armed = {key: it.key, i}; ui.dq.armT = setTimeout(dqDisarm, DQ_ARM); syncQueue(); dqFocus(); return;
   }
-  if (ui.dq.round && a.keep && it.key.startsWith("a:")) ui.dq.round.answeredKeys.add(it.key);  // an approval stays until Chief's turn takes it, but it's answered
+  if (ui.dq.round && (!a.keep || it.key.startsWith("a:"))) ui.dq.round.answeredKeys.add(it.key);  // before run: a merge's act() renders, and an emptied round logs then (an approval stays until Chief's turn takes it, but it's answered)
   a.run(); if (!a.keep) dqResolve(it); else dqDisarm();
 }
 function dqSkip(){ const it = dqCur(dqItems()); if (!it) return; ui.dq.skip = [...ui.dq.skip.filter(k => k !== it.key), it.key]; ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; syncQueue(); dqFocus() }
@@ -6763,7 +6765,7 @@ function dqSnoozeCur(){ const it = dqCur(dqItems()); if (!it) return; dqSnooze(i
 function dqBasement(){ const it = dqCur(dqItems()); if (!it || !it.path) return; dqClose()  // as the page's Basement button: its agent's session first
   const r = ui.snap?.pucks.find(p => p.path === it.path)?.resume; post({cmd: "basement", path: it.path, resume: r && typeof r === "object" ? r : {}}) }
 function dqReply(){ const it = dqCur(dqItems()); if (!it || !it.reply) return; ui.dq.reply = true; syncQueue(); const i = document.getElementById("dq-reply"); if (i) i.focus() }
-function dqSend(it, text){ if (!String(text).trim()) return; delete ui.dq.drafts[it.key]; it.reply(String(text).trim()); dqResolve(it) }
+function dqSend(it, text){ if (!String(text).trim()) return; delete ui.dq.drafts[it.key]; if (ui.dq.round) ui.dq.round.answeredKeys.add(it.key); it.reply(String(text).trim()); dqResolve(it) }
 const KBD = k => h("kbd", {class: "dqk"}, k);
 function dqRow(it, on, inRound){
   const armed = on && ui.dq.armed && ui.dq.armed.key === it.key ? ui.dq.armed.i : -1;

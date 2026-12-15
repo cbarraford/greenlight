@@ -2021,20 +2021,20 @@ final class Core: ObservableObject {
         alwaysInterrupt = parsed
         alwaysInterruptDraft = parsed.joined(separator: ", ")
     }
-    /// When each desk item settled without you since the last round (epoch secs, the resolve line's `ts`): a round counts only
-    /// the ones settled by its slot time, so one settling after an empty slot waits for the next round instead of reopening it.
-    var deskSettledTimes: [Double] {
-        get {
-            if let a = ud.array(forKey: "deskSettledTs") as? [Double] { return a }
-            return Array(repeating: 0, count: max(0, ud.integer(forKey: "deskSettled")))  // an older build's plain count: all before any slot
-        }
-        set { ud.set(Array(newValue.suffix(500)), forKey: "deskSettledTs"); ud.removeObject(forKey: "deskSettled") }
+    /// Desk items settled without you since the last round: `deskSettled` counts ones older than any slot (an older build's
+    /// count, or the oldest past 500), `deskSettledTs` holds when the rest settled (epoch secs, the resolve line's `ts`). A round
+    /// counts only those settled before its slot time, so one settling after an empty slot waits for the next round.
+    var deskSettledBase: Int { max(0, ud.integer(forKey: "deskSettled")) }
+    var deskSettledTimes: [Double] { ud.array(forKey: "deskSettledTs") as? [Double] ?? [] }
+    func setDeskSettled(base: Int, times: [Double]) {
+        let over = max(0, times.count - 500)
+        ud.set(max(0, base) + over, forKey: "deskSettled"); ud.set(Array(times.dropFirst(over)), forKey: "deskSettledTs")
     }
     var deskSettledSinceLastRound: Int {
-        get { deskSettledTimes.count }
-        set { deskSettledTimes = Array(repeating: 0, count: max(0, newValue)) }
+        get { deskSettledBase + deskSettledTimes.count }
+        set { setDeskSettled(base: newValue, times: []) }
     }
-    func noteDeskSettled(at ts: Date) { deskSettledTimes.append(ts.timeIntervalSince1970) }
+    func noteDeskSettled(at ts: Date) { setDeskSettled(base: deskSettledBase, times: deskSettledTimes + [ts.timeIntervalSince1970]) }
     var lastRoundSlot: String {
         get { ud.string(forKey: "lastRoundSlot") ?? "" }
         set { ud.set(newValue, forKey: "lastRoundSlot") }
@@ -2080,7 +2080,7 @@ final class Core: ObservableObject {
         return out.sorted { ($0.hour * 60 + $0.minute) < ($1.hour * 60 + $1.minute) }
     }
 
-    static func roundTimeTokens(_ text: String) -> [String] { text.split(whereSeparator: { $0 == "," || $0 == " " || $0 == "\n" }).map(String.init) }
+    static func roundTimeTokens(_ text: String) -> [String] { text.split(whereSeparator: { $0 == "," || $0.isWhitespace }).map(String.init) }
     static func parseRoundTimesCSV(_ text: String) -> [String] { parseRoundTimes(roundTimeTokens(text)).map(\.label) }
     static func invalidRoundTimes(_ text: String) -> [String] { roundTimeTokens(text).filter { parseRoundTimes([$0]).isEmpty } }
 
@@ -2159,13 +2159,13 @@ final class Core: ObservableObject {
         guard let due, due.slotKey != lastRoundSlot else { return nil }
         let n = roundDecisionCount(now: now)
         let settledTimes = deskSettledTimes, cutoff = due.date.timeIntervalSince1970
-        let settled = settledTimes.filter { $0 <= cutoff }.count  // settled after the slot time: the next round's
+        let settled = deskSettledBase + settledTimes.filter { $0 < cutoff }.count  // settled at or after the slot time (whole seconds): the next round's
         guard n > 0 || settled > 0 else { emptySlot = due.slotKey; return nil }
         if emptySlot == due.slotKey && settled == 0 && !waiting.contains(where: { (!$0.ping || !$0.options.isEmpty) && $0.ts <= due.date }) {
             return nil  // empty at its time, and only newer items since: they had their own banners and wait for the next round
         }
         lastRoundSlot = due.slotKey
-        deskSettledTimes = settledTimes.filter { $0 > cutoff }
+        setDeskSettled(base: 0, times: settledTimes.filter { $0 >= cutoff })
         let state = RoundState(slot: due.slotKey, n: n, settled: settled)
         pendingRound = state
         let body = "Round: \(n) \(n == 1 ? "decision" : "decisions"), \(settled) settled without you"
@@ -2176,13 +2176,14 @@ final class Core: ObservableObject {
 
     /// slot: the round's slot ("" for one started by hand with none pending); only that slot's pending round clears.
     func recordRound(slot: String = "", n: Int, settled: Int, answered: Int, secs: Double) {
+        let settledOnce = roundBannerSettled(slot: slot, settled: settled)  // a slot already logged (a second window, Start next) counts its settled once
         if !slot.isEmpty {
             if pendingRound?.slot == slot { pendingRound = nil }
             if !recordedRoundSlots.contains(slot) { recordedRoundSlots.append(slot) }
         }
         if Self.suppressNotifyDiag { return }
         let clampedSecs = (max(0.0, secs) * 10).rounded() / 10
-        Diag.event("round", ["n": max(0, n), "settled": max(0, settled), "answered": max(0, answered), "secs": clampedSecs])
+        Diag.event("round", ["n": max(0, n), "settled": settledOnce, "answered": max(0, answered), "secs": clampedSecs])
     }
 
     /// Same `id` (a workspace key) replaces that workspace's earlier banner in Notification Center instead of stacking.

@@ -1365,12 +1365,13 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     c.roundTimes = Core.defaultRoundTimes
     c.deskSettledSinceLastRound = 0
     c.lastRoundSlot = ""
+    c.recordedRoundSlots = []
     c.resetBannerBudget()
 
     // An invalid time in Settings keeps the saved schedule and says why, instead of silently turning rounds off (verify send-back)
     c.roundTimes = ["08:30", "12:30"]; c.roundTimesDraft = "25:00,99:72"; c.commitRoundTimes()
     let keptBad = c.roundTimes == ["08:30", "12:30"] && (c.roundTimesError ?? "").contains("25:00, 99:72") && (c.roundTimesError ?? "").contains("Kept 08:30, 12:30")
-    c.roundTimesDraft = "9:00, 08:30"; c.commitRoundTimes()
+    c.roundTimesDraft = "9:00,\t 08:30"; c.commitRoundTimes()  // a pasted tab is a separator, not a bad time
     let fixedGood = c.roundTimes == ["08:30", "09:00"] && c.roundTimesError == nil
     c.roundTimesDraft = ""; c.commitRoundTimes()
     check("desk settings: an invalid round time keeps the schedule with a warning; a valid edit or a clear commits",
@@ -1526,6 +1527,18 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     let fired = c.checkRound(now: utc(2026, 12, 15, 9, 2), calendar: cal)
     check("desk round: a settlement after the slot time is kept for the next round",
           fired?.n == 1 && fired?.settled == 0 && c.deskSettledSinceLastRound == 1)
+    // An older build's plain count still counts (before any slot), and past 500 timestamps the oldest fold into it, none lost
+    ud.removeObject(forKey: "deskSettledTs"); ud.set(2, forKey: "deskSettled"); c.lastRoundSlot = ""; c.questions = []
+    let legacyCount = c.deskSettledSinceLastRound
+    let legacyRound = c.checkRound(now: utc(2026, 12, 15, 9, 3), calendar: cal)
+    c.deskSettledSinceLastRound = 0
+    for i in 0..<501 { c.noteDeskSettled(at: utc(2026, 12, 15, 10, 0).addingTimeInterval(Double(i))) }
+    let overflowCount = c.deskSettledSinceLastRound, overflowStored = c.deskSettledTimes.count
+    c.roundTimes = ["12:30"]; c.lastRoundSlot = ""
+    let overflowRound = c.checkRound(now: utc(2026, 12, 15, 12, 31), calendar: cal)
+    check("desk round: a legacy settled count migrates; 501 settlements fold past 500 without losing one",
+          legacyCount == 2 && legacyRound?.settled == 2 && overflowCount == 501 && overflowStored == 500 && overflowRound?.settled == 501
+          && c.deskSettledSinceLastRound == 0)
     c.roundTimes = Core.defaultRoundTimes
 
     // Midnight-crossing catch-up: 23:50 slot checked at 00:05 next day fires once
@@ -1539,9 +1552,10 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     c.recordRound(slot: "2026-12-14 12:30", n: 1, settled: 0, answered: 1, secs: 3)  // an older round finishing late
     let keptNewer = c.pendingRound?.slot == "2026-12-14 23:50"
     c.recordRound(slot: "2026-12-14 23:50", n: 5, settled: 2, answered: 4, secs: 37.46)
+    c.recordRound(slot: "2026-12-14 23:50", n: 5, settled: 2, answered: 0, secs: 1)  // the same round from a second window
     let roundEvs = Array(readDiagEvents().dropFirst(beforeRec)).filter { $0["kind"] as? String == "round" }
     check("desk diag: recordRound logs round {n, settled, answered, secs} and clears pendingRound",
-          keptNewer && c.pendingRound == nil && roundEvs.count == 2
+          keptNewer && c.pendingRound == nil && roundEvs.count == 3 && roundEvs[2]["settled"] as? Int == 0
           && roundEvs[1]["n"] as? Int == 5 && roundEvs[1]["settled"] as? Int == 2
           && roundEvs[1]["answered"] as? Int == 4 && roundEvs[1]["secs"] as? Double == 37.5)
     check("desk round: a banner clicked after its round was logged reopens without counting settled again",
