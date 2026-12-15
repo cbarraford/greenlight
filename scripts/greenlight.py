@@ -149,8 +149,8 @@ PAUSE_ON_MR_RE = re.compile(_PAUSE_HEAD + r"(?:(?!\.\s)[^;\n])*?(?:[!#]|merge_re
 # The same pause with nothing else in it ("pause until !12 merges.", "… until https://…/pull/12 is merged"): only this much
 # is cut out of a goal once !12 is in (without_pause). Anything between ("until QA signs off and !12 merges", "until !12
 # is reviewed, then don't merge") is another instruction, kept.
-PLAIN_PAUSE_RE = re.compile(_PAUSE_HEAD + r"\s+(?:(?:the\s+)?(?:PR|MR|pull request|merge request)\s+)?(?:[!#]|\S*?(?:merge_requests|pull)/)(\d+)"
-                            r"\s+(?:(?:is|has|has been|gets|got|was)\s+)?(?:merg|land)\w*[.!]?", re.I)
+PLAIN_PAUSE_RE = re.compile(f"({_PAUSE_HEAD})" + r"\s+(?:(?:the\s+)?(?:PR|MR|pull request|merge request)\s+)?(?:[!#]|\S*?(?:merge_requests|pull)/)(\d+)"
+                            r"\s+(?:(?:is|has|has been|gets|got|was)\s+)?(?:merge[ds]?|land(?:s|ed)?)\b(?:([ \t]+and\b)|[.!]?)(?=\s|$|[,;:])", re.I)
 # The same instructions in my own words, asked of System One (decide.py). A model can only add to what the patterns
 # above find, never take a hold or a draft away; the bar is low for the safe direction (hold, stay draft), high for
 # parking (it hides the workspace) and for a date.
@@ -2660,7 +2660,13 @@ def without_pause(text, n):
     satisfied pause must not leave a hold or a park behind (#685). Only a plain pause goes (PLAIN_PAUSE_RE), every one on
     !n: a hold before it ("hold the merge and pause until …") or after it (", don't merge before QA") stays, and a pause
     with another condition or instruction inside it stays whole."""
-    out = PLAIN_PAUSE_RE.sub(lambda m: " " if int(m[1]) == n else m[0], text or "")
+    def cut(m):
+        if int(m[2]) != n:
+            return m[0]
+        # "Pause until !12 merges and QA signs off" still says "Pause until QA signs off".
+        return m[1] if m[3] else " "
+
+    out = PLAIN_PAUSE_RE.sub(cut, text or "")
     return re.sub(r"[ \t]{2,}", " ", out).strip()
 
 
@@ -2679,8 +2685,15 @@ def intents(ws, mr=None):
     if "_intents" in ws:
         return ws["_intents"]
     text = said(ws, mr or {})
-    if (pause := mr_pause(ws, mr, text)) and pause[1] in ("merged", "closed"):
-        text = without_pause(text, pause[0])  # its MR is in (or gone): read what the rest of the goal asks, not the spent pause (#685)
+    pause = mr_pause(ws, mr, text)
+    while pause and pause[1] in ("merged", "closed"):
+        rest = without_pause(text, pause[0])
+        if rest == text:
+            break  # ambiguous instruction, keep it intact
+        text = rest
+        if not (other := paused_on_mr(text)) or other == pause[0]:
+            break
+        pause = mr_pause(ws, mr, text)  # another dependency can still park the workspace
     out = {"is_held": bool(HOLD_RE.search(text)), "stay_draft": bool(KEEP_DRAFT_RE.search(text)),
            "is_parked": bool(PARKED_RE.search(text)), "revisit_date": (m := REVISIT_RE.search(text)) and m[1]}
     decide_mod = _mod("decide")
@@ -2727,8 +2740,6 @@ def intents(ws, mr=None):
         out["is_parked"] = False  # a dated work pause ends on its date; a dated status check does not unpark work
     if pause:
         out["paused_on"] = pause
-        if pause[1] in ("merged", "closed"):
-            out["is_parked"] = False  # the MR it waited on is in (or gone): back to work, whatever the model read as a park
     ws["_intents"] = out
     if out["revisit_date"]:
         ws["_revisit"] = {"text": text, "date": out["revisit_date"], "resumes_work": bool(resumes_work)}

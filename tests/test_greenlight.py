@@ -1729,7 +1729,7 @@ for st, parked in (("opened", True), (None, True), ("merged", False), ("closed",
     assert not parked or (e["auto"] and e["action"] == "parked until !12 merges"), e
     # the model reading "pause" as a park doesn't outlive the MR it waited on
     greenlight.decide.configured = lambda: "anthropic"
-    greenlight.decide.batch = lambda text, asked: {k: {"provider": "anthropic", "prob": 1.0 if k.startswith("is_parked") else 0.0} for k in asked}
+    greenlight.decide.batch = lambda text, asked: {k: {"provider": "anthropic", "prob": 1.0 if k.startswith("is_parked") and "until !12" in text else 0.0} for k in asked}
     for goal in ("Fix the widget. Pause until !12 merges", "Fix the widget. Paused until !12 merges", "Fix the widget. Parked until !12 lands"):
         w = ws(goal)
         assert greenlight.intents(w, mr())["is_parked"] == parked, (st, goal)
@@ -1750,8 +1750,12 @@ for goal in ("Pause until !12 is resolved, but don't merge before QA.", "Pause u
 greenlight.decide.configured = lambda: "anthropic"
 asks = []
 # the model reads the pause sentence (and only it) as a hold, the way System One did on 12-15
-greenlight.decide.batch = lambda text, asked: asks.append(text) or {
-    k: {"provider": "anthropic", "prob": 0.9 if k.startswith("is_held") and "until !12" in text else 0.05} for k in asked}
+def pause_model(text, asked):
+    asks.append(text)
+    return {k: {"provider": "anthropic", "prob": 0.9 if k.startswith("is_held") and "until !12" in text else 0.05} for k in asked}
+
+
+greenlight.decide.batch = pause_model
 for st, held in (("opened", True), (None, True), ("merged", False), ("closed", False)):
     greenlight.mr_state = lambda forge, proj, n, st=st: {"state": st} if st else None
     w = ws("Fix the widget. Pause until !12 merges.")
@@ -1767,8 +1771,12 @@ for st, held in (("opened", True), (None, True), ("merged", False), ("closed", F
     assert greenlight.intents(ws("Fix the widget, but hold the merge. Pause until !12 merges."), mr())["is_held"], st
     greenlight.decide.batch = lambda text, asked: {k: {"provider": "anthropic", "prob": 0.9 if k.startswith("is_held") and "QA" in text else 0.05} for k in asked}
     assert greenlight.intents(ws("Fix the widget, wait for QA's sign-off first. Pause until !12 merges."), mr())["is_held"], st
-    greenlight.decide.batch = lambda text, asked: asks.append(text) or {
-        k: {"provider": "anthropic", "prob": 0.9 if k.startswith("is_held") and "until !12" in text else 0.05} for k in asked}
+    if not held:
+        greenlight.decide.batch = lambda text, asked: {
+            k: {"provider": "anthropic", "prob": float(k.startswith("is_parked") and "Pause until QA" in text)} for k in asked}
+        for goal in ("Pause until !12 merges and QA signs off.", "Pause until QA signs off. Pause until !12 merges."):
+            assert greenlight.evaluate(ws(goal), mr(), None)["step"] == "parked", (st, goal)
+    greenlight.decide.batch = pause_model
 greenlight.decide.configured = lambda: "local"  # patterns alone: the same
 for st in ("merged", "closed"):
     greenlight.mr_state = lambda forge, proj, n, st=st: {"state": st}
@@ -1776,6 +1784,9 @@ for st in ("merged", "closed"):
     assert greenlight.intents(ws("Fix the widget, but hold the merge. Pause until !12 merges."), mr())["is_held"], st
     assert greenlight.intents(ws("Pause until !12 is in, then don't merge before QA."), mr())["is_held"], st  # "don't merge" inside the pause
     assert greenlight.intents(ws("Pause until !12 (keep draft) merges."), mr())["stay_draft"], st
+    greenlight.mr_state = lambda forge, proj, n, st=st: {"state": st if n == 12 else "opened"}
+    other = greenlight.evaluate(ws("Pause until !12 merges. Pause until !13 lands."), mr(), None)
+    assert other["step"] == "parked" and "!13" in other["action"], other
 greenlight.mr_state, greenlight.decide.configured, greenlight.decide.batch = real_mr_state, real_configured, real_batch
 # a model-only hold or park must survive a second, separate ask: one flaky cached "yes" held #622 for a day
 greenlight.decide.configured = lambda: "anthropic"
