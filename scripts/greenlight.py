@@ -3361,7 +3361,7 @@ def _full_send_push_question(ws, question):
     if not key:
         return False
     plan = orchestrate._recover_local({**ws, "card": key}, ws_state.load(key))  # a scan keys its rows after this overlay
-    return bool(plan and plan.get("publish") and not (plan.get("fast_forward") and "rebased history" in question.lower()))
+    return bool(plan and plan.get("publish") and not (plan.get("fast_forward") and "rebased history" in " ".join(question.lower().split())))
 
 
 def _rebase_question(row, terminals):

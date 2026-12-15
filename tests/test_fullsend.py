@@ -2769,6 +2769,20 @@ def test_a_parked_unpushed_row_asks_and_never_pushes_by_itself(unpublished, monk
     assert not launches and not _publishes(row)
 
 
+@pytest.mark.parametrize("said", ["Waiting for confirmation to proceed with the rebased history.",
+                                  "Waiting for confirmation to proceed with the rebased\nhistory."])
+def test_a_rebased_history_question_never_yields_to_a_fast_forward(unpublished, monkeypatch, said):
+    """Commits Full send would fast-forward: an agent waiting to push rebased history (however its line wraps) is asking about
+    something else, so its reply stays yours and nothing is pushed by itself."""
+    row, launches, _, git, _ = unpublished
+    scan = _scanner(row, monkeypatch)
+    assert greenlight.push_only(said, said)
+    scan(said=said, screen={**LIVE, "idle_prompt": True})  # the screen reads its wait at an idle prompt
+    assert row["next"]["owner"] == "me" and not launches and not _publishes(row)
+    _plan_act(row)
+    assert not launches and not _publishes(row)
+
+
 def test_an_ahead_yes_never_counts_for_a_force_push(waiting):
     """A yes to pushing commits made here (an ahead question's key) is no yes to replacing the PR's commits, and the key
     match holds for any card name."""
