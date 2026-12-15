@@ -3608,7 +3608,7 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     clock = at(4).addingTimeInterval(24 * 3600); c.lastBanner = nil
     c.ping(#"{"text": "ws-retry: retry lands?\nOptions: ok | no", "key": "ws-retry", "ping_kind": "agent-stuck"}"#)
     c.ping(#"{"text": "ws-gone: resolved meanwhile?\nOptions: ok | no", "key": "ws-gone", "ping_kind": "agent-stuck"}"#)
-    var retried = false, gone = false
+    var retried = false, closedStays = false
     if let rq = c.waiting.first(where: { $0.key == "ws-retry" }) {
         c.answer(rq, "ok", send: false); c.answerBack(rq, "ok", "failed", "exit 255")
         if let again = c.questions.first(where: { $0.id == rq.id && $0.answer == nil }) { c.answer(again, "ok", send: false); retried = true }  // the retry lands
@@ -3618,9 +3618,9 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
         c.ping(#"{"resolve": "ws-gone", "why": "merged"}"#)  // the resolve lands while the answer is still sending
         c.answerBack(gq, "ok", "failed", "exit 255")
         let after = c.questions.first { $0.id == gq.id }
-        gone = after?.answer == "(resolved: merged)" && after?.awayHeldAt == nil && !c.waiting.contains { $0.id == gq.id }
+        closedStays = after?.answer == "(resolved: merged)" && after?.awayHeldAt == nil && !c.waiting.contains { $0.id == gq.id }
     }
-    check("away: a failed answer to a question resolved meanwhile stays closed, with no hold", gone)
+    check("away: a failed answer to a question resolved meanwhile stays closed, with no hold", closedStays)
     clock = at(8).addingTimeInterval(24 * 3600)
     check("away: a retry that lands (and a question resolved while sending) is never presented when away hours end",
           retried && c.flushAwayHeld() == 0 && c.lastBanner == nil)
