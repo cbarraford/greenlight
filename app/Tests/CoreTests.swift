@@ -3416,3 +3416,100 @@ func runDesktopAnswerTests(check: (String, Bool) -> Void) {
               && signedOut?.trimmingCharacters(in: .whitespacesAndNewlines) == "palette" && !app.greenlight.isLocallyCapped("agy"))
     } catch { check("desktop helper CLI setup", false) }
 }
+
+/// Away hours (#643): the app holds banners 03:00–08:00 local (why: away) except always-interrupt kinds; held questions wait in the
+/// Decision Queue and are presented when away hours end (one: its own banner; several: one round-up that opens the queue).
+func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = TimeZone(identifier: "UTC") ?? .current
+    func at(_ h: Int, _ m: Int = 0) -> Date { cal.date(from: DateComponents(year: 2026, month: 12, day: 14, hour: h, minute: m)) ?? Date() }
+    let keys = [AwayHours.enabledKey, AwayHours.startKey, AwayHours.endKey, AwayHours.interruptKey]
+    for k in keys { ud.removeObject(forKey: k) }
+
+    // The window: defaults, end exclusive, wrapping past midnight, off and start == end never hold
+    let def = AwayHours.load(from: ud)
+    check("away: defaults are on, 03:00–08:00, CI/forge outage and crashed automation interrupt",
+          def == AwayHours(enabled: true, startMinutes: 180, endMinutes: 480, interruptKinds: ["ci-outage", "forge-outage", "automation-failed"]))
+    check("away: 03:00 holds, 07:59 holds, 02:59 and 08:00 don't",
+          !def.isAway(at: at(2, 59), calendar: cal) && def.isAway(at: at(3), calendar: cal)
+          && def.isAway(at: at(7, 59), calendar: cal) && !def.isAway(at: at(8), calendar: cal))
+    let wrap = AwayHours(enabled: true, startMinutes: 23 * 60, endMinutes: 7 * 60, interruptKinds: [])
+    check("away: a window past midnight wraps",
+          wrap.isAway(at: at(23, 30), calendar: cal) && wrap.isAway(at: at(1), calendar: cal) && !wrap.isAway(at: at(12), calendar: cal))
+    var off = def; off.enabled = false
+    let same = AwayHours(enabled: true, startMinutes: 300, endMinutes: 300, interruptKinds: [])
+    check("away: turned off, or start == end, never holds", !off.isAway(at: at(4), calendar: cal) && !same.isAway(at: at(5), calendar: cal))
+    check("away: an always-interrupt kind bypasses; others hold only inside the window",
+          !def.shouldHold(pingKind: "ci-outage", at: at(4), calendar: cal) && def.shouldHold(pingKind: "review-verdict", at: at(4), calendar: cal)
+          && !def.shouldHold(pingKind: "review-verdict", at: at(9), calendar: cal))
+    check("away: minutes wrap into a day; kinds normalize, dedupe and drop free text",
+          AwayHours.clampMinutes(-30) == 1410 && AwayHours.clampMinutes(1500) == 60
+          && AwayHours.normalizeKinds(["CI-Outage", "ci-outage", "", "two words"]) == ["ci-outage"])
+
+    // Settings bind through Core to the same defaults notify reads
+    let c = Core(session: -9020)
+    defer { for k in keys { ud.removeObject(forKey: k) }; c.questions = []; ud.removeObject(forKey: "quiet") }
+    ud.set(false, forKey: "quiet")
+    c.awayCalendar = cal
+    var clock = at(4)
+    c.awayClock = { clock }
+    c.awayStartMinutes = 1500  // a bad value clamps
+    check("away: Settings values persist (clamped) and reach the config notify reads",
+          c.awayStartMinutes == 60 && ud.integer(forKey: AwayHours.startKey) == 60 && AwayHours.load(from: ud).startMinutes == 60)
+    c.awayStartMinutes = AwayHours.defaultStartMinutes
+    c.awayInterruptKinds = ["agent-stuck", "Agent-Stuck", "ci-outage"]
+    check("away: the always-interrupt list saves normalized", AwayHours.load(from: ud).interruptKinds == ["agent-stuck", "ci-outage"])
+    c.awayInterruptKinds = AwayHours.defaultInterruptKinds
+
+    // A ping at 04:00 makes no banner, logs why: away, and waits in the queue; an always-interrupt kind still banners
+    c.questions = []; c.unread = 0; c.lastBanner = nil
+    c.ping(#"{"text": "ws-a: merge held?\nOptions: merge | hold", "key": "ws-a", "ws": ["ws-a"], "ping_kind": "merge-held"}"#)
+    check("away: a ping at 04:00 makes no banner but waits in the queue, marked held",
+          c.lastBanner == nil && c.waiting.count == 1 && c.waiting[0].awayHeld == true && c.unread == 1)
+    c.ping(#"{"text": "ws-a: merge held?\nOptions: merge | hold", "key": "ws-a", "ws": ["ws-a"], "ping_kind": "merge-held"}"#)
+    check("away: its repeat stays held, not a second question", c.lastBanner == nil && c.waiting.count == 1)
+    c.ping(#"{"text": "CI is down on main?\nOptions: retry | wait", "key": "@ci-outage", "ping_kind": "ci-outage"}"#)
+    check("away: an always-interrupt kind (CI outage) still banners at 04:00",
+          c.lastBanner?["text"] as? String == "CI is down on main?" && c.lastBanner?["pingKind"] as? String == "ci-outage")
+    c.lastBanner = nil
+    check("away: nothing is presented while still away", c.flushAwayHeld() == 0 && c.lastBanner == nil)
+
+    // After 08:00 the one held question banners on its own, with its question id
+    clock = at(8, 30)
+    let heldID = c.waiting.first { $0.key == "ws-a" }?.id
+    check("away: after 08:00 the one held ping is shown as its own banner",
+          c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-a: merge held?"
+          && c.lastBanner?["questionID"] as? String == heldID?.uuidString && c.lastBanner?["openQueue"] == nil
+          && !c.questions.contains { $0.awayHeld == true })
+    c.lastBanner = nil
+    check("away: presented once, not every tick", c.flushAwayHeld() == 0 && c.lastBanner == nil)
+
+    // Several held: one round-up banner that opens the Decision Queue; an answered or resolved one isn't counted
+    clock = at(5)
+    c.ping(#"{"text": "ws-b: review?\nOptions: ok | no", "key": "ws-b", "ping_kind": "review-verdict"}"#)
+    c.ping(#"{"text": "ws-c: goal?\nOptions: ok | no", "key": "ws-c", "ping_kind": "goal"}"#)
+    c.ping(#"{"text": "ws-d: cleanup?\nOptions: ok | no", "key": "ws-d", "ping_kind": "cleanup"}"#)
+    c.ping(#"{"resolve": "ws-d", "why": "done"}"#)
+    c.notify(title: "Agent finished", body: "pane done", subtitle: nil, reply: false, id: "term-7", pingKind: "agent-finished")
+    check("away: a terminal banner at 05:00 is held too", c.lastBanner == nil)
+    clock = at(8)
+    let n = c.flushAwayHeld()
+    check("away: at 08:00 several held items become one round-up that opens the Decision Queue: \(n)",
+          n == 3 && (c.lastBanner?["openQueue"] as? Bool) == true && (c.lastBanner?["awayCount"] as? Int) == 3
+          && c.lastBanner?["bannerID"] as? String == "away-summary" && (c.lastBanner?["text"] as? String)?.contains("ws-b: review?") == true
+          && c.waiting.filter { $0.key == "ws-b" || $0.key == "ws-c" }.count == 2)
+
+    // Held flags survive a restart (questions.json) and old saved questions decode without one
+    let legacy = #"{"id":"11111111-2222-3333-4444-555555555556","text":"old?","options":[],"ping":true,"ts":0}"#
+    var q = Question(text: "kept?", options: [], ping: true); q.awayHeld = true
+    let round = (try? JSONEncoder().encode(q)).flatMap { try? JSONDecoder().decode(Question.self, from: $0) }
+    check("away: awayHeld round-trips and legacy questions decode with none",
+          round?.awayHeld == true && (try? JSONDecoder().decode(Question.self, from: Data(legacy.utf8)))?.awayHeld == nil)
+
+    // Turned off: a ping at 04:00 banners as before
+    c.awayHoursEnabled = false; clock = at(4); c.lastBanner = nil
+    c.ping(#"{"text": "ws-e: off?\nOptions: ok | no", "key": "ws-e", "ping_kind": "goal"}"#)
+    check("away: with away hours off a 04:00 ping banners", c.lastBanner?["text"] as? String == "ws-e: off?")
+    check("away: Settings search for away hours finds Autonomy",
+          SettingsView.matches(SettingsView.gl, query: "away hours").contains { $0.0 == "Autonomy" })
+}

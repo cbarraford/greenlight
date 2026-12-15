@@ -596,6 +596,7 @@ final class UITestServer {
                       "formKeys": panes.dropFirst().last.map { UITestServer.keyViews($0.contentView).count } ?? 0,
                       "formHeight": Int(panes.dropFirst().last?.documentView?.frame.height ?? 0),
                       "buttons": vs.filter { $0 is NSButton }.count, "switches": vs.filter { $0 is NSSwitch }.count, "outside": out,
+                      "awayEnabled": app.greenlight.awayHoursEnabled, "awayKinds": app.greenlight.awayInterruptKinds,
                       "minX": round1(xs.map(\.minX).min() ?? 0), "maxX": round1(xs.map(\.maxX).max() ?? 0)])
             case "models":  // --text "name\tid" lines: added to the model list as `harness.py models` lists them (call again until `loading` is false:
                 // a list still loading replaces it); --fallbacks [[harness, model, effort]]: the chat model's, as saved; --resetFallbacks true: restore nil
@@ -747,6 +748,25 @@ final class UITestServer {
                       "pending": Dictionary(uniqueKeysWithValues: app.pendingPalette.map { (String($0.key), $0.value.count) })])
             case "lastBanner":  // the userInfo of the banner Core.notify would have posted last (none: --uitest posts no OS banner)
                 done(["ok": true, "info": app.greenlight.lastBanner ?? NSNull()])
+            case "awayClock":  // [--hour H --minute M | --reset true] [--clearBanner true]: pin local clock for away-hours tests
+                if req["clearBanner"] as? Bool == true { app.greenlight.lastBanner = nil }
+                if req["reset"] as? Bool == true {
+                    app.greenlight.awayClock = Core.defaultAwayClock
+                    app.l1s.values.forEach { $0.c.awayClock = Core.defaultAwayClock }
+                } else if let h = req["hour"] as? Int, (0...23).contains(h) {
+                    let m = max(0, min(59, req["minute"] as? Int ?? 0))
+                    var comps = Calendar.current.dateComponents([.year, .month, .day], from: Date())
+                    comps.hour = h; comps.minute = m; comps.second = 0
+                    let pinned = Calendar.current.date(from: comps) ?? Date()
+                    app.greenlight.awayClock = { pinned }
+                    app.l1s.values.forEach { $0.c.awayClock = { pinned } }
+                }
+                let flushed = app.greenlight.flushAwayHeld()
+                app.tick()
+                done(["ok": true, "away": app.greenlight.isAwayNow, "enabled": app.greenlight.awayHoursEnabled,
+                      "start": app.greenlight.awayStartMinutes, "end": app.greenlight.awayEndMinutes,
+                      "interrupt": app.greenlight.awayInterruptKinds, "flushed": flushed,
+                      "lastBanner": app.greenlight.lastBanner ?? NSNull()])
             case "bannerClick":  // --info <a lastBanner's info>: the notification delegate's click on that banner (App.bannerClicked)
                 guard let info = req["info"] as? [String: Any] else { return done(["ok": false, "error": "missing info"]) }
                 app.bannerClicked(info)

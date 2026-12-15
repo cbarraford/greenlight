@@ -113,6 +113,7 @@ struct Question: Codable, Identifiable {
     var inQueue: Bool { deliveryPolicy != "board" }
     var kind: String? = nil  // ping kind token (outbox "ping_kind", or "check-in"/"watch"/"chat" for chat questions); optional so old questions.json decodes
     var openedAt: Date? = nil  // first time the user opened this ping (banner, glance, queue, inbox, board); optional so old questions.json decodes
+    var awayHeld: Bool? = nil  // held during away hours (#643); cleared and presented once away hours end. Optional so old questions.json decodes
 }
 func normalizeDelivery(_ raw: String?) -> String {
     switch raw {
@@ -120,6 +121,98 @@ func normalizeDelivery(_ raw: String?) -> String {
     case "board": return "board"
     default: return "banner"
     }
+}
+
+/// App-only away hours (#643): hold banners during a local time window (default 03:00–08:00),
+/// except for always-interrupt ping kinds. Questions wait in the Decision Queue and are presented
+/// when away hours end. Backend automation keeps running overnight.
+struct AwayHours: Equatable {
+    static let enabledKey = "awayHoursEnabled"
+    static let startKey = "awayStartMinutes"
+    static let endKey = "awayEndMinutes"
+    static let interruptKey = "awayInterruptKinds"
+
+    static let defaultStartMinutes = 3 * 60   // 03:00 local
+    static let defaultEndMinutes = 8 * 60     // 08:00 local
+    static let defaultInterruptKinds = ["ci-outage", "forge-outage", "automation-failed"]
+    static let interruptChoices: [(kind: String, title: String, hint: String)] = [
+        ("ci-outage", "CI outage", "Shared CI infrastructure failure or broken base branch"),
+        ("forge-outage", "Forge outage", "GitHub or GitLab is unreachable or auth failed"),
+        ("automation-failed", "Crashed automation", "A scheduled automation exited with an error"),
+        ("auth-outage", "Auth outage", "System One model login failed"),
+        ("trust-prompt", "Trust prompt", "An agent stopped on a trust confirmation"),
+        ("agent-stuck", "Agent stuck", "An agent needs input before it can continue"),
+    ]
+
+    var enabled: Bool
+    var startMinutes: Int   // 0..<1440 (minutes since local midnight)
+    var endMinutes: Int     // 0..<1440 (minutes since local midnight)
+    var interruptKinds: [String]
+
+    static func clampMinutes(_ raw: Int) -> Int {
+        let m = raw % 1440
+        return m < 0 ? m + 1440 : m
+    }
+
+    static func normalizeKinds(_ raw: [String]) -> [String] {
+        var seen = Set<String>(), out = [String]()
+        for item in raw {
+            let k = Core.normalizePingKind(item)
+            if k != "other", seen.insert(k).inserted { out.append(k) }
+        }
+        return out
+    }
+
+    static func load(from defaults: UserDefaults = ud) -> AwayHours {
+        let enabled = defaults.object(forKey: enabledKey) as? Bool ?? true
+        let start = (defaults.object(forKey: startKey) as? Int).map(clampMinutes) ?? defaultStartMinutes
+        let end = (defaults.object(forKey: endKey) as? Int).map(clampMinutes) ?? defaultEndMinutes
+        let kinds = defaults.stringArray(forKey: interruptKey).map(normalizeKinds) ?? defaultInterruptKinds
+        return AwayHours(enabled: enabled, startMinutes: start, endMinutes: end, interruptKinds: kinds)
+    }
+
+    /// True when `now` falls in `[start, end)` in `calendar`'s local timezone.
+    /// Wraps past midnight when `start > end` (e.g. 23:00–07:00). Equal start and end never hold banners.
+    func isAway(at now: Date = Date(), calendar: Calendar = .current) -> Bool {
+        guard enabled else { return false }
+        let s = Self.clampMinutes(startMinutes), e = Self.clampMinutes(endMinutes)
+        guard s != e else { return false }
+        let comps = calendar.dateComponents([.hour, .minute], from: now)
+        let m = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
+        return s < e ? (m >= s && m < e) : (m >= s || m < e)
+    }
+
+    /// True when this ping kind bypasses away hours and banners immediately.
+    func interrupts(_ pingKind: String) -> Bool {
+        let pk = Core.normalizePingKind(pingKind)
+        return interruptKinds.contains(pk)
+    }
+
+    /// True when a banner for `pingKind` should be held right now.
+    func shouldHold(pingKind: String, at now: Date = Date(), calendar: Calendar = .current) -> Bool {
+        isAway(at: now, calendar: calendar) && !interrupts(pingKind)
+    }
+
+    static func formatMinutes(_ minutes: Int) -> String {
+        let m = clampMinutes(minutes)
+        return String(format: "%02d:%02d", m / 60, m % 60)
+    }
+
+    static var timeStops: [Int] { Array(stride(from: 0, to: 1440, by: 30)) }
+}
+
+/// A non-Question banner held during away hours (e.g. Basement terminal alert or auto-answered notice).
+/// Question-backed pings persist `awayHeld = true` on `Question` so they survive app restarts.
+struct HeldBanner {
+    let title: String
+    let body: String
+    let subtitle: String?
+    let reply: Bool
+    let id: String
+    let freeform: Bool
+    let pane: [String: Any]?
+    let pingKind: String
+    let ts: Date
 }
 /// An answer on its way (Core.answer): the dashboard's rows hear when it lands or fails.
 struct Answering { let q: Question; let text: String }

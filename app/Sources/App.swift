@@ -2556,6 +2556,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         guard netMonitor == nil else { return }
         wakeObs = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.scheduleNetworkReconnect()
+            self?.greenlight.flushAwayHeld()
+            self?.l1s.values.forEach { $0.c.flushAwayHeld() }
         }
         let mon = NWPathMonitor()
         mon.pathUpdateHandler = { [weak self] path in
@@ -2892,6 +2894,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if greenlight.run != nil { greenlight.now = Date() }
         greenlight.checkIn()
         greenlight.watchTurn()  // one held back by a running turn or the 5-minute gap
+        greenlight.flushAwayHeld()
         if let p = treesProc, Date().timeIntervalSince(treesAt) > 60 { p.terminate() }  // hung (a dead link, a sleep): its exit marks the list stale, the next tick asks again
         if let p = localTreesProc, Date().timeIntervalSince(localTreesAt) > 60 { p.terminate() }  // the Mac's, as the server's
         // keep workspaces and Basement pane states fresh while hidden (auto-run and background-tab alerts): a live stream does; a host
@@ -2925,6 +2928,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if case let chat = "\(!l.chatHidden),\(l.c.missed)", l.pushedChat != chat { l.pushedChat = chat; l.web.callJS("window.mc && mc.chat", [!l.chatHidden, l.c.missed]) }  // its chat toggle
             if case let t = l1Title(l.floor.project), l.w.title != t { l.w.title = t; l.chatWin?.title = t }  // the Window menu tells them apart
             if l.c.run != nil { l.c.now = Date() }
+            l.c.flushAwayHeld()
             l.c.serverConnected = greenlight.serverConnected
             let wantConnected = isLocalHost(l.c.chatHost) ? true : greenlight.serverConnected
             if l.c.run == nil, l.c.connected != wantConnected { l.c.connected = wantConnected }
@@ -3323,6 +3327,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         greenlight.recordPingOpen(info: info, via: "banner")
         if let p = info["pane"] as? [String: Any], let wid = p["wid"] as? Int, let number = p["windowNumber"] as? Int, let id = p["pane"] as? Int {
             return toPane(wid: wid, windowNumber: number, pane: id, ws: p["ws"] as? String ?? "", session: p["session"] as? String ?? "")
+        }
+        if info["openQueue"] as? Bool == true {
+            openDecisionQueue()
+            return
         }
         greenlight.inboxOpen = !greenlight.waiting.isEmpty
         show()

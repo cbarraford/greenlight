@@ -567,6 +567,39 @@ final class Core: ObservableObject {
     @Published var settingsRepo = ""  // the hover card's "Edit <repo>'s prompt…": Repositories opens on it
     @Published var orbsHidden = ud.bool(forKey: "orbsHidden") { didSet { ud.set(orbsHidden, forKey: "orbsHidden") } }
     @Published var quiet = ud.bool(forKey: "quiet") { didSet { ud.set(quiet, forKey: "quiet") } }  // the glance's Quiet: no banners; questions still wait in the inbox
+    // MARK: away hours (#643, app-only)
+    /// --uitest/--unittest pin midday so banner tests never land in the real away window; tests move it to the hour they need.
+    static let defaultAwayClock: () -> Date = (uitest || unittest)
+        ? { Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: Date()) ?? Date() } : { Date() }
+    var awayClock: () -> Date = Core.defaultAwayClock
+    var awayCalendar: Calendar = .current
+    @Published var awayHoursEnabled = ud.object(forKey: AwayHours.enabledKey) as? Bool ?? true {
+        didSet { ud.set(awayHoursEnabled, forKey: AwayHours.enabledKey); flushAwayHeld() }
+    }
+    @Published var awayStartMinutes = (ud.object(forKey: AwayHours.startKey) as? Int).map(AwayHours.clampMinutes) ?? AwayHours.defaultStartMinutes {
+        didSet {
+            let clamped = AwayHours.clampMinutes(awayStartMinutes)
+            if awayStartMinutes != clamped { awayStartMinutes = clamped }  // an assignment inside didSet doesn't run it again: save here
+            ud.set(clamped, forKey: AwayHours.startKey); flushAwayHeld()
+        }
+    }
+    @Published var awayEndMinutes = (ud.object(forKey: AwayHours.endKey) as? Int).map(AwayHours.clampMinutes) ?? AwayHours.defaultEndMinutes {
+        didSet {
+            let clamped = AwayHours.clampMinutes(awayEndMinutes)
+            if awayEndMinutes != clamped { awayEndMinutes = clamped }  // an assignment inside didSet doesn't run it again: save here
+            ud.set(clamped, forKey: AwayHours.endKey); flushAwayHeld()
+        }
+    }
+    @Published var awayInterruptKinds = ud.stringArray(forKey: AwayHours.interruptKey).map(AwayHours.normalizeKinds) ?? AwayHours.defaultInterruptKinds {
+        didSet {
+            let norm = AwayHours.normalizeKinds(awayInterruptKinds)
+            if awayInterruptKinds != norm { awayInterruptKinds = norm }
+            ud.set(norm, forKey: AwayHours.interruptKey)
+        }
+    }
+    var awayHoursConfig: AwayHours { AwayHours.load(from: ud) }
+    var isAwayNow: Bool { awayHoursConfig.isAway(at: awayClock(), calendar: awayCalendar) }
+    private var heldBanners: [HeldBanner] = []
     @Published var menuClick = ud.string(forKey: "menuClick") ?? "glance" { didSet { ud.set(menuClick, forKey: "menuClick") } }  // menuClickTarget: glance | window
     @Published var termOpens = ud.string(forKey: "termOpens") ?? "pipe" { didSet { ud.set(termOpens, forKey: "termOpens") } }  // the app opens to: greenlight | basement | pipe (New windows: the Pipe)
     /// The orb's ride between floors, in seconds; 0: a cut. Was the "animations" on/off.
@@ -955,6 +988,7 @@ final class Core: ObservableObject {
         let number = (same.firstIndex { $0.id == q.id } ?? 0) + 1
         for i in questions.indices where questions[i].id == q.id && questions[i].answer == nil {
             questions[i].answer = text
+            questions[i].awayHeld = nil
         }
         activeBannerIDs.remove(bannerKey(for: q))
         if replyingTo == q.id { replyingTo = nil; replyText = "" }
@@ -1006,7 +1040,7 @@ final class Core: ObservableObject {
     func clearInbox() {
         let w = waiting, ids = Set(w.map(\.id))
         for q in w { activeBannerIDs.remove(bannerKey(for: q)) }
-        questions = questions.map { var q = $0; if ids.contains(q.id) { q.answer = "(dismissed)" }; return q }  // one write, not one per question
+        questions = questions.map { var q = $0; if ids.contains(q.id) { q.answer = "(dismissed)"; q.awayHeld = nil }; return q }  // one write, not one per question
         replyingTo = nil; replyText = ""; inboxConfirm = false; inboxPick = nil
         if !selftest { dismissOn(w, "cleared") }
     }
@@ -1830,8 +1864,11 @@ final class Core: ObservableObject {
         let mine = { (q: Question) in q.ping && sameHost(self.askedOn(q), h) }  // a line only touches the pings its own host sent
         if let k = j["resolve"] as? String {  // greenlight noticed the question no longer applies: close it quietly
             let why = j["why"] as? String ?? "no longer needed"
+            let resolvedBid = (sameHost(h, host) ? "" : hostNorm(h) + ":") + k
+            heldBanners.removeAll { $0.id == resolvedBid }
             for i in questions.indices where questions[i].answer == nil && questions[i].key == k && mine(questions[i]) {
                 questions[i].answer = "(resolved: \(why))"
+                questions[i].awayHeld = nil
                 activeBannerIDs.remove(bannerKey(for: questions[i]))
                 if replyingTo == questions[i].id { replyingTo = nil }
             }
@@ -1845,13 +1882,19 @@ final class Core: ObservableObject {
         let delivery = normalizeDelivery(j["delivery"] as? String)
         let auto = j["auto"] as? [String: Any], aid = auto?["id"] as? String, chose = auto?["choice"] as? String
         if aid == nil, questions.contains(where: { mine($0) && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key && $0.deliveryPolicy == delivery }) {
-            logNotify(pingKind: pk, shown: false, why: delivery == "banner" ? "replaced" : "policy_\(delivery)", reply: session == 0)  // a desk/board repeat never had a banner to replace
+            let dupWhy: String
+            if delivery != "banner" { dupWhy = "policy_\(delivery)" }
+            else if ud.bool(forKey: "quiet") { dupWhy = "quiet" }
+            else if awayHoursConfig.shouldHold(pingKind: pk, at: awayClock(), calendar: awayCalendar) { dupWhy = "away" }
+            else { dupWhy = "replaced" }
+            logNotify(pingKind: pk, shown: false, why: dupWhy, reply: session == 0)  // a desk/board/quiet/away repeat never had a banner to replace
             return
         }
         var fresh = true  // a newer ping about the same workspace replaces the open one
         for i in questions.indices where mine(questions[i]) && questions[i].answer == nil &&
             ((key != nil && questions[i].key == key) || (key == nil && questions[i].key == nil && questions[i].text == text)) {
             questions[i].answer = "(superseded)"
+            questions[i].awayHeld = nil
             if replyingTo == questions[i].id { replyingTo = nil }
             fresh = false
         }
@@ -1925,6 +1968,7 @@ final class Core: ObservableObject {
         }
         guard questions[idx].openedAt == nil else { return }
         questions[idx].openedAt = now
+        questions[idx].awayHeld = nil
         activeBannerIDs.remove(bannerKey(for: questions[idx]))
         emitPingOpen(pingKind: questions[idx].kind ?? Self.normalizePingKind(nil, key: questions[idx].key), via: via, since: questions[idx].ts, now: now)
     }
@@ -1966,10 +2010,68 @@ final class Core: ObservableObject {
         Diag.event("ping_open", fields)
     }
 
+    private func holdForAway(title: String, body: String, subtitle: String?, reply: Bool, id: String, questionID: UUID?,
+                             freeform: Bool, pane: [String: Any]?, pingKind: String, ts: Date) {
+        if let questionID, let idx = questions.firstIndex(where: { $0.id == questionID }) {
+            questions[idx].awayHeld = true
+            return
+        }
+        heldBanners.removeAll { $0.id == id }
+        heldBanners.append(HeldBanner(title: title, body: body, subtitle: subtitle, reply: reply, id: id,
+                                      freeform: freeform, pane: pane, pingKind: pingKind, ts: ts))
+        if heldBanners.count > 50 { heldBanners.removeFirst(heldBanners.count - 50) }
+    }
+
+    /// Presents banners held during away hours once the away window has ended.
+    /// A single open item banners directly; multiple items become one round-up banner opening the Decision Queue.
+    @discardableResult
+    func flushAwayHeld() -> Int {
+        guard !heldBanners.isEmpty || questions.contains(where: { $0.awayHeld == true }) else { return 0 }  // every tick: the cheap check first
+        let now = awayClock()
+        guard !awayHoursConfig.isAway(at: now, calendar: awayCalendar) else { return 0 }
+        let heldQs = questions.filter { $0.awayHeld == true && $0.answer == nil && $0.openedAt == nil && $0.deliveryPolicy == "banner" }
+        let hadFlag = questions.contains { $0.awayHeld == true }
+        let extra = heldBanners
+        if hadFlag {
+            questions = questions.map { var q = $0; q.awayHeld = nil; return q }
+        }
+        heldBanners = []
+        let total = heldQs.count + extra.count
+        guard total > 0 else { return 0 }
+        if total == 1 {
+            if let q = heldQs.first {
+                let pk = q.kind ?? Self.normalizePingKind(nil, key: q.key)
+                let title = q.ping ? name
+                    : pk == "check-in" ? "\(name): what to work on next"
+                    : pk == "watch" ? "\(name) asks"
+                    : name
+                let body = q.ping ? q.text : String(q.text.prefix(240))
+                notify(title: title, body: body, subtitle: nil, reply: true, id: bannerKey(for: q),
+                       questionID: q.id, freeform: !q.ping, delivery: q.deliveryPolicy, pingKind: pk, ts: q.ts)
+            } else if let b = extra.first {
+                notify(title: b.title, body: b.body, subtitle: b.subtitle, reply: b.reply, id: b.id,
+                       questionID: nil, freeform: b.freeform, pane: b.pane, delivery: "banner", pingKind: b.pingKind, ts: b.ts)
+            }
+            return 1
+        }
+        let lines = (heldQs.map(\.text) + extra.map(\.body))
+            .map { $0.split(whereSeparator: \.isNewline).first.map { String($0.prefix(90)) } ?? "" }
+            .filter { !$0.isEmpty }
+        let preview = lines.prefix(2).joined(separator: "\n")
+        let more = total > 2 ? "\n+\(total - 2) more in the Decision Queue." : "\nOpen the Decision Queue to review."
+        let body = preview.isEmpty ? "\(total) items waited while you were away. Open the Decision Queue to review." : preview + more
+        let earliestTs = (heldQs.map(\.ts) + extra.map(\.ts)).min() ?? now
+        let extraInfo: [String: Any] = heldQs.isEmpty ? ["awayCount": total] : ["openQueue": true, "awayCount": total]
+        notify(title: "\(name): \(total) held while away", body: body, subtitle: nil, reply: false,
+               id: "away-summary", delivery: "banner", pingKind: "away-summary", ts: earliestTs, extraInfo: extraInfo)
+        return total
+    }
+
     /// Same `id` (a workspace key) replaces that workspace's earlier banner in Notification Center instead of stacking.
     var lastBanner: [String: Any]?  // --uitest only: the last banner's userInfo
     func notify(title: String, body: String, subtitle: String?, reply: Bool = true, id: String? = nil, questionID: UUID? = nil, freeform: Bool = false,
-                pane: [String: Any]? = nil, delivery: String = "banner", pingKind: String = "other", suppressWhy: String? = nil, ts: Date = Date()) {  // pane: a Basement ping's {wid, pane, ws}, so a click opens that pane, not the inbox
+                pane: [String: Any]? = nil, delivery: String = "banner", pingKind: String = "other", suppressWhy: String? = nil, ts: Date = Date(),
+                extraInfo: [String: Any]? = nil) {  // pane: a Basement ping's {wid, pane, ws}, so a click opens that pane, not the inbox
         if Self.suppressNotifyDiag { return }  // a dev copy or --selftest doesn't repeat Greenlight's banners or log them
         let pk = Self.normalizePingKind(pingKind)
         let canReply = reply && session == 0
@@ -1983,12 +2085,20 @@ final class Core: ObservableObject {
             return
         }
         let bid = id ?? UUID().uuidString
+        let now = awayClock()
+        if awayHoursConfig.shouldHold(pingKind: pk, at: now, calendar: awayCalendar) {
+            holdForAway(title: title, body: body, subtitle: subtitle, reply: reply, id: bid, questionID: questionID,
+                        freeform: freeform, pane: pane, pingKind: pk, ts: ts)
+            logNotify(pingKind: pk, shown: false, why: "away", reply: canReply)
+            return
+        }
         let didReplace = id.map { activeBannerIDs.contains($0) } == true
         if let id { activeBannerIDs.insert(id) }
         var info: [String: Any] = ["text": body, "bannerID": bid, "openID": UUID().uuidString, "pingKind": pk, "pingTs": ts.timeIntervalSince1970]
         if let questionID { info["questionID"] = questionID.uuidString }
         if freeform { info["freeform"] = true }
         if let pane { info["pane"] = pane }
+        if let extraInfo { info.merge(extraInfo) { _, new in new } }
         if uitest || unittest { lastBanner = info }  // the banner it would post: uitest clicks it through App.bannerClicked; unittest inspects it
         logNotify(pingKind: pk, shown: true, why: didReplace ? "replaced" : "shown", reply: canReply)
         if selftest || uitest { return }  // fake pings / --uitest / --unittest shouldn't pop banners on the real Mac
