@@ -726,17 +726,6 @@ def test_summary_keeps_unversioned_app_builds_out_of_the_span_timings(diag_env, 
     assert diag.unversioned_app({"comp": "app", "v": "unknown"}) and not diag.unversioned_app({"comp": "chat", "v": "unknown"})
 
 
-def test_round_summary_survives_huge_ints(diag_env, monkeypatch):
-    # json.loads keeps a 401-digit int; math.isfinite() on it raises OverflowError, which must not break the round roll-up
-    app = diag_env / "app.jsonl"
-    monkeypatch.setattr(diag, "app_path", lambda: app)
-    huge = 10 ** 400
-    rows = [{"ts": huge, "kind": "round", "n": 1, "settled": 0, "answered": 1, "secs": huge}]
-    app.write_text("".join(json.dumps({"comp": "app", "v": "412", "run": "abcd1234", **r}) + "\n" for r in rows))
-    att = diag.summary(0)["attention"]
-    assert att["rounds"]["n"] == 1 and att["rounds"]["per_day"] == {"days": 0}, att
-
-
 def test_attention_summary_and_privacy(diag_env, monkeypatch):
     # notify & ping_open token fields survive diag.clean() with zero dropped; free text is dropped
     for why in ("shown", "quiet", "policy_desk", "policy_board", "replaced", "away", "budget"):
@@ -793,6 +782,8 @@ def test_attention_summary_and_privacy(diag_env, monkeypatch):
         {"ts": 1e20, "kind": "notify", "ping_kind": "Fix login for ACME users", "shown": False, "why": "Fix login for ACME users"},
         {"ts": day3 + 250, "kind": "ping_open", "ping_kind": "agent-stuck", "via": "Fix login for ACME", "age_s": -5.0},
         {"ts": 1e20, "kind": "round", "n": -1, "settled": True, "answered": "ACME", "secs": -9.0},
+        # json.loads keeps a 401-digit int ts; math.isfinite() raises OverflowError on it, so real() must short-circuit ints
+        {"ts": 10 ** 400, "kind": "round"},
     ]
     app.write_text("".join(json.dumps({"comp": "app", "v": "412", "run": "abcd1234", **r}) + "\n" for r in rows))
     s = diag.summary(0)
@@ -803,7 +794,7 @@ def test_attention_summary_and_privacy(diag_env, monkeypatch):
     assert att["by_kind"] == {"agent-finished": 3, "agent-stuck": 2, "check-in": 1, "watch": 1}, att
     assert att["open"] == {"n": 4, "via": {"banner": 1, "glance": 1, "other": 1, "queue": 1}, "median_age_s": 30.0, "p90_age_s": 120.0}, att
     assert att["rounds"] == {
-        "n": 10,
+        "n": 11,
         "per_day": {"days": 3, "median": 3, "p90": 4},
         "decisions": 27,
         "settled": 13,
