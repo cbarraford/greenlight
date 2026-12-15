@@ -1347,13 +1347,13 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     let savedBudget = ud.object(forKey: "bannerBudget")
     let savedRounds = ud.object(forKey: "roundTimes")
     let savedAlways = ud.object(forKey: "alwaysInterrupt")
-    let savedSettled = ud.object(forKey: "deskSettled")
+    let savedSettled = ud.object(forKey: "deskSettled"), savedSettledTs = ud.object(forKey: "deskSettledTs")
     let savedSlot = ud.object(forKey: "lastRoundSlot")
     let savedPending = ud.object(forKey: "pendingRound"), savedRecorded = ud.object(forKey: "recordedRoundSlots")
     defer {
         func restore(_ key: String, _ val: Any?) { if let val { ud.set(val, forKey: key) } else { ud.removeObject(forKey: key) } }
         restore("quiet", savedQuiet); restore("bannerBudget", savedBudget); restore("roundTimes", savedRounds)
-        restore("alwaysInterrupt", savedAlways); restore("deskSettled", savedSettled); restore("lastRoundSlot", savedSlot)
+        restore("alwaysInterrupt", savedAlways); restore("deskSettled", savedSettled); restore("deskSettledTs", savedSettledTs); restore("lastRoundSlot", savedSlot)
         restore("pendingRound", savedPending); restore("recordedRoundSlots", savedRecorded)
         c.resetBannerBudget()
         c.questions = []; c.pucks = []; c.pendingRound = nil
@@ -1366,6 +1366,16 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     c.deskSettledSinceLastRound = 0
     c.lastRoundSlot = ""
     c.resetBannerBudget()
+
+    // An invalid time in Settings keeps the saved schedule and says why, instead of silently turning rounds off (verify send-back)
+    c.roundTimes = ["08:30", "12:30"]; c.roundTimesDraft = "25:00,99:72"; c.commitRoundTimes()
+    let keptBad = c.roundTimes == ["08:30", "12:30"] && (c.roundTimesError ?? "").contains("25:00, 99:72") && (c.roundTimesError ?? "").contains("Kept 08:30, 12:30")
+    c.roundTimesDraft = "9:00, 08:30"; c.commitRoundTimes()
+    let fixedGood = c.roundTimes == ["08:30", "09:00"] && c.roundTimesError == nil
+    c.roundTimesDraft = ""; c.commitRoundTimes()
+    check("desk settings: an invalid round time keeps the schedule with a warning; a valid edit or a clear commits",
+          keptBad && fixedGood && c.roundTimes == [] && c.roundTimesError == nil)
+    c.roundTimes = Core.defaultRoundTimes
 
     // 1. Parsing round times and always-interrupt lists
     check("desk: parseRoundTimes sorts, deduplicates, zero-pads, and ignores invalid entries",
@@ -1450,9 +1460,10 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     c.ping(#"{"text": "ws-d2: review verdict?\nOptions: Approve | Hold", "key": "ws-d2", "ping_kind": "review-verdict", "delivery": "desk"}"#)
     c.ping(#"{"text": "ws-d3: delete?\nOptions: Delete | Keep", "key": "ws-d3", "ping_kind": "delete-workspace", "delivery": "desk"}"#)
     c.ping(#"{"text": "ws-b1: board note\nOptions: OK", "key": "ws-b1", "ping_kind": "goal", "delivery": "board"}"#)
-    c.ping(#"{"resolve": "ws-d2", "why": "merged"}"#)
-    c.ping(#"{"resolve": "ws-d3", "why": "deleted"}"#)
-    c.ping(#"{"resolve": "ws-b1", "why": "done"}"#)
+    let earlyTs = utc(2026, 12, 14, 8, 0).timeIntervalSince1970
+    c.ping(#"{"resolve": "ws-d2", "why": "merged", "ts": \#(earlyTs)}"#)
+    c.ping(#"{"resolve": "ws-d3", "why": "deleted", "ts": \#(earlyTs)}"#)
+    c.ping(#"{"resolve": "ws-b1", "why": "done", "ts": \#(earlyTs)}"#)
     check("desk collect: desk items collect quietly; only queued resolves count as settled without you",
           c.lastBanner == nil && c.waiting.count == 1 && c.deskSettledSinceLastRound == 2)
 
@@ -1492,6 +1503,30 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     check("desk round: an empty slot stays open for a ping from before it, not for a newer one; the pending round survives a restart",
           newerRound == nil && lateRound?.slot == "2026-12-14 12:30" && lateRound?.n == 1 && persisted?.slot == "2026-12-14 12:30" && persisted?.n == 1
           && (c.decisions["round"] as? [String: Any])?["slot"] as? String == "2026-12-14 12:30")
+
+    // An empty slot stays shut for desk items that arrive AND settle after it: their settlement waits for the next round (verify send-back)
+    c.roundTimes = ["00:37", "00:50"]; c.lastRoundSlot = ""; c.deskSettledSinceLastRound = 0; c.questions = []; c.pucks = []; c.lastBanner = nil
+    let emptyAt = c.checkRound(now: utc(2026, 12, 15, 0, 37), calendar: cal)
+    let afterSlot = utc(2026, 12, 15, 0, 38).timeIntervalSince1970
+    for k in ["late-1", "late-2", "late-3"] {
+        c.ping(#"{"text": "\#(k): go?\nOptions: Yes | No", "key": "\#(k)", "ping_kind": "goal", "delivery": "desk", "ts": \#(afterSlot)}"#)
+    }
+    c.ping(#"{"resolve": "late-1", "why": "done", "ts": \#(afterSlot + 3)}"#)
+    let reopened = c.checkRound(now: utc(2026, 12, 15, 0, 38).addingTimeInterval(6), calendar: cal)
+    let quietBanner = c.lastBanner == nil
+    let nextSlot = c.checkRound(now: utc(2026, 12, 15, 0, 50), calendar: cal)
+    check("desk round: a settlement after an empty slot stays quiet until the next slot, then counts there",
+          emptyAt == nil && reopened == nil && quietBanner && nextSlot?.slot == "2026-12-15 00:50" && nextSlot?.n == 2 && nextSlot?.settled == 1
+          && c.deskSettledSinceLastRound == 0)
+    // ...and one settling after a slot that DID fire carries to the next round, not lost or counted early
+    c.questions = []; c.lastRoundSlot = ""; c.roundTimes = ["09:00"]
+    c.ping(#"{"text": "pre: go?\nOptions: Yes | No", "key": "pre", "ping_kind": "goal", "delivery": "desk", "ts": \#(utc(2026, 12, 15, 8, 50).timeIntervalSince1970)}"#)
+    c.ping(#"{"text": "post: go?\nOptions: Yes | No", "key": "post", "ping_kind": "goal", "delivery": "desk", "ts": \#(utc(2026, 12, 15, 8, 50).timeIntervalSince1970)}"#)
+    c.ping(#"{"resolve": "post", "why": "done", "ts": \#(utc(2026, 12, 15, 9, 1).timeIntervalSince1970)}"#)
+    let fired = c.checkRound(now: utc(2026, 12, 15, 9, 2), calendar: cal)
+    check("desk round: a settlement after the slot time is kept for the next round",
+          fired?.n == 1 && fired?.settled == 0 && c.deskSettledSinceLastRound == 1)
+    c.roundTimes = Core.defaultRoundTimes
 
     // Midnight-crossing catch-up: 23:50 slot checked at 00:05 next day fires once
     c.roundTimes = ["23:50"]; c.lastRoundSlot = ""; c.deskSettledSinceLastRound = 1

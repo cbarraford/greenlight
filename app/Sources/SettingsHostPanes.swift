@@ -102,7 +102,7 @@ extension SettingsView {
     @ViewBuilder var autonomyPane: some View {
         note("Greenlight learns from past answers and asks when it’s unsure.")
         box("The Desk", aside: "Between rounds, desk pings collect quietly and ones that settle on their own are counted in the round banner. Past the daily budget, non-exempt banner pings wait for the next round.") {
-            row("Round times", "Local 24-hour times (HH:MM, comma-separated). Empty turns off scheduled rounds.") {
+            row("Round times", c.roundTimesError ?? "Local 24-hour times (HH:MM, comma-separated). Empty turns off scheduled rounds.") {
                 TextField("08:30, 12:30, 16:30, 00:30", text: $c.roundTimesDraft)
                     .textFieldStyle(DSField()).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).frame(width: 220)
                     .accessibilityLabel("Round times")

@@ -1032,7 +1032,8 @@ body.gl-hidden *,body.paused *{animation-play-state:paused !important}
 .dqp{width:min(640px,100%);max-height:76vh;display:flex;flex-direction:column;border-radius:var(--r-3);background:var(--sheet);box-shadow:var(--elev-3);outline:0;overflow:hidden}
 #dq.dqp:focus,#dq.dqp:focus-visible{outline:0;box-shadow:var(--elev-3)}  /* the dialog holds focus only when it's empty: the ring belongs to a row */
 .dqhd{display:flex;align-items:center;gap:var(--sp-2);padding:var(--sp-3) var(--sp-3) var(--sp-2) var(--sp-4)}
-.dqhd h2{margin:0;font:var(--ds-type-title-sm);letter-spacing:var(--ds-type-title-sm-track);color:var(--text)} .dqhd .dqm{flex-grow:1}
+.dqhd h2{margin:0;font:var(--ds-type-title-sm);letter-spacing:var(--ds-type-title-sm-track);color:var(--text)} .dqhd .dqm{flex-grow:1;white-space:normal;overflow:visible}
+.dqmp{white-space:nowrap}  /* "33 roll over" wraps whole, never "3…" */
 .dqm{font:var(--ds-type-label);color:var(--text3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
 .dqlist{overflow:auto;padding:0 var(--sp-1) var(--sp-2)}
 .dqgrp h3{display:flex;align-items:center;gap:var(--sp-2);margin:var(--sp-3) 0 var(--sp-1);padding:0 var(--sp-3);font:var(--ds-type-label);color:var(--text3)}
@@ -1060,7 +1061,8 @@ pre.dqx{font:var(--ds-type-code);padding:var(--sp-2);border-radius:var(--r-1);ba
 .dqa .btn.danger{background:var(--red);color:var(--on-red)} .dqa .btn.danger:hover:not(:disabled){background:var(--red)}
 .dqmode{flex-shrink:0}
 .dqdraft{flex-shrink:0;max-width:34%;padding:0 var(--sp-2);height:20px;display:inline-flex;align-items:center;border-radius:var(--r-1);background:var(--fill-hover);color:var(--text2);font:var(--ds-type-caption);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.dqrow.dqsel .dqdraft{background:var(--accent-subtle);color:var(--accent-fg)}
+.dqrow.dqsel .dqh{height:auto;min-height:32px;padding:var(--sp-1) 0}
+.dqrow.dqsel .dqt{white-space:normal;overflow-wrap:anywhere}  /* the selected question in full: two that differ only at the end stay apart before ↵ */
 .dqroll{margin:var(--sp-2) var(--sp-2) var(--sp-1);padding:var(--sp-2) var(--sp-3);border-radius:var(--r-1);background:var(--fill);font:var(--ds-type-caption);color:var(--text3);font-variant-numeric:tabular-nums}
 .dqk{display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 var(--sp-1);border:1px solid var(--line);border-radius:var(--r-0);font:var(--ds-type-caption);color:var(--text3)}
 .dqa .btn.danger .dqk{border-color:currentColor;color:inherit}
@@ -6536,7 +6538,12 @@ function dqIsSnoozed(it, snz, sigs, now){
 }
 function dqUnsnooze(){
   localSet("dqSnooze", "{}"); localSet("dqSnoozeSig", "{}");
-  ui.dq.sel = null; ui.dq.idx = 0; render(); if (ui.dq.open) dqFocus();
+  ui.dq.sel = null; ui.dq.idx = 0;
+  const r = ui.dq.round;
+  if (r && r.logged && r.batch && dqRoundView().items.length) {  // back after the round was logged: a new interval, so what's answered now is counted
+    r.logged = false; r.settled = 0; r.answeredKeys = new Set(); r.startedAt = Date.now(); r.initialN = dqRoundView().items.length;
+  }
+  render(); if (ui.dq.open) dqFocus();
 }
 const dqRisky = c => /^bash$/i.test(String(c.tool || "")) || DQ_DESTRUCTIVE.test(String(c.what || ""));
 const dqLine = t => String(t || "").split("\n").map(l => l.trim()).find(Boolean) || "";
@@ -6678,6 +6685,10 @@ function dqCur(items){  // the selected item: its key, else the one now at its p
   ui.dq.idx = i; ui.dq.sel = items[i].key;
   return items[i];
 }
+function dqRoundSettle(){  // a populated round whose last item went (answered here, resolved elsewhere, snoozed): logged once, as it turns empty
+  const r = ui.dq.round;
+  if (r && !r.logged && r.batch && r.batch.length && dqRoundView().items.length === 0) dqFinishRound();
+}
 function dqFinishRound(){
   const r = ui.dq.round;
   if (!r || r.logged) return;
@@ -6733,7 +6744,7 @@ function dqResolve(it){  // gone from the queue until its source moves on (a new
   ui.dq.done[it.key] = it.sig; ui.dq.skip = ui.dq.skip.filter(k => k !== it.key);
   if (ui.dq.round) ui.dq.round.answeredKeys.add(it.key);
   ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; clearTimeout(ui.dq.armT);
-  if (ui.dq.round && dqRoundView().items.length === 0) dqFinishRound();
+  dqRoundSettle();
   render(); if (ui.dq.open) dqFocus();
 }
 function dqDisarm(){ clearTimeout(ui.dq.armT); if (ui.dq.armed) { ui.dq.armed = null; syncQueue(); dqFocus() } }
@@ -6748,7 +6759,7 @@ function dqPick(i){
   a.run(); if (!a.keep) dqResolve(it); else dqDisarm();
 }
 function dqSkip(){ const it = dqCur(dqItems()); if (!it) return; ui.dq.skip = [...ui.dq.skip.filter(k => k !== it.key), it.key]; ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; syncQueue(); dqFocus() }
-function dqSnoozeCur(){ const it = dqCur(dqItems()); if (!it) return; dqSnooze(it.key, it.sig); ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; if (ui.dq.round && dqRoundView().items.length === 0) dqFinishRound(); render(); dqFocus() }
+function dqSnoozeCur(){ const it = dqCur(dqItems()); if (!it) return; dqSnooze(it.key, it.sig); ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; dqRoundSettle(); render(); dqFocus() }
 function dqBasement(){ const it = dqCur(dqItems()); if (!it || !it.path) return; dqClose()  // as the page's Basement button: its agent's session first
   const r = ui.snap?.pucks.find(p => p.path === it.path)?.resume; post({cmd: "basement", path: it.path, resume: r && typeof r === "object" ? r : {}}) }
 function dqReply(){ const it = dqCur(dqItems()); if (!it || !it.reply) return; ui.dq.reply = true; syncQueue(); const i = document.getElementById("dq-reply"); if (i) i.focus() }
@@ -6758,16 +6769,17 @@ function dqRow(it, on, inRound){
   const armed = on && ui.dq.armed && ui.dq.armed.key === it.key ? ui.dq.armed.i : -1;
   const draftIdx = inRound ? dqDraftIndex(it) : -1, draftAct = draftIdx >= 0 ? it.actions[draftIdx] : null;
   const glyph = h("span", {class: "dqg", style: it.tone ? `color:${ink(it.tone)}` : null}, icon(it.glyph, 12, ""));
-  const draftTag = draftAct ? h("span", {class: "dqdraft", title: "Drafted answer (Enter to accept)"}, `↵ ${draftAct.label}`) : null;
-  const head = h("div", {class: "dqh"}, glyph, h("span", {class: "dqt"}, it.title || "(no text)"), draftTag, h("span", {class: "dqm"}, it.meta));
+  const draftTag = draftAct && !on ? h("span", {class: "dqdraft", title: "Drafted answer (Enter to accept)"}, `↵ ${draftAct.label}`) : null;  // selected: its button and note say it
+  const head = h("div", {class: "dqh"}, glyph, h("span", {class: "dqt", title: on ? null : it.title || null}, it.title || "(no text)"), draftTag, h("span", {class: "dqm"}, it.meta));
   const attrs = {id: on ? "dq-active" : null, class: "dqrow" + (on ? " dqsel" : "") + (it.tone ? "" : " quiet"), role: "option", "aria-selected": String(on), tabindex: on ? "0" : "-1", "data-key": it.key,
     onclick: e => { if (on || e.target.closest("button,input,textarea")) return; ui.dq.sel = it.key; ui.dq.armed = null; ui.dq.reply = false; syncQueue(); dqFocus() }};
   if (!on) return h("div", attrs, head);
-  const acts = it.actions.slice(0, 9).map((a, i) => {
-    const isDraft = inRound && i === draftIdx;
+  const shown = it.actions.map((a, i) => i).filter(i => i < 9 || (inRound && i === draftIdx));  // a drafted tenth choice gets its button (↵, no number key)
+  const acts = shown.map(i => {
+    const a = it.actions[i], isDraft = inRound && i === draftIdx;
     return h("button", {type: "button", class: "btn sm" + (armed === i ? " danger" : isDraft ? " draft" : a.suggested ? " sug" : ""), disabled: a.disabled || null, title: a.detail || null,
       "aria-label": a.suggested ? `${a.label}, suggested` : isDraft ? `${a.label}, drafted` : null, "data-i": String(i), "data-draft": isDraft ? "true" : null, onclick: () => dqPick(i)},
-      KBD(String(i + 1)), a.suggested && armed !== i ? icon("sparkles", 12, "") : null, h("span", {class: "dql"}, armed === i ? `Confirm ${a.label}` : a.label + (a.danger ? "…" : "")), isDraft && armed !== i ? KBD("↵") : null);
+      i < 9 ? KBD(String(i + 1)) : null, a.suggested && armed !== i ? icon("sparkles", 12, "") : null, h("span", {class: "dql"}, armed === i ? `Confirm ${a.label}` : a.label + (a.danger ? "…" : "")), isDraft && armed !== i ? KBD("↵") : null);
   });
   const armedA = armed >= 0 && it.actions[armed];
   const noteText = it.note || (inRound && draftAct ? `Draft: ${draftAct.label} · Enter to accept` : null);
@@ -6795,11 +6807,12 @@ function queueEl(){
   const skipped = it => ui.dq.skip.includes(it.key);  // skipped ones sit last, in their own group, so the list reads in j/k order
   const tiers = inRound ? DQ_ROUND_TIERS : DQ_TIERS;
   const groups = [...tiers, ["skip", "Skipped"]].map(([k, label]) => [k, label, items.filter(it => k === "skip" ? skipped(it) : (inRound ? dqCostBand(it) : it.tier) === k && !skipped(it))]).filter(g => g[2].length);
-  const headMeta = inRound
+  const metaParts = inRound
     ? (items.length
-      ? [`${items.length} ${items.length === 1 ? "decision" : "decisions"}`, r.settled ? `${r.settled} settled without you` : null, rollover ? `${rollover} roll over` : null].filter(Boolean).join(" · ")
-      : [`${r.answeredKeys.size} answered`, r.settled ? `${r.settled} settled without you` : null, rollover ? `${rollover} rolled over` : null].filter(Boolean).join(" · "))
-    : (n ? `${n} waiting on you` : items.length ? "Only updates" : "All clear");
+      ? [`${items.length} ${items.length === 1 ? "decision" : "decisions"}`, r.settled ? `${r.settled} settled without you` : null, rollover ? `${rollover} roll over` : null].filter(Boolean)
+      : [`${r.answeredKeys.size} answered`, r.settled ? `${r.settled} settled without you` : null, rollover ? `${rollover} rolled over` : null].filter(Boolean))
+    : [n ? `${n} waiting on you` : items.length ? "Only updates" : "All clear"];
+  const headMeta = metaParts.flatMap((t, i) => [i ? " · " : null, h("span", {class: "dqmp"}, t)]).filter(Boolean);
   const zeroCopy = inRound
     ? [r.answeredKeys.size ? `${r.answeredKeys.size} answered.` : "Nothing waiting.", r.settled ? `${r.settled} settled without you since the last round.` : null, rollover ? `${rollover} more ${rollover === 1 ? "item rolls" : "items roll"} over to the next round.` : null].filter(Boolean).join(" ")
     : (snzN ? `Nothing needs you right now. ${snzN} snoozed item${snzN === 1 ? "" : "s"} will return in an hour.` : "Nothing needs you. Questions, approvals, drift pauses and merges land here as they come.");
@@ -6827,6 +6840,7 @@ function queueEl(){
 function syncQueue(){
   const old = document.querySelector("body > .dqbg");
   if (!ui.dq.open) { if (old) old.remove(); return }
+  dqRoundSettle();
   const ae = document.activeElement, typing = ae && ae.id === "dq-reply", sel = typing && [ae.selectionStart, ae.selectionEnd];
   const list = old && old.querySelector(".dqlist"), top = list ? list.scrollTop : 0;
   const fresh = queueEl();

@@ -1838,7 +1838,7 @@ final class Core: ObservableObject {
                 questions[i].answer = "(resolved: \(why))"
                 activeBannerIDs.remove(bannerKey(for: questions[i]))
                 if replyingTo == questions[i].id { replyingTo = nil }
-                if questions[i].inQueue { deskSettledSinceLastRound += 1 }
+                if questions[i].inQueue { noteDeskSettled(at: (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()) }
             }
             return
         }
@@ -2002,8 +2002,17 @@ final class Core: ObservableObject {
         roundTimesDraft = roundTimes.joined(separator: ", ")
         alwaysInterruptDraft = alwaysInterrupt.joined(separator: ", ")
     }
+    /// Set when the last edit had a time that isn't one (25:00, 9:72): nothing was saved, so a typo never silently turns rounds off.
+    @Published var roundTimesError: String?
     func commitRoundTimes() {
+        let bad = Self.invalidRoundTimes(roundTimesDraft)
+        guard bad.isEmpty else {
+            let kept = roundTimes.isEmpty ? "Rounds stay off." : "Kept \(roundTimes.joined(separator: ", "))."
+            roundTimesError = "\(bad.joined(separator: ", ")) \(bad.count == 1 ? "isn’t a time" : "aren’t times") (HH:MM, 00:00–23:59). \(kept)"
+            return
+        }
         let parsed = Self.parseRoundTimesCSV(roundTimesDraft)
+        roundTimesError = nil
         roundTimes = parsed
         roundTimesDraft = parsed.joined(separator: ", ")
     }
@@ -2012,10 +2021,20 @@ final class Core: ObservableObject {
         alwaysInterrupt = parsed
         alwaysInterruptDraft = parsed.joined(separator: ", ")
     }
-    var deskSettledSinceLastRound: Int {
-        get { max(0, ud.integer(forKey: "deskSettled")) }
-        set { ud.set(max(0, newValue), forKey: "deskSettled") }
+    /// When each desk item settled without you since the last round (epoch secs, the resolve line's `ts`): a round counts only
+    /// the ones settled by its slot time, so one settling after an empty slot waits for the next round instead of reopening it.
+    var deskSettledTimes: [Double] {
+        get {
+            if let a = ud.array(forKey: "deskSettledTs") as? [Double] { return a }
+            return Array(repeating: 0, count: max(0, ud.integer(forKey: "deskSettled")))  // an older build's plain count: all before any slot
+        }
+        set { ud.set(Array(newValue.suffix(500)), forKey: "deskSettledTs"); ud.removeObject(forKey: "deskSettled") }
     }
+    var deskSettledSinceLastRound: Int {
+        get { deskSettledTimes.count }
+        set { deskSettledTimes = Array(repeating: 0, count: max(0, newValue)) }
+    }
+    func noteDeskSettled(at ts: Date) { deskSettledTimes.append(ts.timeIntervalSince1970) }
     var lastRoundSlot: String {
         get { ud.string(forKey: "lastRoundSlot") ?? "" }
         set { ud.set(newValue, forKey: "lastRoundSlot") }
@@ -2061,9 +2080,9 @@ final class Core: ObservableObject {
         return out.sorted { ($0.hour * 60 + $0.minute) < ($1.hour * 60 + $1.minute) }
     }
 
-    static func parseRoundTimesCSV(_ text: String) -> [String] {
-        parseRoundTimes(text.split(whereSeparator: { $0 == "," || $0 == " " || $0 == "\n" }).map(String.init)).map(\.label)
-    }
+    static func roundTimeTokens(_ text: String) -> [String] { text.split(whereSeparator: { $0 == "," || $0 == " " || $0 == "\n" }).map(String.init) }
+    static func parseRoundTimesCSV(_ text: String) -> [String] { parseRoundTimes(roundTimeTokens(text)).map(\.label) }
+    static func invalidRoundTimes(_ text: String) -> [String] { roundTimeTokens(text).filter { parseRoundTimes([$0]).isEmpty } }
 
     static func parseAlwaysInterruptCSV(_ text: String) -> [String] {
         var seen = Set<String>()
@@ -2139,13 +2158,14 @@ final class Core: ObservableObject {
         }
         guard let due, due.slotKey != lastRoundSlot else { return nil }
         let n = roundDecisionCount(now: now)
-        let settled = deskSettledSinceLastRound
+        let settledTimes = deskSettledTimes, cutoff = due.date.timeIntervalSince1970
+        let settled = settledTimes.filter { $0 <= cutoff }.count  // settled after the slot time: the next round's
         guard n > 0 || settled > 0 else { emptySlot = due.slotKey; return nil }
         if emptySlot == due.slotKey && settled == 0 && !waiting.contains(where: { (!$0.ping || !$0.options.isEmpty) && $0.ts <= due.date }) {
             return nil  // empty at its time, and only newer items since: they had their own banners and wait for the next round
         }
         lastRoundSlot = due.slotKey
-        deskSettledSinceLastRound = 0
+        deskSettledTimes = settledTimes.filter { $0 > cutoff }
         let state = RoundState(slot: due.slotKey, n: n, settled: settled)
         pendingRound = state
         let body = "Round: \(n) \(n == 1 ? "decision" : "decisions"), \(settled) settled without you"
