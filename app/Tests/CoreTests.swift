@@ -1347,13 +1347,13 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     let savedBudget = ud.object(forKey: "bannerBudget")
     let savedRounds = ud.object(forKey: "roundTimes")
     let savedAlways = ud.object(forKey: "alwaysInterrupt")
-    let savedSettled = ud.object(forKey: "deskSettled"), savedSettledTs = ud.object(forKey: "deskSettledTs")
+    let savedSettled = ud.object(forKey: "deskSettled"), savedSettledTs = ud.object(forKey: "deskSettledTs"), savedBaseTs = ud.object(forKey: "deskSettledBaseTs")
     let savedSlot = ud.object(forKey: "lastRoundSlot")
     let savedPending = ud.object(forKey: "pendingRound"), savedRecorded = ud.object(forKey: "recordedRoundSlots")
     defer {
         func restore(_ key: String, _ val: Any?) { if let val { ud.set(val, forKey: key) } else { ud.removeObject(forKey: key) } }
         restore("quiet", savedQuiet); restore("bannerBudget", savedBudget); restore("roundTimes", savedRounds)
-        restore("alwaysInterrupt", savedAlways); restore("deskSettled", savedSettled); restore("deskSettledTs", savedSettledTs); restore("lastRoundSlot", savedSlot)
+        restore("alwaysInterrupt", savedAlways); restore("deskSettled", savedSettled); restore("deskSettledTs", savedSettledTs); restore("deskSettledBaseTs", savedBaseTs); restore("lastRoundSlot", savedSlot)
         restore("pendingRound", savedPending); restore("recordedRoundSlots", savedRecorded)
         c.resetBannerBudget()
         c.questions = []; c.pucks = []; c.pendingRound = nil
@@ -1531,14 +1531,24 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     ud.removeObject(forKey: "deskSettledTs"); ud.set(2, forKey: "deskSettled"); c.lastRoundSlot = ""; c.questions = []
     let legacyCount = c.deskSettledSinceLastRound
     let legacyRound = c.checkRound(now: utc(2026, 12, 15, 9, 3), calendar: cal)
-    c.deskSettledSinceLastRound = 0
-    for i in 0..<501 { c.noteDeskSettled(at: utc(2026, 12, 15, 10, 0).addingTimeInterval(Double(i))) }
+    c.deskSettledSinceLastRound = 0; c.roundTimes = ["10:00", "12:30"]; c.lastRoundSlot = ""
+    let emptyTen = c.checkRound(now: utc(2026, 12, 15, 10, 0), calendar: cal)
+    for i in 0..<501 { c.noteDeskSettled(at: utc(2026, 12, 15, 10, 1).addingTimeInterval(Double(i))) }  // all after the empty 10:00
     let overflowCount = c.deskSettledSinceLastRound, overflowStored = c.deskSettledTimes.count
-    c.roundTimes = ["12:30"]; c.lastRoundSlot = ""
+    let foldedQuiet = c.checkRound(now: utc(2026, 12, 15, 10, 11), calendar: cal)
     let overflowRound = c.checkRound(now: utc(2026, 12, 15, 12, 31), calendar: cal)
-    check("desk round: a legacy settled count migrates; 501 settlements fold past 500 without losing one",
-          legacyCount == 2 && legacyRound?.settled == 2 && overflowCount == 501 && overflowStored == 500 && overflowRound?.settled == 501
-          && c.deskSettledSinceLastRound == 0)
+    check("desk round: a legacy settled count migrates; 501 settlements fold past 500 without losing one or reopening an empty slot",
+          legacyCount == 2 && legacyRound?.settled == 2 && emptyTen == nil && overflowCount == 501 && overflowStored == 500 && foldedQuiet == nil
+          && overflowRound?.settled == 501 && c.deskSettledSinceLastRound == 0)
+    // A settlement in the slot's own second belongs to the next round (outbox ts are whole seconds)
+    c.roundTimes = ["14:00", "16:00"]; c.lastRoundSlot = ""; c.questions = []
+    c.ping(#"{"text": "wait: go?\nOptions: Yes | No", "key": "wait", "ping_kind": "goal", "delivery": "desk", "ts": \#(utc(2026, 12, 15, 13, 0).timeIntervalSince1970)}"#)
+    c.ping(#"{"text": "edge: go?\nOptions: Yes | No", "key": "edge", "ping_kind": "goal", "delivery": "desk", "ts": \#(utc(2026, 12, 15, 13, 0).timeIntervalSince1970)}"#)
+    c.ping(#"{"resolve": "edge", "why": "done", "ts": \#(utc(2026, 12, 15, 14, 0).timeIntervalSince1970)}"#)
+    let atEdge = c.checkRound(now: utc(2026, 12, 15, 14, 0), calendar: cal)
+    let carried = c.checkRound(now: utc(2026, 12, 15, 16, 0), calendar: cal)
+    check("desk round: a settlement at the slot's exact second carries to the next round",
+          atEdge?.n == 1 && atEdge?.settled == 0 && carried?.settled == 1)
     c.roundTimes = Core.defaultRoundTimes
 
     // Midnight-crossing catch-up: 23:50 slot checked at 00:05 next day fires once

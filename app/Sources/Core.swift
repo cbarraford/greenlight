@@ -2025,16 +2025,18 @@ final class Core: ObservableObject {
     /// count, or the oldest past 500), `deskSettledTs` holds when the rest settled (epoch secs, the resolve line's `ts`). A round
     /// counts only those settled before its slot time, so one settling after an empty slot waits for the next round.
     var deskSettledBase: Int { max(0, ud.integer(forKey: "deskSettled")) }
+    var deskSettledBaseTs: Double { ud.double(forKey: "deskSettledBaseTs") }  // the latest folded into the base: it counts only for a slot after that
     var deskSettledTimes: [Double] { ud.array(forKey: "deskSettledTs") as? [Double] ?? [] }
-    func setDeskSettled(base: Int, times: [Double]) {
-        let over = max(0, times.count - 500)
+    func setDeskSettled(base: Int, baseTs: Double = 0, times: [Double]) {
+        let over = max(0, times.count - 500), folded = times.prefix(over).max() ?? 0
         ud.set(max(0, base) + over, forKey: "deskSettled"); ud.set(Array(times.dropFirst(over)), forKey: "deskSettledTs")
+        ud.set(max(base > 0 ? baseTs : 0, folded), forKey: "deskSettledBaseTs")
     }
     var deskSettledSinceLastRound: Int {
         get { deskSettledBase + deskSettledTimes.count }
         set { setDeskSettled(base: newValue, times: []) }
     }
-    func noteDeskSettled(at ts: Date) { setDeskSettled(base: deskSettledBase, times: deskSettledTimes + [ts.timeIntervalSince1970]) }
+    func noteDeskSettled(at ts: Date) { setDeskSettled(base: deskSettledBase, baseTs: deskSettledBaseTs, times: deskSettledTimes + [ts.timeIntervalSince1970]) }
     var lastRoundSlot: String {
         get { ud.string(forKey: "lastRoundSlot") ?? "" }
         set { ud.set(newValue, forKey: "lastRoundSlot") }
@@ -2159,13 +2161,14 @@ final class Core: ObservableObject {
         guard let due, due.slotKey != lastRoundSlot else { return nil }
         let n = roundDecisionCount(now: now)
         let settledTimes = deskSettledTimes, cutoff = due.date.timeIntervalSince1970
-        let settled = deskSettledBase + settledTimes.filter { $0 < cutoff }.count  // settled at or after the slot time (whole seconds): the next round's
+        let baseIn = deskSettledBaseTs < cutoff ? deskSettledBase : 0  // folded ones all settled before this slot, or all wait with the rest
+        let settled = baseIn + settledTimes.filter { $0 < cutoff }.count  // settled at or after the slot time (whole seconds): the next round's
         guard n > 0 || settled > 0 else { emptySlot = due.slotKey; return nil }
         if emptySlot == due.slotKey && settled == 0 && !waiting.contains(where: { (!$0.ping || !$0.options.isEmpty) && $0.ts <= due.date }) {
             return nil  // empty at its time, and only newer items since: they had their own banners and wait for the next round
         }
         lastRoundSlot = due.slotKey
-        setDeskSettled(base: 0, times: settledTimes.filter { $0 >= cutoff })
+        setDeskSettled(base: deskSettledBase - baseIn, baseTs: deskSettledBaseTs, times: settledTimes.filter { $0 >= cutoff })
         let state = RoundState(slot: due.slotKey, n: n, settled: settled)
         pendingRound = state
         let body = "Round: \(n) \(n == 1 ? "decision" : "decisions"), \(settled) settled without you"

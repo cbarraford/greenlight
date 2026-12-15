@@ -857,13 +857,39 @@ test("Desk round: a decision that comes back after the round logged (snooze expi
   await page.keyboard.press("Enter");  // confirm and keep watching
   await page.keyboard.press("z");  // snooze the ping: the round is empty and logs
   assert.deepEqual((await posts(page, "roundDone")).map(d => [d.n, d.settled, d.answered]), [[2, 1, 1]]);
-  await page.evaluate(() => {  // the snooze expires on its own, and a new drift comes for the same workspace
+  await page.evaluate(d => {  // the snooze expires on its own: rendered alone first
     const m = JSON.parse(localStorage.getItem("dqSnooze") || "{}"); for (const k in m) m[k] = 1; localStorage.setItem("dqSnooze", JSON.stringify(m));
-  });
-  await page.evaluate(d => window.mc.update({ts: 1701, scanned: 1701, pucks: [d]}), drift("bbbbbbbb"));
+    window.mc.update({ts: 1701, scanned: 1701, pucks: [{...d, steward_drift: null}]});
+  }, drift("aaaaaaaa"));
+  assert.deepEqual((await rows(page)).map(r => r.key), ["q:p"]);
+  await page.evaluate(d => window.mc.update({ts: 1702, scanned: 1702, pucks: [d]}), drift("bbbbbbbb"));  // then a new drift for the same workspace
   assert.deepEqual((await rows(page)).map(r => r.key).sort(), ["d:d-ws", "q:p"]);
-  for (let i = 0; i < 2; i++) await page.keyboard.press("Enter");
-  assert.deepEqual((await posts(page, "roundDone")).map(d => [d.n, d.settled, d.answered]), [[2, 1, 1], [2, 0, 2]], "never more answered than shown; settled once");
+  await page.click("#dq .dqrow[data-key='d:d-ws']");
+  await page.keyboard.press("Enter");  // confirm drift b
+  await page.evaluate(d => window.mc.update({ts: 1703, scanned: 1703, pucks: [d]}), drift("cccccccc"));  // its head changes again
+  await page.click("#dq .dqrow[data-key='d:d-ws']");
+  await page.keyboard.press("Enter");  // confirm drift c
+  await page.keyboard.press("Enter");  // the ping
+  assert.deepEqual((await posts(page, "roundDone")).map(d => [d.n, d.settled, d.answered]), [[2, 1, 1], [3, 0, 3]],
+    "three answers counted, never more answered than shown; settled once");
+});
+
+test("Desk round: a typed reply as the last decision is logged as answered, even with its agent's answer sheet open beneath (act() renders first)", async page => {
+  await page.evaluate(() => {
+    window.mc.update({ts: 1800, scanned: 1800, pucks: [{name: "ag", path: "/w/ag", project: "acme/widgets", goal: "Go", state: "needs", why: "", progress: 0, steps: [], step_index: 0,
+      step: "freeform", owner: "me", hidden: false, action: "", changed: null, agent: {state: "waiting", type: "claude", last: "Which name?", since: 1700000005000, task: "", tool: "", input: ""},
+      mr: null, branch: "b", puck: null, sig: "ag", built: true}]});
+    window.mc.decisions({busy: false, claude: true, approvals: [], pings: []});
+    ui.answering = "ag";  // the answer sheet open under the round, as from the agent's card
+    window.mc.round({settled: 0, slot: "reply-only"});
+  });
+  await page.waitForSelector("#dq[data-mode='round']");
+  assert.equal((await sel(page)).key, "w:ag");
+  await page.keyboard.press("r");
+  await page.keyboard.type("Aurora");
+  await page.keyboard.press("Enter");
+  assert.deepEqual((await posts(page, "answer")).map(m => [m.name, m.text]), [["ag", "Aurora"]]);
+  assert.deepEqual((await posts(page, "roundDone")).map(d => [d.n, d.answered]), [[1, 1]]);
 });
 
 (async () => {

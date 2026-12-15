@@ -6451,7 +6451,7 @@ function act(p, fail, msg){
 }
 function acted(name, error, ok, quiet){  // ok: [title, detail] for the toast; quiet: the error already shows where they are
   const a = ui.acting[name]; if (!a) return;
-  if (error) { delete ui.acting[name]; delete ui.dq.done["m:" + name]; delete ui.dq.done["w:" + name]; if (ui.dq.round) { ui.dq.round.answeredKeys.delete("m:" + name); ui.dq.round.answeredKeys.delete("w:" + name) } if (!quiet) note(a.fail, String(error), true) }
+  if (error) { delete ui.acting[name]; delete ui.dq.done["m:" + name]; delete ui.dq.done["w:" + name]; dqUnanswer("m:" + name); dqUnanswer("w:" + name); if (!quiet) note(a.fail, String(error), true) }
   else { a.done = hostNow(); a.sig = puckOf(name, true)?.sig ?? a.sig; if (ok) note(ok[0], ok[1] || ""); rescanFor() }  // a move while it ran isn't its result
   render();
 }
@@ -6680,6 +6680,9 @@ function dqCur(items){  // the selected item: its key, else the one now at its p
   ui.dq.idx = i; ui.dq.sel = items[i].key;
   return items[i];
 }
+// answeredKeys holds key + "\n" + sig: a drift that changes again after its answer is a second decision
+function dqAnswered(it){ if (ui.dq.round) ui.dq.round.answeredKeys.add(it.key + "\n" + it.sig) }
+function dqUnanswer(key){ const r = ui.dq.round; if (r) for (const k of [...r.answeredKeys]) if (k.startsWith(key + "\n")) r.answeredKeys.delete(k) }  // its action failed
 function dqRoundSettle(){  // on every render: a populated round is logged once as it turns empty (answered here, resolved elsewhere, snoozed)
   const r = ui.dq.round;
   if (!r || !r.batch || !r.batch.length) return;  // still loading: nothing to log yet
@@ -6696,7 +6699,7 @@ function dqFinishRound(){
   if (!r || r.logged) return;
   r.logged = true; if (r.slot) ui.dqLoggedSlots.add(r.slot);
   const secs = Math.max(0, Math.round((Date.now() - r.startedAt) / 100) / 10);
-  post({cmd: "roundDone", slot: r.slot, n: Math.max(r.initialN, r.shown.size), settled: r.settled, answered: r.answeredKeys.size, secs});
+  post({cmd: "roundDone", slot: r.slot, n: Math.max(r.initialN, r.shown.size, r.answeredKeys.size), settled: r.settled, answered: r.answeredKeys.size, secs});
 }
 function dqOpen(){ if (ui.dq.open) return; hideCard(); ui.dq = {...ui.dq, open: true, round: null, armed: null, reply: false, back: document.activeElement, backName: (document.activeElement.matches(NAV) || document.activeElement === document.body) && ringNow()}; ui.dq.sel = null; ui.dq.idx = 0; render(); dqFocus() }  // backName: the ring, by name (a control inside a row goes back by element)
 ui.dqLoggedSlots = new Set();  // slots whose round this page already logged: reopened, their settled count isn't counted again
@@ -6744,7 +6747,7 @@ function dqMove(d){
 }
 function dqResolve(it){  // gone from the queue until its source moves on (a new question, a new head, a new state); the next takes its place
   ui.dq.done[it.key] = it.sig; ui.dq.skip = ui.dq.skip.filter(k => k !== it.key);
-  if (ui.dq.round) ui.dq.round.answeredKeys.add(it.key);
+  dqAnswered(it);
   ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; clearTimeout(ui.dq.armT);
   dqRoundSettle();
   render(); if (ui.dq.open) dqFocus();
@@ -6757,7 +6760,7 @@ function dqPick(i){
   if (a.danger && !(armed && armed.key === it.key && armed.i === i)) {  // the first press only arms it
     clearTimeout(ui.dq.armT); ui.dq.armed = {key: it.key, i}; ui.dq.armT = setTimeout(dqDisarm, DQ_ARM); syncQueue(); dqFocus(); return;
   }
-  if (ui.dq.round && (!a.keep || it.key.startsWith("a:"))) ui.dq.round.answeredKeys.add(it.key);  // before run: a merge's act() renders, and an emptied round logs then (an approval stays until Chief's turn takes it, but it's answered)
+  if (!a.keep || it.key.startsWith("a:")) dqAnswered(it);  // before run: a merge's act() renders, and an emptied round logs then (an approval stays until Chief's turn takes it, but it's answered)
   a.run(); if (!a.keep) dqResolve(it); else dqDisarm();
 }
 function dqSkip(){ const it = dqCur(dqItems()); if (!it) return; ui.dq.skip = [...ui.dq.skip.filter(k => k !== it.key), it.key]; ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; syncQueue(); dqFocus() }
@@ -6765,7 +6768,7 @@ function dqSnoozeCur(){ const it = dqCur(dqItems()); if (!it) return; dqSnooze(i
 function dqBasement(){ const it = dqCur(dqItems()); if (!it || !it.path) return; dqClose()  // as the page's Basement button: its agent's session first
   const r = ui.snap?.pucks.find(p => p.path === it.path)?.resume; post({cmd: "basement", path: it.path, resume: r && typeof r === "object" ? r : {}}) }
 function dqReply(){ const it = dqCur(dqItems()); if (!it || !it.reply) return; ui.dq.reply = true; syncQueue(); const i = document.getElementById("dq-reply"); if (i) i.focus() }
-function dqSend(it, text){ if (!String(text).trim()) return; delete ui.dq.drafts[it.key]; if (ui.dq.round) ui.dq.round.answeredKeys.add(it.key); it.reply(String(text).trim()); dqResolve(it) }
+function dqSend(it, text){ if (!String(text).trim()) return; delete ui.dq.drafts[it.key]; dqAnswered(it); it.reply(String(text).trim()); dqResolve(it) }
 const KBD = k => h("kbd", {class: "dqk"}, k);
 function dqRow(it, on, inRound){
   const armed = on && ui.dq.armed && ui.dq.armed.key === it.key ? ui.dq.armed.i : -1;
@@ -7265,7 +7268,7 @@ window.mc = {
   },
   steward(r){
     if (!r || !r.name) return;
-    if (r.error) { delete ui.dq.done["d:" + r.name]; if (ui.dq.round) ui.dq.round.answeredKeys.delete("d:" + r.name); note("Steward update failed", r.error, true); render(); return }
+    if (r.error) { delete ui.dq.done["d:" + r.name]; dqUnanswer("d:" + r.name); note("Steward update failed", r.error, true); render(); return }
     if (ui.raw && Array.isArray(ui.raw.pucks)) {
       const p = ui.raw.pucks.find(x => x.name === r.name);
       if (p) {
@@ -7352,7 +7355,7 @@ window.mc = {
     const fp = ui.view === "fullsend" && !ui.page && !ui.answering && ui.fsLogOpen && ui.fsSel === r.name && puckOf(r.name);  // Full send's open log, no page or sheet over it
     const shownInline = ui.answering === r.name || ui.page?.name === r.name || (!!nt && !!ui.answering)  // moved on: the sheet's top line says it
       || (!!fp && asking(fp));  // the log draws its answer box, with the error in it, as fsPanel does
-    if (r.error) { delete ui.dq.done["w:" + r.name]; if (ui.dq.round) ui.dq.round.answeredKeys.delete("w:" + r.name); if (!ui.acting[r.name] && !shownInline) note("The answer didn't send", String(r.error), true) }
+    if (r.error) { delete ui.dq.done["w:" + r.name]; dqUnanswer("w:" + r.name); if (!ui.acting[r.name] && !shownInline) note("The answer didn't send", String(r.error), true) }
     acted(r.name, r.error, null, shownInline);  // the sheet or page shows its own error
     if (r.error) { st.err = r.error; st.failed = !!st.pend && !!st.resp && st.resp.kind === "menu" }  // failed: a chat message over a picker, which may be gone now
     else if (st.pend) {  // a chat: the thread grows, and the sheet stays open for the agent's reply
