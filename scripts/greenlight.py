@@ -5033,10 +5033,15 @@ def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta):
     decisions_mod = _mod("decisions")
     ev = ({"text": q["text"], "raw": q["raw"]} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {})
           | delivery_meta)
-    rid = decisions_mod.asked(q["text"], "ping", key, decision_ws, kind, extra={f: q[f] for f in ("options", "shown", "acts", "raw")})
+    conf = q.get("confidence")  # the writer's; none on a repeat of an earlier record's answers
+    rid = decisions_mod.asked(q["text"], "ping", key, decision_ws, kind, extra={f: q[f] for f in ("options", "shown", "acts", "raw")}
+                              | ({"confidence": conf} if conf is not None else {}))
+    if q["auto"] is not None and q.get("kind") and decisions_mod.slug(next((r["kind"] for r in decisions_mod.load() if r["id"] == rid), "")) != q["kind"]:
+        q = q | {"auto": None}  # the scan moved on while the model wrote: the record isn't the kind the bar and NEVER_AUTO saw
     if q["auto"] is not None:
         act = q["acts"][q["auto"]]
-        a = _mod("autonomy").act(rid, {"choice": act["label"], "kind": kind, "prob": None, "provider": "fullsend"}, q["text"], key, display_ws)
+        a = _mod("autonomy").act(rid, {"choice": act["label"], "kind": kind, "prob": conf, "provider": "fullsend", "raw": q["raw"]}, q["text"], key,
+                                 display_ws)
         outbox({"record": rid, "auto": {"id": a["id"], "choice": act["label"]}} | ev)
         _log_full_send_call(_full_send_of(decision_ws), {"choice": act["label"]}, kind, a["id"])
         if act["id"].startswith("o"):
@@ -5054,7 +5059,9 @@ def _recover_auto(text, key, decisions_mod, autonomy_mod):
     for a in reversed(autonomy_mod.audit_log()):
         r = records.get(a.get("record"))
         if (a.get("act") == "auto" and not a.get("undone") and not a.get("cancelled") and a.get("key") == key
-                and text in (a.get("text"), r and r.get("raw"))  # a composed question's audit holds the text asks.py wrote
+                # a composed question's audit holds the text asks.py wrote, and the caller's text that earned the answer (a re-asked
+                # record keeps its first caller's raw)
+                and text in (a.get("text"), a["raw"] if "raw" in a else r and r.get("raw"))
                 and a.get("ts", 0) > time.time() - FLAP and r and r.get("answer_via") == "auto"):
             if any(e.get("auto", {}).get("id") == a["id"] for e in outbox_events()):
                 return None

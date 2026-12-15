@@ -33,8 +33,14 @@ TICK_KINDS = ("agent-stuck",)  # kinds whose own answers the tick reads; any oth
 NEVER_AUTO = ("signoff", "merge-held", "goal", "asked")  # asked: you opened its answer window for it
 OVERRIDE_RE = re.compile(r"\b(?:anyway|despite|bypass|override|skip|discard|accept|delete)\b", re.I)
 PAST_GATE_RE = re.compile(r"\b(?:anyway|despite|bypass|override|skip|past)\b", re.I)  # with a push: the audit refuses it whoever asks
-RISKY_SAY_RE = re.compile(r"reset --hard|checkout -- |clean -[a-z]*f|--no-verify|\bgh pr merge|glab mr merge", re.I)
-OWN = ("tell", "fix", "verify", "accept")  # run_answers carries these out
+RISKY_SAY_RE = re.compile(r"reset --hard|checkout -- |clean -[a-z]*f[a-z]*|--no-verify|\bgh pr merge|glab mr merge", re.I)
+FORBID_RE = re.compile(r"(?<![\w-])(?:no|never|don't|don’t|do not|must not|should not|avoid)(?![\w-])", re.I)  # right before a risky mention: it forbids it (not "without": "fails without --no-verify")
+GAP_WORDS = frozenset(("use", "using", "run", "running", "pass", "passing", "add", "adding", "call", "try", "with", "any", "ever", "a", "an", "the", "to",
+                       "or", "nor", "git", "gh", "glab"))  # what may stand between the two
+CLAUSE_RE = re.compile(r"\n|[.!?;:,]+(?:\s|$)|\s(?:and|then|but)\s", re.I)  # "Don't push, then reset --hard": the second clause runs it
+ACTING = ("tell", "fix", "verify")  # answers that send an agent; a written_bar may lower the bar for these alone
+BAR_KEYS = frozenset(("repo", "kinds", "answers", "min"))  # a written_bar entry's keys
+OWN = (*ACTING, "accept")  # run_answers carries these out
 AGAIN_SECS = 180  # an answer's agent that isn't working this long after it was sent has finished
 LEAVE = {"id": "leave", "label": "Leave it", "does": "Nothing happens until you or an agent changes something."}
 _spent = [0.0]
@@ -241,9 +247,52 @@ def _acted_before(row, recs):
                and (r.get("sha") == sha if sha else r["ts"] > time.time() - CACHE_SECS) for r in recs)
 
 
+def risky_say(say):
+    """Whether an answer's instructions run a destructive command: a RISKY_SAY_RE mention its own clause doesn't forbid
+    ("Do not use --no-verify" doesn't count; "push with --no-verify" and "git reset --hard" do)."""
+    return any(not _forbidden(clause, m) for clause in CLAUSE_RE.split(say or "") for m in RISKY_SAY_RE.finditer(clause))
+
+
+def _forbidden(clause, m):
+    """Whether the clause's one no/never/don't… before the risky mention `m` governs it: it opens the clause, and only GAP_WORDS
+    (and other risky mentions) stand between, so "Never run `git reset --hard`" is forbidden and "Don't hesitate to git reset --hard"
+    and "The bot will never run gh pr merge" aren't. A second negation before it can turn it around ("Don't push with no
+    --no-verify"), so that counts as not forbidden."""
+    neg = list(FORBID_RE.finditer(clause, 0, m.start()))
+    if len(neg) != 1 or clause[:neg[0].start()].strip(" \t*->_#`"):  # an order to the agent opens its clause, not "the bot will never…"
+        return False
+    words = (w.strip("`'\"*()").lower() for w in RISKY_SAY_RE.sub(" ", clause[neg[0].end():m.start()]).split())
+    return all(w in GAP_WORDS for w in words if w)
+
+
+def _bar_entry(e, repo, kind, answer):
+    """Whether one autonomy.json written_bar entry covers this answer: every scope it names matches, and its min is a confidence.
+    A key it doesn't know (a typo like "repos") makes it no entry rather than one for every repo."""
+    if not isinstance(e, dict) or set(e) - BAR_KEYS or isinstance(e.get("min"), bool) or not isinstance(e.get("min"), int | float) or not 0 < e["min"] <= 1:
+        return False
+    kinds, answers = e.get("kinds"), e.get("answers")  # left out: any; present: a list ("answers": null is no entry)
+    return (("repo" not in e or isinstance(e["repo"], str) and e["repo"] == repo)
+            and ("kinds" not in e or isinstance(kinds, list) and kind in {decisions.slug(k) for k in kinds if isinstance(k, str)})
+            and ("answers" not in e or isinstance(answers, list) and answer in answers))
+
+
+def bar(row, kind, answer):
+    """How sure the writer must be before `answer` (an answer id) is given for you: the first matching autonomy.json `written_bar`
+    entry's min for an answer that sends an agent, else SURE. kind: resolved and slugged, as compose makes it."""
+    import autonomy  # noqa: PLC0415
+    if answer not in ACTING:
+        return SURE
+    try:
+        entries = autonomy.settings().get("written_bar")
+    except AttributeError:  # a hand-edited autonomy.json that isn't an object: no bar of its own
+        return SURE
+    hit = next((e for e in entries if _bar_entry(e, row.get("project"), kind, answer)), None) if isinstance(entries, list) else None
+    return float(hit["min"]) if hit else SURE
+
+
 def compose(text, key, ws, kind, ask, auto_ok=False):
     """The question to send instead of `text` about one Full send workspace, or None to send it as it is: {text, options, shown,
-    acts, raw, auto, written}. written: by the model. auto: the index of the answer Greenlight gives itself (the model is sure and it hasn't already), or None."""
+    acts, raw, auto, written, confidence, kind}. written: by the model; confidence: its writer's (0 for the plain form); kind: the one its bar saw. auto: the index of the answer Greenlight gives itself (the model is sure and it hasn't already), or None."""
     import ws_state  # noqa: PLC0415
     ids = {*ws, key}
     row = next((r for r in decisions.rows() if r.get("id") in ids or r.get("name") in ids), None)
@@ -254,20 +303,23 @@ def compose(text, key, ws, kind, ask, auto_ok=False):
     acts = allowed(row, native)
     written = _ask_model(f, acts, key, raw, (row.get("mr") or {}).get("sha"))
     q = written or _plain(row, f, raw, acts)
-    answers = q["answers"]
+    answers, conf = q["answers"], q["confidence"]  # the writer's own, before an override that leads takes its claim away
     if answers and overrides(answers[0], raw):
         # stable: the first that isn't leads, with no claim that it's best; leaving it only when nothing else is left
         answers = sorted(answers, key=lambda a: 2 if overrides(a, raw) else a["id"] == "leave" or bool(re.match("leave|keep", a["label"], re.I)))
         q = q | {"because": "", "confidence": 0.0}
     q = q | {"answers": answers}
     body, first, auto = _text(row, f, q), answers[0] if answers else None, None
-    if first and q["confidence"] >= SURE and decisions.slug(kind or "") not in NEVER_AUTO and not overrides(first, raw) and not RISKY_SAY_RE.search(first.get("say") or ""):
-        mine = first["id"] in ("tell", "fix", "verify") or first["id"] == "o0" and kind in TICK_KINDS and (auto_ok or not ask)
+    # what the record calls it: from the key or the step when none is given (stage keys like ci_green, slugged as entries' kinds are)
+    kind_r = decisions.slug(decisions.kind_of(kind, key, [decisions.situation(row)]))
+    if first and q["confidence"] >= bar(row, kind_r, first["id"]) and kind_r not in NEVER_AUTO and not overrides(first, raw) \
+            and not risky_say(first.get("say")):
+        mine = first["id"] in ACTING or first["id"] == "o0" and kind in TICK_KINDS and (auto_ok or not ask)
         if mine and not _acted_before(row, decisions.load()):
             auto = 0
     shown = [a["label"] for a in answers]
     return {"text": body + (f"\nOptions: {' | '.join(shown)}" if shown else ""), "options": native, "shown": shown, "acts": answers, "raw": text, "auto": auto,
-            "written": bool(written)}
+            "written": bool(written), "confidence": conf, "kind": kind_r}
 
 
 def write_for(name):

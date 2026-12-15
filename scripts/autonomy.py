@@ -24,7 +24,8 @@ kinds can't be opted in at all (not even their "not yet"): the lifecycle's human
     autonomy.py undo <audit id>         # ask again after an auto answer; does not reverse an action
     autonomy.py log [--json]            # autonomy.jsonl: auto answers, held pings, undos
 
-State in $GREENLIGHT_HOME: autonomy.json (settings), autonomy.jsonl (audit). Stdlib only; never imports greenlight.py
+State in $GREENLIGHT_HOME: autonomy.json (settings; its `written_bar` list, edited by hand, is asks.bar's per-scope
+confidence bar for Full send's own answers), autonomy.jsonl (audit). Stdlib only; never imports greenlight.py
 at load (undo does, lazily, to ask again). scripts/decide.py (system one) is optional: without it, or when it fails,
 proposals rest on past answers alone.
 """
@@ -72,7 +73,7 @@ MIN_BAND = 5          # proposals in a tier before its measured accuracy caps P
 GRADUATE = 10         # tier-1-strength proposals, right >= T1 of the time, before a kind is suggested for opt-in
 HALF_LIFE = 14 * 86400  # the gate forgets a dismissal (and an answer) by half every two weeks
 STALE = 24 * 3600     # a proactive question left unanswered this long was ignored
-DEFAULTS = {"auto": [], "gate": 0.35}
+DEFAULTS: dict[str, Any] = {"auto": [], "gate": 0.35, "written_bar": []}  # written_bar: asks.bar (Full send's own answers), set by hand
 RUBRIC = ("Is this message worth interrupting the user for right now? 1 when it is concrete and new: it names a "
           "specific workspace or MR, says what changed, and asks for one decision only they can make. 0 when it is "
           "filler, a status recap, a repeat, or something greenlight could do or wait out by itself.")
@@ -442,7 +443,8 @@ def act(rec_id, prop, text, key=None, ws=()):
                 if r["id"] == rec_id and decisions.is_open(r):
                     decisions.settle(r, prop["choice"], "auto")
                     entry = audit({"act": "auto", "record": rec_id, "kind": prop["kind"], "choice": prop["choice"],
-                                   "prob": prop["prob"], "provider": prop["provider"], "text": text, "key": key, "ws": list(ws)})
+                                   "prob": prop["prob"], "provider": prop["provider"], "text": text, "key": key, "ws": list(ws)}
+                                  | ({"raw": prop["raw"]} if prop.get("raw") else {}))
                     break
             else:
                 raise ValueError(f"auto answer record {rec_id} is not open")

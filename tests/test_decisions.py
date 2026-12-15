@@ -435,3 +435,13 @@ def test_decisions_book_enforces_private_permissions(gl_home, monkeypatch):
     decisions.asked("Keep draft?\nOptions: keep | ready", key="ws-1")
     assert stat.S_IMODE(priv_state.stat().st_mode) == 0o700
     assert stat.S_IMODE((priv_state / "decisions.jsonl").stat().st_mode) == 0o600
+
+
+def test_the_same_open_ping_asked_again_takes_its_new_answers_but_keeps_its_first_raw(decisions_env):
+    rid = decisions.asked("Fix it?" + OPTS, key="fix-002", kind="agent-waiting",
+                          extra={"raw": "fix-002: stuck", "acts": [{"id": "tell", "say": "Push with --no-verify."}], "confidence": 0.5})
+    again = decisions.asked("Fix it?" + OPTS, key="fix-002", kind="agent-waiting",
+                            extra={"raw": "Fix it? (written)", "acts": [{"id": "tell", "say": "Push."}], "confidence": 0.95})
+    rec = next(r for r in decisions.load() if r["id"] == rid)
+    assert again == rid and rec["acts"] == [{"id": "tell", "say": "Push."}] and rec["confidence"] == 0.95
+    assert rec["raw"] == "fix-002: stuck"  # orchestrate._open_question_matches compares the first caller's text
