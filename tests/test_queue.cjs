@@ -652,6 +652,49 @@ test("Desk round: a raised workspace with nothing to land ranks behind a waiting
   assert.match(await page.textContent("#dq .dqroll"), /1 more item rolls over/, "the second twin rolls over");
 });
 
+test("Desk round: Start next keeps its own slot; a banner for the open round keeps it; a logged slot reopens without settled; a settled-only round can start", async page => {
+  const ps = Array.from({length: 11}, (_, i) => ({id: "s-" + i, text: `Q${i}?`, options: ["Yes", "No"], ts: i + 1, ws: [], ping: true, delivery: "desk", kind: "goal"}));
+  await page.evaluate(ps => {
+    window.mc.update({ts: 900, scanned: 900, pucks: []});
+    window.mc.decisions({busy: false, claude: true, approvals: [], pings: ps, round: {slot: "2026-12-14 12:30", settled: 6}});  // a newer round is pending
+    window.mc.round({settled: 2, slot: "2026-12-14 08:30"});  // the older banner, clicked
+  }, ps);
+  await page.waitForSelector("#dq[data-mode='round']");
+  await page.keyboard.press("Enter");
+  await page.evaluate(() => window.mc.round({settled: 2, slot: "2026-12-14 08:30"}));  // its banner again, while it's open
+  assert.equal((await rows(page)).length, 9, "the open round carries on: not restarted with a fresh batch");
+  for (let i = 0; i < 9; i++) await page.keyboard.press("Enter");
+  await page.click("#dq .dqzero button");  // Start next 1
+  await page.keyboard.press("Escape");
+  assert.deepEqual((await posts(page, "roundDone")).map(d => [d.slot, d.settled, d.answered]),
+    [["2026-12-14 08:30", 2, 10], ["2026-12-14 08:30", 0, 0]], "Start next names the 08:30 round, never the pending 12:30 one");
+  await page.evaluate(() => window.mc.round({settled: 2, slot: "2026-12-14 08:30"}));  // the logged banner, clicked again
+  await page.waitForSelector("#dq[data-mode='round']");
+  assert.doesNotMatch(await page.textContent("#dq .dqhd .dqm"), /settled/, "a logged slot's settled count isn't counted again");
+  await page.keyboard.press("Escape");
+  // Quiet held the banner of a round with only settled items: Start round still opens it
+  await page.evaluate(() => window.mc.decisions({busy: false, claude: true, approvals: [], pings: [], round: {slot: "2026-12-14 16:30", settled: 4}}));
+  await open(page);
+  await page.click("#dq .dqmode");
+  await page.waitForSelector("#dq[data-mode='round']");
+  assert.match(await page.textContent("#dq .dqzero"), /4 settled without you/);
+});
+
+test("Desk round: opened while the page loads, it waits for the app's list before fixing its batch; a raised MR with no move still blocks a merge", async page => {
+  await page.evaluate(() => {
+    window.mc.decisions(null);
+    window.mc.round({settled: 0, slot: "s2"});
+    window.mc.update({ts: 1000, scanned: 1000, pucks: [{name: "pr-ws", path: "/w/pr-ws", project: "acme/widgets", goal: "Land", state: "raised", why: "", progress: 0,
+      steps: [], step_index: 0, step: "rebase", owner: "me", hidden: false, action: "", changed: null, agent: {state: "idle", type: "claude", last: "", since: 1, task: "", tool: "", input: ""},
+      mr: {iid: 8, ref: "!8", state: "opened", title: "Ship 8", target_branch: "main", updated_ts: 3}, moves: [], branch: "b", puck: null, sig: "pr", built: true}]});
+  });
+  await page.evaluate(() => window.mc.decisions({busy: false, claude: true, pings: [{id: "g", text: "Goal?", options: ["Yes"], ts: 1, ws: [], ping: true, delivery: "desk", kind: "goal"},
+    {id: "about-pr", text: "pr-ws: which reviewer?", options: ["Ann", "Bo"], ts: 2, ws: ["pr-ws"], ping: true, delivery: "desk", kind: "goal"}], approvals: []}));
+  await page.waitForSelector("#dq[data-mode='round']");
+  assert.deepEqual((await rows(page)).map(r => [r.tier, r.key]), [["merge", "q:about-pr"], ["merge", "m:pr-ws"], ["other", "q:g"]],
+    "all in the batch; the MR, and a question about its workspace, block a merge");
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

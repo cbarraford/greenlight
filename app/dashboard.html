@@ -6598,7 +6598,7 @@ function dqLandItem(p){
     else if (y.kind === "signoff") acts.push({label: y.run ? `${stepTitle(y.step || "step")} ${ref}` : `Sign off ${String(y.step || "step").replace(/_/g, " ")}`, run: () => act(p, `${stepTitle(y.step || "step")} didn't finish`, {cmd: "signoff", path: p.path})});
   }
   acts.push({label: "Open workspace", keep: true, run: () => { dqClose(); openPuck(p) }});
-  return {key: "m:" + p.name, sig: p.sig, tier: "land", glyph: "your-move", tone: "--yellow", title: mrTitle(p), text: p.why || p.action || sayOf(p) || "",
+  return {key: "m:" + p.name, sig: p.sig, tier: "land", mr: !!(p.mr && p.mr.iid), glyph: "your-move", tone: "--yellow", title: mrTitle(p), text: p.why || p.action || sayOf(p) || "",
     meta: [p.mr && p.mr.iid ? ref : null, p.name].filter(Boolean).join(" · "), ts: num(p.mr && p.mr.updated_ts), ws: p.name, path: p.path, actions: acts};
 }
 function dqAll(){  // every item, in queue order, before skips and snoozes
@@ -6614,7 +6614,7 @@ function dqAll(){  // every item, in queue order, before skips and snoozes
 }
 function dqCostBand(it){  // Desk round ranking: blocks a merge or an agent first, then other decisions, then FYI
   if (it.tier === "drift") return "merge";
-  if (it.tier === "land") return it.actions.some(a => !a.keep) ? "merge" : "other";  // raised on a step with nothing to land (a goal, no MR): no merge waits on it
+  if (it.tier === "land") return it.mr || it.actions.some(a => !a.keep) ? "merge" : "other";  // raised with no MR and nothing to land (a goal step): no merge waits on it
   if (it.tier === "agent" || it.key.startsWith("a:")) return "agent";
   if (it.tier === "info") return "info";
   if (it.kind && DQ_MERGE_KINDS.has(it.kind)) return "merge";
@@ -6622,7 +6622,7 @@ function dqCostBand(it){  // Desk round ranking: blocks a merge or an agent firs
   if (it.ws && ui.snap) {
     const p = arr(ui.snap.pucks).find(x => x.name === it.ws && (!it.path || x.path === it.path));
     if (p) {
-      if ((p.state === "raised" && arr(p.moves).length) || p.step === "merge" || p.steward_drift) return "merge";
+      if ((p.state === "raised" && (arr(p.moves).length || (p.mr && p.mr.iid))) || p.step === "merge" || p.steward_drift) return "merge";
       if (p.agent && p.agent.state === "waiting") return "agent";
     }
   }
@@ -6646,9 +6646,9 @@ function dqRoundView(){
   const r = ui.dq.round;
   if (!r) return {items: [], rollover: 0};
   const ranked = dqRanked(dqLive());
-  if (r.batch === null && ranked.length) {  // opened before anything was waiting (the page still loading): the first ones to arrive
+  if (r.batch === null && ranked.length && ui.snap && ui.decisions) {  // opened before anything was waiting (the page still loading): the first ones, once both the board and the app's list are in
     r.batch = dqBatch(ranked, r.limit);
-    r.initialN = r.batch.length;
+    r.initialN = r.batch.length; r.startedAt = Date.now();  // its time runs from when it had something to answer
   }
   const batchSet = new Set(r.batch || []), seen = new Set();  // a twin of one shown rolls over
   const inBatch = ranked.filter(it => batchSet.has(it.key) && !seen.has(it.key) && seen.add(it.key));
@@ -6679,20 +6679,22 @@ function dqCur(items){  // the selected item: its key, else the one now at its p
 function dqFinishRound(){
   const r = ui.dq.round;
   if (!r || r.logged) return;
-  r.logged = true;
+  r.logged = true; if (r.slot) ui.dqLoggedSlots.add(r.slot);
   const secs = Math.max(0, Math.round((Date.now() - r.startedAt) / 100) / 10);
   post({cmd: "roundDone", slot: r.slot, n: r.initialN, settled: r.settled, answered: r.answeredKeys.size, secs});
 }
 function dqOpen(){ if (ui.dq.open) return; hideCard(); ui.dq = {...ui.dq, open: true, round: null, armed: null, reply: false, back: document.activeElement, backName: (document.activeElement.matches(NAV) || document.activeElement === document.body) && ringNow()}; ui.dq.sel = null; ui.dq.idx = 0; render(); dqFocus() }  // backName: the ring, by name (a control inside a row goes back by element)
+ui.dqLoggedSlots = new Set();  // slots whose round this page already logged: reopened, their settled count isn't counted again
 function dqOpenRound(opts){
-  if (ui.dq.round) dqFinishRound();
   const o = opts && typeof opts === "object" ? opts : {};
   const pending = ui.decisions && ui.decisions.round;
-  const settled = o.settled != null ? Math.max(0, num(o.settled)) : Math.max(0, num(pending && pending.settled));
-  const slot = String(o.slot || (pending && pending.slot) || "");
+  const slot = String((o.slot != null ? o.slot : pending && pending.slot) || "");
+  if (slot && ui.dq.open && ui.dq.round && ui.dq.round.slot === slot && !ui.dq.round.logged) { dqFocus(); return }  // its banner, clicked while it's open
+  if (ui.dq.round) dqFinishRound();
+  const settled = slot && ui.dqLoggedSlots.has(slot) ? 0 : o.settled != null ? Math.max(0, num(o.settled)) : Math.max(0, num(pending && pending.settled));
   const limit = Math.max(1, num(o.limit) || DQ_ROUND_LIMIT);
   const ranked = dqRanked(dqLive());
-  const batch = ranked.length ? dqBatch(ranked, limit) : null;  // null: filled by the first items to arrive
+  const batch = ranked.length && ui.snap && ui.decisions ? dqBatch(ranked, limit) : null;  // null: filled once something waits and the page has both lists
   const wasOpen = ui.dq.open;
   if (!wasOpen) hideCard();
   ui.dq = {
@@ -6804,11 +6806,11 @@ function queueEl(){
     inRound && rollover ? h("div", {class: "dqroll", role: "status"}, `${rollover} more ${rollover === 1 ? "item rolls" : "items roll"} over to the next round.`) : null)
     : h("div", {class: "dqzero", role: "status"}, h("span", {style: `color:${ink("--green")};display:flex`}, icon("done-fill", 20, "")), h("b", {}, inRound ? "Round complete" : "Inbox zero"),
       h("p", {}, zeroCopy),
-      inRound && rollover ? h("button", {type: "button", class: "btn sm", onclick: () => dqOpenRound({settled: 0})}, `Start next ${Math.min(rollover, r.limit)}`) : null,
+      inRound && rollover ? h("button", {type: "button", class: "btn sm", onclick: () => dqOpenRound({settled: 0, slot: r.slot})}, `Start next ${Math.min(rollover, r.limit)}`) : null,
       !inRound && snzN ? h("button", {type: "button", class: "btn sm", onclick: dqUnsnooze}, `Show ${snzN} snoozed`) : null);
   const modeBtn = inRound
     ? h("button", {type: "button", class: "btn sm dqmode", onclick: dqExitRound}, "Show all")
-    : (items.length ? h("button", {type: "button", class: "btn sm dqmode", onclick: () => dqOpenRound()}, "Start round") : null);
+    : (items.length || (ui.decisions && ui.decisions.round) ? h("button", {type: "button", class: "btn sm dqmode", onclick: () => dqOpenRound()}, "Start round") : null);
   return h("div", {class: "dqbg", onclick: e => e.target === e.currentTarget && dqClose()},
     h("div", {id: "dq", class: "dqp", "data-mode": inRound ? "round" : "queue", role: "dialog", "aria-modal": "true", "aria-label": inRound ? "Desk round" : "Decision queue", tabindex: "-1"},
       h("div", {class: "dqhd"}, h("h2", {}, inRound ? "Desk round" : "Decision queue"), h("span", {class: "dqm"}, headMeta), modeBtn,

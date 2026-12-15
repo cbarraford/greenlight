@@ -1791,7 +1791,7 @@ final class Core: ObservableObject {
             let title = r.checkIn ? "\(name): what to work on next" : r.watch ? "\(name) asks" : "Done: \(r.question.prefix(60))"
             notify(title: title, body: String(said.prefix(240)), subtitle: r.checkIn || r.watch ? nil : fmt(m.duration),
                    reply: !st.questionExpired, questionID: chatQ?.id, freeform: !st.questionExpired, delivery: r.delivery,
-                   pingKind: turnKind, ts: chatQ?.ts ?? Date())
+                   pingKind: turnKind, ts: chatQ?.ts ?? Date(), budget: (r.checkIn || r.watch) && chatQ?.inQueue == true)  // Chief's own question waits for a round; a reply you're waiting on doesn't
         }
         if !doReset && !hasPendingApproval { next() }  // a reset sends it once clear; pending approvals wait for a decision
     }
@@ -2031,12 +2031,14 @@ final class Core: ObservableObject {
             if let r = newValue { ud.set(["slot": r.slot, "n": r.n, "settled": r.settled], forKey: "pendingRound") } else { ud.removeObject(forKey: "pendingRound") }
         }
     }
-    /// The last slot a round was logged for: a click on that slot's banner after it reopens the queue without its settled count again.
-    var lastRecordedRoundSlot: String {
-        get { ud.string(forKey: "lastRecordedRoundSlot") ?? "" }
-        set { ud.set(newValue, forKey: "lastRecordedRoundSlot") }
+    /// The slots rounds were logged for (the last 8, a couple of days): a click on one's banner after reopens the queue without its settled count again.
+    var recordedRoundSlots: [String] {
+        get { ud.stringArray(forKey: "recordedRoundSlots") ?? [] }
+        set { ud.set(Array(newValue.suffix(8)), forKey: "recordedRoundSlots") }
     }
-    func roundBannerSettled(slot: String, settled: Int) -> Int { !slot.isEmpty && slot == lastRecordedRoundSlot ? 0 : max(0, settled) }
+    /// A slot that was empty when checked: it stays open in its window only for pings from before it, the outbox replaying after a launch or wake.
+    private var emptySlot = ""
+    func roundBannerSettled(slot: String, settled: Int) -> Int { !slot.isEmpty && recordedRoundSlots.contains(slot) ? 0 : max(0, settled) }
 
     var alwaysInterruptSet: Set<String> {
         Set(alwaysInterrupt.map { Self.normalizePingKind($0) })
@@ -2138,7 +2140,10 @@ final class Core: ObservableObject {
         guard let due, due.slotKey != lastRoundSlot else { return nil }
         let n = roundDecisionCount(now: now)
         let settled = deskSettledSinceLastRound
-        guard n > 0 || settled > 0 else { return nil }  // the slot stays open: a ping the outbox replays after launch or wake still gets this round
+        guard n > 0 || settled > 0 else { emptySlot = due.slotKey; return nil }
+        if emptySlot == due.slotKey && settled == 0 && !waiting.contains(where: { (!$0.ping || !$0.options.isEmpty) && $0.ts <= due.date }) {
+            return nil  // empty at its time, and only newer items since: they had their own banners and wait for the next round
+        }
         lastRoundSlot = due.slotKey
         deskSettledSinceLastRound = 0
         let state = RoundState(slot: due.slotKey, n: n, settled: settled)
@@ -2153,7 +2158,7 @@ final class Core: ObservableObject {
     func recordRound(slot: String = "", n: Int, settled: Int, answered: Int, secs: Double) {
         if !slot.isEmpty {
             if pendingRound?.slot == slot { pendingRound = nil }
-            lastRecordedRoundSlot = slot
+            if !recordedRoundSlots.contains(slot) { recordedRoundSlots.append(slot) }
         }
         if Self.suppressNotifyDiag { return }
         let clampedSecs = (max(0.0, secs) * 10).rounded() / 10

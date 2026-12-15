@@ -1349,12 +1349,12 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     let savedAlways = ud.object(forKey: "alwaysInterrupt")
     let savedSettled = ud.object(forKey: "deskSettled")
     let savedSlot = ud.object(forKey: "lastRoundSlot")
-    let savedPending = ud.object(forKey: "pendingRound"), savedRecorded = ud.object(forKey: "lastRecordedRoundSlot")
+    let savedPending = ud.object(forKey: "pendingRound"), savedRecorded = ud.object(forKey: "recordedRoundSlots")
     defer {
         func restore(_ key: String, _ val: Any?) { if let val { ud.set(val, forKey: key) } else { ud.removeObject(forKey: key) } }
         restore("quiet", savedQuiet); restore("bannerBudget", savedBudget); restore("roundTimes", savedRounds)
         restore("alwaysInterrupt", savedAlways); restore("deskSettled", savedSettled); restore("lastRoundSlot", savedSlot)
-        restore("pendingRound", savedPending); restore("lastRecordedRoundSlot", savedRecorded)
+        restore("pendingRound", savedPending); restore("recordedRoundSlots", savedRecorded)
         c.resetBannerBudget()
         c.questions = []; c.pucks = []; c.pendingRound = nil
     }
@@ -1481,12 +1481,16 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     c.questions = []; c.pucks = []; c.lastBanner = nil
     let emptyRound = c.checkRound(now: utc(2026, 12, 14, 12, 30), calendar: cal)
     check("desk round: silent when 0 decisions and 0 settled", emptyRound == nil && c.lastBanner == nil)
-    // ...and that slot stays open: a ping replayed a few minutes later (launch, wake) still gets the 12:30 round
-    c.ping(#"{"text": "ws-late: late?\nOptions: Yes | No", "key": "ws-late", "ping_kind": "watch", "delivery": "desk"}"#)
+    // ...a ping newer than the slot (it had its own banner) doesn't open it again...
+    c.ping(#"{"text": "ws-new: new?\nOptions: Yes | No", "key": "ws-new", "ping_kind": "watch", "delivery": "banner", "ts": \#(utc(2026, 12, 14, 12, 35).timeIntervalSince1970)}"#)
+    let newerRound = c.checkRound(now: utc(2026, 12, 14, 12, 36), calendar: cal)
+    // ...but one from before it, replayed a few minutes late (the outbox after a launch or wake), still gets the 12:30 round
+    c.questions = []
+    c.ping(#"{"text": "ws-late: late?\nOptions: Yes | No", "key": "ws-late", "ping_kind": "watch", "delivery": "desk", "ts": \#(utc(2026, 12, 14, 12, 10).timeIntervalSince1970)}"#)
     let lateRound = c.checkRound(now: utc(2026, 12, 14, 12, 40), calendar: cal)
     let persisted = Core(session: 9).pendingRound  // kept in ud: a restart still has it
-    check("desk round: an empty slot stays open for a ping that arrives inside its window; the pending round survives a restart",
-          lateRound?.slot == "2026-12-14 12:30" && lateRound?.n == 1 && persisted?.slot == "2026-12-14 12:30" && persisted?.n == 1
+    check("desk round: an empty slot stays open for a ping from before it, not for a newer one; the pending round survives a restart",
+          newerRound == nil && lateRound?.slot == "2026-12-14 12:30" && lateRound?.n == 1 && persisted?.slot == "2026-12-14 12:30" && persisted?.n == 1
           && (c.decisions["round"] as? [String: Any])?["slot"] as? String == "2026-12-14 12:30")
 
     // Midnight-crossing catch-up: 23:50 slot checked at 00:05 next day fires once
@@ -1506,7 +1510,8 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
           && roundEvs[1]["n"] as? Int == 5 && roundEvs[1]["settled"] as? Int == 2
           && roundEvs[1]["answered"] as? Int == 4 && roundEvs[1]["secs"] as? Double == 37.5)
     check("desk round: a banner clicked after its round was logged reopens without counting settled again",
-          c.roundBannerSettled(slot: "2026-12-14 23:50", settled: 2) == 0 && c.roundBannerSettled(slot: "2026-12-15 08:30", settled: 2) == 2)
+          c.roundBannerSettled(slot: "2026-12-14 23:50", settled: 2) == 0 && c.roundBannerSettled(slot: "2026-12-14 12:30", settled: 2) == 0
+          && c.roundBannerSettled(slot: "2026-12-15 08:30", settled: 2) == 2)
 
     // A second Center's chat follows the main one's budget and exempt list
     let second = Core(session: 9)
