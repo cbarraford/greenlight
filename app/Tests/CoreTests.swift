@@ -1533,13 +1533,20 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     let legacyRound = c.checkRound(now: utc(2026, 12, 15, 9, 3), calendar: cal)
     c.deskSettledSinceLastRound = 0; c.roundTimes = ["10:00", "12:30"]; c.lastRoundSlot = ""
     let emptyTen = c.checkRound(now: utc(2026, 12, 15, 10, 0), calendar: cal)
-    for i in 0..<501 { c.noteDeskSettled(at: utc(2026, 12, 15, 10, 1).addingTimeInterval(Double(i))) }  // all after the empty 10:00
-    let overflowCount = c.deskSettledSinceLastRound, overflowStored = c.deskSettledTimes.count
+    for i in 0..<501 { c.noteDeskSettled(at: utc(2026, 12, 15, 10, 1).addingTimeInterval(Double(i)), now: utc(2026, 12, 15, 10, 10), calendar: cal) }  // all after the empty 10:00
+    let overflowCount = c.deskSettledSinceLastRound, unfolded = c.deskSettledTimes.count == 501  // none folds across the 10:00 slot
     let foldedQuiet = c.checkRound(now: utc(2026, 12, 15, 10, 11), calendar: cal)
     let overflowRound = c.checkRound(now: utc(2026, 12, 15, 12, 31), calendar: cal)
-    check("desk round: a legacy settled count migrates; 501 settlements fold past 500 without losing one or reopening an empty slot",
-          legacyCount == 2 && legacyRound?.settled == 2 && emptyTen == nil && overflowCount == 501 && overflowStored == 500 && foldedQuiet == nil
-          && overflowRound?.settled == 501 && c.deskSettledSinceLastRound == 0)
+    // Replayed together: one before 10:00 and 501 after, noted at 10:10 and checked at 10:11: the round gets the one, 12:30 the 501
+    c.deskSettledSinceLastRound = 0; c.lastRoundSlot = ""
+    c.noteDeskSettled(at: utc(2026, 12, 15, 9, 59), now: utc(2026, 12, 15, 10, 10), calendar: cal)
+    for i in 0..<501 { c.noteDeskSettled(at: utc(2026, 12, 15, 10, 1).addingTimeInterval(Double(i)), now: utc(2026, 12, 15, 10, 10), calendar: cal) }
+    let foldedOne = c.deskSettledBase == 1 && c.deskSettledTimes.count == 501
+    let tenRound = c.checkRound(now: utc(2026, 12, 15, 10, 11), calendar: cal)
+    let halfRound = c.checkRound(now: utc(2026, 12, 15, 12, 31), calendar: cal)
+    check("desk round: a legacy settled count migrates; past 500 only ones before the last slot fold, so none is lost or counted in the wrong round",
+          legacyCount == 2 && legacyRound?.settled == 2 && emptyTen == nil && overflowCount == 501 && unfolded && foldedQuiet == nil
+          && overflowRound?.settled == 501 && foldedOne && tenRound?.settled == 1 && halfRound?.settled == 501 && c.deskSettledSinceLastRound == 0)
     // A settlement in the slot's own second belongs to the next round (outbox ts are whole seconds)
     c.roundTimes = ["14:00", "16:00"]; c.lastRoundSlot = ""; c.questions = []
     c.ping(#"{"text": "wait: go?\nOptions: Yes | No", "key": "wait", "ping_kind": "goal", "delivery": "desk", "ts": \#(utc(2026, 12, 15, 13, 0).timeIntervalSince1970)}"#)

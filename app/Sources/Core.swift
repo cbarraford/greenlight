@@ -2021,22 +2021,43 @@ final class Core: ObservableObject {
         alwaysInterrupt = parsed
         alwaysInterruptDraft = parsed.joined(separator: ", ")
     }
-    /// Desk items settled without you since the last round: `deskSettled` counts ones older than any slot (an older build's
-    /// count, or the oldest past 500), `deskSettledTs` holds when the rest settled (epoch secs, the resolve line's `ts`). A round
-    /// counts only those settled before its slot time, so one settling after an empty slot waits for the next round.
+    /// Desk items settled without you since the last round: `deskSettled` counts ones older than any slot still to be checked
+    /// (an older build's count, or the oldest past 500 that settled before the last slot time), `deskSettledTs` holds when the
+    /// rest settled (epoch secs, the resolve line's `ts`). A round counts only those settled before its slot time, so one
+    /// settling after an empty slot waits for the next round.
     var deskSettledBase: Int { max(0, ud.integer(forKey: "deskSettled")) }
     var deskSettledBaseTs: Double { ud.double(forKey: "deskSettledBaseTs") }  // the latest folded into the base: it counts only for a slot after that
     var deskSettledTimes: [Double] { ud.array(forKey: "deskSettledTs") as? [Double] ?? [] }
-    func setDeskSettled(base: Int, baseTs: Double = 0, times: [Double]) {
-        let over = max(0, times.count - 500), folded = times.prefix(over).max() ?? 0
-        ud.set(max(0, base) + over, forKey: "deskSettled"); ud.set(Array(times.dropFirst(over)), forKey: "deskSettledTs")
+    /// foldBefore: past 500 timestamps, only ones before it fold into the base (the last slot time passed: every later
+    /// round's cutoff is past it, so they count the same there); newer ones keep their time, so no fold straddles a slot.
+    func setDeskSettled(base: Int, baseTs: Double = 0, times: [Double], foldBefore: Double = 0) {
+        let sorted = times.sorted()
+        let over = min(max(0, sorted.count - 500), sorted.prefix { $0 < foldBefore }.count)
+        let folded = sorted.prefix(over).max() ?? 0
+        ud.set(max(0, base) + over, forKey: "deskSettled"); ud.set(Array(sorted.dropFirst(over)), forKey: "deskSettledTs")
         ud.set(max(base > 0 ? baseTs : 0, folded), forKey: "deskSettledBaseTs")
+    }
+    /// The latest round slot time at or before `now` (today's or yesterday's), nil with no round times.
+    func lastSlotTime(before now: Date, calendar: Calendar = .current) -> Date? {
+        var best: Date?
+        for dayOffset in [-1, 0] {
+            guard let base = calendar.date(byAdding: .day, value: dayOffset, to: now) else { continue }
+            var comps = calendar.dateComponents([.year, .month, .day], from: base)
+            for s in Self.parseRoundTimes(roundTimes) {
+                comps.hour = s.hour; comps.minute = s.minute; comps.second = 0
+                if let d = calendar.date(from: comps), d <= now, best.map({ d > $0 }) ?? true { best = d }
+            }
+        }
+        return best
     }
     var deskSettledSinceLastRound: Int {
         get { deskSettledBase + deskSettledTimes.count }
         set { setDeskSettled(base: newValue, times: []) }
     }
-    func noteDeskSettled(at ts: Date) { setDeskSettled(base: deskSettledBase, baseTs: deskSettledBaseTs, times: deskSettledTimes + [ts.timeIntervalSince1970]) }
+    func noteDeskSettled(at ts: Date, now: Date = Date(), calendar: Calendar = .current) {
+        let foldBefore = Self.parseRoundTimes(roundTimes).isEmpty ? Double.infinity : lastSlotTime(before: now, calendar: calendar)?.timeIntervalSince1970 ?? 0
+        setDeskSettled(base: deskSettledBase, baseTs: deskSettledBaseTs, times: deskSettledTimes + [ts.timeIntervalSince1970], foldBefore: foldBefore)
+    }
     var lastRoundSlot: String {
         get { ud.string(forKey: "lastRoundSlot") ?? "" }
         set { ud.set(newValue, forKey: "lastRoundSlot") }

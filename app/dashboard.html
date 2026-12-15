@@ -4198,7 +4198,7 @@ const ASK_RETRY = 20000;  // ms before a failed question fetch tries again
 const CHAT_KEEP = 10 * 60000, CHAT_MAX = 12;  // ms a chat lasts after your last message, keystroke or its reply (a task you answered in words that runs longer doesn't come back as a reply); entries kept
 function sendAnswer(name, text, said, batch, shown, pick){  // said: in a chat, the agent's messages this one replies to; batch: every question of a picker at once; shown: what to call it (an option's label, not its key); pick: a menu option's key, not typed words
   const st = ui.ask[name];
-  if (!st || st.sending || text == null || !String(text).trim()) return;
+  if (!st || st.sending || text == null || !String(text).trim()) return false;
   st.sending = true; st.err = null; st.errAt = 0; st.failed = false; st.sentText = text; st.pick = !!pick; st.batch = batch || null; st.pend = said ? [...said, {who: "you", text}] : null;
   if (said && st.chat) st.chat.tried = true;  // even if it fails, the picker may be gone: the chat stays to try again
   const p = ui.answering === name && !ui.page && puckOf(name);  // the answer sheet (from a hex's card, a row or an agent card): its hex or row leaves with it
@@ -4206,6 +4206,7 @@ function sendAnswer(name, text, said, batch, shown, pick){  // said: in a chat, 
   post({cmd: "answer", name, text: batch ? JSON.stringify({answers: batch}) : text, ...(said && {chat: true}), ...(batch && {batch: true}), ...(pick && {pick: true})});  // pick: the host refuses it once the menu is gone
   if (p && !said) moveOn(name, batch ? nAns(batch.length) : `“${short(shown || text, 60)}”`);
   render();
+  return true;
 }
 /* After an answer goes, the sheet moves straight on to the next agent that needs you, and a line on top says where the answer
    is: sending, sent, or not delivered (Retry). The last one waiting stays to show "Sent" and closes as before. */
@@ -6682,7 +6683,7 @@ function dqCur(items){  // the selected item: its key, else the one now at its p
 }
 // answeredKeys holds key + "\n" + sig: a drift that changes again after its answer is a second decision
 function dqAnswered(it){ if (ui.dq.round) ui.dq.round.answeredKeys.add(it.key + "\n" + it.sig) }
-function dqUnanswer(key){ const r = ui.dq.round; if (r) for (const k of [...r.answeredKeys]) if (k.startsWith(key + "\n")) r.answeredKeys.delete(k) }  // its action failed
+function dqUnanswer(key){ const r = ui.dq.round, last = r && [...r.answeredKeys].filter(k => k.startsWith(key + "\n")).pop(); if (last) r.answeredKeys.delete(last) }  // its latest action failed: an earlier one that went through stays
 function dqRoundSettle(){  // on every render: a populated round is logged once as it turns empty (answered here, resolved elsewhere, snoozed)
   const r = ui.dq.round;
   if (!r || !r.batch || !r.batch.length) return;  // still loading: nothing to log yet
@@ -6691,7 +6692,7 @@ function dqRoundSettle(){  // on every render: a populated round is logged once 
     if (!items.length) return;
     Object.assign(r, {logged: false, settled: 0, answeredKeys: new Set(), shown: new Set(), startedAt: Date.now(), initialN: items.length});  // back after it was logged (a snooze restored or expired, a new drift): a new interval
   }
-  for (const it of items) r.shown.add(it.key);  // n: every decision it showed, so one that came back in it still counts
+  for (const it of items) r.shown.add(it.key);  // n: every decision it showed (and below, each one answered again after a change), so one that came back still counts
   if (!items.length) dqFinishRound();
 }
 function dqFinishRound(){
@@ -6699,7 +6700,8 @@ function dqFinishRound(){
   if (!r || r.logged) return;
   r.logged = true; if (r.slot) ui.dqLoggedSlots.add(r.slot);
   const secs = Math.max(0, Math.round((Date.now() - r.startedAt) / 100) / 10);
-  post({cmd: "roundDone", slot: r.slot, n: Math.max(r.initialN, r.shown.size, r.answeredKeys.size), settled: r.settled, answered: r.answeredKeys.size, secs});
+  const again = r.answeredKeys.size - new Set([...r.answeredKeys].map(k => k.split("\n")[0])).size;  // a drift answered, changed and answered again: two decisions
+  post({cmd: "roundDone", slot: r.slot, n: Math.max(r.initialN, r.shown.size + again, r.answeredKeys.size), settled: r.settled, answered: r.answeredKeys.size, secs});
 }
 function dqOpen(){ if (ui.dq.open) return; hideCard(); ui.dq = {...ui.dq, open: true, round: null, armed: null, reply: false, back: document.activeElement, backName: (document.activeElement.matches(NAV) || document.activeElement === document.body) && ringNow()}; ui.dq.sel = null; ui.dq.idx = 0; render(); dqFocus() }  // backName: the ring, by name (a control inside a row goes back by element)
 ui.dqLoggedSlots = new Set();  // slots whose round this page already logged: reopened, their settled count isn't counted again
@@ -6761,14 +6763,17 @@ function dqPick(i){
     clearTimeout(ui.dq.armT); ui.dq.armed = {key: it.key, i}; ui.dq.armT = setTimeout(dqDisarm, DQ_ARM); syncQueue(); dqFocus(); return;
   }
   if (!a.keep || it.key.startsWith("a:")) dqAnswered(it);  // before run: a merge's act() renders, and an emptied round logs then (an approval stays until Chief's turn takes it, but it's answered)
-  a.run(); if (!a.keep) dqResolve(it); else dqDisarm();
+  if (a.run() === false) { dqUnanswer(it.key); dqDisarm(); return }  // refused (an agent's last answer is still sending): not answered, and it stays
+  if (!a.keep) dqResolve(it); else dqDisarm();
 }
 function dqSkip(){ const it = dqCur(dqItems()); if (!it) return; ui.dq.skip = [...ui.dq.skip.filter(k => k !== it.key), it.key]; ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; syncQueue(); dqFocus() }
 function dqSnoozeCur(){ const it = dqCur(dqItems()); if (!it) return; dqSnooze(it.key, it.sig); ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; dqRoundSettle(); render(); dqFocus() }
 function dqBasement(){ const it = dqCur(dqItems()); if (!it || !it.path) return; dqClose()  // as the page's Basement button: its agent's session first
   const r = ui.snap?.pucks.find(p => p.path === it.path)?.resume; post({cmd: "basement", path: it.path, resume: r && typeof r === "object" ? r : {}}) }
 function dqReply(){ const it = dqCur(dqItems()); if (!it || !it.reply) return; ui.dq.reply = true; syncQueue(); const i = document.getElementById("dq-reply"); if (i) i.focus() }
-function dqSend(it, text){ if (!String(text).trim()) return; delete ui.dq.drafts[it.key]; dqAnswered(it); it.reply(String(text).trim()); dqResolve(it) }
+function dqSend(it, text){ if (!String(text).trim()) return; delete ui.dq.drafts[it.key]; dqAnswered(it);
+  if (it.reply(String(text).trim()) === false) { dqUnanswer(it.key); return }  // refused (its last answer is still sending): not answered, and it stays
+  dqResolve(it) }
 const KBD = k => h("kbd", {class: "dqk"}, k);
 function dqRow(it, on, inRound){
   const armed = on && ui.dq.armed && ui.dq.armed.key === it.key ? ui.dq.armed.i : -1;
