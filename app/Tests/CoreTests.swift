@@ -3629,10 +3629,10 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
         closedStays = after?.answer == "(resolved: merged)" && after?.awayHeldAt == nil && !c.waiting.contains { $0.id == gq.id }
     }
     check("away: a failed answer to a question resolved meanwhile stays closed, with no hold", closedStays)
-    // 21 cleared chat answers that never settle don't crowd out the next answer's record (it would evict itself)
+    // Cleared chat answers that never settle (40: the cap then holds only them) don't crowd out the next answers' records
     let priorSSHCap = sshOverride
     sshOverride = { _, _, _, _, onExit in onExit(0); return Process() }  // chat.py new
-    for n in 0...20 {
+    for n in 0..<40 {
         var cq = Question(text: "cap chat \(n)?", options: ["a"], ping: false, kind: "chat"); cq.host = host
         c.questions.append(cq); c.answer(cq, "a", send: false)
     }
@@ -3640,15 +3640,15 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     sshOverride = priorSSHCap
     c.ping(#"{"text": "ws-cap: still tracked?\nOptions: ok | no", "key": "ws-cap", "ping_kind": "agent-stuck"}"#)
     c.ping(#"{"text": "ws-cap2: newer?\nOptions: ok | no", "key": "ws-cap2", "ping_kind": "agent-stuck"}"#)
-    var capStays = false
+    var capStays = false, overlapped = false
     if let cq = c.waiting.first(where: { $0.key == "ws-cap" }) {
         c.answer(cq, "ok", send: false)
-        if let newer = c.waiting.first(where: { $0.key == "ws-cap2" }) { c.answer(newer, "ok", send: false) }  // two sends overlap
+        if let newer = c.waiting.first(where: { $0.key == "ws-cap2" }) { c.answer(newer, "ok", send: false); overlapped = true }  // two sends overlap
         c.ping(#"{"resolve": "ws-cap", "why": "merged"}"#)
         c.answerBack(cq, "ok", "failed", "exit 255")
-        capStays = c.questions.first { $0.id == cq.id }?.answer == "(resolved: merged)" && !c.waiting.contains { $0.key == "ws-cap" }
+        capStays = overlapped && c.questions.first { $0.id == cq.id }?.answer == "(resolved: merged)" && !c.waiting.contains { $0.key == "ws-cap" }
     }
-    check("away: with 21 cleared answers recorded, an answer is still tracked with a newer one overlapping (resolved mid-send stays closed)", capStays)
+    check("away: with 20 cleared answers recorded, an answer is still tracked with a newer one overlapping (resolved mid-send stays closed)", capStays)
     c.questions.removeAll { $0.text.hasPrefix("cap chat ") || $0.key == "ws-cap2" }
     // Not only held ones: a Desk ping superseded while its answer is sending, then resolved in its successor's name, stays superseded
     c.ping(#"{"text": "ws-desk: old ask?\nOptions: ok | no", "key": "ws-desk", "ping_kind": "goal", "delivery": "desk"}"#)
@@ -3687,14 +3687,29 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     c.questions.append(oldQ)
     c.notify(title: "Done: old turn", body: "Old. Which old one?", subtitle: nil, questionID: oldQ.id, freeform: true, pingKind: "chat")
     let heldOld = c.questions.first { $0.id == oldQ.id }
-    let priorSSH = sshOverride
-    sshOverride = { _, _, _, _, onExit in onExit(0); return Process() }  // chat.py new
-    if let heldOld { c.answer(heldOld, "a", send: false); c.clear(keepQueue: true); c.answerBack(heldOld, "a", "failed", "the turn failed") }
-    sshOverride = priorSSH
+    let priorSSH = sshOverride, priorChatHost = c.chatHost
+    var resetLine: ((String) -> Void)?, turns = 0
+    sshOverride = { remote, _, _, onLine, onExit in  // the first turn waits; the queued answer's turn fails; chat.py new is fine
+        if remote.contains("chat.py send") {
+            turns += 1
+            if turns == 1 { resetLine = onLine } else { onLine(#"{"e":"done","ok":false,"text":"The turn failed."}"#) }
+        } else { onExit(0) }
+        return Process()
+    }
+    c.chatHost = host
+    c.send("Start over")
+    if let heldOld { c.answer(heldOld, "a") }  // a real reply, queued behind the running turn
+    let queuedOne = c.queue.count == 1 && c.queue.first?.answering?.q.id == oldQ.id
+    resetLine?(#"{"e":"done","ok":true,"text":"Fresh.\n[chat: reset]"}"#)  // Clear(keepQueue: true), then the queued reply's turn fails
+    let failedTurn = spin { turns == 2 && c.run == nil && c.questions.first { $0.id == oldQ.id }?.answer != "a" }
+    sshOverride = priorSSH; c.chatHost = priorChatHost
     clock = at(8).addingTimeInterval(3 * 24 * 3600)
     let cleared = c.questions.first { $0.id == oldQ.id }
-    check("away: a failed answer from a cleared chat stays closed and comes back with no banner",
-          heldOld?.awayHeldAt != nil && cleared?.answer == "(cleared)" && cleared?.awayHeldAt == nil && c.flushAwayHeld() == 0 && c.lastBanner == nil)
+    let replayed = c.flushAwayHeld()  // the stub turns' own "Done:" alerts were held too: they may replay, the cleared question mustn't
+    check("away: a failed answer from a cleared chat stays closed and comes back with no banner: \(queuedOne),\(failedTurn),\(turns),\(cleared?.answer ?? "nil")",
+          queuedOne && failedTurn && heldOld?.awayHeldAt != nil && cleared?.answer == "(cleared)" && cleared?.awayHeldAt == nil
+          && (replayed == 0 || (c.lastBanner?["questionID"] as? String != oldQ.id.uuidString && c.lastBanner?["text"] as? String != "Old. Which old one?"
+              && c.lastBanner?["openQueue"] == nil)))
     c.questions.removeAll { $0.id == oldQ.id }
     clock = at(4)
 
