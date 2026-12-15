@@ -131,6 +131,7 @@ struct AwayHours: Equatable {
     static let startKey = "awayStartMinutes"
     static let endKey = "awayEndMinutes"
     static let interruptKey = "awayInterruptKinds"
+    static let migratedKey = "awayInterruptKindsMigrated"  // #643: the earlier builds' default list, saved untouched, became the new default
 
     static let defaultStartMinutes = 3 * 60   // 03:00 local
     static let defaultEndMinutes = 8 * 60     // 08:00 local
@@ -169,10 +170,15 @@ struct AwayHours: Equatable {
     }
 
     /// The saved always-interrupt list, or the default when none is saved or it is the earlier builds' default unchanged.
+    /// Migrated once (`migratedKey`), so choosing those three again later is kept.
     static func savedKinds(_ defaults: UserDefaults = ud) -> [String] {
-        guard let raw = defaults.stringArray(forKey: interruptKey) else { return defaultInterruptKinds }
-        let kinds = normalizeKinds(raw)
-        return Set(kinds) == legacyDefaultInterruptKinds && kinds.count == legacyDefaultInterruptKinds.count ? defaultInterruptKinds : kinds
+        if !defaults.bool(forKey: migratedKey) {
+            defaults.set(true, forKey: migratedKey)
+            if let raw = defaults.stringArray(forKey: interruptKey), Set(normalizeKinds(raw)) == legacyDefaultInterruptKinds {
+                defaults.removeObject(forKey: interruptKey)
+            }
+        }
+        return defaults.stringArray(forKey: interruptKey).map(normalizeKinds) ?? defaultInterruptKinds
     }
 
     static func load(from defaults: UserDefaults = ud) -> AwayHours {

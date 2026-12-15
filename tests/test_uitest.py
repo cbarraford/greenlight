@@ -2184,7 +2184,8 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
         for k in keys:
             line({"resolve": k, "why": "uitest done"})
         try:  # the resolves land before the clock moves on, so a ping left held by a failure isn't presented
-            ui1.wait_for("dashboard", f"!(ui.bell.asked || []).some(q => {json.dumps([k.lstrip('@') for k in keys])}.some(w => (q.ws || []).includes(w)))",
+            texts = ["away-one", "away-ci", "away-two", "away-three", "away-desk", "uitest nightly crashed"]  # no --ws: rows in the queue, not ui.bell.asked
+            ui1.wait_for("dashboard", f"(() => {{ const all = JSON.stringify(dqItems()); return !{json.dumps(texts)}.some(t => all.includes(t)) }})()",
                          timeout=20)
         except Exception as e:  # noqa: BLE001 - cleanup: never mask the failure that got us here
             print(f"warn: away-hours cleanup: {e}")

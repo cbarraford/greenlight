@@ -3423,22 +3423,27 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     var cal = Calendar(identifier: .gregorian)
     cal.timeZone = TimeZone(identifier: "UTC") ?? .current
     func at(_ h: Int, _ m: Int = 0) -> Date { cal.date(from: DateComponents(year: 2026, month: 12, day: 14, hour: h, minute: m)) ?? Date() }
-    let keys = [AwayHours.enabledKey, AwayHours.startKey, AwayHours.endKey, AwayHours.interruptKey]
+    let keys = [AwayHours.enabledKey, AwayHours.startKey, AwayHours.endKey, AwayHours.interruptKey, AwayHours.migratedKey]
     for k in keys { ud.removeObject(forKey: k) }
 
     // The window: defaults, end exclusive, wrapping past midnight, off and start == end never hold
     let def = AwayHours.load(from: ud)
     check("away: defaults are on, 03:00–08:00, only crashed automation interrupts (no release-branch notion for outages)",
           def == AwayHours(enabled: true, startMinutes: 180, endMinutes: 480, interruptKinds: ["automation-failed"]))
+    ud.removeObject(forKey: AwayHours.migratedKey)
     ud.set(["forge-outage", "automation-failed", "ci-outage"], forKey: AwayHours.interruptKey)
-    let legacy = AwayHours.load(from: ud).interruptKinds
+    let legacyKinds = AwayHours.load(from: ud).interruptKinds, legacyCleared = ud.stringArray(forKey: AwayHours.interruptKey) == nil
+    ud.set(["ci-outage", "forge-outage", "automation-failed"], forKey: AwayHours.interruptKey)  // chosen again after the migration
+    let chosen = AwayHours.load(from: ud).interruptKinds
+    ud.removeObject(forKey: AwayHours.migratedKey)
     ud.set(["ci-outage", "forge-outage", "automation-failed", "agent-stuck"], forKey: AwayHours.interruptKey)
     let custom = AwayHours.load(from: ud).interruptKinds
     ud.set([String](), forKey: AwayHours.interruptKey)
     let emptied = AwayHours.load(from: ud).interruptKinds
     ud.removeObject(forKey: AwayHours.interruptKey)
-    check("away: an earlier build's untouched default reads as the new one; a list you changed (or emptied) is kept",
-          legacy == ["automation-failed"] && custom == ["ci-outage", "forge-outage", "automation-failed", "agent-stuck"] && emptied == [])
+    check("away: an earlier build's untouched default becomes the new one, once; choosing those three again, any other list, or none is kept",
+          legacyKinds == ["automation-failed"] && legacyCleared && chosen == ["ci-outage", "forge-outage", "automation-failed"]
+          && custom == ["ci-outage", "forge-outage", "automation-failed", "agent-stuck"] && emptied == [])
     check("away: 03:00 holds, 07:59 holds, 02:59 and 08:00 don't",
           !def.isAway(at: at(2, 59), calendar: cal) && def.isAway(at: at(3), calendar: cal)
           && def.isAway(at: at(7, 59), calendar: cal) && !def.isAway(at: at(8), calendar: cal))
@@ -3484,6 +3489,9 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     c.awayStartMinutes = AwayHours.defaultStartMinutes
     c.awayInterruptKinds = ["agent-stuck", "Agent-Stuck", "ci-outage"]
     check("away: the always-interrupt list saves normalized", AwayHours.load(from: ud).interruptKinds == ["agent-stuck", "ci-outage"])
+    c.awayInterruptKinds = ["ci-outage", "forge-outage", "automation-failed"]  // all three switched on in Settings: kept, not migrated away
+    check("away: switching on both outages beside crashed automation makes all three interrupt",
+          c.awayHoursConfig.interrupts("ci-outage") && c.awayHoursConfig.interrupts("forge-outage") && c.awayInterruptKinds.count == 3)
     c.awayInterruptKinds = AwayHours.defaultInterruptKinds
 
     // A ping at 04:00 makes no banner, logs why: away, and waits in the queue; an always-interrupt kind still banners
@@ -3574,35 +3582,64 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     c.awayInterruptKinds = AwayHours.defaultInterruptKinds
 
     // An answer that didn't send (decisions.answer exit 255 → answerBack) keeps its hold: both held questions come back at 08:00;
-    // a retry that lands is never presented
+    // a retry that lands is never presented; one resolved while its answer was sending stays closed
     clock = at(4); c.lastBanner = nil
     c.ping(#"{"text": "ws-fail: keep them?\nOptions: Keep them | Drop", "key": "ws-fail", "ping_kind": "agent-stuck"}"#)
     c.ping(#"{"text": "ws-ctl: control?\nOptions: ok | no", "key": "ws-ctl", "ping_kind": "agent-stuck"}"#)
-    if let fq = c.waiting.first(where: { $0.key == "ws-fail" }) {
-        c.answer(fq, "Keep them", send: false)
+    let fq = c.waiting.first { $0.key == "ws-fail" }
+    check("away: the held question to answer was asked", fq?.awayHeldAt == at(4))
+    if let fq {
+        c.answer(fq, "Keep them", send: false)  // what deliver() records before decisions.answer; its exit 255 → answerBack
         let mid = c.questions.first { $0.id == fq.id }
         c.answerBack(fq, "Keep them", "failed", "the server didn't answer (exit 255)")
         let back = c.questions.first { $0.id == fq.id }
-        check("away: a failed answer reopens the held question with its hold (\(String(describing: back?.awayHeldAt)))",
-              mid?.answer == "Keep them" && back?.answer == nil && back?.awayHeldAt == at(4) && c.lastBanner == nil)
-        if let again = c.questions.first(where: { $0.id == fq.id }) {  // the retry fails too: still held
-            c.answer(again, "Keep them", send: false); c.answerBack(again, "Keep them", "failed", "exit 255")
-        }
-    } else { check("away: the held question to answer was asked", false) }
+        check("away: a failed answer reopens the held question with its hold",
+              mid?.answer == "Keep them" && mid?.awayHeldAt == nil && back?.answer == nil && back?.awayHeldAt == at(4) && c.lastBanner == nil)
+        let again = c.questions.first { $0.id == fq.id }
+        if let again { c.answer(again, "Keep them", send: false); c.answerBack(again, "Keep them", "failed", "exit 255") }  // the retry fails too
+        check("away: a failed retry keeps the hold too", again != nil && c.questions.first { $0.id == fq.id }?.awayHeldAt == at(4))
+    }
     clock = at(8)
     let both = c.flushAwayHeld()
     check("away: at 08:00 the twice-failed answer's question and its control come back together in one round-up: \(both)",
           both == 2 && (c.lastBanner?["text"] as? String)?.contains("ws-fail: keep them?") == true
           && (c.lastBanner?["text"] as? String)?.contains("ws-ctl: control?") == true)
+    for k in ["ws-fail", "ws-ctl"] { c.ping("{\"resolve\": \"\(k)\"}") }
     clock = at(4).addingTimeInterval(24 * 3600); c.lastBanner = nil
     c.ping(#"{"text": "ws-retry: retry lands?\nOptions: ok | no", "key": "ws-retry", "ping_kind": "agent-stuck"}"#)
-    if let zq = c.waiting.first(where: { $0.key == "ws-retry" }) {
-        c.answer(zq, "ok", send: false); c.answerBack(zq, "ok", "failed", "exit 255")
-        if let again = c.questions.first(where: { $0.id == zq.id }) { c.answer(again, "ok", send: false) }  // the retry lands
+    c.ping(#"{"text": "ws-gone: resolved meanwhile?\nOptions: ok | no", "key": "ws-gone", "ping_kind": "agent-stuck"}"#)
+    var retried = false, gone = false
+    if let rq = c.waiting.first(where: { $0.key == "ws-retry" }) {
+        c.answer(rq, "ok", send: false); c.answerBack(rq, "ok", "failed", "exit 255")
+        if let again = c.questions.first(where: { $0.id == rq.id && $0.answer == nil }) { c.answer(again, "ok", send: false); retried = true }  // the retry lands
     }
+    if let gq = c.waiting.first(where: { $0.key == "ws-gone" }) {
+        c.answer(gq, "ok", send: false)
+        c.ping(#"{"resolve": "ws-gone", "why": "merged"}"#)  // the resolve lands while the answer is still sending
+        c.answerBack(gq, "ok", "failed", "exit 255")
+        let after = c.questions.first { $0.id == gq.id }
+        gone = after?.answer == "(resolved: merged)" && after?.awayHeldAt == nil && !c.waiting.contains { $0.id == gq.id }
+    }
+    check("away: a failed answer to a question resolved meanwhile stays closed, with no hold", gone)
     clock = at(8).addingTimeInterval(24 * 3600)
-    check("away: a retry that lands is never presented when away hours end", c.flushAwayHeld() == 0 && c.lastBanner == nil)
-    for k in ["ws-fail", "ws-ctl", "ws-retry"] { c.ping("{\"resolve\": \"\(k)\"}") }
+    check("away: a retry that lands (and a question resolved while sending) is never presented when away hours end",
+          retried && c.flushAwayHeld() == 0 && c.lastBanner == nil)
+
+    // A held chat turn whose answer fails comes back with its own "Done:" banner, though a tick ran while it was sending
+    clock = at(4).addingTimeInterval(2 * 24 * 3600); c.lastBanner = nil
+    var failQ = Question(text: "Which one?", options: ["a", "b"], ping: false, kind: "chat"); failQ.host = host
+    c.questions.append(failQ)
+    c.notify(title: "Done: sort the list", body: "Sorted. Which one?", subtitle: "2s", questionID: failQ.id, freeform: true, pingKind: "chat")
+    let heldChat = c.questions.first { $0.id == failQ.id }
+    if let heldChat { c.answer(heldChat, "a", send: false) }
+    clock = at(4, 30).addingTimeInterval(2 * 24 * 3600)
+    _ = c.flushAwayHeld()  // a tick while the turn runs: the question isn't held then, so its banner copy goes
+    if let heldChat { c.answerBack(heldChat, "a", "failed", "the turn failed") }
+    clock = at(8).addingTimeInterval(2 * 24 * 3600)
+    check("away: a held chat turn whose answer failed comes back with its own body and reply",
+          heldChat?.awayHeldAt != nil && c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "Sorted. Which one?"
+          && c.lastBanner?["freeform"] as? Bool == true)
+    c.questions.removeAll { $0.id == failQ.id }
     clock = at(4)
 
     // A Mac asleep from before 08:00 into the next window still presents what the last window held
