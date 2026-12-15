@@ -1349,12 +1349,12 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     let savedAlways = ud.object(forKey: "alwaysInterrupt")
     let savedSettled = ud.object(forKey: "deskSettled"), savedSettledTs = ud.object(forKey: "deskSettledTs"), savedBaseTs = ud.object(forKey: "deskSettledBaseTs")
     let savedSlot = ud.object(forKey: "lastRoundSlot")
-    let savedPending = ud.object(forKey: "pendingRound"), savedRecorded = ud.object(forKey: "recordedRoundSlots")
+    let savedPending = ud.object(forKey: "pendingRound"), savedRecorded = ud.object(forKey: "recordedRoundSlots"), savedEmpty = ud.object(forKey: "deskEmptySlot")
     defer {
         func restore(_ key: String, _ val: Any?) { if let val { ud.set(val, forKey: key) } else { ud.removeObject(forKey: key) } }
         restore("quiet", savedQuiet); restore("bannerBudget", savedBudget); restore("roundTimes", savedRounds)
         restore("alwaysInterrupt", savedAlways); restore("deskSettled", savedSettled); restore("deskSettledTs", savedSettledTs); restore("deskSettledBaseTs", savedBaseTs); restore("lastRoundSlot", savedSlot)
-        restore("pendingRound", savedPending); restore("recordedRoundSlots", savedRecorded)
+        restore("pendingRound", savedPending); restore("recordedRoundSlots", savedRecorded); restore("deskEmptySlot", savedEmpty)
         c.resetBannerBudget()
         c.questions = []; c.pucks = []; c.pendingRound = nil
     }
@@ -1366,6 +1366,8 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     c.deskSettledSinceLastRound = 0
     c.lastRoundSlot = ""
     c.recordedRoundSlots = []
+    c.emptySlot = ""
+    c.deskReady = true  // the board and outboxes are in (App.deskInputsReady); the launch gate has its own checks below
     c.resetBannerBudget()
 
     // An invalid time in Settings keeps the saved schedule and says why, instead of silently turning rounds off (verify send-back)
@@ -1574,6 +1576,36 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     check("desk round: midnight-crossing catch-up fires 23:50 slot at 00:05",
           midnightRound?.slot == "2026-12-14 23:50" && midnightRound?.settled == 1)
 
+    // A launch: until the board and outboxes are in, a slot is neither announced short nor marked empty (verify send-back: three
+    // raised workspaces skipped on a catch-up, 10 of 12 announced); a host that never answers stops holding it after deskReadyWait
+    let pendingBefore = c.pendingRound, slotBefore = c.lastRoundSlot
+    c.roundTimes = ["08:30"]; c.lastRoundSlot = ""; c.emptySlot = ""; c.questions = []; c.pucks = []; c.deskSettledSinceLastRound = 0; c.lastBanner = nil
+    c.deskReady = false; c.deskSince = utc(2026, 12, 16, 8, 40)
+    let early = c.checkRound(now: utc(2026, 12, 16, 8, 41), calendar: cal)
+    let untouched = c.lastRoundSlot == "" && c.emptySlot == "" && c.lastBanner == nil
+    c.pucks = [["name": "cu-1", "state": "raised"], ["name": "cu-2", "state": "raised"], ["name": "cu-3", "state": "raised"]]
+    let stillWaiting = c.checkRound(now: utc(2026, 12, 16, 8, 42), calendar: cal)
+    c.deskReady = true
+    let caughtUp = c.checkRound(now: utc(2026, 12, 16, 8, 43), calendar: cal)
+    c.lastRoundSlot = ""; c.deskReady = false
+    let waitedOut = c.checkRound(now: utc(2026, 12, 16, 8, 43).addingTimeInterval(Core.deskReadyWait), calendar: cal)
+    check("desk round: a launch waits for the board before announcing or emptying a slot, then catches up with every workspace",
+          early == nil && untouched && stillWaiting == nil && caughtUp?.n == 3 && caughtUp?.slot == "2026-12-16 08:30"
+          && (c.lastBanner?["text"] as? String) == "Round: 3 decisions, 0 settled without you" && waitedOut?.n == 3)
+    c.deskReady = true
+    // An empty slot is remembered across a relaunch: a question asked after it waits for the next slot (verify send-back: 10:49)
+    c.roundTimes = ["10:49", "10:57"]; c.lastRoundSlot = ""; c.emptySlot = ""; c.questions = []; c.pucks = []; c.lastBanner = nil
+    let emptyChecked = c.checkRound(now: utc(2026, 12, 16, 10, 49), calendar: cal)
+    let relaunched = Core(session: -9020)
+    defer { try? FileManager.default.removeItem(at: relaunched.questionsURL); try? FileManager.default.removeItem(at: relaunched.transcriptFile) }
+    relaunched.deskReady = true
+    relaunched.ping(#"{"text": "late: plan?\nOptions: Open | Later", "key": "late", "ping_kind": "goal", "delivery": "desk", "ts": \#(utc(2026, 12, 16, 10, 49).timeIntervalSince1970 + 4)}"#)
+    let afterRelaunch = relaunched.checkRound(now: utc(2026, 12, 16, 10, 49).addingTimeInterval(8), calendar: cal)
+    let atNext = relaunched.checkRound(now: utc(2026, 12, 16, 10, 57), calendar: cal)
+    check("desk round: an empty slot stays empty after a relaunch for a newer question, which gets the next slot",
+          emptyChecked == nil && relaunched.emptySlot == "2026-12-16 10:49" && afterRelaunch == nil && atNext?.slot == "2026-12-16 10:57" && atNext?.n == 1)
+    c.pendingRound = pendingBefore; c.roundTimes = Core.defaultRoundTimes; c.lastRoundSlot = slotBefore; c.questions = []
+
     // 5. recordRound logs `round {n, settled, answered, secs}` and clears pendingRound
     let beforeRec = readDiagEvents().count
     c.recordRound(slot: "2026-12-14 12:30", n: 1, settled: 0, answered: 1, secs: 3)  // an older round finishing late
@@ -1743,6 +1775,31 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     check("core: Clear all dismisses each question on the host that asked it, one call per host: \(perHost.map { "\($0.0)×\($0.1.count)" })",
           perHost.count == 2 && Set(perHost.map(\.0)) == [hostNorm(host), hostNorm(qOther.host ?? "")]
           && perHost.allSatisfy { $0.1.count == 1 && $0.1[0]["reason"] as? String == "cleared" && $0.1[0]["key"] as? String == "@twin" })
+
+    // A quit while answers were on their way (verify send-back): at launch the asking host says which landed. Still open there:
+    // back in the inbox to answer again; answered or closed there, or never sent from here: left as they are
+    var cut = Question(text: "Review the finished build?", options: ["Review", "Later"], ping: true, key: "@build"); cut.host = host; cut.answer = "Review"; cut.delivering = true
+    var landed = Question(text: "Which style for this view?", options: ["A", "B"], ping: true, key: "@choose"); landed.host = host; landed.answer = "A"; landed.delivering = true
+    var plain = Question(text: "Keep the plain one?", options: ["Yes"], ping: true, key: "@plain"); plain.host = host; plain.answer = "(dismissed)"
+    let savedCut = (try? JSONEncoder().encode(cut)).flatMap { try? JSONDecoder().decode(Question.self, from: $0) }
+    mainC.questions = [cut, landed, plain]
+    let openRecs = #"[{"via": "ping", "key": "@build", "question": "Review the finished build?"}, {"via": "ping", "key": "@plain", "question": "Keep the plain one?"}]"#
+    let t0 = Date(), listFrom = sshLog.count
+    responder = { _, _, _ in ([], 255) }
+    mainC.reconcileDeliveries(now: t0)
+    let heldWhileDown = mainC.questions.filter { $0.delivering == true }.count == 2 && mainC.waiting.isEmpty
+    mainC.reconcileDeliveries(now: t0 + 30)
+    let askedOnce = sshLog[listFrom...].filter { $0.remote.contains("decisions.py list --open --json") }.count == 1
+    responder = { r, _, _ in r.contains("decisions.py list --open --json") ? ([openRecs], 0) : ([], 0) }
+    mainC.reconcileDeliveries(now: t0 + 61)
+    let lists = sshLog[listFrom...].filter { $0.remote.contains("decisions.py list --open --json") }
+    check("core: an answer a quit cut off comes back when its host still has it open; a landed one, or one a host can't confirm yet, stays",
+          savedCut?.delivering == true && heldWhileDown && askedOnce && lists.count == 2 && sameHost(lists[1].host, host)
+          && mainC.waiting.map(\.key) == ["@build"] && mainC.questions.allSatisfy { $0.delivering == nil }
+          && mainC.questions.first { $0.key == "@choose" }?.answer == "A" && mainC.questions.first { $0.key == "@plain" }?.answer == "(dismissed)")
+    mainC.reconcileDeliveries(now: t0 + 200)
+    check("core: a reconciled answer isn't asked about again", sshLog[listFrom...].filter { $0.remote.contains("decisions.py list") }.count == 2)
+    mainC.questions = []
 
     // 4. System One: load, set (swap fallback), key, test
     responder = { r, _, _ in

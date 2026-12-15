@@ -6627,7 +6627,8 @@ function dqCostBand(it){  // Desk round ranking: blocks a merge or an agent firs
   if (it.ws && ui.snap) {
     const p = arr(ui.snap.pucks).find(x => x.name === it.ws && (!it.path || x.path === it.path));
     if (p) {
-      if ((p.state === "raised" && (arr(p.moves).length || (p.mr && p.mr.iid))) || p.step === "merge" || p.steward_drift) return "merge";
+      const st = p.asked || p.answering ? p.was : p.state;  // a question lifts its workspace to "needs": the merge or sign-off it took the place of still waits behind it
+      if ((st === "raised" && (arr(p.moves).length || (p.mr && p.mr.iid))) || p.step === "merge" || p.steward_drift) return "merge";
       if (p.agent && p.agent.state === "waiting") return "agent";
     }
   }
@@ -6658,7 +6659,10 @@ function dqRoundView(){
   const batchSet = new Set(r.batch || []), seen = new Set();  // a twin of one shown rolls over
   const inBatch = ranked.filter(it => batchSet.has(it.key) && !seen.has(it.key) && seen.add(it.key));
   const rank = k => ui.dq.skip.indexOf(k);
-  const items = [...inBatch.filter(it => rank(it.key) < 0), ...inBatch.filter(it => rank(it.key) >= 0).sort((a, b) => rank(a.key) - rank(b.key))];
+  // an answer still on its way keeps its row, saying so: the round isn't complete until it lands, and a failed one comes back to retry
+  const sending = Object.values(r.sent || {}).filter(it => batchSet.has(it.key) && !seen.has(it.key) && Object.hasOwn(ui.dqSending, it.sig))
+    .map(it => ({...it, sending: true, actions: [], reply: null, note: `Sending “${short(it.said, 60)}”…`}));
+  const items = [...inBatch.filter(it => rank(it.key) < 0), ...inBatch.filter(it => rank(it.key) >= 0).sort((a, b) => rank(a.key) - rank(b.key)), ...sending];
   const rollover = ranked.length - inBatch.length;  // outside the batch, or a twin of one in it
   return {items, rollover};
 }
@@ -6682,7 +6686,7 @@ function dqCur(items){  // the selected item: its key, else the one now at its p
   return items[i];
 }
 // answeredKeys holds key + "\n" + sig: a drift that changes again after its answer is a second decision
-function dqAnswered(it){ if (ui.dq.round) ui.dq.round.answeredKeys.add(it.key + "\n" + it.sig) }
+function dqAnswered(it, said){ const r = ui.dq.round; if (!r) return; r.answeredKeys.add(it.key + "\n" + it.sig); if (it.key.startsWith("q:")) r.sent[it.key] = {...it, said: said ?? r.sent[it.key]?.said} }  // sent: a ping's row, shown as sending until it lands
 function dqUnanswer(key, r = ui.dq.round){ const last = r && [...r.answeredKeys].filter(k => k.startsWith(key + "\n")).pop(); if (last) r.answeredKeys.delete(last) }  // its latest action failed: an earlier one that went through stays
 /* a ping answered from the queue is on its way until Core.answer says where it went (mc.answerState): a round whose last answers
    are still sending is logged once they land, and one that failed comes back to retry, counted as no answer (verify send-back) */
@@ -6712,7 +6716,7 @@ function dqRoundSettle(){  // on every render: a populated round is logged once 
   const items = dqRoundView().items;
   if (r.logged) {
     if (!items.length) return;
-    Object.assign(r, {logged: false, settled: 0, answeredKeys: new Set(), shown: new Set(), startedAt: Date.now(), initialN: items.length});  // back after it was logged (a snooze restored or expired, a new drift): a new interval
+    Object.assign(r, {logged: false, settled: 0, answeredKeys: new Set(), shown: new Set(), sent: {}, startedAt: Date.now(), initialN: items.length});  // back after it was logged (a snooze restored or expired, a new drift): a new interval
   }
   if (items.length) r.endedAt = 0;  // one came back (a failed send): the round goes on
   for (const it of items) r.shown.add(it.key);  // n: every decision it showed (and below, each one answered again after a change), so one that came back still counts
@@ -6751,7 +6755,7 @@ function dqOpenRound(opts){
   ui.dq = {
     ...ui.dq, open: true, sel: null, idx: 0, armed: null, reply: false,
     ...(wasOpen ? {} : {back: document.activeElement, backName: (document.activeElement.matches(NAV) || document.activeElement === document.body) && ringNow()}),
-    round: {settled, slot, startedAt: Date.now(), limit, batch, initialN: batch ? batch.length : 0, answeredKeys: new Set(), shown: new Set(), logged: false},
+    round: {settled, slot, startedAt: Date.now(), limit, batch, initialN: batch ? batch.length : 0, answeredKeys: new Set(), shown: new Set(), sent: {}, logged: false},
   };
   render(); dqFocus();
 }
@@ -6793,7 +6797,7 @@ function dqPick(i){
   if (a.danger && !(armed && armed.key === it.key && armed.i === i)) {  // the first press only arms it
     clearTimeout(ui.dq.armT); ui.dq.armed = {key: it.key, i}; ui.dq.armT = setTimeout(dqDisarm, DQ_ARM); syncQueue(); dqFocus(); return;
   }
-  if (!a.keep || it.key.startsWith("a:")) dqAnswered(it);  // before run: a merge's act() renders, and an emptied round logs then (an approval stays until Chief's turn takes it, but it's answered)
+  if (!a.keep || it.key.startsWith("a:")) dqAnswered(it, a.label);  // before run: a merge's act() renders, and an emptied round logs then (an approval stays until Chief's turn takes it, but it's answered)
   if (a.run() === false) { dqUnanswer(it.key); dqDisarm(); return }  // refused (an agent's last answer is still sending): not answered, and it stays
   if (!a.keep) dqResolve(it); else dqDisarm();
 }
@@ -6802,7 +6806,7 @@ function dqSnoozeCur(){ const it = dqCur(dqItems()); if (!it) return; dqSnooze(i
 function dqBasement(){ const it = dqCur(dqItems()); if (!it || !it.path) return; dqClose()  // as the page's Basement button: its agent's session first
   const r = ui.snap?.pucks.find(p => p.path === it.path)?.resume; post({cmd: "basement", path: it.path, resume: r && typeof r === "object" ? r : {}}) }
 function dqReply(){ const it = dqCur(dqItems()); if (!it || !it.reply) return; ui.dq.reply = true; syncQueue(); const i = document.getElementById("dq-reply"); if (i) i.focus() }
-function dqSend(it, text){ if (!String(text).trim()) return; delete ui.dq.drafts[it.key]; dqAnswered(it);
+function dqSend(it, text){ if (!String(text).trim()) return; delete ui.dq.drafts[it.key]; dqAnswered(it, String(text).trim());
   if (it.reply(String(text).trim()) === false) { dqUnanswer(it.key); return }  // refused (its last answer is still sending): not answered, and it stays
   dqResolve(it) }
 const KBD = k => h("kbd", {class: "dqk"}, k);
@@ -6812,7 +6816,7 @@ function dqRow(it, on, inRound){
   const glyph = h("span", {class: "dqg", style: it.tone ? `color:${ink(it.tone)}` : null}, icon(it.glyph, 12, ""));
   const draftTag = draftAct && !on ? h("span", {class: "dqdraft", title: "Drafted answer (Enter to accept)"}, `↵ ${draftAct.label}`) : null;  // selected: its button and note say it
   const head = h("div", {class: "dqh"}, glyph, h("span", {class: "dqt", title: on ? null : it.title || null}, it.title || "(no text)"), draftTag, h("span", {class: "dqm"}, it.meta));
-  const attrs = {id: on ? "dq-active" : null, class: "dqrow" + (on ? " dqsel" : "") + (it.tone ? "" : " quiet"), role: "option", "aria-selected": String(on), tabindex: on ? "0" : "-1", "data-key": it.key,
+  const attrs = {id: on ? "dq-active" : null, class: "dqrow" + (on ? " dqsel" : "") + (it.tone && !it.sending ? "" : " quiet"), role: "option", "aria-busy": it.sending ? "true" : null, "aria-selected": String(on), tabindex: on ? "0" : "-1", "data-key": it.key,
     onclick: e => { if (on || e.target.closest("button,input,textarea")) return; ui.dq.sel = it.key; ui.dq.armed = null; ui.dq.reply = false; syncQueue(); dqFocus() }};
   if (!on) return h("div", attrs, head);
   const shown = it.actions.map((a, i) => i).filter(i => i < 9 || (inRound && i === draftIdx));  // a drafted tenth choice gets its button (↵, no number key)
@@ -6843,14 +6847,14 @@ function queueEl(){
     items = inRound ? rv.items : dqItems();
     cur = dqCur(items);
   }  // selected just now: its answers load (askState)
-  const rollover = inRound ? rv.rollover : 0;
+  const rollover = inRound ? rv.rollover : 0, sendN = items.filter(it => it.sending).length, dqN = items.length - sendN;
   const n = items.filter(it => it.tier !== "info").length, snzN = dqSnoozedCount();
   const skipped = it => ui.dq.skip.includes(it.key);  // skipped ones sit last, in their own group, so the list reads in j/k order
   const tiers = inRound ? DQ_ROUND_TIERS : DQ_TIERS;
   const groups = [...tiers, ["skip", "Skipped"]].map(([k, label]) => [k, label, items.filter(it => k === "skip" ? skipped(it) : (inRound ? dqCostBand(it) : it.tier) === k && !skipped(it))]).filter(g => g[2].length);
   const metaParts = inRound
     ? (items.length
-      ? [`${items.length} ${items.length === 1 ? "decision" : "decisions"}`, r.settled ? `${r.settled} settled without you` : null, rollover ? `${rollover} roll over` : null].filter(Boolean)
+      ? [dqN ? `${dqN} ${dqN === 1 ? "decision" : "decisions"}` : null, sendN ? `${sendN} sending` : null, r.settled ? `${r.settled} settled without you` : null, rollover ? `${rollover} roll over` : null].filter(Boolean)
       : [`${r.answeredKeys.size} answered`, r.settled ? `${r.settled} settled without you` : null, rollover ? `${rollover} rolled over` : null].filter(Boolean))
     : [n ? `${n} waiting on you` : items.length ? "Only updates" : "All clear"];
   const headMeta = metaParts.flatMap((t, i) => [i ? " · " : null, h("span", {class: "dqmp"}, t)]).filter(Boolean);
@@ -6859,11 +6863,15 @@ function queueEl(){
     : (snzN ? `Nothing needs you right now. ${snzN} snoozed item${snzN === 1 ? "" : "s"} will return in an hour.` : "Nothing needs you. Questions, approvals, drift pauses and merges land here as they come.");
   const body = items.length ? h("div", {class: "dqlist", role: "listbox", "aria-label": inRound ? "Desk round" : "Decisions", "aria-activedescendant": cur ? "dq-active" : null},
     groups.map(([k, label, its]) => h("section", {class: "dqgrp", "data-tier": k}, h("h3", {}, label, h("span", {class: "dqc"}, String(its.length))), its.map(it => dqRow(it, it === cur, inRound)))),
-    inRound && rollover ? h("div", {class: "dqroll", role: "status"}, `${rollover} more ${rollover === 1 ? "item rolls" : "items roll"} over to the next round.`) : null)
+    inRound && rollover ? h("div", {class: "dqroll", role: "status"}, `${rollover} more ${rollover === 1 ? "item rolls" : "items roll"} over to the next round.`,
+      !dqN ? [" ", h("button", {type: "button", class: "btn sm", onclick: () => { dqFinishRound(); dqOpenRound({settled: 0, slot: r.slot}) }}, `Start next ${Math.min(rollover, r.limit)}`)] : null) : null)  // only sends left: this round logs once they land
     : h("div", {class: "dqzero", role: "status"}, h("span", {style: `color:${ink("--green")};display:flex`}, icon("done-fill", 20, "")), h("b", {}, inRound ? "Round complete" : "Inbox zero"),
       h("p", {}, zeroCopy),
       inRound && rollover ? h("button", {type: "button", class: "btn sm", onclick: () => dqOpenRound({settled: 0, slot: r.slot})}, `Start next ${Math.min(rollover, r.limit)}`) : null,
       !inRound && snzN ? h("button", {type: "button", class: "btn sm", onclick: dqUnsnooze}, `Show ${snzN} snoozed`) : null);
+  // the footer says what Return and Esc do now: confirm and cancel an armed pick, else accept a draft only where there is one
+  const armedAct = cur && ui.dq.armed && ui.dq.armed.key === cur.key ? cur.actions[ui.dq.armed.i] : null;
+  const enterHint = armedAct ? h("span", {}, KBD("↵"), ` confirm ${short(armedAct.label, 40)}`) : inRound && cur && dqDraftIndex(cur) >= 0 ? h("span", {}, KBD("↵"), " accept draft") : null;
   const modeBtn = inRound
     ? h("button", {type: "button", class: "btn sm dqmode", onclick: dqExitRound}, "Show all")
     : (items.length || (ui.decisions && ui.decisions.round) ? h("button", {type: "button", class: "btn sm dqmode", onclick: () => dqOpenRound()}, "Start round") : null);
@@ -6872,8 +6880,8 @@ function queueEl(){
       h("div", {class: "dqhd"}, h("h2", {}, inRound ? "Desk round" : "Decision queue"), h("span", {class: "dqm"}, headMeta), modeBtn,
         h("button", {type: "button", class: "btn ico", "aria-label": "Close", title: "Close  Esc", onclick: dqClose}, icon("close", 14))),
       body,
-      h("div", {class: "dqft"}, items.length ? [inRound ? h("span", {}, KBD("↵"), " accept draft") : null, h("span", {}, KBD("J"), KBD("K"), " move"), h("span", {}, KBD("1–9"), " choose"), cur && cur.reply ? h("span", {}, KBD("R"), " reply") : null,
-        h("span", {}, KBD("S"), " skip"), h("span", {}, KBD("Z"), " snooze"), h("span", {}, KBD("B"), " Basement")] : null, h("span", {}, KBD("Esc"), " close"),
+      h("div", {class: "dqft"}, items.length ? [enterHint, h("span", {}, KBD("J"), KBD("K"), " move"), h("span", {}, KBD("1–9"), " choose"), cur && cur.reply ? h("span", {}, KBD("R"), " reply") : null,
+        h("span", {}, KBD("S"), " skip"), h("span", {}, KBD("Z"), " snooze"), h("span", {}, KBD("B"), " Basement")] : null, h("span", {}, KBD("Esc"), armedAct ? " cancel" : " close"),
         h("span", {class: "dqfl"},
           snzN ? h("button", {type: "button", class: "lnk", title: "Show snoozed items again", onclick: dqUnsnooze}, `${snzN} snoozed`) : null,
           h("button", {type: "button", class: "lnk", onclick: () => { dqClose(); post({cmd: "inbox"}) }}, "All questions…")))));

@@ -102,11 +102,18 @@ extension SettingsView {
     @ViewBuilder var autonomyPane: some View {
         note("Greenlight learns from past answers and asks when it’s unsure.")
         box("The Desk", aside: "Between rounds, desk pings collect quietly and ones that settle on their own are counted in the round banner. Past the daily budget, non-exempt banner pings wait for the next round.") {
-            row("Round times", c.roundTimesError ?? "Local 24-hour times (HH:MM, comma-separated). Empty turns off scheduled rounds.") {
-                TextField("08:30, 12:30, 16:30, 00:30", text: $c.roundTimesDraft)
-                    .textFieldStyle(DSField()).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).frame(width: 220)
-                    .accessibilityLabel("Round times")
-                    .onSubmit(c.commitRoundTimes)
+            row("Round times", "Local 24-hour times (HH:MM, comma-separated). Empty turns off scheduled rounds.") {
+                VStack(alignment: .leading, spacing: DS.Space.s4) {
+                    TextField("08:30, 12:30, 16:30, 00:30", text: $c.roundTimesDraft)
+                        .textFieldStyle(DSField(invalid: c.roundTimesError != nil)).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).frame(width: 220)
+                        .accessibilityLabel("Round times")
+                        .accessibilityValue(c.roundTimesError.map { "\(c.roundTimesDraft). Invalid: \($0)" } ?? c.roundTimesDraft)
+                        .onSubmit(c.commitRoundTimes)
+                    if let err = c.roundTimesError {  // §10.4 Invalid: a caption under the field in status.crashed.fg, the words carrying it
+                        Text(err).font(ds(DS.TypeRole.caption)).foregroundColor(Color(DS.Palette.statusCrashedFg, dark: isDark))
+                            .frame(width: 220, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
             row("Daily banner budget", "Banners allowed per day outside rounds before pings wait for the next round.") {
                 Picker("Daily banner budget", selection: $c.bannerBudget) {

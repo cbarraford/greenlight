@@ -968,7 +968,11 @@ final class Core: ObservableObject {
             let prefix = q.ping ? "(Replying to your question: " : "(Replying to your chat question #\(number)\(tag): "
             let msg = "\(prefix)\"\(q.text)\")\n\(text)", on = q.host ?? (q.ping ? host : nil)
             onAnswer(q, text, "sending", nil)
-            if q.ping && !selftest { return deliver(q, text, msg, on: on ?? host) }
+            if q.ping && !selftest {
+                for i in questions.indices where questions[i].id == q.id && questions[i].answer == text { questions[i].delivering = true }  // saved: a quit before it lands is checked at launch
+                deliveringNow.insert(q.id)
+                return deliver(q, text, msg, on: on ?? host)
+            }
             send(msg, shown: text, on: on, answering: Answering(q: q, text: text))
         }
         if !doSend && text == "(dismissed)" && !selftest { dismissOn([q]) }  // the ✕: autonomy.py's gate counts it against its kind
@@ -980,6 +984,8 @@ final class Core: ObservableObject {
         var out = ""
         _ = ssh("\(pyCmd(on: h))/decisions.py answer", on: h, stdin: msg, onLine: { out += $0 }, onExit: { [weak self] rc in
             guard let self else { return }
+            self.deliveringNow.remove(q.id)
+            for i in self.questions.indices where self.questions[i].id == q.id && self.questions[i].delivering != nil { self.questions[i].delivering = nil }  // it reported back
             let r = out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
             switch rc == 0 ? r["did"] as? String : nil {
             case "tick":
@@ -997,8 +1003,33 @@ final class Core: ObservableObject {
     }
     /// Not delivered: the question waits again, and the dashboard says why with Retry.
     func answerBack(_ q: Question, _ text: String, _ state: String, _ why: String) {
-        for i in questions.indices where questions[i].id == q.id && questions[i].answer == text { questions[i].answer = nil }
+        for i in questions.indices where questions[i].id == q.id && questions[i].answer == text { questions[i].answer = nil; questions[i].delivering = nil }
         onAnswer(q, text, state, why)
+    }
+    /// Answers in flight now (deliver's ssh running): any other saved as delivering was cut off by a quit or crash.
+    private var deliveringNow = Set<UUID>()
+    private var reconciling = Set<String>(), reconcileTried = [String: Date]()
+    /// An answer whose delivery never reported back (the app quit while decisions.py answer ran, or the link dropped as it closed):
+    /// the asking host says what became of it. Still open there: it didn't land, so the question waits here again. Answered or
+    /// closed there: it stays as it is. A host that can't say is asked again a minute later.
+    func reconcileDeliveries(now: Date = Date()) {
+        let stuck = questions.filter { $0.delivering == true && $0.answer != nil && !deliveringNow.contains($0.id) }
+        for (h, qs) in Dictionary(grouping: stuck, by: { $0.host ?? host }) {
+            guard !reconciling.contains(h), now.timeIntervalSince(reconcileTried[h] ?? .distantPast) >= 60 else { continue }
+            reconciling.insert(h); reconcileTried[h] = now
+            let ids = Set(qs.map(\.id))
+            var out = ""
+            _ = ssh("\(pyCmd(on: h))/decisions.py list --open --json", on: h, onLine: { out += $0 + "\n" }, onExit: { [weak self] rc in
+                guard let self else { return }
+                self.reconciling.remove(h)
+                guard rc == 0, let recs = out.data(using: .utf8).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }) else { return }
+                let open = Set(recs.filter { $0["via"] as? String == "ping" }.map { "\($0["key"] as? String ?? "")\n\($0["question"] as? String ?? "")" })
+                for i in self.questions.indices where ids.contains(self.questions[i].id) && self.questions[i].delivering == true && !self.deliveringNow.contains(self.questions[i].id) {
+                    self.questions[i].delivering = nil
+                    if open.contains("\(self.questions[i].key ?? "")\n\(self.questions[i].text)") { self.questions[i].answer = nil }  // never landed: back to answer
+                }
+            })
+        }
     }
     private func dismissal(_ q: Question, _ reason: String = "dismissed", ordinal: Bool = false) -> [String: Any] {
         let same = questions.filter { !$0.ping && ($0.answer == nil || $0.id == q.id) && $0.text == q.text && sameHost(askedOn($0), askedOn(q)) }
@@ -1826,6 +1857,7 @@ final class Core: ObservableObject {
     func ping(_ l: String, from h: String = host) {
         if l.hasPrefix("#start ") {
             setSeen(Int(l.dropFirst(7).trimmingCharacters(in: .whitespaces)) ?? 0, h)
+            if outboxStartedAt[hostNorm(h)] == nil { outboxStartedAt[hostNorm(h)] = Date() }
             if sameHost(h, host) { serverConnected = true; syncConnected() }
             return
         }
@@ -2078,8 +2110,21 @@ final class Core: ObservableObject {
         get { ud.stringArray(forKey: "recordedRoundSlots") ?? [] }
         set { ud.set(Array(newValue.suffix(8)), forKey: "recordedRoundSlots") }
     }
-    /// A slot that was empty when checked: it stays open in its window only for pings from before it, the outbox replaying after a launch or wake.
-    private var emptySlot = ""
+    /// A slot that was empty when checked: it stays open in its window only for pings from before it, the outbox replaying after a
+    /// launch or wake. Kept in `ud`, so a relaunch inside its window doesn't announce a question asked after it (verify send-back).
+    var emptySlot: String {
+        get { ud.string(forKey: "deskEmptySlot") ?? "" }
+        set { ud.set(newValue, forKey: "deskEmptySlot") }
+    }
+    /// The round's inputs are in: the board from every host it streams, and each outbox's backlog (App.deskInputsReady). Until
+    /// then a launch has no workspaces yet, so a slot is neither announced short nor marked empty (verify send-back: 10 of 12,
+    /// and a board-only catch-up skipped). A host that never answers stops holding it back after `deskReadyWait`.
+    var deskReady = false
+    var deskSince = Date()
+    static let deskReadyWait: TimeInterval = 180
+    /// When each host's outbox tail started (its `#start` line): the backlog it replays follows within a moment.
+    private(set) var outboxStartedAt = [String: Date]()
+    func outboxReplayed(_ h: String, now: Date = Date()) -> Bool { outboxStartedAt[hostNorm(h)].map { now.timeIntervalSince($0) >= 3 } ?? false }
     func roundBannerSettled(slot: String, settled: Int) -> Int { !slot.isEmpty && recordedRoundSlots.contains(slot) ? 0 : max(0, settled) }
 
     var alwaysInterruptSet: Set<String> {
@@ -2166,7 +2211,7 @@ final class Core: ObservableObject {
     @discardableResult
     func checkRound(now: Date = Date(), calendar: Calendar = .current) -> RoundState? {
         let slots = Self.parseRoundTimes(roundTimes)
-        guard !slots.isEmpty else { return nil }
+        guard !slots.isEmpty, deskReady || now.timeIntervalSince(deskSince) >= Self.deskReadyWait else { return nil }
         var due: (slotKey: String, date: Date)?
         for dayOffset in [-1, 0] {
             guard let baseDate = calendar.date(byAdding: .day, value: dayOffset, to: now) else { continue }

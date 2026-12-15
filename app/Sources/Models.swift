@@ -113,6 +113,7 @@ struct Question: Codable, Identifiable {
     var inQueue: Bool { deliveryPolicy != "board" }
     var kind: String? = nil  // ping kind token (outbox "ping_kind", or "check-in"/"watch"/"chat" for chat questions); optional so old questions.json decodes
     var openedAt: Date? = nil  // first time the user opened this ping (banner, glance, queue, inbox, board); optional so old questions.json decodes
+    var delivering: Bool? = nil  // a ping's answer sent to its host that hasn't reported back (Core.deliver); one left over at launch is checked there
 }
 func normalizeDelivery(_ raw: String?) -> String {
     switch raw {

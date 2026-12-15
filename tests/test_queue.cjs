@@ -971,7 +971,8 @@ test("Desk round: a failed send (first of three, on a workspace) comes back to r
   assert.equal((await sel(page)).key, "q:alpha");
   await page.keyboard.press("Enter");
   assert.deepEqual((await posts(page, "answerPing")).map(m => [m.id, m.text]), [["alpha", "Go alpha"]]);
-  assert.deepEqual((await rows(page)).map(r => r.key), ["q:beta", "q:control"], "on its way: out of the round");
+  assert.deepEqual((await rows(page)).map(r => r.key), ["q:beta", "q:control", "q:alpha"], "on its way: last, saying so, until it lands");
+  assert.equal(await page.getAttribute("#dq .dqrow[data-key='q:alpha']", "aria-busy"), "true");
   await page.evaluate(() => { window.mc.answerState({id: "alpha", ws: ["alpha-ws"], q: "alpha: go ahead?", text: "Go alpha", state: "sending"});
     window.mc.answerState({id: "alpha", ws: ["alpha-ws"], q: "alpha: go ahead?", text: "Go alpha", state: "failed", why: "host didn't answer (exit 255)"}) });
   assert.deepEqual((await rows(page)).map(r => r.key).sort(), ["q:alpha", "q:beta", "q:control"], "failed: back in the round, to retry");
@@ -1045,6 +1046,84 @@ test("Desk round: Start next works while the last answer of the batch is still s
   await page.evaluate(() => window.mc.answerState({id: "one", ws: [], q: "", text: "Go one", state: "sent"}));
   const done = (await posts(page, "roundDone")).map(d => [d.slot, d.n, d.settled, d.answered]);
   assert.deepEqual(done, [["batch", 1, 4, 0], ["batch", 1, 0, 1]], "the first log carries the slot's 4 settled (Core.recordRound counts only that one), the held one its answer");
+});
+
+test("Desk round: the last answer still sending keeps its row (not Round complete); it completes when it lands, a failure comes back, a retry counts once", async page => {
+  await page.evaluate(ps => {
+    localStorage.clear(); window.__ack = false;
+    window.mc.update({ts: 2400, scanned: 2400, pucks: []});
+    window.mc.decisions({busy: false, claude: true, approvals: [], pings: ps});
+    window.mc.round({settled: 0, slot: "pending"});
+  }, [fping("first", 1), fping("last", 2)]);
+  await page.waitForSelector("#dq[data-mode='round']");
+  await page.keyboard.press("Enter");
+  await page.evaluate(() => window.mc.answerState({id: "first", ws: [], q: "", text: "Go first", state: "sent"}));
+  await page.keyboard.press("Enter");  // the last one: on its way
+  await page.evaluate(() => window.mc.decisions({busy: false, claude: true, approvals: [], pings: []}));  // the app's list drops it while it sends
+  assert.equal(await page.$("#dq .dqzero"), null, "not Round complete while it sends");
+  assert.deepEqual((await rows(page)).map(r => r.key), ["q:last"]);
+  assert.match(await page.textContent("#dq .dqrow[data-key='q:last']"), /Sending “Go last”…/);
+  assert.match(await page.textContent("#dq .dqhd .dqm"), /1 sending/);
+  assert.doesNotMatch(await page.textContent("#dq .dqhd .dqm"), /answered/, "no answered count before it lands");
+  assert.doesNotMatch(await page.textContent("#dq .dqft"), /accept draft/, "nothing to accept on a sending row");
+  assert.deepEqual(await rounds(page), []);
+  await page.evaluate(() => window.mc.answerState({id: "last", ws: [], q: "", text: "Go last", state: "failed", why: "exit 255"}));
+  await page.evaluate(ps => window.mc.decisions({busy: false, claude: true, approvals: [], pings: ps}), [fping("last", 2)]);
+  assert.deepEqual((await rows(page)).map(r => r.key), ["q:last"], "failed: back to retry");
+  assert.equal(await page.getAttribute("#dq .dqrow[data-key='q:last']", "aria-busy"), null);
+  await page.keyboard.press("Enter");  // the retry
+  await page.evaluate(() => window.mc.decisions({busy: false, claude: true, approvals: [], pings: []}));
+  assert.deepEqual((await rows(page)).map(r => r.key), ["q:last"], "sending again");
+  await page.evaluate(() => window.mc.answerState({id: "last", ws: [], q: "", text: "Go last", state: "sent"}));
+  assert.match(await page.textContent("#dq .dqzero"), /Round complete/);
+  assert.match(await page.textContent("#dq .dqhd .dqm"), /2 answered/, "the retry counts once");
+  assert.deepEqual(await rounds(page), [["pending", 2, 2]]);
+});
+
+test("Desk round: a question that takes the place of a raised MR's sign-off keeps its merge rank; an unrelated goal workspace's stays behind", async page => {
+  const mk = (name, extra = {}) => ({name, path: "/w/" + name, project: "acme/widgets", goal: "Goal", state: "raised", why: "", progress: 0, steps: [], step_index: 0,
+    step: "design_review", owner: "me", hidden: false, action: "", changed: null, agent: {state: "idle", type: "claude", last: "", since: 1, task: "", tool: "", input: ""},
+    mr: null, branch: "b", puck: null, sig: name, built: true, ...extra});
+  const olds = Array.from({length: 9}, (_, i) => ({id: "old-" + i, text: `Choose color ${i + 1}?`, options: ["Yes", "No"], ts: i + 1, ws: [], ping: true, delivery: "desk", kind: "goal"}));
+  const linked = {id: "linked", text: "Does the new theme pass its design review?", options: ["Pass", "Fail"], ts: 500, ws: ["sync-worker"], ping: true, delivery: "desk", kind: "goal"};
+  const unrelated = {id: "loose", text: "Which goal next?", options: ["A", "B"], ts: 400, ws: ["goal-only"], ping: true, delivery: "desk", kind: "goal"};
+  await page.evaluate(([pk, ps, asked]) => {
+    localStorage.clear();
+    window.mc.update({ts: 2500, scanned: 2500, pucks: pk});
+    window.mc.bell(asked.length, false, asked);  // the bell lifts both workspaces to "needs": their raised rows give way to the questions
+    window.mc.decisions({busy: false, claude: true, approvals: [], pings: ps});
+    window.mc.round({settled: 0, slot: "rank"});
+  }, [[mk("sync-worker", {mr: {iid: 91, ref: "!91", state: "opened", title: "Sync worker batching", target_branch: "main", updated_ts: 600}}), mk("goal-only", {step: "goal"})],
+      [...olds, unrelated, linked], [linked, unrelated]]);
+  await page.waitForSelector("#dq[data-mode='round']");
+  const r = await rows(page);
+  assert.equal(r.length, 10);
+  assert.deepEqual(r[0], {key: "q:linked", tier: "merge", sel: true}, "the sign-off's question ranks first, in the first ten");
+  assert.equal(r.find(x => x.key === "m:sync-worker"), undefined, "its raised row gave way to the question");
+  assert.equal(r.find(x => x.key === "q:loose"), undefined, "the unrelated goal question ranks behind the older ones and rolls over");
+  assert.match(await page.textContent("#dq .dqroll"), /1 more item rolls over/);
+});
+
+test("Desk round footer: Return's action is shown only where it does something; an armed pick says confirm and cancel", async page => {
+  await page.evaluate(() => {
+    localStorage.clear();
+    window.mc.decisions({busy: false, claude: false, pings: [], approvals: [{id: "aaaaaaaa-2222-3333-4444-555555555555", ts: 1, calls: [{tool: "Bash", what: "make deploy"}]}]});
+    window.mc.round({settled: 0, slot: "foot"});
+  });
+  await page.waitForSelector("#dq[data-mode='round']");
+  await page.click("#dq .dqrow[data-key^='a:']");
+  assert.equal((await sel(page)).key.slice(0, 2), "a:", "the approval that needs a provider switch is selected");
+  assert.doesNotMatch(await page.textContent("#dq .dqft"), /accept draft/, "no draft: no Return hint");
+  await page.click("#dq .dqrow[data-key='m:land-ws']");
+  assert.match(await page.textContent("#dq .dqft"), /↵ accept draft/, "the merge has a draft");
+  await page.keyboard.press("Enter");  // arms it
+  assert.match(await page.textContent("#dq .dqft"), /↵ confirm Merge/);
+  assert.match(await page.textContent("#dq .dqft"), /Esc cancel/);
+  assert.doesNotMatch(await page.textContent("#dq .dqft"), /accept draft|Esc close/);
+  await page.keyboard.press("Escape");  // disarms, stays open
+  assert.ok(await page.$("#dq"));
+  assert.match(await page.textContent("#dq .dqft"), /↵ accept draft/);
+  assert.match(await page.textContent("#dq .dqft"), /Esc close/);
 });
 
 (async () => {
