@@ -3514,6 +3514,15 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
           n == 2 && (c.lastBanner?["openQueue"] as? Bool) == true && (c.lastBanner?["bannerID"] as? String)?.hasPrefix("away-summary:0:") == true
           && (c.lastBanner?["text"] as? String)?.contains("ws-b: review?") == true && c.waiting.filter { ["ws-b", "ws-c"].contains($0.key) }.count == 2)
 
+    // Two round-ups in one morning (two hosts caught up at different times) don't share an id, so neither replaces the other
+    let firstID = c.lastBanner?["bannerID"] as? String
+    clock = at(5)
+    c.ping(#"{"text": "ws-b2: second?\nOptions: ok | no", "key": "ws-b2", "ping_kind": "goal"}"#)
+    c.ping(#"{"text": "ws-c2: second?\nOptions: ok | no", "key": "ws-c2", "ping_kind": "goal"}"#)
+    clock = at(8, 5)
+    check("away: a second round-up the same morning has its own id",
+          c.flushAwayHeld() == 2 && (c.lastBanner?["bannerID"] as? String).map { $0 != firstID && $0.hasPrefix("away-summary:0:") } == true)
+
     // A terminal alert held overnight keeps its own banner and its pane, beside a question in the same flush
     clock = at(5); c.lastBanner = nil
     c.ping(#"{"text": "ws-t: beside?\nOptions: ok | no", "key": "ws-t", "ping_kind": "goal"}"#)
@@ -3590,14 +3599,31 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     Core.outboxGrace = 0
     clock = at(4)
     c.ping(#"{"text": "ws-x2: dropped?\nOptions: ok | no", "key": "ws-x2", "ping_kind": "goal"}"#)
-    clock = at(9); c.outboxExited(host)
+    clock = at(9); tnow += 400; c.outboxExited(host)  // launch and the last wake are long past: only the exit holds them
     check("away: a tail that exited holds its pings back until it starts again", c.flushAwayHeld() == 0)
     c.ping("#start 0")
     check("away: and its #start lets them go", c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-x2: dropped?")
+    clock = at(4)
+    c.ping(#"{"text": "ws-x3: unreachable?\nOptions: ok | no", "key": "ws-x3", "ping_kind": "goal"}"#)
+    clock = at(9); c.outboxExited(host); tnow += 200
+    c.outboxExited(host)  // a failed retry 200 s later: the wait still counts from the first exit
+    check("away: a host still down after retries holds its pings back until outboxGiveUp", c.flushAwayHeld() == 0)
+    tnow += 150
+    check("away: then shows them (5 min since it went down, not since the last retry)",
+          c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-x3: unreachable?")
+    c.ping("#start 0")
+    clock = at(4)
+    c.ping(#"{"text": "ws-x4: slept?\nOptions: ok | no", "key": "ws-x4", "ping_kind": "goal"}"#)
+    clock = at(9); c.outboxExited(host); tnow += 3600  // the tail died, then the Mac slept an hour
+    c.outboxWoke()
+    check("away: a tail that died before a sleep still holds its pings right after the wake", c.flushAwayHeld() == 0)
+    c.ping("#start 0")
+    check("away: until it starts again", c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-x4: slept?")
     let mac = isLocalHost(host) ? "other-host" : "local"
     var local = Question(text: "mac-ws: local?", options: ["ok"], ping: true, ts: at(4), key: "mac-ws", kind: "goal")
     var remote = Question(text: "srv-ws: server?", options: ["ok"], ping: true, ts: at(4), key: "srv-ws", kind: "goal")
     local.host = mac; local.awayHeldAt = at(4); remote.host = host; remote.awayHeldAt = at(4)
+    lone.outboxWoke()  // its launch, on the test clock
     lone.questions = [local, remote]
     check("away: held pings wait for their own outbox", lone.flushAwayHeld() == 0)
     lone.ping("#start 0", from: mac)
@@ -3623,7 +3649,8 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     check("away: a re-classified repeat keeps the one held question and takes the new kind, no banner",
           c.lastBanner == nil && c.waiting.filter { $0.key == "ws-k" }.map { "\($0.id == kq),\($0.kind ?? ""),\($0.awayHeldAt != nil)" } == ["true,trust-prompt,true"])
     c.awayInterruptKinds = AwayHours.defaultInterruptKinds + ["trust-prompt"]
-    check("away: its new kind interrupting lets it go", c.lastBanner?["text"] as? String == "ws-k: kind?")
+    check("away: its new kind interrupting lets it go, its banner saying the new kind",
+          c.lastBanner?["text"] as? String == "ws-k: kind?" && c.lastBanner?["pingKind"] as? String == "trust-prompt")
     c.awayInterruptKinds = AwayHours.defaultInterruptKinds
 
     // The cap of 50 counts held alerts only: 51 held questions don't push out the one alert

@@ -203,7 +203,7 @@ struct AwayHours: Equatable {
     /// True when an item held at `heldAt` should be presented at `now`: away hours are over (or off), its kind interrupts now,
     /// or the window it was held in has ended since (a Mac asleep from 07:30 to 04:30 the next day still presents it on waking).
     func isDue(heldAt: Date, pingKind: String, at now: Date, calendar: Calendar) -> Bool {
-        guard isAway(at: now, calendar: calendar), !interrupts(pingKind) else { return true }
+        guard shouldHold(pingKind: pingKind, at: now, calendar: calendar) else { return true }
         let e = Self.clampMinutes(endMinutes)
         guard let end = calendar.nextDate(after: heldAt, matching: DateComponents(hour: e / 60, minute: e % 60), matchingPolicy: .nextTime) else { return true }
         return end <= now

@@ -602,12 +602,19 @@ final class Core: ObservableObject {
     /// When each host's outbox tail last started (#start), by hostNorm: held pings from it wait `outboxGrace` after that, so a
     /// resolve sent while the Mac was off or asleep lands first. A wake restarts the wait. A host whose tail is down (or never
     /// started: one no longer configured) stops holding them back after `outboxGiveUp`.
-    private var outboxReady = [String: Date](), outboxDown = [String: Date]()
-    private let outboxSince = Core.outboxNow()  // launch: a host that never starts a tail is given up on outboxGiveUp after it
-    static var outboxGrace: TimeInterval = 30, outboxGiveUp: TimeInterval = 300
+    private var outboxReady = [String: Date](), outboxDown = [String: Date]()  // down: since the first exit, kept through failed retries
+    private var outboxSince = Core.outboxNow()  // launch (or the last wake): a host that never starts a tail is given up on after outboxGiveUp
+    static let defaultOutboxGrace: TimeInterval = 30
+    static var outboxGrace = defaultOutboxGrace, outboxGiveUp: TimeInterval = 300
     static var outboxNow: () -> Date = { Date() }  // tests move it
-    func outboxWoke() { for k in outboxReady.keys { outboxReady[k] = Self.outboxNow() } }  // a tail that didn't notice the sleep yet: wait again
-    func outboxExited(_ h: String) { outboxReady[hostNorm(h)] = nil; outboxDown[hostNorm(h)] = Self.outboxNow() }
+    /// A wake: every wait starts over, a tail that didn't notice the sleep yet and one that died before it alike.
+    func outboxWoke() {
+        let now = Self.outboxNow()
+        for k in outboxReady.keys { outboxReady[k] = now }
+        for k in outboxDown.keys { outboxDown[k] = now }
+        outboxSince = now
+    }
+    func outboxExited(_ h: String) { outboxReady[hostNorm(h)] = nil; outboxDown[hostNorm(h)] = outboxDown[hostNorm(h)] ?? Self.outboxNow() }
     private func outboxCaughtUp(_ h: String) -> Bool {
         let k = hostNorm(h), now = Self.outboxNow()
         if let r = outboxReady[k] { return now.timeIntervalSince(r) >= Self.outboxGrace }
@@ -1871,7 +1878,7 @@ final class Core: ObservableObject {
     func ping(_ l: String, from h: String = host) {
         if l.hasPrefix("#start ") {
             setSeen(Int(l.dropFirst(7).trimmingCharacters(in: .whitespaces)) ?? 0, h)
-            outboxReady[hostNorm(h)] = Self.outboxNow()
+            outboxReady[hostNorm(h)] = Self.outboxNow(); outboxDown[hostNorm(h)] = nil
             if sameHost(h, host) { serverConnected = true; syncConnected() }
             return
         }
@@ -1898,7 +1905,10 @@ final class Core: ObservableObject {
         let delivery = normalizeDelivery(j["delivery"] as? String)
         let auto = j["auto"] as? [String: Any], aid = auto?["id"] as? String, chose = auto?["choice"] as? String
         if aid == nil, let i = questions.firstIndex(where: { mine($0) && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key && $0.deliveryPolicy == delivery }) {
-            if questions[i].kind != pk { questions[i].kind = pk }  // re-classified: a held one is released by its new kind (flushAwayHeld)
+            if questions[i].kind != pk {  // re-classified: a held one is released by its new kind, its banner rebuilt with it (flushAwayHeld)
+                questions[i].kind = pk
+                heldBanners.removeAll { $0.questionID == questions[i].id }
+            }
             logNotify(pingKind: pk, shown: false, why: bannerSuppression(pk, delivery: delivery) ?? "replaced", reply: session == 0)  // a desk/board/quiet/away repeat never had a banner to replace
             return
         }
@@ -2050,7 +2060,7 @@ final class Core: ObservableObject {
 
     /// Presents what away hours held once each item is due (AwayHours.isDue): one question as the banner it would have been,
     /// several as one round-up (the main window's opens the Decision Queue), and the newest three other alerts as their own.
-    /// Held pings wait for the outbox to catch up after a restart, so one resolved meanwhile isn't shown. Returns how many it presented.
+    /// Held pings wait for their host's outbox to catch up (outboxCaughtUp), so one resolved meanwhile isn't shown. Returns how many it presented.
     @discardableResult
     func flushAwayHeld() -> Int {
         guard !heldBanners.isEmpty || questions.contains(where: { $0.awayHeldAt != nil }) else { return 0 }  // every tick: the cheap check first

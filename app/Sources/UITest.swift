@@ -750,7 +750,7 @@ final class UITestServer {
                 done(["ok": true, "info": app.greenlight.lastBanner ?? NSNull()])
             case "awayClock":  // [--hour H --minute M | --reset true] [--clearBanner true]: pin local clock for away-hours tests
                 if req["clearBanner"] as? Bool == true { app.greenlight.lastBanner = nil }
-                Core.outboxGrace = req["reset"] as? Bool == true ? 30 : 0  // pinned: what the tail read is caught up (a reconnect's wait is unit-tested)
+                Core.outboxGrace = req["reset"] as? Bool == true ? Core.defaultOutboxGrace : 0  // pinned: what the tail read is caught up (a reconnect's wait is unit-tested)
                 if req["reset"] as? Bool == true {
                     app.greenlight.awayClock = Core.defaultAwayClock
                     app.l1s.values.forEach { $0.c.awayClock = Core.defaultAwayClock }
