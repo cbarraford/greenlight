@@ -555,7 +555,7 @@ def test_set_written_bar_adds_replaces_and_removes_entries(autonomy_env):
 
 @pytest.mark.parametrize("args, why", [
     (("0.49",), "0.5 to 1.0"), (("1.01",), "0.5 to 1.0"), (("nan",), "0.5 to 1.0"), (("high",), "0.5 to 1.0"),
-    (("0.8", "--kinds", "no-such-kind"), "no-such-kind: unknown"), (("0.8", "--kinds", ""), "(none): unknown"),
+    (("0.8", "--kinds", "no-such-kind"), "no-such-kind: unknown"), (("0.8", "--kinds", ""), "name at least one kind"),
     (("0.8", "--kinds", "signoff"), "never answers"), (("0.8", "--kinds", "merge-held,agent-waiting"), "never answers"),
     (("0.8", "--kinds", "goal"), "never answers"),
     (("0.8", "--answers", "accept"), "only answers that send an agent"), (("0.8", "--answers", "tell,merge"), "only answers that send an agent"),
@@ -584,12 +584,14 @@ def test_bar_kinds_include_lifecycle_steps_and_leave_out_never_auto(autonomy_env
     assert _bar_set("0.8", "--kinds", "store_review")[1] == [{"kinds": ["store-review"], "min": 0.8}]
 
 
-def _fs_answered(kind, conf, took, repo="octo/app", first="tell", via="inbox"):
-    """A Full send question the writer recommended `first` for at `conf`, answered (took: its recommendation)."""
+def _fs_answered(kind, conf, took, repo="octo/app", first="tell", via="inbox", led=True):
+    """A Full send question the writer recommended `first` for at `conf`, answered (took: its recommendation). led: its own pick
+    led the answers, so the record has `sure` (asks.compose)."""
     with decisions.book() as recs:
         r = decisions.record(f"{kind}: what now?", "ping", kind=kind) | {"repo": repo}
         r["id"] += f"-{len(recs)}"
-        r |= {"acts": [{"id": first, "label": "Do it"}, {"id": "leave", "label": "Leave it"}], "shown": ["Do it", "Leave it"], "confidence": conf}
+        r |= {"acts": [{"id": first, "label": "Do it"}, {"id": "leave", "label": "Leave it"}], "shown": ["Do it", "Leave it"], "confidence": conf,
+              "sure": conf if led else None}
         r |= {"answer": "Do it" if took else "Leave it", "answered": int(time.time()), "answer_via": via, "picked": 0 if took else 1}
         recs.append(r)
 
@@ -602,32 +604,104 @@ def test_settings_report_carries_entries_their_evidence_and_bands(autonomy_env):
     _fs_answered("agent-waiting", 0.8, True, via="auto")             # given for you: not your answer
     _fs_answered("agent-waiting", 0.8, True, first="accept")         # a recommendation no bar covers
     _fs_answered("agent-waiting", True, True)                        # a hand-edited confidence
+    _fs_answered("agent-waiting", 0.8, True, led=False)              # its own pick was filtered out: no `sure`
+    _fs_answered("agent-stuck", 0.95, True, repo="octo/other")       # matched by no bar: the default's
     _bar_set("0.7", "--repo", "octo/app", "--kinds", "agent-waiting")
     _bar_set("1.0", "--kinds", "review-verdict")
     r = json.loads(_cli("settings", "--json").stdout)
     assert r["bar_default"] == 0.9 and r["bar_repos"] == ["octo/app", "octo/other"]
     app_bar, rv_bar = r["written_bar"]
-    # its evidence: your answers in its scope between its min and the default
+    # its evidence: the answers it's the first match for, between its min and the default
     assert app_bar["min"] == 0.7 and app_bar["evidence"] == {"lo": 0.7, "hi": 0.9, "n": 4, "took": 3}
     # a stricter bar shows what it takes back: the default up to its min
     assert rv_bar["evidence"] == {"lo": 0.9, "hi": 1.0, "n": 0, "took": 0}
-    assert r["bar_default_evidence"] == {"lo": 0.9, "hi": 1.0, "n": 2, "took": 2}
+    # the default's: only the answers no bar matches (octo/app's 0.95 and 1.0 are its bar's, not the default's)
+    assert r["bar_default_evidence"] == {"lo": 0.9, "hi": 1.0, "n": 1, "took": 1}
     bands = {(b["lo"], b["hi"]): (b["n"], b["took"]) for b in r["bar_bands"]["agent-waiting"]}
     assert bands == {(0.0, 0.5): (0, 0), (0.5, 0.7): (1, 0), (0.7, 0.8): (2, 2), (0.8, 0.9): (3, 2), (0.9, 1.0): (2, 2)}
     assert [(b["n"], b["took"]) for b in r["bar_bands"]["review-verdict"]][3] == (1, 0)
+    # an all-scope bar takes every acting answer: nothing is left for the default
+    _bar_set("0.8")
+    assert json.loads(_cli("settings", "--json").stdout)["bar_default_evidence"]["n"] == 0
     assert "signoff" not in r["bar_kinds"] and "agent-waiting" in r["bar_kinds"]
+
+
+@pytest.mark.parametrize("args", [
+    ("0.5", "--kind", "agent-waiting"),         # propose/gate's flag, not set's: it would have been a bar for everything
+    ("off", "--repo=octo/app"),                 # not --repo: it would have removed the all-scope bar
+    ("0.5", "--repos", "octo/app"), ("0.5", "octo/app"),
+])
+def test_set_written_bar_refuses_options_it_does_not_take(autonomy_env, args):
+    _bar_set("0.9")
+    rc, err = _bar_set(*args)
+    assert rc != 0 and "not an option of set" in err, err
+    assert autonomy.settings()["written_bar"] == [{"min": 0.9}]
+
+
+def test_every_acting_answer_named_is_any_answer(autonomy_env):
+    """--answers tell,fix,verify is every answer a bar covers: the same scope as none, so a repo's bar added later goes first (#682 review)."""
+    import asks
+    assert _bar_set("0.7", "--answers", "verify,tell,fix")[1] == [{"min": 0.7}]
+    autonomy.save_settings(autonomy.settings() | {"written_bar": [{"answers": ["tell", "fix", "verify"], "min": 0.7}]})  # by hand
+    rc, bars = _bar_set("1.0", "--repo", "octo/app")
+    assert rc == 0 and bars[0] == {"repo": "octo/app", "min": 1.0}, bars
+    assert asks.bar({"project": "octo/app"}, "agent-waiting", "tell") == float("inf")
+    assert _bar_set("off")[1] == [{"repo": "octo/app", "min": 1.0}]  # the hand-written one is that scope too
+
+
+def test_a_bar_for_a_stage_since_removed_can_still_be_removed(autonomy_env):
+    lc = autonomy_env / "lifecycles"
+    lc.mkdir()
+    (lc / "mine.md").write_text("# mine\n\n  1. `QA_review` — The build was reviewed.\n\n## Rules\n\n1. `not_a_stage` — an example.\n")
+    assert "qa-review" in autonomy.bar_kinds() and "not-a-stage" not in autonomy.bar_kinds()  # greenlight's own lifecycle reader
+    assert _bar_set("0.8", "--kinds", "QA_review")[0] == 0
+    (lc / "mine.md").unlink()
+    assert _bar_set("0.8", "--kinds", "qa-review")[0] != 0  # not addable any more
+    assert _bar_set("off", "--kinds", "qa-review") == (0, [])
+
+
+def test_set_written_bar_keeps_the_rest_of_autonomy_json(autonomy_env):
+    f = autonomy_env / "autonomy.json"
+    f.write_text(json.dumps({"gate": 0.6, "auto": ["keep-draft"], "mine": {"x": 1}}))
+    assert _bar_set("0.8")[0] == 0
+    assert json.loads(f.read_text()) == {"gate": 0.6, "auto": ["keep-draft"], "mine": {"x": 1}, "written_bar": [{"min": 0.8}]}
+    for bad in ('{"gate": 0.6,}', '{"written_bar": {"min": 0.7}}', "[]"):  # half an edit, or not what it should be: refused, left alone
+        f.write_text(bad)
+        rc, err = _bar_set("0.8")
+        assert rc != 0 and "fix it by hand first" in err and f.read_text() == bad, err
+    f.unlink()
+    assert _bar_set("0.755")[0] != 0  # two decimals at most: a picker shows them all
+
+
+def test_duplicate_scopes_count_once_and_go_together(autonomy_env):
+    """Hand-made duplicates of a scope: asks.bar reads the first, so the report lists it alone; setting or removing the scope takes
+    them all, so the shadowed 0.7 never takes over from the 0.95 (#682 review)."""
+    import asks
+    dup = [{"repo": "octo/app", "min": 0.95}, {"min": 0.8}, {"repo": "octo/app", "min": 0.7}]
+    autonomy.save_settings(autonomy.settings() | {"written_bar": dup})
+    r = autonomy.written_bar_report()
+    assert [(b.get("repo"), b["min"]) for b in r["written_bar"]] == [("octo/app", 0.95), (None, 0.8)] and r["bar_ignored"] == 1
+    assert _bar_set("off", "--repo", "octo/app")[1] == [{"min": 0.8}]
+    assert asks.bar({"project": "octo/app"}, "agent-waiting", "tell") == 0.8
+    autonomy.save_settings(autonomy.settings() | {"written_bar": dup})
+    assert _bar_set("0.9", "--repo", "octo/app")[1] == [{"repo": "octo/app", "min": 0.9}, {"min": 0.8}]
 
 
 def test_set_written_bar_leaves_entries_asks_ignores_alone(autonomy_env):
     """A hand-edited entry asks.bar can't honour (a typo'd key, a bad min, a string for kinds) isn't an all-scope entry to the setter:
     it's never replaced, removed or used to place a new one, it stays in the file as written, and the report counts it apart."""
-    junk = [{"repos": "octo/app", "min": 0.6}, {"min": True}, {"kinds": "agent-waiting", "min": 0.7}, "not an entry"]
+    junk = [{"repos": "octo/app", "min": 0.6}, {"min": True}, {"kinds": "agent-waiting", "min": 0.7}, "not an entry",
+            {"answers": [{}], "min": 0.7}, {"kinds": [["agent-waiting"]], "min": 0.7}, {"kinds": [3], "min": 0.7}, {"answers": ["accept"], "min": 0.7}]
     autonomy.save_settings(autonomy.settings() | {"written_bar": junk})
     rc, bars = _bar_set("0.8")
     assert rc == 0 and bars == [*junk, {"min": 0.8}], bars
-    assert _bar_set("off")[1] == junk
+    assert _bar_set("0.75", "--kinds", "agent-waiting")[1] == [*junk, {"kinds": ["agent-waiting"], "min": 0.75}, {"min": 0.8}]  # none replaced
+    assert _bar_set("off", "--kinds", "agent-waiting")[0] == 0 and _bar_set("off")[1] == junk
     assert _bar_set("off")[0] != 0  # nothing of that scope is left: the junk doesn't count as one
-    r = json.loads(_cli("settings", "--json").stdout)
-    assert r["written_bar"] == [] and r["bar_ignored"] == 4
+    r = json.loads(_cli("settings", "--json").stdout)  # the report survives every one of them, and lists strings only (Swift's [String])
+    assert r["written_bar"] == [] and r["bar_ignored"] == len(junk)
+    autonomy.save_settings(autonomy.settings() | {"written_bar": [{"kinds": ["agent_waiting", 3], "answers": ["tell", {}], "min": 0.7}]})
+    assert autonomy.written_bar_report()["written_bar"][0] | {"evidence": None} == \
+        {"kinds": ["agent-waiting"], "answers": ["tell"], "min": 0.7, "evidence": None}  # as asks.bar reads it
     import asks
-    assert asks.bar({"project": "octo/app"}, "agent-waiting", "tell") == asks.SURE
+    assert asks.bar({"project": "octo/app"}, "agent-waiting", "tell") == 0.7  # ...and honours it: listed means live

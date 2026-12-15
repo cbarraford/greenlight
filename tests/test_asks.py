@@ -589,7 +589,8 @@ def test_a_written_bar_lowers_sure_for_its_scope_alone(member, conf, bar, kind, 
     text = "footer: stuck\nOptions: dispatch again | leave it" if kind == "agent-stuck" else "footer: waiting on you"
     _ask(r, text, kind=kind)
     rec = decisions.load()[-1]
-    assert rec["confidence"] == conf and (rec["answer_via"] == "auto") is given, rec
+    # sure: the writer's own pick led (an accept isn't one of this question's actions, so _parse drops it and nothing leads)
+    assert rec["confidence"] == conf and rec["sure"] == (None if first["id"] == "accept" else conf) and (rec["answer_via"] == "auto") is given, rec
     audit = [a for a in autonomy.audit_log() if a.get("act") == "auto"]
     assert [a["prob"] for a in audit] == ([conf] if given else [])
 
@@ -687,6 +688,11 @@ def test_a_filtered_first_choice_lends_its_confidence_to_no_other_answer(member,
     assert rec["confidence"] == 0.72 and rec["answer_via"] is None and rec["answer"] is None, rec  # kept for calibration, not acted on
     assert "Wait before editing." not in rec["question"]  # its because was about the dropped answer
     assert not [a for a in autonomy.audit_log() if a.get("act") == "auto"]
+    # Settings' evidence credits the writer's confidence to no answer it didn't lead with (#682): you taking "Pin the footer" isn't agreement
+    assert rec["sure"] is None, rec
+    with decisions.book() as recs:
+        decisions.settle(next(d for d in recs if d["id"] == rec["id"]), "Pin the footer", "inbox")
+    assert decisions.load()[-1]["picked"] == 0 and autonomy.written_bar_report()["bar_bands"] == {}
 
 
 def test_a_kept_first_choice_still_meets_its_bar(member):

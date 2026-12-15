@@ -1204,13 +1204,14 @@ func runInboxUnitTests(_ c: Core, check: (String, Bool) -> Void) {
           && FullSendBar.evidence(first?.evidence) == "At 0.7–0.9 you took its pick 54 of 58 times."
           && FullSendBar.evidence(bars?.barDefaultEvidence) == "At 0.9 and up you took its pick 1 of 1 time."
           && FullSendBar.evidence(second?.evidence) == "No answers of yours at 0.85–0.9 yet."
-          && FullSendBar.title(0.9) == "Strict (0.9)" && FullSendBar.title(1.0) == "Ask me always (1.0)" && FullSendBar.title(0.85) == "Custom (0.85)")
+          && FullSendBar.title(0.9) == "Strict (0.9)" && FullSendBar.title(1.0) == "Ask me always (1.0)" && FullSendBar.title(0.85) == "Custom (0.85)"
+          && FullSendBar.title(0.9995) == "Custom (0.9995)" && FullSendBar.title(0.8995) == "Custom (0.8995)")
     check("full send bar: set and remove send the entry's exact scope to autonomy.py",
           first.map { FullSendBar.args($0, "0.8") } == ["--written-bar", "0.8", "--repo", "acme/web", "--kinds", "agent-waiting,ci-green"]
           && second.map { FullSendBar.args($0, "off") } == ["--written-bar", "off"])
     let help = FullSendBar.help(host: "devbox").map(\.text).joined(separator: " ") + " " + FullSendBar.command
     check("full send bar: the (?) names what the bar is and everything it never covers, the once-per-step rule, the log's Undo and where it's set",
-          ["How sure", "sign-offs", "held merges", "goals", "accepting a failed check", "overriding a block", "discarding work", "destructive commands",
+          ["How sure", "sends an agent", "own options keep the default", "sign-offs", "held merges", "goals", "accepting a failed check", "overriding a block", "discarding work", "destructive commands",
            "once per commit and step", "Full send log", "Undo", "autonomy.json on devbox", "autonomy.py set --written-bar"].allSatisfy(help.contains))
     check("full send bar: Settings search for full send finds Autonomy", SettingsView.matches(SettingsView.gl, query: "full send answers").contains { $0.0 == "Autonomy" })
 

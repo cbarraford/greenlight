@@ -2245,7 +2245,7 @@ with decisions.book() as recs:
                                             ("agent-waiting", 0.86, True), ("review-verdict", 0.8, True), ("agent-waiting", 0.95, True)]):
         r = decisions.record(f"uitest-bar {i}: what now?", "ping", kind=kind) | {"repo": "acme/web"}
         r["id"] += f"-bar-{i}"
-        r |= {"acts": [{"id": "tell", "label": "Do it"}, {"id": "leave", "label": "Leave it"}], "shown": ["Do it", "Leave it"], "confidence": conf,
+        r |= {"acts": [{"id": "tell", "label": "Do it"}, {"id": "leave", "label": "Leave it"}], "shown": ["Do it", "Leave it"], "confidence": conf, "sure": conf,
               "answer": "Do it" if took else "Leave it", "answered": int(time.time()), "answer_via": "inbox", "picked": 0 if took else 1}
         recs.append(r)"""
 

@@ -9,7 +9,8 @@ enum FullSendBar {
 
     /// The (?) popover, one paragraph each: what the bar is, what it never covers, how often, the log, and where it's set.
     static func help(host: String) -> [(title: String, text: String)] {
-        [("What the bar is", "How sure the question's writer must be before Full send answers for you. Below the bar, it asks you."),
+        [("What the bar is", "How sure the question's writer must be before Full send gives an answer that sends an agent (tell it, fix, "
+          + "verify) for you. Below the bar, it asks you. A question's own options keep the default, 0.9."),
          ("Never covered", "At any setting: sign-offs, held merges, goals, accepting a failed check, overriding a block, discarding work, "
           + "and answers that run destructive commands. Those always come to you."),
          ("How often", "It answers at most once per commit and step; the next question is yours."),
@@ -19,15 +20,15 @@ enum FullSendBar {
     }
     static let command = "autonomy.py set --written-bar …"
 
-    /// 0.7, 0.75, 1.0: two places at most, one at least.
+    /// 0.7, 0.75, 1.0, and a hand-set 0.9995 as it is (never rounded onto a choice it isn't): one place at least, four at most.
     static func num(_ x: Double) -> String {
-        var t = String(format: "%.2f", x)
-        if t.hasSuffix("0") { t.removeLast() }
+        var t = String(format: "%.4f", x)
+        while t.hasSuffix("0") && !t.hasSuffix(".0") { t.removeLast() }
         return t
     }
 
     /// The picker's title for a bar; a hand-set value between the choices keeps its number.
-    static func title(_ m: Double) -> String { choices.first { abs($0.min - m) < 0.001 }.map { "\($0.title) (\(num(m)))" } ?? "Custom (\(num(m)))" }
+    static func title(_ m: Double) -> String { choices.first { $0.min == m }.map { "\($0.title) (\(num(m)))" } ?? "Custom (\(num(m)))" }
 
     /// A kind as people say it: the Autonomy and delivery titles, else its words ("ci-green" → "CI green").
     static func kindTitle(_ k: String) -> String {
@@ -66,7 +67,7 @@ extension SettingsView {
                     Text("Full send answers").font(ds(DS.TypeRole.strong)).foregroundColor(fg).accessibilityAddTraits(.isHeader)
                     barHelpButton
                 }
-                note("Full send answers for you when its writer is at least this sure. Below the bar, it asks you.").frame(maxWidth: 420, alignment: .leading)
+                note("Full send answers for you when its writer is at least this sure of an answer that sends an agent. Below the bar, it asks you.").frame(maxWidth: 420, alignment: .leading)
             }
             box {
                 ForEach(bars) { b in
@@ -114,8 +115,8 @@ extension SettingsView {
 
     /// The bar's pop-up: the four choices, and a hand-set value as its own item so the picker never shows blank.
     func barPicker(_ label: String, _ current: Double, _ set: @escaping (Double) -> Void) -> some View {
-        let custom = FullSendBar.choices.contains { abs($0.min - current) < 0.001 } ? nil : current
-        return Picker("Bar for \(label)", selection: Binding(get: { current }, set: { if abs($0 - current) > 0.001 { set($0) } })) {
+        let custom = FullSendBar.choices.contains { $0.min == current } ? nil : current  // exact: 0.9995 is its own item, not Ask me always
+        return Picker("Bar for \(label)", selection: Binding(get: { current }, set: { if $0 != current { set($0) } })) {
             ForEach(FullSendBar.choices, id: \.min) { Text(FullSendBar.title($0.min)).tag($0.min) }
             if let custom { Text(FullSendBar.title(custom)).tag(custom) }
         }.labelsHidden().fixedSize()
