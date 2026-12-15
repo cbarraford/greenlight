@@ -600,12 +600,12 @@ final class Core: ObservableObject {
     var awayHoursConfig: AwayHours { AwayHours.load(from: ud) }
     private var heldBanners: [HeldBanner] = []
     /// Held pings wait for their host's outbox to catch up, so a resolve sent while the Mac was off or asleep lands first: by
-    /// hostNorm, `outboxGrace` after its tail's #start (a wake makes them wait again: outboxWoke), or, while it's down or never
+    /// hostNorm, `outboxGrace` after its tail's #start or the last wake, whichever is later, or, while it's down or never
     /// started (a host no longer configured), `outboxGiveUp` after it went down or launch.
-    private var outboxReady = [String: Date]()  // when the wait ends' clock started: its #start, or the last wake while it's up
-    private var outboxStarted = [String: Date]()  // its last real #start: whether an exit ended a session (outboxExited)
-    private var outboxDown = [String: Date]()  // since it last went down, kept through failed retries; ignored while it's up
-    private var outboxSince = Core.outboxNow()  // launch, moved by a wake to at most one grace before the give-up
+    private var outboxStarted = [String: Date]()  // its tail's #start, while it runs
+    private var outboxDown = [String: Date]()  // since it last went down, kept through failed retries; ignored while it runs
+    private var outboxWokeAt: Date?
+    private var outboxSince = Core.outboxNow()  // launch; a wake moves it so the give-up comes at least one grace after the wake
     static let defaultOutboxGrace: TimeInterval = 30
     static var outboxGrace = defaultOutboxGrace, outboxGiveUp: TimeInterval = 300
     static var outboxNow: () -> Date = { Date() }  // tests move it
@@ -613,7 +613,7 @@ final class Core: ObservableObject {
     /// least that long too, to reconnect and bring the sleep's resolves, but no more: frequent wakes never hold its pings for good.
     func outboxWoke() {
         let now = Self.outboxNow(), cutoff = now.addingTimeInterval(Self.outboxGrace - Self.outboxGiveUp)
-        for k in outboxReady.keys { outboxReady[k] = now }
+        outboxWokeAt = now
         for (k, t) in outboxDown { outboxDown[k] = max(t, cutoff) }
         outboxSince = max(outboxSince, cutoff)
     }
@@ -622,12 +622,12 @@ final class Core: ObservableObject {
     func outboxExited(_ h: String) {
         let k = hostNorm(h), now = Self.outboxNow()
         let wasUp = outboxStarted[k].map { now.timeIntervalSince($0) >= Self.outboxGrace } ?? false
-        outboxReady[k] = nil; outboxStarted[k] = nil
+        outboxStarted[k] = nil
         if wasUp || outboxDown[k] == nil { outboxDown[k] = now }
     }
     private func outboxCaughtUp(_ h: String) -> Bool {
         let k = hostNorm(h), now = Self.outboxNow()
-        if let r = outboxReady[k] { return now.timeIntervalSince(r) >= Self.outboxGrace }
+        if let r = outboxStarted[k] { return now.timeIntervalSince(max(r, outboxWokeAt ?? r)) >= Self.outboxGrace }
         return now.timeIntervalSince(outboxDown[k] ?? outboxSince) >= Self.outboxGiveUp
     }
     @Published var menuClick = ud.string(forKey: "menuClick") ?? "glance" { didSet { ud.set(menuClick, forKey: "menuClick") } }  // menuClickTarget: glance | window
@@ -1888,7 +1888,7 @@ final class Core: ObservableObject {
     func ping(_ l: String, from h: String = host) {
         if l.hasPrefix("#start ") {
             setSeen(Int(l.dropFirst(7).trimmingCharacters(in: .whitespaces)) ?? 0, h)
-            outboxReady[hostNorm(h)] = Self.outboxNow(); outboxStarted[hostNorm(h)] = Self.outboxNow()
+            outboxStarted[hostNorm(h)] = Self.outboxNow()
             if sameHost(h, host) { serverConnected = true; syncConnected() }
             return
         }

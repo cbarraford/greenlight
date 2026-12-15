@@ -3657,8 +3657,9 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     check("away: a host whose tail never starts (unreachable, or not configured any more) stops holding them back after outboxGiveUp",
           lone.flushAwayHeld() == 1 && lone.lastBanner?["text"] as? String == "srv-ws: server?")
 
-    // A tail up for hours that dies just after a wake starts a fresh give-up, even with an old outage on record; a reconnect's
-    // #start still waits its grace though the old outage is long expired
+    // A tail up for hours that dies just after a wake starts a fresh give-up, even with an old outage on record; its
+    // reconnect's #start still waits its grace
+    c.outboxExited(host); tnow += 60; c.ping("#start 0"); tnow += 3600  // the old outage, then a long session
     clock = at(4)
     c.ping(#"{"text": "ws-x7: morning?\nOptions: ok | no", "key": "ws-x7", "ping_kind": "goal"}"#)
     clock = at(9); tnow += 3600; Core.outboxGrace = 30  // asleep all night
