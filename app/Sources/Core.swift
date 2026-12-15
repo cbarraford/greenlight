@@ -35,8 +35,9 @@ final class Core: ObservableObject {
             try? FileManager.default.createDirectory(at: transcriptFile.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? JSONEncoder().encode(msgs.suffix(300).map(\.saved)).write(to: transcriptFile, options: .atomic)
         }
-        questions = (try? JSONDecoder().decode([Question].self, from: Data(contentsOf: questionsURL))) ?? []
-        launchPending = Set(questions.filter { $0.sending != nil }.map(\.id))
+        let loaded = (try? JSONDecoder().decode([Question].self, from: Data(contentsOf: questionsURL))) ?? []
+        _questions = Published(initialValue: loaded)  // not through didSet: loading isn't a change, so a file that didn't decode stays as it was
+        launchPending = Set(loaded.filter { $0.sending != nil }.map(\.id))
         context = ud.integer(forKey: meterKeys.context); window = ud.integer(forKey: meterKeys.window)
         DispatchQueue.main.async { [weak self] in self?.resumeTurn() }  // a reply that was running when the app quit
     }
