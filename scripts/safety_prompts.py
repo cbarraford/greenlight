@@ -37,7 +37,8 @@ NO_RE = re.compile(r"^no\b", re.I)
 RULE_TOP_RE = re.compile(r"^[─━═╭╰]+[─━═╭╮╰╯]*$")
 DASHED_RE = re.compile(r"^[╌┄┈]+$")
 # The header's "· 1 of 2" (or a column gap before it), never a bare "1 of 3" inside a command or file name
-QUEUE_RE = re.compile(r"(?:·|\s{2,})\s*(\d+)\s+of\s+(\d+)\b")
+# (the gap starts after a non-space, and the quantifiers don't overlap, so a long run of spaces stays linear)
+QUEUE_RE = re.compile(r"(?:·\s*|(?<!\s)\s{2,})(\d+)\s+of\s+(\d+)\b")
 QUEUE_NUM_RE = re.compile(r"(\d+)\s+of\s+(\d+)")
 PICKER_CHIP_RE = re.compile(r"^\s*(?:☐|☒|Ask · )")
 PICKER_OPT_RE = re.compile(  # dash.TYPE_RE | dash.CHAT_RE: dash is too heavy to import here
@@ -136,6 +137,8 @@ def _prev_menu_end(raw, clean, q_start):
             continue
         end, want = i, 2
         for j in range(i + 1, q_start):
+            if RULE_TOP_RE.fullmatch(raw[j].strip()) or DASHED_RE.fullmatch(raw[j].strip()) or PICKER_CHIP_RE.match(clean[j]):
+                break  # a menu's options never cross a rule or a picker chip: what's below is the live prompt's
             if (o := ade_common.OPTION_RE.match(clean[j])) and int(o[1]) == want:
                 end, want = j, want + 1
             elif o:

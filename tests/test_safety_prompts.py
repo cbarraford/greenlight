@@ -619,4 +619,17 @@ try:
     assert sp.run([make_row("wh1"), make_row("wh2")]) == ["refused 1 safety prompt(s) for wh1", "refused 1 safety prompt(s) for wh2"]
 finally:
     greenlight._forget_ask = orig_forget
+# R6.1: an old menu's options never run across a rule or a picker chip, so a picker drawn below a refused prompt
+# (its chip and its own "3." line) stays a picker and gets no key
+pick = [RULE, "☐ Push", "3. Publish", "Do you want to proceed?", "❯ 1. Yes", "  2. No, discard changes"]
+for pre in (old_prompt("rm -rf /tmp/AAA", "1 of 2"), old_prompt("rm -rf /tmp/AAA", "1 of 2")[:-1]):
+    assert sp.parse_prompt({"tail": pre + pick}) is None, pre
+
+# R6.2: the queue counter's regex stays linear in long runs of spaces (overlapping quantifiers took over a second here)
+import time
+wide = [RULE, " Bash command · from the general-purpose agent" + " " * 640 + "2 of 2", "Run shell command", DASHED,
+        *["│ x" + " " * 400 + "y" for _ in range(30)], DASHED, "Do you want to proceed?", "❯ 1. Yes", "  2. No"]
+t0 = time.perf_counter()
+p_w = sp.parse_prompt({"tail": wide})
+assert time.perf_counter() - t0 < 0.25 and p_w and p_w.no == "2" and p_w.queue == "2 of 2", (time.perf_counter() - t0, p_w)
 print("ok")
