@@ -2800,13 +2800,36 @@ def test_a_sign_off_after_the_push_question_never_strands_your_yes(waiting, monk
     assert r["next"]["owner"] == "agent"
     _plan_act(r)
     assert _publishes(r) == [f"publish@{head}:{r['mr']['sha']}:{target}"] and audit._recorded_push_allowed(r, head, target)
-    for after in ("Please choose the retry limit before I proceed.", "Want me to drop the flaky test too?"):
-        assert not greenlight.push_only("Should I push?", f"Rebased it. Should I push?\n\n{after}")
-    assert greenlight.push_only("Should I push?", "Rebased it. Should I push?\n\nThanks.")
+    for after in ("Please choose the retry limit before I proceed.", "Want me to drop the flaky test too?",
+                  "Also, please choose the retry limit before I proceed.", "- Please choose the retry limit.",
+                  "You must\nchoose a retry limit first.", "Before I push, please choose a retry limit (5 or 10)."):
+        assert not greenlight.push_only("Should I push?", f"Rebased it. Should I push?\n\n{after}"), after
+    for after in ("Thanks.", "Thanks for your input earlier.", "Thank you!", "Next: none", "Thanks.\n\nNext: none"):
+        assert greenlight.push_only("Should I push?", f"Rebased it. Should I push?\n\n{after}"), after
 
 
-@pytest.mark.parametrize("first", ["plan", "phase_me"])
-def test_a_parked_rows_publish_question_is_yours_alone_while_its_agent_asks_to_push(waiting, monkeypatch, first):
+@pytest.mark.parametrize("after", ["You must\nchoose a retry limit first.", "Also, please choose the retry limit before I proceed."])
+def test_a_request_after_the_push_question_keeps_its_ping_past_push_it(waiting, monkeypatch, after):
+    """Anything but a thank-you after the push question may be another request, for the ping and the scan alike: its own
+    ping stays, and "Push it" on the publish question never releases the row past it."""
+    import audit
+    r, git, scan = waiting
+    head, target = git("rev-parse", "HEAD"), git("rev-parse", "origin/main")
+    _record_launches(monkeypatch)
+    said = f"Rebased onto main and the tests pass. Should I push?\n\n{after}"
+    scan(said=said)
+    assert r["next"]["owner"] == "me" and not orchestrate._waits_on_push(r)
+    assert orchestrate.phase_me([r], {}) == [r["name"]] and _open(r["id"])
+    _plan_act(r)
+    _reply("Push it")
+    scan(said=said)
+    assert r["next"]["owner"] == "me" and _open(r["id"])
+    _plan_act(r)
+    assert not _publishes(r) and audit._recorded_push_allowed(r, head, target)  # your yes stands for when it's asked again
+
+
+@pytest.mark.parametrize("first, sure", [("plan", "o0"), ("phase_me", "o0"), ("plan", "tell")])
+def test_a_parked_rows_publish_question_is_yours_alone_while_its_agent_asks_to_push(waiting, monkeypatch, first, sure):
     """The row's own question is open and its agent's reply asks to push (the reply makes the row yours before asking_holds
     could mark it parked): a sure model still never answers the publish question; your "Push it" un-parks it and the push
     goes out through the real gate."""
@@ -2817,8 +2840,8 @@ def test_a_parked_rows_publish_question_is_yours_alone_while_its_agent_asks_to_p
     head, target = git("rev-parse", "HEAD"), git("rev-parse", "origin/main")
     _record_launches(monkeypatch)
     monkeypatch.setattr(asks, "_spent", [0.0])
-    say = {"question": "Push?", "confidence": 0.99, "because": "tests pass",
-           "answers": [{"id": "o0", "label": "Push it"}, {"id": "o1", "label": "Leave it"}]}
+    first_answer = {"id": "o0", "label": "Push it"} if sure == "o0" else {"id": "tell", "label": "Fix, then push", "say": "Push the branch."}
+    say = {"question": "Push?", "confidence": 0.99, "because": "tests pass", "answers": [first_answer, {"id": "o1", "label": "Leave it"}]}
     _park(r)
     monkeypatch.setattr(harness, "ask", lambda *a, **kw: json.dumps(say))  # sure of "Push it" from here on
     scan()
@@ -2830,6 +2853,8 @@ def test_a_parked_rows_publish_question_is_yours_alone_while_its_agent_asks_to_p
     ask, = [d for d in _asks() if "publish@" in d["key"]]
     assert decisions.is_open(ask) and ask.get("answer") is None and not ask.get("auto"), ask
     assert not _publishes(r) and not audit._recorded_push_allowed(r, head, target)
+    if sure == "tell":
+        return  # its written answers are the model's: never given for you (never_auto), whatever they do
     _reply("Push it")
     scan()
     assert r["next"]["owner"] == "agent" and not orchestrate.parked(r, {}, ws_state.decision_records())

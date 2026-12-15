@@ -3330,16 +3330,21 @@ PUSH_ASK_RE = re.compile(r"(?P<lead>.*[.!:]\s+)?(?:Waiting for confirmation to p
                          r"(?: (?:it|this|these commits|the commits|the changes|the branch|the rebased branch))?(?: now)?\?)", re.I | re.S)
 
 
+# all a reply may say after its push question: a thank-you, nothing that could be another request
+SIGN_OFF_RE = re.compile(r"(?:thanks|thank you|cheers)(?: (?:again|so much|for (?:your|the) (?:help|input|patience|time|review)"
+                         r"(?: earlier)?))?[.!]*", re.I)
+
+
 def push_only(question, said=""):
-    """The question, and the reply it ends or comes before a sign-off in, ask nothing but push approval (Full send gives
-    that): what the reply says before and after the question asks nothing either."""
-    question = re.sub(r"\s+Next: none$", "", (question or "").strip()).strip()  # a stored question is flattened
+    """The question, and the reply it ends (or comes before a bare thank-you in), ask nothing but push approval (Full send
+    gives that). Read flattened, so the scan and the ping read a reply alike."""
+    question, said = (re.sub(r"\s*Next: none$", "", " ".join(str(x or "").split())).strip() for x in (question, said))
     ask = PUSH_ASK_RE.fullmatch(question)
-    said = (said or "").strip()
     at = said.rfind(question) if question else -1
-    rest = [said[:at].strip() if at >= 0 else said, said[at + len(question):].strip() if at >= 0 else "",
-            (ask["lead"] or "").strip() if ask else ""]
-    return bool(ask) and not any(LEAD_ASKS_RE.search(x) or DIRECTIVE_RE.search(x) for x in rest)
+    before, after = (said[:at].strip(), said[at + len(question):].strip()) if at >= 0 else (said, "")
+    rest = [before, (ask["lead"] or "").strip() if ask else ""]
+    return (bool(ask) and not any(LEAD_ASKS_RE.search(x) or DIRECTIVE_RE.search(x) for x in rest)
+            and (not after or bool(SIGN_OFF_RE.fullmatch(after))))
 
 
 def _full_send_push_question(ws, question):

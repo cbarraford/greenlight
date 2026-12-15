@@ -2172,7 +2172,8 @@ def plan(rows, cards, judge=True):
             if res is None and generation and nxt["owner"] == "me" and (_agent_waits(r) or "asked" in nxt):
                 # its question only: the push follows once the row is its step's again; a parked row's is yours alone, also
                 # when its agent's reply made it yours before asking_holds could mark it parked
-                res = waiting_publish(r, card, "asked" in nxt or parked(r, cards, records or ws_state.decision_records()))
+                records = ws_state.decision_records() if records is None else records
+                res = waiting_publish(r, card, "asked" in nxt or parked(r, cards, records))
             if res is not None:
                 act(**res)
         else:
@@ -3313,7 +3314,7 @@ def _flat(x):
 def _waits_on_push(r):
     """Its agent stopped on you only to ask whether to push: read from what it shows now (its prompt, else the reply it
     ended on), and the saved question only when neither is there. Both are flattened alike and read as the scan reads them
-    (greenlight.push_only): a sign-off after the question is no other question, an ask after it is."""
+    (greenlight.push_only): a thank-you after the question is no other question, anything else after it may be."""
     if not _agent_waits(r):
         return False
     ag = r["agent"]
