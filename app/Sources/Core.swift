@@ -2147,6 +2147,9 @@ final class Core: ObservableObject {
         let openApprovals = msgs.filter {
             $0.decided == nil && !$0.approvals.isEmpty && ($0.approvalsAt.map { now.timeIntervalSince($0) < Self.approvalTTL } ?? true)
         }.count
+        // a workspace an open question names (board-only pings too) is lifted to "needs" by the page's lift(): its question is
+        // the decision, so dqAll offers no separate raised row for it (askedKey matches its askedHere, host by host)
+        let asked = Set(openQuestions.flatMap { q in (q.ws ?? []).map { askedKey($0, askedOn(q)) } })
         var boardDecisions = 0
         for p in pucks {
             let owner = p["owner"] as? String ?? ""
@@ -2154,7 +2157,7 @@ final class Core: ObservableObject {
             if hidden || owner == "parked" { continue }
             if agentState(p) == "waiting" { boardDecisions += 1 }
             if p["steward_drift"] != nil && !(p["steward_drift"] is NSNull) { boardDecisions += 1 }
-            if p["state"] as? String == "raised" { boardDecisions += 1 }
+            if p["state"] as? String == "raised" && !asked.contains(askedKey(p["name"] as? String ?? "", p["_runHost"] as? String)) { boardDecisions += 1 }
         }
         return actionablePings + openApprovals + boardDecisions
     }

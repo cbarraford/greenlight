@@ -112,6 +112,8 @@ extension App {
             if let q = greenlight.openQuestions.first(where: { $0.id.uuidString == id }) {
                 greenlight.recordPingOpen(q, via: "board")
                 b["dismiss"] as? Bool == true ? greenlight.answer(q, "(dismissed)", send: false) : greenlight.answer(q, text)
+            } else {  // closed or answered elsewhere first: the queue hears it now, not after its give-up timer (not counted as answered)
+                broadcastJS("window.mc && mc.answerState", [["id": id, "ws": [String](), "state": "stale", "why": "already closed"]])
             }
             pushedBell = ""; pushedDecisions = ""; tick()  // re-push even when it was already answered elsewhere, so the page drops its "Sending…"
         }

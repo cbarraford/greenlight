@@ -30,7 +30,13 @@ async function boot(browser){
   page._ctx = ctx;
   await page.addInitScript(() => {
     window.__posts = [];
-    window.webkit = {messageHandlers: {mc: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}};
+    // Core.answer's word on a ping's answer, as the app sends it after decisions.py answer exits: "sent" unless a test takes over
+    // (window.__ack = false) to fail it or hold it in flight. ws: [] keeps the workspaces' rows as they were (the queue keys by id).
+    window.__ack = true;
+    window.webkit = {messageHandlers: {mc: {postMessage: m => {
+      window.__posts.push(JSON.parse(JSON.stringify(m)));
+      if (m.cmd === "answerPing" && !m.dismiss && window.__ack) queueMicrotask(() => window.mc.answerState({id: m.id, ws: [], q: "", text: m.text, state: "sent"}));
+    }}}};
   });
   const errs = []; page.on("pageerror", e => errs.push(e.message)); page._errs = errs;
   await page.goto(PAGE);
@@ -946,6 +952,99 @@ test("Desk round: a drift answered, changed and answered again counts as two dec
   await page.keyboard.press("Enter");
   await page.keyboard.press("z");  // the ping: the round empties and logs
   assert.deepEqual((await posts(page, "roundDone")).map(d => [d.n, d.answered]), [[3, 2]], "drift a, drift b and the ping were shown; two answered");
+});
+
+// verify send-back: a reply whose delivery failed (decisions.py answer, exit 255) disappeared from the queue and counted as answered
+const fping = (id, ts, ws = []) => ({id, text: `${id}: go ahead?`, options: ["Go " + id, "Wait"], ts, ws, ping: true, delivery: "desk", kind: "goal"});
+const fpuck = name => ({name, path: "/w/" + name, project: "acme/widgets", goal: "Go", state: "working", why: "", progress: 0, steps: [], step_index: 0, step: "freeform", owner: "me",
+  hidden: false, action: "", changed: null, agent: {state: "idle", type: "claude", last: "", since: 1, task: "", tool: "", input: ""}, mr: null, branch: "b-" + name, puck: null, sig: name, built: true});
+const rounds = async page => (await posts(page, "roundDone")).map(d => [d.slot, d.n, d.answered]);
+
+test("Desk round: a failed send (first of three, on a workspace) comes back to retry, counts as no answer, and stays in the next round; a retry counts once", async page => {
+  await page.evaluate(([pk, ps]) => {
+    localStorage.clear(); window.__ack = false;
+    window.mc.update({ts: 2100, scanned: 2100, pucks: [pk]});
+    window.mc.decisions({busy: false, claude: true, approvals: [], pings: ps});
+    window.mc.round({settled: 0, slot: "fail-first"});
+  }, [fpuck("alpha-ws"), [fping("alpha", 1, ["alpha-ws"]), fping("beta", 2), fping("control", 3)]]);
+  await page.waitForSelector("#dq[data-mode='round']");
+  assert.equal((await sel(page)).key, "q:alpha");
+  await page.keyboard.press("Enter");
+  assert.deepEqual((await posts(page, "answerPing")).map(m => [m.id, m.text]), [["alpha", "Go alpha"]]);
+  assert.deepEqual((await rows(page)).map(r => r.key), ["q:beta", "q:control"], "on its way: out of the round");
+  await page.evaluate(() => { window.mc.answerState({id: "alpha", ws: ["alpha-ws"], q: "alpha: go ahead?", text: "Go alpha", state: "sending"});
+    window.mc.answerState({id: "alpha", ws: ["alpha-ws"], q: "alpha: go ahead?", text: "Go alpha", state: "failed", why: "host didn't answer (exit 255)"}) });
+  assert.deepEqual((await rows(page)).map(r => r.key).sort(), ["q:alpha", "q:beta", "q:control"], "failed: back in the round, to retry");
+  await page.keyboard.press("Escape");
+  assert.deepEqual(await rounds(page), [["fail-first", 3, 0]], "three shown, none answered");
+  await open(page);
+  assert.deepEqual((await rows(page)).map(r => r.key).sort(), ["q:alpha", "q:beta", "q:control"], "reopened: all three still wait");
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => { window.__ack = true; window.mc.round({settled: 0, slot: "next"}) });
+  await page.waitForSelector("#dq[data-mode='round']");
+  assert.deepEqual((await rows(page)).map(r => r.key), ["q:alpha", "q:beta", "q:control"], "the next round has it, oldest first");
+  for (let i = 0; i < 3; i++) await page.keyboard.press("Enter");  // delivered this time
+  assert.deepEqual(await rounds(page), [["fail-first", 3, 0], ["next", 3, 3]]);
+});
+
+test("Desk round: a failed final send isn't logged as complete; Escape while it's sending logs once it lands, with no answer when it failed", async page => {
+  await page.evaluate(ps => {
+    localStorage.clear(); window.__ack = false;
+    window.mc.update({ts: 2200, scanned: 2200, pucks: []});
+    window.mc.decisions({busy: false, claude: true, approvals: [], pings: ps});
+    window.mc.round({settled: 0, slot: "solo"});
+  }, [fping("solo", 1)]);
+  await page.waitForSelector("#dq[data-mode='round']");
+  await page.keyboard.press("Enter");
+  assert.deepEqual(await rounds(page), [], "still sending: the round waits to log");
+  const fail = () => page.evaluate(() => window.mc.answerState({id: "solo", ws: [], q: "solo: go ahead?", text: "Go solo", state: "failed", why: "exit 255"}));
+  // as the app can order it: a tick while it sends drops it from the list, the failure's word comes, then the list has it again
+  await page.evaluate(() => window.mc.decisions({busy: false, claude: true, approvals: [], pings: []}));
+  await fail();
+  assert.deepEqual(await rounds(page), [], "failed, not listed again yet: not logged as complete");
+  await page.evaluate(ps => window.mc.decisions({busy: false, claude: true, approvals: [], pings: ps}), [fping("solo", 1)]);
+  assert.deepEqual((await rows(page)).map(r => r.key), ["q:solo"], "back, not Round complete");
+  assert.deepEqual(await rounds(page), []);
+  await page.keyboard.press("Escape");
+  assert.deepEqual(await rounds(page), [["solo", 1, 0]]);
+  await open(page);
+  assert.deepEqual((await rows(page)).map(r => r.key), ["q:solo"], "the ordinary queue has it, not Inbox zero");
+  await page.keyboard.press("Escape");
+  // Escape during delivery: nothing logged until Core.answer's word, then no answer for a failure...
+  await page.evaluate(() => window.mc.round({settled: 0, slot: "esc-fail"}));
+  await page.waitForSelector("#dq[data-mode='round']");
+  await page.keyboard.press("Enter"); await page.keyboard.press("Escape");
+  assert.deepEqual((await rounds(page)).length, 1, "closed while sending: not logged yet");
+  await fail();
+  assert.deepEqual(await rounds(page), [["solo", 1, 0], ["esc-fail", 1, 0]], "listed throughout: logged at the word");
+  await open(page);
+  assert.deepEqual((await rows(page)).map(r => r.key), ["q:solo"]);
+  await page.keyboard.press("Escape");
+  // ...and one answer, once, for a send that lands
+  await page.evaluate(() => window.mc.round({settled: 0, slot: "esc-ok"}));
+  await page.waitForSelector("#dq[data-mode='round']");
+  await page.keyboard.press("Enter"); await page.keyboard.press("Escape");
+  await page.evaluate(() => window.mc.answerState({id: "solo", ws: [], q: "solo: go ahead?", text: "Go solo", state: "sent"}));
+  await page.evaluate(() => window.mc.answerState({id: "solo", ws: [], q: "solo: go ahead?", text: "Go solo", state: "done"}));
+  assert.deepEqual(await rounds(page), [["solo", 1, 0], ["esc-fail", 1, 0], ["esc-ok", 1, 1]]);
+});
+
+test("Desk round: Start next works while the last answer of the batch is still sending, and the slot's settled count goes with both logs", async page => {
+  await page.evaluate(ps => {
+    localStorage.clear(); window.__ack = false;
+    window.mc.update({ts: 2300, scanned: 2300, pucks: []});
+    window.mc.decisions({busy: false, claude: true, approvals: [], pings: ps});
+    window.mc.round({settled: 4, slot: "batch", limit: 1});
+  }, [fping("one", 1), fping("two", 2)]);
+  await page.waitForSelector("#dq[data-mode='round']");
+  await page.keyboard.press("Enter");  // "one": sending, the batch is empty
+  assert.deepEqual(await rounds(page), []);
+  await page.click("#dq button:has-text('Start next 1')");
+  assert.deepEqual((await rows(page)).map(r => r.key), ["q:two"], "the next batch opened");
+  await page.keyboard.press("Escape");  // closed with nothing answered: logged at once, with the slot's settled
+  await page.evaluate(() => window.mc.answerState({id: "one", ws: [], q: "", text: "Go one", state: "sent"}));
+  const done = (await posts(page, "roundDone")).map(d => [d.slot, d.n, d.settled, d.answered]);
+  assert.deepEqual(done, [["batch", 1, 4, 0], ["batch", 1, 0, 1]], "the first log carries the slot's 4 settled (Core.recordRound counts only that one), the held one its answer");
 });
 
 (async () => {

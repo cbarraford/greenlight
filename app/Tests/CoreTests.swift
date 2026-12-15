@@ -1493,6 +1493,16 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     c.questions = []; c.pucks = []; c.lastBanner = nil
     let emptyRound = c.checkRound(now: utc(2026, 12, 14, 12, 30), calendar: cal)
     check("desk round: silent when 0 decisions and 0 settled", emptyRound == nil && c.lastBanner == nil)
+    // A raised workspace a question names is one decision, as the page lifts it to "needs" (verify send-back: 6 announced, 3 shown);
+    // a twin of that name on another host, a raised one nobody asked about, and a board-only ping's workspace follow the same rules
+    c.pucks = [["name": "rq-1", "state": "raised"], ["name": "rq-2", "state": "raised"], ["name": "rq-3", "state": "raised"],
+               ["name": "rq-1", "state": "raised", "_runHost": "elsewhere"], ["name": "rq-free", "state": "raised"]]
+    for k in ["rq-1", "rq-2"] { c.ping(#"{"text": "\#(k): audit?\nOptions: Fix | Skip", "key": "\#(k)", "ws": ["\#(k)"], "ping_kind": "audit", "delivery": "desk"}"#) }
+    c.ping(#"{"text": "rq-3: note\nOptions: OK", "key": "rq-3", "ws": ["rq-3"], "ping_kind": "goal", "delivery": "board"}"#)
+    let liftedCount = c.roundDecisionCount()
+    check("desk round: a raised workspace with an open question counts once, as the queue shows it (2 pings + the twin + rq-free)",
+          c.waiting.count == 2 && liftedCount == 4)
+    c.questions = []; c.pucks = []
     // ...a ping newer than the slot (it had its own banner) doesn't open it again...
     c.ping(#"{"text": "ws-new: new?\nOptions: Yes | No", "key": "ws-new", "ping_kind": "watch", "delivery": "banner", "ts": \#(utc(2026, 12, 14, 12, 35).timeIntervalSince1970)}"#)
     let newerRound = c.checkRound(now: utc(2026, 12, 14, 12, 36), calendar: cal)

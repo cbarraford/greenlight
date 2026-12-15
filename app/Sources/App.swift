@@ -118,6 +118,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         greenlight.onAnswer = { [weak self] q, text, state, why in  // the rows it's about leave "needs you" now, and hear each step
             guard let self else { return }
             let ws = q.ws ?? q.rows ?? q.about.map { [$0] } ?? []
+            if state == "failed" || state == "stale" {  // waiting again (or closed): the queue's list first, so its row is back with the word, not a tick later
+                let dq = self.greenlight.decisionsKey
+                if self.pushedDecisions != dq { self.pushedDecisions = dq; let d = self.greenlight.decisions; self.webs.forEach { $0.callJS("window.mc && mc.decisions", [d]) } }
+            }
             self.broadcastJS("window.mc && mc.answerState", [["id": q.id.uuidString, "ws": ws, "q": q.text, "text": text, "options": q.options, "state": state,
                                                               "why": why as Any? ?? NSNull()].merging(self.greenlight.hostFields(q)) { $1 }])
         }

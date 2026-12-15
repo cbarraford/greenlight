@@ -6554,7 +6554,7 @@ function dqPings(){
   return list.filter(q => q && q.delivery !== "board");
 }
 function dqPingItem(q){
-  const opts = arr(q.options).map(String), info = q.ping !== false && !opts.length, ws = arr(q.ws), send = t => ansPost({...q, ws}, t);
+  const opts = arr(q.options).map(String), info = q.ping !== false && !opts.length, ws = arr(q.ws), send = t => { dqSendStart(q.id); ansPost({...q, ws}, t) };
   const sug = q.suggest && typeof q.suggest === "object" && q.suggest.choice ? q.suggest : null;
   const noteText = sug ? (sug.count ? `Suggested: ${sug.choice} (${sug.agree}/${sug.count} before)` : `Suggested: ${sug.choice}`) : null;
   return {key: "q:" + q.id, sig: q.id, tier: info ? "info" : "ask", kind: String(q.kind || "").toLowerCase(), glyph: info ? "info" : "needs-fill", tone: info ? null : "--orange",
@@ -6683,7 +6683,29 @@ function dqCur(items){  // the selected item: its key, else the one now at its p
 }
 // answeredKeys holds key + "\n" + sig: a drift that changes again after its answer is a second decision
 function dqAnswered(it){ if (ui.dq.round) ui.dq.round.answeredKeys.add(it.key + "\n" + it.sig) }
-function dqUnanswer(key){ const r = ui.dq.round, last = r && [...r.answeredKeys].filter(k => k.startsWith(key + "\n")).pop(); if (last) r.answeredKeys.delete(last) }  // its latest action failed: an earlier one that went through stays
+function dqUnanswer(key, r = ui.dq.round){ const last = r && [...r.answeredKeys].filter(k => k.startsWith(key + "\n")).pop(); if (last) r.answeredKeys.delete(last) }  // its latest action failed: an earlier one that went through stays
+/* a ping answered from the queue is on its way until Core.answer says where it went (mc.answerState): a round whose last answers
+   are still sending is logged once they land, and one that failed comes back to retry, counted as no answer (verify send-back) */
+const DQ_RETURN_MS = 10e3;  // a failed ping not listed again by then (closed meanwhile): its rounds log without it
+ui.dqSending = {};  // ping id -> its give-up timer
+ui.dqHeld = new Set();  // rounds closed or emptied while an answer of theirs was sending: logged once none is
+function dqSendStart(id){ clearTimeout(ui.dqSending[id]); ui.dqSending[id] = setTimeout(() => { dqDelivered(id, "stale"); render() }, ANS_HOLD) }  // no word at all (closed before the app took it): let it go, not counted as answered
+ui.dqReturning = {};  // a failed ping's id -> its grace timer, until mc.decisions lists it again (a round showing it isn't over before then)
+const dqRoundSending = r => [...r.answeredKeys].some(k => k.startsWith("q:") && Object.hasOwn(ui.dqSending, k.slice(2).split("\n")[0]))
+  || Object.keys(ui.dqReturning).some(id => r.shown.has("q:" + id));
+function dqFlushHeld(){ for (const r of ui.dqHeld) if (!dqRoundSending(r)) { ui.dqHeld.delete(r); if (r !== ui.dq.round) dqLogRound(r) } }  // the open one settles again on the next render
+function dqDelivered(id, state){
+  if (state === "sending") return;
+  const key = "q:" + id;
+  if (Object.hasOwn(ui.dqSending, id)) { clearTimeout(ui.dqSending[id]); delete ui.dqSending[id] }
+  if (ANS_BACK.includes(state)) {  // not delivered (failed), or its question closed there first (stale): no answer, in any round
+    for (const r of new Set([ui.dq.round, ...ui.dqHeld])) if (r && !r.logged) dqUnanswer(key, r);
+    if (state === "failed" && ui.dq.done[key] === id) delete ui.dq.done[key];  // it waits again (Core.answerBack): back in the queue, to retry
+    if (state === "failed" && !dqPings().some(q => q.id === id)) ui.dqReturning[id] = setTimeout(() => { delete ui.dqReturning[id]; dqFlushHeld(); render() }, DQ_RETURN_MS);
+  }
+  dqFlushHeld();
+}
+function dqReturned(){ for (const q of dqPings()) if (Object.hasOwn(ui.dqReturning, q.id)) { clearTimeout(ui.dqReturning[q.id]); delete ui.dqReturning[q.id] } dqFlushHeld() }
 function dqRoundSettle(){  // on every render: a populated round is logged once as it turns empty (answered here, resolved elsewhere, snoozed)
   const r = ui.dq.round;
   if (!r || !r.batch || !r.batch.length) return;  // still loading: nothing to log yet
@@ -6692,27 +6714,36 @@ function dqRoundSettle(){  // on every render: a populated round is logged once 
     if (!items.length) return;
     Object.assign(r, {logged: false, settled: 0, answeredKeys: new Set(), shown: new Set(), startedAt: Date.now(), initialN: items.length});  // back after it was logged (a snooze restored or expired, a new drift): a new interval
   }
+  if (items.length) r.endedAt = 0;  // one came back (a failed send): the round goes on
   for (const it of items) r.shown.add(it.key);  // n: every decision it showed (and below, each one answered again after a change), so one that came back still counts
   if (!items.length) dqFinishRound();
 }
 function dqFinishRound(){
   const r = ui.dq.round;
   if (!r || r.logged) return;
+  if (dqRoundSending(r)) { r.endedAt ||= Date.now(); ui.dqHeld.add(r); return }  // closed or emptied with an answer still sending: logged once it lands
+  dqLogRound(r);
+}
+function dqLogRound(r){
   r.logged = true; if (r.slot) ui.dqLoggedSlots.add(r.slot);
-  const secs = Math.max(0, Math.round((Date.now() - r.startedAt) / 100) / 10);
+  // a slot's settled goes with its first log (Core.recordRound counts only that one): a held round can log after Start next's
+  const settled = r.slot && Object.hasOwn(ui.dqSlotSettled, r.slot) ? ui.dqSlotSettled[r.slot] : r.settled; if (r.slot) ui.dqSlotSettled[r.slot] = 0;
+  const secs = Math.max(0, Math.round(((r.endedAt || Date.now()) - r.startedAt) / 100) / 10);
   const again = r.answeredKeys.size - new Set([...r.answeredKeys].map(k => k.split("\n")[0])).size;  // a drift answered, changed and answered again: two decisions
-  post({cmd: "roundDone", slot: r.slot, n: Math.max(r.initialN, r.shown.size + again, r.answeredKeys.size), settled: r.settled, answered: r.answeredKeys.size, secs});
+  post({cmd: "roundDone", slot: r.slot, n: Math.max(r.initialN, r.shown.size + again, r.answeredKeys.size), settled, answered: r.answeredKeys.size, secs});
 }
 function dqOpen(){ if (ui.dq.open) return; hideCard(); ui.dq = {...ui.dq, open: true, round: null, armed: null, reply: false, back: document.activeElement, backName: (document.activeElement.matches(NAV) || document.activeElement === document.body) && ringNow()}; ui.dq.sel = null; ui.dq.idx = 0; render(); dqFocus() }  // backName: the ring, by name (a control inside a row goes back by element)
 ui.dqLoggedSlots = new Set();  // slots whose round this page already logged: reopened, their settled count isn't counted again
+ui.dqSlotSettled = {};  // slot -> the settled count its first log carries (0 once logged)
 function dqOpenRound(opts){
   const o = opts && typeof opts === "object" ? opts : {};
   const pending = ui.decisions && ui.decisions.round;
   const slot = String((o.slot != null ? o.slot : pending && pending.slot) || "");
-  if (slot && ui.dq.open && ui.dq.round && ui.dq.round.slot === slot && !ui.dq.round.logged) { dqFocus(); return }  // its banner, clicked while it's open
+  if (slot && ui.dq.open && ui.dq.round && ui.dq.round.slot === slot && !ui.dq.round.logged && !ui.dqHeld.has(ui.dq.round)) { dqFocus(); return }  // its banner, clicked while it's open (one emptied, its last answer sending, starts the next)
   if (ui.dq.round) dqFinishRound();
   const settled = slot && ui.dqLoggedSlots.has(slot) ? 0 : o.settled != null ? Math.max(0, num(o.settled)) : Math.max(0, num(pending && pending.settled));
   const limit = Math.max(1, num(o.limit) || DQ_ROUND_LIMIT);
+  if (slot && !Object.hasOwn(ui.dqSlotSettled, slot)) ui.dqSlotSettled[slot] = settled;
   const ranked = dqRanked(dqLive());
   const batch = ranked.length && ui.snap && ui.decisions ? dqBatch(ranked, limit) : null;  // null: filled once something waits and the page has both lists
   const wasOpen = ui.dq.open;
@@ -7178,7 +7209,7 @@ window.mc = {
     render();
   },
   chat(open, n){ ui.chat = {open, n}; render() },
-  decisions(d){ ui.decisions = d && typeof d === "object" ? {pings: arr(d.pings), approvals: arr(d.approvals), busy: !!d.busy, claude: d.claude !== false, round: d.round && typeof d.round === "object" ? d.round : null} : null; render() },  // the queue's app-side gates
+  decisions(d){ ui.decisions = d && typeof d === "object" ? {pings: arr(d.pings), approvals: arr(d.approvals), busy: !!d.busy, claude: d.claude !== false, round: d.round && typeof d.round === "object" ? d.round : null} : null; dqReturned(); render() },  // the queue's app-side gates
   queue(force){ dqToggle(!!force) },  // ⌘⇧U from the menu
   round(opts){ dqOpenRound(opts) },  // Desk round: ranked by cost of waiting, drafted answers, capped at 10
   mode(m){
@@ -7322,6 +7353,7 @@ window.mc = {
   update(snap){ receiveBoard(snap) },
   answerState(r){  // Core.answer: an answer's sending/sent/done (no agent work)/failed/stale, for each workspace it's about
     if (!r || typeof r !== "object" || typeof r.id !== "string") return;
+    dqDelivered(r.id, String(r.state));  // the queue's row and round count, workspaces or none
     for (const n of arr(r.ws).map(String)) {
       const a = ui.ansd[n], keep = a && a.id === r.id && a.state === "working" && ["sent", "done"].includes(r.state);  // never back from what a frame showed
       ui.ansd[n] = {...(a && a.id === r.id ? a : {at: Date.now(), was: ui.rawPuckMap?.get(n)?.agent?.state}), id: r.id, q: String(r.q || ""), text: String(r.text || ""), options: arr(r.options).map(String),
