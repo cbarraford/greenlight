@@ -2727,8 +2727,14 @@ def intents(ws, mr=None):
                         # A work-stopping "yes" from the model alone needs a second ask to agree: one flaky answer is cached for a day,
                         # and a full-send push sat held on it (#622). A distinct key keeps its own cache entry even when len(asked) == 1;
                         # if the second ask falls back to "local" (uncached), fail closed and retry on the next scan.
-                        again = decide_mod.batch(text, {f"{k}_confirm": asked[k]}).get(f"{k}_confirm")
-                        if again and again["provider"] != "local" and again["prob"] < INTENTS[k][1]:
+                        key, question, threshold = f"{k}_confirm", asked[k], INTENTS[k][1]
+                        if k == "is_parked" and pause and pause[1] in ("merged", "closed"):
+                            # The dependency has ended. Only a confident no can dismiss a separate work restriction.
+                            key, threshold = "independent_park", 1 - threshold
+                            question = {**question, "question": "A dependency has resolved. Does the remaining goal independently "
+                                        "ask to stop work, for example pending approval or another condition?"}
+                        again = decide_mod.batch(text, {key: question}).get(key)
+                        if again and again["provider"] != "local" and again["prob"] < threshold:
                             continue
                     out[k] = True
     if model_on and not out["revisit_date"]:

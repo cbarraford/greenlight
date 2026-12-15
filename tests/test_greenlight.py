@@ -1729,7 +1729,7 @@ for st, parked in (("opened", True), (None, True), ("merged", False), ("closed",
     assert not parked or (e["auto"] and e["action"] == "parked until !12 merges"), e
     # the model reading "pause" as a park doesn't outlive the MR it waited on
     greenlight.decide.configured = lambda: "anthropic"
-    greenlight.decide.batch = lambda text, asked: {k: {"provider": "anthropic", "prob": 1.0 if k.startswith("is_parked") and "until !12" in text else 0.0} for k in asked}
+    greenlight.decide.batch = lambda text, asked: {k: {"provider": "anthropic", "prob": 1.0 if k.startswith("is_parked") else 0.0} for k in asked}
     for goal in ("Fix the widget. Pause until !12 merges", "Fix the widget. Paused until !12 merges", "Fix the widget. Parked until !12 lands"):
         w = ws(goal)
         assert greenlight.intents(w, mr())["is_parked"] == parked, (st, goal)
@@ -1772,10 +1772,12 @@ for st, held in (("opened", True), (None, True), ("merged", False), ("closed", F
     greenlight.decide.batch = lambda text, asked: {k: {"provider": "anthropic", "prob": 0.9 if k.startswith("is_held") and "QA" in text else 0.05} for k in asked}
     assert greenlight.intents(ws("Fix the widget, wait for QA's sign-off first. Pause until !12 merges."), mr())["is_held"], st
     if not held:
-        greenlight.decide.batch = lambda text, asked: {
-            k: {"provider": "anthropic", "prob": float(k.startswith("is_parked") and "Pause until QA" in text)} for k in asked}
-        for goal in ("Pause until !12 merges and QA signs off.", "Pause until QA signs off. Pause until !12 merges."):
-            assert greenlight.evaluate(ws(goal), mr(), None)["step"] == "parked", (st, goal)
+        for confidence in (1.0, 0.5):  # even an uncertain confirmation cannot dismiss an independent park
+            greenlight.decide.batch = lambda text, asked, confidence=confidence: {
+                k: {"provider": "anthropic", "prob": confidence if k == "independent_park" else
+                    float(k.startswith("is_parked") and "Pause until QA" in text)} for k in asked}
+            for goal in ("Pause until !12 merges and QA signs off.", "Pause until QA signs off. Pause until !12 merges."):
+                assert greenlight.evaluate(ws(goal), mr(), None)["step"] == "parked", (st, goal)
     greenlight.decide.batch = pause_model
 greenlight.decide.configured = lambda: "local"  # patterns alone: the same
 for st in ("merged", "closed"):
