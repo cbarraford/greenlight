@@ -1736,10 +1736,17 @@ for st, parked in (("opened", True), (None, True), ("merged", False), ("closed",
         assert (greenlight.evaluate(w, mr(), None)["step"] == "parked") == parked, (st, goal)
     greenlight.decide.configured, greenlight.decide.batch = real_configured, real_batch
 # a satisfied pause leaves no hold behind (#685): the goal is re-read without the pause, a hold the rest asks for stays
-assert greenlight.without_pause("Fix the widget. Pause until !12 merges.") == "Fix the widget."
-assert greenlight.without_pause("Hold the merge and pause until !12 is merged, then don't merge before QA") == "Hold the merge and , then don't merge before QA"
-assert greenlight.without_pause("don't work on this until https://github.com/o/r/pull/77 is merged. Ship it") == "Ship it"
-assert greenlight.without_pause("Fix the widget") == "Fix the widget"
+assert greenlight.without_pause("Fix the widget. Pause until !12 merges.", 12) == "Fix the widget."
+assert greenlight.without_pause("Hold the merge and pause until !12 is merged, then don't merge before QA", 12) == "Hold the merge and , then don't merge before QA"
+assert greenlight.without_pause("don't work on this until https://github.com/o/r/pull/77 is merged. Ship it", 77) == "Ship it"
+assert greenlight.without_pause("Fix the widget", 12) == "Fix the widget"
+# every plain pause on !12 goes (a goal and a status comment can both say it), a pause on another MR stays
+assert greenlight.without_pause("Pause until !12 merges. Fix the widget. Paused until !12 merges!", 12) == "Fix the widget."
+assert greenlight.without_pause("Pause until !12 merges. Then park until !13 lands.", 12) == "Then park until !13 lands."
+# a pause with anything else inside it stays whole: a hold, a draft or another condition is not the pause's to drop
+for goal in ("Pause until !12 is resolved, but don't merge before QA.", "Pause until !12 is reviewed, then keep draft until QA approves the merge.",
+             "Pause until QA signs off and !12 merges.", "Pause until !12 (keep draft) merges."):
+    assert greenlight.without_pause(goal, 12) == goal, goal
 greenlight.decide.configured = lambda: "anthropic"
 asks = []
 # the model reads the pause sentence (and only it) as a hold, the way System One did on 12-15
@@ -1767,6 +1774,8 @@ for st in ("merged", "closed"):
     greenlight.mr_state = lambda forge, proj, n, st=st: {"state": st}
     assert not greenlight.intents(ws("Fix the widget. Pause until !12 merges."), mr())["is_held"], st
     assert greenlight.intents(ws("Fix the widget, but hold the merge. Pause until !12 merges."), mr())["is_held"], st
+    assert greenlight.intents(ws("Pause until !12 is in, then don't merge before QA."), mr())["is_held"], st  # "don't merge" inside the pause
+    assert greenlight.intents(ws("Pause until !12 (keep draft) merges."), mr())["stay_draft"], st
 greenlight.mr_state, greenlight.decide.configured, greenlight.decide.batch = real_mr_state, real_configured, real_batch
 # a model-only hold or park must survive a second, separate ask: one flaky cached "yes" held #622 for a day
 greenlight.decide.configured = lambda: "anthropic"

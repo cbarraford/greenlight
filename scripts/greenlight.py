@@ -143,9 +143,14 @@ PARKED_RE = re.compile(r"\(parked\)", re.I)  # parked with no end date, and hidd
 # "pause until !12 merges": parked while that MR is open, back when it merges or closes. Not "hold": that is a merge
 # hold (HOLD_RE). Between the verb and "until" only words for the whole work ("pause this", "park all work"): a part of
 # it ("leave the docs until …", "a pause button until …") is a step of the goal, not a pause of the workspace.
-PAUSE_ON_MR_RE = re.compile(r"\b(?:pause[ds]?|park(?:ed|s)?|leave|set (?:this |it |the work )?aside|(?:do not|don['’]t) work on (?:this|it|the work))"
-                            r"(?:\s+(?:this|it|all|the|work|everything|here|for now))*\s+until\b"
-                            r"(?:(?!\.\s)[^;\n])*?(?:[!#]|merge_requests/|pull/)(\d+)\b(?:(?!\.\s)[^;\n])*?\b(?:merg|land)", re.I)
+_PAUSE_HEAD = (r"\b(?:pause[ds]?|park(?:ed|s)?|leave|set (?:this |it |the work )?aside|(?:do not|don['’]t) work on (?:this|it|the work))"
+               r"(?:\s+(?:this|it|all|the|work|everything|here|for now))*\s+until\b")
+PAUSE_ON_MR_RE = re.compile(_PAUSE_HEAD + r"(?:(?!\.\s)[^;\n])*?(?:[!#]|merge_requests/|pull/)(\d+)\b(?:(?!\.\s)[^;\n])*?\b(?:merg|land)", re.I)
+# The same pause with nothing else in it ("pause until !12 merges.", "… until https://…/pull/12 is merged"): only this much
+# is cut out of a goal once !12 is in (without_pause). Anything between ("until QA signs off and !12 merges", "until !12
+# is reviewed, then don't merge") is another instruction, kept.
+PLAIN_PAUSE_RE = re.compile(_PAUSE_HEAD + r"\s+(?:(?:the\s+)?(?:PR|MR|pull request|merge request)\s+)?(?:[!#]|\S*?(?:merge_requests|pull)/)(\d+)"
+                            r"\s+(?:(?:is|has|has been|gets|got|was)\s+)?(?:merg|land)\w*[.!]?", re.I)
 # The same instructions in my own words, asked of System One (decide.py). A model can only add to what the patterns
 # above find, never take a hold or a draft away; the bar is low for the safe direction (hold, stay draft), high for
 # parking (it hides the workspace) and for a date.
@@ -2650,15 +2655,13 @@ def paused_on_mr(text):
     return (m := PAUSE_ON_MR_RE.search(text or "")) and int(m[1]) or None
 
 
-def without_pause(text):
-    """The goal with its "pause until !12 merges" instruction cut out, to re-read once !12 is merged or closed: the
-    satisfied pause must not leave a hold or a park behind (#685). Only the pause itself goes (from its verb to the end of
-    the merge word): a hold before it ("hold the merge and pause until …") or after it (", don't merge before QA") stays.
-    A match with a hold word inside it is kept whole: what it holds is not the pause's to drop."""
-    if not (m := PAUSE_ON_MR_RE.search(text or "")) or HOLD_RE.search(m[0]):
-        return text
-    rest = re.sub(r"^\w*\.?", "", text[m.end():])  # the end of the merge word ("merg|es") and the sentence's stop
-    return re.sub(r"[ \t]{2,}", " ", f"{text[:m.start()]} {rest}").strip()
+def without_pause(text, n):
+    """The goal with its "pause until !n merges" instructions cut out, to re-read once !n is merged or closed: the
+    satisfied pause must not leave a hold or a park behind (#685). Only a plain pause goes (PLAIN_PAUSE_RE), every one on
+    !n: a hold before it ("hold the merge and pause until …") or after it (", don't merge before QA") stays, and a pause
+    with another condition or instruction inside it stays whole."""
+    out = PLAIN_PAUSE_RE.sub(lambda m: " " if int(m[1]) == n else m[0], text or "")
+    return re.sub(r"[ \t]{2,}", " ", out).strip()
 
 
 def mr_pause(ws, mr, text):
@@ -2677,7 +2680,7 @@ def intents(ws, mr=None):
         return ws["_intents"]
     text = said(ws, mr or {})
     if (pause := mr_pause(ws, mr, text)) and pause[1] in ("merged", "closed"):
-        text = without_pause(text)  # its MR is in (or gone): read what the rest of the goal asks, not the spent pause (#685)
+        text = without_pause(text, pause[0])  # its MR is in (or gone): read what the rest of the goal asks, not the spent pause (#685)
     out = {"is_held": bool(HOLD_RE.search(text)), "stay_draft": bool(KEEP_DRAFT_RE.search(text)),
            "is_parked": bool(PARKED_RE.search(text)), "revisit_date": (m := REVISIT_RE.search(text)) and m[1]}
     decide_mod = _mod("decide")
