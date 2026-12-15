@@ -2310,9 +2310,8 @@ def test_each_question_says_which_fields_it_answers_with():
 
 
 @pytest.fixture
-def rewritten(gl_home, git_repo, monkeypatch, request):
-    """A member whose branch was rebased with plain git, so nothing recorded it: (row, git, tick), tick returning its one act.
-    Its workspace is ws-7 unless the test names another (indirect parametrization)."""
+def rewritten(gl_home, git_repo, monkeypatch):
+    """A member whose branch was rebased with plain git, so nothing recorded it: (row, git, tick), tick returning its one act."""
     import local_gates
     root = git_repo()
     git = lambda *a: (local_gates._git(str(root), *a) or "").strip()  # noqa: E731
@@ -2324,7 +2323,7 @@ def rewritten(gl_home, git_repo, monkeypatch, request):
     git("checkout", "-b", "b7")
     commit("feature", "one\n", "Route helpers")
     commit("flake", "fix\n", "Fix a CI flake")
-    r = _row(str(root), getattr(request, "param", "ws-7"))
+    r = _row(str(root))
     r["mr"].update(role="author", sha=git("rev-parse", "HEAD"), web_url="https://github.com/octo/greenlight/pull/7")
     git("checkout", "-b", "main-tip", base)
     commit("other", "main\n", "Main moved")
@@ -2430,9 +2429,19 @@ def _scanner(r, monkeypatch):
 
 
 @pytest.fixture
-def waiting(rewritten, monkeypatch):
+def rewritten_as(request, monkeypatch):
+    """`rewritten`, its workspace named by the test (indirect parametrization; ws-7 unless it names another): any name,
+    since its card key holds it."""
+    if name := getattr(request, "param", None):
+        row = _row
+        monkeypatch.setitem(globals(), "_row", lambda path, _name="ws-7", step="ci_green": row(path, name, step))
+    return request.getfixturevalue("rewritten")
+
+
+@pytest.fixture
+def waiting(rewritten_as, monkeypatch):
     """The rewritten member (a rebase nothing proves), scanned for real: (row, git, scan)."""
-    r, git, _ = rewritten
+    r, git, _ = rewritten_as
     return r, git, _scanner(r, monkeypatch)
 
 
@@ -2473,7 +2482,7 @@ def _publishes(r):
     return [d["sig"] for d in ws_state.load(r["card"])["dispatches"] if str(d.get("sig")).startswith("publish@")]
 
 
-@pytest.mark.parametrize("rewritten", ["ws-7", "fix-HEAD-check"], indirect=True)  # any workspace name: its key holds it
+@pytest.mark.parametrize("rewritten_as", ["ws-7", "fix-HEAD-check"], indirect=True)  # any workspace name: its key holds it
 def test_a_me_row_waiting_to_push_gets_the_publish_question_not_the_waiting_ping(waiting, monkeypatch):
     """Issue 665: rewritten head, its agent stopped on a reply asking only to push, so the row is yours → the publish question
     goes out instead of the agent-waiting ping (an open one closes); an answer on the agent-waiting ping is never the gate's
