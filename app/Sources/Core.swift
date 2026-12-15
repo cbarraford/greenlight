@@ -999,7 +999,7 @@ final class Core: ObservableObject {
                 self.onAnswer(q, text, r["agent"] as? Bool == true ? "sent" : "done", nil)
             case "chief":  // recorded (an id), or Chief's turn records it: Sent once it has; its turn's end is the last word
                 if r["id"] != nil { self.onAnswer(q, text, "sent", nil) }
-                self.send(msg, shown: text, on: h, answering: Answering(q: q, text: text))
+                self.send(msg, shown: text, on: h, answering: Answering(q: q, text: text, recorded: r["id"] != nil))
             case "stale":  // closed or answered otherwise there: it stays closed here too; the dashboard offers a question written for now
                 for i in self.questions.indices where self.questions[i].id == q.id { self.questions[i].answer = "(resolved: \(r["why"] as? String ?? "changed"))" }
                 self.onAnswer(q, text, "stale", r["why"] as? String ?? "the question changed")
@@ -1758,7 +1758,9 @@ final class Core: ObservableObject {
 
     private func finish(_ r: Run, ok: Bool, text: String, questionStatus: String? = nil, questionID: String? = nil) {
         ud.removeObject(forKey: pendingKey)
-        if let a = r.answering { if ok && !r.stopping { onAnswer(a.q, a.text, "done", nil) } else { answerBack(a.q, a.text, "failed", String(text.prefix(200))) } }
+        if let a = r.answering {  // a failed turn sends the question back, unless its host already recorded the answer (it stands there)
+            if ok && !r.stopping { onAnswer(a.q, a.text, "done", nil) } else if !a.recorded { answerBack(a.q, a.text, "failed", String(text.prefix(200))) }
+        }
         if !ok { keepDone(r.told + doneSince); r.told = [] }  // Chief may not have heard them: the next turn says them again
         log(.chief, name, ok ? .status : .failed, (ok ? "replied in \(fmt(Date().timeIntervalSince(r.start)))" : "ended: \(text)")
             + (outTok > 0 ? " · ↓ \(kfmt(outTok)) tokens" : "") + (ok && r.watch && text.lowercased().hasPrefix("(nothing)") ? " · nothing to ask" : ""))

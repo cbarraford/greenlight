@@ -124,7 +124,7 @@ func normalizeDelivery(_ raw: String?) -> String {
     }
 }
 /// An answer on its way (Core.answer): the dashboard's rows hear when it lands or fails.
-struct Answering { let q: Question; let text: String }
+struct Answering { let q: Question; let text: String; var recorded = false }  // recorded: decisions.py already holds this answer (its record id)
 
 /// autonomy.py's guess at a ping's answer: the option, how likely, and how many past answers of its kind (agree: picked it).
 struct Suggest: Codable { let choice: String; let prob: Double; let count: Int; let agree: Int }

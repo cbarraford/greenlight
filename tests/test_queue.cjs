@@ -1087,6 +1087,7 @@ test("Desk round: the last answer still sending keeps its row (not Round complet
   assert.deepEqual((await rows(page)).map(r => r.key), ["q:last"]);
   assert.match(await page.textContent("#dq .dqrow[data-key='q:last']"), /Sending “Go last”…/);
   assert.match(await page.textContent("#dq .dqhd .dqm"), /1 sending/);
+  assert.doesNotMatch(await page.textContent("#dq .dqft"), /Basement/, "no workspace: no Basement hint");
   assert.doesNotMatch(await page.textContent("#dq .dqhd .dqm"), /answered/, "no answered count before it lands");
   assert.doesNotMatch(await page.textContent("#dq .dqft"), /accept draft|choose|skip|snooze/, "nothing to accept, choose or put off on a sending row");
   await page.keyboard.press("z"); await page.keyboard.press("s");  // nothing to put off: it stays, not snoozed
@@ -1155,6 +1156,12 @@ test("Desk round: a question that takes the place of a raised MR's sign-off keep
   assert.equal(r.find(x => x.key === "m:sync-worker"), undefined, "its raised row gave way to the question");
   assert.equal(r.find(x => x.key === "q:loose"), undefined, "the unrelated goal question ranks behind the older ones and rolls over");
   assert.match(await page.textContent("#dq .dqroll"), /1 more item rolls over/);
+  // a question naming a goal-only workspace first and the raised MR second still waits on that merge
+  await page.keyboard.press("Escape");
+  await page.evaluate(([ps, asked]) => { window.mc.bell(asked.length, false, asked); window.mc.decisions({busy: false, claude: true, approvals: [], pings: ps}); window.mc.round({settled: 0, slot: "rank2"}) },
+    [[...olds, {...linked, id: "both", ws: ["goal-only", "sync-worker"]}], [{...linked, id: "both", ws: ["goal-only", "sync-worker"]}]]);
+  await page.waitForSelector("#dq[data-mode='round']");
+  assert.deepEqual((await rows(page))[0], {key: "q:both", tier: "merge", sel: true}, "its costliest workspace decides");
 });
 
 test("Desk round footer: Return's action is shown only where it does something; an armed pick says confirm and cancel", async page => {

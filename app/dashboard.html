@@ -6557,7 +6557,7 @@ function dqPingItem(q){
   const opts = arr(q.options).map(String), info = q.ping !== false && !opts.length, ws = arr(q.ws), send = t => { dqSendStart(q.id); ansPost({...q, ws}, t) };
   const sug = q.suggest && typeof q.suggest === "object" && q.suggest.choice ? q.suggest : null;
   const noteText = sug ? (sug.count ? `Suggested: ${sug.choice} (${sug.agree}/${sug.count} before)` : `Suggested: ${sug.choice}`) : null;
-  return {key: "q:" + q.id, sig: q.id, tier: info ? "info" : "ask", kind: String(q.kind || "").toLowerCase(), glyph: info ? "info" : "needs-fill", tone: info ? null : "--orange",
+  return {key: "q:" + q.id, sig: q.id, tier: info ? "info" : "ask", kind: String(q.kind || "").toLowerCase(), wsAll: ws.map(String), asker: q, glyph: info ? "info" : "needs-fill", tone: info ? null : "--orange",
     title: dqLine(q.text), text: String(q.text || "").trim().split("\n").slice(1).join("\n").trim(), meta: ws.length ? ws.join(", ") : "Greenlight", ts: num(q.ts), ...dqWs(ws[0], q),
     note: noteText,
     actions: [...opts.map(o => ({label: o, suggested: !!(sug && sug.choice === o), run: () => send(o)})), ...(info ? [{label: "Dismiss", run: () => post({cmd: "answerPing", id: q.id, text: "-", dismiss: true})}] : [])],
@@ -6624,15 +6624,17 @@ function dqCostBand(it){  // Desk round ranking: blocks a merge or an agent firs
   if (it.tier === "info") return "info";
   if (it.kind && DQ_MERGE_KINDS.has(it.kind)) return "merge";
   if (it.kind && DQ_AGENT_KINDS.has(it.kind)) return "agent";
-  if (it.ws && ui.snap) {
-    const p = arr(ui.snap.pucks).find(x => x.name === it.ws && (!it.path || x.path === it.path));
-    if (p) {
-      const st = p.asked || p.answering ? p.was : p.state;  // a question lifts its workspace to "needs": the merge or sign-off it took the place of still waits behind it
-      if ((st === "raised" && (arr(p.moves).length || (p.mr && p.mr.iid))) || p.step === "merge" || p.steward_drift) return "merge";
-      if (p.agent && p.agent.state === "waiting") return "agent";
-    }
+  if (!ui.snap) return "other";
+  // every workspace it names, each on the asking host (a ping's), else its own: the costliest wait decides
+  const ps = it.wsAll ? it.wsAll.map(n => arr(ui.snap.pucks).find(x => x.name === n && askedHere(it.asker, x))).filter(Boolean)
+    : it.ws ? arr(ui.snap.pucks).filter(x => x.name === it.ws && (!it.path || x.path === it.path)).slice(0, 1) : [];
+  let band = "other";
+  for (const p of ps) {
+    const st = p.asked || p.answering ? p.was : p.state;  // a question lifts its workspace to "needs": the merge or sign-off it took the place of still waits behind it
+    if ((st === "raised" && (arr(p.moves).length || (p.mr && p.mr.iid))) || p.step === "merge" || p.steward_drift) return "merge";
+    if (p.agent && p.agent.state === "waiting") band = "agent";
   }
-  return "other";
+  return band;
 }
 function dqRanked(items){
   const band = Object.fromEntries(DQ_ROUND_TIERS.map(([k], i) => [k, i]));
@@ -6883,7 +6885,7 @@ function queueEl(){
         h("button", {type: "button", class: "btn ico", "aria-label": "Close", title: "Close  Esc", onclick: dqClose}, icon("close", 14))),
       body,
       h("div", {class: "dqft"}, items.length ? [enterHint, h("span", {}, KBD("J"), KBD("K"), " move"), ...(cur && cur.sending ? [] : [h("span", {}, KBD("1–9"), " choose"), cur && cur.reply ? h("span", {}, KBD("R"), " reply") : null,
-        h("span", {}, KBD("S"), " skip"), h("span", {}, KBD("Z"), " snooze")]), h("span", {}, KBD("B"), " Basement")] : null, h("span", {}, KBD("Esc"), armedAct ? " cancel" : " close"),
+        h("span", {}, KBD("S"), " skip"), h("span", {}, KBD("Z"), " snooze")]), cur && cur.path ? h("span", {}, KBD("B"), " Basement") : null] : null, h("span", {}, KBD("Esc"), armedAct ? " cancel" : " close"),
         h("span", {class: "dqfl"},
           snzN ? h("button", {type: "button", class: "lnk", title: "Show snoozed items again", onclick: dqUnsnooze}, `${snzN} snoozed`) : null,
           h("button", {type: "button", class: "lnk", onclick: () => { dqClose(); post({cmd: "inbox"}) }}, "All questions…")))));

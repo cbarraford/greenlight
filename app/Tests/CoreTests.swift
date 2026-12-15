@@ -1856,6 +1856,19 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           perHost.count == 2 && Set(perHost.map(\.0)) == [hostNorm(host), hostNorm(qOther.host ?? "")]
           && perHost.allSatisfy { $0.1.count == 1 && $0.1[0]["reason"] as? String == "cleared" && $0.1[0]["key"] as? String == "@twin" })
 
+    // A Chief turn that fails after decisions.py recorded the answer (an id) leaves it answered: confirmed there, so not back
+    var chiefRec = Question(text: "Ship the docs?", options: ["Ship"], ping: true, key: "@chief-rec"); chiefRec.host = host; chiefRec.answer = "Ship"
+    var chiefNew = Question(text: "Ship the site?", options: ["Ship"], ping: true, key: "@chief-new"); chiefNew.host = host; chiefNew.answer = "Ship"
+    mainC.questions = [chiefRec, chiefNew]
+    responder = { r, _, _ in r.contains("chat.py send") ? ([#"{"e":"done","ok":false,"text":"turn failed"}"#], 0) : ([], 0) }
+    mainC.send("(Replying to your question: \"Ship the docs?\")\nShip", shown: "Ship", answering: Answering(q: chiefRec, text: "Ship", recorded: true))
+    spin(until: { mainC.run == nil })
+    mainC.send("(Replying to your question: \"Ship the site?\")\nShip", shown: "Ship", answering: Answering(q: chiefNew, text: "Ship"))
+    spin(until: { mainC.run == nil && mainC.questions.first { $0.key == "@chief-new" }?.answer == nil })
+    check("core: a failed Chief turn sends back only an answer its host hasn't recorded",
+          mainC.questions.first { $0.key == "@chief-rec" }?.answer == "Ship" && mainC.questions.first { $0.key == "@chief-new" }?.answer == nil)
+    mainC.questions = []
+
     // A quit while answers were on their way (verify send-back): at launch the asking host says which landed. Still open there:
     // back in the inbox to answer again; answered or closed there, or never sent from here: left as they are
     var cut = Question(text: "Review the finished build?", options: ["Review", "Later"], ping: true, key: "@build"); cut.host = host; cut.answer = "Review"; cut.delivering = true
