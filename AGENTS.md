@@ -25,6 +25,7 @@ the host: the checkout is `~/.claude/skills/greenlight`.
 - The app writes `ssh_exit`, `action`, `floor`, `voice`, `stage`, `app_start`, `js_error`, `prev_crash` (a launch after a crash or a kill),
   `notify {ping_kind, shown, why, reply}` (every banner shown or suppressed: `shown`, `quiet`, `policy_desk`, `policy_board`, `replaced`, `away`, `budget`),
   `ping_open {ping_kind, via, age_s}` (first open of a ping from a `banner`, `glance`, `queue`, `inbox` or `board`),
+  `round {n, settled, answered, secs}` (a Desk decision round finished or closed),
   `canvas_reset {page, reason, scale}` (a terminal pane repaired its canvas: `restored` after WebKit's GPU process restarted, `scale` when only its transform was lost),
   `hang {secs, wall_secs, slept, active, visible, screen_on, op, op_secs, last, last2, last3, last_ago}` (the main thread didn't
   answer for over 2 s: `secs` is awake time, `op` the handler it was in, from `Diag.enter`/`leave`, and `op_secs` its time in it;

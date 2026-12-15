@@ -1143,7 +1143,7 @@ func runInboxUnitTests(_ c: Core, check: (String, Bool) -> Void) {
     check("inbox: its own resolve closes its ping", c.waiting.allSatisfy { $0.key != "@stuck" })
 
     // Delivery policy (issue #636): banner vs desk vs board, quiet on top, AutonomyReport decode, Settings search
-    c.questions = []; c.unread = 0; c.lastBanner = nil
+    c.questions = []; c.unread = 0; c.lastBanner = nil; c.resetBannerBudget()
     let prevQuiet = ud.bool(forKey: "quiet"); defer { ud.set(prevQuiet, forKey: "quiet") }
     ud.set(false, forKey: "quiet")
     // 1. banner (and omitted delivery -> banner): raises banner, in waiting/decisions/asked, bumps unread
@@ -1215,6 +1215,7 @@ func runNotifyDiagUnitTests(check: (String, Bool) -> Void) {
         mainC.questions = []
     }
     mainC.questions = []
+    mainC.resetBannerBudget()
     ud.set(false, forKey: "quiet")
 
     // Token normalization: safe tokens preserved, @-keys stripped to kind, workspace names, free text and 25+ char IDs become "other"
@@ -1330,6 +1331,163 @@ func runNotifyDiagUnitTests(check: (String, Bool) -> Void) {
     let decoded = try? JSONDecoder().decode(Question.self, from: Data(legacyJSON.utf8))
     check("notify diag: legacy Question JSON decodes with nil kind and openedAt",
           decoded?.text == "old?" && decoded?.kind == nil && decoded?.openedAt == nil)
+}
+
+/// The Desk (issue #644): daily interrupt budget, always-interrupt exemptions, quiet settled counting, scheduled rounds, and `round` diag event.
+func runDeskUnitTests(check: (String, Bool) -> Void) {
+    func readDiagEvents() -> [[String: Any]] {
+        Diag.q.sync {}
+        guard let raw = try? String(contentsOf: Diag.url, encoding: .utf8) else { return [] }
+        return raw.split(separator: "\n").compactMap { line in
+            (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any]
+        }
+    }
+    let c = Core(session: 0)
+    let savedQuiet = ud.object(forKey: "quiet")
+    let savedBudget = ud.object(forKey: "bannerBudget")
+    let savedRounds = ud.object(forKey: "roundTimes")
+    let savedAlways = ud.object(forKey: "alwaysInterrupt")
+    let savedSettled = ud.object(forKey: "deskSettled")
+    let savedSlot = ud.object(forKey: "lastRoundSlot")
+    defer {
+        func restore(_ key: String, _ val: Any?) { if let val { ud.set(val, forKey: key) } else { ud.removeObject(forKey: key) } }
+        restore("quiet", savedQuiet); restore("bannerBudget", savedBudget); restore("roundTimes", savedRounds)
+        restore("alwaysInterrupt", savedAlways); restore("deskSettled", savedSettled); restore("lastRoundSlot", savedSlot)
+        c.resetBannerBudget()
+        c.questions = []; c.pucks = []; c.pendingRound = nil
+    }
+    ud.set(false, forKey: "quiet")
+    c.questions = []; c.pucks = []; c.lastBanner = nil; c.pendingRound = nil
+    c.bannerBudget = Core.defaultBannerBudget
+    c.alwaysInterrupt = Core.defaultAlwaysInterrupt
+    c.roundTimes = Core.defaultRoundTimes
+    c.deskSettledSinceLastRound = 0
+    c.lastRoundSlot = ""
+    c.resetBannerBudget()
+
+    // 1. Parsing round times and always-interrupt lists
+    check("desk: parseRoundTimes sorts, deduplicates, zero-pads, and ignores invalid entries",
+          Core.parseRoundTimesCSV("16:30, 8:30, 00:30, 12:30, 8:30, 25:00, bad, 12:99") == ["00:30", "08:30", "12:30", "16:30"]
+          && Core.parseRoundTimesCSV("") == []
+          && Core.parseAlwaysInterruptCSV("CI-Outage, forge-outage, ci-outage, bad text") == ["ci-outage", "forge-outage"])
+
+    // 2. Daily banner budget holds the 4th banner (why: budget), keeps item in waiting/decisions, and exempts always-interrupt kinds
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = TimeZone(secondsFromGMT: 0)!
+    func utc(_ y: Int, _ m: Int, _ d: Int, _ h: Int, _ min: Int) -> Date {
+        cal.date(from: DateComponents(year: y, month: m, day: d, hour: h, minute: min, second: 0))!
+    }
+    let day1 = utc(2026, 12, 14, 10, 0)
+    let day2 = utc(2026, 12, 15, 10, 0)
+    let baseEv = readDiagEvents().count
+
+    // An always-interrupt banner before regular banners does NOT consume a budget slot
+    c.notify(title: "Greenlight", body: "CI outage on release", subtitle: nil, reply: true, id: "ci-0", pingKind: "ci-outage", now: day1, calendar: cal)
+    let afterExempt0 = c.bannerBudgetUsed(on: day1, calendar: cal)
+
+    // 1st, 2nd, 3rd non-exempt banners show and consume the 3 daily slots
+    var shownBodies: [String] = []
+    for i in 1...3 {
+        c.lastBanner = nil
+        c.notify(title: "Greenlight", body: "watch \(i)", subtitle: nil, reply: true, id: "b-\(i)", pingKind: "watch", now: day1, calendar: cal)
+        if let t = c.lastBanner?["text"] as? String { shownBodies.append(t) }
+    }
+    // Replacing active banner b-1 does NOT consume an extra slot or get blocked
+    c.lastBanner = nil
+    c.notify(title: "Greenlight", body: "watch 1 updated", subtitle: nil, reply: true, id: "b-1", pingKind: "watch", now: day1, calendar: cal)
+    let replacedShown = c.lastBanner?["text"] as? String == "watch 1 updated"
+
+    // 4th distinct non-exempt banner is held by budget (logs shown=false, why=budget; lastBanner stays nil)
+    c.lastBanner = nil
+    c.notify(title: "Greenlight", body: "watch 4 held", subtitle: nil, reply: true, id: "b-4", pingKind: "watch", now: day1, calendar: cal)
+    let fourthHeld = c.lastBanner == nil
+
+    // Always-interrupt kind still banners even after budget is exhausted
+    c.lastBanner = nil
+    c.notify(title: "Greenlight", body: "Forge down", subtitle: nil, reply: true, id: "forge-1", pingKind: "forge-outage", now: day1, calendar: cal)
+    let exemptAfterFull = c.lastBanner?["text"] as? String == "Forge down"
+
+    // Next calendar day resets the budget: non-exempt banner shows again
+    c.lastBanner = nil
+    c.notify(title: "Greenlight", body: "day 2 watch", subtitle: nil, reply: true, id: "b-day2", pingKind: "watch", now: day2, calendar: cal)
+    let nextDayShown = c.lastBanner?["text"] as? String == "day 2 watch" && c.bannerBudgetUsed(on: day2, calendar: cal) == 1
+
+    let budgetEvs = Array(readDiagEvents().dropFirst(baseEv)).filter { $0["kind"] as? String == "notify" }
+    check("desk budget: holds 4th banner (why=budget), exempts always-interrupt, allows active replacement, resets next day",
+          afterExempt0 == 0
+          && shownBodies == ["watch 1", "watch 2", "watch 3"]
+          && replacedShown && fourthHeld && exemptAfterFull && nextDayShown
+          && budgetEvs.count == 8
+          && budgetEvs[5]["shown"] as? Bool == false && budgetEvs[5]["why"] as? String == "budget"
+          && budgetEvs[6]["shown"] as? Bool == true && budgetEvs[6]["why"] as? String == "shown")
+
+    // Also test through real Core.ping(): 4th banner ping stays in waiting/decisions for the next round
+    c.resetBannerBudget(); c.questions = []; c.lastBanner = nil
+    for i in 1...4 {
+        c.lastBanner = nil
+        c.ping(#"{"text": "ws-\#(i): watch?\nOptions: Yes | No", "key": "ws-\#(i)", "ping_kind": "watch", "delivery": "banner"}"#)
+    }
+    check("desk budget: 4th banner ping via Core.ping() suppresses banner but stays queued for the next round",
+          c.lastBanner == nil && c.waiting.count == 4 && c.waiting.last?.text == "ws-4: watch?")
+
+    // 3. Between rounds: desk items collect quietly; resolved items increment deskSettledSinceLastRound (board does not)
+    c.resetBannerBudget(); c.questions = []; c.pucks = []; c.lastBanner = nil; c.deskSettledSinceLastRound = 0; c.lastRoundSlot = ""
+    c.ping(#"{"text": "ws-d1: merge held?\nOptions: Merge | Hold", "key": "ws-d1", "ping_kind": "merge-held", "delivery": "desk"}"#)
+    c.ping(#"{"text": "ws-d2: review verdict?\nOptions: Approve | Hold", "key": "ws-d2", "ping_kind": "review-verdict", "delivery": "desk"}"#)
+    c.ping(#"{"text": "ws-d3: delete?\nOptions: Delete | Keep", "key": "ws-d3", "ping_kind": "delete-workspace", "delivery": "desk"}"#)
+    c.ping(#"{"text": "ws-b1: board note\nOptions: OK", "key": "ws-b1", "ping_kind": "goal", "delivery": "board"}"#)
+    c.ping(#"{"resolve": "ws-d2", "why": "merged"}"#)
+    c.ping(#"{"resolve": "ws-d3", "why": "deleted"}"#)
+    c.ping(#"{"resolve": "ws-b1", "why": "done"}"#)
+    check("desk collect: desk items collect quietly; only queued resolves count as settled without you",
+          c.lastBanner == nil && c.waiting.count == 1 && c.deskSettledSinceLastRound == 2)
+
+    // 4. Scheduled rounds: before 08:30 -> nil; at 08:30 -> fires once with N decisions + M settled, exempt from budget
+    let beforeRound = c.checkRound(now: utc(2026, 12, 14, 8, 25), calendar: cal)
+    // Add one ready-to-merge puck on the board so N = 2 (1 waiting desk ping + 1 raised puck)
+    c.pucks = [["name": "land-ws", "path": "/w/land-ws", "state": "raised", "owner": "me", "hidden": false]]
+    let atRound = c.checkRound(now: utc(2026, 12, 14, 8, 30), calendar: cal)
+    let roundBanner = c.lastBanner
+    let repeatRound = c.checkRound(now: utc(2026, 12, 14, 8, 35), calendar: cal)
+    let dqPings = (c.decisions["pings"] as? [[String: Any]]) ?? []
+    let dqRound = c.decisions["round"] as? [String: Any]
+    check("desk round: fires at 08:30 with exact count and settled, deduplicates slot, spends no banner budget, exposes kind+round in decisions",
+          beforeRound == nil
+          && atRound?.n == 2 && atRound?.settled == 2
+          && roundBanner?["text"] as? String == "Round: 2 decisions, 2 settled without you"
+          && roundBanner?["pingKind"] as? String == "round"
+          && ((roundBanner?["round"] as? [String: Any])?["settled"] as? Int == 2)
+          && repeatRound == nil
+          && c.deskSettledSinceLastRound == 0
+          && c.bannerBudgetUsed(on: utc(2026, 12, 14, 8, 30), calendar: cal) == 0
+          && dqPings.first?["kind"] as? String == "merge-held"
+          && (dqRound?["settled"] as? Int) == 2)
+
+    // Silent when N == 0 and settled == 0 at 12:30
+    c.questions = []; c.pucks = []; c.lastBanner = nil
+    let emptyRound = c.checkRound(now: utc(2026, 12, 14, 12, 30), calendar: cal)
+    check("desk round: silent when 0 decisions and 0 settled", emptyRound == nil && c.lastBanner == nil)
+
+    // Midnight-crossing catch-up: 23:50 slot checked at 00:05 next day fires once
+    c.roundTimes = ["23:50"]; c.lastRoundSlot = ""; c.deskSettledSinceLastRound = 1
+    let midnightRound = c.checkRound(now: utc(2026, 12, 15, 0, 5), calendar: cal)
+    check("desk round: midnight-crossing catch-up fires 23:50 slot at 00:05",
+          midnightRound?.slot == "2026-12-14 23:50" && midnightRound?.settled == 1)
+
+    // 5. recordRound logs `round {n, settled, answered, secs}` and clears pendingRound
+    let beforeRec = readDiagEvents().count
+    c.recordRound(n: 5, settled: 2, answered: 4, secs: 37.46)
+    let roundEvs = Array(readDiagEvents().dropFirst(beforeRec)).filter { $0["kind"] as? String == "round" }
+    check("desk diag: recordRound logs round {n, settled, answered, secs} and clears pendingRound",
+          c.pendingRound == nil && roundEvs.count == 1
+          && roundEvs[0]["n"] as? Int == 5 && roundEvs[0]["settled"] as? Int == 2
+          && roundEvs[0]["answered"] as? Int == 4 && roundEvs[0]["secs"] as? Double == 37.5)
+
+    // 6. Settings search matches Desk / rounds / budget
+    check("desk settings: search for desk, rounds, and budget finds Autonomy",
+          SettingsView.matches(SettingsView.gl, query: "desk").contains { $0.0 == "Autonomy" }
+          && SettingsView.matches(SettingsView.gl, query: "rounds").contains { $0.0 == "Autonomy" }
+          && SettingsView.matches(SettingsView.gl, query: "budget").contains { $0.0 == "Autonomy" })
 }
 
 /// Runs the main run loop until `done()` holds or `secs` pass: a fixed short spin flakes on a loaded runner, where the

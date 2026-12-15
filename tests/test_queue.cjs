@@ -441,6 +441,155 @@ test("opening a ping in the Decision Queue posts pingOpen once per ping across k
   ]);
 });
 
+test("Desk round: ranks by cost of waiting (merge and agent first), shows drafted answers, and Enter accepts them", async page => {
+  await page.evaluate(() => {
+    const mkPuck = (name, state, agent = "idle", extra = {}) => ({
+      name, path: "/w/" + name, project: "acme/widgets", goal: "Goal " + name, state, why: "", progress: 0,
+      steps: [], step_index: 0, step: "freeform", owner: "me", hidden: false, action: "", changed: null,
+      agent: {state: agent, type: "claude", last: agent === "waiting" ? "Which schema?" : "", since: 1700000005000, task: "", tool: "", input: ""},
+      mr: null, branch: "b-" + name, puck: null, sig: name + state + agent, built: true, ...extra,
+    });
+    window.mc.update({ts: 100, scanned: 100, pucks: [
+      mkPuck("wait-ws", "needs", "waiting"),
+      mkPuck("land-ws", "raised", "idle", {mr: {iid: 99, ref: "!99", state: "opened", title: "Ship 99", target_branch: "main"}, moves: [{kind: "merge", how: "Squash", target: "main"}]}),
+      mkPuck("goal-ws", "quiet", "idle"),
+    ]});
+    window.mc.decisions({busy: false, claude: true, approvals: [], pings: [
+      {id: "p-info", text: "FYI nightly report", options: [], ts: 1, ws: [], ping: true, delivery: "desk", kind: "bughunt-summary"},
+      {id: "p-goal", text: "Set a goal for goal-ws?", options: ["Set goal", "Park"], ts: 2, ws: ["goal-ws"], ping: true, delivery: "desk", kind: "goal"},
+      {id: "p-agent", text: "Agent stuck on lint", options: ["Retry", "Stop"], ts: 50, ws: ["goal-ws"], ping: true, delivery: "banner", kind: "agent-stuck"},
+      {id: "p-merge", text: "Merge !12 held by review", options: ["Merge now", "Keep held"], ts: 80, ws: [], ping: true, delivery: "desk", kind: "merge-held",
+        suggest: {choice: "Keep held", prob: 0.85, count: 6, agree: 5}},
+    ]});
+  });
+
+  await page.evaluate(() => window.mc.round({settled: 3, slot: "2026-12-14 08:30"}));
+  await page.waitForSelector("#dq[data-mode='round']");
+  assert.equal(await page.textContent("#dq .dqhd h2"), "Desk round");
+  assert.match(await page.textContent("#dq .dqhd .dqm"), /6 decisions · 3 settled without you/);
+
+  // Cost-of-waiting ranking: merge blockers first, then agent blockers, then other decisions, then info
+  assert.deepEqual((await rows(page)).map(r => [r.tier, r.key]), [
+    ["merge", "m:land-ws"],
+    ["merge", "q:p-merge"],
+    ["agent", "q:p-agent"],
+    ["agent", "w:wait-ws"],
+    ["other", "q:p-goal"],
+    ["info", "q:p-info"],
+  ]);
+
+  // Every row with actions displays its drafted answer (first option, or suggested option when present)
+  const drafts = await page.$$eval("#dq .dqrow", es => es.map(e => [e.dataset.key, e.querySelector(".dqdraft")?.textContent || ""]));
+  assert.deepEqual(drafts, [
+    ["m:land-ws", "↵ Merge !99"],
+    ["q:p-merge", "↵ Keep held"],
+    ["q:p-agent", "↵ Retry"],
+    ["w:wait-ws", ""],  // agent options load on selection
+    ["q:p-goal", "↵ Set goal"],
+    ["q:p-info", "↵ Dismiss"],
+  ]);
+
+  // Selected merge item: Enter arms first, second Enter confirms (safety preserved)
+  assert.equal((await sel(page)).key, "m:land-ws");
+  await page.keyboard.press("Enter");
+  assert.equal((await posts(page, "merge")).length, 0, "first Enter arms merge");
+  await page.keyboard.press("Enter");
+  assert.deepEqual((await posts(page, "merge")).map(m => m.path), ["/w/land-ws"]);
+
+  // Next item is q:p-merge whose drafted answer is the suggested option ("Keep held"): single Enter accepts it
+  assert.equal((await sel(page)).key, "q:p-merge");
+  assert.equal(await page.getAttribute("#dq .dqsel .dqa .btn[data-draft='true']", "data-i"), "1");
+  await page.keyboard.press("Enter");
+  assert.deepEqual((await posts(page, "answerPing")).slice(-1).map(m => [m.id, m.text]), [["p-merge", "Keep held"]]);
+
+  // Next item is q:p-agent whose drafted answer is first option ("Retry"): single Enter accepts it
+  assert.equal((await sel(page)).key, "q:p-agent");
+  await page.keyboard.press("Enter");
+  assert.deepEqual((await posts(page, "answerPing")).slice(-1).map(m => [m.id, m.text]), [["p-agent", "Retry"]]);
+
+  // Step past wait-ws to q:p-goal and accept its drafted first option with Enter
+  await page.keyboard.press("j");
+  assert.equal((await sel(page)).key, "q:p-goal");
+  await page.keyboard.press("Enter");
+  assert.deepEqual((await posts(page, "answerPing")).slice(-1).map(m => [m.id, m.text]), [["p-goal", "Set goal"]]);
+
+  // Close early: roundDone is emitted once with accurate n, settled, answered, secs
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$("#dq"), null);
+  const done = await posts(page, "roundDone");
+  assert.equal(done.length, 1);
+  assert.equal(done[0].n, 6);
+  assert.equal(done[0].settled, 3);
+  assert.equal(done[0].answered, 4);
+  assert.equal(typeof done[0].secs, "number");
+  assert.ok(done[0].secs >= 0);
+});
+
+test("Desk round: caps at 10 items and rolls the rest over without creeping; completing logs roundDone and can start next batch", async page => {
+  const pings = [];
+  for (let i = 1; i <= 14; i++) {
+    pings.push({
+      id: "p-" + i,
+      text: `Decision ${i}?\nOptions detail ${i}`,
+      options: [`Accept ${i}`, `Skip ${i}`],
+      ts: i * 10,
+      ws: [],
+      ping: true,
+      delivery: "desk",
+      kind: i <= 3 ? "merge-held" : i <= 6 ? "agent-stuck" : "goal",
+    });
+  }
+  await page.evaluate(ps => {
+    window.mc.update({ts: 500, scanned: 500, pucks: []});
+    window.mc.decisions({busy: false, claude: true, approvals: [], pings: ps, round: {slot: "2026-12-14 12:30", n: 14, settled: 2}});
+  }, pings);
+
+  // Open normal queue first, then click "Start round" button in the header
+  await open(page);
+  assert.equal((await rows(page)).length, 14, "normal Decision Queue shows all 14 items");
+  await page.click("#dq .dqmode");
+  await page.waitForSelector("#dq[data-mode='round']");
+
+  assert.equal((await rows(page)).length, 10, "Desk round caps at 10 items");
+  assert.deepEqual((await rows(page)).map(r => r.key), [
+    "q:p-1", "q:p-2", "q:p-3", "q:p-4", "q:p-5", "q:p-6", "q:p-7", "q:p-8", "q:p-9", "q:p-10",
+  ]);
+  assert.match(await page.textContent("#dq .dqroll"), /4 more items roll over to the next round/);
+  assert.match(await page.textContent("#dq .dqhd .dqm"), /10 decisions · 2 settled without you · 4 roll over/);
+
+  // Answer first item with Enter: 9 remain in this round (p-11 does NOT creep in)
+  await page.keyboard.press("Enter");
+  assert.equal((await rows(page)).length, 9, "answering 1 of 10 leaves 9 in the round");
+  assert.equal(await page.$("#dq .dqrow[data-key='q:p-11']"), null, "rolled-over item stays out of the current round");
+  assert.match(await page.textContent("#dq .dqroll"), /4 more items roll over to the next round/);
+
+  // Answer the remaining 9 items with Enter
+  for (let i = 0; i < 9; i++) await page.keyboard.press("Enter");
+  assert.match(await page.textContent("#dq .dqzero"), /Round complete/);
+  assert.match(await page.textContent("#dq .dqzero"), /10 answered\. 2 settled without you/);
+  assert.match(await page.textContent("#dq .dqzero"), /4 more items roll over to the next round/);
+
+  // roundDone posted immediately on completion (once)
+  const done1 = await posts(page, "roundDone");
+  assert.equal(done1.length, 1);
+  assert.equal(done1[0].n, 10);
+  assert.equal(done1[0].settled, 2);
+  assert.equal(done1[0].answered, 10);
+
+  // Clicking "Start next 4" opens a new round with the 4 rolled-over items
+  await page.click("#dq .dqzero button");
+  assert.deepEqual((await rows(page)).map(r => r.key), ["q:p-11", "q:p-12", "q:p-13", "q:p-14"]);
+  assert.equal(await page.$("#dq .dqroll"), null, "no more roll-over items left");
+
+  // Switching to "Show all" finishes that round (0 answered) and switches back to queue mode
+  await page.click("#dq .dqmode");
+  assert.equal(await page.getAttribute("#dq", "data-mode"), "queue");
+  const done2 = await posts(page, "roundDone");
+  assert.equal(done2.length, 2);
+  assert.equal(done2[1].n, 4);
+  assert.equal(done2[1].answered, 0);
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

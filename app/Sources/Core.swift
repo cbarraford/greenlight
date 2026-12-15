@@ -897,6 +897,7 @@ final class Core: ObservableObject {
             let ws = (q.ws?.isEmpty == false ? q.ws : nil) ?? q.about.map { [$0] } ?? []
             var row: [String: Any] = ["id": q.id.uuidString, "text": q.text, "options": q.options, "ts": q.ts.timeIntervalSince1970, "ws": ws, "ping": q.ping, "delivery": q.deliveryPolicy]
                 .merging(hostFields(q)) { $1 }
+            if let k = q.kind, !k.isEmpty { row["kind"] = k }
             if let s = q.suggest { row["suggest"] = ["choice": s.choice, "prob": s.prob, "count": s.count, "agree": s.agree] }
             return row
         }
@@ -906,7 +907,9 @@ final class Core: ObservableObject {
              "switchTo": canApprove(m) ? "" : harnessDisplayName(m.approvals.first(where: \.runnable)?.engine ?? "claude"),
              "calls": m.approvals.map { ["tool": $0.tool, "what": String($0.what.prefix(4000)), "kind": $0.kind ?? "rule", "always": $0.always ?? []] }]
         }
-        return ["pings": pings, "approvals": approvals, "busy": run != nil || clearing != 0, "claude": isClaude]
+        var out: [String: Any] = ["pings": pings, "approvals": approvals, "busy": run != nil || clearing != 0, "claude": isClaude]
+        if let pr = pendingRound { out["round"] = ["slot": pr.slot, "n": pr.n, "settled": pr.settled] }
+        return out
     }
     var decisionsKey: String {
         (try? JSONSerialization.data(withJSONObject: decisions, options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? ""
@@ -1834,6 +1837,7 @@ final class Core: ObservableObject {
                 questions[i].answer = "(resolved: \(why))"
                 activeBannerIDs.remove(bannerKey(for: questions[i]))
                 if replyingTo == questions[i].id { replyingTo = nil }
+                if questions[i].inQueue { deskSettledSinceLastRound += 1 }
             }
             return
         }
@@ -1966,10 +1970,181 @@ final class Core: ObservableObject {
         Diag.event("ping_open", fields)
     }
 
+    // MARK: The Desk: scheduled rounds and daily interrupt budget (#644)
+
+    static let defaultRoundTimes = ["08:30", "12:30", "16:30", "00:30"]
+    static let defaultBannerBudget = 3
+    static let defaultAlwaysInterrupt = ["ci-outage", "forge-outage", "automation-failed"]
+    static let roundCatchUpSecs: TimeInterval = 30 * 60
+
+    struct RoundState: Equatable {
+        let slot: String
+        let n: Int
+        let settled: Int
+        let firedAt: Date
+    }
+
+    // --uitest starts with no rounds and no budget unless a test sets them: the wall clock mustn't post a round banner, or a
+    // fourth banner vanish, mid-suite (its tests read `lastBanner`).
+    @Published var roundTimes: [String] = ud.stringArray(forKey: "roundTimes") ?? (uitest ? [] : Core.defaultRoundTimes) {
+        didSet { ud.set(roundTimes, forKey: "roundTimes") }
+    }
+    @Published var roundTimesDraft: String = (ud.stringArray(forKey: "roundTimes") ?? (uitest ? [] : Core.defaultRoundTimes)).joined(separator: ", ")
+    @Published var bannerBudget: Int = (ud.object(forKey: "bannerBudget") as? Int) ?? (uitest ? -1 : Core.defaultBannerBudget) {
+        didSet { ud.set(bannerBudget, forKey: "bannerBudget") }
+    }
+    @Published var alwaysInterrupt: [String] = ud.stringArray(forKey: "alwaysInterrupt") ?? Core.defaultAlwaysInterrupt {
+        didSet { ud.set(alwaysInterrupt, forKey: "alwaysInterrupt") }
+    }
+    @Published var alwaysInterruptDraft: String = (ud.stringArray(forKey: "alwaysInterrupt") ?? Core.defaultAlwaysInterrupt).joined(separator: ", ")
+    func syncDeskDrafts() {
+        roundTimesDraft = roundTimes.joined(separator: ", ")
+        alwaysInterruptDraft = alwaysInterrupt.joined(separator: ", ")
+    }
+    func commitRoundTimes() {
+        let parsed = Self.parseRoundTimesCSV(roundTimesDraft)
+        roundTimes = parsed
+        roundTimesDraft = parsed.joined(separator: ", ")
+    }
+    func commitAlwaysInterrupt() {
+        let parsed = Self.parseAlwaysInterruptCSV(alwaysInterruptDraft)
+        alwaysInterrupt = parsed
+        alwaysInterruptDraft = parsed.joined(separator: ", ")
+    }
+    var deskSettledSinceLastRound: Int {
+        get { max(0, ud.integer(forKey: "deskSettled")) }
+        set { ud.set(max(0, newValue), forKey: "deskSettled") }
+    }
+    var lastRoundSlot: String {
+        get { ud.string(forKey: "lastRoundSlot") ?? "" }
+        set { ud.set(newValue, forKey: "lastRoundSlot") }
+    }
+    var pendingRound: RoundState?
+
+    var alwaysInterruptSet: Set<String> {
+        Set(alwaysInterrupt.map { Self.normalizePingKind($0) })
+    }
+
+    static func parseRoundTimes(_ raw: [String]) -> [(hour: Int, minute: Int, label: String)] {
+        var seen = Set<Int>()
+        var out: [(hour: Int, minute: Int, label: String)] = []
+        for item in raw {
+            let s = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            let parts = s.split(separator: ":", omittingEmptySubsequences: false)
+            guard parts.count == 2,
+                  let h = Int(parts[0]), let m = Int(parts[1]),
+                  (0...23).contains(h), (0...59).contains(m) else { continue }
+            let key = h * 60 + m
+            if seen.insert(key).inserted {
+                out.append((h, m, String(format: "%02d:%02d", h, m)))
+            }
+        }
+        return out.sorted { ($0.hour * 60 + $0.minute) < ($1.hour * 60 + $1.minute) }
+    }
+
+    static func parseRoundTimesCSV(_ text: String) -> [String] {
+        parseRoundTimes(text.split(whereSeparator: { $0 == "," || $0 == " " || $0 == "\n" }).map(String.init)).map(\.label)
+    }
+
+    static func parseAlwaysInterruptCSV(_ text: String) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for raw in text.split(whereSeparator: { $0 == "," || $0 == "\n" }) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let tok = normalizePingKind(trimmed)
+            guard tok != "other" || trimmed.lowercased() == "other" else { continue }
+            if seen.insert(tok).inserted { out.append(tok) }
+        }
+        return out
+    }
+
+    static func localDayKey(_ date: Date, calendar: Calendar = .current) -> String {
+        let c = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+    }
+
+    func bannerBudgetUsed(on now: Date = Date(), calendar: Calendar = .current) -> Int {
+        let day = Self.localDayKey(now, calendar: calendar)
+        guard ud.string(forKey: "bannerBudgetDay") == day else { return 0 }
+        return max(0, ud.integer(forKey: "bannerBudgetUsed"))
+    }
+
+    private func setBannerBudgetUsed(_ count: Int, day: String) {
+        ud.set(day, forKey: "bannerBudgetDay")
+        ud.set(max(0, count), forKey: "bannerBudgetUsed")
+    }
+
+    func resetBannerBudget() {
+        ud.removeObject(forKey: "bannerBudgetDay")
+        ud.removeObject(forKey: "bannerBudgetUsed")
+    }
+
+    /// Actionable decisions waiting across pings, Chief approvals, and board workspaces (matches dashboard.html's dqCount).
+    func roundDecisionCount(now: Date = Date()) -> Int {
+        let actionablePings = waiting.filter { !$0.ping || !$0.options.isEmpty }.count
+        let openApprovals = msgs.filter {
+            $0.decided == nil && !$0.approvals.isEmpty && ($0.approvalsAt.map { now.timeIntervalSince($0) < Self.approvalTTL } ?? true)
+        }.count
+        var boardDecisions = 0
+        for p in pucks {
+            let owner = p["owner"] as? String ?? ""
+            let hidden = p["hidden"] as? Bool ?? false
+            if hidden || owner == "parked" { continue }
+            if agentState(p) == "waiting" { boardDecisions += 1 }
+            if p["steward_drift"] != nil && !(p["steward_drift"] is NSNull) { boardDecisions += 1 }
+            if p["state"] as? String == "raised" { boardDecisions += 1 }
+        }
+        return actionablePings + openApprovals + boardDecisions
+    }
+
+    /// Checks whether a scheduled round slot is due; fires at most once per slot with "Round: N decisions, M settled without you".
+    @discardableResult
+    func checkRound(now: Date = Date(), calendar: Calendar = .current) -> RoundState? {
+        let slots = Self.parseRoundTimes(roundTimes)
+        guard !slots.isEmpty else { return nil }
+        var due: (slotKey: String, date: Date)?
+        for dayOffset in [-1, 0] {
+            guard let baseDate = calendar.date(byAdding: .day, value: dayOffset, to: now) else { continue }
+            let day = Self.localDayKey(baseDate, calendar: calendar)
+            let dayParts = calendar.dateComponents([.year, .month, .day], from: baseDate)
+            for s in slots {
+                var comps = dayParts
+                comps.hour = s.hour; comps.minute = s.minute; comps.second = 0
+                guard let slotDate = calendar.date(from: comps) else { continue }
+                let delta = now.timeIntervalSince(slotDate)
+                if delta >= 0 && delta < Self.roundCatchUpSecs {
+                    if due == nil || slotDate > due!.date { due = ("\(day) \(s.label)", slotDate) }
+                }
+            }
+        }
+        guard let due, due.slotKey != lastRoundSlot else { return nil }
+        lastRoundSlot = due.slotKey
+        let n = roundDecisionCount(now: now)
+        let settled = deskSettledSinceLastRound
+        deskSettledSinceLastRound = 0
+        guard n > 0 || settled > 0 else { return nil }
+        let state = RoundState(slot: due.slotKey, n: n, settled: settled, firedAt: now)
+        pendingRound = state
+        let body = "Round: \(n) \(n == 1 ? "decision" : "decisions"), \(settled) settled without you"
+        notify(title: name, body: body, subtitle: nil, reply: false, id: "round:\(due.slotKey)",
+               delivery: "banner", pingKind: "round", countsAgainstBudget: false,
+               roundMeta: ["slot": due.slotKey, "n": n, "settled": settled], now: now, calendar: calendar)
+        return state
+    }
+
+    func recordRound(n: Int, settled: Int, answered: Int, secs: Double) {
+        pendingRound = nil
+        if Self.suppressNotifyDiag { return }
+        let clampedSecs = (max(0.0, secs) * 10).rounded() / 10
+        Diag.event("round", ["n": max(0, n), "settled": max(0, settled), "answered": max(0, answered), "secs": clampedSecs])
+    }
+
     /// Same `id` (a workspace key) replaces that workspace's earlier banner in Notification Center instead of stacking.
     var lastBanner: [String: Any]?  // --uitest only: the last banner's userInfo
     func notify(title: String, body: String, subtitle: String?, reply: Bool = true, id: String? = nil, questionID: UUID? = nil, freeform: Bool = false,
-                pane: [String: Any]? = nil, delivery: String = "banner", pingKind: String = "other", suppressWhy: String? = nil, ts: Date = Date()) {  // pane: a Basement ping's {wid, pane, ws}, so a click opens that pane, not the inbox
+                pane: [String: Any]? = nil, delivery: String = "banner", pingKind: String = "other", suppressWhy: String? = nil, ts: Date = Date(),
+                countsAgainstBudget: Bool = true, roundMeta: [String: Any]? = nil, now: Date = Date(), calendar: Calendar = .current) {  // pane: a Basement ping's {wid, pane, ws}, so a click opens that pane, not the inbox
         if Self.suppressNotifyDiag { return }  // a dev copy or --selftest doesn't repeat Greenlight's banners or log them
         let pk = Self.normalizePingKind(pingKind)
         let canReply = reply && session == 0
@@ -1984,11 +2159,22 @@ final class Core: ObservableObject {
         }
         let bid = id ?? UUID().uuidString
         let didReplace = id.map { activeBannerIDs.contains($0) } == true
+        let budgetApplies = countsAgainstBudget && pk != "round" && pk != "expired" && !didReplace && !alwaysInterruptSet.contains(pk) && bannerBudget >= 0
+        if budgetApplies {
+            let day = Self.localDayKey(now, calendar: calendar)
+            let used = bannerBudgetUsed(on: now, calendar: calendar)
+            if used >= bannerBudget {
+                logNotify(pingKind: pk, shown: false, why: "budget", reply: canReply)
+                return
+            }
+            setBannerBudgetUsed(used + 1, day: day)
+        }
         if let id { activeBannerIDs.insert(id) }
         var info: [String: Any] = ["text": body, "bannerID": bid, "openID": UUID().uuidString, "pingKind": pk, "pingTs": ts.timeIntervalSince1970]
         if let questionID { info["questionID"] = questionID.uuidString }
         if freeform { info["freeform"] = true }
         if let pane { info["pane"] = pane }
+        if let roundMeta { info["round"] = roundMeta }
         if uitest || unittest { lastBanner = info }  // the banner it would post: uitest clicks it through App.bannerClicked; unittest inspects it
         logNotify(pingKind: pk, shown: true, why: didReplace ? "replaced" : "shown", reply: canReply)
         if selftest || uitest { return }  // fake pings / --uitest / --unittest shouldn't pop banners on the real Mac

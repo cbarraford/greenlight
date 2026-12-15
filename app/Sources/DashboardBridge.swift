@@ -49,7 +49,7 @@ extension App {
         if cmd == "error" {
             NSLog("greenlight page error: %@", String(describing: b["m"] ?? ""))
             Diag.event("js_error", ["page": "dashboard", "name": b["name"] ?? NSNull(), "line": b["line"] ?? NSNull(), "col": b["col"] ?? NSNull()])
-        } else if cmd != "ready" && cmd != "context" && cmd != "pingOpen" { Diag.event("action", ["cmd": cmd]) }  // the command, never its payload
+        } else if cmd != "ready" && cmd != "context" && cmd != "pingOpen" && cmd != "roundDone" { Diag.event("action", ["cmd": cmd]) }  // the command, never its payload
         if ["run", "merge", "undraft", "signoff", "ask", "answer", "answerPing", "approve", "deny", "park", "basement", "connectSession", "editPrompt", "steward", "fullsend", "askChief", "resetAttempts", "tree", "goal"].contains(cmd) { greenlight.active() }
         if cmd == "detach", let v = b["view"] as? String { detach(v) }
         if cmd == "unpick" {  // a click on a lit hex clears them in every window (on its chat's)
@@ -96,6 +96,14 @@ extension App {
         if cmd == "pingOpen", let id = b["id"] as? String, let qid = UUID(uuidString: id) {
             let via = (b["via"] as? String).flatMap { Core.pingOpenViaTokens.contains($0) ? $0 : nil } ?? "queue"
             greenlight.recordPingOpen(id: qid, via: via)
+        }
+        if cmd == "roundDone" {
+            let n = max(0, (b["n"] as? NSNumber)?.intValue ?? 0)
+            let settled = max(0, (b["settled"] as? NSNumber)?.intValue ?? 0)
+            let answered = max(0, (b["answered"] as? NSNumber)?.intValue ?? 0)
+            let secs = max(0.0, (b["secs"] as? NSNumber)?.doubleValue ?? 0.0)
+            greenlight.recordRound(n: n, settled: settled, answered: answered, secs: secs)
+            pushedDecisions = ""; tick()
         }
         // An answer from a lifted workspace's page: the same as answering that question in the bell.
         if cmd == "answerPing", let id = b["id"] as? String, let text = b["text"] as? String,

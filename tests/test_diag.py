@@ -734,6 +734,8 @@ def test_attention_summary_and_privacy(diag_env, monkeypatch):
     for via in ("banner", "glance", "queue", "inbox", "board"):
         rec = {"kind": "ping_open", "ping_kind": "agent-finished", "via": via, "age_s": 14.5}
         assert diag.clean(rec) == rec, via
+    round_rec = {"kind": "round", "n": 6, "settled": 3, "answered": 5, "secs": 42.5}
+    assert diag.clean(round_rec) == round_rec
     assert diag.clean({"kind": "notify", "ping_kind": "Fix login for ACME", "why": "not a token", "via": FAKE_SYM_PATH}) == {"kind": "notify", "dropped": 3}
 
     app = diag_env / "app.jsonl"
@@ -766,9 +768,20 @@ def test_attention_summary_and_privacy(diag_env, monkeypatch):
         {"ts": day1 + 100, "kind": "ping_open", "ping_kind": "agent-stuck", "via": "banner", "age_s": 10.0},
         {"ts": day1 + 200, "kind": "ping_open", "ping_kind": "watch", "via": "glance", "age_s": 30.0},
         {"ts": day3 + 200, "kind": "ping_open", "ping_kind": "agent-finished", "via": "queue", "age_s": 120.0},
+        # Desk rounds across 3 days: Day 1 = 2, Day 2 = 4, Day 3 = 3 (median 3, p90 4)
+        {"ts": day1 + 300, "kind": "round", "n": 4, "settled": 2, "answered": 4, "secs": 20.0},
+        {"ts": day1 + 600, "kind": "round", "n": 3, "settled": 1, "answered": 2, "secs": 35.0},
+        {"ts": day2 + 300, "kind": "round", "n": 5, "settled": 0, "answered": 5, "secs": 40.0},
+        {"ts": day2 + 400, "kind": "round", "n": 2, "settled": 3, "answered": 2, "secs": 15.0},
+        {"ts": day2 + 500, "kind": "round", "n": 1, "settled": 0, "answered": 1, "secs": 10.0},
+        {"ts": day2 + 600, "kind": "round", "n": 6, "settled": 4, "answered": 5, "secs": 90.0},
+        {"ts": day3 + 300, "kind": "round", "n": 3, "settled": 2, "answered": 3, "secs": 25.0},
+        {"ts": day3 + 400, "kind": "round", "n": 2, "settled": 1, "answered": 2, "secs": 30.0},
+        {"ts": day3 + 500, "kind": "round", "n": 1, "settled": 0, "answered": 1, "secs": 12.0},
         # Malformed / private values must never crash or leak into summary.attention
         {"ts": 1e20, "kind": "notify", "ping_kind": "Fix login for ACME users", "shown": False, "why": "Fix login for ACME users"},
         {"ts": day3 + 250, "kind": "ping_open", "ping_kind": "agent-stuck", "via": "Fix login for ACME", "age_s": -5.0},
+        {"ts": 1e20, "kind": "round", "n": -1, "settled": True, "answered": "ACME", "secs": -9.0},
     ]
     app.write_text("".join(json.dumps({"comp": "app", "v": "412", "run": "abcd1234", **r}) + "\n" for r in rows))
     s = diag.summary(0)
@@ -778,19 +791,31 @@ def test_attention_summary_and_privacy(diag_env, monkeypatch):
     assert att["suppressed"] == {"quiet": 5, "away": 1, "budget": 1, "other": 1, "policy_board": 1, "policy_desk": 1, "replaced": 1}, att
     assert att["by_kind"] == {"agent-finished": 3, "agent-stuck": 2, "check-in": 1, "watch": 1}, att
     assert att["open"] == {"n": 4, "via": {"banner": 1, "glance": 1, "other": 1, "queue": 1}, "median_age_s": 30.0, "p90_age_s": 120.0}, att
+    assert att["rounds"] == {
+        "n": 10,
+        "per_day": {"days": 3, "median": 3, "p90": 4},
+        "decisions": 27,
+        "settled": 13,
+        "answered": 25,
+        "median_secs": 25.0,
+        "p90_secs": 90.0,
+    }, att
     assert "ACME" not in json.dumps(att)
 
     # Empty trail
     assert diag.attention([]) == {
         "shown": 0, "shown_per_day": {"days": 0}, "suppressed": {}, "by_kind": {}, "open": {"n": 0, "via": {}},
+        "rounds": {"n": 0, "per_day": {"days": 0}, "decisions": 0, "settled": 0, "answered": 0},
     }
 
-    # Export bundle includes summary.attention and preserves clean notify / ping_open events
+    # Export bundle includes summary.attention and preserves clean notify / ping_open / round events
     monkeypatch.setattr(diag, "doctor", lambda: {"ok": True, "checks": []})
     b = diag.bundle(0)
-    assert b["summary"]["attention"]["shown"] == 7 and "ACME" not in json.dumps(b)
+    assert b["summary"]["attention"]["shown"] == 7 and b["summary"]["attention"]["rounds"]["per_day"] == {"days": 3, "median": 3, "p90": 4}
+    assert "ACME" not in json.dumps(b)
     assert any(e.get("kind") == "notify" and e.get("why") == "quiet" for e in b["events"])
     assert any(e.get("kind") == "ping_open" and e.get("via") == "banner" for e in b["events"])
+    assert any(e.get("kind") == "round" and e.get("n") == 4 and e.get("settled") == 2 for e in b["events"])
 
 
 def test_outbox_carries_privacy_safe_kind(diag_env, monkeypatch):

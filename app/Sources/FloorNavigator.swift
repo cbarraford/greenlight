@@ -182,6 +182,13 @@ extension App {
         DispatchQueue.main.async { self.window.makeFirstResponder(self.fluid) }  // pull focus out of the native chat composer so j/k/1-9/Esc hit the queue
         fluid.callJS("window.mc && mc.queue", [away])
     }
+    /// Opens the Decision Queue in Desk Round mode (from a round banner click).
+    func openRound(settled: Int = 0, slot: String = "") {
+        lastQueue = Date(); greenlight.inboxOpen = false
+        if !headedUp { ride(up: true) } else if !riding { show() }
+        DispatchQueue.main.async { self.window.makeFirstResponder(self.fluid) }
+        fluid.callJS("window.mc && mc.round", [["settled": max(0, settled), "slot": slot]])
+    }
     @objc func appGoUp() { goUp(in: keyCenterWindow) }
     /// ⌘⇧G in window `k`: a second Center's Basement or popped-out chat goes up to that Center; in that Center, it stays up (issue
     /// 450). Anywhere else, the main window's.

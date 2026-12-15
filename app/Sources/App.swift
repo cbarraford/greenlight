@@ -2891,6 +2891,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if projectsLoaded { refreshProjects() } }
         if greenlight.run != nil { greenlight.now = Date() }
         greenlight.checkIn()
+        greenlight.checkRound()
         greenlight.watchTurn()  // one held back by a running turn or the 5-minute gap
         if let p = treesProc, Date().timeIntervalSince(treesAt) > 60 { p.terminate() }  // hung (a dead link, a sleep): its exit marks the list stale, the next tick asks again
         if let p = localTreesProc, Date().timeIntervalSince(localTreesAt) > 60 { p.terminate() }  // the Mac's, as the server's
@@ -2912,7 +2913,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
         }
         let hasPendingApprovals = greenlight.msgs.contains { !$0.approvals.isEmpty && $0.decided == nil }
-        let dqSig = "\(greenlight.questionsRev):\(greenlight.approvalsRev):\(greenlight.run != nil):\(greenlight.clearing != 0):\(greenlight.isClaude):\(host):\(greenlight.chatHost)"
+        let dqSig = "\(greenlight.questionsRev):\(greenlight.approvalsRev):\(greenlight.run != nil):\(greenlight.clearing != 0):\(greenlight.isClaude):\(greenlight.pendingRound?.slot ?? ""):\(host):\(greenlight.chatHost)"
         if pushedDecisions.isEmpty || hasPendingApprovals || pushedDecisionsSig != dqSig {
             pushedDecisionsSig = dqSig
             let dq = greenlight.decisionsKey  // the Decision Queue's pings and Chief approvals (⌘⇧U), re-pushed when any changes
@@ -3318,9 +3319,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         done()
     }
 
-    /// A banner clicked (not replied to), by its userInfo: a Basement ping's pane, else the inbox in Center.
+    /// A banner clicked (not replied to), by its userInfo: a Desk round, a Basement ping's pane, else the inbox in Center.
     func bannerClicked(_ info: [AnyHashable: Any]) {
         greenlight.recordPingOpen(info: info, via: "banner")
+        if let round = info["round"] as? [String: Any] {
+            let settled = (round["settled"] as? NSNumber)?.intValue ?? 0
+            let slot = round["slot"] as? String ?? ""
+            openRound(settled: settled, slot: slot)
+            return
+        }
         if let p = info["pane"] as? [String: Any], let wid = p["wid"] as? Int, let number = p["windowNumber"] as? Int, let id = p["pane"] as? Int {
             return toPane(wid: wid, windowNumber: number, pane: id, ws: p["ws"] as? String ?? "", session: p["session"] as? String ?? "")
         }

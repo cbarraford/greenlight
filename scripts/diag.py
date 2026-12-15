@@ -758,13 +758,46 @@ def app_health(events):
     return {"sample": sample, "hang": hang}
 
 
+def _utc_day(ts):
+    if not isinstance(ts, (int, float)) or isinstance(ts, bool) or not math.isfinite(ts):
+        return None
+    with contextlib.suppress(OverflowError, OSError, ValueError):
+        return time.strftime("%Y-%m-%d", time.gmtime(ts))
+    return None
+
+
+def _round_summary(rounds):
+    """Roll up `round {n, settled, answered, secs}` events into counts, per-day distribution, totals and duration."""
+    by_day: dict[str, int] = {}
+    for e in rounds:
+        if day := _utc_day(e.get("ts")):
+            by_day[day] = by_day.get(day, 0) + 1
+    daily = list(by_day.values())
+    secs = [e["secs"] for e in rounds
+            if isinstance(e.get("secs"), (int, float)) and not isinstance(e.get("secs"), bool)
+            and math.isfinite(e["secs"]) and e["secs"] >= 0]
+
+    def total(k):
+        return sum(e[k] for e in rounds if isinstance(e.get(k), int) and not isinstance(e.get(k), bool) and e[k] >= 0)
+
+    return {
+        "n": len(rounds),
+        "per_day": {"days": len(daily), "median": pct(daily, .5), "p90": pct(daily, .9)} if daily else {"days": 0},
+        "decisions": total("n"),
+        "settled": total("settled"),
+        "answered": total("answered"),
+        **({"median_secs": pct(secs, .5), "p90_secs": pct(secs, .9)} if secs else {}),
+    }
+
+
 def attention(events):
-    """The app's `notify` and `ping_open` trail: banners shown per UTC day (median, p90), suppressed by reason,
-    shown by ping_kind, and first-open latency (median/p90 `age_s`, broken down by `via`)."""
+    """The app's `notify`, `ping_open`, and `round` trail: banners shown per UTC day (median, p90), suppressed by reason,
+    shown by ping_kind, first-open latency (median/p90 `age_s`, broken down by `via`), and Desk rounds per day."""
     notifies = [e for e in events if e.get("kind") == "notify"]
     shown = [e for e in notifies if e.get("shown") is True]
     suppressed = [e for e in notifies if e.get("shown") is False]
     opens = [e for e in events if e.get("kind") == "ping_open"]
+    rounds = [e for e in events if e.get("kind") == "round"]
 
     def tally(xs, k, default=None):
         out: dict[str, int] = {}
@@ -778,11 +811,8 @@ def attention(events):
 
     by_day: dict[str, int] = {}
     for e in notifies:
-        ts = e.get("ts")
-        if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts):
-            with contextlib.suppress(OverflowError, OSError, ValueError):
-                day = time.strftime("%Y-%m-%d", time.gmtime(ts))
-                by_day[day] = by_day.get(day, 0) + (1 if e.get("shown") is True else 0)
+        if day := _utc_day(e.get("ts")):
+            by_day[day] = by_day.get(day, 0) + (1 if e.get("shown") is True else 0)
     daily = list(by_day.values())
     ages = [e["age_s"] for e in opens
             if isinstance(e.get("age_s"), (int, float)) and not isinstance(e.get("age_s"), bool)
@@ -797,6 +827,7 @@ def attention(events):
             "via": tally(opens, "via", default="other"),
             **({"median_age_s": pct(ages, .5), "p90_age_s": pct(ages, .9)} if ages else {}),
         },
+        "rounds": _round_summary(rounds),
     }
 
 
