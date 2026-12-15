@@ -3448,7 +3448,7 @@ def test_a_members_worker_brief_says_not_to_ask_about_lifecycle_steps(gl_home: P
 
 def test_a_members_lost_step_question_is_not_asked_again(gl_home: Path, tmp_path: Path) -> None:
     """Issue 667 review: a member's session that ended on "Should I start a fresh verifier?" left that question for the
-    next worker with "ask it again", contradicting the Full send rule. A member's replay says to do the step instead;
+    next worker with "ask it again", contradicting the Full send rule. A member's replay says not to re-ask a lifecycle step: do its own part, end the turn;
     a non-member's replay is unchanged."""
     wt = tmp_path / "wt7"
     wt.mkdir()
@@ -3459,10 +3459,12 @@ def test_a_members_lost_step_question_is_not_asked_again(gl_home: Path, tmp_path
     q = "Should I start a fresh verifier?"
     greenlight.remember_ask(r["id"], q)
     plain = orchestrate.brief(r, ws_state.load("ws-7"))
-    assert q in plain and "ask it again" in plain and orchestrate.LOST_STEP_QUESTION not in plain
+    again = "If the user's answer isn't in this brief, ask it again with the AskUserQuestion tool"
+    assert q in plain and again in plain and orchestrate.LOST_STEP_QUESTION not in plain
     fullsend.set_member(str(wt), "ws-7", "ws-7", True, wid="wt-7", branch="b7")
     greenlight.remember_ask(r["id"], q)  # the first brief handed it over: save it again for the member's brief
     member = orchestrate.brief(r, ws_state.load("ws-7"))
-    assert q in member and "ask it again" in member
-    assert "don't ask it again: do the step and end your turn" in member
-    assert member.index("don't ask it again: do the step") > member.index(q)  # the exception follows the replayed question
+    assert q in member and again in member  # a genuine user question is still asked again
+    assert "don't ask it again: do only your own brief's part and end your turn" in member
+    assert "Still ask it when the lifecycle says to ask me" in member  # the lifecycle's own escalations survive
+    assert member.index("don't ask it again") > member.index(again)  # the exception follows the replay
