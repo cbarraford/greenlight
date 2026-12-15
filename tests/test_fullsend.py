@@ -2401,104 +2401,178 @@ def test_push_approval_covers_one_commit_one_try_and_this_handoff(rewritten, gl_
     assert not fullsend.push_approval(r, head) and tick(act=False)["do"] == "skip"
 
 
-def _scan_waiting_on_push(r, monkeypatch, said="Rebased onto main and the tests pass. Should I push?"):
-    """One scan of its agent stopped on a reply asking only whether to push, at an empty input box."""
-    monkeypatch.setattr(greenlight, "screen", lambda *a: {"state": "finished", "prob": 1, "idle_prompt": True})
-    monkeypatch.setattr(greenlight, "reply_ask", lambda ag: said.rsplit(". ", 1)[-1])
-    r["next"] = {"step": "ci_green", "owner": "agent", "action": "Fix CI", "cmd": None}
-    r["agent"] = {"state": "done", "type": "codex", "terminal": "%7", "said": said, "last": said}
-    greenlight.agent_overlay(r, {})
-    return r
+IDLE = {"state": "finished", "prob": 1, "idle_prompt": True}
+
+
+@pytest.fixture
+def waiting(rewritten, monkeypatch):
+    """The rewritten member, scanned as a real scan does (its card key comes after the agent overlay, then asking_holds),
+    with its live worktree matching the scan: (row, git, scan)."""
+    r, git, _ = rewritten
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: {"worktrees": []})
+    monkeypatch.setattr(orchestrate, "live_worktree", lambda row, *a: {"comment": row["comment"], "branch": row["branch"], "agents": []})
+    monkeypatch.setattr(orchestrate, "current_mr_state", orchestrate.scanned_mr_state)
+
+    def scan(said="Rebased onto main and the tests pass. Should I push?", agent=None, screen=IDLE):
+        monkeypatch.setattr(greenlight, "screen", lambda *a: dict(screen))
+        monkeypatch.setattr(greenlight, "reply_ask", lambda ag: greenlight.ask_para(said) if said.endswith("?") else "")
+        r["next"] = {"step": "ci_green", "owner": "agent", "action": "Fix CI", "cmd": None}
+        r["agent"] = agent or {"state": "done", "type": "codex", "terminal": "%7", "said": said, "last": said}
+        row = {k: v for k, v in r.items() if k != "card"}
+        greenlight.agent_overlay(row, {})
+        r.update(row)
+        greenlight.asking_holds([r])
+        return r
+    return r, git, scan
 
 
 def _open(key):
     return [d for d in decisions.load() if d.get("key") == key and decisions.is_open(d)]
 
 
-def test_a_waiting_agents_push_question_goes_out_as_the_publish_question(rewritten, monkeypatch):
+def _park(r, asked=False):
+    """The row's own question (ask the user) for its step, optionally asked under a key."""
+    card = ws_state.load(r["card"])
+    card["forks"][orchestrate.sig(r)] = {"choice": orchestrate.FORK[-1], "done": True, "provider": "rule", "ts": int(time.time()) - 5,
+                                         **({"ping_key": "@stuck:ws-7:fork"} if asked else {})}
+    ws_state.save(card)
+    if asked:
+        greenlight.ping("ws-7: CI still fails. What next?\nOptions: dispatch again | leave it", "@stuck:ws-7:fork", [r["id"]], "agent-stuck")
+
+
+def test_a_waiting_agents_push_question_goes_out_as_the_publish_question(waiting):
     """Issue 665: rewritten head, agent waiting on you to push, row yours → the publish question, not an agent-waiting ping;
-    "Push it" on it → the push; an answer on the agent-waiting ping is never push approval."""
-    r, git, _ = rewritten
+    "Push it" on it → the push, which the gate takes; an answer on the agent-waiting ping is never push approval."""
+    import audit
+    r, git, scan = waiting
     head, target = git("rev-parse", "HEAD"), git("rev-parse", "origin/main")
-    monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: {"worktrees": []})
-    _scan_waiting_on_push(r, monkeypatch)
+    scan()
     assert r["next"]["owner"] == "me" and r["agent"]["asking"]["kind"] == "reply"  # the gate can't push it: the user's
     greenlight.ping("agent is waiting on you in %7: Should I push?", r["id"], [r["id"]], "agent-waiting")
     d, = _open(r["id"])
     assert decisions.heard(f'{decisions.REPLY["inbox"]}{d["question"]}")\nPush it')["id"] == d["id"]
-    assert not fullsend.push_approval(r, head)  # another question's "Push it" isn't the gate's yes
+    assert not fullsend.push_approval(r, head) and not audit._recorded_push_allowed(r, head, target)  # not the gate's yes
     greenlight.ping("agent is waiting on you in %7: Should I push?", r["id"], [r["id"]], "agent-waiting")
-    assert _open(r["id"])
     assert orchestrate.phase_me([r], {}) == []
     ask, = _asks()
-    assert ask["key"] == fullsend.hold_key(r, head, "diverged") and decisions.is_open(ask)
+    assert ask["key"] == fullsend.hold_key(r, head, "diverged") and decisions.is_open(ask) and ask["options"] == ["Push it", "Leave it"]
     assert not _open(r["id"])  # closed in its favour: one question, the one the gate reads
     a, = orchestrate.plan([r], {}, judge=False)
     assert a["do"] == "skip" and a["local_hold"] == ask["key"]
     orchestrate.act_one(r, r["name"], a, {})
-    orchestrate.phase_me([r], {})
-    assert len(_asks()) == 1 and not _open(r["id"])
+    assert orchestrate.phase_me([r], {}) == [] and len(_asks()) == 1 and not _open(r["id"])
     _reply("Push it")
     assert orchestrate.phase_me([r], {}) == [] and not _open(r["id"])  # answered: no agent-waiting ping either
-    _scan_waiting_on_push(r, monkeypatch)  # the next scan hands the row back to its step
+    scan()  # the next scan hands the row back to its step
     assert r["next"]["owner"] == "agent"
     a, = orchestrate.plan([r], {}, judge=False)
     assert a == {"ws": r["name"], "id": r["id"], "generation": fullsend.generation(r), "do": "dispatch",
                  "sig": f"publish@{head}:{r['mr']['sha']}:{target}", "publish": head}
+    assert audit._recorded_push_allowed(r, head, target)
 
 
-def test_another_question_keeps_its_ping_and_a_working_agent_gets_none(rewritten, monkeypatch):
-    r, git, _ = rewritten
-    monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: {"worktrees": []})
-    monkeypatch.setattr(orchestrate, "_me_live_ok", lambda *a: True)
-    _scan_waiting_on_push(r, monkeypatch, "Which retry limit should I keep, 5 or 10?")
+def test_leave_it_answers_the_agents_push_question_too(waiting):
+    r, git, scan = waiting
+    scan()
+    orchestrate.phase_me([r], {})
+    _reply("Leave it")
+    for _ in range(2):
+        scan()
+        assert r["next"]["owner"] == "me"
+        assert orchestrate.phase_me([r], {}) == [] and not _open(r["id"]) and len(_asks()) == 1
+        assert orchestrate.plan([r], {}, judge=False) == []
+
+
+def test_a_live_push_prompt_gets_its_ping_back_once_you_said_push_it(waiting):
+    import audit
+    r, git, scan = waiting
+    head, target = git("rev-parse", "HEAD"), git("rev-parse", "origin/main")
+    prompt = {"state": "waiting", "type": "claude", "terminal": "%7", "said": "", "last": "",
+              "asking": {"agent": "claude", "kind": "question", "text": "Should I push?", "cmd": ""}}
+    scan(agent=prompt, screen={"state": "waiting_for_user", "prob": 1})
+    assert r["next"]["owner"] == "me"
+    assert orchestrate.phase_me([r], {}) == [] and [d["key"] for d in _asks()] == [fullsend.hold_key(r, head, "diverged")]
+    _reply("Push it")
+    # only you can answer the prompt on its screen, and its gate takes your yes then
+    assert orchestrate.phase_me([r], {}) == [r["name"]] and _open(r["id"])
+    assert audit._recorded_push_allowed(r, head, target)
+
+
+def test_other_waits_keep_their_own_ping(waiting):
+    """A question that isn't the push, a newer permission prompt over a saved push question, and a question you wrote under
+    the workspace's id are never closed for the publish question; it still goes out beside them."""
+    r, git, scan = waiting
+    key = fullsend.hold_key(r, git("rev-parse", "HEAD"), "diverged")
+    scan(said="Which retry limit should I keep, 5 or 10?")
     assert r["next"]["owner"] == "me"
     assert orchestrate.phase_me([r], {}) == [r["name"]] and not _asks()  # not about the push: its own ping
     a, = orchestrate.plan([r], {}, judge=False)
-    orchestrate.act_one(r, r["name"], a, {})  # the publish question still goes out beside it
-    assert [d["key"] for d in _asks()] == [fullsend.hold_key(r, git("rev-parse", "HEAD"), "diverged")] and _open(r["id"])
-    r["agent"]["state"] = "working"
-    assert not orchestrate.waiting_publish(r, ws_state.load(r["card"]))
-
-
-def test_a_parked_row_still_asks_to_publish_and_push_it_launches(rewritten, monkeypatch):
-    r, git, _ = rewritten
-    head = git("rev-parse", "HEAD")
-    card = ws_state.load(r["card"])
-    card["forks"][orchestrate.sig(r)] = {"choice": orchestrate.FORK[-1], "done": True, "provider": "user", "ts": int(time.time())}
-    ws_state.save(card)
-    assert orchestrate.parked(r, {}, [])
-    r["agent"]["state"] = "working"
-    a, = orchestrate.plan([r], {}, judge=False)
-    assert not a.get("local_hold")  # a working agent's tree is its own business
     orchestrate.act_one(r, r["name"], a, {})
-    assert not _asks()
-    r["agent"]["state"] = "done"
+    assert [d["key"] for d in _asks()] == [key] and _open(r["id"])
+    greenlight.resolve(r["id"], "test")
+    greenlight.remember_ask(r["id"], "Should I push?")
+    allow = {"state": "waiting", "type": "claude", "terminal": "%7", "said": "", "last": "",
+             "asking": {"agent": "claude", "kind": "permission", "text": "Allow Bash: rm -rf build?", "cmd": "rm -rf build"}}
+    scan(agent=allow, screen={"state": "waiting_for_user", "prob": 1})
+    assert not orchestrate._waits_on_push(r) and orchestrate.phase_me([r], {}) == [r["name"]]
+    greenlight.resolve(r["id"], "test")
+    scan()
+    assert orchestrate._waits_on_push(r)
+    greenlight.ping("What should happen to the migration?", r["id"], [r["id"]], "asked")
+    assert orchestrate.phase_me([r], {}) == []
+    assert [d["kind"] for d in _open(r["id"])] == ["asked"]
+
+
+def test_a_parked_row_still_asks_to_publish_and_push_it_launches(waiting, monkeypatch):
+    """The row's own question is open (asking_holds makes it yours): the publish question still goes out, never while its
+    agent works; "Push it" un-parks it, so the push launches and the real gate takes it; a later "leave it" on the row's
+    own question parks it again."""
+    import audit
+    r, git, scan = waiting
+    head, target = git("rev-parse", "HEAD"), git("rev-parse", "origin/main")
+    _park(r, asked=True)
+    scan(agent={"state": "working", "type": "codex", "terminal": "%7"}, screen={"state": "working", "prob": 1})
+    for a in orchestrate.plan([r], {}, judge=False):
+        orchestrate.act_one(r, r["name"], a, {})
+    assert not [d for d in _asks() if "publish@" in d["key"]]  # a working agent's tree is its own business
+    scan(said="Done for now.")
+    assert r["next"]["owner"] == "me" and r["next"]["asked"] == "@stuck:ws-7:fork"
     a, = orchestrate.plan([r], {}, judge=False)
     assert a["local_hold"] == fullsend.hold_key(r, head, "diverged")
     orchestrate.act_one(r, r["name"], a, {})
-    assert len(_asks()) == 1
+    assert not audit._recorded_push_allowed(r, head, target)
     launched = []
     monkeypatch.setattr(orchestrate, "_launch_and_record_dispatch", lambda row, name, a, *_: launched.append(a["publish"]) or ["ok"])
     monkeypatch.setattr(orchestrate, "_preflight_dispatch", lambda row, *a: (row, row, None))
     monkeypatch.setattr(orchestrate, "_check_dispatch_mr_and_peers", lambda *a: ([], None))
     _reply("Push it")
+    scan(said="Done for now.")
+    assert r["next"]["owner"] == "agent" and not orchestrate.parked(r, {}, ws_state.decision_records())
     a, = orchestrate.plan([r], {}, judge=False)
-    assert a["publish"] == head and orchestrate.parked(r, {}, [])
+    assert a["publish"] == head
     orchestrate.act_one(r, r["name"], a, {})
-    assert launched == [head]
+    assert launched == [head] and audit._recorded_push_allowed(r, head, target)
+    with decisions.book() as recs:  # the row's own question answered after your yes: "leave it" wins
+        fork = next(d for d in recs if d.get("key") == "@stuck:ws-7:fork")
+        fork.update(answer="leave it", answered=int(time.time()) + 5, answer_via=next(iter(decisions.REPLY)), choice=1)
+    assert orchestrate.parked(r, {}, ws_state.decision_records()) and not audit._recorded_push_allowed(r, head, target)
 
 
-def test_a_parked_row_never_publishes_without_your_yes(unpublished):
-    """Unpushed commits Full send would fast-forward on its own stay behind a parked row's question."""
+def test_a_parked_row_asks_before_a_push_full_send_would_make_by_itself(unpublished, monkeypatch):
+    """Unpushed commits Full send would fast-forward on its own: a parked row asks first, and "Push it" pushes them."""
     row, launches, _, git, _ = unpublished
-    card = ws_state.load(row["card"])
-    card["forks"][orchestrate.sig(row)] = {"choice": orchestrate.FORK[-1], "done": True, "provider": "user", "ts": int(time.time())}
-    ws_state.save(card)
+    head = git("rev-parse", "HEAD")
+    _park(row)
     row["agent"]["state"] = "done"
-    assert orchestrate._recover_local(row, card)["publish"]
+    assert orchestrate._recover_local(row, ws_state.load(row["card"]))["publish"]
     a, = orchestrate.plan([row], {}, judge=False)
-    assert not a.get("publish")
+    assert a["local_hold"] == fullsend.hold_key(row, head, "ahead") and not a.get("publish")
+    orchestrate.act_one(row, row["name"], a, {})
+    ask, = _asks()
+    assert ask["options"] == ["Push it", "Leave it"] and fullsend.WAITING in ask["question"]
+    _reply("Push it")
+    a, = orchestrate.plan([row], {}, judge=False)
+    assert a["publish"] == head and a["fast_forward"]
 
 
 def test_approved_push_runs_once_and_passes_the_real_gate(rewritten, monkeypatch):

@@ -3351,7 +3351,7 @@ def _full_send_push_question(ws, question):
     key = (fullsend.entry(ws) or {}).get("card")
     if not key:
         return False
-    plan = orchestrate._recover_local(ws, ws_state.load(key))
+    plan = orchestrate._recover_local({**ws, "card": key}, ws_state.load(key))  # a scan keys its rows after this overlay
     return bool(plan and plan.get("publish") and not (plan.get("fast_forward") and "rebased history" in question.lower()))
 
 
@@ -5672,7 +5672,7 @@ def asking_holds(rows):
     for i in idx:
         r, card = rows[i], cards.get(keys[i])
         with contextlib.suppress(Exception):
-            if card and _held_stuck_agent(r, card, records, steward=True):
+            if card and _held_stuck_agent(r, card, records, steward=True) and not orchestrate.publish_unparks({**r, "card": keys[i]}, card, records):
                 v = card["forks"][orchestrate.sig(r)]
                 why = v.get("why") or "greenlight asked what to do next"
                 decision = orchestrate.fork_record(v, records) or {}

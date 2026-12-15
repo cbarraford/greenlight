@@ -395,7 +395,8 @@ def push_approval(row, sha):
     m, mr = entry(row), row.get("mr") or {}
     if not m or not sha or not mr.get("sha"):
         return None
-    asked = re.compile(re.escape(hold_key(row, "", "diverged")).replace("publish@:", "publish@([0-9a-f]+):", 1))
+    asked = re.compile(re.escape(hold_key(row, "", "diverged")).replace("publish@:", "publish@([0-9a-f]+):", 1)
+                       .replace(":diverged", ":(?:diverged|ahead)"))  # the yes to a rewritten branch, or to commits made here
     hit = next(((d, k) for d in reversed(decisions.load()) if d.get("answer") is not None and d.get("did") != "undone"
                 and (k := asked.match(str(d.get("key") or "")))), None)
     if not hit:
@@ -432,13 +433,18 @@ def left_local(row, sha, status):
                 and (rec.get("answered") or 0) >= (m.get("since") or 0) and rec.get("worktree_id") in (None, row.get("id")))
 
 
-def _push_reason(row, head, tried, blocked):
+WAITING = "Its agent is waiting on you, or its workspace waits on your answer, so Full send doesn't push it by itself."
+
+
+def _push_reason(row, head, tried, blocked, waiting=False):
     """Why Full send doesn't push this by itself, in a sentence."""
     record = (entry(row) or {}).get("rebase") or {}
     if blocked:
         return blocked
     if tried:
         return "An agent was already sent to push this and the PR hasn't changed."
+    if waiting:
+        return WAITING
     if not record.get("result") or record.get("identity") != rebase_identity(row):
         return ("Full send pushes a rewritten branch by itself only when it can prove the rewrite: its own record of the rebase, "
                 "or Git's rebase history back to the PR's head. Neither covers this one.")
@@ -451,9 +457,10 @@ def _listed(lines, n=5):
     return "".join(f"\n- {x[:120]}" for x in lines[:n]) + (f"\n- and {len(lines) - n} more" if len(lines) > n else "")
 
 
-def hold_question(row, status, head, tried=0, blocked=""):
+def hold_question(row, status, head, tried=0, blocked="", waiting=False):
     """The question about local work Full send can't send out: what happened, why it's yours, what its agent said, and
-    answers that do something. `blocked`: a hold or an Auto-run setting that stops Greenlight pushing even with your yes."""
+    answers that do something. `blocked`: a hold or an Auto-run setting that stops Greenlight pushing even with your yes.
+    waiting: Full send would push it, but its agent waits on you (or its workspace on your answer), so it asks first."""
     import dash  # noqa: PLC0415
     import local_gates  # noqa: PLC0415
     git = lambda *a: [x for x in (local_gates._git(row["path"], *a) or "").splitlines() if x.strip()]  # noqa: E731
@@ -465,15 +472,17 @@ def hold_question(row, status, head, tried=0, blocked=""):
         parts = [f"{name}: replace the commits on {ref} with the local branch?",
                  f"The branch was rewritten here, usually by a rebase, and isn't pushed. {ref} and its CI still show the old commits "
                  f"({sha[:8]}); the local branch is {head[:8]}, {len(mine)} commit{'' if len(mine) == 1 else 's'} on top of {mr.get('target_branch')}.",
-                 "Why you: " + _push_reason(row, head, tried, blocked)
+                 "Why you: " + _push_reason(row, head, tried, blocked, waiting)
                  + ("" if blocked else f" “{PUSH_IT}” has Greenlight send an agent to run the checks and the audit on {head[:8]}, then push it."),
                  f"On {ref} but changed or dropped here:{_listed(gone)}" if gone else f"Every commit on {ref} is also here, unchanged."]
         options = f"I'll push it myself | {LEAVE_IT}" if blocked else f"{PUSH_IT} | {LEAVE_IT}"
     elif status == "ahead":
         mine = git("log", "--format=%s", f"{sha}..{head}")
         parts = [f"{name}: push the commits made here to {ref}?",
-                 f"{ref} doesn't have them yet:{_listed(mine)}", "Why you: " + (blocked or "Full send's push of them didn't land.")]
-        options = f"I'll push them myself | {LEAVE_IT}"
+                 f"{ref} doesn't have them yet:{_listed(mine)}",
+                 "Why you: " + (blocked or (WAITING if waiting and not tried else "Full send's push of them didn't land."))
+                 + ("" if blocked else f" “{PUSH_IT}” has Greenlight send an agent to run the checks and the audit on {head[:8]}, then push it.")]
+        options = f"I'll push them myself | {LEAVE_IT}" if blocked else f"{PUSH_IT} | {LEAVE_IT}"
     elif status == "dirty":
         files = [x[3:] for x in git("status", "--porcelain")]
         parts = [f"{name}: commit or undo the changes left in its worktree?",
