@@ -4059,9 +4059,13 @@ func runAwaySendingReconcileTests(check: (String, Bool) -> Void) {
     let url = b.questionsURL
     b.persistQ.async { Thread.sleep(forTimeInterval: 0.2); try? JSONEncoder().encode([Question]()).write(to: url, options: .atomic) }
     b.flushPersistence()
+    b.persistQ.sync {}  // nothing still queued may land after it either
     let onDisk = (try? JSONDecoder().decode([Question].self, from: Data(contentsOf: url))) ?? []
     check("away sending: the quit flush lands after queued writes, so the sending marks survive",
           onDisk.contains { $0.key == "ws-b" && $0.answer == "ok" && $0.sending != nil })
+    let untouched = launch(), saved2 = try? Data(contentsOf: url)
+    untouched.flushPersistence()
+    check("away sending: a launch that changed no question leaves questions.json as it was on quit", (try? Data(contentsOf: url)) == saved2)
 
     // questions.json keeps an answer still sending however many newer answers there are (the newest 20 others only)
     var sending = Question(text: "sending?", options: [], ping: true, ts: at(1)); sending.answer = "a"

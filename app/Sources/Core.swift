@@ -128,7 +128,9 @@ final class Core: ObservableObject {
         let kept = { (q: Question) in q.answer == nil || q.sending != nil }
         return (qs.filter(kept) + qs.filter { !kept($0) }.suffix(20)).sorted { $0.ts < $1.ts }
     }
+    private var questionsChanged = false  // the quit flush writes questions.json only then: one that didn't load is never replaced by []
     private func saveQuestions() {
+        questionsChanged = true
         let url = questionsURL
         if unittest {
             try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
@@ -157,8 +159,10 @@ final class Core: ObservableObject {
             try? JSONEncoder().encode(latest).write(to: transcriptFile, options: .atomic)
         }
         questionsSaveWork?.cancel(); questionsSaveWork = nil
-        try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)  // always: the queue's last write may be older
-        try? JSONEncoder().encode(Self.persisted(questions)).write(to: questionsURL, options: .atomic)
+        if questionsChanged {  // whether or not a save is pending: the queue's last write may be older
+            try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+            try? JSONEncoder().encode(Self.persisted(questions)).write(to: questionsURL, options: .atomic)
+        }
         if let w = sentSaveWork {
             w.cancel(); sentSaveWork = nil
             ud.set(try? JSONEncoder().encode(sent), forKey: "sent")
