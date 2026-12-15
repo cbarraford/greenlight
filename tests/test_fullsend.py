@@ -4052,12 +4052,14 @@ def test_a_native_codex_push_reply_asks_once_and_push_it_launches_once(rewritten
         assert [d["key"] for d in publish] == [*(["@stuck:ws-7:fork"] if park else []), fullsend.hold_key(r, head, "diverged")]
         assert not publish[-1].get("auto") is park and not _publishes(r) and not audit._recorded_push_allowed(r, head, target)
     _reply("Push it")
-    for _ in range(2):
-        scan(CODEX_PUSH + CODEX_BOXES[box])
-        assert r["next"]["owner"] == "agent" or _publishes(r)  # handed back to its step; then its launched push settles
-        _tick(r)
-        assert not _open(r["id"])
-    assert _publishes(r) == [f"publish@{head}:{r['mr']['sha']}:{target}"]
+    sent = [f"publish@{head}:{r['mr']['sha']}:{target}"]
+    scan(CODEX_PUSH + CODEX_BOXES[box])
+    assert r["next"]["owner"] == "agent"  # handed back to its step
+    _tick(r)
+    assert _publishes(r) == sent and not _open(r["id"])  # the next tick dispatches it, and no waiting ping is open
+    scan(CODEX_PUSH + CODEX_BOXES[box])  # its launched push settles: nothing more is sent or asked
+    _tick(r)
+    assert _publishes(r) == sent and not _open(r["id"])
     assert audit._recorded_push_allowed(r, head, target)
 
 
