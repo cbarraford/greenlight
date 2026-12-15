@@ -599,28 +599,30 @@ final class Core: ObservableObject {
     }
     var awayHoursConfig: AwayHours { AwayHours.load(from: ud) }
     private var heldBanners: [HeldBanner] = []
-    /// When each host's outbox tail last started (#start), by hostNorm: held pings from it wait `outboxGrace` after that, so a
-    /// resolve sent while the Mac was off or asleep lands first. A wake restarts the wait. A host whose tail is down (or never
-    /// started: one no longer configured) stops holding them back after `outboxGiveUp`.
-    private var outboxReady = [String: Date](), outboxDown = [String: Date]()  // down: since it last went down, kept through failed retries
-    private var outboxSince = Core.outboxNow()  // launch (or the last wake): a host that never starts a tail is given up on after outboxGiveUp
+    /// Held pings wait for their host's outbox to catch up, so a resolve sent while the Mac was off or asleep lands first: by
+    /// hostNorm, `outboxGrace` after its tail's #start (a wake makes them wait again: outboxWoke), or, while it's down or never
+    /// started (a host no longer configured), `outboxGiveUp` after it went down or launch.
+    private var outboxReady = [String: Date]()  // when the wait ends' clock started: its #start, or the last wake while it's up
+    private var outboxStarted = [String: Date]()  // its last real #start: whether an exit ended a session (outboxExited)
+    private var outboxDown = [String: Date]()  // since it last went down, kept through failed retries; ignored while it's up
+    private var outboxSince = Core.outboxNow()  // launch, moved by a wake to at most one grace before the give-up
     static let defaultOutboxGrace: TimeInterval = 30
     static var outboxGrace = defaultOutboxGrace, outboxGiveUp: TimeInterval = 300
     static var outboxNow: () -> Date = { Date() }  // tests move it
     /// A wake: a tail that didn't notice the sleep yet waits its grace again, and a host that's down (or never started) gets at
     /// least that long too, to reconnect and bring the sleep's resolves, but no more: frequent wakes never hold its pings for good.
     func outboxWoke() {
-        let now = Self.outboxNow(), floor = now.addingTimeInterval(Self.outboxGrace - Self.outboxGiveUp)
+        let now = Self.outboxNow(), cutoff = now.addingTimeInterval(Self.outboxGrace - Self.outboxGiveUp)
         for k in outboxReady.keys { outboxReady[k] = now }
-        for (k, t) in outboxDown { outboxDown[k] = max(t, floor) }
-        outboxSince = max(outboxSince, floor)
+        for (k, t) in outboxDown { outboxDown[k] = max(t, cutoff) }
+        outboxSince = max(outboxSince, cutoff)
     }
-    /// A tail exited. It counts as down from now only if it had been up past its grace; a start that died at once (a retry that
-    /// can't run, an unreachable host) keeps the earlier time, so the give-up still comes.
+    /// A tail exited. It counts as down from now only if it had been up past its grace since its #start (not since a wake); a
+    /// start that died at once (a retry that can't run, an unreachable host) keeps the earlier time, so the give-up still comes.
     func outboxExited(_ h: String) {
         let k = hostNorm(h), now = Self.outboxNow()
-        let wasUp = outboxReady[k].map { now.timeIntervalSince($0) >= Self.outboxGrace } ?? false
-        outboxReady[k] = nil
+        let wasUp = outboxStarted[k].map { now.timeIntervalSince($0) >= Self.outboxGrace } ?? false
+        outboxReady[k] = nil; outboxStarted[k] = nil
         if wasUp || outboxDown[k] == nil { outboxDown[k] = now }
     }
     private func outboxCaughtUp(_ h: String) -> Bool {
@@ -1886,7 +1888,7 @@ final class Core: ObservableObject {
     func ping(_ l: String, from h: String = host) {
         if l.hasPrefix("#start ") {
             setSeen(Int(l.dropFirst(7).trimmingCharacters(in: .whitespaces)) ?? 0, h)
-            outboxReady[hostNorm(h)] = Self.outboxNow()
+            outboxReady[hostNorm(h)] = Self.outboxNow(); outboxStarted[hostNorm(h)] = Self.outboxNow()
             if sameHost(h, host) { serverConnected = true; syncConnected() }
             return
         }

@@ -3618,7 +3618,7 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     clock = at(9); c.outboxExited(host)  // after a real session: down from now
     check("away: a tail that drops after a real session holds its pings back afresh", c.flushAwayHeld() == 0)
     tnow += Core.outboxGiveUp - 100; Core.outboxGrace = 60
-    c.ping("#start 0"); c.outboxExited(host)  // a retry whose tail starts and dies at once: still down since the drop
+    c.ping("#start 0"); tnow += 1; c.outboxExited(host)  // a retry whose tail starts and dies a second later: still down since the drop
     Core.outboxGrace = 0; tnow += 150
     check("away: a tail that starts and dies on each retry still gives up outboxGiveUp after the drop",
           c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-x5: flapping?")
@@ -3636,7 +3636,9 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     clock = at(9); c.outboxExited(host); tnow += 3600; Core.outboxGrace = 30
     c.outboxWoke(); tnow += 20; c.outboxWoke()  // the lid opened, closed, opened again
     check("away: frequent wakes hold a down host's pings only one grace past the last wake", c.flushAwayHeld() == 0)
-    tnow += 31
+    tnow += 11
+    check("away: (the last wake's grace, not the first's)", c.flushAwayHeld() == 0)
+    tnow += 20
     check("away: not for good", c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-x6: lid?")
     Core.outboxGrace = 0; c.ping("#start 0")
     let mac = isLocalHost(host) ? "other-host" : "local"
@@ -3654,6 +3656,21 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     tnow += Core.outboxGiveUp + 1
     check("away: a host whose tail never starts (unreachable, or not configured any more) stops holding them back after outboxGiveUp",
           lone.flushAwayHeld() == 1 && lone.lastBanner?["text"] as? String == "srv-ws: server?")
+
+    // A tail up for hours that dies just after a wake starts a fresh give-up, even with an old outage on record; a reconnect's
+    // #start still waits its grace though the old outage is long expired
+    clock = at(4)
+    c.ping(#"{"text": "ws-x7: morning?\nOptions: ok | no", "key": "ws-x7", "ping_kind": "goal"}"#)
+    clock = at(9); tnow += 3600; Core.outboxGrace = 30  // asleep all night
+    c.outboxWoke(); tnow += 3; c.outboxExited(host)  // the tail notices the dead connection
+    tnow += 15; c.outboxExited(host)  // a retry before the Wi-Fi is back
+    tnow += 13
+    check("away: a tail that ended a long session just after a wake holds its pings past the wake's grace", c.flushAwayHeld() == 0)
+    c.ping("#start 0")
+    check("away: its reconnect waits its grace", c.flushAwayHeld() == 0)
+    tnow += 31
+    check("away: then shows them", c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-x7: morning?")
+    Core.outboxGrace = 0
 
     // A wake gives a host that never started a tail (since launch) one grace too
     var never = Question(text: "ws-n: never?", options: ["ok"], ping: true, ts: at(4), key: "ws-n", kind: "goal")
