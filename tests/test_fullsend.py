@@ -3462,7 +3462,6 @@ def test_a_members_lost_step_question_is_not_asked_again(gl_home: Path, tmp_path
     again = "If the user's answer isn't in this brief, ask it again with the AskUserQuestion tool"
     assert q in plain and again in plain and orchestrate.LOST_STEP_QUESTION not in plain
     fullsend.set_member(str(wt), "ws-7", "ws-7", True, wid="wt-7", branch="b7")
-    greenlight.remember_ask(r["id"], q)  # the first brief handed it over: save it again for the member's brief
     member = orchestrate.brief(r, ws_state.load("ws-7"))
     assert q in member and again in member  # a genuine user question is still asked again
     assert "don't ask it again: do only your own brief's part and end your turn" in member

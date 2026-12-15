@@ -103,7 +103,7 @@ FULL_SEND_RULE = ("- Full send is on: Greenlight's model answers routine questio
                   "pushing a commit the gates pass, adding the step's label when its condition holds): finish the step and end your turn. "
                   "Ask only for a product, scope or goal decision, or what the lifecycle says to ask me;")
 
-LOST_STEP_QUESTION = (" Full send is on: if it only asks whether to run a step the lifecycle already defines (starting a verifier, the next "
+LOST_STEP_QUESTION = (" Full send is on: if it only asks whether or how to run a step the lifecycle already defines (starting a verifier, the next "
                       "review round within the lifecycle's limits, a push the gates pass, the step's label), don't ask it again: do only "
                       "your own brief's part and end your turn; Greenlight dispatches the next step. Still ask it when the lifecycle says "
                       "to ask me (a review round past its limit) or it's a product, scope or goal decision.")
