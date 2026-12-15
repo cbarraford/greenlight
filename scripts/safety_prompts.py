@@ -36,7 +36,8 @@ YES_RE = re.compile(r"^yes\b", re.I)
 NO_RE = re.compile(r"^no\b", re.I)
 RULE_TOP_RE = re.compile(r"^[─━═╭╰]+[─━═╭╮╰╯]*$")
 DASHED_RE = re.compile(r"^[╌┄┈]+$")
-QUEUE_RE = re.compile(r"\b\d+\s+of\s+\d+\b")
+# The header's "· 1 of 2" (or a column gap before it), never a bare "1 of 3" inside a command or file name
+QUEUE_RE = re.compile(r"(?:·|\s{2,})\s*(\d+)\s+of\s+(\d+)\b")
 QUEUE_NUM_RE = re.compile(r"(\d+)\s+of\s+(\d+)")
 PICKER_CHIP_RE = re.compile(r"^\s*(?:☐|☒|Ask · )")
 PICKER_OPT_RE = re.compile(  # dash.TYPE_RE | dash.CHAT_RE: dash is too heavy to import here
@@ -126,6 +127,23 @@ def _find_question(raw, clean, opt1):
     return None
 
 
+def _prev_menu_end(raw, clean, q_start):
+    """The last option line of an earlier permission menu above q_start (one refused and left in scrollback), or -1:
+    nothing above it (its rule, dashes or queue counter) belongs to the live prompt."""
+    for i in range(q_start - 1, -1, -1):
+        m = ade_common.OPTION_RE.match(clean[i])
+        if not (m and m[1] == "1" and YES_RE.match(m[2].strip()) and _find_question(raw, clean, i)):
+            continue
+        end, want = i, 2
+        for j in range(i + 1, q_start):
+            if (o := ade_common.OPTION_RE.match(clean[j])) and int(o[1]) == want:
+                end, want = j, want + 1
+            elif o:
+                break
+        return end
+    return -1
+
+
 def _locate(tail):
     """Locate the live Claude permission prompt at the bottom of `tail`, or None."""
     raw = [ade_common.plain(str(x)).rstrip() for x in tail]
@@ -137,7 +155,8 @@ def _locate(tail):
     opts = [(m[1], m[2].strip()) for x in clean[q_end + 1:last + 1] if (m := ade_common.OPTION_RE.match(x))]
     if len(opts) < 2 or [int(k) for k, _ in opts] != list(range(1, len(opts) + 1)):
         return None
-    out_bound = max((i for i in range(q_start) if ade_common.OUTPUT_RE.match(raw[i])), default=-1)
+    out_bound = max(max((i for i in range(q_start) if ade_common.OUTPUT_RE.match(raw[i])), default=-1),
+                    _prev_menu_end(raw, clean, q_start))
     dashes = [i for i in range(max(out_bound + 1, q_start - 40), q_start) if DASHED_RE.fullmatch(raw[i].strip())]
     if dashes and any(RULE_TOP_RE.fullmatch(raw[i].strip()) for i in range(dashes[-1] + 1, q_start)):
         dashes = []
@@ -168,15 +187,14 @@ def _is_picker(loc, tail, path, login):
 def _queue_counter(loc):
     end = loc.dashes[-2] if len(loc.dashes) >= 2 else loc.q_start
     m = QUEUE_RE.search(" ".join(loc.clean[loc.body_start:end]))
-    return " ".join(m.group(0).split()) if m else ""
+    return f"{m[1]} of {m[2]}" if m else ""
 
 
 def _hash_loc(ask, loc):
     """Stable identity for a located prompt: its full command body, free of queue counters, countdowns and status bars."""
     lines = loc.clean[loc.dashes[-2] + 1:loc.dashes[-1]] if len(loc.dashes) >= 2 else loc.clean[loc.body_start:loc.q_start]
-    text = " ".join(" ".join(lines).split())
-    text = COUNTDOWN_RE.sub("", text)
-    text = re.sub(r"\s*·?\s*\b\d+\s+of\s+\d+\b", "", text)
+    text = COUNTDOWN_RE.sub("", " ".join(lines))
+    text = QUEUE_RE.sub("", text)  # before collapsing spaces: the counter's column gap tells it from a file name
     text = " ".join(text.split())
     if not text:
         text = " ".join(str(ask.get("cmd") or ask.get("text") or loc.clean[loc.q_start]).split())
@@ -377,7 +395,8 @@ def deny_one(r, handle, rd, now, *, path="", login=None, gen=None, parsed=None):
 
 
 def _rescan(r):
-    """Refused some, and something else is up now: the scan's question names a refused prompt. Ask after a fresh scan."""
+    """Refused some and still waiting (a hand-back, a picker, a failed send, a stuck redraw): the scan's question may name
+    a refused prompt. Ask after a fresh scan."""
     r["next"] = {**r["next"], "asked": True}
     fullsend.wake(r)
 
@@ -405,8 +424,6 @@ def _run_row(r, dash, settle):
         if verdict == "sent_err":
             return n + 1, "", True
         if verdict != "deny":
-            if n and verdict == "user":
-                _rescan(r)
             return n, verdict, True
         n += 1
         status, rd, parsed = _wait_next(r, handle, parsed.h, parsed.queue, settle, path=path, login=login)
@@ -415,9 +432,7 @@ def _run_row(r, dash, settle):
         if status in ("error", "stuck"):
             return n, verdict, True
         if status == "cleared":
-            if still := _screen_waiting(rd, path=path, login=login):
-                _rescan(r)
-            return n, verdict, still
+            return n, verdict, _screen_waiting(rd, path=path, login=login)
     return n, verdict, True
 
 
@@ -437,7 +452,12 @@ def run(rows, settle=1.5):
             if not still_waiting:
                 r["agent"] = {**r["agent"], "state": "working"}
                 r["next"] = {**r["next"], "owner": "working"}
-                greenlight._forget_ask(r)  # it went on (or its pane is gone): never carry a refused prompt into a brief
+                try:  # it went on (or its pane is gone): never carry a refused prompt into a brief
+                    greenlight._forget_ask(r)
+                except Exception as e:  # noqa: BLE001 - asked.json failing to write never skips the rest of the fleet
+                    _diag_err(r, e)
+            else:
+                _rescan(r)  # whichever way the queue stopped, the scan's question may name a prompt already refused
             done.append(f"refused {n} safety prompt(s) for {r['name']}")
         if verdict == "wait":
             r["next"] = {**r["next"], "asked": True}  # phase_me skips it: the woken tick refuses it, or asks you then

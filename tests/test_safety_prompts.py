@@ -551,4 +551,72 @@ harness.conf = lambda name: {"bypass": True}
 r5 = make_row("w5")
 drive([PICKER], wid="/x/w5", pane_key="basement:%w5")
 assert tick(r5, sp.GRACE) == [] and not sent and tick(r5, sp.GRACE) == [] and not sent
+# R5.D: a refused prompt left in scrollback (no output line after it) lends a rule-less next prompt none of its rule,
+# dashes, queue counter or hash
+def old_prompt(cmd, n):
+    return [RULE, f" Bash command · from the general-purpose agent · {n}", "Run shell command", DASHED, f"│ {cmd}", DASHED,
+            " This shell -c script runs rm and could not be checked", "Do you want to proceed?", "❯ 1. Yes", "  2. No",
+            "tab to amend · esc to cancel", "  ⎿  User rejected tool use"]
+p_old = sp.parse_prompt({"tail": old_prompt("rm -rf /tmp/AAA", "1 of 2")})
+b_dashed = [" Bash command · 2 of 2", "Run shell command", DASHED, "│ rm -rf /tmp/BBB", DASHED, "Do you want to proceed?", "❯ 1. Yes", "  2. No"]
+b_single = [" Bash command · 2 of 2", "   rm -rf /tmp/BBB", DASHED, "Do you want to proceed?", "❯ 1. Yes", "  2. No"]
+b_plain = [" Bash command · 2 of 2", "   rm -rf /tmp/BBB", "Do you want to proceed?", "❯ 1. Yes", "  2. No"]
+for b in (b_dashed, b_single, b_plain):
+    p_b = sp.parse_prompt({"tail": old_prompt("rm -rf /tmp/AAA", "1 of 2")[:-1] + b})
+    assert p_b and p_b.h != p_old.h and p_b.queue == "2 of 2", (b, p_b)
+    p_b2 = sp.parse_prompt({"tail": old_prompt("rm -rf /tmp/AAA", "1 of 2") + b})  # with the "User rejected" line too
+    assert p_b2 and p_b2.h != p_old.h and p_b2.queue == "2 of 2", (b, p_b2)
+p_b = sp.parse_prompt({"tail": old_prompt("rm -rf /tmp/AAA", "1 of 2") + b_dashed})
+assert p_b.h == sp.parse_prompt({"tail": b_dashed}).h  # a dashed body hashes the same with or without the old one above
+# ...and a different command after the same old prompt still hashes differently
+assert p_b.h != sp.parse_prompt({"tail": old_prompt("rm -rf /tmp/AAA", "1 of 2") + [x.replace("BBB", "CCC") for x in b_dashed]}).h
+
+# R5.F: "1 of 3" inside a file name is part of the command, not a queue counter, on one line or wrapped after "of"
+def batch(lines):
+    return [RULE, " Bash command", *lines, "Do you want to proceed?", "❯ 1. Yes", "  2. No"]
+for k_a, k_b in ((["   rm -rf /tmp/batch 1 of 3"], ["   rm -rf /tmp/batch 2 of 3"]),
+                 (["   rm -rf /tmp/batch 1 of", "   3"], ["   rm -rf /tmp/batch 2 of", "   3"])):
+    p_a, p_b = sp.parse_prompt({"tail": batch(k_a)}), sp.parse_prompt({"tail": batch(k_b)})
+    assert p_a.h != p_b.h and p_a.queue == p_b.queue == "", (k_a, p_a, p_b)
+assert sp.parse_prompt({"tail": screen(n="1 of 4")}).queue == "1 of 4"  # the header's own counter still counts
+
+# R5.G: a queue that refused A, then stopped any other way than a hand-back or a picker (here B's send fails), still
+# keeps phase_me off the scan's stale question about A: the row is marked asked and a fresh scan woken
+r_gq = make_row("wgq")
+drive([screen("rm -rf /tmp/gq1"), screen("rm -rf /tmp/gq2", "2 of 2")], wid="/x/wgq", pane_key="basement:%wgq", fail_send_at=2)
+tick(r_gq, 0)
+r_gq = make_row("wgq")
+woken.clear()
+assert tick(r_gq, sp.GRACE) == ["refused 1 safety prompt(s) for wgq"] and len(sent) == 1
+assert r_gq["next"]["owner"] == "me" and r_gq["next"]["asked"] and woken == [None], (r_gq["next"], woken)
+# ...and a stuck redraw after a refusal too
+r_gs = make_row("wgs")
+drive([screen("rm -rf /tmp/gs1")], wid="/x/wgs", pane_key="basement:%wgs", post_screen=screen("rm -rf /tmp/gs1"))
+tick(r_gs, 0)
+r_gs = make_row("wgs")
+woken.clear()
+assert tick(r_gs, sp.GRACE) == ["refused 1 safety prompt(s) for wgs"] and r_gs["next"]["asked"] and woken == [None]
+
+# R5.H: asked.json failing to write after one row's refusal never skips the next row
+fakes = {}
+for nm in ("wh1", "wh2"):
+    drive([screen(f"rm -rf /tmp/{nm}")], wid=f"/x/{nm}", pane_key=f"basement:%{nm}")
+    fakes[nm] = (dash.waiting_term, greenlight.orca)
+cur = ["wh1"]
+def by_name_wt(name, done_ok=False, *, wid=None):
+    cur[0] = name
+    return fakes[name][0](name, done_ok, wid=wid)
+dash.waiting_term = by_name_wt
+greenlight.orca = lambda *a: fakes[cur[0]][1](*a)
+rows_h = [make_row("wh1"), make_row("wh2")]
+assert sp.run(rows_h) == []  # first sight of both
+orig_forget = greenlight._forget_ask
+def broken_forget(r, **k):
+    raise OSError("disk full")
+greenlight._forget_ask = broken_forget
+try:
+    clock[0] += sp.GRACE
+    assert sp.run([make_row("wh1"), make_row("wh2")]) == ["refused 1 safety prompt(s) for wh1", "refused 1 safety prompt(s) for wh2"]
+finally:
+    greenlight._forget_ask = orig_forget
 print("ok")
