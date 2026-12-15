@@ -4054,6 +4054,15 @@ func runAwaySendingReconcileTests(check: (String, Bool) -> Void) {
     check("away sending: a reopened board-only ping's note says its workspace card",
           b.questions.contains { $0.key == "ws-b" && $0.answer == nil } && b.msgs.last?.text.contains("back on its workspace card") == true)
 
+    // Quit: an older snapshot still queued on persistQ doesn't land over the final one with its sending mark
+    if let bq = b.questions.first(where: { $0.key == "ws-b" && $0.answer == nil }) { b.answer(bq, "ok", send: false) }  // sending again at Quit
+    let url = b.questionsURL
+    b.persistQ.async { Thread.sleep(forTimeInterval: 0.2); try? JSONEncoder().encode([Question]()).write(to: url, options: .atomic) }
+    b.flushPersistence()
+    let onDisk = (try? JSONDecoder().decode([Question].self, from: Data(contentsOf: url))) ?? []
+    check("away sending: the quit flush lands after queued writes, so the sending marks survive",
+          onDisk.contains { $0.key == "ws-b" && $0.answer == "ok" && $0.sending != nil })
+
     // questions.json keeps an answer still sending however many newer answers there are (the newest 20 others only)
     var sending = Question(text: "sending?", options: [], ping: true, ts: at(1)); sending.answer = "a"
     sending.sending = PendingAnswer(since: at(1).addingTimeInterval(-90 * 86400), heldAt: nil)  // however long ago it started

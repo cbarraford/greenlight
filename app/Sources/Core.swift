@@ -59,7 +59,8 @@ final class Core: ObservableObject {
     private(set) var approvalsRev = 0
     private var shownCache: [Msg]?
     private var questionCache: [UUID: Question]?
-    private let persistQ = DispatchQueue(label: "greenlight.persist", qos: .utility)
+    let persistQ = DispatchQueue(  // internal: a test queues an older write on it
+       label: "greenlight.persist", qos: .utility)
     private var transcriptSaveWork: DispatchWorkItem?
     private var questionsSaveWork: DispatchWorkItem?
     private var sentSaveWork: DispatchWorkItem?
@@ -155,12 +156,9 @@ final class Core: ObservableObject {
             try? FileManager.default.createDirectory(at: transcriptFile.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? JSONEncoder().encode(latest).write(to: transcriptFile, options: .atomic)
         }
-        if let w = questionsSaveWork {
-            w.cancel(); questionsSaveWork = nil
-            let latest = Self.persisted(questions)
-            try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-            try? JSONEncoder().encode(latest).write(to: questionsURL, options: .atomic)
-        }
+        questionsSaveWork?.cancel(); questionsSaveWork = nil
+        try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)  // always: the queue's last write may be older
+        try? JSONEncoder().encode(Self.persisted(questions)).write(to: questionsURL, options: .atomic)
         if let w = sentSaveWork {
             w.cancel(); sentSaveWork = nil
             ud.set(try? JSONEncoder().encode(sent), forKey: "sent")
