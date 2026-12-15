@@ -3839,7 +3839,8 @@ def _wait_on_screen(ws, at_prompt):
         ws["next"]["held_from"] = ws["next"].get("owner")  # the step it hands back to, as _hold_reply's
     import orchestrate  # noqa: PLC0415
     saving = prompt_text(ag) or ag.get("last") or ""  # what _wait_at_prompt would save over an unanswered question
-    _wait_at_prompt(ws, keep=push_only(ask_para(saving), saving) and bool(orchestrate.open_question(ws)))  # read as _waits_on_push does
+    push = push_only(saving) or push_only(ask_para(saving), saving)  # whole, or its asking paragraph (a thank-you after it)
+    _wait_at_prompt(ws, keep=push and bool(orchestrate.open_question(ws)))
 
 
 def _hold_reply(ws, q):

@@ -4122,7 +4122,8 @@ def test_a_native_push_reply_never_replaces_an_unanswered_question(rewritten, mo
     assert orchestrate.open_question(r) and not _publishes(r)
 
 
-@pytest.mark.parametrize("said", ["Rebased onto main.\n\nShould I push?", "Rebased onto main.\n\nShould I push?\n\nThanks."])
+@pytest.mark.parametrize("said", ["Rebased onto main.\n\nShould I push?", "Rebased onto main.\n\nShould I push?\n\nThanks.",
+                                  "Waiting for confirmation to proceed with the rebased history.\n\nNext: none"])
 def test_a_stale_push_reply_over_a_picker_keeps_the_pickers_ping(rewritten, monkeypatch, said):
     """A Claude reply that asked to push (a thank-you after it or not), and a picker on its screen now that no reader names:
     the picker is what it waits on, so the row isn't handed back over the reply, an earlier session's unanswered question
