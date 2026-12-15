@@ -2556,6 +2556,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         guard netMonitor == nil else { return }
         wakeObs = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.scheduleNetworkReconnect()
+            self?.greenlight.outboxWoke()  // held pings wait for the tails to catch up on what was resolved during the sleep
             self?.greenlight.flushAwayHeld()
             self?.l1s.values.forEach { $0.c.flushAwayHeld() }
         }

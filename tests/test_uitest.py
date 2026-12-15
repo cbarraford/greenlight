@@ -2173,7 +2173,11 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
     finally:
         for k in keys:
             line({"resolve": k, "why": "uitest done"})
-        ui1.action("awayClock", reset=True, clearBanner=True)
+        try:  # the resolves land before the clock moves on, so a ping left held by a failure isn't presented
+            ui1.wait_for("dashboard", f"!(ui.bell.asked || []).some(q => {json.dumps([k.lstrip('@') for k in keys])}.some(w => (q.ws || []).includes(w)))",
+                         timeout=20)
+        finally:
+            ui1.action("awayClock", reset=True, clearBanner=True)
 
 
 def verify_away_settings(ui: uitest.UITestSession, shot_dir: Path) -> None:

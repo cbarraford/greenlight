@@ -599,9 +599,11 @@ final class Core: ObservableObject {
     }
     var awayHoursConfig: AwayHours { AwayHours.load(from: ud) }
     private var heldBanners: [HeldBanner] = []
-    /// The main host's outbox tail started (#start): after a restart, held pings wait `outboxGrace` for resolves sent meanwhile.
-    private var outboxReadyAt: Date?
-    static var outboxGrace: TimeInterval = 10
+    /// When each host's outbox tail last started (#start), by hostNorm: held pings from it wait `outboxGrace` after that, so a
+    /// resolve sent while the Mac was off or asleep lands first. A tail that exits clears its host; a wake restarts the wait.
+    private var outboxReady = [String: Date]()
+    static var outboxGrace: TimeInterval = 30
+    func outboxWoke() { for k in outboxReady.keys { outboxReady[k] = Date() } }  // a tail that didn't notice the sleep yet: wait again
     @Published var menuClick = ud.string(forKey: "menuClick") ?? "glance" { didSet { ud.set(menuClick, forKey: "menuClick") } }  // menuClickTarget: glance | window
     @Published var termOpens = ud.string(forKey: "termOpens") ?? "pipe" { didSet { ud.set(termOpens, forKey: "termOpens") } }  // the app opens to: greenlight | basement | pipe (New windows: the Pipe)
     /// The orb's ride between floors, in seconds; 0: a cut. Was the "animations" on/off.
@@ -1850,6 +1852,7 @@ final class Core: ObservableObject {
             on: h, mux: false,
             onLine: { [weak self] l in self?.ping(l, from: h) },
             onExit: { [weak self] _ in  // network drop, sleep, host reboot: reconnect
+                self?.outboxReady[hostNorm(h)] = nil
                 if main { self?.serverConnected = false; self?.syncConnected() }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 15) { self?.tailOutbox(on: h) }
             })
@@ -1859,7 +1862,8 @@ final class Core: ObservableObject {
     func ping(_ l: String, from h: String = host) {
         if l.hasPrefix("#start ") {
             setSeen(Int(l.dropFirst(7).trimmingCharacters(in: .whitespaces)) ?? 0, h)
-            if sameHost(h, host) { serverConnected = true; syncConnected(); if outboxReadyAt == nil { outboxReadyAt = Date() } }
+            outboxReady[hostNorm(h)] = Date()
+            if sameHost(h, host) { serverConnected = true; syncConnected() }
             return
         }
         setSeen(seen(h) + 1, h)
@@ -1884,7 +1888,7 @@ final class Core: ObservableObject {
         let ws = (j["ws"] as? [String])?.filter { !$0.isEmpty }
         let delivery = normalizeDelivery(j["delivery"] as? String)
         let auto = j["auto"] as? [String: Any], aid = auto?["id"] as? String, chose = auto?["choice"] as? String
-        if aid == nil, questions.contains(where: { mine($0) && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key && $0.deliveryPolicy == delivery }) {
+        if aid == nil, questions.contains(where: { mine($0) && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key && $0.deliveryPolicy == delivery && $0.kind == pk }) {
             logNotify(pingKind: pk, shown: false, why: bannerSuppression(pk, delivery: delivery) ?? "replaced", reply: session == 0)  // a desk/board/quiet/away repeat never had a banner to replace
             return
         }
@@ -2024,7 +2028,9 @@ final class Core: ObservableObject {
         }
         heldBanners.removeAll { $0.id == b.id || (b.questionID != nil && $0.questionID == b.questionID) }
         heldBanners.append(b)
-        if heldBanners.count > 50 { heldBanners.removeFirst(heldBanners.count - 50) }  // a question's survives as its flag; only the morning's 3 alerts show anyway
+        if heldBanners.filter({ $0.questionID == nil }).count > 50, let i = heldBanners.firstIndex(where: { $0.questionID == nil }) {
+            heldBanners.remove(at: i)  // alerts only: a question's copy goes with its question; the morning shows the newest 3 alerts anyway
+        }
     }
 
     private func post(_ b: HeldBanner) {
@@ -2038,14 +2044,15 @@ final class Core: ObservableObject {
     @discardableResult
     func flushAwayHeld() -> Int {
         guard !heldBanners.isEmpty || questions.contains(where: { $0.awayHeldAt != nil }) else { return 0 }  // every tick: the cheap check first
+        guard !ud.bool(forKey: "quiet") else { return 0 }  // Quiet would drop them: they wait until it's off
         let now = awayClock(), cfg = awayHoursConfig
-        let caughtUp = outboxReadyAt.map { Date().timeIntervalSince($0) >= Self.outboxGrace } ?? false
+        let caughtUp = { (h: String) in self.outboxReady[hostNorm(h)].map { Date().timeIntervalSince($0) >= Self.outboxGrace } ?? false }
         var qs = questions, due: [Question] = [], changed = false
         for i in qs.indices {
             guard let at = qs[i].awayHeldAt else { continue }
             let q = qs[i], pk = q.kind ?? Self.normalizePingKind(nil, key: q.key)
             if q.answer == nil && q.deliveryPolicy == "banner" {
-                guard cfg.isDue(heldAt: at, pingKind: pk, at: now, calendar: awayCalendar), !q.ping || caughtUp else { continue }
+                guard cfg.isDue(heldAt: at, pingKind: pk, at: now, calendar: awayCalendar), !q.ping || caughtUp(askedOn(q)) else { continue }
                 due.append(q)
             }
             qs[i].awayHeldAt = nil; changed = true
@@ -2062,7 +2069,8 @@ final class Core: ObservableObject {
         if due.count == 1, let q = due.first {
             if let b = byQuestion[q.id] { post(b) } else {  // held before a restart: rebuilt from the question
                 let pk = q.kind ?? Self.normalizePingKind(nil, key: q.key)
-                notify(title: q.ping || pk != "check-in" && pk != "watch" ? name : pk == "check-in" ? "\(name): what to work on next" : "\(name) asks",
+                let title = q.ping ? name : pk == "check-in" ? "\(name): what to work on next" : pk == "watch" ? "\(name) asks" : name
+                notify(title: title,
                        body: q.ping ? q.text : String(q.text.prefix(240)), subtitle: nil, id: bannerKey(for: q), questionID: q.id,
                        freeform: !q.ping, pingKind: pk, ts: q.ts, bypassAway: true)
             }
@@ -2071,7 +2079,7 @@ final class Core: ObservableObject {
             let more = due.count > 2 ? "\n+\(due.count - 2) more in the Decision Queue." : ""
             notify(title: "\(name): \(due.count) questions waited while you were away", body: lines.joined(separator: "\n") + more, subtitle: nil,
                    reply: false, id: "away-summary:\(session)", pingKind: "away-summary", ts: due.map(\.ts).min() ?? now,
-                   openQueue: session == 0, bypassAway: true)  // a second window's queue isn't the main window's: its click opens the inbox
+                   openQueue: session == 0, bypassAway: true)  // only the main window's: a second window's click goes where its banners always have
         }
         for b in alerts.suffix(3) { post(b) }  // a terminal alert keeps its own banner, so a click still opens its pane
         return due.count + min(alerts.count, 3)

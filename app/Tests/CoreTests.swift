@@ -3513,13 +3513,16 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
           n == 2 && (c.lastBanner?["openQueue"] as? Bool) == true && c.lastBanner?["bannerID"] as? String == "away-summary:0"
           && (c.lastBanner?["text"] as? String)?.contains("ws-b: review?") == true && c.waiting.filter { ["ws-b", "ws-c"].contains($0.key) }.count == 2)
 
-    // A terminal alert held overnight keeps its own banner and its pane; a second window's round-up doesn't open the main queue
+    // A terminal alert held overnight keeps its own banner and its pane, beside a question in the same flush
     clock = at(5); c.lastBanner = nil
-    c.notify(title: "Agent finished", body: "pane done", subtitle: nil, reply: false, id: "term-7", pane: ["wid": 1, "pane": 2], pingKind: "agent-finished")
+    c.ping(#"{"text": "ws-t: beside?\nOptions: ok | no", "key": "ws-t", "ping_kind": "goal"}"#)
+    let pane: [String: Any] = ["wid": 1, "windowNumber": 7, "pane": 2, "ws": "ws-t"]
+    c.notify(title: "Agent finished", body: "pane done", subtitle: nil, reply: false, id: "term-7", pane: pane, pingKind: "agent-finished")
     check("away: a terminal banner at 05:00 is held too", c.lastBanner == nil)
-    clock = at(8)
-    check("away: at 08:00 the held terminal alert is its own banner, pane kept",
-          c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "pane done" && (c.lastBanner?["pane"] as? [String: Any])?["pane"] as? Int == 2)
+    clock = at(8); mark = diagCount()
+    check("away: at 08:00 a held question and a held terminal alert each get their banner, the alert's pane kept",
+          c.flushAwayHeld() == 2 && diagNotify(since: mark) == ["shown", "shown"] && c.lastBanner?["text"] as? String == "pane done"
+          && (c.lastBanner?["pane"] as? [String: Any])?["windowNumber"] as? Int == 7 && !c.questions.contains { $0.awayHeldAt != nil })
     clock = at(5)
     side.ping(#"{"text": "ws-s1: one?\nOptions: ok | no", "key": "ws-s1", "ping_kind": "goal"}"#)
     side.ping(#"{"text": "ws-s2: two?\nOptions: ok | no", "key": "ws-s2", "ping_kind": "goal"}"#)
@@ -3560,15 +3563,55 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     clock = at(8); c.lastBanner = nil
     check("away: so nothing replaces it at 08:00", c.flushAwayHeld() == 0 && c.lastBanner == nil)
 
-    // After a restart, a held ping waits for its outbox to catch up (a resolve sent meanwhile lands first)
+    // After a restart, held pings wait `outboxGrace` past their outbox's #start, so a resolve sent meanwhile lands first
     var saved = Question(text: "ws-r: restart?", options: ["ok"], ping: true, ts: at(4), key: "ws-r", kind: "goal")
-    saved.host = host; saved.awayHeldAt = at(4)
-    fresh.questions = [saved]; clock = at(9)
+    var gone = Question(text: "ws-x: resolved meanwhile?", options: ["ok"], ping: true, ts: at(4), key: "ws-x", kind: "goal")
+    saved.host = host; saved.awayHeldAt = at(4); gone.host = host; gone.awayHeldAt = at(4)
+    fresh.questions = [saved, gone]; clock = at(9)
     check("away: after a restart, held pings wait for the outbox", fresh.flushAwayHeld() == 0 && fresh.lastBanner == nil)
+    Core.outboxGrace = 60
     fresh.ping("#start 0")
-    check("away: once the outbox caught up the held ping is rebuilt from the question",
+    check("away: and for the grace after its #start", fresh.flushAwayHeld() == 0 && fresh.lastBanner == nil)
+    fresh.ping(#"{"resolve": "ws-x", "why": "done"}"#)
+    Core.outboxGrace = 0
+    check("away: once caught up only the unresolved one is shown, rebuilt from the question",
           fresh.flushAwayHeld() == 1 && fresh.lastBanner?["text"] as? String == "ws-r: restart?"
           && fresh.lastBanner?["questionID"] as? String == saved.id.uuidString)
+
+    // A wake restarts the wait; a tail that exits waits for its next #start; each host's outbox is its own
+    clock = at(4); c.lastBanner = nil
+    c.ping(#"{"text": "ws-w: woke?\nOptions: ok | no", "key": "ws-w", "ping_kind": "goal"}"#)
+    clock = at(9); Core.outboxGrace = 0.5
+    Thread.sleep(forTimeInterval: 0.6)  // its outbox started longer ago than the grace: only the wake makes it wait
+    c.outboxWoke()
+    check("away: right after a wake held pings wait", c.flushAwayHeld() == 0 && c.lastBanner == nil)
+    Thread.sleep(forTimeInterval: 0.6)
+    check("away: then show", c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-w: woke?")
+    Core.outboxGrace = 0
+    let mac = isLocalHost(host) ? "other-host" : "local"
+    var local = Question(text: "mac-ws: local?", options: ["ok"], ping: true, ts: at(4), key: "mac-ws", kind: "goal")
+    local.host = mac; local.awayHeldAt = at(4)
+    fresh.questions = [local]; fresh.lastBanner = nil
+    check("away: a held ping from the Mac's outbox waits for that outbox", fresh.flushAwayHeld() == 0)
+    fresh.ping("#start 0", from: mac)
+    check("away: and shows once the Mac's own outbox started, whatever the server's",
+          fresh.flushAwayHeld() == 1 && fresh.lastBanner?["text"] as? String == "mac-ws: local?")
+
+    // Quiet: held items wait while it's on, and show when it's off
+    clock = at(4); c.lastBanner = nil
+    c.ping(#"{"text": "ws-q2: quiet?\nOptions: ok | no", "key": "ws-q2", "ping_kind": "goal"}"#)
+    clock = at(9); ud.set(true, forKey: "quiet")
+    check("away: with Quiet on at 09:00 the held one keeps waiting", c.flushAwayHeld() == 0 && c.questions.contains { $0.key == "ws-q2" && $0.awayHeldAt != nil })
+    ud.set(false, forKey: "quiet")
+    check("away: Quiet off: it shows", c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-q2: quiet?")
+
+    // A repeat the backend re-classified is a new question of the new kind, not a duplicate of the old
+    clock = at(4)
+    c.ping(#"{"text": "ws-k: kind?\nOptions: ok | no", "key": "ws-k", "ping_kind": "agent-stuck"}"#)
+    c.ping(#"{"text": "ws-k: kind?\nOptions: ok | no", "key": "ws-k", "ping_kind": "trust-prompt"}"#)
+    check("away: a repeat with a new kind replaces the old question and takes its kind",
+          c.waiting.filter { $0.key == "ws-k" }.map { $0.kind ?? "" } == ["trust-prompt"])
+    c.ping(#"{"resolve": "ws-k"}"#)
 
     // Held flags survive a restart (questions.json) and old saved questions decode without one
     let legacy = #"{"id":"11111111-2222-3333-4444-555555555556","text":"old?","options":[],"ping":true,"ts":0}"#
