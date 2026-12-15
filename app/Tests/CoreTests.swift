@@ -3976,10 +3976,11 @@ func runAwaySendingReconcileTests(check: (String, Bool) -> Void) {
     b.onAnswer = { _, _, state, _ in states.append(state) }
     b.ping(#"{"text": "ws-a: asked again?\nOptions: ok | no", "key": "ws-a", "ping_kind": "goal", "record": "r-a2"}"#)  // asked again meanwhile
     openRecs([rec("r-a", "ws-a: asked again?", "ws-a"), rec("r-a2", "ws-a: asked again?", "ws-a"), rec("r-r", "ws-r: resolved?", "ws-r"),
-              rec(nil, "ws-o: other host?", "ws-o")])
+              rec("r-l-older", "ws-l: landed?", "ws-l"), rec(nil, "ws-o: other host?", "ws-o")])  // ws-l: same wording and key, another record
     hosts = []; deferred = true
     b.ping("#start 0"); b.ping("#start 0", from: "other-host")
     b.ping(#"{"resolve": "ws-r", "why": "merged"}"#)  // lands while the lookup is out
+    if let newer = b.waiting.first(where: { $0.key == "ws-a" }) { b.answer(newer, "(dismissed)", send: false) }  // the newer ask closes too
     b.ping("#start 0")  // a reconnect while it's out asks nothing more
     deferred = false
     for reply in parked { reply() }
@@ -3987,17 +3988,19 @@ func runAwaySendingReconcileTests(check: (String, Bool) -> Void) {
     let after1 = Dictionary(b.questions.filter { q in night.contains { $0.id == q.id } }.map { ($0.key ?? "", $0) }, uniquingKeysWith: { a, _ in a })
     check("away sending: four held answers were saved as sending", marked == 4)
     check("away sending: one lookup per host, the other host's asked only of it", hosts.sorted() == [host, "other-host"].sorted())
-    check("away sending: delivered, asked again and resolved-meanwhile stay answered and unmarked; the other host's reopens by wording",
+    check("away sending: delivered (another record's wording), asked again and resolved meanwhile stay answered and unmarked; the other host's reopens by wording",
           ["ws-l", "ws-a", "ws-r"].allSatisfy { after1[$0]?.answer == "ok" && after1[$0]?.sending == nil && after1[$0]?.awayHeldAt == nil }
           && after1["ws-o"]?.answer == nil && after1["ws-o"]?.awayHeldAt != nil && states == ["failed"]
-          && b.waiting.filter { $0.key == "ws-a" }.count == 1)
+          && !b.waiting.contains { $0.key == "ws-a" })
 
     // An answer this run evicts from its in-flight cap (21 at once) stays marked: unconfirmed, a relaunch still asks about it
     let many = (0..<21).map { n -> Question in var q = Question(text: "cap \(n)?", options: ["ok"], ping: true, key: "cap-\(n)"); q.host = host; return q }
     b.questions += many
     for q in many { b.answer(q, "ok", send: false) }
-    check("away sending: the in-flight cap's eviction keeps the oldest one's mark",
-          b.questions.first { $0.id == many[0].id }?.sending != nil)
+    hosts = []; openRecs((0..<21).map { rec(nil, "cap \($0)?", "cap-\($0)") })
+    b.ping("#start 0")
+    check("away sending: the in-flight cap's eviction keeps the oldest one's mark, and this run never reconciles its own sends",
+          b.questions.first { $0.id == many[0].id }?.sending != nil && b.questions.first { $0.id == many[0].id }?.answer == "ok" && hosts.isEmpty)
     // A failed or landed answer in this run settles its mark: nothing for a relaunch to reconcile
     let fresh = many[1]
     b.answerBack(fresh, "ok", "failed", "exit 255")
@@ -4006,14 +4009,40 @@ func runAwaySendingReconcileTests(check: (String, Bool) -> Void) {
     let done = b.questions.first { $0.id == fresh.id }
     check("away sending: answerBack and answerLanded clear the saved mark",
           failed?.answer == nil && failed?.sending == nil && done?.answer == "ok" && done?.sending == nil)
+    // Quit with them still out: questions.json kept every mark past its 20-answer history, and the relaunch reconciles them
+    openRecs([rec(nil, "cap 0?", "cap-0")])
+    b = launch()
+    let marks = b.questions.filter { q in many.contains { $0.id == q.id } && q.sending != nil }.count
+    b.ping("#start 0")
+    check("away sending: after a relaunch the evicted one (still open) reopens; the other 19 stay answered",
+          marks == 20 && hosts.count == 1 && b.waiting.contains { $0.id == many[0].id }
+          && b.questions.filter { q in many.contains { $0.id == q.id } && q.answer == "ok" }.count == 20)
+
+    // The settle wait and the retry: a mark younger than reconcileAfter waits; failed lookups retry once per host, with backoff
+    Core.reconcileAfter = 30
+    b.ping(#"{"text": "ws-s: settle?\nOptions: ok | no", "key": "ws-s", "ping_kind": "goal", "record": "r-s"}"#)
+    if let sq = b.waiting.first(where: { $0.key == "ws-s" }) { b.answer(sq, "ok", send: false) }
+    b = launch()
+    var scheduled: [(secs: TimeInterval, run: () -> Void)] = []
+    b.scheduleReconcile = { secs, run in scheduled.append((secs, run)) }
+    hosts = []; rc = 0; openRecs([rec("r-s", "ws-s: settle?", "ws-s")])
+    b.ping("#start 0"); b.ping("#start 0")
+    check("away sending: a mark under 30 s old isn't asked about yet; one retry waits for it, however many #starts",
+          hosts.isEmpty && scheduled.count == 1 && (scheduled.first?.secs ?? 0) > 29)
+    Core.reconcileAfter = 0; rc = 255
+    scheduled.first?.run()
+    b.ping("#start 0")  // fails again while the backoff retry waits: still one retry
+    check("away sending: a failed lookup schedules one backoff retry",
+          hosts.count == 2 && scheduled.count == 2 && scheduled.last?.secs == 60 && b.waiting.allSatisfy { $0.key != "ws-s" })
+    rc = 0
+    scheduled.last?.run()
+    check("away sending: the retry finds it still open and reopens it", hosts.count == 3 && b.waiting.contains { $0.key == "ws-s" })
 
     // questions.json keeps an answer still sending however many newer answers there are (the newest 20 others only)
     var sending = Question(text: "sending?", options: [], ping: true, ts: at(1)); sending.answer = "a"; sending.sending = PendingAnswer(since: at(1), heldAt: nil)
     var settled = Question(text: "settled?", options: [], ping: true, ts: at(1)); settled.answer = "a"
     let newer = (0..<25).map { n -> Question in var q = Question(text: "n\(n)?", options: [], ping: true, ts: at(2)); q.answer = "a"; return q }
-    let kept = Core.persisted([sending, settled] + newer, now: at(2))
-    let week = Core.persisted([sending, settled] + newer, now: at(2).addingTimeInterval(8 * 86400))
-    check("away sending: questions.json keeps an answer still sending past the 20 newest answers, for a week",
-          kept.count == 21 && kept.contains { $0.id == sending.id } && !kept.contains { $0.id == settled.id }
-          && week.count == 20 && !week.contains { $0.id == sending.id })
+    let kept = Core.persisted([sending, settled] + newer)
+    check("away sending: questions.json keeps an answer still sending past the 20 newest answers",
+          kept.count == 21 && kept.contains { $0.id == sending.id } && !kept.contains { $0.id == settled.id })
 }

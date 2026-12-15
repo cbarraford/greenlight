@@ -36,6 +36,7 @@ final class Core: ObservableObject {
             try? JSONEncoder().encode(msgs.suffix(300).map(\.saved)).write(to: transcriptFile, options: .atomic)
         }
         questions = (try? JSONDecoder().decode([Question].self, from: Data(contentsOf: questionsURL))) ?? []
+        launchPending = Set(questions.filter { $0.sending != nil }.map(\.id))
         context = ud.integer(forKey: meterKeys.context); window = ud.integer(forKey: meterKeys.window)
         DispatchQueue.main.async { [weak self] in self?.resumeTurn() }  // a reply that was running when the app quit
     }
@@ -121,18 +122,16 @@ final class Core: ObservableObject {
         transcriptSaveWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
-    /// What questions.json keeps: every open question and every answer still sending this past week (#643: a relaunch reconciles it;
-    /// one for a host that never comes back is let go), plus the 20 newest other answers.
-    static func persisted(_ qs: [Question], now: Date = Date()) -> [Question] {
-        let kept = { (q: Question) in q.answer == nil || (q.sending.map { now.timeIntervalSince($0.since) < 7 * 86400 } ?? false) }
+    /// What questions.json keeps: every open question and every answer still sending (#643: a relaunch reconciles it), plus the 20 newest other answers.
+    static func persisted(_ qs: [Question]) -> [Question] {
+        let kept = { (q: Question) in q.answer == nil || q.sending != nil }
         return (qs.filter(kept) + qs.filter { !kept($0) }.suffix(20)).sorted { $0.ts < $1.ts }
     }
     private func saveQuestions() {
-        let keep = Self.persisted(questions)
         let url = questionsURL
         if unittest {
             try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-            try? JSONEncoder().encode(keep).write(to: url, options: .atomic)
+            try? JSONEncoder().encode(Self.persisted(questions)).write(to: url, options: .atomic)
             return
         }
         questionsSaveWork?.cancel()
@@ -619,15 +618,20 @@ final class Core: ObservableObject {
             questions[i].sending = nil
         }
     }
-    private var reconciling = Set<UUID>(), reconcileRetry: [String: TimeInterval] = [:]  // by hostNorm: the backoff while a lookup fails
+    /// The answers this launch found still sending (an earlier run quit first): the only ones it reconciles. Its own sends settle
+    /// through deliver(), even one the in-flight cap stopped tracking.
+    private var launchPending = Set<UUID>()  // set in init, from questions.json
+    private var reconciling = Set<UUID>(), reconcileBackoff: [String: TimeInterval] = [:], reconcileRetrying = Set<String>()  // by hostNorm
+    /// Runs a reconcile retry later (tests: capture it and run it themselves).
+    var scheduleReconcile: (TimeInterval, @escaping () -> Void) -> Void = { secs, run in DispatchQueue.main.asyncAfter(deadline: .now() + secs, execute: run) }
     /// How long after an answer started sending a relaunch waits before asking about it: a quit's own decisions.answer may still be writing.
     static var reconcileAfter: TimeInterval = 30
     /// Ping answers an earlier run left sending (it quit before decisions.answer returned): once `h`'s outbox starts, ask `h` which
     /// decisions are still open. Each one still open there comes back to the queue, with its away hold; a delivered or closed one stays
     /// answered. A failed lookup tries again with backoff (and at the next #start). This run's own answers on their way are not touched.
     func reconcileSending(on h: String, now: Date = Date()) {
-        let marked = questions.filter { $0.ping && $0.answer != nil && $0.sending != nil && answersSending[$0.id] == nil
-            && !reconciling.contains($0.id) && sameHost(askedOn($0), h) }
+        let marked = questions.filter { launchPending.contains($0.id) && $0.ping && $0.answer != nil && $0.sending != nil
+            && answersSending[$0.id] == nil && !reconciling.contains($0.id) && sameHost(askedOn($0), h) }
         let ids = marked.filter { now.timeIntervalSince($0.sending?.since ?? now) >= Self.reconcileAfter }.map(\.id)
         if ids.count < marked.count, let soonest = marked.compactMap({ $0.sending?.since }).max() {  // too fresh: ask once they're settled
             retryReconcile(on: h, after: Self.reconcileAfter - now.timeIntervalSince(soonest) + 1)
@@ -639,17 +643,20 @@ final class Core: ObservableObject {
             guard let self else { return }
             self.reconciling.subtract(ids)
             guard rc == 0, let recs = out.data(using: .utf8).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }) else {
-                let wait = min(600, (self.reconcileRetry[hostNorm(h)] ?? 30) * 2)
-                self.reconcileRetry[hostNorm(h)] = wait
+                let wait = min(600, (self.reconcileBackoff[hostNorm(h)] ?? 30) * 2)
+                self.reconcileBackoff[hostNorm(h)] = wait
                 return self.retryReconcile(on: h, after: wait)
             }
-            self.reconcileRetry[hostNorm(h)] = nil
+            self.reconcileBackoff[hostNorm(h)] = nil
             self.reopenUnsent(Set(ids), open: recs, on: h)
         })
     }
-    private func retryReconcile(on h: String, after secs: TimeInterval) {
-        guard !unittest else { return }  // tests call reconcileSending themselves
-        DispatchQueue.main.asyncAfter(deadline: .now() + max(1, secs)) { [weak self] in self?.reconcileSending(on: h) }
+    private func retryReconcile(on h: String, after secs: TimeInterval) {  // one waiting retry per host, however many #starts fail
+        guard reconcileRetrying.insert(hostNorm(h)).inserted else { return }
+        scheduleReconcile(max(1, secs)) { [weak self] in
+            self?.reconcileRetrying.remove(hostNorm(h))
+            self?.reconcileSending(on: h)
+        }
     }
     /// `open`: decisions.py's open records on `h`. A marked answer whose decision is among them never landed: it waits again, held as
     /// before, and its reply is kept in chat (a typed one has no other copy). Matched by record id; one saved without it by key and wording.
@@ -672,7 +679,8 @@ final class Core: ObservableObject {
         questions = qs  // one write, not one per question
         for (q, text) in back {
             let why = "Greenlight quit before your answer reached \(hostDisplayName(h))"
-            msgs.append(Msg(.note, "\(why). The question is back in the Decision Queue.\nQuestion: \(q.text)\nYour answer: \(text)"))
+            let whereNow = q.inQueue ? "in the Decision Queue" : "on its workspace card"
+            msgs.append(Msg(.note, "\(why). The question is back \(whereNow).\nQuestion: \(q.text)\nYour answer: \(text)"))
             onAnswer(q, text, "failed", why)
         }
     }
@@ -1112,7 +1120,7 @@ final class Core: ObservableObject {
             answersSending[q.id] = (heldBanners.first { $0.questionID == q.id }, nil, answerSeq)
             if answersSending.count > 20,  // a lost turn's or a queued one Clear kept: the oldest goes, never this one
                let oldest = answersSending.filter({ $0.key != q.id }).min(by: { $0.value.at < $1.value.at })?.key {
-                answersSending.removeValue(forKey: oldest)  // its saved mark stays: unconfirmed, a relaunch still reconciles it
+                answersSending.removeValue(forKey: oldest)  // its saved mark stays: unconfirmed, a relaunch reconciles it if this run never hears back
             }
         }
         // a ping's reply (or its follow-up Options reply) goes to the Chief on the host that asked: its decisions.jsonl holds the question and its board the workspace
