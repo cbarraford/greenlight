@@ -615,6 +615,37 @@ test("Desk round: an approval that needs a provider switch drafts nothing, so En
   assert.deepEqual(done.map(d => [d.slot, d.n, d.answered]), [["2026-12-14 16:30", 2, 1]], "the approval counts as answered; roundDone names its slot");
 });
 
+test("Desk round at 480 px: a long drafted choice wraps inside its button, keeping its number and ↵ badge inside the list in both appearances", async page => {
+  const LONG = "This month after the application deployment finishes and the team completes all of its release checks";
+  for (const scheme of ["light", "dark"]) {
+    await page.emulateMedia({colorScheme: scheme});
+    await page.setViewportSize({width: 480, height: 800});
+    await page.evaluate(([long, slot]) => {
+      window.mc.update({ts: 800, scanned: 800, pucks: []});
+      window.mc.decisions({busy: false, claude: true, approvals: [], pings: [
+        {id: "short", text: "Ship it?", options: ["Yes", "No"], ts: 1, ws: [], ping: true, delivery: "desk", kind: "goal"},
+        {id: "long", text: "When should this land?", options: [long, "Next week"], ts: 2, ws: [], ping: true, delivery: "desk", kind: "goal"}]});
+      window.mc.round({settled: 0, slot});
+    }, [LONG, "2026-12-14 12:30 " + scheme]);
+    await page.waitForSelector("#dq[data-mode='round']");
+    while ((await sel(page)).key !== "q:long") await page.keyboard.press("j");
+    const m = await page.$eval("#dq .dqsel .dqa .btn[data-draft='true']", b => {
+      const r = b.getBoundingClientRect(), list = b.closest(".dqlist").getBoundingClientRect(), label = b.querySelector(".dql") || b;
+      const ks = [...b.querySelectorAll(".dqk")].map(k => { const q = k.getBoundingClientRect(); return {t: k.textContent, l: q.left, r: q.right, w: q.width} });
+      return {r: r.right, l: r.left, list: list.right, h: r.height, label: label.textContent.replace(/^1|↵$/g, ""), lw: label.scrollWidth, lc: label.clientWidth, ks, bg: getComputedStyle(b).backgroundColor};
+    });
+    assert.equal(m.label, LONG, scheme + ": the whole label");
+    assert.ok(m.r <= m.list + 0.5, `${scheme}: the button stays inside the list (${m.r} > ${m.list})`);
+    assert.ok(m.lw <= m.lc + 1, scheme + ": the label isn't clipped");
+    assert.ok(m.h > 28, scheme + ": it wraps to more lines");
+    assert.deepEqual(m.ks.map(k => k.t), ["1", "↵"]);
+    for (const k of m.ks) assert.ok(k.w >= 15 && k.l >= m.l && k.r <= m.r + 0.5, `${scheme}: badge ${k.t} whole and inside the button`);
+    const short = await page.$eval("#dq .dqsel .dqa .btn[data-i='1']", b => b.getBoundingClientRect().height);
+    assert.ok(short <= 28.5, "a short choice keeps the one-line height");
+    await page.keyboard.press("Escape");
+  }
+});
+
 test("Desk round: one opened before anything waits fills with the first items to arrive", async page => {
   await page.evaluate(() => {
     window.mc.update({ts: 700, scanned: 700, pucks: []});

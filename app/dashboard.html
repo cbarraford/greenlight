@@ -1052,6 +1052,8 @@ pre.dqx{font:var(--ds-type-code);padding:var(--sp-2);border-radius:var(--r-1);ba
 .dqa{display:flex;flex-wrap:wrap;gap:var(--sp-1)}
 .dqa .btn{background:var(--fill-hover)} .dqa .btn:hover:not(:disabled){background:var(--fill-active)}
 .dqa .btn.sug{font-weight:600}
+.dqa .btn{max-width:100%;height:auto;min-height:28px} .dqa .btn>.dqk,.dqa .btn>svg{flex-shrink:0}  /* a long choice wraps inside its button: its number and ↵ stay visible */
+.dql{min-width:0;padding:var(--sp-1) 0;white-space:normal;overflow-wrap:anywhere;text-align:left}
 .dqa .btn.draft{background:var(--accent-subtle);color:var(--accent-fg);font-weight:600}
 .dqa .btn.draft:hover:not(:disabled){background:var(--accent-subtle)}
 .dqa .btn.draft .dqk{border-color:currentColor;color:inherit}
@@ -6765,7 +6767,7 @@ function dqRow(it, on, inRound){
     const isDraft = inRound && i === draftIdx;
     return h("button", {type: "button", class: "btn sm" + (armed === i ? " danger" : isDraft ? " draft" : a.suggested ? " sug" : ""), disabled: a.disabled || null, title: a.detail || null,
       "aria-label": a.suggested ? `${a.label}, suggested` : isDraft ? `${a.label}, drafted` : null, "data-i": String(i), "data-draft": isDraft ? "true" : null, onclick: () => dqPick(i)},
-      KBD(String(i + 1)), a.suggested && armed !== i ? icon("sparkles", 12, "") : null, armed === i ? `Confirm ${a.label}` : a.label + (a.danger ? "…" : ""), isDraft && armed !== i ? KBD("↵") : null);
+      KBD(String(i + 1)), a.suggested && armed !== i ? icon("sparkles", 12, "") : null, h("span", {class: "dql"}, armed === i ? `Confirm ${a.label}` : a.label + (a.danger ? "…" : "")), isDraft && armed !== i ? KBD("↵") : null);
   });
   const armedA = armed >= 0 && it.actions[armed];
   const noteText = it.note || (inRound && draftAct ? `Draft: ${draftAct.label} · Enter to accept` : null);
