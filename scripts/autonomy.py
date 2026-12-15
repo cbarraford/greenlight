@@ -511,7 +511,7 @@ def _bar_scope(e):
     acting ones, string members only; an answers list naming every acting answer is any (None), as it is to asks.bar."""
     import asks  # noqa: PLC0415
     kinds, answers = e.get("kinds"), e.get("answers")
-    ks = frozenset(decisions.slug(k) for k in kinds if isinstance(k, str)) if isinstance(kinds, list) else None
+    ks = frozenset(decisions.slug(k) for k in kinds if isinstance(k, str)) - {""} if isinstance(kinds, list) else None  # "!!!" names no kind
     acts = frozenset(a for a in answers if isinstance(a, str)) & frozenset(asks.ACTING) if isinstance(answers, list) else None
     return e.get("repo"), ks, None if acts == frozenset(asks.ACTING) else acts
 
@@ -552,8 +552,8 @@ def _bar_inputs(m, repo, kinds, answers):
             m = float(m)
         except (TypeError, ValueError):
             m = -1.0
-        if not BAR_MIN <= m <= 1.0 or round(m, 2) != m:
-            raise ValueError(f"the bar is a number from {BAR_MIN} to 1.0 (two decimals at most), or off")
+        if not BAR_MIN <= m <= 1.0:
+            raise ValueError(f"the bar is a number from {BAR_MIN} to 1.0, or off")
     if repo is not None and not REPO_RE.match(repo):
         raise ValueError(f"--repo {repo!r}: an owner/repo")
     if kinds is not None:
@@ -562,7 +562,8 @@ def _bar_inputs(m, repo, kinds, answers):
             raise ValueError("--kinds: name at least one kind")
         if m != "off" and (never := [k for k in kinds if k in asks.NEVER_AUTO]):
             raise ValueError(f"--kinds {', '.join(never)}: Full send never answers these for you")
-        if m != "off" and (unknown := [k for k in kinds if k not in (known := bar_kinds())]):
+        known = bar_kinds() if m != "off" else []
+        if m != "off" and (unknown := [k for k in kinds if k not in known]):
             raise ValueError(f"--kinds {', '.join(unknown)}: unknown; one of {', '.join(known)}")
     if answers is not None:
         if not answers or not set(answers) <= set(asks.ACTING):
@@ -613,14 +614,16 @@ def set_written_bar(m, repo=None, kinds=None, answers=None):
 def _bar_answers(recs=None):
     """The Full send questions you answered yourself where the writer's own pick led and sent an agent: (repo, kind, its answer id, the
     writer's confidence in it, whether you took it). `sure` on the record is that confidence; a record without it (the plain form, a pick
-    the filter dropped or an override reordered, or one asked before #682) says nothing about the writer."""
+    the filter dropped or an override reordered, or one asked before #682) says nothing about the writer. Nor does a question no bar
+    could ever answer for you: a NEVER_AUTO kind, or a pick whose instructions asks.risky_say flags."""
     import asks  # noqa: PLC0415
     out = []
     for r in decisions.load() if recs is None else recs:
         acts, conf = r.get("acts"), r.get("sure")
         if (not isinstance(acts, list) or not acts or not isinstance(acts[0], dict) or acts[0].get("id") not in asks.ACTING
                 or isinstance(conf, bool) or not isinstance(conf, int | float) or not 0 <= conf <= 1
-                or r.get("answer") is None or r.get("answer_via") == "auto"):
+                or r.get("answer") is None or r.get("answer_via") == "auto"
+                or decisions.slug(r.get("kind") or "") in asks.NEVER_AUTO or asks.risky_say(acts[0].get("say"))):  # never given for you
             continue
         out.append((r.get("repo"), decisions.slug(r.get("kind") or ""), acts[0]["id"], float(conf), r.get("picked") == 0))
     return out

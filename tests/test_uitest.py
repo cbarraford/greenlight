@@ -2334,8 +2334,20 @@ def verify_full_send_bar(ui: uitest.UITestSession, shot_dir: Path) -> None:
     press(ui, "click:SettingsForm~4@settings", "click:SettingsForm~2@settings")
     fit("all removed", lambda s: s["bars"] == [])
     assert on_disk() == [], on_disk()
+
+    # a hand-set 0.9995 is its own Custom item, not Ask me always: picking Ask me always writes 1.0 (presets match exactly)
+    (Path(home) / "autonomy.json").write_text(json.dumps({"written_bar": [{"min": 0.9995}]}))
     assert ui.action("closeSettings")["ok"]
-    print("ok  Settings › Autonomy › Full send answers: (?) popover, add, narrow-first add, bar change and remove by real clicks, in autonomy.json")
+    assert ui.action("openSettings", tab="Autonomy")["ok"]
+    fit("the hand-set bar", lambda s: [b["min"] for b in s["bars"] or []] == [0.9995])
+    press(ui, "pick:SettingsForm~1=Ask me always (1.0)@settings")
+    fit("Ask me always picked over 0.9995", lambda s: [b["min"] for b in s["bars"] or []] == [1.0])
+    assert on_disk() == [{"min": 1.0}], on_disk()
+    press(ui, "click:SettingsForm~2@settings")
+    fit("removed", lambda s: s["bars"] == [])
+    assert ui.action("closeSettings")["ok"]
+    print("ok  Settings › Autonomy › Full send answers: (?) popover, add, narrow-first add, bar change, a Custom 0.9995 to Ask me always, "
+          "and remove by real clicks and menu picks, in autonomy.json")
 
 
 def l1_floors(ui1: uitest.UITestSession, lid: int) -> tuple[bool, bool]:

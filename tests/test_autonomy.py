@@ -584,13 +584,14 @@ def test_bar_kinds_include_lifecycle_steps_and_leave_out_never_auto(autonomy_env
     assert _bar_set("0.8", "--kinds", "store_review")[1] == [{"kinds": ["store-review"], "min": 0.8}]
 
 
-def _fs_answered(kind, conf, took, repo="octo/app", first="tell", via="inbox", led=True):
+def _fs_answered(kind, conf, took, repo="octo/app", first="tell", via="inbox", led=True, say=None):
     """A Full send question the writer recommended `first` for at `conf`, answered (took: its recommendation). led: its own pick
     led the answers, so the record has `sure` (asks.compose)."""
     with decisions.book() as recs:
         r = decisions.record(f"{kind}: what now?", "ping", kind=kind) | {"repo": repo}
         r["id"] += f"-{len(recs)}"
-        r |= {"acts": [{"id": first, "label": "Do it"}, {"id": "leave", "label": "Leave it"}], "shown": ["Do it", "Leave it"], "confidence": conf,
+        r |= {"acts": [{"id": first, "label": "Do it", **({"say": say} if say else {})}, {"id": "leave", "label": "Leave it"}],
+              "shown": ["Do it", "Leave it"], "confidence": conf,
               "sure": conf if led else None}
         r |= {"answer": "Do it" if took else "Leave it", "answered": int(time.time()), "answer_via": via, "picked": 0 if took else 1}
         recs.append(r)
@@ -606,6 +607,8 @@ def test_settings_report_carries_entries_their_evidence_and_bands(autonomy_env):
     _fs_answered("agent-waiting", True, True)                        # a hand-edited confidence
     _fs_answered("agent-waiting", 0.8, True, led=False)              # its own pick was filtered out: no `sure`
     _fs_answered("agent-stuck", 0.95, True, repo="octo/other")       # matched by no bar: the default's
+    _fs_answered("signoff", 0.95, True, repo="octo/other")           # never given for you, whatever the bar: no evidence
+    _fs_answered("agent-waiting", 0.95, True, repo="octo/other", say="Push with --no-verify.")  # risky_say: never given either
     _bar_set("0.7", "--repo", "octo/app", "--kinds", "agent-waiting")
     _bar_set("1.0", "--kinds", "review-verdict")
     r = json.loads(_cli("settings", "--json").stdout)
@@ -670,7 +673,7 @@ def test_set_written_bar_keeps_the_rest_of_autonomy_json(autonomy_env):
         rc, err = _bar_set("0.8")
         assert rc != 0 and "fix it by hand first" in err and f.read_text() == bad, err
     f.unlink()
-    assert _bar_set("0.755")[0] != 0  # two decimals at most: a picker shows them all
+    assert _bar_set("0.755") == (0, [{"min": 0.755}])  # any value from 0.5 to 1.0, as it is (the app's picker shows it as Custom)
 
 
 def test_duplicate_scopes_count_once_and_go_together(autonomy_env):
@@ -705,3 +708,7 @@ def test_set_written_bar_leaves_entries_asks_ignores_alone(autonomy_env):
         {"kinds": ["agent-waiting"], "answers": ["tell"], "min": 0.7, "evidence": None}  # as asks.bar reads it
     import asks
     assert asks.bar({"project": "octo/app"}, "agent-waiting", "tell") == 0.7  # ...and honours it: listed means live
+    # a kind that slugs to nothing names no kind, to asks.bar and to the setter alike: removing the listed scope takes this one, not another
+    autonomy.save_settings(autonomy.settings() | {"written_bar": [{"kinds": ["agent-waiting", "!!!"], "min": 0.6}, {"kinds": ["review-verdict"], "min": 0.7}]})
+    assert [b["kinds"] for b in autonomy.written_bar_report()["written_bar"]] == [["agent-waiting"], ["review-verdict"]]
+    assert _bar_set("off", "--kinds", "agent-waiting")[1] == [{"kinds": ["review-verdict"], "min": 0.7}]
