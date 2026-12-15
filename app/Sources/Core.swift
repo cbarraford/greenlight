@@ -121,9 +121,10 @@ final class Core: ObservableObject {
         transcriptSaveWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
-    /// What questions.json keeps: every open question and every answer still sending (#643: a relaunch reconciles it), plus the 20 newest other answers.
-    static func persisted(_ qs: [Question]) -> [Question] {
-        let kept = { (q: Question) in q.answer == nil || q.sending != nil }
+    /// What questions.json keeps: every open question and every answer still sending this past week (#643: a relaunch reconciles it;
+    /// one for a host that never comes back is let go), plus the 20 newest other answers.
+    static func persisted(_ qs: [Question], now: Date = Date()) -> [Question] {
+        let kept = { (q: Question) in q.answer == nil || (q.sending.map { now.timeIntervalSince($0.since) < 7 * 86400 } ?? false) }
         return (qs.filter(kept) + qs.filter { !kept($0) }.suffix(20)).sorted { $0.ts < $1.ts }
     }
     private func saveQuestions() {
@@ -2029,6 +2030,7 @@ final class Core: ObservableObject {
         let delivery = normalizeDelivery(j["delivery"] as? String)
         let auto = j["auto"] as? [String: Any], aid = auto?["id"] as? String, chose = auto?["choice"] as? String
         if aid == nil, let i = questions.firstIndex(where: { mine($0) && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key && $0.deliveryPolicy == delivery }) {
+            if let r = j["record"] as? String, questions[i].record != r { questions[i].record = r }  // asked again under a new record (its head moved): answer that one
             if questions[i].kind != pk {  // re-classified: a held one is released by its new kind, its banner rebuilt with it (flushAwayHeld)
                 questions[i].kind = pk
                 heldBanners.removeAll { $0.questionID == questions[i].id }

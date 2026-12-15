@@ -3927,12 +3927,15 @@ func runAwaySendingReconcileTests(check: (String, Bool) -> Void) {
     first.ping(#"{"text": "ws-t: keep these tests?\nOptions: Keep them | Leave it", "key": "ws-t", "ping_kind": "agent-stuck", "record": "r-t"}"#)
     first.ping(#"{"text": "ws-c: trust this job?\nOptions: Keep them | Leave it", "key": "ws-c", "ping_kind": "trust-prompt", "record": "r-c"}"#)
     first.ping(#"{"text": "ws-d: next milestone?\nOptions: a | b", "key": "ws-d", "ping_kind": "goal", "delivery": "desk", "record": "r-d"}"#)
+    first.ping(#"{"text": "ws-t: keep these tests?\nOptions: Keep them | Leave it", "key": "ws-t", "ping_kind": "agent-stuck", "record": "r-t2"}"#)  // same ask, new record
     guard let tried = first.waiting.first(where: { $0.key == "ws-t" }) else { return check("away sending: the held ping was asked", false) }
+    check("away sending: a repeat of an open ping under a new record keeps one question with the newest record",
+          first.waiting.filter { $0.key == "ws-t" }.count == 1 && tried.record == "r-t2")
     first.answer(tried, "Keep them", send: false)  // deliver()'s first step; Quit comes before decisions.answer returns
     first.ping("#start 0")  // a reconnect in the same run leaves its own answer on its way alone
     let saved = (try? JSONDecoder().decode([Question].self, from: Data(contentsOf: first.questionsURL)))?.first { $0.id == tried.id }
     check("away sending: an answer on its way is saved as sending, with its record and the hold it cleared; this run doesn't reconcile it",
-          saved?.answer == "Keep them" && saved?.awayHeldAt == nil && saved?.sending?.heldAt == at(4) && saved?.record == "r-t" && hosts.isEmpty)
+          saved?.answer == "Keep them" && saved?.awayHeldAt == nil && saved?.sending?.heldAt == at(4) && saved?.record == "r-t2" && hosts.isEmpty)
 
     // Relaunch at 05:00. Host unreachable (exit 255, even with a valid empty list): it stays marked and answered
     clock = at(5)
@@ -3942,7 +3945,7 @@ func runAwaySendingReconcileTests(check: (String, Bool) -> Void) {
     check("away sending: a failed lookup leaves it marked and answered", hosts.count == 1
           && b.questions.first { $0.id == tried.id }?.sending != nil && !b.waiting.contains { $0.id == tried.id })
     // Reachable, its decision still open (by record id, though its wording changed): it reopens with its 04:00 hold, beside the untouched one
-    rc = 0; openRecs([rec("r-t", "reworded", "ws-t"), rec("r-c", "ws-c: trust this job?", "ws-c")])
+    rc = 0; openRecs([rec("r-t2", "reworded", "ws-t"), rec("r-c", "ws-c: trust this job?", "ws-c")])
     var states: [String] = []
     b.onAnswer = { _, _, state, _ in states.append(state) }
     b.ping("#start 0")
@@ -4008,7 +4011,9 @@ func runAwaySendingReconcileTests(check: (String, Bool) -> Void) {
     var sending = Question(text: "sending?", options: [], ping: true, ts: at(1)); sending.answer = "a"; sending.sending = PendingAnswer(since: at(1), heldAt: nil)
     var settled = Question(text: "settled?", options: [], ping: true, ts: at(1)); settled.answer = "a"
     let newer = (0..<25).map { n -> Question in var q = Question(text: "n\(n)?", options: [], ping: true, ts: at(2)); q.answer = "a"; return q }
-    let kept = Core.persisted([sending, settled] + newer)
-    check("away sending: questions.json keeps an answer still sending past the 20 newest answers",
-          kept.count == 21 && kept.contains { $0.id == sending.id } && !kept.contains { $0.id == settled.id })
+    let kept = Core.persisted([sending, settled] + newer, now: at(2))
+    let week = Core.persisted([sending, settled] + newer, now: at(2).addingTimeInterval(8 * 86400))
+    check("away sending: questions.json keeps an answer still sending past the 20 newest answers, for a week",
+          kept.count == 21 && kept.contains { $0.id == sending.id } && !kept.contains { $0.id == settled.id }
+          && week.count == 20 && !week.contains { $0.id == sending.id })
 }
