@@ -508,6 +508,48 @@ def test_reworded_hold_acting_pick_releases_if_workspace_leaves_fullsend_with_st
     assert not told
 
 
+def test_auto_answer_left_unrun_when_workspace_leaves_fullsend_releases_and_never_runs(pending_repair, monkeypatch):
+    """Full send gave the fail-closed question's acting answer, then the workspace left Full send (steward still on) before
+    asks.run_answers ran it: the hold releases (it would never run) and the re-review runs again and claims it, so Full send
+    coming back on never runs it."""
+    row, _, audits, tick = pending_repair
+    dash.fullsend_op("off", row["card"])
+    ws_state.set_steward(row["card"], True)
+    dash.fullsend_op("on", row["card"])
+    card = ws_state.load(row["card"])
+    card.update(steward_pending_rereview_sha=row["mr"]["sha"], steward_reviewed_sha="previous")
+    ws_state.save(card)
+    _writes(monkeypatch, FIX, {"id": "o0"}, {"id": "o1"})
+    assert "dispatched" in tick()[0]
+    assert "fail-closed" in tick()[0]
+    rec = decisions.load()[-1]
+    assert rec["answer_via"] == "auto" and not rec.get("did")
+    dash.fullsend_op("off", row["card"])
+    assert ws_state.load(row["card"])["steward"] is True
+    seen = len(audits)
+    later = time.time() + 120
+    monkeypatch.setattr(time, "time", lambda: later)
+    assert "dispatched" in tick()[0] and len(audits) == seen + 1 and "rereview_hold" not in ws_state.load(row["card"])
+    assert next(d for d in decisions.load() if d["id"] == rec["id"])["did"] == "over"
+    dash.fullsend_op("on", row["card"])
+    done, told = _run_answer(monkeypatch, row)
+    assert not done and not told
+
+
+@pytest.mark.parametrize(("pick", "did", "member", "verdict"), [
+    ("tell", None, True, "wait"), ("tell", None, False, "release"), ("fix", "done", True, "release"),
+    ("verify", "over", False, "release"), ("tell", "stale", True, None), ("tell", "undone", True, None),
+    ("leave", None, True, None), ("leave", "done", False, None), ("accept", "done", True, None)])
+def test_hold_reads_an_auto_answer_only_as_an_acting_one(monkeypatch, pick, did, member, verdict):
+    """An answer Full send gave itself: an acting one (asks.ACTING) waits for run_answers, releases once it ran or once it never
+    will (the workspace left Full send); anything else, or one that went stale or was undone, is never a release or a pause."""
+    import fullsend
+    monkeypatch.setattr(fullsend, "is_member", lambda r: member)
+    ans = {"id": "a1", "answered": 5, "answer_via": "auto", "picked": 0, "acts": [{"id": pick, "label": pick}]} | ({"did": did} if did else {})
+    assert orchestrate._hold_answer(ans, {"ts": 1}, {}) == verdict
+    assert orchestrate._hold_answer(ans, {"ts": 1, "consumed": "a1"}, {}) is None
+
+
 FIX = {"id": "tell", "label": "Fix what the review flags", "say": "Fix the Tests contract the re-review flagged, then push."}
 
 
@@ -574,9 +616,11 @@ def test_fail_closed_retry_and_overrides_are_never_auto_answered(pending_repair,
     assert "awaits" in tick()[0] and len(audits) == seen
 
 
-def test_undo_of_auto_answered_hold_is_the_users_again(pending_repair, monkeypatch):
-    """Undo before the tick runs Full send's answer: it never runs, the hold reads the undo's question, and the user's
-    retry there releases it."""
+@pytest.mark.parametrize("lost_auto_id", [False, True])
+def test_undo_of_auto_answered_hold_is_the_users_again(pending_repair, monkeypatch, lost_auto_id):
+    """Undo before the tick runs Full send's answer: it never runs, the hold reads the undo's question (a scan keeps it open
+    while the hold waits on it, though the workspace isn't the user's), and the user's retry there releases it. lost_auto_id:
+    a crash came between asking and saving auto_id, so the hold finds it again from its record."""
     row, _, audits, tick = pending_repair
     _writes(monkeypatch, FIX, {"id": "o0"}, {"id": "o1"})
     assert "dispatched" in tick()[0]
@@ -585,6 +629,14 @@ def test_undo_of_auto_answered_hold_is_the_users_again(pending_repair, monkeypat
     autonomy.undo(hold["auto_id"])
     undo = decisions.load()[-1]
     assert undo["key"] == f"@undo:{hold['auto_id']}" and decisions.is_open(undo)
+    if lost_auto_id:
+        card = ws_state.load(row["card"])
+        del card["rereview_hold"]["auto_id"]
+        ws_state.save(card)
+    else:
+        assert row["next"]["owner"] != "me"
+        greenlight.close_stale([row])
+        assert undo["key"] in greenlight.pinged() and decisions.is_open(decisions.load()[-1])
     done, told = _run_answer(monkeypatch, row)
     assert not done and not told
     seen = len(audits)

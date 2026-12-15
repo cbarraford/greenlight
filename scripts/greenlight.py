@@ -5389,6 +5389,19 @@ def _load_stale_ping_context(open_pings, ws_prefixes):
     return undo_ws, stuck_ws, stuck_ids, group_ws, asked, stuck_recs
 
 
+def _holds_undo(row, key):
+    """A diff re-review hold waits on this Undo's question (orchestrate's auto_id): it stays open while the hold does. Reads the
+    card without its lock (close_stale already holds it); fails closed to the question staying open."""
+    try:
+        import ws_state  # noqa: PLC0415
+        card = ws_state.load(row["card"]) if row.get("card") and ws_state.path(row["card"]).exists() else {}
+    except Exception as e:  # noqa: BLE001 - a scan never fails on closing a question
+        diag.event("close_stale", op="undo", err=type(e).__name__)
+        return True
+    aid = (card.get("rereview_hold") or {}).get("auto_id")
+    return bool(aid) and key == f"@undo:{aid}"
+
+
 def close_stale(rows, *, scan_started=None, scanned_ids=None):
     """Questions about a workspace close once it's gone or no longer waiting on me (an agent-stuck one: stuck_moot). Called by
     keep()/keep_rows() under ws_state.lock()."""
@@ -5411,7 +5424,7 @@ def close_stale(rows, *, scan_started=None, scanned_ids=None):
             continue
         if key.startswith("@undo:"):
             names = undo_ws.get(key, [])
-            if names and not any((r := by_key.get(name)) and r["next"]["owner"] == "me" for name in names):
+            if names and not any((r := by_key.get(name)) and (r["next"]["owner"] == "me" or _holds_undo(r, key)) for name in names):
                 resolve(key, "workspaces no longer waiting on you")
             continue
         if key.startswith("@"):  # other grouped questions are closed by hand (`greenlight.py resolve`), or once grouped_moot
