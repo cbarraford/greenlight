@@ -602,7 +602,47 @@ final class Core: ObservableObject {
     /// An answer on its way (#643): the question's held banner, if away hours held it, and how a resolve or a newer ping closed it
     /// meanwhile. A delivery that fails (answerBack) reopens it, held with that banner, or leaves it closed; one that lands settles it.
     private var answersSending: [UUID: (banner: HeldBanner?, closed: String?, at: Int)] = [:], answerSeq = 0  // at: answerSeq, not a clock
-    private func settleAnswer(_ id: UUID) { answersSending.removeValue(forKey: id) }
+    private func settleAnswer(_ id: UUID) { answersSending.removeValue(forKey: id); unmarkSending(id) }
+    /// Its saved Question.sendingSince goes too: this run heard how the answer ended, so a relaunch has nothing to reconcile.
+    private func unmarkSending(_ id: UUID) {
+        for i in questions.indices where questions[i].id == id && questions[i].sendingSince != nil {
+            questions[i].sendingSince = nil; questions[i].sendingHeldAt = nil
+        }
+    }
+    private var reconciling = Set<UUID>()
+    /// Ping answers an earlier run left sending (it quit before decisions.answer returned): once `h`'s outbox starts, ask `h` which
+    /// decisions are still open. Each one still open there comes back to the queue, with its away hold; a delivered or closed one stays
+    /// answered. Unreachable: they stay marked, and the next #start asks again. This run's own answers on their way are not touched.
+    func reconcileSending(on h: String) {
+        let ids = questions.filter { $0.ping && $0.answer != nil && $0.sendingSince != nil && answersSending[$0.id] == nil
+            && !reconciling.contains($0.id) && sameHost(askedOn($0), h) }.map(\.id)
+        guard !ids.isEmpty else { return }
+        reconciling.formUnion(ids)
+        var out = ""
+        _ = ssh("\(pyCmd(on: h))/decisions.py list --open --json", on: h, onLine: { out += $0 + "\n" }, onExit: { [weak self] rc in
+            guard let self else { return }
+            self.reconciling.subtract(ids)
+            guard rc == 0, let recs = out.data(using: .utf8).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }) else { return }
+            self.reopenUnsent(Set(ids), open: recs, on: h)
+        })
+    }
+    /// `open`: decisions.py's open records on `h`. A marked answer whose ping is among them never landed: it waits again, held as before.
+    func reopenUnsent(_ ids: Set<UUID>, open recs: [[String: Any]], on h: String) {
+        var qs = questions, back: [(Question, String)] = []
+        for i in qs.indices where ids.contains(qs[i].id) && qs[i].sendingSince != nil && answersSending[qs[i].id] == nil {
+            let q = qs[i]
+            qs[i].sendingSince = nil; qs[i].sendingHeldAt = nil
+            guard let text = q.answer,
+                  recs.contains(where: { $0["via"] as? String == "ping" && $0["question"] as? String == q.text && $0["key"] as? String == q.key }),
+                  !qs.contains(where: { $0.id != q.id && $0.ping && $0.answer == nil && $0.key == q.key && (q.key != nil || $0.text == q.text)
+                      && sameHost(askedOn($0), h) }) else { continue }  // asked again since: that one is the open question
+            qs[i].answer = nil
+            if qs[i].awayHeldAt == nil { qs[i].awayHeldAt = q.sendingHeldAt }
+            back.append((qs[i], text))
+        }
+        questions = qs  // one write, not one per question
+        for (q, text) in back { onAnswer(q, text, "failed", "Greenlight quit before your answer reached \(hostDisplayName(h))") }
+    }
     /// Delivered (decisions.py's tick, or the turn that carried it finished): it stays answered, and a failure can't reopen it any more.
     func answerLanded(_ q: Question, _ text: String, _ state: String) { settleAnswer(q.id); onAnswer(q, text, state, nil) }
     private func closeSending(where match: (Question) -> Bool, as closed: String) {  // the first close stands: a later resolve of its successor doesn't rename it
@@ -1028,6 +1068,7 @@ final class Core: ObservableObject {
         let same = questions.filter { !$0.ping && $0.answer == nil && $0.text == q.text && sameHost(askedOn($0), askedOn(q)) }
         let number = (same.firstIndex { $0.id == q.id } ?? 0) + 1
         for i in questions.indices where questions[i].id == q.id && questions[i].answer == nil {
+            if q.ping && (doSend || text != "(dismissed)") { questions[i].sendingSince = Date(); questions[i].sendingHeldAt = questions[i].awayHeldAt }  // saved: a quit mid-send reconciles
             questions[i].answer = text
             questions[i].awayHeldAt = nil
         }
@@ -1067,6 +1108,7 @@ final class Core: ObservableObject {
                 self.send(msg, shown: text, on: h, answering: Answering(q: q, text: text))
             case "stale":  // closed or answered otherwise there: it stays closed here too; the dashboard offers a question written for now
                 let closed = self.answersSending.removeValue(forKey: q.id)?.closed  // superseded here first: that stands over a later resolve's reason
+                self.unmarkSending(q.id)
                 for i in self.questions.indices where self.questions[i].id == q.id { self.questions[i].answer = closed ?? "(resolved: \(r["why"] as? String ?? "changed"))" }
                 self.onAnswer(q, text, "stale", r["why"] as? String ?? "the question changed")
             default: self.answerBack(q, text, "failed", r["why"] as? String ?? "\(hostDisplayName(h)) didn't answer (exit \(rc))")
@@ -1077,6 +1119,7 @@ final class Core: ObservableObject {
     /// `q` is the question as it was asked, so one away hours held keeps its hold (#643): it is still presented when they end.
     func answerBack(_ q: Question, _ text: String, _ state: String, _ why: String) {
         let held = answersSending.removeValue(forKey: q.id)
+        unmarkSending(q.id)
         if let closed = held?.closed {  // resolved or superseded while it was sending: it stays closed (no queue row, no morning banner)
             for i in questions.indices where questions[i].id == q.id && questions[i].answer == text { questions[i].answer = closed }
             onAnswer(q, text, "stale", "the question closed while the answer was sending")
@@ -1924,6 +1967,7 @@ final class Core: ObservableObject {
             setSeen(Int(l.dropFirst(7).trimmingCharacters(in: .whitespaces)) ?? 0, h)
             outboxStarted[hostNorm(h)] = Self.outboxNow()
             if sameHost(h, host) { serverConnected = true; syncConnected() }
+            reconcileSending(on: h)  // an answer the last run quit while sending
             return
         }
         setSeen(seen(h) + 1, h)

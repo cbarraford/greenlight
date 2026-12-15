@@ -181,12 +181,15 @@ extension SettingsView {
         let endStops = AwayHours.timeStops.contains(c.awayEndMinutes) ? AwayHours.timeStops : (AwayHours.timeStops + [c.awayEndMinutes]).sorted()
         let sameTimes = c.awayStartMinutes == c.awayEndMinutes
         let hoursHint = !c.awayHoursEnabled
-            ? "Off — banners aren't held, and questions held overnight are shown shortly (once Quiet is off, if it's on)."
+            ? "Local time on this Mac."
             : sameTimes
             ? "Start and end match — no banners are held."
             : "Local time on this Mac. Held questions wait in the Decision Queue until \(AwayHours.formatMinutes(c.awayEndMinutes))."
+        // Off: what happens to pending questions is said on the toggle's own row, at full contrast, not in the dimmed group below (#643)
+        let toggleHint = c.awayHoursEnabled ? "Default 03:00–08:00 local time."
+            : "Off — banners aren't held, and questions held overnight are shown shortly (once Quiet is off, if it's on)."
         box("Away hours", aside: "App only: banners are held during these hours while the backend keeps working overnight. Held questions appear when away hours end.") {
-            toggleRow("Hold banners during away hours", "Default 03:00–08:00 local time.", $c.awayHoursEnabled)
+            toggleRow("Hold banners during away hours", toggleHint, $c.awayHoursEnabled)
             dependent(off: !c.awayHoursEnabled) {
                 row("Hours", hoursHint) {
                     Picker("Away hours start", selection: $c.awayStartMinutes) {

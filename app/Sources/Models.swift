@@ -114,6 +114,10 @@ struct Question: Codable, Identifiable {
     var kind: String? = nil  // ping kind token (outbox "ping_kind", or "check-in"/"watch"/"chat" for chat questions); optional so old questions.json decodes
     var openedAt: Date? = nil  // first time the user opened this ping (banner, glance, queue, inbox, board); optional so old questions.json decodes
     var awayHeldAt: Date? = nil  // when away hours held its banner (#643): presented once that window ends. Optional so old questions.json decodes
+    /// A ping's answer on its way to its host (#643), saved so a quit before decisions.answer returns doesn't lose the question: the
+    /// next launch asks that host (Core.reconcileSending) and reopens it, with its hold, if its decision is still open. Nil once settled.
+    var sendingSince: Date? = nil
+    var sendingHeldAt: Date? = nil  // the awayHeldAt the answer cleared, restored when it reopens
 }
 func normalizeDelivery(_ raw: String?) -> String {
     switch raw {
