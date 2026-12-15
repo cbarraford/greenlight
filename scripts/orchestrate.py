@@ -447,7 +447,7 @@ def brief(r, card, handoff=""):
         extra = "".join(f"\nFailed job: {j.get('name')} ({j.get('stage')}): {j.get('url')}" for j in (mr.get("failed_jobs") or [])[:10])
         extra += "".join(f"\nThread: {t}" for t in (mr.get("todo_threads") or [])[:10])
         if nxt["step"] == "reviewed":
-            extra += _review_round(r, mr)
+            extra += _review_round(r, mr, doc)
         if nxt.get("cascade") == "rebase":
             extra += "\nStack cascade rebase: push the rebased branch with `audit.py gate push --execute --force-with-lease` after running tests."
         if (v := mr.get("verify") or {}).get("phase") == "fix":  # the verified step's defects, back to the builder: fix and push, don't record a verdict
@@ -491,7 +491,13 @@ def brief(r, card, handoff=""):
             + (f"\n\n{handoff}" if handoff else "") + (f"\n\n{overlap}" if overlap else "") + "\n\n" + ws_state.brief(card))
 
 
-def _review_round(r, mr):
+# The `reviewed` step's round limit, as lifecycles/greenlight.md words it: a round's brief quotes it when the lifecycle in
+# force still says it (a copy with older text keeps its own rule, which the agent reads there)
+REVIEW_ROUNDS = ("If the second re-review still confirms a blocking finding, start a third only when it confirmed fewer blocking findings "
+                 "than the first re-review; otherwise ask the user. Never start a fourth: if the third still confirms one, ask the user.")
+
+
+def _review_round(r, mr, doc=None):
     """The `reviewed` step's scope: the first round reads the whole diff, a later one only what changed since the head the
     last round read (lifestage.py reviewed records it), so a fix round isn't billed for the whole PR again."""
     import lifestage  # noqa: PLC0415
@@ -504,7 +510,15 @@ def _review_round(r, mr):
             f"origin/{target} {sha}` (it prints the base they read: keep it; if it prints nothing, stop and don't review), then give the "
             f"reviewers the step calls for {scope}, with that base in place of `<base>`, and the goal. "
             f"When you're done (fixes pushed, the PR lists what each reviewer found), record the head they read, not the one you "
-            f"pushed, and that base, never one taken again now: `{cmd} <base>`.")
+            f"pushed, and that base, never one taken again now: `{cmd} <base>`." + _round_limit(doc))
+
+
+def _round_limit(doc):
+    """REVIEW_ROUNDS for the brief, when the lifecycle's `reviewed` step carries it."""
+    step: dict = next((s for s in (doc or {}).get("stages") or [] if s.get("key") == "reviewed"), {})
+    if REVIEW_ROUNDS not in " ".join(str(step.get("req") or "").split()):
+        return ""
+    return f"\nReview rounds: list each round's confirmed blocking count in the PR. {REVIEW_ROUNDS}"
 
 
 NO_PUSH_LINES = (("Don't push, post, resolve or retry anything until I say so.",

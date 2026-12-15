@@ -138,6 +138,25 @@ line = orchestrate._review_round(r, r["mr"])
 assert "give the reviewers the step calls for" in line and "three reviewers" not in line, line
 # no head sha, target, iid or project on the MR: no scope line at all
 assert orchestrate._review_round(r, r["mr"] | {"sha": ""}) == "" == orchestrate._review_round(r | {"project": ""}, r["mr"])
+# the round limit (issue 668): the bundled greenlight lifecycle words it, and that repo's `reviewed` brief quotes it word for word,
+# with each round's confirmed blocking count in the PR to compare; a lifecycle whose step doesn't say it gets no quote
+import greenlight
+gl_step = next(s for s in greenlight.lifecycle_doc("cbarraford/greenlight")["stages"] if s["key"] == "reviewed")
+assert orchestrate.REVIEW_ROUNDS in gl_step["req"] and "each round's confirmed blocking count" in gl_step["req"], gl_step
+assert "fewer blocking findings than the first re-review" in orchestrate.REVIEW_ROUNDS and "Never start a fourth" in orchestrate.REVIEW_ROUNDS
+gb = orchestrate.brief(r | {"project": "cbarraford/greenlight"}, ws_state.blank("rv"))
+assert f"Review rounds: list each round's confirmed blocking count in the PR. {orchestrate.REVIEW_ROUNDS}" in gb, gb
+assert "Review scope" in b and "Review rounds:" not in b  # octo/app runs default.md, which has no `reviewed` step
+old_copy = greenlight.lifecycle_md("greenlight", greenlight.lifecycle_doc("cbarraford/greenlight")).replace(
+    orchestrate.REVIEW_ROUNDS, "If a second re-review still finds a blocking problem, ask the user instead of starting a third.")
+(greenlight.STATE / "lifecycles").mkdir(parents=True, exist_ok=True)
+(greenlight.STATE / "lifecycles" / "greenlight.md").write_text(old_copy)  # your own copy with the old rule keeps it
+try:
+    assert greenlight.lifecycle_doc("cbarraford/greenlight")["source"] == "yours"
+    ob = orchestrate.brief(r | {"project": "cbarraford/greenlight"}, ws_state.blank("rv"))
+    assert "Review scope" in ob and orchestrate.REVIEW_ROUNDS not in ob and "Review rounds:" not in ob, ob
+finally:
+    (greenlight.STATE / "lifecycles" / "greenlight.md").unlink()
 
 # main edits the same line, and the author merges it in elsewhere, resolving the conflict to text in neither parent; this
 # checkout fetches only the branch, so origin/main is stale when the brief is written
