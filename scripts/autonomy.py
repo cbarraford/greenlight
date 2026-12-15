@@ -623,7 +623,8 @@ def _bar_answers(recs=None):
         if (not isinstance(acts, list) or not acts or not isinstance(acts[0], dict) or acts[0].get("id") not in asks.ACTING
                 or isinstance(conf, bool) or not isinstance(conf, int | float) or not 0 <= conf <= 1
                 or r.get("answer") is None or r.get("answer_via") == "auto"
-                or decisions.slug(r.get("kind") or "") in asks.NEVER_AUTO or asks.risky_say(acts[0].get("say"))):  # never given for you
+                or decisions.slug(r.get("kind") or "") in asks.NEVER_AUTO or not isinstance(acts[0].get("say") or "", str)  # a hand edit
+                or asks.risky_say(acts[0].get("say"))):  # never given for you
             continue
         out.append((r.get("repo"), decisions.slug(r.get("kind") or ""), acts[0]["id"], float(conf), r.get("picked") == 0))
     return out

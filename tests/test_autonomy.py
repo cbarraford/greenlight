@@ -609,6 +609,7 @@ def test_settings_report_carries_entries_their_evidence_and_bands(autonomy_env):
     _fs_answered("agent-stuck", 0.95, True, repo="octo/other")       # matched by no bar: the default's
     _fs_answered("signoff", 0.95, True, repo="octo/other")           # never given for you, whatever the bar: no evidence
     _fs_answered("agent-waiting", 0.95, True, repo="octo/other", say="Push with --no-verify.")  # risky_say: never given either
+    _fs_answered("agent-waiting", 0.95, True, repo="octo/other", say=42)  # a hand-edited say: left out, and the report still comes
     _bar_set("0.7", "--repo", "octo/app", "--kinds", "agent-waiting")
     _bar_set("1.0", "--kinds", "review-verdict")
     r = json.loads(_cli("settings", "--json").stdout)

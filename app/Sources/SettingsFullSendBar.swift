@@ -20,12 +20,8 @@ enum FullSendBar {
     }
     static let command = "autonomy.py set --written-bar …"
 
-    /// 0.7, 0.75, 1.0, and a hand-set 0.9995 as it is (never rounded onto a choice it isn't): one place at least, four at most.
-    static func num(_ x: Double) -> String {
-        var t = String(format: "%.4f", x)
-        while t.hasSuffix("0") && !t.hasSuffix(".0") { t.removeLast() }
-        return t
-    }
+    /// 0.7, 0.75, 1.0, and a hand-set 0.99999 as it is, never rounded onto a choice it isn't (Swift's shortest exact form).
+    static func num(_ x: Double) -> String { String(x) }
 
     /// The picker's title for a bar; a hand-set value between the choices keeps its number.
     static func title(_ m: Double) -> String { choices.first { $0.min == m }.map { "\($0.title) (\(num(m)))" } ?? "Custom (\(num(m)))" }

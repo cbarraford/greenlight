@@ -1205,7 +1205,8 @@ func runInboxUnitTests(_ c: Core, check: (String, Bool) -> Void) {
           && FullSendBar.evidence(bars?.barDefaultEvidence) == "At 0.9 and up you took its pick 1 of 1 time."
           && FullSendBar.evidence(second?.evidence) == "No answers of yours at 0.85–0.9 yet."
           && FullSendBar.title(0.9) == "Strict (0.9)" && FullSendBar.title(1.0) == "Ask me always (1.0)" && FullSendBar.title(0.85) == "Custom (0.85)"
-          && FullSendBar.title(0.9995) == "Custom (0.9995)" && FullSendBar.title(0.8995) == "Custom (0.8995)")
+          && FullSendBar.title(0.9995) == "Custom (0.9995)" && FullSendBar.title(0.8995) == "Custom (0.8995)" && FullSendBar.title(0.99999) == "Custom (0.99999)"
+          && FullSendBar.num(0.7) == "0.7" && FullSendBar.num(1.0) == "1.0")
     check("full send bar: set and remove send the entry's exact scope to autonomy.py",
           first.map { FullSendBar.args($0, "0.8") } == ["--written-bar", "0.8", "--repo", "acme/web", "--kinds", "agent-waiting,ci-green"]
           && second.map { FullSendBar.args($0, "off") } == ["--written-bar", "off"])
