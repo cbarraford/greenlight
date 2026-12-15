@@ -6762,14 +6762,14 @@ test("trust prompt: a stale picker gets no keys and the queue offers only Open w
 
 test("decision queue: a ping answer that didn't send comes back to the queue after close and reopen", async page => {
   const q = [{id: "qfail", text: "srv-ws: Keep them?", options: ["Keep them", "Drop them"], ws: [], ts: 1, ping: true}];
-  await page.evaluate(q => window.mc.bell(1, false, q), q);
+  await page.evaluate(q => { window.mc.bell(1, false, []); window.mc.decisions({pings: q, approvals: []}) }, q);  // Core.decisions: workspace-free pings too
   await page.evaluate(() => dqOpen());
   await page.waitForSelector("#dq .dqsel");
   assert.match(await page.textContent("#dq .dqsel"), /Keep them\?/);
   await page.keyboard.press("1");  // Keep them: answered from the queue, so it leaves it
   assert.equal(await page.evaluate(() => dqItems().some(i => i.key === "q:qfail")), false, "an answered ping leaves the queue");
   const st = state => ({id: "qfail", ws: [], q: q[0].text, text: "Keep them", options: q[0].options, state, why: "the server didn't answer (exit 255)"});
-  await page.evaluate(([a, q]) => { window.mc.answerState(a); window.mc.bell(1, false, q) }, [st("failed"), q]);  // Core.answerBack: it waits again
+  await page.evaluate(([a, q]) => { window.mc.answerState(a); window.mc.decisions({pings: q, approvals: []}) }, [st("failed"), q]);  // Core.answerBack: it waits again
   await page.keyboard.press("Escape");
   await page.evaluate(() => dqOpen());
   await page.waitForSelector("#dq .dqsel");
@@ -6777,7 +6777,7 @@ test("decision queue: a ping answer that didn't send comes back to the queue aft
   assert.match(await page.textContent("#dq .dqsel"), /Keep them\?/);
   // a stale one was closed where it was asked: it stays out
   await page.keyboard.press("1");
-  await page.evaluate(([a, q]) => { window.mc.answerState(a); window.mc.bell(1, false, q) }, [st("stale"), q]);
+  await page.evaluate(([a, q]) => { window.mc.answerState(a); window.mc.decisions({pings: q, approvals: []}) }, [st("stale"), q]);
   assert.equal(await page.evaluate(() => dqItems().some(i => i.key === "q:qfail")), false, "a stale answer's ping doesn't come back");
   assert.deepEqual(page._errs || [], []);
 });

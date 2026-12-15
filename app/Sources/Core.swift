@@ -1035,10 +1035,8 @@ final class Core: ObservableObject {
         if replyingTo == q.id { replyingTo = nil; replyText = "" }
         if q.answer == nil && (doSend || text != "(dismissed)") {  // a ✕ never sends, so never comes back
             answersSending[q.id] = (heldBanners.first { $0.questionID == q.id }, nil, Date())
-            if answersSending.count > 20 {  // a lost or cleared turn's, or a reply sent with files (no answerBack): never this one
-                let others = answersSending.filter { $0.key != q.id }, open = others.filter { $0.value.closed == nil }  // a recorded close goes last
-                if let oldest = (open.isEmpty ? others : open).min(by: { $0.value.at < $1.value.at })?.key { settleAnswer(oldest) }
-            }
+            if answersSending.count > 20,  // a lost turn's or a queued one Clear kept: the oldest goes, never this one
+               let oldest = answersSending.filter({ $0.key != q.id }).min(by: { $0.value.at < $1.value.at })?.key { settleAnswer(oldest) }
         }
         // a ping's reply (or its follow-up Options reply) goes to the Chief on the host that asked: its decisions.jsonl holds the question and its board the workspace
         if doSend {
@@ -1300,7 +1298,7 @@ final class Core: ObservableObject {
         if q == nil && fs.isEmpty && attached.allSatisfy(\.sent) && dwimCandidate(t) {  // a board command: done now, or Chief's if dwim.py won't
             return dwim(t, source: "chat") { [weak self] note in self?.send(note + t, shown: t) }
         }
-        if let q, fs.isEmpty { answer(q, t) } else { if let q { answer(q, t, send: false) }; send(t, files: fs) }
+        if let q, fs.isEmpty { answer(q, t) } else { if let q { answer(q, t, send: false); settleAnswer(q.id) }; send(t, files: fs) }  // with files: no answerBack
     }
 
     var hmatches: [(s: Sent, pos: [Int])] {
@@ -1533,6 +1531,7 @@ final class Core: ObservableObject {
         launchWorks.removeAll()
         for t in toasts where t.pending { toastListeners.removeValue(forKey: t.id) }
         toasts.removeAll { $0.pending }
+        if let a = run?.answering { settleAnswer(a.q.id) }  // its turn is dropped: no answerBack will come for it
         if let r = run { r.files = []; keepDone(r.told + doneSince); r.told = []; stop(); run = nil }  // discard late events from the cleared conversation; the new one hears its buttons
         ud.removeObject(forKey: pendingKey); ud.removeObject(forKey: lostKey)
         if !keepQueue { queue = [] }

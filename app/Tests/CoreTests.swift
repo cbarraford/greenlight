@@ -3639,15 +3639,17 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     c.clear(keepQueue: true)
     sshOverride = priorSSHCap
     c.ping(#"{"text": "ws-cap: still tracked?\nOptions: ok | no", "key": "ws-cap", "ping_kind": "agent-stuck"}"#)
+    c.ping(#"{"text": "ws-cap2: newer?\nOptions: ok | no", "key": "ws-cap2", "ping_kind": "agent-stuck"}"#)
     var capStays = false
     if let cq = c.waiting.first(where: { $0.key == "ws-cap" }) {
         c.answer(cq, "ok", send: false)
+        if let newer = c.waiting.first(where: { $0.key == "ws-cap2" }) { c.answer(newer, "ok", send: false) }  // two sends overlap
         c.ping(#"{"resolve": "ws-cap", "why": "merged"}"#)
         c.answerBack(cq, "ok", "failed", "exit 255")
         capStays = c.questions.first { $0.id == cq.id }?.answer == "(resolved: merged)" && !c.waiting.contains { $0.key == "ws-cap" }
     }
-    check("away: with 21 cleared answers recorded, a new answer is still tracked (resolved mid-send stays closed)", capStays)
-    c.questions.removeAll { $0.text.hasPrefix("cap chat ") }
+    check("away: with 21 cleared answers recorded, an answer is still tracked with a newer one overlapping (resolved mid-send stays closed)", capStays)
+    c.questions.removeAll { $0.text.hasPrefix("cap chat ") || $0.key == "ws-cap2" }
     // Not only held ones: a Desk ping superseded while its answer is sending, then resolved in its successor's name, stays superseded
     c.ping(#"{"text": "ws-desk: old ask?\nOptions: ok | no", "key": "ws-desk", "ping_kind": "goal", "delivery": "desk"}"#)
     var deskStays = false
