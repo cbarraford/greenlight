@@ -181,7 +181,7 @@ extension SettingsView {
         let endStops = AwayHours.timeStops.contains(c.awayEndMinutes) ? AwayHours.timeStops : (AwayHours.timeStops + [c.awayEndMinutes]).sorted()
         let sameTimes = c.awayStartMinutes == c.awayEndMinutes
         let hoursHint = !c.awayHoursEnabled
-            ? "Off — banners aren't held, and anything held is shown now (once Quiet is off, if it's on)."
+            ? "Off — banners aren't held, and questions held overnight are shown now (once Quiet is off, if it's on)."
             : sameTimes
             ? "Start and end match — no banners are held."
             : "Local time on this Mac. Held questions wait in the Decision Queue until \(AwayHours.formatMinutes(c.awayEndMinutes))."

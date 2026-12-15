@@ -2132,12 +2132,20 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
         with open(ui1.home / "outbox.jsonl", "a") as f:
             f.write(json.dumps({"ts": time.time(), **ev}) + "\n")
 
-    def put(text: str, key: str, kind: str, delivery: str = "banner") -> None:  # the CLI the backend uses, so delivery is its own
-        out = subprocess.run([sys.executable, str(ROOT / "scripts" / "greenlight.py"), "ping", "--key", key, "--kind", kind, f"{text}\nOptions: ok | later"],
+    def cli(*args: str) -> None:  # the CLI the backend uses (greenlight.py), under this session's home
+        out = subprocess.run([sys.executable, str(ROOT / "scripts" / "greenlight.py"), *args],
                              env={**os.environ, "GREENLIGHT_HOME": str(ui1.home)}, capture_output=True, text=True, timeout=60)
         assert out.returncode == 0, out.stderr
-        sent = [e for e in map(json.loads, (ui1.home / "outbox.jsonl").read_text().splitlines()) if e.get("key") == key]
-        assert sent and sent[-1].get("delivery") == delivery and sent[-1].get("ping_kind") == kind, sent[-1:]
+
+    def put(text: str, key: str, kind: str, delivery: str = "banner") -> None:  # each kind with its own delivery, as the backend sends it
+        box = ui1.home / "outbox.jsonl"
+        before = box.stat().st_size if box.exists() else 0
+        cli("ping", "--key", key, "--kind", kind, f"{text}\nOptions: ok | later")
+        with open(box, "rb") as f:
+            f.seek(before)
+            new = [json.loads(b) for b in f.read().splitlines() if b.strip()]
+        sent = [e for e in new if e.get("key") == key]
+        assert sent and sent[-1].get("delivery") == delivery and sent[-1].get("ping_kind") == kind, (key, new)
 
     def queued(texts: list[str]) -> None:  # rows in the Decision Queue itself (dqItems), not just asked
         js = f"(() => {{ const all = JSON.stringify(dqItems()); return {json.dumps(texts)}.every(t => all.includes(t)) }})()"
@@ -2152,11 +2160,11 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
         queued(["away-one: agent stuck?", "away-ci: CI is down on fix-auth?"])
         time.sleep(0.5)
         assert ui1.action("lastBanner")["info"] is None, "a ping (or a CI outage) at 04:00 made a banner"
-        line({"resolve": keys[3], "why": "uitest: CI back"})
+        cli("resolve", keys[3], "uitest: CI back")
         put("uitest nightly crashed?", keys[4], "automation-failed")
         wait_state(ui1, lambda _s: (b := ui1.action("lastBanner")["info"]) and b.get("text") == "uitest nightly crashed?",
                    "the crashed automation banner at 04:00", timeout=20.0)
-        line({"resolve": keys[4], "why": "uitest done"})
+        cli("resolve", keys[4], "uitest done")
         print("ok  away hours: a 04:00 Banner ping and a CI outage wait in the Decision Queue with no banner; a crashed automation still banners")
 
         st = ui1.action("awayClock", hour=8, minute=30, clearBanner=True)
@@ -2181,8 +2189,12 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
         ui1.eval("dashboard", "dqClose(true)")
         print("ok  away hours: two held become one round-up at 08:00; clicking it opens the Decision Queue with them; the Desk one waits there unreplayed")
     finally:
-        for k in keys:
-            line({"resolve": k, "why": "uitest done"})
+        for k in keys:  # greenlight.py resolve: the backend's decisions and pinged.json close too, not just the app's rows
+            try:
+                cli("resolve", k, "uitest done")
+            except Exception as e:  # noqa: BLE001 - cleanup: never mask the failure that got us here
+                print(f"warn: away-hours resolve {k}: {e}")
+                line({"resolve": k, "why": "uitest done"})
         try:  # the resolves land before the clock moves on, so a ping left held by a failure isn't presented
             texts = ["away-one", "away-ci", "away-two", "away-three", "away-desk", "uitest nightly crashed"]  # no --ws: rows in the queue, not ui.bell.asked
             ui1.wait_for("dashboard", f"(() => {{ const all = JSON.stringify(dqItems()); return !{json.dumps(texts)}.some(t => all.includes(t)) }})()",

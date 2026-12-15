@@ -599,9 +599,15 @@ final class Core: ObservableObject {
     }
     var awayHoursConfig: AwayHours { AwayHours.load(from: ud) }
     private var heldBanners: [HeldBanner] = []
-    /// A held question whose answer is on its way (#643): its held banner, and how a resolve or a newer ping closed it meanwhile.
-    /// A delivery that fails (answerBack) reopens it held with that banner, or leaves it closed; one that lands just leaves this behind.
-    private var answeringHeld: [UUID: (banner: HeldBanner?, closed: String?)] = [:]
+    /// An answer on its way (#643): the question's held banner, if away hours held it, and how a resolve or a newer ping closed it
+    /// meanwhile. A delivery that fails (answerBack) reopens it, held with that banner, or leaves it closed; one that lands settles it.
+    private var answersSending: [UUID: (banner: HeldBanner?, closed: String?, at: Date)] = [:]
+    private func settleAnswer(_ id: UUID) { answersSending.removeValue(forKey: id) }
+    private func closeSending(where match: (Question) -> Bool, as closed: String) {  // the first close stands: a later resolve of its successor doesn't rename it
+        for (id, a) in answersSending where a.closed == nil && questions.contains(where: { $0.id == id && $0.answer != nil && match($0) }) {
+            answersSending[id] = (a.banner, closed, a.at)
+        }
+    }
     /// Held pings wait for their host's outbox to catch up, so a resolve sent while the Mac was off or asleep lands first: by
     /// hostNorm, `outboxGrace` after its tail's #start or the last wake, whichever is later, or, while it's down or never
     /// started (a host no longer configured), `outboxGiveUp` after it went down or launch.
@@ -1025,10 +1031,9 @@ final class Core: ObservableObject {
         }
         activeBannerIDs.remove(bannerKey(for: q))
         if replyingTo == q.id { replyingTo = nil; replyText = "" }
-        if q.awayHeldAt != nil && q.answer == nil && text != "(dismissed)" {
-            let live = Set(questions.map(\.id))
-            answeringHeld = answeringHeld.filter { live.contains($0.key) }  // landed answers' leftovers go once their question does
-            answeringHeld[q.id] = (heldBanners.first { $0.questionID == q.id }, nil)
+        if q.answer == nil {
+            answersSending[q.id] = (heldBanners.first { $0.questionID == q.id }, nil, Date())
+            if answersSending.count > 20, let oldest = answersSending.min(by: { $0.value.at < $1.value.at })?.key { settleAnswer(oldest) }  // never sent (a ✕) or lost
         }
         // a ping's reply (or its follow-up Options reply) goes to the Chief on the host that asked: its decisions.jsonl holds the question and its board the workspace
         if doSend {
@@ -1051,12 +1056,14 @@ final class Core: ObservableObject {
             let r = out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
             switch rc == 0 ? r["did"] as? String : nil {
             case "tick":
+                self.settleAnswer(q.id)
                 self.msgs.append(Msg(.you, text)); self.msgs.append(Msg(.note, r["said"] as? String ?? "Sent."))
                 self.onAnswer(q, text, r["agent"] as? Bool == true ? "sent" : "done", nil)
             case "chief":  // recorded (an id), or Chief's turn records it: Sent once it has; its turn's end is the last word
                 if r["id"] != nil { self.onAnswer(q, text, "sent", nil) }
                 self.send(msg, shown: text, on: h, answering: Answering(q: q, text: text))
             case "stale":  // closed or answered otherwise there: it stays closed here too; the dashboard offers a question written for now
+                self.settleAnswer(q.id)
                 for i in self.questions.indices where self.questions[i].id == q.id { self.questions[i].answer = "(resolved: \(r["why"] as? String ?? "changed"))" }
                 self.onAnswer(q, text, "stale", r["why"] as? String ?? "the question changed")
             default: self.answerBack(q, text, "failed", r["why"] as? String ?? "\(hostDisplayName(h)) didn't answer (exit \(rc))")
@@ -1066,8 +1073,8 @@ final class Core: ObservableObject {
     /// Not delivered: the question waits again, and the dashboard says why with Retry.
     /// `q` is the question as it was asked, so one away hours held keeps its hold (#643): it is still presented when they end.
     func answerBack(_ q: Question, _ text: String, _ state: String, _ why: String) {
-        let held = answeringHeld.removeValue(forKey: q.id)
-        if let closed = held?.closed {  // resolved or superseded while it was sending: it stays closed, with no morning banner
+        let held = answersSending.removeValue(forKey: q.id)
+        if let closed = held?.closed {  // resolved or superseded while it was sending: it stays closed (no queue row, no morning banner)
             for i in questions.indices where questions[i].id == q.id && questions[i].answer == text { questions[i].answer = closed }
             onAnswer(q, text, "stale", "the question closed while the answer was sending")
             return
@@ -1539,6 +1546,7 @@ final class Core: ObservableObject {
         if voice.on { voice.wait("Listening", note); if !keepQueue { voice.dropPending() }; voice.turnsGone() }
         questions.removeAll { !$0.ping && $0.answer == nil }  // their conversation is gone
         heldBanners.removeAll { $0.freeform }  // its turns' held banners too: a reply would reach the new conversation
+        answersSending = answersSending.mapValues { ($0.banner?.freeform == true ? nil : $0.banner, $0.closed, $0.at) }  // nor come back with a failed answer
         context = 0; window = 0  // the next harness reports its own window
     }
 
@@ -1774,7 +1782,7 @@ final class Core: ObservableObject {
 
     private func finish(_ r: Run, ok: Bool, text: String, questionStatus: String? = nil, questionID: String? = nil) {
         ud.removeObject(forKey: pendingKey)
-        if let a = r.answering { if ok && !r.stopping { onAnswer(a.q, a.text, "done", nil) } else { answerBack(a.q, a.text, "failed", String(text.prefix(200))) } }
+        if let a = r.answering { if ok && !r.stopping { settleAnswer(a.q.id); onAnswer(a.q, a.text, "done", nil) } else { answerBack(a.q, a.text, "failed", String(text.prefix(200))) } }
         if !ok { keepDone(r.told + doneSince); r.told = [] }  // Chief may not have heard them: the next turn says them again
         log(.chief, name, ok ? .status : .failed, (ok ? "replied in \(fmt(Date().timeIntervalSince(r.start)))" : "ended: \(text)")
             + (outTok > 0 ? " · ↓ \(kfmt(outTok)) tokens" : "") + (ok && r.watch && text.lowercased().hasPrefix("(nothing)") ? " · nothing to ask" : ""))
@@ -1918,9 +1926,7 @@ final class Core: ObservableObject {
             let why = j["why"] as? String ?? "no longer needed"
             let resolvedBid = (sameHost(h, host) ? "" : hostNorm(h) + ":") + k
             heldBanners.removeAll { $0.id == resolvedBid }
-            for (id, a) in answeringHeld where questions.contains(where: { $0.id == id && $0.answer != nil && $0.key == k && mine($0) }) {
-                answeringHeld[id] = (a.banner, "(resolved: \(why))")
-            }
+            closeSending(where: { $0.key == k && mine($0) }, as: "(resolved: \(why))")
             for i in questions.indices where questions[i].answer == nil && questions[i].key == k && mine(questions[i]) {
                 questions[i].answer = "(resolved: \(why))"
                 questions[i].awayHeldAt = nil
@@ -1945,10 +1951,7 @@ final class Core: ObservableObject {
             return
         }
         var fresh = true  // a newer ping about the same workspace replaces the open one
-        for (id, a) in answeringHeld where questions.contains(where: { q in q.id == id && q.answer != nil && mine(q)
-            && ((key != nil && q.key == key) || (key == nil && q.key == nil && q.text == text)) }) {
-            answeringHeld[id] = (a.banner, "(superseded)")
-        }
+        closeSending(where: { q in mine(q) && ((key != nil && q.key == key) || (key == nil && q.key == nil && q.text == text)) }, as: "(superseded)")
         for i in questions.indices where mine(questions[i]) && questions[i].answer == nil &&
             ((key != nil && questions[i].key == key) || (key == nil && questions[i].key == nil && questions[i].text == text)) {
             questions[i].answer = "(superseded)"

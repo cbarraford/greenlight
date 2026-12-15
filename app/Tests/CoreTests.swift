@@ -3621,6 +3621,17 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
         closedStays = after?.answer == "(resolved: merged)" && after?.awayHeldAt == nil && !c.waiting.contains { $0.id == gq.id }
     }
     check("away: a failed answer to a question resolved meanwhile stays closed, with no hold", closedStays)
+    // Not only held ones: a Desk ping superseded while its answer is sending, then resolved in its successor's name, stays superseded
+    c.ping(#"{"text": "ws-desk: old ask?\nOptions: ok | no", "key": "ws-desk", "ping_kind": "goal", "delivery": "desk"}"#)
+    var deskStays = false
+    if let dq = c.waiting.first(where: { $0.key == "ws-desk" }) {
+        c.answer(dq, "ok", send: false)
+        c.ping(#"{"text": "ws-desk: new ask?\nOptions: ok | no", "key": "ws-desk", "ping_kind": "goal", "delivery": "desk"}"#)
+        c.ping(#"{"resolve": "ws-desk", "why": "done"}"#)
+        c.answerBack(dq, "ok", "failed", "exit 255")
+        deskStays = c.questions.first { $0.id == dq.id }?.answer == "(superseded)" && !c.waiting.contains { $0.key == "ws-desk" }
+    }
+    check("away: a Desk ping superseded while its answer was sending stays superseded after a failure (not the successor's resolve)", deskStays)
     clock = at(8).addingTimeInterval(24 * 3600)
     check("away: a retry that lands (and a question resolved while sending) is never presented when away hours end",
           retried && c.flushAwayHeld() == 0 && c.lastBanner == nil)
