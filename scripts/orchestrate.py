@@ -98,8 +98,15 @@ Rules for this task:
 {rules}{repo_rules}"""
 
 
-def _brief_rules(doc):
-    """Build default brief rules from the repo's actual lifecycle stages instead of assuming every repo has the same cycle."""
+FULL_SEND_RULE = ("- Full send is on: Greenlight's model answers routine questions and dispatches the next lifecycle step. Don't ask about a step "
+                  "the lifecycle already defines (starting a verifier, running the next review round within the lifecycle's limits, "
+                  "pushing a commit the gates pass, adding the step's label when its condition holds): finish the step and end your turn. "
+                  "Ask only for a product, scope or goal decision, or what the lifecycle says to ask me;")
+
+
+def _brief_rules(doc, full_send=False):
+    """Build default brief rules from the repo's actual lifecycle stages instead of assuming every repo has the same cycle.
+    full_send: a Full send member's brief also says not to ask about steps Greenlight runs itself (issue 667)."""
     keys = {s["key"] for s in doc.get("stages") or []}
     lines = []
     if not keys or "threads" in keys:
@@ -110,6 +117,7 @@ def _brief_rules(doc):
     if not keys or "ready" in keys:
         lines.append("- keep drafts as drafts;")
     lines += ["- if only I can answer something and you can't go on without it, ask me with the AskUserQuestion tool (agy: ask_question; 2-4 options, your recommendation first) and act on my answer; only an agent with neither tool asks in plain text, ending its last message on the question; don't guess;",
+              *([FULL_SEND_RULE] if full_send else []),
               "- review your own full `git diff` locally for regressions, dropped guards, or edge cases before running `audit.py gate push --execute`;",
               "- stay ephemeral: once your verified batch is pushed and replies are posted, stop and exit cleanly — never sit in `sleep`/`watch`/`poll` loops waiting for CI or review bots (Greenlight dispatches a fresh worker when new events arrive)."]
     return "\n".join(lines)
@@ -474,7 +482,7 @@ def brief(r, card, handoff=""):
         body = BRIEF.format(goal=r.get("goal") or mr.get("title") or nxt["action"], name=r["name"], project=r.get("project"),
                             lifecycle=_lifecycle_ref(doc), custom_hint=_custom_hint(doc),
                             step=nxt["step"], action=nxt["action"], url=mr.get("web_url") or "(none yet)",
-                            extra=_pin_push(r, extra), rules=_pin_push(r, _brief_rules(doc)), repo_rules=f"\n\nThe repo's standing rules:\n{doc['rules']}" if doc["rules"] else "")
+                            extra=_pin_push(r, extra), rules=_pin_push(r, _brief_rules(doc, fullsend.is_member(r))), repo_rules=f"\n\nThe repo's standing rules:\n{doc['rules']}" if doc["rules"] else "")
     if nxt["step"] == "ci_green" and (card.get("ci_receipts") or {}):
         receipts = card["ci_receipts"]
         if any((rec := receipts.get(ci_intel.job_ref(j)[1])) and rec.get("status") in ("reserved", "unknown")
