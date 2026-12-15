@@ -385,7 +385,7 @@ def hold_key(row, head, status):
     return f"@stuck:{row.get('card')}:publish@{head}:{(row.get('mr') or {}).get('sha')}:{status}"
 
 
-def push_approval(row, sha):
+def push_approval(row, sha, statuses=("diverged",)):
     """Your yes to pushing this commit over this PR head, given during this hand-off, or None: "Push it" for exactly that commit, or
     an answer that sends an agent to finish the branch and push it, for that commit and what it adds on top. Your newest answer
     decides: a question still open takes nothing back, since the push you approved may be running behind it."""
@@ -395,8 +395,9 @@ def push_approval(row, sha):
     m, mr = entry(row), row.get("mr") or {}
     if not m or not sha or not mr.get("sha"):
         return None
+    # statuses: the questions whose yes counts (a rewritten branch's; commits made here only where asked for, never a force push)
     asked = re.compile(re.escape(hold_key(row, "", "diverged")).replace("publish@:", "publish@([0-9a-f]+):", 1)
-                       .replace(":diverged", ":(?:diverged|ahead)"))  # the yes to a rewritten branch, or to commits made here
+                       .replace(":diverged", f":(?:{'|'.join(statuses)})(?::\\d+)?$"))
     hit = next(((d, k) for d in reversed(decisions.load()) if d.get("answer") is not None and d.get("did") != "undone"
                 and (k := asked.match(str(d.get("key") or "")))), None)
     if not hit:

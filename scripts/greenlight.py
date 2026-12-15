@@ -3828,7 +3828,7 @@ def _hold_reply(ws, q):
     """Nothing dispatches over a reply's question: the next worker wouldn't know what was asked."""
     ag = ws["agent"]
     reply_asking(ag, q)
-    ws["next"].update(owner="me", action=waiting_action(ag))
+    ws["next"].update(owner="me", action=waiting_action(ag), held_from=ws["next"].get("owner"))  # the step it hands back to
     import orchestrate  # noqa: PLC0415
     if not (push_only(q) and orchestrate.open_question(ws)):  # a push ask never replaces a real question saved earlier
         remember_ask(ws.get("id"), prompt_text(ag), **_born(ag))
