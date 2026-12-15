@@ -2310,8 +2310,9 @@ def test_each_question_says_which_fields_it_answers_with():
 
 
 @pytest.fixture
-def rewritten(gl_home, git_repo, monkeypatch):
-    """A member whose branch was rebased with plain git, so nothing recorded it: (row, git, tick), tick returning its one act."""
+def rewritten(gl_home, git_repo, monkeypatch, request):
+    """A member whose branch was rebased with plain git, so nothing recorded it: (row, git, tick), tick returning its one act.
+    Its workspace is ws-7 unless the test names another (indirect parametrization)."""
     import local_gates
     root = git_repo()
     git = lambda *a: (local_gates._git(str(root), *a) or "").strip()  # noqa: E731
@@ -2323,7 +2324,7 @@ def rewritten(gl_home, git_repo, monkeypatch):
     git("checkout", "-b", "b7")
     commit("feature", "one\n", "Route helpers")
     commit("flake", "fix\n", "Fix a CI flake")
-    r = _row(str(root))
+    r = _row(str(root), getattr(request, "param", "ws-7"))
     r["mr"].update(role="author", sha=git("rev-parse", "HEAD"), web_url="https://github.com/octo/greenlight/pull/7")
     git("checkout", "-b", "main-tip", base)
     commit("other", "main\n", "Main moved")
@@ -2472,6 +2473,7 @@ def _publishes(r):
     return [d["sig"] for d in ws_state.load(r["card"])["dispatches"] if str(d.get("sig")).startswith("publish@")]
 
 
+@pytest.mark.parametrize("rewritten", ["ws-7", "fix-HEAD-check"], indirect=True)  # any workspace name: its key holds it
 def test_a_me_row_waiting_to_push_gets_the_publish_question_not_the_waiting_ping(waiting, monkeypatch):
     """Issue 665: rewritten head, its agent stopped on a reply asking only to push, so the row is yours → the publish question
     goes out instead of the agent-waiting ping (an open one closes); an answer on the agent-waiting ping is never the gate's
@@ -2780,6 +2782,108 @@ def test_an_ahead_yes_never_counts_for_a_force_push(waiting):
         assert bool(fullsend.push_approval(r, head)) == ok, status
         assert fullsend.rebase_matches(r, head, target) == ok and audit._recorded_push_allowed(r, head, target) == ok
     assert fullsend.push_approval({**r, "card": "diverged-fix"}, head) is None
+
+
+def test_a_sign_off_after_the_push_question_never_strands_your_yes(waiting, monkeypatch):
+    """A sign-off after "Should I push?" is no other question, for the ping and the scan alike: the publish question replaces
+    the ping, your "Push it" hands the row back and its push goes out through the real gate. An ask after it is a question."""
+    import audit
+    r, git, scan = waiting
+    head, target = git("rev-parse", "HEAD"), git("rev-parse", "origin/main")
+    _record_launches(monkeypatch)
+    said = "Rebased onto main and the tests pass. Should I push?\n\nThanks."
+    scan(said=said)
+    assert r["next"]["owner"] == "me" and orchestrate._waits_on_push(r)
+    assert orchestrate.phase_me([r], {}) == [] and not _open(r["id"]) and len(_asks()) == 1
+    _reply("Push it")
+    scan(said=said)  # the scan reads it as the ping did: push-only, so the row is its step's again
+    assert r["next"]["owner"] == "agent"
+    _plan_act(r)
+    assert _publishes(r) == [f"publish@{head}:{r['mr']['sha']}:{target}"] and audit._recorded_push_allowed(r, head, target)
+    for after in ("Please choose the retry limit before I proceed.", "Want me to drop the flaky test too?"):
+        assert not greenlight.push_only("Should I push?", f"Rebased it. Should I push?\n\n{after}")
+    assert greenlight.push_only("Should I push?", "Rebased it. Should I push?\n\nThanks.")
+
+
+@pytest.mark.parametrize("first", ["plan", "phase_me"])
+def test_a_parked_rows_publish_question_is_yours_alone_while_its_agent_asks_to_push(waiting, monkeypatch, first):
+    """The row's own question is open and its agent's reply asks to push (the reply makes the row yours before asking_holds
+    could mark it parked): a sure model still never answers the publish question; your "Push it" un-parks it and the push
+    goes out through the real gate."""
+    import asks
+    import audit
+    import harness
+    r, git, scan = waiting
+    head, target = git("rev-parse", "HEAD"), git("rev-parse", "origin/main")
+    _record_launches(monkeypatch)
+    monkeypatch.setattr(asks, "_spent", [0.0])
+    say = {"question": "Push?", "confidence": 0.99, "because": "tests pass",
+           "answers": [{"id": "o0", "label": "Push it"}, {"id": "o1", "label": "Leave it"}]}
+    _park(r)
+    monkeypatch.setattr(harness, "ask", lambda *a, **kw: json.dumps(say))  # sure of "Push it" from here on
+    scan()
+    assert r["next"]["owner"] == "me" and "asked" not in r["next"] and orchestrate.parked(r, {}, ws_state.decision_records())
+    for _ in range(2):  # the scan's plan and phase_me both ask it, whichever comes first
+        for step in (["plan", "phase_me"] if first == "plan" else ["phase_me", "plan"]):
+            _plan_act(r) if step == "plan" else orchestrate.phase_me([r], {})
+        scan()
+    ask, = [d for d in _asks() if "publish@" in d["key"]]
+    assert decisions.is_open(ask) and ask.get("answer") is None and not ask.get("auto"), ask
+    assert not _publishes(r) and not audit._recorded_push_allowed(r, head, target)
+    _reply("Push it")
+    scan()
+    assert r["next"]["owner"] == "agent" and not orchestrate.parked(r, {}, ws_state.decision_records())
+    _plan_act(r)
+    assert _publishes(r) == [f"publish@{head}:{r['mr']['sha']}:{target}"] and audit._recorded_push_allowed(r, head, target)
+
+
+@pytest.mark.parametrize("answer", ["I'll commit or undo them", "Leave it"])
+def test_an_answer_about_uncommitted_changes_never_hides_a_live_push_prompt(waiting, answer):
+    """Your answer to the dirty-checkout question is about those changes, not the push: a live "Should I push?" prompt in its
+    terminal still gets its ping."""
+    r, git, scan = waiting
+    prompt = {"state": "waiting", "type": "claude", "terminal": "%7", "said": "", "last": "",
+              "asking": {"agent": "claude", "kind": "question", "text": "Should I push?", "cmd": ""}}
+    (Path(r["path"]) / "scratch").write_text("wip\n")
+    git("add", "scratch")
+    scan(said="Done for now.")
+    _plan_act(r)
+    ask, = [d for d in _asks() if "publish@" in d["key"]]
+    assert ask["key"] == fullsend.hold_key(r, git("rev-parse", "HEAD"), "dirty")
+    _reply(answer)
+    scan(agent=prompt, screen=LIVE)
+    assert orchestrate._waits_on_push(r) and orchestrate.phase_me([r], {}) == [r["name"]] and _open(r["id"])
+
+
+def test_a_proven_rebase_asks_while_its_agent_waits_and_never_pushes_by_itself(waiting, monkeypatch):
+    """A rebase Git's trail proves would go out by itself (a reply asking only to push yields to it), but not while its agent
+    waits on a prompt or its row is parked: the publish question goes out (yours alone on the parked row) and nothing is
+    pushed until your "Push it"."""
+    import audit
+    r, git, scan = waiting
+    git("update-ref", "refs/remotes/origin/b7", r["mr"]["sha"])
+    git("checkout", "-q", "-B", "b7", r["mr"]["sha"])
+    git("rebase", "-q", "origin/main")
+    head, target = git("rev-parse", "HEAD"), git("rev-parse", "origin/main")
+    _record_launches(monkeypatch)
+    assert fullsend.relation(r) == "diverged" and fullsend.rebase_matches(r, head, target)  # proven, no yes
+    scan(said="Done for now.")
+    assert r["next"]["owner"] == "agent" and orchestrate._recover_local(r, ws_state.load(r["card"]))["publish"] == head
+    prompt = {"state": "waiting", "type": "claude", "terminal": "%7", "said": "", "last": "",
+              "asking": {"agent": "claude", "kind": "question", "text": "Should I push?", "cmd": ""}}
+    scan(agent=prompt, screen=LIVE)  # its agent waits on you, asking to push
+    assert r["next"]["owner"] == "me" and orchestrate.phase_me([r], {}) == [] and not _open(r["id"])
+    _plan_act(r)
+    ask, = [d for d in _asks() if "publish@" in d["key"]]
+    assert ask["key"] == fullsend.hold_key(r, head, "diverged") and decisions.is_open(ask) and not _publishes(r)
+    greenlight.resolve(ask["key"], "test")
+    _park(r)
+    scan(said="Done for now.")
+    _plan_act(r)
+    orchestrate.phase_me([r], {})
+    asked = [d for d in _asks() if "publish@" in d["key"] and decisions.is_open(d)]
+    assert [d["key"] for d in asked] == [fullsend.hold_key(r, head, "diverged")] and not asked[0].get("auto") and not _publishes(r)
+    assert not audit._recorded_push_allowed(r, head, target)
 def test_approved_push_runs_once_and_passes_the_real_gate(rewritten, monkeypatch):
     """Through plan and act: your yes sends one agent, the ticks right after it stay quiet, and the gate it runs goes through."""
     import audit

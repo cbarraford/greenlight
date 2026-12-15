@@ -2170,7 +2170,9 @@ def plan(rows, cards, judge=True):
         if nxt["owner"] != "agent":
             res, records = _plan_nonagent(r, card, nxt, records)
             if res is None and generation and nxt["owner"] == "me" and (_agent_waits(r) or "asked" in nxt):
-                res = waiting_publish(r, card, "asked" in nxt)  # its question only: the push follows once the row is its step's again
+                # its question only: the push follows once the row is its step's again; a parked row's is yours alone, also
+                # when its agent's reply made it yours before asking_holds could mark it parked
+                res = waiting_publish(r, card, "asked" in nxt or parked(r, cards, records or ws_state.decision_records()))
             if res is not None:
                 act(**res)
         else:
@@ -3239,7 +3241,7 @@ def _recover_local(r, card, ask=False):
     if sent and time.time() - sent[0].get("ts", 0) < 120:
         return {"do": "skip", "why": "recent push still settling"}
     if fullsend.left_local(r, head, status):
-        return {"do": "skip", "why": "you left this local work", "left": True}
+        return {"do": "skip", "why": "you left this local work", "left": status}
     # A moved target earns a fresh audit, within the attempt limit. A worker out of quota before it worked is refunded
     # (once judged, only the quota mark failed_dispatches left on it says so).
     spent = [d for d in card["dispatches"] if str(d.get("sig") or "").startswith(situation + ":")
@@ -3310,16 +3312,14 @@ def _flat(x):
 
 def _waits_on_push(r):
     """Its agent stopped on you only to ask whether to push: read from what it shows now (its prompt, else the reply it
-    ended on), and the saved question only when neither is there. Both are flattened alike, and the reply is read up to
-    its question: a sign-off after it is no other question."""
+    ended on), and the saved question only when neither is there. Both are flattened alike and read as the scan reads them
+    (greenlight.push_only): a sign-off after the question is no other question, an ask after it is."""
     if not _agent_waits(r):
         return False
     ag = r["agent"]
     said = "" if _live_prompt(r) and ag.get("asking") else (ag.get("said") or ag.get("last") or "")
     q = _flat(greenlight.prompt_text(ag) or greenlight.ask_para(said) or (greenlight.asked().get(r.get("id")) or {}).get("q")).lstrip("…")
-    said = _flat(said)
-    said = said[:said.rfind(q) + len(q)] if q and q in said else said
-    return bool(q) and greenlight.push_only(q, said)
+    return bool(q) and greenlight.push_only(q, _flat(said))
 
 
 def _close_waiting_ping(r):
@@ -3341,8 +3341,9 @@ def _publish_instead(r, cards, live_snapshot):
     if not (r.get("card") and fullsend.generation(r) and _waits_on_push(r) and _me_live_ok(r, live_snapshot)):
         return False
     a = _recover_local(r, cards.get(r["card"]) or ws_state.load(r["card"]), ask=True)
-    if not a or a.get("local_hold") and a["hold"]["status"] not in ("diverged", "ahead"):
-        return False
+    status = (a["hold"]["status"] if a.get("local_hold") else a.get("left")) if a else None
+    if not a or status and status not in ("diverged", "ahead"):
+        return False  # a question about uncommitted changes or a halfway rebase never answers a push question
     import local_gates  # noqa: PLC0415
     approved = bool(fullsend.push_approval(r, local_gates.head_sha(r["path"])))
     if a["do"] == "skip" and not a.get("local_hold") and not a.get("left") and not (approved and not _live_prompt(r)):
@@ -3350,7 +3351,8 @@ def _publish_instead(r, cards, live_snapshot):
     if a["do"] == "dispatch" and (_live_prompt(r) or r["next"].get("held_from") != "agent"):
         return False
     if a.get("local_hold"):
-        _ask_local_hold(r, a)
+        human = parked(r, cards, ws_state.decision_records())  # only your own answer un-parks it: no model answers for you
+        _ask_local_hold(r, {**a, "hold": {**a["hold"], "human": True}} if human else a)
     _close_waiting_ping(r)
     return True
 

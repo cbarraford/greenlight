@@ -3331,10 +3331,14 @@ PUSH_ASK_RE = re.compile(r"(?P<lead>.*[.!:]\s+)?(?:Waiting for confirmation to p
 
 
 def push_only(question, said=""):
-    """The question, and the reply it ends, ask nothing but push approval (Full send gives that)."""
+    """The question, and the reply it ends or comes before a sign-off in, ask nothing but push approval (Full send gives
+    that): what the reply says before and after the question asks nothing either."""
     question = re.sub(r"\s+Next: none$", "", (question or "").strip()).strip()  # a stored question is flattened
     ask = PUSH_ASK_RE.fullmatch(question)
-    rest = [(said or "").removesuffix(question).strip(), (ask["lead"] or "").strip() if ask else ""]
+    said = (said or "").strip()
+    at = said.rfind(question) if question else -1
+    rest = [said[:at].strip() if at >= 0 else said, said[at + len(question):].strip() if at >= 0 else "",
+            (ask["lead"] or "").strip() if ask else ""]
     return bool(ask) and not any(LEAD_ASKS_RE.search(x) or DIRECTIVE_RE.search(x) for x in rest)
 
 

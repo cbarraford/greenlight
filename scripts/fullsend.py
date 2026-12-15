@@ -396,7 +396,8 @@ def push_approval(row, sha):
     if not m or not sha or not mr.get("sha"):
         return None
     # exactly a rewritten branch's question for some head over this PR head, or a later attempt's (":1"): nothing else
-    asked = re.compile(re.escape(hold_key(row, "HEAD", "diverged")).replace("HEAD", "([0-9a-f]+)", 1) + r"(?::\d+)?")
+    pre, post = hold_key(row, "\0", "diverged").split("\0")  # the head's slot alone: a card name may hold any text
+    asked = re.compile(re.escape(pre) + "([0-9a-f]+)" + re.escape(post) + r"(?::\d+)?")
     hit = next(((d, k) for d in reversed(decisions.load()) if d.get("answer") is not None and d.get("did") != "undone"
                 and (k := asked.fullmatch(str(d.get("key") or "")))), None)
     if not hit:
