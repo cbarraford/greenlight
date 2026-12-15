@@ -4129,12 +4129,15 @@ def test_a_stale_push_reply_over_a_picker_keeps_the_pickers_ping(rewritten, monk
     scan = _native(r, monkeypatch)
     _record_launches(monkeypatch)
     picker = ["● Rebased onto main.", "", "  Which retry limit?", "", "❯ 1. Five", "  2. Ten"]
-    scan(picker, agent="claude", said="Rebased onto main.\n\nShould I push?")
+    later = int(time.time() + 5) * 1000  # a session started after the question was saved
+    greenlight.remember_ask(r["id"], "Which migration should stay, A or B?", 1_600_000_000_000)  # an older session's, unanswered
+    scan(picker, created=later, agent="claude", said="Rebased onto main.\n\nShould I push?")
     assert r["next"]["owner"] == "me" and "held_from" not in r["next"]
+    assert orchestrate.open_question(r) == "Which migration should stay, A or B?"  # the reply above the picker never replaces it
     _tick(r)
     _reply("Push it")
     for _ in range(2):
-        scan(picker, agent="claude", said="Rebased onto main.\n\nShould I push?")
+        scan(picker, created=later, agent="claude", said="Rebased onto main.\n\nShould I push?")
         _tick(r)
         ping, = _open(r["id"])  # it names the wait, not the reply's push question (only quoted as what its agent said)
         assert r["next"]["owner"] == "me" and ping["kind"] == "agent-waiting" and "push" not in ping["question"].split("\n")[0].lower()

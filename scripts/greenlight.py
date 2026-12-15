@@ -3837,10 +3837,9 @@ def _wait_on_screen(ws, at_prompt):
             return
         reply_asking(ag, q)  # the screen, not reply_ask, saw its reply ask: same ask, so the dashboard holds it too
         ws["next"]["held_from"] = ws["next"].get("owner")  # the step it hands back to, as _hold_reply's
-        import orchestrate  # noqa: PLC0415
-        _wait_at_prompt(ws, keep=push_only(q) and bool(orchestrate.open_question(ws)))
-        return
-    _wait_at_prompt(ws)
+    import orchestrate  # noqa: PLC0415
+    saving = prompt_text(ag) or ag.get("last") or ""  # what _wait_at_prompt would save over an unanswered question
+    _wait_at_prompt(ws, keep=push_only(saving) and bool(orchestrate.open_question(ws)))
 
 
 def _hold_reply(ws, q):
