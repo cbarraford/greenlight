@@ -4136,4 +4136,5 @@ def test_a_stale_push_reply_over_a_picker_keeps_the_pickers_ping(rewritten, monk
     for _ in range(2):
         scan(picker, agent="claude", said="Rebased onto main.\n\nShould I push?")
         _tick(r)
-        assert r["next"]["owner"] == "me" and [d["kind"] for d in _open(r["id"])] == ["agent-waiting"]
+        ping, = _open(r["id"])  # it names the wait, not the reply's push question (only quoted as what its agent said)
+        assert r["next"]["owner"] == "me" and ping["kind"] == "agent-waiting" and "push" not in ping["question"].split("\n")[0].lower()

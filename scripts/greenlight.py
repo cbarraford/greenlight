@@ -3831,12 +3831,12 @@ def _dispatch_step(ws, state, idle, at_prompt=False):
 
 def _wait_on_screen(ws, at_prompt):
     ag = ws["agent"]
-    if ag["state"] == "done" and not ag.get("asking") and (q := ask_para(ag.get("said"))):
-        if at_prompt and _full_send_push_question(ws, q):
+    if at_prompt and ag["state"] == "done" and not ag.get("asking") and (q := ask_para(ag.get("said"))):
+        # its empty box shows the reply is what it waits on (else a prompt no reader names is, not the reply above it)
+        if _full_send_push_question(ws, q):
             return
         reply_asking(ag, q)  # the screen, not reply_ask, saw its reply ask: same ask, so the dashboard holds it too
-        if at_prompt:  # its empty box shows the reply is what it waits on: the step it hands back to, as _hold_reply's
-            ws["next"]["held_from"] = ws["next"].get("owner")
+        ws["next"]["held_from"] = ws["next"].get("owner")  # the step it hands back to, as _hold_reply's
         import orchestrate  # noqa: PLC0415
         _wait_at_prompt(ws, keep=push_only(q) and bool(orchestrate.open_question(ws)))
         return
