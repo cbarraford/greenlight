@@ -123,7 +123,7 @@ final class Core: ObservableObject {
     }
     /// What questions.json keeps: every open question and every answer still sending (#643: a relaunch reconciles it), plus the 20 newest other answers.
     static func persisted(_ qs: [Question]) -> [Question] {
-        let kept = { (q: Question) in q.answer == nil || q.sendingSince != nil }
+        let kept = { (q: Question) in q.answer == nil || q.sending != nil }
         return (qs.filter(kept) + qs.filter { !kept($0) }.suffix(20)).sorted { $0.ts < $1.ts }
     }
     private func saveQuestions() {
@@ -608,45 +608,72 @@ final class Core: ObservableObject {
     /// meanwhile. A delivery that fails (answerBack) reopens it, held with that banner, or leaves it closed; one that lands settles it.
     private var answersSending: [UUID: (banner: HeldBanner?, closed: String?, at: Int)] = [:], answerSeq = 0  // at: answerSeq, not a clock
     private func settleAnswer(_ id: UUID) { answersSending.removeValue(forKey: id); unmarkSending(id) }
-    /// Its saved Question.sendingSince goes too: this run heard how the answer ended, so a relaunch has nothing to reconcile.
+    /// Its saved Question.sending goes too: this run heard how the answer ended, so a relaunch has nothing to reconcile.
     private func unmarkSending(_ id: UUID) {
-        for i in questions.indices where questions[i].id == id && questions[i].sendingSince != nil {
-            questions[i].sendingSince = nil; questions[i].sendingHeldAt = nil
+        for i in questions.indices where questions[i].id == id && questions[i].sending != nil { questions[i].sending = nil }
+    }
+    /// A resolve or a newer ask closed a decision whose answer an earlier run left sending: it stays answered, whatever a lookup said.
+    private func unmarkEarlierSends(where match: (Question) -> Bool) {
+        for i in questions.indices where questions[i].sending != nil && answersSending[questions[i].id] == nil && match(questions[i]) {
+            questions[i].sending = nil
         }
     }
-    private var reconciling = Set<UUID>()
+    private var reconciling = Set<UUID>(), reconcileRetry: [String: TimeInterval] = [:]  // by hostNorm: the backoff while a lookup fails
+    /// How long after an answer started sending a relaunch waits before asking about it: a quit's own decisions.answer may still be writing.
+    static var reconcileAfter: TimeInterval = 30
     /// Ping answers an earlier run left sending (it quit before decisions.answer returned): once `h`'s outbox starts, ask `h` which
     /// decisions are still open. Each one still open there comes back to the queue, with its away hold; a delivered or closed one stays
-    /// answered. Unreachable: they stay marked, and the next #start asks again. This run's own answers on their way are not touched.
-    func reconcileSending(on h: String) {
-        let ids = questions.filter { $0.ping && $0.answer != nil && $0.sendingSince != nil && answersSending[$0.id] == nil
-            && !reconciling.contains($0.id) && sameHost(askedOn($0), h) }.map(\.id)
+    /// answered. A failed lookup tries again with backoff (and at the next #start). This run's own answers on their way are not touched.
+    func reconcileSending(on h: String, now: Date = Date()) {
+        let marked = questions.filter { $0.ping && $0.answer != nil && $0.sending != nil && answersSending[$0.id] == nil
+            && !reconciling.contains($0.id) && sameHost(askedOn($0), h) }
+        let ids = marked.filter { now.timeIntervalSince($0.sending?.since ?? now) >= Self.reconcileAfter }.map(\.id)
+        if ids.count < marked.count, let soonest = marked.compactMap({ $0.sending?.since }).max() {  // too fresh: ask once they're settled
+            retryReconcile(on: h, after: Self.reconcileAfter - now.timeIntervalSince(soonest) + 1)
+        }
         guard !ids.isEmpty else { return }
         reconciling.formUnion(ids)
         var out = ""
         _ = ssh("\(pyCmd(on: h))/decisions.py list --open --json", on: h, onLine: { out += $0 + "\n" }, onExit: { [weak self] rc in
             guard let self else { return }
             self.reconciling.subtract(ids)
-            guard rc == 0, let recs = out.data(using: .utf8).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }) else { return }
+            guard rc == 0, let recs = out.data(using: .utf8).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }) else {
+                let wait = min(600, (self.reconcileRetry[hostNorm(h)] ?? 30) * 2)
+                self.reconcileRetry[hostNorm(h)] = wait
+                return self.retryReconcile(on: h, after: wait)
+            }
+            self.reconcileRetry[hostNorm(h)] = nil
             self.reopenUnsent(Set(ids), open: recs, on: h)
         })
     }
-    /// `open`: decisions.py's open records on `h`. A marked answer whose ping is among them never landed: it waits again, held as before.
+    private func retryReconcile(on h: String, after secs: TimeInterval) {
+        guard !unittest else { return }  // tests call reconcileSending themselves
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(1, secs)) { [weak self] in self?.reconcileSending(on: h) }
+    }
+    /// `open`: decisions.py's open records on `h`. A marked answer whose decision is among them never landed: it waits again, held as
+    /// before, and its reply is kept in chat (a typed one has no other copy). Matched by record id; one saved without it by key and wording.
     func reopenUnsent(_ ids: Set<UUID>, open recs: [[String: Any]], on h: String) {
         var qs = questions, back: [(Question, String)] = []
-        for i in qs.indices where ids.contains(qs[i].id) && qs[i].sendingSince != nil && answersSending[qs[i].id] == nil {
-            let q = qs[i]
-            qs[i].sendingSince = nil; qs[i].sendingHeldAt = nil
-            guard let text = q.answer,
-                  recs.contains(where: { $0["via"] as? String == "ping" && $0["question"] as? String == q.text && $0["key"] as? String == q.key }),
+        for i in qs.indices where ids.contains(qs[i].id) && qs[i].sending != nil && answersSending[qs[i].id] == nil {
+            let q = qs[i], heldAt = q.sending?.heldAt
+            qs[i].sending = nil
+            let isOpen = recs.contains { r in
+                if let id = q.record { return r["id"] as? String == id }
+                return r["via"] as? String == "ping" && r["question"] as? String == q.text && r["key"] as? String == q.key
+            }
+            guard let text = q.answer, isOpen,
                   !qs.contains(where: { $0.id != q.id && $0.ping && $0.answer == nil && $0.key == q.key && (q.key != nil || $0.text == q.text)
                       && sameHost(askedOn($0), h) }) else { continue }  // asked again since: that one is the open question
             qs[i].answer = nil
-            if qs[i].awayHeldAt == nil { qs[i].awayHeldAt = q.sendingHeldAt }
+            if qs[i].awayHeldAt == nil { qs[i].awayHeldAt = heldAt }
             back.append((qs[i], text))
         }
         questions = qs  // one write, not one per question
-        for (q, text) in back { onAnswer(q, text, "failed", "Greenlight quit before your answer reached \(hostDisplayName(h))") }
+        for (q, text) in back {
+            let why = "Greenlight quit before your answer reached \(hostDisplayName(h))"
+            msgs.append(Msg(.note, "\(why). The question is back in the Decision Queue.\nQuestion: \(q.text)\nYour answer: \(text)"))
+            onAnswer(q, text, "failed", why)
+        }
     }
     /// Delivered (decisions.py's tick, or the turn that carried it finished): it stays answered, and a failure can't reopen it any more.
     func answerLanded(_ q: Question, _ text: String, _ state: String) { settleAnswer(q.id); onAnswer(q, text, state, nil) }
@@ -1073,7 +1100,7 @@ final class Core: ObservableObject {
         let same = questions.filter { !$0.ping && $0.answer == nil && $0.text == q.text && sameHost(askedOn($0), askedOn(q)) }
         let number = (same.firstIndex { $0.id == q.id } ?? 0) + 1
         for i in questions.indices where questions[i].id == q.id && questions[i].answer == nil {
-            if q.ping && (doSend || text != "(dismissed)") { questions[i].sendingSince = Date(); questions[i].sendingHeldAt = questions[i].awayHeldAt }  // saved: a quit mid-send reconciles
+            if q.ping && (doSend || text != "(dismissed)") { questions[i].sending = PendingAnswer(since: Date(), heldAt: questions[i].awayHeldAt) }  // a quit mid-send reconciles
             questions[i].answer = text
             questions[i].awayHeldAt = nil
         }
@@ -1083,7 +1110,9 @@ final class Core: ObservableObject {
             answerSeq += 1
             answersSending[q.id] = (heldBanners.first { $0.questionID == q.id }, nil, answerSeq)
             if answersSending.count > 20,  // a lost turn's or a queued one Clear kept: the oldest goes, never this one
-               let oldest = answersSending.filter({ $0.key != q.id }).min(by: { $0.value.at < $1.value.at })?.key { settleAnswer(oldest) }
+               let oldest = answersSending.filter({ $0.key != q.id }).min(by: { $0.value.at < $1.value.at })?.key {
+                answersSending.removeValue(forKey: oldest)  // its saved mark stays: unconfirmed, a relaunch still reconciles it
+            }
         }
         // a ping's reply (or its follow-up Options reply) goes to the Chief on the host that asked: its decisions.jsonl holds the question and its board the workspace
         if doSend {
@@ -1983,6 +2012,7 @@ final class Core: ObservableObject {
             let resolvedBid = (sameHost(h, host) ? "" : hostNorm(h) + ":") + k
             heldBanners.removeAll { $0.id == resolvedBid }
             closeSending(where: { $0.key == k && mine($0) }, as: "(resolved: \(why))")
+            unmarkEarlierSends { $0.key == k && mine($0) }
             for i in questions.indices where questions[i].answer == nil && questions[i].key == k && mine(questions[i]) {
                 questions[i].answer = "(resolved: \(why))"
                 questions[i].awayHeldAt = nil
@@ -2008,6 +2038,7 @@ final class Core: ObservableObject {
         }
         var fresh = true  // a newer ping about the same workspace replaces the open one
         closeSending(where: { q in mine(q) && ((key != nil && q.key == key) || (key == nil && q.key == nil && q.text == text)) }, as: "(superseded)")
+        unmarkEarlierSends { q in mine(q) && ((key != nil && q.key == key) || (key == nil && q.key == nil && q.text == text)) }
         for i in questions.indices where mine(questions[i]) && questions[i].answer == nil &&
             ((key != nil && questions[i].key == key) || (key == nil && questions[i].key == nil && questions[i].text == text)) {
             questions[i].answer = "(superseded)"
@@ -2018,6 +2049,7 @@ final class Core: ObservableObject {
         var q = Question(text: text, options: options, ping: true, ts: (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date(), key: key,
                          ws: ws?.isEmpty == false ? ws : nil, delivery: delivery, kind: pk)
         let nid = (sameHost(h, host) ? "" : hostNorm(h) + ":") + (key ?? "question:\(text)")  // one banner per host's key
+        q.record = j["record"] as? String
         q.host = h  // the reply goes to the host that asked; a ping saved before this field answers on `host` (answer())
         if let aid, let chose {  // answered for you (an opted-in kind, sure and inert): in Answered
             q.answer = "Auto: \(chose)"; q.auto = aid

@@ -3888,7 +3888,7 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
 
 /// #643: an answer the app quit while sending (decisions.answer never returned) is saved as sending; the next launch asks the host
 /// which decisions are still open once its outbox starts. Still open: back in the queue with its away hold, so the morning shows it.
-/// Delivered or closed: it stays answered. Unreachable: it stays marked and the next #start asks again.
+/// Delivered, closed, resolved meanwhile or asked again: it stays answered. Unreachable: it stays marked and asks again.
 func runAwaySendingReconcileTests(check: (String, Bool) -> Void) {
     var cal = Calendar(identifier: .gregorian)
     cal.timeZone = TimeZone(identifier: "UTC") ?? .current
@@ -3896,91 +3896,116 @@ func runAwaySendingReconcileTests(check: (String, Bool) -> Void) {
     let keys = [AwayHours.enabledKey, AwayHours.startKey, AwayHours.endKey, AwayHours.interruptKey, AwayHours.migratedKey]
     for k in keys { ud.removeObject(forKey: k) }
     ud.set(false, forKey: "quiet")
-    let grace = Core.outboxGrace, priorSSH = sshOverride
-    Core.outboxGrace = 0
+    let grace = Core.outboxGrace, after = Core.reconcileAfter, priorSSH = sshOverride
+    Core.outboxGrace = 0; Core.reconcileAfter = 0
     var clock = at(4)
     func launch() -> Core {  // a new process: the same session reads the questions.json the last one saved
         let x = Core(session: -9031)
         x.awayCalendar = cal; x.awayClock = { clock }
         return x
     }
-    var calls = 0, rc: Int32 = 0, open: [[String: Any]] = []
-    sshOverride = { remote, _, _, onLine, onExit in
+    // The host's decisions.py list --open --json: `open` and `rc`, now or (defer) when `finish()` runs
+    var hosts: [String] = [], rc: Int32 = 0, out = "[]", deferred = false, parked: [() -> Void] = []
+    func openRecs(_ recs: [[String: Any]]) { out = (try? JSONSerialization.data(withJSONObject: recs)).map { String(decoding: $0, as: UTF8.self) } ?? "[]" }
+    func rec(_ id: String?, _ q: String, _ k: String) -> [String: Any] { ["id": id ?? "x", "via": "ping", "question": q, "key": k, "answer": NSNull(), "closed": NSNull()] }
+    sshOverride = { remote, h, _, onLine, onExit in
         guard remote.hasSuffix("decisions.py list --open --json") else { return nil }
-        calls += 1
-        if rc == 0, let d = try? JSONSerialization.data(withJSONObject: open) { onLine(String(decoding: d, as: UTF8.self)) }
-        onExit(rc); return Process()
+        hosts.append(h)
+        let (code, body) = (rc, out)
+        let reply = { onLine(body); onExit(code) }
+        if deferred { parked.append(reply) } else { reply() }
+        return Process()
     }
     let first = launch()
     defer {
-        sshOverride = priorSSH; Core.outboxGrace = grace
+        sshOverride = priorSSH; Core.outboxGrace = grace; Core.reconcileAfter = after
         for k in keys { ud.removeObject(forKey: k) }
         first.questions = []; try? FileManager.default.removeItem(at: first.questionsURL)
     }
     first.questions = []
     first.ping("#start 0")
-    first.ping(#"{"text": "ws-t: keep these tests?\nOptions: Keep them | Leave it", "key": "ws-t", "ping_kind": "agent-stuck"}"#)
-    first.ping(#"{"text": "ws-c: trust this job?\nOptions: Keep them | Leave it", "key": "ws-c", "ping_kind": "trust-prompt"}"#)
-    first.ping(#"{"text": "ws-d: next milestone?\nOptions: a | b", "key": "ws-d", "ping_kind": "goal", "delivery": "desk"}"#)
+    first.ping(#"{"text": "ws-t: keep these tests?\nOptions: Keep them | Leave it", "key": "ws-t", "ping_kind": "agent-stuck", "record": "r-t"}"#)
+    first.ping(#"{"text": "ws-c: trust this job?\nOptions: Keep them | Leave it", "key": "ws-c", "ping_kind": "trust-prompt", "record": "r-c"}"#)
+    first.ping(#"{"text": "ws-d: next milestone?\nOptions: a | b", "key": "ws-d", "ping_kind": "goal", "delivery": "desk", "record": "r-d"}"#)
     guard let tried = first.waiting.first(where: { $0.key == "ws-t" }) else { return check("away sending: the held ping was asked", false) }
     first.answer(tried, "Keep them", send: false)  // deliver()'s first step; Quit comes before decisions.answer returns
-    calls = 0
     first.ping("#start 0")  // a reconnect in the same run leaves its own answer on its way alone
     let saved = (try? JSONDecoder().decode([Question].self, from: Data(contentsOf: first.questionsURL)))?.first { $0.id == tried.id }
-    check("away sending: an answer on its way is saved as sending, with the hold it cleared, and this run doesn't reconcile it",
-          saved?.answer == "Keep them" && saved?.awayHeldAt == nil && saved?.sendingSince != nil && saved?.sendingHeldAt == at(4) && calls == 0)
+    check("away sending: an answer on its way is saved as sending, with its record and the hold it cleared; this run doesn't reconcile it",
+          saved?.answer == "Keep them" && saved?.awayHeldAt == nil && saved?.sending?.heldAt == at(4) && saved?.record == "r-t" && hosts.isEmpty)
 
-    // Relaunch, host unreachable: it stays marked, and the next #start asks again
+    // Relaunch at 05:00. Host unreachable (exit 255, even with a valid empty list): it stays marked and answered
+    clock = at(5)
     var b = launch()
-    rc = 255
+    rc = 255; openRecs([])
     b.ping("#start 0")
-    check("away sending: an unreachable host leaves it marked and answered", calls == 1
-          && b.questions.first { $0.id == tried.id }?.sendingSince != nil && !b.waiting.contains { $0.id == tried.id })
-    // Reachable, its decision still open: it reopens with its 04:00 hold, beside the untouched one
-    rc = 0
-    open = [["via": "ping", "question": "ws-t: keep these tests?", "key": "ws-t", "answer": NSNull(), "closed": NSNull()],
-            ["via": "ping", "question": "ws-c: trust this job?", "key": "ws-c", "answer": NSNull(), "closed": NSNull()]]
+    check("away sending: a failed lookup leaves it marked and answered", hosts.count == 1
+          && b.questions.first { $0.id == tried.id }?.sending != nil && !b.waiting.contains { $0.id == tried.id })
+    // Reachable, its decision still open (by record id, though its wording changed): it reopens with its 04:00 hold, beside the untouched one
+    rc = 0; openRecs([rec("r-t", "reworded", "ws-t"), rec("r-c", "ws-c: trust this job?", "ws-c")])
     var states: [String] = []
     b.onAnswer = { _, _, state, _ in states.append(state) }
     b.ping("#start 0")
     let back = b.questions.first { $0.id == tried.id }
-    check("away sending: still open on the host, it reopens in the queue with its hold and says why",
-          calls == 2 && back?.answer == nil && back?.awayHeldAt == at(4) && back?.sendingSince == nil && back?.sendingHeldAt == nil
-          && Set(b.waiting.map { $0.key ?? "" }) == ["ws-t", "ws-c", "ws-d"] && states == ["failed"])
+    check("away sending: still open on the host, it reopens in the queue with its own hold, says why and keeps the reply in chat",
+          hosts.count == 2 && back?.answer == nil && back?.awayHeldAt == at(4) && back?.sending == nil
+          && Set(b.waiting.map { $0.key ?? "" }) == ["ws-t", "ws-c", "ws-d"] && states == ["failed"]
+          && b.msgs.last?.text.contains("Your answer: Keep them") == true)
     b.ping("#start 0")
-    check("away sending: once reconciled the next #start asks nothing", calls == 2)
+    check("away sending: once reconciled the next #start asks nothing", hosts.count == 2)
     clock = at(8)
     let text = b.flushAwayHeld() == 2 ? b.lastBanner?["text"] as? String ?? "" : ""
     check("away sending: at 08:00 both held questions come back together: \(text)",
           text.contains("ws-t: keep these tests?") && text.contains("ws-c: trust this job?"))
 
-    // Delivered (or closed) before the relaunch: it stays answered, unheld; a newer ask of the same key keeps it closed too
-    clock = at(4)
-    guard let again = b.waiting.first(where: { $0.key == "ws-t" }), let ctl = b.waiting.first(where: { $0.key == "ws-c" }) else {
-        return check("away sending: reopened questions to answer again", false)
-    }
-    b.answer(again, "Keep them", send: false); b.answer(ctl, "Keep them", send: false)
-    b.flushPersistence()
-    b = launch()
-    b.ping(#"{"text": "ws-c: trust this job?\nOptions: Keep them | Leave it", "key": "ws-c", "ping_kind": "trust-prompt"}"#)  // asked again meanwhile
-    open = [["via": "ping", "question": "ws-c: trust this job?", "key": "ws-c", "answer": NSNull(), "closed": NSNull()]]
-    b.ping("#start 0")
-    let landed = b.questions.first { $0.id == again.id }, old = b.questions.first { $0.id == ctl.id }
-    check("away sending: delivered stays answered and unheld; one asked again stays closed beside its newer ask",
-          landed?.answer == "Keep them" && landed?.awayHeldAt == nil && landed?.sendingSince == nil
-          && old?.answer == "Keep them" && old?.sendingSince == nil && b.waiting.filter { $0.key == "ws-c" }.count == 1)
+    // Next night: four held pings answered, then quit. Delivered (not open), asked again meanwhile, resolved during the lookup,
+    // and one saved before records (matched by key and wording) on another host, asked only of that host
+    clock = at(4).addingTimeInterval(24 * 3600)
+    b.ping(#"{"text": "ws-l: landed?\nOptions: ok | no", "key": "ws-l", "ping_kind": "goal", "record": "r-l"}"#)
+    b.ping(#"{"text": "ws-a: asked again?\nOptions: ok | no", "key": "ws-a", "ping_kind": "goal", "record": "r-a"}"#)
+    b.ping(#"{"text": "ws-r: resolved?\nOptions: ok | no", "key": "ws-r", "ping_kind": "goal", "record": "r-r"}"#)
+    b.ping("#start 0", from: "other-host")
+    b.ping(#"{"text": "ws-o: other host?\nOptions: ok | no", "key": "ws-o", "ping_kind": "goal"}"#, from: "other-host")
+    let night = b.waiting.filter { ["ws-l", "ws-a", "ws-r", "ws-o"].contains($0.key ?? "") }
+    for q in night { b.answer(q, "ok", send: false) }
+    let marked = b.questions.filter { q in night.contains { $0.id == q.id } && q.sending?.heldAt != nil }.count
+    b = launch(); states = []
+    b.onAnswer = { _, _, state, _ in states.append(state) }
+    b.ping(#"{"text": "ws-a: asked again?\nOptions: ok | no", "key": "ws-a", "ping_kind": "goal", "record": "r-a2"}"#)  // asked again meanwhile
+    openRecs([rec("r-a", "ws-a: asked again?", "ws-a"), rec("r-a2", "ws-a: asked again?", "ws-a"), rec("r-r", "ws-r: resolved?", "ws-r"),
+              rec(nil, "ws-o: other host?", "ws-o")])
+    hosts = []; deferred = true
+    b.ping("#start 0"); b.ping("#start 0", from: "other-host")
+    b.ping(#"{"resolve": "ws-r", "why": "merged"}"#)  // lands while the lookup is out
+    b.ping("#start 0")  // a reconnect while it's out asks nothing more
+    deferred = false
+    for reply in parked { reply() }
+    parked = []
+    let after1 = Dictionary(b.questions.filter { q in night.contains { $0.id == q.id } }.map { ($0.key ?? "", $0) }, uniquingKeysWith: { a, _ in a })
+    check("away sending: four held answers were saved as sending", marked == 4)
+    check("away sending: one lookup per host, the other host's asked only of it", hosts.sorted() == [host, "other-host"].sorted())
+    check("away sending: delivered, asked again and resolved-meanwhile stay answered and unmarked; the other host's reopens by wording",
+          ["ws-l", "ws-a", "ws-r"].allSatisfy { after1[$0]?.answer == "ok" && after1[$0]?.sending == nil && after1[$0]?.awayHeldAt == nil }
+          && after1["ws-o"]?.answer == nil && after1["ws-o"]?.awayHeldAt != nil && states == ["failed"]
+          && b.waiting.filter { $0.key == "ws-a" }.count == 1)
 
+    // An answer this run evicts from its in-flight cap (21 at once) stays marked: unconfirmed, a relaunch still asks about it
+    let many = (0..<21).map { n -> Question in var q = Question(text: "cap \(n)?", options: ["ok"], ping: true, key: "cap-\(n)"); q.host = host; return q }
+    b.questions += many
+    for q in many { b.answer(q, "ok", send: false) }
+    check("away sending: the in-flight cap's eviction keeps the oldest one's mark",
+          b.questions.first { $0.id == many[0].id }?.sending != nil)
     // A failed or landed answer in this run settles its mark: nothing for a relaunch to reconcile
-    guard let fresh = b.waiting.first(where: { $0.key == "ws-c" }) else { return check("away sending: the newer ask waits", false) }
-    b.answer(fresh, "Leave it", send: false); b.answerBack(fresh, "Leave it", "failed", "exit 255")
+    let fresh = many[1]
+    b.answerBack(fresh, "ok", "failed", "exit 255")
     let failed = b.questions.first { $0.id == fresh.id }
-    b.answer(fresh, "Leave it", send: false); b.answerLanded(fresh, "Leave it", "done")
+    b.answer(fresh, "ok", send: false); b.answerLanded(fresh, "ok", "done")
     let done = b.questions.first { $0.id == fresh.id }
     check("away sending: answerBack and answerLanded clear the saved mark",
-          failed?.answer == nil && failed?.sendingSince == nil && done?.answer == "Leave it" && done?.sendingSince == nil)
+          failed?.answer == nil && failed?.sending == nil && done?.answer == "ok" && done?.sending == nil)
 
     // questions.json keeps an answer still sending however many newer answers there are (the newest 20 others only)
-    var sending = Question(text: "sending?", options: [], ping: true, ts: at(1)); sending.answer = "a"; sending.sendingSince = at(1)
+    var sending = Question(text: "sending?", options: [], ping: true, ts: at(1)); sending.answer = "a"; sending.sending = PendingAnswer(since: at(1), heldAt: nil)
     var settled = Question(text: "settled?", options: [], ping: true, ts: at(1)); settled.answer = "a"
     let newer = (0..<25).map { n -> Question in var q = Question(text: "n\(n)?", options: [], ping: true, ts: at(2)); q.answer = "a"; return q }
     let kept = Core.persisted([sending, settled] + newer)
