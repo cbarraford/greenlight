@@ -633,10 +633,9 @@ def test_undo_of_auto_answered_hold_is_the_users_again(pending_repair, monkeypat
         card = ws_state.load(row["card"])
         del card["rereview_hold"]["auto_id"]
         ws_state.save(card)
-    else:
-        assert row["next"]["owner"] != "me"
-        greenlight.close_stale([row])
-        assert undo["key"] in greenlight.pinged() and decisions.is_open(decisions.load()[-1])
+    assert row["next"]["owner"] != "me"
+    greenlight.close_stale([row])
+    assert undo["key"] in greenlight.pinged() and decisions.is_open(decisions.load()[-1])
     done, told = _run_answer(monkeypatch, row)
     assert not done and not told
     seen = len(audits)

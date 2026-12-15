@@ -5390,15 +5390,20 @@ def _load_stale_ping_context(open_pings, ws_prefixes):
 
 
 def _holds_undo(row, key):
-    """A diff re-review hold waits on this Undo's question (orchestrate's auto_id): it stays open while the hold does. Reads the
-    card without its lock (close_stale already holds it); fails closed to the question staying open."""
+    """A diff re-review hold waits on this Undo's question (orchestrate's auto_id, found again from its record if a crash lost
+    it): it stays open while the hold does. Reads the card without its lock (close_stale already holds it); fails closed to
+    the question staying open."""
     try:
+        import orchestrate  # noqa: PLC0415
         import ws_state  # noqa: PLC0415
         card = ws_state.load(row["card"]) if row.get("card") and ws_state.path(row["card"]).exists() else {}
+        hold = card.get("rereview_hold") or {}
+        if hold and not hold.get("auto_id"):
+            hold = orchestrate._with_auto_id(hold, ws_state.decision_records())
     except Exception as e:  # noqa: BLE001 - a scan never fails on closing a question
         diag.event("close_stale", op="undo", err=type(e).__name__)
         return True
-    aid = (card.get("rereview_hold") or {}).get("auto_id")
+    aid = hold.get("auto_id")
     return bool(aid) and key == f"@undo:{aid}"
 
 
