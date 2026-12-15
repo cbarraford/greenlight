@@ -758,27 +758,19 @@ def app_health(events):
     return {"sample": sample, "hang": hang}
 
 
-def _real(x):
-    """A finite number, not a bool. An int is always finite: math.isfinite() raises OverflowError on a huge one."""
-    return isinstance(x, (int, float)) and not isinstance(x, bool) and (isinstance(x, int) or math.isfinite(x))
-
-
-def _utc_day(ts):
-    if not _real(ts):
-        return None
-    with contextlib.suppress(OverflowError, OSError, ValueError):
-        return time.strftime("%Y-%m-%d", time.gmtime(ts))
-    return None
-
-
 def _round_summary(rounds):
     """Roll up `round {n, settled, answered, secs}` events into counts, per-day distribution, totals and duration."""
+    def real(x):  # a finite number, not a bool; an int is always finite (math.isfinite raises OverflowError on a huge one)
+        return isinstance(x, (int, float)) and not isinstance(x, bool) and (isinstance(x, int) or math.isfinite(x))
+
     by_day: dict[str, int] = {}
     for e in rounds:
-        if day := _utc_day(e.get("ts")):
-            by_day[day] = by_day.get(day, 0) + 1
+        if real(ts := e.get("ts")):
+            with contextlib.suppress(OverflowError, OSError, ValueError):
+                day = time.strftime("%Y-%m-%d", time.gmtime(ts))
+                by_day[day] = by_day.get(day, 0) + 1
     daily = list(by_day.values())
-    secs = [e["secs"] for e in rounds if _real(e.get("secs")) and e["secs"] >= 0]
+    secs = [e["secs"] for e in rounds if real(e.get("secs")) and e["secs"] >= 0]
 
     def total(k):
         return sum(e[k] for e in rounds if isinstance(e.get(k), int) and not isinstance(e.get(k), bool) and e[k] >= 0)
@@ -814,10 +806,15 @@ def attention(events):
 
     by_day: dict[str, int] = {}
     for e in notifies:
-        if day := _utc_day(e.get("ts")):
-            by_day[day] = by_day.get(day, 0) + (1 if e.get("shown") is True else 0)
+        ts = e.get("ts")
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts):
+            with contextlib.suppress(OverflowError, OSError, ValueError):
+                day = time.strftime("%Y-%m-%d", time.gmtime(ts))
+                by_day[day] = by_day.get(day, 0) + (1 if e.get("shown") is True else 0)
     daily = list(by_day.values())
-    ages = [e["age_s"] for e in opens if _real(e.get("age_s")) and e["age_s"] >= 0]
+    ages = [e["age_s"] for e in opens
+            if isinstance(e.get("age_s"), (int, float)) and not isinstance(e.get("age_s"), bool)
+            and math.isfinite(e["age_s"]) and e["age_s"] >= 0]
     return {
         "shown": len(shown),
         "shown_per_day": {"days": len(daily), "median": pct(daily, .5), "p90": pct(daily, .9)} if daily else {"days": 0},

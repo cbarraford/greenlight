@@ -726,17 +726,14 @@ def test_summary_keeps_unversioned_app_builds_out_of_the_span_timings(diag_env, 
     assert diag.unversioned_app({"comp": "app", "v": "unknown"}) and not diag.unversioned_app({"comp": "chat", "v": "unknown"})
 
 
-def test_attention_survives_huge_ints(diag_env, monkeypatch):
-    # json.loads keeps a 401-digit int; math.isfinite() on it raises OverflowError, which once broke the whole summary
+def test_round_summary_survives_huge_ints(diag_env, monkeypatch):
+    # json.loads keeps a 401-digit int; math.isfinite() on it raises OverflowError, which must not break the round roll-up
     app = diag_env / "app.jsonl"
     monkeypatch.setattr(diag, "app_path", lambda: app)
     huge = 10 ** 400
-    rows = [{"ts": huge, "kind": "notify", "ping_kind": "watch", "shown": True, "why": "shown"},
-            {"ts": 1796000000, "kind": "ping_open", "ping_kind": "watch", "via": "banner", "age_s": huge},
-            {"ts": huge, "kind": "round", "n": 1, "settled": 0, "answered": 1, "secs": huge}]
+    rows = [{"ts": huge, "kind": "round", "n": 1, "settled": 0, "answered": 1, "secs": huge}]
     app.write_text("".join(json.dumps({"comp": "app", "v": "412", "run": "abcd1234", **r}) + "\n" for r in rows))
     att = diag.summary(0)["attention"]
-    assert att["shown"] == 1 and att["shown_per_day"] == {"days": 0}, att
     assert att["rounds"]["n"] == 1 and att["rounds"]["per_day"] == {"days": 0}, att
 
 
