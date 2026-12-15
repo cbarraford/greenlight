@@ -2195,7 +2195,8 @@ def verify_away_settings(ui: uitest.UITestSession, shot_dir: Path) -> None:
             time.sleep(0.1)
 
     assert ui.action("openSettings", tab="Autonomy")["ok"]
-    st = fit("Autonomy with away hours", lambda s: s["tab"] == "Autonomy" and s["awayEnabled"] is True and s["switches"] >= 7)
+    tall = ui.state()["windows"]["settings"]["height"] + 300  # the host's report loaded above it: Agent stuck, the form's last row, is below the fold at its top
+    st = fit("Autonomy with away hours", lambda s: s["tab"] == "Autonomy" and s["awayEnabled"] is True and s["switches"] >= 7 and s["formHeight"] > tall)
     assert "agent-stuck" not in st["awayKinds"], st
     assert ui.action("scroll", window="settings", height=1200)["ok"]
     shot = shot_dir / "settings-away-hours.png"
