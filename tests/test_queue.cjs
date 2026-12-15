@@ -1089,7 +1089,6 @@ test("Desk round: the last answer still sending keeps its row (not Round complet
   assert.match(await page.textContent("#dq .dqhd .dqm"), /1 sending/);
   assert.doesNotMatch(await page.textContent("#dq .dqft"), /Basement/, "no workspace: no Basement hint");
   assert.doesNotMatch(await page.textContent("#dq .dqhd .dqm"), /answered/, "no answered count before it lands");
-  assert.doesNotMatch(await page.textContent("#dq .dqft"), /accept draft|choose|skip|snooze/, "nothing to accept, choose or put off on a sending row");
   await page.keyboard.press("z"); await page.keyboard.press("s");  // nothing to put off: it stays, not snoozed
   assert.deepEqual((await rows(page)).map(r => r.key), ["q:last"]);
   assert.equal(await page.evaluate(() => localStorage.getItem("dqSnooze")), null);

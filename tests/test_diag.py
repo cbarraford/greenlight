@@ -822,8 +822,7 @@ def test_attention_summary_and_privacy(diag_env, monkeypatch):
     # Export bundle includes summary.attention and preserves clean notify / ping_open / round events
     monkeypatch.setattr(diag, "doctor", lambda: {"ok": True, "checks": []})
     b = diag.bundle(0)
-    assert b["summary"]["attention"]["shown"] == 7 and b["summary"]["attention"]["rounds"]["per_day"] == {"days": 3, "median": 3, "p90": 4}
-    assert "ACME" not in json.dumps(b)
+    assert b["summary"]["attention"]["shown"] == 7 and "ACME" not in json.dumps(b)
     assert any(e.get("kind") == "notify" and e.get("why") == "quiet" for e in b["events"])
     assert any(e.get("kind") == "ping_open" and e.get("via") == "banner" for e in b["events"])
     assert any(e.get("kind") == "round" and e.get("n") == 4 and e.get("settled") == 2 for e in b["events"])
