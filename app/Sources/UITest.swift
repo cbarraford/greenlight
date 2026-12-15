@@ -1331,6 +1331,7 @@ extension UITestServer {
     /// controls come and go: InboxOverlay~-1 the inbox footer's Clear all, ~-2 the last Answered row's Ask again.
     static func viewFrame(_ win: NSWindow, _ spec: String) -> NSRect? {
         let byPlace = spec.contains("~"), parts = spec.split(separator: byPlace ? "~" : "#"), name = String(parts.first ?? "")
+        if name == "SettingsSwitch" { return settingsSwitch(win, parts.count == 2 ? Int(parts[1]) : nil) }
         let match: NSView?
         if name == "SettingsForm" || name == "SettingsSidebar", let root = win.contentView {
             let panes = settingsScrolls(root)
@@ -1347,6 +1348,22 @@ extension UITestServer {
         }
         let i = n < 0 ? keys.count + n : n
         return keys.indices.contains(i) ? keys[i].convert(keys[i].bounds, to: nil) : nil
+    }
+
+    /// "SettingsSwitch~n": the n-th switch in the Settings form in reading order (negative from the end), scrolled into view
+    /// first. Switches aren't key views (SettingsForm~n) unless keyboard navigation is on.
+    private static func settingsSwitch(_ win: NSWindow, _ n: Int?) -> NSRect? {
+        func switches(_ v: NSView) -> [NSView] { (v is NSSwitch && !v.isHiddenOrHasHiddenAncestor ? [v] : []) + v.subviews.flatMap(switches) }
+        guard let n, let root = win.contentView, let form = settingsScrolls(root).dropFirst().last?.documentView else { return nil }
+        let all = switches(form).sorted {
+            let a = $0.convert($0.bounds, to: nil), b = $1.convert($1.bounds, to: nil)
+            return abs(a.midY - b.midY) > 2 ? a.midY > b.midY : a.minX < b.minX
+        }
+        let i = n < 0 ? all.count + n : n
+        guard all.indices.contains(i) else { return nil }
+        all[i].scrollToVisible(all[i].bounds)
+        win.contentView?.layoutSubtreeIfNeeded()
+        return all[i].convert(all[i].bounds, to: nil)
     }
 
     /// The first view in a window whose class name contains `name`, breadth first from the frame view.

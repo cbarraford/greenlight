@@ -2190,9 +2190,9 @@ def verify_away_settings(ui: uitest.UITestSession, shot_dir: Path) -> None:
     shot = shot_dir / "settings-away-hours.png"
     assert ui.screenshot(shot, window="settings")["ok"]
     assert_png(shot)
-    press(ui, "click:SettingsForm~-1@settings")
+    press(ui, "click:SettingsSwitch~-1@settings")  # the last switch: Agent stuck
     fit("Agent stuck always interrupts", lambda s: "agent-stuck" in s["awayKinds"])
-    press(ui, "click:SettingsForm~-1@settings")
+    press(ui, "click:SettingsSwitch~-1@settings")
     fit("Agent stuck back off", lambda s: "agent-stuck" not in s["awayKinds"])
     assert ui.action("closeSettings")["ok"]
     print("ok  Settings › Autonomy › Away hours: a real click on an always-interrupt switch saves it, and again clears it")
