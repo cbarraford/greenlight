@@ -427,7 +427,7 @@ def _say_back(rec, row, act, why, fresh=False):
     import greenlight  # noqa: PLC0415
     if fresh:
         return greenlight.ping(f"{row['name']}: couldn't do “{act['label']}”: {why}. {row['next'].get('action') or ''}".strip(), rec.get("key"), [row["id"]],
-                               rec.get("kind"), ask=True, never_auto=True)
+                               rec.get("kind"), ask=True)
     return greenlight.ping(f"{row['name']}: couldn't do “{act['label']}”: {why}.\n\n{rec['question']}", rec.get("key"), [row["id"]], rec.get("kind"),
                            ask=True, reuse=rec)
 
