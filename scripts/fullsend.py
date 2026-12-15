@@ -385,7 +385,7 @@ def hold_key(row, head, status):
     return f"@stuck:{row.get('card')}:publish@{head}:{(row.get('mr') or {}).get('sha')}:{status}"
 
 
-def push_approval(row, sha, statuses=("diverged",)):
+def push_approval(row, sha):
     """Your yes to pushing this commit over this PR head, given during this hand-off, or None: "Push it" for exactly that commit, or
     an answer that sends an agent to finish the branch and push it, for that commit and what it adds on top. Your newest answer
     decides: a question still open takes nothing back, since the push you approved may be running behind it."""
@@ -395,11 +395,10 @@ def push_approval(row, sha, statuses=("diverged",)):
     m, mr = entry(row), row.get("mr") or {}
     if not m or not sha or not mr.get("sha"):
         return None
-    # statuses: the questions whose yes counts (a rewritten branch's; commits made here only where asked for, never a force push)
-    asked = re.compile(re.escape(hold_key(row, "", "diverged")).replace("publish@:", "publish@([0-9a-f]+):", 1)
-                       .replace(":diverged", f":(?:{'|'.join(statuses)})(?::\\d+)?$"))
+    # exactly a rewritten branch's question for some head over this PR head, or a later attempt's (":1"): nothing else
+    asked = re.compile(re.escape(hold_key(row, "HEAD", "diverged")).replace("HEAD", "([0-9a-f]+)", 1) + r"(?::\d+)?")
     hit = next(((d, k) for d in reversed(decisions.load()) if d.get("answer") is not None and d.get("did") != "undone"
-                and (k := asked.match(str(d.get("key") or "")))), None)
+                and (k := asked.fullmatch(str(d.get("key") or "")))), None)
     if not hit:
         return None
     rec, head = hit[0], hit[1][1]
@@ -481,9 +480,8 @@ def hold_question(row, status, head, tried=0, blocked="", waiting=False):
         mine = git("log", "--format=%s", f"{sha}..{head}")
         parts = [f"{name}: push the commits made here to {ref}?",
                  f"{ref} doesn't have them yet:{_listed(mine)}",
-                 "Why you: " + (blocked or (WAITING if waiting and not tried else "Full send's push of them didn't land."))
-                 + ("" if blocked else f" “{PUSH_IT}” has Greenlight send an agent to run the checks and the audit on {head[:8]}, then push it.")]
-        options = f"I'll push them myself | {LEAVE_IT}" if blocked else f"{PUSH_IT} | {LEAVE_IT}"
+                 "Why you: " + (blocked or (WAITING if waiting and not tried else "Full send's push of them didn't land."))]
+        options = f"I'll push them myself | {LEAVE_IT}"
     elif status == "dirty":
         files = [x[3:] for x in git("status", "--porcelain")]
         parts = [f"{name}: commit or undo the changes left in its worktree?",
