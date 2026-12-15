@@ -2650,6 +2650,17 @@ def paused_on_mr(text):
     return (m := PAUSE_ON_MR_RE.search(text or "")) and int(m[1]) or None
 
 
+def without_pause(text):
+    """The goal with its "pause until !12 merges" instruction cut out, to re-read once !12 is merged or closed: the
+    satisfied pause must not leave a hold or a park behind (#685). Only the pause itself goes (from its verb to the end of
+    the merge word): a hold before it ("hold the merge and pause until …") or after it (", don't merge before QA") stays.
+    A match with a hold word inside it is kept whole: what it holds is not the pause's to drop."""
+    if not (m := PAUSE_ON_MR_RE.search(text or "")) or HOLD_RE.search(m[0]):
+        return text
+    rest = re.sub(r"^\w*\.?", "", text[m.end():])  # the end of the merge word ("merg|es") and the sentence's stop
+    return re.sub(r"[ \t]{2,}", " ", f"{text[:m.start()]} {rest}").strip()
+
+
 def mr_pause(ws, mr, text):
     """(n, state) when the goal pauses the work until MR n merges; state is opened/merged/closed, or None when the forge
     can't say. None when a "(parked)" (a park by hand wins) or the workspace's own MR is merged or closed.
@@ -2665,6 +2676,8 @@ def intents(ws, mr=None):
     if "_intents" in ws:
         return ws["_intents"]
     text = said(ws, mr or {})
+    if (pause := mr_pause(ws, mr, text)) and pause[1] in ("merged", "closed"):
+        text = without_pause(text)  # its MR is in (or gone): read what the rest of the goal asks, not the spent pause (#685)
     out = {"is_held": bool(HOLD_RE.search(text)), "stay_draft": bool(KEEP_DRAFT_RE.search(text)),
            "is_parked": bool(PARKED_RE.search(text)), "revisit_date": (m := REVISIT_RE.search(text)) and m[1]}
     decide_mod = _mod("decide")
@@ -2709,7 +2722,7 @@ def intents(ws, mr=None):
         resumes_work = prior.get("resumes_work", resumes_work)
     if resumes_work and not PARKED_RE.search(text) and not re.search(r"\bindefinitely\b|until (?:I|you) unpark", text, re.I):
         out["is_parked"] = False  # a dated work pause ends on its date; a dated status check does not unpark work
-    if pause := mr_pause(ws, mr, text):
+    if pause:
         out["paused_on"] = pause
         if pause[1] in ("merged", "closed"):
             out["is_parked"] = False  # the MR it waited on is in (or gone): back to work, whatever the model read as a park

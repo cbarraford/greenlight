@@ -1735,6 +1735,39 @@ for st, parked in (("opened", True), (None, True), ("merged", False), ("closed",
         assert greenlight.intents(w, mr())["is_parked"] == parked, (st, goal)
         assert (greenlight.evaluate(w, mr(), None)["step"] == "parked") == parked, (st, goal)
     greenlight.decide.configured, greenlight.decide.batch = real_configured, real_batch
+# a satisfied pause leaves no hold behind (#685): the goal is re-read without the pause, a hold the rest asks for stays
+assert greenlight.without_pause("Fix the widget. Pause until !12 merges.") == "Fix the widget."
+assert greenlight.without_pause("Hold the merge and pause until !12 is merged, then don't merge before QA") == "Hold the merge and , then don't merge before QA"
+assert greenlight.without_pause("don't work on this until https://github.com/o/r/pull/77 is merged. Ship it") == "Ship it"
+assert greenlight.without_pause("Fix the widget") == "Fix the widget"
+greenlight.decide.configured = lambda: "anthropic"
+asks = []
+# the model reads the pause sentence (and only it) as a hold, the way System One did on 12-15
+greenlight.decide.batch = lambda text, asked: asks.append(text) or {
+    k: {"provider": "anthropic", "prob": 0.9 if k.startswith("is_held") and "until !12" in text else 0.05} for k in asked}
+for st, held in (("opened", True), (None, True), ("merged", False), ("closed", False)):
+    greenlight.mr_state = lambda forge, proj, n, st=st: {"state": st} if st else None
+    w = ws("Fix the widget. Pause until !12 merges.")
+    got = greenlight.intents(w, mr())
+    assert got["is_held"] == held and not got["is_parked"] and got["paused_on"] == (12, st), (st, got)
+    assert (greenlight.evaluate(ws("Fix the widget. Pause until !12 merges."), mr(), None)["step"] == "parked") == held, st
+    if not held:
+        assert asks[-1] == "Fix the widget.", asks[-1]  # the model was asked about the rest of the goal only
+        for goal in ("Fix the widget. Paused until !12 merges", "Fix the widget; parked until !12 lands",
+                     "Fix the widget. Don't work on this until !12 is merged."):  # the words people write
+            assert not (i := greenlight.intents(ws(goal), mr()))["is_held"] and not i["is_parked"], (st, goal)
+    # a hold the rest of the goal asks for outlives the pause, from the patterns and from the model
+    assert greenlight.intents(ws("Fix the widget, but hold the merge. Pause until !12 merges."), mr())["is_held"], st
+    greenlight.decide.batch = lambda text, asked: {k: {"provider": "anthropic", "prob": 0.9 if k.startswith("is_held") and "QA" in text else 0.05} for k in asked}
+    assert greenlight.intents(ws("Fix the widget, wait for QA's sign-off first. Pause until !12 merges."), mr())["is_held"], st
+    greenlight.decide.batch = lambda text, asked: asks.append(text) or {
+        k: {"provider": "anthropic", "prob": 0.9 if k.startswith("is_held") and "until !12" in text else 0.05} for k in asked}
+greenlight.decide.configured = lambda: "local"  # patterns alone: the same
+for st in ("merged", "closed"):
+    greenlight.mr_state = lambda forge, proj, n, st=st: {"state": st}
+    assert not greenlight.intents(ws("Fix the widget. Pause until !12 merges."), mr())["is_held"], st
+    assert greenlight.intents(ws("Fix the widget, but hold the merge. Pause until !12 merges."), mr())["is_held"], st
+greenlight.mr_state, greenlight.decide.configured, greenlight.decide.batch = real_mr_state, real_configured, real_batch
 # a model-only hold or park must survive a second, separate ask: one flaky cached "yes" held #622 for a day
 greenlight.decide.configured = lambda: "anthropic"
 for k in ("is_held", "is_parked"):
