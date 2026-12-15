@@ -601,7 +601,7 @@ final class Core: ObservableObject {
     private var heldBanners: [HeldBanner] = []
     /// An answer on its way (#643): the question's held banner, if away hours held it, and how a resolve or a newer ping closed it
     /// meanwhile. A delivery that fails (answerBack) reopens it, held with that banner, or leaves it closed; one that lands settles it.
-    private var answersSending: [UUID: (banner: HeldBanner?, closed: String?, at: Date)] = [:]
+    private var answersSending: [UUID: (banner: HeldBanner?, closed: String?, at: Int)] = [:], answerSeq = 0  // at: answerSeq, not a clock
     private func settleAnswer(_ id: UUID) { answersSending.removeValue(forKey: id) }
     /// Delivered (decisions.py's tick, or the turn that carried it finished): it stays answered, and a failure can't reopen it any more.
     func answerLanded(_ q: Question, _ text: String, _ state: String) { settleAnswer(q.id); onAnswer(q, text, state, nil) }
@@ -1034,7 +1034,8 @@ final class Core: ObservableObject {
         activeBannerIDs.remove(bannerKey(for: q))
         if replyingTo == q.id { replyingTo = nil; replyText = "" }
         if q.answer == nil && (doSend || text != "(dismissed)") {  // a ✕ never sends, so never comes back
-            answersSending[q.id] = (heldBanners.first { $0.questionID == q.id }, nil, Date())
+            answerSeq += 1
+            answersSending[q.id] = (heldBanners.first { $0.questionID == q.id }, nil, answerSeq)
             if answersSending.count > 20,  // a lost turn's or a queued one Clear kept: the oldest goes, never this one
                let oldest = answersSending.filter({ $0.key != q.id }).min(by: { $0.value.at < $1.value.at })?.key { settleAnswer(oldest) }
         }
@@ -1534,7 +1535,7 @@ final class Core: ObservableObject {
         if let a = run?.answering { settleAnswer(a.q.id) }  // its turn is dropped: no answerBack will come for it
         if let r = run { r.files = []; keepDone(r.told + doneSince); r.told = []; stop(); run = nil }  // discard late events from the cleared conversation; the new one hears its buttons
         ud.removeObject(forKey: pendingKey); ud.removeObject(forKey: lostKey)
-        if !keepQueue { queue = [] }
+        if !keepQueue { for m in queue { if let a = m.answering { settleAnswer(a.q.id) } }; queue = [] }  // dropped unsent: no answerBack either
         refused = []  // about the old conversation's files
         if clearAttached {
             let old = attached
