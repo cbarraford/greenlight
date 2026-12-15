@@ -3978,4 +3978,12 @@ func runAwaySendingReconcileTests(check: (String, Bool) -> Void) {
     let done = b.questions.first { $0.id == fresh.id }
     check("away sending: answerBack and answerLanded clear the saved mark",
           failed?.answer == nil && failed?.sendingSince == nil && done?.answer == "Leave it" && done?.sendingSince == nil)
+
+    // questions.json keeps an answer still sending however many newer answers there are (the newest 20 others only)
+    var sending = Question(text: "sending?", options: [], ping: true, ts: at(1)); sending.answer = "a"; sending.sendingSince = at(1)
+    var settled = Question(text: "settled?", options: [], ping: true, ts: at(1)); settled.answer = "a"
+    let newer = (0..<25).map { n -> Question in var q = Question(text: "n\(n)?", options: [], ping: true, ts: at(2)); q.answer = "a"; return q }
+    let kept = Core.persisted([sending, settled] + newer)
+    check("away sending: questions.json keeps an answer still sending past the 20 newest answers",
+          kept.count == 21 && kept.contains { $0.id == sending.id } && !kept.contains { $0.id == settled.id })
 }

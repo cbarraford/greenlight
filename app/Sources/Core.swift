@@ -121,8 +121,13 @@ final class Core: ObservableObject {
         transcriptSaveWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
+    /// What questions.json keeps: every open question and every answer still sending (#643: a relaunch reconciles it), plus the 20 newest other answers.
+    static func persisted(_ qs: [Question]) -> [Question] {
+        let kept = { (q: Question) in q.answer == nil || q.sendingSince != nil }
+        return (qs.filter(kept) + qs.filter { !kept($0) }.suffix(20)).sorted { $0.ts < $1.ts }
+    }
     private func saveQuestions() {
-        let keep = (questions.filter { $0.answer == nil } + questions.filter { $0.answer != nil }.suffix(20)).sorted { $0.ts < $1.ts }
+        let keep = Self.persisted(questions)
         let url = questionsURL
         if unittest {
             try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
@@ -133,7 +138,7 @@ final class Core: ObservableObject {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.questionsSaveWork = nil
-            let latest = (self.questions.filter { $0.answer == nil } + self.questions.filter { $0.answer != nil }.suffix(20)).sorted { $0.ts < $1.ts }
+            let latest = Self.persisted(self.questions)
             self.persistQ.async {
                 try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
                 try? JSONEncoder().encode(latest).write(to: url, options: .atomic)
@@ -151,7 +156,7 @@ final class Core: ObservableObject {
         }
         if let w = questionsSaveWork {
             w.cancel(); questionsSaveWork = nil
-            let latest = (questions.filter { $0.answer == nil } + questions.filter { $0.answer != nil }.suffix(20)).sorted { $0.ts < $1.ts }
+            let latest = Self.persisted(questions)
             try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
             try? JSONEncoder().encode(latest).write(to: questionsURL, options: .atomic)
         }
