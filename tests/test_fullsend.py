@@ -3989,3 +3989,116 @@ def test_a_members_lost_step_question_is_not_asked_again(gl_home: Path, tmp_path
     assert "don't ask it again: do only your own brief's part and end your turn" in member
     assert "Still ask it when the lifecycle says to ask me" in member  # the lifecycle's own escalations survive
     assert member.index("don't ask it again") > member.index(again)  # the exception follows the replay
+
+
+CODEX_PUSH = ["• Rebased onto main.", "", "  Should I push?", ""]
+CODEX_BOXES = {"empty": ["› "], "placeholder": ["› Ask Codex to do anything", "", "  ? for shortcuts                       100% context left"],
+               "footer": ["› ", "", "  ? for shortcuts                       100% context left"]}
+CODEX_RUN = ["  Would you like to run the following command?", "", "  $ git push --force-with-lease", "",
+             "› 1. Yes, proceed (y)", "  2. No, and tell Codex what to do differently (esc)", "", "  Press enter to confirm or esc to cancel"]
+
+
+def _native(r, monkeypatch):
+    """Scan `r` as _scanner does, but its Codex pane is read for real (ade_common's own reader, no model, no reader
+    replaced): the row comes as the ADE reports a native Codex pane, "waiting" with no transcript (no said, no last,
+    no prompt), so only its screen says what it asked."""
+    tail: list[str] = []
+    terms = {r["id"]: [{"tabId": "basement", "leafId": "%9", "handle": "%9"}]}
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: {"terminal": {"tail": tail}} if a[:2] == ("terminal", "read") else {"worktrees": []})
+    monkeypatch.setattr(orchestrate, "live_worktree", lambda row, *a: {"comment": row["comment"], "branch": row["branch"], "agents": []})
+    monkeypatch.setattr(orchestrate, "current_mr_state", orchestrate.scanned_mr_state)
+
+    def scan(rows=CODEX_PUSH + CODEX_BOXES["empty"], created=1_700_000_000_000, agent="codex"):
+        tail[:] = rows
+        r["next"] = {"step": "ci_green", "owner": "agent", "action": "Fix CI", "cmd": None}
+        r["agent"] = {"state": "waiting", "type": agent, "pane_key": "basement:%9", "created": created, "last": ""}
+        row = {k: v for k, v in r.items() if k != "card"}
+        greenlight.agent_overlay(row, terms)
+        r.clear()
+        r.update(orchestrate.keyed([row], migrate=False)[0])
+        greenlight.asking_holds([r])
+        (greenlight.STATE / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": [r]}))
+        return r
+    return scan
+
+
+def _tick(r):
+    """A tick's two phases over one scan: the plan acts, then the "needs you" pings go out."""
+    _plan_act(r)
+    orchestrate.phase_me([r], {})
+
+
+@pytest.mark.parametrize("box", list(CODEX_BOXES))
+@pytest.mark.parametrize("park", [False, True])
+def test_a_native_codex_push_reply_asks_once_and_push_it_launches_once(rewritten, monkeypatch, box, park):
+    """Issue 665 (verify of 6838a517): a native Codex pane that ended its turn on "Should I push?" over an empty box (its
+    placeholder, its hint row) has no transcript, so the ADE calls it waiting with nothing said. Its reply is read off the
+    screen: one question goes out, the publish question (yours alone on a parked row), no agent-waiting ping beside it, and
+    "Push it" on it launches the push once over repeat ticks, which its real gate takes."""
+    import audit
+    r, git, _ = rewritten
+    scan = _native(r, monkeypatch)
+    head, target = git("rev-parse", "HEAD"), git("rev-parse", "origin/main")
+    _record_launches(monkeypatch)
+    if park:
+        _park(r)
+    for _ in range(2):
+        scan(CODEX_PUSH + CODEX_BOXES[box])
+        assert r["next"]["owner"] == "me" and r["agent"]["asking"]["kind"] == "reply" and orchestrate._waits_on_push(r)
+        _tick(r)
+        publish = [d for d in decisions.load() if decisions.is_open(d)]
+        assert [d["key"] for d in publish] == [*(["@stuck:ws-7:fork"] if park else []), fullsend.hold_key(r, head, "diverged")]
+        assert not publish[-1].get("auto") is park and not _publishes(r) and not audit._recorded_push_allowed(r, head, target)
+    _reply("Push it")
+    for _ in range(2):
+        scan(CODEX_PUSH + CODEX_BOXES[box])
+        assert r["next"]["owner"] == "agent" or _publishes(r)  # handed back to its step; then its launched push settles
+        _tick(r)
+        assert not _open(r["id"])
+    assert _publishes(r) == [f"publish@{head}:{r['mr']['sha']}:{target}"]
+    assert audit._recorded_push_allowed(r, head, target)
+
+
+def test_a_native_codex_prompt_keeps_its_ping(rewritten, monkeypatch):
+    """The control: a live permission on the same pane is yours to answer there; its ping goes out beside the publish
+    question, and your "Push it" never answers it for you."""
+    r, git, _ = rewritten
+    scan = _native(r, monkeypatch)
+    _record_launches(monkeypatch)
+    scan(CODEX_RUN)
+    assert r["agent"]["asking"]["kind"] == "command" and not r["agent"].get("said") and not orchestrate._waits_on_push(r)
+    _tick(r)
+    assert [d["kind"] for d in _open(r["id"])] == ["agent-waiting"]
+    _reply("Push it")
+    scan(CODEX_RUN)
+    assert r["next"]["owner"] == "me" and not _publishes(r)
+
+
+def test_an_older_sessions_push_question_never_hides_a_new_one(rewritten, monkeypatch):
+    """A Claude session asked to push and its pane ended; a new Codex session at the same head asks something else. Its own
+    question gets its ping, also once you answered "Leave it" on the publish question and ticked again: the saved push
+    question belongs to the session that asked it, not to whoever waits now."""
+    r, git, _ = rewritten
+    scan = _native(r, monkeypatch)
+    _record_launches(monkeypatch)
+    old = int(time.time() - 60) * 1000
+    greenlight.remember_ask(r["id"], "Should I push?", old)
+    scan(created=old, agent="claude")  # its screen isn't read as a reply: the question it saved is what it waits on
+    assert orchestrate._waits_on_push(r)
+    _tick(r)
+    assert len(_asks()) == 1 and not _open(r["id"])  # the publish question for the first session's push ask, no other ping
+    other = ["• Kept the retries as they were.", "", "  Should I keep the current retry limit?", "", "› "]
+    unread = ["• Ran pytest -q", "  └ 12 passed", "", "› "]  # nothing on its screen says what it waits on
+    for rows in (other, unread):
+        greenlight.resolve(r["id"], "test")
+        for f in (greenlight.STATE / "me-pings").glob("*"):
+            f.unlink()
+        scan(rows, created=old + 30_000)
+        assert r["next"]["owner"] == "me" and not orchestrate._waits_on_push(r)
+        _tick(r)
+        assert [d["kind"] for d in _open(r["id"])] == ["agent-waiting"]
+    _reply("Leave it")
+    for _ in range(2):
+        scan(other, created=old + 30_000)
+        _tick(r)
+        assert r["next"]["owner"] == "me" and [d["kind"] for d in _open(r["id"])] == ["agent-waiting"] and not _publishes(r)

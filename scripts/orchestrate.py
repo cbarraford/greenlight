@@ -3319,8 +3319,17 @@ def _waits_on_push(r):
         return False
     ag = r["agent"]
     said = "" if _live_prompt(r) and ag.get("asking") else (ag.get("said") or ag.get("last") or "")
-    q = _flat(greenlight.prompt_text(ag) or greenlight.ask_para(said) or (greenlight.asked().get(r.get("id")) or {}).get("q")).lstrip("…")
+    q = _flat(greenlight.prompt_text(ag) or greenlight.ask_para(said) or _own_saved_ask(r)).lstrip("…")
     return bool(q) and greenlight.push_only(q, _flat(said))
+
+
+def _own_saved_ask(r):
+    """The saved question, only when this agent's session asked it: a later session (a replacement) or another one beside
+    it may be waiting on something else entirely, which keeps its own ping."""
+    rec, created = greenlight.asked().get(r.get("id")) or {}, (r.get("agent") or {}).get("created")
+    if not rec or greenlight._later(rec, created) or rec.get("by") not in (None, created):
+        return ""
+    return rec.get("q") or ""
 
 
 def _close_waiting_ping(r):
