@@ -3612,9 +3612,13 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     if let rq = c.waiting.first(where: { $0.key == "ws-retry" }) {
         c.answer(rq, "ok", send: false); c.answerBack(rq, "ok", "failed", "exit 255")
         if let again = c.questions.first(where: { $0.id == rq.id && $0.answer == nil }) {
+            var states: [String] = []
+            let priorOnAnswer = c.onAnswer
+            c.onAnswer = { _, _, state, _ in states.append(state) }
             c.answer(again, "ok", send: false); c.answerLanded(again, "ok", "done")  // the retry lands (decisions.py tick)
+            c.onAnswer = priorOnAnswer
             let landed = c.questions.first { $0.id == rq.id }
-            retried = landed?.answer == "ok" && landed?.awayHeldAt == nil
+            retried = landed?.answer == "ok" && landed?.awayHeldAt == nil && states == ["done"]
         }
     }
     if let gq = c.waiting.first(where: { $0.key == "ws-gone" }) {
@@ -3625,6 +3629,25 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
         closedStays = after?.answer == "(resolved: merged)" && after?.awayHeldAt == nil && !c.waiting.contains { $0.id == gq.id }
     }
     check("away: a failed answer to a question resolved meanwhile stays closed, with no hold", closedStays)
+    // 21 cleared chat answers that never settle don't crowd out the next answer's record (it would evict itself)
+    let priorSSHCap = sshOverride
+    sshOverride = { _, _, _, _, onExit in onExit(0); return Process() }  // chat.py new
+    for n in 0...20 {
+        var cq = Question(text: "cap chat \(n)?", options: ["a"], ping: false, kind: "chat"); cq.host = host
+        c.questions.append(cq); c.answer(cq, "a", send: false)
+    }
+    c.clear(keepQueue: true)
+    sshOverride = priorSSHCap
+    c.ping(#"{"text": "ws-cap: still tracked?\nOptions: ok | no", "key": "ws-cap", "ping_kind": "agent-stuck"}"#)
+    var capStays = false
+    if let cq = c.waiting.first(where: { $0.key == "ws-cap" }) {
+        c.answer(cq, "ok", send: false)
+        c.ping(#"{"resolve": "ws-cap", "why": "merged"}"#)
+        c.answerBack(cq, "ok", "failed", "exit 255")
+        capStays = c.questions.first { $0.id == cq.id }?.answer == "(resolved: merged)" && !c.waiting.contains { $0.key == "ws-cap" }
+    }
+    check("away: with 21 cleared answers recorded, a new answer is still tracked (resolved mid-send stays closed)", capStays)
+    c.questions.removeAll { $0.text.hasPrefix("cap chat ") }
     // Not only held ones: a Desk ping superseded while its answer is sending, then resolved in its successor's name, stays superseded
     c.ping(#"{"text": "ws-desk: old ask?\nOptions: ok | no", "key": "ws-desk", "ping_kind": "goal", "delivery": "desk"}"#)
     var deskStays = false

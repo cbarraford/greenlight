@@ -1035,9 +1035,9 @@ final class Core: ObservableObject {
         if replyingTo == q.id { replyingTo = nil; replyText = "" }
         if q.answer == nil && (doSend || text != "(dismissed)") {  // a ✕ never sends, so never comes back
             answersSending[q.id] = (heldBanners.first { $0.questionID == q.id }, nil, Date())
-            let open = answersSending.filter { $0.value.closed == nil }  // a recorded close outlives the cap: it's what a failure needs
-            if answersSending.count > 20, let oldest = (open.isEmpty ? answersSending : open).min(by: { $0.value.at < $1.value.at })?.key {
-                settleAnswer(oldest)  // a lost turn's, or a reply sent with files (no answerBack)
+            if answersSending.count > 20 {  // a lost or cleared turn's, or a reply sent with files (no answerBack): never this one
+                let others = answersSending.filter { $0.key != q.id }, open = others.filter { $0.value.closed == nil }  // a recorded close goes last
+                if let oldest = (open.isEmpty ? others : open).min(by: { $0.value.at < $1.value.at })?.key { settleAnswer(oldest) }
             }
         }
         // a ping's reply (or its follow-up Options reply) goes to the Chief on the host that asked: its decisions.jsonl holds the question and its board the workspace

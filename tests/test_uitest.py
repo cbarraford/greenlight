@@ -2183,11 +2183,12 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
         st = ui1.action("awayClock", hour=8)
         summary = st["lastBanner"]
         assert st["flushed"] == 2 and summary and summary.get("openQueue") is True and "away-two: stuck again?" in summary["text"], st
-        assert "away-desk" not in summary["text"], "a Desk ping was replayed as a banner"
+        assert "away-three: keep draft?" in summary["text"] and "away-desk" not in summary["text"], ("the round-up's two, not the Desk ping", summary)
         ui1.eval("dashboard", "ui.dq.open && dqClose(true)")
         time.sleep(0.4)  # dqToggle counts presses 300 ms apart as one
         assert ui1.action("bannerClick", info=summary)["ok"]
-        ui1.wait_for("dashboard", "ui.dq.open && ['away-two: stuck again?', 'away-desk: goal?'].every(t => JSON.stringify(dqItems()).includes(t))", timeout=10)
+        ui1.wait_for("dashboard", "ui.dq.open && ['away-two: stuck again?', 'away-three: keep draft?', 'away-desk: goal?']"
+                     ".every(t => JSON.stringify(dqItems()).includes(t))", timeout=10)
         ui1.eval("dashboard", "dqClose(true)")
         print("ok  away hours: two held become one round-up at 08:00; clicking it opens the Decision Queue with them; the Desk one waits there unreplayed")
     finally:
