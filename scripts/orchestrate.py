@@ -103,6 +103,9 @@ FULL_SEND_RULE = ("- Full send is on: Greenlight's model answers routine questio
                   "pushing a commit the gates pass, adding the step's label when its condition holds): finish the step and end your turn. "
                   "Ask only for a product, scope or goal decision, or what the lifecycle says to ask me;")
 
+LOST_STEP_QUESTION = (" Full send is on: if it asks about a step the lifecycle already defines (starting a verifier, the next review round, "
+                      "a push the gates pass, the step's label), don't ask it again: do the step and end your turn.")
+
 
 def _brief_rules(doc, full_send=False):
     """Build default brief rules from the repo's actual lifecycle stages instead of assuming every repo has the same cycle.
@@ -417,11 +420,13 @@ def _lost_question(r, any_state=False):
     any_state: a new worker beside a finished one (a Center launch opens a new tab)."""
     if (not any_state and (r.get("agent") or {}).get("state") not in (None, "", "none")) or not (q := (greenlight.asked().get(r.get("id")) or {}).get("q")):
         return ""
-    if fullsend.is_member(r) and not open_question(r):
+    member = fullsend.is_member(r)
+    if member and not open_question(r):
         return ""  # Full send answered that one: publishing is the authorized move
     greenlight.mark_handed(r.get("id"))  # a session started from now on that ends a turn without asking it answered it
     return ("\n\nThe last agent here stopped to ask the user this, and its session ended before an answer reached it:\n"
-            f"> {q}\nIf the user's answer isn't in this brief, ask it again with the AskUserQuestion tool (agy: ask_question; in plain text, ending your last message on the question, if you have neither) and act on the answer; don't guess.")
+            f"> {q}\nIf the user's answer isn't in this brief, ask it again with the AskUserQuestion tool (agy: ask_question; in plain text, ending your last message on the question, if you have neither) and act on the answer; don't guess."
+            + (LOST_STEP_QUESTION if member else ""))
 
 
 def brief(r, card, handoff=""):
