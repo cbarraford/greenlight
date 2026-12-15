@@ -7169,6 +7169,7 @@ window.mc = {
   update(snap){ receiveBoard(snap) },
   answerState(r){  // Core.answer: an answer's sending/sent/done (no agent work)/failed/stale, for each workspace it's about
     if (!r || typeof r !== "object" || typeof r.id !== "string") return;
+    if (r.state === "failed") delete ui.dq.done["q:" + r.id];  // it waits again: back in the Decision Queue, not only after a reload
     for (const n of arr(r.ws).map(String)) {
       const a = ui.ansd[n], keep = a && a.id === r.id && a.state === "working" && ["sent", "done"].includes(r.state);  // never back from what a frame showed
       ui.ansd[n] = {...(a && a.id === r.id ? a : {at: Date.now(), was: ui.rawPuckMap?.get(n)?.agent?.state}), id: r.id, q: String(r.q || ""), text: String(r.text || ""), options: arr(r.options).map(String),

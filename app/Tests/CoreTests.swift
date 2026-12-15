@@ -3428,8 +3428,17 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
 
     // The window: defaults, end exclusive, wrapping past midnight, off and start == end never hold
     let def = AwayHours.load(from: ud)
-    check("away: defaults are on, 03:00–08:00, CI/forge outage and crashed automation interrupt",
-          def == AwayHours(enabled: true, startMinutes: 180, endMinutes: 480, interruptKinds: ["ci-outage", "forge-outage", "automation-failed"]))
+    check("away: defaults are on, 03:00–08:00, only crashed automation interrupts (no release-branch notion for outages)",
+          def == AwayHours(enabled: true, startMinutes: 180, endMinutes: 480, interruptKinds: ["automation-failed"]))
+    ud.set(["forge-outage", "automation-failed", "ci-outage"], forKey: AwayHours.interruptKey)
+    let legacy = AwayHours.load(from: ud).interruptKinds
+    ud.set(["ci-outage", "forge-outage", "automation-failed", "agent-stuck"], forKey: AwayHours.interruptKey)
+    let custom = AwayHours.load(from: ud).interruptKinds
+    ud.set([String](), forKey: AwayHours.interruptKey)
+    let emptied = AwayHours.load(from: ud).interruptKinds
+    ud.removeObject(forKey: AwayHours.interruptKey)
+    check("away: an earlier build's untouched default reads as the new one; a list you changed (or emptied) is kept",
+          legacy == ["automation-failed"] && custom == ["ci-outage", "forge-outage", "automation-failed", "agent-stuck"] && emptied == [])
     check("away: 03:00 holds, 07:59 holds, 02:59 and 08:00 don't",
           !def.isAway(at: at(2, 59), calendar: cal) && def.isAway(at: at(3), calendar: cal)
           && def.isAway(at: at(7, 59), calendar: cal) && !def.isAway(at: at(8), calendar: cal))
@@ -3440,7 +3449,8 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     let same = AwayHours(enabled: true, startMinutes: 300, endMinutes: 300, interruptKinds: [])
     check("away: turned off, or start == end, never holds", !off.isAway(at: at(4), calendar: cal) && !same.isAway(at: at(5), calendar: cal))
     check("away: an always-interrupt kind bypasses; others hold only inside the window",
-          !def.shouldHold(pingKind: "ci-outage", at: at(4), calendar: cal) && def.shouldHold(pingKind: "review-verdict", at: at(4), calendar: cal)
+          !def.shouldHold(pingKind: "automation-failed", at: at(4), calendar: cal) && def.shouldHold(pingKind: "ci-outage", at: at(4), calendar: cal)
+          && def.shouldHold(pingKind: "forge-outage", at: at(4), calendar: cal) && def.shouldHold(pingKind: "review-verdict", at: at(4), calendar: cal)
           && !def.shouldHold(pingKind: "review-verdict", at: at(9), calendar: cal))
     check("away: minutes wrap into a day; kinds normalize, dedupe and drop free text",
           AwayHours.clampMinutes(-30) == 1410 && AwayHours.clampMinutes(1500) == 60
@@ -3485,9 +3495,13 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     mark = diagCount()
     c.ping(#"{"text": "ws-a: merge held?\nOptions: merge | hold", "key": "ws-a", "ws": ["ws-a"], "ping_kind": "merge-held"}"#)
     check("away: its repeat logs away (not replaced) and stays one question", c.lastBanner == nil && diagNotify(since: mark) == ["away"] && c.waiting.count == 1)
-    c.ping(#"{"text": "CI is down on main?\nOptions: retry | wait", "key": "@ci-outage", "ping_kind": "ci-outage"}"#)
-    check("away: an always-interrupt kind (CI outage) still banners at 04:00",
-          c.lastBanner?["text"] as? String == "CI is down on main?" && c.lastBanner?["pingKind"] as? String == "ci-outage")
+    c.ping(#"{"text": "nightly crashed?\nOptions: retry | wait", "key": "@automation-failed", "ping_kind": "automation-failed"}"#)
+    check("away: an always-interrupt kind (crashed automation) still banners at 04:00",
+          c.lastBanner?["text"] as? String == "nightly crashed?" && c.lastBanner?["pingKind"] as? String == "automation-failed")
+    c.ping(#"{"resolve": "@automation-failed"}"#)
+    c.lastBanner = nil; mark = diagCount()
+    c.ping(#"{"text": "CI is down on fix-auth?\nOptions: retry | wait", "key": "@ci-outage", "ws": ["fix-auth"], "ping_kind": "ci-outage"}"#)
+    check("away: a CI outage is held by default at 04:00 (why: away)", c.lastBanner == nil && diagNotify(since: mark) == ["away"])
     c.ping(#"{"resolve": "@ci-outage"}"#)
     c.lastBanner = nil
     check("away: nothing is presented while still away", c.flushAwayHeld() == 0 && c.lastBanner == nil)
@@ -3559,6 +3573,38 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     check("away: adding agent-stuck to Always interrupt shows the held one at once (still 04:00)", c.lastBanner?["text"] as? String == "ws-f: stuck?")
     c.awayInterruptKinds = AwayHours.defaultInterruptKinds
 
+    // An answer that didn't send (decisions.answer exit 255 → answerBack) keeps its hold: both held questions come back at 08:00;
+    // a retry that lands is never presented
+    clock = at(4); c.lastBanner = nil
+    c.ping(#"{"text": "ws-fail: keep them?\nOptions: Keep them | Drop", "key": "ws-fail", "ping_kind": "agent-stuck"}"#)
+    c.ping(#"{"text": "ws-ctl: control?\nOptions: ok | no", "key": "ws-ctl", "ping_kind": "agent-stuck"}"#)
+    if let fq = c.waiting.first(where: { $0.key == "ws-fail" }) {
+        c.answer(fq, "Keep them", send: false)
+        let mid = c.questions.first { $0.id == fq.id }
+        c.answerBack(fq, "Keep them", "failed", "the server didn't answer (exit 255)")
+        let back = c.questions.first { $0.id == fq.id }
+        check("away: a failed answer reopens the held question with its hold (\(String(describing: back?.awayHeldAt)))",
+              mid?.answer == "Keep them" && back?.answer == nil && back?.awayHeldAt == at(4) && c.lastBanner == nil)
+        if let again = c.questions.first(where: { $0.id == fq.id }) {  // the retry fails too: still held
+            c.answer(again, "Keep them", send: false); c.answerBack(again, "Keep them", "failed", "exit 255")
+        }
+    } else { check("away: the held question to answer was asked", false) }
+    clock = at(8)
+    let both = c.flushAwayHeld()
+    check("away: at 08:00 the twice-failed answer's question and its control come back together in one round-up: \(both)",
+          both == 2 && (c.lastBanner?["text"] as? String)?.contains("ws-fail: keep them?") == true
+          && (c.lastBanner?["text"] as? String)?.contains("ws-ctl: control?") == true)
+    clock = at(4).addingTimeInterval(24 * 3600); c.lastBanner = nil
+    c.ping(#"{"text": "ws-retry: retry lands?\nOptions: ok | no", "key": "ws-retry", "ping_kind": "agent-stuck"}"#)
+    if let zq = c.waiting.first(where: { $0.key == "ws-retry" }) {
+        c.answer(zq, "ok", send: false); c.answerBack(zq, "ok", "failed", "exit 255")
+        if let again = c.questions.first(where: { $0.id == zq.id }) { c.answer(again, "ok", send: false) }  // the retry lands
+    }
+    clock = at(8).addingTimeInterval(24 * 3600)
+    check("away: a retry that lands is never presented when away hours end", c.flushAwayHeld() == 0 && c.lastBanner == nil)
+    for k in ["ws-fail", "ws-ctl", "ws-retry"] { c.ping("{\"resolve\": \"\(k)\"}") }
+    clock = at(4)
+
     // A Mac asleep from before 08:00 into the next window still presents what the last window held
     c.lastBanner = nil
     c.ping(#"{"text": "ws-g: overnight?\nOptions: ok | no", "key": "ws-g", "ping_kind": "goal"}"#)
@@ -3569,8 +3615,8 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     // A held auto-answer notice doesn't come back over a newer banner with its id
     clock = at(4); c.lastBanner = nil
     c.ping(#"{"text": "ws-h: keep draft?\nOptions: keep | ready", "key": "ws-h", "ping_kind": "keep-draft", "auto": {"id": "a1", "choice": "keep"}}"#)
-    c.ping(#"{"text": "ws-h: CI down?\nOptions: retry | wait", "key": "ws-h", "ping_kind": "ci-outage"}"#)
-    check("away: an interrupting banner under the same id drops the held notice", c.lastBanner?["text"] as? String == "ws-h: CI down?")
+    c.ping(#"{"text": "ws-h: nightly crashed?\nOptions: retry | wait", "key": "ws-h", "ping_kind": "automation-failed"}"#)
+    check("away: an interrupting banner under the same id drops the held notice", c.lastBanner?["text"] as? String == "ws-h: nightly crashed?")
     clock = at(8); c.lastBanner = nil
     check("away: so nothing replaces it at 08:00", c.flushAwayHeld() == 0 && c.lastBanner == nil)
 

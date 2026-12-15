@@ -180,7 +180,9 @@ extension SettingsView {
         let startStops = AwayHours.timeStops.contains(c.awayStartMinutes) ? AwayHours.timeStops : (AwayHours.timeStops + [c.awayStartMinutes]).sorted()
         let endStops = AwayHours.timeStops.contains(c.awayEndMinutes) ? AwayHours.timeStops : (AwayHours.timeStops + [c.awayEndMinutes]).sorted()
         let sameTimes = c.awayStartMinutes == c.awayEndMinutes
-        let hoursHint = sameTimes
+        let hoursHint = !c.awayHoursEnabled
+            ? "Off — banners show as they arrive, and anything held is shown now."
+            : sameTimes
             ? "Start and end match — no banners are held."
             : "Local time on this Mac. Held questions wait in the Decision Queue until \(AwayHours.formatMinutes(c.awayEndMinutes))."
         box("Away hours", aside: "App only: banners are held during these hours while the backend keeps working overnight. Held questions appear when away hours end.") {
@@ -189,11 +191,11 @@ extension SettingsView {
                 row("Hours", hoursHint) {
                     Picker("Away hours start", selection: $c.awayStartMinutes) {
                         ForEach(startStops, id: \.self) { Text(AwayHours.formatMinutes($0)).tag($0) }
-                    }.labelsHidden().fixedSize().accessibilityLabel("Away hours start")
+                    }.labelsHidden().fixedSize()  // the hidden title is its one accessibility name (#643: a second label read it twice)
                     Text("to").font(ds(DS.TypeRole.label)).foregroundColor(sub)
                     Picker("Away hours end", selection: $c.awayEndMinutes) {
                         ForEach(endStops, id: \.self) { Text(AwayHours.formatMinutes($0)).tag($0) }
-                    }.labelsHidden().fixedSize().accessibilityLabel("Away hours end")
+                    }.labelsHidden().fixedSize()
                 }
                 ruled(VStack(alignment: .leading, spacing: DS.Space.s2) {
                     Text("Always interrupt").font(ds(DS.TypeRole.label)).foregroundColor(sub)

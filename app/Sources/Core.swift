@@ -590,7 +590,7 @@ final class Core: ObservableObject {
             ud.set(clamped, forKey: AwayHours.endKey); flushAwayHeld()
         }
     }
-    @Published var awayInterruptKinds = ud.stringArray(forKey: AwayHours.interruptKey).map(AwayHours.normalizeKinds) ?? AwayHours.defaultInterruptKinds {
+    @Published var awayInterruptKinds = AwayHours.savedKinds() {
         didSet {
             let norm = AwayHours.normalizeKinds(awayInterruptKinds)
             if awayInterruptKinds != norm { awayInterruptKinds = norm }
@@ -1056,8 +1056,12 @@ final class Core: ObservableObject {
         })
     }
     /// Not delivered: the question waits again, and the dashboard says why with Retry.
+    /// `q` is the question as it was asked, so one away hours held keeps its hold (#643): it is still presented when they end.
     func answerBack(_ q: Question, _ text: String, _ state: String, _ why: String) {
-        for i in questions.indices where questions[i].id == q.id && questions[i].answer == text { questions[i].answer = nil }
+        for i in questions.indices where questions[i].id == q.id && questions[i].answer == text {
+            questions[i].answer = nil
+            if questions[i].awayHeldAt == nil { questions[i].awayHeldAt = q.awayHeldAt }
+        }
         onAnswer(q, text, state, why)
     }
     private func dismissal(_ q: Question, _ reason: String = "dismissed", ordinal: Bool = false) -> [String: Any] {

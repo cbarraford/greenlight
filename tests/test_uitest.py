@@ -2120,19 +2120,24 @@ def verify_queue_mid_ride(ui1: uitest.UITestSession) -> None:
 
 
 def verify_away_hours(ui1: uitest.UITestSession) -> None:
-    """Issue 643, through real outbox pings and the banner router: a ping at 04:00 makes no banner but waits in the Decision
-    Queue; an always-interrupt kind (CI outage) still banners; after 08:00 the held one is shown; several held become one
-    round-up whose click opens the Decision Queue with them in it. The pinned clock is reset however it ends."""
+    """Issue 643, through real `greenlight.py ping` calls (the outbox with each kind's delivery) and the banner router: a Banner
+    kind at 04:00 makes no banner but waits in the Decision Queue; a CI outage is held too (not an always-interrupt default: no
+    release-branch notion), while a crashed automation still banners; after 08:00 the held one is shown; several held become one
+    round-up whose click opens the Decision Queue with them in it; a Desk control waits in the queue and is never replayed.
+    The pinned clock is reset however it ends."""
     assert ui1.home
-    seq = iter(range(1000))
-    keys = ("@away-uitest-1", "@away-uitest-2", "@away-uitest-3", "@away-uitest-ci")
+    keys = ("@away-uitest-1", "@away-uitest-2", "@away-uitest-3", "@away-uitest-ci", "@away-uitest-auto", "@away-uitest-desk")
 
     def line(ev: dict) -> None:
         with open(ui1.home / "outbox.jsonl", "a") as f:
-            f.write(json.dumps({"ts": time.time() + next(seq) / 1000, **ev}) + "\n")
+            f.write(json.dumps({"ts": time.time(), **ev}) + "\n")
 
-    def put(text: str, key: str, kind: str) -> None:
-        line({"text": f"{text}\nOptions: ok | later", "key": key, "ws": [key.lstrip("@")], "ping_kind": kind})
+    def put(text: str, key: str, kind: str, delivery: str = "banner") -> None:  # the CLI the backend uses, so delivery is its own
+        out = subprocess.run([sys.executable, str(ROOT / "scripts" / "greenlight.py"), "ping", "--key", key, "--kind", kind, f"{text}\nOptions: ok | later"],
+                             env={**os.environ, "GREENLIGHT_HOME": str(ui1.home)}, capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, out.stderr
+        sent = [e for e in map(json.loads, (ui1.home / "outbox.jsonl").read_text().splitlines()) if e.get("key") == key]
+        assert sent and sent[-1].get("delivery") == delivery and sent[-1].get("ping_kind") == kind, sent[-1:]
 
     def queued(texts: list[str]) -> None:  # rows in the Decision Queue itself (dqItems), not just asked
         js = f"(() => {{ const all = JSON.stringify(dqItems()); return {json.dumps(texts)}.every(t => all.includes(t)) }})()"
@@ -2141,35 +2146,40 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
     try:
         st = ui1.action("awayClock", hour=4, clearBanner=True)
         assert st["ok"] and st["away"] and st["enabled"] and (st["start"], st["end"]) == (180, 480), st
-        assert st["interrupt"] == ["ci-outage", "forge-outage", "automation-failed"], st
-        put("away-one: merge held?", keys[0], "merge-held")
-        queued(["away-one: merge held?"])
+        assert st["interrupt"] == ["automation-failed"], st
+        put("away-one: agent stuck?", keys[0], "agent-stuck")
+        put("away-ci: CI is down on fix-auth?", keys[3], "ci-outage")
+        queued(["away-one: agent stuck?", "away-ci: CI is down on fix-auth?"])
         time.sleep(0.5)
-        assert ui1.action("lastBanner")["info"] is None, "a ping at 04:00 made a banner"
-        put("uitest CI is down?", keys[3], "ci-outage")
-        wait_state(ui1, lambda _s: (b := ui1.action("lastBanner")["info"]) and b.get("text") == "uitest CI is down?",
-                   "the CI outage banner at 04:00", timeout=20.0)
-        print("ok  away hours: a 04:00 ping waits in the Decision Queue with no banner; a CI outage still banners")
+        assert ui1.action("lastBanner")["info"] is None, "a ping (or a CI outage) at 04:00 made a banner"
+        line({"resolve": keys[3], "why": "uitest: CI back"})
+        put("uitest nightly crashed?", keys[4], "automation-failed")
+        wait_state(ui1, lambda _s: (b := ui1.action("lastBanner")["info"]) and b.get("text") == "uitest nightly crashed?",
+                   "the crashed automation banner at 04:00", timeout=20.0)
+        line({"resolve": keys[4], "why": "uitest done"})
+        print("ok  away hours: a 04:00 Banner ping and a CI outage wait in the Decision Queue with no banner; a crashed automation still banners")
 
         st = ui1.action("awayClock", hour=8, minute=30, clearBanner=True)
         one = st["lastBanner"]
-        assert not st["away"] and st["flushed"] == 1 and one and one["text"] == "away-one: merge held?" and one.get("questionID"), st
+        assert not st["away"] and st["flushed"] == 1 and one and one["text"] == "away-one: agent stuck?" and one.get("questionID"), st
         assert ui1.action("awayClock", hour=8, minute=31)["flushed"] == 0, "presented twice"
-        print("ok  away hours: at 08:30 the held ping is shown once, as its own banner")
+        print("ok  away hours: at 08:30 the held ping is shown once, as its own banner (the resolved CI outage isn't)")
 
         ui1.action("awayClock", hour=5, clearBanner=True)
-        put("away-two: review?", keys[1], "review-verdict")
-        put("away-three: goal?", keys[2], "goal")
-        queued(["away-two: review?", "away-three: goal?"])
+        put("away-two: stuck again?", keys[1], "agent-stuck")
+        put("away-three: keep draft?", keys[2], "keep-draft")
+        put("away-desk: goal?", keys[5], "goal", delivery="desk")
+        queued(["away-two: stuck again?", "away-three: keep draft?", "away-desk: goal?"])
         st = ui1.action("awayClock", hour=8)
         summary = st["lastBanner"]
-        assert st["flushed"] == 2 and summary and summary.get("openQueue") is True and "away-two: review?" in summary["text"], st
+        assert st["flushed"] == 2 and summary and summary.get("openQueue") is True and "away-two: stuck again?" in summary["text"], st
+        assert "away-desk" not in summary["text"], "a Desk ping was replayed as a banner"
         ui1.eval("dashboard", "ui.dq.open && dqClose(true)")
         time.sleep(0.4)  # dqToggle counts presses 300 ms apart as one
         assert ui1.action("bannerClick", info=summary)["ok"]
-        ui1.wait_for("dashboard", "ui.dq.open && JSON.stringify(dqItems()).includes('away-two: review?')", timeout=10)
+        ui1.wait_for("dashboard", "ui.dq.open && ['away-two: stuck again?', 'away-desk: goal?'].every(t => JSON.stringify(dqItems()).includes(t))", timeout=10)
         ui1.eval("dashboard", "dqClose(true)")
-        print("ok  away hours: two held become one round-up at 08:00; clicking it opens the Decision Queue with them")
+        print("ok  away hours: two held become one round-up at 08:00; clicking it opens the Decision Queue with them; the Desk one waits there unreplayed")
     finally:
         for k in keys:
             line({"resolve": k, "why": "uitest done"})

@@ -134,7 +134,12 @@ struct AwayHours: Equatable {
 
     static let defaultStartMinutes = 3 * 60   // 03:00 local
     static let defaultEndMinutes = 8 * 60     // 08:00 local
-    static let defaultInterruptKinds = ["ci-outage", "forge-outage", "automation-failed"]
+    /// Crashed automation only. #643 asked for CI or forge outages "on a release branch" too, but there is no release-branch notion
+    /// (a ci-outage groups many workspaces, a forge-outage often names none), so matching the kind alone would wake you for any branch.
+    /// Both stay one switch away in Settings.
+    static let defaultInterruptKinds = ["automation-failed"]
+    /// The list this PR's first builds defaulted to: saved untouched (any order), it reads as the current default.
+    static let legacyDefaultInterruptKinds: Set<String> = ["ci-outage", "forge-outage", "automation-failed"]
     static let interruptChoices: [(kind: String, title: String, hint: String)] = [
         ("ci-outage", "CI outage", "Shared CI infrastructure failure or broken base branch"),
         ("forge-outage", "Forge outage", "GitHub or GitLab is unreachable or auth failed"),
@@ -163,11 +168,18 @@ struct AwayHours: Equatable {
         return out
     }
 
+    /// The saved always-interrupt list, or the default when none is saved or it is the earlier builds' default unchanged.
+    static func savedKinds(_ defaults: UserDefaults = ud) -> [String] {
+        guard let raw = defaults.stringArray(forKey: interruptKey) else { return defaultInterruptKinds }
+        let kinds = normalizeKinds(raw)
+        return Set(kinds) == legacyDefaultInterruptKinds && kinds.count == legacyDefaultInterruptKinds.count ? defaultInterruptKinds : kinds
+    }
+
     static func load(from defaults: UserDefaults = ud) -> AwayHours {
         let enabled = defaults.object(forKey: enabledKey) as? Bool ?? true
         let start = (defaults.object(forKey: startKey) as? Int).map(clampMinutes) ?? defaultStartMinutes
         let end = (defaults.object(forKey: endKey) as? Int).map(clampMinutes) ?? defaultEndMinutes
-        let kinds = defaults.stringArray(forKey: interruptKey).map(normalizeKinds) ?? defaultInterruptKinds
+        let kinds = savedKinds(defaults)
         return AwayHours(enabled: enabled, startMinutes: start, endMinutes: end, interruptKinds: kinds)
     }
 
