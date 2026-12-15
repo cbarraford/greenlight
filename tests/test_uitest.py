@@ -2238,6 +2238,106 @@ def verify_away_settings(ui: uitest.UITestSession, shot_dir: Path) -> None:
     print("ok  Settings › Autonomy › Away hours: a real click on an always-interrupt switch saves it, and again clears it")
 
 
+SEED_BAR_ANSWERS = """import sys, time, decisions
+# Full send questions the writer recommended `tell` for, answered by you: the evidence beside each bar's scope
+with decisions.book() as recs:
+    for i, (kind, conf, took) in enumerate([("agent-waiting", 0.72, True), ("agent-waiting", 0.78, True), ("agent-waiting", 0.85, False),
+                                            ("agent-waiting", 0.86, True), ("review-verdict", 0.8, True), ("agent-waiting", 0.95, True)]):
+        r = decisions.record(f"uitest-bar {i}: what now?", "ping", kind=kind) | {"repo": "acme/web"}
+        r["id"] += f"-bar-{i}"
+        r |= {"acts": [{"id": "tell", "label": "Do it"}, {"id": "leave", "label": "Leave it"}], "shown": ["Do it", "Leave it"], "confidence": conf,
+              "answer": "Do it" if took else "Leave it", "answered": int(time.time()), "answer_via": "inbox", "picked": 0 if took else 1}
+        recs.append(r)"""
+
+
+def verify_full_send_bar(ui: uitest.UITestSession, shot_dir: Path) -> None:
+    """Settings › Autonomy › Full send answers (#682), by real clicks and pop-up picks on its own controls: the (?) popover opens,
+    Add writes an all-scope bar, a repo and kind picked in the add row write a narrower one ahead of it, the bar pop-up changes it
+    and the trash removes it, each read back from autonomy.json on the host. Screenshots: no entries, one, several, and the popover,
+    in light and dark. The form's key views in reading order (Full Keyboard Access): the (?) first, then each entry's bar and trash,
+    then the add row's repo, kind and Add."""
+    home = str(ui.home)
+    _in_home(home, SEED_BAR_ANSWERS)
+    on_disk = lambda: json.loads((Path(home) / "autonomy.json").read_text()).get("written_bar") if (Path(home) / "autonomy.json").exists() else []  # noqa: E731
+
+    def fit(why, predicate):
+        deadline = time.monotonic() + 20
+        while True:
+            state = ui.action("settingsFit")
+            if state["ok"] and predicate(state):
+                assert not state["outside"], (why, state)
+                return state
+            assert time.monotonic() < deadline, (why, state)
+            time.sleep(0.1)
+
+    def ids(s):
+        return [(b["id"], round(b["min"], 2)) for b in s["bars"]]
+
+    def shots(name, window="settings"):
+        for theme in ("light", "dark"):
+            assert ui.action("setAppearance", to=theme)["ok"]
+            time.sleep(0.3)
+            shot = shot_dir / f"settings-fullsend-bar-{name}-{theme}.png"
+            assert ui.screenshot(shot, window=window)["ok"], (name, theme)
+            assert_png(shot)
+        assert ui.action("setAppearance", to="system")["ok"]
+
+    assert ui.action("openSettings", tab="Autonomy")["ok"]
+    assert ui.action("scroll", window="settings", height=0)["ok"]
+    fit("Full send answers, no entries", lambda s: s["tab"] == "Autonomy" and s["bars"] == [] and s["formKeys"] >= 4)
+    shots("empty")
+
+    press(ui, "click:SettingsForm~0@settings")  # the (?)
+    fit("the (?) popover is up", lambda s: s["barHelpOpen"] is True and s["popoverShown"] is True)
+    shot = shot_dir / "settings-fullsend-bar-help-light.png"
+    assert ui.action("setAppearance", to="light")["ok"]
+    assert ui.screenshot(shot, window="popover")["ok"]
+    assert_png(shot)
+    press(ui, "click:SettingsForm~0@settings")  # the (?) again (Escape to the popover's own window doesn't reach it under --uitest)
+    fit("a second click closes the popover", lambda s: s["barHelpOpen"] is False and s["popoverShown"] is False)
+    assert ui.action("setAppearance", to="dark")["ok"]
+    press(ui, "click:SettingsForm~0@settings")
+    fit("the (?) popover is up again", lambda s: s["barHelpOpen"] is True and s["popoverShown"] is True)
+    shot = shot_dir / "settings-fullsend-bar-help-dark.png"
+    assert ui.screenshot(shot, window="popover")["ok"]
+    assert_png(shot)
+    press(ui, "click:SettingsForm~0@settings")
+    fit("closed", lambda s: s["barHelpOpen"] is False and s["popoverShown"] is False)
+    assert ui.action("setAppearance", to="system")["ok"]
+
+    press(ui, "click:SettingsForm~3@settings")  # Add, with All repos and All questions
+    fit("an all-scope bar at Balanced", lambda s: ids(s) == [("*|*|*", 0.8)])
+    assert on_disk() == [{"min": 0.8}], on_disk()
+    shots("one")
+
+    # with one entry, the keys in reading order: (?) 0, its bar 1 and trash 2, the add row's repo 3, kind 4, Add 5
+    press(ui, "pick:SettingsForm~3=acme/web@settings")
+    fit("the add row's repo", lambda s: s["barDraft"] == ["acme/web", ""])
+    press(ui, "pick:SettingsForm~4=Agent waiting@settings")
+    fit("the add row's kind", lambda s: s["barDraft"] == ["acme/web", "agent-waiting"])
+    press(ui, "click:SettingsForm~5@settings")
+    fit("the narrower bar goes first", lambda s: ids(s) == [("acme/web|agent-waiting|*", 0.8), ("*|*|*", 0.8)])
+    press(ui, "pick:SettingsForm~1=Lenient (0.7)@settings")
+    fit("its bar moves to Lenient", lambda s: ids(s) == [("acme/web|agent-waiting|*", 0.7), ("*|*|*", 0.8)])
+    assert on_disk() == [{"repo": "acme/web", "kinds": ["agent-waiting"], "min": 0.7}, {"min": 0.8}], on_disk()
+    # a third, All repos · Review verdict: (?) 0, bars 1/3, trash 2/4, repo 5, kind 6, Add 7
+    press(ui, "pick:SettingsForm~5=All repos@settings")
+    fit("the add row's repo back to all", lambda s: s["barDraft"] == ["", "agent-waiting"])
+    press(ui, "pick:SettingsForm~6=Review verdict@settings")
+    fit("the add row's new scope", lambda s: s["barDraft"] == ["", "review-verdict"])
+    press(ui, "click:SettingsForm~7@settings")
+    fit("several entries, the new one ahead of the all-scope bar", lambda s: [i for i, _ in ids(s)] == ["acme/web|agent-waiting|*", "*|review-verdict|*", "*|*|*"])
+    shots("several")
+
+    press(ui, "click:SettingsForm~4@settings")  # the second entry's trash
+    fit("the second is removed", lambda s: [i for i, _ in ids(s)] == ["acme/web|agent-waiting|*", "*|*|*"])
+    press(ui, "click:SettingsForm~4@settings", "click:SettingsForm~2@settings")
+    fit("all removed", lambda s: s["bars"] == [])
+    assert on_disk() == [], on_disk()
+    assert ui.action("closeSettings")["ok"]
+    print("ok  Settings › Autonomy › Full send answers: (?) popover, add, narrow-first add, bar change and remove by real clicks, in autonomy.json")
+
+
 def l1_floors(ui1: uitest.UITestSession, lid: int) -> tuple[bool, bool]:
     """(Center, Basement): which of L1 `lid`'s floors is in front."""
     o = next(o for o in ui1.action("l1State")["l1"]["others"] if o["id"] == lid)
@@ -2986,6 +3086,7 @@ def main() -> None:
         verify_sheet_keeps_control(ui3)
         verify_settings_controls(ui3, shot_dir)
         verify_away_settings(ui3, shot_dir)
+        verify_full_send_bar(ui3, shot_dir)
         assert_clean_web(ui3, "ui3")
         dual_host.result()
 

@@ -135,6 +135,7 @@ extension SettingsView {
         }.onAppear(perform: c.syncDeskDrafts).onDisappear { c.commitRoundTimes(); c.commitAlwaysInterrupt() }
         Group {
             if let r = c.autonomy {
+                if let bars = r.writtenBar { fullSendBarBox(r, bars) }  // first: its (?) and rows are the form's first controls
                 ForEach(r.candidates, id: \.kind) { cand in
                     banner("graduation", "\(Self.kindTitle[cand.kind] ?? cand.kind): \(cand.right) of \(cand.n) sure guesses were right. Let Greenlight answer these itself?") {
                         Button("Turn on") { c.setAutonomy(["--auto", cand.kind, "on"]) }

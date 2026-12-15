@@ -877,6 +877,9 @@ final class Core: ObservableObject {
     // Settings › Autonomy: autonomy.py on the host owns it (autonomy.json); this is the last report read
     @Published var autonomy: AutonomyReport?
     @Published var autonomyNote = ""
+    @Published var barHelpOpen = false  // Settings › Autonomy › Full send answers: the (?) popover
+    @Published var barDraftRepo = ""    // ...its add row's scope: "" all repos / all questions
+    @Published var barDraftKind = ""
     func loadAutonomy() {
         var out = ""
         ssh("\(py)/autonomy.py settings --json", onLine: { out += $0 }, onExit: { [weak self] code in

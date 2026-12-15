@@ -119,7 +119,7 @@ struct SettingsView: View {
                       ("Terminal", "terminal", "tab names model effort basement orbs floors sidebar slide ride animation up button"),
                       ("Hosts", "server", "ssh host state code relaunch connection")]
     static let gl = [("Automation", "bolt", "subscriptions usage sign in scan interval background agents pages suggestions model effort system one jev haiku typesafe decisions full send opus neon"),
-                     ("Autonomy", "wand", "confidence auto answer preselect likely calibration graduate ping gate check-in watch dismiss undo notifications delivery banner desk board pings rounds round budget away hours overnight interrupt quiet"),
+                     ("Autonomy", "wand", "confidence auto answer preselect likely calibration graduate ping gate check-in watch dismiss undo notifications delivery banner desk board pings rounds round budget away hours overnight interrupt quiet full send answers bar written confidence sure strict balanced lenient"),
                      ("Projects", "folder", "folders default folder new terminals open edit projects choose"),
                      ("Repositories", "branch", "repo lifecycle stages rules prompts auto-run project solo merge host mac server auto"),
                      ("Instructions", "file-text", "standing rules"),

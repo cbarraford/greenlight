@@ -255,6 +255,7 @@ final class UITestServer {
         case "orb": return app.termOrb  // the floating orb's own panel
         case "palette": return app.palettePanel  // the native Command Palette's panel, while it's up
         case "glance": return UITestServer.glanceWin  // the glance in its stand-in panel, once the "glance" step opened it
+        case "popover": return NSApp.windows.first { $0.isVisible && String(describing: type(of: $0)).contains("Popover") }  // a SwiftUI .popover's own window, while it's up
         default:
             if target.hasPrefix("l1:"), target.hasSuffix(":chat"), let id = Int(target.dropFirst(3).dropLast(5)) { return app.l1s[id]?.chatWin }  // an L1's popped-out chat
             return l1(target, app: app)?.w ?? l1Basement(target, app: app) ?? view(target, app: app) ?? termWin(target, app: app) ?? (target.contains(":") ? nil : app.upstairs ? app.window : app.termWindow)
@@ -589,6 +590,8 @@ final class UITestServer {
                 }
                 let round1: (CGFloat) -> Double = { Double(($0 * 10).rounded() / 10) }
                 let panes = UITestServer.settingsScrolls(app.settingsHost)
+                var barList: Any = NSNull()  // null: no report yet, or a host older than #682
+                if let bars = app.greenlight.autonomy?.writtenBar { barList = bars.map { ["id": $0.id, "min": $0.min] as [String: Any] } }
                 done(["ok": true, "width": Int(w), "controls": xs.count, "fields": vs.filter { $0 is NSTextField }.count,
                       "tab": app.greenlight.settingsTab, "launch": app.greenlight.termOpens, "appearance": appearanceMode,
                       "accent": accentName, "size": Int(fontSize),
@@ -597,6 +600,10 @@ final class UITestServer {
                       "formHeight": Int(panes.dropFirst().last?.documentView?.frame.height ?? 0),
                       "buttons": vs.filter { $0 is NSButton }.count, "switches": vs.filter { $0 is NSSwitch }.count, "outside": out,
                       "awayEnabled": app.greenlight.awayHoursEnabled, "awayKinds": app.greenlight.awayInterruptKinds,
+                      // Autonomy › Full send answers: the entries as the host last reported them, the add row's scope, the (?) popover
+                      "bars": barList,
+                      "barDraft": [app.greenlight.barDraftRepo, app.greenlight.barDraftKind], "barHelpOpen": app.greenlight.barHelpOpen,
+                      "popoverShown": NSApp.windows.contains { $0.isVisible && String(describing: type(of: $0)).contains("Popover") },
                       "minX": round1(xs.map(\.minX).min() ?? 0), "maxX": round1(xs.map(\.maxX).max() ?? 0)])
             case "models":  // --text "name\tid" lines: added to the model list as `harness.py models` lists them (call again until `loading` is false:
                 // a list still loading replaces it); --fallbacks [[harness, model, effort]]: the chat model's, as saved; --resetFallbacks true: restore nil
@@ -1278,6 +1285,8 @@ extension UITestServer {
         guard let win = window(for: target, app: app) else { return "no window: \(target)" }
         if what.hasPrefix("click:") {
             return click(win, String(what.dropFirst(6)))
+        } else if what.hasPrefix("pick:") {
+            return pick(win, String(what.dropFirst(5)))
         } else if what == "find" {
             guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: ProcessInfo.processInfo.systemUptime,
                                                windowNumber: win.windowNumber, context: nil, characters: "f", charactersIgnoringModifiers: "f",
@@ -1314,6 +1323,34 @@ extension UITestServer {
         win.sendEvent(down)
         if let e = NSApp.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: true) { win.sendEvent(e) }  // no tracking loop took it
         return nil
+    }
+
+    /// "pick:<control>=<title>": a real click on a pop-up (`control` as click: takes it, e.g. SettingsForm~3; SwiftUI draws its menu
+    /// pickers itself, so they're key views, not NSPopUpButtons) opens the menu it builds, and the item titled so is chosen from that
+    /// menu while it tracks, as a user's pick would be: its own action runs, then the menu closes. An error when no menu opened or it
+    /// has no such item (its titles listed).
+    private func pick(_ win: NSWindow, _ spec: String) -> String? {
+        let parts = spec.split(separator: "=", maxSplits: 1).map(String.init)
+        guard parts.count == 2 else { return "bad pick: \(spec)" }
+        var outcome: String? = "no menu opened"
+        let obs = NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil) { note in
+            guard let menu = note.object as? NSMenu else { return }
+            RunLoop.current.perform(inModes: [.eventTracking, .default, .modalPanel]) {  // inside its tracking loop, once it's up
+                if let i = menu.items.firstIndex(where: { $0.title == parts[1] }) {
+                    menu.performActionForItem(at: i)
+                    outcome = nil
+                } else {
+                    outcome = "no item \(parts[1]) in [\(menu.items.map(\.title).joined(separator: ", "))]"
+                }
+                menu.cancelTracking()
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(obs) }
+        win.contentView?.layoutSubtreeIfNeeded()  // a pick just before this one may have resized the row
+        if let e = click(win, parts[0]) { return e }
+        let until = Date(timeIntervalSinceNow: 2)  // SwiftUI opens its menu on a later turn of the run loop, not in the click
+        while outcome == "no menu opened" && Date() < until { RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05)) }
+        return outcome
     }
 
     private static func scrollers(_ v: NSView) -> [NSScrollView] {

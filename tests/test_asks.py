@@ -574,6 +574,8 @@ TELL = {"id": "tell", "label": "Pin the footer", "say": "Pin the footer below th
     (0.69, BAR, "agent-waiting", TELL, False),                                 # under the bar
     (0.72, None, "agent-waiting", TELL, False),                                # shipped empty: SURE as before
     (0.72, BAR | {"min": True}, "agent-waiting", TELL, False),                 # a malformed entry is no entry
+    (1.0, BAR | {"min": 1.0}, "agent-waiting", TELL, False),                   # 1.0 (Ask me always): not even a certain writer
+    (1.0, BAR | {"min": 1.0}, "review-verdict", TELL, True),                   # ...in its scope alone: elsewhere SURE still gives it
 ])
 def test_a_written_bar_lowers_sure_for_its_scope_alone(member, conf, bar, kind, first, given):
     import autonomy

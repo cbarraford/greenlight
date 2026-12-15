@@ -21,11 +21,20 @@ kinds can't be opted in at all (not even their "not yet"): the lifecycle's human
     autonomy.py gate --kind K [<text>]  # may a proactive question go out now? JSON {ok, score, ...}; exit 1 when held
     autonomy.py settings [--json]       # opted-in kinds, gate threshold, calibration, candidates, recent auto acts, delivery policy
     autonomy.py set [--auto K on|off]... [--gate 0.35] [--delivery K banner|desk|board]...
+    autonomy.py set --written-bar <0.5-1.0|off> [--repo OWNER/REPO] [--kinds k1,k2] [--answers tell,fix,verify]
     autonomy.py undo <audit id>         # ask again after an auto answer; does not reverse an action
     autonomy.py log [--json]            # autonomy.jsonl: auto answers, held pings, undos
 
-State in $GREENLIGHT_HOME: autonomy.json (settings; its `written_bar` list, edited by hand, is asks.bar's per-scope
-confidence bar for Full send's own answers), autonomy.jsonl (audit). Stdlib only; never imports greenlight.py
+Full send's own answers (asks.py) have a bar of their own: how sure the question's writer must be before Greenlight gives
+its recommended answer for you. It's 0.9 (asks.SURE); a `written_bar` entry {repo?, kinds?, answers?, min} moves it for the
+answers that send an agent (tell, fix, verify) in its scope, the first matching entry winning. `set --written-bar` adds an
+entry, or replaces the one with exactly that scope (min 0.5 to 1.0; 1.0 asks you always), and `off` removes it. It never
+covers the kinds Full send doesn't answer (sign-offs, held merges, goals) nor accept, override or merge answers. `settings
+--json` carries the entries with their evidence (of your answers in an entry's scope between its min and 0.9, how many took
+the writer's pick), the kinds and repos they can name, and the agreement per confidence band per kind (Settings → Autonomy →
+Full send answers).
+
+State in $GREENLIGHT_HOME: autonomy.json (settings, `written_bar` among them), autonomy.jsonl (audit). Stdlib only; never imports greenlight.py
 at load (undo does, lazily, to ask again). scripts/decide.py (system one) is optional: without it, or when it fails,
 proposals rest on past answers alone.
 """
@@ -73,7 +82,7 @@ MIN_BAND = 5          # proposals in a tier before its measured accuracy caps P
 GRADUATE = 10         # tier-1-strength proposals, right >= T1 of the time, before a kind is suggested for opt-in
 HALF_LIFE = 14 * 86400  # the gate forgets a dismissal (and an answer) by half every two weeks
 STALE = 24 * 3600     # a proactive question left unanswered this long was ignored
-DEFAULTS: dict[str, Any] = {"auto": [], "gate": 0.35, "written_bar": []}  # written_bar: asks.bar (Full send's own answers), set by hand
+DEFAULTS: dict[str, Any] = {"auto": [], "gate": 0.35, "written_bar": []}  # written_bar: asks.bar (Full send's own answers), set_written_bar
 RUBRIC = ("Is this message worth interrupting the user for right now? 1 when it is concrete and new: it names a "
           "specific workspace or MR, says what changed, and asks for one decision only they can make. 0 when it is "
           "filler, a status recap, a repeat, or something greenlight could do or wait out by itself.")
@@ -478,6 +487,149 @@ def undo(aid):
     return amend_audit(aid, undone=int(time.time()), reasked_record=asked["asked"])
 
 
+BAR_MIN = 0.5  # the lowest written_bar `min` the setter takes: below it the writer is guessing
+BAR_BANDS = ((0.0, 0.5), (0.5, 0.7), (0.7, 0.8), (0.8, 0.9), (0.9, 1.0))  # the writer's confidence, as bar_bands reports agreement by it
+REPO_RE = re.compile(r"^[\w.-]+(?:/[\w.-]+)+$")  # owner/repo, or a GitLab group/subgroup/repo
+STEP_RE = re.compile(r"^\d+\. `([a-z][a-z0-9_]*)`", re.M)  # a lifecycle's numbered step
+
+
+def bar_kinds():
+    """The question kinds a written_bar entry may name (slugged, as asks.bar compares them): the ping kinds greenlight knows, and every
+    step of the bundled and your own lifecycles, less the kinds Full send never answers for you (asks.NEVER_AUTO)."""
+    import asks  # noqa: PLC0415 - imports only decisions; asks imports this module lazily too
+    import greenlight  # noqa: PLC0415 - its ping kinds; lazily, as undo does
+    steps = set()
+    for d in (ROOT / "lifecycles", STATE / "lifecycles"):
+        for f in sorted(d.glob("*.md")) if d.is_dir() else ():
+            with contextlib.suppress(OSError, UnicodeDecodeError):
+                steps |= set(STEP_RE.findall(f.read_text()))
+    known = {decisions.slug(k) for k in (*greenlight._KNOWN_PING_KINDS, *steps)} - {"custom", *asks.NEVER_AUTO}
+    return sorted(known)
+
+
+def _bar_valid(e):
+    """Whether asks.bar can honour this entry: an object of known keys, a confidence for its min, and its scope's parts the right types.
+    Any other (a hand-edited typo) stays in the file untouched, matched by nothing, and is counted, not listed, in the report."""
+    import asks  # noqa: PLC0415
+    return (isinstance(e, dict) and not set(e) - asks.BAR_KEYS and isinstance(e.get("min"), int | float) and not isinstance(e["min"], bool)
+            and 0 < e["min"] <= 1 and isinstance(e.get("repo", ""), str) and all(isinstance(e.get(k, []), list) for k in ("kinds", "answers")))
+
+
+def _bar_scope(e):
+    """An entry's scope as the setter compares them: (repo or None, kinds or None, answers or None), each list as a set."""
+    return e.get("repo"), (frozenset(decisions.slug(k) for k in e["kinds"]) if isinstance(e.get("kinds"), list) else None), \
+        (frozenset(e["answers"]) if isinstance(e.get("answers"), list) else None)
+
+
+def _covers(wide, narrow):
+    """Whether scope `wide` covers all of `narrow`: each of its parts is any (None), or holds narrow's."""
+    return all(w is None or n is not None and (w == n if isinstance(w, str) else n <= w) for w, n in zip(wide, narrow, strict=True))
+
+
+def _bar_inputs(m, repo, kinds, answers):
+    """set_written_bar's inputs, checked: (min or "off", repo, kinds slugged and sorted, answers in asks.ACTING order). ValueError."""
+    import asks  # noqa: PLC0415
+    if m != "off":
+        try:
+            m = float(m)
+        except (TypeError, ValueError):
+            m = -1.0
+        if not BAR_MIN <= m <= 1.0:
+            raise ValueError(f"the bar is a number from {BAR_MIN} to 1.0, or off")
+    if repo is not None and not REPO_RE.match(repo):
+        raise ValueError(f"--repo {repo!r}: an owner/repo")
+    if kinds is not None:
+        kinds = sorted({decisions.slug(k) for k in kinds if k.strip()})
+        if never := [k for k in kinds if k in asks.NEVER_AUTO]:
+            raise ValueError(f"--kinds {', '.join(never)}: Full send never answers these for you")
+        known = bar_kinds()
+        unknown = [k for k in kinds if k not in known]
+        if unknown or not kinds:
+            raise ValueError(f"--kinds {', '.join(unknown) or '(none)'}: unknown; one of {', '.join(known)}")
+    if answers is not None:
+        if not answers or not set(answers) <= set(asks.ACTING):
+            raise ValueError(f"--answers: only answers that send an agent ({', '.join(asks.ACTING)}); never accept, override or merge")
+        answers = [a for a in asks.ACTING if a in answers]
+    return m, repo, kinds, answers
+
+
+def set_written_bar(m, repo=None, kinds=None, answers=None):
+    """Adds or replaces the written_bar entry with exactly this scope (min `m`, 0.5 to 1.0), or removes it (m "off"). A new entry
+    goes before the first one that covers all of its scope, so it isn't shadowed (asks.bar takes the first match). ValueError on
+    a bad input, or "off" with no entry of that scope. Returns the entries."""
+    m, repo, kinds, answers = _bar_inputs(m, repo, kinds, answers)
+    entry = {k: v for k, v in (("repo", repo), ("kinds", kinds), ("answers", answers)) if v is not None}
+    scope = _bar_scope(entry)
+    with settings_lock():
+        s = settings()
+        bars = list(s["written_bar"]) if isinstance(s["written_bar"], list) else []
+        at = next((i for i, e in enumerate(bars) if _bar_valid(e) and _bar_scope(e) == scope), None)
+        if m == "off":
+            if at is None:
+                raise ValueError("no entry has that scope (give the same --repo, --kinds and --answers it was set with)")
+            del bars[at]
+        elif at is not None:
+            bars[at] = entry | {"min": m}
+        else:
+            bars.insert(next((i for i, e in enumerate(bars) if _bar_valid(e) and _covers(_bar_scope(e), scope)), len(bars)), entry | {"min": m})
+        s["written_bar"] = bars
+        save_settings(s)
+    return bars
+
+
+def _bar_answers(recs=None):
+    """The Full send questions you answered yourself whose writer recommended an answer that sends an agent: (repo, kind, first
+    answer's id, the writer's confidence, whether you took it)."""
+    import asks  # noqa: PLC0415
+    out = []
+    for r in decisions.load() if recs is None else recs:
+        acts, conf = r.get("acts"), r.get("confidence")
+        if (not isinstance(acts, list) or not acts or not isinstance(acts[0], dict) or acts[0].get("id") not in asks.ACTING
+                or isinstance(conf, bool) or not isinstance(conf, int | float) or not 0 <= conf <= 1  # a hand-edited record's
+                or r.get("answer") is None or r.get("answer_via") == "auto"):
+            continue
+        out.append((r.get("repo"), decisions.slug(r.get("kind") or ""), acts[0]["id"], float(conf), r.get("picked") == 0))
+    return out
+
+
+def bar_bands(recs=None):
+    """Per kind, how often you took the writer's recommendation, by its confidence (BAR_BANDS; the last band takes 1.0 too)."""
+    out: dict[str, list[dict[str, Any]]] = {}
+    for _repo, kind, _a, conf, took in _bar_answers(recs):
+        bands = out.setdefault(kind, [{"lo": lo, "hi": hi, "n": 0, "took": 0} for lo, hi in BAR_BANDS])
+        b = next(b for b in bands if b["lo"] <= conf < b["hi"] or conf == b["hi"] == 1.0)
+        b["n"] += 1
+        b["took"] += took
+    return out
+
+
+def bar_evidence(entry, answered):
+    """What an entry's scope says about its bar: of your answers in its scope with the writer's confidence between its min and
+    the default (SURE), whichever is lower first, or from SURE up when they're equal, how many took the recommendation."""
+    import asks  # noqa: PLC0415
+    m = entry.get("min", asks.SURE)
+    lo, hi = (min(m, asks.SURE), max(m, asks.SURE)) if m != asks.SURE else (asks.SURE, 1.0)
+    scope = _bar_scope(entry)
+    hits = [took for repo, kind, a, conf, took in answered
+            if (lo <= conf < hi or conf == hi == 1.0) and _covers(scope, (repo, frozenset((kind,)), frozenset((a,))))]
+    return {"lo": lo, "hi": hi, "n": len(hits), "took": sum(hits)}
+
+
+def written_bar_report(s=None, recs=None):
+    """Settings' Full send answers box: the entries asks.bar honours, each with its evidence, the default's, the kinds and repos it
+    can scope to, the agreement by band per kind, and how many entries it ignores (bar_ignored)."""
+    import asks  # noqa: PLC0415
+    s = settings() if s is None else s
+    recs = decisions.load() if recs is None else recs
+    answered = _bar_answers(recs)
+    listed = s["written_bar"] if isinstance(s["written_bar"], list) else []
+    bars = [e for e in listed if _bar_valid(e)]
+    repos = sorted({r.get("repo") for r in recs if r.get("acts") and isinstance(r.get("repo"), str)} | {e["repo"] for e in bars if isinstance(e.get("repo"), str)})
+    return {"written_bar": [e | {"evidence": bar_evidence(e, answered)} for e in bars], "bar_default": asks.SURE,
+            "bar_default_evidence": bar_evidence({}, answered), "bar_kinds": bar_kinds(), "bar_repos": repos, "bar_bands": bar_bands(recs),
+            "bar_ignored": len(listed) - len(bars)}
+
+
 def report(s=None):
     s = settings() if s is None else s
     cal = calibrate()
@@ -486,7 +638,7 @@ def report(s=None):
                 for k in delivery_kinds()]
     return {"auto": s["auto"], "gate": s["gate"], "kinds": [{"kind": k, "eligible": k not in GATES, "opted": k in s["auto"] and k not in GATES,
             **{f: cal.get(k, {}).get(f) for f in ("n", "right", "acc")}, "bands": cal.get(k, {}).get("bands")} for k in KINDS],
-            "candidates": candidates(cal, s), "recent": recent[::-1], "delivery": delivery}
+            "candidates": candidates(cal, s), "recent": recent[::-1], "delivery": delivery} | written_bar_report(s)
 
 
 def _cmd_set(opt):
@@ -502,6 +654,17 @@ def _cmd_set(opt):
             _validate_delivery(delivery_updates)
         except ValueError as e:
             sys.exit(f"autonomy.py set --delivery: {e}")
+    bar_opt = opt("--written-bar")
+    if bar_opt is None and any(opt(f) is not None for f in ("--repo", "--kinds", "--answers")):
+        sys.exit("autonomy.py set: --repo, --kinds and --answers scope a --written-bar")
+    if bar_opt is not None:
+        split = {f: [x.strip() for x in opt(f).split(",")] if isinstance(opt(f), str) else opt(f) for f in ("--kinds", "--answers")}
+        if bar_opt is True or any(v is True for v in (opt("--repo"), *split.values())):
+            sys.exit("autonomy.py set --written-bar <0.5-1.0|off> [--repo OWNER/REPO] [--kinds k1,k2] [--answers tell,fix,verify]")
+        try:
+            set_written_bar(bar_opt, opt("--repo"), split["--kinds"], split["--answers"])
+        except ValueError as e:
+            sys.exit(f"autonomy.py set --written-bar: {e}")
     if auto_updates or gate_val is not None:
         with settings_lock():
             s = settings()
@@ -529,6 +692,8 @@ def main():
     for x in it:
         if x in ("--kind", "--gate", "--key"):
             flags[x] = next(it, None)
+        elif x in ("--written-bar", "--repo", "--kinds", "--answers"):
+            flags[x] = next(it, True)  # True: given with no value, a usage error rather than "any"
         elif x in ("--auto", "--delivery"):  # repeatable two-arg flags
             flags.setdefault(x, []).append((next(it, None), next(it, None)))
         elif x.startswith("--"):

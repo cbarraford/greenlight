@@ -1193,6 +1193,26 @@ func runInboxUnitTests(_ c: Core, check: (String, Bool) -> Void) {
           && withoutDelivery != nil && withoutDelivery?.delivery == nil)
     check("delivery: Settings search for notifications finds Autonomy",
           SettingsView.matches(SettingsView.gl, query: "notifications").contains { $0.0 == "Autonomy" })
+    // 6. Full send answers (#682): the report's entries and evidence decode (and a host without them still does), the box's words
+    let bars = try? JSONDecoder().decode(AutonomyReport.self, from: Data(#"{"auto":[],"gate":0.35,"kinds":[],"candidates":[],"recent":[],"written_bar":[{"repo":"acme/web","kinds":["agent-waiting","ci-green"],"min":0.7,"evidence":{"lo":0.7,"hi":0.9,"n":58,"took":54}},{"min":0.85,"evidence":{"lo":0.85,"hi":0.9,"n":0,"took":0}}],"bar_default":0.9,"bar_default_evidence":{"lo":0.9,"hi":1.0,"n":1,"took":1},"bar_kinds":["agent-waiting"],"bar_repos":["acme/web"],"bar_bands":{}}"#.utf8))
+    let first = bars?.writtenBar?.first, second = bars?.writtenBar?.last
+    check("full send bar: AutonomyReport decodes written_bar, its evidence, the default and the choices; older hosts leave them nil",
+          first?.repo == "acme/web" && first?.kinds == ["agent-waiting", "ci-green"] && first?.min == 0.7 && second?.repo == nil
+          && bars?.barDefault == 0.9 && bars?.barKinds == ["agent-waiting"] && bars?.barRepos == ["acme/web"] && withoutDelivery?.writtenBar == nil)
+    check("full send bar: scope, evidence and picker titles in plain words",
+          first.map(FullSendBar.scope) == "acme/web · Agent waiting, CI green" && second.map(FullSendBar.scope) == "All repos · All questions"
+          && FullSendBar.evidence(first?.evidence) == "At 0.7–0.9 you took its pick 54 of 58 times."
+          && FullSendBar.evidence(bars?.barDefaultEvidence) == "At 0.9 and up you took its pick 1 of 1 time."
+          && FullSendBar.evidence(second?.evidence) == "No answers of yours at 0.85–0.9 yet."
+          && FullSendBar.title(0.9) == "Strict (0.9)" && FullSendBar.title(1.0) == "Ask me always (1.0)" && FullSendBar.title(0.85) == "Custom (0.85)")
+    check("full send bar: set and remove send the entry's exact scope to autonomy.py",
+          first.map { FullSendBar.args($0, "0.8") } == ["--written-bar", "0.8", "--repo", "acme/web", "--kinds", "agent-waiting,ci-green"]
+          && second.map { FullSendBar.args($0, "off") } == ["--written-bar", "off"])
+    let help = FullSendBar.help(host: "devbox").map(\.text).joined(separator: " ") + " " + FullSendBar.command
+    check("full send bar: the (?) names what the bar is and everything it never covers, the once-per-step rule, the log's Undo and where it's set",
+          ["How sure", "sign-offs", "held merges", "goals", "accepting a failed check", "overriding a block", "discarding work", "destructive commands",
+           "once per commit and step", "Full send log", "Undo", "autonomy.json on devbox", "autonomy.py set --written-bar"].allSatisfy(help.contains))
+    check("full send bar: Settings search for full send finds Autonomy", SettingsView.matches(SettingsView.gl, query: "full send answers").contains { $0.0 == "Autonomy" })
 
     c.name = "  Jarvis "; c.doneNaming()
     check("core: rename trims and persists", c.name == "Jarvis" && !c.editingName && ud.string(forKey: "name") == "Jarvis")

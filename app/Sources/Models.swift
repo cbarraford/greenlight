@@ -268,8 +268,22 @@ struct AutonomyReport: Decodable {
         let kind: String
         let policy: String
     }
+    /// Of your answers in a scope with the writer's confidence from `lo` to `hi`, how many took its recommendation (autonomy.bar_evidence).
+    struct Evidence: Decodable, Equatable { let lo: Double; let hi: Double; let n: Int; let took: Int }
+    /// One `written_bar` entry: Full send's own answers in its scope need the writer this sure (`min`). nil scope: any.
+    struct Bar: Decodable, Equatable, Identifiable {
+        let repo: String?, kinds: [String]?, answers: [String]?, min: Double
+        let evidence: Evidence?
+        var id: String { [repo ?? "*", kinds?.joined(separator: ",") ?? "*", answers?.joined(separator: ",") ?? "*"].joined(separator: "|") }
+    }
     let auto: [String], gate: Double, kinds: [Kind], candidates: [Candidate], recent: [Act]
     let delivery: [Delivery]?
+    // Full send answers (absent from a host older than #682: the box isn't shown)
+    let writtenBar: [Bar]?, barDefault: Double?, barDefaultEvidence: Evidence?, barKinds: [String]?, barRepos: [String]?, barIgnored: Int?
+    enum CodingKeys: String, CodingKey {
+        case auto, gate, kinds, candidates, recent, delivery
+        case writtenBar = "written_bar", barDefault = "bar_default", barDefaultEvidence = "bar_default_evidence", barKinds = "bar_kinds", barRepos = "bar_repos", barIgnored = "bar_ignored"
+    }
 }
 
 /// The transcript survives restarts; the conversation itself lives in chat.py's session file on greenlight's host.

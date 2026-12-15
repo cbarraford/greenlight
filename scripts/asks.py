@@ -279,7 +279,7 @@ def _bar_entry(e, repo, kind, answer):
 
 def bar(row, kind, answer):
     """How sure the writer must be before `answer` (an answer id) is given for you: the first matching autonomy.json `written_bar`
-    entry's min for an answer that sends an agent, else SURE. kind: resolved and slugged, as compose makes it."""
+    entry's min for an answer that sends an agent (infinity for a min of 1.0: never), else SURE. kind: resolved and slugged, as compose makes it."""
     import autonomy  # noqa: PLC0415
     if answer not in ACTING:
         return SURE
@@ -288,7 +288,9 @@ def bar(row, kind, answer):
     except AttributeError:  # a hand-edited autonomy.json that isn't an object: no bar of its own
         return SURE
     hit = next((e for e in entries if _bar_entry(e, row.get("project"), kind, answer)), None) if isinstance(entries, list) else None
-    return float(hit["min"]) if hit else SURE
+    if not hit:
+        return SURE
+    return float(hit["min"]) if hit["min"] < 1 else float("inf")  # 1.0: ask me always, even a writer that says it's certain
 
 
 def compose(text, key, ws, kind, ask, auto_ok=False):
