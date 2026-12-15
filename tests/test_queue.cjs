@@ -616,10 +616,8 @@ test("Desk round: an approval that needs a provider switch drafts nothing, so En
 });
 
 test("Desk round at 480 px: a long drafted choice wraps inside its button, keeping its number and ↵ badge inside the list in both appearances", async page => {
-  const LONGS = {light: "This month after the application deployment finishes and the team completes all of its release checks",
-    dark: "deploy/" + "x".repeat(90)};  // one unbroken word too
-  for (const scheme of ["light", "dark"]) {
-    const LONG = LONGS[scheme];
+  const LONGS = ["This month after the application deployment finishes and the team completes all of its release checks", "deploy/" + "x".repeat(90)];  // one unbroken word too
+  for (const [scheme, LONG] of ["light", "dark"].flatMap(s => LONGS.map(l => [s, l]))) {
     await page.emulateMedia({colorScheme: scheme});
     await page.setViewportSize({width: 480, height: 800});
     await page.evaluate(([long, slot]) => {
@@ -628,14 +626,14 @@ test("Desk round at 480 px: a long drafted choice wraps inside its button, keepi
         {id: "short", text: "Ship it?", options: ["Yes", "No"], ts: 1, ws: [], ping: true, delivery: "desk", kind: "goal"},
         {id: "long", text: "When should this land?", options: [long, "Next week"], ts: 2, ws: [], ping: true, delivery: "desk", kind: "goal"}]});
       window.mc.round({settled: 0, slot});
-    }, [LONG, "2026-12-14 12:30 " + scheme]);
+    }, [LONG, `2026-12-14 12:30 ${scheme} ${LONG.length}`]);
     await page.waitForSelector("#dq[data-mode='round']");
     for (let n = 0; n < 3 && (await sel(page)).key !== "q:long"; n++) await page.keyboard.press("j");
     assert.equal((await sel(page)).key, "q:long", "J reaches the long one");
     const m = await page.$eval("#dq .dqsel .dqa .btn[data-draft='true']", b => {
-      const r = b.getBoundingClientRect(), list = b.closest(".dqlist").getBoundingClientRect(), label = b.querySelector(".dql") || b;
+      const r = b.getBoundingClientRect(), list = b.closest(".dqlist").getBoundingClientRect(), label = b.querySelector(".dql");
       const ks = [...b.querySelectorAll(".dqk")].map(k => { const q = k.getBoundingClientRect(); return {t: k.textContent, l: q.left, r: q.right, w: q.width} });
-      return {r: r.right, l: r.left, list: list.right, h: r.height, label: label.textContent.replace(/^1|↵$/g, ""), lw: label.scrollWidth, lc: label.clientWidth, ks, bg: getComputedStyle(b).backgroundColor};
+      return {r: r.right, l: r.left, list: list.right, h: r.height, label: label && label.textContent, lw: label.scrollWidth, lc: label.clientWidth, ks};
     });
     assert.equal(m.label, LONG, scheme + ": the whole label");
     const note = await page.$eval("#dq .dqsel .dqn", e => ({r: e.getBoundingClientRect().right, list: e.closest(".dqlist").getBoundingClientRect().right, sw: e.closest(".dqlist").scrollWidth, cw: e.closest(".dqlist").clientWidth}));

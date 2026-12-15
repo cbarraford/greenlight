@@ -902,7 +902,7 @@ body.gl-hidden *,body.paused *{animation-play-state:paused !important}
 .rail .rb.on{border-color:var(--c);background:color-mix(in srgb,var(--c) 18%,transparent);color:var(--c)}.rail .rb.on:empty::after{content:"";width:6px;height:6px;border-radius:var(--r-full);background:var(--c)}
 .rail b{max-width:100%;font-size:var(--fs-2);line-height:var(--lh-2);font-weight:500;color:var(--text2);overflow-wrap:anywhere}
 .rail li[aria-current] b{font-weight:600;color:var(--text)}
-.rail .n{max-width:100%;font-size:var(--fs-1);line-height:var(--lh-1);color:var(--text3)}
+.rail .n{max-width:100%;font-size:var(--fs-1);line-height:var(--lh-1);color:var(--text3);overflow-wrap:anywhere}
 /* the workspace page's action bar, goal and Delete panels, and its Overview | Diff tabs (app/diff.js draws the Diff) */
 .wbar,.wrow{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2)} .wbar .gap,.wrow .gap{flex:1} .wgrp{display:flex;flex-wrap:wrap;gap:var(--sp-2)}
 .wbar .btn.tog.on,.wbar .btn.on{background:var(--ds-element-active)} .wbar .btn.tog.on .ic{color:var(--accent-fg)}
@@ -912,7 +912,7 @@ body.gl-hidden *,body.paused *{animation-play-state:paused !important}
 .wgoal small,.wdel .why,.wrow small.why{flex:1;min-width:0;font:var(--ds-type-caption);color:var(--text3)}
 .wdel{box-shadow:inset 2px 0 0 var(--ds-status-crashed-solid)} .wdel h2{font:var(--ds-type-title-sm)} .wdel p{margin:0}
 .wdel .lost{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:var(--sp-2)} .wdel .lost li{display:flex;gap:var(--sp-2);align-items:flex-start;color:var(--ds-status-crashed-fg)}
-.wdel .lost li.kept{color:var(--text)} .wdel .lost span{display:flex;flex-direction:column;gap:2px;min-width:0} .wdel .lost small{font:var(--ds-type-caption);color:var(--text3)}
+.wdel .lost li.kept{color:var(--text)} .wdel .lost span{display:flex;flex-direction:column;gap:2px;min-width:0} .wdel .lost small{font:var(--ds-type-caption);color:var(--text3);overflow-wrap:anywhere}
 .wdel .ok{display:flex;align-items:center;gap:var(--sp-1);color:var(--ds-status-done-fg)} .wdel code{font:var(--ds-type-code)}
 .wtabs{display:flex;gap:var(--sp-1);box-shadow:inset 0 -1px 0 var(--hair)}
 .wtabs button{display:inline-flex;align-items:center;gap:var(--sp-1);height:32px;padding:0 var(--sp-3);border:0;background:none;color:var(--text2);font:var(--ds-type-label);cursor:pointer}
