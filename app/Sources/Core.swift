@@ -148,6 +148,7 @@ final class Core: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
     func flushPersistence() {
+        persistQ.sync {}  // first: an older write still queued there must not land over this final snapshot (#643: a sending mark)
         if let w = transcriptSaveWork {
             w.cancel(); transcriptSaveWork = nil
             let latest = msgs.suffix(300).map(\.saved)
@@ -164,7 +165,6 @@ final class Core: ObservableObject {
             w.cancel(); sentSaveWork = nil
             ud.set(try? JSONEncoder().encode(sent), forKey: "sent")
         }
-        persistQ.sync {}
     }
     static let approvalTTL: TimeInterval = 3600  // matches chat.py APPROVAL_TTL
     /// A reply's choices still open in this chat, asked since you last did anything here: the chat is already asking you,
@@ -610,6 +610,7 @@ final class Core: ObservableObject {
     private func settleAnswer(_ id: UUID) { answersSending.removeValue(forKey: id); unmarkSending(id) }
     /// Its saved Question.sending goes too: this run heard how the answer ended, so a relaunch has nothing to reconcile.
     private func unmarkSending(_ id: UUID) {
+        launchPending.remove(id)
         for i in questions.indices where questions[i].id == id && questions[i].sending != nil { questions[i].sending = nil }
     }
     /// A resolve or a newer ask closed a decision whose answer an earlier run left sending: it stays answered, whatever a lookup said.
@@ -664,7 +665,7 @@ final class Core: ObservableObject {
         var qs = questions, back: [(Question, String)] = []
         for i in qs.indices where ids.contains(qs[i].id) && qs[i].sending != nil && answersSending[qs[i].id] == nil {
             let q = qs[i], heldAt = q.sending?.heldAt
-            qs[i].sending = nil
+            qs[i].sending = nil; launchPending.remove(q.id)  // settled: answered again, it is this run's own send
             let isOpen = recs.contains { r in
                 if let id = q.record { return r["id"] as? String == id }
                 return r["via"] as? String == "ping" && r["question"] as? String == q.text && r["key"] as? String == q.key

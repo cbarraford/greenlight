@@ -4036,10 +4036,27 @@ func runAwaySendingReconcileTests(check: (String, Bool) -> Void) {
           hosts.count == 2 && scheduled.count == 2 && scheduled.last?.secs == 60 && b.waiting.allSatisfy { $0.key != "ws-s" })
     rc = 0
     scheduled.last?.run()
-    check("away sending: the retry finds it still open and reopens it", hosts.count == 3 && b.waiting.contains { $0.key == "ws-s" })
+    check("away sending: the retry finds it still open and reopens it", hosts.count == 3 && b.waiting.contains { $0.key == "ws-s" }
+          && b.msgs.last?.text.contains("back in the Decision Queue") == true)
+    if let again = b.waiting.first(where: { $0.key == "ws-s" }) { b.answer(again, "ok", send: false) }  // answered again, still sending
+    for n in 0..<21 {  // its in-flight entry evicted by 21 newer sends
+        var q = Question(text: "cap2 \(n)?", options: ["ok"], ping: true, key: "cap2-\(n)"); q.host = host
+        b.questions.append(q); b.answer(q, "ok", send: false)
+    }
+    b.ping("#start 0")
+    check("away sending: once reconciled, its re-answer is this run's own send: a later #start doesn't reopen it",
+          hosts.count == 3 && b.questions.first { $0.key == "ws-s" }?.answer == "ok")
+    // A board-only ping's reopen note points at its workspace card, not the queue it isn't in
+    b.ping(#"{"text": "ws-b: board?\nOptions: ok | no", "key": "ws-b", "ping_kind": "goal", "delivery": "board", "record": "r-b"}"#)
+    if let bq = b.questions.first(where: { $0.key == "ws-b" && $0.answer == nil }) { b.answer(bq, "ok", send: false) }
+    b = launch(); openRecs([rec("r-b", "ws-b: board?", "ws-b")])
+    b.ping("#start 0")
+    check("away sending: a reopened board-only ping's note says its workspace card",
+          b.questions.contains { $0.key == "ws-b" && $0.answer == nil } && b.msgs.last?.text.contains("back on its workspace card") == true)
 
     // questions.json keeps an answer still sending however many newer answers there are (the newest 20 others only)
-    var sending = Question(text: "sending?", options: [], ping: true, ts: at(1)); sending.answer = "a"; sending.sending = PendingAnswer(since: at(1), heldAt: nil)
+    var sending = Question(text: "sending?", options: [], ping: true, ts: at(1)); sending.answer = "a"
+    sending.sending = PendingAnswer(since: at(1).addingTimeInterval(-90 * 86400), heldAt: nil)  // however long ago it started
     var settled = Question(text: "settled?", options: [], ping: true, ts: at(1)); settled.answer = "a"
     let newer = (0..<25).map { n -> Question in var q = Question(text: "n\(n)?", options: [], ping: true, ts: at(2)); q.answer = "a"; return q }
     let kept = Core.persisted([sending, settled] + newer)
