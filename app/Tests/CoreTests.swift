@@ -3454,18 +3454,19 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
             .filter { $0["kind"] as? String == "notify" }.map { $0["why"] as? String ?? "" }
     }
     func diagCount() -> Int { Diag.q.sync {}; return ((try? String(contentsOf: Diag.url, encoding: .utf8)) ?? "").split(separator: "\n").count }
-    let c = Core(session: 0), side = Core(session: -9021), fresh = Core(session: -9022), lone = Core(session: -9023)
     let grace = Core.outboxGrace, giveUp = Core.outboxGiveUp, outboxNow = Core.outboxNow
     var tnow = Date()
+    Core.outboxNow = { tnow }  // before the Cores: their launch time is on the test clock too
+    let c = Core(session: 0), side = Core(session: -9021), fresh = Core(session: -9022)
     defer {
         for k in keys { ud.removeObject(forKey: k) }
-        for x in [c, side, fresh, lone] { x.questions = [] }
+        for x in [c, side, fresh] { x.questions = [] }
         ud.removeObject(forKey: "quiet"); Core.outboxGrace = grace; Core.outboxGiveUp = giveUp; Core.outboxNow = outboxNow
     }
-    Core.outboxGrace = 0; Core.outboxNow = { tnow }
+    Core.outboxGrace = 0
     ud.set(false, forKey: "quiet")
     var clock = at(4)
-    for x in [c, side, fresh, lone] { x.awayCalendar = cal; x.awayClock = { clock } }
+    for x in [c, side, fresh] { x.awayCalendar = cal; x.awayClock = { clock } }
     c.ping("#start 0"); side.ping("#start 0")  // their outboxes caught up (fresh's hasn't: a restart)
     c.awayStartMinutes = 1500  // a bad value clamps
     check("away: Settings values persist (clamped) and reach the config notify reads",
@@ -3605,25 +3606,46 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     check("away: and its #start lets them go", c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-x2: dropped?")
     clock = at(4)
     c.ping(#"{"text": "ws-x3: unreachable?\nOptions: ok | no", "key": "ws-x3", "ping_kind": "goal"}"#)
-    clock = at(9); c.outboxExited(host); tnow += 200
-    c.outboxExited(host)  // a failed retry 200 s later: the wait still counts from the first exit
+    clock = at(9); c.outboxExited(host); tnow += Core.outboxGiveUp - 100
+    c.outboxExited(host)  // a failed retry later: the wait still counts from the first exit
     check("away: a host still down after retries holds its pings back until outboxGiveUp", c.flushAwayHeld() == 0)
     tnow += 150
-    check("away: then shows them (5 min since it went down, not since the last retry)",
+    check("away: then shows them (outboxGiveUp since it went down, not since the last retry)",
           c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-x3: unreachable?")
-    c.ping("#start 0")
+    c.ping("#start 0"); tnow += 400  // a real session
+    clock = at(4)
+    c.ping(#"{"text": "ws-x5: flapping?\nOptions: ok | no", "key": "ws-x5", "ping_kind": "goal"}"#)
+    clock = at(9); c.outboxExited(host)  // after a real session: down from now
+    check("away: a tail that drops after a real session holds its pings back afresh", c.flushAwayHeld() == 0)
+    tnow += Core.outboxGiveUp - 100; Core.outboxGrace = 60
+    c.ping("#start 0"); c.outboxExited(host)  // a retry whose tail starts and dies at once: still down since the drop
+    Core.outboxGrace = 0; tnow += 150
+    check("away: a tail that starts and dies on each retry still gives up outboxGiveUp after the drop",
+          c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-x5: flapping?")
+    c.ping("#start 0"); tnow += 400
     clock = at(4)
     c.ping(#"{"text": "ws-x4: slept?\nOptions: ok | no", "key": "ws-x4", "ping_kind": "goal"}"#)
-    clock = at(9); c.outboxExited(host); tnow += 3600  // the tail died, then the Mac slept an hour
+    clock = at(9); c.outboxExited(host); tnow += 3600; Core.outboxGrace = 30  // the tail died, then the Mac slept an hour
     c.outboxWoke()
     check("away: a tail that died before a sleep still holds its pings right after the wake", c.flushAwayHeld() == 0)
-    c.ping("#start 0")
-    check("away: until it starts again", c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-x4: slept?")
+    c.ping("#start 0"); Core.outboxGrace = 0
+    check("away: until it caught up again", c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-x4: slept?")
+    tnow += 400
+    clock = at(4)
+    c.ping(#"{"text": "ws-x6: lid?\nOptions: ok | no", "key": "ws-x6", "ping_kind": "goal"}"#)
+    clock = at(9); c.outboxExited(host); tnow += 3600; Core.outboxGrace = 30
+    c.outboxWoke(); tnow += 20; c.outboxWoke()  // the lid opened, closed, opened again
+    check("away: frequent wakes hold a down host's pings only one grace past the last wake", c.flushAwayHeld() == 0)
+    tnow += 31
+    check("away: not for good", c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-x6: lid?")
+    Core.outboxGrace = 0; c.ping("#start 0")
     let mac = isLocalHost(host) ? "other-host" : "local"
     var local = Question(text: "mac-ws: local?", options: ["ok"], ping: true, ts: at(4), key: "mac-ws", kind: "goal")
     var remote = Question(text: "srv-ws: server?", options: ["ok"], ping: true, ts: at(4), key: "srv-ws", kind: "goal")
     local.host = mac; local.awayHeldAt = at(4); remote.host = host; remote.awayHeldAt = at(4)
-    lone.outboxWoke()  // its launch, on the test clock
+    let lone = Core(session: -9024)  // launched now, on the test clock
+    lone.awayCalendar = cal; lone.awayClock = { clock }
+    defer { lone.questions = [] }
     lone.questions = [local, remote]
     check("away: held pings wait for their own outbox", lone.flushAwayHeld() == 0)
     lone.ping("#start 0", from: mac)
@@ -3632,6 +3654,18 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     tnow += Core.outboxGiveUp + 1
     check("away: a host whose tail never starts (unreachable, or not configured any more) stops holding them back after outboxGiveUp",
           lone.flushAwayHeld() == 1 && lone.lastBanner?["text"] as? String == "srv-ws: server?")
+
+    // A wake gives a host that never started a tail (since launch) one grace too
+    var never = Question(text: "ws-n: never?", options: ["ok"], ping: true, ts: at(4), key: "ws-n", kind: "goal")
+    never.host = host; never.awayHeldAt = at(4)
+    let late = Core(session: -9025)
+    late.awayCalendar = cal; late.awayClock = { clock }
+    defer { late.questions = [] }
+    late.questions = [never]; tnow += 3600; Core.outboxGrace = 30
+    late.outboxWoke()
+    check("away: a wake an hour after launch, no tail yet: its pings wait a grace", late.flushAwayHeld() == 0)
+    tnow += 31; Core.outboxGrace = 0
+    check("away: then show", late.flushAwayHeld() == 1 && late.lastBanner?["text"] as? String == "ws-n: never?")
 
     // Quiet: held items wait while it's on, and show when it's off
     clock = at(4); c.lastBanner = nil

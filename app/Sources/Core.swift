@@ -602,19 +602,27 @@ final class Core: ObservableObject {
     /// When each host's outbox tail last started (#start), by hostNorm: held pings from it wait `outboxGrace` after that, so a
     /// resolve sent while the Mac was off or asleep lands first. A wake restarts the wait. A host whose tail is down (or never
     /// started: one no longer configured) stops holding them back after `outboxGiveUp`.
-    private var outboxReady = [String: Date](), outboxDown = [String: Date]()  // down: since the first exit, kept through failed retries
+    private var outboxReady = [String: Date](), outboxDown = [String: Date]()  // down: since it last went down, kept through failed retries
     private var outboxSince = Core.outboxNow()  // launch (or the last wake): a host that never starts a tail is given up on after outboxGiveUp
     static let defaultOutboxGrace: TimeInterval = 30
     static var outboxGrace = defaultOutboxGrace, outboxGiveUp: TimeInterval = 300
     static var outboxNow: () -> Date = { Date() }  // tests move it
-    /// A wake: every wait starts over, a tail that didn't notice the sleep yet and one that died before it alike.
+    /// A wake: a tail that didn't notice the sleep yet waits its grace again, and a host that's down (or never started) gets at
+    /// least that long too, to reconnect and bring the sleep's resolves, but no more: frequent wakes never hold its pings for good.
     func outboxWoke() {
-        let now = Self.outboxNow()
+        let now = Self.outboxNow(), floor = now.addingTimeInterval(Self.outboxGrace - Self.outboxGiveUp)
         for k in outboxReady.keys { outboxReady[k] = now }
-        for k in outboxDown.keys { outboxDown[k] = now }
-        outboxSince = now
+        for (k, t) in outboxDown { outboxDown[k] = max(t, floor) }
+        outboxSince = max(outboxSince, floor)
     }
-    func outboxExited(_ h: String) { outboxReady[hostNorm(h)] = nil; outboxDown[hostNorm(h)] = outboxDown[hostNorm(h)] ?? Self.outboxNow() }
+    /// A tail exited. It counts as down from now only if it had been up past its grace; a start that died at once (a retry that
+    /// can't run, an unreachable host) keeps the earlier time, so the give-up still comes.
+    func outboxExited(_ h: String) {
+        let k = hostNorm(h), now = Self.outboxNow()
+        let wasUp = outboxReady[k].map { now.timeIntervalSince($0) >= Self.outboxGrace } ?? false
+        outboxReady[k] = nil
+        if wasUp || outboxDown[k] == nil { outboxDown[k] = now }
+    }
     private func outboxCaughtUp(_ h: String) -> Bool {
         let k = hostNorm(h), now = Self.outboxNow()
         if let r = outboxReady[k] { return now.timeIntervalSince(r) >= Self.outboxGrace }
@@ -1878,7 +1886,7 @@ final class Core: ObservableObject {
     func ping(_ l: String, from h: String = host) {
         if l.hasPrefix("#start ") {
             setSeen(Int(l.dropFirst(7).trimmingCharacters(in: .whitespaces)) ?? 0, h)
-            outboxReady[hostNorm(h)] = Self.outboxNow(); outboxDown[hostNorm(h)] = nil
+            outboxReady[hostNorm(h)] = Self.outboxNow()
             if sameHost(h, host) { serverConnected = true; syncConnected() }
             return
         }
