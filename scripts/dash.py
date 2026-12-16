@@ -2600,6 +2600,11 @@ def run_fresh(name, prompt, worktree_id, avoid_agent, *, expected=None):
         with ws_state.lock():
             fresh, active = next(((item, worker) for item, worker in live_agents().values()
                                   if item["worktreeId"] == worktree_id), (None, None))
+            if fresh and expected is not None:
+                # Both live reads can postdate an edit. A backfilled goal can differ from the scanned comment.
+                scanned = expected.get("comment", expected.get("goal"))
+                if (fresh.get("comment") or "").strip() != (scanned or "").strip():
+                    raise asks.StaleAnswer("its live goal changed since you were asked")
             if (not fresh or any(fresh.get(k) != w.get(k) for k in ("branch", "comment", "linkedPR", "linkedGitLabMR"))
                     or (active or {}).get("state") in ("working", "waiting")):
                 raise RuntimeError("The workspace changed before the fallback could start" if retry else "The workspace changed before launch")

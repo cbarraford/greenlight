@@ -1332,9 +1332,12 @@ def test_loop_hint_button_alone_does_not_reset_the_budget(member, gl_home):
     assert autonomy.loop_state("agent-stuck", ws=[r["id"]], recs=[typed]) is None
 
 @pytest.mark.parametrize("fallback", [False, True])
-@pytest.mark.parametrize("change", ["head", "rebase"])
+@pytest.mark.parametrize("change", ["head", "rebase", "park", "clear"])
 def test_fresh_rechecks_scan_after_routing_and_before_each_launch(member, gl_home, monkeypatch, fallback, change):
     r, _ = member
+    if change == "park":
+        # An unchanged blank comment must still allow the first attempt with a backfilled goal.
+        r.update(comment="", _goal_backfill=True)
     _tripped_loop(r, gl_home)
     monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex", "gemini"])
     monkeypatch.setattr(dash, "poke_streams", lambda: None)
@@ -1345,10 +1348,14 @@ def test_fresh_rechecks_scan_after_routing_and_before_each_launch(member, gl_hom
     launched = []
 
     def live():
-        if bool(launched) == fallback:
+        comment = r.get("comment", r["goal"])
+        if bool(launched) == fallback and change in ("park", "clear"):
+            # No rescan. On the first attempt even the initial live lookup sees the edit.
+            comment = "Do not dispatch (parked)" if change == "park" else ""
+        elif bool(launched) == fallback:
             moved = r | ({"mr": r["mr"] | {"sha": "new-head"}} if change == "head" else {"rebase": True})
             (gl_home / "last.json").write_text(json.dumps({"rows": [moved]}))
-        return {"w1": ({"worktreeId": r["id"], "branch": r["branch"]}, None)}
+        return {"w1": ({"worktreeId": r["id"], "branch": r["branch"], "comment": comment}, None)}
 
     def launch(*args):
         launched.append(args[args.index("--agent") + 1])
