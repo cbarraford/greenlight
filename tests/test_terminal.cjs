@@ -910,6 +910,10 @@ test("Jump (⌘J) lists and matches only workspaces and tabs in the window's pro
   await page.click("#dlg label:has-text('Platform') input");
   await page.click("#dlg button.pri");
   assert.equal(await page.textContent("#shead .ttl"), "Platform");
+  // Sidebar must not leak out-of-scope open tabs (/w/review) into No Man's Land
+  const sideNames = await names(page);
+  assert.ok(!sideNames.includes("review"), "out-of-scope open tab hidden from sidebar: " + sideNames.join(","));
+  assert.ok(!(await page.$$eval("#tree .grp", d => d.map(x => x.textContent))).some(t => t.startsWith("No Man's Land")), "no leaked No Man's Land group");
   // Real ⌘J shortcut on the narrowed window (Platform: acme/widgets + /notes; excludes octo/greenlight's sidebar & review)
   await page.keyboard.press("Meta+j");
   await page.waitForSelector("#pal:not([hidden])");

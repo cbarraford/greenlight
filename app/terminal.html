@@ -3584,9 +3584,9 @@ function chips(m, w = {}){
 const SECS = [["ws", "Workspaces"], ["quiet", "Waiting on others"], ["done", "Done"]];
 const isShut = k => k === "§done" ? !shut.has(k) : shut.has(k);  // ponytail: Done starts shut, so "§done" in `shut` means open
 function sideGroups(){
-  // a workspace that's gone from every ADE stays while it has open terminals
+  // a workspace that's gone from every ADE stays while it has open terminals (within this window's project scope)
   const vis = visTrees();
-  const all = [...vis, ...[...new Set(tabs.map(x => x.ws))].filter(ws => ws && ws[0] !== "@" && !vis.some(w => w.path === ws)).map(ws => ({project: made.get(ws) || "", name: ws.split("/").pop(), path: ws}))];
+  const all = [...vis, ...[...new Set(tabs.filter(tabInView).map(x => x.ws))].filter(ws => ws && ws[0] !== "@" && !vis.some(w => w.path === ws)).map(ws => ({project: made.get(ws) || "", name: ws.split("/").pop(), path: ws}))];
   const sec = w => needsYou(w) ? "ws" : w.parked ? "quiet" : ["quiet", "done"].includes(w.state) ? w.state : "ws";  // as Center: asked lifts, parked waits
   const mine = w => needsYou(w) || w.state === "raised" && !w.parked ? 0 : 1;
   all.sort((a, b) => mine(a) - mine(b));
