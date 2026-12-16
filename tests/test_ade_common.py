@@ -1562,6 +1562,8 @@ def test_claude_suggesting_a_next_step_is_not_asking_for_one(gl_home):
                   ["⏺ Done. Applied your preference.", "  Next: run the tests."],
                   ["⏺ Done. Used your selection.", "  Next: run the tests."],
                   ["⏺ Fixed the build after your feedback. Next: run the tests."],
+                  ["⏺ Done. After your feedback, I fixed the build. Next: run tests."],
+                  ["⏺ Done. After your feedback, tests can run locally. Next: run tests."],
                   ["⏺ Done. Addressed your feedback.", "  Next: run the tests."],
                   ["⏺ I pushed. Next: run the tests."], ["● Checks passed. Next: run the tests."],
                   [CLAUDE_IDLE[0], "  Next: run a smoke test."], ["⏺ All checks passed.", "  I recommend a smoke test."]):
@@ -1591,7 +1593,9 @@ def test_claude_suggesting_a_next_step_is_not_asking_for_one(gl_home):
         pane = ["⏺ Fixed the build.", *("  " + followup).splitlines(), "❯ "]
         assert _native_reply("claude", pane, "waiting_for_user")[1]["next"]["owner"] == "me", followup
     pane = ["⏺ Fixed the build.", "  Next: /goal Verify the changes.", *footer]
-    for wrapped in (["⏺ Please approve the migration. I", "fixed the build. Next: run tests.", "❯"],
+    for wrapped in (["⏺ Done. After your selection, I’ll proceed. Next: run the tests.", "❯"],
+                    ["⏺ Done. After your selection,", "  I will proceed.", "  Next: run tests.", "❯"],
+                    ["⏺ Please approve the migration. I", "fixed the build. Next: run tests.", "❯"],
                     ["⏺ Fixed the build, your review first.", "  Next: run the tests.", "❯"],
                     ["⏺ Done — your selection first.", "  Next: run the tests.", "❯"],
                     ["⏺ Fixed the build, your", "  selection first.", "  Next: run the tests.", "❯"],
