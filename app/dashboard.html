@@ -3445,18 +3445,22 @@ function fsSpans(acts, now){  // acts oldest first → stage spans (owner change
   const prior = first && FS_ST.exec(first.summary);
   if (prior?.[1] && num(first.secs) > 0) {
     const t0 = num(first.ts) - num(first.secs);
-    stages.push(st = {step: prior[1], at: "", t0, t1: now, own: prior[2], ot: t0, idle: 0});
+    stages.push(st = {step: prior[1], at: "", t0, t1: now, open: true, own: prior[2], ot: t0, idle: 0});
   }
   acts.forEach((e, i) => {
     const t = num(e.ts), m = e.kind === "stage" && FS_ST.exec(String(e.summary || ""));
     if (m) {
       if (st && fsWaiting(st)) st.idle += t - st.ot;
-      if (st && st.step === m[4]) {
-        if (st.own === "ci" && st.step === "no_conflicts") { st.sha = e.sha; st.target = e.target }
+      const same = st && st.step === m[4];
+      // The writer already suppresses repeat polls. A pending → pending move marks a new revision.
+      const checkBoundary = same && st.step === "no_conflicts" && (st.own === "ci" || m[5] === "ci");
+      if (same && !checkBoundary) {
+        if (!st.sha) { st.sha = e.sha; st.target = e.target }
         st.own = m[5]; st.ot = t; return;
       }
+      const from = same ? st.from : st?.step || m[1] || "";
       if (st) st.t1 = t;
-      stages.push(st = {step: m[4], from: st?.step || m[1] || "", sha: e.sha, target: e.target, at: m[3] || "", t0: t, t1: now, open: true, own: m[5], ot: t, idle: 0});
+      stages.push(st = {step: m[4], from, sha: e.sha, target: e.target, at: m[3] || "", t0: t, t1: now, open: true, own: m[5], ot: t, idle: 0});
       stages.forEach(s => { if (s !== st) s.open = false });
       return;
     }
@@ -3474,9 +3478,27 @@ function fsSpans(acts, now){  // acts oldest first → stage spans (owner change
   });
   return {stages, runs, holds, waits};
 }
+// Keep the timeline intact, but pause the active step across an inconclusive check on the same revision.
+function fsTimed(stages){
+  const timed = [];
+  for (let i = 0; i < stages.length; i++) {
+    const s = stages[i], prev = timed.at(-1), next = stages[i + 1];
+    const same = x => prev?.sha && x.sha === prev.sha && x.target === prev.target;
+    if (s.step === "no_conflicts" && s.own === "ci" && same(s)) {
+      if (!next) { timed.pop(); continue }  // still waiting, no completed sample
+      if (same(next) && next.step === prev.step) {
+        timed[timed.length - 1] = {...next, t0: prev.t0, idle: prev.idle + s.t1 - s.t0 + next.idle};
+        i++;
+        continue;
+      }
+    }
+    timed.push(s);
+  }
+  return timed;
+}
 function fsUsual(all, now){  // step → its median time across every workspace in full send, from 5 finished spans up (rule 2 stays quiet below that)
   const by = {};
-  for (const q of all) for (const s of fsSpans(fsAsc(arr(q.activity).filter(e => e && typeof e === "object")), now).stages)
+  for (const q of all) for (const s of fsTimed(fsSpans(fsAsc(arr(q.activity).filter(e => e && typeof e === "object")), now).stages))
     if (!s.open && s.t1 - s.t0 > s.idle) (by[s.step] ||= []).push(s.t1 - s.t0 - s.idle);
   return Object.fromEntries(Object.entries(by).filter(([, v]) => v.length >= 5).map(([k, v]) => {
     v.sort((a, b) => a - b);
@@ -3509,7 +3531,7 @@ function fsOff(acts, sp, usual, steps = [], done = false){  // what's off, worst
       ev: "Went back from " + andJoin(moves.map(x => `${name(x.from)} at ${fsClock(x.t0)}`)) + (ref ? `. A hold for ${ref} came first` : "")});
   }
   const mergedAt = acts.reduce((m, e) => e.kind === "merge" && e.ok !== false ? Math.max(m, num(e.ts)) : m, 0);
-  for (const s of sp.stages) {  // 3. a step that took (or is still taking) far longer than it usually does
+  for (const s of fsTimed(sp.stages)) {  // 3. a step that took (or is still taking) far longer than it usually does
     const u = usual[s.step], d = s.t1 - s.t0 - s.idle;
     const skipOpen = s.open && (done || fsWaiting(s) || mergedAt >= s.t0);
     if (!skipOpen && u && !FS_NOSLOW.has(s.step) && d >= 5 * u && d - u >= 3600)  // past 5× and an hour over: step times are long-tailed, and milder hits flagged most real logs

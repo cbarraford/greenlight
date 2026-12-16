@@ -435,6 +435,22 @@ def _settle_reworded(row, tick, answer, *, picked, **extra):
         assert recs[-1]["choice"] is None and recs[-1]["picked"] == picked
 
 
+def test_new_hold_reasks_after_same_second_answer(pending_repair, monkeypatch):
+    row, _, _, tick = pending_repair
+    now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
+    _settle_reworded(row, tick, REWORDED[0]["label"], picked=0, did="done")
+    old = decisions.load()[-1]
+    card = ws_state.load(row["card"])
+    card.pop("rereview_hold")
+    ws_state.save(card)
+    assert "fail-closed" in tick()[0]
+    hold = ws_state.load(row["card"])["rereview_hold"]
+    assert hold["ts"] == old["answered"] and hold["consumed"] == old["id"]
+    assert len(decisions.load()) == 2 and decisions.is_open(decisions.load()[-1])
+    assert "awaits" in tick()[0]
+
+
 def test_new_hold_does_not_wait_forever_on_an_older_answer(pending_repair, monkeypatch):
     row, prompts, audits, tick = pending_repair
     _settle_reworded(row, tick, REWORDED[0]["label"], picked=0, did="done")

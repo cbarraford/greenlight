@@ -151,6 +151,22 @@ def test_github_recheck_preserves_attempts_until_conflict_confirmed(gl_home):
         "verified/agent → no_conflicts/agent", "no_conflicts/agent → no_conflicts/ci", "no_conflicts/ci → no_conflicts/agent",
     ]
 
+    ws_state.observe(pending | {"mr": pending["mr"] | {"sha": ""}}, recs=[])
+    ws_state.observe(pending, recs=[])
+    updated = pending | {"mr": pending["mr"] | {"sha": "123456789abcdef"}}
+    for _ in range(2):
+        card, _ = ws_state.observe(updated, recs=[])
+    stages = [e for e in card["activity"] if e["kind"] == "stage"]
+    assert [e["sha"] for e in stages[:2]] == ["123456789abc", "same"]
+    assert stages[0]["summary"] == "no_conflicts/ci → no_conflicts/ci"
+    assert stages[2]["sha"] == ""
+    retargeted = updated | {"mr": updated["mr"] | {"target_branch": "stable"}}
+    for _ in range(2):
+        card, _ = ws_state.observe(retargeted, recs=[])
+    checks = [e for e in card["activity"] if e["kind"] == "stage"]
+    assert [e["target"] for e in checks[:2]] == ["stable", "main"]
+    assert checks[0]["sha"] == checks[1]["sha"] == "123456789abc"
+
 
 def test_ws_state_cli_show_and_steward(gl_home, monkeypatch, capsys):
     rows = [{

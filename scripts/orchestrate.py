@@ -1592,8 +1592,13 @@ def _rereview_fail_closed(r, name, sha, target, summary, reason):
         if previous.get("ping_key") == ping_key and not r.get("_retry_review"):
             hold["ts"] = previous["ts"]  # an answer during the automatic retry still applies
             hold |= {f: previous[f] for f in ("consumed", "auto_id") if previous.get(f)}
-        if r.get("_retry_review"):
+        elif r.get("_retry_review"):
             hold["consumed"] = r["_retry_review"]
+        else:
+            # An earlier question can have been answered in this same second, before this new hold existed.
+            prior = fork_record(hold, ws_state.decision_records())
+            if prior and greenlight._is_num(prior.get("answered")):
+                hold["consumed"] = prior.get("id") or prior["answered"]
         c.update(steward_head=sha, steward_pending_rereview_sha=sha, rereview_hold=hold | {"delivering": True})
         ws_state.append_activity(c, f"{reason} at {sha[:8]} (fail-closed)", kind="rereview",
                                  step=r["next"].get("step", ""), sha=sha, target=target, detail=summary, ok=False)

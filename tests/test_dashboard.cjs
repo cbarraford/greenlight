@@ -1952,6 +1952,7 @@ test("full send: an unchanged PR and a pending conflict check aren't two rebases
   p.owner = "agent"; p.mr.conflicts = true; p.sig += "-confirmed";
   await page.evaluate(s => mc.update(s), s);
   assert.equal(await page.textContent("#fs-plan-c .fsnow"), "Conflicts");
+  assert.ok(await page.locator(".fsfl[data-fs=plan-c] .fsbar[title^='Conflicts']").count() >= 3, "separate pending and confirmed bars");
   assert.equal(await page.textContent(".fsoff b"), "Back to Conflicts 2× in 6h");
   assert.doesNotMatch(await page.textContent(".fsoff"), /restarts CI/);
   assert.ok(await page.locator(".fsfleet .fspin").evaluate(pin => {
@@ -1964,6 +1965,27 @@ test("full send: an unchanged PR and a pending conflict check aren't two rebases
     const box = pin.getBoundingClientRect(), view = pin.closest(".fslsc").getBoundingClientRect();
     return box.left >= view.left && box.right <= view.right && document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === pin;
   }), "the alert's numbered pin is out of view");
+});
+test("full send: pending checks preserve confirmed heads and pause the active clock", async page => {
+  const result = await page.evaluate(() => {
+    const stage = (ts, summary, sha = "a") => ({ts, kind: "stage", summary, sha, target: "main"});
+    const conflicts = [stage(1, "verified/agent → no_conflicts/agent"), stage(2, "no_conflicts/agent → no_conflicts/ci", "b"),
+      stage(3, "no_conflicts/ci → no_conflicts/agent", "b"), stage(4, "no_conflicts/agent → no_conflicts/ci", "b")];
+    const alerts = a => fsOff(a, fsSpans(a, 5500), {verified: 600}).map(o => o.rank);
+    const median = a => fsUsual(Array(5).fill({activity: a.slice().reverse()}), 5500).verified ?? null;
+    const clipped = [{...stage(5000, "verified/agent → verified/me"), secs: 4900}];
+    const active = [stage(10, "(new) → verified/agent"), stage(2710, "verified/agent → no_conflicts/ci")];
+    const resumed = [...active, stage(2800, "no_conflicts/ci → verified/agent")];
+    const waiting = [...clipped, stage(5100, "verified/me → no_conflicts/ci")];
+    const changed = [...active, stage(2800, "no_conflicts/ci → no_conflicts/ci", "b")];
+    const boundary = {...changed.at(-1), secs: 90};
+    const retargeted = {...boundary, ts: 2900, target: "stable"};
+    const checks = fsSpans([boundary, retargeted], 3000).stages.map(s => [s.t0, s.t1, s.sha || "", s.target || ""]);
+    return [checks, median(changed), median(waiting), median([...waiting, stage(5200, "no_conflicts/ci → verified/agent")]), alerts(conflicts), alerts(clipped), median(clipped), median(active), alerts(resumed), median(resumed),
+      median([...resumed, stage(5500, "verified/agent → ready/agent")]), alerts([...active, stage(2800, "no_conflicts/ci → verified/agent", "b")])];
+  });
+  assert.deepEqual(result, [[[2710, 2800, "", ""], [2800, 2900, "b", "main"], [2900, 3000, "b", "stable"]],
+    2700, null, null, [2], [], null, null, [3], null, 5400, []]);
 });
 test("full send: step times and their baseline exclude holds without double counting a wait on you", async page => {
   const timing = await page.evaluate(() => {
