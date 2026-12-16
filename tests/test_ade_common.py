@@ -1386,7 +1386,8 @@ def test_final_question_survives_the_reply_bullet_wrap_and_turn_time(gl_home):
     ):
         box = {"codex": "›", "claude": "❯", "agy": ">"}[agent]
         for end in ([box], footer):
-            for reply in (["Should I push?"], ["Rebased.", "  Should I push?"], ["Done. Should I push?"], ["Want me to push?"], ["Want me", "  to push?"],
+            for reply in (["Ready for me to push?"], ["Push now?"], ["Okay to proceed?"], ["Any objections?"],
+                          ["Should I push?"], ["Rebased.", "  Should I push?"], ["Done. Should I push?"], ["Want me to push?"], ["Want me", "  to push?"],
                           ["Which version should I keep", "  for the last change in the", "  client before the next build,",
                            "  the old one or the new", "  version?"], ["Rebased.", "  Should I", "  push?"]):
                 pane = [lead + reply[0], *reply[1:], *end]
@@ -1432,6 +1433,9 @@ def test_a_question_in_history_tool_output_or_a_draft_is_not_a_reply():
     for pane, expected in (
         (["• Should I push?", "• Tests passed.", "›"], "finished"),
         (["• Should I push?", "usage: example --help | -?", "›"], "finished"),
+        (["> Please repeat", "  Should I push?", ">"], "finished"),
+        (["> Please repeat", "  Should I", "  push?", "", RULE, ">", RULE, AGY_BAR], "finished"),
+        (["> Please repeat", "", "  Should I", "  push?", "", RULE, ">", RULE, AGY_BAR], "waiting_for_user"),
         (["› Done. Should I push?", "›"], "finished"),
         (["› A user message that wraps.", "  Should I push?", "›"], "finished"),
         (["• Should I push?", "› Hold my draft. Should I push?", "", CODEX_STATUS], "unsent_draft"),
@@ -1465,10 +1469,12 @@ def test_claude_suggesting_a_next_step_is_not_asking_for_one(gl_home):
         state, ws = _native_reply("claude", ["⏺ Fixed the build.", *end], "waiting_for_user")
         assert state == "done" and ws["agent"]["screen"]["state"] == "finished" and ws["next"]["owner"] == "agent"
         assert "asking" not in ws["agent"]
-    for reply in (["● Done. Next: run the tests."], ["⏺ Tests passed", "  Next: run a smoke test."],
+    for reply in (["⏺ Fixed the build. Next: you can run the tests."], ["⏺ Fixed your build. Next: run the tests."], ["⏺ Fixed the build. Next: run your tests."],
+                  ["● Done. Next: run the tests."], ["⏺ Tests passed", "  Next: run a smoke test."],
                   [CLAUDE_IDLE[0], "  Next: run a smoke test."], ["⏺ All checks passed.", "  I recommend a smoke test."]):
         assert _native_reply("claude", [*reply, *footer], "waiting_for_user")[1]["next"]["owner"] == "agent"
-    for lead in ("Which version should I keep?", "Please approve the migration first.", "I need your decision.",
+    for lead in ("Your input is required.", "You must act first.", "Your feedback first.",
+                 "Which version should I keep?", "Please approve the migration first.", "I need your decision.",
                  "Waiting for permission.", "The gate is blocked.", "Please choose a target.",
                  "Authorization required before publishing.", "Paused until explicit consent.", "I require a decision before continuing."):
         pane = ["⏺ Fixed the build.", "  " + lead, "  Next: /goal Verify the changes.", *footer]
