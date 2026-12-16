@@ -1914,6 +1914,70 @@ test("full send: a selected row shows its log, with times, models and how sure C
   await page.click("#fs-pret");
   assert.deepEqual((await posts(page, "fullsend")).map(m => [m.op, m.name]), [["off", "plan-c"]]);
 });
+test("full send: an unchanged PR and a pending conflict check aren't two rebases", async page => {
+  const now = Math.floor(Date.now() / 1000), s = fsSnap(), p = s.pucks.at(-1);
+  const move = (minutes, from, to, sha) => ({ts: now - minutes * 60, kind: "stage", sha, target: "main", summary: `${from} → ${to}`});
+  Object.assign(p, {step: "no_conflicts", owner: "ci", steps: ["mr_open", "no_conflicts", "verified"], step_index: 1,
+    agent: {state: "idle"}, mr: {iid: 7, conflicts: null}, activity: [
+      move(1, "verified/agent", "no_conflicts/ci", "b"),
+      move(2, "no_conflicts/me", "verified/agent", "b"),
+      move(5, "verified/me", "no_conflicts/me", "a"),
+      move(6, "no_conflicts/me", "verified/me", "a"),
+      move(90, "verified/working", "no_conflicts/me", "a")]});
+  await page.evaluate(s => mc.update(s), s);
+  await page.click("#bar .seg button[data-view=fullsend]");
+  assert.equal(await page.locator(".fsoff").count(), 0);
+  assert.match(await page.textContent(".fsfl[data-fs=plan-c] .fsfnow"), /Checking conflicts/);
+  await page.setViewportSize({width: 480, height: 900});
+  assert.ok(await page.isVisible("#fs-plan-c .fsnow"));
+  assert.deepEqual(await page.evaluate(p => [stepNote("no_conflicts", 1, 1, p, {}), stepNote("no_conflicts", 1, 1, p, {conflicts: false})], p),
+    [["checking", "run"], ["clean", null]]);
+  p.activity.unshift(move(0, "no_conflicts/ci", "no_conflicts/agent", "b"));
+  p.owner = "agent"; p.mr.conflicts = true; p.sig += "-confirmed";
+  await page.evaluate(s => mc.update(s), s);
+  assert.equal(await page.textContent("#fs-plan-c .fsnow"), "Conflicts");
+  assert.equal(await page.textContent(".fsoff b"), "Back to Conflicts 2× in 6h");
+  assert.doesNotMatch(await page.textContent(".fsoff"), /restarts CI/);
+  assert.ok(await page.locator(".fsfleet .fspin").evaluate(pin => {
+    const box = pin.getBoundingClientRect(), lane = pin.closest(".fslt").getBoundingClientRect();
+    return box.left >= lane.left && box.right <= lane.right;
+  }), "fleet pin clipped at Now");
+  await page.click(".fsoff button");
+  assert.equal(await page.textContent("#fsoff-1 b"), "Back to Conflicts 2× in 6h");
+  assert.ok(await page.locator(".fslanes button.fspin").evaluate(pin => {
+    const box = pin.getBoundingClientRect(), view = pin.closest(".fslsc").getBoundingClientRect();
+    return box.left >= view.left && box.right <= view.right && document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === pin;
+  }), "the alert's numbered pin is out of view");
+});
+test("full send: step times and their baseline exclude holds without double counting a wait on you", async page => {
+  const timing = await page.evaluate(() => {
+    const now = 14460;
+    const acts = [
+      {ts: 60, kind: "stage", summary: "(new) → no_conflicts/agent"},
+      {ts: 300, kind: "full_send", summary: "Waiting on sibling · #7"},
+      {ts: 7200, kind: "stage", summary: "no_conflicts/agent → no_conflicts/me"},
+      {ts: 7300, kind: "full_send", summary: "Decision required · Push the branch?"},
+      {ts: 14100, kind: "stage", summary: "no_conflicts/me → no_conflicts/agent"}];
+    const sp = fsSpans(acts, now);
+    const activity = [...acts, {ts: now, kind: "stage", summary: "no_conflicts/agent → ci_green/ci"}].reverse();
+    const sample = (owner, secs) => ({activity: [{ts: now, kind: "stage", secs, summary: `no_conflicts/${owner} → ci_green/ci`}]});
+    const even = [sample("me", 9000), sample("ci", 9000), ...[30, 60, 120, 180, 240, 600].map(t => sample("agent", t))];
+    return [fsOff(acts, sp, {no_conflicts: 600}).length, fsUsual(Array(5).fill({activity}), now).no_conflicts, fsUsual(even, now).no_conflicts];
+  });
+  assert.deepEqual(timing, [0, 600, 150]);
+});
+test("full send: a failed first scan offers a retry instead of reporting an empty fleet", async page => {
+  await page.evaluate(() => {
+    mc.update({ts: Date.now() / 1000, scanned: 0, pucks: [], scan_error: {ts: Date.now() / 1000, msg: "Host unreachable"}});
+    mc.paletteAction("view", "fullsend");
+  });
+  assert.match(await page.textContent(".fsempty"), /Host unreachable/);
+  assert.equal(await page.textContent("#foot .live"), "Connected");
+  await page.click(".fsempty button");
+  assert.equal((await posts(page, "rescan")).length, 1);
+  await page.evaluate(s => mc.update(s), fsSnap());
+  assert.ok(await page.isVisible("#fs-plan-c"));
+});
 // A synthetic replay of a full-send log with five things off (issue 606): back to Conflicts twice, a slow CI run, the wrong agent twice, a flapping test Mac wait
 function swimLog(now){
   const m = 60, L = [], st = (t, a, b, secs) => L.push({ts: now - t, kind: "stage", step: b.split(" ")[1].split("/")[0], summary: `${a} → ${b}`, secs});
@@ -2944,6 +3008,16 @@ test("full send: an answer on one host's twin moves only that row; the other hos
   assert.deepEqual(await page.evaluate(() => [ui.ansd["plan-c"].state, ui.snap.pucks.filter(p => p.name === "plan-c").map(p => [p._runHost, p.answering?.state || null])]),
     ["sent", [["srv", "sent"], ["mac", null]]], "the Mac's twin took the server's answer");
   assert.deepEqual(page._errs || [], []);
+});
+test("full send: resizing with Answer pressed keeps the click", async page => {
+  const s = fsSnap();
+  s.pucks.at(-1).state = "needs";
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  await page.hover("#fsans-plan-c");
+  await page.mouse.down();
+  await resizeTo(page, 1300, 820);
+  await page.mouse.up();
+  assert.ok(await page.isVisible(".sheet"));
 });
 test("full send: a long question scrolls on its own, with every answer, the reply field and Jump in view", async page => {
   const opts = ["Push it", "Compare first", "Fix it first", "Leave it"], text = "plan-c: Push the fix?\n\n" + Array.from({length: 30}, (_, i) => `Line ${i} of what happened before this question was asked.`).join("\n\n") +

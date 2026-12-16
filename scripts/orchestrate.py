@@ -1367,7 +1367,8 @@ def _review_question_delivered(hold):
     ans = fork_answer(hold, records) or {}
     if ans.get("answer_via") == "auto" and ans.get("id") != hold.get("consumed"):
         return True  # Full send answered it itself: its carried-out answer stands in for the user's, even once its key was let go
-    if hold["ping_key"] not in greenlight.pinged():
+    sent = greenlight.pinged().get(hold["ping_key"])
+    if not greenlight._is_num(sent) or sent < hold.get("ts", 0):
         return False
     if not hold.get("consumed"):
         return True
@@ -1424,6 +1425,10 @@ def _review_plan(r, card, sha, target, records):
         if time.time() >= hold["retry_at"]:
             return action
         return {"do": "skip", "why": "diff re-review awaits a fresh audit", "recheck_at": hold["retry_at"]}
+    # Older holds can share the key of an already answered question. Restore the missing question, never reuse its answer.
+    old = fork_record(hold, records) if not ans else None
+    if old and greenlight._is_num(old.get("answered")) and _hold_answer(old, hold, r) == "release":
+        return {"do": "skip", "why": "diff re-review needs a new question", "ask_review": hold["ts"]}
     return {"do": "skip", "why": "diff re-review awaits a retry or new evidence"}
 
 
@@ -1562,9 +1567,16 @@ def _rereview_live_ready(r, peers):
     return None
 
 
+def _ask_review_retry(r, name, hold, reason):
+    url = (r.get("mr") or {}).get("web_url") or ""
+    # Full send can choose an acting answer. Retries and overrides stay with the user.
+    return greenlight.ping(f"{name}: {reason.lower()} at {hold['sha'][:8]} ({hold.get('summary') or 'see the audit'}). {url}\nOptions: retry on next tick | leave it",
+                           key=hold["ping_key"], ws=[r["id"]], kind="agent-stuck", ask=True)
+
+
 def _rereview_fail_closed(r, name, sha, target, summary, reason):
     """Record a fail-closed diff re-review error/stall and ping the user without advancing steward_reviewed_sha."""
-    key, ref, mr = r["card"], ref_of(r), r.get("mr") or {}
+    key, ref = r["card"], ref_of(r)
     ping_key = f"@rereview:{key}:{sha[:12]}"
     hold = {"sha": sha, "target": target, "ping_key": ping_key, "ts": int(time.time()), "summary": summary[:500]}
     if reason == "Re-review fix dispatch failed" and fullsend.is_member(r):
@@ -1587,10 +1599,7 @@ def _rereview_fail_closed(r, name, sha, target, summary, reason):
                                  step=r["next"].get("step", ""), sha=sha, target=target, detail=summary, ok=False)
         ws_state.save(c)
     if r.get("_retry_review") or not _review_question_delivered(hold):
-        url = mr.get("web_url") or ""
-        # Full send may give an acting answer (asks.ACTING) itself; the retry, "accept" and overrides stay yours (asks.compose)
-        sent = greenlight.ping(f"{name}: {reason.lower()} at {sha[:8]} ({hold['summary']}). {url}\nOptions: retry on next tick | leave it",
-                               key=ping_key, ws=[r["id"]], kind="agent-stuck", ask=True)
+        sent = _ask_review_retry(r, name, hold, reason)
         if not sent:
             return [f"left {name}: diff re-review failed closed, retry question could not be delivered"]
         if aid := _auto_answer_id(sent.get("asked")):
@@ -3696,6 +3705,12 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
     if a["do"] == "dispatch" or (a["do"] == "fork" and a.get("verdict")):
         return _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers)
     if a["do"] in ("skip", "fork"):
+        if a.get("ask_review"):
+            card = ws_state.load(key)
+            if (_steward_plan_guard(r, card) or {}).get("ask_review") == a["ask_review"]:
+                if not _ask_review_retry(r, name, card["rereview_hold"], "Diff re-review blocked"):
+                    return [f"left {name}: diff re-review retry question could not be delivered"]
+                return [f"asked {name}: retry the blocked diff re-review"]
         if a.get("local_hold"):
             _ask_local_hold(r, a)
         if a.get("recheck_at"):

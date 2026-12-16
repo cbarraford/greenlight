@@ -2447,6 +2447,13 @@ def approvals_needed(mr):
                 or mr.get("detailed_merge_status") in ("not_approved", "requested_changes"))
 
 
+def gh_conflicts(pr):
+    """GitHub can already report DIRTY while mergeable is still UNKNOWN."""
+    if pr.get("mergeStateStatus") == "DIRTY":
+        return True
+    return {"CONFLICTING": True, "MERGEABLE": False}.get(pr.get("mergeable"))
+
+
 def gh_pr(project, number):
     """A GitHub PR in the GitLab MR shape mr_details returns. The gh user (the viewer) becomes ME,
     so every author/approver test in check() and evaluate() reads the same for both forges."""
@@ -2467,11 +2474,14 @@ def gh_pr(project, number):
     requested = [r["requestedReviewer"].get("login") or r["requestedReviewer"].get("name")
                  for r in p["reviewRequests"]["nodes"] if r.get("requestedReviewer")]
     mss, decision = p["mergeStateStatus"], p["reviewDecision"]
+    conflicts = gh_conflicts(p)
     if p["state"] != "OPEN":
-        status = None
+        status, conflicts = None, bool(conflicts)
+    elif conflicts is None:
+        status = "checking"  # Even a draft needs a fresh read after the base moves.
     elif p["isDraft"]:
         status = "draft_status"
-    elif p["mergeable"] == "CONFLICTING" or mss == "DIRTY":
+    elif conflicts:
         status = "conflict"
     elif mss == "BEHIND":
         status = "need_rebase"
@@ -2492,7 +2502,7 @@ def gh_pr(project, number):
               for c in (roll or {}).get("contexts", {}).get("nodes", [])]
     return {
         "iid": p["number"], "web_url": p["url"], "title": p["title"], "description": p.get("body"), "state": GH_STATE[p["state"]], "draft": p["isDraft"],
-        "author": user(p["author"]), "has_conflicts": p["mergeable"] == "CONFLICTING",
+        "author": user(p["author"]), "has_conflicts": conflicts,
         "assignees": [user(a) for a in p["assignees"]["nodes"]],
         "reviewers": [{"username": n} for n in dict.fromkeys(requested + [u for _, u in reviews])],
         "milestone": p["milestone"], "labels": [l["name"] for l in p["labels"]["nodes"]],
@@ -3066,6 +3076,8 @@ def check(step, mr, ws, milestone):
     if step == "ci_green":
         return _check_pipeline(mr)
     if step == "no_conflicts":
+        if mr.get("_forge") == "github" and mr["has_conflicts"] is None:
+            return "ci", "Waiting for GitHub to check for conflicts", None
         return ("agent", "Rebase Branch (merge conflicts)", None) if mr["has_conflicts"] else None
     if step == "verified":
         return _check_verify(ws["project"], mr, ws)
@@ -4571,7 +4583,7 @@ def mr_summary(r, mr):
         # Basement card byline: forge avatars, username on hover
         "by": _face(mr["author"]), "assignees": [_face(a) for a in mr.get("assignees") or []],
         # hex signals (dashboard): as of this scan
-        "pipeline": (mr.get("head_pipeline") or {}).get("status"), "conflicts": bool(mr.get("has_conflicts")),
+        "pipeline": (mr.get("head_pipeline") or {}).get("status"), "conflicts": mr.get("has_conflicts", False),
         "threads": len(unresolved(mr)), "approvals": len(mr.get("_approved_by", [])),
         "threads_fingerprint": hashlib.sha1(json.dumps(sorted(thread_line(d) for d in unresolved(mr))).encode()).hexdigest()[:12],
         "approvals_required": mr.get("_approvals_required", 0), "mergeable": mr.get("detailed_merge_status") == "mergeable", "rebase": mr.get("detailed_merge_status") == "need_rebase",

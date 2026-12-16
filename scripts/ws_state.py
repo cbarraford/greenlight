@@ -1322,6 +1322,11 @@ def observe(row, contract=None, recs=None, _precomputed_touch=_UNSET):
             row["_state_reset"], row["_mr_inconclusive"] = False, True
             return c, None
         flags, old_mr, old_key, new_key, new_target = _detect_card_changes(c, row, old_situation, new_situation, stage, source)
+        # Recomputing mergeability on the same PR head must not erase attempts or invalidate an open decision.
+        if (new_situation[0] == "no_conflicts" and row["next"].get("owner") == "ci" and sha and sha == c.get("sha")
+                and not (flags["mr"] or flags["goal"] or flags["branch"])):
+            row["_state_reset"], row["_mr_inconclusive"] = False, True
+            return c, None
         _archive_card_state(
             c, old_situation, old_mr, old_key, new_situation,
             goal_changed=flags["goal"], branch_changed=flags["branch"], mr_changed=flags["mr"], mr_goal_changed=flags["mr_goal"],

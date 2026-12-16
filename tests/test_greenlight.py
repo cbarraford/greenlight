@@ -648,6 +648,17 @@ e_unr = ev(gh_pr(labels={"nodes": []}))
 assert (e_unr["step"], e_unr["owner"], e_unr["lifecycle"]) == ("reviewed", "agent", "greenlight.md")
 e_unv = ev(gh_pr(labels={"nodes": [{"name": "reviewed"}]}))
 assert (e_unv["step"], e_unv["owner"], e_unv["lifecycle"]) == ("verified", "agent", "greenlight.md")
+# A target update can leave GitHub recomputing the same draft's conflicts between two conflicting scans.
+for draft in (False, True):
+    recalculating = gh_pr(isDraft=draft, mergeable="UNKNOWN", mergeStateStatus="UNKNOWN")
+    waiting = ev(recalculating)
+    assert (waiting["step"], waiting["owner"], waiting["cmd"]) == ("no_conflicts", "ci", None)
+    assert greenlight.mr_summary(gws(), recalculating)["conflicts"] is None
+    assert not greenlight.mr_reusable(recalculating, "github")
+    for mergeable, status in (("CONFLICTING", "UNKNOWN"), ("UNKNOWN", "DIRTY")):
+        conflicted = gh_pr(isDraft=draft, mergeable=mergeable, mergeStateStatus=status)
+        assert conflicted["has_conflicts"] and (ev(conflicted)["step"], ev(conflicted)["owner"]) == ("no_conflicts", "agent")
+    assert ev(gh_pr(isDraft=draft))["step"] == "verified"
 # verified comes after every step that can push a commit: the reviews don't wait on CI, a conflict and a running CI come first
 pending, dirty, open_th = roll("PENDING", run_("unit", "IN_PROGRESS")), {"mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"}, {"nodes": [th("alice", "alice")]}
 assert ev(gh_pr(labels={"nodes": []}, commits=pending))["step"] == "reviewed"

@@ -949,6 +949,22 @@ def test_poll_off_and_ci_settled_per_forge(gl_home, tmp_path, monkeypatch):
     assert microtick.ci_settled(row) is None
     gh["statusCheckRollup"] = []
     assert microtick.ci_settled(row) is None  # no checks yet
+    # GitHub may never start a pipeline on a conflicting draft.
+    row["next"] = {"step": "no_conflicts", "owner": "ci"}
+    gh["mergeable"] = "UNKNOWN"
+    assert microtick.ci_settled(row) is None
+    gh["mergeStateStatus"] = "DIRTY"
+    assert microtick.ci_settled(row) == "h1"
+    gh.pop("mergeStateStatus")
+    for state in ("CONFLICTING", "MERGEABLE"):
+        gh["mergeable"] = state
+        assert microtick.ci_settled(row) == "h1"
+    queued, fired = microtick._ci_edges({a: row}, {"ci": {a: "h1"}}, microtick.ci_settled)
+    assert queued == [(a, "ci")]
+    assert microtick._ci_edges({a: row}, {"ci": fired}, microtick.ci_settled)[0] == []
+    row["next"]["step"] = "ci_green"
+    gh["statusCheckRollup"] = [{"state": "SUCCESS"}]
+    assert microtick._ci_edges({a: row}, {"ci": fired}, microtick.ci_settled)[0] == [(a, "ci")]
     gl = {"sha": "g1", "head_pipeline": {"status": "running"}}
     monkeypatch.setattr(greenlight, "gl", lambda path: gl)
     monkeypatch.setattr(greenlight, "pid", lambda project: "1")

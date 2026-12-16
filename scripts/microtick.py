@@ -491,12 +491,15 @@ def orchestrator_enabled() -> bool:
 
 
 def ci_settled(r: dict[str, Any]) -> str | None:
-    """The head SHA of a row's MR/PR once its pipeline has finished (any result), else None (still running, or none)."""
+    """The head SHA once the pipeline or GitHub conflict check the row waits on has finished, else None."""
     import greenlight  # noqa: PLC0415 - heavy (reads config, may call the forge); pane_log imports this module
     mr, project = r.get("mr") or {}, r.get("project")
     if not (mr.get("iid") and project):
         return None
     if (mr.get("forge") or r.get("forge")) == "github":
+        if (r.get("next") or {}).get("step") == "no_conflicts":
+            p = greenlight.gh("pr", "view", str(mr["iid"]), "-R", project, "--json", "mergeable,mergeStateStatus,headRefOid")
+            return p.get("headRefOid") if greenlight.gh_conflicts(p) is not None else None
         p = greenlight.gh("pr", "view", str(mr["iid"]), "-R", project, "--json", "statusCheckRollup,headRefOid")
         checks = p.get("statusCheckRollup") or []  # CheckRun: status/conclusion (GitHub can leave status!=COMPLETED after conclusion); StatusContext: state
         busy = any(((c.get("status") or "COMPLETED") != "COMPLETED" and not c.get("conclusion"))
@@ -558,6 +561,8 @@ def _ci_edges(rows: dict[str, Any], prev: dict[str, Any], settled) -> tuple[list
         if err is not None:
             diag.event("microtick", op="poll", **diag.failure(err))
             continue
+        if sha and (rows[p].get("next") or {}).get("step") == "no_conflicts":
+            sha = "no_conflicts@" + sha  # The pipeline can finish on the same head between polls.
         if not sha:
             fired.pop(p, None)  # running (again): a re-run at the same head queues once more when it finishes
         elif fired.get(p) != sha:

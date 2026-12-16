@@ -66,6 +66,8 @@ def state_of(r, blk=None):
         return "needs", f"You're blocking: {b['why']}"
     if nxt["owner"] == "done" and (r.get("mr") or {}).get("state") == "merged":
         return "done", "goal reached"  # merged, nothing left: the shelf, not a hex, even while an agent finishes its turn (cleanup waits on it)
+    if nxt["owner"] == "ci" and nxt["step"] == "no_conflicts" and ag["state"] != "working":
+        return "working", nxt["action"]
     if ag["state"] == "working" or nxt["owner"] in ("working", "ci"):
         return "working", "agent working" if ag["state"] == "working" else "CI running"
     if nxt.get("action") == NEXT_SCAN:

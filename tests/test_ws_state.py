@@ -128,6 +128,22 @@ def test_observe_transitions_and_reset_attempts(gl_home):
     assert len(c2["transitions"]) == 2
 
 
+def test_github_recheck_preserves_attempts_until_conflict_confirmed(gl_home):
+    row = {"id": "w", "name": "pr", "path": "/nonexistent", "branch": "feat", "project": "octo/app", "forge": "github",
+           "mr": {"iid": 5, "ref": "#5", "sha": "same", "target_branch": "main"},
+           "next": {"step": "verified", "owner": "agent"}}
+    ws_state.observe(row, recs=[])
+    ws_state.record_attempt("pr", step="verified", sig="verified@same", agent="codex", sha="same", mr_iid=5)
+    pending = row | {"next": {"step": "no_conflicts", "owner": "ci"}, "mr": row["mr"] | {"conflicts": None}}
+    _, moved = ws_state.observe(pending, recs=[])
+    assert not moved and pending["_mr_inconclusive"] and not pending["_state_reset"]
+    card, moved = ws_state.observe(row, recs=[])
+    assert not moved and len(card["dispatches"]) == 1
+    dirty = row | {"next": {"step": "no_conflicts", "owner": "agent"}, "mr": row["mr"] | {"conflicts": True}}
+    card, moved = ws_state.observe(dirty, recs=[])
+    assert moved and dirty["_state_reset"] and not card["dispatches"]
+
+
 def test_ws_state_cli_show_and_steward(gl_home, monkeypatch, capsys):
     rows = [{
         "id": "w-cli", "name": "cli-ws", "path": "/nonexistent", "branch": "cli-ws",
