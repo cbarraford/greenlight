@@ -3320,15 +3320,19 @@ CODEX_TOOL_ROW = re.compile(r"• (?:Ran|Explored|Edited|Read|Searched|Called|Wa
 COMPLETE_RE = re.compile(r"^(?:I )?(?:Done|Fixed|Added|Updated|Implemented|Completed|Resolved|Built|Verified|Repaired|Refactored|Wrote|Ran|Finished|Changes complete|Tests passed|"
                          r"(?:The (?:fix|changes|work|task)|Everything) (?:is|are) (?:in place|done|complete|ready))\b", re.I)
 SUGGESTION_RE = re.compile(r"(?:^|[.!]\s+)(?:(?:Suggested\s+next\s+step|Next):|I\s+(?:suggest|recommend))\s+\S", re.I | re.M)
-HANDOFF_HOLD_RE = re.compile(r"\b(?:blocked|paused|a?wait(?:ing)?|needs?|permission|approval|sign(?:s|ed)?[ -]?off|"
-                             r"authori[sz](?:e|ation)|consent|confirmation|require[ds]?|must be granted|do(?:\s+not|n['’]t))\b|"
-                             r"(?:^|[.!:;]\s+)(?:hold|allow|grant|accept|click|tap|paste|enter|type|press|send|provide|"
+HANDOFF_HOLD_RE = re.compile(r"\b(?:blocked|paused|a?waiting|await|wait (?:for|on|until)|needs?|permission|approval|sign(?:s|ed)?[ -]?off|"
+                             r"authori[sz](?:e|ation)|consent|confirmation|require[ds]?|must be granted)\b|"
+                             r"(?:^|[.!:;,—–-]\s+|⚠\ufe0f?\s*|\b(?:and|but|then)\s+)(?:do(?: not|n['’]t)|wait|hold|allow|grant|accept|"
+                             r"click|tap|paste|enter|type|press|send|provide|"
                              r"your (?:action|response|choice|turn|consent|help|feedback|selection|preference|vote|review|instructions|reply|green light))\b", re.I)
 
 
 def _handoff_request(text):
     # A wrap in “per your instructions” or “your review comments” doesn't start a directive.
-    text = re.sub(r"\b(per|your)\s*\n\s*(?=(?:your|review)\b)", r"\1 ", text, flags=re.I)
+    text = re.sub(r"\b(per|addressed|applied|used|your)\s*\n\s*(?=(?:your|review)\b)", r"\1 ", text, flags=re.I)
+    # Keep a wrapped “Do not” directive distinct from “tests that do not …”.
+    text = re.sub(r"\b(that|which)\s+(?=do(?:n['’]t)?\b)", r"\1 ", text, flags=re.I)
+    text = re.sub(r"\bdo\s+not\b", "do not", text, flags=re.I)
     rows = [line.strip().lstrip("⚠️ ") for line in text.splitlines()]
     report = " ".join(rows)
     # “You can” may wrap. A directive can also start on its own row without punctuation above it.
@@ -3340,12 +3344,13 @@ def _handoff_request(text):
 def _final_message(ag, visible):
     """The rows of the agent's last message above its input box (visible[-1]), without the rows printed after it
     (Claude's "· done" line; Codex's work time and quota notices). [] when the last thing shown isn't a message."""
-    rows = list(visible[:-1])
-    while rows and (not rows[-1].strip() or re.match(r"\s*(?:Worked for\b|⚠)", rows[-1])
-                    or (ag.get("type") == "claude" and " · done " in rows[-1])):
-        if _handoff_request(rows.pop()):  # a warning can itself require input
+    end = ade_common.reply_end(visible, len(visible) - 1)
+    while end > 0 and (re.match(r"\s*(?:Worked for\b|⚠)", visible[end - 1])
+                       or (ag.get("type") == "claude" and " · done " in visible[end - 1])):
+        if _handoff_request(visible[end - 1]):  # a warning can itself require input
             return []
-    rows = rows[:ade_common.reply_end(rows, len(rows))]
+        end = ade_common.reply_end(visible, end - 1)
+    rows = visible[:end]
     if ag.get("type") == "codex":
         start = max((i for i, x in enumerate(rows) if x.startswith("• ")), default=None)
         if start is None or any(x.startswith(("›", "■")) for x in rows[start:]):  # you wrote, or stopped it, since

@@ -4002,6 +4002,8 @@ def test_a_members_lost_step_question_is_not_asked_again(gl_home: Path, tmp_path
 
 CODEX_PUSH = ["• Rebased onto main.", "", "  Should I push?", ""]
 CODEX_REPLIES = [CODEX_PUSH, ["• Should I push?", "", "  Worked for 4s • 6:37 PM", ""],
+                 ["• Should I push?", "  Worked for 4s • 6:37 PM", "⚠ You have 10% of your weekly quota left."],
+                 ["• All checks passed. Should I push?", "  Next: none", "⚠ Quota notice", "  Worked for 1h 12m 34s •", "  12:52 PM"],
                  ["• All checks passed. Should I pu", "sh?", "  Next: none", "", "  Worked for 4s • 6:37 PM", ""]]
 CODEX_BOXES = {"empty": ["› "], "placeholder": ["› Ask Codex to do anything", "", "  ? for shortcuts                       100% context left"],
                "footer": ["› ", "", "  ? for shortcuts                       100% context left"]}
