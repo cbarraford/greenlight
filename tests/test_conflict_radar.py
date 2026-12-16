@@ -3,6 +3,7 @@ state card, the dispatch brief, the board line, and the orchestrator's merge/dis
 import json
 import os
 import subprocess
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -918,3 +919,94 @@ def test_overlapping_turns_started_at_different_times_cannot_starve_the_middle(g
     now += cr.TURN // 2
     acts = orchestrate.plan_tick([c, b, a], {})
     assert [act["ws"] for act in acts if act["do"] != "skip"] == ["b"]
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+def test_full_plan_excludes_merges_and_rebases_during_fix_and_live_verification(repo, gl_home, monkeypatch, rejected):
+    import orchestrate
+    now = 1_800_000_000
+    monkeypatch.setattr(orchestrate.time, "time", lambda: now)
+    a = row("a", repo("a"), 1, step="verified", mrx={"verify": {"phase": "fix"}})
+    b = merge_row("b", 2) | {"path": str(repo("b"))}
+    c = row("c", repo("c"), 3, step="verified")
+    rows = [b, c, a]
+    for r, line in zip(rows, (11, 40, 10), strict=True):
+        edit(Path(r["path"]), line, line + 2)
+        r["mr"]["sha"] = git(r["path"], "rev-parse", "HEAD").strip()
+    _join(*rows)
+    cr.annotate(rows)
+
+    def plan():
+        return {x["ws"]: x["do"] for x in orchestrate.plan_tick(rows, {})}
+
+    def guard():
+        return orchestrate._guard_merge_prechecks(b, b["mr"]["sha"], rows, merging=True, readying=False)
+
+    assert plan() == {"a": "skip", "b": "cmd", "c": "dispatch"}
+    now += cr.TURN + 1
+    assert plan() == {"a": "dispatch", "b": "skip", "c": "dispatch"}
+    assert guard().startswith("deferred")
+    now += 60
+    sig = orchestrate.sig(a)
+    assignment = orchestrate.record_dispatch(a, sig)
+    now += 61
+    assert plan()["b"] == "skip" and guard().startswith("deferred")
+    if rejected:
+        orchestrate.clear_pending(a, sig, "stale")
+        assert guard().startswith("deferred")
+        orchestrate.clear_pending(a, sig, assignment)
+        assert guard() is None and plan()["b"] == "cmd"
+        return
+    assert orchestrate.record_dispatch(a, sig, "codex", expected=assignment)
+    assert plan()["b"] == "skip" and guard().startswith("deferred")
+    a["next"]["owner"] = "working"
+    a["agent"]["state"] = "working"
+    now += cr.TURN + 1
+    assert plan()["b"] == "skip"
+    del a["mr"]["verify"]
+    assert plan() == {"b": "skip", "c": "dispatch"}
+    assert guard().startswith("deferred")
+    merge = b["next"]
+    b["next"] = row("b", b["path"], 2, step="no_conflicts")["next"]
+    assert plan() == {"b": "skip", "c": "dispatch"}
+    b["next"] = merge
+    a["next"]["owner"] = "me"
+    a["agent"]["state"] = "done"
+    assert plan()["b"] == "cmd" and guard() is None
+
+
+def test_running_verifier_excludes_new_work_without_renewing_an_expired_turn(gl_home, monkeypatch):
+    import orchestrate
+    now = 1_800_000_000
+    monkeypatch.setattr(orchestrate.time, "time", lambda: now)
+    a = row("a", "/a", 1, step="verified", overlaps=[overlap("b")])
+    b = row("b", "/b", 2, step="no_conflicts", overlaps=[overlap("a")])
+    _join(a, b)
+    assert [x["ws"] for x in orchestrate.plan_tick([b, a], {}) if x["do"] == "dispatch"] == ["a"]
+    assert not ws_state.load("a")["hunk_priority"]["waiting"]
+    a["next"]["owner"] = "working"
+    now += cr.TURN + 1
+    assert orchestrate.plan_tick([b, a], {})[0]["do"] == "skip"
+    assert a["id"] not in orchestrate._deferrals([a, b], {})[0]
+    b["next"] = merge_row("b", 2)["next"]
+    assert orchestrate.plan_tick([a, b], {})[0]["do"] == "skip"
+    assert orchestrate._guard_merge_prechecks(b, "abc", [a, b], merging=True, readying=False).startswith("deferred")
+    a["next"] = merge_row("a", 1)["next"]
+    assert [x["ws"] for x in orchestrate.plan_tick([a, b], {}) if x["do"] == "cmd"] == ["b"]
+
+
+@pytest.mark.parametrize("replacement", [{"ts": 9_999_999_999}, {"key": "another-generation"}])
+def test_rejected_dispatch_cannot_clear_a_replacement_reservation(gl_home, replacement):
+    import fullsend
+    import orchestrate
+    a = row("a", "/a", 1, step="verified", mrx={"verify": {"phase": "fix"}})
+    _join(a)
+    sig = orchestrate.sig(a)
+    assignment = orchestrate.record_dispatch(a, sig)
+    card = ws_state.load("a")
+    launch = {"sig": sig, "key": cr.assignment(a, fullsend.generation(a)), "ts": card["dispatches"][0]["ts"]}
+    card["hunk_launch"] = launch | replacement
+    ws_state.save(card)
+    orchestrate.clear_pending(a, sig, assignment)
+    saved = ws_state.load("a")
+    assert not saved["dispatches"] and saved["hunk_launch"] == launch | replacement

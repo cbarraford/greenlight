@@ -388,7 +388,7 @@ def priority(row, card, generation, now):
             "ties": (conflicts.get("repeats", 0), conflicts.get("attempts", 0), wait, created)}
 
 
-def record_priority(row, card, deferred, now):
+def record_priority(row, card, deferred, now, launch=None):
     """Record only a change of turn, under the same lock as other card updates."""
     turn = row.get("_hunk")
     old = card.get("hunk_priority")
@@ -396,13 +396,20 @@ def record_priority(row, card, deferred, now):
     if turn and (deferred or landing(row) and not turn.get("behind")):
         since = turn["since"] if (turn["wait"] and deferred or turn["running"] and not deferred) else now
         new = {"key": turn["key"], "waiting": deferred, "since": since}
-    if old == new:
+    prior = card.get("hunk_launch")
+    if old == new and prior == launch:
         return
     with ws_state.lock():
         current = ws_state.load(row["card"])
         if (current.get("id") not in (None, row["id"]) or current.get("hunk_priority") != old
+                or current.get("hunk_launch") != prior
                 or ws_state.situation_token(current) != ws_state.situation_token(card)):
             return
+        if launch:
+            current["hunk_launch"] = card["hunk_launch"] = launch
+        else:
+            current.pop("hunk_launch", None)
+            card.pop("hunk_launch", None)
         if new:
             current["hunk_priority"] = card["hunk_priority"] = new
         else:
@@ -439,7 +446,7 @@ def progress(row):
     turn = row.get("_hunk") or {}
     rank = {"merging": 4, "awaiting the merge audit": 3, "marking ready": 3, "verifying": 2,
             "waiting on CI": 1, "resolving conflicts": 1, "checking for conflicts": 1}.get(landing(row), 0)
-    return (turn.get("rank", (False, 0)), rank, _at(row), bool(mr.get("mergeable")), int(mr.get("approvals") or 0),
+    return (bool(turn.get("launch")), turn.get("rank", (False, 0)), rank, _at(row), bool(mr.get("mergeable")), int(mr.get("approvals") or 0),
             not mr.get("conflicts"), mr.get("pipeline") == "success", turn.get("ties", (0, 0, 0, ())))
 
 
@@ -462,22 +469,29 @@ def deferrals(rows, config=None, held_ids=None, *, stack_edges=None):
         r["_defer_merge"] = True
         out.setdefault(r["id"], f"deferred: stacked on {base.get('name')}{f' ({ref})' if ref else ''}, which an agent is still "
                                 f"changing; rebasing or re-verifying now would only be redone after it")
-    contenders: dict[str, dict] = {}
+    # A turn can expire while its worker is still running. Reserve those lines before
+    # ranking new work, without granting the worker another turn when it finishes.
+    busy = {r["id"]: r for r in rows if r.get("id") and r["id"] not in held and (r.get("next") or {}).get("owner") == "working"}
+    contenders: dict[str, dict] = dict(busy)
     for r in sorted(sorted(rows, key=_tie), key=progress, reverse=True):
         if not r.get("id"):
             continue
+        if r["id"] in busy:
+            if r.get("_hunk") and not r["_hunk"]["running"]:
+                r["_hunk"]["behind"] = True
+            continue
         neighbors = {o.get("id") for o in r.get("overlaps") or [] if isinstance(o, dict) and o.get("severity") == HUNK}
-        ahead = [s for k, s in contenders.items() if k in neighbors and repo_key(s) == repo_key(r) and not _stacked_on(s, r)]
+        ahead = [s for k, s in contenders.items() if k in neighbors and repo_key(s) == repo_key(r) and (k in busy or not _stacked_on(s, r))]
         if ahead and r.get("_hunk"):
             # A–B–C: C can work while B waits for A, but renewing C's turn could starve B forever.
             r["_hunk"]["behind"] = True
-        # A running verifier cannot be paused by a newly arrived sibling.
-        if r["id"] not in out and (sib := next((s for s in ahead if s["id"] not in out or s["next"]["owner"] == "working"), None)):
+
+        if r["id"] not in out and (sib := next((s for s in ahead if s["id"] not in out or s["id"] in busy), None)):
             ref = (sib.get("mr") or {}).get("ref")
-            r["_defer_merge"] = bool(sib.get("_hunk") or r.get("_hunk"))
+            r["_defer_merge"] = bool(sib.get("_hunk") or r.get("_hunk") or sib["id"] in busy)
             out[r["id"]] = (f"deferred: hunk conflict with sibling {sib.get('name')}{f' ({ref})' if ref else ''} while it is "
-                            f"{landing(sib)}. Resume after its turn to avoid another rebase.")
-        if r["id"] not in held and landing(r):
+                            f"{landing(sib) or 'working'}. Resume after its turn to avoid another rebase.")
+        if r["id"] not in held and (landing(r) or r.get("_hunk") and r["next"]["owner"] == "agent"):
             contenders[r["id"]] = r
     return out
 

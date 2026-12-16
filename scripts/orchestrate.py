@@ -2003,6 +2003,9 @@ def plan_tick(rows, cards, judge=True, peers=None):
     deferred, recs = _deferrals(pool, cards)
     for r in rows:
         r["_deferred"] = deferred.get(r.get("id"), "")
+        if r["next"]["owner"] == "working" and (r.get("_hunk") or {}).get("behind"):
+            # Defer a new turn, without blocking the current worker's own push guard.
+            r["_deferred"] = "deferred: current worker still active outside its turn"
     ordered = conflict_radar.order_rows(rows)
     _TICK_RECORDS.append(recs)
     try:
@@ -2015,6 +2018,7 @@ def plan_tick(rows, cards, judge=True, peers=None):
 
 
 def _remember_turns(rows, cards, acts):
+    dispatched = {a["id"] for a in acts if a["do"] == "dispatch"}
     capped = {a["id"] for a in acts if str(a.get("why")).startswith("dispatch cap")}
     now, members = time.time(), fullsend.members()
     for r in rows:
@@ -2025,8 +2029,13 @@ def _remember_turns(rows, cards, acts):
         if r.get("_fs_generation", gen) != gen or turn and turn["key"] != conflict_radar.assignment(r, gen):
             continue
         card = cards.get(r["card"]) or ws_state.load(r["card"])
-        if turn or card.get("hunk_priority"):
-            conflict_radar.record_priority(r, card, bool(r["_deferred"] or r["id"] in capped), now)
+        if turn or card.get("hunk_priority") or card.get("hunk_launch"):
+            # A builder fix gets only the launch settling window, never a fresh landing turn.
+            launch = (turn or {}).get("launch") if not r["_deferred"] else None
+            if turn and not launch and r["id"] in dispatched and not conflict_radar.landing(r):
+                launch = {"key": turn["key"], "sig": sig(r), "ts": now}
+            deferred = r["next"]["owner"] != "working" and bool(r["_deferred"] or r["id"] in capped)
+            conflict_radar.record_priority(r, card, deferred, now, launch)
 
 
 def _priority_blocked(r, card, generation, records, at_capacity):
@@ -2078,7 +2087,11 @@ def _deferrals(pool, cards):
             held_ids.add(r["id"])
         elif overlaps and gen and (r.get("mr") or {}).get("role") == "author":
             r["_hunk"] = conflict_radar.priority(r, card, gen, now)
-            if not conflict_radar.landing(r) and (r["next"]["owner"] != "agent" or r["_hunk"]["running"]):
+            launch = card.get("hunk_launch") or {}
+            if (launch.get("key") == r["_hunk"]["key"] and r["next"]["owner"] == "agent"
+                    and 0 <= now - launch["ts"] < guardrails.SETTLE and launch["sig"] == sig(r)):
+                r["_hunk"]["launch"] = launch
+            elif not conflict_radar.landing(r) and (r["next"]["owner"] != "agent" or r["_hunk"]["running"]):
                 del r["_hunk"]
     deferred = conflict_radar.deferrals(pool, greenlight.CONFIG, held_ids=held_ids, stack_edges=edges)
     return deferred, recs
@@ -2347,7 +2360,10 @@ def record_dispatch(r, s, agent=None, verdict=None, expected=None, role=None):
                 if not _review_current(r, c):
                     return False
             generation = fullsend.generation(r) if not s.startswith("rereview@") else ""
-            c["dispatches"] = [{"ts": int(time.time()), "agent": "launch pending", "step": r["next"]["step"], "sig": s,
+            started = int(time.time())
+            if (launch := c.get("hunk_launch")) and launch["sig"] == s and launch["key"] == conflict_radar.assignment(r, generation):
+                launch["ts"] = started
+            c["dispatches"] = [{"ts": started, "agent": "launch pending", "step": r["next"]["step"], "sig": s,
                                 "source": "orchestrate", "sha": mr.get("sha") or "", "mr_iid": mr.get("iid"),
                                 "assignment": assignment, "pending": True, "role": role or dispatch_role(r),
                                 **({"generation": generation} if generation else {}), **ci_mark(r)}] + c["dispatches"]
@@ -2372,8 +2388,14 @@ def record_dispatch(r, s, agent=None, verdict=None, expected=None, role=None):
 def clear_pending(r, s, assignment=None):
     with ws_state.lock():
         c = ws_state.load(r["card"])
-        c["dispatches"] = [d for d in c["dispatches"] if not (d.get("sig") == s and d.get("pending") and
-                           (assignment is None or d.get("assignment") == assignment))]
+        rejected = [d for d in c["dispatches"] if d.get("sig") == s and d.get("pending") and
+                    (assignment is None or d.get("assignment") == assignment)]
+        for d in rejected:
+            c["dispatches"].remove(d)
+            launch = c.get("hunk_launch") or {}
+            if (launch.get("sig") == s and launch.get("ts") == d.get("ts")
+                    and launch.get("key") == conflict_radar.assignment(r, d.get("generation"))):
+                del c["hunk_launch"]
         ws_state.save(c)
 
 
