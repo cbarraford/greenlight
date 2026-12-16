@@ -354,8 +354,10 @@ def _git_rebase_matches(row, sha, target_oid):
 
 def rebase_matches(row, sha, target_oid):
     """Whether `sha` may replace the PR's head: history Full send can prove (its recorded rebase, or Git's rebase trail back to
-    the PR head), or the commit you said to push."""
-    return bool(sha and target_oid and (_proven(row, sha, target_oid) or push_approval(row, sha)))
+    the PR head), an independent rewrite receipt or the commit you said to push."""
+    import rewrite_review  # noqa: PLC0415
+    return bool(sha and target_oid and (_proven(row, sha, target_oid) or push_approval(row, sha)
+                                        or rewrite_review.matches(row, sha, target_oid)))
 
 
 def _proven(row, sha, target_oid):

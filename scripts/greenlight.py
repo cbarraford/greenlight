@@ -5062,16 +5062,17 @@ def pinged(update=None):
     os.replace(tmp, f)
 
 
-def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False):
+def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False):
     """Serialize the decision, audit and outbox path across concurrent scans. A question about a Full send workspace goes out as
     asks.compose writes it. auto_ok: its first option may be given for you though it's an `ask`. reuse: a record whose answers this repeats.
-    never_auto: an `ask` whose written answers are never given for you either (you opened its answer window: asks.write_for)."""
-    ask = ask or never_auto
+    never_auto: an `ask` whose written answers are never given for you either (you opened its answer window: asks.write_for).
+    verbatim: ask the original question directly so a model cannot paraphrase or omit findings."""
+    ask = ask or never_auto or verbatim
     _ensure_state_dir()
     q = None
     if reuse and reuse.get("acts"):
         q = {f: reuse[f] for f in ("options", "shown", "acts")} | {"text": f"{text}\nOptions: {' | '.join(reuse['shown'])}", "raw": text, "auto": None}
-    elif not proactive and not (key or "").startswith("@undo:") and _full_send_of([*([key] if key and not key.startswith("@") else []), *ws]):
+    elif not verbatim and not proactive and not (key or "").startswith("@undo:") and _full_send_of([*([key] if key and not key.startswith("@") else []), *ws]):
         try:  # before the lock: a model writes it
             q = _mod("asks").compose(text, key, ws, kind, ask, auto_ok)
         except Exception as e:  # noqa: BLE001 - the caller's own question still goes out

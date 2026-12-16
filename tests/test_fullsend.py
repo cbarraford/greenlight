@@ -4251,3 +4251,135 @@ def test_a_stale_push_reply_over_a_picker_keeps_the_pickers_ping(rewritten, monk
         _tick(r)
         ping, = _open(r["id"])  # it names the wait, not the reply's push question (only quoted as what its agent said)
         assert r["next"]["owner"] == "me" and ping["kind"] == "agent-waiting" and "push" not in ping["question"].split("\n")[0].lower()
+
+
+@pytest.fixture
+def rewrite_review_case(rewritten, monkeypatch, gl_home):
+    import harness
+    r, git, tick = rewritten
+    old = r["mr"]["sha"]
+    git("update-ref", "refs/remotes/origin/b7", old)
+    r["agent"].update(type="codex", state="done")
+    r["goal"] = "Squash the two fixes into one commit"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    reply = {"approve": True, "findings": ""}
+    calls = []
+
+    def ask(prompt, **kwargs):
+        if "range-diff" not in prompt:
+            return ""
+        assert kwargs["exclude"] == ("codex",)
+        calls.append(prompt)
+        kwargs["timing"]["harness"] = reply.get("agent", "claude")
+        return reply.get("raw") or json.dumps({k: v for k, v in reply.items() if k != "agent"})
+
+    monkeypatch.setattr(harness, "ask", ask)
+    return r, git, tick, reply, calls
+
+
+def test_rewrite_review_flags_dropped_commit(rewrite_review_case):
+    r, git, tick, reply, calls = rewrite_review_case
+    reply.update(approve=False, findings="Fix a CI flake was dropped.")
+    tick()
+    tick()
+    question, = _asks()
+    assert reply["findings"] in question["question"] and decisions.is_open(question) and not question.get("acts")
+    assert len(calls) == 1 and "Fix a CI flake" in calls[0] and "tree diff" in calls[0]
+    assert not fullsend.rebase_matches(r, git("rev-parse", "HEAD"), git("rev-parse", "origin/main"))
+
+
+def test_rewrite_review_binding_and_signature(rewrite_review_case, gl_home):
+    import rewrite_review
+    r, git, tick, reply, calls = rewrite_review_case
+    head, target = git("rev-parse", "HEAD"), git("rev-parse", "origin/main")
+    reply["agent"] = "codex"
+    assert not rewrite_review.review(r, head, target)
+    del reply["agent"]
+    tick()
+    assert len(calls) == 2 and not _asks()
+    assert tick()["publish"] == head
+    assert fullsend.rebase_matches(r, head, target)
+    assert not fullsend.rebase_matches(r, target, target)
+    assert not fullsend.rebase_matches(r, head, head)
+    assert not fullsend.rebase_matches({**r, "goal": "new goal"}, head, target)
+    assert not fullsend.rebase_matches({**r, "mr": {**r["mr"], "sha": target}}, head, target)
+    assert not fullsend.rebase_matches({**r, "agent": {"type": "claude"}}, head, target)
+    path = gl_home / "rewrite-reviews" / f"{head}.json"
+    receipt = json.loads(path.read_text())
+    for change in ({"reviewer": "codex"}, {"reviewer": "agy"}, {"mac": "edited"}):
+        path.write_text(json.dumps({**receipt, **change}))
+        assert not fullsend.rebase_matches(r, head, target)
+    path.write_text(json.dumps(receipt))
+    (gl_home / "rewrite.key").unlink()
+    assert not fullsend.rebase_matches(r, head, target)
+
+
+def test_reviewed_squash_push_keeps_backup_and_lease(rewrite_review_case, monkeypatch, git_repo):
+    import audit
+    import local_gates
+    r, git, tick, _, _ = rewrite_review_case
+    old, target = r["mr"]["sha"], git("rev-parse", "origin/main")
+    git("reset", "--hard", target)
+    git("merge", "--squash", old)
+    git("commit", "-m", "Both fixes")
+    head = git("rev-parse", "HEAD")
+    remote = str(git_repo("remote", bare=True, commit=False))
+    git("push", remote, f"{old}:refs/heads/b7")
+    tick()
+    assert tick()["publish"] == head
+    monkeypatch.setattr(audit, "refresh_stale_scan", lambda *a: r)
+    monkeypatch.setattr(audit, "forge_refs", lambda *a: (old, "main", target))
+    monkeypatch.setattr(audit, "source_is_origin", lambda *a: True)
+    monkeypatch.setattr(audit, "origin_push_url", lambda *a: remote)
+    gates = {"ok": False, "untrusted": False}
+    monkeypatch.setattr(local_gates, "run", lambda *a: gates)
+    monkeypatch.setattr(local_gates, "report", lambda *a: [])
+    monkeypatch.setattr(audit, "contracts", lambda *a, **kw: {"ok": True, "failed": []})
+    backup = f"refs/heads/backup/b7-{old}"
+
+    real_push = audit.push_audited
+
+    def check_and_push(*args, **kwargs):
+        assert git("rev-parse", backup) == old
+        return real_push(*args, **kwargs)
+
+    monkeypatch.setattr(audit, "push_audited", check_and_push)
+
+    def push():
+        return audit._cmd_gate_push(r["path"], None, True, True, True)
+
+    assert push() == 3
+    gates["ok"] = True
+    git("update-ref", backup, head)
+    assert push() == 4 and git("rev-parse", backup) == head
+    git("update-ref", "-d", backup)
+    git("push", "--force", remote, f"{target}:refs/heads/b7")
+    assert push() != 0 and git("rev-parse", backup) == old
+    assert git("ls-remote", remote, "refs/heads/b7").split()[0] == target
+    git("push", "--force", remote, f"{old}:refs/heads/b7")
+    assert push() == 0
+    assert git("ls-remote", remote, "refs/heads/b7").split()[0] == head
+
+def test_rewrite_review_identical_trees(rewrite_review_case):
+    r, git, tick, _, calls = rewrite_review_case
+    old = r["mr"]["sha"]
+    base = git("merge-base", old, "origin/main")
+    git("update-ref", "refs/remotes/origin/main", base)
+    git("reset", "--hard", base)
+    git("merge", "--squash", old)
+    git("commit", "-m", "Squash both fixes")
+    tick()
+    assert "Identical trees" in calls[0] and tick()["publish"] == git("rev-parse", "HEAD")
+
+@pytest.mark.parametrize("raw,expected", [
+    ('{"approve":false,"findings":"Dropped work","approve":true,"findings":""}', "Dropped work"),
+    ('{"approve":false,"approve":true,"findings":""}', "did not confirm"),
+    ("not JSON", "did not confirm"),
+])
+def test_rewrite_review_ambiguous_verdict_asks_owner(rewrite_review_case, raw, expected):
+    r, git, tick, reply, _ = rewrite_review_case
+    reply["raw"] = raw
+    tick()
+    question, = _asks()
+    assert expected in question["question"] and decisions.is_open(question)
+    assert not fullsend.rebase_matches(r, git("rev-parse", "HEAD"), git("rev-parse", "origin/main"))

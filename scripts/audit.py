@@ -1787,6 +1787,13 @@ def _verify_post_audit_push_refs(path, row, mr, scoped, refs, destination, targe
         raise RuntimeError("checked-out branch does not track the MR source on origin")
 
 
+def _keep_push_backup(path, branch, old):
+    """Pin the exact lease locally before the push. A retry can reuse only the same backup."""
+    ref = f"refs/heads/backup/{branch}-{old}"
+    return (git(path, "update-ref", "--no-deref", ref, old, "0" * len(old)) is not None
+            or (git(path, "symbolic-ref", "-q", ref) is None and git(path, "rev-parse", "--verify", ref) == f"{old}\n"))
+
+
 def _execute_push_gate(path, row, mr, scoped, refs, destination, tracking_before, target, target_oid, sha, source_branch, force):
     if origin_push_url(path, row["project"], row["forge"]) != destination:
         print("AUDIT ERROR origin push destination changed during the audit: don't push")
@@ -1882,6 +1889,9 @@ def _cmd_gate_push(path, requested_target, execute, force, recorded=False, expec
         print("AUDIT ERROR Full send handoff changed during the audit")
         return 4
     if execute:
+        if check_handoff and force and not _keep_push_backup(path, source_branch, refs[0]):
+            print("AUDIT ERROR cannot preserve the previous PR head")
+            return 4
         return _execute_push_gate(path, row, mr, scoped, refs, destination, tracking_before, target, target_oid, sha, source_branch, force)
     return 0
 

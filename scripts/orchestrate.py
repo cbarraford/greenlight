@@ -3291,6 +3291,9 @@ def _recover_local(r, card, ask=False):
     if ok and status == "diverged" and (yes["key"] == key and yes.get("choice") == 0 if yes else fresh and not ask) and fullsend.rebase_matches(r, head, target):
         # an unanswered question goes to the step's worker, who asks it again before anything is published
         return None if open_question(r) else {"do": "dispatch", "sig": token, "publish": head}
+    if fresh and not ask and not yes and status == "diverged" and not open_question(r):
+        return {"do": "skip", "why": LOCAL_HOLDS[status], "local_hold": key,
+                "hold": {"status": status, "head": head, "tried": tried, "review_target": target}}
     waiting = ask and fresh and not yes and (status == "ahead" or fullsend.rebase_matches(r, head, target))
     return {"do": "skip", "why": LOCAL_HOLDS[status], "local_hold": key, "hold": {"status": status, "head": head, "tried": tried, "waiting": waiting}}
 
@@ -3412,11 +3415,21 @@ def _ask_local_hold(r, a):
         return
     blocked = ("The goal says hold." if held(r) else "" if may_push(r) else "The goal says hold or parked."
                if fullsend.is_member(r) and greenlight.publish_stop(r) else "This repo's Auto-run is set to stop before a push.")
+    findings = None
+    if not blocked and (target := a["hold"].get("review_target")):
+        import rewrite_review  # noqa: PLC0415
+        findings = rewrite_review.review(r, a["hold"]["head"], target)
+        if findings is True:
+            fullsend.wake(r)  # re-plan against a fresh scan before dispatching
+            return
     text = fullsend.hold_question(r, a["hold"]["status"], a["hold"]["head"], a["hold"]["tried"], blocked, a["hold"].get("waiting", False))
     for old in [k for k in open_keys if k.startswith(f"@stuck:{r['card']}:publish@")]:
         greenlight.resolve(old, "its local work changed")
-    human = bool(a["hold"].get("human"))  # a parked row: only your own answer un-parks it, so no model answers for you
-    greenlight.ping(text, key=a["local_hold"], ws=[r["id"]], kind="agent-stuck", ask=True, auto_ok=not human, never_auto=human)
+    if findings:
+        first, rest = text.split("\n", 1)
+        text = f"{first}\n\nIndependent review\n{findings}\n{rest}"
+    human = bool(findings or a["hold"].get("human"))  # a parked row: only your own answer un-parks it, so no model answers for you
+    greenlight.ping(text, key=a["local_hold"], ws=[r["id"]], kind="agent-stuck", ask=True, auto_ok=not human, never_auto=human, verbatim=bool(findings))
     diag.event("guard", guard="recovery", did="ask")
 
 
