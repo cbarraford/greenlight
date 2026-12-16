@@ -1439,6 +1439,36 @@ def test_loop_defers_capped_fork_then_delivers_once(member, gl_home, monkeypatch
     (gl_home / "provider-limits.json").unlink()
     sent = fork()
     assert sent["asked"] and fork() == sent
+    original = decisions.load()[0]
+    ws_state.record_activity(r["card"], "CI check finished")
+    assert fork() == sent
+    harness.record_limit("codex", "You've hit your usage limit. Try again in 2 hours.")
+    assert fork() == sent
+    assert decisions.load() == [original]
+    (gl_home / "provider-limits.json").unlink()
+    assert fork() == sent
+    assert decisions.deliver(_msg(original, "Park it"))["did"] == "tick"
     assert len(greenlight.outbox_events()) == len(decisions.load()) == 1
     assert decisions.load()[0]["loop_breaker"]
     assert len([a for a in autonomy.audit_log() if a.get("act") == "held"]) == 1
+
+
+@pytest.mark.parametrize("change", ["count", "approach", "agent"])
+def test_loop_new_attempt_supersedes_open_fork(member, gl_home, change):
+    r, _ = member
+    card = _tripped_loop(r, gl_home)
+
+    def fork():
+        return greenlight.ping("footer: stuck.\nOptions: dispatch again | leave it", key="@stuck:footer:x",
+                               ws=[r["id"]], kind="agent-stuck", ask=True)
+
+    original = fork()["asked"]
+    if change == "count":
+        card["dispatches"].insert(0, card["dispatches"][0] | {"ts": int(time.time()), "sig": "ci@new"})
+    elif change == "approach":
+        card["failed_approaches"] = ["Retrying the same job failed"]
+    else:
+        card["dispatches"][0]["agent"] = "codex"
+    ws_state.save(card)
+    assert fork()["asked"] != original
+    assert decisions.load()[0]["closed"] == "superseded"

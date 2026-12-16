@@ -5150,6 +5150,10 @@ def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta):
           | delivery_meta)
     conf = q.get("confidence")  # the writer's; none on a repeat of an earlier record's answers
     extra = {f: q[f] for f in ("options", "shown", "acts", "raw")} | ({"loop_breaker": True} if q.get("loop") or q.get("loop_breaker") else {})
+    if q.get("loop"):
+        # Keep the launch instructions and last harness in the identity, even if the rolling count stayed flat.
+        fresh = q["acts"][0]
+        extra["loop_snapshot"] = q["loop"] | {"say": fresh["say"], "avoid_agent": fresh.get("avoid_agent")}
     rid = decisions_mod.asked(q["text"], "ping", key, decision_ws, kind, extra=extra
                               | ({"confidence": conf, "sure": q.get("sure")} if conf is not None else {}))  # sure None too: this asking's own
     if q.get("loop"):

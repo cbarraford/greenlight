@@ -178,6 +178,17 @@ def is_open(r):
     return r["answer"] is None and not r["closed"]
 
 
+def _same_ping(old, new):
+    if old["key"] != new["key"] or old.get("workspaces") != new.get("workspaces"):
+        return False
+    if any(old.get(f) != new.get(f) for f in FIELDS):
+        return False
+    if new.get("loop_snapshot"):
+        # Activity and available providers change the rendering of an outstanding diagnostic.
+        return all(old.get(f) == new.get(f) for f in ("kind", "raw", "loop_snapshot"))
+    return old["question"] == new["question"] and old["options"] == new["options"]
+
+
 def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None, infer_ws=True, extra=None):
     """Greenlight asked something. Returns the record's id. A newer ping on the same key supersedes the open one;
     chat questions remain independently answerable. The same open ping asked again isn't recorded twice.
@@ -187,8 +198,9 @@ def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None
         for r in recs:
             if not is_open(r) or r["via"] != via:
                 continue
-            if via == "ping" and r["question"] == rec["question"] and r["key"] == key and r["options"] == rec["options"] and \
-                    all(r.get(f) == rec.get(f) for f in FIELDS) and r.get("workspaces") == rec.get("workspaces"):
+            if via == "ping" and _same_ping(r, rec):
+                if rec.get("loop_snapshot"):
+                    return r["id"]  # keep the actions and labels the user actually saw
                 r["kind"] = rec["kind"]
                 # this asking's answers and writer's confidence, which run_answers and the audit read; raw stays the first caller's,
                 # which orchestrate._open_question_matches compares (asks.write_for asks again with the written text)
