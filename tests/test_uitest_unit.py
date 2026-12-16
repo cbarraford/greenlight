@@ -161,6 +161,45 @@ def test_keep_defaults_relaunch_reuses_one_suite_and_stop_removes_it(tmp_path, m
     assert "GREENLIGHT_UITEST_SUITE" not in envs[-1], "an inherited suite must not reach a fresh session"
 
 
+def test_relaunch_crash_kills_without_quit_rpc(tmp_path, monkeypatch):
+    """relaunch(crash=True) sends SIGKILL directly (skipping quit RPC / applicationWillTerminate) and relaunches."""
+    fake_bin = tmp_path / "Greenlight-fake"
+    fake_bin.write_text("#!/bin/sh\nsleep 1\n")
+    fake_bin.chmod(0o755)
+    procs, rpc_calls = [], []
+
+    def no_group(_pgid, sig):
+        if sig == 0:
+            raise ProcessLookupError
+
+    monkeypatch.setattr(uitest.os, "killpg", no_group)
+    sess = uitest.UITestSession(fixture="projects", binary=fake_bin, keep_defaults=True)
+
+    def fake_popen(*_a, **_k):
+        sess.socket_path.write_text("")
+        p = mock.MagicMock(pid=99998)
+        p.poll.return_value = None
+        procs.append(p)
+        return p
+
+    def fake_rpc(_sock, payload, **_k):
+        rpc_calls.append(payload)
+        return {"ok": True}
+
+    with (
+        mock.patch.object(uitest.subprocess, "Popen", side_effect=fake_popen),
+        mock.patch.object(uitest, "rpc", side_effect=fake_rpc),
+        mock.patch.object(uitest.subprocess, "run", return_value=subprocess.CompletedProcess(["x"], 0, "", "")),
+    ):
+        sess.start()
+        rpc_calls.clear()
+        sess.relaunch(crash=True)
+        assert not any(c.get("name") == "quit" for c in rpc_calls), f"crash relaunch must not call quit RPC: {rpc_calls}"
+        assert procs[0].kill.called, "crash relaunch must SIGKILL the app process"
+        assert len(procs) == 2
+        sess.stop()
+
+
 def test_cli_subcommands(tmp_path, monkeypatch, capsys):
     sock = tmp_path / "ctl.sock"
     (tmp_path / "meta.json").write_text(json.dumps({"pid": 0, "tmux_socket": "gl-test", "root": str(tmp_path / "gl-uitest-x")}))

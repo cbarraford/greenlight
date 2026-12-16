@@ -1510,6 +1510,7 @@ const GLDiff = (() => {
           const isV = isViewed(f), isShut = isV && collapse && !st.open.has(f.path);
           if (isShut) st.open.add(f.path); else if (isV) st.open.delete(f.path); else return;
           syncFileChrome(rec);
+          opts.onScroll?.();
         }, shut ? "chevron-right" : "chevron-down");
         chev.setAttribute("aria-label", shut ? `Show ${f.path}` : `${f.path}`); chev.setAttribute("aria-expanded", String(!shut)); chev.disabled = !v;
         const k = f.status, stv = el("span", `st ${/^[A-Z]$/.test(k) ? k : "M"}`, k); stv.title = STATUS[k] || k;
@@ -1571,6 +1572,15 @@ const GLDiff = (() => {
     for (const n of notes) n.side ||= "new";
     showDrafts();
     draw();
+    let scrollT = 0;
+    const onViewScroll = () => {
+      st.top = view.scrollTop; st.nav = nav.scrollTop;
+      if (!opts.onScroll) return;
+      clearTimeout(scrollT);
+      scrollT = setTimeout(() => { scrollT = 0; opts.onScroll() }, 200);
+    };
+    view.addEventListener("scroll", onViewScroll, {passive: true});
+    nav.addEventListener("scroll", onViewScroll, {passive: true});
     function remember(){
       if (!view.isConnected) return;
       st.top = view.scrollTop; st.nav = nav.scrollTop;
@@ -1712,6 +1722,9 @@ function footFit(f, steps = ["tight", "tighter", "tightest"], force = false){
   for (const c of steps) if (f.scrollWidth > f.clientWidth) f.classList.add(c);
 }
 // footer-fit:end
+const WIN_ID = new URLSearchParams(location.search).get("win") || "main";
+const WIN_SCOPED_KEYS = new Set(["view", "listBy", "agentsFolded", "fsLog", "fsLogH", "fsFold", "gl.diff.compare"]);
+function winKey(k){ return WIN_ID !== "main" && WIN_SCOPED_KEYS.has(k) ? `w:${WIN_ID}:${k}` : k }
 const VIEWS = ["overview", "list", "fullsend"];
 const ui = {view: VIEWS.includes(localGet("view")) ? localGet("view") : "overview",  // a view no longer offered (the old CI view) opens on Overview
   fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))),  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row and log filter
@@ -1722,8 +1735,8 @@ function armConn(){ clearTimeout(CONN.t); clearTimeout(CONN.t5); CONN.last = Dat
   CONN.t5 = setTimeout(() => { if (!ui.snap) { CONN.slow = true; renderMain() } }, 5000);  // 5s in: Settings is offered while it keeps waiting
   CONN.t = setTimeout(() => { if (!ui.snap) { CONN.failed = true; renderMain(); footer(); if (CONN.refocus) { CONN.refocus = false; document.getElementById("retry").focus() } } }, 15000) }  // ponytail: fixed 15s; the stream restarts every 10s, so one missed cycle plus slack
 
-function localGet(k){ try { return localStorage.getItem(k) } catch { return null } }
-function localSet(k, v){ try { localStorage.setItem(k, v) } catch {} }
+function localGet(k){ try { const wk = winKey(k), v = localStorage.getItem(wk); return v !== null ? v : (wk !== k ? localStorage.getItem(k) : null) } catch { return null } }
+function localSet(k, v){ try { localStorage.setItem(winKey(k), v) } catch {} }
 function fsFoldGet(){ try { const v = JSON.parse(localGet("fsFold") || "[]"); return new Set(Array.isArray(v) ? v.filter(k => typeof k === "string" && k !== "needs") : []) } catch { return new Set() } }  // the Full send groups folded shut, kept across relaunches. Needs you only for the session: a relaunch never hides new asks behind an old fold
 function post(m){ try { webkit.messageHandlers.mc.postMessage(m) } catch {} }
 const unpick = () => { mc.pick([]); post({cmd: "unpick"}) };  // the app clears them in every window
@@ -4171,7 +4184,9 @@ function diffShown(o){
   d.inst = GLDiff.mount(o, {ws: pg.key, notes, position, comparison: d.comparison, page: true,
     who: () => agentMeta((p.agent || {}).type).name, editor: "editor",
     onEditor: () => post({cmd: "edit", path: o.path, ...(reviewHost(p) && {host: reviewHost(p)})}),
+    onScroll: () => scheduleDashSave(),
     onChange: (n, stale) => {
+      scheduleDashSave();
       if (ui.page !== pg || pg.diff !== d) return;
       const b = document.getElementById("wp-dsend"), hi = document.getElementById("wp-dhint"), q = pagePuck() || p;
       const [hint, blocked] = diffHint(q, stale), w = agentMeta((q.agent || {}).type).name;
@@ -5618,8 +5633,9 @@ function outShareRender(first){
 document.addEventListener("visibilitychange", () => {
   document.body.classList.toggle("gl-hidden", document.hidden);
   if (document.hidden && ui.out) saveOutLooked(ui.out);
+  if (document.hidden) flushDashSave();
 });
-window.addEventListener("pagehide", () => { if (ui.out) saveOutLooked(ui.out) });
+window.addEventListener("pagehide", () => { if (ui.out) saveOutLooked(ui.out); flushDashSave() });
 function renderNone(main){  // no workspaces at all: Chief starts one; all hidden by the project or parked filter: clear them
   const none = !ui.snap.pucks.length, busy = !none && ui.snap.pucks.some(p => p.name in ui.acting && inView(p));
   main.classList.add("ov");
@@ -5641,11 +5657,15 @@ function renderNone(main){  // no workspaces at all: Chief starts one; all hidde
 // A refresh meanwhile can't focus() the ring back (that takes the keys natively): it's rung again once they're back.
 // Meanwhile ringNow() is the ring for whoever asks (the floor bar's way down, a page's or a sheet's way back).
 // A dialog's refresh (the Decision Queue, an answer sheet) waits the same way: keysHere(f) runs its refocus f now, or once they're back.
-let keysAway = false, ringLater = "", focusLater = null;
+let keysAway = false, ringLater = "", focusLater = null, lastRinged = "";
 const keysHere = f => { if (keysAway) focusLater = f; else f() };
 function keysLeft(){ keysAway = true }  // the app says so the moment they leave (CenterWeb): WebKit's window blur only comes later
 addEventListener("blur", keysLeft);
-addEventListener("focusin", () => { ringLater = ""; focusLater = null });  // something else took the focus: nothing waits any more
+addEventListener("focusin", e => {
+  ringLater = ""; focusLater = null;
+  const rn = navName(e.target);
+  if (rn && rn !== lastRinged) { lastRinged = rn; scheduleDashSave() }
+});  // something else took the focus: nothing waits any more
 addEventListener("focus", () => {
   const n = ringLater, f = focusLater; keysAway = false; ringLater = ""; focusLater = null;
   if (f && document.activeElement === document.body) f();  // f looks its element up now: a refresh meanwhile rebuilt it
@@ -5718,7 +5738,161 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   if (fname && keysAway && navEl(fname)) ringLater = fname;  // the keys are elsewhere: rung once they're back
   else if (ringLater && !navEl(ringLater)) ringLater = "";  // its workspace is gone (or out of view): nothing waits
   else if (fname) ringBack(fname, false);  // the same hex (no card replayed), never scrolled
+  scheduleDashSave();
 }
+// ---------- Per-window Center view, selection, scroll & review persistence ----------
+let dashSaveT = 0, lastDashSaved = "", dashSaveArmed = false, pendingRestore = null, pendingRestoreTries = 0, pendingPageScroll = null;
+function dashSnapState(){
+  const main = document.getElementById("main");
+  if (ui.page?.tab === "diff" && ui.page.diff?.inst) {
+    const pos = ui.page.diff.inst.remember();
+    if (pos) { ui.page.diff.review.position = pos; ui.page.diff.review.comparison = ui.page.diff.comparison }
+  }
+  const revObj = {};
+  for (const [k, r] of [...reviews.entries()].slice(-40)) {
+    if (!r || typeof r !== "object") continue;
+    const cleanNotes = arr(r.notes).filter(n => n && typeof n.text === "string" && n.text.trim())
+      .map(n => ({f: n.f, at: n.at, ...(n.end != null ? {end: n.end} : {}), side: n.side || "new", text: n.text,
+        ...(n.comparison ? {comparison: n.comparison} : {})}));
+    revObj[k] = {
+      tab: r.tab === "diff" ? "diff" : "overview",
+      ...(r.mode ? {mode: r.mode} : {}),
+      ...(r.position ? {position: r.position} : {}),
+      ...(r.comparison ? {comparison: r.comparison} : {}),
+      ...(cleanNotes.length ? {notes: cleanNotes} : {}),
+    };
+  }
+  const fspb = main?.querySelector(".fspb:not([hidden])");
+  const scroll = {
+    main: main ? Math.round(main.scrollTop) : 0,
+    acards: Math.round(main?.querySelector(".acards")?.scrollTop || 0),
+    fsTree: Math.round(main?.querySelector(".fstw")?.scrollTop || 0),
+    fsPane: Math.round(fspb ? fspb.scrollTop : (ui.fsPb ? ui.fsPb[1] : 0) || 0),
+    dq: Math.round(document.querySelector("#dq .dqlist")?.scrollTop || 0),
+  };
+  return {
+    v: 1,
+    view: ui.view,
+    listBy: ui.listBy,
+    listOnly: ui.listOnly || null,
+    showDone: !!ui.showDone,
+    showParked: !!ui.showParked,
+    agentsFolded: !!ui.agentsFolded,
+    fsLogOpen: !!ui.fsLogOpen,
+    fsH: ui.fsH || 0,
+    fsFold: [...ui.fsFold].filter(k => k !== "needs"),
+    fsSel: ui.fsSel || null,
+    fsFilter: ui.fsFilter || "all",
+    drill: ui.drill || null,
+    sel: ringNow() || lastRinged || null,
+    page: ui.page ? {name: ui.page.name, key: ui.page.key || null, host: ui.page.host || "", tab: ui.page.tab || "overview", mode: ui.page.diff?.mode || null} : null,
+    dq: ui.dq.open ? {open: true, sel: ui.dq.sel || null} : {open: false, sel: null},
+    scroll,
+    reviews: revObj,
+  };
+}
+function flushDashSave(){
+  clearTimeout(dashSaveT); dashSaveT = 0;
+  if (!dashSaveArmed || !ui.snap) return;
+  const obj = dashSnapState(), s = JSON.stringify(obj);
+  if (s === lastDashSaved) return;
+  lastDashSaved = s;
+  post({cmd: "saveState", state: obj});
+}
+function scheduleDashSave(){
+  if (!dashSaveArmed || !ui.snap) return;
+  clearTimeout(dashSaveT);
+  dashSaveT = setTimeout(flushDashSave, 200);
+}
+function restoreDashState(st){
+  if (!st || typeof st !== "object") return;
+  if (VIEWS.includes(st.view)) { ui.view = st.view; localSet("view", st.view) }
+  if (["state", "project", "step"].includes(st.listBy)) { ui.listBy = st.listBy; localSet("listBy", st.listBy) }
+  ui.listOnly = typeof st.listOnly === "string" && (LIST_GLANCE[st.listOnly] || STATE[st.listOnly]) ? st.listOnly : null;
+  if (typeof st.showDone === "boolean") ui.showDone = st.showDone;
+  if (typeof st.showParked === "boolean") ui.showParked = st.showParked;
+  if (typeof st.agentsFolded === "boolean") { ui.agentsFolded = st.agentsFolded; localSet("agentsFolded", st.agentsFolded ? "1" : "") }
+  if (typeof st.fsLogOpen === "boolean") { ui.fsLogOpen = st.fsLogOpen; localSet("fsLog", st.fsLogOpen ? "" : "0") }
+  if (typeof st.fsH === "number" && Number.isFinite(st.fsH) && st.fsH > 0) { ui.fsH = st.fsH; localSet("fsLogH", String(st.fsH)) }
+  if (Array.isArray(st.fsFold)) { ui.fsFold = new Set(st.fsFold.filter(k => typeof k === "string" && k !== "needs")); localSet("fsFold", JSON.stringify([...ui.fsFold])) }
+  ui.fsSel = typeof st.fsSel === "string" ? st.fsSel : null;
+  ui.fsFilter = typeof st.fsFilter === "string" ? st.fsFilter : "all";
+  ui.drill = typeof st.drill === "string" ? st.drill : null;
+  if (st.reviews && typeof st.reviews === "object") {
+    for (const [k, r] of Object.entries(st.reviews)) {
+      if (!r || typeof r !== "object") continue;
+      reviews.set(k, {
+        notes: Array.isArray(r.notes) ? r.notes.map(n => ({...n})) : [],
+        tab: r.tab === "diff" ? "diff" : "overview",
+        ...(typeof r.mode === "string" ? {mode: r.mode} : {}),
+        ...(r.position && typeof r.position === "object" ? {position: r.position} : {}),
+        ...(typeof r.comparison === "string" ? {comparison: r.comparison} : {}),
+      });
+    }
+  }
+  pendingRestoreTries = 0;
+  pendingRestore = {
+    page: st.page && typeof st.page === "object" && typeof st.page.name === "string" ? st.page : null,
+    sel: typeof st.sel === "string" ? st.sel : null,
+    scroll: st.scroll && typeof st.scroll === "object" ? st.scroll : null,
+    dq: st.dq && typeof st.dq === "object" ? st.dq : null,
+  };
+  if (ui.snap) { render(); applyPendingRestore() } else { render() }
+}
+function applyPendingRestore(){
+  const pr = pendingRestore;
+  if (!pr || !ui.snap) return;
+  const sc = pr.scroll || {};
+  if (pr.page && shows("hex")) {
+    const pucks = arr(ui.snap.pucks);
+    const p = (pr.page.key && pucks.find(x => x.name === pr.page.name && reviewKey(x) === pr.page.key))
+      || pucks.find(x => x.name === pr.page.name && (!pr.page.host || reviewHost(x) === pr.page.host));
+    if (p) {
+      pendingRestore = null;
+      const tab = pr.page.tab === "diff" ? "diff" : "overview";
+      openPage(p.name, {host: reviewHost(p), tab, ...(pr.page.mode ? {mode: pr.page.mode} : {})});
+      if (tab === "overview" && sc.main > 0) pendingPageScroll = sc.main;
+    } else {
+      // Wait for the target's host on partial dual-host launch snapshots before dropping the restored page.
+      const halves = Array.isArray(ui.snap.halves) ? ui.snap.halves : [];
+      const hostMissing = pr.page.host && halves.length > 0 && !halves.some(x => x && x.host === pr.page.host);
+      if (hostMissing && pendingRestoreTries < 4) {
+        pendingRestoreTries += 1;
+        return;
+      }
+      pendingRestore = null;
+    }
+    // Gone workspace or removed host: fall back quietly to the Center view with no error.
+  } else {
+    pendingRestore = null;
+  }
+  if (!ui.page) {
+    const applyScrolls = () => {
+      const main = document.getElementById("main");
+      if (main && sc.main > 0) main.scrollTop = sc.main;
+      const ac = main?.querySelector(".acards"); if (ac && sc.acards > 0) ac.scrollTop = sc.acards;
+      const tw = main?.querySelector(".fstw"); if (tw && sc.fsTree > 0) tw.scrollTop = sc.fsTree;
+      const pb = main?.querySelector(".fspb:not([hidden])"); if (pb && sc.fsPane > 0) pb.scrollTop = sc.fsPane;
+    };
+    applyScrolls();
+    requestAnimationFrame(applyScrolls);
+    if (pr.sel && navEl(pr.sel)) { lastRinged = pr.sel; ringBack(pr.sel, false) }
+  }
+  if (pr.dq?.open && dqItems().length > 0) {
+    ui.dq = {...ui.dq, open: true, sel: pr.dq.sel || null, armed: null, reply: false};
+    render();
+    const dql = document.querySelector("#dq .dqlist");
+    if (dql && sc.dq > 0) dql.scrollTop = sc.dq;
+  }
+  dashSaveArmed = true;
+  lastDashSaved = JSON.stringify(dashSnapState());
+}
+document.addEventListener("scroll", e => {
+  const t = e.target;
+  if (t && (t.id === "main" || t.classList?.contains("acards") || t.classList?.contains("fstw") || t.classList?.contains("fspb") || t.classList?.contains("dqlist"))) {
+    scheduleDashSave();
+  }
+}, {capture: true, passive: true});
 function sheetSpec(){
   if (ui.answering && !ui.page) {
     const p = puckOf(ui.answering);
@@ -7265,8 +7439,15 @@ function receiveBoard(snap, sameRows = false){
     footer(); outHead(); return;
   }
   render(); outHead(); orphanCard();
+  if (pendingRestore) {
+    applyPendingRestore();
+  } else if (!hadSnap) {
+    dashSaveArmed = true; lastDashSaved = JSON.stringify(dashSnapState());
+  }
 }
 window.mc = {
+  restoreState(st){ restoreDashState(st) },
+  flushState(){ flushDashSave() },
   paletteAction(id, arg){
     if (id === "view" && VIEWS.includes(arg)) { ui.page = null; ui.view = arg; localSet("view", arg); render(); return true }
     if (id === "openPage" && typeof arg === "string" && arg) { openPage(arg); return true }
@@ -7531,6 +7712,10 @@ window.mc = {
     if (!resp.error && resp.facts) pageMemo(resp);
     if (resp.stale && !resp.error) { requestPage(false, false); return }  // the facts are in; now the designer, behind the cached layout
     render();
+    if (pendingPageScroll != null && ui.page?.tab === "overview") {
+      const y = pendingPageScroll; pendingPageScroll = null;
+      const m = document.getElementById("main"); if (m) m.scrollTop = y;
+    }
   },
 };
 document.addEventListener("keydown", e => {
@@ -7545,7 +7730,7 @@ document.addEventListener("keydown", e => {
   else if (e.key === "Escape" && ui.page) closePage();
   else if (e.key === "Escape" && ui.view === "fullsend" && ui.fsSel && !ui.page) { const n = ui.fsSel; ui.fsSel = null; ui.fsCardWin = null; renderMain(); fsKeysFor(n)?.focus({preventScroll: true}) }  // its row, or its group's header when a fold or the search hides it
   else if (e.key === "Escape" && ui.drill && ui.view !== "fullsend") drill(null);  // the drill is the Overview's: hidden behind Full send, Esc leaves it be
-  else if (e.key === "Escape" && navName(document.activeElement)) document.activeElement.blur();  // j/k's ring goes
+  else if (e.key === "Escape" && navName(document.activeElement)) { lastRinged = ""; document.activeElement.blur(); scheduleDashSave() }  // j/k's ring goes
   else if (e.key === "/" && !ui.page && !ui.stats && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { const i = document.getElementById("q"); if (i) { e.preventDefault(); i.focus() } }
 });
 let rt; addEventListener("resize", () => {

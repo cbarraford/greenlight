@@ -32,6 +32,9 @@ extension App {
         if cmd == "ready" {
             painted(from)
             from.callJSRawJSON("window.mc && mc.mode", modeJSON(for: from))
+            if let st = dashStateFor(web: from) {
+                from.callJS("window.mc && mc.restoreState", [st])
+            }
             let id = ObjectIdentifier(from)
             if canShowDash(for: from) {
                 waitingDash.remove(id); readyDash.insert(id)
@@ -49,7 +52,11 @@ extension App {
         if cmd == "error" {
             NSLog("greenlight page error: %@", String(describing: b["m"] ?? ""))
             Diag.event("js_error", ["page": "dashboard", "name": b["name"] ?? NSNull(), "line": b["line"] ?? NSNull(), "col": b["col"] ?? NSNull()])
-        } else if cmd != "ready" && cmd != "context" && cmd != "pingOpen" && cmd != "roundDone" { Diag.event("action", ["cmd": cmd]) }  // the command, never its payload
+        } else if cmd != "ready" && cmd != "context" && cmd != "pingOpen" && cmd != "roundDone" && cmd != "saveState" { Diag.event("action", ["cmd": cmd]) }  // the command, never its payload
+        if cmd == "saveState" {
+            if let st = b["state"] as? [String: Any] { saveDashState(for: from, state: st) }
+            return
+        }
         if ["run", "merge", "undraft", "signoff", "ask", "answer", "answerPing", "approve", "deny", "park", "basement", "connectSession", "editPrompt", "steward", "fullsend", "askChief", "resetAttempts", "tree", "goal"].contains(cmd) { greenlight.active() }
         if cmd == "detach", let v = b["view"] as? String { detach(v) }
         if cmd == "unpick" {  // a click on a lit hex clears them in every window (on its chat's)

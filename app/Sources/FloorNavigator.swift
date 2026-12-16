@@ -44,18 +44,19 @@ extension App {
         let f = sharedFrame(from.frame, min: to.minSize, in: from.screen?.visibleFrame)
         if f != to.frame { to.setFrame(f, display: false) }
     }
-    func joinShare(_ g: NSWindow, host: NSWindow) {
+    func joinShare(_ g: NSWindow, host: NSWindow, restoreFrame: NSRect? = nil) {
         let was = fsShare?.guest
         leaveShare()  // one share at a time: another monitor's full-screen window takes the guest over
         if let was, was !== g, was.isVisible { guestLook(was, on: false) }  // the other one's guest stays up: its own title bar back (unguest the rest once out of sight)
         restoreFrames[ObjectIdentifier(g)] = nil  // back in before it was out of sight
         let zb = g.standardWindowButton(.zoomButton)
-        fsShare = (host, g, preFullScreen[ObjectIdentifier(host)] ?? sharedFrame(g.frame, min: g.minSize), (zb?.target, zb?.action))
+        fsShare = (host, g, restoreFrame ?? preFullScreen[ObjectIdentifier(host)] ?? sharedFrame(g.frame, min: g.minSize), (zb?.target, zb?.action))
         g.collectionBehavior.remove([.fullScreenPrimary, .fullScreenNone])
         g.collectionBehavior.insert(.fullScreenAuxiliary)  // shown with the full-screen window, in its Space; it can't make another
         zb?.target = self; zb?.action = #selector(exitSharedFullScreen)  // its green button: out of full screen, as the host's would
         guestLook(g, on: true, bare: mirrorBar(host, g))  // before its frame: from here on, none of its frame changes is held below the menu bar
         g.setFrame(host.frame, display: false)
+        scheduleSessionSave()
     }
     /// A floor's title-bar views (floorBar's): its floors, top right, and its project chip, centered.
     func floorViews(_ w: NSWindow) -> (bar: NSHostingView<Floors>, chip: NSHostingView<ProjectChip>)? {
@@ -104,6 +105,7 @@ extension App {
         unmirrorBar(sh.host)
         restoreFrames[ObjectIdentifier(sh.guest)] = sh.frame
         if !sh.guest.isVisible { unguest(sh.guest) }
+        scheduleSessionSave()
     }
     func unguest(_ w: NSWindow) {
         guard let f = restoreFrames.removeValue(forKey: ObjectIdentifier(w)) else { return }
@@ -121,7 +123,7 @@ extension App {
             leaveShare(); stepAside(sh.guest); hideFloaters(); return
         }
         if w.styleMask.contains(.fullScreen) { return NSApp.hide(nil) }
-        w.orderOut(nil); hideFloaters()
+        w.orderOut(nil); hideFloaters(); scheduleSessionSave()
     }
     /// Ordering a full-screen window out would empty its Space: a host stays in it, under its guest, and any other
     /// full-screen window keeps its own (a New window's floor switch up to Center leaves a full-screen Basement be).
@@ -132,7 +134,21 @@ extension App {
     /// The host leaves full screen under its guest: the guest's floor, which you were on, comes back as a window at the host's frame.
     func fullScreen(_ n: Notification.Name, _ w: NSWindow) {
         if n == NSWindow.willEnterFullScreenNotification { preFullScreen[ObjectIdentifier(w)] = w.frame; return }
-        if n == NSWindow.didEnterFullScreenNotification { fsClosing = false; return }  // a close mid-entry was ignored by AppKit: it doesn't stick
+        if n == NSWindow.didEnterFullScreenNotification {
+            fsClosing = false  // a close mid-entry was ignored by AppKit: it doesn't stick
+            if let pending = pendingRestoreShare, pending.host === w {
+                pendingRestoreShare = nil
+                joinShare(pending.guest, host: w, restoreFrame: pending.frame)
+                presentWindow(pending.guest)
+                syncOrbs()
+            }
+            pendingFSHosts.remove(ObjectIdentifier(w))
+            if pendingFSHosts.isEmpty && restoringSession {
+                restoringSession = false
+            }
+            scheduleSessionSave()
+            return
+        }
         if n == NSWindow.willExitFullScreenNotification {
             if let sh = fsShare, sh.host === w {  // out of the Space before it goes
                 stayOn = (sh.guest, fsClosing, w)
@@ -157,6 +173,7 @@ extension App {
         hideFloaters()
         if (sh.host === window || sh.host === termWindow) && sh.host.styleMask.contains(.fullScreen) { fsClosing = true; sh.host.toggleFullScreen(nil) }
         else { leaveShare(); stepAside(w); if let l = l1Owning(w) { l.down = w === l.w } }  // a second Center's floor that's left on screen
+        scheduleSessionSave()
         return true
     }
     /// A share's window closing for good (an L1, a New window), or the app quitting: the guest back to a normal window.

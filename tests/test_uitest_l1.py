@@ -911,7 +911,7 @@ def main():
         assert sorted(o["id"] for o in st["others"]) == sorted([a, b, c]) and sorted(x["id"] for x in st["saved"]) == sorted([a, b, c]), st
         r = ui.action("setFrame", window=f"l1:{a}", x=-30000, y=-30000, width=1000, height=700)
         assert r["ok"], r
-        # A narrow main window in this session must not autosave and squeeze the chat pane on relaunch.
+        # A narrow main window in this session is restored by THIS session's isolated session.json (not AppKit's global domain).
         assert ui.action("setFrame", window="dashboard", x=40, y=90, width=801, height=760)["ok"]
         kept = other(l1(ui), b)["frame"]
         a_base, b_base = other(l1(ui), a)["basement"], other(l1(ui), b)["basement"]
@@ -932,7 +932,12 @@ def main():
         assert {s: born(s) for s in a_sessions + b_sessions} == was_born, "the relaunch's quit ended the L1 Basements' shells"
         wait(lambda: l1(ui)["projectsLoaded"], what="the projects list after relaunch")
         st = l1(ui)
-        assert st["main"]["chat"]["paneWidth"] >= 400, ("relaunch restored a narrow main frame and squeezed chat", st["main"])
+        # Issue #611: relaunching the same session restores dashboard's own saved frame from isolated support/session.json
+        # (fresh sessions still ignore LEAKED_MAIN and keep paneWidth >= 400, verified at line 642).
+        assert st["main"]["frame"] == [40, 90, 801, 760], ("relaunch did not restore main window's saved frame", st["main"])
+        saved_session = json.loads((ui.home / "app-support" / "session.json").read_text())
+        saved_main = next(w for w in saved_session["windows"] if w["id"] == "main")
+        assert [int(saved_main["frame"][k]) for k in ("x", "y", "width", "height")] == [40, 90, 801, 760], saved_main
         got = {o["id"]: o["only"] for o in st["others"]}
         assert got == {a: ["pauth"], b: ["pauth", "pmetrics"], c: ["pmetrics"]}, got
         assert st["main"]["only"] == ["pmetrics"], st["main"]

@@ -608,8 +608,13 @@ struct ChatView: View, Looked {
                         }
                         Color.clear.frame(height: 1).id("bottom")
                     }.padding(DS.Space.s16)
+                    .background(ChatScrollObserver(c: c))
                 }
-                .onAppear { DispatchQueue.main.async { sv.scrollTo("bottom", anchor: .bottom) } }  // after layout, or it lands short
+                .onAppear {
+                    if c.savedScroll == nil {
+                        DispatchQueue.main.async { sv.scrollTo("bottom", anchor: .bottom) }  // after layout, or it lands short
+                    }
+                }
                 .onChange(of: c.msgs.count) { sv.scrollTo("bottom") }
                 .onChange(of: c.canvasTick) { DispatchQueue.main.async { sv.scrollTo("bottom", anchor: .bottom) } }  // after the panel's layout (#208)
                 .onChange(of: c.run?.steps.count ?? -1) { sv.scrollTo("bottom") }
@@ -1199,4 +1204,100 @@ final class CanvasUI: ObservableObject {
     @Published var copied = false
     @Published var dragFrom: CGFloat?
     @Published var hoveringGrip = false
+}
+
+/// Bridges SwiftUI's chat `ScrollView` to its underlying `NSScrollView` so chat scroll position
+/// persists continuously as the user scrolls and restores cleanly on relaunch.
+struct ChatScrollObserver: NSViewRepresentable {
+    let c: Core
+    func makeCoordinator() -> Coord { Coord(c: c) }
+    func makeNSView(context: Context) -> ProbeView {
+        let v = ProbeView()
+        v.onAttach = { [weak coord = context.coordinator] sv in coord?.attach(sv) }
+        return v
+    }
+    func updateNSView(_ v: ProbeView, context: Context) {
+        context.coordinator.c = c
+        if let sv = v.enclosingScrollView { context.coordinator.attach(sv) }
+    }
+
+    final class ProbeView: NSView {
+        var onAttach: ((NSScrollView) -> Void)?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let sv = enclosingScrollView { onAttach?(sv) }
+        }
+    }
+
+    final class Coord {
+        var c: Core
+        weak var scrollView: NSScrollView?
+        private var obs: NSObjectProtocol?
+        private var restoring = false
+        private var restoredOnce = false
+        private var pendingRestore: Core.ChatScrollSnap?
+
+        init(c: Core) { self.c = c }
+        deinit { if let obs { NotificationCenter.default.removeObserver(obs) } }
+
+        func attach(_ sv: NSScrollView) {
+            guard scrollView !== sv else { return }
+            if let obs { NotificationCenter.default.removeObserver(obs); self.obs = nil }
+            scrollView = sv
+            sv.contentView.postsBoundsChangedNotifications = true
+            obs = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: sv.contentView, queue: .main) { [weak self] _ in
+                self?.recordScroll()
+            }
+            if !restoredOnce {
+                restoredOnce = true
+                pendingRestore = c.savedScroll
+                restoreIfNeeded(sv)
+            }
+        }
+
+        @discardableResult
+        private func applyPending(_ sv: NSScrollView) -> Bool {
+            guard let saved = pendingRestore, let doc = sv.documentView else { return false }
+            let maxY = max(0.0, Double(doc.bounds.height - sv.contentView.bounds.height))
+            guard maxY > 2 else { return false }
+            restoring = true
+            let top = min(max(0.0, saved.top), maxY)
+            let y = doc.isFlipped ? top : max(0.0, maxY - top)
+            sv.contentView.scroll(to: NSPoint(x: 0, y: y))
+            sv.reflectScrolledClipView(sv.contentView)
+            pendingRestore = nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.restoring = false }
+            return true
+        }
+
+        private func restoreIfNeeded(_ sv: NSScrollView) {
+            guard pendingRestore != nil else { return }
+            restoring = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self, weak sv] in
+                guard let self, let sv else { return }
+                if !self.applyPending(sv) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self, weak sv] in
+                        guard let self, let sv else { return }
+                        if !self.applyPending(sv) { self.restoring = false }
+                    }
+                }
+            }
+        }
+
+        private func recordScroll() {
+            guard !restoring, let sv = scrollView, let doc = sv.documentView else { return }
+            if pendingRestore != nil {
+                _ = applyPending(sv)
+                return
+            }
+            let docH = Double(doc.bounds.height)
+            let visH = Double(sv.contentView.bounds.height)
+            let maxY = max(0.0, docH - visH)
+            guard maxY > 2 else { return }
+            let rawY = Double(sv.contentView.bounds.origin.y)
+            let top = doc.isFlipped ? rawY : max(0.0, maxY - rawY)
+            let atBottom = (maxY - top) <= 24
+            c.setChatScroll(top: top, maxY: maxY, atBottom: atBottom)
+        }
+    }
 }

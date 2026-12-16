@@ -103,7 +103,7 @@ extension App {
             if wid == 0 { if !upstairs, !closeShare(termWindow) { hideLevel(termWindow) } } else if let l = basementOwner(wid) { l1Up(l) } else { closeTermWindow(wid) }
         case "title": floors[wid]?.project = String((b["text"] as? String ?? "").prefix(80)); floors[wid]?.colors = b["colors"] as? [String] ?? []
             if let l = b["list"] as? [[String: Any]] { projList = l; projectsLoaded = true; syncL1(); syncDashPaths() }
-        case "side": floors[wid]?.at = b["open"] as? Bool ?? false ? "basement" : "pipe"; if wid == 0 { termSide = b["open"] as? Bool ?? false; syncOrbs() }  // the green light shows only while the Basement's sidebar is open
+        case "side": floors[wid]?.at = b["open"] as? Bool ?? false ? "basement" : "pipe"; if wid == 0 { termSide = b["open"] as? Bool ?? false; syncOrbs() }; scheduleSessionSave()  // the green light shows only while the Basement's sidebar is open
         case "only":  // the title's Show projects: this window's set, changed in place (its shells stay)
             let only = b["only"] as? [String]
             if b["only"] != nil, !(b["only"] is NSNull), only == nil || only!.count > 100 { return }

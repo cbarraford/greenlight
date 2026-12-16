@@ -1599,14 +1599,14 @@ class UITestSession:
         if work_row and Path(work_row["path"]).is_dir():
             self._seed_pane("uitest-work", work_row["path"], "⠋ Claude", "Working on changes...\\n")
 
-    def relaunch(self, keep_tmux=False):
-        """Quit the app (its windows save what they show) and start it again on the same home, fixture and defaults.
+    def relaunch(self, keep_tmux=False, crash=False):
+        """Quit (or SIGKILL when crash=True) the app and start it again on the same home, fixture and defaults.
         keep_tmux: the session's tmux server and its shells live through the quit, as a real quit leaves them (else the
         reaping of everything that names this session's root ends it: its first session's argv does)."""
         assert self.suite, "relaunch needs keep_defaults=True"
         server = _tmux_server_pid(self.tmux_socket) if keep_tmux else None
         assert server or not keep_tmux, "keep_tmux: no tmux server to keep"
-        self._quit(spare=frozenset({server}) if server else frozenset())
+        self._quit(spare=frozenset({server}) if server else frozenset(), crash=crash)
         if self.socket_path.exists():
             self.socket_path.unlink()
         return self._launch(self.binary, self.root / "bin", self.root / "web")
@@ -1809,20 +1809,24 @@ class UITestSession:
             shutil.rmtree(self.root, ignore_errors=True)
             _LIVE.discard(self)  # last: until then a first signal here still cuts this session, not the default death
 
-    def _quit(self, spare: frozenset[int] = frozenset()):
+    def _quit(self, spare: frozenset[int] = frozenset(), crash: bool = False):
         pgid = self.proc.pid if self.proc is not None else None
-        if self.socket_path.exists():
+        if not crash and self.socket_path.exists():
             try:
                 rpc(self.socket_path, {"cmd": "action", "name": "quit"}, timeout=3.0)
             except (OSError, ValueError):
                 pass
         if self.proc is not None:
-            try:
-                self.proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:  # hung: its detached children outlive a plain kill
-                _kill_tree(self.proc)
+            if crash:
                 self.proc.kill()
-                self.proc.wait(timeout=2)
+                self.proc.wait(timeout=3)
+            else:
+                try:
+                    self.proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:  # hung: its detached children outlive a plain kill
+                    _kill_tree(self.proc)
+                    self.proc.kill()
+                    self.proc.wait(timeout=2)
             self.proc = None
         self._reap_process_group(pgid, spare)
         if hasattr(self, "_log") and self._log:

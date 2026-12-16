@@ -14,6 +14,7 @@ func runOfflineUnitTests(check: (String, Bool) -> Void) {
     runVoiceOfflineUnitTests(check: check)
     runPaletteOfflineUnitTests(check: check)
     runPerfOfflineUnitTests(check: check)
+    runSessionUnitTests(check: check)
     runRescanCleanupUnitTests(check: check)
     check("InputValidation rejects trailing newline in paths and names",
           isValidPosixPath("/tmp/ws-1") && !isValidPosixPath("/tmp/ws-1\n") && !isValidPosixPath("/tmp/../etc")

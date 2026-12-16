@@ -6952,6 +6952,129 @@ test("tryout's Increase Contrast shot sets the page's real Increase Contrast tok
   }
 });
 
+test("relaunch state: saveState + mc.restoreState restore view, list scroll, selection, open workspace/tab, diff position & notes, and fall back quietly on gone targets", async page => {
+  const b = page.context().browser();
+  const w1 = await b.newPage({viewport: {width: 1200, height: 800}});
+  const w2 = await b.newPage({viewport: {width: 1200, height: 800}});
+  try {
+    for (const p of [w1, w2]) {
+      await p.addInitScript(() => {
+        window.__posts = [];
+        window.webkit = {messageHandlers: {mc: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}};
+      });
+    }
+    await w1.goto(PAGE + "?win=main");
+    await w1.evaluate(s => window.mc.update(s), SNAP);
+    await w2.goto(PAGE + "?win=l1:2");
+    await w2.evaluate(s => window.mc.update(s), SNAP);
+    await w1.click("#bar .seg button[data-view=list]");
+    await w2.click("#bar .seg button[data-view=fullsend]");
+    assert.equal(await w1.evaluate(() => localStorage.getItem("view")), "list", "main keeps its view key");
+    assert.equal(await w2.evaluate(() => localStorage.getItem("w:l1:2:view")), "fullsend", "L1 scopes its view key");
+
+    const bigSnap = {...SNAP, pucks: Array.from({length: 30}, (_, i) => puck(`ws-${i}`, `Goal ${i}`, i % 2 ? "working" : "idle"))};
+    await w1.evaluate(s => window.mc.update(s), bigSnap);
+    await w1.evaluate(() => { document.getElementById("main").scrollTop = 260; document.getElementById("main").dispatchEvent(new Event("scroll")) });
+    await w1.locator(".list .lrow[data-name='ws-5']").focus();
+    await w1.evaluate(() => mc.flushState());
+    const savedList = (await posts(w1, "saveState")).at(-1)?.state;
+    assert.ok(savedList && savedList.view === "list" && savedList.sel === "ws-5" && savedList.scroll.main >= 200, JSON.stringify(savedList));
+
+    const r1 = await b.newPage({viewport: {width: 1200, height: 800}});
+    const r1Errs = []; r1.on("pageerror", e => r1Errs.push(e.message));
+    try {
+      await r1.addInitScript(() => {
+        window.__posts = [];
+        window.webkit = {messageHandlers: {mc: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}};
+      });
+      await r1.goto(PAGE + "?win=main");
+      await r1.evaluate(({st, s}) => { window.mc.restoreState(st); window.mc.update(s) }, {st: savedList, s: bigSnap});
+      await r1.waitForTimeout(50);
+      assert.equal(await r1.evaluate(() => ui.view), "list");
+      assert.ok(await r1.evaluate(() => document.getElementById("main").scrollTop) >= 200, "list scroll restored");
+      assert.equal(await r1.evaluate(() => ringNow() || lastRinged), "ws-5", "list selection restored");
+      assert.deepEqual(r1Errs, []);
+    } finally { await r1.close() }
+
+    await w1.click(".list .lrow[data-name='ws-2']");
+    await w1.click("#wp-tab-diff");
+    const diffReq = (await posts(w1, "tree")).filter(m => m.op === "diff").at(-1).req;
+    const diffPayload = {
+      op: "diff", req: diffReq, path: "/w/ws-2", mode: "branch", head: "a".repeat(40), base: "main", comparison: "cmp-1", cut: false,
+      files: [["a.py", "2", "0"]], status: ["M"],
+      patch: "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,1 +1,3 @@\n x = 1\n+y = 2\n+z = 3\n",
+    };
+    await w1.evaluate(o => mc.tree(o), diffPayload);
+    await w1.click(".dl[data-at='2']");
+    await w1.fill(".dn textarea", "Check edge case");
+    await w1.evaluate(() => mc.flushState());
+    const savedDiff = (await posts(w1, "saveState")).at(-1)?.state;
+    assert.equal(savedDiff.page?.name, "ws-2");
+    assert.equal(savedDiff.page?.tab, "diff");
+
+    const r2 = await b.newPage({viewport: {width: 1200, height: 800}});
+    const r2Errs = []; r2.on("pageerror", e => r2Errs.push(e.message));
+    try {
+      await r2.addInitScript(() => {
+        window.__posts = [];
+        window.webkit = {messageHandlers: {mc: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}};
+      });
+      await r2.goto(PAGE + "?win=main");
+      await r2.evaluate(({st, s}) => { window.mc.restoreState(st); window.mc.update(s) }, {st: savedDiff, s: bigSnap});
+      assert.equal(await r2.evaluate(() => ui.page?.name), "ws-2", "workspace page reopened");
+      assert.equal(await r2.evaluate(() => ui.page?.tab), "diff", "Diff tab restored");
+      const req2 = (await posts(r2, "tree")).filter(m => m.op === "diff").at(-1).req;
+      await r2.evaluate(o => mc.tree(o), {...diffPayload, req: req2});
+      assert.equal(await r2.locator(".dn textarea").inputValue(), "Check edge case", "draft diff note restored");
+      assert.deepEqual(r2Errs, []);
+    } finally { await r2.close() }
+
+    const r3 = await b.newPage({viewport: {width: 1200, height: 800}});
+    const r3Errs = []; r3.on("pageerror", e => r3Errs.push(e.message));
+    try {
+      await r3.addInitScript(() => {
+        window.__posts = [];
+        window.webkit = {messageHandlers: {mc: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}};
+      });
+      await r3.goto(PAGE + "?win=main");
+      await r3.evaluate(({st, s}) => { window.mc.restoreState(st); window.mc.update(s) }, {
+        st: {...savedDiff, page: {name: "deleted-ws", key: "gone", host: "gone-host", tab: "diff"}, dq: {open: true, sel: "gone"}},
+        s: {...SNAP, pucks: [puck("plan-b", "Beta", "working")]},
+      });
+      assert.equal(await r3.evaluate(() => ui.page), null, "deleted workspace page falls back quietly");
+      assert.equal(await r3.evaluate(() => ui.dq.open), false, "empty queue does not reopen");
+      assert.deepEqual(r3Errs, []);
+    } finally { await r3.close() }
+    // 5. Dual-host partial first snapshot holds pending page restore until target host reports
+    const r4 = await b.newPage({viewport: {width: 1200, height: 800}});
+    const r4Errs = []; r4.on("pageerror", e => r4Errs.push(e.message));
+    try {
+      await r4.addInitScript(() => {
+        window.__posts = [];
+        window.webkit = {messageHandlers: {mc: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}};
+      });
+      await r4.goto(PAGE + "?win=main");
+      const remotePuck = {...puck("remote-ws", "Remote task", "working"), _runHost: "devbox"};
+      const localPuck = {...puck("local-ws", "Local task", "working"), _runHost: "local"};
+      await r4.evaluate(({st, s1, s2}) => {
+        window.mc.restoreState(st);
+        window.mc.update(s1);
+        window.__afterFirst = ui.page ? ui.page.name : null;
+        window.mc.update(s2);
+      }, {
+        st: {v: 1, view: "overview", page: {name: "remote-ws", host: "devbox", tab: "overview"}},
+        s1: {ts: 1, scanned: 1, halves: [{host: "local", rev: "l:1"}], pucks: [localPuck]},
+        s2: {ts: 2, scanned: 2, halves: [{host: "local", rev: "l:1"}, {host: "devbox", rev: "d:1"}], pucks: [localPuck, remotePuck]},
+      });
+      assert.equal(await r4.evaluate(() => window.__afterFirst), null, "first partial snapshot waits for remote host");
+      assert.equal(await r4.evaluate(() => ui.page?.name), "remote-ws", "restored page opens once target host arrives");
+      assert.deepEqual(r4Errs, []);
+    } finally { await r4.close() }
+  } finally {
+    await w1.close(); await w2.close();
+  }
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

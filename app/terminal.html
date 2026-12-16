@@ -822,6 +822,7 @@ const GLDiff = (() => {
           const isV = isViewed(f), isShut = isV && collapse && !st.open.has(f.path);
           if (isShut) st.open.add(f.path); else if (isV) st.open.delete(f.path); else return;
           syncFileChrome(rec);
+          opts.onScroll?.();
         }, shut ? "chevron-right" : "chevron-down");
         chev.setAttribute("aria-label", shut ? `Show ${f.path}` : `${f.path}`); chev.setAttribute("aria-expanded", String(!shut)); chev.disabled = !v;
         const k = f.status, stv = el("span", `st ${/^[A-Z]$/.test(k) ? k : "M"}`, k); stv.title = STATUS[k] || k;
@@ -883,6 +884,15 @@ const GLDiff = (() => {
     for (const n of notes) n.side ||= "new";
     showDrafts();
     draw();
+    let scrollT = 0;
+    const onViewScroll = () => {
+      st.top = view.scrollTop; st.nav = nav.scrollTop;
+      if (!opts.onScroll) return;
+      clearTimeout(scrollT);
+      scrollT = setTimeout(() => { scrollT = 0; opts.onScroll() }, 200);
+    };
+    view.addEventListener("scroll", onViewScroll, {passive: true});
+    nav.addEventListener("scroll", onViewScroll, {passive: true});
     function remember(){
       if (!view.isConnected) return;
       st.top = view.scrollTop; st.nav = nav.scrollTop;
@@ -1630,7 +1640,7 @@ function drag(e, dv, down){
   const total = down ? ra.height + rb.height : ra.width + rb.width, start = down ? e.clientY : e.clientX, from = down ? ra.height : ra.width;
   dv.classList.add("drag"); document.body.style.cursor = down ? "row-resize" : "col-resize";
   const move = m => { const s = Math.max(60, Math.min(total - 60, from + (down ? m.clientY : m.clientX) - start)); a.style.flex = `${s} 1 0`; b.style.flex = `${total - s} 1 0` };
-  const up = () => { removeEventListener("mousemove", move); removeEventListener("mouseup", up); removeEventListener("blur", up); dv.classList.remove("drag"); document.body.style.cursor = ""; panes.forEach(p => p.fit.fit()) };
+  const up = () => { removeEventListener("mousemove", move); removeEventListener("mouseup", up); removeEventListener("blur", up); dv.classList.remove("drag"); document.body.style.cursor = ""; panes.forEach(p => p.fit.fit()); save() };
   addEventListener("mousemove", move); addEventListener("mouseup", up); addEventListener("blur", up);
 }
 // Chief's console attached this pane to an agent's own session (p.keep): closing it detaches while that agent still runs there
@@ -3312,7 +3322,9 @@ const HOST = q.get("host") || "local";  // GREENLIGHT_HOST: shells (and the home
 // the Hosts rows: "" is GREENLIGHT_HOST's home (where workspaces live), "@name" another host's home (~/.ssh/config, from the app)
 const hostOf = ws => ws?.[0] === "@" ? ws.slice(1) : HOST;
 let uses = {};  // how many shells each Hosts row has opened: the Hosts sort
+const HAS_HOSTS_PARAM = q.has("hosts");
 const HOMES = ["", ...(HOST !== "local" ? ["@local"] : []), ...JSON.parse(q.get("hosts") || "[]").filter(h => h !== HOST).map(h => "@" + h)];
+const KNOWN_HOSTS = new Set([...HOMES, "@" + HOST, "@local"]);
 let LOCALNAME = q.get("localname") || "Local";  // this Mac: its hostname unless renamed (Settings › Terminal › Hosts, or Rename here)
 const wsName = ws => !ws || ws[0] === "@" ? (hostOf(ws) === "local" ? LOCALNAME : hostOf(ws)) : wsInfo(ws)?.name || ws.split("/").pop();
 const LOCAL = HOST === "local" ? "" : "@local";
@@ -4364,12 +4376,19 @@ const ser = n => n.classList.contains("pane")
   : {col: n.classList.contains("col"), flex: [n.children[0].style.flex, n.children[2].style.flex], kids: [ser(n.children[0]), ser(n.children[2])]};
 let saveT, lastSaved = "";
 const snapObj = () => ({cur: tabs.indexOf(cur), side: sideW, shut: [...shut].filter(k => !k.startsWith("win:") || tabs.some(t => "win:" + t.set === k)), noAskDel, uses, hostOrder, lights, skin, skinLight, skinHist, acct: acctCfg,
-  tabs: tabs.map(x => ({ws: x.ws, set: x.set, name: x.name, manual: x.manual, sig: x.sig, auto: x.auto, job: x.job, listed: listed(x) || undefined, tree: ser(x.r.firstElementChild)})), autoDone});  // shut: a closed window's fold goes with it
+  tabs: tabs.map(x => ({ws: x.ws, set: x.set, name: x.name, manual: x.manual, sig: x.sig, auto: x.auto, job: x.job, listed: listed(x) || undefined,
+    ...(x.focus ? {focus: x.focus.session} : {}), ...(x.r.classList.contains("zoom") ? {zoom: true} : {}), tree: ser(x.r.firstElementChild)})), autoDone});  // shut: a closed window's fold goes with it
 const snap = () => JSON.stringify(snapObj());
+function flushSave(){
+  clearTimeout(saveT); saveT = 0;
+  if (!restored) return;
+  const obj = snapObj(), st = JSON.stringify(obj);
+  if (st !== lastSaved) { lastSaved = st; post({cmd: "save", state: obj}) }
+}
 function save(){
   if (!restored) return;  // never overwrite the saved layout with the empty page that's about to restore it
   clearTimeout(saveT);
-  saveT = setTimeout(() => { if (!restored) return; const obj = snapObj(), st = JSON.stringify(obj); if (st !== lastSaved) { lastSaved = st; post({cmd: "save", state: obj}) } }, 500);
+  saveT = setTimeout(flushSave, 250);
 }
 // rebuild a saved tab: panes mount while their tab is showing, so each fits a real size
 function build(tab, n, mounts){
@@ -4398,6 +4417,7 @@ const firstShell = () => { if (pendingWs) return; if (firstWait && !tabs.length)
 function restore(st){
   const hasSplits = (st?.tabs || []).some(t => t?.tree && !t.tree.s);
   drawn(hasSplits);  // after this task: the frame with the restored tabs
+  let savedCurTab = null;
   try {
     if (st?.side && st.side !== 240) { sideW = st.side;  // ponytail: 240 was the old default; drop this once saved layouts have moved on
       $("side").style.width = sideW + "px" }
@@ -4407,14 +4427,20 @@ function restore(st){
     const was = o => ({lights: Object.keys(o).length ? "own" : null, skin: {...localLights(), ...o}});  // ponytail: older layouts kept only your edits over the repo's look
     lights = ["local", "default", "own"].includes(st?.lights) ? st.lights : Object.keys(skin).length ? (skin = was(skin).skin, "own") : null;
     skinHist = (st?.skinHist || []).map(h => h?.skin ? {lights: h.lights, skin: skinOk(h.skin)} : was(skinOk(h))).slice(-30); paint(); offer();
-    for (const t of st?.tabs || []) {
-      if (!t.tree) continue;
+    const savedTabs = Array.isArray(st?.tabs) ? st.tabs : [];
+    for (let i = 0; i < savedTabs.length; i++) {
+      const t = savedTabs[i];
+      if (!t?.tree) continue;
+      if (HAS_HOSTS_PARAM && typeof t.ws === "string" && t.ws.startsWith("@") && !KNOWN_HOSTS.has(t.ws)) continue;  // removed SSH host: drop quietly on restore
       const tab = mkTab(t.ws || "", {...t, set: t.set ?? t.ws ?? ""}), mounts = [];  // older layouts: a set per workspace
       try {
         const dom = build(tab, t.tree, mounts);
         if (!tab.focus) throw new Error("empty tab tree");
+        if (typeof t.focus === "string") { const fp = paneOf(tab).find(p => p.session === t.focus); if (fp) tab.focus = fp }
         tab.r.append(dom);
+        if (t.zoom === true && paneOf(tab).length > 1) tab.r.classList.add("zoom");
         showOnly(tab); mounts.forEach(m => m());
+        if (i === st.cur) savedCurTab = tab;
       } catch (e) {
         for (const p of paneOf(tab)) { panes.delete(p.id); p.t.dispose?.() }
         const idx = tabs.indexOf(tab); if (idx >= 0) tabs.splice(idx, 1);
@@ -4429,7 +4455,7 @@ function restore(st){
   // a name that matches nothing (Chief's [console: …]) falls through to the usual first tab
   if (pendingWs) { lastSaved = snap(); openWaiting(); if (pendingWs && !tabs.length) { firstWait = true; return } if (cur) { if (lastPanes) { syncPanes(lastPanes); render() } return } }
   if (!tabs.length) { firstWait = true; return treesIn || ONLY?.length !== 1 || Object.keys(acctCfg).length || acct()?.dir ? firstShell() : setTimeout(firstShell, 5000) }  // a new project window waits (a bit) for its host
-  const saved = tabs[st.cur] || tabs[0]; show(!follow || saved.ws === follow ? saved : latestTab(t => t.ws === follow) || saved, false, false);
+  const saved = savedCurTab || tabs[Math.min(Math.max(0, st.cur | 0), tabs.length - 1)] || tabs[0]; show(!follow || saved.ws === follow ? saved : latestTab(t => t.ws === follow) || saved, false, false);
   tabs.filter(x => paneOf(x).length > 1).forEach(refit);
   lastSaved = snap();  // what was just restored is what's saved
   if (lastPanes) { syncPanes(lastPanes); render() }
@@ -4877,7 +4903,7 @@ function evenRow(s){
   (function go(x){ if (same(x)) { evenSplit(x); go(x.children[0]); go(x.children[2]) } })(s);
 }
 function equalize(tab){ tab.r.querySelectorAll(".split").forEach(evenSplit); refit(tab); save() }
-function zoomPane(tab){ tab.r.classList.toggle("zoom", !tab.r.classList.contains("zoom") && paneOf(tab).length > 1); inSight(tab); refit(tab) }
+function zoomPane(tab){ tab.r.classList.toggle("zoom", !tab.r.classList.contains("zoom") && paneOf(tab).length > 1); inSight(tab); refit(tab); save() }
 // ⌘K: the screen and scrollback go, tmux's history too (App.tmuxOpts' ⌃⌥⇧-wheel up), and ^L has the shell (or the app in it) draw itself again
 function clearPane(p){ p.prompts = []; p.promptAt = null; p.osc8Rows?.clear(); p.t.scrollToBottom(); p.t.write("\x1b[H\x1b[2J\x1b[3J"); if (tmuxMouse(p)) { leaveHist(p); post({cmd: "in", id: p.id, d: HIST_EXIT + HIST_CLEAR}) } p.t.input("\x0c", true) }
 // ghostty-web's own selectAll takes just a screenful from the top of the history; Ghostty's takes it all
@@ -5468,7 +5494,8 @@ addEventListener("resize", () => {
   if (document.body.classList.contains("noside") || footResizeRaf) return;
   footResizeRaf = requestAnimationFrame(() => { footResizeRaf = 0; if (!document.body.classList.contains("noside")) foot() });
 });  // the ages and the meters' reset countdowns
-document.addEventListener("visibilitychange", () => { document.body.classList.toggle("gl-hidden", document.hidden) });
+document.addEventListener("visibilitychange", () => { document.body.classList.toggle("gl-hidden", document.hidden); if (document.hidden) flushSave() });
+window.addEventListener("pagehide", () => flushSave());
 function b64Bytes(b64){
   const raw = atob(b64), len = raw.length, b = new Uint8Array(len);
   for (let i = 0; i < len; i++) b[i] = raw.charCodeAt(i);
@@ -5617,6 +5644,7 @@ function feedOne(p, b, deferRender){
   return changed;
 }
 window.term = {
+  flushSave(){ flushSave() },
   focusInfo: () => ({...cur?.ws ? {name: wsName(cur.ws), path: cur.ws, mr: wsInfo(cur.ws)?.mr?.ref || ""} : {}, paths: activeOnly() ? trees.filter(inView).map(w => w.path) : null,
     repos: activeOnly() ? [...new Set(trees.filter(inView).map(w => w.project).filter(Boolean))] : null}),  // for Chief: the tab you're on, the window's workspaces and their repos (one made since the trees came is in them). Not `focus`: that's below, the keyboard's
   mode(m){ mode = m; paint() },  // the app's Auto/Light/Dark: the chrome's appearance (data-appearance), never the terminals

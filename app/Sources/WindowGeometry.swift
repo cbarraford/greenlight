@@ -1,5 +1,7 @@
 import AppKit
+import Combine
 import Foundation
+import WebKit
 
 func floatPanel(_ size: NSSize) -> NSPanel {
     let w = NSPanel(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -144,5 +146,735 @@ func buildProjectList(saved: [[String: Any]], trees: [[String: Any]], dark: Bool
         let paths = trees.filter(mine).compactMap { $0["path"] as? String }
         let busy = trees.filter { ($0["agent"] as? String == "working") && mine($0) }.count
         return ["id": id, "name": name, "color": color, "repos": rs, "dirs": dirs, "paths": paths, "busy": busy]
+    }
+}
+
+/// Serializable rectangle for window geometry snapshots (AppKit screen coordinates, origin bottom-left).
+struct RectSnap: Codable, Equatable {
+    var x: Double
+    var y: Double
+    var width: Double
+    var height: Double
+
+    init(_ r: NSRect) {
+        x = Double(r.origin.x)
+        y = Double(r.origin.y)
+        width = Double(r.size.width)
+        height = Double(r.size.height)
+    }
+
+    init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x; self.y = y; self.width = width; self.height = height
+    }
+
+    var nsRect: NSRect { NSRect(x: x, y: y, width: width, height: height) }
+}
+
+/// Snapshot of a single persistent app window's geometry, visibility, and presentation state.
+struct WindowSnap: Codable, Equatable {
+    var id: String
+    var frame: RectSnap
+    var visible: Bool
+    var miniaturized: Bool
+    var zoomed: Bool
+    var fullScreen: Bool
+    var splitPos: Double?
+
+    init(id: String, frame: RectSnap, visible: Bool, miniaturized: Bool, zoomed: Bool, fullScreen: Bool, splitPos: Double?) {
+        self.id = id; self.frame = frame; self.visible = visible
+        self.miniaturized = miniaturized; self.zoomed = zoomed; self.fullScreen = fullScreen; self.splitPos = splitPos
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        frame = try c.decode(RectSnap.self, forKey: .frame)
+        visible = try c.decodeIfPresent(Bool.self, forKey: .visible) ?? true
+        miniaturized = try c.decodeIfPresent(Bool.self, forKey: .miniaturized) ?? false
+        zoomed = try c.decodeIfPresent(Bool.self, forKey: .zoomed) ?? false
+        fullScreen = try c.decodeIfPresent(Bool.self, forKey: .fullScreen) ?? false
+        splitPos = try c.decodeIfPresent(Double.self, forKey: .splitPos)
+    }
+}
+
+/// Active full-screen Space sharing pair: `guest` is shown over full-screen `host` inside `host`'s Space.
+struct FSShareSnap: Codable, Equatable {
+    var host: String
+    var guest: String
+}
+
+/// Complete app-level workspace/window session snapshot, written continuously to `support/session.json`
+/// so normal quits, crashes, kills, and update/deploy relaunches all bring Greenlight back as it was.
+struct SessionSnap: Codable, Equatable {
+    var version: Int = 1
+    var mainFloor: String = "pipe"         // "greenlight" | "basement" | "pipe"
+    var mainVisible: Bool = true           // false when both main Center and main Basement were closed/hidden
+    var l1Floors: [String: String] = [:]   // "<l1Id>": "greenlight" | "basement" | "pipe"
+    var termFloors: [String: String] = [:] // "<wid>": "basement" | "pipe"
+    var windows: [WindowSnap] = []
+    var order: [String] = []               // front-to-back canonical window IDs of visible/miniaturized windows
+    var keyWindow: String?                 // canonical ID of the last key window
+    var fsShare: FSShareSnap?
+    var settingsOpen: Bool = false
+    var settingsTab: String = "General"
+    var inboxOpen: Bool = false
+
+    init(version: Int = 1, mainFloor: String = "pipe", mainVisible: Bool = true,
+         l1Floors: [String: String] = [:], termFloors: [String: String] = [:],
+         windows: [WindowSnap] = [], order: [String] = [], keyWindow: String? = nil,
+         fsShare: FSShareSnap? = nil, settingsOpen: Bool = false, settingsTab: String = "General",
+         inboxOpen: Bool = false) {
+        self.version = version; self.mainFloor = mainFloor; self.mainVisible = mainVisible
+        self.l1Floors = l1Floors; self.termFloors = termFloors; self.windows = windows
+        self.order = order; self.keyWindow = keyWindow; self.fsShare = fsShare
+        self.settingsOpen = settingsOpen; self.settingsTab = settingsTab; self.inboxOpen = inboxOpen
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        mainFloor = try c.decodeIfPresent(String.self, forKey: .mainFloor) ?? "pipe"
+        mainVisible = try c.decodeIfPresent(Bool.self, forKey: .mainVisible) ?? true
+        l1Floors = try c.decodeIfPresent([String: String].self, forKey: .l1Floors) ?? [:]
+        termFloors = try c.decodeIfPresent([String: String].self, forKey: .termFloors) ?? [:]
+        windows = try c.decodeIfPresent([WindowSnap].self, forKey: .windows) ?? []
+        order = try c.decodeIfPresent([String].self, forKey: .order) ?? []
+        keyWindow = try c.decodeIfPresent(String.self, forKey: .keyWindow)
+        fsShare = try c.decodeIfPresent(FSShareSnap.self, forKey: .fsShare)
+        settingsOpen = try c.decodeIfPresent(Bool.self, forKey: .settingsOpen) ?? false
+        settingsTab = try c.decodeIfPresent(String.self, forKey: .settingsTab) ?? "General"
+        inboxOpen = try c.decodeIfPresent(Bool.self, forKey: .inboxOpen) ?? false
+    }
+}
+
+// MARK: - Pure Session Restoration Helpers (unit-tested in app/Tests/)
+
+/// Valid Settings pane names; unknown or removed panes fall back quietly to `"General"`.
+func validSettingsTab(_ tab: String?) -> String {
+    guard let tab else { return "General" }
+    let valid = Set(SettingsView.mac.map(\.0) + SettingsView.gl.map(\.0))
+    return valid.contains(tab) ? tab : "General"
+}
+
+/// Valid floor name for a Center/Basement pair (`"greenlight"`, `"basement"`, `"pipe"`).
+func validFloor(_ floor: String?, fallback: String = "pipe") -> String {
+    guard let floor, ["greenlight", "basement", "pipe"].contains(floor) else { return fallback }
+    return floor
+}
+
+/// Valid terminal-only floor (`"basement"` or `"pipe"`).
+func validTermFloor(_ floor: String?, fallback: String = "pipe") -> String {
+    guard let floor, ["basement", "pipe"].contains(floor) else { return fallback }
+    return floor
+}
+
+/// Restores a saved window frame onto an available screen: unplugged monitors move to the main display (`screens[0]`),
+/// and windows respect their current `minSize` without spilling offscreen.
+func restoredWindowFrame(_ saved: NSRect, minSize: NSSize, screens: [NSRect]) -> NSRect {
+    let fitted = fitOnScreen(saved, screens: screens)
+    let screen = screens.first { $0.intersects(fitted) } ?? screens.first
+    return sharedFrame(fitted, min: minSize, in: screen)
+}
+
+/// Clamps a Center window's docked chat split divider so neither dashboard (480pt) nor chat (320pt) collapses.
+func clampedSplitPos(_ pos: Double, width: CGFloat) -> CGFloat {
+    let hi = max(480, width - 320)
+    return min(max(CGFloat(pos), 480), hi)
+}
+
+/// Computes the front-to-back window ordering for restoration: preserves `order`, appends any visible window
+/// missing from `order`, deduplicates, drops unknown/hidden windows, and excludes `share.guest` (which joins
+/// `share.host` after `host` finishes entering full screen).
+func orderedRestoreIds(order: [String], windows: [WindowSnap], share: FSShareSnap?) -> [String] {
+    let visibleById = Dictionary(windows.filter(\.visible).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+    let guestId: String? = {
+        guard let sh = share,
+              let h = visibleById[sh.host], h.fullScreen,
+              visibleById[sh.guest] != nil,
+              sh.host != sh.guest else { return nil }
+        return sh.guest
+    }()
+    var out = [String]()
+    var seen = Set<String>()
+    for id in order where visibleById[id] != nil && id != guestId && !seen.contains(id) {
+        seen.insert(id); out.append(id)
+    }
+    for w in windows where w.visible && w.id != guestId && !seen.contains(w.id) {
+        seen.insert(w.id); out.append(w.id)
+    }
+    return out
+}
+
+/// Validates a dashboard state payload for persistence: must be a valid JSON dictionary within the byte cap.
+func isValidDashStatePayload(_ state: [String: Any], maxBytes: Int = 524_288) -> Bool {
+    guard JSONSerialization.isValidJSONObject(state),
+          let data = try? JSONSerialization.data(withJSONObject: state) else { return false }
+    return data.count <= maxBytes
+}
+
+// MARK: - App Session & Dashboard View State Persistence
+
+extension App {
+    var sessionFile: URL { support.appendingPathComponent("session.json") }
+    var dashStateFile: URL { support.appendingPathComponent("dash-state.json") }
+
+    /// Single source of truth enumerating all instantiated tracked windows for capture, lookup, and restore.
+    func trackedWindows() -> [(id: String, w: NSWindow, split: NSSplitView?, paneShown: Bool)] {
+        var out = [(id: String, w: NSWindow, split: NSSplitView?, paneShown: Bool)]()
+        if windowLoaded {
+            out.append(("main", window, split, !greenlight.chatOut && !chatHidden && !chatSlot.isHidden))
+        }
+        if let tw0 = termWins[0] { out.append(("term:0", tw0, nil, false)) }
+        if chatWindowLoaded { out.append(("chat", chatWindow, nil, false)) }
+        if settingsWindowLoaded { out.append(("settings", settingsWindow, nil, false)) }
+        for id in l1s.keys.sorted() {
+            guard let l = l1s[id] else { continue }
+            out.append(("l1:\(id)", l.w, l.split, !l.c.chatOut && !l.chatHidden && !l.slot.isHidden))
+            if let cw = l.chatWin { out.append(("l1:\(id):chat", cw, nil, false)) }
+            if let tid = l.tid, let bw = termWins[tid] { out.append(("l1:\(id):basement", bw, nil, false)) }
+        }
+        for wid in termWins.keys.sorted() where wid != 0 && basementOwner(wid) == nil {
+            if let w = termWins[wid] { out.append(("term:\(wid)", w, nil, false)) }
+        }
+        for v in viewWindows.keys.sorted() {
+            if let w = viewWindows[v] { out.append(("view:\(v)", w, nil, false)) }
+        }
+        return out
+    }
+
+    /// Canonical relaunch ID for any tracked window, or `nil` for transient panels (palette, orb, hover tooltip, ride).
+    func sessionWinId(for w: NSWindow?) -> String? {
+        guard let w else { return nil }
+        return trackedWindows().first { $0.w === w }?.id
+    }
+
+    /// Canonical dashboard state key for a Center or detached view `WKWebView`, or `nil` for unknown/closing views.
+    func dashStateKey(for web: WKWebView) -> String? {
+        if let l = l1(web) { return "l1:\(l.id)" }
+        if let v = viewWindows.first(where: { $0.value.contentView === web })?.key { return "view:\(v)" }
+        if web === fluid { return "main" }
+        return nil
+    }
+
+    /// Tracks non-zoomed, non-full-screen frames so zoomed windows restore their exact unzoomed frame + zoom state.
+    func noteNormalFrame(_ w: NSWindow) {
+        guard sessionWinId(for: w) != nil else { return }
+        guard !w.styleMask.contains(.fullScreen), !w.isZoomed, !w.isMiniaturized, fsShare?.guest !== w else { return }
+        preZoomFrames[ObjectIdentifier(w)] = w.frame
+    }
+
+    /// Updates `lastKeyWindowId` whenever a tracked window becomes key (so focus survives `make restart` or quit from another app).
+    func noteKeyWindow(_ w: NSWindow) {
+        guard let id = sessionWinId(for: w) else { return }
+        if lastKeyWindowId != id {
+            lastKeyWindowId = id
+            scheduleSessionSave()
+        }
+    }
+
+    /// Captures a single window's snapshot using its pre-fullscreen / pre-share / pre-zoom frame.
+    func captureWindowSnap(id: String, w: NSWindow, split: NSSplitView? = nil, paneShown: Bool = false) -> WindowSnap {
+        let oid = ObjectIdentifier(w)
+        let isFS = w.styleMask.contains(.fullScreen)
+        let isGuest = fsShare?.guest === w
+        let isZoom = !isFS && !isGuest && w.isZoomed
+        let isMin = w.isMiniaturized
+        let normalFrame: NSRect
+        if let rf = restoreFrames[oid] {
+            normalFrame = rf
+        } else if isFS {
+            normalFrame = preFullScreen[oid] ?? preZoomFrames[oid] ?? w.frame
+        } else if isGuest, let sh = fsShare {
+            normalFrame = sh.frame
+        } else if let pending = pendingRestoreShare, pending.guest === w {
+            normalFrame = pending.frame
+        } else if isZoom {
+            normalFrame = preZoomFrames[oid] ?? w.frame
+        } else {
+            normalFrame = w.frame
+        }
+        var splitPos: Double? = nil
+        if let split, paneShown, let left = split.arrangedSubviews.first, left.frame.width >= 400 {
+            splitPos = Double(left.frame.width.rounded())
+        }
+        let pendingGuest = pendingRestoreShare?.guest === w
+        return WindowSnap(
+            id: id,
+            frame: RectSnap(normalFrame),
+            visible: w.isVisible || isMin || pendingGuest,
+            miniaturized: isMin,
+            zoomed: isZoom,
+            fullScreen: isFS || pendingFSHosts.contains(oid),
+            splitPos: splitPos
+        )
+    }
+
+    /// Captures the full live session snapshot across all open and hidden tracked windows.
+    func captureSessionSnap() -> SessionSnap {
+        var snaps = [WindowSnap]()
+        var seenIds = Set<String>()
+        for entry in trackedWindows() where !seenIds.contains(entry.id) {
+            seenIds.insert(entry.id)
+            snaps.append(captureWindowSnap(id: entry.id, w: entry.w, split: entry.split, paneShown: entry.paneShown))
+        }
+        var l1Floors = [String: String]()
+        for id in l1s.keys.sorted() {
+            guard let l = l1s[id] else { continue }
+            if let tid = l.tid, termWins[tid] != nil, l.down {
+                let tf = floors[tid]?.at == "basement" ? "basement" : (pendingFloor[tid] ?? "pipe")
+                l1Floors["\(id)"] = validTermFloor(tf)
+            } else {
+                l1Floors["\(id)"] = "greenlight"
+            }
+        }
+        var termFloors = [String: String]()
+        for wid in termWins.keys.sorted() where wid != 0 && basementOwner(wid) == nil {
+            let tf = floors[wid]?.at == "basement" ? "basement" : (pendingFloor[wid] ?? "pipe")
+            termFloors["\(wid)"] = validTermFloor(tf)
+        }
+
+        // Preserve frames of any previously-saved main/term:0 window that was never instantiated during this run
+        if let prev = lastRestoredSession {
+            for old in prev.windows where (old.id == "main" || old.id == "term:0") && !seenIds.contains(old.id) {
+                seenIds.insert(old.id)
+                var kept = old
+                kept.visible = false; kept.miniaturized = false; kept.fullScreen = false
+                snaps.append(kept)
+            }
+        }
+
+        var order = [String]()
+        var seen = Set<String>()
+        for w in NSApp.orderedWindows {
+            guard let id = sessionWinId(for: w), (w.isVisible || w.isMiniaturized), !seen.contains(id) else { continue }
+            seen.insert(id); order.append(id)
+        }
+        for s in snaps where s.visible && !seen.contains(s.id) {
+            seen.insert(s.id); order.append(s.id)
+        }
+
+        let shareSnap: FSShareSnap? = {
+            if let sh = fsShare, let h = sessionWinId(for: sh.host), let g = sessionWinId(for: sh.guest), h != g {
+                return FSShareSnap(host: h, guest: g)
+            }
+            if let sh = pendingRestoreShare, let h = sessionWinId(for: sh.host), let g = sessionWinId(for: sh.guest), h != g {
+                return FSShareSnap(host: h, guest: g)
+            }
+            return nil
+        }()
+
+        let mainFloor: String = upstairs ? "greenlight" : (wantFloor ?? (termSide ? "basement" : "pipe"))
+        let mainWinVisible = (windowLoaded && (window.isVisible || window.isMiniaturized))
+        let term0Visible = (termWins[0].map { $0.isVisible || $0.isMiniaturized } ?? false)
+        let mainVisible = mainWinVisible || term0Visible
+
+        let activeKey = NSApp.keyWindow.flatMap { sessionWinId(for: $0) }
+        let keyId: String? = {
+            if let k = activeKey, order.contains(k) { return k }
+            if let k = lastKeyWindowId, order.contains(k) { return k }
+            return order.first
+        }()
+
+        return SessionSnap(
+            version: 1,
+            mainFloor: validFloor(mainFloor),
+            mainVisible: mainVisible,
+            l1Floors: l1Floors,
+            termFloors: termFloors,
+            windows: snaps,
+            order: order,
+            keyWindow: keyId,
+            fsShare: shareSnap,
+            settingsOpen: greenlight.settingsOpen,
+            settingsTab: validSettingsTab(greenlight.settingsTab),
+            inboxOpen: greenlight.inboxOpen
+        )
+    }
+
+    /// Schedules a coalesced atomic write of `support/session.json` so crashes/kills never lose state.
+    func scheduleSessionSave() {
+        guard !restoringSession, !selftest, !unittest, !NSApp.isHidden else { return }
+        sessionSaveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.restoringSession, !NSApp.isHidden else { return }
+            self.sessionSaveWork = nil
+            self.writeSessionSnap(self.captureSessionSnap(), sync: false)
+        }
+        sessionSaveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
+    }
+
+    /// Synchronously captures and flushes `session.json` and `dash-state.json` (called before `dropShare()` on quit).
+    func flushSessionState() {
+        guard !selftest, !unittest else { return }
+        sessionSaveWork?.cancel(); sessionSaveWork = nil
+        if !restoringSession && !NSApp.isHidden {
+            writeSessionSnap(captureSessionSnap(), sync: true)
+        } else {
+            sessionSaveQ.sync {}
+        }
+        flushDashStates()
+    }
+
+    private func writeSessionSnap(_ snap: SessionSnap, sync: Bool) {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        guard let data = try? enc.encode(snap) else { return }
+        if lastSavedSessionData == data { return }
+        lastSavedSessionData = data
+        let url = sessionFile
+        let dir = support
+        let write = {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? data.write(to: url, options: .atomic)
+        }
+        if sync { sessionSaveQ.sync(execute: write) } else { sessionSaveQ.async(execute: write) }
+    }
+
+    /// Loads `support/session.json` if present and valid; returns `nil` on first launch or corrupt data.
+    func loadSessionState() -> SessionSnap? {
+        guard let data = try? Data(contentsOf: sessionFile),
+              let snap = try? JSONDecoder().decode(SessionSnap.self, from: data),
+              snap.version >= 1 else { return nil }
+        return snap
+    }
+
+    // MARK: - Per-Window Dashboard State (`support/dash-state.json`)
+
+    func loadDashStatesFromDisk() {
+        guard !dashStatesLoaded else { return }
+        dashStatesLoaded = true
+        guard let data = try? Data(contentsOf: dashStateFile),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]] else {
+            dashStates = [:]
+            return
+        }
+        dashStates = obj
+    }
+
+    func dashStateFor(web: WKWebView) -> [String: Any]? {
+        loadDashStatesFromDisk()
+        guard let key = dashStateKey(for: web) else { return nil }
+        return dashStates[key]
+    }
+
+    func saveDashState(for web: WKWebView, state: [String: Any]) {
+        guard !selftest, !unittest else { return }
+        guard let key = dashStateKey(for: web), isValidDashStatePayload(state) else { return }
+        loadDashStatesFromDisk()
+        dashStates[key] = state
+        scheduleDashStateWrite()
+    }
+
+    func removeDashState(key: String) {
+        loadDashStatesFromDisk()
+        guard dashStates.removeValue(forKey: key) != nil else { return }
+        scheduleDashStateWrite()
+    }
+
+    private func scheduleDashStateWrite() {
+        dashStateSaveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.dashStateSaveWork = nil
+            self.writeDashStates(sync: false)
+        }
+        dashStateSaveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+
+    func flushDashStates() {
+        dashStateSaveWork?.cancel(); dashStateSaveWork = nil
+        writeDashStates(sync: true)
+    }
+
+    private func writeDashStates(sync: Bool) {
+        guard dashStatesLoaded,
+              JSONSerialization.isValidJSONObject(dashStates),
+              let data = try? JSONSerialization.data(withJSONObject: dashStates, options: [.sortedKeys]) else { return }
+        if lastSavedDashStateData == data { return }
+        lastSavedDashStateData = data
+        let url = dashStateFile
+        let dir = support
+        let write = {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? data.write(to: url, options: .atomic)
+        }
+        if sync { sessionSaveQ.sync(execute: write) } else { sessionSaveQ.async(execute: write) }
+    }
+
+    // MARK: - Session Restoration on Launch
+
+    /// Registers window/split/settings/inbox observers so state saves continuously as it changes.
+    func installSessionObservers() {
+        let nc = NotificationCenter.default
+        let geomNotes: [Notification.Name] = [
+            NSWindow.didMoveNotification,
+            NSWindow.didResizeNotification,
+            NSWindow.didEndLiveResizeNotification,
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didDeminiaturizeNotification,
+            NSWindow.didEnterFullScreenNotification,
+            NSWindow.didExitFullScreenNotification,
+            NSWindow.willCloseNotification,
+        ]
+        for name in geomNotes {
+            nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] n in
+                guard let self, let w = n.object as? NSWindow, self.sessionWinId(for: w) != nil else { return }
+                if name == NSWindow.didMoveNotification || name == NSWindow.didResizeNotification || name == NSWindow.didEndLiveResizeNotification {
+                    self.noteNormalFrame(w)
+                } else if name == NSWindow.willCloseNotification {
+                    let oid = ObjectIdentifier(w)
+                    self.preZoomFrames[oid] = nil
+                    self.preFullScreen[oid] = nil
+                }
+                self.scheduleSessionSave()
+            }
+        }
+        // Snapshot open windows right before ⌘H / NSApp.hide makes every NSWindow report isVisible == false.
+        nc.addObserver(forName: NSApplication.willHideNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self, !self.restoringSession, !selftest, !unittest else { return }
+            self.sessionSaveWork?.cancel(); self.sessionSaveWork = nil
+            self.writeSessionSnap(self.captureSessionSnap(), sync: false)
+        }
+        sessionSubs.removeAll()
+        greenlight.$settingsOpen.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.scheduleSessionSave() }.store(in: &sessionSubs)
+        greenlight.$settingsTab.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.scheduleSessionSave() }.store(in: &sessionSubs)
+        greenlight.$inboxOpen.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.scheduleSessionSave() }.store(in: &sessionSubs)
+    }
+
+    /// Restores every saved window, floor, view, geometry, min/zoom/full-screen state, guest share,
+    /// stacking order, key window, Settings pane, and Inbox state from `snap`.
+    func restoreSession(_ snap: SessionSnap) {
+        restoringSession = true
+        lastRestoredSession = snap
+        let screens = NSScreen.screens.map(\.visibleFrame)
+        var byId = Dictionary(snap.windows.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+
+        // 1. Detached views (quietly, without ordering front yet)
+        for v in detached where App.viewTitles[v] != nil {
+            detach(v, present: false)
+        }
+
+        // 2. Standalone terminal windows (remembering Basement vs Pipe floor)
+        for d in ud.array(forKey: "termWindows") as? [[String: Any]] ?? [] {
+            guard let id = d["id"] as? Int, id > 0, d["l1"] == nil else { continue }
+            if let tf = snap.termFloors["\(id)"] {
+                pendingFloor[id] = validTermFloor(tf)
+            }
+            let w = makeTermWindow(id, only: termOnly(id))
+            if let web = w.contentView as? WKWebView { revealOnPaint(w, web) }
+        }
+
+        // 3. Extra Center windows (l1Windows) and any L1 Basement that was active or sharing full screen
+        let savedL1s = ud.array(forKey: "l1Windows") as? [[String: Any]] ?? []
+        for d in savedL1s {
+            guard let id = d["id"] as? Int, id > 0 else { continue }
+            let l = makeL1(id, only: livePick(d["only"] as? [String], known: nil), present: false)
+            let floor = validFloor(snap.l1Floors["\(id)"], fallback: "greenlight")
+            let baseId = "l1:\(id):basement"
+            let needBase = floor != "greenlight"
+                || snap.fsShare?.host == baseId
+                || snap.fsShare?.guest == baseId
+                || (byId[baseId]?.visible == true)
+            if needBase {
+                let bFloor = floor != "greenlight" ? floor : "basement"
+                let (bw, _) = l1Basement(l, floor: bFloor)
+                l.down = (floor != "greenlight")
+                if let web = bw.contentView as? WKWebView { revealOnPaint(bw, web) }
+            } else {
+                l.down = false
+                revealOnPaint(l.w, l.web)
+            }
+        }
+
+        // 4. Main Center & Main Basement floor setup
+        let mainFloor = validFloor(snap.mainFloor, fallback: greenlight.termOpens)
+        upstairs = (mainFloor == "greenlight")
+        let needMainCenter = snap.mainVisible && upstairs
+            || snap.fsShare?.host == "main"
+            || snap.fsShare?.guest == "main"
+            || (byId["main"]?.visible == true)
+            || snap.inboxOpen
+        let needMainTerm = snap.mainVisible && !upstairs
+            || snap.fsShare?.host == "term:0"
+            || snap.fsShare?.guest == "term:0"
+            || (byId["term:0"]?.visible == true)
+
+        if !upstairs {
+            let tf = validTermFloor(mainFloor, fallback: "pipe")
+            wantFloor = tf
+            termSide = (tf == "basement")
+        }
+        if needMainCenter {
+            _ = window
+            placeChat(present: false)
+            revealOnPaint(window, fluid)
+        }
+        if needMainTerm {
+            _ = termWindow
+            if let web = termWindow.contentView as? WKWebView { revealOnPaint(termWindow, web) }
+            wantTrees(.visit)
+        }
+        // Main popped-out chat window (even when launching into Basement/Pipe)
+        if greenlight.chatOut && !chatHidden {
+            _ = window
+            placeChat(present: false)
+        }
+
+        // 5. Settings pane & Inbox state
+        greenlight.settingsTab = validSettingsTab(snap.settingsTab)
+        if snap.settingsOpen {
+            _ = settingsWindow
+            greenlight.settingsOpen = true
+        }
+        if snap.inboxOpen && needMainCenter {
+            greenlight.inboxOpen = true
+        }
+
+        // 6. Map canonical IDs to live NSWindow instances & apply frames + split dividers
+        let tracked = trackedWindows()
+        let liveWindows = Dictionary(tracked.map { ($0.id, $0.w) }, uniquingKeysWith: { a, _ in a })
+        var effectiveSnaps = snap.windows.filter { liveWindows[$0.id] != nil }
+
+        for entry in tracked {
+            if let ws = byId[entry.id] {
+                applyWindowFrame(entry.w, snap: ws, screens: screens, split: entry.split, paneShown: entry.paneShown)
+            } else if entry.id.hasPrefix("l1:") || entry.id.hasPrefix("term:") && entry.id != "term:0" || entry.id.hasPrefix("view:") {
+                // Window existed in ud (l1Windows/termWindows/detached) before session.json's 0.2s debounce landed: never leave it invisible.
+                let fallback = WindowSnap(id: entry.id, frame: RectSnap(entry.w.frame), visible: true, miniaturized: false, zoomed: false, fullScreen: false, splitPos: nil)
+                byId[entry.id] = fallback
+                effectiveSnaps.append(fallback)
+            }
+        }
+
+        // 7. Determine valid full-screen Space share (if host & guest both exist and host was full-screen)
+        var validShare: (hostId: String, host: NSWindow, guestId: String, guest: NSWindow, guestFrame: NSRect)? = nil
+        if let sh = snap.fsShare,
+           let hs = byId[sh.host], hs.fullScreen, hs.visible,
+           let gs = byId[sh.guest], gs.visible,
+           let hw = liveWindows[sh.host], let gw = liveWindows[sh.guest], hw !== gw {
+            let gf = restoredWindowFrame(gs.frame.nsRect, minSize: gw.minSize, screens: screens)
+            validShare = (sh.host, hw, sh.guest, gw, gf)
+        }
+
+        // 8. Order windows back-to-front in exact saved stacking order, applying zoom & minimize
+        let frontToBack = orderedRestoreIds(
+            order: snap.order,
+            windows: effectiveSnaps,
+            share: validShare.map { FSShareSnap(host: $0.hostId, guest: $0.guestId) }
+        )
+
+        var fsHosts = [NSWindow]()
+        var toMinimize = [NSWindow]()
+        var prevWin: NSWindow? = nil
+
+        for id in frontToBack.reversed() {
+            guard let w = liveWindows[id], let ws = byId[id] else { continue }
+            if uitest { w.ignoresMouseEvents = true }
+            if ws.miniaturized {
+                if uitest { w.orderBack(nil) } else { w.orderFront(nil) }
+                if ws.zoomed && !w.isZoomed { w.zoom(nil) }
+                toMinimize.append(w)
+                continue
+            }
+            if let prev = prevWin {
+                w.order(.above, relativeTo: prev.windowNumber)
+            } else if uitest {
+                w.orderBack(nil)
+            } else {
+                w.orderFront(nil)
+            }
+            prevWin = w
+            if ws.fullScreen {
+                fsHosts.append(w)
+            } else if ws.zoomed && !w.isZoomed {
+                w.zoom(nil)
+            }
+        }
+
+        // 9. Focus the saved key window (if visible and not miniaturized)
+        let resolvedKeyId: String? = {
+            if let k = snap.keyWindow, liveWindows[k] != nil, let ws = byId[k], ws.visible, !ws.miniaturized { return k }
+            return frontToBack.first { byId[$0]?.miniaturized != true }
+        }()
+        lastKeyWindowId = resolvedKeyId
+        if let k = resolvedKeyId, let kw = liveWindows[k], validShare?.guestId != k {
+            if !uitest {
+                if frontToBack.first == k { kw.makeKeyAndOrderFront(nil) } else { kw.makeKey() }
+                NSApp.activate(ignoringOtherApps: true)
+            } else if NSApp.isActive {
+                kw.makeKey()
+            }
+        }
+
+        // 10. Miniaturize minimized windows
+        for w in toMinimize {
+            if !w.isMiniaturized { w.miniaturize(nil) }
+        }
+
+        // 11. Re-enter full screen (and reattach any full-screen guest once its host finishes entering)
+        if !fsHosts.isEmpty {
+            pendingFSHosts = Set(fsHosts.map { ObjectIdentifier($0) })
+            if let sh = validShare {
+                pendingRestoreShare = (host: sh.host, guest: sh.guest, frame: sh.guestFrame)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if uitest {
+                    if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+                for hw in fsHosts where !hw.styleMask.contains(.fullScreen) {
+                    hw.toggleFullScreen(nil)
+                }
+                // Fallback if macOS refuses full-screen entry (e.g., locked display): never leave guest invisible or restoring stuck
+                DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) { [weak self] in
+                    guard let self else { return }
+                    if let cur = self.pendingRestoreShare {
+                        self.pendingRestoreShare = nil
+                        if cur.host.styleMask.contains(.fullScreen) {
+                            self.joinShare(cur.guest, host: cur.host, restoreFrame: cur.frame)
+                            self.presentWindow(cur.guest)
+                        } else {
+                            cur.guest.setFrame(cur.frame, display: true)
+                            self.presentWindow(cur.guest)
+                        }
+                        self.syncOrbs()
+                    }
+                    self.pendingFSHosts.removeAll()
+                    if self.restoringSession {
+                        self.restoringSession = false
+                        self.scheduleSessionSave()
+                    }
+                }
+            }
+        }
+
+        // 12. Idle-prewarm main Center when launching on Basement/Pipe (if not loaded yet)
+        if !uitest && !selftest && devDir == nil && !windowLoaded && snap.mainVisible && !upstairs {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in _ = self?.window }
+        }
+        syncOrbs()
+        tick()
+
+        // Allow saving once the initial launch layout has settled (full-screen restores clear this in didEnterFullScreenNotification)
+        if fsHosts.isEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self else { return }
+                self.restoringSession = false
+                self.scheduleSessionSave()
+            }
+        }
+    }
+
+    private func applyWindowFrame(_ w: NSWindow, snap: WindowSnap, screens: [NSRect], split: NSSplitView? = nil, paneShown: Bool = false) {
+        let target = restoredWindowFrame(snap.frame.nsRect, minSize: w.minSize, screens: screens)
+        w.setFrame(target, display: false)
+        preZoomFrames[ObjectIdentifier(w)] = target
+        if let split, paneShown, let pos = snap.splitPos {
+            split.layoutSubtreeIfNeeded()
+            split.setPosition(clampedSplitPos(pos, width: split.bounds.width), ofDividerAt: 0)
+        }
     }
 }

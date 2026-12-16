@@ -5598,6 +5598,47 @@ test("terminal review: live direct SGR mouse handles press, drag, release and wh
   assert.ok(await page.evaluate(() => cur.focus.t.hasSelection()));
 });
 
+test("relaunch state: split focus, pane zoom, divider drag persist; removed SSH host drops quietly on restore", async page => {
+  const b = page.context().browser();
+  await page.evaluate(() => { split(cur.focus, false); focusPane(paneOf(cur)[1]); zoomPane(cur); term.flushSave() });
+  const saved = await lastSave(page);
+  const t0 = saved.tabs[0];
+  assert.ok(t0.focus && t0.focus === t0.tree.kids[1].s, "focused split pane session is saved: " + JSON.stringify(t0));
+  assert.equal(t0.zoom, true, "pane zoom state is saved");
+
+  const p2 = await boot(b, saved, "?host=devbox&hosts=" + encodeURIComponent(JSON.stringify(["mini"])));
+  try {
+    const got = await p2.evaluate(() => ({focus: cur.focus.session, second: paneOf(cur)[1].session, zoomed: cur.r.classList.contains("zoom")}));
+    assert.equal(got.focus, got.second, "focused split pane restored");
+    assert.equal(got.zoomed, true, "pane zoom state restored");
+    assert.deepEqual(p2._errs, []);
+  } finally { await p2.close() }
+
+  await page.evaluate(() => { if (cur.r.classList.contains("zoom")) zoomPane(cur); term.flushSave() });
+  const dv = page.locator(".dv").first();
+  const box = await dv.boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width / 2 + 80, box.y + box.height / 2);
+  await page.mouse.up();
+  await page.waitForTimeout(350);
+  const afterDrag = await lastSave(page);
+  assert.ok(Array.isArray(afterDrag.tabs[0].tree.flex) && afterDrag.tabs[0].tree.flex[0], "split divider drag persists flex");
+
+  const stale = {cur: 2, tabs: [
+    {ws: "@removed-box", set: 1, name: "removed-box", manual: false, sig: "", tree: {s: "mc-gone-host"}},
+    {ws: "@local", set: 2, name: "local", manual: false, sig: "", tree: {s: "mc-local-host"}},
+    {ws: "@mini", set: 3, name: "mini", manual: false, sig: "", tree: {s: "mc-keep-host"}},
+  ]};
+  const p3 = await boot(b, stale, "?host=devbox&hosts=" + encodeURIComponent(JSON.stringify(["mini"])));
+  try {
+    const got = await p3.evaluate(() => ({wss: tabs.map(t => t.ws), active: cur?.ws}));
+    assert.deepEqual(got.wss, ["@local", "@mini"], "removed SSH host dropped quietly on restore");
+    assert.equal(got.active, "@mini", "skipping an earlier removed-host tab does not shift active cur to the wrong tab");
+    assert.deepEqual(p3._errs, []);
+  } finally { await p3.close() }
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

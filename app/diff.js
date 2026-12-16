@@ -277,6 +277,7 @@ const GLDiff = (() => {
           const isV = isViewed(f), isShut = isV && collapse && !st.open.has(f.path);
           if (isShut) st.open.add(f.path); else if (isV) st.open.delete(f.path); else return;
           syncFileChrome(rec);
+          opts.onScroll?.();
         }, shut ? "chevron-right" : "chevron-down");
         chev.setAttribute("aria-label", shut ? `Show ${f.path}` : `${f.path}`); chev.setAttribute("aria-expanded", String(!shut)); chev.disabled = !v;
         const k = f.status, stv = el("span", `st ${/^[A-Z]$/.test(k) ? k : "M"}`, k); stv.title = STATUS[k] || k;
@@ -338,6 +339,15 @@ const GLDiff = (() => {
     for (const n of notes) n.side ||= "new";
     showDrafts();
     draw();
+    let scrollT = 0;
+    const onViewScroll = () => {
+      st.top = view.scrollTop; st.nav = nav.scrollTop;
+      if (!opts.onScroll) return;
+      clearTimeout(scrollT);
+      scrollT = setTimeout(() => { scrollT = 0; opts.onScroll() }, 200);
+    };
+    view.addEventListener("scroll", onViewScroll, {passive: true});
+    nav.addEventListener("scroll", onViewScroll, {passive: true});
     function remember(){
       if (!view.isConnected) return;
       st.top = view.scrollTop; st.nav = nav.scrollTop;

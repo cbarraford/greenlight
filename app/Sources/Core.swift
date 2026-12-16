@@ -23,9 +23,21 @@ final class Core: ObservableObject {
     /// 0: the main chat. n > 0: a second Greenlight Center window's own Chief (chat.py's CHAT_DIR chat-<n>, its own transcript and questions).
     let session: Int
     let transcriptFile: URL, questionsURL: URL
+    struct ChatScrollSnap: Codable, Equatable {
+        var top: Double
+        var frac: Double
+    }
+    static func draftKey(_ session: Int) -> String { session == 0 ? "chatDraft" : "chatDraft-\(session)" }
+    var draftKey: String { Core.draftKey(session) }
+    static func scrollKey(_ session: Int) -> String { session == 0 ? "chatScroll" : "chatScroll-\(session)" }
+    var scrollKey: String { Core.scrollKey(session) }
+    var savedScroll: ChatScrollSnap?
+
     init(session: Int = 0) {
         self.session = session
         _chatOut = Published(initialValue: ud.bool(forKey: Core.chatOutKey(session)))
+        _input = Published(initialValue: ud.string(forKey: Core.draftKey(session)) ?? "")
+        savedScroll = ud.data(forKey: Core.scrollKey(session)).flatMap { try? JSONDecoder().decode(ChatScrollSnap.self, from: $0) }
         transcriptFile = session == 0 ? transcript : support.appendingPathComponent("transcript-\(session).json")
         questionsURL = session == 0 ? questionsFile : support.appendingPathComponent("questions-\(session).json")
         msgs = ((try? JSONDecoder().decode([Msg.Saved].self, from: Data(contentsOf: transcriptFile)))?.map(Msg.init)) ?? msgs
@@ -65,6 +77,8 @@ final class Core: ObservableObject {
     private var transcriptSaveWork: DispatchWorkItem?
     private var questionsSaveWork: DispatchWorkItem?
     private var sentSaveWork: DispatchWorkItem?
+    private var draftSaveWork: DispatchWorkItem?
+    private var scrollSaveWork: DispatchWorkItem?
     func chief(on h: String) -> String { chatCmdFor(session: session, on: h) }
     var chief: String { chief(on: chatHost) }
     var light: ([String], Bool) -> Void = { delegate.pick($0, open: $1) }  // the hexes a reply is about, lit in this chat's dashboard; true: open the lone one's card
@@ -169,6 +183,58 @@ final class Core: ObservableObject {
             w.cancel(); sentSaveWork = nil
             ud.set(try? JSONEncoder().encode(sent), forKey: "sent")
         }
+        if let w = draftSaveWork {
+            w.cancel(); draftSaveWork = nil
+            writeDraftNow()
+        }
+        if let w = scrollSaveWork {
+            w.cancel(); scrollSaveWork = nil
+            writeScrollNow()
+        }
+        persistQ.sync {}
+    }
+    func cancelPendingDraftAndScrollSaves() {
+        draftSaveWork?.cancel(); draftSaveWork = nil
+        scrollSaveWork?.cancel(); scrollSaveWork = nil
+    }
+    private func writeDraftNow() {
+        if input.isEmpty { ud.removeObject(forKey: draftKey) } else { ud.set(input, forKey: draftKey) }
+    }
+    private func saveDraft() {
+        if unittest || input.isEmpty {
+            draftSaveWork?.cancel(); draftSaveWork = nil
+            writeDraftNow()
+            return
+        }
+        draftSaveWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.draftSaveWork = nil
+            self.writeDraftNow()
+        }
+        draftSaveWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: w)
+    }
+    private func writeScrollNow() {
+        if let s = savedScroll, let d = try? JSONEncoder().encode(s) { ud.set(d, forKey: scrollKey) }
+        else { ud.removeObject(forKey: scrollKey) }
+    }
+    func setChatScroll(top: Double, maxY: Double, atBottom: Bool) {
+        let next: ChatScrollSnap? = (atBottom || maxY <= 2) ? nil : ChatScrollSnap(
+            top: max(0, top.rounded()),
+            frac: max(0, min(1, top / maxY))
+        )
+        guard next != savedScroll else { return }
+        savedScroll = next
+        if unittest { writeScrollNow(); return }
+        scrollSaveWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.scrollSaveWork = nil
+            self.writeScrollNow()
+        }
+        scrollSaveWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: w)
     }
     static let approvalTTL: TimeInterval = 3600  // matches chat.py APPROVAL_TTL
     /// A reply's choices still open in this chat, asked since you last did anything here: the chat is already asking you,
@@ -278,7 +344,7 @@ final class Core: ObservableObject {
         if pb.availableType(from: [.fileURL]) == nil && pb.string(forType: .string) != nil { return false }  // text pastes as text
         return dropped(pb)
     }
-    @Published var input = "" { didSet { if !recalling { hp = -1 } } }  // typing over a recalled prompt makes it the draft
+    @Published var input = "" { didSet { if !recalling { hp = -1; saveDraft() } } }  // typing over a recalled prompt makes it the draft
     // ponytail: newest first in UserDefaults, 500 kept; this Mac only
     @Published var sent = (try? JSONDecoder().decode([Sent].self, from: ud.data(forKey: "sent") ?? Data())) ?? [] {
         didSet {
@@ -1648,6 +1714,7 @@ final class Core: ObservableObject {
             for i in attached.indices { attached[i].sent = false }  // the new conversation hasn't seen them
         }
         msgs = [Msg(.note, note)]
+        savedScroll = nil; scrollSaveWork?.cancel(); scrollSaveWork = nil; ud.removeObject(forKey: scrollKey)
         focusSent = ""  // the new conversation hasn't heard where you are
         picks += 1; light([], false)  // nor lit anything
         if voice.on { voice.wait("Listening", note); if !keepQueue { voice.dropPending() }; voice.turnsGone() }

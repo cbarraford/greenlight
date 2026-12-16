@@ -1,0 +1,139 @@
+import AppKit
+import Foundation
+
+func runSessionUnitTests(check: (String, Bool) -> Void) {
+    // 1. SessionSnap round-trip (every field: floors, frames, min/zoom/FS, split, order, key, share, settings, inbox)
+    let snap = SessionSnap(
+        version: 1,
+        mainFloor: "basement",
+        mainVisible: true,
+        l1Floors: ["1": "greenlight", "2": "pipe"],
+        termFloors: ["4": "basement"],
+        windows: [
+            WindowSnap(id: "main", frame: RectSnap(x: 100, y: 120, width: 1280, height: 800), visible: false, miniaturized: false, zoomed: false, fullScreen: false, splitPos: 820),
+            WindowSnap(id: "term:0", frame: RectSnap(x: 100, y: 120, width: 1280, height: 800), visible: true, miniaturized: false, zoomed: true, fullScreen: false, splitPos: nil),
+            WindowSnap(id: "l1:1", frame: RectSnap(x: 220, y: 140, width: 1100, height: 740), visible: true, miniaturized: true, zoomed: false, fullScreen: false, splitPos: 680),
+            WindowSnap(id: "l1:2", frame: RectSnap(x: 50, y: 50, width: 1200, height: 760), visible: true, miniaturized: false, zoomed: false, fullScreen: true, splitPos: 740),
+            WindowSnap(id: "l1:2:basement", frame: RectSnap(x: 50, y: 50, width: 1200, height: 760), visible: true, miniaturized: false, zoomed: false, fullScreen: false, splitPos: nil),
+            WindowSnap(id: "settings", frame: RectSnap(x: 300, y: 200, width: 920, height: 640), visible: true, miniaturized: false, zoomed: false, fullScreen: false, splitPos: nil),
+        ],
+        order: ["l1:2:basement", "settings", "term:0", "l1:1", "l1:2"],
+        keyWindow: "settings",
+        fsShare: FSShareSnap(host: "l1:2", guest: "l1:2:basement"),
+        settingsOpen: true,
+        settingsTab: "Terminal",
+        inboxOpen: false
+    )
+    let encoded = try? JSONEncoder().encode(snap)
+    let decoded = encoded.flatMap { try? JSONDecoder().decode(SessionSnap.self, from: $0) }
+    check("session: SessionSnap encodes and decodes all fields cleanly", decoded == snap)
+
+    // 1b. Forward-compatible Codable: partial/minimal JSON decodes with defaults instead of failing
+    let partialJSON = Data(#"{"version":1,"mainFloor":"greenlight","windows":[{"id":"main","frame":{"x":10,"y":20,"width":900,"height":700}}]}"#.utf8)
+    let partial = try? JSONDecoder().decode(SessionSnap.self, from: partialJSON)
+    check("session: SessionSnap and WindowSnap decode partial JSON with sensible defaults",
+          partial?.mainFloor == "greenlight" && partial?.mainVisible == true
+          && partial?.settingsTab == "General" && partial?.windows.first?.visible == true
+          && partial?.windows.first?.miniaturized == false)
+
+    // 1c. Dash state payload validation rejects invalid JSON numbers and oversized blobs
+    check("session: isValidDashStatePayload accepts clean dicts and rejects NaN or oversized payloads",
+          isValidDashStatePayload(["view": "list", "scroll": ["main": 120]])
+          && !isValidDashStatePayload(["bad": Double.nan])
+          && !isValidDashStatePayload(["big": String(repeating: "a", count: 2048)], maxBytes: 1024))
+
+    // 2. Settings pane & floor validators fall back quietly on stale/invalid names
+    check("session: validSettingsTab accepts Mac and Greenlight panes and falls back on unknown",
+          validSettingsTab("Terminal") == "Terminal"
+          && validSettingsTab("Repositories") == "Repositories"
+          && validSettingsTab("DeletedPane") == "General"
+          && validSettingsTab(nil) == "General")
+    check("session: validFloor and validTermFloor fall back quietly on unknown values",
+          validFloor("greenlight") == "greenlight"
+          && validFloor("basement") == "basement"
+          && validFloor("pipe") == "pipe"
+          && validFloor("roof", fallback: "greenlight") == "greenlight"
+          && validTermFloor("basement") == "basement"
+          && validTermFloor("greenlight", fallback: "pipe") == "pipe")
+
+    // 3. restoredWindowFrame: keeps on-screen monitor, rescues unplugged monitor onto screens[0], enforces minSize
+    let mainScr = NSRect(x: 0, y: 0, width: 1440, height: 900)
+    let extScr = NSRect(x: 1440, y: 0, width: 1920, height: 1080)
+    let onExt = NSRect(x: 1600, y: 100, width: 1000, height: 700)
+    check("session: restoredWindowFrame preserves a window on a connected external display",
+          restoredWindowFrame(onExt, minSize: NSSize(width: 480, height: 520), screens: [mainScr, extScr]) == onExt)
+    let rescued = restoredWindowFrame(onExt, minSize: NSSize(width: 480, height: 520), screens: [mainScr])
+    check("session: restoredWindowFrame moves an unplugged-monitor window onto the main screen",
+          mainScr.contains(rescued) && rescued.size == onExt.size)
+    let tiny = restoredWindowFrame(NSRect(x: 40, y: 40, width: 300, height: 200), minSize: NSSize(width: 801, height: 520), screens: [mainScr])
+    check("session: restoredWindowFrame grows a saved frame to minSize inside the screen",
+          tiny.width == 801 && tiny.height == 520 && mainScr.contains(tiny))
+
+    // 4. clampedSplitPos keeps both dashboard (>=480) and chat (>=320) usable
+    check("session: clampedSplitPos clamps divider within dashboard and chat minimums",
+          clampedSplitPos(200, width: 1200) == 480
+          && clampedSplitPos(1100, width: 1200) == 880
+          && clampedSplitPos(760, width: 1200) == 760)
+
+    // 5. orderedRestoreIds preserves front-to-back order, excludes full-screen share guest, drops gone/hidden windows
+    let ids = orderedRestoreIds(
+        order: ["l1:2:basement", "gone:99", "settings", "term:0", "main", "term:0", "l1:2"],
+        windows: snap.windows,
+        share: snap.fsShare
+    )
+    check("session: orderedRestoreIds preserves order, drops hidden/gone/dupes, excludes valid fsShare guest, appends missing visible",
+          ids == ["settings", "term:0", "l1:2", "l1:1"])
+    // If share host is NOT full-screen, guest is restored as a normal window instead of being dropped
+    let nonFSShare = FSShareSnap(host: "term:0", guest: "settings")
+    let ids2 = orderedRestoreIds(order: ["settings", "term:0"], windows: snap.windows, share: nonFSShare)
+    check("session: orderedRestoreIds keeps guest visible when share host is not full-screen",
+          ids2.contains("settings") && ids2.contains("term:0"))
+    // Duplicate window IDs in corrupt/hand-edited session.json must never trap uniqueKeysWithValues
+    let duped = snap.windows + [snap.windows[1]]
+    let idsDup = orderedRestoreIds(order: ["settings", "term:0"], windows: duped, share: nil)
+    check("session: orderedRestoreIds handles duplicate window IDs without trapping",
+          idsDup.first == "settings" && idsDup.filter { $0 == "term:0" }.count == 1)
+
+    // 6. Per-session chat composer drafts persist independently across Core relaunches
+    let s1 = -9101, s2 = -9102
+    defer {
+        for s in [s1, s2] {
+            ud.removeObject(forKey: Core.draftKey(s))
+            ud.removeObject(forKey: Core.scrollKey(s))
+            let c = Core(session: s)
+            try? FileManager.default.removeItem(at: c.transcriptFile)
+            try? FileManager.default.removeItem(at: c.questionsURL)
+        }
+    }
+    do {
+        let c1 = Core(session: s1), c2 = Core(session: s2)
+        c1.input = "Draft for main window"
+        c2.input = "Draft for second Center window"
+        c1.setChatScroll(top: 240, maxY: 800, atBottom: false)
+        c2.setChatScroll(top: 790, maxY: 800, atBottom: true)
+    }
+    do {
+        let r1 = Core(session: s1), r2 = Core(session: s2)
+        check("session: per-window chat composer drafts survive relaunch independently",
+              r1.input == "Draft for main window" && r2.input == "Draft for second Center window")
+        check("session: per-window chat scroll restores when scrolled up and stays nil at bottom",
+              r1.savedScroll?.top == 240 && r2.savedScroll == nil)
+        // History recall must not overwrite the saved draft
+        r1.recalling = true
+        r1.input = "recalled history entry"
+        r1.recalling = false
+        check("session: recalling prompt history does not overwrite saved composer draft",
+              ud.string(forKey: Core.draftKey(s1)) == "Draft for main window")
+        r1.input = ""
+        check("session: clearing composer removes saved draft immediately",
+              ud.string(forKey: Core.draftKey(s1)) == nil)
+        r1.light = { _, _ in }
+        let prevSsh = sshOverride
+        sshOverride = { _, _, _, _, onExit in onExit(0); return Process() }
+        r1.clear()
+        sshOverride = prevSsh
+        let r1Again = Core(session: s1)
+        check("session: clearing chat and emptying composer clears persisted draft and scroll",
+              r1Again.input.isEmpty && r1Again.savedScroll == nil)
+    }
+}

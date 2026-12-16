@@ -37,6 +37,23 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var glanceClosedOnIconAt = Date.distantPast
     var timer: Timer?
     var uitestServer: UITestServer?
+    // MARK: Session persistence state (methods in WindowGeometry.swift)
+    var windowLoaded = false
+    var settingsWindowLoaded = false
+    var restoringSession = false
+    var lastRestoredSession: SessionSnap?
+    var lastKeyWindowId: String?
+    var preZoomFrames = [ObjectIdentifier: NSRect]()
+    var pendingFSHosts = Set<ObjectIdentifier>()
+    var pendingRestoreShare: (host: NSWindow, guest: NSWindow, frame: NSRect)?
+    let sessionSaveQ = DispatchQueue(label: "greenlight.sessionsave", qos: .utility)
+    var sessionSaveWork: DispatchWorkItem?
+    var lastSavedSessionData: Data?
+    var sessionSubs = Set<AnyCancellable>()
+    var dashStates = [String: [String: Any]]()
+    var dashStatesLoaded = false
+    var dashStateSaveWork: DispatchWorkItem?
+    var lastSavedDashStateData: Data?
 
     /// Presents a window normally, or keeps it silently in the background (`orderBack`, click-through) under `--uitest`.
     func presentWindow(_ w: NSWindow, activate: Bool = true) {
@@ -66,7 +83,28 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         for n in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {  // resign: the tab you were on as you went to the chat
             NotificationCenter.default.addObserver(forName: n, object: nil, queue: .main) { [weak self] in
-                ($0.object as? NSWindow).map { self?.noteFocus($0); if n == NSWindow.didBecomeKeyNotification { self?.keepGuestKey($0) } }
+                ($0.object as? NSWindow).map {
+                    self?.noteFocus($0)
+                    if n == NSWindow.didBecomeKeyNotification {
+                        self?.keepGuestKey($0)
+                        self?.noteKeyWindow($0)
+                    }
+                }
+            }
+        }
+        installSessionObservers()
+        // Installed at launch (not lazily in `window`) so relaunch can restore an open Settings pane when starting on Basement/Pipe.
+        settingsSub = greenlight.$settingsOpen.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in
+            guard let self else { return }
+            if self.greenlight.settingsOpen {
+                (self.hintCore ?? self.greenlight).hint = ""
+                if !self.restoringSession {
+                    self.presentWindow(self.settingsWindow)
+                    self.settingsWindow.makeFirstResponder(nil)  // AppKit focuses the search field otherwise
+                }
+            } else {
+                self.cancelShortcutCapture()
+                if self.settingsWindowLoaded && self.settingsWindow.isVisible { self.settingsWindow.orderOut(nil) }
             }
         }
         greenlight.scope = { [weak self] in self?.pickScope }
@@ -193,6 +231,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         startDashboardStreams()
         scheduleTickTimer(interval: 1)
         tick()
+        let restoredSnap = selftest ? nil : loadSessionState()
+        if let snap = restoredSnap, snap.mainFloor != "greenlight" {
+            wantFloor = validTermFloor(snap.mainFloor)
+        }
         if devDir == nil && (ud.bool(forKey: "autorun") || hasSavedTermTabs(try? Data(contentsOf: termState(0)))) { _ = termWindow }  // auto-run and restored tabs' alerts live in the Basement's page: load it, hidden. Not in a copy: it never auto-runs
         if let devDir { watchPages(devDir + "/web") }
 
@@ -210,24 +252,29 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if !uitest { hotKey() }
         if !uitest && !selftest { startNetworkReconnect() }
         mainMenu()
-        detached.forEach(detach)  // views the user gave their own windows last time
-        reopenTermWindows()
-        reopenL1s()
-        if uitest {
-            window.setFrame(NSRect(x: 40, y: 40, width: 1300, height: 900), display: true)
-            termWindow.setFrame(NSRect(x: 40, y: 40, width: 1200, height: 800), display: true)
-            basement()
-            if let sock = uitestSocketPath {
-                let srv = UITestServer(app: self, socketPath: sock)
-                uitestServer = srv
-                srv.start()
-            }
+        if let snap = restoredSnap {
+            restoreSession(snap)
         } else {
-            greenlight.termOpens == "greenlight" ? show() : basement()  // Settings → Terminal → App opens to
-            // Idle-prewarm Greenlight Center's WebView when opening into Basement/Pipe so first ⌘⇧G is instant.
-            if !selftest && devDir == nil && greenlight.termOpens != "greenlight" {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in _ = self?.window }
+            detached.forEach { detach($0) }  // views the user gave their own windows last time
+            reopenTermWindows()
+            reopenL1s()
+            if uitest {
+                window.setFrame(NSRect(x: 40, y: 40, width: 1300, height: 900), display: true)
+                termWindow.setFrame(NSRect(x: 40, y: 40, width: 1200, height: 800), display: true)
+                basement()
+            } else {
+                greenlight.termOpens == "greenlight" ? show() : basement()  // Settings → Terminal → App opens to
+                // Idle-prewarm Greenlight Center's WebView when opening into Basement/Pipe so first ⌘⇧G is instant.
+                if !selftest && devDir == nil && greenlight.termOpens != "greenlight" {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in _ = self?.window }
+                }
             }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.scheduleSessionSave() }
+        }
+        if uitest, let sock = uitestSocketPath {
+            let srv = UITestServer(app: self, socketPath: sock)
+            uitestServer = srv
+            srv.start()
         }
     }
 
@@ -252,6 +299,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             self.greenlight.settingsOpen = false
             self.cancelShortcutCapture()
         }
+        settingsWindowLoaded = true
         return w
     }()
     lazy var inboxHost: NSHostingView<InboxOverlay> = { let h = NSHostingView(rootView: InboxOverlay(c: greenlight)); h.sizingOptions = []; return h }()
@@ -355,9 +403,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// The webview that shows a view: its own window if it has one, else the main window.
     func web(showing v: String) -> WKWebView { viewWindows[v]?.contentView as? WKWebView ?? fluid }
 
-    func detach(_ v: String) {
+    func detach(_ v: String, present: Bool = true) {
         guard let title = App.viewTitles[v] else { return }
-        if let w = viewWindows[v] { w.makeKeyAndOrderFront(nil); return }
+        if let w = viewWindows[v] { if present { w.makeKeyAndOrderFront(nil) }; return }
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: v == "agents" ? 960 : 1000, height: 640),
                          styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         w.title = title
@@ -367,13 +415,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         w.delegate = self
         let web = makeWeb()
         w.contentView = web
-        if let u = page("dashboard") { web.loadFileURL(u, allowingReadAccessTo: u.deletingLastPathComponent()) }
+        if let u = page("dashboard") {
+            web.loadFileURL(withWin(u, "view:\(v)"), allowingReadAccessTo: u.deletingLastPathComponent())
+        }
         if !w.setFrameUsingName("view-" + v) { w.center() }
         w.setFrameAutosaveName("view-" + v)
         viewWindows[v] = w
         if !detached.contains(v) { detached.append(v) }
-        w.makeKeyAndOrderFront(nil)
+        if present { w.makeKeyAndOrderFront(nil) }
         pushMode()
+        scheduleSessionSave()
     }
 
     /// The chat whose voice-mode stage has the keys in window w: the stage itself (its web view) or nothing in particular
@@ -394,8 +445,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             web.configuration.userContentController.removeScriptMessageHandler(forName: "mc")  // it retains self
         }
         detached.removeAll { $0 == v }
+        let oid = ObjectIdentifier(w); preZoomFrames[oid] = nil; preFullScreen[oid] = nil
         w.orderOut(nil)
         pushMode()
+        removeDashState(key: "view:\(v)")
+        scheduleSessionSave()
     }
 
     func modeJSON(for web: WKWebView) -> String {
@@ -459,15 +513,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         inboxSub = greenlight.$inboxOpen.receive(on: RunLoop.main).sink { [weak self] open in
             guard let self, self.inboxHost.isHidden == open else { return }
             self.inboxHost.isHidden = !open
-            if open { self.window.makeFirstResponder(self.inboxHost) }
-        }
-        settingsSub = greenlight.$settingsOpen.receive(on: RunLoop.main).sink { [weak self] open in
-            guard let self else { return }
-            if open { (self.hintCore ?? self.greenlight).hint = ""; self.presentWindow(self.settingsWindow); self.settingsWindow.makeFirstResponder(nil) }  // AppKit focuses the search field otherwise  // the gear's hover-exit never comes
-            else {
-                self.cancelShortcutCapture()
-                if self.settingsWindow.isVisible { self.settingsWindow.orderOut(nil) }
-            }
+            if open && !self.restoringSession { self.window.makeFirstResponder(self.inboxHost) }
         }
         split.isVertical = true
         split.dividerStyle = .thin
@@ -488,6 +534,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if w.setFrameUsingName("main") { onScreen(w) } else { w.center() }
             w.setFrameAutosaveName("main")
         }
+        if let saved = lastRestoredSession?.windows.first(where: { $0.id == "main" }) {
+            let f = restoredWindowFrame(saved.frame.nsRect, minSize: w.minSize, screens: NSScreen.screens.map(\.visibleFrame))
+            w.setFrame(f, display: false)
+            preZoomFrames[ObjectIdentifier(w)] = f
+        }
+        windowLoaded = true
         return w
     }()
 
@@ -512,15 +564,22 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
     }
 
+    private func withWin(_ u: URL, _ key: String) -> URL {
+        var q = URLComponents(url: u, resolvingAgainstBaseURL: true)
+        q?.queryItems = [.init(name: "win", value: key)]
+        return (q?.url?.isFileURL == true ? q?.url : nil) ?? u
+    }
+
     func loadFluid(_ into: WKWebView? = nil) {
-        let fluid = into ?? fluid, s = greenlight.fluidURL.trimmingCharacters(in: .whitespaces)
+        let targetWeb = into ?? fluid, s = greenlight.fluidURL.trimmingCharacters(in: .whitespaces)
+        let winKey = dashStateKey(for: targetWeb) ?? "main"
         if s.isEmpty, let u = page("dashboard") {
-            fluid.loadFileURL(u, allowingReadAccessTo: u.deletingLastPathComponent())
+            targetWeb.loadFileURL(withWin(u, winKey), allowingReadAccessTo: u.deletingLastPathComponent())
         } else if s.hasPrefix("http://") || s.hasPrefix("https://"), let u = URL(string: s) {
-            fluid.load(URLRequest(url: u))
-        } else {
+            targetWeb.load(URLRequest(url: u))
+        } else if !s.isEmpty {
             let u = URL(fileURLWithPath: (s as NSString).expandingTildeInPath)
-            fluid.loadFileURL(u, allowingReadAccessTo: u.deletingLastPathComponent())
+            targetWeb.loadFileURL(withWin(u, winKey), allowingReadAccessTo: u.deletingLastPathComponent())
         }
     }
 
@@ -1364,7 +1423,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
 
     /// Puts the chat view where it belongs: the pane, or its window; hidden if `chatHidden`.
-    func placeChat() {
+    func placeChat(present: Bool = true) {
         let home = greenlight.chatOut ? chatWindow.contentView! : chatSlot
         if chat.superview !== home { App.dock(chat, in: home) }
         let pane = !greenlight.chatOut && !chatHidden
@@ -1376,13 +1435,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if termOrb.isVisible { placeOrb(termOrb) }
         }
         if pane && chatSlot.frame.width < 320 { App.defaultDivider(split) }  // a restored collapse comes back a sliver
-        if greenlight.chatOut && !chatHidden { chatWindow.makeKeyAndOrderFront(nil) } else if greenlight.chatOut { chatWindow.orderOut(nil) }
+        if greenlight.chatOut && !chatHidden { if present { chatWindow.makeKeyAndOrderFront(nil) } } else if greenlight.chatOut { chatWindow.orderOut(nil) }
         if !chatHidden { greenlight.missed = 0 }
         tick()  // the dashboard's chat toggle
+        scheduleSessionSave()
     }
 
-    private var chatWindowLoaded = false
-    lazy var chatWindow: NSWindow = { chatWindowLoaded = true; return makeChatWindow(greenlight.name, frame: "chat") }()
+    var chatWindowLoaded = false
+    lazy var chatWindow: NSWindow = { let w = makeChatWindow(greenlight.name, frame: "chat"); chatWindowLoaded = true; return w }()
     /// A chat's own window (its pop-out knob): the main chat's, or an L1's; closing it docks the chat back.
     func makeChatWindow(_ title: String, frame name: String) -> NSWindow {
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 680), styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -1571,7 +1631,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func scope(_ only: [String]?) -> String? { let o = live(only); return windowScope(paths: sel(o, "paths"), repos: sel(o, "repos"), shown: true) }
 
     @discardableResult
-    func makeL1(_ id: Int, only: [String]?, from: NSWindow? = nil) -> L1 {
+    func makeL1(_ id: Int, only: [String]?, from: NSWindow? = nil, present: Bool = true) -> L1 {
         let w = CenterWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800), styleMask: [.titled, .closable, .miniaturizable, .resizable],
                              backing: .buffered, defer: false)
         w.backgroundColor = dsDynamic(DS.Palette.bgCanvas); w.titleVisibility = .hidden; w.isReleasedWhenClosed = false
@@ -1631,12 +1691,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         sp.layoutSubtreeIfNeeded()
         App.defaultDivider(sp)
         if !uitest { sp.autosaveName = l1FrameName(id, "chatSplit") }  // AppKit keeps it where --uitest's ud can't remove it
-        placeChat(l)
+        placeChat(l, present: present)
         loadFluid(l.web)
         return l
     }
     /// An L1's chat, as the main window's (placeChat): in its pane or its own window, and hidden while `hidden`.
-    func placeChat(_ l: L1) {
+    func placeChat(_ l: L1, present: Bool = true) {
         let out = l.c.chatOut, home = out ? l1ChatWindow(l).contentView! : l.slot
         if l.chat.superview !== home { App.dock(l.chat, in: home) }
         let pane = !out && !l.chatHidden
@@ -1647,9 +1707,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             l.split.adjustSubviews(); l.split.layoutSubtreeIfNeeded()
         }
         if pane && l.slot.frame.width < 320 { App.defaultDivider(l.split) }  // a restored collapse comes back a sliver
-        if out && !l.chatHidden { l1ChatWindow(l).makeKeyAndOrderFront(nil) } else if out { l.chatWin?.orderOut(nil) }
+        if out && !l.chatHidden { if present { l1ChatWindow(l).makeKeyAndOrderFront(nil) } } else if out { l.chatWin?.orderOut(nil) }
         if !l.chatHidden { l.c.missed = 0 }
         tick()  // its page's chat toggle
+        scheduleSessionSave()
     }
     func l1ChatWindow(_ l: L1) -> NSWindow {
         if let w = l.chatWin { return w }
@@ -1685,6 +1746,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         saveL1s()
         revealOnPaint(l.w, l.web)
         presentWindow(l.w)
+        scheduleSessionSave()
     }
     func reopenL1s() {
         guard !selftest else { return }  // not your windows and their chat-<n>
@@ -1705,17 +1767,22 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             ssh("\(l.c.chief(on: host)) stop; \(l.c.chief(on: host)) new; cd \(shellPath(greenlightHome)) && rm -rf chat-\(l.id)", on: host)
         }
         [l.c.transcriptFile, l.c.questionsURL].forEach { try? FileManager.default.removeItem(at: $0) }
-        [l.c.meterKeys.context, l.c.meterKeys.window, l.c.pendingKey, l.c.lostKey].forEach { ud.removeObject(forKey: $0) }  // no stale defaults (ids aren't reused)
+        l.c.cancelPendingDraftAndScrollSaves()
+        [l.c.meterKeys.context, l.c.meterKeys.window, l.c.pendingKey, l.c.lostKey, l.c.draftKey, l.c.scrollKey].forEach { ud.removeObject(forKey: $0) }  // no stale defaults (ids aren't reused)
         let wid = ObjectIdentifier(l.web); readyDash.remove(wid); waitingDash.remove(wid); paintedWebs.remove(wid)  // a freed view's id comes back
         l.web.configuration.userContentController.removeScriptMessageHandler(forName: "mc")  // it retains self
         if hintCore === l.c { hintCore = nil; showTab("") }  // closed mid-hover: its hover-exit won't come
-        dropShare(l.w); floorGo[ObjectIdentifier(l.w)] = nil; l.c.subs.removeAll(); l1s[l.id] = nil; saveL1s()
+        dropShare(l.w); floorGo[ObjectIdentifier(l.w)] = nil
+        preZoomFrames[ObjectIdentifier(l.w)] = nil; preFullScreen[ObjectIdentifier(l.w)] = nil
+        l.c.subs.removeAll(); l1s[l.id] = nil; saveL1s()
         l.w.setFrameAutosaveName(""); NSWindow.removeFrame(usingName: l1FrameName(l.id))
         l.split.autosaveName = nil; ud.removeObject(forKey: "NSSplitView Subview Frames \(l1FrameName(l.id, "chatSplit"))")
-        if let cw = l.chatWin { cw.delegate = nil; cw.orderOut(nil); cw.setFrameAutosaveName(""); l.chatWin = nil }
+        if let cw = l.chatWin { preZoomFrames[ObjectIdentifier(cw)] = nil; preFullScreen[ObjectIdentifier(cw)] = nil; cw.delegate = nil; cw.orderOut(nil); cw.setFrameAutosaveName(""); l.chatWin = nil }
         NSWindow.removeFrame(usingName: l1FrameName(l.id, "chat"))
         [App.L1.hiddenKey(l.id), Core.chatOutKey(l.id)].forEach { ud.removeObject(forKey: $0) }
+        removeDashState(key: "l1:\(l.id)")
         closeL1Basement(l)
+        scheduleSessionSave()
     }
 
     // MARK: a second Center's own Basement (issue 450): its floors are its own, the main window's are never touched
@@ -1762,14 +1829,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if let web { revealOnPaint(w, web) }
         presentWindow(w)
         if !uitest { web?.evaluateJavaScript("window.term && term.focus()") }  // safety-ok: a constant, as basement()
+        scheduleSessionSave()
     }
     /// Up from a second Center's Basement to that Center, which takes its frame and rings the workspace of the tab you were on (followUp).
     func l1Up(_ l: L1) {
         l.down = false
-        guard let t = l.tid, let w = termWins[t], w.isVisible else { return presentWindow(l.w) }  // already up
+        guard let t = l.tid, let w = termWins[t], w.isVisible else { presentWindow(l.w); scheduleSessionSave(); return }  // already up
         followUp(w.contentView as? WKWebView, into: l.web)
         hand(l.w, from: w); stepAside(w)
         presentWindow(l.w)
+        scheduleSessionSave()
     }
     /// Its Basement goes with it, its shells too (as a New window's close button), forgotten at once (a quit before its page answers
     /// leaves nothing to reopen). One a relaunch never made (no trip down since): its saved layout's sessions end as its page's would.
@@ -1970,7 +2039,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let name = id == 0 ? "terminal" : "terminal-\(id)"
         if !w.setFrameUsingName(name) { w.center() }
         w.setFrameAutosaveName(name)
-        if id == 0, case let f = sharedFrame(w.frame, min: w.minSize, in: w.screen?.visibleFrame), f != w.frame { w.setFrame(f, display: false) }  // saved under the old 300×160 minimum
+        if id == 0, let saved = lastRestoredSession?.windows.first(where: { $0.id == "term:0" }) {
+            let f = restoredWindowFrame(saved.frame.nsRect, minSize: w.minSize, screens: NSScreen.screens.map(\.visibleFrame))
+            w.setFrame(f, display: false)
+            preZoomFrames[ObjectIdentifier(w)] = f
+        } else if id == 0, case let f = sharedFrame(w.frame, min: w.minSize, in: w.screen?.visibleFrame), f != w.frame { w.setFrame(f, display: false) }  // saved under the old 300×160 minimum
         termWins[id] = w
         let fs = FloorState(); floors[id] = fs
         let go: (String) -> Void = { [unowned self, weak web] f in
@@ -2008,6 +2081,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if let f = from?.frame { w.setFrameTopLeftPoint(NSPoint(x: f.minX + 30, y: f.maxY - 30)) }
         if let web = w.contentView as? WKWebView { revealOnPaint(w, web) }
         presentWindow(w)
+        scheduleSessionSave()
     }
     var pendingTermLaunch = [Int: (path: String, resume: [String: String])]()  // new Terminal windows opened directly on a workspace + session command
     /// Open a brand-new Terminal window in `path` and run the validated agent-session resume command in it.
@@ -2021,6 +2095,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if let f = from?.frame { w.setFrameTopLeftPoint(NSPoint(x: f.minX + 30, y: f.maxY - 30)); onScreen(w) }
         if let web = w.contentView as? WKWebView { revealOnPaint(w, web) }
         presentWindow(w)
+        scheduleSessionSave()
     }
     /// The windows New window made, as they were at quit.
     func reopenTermWindows() {
@@ -2049,7 +2124,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             let url = self.termState(wid)
             self.termSaveQ.sync { try? FileManager.default.removeItem(at: url) }  // behind a write already queued, never before it
             web.configuration.userContentController.removeScriptMessageHandler(forName: "term")  // it holds the app, not the page, but the page would linger
+            let oid = ObjectIdentifier(w); self.preZoomFrames[oid] = nil; self.preFullScreen[oid] = nil
             w.setFrameAutosaveName(""); NSWindow.removeFrame(usingName: "terminal-\(wid)"); w.close()  // the next New window may reuse this id
+            self.scheduleSessionSave()
         }
     }
     /// Your Ghostty look: its config's theme file, then the config's own color/font lines over it (ghostty-web theme keys).
@@ -2225,6 +2302,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         presentWindow(termWindow)
         if !uitest { (termWindow.contentView as? WKWebView)?.callJS("window.term && term.focus", []) }
         syncOrbs()
+        scheduleSessionSave()
     }
     /// A 2–4 word tab name from a tab's recent output: headless LLM call on this Mac (Settings → Terminal's model & effort); "" when it fails.
     func aiTabName(_ text: String, done: @escaping (String) -> Void) {
@@ -2831,7 +2909,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let d = split.arrangedSubviews[0], r = window.convertToScreen(d.convert(d.bounds, to: nil))
         return NSRect(x: r.minX, y: r.minY + 32, width: r.width - 64, height: r.height - 32).insetBy(dx: 8, dy: 8)
     }
-    func splitViewDidResizeSubviews(_ n: Notification) { if termOrb.isVisible { placeOrb(termOrb) } }
+    func splitViewDidResizeSubviews(_ n: Notification) { if termOrb.isVisible { placeOrb(termOrb) }; scheduleSessionSave() }
     /// Saved as an offset from the window's bottom-right corner, where it starts.
     func placeOrb(_ p: NSWindow) {
         let a = orbArea, s = p.frame.size
@@ -2858,7 +2936,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if NSApp.currentEvent?.type != .keyDown, closeShare(w) { return false }  // the didExit that follows hides the host; the guest's gone already
         if let wid = termWins.first(where: { $0.value === w })?.key {  // ⌘W closes the tab; the close button hides the orb's window (shells kept), closes a New window one (shells killed)
             if NSApp.currentEvent?.type == .keyDown { (w.contentView as? WKWebView)?.callJS("window.term && term.closeTab", []) }
-            else if wid == 0 { w.orderOut(nil); hideFloaters() }
+            else if wid == 0 { w.orderOut(nil); hideFloaters(); scheduleSessionSave() }
             else if let l = basementOwner(wid) { l1Up(l) }  // a second Center's Basement: up to it, shells kept (as the main one's hides; its Center's closes both)
             else { closeTermWindow(wid) }
             return false
@@ -3215,6 +3293,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
 
     func applicationWillTerminate(_ n: Notification) {
+        flushSessionState()  // capture full-screen share & window state before dropShare tears it down
         dropShare()  // a guest's autosaved frame: the floors' own, not the screen's
         Core.quitting = true  // the chats' ssh processes end below; their turns go on and are followed at the next launch
         tunnels.values.forEach { $0.terminate() }
@@ -3259,6 +3338,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         presentWindow(window)
         placeChat()
         if keysOnShow { keysOnShow = false; keysShown += 1; DispatchQueue.main.async { self.window.makeFirstResponder(self.fluid) } }  // followUp rang a workspace: j/k act on it
+        scheduleSessionSave()
     }
 
     /// The menubar icon and ⌃⌥M: hide the window when it's in front, else bring it up.

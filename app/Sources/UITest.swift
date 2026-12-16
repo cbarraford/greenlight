@@ -310,10 +310,12 @@ final class UITestServer {
         return targets
     }
 
-    /// A window's frame (AppKit's: origin bottom-left) and whether it's full screen, on the active Space, a full-screen auxiliary.
+    /// A window's frame (AppKit's: origin bottom-left) and whether it's full screen, minimized, zoomed, key, on the active Space, a full-screen auxiliary.
     static func winState(_ w: NSWindow) -> [String: Any] {
         ["visible": w.isVisible, "x": Int(w.frame.minX), "y": Int(w.frame.minY), "width": Int(w.frame.width), "height": Int(w.frame.height),
-         "fullScreen": w.styleMask.contains(.fullScreen), "onActiveSpace": w.isOnActiveSpace, "aux": w.collectionBehavior.contains(.fullScreenAuxiliary)]
+         "fullScreen": w.styleMask.contains(.fullScreen), "miniaturized": w.isMiniaturized, "zoomed": w.isZoomed,
+         "isKey": NSApp.keyWindow === w, "windowNumber": w.windowNumber,
+         "onActiveSpace": w.isOnActiveSpace, "aux": w.collectionBehavior.contains(.fullScreenAuxiliary)]
     }
     /// The app active over the others, a regular one: an accessory app is never made active, nor has a full-screen Space.
     private func activateApp() {
@@ -351,12 +353,14 @@ final class UITestServer {
         let screens = NSScreen.screens.map { s in [Int(s.visibleFrame.minX), Int(s.visibleFrame.minY), Int(s.visibleFrame.width), Int(s.visibleFrame.height)] }
         let others: [[String: Any]] = app.l1s.values.sorted { $0.id < $1.id }.map { l in
             ["id": l.id, "only": l.only ?? NSNull(), "chip": l.floor.project, "title": l.w.title, "visible": l.w.isVisible, "frame": frame(l.w),
+             "miniaturized": l.w.isMiniaturized, "zoomed": l.w.isZoomed, "fullScreen": l.w.styleMask.contains(.fullScreen),
+             "draft": l.c.input,
              "scope": app.scope(l.only) ?? NSNull(), "chatHost": l.c.chatHost, "keys": UITestServer.responder(l.w, l.web),
              "basement": l.tid ?? NSNull(), "basementVisible": l.tid.flatMap { app.termWins[$0]?.isVisible } ?? false,
              "chat": chatState(l.c, l.chat, slot: l.slot, hidden: l.chatHidden, shown: l.chatShown, win: l.chatWin)]
         }
         return ["main": ["only": app.mainOnly ?? NSNull(), "chip": app.l1Floor.project, "title": app.window.title, "visible": app.window.isVisible,
-                         "frame": frame(app.window), "chatHost": app.greenlight.chatHost, "scope": app.pickScope ?? NSNull(),
+                         "frame": frame(app.window), "draft": app.greenlight.input, "chatHost": app.greenlight.chatHost, "scope": app.pickScope ?? NSNull(),
                          "chat": chatState(app.greenlight, app.chat, slot: app.chatSlot, hidden: app.chatHidden, shown: app.chatShown,
                                            win: app.greenlight.chatOut ? app.chatWindow : nil)] as [String: Any],
                 "others": others, "saved": ud.array(forKey: "l1Windows") ?? [], "savedTerms": ud.array(forKey: "termWindows") ?? [],
@@ -455,7 +459,12 @@ final class UITestServer {
                     "ptyExes": Set(app.ptys.values.map(\.exe)).sorted(),  // what the open panes run (a fixture's: never a real ssh)
                     "termSide": app.termSide,
                     "chatShown": app.chatShown,
+                    "chatDraft": app.greenlight.input,
+                    "chatScroll": app.greenlight.savedScroll.map { ["top": $0.top, "frac": $0.frac] as [String: Any] } ?? [:],
                     "settingsOpen": app.greenlight.settingsOpen,
+                    "settingsTab": app.greenlight.settingsTab,
+                    "windowOrder": NSApp.orderedWindows.compactMap { app.sessionWinId(for: $0) },
+                    "lastKeyWindow": app.lastKeyWindowId ?? "",
                     "dashPuckCount": app.greenlight.pucks.count,
                     "coreBusy": app.greenlight.run != nil,
                     "clearing": app.greenlight.clearing,
@@ -746,6 +755,15 @@ final class UITestServer {
                 }
                 input.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
                 done(["ok": true])
+            case "composerText":  // the native chat composer's text-input path (into the window's focused NSTextInputClient)
+                let target = req["window"] as? String ?? "dashboard"
+                guard let win = window(for: target, app: app),
+                      let input = win.firstResponder as? NSTextInputClient,
+                      let text = req["text"] as? String else {
+                    return done(["ok": false, "error": "no focused composer input in \(target)"])
+                }
+                input.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+                done(["ok": true])
             case "paletteState":
                 done(["ok": true, "visible": app.palettePanel?.isVisible == true, "query": app.paletteModel.query,
                       "scope": app.paletteModel.scope.rawValue, "items": app.paletteModel.allItems.map { $0.id },
@@ -828,6 +846,8 @@ final class UITestServer {
                 var f = win.frame
                 f.size = NSSize(width: max(w, Double(win.minSize.width)), height: max(h, Double(win.minSize.height)))
                 win.setFrame(f, display: true)
+                app.noteNormalFrame(win)
+                app.scheduleSessionSave()
                 done(["ok": true, "width": Int(win.frame.width), "height": Int(win.frame.height)])
             case "scroll":  // --window settings --height <points down from the top>: a pane's part below the screen's fold, for screenshots
                 guard let win = window(for: req["window"] as? String ?? "active", app: app) else { return done(["ok": false, "error": "no window"]) }
@@ -865,10 +885,37 @@ final class UITestServer {
                 guard let win = window(for: req["window"] as? String ?? "", app: app) else { return done(["ok": false, "error": "no window"]) }
                 win.setFrame(NSRect(x: req["x"] as? Double ?? 0, y: req["y"] as? Double ?? 0, width: req["width"] as? Double ?? 900, height: req["height"] as? Double ?? 600), display: true)
                 if !win.frameAutosaveName.isEmpty { win.saveFrame(usingName: win.frameAutosaveName) }
+                app.noteNormalFrame(win)
+                app.scheduleSessionSave()
                 done(["ok": true, "l1": UITestServer.l1State(app)])
-            case "close":  // --window l1:<id>, view:<name> or dashboard (the main one hides): its close button
+            case "miniaturize":  // --window W: miniaturize target window (Window › Minimize)
+                guard let win = window(for: req["window"] as? String ?? "active", app: app) else { return done(["ok": false, "error": "no window"]) }
+                if !win.isMiniaturized { win.miniaturize(nil) }
+                app.scheduleSessionSave()
+                done(["ok": true, "window": UITestServer.winState(win)])
+            case "deminiaturize":
+                guard let win = window(for: req["window"] as? String ?? "active", app: app) else { return done(["ok": false, "error": "no window"]) }
+                if win.isMiniaturized { win.deminiaturize(nil) }
+                app.scheduleSessionSave()
+                done(["ok": true, "window": UITestServer.winState(win)])
+            case "zoom":  // --window W: toggle zoom (Window › Zoom)
+                guard let win = window(for: req["window"] as? String ?? "active", app: app) else { return done(["ok": false, "error": "no window"]) }
+                app.noteNormalFrame(win)
+                win.zoom(nil)
+                app.scheduleSessionSave()
+                done(["ok": true, "window": UITestServer.winState(win)])
+            case "winState":  // --window W: inspect any window's frame & state
+                guard let win = window(for: req["window"] as? String ?? "active", app: app) else { return done(["ok": false, "error": "no window"]) }
+                done(["ok": true, "window": UITestServer.winState(win)])
+            case "flushSession":  // flush pending session/draft/terminal persistence (before SIGKILL crash simulation in tests)
+                app.flushSessionState()
+                app.flushTermStates()
+                app.greenlight.flushPersistence()
+                app.l1s.values.forEach { $0.c.flushPersistence() }
+                done(["ok": true])
+            case "close":  // --window l1:<id>, view:<name>, dashboard or terminal (the main ones hide): its close button
                 let t = req["window"] as? String ?? ""
-                guard t.contains(":") || t == "dashboard", let w = window(for: t, app: app) else { return done(["ok": false, "error": "no window"]) }
+                guard t.contains(":") || t == "dashboard" || t == "terminal", let w = window(for: t, app: app) else { return done(["ok": false, "error": "no window"]) }
                 w.performClose(nil)
                 done(["ok": true, "l1": UITestServer.l1State(app)])
             case "activate":  // --window W: the app active with W key, as a click on W leaves it on a desktop (--uitest never is otherwise)
