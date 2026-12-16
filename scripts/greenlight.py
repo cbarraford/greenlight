@@ -2666,8 +2666,8 @@ def without_pause(text, n):
         # "Pause until !12 merges and QA signs off" still says "Pause until QA signs off".
         # An explicit next action ("and ship it") is a continuation, not another condition.
         # A dot may be inside a hostname or mark its DNS root. Treat it as a full stop only
-        # at the end of the goal or before an explicit next step (". Then ...").
-        end = r"(?=\s*(?:[!?,;]|$|\.(?:\s*$|\s+then\b)))"
+        # at the end of the goal or before an explicit next step (". Run the tests.").
+        end = r"(?=\s*(?:[!?,;]|$|\.(?:\s*$|\s+(?:then|run the tests|resume work|ship|merge|push|deploy)\b)))"
         action = (rf"\s+(?:then\s+)?(?:(?:ship|merge|push|deploy)\s+(?:it|this|to\s+[\w/.-]+{end})"
                   r"|run the tests|resume work)\b")
         if m[3] and not re.match(action, text[m.end():], re.I):

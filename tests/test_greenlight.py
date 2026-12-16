@@ -1790,7 +1790,9 @@ for st, held in (("opened", True), (None, True), ("merged", False), ("closed", F
                 flags = greenlight.intents(pending, mr())
                 assert flags["is_held"] and flags["is_parked"], (st, clause, flags)
             for action in ("ship it", "then run the tests", "resume work", "then deploy to staging",
-                           "then deploy to staging.example.com", "deploy to staging.example.com. Then run the tests"):
+                           "then deploy to staging.example.com", "deploy to staging.example.com. Then run the tests",
+                           "deploy to staging. Run the tests", "then deploy to staging.example.com. Run the tests",
+                           "deploy to staging.example.com. Resume work", "deploy to staging. Ship it"):
                 w = ws(f"Pause until !12 merges and {action}.")
                 assert greenlight.evaluate(w, mr(), None)["step"] != "parked", (st, action)
                 flags = greenlight.intents(w, mr())
