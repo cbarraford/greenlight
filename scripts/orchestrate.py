@@ -3419,6 +3419,8 @@ def _ask_local_hold(r, a):
     if not blocked and (target := a["hold"].get("review_target")):
         import rewrite_review  # noqa: PLC0415
         findings = rewrite_review.review(r, a["hold"]["head"], target)
+        if findings is rewrite_review.QUOTA_WAIT:
+            return  # Leave the key free for the next scheduled review after reset.
         if findings is True:
             fullsend.wake(r)  # re-plan against a fresh scan before dispatching
             return

@@ -115,8 +115,11 @@ def _findings(raw):
     return "The reviewer did not confirm that the rewrite preserves all work."
 
 
+QUOTA_WAIT = object()
+
+
 def review(row, head, target):
-    """Return True for a signed approval, findings for the owner or None when review is unavailable."""
+    """Return True for a signed approval, QUOTA_WAIT to retry, findings for the owner or None if unavailable."""
     try:
         if not (binding := _binding(row, head, target)) or not (prompt := _prompt(row["path"], binding)):
             return None
@@ -124,6 +127,8 @@ def review(row, head, target):
         with diag.span("rewrite_review"):
             raw = harness.ask(prompt, model="claude", slot="review", exclude=(binding["builder"],),
                               timeout=90, timing=timing)
+        if timing.get("quota_wait"):
+            return QUOTA_WAIT
         reviewer = harness.canonical(timing.get("harness"))
         if reviewer not in harness.H or reviewer == binding["builder"]:
             return None

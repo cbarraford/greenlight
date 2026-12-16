@@ -4378,6 +4378,45 @@ def test_reviewed_push_keeps_backup_and_lease(rewrite_review_case, monkeypatch, 
     assert push() == 0
     assert git("ls-remote", remote, "refs/heads/b7").split()[0] == head
 
+
+@pytest.mark.parametrize("runtime_limit", [None, "stderr", "stdout"])
+def test_rewrite_review_retries_after_quota_reset(rewritten, monkeypatch, gl_home, runtime_limit):
+    import harness
+    r, git, _ = rewritten
+    old = r["mr"]["sha"]
+    git("update-ref", "refs/remotes/origin/b7", old)
+    git("reset", "--hard", git("merge-base", old, "origin/main"))
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    git("merge", "--squash", old)
+    git("commit", "-m", "Squash both fixes")
+    r["agent"].update(type="codex", state="done")
+    r["goal"] = "Squash the two fixes into one commit"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    calls = []
+
+    def run(h, cmd, text, timeout, cwd, timing, env):
+        calls.append(h)
+        out = json.dumps({"result": '{"approve":true,"findings":""}'})
+        harness.record_timing(timing, h, out, 1)
+        if runtime_limit and len(calls) == 1:
+            if runtime_limit == "stdout":
+                return subprocess.CompletedProcess(cmd, 0, "HTTP 429 Too Many Requests", "")
+            return subprocess.CompletedProcess(cmd, 1, "", "HTTP 429 Too Many Requests")
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    monkeypatch.setattr(harness, "_run_toolless", run)
+    for name in harness.H:
+        if name != "claude" or not runtime_limit:
+            harness.record_limit(name)
+    _plan_act(r)
+    assert not _asks() and calls == (["claude"] if runtime_limit else [])
+    assert not (gl_home / "rewrite-reviews").exists()
+    harness.clear_limit("claude")
+    _plan_act(r)
+    assert not _asks() and calls == ["claude"] * (2 if runtime_limit else 1)
+    assert orchestrate.plan([r], {}, judge=False)[0]["publish"] == git("rev-parse", "HEAD")
+
+
 def test_rewrite_review_identical_trees(rewrite_review_case):
     r, git, tick, _, calls = rewrite_review_case
     old = r["mr"]["sha"]

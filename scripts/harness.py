@@ -987,7 +987,10 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
     timing: a dict to fill with the run's stages (record_timing), for the caller's diag span."""
     chain = fallback_chain(model, effort, fallbacks=fallbacks, default=default, slot=slot, exclude=exclude)
     # cwd is retained for caller compatibility. Never load the caller's project.
-    ordered = subscription_fallbacks([entry for entry in chain if TEXT_CONTROLS.get(entry[0]) is not None])
+    candidates = [entry for entry in chain if TEXT_CONTROLS.get(entry[0]) is not None]
+    ordered = subscription_fallbacks(candidates)
+    if candidates and not ordered and timing is not None:
+        timing["quota_wait"] = True
     for idx, (keyed, m, eff) in enumerate(ordered):
         h, sub = subscriptions.split(keyed)
         started = time.time()
@@ -1017,11 +1020,12 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
         # Output with no JSON event at all is the CLI's own (a plain "HTTP 429" at exit 0): the quota checks below read it.
         if p.returncode == 0 and h in ("codex", "agy") and has_json_event(p.stdout) and took_tool_step(h, p.stdout):
             return ""
-        # A decision needs a complete Claude turn. An interrupted or structured one, or any other JSON event (progress),
+        # Decisions and rewrite reviews need a complete Claude turn. An interrupted or structured one, or any other JSON event (progress),
         # is model text, never a provider error; output that is no JSON at all still gets the quota and login handling
         # below: a plain "HTTP 429" at exit 0 holds the provider in a fallback, as it does as the primary.
-        reply = _claude_result(p.stdout) if slot == "decide" and h == "claude" else None
-        incomplete = slot == "decide" and h == "claude" and not complete_text_result(reply)
+        require_result = slot in ("decide", "review") and h == "claude"
+        reply = _claude_result(p.stdout) if require_result else None
+        incomplete = require_result and not complete_text_result(reply)
         if p.returncode == 0 and incomplete and not (reply and reply.get("is_error")) and has_json_event(p.stdout):
             return ""
         if p.returncode == 0 and not incomplete and (ans := answer(h, p.stdout, timed=True)):
@@ -1032,6 +1036,8 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
         if why == "rate_limit":
             record_limit(keyed, combined, model=m)
             ordered[idx + 1:], _ = order_by_availability(ordered[idx + 1:])
+            if idx + 1 == len(ordered) and timing is not None:
+                timing["quota_wait"] = True
         if why and idx + 1 < len(ordered):
             _emit_fallback(h, subscriptions.split(ordered[idx + 1][0])[0], ordered[idx + 1][1], why)
             continue
