@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest import mock
 import audit
 import greenlight
+import intake
 rescans = []
 audit.rescan = lambda path=None: rescans.append(1)  # a gate's stale-scan refresh must never run a real scan (orca) from a test
 
@@ -1046,6 +1047,202 @@ ans[Q["tests_not_weakened"]] = {"value": False, "prob": 0.03, "provider": "haiku
 code, out = cli("gate", "push", "--path", wt)
 assert code == 3 and out.startswith("BLOCKED GenuineFix (tests_not_weakened, p=0.97, haiku): "), out
 ans.clear()
+
+# ---- Full send: a push blocked by NoScopeCreep alone is judged once more by the Full send model (issue 669)
+import diag, fullsend
+model_calls = []
+rj = {"answer": None}  # the second judge's answer: its own stub, never matched by question text
+
+
+def model_batch(state, questions, model=None, pinned=False):
+    if model is None:
+        return _batch(state, questions)
+    model_calls.append((model, pinned, state, {k: q["context"] for k, q in questions.items()}))
+    return {k: dict(rj["answer"]) for k in questions}
+
+
+SCOPE_BLOCK = {"value": False, "prob": 0.1, "provider": "jev", "evidence": "app.py: changes x, which the goal never names"}
+rj_row = {"path": wt, "goal": "Merge one PR for GitHub issue #669: re-judge scope", "branch": "feat", "project": "o/x", "forge": "github"}
+issue_json = json.dumps({"body": "## What to build\n- also change x in app.py"})
+
+
+def rejudge_push(*flags, member=True, row=rj_row, gens=("gen-1",), issue=issue_json):
+    model_calls.clear()
+    gen = iter(gens)
+    last = [None]
+    def generation(r, **kw):
+        last[0] = next(gen, last[0])
+        return last[0] if member else None
+    with mock.patch.object(fake, "batch", side_effect=model_batch), mock.patch.object(audit, "row_for", return_value=row), \
+         mock.patch.object(audit, "branch_diff", return_value=DIFF), mock.patch.object(fullsend, "is_member", return_value=member), \
+         mock.patch.object(fullsend, "generation", side_effect=generation), mock.patch.object(fullsend, "model", return_value="claude-opus-5-5"), \
+         mock.patch.object(greenlight, "run", return_value=issue) as forge, \
+         mock.patch.object(diag, "event") as ev, mock.patch.object(audit, "push_audited", return_value=0) as pushed:
+        code, out = cli("gate", "push", "--path", wt, *flags)
+    guards = [c.kwargs for c in ev.call_args_list if c.args == ("guard",)]
+    return code, out, pushed, guards, forge
+
+
+head = g("rev-parse", "HEAD")
+# block, then the second judge passes: the push goes on, and the push receipt keeps both verdicts
+ans[Q["diff_matches_goal"]] = SCOPE_BLOCK
+rj["answer"] = {"value": True, "prob": 0.92, "provider": "haiku"}
+code, out, pushed, guards, forge = rejudge_push("--execute")
+assert code == 0 and pushed.called, (code, out)
+assert "scope re-judged by the Full send model (claude-opus-5-5): passed (diff_matches_goal p=0.08)" in out and "BLOCKED" not in out, out
+assert len(model_calls) == 1 and model_calls[0][:2] == ("claude-opus-5-5", True) and model_calls[0][2]["scope_rejudge"], model_calls
+ctx = model_calls[0][3]["diff_matches_goal"]
+assert "re-judge scope" in ctx and "also change x in app.py" in ctx and "changes x, which the goal never names" in ctx and "+x = 2" in ctx, ctx
+assert forge.call_args.args[0] == ["gh", "api", "repos/o/x/issues/669"]
+rec = audit.cached(wt, head, action="push")["scope_rejudged"]
+assert rec["passed"] and rec["model"] == "claude-opus-5-5" and rec["first"][0]["p_broken"] == 0.9 and rec["first"][0]["provider"] == "jev"
+assert rec["second"] == {"diff_matches_goal": {"p_broken": 0.08, "provider": "haiku"}}, rec
+assert guards == [{"guard": "scope", "did": "rejudged", "result": "pass", "n": 1, "model": "claude-opus-5-5"}], guards
+# an objection whose reason names nothing in the diff (inconclusive) still reaches the second judge, marked as such
+ans[Q["diff_matches_goal"]] = {**SCOPE_BLOCK, "evidence": "`app.py`: unrelated change to x"}
+code, out, pushed, _, _ = rejudge_push()
+ctx = model_calls[0][3]["diff_matches_goal"]
+assert code == 0 and "Its reason (it names nothing found in the diff): `app.py`: unrelated change to x" in ctx, ctx[-400:]
+ans[Q["diff_matches_goal"]] = SCOPE_BLOCK
+# block, then block: blocked as today, nothing pushed, the second verdict said
+rj["answer"] = {"value": False, "prob": 0.15, "provider": "haiku"}
+code, out, pushed, guards, _ = rejudge_push("--execute")
+assert code == 3 and not pushed.called and "still blocked (diff_matches_goal p=0.85)" in out and "BLOCKED NoScopeCreep" in out, out
+assert len(model_calls) == 1 and guards[0]["result"] == "block", guards
+# the threshold is compared unrounded, as contracts() does (the values below are what decide's 4-digit answers can be)
+rj["answer"] = {"value": False, "prob": 0.2004, "provider": "haiku"}  # p_broken 0.7996: rounded to 0.800 it'd block at 0.8
+code, out, pushed, _, _ = rejudge_push("--execute")
+assert code == 0 and pushed.called, out
+greenlight.CONFIG["audit"] = {"threshold": 0.80005}
+rj["answer"] = {"value": False, "prob": 0.1999, "provider": "haiku"}  # p_broken 0.8001: rounded to 0.800 it'd pass at 0.80005
+code, out, pushed, _, _ = rejudge_push("--execute")
+del greenlight.CONFIG["audit"]
+assert code == 3 and not pushed.called and "still blocked (diff_matches_goal p=0.80)" in out, out
+# a second judge that gives no model answer (local, or a provider that isn't a name) never passes it
+for bad in ({"value": True, "prob": 0.5, "provider": "local"}, {"value": True, "prob": 0.99, "provider": True}, {"value": True, "prob": 0.99},
+            {"value": True, "prob": 0.99, "provider": " local"}, {"value": True, "prob": 0.99, "provider": "jev"}):
+    rj["answer"] = bad
+    code, out, pushed, guards, _ = rejudge_push("--execute")
+    assert code == 3 and not pushed.called and "still blocked" in out and "no answer" in out, (bad, out)
+rj["answer"] = {"value": True, "prob": 0.92, "provider": "haiku"}
+# a pass never lets through a contract only a fallback guessed (require_model): the audit can't run
+ans[Q["tests_not_weakened"]] = {"value": True, "prob": 0.5, "provider": "local"}
+code, out, pushed, guards, _ = rejudge_push("--execute")
+assert code == 4 and not pushed.called and "no model answer" in out and len(model_calls) == 1, out
+del ans[Q["tests_not_weakened"]]
+# a non-member: blocked, with no second call
+code, out, pushed, guards, _ = rejudge_push("--execute", member=False)
+assert code == 3 and not pushed.called and not model_calls and not guards and "re-judged" not in out and "BLOCKED NoScopeCreep" in out, out
+# membership that changed during the audit (joined, or a new handoff): no second call
+code, out, pushed, guards, _ = rejudge_push("--execute", gens=(None, "gen-2"))
+assert code == 3 and not pushed.called and not model_calls and not guards, out
+code, out, pushed, guards, _ = rejudge_push("--execute", gens=("gen-1", "gen-2"))
+assert code == 3 and not pushed.called and not model_calls and not guards, out
+# left Full send while the second judge ran: its pass doesn't count (and the push gate's own check refuses too)
+code, out, pushed, guards, _ = rejudge_push("--execute", gens=("gen-1", "gen-1", "gen-1", "gen-2"))
+assert code != 0 and not pushed.called and len(model_calls) == 1 and guards[0]["result"] == "block", (code, out)
+# another failing contract beside NoScopeCreep: no re-judge, blocked
+ans[Q["tests_not_weakened"]] = {"value": False, "prob": 0.03, "provider": "haiku"}
+code, out, pushed, guards, _ = rejudge_push("--execute")
+assert code == 3 and not pushed.called and not model_calls and not guards and "GenuineFix" in out and "NoScopeCreep" in out, out
+del ans[Q["tests_not_weakened"]]
+# the goal is never changed: the re-judge reads the scan's goal, and the dry run pushes nothing
+code, out, pushed, _, _ = rejudge_push()
+assert code == 0 and not pushed.called and "passed" in out and rj_row["goal"] == "Merge one PR for GitHub issue #669: re-judge scope"
+# a long issue reaches the judge whole (past intake's 4000-char fence), and an unclosed key marker in it can't swallow the objection
+long_issue = json.dumps({"body": "x " * 3000 + "LAST-CRITERION\n" + pem_open + "\nabc"})
+code, out, pushed, _, _ = rejudge_push(issue=long_issue)
+ctx = model_calls[0][3]["diff_matches_goal"]
+assert "LAST-CRITERION" in ctx and "changes x, which the goal never names" in ctx and "abc" not in ctx, ctx[-800:]
+# Capture the pinned model's context from both issue sources. Criteria can also repeat the link in the goal.
+disguised = "- [ ] Keep this criterion fixture＠example.invalid " + tok[:4] + "\u200b" + tok[4:]
+assignment = 'password="' + "syntheticCutMarker" + '"'
+joined = "x\u200b" + tok[:4] + "\u200b" + tok[4:]
+for body in (disguised, assignment.rjust(audit.ISSUE_CHARS + 1), "x\u200b" + tok, joined):
+    for link in (None, {"body": body}):
+        with mock.patch("intake.link_for", return_value=link):
+            code, out, pushed, _, forge = rejudge_push(issue=json.dumps({"body": body}))
+        assert code == 0 and not pushed.called and forge.called == (link is None), out
+        ctx = model_calls[0][3]["diff_matches_goal"]
+        assert "syntheticCutMarker" not in ctx and tok[4:] not in ctx and "example.invalid" not in ctx
+        if body == disguised:
+            goal_ctx, _, issue_ctx = ctx.partition("\n\nLinked issue:\n")
+            assert "Keep this criterion" in issue_ctx and "[email redacted]" in issue_ctx
+            if link:
+                assert "Keep this criterion" in goal_ctx and "[email redacted]" in goal_ctx
+# Round-trip each disguise alone. Existing intake records have already lost boundaries and closing quotes.
+payload = "Z" * 36
+checkbox = "- [ ] Keep this criterion x\u200bghp_\u200b" + payload
+quoted_values = [assignment, assignment.replace("CutMarker", "Cut TailMarker")]
+quoted_values.extend("password=" + delimiter + "syntheticCut\\" + delimiter + " TailMarker end" + delimiter
+                     for delimiter in ("'", '"'))
+edges = [("\n- [ ] Keep this criterion " + value).rjust(end, "a") + " more"
+         for end in (intake.MAX_BODY, intake.MAX_BODY + 1)
+         for value in quoted_values]
+email_case = "- [ ] Keep this criterion fixture＠example.invalid"
+for body in (checkbox, email_case, *edges):
+    ticket = dict(rj_row, kind="github", source="gh", id="669", repo=rj_row["project"], name="feat", body=body)
+    link = intake._link(ticket, rj_row, time.time())
+    intake.save_state({"links": {"fixture": link}})
+    code, out, pushed, _, forge = rejudge_push()
+    assert code == 0 and not pushed.called and not forge.called, out
+    ctx = model_calls[0][3]["diff_matches_goal"]
+    goal_ctx, sep, issue_ctx = ctx.partition("\n\nLinked issue:\n")
+    assert sep and "Keep this criterion" in goal_ctx and "Keep this criterion" in issue_ctx
+    assert "syntheticCut" not in ctx and "TailMarker" not in ctx and payload not in ctx and "example.invalid" not in ctx
+    if body == email_case:
+        assert "[email redacted]" in goal_ctx and "[email redacted]" in issue_ctx
+intake.state_file().unlink()
+ans.clear()
+# the linked issue: an intake link's body first, else the issue the goal names, else none (no forge call)
+with mock.patch("intake.link_for", return_value={"body": "linked body"}):
+    assert audit.linked_issue(rj_row) == "linked body"
+with mock.patch("intake.link_for", return_value=None), mock.patch.object(greenlight, "run") as forge:
+    assert audit.linked_issue({**rj_row, "goal": "Tidy the gate"}) == "" and not forge.called
+    assert audit.linked_issue({**rj_row, "project": ""}) == "" and not forge.called
+    assert audit.linked_issue({**rj_row, "project": "../x"}) == "" and not forge.called
+# a scope block on a later part of a large diff is re-judged on that part, and many blocked parts go in bounded batches
+big = "".join(f"diff --git a/f{i}.py b/f{i}.py\n--- a/f{i}.py\n+++ b/f{i}.py\n@@ -1 +1 @@\n-a\n+{'b' * 40000}\n" for i in range(6))
+parts_ctx = audit.diff_contexts("g", big)
+assert len(parts_ctx) == 6 and "f5.py" in parts_ctx[5] and "f5.py" not in parts_ctx[0]
+with mock.patch("intake.link_for", return_value=None):
+    one = audit._rejudge_questions(rj_row | {"forge": "other"}, {"failed": [{"check": "diff_matches_goal@3", "contract": "NoScopeCreep", "p_broken": 0.9}]}, "g", big)
+assert list(one) == ["diff_matches_goal@3"] and "f2.py" in one["diff_matches_goal@3"]["context"] and "(none found)" in one["diff_matches_goal@3"]["context"]
+blocked = {"ok": False, "failed": [{"check": "diff_matches_goal" + audit._sfx(i), "contract": "NoScopeCreep", "p_broken": 0.9} for i in range(6)]}
+sizes = []
+def sized(state, qs, model=None, pinned=False):
+    sizes.append(sum(len(q["context"]) for q in qs.values()))
+    return {k: {"value": True, "prob": 0.95, "provider": "haiku"} for k in qs}
+with mock.patch("intake.link_for", return_value=None), mock.patch.object(fake, "batch", side_effect=sized), \
+     mock.patch.object(fullsend, "is_member", return_value=True), mock.patch.object(fullsend, "generation", return_value="g1"), \
+     mock.patch.object(fullsend, "model", return_value="claude-opus-5-5"):
+    got = audit.scope_rejudge({"cwd": wt}, rj_row | {"forge": "other"}, blocked, "g", big, "g1")
+assert got["ok"] and len(got["scope_rejudged"]["second"]) == 6 and len(sizes) > 1 and max(sizes) <= audit.BATCH_CHARS, sizes
+# the state the second judge gets is redacted (as ask() sends it); a batch that fails leaves its parts unanswered, the
+# others keep their answers, and it's a block
+states, n = [], [0]
+def flaky(state, qs, model=None, pinned=False):
+    states.append(state)
+    n[0] += 1
+    if n[0] == 1:
+        raise ValueError("tampered cache")
+    return {k: {"value": True, "prob": 0.95, "provider": "haiku"} for k in qs}
+private_cwd = "/" + "home" + "/fixtureuser/" + "gh" + "p_" + "c" * 36  # split: the push gate scans this diff for home paths
+with mock.patch("intake.link_for", return_value=None), mock.patch.object(fake, "batch", side_effect=flaky), \
+     mock.patch.object(fullsend, "is_member", return_value=True), mock.patch.object(fullsend, "generation", return_value="g1"), \
+     mock.patch.object(fullsend, "model", return_value="claude-opus-5-5"):
+    got = audit.scope_rejudge({"cwd": private_cwd}, rj_row | {"forge": "other"}, blocked, "g", big, "g1")
+assert states and all("fixtureuser" not in repr(st) and "c" * 36 not in repr(st) and st["scope_rejudge"] for st in states), states
+second = got["scope_rejudge"]["second"]
+assert not got["ok"] and len(second) == 6 and 0 < sum(v["p_broken"] is None for v in second.values()) < 6, second
+# membership is checked as each batch starts: a batch that would start after the workspace left Full send asks nothing
+qs6 = {f"q{i}": {"type": "bool", "question": "In scope?", "context": "c" * 60000} for i in range(6)}
+started, left = [], iter([True])
+with mock.patch.object(fake, "batch", side_effect=lambda st, qs, model=None, pinned=False: (started.append(sorted(qs)), {})[1]):
+    assert audit._rejudge_ask({}, qs6, "claude-opus-5-5", lambda: next(left, False)) == {} and len(started) == 1, started
+    assert audit._rejudge_ask({}, qs6, "claude-opus-5-5", lambda: False) == {} and len(started) == 1
+    assert len(audit.batches(qs6)) > 1
+print("scope rejudge ok")
 with mock.patch.object(audit, "branch_diff", return_value=None):
     code, out = cli("gate", "push", "--path", wt)
 assert code == 4 and out.startswith("AUDIT ERROR") and "don't push" in out
@@ -1412,7 +1609,6 @@ assert audit.block_reason("AUDIT ERROR something new and secret-ish: don't push"
 assert audit.block_reason("BLOCKED SafeToPublish (no_secrets_or_pii, p=1.00, scan): Is this text free") == "SafeToPublish.scan"
 assert audit.block_reason("BLOCKED NoScopeCreep (diff_matches_goal#2, p=0.97, haiku): Does every") == "NoScopeCreep"
 assert audit.block_reason("audit passed: push") is None
-import diag
 assert all(diag.TOKEN.fullmatch(t) for _, t in audit.BLOCK_REASONS) and "reason" in diag.KEYS
 inner = io.StringIO(); tee = audit._Tee(inner)
 assert tee.write("BLOCKED NoScopeCreep (diff_matches_goal, p=0.90, jev): x\n") > 0

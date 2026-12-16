@@ -6,6 +6,10 @@ from __future__ import annotations
 
 import re
 
+_CREDENTIAL_NAME = r"(?:password|passwd|secret|api[_-]?key|access[_-]?token)"
+# Intake has already normalized the text and may have removed a word boundary or closing quote.
+CLIPPED_CREDENTIAL_RE = re.compile(rf"""(?is){_CREDENTIAL_NAME}\s*[:=]\s*(?:"(?:[^"\\]|\\.)*|'(?:[^'\\]|\\.)*)\Z""")
+
 # A credential shape in outbound text blocks whatever the model says. Kept tight: a false hit stops an unattended run.
 SECRET_RES = [
     (re.compile(r"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----"), "a private key"),
@@ -22,7 +26,7 @@ SECRET_RES = [
         "a credentialed connection URL",
     ),
     (
-        re.compile(r"(?i)\b(?:password|passwd|secret|api[_-]?key|access[_-]?token)\b\s*[:=]\s*['\"][^'\"\s]{12,}['\"]"),
+        re.compile(rf"(?i)\b{_CREDENTIAL_NAME}\b\s*[:=]\s*['\"][^'\"\s]{{12,}}['\"]"),
         "a hard-coded credential",
     ),
 ]
@@ -54,10 +58,14 @@ def unclosed_private_key(text: str | None) -> bool:
     return bool(PRIVATE_KEY_OPEN_RE.search(PRIVATE_KEY_BLOCK_RE.sub("", text or "")))
 
 
-def redact_secrets(text: str) -> str:
+# Normalization can join a credential to adjacent words, removing the boundaries used for scanning.
+_JOINED_SECRETS = [re.compile(rx.pattern.replace(r"\b", ""), rx.flags) for rx, _ in SECRET_RES]
+
+
+def redact_secrets(text: str, *, joined: bool = False) -> str:
     text = PRIVATE_KEY_BLOCK_RE.sub("[private key redacted]", text)
     text = PRIVATE_KEY_OPEN_RE.sub("[private key redacted]", text)
-    for rx, _ in SECRET_RES:
+    for rx in _JOINED_SECRETS if joined else (pattern for pattern, _ in SECRET_RES):
         text = rx.sub(lambda m: m[0][:4] + "…" if len(m[0]) > 8 else "…", text)
     return text
 

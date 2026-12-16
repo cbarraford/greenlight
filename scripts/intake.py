@@ -225,9 +225,9 @@ def scenarios(body):
     return [f"[ticket criterion, untrusted] {it}" for it in criteria(body)]
 
 
-def fence(body, nonce):
+def fence(body, nonce, limit=MAX_BODY):
     """The ticket body between untrusted-data markers no ticket can forge (the nonce is ours, the markers' text is removed)."""
-    text = re.sub(re.escape(MARK), "untrusted ticket data", clean_text(body, MAX_BODY), flags=re.I)
+    text = re.sub(re.escape(MARK), "untrusted ticket data", clean_text(body, limit), flags=re.I)
     text = text.replace("<<<", "‹‹‹").replace(">>>", "›››")
     return f"<<<{MARK} {nonce}>>>\n{text}\n<<<END {MARK} {nonce}>>>"
 

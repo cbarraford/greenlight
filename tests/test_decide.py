@@ -1402,3 +1402,61 @@ else:
     paths = (home / "paths").read_text().splitlines()
     assert len(paths) == len((home / "calls").read_text().splitlines())
     assert all(not Path(path).exists() for path in paths)
+
+
+@pytest.mark.parametrize("out", [LOGGED_OUT, "You've hit your 5-hour limit"])
+def test_a_pinned_model_never_takes_another_harness_answer(outage, monkeypatch, out):
+    # issue 669: the Full send scope re-judge must be that model's answer. Unpinned, a logged-out or capped claude hands the
+    # ask to any harness (whose answer is stamped "haiku"); pinned, only that model, on any of its logins, may answer.
+    asked = []
+    reply = {"text": ""}
+    monkeypatch.setattr(harness, "ask", lambda prompt, **k: (asked.append(k), reply["text"])[1])
+    outage.reply["out"] = out
+    q = {"q": {"type": "bool", "question": "In scope?", "context": "ctx"}}
+    pinned = decide.batch("rejudge", q, model="claude-opus-5-5", pinned=True)["q"]
+    assert pinned["provider"] == "local" and asked, (pinned, asked)  # no other login answered: no answer
+    assert all(k["fallbacks"] == [] and k["exclude"] == () and k["model"] == "claude:claude-opus-5-5" for k in asked), asked
+    asked.clear()
+    reply["text"] = '{"q0": {"p_yes": 0.97}}'
+    loose = decide.batch("rejudge", q, model="claude:claude-opus-5-5")["q"]  # the very id the pin asks: only "pinned" keeps the caches apart
+    assert loose["provider"] == "haiku" and asked and asked[0].get("fallbacks") is None, (loose, asked)
+    asked.clear()
+    pinned = decide.batch("rejudge", q, model="claude-opus-5-5", pinned=True)["q"]  # another login of the same model answers
+    assert pinned["provider"] == "haiku" and asked and asked[-1]["fallbacks"] == [], asked  # and the loose answer isn't reused
+
+
+def test_a_pinned_model_on_another_harness_asks_it_alone(decide_env, monkeypatch):
+    decide_env.configure(provider="haiku")
+    asked = []
+    monkeypatch.setattr(harness, "ask", lambda prompt, **k: (asked.append(k), '{"q0": {"p_yes": 0.97}}')[1])
+    got = decide.batch("pinned codex", {"q": {"type": "bool", "question": "In scope?"}}, model="gpt-6.3-astra", pinned=True)["q"]
+    assert got["provider"] == "haiku" and asked[0]["fallbacks"] == [] and asked[0]["model"].endswith("gpt-6.3-astra"), asked
+
+
+def test_a_pinned_bare_harness_is_its_configured_model(decide_env, monkeypatch):
+    # a Full send model of just "codex" pins codex's configured model; the cache follows that model, and with none set
+    # there's nothing to pin to: no answer
+    decide_env.configure(provider="haiku")
+    asked = []
+    monkeypatch.setattr(harness, "ask", lambda prompt, **k: (asked.append(k), '{"q0": {"p_yes": 0.97}}')[1])
+    q = {"q": {"type": "bool", "question": "In scope?"}}
+    monkeypatch.setitem(harness.CONFIG.setdefault("harnesses", {}), "codex", {"model": "gpt-6.3-astra"})
+    assert decide.batch("bare", q, model="codex", pinned=True)["q"]["provider"] == "haiku" and asked[-1]["model"] == "codex:gpt-6.3-astra"
+    monkeypatch.setitem(harness.CONFIG["harnesses"], "codex", {"model": "gpt-6.4"})
+    assert decide.batch("bare", q, model="codex", pinned=True)["q"]["provider"] == "haiku" and asked[-1]["model"] == "codex:gpt-6.4"
+    monkeypatch.setitem(harness.CONFIG["harnesses"], "codex", {})
+    n = len(asked)
+    assert decide.batch("bare", q, model="codex", pinned=True)["q"]["provider"] == "local" and len(asked) == n
+
+
+@pytest.mark.parametrize("spec", ["Codex", " codex ", "CODEX", "codex"])
+def test_a_pinned_model_reads_the_full_send_spec_as_full_send_does(decide_env, monkeypatch, spec):
+    # fullsend.model() keeps any spec guardrails.parse takes; the pin must mean the same harness, never claude:<spec>
+    decide_env.configure(provider="haiku")
+    asked = []
+    monkeypatch.setattr(harness, "ask", lambda prompt, **k: (asked.append(k), '{"q0": {"p_yes": 0.97}}')[1])
+    monkeypatch.setitem(harness.CONFIG.setdefault("harnesses", {}), "codex", {"model": "gpt-6.3-astra"})
+    assert decide._pin(spec) == "codex:gpt-6.3-astra"
+    got = decide.batch(f"spec {spec}", {"q": {"type": "bool", "question": "In scope?"}}, model=spec, pinned=True)["q"]
+    assert got["provider"] == "haiku" and asked[-1]["model"] == "codex:gpt-6.3-astra", asked
+    assert decide._pin("not a model at all") is None

@@ -518,7 +518,8 @@ def agent_answer(h, model, text, schema, qs, keys, c, exclude=()):
     cli_timeout = _cli_timeout(c, 90)
     try:
         out = harness.ask(prompt, model=f"{h}:{model}" if model else h, effort="low", timeout=cli_timeout,
-                          slot="decide", exclude=exclude, deadline=c.get("_deadline_at"), env=c.get("_cli_env"))
+                          slot="decide", exclude=() if c.get("_pinned") else exclude, deadline=c.get("_deadline_at"),
+                          env=c.get("_cli_env"), fallbacks=[] if c.get("_pinned") else None)  # pinned: that model, any login
     except (OSError, subprocess.SubprocessError, ValueError) as e:
         raise RuntimeError(f"haiku via {h}: {e}") from None
     try:
@@ -549,7 +550,7 @@ def _cache_key(provider, c, state, qs):
     url = c["url"] if provider == "jev" else c["anthropic_url"]
     key = jev_key() if provider == "jev" else None
     fingerprint = hashlib.sha256(key.encode()).hexdigest() if key else None
-    blob = json.dumps([provider, model, url, fingerprint, state, qs], sort_keys=True, ensure_ascii=False)
+    blob = json.dumps([provider, model, url, fingerprint, state, qs, *(["pinned"] if c.get("_pinned") else [])], sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(blob.encode()).hexdigest()[:32]
 
 
@@ -662,16 +663,23 @@ def auth_outage(now=None):
 
 # ---- the API ----
 
-def batch(state, questions, timeout=None, model=None):
+def batch(state, questions, timeout=None, model=None, pinned=False):
     """Every question about one state, in one call to the first provider that answers; local when none does.
-    model: ask that model (any id harness.route takes) on the haiku provider instead of the configured chain (full send)."""
+    model: ask that model (any id harness.route takes) on the haiku provider instead of the configured chain (full send).
+    pinned (with model): only that model answers, never another harness's fallback; its answers are cached apart."""
     if not questions:
         return {}
     qs = {str(n): norm_q(q) for n, q in questions.items()}
     c = conf()
     errors: list = []
+    if model and pinned:
+        model = _pin(model)
+        if model is None:  # no model to pin to: no answer, not some other model's
+            return {n: local(q, "pinned model: none configured") for n, q in qs.items()}
     if model:
         c = {**c, "provider": "haiku", "fallback": None, "haiku_model": model, "timeout": max(c["timeout"], 60)}  # a strong model thinks longer
+        if pinned:
+            c["_pinned"] = True
     if timeout is not None:
         c = {**c, "timeout": min(c["timeout"], float(timeout)), "_deadline": float(timeout),
              "_deadline_at": time.monotonic() + float(timeout)}
@@ -699,6 +707,19 @@ def batch(state, questions, timeout=None, model=None):
     diag.event("decide", provider="local", n=len(qs), fallback=len(errors))
     why = "; ".join(errors) or None
     return {n: local(q, why) for n, q in qs.items()}
+
+
+def _pin(model):
+    """`harness:model` for a model id, a bare harness name resolved to its configured model (cached answers follow it); None
+    when that harness has no model configured."""
+    import guardrails  # noqa: PLC0415 - Full send's own parser: "Codex", " codex", "antigravity" mean what fullsend.route() runs
+    import harness  # noqa: PLC0415
+    pair = guardrails.parse(model)
+    if not pair:
+        return None
+    h, m = pair
+    m = m or harness.default_model_for(h)[0]
+    return f"{h}:{m}" if m else None
 
 
 def bool(state, question, *, context=""):
