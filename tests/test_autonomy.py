@@ -850,6 +850,21 @@ def test_loop_breaker_threshold_window_step_and_card_dispatches(autonomy_env, tm
     ]
     ws_state.save(card)
     assert autonomy.propose("agent-stuck", q, recs=[], full_send="claude-opus-5-5", ws=[row["id"]], now=now)["tier"] == 1  # only 1 re-stuck
+    # Auto decisions and card launches describe the same retries, including those lost to quota.
+    retries = [r | {"answered": int(now - age)} for r, age in zip(recs[:2], (510, 310), strict=True)]
+    runs = [card["dispatches"][1] | {"ts": int(now - age)} for age in (300, 500)]
+    mixed = card | {"dispatches": [*runs, card["dispatches"][-1]]}
+    ws_state.save(mixed)
+    assert autonomy.propose("agent-stuck", q, recs=retries, full_send="claude-opus-5-5", ws=[row["id"]], now=now)["tier"] == 1
+    manual = mixed | {"dispatches": [run | {"source": "center"} for run in runs]}
+    assert autonomy.loop_state("agent-stuck", row=row, card=manual, recs=retries, now=now)["count"] == 2
+    tied = [retries[0], retries[1] | {"answered": runs[1]["ts"]}]
+    simultaneous = [r | {"answered": int(now - 510)} for r in retries]
+    initial_tie = [retries[0] | {"answered": mixed["dispatches"][-1]["ts"]}, retries[1]]
+    for answers in (tied, simultaneous, initial_tie):
+        assert autonomy.loop_state("agent-stuck", row=row, card=mixed, recs=answers, s={"loop_limit": 1}, now=now) is None
+    runs[0]["quota"] = False
+    assert autonomy.loop_state("agent-stuck", row=row, card=mixed, recs=retries, s={"loop_limit": 1}, now=now)["count"] == 1
     # An initial dispatch >24h ago followed by 2 in-window re-stucks still counts both in-window re-stucks
     card["dispatches"].append({"ts": int(now - 30 * 3600), "step": "ci_green", "agent": "codex", "sig": "ci_green@aaa"})
     ws_state.save(card)

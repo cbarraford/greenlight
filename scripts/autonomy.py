@@ -45,6 +45,7 @@ import os
 import re
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -439,9 +440,9 @@ def _last_loop_reset(recs, wid, ws_name, step, cutoff):
     return latest
 
 
-def _count_auto_loops(recs, wid, ws_name, step, cutoff, reset_ts=0):
+def _auto_dispatch_times(recs, wid, ws_name, step, cutoff, reset_ts=0):
     """Prior auto-answered agent-stuck dispatch records for the same workspace + step within the loop window."""
-    n = 0
+    times = []
     for r in recs:
         if r.get("answer_via") != "auto" or r.get("kind") != "agent-stuck":
             continue
@@ -452,8 +453,8 @@ def _count_auto_loops(recs, wid, ws_name, step, cutoff, reset_ts=0):
         if (step and r_step != step) or (not step and r_step):
             continue
         if _is_dispatch_answer(r):
-            n += 1
-    return n
+            times.append(ts)
+    return times
 
 
 def eligible_dispatch(d, step, row, dispatches):
@@ -466,28 +467,38 @@ def eligible_dispatch(d, step, row, dispatches):
     return not row or not (ws_state.died_on_quota(d, row, dispatches) or ws_state.moved_on(d, row, dispatches))
 
 
-def _count_card_restucks(card_key, wid, step, cutoff, row=None, card=None, reset_ts=0):
-    """Re-stucks on `step` within the window from ws_state dispatches (an in-window initial dispatch isn't a re-stuck)."""
-    import ws_state  # noqa: PLC0415
-    if card is None:
-        if not card_key or not ws_state.path(card_key).exists():
-            return 0
-        card = ws_state.load(card_key)
-    if wid and card.get("id") and card["id"] != wid:
-        return 0
+def _restucks(card, step, cutoff, row, reset_ts, times):
+    """Pair each decision with its next launch, once. Keep decision-only evidence where card history is missing."""
     dispatches = card.get("dispatches") or []
     in_window = prior = 0
+    launches = []
     for d in dispatches:
-        if not eligible_dispatch(d, step, row, dispatches):
+        if not isinstance(d, dict) or d.get("step") != step:
             continue
         ts = d.get("ts") or 0
+        eligible = eligible_dispatch(d, step, row, dispatches)
+        if not d.get("source") or d["source"] in ("orchestrate", "ask"):  # never pair a manual launch
+            launches.append((ts, eligible))
+        if not eligible:
+            continue
         if reset_ts and ts <= reset_ts:
             continue
         if ts >= cutoff:
             in_window += 1
         else:
             prior += 1
-    return in_window if prior else max(0, in_window - 1)
+    # Both journals use integer seconds. Give simultaneous answers the same window. A launch
+    # stamped at its start may be the preceding attempt, so prefer the next launch when available.
+    auto_n = len(times)
+    until = float("inf")
+    for answered, n in sorted(Counter(times).items(), reverse=True):
+        candidates = [run for run in launches if answered <= run[0] <= until]
+        candidates.sort(key=lambda run: (run[0] == answered, run[0]))
+        for run in candidates[:n]:
+            launches.remove(run)
+            auto_n -= int(not run[1])
+        until = answered
+    return max(auto_n, in_window if prior else max(0, in_window - 1))
 
 
 def loop_applies(text, ask=False):
@@ -513,10 +524,13 @@ def loop_state(kind, *, ws=(), text="", step=None, recs=None, s=None, now=None, 
     cutoff = now - LOOP_WINDOW
     recs = decisions.load() if recs is None else recs
     reset_ts = _last_loop_reset(recs, wid, ws_name, step, cutoff)
-    auto_n = _count_auto_loops(recs, wid, ws_name, step, cutoff, reset_ts=reset_ts)
-    card_n = (_count_card_restucks(card_key, wid, step, cutoff, row=row, card=card, reset_ts=reset_ts)
-              if step and (card is not None or card_key) else 0)
-    count = max(auto_n, card_n)
+    times = _auto_dispatch_times(recs, wid, ws_name, step, cutoff, reset_ts=reset_ts)
+    if step and card is None and card_key:
+        import ws_state  # noqa: PLC0415
+        card = ws_state.load(card_key) if ws_state.path(card_key).exists() else {}
+    count = len(times)
+    if step and card and not (wid and card.get("id") and card["id"] != wid):
+        count = _restucks(card, step, cutoff, row, reset_ts, times)
     if count < lim:
         return None
     return {"count": count, "limit": lim, "ws": ws_name or wid, "worktree_id": wid, "card": card_key, "step": step,

@@ -5152,6 +5152,10 @@ def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta):
     extra = {f: q[f] for f in ("options", "shown", "acts", "raw")} | ({"loop_breaker": True} if q.get("loop") or q.get("loop_breaker") else {})
     rid = decisions_mod.asked(q["text"], "ping", key, decision_ws, kind, extra=extra
                               | ({"confidence": conf, "sure": q.get("sure")} if conf is not None else {}))  # sure None too: this asking's own
+    if q.get("loop"):
+        if any(e.get("record") == rid for e in outbox_events()):
+            return {"asked": rid}
+        _mod("autonomy").record_loop_hold(q["loop"], kind, q["raw"], key, display_ws)
     if q["auto"] is not None and q.get("kind") and decisions_mod.slug(next((r["kind"] for r in decisions_mod.load() if r["id"] == rid), "")) != q["kind"]:
         q = q | {"auto": None}  # the scan moved on while the model wrote: the record isn't the kind the bar and NEVER_AUTO saw
     if q["auto"] is not None:
@@ -5256,8 +5260,10 @@ def _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, aut
     """Log the loop-breaker hold once and deliver the diagnostic ask with its actions (never auto-answered)."""
     if q and q.get("loop") and q["loop"] != autonomy_mod.loop_state(slug, ws=decision_ws, text=text):
         return None  # the loop changed while waiting for ping.lock, let the next tick ask from current state
-    autonomy_mod.record_loop_hold(loop, slug or kind, text, key, display_ws)
-    diag_q = q if q and q.get("loop") else _mod("asks").diagnostic_ask(raw=text, loop=loop, ws=decision_ws)
+    # Quota may have changed since compose. Recheck under ping.lock without consuming the key on deferral.
+    diag_q = _mod("asks").diagnostic_ask(raw=text, loop=loop, ws=decision_ws)
+    if diag_q["defer"]:
+        return None
     return _send_composed(diag_q, key, display_ws, decision_ws, kind, delivery_meta)
 
 

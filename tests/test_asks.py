@@ -1416,3 +1416,29 @@ def test_live_change_while_waiting_for_scan_lock(member, gl_home, monkeypatch, a
     else:
         result = dash.run_fresh(r["name"], "x", r["id"], "claude")
         assert result == {"error": "The workspace changed before launch"}
+
+
+@pytest.mark.parametrize("full_send", [False, True])
+def test_loop_defers_capped_fork_then_delivers_once(member, gl_home, monkeypatch, full_send):
+    import autonomy
+    r, _ = member
+    _tripped_loop(r, gl_home)
+    if not full_send:
+        fullsend.set_member(r["path"], r["name"], r["card"], False, wid=r["id"], branch=r["branch"])
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    for agent in ("claude", "codex"):
+        harness.record_limit(agent, "You've hit your usage limit. Try again in 2 hours.")
+
+    def fork():
+        return greenlight.ping("footer: stuck.\nOptions: dispatch again | leave it", key="@stuck:footer:x",
+                               ws=[r["id"]], kind="agent-stuck", ask=True)
+
+    assert not greenlight.ping("footer: stuck", key="@stuck:footer:x", ws=[r["id"]], kind="agent-stuck")
+    assert not fork()
+    assert not decisions.load() and not greenlight.outbox_events() and not greenlight.pinged()
+    (gl_home / "provider-limits.json").unlink()
+    sent = fork()
+    assert sent["asked"] and fork() == sent
+    assert len(greenlight.outbox_events()) == len(decisions.load()) == 1
+    assert decisions.load()[0]["loop_breaker"]
+    assert len([a for a in autonomy.audit_log() if a.get("act") == "held"]) == 1

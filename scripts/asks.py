@@ -381,7 +381,7 @@ def diagnostic_ask(row=None, card=None, raw="", *, loop=None, ws=()):
     body = _text(row, f, q)
     shown = [a["label"] for a in answers]
     return {"text": body + f"\nOptions: {' | '.join(shown)}", "options": shown, "shown": shown, "acts": answers,
-            "raw": raw, "auto": None, "written": False, "loop": loop}
+            "raw": raw, "auto": None, "written": False, "loop": loop, "defer": not any_ready}
 
 
 def compose(text, key, ws, kind, ask, auto_ok=False, *, never_auto=False):
