@@ -267,9 +267,10 @@ def update_agent(r, w, ag, now, full):
     )
     if ag:
         state = live_state(agent, ag, w)
+        scanned_at = agent.get("read_at") if agent.get("read_at") is not None else agent.get("out_at")
         if (scanned_rate_limited and state == "waiting"
                 and (not agent.get("pane_key") or ag.get("paneKey") == agent.get("pane_key"))
-                and (agent.get("out_at") is None or w.get("lastOutputAt") == agent.get("out_at"))):
+                and scanned_at is not None and w.get("lastOutputAt") == scanned_at):
             state = "done"  # same exhausted pane whose menu native inventory still calls waiting
         agent.update(state=state, type=greenlight.canonical_agent(ag.get("agentType")) or agent["type"],
                      last=(ag.get("lastAssistantMessage") or ag.get("said") or agent["last"] or "")[-(20000 if full else 400):],

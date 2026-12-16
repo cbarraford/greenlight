@@ -244,7 +244,8 @@ _LIMIT_LEFT = r"(?:weekly|5-?hour|5h|daily)(?:(?: usage)? limit:)?[ \t]*(?:only[
 _HEADS_UP = re.compile(r"^\s*⚠\ufe0f?\s*Heads up, you have less than \d+% of your [\w-]+ limit left\.(?: Run /status for a breakdown\.)?\s*$", re.I)
 _LIMIT_NOTICE = re.compile(rf"^\s*⚠\ufe0f?\s*{_LIMIT_LEFT}(?:\s*· resets at [^·]+(?:· /status)?)?\s*$", re.I)
 LIMIT_RE = re.compile(r"^\s*\W{0,3}\s*(?:(?:API )?Error:?\s*)?"
-                      rf"(?!{_LIMIT_LEFT})(?:(?:You['’]ve hit your )?(?:(?:5-?hour|weekly|daily)(?: usage)?|usage) limit"
+                      rf"(?!{_LIMIT_LEFT})(?:You['’]ve hit your (?:(?:5-?hour|weekly|daily)(?: usage)? |usage )?limit"
+                      r"|(?:(?:5-?hour|weekly|daily)(?: usage)?|usage) limit"
                       r"|limit reached|(?:You['’]re )?out of (?:extra )?usage"
                       r"|(?:weekly|5-?hour|5h|daily)(?:(?: usage)? limit:)?[ \t]*(?:only[ \t]+)?0% left\b"  # a cut notice at none left
                       r"|exceeded your current quota|insufficient_quota|(?:Individual |Team |Daily |Weekly )?quota reached"
@@ -313,7 +314,7 @@ _CLAUDE_NO_CMD_RE = re.compile(r"Do you want to (?:make this edit|create)\b", re
 _GEMINI_CMD_RE = re.compile(r"Allow execution of:?\s*(.+?)\??$", re.I)
 _LIMIT_MENU_HEAD_RE = re.compile(
     r"^\s*(?:What (?:do you want|would you like) to do\??|How would you like to proceed\??|"
-    r"Choose an option:?|Select an option:?|Enter to confirm.*|Esc to cancel|"
+    r"Choose an option:?|Select an option:?|(?:Press )?Enter to confirm.*|Esc to cancel|"
     r"Use (?:arrow|↑|↓).*(?:select|navigate).*|Resets?\b.*|Switch to\b.*)\s*$", re.I,
 )
 _LIMIT_MENU_OPT_RE = re.compile(
@@ -323,7 +324,7 @@ _LIMIT_MENU_OPT_RE = re.compile(
 )
 
 
-def _is_limit_menu(nonblank, limited, passive):
+def _is_limit_menu(nonblank, limited, passive, *, stripped=False):
     """True when lines after `limited` are a harness usage-limit menu rather than a genuine question or approval."""
     if limited < 0 or limited < len(nonblank) - 18:
         return False
@@ -338,7 +339,7 @@ def _is_limit_menu(nonblank, limited, passive):
             opts.append(m[2])
             seen_opt = True
         elif (_LIMIT_MENU_HEAD_RE.match(x) or LIMIT_RE.search(x)
-              or (seen_opt and x[:1].isspace() and len(x.strip()) < 100)):
+              or (seen_opt and (stripped or x[:1].isspace()) and len(x.strip()) < 100)):
             continue
         else:
             return False
@@ -605,7 +606,7 @@ def prompt_ask(lines):
         return None
     start_i, end_i, agent, kind, raw_text = hits[-1]
     lim_i = max((j for j in range(lo, start_i + 1) if LIMIT_RE.search(rows[j])), default=-1)
-    if lim_i >= 0 and _is_limit_menu(rows[:last + 1], lim_i, lambda _: False):
+    if lim_i >= 0 and _is_limit_menu(rows[:last + 1], lim_i, lambda _: False, stripped=True):
         return None  # a usage-limit menu is rate_limited, never a genuine approval/plan prompt
     if end_i < last and (any(OUTPUT_RE.match(x) for x in rows[end_i + 1:last]) or _menu_restarts(rows, end_i + 1, last)):
         return None  # output or a restarted numbered list after the question: it was answered

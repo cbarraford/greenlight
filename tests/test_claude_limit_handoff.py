@@ -44,6 +44,17 @@ CLAUDE_5H_MENU = [
     "  2. Switch to extra usage",
 ]
 
+CLAUDE_BARE_LIMIT_MENU = [
+    "❯ Ship the patch",
+    "You've hit your limit · resets 5pm (America/New_York)",
+    "What do you want to do?",
+    "❯ 1. Stop and wait for limit to reset",
+    "     Pause until your quota resets",
+    "  2. Switch to extra usage",
+    "     Continue on pay-as-you-go billing",
+    "Press enter to confirm or esc to cancel",
+]
+
 GENUINE_APPROVAL = [
     "You've hit your weekly limit · resets 5pm",
     "Switched to extra usage",
@@ -144,7 +155,7 @@ def _usage(home: Path, **caps: float) -> None:
 
 
 def test_detects_claude_usage_limit_menu_and_distinguishes_genuine_prompts() -> None:
-    for screen_lines in (CLAUDE_WEEKLY_MENU, CLAUDE_5H_MENU):
+    for screen_lines in (CLAUDE_WEEKLY_MENU, CLAUDE_5H_MENU, CLAUDE_BARE_LIMIT_MENU):
         assert ade_common.prompt_ask(screen_lines) is None
         seen = ade_common.screen_state(screen_lines)
         assert seen["state"] == "rate_limited" and seen["prob"] >= greenlight.SURE, seen
@@ -169,7 +180,7 @@ def test_post_reply_menu_recovers_multiple_active_workspaces_with_reply_and_boar
     ws_a = _row(
         "ws-alpha",
         agent={
-            "state": "waiting", "type": "claude", "pane_key": "t:alpha", "out_at": now_ms,
+            "state": "waiting", "type": "claude", "pane_key": "t:alpha", "read_at": now_ms,
             "last": "Should I migrate the old table or keep both?",
             "said": "Should I migrate the old table or keep both?",
             "asking": {"kind": "question", "text": "Should I migrate the old table or keep both?"},
@@ -179,7 +190,7 @@ def test_post_reply_menu_recovers_multiple_active_workspaces_with_reply_and_boar
         "ws-beta",
         mr={"iid": 2, "ref": "#2", "web_url": "https://example.test/pr/2"},
         agent={
-            "state": "done", "type": "claude", "pane_key": "t:beta", "out_at": now_ms,
+            "state": "done", "type": "claude", "pane_key": "t:beta", "read_at": now_ms,
             "last": "Should I finish fixing CI?",
             "said": "Should I finish fixing CI?",
         },
@@ -231,6 +242,18 @@ def test_post_reply_menu_recovers_multiple_active_workspaces_with_reply_and_boar
     )
     st, why = dashboard_rows.state_of(board_row)
     assert st == "queued" and "claude out of quota; handing off to codex" in why, (st, why)
+
+    # Once lastOutputAt advances on that pane (e.g., user resumed in-pane and hit a new genuine prompt), don't suppress it
+    resumed_row = dict(ws_a, agent=dict(ws_a["agent"]), next=dict(ws_a["next"]))
+    dashboard_rows.update_agent(
+        resumed_row,
+        {"lastOutputAt": now_ms + 5000, "agents": [{"state": "waiting", "agentType": "claude", "paneKey": "t:alpha"}]},
+        {"state": "waiting", "agentType": "claude", "paneKey": "t:alpha",
+         "asking": {"kind": "command", "text": "Allow command?", "cmd": "pytest"}},
+        now_ms + 5000,
+        False,
+    )
+    assert dashboard_rows.state_of(resumed_row)[0] == "needs"
 
     # Orchestrator dispatches Codex once for each workspace, preserving the user reply and progress
     cards = {w["card"]: ws_state.observe(w)[0] for w in (ws_a, ws_b)}
@@ -457,3 +480,64 @@ def test_backward_compat_with_legacy_last_json_row() -> None:
     }
     assert dashboard_rows.state_of(legacy) == ("queued", "claude out of quota; handing off to codex")
     assert orchestrate.scanned_mr_state(legacy)["approved"] is None
+
+
+def test_dash_answer_clears_asked_and_basement_fresh_rec_respects_rate_limit(
+    env_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # dash.answer clears the answered question from asked.json
+    greenlight.remember_ask("wt-ans", "Should I keep both tables?", created=1_700_000_000_000)
+    assert "wt-ans" in greenlight.asked()
+    fake_w = {"worktreeId": "wt-ans", "displayName": "ws-ans", "path": str(env_home)}
+    fake_ag = {"state": "waiting", "agentType": "claude", "createdAt": 1_700_000_000_000, "stateStartedAt": 1_700_000_001_000}
+    monkeypatch.setattr(dash, "waiting_term", lambda _n, done_ok=True: (fake_w, fake_ag, "%1", {"tail": [], "draft": ""}))
+    monkeypatch.setattr(greenlight, "orca", lambda *_a, **_k: {"ok": True})
+    res = dash.answer("ws-ans", "Keep both")
+    assert res.get("ok") is True and "wt-ans" not in greenlight.asked()
+
+    # ade_basement._pane_agent_status does not promote a freshly-recorded rate-limited Claude pane to "working"
+    now_ms = int(time.time() * 1000)
+    pane = {"handle": "%9", "title": "✳ Claude Code", "cmd": "claude", "pid": 0, "session": "s1"}
+    recs = {"%9": {"harness": "claude", "ts": now_ms / 1000}}
+    monkeypatch.setattr(ade_basement, "screen", lambda _h: CLAUDE_BARE_LIMIT_MENU)
+    monkeypatch.setattr(ade_basement, "_pane_rec", lambda _p, _o, _r: recs["%9"])
+    monkeypatch.setattr(ade_basement, "_live_shells", lambda _h, _pid=None: False)
+    kind, state, prompt, shells, gone = ade_basement._pane_agent_status(pane, owner=str(env_home), recs=recs, now_ms=now_ms)
+    assert (kind, state, prompt, shells, gone) == ("claude", "done", None, False, False)
+
+
+def test_handoff_pane_preserved_when_verified_turn_rewrites_next(
+    env_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = _row(
+        "ws-ver-fix",
+        step="verified",
+        action="Verify changes end to end [claude out of tokens: dispatch with codex]",
+        nxt={"agent": "codex", "quota_agent": "claude"},
+        agent={"state": "done", "type": "claude", "pane_key": "t:verfix", "last": ""},
+        mr={"verify": {"phase": "verify"}},
+    )
+    card = ws_state.observe(ws)[0]
+    launched: list[str] = []
+    monkeypatch.setattr(
+        orchestrate, "live_worktree",
+        lambda _r, _snap=None: {"worktreeId": ws["id"], "branch": ws["branch"], "linkedPR": 1, "comment": "", "agents": []},
+    )
+    monkeypatch.setattr(greenlight, "orca", lambda *a: {"terminals": []} if a[:2] == ("terminal", "list") else {"worktrees": []})
+    monkeypatch.setattr(orchestrate, "launch", lambda ag, *_a, **_k: launched.append(ag))
+    # Simulate _prepare_verified_turn rewriting r["next"] via as_builder_fix (stripping "out of tokens")
+    gate = {"failed": {"name": "lint", "result": "fail", "rc": 1, "tail": "err"}}
+    rewritten = orchestrate.as_builder_fix(ws, gate)
+    monkeypatch.setattr(
+        orchestrate, "_prepare_verified_turn",
+        lambda _r, *_a, **_k: (rewritten, gate, [], None),
+    )
+
+    acts = orchestrate.plan([ws], {ws["card"]: card}, judge=False)
+    orchestrate.act([ws], {ws["card"]: card}, acts)
+    assert launched == ["codex"]
+    saved = ws_state.load(ws["card"])
+    assert saved["dispatches"][0].get("handoff_pane") == "t:verfix"
+    # Second scan with same exhausted pane is skipped
+    acts2 = orchestrate.plan([ws], {ws["card"]: saved}, judge=False)
+    assert acts2[0]["do"] == "skip" and "already dispatched" in acts2[0]["why"]
