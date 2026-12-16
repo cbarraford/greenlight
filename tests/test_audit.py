@@ -1386,6 +1386,34 @@ err_file = audit.state_dir() / f"{audit.key(wt, 'e' * 40, 'rj-error')}.json"
 err_file.write_text(json.dumps({**json.loads(err_file.read_text()), "ts": 1}))
 v_retried, sc3, _ = _run_merge_rejudge("rj-error", _all_pass, sha_override="e" * 40)
 assert v_retried["ok"] and sc3, v_retried
+
+# 9. diff_matches_goal failing without evidence: re-judged once via _merge_rejudge (not double-rejudged by _scope_review)
+def _scope_fail_then_pass(state, questions, **kwargs):
+    if state.get("merge_rejudge"):
+        return {k: {"value": True, "prob": 0.94, "provider": "haiku" if kwargs.get("pinned") else "jev"} for k in questions}
+    return {k: ({"value": False, "prob": 0.15, "provider": "jev"} if k == "diff_matches_goal"
+                else {"value": True, "prob": 0.95, "provider": "jev"}) for k in questions}
+
+
+v_sc_pass, sc, guards = _run_merge_rejudge("rj-scope-pass", _scope_fail_then_pass)
+assert v_sc_pass["ok"] and v_sc_pass["rejudged"]["check"] == "diff_matches_goal" and v_sc_pass["rejudged"]["passed"], v_sc_pass
+assert not any(st.get("independent_scope_review") for st, _, _ in sc), sc
+assert sum(1 for st, _, _ in sc if st.get("merge_rejudge")) == 1 and guards[0]["check"] == "diff_matches_goal", (sc, guards)
+
+v_sc_mem, sc, guards = _run_merge_rejudge("rj-scope-member", _scope_fail_then_pass, member=True, model="claude-opus-5-5")
+assert v_sc_mem["ok"] and v_sc_mem["rejudged"]["model"] == "claude-opus-5-5", v_sc_mem
+assert not any(st.get("independent_scope_review") for st, _, _ in sc), sc
+assert any(st.get("merge_rejudge") and kw == {"model": "claude-opus-5-5", "pinned": True} for st, _, kw in sc), sc
+
+def _scope_fail_twice(state, questions, **kwargs):
+    return {k: ({"value": False, "prob": 0.15, "provider": "jev"} if k == "diff_matches_goal"
+                else {"value": True, "prob": 0.95, "provider": "jev"}) for k in questions}
+
+
+v_sc_fail, sc, guards = _run_merge_rejudge("rj-scope-fail", _scope_fail_twice)
+assert not v_sc_fail["ok"] and not v_sc_fail["rejudged"]["passed"], v_sc_fail
+assert not any(st.get("independent_scope_review") for st, _, _ in sc), sc
+assert sum(1 for st, _, _ in sc if st.get("merge_rejudge")) == 1 and guards[0]["result"] == "block", (sc, guards)
 print("merge audit rejudge ok")
 with mock.patch.object(audit, "branch_diff", return_value=None):
     code, out = cli("gate", "push", "--path", wt)

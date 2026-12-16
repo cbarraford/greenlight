@@ -532,11 +532,11 @@ def _scope_evidence(answer, context):
     return ""
 
 
-def _scope_review(state, qs, answers, threshold, full_send):
+def _scope_review(state, qs, answers, threshold, full_send, *, enabled=True):
     missing = {k: q for k, q in qs.items() if q.get("evidence") and 1 - p_true(answers[k]) >= threshold
                and not low(answers[k].get("provider")) and not _scope_evidence(answers[k], q["context"])}
-    # A Full send push has its own independent judge, including for objections missing a location.
-    if missing and not full_send:
+    # A Full send push and merge_audit have their own independent re-judge.
+    if missing and enabled and not full_send:
         second = ask({**state, "independent_scope_review": True}, missing)
         for k, answer in second.items():
             if not low(answer.get("provider")) and max(p_true(answer), 1 - p_true(answer)) >= threshold:
@@ -592,7 +592,7 @@ def _contract_questions(checks, *, goal="", diff="", safe_old_diff=None, replies
     return qs, ev
 
 
-def contracts(state, checks, *, goal="", diff="", replies=(), outbound="", full_send=False):
+def contracts(state, checks, *, goal="", diff="", replies=(), outbound="", full_send=False, scope_review=True):
     """Ask the named checks in parallel. -> {ok, failed: [{check, contract, question, p_broken, provider, evidence}], checks}.
     replies: [{thread, body}] for thread_truly_addressed (one question each). outbound: the text SafeToPublish reads besides
     the diff's added lines."""
@@ -602,7 +602,7 @@ def contracts(state, checks, *, goal="", diff="", replies=(), outbound="", full_
     t = cfg()["threshold"]
     qs, ev = _contract_questions(checks, goal=goal, diff=diff, safe_old_diff=safe_old_diff, replies=replies, outbound=outbound)
     ans = ask(state, qs)
-    scope = _scope_review(state, qs, ans, t, full_send)
+    scope = _scope_review(state, qs, ans, t, full_send, enabled=scope_review)
     failed = []
     for k, r in ans.items():
         check = re.split(r"[#@]", k)[0]
@@ -1820,14 +1820,15 @@ def _merge_rejudge(path, state, res, *, goal="", diff="", outbound=""):
     import fullsend  # noqa: PLC0415
     import guardrails  # noqa: PLC0415
 
-    row = row_for(path) or {"path": path}
-    model = fullsend.model() if fullsend.is_member(row) else None
-    threshold = cfg()["threshold"]
     first = [{k: f.get(k) for k in ("check", "p_broken", "provider", "evidence")} for f in res["failed"]]
+    model = None
     second: dict = {}
     passed = False
     err = None
     try:
+        row = row_for(path) or {"path": path}
+        model = fullsend.model() if fullsend.is_member(row) else None
+        threshold = cfg()["threshold"]
         all_qs, _ = _contract_questions((base,), goal=goal, diff=diff, outbound=outbound)
         failed_keys = [f["check"] for f in res["failed"]]
         if not failed_keys or any(k not in all_qs for k in failed_keys):
@@ -1893,7 +1894,7 @@ def merge_audit(path, *, sha, target=None, goal="", project=None, iid=None, forg
         merge_goal = goal + baseline_note(path, target, sha)
         outbound = "\n".join((messages, history)) if scoped else ""
         state = {"cwd": path, "action": "merge", "sha": sha, **({"retry": time.time_ns()} if refresh else {})}
-        res = contracts(state, MERGE_CHECKS, goal=merge_goal, diff=diff, outbound=outbound)
+        res = contracts(state, MERGE_CHECKS, goal=merge_goal, diff=diff, outbound=outbound, scope_review=False)
         res = _merge_rejudge(path, state, res, goal=merge_goal, diff=diff, outbound=outbound)
         if refs:
             res["target_oid"] = refs[2]
