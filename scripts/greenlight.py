@@ -5074,6 +5074,7 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
         q = {f: reuse[f] for f in ("options", "shown", "acts")} | {"text": f"{text}\nOptions: {' | '.join(reuse['shown'])}", "raw": text, "auto": None}
         if reuse.get("loop_breaker"):
             q["loop_breaker"] = True
+            q["loop_snapshot"] = reuse.get("loop_snapshot", {})
     elif not verbatim and not proactive and not (key or "").startswith("@undo:") and _full_send_of([*([key] if key and not key.startswith("@") else []), *ws]):
         try:  # before the lock: a model writes it
             q = _mod("asks").compose(text, key, ws, kind, ask, auto_ok, never_auto=never_auto)
@@ -5083,6 +5084,8 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
         q = q | {"auto": None}
     with (STATE / "ping.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if reuse and reuse.get("loop_breaker") and not _mod("asks").attempts_current(reuse.get("loop_snapshot", {})):
+            return None  # a failed action must not replace a newer diagnostic with its old choices
         return _ping(text, key, ws, kind, proactive, ask, q, reuse=bool(reuse), never_auto=never_auto or verbatim)
 
 
@@ -5150,7 +5153,7 @@ def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta):
           | delivery_meta)
     conf = q.get("confidence")  # the writer's; none on a repeat of an earlier record's answers
     extra = {f: q[f] for f in ("options", "shown", "acts", "raw")} | ({"loop_breaker": True} if q.get("loop") or q.get("loop_breaker") else {})
-    if q.get("loop"):
+    if "loop_snapshot" in q:
         extra["loop_snapshot"] = q["loop_snapshot"]
     rid = decisions_mod.asked(q["text"], "ping", key, decision_ws, kind, extra=extra
                               | ({"confidence": conf, "sure": q.get("sure")} if conf is not None else {}))  # sure None too: this asking's own

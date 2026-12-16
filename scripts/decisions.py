@@ -205,6 +205,12 @@ def _reuse_loop(recs, rec, key):
     return rec["id"]
 
 
+def _new_attempt(old, new):
+    before, after = old.get("loop_snapshot"), new.get("loop_snapshot")
+    return (before and after and old.get("worktree_id") and old["worktree_id"] == new.get("worktree_id")
+            and before.get("attempts") != after.get("attempts"))
+
+
 def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None, infer_ws=True, extra=None):
     """Greenlight asked something. Returns the record's id. A newer ping on the same key supersedes the open one;
     chat questions remain independently answerable. The same open ping asked again isn't recorded twice.
@@ -226,7 +232,7 @@ def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None
                 else:
                     r.pop("proposal", None)
                 return r["id"]
-            if via == "ping" and ((key and _owns_key(r, key)) or (key is None and r["key"] is None and r["question"] == rec["question"])):
+            if via == "ping" and (_new_attempt(r, rec) or (key and _owns_key(r, key)) or (key is None and r["key"] is None and r["question"] == rec["question"])):
                 r["closed"] = "superseded"
         # Inbox replies quote the question alone. Leave the original quote bound to its record.
         if rec.get("loop_breaker") and any(r["question"] == rec["question"] for r in recs):

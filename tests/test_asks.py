@@ -1664,3 +1664,71 @@ def test_withdraw_after_loop_delivery_recovered_under_alias(member, gl_home, mon
     assert decisions.deliver(_msg(decisions.load()[-1], "Park it"))["did"] == "stale"
     assert "@stuck:footer:b" not in greenlight.pinged()
     assert any(e.get("resolve") == "@stuck:footer:b" for e in greenlight.outbox_events()[before:])
+
+
+@pytest.mark.parametrize("when", ["open", "queued", "before_ping", "live"])
+@pytest.mark.parametrize("choice", ["Park it", "Try another harness or model"])
+@pytest.mark.usefixtures("signed_in_agents")
+def test_loop_dispatch_invalidates_old_actions_across_keys(member, gl_home, monkeypatch, when, choice):
+    r, _ = member
+    card = _tripped_loop(r, gl_home)
+
+    def ping(key):
+        greenlight.ping_cli(["--kind", "agent-stuck", "--ws", r["id"], "--key", "@stuck:footer:" + key,
+                             "Stuck?\nOptions: dispatch again | leave it"])
+
+    ping("A")
+    old, = decisions.load()
+    reply = _msg(old, choice)
+    if when != "open":
+        assert decisions.deliver(reply)["did"] == "tick"
+
+    def advance():
+        dispatches = card["dispatches"]
+        dispatches.insert(0, dispatches[0] | {"agent": "codex", "ts": int(time.time())})
+        if when != "open":
+            dispatches.pop()  # same count, different attempt
+        ws_state.save(card)
+
+    def live_agents():
+        if when == "live":
+            advance()
+        return {r["id"]: ({"worktreeId": r["id"], "branch": r["branch"], "comment": r["goal"]}, None)}
+
+    if when != "live":
+        advance()
+    if when in ("open", "queued"):
+        ping("E")
+    monkeypatch.setattr(dash, "live_agents", live_agents)
+    monkeypatch.setattr(greenlight, "orca", lambda *a: pytest.fail("acted on an earlier dispatch"))
+    if when == "open":
+        assert decisions.deliver(reply)["did"] == "stale"
+    assert asks.run_answers([r]) == []
+    if when != "open":
+        assert decisions.load()[0]["did"] == "stale"
+    if when in ("open", "queued"):
+        assert [d["key"] for d in decisions.load() if decisions.is_open(d)] == ["@stuck:footer:E"]
+
+
+@pytest.mark.usefixtures("signed_in_agents")
+@pytest.mark.parametrize("changed", [False, True])
+def test_failed_loop_action_keeps_dispatch_history_on_retry(member, gl_home, monkeypatch, changed):
+    r, _ = member
+    card = _tripped_loop(r, gl_home)
+    _ask(r, "Stuck?\nOptions: dispatch again | leave it", key="@stuck:retry", kind="agent-stuck", ask=True)
+    old, = decisions.load()
+    assert decisions.deliver(_msg(old, "Try another harness or model"))["did"] == "tick"
+
+    def busy():
+        if changed:
+            card["dispatches"][0]["agent"] = "codex"
+            ws_state.save(card)
+            _ask(r, "Stuck?\nOptions: dispatch again | leave it", key="@stuck:new", kind="agent-stuck", ask=True)
+        return {r["id"]: ({"worktreeId": r["id"]}, {"state": "working"})}
+
+    monkeypatch.setattr(dash, "live_agents", busy)
+    assert "failed" in asks.run_answers([r])[0]
+    first, retry = decisions.load()
+    assert first["did"] == "failed" and decisions.is_open(retry)
+    assert retry["key"] == ("@stuck:new" if changed else old["key"])
+    assert (retry["loop_snapshot"] != old["loop_snapshot"]) == changed

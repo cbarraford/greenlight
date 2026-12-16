@@ -328,6 +328,20 @@ def _loop_tried(card):
     return failed, tried
 
 
+def _attempts(card):
+    """Dispatch identity survives scan activity, progress updates and changing pipeline links."""
+    return [[d.get(k) for k in ("ts", "step", "sig", "agent", "source", "subscription", "pending")]
+            for d in card.get("dispatches") or [] if isinstance(d, dict)]
+
+
+def attempts_current(snapshot):
+    import ws_state  # noqa: PLC0415
+    if not snapshot.get("card"):
+        return False
+    card = ws_state.load(snapshot["card"])
+    return (not card.get("id") or card["id"] == snapshot.get("worktree_id")) and _attempts(card) == snapshot.get("attempts")
+
+
 def diagnostic_ask(row=None, card=None, raw="", *, loop=None, ws=()):
     """Diagnostic ask that replaces auto-dispatch when a workspace + step keeps re-sticking."""
     import autonomy  # noqa: PLC0415
@@ -381,7 +395,7 @@ def diagnostic_ask(row=None, card=None, raw="", *, loop=None, ws=()):
     shown = [a["label"] for a in answers]
     return {"text": body + f"\nOptions: {' | '.join(shown)}", "options": shown, "shown": shown, "acts": answers,
             # run_fresh reads the current action at launch. Pipeline links can change between retries.
-            "loop_snapshot": loop | {"failed": failed, "avoid_agent": prev},
+            "loop_snapshot": loop | {"attempts": _attempts(card), "failed": failed, "avoid_agent": prev},
             "raw": raw, "auto": None, "written": False, "loop": loop, "defer": not any_ready}
 
 
@@ -509,25 +523,28 @@ def _still_current(row):
         raise StaleAnswer("its goal changed since you were asked")
     if ((cur.get("next") or {}).get("step"), (cur.get("mr") or {}).get("sha")) != ((row.get("next") or {}).get("step"), (row.get("mr") or {}).get("sha")):
         raise StaleAnswer("its PR or step changed since you were asked")
+    if "_loop_snapshot" in row and not attempts_current(row["_loop_snapshot"]):
+        raise StaleAnswer("another attempt changed the workspace since you were asked")
     return cur
 
 
-def _do(row, act, by):
+def _do(row, act, by, snapshot=None):
     """Carry one answer out; raises with the reason it couldn't."""
     import dash  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
     mr = row.get("mr") or {}
+    expected = row if snapshot is None else row | {"_loop_snapshot": snapshot}
     if act["id"] == "park":
-        _still_current(row)
-        res = dash.park(row["name"], True, worktree_id=row.get("id"), expected=row)
+        _still_current(expected)
+        res = dash.park(row["name"], True, worktree_id=row.get("id"), expected=expected)
         if res.get("error"):
             raise RuntimeError(res["error"])
         row["next"] = {**row["next"], "owner": "me", "action": "parked", "cmd": None}
         return
     if act["id"] == "fresh":
-        _still_current(row)
+        _still_current(expected)
         prompt = act["say"] + f"\n\nWorkspace goal: {row.get('goal') or ''}\nPR: {mr.get('web_url') or 'none yet'}"
-        res = dash.run_fresh(row["name"], prompt, row["id"], act.get("avoid_agent"), expected=row)
+        res = dash.run_fresh(row["name"], prompt, row["id"], act.get("avoid_agent"), expected=expected)
         if res.get("error"):
             raise RuntimeError(res["error"])
         row["next"] = {**row["next"], "owner": "working", "action": act["label"], "cmd": None}
@@ -569,6 +586,8 @@ def _say_back(rec, row, act, why, fresh=False):
     for the old head) are written again for where it is now, never offered as they were."""
     import greenlight  # noqa: PLC0415
     if fresh:
+        if rec.get("loop_breaker") and not attempts_current(rec.get("loop_snapshot", {})):
+            return None  # the next attempt owns its own question
         return greenlight.ping(f"{row['name']}: couldn't do “{act['label']}”: {why}. {row['next'].get('action') or ''}".strip(), rec.get("key"), [row["id"]],
                                rec.get("kind"), ask=True)
     return greenlight.ping(f"{row['name']}: couldn't do “{act['label']}”: {why}.\n\n{rec['question']}", rec.get("key"), [row["id"]], rec.get("kind"),
@@ -608,7 +627,7 @@ def run_answers(rows):
             continue
         auto = rec.get("answer_via") == "auto"
         try:
-            _do(row, act, "fullsend" if auto else "user")
+            _do(row, act, "fullsend" if auto else "user", rec.get("loop_snapshot", {}) if rec.get("loop_breaker") else None)
         except StaleAnswer as e:  # it moved after the check above: stale, as if the check had seen it
             with decisions.book() as book:
                 next(r for r in book if r["id"] == rec["id"])["did"] = "stale"
