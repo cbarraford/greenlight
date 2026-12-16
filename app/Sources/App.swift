@@ -2985,7 +2985,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if greenlight.run != nil { greenlight.now = Date() }
         greenlight.checkIn()
         greenlight.deskReady = deskInputsReady
-        greenlight.checkRound()
+        greenlight.checkRound(now: greenlight.awayClock(), calendar: greenlight.awayCalendar)
         greenlight.watchTurn()  // one held back by a running turn or the 5-minute gap
         greenlight.flushAwayHeld()
         if let p = treesProc, Date().timeIntervalSince(treesAt) > 60 { p.terminate() }  // hung (a dead link, a sleep): its exit marks the list stale, the next tick asks again

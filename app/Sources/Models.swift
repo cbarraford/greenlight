@@ -252,6 +252,7 @@ struct HeldBanner {
     let pingKind: String
     let ts: Date
     var budget = false  // a decision banner: spends the daily budget when it's finally shown, as it would have then (#644)
+    var roundMeta: [String: Any]? = nil  // a Desk round's {slot, settled}, so a replayed banner opens #dq on that round (#688)
 }
 /// An answer on its way (Core.answer): the dashboard's rows hear when it lands or fails.
 struct Answering { let q: Question; let text: String; var recorded = false }  // recorded: decisions.py already holds this answer (its record id)

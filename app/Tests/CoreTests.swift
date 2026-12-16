@@ -4328,6 +4328,28 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     check("away: awayHeldAt round-trips and legacy questions decode with none",
           round?.awayHeldAt == at(4) && old != nil && old?.text == "old?" && old?.awayHeldAt == nil)
 
+    // #688: a scheduled Desk round banner held during away hours keeps its roundMeta (slot + settled) on morning replay
+    let savedRoundTimes = c.roundTimes, savedLastSlot = c.lastRoundSlot, savedEmptySlot = c.emptySlot
+    let savedPendingRound = c.pendingRound, savedRecordedSlots = c.recordedRoundSlots, savedDeskReady = c.deskReady
+    defer {
+        c.roundTimes = savedRoundTimes; c.lastRoundSlot = savedLastSlot; c.emptySlot = savedEmptySlot
+        c.pendingRound = savedPendingRound; c.recordedRoundSlots = savedRecordedSlots; c.deskReady = savedDeskReady
+        c.deskSettledSinceLastRound = 0
+    }
+    clock = at(4, 5); c.lastBanner = nil; c.deskReady = true
+    c.roundTimes = ["04:00"]; c.lastRoundSlot = ""; c.emptySlot = ""; c.pendingRound = nil; c.recordedRoundSlots = []
+    c.deskSettledSinceLastRound = 3
+    let heldRound = c.checkRound(now: clock, calendar: cal)
+    check("away: a scheduled round at 04:05 fires with settled=3 and its banner is held during away hours",
+          heldRound?.settled == 3 && heldRound?.slot.hasSuffix(" 04:00") == true && c.lastBanner == nil)
+    clock = at(8, 5)
+    let replayedRound = c.flushAwayHeld()
+    let roundInfo = c.lastBanner?["round"] as? [String: Any]
+    check("away: at 08:05 the held round banner replays with its slot and settled count intact (#688)",
+          replayedRound == 1 && c.lastBanner?["pingKind"] as? String == "round"
+          && roundInfo?["slot"] as? String == heldRound?.slot
+          && (roundInfo?["settled"] as? NSNumber)?.intValue == 3)
+
     // Turned off: a ping at 04:00 banners as before
     c.awayHoursEnabled = false; clock = at(4); c.lastBanner = nil
     c.ping(#"{"text": "ws-e: off?\nOptions: ok | no", "key": "ws-e", "ping_kind": "goal"}"#)

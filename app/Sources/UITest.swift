@@ -797,6 +797,22 @@ final class UITestServer {
                 guard let info = req["info"] as? [String: Any] else { return done(["ok": false, "error": "missing info"]) }
                 app.bannerClicked(info)
                 done(["ok": true])
+            case "deskRound":  // [--times ["04:00"]] [--settled N] [--reset true]: configure scheduled round state for --uitest
+                if req["reset"] as? Bool == true {
+                    app.greenlight.roundTimes = []
+                    app.greenlight.deskSettledSinceLastRound = 0
+                    app.greenlight.lastRoundSlot = ""
+                    app.greenlight.emptySlot = ""
+                    app.greenlight.pendingRound = nil
+                    app.greenlight.recordedRoundSlots = []
+                } else {
+                    if let times = req["times"] as? [String] { app.greenlight.roundTimes = times }
+                    if let settled = req["settled"] as? Int { app.greenlight.deskSettledSinceLastRound = settled }
+                }
+                app.tick()
+                done(["ok": true, "roundTimes": app.greenlight.roundTimes, "settled": app.greenlight.deskSettledSinceLastRound,
+                      "pendingRound": app.greenlight.pendingRound.map { ["slot": $0.slot, "n": $0.n, "settled": $0.settled] } ?? NSNull(),
+                      "lastBanner": app.greenlight.lastBanner ?? NSNull()])
             case "closePalette":
                 (app.termWindow.contentView as? WKWebView)?.callJS("window.term && term.palette", [false])
                 done(["ok": true])

@@ -2191,6 +2191,25 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
                      ".every(t => JSON.stringify(dqItems()).includes(t))", timeout=10)
         ui1.eval("dashboard", "dqClose(true)")
         print("ok  away hours: two held become one round-up at 08:00; clicking it opens the Decision Queue with them; the Desk one waits there unreplayed")
+
+        # #688: a scheduled Desk round firing during away hours holds its banner and replays it with roundMeta intact
+        ui1.action("awayClock", hour=4, minute=5, clearBanner=True)
+        rs = ui1.action("deskRound", times=["04:00"], settled=2)
+        pending = rs.get("pendingRound")
+        assert rs["ok"] and pending and pending["slot"].endswith(" 04:00") and pending["settled"] == 2 and rs["lastBanner"] is None, rs
+        st = ui1.action("awayClock", hour=8, minute=5, clearBanner=True)
+        rb = st["lastBanner"]
+        assert st["flushed"] == 1 and rb and rb.get("pingKind") == "round", st
+        assert rb.get("round") == {"slot": pending["slot"], "settled": 2}, rb
+        ui1.eval("dashboard", "ui.dq.open && dqClose(true)")
+        time.sleep(0.4)
+        assert ui1.action("bannerClick", info=rb)["ok"]
+        slot_js = json.dumps(pending["slot"])
+        ui1.wait_for("dashboard", f"ui.dq.open && ui.dq.round && ui.dq.round.slot === {slot_js} && ui.dq.round.settled === 2 "
+                     "&& (document.querySelector('#dq[data-mode=\"round\"] .dqm')?.textContent || '').includes('2 settled without you')",
+                     timeout=10)
+        ui1.eval("dashboard", "dqClose(true)")
+        print("ok  away hours: a scheduled round held overnight replays at 08:05 with roundMeta; clicking it opens #dq on that round with settled=2")
     finally:
         for k in keys:  # greenlight.py resolve: the backend's decisions and pinged.json close too, not just the app's rows
             try:
@@ -2205,6 +2224,7 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
                          timeout=20)
         except Exception as e:  # noqa: BLE001 - cleanup: never mask the failure that got us here
             print(f"warn: away-hours cleanup: {e}")
+        ui1.action("deskRound", reset=True)
         ui1.action("awayClock", reset=True, clearBanner=True)
 
 

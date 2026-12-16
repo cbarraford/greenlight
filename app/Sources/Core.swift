@@ -2586,7 +2586,7 @@ final class Core: ObservableObject {
 
     private func post(_ b: HeldBanner) {
         notify(title: b.title, body: b.body, subtitle: b.subtitle, reply: b.reply, id: b.id, questionID: b.questionID, freeform: b.freeform,
-               pane: b.pane, pingKind: b.pingKind, ts: b.ts, budget: b.budget, bypassAway: true)
+               pane: b.pane, pingKind: b.pingKind, ts: b.ts, budget: b.budget, roundMeta: b.roundMeta, bypassAway: true)
     }
 
     /// Presents what away hours held once each item is due (AwayHours.isDue): one question as the banner it would have been,
@@ -2651,7 +2651,7 @@ final class Core: ObservableObject {
         if let why = asked ?? bannerSuppression(pk, delivery: policy, away: !bypassAway) {
             if asked == nil && why == "away" {  // held for the morning (flushAwayHeld), as it would have been posted
                 holdForAway(HeldBanner(questionID: questionID, heldAt: awayClock(), title: title, body: body, subtitle: subtitle, reply: reply, id: bid,
-                                       freeform: freeform, pane: pane, pingKind: pk, ts: ts, budget: budget))
+                                       freeform: freeform, pane: pane, pingKind: pk, ts: ts, budget: budget, roundMeta: roundMeta))
             }
             logNotify(pingKind: pk, shown: false, why: why, reply: canReply)
             return
