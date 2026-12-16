@@ -274,9 +274,15 @@ def is_open(r):
     return r["answer"] is None and not r["closed"]
 
 
-def _same_ping(old, new):
+def _same_ping(old, new, *, held=None):
     if old.get("workspaces") != new.get("workspaces"):
         return False
+    if new.get("loop_snapshot") and old.get("owner") != new.get("owner"):
+        # asking_holds flips an agent row's owner to "me" while a diagnostic is held, then back when cleared.
+        if old.get("owner") == "agent" and new.get("owner") == "me" and held and _owns_key(old, held):
+            new = new | {"owner": "agent"}
+        elif old.get("owner") == "me" and new.get("owner") == "agent" and (not held or _owns_key(old, held)):
+            new = new | {"owner": "me"}
     if any(old.get(f) != new.get(f) for f in FIELDS):
         return False
     if new.get("loop_snapshot"):
@@ -289,12 +295,16 @@ def _owns_key(rec, key):
     return rec["key"] == key or key in rec.get("loop_keys", ())
 
 
-def _reuse_loop(recs, rec, key):
+def _reuse_loop(recs, rec, key, incoming=None):
+    for other in recs:
+        if other is rec or other["via"] != "ping" or not is_open(other):
+            continue
+        if (key and _owns_key(other, key)) or (incoming and _new_attempt(other, incoming)):
+            other["closed"] = "superseded"
+            other["closed_ts"] = int(time.time())
     if key and not _owns_key(rec, key):
-        for other in recs:
-            if other["via"] == "ping" and is_open(other) and _owns_key(other, key):
-                other["closed"] = "superseded"
         rec.setdefault("loop_keys", []).append(key)
+    if recs[-1] is not rec:
         # fork_record searches newest first, including closed records on the acquired key.
         recs.remove(rec)
         recs.append(rec)
@@ -304,7 +314,17 @@ def _reuse_loop(recs, rec, key):
 def _new_attempt(old, new):
     before, after = old.get("loop_snapshot"), new.get("loop_snapshot")
     return (before and after and old.get("worktree_id") and old["worktree_id"] == new.get("worktree_id")
-            and any(before.get(k) != after.get(k) for k in ("attempts", "failed")))
+            and (any(before.get(k) != after.get(k) for k in ("attempts", "failed"))
+                 or before.get("step") == after.get("step") and any(before.get(k) != after.get(k) for k in ("count", "limit"))))
+
+
+def _pending_loop(r, rec, *, held=None):
+    """A queued Park or fresh launch owns an unchanged diagnostic until the tick claims it."""
+    if not (r.get("loop_snapshot") and r.get("answered") and not r.get("did") and not r.get("closed")):
+        return False
+    import asks  # noqa: PLC0415
+    return (time.time() - r["answered"] <= asks.LATE_SECS and _same_ping(r, rec, held=held)
+            and (asks.chosen(r) or {}).get("id") in ("park", "fresh"))
 
 
 def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None, infer_ws=True, extra=None):
@@ -317,13 +337,17 @@ def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None
         rec.setdefault("asked", 1)
         rec.setdefault("last_ts", rec["ts"])
         rec.setdefault("repeat", 0)
+    held = (next(((r.get("next") or {}).get("asked") for r in rows() if r.get("id") == rec.get("worktree_id")), None)
+            if via == "ping" and rec.get("loop_snapshot") else None)
     with book() as recs:
         for r in recs:
+            if via == "ping" and rec.get("loop_snapshot") and r["via"] == via and _pending_loop(r, rec, held=held):
+                return _reuse_loop(recs, r, key, rec)
             if not is_open(r) or r["via"] != via:
                 continue
-            if via == "ping" and _same_ping(r, rec):
+            if via == "ping" and _same_ping(r, rec, held=held):
                 if rec.get("loop_snapshot"):
-                    return _reuse_loop(recs, r, key)  # keep the actions and labels the user actually saw
+                    return _reuse_loop(recs, r, key, rec)  # keep the actions and labels the user actually saw
                 r["kind"] = rec["kind"]
                 # this asking's answers and writer's confidence, which run_answers and the audit read; raw stays the first caller's,
                 # which orchestrate._open_question_matches compares (asks.write_for asks again with the written text)
@@ -460,7 +484,7 @@ def deliver(message):
         if r["answer"] is None and r["closed"]:
             return {"did": "stale", "why": str(r["closed"]).removeprefix("resolved: ")}
         tick = asks.by_tick(_pick(dict(r), answer)) and microtick.orchestrator_enabled()
-        if not tick and (why := _stale_diagnostic(r)):
+        if r["answer"] is None and not tick and (why := _stale_diagnostic(r)):
             return {"did": "stale", "why": why}
         if r["answer"] is None:  # else a retry of what's recorded: it stands, and runs once (run_answers claims it)
             settle(r, answer, via, now=tick)

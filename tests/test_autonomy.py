@@ -767,6 +767,26 @@ def test_loop_breaker_ignores_cli_undos(autonomy_env, tmp_path, monkeypatch, sig
     assert stuck(3)["auto"] == "dispatch again"
 
 
+def test_open_diagnostic_tracks_cli_undo_and_unreadable_history(autonomy_env, tmp_path, monkeypatch, signed_in_agents):
+    import asks
+
+    row = _seed_ws(autonomy_env, tmp_path, full_send=True)
+    monkeypatch.setattr(autonomy, "model_choice", lambda *a, **k: {"index": 0, "prob": 0.97, "provider": "opus"})
+    monkeypatch.setattr(asks, "_ask_model", lambda *a, **k: None)
+    sent = [greenlight.ping("loop-ws: stuck again.\nOptions: dispatch again | leave it",
+                            key=f"@stuck:loop-ws:{i}", ws=[row["id"]], kind="agent-stuck") for i in range(3)]
+    snap = decisions.load()[-1]["loop_snapshot"]
+    assert asks.attempts_current(snap)
+    with monkeypatch.context() as patch:
+        def unavailable():
+            raise OSError("unreadable")
+        patch.setattr(autonomy, "audit_log", unavailable)
+        assert not asks.attempts_current(snap)
+    assert asks.attempts_current(snap)
+    assert _cli("undo", sent[1]["id"]).returncode == 0
+    assert not asks.attempts_current(snap)
+
+
 def test_loop_breaker_propose_sequence_and_config(autonomy_env, tmp_path, monkeypatch, signed_in_agents):
     """Issue #639: stuck -> auto -> stuck -> auto -> stuck trips the loop breaker on the 3rd stuck."""
     home = autonomy_env

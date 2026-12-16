@@ -1686,7 +1686,8 @@ def died_on_quota(d, row, dispatches=None):
     import harness  # noqa: PLC0415 - harness imports greenlight, which loads before this module's callers need it
     agent = harness.canonical(d.get("agent"))
     nxt = row.get("next") or {}
-    if not (agent and isinstance(agent, str) and "out of tokens" in (nxt.get("action") or "")
+    quota = agent == nxt.get("quota_agent") if "quota_agent" in nxt else "out of tokens" in (nxt.get("action") or "")
+    if not (agent and isinstance(agent, str) and quota
             and agent == harness.canonical((row.get("agent") or {}).get("type"))):
         return False
     return dispatches is None or next((x for x in dispatches if harness.canonical(x.get("agent")) == agent), None) is d

@@ -3910,6 +3910,7 @@ def _mechanical_step(ws, state, idle):
 
 def _rate_limited_agent(nxt, ag):
     cur_type = canonical_agent(ag.get("type"))
+    nxt["quota_agent"] = cur_type  # asking_holds replaces the handoff text before saving the scan
     now = next((a for a in CONFIG["agents"] if canonical_agent(a) == cur_type), None) or (  # its config name (antigravity: agy)
         CONFIG["agents"][0] if CONFIG["agents"] else "agent")
     if nxt_agent := handoff_agent(now):

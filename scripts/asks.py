@@ -328,10 +328,12 @@ def _loop_tried(card):
     return failed, tried
 
 
-def _attempts(card):
+def _attempts(card, row):
     """Dispatch identity survives scan activity, progress updates and changing pipeline links."""
-    return [[d.get(k) for k in ("ts", "step", "sig", "agent", "source", "subscription", "pending", "quota")]
-            for d in card.get("dispatches") or [] if isinstance(d, dict)]
+    import ws_state  # noqa: PLC0415
+    dispatches = [d for d in card.get("dispatches") or [] if isinstance(d, dict)]
+    return [[d.get(k) for k in ("ts", "step", "sig", "agent", "source", "subscription", "pending")]
+            + [True if ws_state.died_on_quota(d, row, dispatches) else d.get("quota")] for d in dispatches]
 
 
 def _failure_digest(card):
@@ -339,14 +341,22 @@ def _failure_digest(card):
     return hashlib.sha256(json.dumps(card.get("failed_approaches") or []).encode()).hexdigest()
 
 
-def attempts_current(snapshot):
+def attempts_current(snapshot, row=None):
+    import autonomy  # noqa: PLC0415
+    import dash  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
     if not snapshot.get("card"):
         return False
-    card = ws_state.load(snapshot["card"])
-    return ((not card.get("id") or card["id"] == snapshot.get("worktree_id"))
-            and _attempts(card) == snapshot.get("attempts")
-            and _failure_digest(card) == snapshot.get("failed"))
+    row = row or dash._scanned_row_for(worktree_id=snapshot.get("worktree_id"))
+    try:
+        card = ws_state.load(snapshot["card"])
+        current = row and autonomy.loop_state("agent-stuck", row=row, card=card)
+    except OSError:
+        return False
+    return bool(current and all(snapshot.get(k) == current[k] for k in ("count", "limit", "card", "step", "worktree_id", "sha", "goal"))
+                and (not card.get("id") or card["id"] == snapshot.get("worktree_id"))
+                and _attempts(card, row) == snapshot.get("attempts")
+                and _failure_digest(card) == snapshot.get("failed"))
 
 
 def diagnostic_ask(row=None, card=None, raw="", *, loop=None, ws=()):
@@ -402,7 +412,7 @@ def diagnostic_ask(row=None, card=None, raw="", *, loop=None, ws=()):
     shown = [a["label"] for a in answers]
     return {"text": body + f"\nOptions: {' | '.join(shown)}", "options": shown, "shown": shown, "acts": answers,
             # run_fresh reads the current action at launch. Pipeline links can change between retries.
-            "loop_snapshot": loop | {"attempts": _attempts(card), "failed": _failure_digest(card), "avoid_agent": prev},
+            "loop_snapshot": loop | {"attempts": _attempts(card, row), "failed": _failure_digest(card), "avoid_agent": prev},
             "raw": raw, "auto": None, "written": False, "loop": loop, "defer": not any_ready}
 
 
@@ -530,7 +540,7 @@ def _still_current(row):
         raise StaleAnswer("its goal changed since you were asked")
     if ((cur.get("next") or {}).get("step"), (cur.get("mr") or {}).get("sha")) != ((row.get("next") or {}).get("step"), (row.get("mr") or {}).get("sha")):
         raise StaleAnswer("its PR or step changed since you were asked")
-    if "_loop_snapshot" in row and not attempts_current(row["_loop_snapshot"]):
+    if "_loop_snapshot" in row and not attempts_current(row["_loop_snapshot"], cur):
         raise StaleAnswer("another attempt changed the workspace since you were asked")
     return cur
 

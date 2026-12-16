@@ -1677,6 +1677,132 @@ def _loop_with_spare_dispatch(r, gl_home):
     return card
 
 
+@pytest.mark.usefixtures("signed_in_agents")
+@pytest.mark.parametrize("action", ["Park it", "Try another harness or model", "Narrow the goal"])
+@pytest.mark.parametrize("change", ["scan", "reping", "persisted", "limit", "elapsed"])
+@pytest.mark.parametrize("held", [False, True])
+def test_diagnostic_uses_live_loop_evidence(member, gl_home, monkeypatch, action, change, held):
+    import autonomy
+    import orchestrate
+
+    r, _ = member
+    r["agent"].update(type="claude", terminal="stub")
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    monkeypatch.setattr(greenlight, "handoff_agent", lambda agent: "codex")
+    card = _tripped_loop(r, gl_home) if change == "scan" else _loop_with_spare_dispatch(r, gl_home)
+    if change == "elapsed":
+        for d in card["dispatches"][-2:]:
+            d["ts"] = int(time.time()) - autonomy.LOOP_WINDOW + 10
+        ws_state.save(card)
+
+    def ping(key):
+        _ask(r, "Stuck?\nOptions: dispatch again | leave it", key="@stuck:" + key, kind="agent-stuck")
+
+    def quota_scan():
+        greenlight._rate_limited_agent(r["next"], r["agent"])
+        (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+
+    if change == "persisted":
+        quota_scan()
+    ping("A")
+    old, = decisions.load()
+    msg = _msg(old, action)
+    queued = action != "Narrow the goal"
+    if queued:
+        assert decisions.deliver(msg)["did"] == "tick"
+    if change == "persisted":
+        _change_evidence(card, "quota")
+    elif change == "limit":
+        autonomy.save_settings({"loop_limit": 3})
+    elif change == "elapsed":
+        later = time.time() + 20
+        monkeypatch.setattr(time, "time", lambda: later)
+    else:
+        quota_scan()
+    if held:
+        card["forks"][orchestrate.sig(r)] = {"done": True, "choice": orchestrate.FORK[-1], "provider": "rule",
+                                             "ping_key": old["key"], "ts": old["ts"]}
+        ws_state.save(card)
+        greenlight.asking_holds([r])
+        assert r["next"]["owner"] == "me" and r["next"]["asked"] == old["key"]
+        (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    if change != "scan":
+        ping("B")
+    if queued:
+        live = {"worktreeId": r["id"], "branch": r["branch"], "comment": r["goal"]}
+        monkeypatch.setattr(dash, "live_agents", lambda: {r["id"]: (live, None)})
+        writes = []
+        monkeypatch.setattr(greenlight, "orca", lambda *args: writes.append("Park it") or {"ok": True})
+        monkeypatch.setattr(dash, "run_fresh", lambda *args, **kw: writes.append("Try another harness or model") or {"ok": True})
+        monkeypatch.setattr(dash, "poke_streams", lambda: None)
+        asks.run_answers([r])
+        asks.run_answers([r])
+        assert writes == ([action] if change == "persisted" else [])
+        if change == "persisted":
+            assert len(decisions.load()) == len(greenlight.outbox_events()) == 1
+    elif change == "persisted":
+        assert len(decisions.load()) == 1 and decisions.deliver(msg)["did"] == "chief"
+    else:
+        assert decisions.deliver(msg)["did"] == "stale" and decisions.heard(msg) is None
+    if change not in ("scan", "persisted"):
+        assert [rec["key"] for rec in decisions.load() if decisions.is_open(rec)] == ["@stuck:B"]
+        assert autonomy.loop_state("agent-stuck", row=r)["count"] == (3 if change == "limit" else 2)
+
+
+@pytest.mark.usefixtures("signed_in_agents")
+def test_diagnostic_chief_retry_is_idempotent(member, gl_home):
+    r, _ = member
+    _loop_with_spare_dispatch(r, gl_home)
+    _ask(r, "Stuck?\nOptions: dispatch again | leave it", key="@stuck:chief-retry", kind="agent-stuck")
+    rec, = decisions.load()
+    msg = _msg(rec, "Narrow the goal")
+    assert decisions.deliver(msg)["did"] == "chief"
+    assert decisions.deliver(msg)["did"] == "chief"
+
+
+@pytest.mark.usefixtures("signed_in_agents")
+def test_diagnostic_unhold_and_pending_revert_supersede(member, gl_home):
+    import autonomy
+
+    r, _ = member
+    _loop_with_spare_dispatch(r, gl_home)
+
+    # A diagnostic saved while held (owner="me") reuses cleanly once the hold clears (owner="agent").
+    r["next"]["owner"] = "me"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    _ask(r, "Stuck?\nOptions: dispatch again | leave it", key="@stuck:held-open", kind="agent-stuck")
+    r["next"]["owner"] = "agent"
+    r["next"].pop("asked", None)
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    _ask(r, "Stuck?\nOptions: dispatch again | leave it", key="@stuck:unheld-retry", kind="agent-stuck")
+    assert [d["key"] for d in decisions.load() if decisions.is_open(d)] == ["@stuck:held-open"]
+
+    # Reusing a pending queued Park after a temporary limit change supersedes the newer open diagnostic
+    # and keeps the pending record newest-first even when reverting on the same key.
+    pending = next(d for d in decisions.load() if d["key"] == "@stuck:held-open")
+    assert decisions.deliver(_msg(pending, "Park it"))["did"] == "tick"
+    autonomy.save_settings({"loop_limit": 3})
+    _ask(r, "Stuck?\nOptions: dispatch again | leave it", key="@stuck:shifted", kind="agent-stuck")
+    assert [d["key"] for d in decisions.load() if decisions.is_open(d)] == ["@stuck:shifted"]
+    autonomy.save_settings({"loop_limit": 2})
+    _ask(r, "Stuck?\nOptions: dispatch again | leave it", key="@stuck:reverted", kind="agent-stuck")
+    assert [d["key"] for d in decisions.load() if decisions.is_open(d)] == []
+    assert any(d["key"] == "@stuck:shifted" and d["closed"] == "superseded" for d in decisions.load())
+    # Same-key shift + revert directly via decisions.asked must move pending back to newest-first,
+    # even when the newer same-key record was already closed before the revert.
+    shifted_snap = pending["loop_snapshot"] | {"limit": 3}
+    newer_id = decisions.asked("Stuck?\nOptions: Park it | Narrow the goal", key="@stuck:held-open", ws=[r["id"]], kind="agent-stuck",
+                               extra={"loop_snapshot": shifted_snap})
+    with decisions.book() as recs:
+        next(d for d in recs if d["id"] == newer_id)["closed"] = "dismissed"
+    reused = decisions.asked("Stuck?\nOptions: Park it | Narrow the goal", key="@stuck:held-open", ws=[r["id"]], kind="agent-stuck",
+                             extra={"loop_snapshot": pending["loop_snapshot"]})
+    assert reused == pending["id"]
+    import orchestrate
+    assert decisions.load()[-1]["id"] == pending["id"]
+    assert orchestrate.fork_record({"ping_key": "@stuck:held-open"}, decisions.load())["id"] == pending["id"]
+
+
 def _change_evidence(card, change):
     if change == "failed":
         card["failed_approaches"] = ["Retrying the job failed"]
