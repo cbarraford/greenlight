@@ -1849,7 +1849,7 @@ def fork_record(v, records):
     keys = {v.get("ping_key")} if v.get("ping_key") else set()
     if v.get("auto_id"):
         keys.add(f"@undo:{v['auto_id']}")
-    return next((d for d in reversed(records) if isinstance(d, dict) and d.get("key") in keys), None)
+    return next((d for d in reversed(records) if isinstance(d, dict) and (d.get("key") in keys or keys.intersection(d.get("loop_keys", ())))), None)
 
 
 def fork_answer(v, records):

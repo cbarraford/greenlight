@@ -1162,6 +1162,8 @@ def test_loop_found_under_the_ping_lock_drops_a_composed_auto_answer(member, gl_
     sent = _ask(r, push, key="@stuck:footer:publish@race", kind="agent-stuck", ask=True, auto_ok=True)
     rec = decisions.load()[-1]
     assert sent.get("asked") and "auto" not in sent and decisions.is_open(rec) and not rec.get("loop_breaker")
+    sent = _ask(r, push, key="@publish", kind="agent-stuck")
+    assert sent.get("asked") and decisions.is_open(decisions.load()[-1]) and greenlight.outbox_events()[-1]["text"] == push
     # no kind given: the one inferred from the @agent-stuck key is the one checked
     sent = _ask(r, push, key="@agent-stuck:footer:publish@race2", kind=None, ask=True, auto_ok=True)
     assert sent.get("asked") and "auto" not in sent
@@ -1479,3 +1481,56 @@ def test_loop_new_attempt_supersedes_open_fork(member, gl_home, change):
     ws_state.save(card)
     assert fork()["asked"] != original
     assert decisions.load()[0]["closed"] == "superseded"
+
+
+def test_cli_loop_retries_share_one_answer(member, gl_home):
+    import autonomy
+
+    r, _ = member
+    _tripped_loop(r, gl_home)
+
+    def ping(key, text):
+        greenlight.ping_cli(["--kind", "agent-stuck", "--ws", r["id"], "--key", key, text])
+
+    keys = ["@stuck:footer:3", "@stuck:footer:4"]
+    for key in keys:
+        ping(key, "Stuck?\nOptions: dispatch again | leave it")
+    original, = decisions.load()
+    assert len(greenlight.outbox_events()) == 1
+    assert len([a for a in autonomy.audit_log() if a.get("act") == "held"]) == 1
+    for _ in range(2):
+        assert decisions.deliver(_msg(original, "Park it"))["id"] == original["id"]
+    for key in keys:
+        assert orchestrate.fork_answer({"ping_key": key}, ws_state.decision_records())["id"] == original["id"]
+    assert len(decisions.load()) == 1
+
+
+@pytest.mark.parametrize("options", [["Push it", "Leave it"], ["Dispatch again", "Push it", "Leave it"]])
+def test_cli_loop_custom_options_stay_manual(member, gl_home, options):
+    r, say = member
+    _tripped_loop(r, gl_home)
+    text = "Publish local commits?\nOptions: " + " | ".join(options)
+    greenlight.ping_cli(["--kind", "agent-stuck", "--ws", r["id"], "--key", "@publish", text])
+    rec, = decisions.load()
+    assert decisions.is_open(rec) and rec["options"] == options
+    assert greenlight.outbox_events()[0]["text"] == text and not say["prompts"]
+
+
+@pytest.mark.parametrize("original_first", [True, False])
+def test_loop_retry_takes_over_an_existing_key(member, gl_home, original_first):
+    r, _ = member
+    _tripped_loop(r, gl_home)
+
+    def fork(key, why):
+        return _ask(r, f"{why}?\nOptions: dispatch again | leave it", key=key, kind="agent-stuck", ask=True)["asked"]
+
+    if original_first:
+        original = fork("@one", "Stuck")
+    other = fork("@two", "Different situation")
+    if not original_first:
+        original = fork("@one", "Stuck")
+    assert fork("@two", "Stuck") == original
+    records = decisions.load()
+    assert next(d for d in records if d["id"] == other)["closed"] == "superseded"
+    for key in ("@one", "@two"):
+        assert orchestrate.fork_record({"ping_key": key}, records)["id"] == original

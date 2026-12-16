@@ -507,9 +507,9 @@ def _restucks(card, step, cutoff, row, reset_ts, times):
 
 
 def loop_applies(text, ask=False):
-    """Whether the loop breaker may stand in for this agent-stuck question: the stuck fork's own (not `ask`, or a human-only
-    "dispatch again | leave it"), never a question with answers of its own (Push it, commit or revert, pick a verifier)."""
-    return not ask or any(norm(o) == "dispatch again" for o in decisions.split_options(text or "")[1])
+    """Replace the stuck fork or a bare stuck notification, preserving callers' own choices."""
+    options = decisions.split_options(text or "")[1]
+    return (not ask and not options) or [norm(o) for o in options] == ["dispatch again", "leave it"]
 
 
 def loop_state(kind, *, ws=(), text="", step=None, recs=None, s=None, now=None, row=None, card=None):

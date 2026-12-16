@@ -400,6 +400,8 @@ def compose(text, key, ws, kind, ask, auto_ok=False, *, never_auto=False):
     looped = not never_auto and slug == "agent-stuck" and autonomy.loop_state(slug, ws=ws, text=raw, row=row, card=card)
     if looped and autonomy.loop_applies(text, ask):
         return diagnostic_ask(row, card, text, loop=looped)
+    if looped and not ask:
+        return None  # send custom CLI options verbatim, without a model rewrite
     f = facts(row, card, raw)
     acts = allowed(row, native)
     written = _ask_model(f, acts, key, raw, (row.get("mr") or {}).get("sha"))

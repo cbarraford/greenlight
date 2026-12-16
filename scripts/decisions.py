@@ -179,14 +179,30 @@ def is_open(r):
 
 
 def _same_ping(old, new):
-    if old["key"] != new["key"] or old.get("workspaces") != new.get("workspaces"):
+    if old.get("workspaces") != new.get("workspaces"):
         return False
     if any(old.get(f) != new.get(f) for f in FIELDS):
         return False
     if new.get("loop_snapshot"):
         # Activity and available providers change the rendering of an outstanding diagnostic.
         return all(old.get(f) == new.get(f) for f in ("kind", "raw", "loop_snapshot"))
-    return old["question"] == new["question"] and old["options"] == new["options"]
+    return old["key"] == new["key"] and old["question"] == new["question"] and old["options"] == new["options"]
+
+
+def _owns_key(rec, key):
+    return rec["key"] == key or key in rec.get("loop_keys", ())
+
+
+def _reuse_loop(recs, rec, key):
+    if key and not _owns_key(rec, key):
+        for other in recs:
+            if other["via"] == "ping" and is_open(other) and _owns_key(other, key):
+                other["closed"] = "superseded"
+        rec.setdefault("loop_keys", []).append(key)
+        # fork_record searches newest first, including closed records on the acquired key.
+        recs.remove(rec)
+        recs.append(rec)
+    return rec["id"]
 
 
 def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None, infer_ws=True, extra=None):
@@ -200,7 +216,7 @@ def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None
                 continue
             if via == "ping" and _same_ping(r, rec):
                 if rec.get("loop_snapshot"):
-                    return r["id"]  # keep the actions and labels the user actually saw
+                    return _reuse_loop(recs, r, key)  # keep the actions and labels the user actually saw
                 r["kind"] = rec["kind"]
                 # this asking's answers and writer's confidence, which run_answers and the audit read; raw stays the first caller's,
                 # which orchestrate._open_question_matches compares (asks.write_for asks again with the written text)
@@ -210,7 +226,7 @@ def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None
                 else:
                     r.pop("proposal", None)
                 return r["id"]
-            if via == "ping" and ((key and r["key"] == key) or (key is None and r["key"] is None and r["question"] == rec["question"])):
+            if via == "ping" and ((key and _owns_key(r, key)) or (key is None and r["key"] is None and r["question"] == rec["question"])):
                 r["closed"] = "superseded"
         recs.append(rec)
     return rec["id"]

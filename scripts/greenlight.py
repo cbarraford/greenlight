@@ -5293,7 +5293,10 @@ def _drop_looped_auto(q, slug, decision_ws, text, autonomy_mod):
 def _checked_loop(prop, q, *args):
     """Keep the original question manual when history is unavailable."""
     try:
-        return _loop_for_ping(prop, *args), prop, q
+        loop = _loop_for_ping(prop, *args)
+        if not loop and (prop or {}).get("loop"):
+            return None, None, None  # custom options, even if composed before the loop started
+        return loop, prop, q
     except OSError:
         return None, None, None
 
