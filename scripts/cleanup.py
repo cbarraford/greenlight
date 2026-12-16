@@ -452,9 +452,10 @@ def in_use(wt, busy, merged_ms=None):
     """A terminal of the workspace printed in the last ACTIVE_MINUTES. An agent pane whose TUI redraws or emits
     keepalives while idle at its prompt (e.g. agy re-arming bracketed paste every ~2s, or Claude's leftover row) isn't
     activity when every agent there is transcript-tracked (TRANSCRIPTS) and no non-agent shell printed (wt's shell_busy):
-    - Recent transcript write (within ACTIVE_MINUTES): mid-turn -> in use.
-    - After a merge (merged_ms): idle prompts can be misread as working (#311), so only a turn written after the merge
-      while working counts.
+    - After a merge (merged_ms): if every agent is `done` and its last turn predates `merged_ms`, it's clear
+      immediately (no 30m hold). Otherwise, a recent transcript write (within ACTIVE_MINUTES) counts as mid-turn,
+      and past ACTIVE_MINUTES only a turn written after the merge while working counts (idle prompts can be misread
+      as working, #311).
     - Otherwise (closed MR, approved review checkout, no-MR merged branch): any non-done agent (working/waiting) still
       counts as in use; only idle `done` agents whose last transcript write predates ACTIVE_MINUTES are clear.
     The terminal rule stands when no agent is present, shell_busy is set, any agent isn't in TRANSCRIPTS, or no

@@ -5299,10 +5299,15 @@ def test_prune_drops_hand_parked_member_and_park_on_leaves_fullsend(gl_home, tmp
     assert fullsend.prune([{"path": str(wt), "id": "wt-p", "branch": "b-p", "goal": "Fix it (parked)"}]) == [str(wt)]
     assert fullsend.member(str(wt)) is None
 
-    fullsend.set_member(str(wt), "ws-parked", "ws-parked", True, wid="wt-p", branch="b-p")
+    fullsend.set_member(str(wt), "ws-parked", "ws-parked", True, prev_steward=False, wid="wt-p", branch="b-p")
+    card = ws_state.load("ws-parked")
+    card["id"] = "wt-p"
+    card["steward"] = True
+    ws_state.save(card)
     w = {"worktreeId": "wt-p", "displayName": "ws-parked", "path": str(wt), "comment": "Fix it", "branch": "b-p"}
     monkeypatch.setattr(dash, "live_agents", lambda: {str(wt): (w, None)})
     monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: {})
     res = dash.park("ws-parked", True)
     assert res["ok"] is True and "(parked)" in res["goal"]
     assert fullsend.member(str(wt)) is None
+    assert not ws_state.load("ws-parked").get("steward")

@@ -1054,6 +1054,31 @@ def test_orphan_waiting_or_rate_limited_is_reaped_and_empty_ansi_frames_ignored(
     )
     assert row["verdict"] == "candidate" and row["category"] == "orphan"
 
+    # Non-stale orphaned pane (< idle_minutes) stuck on waiting OSC is still kept
+    fresh_orphan = _pane("mc-44444445", "%5", "/repo/.git/wt/trash/repo.new-123 (deleted)", at=now_s - 1, pid=400, created=now_s - 7200)
+    _write_log(log_dir, "mc-44444445", int(now_ms - 60 * 60_000), keepalive_ts=int(now_ms - 1000))
+    row_fresh = sr.evaluate_pane(
+        fresh_orphan, owner=None, kind="agy", superseded=False, cfg=sr.opts({}),
+        osc_states={"mc-44444445": {"status": {"state": "waiting", "app": "agy"}}}, procs=procs, listeners=set(),
+        last_rows={}, open_pings={}, now_ms=now_ms, log_dir=log_dir,
+    )
+    assert row_fresh["verdict"] == "keep" and row_fresh["reason"] == "waiting on question"
+
+    # _toctou_recheck honors custom cfg["idle_minutes"] for a stale waiting orphan
+    custom_cfg = {**sr.opts({}), "idle_minutes": 30.0}
+    row_custom = sr.evaluate_pane(
+        fresh_orphan, owner=None, kind="agy", superseded=False, cfg=custom_cfg,
+        osc_states={"mc-44444445": {"status": {"state": "waiting", "app": "agy"}}}, procs=procs, listeners=set(),
+        last_rows={}, open_pings={}, now_ms=now_ms, log_dir=log_dir,
+    )
+    assert row_custom["verdict"] == "candidate"
+    monkeypatch.setattr(sr, "list_panes", lambda: [fresh_orphan])
+    monkeypatch.setattr(sr, "_read_procs_safe", lambda: procs)
+    monkeypatch.setattr(sr, "listening_pids", set)
+    monkeypatch.setattr(sr.osc, "load_all_states", lambda _h: {"mc-44444445": {"status": {"state": "waiting", "app": "agy"}}})
+    monkeypatch.setattr(sr, "_verify_live_tmux_pane", lambda _r: None)
+    assert sr._toctou_recheck(row_custom, log_dir=log_dir, scan_now_ms=now_ms, cfg=custom_cfg) is None
+
     # An orphan actively working (OSC working or spinner) is still protected
     row_working = sr.evaluate_pane(
         orphan_pane, owner=None, kind="agy", superseded=False, cfg=sr.opts({}),

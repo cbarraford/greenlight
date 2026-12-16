@@ -790,14 +790,14 @@ def screen_safe_to_close(
         return False, "unsent draft"
     if _screen_has_background_task(plain_lines):
         return False, "background task or spinner on screen"
+    if not kind:
+        return (True, "") if allow_shell else (False, "not an agent pane")
     if orphan_stale:
-        if kind and ade_common.screen_state(screen_lines, _ask_checked=True).get("state") == "working":
+        if ade_common.screen_state(screen_lines, _ask_checked=True).get("state") == "working":
             return False, "screen state is working"
         return True, ""
     if ade_common.prompt_ask(plain_lines):
         return False, "waiting on prompt"
-    if not kind:
-        return (True, "") if allow_shell else (False, "not an agent pane")
     nonblank = [x for x in screen_lines if x.strip()]
     if ade_basement.state(title, nonblank, kind, _ask_checked=True) != "done":
         return False, "agent state not done"
@@ -1403,7 +1403,13 @@ def _check_pane_basics(live: dict[str, Any] | None, row: dict[str, Any]) -> str 
     return None
 
 
-def _toctou_recheck(row: dict[str, Any], *, log_dir: Path | None = None, scan_now_ms: float | None = None) -> str | None:
+def _toctou_recheck(
+    row: dict[str, Any],
+    *,
+    log_dir: Path | None = None,
+    scan_now_ms: float | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> str | None:
     """Run slow safety rechecks, then a final fast `tmux display-message` check immediately before kill-session."""
     live_panes = list_panes()
     live = next((p for p in live_panes if p["session"] == row["session"]), None)
@@ -1426,7 +1432,8 @@ def _toctou_recheck(row: dict[str, Any], *, log_dir: Path | None = None, scan_no
         return adv
 
     orphan = row.get("category") == "orphan"
-    stale_mins = float(opts().get("idle_minutes") or DEFAULT_THRESHOLDS["idle_minutes"])
+    conf = opts() if cfg is None else cfg
+    stale_mins = float(conf.get("idle_minutes") or DEFAULT_THRESHOLDS["idle_minutes"])
     orphan_stale = orphan and (row.get("idle_mins") or 0) >= stale_mins
     osc_st, _, _ = ade_basement._osc_status_for(
         live["session"], osc_states, cmd="" if row["harness"] else live.get("cmd", ""), detected_agent=row["harness"]
@@ -1500,7 +1507,7 @@ def apply(
                     continue
                 cands += 1
                 try:
-                    if why := _toctou_recheck(r, log_dir=log_dir, scan_now_ms=scan_now):
+                    if why := _toctou_recheck(r, log_dir=log_dir, scan_now_ms=scan_now, cfg=cfg):
                         raise RuntimeError(why)
                     ade_basement.tmux("kill-session", "-t", f"={r['session']}")
                     with contextlib.suppress(Exception):
