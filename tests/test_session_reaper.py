@@ -1079,6 +1079,17 @@ def test_orphan_waiting_or_rate_limited_is_reaped_and_empty_ansi_frames_ignored(
     monkeypatch.setattr(sr, "_verify_live_tmux_pane", lambda _r: None)
     assert sr._toctou_recheck(row_custom, log_dir=log_dir, scan_now_ms=now_ms, cfg=custom_cfg) is None
 
+    # Stale superseded pane (>= idle_minutes) stuck on a question is also a candidate (when workspace doesn't block)
+    ws = tmp_path / "ws-sup"
+    ws.mkdir()
+    sup_pane = _pane("mc-44444446", "%6", str(ws), at=now_s - 1, pid=400, created=now_s - 20_000)
+    _write_log(log_dir, "mc-44444446", int(now_ms - 300 * 60_000), keepalive_ts=int(now_ms - 1000))
+    row_sup = sr.evaluate_pane(
+        sup_pane, owner=str(ws), kind="agy", superseded=True, cfg=sr.opts({}),
+        osc_states={}, procs=procs, listeners=set(), last_rows={}, open_pings={}, now_ms=now_ms, log_dir=log_dir,
+    )
+    assert row_sup["verdict"] == "candidate" and row_sup["category"] == "superseded"
+
     # An orphan actively working (OSC working or spinner) is still protected
     row_working = sr.evaluate_pane(
         orphan_pane, owner=None, kind="agy", superseded=False, cfg=sr.opts({}),
