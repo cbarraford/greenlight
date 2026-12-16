@@ -1193,7 +1193,7 @@ def _gh_repo(project="octo/app"):
     return r
 
 
-def _gh_world(prs, timeline_pages=None, objects=None, graphql_fn=None):
+def _gh_world(prs, timeline_pages=None, objects=None):
     """Fake GitHub PR + GraphQL + git world routed through cleanup.run()."""
     world = World()
     base_run = world.run
@@ -1204,6 +1204,8 @@ def _gh_world(prs, timeline_pages=None, objects=None, graphql_fn=None):
         if cmd[0] != "gh":
             return base_run(cmd, cwd=cwd, timeout=timeout, check=check)
         world.calls.append(cmd)
+        if cmd[:3] == ["gh", "api", "user"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"login": "gh-me"}), "")
         if cmd[:3] == ["gh", "pr", "view"]:
             pr = next(p for p in prs if str(p["number"]) == cmd[3])
             return subprocess.CompletedProcess(cmd, 0, json.dumps(pr), "")
@@ -1211,11 +1213,6 @@ def _gh_world(prs, timeline_pages=None, objects=None, graphql_fn=None):
             head = cmd[cmd.index("--head") + 1]
             return subprocess.CompletedProcess(cmd, 0, json.dumps([p for p in prs if p["headRefName"] == head]), "")
         if cmd[:3] == ["gh", "api", "graphql"]:
-            if graphql_fn is not None:
-                res = graphql_fn(cmd)
-                if isinstance(res, Exception):
-                    raise res
-                return subprocess.CompletedProcess(cmd, 0, json.dumps(res), "")
             params = {}
             for i, tok in enumerate(cmd):
                 if tok in ("-f", "-F") and i + 1 < len(cmd) and "=" in cmd[i + 1]:
@@ -1299,6 +1296,20 @@ def test_github_force_push_verified_head_on_later_page(gl_home):
     assert _evaluate(world, wt, _gh_repo()) == ("candidate", "MR #610 merged")
     assert not any(c[:3] == ["gh", "api", "graphql"] for c in world.calls)
 
+    # approved-by-me review checkout of someone else's force-pushed PR is also eligible when recoverable
+    review_pr = _gh_pr(611, "OPEN", "other/fix", head_oid=final_oid)
+    review_pr["latestReviews"] = [{"author": {"login": "gh-me"}, "state": "APPROVED"}]
+    review_world = _gh_world(
+        [review_pr],
+        timeline_pages={(611, None): _tl_page([{"beforeCommit": {"oid": prev_oid}, "afterCommit": {"oid": final_oid}}])},
+        objects={prev_oid: {"__typename": "Commit", "oid": prev_oid}},
+    )
+    review_world.tree("/w/review-611", tip=prev_oid, unpushed=True)
+    assert _evaluate(review_world, {"path": "/w/review-611", "branch": "refs/heads/mr-611"}, _gh_repo()) == (
+        "candidate",
+        "MR #611 approved by me",
+    )
+
 
 def test_github_force_push_skips_unrelated_unpublished_commit(gl_home):
     prev_oid = "b7d5a670c13a2a601c9b6a1f8c4e8932b28fdefb"
@@ -1324,8 +1335,10 @@ def test_github_force_push_skips_missing_or_unavailable_timeline(gl_home):
 
     for pages in (
         {(610, None): RuntimeError("gh api graphql: 502 Bad Gateway")},
+        {(610, None): subprocess.TimeoutExpired(["gh", "api", "graphql"], 60)},
         {(610, None): {"errors": [{"message": "API rate limit exceeded"}]}},
         {(610, None): {"data": {"repository": {"pullRequest": None}}}},
+        {(610, None): {"data": {"repository": {"pullRequest": {"timelineItems": {"pageInfo": {}, "nodes": [{"beforeCommit": {"oid": prev_oid}}]}}}}}},
         {(610, None): _tl_page([{"beforeCommit": None, "afterCommit": {"oid": final_oid}}])},
         {
             (610, None): _tl_page([{"beforeCommit": {"oid": prev_oid}}], has_next=True, cursor="c1"),

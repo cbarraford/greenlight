@@ -217,7 +217,7 @@ class Repo:
             cmd += ["-f", f"{k}={v}"]
         try:
             payload = json.loads(run(cmd).stdout)
-        except (RuntimeError, ValueError, TypeError):
+        except (RuntimeError, subprocess.SubprocessError, OSError, ValueError, TypeError):
             return None
         if not isinstance(payload, dict) or payload.get("errors"):
             return None
@@ -241,9 +241,9 @@ class Repo:
                     seen.add(oid)
                     heads.append(oid)
             page_info = timeline.get("pageInfo")
-            if not isinstance(page_info, dict):
+            if not isinstance(page_info, dict) or not isinstance(page_info.get("hasNextPage"), bool):
                 return []
-            if not page_info.get("hasNextPage"):
+            if not page_info["hasNextPage"]:
                 return heads
             cursor = page_info.get("endCursor")
             if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
