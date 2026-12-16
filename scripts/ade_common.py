@@ -780,7 +780,9 @@ def _ends_in_question(rows, prompt, passive, physical):
         return False
     # Harnesses indent a continuation. The terminal itself can split a word at the right edge.
     # Native bullets and indents also introduce short questions without a question word ("Push now?").
-    prose = bool(re.search(r"\w\?$", rows[end - 1]))
+    # A glob declaration can end in a literal single-character wildcard.
+    literal = re.search(r"\b(?:glob|pattern)(?: is|:| =)\s+\S+\?$", rows[end - 1], re.I)
+    prose = not literal and bool(re.search(r"\w\?$", rows[end - 1]))
     found, width, rest = False, pane_width(rows[:end]), ""
     for i in range(end - 1, -1, -1):
         line = rows[i].strip()

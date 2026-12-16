@@ -1433,6 +1433,8 @@ def test_a_question_in_history_tool_output_or_a_draft_is_not_a_reply():
     for pane, expected in (
         (["• Should I push?", "• Tests passed.", "›"], "finished"),
         (["• Should I push?", "usage: example --help | -?", "›"], "finished"),
+        (["• The filename glob is file?", "›"], "finished"),
+        (["• Done.", "  Pattern: file?", "›"], "finished"),
         (["> Please repeat", "  Should I push?", ">"], "finished"),
         (["> Please repeat", "  Should I", "  push?", "", RULE, ">", RULE, AGY_BAR], "finished"),
         (["> Please repeat", "", "  Should I", "  push?", "", RULE, ">", RULE, AGY_BAR], "waiting_for_user"),
@@ -1473,7 +1475,8 @@ def test_claude_suggesting_a_next_step_is_not_asking_for_one(gl_home):
                   ["● Done. Next: run the tests."], ["⏺ Tests passed", "  Next: run a smoke test."],
                   [CLAUDE_IDLE[0], "  Next: run a smoke test."], ["⏺ All checks passed.", "  I recommend a smoke test."]):
         assert _native_reply("claude", [*reply, *footer], "waiting_for_user")[1]["next"]["owner"] == "agent"
-    for lead in ("Your input is required.", "You must act first.", "Your feedback first.",
+    for lead in ("Your selection first.", "Your vote first.", "Your decision first.", "Your input before proceeding.",
+                 "Your input is required.", "You must act first.", "Your feedback first.",
                  "Which version should I keep?", "Please approve the migration first.", "I need your decision.",
                  "Waiting for permission.", "The gate is blocked.", "Please choose a target.",
                  "Authorization required before publishing.", "Paused until explicit consent.", "I require a decision before continuing."):

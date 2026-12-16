@@ -3304,7 +3304,7 @@ COMPLETE_RE = re.compile(r"^(?:I )?(?:Done|Fixed|Added|Updated|Implemented|Compl
                          r"(?:The (?:fix|changes|work|task)|Everything) (?:is|are) (?:in place|done|complete|ready))\b", re.I)
 SUGGESTION_RE = re.compile(r"(?:^|[.!]\s+)(?:(?:Suggested\s+next\s+step|Next):|I\s+(?:suggest|recommend))\s+\S", re.I | re.M)
 HANDOFF_HOLD_RE = re.compile(r"\b(?:blocked|paused|waiting|awaiting|needs?|permission|approval|sign(?:s|ed)?[ -]?off|"
-                             r"you(?! can\b)|your (?:action|response|choice|turn|consent|help|feedback)|"
+                             r"you(?! can\b)|your (?:action|response|choice|turn|consent|help|feedback|selection|preference|vote|review|instructions)|"
                              r"authori[sz](?:e|ation)|consent|confirmation|require[ds]?|must be granted)\b|"
                              r"(?:^|[.!:;]\s+)(?:hold|allow|grant|accept|click|tap|paste|enter|type|press|send|provide|do(?: not|n['’]t))\b", re.I)
 
