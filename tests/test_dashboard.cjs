@@ -1984,18 +1984,6 @@ test("full send: step times and their baseline exclude holds without double coun
   });
   assert.deepEqual(timing, [240, 0, 600, 150]);
 });
-test("full send: a failed first scan offers a retry instead of reporting an empty fleet", async page => {
-  await page.evaluate(() => {
-    mc.update({ts: Date.now() / 1000, scanned: 0, pucks: [], scan_error: {ts: Date.now() / 1000, msg: "Host unreachable"}});
-    mc.paletteAction("view", "fullsend");
-  });
-  assert.match(await page.textContent(".fsempty"), /Host unreachable/);
-  assert.equal(await page.textContent("#foot .live"), "Connected");
-  await page.click(".fsempty button");
-  assert.equal((await posts(page, "rescan")).length, 1);
-  await page.evaluate(s => mc.update(s), fsSnap());
-  assert.ok(await page.isVisible("#fs-plan-c"));
-});
 // A synthetic replay of a full-send log with five things off (issue 606): back to Conflicts twice, a slow CI run, the wrong agent twice, a flapping test Mac wait
 function swimLog(now){
   const m = 60, L = [], st = (t, a, b, secs) => L.push({ts: now - t, kind: "stage", step: b.split(" ")[1].split("/")[0], summary: `${a} → ${b}`, secs});

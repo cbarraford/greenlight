@@ -586,7 +586,7 @@ main.fsmode{overflow:hidden}
 }
 .fsnone{margin:0;padding:var(--sp-3) 0;font:var(--ds-type-body);color:var(--ds-fg-muted)}
 .fsempty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--sp-2);text-align:center;padding:var(--sp-5)}
-.fsempty .ehx{color:var(--ds-fg-faint)} .fsempty .ehx[data-icon="crashed-fill"]{color:var(--ds-status-crashed-fg)}
+.fsempty .ehx{color:var(--ds-fg-faint)}
 .fsempty h2{margin:0;font:var(--ds-type-title-sm);color:var(--ds-fg-default)}
 .fsempty p{margin:0;max-width:44ch;font:var(--ds-type-body-copy);color:var(--ds-fg-muted)}
 .fsempty .btn{margin-top:var(--sp-2)}
@@ -2826,8 +2826,7 @@ function footer(){
   const hs = ui.snap ? halves(ui.snap) : [], two = hs.length > 1, old = oldest(hs, "ts");  // the stalest host: a frozen stream can't hide behind the other's Live
   const age = old && old.ts ? Math.round((Date.now() / 1000 - old.ts)) : NaN;
   const live = ui.snap && age < 45, from = two ?` from ${old.label}` : "";
-  if (live && !ui.snap.scanned && ui.snap.scan_error) kids.push(h("span", {class: "live off"}, "Connected"));
-  else kids.push(h("span", {class: "live" + (live ? "" : " off") + (!ui.snap ? CONN.failed ? " bad" : " connecting" : "")}, !ui.snap ? (CONN.failed ? "Update timed out" : "Connecting…") : live ? "Live" : isFinite(age) ? `Last update${from} ${ago(age / 3600)} ago` : "No update time"));
+  kids.push(h("span", {class: "live" + (live ? "" : " off") + (!ui.snap ? CONN.failed ? " bad" : " connecting" : "")}, !ui.snap ? (CONN.failed ? "Update timed out" : "Connecting…") : live ? "Live" : isFinite(age) ? `Last update${from} ${ago(age / 3600)} ago` : "No update time"));
   if (!ui.snap && CONN.failed) kids.push(h("span", {}, "Last attempt at " + new Date(CONN.last).toLocaleTimeString([], {hour:"numeric", minute:"2-digit"})));
   const todo = ui.snap ? ui.snap.pucks.filter(p => !p.built && p.state !== "done").length : 0, nb = ui.builds ? ui.builds.building.length : 0;
   if (todo || nb) kids.push(h("span", {title: ui.builds ? ui.builds.building.join("\n") : ""},
@@ -3706,19 +3705,15 @@ function fsPanel(all){  // the selected workspace's log, or every workspace's la
 }
 function renderFullSend(main){
   const all = fsPucks(), ps = all.filter(matches), conf = fsConf(), merged = fsMergedToday(all);
-  const failed = !all.length && !ui.snap?.scanned && ui.snap?.scan_error;
   if (ui.fsSel && !all.some(p => p.name === ui.fsSel)) { ui.fsSel = null; ui.fsCardWin = null }
   main.classList.add("fsmode");
   const head = h("div", {class: "fshead"}, h("h2", {}, "Full send"),
-    h("span", {class: "muted"}, all.length ? `${all.length} driving` + (merged ? ` · ${merged} merged today` : "") : failed ? "Not scanned yet" : "None driving"), all.length ? searchNote(ps.length) : null,
+    h("span", {class: "muted"}, all.length ? `${all.length} driving` + (merged ? ` · ${merged} merged today` : "") : "None driving"), all.length ? searchNote(ps.length) : null,
     h("button", {type: "button", id: "fs-model", class: "btn quiet sm fschip", title: "The model Chief drives full send with. Change it in Settings", onclick: () => post({cmd: "fullsend", op: "settings"})},
       icon("spark", 14), h("span", {}, String(conf.label || FS_DEFAULT.label))));
   if (!all.length) {
     ui.fsFleetTop = null; ui.fsCardWin = null;
     return main.append(h("div", {class: "fsv"}, h("div", {class: "fsmain"}, head,
-      failed ? h("div", {class: "fsempty"}, icon("crashed-fill", 20, "ehx"), h("h2", {}, "Scan failed"),
-        h("p", {}, [failed.msg, failed.fix].filter(Boolean).join(" · ")),
-        h("button", {type: "button", class: "btn primary", onclick: () => window.mc.paletteAction("rescan")}, "Retry scan")) :
       h("div", {class: "fsempty"}, icon("bolt", 20, "ehx"), h("h2", {}, "Nothing in full send"),
         h("p", {}, "Drag a workspace onto Full send, or turn it on from its page. Chief drives it to merge and asks you only when it has to."),
         h("button", {type: "button", class: "btn", onclick: () => toView("overview")}, "Go to Overview")))));
