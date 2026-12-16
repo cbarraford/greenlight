@@ -3441,12 +3441,21 @@ const fsWho = a => { const k = fsNorm(a); return Object.hasOwn(HARNESS, k) ? HAR
 function fsSpans(acts, now){  // acts oldest first → stage spans (owner changes inside a step merged), agent runs, Chief's holds and the test Mac's waits
   const stages = [], runs = [], holds = [], waits = [];
   let st = null;
+  // A capped log can begin with a hold inside the step reconstructed from the first move.
+  const first = acts.find(e => e.kind === "stage" && FS_ST.test(e.summary));
+  const prior = first && FS_ST.exec(first.summary);
+  if (prior?.[1] && num(first.secs) > 0) {
+    const t0 = num(first.ts) - num(first.secs);
+    stages.push(st = {step: prior[1], at: "", t0, t1: now, own: prior[2], ot: t0, idle: 0});
+  }
   acts.forEach((e, i) => {
     const t = num(e.ts), m = e.kind === "stage" && FS_ST.exec(String(e.summary || ""));
     if (m) {
-      if (!st && m[1] && num(e.secs) > 0) stages.push(st = {step: m[1], at: "", t0: t - num(e.secs), t1: now, own: m[2], ot: t - num(e.secs), idle: 0});  // the step it was in before the first kept move
       if (st && fsWaiting(st)) st.idle += t - st.ot;
-      if (st && st.step === m[4]) { st.own = m[5]; st.ot = t; return }  // an owner change inside one step
+      if (st && st.step === m[4]) {
+        if (st.own === "ci" && st.step === "no_conflicts") { st.sha = e.sha; st.target = e.target }
+        st.own = m[5]; st.ot = t; return;
+      }
       if (st) st.t1 = t;
       stages.push(st = {step: m[4], from: st?.step || m[1] || "", sha: e.sha, target: e.target, at: m[3] || "", t0: t, t1: now, open: true, own: m[5], ot: t, idle: 0});
       stages.forEach(s => { if (s !== st) s.open = false });
@@ -3459,7 +3468,7 @@ function fsSpans(acts, now){  // acts oldest first → stage spans (owner change
     } else if (e.kind === "full_send" && fsRep(e)) {  // "Waiting on sibling · …": held until Chief's next move
       const end = later.find(x => x.kind !== "verify"), t1 = end ? num(end.ts) : now;
       holds.push({e, t0: t, t1});
-      if (st && !fsWaiting(st) && ["Waiting on sibling", "Decision required", "CI outage"].includes(fsRep(e))) st.idle += t1 - t;
+      if (st && !fsWaiting(st) && ["Waiting on sibling", "Decision required", "CI outage"].includes(fsRep(e))) st.idle += Math.max(0, t1 - Math.max(t, st.t0));
     } else if (e.kind === "verify" && fsRep(e)) {
       const end = later[0]; waits.push({e, t0: t, t1: Math.min(end ? num(end.ts) : now, t + 600)});
     }

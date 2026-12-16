@@ -1914,12 +1914,28 @@ test("full send: a selected row shows its log, with times, models and how sure C
   await page.click("#fs-pret");
   assert.deepEqual((await posts(page, "fullsend")).map(m => [m.op, m.name]), [["off", "plan-c"]]);
 });
+test("conflict details show a pending check until live facts confirm a clean head", async page => {
+  const snap = failedSnapshot(), p = snap.pucks[0];
+  Object.assign(p, {step: "no_conflicts", steps: ["no_conflicts"], owner: "ci", state: "working"});
+  Object.assign(p.mr, {conflicts: null, pipeline: null});
+  await page.evaluate(s => mc.update(s), snap);
+  await page.hover(".cell[data-name='plan-a']");
+  await page.waitForSelector("#hcard[data-name='plan-a']");
+  assert.match(await page.textContent("#hcard"), /Checking/);
+  await page.click(".cell[data-name='plan-a']");
+  const req = (await posts(page, "page")).at(-1).req;
+  for (const conflicts of [null, false]) {
+    await page.evaluate(({req, p, conflicts}) => mc.page({name:p.name, req, facts:{history:[], puck:p, mr_live:{conflicts}}}), {req, p, conflicts});
+    assert.equal(await page.textContent(".rail .n"), conflicts === null ? "checking" : "clean");
+    assert.match(await page.textContent(".facts"), conflicts === null ? /Conflicts\s*checking/ : /Conflicts\s*none/);
+  }
+});
 test("full send: an unchanged PR and a pending conflict check aren't two rebases", async page => {
   const now = Math.floor(Date.now() / 1000), s = fsSnap(), p = s.pucks.at(-1);
   const move = (minutes, from, to, sha) => ({ts: now - minutes * 60, kind: "stage", sha, target: "main", summary: `${from} → ${to}`});
   Object.assign(p, {step: "no_conflicts", owner: "ci", steps: ["mr_open", "no_conflicts", "verified"], step_index: 1,
     agent: {state: "idle"}, mr: {iid: 7, conflicts: null}, activity: [
-      move(1, "verified/agent", "no_conflicts/ci", "b"),
+      move(1, "verified/agent", "no_conflicts/ci", "a"),
       move(2, "no_conflicts/me", "verified/agent", "b"),
       move(5, "verified/me", "no_conflicts/me", "a"),
       move(6, "no_conflicts/me", "verified/me", "a"),
@@ -1962,9 +1978,11 @@ test("full send: step times and their baseline exclude holds without double coun
     const activity = [...acts, {ts: now, kind: "stage", summary: "no_conflicts/agent → ci_green/ci"}].reverse();
     const sample = (owner, secs) => ({activity: [{ts: now, kind: "stage", secs, summary: `no_conflicts/${owner} → ci_green/ci`}]});
     const even = [sample("me", 9000), sample("ci", 9000), ...[30, 60, 120, 180, 240, 600].map(t => sample("agent", t))];
-    return [fsOff(acts, sp, {no_conflicts: 600}).length, fsUsual(Array(5).fill({activity}), now).no_conflicts, fsUsual(even, now).no_conflicts];
+    const clipped = [{ts: 7200, kind: "stage", secs: 7140, summary: "no_conflicts/agent → verified/agent"}, acts[1]];
+    const median = fsUsual(Array(5).fill({activity: clipped}), now).no_conflicts;
+    return [median, fsOff(acts, sp, {no_conflicts: 600}).length, fsUsual(Array(5).fill({activity}), now).no_conflicts, fsUsual(even, now).no_conflicts];
   });
-  assert.deepEqual(timing, [0, 600, 150]);
+  assert.deepEqual(timing, [240, 0, 600, 150]);
 });
 test("full send: a failed first scan offers a retry instead of reporting an empty fleet", async page => {
   await page.evaluate(() => {

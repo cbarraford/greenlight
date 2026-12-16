@@ -142,6 +142,14 @@ def test_github_recheck_preserves_attempts_until_conflict_confirmed(gl_home):
     dirty = row | {"next": {"step": "no_conflicts", "owner": "agent"}, "mr": row["mr"] | {"conflicts": True}}
     card, moved = ws_state.observe(dirty, recs=[])
     assert moved and dirty["_state_reset"] and not card["dispatches"]
+    ws_state.record_attempt("pr", step="no_conflicts", sig="no_conflicts@same", agent="codex", sha="same", mr_iid=5)
+    for check in (pending, pending, dirty):
+        card, moved = ws_state.observe(check, recs=[])
+        assert not moved and not check["_state_reset"] and len(card["dispatches"]) == 1
+    assert [e["summary"] for e in reversed(card["activity"]) if e["kind"] == "stage"] == [
+        "(new) → verified/agent", "verified/agent → no_conflicts/ci", "no_conflicts/ci → verified/agent",
+        "verified/agent → no_conflicts/agent", "no_conflicts/agent → no_conflicts/ci", "no_conflicts/ci → no_conflicts/agent",
+    ]
 
 
 def test_ws_state_cli_show_and_steward(gl_home, monkeypatch, capsys):
