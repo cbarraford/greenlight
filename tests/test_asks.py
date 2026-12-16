@@ -1732,3 +1732,42 @@ def test_failed_loop_action_keeps_dispatch_history_on_retry(member, gl_home, mon
     assert first["did"] == "failed" and decisions.is_open(retry)
     assert retry["key"] == ("@stuck:new" if changed else old["key"])
     assert (retry["loop_snapshot"] != old["loop_snapshot"]) == changed
+
+
+@pytest.mark.usefixtures("signed_in_agents")
+@pytest.mark.parametrize("answer", ["Narrow the goal", "Check the footer bounds"])
+@pytest.mark.parametrize("change", ["sha", "goal", "step", "branch", "attempt", "none"])
+def test_loop_chief_reply_requires_current_situation(member, gl_home, answer, change):
+    import autonomy
+
+    r, _ = member
+    card = _tripped_loop(r, gl_home)
+
+    def ping(key):
+        return _ask(r, "Stuck?\nOptions: dispatch again | leave it", key="@stuck:" + key, kind="agent-stuck")
+
+    ping("A")
+    old, = decisions.load()
+    reply = _msg(old, answer)
+    if change == "none":
+        assert decisions.deliver(reply)["did"] == "chief"
+        assert autonomy.loop_state("agent-stuck", row=r) is None
+        return
+    if change == "attempt":
+        card["dispatches"][0]["agent"] = "codex"
+        ws_state.save(card)
+    else:
+        {"step": r["next"], "sha": r["mr"]}.get(change, r)[change] = "changed"
+        (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    assert decisions.deliver(reply)["did"] == "stale"
+    assert decisions.heard(reply) is None
+    assert decisions.load()[0]["answer"] is None
+    if change == "step":
+        return
+    ping("B")
+    current = decisions.load()[-1]
+    assert current["id"] != old["id"] and decisions.is_open(current)
+    assert decisions.deliver(reply)["did"] == "stale"
+    assert autonomy.loop_state("agent-stuck", row=r)["count"] == 2
+    assert "auto" not in (ping("C") or {})
+    assert decisions.load()[-1]["id"] == current["id"] and decisions.is_open(decisions.load()[-1])

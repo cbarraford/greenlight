@@ -321,6 +321,20 @@ def _said(act):
     return f"{act['label']}: {act['does']}" if act.get("does") else f"{act['label']}: noted."
 
 
+def _stale_diagnostic(rec):
+    """Chief has no run_answers tick to validate the diagnostic before an answer resets the budget."""
+    if not rec.get("loop_breaker"):
+        return None
+    import asks  # noqa: PLC0415
+    try:
+        asks._still_current({"id": rec.get("worktree_id"), "branch": rec.get("branch"), "goal": rec.get("goal"),
+                             "next": {"step": rec.get("step")}, "mr": {"sha": rec.get("sha")},
+                             "_loop_snapshot": rec.get("loop_snapshot", {})})
+    except asks.StaleAnswer as exc:
+        return str(exc)
+    return None
+
+
 def deliver(message):
     """The app's answer to a ping, recorded before any chat turn so the dashboard hears at once what became of it:
     {"did": "tick", "said", "agent"}: the tick carries it out, due now (agent: an agent gets work from it); {"did": "chief"}: Chief
@@ -341,6 +355,8 @@ def deliver(message):
         if r["answer"] is None and r["closed"]:
             return {"did": "stale", "why": str(r["closed"]).removeprefix("resolved: ")}
         tick = asks.by_tick(_pick(dict(r), answer)) and microtick.orchestrator_enabled()
+        if not tick and (why := _stale_diagnostic(r)):
+            return {"did": "stale", "why": why}
         if r["answer"] is None:  # else a retry of what's recorded: it stands, and runs once (run_answers claims it)
             settle(r, answer, via, now=tick)
         act = asks.chosen(r)
@@ -387,6 +403,8 @@ def heard(message, chat=None):
             continue
         with book() as recs:
             if hit := _quoted(message, prefix, recs):
+                if _stale_diagnostic(hit[0]):
+                    return None
                 late = not is_open(hit[0])
                 settle(hit[0], hit[1], via)
                 if late and hit[0].get("acts"):  # closed before you answered: Chief weighs it, the tick never carries it out
