@@ -150,7 +150,7 @@ PAUSE_ON_MR_RE = re.compile(_PAUSE_HEAD + r"(?:(?!\.\s)[^;\n])*?(?:[!#]|merge_re
 # is cut out of a goal once !12 is in (without_pause). Anything between ("until QA signs off and !12 merges", "until !12
 # is reviewed, then don't merge") is another instruction, kept.
 PLAIN_PAUSE_RE = re.compile(f"({_PAUSE_HEAD})" + r"\s+(?:(?:the\s+)?(?:PR|MR|pull request|merge request)\s+)?(?:[!#]|\S*?(?:merge_requests|pull)/)(\d+)"
-                            r"\s+(?:(?:is|has|has been|gets|got|was)\s+)?(?:merge[ds]?|land(?:s|ed)?)\b(?:([ \t]+and\b)|[.!]?)(?=\s|$|[,;:])", re.I)
+                            r"""\s+(?:(?:is|has|has been|gets|got|was)\s+)?(?:merge[ds]?|land(?:s|ed)?)\b(?:([ \t]+and\b)|[.!]?)(?=\s|$|[,;:)\]}"'”’`])""", re.I)
 # The same instructions in my own words, asked of System One (decide.py). A model can only add to what the patterns
 # above find, never take a hold or a draft away; the bar is low for the safe direction (hold, stay draft), high for
 # parking (it hides the workspace) and for a date.
@@ -2664,7 +2664,10 @@ def without_pause(text, n):
         if int(m[2]) != n:
             return m[0]
         # "Pause until !12 merges and QA signs off" still says "Pause until QA signs off".
-        return m[1] if m[3] else " "
+        # An explicit next action ("and ship it") is a continuation, not another condition.
+        if m[3] and not re.match(r"\s+(?:then\s+)?(?:(?:ship|merge|push|deploy) (?:it|this)|run the tests|resume work)\b", text[m.end():], re.I):
+            return m[1]
+        return " "
 
     out = PLAIN_PAUSE_RE.sub(cut, text or "")
     return re.sub(r"[ \t]{2,}", " ", out).strip()
