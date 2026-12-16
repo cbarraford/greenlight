@@ -1484,6 +1484,7 @@ def test_a_question_in_history_tool_output_or_a_draft_is_not_a_reply():
         (["• Updated the parser:", "  Pattern: file?", "›"], "finished"),
         (["• Done.", "  Pattern: file?", "›"], "finished"),
         (["• The filename glob is", "  file?", "›"], "finished"),
+        (["• Pattern:", "", "  file?", "›"], "finished"),
         (["• pattern=file?", "›"], "finished"),
         (["• glob:file?", "›"], "finished"),
         (["• Which pattern is active?", "›"], "waiting_for_user"),
@@ -1560,6 +1561,7 @@ def test_claude_suggesting_a_next_step_is_not_asking_for_one(gl_home):
                   ["⏺ Done. Addressed your", "  review comments.", "  Next: run the tests."],
                   ["⏺ Done. Applied your preference.", "  Next: run the tests."],
                   ["⏺ Done. Used your selection.", "  Next: run the tests."],
+                  ["⏺ Fixed the build after your feedback. Next: run the tests."],
                   ["⏺ Done. Addressed your feedback.", "  Next: run the tests."],
                   ["⏺ I pushed. Next: run the tests."], ["● Checks passed. Next: run the tests."],
                   [CLAUDE_IDLE[0], "  Next: run a smoke test."], ["⏺ All checks passed.", "  I recommend a smoke test."]):
@@ -1568,6 +1570,7 @@ def test_claude_suggesting_a_next_step_is_not_asking_for_one(gl_home):
                  "I followed your instructions. Your review first.",
                  "I can proceed only after your review.", "I’ll proceed after your review.",
                  "Pending your review before proceeding.", "Pending your selection.",
+                 "I won’t proceed until your review.", "I cannot proceed without your feedback.", "Holding until your review.",
                  "Your reply first.", "Your green light first.", "Your review first.", "Your preference first.", "Your instructions first.",
                  "Your input is required.", "You must act first.", "Your feedback first.", "I need your review.", "I await your review.", "Your review before continuing.",
                  "Which version should I keep?", "Please approve the migration first.", "I need your decision.",

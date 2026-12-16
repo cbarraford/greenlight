@@ -3323,7 +3323,8 @@ SUGGESTION_RE = re.compile(r"(?:^|[.!]\s+)(?:(?:Suggested\s+next\s+step|Next):|I
 HANDOFF_HOLD_RE = re.compile(r"\b(?:blocked|paused|a?waiting|await|wait (?:for|on|until)|needs?|permission|approval|sign(?:s|ed)?[ -]?off|"
                              r"authori[sz](?:e|ation)|consent|confirmation|require[ds]?|must be granted)\b|"
                              r"(?:^|[.!:;,—–-]\s+|⚠\ufe0f?\s*|\b(?:and|but|then)\s+|"
-                             r"\b(?:after|pending|until|without)\s+(?=your\b))(?:do(?: not|n['’]t)|wait|hold|allow|grant|accept|"
+                             r"\b(?:pending|until|without|(?:only|proceed|continue|resume|(?:will|can|['’]ll)\s+[^.!?]{1,100}) after)\s+(?=your\b))"
+                             r"(?:do(?: not|n['’]t)|wait|hold|allow|grant|accept|"
                              r"click|tap|paste|enter|type|press|send|provide|"
                              r"your (?:action|response|choice|turn|consent|help|feedback|selection|preference|vote|review|instructions|reply|green light))\b", re.I)
 

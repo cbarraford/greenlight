@@ -815,6 +815,8 @@ def _ends_in_question(rows, prompt, passive):
         if not wrap or wrap[:1].isspace():
             rest = " " + rest
     # tmux drops a space at the right edge, so either reading can be the original text.
+    # A literal's label can sit above a blank line, while question words start a new paragraph.
+    declarations = [" ".join(s.split()) for s in (rest, spaced)]
     forms = [s.rsplit("\n", 1)[-1].strip() for s in (rest, spaced)]
     # A report heading can introduce CLI usage, a filename pattern or an actual question.
     if any(re.search(r"(?:^|[.!]\s*)(?:What changed|How to [^:?]+):", s, re.I) for s in forms):
@@ -822,7 +824,7 @@ def _ends_in_question(rows, prompt, passive):
         forms = [s.partition(":")[2].lstrip() for s in forms]
     if any(REPLY_QUESTION_RE.search(s) for s in forms):
         return True
-    return native and bool(re.search(r"""[\w`'"’”)\]}]\?$""", rest)) and not any(GLOB_DECLARATION_RE.search(s) for s in forms)
+    return native and bool(re.search(r"""[\w`'"’”)\]}]\?$""", rest)) and not any(GLOB_DECLARATION_RE.search(s) for s in declarations)
 
 
 def _find_ask(nonblank, passive, ask):
