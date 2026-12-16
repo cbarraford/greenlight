@@ -435,6 +435,24 @@ def _settle_reworded(row, tick, answer, *, picked, **extra):
         assert recs[-1]["choice"] is None and recs[-1]["picked"] == picked
 
 
+def test_pending_check_keeps_live_review_question(pending_repair):
+    row, prompts, audits, tick = pending_repair
+    assert "dispatched" in tick()[0]
+    assert "fail-closed" in tick()[0]
+    original = row.copy()
+    question = decisions.load()[-1]
+    row["next"] = {"step": "no_conflicts", "owner": "ci", "action": "Checking conflicts"}
+    assert "preserving" in tick()[0]
+    row.clear()
+    row.update(original)  # the next scan supplies a fresh row
+    assert "awaits" in tick()[0]
+    with decisions.book() as recs:
+        assert len(recs) == 1 and recs[0]["id"] == question["id"] and decisions.is_open(recs[0])
+        decisions.settle(recs[0], "leave it", "inbox")
+    assert "paused" in tick()[0]
+    assert len(prompts) == 1
+
+
 def test_new_hold_reasks_after_same_second_answer(pending_repair, monkeypatch):
     row, _, _, tick = pending_repair
     now = int(time.time())

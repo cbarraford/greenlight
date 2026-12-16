@@ -128,6 +128,18 @@ def test_observe_transitions_and_reset_attempts(gl_home):
     assert len(c2["transitions"]) == 2
 
 
+@pytest.mark.parametrize("step", ["verified", "no_conflicts"])
+def test_stage_records_new_head_before_pending_check(gl_home, step):
+    row = {"id": "w", "name": "pr", "path": "/nonexistent", "branch": "feat", "project": "octo/app", "forge": "github",
+           "mr": {"iid": 5, "ref": "#5", "target_branch": "main"}, "next": {"step": step, "owner": "agent"}}
+    for sha in ("a", "b", "b"):
+        row["mr"]["sha"] = sha
+        ws_state.observe(row, recs=[])
+    card, moved = ws_state.observe(row | {"next": {"step": "no_conflicts", "owner": "ci"}}, recs=[])
+    assert not moved
+    assert [e["sha"] for e in card["activity"] if e["kind"] == "stage"] == ["b", "b", "a"]
+
+
 def test_github_recheck_preserves_attempts_until_conflict_confirmed(gl_home):
     row = {"id": "w", "name": "pr", "path": "/nonexistent", "branch": "feat", "project": "octo/app", "forge": "github",
            "mr": {"iid": 5, "ref": "#5", "sha": "same", "target_branch": "main"},

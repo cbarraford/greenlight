@@ -1288,9 +1288,9 @@ def _record_stage_activity(card, stage, sha, target, now):
         recorded = str(last.get("summary") or "").split(" → ")[-1]
         if recorded == previous or recorded.split(" ")[-1] == "no_conflicts/ci":
             previous, entered = recorded, last.get("ts")
-    changed_check = (last and stage.endswith("no_conflicts/ci") and sha
-                     and (last.get("sha"), last.get("target")) != (sha[:12], target or ""))
-    if stage == previous and not changed_check:
+    # A check can start after a new head arrived without changing the active step.
+    revision_changed = last and sha and (last.get("sha"), last.get("target")) != (sha[:12], target or "")
+    if stage == previous and not revision_changed:
         return False
     append_activity(card, f"{previous or '(new)'} → {stage}", kind="stage",
                     step=stage.split()[-1].split("/")[0], sha=sha, target=target or "",

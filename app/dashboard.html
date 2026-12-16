@@ -628,8 +628,10 @@ body.fsrsz,body.fsrsz *{cursor:row-resize;-webkit-user-select:none;user-select:n
 .fsbar.open{background:none;border:1px dashed var(--ds-fg-faint);color:var(--ds-fg-muted)}  /* an agent run with no finish logged */
 .fsbar.cut{background:none;border:1px dashed var(--ds-border-default);border-right:0;border-top-right-radius:0;border-bottom-right-radius:0}  /* history cut short at the kept-move cap */
 .fsbar.off{background:var(--off-bg);color:var(--off-fg)}
-.fsbar.pins{display:flex;align-items:center;min-width:0;padding:0;overflow:visible;z-index:1} .fsbar.pins.end{justify-content:flex-end}
-.fsfleet .fsbar.pins .fspin{margin:0;width:var(--sp-4);height:var(--sp-4)}
+.fsbar.pins{display:flex;align-items:center;gap:var(--sp-1);min-width:0;padding:0;overflow:visible;z-index:1} .fsbar.pins.end{justify-content:flex-end} .fsbar.pins.end::after{content:"";flex:none;width:var(--sp-1)}
+.fsbar.pins .fslabel{flex:1;min-width:0;container-type:inline-size;overflow:hidden;text-overflow:ellipsis}
+@container (max-width:48px){.fslabel>.fsname{display:none}}
+.fsfleet .fsbar.pins .fspin{margin:0;box-shadow:0 0 0 1px var(--ds-bg-surface);width:var(--sp-4);height:var(--sp-4)}
 .fsmk{position:absolute;top:8px;transform:translateX(-8px);display:flex;color:var(--ds-fg-muted)} .fsmk.needs{color:var(--ds-status-needs-solid)}
 .fsnowl{position:absolute;top:0;bottom:0;width:1px;background:var(--ds-fg-default)}
 .fspin{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;width:16px;height:16px;padding:0;border:0;border-radius:var(--ds-radius-full);background:var(--off-bg);color:var(--off-fg);font:var(--ds-type-label-sm);font-variant-numeric:tabular-nums}
@@ -3437,9 +3439,18 @@ const fsWaiting = s => FS_WAIT_OWN.has(s.own) || s.step === "no_conflicts" && s.
 const fsN = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
 const fsNorm = a => { const s = String(a || "").trim().toLowerCase(); return Object.hasOwn(HARNESS_ALIAS, s) ? HARNESS_ALIAS[s] : s };
 const fsWho = a => { const k = fsNorm(a); return Object.hasOwn(HARNESS, k) ? HARNESS[k] : String(a) };
+function fsRevisionOnly(e){  // a new revision in the same stage is not a move by Chief or the Mac queue
+  const m = e.kind === "stage" && FS_ST.exec(String(e.summary || ""));
+  return m && m[1] === m[4] && m[2] === m[5];
+}
 function fsSpans(acts, now){  // acts oldest first → stage spans (owner changes inside a step merged), agent runs, Chief's holds and the test Mac's waits
   const stages = [], runs = [], holds = [], waits = [];
-  let st = null;
+  let st = null, heldUntil = 0, lastTime = 0;
+  // Charge each interval once to the stage that owned it, even when a hold spans revisions.
+  const advance = t => {
+    if (st) st.idle += Math.max(0, (fsWaiting(st) ? t : Math.min(t, heldUntil)) - Math.max(lastTime, st.t0));
+    lastTime = t;
+  };
   // A capped log can begin with a hold inside the step reconstructed from the first move.
   const first = acts.find(e => e.kind === "stage" && FS_ST.test(e.summary));
   const prior = first && FS_ST.exec(first.summary);
@@ -3449,14 +3460,16 @@ function fsSpans(acts, now){  // acts oldest first → stage spans (owner change
   }
   acts.forEach((e, i) => {
     const t = num(e.ts), m = e.kind === "stage" && FS_ST.exec(String(e.summary || ""));
+    advance(t);
     if (m) {
-      if (st && fsWaiting(st)) st.idle += t - st.ot;
       const same = st && st.step === m[4];
-      // The writer already suppresses repeat polls. A pending → pending move marks a new revision.
-      const checkBoundary = same && st.step === "no_conflicts" && (st.own === "ci" || m[5] === "ci");
+      const revision = same && st.sha && e.sha && (st.sha !== e.sha || st.target !== e.target);
+      const checkBoundary = same && st.step === "no_conflicts" && (revision || st.own === "ci" || m[5] === "ci");
       if (same && !checkBoundary) {
         if (!st.sha) { st.sha = e.sha; st.target = e.target }
-        st.own = m[5]; st.ot = t; return;
+        if (e.sha) st.latest = e;  // preserve the entry revision for checks immediately before this span
+        if (st.own !== m[5]) { st.own = m[5]; st.ot = t }
+        return;
       }
       const from = same ? st.from : st?.step || m[1] || "";
       if (st) st.t1 = t;
@@ -3469,13 +3482,17 @@ function fsSpans(acts, now){  // acts oldest first → stage spans (owner change
       const end = later.find(x => x.kind === "agent_done" || fsStart(x) || e.step && x.kind === "stage" && (y => y && y[4] !== e.step)(FS_ST.exec(String(x.summary || ""))));
       runs.push({e, t0: t, t1: end ? num(end.ts) : now, done: end?.kind === "agent_done"});
     } else if (e.kind === "full_send" && fsRep(e)) {  // "Waiting on sibling · …": held until Chief's next move
-      const end = later.find(x => x.kind !== "verify"), t1 = end ? num(end.ts) : now;
+      const end = later.find(x => x.kind !== "verify" && !fsRevisionOnly(x)), t1 = end ? num(end.ts) : now;
       holds.push({e, t0: t, t1});
-      if (st && !fsWaiting(st) && ["Waiting on sibling", "Decision required", "CI outage"].includes(fsRep(e))) st.idle += Math.max(0, t1 - Math.max(t, st.t0));
+      if (["Waiting on sibling", "Decision required", "CI outage"].includes(fsRep(e))) heldUntil = t1;
     } else if (e.kind === "verify" && fsRep(e)) {
-      const end = later[0]; waits.push({e, t0: t, t1: Math.min(end ? num(end.ts) : now, t + 600)});
+      const end = later.find(x => !fsRevisionOnly(x)), t1 = Math.min(end ? num(end.ts) : now, t + 600);
+      waits.push({e, t0: t, t1});
+      // Use the same bounded queue interval shown on the lane, excluding time already held by Chief.
+      if (fsRep(e) === "Waiting for test Mac") heldUntil = Math.max(heldUntil, t1);
     }
   });
+  advance(now);
   return {stages, runs, holds, waits};
 }
 // Keep the timeline intact, but pause the active step across an inconclusive check on the same revision.
@@ -3483,11 +3500,12 @@ function fsTimed(stages){
   const timed = [];
   for (let i = 0; i < stages.length; i++) {
     const s = stages[i], prev = timed.at(-1), next = stages[i + 1];
-    const same = x => prev?.sha && x.sha === prev.sha && x.target === prev.target;
+    const latest = prev?.latest || prev;
+    const same = x => latest?.sha && x.sha === latest.sha && x.target === latest.target;
     if (s.step === "no_conflicts" && s.own === "ci" && same(s)) {
       if (!next) { timed.pop(); continue }  // still waiting, no completed sample
       if (same(next) && next.step === prev.step) {
-        timed[timed.length - 1] = {...next, t0: prev.t0, idle: prev.idle + s.t1 - s.t0 + next.idle};
+        timed[timed.length - 1] = {...next, resumed: next, t0: prev.t0, idle: prev.idle + s.t1 - s.t0 + next.idle};
         i++;
         continue;
       }
@@ -3535,7 +3553,7 @@ function fsOff(acts, sp, usual, steps = [], done = false){  // what's off, worst
     const u = usual[s.step], d = s.t1 - s.t0 - s.idle;
     const skipOpen = s.open && (done || fsWaiting(s) || mergedAt >= s.t0);
     if (!skipOpen && u && !FS_NOSLOW.has(s.step) && d >= 5 * u && d - u >= 3600)  // past 5× and an hour over: step times are long-tailed, and milder hits flagged most real logs
-      out.push({rank: 3, lane: s.step === "ci_green" ? "ci" : "stage", at: s.t1, span: s, es: [], act: s.step === "ci_green" ? "run" : null,
+      out.push({rank: 3, lane: s.step === "ci_green" ? "ci" : "stage", at: s.t1, span: s.resumed || s, es: [], act: s.step === "ci_green" ? "run" : null,
         title: `${name(s.step)} ${s.open ? "taking" : "took"} ${dur(d)}, usually ${dur(u)}`,
         ev: `${s.open ? "Since " + fsClock(s.t0) : fsClock(s.t0) + " to " + fsClock(s.t1)}${s.idle ? ", excluding " + dur(s.idle) + " waiting" : ""}, ${(d / u).toFixed(1)}× the median across full send`});
   }
@@ -3668,10 +3686,10 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
     const firstT0 = Math.min(num(r.acts[0]?.ts) || now, shown[0]?.t0 ?? now);
     const cut = r.acts.length >= FS_KEPT && firstT0 > w0 + 60 ? h("span", {class: "fsbar cut", style: box(w0, firstT0), title: `From the last ${FS_KEPT} moves`}) : null;
     const bars = shown.map(s => { const os = at.get(s) || [], w = pos(s.t1) - pos(s.t0);
-      const label = w >= 4 + 2 * os.length, pins = os.length && !label ? (pos(s.t0) > 50 ? " pins end" : " pins") : "";
+      const label = w >= 4 + 2 * os.length, pins = os.length ? (pos(s.t0) > 50 ? " pins end" : " pins") : "";
       return h("span", {class: "fsbar" + (FS_IDLE.has(s.own) || s.step === "no_conflicts" ? " q" : "") + (os.length ? " off" : "") + pins, style: box(s.t0, s.t1),
         title: [`${fsStepName(s.step)} · ${fsClock(s.t0)} to ${s.open ? "now" : fsClock(s.t1)} · ${dur(s.t1 - s.t0)}`, ...os.map(o => `Off ${pin.get(o)}: ${o.title}`)].join("\n")},
-        ...os.map(o => h("span", {class: "fspin", "aria-hidden": "true"}, String(pin.get(o)))), label ? fsStageLabel(s) : "") });  // too short to read: its title says it
+        ...os.map(o => h("span", {class: "fspin", "aria-hidden": "true"}, String(pin.get(o)))), label ? h("span", {class: "fslabel"}, h("span", {class: "fsname"}, fsStageLabel(s))) : "") });  // too short to read: its title says it
     return [cut, ...bars, ...loose.map(o => h("span", {class: "fspin", style: fsPinAt(pos(o.at)), title: `Off ${pin.get(o)}: ${o.title}`}, String(pin.get(o)))),
       h("i", {class: "fsnowl", style: "left:calc(100% - 1px)", "aria-hidden": "true"})] };
   const heads = ["Needs you", "Off", "Moving", "Done"];
