@@ -1010,3 +1010,143 @@ def test_rejected_dispatch_cannot_clear_a_replacement_reservation(gl_home, repla
     orchestrate.clear_pending(a, sig, assignment)
     saved = ws_state.load("a")
     assert not saved["dispatches"] and saved["hunk_launch"] == launch | replacement
+
+
+@pytest.mark.parametrize("step", ["verified", "no_conflicts", "ci_green"])
+@pytest.mark.parametrize("outcome", ["pending", "accepted", "rejected"])
+def test_chain_launch_survives_the_other_workers_exit(repo, gl_home, monkeypatch, step, outcome):
+    import guardrails
+    import orchestrate
+    now = 1_800_000_000
+    monkeypatch.setattr(orchestrate.time, "time", lambda: now)
+    monkeypatch.setitem(orchestrate.OPTS, "max_dispatch", 1)
+    a = row("a", repo("a"), 1, step="verified", owner="working", agent={"state": "working"})
+    b = merge_row("b", 2) | {"path": str(repo("b"))}
+    c = row("c", repo("c"), 3, step=step, mrx={"conflicts": step == "no_conflicts"})
+    rows = [a, b, c]
+    edit(Path(b["path"]), 40, 42)
+    for r, line in zip(rows, (10, 11, 39), strict=True):
+        edit(Path(r["path"]), line, line + 2)
+        r["mr"]["sha"] = git(r["path"], "rev-parse", "HEAD").strip()
+    _join(*rows)
+    cr.annotate(rows)
+    assert [x["ws"] for x in orchestrate.plan_tick(rows, {}) if x["do"] != "skip"] == ["c"]
+    sig = orchestrate.sig(c)
+    token = orchestrate.record_dispatch(c, sig)
+    assert token
+    if outcome == "accepted":
+        assert orchestrate.record_dispatch(c, sig, "codex", expected=token)
+    elif outcome == "rejected":
+        orchestrate.clear_pending(c, sig, token)
+    a["next"]["owner"], a["agent"]["state"] = "me", "done"
+
+    def check(allowed):
+        guard = orchestrate._guard_merge_prechecks(b, b["mr"]["sha"], rows, merging=True, readying=False)
+        assert (guard is None) == allowed
+        assert (orchestrate.plan_tick([b], {}, peers=rows)[0]["do"] == "cmd") == allowed
+        assert [x["ws"] for x in orchestrate.plan_tick(rows, {}) if x["do"] == "cmd"] == (["b"] if allowed else [])
+
+    now += guardrails.SETTLE - 1
+    check(outcome == "rejected")
+    if outcome == "accepted":
+        assert not ws_state.load("c").get("hunk_priority")
+        now += 1
+        check(True)
+
+
+@pytest.mark.parametrize("side", ["a", "c"])
+def test_overdue_middle_gets_next_turn_when_workers_finish_apart(gl_home, monkeypatch, side):
+    import orchestrate
+    now = 1_800_000_000
+    monkeypatch.setattr(orchestrate.time, "time", lambda: now)
+    monkeypatch.setitem(orchestrate.OPTS, "max_dispatch", 4)
+    a = row("a", "/a", 1, step="verified", owner="working", overlaps=[overlap("b")])
+    b = merge_row("b", 2) | {"overlaps": [overlap("a"), overlap("c")]}
+    c = row("c", "/c", 3, step="no_conflicts", overlaps=[overlap("b")])
+    d = row("d", "/d", 4, step="verified")
+    rows = [c, b, a, d]
+    _join(*rows)
+
+    def active():
+        return {x["ws"]: x["do"] for x in orchestrate.plan_tick(rows, {}) if x["do"] != "skip"}
+
+    assert active() == {"c": "dispatch", "d": "dispatch"}
+    c["next"]["owner"] = "working"
+    now += cr.TURN
+    assert active() == {"d": "dispatch"}
+    first, last = (a, c) if side == "a" else (c, a)
+    first["next"]["owner"] = "agent"
+    for tip in ("1", "2"):
+        now += 180
+        first["mr"]["target_oid"] = tip * 40
+        assert active() == {"d": "dispatch"}
+        assert orchestrate.plan_tick([first], {}, peers=rows)[0]["do"] == "skip"
+    last["next"]["owner"] = "me"
+    assert active() == {"b": "cmd", "d": "dispatch"}
+
+
+@pytest.mark.parametrize("state", ["human", "approval", "audit"])
+def test_cached_wait_does_not_hide_a_resumed_verifier(gl_home, state):
+    import orchestrate
+    a = row("a", "/a", 1, step="verified", owner="working", agent={"state": "working"}, overlaps=[overlap("b")])
+    b = merge_row("b", 2) | {"overlaps": [overlap("a")]}
+    _join(a, b)
+    card = ws_state.load("a")
+    card["full_send_wait"] = {"state": state, "sha": a["mr"]["sha"], "step": "verified"}
+    ws_state.save(card)
+    assert orchestrate._guard_merge_prechecks(b, "abc", [a, b], merging=True, readying=False).startswith("deferred")
+    assert orchestrate.plan_tick([b], {}, peers=[a, b])[0]["do"] == "skip"
+    assert orchestrate.plan_tick([b, a], {})[0]["do"] == "skip"
+    a["agent"]["state"], a["next"]["owner"] = "waiting", "me"
+    assert orchestrate.plan_tick([b], {}, peers=[a, b])[0]["do"] == "cmd"
+
+
+@pytest.mark.parametrize("retry", [None, "dispatch again", "hand it to the next agent"])
+def test_overdue_waiter_blocks_restarts_while_neighbor_launch_settles(gl_home, monkeypatch, retry):
+    import guardrails
+    import orchestrate
+    now = 1_800_000_000
+    monkeypatch.setattr(orchestrate.time, "time", lambda: now)
+    a = row("a", "/a", 1, step="verified", owner="working", overlaps=[overlap("b"), overlap("d")])
+    b = merge_row("b", 2) | {"overlaps": [overlap("a"), overlap("c")]}
+    c = row("c", "/c", 3, step="no_conflicts", overlaps=[overlap("b")])
+    d = row("d", "/d", 4, step="no_conflicts", overlaps=[overlap("a")])
+    _join(a, b, c, d)
+    orchestrate.plan_tick([a, b], {})
+    now += cr.TURN - 10
+    sig = orchestrate.sig(c)
+    if retry:
+        card = ws_state.load("c")
+        card["forks"][sig] = {"choice": retry, "provider": "rule", "done": False}
+        ws_state.save(card)
+    acts = {x["ws"]: x for x in orchestrate.plan_tick([a, b, c], {})}
+    assert acts["c"]["do"] == ("fork" if retry else "dispatch")
+    assert ws_state.load("c")["hunk_launch"]["sig"] == sig
+    token = orchestrate.record_dispatch(c, sig)
+    assert orchestrate.record_dispatch(c, sig, "codex", verdict=acts["c"].get("verdict"), expected=token)
+    now += 15
+    a["next"]["owner"] = "agent"
+    rows = [d, c, b, a]
+    assert orchestrate._guard_merge_prechecks(b, "abc", rows, merging=True, readying=False).startswith("deferred")
+    # C is still starting, B is overdue, A cannot restart. D overlaps only A and stays eligible.
+    assert [x["ws"] for x in orchestrate.plan_tick(rows, {}) if x["do"] != "skip"] == ["d"]
+    now += guardrails.SETTLE
+    assert orchestrate.plan_tick([b], {}, peers=rows)[0]["do"] == "cmd"
+
+
+def test_chain_launch_in_a_reclaimed_slot_protects_pending_worker(gl_home, monkeypatch):
+    import orchestrate
+    monkeypatch.setitem(orchestrate.OPTS, "max_dispatch", 1)
+    a = row("a", "/a", 1, step="verified", owner="working", overlaps=[overlap("b")])
+    b = merge_row("b", 2) | {"overlaps": [overlap("a"), overlap("c")]}
+    c = row("c", "/c", 3, step="verified", overlaps=[overlap("b")])
+    d = row("d", "/d", 4, step="verified")
+    _join(a, b, c, d)
+    acts = {x["ws"]: x for x in orchestrate.plan_tick([d, a, b, c], {})}
+    assert acts["c"]["why"].startswith("dispatch cap")
+    assert not ws_state.load("c").get("hunk_launch")
+    # act() replans the capped row when D fails to start.
+    launch = orchestrate.plan([c], {})[-1]
+    assert launch["do"] == "dispatch" and orchestrate.record_dispatch(c, launch["sig"])
+    a["next"]["owner"] = "me"
+    assert orchestrate.plan_tick([b], {}, peers=[a, b, c])[0]["do"] == "skip"

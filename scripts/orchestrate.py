@@ -2018,7 +2018,8 @@ def plan_tick(rows, cards, judge=True, peers=None):
 
 
 def _remember_turns(rows, cards, acts):
-    dispatched = {a["id"] for a in acts if a["do"] == "dispatch"}
+    dispatched = {a["id"] for a in acts if a["do"] == "dispatch" or (
+        a["do"] == "fork" and (v := a.get("verdict")) and v.get("choice") in FORK[:-1] and not v.get("done"))}
     capped = {a["id"] for a in acts if str(a.get("why")).startswith("dispatch cap")}
     now, members = time.time(), fullsend.members()
     for r in rows:
@@ -2030,9 +2031,9 @@ def _remember_turns(rows, cards, acts):
             continue
         card = cards.get(r["card"]) or ws_state.load(r["card"])
         if turn or card.get("hunk_priority") or card.get("hunk_launch"):
-            # A builder fix gets only the launch settling window, never a fresh landing turn.
+            # Fixes and work behind a waiting sibling get only the launch settling window.
             launch = (turn or {}).get("launch") if not r["_deferred"] else None
-            if turn and not launch and r["id"] in dispatched and not conflict_radar.landing(r):
+            if turn and not launch and r["id"] in dispatched and (turn.get("behind") or not conflict_radar.landing(r)):
                 launch = {"key": turn["key"], "sig": sig(r), "ts": now}
             deferred = r["next"]["owner"] != "working" and bool(r["_deferred"] or r["id"] in capped)
             conflict_radar.record_priority(r, card, deferred, now, launch)
@@ -2042,8 +2043,8 @@ def _priority_blocked(r, card, generation, records, at_capacity):
     """A queued step waiting for a person, an audit or fresh evidence has nothing to protect."""
     mr, nxt = r.get("mr") or {}, r["next"]
     wait = card.get("full_send_wait") or {}
-    if (wait.get("state") in ("human", "approval", "audit") or str(wait.get("why")).startswith("Decision required")) and (
-            wait.get("sha"), wait.get("step")) == (mr.get("sha"), nxt["step"]):
+    cached_wait = wait.get("state") in ("human", "approval", "audit") or str(wait.get("why")).startswith("Decision required")
+    if nxt["owner"] != "working" and cached_wait and (wait.get("sha"), wait.get("step")) == (mr.get("sha"), nxt["step"]):
         return True
     if (not generation and card.get("hunk_priority") and nxt["owner"] != "working" or r.get("_fs_generation", generation) != generation
             or r.get("_stale_forge") or r.get("_mr_inconclusive") or r.get("_card_error") or r.get("_watchdog")
@@ -2363,6 +2364,9 @@ def record_dispatch(r, s, agent=None, verdict=None, expected=None, role=None):
             started = int(time.time())
             if (launch := c.get("hunk_launch")) and launch["sig"] == s and launch["key"] == conflict_radar.assignment(r, generation):
                 launch["ts"] = started
+            elif generation and (turn := r.get("_hunk")) and turn.get("behind") and turn["key"] == conflict_radar.assignment(r, generation):
+                # A failed launch can free a slot for a previously capped sibling during act().
+                c["hunk_launch"] = {"key": turn["key"], "sig": s, "ts": started}
             c["dispatches"] = [{"ts": started, "agent": "launch pending", "step": r["next"]["step"], "sig": s,
                                 "source": "orchestrate", "sha": mr.get("sha") or "", "mr_iid": mr.get("iid"),
                                 "assignment": assignment, "pending": True, "role": role or dispatch_role(r),

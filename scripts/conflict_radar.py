@@ -393,7 +393,7 @@ def record_priority(row, card, deferred, now, launch=None):
     turn = row.get("_hunk")
     old = card.get("hunk_priority")
     new = None
-    if turn and (deferred or landing(row) and not turn.get("behind")):
+    if turn and (deferred or landing(row) and not launch and not turn.get("behind")):
         since = turn["since"] if (turn["wait"] and deferred or turn["running"] and not deferred) else now
         new = {"key": turn["key"], "waiting": deferred, "since": since}
     prior = card.get("hunk_launch")
@@ -455,7 +455,7 @@ def _tie(row):
 
 
 def deferrals(rows, config=None, held_ids=None, *, stack_edges=None):
-    """Resolve stacks first. Each remaining wait points to an earlier sibling that isn't waiting itself."""
+    """Resolve stacks first, then let an overdue sibling drain the workers on its hunks."""
     if not options(config)["defer"]:
         return {}
     held = set(held_ids or ())
@@ -473,6 +473,7 @@ def deferrals(rows, config=None, held_ids=None, *, stack_edges=None):
     # ranking new work, without granting the worker another turn when it finishes.
     busy = {r["id"]: r for r in rows if r.get("id") and r["id"] not in held and (r.get("next") or {}).get("owner") == "working"}
     contenders: dict[str, dict] = dict(busy)
+    overdue = set()
     for r in sorted(sorted(rows, key=_tie), key=progress, reverse=True):
         if not r.get("id"):
             continue
@@ -486,11 +487,17 @@ def deferrals(rows, config=None, held_ids=None, *, stack_edges=None):
             # A–B–C: C can work while B waits for A, but renewing C's turn could starve B forever.
             r["_hunk"]["behind"] = True
 
-        if r["id"] not in out and (sib := next((s for s in ahead if s["id"] not in out or s["id"] in busy), None)):
+        if r["id"] not in out and (sib := next((s for s in ahead if s["id"] not in out or s["id"] in busy or s["id"] in overdue), None)):
+            # Once B has waited a turn for A, stop C from restarting before A finishes.
+            # Only a direct wait on running work qualifies, so this cannot cascade to D.
+            active = sib["id"] in busy or (sib.get("_hunk") or {}).get("launch")
+            if active and (r.get("_hunk") or {}).get("wait", 0) >= TURN:
+                overdue.add(r["id"])
             ref = (sib.get("mr") or {}).get("ref")
             r["_defer_merge"] = bool(sib.get("_hunk") or r.get("_hunk") or sib["id"] in busy)
+            reason = "waiting for active work to finish" if sib["id"] in overdue else landing(sib) or "working"
             out[r["id"]] = (f"deferred: hunk conflict with sibling {sib.get('name')}{f' ({ref})' if ref else ''} while it is "
-                            f"{landing(sib) or 'working'}. Resume after its turn to avoid another rebase.")
+                            f"{reason}. Resume after its turn to avoid another rebase.")
         if r["id"] not in held and (landing(r) or r.get("_hunk") and r["next"]["owner"] == "agent"):
             contenders[r["id"]] = r
     return out
