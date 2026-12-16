@@ -746,6 +746,7 @@ def main():
             except Exception as e:
                 r["removed"], r["error"] = False, str(e)[-300:]
             log({k: r[k] for k in ("name", "path", "branch", "reason", "removed")}
+                | ({"merged_at": r["merged_at"]} if r.get("merged_at") else {})  # the outcome ledger dates the merge by it
                 | ({"error": r["error"]} if not r["removed"] else {})
                 | ({"member_error": r["member_error"]} if r.get("member_error") else {}))
         try:

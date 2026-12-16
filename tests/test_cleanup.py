@@ -546,6 +546,31 @@ def test_member_write_failure_does_not_relabel_removed_worktree(gl_home, tmp_pat
     assert removed == [("worktree", "rm", "--worktree", "id:wt-id")]
 
 
+def test_merged_removal_logs_the_forge_merge_time(gl_home, tmp_path, monkeypatch, capsys):
+    """The outcome ledger (decisions.py) credits a merge cleanup removed only by when the forge says it merged."""
+    import sys
+
+    rows = []
+    for name, merged_at in (("done", 1_800_000_000_000), ("stale", None)):
+        wt = tmp_path / name
+        wt.mkdir()
+        rows.append({"id": f"{name}-id", "ids": [f"{name}-id"], "name": name, "path": str(wt), "tip": "tip", "branch": "b",
+                     "verdict": "candidate", "reason": "MR #1 merged" if merged_at else "stale: no MR", "merged_at": merged_at})
+    monkeypatch.setattr(cleanup, "scan", lambda: rows)
+    monkeypatch.setattr(cleanup, "git", lambda _path, *args, **kw: "tip" if args[0] == "rev-parse" else "")
+    monkeypatch.setattr(cleanup, "still_busy", lambda _row: False)
+    monkeypatch.setattr(cleanup, "outside_agent", lambda *a, **kw: None)
+    monkeypatch.setattr(cleanup, "orca", lambda *args: {})
+    monkeypatch.setattr(cleanup, "ask_chief", lambda _rows: None)
+    monkeypatch.setattr(cleanup, "_reap_open_sessions", list)
+    monkeypatch.setattr(sys, "argv", ["cleanup.py", "apply", "--json"])
+    cleanup.main()
+    capsys.readouterr()
+    logged = {e["name"]: e for e in map(json.loads, cleanup.LOG.read_text().splitlines())}
+    assert logged["done"]["merged_at"] == 1_800_000_000_000 and logged["done"]["removed"] is True
+    assert "merged_at" not in logged["stale"]
+
+
 def test_removing_a_merged_workspace_drops_its_verify_receipt(gl_home, tmp_path, monkeypatch, capsys):
     import sys
 

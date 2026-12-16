@@ -9,7 +9,7 @@
     diag.py doctor                                          setup checks: forge auth, agent CLIs, disk, the automations timer
     diag.py doctor --quick                                  the same without network checks (update.py's smoke test)
     diag.py version                                         {version, schema, compat, protocol}: the app checks it matches
-    diag.py bench [--since 30d] [--json]                    the outcome scorecard per harness, model, step and repo (bench.py)
+    diag.py bench [--since 30d] [--json]                    the outcome scorecard per harness, model, step and repo, decision outcome rates (bench.py)
 
 Events go to $GREENLIGHT_HOME/diag/events.jsonl, and the app's own events go to ~/Library/Logs/Greenlight/app.jsonl.
 Both files rotate at 5 MB and keep three old copies. Nothing is uploaded.
@@ -78,6 +78,15 @@ _comp = None
 _ver = None
 _leak: Any = False
 KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}\Z")
+KNOWN_KINDS = frozenset(  # question kinds safe to name in the trail and bench; any other is "custom"
+    STEPS
+    | {s.replace("_", "-") for s in STEPS}
+    | {"agent-stuck", "agent-stalled", "agent-waiting", "asked", "audit-blocked", "auth-outage", "automation-failed",
+       "bughunt-summary", "check-in", "ci-outage", "cleanup", "delete-workspace", "forge-outage", "keep-draft",
+       "merge-held", "milestone", "proactive", "rereview", "review-request", "review-verdict", "signoff", "task-due", "task-stalled",
+       "trust", "trust-prompt", "watch",
+       "custom", "other"}
+)
 
 
 def leak(strict=False):

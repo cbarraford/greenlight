@@ -591,6 +591,11 @@ def gh_pr(**kw):
         return greenlight.gh_pr("octo/greenlight", 23)
 
 p = gh_pr()
+# the outcome ledger dates a merge by GitHub's own mergedAt (never updatedAt), through mr_summary into last.json
+merged = gh_pr(state="MERGED", mergedAt="2026-11-05T10:00:00Z")
+assert p["merged_at"] is None and merged["merged_at"] == "2026-11-05T10:00:00Z" and merged["updated_at"] == "2026-11-04T21:09:04Z"
+assert greenlight.mr_summary({"forge": "github", "project": "octo/greenlight"}, merged)["merged_at"] == "2026-11-05T10:00:00Z"
+assert "mergedAt" in greenlight.GH_PR_QUERY
 assert p["author"] == {"username": greenlight.ME, "login": "octo", "avatar_url": None} and p["state"] == "opened" and p["iid"] == 23
 assert p["head_pipeline"] is None and p["detailed_merge_status"] == "mergeable" and not p["_can_approve"]
 assert p["target_branch"] == "main" and p["_default_branch"] == "main" and p["labels"] == ["ui", "reviewed", "tried"]

@@ -284,3 +284,13 @@ def test_missing_bulk_cards_are_checked_again_next_frame(gl_home):
         (ws_state.DIR / f"older-{i}").touch()
     assert ws_state._state_filenames(len(rows)) is None
     assert ws_state.CardSnapshot().keyed([dict(r) for r in rows]) == expected
+
+
+def test_step_move_carries_the_branch_hashed(gl_home, monkeypatch):
+    """The outcome ledger (decisions.py) tells a switched checkout's moves apart by the step_move's branch_h."""
+    import diag
+    monkeypatch.setattr(diag, "_leak", False)
+    monkeypatch.setattr(diag, "app_path", lambda: gl_home / "no-app.jsonl")
+    ws_state.emit_step_move({"name": "ws-a", "project": "acme/widgets", "branch": "beta"}, [], "4.3 threads/agent", "5.3 done/done", 1_800_000_000)
+    ev = [json.loads(x) for x in diag.path().read_text().splitlines() if '"step_move"' in x][-1]
+    assert ev["branch_h"] == diag.h("beta") and "beta" not in json.dumps(ev)

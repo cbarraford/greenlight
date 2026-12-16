@@ -1027,6 +1027,7 @@ def emit_step_move(row, transitions, old_stage, new_stage, now):
         step_tok, step_h = diag.step_token(old)
         path = row.get("path")
         diag.event("step_move", ws_h=diag.h(row.get("name")), repo_h=diag.h(row.get("project")),
+                   branch_h=diag.h(row.get("branch")),  # the outcome ledger tells a switched checkout's moves apart
                    wt_h=diag.h(os.path.realpath(path)) if path else None,
                    step=step_tok, step_h=step_h, to=diag.step_token(new)[0],
                    secs=max(0, now - since) if isinstance(since, int | float) else None)

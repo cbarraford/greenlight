@@ -7,7 +7,8 @@ It correlates, oldest first:
     diag/events.jsonl (and its rotated .1-.3)  orch dispatches (harness, step, repo_h, wt_h), audit spans (verdict, harness,
                                                wt_h), verify events (score, verdict), step_move (seconds in a step), chat_turn
     auto/runs.jsonl                            automation runs: engine, model, tokens, Claude's cost
-    decisions.jsonl                            the questions put to you, by step (only the step, the repo hashed and the times)
+    decisions.jsonl                            the questions put to you, by step (only the step, the repo hashed and the times),
+                                               and each carried-out one's +24 h outcome (decisions.py outcomes)
 
 and returns, all hashed or enum-like, every rate and average beside its sample count `n`:
     spend       tokens in and out per (harness, model, repo_h, source); cost only where the harness reports it itself
@@ -17,9 +18,11 @@ and returns, all hashed or enum-like, every rate and average beside its sample c
     dwell       per step: p50 / p95 seconds a workspace sat there before moving on, and how many questions it raised
     hotspots    where the same step was dispatched again on the same workspace, most retries first
     repeats     per ping kind: deduped repeats and post-answer re-asks (decisions.jsonl)
+    outcomes    per decision kind and per harness: the +24 h outcome rate (advanced + merged over known outcomes)
 
 Attribution: an audit names its harness from the agent CLI's environment, else the worktree's latest dispatch (wt_h);
-a verify event goes to the MR's latest dispatch (mrid_h); a workspace that reached `done` counts its dispatches as rounds
+a verify event goes to the MR's latest dispatch (mrid_h); a decision to its workspace's latest dispatch before it was answered
+(ws_h); a workspace that reached `done` counts its dispatches as rounds
 for the harness that had its last one. What can't be attributed is "unknown", never guessed.
 Stdlib only; never imports greenlight.py.
 """
@@ -27,12 +30,14 @@ import bisect
 import contextlib
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import decisions as decisions_mod  # noqa: E402
 import diag  # noqa: E402
 
 COST_HARNESSES = frozenset({"claude"})  # the harnesses whose cost_cents is their own exact figure (DESIGN.md §11: no invented prices)
@@ -41,7 +46,12 @@ TOP = 10
 
 
 def _num(x):
-    return x if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) else None
+    if not isinstance(x, int | float) or isinstance(x, bool):
+        return None
+    try:
+        return x if math.isfinite(x) else None
+    except OverflowError:  # an int too large for a float
+        return None
 
 
 def _tok(v, fallback=None):
@@ -394,6 +404,68 @@ def repeats(decisions):
                   key=lambda r: (-r["repeats"], -r["reasked"], -r["deduped"], r["kind"]))
 
 
+def _outcome_row(field, key):
+    return {field: key, "n": 0, "known": 0, "good": 0, **dict.fromkeys(decisions_mod.OUTCOMES, 0)}
+
+
+def _decision_harness(r, idx):
+    """The harness of the latest dispatch on the decision's worktree (by path, whatever it was called then; else by name in
+    the same repo) at or before its answer, else "unknown". A decision about several workspaces: theirs, when they agree."""
+    members = [m for m in r["workspaces"] if isinstance(m, dict)] if isinstance(r.get("workspaces"), list) and r["workspaces"] else []
+    if members:
+        got = {_member_harness({k: m.get(k) if m.get(k) is not None else r.get(k) for k in ("workspace", "worktree_id", "repo", "mr")}
+                               | {"answered": r.get("answered"), "ts": r.get("ts")}, idx) for m in members}
+        return got.pop() if len(got) == 1 else "unknown"
+    return _member_harness(r, idx)
+
+
+def _member_harness(r, idx):
+    ws, path = r.get("workspace"), decisions_mod.worktree_path(r.get("worktree_id"))
+    repo = r.get("repo") if isinstance(r.get("repo"), str) and r["repo"] else None
+    if repo is None and isinstance(r.get("mr"), str):  # a qualified ref names the project (acme/widgets#7)
+        ident = decisions_mod._mr_ident(r["mr"])
+        repo = ident["project"] if isinstance(ident, dict) else None
+    repo_h = diag.h(repo) if repo else None
+    try:
+        wt_h = diag.h(os.path.realpath(path)) if path else None
+    except ValueError:  # a NUL in a damaged journal's path: attributed by name alone
+        wt_h = None
+    t = _num(r.get("answered")) or _num(r.get("ts"))  # whole seconds; a dispatch's ts isn't: + 1 below
+    if t is None:
+        return "unknown"
+    for key in (("wt_h", wt_h), ("ws_h", diag.h(ws) if isinstance(ws, str) and ws else None)):
+        for d in reversed(idx.by.get(key) or () if key[1] else ()):
+            if d["ts"] < t + 1 and not (repo_h and d.get("repo_h") and d["repo_h"] != repo_h) \
+                    and not (wt_h and d.get("wt_h") and d["wt_h"] != wt_h):
+                return d["harness"]
+    return "unknown"
+
+
+def outcomes(after, ds):
+    """+24 h outcomes of the decisions answered since `after`, per kind (a custom one as "custom") and per harness: counts of
+    each outcome and `rate` = (advanced + merged) / known (every outcome but unknown), None when nothing is known.
+    The harness comes from the dispatches in the window (ds)."""
+    idx = Index(ds)
+    by_kind: dict[str, dict[str, Any]] = {}
+    by_harness: dict[str, dict[str, Any]] = {}
+    for r in decisions_mod._jsonl_records(diag.home() / "decisions.jsonl"):  # not _jsonl: a record without ts can still be scored
+        o = r.get("outcome")
+        when = _num(r.get("answered")) or _num(r.get("ts"))
+        if o not in decisions_mod.OUTCOMES or when is None or when < after:
+            continue
+        kind = r["kind"] if isinstance(r.get("kind"), str) and r["kind"] in diag.KNOWN_KINDS else "custom"
+        for row in (by_kind.setdefault(kind, _outcome_row("kind", kind)),
+                    by_harness.setdefault(h := _decision_harness(r, idx), _outcome_row("harness", h))):
+            row["n"] += 1
+            row[o] += 1
+            row["known"] += o in decisions_mod.KNOWN_OUTCOMES
+            row["good"] += o in decisions_mod.GOOD_OUTCOMES
+
+    def done(rows):
+        return sorted(({**r, "rate": _ratio(r["good"], r["known"])} for r in rows.values()), key=lambda r: (-r["n"], r.get("kind") or r.get("harness")))
+    return {"by_kind": done(by_kind), "by_harness": done(by_harness)}
+
+
 def compute(after, now=None):
     """The whole bench payload since `after` (epoch seconds). Hashed and enum-like only, like the trail it reads."""
     now = time.time() if now is None else now
@@ -406,6 +478,7 @@ def compute(after, now=None):
             "sources": {"events": len(events), "runs": len(runs), "decisions": sum(d["in_window"] for d in decisions), "dispatches": len(ds)},
             "spend": sp, "scorecard": cards, "steps": steps, "dwell": dwell(events, decisions), "hotspots": hotspots(ds),
             "repeats": repeats(decisions),
+            "outcomes": outcomes(after, ds),
             "notes": {"cost": "cost_cents is the harness's own figure, reported by Claude only; other harnesses show tokens, never a price",
                       "n": "every rate and average sits beside its sample count; read a small n as a hint, not a result"}}
 

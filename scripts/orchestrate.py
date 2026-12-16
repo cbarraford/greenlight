@@ -3270,7 +3270,10 @@ def _act_cmd(r, name, a, key, ref, snapshot, peers):
         import campaigns  # noqa: PLC0415
         with contextlib.suppress(Exception):
             campaigns.record_merged_path(r["path"])
-    log({"ws": name, "mr": ref, "did": f"ran {' '.join(a['cmd'][:4])}", "ok": ok})
+    # the checkout and project too: the outcome ledger credits this merge to the decision about it alone (decisions.py)
+    log({"ws": name, "mr": ref, "did": f"ran {' '.join(a['cmd'][:4])}", "ok": ok}
+        | {k: v for k, v in (("path", r.get("path") or greenlight.decisions.worktree_path(r.get("id"))), ("id", r.get("id")), ("repo", r.get("project")),
+                             ("forge", r.get("forge")), ("branch", r.get("branch"))) if v})
     ws_state.record_activity(
         key, f"{'Ran' if ok else 'Failed'} {a['action']}", kind="cmd",
         step=r["next"].get("step", ""), sha=(r.get("mr") or {}).get("sha") or "",
@@ -4167,6 +4170,11 @@ def tick(workspace=None, generation=None):
     if not workspace or (any(r["next"]["owner"] == "done" for r in rows) and not cleanup_ran_lately()):
         code, text = script("cleanup.py", "apply")
         out["phases"]["cleanup"] = {"ok": code == 0, "out": text[-1500:]}
+    if not workspace:
+        try:  # after cleanup: last.json is this tick's scan, so a workspace gone from it was removed
+            out["phases"]["outcomes"] = {"ok": True, "done": [f"{o['kind'] or '-'} {o['outcome']}" for o in greenlight.decisions.record_outcomes()]}
+        except Exception as e:  # noqa: BLE001 - the outcome ledger never stops the tick
+            out["phases"]["outcomes"] = {"ok": False, "error": str(e)[:200]}
     if adopt_failed or card_failures or failures or code or not out["phases"]["me"]["ok"]:
         out["error"] = "; ".join((["adopt failed"] if adopt_failed else []) +
                                   ([f"card refresh failed for {len(card_failures)} workspace(s)"] if card_failures else []) +

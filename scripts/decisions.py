@@ -8,23 +8,28 @@ One JSON object per line in ~/.greenlight/decisions.jsonl. The answer is written
      "workspaces": [{...}, ...],                           # only when it's about several: the fields above then hold what they share
      "answer", "answered", "answered_ns", "answer_via", "choice",  # choice: the option picked (its index), None if typed
      "closed",                                             # ended with no answer: "superseded", "dismissed" (the inbox's ✕) or "resolved: <why>"
-     "proposal"}                                           # autonomy.py's guess before it was asked: {choice, index, prob, tier, provider}; pings of a known kind only
+     "proposal",                                           # autonomy.py's guess before it was asked: {choice, index, prob, tier, provider}; pings of a known kind only
+     "outcome", "outcome_at"}                              # +24 h result: advanced | restuck | merged | removed | reverted | unknown
 
 Who writes it: `greenlight.py ping` / `resolve` (pings), chat.py (the menubar chat's own questions, and every answer
 that comes back through it: an inbox chip, a banner reply, a typed message), and `decisions.py hook`, SKILL.md's
 PostToolUse hook on AskUserQuestion (question and answer at once).
 
     decisions.py list [--open] [--json]    # the record, oldest first
-    decisions.py calibrate [--json]        # per kind: how often autonomy.py's proposals matched your answer, by P band
+    decisions.py calibrate [--json]        # per kind: agreement rate and +24 h outcome rate, by P band
+    decisions.py outcomes [--json]         # record +24 h outcomes for carried-out decisions (decisions.jsonl + autonomy.jsonl)
     decisions.py dismiss < {"text", "key", "ping"}   # the app's ✕ on an inbox question
     decisions.py hook < hook JSON          # Claude Code's PostToolUse payload for one AskUserQuestion call
 
 Stdlib only, and it never imports greenlight.py (whose import reads config and may call the forge).
 """
+import collections
 import contextlib
+import datetime
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -32,6 +37,7 @@ import threading
 import time
 import urllib.parse
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
@@ -65,7 +71,8 @@ def _load_uncached(f):
     for line in f.read_text().splitlines():
         if line.strip():
             with contextlib.suppress(ValueError):  # an interrupted append must not hide earlier valid answers
-                records.append(json.loads(line))
+                if isinstance(rec := json.loads(line), dict):  # nor a stray scalar or list line
+                    records.append(rec)
     return records
 
 
@@ -87,13 +94,19 @@ def load():
 
 
 @contextlib.contextmanager
-def book():
-    """Every record, under a lock. What the caller leaves in the list is written back."""
+def _decisions_lock():
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
     with contextlib.suppress(OSError):
         os.chmod(STATE, 0o700)
     with open(STATE / "decisions.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)  # a scan's ping and a chat answer can land together
+        yield
+
+
+@contextlib.contextmanager
+def book():
+    """Every record, under a lock. What the caller leaves in the list is written back."""
+    with _decisions_lock():
         recs = _load_uncached(file())
         yield recs
         tmp = file().with_suffix(".tmp")
@@ -567,46 +580,703 @@ def dismiss(text, key=None, ping=True, chat=None, reason="dismissed", decision_i
 
 
 T1, T2 = 0.95, 0.65  # autonomy.py's tiers: auto-answer at T1+, preselect at T2+
+OUTCOMES = ("advanced", "restuck", "merged", "removed", "reverted", "unknown")
+KNOWN_OUTCOMES = frozenset(OUTCOMES) - {"unknown"}
+GOOD_OUTCOMES = frozenset({"advanced", "merged"})
+OUTCOME_HORIZON = 24 * 3600  # record each carried-out decision's result at +24 h
+LAST_SCAN_SLACK = 6 * 3600   # how late past +24 h last.json still stands for the workspace's state then
+_NOT_CARRIED_OUT = frozenset({"stale", "failed", "late"})
+_MR_IN_REASON_RE = re.compile(r"\bMR\s*([!#]?\d+)")
+_APPROVED_RE = re.compile(r"\bapproved\b", re.I)
+TICK_ACTS = frozenset({"tell", "fix", "verify", "accept", "fresh", "park"})  # asks.OWN: the answers asks.run_answers carries out on a tick
+_MERGED_REASON_RE = re.compile(r"\bmerged\b", re.I)
+_REVERT_RE = re.compile(r"\brevert(?:ed|s)\b|^\s*(?:ran\s+)?(?:git\s+)?revert\b", re.I)  # "reverted", "reverts", or a revert run
+# the merge commands orchestrate._act_cmd logs (`ran ` + the command's first four words): gh's, glab's, audit.py's checked one
+# (unquoted: the python and checkout paths may hold spaces, so the script is found by its own name, audit.py, after a / or space)
+_MERGE_CMD_RE = re.compile(r"ran\s+(?:(gh)\s+pr\s+merge|(glab)\s+mr\s+merge|.+?[\s/]audit\.py\s+checked-merge\s+(github|gitlab))(?:\s|$)")
+CLOCK_SKEW = 300  # a scan stamped this far past now is still this tick's
+_FORGE_SIGIL = {"github": "#", "gitlab": "!"}
+_MR_REF_RE = re.compile(r"\s*(?:([\w.-]+(?:/[\w.-]+)+)([!#])|([!#]?))(\d+)\s*")  # 7, #7, !7, owner/repo#7, group/sub/repo!7
+_GITHUB_PR_PATH = re.compile(r"/([^/]+/[^/]+)/pull/(\d+)(?:/.*)?")
+_GITLAB_MR_PATH = re.compile(r"/(.+?)/-/merge_requests/(\d+)(?:/.*)?")
+_PENDING_COPY = "autonomy.outcomes.pending"  # outcomes owed to autonomy.jsonl's auto answers: there until the copy lands
+
+
+BANDS = ("auto", "suggest", "ask")
 
 
 def band(p):
     return "auto" if p >= T1 else "suggest" if p >= T2 else "ask"
 
 
-def calibrate(recs=None):
-    """Empirical accuracy of autonomy.py's proposals, per kind: {kind: {n, right, acc, bands: {auto|suggest|ask: {n, right, acc}}}}.
-    Right: you picked the proposed option. An auto answer is measured only when the user answers its re-ask."""
-    recs = load() if recs is None else recs
-    f = STATE / "autonomy.jsonl"
-    reasked = {}
-    if f.exists():
-        for line in f.read_text().splitlines():
-            if not line.strip():
-                continue
-            try:
-                e = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(e, dict) and e.get("undone"):
-                reasked[e.get("record")] = e.get("reasked_record")
-    by_id = {r["id"]: r for r in recs}
-    out: dict = {}
+def _num(x):
+    if not isinstance(x, int | float) or isinstance(x, bool):
+        return None
+    try:
+        return float(x) if math.isfinite(x) else None
+    except OverflowError:  # an int too large for a float
+        return None
+
+
+def _ts_secs(v):
+    n = _num(v)
+    if n is not None:
+        return n / 1000.0 if n > 1e11 else n
+    if isinstance(v, str) and v.strip():
+        with contextlib.suppress(ValueError):
+            return datetime.datetime.fromisoformat(v.strip().replace("Z", "+00:00")).timestamp()
+    return None
+
+
+def _in_window(ts, start, end):
+    val = _ts_secs(ts)
+    if val is None or val > end:
+        return False
+    return val >= start
+
+
+def _jsonl_records(path):
+    if not path.exists():
+        return []
+    out = []
+    with contextlib.suppress(OSError):
+        for line in path.read_text(errors="replace").splitlines():
+            if line.strip():
+                with contextlib.suppress(ValueError):
+                    obj = json.loads(line)
+                    if isinstance(obj, dict):
+                        out.append(obj)
+    return out
+
+
+def _outcomes_of(recs):
+    """{record id: (outcome, outcome_at)} of every scored decision."""
+    return {r["id"]: (r["outcome"], r.get("outcome_at")) for r in recs if isinstance(r, dict) and isinstance(r.get("id"), str)
+            and isinstance(r.get("outcome"), str) and r["outcome"] in OUTCOMES}
+
+
+def _read_strict(path):
+    """Dict records of a JSON-lines journal; a missing file is empty, any other read failure raises (never "empty")."""
+    try:
+        text = path.read_text(errors="replace")
+    except FileNotFoundError:
+        return []
+    out = []
+    for line in text.splitlines():
+        with contextlib.suppress(ValueError):
+            if isinstance(obj := json.loads(line), dict):
+                out.append(obj)
+    return out
+
+
+def _sync_autonomy_outcomes(owe):
+    """Copy the scored outcomes onto autonomy.jsonl's auto answers. Under decisions.lock (no decision is published between
+    the read and the clear: an older scorer can't clear a marker a newer one set before its write) and then autonomy's lock
+    (the order autonomy.act takes them): re-assert the pending marker (owe), read decisions.jsonl afresh and strictly, copy,
+    clear. A failed read or copy raises and leaves the marker for the next run."""
+    import autonomy  # noqa: PLC0415 - lazy: autonomy imports decisions at load
+    with _decisions_lock():
+        return autonomy.record_outcomes(lambda: _outcomes_of(_read_strict(file())), STATE / _PENDING_COPY, owe)
+
+
+def _carried_out_at(r):
+    """Epoch seconds when a decision was carried out (by you or for you), or None when it wasn't (or not yet)."""
+    did = r.get("did") if isinstance(r, dict) else None
+    if not isinstance(r, dict) or r.get("answer") is None or not isinstance(did, str | type(None)) or did in _NOT_CARRIED_OUT:
+        return None
+    did_at = _num(r.get("did_at")) if r.get("did") in ("done", "over") else None
+    acts, i = r.get("acts"), r.get("picked")
+    act = acts[i] if isinstance(acts, list) and isinstance(i, int) and not isinstance(i, bool) and 0 <= i < len(acts) else None
+    if isinstance(acts, list) and acts and i is not None and act is None:
+        return None  # a pick that names none of its actions: whether (and what) ran can't be told
+    if act is not None and not (isinstance(act, dict) and isinstance(act.get("id"), str)):
+        return None  # a malformed picked action: whether (and when) it ran can't be told
+    if did_at is None and act is not None and act["id"] in TICK_ACTS:
+        return None  # the tick carries this answer out (asks.run_answers): not until it has ("undone": it never will)
+    ans = _num(r.get("answered"))  # any other answer was acted on when given, by whoever asked (settle writes epoch seconds)
+    if r.get("did") == "undone" and (ans is None or (_num(r.get("did_at")) or 0) <= ans + OUTCOME_HORIZON):
+        return None  # undone inside the window: it may never have run (orchestrate.left_it); undone later, its result stands
+    if ans is not None and did_at is not None:
+        return max(ans, did_at)
+    return did_at if did_at is not None else ans  # no valid time it was carried out: never due (not the question's time)
+
+
+def _targets(r):
+    """The workspaces a decision is about, each with its names hashed once for the diag trail."""
+    keys = ("workspace", "worktree_id", "repo", "branch", "step", "mr", "role", "key", "forge", "kind")
+    raw = r.get("workspaces")
+    if isinstance(raw, list) and raw:
+        ts = [{k: t.get(k) if t.get(k) is not None else r.get(k) for k in keys} for t in raw if isinstance(t, dict)]
+    elif r.get("workspace") or r.get("worktree_id"):
+        ts = [{k: r.get(k) for k in keys}]
+    else:
+        return []
+    for k in ("workspace", "repo", "branch", "step"):  # the record's own names: one that can't be hashed (a lone surrogate)
+        if isinstance(r.get(k), str):                 # leaves the record unscored, as bench and the CLI can't show it either
+            diag.h(r[k])
+    out = []
+    for raw_t in ts:  # a malformed field (a number, a list) makes the target unknowable: it matches nothing, scores unknown
+        t: dict[str, Any] = {k: v if isinstance(v, str) else None for k, v in raw_t.items()}
+        t["bad"] = any(v is not None and not isinstance(v, str) for v in raw_t.values())
+        t["wid_raw"], t["worktree_id"] = t["worktree_id"], (wid := worktree_path(t["worktree_id"]))
+        try:
+            wt_h = diag.h(os.path.realpath(wid)) if wid else None
+        except ValueError:  # a NUL in the path
+            t["bad"], wt_h = True, None
+        t["mr_id"] = _mr_ident(t["mr"], forge=t["forge"], project=t["repo"])
+        try:  # repo_h: the decision's project, from its repo or else its MR ref (acme/widgets#7)
+            hashed = {"ws_h": diag.h(t["workspace"]), "repo_h": diag.h(_project(t)), "branch_h": diag.h(t["branch"]),
+                      "step_tok": diag.step_token(t["step"])}
+        except ValueError:  # a group member's lone surrogate: that target is unknowable, the group's others still count
+            hashed, t["bad"] = {"ws_h": None, "repo_h": None, "branch_h": None, "step_tok": (None, None)}, True
+        t.update(hashed, wt_h=wt_h)
+        t["bad"] = t["bad"] or t["mr_id"] is False  # a ref that names no MR (acme/widgets1) or contradicts its forge or repo
+        out.append(t)
+    return out
+
+
+def worktree_path(wid):
+    """A worktree id as its path: an Orca id is `repo::path`; cleanup's log and the trail's wt_h have the path alone.
+    A native id is the absolute path itself, `::` and all."""
+    if not isinstance(wid, str) or not wid:
+        return None
+    return wid if wid.startswith("/") else wid.split("::", 1)[-1]
+
+
+def _mr_url(url):
+    """{sigil, num, project, host} of a PR or MR web URL, False when it's none: a GitHub PR (owner/repo/pull/N) is only ever
+    on github.com, a GitLab MR (group/.../-/merge_requests/N) on any other host (self-managed GitLab, port and all)."""
+    if not isinstance(url, str) or len(url) > 2048:
+        return False
+    try:
+        u = urllib.parse.urlsplit(url.strip())
+        name, port = (u.hostname or "").lower(), u.port
+    except ValueError:
+        return False
+    if u.scheme not in ("http", "https") or not name:
+        return False
+    rx, sigil = (_GITHUB_PR_PATH, "#") if name == "github.com" else (_GITLAB_MR_PATH, "!")  # by the host's name, not its port
+    host = f"[{name}]" if ":" in name else name  # an IPv6 address keeps its brackets, so its port can't run into it
+    if port is not None and port != {"https": 443, "http": 80}[u.scheme]:
+        host += f":{port}"
+    m = rx.fullmatch(u.path)
+    return {"sigil": sigil, "num": m[2], "project": m[1], "host": host} if m else False
+
+
+def _mr_part(ref):
+    if not isinstance(ref, str) or len(ref) > 2048:
+        return False
+    if ref.strip().lower().startswith(("http://", "https://")):
+        return _mr_url(ref)
+    m = _MR_REF_RE.fullmatch(ref)
+    return {"sigil": m[2] or m[3], "num": m[4], "project": m[1]} if m else False
+
+
+def _mr_ident(ref=None, url=None, iid=None, forge=None, project=None):
+    """One MR's identity {sigil, num, project, host} from every form that names it: its ref (7, #7, !7, owner/repo#7 or its
+    URL), web URL and iid, checked against its forge and repo. None: nothing names one. False: a form is malformed or they
+    disagree (another number, project, host or forge), so it matches nothing. GitLab's !7 and GitHub's #7 differ; a bare 7
+    matches either."""
+    parts = [_mr_part(ref) if ref not in (None, "") else None, _mr_url(url) if url not in (None, "") else None,
+             {"num": str(iid)} if isinstance(iid, int) and not isinstance(iid, bool) or isinstance(iid, str) and iid.isdigit()
+             else False if iid not in (None, "") else None]
+    if all(x is None for x in parts):
+        return None
+    out: dict[str, Any] = {"sigil": _FORGE_SIGIL.get(forge) if isinstance(forge, str) and forge else "", "num": None,
+                           "project": project.lower() if isinstance(project, str) and "/" in project else None, "host": None}
+    for part in parts:
+        if part is False:
+            return False
+        for k, v in (part.items() if isinstance(part, dict) else ()):
+            v = v.lower() if isinstance(v, str) and k in ("project", "host") else v
+            if v and out[k] and v != out[k]:
+                return False
+            out[k] = out[k] or v
+    return out if out["num"] else False
+
+
+def _same_repo(a, b, loose=False):
+    """Whether evidence about repo b can be about a decision on repo a: either unknown, or equal. loose: also a local
+    project (no owner) that may since have been given a forge repo by workbench promote, under any name (never the other
+    way round). That's only enough to say the checkout wasn't removed: it could as well be another repo's at the same path."""
+    if not (isinstance(a, str) and isinstance(b, str) and a and b) or a.lower() == b.lower():  # forges ignore case
+        return True
+    return loose and "/" not in a and "/" in b
+
+
+def _other_forge(a, b, loose=False):
+    """Whether forge b differs from the decision's a, both known: "" is a local project's (none), and only loose (promote)
+    lets a local one match a forge's evidence."""
+    return isinstance(a, str) and isinstance(b, str) and a != b and not (loose and a == "")
+
+
+def _same_mr(a, b):
+    """Whether two _mr_ident identities can be the same MR: either names none, or every part both know agrees."""
+    if a is False or b is False:  # a malformed or self-contradicting MR is no evidence about any decision
+        return False
+    if a is None or b is None:
+        return True
+    return a["num"] == b["num"] and all(not (a[k] and b[k]) or a[k] == b[k] for k in ("sigil", "project", "host"))
+
+
+_ANY_MR = object()  # _same_target: leave the MR out of it
+
+
+def _same_target(t, name=None, wid=None, repo=None, mr=None, branch=None, forge=None, loose=False):
+    """Whether evidence about (name, worktree id, repo, MR identity, branch) is about target t. A worktree id on both sides
+    decides; else the name in the same repo. A different MR or branch, on both sides, never matches."""
+    path = worktree_path(wid)
+    if not _same_repo(t["repo"], repo, loose) or _other_forge(t["forge"], forge, loose):
+        return False
+    mine = _project(t)
+    if not loose and mine and isinstance(repo, str) and repo and mine.lower() != repo.lower():
+        return False  # the decision's project (its repo, else its MR ref's) and the evidence's disagree
+    if t["worktree_id"] and path:  # Orca ids (repo::path) on both sides compare whole; else by path
+        both_ids = all(isinstance(x, str) and not x.startswith("/") for x in (wid, t["wid_raw"]))
+        if (wid != t["wid_raw"]) if both_ids else (path != t["worktree_id"]):
+            return False
+    elif not (t["workspace"] and name == t["workspace"]):
+        return False
+    elif not loose and not (mine and isinstance(repo, str) and repo):
+        return False  # a workspace name alone could be another repo's same-named checkout: both must name the project
+    return (mr is _ANY_MR or _same_mr(t["mr_id"], mr)) and not (t["branch"] and branch and t["branch"] != branch)
+
+
+def _match_log(t, e):
+    m = _MR_IN_REASON_RE.search(e["reason"]) if isinstance(e.get("reason"), str) else None  # cleanup's "MR !8 merged"
+    ref = e.get("mr") or (m and m.group(1))
+    forge = {"!": "gitlab", "#": "github"}.get(ref[:1]) if isinstance(ref, str) else None  # cleanup's sigil says which
+    forge = e["forge"] if isinstance(e.get("forge"), str) and e["forge"] else forge
+    wid = e["id"] if isinstance(e.get("id"), str) and e["id"] else e.get("path")  # orchestrate's merge: the whole repo::path id
+    if not _row_ok(e):
+        return False  # an entry whose own id and path disagree names no one checkout
+    theirs, mine = _log_project(e, ref, forge), _project(t)
+    if theirs and mine and theirs.lower() != mine.lower():
+        return False  # another project's, whatever path or name it shares (the decision's project: its repo, else its MR's)
+    return _same_target(t, e.get("name") or e.get("ws"), wid, theirs, _mr_ident(ref, forge=forge, project=_log_project(e)),
+                        e.get("branch"), forge)
+
+
+def _project(t):
+    """The decision's project: its repo, else its MR ref's (acme/widgets#7)."""
+    return t["repo"] or (t["mr_id"]["project"] if isinstance(t["mr_id"], dict) else None)
+
+
+def _named(t, e, forge=None):
+    """Whether a log entry names the decision's own checkout (its path) or project, not just a workspace name and a number
+    another repo's checkout could share. (_match_log has rejected any conflict between them.)"""
+    theirs = _log_project(e, e.get("mr") if isinstance(e.get("mr"), str) else None, forge)
+    return (isinstance(e.get("path"), str) and bool(e["path"]) and bool(t["worktree_id"])) or bool(_project(t) and theirs)
+
+
+def _log_project(e, ref=None, forge=None):
+    """The project a log entry names: its repo field (orchestrate's merges), else its qualified ref's (acme/widgets#7)."""
+    if isinstance(e.get("repo"), str) and e["repo"]:
+        return e["repo"]
+    ident = _mr_ident(ref, forge=forge) if ref is not None else None
+    return ident["project"] if isinstance(ident, dict) else None
+
+
+def _match_event(t, e):
+    if t["repo_h"] and e.get("repo_h") and e["repo_h"] != t["repo_h"]:
+        return False
+    if t["branch_h"] and e.get("branch_h") and e["branch_h"] != t["branch_h"]:
+        return False  # the same checkout, switched to another branch: its moves aren't this decision's
+    if t["wt_h"] and e.get("wt_h"):
+        return e["wt_h"] == t["wt_h"]
+    return bool(t["ws_h"] and t["repo_h"] and e.get("repo_h")) and e.get("ws_h") == t["ws_h"]  # by name: in the same repo
+
+
+def _row_mr(r):
+    """A scan row's MR identity (its ref, web URL and iid must agree with each other and its forge and project)."""
+    mr = r.get("mr")
+    if not isinstance(mr, dict) or not mr:
+        return None if mr is None or mr == {} else False
+    outer, inner = r.get("forge"), mr.get("forge")
+    if not all(f is None or isinstance(f, str) and f for f in (outer, inner)) or outer and inner and outer != inner:
+        return False  # a malformed forge, or the row's and its MR's disagree
+    ident = _mr_ident(mr.get("ref"), mr.get("web_url"), mr.get("iid"), outer or inner, r.get("project"))
+    return False if ident is None else ident  # an MR that names no MR (only its state) is anyone's: it matches none
+
+
+def _find_row(t, rows, check_mr=True, loose=False):
+    """The scan row about target t (its MR checked last: parsing it is the costly part)."""
+    return next((r for r in rows if isinstance(r, dict) and _row_ok(r) and _same_target(
+        t, r.get("name"), r.get("id"), r.get("project"), _ANY_MR, r.get("branch") if check_mr else None, r.get("forge"), loose)
+        and (not check_mr or _same_mr(t["mr_id"], _row_mr(r)))), None)
+
+
+def _path_taken(t, rows):
+    """Whether a scan row (any repo or forge) has the decision's checkout path."""
+    return bool(t["worktree_id"]) and any(isinstance(r, dict) and _row_path(r) == t["worktree_id"] for r in rows)
+
+
+def _row_path(r):
+    """A scan row's checkout path: from its id (repo::path or the path), else its path field (None when they disagree)."""
+    if not _row_ok(r):
+        return None
+    return worktree_path(r.get("id")) or (r["path"] if isinstance(r.get("path"), str) and r["path"] else None)
+
+
+def _row_ok(r):
+    """A row (or log entry) whose id and path, when both are given, name the same checkout."""
+    wid, path = r.get("id"), r.get("path")
+    return not (isinstance(wid, str) and wid and isinstance(path, str) and path and worktree_path(wid) != path)
+
+
+def _switched(t, rows):
+    """Whether the scan has the decision's checkout on another branch than the decision's."""
+    return bool(t["worktree_id"] and t["branch"]) and any(
+        isinstance(r, dict) and _row_path(r) == t["worktree_id"] and isinstance(r.get("branch"), str)
+        and r["branch"] and r["branch"] != t["branch"] for r in rows)
+
+
+def _gone(t, rows):
+    """Whether the decision's checkout is really gone, not just missing from the scan (which skips a detached or broken
+    one that is still there): its absolute path is confirmed missing, or the scan has another checkout there. A path that
+    can't be looked at (permissions) proves nothing."""
+    path = t["worktree_id"]
+    if not path or not os.path.isabs(path):
+        return False
+    if any(isinstance(r, dict) and not _row_ok(r) and path in (worktree_path(r.get("id")), r.get("path")) for r in rows):
+        return False  # a row at this path whose id and path disagree: what's there can't be told
+    if _path_taken(t, rows):
+        return True
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def _index(items, *keys):
+    """{value of any of keys: [items]}, so a target looks only at the evidence that may be about it."""
+    out: dict[Any, list[dict[str, Any]]] = {}
+    for e in items:
+        for k in keys:
+            if isinstance(e.get(k), str) and e[k]:
+                out.setdefault(e[k], []).append(e)
+    return out
+
+
+def _candidates(index, *values):
+    seen: dict[int, dict[str, Any]] = {}
+    for v in values:
+        for e in index.get(v, ()) if v else ():
+            seen[id(e)] = e
+    return list(seen.values())
+
+
+def _ask_index(recs):
+    """{(kind, step): [(asked at, target, id)]}: the questions a restuck check looks through."""
+    out: dict[tuple, list] = {}
     for r in recs:
-        prop = r.get("proposal")
-        if not prop or r["answer"] is None:
+        ts = _num(r.get("ts")) if isinstance(r, dict) else None
+        if ts is None or not isinstance(r.get("kind"), str) or not r["kind"] or str(r.get("key") or "").startswith("@undo:"):
             continue
-        verdict = by_id.get(reasked.get(r["id"])) if r["answer_via"] == "auto" else r
-        if verdict is None or verdict["answer"] is None:
+        try:
+            targets = _targets(r)
+        except Exception:  # noqa: BLE001 - a question too malformed to read (a lone surrogate) is no re-ask of anything
             continue
-        right = verdict["choice"] == prop["index"]
-        k = out.setdefault(r["kind"], {"n": 0, "right": 0, "bands": {b: {"n": 0, "right": 0} for b in ("auto", "suggest", "ask")}})
-        for s in (k, k["bands"][band(prop["prob"])]):
-            s["n"] += 1
-            s["right"] += right
+        for t in targets:
+            if t["step"] and not t["bad"]:  # a malformed question is no re-ask of anything
+                out.setdefault((r["kind"], t["step"]), []).append((ts, t, r.get("id")))
+    return out
+
+
+def _load_outcome_context(recs, min_t0, now):
+    """Read the local journals once for one batch of +24 h outcome evaluations."""
+    # strictly: an unreadable audit would hide an undo, and a decision undone in its window must not be scored
+    autos = [e for e in _read_strict(STATE / "autonomy.jsonl") if e.get("act") == "auto"]
+    auto_by_rec = {e["record"]: e for e in autos if not e.get("cancelled") and isinstance(e.get("record"), str)}
+    keys = {e["id"]: e.get("key") for e in autos if isinstance(e.get("id"), str)}  # an @undo: re-ask's original key
+    last: dict[str, Any] | None = None
+    with contextlib.suppress(OSError, ValueError):
+        parsed = json.loads((STATE / "last.json").read_text(errors="replace"))
+        if isinstance(parsed, dict) and isinstance(parsed.get("rows"), list):  # a scan without rows is no inventory
+            last = parsed
+    # strictly too: evidence that couldn't be read would be scored as none, for good
+    logs = [e for e in _read_strict(STATE / "log.jsonl") if _in_window(e.get("ts"), min_t0, now)]
+    base = STATE / "diag" / "events.jsonl"
+    events = [e for f in [base, *(Path(f"{base}.{i}") for i in range(1, diag.KEEP + 1))] for e in _read_strict(f)
+              if e.get("kind") == "step_move" and _in_window(e.get("ts"), min_t0, now)]
+    return {"autonomy_by_rec": auto_by_rec, "autonomy_keys": keys, "last_ts": _ts_secs(last.get("ts")) if last else None,
+            "last_rows": last["rows"] if last else None, "logs": _index(logs, "name", "ws", "path"),
+            "events": _index(events, "ws_h", "wt_h"), "asks": _ask_index(recs)}
+
+
+def _is_revert_entry(e):
+    if e.get("reverted") is True:
+        return True
+    if e.get("ok") is False:
+        return False
+    # a merge command's line names paths (/opt/revert-123/scripts/audit.py, spaces and all): it says the merge ran, no more;
+    # elsewhere a word in a path or ref (cleanup's "branch merged into origin/revert-123") says nothing either
+    did = e["did"] if isinstance(e.get("did"), str) else ""
+    m = _MERGE_CMD_RE.match(did)
+    texts = [did[m.end():] if m else did, e.get("reason")]  # the command itself (paths and all) is argv: what follows it counts
+    return any(isinstance(v, str) and _REVERT_RE.search(" ".join(w for w in v.split() if "/" not in w))
+               and "not reverted" not in v.lower() for v in texts)
+
+
+def _cleanup_merged(e):
+    """A removal cleanup made because the work merged ("MR !8 merged", "no MR/PR, branch merged into ...")."""
+    return e.get("removed") is True and bool(_MERGED_REASON_RE.search(str(e.get("reason") or "")))
+
+
+def _dict(x):
+    return x if isinstance(x, dict) else {}
+
+
+def _merge_log(t, e):
+    """A successful merge command orchestrate logged, by a forge the decision's can be (glab's merge isn't a GitHub PR's)."""
+    m = _MERGE_CMD_RE.match(e["did"]) if e.get("ok") is True and isinstance(e.get("did"), str) else None
+    if m is None:
+        return False
+    forge = {"gh": "github", "glab": "gitlab"}.get(m[1] or m[2] or "", m[3])
+    sigil = t["mr_id"]["sigil"] if isinstance(t["mr_id"], dict) else ""  # a decision with no forge field: its MR's sigil says
+    # which checkout or project merged: a bare "fix" + "#7" could be another repo's #7 under the same name, and a merge
+    # naming no MR could be any of the checkout's (an entry without them credits nothing)
+    if t["mr_id"] and not isinstance(_mr_ident(e.get("mr")) if e.get("mr") else None, dict):
+        return False
+    arg = e["did"][m.end():].split()[:1] if m[1] or m[2] else []  # gh pr merge 8: the number it merged
+    logged = _mr_ident(e.get("mr")) if e.get("mr") else None
+    if arg and arg[0].lstrip("#!").isdigit() and isinstance(logged, dict) and arg[0].lstrip("#!") != logged["num"]:
+        return False  # the entry's command and its MR disagree
+    return _named(t, e, forge) and not _other_forge(t["forge"], forge) and not (sigil and sigil != _FORGE_SIGIL[forge])
+
+
+def _done_counts(t, row):
+    """Reaching `done` moved the work on when there was no MR to have been closed instead, or this scan shows a review of
+    yours still open (approved: greenlight sends a closed one to done too). An authored MR that merged is `merged`.
+    Never for cleanup's own question: it asks about work already done or approved."""
+    mr = _dict((row or {}).get("mr"))
+    if t["cleanup"]:
+        return False
+    return (not t["mr"] and not mr) or ("review" in (t["role"], mr.get("role")) and str(mr.get("state") or "").lower() in ("opened", "open"))
+
+
+def _moved_on(t, e, row):
+    """A step_move out of the decision's own step (a custom one by its hash: the trail names both ends "custom") to any but error."""
+    tok, h = t["step_tok"]
+    to = e.get("to")
+    return e.get("kind") == "step_move" and e.get("step") == tok and e.get("step_h") == h \
+        and isinstance(to, str) and bool(to) and to != "error" and not (to == tok and tok != "custom") \
+        and (to != "done" or _done_counts(t, row))
+
+
+def _classify(rec_id, t, t0, until, ev, row, rows):
+    """One target's outcome from the evidence inside [t0, until]: ev = (log entries, step moves, later questions of the
+    same kind on the same step) about it; rows = this scan's rows when it stands for +24 h, else None."""
+    logs, events, asks = ev
+    if rows is not None and _switched(t, rows):  # the checkout is on another branch now: only moves hashed to this one count
+        events = [e for e in events if t["branch_h"] and e.get("branch_h") == t["branch_h"]]
+    mr = _dict((row or {}).get("mr"))
+    if mr.get("state") == "reverted" or any(_is_revert_entry(e) for e in logs) or any(e.get("to") == "reverted" for e in events):
+        return "reverted"
+    for ots, ot, oid in asks:
+        if oid != rec_id and t0 < ots <= until and _same_target(t, ot["workspace"], ot["wid_raw"], ot["repo"], ot["mr_id"], ot["branch"], ot["forge"]):
+            return "restuck"
+    # the scan credits a merge only by the forge's own time, inside the window, of an MR it names (a row's bare
+    # {"state": "merged"} could be anyone's): an untimed snapshot taken later can't say the merge came in time
+    merged_at = _ts_secs(mr.get("merged_at")) if mr.get("state") == "merged" else None
+    timed = merged_at is not None and t0 <= merged_at <= until and isinstance(_row_mr(row), dict)
+    # the scan names this MR as merged outside the window: a command or cleanup entry can't say it merged inside it
+    contradicted = merged_at is not None and not timed and isinstance(_row_mr(row), dict)
+    if t["step"] != "done" and not contradicted and (
+            timed or any(_cleanup_merged(e) and _named(t, e) and _in_window(e.get("merged_at"), t0, until) for e in logs)
+            or any(_merge_log(t, e) for e in logs)):
+        return "merged"
+    if t["mr"] and t["step"] == "review" and not t["cleanup"] and any(e.get("removed") is True and _APPROVED_RE.search(str(e.get("reason") or ""))
+                                              for e in logs):
+        return "advanced"  # cleanup took a review you approved ("MR !7 approved by me")
+    # cleanup took it because its MR merged, at a time it didn't log or outside the window: not this decision's doing,
+    # and no removal it caused either
+    if any(e.get("removed") is True and not _cleanup_merged(e) for e in logs):
+        return "removed"
+    # merged after +24 h (or at a time the scan doesn't give): the scan's step is where the merge took it, not where the
+    # decision did; and only a step's name counts
+    cur = None if mr.get("state") == "merged" and (merged_at is None or merged_at > until or not isinstance(_row_mr(row), dict)) \
+        else _dict(_dict(row).get("next")).get("step")
+    cur = cur if isinstance(cur, str) else None
+    # step moves carry the path's hash, not its repo or forge: once the scan has another checkout there, or this one on
+    # another branch, a move without the branch's hash is ambiguous
+    replaced = rows is not None and _find_row(t, rows, check_mr=False) is None and _path_taken(t, rows)
+    if t["step"] and (cur and cur not in ("error", t["step"]) and (cur != "done" or _done_counts(t, row))
+                      or (not replaced and any(_moved_on(t, e, row) for e in events))):
+        return "advanced"  # a move inside the window outweighs the checkout missing from a scan taken after it
+    if any(_cleanup_merged(e) for e in logs):
+        return "unknown"  # cleanup took it for a merge this decision can't claim: its checkout being gone is no removal either
+    if rows is not None and _find_row(t, rows, check_mr=False, loose=True) is None and _gone(t, rows):
+        return "removed"
+    return "unknown"
+
+
+def _eval_target(rec, t, t0, now, ctx):
+    # what happened inside the +24 h window; last.json (this tick's scan) stands for +24 h only while now is close to it,
+    # so a backlog scored days late goes on the journals alone
+    until, scan_ts = min(now, t0 + OUTCOME_HORIZON), ctx["last_ts"]
+    rows = ctx["last_rows"] if (ctx["last_rows"] is not None and scan_ts is not None and now - until <= LAST_SCAN_SLACK
+                                and until - LAST_SCAN_SLACK <= scan_ts <= now + CLOCK_SKEW) else None
+    if t["bad"]:
+        return "unknown"
+    row = _find_row(t, rows) if rows is not None else None
+    if row is not None and row.get("_stale_forge"):
+        row = None  # its forge facts (MR state, step) are a failed listing's leftovers: it says the checkout is there, no more
+    # (a cleanup removal for a merge counts by when it merged, so one logged after +24 h is looked at too)
+    logs = [e for e in _candidates(ctx["logs"], t["workspace"], t["worktree_id"])
+            if (_in_window(e.get("ts"), t0, until) or _cleanup_merged(e) and _in_window(e.get("ts"), t0, now)) and _match_log(t, e)]
+    events = [e for e in _candidates(ctx["events"], t["ws_h"], t["wt_h"])
+              if _in_window(e.get("ts"), t0 + 1, until) and _match_event(t, e)]  # t0 is whole seconds: the act's second is ambiguous
+    asks = ctx["asks"].get((rec.get("kind") if isinstance(rec.get("kind"), str) else None, t["step"]), [])
+    return _classify(rec.get("id"), t, t0, until, (logs, events, asks), row, rows)
+
+
+def _cleanup_question(t, ctx):
+    """Whether cleanup asked it (key @cleanup); undo's re-ask (@undo:<auto id>) by the key of the auto answer it undid,
+    else (that entry gone) by its kind."""
+    key = str(t["key"] or "")
+    if not key.startswith("@undo:"):
+        return key == "@cleanup"
+    aid = key[len("@undo:"):]
+    return ctx["autonomy_keys"][aid] == "@cleanup" if aid in ctx["autonomy_keys"] else t["kind"] == "cleanup"
+
+
+def evaluate_outcome(rec, ctx, now):
+    """One carried-out decision's +24 h result: advanced, restuck, merged, removed, reverted or unknown (None: not carried out)."""
+    t0 = _carried_out_at(rec)
+    if t0 is None:
+        return None
+    undone = _num((ctx["autonomy_by_rec"].get(rec.get("id")) or {}).get("undone"))
+    if undone is not None and undone <= t0 + OUTCOME_HORIZON:
+        return None  # you took it back inside the window: whether it ran (orchestrate.left_it) isn't known, so no outcome
+    outs = [_eval_target(rec, t | {"cleanup": _cleanup_question(t, ctx)}, t0, now, ctx) for t in _targets(rec)]
+    if "reverted" in outs:
+        return "reverted"
+    if "restuck" in outs:
+        return "restuck"
+    known = [o for o in outs if o != "unknown"]
+    if not known:
+        return "unknown"
+    if all(o == "merged" for o in known):
+        return "merged"
+    if any(o in GOOD_OUTCOMES for o in known):
+        return "advanced"
+    return "removed"
+
+
+def record_outcomes(now=None):
+    """Record the +24 h outcome of every carried-out decision that's due, on decisions.jsonl and on autonomy.jsonl's auto
+    answers. Scored from a snapshot outside the lock; written under it, once. Returns what it recorded."""
+    now_ts = time.time() if now is None else float(now)
+    snapshot = [r for r in load() if isinstance(r, dict) and r]
+    ids = collections.Counter(r.get("id") for r in snapshot if isinstance(r.get("id"), str))
+    due = [(r, t0) for r in snapshot if isinstance(r.get("id"), str) and r["id"] and ids[r["id"]] == 1  # a shared id: whose is it?
+           and r.get("outcome") is None and r.get("outcome_at") is None and (t0 := _carried_out_at(r)) is not None
+           and now_ts >= t0 + OUTCOME_HORIZON + 1]  # answered is whole seconds
+    scored = {}
+    if due:
+        ctx = _load_outcome_context(snapshot, min(t0 for _, t0 in due), now_ts)
+        for r, _ in due:  # None: undone in the window, settled with no outcome
+            try:
+                scored[r["id"]] = evaluate_outcome(r, ctx, now_ts)
+            except Exception as e:  # noqa: BLE001 - one malformed record stays unscored; the rest still land
+                diag.event("outcome_skip", **diag.failure(e))
+    recorded: list[dict[str, Any]] = []
+    if scored:
+        with book() as recs:
+            if [r for r in recs if isinstance(r, dict) and r] != snapshot:  # a record changed (answered, carried out, asked again)
+                return []  # since the snapshot: the next tick scores it from what's there then
+            if any(v is not None for v in scored.values()):
+                (STATE / _PENDING_COPY).touch()  # before the write (else no write): the copy is owed even if we die right after
+            for r in recs:
+                if isinstance(r, dict) and r.get("outcome") is None and r.get("outcome_at") is None and isinstance(r.get("id"), str) and r["id"] in scored:
+                    r["outcome_at"] = int(now_ts)
+                    if scored[r["id"]] is None:
+                        continue
+                    r["outcome"] = scored[r["id"]]
+                    recorded.append({"id": r["id"], "kind": r.get("kind") if isinstance(r.get("kind"), str) else None,
+                                     "workspace": r.get("workspace") if isinstance(r.get("workspace"), str) else None,
+                                     "outcome": r["outcome"], "outcome_at": r["outcome_at"]})
+    # the copy is owed until it lands: a failed one (a full disk) is repaired on the next run, even with nothing new scored
+    if recorded or (STATE / _PENDING_COPY).exists():
+        _sync_autonomy_outcomes(bool(recorded))
+    return recorded
+
+
+def _cal_bucket():
+    return {"n": 0, "right": 0}
+
+
+def _out_bucket():
+    return {"outcome_n": 0, "outcome_good": 0}
+
+
+def calibrate(recs=None):
+    """Empirical agreement and outcome rates of decisions per kind and P band:
+    {kind: {n, right, acc, outcome_n, outcome_good, outcome_rate, bands: {auto|suggest|ask: {n, right, acc}},
+    outcome_bands: {auto|suggest|ask: {outcome_n, outcome_good, outcome_rate}}}}.
+    Right: you picked the proposed option. Outcome rate: (advanced + merged) / known outcomes."""
+    recs = load() if recs is None else recs
+    reasked = {e["record"]: e.get("reasked_record") for e in _read_strict(STATE / "autonomy.jsonl")  # unreadable: raises
+               if e.get("undone") and isinstance(e.get("record"), str) and isinstance(e.get("reasked_record"), str | type(None))}
+    recs = [r for r in recs if isinstance(r, dict)]
+    by_id = {r["id"]: r for r in recs if isinstance(r.get("id"), str) and r["id"]}
+    out: dict[str, dict[str, Any]] = {}
+    for r in recs:
+        if r.get("answer") is None or not isinstance(r.get("kind"), str) or not r["kind"]:
+            continue
+        prop = r.get("proposal") if isinstance(r.get("proposal"), dict) else None
+        rid = r.get("id") if isinstance(r.get("id"), str) else None
+        verdict = (by_id.get(reasked.get(rid)) if r.get("answer_via") == "auto" else r) if prop else None
+        # an agreement sample needs the proposed index; the answer's choice None (typed, no option) is a disagreement
+        has_agree = bool(prop and verdict is not None and verdict.get("answer") is not None
+                         and isinstance(prop.get("index"), int) and not isinstance(prop["index"], bool))
+        out_val = r.get("outcome")
+        has_outcome = isinstance(out_val, str) and out_val in KNOWN_OUTCOMES
+        if not has_agree and not has_outcome:
+            continue
+        k = out.setdefault(r["kind"], {**_cal_bucket(), **_out_bucket(), "bands": {b: _cal_bucket() for b in BANDS},
+                                       "outcome_bands": {b: _out_bucket() for b in BANDS}})
+        bname = (band(prop["prob"]) if prop and _num(prop.get("prob")) is not None
+                 else "auto" if r.get("answer_via") == "auto" else None)
+        if has_agree and bname is not None and verdict is not None and prop:
+            right = int(verdict.get("choice") == prop["index"])
+            for s in (k, k["bands"][bname]):
+                s["n"] += 1
+                s["right"] += right
+        if has_outcome:
+            good = int(out_val in GOOD_OUTCOMES)
+            for s in ([k, k["outcome_bands"][bname]] if bname is not None else [k]):
+                s["outcome_n"] += 1
+                s["outcome_good"] += good
     for k in out.values():
         for s in [k, *k["bands"].values()]:
             s["acc"] = round(s["right"] / s["n"], 3) if s["n"] else None
+        for s in [k, *k["outcome_bands"].values()]:
+            s["outcome_rate"] = round(s["outcome_good"] / s["outcome_n"], 3) if s["outcome_n"] else None
     return out
+
+
+def format_calibrate(cal):
+    """Human-readable calibration lines showing both agreement rate and outcome rate per kind and band."""
+    lines = []
+    for k, v in sorted(cal.items()):
+        agree = f"{v['right']}/{v['n']} right ({v['acc']:.0%})" if v.get("n") else "0/0 right (-)"
+        out_s = f"  {v['outcome_good']}/{v['outcome_n']} ok ({v['outcome_rate']:.0%})" if v.get("outcome_n") else ""
+        parts = []
+        for b in BANDS:
+            x = {**(v.get("bands") or {}).get(b, {}), **(v.get("outcome_bands") or {}).get(b, {})}
+            if x.get("n") and x.get("outcome_n"):
+                parts.append(f"{b} {x['right']}/{x['n']} ({x['outcome_good']}/{x['outcome_n']} ok)")
+            elif x.get("n"):
+                parts.append(f"{b} {x['right']}/{x['n']}")
+            elif x.get("outcome_n"):
+                parts.append(f"{b} {x['outcome_good']}/{x['outcome_n']} ok")
+        lines.append(f"{k:18} {agree}{out_s}   {'  '.join(parts)}".rstrip())
+    return lines
 
 
 def resolve(key, why, withdraw=None):
@@ -713,9 +1383,15 @@ def main():
         cal = calibrate()
         if "--json" in sys.argv:
             return print(json.dumps(cal, indent=1))
-        for k, v in sorted(cal.items()):
-            bands = "  ".join(f"{b} {x['right']}/{x['n']}" for b, x in v["bands"].items() if x["n"])
-            print(f"{k:18} {v['right']}/{v['n']} right ({v['acc']:.0%})   {bands}")
+        for line in format_calibrate(cal):
+            print(line)
+        return
+    if cmd == "outcomes":
+        rec_out = record_outcomes()
+        if "--json" in sys.argv:
+            return print(json.dumps(rec_out, indent=1))
+        for o in rec_out:
+            print(f"{o['id']}  {o['kind'] or '-':18} {o['workspace'] or '-':24} {o['outcome']}")
         return
     recs = [r for r in load() if "--open" not in sys.argv or is_open(r)]
     if "--json" in sys.argv:

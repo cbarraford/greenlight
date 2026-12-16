@@ -216,6 +216,7 @@ def test_ping_tier1_auto_and_undo_atomicity(autonomy_env, monkeypatch):
     question = decisions.split_options(again["text"])[0]
     decisions.heard(f'(Replying to your question: "{question}")\nkeep draft')
     assert decisions.calibrate()["keep-draft"]["bands"]["auto"] == {"n": 1, "right": 1, "acc": 1.0}
+    assert decisions.calibrate()["keep-draft"]["outcome_bands"]["auto"] == {"outcome_n": 0, "outcome_good": 0, "outcome_rate": None}
     assert _cli("undo", "nope").returncode != 0
 
     # a grouped (@) ping answered for you asks again on undo, though its key was pinged within the flap window

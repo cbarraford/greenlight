@@ -13,7 +13,7 @@ python3 scripts/diag.py summary              # version, env, config shape, error
 python3 scripts/diag.py errors --since 24h   # failures grouped by component, kind, exception type, class and code location
 python3 scripts/diag.py tail -n 50 [--kind cmd] [--since 1h] [--run ID]   # raw events, oldest first
 python3 scripts/diag.py doctor               # setup checks: glab/gh auth, agent CLIs, disk, automations timer, dead pid files
-python3 scripts/diag.py bench --since 30d    # scorecard per harness/model/step/repo_h: first-pass audit, verify grade, rounds, retries, dwell, spend
+python3 scripts/diag.py bench --since 30d    # scorecard per harness/model/step/repo_h: first-pass audit, verify grade, rounds, retries, dwell, spend, decision outcome rate
 ```
 
 Use `uv run --no-project python` in place of `python3` when uv is there. On a remote host (the app's `GREENLIGHT_HOST`), run these on

@@ -1059,10 +1059,21 @@ out = orchestrate.tick()
 assert seq == ["adopt.py", "greenlight.py"] and out["error"].startswith("scan failed"), (seq, out)
 seq.clear()
 (HOME / "last.json").write_text(json.dumps({"rows": [row("ready", step="ready", owner="greenlight", action="mark ready", nxt={"cmd": ["gh", "pr", "ready", "1"]})]}))
+with greenlight.decisions.book() as _book:  # a decision answered two days ago: due for its +24 h outcome
+    _book.append({"id": "due-1", "ts": time.time() - 2 * 86400, "kind": "ready", "workspace": "ready", "step": "ready",
+                  "answer": "mark ready", "answered": time.time() - 2 * 86400})
 orchestrate.script = lambda name, *a, timeout=0: (seq.append(name), (0, "- ✓ gone [b] — merged" if name == "cleanup.py" else ""))[1]
 out = orchestrate.tick()
 assert seq == ["adopt.py", "greenlight.py", "cleanup.py"] and out["owners"] == {"greenlight": 1}, (seq, out)
 assert out["phases"]["tasks"] == {"ok": True, "done": []}, out  # Chief's task watch runs each tick; no tasks: nothing to do
+assert out["phases"]["outcomes"] == {"ok": True, "done": ["ready unknown"]}, out  # a full tick scores the decisions that are +24 h old
+assert next(r for r in greenlight.decisions.load() if r.get("id") == "due-1")["outcome"] == "unknown"
+assert orchestrate.tick()["phases"]["outcomes"] == {"ok": True, "done": []}  # once each
+real_record_outcomes = greenlight.decisions.record_outcomes
+greenlight.decisions.record_outcomes = lambda: (_ for _ in ()).throw(OSError("disk full"))
+out = orchestrate.tick()
+assert not out["phases"]["outcomes"]["ok"] and "error" not in out, out  # the ledger never fails the tick
+greenlight.decisions.record_outcomes = real_record_outcomes
 orchestrate.script = lambda name, *a, timeout=0: (1, "cleanup broke") if name == "cleanup.py" else (0, "")
 assert orchestrate.tick()["error"] == "cleanup failed"  # the scheduler must report a failed run
 orchestrate.script = lambda name, *a, timeout=0: (1, "adopt broke") if name == "adopt.py" else (0, "")
@@ -1893,5 +1904,23 @@ try:
 finally:
     orchestrate.script = _real_script
 print("safety tick ok")
+
+# A merge _act_cmd runs logs its checkout, project, forge and branch: the outcome ledger (decisions.py) credits it to the decision
+# about that MR alone, and refuses an entry whose path and id disagree.
+import decisions  # noqa: E402
+with mock.patch.object(orchestrate, "guard_merge", lambda r, cmd, snap, peers: (cmd, None)), \
+        mock.patch.object(orchestrate, "run_cmd", lambda cmd: (True, "ok")), \
+        mock.patch.object(ws_state, "record_activity", lambda *a, **k: None), mock.patch.object(greenlight, "note", lambda *a, **k: None):
+    for _ml_row, _ml_want, _ml_ok in [
+        ({"id": "/w/a/fix", "path": "/w/a/fix"}, {"path": "/w/a/fix", "repo": "acme/widgets", "forge": "github", "mr": "#7"}, True),
+        ({"id": "acme/widgets::/w/fix", "path": "/w/fix", "branch": "beta"},  # a repo::path id: the bare path, the id and the branch
+         {"path": "/w/fix", "id": "acme/widgets::/w/fix", "branch": "beta"}, True),
+        ({"id": "/w/a/fix", "path": "/w/b/fix", "branch": "b"}, {"path": "/w/b/fix", "id": "/w/a/fix"}, False),  # kept, so refused
+    ]:
+        _ml = {"name": "fix", "project": "acme/widgets", "forge": "github", "next": {"step": "merge"}, "mr": {"sha": "abc"}} | _ml_row
+        orchestrate._act_cmd(_ml, "fix", {"cmd": ["gh", "pr", "merge", "7"], "action": "merge"}, "fix", "#7", {}, [])
+        _ml_e = [json.loads(x) for x in orchestrate.LOG.read_text().splitlines()][-1]
+        assert {k: _ml_e.get(k) for k in _ml_want} == _ml_want, _ml_e
+        assert decisions._row_ok(_ml_e) is _ml_ok, _ml_e
 
 print("test_orchestrate ok")

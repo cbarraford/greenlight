@@ -5147,15 +5147,7 @@ def _log_full_send_call(fs, prop, kind, audit_id):
         print(f"full send log: {e}", file=sys.stderr)
 
 
-_KNOWN_PING_KINDS = frozenset(
-    diag.STEPS
-    | {s.replace("_", "-") for s in diag.STEPS}
-    | {"agent-stuck", "agent-stalled", "agent-waiting", "asked", "audit-blocked", "auth-outage", "automation-failed",
-       "bughunt-summary", "check-in", "ci-outage", "cleanup", "delete-workspace", "forge-outage", "keep-draft",
-       "merge-held", "milestone", "proactive", "rereview", "review-request", "review-verdict", "signoff", "task-due", "task-stalled",
-       "trust", "trust-prompt", "watch",
-       "custom", "other"}
-)
+_KNOWN_PING_KINDS = diag.KNOWN_KINDS
 
 
 def _outbox_kind(kind, key, decision_ws, text, decisions_mod, resolved=None):
@@ -5208,7 +5200,8 @@ def _dedupe_ping(text, key, display_ws, decision_ws, kind, decisions_mod, delive
 
 def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta=None):
     """Record and deliver asks.compose's question, or the answer it gives itself. An answer that is the caller's own option comes
-    back as {"auto": option}, for the caller to act on; any other is carried out by asks.run_answers."""
+    back as {"auto": option}, for the caller to act on; any other is carried out by asks.run_answers. Never one for a kind whose
+    outcome rate keeps it below tier 1 (autonomy.outcome_holds): that's asked."""
     decisions_mod = _mod("decisions")
     ev = ({"text": q["text"], "raw": q["raw"]} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {})
           | delivery_meta)
@@ -5229,6 +5222,8 @@ def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta
         _mod("autonomy").record_loop_hold(q["loop"], kind, q["raw"], key, display_ws)
     if q["auto"] is not None and q.get("kind") and decisions_mod.slug(next((r["kind"] for r in decisions_mod.load() if r["id"] == rid), "")) != q["kind"]:
         q = q | {"auto": None}  # the scan moved on while the model wrote: the record isn't the kind the bar and NEVER_AUTO saw
+    if q["auto"] is not None and _outcome_held(rid, decisions_mod):
+        q = q | {"auto": None}
     if q["auto"] is not None:
         act = q["acts"][q["auto"]]
         a = _mod("autonomy").act(rid, {"choice": act["label"], "kind": kind, "prob": conf, "provider": "fullsend", "raw": q["raw"]}, q["text"], key,
@@ -5242,6 +5237,18 @@ def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta
     if key:
         pinged(pinged() | {key: int(time.time())})
     return {"asked": rid}
+
+
+def _outcome_held(rid, decisions_mod):
+    """Whether the kind the saved record rid has (what calibrate counts it under) is held below tier 1 by its outcome rate.
+    The journal is read strictly: one that can't be read (or a record that isn't there) can't vouch for an answer."""
+    try:
+        recs = decisions_mod._read_strict(decisions_mod.file())
+        rec_kind = next(r.get("kind") for r in recs if r.get("id") == rid)
+        return not isinstance(rec_kind, str) or not rec_kind or _mod("autonomy").outcome_holds(rec_kind, decisions_mod.calibrate(recs))
+    except Exception as e:  # noqa: BLE001 - asked instead
+        print(f"autonomy: {e}", file=sys.stderr)
+        return True
 
 
 def _recover_auto(text, key, decisions_mod, autonomy_mod):

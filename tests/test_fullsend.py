@@ -4491,3 +4491,82 @@ def test_rewrite_review_exposes_ignored_gitlink(rewrite_review_case):
     assert any(marker in evidence["range-diff"] for marker in (" < ", " ! "))
     assert f"+Subproject commit {base}" in evidence["old PR"]
     assert f"-Subproject commit {base}" in evidence["tree diff"]
+
+
+# The outcome ledger (decisions.record_outcomes) caps Full send's own answers: a kind whose answers didn't move the work on is asked.
+
+
+@pytest.fixture()
+def outcome_home(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr(autonomy, "decide", None)
+    monkeypatch.setattr(greenlight.diag, "_leak", False)
+    monkeypatch.setattr(greenlight.diag, "app_path", lambda: gl_home / "no-app.jsonl")
+    monkeypatch.setattr(greenlight, "_full_send_of", lambda keys, generation=False: None)
+    return gl_home
+
+
+def _write(f: Path, recs: list[dict[str, Any]]) -> None:
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("".join(json.dumps(r) + "\n" for r in recs))
+
+
+def _outcome_history(good: int) -> list[dict[str, Any]]:
+    """20 agreeing high-band keep-draft answers, `good` of which moved the work on (the outcome ledger's tests use the same)."""
+    prop = {"choice": "keep draft", "index": 0, "prob": .99, "tier": 2, "provider": "history"}
+    t = 1_800_000_000 - 86400 - 3600
+    return [{"id": str(i), "ts": t - 60, "via": "ping", "key": f"k-{i}", "kind": "keep-draft", "question": "Dispatch again?",
+             "options": ["dispatch again", "leave it"], "workspace": f"ws-{i}", "repo": "acme/widgets", "step": "threads", "mr": f"!{i}",
+             "answer": "keep draft", "answered": t, "answer_via": "inbox", "choice": 0, "closed": None, "proposal": prop,
+             "outcome": "advanced" if i < good else "restuck"} for i in range(20)]
+
+
+def test_full_send_auto_answer_honors_the_outcome_cap(outcome_home: Path) -> None:
+    text = "ws-z: the agent is stuck.\nOptions: dispatch again | leave it"
+    q = {"text": text, "raw": "ws-z: the agent is stuck.", "options": ["dispatch again", "leave it"],
+         "shown": ["dispatch again", "leave it"], "acts": [{"id": "o0", "label": "dispatch again"}, {"id": "o1", "label": "leave it"}],
+         "auto": 0}
+    for good, auto in ((2, False), (20, True)):
+        hist = [{**r, "kind": "agent-stuck", "answer": "dispatch again"} for r in _outcome_history(good)]
+        _write(outcome_home / "decisions.jsonl", hist)
+        _write(outcome_home / "autonomy.jsonl", [])
+        (outcome_home / "outbox.jsonl").write_text("")
+        got = greenlight._ping(text, key="@stuck:ws-z", ws=["ws-z"], kind="agent-stuck", q=dict(q))
+        assert bool(got.get("auto")) is auto, (good, got)
+        assert bool(autonomy.audit_log()) is auto and bool(greenlight.outbox_events()[-1].get("auto")) is auto, good
+        assert decisions.load()[-1].get("answer_via") == ("auto" if auto else None), good
+
+
+def test_full_send_hold_fails_closed_on_an_unreadable_journal(outcome_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write(outcome_home / "decisions.jsonl", [])
+
+    def unreadable(path: Path) -> list[dict[str, Any]]:
+        raise OSError(5, "EIO")
+    monkeypatch.setattr(decisions, "_read_strict", unreadable)
+    text = "ws-z: the agent is stuck.\nOptions: dispatch again | leave it"
+    q = {"text": text, "raw": "ws-z: the agent is stuck.", "options": ["dispatch again", "leave it"],
+         "shown": ["dispatch again", "leave it"], "acts": [{"id": "o0", "label": "dispatch again"}, {"id": "o1", "label": "leave it"}],
+         "auto": 0}
+    got = greenlight._send_composed(q, "@stuck:ws-z", ["ws-z"], ["ws-z"], "agent-stuck", {"kind": "agent-stuck"})
+    assert "auto" not in got and not autonomy.audit_log(), got
+    assert decisions.load()[-1]["id"] == got["asked"] and greenlight.outbox_events()[-1]["record"] == got["asked"]  # asked, delivered
+
+
+def test_full_send_outcome_hold_uses_the_kind_the_record_was_saved_under(outcome_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The scan moved (threads -> ci_green) while the question was written: the record says ci_green, so ci_green's rate holds it."""
+    _write(outcome_home / "decisions.jsonl", [{**r, "kind": "ci_green"} for r in _outcome_history(0)])
+    asked = decisions.asked
+
+    def asked_as_ci_green(*a: Any, **kw: Any) -> str:
+        rid = asked(*a, **kw)
+        with decisions.book() as recs:
+            next(r for r in recs if r["id"] == rid)["kind"] = "ci_green"
+        return rid
+    monkeypatch.setattr(decisions, "asked", asked_as_ci_green)
+    q = {"text": "ws-z: stuck.\nOptions: Tell it | leave it", "raw": "ws-z: stuck.", "options": [], "shown": ["Tell it", "leave it"],
+         "acts": [{"id": "tell", "label": "Tell it", "say": "go on"}, {"id": "leave", "label": "leave it"}], "auto": 0}
+    got = greenlight._send_composed(dict(q), "ws-z", ["ws-z"], ["ws-z"], None, {"kind": "threads"})
+    assert got.get("asked") and not autonomy.audit_log(), got
+    assert decisions.is_open(next(r for r in decisions.load() if r["id"] == got["asked"]))
+    _write(outcome_home / "decisions.jsonl", [{**r, "kind": "ci_green"} for r in _outcome_history(20)])  # a healthy ci_green: answered
+    got = greenlight._send_composed(dict(q), "ws-z", ["ws-z"], ["ws-z"], None, {"kind": "threads"})
+    assert [e["kind"] for e in autonomy.audit_log() if e.get("act") == "auto"] == [None], got

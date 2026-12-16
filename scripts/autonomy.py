@@ -6,7 +6,8 @@ A question of a known kind (KINDS) gets a proposal before it's pinged:
 
     P = how likely you'd pick its top option: past answers to the same kind (decisions.jsonl) plus the
         system-one model's pick (decide.choice, given those answers and memory/MEMORY.md as context),
-        capped by how often proposals like it turned out right (calibrate)
+        capped by how often proposals like it turned out right (calibrate), and by how often decisions like it moved
+        the work on within 24 h (their outcome rate, once 10 are known: decisions.py outcomes)
     Tier 1  P >= 0.95, the option is inert, and you opted the kind in (Settings → Autonomy):
             greenlight answers it itself, logs it in autonomy.jsonl, and the app can ask you again
     Tier 2  0.65 <= P < 0.95 (or 0.95+ but not opted in): asked, with that option preselected and a badge
@@ -41,6 +42,7 @@ proposals rest on past answers alone.
 import contextlib
 import fcntl
 import json
+import math
 import os
 import re
 import sys
@@ -82,6 +84,7 @@ DELIVERY_KINDS = tuple(dict.fromkeys((*DELIVERY_DEFAULTS, *KINDS, *PROACTIVE)))
 T1, T2 = decisions.T1, decisions.T2
 MODEL_WEIGHT = 4      # the model's pick counts as this many past answers
 MIN_BAND = 5          # proposals in a tier before its measured accuracy caps P
+MIN_OUTCOMES = 10     # carried-out decisions with a known +24 h outcome before their outcome rate caps P
 GRADUATE = 10         # tier-1-strength proposals, right >= T1 of the time, before a kind is suggested for opt-in
 HALF_LIFE = 14 * 86400  # the gate forgets a dismissal (and an answer) by half every two weeks
 STALE = 24 * 3600     # a proactive question left unanswered this long was ignored
@@ -260,7 +263,7 @@ def audit_log():
     if not f.exists():
         return []
     out = []
-    for line in f.read_text().splitlines():
+    for line in f.read_text(errors="replace").splitlines():  # one bad byte mustn't hide (or block copies to) every entry
         if line.strip():
             with contextlib.suppress(ValueError):
                 out.append(json.loads(line))
@@ -276,6 +279,33 @@ def amend_audit(aid, **changes):
         tmp.write_text("".join(json.dumps(x) + "\n" for x in log))
         os.replace(tmp, STATE / "autonomy.jsonl")
         return e
+
+
+def record_outcomes(outcomes, marker=None, owe=False):
+    """Copy +24 h outcomes ({record id: (outcome, outcome_at)}, or a function returning them, called under the lock) from
+    decisions.jsonl onto the auto answers in autonomy.jsonl that don't have one yet. Returns how many entries it wrote.
+    marker: a file saying a copy is owed. owe: create it first, under the lock, so a concurrent caller's clean-up can't
+    drop it; it's removed once the copy has landed (a failure raises and leaves it)."""
+    f = STATE / "autonomy.jsonl"
+    with audit_lock():
+        if marker is not None and owe:
+            marker.touch()
+        got = outcomes() if callable(outcomes) else outcomes
+        log = audit_log() if got and f.exists() else []
+        n = 0
+        for e in log:
+            hit = got.get(e["record"]) if isinstance(e, dict) and e.get("act") == "auto" and not e.get("cancelled") \
+                and isinstance(e.get("record"), str) and e.get("outcome") is None else None
+            if hit:
+                e["outcome"], e["outcome_at"] = hit
+                n += 1
+        if n:
+            tmp = STATE / "autonomy.jsonl.tmp"
+            tmp.write_text("".join(json.dumps(x) + "\n" for x in log))
+            os.replace(tmp, f)
+        if marker is not None:
+            marker.unlink(missing_ok=True)
+    return n
 
 
 def norm(s):
@@ -376,7 +406,8 @@ def candidates(cal=None, s=None):
         if kind in GATES:
             continue
         b = cal.get(kind, {}).get("bands", {}).get("auto", {})
-        if kind not in s["auto"] and b.get("n", 0) >= GRADUATE and b["acc"] >= T1:
+        # never one whose outcome rate keeps it below tier 1: opting it in would answer nothing
+        if kind not in s["auto"] and b.get("n", 0) >= GRADUATE and b["acc"] >= T1 and not outcome_holds(kind, cal):
             out.append({"kind": kind, "n": b["n"], "right": b["right"], "acc": b["acc"]})
     return out
 
@@ -561,6 +592,29 @@ def record_loop_hold(info, kind, text, key=None, ws=()):
                   "count": info["count"], "limit": info["limit"], "ws": list(ws), "key": key, "text": text})
 
 
+def outcome_cap(cal, p, why):
+    """P capped at the outcome rate (advanced + merged over known +24 h outcomes) of P's band and of the whole kind, each once
+    it has MIN_OUTCOMES: answers you'd agree with that don't move the work on never reach tier 1. Exact counts, never the
+    rounded rate (113 of 119 is below T1)."""
+    cal = cal or {}
+    rates = [(x["outcome_good"] / x["outcome_n"], x) for x in (cal.get("outcome_bands", {}).get(decisions.band(p)), cal)
+             if x and x.get("outcome_n", 0) >= MIN_OUTCOMES]
+    rate, src = min(rates, key=lambda rx: rx[0], default=(p, None))
+    if src and rate < p:
+        shown = src["outcome_good"] * 100 // src["outcome_n"] / 100  # rounded down, so 113/119 (0.949) never reads as 0.95 (T1)
+        why.append(f"capped at {shown:.2f}: {src['outcome_good']} of {src['outcome_n']} such decisions moved the work on")
+        return rate
+    return p
+
+
+def outcome_holds(kind, cal=None):
+    """Whether this kind's outcome rate (tier 1's band, or the whole kind) keeps any answer to it below tier 1: then nothing
+    answers it for you, Full send's written answers included."""
+    cal = calibrate() if cal is None else cal
+    # the kind exactly as its decisions record it (decisions.kind_of): one spelling per kind, as propose and calibrate key it
+    return bool(kind) and outcome_cap(cal.get(kind), 1.0, []) < T1
+
+
 def propose(kind, text, recs=None, s=None, full_send=None, *, ws=None, step=None, now=None):
     """The proposal for a question of this kind (text may end in an Options line), or None when it isn't one we
     propose for (an unknown kind, no options). full_send: the full-send model (scripts/fullsend.py) when the question is
@@ -590,14 +644,20 @@ def propose(kind, text, recs=None, s=None, full_send=None, *, ws=None, step=None
     sure = bool(full_send and m and kind not in GATES and m["prob"] >= T1 and counts[m["index"]] == max(counts))
     if sure:
         i, p = m["index"], max(post[m["index"]], m["prob"])
-    why = []
+    why: list[str] = []
     cal = calibrate(recs).get(kind)
-    for _ in range(2):  # a band whose proposals measured below its floor caps P at what it measured (and re-tiers)
+    for _ in range(len(decisions.BANDS) + 1):  # each cap can move P into a lower band, whose own caps then apply: until P settles
+        before = p
         b = (cal or {}).get("bands", {}).get(decisions.band(p))
         floor = T1 if p >= T1 else T2 if p >= T2 else 0
-        if b and b["n"] >= MIN_BAND and b["acc"] < floor:
-            why.append(f"capped at {b['acc']:.2f}: {b['right']} of {b['n']} such proposals were right")
-            p = b["acc"]
+        # both caps of P's band apply to P as it entered that band: the agreement cap moving P down first must never skip it
+        caps = [outcome_cap(cal, before, why)]
+        if b and b["n"] >= MIN_BAND and b["acc"] < floor:  # a band whose proposals measured below its floor caps P at that
+            why.append(f"capped at {b['right'] * 100 // b['n'] / 100:.2f}: {b['right']} of {b['n']} such proposals were right")
+            caps.append(b["acc"])
+        p = min(caps)
+        if p == before:
+            break
     r = risk(options[i])
     opted = kind in s["auto"] and kind not in GATES
     # full send answers a sure medium-risk pick too, never a gate's, and never one undo can't take back (delete, stop, reset, merge...),
@@ -610,7 +670,8 @@ def propose(kind, text, recs=None, s=None, full_send=None, *, ws=None, step=None
         why.append(f"{options[i]!r} is {r} risk: {'always asked' if r == 'high' else 'never answered for you'}")
     elif p >= T1 and not opted:
         why.append(f"{kind} isn't opted in to auto answers")
-    return {"kind": kind, "choice": options[i], "index": i, "prob": round(p, 3), "tier": t, "risk": r,
+    prob = round(p, 3) if decisions.band(round(p, 3)) == decisions.band(p) else math.floor(p * 1000) / 1000  # 0.9496 is no 0.95
+    return {"kind": kind, "choice": options[i], "index": i, "prob": prob, "tier": t, "risk": r,
             "provider": m["provider"] if m else "history", "count": n, "agree": counts[i], "why": "; ".join(why)}
 
 
@@ -909,7 +970,9 @@ def report(s=None):
                 for k in delivery_kinds()]
     return {"auto": s["auto"], "gate": s["gate"], "loop_limit": s["loop_limit"],
             "kinds": [{"kind": k, "eligible": k not in GATES, "opted": k in s["auto"] and k not in GATES,
-                       **{f: cal.get(k, {}).get(f) for f in ("n", "right", "acc")}, "bands": cal.get(k, {}).get("bands")} for k in KINDS],
+                       **{f: cal.get(k, {}).get(f) for f in ("n", "right", "acc", "outcome_n", "outcome_rate")},
+                       "bands": cal.get(k, {}).get("bands"),
+                       "outcome_bands": cal.get(k, {}).get("outcome_bands")} for k in KINDS],
             "candidates": candidates(cal, s), "recent": recent[::-1], "delivery": delivery} | written_bar_report(s)
 
 
@@ -1007,9 +1070,8 @@ def main():
         cal = calibrate()
         if opt("--json"):
             return print(json.dumps({"kinds": cal, "candidates": candidates(cal)}, indent=1))
-        for k, v in sorted(cal.items()):
-            bands = "  ".join(f"{b} {x['right']}/{x['n']}" for b, x in v["bands"].items() if x["n"])
-            print(f"{k:18} {v['right']}/{v['n']} right ({v['acc']:.0%})   {bands}")
+        for line in decisions.format_calibrate(cal):
+            print(line)
         for c in candidates(cal):
             print(f"graduate? {c['kind']}: {c['right']} of {c['n']} tier-1 proposals right; `autonomy.py set --auto {c['kind']} on`")
     elif cmd == "set":
