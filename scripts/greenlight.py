@@ -3300,12 +3300,18 @@ def _own_reflog(path, branch):
 
 
 CODEX_TOOL_ROW = re.compile(r"• (?:Ran|Explored|Edited|Read|Searched|Called|Waited|Added|Deleted|Updated Plan|Listed)\b")
+COMPLETE_RE = re.compile(r"^(?:I )?(?:Done|Fixed|Added|Updated|Implemented|Completed|Resolved|Built|Verified|Repaired|Refactored|Wrote|Ran|Finished|Changes complete|Tests passed|"
+                         r"(?:The (?:fix|changes|work|task)|Everything) (?:is|are) (?:in place|done|complete|ready))\b", re.I)
+SUGGESTION_RE = re.compile(r"(?:^|[.!]\s+)(?:(?:Suggested\s+next\s+step|Next):|I\s+(?:suggest|recommend))\s+\S", re.I | re.M)
+HANDOFF_HOLD_RE = re.compile(r"\b(?:blocked|paused|waiting|awaiting|needs?|you|your|permission|approval|sign(?:s|ed)?[ -]?off|"
+                             r"authori[sz](?:e|ation)|consent|confirmation|require[ds]?|must be granted)\b|"
+                             r"(?:^|[.!:;]\s+)(?:hold|allow|grant|accept|click|tap|paste|enter|type|press|send|provide|do(?: not|n['’]t))\b", re.I)
 
 
 def _final_message(ag, visible):
     """The rows of the agent's last message above its input box (visible[-1]), without the rows printed after it
     (Claude's "· done" line; Codex's work time and quota notices). [] when the last thing shown isn't a message."""
-    rows = list(visible[:-1])
+    rows = visible[:ade_common.reply_end(visible, len(visible) - 1)]
     while rows and (not rows[-1].strip() or re.match(r"\s*(?:Worked for\b|⚠)", rows[-1])
                     or (ag.get("type") == "claude" and " · done " in rows[-1])):
         rows.pop()
@@ -3314,7 +3320,24 @@ def _final_message(ag, visible):
         if start is None or any(x.startswith(("›", "■")) for x in rows[start:]):  # you wrote, or stopped it, since
             return []
         tool = CODEX_TOOL_ROW.match(rows[start]) and any(x.lstrip().startswith("└") for x in rows[start + 1:start + 3])
-        return [] if tool else rows[start:]
+        msg = [] if tool else rows[start:]
+        end = len(msg)
+        if end and msg[-1].strip() == "Next: none":
+            end -= 1
+        if end >= 2 and msg[end - 1].endswith("?"):
+            # Rejoin a word only inside a known push question. A lost space in the lead could hide a directive.
+            width, tail = ade_common.pane_width(msg[:end]), msg[end - 1]
+            for i in range(end - 2, -1, -1):
+                left = msg[i]
+                if not (rest := ade_common.wrapped_rest(left, tail, width)):
+                    break
+                tail = left + rest
+                prefix = left.strip().removeprefix("• ")
+                ask = PUSH_ASK_RE.fullmatch(prefix + rest)
+                if ask and len(prefix) > len(ask["lead"] or ""):
+                    msg[i:end] = [tail]
+                    break
+        return msg
     out: list[str] = []
     for line in reversed(rows):
         out.insert(0, line.removeprefix("● "))
@@ -3326,6 +3349,17 @@ def _final_message(ag, visible):
 def _completed_handoff(ws, visible):
     """A model can mistake a completed handoff to the builder for an interactive prompt."""
     ag, nxt, mr = ws["agent"], ws["next"], ws.get("mr") or {}
+    if nxt.get("owner") != "agent" or ag.get("state") != "done" or ag.get("asking") or ag.get("shells") or ag.get("external"):
+        return False
+    reply = (ag.get("said") or "").strip()
+    if ag.get("type") == "claude" and nxt.get("step") != "verified":
+        msg = [x.strip().removeprefix("⏺ ") for x in _final_message(ag, visible)]
+        text = " ".join(msg)
+        completed = COMPLETE_RE.match(text) or re.match(r"(?:Pushed|All (?:tests|checks) passed)\b", text, re.I)
+        # A suggested follow-up can't dismiss a request in the report or the transcript.
+        return bool(completed and SUGGESTION_RE.search("\n".join(msg)) and "/goal Fix the verifier's defects" not in text
+                    and not any(REPLY_ASKS_RE.search(x) or DIRECTIVE_RE.search(x) or HANDOFF_HOLD_RE.search(x) or ade_common.ASK_RE.search(x)
+                                for x in [*msg, text, reply]))
     shown = ag.get("type") == "codex" or (ag.get("type") == "claude" and len(visible) >= 3 and " · done " in visible[-2])
     raw = _final_message(ag, visible) if shown else []
     msg = [x.strip().removeprefix("• ") for x in raw]
@@ -3333,7 +3367,7 @@ def _completed_handoff(ws, visible):
         # The ADE keeps no transcript for Codex: its last message on screen is the whole reply.
         text = " ".join(x for x in msg[:-1] if x)
         return push_only(text) and _full_send_push_question(ws, text)
-    v, reply = mr.get("verify") or {}, (ag.get("said") or "").strip()
+    v = mr.get("verify") or {}
     marker = rf"Next: /goal Fix the verifier's defects on PR #{re.escape(str(mr.get('iid')))}\b"
     at = next((i for i in range(len(msg) - 1, -1, -1) if msg[i].startswith("Next:")), len(msg))
     # a narrow pane wraps the handoff line onto indented rows of its own (a later reply starts with its own bullet)
@@ -3345,8 +3379,7 @@ def _completed_handoff(ws, visible):
     lines = [x.strip() for x in reply.split("\n") if x.strip()]
     # a report names its defects in any words; a question or an imperative sentence asks you something. The handoff
     # line itself names the fix, not a question, and must name this PR, from a transcript or the screen alike
-    if (nxt.get("owner") != "agent" or nxt.get("step") != "verified" or ag.get("state") != "done"
-            or ag.get("asking") or ag.get("shells") or ag.get("external") or "?" in reply
+    if (nxt.get("step") != "verified" or "?" in reply
             or not lines or not (m := re.match(marker, lines[-1]))
             or DIRECTIVE_RE.search(" ".join([*lines[:-1], lines[-1][m.end():]]))):  # rows after Next: too (joined as its wrap)
         return False
@@ -3487,7 +3520,7 @@ def screen(ws, terminals):
             # indented "  > " line; a picker's row: none of them is an empty box
             (prompt == "┃" and agent_type == "opencode") or
             (inner[:1] in "❯›>" and not ade_common.OPTION_RE.match(inner) and not ade_common.draft(shown)))
-        if (seen["state"] == "waiting_for_user" and not seen.get("ask") and idle_prompt
+        if (seen["state"] == "waiting_for_user" and seen.get("provider") != "local" and not seen.get("ask") and idle_prompt
                 and (prompt in ("❯", "›") or inner[:1] in "❯›" and ade_common.PLACEHOLDER_RE.match(inner[1:].strip()))
                 and _completed_handoff(ws, visible)):  # an empty box, or Codex's placeholder in it
             seen["state"] = "finished"
@@ -3496,9 +3529,7 @@ def screen(ws, terminals):
             # the ADE keeps no transcript for Codex: the reply it ended its turn on is its last message on screen
             seen["reply"] = "\n".join(x.strip().removeprefix("• ") for x in _final_message(ws["agent"], visible)).strip()
         if len(visible) >= 2:
-            completed = re.match(r"^(?:I )?(?:Done|Fixed|Added|Updated|Implemented|Completed|Resolved|Built|Verified|Repaired|Refactored|Wrote|Ran|Finished|Changes complete|Tests passed|"
-                                 r"(?:The (?:fix|changes|work|task)|Everything) (?:is|are) (?:in place|done|complete|ready))\b", visible[-2].strip(), re.I)
-            seen["idle_complete"] = bool(idle_prompt and completed)
+            seen["idle_complete"] = bool(idle_prompt and COMPLETE_RE.match(visible[-2].strip()))
     ws["agent"]["screen"] = {k: seen[k] for k in ("state", "prob", "provider")}
     if seen["state"] == "rate_limited" and seen["prob"] >= SURE:
         note_limit(agent_type or terms[0].get("agentIdentity"), lines, terms[0].get("lastOutputAt"),
