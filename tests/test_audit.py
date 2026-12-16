@@ -1214,6 +1214,7 @@ def sized(state, qs, model=None, pinned=False):
     sizes.append(sum(len(q["context"]) for q in qs.values()))
     return {k: {"value": True, "prob": 0.95, "provider": "haiku"} for k in qs}
 with mock.patch("intake.link_for", return_value=None), mock.patch.object(fake, "batch", side_effect=sized), \
+     mock.patch.object(audit, "row_for", return_value=rj_row | {"forge": "other"}), \
      mock.patch.object(fullsend, "is_member", return_value=True), mock.patch.object(fullsend, "generation", return_value="g1"), \
      mock.patch.object(fullsend, "model", return_value="claude-opus-5-5"):
     got = audit.scope_rejudge({"cwd": wt}, rj_row | {"forge": "other"}, blocked, "g", big, "g1")
@@ -1229,6 +1230,7 @@ def flaky(state, qs, model=None, pinned=False):
     return {k: {"value": True, "prob": 0.95, "provider": "haiku"} for k in qs}
 private_cwd = "/" + "home" + "/fixtureuser/" + "gh" + "p_" + "c" * 36  # split: the push gate scans this diff for home paths
 with mock.patch("intake.link_for", return_value=None), mock.patch.object(fake, "batch", side_effect=flaky), \
+     mock.patch.object(audit, "row_for", return_value=rj_row | {"forge": "other"}), \
      mock.patch.object(fullsend, "is_member", return_value=True), mock.patch.object(fullsend, "generation", return_value="g1"), \
      mock.patch.object(fullsend, "model", return_value="claude-opus-5-5"):
     got = audit.scope_rejudge({"cwd": private_cwd}, rj_row | {"forge": "other"}, blocked, "g", big, "g1")
