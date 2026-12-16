@@ -4479,19 +4479,25 @@ def phase_tasks(peers, rows, workspace=None):
 
 def _stop_merged_agents(rows):
     """Interrupt detached Greenlight-launched agents started before their PR merged so they don't make orphaned post-merge commits."""
+    import ade  # noqa: PLC0415
     import ade_basement  # noqa: PLC0415
     import cleanup  # noqa: PLC0415
     import session_reaper  # noqa: PLC0415
 
+    if not ade.is_native():
+        return []
     stopped = []
     for r in rows:
+        if not greenlight.is_local(r):
+            continue
         mr = r.get("mr") or {}
         if mr.get("state") != "merged":
             continue
         ag = r.get("agent") or {}
-        handle = ag.get("terminal")
+        pane_key = ag.get("pane_key") or ""
+        handle = pane_key.removeprefix("basement:") if pane_key.startswith("basement:") else ag.get("terminal")
         created = ag.get("created")
-        merged_ms = cleanup._ms(mr.get("merged_at") or mr.get("updated_at"))
+        merged_ms = cleanup._ms(mr.get("merged_at"))
         if ag.get("state") != "working" or not handle or not created or not merged_ms or created >= merged_ms:
             continue
         try:

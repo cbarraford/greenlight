@@ -1981,13 +1981,15 @@ def _sm_tmux(*args):
 
 _sm_rows = [
     {"name": "pre-detached", "mr": {"state": "merged", "ref": "#1", "merged_at": "2026-12-16T20:00:00Z"},
-     "agent": {"state": "working", "terminal": "%10", "created": 1797450000000}},  # before 20:00Z
+     "agent": {"state": "working", "pane_key": "basement:%10", "created": 1797450000000}},  # real scan-row shape, before 20:00Z
+    {"name": "pre-remote", "hostId": "remote-peer", "mr": {"state": "merged", "ref": "#5", "merged_at": "2026-12-16T20:00:00Z"},
+     "agent": {"state": "working", "pane_key": "basement:%10", "created": 1797450000000}},  # non-local -> skip
     {"name": "pre-attached", "mr": {"state": "merged", "ref": "#2", "merged_at": "2026-12-16T20:00:00Z"},
-     "agent": {"state": "working", "terminal": "%11", "created": 1797450000000}},  # attached -> skip
+     "agent": {"state": "working", "pane_key": "basement:%11", "created": 1797450000000}},  # attached -> skip
     {"name": "pre-user", "mr": {"state": "merged", "ref": "#3", "merged_at": "2026-12-16T20:00:00Z"},
-     "agent": {"state": "working", "terminal": "%12", "created": 1797450000000}},  # user tab -> skip
+     "agent": {"state": "working", "pane_key": "basement:%12", "created": 1797450000000}},  # user tab -> skip
     {"name": "post-merge", "mr": {"state": "merged", "ref": "#4", "merged_at": "2026-12-16T20:00:00Z"},
-     "agent": {"state": "working", "terminal": "%10", "created": 1797460000000}},  # after 20:00Z -> skip
+     "agent": {"state": "working", "pane_key": "basement:%10", "created": 1797460000000}},  # after 20:00Z -> skip
 ]
 with mock.patch.object(_ab_mod, "tmux", side_effect=_sm_tmux):
     assert orchestrate._stop_merged_agents(_sm_rows) == ["pre-detached"]
