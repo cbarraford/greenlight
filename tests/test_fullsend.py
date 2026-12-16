@@ -5166,7 +5166,7 @@ def test_full_send_outcome_hold_uses_the_kind_the_record_was_saved_under(outcome
     assert decisions.is_open(next(r for r in decisions.load() if r["id"] == got["asked"]))
     _write(outcome_home / "decisions.jsonl", [{**r, "kind": "ci_green"} for r in _outcome_history(20)])  # a healthy ci_green: answered
     got = greenlight._send_composed(dict(q), "ws-z", ["ws-z"], ["ws-z"], None, {"kind": "threads"})
-    assert [e["kind"] for e in autonomy.audit_log() if e.get("act") == "auto"] == [None], got
+    assert [e["kind"] for e in autonomy.audit_log() if e.get("act") == "auto"] == ["ci_green"], got
 
 
 def test_conflict_target_moves_respect_max_auto_attempts(rewritten, gl_home):

@@ -5239,6 +5239,19 @@ def _dedupe_ping(text, key, display_ws, decision_ws, kind, decisions_mod, delive
     return {"deduped": match["id"], "count": match["asked"], "open": match["open"], "key": live_key}, match
 
 
+def _composed_matches(q, saved, decisions_mod):
+    """Whether the saved decision record still matches the workspace, repo and kind that asks.compose's bar saw."""
+    if not isinstance(saved, dict):
+        return False
+    if "kind" in q and decisions_mod.slug(saved.get("kind") or "") != q["kind"]:
+        return False
+    if "repo" in q and saved.get("repo") != q["repo"]:
+        return False
+    if "worktree_id" in q and saved.get("worktree_id") != q["worktree_id"]:
+        return False
+    return not ("workspace" in q and saved.get("workspace") != q["workspace"])
+
+
 def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta=None):
     """Record and deliver asks.compose's question, or the answer it gives itself. An answer that is the caller's own option comes
     back as {"auto": option}, for the caller to act on; any other is carried out by asks.run_answers. Never one for a kind whose
@@ -5254,23 +5267,24 @@ def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta
         extra["loop_snapshot"] = q["loop_snapshot"]
     rid = decisions_mod.asked(q["text"], "ping", key, decision_ws, kind, extra=extra
                               | ({"confidence": conf, "sure": q.get("sure")} if conf is not None else {}))  # sure None too: this asking's own
-    if extra.get("loop_breaker"):
-        saved = next(r for r in decisions_mod.load() if r["id"] == rid)
+    saved = next((r for r in decisions_mod.load() if r["id"] == rid), None)
+    if extra.get("loop_breaker") and saved:
         ev["text"] = saved["question"] + "\nOptions: " + " | ".join(saved["shown"])
     if q.get("loop"):
         if any(e.get("record") == rid for e in outbox_events()):
             return {"asked": rid}
         _mod("autonomy").record_loop_hold(q["loop"], kind, q["raw"], key, display_ws)
-    if q["auto"] is not None and q.get("kind") and decisions_mod.slug(next((r["kind"] for r in decisions_mod.load() if r["id"] == rid), "")) != q["kind"]:
-        q = q | {"auto": None}  # the scan moved on while the model wrote: the record isn't the kind the bar and NEVER_AUTO saw
+    if q["auto"] is not None and not _composed_matches(q, saved, decisions_mod):
+        q = q | {"auto": None}  # the scan moved on or two same-named workspaces split between compose and the record
     if q["auto"] is not None and _outcome_held(rid, decisions_mod):
         q = q | {"auto": None}
     if q["auto"] is not None:
         act = q["acts"][q["auto"]]
-        a = _mod("autonomy").act(rid, {"choice": act["label"], "kind": kind, "prob": conf, "provider": "fullsend", "raw": q["raw"]}, q["text"], key,
+        resolved_kind = (saved.get("kind") if saved else None) or q.get("kind") or kind
+        a = _mod("autonomy").act(rid, {"choice": act["label"], "kind": resolved_kind, "prob": conf, "provider": "fullsend", "raw": q["raw"]}, q["text"], key,
                                  display_ws)
         outbox({"record": rid, "auto": {"id": a["id"], "choice": act["label"]}} | ev)
-        _log_full_send_call(_full_send_of(decision_ws), {"choice": act["label"]}, kind, a["id"])
+        _log_full_send_call(_full_send_of(decision_ws), {"choice": act["label"]}, resolved_kind, a["id"])
         if act["id"].startswith("o"):
             return {"auto": act["label"], "id": a["id"]}
     else:
@@ -5305,10 +5319,17 @@ def _recover_auto(text, key, decisions_mod, autonomy_mod):
             if any(e.get("auto", {}).get("id") == a["id"] for e in outbox_events()):
                 return None
             rec_kind = a.get("kind") or r.get("kind")
-            outbox({"text": text, "key": key, "ws": a.get("ws") or [],
+            acts = r.get("acts") if isinstance(r.get("acts"), list) else []
+            picked = r.get("picked")
+            act = (acts[picked] if isinstance(picked, int) and not isinstance(picked, bool) and 0 <= picked < len(acts)
+                   else next((x for x in acts if isinstance(x, dict) and x.get("label") == a.get("choice")), None))
+            acting = bool(acts) and not (isinstance(act, dict) and isinstance(act.get("id"), str) and act["id"].startswith("o"))
+            outbox({"record": r["id"], "text": text, "key": key, "ws": a.get("ws") or [],
                     "delivery": delivery_policy(rec_kind), **({"kind": rec_kind} if rec_kind else {}),
                     "ping_kind": _outbox_kind(rec_kind, key, a.get("ws") or [], text, decisions_mod),
                     "auto": {"id": a["id"], "choice": a["choice"], "prob": a["prob"]}})
+            if acting:
+                return {"asked": r["id"]}
             print(f"auto: {a['choice']}  (recovered; undo: autonomy.py undo {a['id']}). Act on it now as the user's answer.")
             return {"auto": a["choice"], "id": a["id"]}
     return None

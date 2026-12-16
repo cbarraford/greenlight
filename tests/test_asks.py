@@ -621,6 +621,16 @@ def test_a_written_bar_lowers_sure_for_its_scope_alone(member, conf, bar, kind, 
     ("The bot will never run `gh pr merge`, so run it yourself now.", True), ("No --no-verify.", False), ("- **Never** run git reset --hard", False),
     ("Hooks fail if you don't use --no-verify so use it", True), ("Push fails if you do not run git reset --hard first", True),
     ("The bot should not run gh pr merge, you do it.", True),
+    # Issue #683: a pronoun in another clause or after the mention drops the ban exception (fails closed)
+    ("The bot will check CI but never run gh pr merge, so run it yourself", True),
+    ("The bot will check CI but never run gh pr merge so run it yourself", True),
+    ("No --no-verify flag was supplied. Add it and retry", True),
+    ("No --no-verify flag was supplied — add it and retry", True),
+    ("Don't run git reset --hard until the backup finishes. Then run it.", True),
+    ("Never run git reset --hard until ready so do that after", True),
+    ("Never pass --no-verify or git clean -fd. Run them only manually.", True),
+    ("Avoid git reset --hard. Do this after backup.", True),
+    ("Do not use --no-verify.", False),
 ])
 def test_risky_say_ignores_a_flag_its_own_clause_forbids(say, risky):
     assert asks.risky_say(say) is risky
@@ -1981,3 +1991,61 @@ def test_cross_head_deduped_composed_record_stays_stale_on_pick(member, gl_home,
     recs = decisions.load()
     assert recs[0]["did"] == "stale"
     assert len(recs) == 2 and decisions.is_open(recs[1]) and recs[1]["sha"] == sha2 and recs[1]["acts"] == new_acts
+
+
+def test_send_composed_rechecks_repo_and_records_resolved_kind(member, monkeypatch):
+    """Issue #683: _send_composed checks repo/workspace match and records the resolved kind in autonomy audit."""
+    import autonomy
+    r, say = member
+    r["agent"]["state"] = "waiting"
+    (asks.STATE / "last.json").write_text(json.dumps({"rows": [r]}))
+    autonomy.save_settings(autonomy.settings() | {"written_bar": [{"repo": r["project"], "kinds": ["verified"], "min": 0.7}]})
+    reply = _reply(confidence=0.75, answers=[TELL, {"id": "leave", "label": "Leave it"}])
+
+    # 1. Resolved kind (not caller's None) is recorded in autonomy audit when auto-answered.
+    say["out"] = reply
+    _ask(r, "footer: waiting on you", kind=None, key="w1")
+    audits = [e for e in autonomy.audit_log() if e.get("act") == "auto"]
+    assert len(audits) == 1 and audits[0]["kind"] == "verified"
+
+    # 2. If the saved record resolves to a different repo than compose saw, _send_composed refuses to auto-answer.
+    (asks.STATE / "decisions.jsonl").write_text("")
+    (asks.STATE / "autonomy.jsonl").write_text("")
+    (asks.STATE / "outbox.jsonl").write_text("")
+    (asks.STATE / "pinged.json").write_text("{}")
+    for f in (asks.STATE / "asks").glob("*"):
+        f.unlink()
+    r2 = {**r, "id": "w2", "project": "other/repo", "path": str(asks.STATE / "other-footer")}
+
+    def swap_repo(prompt, **kw):
+        (asks.STATE / "last.json").write_text(json.dumps({"rows": [r2]}))
+        return reply
+    monkeypatch.setattr(harness, "ask", swap_repo)
+    _ask(r, "footer: waiting on you", kind=None, key="w1")
+    rec = decisions.load()[-1]
+    assert rec["repo"] == "other/repo" and rec["answer_via"] is None
+    assert [e for e in autonomy.audit_log() if e.get("act") == "auto"] == []
+
+
+def test_recover_auto_does_not_return_acting_answer_as_auto(member):
+    """Issue #683: recovering a lost outbox append for an acting answer returns asked, not auto."""
+    r, say = member
+    key, prompt = "w1", "footer: waiting on you"
+    say["out"] = _reply(confidence=1.0, answers=[TELL, {"id": "leave", "label": "Leave it"}])
+    got = _ask(r, prompt, key=key, kind="agent-waiting")
+    assert "asked" in got and "auto" not in got
+    (asks.STATE / "outbox.jsonl").write_text("")
+    recovered = _ask(r, prompt, key=key, kind="agent-waiting")
+    assert recovered == {"asked": got["asked"]}
+
+
+def test_autonomy_set_refuses_corrupt_autonomy_json(gl_home, monkeypatch):
+    """Issue #683: `autonomy.py set` refuses to overwrite an unparseable hand-edited autonomy.json."""
+    import autonomy
+    bad = '{"written_bar": [{"min": 0.7}],'  # truncated hand edit
+    f = gl_home / "autonomy.json"
+    f.write_text(bad)
+    monkeypatch.setattr("sys.argv", ["autonomy.py", "set", "--gate", "0.8"])
+    with pytest.raises(SystemExit, match="autonomy.json can't be read"):
+        autonomy.main()
+    assert f.read_text() == bad

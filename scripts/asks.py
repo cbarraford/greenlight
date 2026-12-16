@@ -37,7 +37,8 @@ RISKY_SAY_RE = re.compile(r"reset --hard|checkout -- |clean -[a-z]*f[a-z]*|--no-
 FORBID_RE = re.compile(r"(?<![\w-])(?:no|never|don't|don’t|do not|must not|should not|avoid)(?![\w-])", re.I)  # right before a risky mention: it forbids it (not "without": "fails without --no-verify")
 GAP_WORDS = frozenset(("use", "using", "run", "running", "pass", "passing", "add", "adding", "call", "try", "with", "any", "ever", "a", "an", "the", "to",
                        "or", "nor", "git", "gh", "glab"))  # what may stand between the two
-CLAUSE_RE = re.compile(r"\n|[.!?;:,]+(?:\s|$)|\s(?:and|then|but)\s", re.I)  # "Don't push, then reset --hard": the second clause runs it
+CLAUSE_RE = re.compile(r"\n|[.!?;:,—–(]+(?:\s|$)|[—–(]|\s(?:and|then|but|so|unless|otherwise)\s", re.I)  # "Don't push, then reset --hard": the second clause runs it
+PRONOUN_RE = re.compile(r"\b(?:it|that|them|this)\b", re.I)  # cross-clause reference can lift a ban in another clause
 ACTING = ("tell", "fix", "verify")  # answers that send an agent; a written_bar may lower the bar for these alone
 BAR_KEYS = frozenset(("repo", "kinds", "answers", "min"))  # a written_bar entry's keys
 OWN = (*ACTING, "accept", "fresh", "park")  # run_answers carries these out
@@ -252,8 +253,15 @@ def _acted_before(row, recs):
 
 def risky_say(say):
     """Whether an answer's instructions run a destructive command: a RISKY_SAY_RE mention its own clause doesn't forbid
-    ("Do not use --no-verify" doesn't count; "push with --no-verify" and "git reset --hard" do)."""
-    return any(not _forbidden(clause, m) for clause in CLAUSE_RE.split(say or "") for m in RISKY_SAY_RE.finditer(clause))
+    ("Do not use --no-verify" doesn't count; "push with --no-verify" and "git reset --hard" do). Drop the ban exception when
+    another clause says it/that/them/this so a follow-up can't bring the forbidden command back."""
+    clauses = CLAUSE_RE.split(say or "")
+    for i, clause in enumerate(clauses):
+        other_ref = any(PRONOUN_RE.search(c) for j, c in enumerate(clauses) if j != i)
+        for m in RISKY_SAY_RE.finditer(clause):
+            if other_ref or not _forbidden(clause, m):
+                return True
+    return False
 
 
 def _forbidden(clause, m):
@@ -418,7 +426,7 @@ def diagnostic_ask(row=None, card=None, raw="", *, loop=None, ws=()):
 
 def compose(text, key, ws, kind, ask, auto_ok=False, *, never_auto=False):
     """The question to send instead of `text` about one Full send workspace, or None to send it as it is: {text, options, shown,
-    acts, raw, auto, written, confidence, sure, kind}. written: by the model; confidence: its writer's (0 for the plain form); sure: that
+    acts, raw, auto, written, confidence, sure, kind, repo, workspace, worktree_id}. written: by the model; confidence: its writer's (0 for the plain form); sure: that
     confidence when the writer's own pick leads the answers, else None; kind: the one its bar saw. auto: the index of the answer Greenlight gives itself (the model is sure and it hasn't already), or None."""
     import autonomy  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
@@ -458,7 +466,8 @@ def compose(text, key, ws, kind, ask, auto_ok=False, *, never_auto=False):
             auto = 0
     shown = [a["label"] for a in answers]
     return {"text": body + (f"\nOptions: {' | '.join(shown)}" if shown else ""), "options": native, "shown": shown, "acts": answers, "raw": text, "auto": auto,
-            "written": bool(written), "confidence": conf, "sure": conf if led else None, "kind": kind_r}
+            "written": bool(written), "confidence": conf, "sure": conf if led else None, "kind": kind_r,
+            "repo": row.get("project"), "workspace": row.get("name"), "worktree_id": row.get("id")}
 
 
 def write_for(name):

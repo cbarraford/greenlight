@@ -864,9 +864,9 @@ def _bar_inputs(m, repo, kinds, answers):
     return m, repo, kinds, answers
 
 
-def _settings_for_bar_edit():
-    """autonomy.json as written, every key kept: {} when there's none. ValueError when it can't be read as an object with a written_bar
-    list, so a bar edit never replaces a file you're halfway through editing by hand."""
+def _settings_for_edit():
+    """autonomy.json as written, every key kept: {} when there's none. ValueError when it can't be read as an object,
+    so `autonomy.py set` never replaces a file you're halfway through editing by hand."""
     f = STATE / "autonomy.json"
     if not f.exists():
         return {}
@@ -874,7 +874,16 @@ def _settings_for_bar_edit():
         raw = json.loads(f.read_text())
     except (OSError, ValueError) as e:
         raise ValueError(f"autonomy.json can't be read ({type(e).__name__}); fix it by hand first") from None
-    if not isinstance(raw, dict) or not isinstance(raw.get("written_bar", []), list):
+    if not isinstance(raw, dict):
+        raise ValueError("autonomy.json isn't an object; fix it by hand first")
+    return raw
+
+
+def _settings_for_bar_edit():
+    """autonomy.json as written, every key kept: {} when there's none. ValueError when it can't be read as an object with a written_bar
+    list, so a bar edit never replaces a file you're halfway through editing by hand."""
+    raw = _settings_for_edit()
+    if not isinstance(raw.get("written_bar", []), list):
         raise ValueError("autonomy.json isn't an object with a written_bar list; fix it by hand first")
     return raw
 
@@ -1019,7 +1028,11 @@ def _cmd_set(opt):
             sys.exit(f"autonomy.py set --written-bar: {e}")
     if auto_updates or gate_val is not None or lim_val is not None:
         with settings_lock():
-            raw, cur = _raw_settings(), settings()
+            try:
+                raw = _settings_for_edit()
+            except ValueError as e:
+                sys.exit(f"autonomy.py set: {e}")
+            cur = settings()
             s = {k: v for k, v in (raw | cur).items() if k != "loop_limit"}
             if _valid_limit(raw.get("loop_limit")) is not None:  # keep only a valid explicit override
                 s["loop_limit"] = cur["loop_limit"]
