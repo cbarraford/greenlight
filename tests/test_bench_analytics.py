@@ -624,3 +624,35 @@ def test_flow_review_edge_cases(home, monkeypatch):
     assert "unpublished_since" not in card3["flow"] and card3["flow"]["unpublished_secs"] == 50
     ws_state.record_flow(card3, row, "ci", 450)
     assert card3["flow"]["unpublished_secs"] == 50
+
+
+def test_bench_skips_lone_surrogate_in_decision_repo_or_step(home):
+    # Issue #678: a lone surrogate in repo or custom step (or outcome attribution fields) must not crash bench.compute(0).
+    t = 1_700_000_000
+    (home / "decisions.jsonl").write_text("\n".join([
+        '{"id":"d1","ts":1700000000,"answered":1700000060,"step":"ci_green","kind":"ci_green","repo":"acme/\\ud800","repeat":2}',
+        '{"id":"d2","ts":1700000010,"answered":1700000070,"step":"custom_\\ud800","kind":"ci_green","repo":"acme/widgets","repeat":1}',
+        '{"id":"d3","ts":1700000020,"answered":1700000080,"step":"ci_green","kind":"ci_green","repo":"acme/widgets","workspace":"ws\\ud800","outcome":"advanced"}',
+        json.dumps({"id": "d4", "ts": t + 30, "answered": t + 90, "step": "ci_green", "kind": "ci_green",
+                    "repo": "acme/widgets", "repeat": 3, "outcome": "merged"}),
+    ]) + "\n")
+    out = bench.compute(0, now=t + 200)
+    assert [r["step"] for r in out["dwell"]["steps"]] == ["ci_green"]
+    assert out["dwell"]["steps"][0]["asks"] == 2  # d3 and d4 kept; d1 (bad repo) and d2 (bad step) skipped
+    assert out["repeats"] == [{"kind": "ci_green", "asks": 2, "deduped": 0, "reasked": 1, "repeats": 1, "max_asked": 1, "max_repeat": 3}]
+    assert out["outcomes"]["by_kind"][0]["n"] == 2
+    assert out["outcomes"]["by_kind"][0]["merged"] == 1
+    assert out["outcomes"]["by_kind"][0]["advanced"] == 1
+
+    # A lone-surrogate repo on a scored record must fail closed to "unknown" rather than matching another repo's workspace.
+    (home / "diag").mkdir(exist_ok=True)
+    (home / "diag" / "events.jsonl").write_text(json.dumps({
+        "ts": t - 10, "kind": "orch", "did": "dispatched", "harness": "claude",
+        "ws_h": diag.h("shared-ws"), "repo_h": diag.h("other/repo"), "step": "ci_green",
+    }) + "\n")
+    (home / "decisions.jsonl").write_text(
+        '{"id":"d5","ts":1700000000,"answered":1700000060,"step":"ci_green","kind":"ci_green",'
+        '"repo":"acme/\\ud800","workspace":"shared-ws","outcome":"merged"}\n'
+    )
+    out2 = bench.compute(0, now=t + 200)
+    assert [r["harness"] for r in out2["outcomes"]["by_harness"]] == ["unknown"]

@@ -60,6 +60,20 @@ def _tok(v, fallback=None):
     return v if isinstance(v, str) and diag.token(v) else fallback
 
 
+def _utf8(v):
+    if not isinstance(v, str):
+        return False
+    try:
+        v.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _safe_h(value):
+    return diag.h(value) if _utf8(value) and value else None
+
+
 def _jsonl(f, after):
     """Dict records from a JSON-lines file with a numeric ts at or after `after`; a bad line is skipped."""
     out = []
@@ -85,13 +99,17 @@ def decision_records(after):
         latest = max(r["ts"], last_ts) if last_ts is not None else r["ts"]
         if latest < after:
             continue
-        step, _ = diag.step_token(r.get("step") if isinstance(r.get("step"), str) else None)
+        raw_step = r.get("step")
+        raw_repo = r.get("repo")
+        if (isinstance(raw_step, str) and not _utf8(raw_step)) or (isinstance(raw_repo, str) and not _utf8(raw_repo)):
+            continue
+        step, _ = diag.step_token(raw_step if isinstance(raw_step, str) else None)
         kind = _tok(r.get("kind"), "unknown")
         answered = _num(r.get("answered"))
         asked = _num(r.get("asked"))
         rep = _num(r.get("repeat"))
         out.append({"ts": r["ts"], "in_window": r["ts"] >= after, "step": step, "kind": kind,
-                    "repo_h": diag.h(r.get("repo")) if isinstance(r.get("repo"), str) else None,
+                    "repo_h": diag.h(raw_repo) if isinstance(raw_repo, str) else None,
                     "wait": answered - r["ts"] if answered is not None and answered >= r["ts"] else None,
                     "asked": max(1, int(asked)) if asked is not None else 1,
                     "repeat": max(0, int(rep)) if rep is not None else 0})
@@ -147,7 +165,7 @@ def _sub_h(rec):
     if isinstance(value, str) and diag.HASH.fullmatch(value):
         return None if value == diag.h("default") else value
     sub = rec.get("subscription")
-    return diag.h(sub) if isinstance(sub, str) and sub != "default" else None
+    return _safe_h(sub) if isinstance(sub, str) and sub != "default" else None
 
 
 def _spend_row(rows, harness, model, repo_h, source, sub_h=None):
@@ -427,15 +445,17 @@ def _member_harness(r, idx):
     if repo is None and isinstance(r.get("mr"), str):  # a qualified ref names the project (acme/widgets#7)
         ident = decisions_mod._mr_ident(r["mr"])
         repo = ident["project"] if isinstance(ident, dict) else None
-    repo_h = diag.h(repo) if repo else None
+    repo_h = _safe_h(repo) if repo else None
+    if repo and repo_h is None:
+        return "unknown"
     try:
-        wt_h = diag.h(os.path.realpath(path)) if path else None
+        wt_h = _safe_h(os.path.realpath(path)) if path else None
     except ValueError:  # a NUL in a damaged journal's path: attributed by name alone
         wt_h = None
     t = _num(r.get("answered")) or _num(r.get("ts"))  # whole seconds; a dispatch's ts isn't: + 1 below
     if t is None:
         return "unknown"
-    for key in (("wt_h", wt_h), ("ws_h", diag.h(ws) if isinstance(ws, str) and ws else None)):
+    for key in (("wt_h", wt_h), ("ws_h", _safe_h(ws))):
         for d in reversed(idx.by.get(key) or () if key[1] else ()):
             if d["ts"] < t + 1 and not (repo_h and d.get("repo_h") and d["repo_h"] != repo_h) \
                     and not (wt_h and d.get("wt_h") and d["wt_h"] != wt_h):
