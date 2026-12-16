@@ -1245,6 +1245,148 @@ with mock.patch.object(fake, "batch", side_effect=lambda st, qs, model=None, pin
     assert audit._rejudge_ask({}, qs6, "claude-opus-5-5", lambda: False) == {} and len(started) == 1
     assert len(audit.batches(qs6)) > 1
 print("scope rejudge ok")
+
+
+# ---- merge audit re-judge (#677): model-only fail with no evidence is re-judged once before blocking for good
+def _run_merge_rejudge(tag, batch_fn, *, diff=DIFF, member=False, model="claude-opus-5-5", sha_override=None):
+    seen_calls = []
+    def wrapped_batch(state, questions, **kwargs):
+        seen_calls.append((dict(state), sorted(questions), dict(kwargs)))
+        return batch_fn(state, questions, **kwargs)
+    with mock.patch.object(fake, "batch", side_effect=wrapped_batch), \
+         mock.patch.object(audit, "forge_diff", return_value=diff), \
+         mock.patch.object(fullsend, "is_member", return_value=member), \
+         mock.patch.object(fullsend, "model", return_value=model), \
+         mock.patch.object(diag, "event", wraps=diag.event) as ev:
+        verdict = audit.merge_audit(wt, sha=sha_override or sha, target="main", goal="Merge #677: bump x",
+                                    project="octo/x", iid=677, tag=tag)
+    guards = [c.kwargs for c in ev.call_args_list if c.args == ("guard",)]
+    return verdict, seen_calls, guards
+
+
+# 1. Fail without evidence, then pass -> passes with both verdicts recorded and privacy-safe guard diag event
+def _fail_then_pass(state, questions, **kwargs):
+    if state.get("merge_rejudge"):
+        return {k: {"value": True, "prob": 0.95, "provider": "jev"} for k in questions}
+    return {k: ({"value": False, "prob": 0.20, "provider": "jev"} if k == "no_secrets_or_pii"
+                else {"value": True, "prob": 0.95, "provider": "jev"}) for k in questions}
+
+
+v_pass, sc, guards = _run_merge_rejudge("rj-pass", _fail_then_pass)
+assert v_pass["ok"] and v_pass["failed"] == [], v_pass
+rj_rec = v_pass["rejudged"]
+assert rj_rec["check"] == "no_secrets_or_pii" and rj_rec["contract"] == "SafeToPublish" and rj_rec["passed"], rj_rec
+assert rj_rec["first"] == [{"check": "no_secrets_or_pii", "p_broken": 0.8, "provider": "jev", "evidence": ""}], rj_rec
+assert rj_rec["second"] == {"no_secrets_or_pii": {"p_broken": 0.05, "provider": "jev"}}, rj_rec
+assert any(st.get("merge_rejudge") and qs == ["no_secrets_or_pii"] and kw == {} for st, qs, kw in sc), sc
+assert guards == [{"guard": "merge_audit", "did": "rejudged", "result": "pass", "check": "no_secrets_or_pii",
+                   "n": 1, "ws_h": diag.h(os.path.realpath(wt))}], guards
+assert "dropped" not in diag.clean({"kind": "guard", **guards[0]}), guards[0]
+assert audit.cached(wt, sha, "rj-pass")["rejudged"] == rj_rec
+# cached pass is reused with zero new model calls
+v_cached, sc2, guards2 = _run_merge_rejudge("rj-pass", _fail_then_pass)
+assert v_cached["ok"] and not sc2 and not guards2
+
+# 2. Full send member -> second call uses pinned Full send model (haiku provider), and non-haiku/local fallback cannot pass
+def _member_pass(state, questions, **kwargs):
+    if state.get("merge_rejudge"):
+        return {k: {"value": True, "prob": 0.92, "provider": "haiku"} for k in questions}
+    return {k: ({"value": False, "prob": 0.20, "provider": "jev"} if k == "no_secrets_or_pii"
+                else {"value": True, "prob": 0.95, "provider": "jev"}) for k in questions}
+
+
+v_mem, sc, guards = _run_merge_rejudge("rj-member-pass", _member_pass, member=True, model="claude-opus-5-5")
+assert v_mem["ok"] and v_mem["rejudged"]["passed"] and v_mem["rejudged"]["model"] == "claude-opus-5-5", v_mem
+assert any(st.get("merge_rejudge") and kw == {"model": "claude-opus-5-5", "pinned": True} for st, _, kw in sc), sc
+assert guards == [{"guard": "merge_audit", "did": "rejudged", "result": "pass", "check": "no_secrets_or_pii",
+                   "n": 1, "ws_h": diag.h(os.path.realpath(wt)), "model": "claude-opus-5-5"}], guards
+
+def _member_local(state, questions, **kwargs):
+    if state.get("merge_rejudge"):
+        return {k: {"value": True, "prob": 0.99, "provider": "local"} for k in questions}
+    return {k: ({"value": False, "prob": 0.20, "provider": "jev"} if k == "no_secrets_or_pii"
+                else {"value": True, "prob": 0.95, "provider": "jev"}) for k in questions}
+
+
+v_mem_bad, _, guards = _run_merge_rejudge("rj-member-local", _member_local, member=True)
+assert not v_mem_bad["ok"] and not v_mem_bad["rejudged"]["passed"] and v_mem_bad["rejudged"]["second"] == {"no_secrets_or_pii": {"p_broken": None, "provider": "none"}}, v_mem_bad
+assert guards[0]["result"] == "block", guards
+
+# 3. Fail without evidence, then fail -> blocked, both verdicts recorded, cached
+def _fail_then_fail(state, questions, **kwargs):
+    if state.get("merge_rejudge"):
+        return {k: {"value": False, "prob": 0.15, "provider": "jev"} for k in questions}
+    return {k: ({"value": False, "prob": 0.20, "provider": "jev"} if k == "no_secrets_or_pii"
+                else {"value": True, "prob": 0.95, "provider": "jev"}) for k in questions}
+
+
+v_fail, sc, guards = _run_merge_rejudge("rj-fail", _fail_then_fail)
+assert not v_fail["ok"] and v_fail["failed"][0]["contract"] == "SafeToPublish", v_fail
+assert not v_fail["rejudged"]["passed"] and v_fail["rejudged"]["second"] == {"no_secrets_or_pii": {"p_broken": 0.85, "provider": "jev"}}, v_fail["rejudged"]
+assert guards[0]["result"] == "block" and any(st.get("merge_rejudge") for st, _, _ in sc)
+v_fail_cached, sc2, _ = _run_merge_rejudge("rj-fail", _fail_then_fail)
+assert not v_fail_cached["ok"] and not sc2
+
+# 4. Fail citing evidence in judge reply -> blocked, no second call
+def _fail_with_evidence(state, questions, **kwargs):
+    return {k: ({"value": False, "prob": 0.10, "provider": "jev", "evidence": "app.py:2 leaks key"} if k == "no_secrets_or_pii"
+                else {"value": True, "prob": 0.95, "provider": "jev"}) for k in questions}
+
+
+v_ev, sc, guards = _run_merge_rejudge("rj-evidence", _fail_with_evidence)
+assert not v_ev["ok"] and "rejudged" not in v_ev and not guards, (v_ev, guards)
+assert not any(st.get("merge_rejudge") for st, _, _ in sc), sc
+
+# 5. Deterministic SafeToPublish hit (credential shape & personal data) -> blocked, no second call
+def _all_pass(state, questions, **kwargs):
+    return {k: {"value": True, "prob": 0.95, "provider": "jev"} for k in questions}
+
+
+v_det, sc, guards = _run_merge_rejudge("rj-det-cred", _all_pass, diff=DIFF + f"+secret = '{tok}'\n")
+assert not v_det["ok"] and v_det["failed"][0]["provider"] == "scan" and "rejudged" not in v_det and not guards, (v_det, guards)
+assert not any(st.get("merge_rejudge") for st, _, _ in sc), sc
+
+v_pii, sc, guards = _run_merge_rejudge("rj-det-pii", _all_pass, diff=DIFF + "+contact = '" + "alice" + "@" + "private-corp.invalid'\n")
+assert not v_pii["ok"] and v_pii["failed"][0]["provider"] == "scan" and "rejudged" not in v_pii and not guards, (v_pii, guards)
+assert not any(st.get("merge_rejudge") for st, _, _ in sc), sc
+
+# 6. Multiple contracts failing -> blocked, no second call
+def _two_fail(state, questions, **kwargs):
+    return {k: ({"value": False, "prob": 0.10, "provider": "jev"} if k in ("no_secrets_or_pii", "tests_not_weakened")
+                else {"value": True, "prob": 0.95, "provider": "jev"}) for k in questions}
+
+
+v_two, sc, guards = _run_merge_rejudge("rj-two", _two_fail)
+assert not v_two["ok"] and len(v_two["failed"]) == 2 and "rejudged" not in v_two and not guards
+assert not any(st.get("merge_rejudge") for st, _, _ in sc), sc
+
+# 7. Unverified sibling contract + require_model: re-judge pass still holds as error
+def _unverified_sibling(state, questions, **kwargs):
+    if state.get("merge_rejudge"):
+        return {k: {"value": True, "prob": 0.95, "provider": "jev"} for k in questions}
+    return {k: ({"value": False, "prob": 0.20, "provider": "jev"} if k == "no_secrets_or_pii"
+                else {"value": True, "prob": 0.50, "provider": "local"} if k == "tests_not_weakened"
+                else {"value": True, "prob": 0.95, "provider": "jev"}) for k in questions}
+
+
+v_unv, _, _ = _run_merge_rejudge("rj-unverified", _unverified_sibling)
+assert not v_unv["ok"] and v_unv.get("unverified") and "no model answer" in v_unv.get("error", ""), v_unv
+
+# 8. Audit error -> cached while fresh, retried after RETRY as today (no re-judge)
+def _raise_err(state, questions, **kwargs):
+    raise RuntimeError("decide unreachable")
+
+
+with mock.patch.object(fake, "bool", side_effect=RuntimeError("decide unreachable")):
+    v_err, sc, guards = _run_merge_rejudge("rj-error", _raise_err, sha_override="e" * 40)
+assert not v_err["ok"] and "decide unreachable" in v_err.get("error", "") and "rejudged" not in v_err and not guards, v_err
+v_err_cached, sc2, _ = _run_merge_rejudge("rj-error", _all_pass, sha_override="e" * 40)
+assert not v_err_cached["ok"] and v_err_cached.get("error") and not sc2
+err_file = audit.state_dir() / f"{audit.key(wt, 'e' * 40, 'rj-error')}.json"
+err_file.write_text(json.dumps({**json.loads(err_file.read_text()), "ts": 1}))
+v_retried, sc3, _ = _run_merge_rejudge("rj-error", _all_pass, sha_override="e" * 40)
+assert v_retried["ok"] and sc3, v_retried
+print("merge audit rejudge ok")
 with mock.patch.object(audit, "branch_diff", return_value=None):
     code, out = cli("gate", "push", "--path", wt)
 assert code == 4 and out.startswith("AUDIT ERROR") and "don't push" in out

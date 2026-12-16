@@ -568,17 +568,14 @@ def _publication_questions(diff, outbound):
             for i, part in enumerate(parts(pub))}
 
 
-def contracts(state, checks, *, goal="", diff="", replies=(), outbound="", full_send=False):
-    """Ask the named checks in parallel. -> {ok, failed: [{check, contract, question, p_broken, provider, evidence}], checks}.
-    replies: [{thread, body}] for thread_truly_addressed (one question each). outbound: the text SafeToPublish reads besides
-    the diff's added lines."""
-    safe_old_diff = scrub_removed_private_keys(diff)
-    if any(unclosed_private_key(s) for s in (goal, safe_old_diff, outbound)):
-        return {"ok": False, "failed": [], "checks": {}, "error": "unclosed private-key marker: cannot safely audit"}
-    t = cfg()["threshold"]
+def _contract_questions(checks, *, goal="", diff="", safe_old_diff=None, replies=(), outbound=""):
+    """Build the decide question map and deterministic evidence dict for the requested checks."""
     qs, ev = {}, {}
     ctxs = diff_contexts(goal, diff) if {"diff_matches_goal", "tests_not_weakened"} & set(checks) else []
-    sig = test_signals(safe_old_diff) if "tests_not_weakened" in checks else ""
+    if "tests_not_weakened" in checks:
+        sig = test_signals(scrub_removed_private_keys(diff) if safe_old_diff is None else safe_old_diff)
+    else:
+        sig = ""
     ev["tests_not_weakened"] = sig
     for i, ctx in enumerate(ctxs):
         if "diff_matches_goal" in checks:
@@ -592,6 +589,18 @@ def contracts(state, checks, *, goal="", diff="", replies=(), outbound="", full_
                                                         f"\n\nThe branch's diff:\n{redact_diff_pii(clip(diff, MAXC // 2))}"}
     if "no_secrets_or_pii" in checks:
         qs.update(_publication_questions(diff, outbound))
+    return qs, ev
+
+
+def contracts(state, checks, *, goal="", diff="", replies=(), outbound="", full_send=False):
+    """Ask the named checks in parallel. -> {ok, failed: [{check, contract, question, p_broken, provider, evidence}], checks}.
+    replies: [{thread, body}] for thread_truly_addressed (one question each). outbound: the text SafeToPublish reads besides
+    the diff's added lines."""
+    safe_old_diff = scrub_removed_private_keys(diff)
+    if any(unclosed_private_key(s) for s in (goal, safe_old_diff, outbound)):
+        return {"ok": False, "failed": [], "checks": {}, "error": "unclosed private-key marker: cannot safely audit"}
+    t = cfg()["threshold"]
+    qs, ev = _contract_questions(checks, goal=goal, diff=diff, safe_old_diff=safe_old_diff, replies=replies, outbound=outbound)
     ans = ask(state, qs)
     scope = _scope_review(state, qs, ans, t, full_send)
     failed = []
@@ -1757,6 +1766,100 @@ def _refresh_audit_target(path, sha, target, refs, project, iid, forge):
             raise RuntimeError("target changed while refreshing the local ref; retry the merge audit")
 
 
+def _merge_rejudge_candidate(res):
+    """Return the single failed base check when a merge audit failed only on one model-judged contract with no evidence."""
+    failed = res.get("failed") or []
+    if res.get("ok") or res.get("error") or not failed:
+        return None
+    checks = res.get("checks") or {}
+    bases = {_base_check(f.get("check")) for f in failed}
+    if len(bases) != 1:
+        return None
+    base = next(iter(bases))
+    if base not in MERGE_CHECKS:
+        return None
+    for f in failed:
+        if f.get("provider") == "scan" or low(f.get("provider")):
+            return None
+        if _evidence(f) or _evidence(checks.get(f.get("check")) or {}):
+            return None
+    return base
+
+
+def _merge_rejudge_ask(state, qs, model):
+    """Run an independent second judgment: pinned Full send model when set, else a fresh ask() call."""
+    rejudge_state = {**state, "merge_rejudge": True}
+    if not model:
+        return ask(rejudge_state, qs)
+    dc = _decide()
+    if dc is None or not hasattr(dc, "batch") or not qs:
+        return {}
+    redacted_qs = {k: {**q, "context": redact_diff_pii(redact_secrets(q.get("context", "")))} for k, q in qs.items()}
+    safe_st = safe_state(rejudge_state)
+
+    def one(group):
+        try:
+            return dc.batch(safe_st, group, model=model, pinned=True) or {}
+        except Exception:  # noqa: BLE001  fail closed: unanswered parts stay blocked
+            return {}
+
+    out: dict = {}
+    groups = batches(redacted_qs)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(groups))) as ex:
+        for got in ex.map(one, groups):
+            out.update(got)
+    return out
+
+
+def _merge_rejudge(path, state, res, *, goal="", diff="", outbound=""):
+    """Re-judge a merge audit once when it failed only on a model-judged contract with no deterministic hit or evidence."""
+    base = _merge_rejudge_candidate(res)
+    if not base:
+        return res
+    import diag  # noqa: PLC0415
+    import fullsend  # noqa: PLC0415
+    import guardrails  # noqa: PLC0415
+
+    row = row_for(path) or {"path": path}
+    model = fullsend.model() if fullsend.is_member(row) else None
+    threshold = cfg()["threshold"]
+    first = [{k: f.get(k) for k in ("check", "p_broken", "provider", "evidence")} for f in res["failed"]]
+    second: dict = {}
+    passed = False
+    err = None
+    try:
+        all_qs, _ = _contract_questions((base,), goal=goal, diff=diff, outbound=outbound)
+        failed_keys = [f["check"] for f in res["failed"]]
+        if not failed_keys or any(k not in all_qs for k in failed_keys):
+            raise ValueError("missing re-judge question")
+        qs = {k: all_qs[k] for k in failed_keys}
+        ans = _merge_rejudge_ask(state, qs, model)
+        passed = True
+        for k, q in qs.items():
+            r = ans.get(k)
+            valid = _model_answered(q, r) if model else (_ok(q, r) and not low(r.get("provider")))
+            if not valid:
+                second[k], passed = {"p_broken": None, "provider": "none"}, False
+                continue
+            pb = 1 - p_true(r)
+            passed = passed and pb < threshold
+            second[k] = {"p_broken": round(pb, 3), "provider": r["provider"]}
+    except Exception as e:  # noqa: BLE001  a failed re-judge leaves the first block in place
+        passed, err = False, type(e).__name__
+    record = {"check": base, "contract": CONTRACTS[base][0], "first": first, "second": second, "passed": passed,
+              **({"model": model} if model else {}), **({"error": err} if err else {})}
+    diag.event("guard", guard="merge_audit", did="rejudged", result="pass" if passed else "block", check=base,
+               n=len(first), ws_h=diag.h(os.path.realpath(path)),
+               **({"model": guardrails.model_token(model)} if model else {}),
+               **({"err": err} if err else {}))
+    if not passed:
+        return {**res, "rejudged": record}
+    out = {**{k: v for k, v in res.items() if k != "inconclusive"}, "ok": True, "failed": [], "rejudged": record}
+    if out.get("unverified") and cfg().get("require_model"):  # as contracts(): a pass with a guessed contract still holds
+        out["ok"], out["error"] = False, "a contract has no model answer (config audit.require_model)"
+    return out
+
+
 def merge_audit(path, *, sha, target=None, goal="", project=None, iid=None, forge=None, tag="", refresh=False):
     """The contracts on the MR's diff at `sha`, cached per (worktree, head). A scoped MR uses exact local source and target
     commits checked against the forge, with binary content exposed by --text. An audit that can't read the diff or reach decide
@@ -1787,8 +1890,11 @@ def merge_audit(path, *, sha, target=None, goal="", project=None, iid=None, forg
             raise RuntimeError(f"no diff for {sha[:12]}: the forge didn't answer and it isn't in {path}")
         if not diff.strip():
             raise RuntimeError(f"empty diff for {sha[:12]}: nothing to audit")
-        res = contracts({"cwd": path, "action": "merge", "sha": sha, **({"retry": time.time_ns()} if refresh else {})}, MERGE_CHECKS, goal=goal + baseline_note(path, target, sha), diff=diff,
-                        outbound="\n".join((messages, history)) if scoped else "")
+        merge_goal = goal + baseline_note(path, target, sha)
+        outbound = "\n".join((messages, history)) if scoped else ""
+        state = {"cwd": path, "action": "merge", "sha": sha, **({"retry": time.time_ns()} if refresh else {})}
+        res = contracts(state, MERGE_CHECKS, goal=merge_goal, diff=diff, outbound=outbound)
+        res = _merge_rejudge(path, state, res, goal=merge_goal, diff=diff, outbound=outbound)
         if refs:
             res["target_oid"] = refs[2]
     except Exception as e:  # noqa: BLE001  any failure is a block with its reason, never a pass
