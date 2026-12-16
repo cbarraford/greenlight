@@ -1782,7 +1782,8 @@ for st, held in (("opened", True), (None, True), ("merged", False), ("closed", F
             condition = "Pause until !12 merges and deploy to staging succeeds."
             assert greenlight.without_pause(condition, 12) == "Pause until deploy to staging succeeds."
             assert greenlight.evaluate(ws(condition), mr(), None)["step"] == "parked", st
-            for clause in ("staging.example.com succeeds", "staging.example.com. succeeds", "staging.example.com. SUCCEEDS"):
+            for clause in ("staging.example.com succeeds", "staging.example.com. succeeds", "staging.example.com. SUCCEEDS",
+                           "staging.example.com. Merge checks pass", "staging.example.com. deploy succeeds"):
                 condition = f"Pause until !12 merges and deploy to {clause}."
                 assert greenlight.without_pause(condition, 12) == f"Pause until deploy to {clause}."
                 pending = ws(condition)
@@ -1792,7 +1793,8 @@ for st, held in (("opened", True), (None, True), ("merged", False), ("closed", F
             for action in ("ship it", "then run the tests", "resume work", "then deploy to staging",
                            "then deploy to staging.example.com", "deploy to staging.example.com. Then run the tests",
                            "deploy to staging. Run the tests", "then deploy to staging.example.com. Run the tests",
-                           "deploy to staging.example.com. Resume work", "deploy to staging. Ship it"):
+                           "deploy to staging.example.com. Resume work", "deploy to staging. Ship it",
+                           "deploy to staging.example.com. Merge it", "deploy to staging. Push to production"):
                 w = ws(f"Pause until !12 merges and {action}.")
                 assert greenlight.evaluate(w, mr(), None)["step"] != "parked", (st, action)
                 flags = greenlight.intents(w, mr())

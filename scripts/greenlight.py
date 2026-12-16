@@ -2667,9 +2667,12 @@ def without_pause(text, n):
         # An explicit next action ("and ship it") is a continuation, not another condition.
         # A dot may be inside a hostname or mark its DNS root. Treat it as a full stop only
         # at the end of the goal or before an explicit next step (". Run the tests.").
-        end = r"(?=\s*(?:[!?,;]|$|\.(?:\s*$|\s+(?:then|run the tests|resume work|ship|merge|push|deploy)\b)))"
-        action = (rf"\s+(?:then\s+)?(?:(?:ship|merge|push|deploy)\s+(?:it|this|to\s+[\w/.-]+{end})"
-                  r"|run the tests|resume work)\b")
+        # A bare verb can start a condition ("Merge checks pass"). Require its object.
+        verb = r"(?:ship|merge|push|deploy)\s+"
+        simple = r"run the tests|resume work"
+        next_step = rf"(?:then|{simple}|{verb}(?:it|this|to\s+[\w/.-]+))\b"
+        end = rf"(?=\s*(?:[!?,;]|$|\.(?:\s*$|\s+{next_step})))"
+        action = rf"\s+(?:then\s+)?(?:{verb}(?:it|this|to\s+[\w/.-]+{end})|{simple})\b"
         if m[3] and not re.match(action, text[m.end():], re.I):
             return m[1]
         return " "
