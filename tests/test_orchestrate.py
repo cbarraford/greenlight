@@ -735,7 +735,7 @@ def fake_orca(*a, **kw):
     return {}
 limit = [True]
 greenlight.orca = fake_orca
-greenlight.ping = lambda text, key=None, ws=(), kind=None: (pings.append((key, kind, text)), {"asked": "test"})[1]
+greenlight.ping = lambda text, key=None, ws=(), kind=None, **_kw: (pings.append((key, kind, text)), {"asked": "test"})[1]
 real_run_cmd = orchestrate.run_cmd
 orchestrate.run_cmd = lambda cmd: (cmds.append(cmd), (True, ""))[1]
 

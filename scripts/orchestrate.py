@@ -1392,8 +1392,8 @@ def _review_paused(r):
 def _review_question_delivered(hold):
     records = ws_state.decision_records()
     ans = fork_answer(hold, records) or {}
-    if ans.get("answer_via") == "auto" and ans.get("id") != hold.get("consumed"):
-        return True  # Full send answered it itself: its carried-out answer stands in for the user's, even once its key was let go
+    if ans and (ans.get("id") or ans.get("answered")) != hold.get("consumed"):
+        return True  # answered since this hold started (auto or user): it was delivered even if its key was let go
     sent = greenlight.pinged().get(hold["ping_key"])
     if not greenlight._is_num(sent) or sent < hold.get("ts", 0):
         return False
@@ -1598,7 +1598,7 @@ def _ask_review_retry(r, name, hold, reason):
     url = (r.get("mr") or {}).get("web_url") or ""
     # Full send can choose an acting answer. Retries and overrides stay with the user.
     return greenlight.ping(f"{name}: {reason.lower()} at {hold['sha'][:8]} ({hold.get('summary') or 'see the audit'}). {url}\nOptions: retry on next tick | leave it",
-                           key=hold["ping_key"], ws=[r["id"]], kind="agent-stuck", ask=True)
+                           key=hold["ping_key"], ws=[r["id"]], kind="agent-stuck", ask=True, dedupe="open")
 
 
 def _rereview_fail_closed(r, name, sha, target, summary, reason):
@@ -1616,7 +1616,9 @@ def _rereview_fail_closed(r, name, sha, target, summary, reason):
         if not _review_current(r, c):
             return [f"left {name}: diff re-review assignment changed"]
         previous = c.get("rereview_hold") or {}
-        if previous.get("ping_key") == ping_key and not r.get("_retry_review"):
+        same_hold = (previous.get("sha"), previous.get("target")) == (sha, target) and bool(previous.get("ping_key"))
+        if same_hold and not r.get("_retry_review"):
+            hold["ping_key"] = previous["ping_key"]
             hold["ts"] = previous["ts"]  # an answer during the automatic retry still applies
             hold |= {f: previous[f] for f in ("consumed", "auto_id") if previous.get(f)}
         elif r.get("_retry_review"):
@@ -1632,12 +1634,14 @@ def _rereview_fail_closed(r, name, sha, target, summary, reason):
         ws_state.save(c)
     if r.get("_retry_review") or not _review_question_delivered(hold):
         sent = _ask_review_retry(r, name, hold, reason)
-        if not sent:
+        if not sent or (isinstance(sent, dict) and sent.get("deduped") and not sent.get("open")):
             return [f"left {name}: diff re-review failed closed, retry question could not be delivered"]
         if isinstance(sent, dict) and (aid := _auto_answer_id(sent.get("asked"))):
             hold["auto_id"] = aid  # its Undo re-asks under @undo:<aid>: fork_record reads that answer too
         if isinstance(sent, dict) and sent.get("deduped") and sent.get("open") and sent.get("key"):
             hold["ping_key"] = sent["key"]
+            if greenlight._is_num(sent_ts := greenlight.pinged().get(sent["key"])):
+                hold["ts"] = min(hold["ts"], int(sent_ts))
     with ws_state.lock():
         c = ws_state.load(key)
         if _review_assignment_matches(r, c):
@@ -2898,8 +2902,9 @@ def phase_cards(rows):
             mr = r.get("mr") or {}
             cur_sha, cur_target = mr.get("sha") or "", mr.get("target_branch") or ""
             target_drifted = bool(c.get("steward_target") and cur_target and cur_target != c["steward_target"])
+            hold = c.get("rereview_hold") or {}
             active_rereview = (
-                f"@rereview:{r['card']}:{cur_sha[:12]}"
+                (hold["ping_key"] if hold.get("sha") == cur_sha and hold.get("ping_key") else f"@rereview:{r['card']}:{cur_sha[:12]}")
                 if c.get("steward") and not c.get("steward_drift") and not target_drifted and not r.get("_goal_changed")
                 and cur_sha and c.get("steward_pending_rereview_sha") == cur_sha
                 else ""
@@ -3395,9 +3400,9 @@ def _act_fork_ask_user(r, name, a, key, ref, v, expected):
         + (f"\n\nIts agent's last message:\n{said}\n" if said else "")
         + ("" if nonagent else "\nShould Greenlight send another agent to retry this step or leave it paused?")
         + ("\nOptions: continue | leave it" if nonagent else "\nOptions: dispatch again | leave it"),
-        key=ping_key, ws=[r["id"]], kind="agent-stuck", **({"ask": True} if v.get("human_only") else {}),
+        key=ping_key, ws=[r["id"]], kind="agent-stuck", dedupe="open", **({"ask": True} if v.get("human_only") else {}),
     )
-    if sent_ping is None and ping_key not in greenlight.pinged():
+    if (sent_ping is None or (isinstance(sent_ping, dict) and sent_ping.get("deduped") and not sent_ping.get("open"))) and ping_key not in greenlight.pinged():
         return [f"left {name}: stuck question was not published; pending launch remains unresolved"]
     if isinstance(sent_ping, dict) and sent_ping.get("deduped") and sent_ping.get("open") and sent_ping.get("key"):
         ping_key = sent_ping["key"]
@@ -4093,7 +4098,8 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
         if a.get("ask_review"):
             card = ws_state.load(key)
             if (_steward_plan_guard(r, card) or {}).get("ask_review") == a["ask_review"]:
-                if not _ask_review_retry(r, name, card["rereview_hold"], "Diff re-review blocked"):
+                sent = _ask_review_retry(r, name, card["rereview_hold"], "Diff re-review blocked")
+                if not sent or (isinstance(sent, dict) and sent.get("deduped") and not sent.get("open")):
                     return [f"left {name}: diff re-review retry question could not be delivered"]
                 return [f"asked {name}: retry the blocked diff re-review"]
         if a.get("local_hold"):

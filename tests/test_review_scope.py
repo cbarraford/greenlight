@@ -275,7 +275,7 @@ judge = types.SimpleNamespace(choice=lambda *a, **k: (judged.append(1), {"choice
 with mock.patch.dict(sys.modules, {"decide": judge}), mock.patch.object(greenlight, "orca", orca), \
         mock.patch.object(orchestrate.harness, "unavailable", return_value=None), \
         mock.patch.object(orchestrate, "current_mr_state", orchestrate.scanned_mr_state), \
-        mock.patch.object(greenlight, "ping", lambda text, key=None, ws=(), kind=None: (pings.append((key, kind)), {"asked": "test"})[1]):
+        mock.patch.object(greenlight, "ping", lambda text, key=None, ws=(), kind=None, **_kw: (pings.append((key, kind)), {"asked": "test"})[1]):
     ws_state.observe(f)
     for n in (1, 2):  # the first dispatch, then one retry of the same situation, judged once
         tick()

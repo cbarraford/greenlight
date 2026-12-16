@@ -1169,6 +1169,101 @@ def test_rereview_fail_closed_dedupes_by_situation_and_stays_open(pending_repair
     assert ws_state.load(row["card"])["rereview_hold"]["ping_key"] == first_key
 
 
+def test_rereview_adopted_key_survives_same_sha_state_reset_and_automatic_retry(pending_repair, monkeypatch):
+    """Issue #656: once a hold adopts an older head's open ping key, same-sha state resets keep that key open,
+    automatic retries carry ping_key/ts without re-asking or inflating asked, and a 'leave it' answer sticks."""
+    row, _, _, _ = pending_repair
+    now = [1_700_000_000.0]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    compose_calls = []
+
+    def fake_compose(*a, **kw):
+        compose_calls.append(a[0])
+        return {"text": "q\nOptions: retry on next tick | leave it", "raw": "q",
+                "options": ["retry on next tick", "leave it"], "shown": ["retry on next tick", "leave it"],
+                "acts": [], "auto": None}
+
+    monkeypatch.setattr(asks, "compose", fake_compose)
+    first_sha, second_sha = row["mr"]["sha"], "e" * 40
+    assert "fail-closed" in orchestrate._rereview_fail_closed(row, row["name"], first_sha, "main", "boom", "Diff re-review error")[0]
+    first_key = decisions.load()[0]["key"]
+    assert first_key == f"@rereview:{row['card']}:{first_sha[:12]}"
+
+    # Head advances later: fail-closed dedupes into the still-open first_key and adopts it with clamped ts
+    now[0] += 120
+    row["mr"]["sha"] = second_sha
+    card = ws_state.load(row["card"])
+    card.update(steward_pending_rereview_sha=second_sha)
+    ws_state.save(card)
+    assert "fail-closed" in orchestrate._rereview_fail_closed(row, row["name"], second_sha, "main", "boom", "Diff re-review error")[0]
+    hold = ws_state.load(row["card"])["rereview_hold"]
+    assert hold["ping_key"] == first_key and orchestrate._review_question_delivered(hold)
+    assert decisions.load()[0]["asked"] == 2
+
+    # Same-sha state reset in phase_cards keeps the adopted key open while resolving any other stale @rereview key
+    stale_key = f"@rereview:{row['card']}:000000000000"
+    greenlight.pinged(greenlight.pinged() | {stale_key: int(now[0])})
+    row["next"]["step"] = "ci_green"  # triggers _state_reset on the same sha
+    orchestrate.phase_cards([row])
+    assert first_key in greenlight.pinged() and stale_key not in greenlight.pinged()
+    assert decisions.is_open(decisions.load()[0])
+
+    # Automatic retry after retry_at carries ping_key/ts without calling compose or inflating asked
+    now[0] += 600
+    calls_before = len(compose_calls)
+    assert "fail-closed" in orchestrate._rereview_fail_closed(row, row["name"], second_sha, "main", "boom", "Diff re-review error")[0]
+    assert len(compose_calls) == calls_before
+    assert decisions.load()[0]["asked"] == 2
+    assert ws_state.load(row["card"])["rereview_hold"]["ping_key"] == first_key
+
+    # Answering "leave it" while an automatic retry is in flight preserves the pause (no replacement ask)
+    with decisions.book() as recs:
+        decisions.settle(recs[0], "leave it", "inbox")
+    greenlight.pinged({k: v for k, v in greenlight.pinged().items() if k != first_key})
+    now[0] += 600
+    assert "fail-closed" in orchestrate._rereview_fail_closed(row, row["name"], second_sha, "main", "boom", "Diff re-review error")[0]
+    assert len(decisions.load()) == 1 and len(compose_calls) == calls_before
+    plan = orchestrate._review_plan(row, ws_state.load(row["card"]), second_sha, "main", decisions.load())
+    assert plan == {"do": "skip", "why": "the user paused diff re-review"}
+
+
+def test_rereview_fail_closed_reasks_at_new_head_after_dismissal(pending_repair, monkeypatch):
+    """Issue #657: dismissing a fail-closed question must not mute a new fail-closed question at a new head."""
+    row, _, _, _ = pending_repair
+    monkeypatch.setattr(asks, "compose", lambda *a, **kw: {"text": "q\nOptions: retry on next tick | leave it", "raw": "q",
+                                                         "options": ["retry on next tick", "leave it"], "shown": ["retry on next tick", "leave it"],
+                                                         "acts": [], "auto": None})
+    first_sha, second_sha = row["mr"]["sha"], "d" * 40
+    assert "fail-closed" in orchestrate._rereview_fail_closed(row, row["name"], first_sha, "main", "boom", "Diff re-review still failing after fix")[0]
+    first_rec = decisions.load()[0]
+    decisions.dismiss(first_rec["question"], key=first_rec["key"])
+    greenlight.pinged({k: v for k, v in greenlight.pinged().items() if k != first_rec["key"]})
+
+    # New head fails closed: must ask a fresh open question instead of muting into the dismissed record
+    row["mr"]["sha"] = second_sha
+    card = ws_state.load(row["card"])
+    card.update(steward_pending_rereview_sha=second_sha)
+    ws_state.save(card)
+    assert "fail-closed" in orchestrate._rereview_fail_closed(row, row["name"], second_sha, "main", "boom", "Diff re-review still failing after fix")[0]
+    recs = decisions.load()
+    assert len(recs) == 2 and recs[0]["closed"] == "dismissed" and recs[0]["asked"] == 1
+    second_key = f"@rereview:{row['card']}:{second_sha[:12]}"
+    assert decisions.is_open(recs[1]) and recs[1]["key"] == second_key
+    assert second_key in greenlight.pinged()
+    hold = ws_state.load(row["card"])["rereview_hold"]
+    assert hold["ping_key"] == second_key and not hold.get("delivering") and orchestrate._review_question_delivered(hold)
+
+    # Defensive guard: a mocked muted dedupe is never treated as a delivered ask
+    third_sha = "c" * 40
+    row["mr"]["sha"] = third_sha
+    card = ws_state.load(row["card"])
+    card.update(steward_pending_rereview_sha=third_sha)
+    ws_state.save(card)
+    monkeypatch.setattr(orchestrate, "_ask_review_retry", lambda *a, **kw: {"deduped": recs[0]["id"], "count": 2, "open": False, "key": first_rec["key"]})
+    assert "could not be delivered" in orchestrate._rereview_fail_closed(row, row["name"], third_sha, "main", "boom", "Diff re-review still failing after fix")[0]
+    assert ws_state.load(row["card"])["rereview_hold"].get("delivering") is True
+
+
 def test_write_for_reasks_are_never_deduped(gl_home, monkeypatch):
     """asks.write_for opens an answer window: its re-ask of an open record must go out as a fresh written ask, not dedupe away."""
     calls = []

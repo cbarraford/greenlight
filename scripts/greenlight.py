@@ -5123,9 +5123,10 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
     asks.compose writes it. auto_ok: its first option may be given for you though it's an `ask`. reuse: a record whose answers this repeats.
     never_auto: an `ask` whose written answers are never given for you either (you opened its answer window: asks.write_for).
     verbatim: ask the original question directly so a model cannot paraphrase or omit findings.
-    dedupe: when True (default), collapse repeated pings with the same situation fingerprint into the existing record."""
+    dedupe: when True (default), collapse repeated pings with the same situation fingerprint into the existing record;
+    when "open", dedupe only into open or auto-resolved records (never mute against dismissed/cleared records)."""
     ask = ask or never_auto or verbatim
-    dedupe = dedupe and not (key or "").startswith("@undo:")
+    dedupe = False if (key or "").startswith("@undo:") else dedupe
     started = int(time.time())
     _ensure_state_dir()
     q = None
@@ -5205,12 +5206,12 @@ def delivery_policy(kind, cfg=None):
     return _mod("autonomy").delivery_policy(kind, cfg=cfg, state=STATE)
 
 
-def _dedupe_ping(text, key, display_ws, decision_ws, kind, decisions_mod, delivery_meta, trail):
+def _dedupe_ping(text, key, display_ws, decision_ws, kind, decisions_mod, delivery_meta, trail, *, mute_dismissed=True):
     """Dedupe pings by situation fingerprint (kind, worktree, step, normalised options). trail: the ping's diag fields, logged
     once here with outcome="deduped" in place of the delivered event (#654).
     Returns (deduped_result, match_info). When deduped_result is not None, no new record or banner is sent."""
     try:
-        match = decisions_mod.match_ping(text, key=key, ws=decision_ws, kind=kind, window=FLAP)
+        match = decisions_mod.match_ping(text, key=key, ws=decision_ws, kind=kind, window=FLAP, mute_dismissed=mute_dismissed)
     except OSError:
         return None, None
     if not match["deduped"]:
@@ -5425,7 +5426,8 @@ def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_w
     """Dedupe by situation fingerprint when allowed, then deliver the composed or plain question."""
     match = None
     if dedupe and not auto_failed and not (key or "").startswith("@undo:"):
-        done, match = _dedupe_ping(text, key, display_ws, decision_ws, kind, decisions_mod, delivery_meta, trail)
+        done, match = _dedupe_ping(text, key, display_ws, decision_ws, kind, decisions_mod, delivery_meta, trail,
+                                   mute_dismissed=dedupe != "open")
         if done is not None:
             return done
     diag.event("ping", **trail)  # one trail event per ping: delivered here, or an early exit's outcome

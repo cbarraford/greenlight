@@ -233,30 +233,39 @@ def _user_answered_streak(matching):
     return n
 
 
-def _dedupable(r, cut):
-    """True when an existing ping record should absorb a repeat instead of creating a new record/banner."""
-    return (bool(r) and r.get("answer") is None and r.get("closed") != "superseded"
-            and (is_open(r) or (r.get("closed_ts") or r.get("ts") or 0) > cut))
+def _dedupable(r, cut, *, mute_dismissed=True):
+    """True when an existing ping record should absorb a repeat instead of creating a new record/banner.
+    When mute_dismissed is False (callers that wait on an answer), dismissed/cleared records are not matched."""
+    if not (bool(r) and r.get("answer") is None and r.get("closed") != "superseded"):
+        return False
+    if is_open(r):
+        return True
+    if not mute_dismissed and not str(r.get("closed") or "").startswith("resolved:"):
+        return False
+    return (r.get("closed_ts") or r.get("ts") or 0) > cut
 
 
-def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None):
+def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, mute_dismissed=True):
     """Match a ping against prior records by situation fingerprint.
 
     If the newest matching record is open or closed within `window` seconds without a user answer (and not
     superseded), update it in place (`asked` count, `last_ts`) and return {"deduped": True, ...}. A record
     auto-closed by `resolve` (not dismissed/cleared by the user) is re-opened in place so it stays answerable
-    without sending a new banner. Otherwise return {"deduped": False, "repeat": <trailing user-answered streak>, "fp": <fingerprint>}."""
+    without sending a new banner. When `mute_dismissed` is False, dismissed/cleared records are ignored so
+    callers waiting on an answer re-ask instead of stalling. Composed records (`acts`) keep their original `sha`
+    so `asks.run_answers` catches stale head-specific buttons instead of executing them on a newer head.
+    Otherwise return {"deduped": False, "repeat": <trailing user-answered streak>, "fp": <fingerprint>}."""
     cand = record(text, "ping", key, ws, kind)
     fp = situation_fingerprint(cand, ws=ws)
     now_ts = time.time() if now is None else now
     cut = now_ts - window
     snap = _matching_pings(load(), fp)
-    if not snap or not _dedupable(snap[-1], cut):
+    if not snap or not _dedupable(snap[-1], cut, mute_dismissed=mute_dismissed):
         return {"deduped": False, "repeat": _user_answered_streak(snap), "fp": fp}
     with book() as recs:
         matching = _matching_pings(recs, fp)
         latest = matching[-1] if matching else None
-        if latest is not None and _dedupable(latest, cut):
+        if latest is not None and _dedupable(latest, cut, mute_dismissed=mute_dismissed):
             still_open = is_open(latest)
             latest["asked"] = (latest.get("asked") or 1) + 1
             latest["last_ts"] = int(now_ts)
@@ -268,7 +277,7 @@ def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None):
                 latest.pop("closed_ts", None)
                 if key:
                     latest["key"] = key
-            if (still_open or reopened) and cand.get("sha"):
+            if (still_open or reopened) and cand.get("sha") and not latest.get("acts"):
                 latest["sha"] = cand["sha"]
             return {"deduped": True, "id": latest["id"], "asked": latest["asked"],
                     "open": still_open or reopened, "reopened": reopened,

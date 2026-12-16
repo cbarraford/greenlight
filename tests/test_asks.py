@@ -1928,3 +1928,56 @@ def test_loop_chief_reply_requires_current_situation(member, gl_home, answer, ch
     assert autonomy.loop_state("agent-stuck", row=r)["count"] == 2
     assert "auto" not in (ping("C") or {})
     assert decisions.load()[-1]["id"] == current["id"] and decisions.is_open(decisions.load()[-1])
+
+
+@pytest.mark.parametrize("auto_resolved", [False, True])
+def test_cross_head_deduped_composed_record_stays_stale_on_pick(member, gl_home, monkeypatch, auto_resolved):
+    """Issue #658: a cross-head dedupe on a composed record keeps its original sha so picking a stale button
+    is caught by run_answers and re-asked fresh instead of executing the stale action."""
+    r, _ = member
+    sha1, sha2 = "1" * 40, "2" * 40
+    r["mr"]["sha"] = sha1
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+
+    old_acts = [
+        {"id": "tell", "label": "Fix old sha1 bug", "say": "Fix the bug introduced in sha1", "does": "Tells the agent."},
+        {"id": "o1", "label": "Leave it", "does": "Nothing."},
+    ]
+    new_acts = [
+        {"id": "tell", "label": "Fix new sha2 bug", "say": "Fix the bug introduced in sha2", "does": "Tells the agent."},
+        {"id": "o1", "label": "Leave it", "does": "Nothing."},
+    ]
+    composed = [
+        {"text": "footer: stuck at sha1\nOptions: Fix old sha1 bug | Leave it", "raw": "footer: stuck",
+         "options": ["dispatch again", "leave it"], "shown": ["Fix old sha1 bug", "Leave it"], "acts": old_acts, "auto": None},
+        {"text": "footer: stuck at sha2\nOptions: Fix new sha2 bug | Leave it", "raw": "footer: stuck",
+         "options": ["dispatch again", "leave it"], "shown": ["Fix new sha2 bug", "Leave it"], "acts": new_acts, "auto": None},
+        {"text": "footer: fresh at sha2\nOptions: Fix new sha2 bug | Leave it", "raw": "footer: fresh",
+         "options": ["Fix new sha2 bug", "Leave it"], "shown": ["Fix new sha2 bug", "Leave it"], "acts": new_acts, "auto": None},
+    ]
+    monkeypatch.setattr(asks, "compose", lambda *a, **k: dict(composed.pop(0)))
+
+    first = greenlight.ping("footer: stuck at sha1\nOptions: dispatch again | leave it",
+                            key="@stuck:footer:sha1", ws=[r["id"]], kind="agent-stuck")
+    assert first and first.get("asked")
+    if auto_resolved:
+        greenlight.resolve("@stuck:footer:sha1", "situation changed: new head")
+
+    # Head advances to sha2 and the same situation dedupes into the composed record
+    r["mr"]["sha"] = sha2
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    second = greenlight.ping("footer: stuck at sha2\nOptions: dispatch again | leave it",
+                             key="@stuck:footer:sha2", ws=[r["id"]], kind="agent-stuck")
+    assert second and second.get("deduped") == first["asked"] and second.get("open")
+    [rec] = decisions.load()
+    assert rec["sha"] == sha1 and rec["asked"] == 2 and rec["acts"] == old_acts
+
+    # User picks the stale sha1 button -> run_answers catches it as stale and re-asks fresh instead of running _do
+    ran = []
+    monkeypatch.setattr(asks, "_do", lambda *a, **k: ran.append(a))
+    assert decisions.heard(_msg(rec, "Fix old sha1 bug")) is not None
+    assert asks.run_answers([r]) == []
+    assert not ran
+    recs = decisions.load()
+    assert recs[0]["did"] == "stale"
+    assert len(recs) == 2 and decisions.is_open(recs[1]) and recs[1]["sha"] == sha2 and recs[1]["acts"] == new_acts
