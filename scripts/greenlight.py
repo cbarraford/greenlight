@@ -2255,8 +2255,8 @@ GH_PR_QUERY = """query($owner: String!, $name: String!, $n: Int!) {
   repository(owner: $owner, name: $name) {
     defaultBranchRef { name }
     pullRequest(number: $n) {
-      number url title body state isDraft updatedAt author { login avatarUrl }
-      headRefName headRefOid isCrossRepository baseRefName baseRef { branchProtectionRule { requiredApprovingReviewCount } } mergeable mergeStateStatus reviewDecision
+      number url title body state isDraft createdAt updatedAt author { login avatarUrl }
+      headRefName headRefOid isCrossRepository baseRefName baseRef { target { oid } branchProtectionRule { requiredApprovingReviewCount } } mergeable mergeStateStatus reviewDecision
       labels(first: 30) { nodes { name } }
       milestone { title }
       assignees(first: 20) { nodes { login avatarUrl } }
@@ -2509,7 +2509,8 @@ def gh_pr(project, number):
         "head_pipeline": pipeline and {"status": pipeline, "web_url": p["url"] + "/checks"},
         "detailed_merge_status": status, "blocking_discussions_resolved": all(t["isResolved"] for t in p["reviewThreads"]["nodes"]),
         "source_branch": p["headRefName"], "target_branch": p["baseRefName"], "sha": p["headRefOid"], "updated_at": p["updatedAt"],
-        "fork": bool(p.get("isCrossRepository")),
+        "created_at": p.get("createdAt"), "fork": bool(p.get("isCrossRepository")),
+        "target_oid": ((p.get("baseRef") or {}).get("target") or {}).get("oid"),
         "_discussions": threads, "_approved_by": [u for s, u in reviews if s == "APPROVED"],
         # classic branch protection (null unless you can read it) or the base branch's rulesets, whichever asks more
         "_approvals_required": max((((p.get("baseRef") or {}).get("branchProtectionRule") or {}).get("requiredApprovingReviewCount") or 0),
@@ -4575,7 +4576,7 @@ def _face(u):
 
 def mr_summary(r, mr):
     """last.json's projection of a forge MR (the raw `_discussions` etc. stay out of it)."""
-    return {k: mr.get(k) for k in ("iid", "web_url", "title", "state", "draft", "updated_at")} | {
+    return {k: mr.get(k) for k in ("iid", "web_url", "title", "state", "draft", "created_at", "updated_at")} | {
         "ref": ref(r["forge"], mr["iid"]), "forge": r["forge"],
         "author": mr["author"].get("login") or mr["author"]["username"], "role": "author" if mr["author"]["username"] == _me() else "review",
         "fork": bool(mr.get("fork")) or (bool(mr.get("source_project_id")) and bool(mr.get("target_project_id"))
@@ -4584,6 +4585,7 @@ def mr_summary(r, mr):
         "by": _face(mr["author"]), "assignees": [_face(a) for a in mr.get("assignees") or []],
         # hex signals (dashboard): as of this scan
         "pipeline": (mr.get("head_pipeline") or {}).get("status"), "conflicts": mr.get("has_conflicts", False),
+        "target_oid": mr.get("target_oid"),
         "threads": len(unresolved(mr)), "approvals": len(mr.get("_approved_by", [])),
         "threads_fingerprint": hashlib.sha1(json.dumps(sorted(thread_line(d) for d in unresolved(mr))).encode()).hexdigest()[:12],
         "approvals_required": mr.get("_approvals_required", 0), "mergeable": mr.get("detailed_merge_status") == "mergeable", "rebase": mr.get("detailed_merge_status") == "need_rebase",

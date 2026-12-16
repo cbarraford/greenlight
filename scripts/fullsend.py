@@ -512,6 +512,25 @@ def _save_rebase(row, record):
         _write(FILE, data)
 
 
+def conflict_history(row, card):
+    """One PR across head changes. A new goal, retarget, workspace or handoff starts afresh."""
+    import conflict_radar  # noqa: PLC0415
+    key = conflict_radar.assignment(row, generation(row))
+    history = card.get("conflict_recovery") or {}
+    if history.get("key") == key:
+        return history
+    mr = row["mr"]
+    return {"key": key, "iid": mr.get("iid"), "target": mr.get("target_branch"), "attempts": 0, "repeats": 0}
+
+
+def conflict_target(row):
+    import local_gates  # noqa: PLC0415
+    mr = row["mr"]
+    if mr.get("target_oid"):
+        return mr["target_oid"]
+    return (local_gates._git(row["path"], "rev-parse", "--verify", f"refs/remotes/origin/{mr['target_branch']}") or "").strip()
+
+
 def managed_rebase(resume=False):
     """Record both ends of the actual Git operation. Never adopt an unrelated detached checkout."""
     import subprocess  # noqa: PLC0415

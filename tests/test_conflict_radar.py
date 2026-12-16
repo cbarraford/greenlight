@@ -569,3 +569,352 @@ def test_parked_and_deferred_verifiers_do_not_chain_across_ticks(gl_home):
     with mock.patch.object(ws_state, "decision_records", return_value=[{"key": "review", "answered": 200, "choice": 0}]):
         orchestrate.plan_tick(fleet, cards, judge=False)
     assert middle["_deferred"] and not last["_deferred"]
+
+
+def _join(*rows):
+    import fullsend
+    for r in rows:
+        fullsend.set_member(r["path"], r["name"], r["card"], True, wid=r["id"], branch=r["branch"])
+
+
+def test_target_updates_and_fresh_competitors_cannot_keep_the_same_pr_waiting(repo, gl_home, monkeypatch):
+    """A busy merge queue rolls the target forward during each attempt. Restart the planner after every tick."""
+    import orchestrate
+    contender, rival, alone, base = (repo(k) for k in ("contender", "rival", "alone", "base"))
+    edit(contender, 10, 12)
+    edit(rival, 11, 13)
+    edit(alone, 30, 31)
+    a = row("contender", contender, 1, step="no_conflicts", mrx={"conflicts": True})
+    b = merge_row("rival", 2) | {"path": str(rival)}
+    c = row("alone", alone, 3, step="verified")
+    for r in (a, b, c):
+        r["mr"]["sha"] = git(r["path"], "rev-parse", "HEAD").strip()
+    _join(a, b, c)
+    now = start = 1_800_000_000
+    monkeypatch.setattr(orchestrate.time, "time", lambda: now)
+    cr.annotate([a, b, c])
+    assert a["overlaps"][0]["severity"] == cr.HUNK
+    assert c["overlaps"][0]["severity"] == cr.FILE
+    orchestrate.plan_tick([a, b, c], {}, judge=False)
+    orchestrate.plan_tick([c], {}, peers=[a, b, c])
+    assert not ws_state.load("contender").get("hunk_priority")
+    assert not ws_state.load("rival").get("hunk_priority")
+
+    for elapsed in (0, 300, 700, 1200):
+        now = start + elapsed
+        edit(base, 50, 51)
+        git(base, "push", "-q", "origin", "HEAD:main")
+        git(contender, "rebase", "origin/main")
+        previous = a["mr"]["sha"]
+        a["mr"]["sha"] = git(contender, "rev-parse", "HEAD").strip()
+        assert previous != a["mr"]["sha"]
+        cr.annotate([a, c, b])
+        acts = {act["ws"]: act for act in orchestrate.plan_tick([a, c, b], {})}
+        assert acts["contender"]["why"].startswith("deferred: hunk conflict")
+        assert acts["alone"]["do"] == "dispatch" and acts["rival"]["do"] == "cmd"
+        checking = a | {"_mr_inconclusive": elapsed == 300, "next": a["next"] | {"owner": "ci"},
+                        "mr": a["mr"] | {"conflicts": None}}
+        orchestrate.plan_tick([checking], {}, peers=[b, checking])
+        assert ws_state.load("contender")["hunk_priority"]["since"] == start
+    now = start + cr.TURN
+    acts = {act["ws"]: act for act in orchestrate.plan_tick([b, a, c], {})}
+    assert acts["rival"]["do"] == "skip" and acts["contender"]["do"] == "dispatch"
+    assert acts["alone"]["do"] == "dispatch"
+    # A new scan after a real conflict. The protected turn survives the rebase and a fresh merge-ready rival.
+    now += 60
+    source = base / "a.py"
+    source.write_text(source.read_text().replace("return 5", "return 5  # upstream", 1))
+    git(base, "commit", "-qam", "target edits the contested line")
+    git(base, "push", "-q", "origin", "HEAD:main")
+    git(contender, "fetch", "-q", "origin", "main")
+    got = subprocess.run(["git", "-C", str(contender), "rebase", "origin/main"], capture_output=True)
+    assert got.returncode and git(contender, "diff", "--name-only", "--diff-filter=U").strip()
+    combined = source.read_text().splitlines(True)
+    for i in range(9, 12):
+        combined[i] = combined[i].rstrip() + "  # edited\n"
+    (contender / "a.py").write_text("".join(combined))
+    git(contender, "add", "-u")
+    git(contender, "-c", "core.editor=true", "rebase", "--continue")
+    a = row("contender", contender, 1, step="no_conflicts", mrx={"sha": git(contender, "rev-parse", "HEAD").strip()})
+    other = repo("replacement")
+    edit(other, 11, 13)
+    b = merge_row("replacement", 4) | {"path": str(other)}
+    _join(b)
+    cr.annotate([a, b, c])
+    assert orchestrate.plan_tick([b], {}, peers=[b, c, a])[0]["do"] == "skip"
+    assert ws_state.load("contender")["hunk_priority"]["since"] == start + cr.TURN
+    for step, owner in (("no_conflicts", "ci"), ("ci_green", "ci"), ("verified", "agent"), ("ready", "greenlight"), ("merge", "ci")):
+        now += 60
+        a["next"].update(step=step, owner=owner)
+        if step == "merge":
+            a["next"]["cmd"] = ["gh", "pr", "merge", "1"]
+        a["mr"]["pipeline"] = "running" if owner == "ci" else "success"
+        # A targeted tick and the final merge guard have to agree with the whole-fleet plan.
+        assert orchestrate.plan_tick([b], {}, peers=[b, c, a])[0]["do"] == "skip"
+        assert orchestrate._guard_merge_prechecks(b, b["mr"]["sha"], [b, c, a], merging=True, readying=False).startswith("deferred")
+    a["next"] = merge_row("contender", 1)["next"]
+    assert [x["ws"] for x in orchestrate.plan_tick([b, a], {}) if x["do"] == "cmd"] == ["contender"]
+    a["mr"]["state"] = "merged"
+    assert orchestrate.plan_tick([b], {}, peers=[a, b])[0]["do"] == "cmd"
+
+
+def test_only_accepted_conflict_workers_count_across_revisions_and_restarts(gl_home, repo, monkeypatch):
+    import fullsend
+    import orchestrate
+    work = repo("test-pr")
+    a = row("test-pr", work, 651, step="no_conflicts", mrx={"conflicts": True})
+    _join(a)
+    now = 1_800_000_000
+    monkeypatch.setattr(orchestrate.time, "time", lambda: now)
+    def history():
+        return fullsend.conflict_history(a, ws_state.load(a["card"]))
+    def launch(role="build"):
+        nonlocal now
+        now += 1
+        sig = orchestrate.sig(a)
+        before = history()["attempts"]
+        assignment = orchestrate.record_dispatch(a, sig, role=role)
+        assert history()["attempts"] == before
+        assert orchestrate.record_dispatch(a, sig, agent="codex", expected=assignment)
+    ws_state.observe(a)
+    launch("push")
+    assert history()["attempts"] == 0
+    launch()
+    assert history()["attempts"] == 1 and history()["onto"] == git(work, "rev-parse", "origin/main").strip()
+    a["mr"]["conflicts"] = None
+    a["next"]["owner"] = "ci"
+    ws_state.observe(a)
+    a["mr"].update(sha="new-head", target_oid="new-target", conflicts=True)
+    a["next"]["owner"] = "agent"
+    ws_state.observe(a)
+    launch()
+    assert (history()["attempts"], history()["repeats"]) == (2, 1)
+    a["agent"].update(type="codex", state="done")
+    a["next"]["action"] = "out of tokens"
+    orchestrate.phase_cards([a])
+    assert (history()["attempts"], history()["repeats"]) == (1, 0)
+    a["next"]["action"] = "Fix conflicts"
+    launch()
+    assert (history()["attempts"], history()["repeats"]) == (2, 1)
+    monkeypatch.setattr(fullsend, "conflict_target", lambda r: "")
+    launch()
+    assert history()["onto"] == "new-target" and history()["repeats"] == 1
+    a["mr"]["sha"] = "third-head"
+    launch()
+    assert history()["onto"] == "" and history()["repeats"] == 2
+    monkeypatch.setattr(fullsend, "conflict_target", lambda r: "third-target")
+    launch()
+    assert history()["onto"] == "third-target" and history()["repeats"] == 2
+    a["goal"] = "A different goal"
+    assert history()["attempts"] == 0
+
+
+def test_full_send_priority_uses_pr_age_attempts_and_releases_blocked_rows(gl_home):
+    import fullsend
+    import greenlight
+    import orchestrate
+    a = row("z", "/z", 651, step="verified", overlaps=[overlap("a")])
+    b = row("a", "/a", 676, step="verified", overlaps=[overlap("z")])
+    _join(a, b)
+    a["mr"]["created_at"] = "2026-12-14T00:00:00Z"
+    b["mr"]["created_at"] = "2026-12-15T00:00:00Z"
+    assert "createdAt" in greenlight.GH_PR_QUERY
+    assert greenlight.mr_summary(a, a["mr"] | {"author": {"username": "octo"}})["created_at"] == a["mr"]["created_at"]
+    assert set(orchestrate._deferrals([b, a], {})[0]) == {"id-a"}
+    a["mr"]["created_at"] = "unknown"
+    assert set(orchestrate._deferrals([b, a], {})[0]) == {"id-z"}
+    card = ws_state.load("z")
+    card["conflict_recovery"] = fullsend.conflict_history(a, card) | {"attempts": 3}
+    ws_state.save(card)
+    other = {"conflict_recovery": fullsend.conflict_history(b, {}) | {"attempts": 2, "repeats": 1}}
+    assert set(orchestrate._deferrals([a, b], {"a": other})[0]) == {"id-z"}
+    orchestrate.plan_tick([a, b], {})
+    assert b["_deferred"] and not a["_deferred"]
+    assert ws_state.load("z")["hunk_priority"]
+    for owner in ("me", "parked", "dependency", "reviewers"):
+        a["next"]["owner"] = owner
+        assert not orchestrate._deferrals([a, b], {})[0].get("id-a")
+    a["next"]["owner"] = "agent"
+    for flag in ("_card_error", "_stale_forge", "_mr_inconclusive", "_watchdog"):
+        assert not orchestrate._deferrals([a | {flag: True}, b], {})[0].get("id-a")
+    for state in ("human", "approval", "audit"):
+        hold = {"state": state, "step": "verified", "sha": "abc"}
+        assert not orchestrate._deferrals([a, b], {"z": card | {"full_send_wait": hold}})[0].get("id-a")
+    a["mr"]["verify"] = {"phase": "fix"}
+    assert not orchestrate._deferrals([a, b], {})[0].get("id-a")
+    del a["mr"]["verify"]
+    fullsend.set_member(a["path"], "z", "z", False)
+    assert orchestrate.plan_tick([b], {}, peers=[a, b])[0]["do"] == "dispatch"
+
+
+def test_overdue_work_gets_the_only_slot_even_before_required_approvals(gl_home, monkeypatch):
+    import orchestrate
+    monkeypatch.setitem(orchestrate.OPTS, "max_dispatch", 1)
+    now = 1_800_000_000
+    monkeypatch.setattr(orchestrate.time, "time", lambda: now)
+    a = row("a", "/a", 651, step="no_conflicts", mrx={"approvals_required": 1, "approvals": 0}, overlaps=[overlap("b")])
+    b = row("b", "/b", 652, step="verified", overlaps=[overlap("a")])
+    c = row("alone", "/c", 653)
+    _join(a, b)
+    orchestrate.plan_tick([b, a], {})
+    assert a["_deferred"]
+    now += cr.TURN
+    assert orchestrate.plan_tick([c, a], {}, judge=False, peers=[a, b, c])[0]["ws"] == "a"
+    acts = {x["ws"]: x for x in orchestrate.plan_tick([c, a, b], {})}
+    assert acts["a"]["do"] == "dispatch" and "dispatch cap" in acts["alone"]["why"]
+    assert acts["b"]["do"] == "skip"
+
+
+def test_active_verifier_still_holds_its_other_neighbor_after_withdrawal(gl_home):
+    import fullsend
+    import orchestrate
+    a = merge_row("a", 1) | {"overlaps": [overlap("b")]}
+    b = row("b", "/b", 2, owner="working", step="verified", overlaps=[overlap("a"), overlap("c")])
+    c = row("c", "/c", 3, overlaps=[overlap("b")])
+    _join(a, b, c)
+    orchestrate.plan_tick([a, b, c], {})
+    assert b["_deferred"] and c["_deferred"]
+    fullsend.set_member(b["path"], "b", "b", False)
+    orchestrate.plan_tick([a, b, c], {})
+    assert c["_deferred"] and not ws_state.load("b").get("hunk_priority")
+    b["next"]["owner"] = "me"
+    assert not orchestrate._deferrals([a, b, c], {})[0].get(c["id"])
+
+
+def test_handoff_does_not_resurrect_a_superseded_turn(gl_home, monkeypatch):
+    import fullsend
+    import orchestrate
+    now = 1_800_000_000
+    monkeypatch.setattr(orchestrate.time, "time", lambda: now)
+    a = merge_row("a", 1) | {"overlaps": [overlap("b")]}
+    b = row("b", "/b", 2, step="verified", overlaps=[overlap("a")])
+    _join(a, b)
+    orchestrate.plan_tick([a, b], {})
+    now += 0.25  # a second targeted tick in the same wall-clock second
+    held = a | {"campaign": {"hold": True}}
+    assert orchestrate.plan_tick([b], {}, peers=[held, b])[0]["do"] == "dispatch"
+    now += 60
+    assert orchestrate.plan_tick([a.copy()], {}, peers=[a, b])[0]["do"] == "skip"
+    turn = ws_state.load("b")["hunk_priority"]
+    assert not turn["waiting"] and fullsend.generation(b)
+    stale = b | {"_fs_generation": "earlier"}
+    orchestrate.plan_tick([stale], {}, peers=[a, stale])
+    assert ws_state.load("b")["hunk_priority"] == turn
+
+
+def test_stack_wait_stops_a_merge_even_with_a_higher_priority_neighbor(gl_home):
+    import orchestrate
+    a = row("base", "/base", 1, owner="working", mrx={"approvals_required": 1})
+    b = merge_row("child", 2) | {"overlaps": [overlap("ahead")]}
+    b["mr"]["target_branch"] = "base"
+    c = merge_row("ahead", 3) | {"overlaps": [overlap("child")]}
+    _join(a, b, c)
+    acts = {x["ws"]: x for x in orchestrate.plan_tick([a, b, c], {})}
+    assert acts["child"]["do"] == "skip" and "stacked on" in acts["child"]["why"]
+    assert acts["ahead"]["do"] == "cmd"
+
+
+def test_three_merges_rotate_even_past_the_display_cap(repo, gl_home, monkeypatch):
+    import orchestrate
+    monkeypatch.setattr(cr, "MAX_OVERLAPS", 1)
+    rows = []
+    for iid, name in enumerate(("a", "b", "z"), 1):
+        tree = repo(name)
+        edit(tree, 10, 12)
+        rows.append(merge_row(name, iid) | {"path": str(tree)})
+    _join(*rows)
+    cr.annotate(rows)
+    assert rows[0]["overlaps"][1]["files"] == []
+    rows[2]["mr"]["approvals"] = 1
+    now = 1_800_000_000
+    monkeypatch.setattr(orchestrate.time, "time", lambda: now)
+    for winner in ("z", "a", "b", "z"):
+        acts = orchestrate.plan_tick(rows, {})
+        assert [a["ws"] for a in acts if a["do"] == "cmd"] == [winner]
+        assert sum(a["do"] == "skip" for a in acts) == 2
+        rows.reverse()
+        now += cr.TURN
+
+
+def test_new_goal_target_or_handoff_and_exhausted_quota_release_priority(gl_home, monkeypatch):
+    import fullsend
+    import greenlight
+    import orchestrate
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["codex"])
+    a = row("a", "/a", 651, step="verified", overlaps=[overlap("b")])
+    b = row("b", "/b", 676, step="verified", overlaps=[overlap("a")])
+    _join(a, b)
+    orchestrate.plan_tick([a, b], {})
+    stale = ws_state.load("a") | {"goal_source": "earlier assignment"}
+    cr.record_priority(a, stale, True, stale["hunk_priority"]["since"])
+    assert not ws_state.load("a")["hunk_priority"]["waiting"]
+    b["next"] = merge_row("b", 676)["next"]
+    assert "id-b" in orchestrate._deferrals([a, b], {})[0]
+    for changed in (a | {"goal": "Replace the previous goal"}, a | {"mr": a["mr"] | {"target_branch": "another"}}):
+        assert "id-b" not in orchestrate._deferrals([changed, b], {})[0]
+    orchestrate.harness.record_limit("codex")
+    assert "id-b" not in orchestrate._deferrals([a, b], {})[0]
+    orchestrate.harness.clear_limit("codex")
+    assert "id-b" in orchestrate._deferrals([a, b], {})[0]
+    busy = row("busy", "/busy", 677, owner="working", agent={"state": "working"})
+    monkeypatch.setitem(orchestrate.OPTS, "max_concurrent_agents", 1)
+    assert "id-b" not in orchestrate._deferrals([a, b, busy], {})[0]
+    assert "id-b" in orchestrate._deferrals([a, b], {})[0]
+    fullsend.set_member(a["path"], "a", "a", False)
+    _join(a)
+    assert "id-b" not in orchestrate._deferrals([a, b], {})[0]
+
+
+def test_hunk_deferrals_never_complete_a_stack_cycle(gl_home):
+    a = row("x", "/x", 1, mrx={"target_branch": "y"})
+    b = row("y", "/y", 2, mrx={"target_branch": "z"})
+    c = row("z", "/z", 3, mrx={"target_branch": "x"})
+    assert cr.deferrals([a, b, c]) == {}
+    c["mr"]["target_branch"] = "main"
+    a["next"]["step"] = "verified"
+    a["overlaps"] = [overlap("z")]
+    c["overlaps"] = [overlap("x")]
+    assert set(cr.deferrals([c, b, a])) == {"id-x", "id-y"}
+
+
+def test_a_parked_base_releases_even_a_child_with_no_shared_hunks(gl_home):
+    import orchestrate
+    a = row("a", "/a", 651, step="verified")
+    b = row("b", "/b", 652, mrx={"target_branch": "a"})
+    _join(a, b)
+    assert set(orchestrate._deferrals([a, b], {})[0]) == {"id-b"}
+    card = ws_state.load("a") | {"full_send_wait": {"state": "human", "sha": "abc", "step": "verified"}}
+    assert orchestrate._deferrals([{}, b, a], {"a": card})[0] == {}
+
+
+def test_eligible_fixes_cannot_be_held_forever_by_a_series_of_fresh_merges(gl_home, monkeypatch):
+    import orchestrate
+    a = row("a", "/a", 651, step="verified", overlaps=[overlap("b")], mrx={"verify": {"phase": "fix"}})
+    b = merge_row("b", 652) | {"overlaps": [overlap("a")]}
+    _join(a, b)
+    now = 1_800_000_000
+    monkeypatch.setattr(orchestrate.time, "time", lambda: now)
+    orchestrate.plan_tick([a, b], {})
+    assert a["_deferred"]
+    now += cr.TURN
+    assert orchestrate.plan_tick([a], {}, peers=[a, b])[0]["do"] == "dispatch"
+    assert not ws_state.load("a").get("hunk_priority")  # a fix alone cannot lead the queue
+
+
+def test_overlapping_turns_started_at_different_times_cannot_starve_the_middle(gl_home, monkeypatch):
+    import orchestrate
+    a = merge_row("a", 650) | {"overlaps": [overlap("b")]}
+    b = row("b", "/b", 651, step="no_conflicts", overlaps=[overlap("a")])
+    c = merge_row("c", 652) | {"overlaps": [overlap("b")]}
+    _join(a, b, c)
+    now = 1_800_000_000
+    monkeypatch.setattr(orchestrate.time, "time", lambda: now)
+    orchestrate.plan_tick([a, b], {})
+    b["overlaps"].append(overlap("c"))
+    for _ in range(2):
+        now += cr.TURN // 2
+        acts = orchestrate.plan_tick([a, b, c], {})
+        assert {act["ws"] for act in acts if act["do"] == "cmd"} == {"a", "c"}
+    now += cr.TURN // 2
+    acts = orchestrate.plan_tick([c, b, a], {})
+    assert [act["ws"] for act in acts if act["do"] != "skip"] == ["b"]
