@@ -1580,7 +1580,8 @@ def test_claude_suggesting_a_next_step_is_not_asking_for_one(gl_home):
                  "Authorization required before publishing.", "Paused until explicit consent.", "I require a decision before continuing."):
         pane = ["⏺ Fixed the build.", "  " + lead, "  Next: /goal Verify the changes.", *footer]
         assert _native_reply("claude", pane, "waiting_for_user")[1]["next"]["owner"] == "me", lead
-    for followup in ("Next: type PROCEED to continue.", "Next: I need input from you.", "Next: allow this action.",
+    for followup in ("Next: run a smoke test. Appro\n  ve the migration first.",
+                     "Next: type PROCEED to continue.", "Next: I need input from you.", "Next: allow this action.",
                      "Next: tap OK on the prompt.", "Next: paste the verification code.",
                      "Next: hold until the release is cleared.", "Next: stop here until QA signs off.",
                      "Next: access must be granted by the owner.", "Next: wait until the owner has signed off.",
