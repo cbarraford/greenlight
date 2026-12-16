@@ -4007,20 +4007,24 @@ CODEX_RUN = ["  Would you like to run the following command?", "", "  $ git push
              "› 1. Yes, proceed (y)", "  2. No, and tell Codex what to do differently (esc)", "", "  Press enter to confirm or esc to cancel"]
 
 
-def _native(r, monkeypatch):
-    """Scan `r` as _scanner does, but its Codex pane is read for real (ade_common's own reader, no model, no reader
-    replaced): the row comes as the ADE reports a native Codex pane, "waiting" with no transcript (no said, no last,
-    no prompt), so only its screen says what it asked."""
+def _native(r, monkeypatch, *, inventory=True):
+    """Keep the raw inventory agent live while the scan reconciles its state against the full terminal."""
+    import ade_basement
+    live = {"comment": r["comment"], "branch": r["branch"], "agents": []}
     tail: list[str] = []
     terms = {r["id"]: [{"tabId": "basement", "leafId": "%9", "handle": "%9"}]}
     monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: {"terminal": {"tail": tail}} if a[:2] == ("terminal", "read") else {"worktrees": []})
-    monkeypatch.setattr(orchestrate, "live_worktree", lambda row, *a: {"comment": row["comment"], "branch": row["branch"], "agents": []})
+    monkeypatch.setattr(orchestrate, "live_worktree", lambda *a: live)
+    monkeypatch.setattr(orchestrate, "_terminals_for", lambda row: terms[row["id"]])
+    monkeypatch.setattr(ade_basement, "tmux", lambda *a: "\n".join(tail))
     monkeypatch.setattr(orchestrate, "current_mr_state", orchestrate.scanned_mr_state)
 
     def scan(rows=CODEX_PUSH + CODEX_BOXES["empty"], created=1_700_000_000_000, agent="codex", said=None):
         tail[:] = rows
         r["next"] = {"step": "ci_green", "owner": "agent", "action": "Fix CI", "cmd": None}
-        r["agent"] = {"state": "waiting", "type": agent, "pane_key": "basement:%9", "created": created, "last": ""}
+        state = ade_basement.state("", ade_basement.screen("%9"), agent) if inventory and agent == "codex" else "waiting"
+        live["agents"] = [{"state": state, "agentType": agent, "paneKey": "basement:%9", "createdAt": created}]
+        r["agent"] = {"state": state, "type": agent, "pane_key": "basement:%9", "created": created, "last": ""}
         if said:  # a Claude session the ADE read a transcript for: done, with its reply
             r["agent"].update(state="done", said=said, last=said)
         row = {k: v for k, v in r.items() if k != "card"}
@@ -4043,14 +4047,20 @@ def _tick(r):
 @pytest.mark.parametrize("park", [False, True])
 def test_a_native_codex_push_reply_asks_once_and_push_it_launches_once(rewritten, monkeypatch, box, park):
     """Issue 665 (verify of 6838a517): a native Codex pane that ended its turn on "Should I push?" over an empty box (its
-    placeholder, its hint row) has no transcript, so the ADE calls it waiting with nothing said. Its reply is read off the
+    placeholder, its hint row) has no transcript, so the ADE reports waiting or done with nothing said. Its reply is read off the
     screen: one question goes out, the publish question (yours alone on a parked row), no agent-waiting ping beside it, and
     "Push it" on it launches the push once over repeat ticks, which its real gate takes."""
     import audit
     r, git, _ = rewritten
     scan = _native(r, monkeypatch)
     head, target = git("rev-parse", "HEAD"), git("rev-parse", "origin/main")
-    _record_launches(monkeypatch)
+    launches = []
+
+    def launch(row, *args):
+        launches.append(row["_publish_rebase"])
+        return "codex", ""
+
+    monkeypatch.setattr(orchestrate, "dispatch", launch)
     if park:
         _park(r)
     for _ in range(2):
@@ -4060,16 +4070,98 @@ def test_a_native_codex_push_reply_asks_once_and_push_it_launches_once(rewritten
         publish = [d for d in decisions.load() if decisions.is_open(d)]
         assert [d["key"] for d in publish] == [*(["@stuck:ws-7:fork"] if park else []), fullsend.hold_key(r, head, "diverged")]
         assert not publish[-1].get("auto") is park and not _publishes(r) and not audit._recorded_push_allowed(r, head, target)
+    assert not launches
     _reply("Push it")
     sent = [f"publish@{head}:{r['mr']['sha']}:{target}"]
     scan(CODEX_PUSH + CODEX_BOXES[box])
     assert r["next"]["owner"] == "agent"  # handed back to its step
     _tick(r)
-    assert _publishes(r) == sent and not _open(r["id"])  # the next tick dispatches it, and no waiting ping is open
+    assert launches == [head] and _publishes(r) == sent and not _open(r["id"])  # the next tick dispatches it, and no waiting ping is open
     scan(CODEX_PUSH + CODEX_BOXES[box])  # its launched push settles: nothing more is sent or asked
     _tick(r)
-    assert _publishes(r) == sent and not _open(r["id"])
+    assert launches == [head] and _publishes(r) == sent and not _open(r["id"])
     assert audit._recorded_push_allowed(r, head, target)
+
+
+@pytest.mark.parametrize("change", ["session", "permission", "working", "reply", "closed", "replaced"])
+def test_native_publish_rechecks_the_turn_before_launch(rewritten, monkeypatch, change):
+    r, _, _ = rewritten
+    scan = _native(r, monkeypatch)
+    rows = CODEX_PUSH + CODEX_BOXES["footer" if change == "session" else "empty"]
+    scan(rows)
+    _tick(r)
+    _reply("Push it")
+    scan(rows)
+    live = orchestrate.live_worktree(r)
+    agent, = live["agents"]
+    assert agent["state"] == ("done" if change == "session" else "waiting")
+    assert orchestrate.active_agent_blocks(live, r) is (change != "session")  # ordinary dispatch has no exemption
+    reads = []
+
+    def reread(row):
+        reads.append(row)
+        if len(reads) == 2:
+            if change == "session":
+                agent["createdAt"] += 5000
+            elif change == "closed":
+                live["agents"].clear()
+            elif change == "replaced":
+                agent.update(state="done", paneKey="basement:%10")
+            elif change == "working":
+                agent["state"] = "working"
+            else:
+                tail = greenlight.orca("terminal", "read")["terminal"]["tail"]
+                tail[:] = CODEX_RUN if change == "permission" else ["• Changed the target.", "", "  Should I push?", "", "› "]
+        return live
+
+    monkeypatch.setattr(orchestrate, "live_worktree", reread)
+    monkeypatch.setattr(orchestrate, "dispatch", lambda *a: pytest.fail("launched over a changed turn"))
+    assert _plan_act(r) == [f"left {r['name']}: an agent started before launch"]
+    assert len(reads) == 2 and not _publishes(r)
+
+
+def test_done_codex_keeps_an_unrelated_question_after_publish_approval(rewritten, monkeypatch):
+    r, git, _ = rewritten
+    scan = _native(r, monkeypatch)
+    rows = ["• Rebased onto main.", "", "  Should I keep the retries?", ""] + CODEX_BOXES["footer"]
+    monkeypatch.setattr(orchestrate, "dispatch", lambda *a: pytest.fail("unanswered question"))
+    for approved in (False, True):
+        if approved:
+            _reply("Push it")
+            assert fullsend.push_approval(r, git("rev-parse", "HEAD"))
+        scan(rows)
+        assert orchestrate.live_worktree(r)["agents"][0]["state"] == "done"
+        assert r["agent"]["asking"]["text"] == "Rebased onto main. Should I keep the retries?"
+        _tick(r)
+        assert [d["kind"] for d in _open(r["id"])] == ["agent-waiting"] and not _publishes(r)
+
+
+@pytest.mark.parametrize("park", [False, True])
+def test_native_codex_ahead_retains_fast_forward_rules(rewritten, monkeypatch, park):
+    r, git, _ = rewritten
+    r["mr"]["sha"] = git("rev-parse", "HEAD^")
+    head = git("rev-parse", "HEAD")
+    scan = _native(r, monkeypatch)
+    launches = []
+
+    def launch(row, *args):
+        launches.append(row["_publish_head"])
+        return "codex", ""
+
+    monkeypatch.setattr(orchestrate, "dispatch", launch)
+    if park:
+        _park(r)
+    scan()
+    _tick(r)
+    assert not _open(r["id"])
+    scan()
+    _tick(r)
+    if park:
+        ask, = [d for d in _asks() if "publish@" in d["key"]]
+        assert ask["key"] == fullsend.hold_key(r, head, "ahead") and decisions.is_open(ask) and not launches
+        assert ask["options"] == ["I'll push them myself", "Leave it"]
+    else:
+        assert launches == [head]
 
 
 def test_a_native_codex_prompt_keeps_its_ping(rewritten, monkeypatch):
@@ -4093,7 +4185,7 @@ def test_an_older_sessions_push_question_never_hides_a_new_one(rewritten, monkey
     question and ticked again: a saved push question belongs to the session that asked it (one saved with no session
     belongs to none), not to whoever waits now."""
     r, git, _ = rewritten
-    scan = _native(r, monkeypatch)
+    scan = _native(r, monkeypatch, inventory=False)  # explicitly waiting, even when its screen gives no reason
     _record_launches(monkeypatch)
     old = int(time.time() - 60) * 1000
     greenlight.remember_ask(r["id"], "Should I push?", old)

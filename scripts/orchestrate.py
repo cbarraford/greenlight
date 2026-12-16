@@ -269,11 +269,27 @@ def _active_agents(live):
     return [a for a in live.get("agents") or [] if a.get("state") in ("working", "waiting")]
 
 
+def _same_push_reply(scanned, agent, seen):
+    """Only the same idle Codex turn may yield to its publish worker."""
+    return (agent.get("state") in ("waiting", "done") and agent.get("agentType") == "codex"
+            and agent.get("createdAt") and agent["createdAt"] == scanned.get("created")
+            and not agent.get("asking") and not agent.get("external")
+            and seen.get("state") == "waiting_for_user" and seen.get("idle_prompt")
+            and not seen.get("ask") and seen.get("reply") == scanned["said"])
+
+
 def active_agent_blocks(live, r, rate_limit_handoff=False):
     active = _active_agents(live)
     scanned = r.get("agent") or {}
     if not rate_limit_handoff and scanned.get("state") != "done":
         return bool(active)
+    publishing = r.get("_publish_reply") and not rate_limit_handoff
+    if publishing:  # the shortcut hint can make native inventory call the waiting pane done
+        matches = [a for a in live.get("agents") or [] if a.get("paneKey") == scanned.get("pane_key")]
+        if len(matches) != 1:
+            return True  # a fresh scan can reconsider a closed or replaced pane
+        if matches[0] not in active:
+            active.append(matches[0])
     if not active:
         return False
     try:
@@ -291,6 +307,10 @@ def active_agent_blocks(live, r, rate_limit_handoff=False):
             return True
         if not seen or seen.get("prob", 0) < greenlight.SURE:
             return True
+        if publishing and pane == scanned.get("pane_key"):
+            if not _same_push_reply(scanned, a, seen):
+                return True
+            continue
         expected = "rate_limited" if rate_limit_handoff and pane == scanned.get("pane_key") else "finished"
         if seen.get("state") == expected and (expected == "rate_limited" or seen.get("idle_prompt")):
             continue
@@ -3544,6 +3564,10 @@ def _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers):
     if v and v.get("done"):
         said = "you left it" if v.get("provider") == "user" or a.get("left") else "waiting on your answer"
         return [f"left {name}: {said} ({a.get('why')})"] if v.get("choice") == FORK[-1] else []
+    ag = r.get("agent") or {}
+    if (a.get("publish") and ag.get("type") == "codex" and ag.get("pane_key") and ag.get("said") and not ag.get("asking")
+            and greenlight.push_only(greenlight.ask_para(ag["said"]), ag["said"])):
+        r = {**r, "_publish_reply": True}  # applies at preflight and again immediately before launch
     live, current, err_out = _preflight_dispatch(r, name, v, snapshot, rate_limit_handoff)
     if err_out:
         return err_out

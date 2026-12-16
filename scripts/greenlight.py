@@ -3882,9 +3882,9 @@ def agent_overlay(ws, terminals):
     state = seen["state"] if seen and seen["prob"] >= SURE else None
     if state == "working" and seen.get("provider") != "local" and not seen.get("spinner") and _verdict_in_session(ws):
         state = None  # its verdict is in for this head: a model's "working" alone (no spinner, shells) doesn't hold the next step
-    if (ag["state"] == "waiting" and nxt["owner"] == "agent" and state == "waiting_for_user" and seen.get("reply")
+    if (ag["state"] in ("waiting", "done") and nxt["owner"] == "agent" and state == "waiting_for_user" and seen.get("reply")
             and not seen.get("ask") and not ag.get("asking") and not ag.get("said")):
-        # a native Codex pane the ADE calls waiting ended its turn on a reply: read as Claude's is (its transcript), so a
+        # Native inventory drops blank lines and can call the same Codex reply waiting or done. Recover it so a
         # push question in it is a reply's, and your "Push it" hands the step back like a structured reply's (issue 665)
         ag.update(state="done", said=seen["reply"], last=seen["reply"][-400:])
     if ag["state"] == "waiting" and _waiting_agent(ws, state):
