@@ -25,7 +25,7 @@ def _reply(**kw):
 
 
 @pytest.fixture
-def member(gl_home, tmp_path, monkeypatch, signed_in_agents):
+def member(gl_home, tmp_path, monkeypatch):
     """A Full send row whose verification was escalated, its model's reply in `say["out"]`."""
     path = tmp_path / "w"
     path.mkdir()
@@ -435,13 +435,7 @@ def test_every_section_asks_writes_is_one_the_answer_sheet_reads():
          "because": "Best.", "answers": [{"id": "tell", "label": "Do it", "does": "It does."}]}
     body = asks._text({"name": "w", "mr": {}}, {"stage": "verified"}, q)
     plain = asks._plain({"name": "w"}, {"verification": {"defects": ["d"]}}, "w: failed", [])["now"]
-    diag_body = asks.diagnostic_ask(
-        {"id": "w1", "name": "w", "goal": "A goal", "next": {"step": "ci_green", "action": "Fix CI"}, "mr": {}},
-        {"failed_approaches": ["Retried flake"], "activity": [{"summary": "Started ci", "detail": "exit 1"}]},
-        "w: stuck\nOptions: dispatch again | leave it",
-        loop={"count": 2, "limit": 2, "step": "ci_green", "ws": "w", "worktree_id": "w1", "card": "w"},
-    )["text"]
-    paras = [p for p in f"{body}\n\n{plain}\n\n{decisions.split_options(diag_body)[0]}".split("\n\n")[1:]]
+    paras = [p for p in f"{body}\n\n{plain}".split("\n\n")[1:]]
     heads = {m[1] for p in paras for line in p.split("\n") if (m := re.match(r"^([A-Z][\w' ]+):", line))} - {"If you pick", "Recommended"}
     assert heads and heads <= known, heads - known
     assert any(p.startswith("If you pick:\n") for p in paras) and any(p.startswith("Recommended: ") for p in paras)
@@ -803,6 +797,24 @@ def test_a_lost_auto_answer_is_recovered_by_the_prompt_that_earned_it(member):
     assert _ask(r, first, key=key, kind="agent-stuck") != got  # the first prompt never earned that answer
 
 
+def test_diagnostic_sections_are_read_by_the_answer_sheet():
+    import pathlib
+    import re
+    html = (pathlib.Path(__file__).resolve().parent.parent / "app" / "dashboard.html").read_text()
+    known = set(re.search(r"const ASK_PART = /\^\(([^)]*)\)", html)[1].split("|"))
+    diag_body = asks.diagnostic_ask(
+        {"id": "w1", "name": "w", "goal": "A goal", "next": {"step": "ci_green", "action": "Fix CI"}, "mr": {}},
+        {"failed_approaches": ["Retried flake"], "activity": [{"summary": "Started ci", "detail": "exit 1"}]},
+        "w: stuck\nOptions: dispatch again | leave it",
+        loop={"count": 2, "limit": 2, "step": "ci_green", "ws": "w", "worktree_id": "w1", "card": "w"},
+    )["text"]
+    paras = decisions.split_options(diag_body)[0].split("\n\n")
+    heads = {m[1] for p in paras for line in p.split("\n") if (m := re.match(r"^([A-Z][\w' ]+):", line))} - {"If you pick", "Recommended"}
+    assert heads and heads <= known, heads - known
+    assert any(p.startswith("If you pick:\n") for p in paras)
+
+
+@pytest.mark.usefixtures("signed_in_agents")
 def test_full_send_asks_compose_loop_breaker_and_diagnostic_actions(member, gl_home, monkeypatch):
     """Issue #639 Full send path: 2 auto-dispatches across commits at the same step, then 3rd stuck becomes a diagnostic ask
     whose options launch a fresh alternate harness, park the workspace, or route narrow/hint to Chief."""
@@ -906,6 +918,7 @@ def _tripped_loop(r, gl_home):
     return card
 
 
+@pytest.mark.usefixtures("signed_in_agents")
 def test_loop_breaker_keeps_questions_with_their_own_answers(member, gl_home):
     """An ask=True agent-stuck question with answers of its own (the local hold's Push it, dirty-ahead, the verifier hold) goes
     out as it is on a looping step: only the stuck fork's "dispatch again" is swapped for the diagnostic ask."""
@@ -934,6 +947,7 @@ def test_loop_breaker_keeps_questions_with_their_own_answers(member, gl_home):
     assert decisions.load()[-1]["loop_breaker"] is True
 
 
+@pytest.mark.usefixtures("signed_in_agents")
 def test_loop_breaker_avoids_the_harness_behind_a_pending_launch(member):
     """The stuck ping goes out before mark_interrupted, so the newest dispatch may still be the "launch pending" placeholder:
     the harness to switch off is the last one that really ran."""
@@ -1105,6 +1119,7 @@ def test_fresh_option_promises_and_launches_the_same_aliased_harness(member, mon
     assert last.endswith("launched claude: Again")
 
 
+@pytest.mark.usefixtures("signed_in_agents")
 def test_fresh_option_never_avoids_a_harness_that_only_ran_out_of_quota(member, monkeypatch):
     """A quota-lost run proved nothing (the loop counter skips it): the harness to switch off is the one that got stuck."""
     r, _ = member
@@ -1119,6 +1134,7 @@ def test_fresh_option_never_avoids_a_harness_that_only_ran_out_of_quota(member, 
     assert asks._alt_agent(r, card)[:2] == ("claude", "codex")
 
 
+@pytest.mark.usefixtures("signed_in_agents")
 def test_fresh_answer_goes_stale_when_the_looping_step_moved_on(member, gl_home, monkeypatch):
     """CI went green on the same commit between your answer and the tick: the old step's fresh agent never launches."""
     r, _ = member
@@ -1177,6 +1193,7 @@ def test_loop_found_under_the_ping_lock_drops_a_composed_auto_answer(member, gl_
     assert not [e for e in autonomy.audit_log() if e.get("act") == "auto"]
 
 
+@pytest.mark.usefixtures("signed_in_agents")
 def test_diagnostic_ask_never_names_a_harness_in_quota_cooldown(member, monkeypatch):
     """The launch skips a harness in a quota cooldown, so the ask's "Try another harness" names the next one that starts;
     with every harness cooling down it names none (not even the looping one)."""
@@ -1213,6 +1230,7 @@ def test_diagnostic_ask_never_names_a_harness_in_quota_cooldown(member, monkeypa
     assert not any(name in does for name in ("claude", "codex", "gemini")), does
 
 
+@pytest.mark.usefixtures("signed_in_agents")
 def test_fresh_answer_goes_stale_when_a_newer_scan_moved_it_before_the_launch(member, gl_home, monkeypatch):
     """The tick's rows passed run_answers' staleness check, then a newer scan (a worker's `scan --workspace`) merged a moved
     step into last.json before the launch: no fresh agent starts, the answer is stale and the question is written again."""
@@ -1262,6 +1280,7 @@ def test_loop_no_alternate_or_no_agents(member, gl_home, monkeypatch):
     assert dash.run_fresh(r["name"], "Try again", r["id"], "claude") == {"error": "No agents configured"}
 
 
+@pytest.mark.usefixtures("signed_in_agents")
 def test_loop_pending_park_and_newer_scan(member, gl_home, monkeypatch):
     import autonomy
     r, _ = member
@@ -1299,6 +1318,7 @@ def test_loop_mixed_id_and_unrelated_name_is_not_one_workspace(member, gl_home):
     assert autonomy.loop_state("agent-stuck", ws=[r["id"], other["name"]]) is None
 
 
+@pytest.mark.usefixtures("signed_in_agents")
 def test_interrupted_loop_answer_neither_replays_nor_resets(member, gl_home, monkeypatch):
     import autonomy
     r, _ = member
@@ -1329,6 +1349,7 @@ def test_loop_actions_reject_a_new_goal_on_the_same_step(member, gl_home, monkey
             asks._do(r, {"id": action, "say": "Try again"}, "user")
 
 
+@pytest.mark.usefixtures("signed_in_agents")
 def test_loop_hint_button_alone_does_not_reset_the_budget(member, gl_home):
     import autonomy
     r, _ = member
@@ -1342,6 +1363,7 @@ def test_loop_hint_button_alone_does_not_reset_the_budget(member, gl_home):
 
 @pytest.mark.parametrize("fallback", [False, True])
 @pytest.mark.parametrize("change", ["head", "rebase", "park", "clear"])
+@pytest.mark.usefixtures("signed_in_agents")
 def test_fresh_rechecks_scan_after_routing_and_before_each_launch(member, gl_home, monkeypatch, fallback, change):
     r, _ = member
     if change == "park":
@@ -1409,6 +1431,7 @@ def test_park_does_not_overwrite_a_new_live_goal(member, gl_home, monkeypatch):
 
 
 @pytest.mark.parametrize("action", ["park", "fresh"])
+@pytest.mark.usefixtures("signed_in_agents")
 def test_live_change_while_waiting_for_scan_lock(member, gl_home, monkeypatch, action):
     import contextlib
     r, _ = member
@@ -1435,6 +1458,7 @@ def test_live_change_while_waiting_for_scan_lock(member, gl_home, monkeypatch, a
 
 
 @pytest.mark.parametrize("full_send", [False, True])
+@pytest.mark.usefixtures("signed_in_agents")
 def test_loop_defers_capped_fork_then_delivers_once(member, gl_home, monkeypatch, full_send):
     import autonomy
     r, _ = member
@@ -1470,6 +1494,7 @@ def test_loop_defers_capped_fork_then_delivers_once(member, gl_home, monkeypatch
 
 
 @pytest.mark.parametrize("change", ["count", "approach", "agent"])
+@pytest.mark.usefixtures("signed_in_agents")
 def test_loop_new_attempt_supersedes_open_fork(member, gl_home, change):
     r, _ = member
     card = _tripped_loop(r, gl_home)
@@ -1491,6 +1516,7 @@ def test_loop_new_attempt_supersedes_open_fork(member, gl_home, change):
 
 
 @pytest.mark.parametrize("retry", ["Stuck?", "CI timed out again"])
+@pytest.mark.usefixtures("signed_in_agents")
 def test_cli_loop_retries_share_one_answer(member, gl_home, retry, monkeypatch):
     import autonomy
 
@@ -1541,6 +1567,7 @@ def test_cli_loop_custom_options_stay_manual(member, gl_home, options):
 
 
 @pytest.mark.parametrize("original_first", [True, False])
+@pytest.mark.usefixtures("signed_in_agents")
 def test_loop_retry_takes_over_an_existing_key(member, gl_home, original_first):
     r, _ = member
     card = _tripped_loop(r, gl_home)
@@ -1564,6 +1591,7 @@ def test_loop_retry_takes_over_an_existing_key(member, gl_home, original_first):
 
 @pytest.mark.parametrize("change", ["withdraw", "head", "branch", "scan", "live"])
 @pytest.mark.parametrize("choice", ["Park it", "Try another harness or model"])
+@pytest.mark.usefixtures("signed_in_agents")
 def test_saved_loop_reply_stays_with_original_situation(member, gl_home, monkeypatch, change, choice):
     r, _ = member
     _tripped_loop(r, gl_home)
@@ -1605,6 +1633,7 @@ def test_saved_loop_reply_stays_with_original_situation(member, gl_home, monkeyp
 
 
 @pytest.mark.parametrize("failure", ["outbox", "journal"])
+@pytest.mark.usefixtures("signed_in_agents")
 def test_withdraw_after_loop_delivery_recovered_under_alias(member, gl_home, monkeypatch, failure):
     r, _ = member
     _tripped_loop(r, gl_home)
