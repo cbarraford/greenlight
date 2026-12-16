@@ -207,7 +207,38 @@ def log(entry, row=None):
 
 def ref_of(r):
     mr = r.get("mr") or {}
-    return mr.get("ref") or (f"!{mr['iid']}" if mr.get("iid") else "")
+    return mr.get("ref") or (greenlight.ref(r.get("forge") or mr.get("forge"), mr["iid"]) if mr.get("iid") else "")
+
+
+_MERGE_VAL_FLAGS = frozenset({
+    "-R", "--repo", "--match-head-commit", "--sha", "-t", "--subject", "-b", "--body",
+    "-F", "--body-file", "--author-email", "-m", "--message", "--squash-message",
+})
+
+
+def _merge_ref(ref, cmd):
+    """Ensure a logged merge command carries an MR/PR ref even when the scan row omitted mr.ref."""
+    if ref:
+        return ref
+    args = [str(x) for x in (cmd or ())]
+    if len(args) >= 6 and args[2] == "checked-merge" and args[3] in ("github", "gitlab"):
+        num = args[5].lstrip("#!")
+        if num.isdigit():
+            return greenlight.ref(args[3], num)
+    if len(args) >= 4 and args[:3] in (["gh", "pr", "merge"], ["glab", "mr", "merge"]):
+        sigil = "#" if args[0] == "gh" else "!"
+        i = 3
+        while i < len(args):
+            tok = args[i]
+            if tok in _MERGE_VAL_FLAGS:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            num = tok.lstrip("#!")
+            return (sigil + num) if num.isdigit() else ref
+    return ref
 
 
 def contract(r):
@@ -3373,7 +3404,7 @@ def _act_cmd(r, name, a, key, ref, snapshot, peers):
         with contextlib.suppress(Exception):
             campaigns.record_merged_path(r["path"])
     # the checkout and project too: the outcome ledger credits this merge to the decision about it alone (decisions.py)
-    log({"ws": name, "mr": ref, "did": f"ran {' '.join(a['cmd'][:4])}", "ok": ok}
+    log({"ws": name, "mr": _merge_ref(ref, cmd), "did": f"ran {' '.join(a['cmd'][:4])}", "ok": ok}
         | {k: v for k, v in (("path", r.get("path") or greenlight.decisions.worktree_path(r.get("id"))), ("id", r.get("id")), ("repo", r.get("project")),
                              ("forge", r.get("forge")), ("branch", r.get("branch"))) if v})
     ws_state.record_activity(

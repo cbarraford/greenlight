@@ -1359,3 +1359,110 @@ def test_carried_out_status(ledger):
     assert _score(ledger, [{**ran, "did": None, "did_at": None}], [_merged()]) == {}  # not carried out yet
     for did in ("stale", "failed", "late"):
         assert _score(ledger, [{**_rec("1", "ws-a"), "did": did}], [_merged()]) == {}, did
+
+
+def test_kind_of_canonicalizes_and_migrates_step_spellings(ledger):
+    """Issue #679: ci_green and ci-green canonicalize to one spelling so re-asks restuck and calibrate together."""
+    assert decisions.kind_of(None, None, [{"step": "ci_green"}]) == "ci-green"
+    assert decisions.kind_of("ci_green", None, []) == "ci-green"
+    r1 = _rec("1", "ws-a", worktree_id="/w/ws-a", kind="ci_green", step="ci_green", mr="!1")
+    r2 = _rec("2", "ws-a", worktree_id="/w/ws-a", kind="ci-green", step="ci_green", answered=T0 + 600, ts=T0 + 600, mr="!1")
+    rows = [{**_row("ws-a", "ci_green", {"ref": "!1"}), "id": "/w/ws-a"}]
+    assert _score(ledger, [r1, r2], rows)["1"] == "restuck"
+    saved = decisions.load()
+    assert [r["kind"] for r in saved] == ["ci-green", "ci-green"]
+    cal = decisions.calibrate(saved)
+    assert "ci-green" in cal and "ci_green" not in cal
+
+
+def test_cleanup_log_repo_disambiguates_same_named_workspaces(ledger, tmp_path, monkeypatch, capsys):
+    """Issue #680: cleanup Repo/scan/apply logs repo & forge so same-named workspaces in different repos can't collide."""
+    import sys
+    import cleanup
+
+    # 1. Repo.__init__ populates forge for github/gitlab and leaves it None on unsupported hosts.
+    monkeypatch.setattr(cleanup, "run", lambda *a, **k: None)
+    urls = {"/r/gh": "https://github.com/acme/widgets.git", "/r/gl": "https://gitlab.com/acme/widgets.git",
+            "/r/other": "https://bitbucket.org/acme/widgets.git"}
+    monkeypatch.setattr(cleanup, "git", lambda path, *args, **k: urls[path] if args[:2] == ("remote", "get-url") else "origin/main")
+    gh_repo, gl_repo, bad_repo = cleanup.Repo("/r/gh"), cleanup.Repo("/r/gl"), cleanup.Repo("/r/other")
+    assert (gh_repo.project, gh_repo.forge, gh_repo.error) == ("acme/widgets", "github", None)
+    assert (gl_repo.project, gl_repo.forge, gl_repo.error) == ("acme/widgets", "gitlab", None)
+    assert bad_repo.forge is None and bad_repo.error
+
+    # 2. cleanup.scan() propagates project & forge (and None on error) and cleanup.main() apply writes them to log.jsonl.
+    wt_a, wt_b = tmp_path / "acme" / "fix", tmp_path / "err" / "fix-err"
+    wt_a.mkdir(parents=True)
+    wt_b.mkdir(parents=True)
+    monkeypatch.setattr(cleanup, "LOG", ledger / "log.jsonl")
+    monkeypatch.setattr(cleanup, "orca", lambda *a: {"worktrees": [
+        {"id": "main-a", "repoId": "ra", "path": "/r/gh", "isMainWorktree": True},
+        {"id": "wt-a", "repoId": "ra", "path": str(wt_a), "displayName": "fix", "branch": "feat"},
+        {"id": "main-b", "repoId": "rb", "path": "/r/other", "isMainWorktree": True},
+        {"id": "wt-b", "repoId": "rb", "path": str(wt_b), "displayName": "fix-err", "branch": "feat"},
+    ]} if a[:2] == ("worktree", "list") else {})
+    monkeypatch.setattr(cleanup, "busy_terminals", lambda: (set(), set()))
+    monkeypatch.setattr(cleanup, "evaluate", lambda ew, repo, busy: ("candidate", "PR #7 closed"))
+    monkeypatch.setattr(cleanup, "git", lambda path, *args, **k: urls[path] if args[:2] == ("remote", "get-url") else (
+        "origin/main" if args[0] == "symbolic-ref" else ("tip" if args[0] == "rev-parse" else "")))
+    scanned = {r["name"]: r for r in cleanup.scan()}
+    assert (scanned["fix"]["project"], scanned["fix"]["forge"]) == ("acme/widgets", "github")
+    assert (scanned["fix-err"]["project"], scanned["fix-err"]["forge"]) == (None, None)
+
+    monkeypatch.setattr(cleanup, "scan", lambda: [scanned["fix"], scanned["fix-err"]])
+    monkeypatch.setattr(cleanup, "still_busy", lambda _row: False)
+    monkeypatch.setattr(cleanup, "outside_agent", lambda *a, **k: None)
+    monkeypatch.setattr(cleanup, "ask_chief", lambda _rows: None)
+    monkeypatch.setattr(cleanup, "_reap_open_sessions", list)
+    monkeypatch.setattr(cleanup.time, "time", lambda: T0 + 120)
+    monkeypatch.setattr(sys, "argv", ["cleanup.py", "apply", "--json"])
+    cleanup.main()
+    capsys.readouterr()
+    logged = {e["name"]: e for e in map(json.loads, (ledger / "log.jsonl").read_text().splitlines())}
+    assert (logged["fix"]["repo"], logged["fix"]["forge"]) == ("acme/widgets", "github")
+    assert "repo" not in logged["fix-err"] and "forge" not in logged["fix-err"]
+
+    # 3. End-to-end: decisions.record_outcomes reads that real log.jsonl and disambiguates same-named workspaces across repos.
+    r_acme = _rec("1", "fix", worktree_id=None, repo="acme/widgets", forge="github", mr="#7")
+    r_other = _rec("2", "fix", worktree_id=None, repo="other/repo", forge="github", mr="#7")
+    _write(ledger / "decisions.jsonl", [r_acme, r_other])
+    got = {r["id"]: r["outcome"] for r in decisions.record_outcomes(now=NOW)}
+    assert got == {"1": "removed", "2": "unknown"}
+
+
+def test_orchestrate_merge_log_always_includes_mr_ref(ledger, monkeypatch):
+    """Issue #681: orchestrate.ref_of uses forge sigil and _act_cmd populates mr on gh/glab/checked-merge logs."""
+    import orchestrate
+
+    assert orchestrate.ref_of({"forge": "github", "mr": {"iid": 8}}) == "#8"
+    assert orchestrate.ref_of({"forge": "gitlab", "mr": {"iid": 8}}) == "!8"
+    assert orchestrate._merge_ref("", ["gh", "pr", "merge", "8", "--squash"]) == "#8"
+    assert orchestrate._merge_ref("", ["gh", "pr", "merge", "--squash", "-R", "acme/widgets", "8"]) == "#8"
+    assert orchestrate._merge_ref("", ["gh", "pr", "merge", "--match-head-commit", "1234567", "8"]) == "#8"
+    assert orchestrate._merge_ref("", ["glab", "mr", "merge", "--yes", "12"]) == "!12"
+    assert orchestrate._merge_ref("", ["python3", "/s/audit.py", "checked-merge", "github", "acme/widgets", "8", "main", "abc", "def"]) == "#8"
+    assert orchestrate._merge_ref("", ["python3", "/s/audit.py", "checked-merge", "gitlab", "acme/widgets", "12", "main", "abc", "def"]) == "!12"
+
+    # End-to-end through real orchestrate.log -> log.jsonl -> decisions.record_outcomes
+    monkeypatch.setattr(orchestrate, "LOG", ledger / "log.jsonl")
+    monkeypatch.setattr(orchestrate, "guard_merge", lambda r, cmd, snap, peers: (cmd, None))
+    monkeypatch.setattr(orchestrate, "run_cmd", lambda cmd: (True, "merged"))
+    monkeypatch.setattr(orchestrate.ws_state, "record_activity", lambda *a, **k: None)
+    monkeypatch.setattr(orchestrate.greenlight, "note", lambda *a, **k: None)
+    monkeypatch.setattr(orchestrate.time, "time", lambda: T0 + 120)
+    row = {"name": "ws-m", "path": "/w/ws-m", "id": "r::/w/ws-m", "project": "acme/widgets", "forge": "github",
+           "branch": "feat", "next": {"step": "merge"}, "mr": {}}
+    cmd_gh = ["gh", "pr", "merge", "--squash", "8"]
+    orchestrate._act_cmd(row, "ws-m", {"cmd": cmd_gh, "action": "merge"}, "ws-m", "", {}, [])
+    row2 = {**row, "name": "ws-c", "path": "/w/ws-c", "id": "r::/w/ws-c"}
+    cmd_cm = ["python3", "/s/audit.py", "checked-merge", "github", "acme/widgets", "9", "main", "abc", "def"]
+    orchestrate._act_cmd(row2, "ws-c", {"cmd": cmd_cm, "action": "merge"}, "ws-c", "", {}, [])
+
+    entries = [json.loads(ln) for ln in (ledger / "log.jsonl").read_text().splitlines()]
+    assert [(e["ws"], e["mr"], e["repo"]) for e in entries] == [("ws-m", "#8", "acme/widgets"), ("ws-c", "#9", "acme/widgets")]
+
+    d1 = _rec("1", "ws-m", worktree_id="/w/ws-m", repo="acme/widgets", forge="github", mr="#8", step="merge")
+    d2 = _rec("2", "ws-c", worktree_id="/w/ws-c", repo="acme/widgets", forge="github", mr="#9", step="merge")
+    _write(ledger / "decisions.jsonl", [d1, d2])
+    got = {r["id"]: r["outcome"] for r in decisions.record_outcomes(now=NOW)}
+    assert got == {"1": "merged", "2": "merged"}

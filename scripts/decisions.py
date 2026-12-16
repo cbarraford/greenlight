@@ -164,6 +164,13 @@ def slug(s):
     return re.sub(r"[^a-z0-9]+", "-", str(s).lower()).strip("-")
 
 
+def _canon_kind(kind):
+    """Canonical slugged kind (ci_green -> ci-green), or the original string if slugging would empty it."""
+    if not isinstance(kind, str) or not kind:
+        return kind
+    return slug(kind) or kind
+
+
 def kind_of(kind, key, sits):
     """The sort of question, so the same question asked twice can be told apart from a new one. Given, else guessed."""
     if kind:
@@ -171,7 +178,7 @@ def kind_of(kind, key, sits):
     if key and key.startswith("@"):  # @no-repo:acme/x, @held-merges, @ci-health-runs-20261025
         return re.sub(r"(-[\d.]+[a-z]?)+$", "", slug(re.split(r"[:!]", key[1:])[0])) or "other"
     steps = {s["step"] for s in sits if s.get("step")}
-    return steps.pop() if len(steps) == 1 else "other"
+    return (slug(steps.pop()) or "other") if len(steps) == 1 else "other"
 
 
 def choice(options, answer):
@@ -1212,10 +1219,26 @@ def evaluate_outcome(rec, ctx, now):
     return "removed"
 
 
+def migrate_kinds():
+    """Rewrite any non-canonical kind spellings (e.g. ci_green -> ci-green) in decisions.jsonl once under lock."""
+    changed = 0
+    with book() as recs:
+        for r in recs:
+            if isinstance(r, dict) and isinstance(r.get("kind"), str) and r["kind"]:
+                canon = _canon_kind(r["kind"])
+                if canon != r["kind"]:
+                    r["kind"] = canon
+                    changed += 1
+    return changed
+
+
 def record_outcomes(now=None):
     """Record the +24 h outcome of every carried-out decision that's due, on decisions.jsonl and on autonomy.jsonl's auto
     answers. Scored from a snapshot outside the lock; written under it, once. Returns what it recorded."""
     now_ts = time.time() if now is None else float(now)
+    if any(isinstance(r, dict) and isinstance(r.get("kind"), str) and r["kind"] and _canon_kind(r["kind"]) != r["kind"]
+           for r in load()):
+        migrate_kinds()
     snapshot = [r for r in load() if isinstance(r, dict) and r]
     ids = collections.Counter(r.get("id") for r in snapshot if isinstance(r.get("id"), str))
     due = [(r, t0) for r in snapshot if isinstance(r.get("id"), str) and r["id"] and ids[r["id"]] == 1  # a shared id: whose is it?

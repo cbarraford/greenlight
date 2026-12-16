@@ -148,6 +148,7 @@ class Repo:
             parsed = urllib.parse.urlparse(u)
             host, proj = (parsed.hostname or ""), parsed.path.lstrip("/")
         self.host, self.project, self._gh_me = host, proj, None
+        self.forge = "gitlab" if host == "gitlab.com" else "github" if host == "github.com" else None
         if host not in ("gitlab.com", "github.com"):
             self.error = f"unsupported forge {host}"
 
@@ -642,6 +643,8 @@ def scan():
             verdict, reason = "skip", f"error: {e}"
         return {"id": w["id"], "ids": w.get("ids") or [w["id"]], "name": w.get("displayName") or Path(w["path"]).name,
                 "path": w["path"], "tip": tip, "branch": (w.get("branch") or "").removeprefix("refs/heads/"),
+                "project": getattr(repo, "project", None) if repo and not repo.error else None,
+                "forge": getattr(repo, "forge", None) if repo and not repo.error else None,
                 "verdict": verdict, "reason": reason, "merged_at": ew.get("merged_at"), "verify_key": ew.get("verify_key"),
                 "goal_met": bool(greenlight.GOAL_MET_RE.match((w.get("comment") or "").strip())) and reason.startswith("no MR/PR")}
 
@@ -840,6 +843,8 @@ def main():
             except Exception as e:
                 r["removed"], r["error"] = False, str(e)[-300:]
             log({k: r[k] for k in ("name", "path", "branch", "reason", "removed")}
+                | ({"repo": r["project"]} if r.get("project") else {})
+                | ({"forge": r["forge"]} if r.get("forge") else {})
                 | ({"merged_at": r["merged_at"]} if r.get("merged_at") else {})  # the outcome ledger dates the merge by it
                 | ({"error": r["error"]} if not r["removed"] else {})
                 | ({"member_error": r["member_error"]} if r.get("member_error") else {}))
