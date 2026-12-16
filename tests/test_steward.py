@@ -435,6 +435,72 @@ def _settle_reworded(row, tick, answer, *, picked, **extra):
         assert recs[-1]["choice"] is None and recs[-1]["picked"] == picked
 
 
+def test_pending_check_keeps_live_review_question(pending_repair):
+    row, prompts, audits, tick = pending_repair
+    assert "dispatched" in tick()[0]
+    assert "fail-closed" in tick()[0]
+    original = row.copy()
+    question = decisions.load()[-1]
+    row["next"] = {"step": "no_conflicts", "owner": "ci", "action": "Checking conflicts"}
+    assert "preserving" in tick()[0]
+    row.clear()
+    row.update(original)  # the next scan supplies a fresh row
+    assert "awaits" in tick()[0]
+    with decisions.book() as recs:
+        assert len(recs) == 1 and recs[0]["id"] == question["id"] and decisions.is_open(recs[0])
+        decisions.settle(recs[0], "leave it", "inbox")
+    assert "paused" in tick()[0]
+    assert len(prompts) == 1
+
+
+def test_new_hold_reasks_after_same_second_answer(pending_repair, monkeypatch):
+    row, _, _, tick = pending_repair
+    now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
+    _settle_reworded(row, tick, REWORDED[0]["label"], picked=0, did="done")
+    old = decisions.load()[-1]
+    card = ws_state.load(row["card"])
+    card.pop("rereview_hold")
+    ws_state.save(card)
+    assert "fail-closed" in tick()[0]
+    hold = ws_state.load(row["card"])["rereview_hold"]
+    assert hold["ts"] == old["answered"] and hold["consumed"] == old["id"]
+    assert len(decisions.load()) == 2 and decisions.is_open(decisions.load()[-1])
+    assert "awaits" in tick()[0]
+
+
+def test_new_hold_does_not_wait_forever_on_an_older_answer(pending_repair, monkeypatch):
+    row, prompts, audits, tick = pending_repair
+    _settle_reworded(row, tick, REWORDED[0]["label"], picked=0, did="done")
+    # An earlier version saved a second hold on the same head with only the first question in the inbox.
+    card = ws_state.load(row["card"])
+    hold = card["rereview_hold"]
+    now = decisions.load()[-1]["answered"] + 60
+    monkeypatch.setattr(time, "time", lambda: now)
+    hold["ts"] = now
+    hold.pop("summary", None)  # Older cards may have only the hold and question key.
+    ws_state.save(card)
+    assert not orchestrate._review_question_delivered(hold)
+    count = len(audits)
+    with monkeypatch.context() as mp:
+        mp.setattr(greenlight, "ping", lambda *a, **kw: None)
+        assert "could not be delivered" in tick()[0]
+    cards, _ = orchestrate.phase_cards([row])
+    plan = orchestrate.plan_tick([row], cards)
+    assert "asked" in tick()[0]
+    assert orchestrate._review_question_delivered(hold)
+    with monkeypatch.context() as mp:
+        mp.setattr(greenlight, "ping", lambda *a, **kw: pytest.fail("stale plan re-asked"))
+        orchestrate.act([row], cards, plan)
+    assert "awaits" in tick()[0]
+    with decisions.book() as recs:
+        assert len(recs) == 2 and decisions.is_open(recs[-1])
+        decisions.settle(recs[-1], "leave it", "inbox")
+    assert "paused" in tick()[0]
+    assert len(audits) == count and len(prompts) == 1
+    assert ws_state.load(row["card"])["steward_reviewed_sha"] == "previous"
+
+
 @pytest.mark.parametrize("after_again", [False, True])
 def test_reworded_hold_acting_pick_waits_for_run_then_releases(pending_repair, monkeypatch, after_again):
     """Issue 629: picking a reworded agent action (choice None) waits until asks.run_answers runs it, waits while that
@@ -508,24 +574,182 @@ def test_reworded_hold_acting_pick_releases_if_workspace_leaves_fullsend_with_st
     assert not told
 
 
-def test_rereview_fail_closed_and_stale_say_back_never_auto_answer(pending_repair, monkeypatch):
-    """Fail-closed holds and fresh stale say-backs both pass never_auto=True so Full send cannot auto-settle into a deadlock."""
-    row, _, _, tick = pending_repair
-    composed = {"text": "q\nOptions: Document | Leave it", "raw": "q", "options": ["retry on next tick", "leave it"],
-                "shown": [a["label"] for a in REWORDED], "acts": REWORDED, "auto": 0}
-    monkeypatch.setattr(asks, "compose", lambda *a, **kw: dict(composed))
+def test_auto_answer_left_unrun_when_workspace_leaves_fullsend_releases_and_never_runs(pending_repair, monkeypatch):
+    """Full send gave the fail-closed question's acting answer, then the workspace left Full send (steward still on) before
+    asks.run_answers ran it: the hold releases (it would never run) and the re-review runs again and claims it, so Full send
+    coming back on never runs it."""
+    row, _, audits, tick = pending_repair
+    dash.fullsend_op("off", row["card"])
+    ws_state.set_steward(row["card"], True)
+    dash.fullsend_op("on", row["card"])
+    card = ws_state.load(row["card"])
+    card.update(steward_pending_rereview_sha=row["mr"]["sha"], steward_reviewed_sha="previous")
+    ws_state.save(card)
+    _writes(monkeypatch, FIX, {"id": "o0"}, {"id": "o1"})
     assert "dispatched" in tick()[0]
     assert "fail-closed" in tick()[0]
     rec = decisions.load()[-1]
-    assert decisions.is_open(rec) and rec.get("answer_via") is None and rec["acts"] == REWORDED
+    assert rec["answer_via"] == "auto" and not rec.get("did")
+    dash.fullsend_op("off", row["card"])
+    assert ws_state.load(row["card"])["steward"] is True
+    seen = len(audits)
+    later = time.time() + 120
+    monkeypatch.setattr(time, "time", lambda: later)
+    assert "dispatched" in tick()[0] and len(audits) == seen + 1 and "rereview_hold" not in ws_state.load(row["card"])
+    assert next(d for d in decisions.load() if d["id"] == rec["id"])["did"] == "over"
+    dash.fullsend_op("on", row["card"])
+    done, told = _run_answer(monkeypatch, row)
+    assert not done and not told
 
+
+@pytest.mark.parametrize(("pick", "did", "member", "verdict"), [
+    ("tell", None, True, "wait"), ("tell", None, False, "release"), ("fix", "done", True, "release"),
+    ("verify", "over", False, "release"), ("tell", "stale", True, None), ("tell", "undone", True, None),
+    ("leave", None, True, None), ("leave", "done", False, None), ("accept", "done", True, None)])
+def test_hold_reads_an_auto_answer_only_as_an_acting_one(monkeypatch, pick, did, member, verdict):
+    """An answer Full send gave itself: an acting one (asks.ACTING) waits for run_answers, releases once it ran or once it never
+    will (the workspace left Full send); anything else, or one that went stale or was undone, is never a release or a pause."""
+    import fullsend
+    monkeypatch.setattr(fullsend, "is_member", lambda r: member)
+    ans = {"id": "a1", "answered": 5, "answer_via": "auto", "picked": 0, "acts": [{"id": pick, "label": pick}]} | ({"did": did} if did else {})
+    assert orchestrate._hold_answer(ans, {"ts": 1}, {}) == verdict
+    assert orchestrate._hold_answer(ans, {"ts": 1, "consumed": "a1"}, {}) is None
+
+
+FIX = {"id": "tell", "label": "Fix what the review flags", "say": "Fix the Tests contract the re-review flagged, then push."}
+
+
+def _writes(monkeypatch, *answers, conf=0.95):
+    """asks.compose's model writes the fail-closed question with these answers, sure enough to give the first itself."""
+    import fullsend
+    import harness
+    out = json.dumps({"question": "The diff re-review still fails: fix it?", "confidence": conf, "answers": list(answers)})
+    monkeypatch.setattr(harness, "ask", lambda *a, **kw: out)
+    monkeypatch.setattr(fullsend, "relation", lambda row: "synchronized")
+    monkeypatch.setattr(asks, "_spent", [0.0])
+
+
+def _run_answer(monkeypatch, row):
+    told = []
+    monkeypatch.setattr(dash, "run", lambda name, prompt, **kw: told.append(prompt) or {"ok": True})
+    monkeypatch.setattr(dash, "poke_streams", lambda: None)
+    done = asks.run_answers([row])
+    row["next"]["owner"] = "agent"  # its agent finished without a commit: the head is where it was
+    return done, told
+
+
+def test_auto_answered_fix_on_fail_closed_hold_runs_and_releases_once(pending_repair, monkeypatch):
+    """Issue 670 (inverts #630's never_auto test): Full send gives the fail-closed question's acting answer itself. It runs, the
+    hold waits for it, then releases once and the re-review runs again on the unchanged commit; the next question is the user's."""
+    row, prompts, audits, tick = pending_repair
+    _writes(monkeypatch, FIX, {"id": "o0"}, {"id": "o1"})
+    assert "dispatched" in tick()[0]
+    assert "fail-closed" in tick()[0]
+    rec, hold = decisions.load()[-1], ws_state.load(row["card"])["rereview_hold"]
+    assert rec["answer_via"] == "auto" and asks.chosen(rec)["id"] == "tell" and rec["key"] == hold["ping_key"]
+    assert hold["auto_id"] == greenlight.outbox_events()[-1]["auto"]["id"]
+    seen = len(audits)
+    assert "chosen action" in tick()[0] and len(audits) == seen  # Full send's answer hasn't run yet
+    assert orchestrate._review_question_delivered(hold)
+
+    done, told = _run_answer(monkeypatch, row)
+    assert done == [f"{row['name']}: {FIX['label']}"] and len(told) == 1 and FIX["say"] in told[0]
+    greenlight.resolve(hold["ping_key"], "its agent finished")  # _ask_again lets the key go: still delivered
+    assert orchestrate._review_question_delivered(hold)
+    assert "dispatched" in tick()[0] and len(audits) == seen + 1  # released once: re-audited on the same commit
+    assert decisions.load()[-1]["id"] == rec["id"] and len(prompts) == 2
+
+    later = time.time() + 120  # the fix agent's turn: the next tick is minutes on, not in the answer's second
+    monkeypatch.setattr(time, "time", lambda: later)
+    assert "fail-closed" in tick()[0] and len(audits) == seen + 2
+    again = decisions.load()[-1]
+    assert again["id"] != rec["id"] and decisions.is_open(again) and again.get("answer_via") is None  # one auto answer per commit
+    assert "awaits" in tick()[0] and len(audits) == seen + 2  # no loop: the hold waits on the user
+    assert ws_state.load(row["card"])["steward_reviewed_sha"] == "previous"
+
+
+@pytest.mark.parametrize("first", [{"id": "o0"}, {"id": "tell", "label": "Skip the failing check", "say": "Skip it."}])
+def test_fail_closed_retry_and_overrides_are_never_auto_answered(pending_repair, monkeypatch, first):
+    """Retry on next tick (the caller's own option on an ask) and an answer overrides() flags stay the user's, however sure."""
+    row, _, audits, tick = pending_repair
+    _writes(monkeypatch, first, {"id": "o1"}, conf=0.99)
+    assert "dispatched" in tick()[0]
+    assert "fail-closed" in tick()[0]
+    rec = decisions.load()[-1]
+    assert decisions.is_open(rec) and rec.get("answer_via") is None
+    assert not [a for a in autonomy.audit_log() if a.get("act") == "auto"]
+    seen = len(audits)
+    assert "awaits" in tick()[0] and len(audits) == seen
+
+
+@pytest.mark.parametrize("lost_auto_id", [False, True])
+def test_undo_of_auto_answered_hold_is_the_users_again(pending_repair, monkeypatch, lost_auto_id):
+    """Undo before the tick runs Full send's answer: it never runs, the hold reads the undo's question (a scan keeps it open
+    while the hold waits on it, though the workspace isn't the user's), and the user's retry there releases it. lost_auto_id:
+    a crash came between asking and saving auto_id, so the hold finds it again from its record."""
+    row, _, audits, tick = pending_repair
+    _writes(monkeypatch, FIX, {"id": "o0"}, {"id": "o1"})
+    assert "dispatched" in tick()[0]
+    assert "fail-closed" in tick()[0]
+    hold = ws_state.load(row["card"])["rereview_hold"]
+    autonomy.undo(hold["auto_id"])
+    undo = decisions.load()[-1]
+    assert undo["key"] == f"@undo:{hold['auto_id']}" and decisions.is_open(undo)
+    if lost_auto_id:
+        card = ws_state.load(row["card"])
+        del card["rereview_hold"]["auto_id"]
+        ws_state.save(card)
+    assert row["next"]["owner"] != "me"
+    greenlight.close_stale([row])
+    assert undo["key"] in greenlight.pinged() and decisions.is_open(decisions.load()[-1])
+    done, told = _run_answer(monkeypatch, row)
+    assert not done and not told
+    seen = len(audits)
+    assert "awaits" in tick()[0] and len(audits) == seen
     with decisions.book() as recs:
-        recs[-1].update(worktree_id=row["id"], sha=row["mr"]["sha"], goal=row["goal"], step=row["next"]["step"])
+        decisions.settle(recs[-1], "retry on next tick", "inbox")
+    assert "dispatched" in tick()[0] and len(audits) == seen + 1
+
+
+def test_automatic_audit_retry_keeps_the_undone_auto_answer_readable(pending_repair, monkeypatch):
+    """An audit error's automatic retry fails closed again under the same key without asking again: the hold keeps the auto
+    answer's id, so the user's answer to its Undo still releases it."""
+    row, _, audits, tick = pending_repair
+    monkeypatch.setattr(audit, "merge_audit", lambda *a, **kw: audits.append(kw["sha"]) or {"ok": False, "failed": [], "error": "temporary"})
+    _writes(monkeypatch, FIX, {"id": "o0"}, {"id": "o1"})
+    assert "fail-closed" in tick()[0]
+    hold = ws_state.load(row["card"])["rereview_hold"]
+    autonomy.undo(hold["auto_id"])
+    asked = len(decisions.load())
+    monkeypatch.setattr(time, "time", lambda: hold["retry_at"] + 1)
+    assert "fail-closed" in tick()[0] and len(audits) == 2 and len(decisions.load()) == asked
+    assert ws_state.load(row["card"])["rereview_hold"]["auto_id"] == hold["auto_id"]
+    with decisions.book() as recs:
+        decisions.settle(recs[-1], "retry on next tick", "inbox")
+    assert "fail-closed" in tick()[0] and len(audits) == 3
+
+
+def test_stale_say_back_on_the_hold_key_may_be_auto_answered_and_releases(pending_repair, gl_home, monkeypatch):
+    """The fresh say-back (goal changed on the same commit) goes out under the hold's key without never_auto: Full send may give
+    its acting answer, and the diff re-review still runs on the unchanged commit (the goal change let the hold go)."""
+    row, _, audits, tick = pending_repair
+    assert "dispatched" in tick()[0]
+    assert "fail-closed" in tick()[0]
+    rec = decisions.load()[-1]
+    assert decisions.is_open(rec) and rec.get("answer_via") is None
+    with decisions.book() as recs:
+        recs[-1].update(acts=REWORDED, shown=[a["label"] for a in REWORDED])
         decisions.settle(recs[-1], REWORDED[0]["label"], "inbox")
     row["goal"] = "Updated goal on same sha"
+    _write_last(gl_home, [row])
+    _writes(monkeypatch, FIX, {"id": "o1"})
     assert asks.run_answers([row]) == []
     reasked = decisions.load()[-1]
-    assert reasked["id"] != rec["id"] and decisions.is_open(reasked) and reasked.get("answer_via") is None
+    assert reasked["id"] != rec["id"] and reasked["key"] == rec["key"] and reasked["answer_via"] == "auto"
+    done, _ = _run_answer(monkeypatch, row)
+    assert done == [f"{row['name']}: {FIX['label']}"]
+    seen = len(audits)
+    assert "dispatched" in tick()[0] and len(audits) == seen + 1
 
 
 def test_repair_respects_pause_and_revocation_during_audit(pending_repair, monkeypatch):

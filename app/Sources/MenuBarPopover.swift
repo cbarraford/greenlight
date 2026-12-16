@@ -219,7 +219,7 @@ struct GlanceView: View {
             }
             Text(p.text).font(chatFace(size: DS.TypeRole.body.size)).foregroundColor(fg).lineLimit(3).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: DS.Space.s8) {
-                GlanceButton(title: "Answer…", glyph: "external") { act(.open(p.name)) }
+                GlanceButton(title: "Answer…", glyph: "external") { c.recordAgentPromptOpen(key: "\(p.name)|\(p.text)", idleHours: p.idleHours, via: "glance"); act(.open(p.name)) }
                 if more > 0 {
                     Button { act(.filter("you")) } label: { Text("+\(more) more waiting").font(ds(DS.TypeRole.caption).monospacedDigit()).foregroundColor(sub) }
                         .buttonStyle(.plain).accessibilityLabel("\(more) more waiting agents: open in Greenlight Center")
@@ -230,10 +230,10 @@ struct GlanceView: View {
 
     @ViewBuilder func answers(_ q: Question, _ opts: [String]) -> some View {
         ForEach(Array(opts.enumerated()), id: \.offset) { _, o in
-            AnswerChip(title: o, key: nil, likely: q.suggest?.choice == o) { c.answer(q, o); act(.answered) }
+            AnswerChip(title: o, key: nil, likely: q.suggest?.choice == o) { c.recordPingOpen(q, via: "glance"); c.answer(q, o); act(.answered) }
         }
         let open = glanceQuestionOpen(q)
-        GlanceButton(title: open.title, glyph: "external") { act(open.action) }
+        GlanceButton(title: open.title, glyph: "external") { c.recordPingOpen(q, via: "glance"); act(open.action) }
     }
 
     // MARK: plan meters

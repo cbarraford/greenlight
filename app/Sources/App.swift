@@ -118,6 +118,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         greenlight.onAnswer = { [weak self] q, text, state, why in  // the rows it's about leave "needs you" now, and hear each step
             guard let self else { return }
             let ws = q.ws ?? q.rows ?? q.about.map { [$0] } ?? []
+            if state == "failed" || state == "stale" {  // waiting again (or closed): the queue's list first, so its row is back with the word, not a tick later
+                let dq = self.greenlight.decisionsKey
+                if self.pushedDecisions != dq { self.pushedDecisions = dq; let d = self.greenlight.decisions; self.webs.forEach { $0.callJS("window.mc && mc.decisions", [d]) } }
+            }
             self.broadcastJS("window.mc && mc.answerState", [["id": q.id.uuidString, "ws": ws, "q": q.text, "text": text, "options": q.options, "state": state,
                                                               "why": why as Any? ?? NSNull()].merging(self.greenlight.hostFields(q)) { $1 }])
         }
@@ -622,6 +626,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         snapHostByName = byName
         snapHostByPath = byPath
         rebuildWorkspaceHostIndex()
+    }
+
+    /// A round counts what the board and the outboxes hold: every host's snapshot is in (the server's and, macSide, this Mac's),
+    /// and each outbox has replayed its backlog (Core.deskReady).
+    var deskInputsReady: Bool {
+        Core.deskInputsReady(hostLocal: isLocalHost(host), macSide: macSide, serverBoard: serverSnapObj != nil, localBoard: localSnapObj != nil,
+                             serverOutbox: greenlight.outboxReplayed(host), localOutbox: greenlight.outboxReplayed("local"),
+                             reconciled: greenlight.sendsReconciled)
     }
 
     private func publishDashSnap(heartbeat: Bool = false) {
@@ -2556,6 +2568,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         guard netMonitor == nil else { return }
         wakeObs = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.scheduleNetworkReconnect()
+            self?.greenlight.outboxWoke()  // held pings wait for the tails to catch up on what was resolved during the sleep
+            self?.greenlight.flushAwayHeld()
+            self?.l1s.values.forEach { $0.c.flushAwayHeld() }
         }
         let mon = NWPathMonitor()
         mon.pathUpdateHandler = { [weak self] path in
@@ -2891,7 +2906,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if projectsLoaded { refreshProjects() } }
         if greenlight.run != nil { greenlight.now = Date() }
         greenlight.checkIn()
+        greenlight.deskReady = deskInputsReady
+        greenlight.checkRound()
         greenlight.watchTurn()  // one held back by a running turn or the 5-minute gap
+        greenlight.flushAwayHeld()
         if let p = treesProc, Date().timeIntervalSince(treesAt) > 60 { p.terminate() }  // hung (a dead link, a sleep): its exit marks the list stale, the next tick asks again
         if let p = localTreesProc, Date().timeIntervalSince(localTreesAt) > 60 { p.terminate() }  // the Mac's, as the server's
         // keep workspaces and Basement pane states fresh while hidden (auto-run and background-tab alerts): a live stream does; a host
@@ -2912,7 +2930,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
         }
         let hasPendingApprovals = greenlight.msgs.contains { !$0.approvals.isEmpty && $0.decided == nil }
-        let dqSig = "\(greenlight.questionsRev):\(greenlight.approvalsRev):\(greenlight.run != nil):\(greenlight.clearing != 0):\(greenlight.isClaude):\(host):\(greenlight.chatHost)"
+        let dqSig = "\(greenlight.questionsRev):\(greenlight.approvalsRev):\(greenlight.run != nil):\(greenlight.clearing != 0):\(greenlight.isClaude):\(greenlight.pendingRound?.slot ?? ""):\(host):\(greenlight.chatHost)"
         if pushedDecisions.isEmpty || hasPendingApprovals || pushedDecisionsSig != dqSig {
             pushedDecisionsSig = dqSig
             let dq = greenlight.decisionsKey  // the Decision Queue's pings and Chief approvals (⌘⇧U), re-pushed when any changes
@@ -2925,6 +2943,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if case let chat = "\(!l.chatHidden),\(l.c.missed)", l.pushedChat != chat { l.pushedChat = chat; l.web.callJS("window.mc && mc.chat", [!l.chatHidden, l.c.missed]) }  // its chat toggle
             if case let t = l1Title(l.floor.project), l.w.title != t { l.w.title = t; l.chatWin?.title = t }  // the Window menu tells them apart
             if l.c.run != nil { l.c.now = Date() }
+            l.c.flushAwayHeld()
             l.c.serverConnected = greenlight.serverConnected
             let wantConnected = isLocalHost(l.c.chatHost) ? true : greenlight.serverConnected
             if l.c.run == nil, l.c.connected != wantConnected { l.c.connected = wantConnected }
@@ -3307,20 +3326,31 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func userNotificationCenter(_ c: UNUserNotificationCenter, didReceive r: UNNotificationResponse,
                                 withCompletionHandler done: @escaping () -> Void) {
         DispatchQueue.main.async {
+            let info = r.notification.request.content.userInfo
             if let t = r as? UNTextInputNotificationResponse, !t.userText.isEmpty {
-                let info = r.notification.request.content.userInfo
+                self.greenlight.recordPingOpen(info: info, via: "banner")
                 let qid = (info["questionID"] as? String).flatMap { UUID(uuidString: $0) }
                 self.greenlight.reply(to: info["text"] as? String ?? "", t.userText, questionID: qid,
                                       freeform: info["freeform"] as? Bool ?? false)
-            } else { self.bannerClicked(r.notification.request.content.userInfo) }
+            } else { self.bannerClicked(info) }
         }
         done()
     }
 
-    /// A banner clicked (not replied to), by its userInfo: a Basement ping's pane, else the inbox in Center.
+    /// A banner clicked (not replied to), by its userInfo: a Desk round, a Basement ping's pane, else the inbox in Center.
     func bannerClicked(_ info: [AnyHashable: Any]) {
+        greenlight.recordPingOpen(info: info, via: "banner")
+        if let round = info["round"] as? [String: Any] {
+            let slot = round["slot"] as? String ?? ""
+            openRound(settled: greenlight.roundBannerSettled(slot: slot, settled: (round["settled"] as? NSNumber)?.intValue ?? 0), slot: slot)
+            return
+        }
         if let p = info["pane"] as? [String: Any], let wid = p["wid"] as? Int, let number = p["windowNumber"] as? Int, let id = p["pane"] as? Int {
             return toPane(wid: wid, windowNumber: number, pane: id, ws: p["ws"] as? String ?? "", session: p["session"] as? String ?? "")
+        }
+        if info["openQueue"] as? Bool == true {
+            openDecisionQueue()
+            return
         }
         greenlight.inboxOpen = !greenlight.waiting.isEmpty
         show()

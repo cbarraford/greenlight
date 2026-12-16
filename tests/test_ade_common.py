@@ -1360,6 +1360,146 @@ def _said(choice, p=0.9):
     return {"choice": choice, "confidence": p, "probs": {choice: p}, "provider": "haiku"}
 
 
+def _native_reply(agent, pane, guess):
+    def capture(*args):
+        assert args[0] == "capture-pane"
+        return "\n".join(pane if "-e" in args else [ade_common.plain(x) for x in pane])
+
+    with (mock.patch.object(ade_basement, "tmux", side_effect=capture),
+          mock.patch.object(greenlight, "orca", side_effect=ade_basement.call),
+          mock.patch("decide.choice", return_value=_said(guess))):
+        state = ade_basement.state("✳ Fix" if agent == "claude" else "Fix", ade_basement.screen("%7"), agent)
+        ws = _ws(state)
+        ws["agent"] = {"state": state, "type": agent, "pane_key": "basement:%7"}
+        greenlight.agent_overlay(ws, {"w": [{"tabId": "basement", "leafId": "%7", "handle": "%7", "agentIdentity": agent}]})
+        return state, ws
+
+
+def test_final_question_survives_the_reply_bullet_wrap_and_turn_time(gl_home):
+    # capture-pane -e, Codex 0.178 at 100 and 32 columns. Replay the same replies in Claude's and agy's layouts above.
+    codex = ["", "\x1b[2m  Worked for 4s • 6:37 PM", "\x1b[0m", "", CODEX_BOX + " \x1b[2mAsk Codex to do anything\x1b[0m",
+             "", CODEX_STATUS, CODEX_HINT]
+    for agent, lead, footer in (
+        ("codex", "\x1b[2m• \x1b[0m", codex),
+        ("claude", "⏺ ", ["✻ Brewed for 39s · done 6:45 PM", RULE, "❯ \x1b[2mgo ahead\x1b[0m", *CLAUDE_FOOTER]),
+        ("agy", "  ", [RULE, "> Plan mode: research & plan only (shift+tab to cycle)", RULE, AGY_BAR]),
+    ):
+        box = {"codex": "›", "claude": "❯", "agy": ">"}[agent]
+        for end in ([box], footer):
+            for reply in (["Ready for me to push?"], ["Push now?"], ["Okay to proceed?"], ["Any objections?"],
+                          ["Should I push?"], ["Rebased.", "  Should I push?"], ["Done. Should I push?"], ["Want me to push?"], ["Want me", "  to push?"],
+                          ["Which version should I keep", "  for the last change in the", "  client before the next build,",
+                           "  the old one or the new", "  version?"], ["Rebased.", "  Should I", "  push?"]):
+                pane = [lead + reply[0], *reply[1:], *end]
+                state, ws = _native_reply(agent, pane, "finished")
+                assert ws["agent"]["screen"]["state"] == "waiting_for_user", pane
+                assert ws["agent"]["state"] == "waiting" and ws["next"]["owner"] == "me", pane
+                if agent != "claude":  # Claude's idle title ends its turn; the scan checks the reply
+                    assert state == "waiting"
+    # Antigravity 1.5.31 at 40 columns. The user text above the reply also wraps.
+    agy = ["> /plan Repeat the following:", "  Which version should I keep?", "", "  Which version should I keep for the",
+           "  last change in the client before", "  the next build, the old one or the", "  new version?", "", "─" * 40, ">", "─" * 40, AGY_BAR]
+    assert _native_reply("agy", agy, "finished")[0] == "waiting"
+    # A terminal wrapping at the edge, unlike the harness, doesn't indent the next row.
+    for split in (["• Which version should I use for the", " second fix?"],
+                  ["• The tests passed and I fixed the issue. Should", " I push?"],
+                  ["• The tests passed and I fixed the issue. Should", "I push?"],
+                  ["• The tests passed and I fixed the issue. Want me", "to push?"],
+                  ["• The tests passed and I fixed the issue. Sho", "uld I push?"]):
+        assert _native_reply("codex", [*split, "› "], "finished")[0] == "waiting", split
+    # A redrawn composer can be wider than the reply above it after a resize.
+    resized = ["• The tests passed. Sho", "uld I push?", "› Ask Codex to do anything"]
+    assert _native_reply("codex", resized, "finished")[0] == "waiting"
+    assert greenlight._final_message({"type": "codex"}, resized) == ["• The tests passed. Should I push?"]
+    for end in (["✻ Churned for 14m 30s · done", "  3:09 PM", RULE, "❯", *CLAUDE_FOOTER],
+                ["✻ Churned for 14m 30s · done 3:0", "9 PM", RULE, "❯", *CLAUDE_FOOTER],
+                ["  Next: none", *codex], ["  Worked for 1h 12m 34s •", "  12:52 PM", "›"]):
+        assert ade_common.screen_state(["● Should I push?", *end])["state"] == "waiting_for_user"
+
+
+def test_codex_hard_wrap_inside_a_push_question_keeps_the_lead_intact():
+    def reply(*rows):
+        message = greenlight._final_message({"type": "codex"}, [*rows, "›"])
+        return " ".join(line.strip().removeprefix("• ") for line in message)
+
+    assert greenlight.push_only(reply("• The tests passed. Sho", "uld I push?"))
+    assert greenlight.push_only(reply("• All checks passed. Should I pu", "sh?", "  Next: none"))
+    assert greenlight.push_only(reply("• The tests passed with the new code. W", "ould you like me to push the rebased br", "anch now?"))
+    assert not greenlight.push_only(reply("• Please approve first. Sho", "uld I push?"))
+    assert reply("• The tests passed. Please", "approve. Should I push?") == "The tests passed. Please approve. Should I push?"
+
+
+def test_a_question_in_history_tool_output_or_a_draft_is_not_a_reply():
+    for pane, expected in (
+        (["• Should I push?", "• Tests passed.", "›"], "finished"),
+        (["• Should I push?", "usage: example --help | -?", "›"], "finished"),
+        (["• The filename glob is file?", "›"], "finished"),
+        (["• Done.", "  Pattern: file?", "›"], "finished"),
+        (["> Please repeat", "  Should I push?", ">"], "finished"),
+        (["> Please repeat", "  Should I", "  push?", "", RULE, ">", RULE, AGY_BAR], "finished"),
+        (["> Please repeat", "", "  Should I", "  push?", "", RULE, ">", RULE, AGY_BAR], "waiting_for_user"),
+        (["› Done. Should I push?", "›"], "finished"),
+        (["› A user message that wraps.", "  Should I push?", "›"], "finished"),
+        (["• Should I push?", "› Hold my draft. Should I push?", "", CODEX_STATUS], "unsent_draft"),
+        (["• Should I push?", "›", "  Please keep my draft", "", CODEX_STATUS, CODEX_HINT], "unsent_draft"),
+        (["• Should I push?", "›", "  └ Tip: keep it"], "unsent_draft"),
+        (["• Ran tests", "  └ Example. Should I push?", "›"], "finished"),
+        (["• Ran tests", "  └ Example output", "    Should I push?", "›"], "finished"),
+        (["  Should I push?", "  > "], "waiting_for_user"),
+        (["• Should I push?", "◦ Working (3s • esc to interrupt)", "›"], "working"),
+        (["• Should I push?", "› Keep this draft", "  Should I push?", "  > "], "unsent_draft"),
+        (["⏺ Done.", RULE, "❯ Save:", "  Should I push?", "  > ", *CLAUDE_FOOTER], "unsent_draft"),
+    ):
+        assert ade_common.screen_state(pane)["state"] == expected, pane
+
+
+def test_live_prompt_under_a_push_question_keeps_its_options_over_blank_rows(gl_home):
+    pane = {"title": "Fix", "cmd": "codex", "handle": "%7", "session": "mc-7"}
+    lines = ["• Should I push?", *CODEX_RUN, *([""] * 25)]
+    with mock.patch.object(ade_basement, "tmux", return_value="\n".join(lines)):
+        _, state, ask, _ = ade_basement._pane_agent(pane)
+    assert state == "waiting" and ask["kind"] == "command" and ask["cmd"] == "make lint"
+    assert pane["menu_h"]
+    assert _native_reply("codex", lines, "finished")[1]["agent"]["asking"] == ask
+
+
+def test_claude_suggesting_a_next_step_is_not_asking_for_one(gl_home):
+    footer = ["✻ Brewed for 39s · done 6:45 PM", RULE, "❯ ", *CLAUDE_FOOTER]
+    for end in (["  Next: /goal Verify the changes.", "❯ "], ["  Suggested next step: run the tests.", *footer],
+                ["  Next: /goal Verify the", "  changes.", *footer], ["  Next: run the tests.", *footer],
+                ["  I suggest running the tests next.", "✻ Sautéed for 29s", RULE, "❯", *CLAUDE_FOOTER]):
+        state, ws = _native_reply("claude", ["⏺ Fixed the build.", *end], "waiting_for_user")
+        assert state == "done" and ws["agent"]["screen"]["state"] == "finished" and ws["next"]["owner"] == "agent"
+        assert "asking" not in ws["agent"]
+    for reply in (["⏺ Fixed the build. Next: you can run the tests."], ["⏺ Fixed your build. Next: run the tests."], ["⏺ Fixed the build. Next: run your tests."],
+                  ["● Done. Next: run the tests."], ["⏺ Tests passed", "  Next: run a smoke test."],
+                  [CLAUDE_IDLE[0], "  Next: run a smoke test."], ["⏺ All checks passed.", "  I recommend a smoke test."]):
+        assert _native_reply("claude", [*reply, *footer], "waiting_for_user")[1]["next"]["owner"] == "agent"
+    for lead in ("Your selection first.", "Your vote first.", "Your decision first.", "Your input before proceeding.",
+                 "Your input is required.", "You must act first.", "Your feedback first.",
+                 "Which version should I keep?", "Please approve the migration first.", "I need your decision.",
+                 "Waiting for permission.", "The gate is blocked.", "Please choose a target.",
+                 "Authorization required before publishing.", "Paused until explicit consent.", "I require a decision before continuing."):
+        pane = ["⏺ Fixed the build.", "  " + lead, "  Next: /goal Verify the changes.", *footer]
+        assert _native_reply("claude", pane, "waiting_for_user")[1]["next"]["owner"] == "me", lead
+    for followup in ("Next: type PROCEED to continue.", "Next: I need input from you.", "Next: allow this action.",
+                     "Next: tap OK on the prompt.", "Next: paste the verification code.",
+                     "Next: hold until the release is cleared.", "Next: stop here until QA signs off.",
+                     "Next: access must be granted by the owner.", "Next: wait until the owner has signed off.",
+                     "Next: click Yes to continue.", "Next: accept the request in the browser.",
+                     "Next: authorize the release.", "Next: run checks. Do not merge.",
+                     "Next: /goal Run checks\n  Proceed [Y/n]", "Next: /goal Run checks\n  Allow this change",
+                     "Next: /goal Run checks\n  Please choose a branch.", "Next: /goal Fix the verifier's defects on PR #7."):
+        pane = ["⏺ Fixed the build.", *("  " + followup).splitlines(), "❯ "]
+        assert _native_reply("claude", pane, "waiting_for_user")[1]["next"]["owner"] == "me", followup
+    pane = ["⏺ Fixed the build.", "  Next: /goal Verify the changes.", *footer]
+    for change in ({"shells": True}, {"asking": {"kind": "permission"}}, {"external": True},
+                   {"said": "Which version should I keep?"}, {"said": "Please confirm."}):
+        ws = _ws("done")
+        ws["agent"].update(type="claude", **change)
+        assert not greenlight._completed_handoff(ws, [*pane[:2], "❯"]), change
+
+
 def test_model_cannot_impose_working_on_an_idle_box():
     """An empty input box at the bottom with no spinner above it is a finished turn, whatever the model reads into the
     history: Claude's live shells (bg_shells), a spinner, a prompt or a draft still read as they do."""

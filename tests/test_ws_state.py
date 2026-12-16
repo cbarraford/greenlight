@@ -128,6 +128,58 @@ def test_observe_transitions_and_reset_attempts(gl_home):
     assert len(c2["transitions"]) == 2
 
 
+@pytest.mark.parametrize("step", ["verified", "no_conflicts"])
+def test_stage_records_new_head_before_pending_check(gl_home, step):
+    row = {"id": "w", "name": "pr", "path": "/nonexistent", "branch": "feat", "project": "octo/app", "forge": "github",
+           "mr": {"iid": 5, "ref": "#5", "target_branch": "main"}, "next": {"step": step, "owner": "agent"}}
+    for sha in ("a", "b", "b"):
+        row["mr"]["sha"] = sha
+        ws_state.observe(row, recs=[])
+    card, moved = ws_state.observe(row | {"next": {"step": "no_conflicts", "owner": "ci"}}, recs=[])
+    assert not moved
+    assert [e["sha"] for e in card["activity"] if e["kind"] == "stage"] == ["b", "b", "a"]
+
+
+def test_github_recheck_preserves_attempts_until_conflict_confirmed(gl_home):
+    row = {"id": "w", "name": "pr", "path": "/nonexistent", "branch": "feat", "project": "octo/app", "forge": "github",
+           "mr": {"iid": 5, "ref": "#5", "sha": "same", "target_branch": "main"},
+           "next": {"step": "verified", "owner": "agent"}}
+    ws_state.observe(row, recs=[])
+    ws_state.record_attempt("pr", step="verified", sig="verified@same", agent="codex", sha="same", mr_iid=5)
+    pending = row | {"next": {"step": "no_conflicts", "owner": "ci"}, "mr": row["mr"] | {"conflicts": None}}
+    _, moved = ws_state.observe(pending, recs=[])
+    assert not moved and pending["_mr_inconclusive"] and not pending["_state_reset"]
+    card, moved = ws_state.observe(row, recs=[])
+    assert not moved and len(card["dispatches"]) == 1
+    dirty = row | {"next": {"step": "no_conflicts", "owner": "agent"}, "mr": row["mr"] | {"conflicts": True}}
+    card, moved = ws_state.observe(dirty, recs=[])
+    assert moved and dirty["_state_reset"] and not card["dispatches"]
+    ws_state.record_attempt("pr", step="no_conflicts", sig="no_conflicts@same", agent="codex", sha="same", mr_iid=5)
+    for check in (pending, pending, dirty):
+        card, moved = ws_state.observe(check, recs=[])
+        assert not moved and not check["_state_reset"] and len(card["dispatches"]) == 1
+    assert [e["summary"] for e in reversed(card["activity"]) if e["kind"] == "stage"] == [
+        "(new) → verified/agent", "verified/agent → no_conflicts/ci", "no_conflicts/ci → verified/agent",
+        "verified/agent → no_conflicts/agent", "no_conflicts/agent → no_conflicts/ci", "no_conflicts/ci → no_conflicts/agent",
+    ]
+
+    ws_state.observe(pending | {"mr": pending["mr"] | {"sha": ""}}, recs=[])
+    ws_state.observe(pending, recs=[])
+    updated = pending | {"mr": pending["mr"] | {"sha": "123456789abcdef"}}
+    for _ in range(2):
+        card, _ = ws_state.observe(updated, recs=[])
+    stages = [e for e in card["activity"] if e["kind"] == "stage"]
+    assert [e["sha"] for e in stages[:2]] == ["123456789abc", "same"]
+    assert stages[0]["summary"] == "no_conflicts/ci → no_conflicts/ci"
+    assert stages[2]["sha"] == ""
+    retargeted = updated | {"mr": updated["mr"] | {"target_branch": "stable"}}
+    for _ in range(2):
+        card, _ = ws_state.observe(retargeted, recs=[])
+    checks = [e for e in card["activity"] if e["kind"] == "stage"]
+    assert [e["target"] for e in checks[:2]] == ["stable", "main"]
+    assert checks[0]["sha"] == checks[1]["sha"] == "123456789abc"
+
+
 def test_ws_state_cli_show_and_steward(gl_home, monkeypatch, capsys):
     rows = [{
         "id": "w-cli", "name": "cli-ws", "path": "/nonexistent", "branch": "cli-ws",

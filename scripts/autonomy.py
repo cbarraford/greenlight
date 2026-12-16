@@ -21,10 +21,20 @@ kinds can't be opted in at all (not even their "not yet"): the lifecycle's human
     autonomy.py gate --kind K [<text>]  # may a proactive question go out now? JSON {ok, score, ...}; exit 1 when held
     autonomy.py settings [--json]       # opted-in kinds, gate threshold, calibration, candidates, recent auto acts, delivery policy
     autonomy.py set [--auto K on|off]... [--gate 0.35] [--delivery K banner|desk|board]...
+    autonomy.py set --written-bar <0.5-1.0|off> [--repo OWNER/REPO] [--kinds k1,k2] [--answers tell,fix,verify]
     autonomy.py undo <audit id>         # ask again after an auto answer; does not reverse an action
     autonomy.py log [--json]            # autonomy.jsonl: auto answers, held pings, undos
 
-State in $GREENLIGHT_HOME: autonomy.json (settings), autonomy.jsonl (audit). Stdlib only; never imports greenlight.py
+Full send's own answers (asks.py) have a bar of their own: how sure the question's writer must be before Greenlight gives
+its recommended answer for you. It's 0.9 (asks.SURE); a `written_bar` entry {repo?, kinds?, answers?, min} moves it for the
+answers that send an agent (tell, fix, verify) in its scope, the first matching entry winning. `set --written-bar` adds an
+entry, or replaces the one with exactly that scope (min 0.5 to 1.0; 1.0 asks you always), and `off` removes it. It never
+covers the kinds Full send doesn't answer (sign-offs, held merges, goals) nor accept, override or merge answers. `settings
+--json` carries the entries with their evidence (of your answers in an entry's scope between its min and 0.9, how many took
+the writer's pick), the kinds and repos they can name, and the agreement per confidence band per kind (Settings → Autonomy →
+Full send answers).
+
+State in $GREENLIGHT_HOME: autonomy.json (settings, `written_bar` among them), autonomy.jsonl (audit). Stdlib only; never imports greenlight.py
 at load (undo does, lazily, to ask again). scripts/decide.py (system one) is optional: without it, or when it fails,
 proposals rest on past answers alone.
 """
@@ -74,7 +84,8 @@ GRADUATE = 10         # tier-1-strength proposals, right >= T1 of the time, befo
 HALF_LIFE = 14 * 86400  # the gate forgets a dismissal (and an answer) by half every two weeks
 STALE = 24 * 3600     # a proactive question left unanswered this long was ignored
 LOOP_WINDOW = 24 * 3600  # window for counting repeated stucks on the same workspace + step
-DEFAULTS = {"auto": [], "gate": 0.35, "loop_limit": 2}
+LOOP_MAX = 11  # the highest limit the state card can show: ws_state keeps its 12 newest dispatches
+DEFAULTS: dict[str, Any] = {"auto": [], "gate": 0.35, "written_bar": [], "loop_limit": 2}  # written_bar: asks.bar (Full send's own answers), set_written_bar
 RUBRIC = ("Is this message worth interrupting the user for right now? 1 when it is concrete and new: it names a "
           "specific workspace or MR, says what changed, and asks for one decision only they can make. 0 when it is "
           "filler, a status recap, a repeat, or something greenlight could do or wait out by itself.")
@@ -89,7 +100,7 @@ PREFLIGHT_RUBRICS = {
 NOOP_RE = re.compile(r"^\s*(?:keep draft|keep it a draft|keep workspace|keep the workspace)\s*[.!]?\s*$", re.I)
 HIGH_RE = re.compile(r"\b(?:merge[sd]?|deploy(?:ed)?|sign(?:ed)?[ -]?off|approve[sd]?|release[sd]?|publish(?:ed)?|force|ship)\b", re.I)
 GONE_RE = re.compile(r"\b(?:delete[sd]?|remove[sd]?|close[sd]?|discard(?:ed)?|drop(?:ped)?|kill(?:ed)?|abandon(?:ed)?|wipe[sd]?|reset|stop)\b", re.I)
-LOOP_NON_DISPATCH_RE = re.compile(r"^(?:leave|park|stop|skip|wait|hold|keep|no|cancel|abort)\b", re.I)
+LOOP_NON_DISPATCH_RE = re.compile(r"^(?:leave|park|stop|skip|wait|hold|keep|no|cancel|abort|i['\u2019]ll|i will)\b", re.I)  # I'll / I’ll
 
 
 def risk(option):
@@ -102,7 +113,8 @@ def risk(option):
 
 
 def _valid_limit(v):
-    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+    """A loop limit from config: an int >= 0, capped at LOOP_MAX (the card keeps 12 dispatches, so 11 re-stucks at most)."""
+    return min(v, LOOP_MAX) if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
 
 
 def _config_loop_limit():
@@ -367,12 +379,14 @@ def candidates(cal=None, s=None):
     return out
 
 
-def _resolve_row(ws=(), text=""):
+def resolve_row(ws=(), text=""):
     """Single scan row matching `ws` (ids or names) or inferred from `text`, else None."""
     scanned = decisions.rows()
-    by = {r["id"]: r for r in scanned if r.get("id")} | {r["name"]: r for r in scanned if r.get("name")}
     ws_list = [ws] if isinstance(ws, str) else list(ws or ())
-    hit = [by[n] for n in ws_list if n in by]
+    hit = [r for r in scanned if r.get("id") and r["id"] in ws_list]
+    # An ID disambiguates its own display name, but a different name still makes this a group.
+    names = set(ws_list) - {v for r in hit for v in (r["id"], r.get("name"))}
+    hit.extend(r for r in scanned if r.get("name") and r["name"] in names)
     if not hit and text:
         hit = [r for r in scanned if r.get("name") and len(r["name"]) > 3
                and re.search(rf"(?<![\w/.-]){re.escape(r['name'])}(?![\w/-])", text)]
@@ -389,7 +403,7 @@ def _same_ws(r, wid, ws_name):
 
 def _is_dispatch_answer(r):
     """Whether an auto-answered record dispatched work (not undone, not 'leave it' / 'park it')."""
-    if r.get("did") == "undone":
+    if r.get("did") in ("undone", "failed", "stale", "late"):  # withdrawn, or nothing launched
         return False
     if r.get("acts"):
         p, acts = r.get("picked"), r.get("acts")
@@ -399,14 +413,20 @@ def _is_dispatch_answer(r):
                 return True
             if aid != "o0":
                 return False
+            return norm((r.get("options") or [r.get("answer")])[0]) == "dispatch again"
     return not LOOP_NON_DISPATCH_RE.match(norm(r.get("answer") or ""))
 
 
 def _last_loop_reset(recs, wid, ws_name, step, cutoff):
     """Newest valid human answer to a loop-breaker ask for this workspace + step within the window, else 0."""
+    import asks  # noqa: PLC0415
     latest = 0
     for r in recs:
         if not r.get("loop_breaker") or not human(r) or r.get("did") in ("failed", "stale", "late"):
+            continue
+        action = (asks.chosen(r) or {}).get("id")
+        if action == "hint" or (action in ("fresh", "park") and r.get("did") not in ("done", "over")):
+            # The hint button asks for input. Only a typed reply actually supplies it.
             continue
         if not _same_ws(r, wid, ws_name):
             continue
@@ -436,6 +456,16 @@ def _count_auto_loops(recs, wid, ws_name, step, cutoff, reset_ts=0):
     return n
 
 
+def eligible_dispatch(d, step, row, dispatches):
+    """A real attempt on this step, still relevant to the current workspace."""
+    import ws_state  # noqa: PLC0415
+    if not isinstance(d, dict) or d.get("pending") or (step and d.get("step") != step):
+        return False
+    if d.get("agent") in ("launch interrupted", "launch pending") or d.get("quota"):
+        return False
+    return not row or not (ws_state.died_on_quota(d, row, dispatches) or ws_state.moved_on(d, row, dispatches))
+
+
 def _count_card_restucks(card_key, wid, step, cutoff, row=None, card=None, reset_ts=0):
     """Re-stucks on `step` within the window from ws_state dispatches (an in-window initial dispatch isn't a re-stuck)."""
     import ws_state  # noqa: PLC0415
@@ -448,13 +478,7 @@ def _count_card_restucks(card_key, wid, step, cutoff, row=None, card=None, reset
     dispatches = card.get("dispatches") or []
     in_window = prior = 0
     for d in dispatches:
-        if not isinstance(d, dict) or d.get("pending") or d.get("step") != step:
-            continue
-        if d.get("agent") in ("launch interrupted", "launch pending"):
-            continue
-        if d.get("quota") or (row and ws_state.died_on_quota(d, row, dispatches)):
-            continue
-        if row and ws_state.moved_on(d, row, dispatches):
+        if not eligible_dispatch(d, step, row, dispatches):
             continue
         ts = d.get("ts") or 0
         if reset_ts and ts <= reset_ts:
@@ -466,13 +490,19 @@ def _count_card_restucks(card_key, wid, step, cutoff, row=None, card=None, reset
     return in_window if prior else max(0, in_window - 1)
 
 
+def loop_applies(text, ask=False):
+    """Whether the loop breaker may stand in for this agent-stuck question: the stuck fork's own (not `ask`, or a human-only
+    "dispatch again | leave it"), never a question with answers of its own (Push it, commit or revert, pick a verifier)."""
+    return not ask or any(norm(o) == "dispatch again" for o in decisions.split_options(text or "")[1])
+
+
 def loop_state(kind, *, ws=(), text="", step=None, recs=None, s=None, now=None, row=None, card=None):
     """Loop-breaker info when the same workspace + step re-stuck >= loop_limit times in 24h after a dispatch, else None."""
     lim = loop_limit(s)
     if lim <= 0 or decisions.slug(kind or "") != "agent-stuck":
         return None
     ws_list = [ws] if isinstance(ws, str) else list(ws or ())
-    row = _resolve_row(ws_list, text) if row is None else row
+    row = resolve_row(ws_list, text) if row is None else row
     wid = (row or {}).get("id") or (ws_list[0] if len(ws_list) == 1 else "")
     ws_name = (row or {}).get("name") or (ws_list[0] if len(ws_list) == 1 else "")
     card_key = (row or {}).get("card") or ws_name
@@ -489,7 +519,8 @@ def loop_state(kind, *, ws=(), text="", step=None, recs=None, s=None, now=None, 
     count = max(auto_n, card_n)
     if count < lim:
         return None
-    return {"count": count, "limit": lim, "ws": ws_name or wid, "worktree_id": wid, "card": card_key, "step": step}
+    return {"count": count, "limit": lim, "ws": ws_name or wid, "worktree_id": wid, "card": card_key, "step": step,
+            "sha": ((row or {}).get("mr") or {}).get("sha"), "goal": (row or {}).get("goal")}
 
 
 def record_loop_hold(info, kind, text, key=None, ws=()):
@@ -630,7 +661,8 @@ def act(rec_id, prop, text, key=None, ws=()):
                 if r["id"] == rec_id and decisions.is_open(r):
                     decisions.settle(r, prop["choice"], "auto")
                     entry = audit({"act": "auto", "record": rec_id, "kind": prop["kind"], "choice": prop["choice"],
-                                   "prob": prop["prob"], "provider": prop["provider"], "text": text, "key": key, "ws": list(ws)})
+                                   "prob": prop["prob"], "provider": prop["provider"], "text": text, "key": key, "ws": list(ws)}
+                                  | ({"raw": prop["raw"]} if prop.get("raw") else {}))
                     break
             else:
                 raise ValueError(f"auto answer record {rec_id} is not open")
@@ -664,6 +696,191 @@ def undo(aid):
     return amend_audit(aid, undone=int(time.time()), reasked_record=asked["asked"])
 
 
+BAR_MIN = 0.5  # the lowest written_bar `min` the setter takes: below it the writer is guessing
+BAR_BANDS = ((0.0, 0.5), (0.5, 0.7), (0.7, 0.8), (0.8, 0.9), (0.9, 1.0))  # the writer's confidence, as bar_bands reports agreement by it
+SET_FLAGS = ("--auto", "--loop-limit", "--gate", "--delivery", "--written-bar", "--repo", "--kinds", "--answers")  # what `set` reads
+REPO_RE = re.compile(r"^[\w.-]+(?:/[\w.-]+)+$")  # owner/repo, or a GitLab group/subgroup/repo
+
+
+def bar_kinds():
+    """The question kinds a written_bar entry may name (slugged, as asks.bar compares them): the ping kinds greenlight knows, and every
+    stage of the bundled and your own lifecycles as greenlight reads them, less the kinds Full send never answers (asks.NEVER_AUTO)."""
+    import asks  # noqa: PLC0415 - imports only decisions; asks imports this module lazily too
+    import greenlight  # noqa: PLC0415 - its ping kinds and lifecycle reader; lazily, as undo does
+    steps = set()
+    for d in (ROOT / "lifecycles", STATE / "lifecycles"):
+        for f in sorted(d.glob("*.md")) if d.is_dir() else ():
+            with contextlib.suppress(OSError, UnicodeDecodeError, ValueError):
+                steps |= {st["key"] for st in greenlight._parse_lifecycle(f, f.read_text(), "bundled")["stages"]}
+    return sorted({decisions.slug(k) for k in (*greenlight._KNOWN_PING_KINDS, *steps)} - {"custom", *asks.NEVER_AUTO})
+
+
+def _bar_scope(e):
+    """An entry's scope as asks.bar reads it: (repo or None, kinds or None, answers or None). Kinds are slugged and answers kept to the
+    acting ones, string members only; an answers list naming every acting answer is any (None), as it is to asks.bar."""
+    import asks  # noqa: PLC0415
+    kinds, answers = e.get("kinds"), e.get("answers")
+    ks = frozenset(decisions.slug(k) for k in kinds if isinstance(k, str)) - {""} if isinstance(kinds, list) else None  # "!!!" names no kind
+    acts = frozenset(a for a in answers if isinstance(a, str)) & frozenset(asks.ACTING) if isinstance(answers, list) else None
+    return e.get("repo"), ks, None if acts == frozenset(asks.ACTING) else acts
+
+
+def _bar_valid(e):
+    """Whether asks.bar can honour this entry: an object of its known keys, a confidence for its min, a string repo, and lists for kinds and
+    answers that leave at least one kind and one acting answer to match. Any other (a hand-edited typo) is never matched or rewritten by
+    the setter, and the report counts it (bar_ignored) rather than listing it."""
+    import asks  # noqa: PLC0415
+    if not (isinstance(e, dict) and not set(e) - asks.BAR_KEYS and isinstance(e.get("min"), int | float) and not isinstance(e["min"], bool)
+            and 0 < e["min"] <= 1 and isinstance(e.get("repo", ""), str) and all(isinstance(e.get(k, []), list) for k in ("kinds", "answers"))):
+        return False
+    _repo, kinds, answers = _bar_scope(e)
+    return kinds != frozenset() and answers != frozenset()
+
+
+def _live_bars(listed):
+    """The entries asks.bar can reach, in order: valid ones, the first of each scope (a later one with the same scope never matches)."""
+    seen, out = set(), []
+    for e in listed if isinstance(listed, list) else ():
+        if _bar_valid(e) and (sc := _bar_scope(e)) not in seen:
+            seen.add(sc)
+            out.append(e)
+    return out
+
+
+def _covers(wide, narrow):
+    """Whether scope `wide` covers all of `narrow`: each of its parts is any (None), or holds narrow's."""
+    return all(w is None or n is not None and (w == n if isinstance(w, str) else n <= w) for w, n in zip(wide, narrow, strict=True))
+
+
+def _bar_inputs(m, repo, kinds, answers):
+    """set_written_bar's inputs, checked: (min or "off", repo, kinds slugged and sorted, answers in asks.ACTING order, or None for every
+    acting answer). ValueError. Removing ("off") checks no kind against today's list, so a bar for a stage since gone can still go."""
+    import asks  # noqa: PLC0415
+    if m != "off":
+        try:
+            m = float(m)
+        except (TypeError, ValueError):
+            m = -1.0
+        if not BAR_MIN <= m <= 1.0:
+            raise ValueError(f"the bar is a number from {BAR_MIN} to 1.0, or off")
+    if repo is not None and not REPO_RE.match(repo):
+        raise ValueError(f"--repo {repo!r}: an owner/repo")
+    if kinds is not None:
+        kinds = sorted({decisions.slug(k) for k in kinds if k.strip()} - {""})
+        if not kinds:
+            raise ValueError("--kinds: name at least one kind")
+        if m != "off" and (never := [k for k in kinds if k in asks.NEVER_AUTO]):
+            raise ValueError(f"--kinds {', '.join(never)}: Full send never answers these for you")
+        known = bar_kinds() if m != "off" else []
+        if m != "off" and (unknown := [k for k in kinds if k not in known]):
+            raise ValueError(f"--kinds {', '.join(unknown)}: unknown; one of {', '.join(known)}")
+    if answers is not None:
+        if not answers or not set(answers) <= set(asks.ACTING):
+            raise ValueError(f"--answers: only answers that send an agent ({', '.join(asks.ACTING)}); never accept, override or merge")
+        answers = None if set(answers) == set(asks.ACTING) else [a for a in asks.ACTING if a in answers]
+    return m, repo, kinds, answers
+
+
+def _settings_for_bar_edit():
+    """autonomy.json as written, every key kept: {} when there's none. ValueError when it can't be read as an object with a written_bar
+    list, so a bar edit never replaces a file you're halfway through editing by hand."""
+    f = STATE / "autonomy.json"
+    if not f.exists():
+        return {}
+    try:
+        raw = json.loads(f.read_text())
+    except (OSError, ValueError) as e:
+        raise ValueError(f"autonomy.json can't be read ({type(e).__name__}); fix it by hand first") from None
+    if not isinstance(raw, dict) or not isinstance(raw.get("written_bar", []), list):
+        raise ValueError("autonomy.json isn't an object with a written_bar list; fix it by hand first")
+    return raw
+
+
+def set_written_bar(m, repo=None, kinds=None, answers=None):
+    """Sets the written_bar entry with exactly this scope to min `m` (0.5 to 1.0), or removes it (m "off"). A scope with no entry gets a new
+    one, before the first entry that covers all of its scope so that one doesn't shadow it (asks.bar takes the first match). Hand-made
+    duplicates of the scope go with it, so none left behind takes over. ValueError on a bad input, or "off" with no entry of that scope.
+    Every other key and entry in autonomy.json stays as it was. Returns the entries."""
+    m, repo, kinds, answers = _bar_inputs(m, repo, kinds, answers)
+    entry = {k: v for k, v in (("repo", repo), ("kinds", kinds), ("answers", answers)) if v is not None}
+    scope = _bar_scope(entry)
+    with settings_lock():
+        raw = _settings_for_bar_edit()
+        bars = list(raw.get("written_bar", []))
+        same = [i for i, e in enumerate(bars) if _bar_valid(e) and _bar_scope(e) == scope]
+        if m == "off" and not same:
+            raise ValueError("no entry has that scope (give the same --repo, --kinds and --answers it was set with)")
+        if same:
+            gone = same if m == "off" else same[1:]  # off: every entry of the scope; a new min: the first takes it, its duplicates go
+            bars = [entry | {"min": m} if i == same[0] else e for i, e in enumerate(bars) if i not in gone]
+        else:
+            bars.insert(next((i for i, e in enumerate(bars) if _bar_valid(e) and _covers(_bar_scope(e), scope)), len(bars)), entry | {"min": m})
+        raw["written_bar"] = bars
+        save_settings(raw)
+    return bars
+
+
+def _bar_answers(recs=None):
+    """The Full send questions you answered yourself where the writer's own pick led and sent an agent: (repo, kind, its answer id, the
+    writer's confidence in it, whether you took it). `sure` on the record is that confidence; a record without it (the plain form, a pick
+    the filter dropped or an override reordered, or one asked before #682) says nothing about the writer. Nor does a question no bar
+    could ever answer for you: a NEVER_AUTO kind, or a pick whose instructions asks.risky_say flags."""
+    import asks  # noqa: PLC0415
+    out = []
+    for r in decisions.load() if recs is None else recs:
+        acts, conf = r.get("acts"), r.get("sure")
+        if (not isinstance(acts, list) or not acts or not isinstance(acts[0], dict) or acts[0].get("id") not in asks.ACTING
+                or isinstance(conf, bool) or not isinstance(conf, int | float) or not 0 <= conf <= 1
+                or r.get("answer") is None or r.get("answer_via") == "auto"
+                or decisions.slug(r.get("kind") or "") in asks.NEVER_AUTO or not isinstance(acts[0].get("say") or "", str)  # a hand edit
+                or asks.risky_say(acts[0].get("say"))):  # never given for you
+            continue
+        out.append((r.get("repo"), decisions.slug(r.get("kind") or ""), acts[0]["id"], float(conf), r.get("picked") == 0))
+    return out
+
+
+def bar_bands(answered):
+    """Per kind, how often you took the writer's recommendation, by its confidence (BAR_BANDS; the last band takes 1.0 too)."""
+    out: dict[str, list[dict[str, Any]]] = {}
+    for _repo, kind, _a, conf, took in answered:
+        bands = out.setdefault(kind, [{"lo": lo, "hi": hi, "n": 0, "took": 0} for lo, hi in BAR_BANDS])
+        b = next(b for b in bands if b["lo"] <= conf < b["hi"] or conf == b["hi"] == 1.0)
+        b["n"] += 1
+        b["took"] += took
+    return out
+
+
+def bar_evidence(m, answered):
+    """What a bar of `m` says about the answers it governs: of them, those with the writer's confidence between m and the default
+    (SURE), whichever is lower first, or from SURE up when they're equal, and how many of those took its recommendation."""
+    import asks  # noqa: PLC0415
+    lo, hi = (min(m, asks.SURE), max(m, asks.SURE)) if m != asks.SURE else (asks.SURE, 1.0)
+    hits = [took for _repo, _kind, _a, conf, took in answered if lo <= conf < hi or conf == hi == 1.0]
+    return {"lo": lo, "hi": hi, "n": len(hits), "took": sum(hits)}
+
+
+def written_bar_report(s=None, recs=None):
+    """Settings' Full send answers box: the entries asks.bar can reach, as it reads them, each with the evidence of the answers it's the
+    first match for; the default's, from the answers none matches; the kinds and repos to scope to; the agreement by band per kind; and how
+    many entries are ignored (malformed, or a later duplicate of a scope)."""
+    import asks  # noqa: PLC0415
+    s = settings() if s is None else s
+    recs = decisions.load() if recs is None else recs
+    listed = s["written_bar"] if isinstance(s["written_bar"], list) else []
+    live, answered = _live_bars(listed), _bar_answers(recs)
+    scopes = [_bar_scope(e) for e in live]
+    mine: list[list[Any]] = [[] for _ in live]
+    rest: list[Any] = []
+    for x in answered:
+        i = next((i for i, sc in enumerate(scopes) if _covers(sc, (x[0], frozenset((x[1],)), frozenset((x[2],))))), None)
+        (rest if i is None else mine[i]).append(x)
+    view = [{k: v for k, v in (("repo", sc[0]), ("kinds", sc[1] and sorted(sc[1])), ("answers", sc[2] and [a for a in asks.ACTING if a in sc[2]]))
+             if v is not None} | {"min": float(e["min"]), "evidence": bar_evidence(e["min"], mine[i])} for i, (e, sc) in enumerate(zip(live, scopes, strict=True))]
+    repos = {r.get("repo") for r in recs if r.get("acts") and isinstance(r.get("repo"), str)} | {sc[0] for sc in scopes if sc[0]}
+    return {"written_bar": view, "bar_default": asks.SURE, "bar_default_evidence": bar_evidence(asks.SURE, rest), "bar_kinds": bar_kinds(),
+            "bar_repos": sorted(repos), "bar_bands": bar_bands(answered), "bar_ignored": len(listed) - len(live)}
+
+
 def report(s=None):
     s = settings() if s is None else s
     cal = calibrate()
@@ -673,16 +890,19 @@ def report(s=None):
     return {"auto": s["auto"], "gate": s["gate"], "loop_limit": s["loop_limit"],
             "kinds": [{"kind": k, "eligible": k not in GATES, "opted": k in s["auto"] and k not in GATES,
                        **{f: cal.get(k, {}).get(f) for f in ("n", "right", "acc")}, "bands": cal.get(k, {}).get("bands")} for k in KINDS],
-            "candidates": candidates(cal, s), "recent": recent[::-1], "delivery": delivery}
+            "candidates": candidates(cal, s), "recent": recent[::-1], "delivery": delivery} | written_bar_report(s)
 
 
 def _parse_loop_limit(lim_opt):
     if lim_opt is None:
         return None
     try:
-        return max(0, int(lim_opt))
+        lim = int(lim_opt)
     except ValueError:
-        sys.exit("autonomy.py set --loop-limit: expected a non-negative integer")
+        lim = -1
+    if not 0 <= lim <= LOOP_MAX:
+        sys.exit(f"autonomy.py set --loop-limit: expected an integer from 0 to {LOOP_MAX}")
+    return lim
 
 
 def _cmd_set(opt):
@@ -699,11 +919,24 @@ def _cmd_set(opt):
             _validate_delivery(delivery_updates)
         except ValueError as e:
             sys.exit(f"autonomy.py set --delivery: {e}")
+    bar_opt = opt("--written-bar")
+    if bar_opt is not None and (stray := [f for f in opt("--given") or () if f not in SET_FLAGS] + list(opt("--pos") or ())):
+        sys.exit(f"autonomy.py set --written-bar: {' '.join(stray)}: not an option of set (scope it with --repo, --kinds, --answers)")
+    if bar_opt is None and any(opt(f) is not None for f in ("--repo", "--kinds", "--answers")):
+        sys.exit("autonomy.py set: --repo, --kinds and --answers scope a --written-bar")
+    if bar_opt is not None:
+        split = {f: [x.strip() for x in opt(f).split(",")] if isinstance(opt(f), str) else opt(f) for f in ("--kinds", "--answers")}
+        if bar_opt is True or any(v is True for v in (opt("--repo"), *split.values())):
+            sys.exit("autonomy.py set --written-bar <0.5-1.0|off> [--repo OWNER/REPO] [--kinds k1,k2] [--answers tell,fix,verify]")
+        try:
+            set_written_bar(bar_opt, opt("--repo"), split["--kinds"], split["--answers"])
+        except ValueError as e:
+            sys.exit(f"autonomy.py set --written-bar: {e}")
     if auto_updates or gate_val is not None or lim_val is not None:
         with settings_lock():
             raw, cur = _raw_settings(), settings()
-            s: dict[str, Any] = {"auto": list(cur["auto"]), "gate": cur["gate"]}
-            if "loop_limit" in raw:
+            s = {k: v for k, v in (raw | cur).items() if k != "loop_limit"}
+            if _valid_limit(raw.get("loop_limit")) is not None:  # keep only a valid explicit override
                 s["loop_limit"] = cur["loop_limit"]
             for kind, on in auto_updates:
                 s["auto"] = sorted(set(s["auto"]) | {kind}) if on == "on" else [k for k in s["auto"] if k != kind]
@@ -729,8 +962,12 @@ def main():
     pos: list[str] = []
     it = iter(a)
     for x in it:
-        if x in ("--kind", "--gate", "--key", "--loop-limit"):
+        if x == "--loop-limit":
+            flags[x] = next(it, "")
+        elif x in ("--kind", "--gate", "--key"):
             flags[x] = next(it, None)
+        elif x in ("--written-bar", "--repo", "--kinds", "--answers"):
+            flags[x] = next(it, True)  # True: given with no value, a usage error rather than "any"
         elif x in ("--auto", "--delivery"):  # repeatable two-arg flags
             flags.setdefault(x, []).append((next(it, None), next(it, None)))
         elif x.startswith("--"):
@@ -738,6 +975,7 @@ def main():
         else:
             pos.append(x)
     cmd, pos = (pos[0], pos[1:]) if pos else ("settings", [])
+    flags |= {"--given": [x for x in a if x.startswith("--")], "--pos": pos}  # set --written-bar refuses what it doesn't take
     opt, rest = flags.get, " ".join(pos)
     if cmd == "propose":
         print(json.dumps(propose(opt("--kind"), rest)))

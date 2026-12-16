@@ -612,21 +612,26 @@ body.fsrsz,body.fsrsz *{cursor:row-resize;-webkit-user-select:none;user-select:n
 .fsstrip .on{position:absolute;top:0;bottom:0;min-width:1px;background:var(--ds-element-active)}
 .fsstrip .tk{position:absolute;top:0;bottom:0;width:2px;background:var(--off-fg)}
 .fsstrip .br{position:absolute;top:0;bottom:0;min-width:2px;border:1px solid var(--ds-fg-muted);border-radius:var(--ds-radius-xs);box-sizing:border-box}
-.fsstripc{display:flex;justify-content:space-between;margin-top:2px;font:var(--ds-type-caption);color:var(--ds-fg-faint);font-variant-numeric:tabular-nums}
+.fsstripc{display:flex;justify-content:space-between;margin-top:2px;font:var(--ds-type-caption);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
 .fslanes{display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-3) var(--sp-4);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface);border:1px solid var(--ds-border-subtle)}
 .fslh{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2) var(--sp-3)} .fslh h4{margin:0;font:var(--ds-type-strong);color:var(--ds-fg-default);font-variant-numeric:tabular-nums}
 .fslh .muted{flex:1;font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
-.fslsc{overflow-x:auto} .fslin{min-width:600px}  /* narrow, the lanes scroll sideways inside their panel */
+.fslsc{overflow-x:auto} .fslin{min-width:600px}
+.fsx>.fsoffs,.fsx>.fsleg{margin-top:var(--sp-2)}
 .fsl{display:grid;grid-template-columns:112px minmax(0,1fr);align-items:center;min-height:32px;border-top:1px solid var(--ds-border-subtle)}
 .fsl>span{font:var(--ds-type-label);color:var(--ds-fg-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .fsl.ax{min-height:16px;border:0} .fslt{position:relative;height:32px} .fsl.ax .fslt{height:16px}
-.fsax{position:absolute;top:0;transform:translateX(-50%);font:var(--ds-type-caption);color:var(--ds-fg-faint);font-variant-numeric:tabular-nums;white-space:nowrap}
+.fsax{position:absolute;top:0;transform:translateX(-50%);font:var(--ds-type-caption);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
 .fsbar{position:absolute;top:8px;height:16px;min-width:2px;box-sizing:border-box;padding:0 var(--sp-1);border-radius:var(--ds-radius-xs);background:var(--ds-element-active);font:var(--ds-type-caption);line-height:16px;color:var(--ds-fg-default);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .fsbar.q{background:var(--ds-element-rest);color:var(--ds-fg-muted)}  /* held, fixing, or a wait */
 .fsbar.thin{top:13px;height:6px;padding:0}
 .fsbar.open{background:none;border:1px dashed var(--ds-fg-faint);color:var(--ds-fg-muted)}  /* an agent run with no finish logged */
 .fsbar.cut{background:none;border:1px dashed var(--ds-border-default);border-right:0;border-top-right-radius:0;border-bottom-right-radius:0}  /* history cut short at the kept-move cap */
 .fsbar.off{background:var(--off-bg);color:var(--off-fg)}
+.fsbar.pins{display:flex;align-items:center;gap:var(--sp-1);min-width:0;padding:0;overflow:visible;z-index:1} .fsbar.pins.end{justify-content:flex-end} .fsbar.pins.end::after{content:"";flex:none;width:var(--sp-1)}
+.fsbar.pins .fslabel{flex:1;min-width:0;container-type:inline-size;overflow:hidden;text-overflow:ellipsis}
+@container (max-width:48px){.fslabel>.fsname{display:none}}
+.fsfleet .fsbar.pins .fspin{margin:0;box-shadow:0 0 0 1px var(--ds-bg-surface);width:var(--sp-4);height:var(--sp-4)}
 .fsmk{position:absolute;top:8px;transform:translateX(-8px);display:flex;color:var(--ds-fg-muted)} .fsmk.needs{color:var(--ds-status-needs-solid)}
 .fsnowl{position:absolute;top:0;bottom:0;width:1px;background:var(--ds-fg-default)}
 .fspin{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;width:16px;height:16px;padding:0;border:0;border-radius:var(--ds-radius-full);background:var(--off-bg);color:var(--off-fg);font:var(--ds-type-label-sm);font-variant-numeric:tabular-nums}
@@ -650,10 +655,10 @@ body.fsrsz,body.fsrsz *{cursor:row-resize;-webkit-user-select:none;user-select:n
 .fsfl{display:grid;grid-template-columns:200px minmax(0,1fr) 160px;align-items:center;min-height:36px;border-top:1px solid var(--ds-border-subtle);cursor:pointer} .fsfl:hover{background:var(--ds-element-hover)}
 .fsfl.ax{min-height:16px;border:0;cursor:default;background:none} .fsfl.ax .fslt{height:16px}
 .fsfn{display:flex;align-items:center;gap:var(--sp-2);min-width:0;padding:var(--sp-1) var(--sp-2) var(--sp-1) 0;border:0;background:none;text-align:left;color:var(--ds-fg-default);border-radius:var(--ds-radius-xs)} .fsfn:focus-visible{outline:none;box-shadow:var(--ds-ring)}
-.fsfn>span{display:flex;flex-direction:column;min-width:0} .fsfn b{font:var(--ds-type-strong);white-space:nowrap;overflow:hidden;text-overflow:ellipsis} .fsfn small{font:var(--ds-type-caption);color:var(--ds-fg-faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fsfn>span{display:flex;flex-direction:column;min-width:0} .fsfn>.fsgl{flex-shrink:0} .fsfn b{font:var(--ds-type-strong);white-space:nowrap;overflow:hidden;text-overflow:ellipsis} .fsfn small{font:var(--ds-type-caption);color:var(--ds-fg-faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .fsfnow{padding-left:var(--sp-3);font:var(--ds-type-label);color:var(--ds-fg-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums} .fsfnow.ask{color:var(--ds-status-needs-fg)}
-.fsfl.ax .fsfnow{font:var(--ds-type-caption);color:var(--ds-fg-faint)}
-@media (max-width:760px){ .fsfleet{min-width:0} .fsfl{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"n w" "t t";padding-bottom:var(--sp-1)} .fsfl>.fsfn{grid-area:n} .fsfl>.fslt{grid-area:t} .fsfl>.fsfnow{grid-area:w} .fsfl.ax .fsfnow{display:none} }  /* narrow: each lane under its name, full width */
+.fsfl.ax .fsfnow{font:var(--ds-type-caption);color:var(--ds-fg-muted)}
+@media (max-width:760px){ .fslin{min-width:0} .fsl.ax .fsax:nth-child(even),.fsordinal{display:none} .fsfl{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"n w" "t t";padding-bottom:var(--sp-1)} .fsfl>.fsfn{grid-area:n} .fsfl>.fslt{grid-area:t} .fsfl>.fsfnow{grid-area:w} .fsfl.ax .fsfnow{display:none} }  /* narrow: each lane under its name, full width */
 .fse .fss .fspin{margin-right:var(--sp-1);vertical-align:-3px} .fsbar .fspin{width:14px;height:14px;margin:1px var(--sp-1) 0 -2px;vertical-align:top;cursor:default}
 .fspb[hidden]{display:none} .fspb{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:var(--sp-3);padding:0 var(--sp-4) var(--sp-4)}  /* a picked workspace's question, stats and filter scroll with its log: the panel is short */
 .fsfeed{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--sp-3)}
@@ -1032,7 +1037,8 @@ body.gl-hidden *,body.paused *{animation-play-state:paused !important}
 .dqp{width:min(640px,100%);max-height:76vh;display:flex;flex-direction:column;border-radius:var(--r-3);background:var(--sheet);box-shadow:var(--elev-3);outline:0;overflow:hidden}
 #dq.dqp:focus,#dq.dqp:focus-visible{outline:0;box-shadow:var(--elev-3)}  /* the dialog holds focus only when it's empty: the ring belongs to a row */
 .dqhd{display:flex;align-items:center;gap:var(--sp-2);padding:var(--sp-3) var(--sp-3) var(--sp-2) var(--sp-4)}
-.dqhd h2{margin:0;font:var(--ds-type-title-sm);letter-spacing:var(--ds-type-title-sm-track);color:var(--text)} .dqhd .dqm{flex-grow:1}
+.dqhd h2{margin:0;font:var(--ds-type-title-sm);letter-spacing:var(--ds-type-title-sm-track);color:var(--text)} .dqhd .dqm{flex-grow:1;white-space:normal;overflow:visible}
+.dqmp{white-space:nowrap}  /* "33 roll over" wraps whole, never "3…" */
 .dqm{font:var(--ds-type-label);color:var(--text3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
 .dqlist{overflow:auto;padding:0 var(--sp-1) var(--sp-2)}
 .dqgrp h3{display:flex;align-items:center;gap:var(--sp-2);margin:var(--sp-3) 0 var(--sp-1);padding:0 var(--sp-3);font:var(--ds-type-label);color:var(--text3)}
@@ -1048,11 +1054,21 @@ body.gl-hidden *,body.paused *{animation-play-state:paused !important}
 .dqb{display:flex;flex-direction:column;gap:var(--sp-2);padding-left:calc(12px + var(--sp-2))}
 .dqx{margin:0;max-height:10lh;overflow:auto;font:var(--ds-type-body-copy);color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere}
 pre.dqx{font:var(--ds-type-code);padding:var(--sp-2);border-radius:var(--r-1);background:var(--card)}
-.dqn{margin:0;font:var(--ds-type-caption);color:var(--text3)}
+.dqn{margin:0;font:var(--ds-type-caption);color:var(--text3);overflow-wrap:anywhere}
 .dqa{display:flex;flex-wrap:wrap;gap:var(--sp-1)}
-.dqa .btn{background:var(--fill-hover)} .dqa .btn:hover:not(:disabled){background:var(--fill-active)}
+.dqa .btn{max-width:100%;height:auto;min-height:var(--ds-layout-control-height-sm);background:var(--fill-hover)} .dqa .btn:hover:not(:disabled){background:var(--fill-active)}
 .dqa .btn.sug{font-weight:600}
+.dqa .btn>.dqk,.dqa .btn>svg{flex-shrink:0}  /* a long choice wraps inside its button: its number and ↵ stay visible */
+.dql{min-width:0;padding:var(--sp-0) 0;white-space:normal;overflow-wrap:anywhere;text-align:left}
+.dqa .btn.draft{background:var(--accent-subtle);color:var(--accent-fg);font-weight:600}
+.dqa .btn.draft:hover:not(:disabled){background:var(--accent-subtle)}
+.dqa .btn.draft .dqk{border-color:currentColor;color:inherit}
 .dqa .btn.danger{background:var(--red);color:var(--on-red)} .dqa .btn.danger:hover:not(:disabled){background:var(--red)}
+.dqmode{flex-shrink:0}
+.dqdraft{flex-shrink:0;max-width:34%;padding:0 var(--sp-2);height:20px;display:inline-flex;align-items:center;border-radius:var(--r-1);background:var(--fill-hover);color:var(--text2);font:var(--ds-type-caption);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dqrow.dqsel .dqh{height:auto;min-height:32px;padding:var(--sp-1) 0}
+.dqrow.dqsel .dqt{white-space:normal;overflow-wrap:anywhere}  /* the selected question in full: two that differ only at the end stay apart before ↵ */
+.dqroll{margin:var(--sp-2) var(--sp-2) var(--sp-1);padding:var(--sp-2) var(--sp-3);border-radius:var(--r-1);background:var(--fill);font:var(--ds-type-caption);color:var(--text3);font-variant-numeric:tabular-nums}
 .dqk{display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 var(--sp-1);border:1px solid var(--line);border-radius:var(--r-0);font:var(--ds-type-caption);color:var(--text3)}
 .dqa .btn.danger .dqk{border-color:currentColor;color:inherit}
 .dqarm{position:relative;display:flex;align-items:center;gap:var(--sp-1);padding-bottom:var(--sp-1);font:var(--ds-type-label);color:var(--red-ink);overflow:hidden}
@@ -2954,7 +2970,7 @@ function listSignals(p){
   const appr = mr.approvals || 0, need = Math.max(mr.approvals_required || 0, appr), [ci, tn, ic] = ciSay({}, mr);
   return h("div", {class:"lsig"},
     sig(ic, tn === "ok" ? "CI passed" : tn === "bad" ? "CI failed" : "CI " + ci, {ok:"--green", bad:"--red", run:"--blue"}[tn]),
-    sig("conflict", mr.conflicts ? "Conflicts" : "No conflicts", mr.conflicts ? "--orange" : null),
+    sig("conflict", mr.conflicts === null ? "Checking conflicts" : mr.conflicts ? "Conflicts" : "No conflicts", mr.conflicts ? "--orange" : null),
     sig("threads", mr.threads ? `${mr.threads} unresolved thread${mr.threads === 1 ? "" : "s"}` : "No open threads", mr.threads ? "--orange" : null),
     p.step === "milestone" ? sig("flag", "No milestone") : null,
     need ? sig("pips", [pips(appr, need), `${appr}/${need} approvals`], appr >= need ? "--green" : null) : null);
@@ -3265,12 +3281,16 @@ function fsGlyph(p){  // its state as glyph and colour together (§2.4): [icon, 
   if (p.state === "working" || p.agent.state === "working") return ["working", "working", "Working"];
   return p.state === "queued" ? ["queued", "queued", "Queued"] : ["waiting", "waiting", "Waiting"];
 }
+const fsChecking = p => p.step === "no_conflicts" && p.owner === "ci";
 function fsNow(p){  // what it's on: your answer on its way, its agent's question, Chief's, else Chief's latest move, else what the scan says
   if (p.answering || p.answerErr) return ansSay(p.answering || p.answerErr);
   if (asking(p)) return short(agentAsk(p) || p.why, 200);
   if (p.full_send_status) return short(p.full_send_status, 200);
   if (p.asked) return short(p.why, 200);
+  if (fsChecking(p)) return "Checking conflicts";
   const e = newest(arr(p.activity))[0];
+  const move = e?.kind === "stage" && FS_ST.exec(String(e.summary || ""));
+  if (move) return move[1] && move[1] !== move[4] ? `${fsStepName(move[1])} → ${fsStepName(move[4])}` : fsStepName(move[4]);
   return short(e ? e.summary || e.kind : sayOf(p), 200);
 }
 function fsGo(p, primary){  // a Full send row that needs you always reads Answer and opens its question over the view, Jump inside it; one that doesn't
@@ -3357,7 +3377,7 @@ function fsRow(p, primary){
       onclick: () => fsSelect(p.name), onkeydown: nav},
     h("span", {class: "fsgl s-" + g[1], role: "img", "aria-label": g[2], title: g[2]}, icon(g[0], 16, "")),
     h("div", {class: "fsws"}, h("b", {title: p.name}, p.name), fsWhere(p) ? h("span", {class: "muted"}, fsWhere(p)) : null),
-    h("span", {class: p.full_send_status ? "fsnow recovery" : "fsnow", title: now}, now),
+    h("span", {class: p.full_send_status || fsChecking(p) ? "fsnow recovery" : "fsnow", title: now}, now),
     h("div", {class: "fslc"}, n ? h("div", {class: "fsseg", "aria-hidden": "true", style: `--fsn:${n}`}, steps.map((_, k) => h("span", {class: k < cur ? "d" : k === cur ? "c s-" + g[1] : null}))) : null,
       (t => h("small", {title: t, class: off ? "off" : null}, t))(n && !done ? `${step} · ${cur + 1} of ${n}` : step)),
     h("span", {class: "fsage", title: since ? `In full send for ${since}` : null}, since),
@@ -3413,20 +3433,47 @@ const fsStart = e => e.kind === "dispatch" || e.kind === "attempt" && /^Started 
 const fsRep = e => { const s = String(e.summary || ""), i = s.indexOf(" · "); return i > 0 ? s.slice(0, i) : "" };  // "Waiting for test Mac · Position 1": one wait, its state after the dot
 const fsAsc = acts => acts.slice().reverse().sort((a, b) => num(a.ts) - num(b.ts));  // oldest first; the log is newest first, so a tie keeps the order it was written in
 const fsClock = t => new Date(t * 1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"});
+const fsPinAt = pct => `left:clamp(var(--sp-2),${pct}%,calc(100% - var(--sp-2)))`;  // keep both halves inside the lane at its ends
+const fsStageLabel = s => [s.at && h("span", {class: "fsordinal"}, s.at + " "), fsStepName(s.step)];
+const fsWaiting = s => FS_WAIT_OWN.has(s.own) || s.step === "no_conflicts" && s.own === "ci";
 const fsN = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
 const fsNorm = a => { const s = String(a || "").trim().toLowerCase(); return Object.hasOwn(HARNESS_ALIAS, s) ? HARNESS_ALIAS[s] : s };
 const fsWho = a => { const k = fsNorm(a); return Object.hasOwn(HARNESS, k) ? HARNESS[k] : String(a) };
+function fsRevisionOnly(e){  // a new revision in the same stage is not a move by Chief or the Mac queue
+  const m = e.kind === "stage" && FS_ST.exec(String(e.summary || ""));
+  return m && m[1] === m[4] && m[2] === m[5];
+}
 function fsSpans(acts, now){  // acts oldest first → stage spans (owner changes inside a step merged), agent runs, Chief's holds and the test Mac's waits
   const stages = [], runs = [], holds = [], waits = [];
-  let st = null;
+  let st = null, heldUntil = 0, lastTime = 0;
+  // Charge each interval once to the stage that owned it, even when a hold spans revisions.
+  const advance = t => {
+    if (st) st.idle += Math.max(0, (fsWaiting(st) ? t : Math.min(t, heldUntil)) - Math.max(lastTime, st.t0));
+    lastTime = t;
+  };
+  // A capped log can begin with a hold inside the step reconstructed from the first move.
+  const first = acts.find(e => e.kind === "stage" && FS_ST.test(e.summary));
+  const prior = first && FS_ST.exec(first.summary);
+  if (prior?.[1] && num(first.secs) > 0) {
+    const t0 = num(first.ts) - num(first.secs);
+    stages.push(st = {step: prior[1], at: "", t0, t1: now, open: true, own: prior[2], ot: t0, idle: 0});
+  }
   acts.forEach((e, i) => {
     const t = num(e.ts), m = e.kind === "stage" && FS_ST.exec(String(e.summary || ""));
+    advance(t);
     if (m) {
-      if (!st && m[1] && num(e.secs) > 0) stages.push(st = {step: m[1], at: "", t0: t - num(e.secs), t1: now, own: m[2], ot: t - num(e.secs), idle: 0});  // the step it was in before the first kept move
-      if (st && FS_IDLE.has(st.own)) st.idle += t - st.ot;
-      if (st && st.step === m[4]) { st.own = m[5]; st.ot = t; return }  // an owner change inside one step
+      const same = st && st.step === m[4];
+      const revision = same && st.sha && e.sha && (st.sha !== e.sha || st.target !== e.target);
+      const checkBoundary = same && st.step === "no_conflicts" && (revision || st.own === "ci" || m[5] === "ci");
+      if (same && !checkBoundary) {
+        if (!st.sha) { st.sha = e.sha; st.target = e.target }
+        if (e.sha) st.latest = e;  // preserve the entry revision for checks immediately before this span
+        if (st.own !== m[5]) { st.own = m[5]; st.ot = t }
+        return;
+      }
+      const from = same ? st.from : st?.step || m[1] || "";
       if (st) st.t1 = t;
-      stages.push(st = {step: m[4], from: st?.step || m[1] || "", at: m[3] || "", t0: t, t1: now, open: true, own: m[5], ot: t, idle: 0});
+      stages.push(st = {step: m[4], from, sha: e.sha, target: e.target, at: m[3] || "", t0: t, t1: now, open: true, own: m[5], ot: t, idle: 0});
       stages.forEach(s => { if (s !== st) s.open = false });
       return;
     }
@@ -3435,18 +3482,46 @@ function fsSpans(acts, now){  // acts oldest first → stage spans (owner change
       const end = later.find(x => x.kind === "agent_done" || fsStart(x) || e.step && x.kind === "stage" && (y => y && y[4] !== e.step)(FS_ST.exec(String(x.summary || ""))));
       runs.push({e, t0: t, t1: end ? num(end.ts) : now, done: end?.kind === "agent_done"});
     } else if (e.kind === "full_send" && fsRep(e)) {  // "Waiting on sibling · …": held until Chief's next move
-      const end = later.find(x => x.kind !== "verify"); holds.push({e, t0: t, t1: end ? num(end.ts) : now});
+      const end = later.find(x => x.kind !== "verify" && !fsRevisionOnly(x)), t1 = end ? num(end.ts) : now;
+      holds.push({e, t0: t, t1});
+      if (["Waiting on sibling", "Decision required", "CI outage"].includes(fsRep(e))) heldUntil = t1;
     } else if (e.kind === "verify" && fsRep(e)) {
-      const end = later[0]; waits.push({e, t0: t, t1: Math.min(end ? num(end.ts) : now, t + 600)});
+      const end = later.find(x => !fsRevisionOnly(x)), t1 = Math.min(end ? num(end.ts) : now, t + 600);
+      waits.push({e, t0: t, t1});
+      // Use the same bounded queue interval shown on the lane, excluding time already held by Chief.
+      if (fsRep(e) === "Waiting for test Mac") heldUntil = Math.max(heldUntil, t1);
     }
   });
+  advance(now);
   return {stages, runs, holds, waits};
+}
+// Keep the timeline intact, but pause the active step across an inconclusive check on the same revision.
+function fsTimed(stages){
+  const timed = [];
+  for (let i = 0; i < stages.length; i++) {
+    const s = stages[i], prev = timed.at(-1), next = stages[i + 1];
+    const latest = prev?.latest || prev;
+    const same = x => latest?.sha && x.sha === latest.sha && x.target === latest.target;
+    if (s.step === "no_conflicts" && s.own === "ci" && same(s)) {
+      if (!next) { timed.pop(); continue }  // still waiting, no completed sample
+      if (same(next) && next.step === prev.step) {
+        timed[timed.length - 1] = {...next, resumed: next, t0: prev.t0, idle: prev.idle + s.t1 - s.t0 + next.idle};
+        i++;
+        continue;
+      }
+    }
+    timed.push(s);
+  }
+  return timed;
 }
 function fsUsual(all, now){  // step → its median time across every workspace in full send, from 5 finished spans up (rule 2 stays quiet below that)
   const by = {};
-  for (const q of all) for (const s of fsSpans(fsAsc(arr(q.activity).filter(e => e && typeof e === "object")), now).stages)
-    if (!s.open) (by[s.step] ||= []).push(s.t1 - s.t0 - s.idle);
-  return Object.fromEntries(Object.entries(by).filter(([, v]) => v.length >= 5).map(([k, v]) => [k, v.sort((a, b) => a - b)[v.length >> 1]]));
+  for (const q of all) for (const s of fsTimed(fsSpans(fsAsc(arr(q.activity).filter(e => e && typeof e === "object")), now).stages))
+    if (!s.open && s.t1 - s.t0 > s.idle) (by[s.step] ||= []).push(s.t1 - s.t0 - s.idle);
+  return Object.fromEntries(Object.entries(by).filter(([, v]) => v.length >= 5).map(([k, v]) => {
+    v.sort((a, b) => a - b);
+    return [k, (v[(v.length - 1) >> 1] + v[v.length >> 1]) / 2];
+  }));
 }
 function fsOff(acts, sp, usual, steps = [], done = false){  // what's off, worst first: [{rank, lane, at, title, ev, act, es}]. Pure, so tests can replay a log. steps: its lifecycle, in order
   const out = [], name = fsStepName, before = (a, b) => (o => o.includes(a) && o.includes(b) && o.indexOf(a) < o.indexOf(b))(steps.includes(a) && steps.includes(b) ? steps : FS_CANON);
@@ -3457,22 +3532,30 @@ function fsOff(acts, sp, usual, steps = [], done = false){  // what's off, worst
       out.push({rank: 1, lane: "agents", at: r.t0, es: [r.e], act: "session", title: `Sent ${fsWho(r.e.agent)}, not ${fsWho(to)}`,
         ev: `${fsWho(from || "the last agent")} ran out of tokens; routed ${fsWho(to)}, launched ${fsWho(r.e.agent)}`});
   }
-  const backs = sp.stages.filter(s => s.from && s.step !== "ci_green" && before(s.step, s.from)), back = {};  // 2. back to an earlier step (every push re-enters CI: not that)
-  for (const s of backs) { const n = backs.filter(x => x.step === s.step && x.t0 <= s.t0 && s.t0 - x.t0 < 21600); if (n.length >= 2) back[s.step] = {s, n: n.length, first: n[0]} }  // from the second time inside 6h
-  for (const {s, n, first} of Object.values(back)) {
-    const sib = acts.filter(e => e.kind === "full_send" && /^Waiting on sibling/.test(String(e.summary || "")) && num(e.ts) <= s.t0 && first.t0 - num(e.ts) < 3600).pop();  // held for a sibling within the hour before it went round
+  const backs = [], back = {};  // 2. back to an earlier step (every push re-enters CI: not that)
+  for (const s of sp.stages) {
+    if (!s.from || s.step === "ci_green" || !before(s.step, s.from)) continue;
+    const recent = backs.filter(x => x.step === s.step && s.t0 - x.t0 < 21600);
+    // A base update can make GitHub recheck the same conflicting head. Older logs have no SHA.
+    if (s.step === "no_conflicts" && (s.own === "ci" || s.sha && recent.some(x => x.sha === s.sha && x.target === s.target))) continue;
+    backs.push(s);
+    if (recent.length) back[s.step] = [...recent, s];
+  }
+  for (const moves of Object.values(back)) {
+    const first = moves[0], s = moves[moves.length - 1];
+    const sib = acts.filter(e => e.kind === "full_send" && /^Waiting on sibling/.test(String(e.summary || "")) && num(e.ts) <= first.t0 && first.t0 - num(e.ts) < 3600).pop();
     const ref = sib && /[#!]\d+/.exec(String(sib.summary))?.[0];
-    out.push({rank: 2, lane: "stage", at: s.t0, span: s, es: acts.filter(e => e.kind === "stage" && num(e.ts) === s.t0), title: `Back to ${name(s.step)} ${n}× in 6h`,
-      ev: `Went back from ${name(s.from)} at ${backs.filter(x => x.step === s.step && x.t0 >= first.t0 && x.t0 <= s.t0).map(x => fsClock(x.t0)).join(" and ")}; each pass restarts CI and what follows` + (ref ? `. A hold for ${ref} came first` : "")});
+    out.push({rank: 2, lane: "stage", at: s.t0, span: s, es: acts.filter(e => e.kind === "stage" && num(e.ts) === s.t0), title: `Back to ${name(s.step)} ${moves.length}× in 6h`,
+      ev: "Went back from " + andJoin(moves.map(x => `${name(x.from)} at ${fsClock(x.t0)}`)) + (ref ? `. A hold for ${ref} came first` : "")});
   }
   const mergedAt = acts.reduce((m, e) => e.kind === "merge" && e.ok !== false ? Math.max(m, num(e.ts)) : m, 0);
-  for (const s of sp.stages) {  // 3. a step that took (or is still taking) far longer than it usually does
+  for (const s of fsTimed(sp.stages)) {  // 3. a step that took (or is still taking) far longer than it usually does
     const u = usual[s.step], d = s.t1 - s.t0 - s.idle;
-    const skipOpen = s.open && (done || FS_WAIT_OWN.has(s.own) || mergedAt >= s.t0);
+    const skipOpen = s.open && (done || fsWaiting(s) || mergedAt >= s.t0);
     if (!skipOpen && u && !FS_NOSLOW.has(s.step) && d >= 5 * u && d - u >= 3600)  // past 5× and an hour over: step times are long-tailed, and milder hits flagged most real logs
-      out.push({rank: 3, lane: s.step === "ci_green" ? "ci" : "stage", at: s.t1, span: s, es: [], act: s.step === "ci_green" ? "run" : null,
+      out.push({rank: 3, lane: s.step === "ci_green" ? "ci" : "stage", at: s.t1, span: s.resumed || s, es: [], act: s.step === "ci_green" ? "run" : null,
         title: `${name(s.step)} ${s.open ? "taking" : "took"} ${dur(d)}, usually ${dur(u)}`,
-        ev: `${s.open ? "Since " + fsClock(s.t0) : fsClock(s.t0) + " to " + fsClock(s.t1)}, ${(d / u).toFixed(1)}× the median across full send`});
+        ev: `${s.open ? "Since " + fsClock(s.t0) : fsClock(s.t0) + " to " + fsClock(s.t1)}${s.idle ? ", excluding " + dur(s.idle) + " waiting" : ""}, ${(d / u).toFixed(1)}× the median across full send`});
   }
   for (const g of fsFolds(acts)) if (g.length >= 3)  // 4. the same wait flipping state, 3 times or more in 5 minutes
     out.push({rank: 4, lane: g[0].kind === "verify" ? "ci" : "chief", at: num(g[0].ts), es: g, title: `${fsRep(g[0])} flipped ${g.length} times in ${dur(num(g[g.length - 1].ts) - num(g[0].ts))}`,
@@ -3509,16 +3592,16 @@ function fsSwim(p, acts, all){  // the strip, the lanes and the cards over a wor
   const box = (t0, t1, a = w0, b = w1) => `left:${pos(t0, a, b)}%;width:${pos(t1, a, b) - pos(t0, a, b)}%`;
   const seen = (s, a = w0) => s.t1 >= a && s.t0 <= w1;
   const goPin = n => { const c = document.getElementById("fsoff-" + n); if (c) { c.scrollIntoView({block: "nearest"}); c.focus({preventScroll: true}) } };
-  const pinEl = (o, cls) => h("button", {type: "button", class: "fspin" + (cls || ""), style: cls ? null : `left:${pos(o.at, w0, w1)}%`, "aria-label": `Off ${pin.get(o)}: ${o.title}`, title: o.title, onclick: () => goPin(pin.get(o))}, String(pin.get(o)));
+  const pinEl = (o, cls) => h("button", {type: "button", class: "fspin" + (cls || ""), style: cls ? null : fsPinAt(pos(o.at, w0, w1)), "aria-label": `Off ${pin.get(o)}: ${o.title}`, title: o.title, onclick: () => goPin(pin.get(o))}, String(pin.get(o)));
   const barred = new Set(), offOf = s => inWin.find(o => o.span === s || o.es.includes(s.e));
-  const bar = (s, label, cls, tip) => { const o = offOf(s), pinned = o && label && !barred.has(o) && barred.add(o);  // a labelled bar carries its own pin; a thin one gets it beside
+  const bar = (s, label, cls, tip) => { const o = offOf(s), pinned = o && label && pos(s.t1, w0, w1) - pos(s.t0, w0, w1) >= 10 && !barred.has(o) && barred.add(o);  // a thin bar clips its pin, so put it beside
     return h("span", {class: "fsbar" + (cls ? " " + cls : "") + (o ? " off" : ""), style: box(s.t0, s.t1), title: tip || label}, pinned ? pinEl(o, " in") : null, label) };
   const mark = (e, g, cls) => h("span", {class: "fsmk" + (cls ? " " + cls : ""), style: `left:${pos(num(e.ts), w0, w1)}%`, title: `${fsClock(num(e.ts))} · ${short(e.summary || e.kind, 200)}`}, icon(g, 16, ""));
   const tip = (e, t0, t1, more) => [short(e.summary || e.kind, 200), e.detail ? short(e.detail, 200) : "", [e.agent && fsWho(e.agent), e.model && modelLabel(e.model), e.effort].filter(Boolean).join(" · "),
     `${fsClock(t0)} to ${t1 >= now - 1 ? "now" : fsClock(t1)} · ${dur(t1 - t0)}` + (more || "")].filter(Boolean).join("\n");
   const inW = e => num(e.ts) >= w0 && num(e.ts) <= w1;
   const lanes = {
-    stage: sp.stages.filter(s => seen(s)).map(s => bar(s, `${s.at ? s.at + " " : ""}${fsStepName(s.step)}`, s.step === "no_conflicts" ? "q" : "", `${fsStepName(s.step)} · ${fsClock(s.t0)} to ${s.open ? "now" : fsClock(s.t1)} · ${dur(s.t1 - s.t0)}`)),
+    stage: sp.stages.filter(s => seen(s)).map(s => bar(s, fsStageLabel(s), s.step === "no_conflicts" ? "q" : "", `${fsStepName(s.step)} · ${fsClock(s.t0)} to ${s.open ? "now" : fsClock(s.t1)} · ${dur(s.t1 - s.t0)}`)),
     chief: [...sp.holds.filter(s => seen(s)).map(s => bar(s, `${fsRep(s.e)} · ${dur(s.t1 - s.t0)}`, "q", tip(s.e, s.t0, s.t1))),
       ...acts.filter(e => inW(e) && (e.kind === "decided" && !/ask the user/i.test(String(e.summary)) || e.kind === "full_send" && !fsRep(e))).map(e => mark(e, e.kind === "decided" ? "spark" : "bolt"))],
     agents: sp.runs.filter(s => seen(s)).map(s => bar(s, `${s.e.agent ? fsWho(s.e.agent) : short(s.e.summary, 40)} · ${dur(s.t1 - s.t0)}`, s.done ? "" : "open",
@@ -3528,7 +3611,7 @@ function fsSwim(p, acts, all){  // the strip, the lanes and the cards over a wor
     you: [...acts.filter(e => inW(e) && e.kind === "decided" && /ask the user/i.test(String(e.summary))).map(e => mark(e, "needs-fill", "needs")),
       asking(p) || p.asked ? h("span", {class: "fsmk needs", style: "left:100%", title: short(asking(p) ? agentAsk(p) || p.why : p.why, 200) || "Waiting on you"}, icon("needs-fill", 16, "")) : null]};
   const span = w1 - w0, step = [300, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400].find(s => span / s <= 6) || 86400, ticks = [];
-  for (let t = Math.ceil(w0 / step) * step; t < w1 - span * .06; t += step) ticks.push(t);
+  for (let t = Math.ceil(w0 / step) * step; t < w1 - span * .1; t += step) ticks.push(t);
   const lane = (k, label) => h("div", {class: "fsl", "data-lane": k}, h("span", {}, label), h("div", {class: "fslt"}, ...lanes[k],
     ...inWin.filter(o => o.lane === k && !barred.has(o)).map(o => pinEl(o)), h("i", {class: "fsnowl", style: "left:calc(100% - 1px)", "aria-hidden": "true"})));
   const runs = acts.filter(fsStart).length, wa = acts.filter(inW);
@@ -3577,6 +3660,8 @@ function fsNowText(p, sp, now, wait){  // the fleet row's Now: who's on it this 
   if (fsAsks(p)) return [wait != null ? (wait < 60 ? "Asked you just now" : `Asked you ${dur(wait)} ago`) : "Asked you", "ask"];
   if (p.state === "done") { const m = newest(arr(p.activity)).find(e => e.kind === "merge"); return [m ? `Merged ${fsClock(num(m.ts))}` : "Done", ""] }
   if (p.agent.state === "working") { const t = since(p.agent.run_since) ?? since(p.agent.since); return [`${fsWho(p.agent.type)}${t ? " · " + dur(Math.max(0, now - (t + hostSkewMs(p)) / 1000)) : ""}`, ""] }  // this working spell, on our clock
+  if (p.full_send_status) return [String(p.full_send_status).split(" · ")[0], ""];
+  if (fsChecking(p)) return ["Checking conflicts", ""];
   const st = sp.stages[sp.stages.length - 1];
   return [st ? `${fsStepName(st.step)} · ${dur(now - st.t0)}` : fsStepName(p.step), ""];
 }
@@ -3594,17 +3679,18 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
   const busyText = cap != null ? `${busy} of ${fsN(cap, "agent")} working` : `${fsN(busy, "agent")} working`;
   const busyEl = cap != null && busy > cap ? h("span", {class: "fsfover", id: "fs-fover", title: `${busy - cap} over the cap of ${cap}: a second host or a manual start runs past it`}, busyText) : busyText;  // over the cap: say so, don't just print 12 of 6
   const span = now - w0, step = [600, 1800, 3600, 7200, 10800, 21600].find(x => span / x <= 6) || 21600, ticks = [];
-  for (let t = Math.ceil(w0 / step) * step; t < now - span * .06; t += step) ticks.push(t);
+  for (let t = Math.ceil((w0 + span * .08) / step) * step; t < now - span * .08; t += step) ticks.push(t);
   const lane = r => {  // each off rides in the bar it happened in (its own span, else the stage it fell in), so a pin never lands on another bar's label
     const shown = r.sp.stages.filter(s => s.t1 >= w0), at = new Map(), loose = [];
     for (const o of r.offs) { const s = o.span && shown.includes(o.span) ? o.span : shown.find(x => o.at >= x.t0 && o.at <= x.t1); s ? at.set(s, [...(at.get(s) || []), o]) : loose.push(o) }
     const firstT0 = Math.min(num(r.acts[0]?.ts) || now, shown[0]?.t0 ?? now);
     const cut = r.acts.length >= FS_KEPT && firstT0 > w0 + 60 ? h("span", {class: "fsbar cut", style: box(w0, firstT0), title: `From the last ${FS_KEPT} moves`}) : null;
     const bars = shown.map(s => { const os = at.get(s) || [], w = pos(s.t1) - pos(s.t0);
-      return h("span", {class: "fsbar" + (FS_IDLE.has(s.own) || s.step === "no_conflicts" ? " q" : "") + (os.length ? " off" : ""), style: box(s.t0, s.t1),
+      const label = w >= 4 + 2 * os.length, pins = os.length ? (pos(s.t0) > 50 ? " pins end" : " pins") : "";
+      return h("span", {class: "fsbar" + (FS_IDLE.has(s.own) || s.step === "no_conflicts" ? " q" : "") + (os.length ? " off" : "") + pins, style: box(s.t0, s.t1),
         title: [`${fsStepName(s.step)} · ${fsClock(s.t0)} to ${s.open ? "now" : fsClock(s.t1)} · ${dur(s.t1 - s.t0)}`, ...os.map(o => `Off ${pin.get(o)}: ${o.title}`)].join("\n")},
-        ...os.map(o => h("span", {class: "fspin", "aria-hidden": "true"}, String(pin.get(o)))), w >= 4 + 2 * os.length ? `${s.at ? s.at + " " : ""}${fsStepName(s.step)}` : "") });  // too short to read: its title says it
-    return [cut, ...bars, ...loose.map(o => h("span", {class: "fspin", style: `left:${pos(o.at)}%`, title: `Off ${pin.get(o)}: ${o.title}`}, String(pin.get(o)))),
+        ...os.map(o => h("span", {class: "fspin", "aria-hidden": "true"}, String(pin.get(o)))), label ? h("span", {class: "fslabel"}, h("span", {class: "fsname"}, fsStageLabel(s))) : "") });  // too short to read: its title says it
+    return [cut, ...bars, ...loose.map(o => h("span", {class: "fspin", style: fsPinAt(pos(o.at)), title: `Off ${pin.get(o)}: ${o.title}`}, String(pin.get(o)))),
       h("i", {class: "fsnowl", style: "left:calc(100% - 1px)", "aria-hidden": "true"})] };
   const heads = ["Needs you", "Off", "Moving", "Done"];
   const list = rows.flatMap((r, i) => { const g = grp(r), [nowT, nowC] = fsNowText(r.p, r.sp, now, r.wait), [gl, gc, gn] = fsGlyph(r.p);
@@ -3637,7 +3723,7 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
 }
 function fsPanel(all){  // the selected workspace's log, or every workspace's lanes (fsFleet)
   const p = ui.fsSel && all.find(x => x.name === ui.fsSel);
-  if (!p) return fsLog("Chief's moves", "Chief's moves", [h("span", {class: "muted"}, "Every workspace in full send")], fsFleet(all));
+  if (!p) return fsLog("Chief's moves", "Chief's moves", searching() ? [h("span", {class: "muted"}, "Every workspace in full send")] : [], fsFleet(all));
   const acts = arr(p.activity).filter(e => e && typeof e === "object");
   const since = num(p.full_send_since) ? ago(Math.max(0, Date.now() / 1000 - num(p.full_send_since)) / 3600) : "";
   const meta = [fsWhere(p), since === "now" ? "in full send since just now" : since ? `in full send for ${since}` : "in full send"].filter(Boolean).join(" · ");
@@ -3688,16 +3774,17 @@ const QUIET = /\bunchanged\b|no action|SKIPPED again/i;  // automation runs that
 function mrTitle(p){ return String((p.mr && p.mr.title) || p.goal || p.name).replace(/^Draft:\s*/i, "") }
 function hm(ts){ const d = String(ts || ""), t = new Date(d.slice(0, 16).replace(" ", "T"));  // "YYYY-MM-DD HH:MM", local
   return t.toDateString() === new Date().toDateString() ? d.slice(11, 16) : t.toLocaleDateString([], {month:"short", day:"numeric"}) }
+const conflictState = (ml, mr) => Object.hasOwn(ml, "conflicts") ? ml.conflicts : mr.conflicts;  // null: GitHub is checking
 function stepNote(k, i, cur, p, ml){
   const mr = p.mr || {}, jobs = arr(ml.jobs), ok = jobs.filter(j => j.status === "success").length;
   const run = jobs.filter(j => ["running", "pending"].includes(j.status)).length, bad = jobs.filter(j => j.status === "failed").length;
-  const conflicts = ml.conflicts != null ? ml.conflicts : mr.conflicts, threads = ml.unresolved != null ? ml.unresolved : mr.threads;
+  const conflicts = conflictState(ml, mr), threads = ml.unresolved != null ? ml.unresolved : mr.threads;
   const appr = ml.approved_by ? ml.approved_by.length : mr.approvals || 0, need = Math.max(mr.approvals_required || 0, appr);
   if (k === "ci_green" && p.state !== "done" && ciSay(ml, mr)[1]) return ciShort(ml, mr);  // CI tells one story: rail, facts and hover
   if (p.state === "done" || i < cur) return [k === "milestone" && ml.milestone || "done", "ok"];
   switch (k) {
     case "ci_green": return ciSay(ml, mr).slice(0, 2);
-    case "no_conflicts": return conflicts ? ["has conflicts", "warn"] : ["clean", null];
+    case "no_conflicts": return conflicts === null ? ["checking", "run"] : conflicts ? ["has conflicts", "warn"] : ["clean", null];
     case "verified": { const v = mr.verify;  // greenlight.py verify's receipt, pinned to a commit
       if (!v) return ["not verified", null];
       if (v.phase === "pass") return ["verified", "ok"];
@@ -3777,7 +3864,8 @@ const andJoin = a => a.length > 1 ? a.slice(0, -1).join(", ") + " and " + a[a.le
 function factsLine(p, ml){  // the facts panel in one sentence
   const mr = p.mr || {}; if (!mr.iid) return "";
   const by = arr(ml.approved_by), [ci, tn] = ciSay(ml, mr), jobs = arr(ml.jobs).length;
-  const rest = [jobs ? ci + (tn === "ok" ? " jobs passed" : "") : "CI " + ci, (ml.conflicts != null ? ml.conflicts : mr.conflicts) ? "has conflicts" : "no conflicts",
+  const conflicts = conflictState(ml, mr);
+  const rest = [jobs ? ci + (tn === "ok" ? " jobs passed" : "") : "CI " + ci, conflicts === null ? "checking conflicts" : conflicts ? "has conflicts" : "no conflicts",
     ml.milestone ? `milestone ${ml.milestone} set` : "no milestone"].join(", ");
   return (by.length ? `Approved by ${andJoin(by)}. ` : "") + rest[0].toUpperCase() + rest.slice(1) + ".";
 }
@@ -3829,9 +3917,10 @@ function mrFacts(p, ml){
   const [ci, tn, ic] = ciSay(ml, mr), cis = h("span", {class:"fv", style: tn ? `color:${ink({ok:"--green", run:"--blue", bad:"--red"}[tn])}` : null},
     icon(ic, 14), (tn === "run" ? "running" : tn === "bad" ? "failed" : tn === "ok" ? "passed" : "") + (tn && arr(ml.jobs).length ? " · " : "") + (arr(ml.jobs).length || !tn ? ci : ""));
   const appr = ml.approved_by || [], need = Math.max(mr.approvals_required || 0, appr.length), un = ml.unresolved != null ? ml.unresolved : mr.threads || 0;
+  const conflicts = conflictState(ml, mr);
   const rows = [
     ["Pipeline", safeHttpUrl(ml.pipeline_url || mr.pipeline_url) ? h("a", {href: ml.pipeline_url || mr.pipeline_url}, cis) : cis],
-    ["Conflicts", (ml.conflicts != null ? ml.conflicts : mr.conflicts) ? h("span", {style:`color:${ink("--orange")}`}, "yes, with the target branch") : "none"],
+    ["Conflicts", conflicts === null ? "checking" : conflicts ? h("span", {style:`color:${ink("--orange")}`}, "yes, with the target branch") : "none"],
     ["Threads", h("span", {style: un ? `color:${ink("--orange")}` : null}, `${un} unresolved` + (mr.threads_total ? ` of ${mr.threads_total}` : ""))],
     ["Approvals", appr.length ? h("span", {}, h("span", {style: need ? `color:${ink(appr.length >= need ? "--green" : "--orange")}` : null}, need ? `${appr.length} of ${need}` + (appr.length < need ? ` · ${need - appr.length} needed` : "") : `${appr.length}`), ` · ${appr.join(", ")}`) : need ? `0 of ${need} · nobody yet` : "nobody yet"],
     ["Milestone", ml.milestone || "none"], ["Labels", arr(ml.labels).join(", ") || "none"],
@@ -4187,7 +4276,7 @@ const ASK_RETRY = 20000;  // ms before a failed question fetch tries again
 const CHAT_KEEP = 10 * 60000, CHAT_MAX = 12;  // ms a chat lasts after your last message, keystroke or its reply (a task you answered in words that runs longer doesn't come back as a reply); entries kept
 function sendAnswer(name, text, said, batch, shown, pick){  // said: in a chat, the agent's messages this one replies to; batch: every question of a picker at once; shown: what to call it (an option's label, not its key); pick: a menu option's key, not typed words
   const st = ui.ask[name];
-  if (!st || st.sending || text == null || !String(text).trim()) return;
+  if (!st || st.sending || text == null || !String(text).trim()) return false;
   st.sending = true; st.err = null; st.errAt = 0; st.failed = false; st.sentText = text; st.pick = !!pick; st.batch = batch || null; st.pend = said ? [...said, {who: "you", text}] : null;
   if (said && st.chat) st.chat.tried = true;  // even if it fails, the picker may be gone: the chat stays to try again
   const p = ui.answering === name && !ui.page && puckOf(name);  // the answer sheet (from a hex's card, a row or an agent card): its hex or row leaves with it
@@ -4195,6 +4284,7 @@ function sendAnswer(name, text, said, batch, shown, pick){  // said: in a chat, 
   post({cmd: "answer", name, text: batch ? JSON.stringify({answers: batch}) : text, ...(said && {chat: true}), ...(batch && {batch: true}), ...(pick && {pick: true})});  // pick: the host refuses it once the menu is gone
   if (p && !said) moveOn(name, batch ? nAns(batch.length) : `“${short(shown || text, 60)}”`);
   render();
+  return true;
 }
 /* After an answer goes, the sheet moves straight on to the next agent that needs you, and a line on top says where the answer
    is: sending, sent, or not delivered (Retry). The last one waiting stays to show "Sent" and closes as before. */
@@ -5807,7 +5897,7 @@ function hoverCard(p, tab = "overview"){
       tile("Approvals", h("span", {}, (need ? `${appr} of ${need}` : `${appr}`) + (by.length ? ` · ${by.join(", ")}` : "")), null,  // who approved, not how many pips
         mr.mergeable || need && appr >= need ? "--green" : need > appr ? "--orange" : null),
       tile("CI", ct, null, ci),
-      tile(mr.mergeable && !mr.conflicts ? "Merge" : "Conflicts", mr.conflicts ? "Has conflicts" : mr.mergeable ? "Mergeable" : "None", null, mr.conflicts ? "--orange" : mr.mergeable ? "--green" : null))];
+      tile(mr.mergeable && !mr.conflicts ? "Merge" : "Conflicts", mr.conflicts === null ? "Checking" : mr.conflicts ? "Has conflicts" : mr.mergeable ? "Mergeable" : "None", null, mr.conflicts ? "--orange" : mr.mergeable ? "--green" : null))];
   }
   const mv = currentMoves(p);  // open MRs' moves, pre-MR signoffs, and post-merge steps (dash.py moves)  // dash.py moves: the smart button replaces the next step
   const open = h("button", {class: "btn sm", onclick: () => { hideCard(); openPuck(p) }}, "Open workspace");
@@ -6440,7 +6530,7 @@ function act(p, fail, msg){
 }
 function acted(name, error, ok, quiet){  // ok: [title, detail] for the toast; quiet: the error already shows where they are
   const a = ui.acting[name]; if (!a) return;
-  if (error) { delete ui.acting[name]; delete ui.dq.done["m:" + name]; delete ui.dq.done["w:" + name]; if (!quiet) note(a.fail, String(error), true) }
+  if (error) { delete ui.acting[name]; delete ui.dq.done["m:" + name]; delete ui.dq.done["w:" + name]; dqUnanswer("m:" + name); dqUnanswer("w:" + name); if (!quiet) note(a.fail, String(error), true) }
   else { a.done = hostNow(); a.sig = puckOf(name, true)?.sig ?? a.sig; if (ok) note(ok[0], ok[1] || ""); rescanFor() }  // a move while it ran isn't its result
   render();
 }
@@ -6505,9 +6595,14 @@ const NOTE_MS = 5000;  // DESIGN.md §10.14: a toast with only its × lasts 5s, 
    (to the end, this session), Z snoozes (an hour, kept in localStorage), B goes down to the workspace's Basement, Esc closes.
    Irreversible picks (Merge, a Bash or destructive Chief call) arm first: a second press within 5s runs them. */
 const DQ_TIERS = [["ask", "Questions and approvals"], ["agent", "Agents waiting"], ["drift", "Steward paused"], ["land", "Ready to merge or sign off"], ["info", "For your information"]];
+const DQ_ROUND_TIERS = [["merge", "Blocks a merge"], ["agent", "Blocks an agent"], ["other", "Decisions"], ["info", "For your information"]];
+const DQ_MERGE_KINDS = new Set(["merge-held", "signoff", "audit-blocked", "review-verdict", "merge", "ready"]);
+const DQ_AGENT_KINDS = new Set(["agent-waiting", "agent-stuck", "agent-stalled", "trust-prompt", "trust"]);
+const DQ_ROUND_LIMIT = 10;
 const DQ_SNOOZE = 3600e3, DQ_ARM = 5000;
 const DQ_DESTRUCTIVE = /\b(rm|rmdir|dd|mkfs|shred|truncate|kill|pkill|killall|drop|delete|destroy|reset\s+--hard|clean\s+-\w*f|push|merge|rebase|--force)\b/i;
-ui.dq = {open: false, sel: null, idx: 0, skip: [], armed: null, reply: false, done: {}, drafts: {}, t: 0};
+ui.dq = {open: false, sel: null, idx: 0, skip: [], armed: null, reply: false, done: {}, drafts: {}, t: 0, round: null};
+ui.dqSeen = new Set();
 ui.decisions = null;  // mc.decisions: {pings: [{id, text, options, ts, ws, ping}], approvals: [{id, ts, calls: [{tool, what, kind, always}]}], busy}; null: an older app (the bell's asked only)
 function dqSnoozed(){ let m; try { m = JSON.parse(localGet("dqSnooze") || "{}") } catch { m = null } return m && typeof m === "object" ? m : {} }
 function dqSnoozeSigs(){ let m; try { m = JSON.parse(localGet("dqSnoozeSig") || "{}") } catch { m = null } return m && typeof m === "object" ? m : {} }
@@ -6537,10 +6632,10 @@ function dqPings(){
   return list.filter(q => q && q.delivery !== "board");
 }
 function dqPingItem(q){
-  const opts = arr(q.options).map(String), info = q.ping !== false && !opts.length, ws = arr(q.ws), send = t => ansPost({...q, ws}, t);
+  const opts = arr(q.options).map(String), info = q.ping !== false && !opts.length, ws = arr(q.ws), send = t => { dqSendStart(q.id); ansPost({...q, ws}, t) };
   const sug = q.suggest && typeof q.suggest === "object" && q.suggest.choice ? q.suggest : null;
   const noteText = sug ? (sug.count ? `Suggested: ${sug.choice} (${sug.agree}/${sug.count} before)` : `Suggested: ${sug.choice}`) : null;
-  return {key: "q:" + q.id, sig: q.id, tier: info ? "info" : "ask", glyph: info ? "info" : "needs-fill", tone: info ? null : "--orange",
+  return {key: "q:" + q.id, sig: q.id, tier: info ? "info" : "ask", kind: String(q.kind || "").toLowerCase(), wsAll: ws.map(String), asker: q, glyph: info ? "info" : "needs-fill", tone: info ? null : "--orange",
     title: dqLine(q.text), text: String(q.text || "").trim().split("\n").slice(1).join("\n").trim(), meta: ws.length ? ws.join(", ") : "Greenlight", ts: num(q.ts), ...dqWs(ws[0], q),
     note: noteText,
     actions: [...opts.map(o => ({label: o, suggested: !!(sug && sug.choice === o), run: () => send(o)})), ...(info ? [{label: "Dismiss", run: () => post({cmd: "answerPing", id: q.id, text: "-", dismiss: true})}] : [])],
@@ -6586,7 +6681,7 @@ function dqLandItem(p){
     else if (y.kind === "signoff") acts.push({label: y.run ? `${stepTitle(y.step || "step")} ${ref}` : `Sign off ${String(y.step || "step").replace(/_/g, " ")}`, run: () => act(p, `${stepTitle(y.step || "step")} didn't finish`, {cmd: "signoff", path: p.path})});
   }
   acts.push({label: "Open workspace", keep: true, run: () => { dqClose(); openPuck(p) }});
-  return {key: "m:" + p.name, sig: p.sig, tier: "land", glyph: "your-move", tone: "--yellow", title: mrTitle(p), text: p.why || p.action || sayOf(p) || "",
+  return {key: "m:" + p.name, sig: p.sig, tier: "land", mr: !!(p.mr && p.mr.iid), glyph: "your-move", tone: "--yellow", title: mrTitle(p), text: p.why || p.action || sayOf(p) || "",
     meta: [p.mr && p.mr.iid ? ref : null, p.name].filter(Boolean).join(" · "), ts: num(p.mr && p.mr.updated_ts), ws: p.name, path: p.path, actions: acts};
 }
 function dqAll(){  // every item, in queue order, before skips and snoozes
@@ -6600,8 +6695,60 @@ function dqAll(){  // every item, in queue order, before skips and snoozes
   const tier = Object.fromEntries(DQ_TIERS.map(([k], i) => [k, i]));
   return out.filter(it => ui.dq.done[it.key] !== it.sig).sort((a, b) => tier[a.tier] - tier[b.tier] || a.ts - b.ts);
 }
+function dqCostBand(it){  // Desk round ranking: blocks a merge or an agent first, then other decisions, then FYI
+  if (it.tier === "drift") return "merge";
+  if (it.tier === "land") return it.mr || it.actions.some(a => !a.keep) ? "merge" : "other";  // raised with no MR and nothing to land (a goal step): no merge waits on it
+  if (it.tier === "agent" || it.key.startsWith("a:")) return "agent";
+  if (it.tier === "info") return "info";
+  if (it.kind && DQ_MERGE_KINDS.has(it.kind)) return "merge";
+  if (it.kind && DQ_AGENT_KINDS.has(it.kind)) return "agent";
+  if (!ui.snap) return "other";
+  // every workspace it names, each on the asking host (a ping's), else its own: the costliest wait decides
+  const ps = it.wsAll ? it.wsAll.map(n => arr(ui.snap.pucks).find(x => x.name === n && askedHere(it.asker, x))).filter(Boolean)
+    : it.ws ? arr(ui.snap.pucks).filter(x => x.name === it.ws && (!it.path || x.path === it.path)).slice(0, 1) : [];
+  let band = "other";
+  for (const p of ps) {
+    const st = p.asked || p.answering ? p.was : p.state;  // a question lifts its workspace to "needs": the merge or sign-off it took the place of still waits behind it
+    if ((st === "raised" && (arr(p.moves).length || (p.mr && p.mr.iid))) || p.step === "merge" || p.steward_drift) return "merge";
+    if (p.agent && p.agent.state === "waiting") band = "agent";
+  }
+  return band;
+}
+function dqRanked(items){
+  const band = Object.fromEntries(DQ_ROUND_TIERS.map(([k], i) => [k, i]));
+  return [...items].sort((a, b) => band[dqCostBand(a)] - band[dqCostBand(b)] || a.ts - b.ts);
+}
+function dqDraftIndex(it){  // Chief's drafted answer: its suggested option, else its first option; none when that one is disabled
+  if (!it || !arr(it.actions).length) return -1;  // (an approval that needs a switch would otherwise draft its Deny)
+  const sug = it.actions.findIndex(a => a.suggested && !a.disabled);
+  return sug >= 0 ? sug : it.actions[0].disabled ? -1 : 0;
+}
+function dqLive(){  // every item not snoozed
+  const snz = dqSnoozed(), sigs = dqSnoozeSigs(), now = Date.now();
+  return dqAll().filter(it => !dqIsSnoozed(it, snz, sigs, now));
+}
+const dqBatch = (ranked, limit) => [...new Set(ranked.map(it => it.key))].slice(0, limit);  // keys once: same-named twins on two hosts share one
+function dqRoundView(){
+  const r = ui.dq.round;
+  if (!r) return {items: [], rollover: 0};
+  const ranked = dqRanked(dqLive());
+  if (r.batch === null && ranked.length && ui.snap && ui.decisions) {  // opened before anything was waiting (the page still loading): the first ones, once both the board and the app's list are in
+    r.batch = dqBatch(ranked, r.limit);
+    r.initialN = r.batch.length; r.startedAt = Date.now();  // its time runs from when it had something to answer
+  }
+  const batchSet = new Set(r.batch || []), seen = new Set();  // a twin of one shown rolls over
+  const inBatch = ranked.filter(it => batchSet.has(it.key) && !seen.has(it.key) && seen.add(it.key));
+  const rank = k => ui.dq.skip.indexOf(k);
+  // an answer still on its way keeps its row, saying so: the round isn't complete until it lands, and a failed one comes back to retry
+  const sending = Object.values(r.sent || {}).filter(it => batchSet.has(it.key) && !seen.has(it.key) && Object.hasOwn(ui.dqSending, it.sig))
+    .map(it => ({...it, sending: true, actions: [], reply: null, note: `Sending “${short(it.said, 60)}”…`}));
+  const items = [...inBatch.filter(it => rank(it.key) < 0), ...inBatch.filter(it => rank(it.key) >= 0).sort((a, b) => rank(a.key) - rank(b.key)), ...sending];
+  const rollover = ranked.length - inBatch.length;  // outside the batch, or a twin of one in it
+  return {items, rollover};
+}
 function dqItems(){
-  const snz = dqSnoozed(), sigs = dqSnoozeSigs(), now = Date.now(), all = dqAll().filter(it => !dqIsSnoozed(it, snz, sigs, now));
+  if (ui.dq.round) return dqRoundView().items;
+  const all = dqLive();
   const rank = k => ui.dq.skip.indexOf(k);
   return [...all.filter(it => rank(it.key) < 0), ...all.filter(it => rank(it.key) >= 0).sort((a, b) => rank(a.key) - rank(b.key))];  // skipped: last, in the order skipped
 }
@@ -6609,7 +6756,7 @@ function dqSnoozedCount(){
   const snz = dqSnoozed(), sigs = dqSnoozeSigs(), now = Date.now();
   return dqAll().filter(it => dqIsSnoozed(it, snz, sigs, now)).length;
 }
-const dqCount = () => dqItems().filter(it => it.tier !== "info").length;
+const dqCount = () => dqLive().filter(it => it.tier !== "info").length;
 function dqSel(){ return ui.dq.sel }
 function dqCur(items){  // the selected item: its key, else the one now at its place (the next, after one is resolved)
   if (!items.length) return null;
@@ -6618,11 +6765,91 @@ function dqCur(items){  // the selected item: its key, else the one now at its p
   ui.dq.idx = i; ui.dq.sel = items[i].key;
   return items[i];
 }
-function dqOpen(){ if (ui.dq.open) return; hideCard(); ui.dq = {...ui.dq, open: true, armed: null, reply: false, back: document.activeElement, backName: (document.activeElement.matches(NAV) || document.activeElement === document.body) && ringNow()}; ui.dq.sel = null; ui.dq.idx = 0; render(); dqFocus() }  // backName: the ring, by name (a control inside a row goes back by element)
+// answeredKeys holds key + "\n" + sig: a drift that changes again after its answer is a second decision
+function dqAnswered(it, said){ const r = ui.dq.round; if (!r) return; r.answeredKeys.add(it.key + "\n" + it.sig); if (it.key.startsWith("q:")) r.sent[it.key] = {...it, said: said ?? r.sent[it.key]?.said} }  // sent: a ping's row, shown as sending until it lands
+function dqUnanswer(key, r = ui.dq.round){ const last = r && [...r.answeredKeys].filter(k => k.startsWith(key + "\n")).pop(); if (last) r.answeredKeys.delete(last) }  // its latest action failed: an earlier one that went through stays
+/* a ping answered from the queue is on its way until Core.answer says where it went (mc.answerState): a round whose last answers
+   are still sending is logged once they land, and one that failed comes back to retry, counted as no answer (verify send-back) */
+const DQ_RETURN_MS = 10e3;  // a failed ping not listed again by then (closed meanwhile): its rounds log without it
+ui.dqSending = {};  // ping id -> its give-up timer
+ui.dqHeld = new Set();  // rounds closed or emptied while an answer of theirs was sending: logged once none is
+function dqSendStart(id){ clearTimeout(ui.dqSending[id]); ui.dqSending[id] = setTimeout(() => { dqDelivered(id, "stale"); render() }, ANS_HOLD) }  // no word at all (closed before the app took it): let it go, not counted as answered
+ui.dqReturning = {};  // a failed ping's id -> its grace timer, until mc.decisions lists it again (a round showing it isn't over before then)
+const dqRoundSending = r => [...r.answeredKeys].some(k => k.startsWith("q:") && Object.hasOwn(ui.dqSending, k.slice(2).split("\n")[0]))
+  || Object.keys(ui.dqReturning).some(id => r.shown.has("q:" + id));
+function dqFlushHeld(){ for (const r of ui.dqHeld) if (!dqRoundSending(r)) { ui.dqHeld.delete(r); if (r !== ui.dq.round) dqLogRound(r) } }  // the open one settles again on the next render
+function dqDelivered(id, state){
+  if (state === "sending") return;
+  const key = "q:" + id;
+  if (Object.hasOwn(ui.dqSending, id)) { clearTimeout(ui.dqSending[id]); delete ui.dqSending[id] }
+  if (ANS_BACK.includes(state)) {  // not delivered (failed), or its question closed there first (stale): no answer, in any round
+    for (const r of new Set([ui.dq.round, ...ui.dqHeld])) if (r && !r.logged) dqUnanswer(key, r);
+    if (state === "failed" && ui.dq.done[key] === id) delete ui.dq.done[key];  // it waits again (Core.answerBack): back in the queue, to retry
+    if (state === "failed" && !dqPings().some(q => q.id === id)) ui.dqReturning[id] = setTimeout(() => { delete ui.dqReturning[id]; dqFlushHeld(); render() }, DQ_RETURN_MS);
+  }
+  dqFlushHeld();
+}
+function dqReturned(){ for (const q of dqPings()) if (Object.hasOwn(ui.dqReturning, q.id)) { clearTimeout(ui.dqReturning[q.id]); delete ui.dqReturning[q.id] } dqFlushHeld() }
+function dqRoundSettle(){  // on every render: a populated round is logged once as it turns empty (answered here, resolved elsewhere, snoozed)
+  const r = ui.dq.round;
+  if (!r || !r.batch || !r.batch.length) return;  // still loading: nothing to log yet
+  const items = dqRoundView().items;
+  if (r.logged) {
+    if (!items.length) return;
+    Object.assign(r, {logged: false, settled: 0, answeredKeys: new Set(), shown: new Set(), sent: {}, startedAt: Date.now(), endedAt: 0, initialN: items.length});  // back after it was logged (a snooze restored or expired, a new drift): a new interval
+  }
+  if (items.some(it => !it.sending)) { if (r.endedAt) r.startedAt += Date.now() - r.endedAt; r.endedAt = 0 }  // one came back (a failed send): the round goes on, its wait not counted
+  else if (items.length) r.endedAt ||= Date.now();  // only sends left: its time stops here, not when they land
+  for (const it of items) r.shown.add(it.key);  // n: every decision it showed (and below, each one answered again after a change), so one that came back still counts
+  if (!items.length) dqFinishRound();
+}
+function dqFinishRound(){
+  const r = ui.dq.round;
+  if (!r || r.logged) return;
+  if (dqRoundSending(r)) { r.endedAt ||= Date.now(); ui.dqHeld.add(r); return }  // closed or emptied with an answer still sending: logged once it lands
+  dqLogRound(r);
+}
+function dqLogRound(r){
+  r.logged = true; if (r.slot) ui.dqLoggedSlots.add(r.slot);
+  // a slot's settled goes with its first log (Core.recordRound counts only that one): a held round can log after Start next's
+  const settled = r.slot && Object.hasOwn(ui.dqSlotSettled, r.slot) ? ui.dqSlotSettled[r.slot] : r.settled; if (r.slot) ui.dqSlotSettled[r.slot] = 0;
+  const secs = Math.max(0, Math.round(((r.endedAt || Date.now()) - r.startedAt) / 100) / 10);
+  const again = r.answeredKeys.size - new Set([...r.answeredKeys].map(k => k.split("\n")[0])).size;  // a drift answered, changed and answered again: two decisions
+  post({cmd: "roundDone", slot: r.slot, n: Math.max(r.initialN, r.shown.size + again, r.answeredKeys.size), settled, answered: r.answeredKeys.size, secs});
+}
+function dqOpen(){ if (ui.dq.open) return; hideCard(); ui.dq = {...ui.dq, open: true, round: null, armed: null, reply: false, back: document.activeElement, backName: (document.activeElement.matches(NAV) || document.activeElement === document.body) && ringNow()}; ui.dq.sel = null; ui.dq.idx = 0; render(); dqFocus() }  // backName: the ring, by name (a control inside a row goes back by element)
+ui.dqLoggedSlots = new Set();  // slots whose round this page already logged: reopened, their settled count isn't counted again
+ui.dqSlotSettled = {};  // slot -> the settled count its first log carries (0 once logged)
+function dqOpenRound(opts){
+  const o = opts && typeof opts === "object" ? opts : {};
+  const pending = ui.decisions && ui.decisions.round;
+  const slot = String((o.slot != null ? o.slot : pending && pending.slot) || "");
+  if (slot && ui.dq.open && ui.dq.round && ui.dq.round.slot === slot && !ui.dq.round.logged && !ui.dqHeld.has(ui.dq.round)) { dqFocus(); return }  // its banner, clicked while it's open (one emptied, its last answer sending, starts the next)
+  if (ui.dq.round) dqFinishRound();
+  const settled = slot && ui.dqLoggedSlots.has(slot) ? 0 : o.settled != null ? Math.max(0, num(o.settled)) : Math.max(0, num(pending && pending.settled));
+  const limit = Math.max(1, num(o.limit) || DQ_ROUND_LIMIT);
+  if (slot && !Object.hasOwn(ui.dqSlotSettled, slot)) ui.dqSlotSettled[slot] = settled;
+  const ranked = dqRanked(dqLive());
+  const batch = ranked.length && ui.snap && ui.decisions ? dqBatch(ranked, limit) : null;  // null: filled once something waits and the page has both lists
+  const wasOpen = ui.dq.open;
+  if (!wasOpen) hideCard();
+  ui.dq = {
+    ...ui.dq, open: true, sel: null, idx: 0, armed: null, reply: false,
+    ...(wasOpen ? {} : {back: document.activeElement, backName: (document.activeElement.matches(NAV) || document.activeElement === document.body) && ringNow()}),
+    round: {settled, slot, startedAt: Date.now(), limit, batch, initialN: batch ? batch.length : 0, answeredKeys: new Set(), shown: new Set(), sent: {}, logged: false},
+  };
+  render(); dqFocus();
+}
+function dqExitRound(){
+  dqFinishRound();
+  ui.dq.round = null; ui.dq.sel = null; ui.dq.idx = 0; ui.dq.armed = null; ui.dq.reply = false;
+  render(); if (ui.dq.open) dqFocus();
+}
 function dqClose(fromToggle){
   if (!ui.dq.open) return;
+  dqFinishRound();
   clearTimeout(ui.dq.armT); const back = ui.dq.back, backName = ui.dq.backName;
-  ui.dq = {...ui.dq, open: false, armed: null, reply: false, back: null, ...(fromToggle === true ? {} : {t: 0})}; render();
+  ui.dq = {...ui.dq, open: false, round: null, armed: null, reply: false, back: null, ...(fromToggle === true ? {} : {t: 0})}; render();
   if (backName) ringBack(backName, false);  // the ring, by name: a render may have rebuilt its hex (never scrolled, as before)
   else if (back && back.isConnected && back !== document.body) back.focus({preventScroll: true});
 }
@@ -6638,7 +6865,9 @@ function dqMove(d){
 }
 function dqResolve(it){  // gone from the queue until its source moves on (a new question, a new head, a new state); the next takes its place
   ui.dq.done[it.key] = it.sig; ui.dq.skip = ui.dq.skip.filter(k => k !== it.key);
+  dqAnswered(it);
   ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; clearTimeout(ui.dq.armT);
+  dqRoundSettle();
   render(); if (ui.dq.open) dqFocus();
 }
 function dqDisarm(){ clearTimeout(ui.dq.armT); if (ui.dq.armed) { ui.dq.armed = null; syncQueue(); dqFocus() } }
@@ -6649,29 +6878,41 @@ function dqPick(i){
   if (a.danger && !(armed && armed.key === it.key && armed.i === i)) {  // the first press only arms it
     clearTimeout(ui.dq.armT); ui.dq.armed = {key: it.key, i}; ui.dq.armT = setTimeout(dqDisarm, DQ_ARM); syncQueue(); dqFocus(); return;
   }
-  a.run(); if (!a.keep) dqResolve(it); else dqDisarm();
+  if (!a.keep || it.key.startsWith("a:")) dqAnswered(it, a.label);  // before run: a merge's act() renders, and an emptied round logs then (an approval stays until Chief's turn takes it, but it's answered)
+  if (a.run() === false) { dqUnanswer(it.key); dqDisarm(); return }  // refused (an agent's last answer is still sending): not answered, and it stays
+  if (!a.keep) dqResolve(it); else dqDisarm();
 }
-function dqSkip(){ const it = dqCur(dqItems()); if (!it) return; ui.dq.skip = [...ui.dq.skip.filter(k => k !== it.key), it.key]; ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; syncQueue(); dqFocus() }
-function dqSnoozeCur(){ const it = dqCur(dqItems()); if (!it) return; dqSnooze(it.key, it.sig); ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; render(); dqFocus() }
+function dqSkip(){ const it = dqCur(dqItems()); if (!it || it.sending) return; ui.dq.skip = [...ui.dq.skip.filter(k => k !== it.key), it.key]; ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; syncQueue(); dqFocus() }
+function dqSnoozeCur(){ const it = dqCur(dqItems()); if (!it || it.sending) return; dqSnooze(it.key, it.sig); ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; dqRoundSettle(); render(); dqFocus() }
 function dqBasement(){ const it = dqCur(dqItems()); if (!it || !it.path) return; dqClose()  // as the page's Basement button: its agent's session first
   const r = ui.snap?.pucks.find(p => p.path === it.path)?.resume; post({cmd: "basement", path: it.path, resume: r && typeof r === "object" ? r : {}}) }
 function dqReply(){ const it = dqCur(dqItems()); if (!it || !it.reply) return; ui.dq.reply = true; syncQueue(); const i = document.getElementById("dq-reply"); if (i) i.focus() }
-function dqSend(it, text){ if (!String(text).trim()) return; delete ui.dq.drafts[it.key]; it.reply(String(text).trim()); dqResolve(it) }
+function dqSend(it, text){ if (!String(text).trim()) return; delete ui.dq.drafts[it.key]; dqAnswered(it, String(text).trim());
+  if (it.reply(String(text).trim()) === false) { dqUnanswer(it.key); return }  // refused (its last answer is still sending): not answered, and it stays
+  dqResolve(it) }
 const KBD = k => h("kbd", {class: "dqk"}, k);
-function dqRow(it, on){
+function dqRow(it, on, inRound){
   const armed = on && ui.dq.armed && ui.dq.armed.key === it.key ? ui.dq.armed.i : -1;
+  const draftIdx = inRound ? dqDraftIndex(it) : -1, draftAct = draftIdx >= 0 ? it.actions[draftIdx] : null;
   const glyph = h("span", {class: "dqg", style: it.tone ? `color:${ink(it.tone)}` : null}, icon(it.glyph, 12, ""));
-  const head = h("div", {class: "dqh"}, glyph, h("span", {class: "dqt"}, it.title || "(no text)"), h("span", {class: "dqm"}, it.meta));
-  const attrs = {id: on ? "dq-active" : null, class: "dqrow" + (on ? " dqsel" : "") + (it.tone ? "" : " quiet"), role: "option", "aria-selected": String(on), tabindex: on ? "0" : "-1", "data-key": it.key,
+  const draftTag = draftAct && !on ? h("span", {class: "dqdraft", title: "Drafted answer (Enter to accept)"}, `↵ ${draftAct.label}`) : null;  // selected: its button and note say it
+  const head = h("div", {class: "dqh"}, glyph, h("span", {class: "dqt", title: on ? null : it.title || null}, it.title || "(no text)"), draftTag, h("span", {class: "dqm"}, it.meta));
+  const attrs = {id: on ? "dq-active" : null, class: "dqrow" + (on ? " dqsel" : "") + (it.tone && !it.sending ? "" : " quiet"), role: "option", "aria-busy": it.sending ? "true" : null, "aria-selected": String(on), tabindex: on ? "0" : "-1", "data-key": it.key,
     onclick: e => { if (on || e.target.closest("button,input,textarea")) return; ui.dq.sel = it.key; ui.dq.armed = null; ui.dq.reply = false; syncQueue(); dqFocus() }};
   if (!on) return h("div", attrs, head);
-  const acts = it.actions.slice(0, 9).map((a, i) => h("button", {type: "button", class: "btn sm" + (armed === i ? " danger" : a.suggested ? " sug" : ""), disabled: a.disabled || null, title: a.detail || null,
-    "aria-label": a.suggested ? `${a.label}, suggested` : null, "data-i": String(i), onclick: () => dqPick(i)}, KBD(String(i + 1)), a.suggested && armed !== i ? icon("sparkles", 12, "") : null, armed === i ? `Confirm ${a.label}` : a.label + (a.danger ? "…" : "")));
+  const shown = it.actions.map((a, i) => i).filter(i => i < 9 || (inRound && i === draftIdx));  // a drafted tenth choice gets its button (↵, no number key)
+  const acts = shown.map(i => {
+    const a = it.actions[i], isDraft = inRound && i === draftIdx;
+    return h("button", {type: "button", class: "btn sm" + (armed === i ? " danger" : isDraft ? " draft" : a.suggested ? " sug" : ""), disabled: a.disabled || null, title: a.detail || null,
+      "aria-label": a.suggested ? `${a.label}, suggested` : isDraft ? `${a.label}, drafted` : null, "data-i": String(i), "data-draft": isDraft ? "true" : null, onclick: () => dqPick(i)},
+      i < 9 ? KBD(String(i + 1)) : null, a.suggested && armed !== i ? icon("sparkles", 12, "") : null, h("span", {class: "dql"}, armed === i ? `Confirm ${a.label}` : a.label + (a.danger ? "…" : "")), isDraft && armed !== i ? KBD("↵") : null);
+  });
   const armedA = armed >= 0 && it.actions[armed];
+  const noteText = it.note || (inRound && draftAct ? `Draft: ${draftAct.label} · Enter to accept` : null);
   return h("div", attrs, head,
     h("div", {class: "dqb"},
       it.text && it.text !== it.title ? h(it.code ? "pre" : "p", {class: "dqx"}, it.text.length > 1600 ? it.text.slice(0, 1599) + "…" : it.text) : null,
-      it.note ? h("p", {class: "dqn"}, it.note) : null,
+      noteText ? h("p", {class: "dqn"}, noteText) : null,
       it.loading ? h("p", {class: "dqn"}, "Finding the answers…") : null,
       acts.length ? h("div", {class: "dqa", role: "group", "aria-label": "Choices"}, acts) : null,
       armedA ? h("div", {class: "dqarm", role: "status"}, icon("alert", 12, ""), h("span", {}, `Press Enter again to confirm ${armedA.label}`), h("i", {})) : null,
@@ -6679,23 +6920,50 @@ function dqRow(it, on){
         oninput: e => { ui.dq.drafts[it.key] = e.target.value }, onfocus: () => { ui.dq.reply = true }})) : null));
 }
 function queueEl(){
-  let items = dqItems(), cur = dqCur(items);
-  if (cur && cur.tier === "agent" && !cur.actions.length && !cur.loading) { items = dqItems(); cur = dqCur(items) }  // selected just now: its answers load (askState)
+  const r = ui.dq.round, inRound = !!r;
+  let rv = inRound ? dqRoundView() : null;
+  let items = inRound ? rv.items : dqItems(), cur = dqCur(items);
+  if (cur && cur.tier === "agent" && !cur.actions.length && !cur.loading) {
+    rv = inRound ? dqRoundView() : null;
+    items = inRound ? rv.items : dqItems();
+    cur = dqCur(items);
+  }  // selected just now: its answers load (askState)
+  const rollover = inRound ? rv.rollover : 0, sendN = items.filter(it => it.sending).length, dqN = items.length - sendN;
   const n = items.filter(it => it.tier !== "info").length, snzN = dqSnoozedCount();
   const skipped = it => ui.dq.skip.includes(it.key);  // skipped ones sit last, in their own group, so the list reads in j/k order
-  const groups = [...DQ_TIERS, ["skip", "Skipped"]].map(([k, label]) => [k, label, items.filter(it => k === "skip" ? skipped(it) : it.tier === k && !skipped(it))]).filter(g => g[2].length);
-  const body = items.length ? h("div", {class: "dqlist", role: "listbox", "aria-label": "Decisions", "aria-activedescendant": cur ? "dq-active" : null},
-    groups.map(([k, label, its]) => h("section", {class: "dqgrp", "data-tier": k}, h("h3", {}, label, h("span", {class: "dqc"}, String(its.length))), its.map(it => dqRow(it, it === cur)))))
-    : h("div", {class: "dqzero", role: "status"}, h("span", {style: `color:${ink("--green")};display:flex`}, icon("done-fill", 20, "")), h("b", {}, "Inbox zero"),
-      h("p", {}, snzN ? `Nothing needs you right now. ${snzN} snoozed item${snzN === 1 ? "" : "s"} will return in an hour.` : "Nothing needs you. Questions, approvals, drift pauses and merges land here as they come."),
-      snzN ? h("button", {type: "button", class: "btn sm", onclick: dqUnsnooze}, `Show ${snzN} snoozed`) : null);
+  const tiers = inRound ? DQ_ROUND_TIERS : DQ_TIERS;
+  const groups = [...tiers, ["skip", "Skipped"], ["sending", "Sending"]].map(([k, label]) => [k, label, items.filter(it => k === "sending" ? it.sending
+    : !it.sending && (k === "skip" ? skipped(it) : (inRound ? dqCostBand(it) : it.tier) === k && !skipped(it)))]).filter(g => g[2].length);  // drawn in j/k order: sending ones last
+  const metaParts = inRound
+    ? (items.length
+      ? [dqN ? `${dqN} ${dqN === 1 ? "decision" : "decisions"}` : null, sendN ? `${sendN} sending` : null, r.settled ? `${r.settled} settled without you` : null, rollover ? `${rollover} roll over` : null].filter(Boolean)
+      : [`${r.answeredKeys.size} answered`, r.settled ? `${r.settled} settled without you` : null, rollover ? `${rollover} rolled over` : null].filter(Boolean))
+    : [n ? `${n} waiting on you` : items.length ? "Only updates" : "All clear"];
+  const headMeta = metaParts.flatMap((t, i) => [i ? " · " : null, h("span", {class: "dqmp"}, t)]).filter(Boolean);
+  const zeroCopy = inRound
+    ? [r.answeredKeys.size ? `${r.answeredKeys.size} answered.` : "Nothing waiting.", r.settled ? `${r.settled} settled without you since the last round.` : null, rollover ? `${rollover} more ${rollover === 1 ? "item rolls" : "items roll"} over to the next round.` : null].filter(Boolean).join(" ")
+    : (snzN ? `Nothing needs you right now. ${snzN} snoozed item${snzN === 1 ? "" : "s"} will return in an hour.` : "Nothing needs you. Questions, approvals, drift pauses and merges land here as they come.");
+  const body = items.length ? h("div", {class: "dqlist", role: "listbox", "aria-label": inRound ? "Desk round" : "Decisions", "aria-activedescendant": cur ? "dq-active" : null},
+    groups.map(([k, label, its]) => h("section", {class: "dqgrp", "data-tier": k}, h("h3", {}, label, h("span", {class: "dqc"}, String(its.length))), its.map(it => dqRow(it, it === cur, inRound)))),
+    inRound && rollover ? h("div", {class: "dqroll", role: "status"}, `${rollover} more ${rollover === 1 ? "item rolls" : "items roll"} over to the next round.`,
+      !dqN ? [" ", h("button", {type: "button", class: "btn sm", onclick: () => { dqFinishRound(); dqOpenRound({settled: 0, slot: r.slot}) }}, `Start next ${Math.min(rollover, r.limit)}`)] : null) : null)  // only sends left: this round logs once they land
+    : h("div", {class: "dqzero", role: "status"}, h("span", {style: `color:${ink("--green")};display:flex`}, icon("done-fill", 20, "")), h("b", {}, inRound ? "Round complete" : "Inbox zero"),
+      h("p", {}, zeroCopy),
+      inRound && rollover ? h("button", {type: "button", class: "btn sm", onclick: () => dqOpenRound({settled: 0, slot: r.slot})}, `Start next ${Math.min(rollover, r.limit)}`) : null,
+      !inRound && snzN ? h("button", {type: "button", class: "btn sm", onclick: dqUnsnooze}, `Show ${snzN} snoozed`) : null);
+  // the footer says what Return and Esc do now: confirm and cancel an armed pick, else accept a draft only where there is one
+  const armedAct = cur && ui.dq.armed && ui.dq.armed.key === cur.key ? cur.actions[ui.dq.armed.i] : null;
+  const enterHint = armedAct ? h("span", {}, KBD("↵"), ` confirm ${short(armedAct.label, 40)}`) : inRound && cur && dqDraftIndex(cur) >= 0 ? h("span", {}, KBD("↵"), " accept draft") : null;
+  const modeBtn = inRound
+    ? h("button", {type: "button", class: "btn sm dqmode", onclick: dqExitRound}, "Show all")
+    : (items.length || (ui.decisions && ui.decisions.round) ? h("button", {type: "button", class: "btn sm dqmode", onclick: () => dqOpenRound()}, "Start round") : null);
   return h("div", {class: "dqbg", onclick: e => e.target === e.currentTarget && dqClose()},
-    h("div", {id: "dq", class: "dqp", role: "dialog", "aria-modal": "true", "aria-label": "Decision queue", tabindex: "-1"},
-      h("div", {class: "dqhd"}, h("h2", {}, "Decision queue"), h("span", {class: "dqm"}, n ? `${n} waiting on you` : items.length ? "Only updates" : "All clear"),
+    h("div", {id: "dq", class: "dqp", "data-mode": inRound ? "round" : "queue", role: "dialog", "aria-modal": "true", "aria-label": inRound ? "Desk round" : "Decision queue", tabindex: "-1"},
+      h("div", {class: "dqhd"}, h("h2", {}, inRound ? "Desk round" : "Decision queue"), h("span", {class: "dqm"}, headMeta), modeBtn,
         h("button", {type: "button", class: "btn ico", "aria-label": "Close", title: "Close  Esc", onclick: dqClose}, icon("close", 14))),
       body,
-      h("div", {class: "dqft"}, items.length ? [h("span", {}, KBD("J"), KBD("K"), " move"), h("span", {}, KBD("1–9"), " choose"), cur && cur.reply ? h("span", {}, KBD("R"), " reply") : null,
-        h("span", {}, KBD("S"), " skip"), h("span", {}, KBD("Z"), " snooze"), h("span", {}, KBD("B"), " Basement")] : null, h("span", {}, KBD("Esc"), " close"),
+      h("div", {class: "dqft"}, items.length ? [enterHint, h("span", {}, KBD("J"), KBD("K"), " move"), ...(cur && cur.sending ? [] : [h("span", {}, KBD("1–9"), " choose"), cur && cur.reply ? h("span", {}, KBD("R"), " reply") : null,
+        h("span", {}, KBD("S"), " skip"), h("span", {}, KBD("Z"), " snooze")]), cur && cur.path ? h("span", {}, KBD("B"), " Basement") : null] : null, h("span", {}, KBD("Esc"), armedAct ? " cancel" : " close"),
         h("span", {class: "dqfl"},
           snzN ? h("button", {type: "button", class: "lnk", title: "Show snoozed items again", onclick: dqUnsnooze}, `${snzN} snoozed`) : null,
           h("button", {type: "button", class: "lnk", onclick: () => { dqClose(); post({cmd: "inbox"}) }}, "All questions…")))));
@@ -6703,12 +6971,18 @@ function queueEl(){
 function syncQueue(){
   const old = document.querySelector("body > .dqbg");
   if (!ui.dq.open) { if (old) old.remove(); return }
+  dqRoundSettle();
   const ae = document.activeElement, typing = ae && ae.id === "dq-reply", sel = typing && [ae.selectionStart, ae.selectionEnd];
   const list = old && old.querySelector(".dqlist"), top = list ? list.scrollTop : 0;
   const fresh = queueEl();
   if (old) { fresh.querySelector(".dqp").style.animation = "none"; old.replaceWith(fresh) } else document.body.append(fresh);
   const nl = fresh.querySelector(".dqlist"); if (nl) nl.scrollTop = top;
   const s = fresh.querySelector(".dqsel"); if (s && s.scrollIntoView) s.scrollIntoView({block: "nearest"});
+  const selKey = s && s.dataset.key;
+  if (selKey && selKey.startsWith("q:")) {
+    const pid = selKey.slice(2);
+    if (!ui.dqSeen.has(pid)) { ui.dqSeen.add(pid); post({cmd: "pingOpen", id: pid, via: "queue"}) }
+  }
   if (typing) keysHere(() => { const i = document.getElementById("dq-reply"); if (i) { i.focus(); try { i.setSelectionRange(sel[0], sel[1]) } catch {} } });
   else if (old && old.contains(ae)) keysHere(dqFocus);  // with the keys in the composer, never now: focus() takes them back natively
 }
@@ -6725,7 +6999,12 @@ function dqKeys(e){
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
   const keys = {Escape: () => ui.dq.armed ? dqDisarm() : dqClose(), j: () => dqMove(1), ArrowDown: () => dqMove(1), k: () => dqMove(-1), ArrowUp: () => dqMove(-1),
-    Enter: () => { if (t && t.tagName === "BUTTON" && t.closest("#dq")) return t.click(); dqPick(ui.dq.armed && it && ui.dq.armed.key === it.key ? ui.dq.armed.i : 0) },
+    Enter: () => {
+      if (t && t.tagName === "BUTTON" && t.closest("#dq")) return t.click();
+      const armedI = ui.dq.armed && it && ui.dq.armed.key === it.key ? ui.dq.armed.i : -1;
+      const pickI = armedI >= 0 ? armedI : (ui.dq.round ? dqDraftIndex(it) : 0);
+      if (pickI >= 0) dqPick(pickI);
+    },
     r: dqReply, s: dqSkip, z: dqSnoozeCur, b: dqBasement};
   if (/^[1-9]$/.test(k)) keys[k] = () => dqPick(Number(k) - 1);
   if (keys[k]) { e.preventDefault(); e.stopImmediatePropagation(); keys[k]() }
@@ -7020,8 +7299,9 @@ window.mc = {
     render();
   },
   chat(open, n){ ui.chat = {open, n}; render() },
-  decisions(d){ ui.decisions = d && typeof d === "object" ? {pings: arr(d.pings), approvals: arr(d.approvals), busy: !!d.busy, claude: d.claude !== false} : null; render() },  // the queue's app-side gates
+  decisions(d){ ui.decisions = d && typeof d === "object" ? {pings: arr(d.pings), approvals: arr(d.approvals), busy: !!d.busy, claude: d.claude !== false, round: d.round && typeof d.round === "object" ? d.round : null} : null; dqReturned(); render() },  // the queue's app-side gates
   queue(force){ dqToggle(!!force) },  // ⌘⇧U from the menu
+  round(opts){ dqOpenRound(opts) },  // Desk round: ranked by cost of waiting, drafted answers, capped at 10
   mode(m){
     ui.only = m.only || null; ui.away = m.away || [];
     const b = document.body.classList;
@@ -7114,7 +7394,7 @@ window.mc = {
   },
   steward(r){
     if (!r || !r.name) return;
-    if (r.error) { delete ui.dq.done["d:" + r.name]; note("Steward update failed", r.error, true); render(); return }
+    if (r.error) { delete ui.dq.done["d:" + r.name]; dqUnanswer("d:" + r.name); note("Steward update failed", r.error, true); render(); return }
     if (ui.raw && Array.isArray(ui.raw.pucks)) {
       const p = ui.raw.pucks.find(x => x.name === r.name);
       if (p) {
@@ -7163,6 +7443,8 @@ window.mc = {
   update(snap){ receiveBoard(snap) },
   answerState(r){  // Core.answer: an answer's sending/sent/done (no agent work)/failed/stale, for each workspace it's about
     if (!r || typeof r !== "object" || typeof r.id !== "string") return;
+    if (r.state === "failed") delete ui.dq.done["q:" + r.id];  // it waits again: back in the Decision Queue, not only after a reload
+    dqDelivered(r.id, String(r.state));  // the queue's row and round count, workspaces or none
     for (const n of arr(r.ws).map(String)) {
       const a = ui.ansd[n], keep = a && a.id === r.id && a.state === "working" && ["sent", "done"].includes(r.state);  // never back from what a frame showed
       ui.ansd[n] = {...(a && a.id === r.id ? a : {at: Date.now(), was: ui.rawPuckMap?.get(n)?.agent?.state}), id: r.id, q: String(r.q || ""), text: String(r.text || ""), options: arr(r.options).map(String),
@@ -7201,7 +7483,7 @@ window.mc = {
     const fp = ui.view === "fullsend" && !ui.page && !ui.answering && ui.fsLogOpen && ui.fsSel === r.name && puckOf(r.name);  // Full send's open log, no page or sheet over it
     const shownInline = ui.answering === r.name || ui.page?.name === r.name || (!!nt && !!ui.answering)  // moved on: the sheet's top line says it
       || (!!fp && asking(fp));  // the log draws its answer box, with the error in it, as fsPanel does
-    if (r.error) { delete ui.dq.done["w:" + r.name]; if (!ui.acting[r.name] && !shownInline) note("The answer didn't send", String(r.error), true) }
+    if (r.error) { delete ui.dq.done["w:" + r.name]; dqUnanswer("w:" + r.name); if (!ui.acting[r.name] && !shownInline) note("The answer didn't send", String(r.error), true) }
     acted(r.name, r.error, null, shownInline);  // the sheet or page shows its own error
     if (r.error) { st.err = r.error; st.failed = !!st.pend && !!st.resp && st.resp.kind === "menu" }  // failed: a chat message over a picker, which may be gone now
     else if (st.pend) {  // a chat: the thread grows, and the sheet stays open for the agent's reply
@@ -7266,7 +7548,13 @@ document.addEventListener("keydown", e => {
   else if (e.key === "Escape" && navName(document.activeElement)) document.activeElement.blur();  // j/k's ring goes
   else if (e.key === "/" && !ui.page && !ui.stats && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { const i = document.getElementById("q"); if (i) { e.preventDefault(); i.focus() } }
 });
-let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => { renderMain(); footer() }, 60) });
+let rt; addEventListener("resize", () => {
+  clearTimeout(rt); rt = setTimeout(() => {
+    if (document.querySelector("main.fsmode")) fsGripAria();  // Full send reflows in CSS. Replacing a pressed button loses its click.
+    else renderMain();
+    footer();
+  }, 60);
+});
 setInterval(() => { if (!document.hidden && !document.body.classList.contains("paused")) footer() }, 5000);
 armConn(); render(); renderDock(); renderPark();  // armed first: the Waiting clock starts at 0:00, not at the epoch
 post({cmd: "ready"});

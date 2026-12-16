@@ -56,7 +56,7 @@ HASH = re.compile(r"[0-9a-f]{10}")
 KEYS = {"kind", "comp", "v", "run", "tool", "sub", "sub_h", "err", "msg_class", "op", "name", "gate", "verdict", "provider",
         "harness", "model", "status", "engine", "did", "reason", "cmd", "page", "to", "forge", "ade", "step", "owner",
         "state", "on", "verb", "host_kind", "macos", "phase", "ping_kind", "role", "check", "outcome", "draw", "by", "card",
-        "source", "tier", "runner", "guard", "result", "why", "last", "last2", "last3", "turn_kind", "changed", "delivery"}
+        "source", "tier", "runner", "guard", "result", "why", "via", "last", "last2", "last3", "turn_kind", "changed", "delivery"}
 # Built-in lifecycle / orchestrator step tokens allowed verbatim under `step`; custom stage names go hashed in `step_h`.
 STEPS = frozenset({"mr_open", "ci_green", "no_conflicts", "verified", "review_bot", "milestone", "ready", "threads",
                    "approved", "merge", "plan", "parked", "automation", "goal", "freeform", "review", "done", "error",
@@ -758,6 +758,77 @@ def app_health(events):
     return {"sample": sample, "hang": hang}
 
 
+def _round_summary(rounds):
+    """Roll up `round {n, settled, answered, secs}` events into counts, per-day distribution, totals and duration."""
+    def real(x):  # a finite number, not a bool; an int is always finite (math.isfinite raises OverflowError on a huge one)
+        return isinstance(x, (int, float)) and not isinstance(x, bool) and (isinstance(x, int) or math.isfinite(x))
+
+    by_day: dict[str, int] = {}
+    for e in rounds:
+        if real(ts := e.get("ts")):
+            with contextlib.suppress(OverflowError, OSError, ValueError):
+                day = time.strftime("%Y-%m-%d", time.gmtime(ts))
+                by_day[day] = by_day.get(day, 0) + 1
+    daily = list(by_day.values())
+    secs = [e["secs"] for e in rounds if real(e.get("secs")) and e["secs"] >= 0]
+
+    def total(k):
+        return sum(e[k] for e in rounds if isinstance(e.get(k), int) and not isinstance(e.get(k), bool) and e[k] >= 0)
+
+    return {
+        "n": len(rounds),
+        "per_day": {"days": len(daily), "median": pct(daily, .5), "p90": pct(daily, .9)} if daily else {"days": 0},
+        "decisions": total("n"),
+        "settled": total("settled"),
+        "answered": total("answered"),
+        **({"median_secs": pct(secs, .5), "p90_secs": pct(secs, .9)} if secs else {}),
+    }
+
+
+def attention(events):
+    """The app's `notify`, `ping_open`, and `round` trail: banners shown per UTC day (median, p90), suppressed by reason,
+    shown by ping_kind, first-open latency (median/p90 `age_s`, broken down by `via`), and Desk rounds per day."""
+    notifies = [e for e in events if e.get("kind") == "notify"]
+    shown = [e for e in notifies if e.get("shown") is True]
+    suppressed = [e for e in notifies if e.get("shown") is False]
+    opens = [e for e in events if e.get("kind") == "ping_open"]
+    rounds = [e for e in events if e.get("kind") == "round"]
+
+    def tally(xs, k, default=None):
+        out: dict[str, int] = {}
+        for e in xs:
+            v = e.get(k)
+            if isinstance(v, str) and token(v):
+                out[v] = out.get(v, 0) + 1
+            elif default is not None:
+                out[default] = out.get(default, 0) + 1
+        return dict(sorted(out.items(), key=lambda kv: (-kv[1], kv[0])))
+
+    by_day: dict[str, int] = {}
+    for e in notifies:
+        ts = e.get("ts")
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts):
+            with contextlib.suppress(OverflowError, OSError, ValueError):
+                day = time.strftime("%Y-%m-%d", time.gmtime(ts))
+                by_day[day] = by_day.get(day, 0) + (1 if e.get("shown") is True else 0)
+    daily = list(by_day.values())
+    ages = [e["age_s"] for e in opens
+            if isinstance(e.get("age_s"), (int, float)) and not isinstance(e.get("age_s"), bool)
+            and math.isfinite(e["age_s"]) and e["age_s"] >= 0]
+    return {
+        "shown": len(shown),
+        "shown_per_day": {"days": len(daily), "median": pct(daily, .5), "p90": pct(daily, .9)} if daily else {"days": 0},
+        "suppressed": tally(suppressed, "why", default="other"),
+        "by_kind": tally(shown, "ping_kind", default="other"),
+        "open": {
+            "n": len(opens),
+            "via": tally(opens, "via", default="other"),
+            **({"median_age_s": pct(ages, .5), "p90_age_s": pct(ages, .9)} if ages else {}),
+        },
+        "rounds": _round_summary(rounds),
+    }
+
+
 def ade_name():
     """The workspace backend in use (ade.py), or "invalid" when GREENLIGHT_ADE names none."""
     try:
@@ -788,6 +859,7 @@ def summary(after, events=None):
         "usage": usage(events),
         "stage": stage(events),
         "app": app_health(events),
+        "attention": attention(events),
         "automations": automations(),
         "crashes": crashes(after),
     }

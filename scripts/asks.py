@@ -33,9 +33,14 @@ TICK_KINDS = ("agent-stuck",)  # kinds whose own answers the tick reads; any oth
 NEVER_AUTO = ("signoff", "merge-held", "goal", "asked")  # asked: you opened its answer window for it
 OVERRIDE_RE = re.compile(r"\b(?:anyway|despite|bypass|override|skip|discard|accept|delete)\b", re.I)
 PAST_GATE_RE = re.compile(r"\b(?:anyway|despite|bypass|override|skip|past)\b", re.I)  # with a push: the audit refuses it whoever asks
-RISKY_SAY_RE = re.compile(r"reset --hard|checkout -- |clean -[a-z]*f|--no-verify|\bgh pr merge|glab mr merge", re.I)
-OWN = ("tell", "fix", "verify", "accept", "fresh", "park")  # run_answers carries these out
-AGENT_ACTS = ("tell", "fix", "verify", "fresh")  # answers that start an agent
+RISKY_SAY_RE = re.compile(r"reset --hard|checkout -- |clean -[a-z]*f[a-z]*|--no-verify|\bgh pr merge|glab mr merge", re.I)
+FORBID_RE = re.compile(r"(?<![\w-])(?:no|never|don't|don’t|do not|must not|should not|avoid)(?![\w-])", re.I)  # right before a risky mention: it forbids it (not "without": "fails without --no-verify")
+GAP_WORDS = frozenset(("use", "using", "run", "running", "pass", "passing", "add", "adding", "call", "try", "with", "any", "ever", "a", "an", "the", "to",
+                       "or", "nor", "git", "gh", "glab"))  # what may stand between the two
+CLAUSE_RE = re.compile(r"\n|[.!?;:,]+(?:\s|$)|\s(?:and|then|but)\s", re.I)  # "Don't push, then reset --hard": the second clause runs it
+ACTING = ("tell", "fix", "verify")  # answers that send an agent; a written_bar may lower the bar for these alone
+BAR_KEYS = frozenset(("repo", "kinds", "answers", "min"))  # a written_bar entry's keys
+OWN = (*ACTING, "accept", "fresh", "park")  # run_answers carries these out
 AGAIN_SECS = 180  # an answer's agent that isn't working this long after it was sent has finished
 LEAVE = {"id": "leave", "label": "Leave it", "does": "Nothing happens until you or an agent changes something."}
 LOOP_FAILED_N = 5
@@ -154,9 +159,9 @@ def _parse(out, acts):
         return None
     if not isinstance(d, dict) or not isinstance(d.get("question"), str) or not d["question"].strip() or not isinstance(d.get("answers"), list):
         return None
-    menu, seen = {a["id"]: a for a in acts}, set()
+    menu, seen, first = {a["id"]: a for a in acts}, set(), False
     picked: list[dict] = []
-    for a in d["answers"]:
+    for i, a in enumerate(d["answers"]):
         base = menu.get(a.get("id")) if isinstance(a, dict) else None
         if base is None:
             continue
@@ -168,6 +173,7 @@ def _parse(out, acts):
         if not label or label.lower() in seen or tell and not say or not tell and any(p["id"] == base["id"] for p in picked):
             continue
         seen.add(label.lower())
+        first = first if picked else i == 0  # the writer's own first choice survived: its confidence and because are about it
         picked.append({"id": base["id"], "label": label, "does": _line(a.get("does") or base.get("does"), 240),
                        **({"say": say} if tell else {}), **{k: True for k in ("pushes", "loses_work") if a.get(k) is True}})
     if not picked:
@@ -177,7 +183,7 @@ def _parse(out, acts):
         out_ = [*out_[:3], dict(LEAVE)]
     return {"question": _line(d["question"], 400), **{k: _line(d.get(k), 700) for k in ("about", "now", "why_you", "checked", "agent", "because")},
             "tried": [_line(x, 400) for x in d["tried"][:5] if isinstance(x, str) and x.strip()] if isinstance(d.get("tried"), list) else [],
-            "answers": out_, "confidence": float(conf) if isinstance(conf, int | float) and not isinstance(conf, bool) and 0 <= conf <= 1 else 0.0}
+            "answers": out_, **({"first_kept": True} if first else {}), "confidence": float(conf) if isinstance(conf, int | float) and not isinstance(conf, bool) and 0 <= conf <= 1 else 0.0}
 
 
 def overrides(act, raw):
@@ -244,20 +250,67 @@ def _acted_before(row, recs):
                and (r.get("sha") == sha if sha else r["ts"] > time.time() - CACHE_SECS) for r in recs)
 
 
+def risky_say(say):
+    """Whether an answer's instructions run a destructive command: a RISKY_SAY_RE mention its own clause doesn't forbid
+    ("Do not use --no-verify" doesn't count; "push with --no-verify" and "git reset --hard" do)."""
+    return any(not _forbidden(clause, m) for clause in CLAUSE_RE.split(say or "") for m in RISKY_SAY_RE.finditer(clause))
+
+
+def _forbidden(clause, m):
+    """Whether the clause's one no/never/don't… before the risky mention `m` governs it: it opens the clause, and only GAP_WORDS
+    (and other risky mentions) stand between, so "Never run `git reset --hard`" is forbidden and "Don't hesitate to git reset --hard"
+    and "The bot will never run gh pr merge" aren't. A second negation before it can turn it around ("Don't push with no
+    --no-verify"), so that counts as not forbidden."""
+    neg = list(FORBID_RE.finditer(clause, 0, m.start()))
+    if len(neg) != 1 or clause[:neg[0].start()].strip(" \t*->_#`"):  # an order to the agent opens its clause, not "the bot will never…"
+        return False
+    words = (w.strip("`'\"*()").lower() for w in RISKY_SAY_RE.sub(" ", clause[neg[0].end():m.start()]).split())
+    return all(w in GAP_WORDS for w in words if w)
+
+
+def _bar_entry(e, repo, kind, answer):
+    """Whether one autonomy.json written_bar entry covers this answer: every scope it names matches, and its min is a confidence.
+    A key it doesn't know (a typo like "repos") makes it no entry rather than one for every repo."""
+    if not isinstance(e, dict) or set(e) - BAR_KEYS or isinstance(e.get("min"), bool) or not isinstance(e.get("min"), int | float) or not 0 < e["min"] <= 1:
+        return False
+    kinds, answers = e.get("kinds"), e.get("answers")  # left out: any; present: a list ("answers": null is no entry)
+    return (("repo" not in e or isinstance(e["repo"], str) and e["repo"] == repo)
+            and ("kinds" not in e or isinstance(kinds, list) and kind in {decisions.slug(k) for k in kinds if isinstance(k, str)})
+            and ("answers" not in e or isinstance(answers, list) and answer in answers))
+
+
+def bar(row, kind, answer):
+    """How sure the writer must be before `answer` (an answer id) is given for you: the first matching autonomy.json `written_bar`
+    entry's min for an answer that sends an agent (infinity for a min of 1.0: never), else SURE. kind: resolved and slugged, as compose makes it."""
+    import autonomy  # noqa: PLC0415
+    if answer not in ACTING:
+        return SURE
+    try:
+        entries = autonomy.settings().get("written_bar")
+    except AttributeError:  # a hand-edited autonomy.json that isn't an object: no bar of its own
+        return SURE
+    hit = next((e for e in entries if _bar_entry(e, row.get("project"), kind, answer)), None) if isinstance(entries, list) else None
+    if not hit:
+        return SURE
+    return float(hit["min"]) if hit["min"] < 1 else float("inf")  # 1.0: ask me always, even a writer that says it's certain
+
+
 def _alt_agent(row, card):
-    """(last_agent, alternate_agent) for switching off a looping harness when another is configured."""
-    import greenlight  # noqa: PLC0415
+    """(last_agent, alternate_agent, any_ready) for switching off a looping harness: the first that dash.run_fresh would
+    start, after dropping a fresh verifier's Full send model and any harness in a quota cooldown; None when that is the
+    looping one again (no other is left) or every one is capped (any_ready False)."""
+    import autonomy  # noqa: PLC0415
+    import dash  # noqa: PLC0415
     import harness  # noqa: PLC0415
-    prev = None
-    for d in (card.get("dispatches") or []):
-        if isinstance(d, dict) and d.get("agent") and d["agent"] != "launch interrupted":
+    prev, dispatches, step = None, card.get("dispatches") or [], (row.get("next") or {}).get("step")
+    for d in dispatches:  # the newest run the loop counter counts: this step's, not a quota death, not one that moved on
+        if autonomy.eligible_dispatch(d, step, row, dispatches) and d.get("agent"):
             prev = harness.canonical(d["agent"])
             break
     if not prev:
         prev = harness.canonical((row.get("agent") or {}).get("type"))
-    agents = [harness.canonical(a) for a in (greenlight.CONFIG.get("agents") or []) if a]
-    others = [a for a in dict.fromkeys(agents) if a and a != prev]
-    return prev, (others[0] if others else None)
+    first = dash.fresh_candidate(row, card, prev)
+    return prev, (first if first != prev else None), first is not None
 
 
 def _loop_tried(card):
@@ -281,8 +334,9 @@ def diagnostic_ask(row=None, card=None, raw="", *, loop=None, ws=()):
     import ws_state  # noqa: PLC0415
     loop = dict(loop or {})
     if row is None:
-        ids = {*ws, loop.get("worktree_id"), loop.get("ws")} - {None, ""}
-        row = next((r for r in decisions.rows() if r.get("id") in ids or r.get("name") in ids), None)
+        ids, rows = {*ws, loop.get("worktree_id"), loop.get("ws")} - {None, ""}, decisions.rows()
+        named = [r for r in rows if r.get("name") in ids]  # a display name only when no id matched and it names one workspace
+        row = next((r for r in rows if r.get("id") in ids), None) or (named[0] if len(named) == 1 else None)
     if row is None:
         row = {"id": loop.get("worktree_id") or "", "name": loop.get("ws") or "workspace",
                "next": {"step": loop.get("step") or ""}, "mr": {}}
@@ -295,17 +349,20 @@ def diagnostic_ask(row=None, card=None, raw="", *, loop=None, ws=()):
     count = int(loop.get("count") or 0)
     limit = int(loop["limit"]) if loop.get("limit") is not None else autonomy.loop_limit()
     failed, tried = _loop_tried(card)
-    prev, alt = _alt_agent(row, card)
+    prev, alt, any_ready = _alt_agent(row, card)
     switch = f" (switching off {prev})" if alt and prev else ""
+    fresh_label = "Try another harness or model" if alt else "Start a fresh session"
     fresh_does = (f"Starts a fresh {alt} agent{switch} with the failed approaches above." if alt
-                  else "Starts a fresh agent on another harness or model with the failed approaches above.")
+                  else f"Starts {prev} again in a fresh session with the failed approaches above: no other configured "
+                       "agent may take this step." if prev and any_ready
+                  else "No agent is available right now. Try again when one is available.")
     failed_block = "\n".join(f"- {x}" for x in failed) or "- (none recorded)"
     fresh_say = (f"This workspace has re-stuck {count} times on step {step or 'current'} in 24h. "
                  f"Take a fresh approach instead of repeating what already failed.\n\n"
                  f"Failed approaches so far:\n{failed_block}\n\n"
                  f"Next step: {(row.get('next') or {}).get('action') or 'move the workspace past this step'}")
     answers = [
-        {"id": "fresh", "label": "Try another harness or model", "does": fresh_does, "say": fresh_say,
+        {"id": "fresh", "label": fresh_label, "does": fresh_does, "say": fresh_say,
          **({"avoid_agent": prev} if prev else {})},
         {"id": "narrow", "label": "Narrow the goal", "does": "Ask Chief to narrow or split this workspace's goal before trying again."},
         {"id": "park", "label": "Park it", "does": "Adds (parked) to the goal so Greenlight stops dispatching until you unpark it."},
@@ -329,37 +386,45 @@ def diagnostic_ask(row=None, card=None, raw="", *, loop=None, ws=()):
 
 def compose(text, key, ws, kind, ask, auto_ok=False, *, never_auto=False):
     """The question to send instead of `text` about one Full send workspace, or None to send it as it is: {text, options, shown,
-    acts, raw, auto, written}. written: by the model. auto: the index of the answer Greenlight gives itself (the model is sure and it hasn't already), or None."""
+    acts, raw, auto, written, confidence, sure, kind}. written: by the model; confidence: its writer's (0 for the plain form); sure: that
+    confidence when the writer's own pick leads the answers, else None; kind: the one its bar saw. auto: the index of the answer Greenlight gives itself (the model is sure and it hasn't already), or None."""
     import autonomy  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
-    ids = {*ws, key}
-    row = next((r for r in decisions.rows() if r.get("id") in ids or r.get("name") in ids), None)
+    row = autonomy.resolve_row([*ws, key])
     if not row or not row.get("path") or ((row.get("agent") or {}).get("asking") or {}).get("kind") == "trust":
         return None  # a trust prompt is answered in its terminal
     raw, native = decisions.split_options(text)
     card = ws_state.load(row["card"]) if row.get("card") else {}
     slug = decisions.slug(kind or "")
-    if not never_auto and slug == "agent-stuck":
-        if loop := autonomy.loop_state(slug, ws=ws, text=raw, row=row, card=card):
-            return diagnostic_ask(row, card, text, loop=loop)
+    # a looping step: its stuck fork becomes the diagnostic ask; a question with answers of its own keeps them, never auto
+    looped = not never_auto and slug == "agent-stuck" and autonomy.loop_state(slug, ws=ws, text=raw, row=row, card=card)
+    if looped and autonomy.loop_applies(text, ask):
+        return diagnostic_ask(row, card, text, loop=looped)
     f = facts(row, card, raw)
     acts = allowed(row, native)
     written = _ask_model(f, acts, key, raw, (row.get("mr") or {}).get("sha"))
     q = written or _plain(row, f, raw, acts)
-    answers = q["answers"]
+    answers, conf = q["answers"], q["confidence"]  # the writer's own, before an override that leads takes its claim away
+    led = bool(written) and bool(q.get("first_kept"))  # its own pick still leads: what Settings' evidence credits its confidence to
+    if not q.get("first_kept"):  # its recommendation was filtered out (or cached before this mark): its confidence and because were about that one
+        q = q | {"because": "", "confidence": 0.0}
     if answers and overrides(answers[0], raw):
         # stable: the first that isn't leads, with no claim that it's best; leaving it only when nothing else is left
         answers = sorted(answers, key=lambda a: 2 if overrides(a, raw) else a["id"] == "leave" or bool(re.match("leave|keep", a["label"], re.I)))
         q = q | {"because": "", "confidence": 0.0}
+        led = False
     q = q | {"answers": answers}
     body, first, auto = _text(row, f, q), answers[0] if answers else None, None
-    if first and q["confidence"] >= SURE and slug not in NEVER_AUTO and not overrides(first, raw) and not RISKY_SAY_RE.search(first.get("say") or ""):
-        mine = first["id"] in ("tell", "fix", "verify") or first["id"] == "o0" and kind in TICK_KINDS and (auto_ok or not ask)
+    # what the record calls it: from the key or the step when none is given (stage keys like ci_green, slugged as entries' kinds are)
+    kind_r = decisions.slug(decisions.kind_of(kind, key, [decisions.situation(row)]))
+    if first and not looped and q["confidence"] >= bar(row, kind_r, first["id"]) and kind_r not in NEVER_AUTO and not overrides(first, raw) \
+            and not risky_say(first.get("say")):
+        mine = first["id"] in ACTING or first["id"] == "o0" and kind in TICK_KINDS and (auto_ok or not ask)
         if mine and not _acted_before(row, decisions.load()):
             auto = 0
     shown = [a["label"] for a in answers]
     return {"text": body + (f"\nOptions: {' | '.join(shown)}" if shown else ""), "options": native, "shown": shown, "acts": answers, "raw": text, "auto": auto,
-            "written": bool(written)}
+            "written": bool(written), "confidence": conf, "sure": conf if led else None, "kind": kind_r}
 
 
 def write_for(name):
@@ -421,23 +486,42 @@ def by_tick(rec):
     return bool(act and (act["id"] in (*OWN, "leave") or (act["id"].startswith("o") and rec.get("kind") in TICK_KINDS)))
 
 
+class StaleAnswer(Exception):
+    """The workspace moved after run_answers' staleness check: the answer is stale, never carried out."""
+
+
+def _still_current(row):
+    """Raise StaleAnswer when a scan since this tick's (another tick's, the app's or a worker's `scan --workspace`, merged
+    into last.json) shows a changed goal, PR head or step: run_answers checked them against the tick's own snapshot.
+    A fresh launch repeats this check under the scan publication lock. Unscanned forge changes remain invisible."""
+    import dash  # noqa: PLC0415
+    cur = dash._scanned_row_for(worktree_id=row.get("id"))
+    if not cur:
+        raise StaleAnswer("its workspace is no longer in the scan")
+    if cur.get("rebase"):
+        raise StaleAnswer("a rebase is in progress")
+    if cur.get("goal") != row.get("goal"):
+        raise StaleAnswer("its goal changed since you were asked")
+    if ((cur.get("next") or {}).get("step"), (cur.get("mr") or {}).get("sha")) != ((row.get("next") or {}).get("step"), (row.get("mr") or {}).get("sha")):
+        raise StaleAnswer("its PR or step changed since you were asked")
+
+
 def _do(row, act, by):
     """Carry one answer out; raises with the reason it couldn't."""
     import dash  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
     mr = row.get("mr") or {}
     if act["id"] == "park":
-        res = dash.park(row["name"], True)
+        _still_current(row)
+        res = dash.park(row["name"], True, worktree_id=row.get("id"), expected=row)
         if res.get("error"):
             raise RuntimeError(res["error"])
         row["next"] = {**row["next"], "owner": "me", "action": "parked", "cmd": None}
         return
     if act["id"] == "fresh":
+        _still_current(row)
         prompt = act["say"] + f"\n\nWorkspace goal: {row.get('goal') or ''}\nPR: {mr.get('web_url') or 'none yet'}"
-        kw = {"worktree_id": row["id"], "source": "ask"}
-        if act.get("avoid_agent"):
-            kw["avoid_agent"] = act["avoid_agent"]
-        res = dash.run(row["name"], prompt, **kw)
+        res = dash.run_fresh(row["name"], prompt, row["id"], act.get("avoid_agent"), expected=row)
         if res.get("error"):
             raise RuntimeError(res["error"])
         row["next"] = {**row["next"], "owner": "working", "action": act["label"], "cmd": None}
@@ -480,7 +564,7 @@ def _say_back(rec, row, act, why, fresh=False):
     import greenlight  # noqa: PLC0415
     if fresh:
         return greenlight.ping(f"{row['name']}: couldn't do “{act['label']}”: {why}. {row['next'].get('action') or ''}".strip(), rec.get("key"), [row["id"]],
-                               rec.get("kind"), ask=True, never_auto=True)
+                               rec.get("kind"), ask=True)
     return greenlight.ping(f"{row['name']}: couldn't do “{act['label']}”: {why}.\n\n{rec['question']}", rec.get("key"), [row["id"]], rec.get("kind"),
                            ask=True, reuse=rec)
 
@@ -495,17 +579,22 @@ def run_answers(rows):
     for rec in (recs := decisions.load()):
         act, row = chosen(rec), by.get(rec.get("worktree_id"))
         if act and row and rec.get("did") == "done" and not row.get("_stale_forge"):
-            if act["id"] in AGENT_ACTS:
+            if act["id"] != "park":  # parked: nothing runs, so nothing finishes to ask again after
                 _ask_again(rec, row, recs)
             continue
         if not act or act["id"] not in OWN or rec.get("did") or not row or not (fullsend.is_member(row) or rec.get("loop_breaker")) or row.get("_stale_forge"):
             continue
         mr, late = row.get("mr") or {}, time.time() - (rec.get("answered") or 0) > LATE_SECS
         stale = late or (rec.get("sha"), rec.get("goal")) != (mr.get("sha"), row.get("goal"))
+        # a loop breaker's answer is about the step that looped: a step that moved on (CI went green on the same commit) makes it stale
+        stale = stale or bool(rec.get("loop_breaker") and rec.get("step") and rec["step"] != (row.get("next") or {}).get("step"))
         with decisions.book() as book:
             mine = next((r for r in book if r["id"] == rec["id"] and not r.get("did")), None)
             if mine:  # before anything runs: a crash here loses the answer, never runs it twice
-                mine.update(did="stale" if stale else "done", did_at=int(time.time()))
+                # A crash may follow a successful launch. Leave the claim unconfirmed permanently in that case:
+                # never replay it and never grant a fresh dispatch budget without a confirmed intervention.
+                claimed = "unconfirmed" if rec.get("loop_breaker") else "done"
+                mine.update(did="stale" if stale else claimed, did_at=int(time.time()))
         if mine and stale and not late:  # it moved between your answer and this tick: you hear why, and answer for where it is now
             _say_back(rec, row, act, "its PR or goal changed since you were asked", fresh=True)
         if not mine or stale:
@@ -513,12 +602,20 @@ def run_answers(rows):
         auto = rec.get("answer_via") == "auto"
         try:
             _do(row, act, "fullsend" if auto else "user")
+        except StaleAnswer as e:  # it moved after the check above: stale, as if the check had seen it
+            with decisions.book() as book:
+                next(r for r in book if r["id"] == rec["id"])["did"] = "stale"
+            _say_back(rec, row, act, str(e), fresh=True)
+            continue
         except Exception as e:  # noqa: BLE001 - the reason goes back to the user with the question
             with decisions.book() as book:
                 next(r for r in book if r["id"] == rec["id"])["did"] = "failed"
             _say_back(rec, row, act, _line(e, 200))
             done.append(f"answer failed on {row['name']}: {_line(e, 120)}")
             continue
+        if rec.get("loop_breaker"):
+            with decisions.book() as book:
+                next(r for r in book if r["id"] == rec["id"])["did"] = "done"
         dash.poke_streams()  # the frame that shows its agent taking it now, not up to 5 s on
         ws_state.record_activity(row["card"], f"{'Chief' if auto else 'You'} chose: {act['label']}", kind="decided", step=row["next"]["step"],
                                  detail=act.get("does") or "", ok=True)

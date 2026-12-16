@@ -797,6 +797,8 @@ def screen_safe_to_close(
     if ade_basement.state(title, nonblank, kind, _ask_checked=True) != "done":
         return False, "agent state not done"
     seen = ade_common.screen_state(screen_lines, _ask_checked=True)
+    if seen.get("state") == "waiting_for_user":
+        return False, "waiting on question"
     if seen.get("state") != "finished":
         return False, f"screen state is {seen.get('state')}"
     p_idx = _prompt_index(nonblank, kind)

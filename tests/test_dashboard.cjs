@@ -1914,6 +1914,132 @@ test("full send: a selected row shows its log, with times, models and how sure C
   await page.click("#fs-pret");
   assert.deepEqual((await posts(page, "fullsend")).map(m => [m.op, m.name]), [["off", "plan-c"]]);
 });
+test("conflict details show a pending check until live facts confirm a clean head", async page => {
+  const snap = failedSnapshot(), p = snap.pucks[0];
+  Object.assign(p, {step: "no_conflicts", steps: ["no_conflicts"], owner: "ci", state: "working"});
+  Object.assign(p.mr, {conflicts: null, pipeline: null});
+  await page.evaluate(s => mc.update(s), snap);
+  await page.hover(".cell[data-name='plan-a']");
+  await page.waitForSelector("#hcard[data-name='plan-a']");
+  assert.match(await page.textContent("#hcard"), /Checking/);
+  await page.click(".cell[data-name='plan-a']");
+  const req = (await posts(page, "page")).at(-1).req;
+  for (const conflicts of [null, false]) {
+    await page.evaluate(({req, p, conflicts}) => mc.page({name:p.name, req, facts:{history:[], puck:p, mr_live:{conflicts}}}), {req, p, conflicts});
+    assert.equal(await page.textContent(".rail .n"), conflicts === null ? "checking" : "clean");
+    assert.match(await page.textContent(".facts"), conflicts === null ? /Conflicts\s*checking/ : /Conflicts\s*none/);
+  }
+});
+test("full send: an unchanged PR and a pending conflict check aren't two rebases", async page => {
+  const now = Math.floor(Date.now() / 1000), s = fsSnap(), p = s.pucks.at(-1);
+  const move = (minutes, from, to, sha) => ({ts: now - minutes * 60, kind: "stage", sha, target: "main", summary: `${from} → ${to}`});
+  Object.assign(p, {step: "no_conflicts", owner: "ci", steps: ["mr_open", "no_conflicts", "verified"], step_index: 1,
+    agent: {state: "idle"}, mr: {iid: 7, conflicts: null}, activity: [
+      move(1, "verified/agent", "no_conflicts/ci", "a"),
+      move(2, "no_conflicts/me", "verified/agent", "b"),
+      move(5, "verified/me", "no_conflicts/me", "a"),
+      move(6, "no_conflicts/me", "verified/me", "a"),
+      move(90, "verified/working", "no_conflicts/me", "a")]});
+  await page.evaluate(s => mc.update(s), s);
+  await page.click("#bar .seg button[data-view=fullsend]");
+  assert.equal(await page.locator(".fsoff").count(), 0);
+  assert.match(await page.textContent(".fsfl[data-fs=plan-c] .fsfnow"), /Checking conflicts/);
+  await page.setViewportSize({width: 480, height: 900});
+  assert.ok(await page.isVisible("#fs-plan-c .fsnow"));
+  assert.deepEqual(await page.evaluate(p => [stepNote("no_conflicts", 1, 1, p, {}), stepNote("no_conflicts", 1, 1, p, {conflicts: false})], p),
+    [["checking", "run"], ["clean", null]]);
+  p.activity.unshift(move(0, "no_conflicts/ci", "no_conflicts/agent", "b"));
+  p.owner = "agent"; p.mr.conflicts = true; p.sig += "-confirmed";
+  await page.evaluate(s => mc.update(s), s);
+  assert.equal(await page.textContent("#fs-plan-c .fsnow"), "Conflicts");
+  assert.ok(await page.locator(".fsfl[data-fs=plan-c] .fsbar[title^='Conflicts']").count() >= 3, "separate pending and confirmed bars");
+  assert.equal(await page.textContent(".fsoff b"), "Back to Conflicts 2× in 6h");
+  assert.doesNotMatch(await page.textContent(".fsoff"), /restarts CI/);
+  assert.ok(await page.locator(".fsfleet .fspin").evaluate(pin => {
+    const box = pin.getBoundingClientRect(), lane = pin.closest(".fslt").getBoundingClientRect();
+    return box.left >= lane.left && box.right <= lane.right;
+  }), "fleet pin clipped at Now");
+  await page.click(".fsoff button");
+  assert.equal(await page.textContent("#fsoff-1 b"), "Back to Conflicts 2× in 6h");
+  assert.ok(await page.locator(".fslanes button.fspin").evaluate(pin => {
+    const box = pin.getBoundingClientRect(), view = pin.closest(".fslsc").getBoundingClientRect();
+    return box.left >= view.left && box.right <= view.right && document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === pin;
+  }), "the alert's numbered pin is out of view");
+});
+test("full send: a narrow fleet bar keeps every alert pin visible after resize", async page => {
+  const now = Math.floor(Date.now() / 1000), s = fsSnap(), p = s.pucks.at(-1);
+  s.ts = s.scanned = now;
+  p.agent.since = (now - 600) * 1000;
+  p.activity = [60, 120, 180].map(age => ({kind: "dispatch", ts: now - age, agent: "claude", routed: "agy"}));
+  p.activity.push({kind: "stage", ts: now - 2170, summary: "(new) → verified/agent"});
+  await page.evaluate(s => mc.update(s), s);
+  await page.click("#bar .seg button[data-view=fullsend]");
+  await page.setViewportSize({width: 480, height: 900});
+  const pins = page.locator(".fsfl[data-fs=plan-c] .fsbar .fspin");
+  assert.equal(await pins.count(), 3);
+  assert.ok(await pins.evaluateAll(es => es.every(e => {
+    const b = e.getBoundingClientRect(), lane = e.closest(".fslt").getBoundingClientRect();
+    return b.left >= lane.left && b.right <= lane.right && document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2) === e;
+  })));
+});
+test("full send: pending checks preserve confirmed heads and pause the active clock", async page => {
+  const result = await page.evaluate(() => {
+    const stage = (ts, summary, sha = "a") => ({ts, kind: "stage", summary, sha, target: "main"});
+    const conflicts = [stage(1, "verified/agent → no_conflicts/agent"), stage(2, "no_conflicts/agent → no_conflicts/ci", "b"),
+      stage(3, "no_conflicts/ci → no_conflicts/agent", "b"), stage(4, "no_conflicts/agent → no_conflicts/ci", "b")];
+    const alerts = a => fsOff(a, fsSpans(a, 5500), {verified: 600}).map(o => o.rank);
+    const median = a => fsUsual(Array(5).fill({activity: a.slice().reverse()}), 5500).verified ?? null;
+    const clipped = [{...stage(5000, "verified/agent → verified/me"), secs: 4900}];
+    const active = [stage(10, "(new) → verified/agent"), stage(2710, "verified/agent → no_conflicts/ci")];
+    const resumed = [...active, stage(2800, "no_conflicts/ci → verified/agent")];
+    const waiting = [...clipped, stage(5100, "verified/me → no_conflicts/ci")];
+    const changed = [...active, stage(2800, "no_conflicts/ci → no_conflicts/ci", "b")];
+    const direct = [conflicts[0], stage(2, "no_conflicts/agent → no_conflicts/agent", "b")];
+    const updated = [active[0], stage(100, "verified/agent → verified/agent", "b"), {...active[1], sha: "b"}];
+    const wait = {ts: 100, kind: "verify", summary: "Waiting for test Mac · GUI slot busy"};
+    const finished = stage(4300, "verified/agent → ready/agent");
+    const queued = [active[0], wait, finished];
+    const overlap = [active[0], {ts: 50, kind: "full_send", summary: "Waiting on sibling · #7"}, wait, stage(1000, "verified/agent → ready/agent")];
+    const spans = fsSpans(resumed, 5500);
+    const slow = fsOff(resumed, spans, {verified: 600}).find(o => o.rank === 3);
+    const revision = stage(200, "verified/agent → verified/agent", "b");
+    const after = [...resumed, {...revision, ts: 3000}];
+    const held = [overlap[0], overlap[1], revision, overlap.at(-1)];
+    const queueRevision = [queued[0], wait, revision, finished];
+    const split = hold => fsSpans([stage(10, "verified/agent → no_conflicts/agent"), hold,
+      stage(200, "no_conflicts/agent → no_conflicts/agent", "b"),
+      stage(1000, "no_conflicts/agent → ready/agent", "b")], 1000).stages.map(s => s.idle);
+    const mine = [active[0], stage(50, "verified/agent → verified/me"), stage(100, "verified/me → verified/me", "b")];
+    const ownerStart = a => fsSpans(a, 500).stages.at(-1).ot;
+    const extra = [ownerStart(mine), ownerStart([...mine, stage(300, "verified/me → verified/agent", "b")]), split(overlap[1]), split(wait), median(after), alerts(after), median(held), median(queueRevision), alerts(direct), median(updated), median(queued), alerts(queued), median(overlap), slow.span === spans.stages.at(-1)];
+    const boundary = {...changed.at(-1), secs: 90};
+    const retargeted = {...boundary, ts: 2900, target: "stable"};
+    const checks = fsSpans([boundary, retargeted], 3000).stages.map(s => [s.t0, s.t1, s.sha || "", s.target || ""]);
+    return [extra, checks, median(changed), median(waiting), median([...waiting, stage(5200, "no_conflicts/ci → verified/agent")]), alerts(conflicts), alerts(clipped), median(clipped), median(active), alerts(resumed), median(resumed),
+      median([...resumed, stage(5500, "verified/agent → ready/agent")]), alerts([...active, stage(2800, "no_conflicts/ci → verified/agent", "b")])];
+  });
+  assert.deepEqual(result, [[50, 300, [150, 800, 0], [100, 500, 0], null, [3], 40, 3690, [2], null, 3690, [], 40, true], [[2710, 2800, "", ""], [2800, 2900, "b", "main"], [2900, 3000, "b", "stable"]],
+    2700, null, null, [2], [], null, null, [3], null, 5400, []]);
+});
+test("full send: step times and their baseline exclude holds without double counting a wait on you", async page => {
+  const timing = await page.evaluate(() => {
+    const now = 14460;
+    const acts = [
+      {ts: 60, kind: "stage", summary: "(new) → no_conflicts/agent"},
+      {ts: 300, kind: "full_send", summary: "Waiting on sibling · #7"},
+      {ts: 7200, kind: "stage", summary: "no_conflicts/agent → no_conflicts/me"},
+      {ts: 7300, kind: "full_send", summary: "Decision required · Push the branch?"},
+      {ts: 14100, kind: "stage", summary: "no_conflicts/me → no_conflicts/agent"}];
+    const sp = fsSpans(acts, now);
+    const activity = [...acts, {ts: now, kind: "stage", summary: "no_conflicts/agent → ci_green/ci"}].reverse();
+    const sample = (owner, secs) => ({activity: [{ts: now, kind: "stage", secs, summary: `no_conflicts/${owner} → ci_green/ci`}]});
+    const even = [sample("me", 9000), sample("ci", 9000), ...[30, 60, 120, 180, 240, 600].map(t => sample("agent", t))];
+    const clipped = [{ts: 7200, kind: "stage", secs: 7140, summary: "no_conflicts/agent → verified/agent"}, acts[1]];
+    const median = fsUsual(Array(5).fill({activity: clipped}), now).no_conflicts;
+    return [median, fsOff(acts, sp, {no_conflicts: 600}).length, fsUsual(Array(5).fill({activity}), now).no_conflicts, fsUsual(even, now).no_conflicts];
+  });
+  assert.deepEqual(timing, [240, 0, 600, 150]);
+});
 // A synthetic replay of a full-send log with five things off (issue 606): back to Conflicts twice, a slow CI run, the wrong agent twice, a flapping test Mac wait
 function swimLog(now){
   const m = 60, L = [], st = (t, a, b, secs) => L.push({ts: now - t, kind: "stage", step: b.split(" ")[1].split("/")[0], summary: `${a} → ${b}`, secs});
@@ -2944,6 +3070,16 @@ test("full send: an answer on one host's twin moves only that row; the other hos
   assert.deepEqual(await page.evaluate(() => [ui.ansd["plan-c"].state, ui.snap.pucks.filter(p => p.name === "plan-c").map(p => [p._runHost, p.answering?.state || null])]),
     ["sent", [["srv", "sent"], ["mac", null]]], "the Mac's twin took the server's answer");
   assert.deepEqual(page._errs || [], []);
+});
+test("full send: resizing with Answer pressed keeps the click", async page => {
+  const s = fsSnap();
+  s.pucks.at(-1).state = "needs";
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  await page.hover("#fsans-plan-c");
+  await page.mouse.down();
+  await resizeTo(page, 1300, 820);
+  await page.mouse.up();
+  assert.ok(await page.isVisible(".sheet"));
 });
 test("full send: a long question scrolls on its own, with every answer, the reply field and Jump in view", async page => {
   const opts = ["Push it", "Compare first", "Fix it first", "Leave it"], text = "plan-c: Push the fix?\n\n" + Array.from({length: 30}, (_, i) => `Line ${i} of what happened before this question was asked.`).join("\n\n") +
@@ -6758,6 +6894,28 @@ test("trust prompt: a stale picker gets no keys and the queue offers only Open w
   await page.evaluate(() => dqOpen());
   await page.waitForSelector("#dq .dqsel #dq-reply");
   assert.match(await page.textContent("#dq .dqft"), /reply/, "a question's item keeps its R reply hint");
+});
+
+test("decision queue: a ping answer that didn't send comes back to the queue after close and reopen", async page => {
+  const q = [{id: "qfail", text: "srv-ws: Keep them?", options: ["Keep them", "Drop them"], ws: [], ts: 1, ping: true}];
+  await page.evaluate(q => { window.mc.bell(1, false, []); window.mc.decisions({pings: q, approvals: []}) }, q);  // Core.decisions: workspace-free pings too
+  await page.evaluate(() => dqOpen());
+  await page.waitForSelector("#dq .dqsel");
+  assert.match(await page.textContent("#dq .dqsel"), /Keep them\?/);
+  await page.keyboard.press("1");  // Keep them: answered from the queue, so it leaves it
+  assert.equal(await page.evaluate(() => dqItems().some(i => i.key === "q:qfail")), false, "an answered ping leaves the queue");
+  const st = state => ({id: "qfail", ws: [], q: q[0].text, text: "Keep them", options: q[0].options, state, why: "the server didn't answer (exit 255)"});
+  await page.evaluate(([a, q]) => { window.mc.answerState(a); window.mc.decisions({pings: q, approvals: []}) }, [st("failed"), q]);  // Core.answerBack: it waits again
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => dqOpen());
+  await page.waitForSelector("#dq .dqsel");
+  assert.ok(await page.evaluate(() => dqItems().some(i => i.key === "q:qfail")), "a failed answer's ping is back in the queue");
+  assert.match(await page.textContent("#dq .dqsel"), /Keep them\?/);
+  // a stale one was closed where it was asked: it stays out
+  await page.keyboard.press("1");
+  await page.evaluate(([a, q]) => { window.mc.answerState(a); window.mc.decisions({pings: q, approvals: []}) }, [st("stale"), q]);
+  assert.equal(await page.evaluate(() => dqItems().some(i => i.key === "q:qfail")), false, "a stale answer's ping doesn't come back");
+  assert.deepEqual(page._errs || [], []);
 });
 
 test("stream rev: a frame with the same rev keeps the board; a restarted stream's first frame (counter back at 1) renders", async page => {

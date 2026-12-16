@@ -724,3 +724,130 @@ def test_summary_keeps_unversioned_app_builds_out_of_the_span_timings(diag_env, 
     assert s["spans_unversioned_app"] == {"ssh_exit.chat.send": {"n": 8, "p50": 4.0, "p95": 4.0, "fail": 0.0}}
     assert s["spans"]["chat_turn"]["n"] == 2
     assert diag.unversioned_app({"comp": "app", "v": "unknown"}) and not diag.unversioned_app({"comp": "chat", "v": "unknown"})
+
+
+def test_attention_summary_and_privacy(diag_env, monkeypatch):
+    # notify & ping_open token fields survive diag.clean() with zero dropped; free text is dropped
+    for why in ("shown", "quiet", "policy_desk", "policy_board", "replaced", "away", "budget"):
+        rec = {"kind": "notify", "ping_kind": "agent-stuck", "shown": why == "shown", "why": why, "reply": True}
+        assert diag.clean(rec) == rec, why
+    for via in ("banner", "glance", "queue", "inbox", "board"):
+        rec = {"kind": "ping_open", "ping_kind": "agent-finished", "via": via, "age_s": 14.5}
+        assert diag.clean(rec) == rec, via
+    round_rec = {"kind": "round", "n": 6, "settled": 3, "answered": 5, "secs": 42.5}
+    assert diag.clean(round_rec) == round_rec
+    assert diag.clean({"kind": "notify", "ping_kind": "Fix login for ACME", "why": "not a token", "via": FAKE_SYM_PATH}) == {"kind": "notify", "dropped": 3}
+
+    app = diag_env / "app.jsonl"
+    monkeypatch.setattr(diag, "app_path", lambda: app)
+    day1 = 1796000000  # 2026-11-30 UTC
+    day2 = day1 + 86400
+    day3 = day1 + 2 * 86400
+    rows = [
+        # Day 1: 2 shown, 2 quiet, 1 policy_desk
+        {"ts": day1 + 10, "kind": "notify", "ping_kind": "agent-stuck", "shown": True, "why": "shown", "reply": True},
+        {"ts": day1 + 20, "kind": "notify", "ping_kind": "watch", "shown": True, "why": "shown", "reply": True},
+        {"ts": day1 + 30, "kind": "notify", "ping_kind": "review-verdict", "shown": False, "why": "quiet", "reply": True},
+        {"ts": day1 + 40, "kind": "notify", "ping_kind": "agent-stuck", "shown": False, "why": "quiet", "reply": True},
+        {"ts": day1 + 50, "kind": "notify", "ping_kind": "review-verdict", "shown": False, "why": "policy_desk", "reply": True},
+        # Day 2: 0 shown (all suppressed — still counts as a 0-banner day)
+        {"ts": day2 + 10, "kind": "notify", "ping_kind": "agent-stuck", "shown": False, "why": "quiet", "reply": True},
+        {"ts": day2 + 20, "kind": "notify", "ping_kind": "agent-stuck", "shown": False, "why": "quiet", "reply": True},
+        {"ts": day2 + 30, "kind": "notify", "ping_kind": "agent-stuck", "shown": False, "why": "quiet", "reply": True},
+        {"ts": day2 + 40, "kind": "notify", "ping_kind": "merge-held", "shown": False, "why": "policy_board", "reply": False},
+        {"ts": day2 + 50, "kind": "notify", "ping_kind": "agent-stuck", "shown": False, "why": "budget", "reply": True},
+        # Day 3: 5 shown, 1 replaced, 1 away
+        {"ts": day3 + 10, "kind": "notify", "ping_kind": "agent-finished", "shown": True, "why": "shown", "reply": False},
+        {"ts": day3 + 20, "kind": "notify", "ping_kind": "agent-finished", "shown": True, "why": "shown", "reply": False},
+        {"ts": day3 + 30, "kind": "notify", "ping_kind": "agent-finished", "shown": True, "why": "shown", "reply": False},
+        {"ts": day3 + 40, "kind": "notify", "ping_kind": "agent-stuck", "shown": True, "why": "replaced", "reply": True},
+        {"ts": day3 + 50, "kind": "notify", "ping_kind": "check-in", "shown": True, "why": "shown", "reply": True},
+        {"ts": day3 + 60, "kind": "notify", "ping_kind": "agent-stuck", "shown": False, "why": "replaced", "reply": True},
+        {"ts": day3 + 70, "kind": "notify", "ping_kind": "watch", "shown": False, "why": "away", "reply": True},
+        # First-open latencies across banner, glance, queue
+        {"ts": day1 + 100, "kind": "ping_open", "ping_kind": "agent-stuck", "via": "banner", "age_s": 10.0},
+        {"ts": day1 + 200, "kind": "ping_open", "ping_kind": "watch", "via": "glance", "age_s": 30.0},
+        {"ts": day3 + 200, "kind": "ping_open", "ping_kind": "agent-finished", "via": "queue", "age_s": 120.0},
+        # Desk rounds across 3 days: Day 1 = 2, Day 2 = 4, Day 3 = 3 (median 3, p90 4)
+        {"ts": day1 + 300, "kind": "round", "n": 4, "settled": 2, "answered": 4, "secs": 20.0},
+        {"ts": day1 + 600, "kind": "round", "n": 3, "settled": 1, "answered": 2, "secs": 35.0},
+        {"ts": day2 + 300, "kind": "round", "n": 5, "settled": 0, "answered": 5, "secs": 40.0},
+        {"ts": day2 + 400, "kind": "round", "n": 2, "settled": 3, "answered": 2, "secs": 15.0},
+        {"ts": day2 + 500, "kind": "round", "n": 1, "settled": 0, "answered": 1, "secs": 10.0},
+        {"ts": day2 + 600, "kind": "round", "n": 6, "settled": 4, "answered": 5, "secs": 90.0},
+        {"ts": day3 + 300, "kind": "round", "n": 3, "settled": 2, "answered": 3, "secs": 25.0},
+        {"ts": day3 + 400, "kind": "round", "n": 2, "settled": 1, "answered": 2, "secs": 30.0},
+        {"ts": day3 + 500, "kind": "round", "n": 1, "settled": 0, "answered": 1, "secs": 12.0},
+        # Malformed / private values must never crash or leak into summary.attention
+        {"ts": 1e20, "kind": "notify", "ping_kind": "Fix login for ACME users", "shown": False, "why": "Fix login for ACME users"},
+        {"ts": day3 + 250, "kind": "ping_open", "ping_kind": "agent-stuck", "via": "Fix login for ACME", "age_s": -5.0},
+        {"ts": 1e20, "kind": "round", "n": -1, "settled": True, "answered": "ACME", "secs": -9.0},
+        # json.loads keeps a 401-digit int ts; math.isfinite() raises OverflowError on it, so real() must short-circuit ints
+        {"ts": 10 ** 400, "kind": "round"},
+    ]
+    app.write_text("".join(json.dumps({"comp": "app", "v": "412", "run": "abcd1234", **r}) + "\n" for r in rows))
+    s = diag.summary(0)
+    att = s["attention"]
+    assert att["shown"] == 7, att
+    assert att["shown_per_day"] == {"days": 3, "median": 2, "p90": 5}, att
+    assert att["suppressed"] == {"quiet": 5, "away": 1, "budget": 1, "other": 1, "policy_board": 1, "policy_desk": 1, "replaced": 1}, att
+    assert att["by_kind"] == {"agent-finished": 3, "agent-stuck": 2, "check-in": 1, "watch": 1}, att
+    assert att["open"] == {"n": 4, "via": {"banner": 1, "glance": 1, "other": 1, "queue": 1}, "median_age_s": 30.0, "p90_age_s": 120.0}, att
+    assert att["rounds"] == {
+        "n": 11,
+        "per_day": {"days": 3, "median": 3, "p90": 4},
+        "decisions": 27,
+        "settled": 13,
+        "answered": 25,
+        "median_secs": 25.0,
+        "p90_secs": 90.0,
+    }, att
+    assert "ACME" not in json.dumps(att)
+
+    # Empty trail
+    assert diag.attention([]) == {
+        "shown": 0, "shown_per_day": {"days": 0}, "suppressed": {}, "by_kind": {}, "open": {"n": 0, "via": {}},
+        "rounds": {"n": 0, "per_day": {"days": 0}, "decisions": 0, "settled": 0, "answered": 0},
+    }
+
+    # Export bundle includes summary.attention and preserves clean notify / ping_open / round events
+    monkeypatch.setattr(diag, "doctor", lambda: {"ok": True, "checks": []})
+    b = diag.bundle(0)
+    assert b["summary"]["attention"]["shown"] == 7 and "ACME" not in json.dumps(b)
+    assert any(e.get("kind") == "notify" and e.get("why") == "quiet" for e in b["events"])
+    assert any(e.get("kind") == "ping_open" and e.get("via") == "banner" for e in b["events"])
+    assert any(e.get("kind") == "round" and e.get("n") == 4 and e.get("settled") == 2 for e in b["events"])
+
+
+def test_outbox_carries_privacy_safe_kind(diag_env, monkeypatch):
+    monkeypatch.setattr(greenlight, "STATE", diag_env)
+    import decisions
+
+    monkeypatch.setattr(decisions, "STATE", diag_env)
+    decisions.clear_cache()
+    (diag_env / "last.json").write_text(json.dumps({
+        "rows": [{"id": "ws-secret", "name": "ws-secret", "project": "acme/x", "next": {"step": "deploy_secret_corp"}}],
+    }))
+    greenlight.ping("Agent stuck\nOptions: retry | stop", key="ws-1", kind="agent-stuck", ask=True)
+    greenlight.ping("Held merges waiting\nOptions: merge | keep", key="@held-merges", ask=True)
+    greenlight.ping("Custom step question\nOptions: go | wait", key="ws-secret", ask=True)
+    greenlight.ping("Explicit custom kind\nOptions: go | wait", key="ws-secret2", kind="deploy_secret_corp", ask=True)
+    evs = greenlight.outbox_events()
+    assert [e.get("ping_kind") for e in evs[-4:]] == ["agent-stuck", "held-merges", "custom", "custom"], evs[-4:]
+    # the app logs ping_kind; the outbox's raw `kind` is #636's delivery-policy key (a private journal, never in the trail)
+    safe = json.dumps([e["ping_kind"] for e in evs[-2:]])
+    assert "deploy_secret_corp" not in safe and "deploy-secret-corp" not in safe
+    # nor does greenlight.py's own `ping` trail event carry the custom step (inferred or passed in)
+    greenlight.ping("Explicit custom kind\nOptions: go | wait", key="ws-secret2", kind="deploy_secret_corp")
+    trail = [e for e in diag.read(0) if e.get("kind") == "ping"]
+    assert [e.get("ping_kind") for e in trail[-5:]] == ["agent-stuck", "held-merges", "custom", "custom", "custom"], trail[-5:]
+    assert "deploy_secret_corp" not in json.dumps(trail) and "deploy-secret-corp" not in json.dumps(trail)
+    # an @-key repeat takes the early "skipped" exit, whose trail event is sanitized too
+    greenlight.ping("Custom repeat\nOptions: go | wait", key="@deploy_secret_corp", kind="deploy_secret_corp")
+    assert greenlight.ping("Custom repeat again\nOptions: go | wait", key="@deploy_secret_corp", kind="deploy_secret_corp") is None
+    skipped = [e for e in diag.read(0) if e.get("kind") == "ping" and e.get("outcome") == "skipped"]
+    assert [e.get("ping_kind") for e in skipped] == ["custom"], skipped
+    # built-in kinds callers pass (ade_basement's trust-prompt, SKILL.md's review-request) keep their own token
+    greenlight.ping("Trust this folder?\nOptions: yes | no", key="ws-t", kind="trust-prompt", ask=True)
+    greenlight.ping("Review requested\nOptions: look | later", key="ws-r", kind="review-request", ask=True)
+    assert [e.get("ping_kind") for e in greenlight.outbox_events()[-2:]] == ["trust-prompt", "review-request"]

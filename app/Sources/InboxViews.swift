@@ -102,7 +102,13 @@ var fieldFill: Color { Color(isDark ? DS.Palette.elementRest : DS.Palette.bgSurf
 struct DSField: TextFieldStyle {
     // Capture the current palette in the style. SwiftUI may keep a field alive when the
     // window changes appearance, even though its text and focus have not changed.
-    private let fill = fieldFill, border = edge, ring = Color(accentSet.ring, dark: isDark)
+    private let fill = fieldFill, border: Color, ring: Color
+    /// invalid: DESIGN.md §10.4's Invalid state, the `status.crashed.border` border (focused too); the caller puts its caption below (Settings › Round times).
+    init(invalid: Bool = false) {
+        let bad = Color(DS.Palette.statusCrashedBorder, dark: isDark)
+        border = invalid ? bad : edge
+        ring = invalid ? bad : Color(accentSet.ring, dark: isDark)
+    }
     func _body(configuration: TextField<Self._Label>) -> some View {
         Box(fill: fill, border: border, ring: ring) { configuration }
     }

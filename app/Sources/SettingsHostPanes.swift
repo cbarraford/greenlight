@@ -101,6 +101,39 @@ extension SettingsView {
     }
     @ViewBuilder var autonomyPane: some View {
         note("Greenlight learns from past answers and asks when it’s unsure.")
+        if let r = c.autonomy, let bars = r.writtenBar { fullSendBarBox(r, bars) }  // first, above The Desk: its (?) and rows are the form's first controls
+        box("The Desk", aside: "Between rounds, desk pings collect quietly and ones that settle on their own are counted in the round banner. Past the daily budget, non-exempt banner pings wait for the next round.") {
+            row("Round times", "Local 24-hour times (HH:MM, comma-separated). Empty turns off scheduled rounds.") {
+                VStack(alignment: .leading, spacing: DS.Space.s4) {
+                    TextField("08:30, 12:30, 16:30, 00:30", text: $c.roundTimesDraft)
+                        .textFieldStyle(DSField(invalid: c.roundTimesError != nil)).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).frame(width: 220)
+                        .accessibilityLabel("Round times")
+                        .accessibilityValue(c.roundTimesError.map { "\(c.roundTimesDraft). Invalid: \($0)" } ?? c.roundTimesDraft)
+                        .onSubmit(c.commitRoundTimes)
+                    if let err = c.roundTimesError {  // §10.4 Invalid: a caption under the field in status.crashed.fg, the words carrying it
+                        Text(err).font(ds(DS.TypeRole.caption)).foregroundColor(Color(DS.Palette.statusCrashedFg, dark: isDark))
+                            .frame(width: 220, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            row("Daily banner budget", "Banners allowed per day outside rounds before pings wait for the next round.") {
+                Picker("Daily banner budget", selection: $c.bannerBudget) {
+                    Text("Rounds only (0)").tag(0)
+                    Text("1 / day").tag(1)
+                    Text("2 / day").tag(2)
+                    Text("3 / day").tag(3)
+                    Text("5 / day").tag(5)
+                    Text("10 / day").tag(10)
+                    Text("Unlimited").tag(-1)
+                }.labelsHidden().fixedSize()
+            }
+            row("Always interrupt", "Ping kinds exempt from the daily banner budget (comma-separated).") {
+                TextField("ci-outage, forge-outage, automation-failed", text: $c.alwaysInterruptDraft)
+                    .textFieldStyle(DSField()).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).frame(width: 220)
+                    .accessibilityLabel("Always interrupt kinds")
+                    .onSubmit(c.commitAlwaysInterrupt)
+            }
+        }.onAppear(perform: c.syncDeskDrafts).onDisappear { c.commitRoundTimes(); c.commitAlwaysInterrupt() }
         Group {
             if let r = c.autonomy {
                 ForEach(r.candidates, id: \.kind) { cand in
@@ -128,7 +161,7 @@ extension SettingsView {
                     }
                 }
                 if let delivery = r.delivery, !delivery.isEmpty {
-                    box("Ping delivery", aside: "Banner raises a notification. Desk lists it in the Decision Queue and glance count with no banner. Board shows it on the workspace's card only. Quiet silences all banners.") {
+                    box("Ping delivery", aside: "Banner raises a notification. Desk lists it in the Decision Queue and glance count with no banner. Board shows it on the workspace's card only. Quiet silences banners; away hours hold them until they end.") {
                         ForEach(delivery, id: \.kind) { item in
                             let title = Self.deliveryTitle[item.kind] ?? Self.kindTitle[item.kind] ?? item.kind
                             row(title, item.kind) {
@@ -158,6 +191,57 @@ extension SettingsView {
                 banner("alert", c.autonomyNote) { Button("Retry", action: c.loadAutonomy) }
             }
         }.onAppear(perform: c.loadAutonomy)
+        awayHoursBox  // the app's own: shown before the host's autonomy loads, and when it can't
+    }
+
+    private func awayInterruptBinding(_ kind: String) -> Binding<Bool> {
+        Binding(
+            get: { c.awayInterruptKinds.contains(kind) },
+            set: { on in
+                var list = c.awayInterruptKinds
+                if on {
+                    if !list.contains(kind) { list.append(kind) }
+                } else {
+                    list.removeAll { $0 == kind }
+                }
+                c.awayInterruptKinds = list
+            }
+        )
+    }
+
+    @ViewBuilder var awayHoursBox: some View {
+        let startStops = AwayHours.timeStops.contains(c.awayStartMinutes) ? AwayHours.timeStops : (AwayHours.timeStops + [c.awayStartMinutes]).sorted()
+        let endStops = AwayHours.timeStops.contains(c.awayEndMinutes) ? AwayHours.timeStops : (AwayHours.timeStops + [c.awayEndMinutes]).sorted()
+        let sameTimes = c.awayStartMinutes == c.awayEndMinutes
+        let hoursHint = !c.awayHoursEnabled
+            ? "Local time on this Mac."
+            : sameTimes
+            ? "Start and end match — no banners are held."
+            : "Local time on this Mac. Held questions wait in the Decision Queue until \(AwayHours.formatMinutes(c.awayEndMinutes))."
+        // Off: what happens to pending questions is said on the toggle's own row, at full contrast, not in the dimmed group below (#643)
+        let toggleHint = c.awayHoursEnabled ? "Default 03:00–08:00 local time."
+            : "Off — banners aren't held, and questions held overnight are shown shortly (once Quiet is off, if it's on)."
+        box("Away hours", aside: "App only: banners are held during these hours while the backend keeps working overnight. Held questions appear when away hours end.") {
+            toggleRow("Hold banners during away hours", toggleHint, $c.awayHoursEnabled)
+            dependent(off: !c.awayHoursEnabled) {
+                row("Hours", hoursHint) {
+                    Picker("Away hours start", selection: $c.awayStartMinutes) {
+                        ForEach(startStops, id: \.self) { Text(AwayHours.formatMinutes($0)).tag($0) }
+                    }.labelsHidden().fixedSize()  // the hidden title is its one accessibility name (#643: a second label read it twice)
+                    Text("to").font(ds(DS.TypeRole.label)).foregroundColor(sub)
+                    Picker("Away hours end", selection: $c.awayEndMinutes) {
+                        ForEach(endStops, id: \.self) { Text(AwayHours.formatMinutes($0)).tag($0) }
+                    }.labelsHidden().fixedSize()
+                }
+                ruled(VStack(alignment: .leading, spacing: DS.Space.s2) {
+                    Text("Always interrupt").font(ds(DS.TypeRole.label)).foregroundColor(sub)
+                    note("These kinds still raise a banner during away hours.")
+                }.padding(.horizontal, DS.Space.s16).padding(.top, DS.Space.s12).padding(.bottom, DS.Space.s4).frame(maxWidth: .infinity, alignment: .leading))
+                ForEach(AwayHours.interruptChoices, id: \.kind) { choice in
+                    toggleRow(choice.title, choice.hint, awayInterruptBinding(choice.kind))
+                }
+            }
+        }
     }
 
     // Projects: the Basement's projects.json on this Mac ([{id, name, repos, dirs, dir?}]), saved as you change them. The one editor for them

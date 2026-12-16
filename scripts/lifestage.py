@@ -414,6 +414,8 @@ def _place_verification(nxt, mr, owner, why):
         return spot("verify", "pipeline-green", "author", "agent", "Fix CI",
                     f"The pipeline failed on {ref}{f' ({jobs})' if jobs else ''}. Start an agent to find the first real error and fix it.", why)
     if step == "no_conflicts":
+        if owner == "ci":
+            return spot("verify", "mergeable", "ci", "others", why=why)
         if nxt.get("cascade"):  # stacks.py: the MR it was stacked on merged (or the stack is malformed)
             return _place_cascade(nxt["cascade"], owner, why, ref, into)
         return spot("verify", "mergeable", "author", "agent", "Fix conflicts", f"{subject} conflicts with {into}. Start an agent to rebase it.", why)

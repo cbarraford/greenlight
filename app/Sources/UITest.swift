@@ -255,6 +255,7 @@ final class UITestServer {
         case "orb": return app.termOrb  // the floating orb's own panel
         case "palette": return app.palettePanel  // the native Command Palette's panel, while it's up
         case "glance": return UITestServer.glanceWin  // the glance in its stand-in panel, once the "glance" step opened it
+        case "popover": return NSApp.windows.first { $0.isVisible && String(describing: type(of: $0)).contains("Popover") }  // a SwiftUI .popover's own window, while it's up
         default:
             if target.hasPrefix("l1:"), target.hasSuffix(":chat"), let id = Int(target.dropFirst(3).dropLast(5)) { return app.l1s[id]?.chatWin }  // an L1's popped-out chat
             return l1(target, app: app)?.w ?? l1Basement(target, app: app) ?? view(target, app: app) ?? termWin(target, app: app) ?? (target.contains(":") ? nil : app.upstairs ? app.window : app.termWindow)
@@ -589,6 +590,8 @@ final class UITestServer {
                 }
                 let round1: (CGFloat) -> Double = { Double(($0 * 10).rounded() / 10) }
                 let panes = UITestServer.settingsScrolls(app.settingsHost)
+                var barList: Any = NSNull()  // null: no report yet, or a host older than #682
+                if let bars = app.greenlight.autonomy?.writtenBar { barList = bars.map { ["id": $0.id, "min": $0.min] as [String: Any] } }
                 done(["ok": true, "width": Int(w), "controls": xs.count, "fields": vs.filter { $0 is NSTextField }.count,
                       "tab": app.greenlight.settingsTab, "launch": app.greenlight.termOpens, "appearance": appearanceMode,
                       "accent": accentName, "size": Int(fontSize),
@@ -596,6 +599,11 @@ final class UITestServer {
                       "formKeys": panes.dropFirst().last.map { UITestServer.keyViews($0.contentView).count } ?? 0,
                       "formHeight": Int(panes.dropFirst().last?.documentView?.frame.height ?? 0),
                       "buttons": vs.filter { $0 is NSButton }.count, "switches": vs.filter { $0 is NSSwitch }.count, "outside": out,
+                      "awayEnabled": app.greenlight.awayHoursEnabled, "awayKinds": app.greenlight.awayInterruptKinds,
+                      // Autonomy › Full send answers: the entries as the host last reported them, the add row's scope, the (?) popover
+                      "bars": barList,
+                      "barDraft": [app.greenlight.barDraftRepo, app.greenlight.barDraftKind], "barHelpOpen": app.greenlight.barHelpOpen,
+                      "popoverShown": NSApp.windows.contains { $0.isVisible && String(describing: type(of: $0)).contains("Popover") },
                       "minX": round1(xs.map(\.minX).min() ?? 0), "maxX": round1(xs.map(\.maxX).max() ?? 0)])
             case "models":  // --text "name\tid" lines: added to the model list as `harness.py models` lists them (call again until `loading` is false:
                 // a list still loading replaces it); --fallbacks [[harness, model, effort]]: the chat model's, as saved; --resetFallbacks true: restore nil
@@ -747,6 +755,26 @@ final class UITestServer {
                       "pending": Dictionary(uniqueKeysWithValues: app.pendingPalette.map { (String($0.key), $0.value.count) })])
             case "lastBanner":  // the userInfo of the banner Core.notify would have posted last (none: --uitest posts no OS banner)
                 done(["ok": true, "info": app.greenlight.lastBanner ?? NSNull()])
+            case "awayClock":  // [--hour H --minute M | --reset true] [--clearBanner true]: pin local clock for away-hours tests
+                if req["clearBanner"] as? Bool == true { app.greenlight.lastBanner = nil }
+                Core.outboxGrace = req["reset"] as? Bool == true ? Core.defaultOutboxGrace : 0  // pinned: what the tail read is caught up (a reconnect's wait is unit-tested)
+                if req["reset"] as? Bool == true {
+                    app.greenlight.awayClock = Core.defaultAwayClock
+                    app.l1s.values.forEach { $0.c.awayClock = Core.defaultAwayClock }
+                } else if let h = req["hour"] as? Int, (0...23).contains(h) {
+                    let m = max(0, min(59, req["minute"] as? Int ?? 0))
+                    var comps = Calendar.current.dateComponents([.year, .month, .day], from: Date())
+                    comps.hour = h; comps.minute = m; comps.second = 0
+                    let pinned = Calendar.current.date(from: comps) ?? Date()
+                    app.greenlight.awayClock = { pinned }
+                    app.l1s.values.forEach { $0.c.awayClock = { pinned } }
+                }
+                let flushed = app.greenlight.flushAwayHeld()
+                app.tick()
+                done(["ok": true, "away": app.greenlight.awayHoursConfig.isAway(at: app.greenlight.awayClock(), calendar: app.greenlight.awayCalendar), "enabled": app.greenlight.awayHoursEnabled,
+                      "start": app.greenlight.awayStartMinutes, "end": app.greenlight.awayEndMinutes,
+                      "interrupt": app.greenlight.awayInterruptKinds, "flushed": flushed,
+                      "lastBanner": app.greenlight.lastBanner ?? NSNull()])
             case "bannerClick":  // --info <a lastBanner's info>: the notification delegate's click on that banner (App.bannerClicked)
                 guard let info = req["info"] as? [String: Any] else { return done(["ok": false, "error": "missing info"]) }
                 app.bannerClicked(info)
@@ -1257,6 +1285,8 @@ extension UITestServer {
         guard let win = window(for: target, app: app) else { return "no window: \(target)" }
         if what.hasPrefix("click:") {
             return click(win, String(what.dropFirst(6)))
+        } else if what.hasPrefix("pick:") {
+            return pick(win, String(what.dropFirst(5)))
         } else if what == "find" {
             guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: ProcessInfo.processInfo.systemUptime,
                                                windowNumber: win.windowNumber, context: nil, characters: "f", charactersIgnoringModifiers: "f",
@@ -1295,6 +1325,34 @@ extension UITestServer {
         return nil
     }
 
+    /// "pick:<control>=<title>": a real click on a pop-up (`control` as click: takes it, e.g. SettingsForm~3; SwiftUI draws its menu
+    /// pickers itself, so they're key views, not NSPopUpButtons) opens the menu it builds, and the item titled so is chosen from that
+    /// menu while it tracks, as a user's pick would be: its own action runs, then the menu closes. An error when no menu opened or it
+    /// has no such item (its titles listed).
+    private func pick(_ win: NSWindow, _ spec: String) -> String? {
+        let parts = spec.split(separator: "=", maxSplits: 1).map(String.init)
+        guard parts.count == 2 else { return "bad pick: \(spec)" }
+        var outcome: String? = "no menu opened"
+        let obs = NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil) { note in
+            guard let menu = note.object as? NSMenu else { return }
+            RunLoop.current.perform(inModes: [.eventTracking, .default, .modalPanel]) {  // inside its tracking loop, once it's up
+                if let i = menu.items.firstIndex(where: { $0.title == parts[1] }) {
+                    menu.performActionForItem(at: i)
+                    outcome = nil
+                } else {
+                    outcome = "no item \(parts[1]) in [\(menu.items.map(\.title).joined(separator: ", "))]"
+                }
+                menu.cancelTracking()
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(obs) }
+        win.contentView?.layoutSubtreeIfNeeded()  // a pick just before this one may have resized the row
+        if let e = click(win, parts[0]) { return e }
+        let until = Date(timeIntervalSinceNow: 2)  // SwiftUI opens its menu on a later turn of the run loop, not in the click
+        while outcome == "no menu opened" && Date() < until { RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05)) }
+        return outcome
+    }
+
     private static func scrollers(_ v: NSView) -> [NSScrollView] {
         ((v as? NSScrollView).map { [$0] } ?? []) + v.subviews.flatMap(scrollers)
     }
@@ -1311,6 +1369,7 @@ extension UITestServer {
     /// controls come and go: InboxOverlay~-1 the inbox footer's Clear all, ~-2 the last Answered row's Ask again.
     static func viewFrame(_ win: NSWindow, _ spec: String) -> NSRect? {
         let byPlace = spec.contains("~"), parts = spec.split(separator: byPlace ? "~" : "#"), name = String(parts.first ?? "")
+        if name == "SettingsSwitch" { return settingsSwitch(win, parts.count == 2 ? Int(parts[1]) : nil) }
         let match: NSView?
         if name == "SettingsForm" || name == "SettingsSidebar", let root = win.contentView {
             let panes = settingsScrolls(root)
@@ -1327,6 +1386,32 @@ extension UITestServer {
         }
         let i = n < 0 ? keys.count + n : n
         return keys.indices.contains(i) ? keys[i].convert(keys[i].bounds, to: nil) : nil
+    }
+
+    /// "SettingsSwitch~n": the n-th switch in the Settings form in reading order (negative from the end), scrolled into view
+    /// first. Switches aren't key views (SettingsForm~n) unless keyboard navigation is on. No frame when it's still outside the
+    /// form's visible clip: a click there would hit nothing. The form's clip view is scrolled here, in the same turn as the click:
+    /// SwiftUI puts back its own offset on a re-render (the `scroll` action's doesn't last), and `scrollToVisible` on a switch
+    /// sent the form to its top, the switch far below the window.
+    private static func settingsSwitch(_ win: NSWindow, _ n: Int?) -> NSRect? {
+        func switches(_ v: NSView) -> [NSView] { (v is NSSwitch && !v.isHiddenOrHasHiddenAncestor ? [v] : []) + v.subviews.flatMap(switches) }
+        guard let n, let root = win.contentView, let scroll = settingsScrolls(root).dropFirst().last, let form = scroll.documentView else { return nil }
+        root.layoutSubtreeIfNeeded()  // a pending re-render leaves the switches' frames stale until then
+        let all = switches(form).sorted {
+            let a = $0.convert($0.bounds, to: nil), b = $1.convert($1.bounds, to: nil)
+            return abs(a.midY - b.midY) > 2 ? a.midY > b.midY : a.minX < b.minX
+        }
+        let i = n < 0 ? all.count + n : n
+        guard all.indices.contains(i) else { return nil }
+        let clip = scroll.contentView, seen = clip.convert(clip.bounds, to: nil), at = all[i].convert(all[i].bounds, to: nil)
+        if !seen.contains(at) {  // centred in the clip, within the form's height (window points: the form's own run off from them)
+            let y = clip.bounds.minY + (seen.midY - at.midY) * (clip.isFlipped ? 1 : -1)
+            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: min(max(0, y), max(0, form.frame.height - clip.bounds.height))))
+            scroll.reflectScrolledClipView(clip)
+            root.layoutSubtreeIfNeeded()
+        }
+        let f = all[i].convert(all[i].bounds, to: nil)
+        return seen.contains(f) ? f : nil
     }
 
     /// The first view in a window whose class name contains `name`, breadth first from the frame view.

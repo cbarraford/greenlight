@@ -1616,8 +1616,8 @@ def _launch_available(launch, agent, pick=None, fallback_order=None, defer_agent
     return _launch_with_login(launch, agent, pick, fallback_order, defer_agent, verifier, local)[:2]
 
 
-def _launch_with_login(launch, agent, pick=None, fallback_order=None, defer_agent=None, verifier=None, local=True):
-    """_launch_available, and the login it started on: (engine, result, subscription)."""
+def _launch_chain(agent, pick, fallback_order, defer_agent, verifier):
+    """Rank the same model candidates for a diagnostic preview and a launch."""
     chain = workspace_chain(pick or (harness.canonical(agent), None, None))
     if fallback_order:
         ranks = {name: i for i, name in enumerate(fallback_order)}
@@ -1626,8 +1626,14 @@ def _launch_with_login(launch, agent, pick=None, fallback_order=None, defer_agen
         chain = [chain[0], *ordered] if pick else ordered  # a saved pick leads; after its failure the builder is last
     if verifier is not None:
         chain = fullsend.verifier_candidates(verifier, chain)
-        if not chain:
-            return None, {"error": "Choose a verifier model different from the Full send model."}, None
+    return chain
+
+
+def _launch_with_login(launch, agent, pick=None, fallback_order=None, defer_agent=None, verifier=None, local=True):
+    """_launch_available, and the login it started on: (engine, result, subscription)."""
+    chain = _launch_chain(agent, pick, fallback_order, defer_agent, verifier)
+    if verifier is not None and not chain:
+        return None, {"error": "Choose a verifier model different from the Full send model."}, None
     ready, skips = harness.subscription_eligible(chain, record=True, local=local)
     error = "No eligible workspace models: " + ", ".join(skips)
     for i, (keyed, model, effort) in enumerate(ready):
@@ -2307,16 +2313,22 @@ def split_label(text):
     return " ".join(head.strip().strip('"*').split()[:4]).rstrip("."), rest.strip().strip('"')
 
 
-def park(name, on):
-    w = next((w for w, _ in live_agents().values() if w["displayName"] == name), None)
-    if not w:
-        import peers  # noqa: PLC0415
-        return {"error": f"no workspace {name}{peers.hint(name)}"}
-    if not on and not greenlight.PARKED_RE.search(w.get("comment") or ""):
-        return {"error": f"{name} has no (parked) in its goal: nothing to unpark (one greenlight parked while it waits comes back by itself)"}
-    goal = " ".join(greenlight.PARKED_RE.sub("", w.get("comment") or "").split())
-    goal = f"{goal} (parked)".strip() if on else goal
-    greenlight.orca("worktree", "set", "--worktree", f"id:{w['worktreeId']}", "--comment", goal)
+def park(name, on, worktree_id=None, *, expected=None):
+    with ws_state.lock() if expected is not None else contextlib.nullcontext():
+        w = next((w for w, _ in live_agents().values() if (w["worktreeId"] == worktree_id if worktree_id else w["displayName"] == name)), None)
+        if not w:
+            import peers  # noqa: PLC0415
+            return {"error": f"no workspace {name}{peers.hint(name)}"}
+        if not on and not greenlight.PARKED_RE.search(w.get("comment") or ""):
+            return {"error": f"{name} has no (parked) in its goal: nothing to unpark (one greenlight parked while it waits comes back by itself)"}
+        goal = " ".join(greenlight.PARKED_RE.sub("", w.get("comment") or "").split())
+        goal = f"{goal} (parked)".strip() if on else goal
+        if expected is not None:
+            import asks  # noqa: PLC0415
+            asks._still_current(expected)
+            if (w.get("comment") or "").strip() != (expected.get("goal") or "").strip():
+                raise asks.StaleAnswer("its live goal changed since you were asked")
+        greenlight.orca("worktree", "set", "--worktree", f"id:{w['worktreeId']}", "--comment", goal)
     hf = greenlight.history_file(name)
     hf.parent.mkdir(parents=True, exist_ok=True)
     with hf.open("a") as h:
@@ -2447,28 +2459,6 @@ def _run_trust_result(w, name, agent, result):
     return out
 
 
-def _pick_run_agent(row, card_key, kind, source, saved, avoid_agent):
-    """Choose (agent, pick, fallback_order, defer_agent) for `dash.run`, rotating off `avoid_agent` when set."""
-    pick = fullsend.route() if (saved and kind != "verify" or source == "ask") and fullsend.is_member(row) else \
-        prompt_agent(row["project"].rsplit("/", 1)[-1], kind) if kind in KINDS and row.get("project") else None  # full send: its model first (orchestrate.route_order)
-    rest, scan_pick = greenlight.CONFIG["agents"], (row.get("next") or {}).get("agent")  # a usage limit falls through rest
-    defer = None
-    if kind == "verify":  # a fresh verifier on another agent than the builder's, saved or not, also before that step or over a
-        import orchestrate  # noqa: PLC0415 - failed verdict; the builder's only when none is left, the one out of tokens last
-        card = ws_state.load(card_key)
-        rest, scan_pick = orchestrate.verifier_order(row, card, rest), None  # the card now: a scan's pick goes stale
-        defer = harness.canonical(orchestrate.last_builder(orchestrate.as_fresh_verifier(row), card,
-                                                           {*harness.H, *greenlight.CONFIG["agents"]}))
-    elif avoid_agent:
-        avoid = harness.canonical(avoid_agent)
-        rest = [a for a in rest if harness.canonical(a) != avoid] + [a for a in rest if harness.canonical(a) == avoid]
-        if rest and harness.canonical(rest[0]) != avoid:
-            pick = scan_pick = None
-        defer = avoid
-    agent = (pick or (None,))[0] or scan_pick or rest[0]  # the prompt's own pick first
-    return agent, pick, (rest if kind == "verify" or avoid_agent else None), defer
-
-
 def _prepare_run(name, prompt, worktree_id, kind, saved, unattended):
     """Validate live worktree/agent state and build the launch context for `run()`."""
     w, ag = next(((w, ag) for w, ag in live_agents().values() if w["worktreeId"] == worktree_id), (None, None)) if worktree_id else \
@@ -2499,7 +2489,7 @@ def _prepare_run(name, prompt, worktree_id, kind, saved, unattended):
     return {"w": w, "row": row, "prompt": prompt, "push_rule": push_rule, "generation": generation}
 
 
-def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, unattended=False, avoid_agent=None):
+def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, unattended=False):
     """Launch an agent in the workspace with `prompt`. Refuses while its agent is working or waiting on an answer.
     saved: start from kind's saved prompt filled for the workspace's MR (the card move's own, filled_prompt), with `prompt`
     appended as extra context: chat and skill dispatches send what the dashboard's buttons send (#446)."""
@@ -2512,7 +2502,17 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
         card = ws_state.load(card_key)
         if note := ws_state.retry_context(card, ws_state.stage_attempts(card, row, check_local=True)):
             prompt = f"{prompt}\n\n{note}"
-    agent, pick, fallback_order, defer = _pick_run_agent(row, card_key, kind, source, saved, avoid_agent)
+    pick = fullsend.route() if (saved and kind != "verify" or source == "ask") and fullsend.is_member(row) else \
+        prompt_agent(row["project"].rsplit("/", 1)[-1], kind) if kind in KINDS and row.get("project") else None  # full send: its model first (orchestrate.route_order)
+    rest, scan_pick = greenlight.CONFIG["agents"], (row.get("next") or {}).get("agent")  # a usage limit falls through rest
+    builder = None
+    if kind == "verify":  # a fresh verifier on another agent than the builder's, saved or not, also before that step or over a
+        import orchestrate  # noqa: PLC0415 - failed verdict; the builder's only when none is left, the one out of tokens last
+        card = ws_state.load(card_key)
+        rest, scan_pick = orchestrate.verifier_order(row, card, rest), None  # the card now: a scan's pick goes stale
+        builder = harness.canonical(orchestrate.last_builder(orchestrate.as_fresh_verifier(row), card,
+                                                             {*harness.H, *greenlight.CONFIG["agents"]}))
+    agent = (pick or (None,))[0] or scan_pick or rest[0]  # the prompt's own pick first
     # ponytail: always a new agent tab; reusing the idle one needs greenlight's empty-input-box check first
     def launch(engine, model, effort, *, retry, subscription=None):
         if generation and fullsend.generation(row) != generation:
@@ -2526,8 +2526,8 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
         return greenlight.orca("agent", "launch", "--agent", engine, "--worktree", f"id:{w['worktreeId']}",
                                "--prompt", prompt + push_rule, *launch_flags((engine, model, effort)),
                                *(["--subscription", subscription] if subscription else []))
-    a, result, sub = _launch_with_login(launch, agent, pick, fallback_order=fallback_order,
-                                        defer_agent=defer, verifier=row if kind == "verify" else None, local=greenlight.is_local(w))
+    a, result, sub = _launch_with_login(launch, agent, pick, fallback_order=rest if kind == "verify" else None,
+                                        defer_agent=builder, verifier=row if kind == "verify" else None, local=greenlight.is_local(w))
     if a is None:
         return result
     if step := _attempt_step(row, kind, saved):
@@ -2545,6 +2545,87 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
     suffix = f" ({result.get('status') or 'sent, waiting on a trust prompt'})" if trust_wait else ""
     with hf.open("a") as h:
         h.write(f"- {time.strftime('%Y-%m-%d %H:%M')} {mr}console → launched {a}{suffix}: {' '.join(prompt.split())[:300]}\n")
+    if trust_wait:
+        return _run_trust_result(w, name, a, result)
+    return {"ok": True, "agent": a}
+
+
+def fresh_order(row, card, avoid):
+    """(agents in launch order, builder) for the loop breaker's fresh agent off `avoid`, the harness that kept getting stuck:
+    config order with `avoid` last. On a fresh verifier's turn run's verify rule holds too (builder None otherwise): the
+    builder after every other agent, so the stuck verifier starts again before the builder ever verifies its own work."""
+    import orchestrate  # noqa: PLC0415
+    agents = greenlight.CONFIG["agents"]
+    if not orchestrate.fresh_verifier(row):  # canonical names (antigravity → agy): _launch_with_login ranks by them
+        canon = list(dict.fromkeys(c for a in agents if (c := harness.canonical(a))))
+        return sorted(canon, key=lambda a: a == avoid), None  # stable: config order otherwise
+    builder = harness.canonical(orchestrate.last_builder(orchestrate.as_fresh_verifier(row), card, {*harness.H, *agents})) or ""
+    return sorted(orchestrate.verifier_order(row, card, agents), key=lambda a: (a == builder, a == avoid)), builder
+
+
+def fresh_candidate(row, card, avoid):
+    """First eligible engine for the ask, including subscription quotas and local availability."""
+    order, builder = fresh_order(row, card, avoid)
+    if not order:
+        return None
+    chain = _launch_chain(order[0], None, order, builder or avoid, row if builder is not None else None)
+    ready, _ = harness.subscription_eligible(chain, local=greenlight.is_local(row))
+    return subscriptions.split(ready[0][0])[0] if ready else None
+
+
+def run_fresh(name, prompt, worktree_id, avoid_agent, *, expected=None):
+    """The loop breaker's "Try another harness or model" answer (#639): a new agent on a configured harness other than
+    `avoid_agent`, the one that kept getting stuck (None: unknown), also in Full send (whose model it was); `avoid_agent`
+    only when no other starts, and on a verifier's turn run's verify rule first (fresh_order). Only asks.run_answers calls
+    it: `run`'s refusals, without its saved-prompt and Full send picks."""
+    w, ag = next(((w, ag) for w, ag in live_agents().values() if w["worktreeId"] == worktree_id), (None, None))
+    if not w:
+        return {"error": f"no workspace {name}"}
+    if ag and ag.get("state") in ("working", "waiting"):
+        return {"error": f"its agent is {ag['state']}; wait for it"}
+    import asks  # noqa: PLC0415
+    row = _scanned_row_for(worktree_id=worktree_id)
+    if expected is not None and row.get("rebase"):
+        raise asks.StaleAnswer("a rebase is in progress")
+    if row.get("rebase") or (not w.get("branch") and fullsend.interrupted(w.get("path"), worktree_id)):
+        return {"error": "Resolve the interrupted rebase before launching another agent."}
+    avoid = harness.canonical(avoid_agent)
+    order, builder = fresh_order(row, ws_state.load(row.get("card") or name), avoid)
+    if not order:
+        return {"error": "No agents configured"}
+    verifier = row if builder is not None else None
+
+    def launch(engine, model, effort, *, retry, subscription=None):
+        # Recheck the live workspace and latest scan after routing on every attempt.
+        with ws_state.lock():
+            fresh, active = next(((item, worker) for item, worker in live_agents().values()
+                                  if item["worktreeId"] == worktree_id), (None, None))
+            if (not fresh or any(fresh.get(k) != w.get(k) for k in ("branch", "comment", "linkedPR", "linkedGitLabMR"))
+                    or (active or {}).get("state") in ("working", "waiting")):
+                raise RuntimeError("The workspace changed before the fallback could start" if retry else "The workspace changed before launch")
+            asks._still_current(expected if expected is not None else row)
+            return greenlight.orca("agent", "launch", "--agent", engine, "--worktree", f"id:{worktree_id}",
+                                   "--prompt", prompt + PUSH_RULE, *launch_flags((engine, model, effort)),
+                                   *(["--subscription", subscription] if subscription else []))
+    a, result, sub = _launch_with_login(launch, order[0], None, fallback_order=order, defer_agent=builder or avoid,
+                                        verifier=verifier, local=greenlight.is_local(w))
+    if a is None:
+        return result
+    mr = row.get("mr") or {}
+    try:  # the agent started: bookkeeping that fails must not read as a failed answer, offered (and launched) again
+        ws_state.record_attempt(row.get("card") or name, step=(row.get("next") or {}).get("step"), sig=ws_state.attempt_sig(row),
+                                agent=a, source="ask", sha=mr.get("sha") or "", mr_iid=mr.get("iid"), subscription=sub)
+    except Exception as e:  # noqa: BLE001 - after a launch, no bookkeeping error may fail the answer
+        diag.event("guard", guard="loop", did="unrecorded", err=type(e).__name__)
+    _clear_suggest_cache(name)
+    trust_wait = isinstance(result, dict) and result.get("waiting") == "trust"
+    hf = greenlight.history_file(name)
+    with contextlib.suppress(OSError):  # the agent started: a history that can't be written must not read as a failed answer
+        hf.parent.mkdir(parents=True, exist_ok=True)
+        with hf.open("a") as h:
+            ref = f"{mr.get('ref') or '!' + str(mr['iid'])} " if mr.get("iid") else ""
+            h.write(f"- {time.strftime('%Y-%m-%d %H:%M')} {ref}loop breaker → launched {a}{f' (not {avoid})' if avoid and harness.canonical(a) != avoid else ''}"
+                    f"{' (waiting on a trust prompt)' if trust_wait else ''}: {' '.join(prompt.split())[:300]}\n")
     if trust_wait:
         return _run_trust_result(w, name, a, result)
     return {"ok": True, "agent": a}
@@ -2590,10 +2671,15 @@ MENU_RE = re.compile(r"^\s*(?:[❯›●▸>]\s*)?(\d)\.\s+(\S.*)$")
 MENU_KEY_RE = re.compile(r"\d")  # what an option click sends: its digit, nothing else
 
 
-def waiting_term(name, done_ok=False):
+def waiting_term(name, done_ok=False, *, wid=None):
     """(worktree, agent, terminal handle, terminal read) for the workspace's waiting agent, or an error string.
-    done_ok: an agent that ended its turn at its prompt ("done") counts too: a chat's reply ends that way."""
-    w, ag = next(((w, ag) for w, ag in live_agents().values() if w["displayName"] == name), (None, None))
+    done_ok: an agent that ended its turn at its prompt ("done") counts too: a chat's reply ends that way.
+    wid: resolve by unique worktreeId instead of bare displayName (required when callers must not collide across repos)."""
+    live = live_agents()
+    if wid:
+        w, ag = live.get(wid) or (None, None)
+    else:
+        w, ag = next(((w, ag) for w, ag in live.values() if w["displayName"] == name), (None, None))
     if not w:
         return f"no workspace {name}"
     state = (ag or {}).get("state")

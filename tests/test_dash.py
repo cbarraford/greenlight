@@ -13,6 +13,7 @@ assert dash.state_of(row(owner="me", step="error"))[0] == "crashed"
 assert dash.state_of(row(owner="me", action="agent logged out: /login"))[0] == "crashed"
 assert dash.state_of(row(agent="working"))[0] == "working"
 assert dash.state_of(row(owner="ci", step="ci_green"))[0] == "working"
+assert dash.state_of(row(owner="ci", step="no_conflicts", action="Checking conflicts")) == ("working", "Checking conflicts")
 assert dash.state_of(row(owner="me", step="ready"))[0] == "raised"
 assert dash.state_of(row(owner="greenlight", step="review_bot"))[0] == "queued"
 assert dash.state_of(row(owner="done", step="done"))[0] == "done"

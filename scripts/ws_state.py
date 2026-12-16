@@ -1279,6 +1279,25 @@ def _resolve_observe_touch(row, touch_prior, same_files_scope, precomputed):
     )
 
 
+def _record_stage_activity(card, stage, sha, target, now):
+    """Include temporary GitHub checks in the timeline without moving the assignment."""
+    last = next((e for e in card.get("activity", []) if e.get("kind") == "stage"), None)
+    previous = card["last_stage"]
+    entered = (card["transitions"] or [{}])[0].get("ts")
+    if last:
+        recorded = str(last.get("summary") or "").split(" → ")[-1]
+        if recorded == previous or recorded.split(" ")[-1] == "no_conflicts/ci":
+            previous, entered = recorded, last.get("ts")
+    # A check can start after a new head arrived without changing the active step.
+    revision_changed = last and sha and (last.get("sha"), last.get("target")) != (sha[:12], target or "")
+    if stage == previous and not revision_changed:
+        return False
+    append_activity(card, f"{previous or '(new)'} → {stage}", kind="stage",
+                    step=stage.split()[-1].split("/")[0], sha=sha, target=target or "",
+                    secs=now - entered if isinstance(entered, int | float) and previous else None)
+    return True
+
+
 def observe(row, contract=None, recs=None, _precomputed_touch=_UNSET):
     """Refresh one card from a scan row. Returns (card, transition) where transition is (old stage, new stage) or None."""
     name, published_key = row["name"], row.get("card")
@@ -1322,6 +1341,13 @@ def observe(row, contract=None, recs=None, _precomputed_touch=_UNSET):
             row["_state_reset"], row["_mr_inconclusive"] = False, True
             return c, None
         flags, old_mr, old_key, new_key, new_target = _detect_card_changes(c, row, old_situation, new_situation, stage, source)
+        # Recomputing mergeability on the same PR head must not erase attempts or invalidate an open decision.
+        if (new_situation[0] == "no_conflicts" and row["next"].get("owner") == "ci" and sha and sha == c.get("sha")
+                and not (flags["mr"] or flags["goal"] or flags["branch"])):
+            row["_state_reset"], row["_mr_inconclusive"] = False, True
+            if _record_stage_activity(c, stage, sha, new_target, now):
+                save(c)
+            return c, None
         _archive_card_state(
             c, old_situation, old_mr, old_key, new_situation,
             goal_changed=flags["goal"], branch_changed=flags["branch"], mr_changed=flags["mr"], mr_goal_changed=flags["mr_goal"],
@@ -1342,16 +1368,13 @@ def observe(row, contract=None, recs=None, _precomputed_touch=_UNSET):
                  goal_contract=goal, goal_source=source, situation_source=json.dumps(new_situation))
         c["assignment_goal_source"] = assignment_goal if row.get("_goal_backfill") and touch_prior.get("id") else source
         _observe_steward(c, row, old_mr, new_situation[3], sha, new_target or "")
+        _record_stage_activity(c, stage, sha, new_target, now)
         if flags["moved"]:
             prev_stage = c["last_stage"]
             if flags["step"]:
                 emit_step_move(row, c["transitions"], prev_stage, stage, now)
-            entered = (c["transitions"] or [{}])[0].get("ts")
             c["transitions"] = [{"ts": now, "from": prev_stage, "to": stage}] + c["transitions"]
             c["last_stage"] = stage
-            append_activity(c, f"{prev_stage or '(new)'} → {stage}", kind="stage",
-                            step=(row.get("next") or {}).get("step") or "", sha=sha, target=new_target or "",
-                            secs=now - entered if isinstance(entered, int | float) and prev_stage else None)
         if touch is not None and touch_current:
             c["touched_files"], c["touched_committed"], c["touched_dirty"] = touch
         elif touch is None and not same_files_scope and touch_current and touch_scope_current:

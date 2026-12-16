@@ -398,8 +398,12 @@ Return it to the board from its row; it leaves on its own once it's merged.
 Full send authorizes audited pushes to your PR branch even when the repository’s ordinary Auto-run setting stops before a push.
 This also applies to saved CI, conflict and review-thread fixes you launch from Center. Your saved prompts stay unchanged.
 Chief checks that the worktree is clean and the remote head is unchanged. A rewritten branch requires an explicit lease and
-a matching Greenlight rebase record or a Git reflog tracing the rebase back to the PR head. A target branch that moves
-forward gets a fresh audit, up to two publishing agents for the same commit before Chief asks you. Missing evidence, a changed PR head, a failed audit, or a separate human decision still
+proof from Greenlight’s rebase record, Git’s reflog or an independent review. A different harness can check the
+commit ranges and trees for conflict resolutions preserving both sides’ intent or a squash declared in the goal.
+Greenlight signs the approval for the exact old and new heads, target and goal. Findings go to you for a decision.
+Before a Full send force-push, Greenlight keeps the old head on the local branch `backup/<branch>-<old head>`.
+The signature detects edits to a receipt. It assumes that processes with access to the signing key in Greenlight’s private state are trusted.
+A target branch that moves forward gets a fresh audit, up to two publishing agents for the same commit before Chief asks you. Missing evidence, a changed PR head, a failed audit, or a separate human decision still
 blocks publication. Withdrawing a workspace cancels its queued push authorization.
 
 If two agent launches leave the same step stuck on the same evidence, Chief pauses and asks once. **Dispatch again**

@@ -187,7 +187,7 @@ def test_diag_summary_contract_shape(tmp_path, monkeypatch):
     monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
     monkeypatch.setattr(diag, "_leak", False)
     s = diag.summary(diag.since("24h"))
-    for key in ("version", "env", "config", "events", "spans"):
+    for key in ("version", "env", "config", "events", "spans", "attention"):
         assert key in s, f"diag.summary() missing key {key!r}"
     # Verify JSON round-trip succeeds cleanly
     encoded = json.dumps(s)

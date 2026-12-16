@@ -329,14 +329,14 @@ def state(title, tail=None, cmd="", _ask_checked=False):
 
 
 def screen(handle):
-    """Non-blank lines of a Basement pane's screen, or None if the pane or session vanished before capture."""
+    """Keep the blank row separating Codex's input from its footer. None if the pane vanished before capture."""
     try:
         out = tmux("capture-pane", "-p", "-t", handle)
     except RuntimeError as e:
         if is_target_gone(e):
             return None
         raise
-    return [x for x in out.splitlines() if x.strip()]
+    return out.splitlines()
 
 
 _STATE_PRIO = {"done": 0, "working": 1, "waiting": 2}
@@ -1097,7 +1097,8 @@ def _pane_agent_status(p, owner=None, recs=None, now_ms=None):
     if needs_tail and tail is None:
         return None, None, None, False, True
     # tmux timestamps have one-second precision. The options can change while the agent stays waiting.
-    options = (m.groups() for line in (tail or [])[-_MENU_WINDOW:] if (m := ade_common.OPTION_RE.match(line)))
+    rows = [line for line in tail or [] if line.strip()]
+    options = (m.groups() for line in rows[-_MENU_WINDOW:] if (m := ade_common.OPTION_RE.match(line)))
     p["menu_h"] = ade_common.said_hash("\n".join(f"{k}. {v}" for k, v in options))
     if ask := prompt_ask(tail or []):  # the pane's own agent names it: Gemini 0.72's trust question is word for word Claude's
         return kind, "waiting", {**ask, "agent": kind}, False, False

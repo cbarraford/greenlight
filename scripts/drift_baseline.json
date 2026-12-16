@@ -134,6 +134,11 @@
   "font_size": 0,
   "radius": 0
  },
+ "app/Sources/SettingsFullSendBar.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
  "app/Sources/SettingsHostPanes.swift": {
   "colour": 0,
   "font_size": 0,

@@ -143,9 +143,14 @@ PARKED_RE = re.compile(r"\(parked\)", re.I)  # parked with no end date, and hidd
 # "pause until !12 merges": parked while that MR is open, back when it merges or closes. Not "hold": that is a merge
 # hold (HOLD_RE). Between the verb and "until" only words for the whole work ("pause this", "park all work"): a part of
 # it ("leave the docs until …", "a pause button until …") is a step of the goal, not a pause of the workspace.
-PAUSE_ON_MR_RE = re.compile(r"\b(?:pause[ds]?|park(?:ed|s)?|leave|set (?:this |it |the work )?aside|(?:do not|don['’]t) work on (?:this|it|the work))"
-                            r"(?:\s+(?:this|it|all|the|work|everything|here|for now))*\s+until\b"
-                            r"(?:(?!\.\s)[^;\n])*?(?:[!#]|merge_requests/|pull/)(\d+)\b(?:(?!\.\s)[^;\n])*?\b(?:merg|land)", re.I)
+_PAUSE_HEAD = (r"\b(?:pause[ds]?|park(?:ed|s)?|leave|set (?:this |it |the work )?aside|(?:do not|don['’]t) work on (?:this|it|the work))"
+               r"(?:\s+(?:this|it|all|the|work|everything|here|for now))*\s+until\b")
+PAUSE_ON_MR_RE = re.compile(_PAUSE_HEAD + r"(?:(?!\.\s)[^;\n])*?(?:[!#]|merge_requests/|pull/)(\d+)\b(?:(?!\.\s)[^;\n])*?\b(?:merg|land)", re.I)
+# The same pause with nothing else in it ("pause until !12 merges.", "… until https://…/pull/12 is merged"): only this much
+# is cut out of a goal once !12 is in (without_pause). Anything between ("until QA signs off and !12 merges", "until !12
+# is reviewed, then don't merge") is another instruction, kept.
+PLAIN_PAUSE_RE = re.compile(f"({_PAUSE_HEAD})" + r"\s+(?:(?:the\s+)?(?:PR|MR|pull request|merge request)\s+)?(?:[!#]|\S*?(?:merge_requests|pull)/)(\d+)"
+                            r"""\s+(?:(?:is|has|has been|gets|got|was)\s+)?(?:merge[ds]?|land(?:s|ed)?)\b(?:([ \t]+and\b)|[.!]?)(?=\s|$|[,;:)\]}"'”’`])""", re.I)
 # The same instructions in my own words, asked of System One (decide.py). A model can only add to what the patterns
 # above find, never take a hold or a draft away; the bar is low for the safe direction (hold, stay draft), high for
 # parking (it hides the workspace) and for a date.
@@ -2442,6 +2447,13 @@ def approvals_needed(mr):
                 or mr.get("detailed_merge_status") in ("not_approved", "requested_changes"))
 
 
+def gh_conflicts(pr):
+    """GitHub can already report DIRTY while mergeable is still UNKNOWN."""
+    if pr.get("mergeStateStatus") == "DIRTY":
+        return True
+    return {"CONFLICTING": True, "MERGEABLE": False}.get(pr.get("mergeable"))
+
+
 def gh_pr(project, number):
     """A GitHub PR in the GitLab MR shape mr_details returns. The gh user (the viewer) becomes ME,
     so every author/approver test in check() and evaluate() reads the same for both forges."""
@@ -2462,11 +2474,14 @@ def gh_pr(project, number):
     requested = [r["requestedReviewer"].get("login") or r["requestedReviewer"].get("name")
                  for r in p["reviewRequests"]["nodes"] if r.get("requestedReviewer")]
     mss, decision = p["mergeStateStatus"], p["reviewDecision"]
+    conflicts = gh_conflicts(p)
     if p["state"] != "OPEN":
-        status = None
+        status, conflicts = None, bool(conflicts)
+    elif conflicts is None:
+        status = "checking"  # Even a draft needs a fresh read after the base moves.
     elif p["isDraft"]:
         status = "draft_status"
-    elif p["mergeable"] == "CONFLICTING" or mss == "DIRTY":
+    elif conflicts:
         status = "conflict"
     elif mss == "BEHIND":
         status = "need_rebase"
@@ -2487,7 +2502,7 @@ def gh_pr(project, number):
               for c in (roll or {}).get("contexts", {}).get("nodes", [])]
     return {
         "iid": p["number"], "web_url": p["url"], "title": p["title"], "description": p.get("body"), "state": GH_STATE[p["state"]], "draft": p["isDraft"],
-        "author": user(p["author"]), "has_conflicts": p["mergeable"] == "CONFLICTING",
+        "author": user(p["author"]), "has_conflicts": conflicts,
         "assignees": [user(a) for a in p["assignees"]["nodes"]],
         "reviewers": [{"username": n} for n in dict.fromkeys(requested + [u for _, u in reviews])],
         "milestone": p["milestone"], "labels": [l["name"] for l in p["labels"]["nodes"]],
@@ -2650,6 +2665,32 @@ def paused_on_mr(text):
     return (m := PAUSE_ON_MR_RE.search(text or "")) and int(m[1]) or None
 
 
+def without_pause(text, n):
+    """The goal with its "pause until !n merges" instructions cut out, to re-read once !n is merged or closed: the
+    satisfied pause must not leave a hold or a park behind (#685). Only a plain pause goes (PLAIN_PAUSE_RE), every one on
+    !n: a hold before it ("hold the merge and pause until …") or after it (", don't merge before QA") stays, and a pause
+    with another condition or instruction inside it stays whole."""
+    def cut(m):
+        if int(m[2]) != n:
+            return m[0]
+        # "Pause until !12 merges and QA signs off" still says "Pause until QA signs off".
+        # An explicit next action ("and ship it") is a continuation, not another condition.
+        # A dot may be inside a hostname or mark its DNS root. Treat it as a full stop only
+        # at the end of the goal or before an explicit next step (". Run the tests.").
+        # A bare verb can start a condition ("Merge checks pass"). Require its object.
+        verb = r"(?:ship|merge|push|deploy)\s+"
+        simple = r"run the tests|resume work"
+        next_step = rf"(?:then|{simple}|{verb}(?:it|this|to\s+[\w/.-]+))\b"
+        end = rf"(?=\s*(?:[!?,;]|$|\.(?:\s*$|\s+{next_step})))"
+        action = rf"\s+(?:then\s+)?(?:{verb}(?:it|this|to\s+[\w/.-]+{end})|{simple})\b"
+        if m[3] and not re.match(action, text[m.end():], re.I):
+            return m[1]
+        return " "
+
+    out = PLAIN_PAUSE_RE.sub(cut, text or "")
+    return re.sub(r"[ \t]{2,}", " ", out).strip()
+
+
 def mr_pause(ws, mr, text):
     """(n, state) when the goal pauses the work until MR n merges; state is opened/merged/closed, or None when the forge
     can't say. None when a "(parked)" (a park by hand wins) or the workspace's own MR is merged or closed.
@@ -2665,6 +2706,15 @@ def intents(ws, mr=None):
     if "_intents" in ws:
         return ws["_intents"]
     text = said(ws, mr or {})
+    pause = mr_pause(ws, mr, text)
+    while pause and pause[1] in ("merged", "closed"):
+        rest = without_pause(text, pause[0])
+        if rest == text:
+            break  # ambiguous instruction, keep it intact
+        text = rest
+        if not (other := paused_on_mr(text)) or other == pause[0]:
+            break
+        pause = mr_pause(ws, mr, text)  # another dependency can still park the workspace
     out = {"is_held": bool(HOLD_RE.search(text)), "stay_draft": bool(KEEP_DRAFT_RE.search(text)),
            "is_parked": bool(PARKED_RE.search(text)), "revisit_date": (m := REVISIT_RE.search(text)) and m[1]}
     decide_mod = _mod("decide")
@@ -2698,8 +2748,14 @@ def intents(ws, mr=None):
                         # A work-stopping "yes" from the model alone needs a second ask to agree: one flaky answer is cached for a day,
                         # and a full-send push sat held on it (#622). A distinct key keeps its own cache entry even when len(asked) == 1;
                         # if the second ask falls back to "local" (uncached), fail closed and retry on the next scan.
-                        again = decide_mod.batch(text, {f"{k}_confirm": asked[k]}).get(f"{k}_confirm")
-                        if again and again["provider"] != "local" and again["prob"] < INTENTS[k][1]:
+                        key, question, threshold = f"{k}_confirm", asked[k], INTENTS[k][1]
+                        if k == "is_parked" and pause and pause[1] in ("merged", "closed"):
+                            # The dependency has ended. Only a confident no can dismiss a separate work restriction.
+                            key, threshold = "independent_park", 1 - threshold
+                            question = {**question, "question": "A dependency has resolved. Does the remaining goal independently "
+                                        "ask to stop work, for example pending approval or another condition?"}
+                        again = decide_mod.batch(text, {key: question}).get(key)
+                        if again and again["provider"] != "local" and again["prob"] < threshold:
                             continue
                     out[k] = True
     if model_on and not out["revisit_date"]:
@@ -2709,10 +2765,8 @@ def intents(ws, mr=None):
         resumes_work = prior.get("resumes_work", resumes_work)
     if resumes_work and not PARKED_RE.search(text) and not re.search(r"\bindefinitely\b|until (?:I|you) unpark", text, re.I):
         out["is_parked"] = False  # a dated work pause ends on its date; a dated status check does not unpark work
-    if pause := mr_pause(ws, mr, text):
+    if pause:
         out["paused_on"] = pause
-        if pause[1] in ("merged", "closed"):
-            out["is_parked"] = False  # the MR it waited on is in (or gone): back to work, whatever the model read as a park
     ws["_intents"] = out
     if out["revisit_date"]:
         ws["_revisit"] = {"text": text, "date": out["revisit_date"], "resumes_work": bool(resumes_work)}
@@ -3022,6 +3076,8 @@ def check(step, mr, ws, milestone):
     if step == "ci_green":
         return _check_pipeline(mr)
     if step == "no_conflicts":
+        if mr.get("_forge") == "github" and mr["has_conflicts"] is None:
+            return "ci", "Waiting for GitHub to check for conflicts", None
         return ("agent", "Rebase Branch (merge conflicts)", None) if mr["has_conflicts"] else None
     if step == "verified":
         return _check_verify(ws["project"], mr, ws)
@@ -3261,12 +3317,19 @@ def _own_reflog(path, branch):
 
 
 CODEX_TOOL_ROW = re.compile(r"• (?:Ran|Explored|Edited|Read|Searched|Called|Waited|Added|Deleted|Updated Plan|Listed)\b")
+COMPLETE_RE = re.compile(r"^(?:I )?(?:Done|Fixed|Added|Updated|Implemented|Completed|Resolved|Built|Verified|Repaired|Refactored|Wrote|Ran|Finished|Changes complete|Tests passed|"
+                         r"(?:The (?:fix|changes|work|task)|Everything) (?:is|are) (?:in place|done|complete|ready))\b", re.I)
+SUGGESTION_RE = re.compile(r"(?:^|[.!]\s+)(?:(?:Suggested\s+next\s+step|Next):|I\s+(?:suggest|recommend))\s+\S", re.I | re.M)
+HANDOFF_HOLD_RE = re.compile(r"\b(?:blocked|paused|waiting|awaiting|needs?|permission|approval|sign(?:s|ed)?[ -]?off|"
+                             r"you(?! can\b)|your (?:action|response|choice|turn|consent|help|feedback|selection|preference|vote|review|instructions)|"
+                             r"authori[sz](?:e|ation)|consent|confirmation|require[ds]?|must be granted)\b|"
+                             r"(?:^|[.!:;]\s+)(?:hold|allow|grant|accept|click|tap|paste|enter|type|press|send|provide|do(?: not|n['’]t))\b", re.I)
 
 
 def _final_message(ag, visible):
     """The rows of the agent's last message above its input box (visible[-1]), without the rows printed after it
     (Claude's "· done" line; Codex's work time and quota notices). [] when the last thing shown isn't a message."""
-    rows = list(visible[:-1])
+    rows = visible[:ade_common.reply_end(visible, len(visible) - 1)]
     while rows and (not rows[-1].strip() or re.match(r"\s*(?:Worked for\b|⚠)", rows[-1])
                     or (ag.get("type") == "claude" and " · done " in rows[-1])):
         rows.pop()
@@ -3275,7 +3338,24 @@ def _final_message(ag, visible):
         if start is None or any(x.startswith(("›", "■")) for x in rows[start:]):  # you wrote, or stopped it, since
             return []
         tool = CODEX_TOOL_ROW.match(rows[start]) and any(x.lstrip().startswith("└") for x in rows[start + 1:start + 3])
-        return [] if tool else rows[start:]
+        msg = [] if tool else rows[start:]
+        end = len(msg)
+        if end and msg[-1].strip() == "Next: none":
+            end -= 1
+        if end >= 2 and msg[end - 1].endswith("?"):
+            # Rejoin a word only inside a known push question. A lost space in the lead could hide a directive.
+            width, tail = ade_common.pane_width(msg[:end]), msg[end - 1]
+            for i in range(end - 2, -1, -1):
+                left = msg[i]
+                if not (rest := ade_common.wrapped_rest(left, tail, width)):
+                    break
+                tail = left + rest
+                prefix = left.strip().removeprefix("• ")
+                ask = PUSH_ASK_RE.fullmatch(prefix + rest)
+                if ask and len(prefix) > len(ask["lead"] or ""):
+                    msg[i:end] = [tail]
+                    break
+        return msg
     out: list[str] = []
     for line in reversed(rows):
         out.insert(0, line.removeprefix("● "))
@@ -3287,6 +3367,17 @@ def _final_message(ag, visible):
 def _completed_handoff(ws, visible):
     """A model can mistake a completed handoff to the builder for an interactive prompt."""
     ag, nxt, mr = ws["agent"], ws["next"], ws.get("mr") or {}
+    if nxt.get("owner") != "agent" or ag.get("state") != "done" or ag.get("asking") or ag.get("shells") or ag.get("external"):
+        return False
+    reply = (ag.get("said") or "").strip()
+    if ag.get("type") == "claude" and nxt.get("step") != "verified":
+        msg = [x.strip().removeprefix("⏺ ") for x in _final_message(ag, visible)]
+        text = " ".join(msg)
+        completed = COMPLETE_RE.match(text) or re.match(r"(?:Pushed|All (?:tests|checks) passed)\b", text, re.I)
+        # A suggested follow-up can't dismiss a request in the report or the transcript.
+        return bool(completed and SUGGESTION_RE.search("\n".join(msg)) and "/goal Fix the verifier's defects" not in text
+                    and not any(REPLY_ASKS_RE.search(x) or DIRECTIVE_RE.search(x) or HANDOFF_HOLD_RE.search(x) or ade_common.ASK_RE.search(x)
+                                for x in [*msg, text, reply]))
     shown = ag.get("type") == "codex" or (ag.get("type") == "claude" and len(visible) >= 3 and " · done " in visible[-2])
     raw = _final_message(ag, visible) if shown else []
     msg = [x.strip().removeprefix("• ") for x in raw]
@@ -3294,7 +3385,7 @@ def _completed_handoff(ws, visible):
         # The ADE keeps no transcript for Codex: its last message on screen is the whole reply.
         text = " ".join(x for x in msg[:-1] if x)
         return push_only(text) and _full_send_push_question(ws, text)
-    v, reply = mr.get("verify") or {}, (ag.get("said") or "").strip()
+    v = mr.get("verify") or {}
     marker = rf"Next: /goal Fix the verifier's defects on PR #{re.escape(str(mr.get('iid')))}\b"
     at = next((i for i in range(len(msg) - 1, -1, -1) if msg[i].startswith("Next:")), len(msg))
     # a narrow pane wraps the handoff line onto indented rows of its own (a later reply starts with its own bullet)
@@ -3306,8 +3397,7 @@ def _completed_handoff(ws, visible):
     lines = [x.strip() for x in reply.split("\n") if x.strip()]
     # a report names its defects in any words; a question or an imperative sentence asks you something. The handoff
     # line itself names the fix, not a question, and must name this PR, from a transcript or the screen alike
-    if (nxt.get("owner") != "agent" or nxt.get("step") != "verified" or ag.get("state") != "done"
-            or ag.get("asking") or ag.get("shells") or ag.get("external") or "?" in reply
+    if (nxt.get("step") != "verified" or "?" in reply
             or not lines or not (m := re.match(marker, lines[-1]))
             or DIRECTIVE_RE.search(" ".join([*lines[:-1], lines[-1][m.end():]]))):  # rows after Next: too (joined as its wrap)
         return False
@@ -3330,12 +3420,21 @@ PUSH_ASK_RE = re.compile(r"(?P<lead>.*[.!:]\s+)?(?:Waiting for confirmation to p
                          r"(?: (?:it|this|these commits|the commits|the changes|the branch|the rebased branch))?(?: now)?\?)", re.I | re.S)
 
 
+# all a reply may say after its push question: a thank-you, nothing that could be another request
+SIGN_OFF_RE = re.compile(r"(?:thanks|thank you|cheers)(?: (?:again|so much|for (?:your|the) (?:help|input|patience|time|review)"
+                         r"(?: earlier)?))?[.!]*", re.I)
+
+
 def push_only(question, said=""):
-    """The question, and the reply it ends, ask nothing but push approval (Full send gives that)."""
-    question = re.sub(r"\s+Next: none$", "", (question or "").strip()).strip()  # a stored question is flattened
+    """The question, and the reply it ends (or comes before a bare thank-you in), ask nothing but push approval (Full send
+    gives that). Read flattened, so the scan and the ping read a reply alike."""
+    question, said = (re.sub(r"\s*Next: none$", "", " ".join(str(x or "").split())).strip() for x in (question, said))
     ask = PUSH_ASK_RE.fullmatch(question)
-    rest = [(said or "").removesuffix(question).strip(), (ask["lead"] or "").strip() if ask else ""]
-    return bool(ask) and not any(LEAD_ASKS_RE.search(x) or DIRECTIVE_RE.search(x) for x in rest)
+    at = said.rfind(question) if question else -1
+    before, after = (said[:at].strip(), said[at + len(question):].strip()) if at >= 0 else (said, "")
+    rest = [before, (ask["lead"] or "").strip() if ask else ""]
+    return (bool(ask) and not any(LEAD_ASKS_RE.search(x) or DIRECTIVE_RE.search(x) for x in rest)
+            and (not after or bool(SIGN_OFF_RE.fullmatch(after))))
 
 
 def _full_send_push_question(ws, question):
@@ -3351,8 +3450,8 @@ def _full_send_push_question(ws, question):
     key = (fullsend.entry(ws) or {}).get("card")
     if not key:
         return False
-    plan = orchestrate._recover_local(ws, ws_state.load(key))
-    return bool(plan and plan.get("publish") and not (plan.get("fast_forward") and "rebased history" in question.lower()))
+    plan = orchestrate._recover_local({**ws, "card": key}, ws_state.load(key))  # a scan keys its rows after this overlay
+    return bool(plan and plan.get("publish") and not (plan.get("fast_forward") and "rebased history" in " ".join(question.lower().split())))
 
 
 def _rebase_question(row, terminals):
@@ -3439,15 +3538,16 @@ def screen(ws, terminals):
             # indented "  > " line; a picker's row: none of them is an empty box
             (prompt == "┃" and agent_type == "opencode") or
             (inner[:1] in "❯›>" and not ade_common.OPTION_RE.match(inner) and not ade_common.draft(shown)))
-        if (seen["state"] == "waiting_for_user" and not seen.get("ask") and idle_prompt
+        if (seen["state"] == "waiting_for_user" and seen.get("provider") != "local" and not seen.get("ask") and idle_prompt
                 and (prompt in ("❯", "›") or inner[:1] in "❯›" and ade_common.PLACEHOLDER_RE.match(inner[1:].strip()))
                 and _completed_handoff(ws, visible)):  # an empty box, or Codex's placeholder in it
             seen["state"] = "finished"
         seen["idle_prompt"] = bool(idle_prompt)
+        if agent_type == "codex" and idle_prompt and not seen.get("ask"):
+            # the ADE keeps no transcript for Codex: the reply it ended its turn on is its last message on screen
+            seen["reply"] = "\n".join(x.strip().removeprefix("• ") for x in _final_message(ws["agent"], visible)).strip()
         if len(visible) >= 2:
-            completed = re.match(r"^(?:I )?(?:Done|Fixed|Added|Updated|Implemented|Completed|Resolved|Built|Verified|Repaired|Refactored|Wrote|Ran|Finished|Changes complete|Tests passed|"
-                                 r"(?:The (?:fix|changes|work|task)|Everything) (?:is|are) (?:in place|done|complete|ready))\b", visible[-2].strip(), re.I)
-            seen["idle_complete"] = bool(idle_prompt and completed)
+            seen["idle_complete"] = bool(idle_prompt and COMPLETE_RE.match(visible[-2].strip()))
     ws["agent"]["screen"] = {k: seen[k] for k in ("state", "prob", "provider")}
     if seen["state"] == "rate_limited" and seen["prob"] >= SURE:
         note_limit(agent_type or terms[0].get("agentIdentity"), lines, terms[0].get("lastOutputAt"),
@@ -3736,11 +3836,13 @@ def _waiting_agent(ws, state):
     return True
 
 
-def _wait_at_prompt(ws):
+def _wait_at_prompt(ws, keep=False):
+    """keep: a push ask never replaces a real question saved earlier (as _hold_reply's)."""
     ag = ws["agent"]
     ag["state"] = "waiting"
     ws["next"].update(owner="me", action=waiting_action(ag, f" in {ag['terminal']}") + _diverged_note(ws))
-    remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "", **_born(ag))
+    if not keep:
+        remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "", **_born(ag))
 
 
 def _interruption_action(ag, state):
@@ -3817,18 +3919,23 @@ def _dispatch_step(ws, state, idle, at_prompt=False):
 
 def _wait_on_screen(ws, at_prompt):
     ag = ws["agent"]
-    if ag["state"] == "done" and not ag.get("asking") and (q := ask_para(ag.get("said"))):
-        if at_prompt and _full_send_push_question(ws, q):
+    if at_prompt and ag["state"] == "done" and not ag.get("asking") and (q := ask_para(ag.get("said"))):
+        # its empty box shows the reply is what it waits on (else a prompt no reader names is, not the reply above it)
+        if _full_send_push_question(ws, q):
             return
         reply_asking(ag, q)  # the screen, not reply_ask, saw its reply ask: same ask, so the dashboard holds it too
-    _wait_at_prompt(ws)
+        ws["next"]["held_from"] = ws["next"].get("owner")  # the step it hands back to, as _hold_reply's
+    import orchestrate  # noqa: PLC0415
+    saving = prompt_text(ag) or ag.get("last") or ""  # what _wait_at_prompt would save over an unanswered question
+    push = push_only(saving) or push_only(ask_para(saving), saving)  # whole, or its asking paragraph (a thank-you after it)
+    _wait_at_prompt(ws, keep=push and bool(orchestrate.open_question(ws)))
 
 
 def _hold_reply(ws, q):
     """Nothing dispatches over a reply's question: the next worker wouldn't know what was asked."""
     ag = ws["agent"]
     reply_asking(ag, q)
-    ws["next"].update(owner="me", action=waiting_action(ag))
+    ws["next"].update(owner="me", action=waiting_action(ag), held_from=ws["next"].get("owner"))  # the step it hands back to
     import orchestrate  # noqa: PLC0415
     if not (push_only(q) and orchestrate.open_question(ws)):  # a push ask never replaces a real question saved earlier
         remember_ask(ws.get("id"), prompt_text(ag), **_born(ag))
@@ -3863,6 +3970,11 @@ def agent_overlay(ws, terminals):
     state = seen["state"] if seen and seen["prob"] >= SURE else None
     if state == "working" and seen.get("provider") != "local" and not seen.get("spinner") and _verdict_in_session(ws):
         state = None  # its verdict is in for this head: a model's "working" alone (no spinner, shells) doesn't hold the next step
+    if (ag["state"] in ("waiting", "done") and nxt["owner"] == "agent" and state == "waiting_for_user" and seen.get("reply")
+            and not seen.get("ask") and not ag.get("asking") and not ag.get("said")):
+        # Native inventory drops blank lines and can call the same Codex reply waiting or done. Recover it so a
+        # push question in it is a reply's, and your "Push it" hands the step back like a structured reply's (issue 665)
+        ag.update(state="done", said=seen["reply"], last=seen["reply"][-400:])
     if ag["state"] == "waiting" and _waiting_agent(ws, state):
         return
     at_prompt = bool(seen and seen.get("idle_prompt") and not seen.get("ask"))
@@ -4471,7 +4583,7 @@ def mr_summary(r, mr):
         # Basement card byline: forge avatars, username on hover
         "by": _face(mr["author"]), "assignees": [_face(a) for a in mr.get("assignees") or []],
         # hex signals (dashboard): as of this scan
-        "pipeline": (mr.get("head_pipeline") or {}).get("status"), "conflicts": bool(mr.get("has_conflicts")),
+        "pipeline": (mr.get("head_pipeline") or {}).get("status"), "conflicts": mr.get("has_conflicts", False),
         "threads": len(unresolved(mr)), "approvals": len(mr.get("_approved_by", [])),
         "threads_fingerprint": hashlib.sha1(json.dumps(sorted(thread_line(d) for d in unresolved(mr))).encode()).hexdigest()[:12],
         "approvals_required": mr.get("_approvals_required", 0), "mergeable": mr.get("detailed_merge_status") == "mergeable", "rebase": mr.get("detailed_merge_status") == "need_rebase",
@@ -4950,18 +5062,19 @@ def pinged(update=None):
     os.replace(tmp, f)
 
 
-def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False):
+def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False):
     """Serialize the decision, audit and outbox path across concurrent scans. A question about a Full send workspace goes out as
     asks.compose writes it. auto_ok: its first option may be given for you though it's an `ask`. reuse: a record whose answers this repeats.
-    never_auto: an `ask` whose written answers are never given for you either (you opened its answer window: asks.write_for)."""
-    ask = ask or never_auto
+    never_auto: an `ask` whose written answers are never given for you either (you opened its answer window: asks.write_for).
+    verbatim: ask the original question directly so a model cannot paraphrase or omit findings."""
+    ask = ask or never_auto or verbatim
     _ensure_state_dir()
     q = None
     if reuse and reuse.get("acts"):
         q = {f: reuse[f] for f in ("options", "shown", "acts")} | {"text": f"{text}\nOptions: {' | '.join(reuse['shown'])}", "raw": text, "auto": None}
         if reuse.get("loop_breaker"):
             q["loop_breaker"] = True
-    elif not proactive and not (key or "").startswith("@undo:") and _full_send_of([*([key] if key and not key.startswith("@") else []), *ws]):
+    elif not verbatim and not proactive and not (key or "").startswith("@undo:") and _full_send_of([*([key] if key and not key.startswith("@") else []), *ws]):
         try:  # before the lock: a model writes it
             q = _mod("asks").compose(text, key, ws, kind, ask, auto_ok, never_auto=never_auto)
         except Exception as e:  # noqa: BLE001 - the caller's own question still goes out
@@ -4970,7 +5083,7 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
         q = q | {"auto": None}
     with (STATE / "ping.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return _ping(text, key, ws, kind, proactive, ask, q, reuse=bool(reuse), never_auto=never_auto)
+        return _ping(text, key, ws, kind, proactive, ask, q, reuse=bool(reuse), never_auto=never_auto or verbatim)
 
 
 def _full_send_of(keys, *, generation=False):
@@ -4997,22 +5110,54 @@ def _log_full_send_call(fs, prop, kind, audit_id):
         print(f"full send log: {e}", file=sys.stderr)
 
 
+_KNOWN_PING_KINDS = frozenset(
+    diag.STEPS
+    | {s.replace("_", "-") for s in diag.STEPS}
+    | {"agent-stuck", "agent-stalled", "agent-waiting", "asked", "audit-blocked", "auth-outage", "automation-failed",
+       "bughunt-summary", "check-in", "ci-outage", "cleanup", "delete-workspace", "forge-outage", "keep-draft",
+       "merge-held", "milestone", "proactive", "rereview", "review-request", "review-verdict", "signoff", "trust", "trust-prompt", "watch",
+       "custom", "other"}
+)
+
+
+def _outbox_kind(kind, key, decision_ws, text, decisions_mod, resolved=None):
+    """The outbox's `ping_kind`: a privacy-safe token the app logs in the diag trail (never a custom lifecycle step or workspace name).
+    The outbox's own `kind` stays the raw kind delivery policy keys on (#636). resolved: kind_of()'s answer when the caller has it."""
+    if kind:
+        s = decisions_mod.slug(kind)
+        return s if s in _KNOWN_PING_KINDS else "custom"
+    k = resolved or decisions_mod.kind_of(kind, key, decisions_mod.situations(decision_ws, text))
+    if key and key.startswith("@"):
+        return k if diag.token(k) else "other"
+    return k if k in _KNOWN_PING_KINDS else "custom"
+
+
+def _trail_kind(kind, decisions_mod):
+    """A caller's kind for the diag trail: a known kind's slug, else "custom" (None stays None)."""
+    return _outbox_kind(kind, None, (), "", decisions_mod) if kind else None
+
+
 def delivery_policy(kind, cfg=None):
     """Return the delivery policy ('banner', 'desk', or 'board') for a ping kind from config.json + defaults."""
     return _mod("autonomy").delivery_policy(kind, cfg=cfg, state=STATE)
 
 
-def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta=None):
+def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta):
     """Record and deliver asks.compose's question, or the answer it gives itself. An answer that is the caller's own option comes
     back as {"auto": option}, for the caller to act on; any other is carried out by asks.run_answers."""
     decisions_mod = _mod("decisions")
     ev = ({"text": q["text"], "raw": q["raw"]} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {})
-          | (delivery_meta or {}))
+          | delivery_meta)
+    conf = q.get("confidence")  # the writer's; none on a repeat of an earlier record's answers
     extra = {f: q[f] for f in ("options", "shown", "acts", "raw")} | ({"loop_breaker": True} if q.get("loop") or q.get("loop_breaker") else {})
-    rid = decisions_mod.asked(q["text"], "ping", key, decision_ws, kind, extra=extra)
+    rid = decisions_mod.asked(q["text"], "ping", key, decision_ws, kind, extra=extra
+                              | ({"confidence": conf, "sure": q.get("sure")} if conf is not None else {}))  # sure None too: this asking's own
+    if q["auto"] is not None and q.get("kind") and decisions_mod.slug(next((r["kind"] for r in decisions_mod.load() if r["id"] == rid), "")) != q["kind"]:
+        q = q | {"auto": None}  # the scan moved on while the model wrote: the record isn't the kind the bar and NEVER_AUTO saw
     if q["auto"] is not None:
         act = q["acts"][q["auto"]]
-        a = _mod("autonomy").act(rid, {"choice": act["label"], "kind": kind, "prob": None, "provider": "fullsend"}, q["text"], key, display_ws)
+        a = _mod("autonomy").act(rid, {"choice": act["label"], "kind": kind, "prob": conf, "provider": "fullsend", "raw": q["raw"]}, q["text"], key,
+                                 display_ws)
         outbox({"record": rid, "auto": {"id": a["id"], "choice": act["label"]}} | ev)
         _log_full_send_call(_full_send_of(decision_ws), {"choice": act["label"]}, kind, a["id"])
         if act["id"].startswith("o"):
@@ -5030,13 +5175,16 @@ def _recover_auto(text, key, decisions_mod, autonomy_mod):
     for a in reversed(autonomy_mod.audit_log()):
         r = records.get(a.get("record"))
         if (a.get("act") == "auto" and not a.get("undone") and not a.get("cancelled") and a.get("key") == key
-                and text in (a.get("text"), r and r.get("raw"))  # a composed question's audit holds the text asks.py wrote
+                # a composed question's audit holds the text asks.py wrote, and the caller's text that earned the answer (a re-asked
+                # record keeps its first caller's raw)
+                and text in (a.get("text"), a["raw"] if "raw" in a else r and r.get("raw"))
                 and a.get("ts", 0) > time.time() - FLAP and r and r.get("answer_via") == "auto"):
             if any(e.get("auto", {}).get("id") == a["id"] for e in outbox_events()):
                 return None
             rec_kind = a.get("kind") or r.get("kind")
             outbox({"text": text, "key": key, "ws": a.get("ws") or [],
                     "delivery": delivery_policy(rec_kind), **({"kind": rec_kind} if rec_kind else {}),
+                    "ping_kind": _outbox_kind(rec_kind, key, a.get("ws") or [], text, decisions_mod),
                     "auto": {"id": a["id"], "choice": a["choice"], "prob": a["prob"]}})
             print(f"auto: {a['choice']}  (recovered; undo: autonomy.py undo {a['id']}). Act on it now as the user's answer.")
             return {"auto": a["choice"], "id": a["id"]}
@@ -5104,22 +5252,40 @@ def _deliver(ev, decision_ws, kind, prop, ask):
     return {"asked": rid} if rid or ask else None
 
 
-def _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, autonomy_mod, delivery_meta=None):
+def _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, autonomy_mod, delivery_meta):
     """Log the loop-breaker hold once and deliver the diagnostic ask with its actions (never auto-answered)."""
+    if q and q.get("loop") and q["loop"] != autonomy_mod.loop_state(slug, ws=decision_ws, text=text):
+        return None  # the loop changed while waiting for ping.lock, let the next tick ask from current state
     autonomy_mod.record_loop_hold(loop, slug or kind, text, key, display_ws)
     diag_q = q if q and q.get("loop") else _mod("asks").diagnostic_ask(raw=text, loop=loop, ws=decision_ws)
     return _send_composed(diag_q, key, display_ws, decision_ws, kind, delivery_meta)
 
 
-def _loop_for_ping(prop, slug, key, decision_ws, text, reuse, never_auto, autonomy_mod):
-    """Loop-breaker state for a ping (from `prop`, or directly for an `ask=True` agent-stuck ping)."""
-    if reuse or never_auto or (key or "").startswith("@undo:"):
+def _loop_for_ping(prop, slug, key, decision_ws, text, reuse, never_auto, autonomy_mod, ask=False):
+    """Loop-breaker state for a ping (from `prop`, or directly for an `ask=True` stuck fork: autonomy.loop_applies)."""
+    if reuse or never_auto or (key or "").startswith("@undo:") or not autonomy_mod.loop_applies(text, ask):
         return None
     if (prop or {}).get("loop"):
         return prop["loop"]
     if slug == "agent-stuck":
         return autonomy_mod.loop_state(slug, ws=decision_ws, text=text)
     return None
+
+
+def _drop_looped_auto(q, slug, decision_ws, text, autonomy_mod):
+    """q without its auto answer when the step started looping while the model wrote it (checked under ping.lock): a
+    question with answers of its own (Push it) is never answered for you on a looping step."""
+    if q.get("auto") is not None and slug == "agent-stuck" and autonomy_mod.loop_state(slug, ws=decision_ws, text=text):
+        return q | {"auto": None}
+    return q
+
+
+def _checked_loop(prop, q, *args):
+    """Keep the original question manual when history is unavailable."""
+    try:
+        return _loop_for_ping(prop, *args), prop, q
+    except OSError:
+        return None, None, None
 
 
 def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, *, reuse=False, never_auto=False):
@@ -5131,10 +5297,10 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
     decisions_mod, autonomy_mod = _mod("decisions"), _mod("autonomy")
     if key and not ask:
         if back := _recover_auto(text, key, decisions_mod, autonomy_mod):
-            diag.event("ping", ping_kind=kind, ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="recovered")
+            diag.event("ping", ping_kind=_trail_kind(kind, decisions_mod), ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="recovered")
             return back
         if why := _asked_lately(text, key):
-            diag.event("ping", ping_kind=kind, ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="skipped")
+            diag.event("ping", ping_kind=_trail_kind(kind, decisions_mod), ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="skipped")
             print(f"skipped: {why}")
             return None
     names, raw_ws = scanned_names(), list(ws)
@@ -5145,19 +5311,21 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
     if proactive and not slug:
         kind = slug = "proactive"
     if (proactive or slug in autonomy_mod.PROACTIVE) and (g := _held_by_gate(slug, text, key, autonomy_mod)):
-        diag.event("ping", ping_kind=slug or kind, ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="held")
+        diag.event("ping", ping_kind=_trail_kind(slug, decisions_mod), ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="held")
         return {"held": g}
     eff_kind = slug or decisions_mod.kind_of(kind, key, decisions_mod.situations(decision_ws, text))
     policy = delivery_policy(eff_kind)
-    diag.event("ping", ping_kind=eff_kind or kind, ws_n=len(ws or ()), proactive=proactive, ask=ask, delivery=policy)
-    delivery_meta = {"delivery": policy} | ({"kind": eff_kind} if eff_kind else {})
+    ping_kind = _outbox_kind(kind, key, decision_ws, text, decisions_mod, resolved=eff_kind)
+    diag.event("ping", ping_kind=ping_kind, ws_n=len(ws or ()), proactive=proactive, ask=ask, delivery=policy)
+    delivery_meta = {"delivery": policy, "ping_kind": ping_kind} | ({"kind": eff_kind} if eff_kind else {})
     if q and (q.get("loop") or ask or not slug):
-        if loop := (q.get("loop") or (_loop_for_ping(None, slug, key, decision_ws, text, reuse, never_auto, autonomy_mod) if q.get("auto") is not None else None)):
+        if loop := (q.get("loop") or (_loop_for_ping(None, slug, key, decision_ws, text, reuse, never_auto, autonomy_mod, ask) if q.get("auto") is not None else None)):
             return _send_loop_hold(loop, q if q.get("loop") else None, text, key, display_ws, decision_ws, slug, kind, autonomy_mod, delivery_meta)
-        return _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta)
+        return _send_composed(_drop_looped_auto(q, eff_kind, decision_ws, text, autonomy_mod), key, display_ws, decision_ws, kind, delivery_meta)
     fs = _full_send_of(decision_ws, generation=True) if slug and not ask else None
     prop = None if ask or not slug else autonomy_mod.quiet_propose(slug, text, full_send=fs and fs[1], ws=decision_ws)
-    if loop := _loop_for_ping(prop, slug, key, decision_ws, text, reuse, never_auto, autonomy_mod):
+    loop, prop, q = _checked_loop(prop, q, slug, key, decision_ws, text, reuse, never_auto, autonomy_mod, ask)
+    if loop:
         return _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, autonomy_mod, delivery_meta)
     ev = {"text": text} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {}) | delivery_meta
     if prop and prop["tier"] == 1:
@@ -5378,6 +5546,24 @@ def _load_stale_ping_context(open_pings, ws_prefixes):
     return undo_ws, stuck_ws, stuck_ids, group_ws, asked, stuck_recs
 
 
+def _holds_undo(row, key):
+    """A diff re-review hold waits on this Undo's question (orchestrate's auto_id, found again from its record if a crash lost
+    it): it stays open while the hold does. Reads the card without its lock (close_stale already holds it); fails closed to
+    the question staying open."""
+    try:
+        import orchestrate  # noqa: PLC0415
+        import ws_state  # noqa: PLC0415
+        card = ws_state.load(row["card"]) if row.get("card") and ws_state.path(row["card"]).exists() else {}
+        hold = card.get("rereview_hold") or {}
+        if hold and not hold.get("auto_id"):
+            hold = orchestrate._with_auto_id(hold, ws_state.decision_records())
+    except Exception as e:  # noqa: BLE001 - a scan never fails on closing a question
+        diag.event("close_stale", op="undo", err=type(e).__name__)
+        return True
+    aid = hold.get("auto_id")
+    return bool(aid) and key == f"@undo:{aid}"
+
+
 def close_stale(rows, *, scan_started=None, scanned_ids=None):
     """Questions about a workspace close once it's gone or no longer waiting on me (an agent-stuck one: stuck_moot). Called by
     keep()/keep_rows() under ws_state.lock()."""
@@ -5400,7 +5586,7 @@ def close_stale(rows, *, scan_started=None, scanned_ids=None):
             continue
         if key.startswith("@undo:"):
             names = undo_ws.get(key, [])
-            if names and not any((r := by_key.get(name)) and r["next"]["owner"] == "me" for name in names):
+            if names and not any((r := by_key.get(name)) and (r["next"]["owner"] == "me" or _holds_undo(r, key)) for name in names):
                 resolve(key, "workspaces no longer waiting on you")
             continue
         if key.startswith("@"):  # other grouped questions are closed by hand (`greenlight.py resolve`), or once grouped_moot
@@ -5643,7 +5829,7 @@ def asking_holds(rows):
     for i in idx:
         r, card = rows[i], cards.get(keys[i])
         with contextlib.suppress(Exception):
-            if card and _held_stuck_agent(r, card, records, steward=True):
+            if card and _held_stuck_agent(r, card, records, steward=True) and not orchestrate.publish_unparks({**r, "card": keys[i]}, card, records):
                 v = card["forks"][orchestrate.sig(r)]
                 why = v.get("why") or "greenlight asked what to do next"
                 decision = orchestrate.fork_record(v, records) or {}

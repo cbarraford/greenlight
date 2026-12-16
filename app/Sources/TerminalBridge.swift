@@ -2,6 +2,8 @@ import AppKit
 import Foundation
 import WebKit
 
+private let terminalNotifyKinds: Set<String> = ["agent-finished", "agent-waiting", "auto-merge", "auto-run-done", "auto-run-stuck", "terminal", "auto-run"]
+
 // Only status may supersede another preview read. Navigation must leave mutations alone.
 func cancelableTreeRead(_ op: String, previewAction: String?) -> Bool {
     op == "info" || op == "diff" || (op == "preview" && previewAction == "status")
@@ -205,7 +207,9 @@ extension App {
         case "notify":  // auto-run's jobs, and an agent that finished or wants you (the page sends one per change, any window)
             if let t = b["title"] as? String, let body = b["body"] as? String {
                 let pane: [String: Any]? = (b["pane"] as? Int).map { ["wid": wid, "windowNumber": web?.window?.windowNumber ?? -1, "pane": $0, "session": String((b["session"] as? String ?? "").prefix(100)), "ws": String((b["ws"] as? String ?? "").prefix(300))] }
-                greenlight.notify(title: String(t.prefix(200)), body: String(body.prefix(500)), subtitle: nil, reply: false, pane: pane)
+                let rawKind = (b["kind"] as? String) ?? ""
+                let pingKind = terminalNotifyKinds.contains(rawKind) ? rawKind : (pane != nil ? "terminal" : "auto-run")
+                greenlight.notify(title: String(t.prefix(200)), body: String(body.prefix(500)), subtitle: nil, reply: false, pane: pane, pingKind: pingKind)
             }
         case "copy":
             if let s = b["text"] as? String { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(s, forType: .string) }

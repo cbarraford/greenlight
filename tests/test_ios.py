@@ -214,7 +214,9 @@ def test_prune_keeps_derived_data_of_live_worktree_with_a_stale_stored_slug(gl_h
     assert ios.save_workspace_record(ws, {"slug": old})["slug"] == old != real
     dd = ios.derived_dir(ws)
     dd.mkdir(parents=True)
-    pruned = ios.prune_orphans()
+    # A temporary GREENLIGHT_HOME doesn't isolate the Mac's simulator inventory.
+    with mock.patch.object(ios, "_simctl_devices", return_value=[]):
+        pruned = ios.prune_orphans()
     assert pruned["removed_derived"] == [] and dd.is_dir()
 
 
@@ -635,13 +637,16 @@ def test_gl_sim_ax_driver_and_dash_preview_thumbs(gl_home, tmp_path, monkeypatch
     assert len(thumbs) == 1 and thumbs[0]["label"] == "home-dark"
     assert thumbs[0]["data_uri"].startswith("data:image/png;base64,")
 
-    # dash.tree_preview status / run / snap / appearance / stop
+    # dash.tree_preview status / run / snap / stop
     monkeypatch.setattr(ios, "run_app", lambda _p: {"ok": True, "sim_udid": "SIM-AX", "bundle_id": "dev.acme.ax", "crashes": []})
-    monkeypatch.setattr(ios, "snap_matrix", lambda _p, **_kw: {"ok": True, "evidence": str(vdir / "evidence.html")})
     monkeypatch.setattr(ios, "sim_action", lambda _act, _p: {"ok": True})
     monkeypatch.setattr(ios, "find_crashes", lambda _p, **_kw: {"ok": True, "crashes": []})
     st = dash.tree_preview(str(ws), json.dumps({"action": "status"}))
     assert st["ok"] is True and st["platform"] == "ios" and len(st["shots"]) == 1
     assert dash.tree_preview(str(ws), json.dumps({"action": "run"}))["ok"] is True
-    assert dash.tree_preview(str(ws), json.dumps({"action": "snap"}))["ok"] is True
+    # The detached capture worker would run ios.py without this test's mocks.
+    with mock.patch("preview_runs._spawn") as spawn:
+        snap = dash.tree_preview(str(ws), json.dumps({"action": "snap"}))
+        assert snap["ok"] is True and snap["run"]["platform"] == "ios"
+        spawn.assert_called_once()
     assert dash.tree_preview(str(ws), json.dumps({"action": "stop"}))["ok"] is True

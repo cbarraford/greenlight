@@ -117,6 +117,9 @@ def test_define_build_verify_review_land_and_done(lifestage_env):
     assert _life(_mr(head_pipeline={"status": "failed", "web_url": "u"})) == ("3.2", "yours", "your agent", "Fix CI")
     assert _life(_mr(head_pipeline={"status": "failed", "web_url": "u"}), agent="working")[:2] == ("3.2", "working")
     assert _life(_mr(has_conflicts=True)) == ("3.3", "yours", "your agent", "Fix conflicts")
+    pending = _mr(_forge="github", detailed_merge_status="checking", has_conflicts=None)
+    assert _life(pending) == ("3.3", "waiting", "CI", None)
+    assert "GitHub" in _do(pending)
     assert _life(_mr(detailed_merge_status="need_rebase")) == ("3.3", "yours", "you", "Rebase !7?")
     assert _life(_mr(head_pipeline={"status": "failed", "web_url": "u"}, _discussions=[_thread("alice", "alice")]))[0] == "3.2"
 

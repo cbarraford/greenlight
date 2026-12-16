@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -2119,6 +2120,236 @@ def verify_queue_mid_ride(ui1: uitest.UITestSession) -> None:
         print(f"ok  {what}: lands up with the queue open and the keys")
 
 
+def verify_away_hours(ui1: uitest.UITestSession) -> None:
+    """Issue 643, through real `greenlight.py ping` calls (the outbox with each kind's delivery) and the banner router: a Banner
+    kind at 04:00 makes no banner but waits in the Decision Queue; a CI outage is held too (not an always-interrupt default: no
+    release-branch notion), while a crashed automation still banners; after 08:00 the held one is shown; several held become one
+    round-up whose click opens the Decision Queue with them in it; a Desk control waits in the queue and is never replayed.
+    The pinned clock is reset however it ends."""
+    assert ui1.home
+    run = uuid.uuid4().hex[:6]  # greenlight.py ping skips a key asked in the last day: a rerun in this session gets its own
+    keys = tuple(f"@away-uitest-{n}-{run}" for n in ("1", "2", "3", "ci", "auto", "desk"))
+
+    def line(ev: dict) -> None:
+        with open(ui1.home / "outbox.jsonl", "a") as f:
+            f.write(json.dumps({"ts": time.time(), **ev}) + "\n")
+
+    def cli(*args: str) -> None:  # the CLI the backend uses (greenlight.py), under this session's home
+        out = subprocess.run([sys.executable, str(ROOT / "scripts" / "greenlight.py"), *args],
+                             env={**os.environ, "GREENLIGHT_HOME": str(ui1.home)}, capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, out.stderr
+
+    def put(text: str, key: str, kind: str, delivery: str = "banner") -> None:  # each kind with its own delivery, as the backend sends it
+        box = ui1.home / "outbox.jsonl"
+        before = box.stat().st_size if box.exists() else 0
+        cli("ping", "--key", key, "--kind", kind, f"{text}\nOptions: ok | later")
+        with open(box, "rb") as f:
+            f.seek(before)
+            new = [json.loads(b) for b in f.read().splitlines() if b.strip()]
+        sent = [e for e in new if e.get("key") == key]
+        assert sent and sent[-1].get("delivery") == delivery and sent[-1].get("ping_kind") == kind, (key, new)
+
+    def queued(texts: list[str]) -> None:  # rows in the Decision Queue itself (dqItems), not just asked
+        js = f"(() => {{ const all = JSON.stringify(dqItems()); return {json.dumps(texts)}.every(t => all.includes(t)) }})()"
+        ui1.wait_for("dashboard", js, timeout=20)
+
+    try:
+        st = ui1.action("awayClock", hour=4, clearBanner=True)
+        assert st["ok"] and st["away"] and st["enabled"] and (st["start"], st["end"]) == (180, 480), st
+        assert st["interrupt"] == ["automation-failed"], st
+        put("away-one: agent stuck?", keys[0], "agent-stuck")
+        put("away-ci: CI is down on fix-auth?", keys[3], "ci-outage")
+        queued(["away-one: agent stuck?", "away-ci: CI is down on fix-auth?"])
+        time.sleep(0.5)
+        assert ui1.action("lastBanner")["info"] is None, "a ping (or a CI outage) at 04:00 made a banner"
+        cli("resolve", keys[3], "uitest: CI back")
+        put("uitest nightly crashed?", keys[4], "automation-failed")
+        wait_state(ui1, lambda _s: (b := ui1.action("lastBanner")["info"]) and b.get("text") == "uitest nightly crashed?",
+                   "the crashed automation banner at 04:00", timeout=20.0)
+        cli("resolve", keys[4], "uitest done")
+        print("ok  away hours: a 04:00 Banner ping and a CI outage wait in the Decision Queue with no banner; a crashed automation still banners")
+
+        st = ui1.action("awayClock", hour=8, minute=30, clearBanner=True)
+        one = st["lastBanner"]
+        assert not st["away"] and st["flushed"] == 1 and one and one["text"] == "away-one: agent stuck?" and one.get("questionID"), st
+        assert ui1.action("awayClock", hour=8, minute=31)["flushed"] == 0, "presented twice"
+        print("ok  away hours: at 08:30 the held ping is shown once, as its own banner (the resolved CI outage isn't)")
+
+        ui1.action("awayClock", hour=5, clearBanner=True)
+        put("away-two: stuck again?", keys[1], "agent-stuck")
+        put("away-three: keep draft?", keys[2], "keep-draft")
+        put("away-desk: goal?", keys[5], "goal", delivery="desk")
+        queued(["away-two: stuck again?", "away-three: keep draft?", "away-desk: goal?"])
+        st = ui1.action("awayClock", hour=8)
+        summary = st["lastBanner"]
+        assert st["flushed"] == 2 and summary and summary.get("openQueue") is True and "away-two: stuck again?" in summary["text"], st
+        assert "away-three: keep draft?" in summary["text"] and "away-desk" not in summary["text"], ("the round-up's two, not the Desk ping", summary)
+        ui1.eval("dashboard", "ui.dq.open && dqClose(true)")
+        time.sleep(0.4)  # dqToggle counts presses 300 ms apart as one
+        assert ui1.action("bannerClick", info=summary)["ok"]
+        ui1.wait_for("dashboard", "ui.dq.open && ['away-two: stuck again?', 'away-three: keep draft?', 'away-desk: goal?']"
+                     ".every(t => JSON.stringify(dqItems()).includes(t))", timeout=10)
+        ui1.eval("dashboard", "dqClose(true)")
+        print("ok  away hours: two held become one round-up at 08:00; clicking it opens the Decision Queue with them; the Desk one waits there unreplayed")
+    finally:
+        for k in keys:  # greenlight.py resolve: the backend's decisions and pinged.json close too, not just the app's rows
+            try:
+                cli("resolve", k, "uitest done")
+            except Exception as e:  # noqa: BLE001 - cleanup: never mask the failure that got us here
+                print(f"warn: away-hours resolve {k}: {e}")
+                with contextlib.suppress(Exception):
+                    line({"resolve": k, "why": "uitest done"})
+        try:  # the resolves land before the clock moves on, so a ping left held by a failure isn't presented
+            texts = ["away-one", "away-ci", "away-two", "away-three", "away-desk", "uitest nightly crashed"]  # no --ws: rows in the queue, not ui.bell.asked
+            ui1.wait_for("dashboard", f"(() => {{ const all = JSON.stringify(dqItems()); return !{json.dumps(texts)}.some(t => all.includes(t)) }})()",
+                         timeout=20)
+        except Exception as e:  # noqa: BLE001 - cleanup: never mask the failure that got us here
+            print(f"warn: away-hours cleanup: {e}")
+        ui1.action("awayClock", reset=True, clearBanner=True)
+
+
+def verify_away_settings(ui: uitest.UITestSession, shot_dir: Path) -> None:
+    """Settings › Autonomy › Away hours, by real clicks: its last switch (Agent stuck) joins the always-interrupt list and leaves it.
+    The clicks start with the form at its top, the switch below the fold: SettingsSwitch has to scroll it into the clip first."""
+    def fit(why, predicate):
+        deadline = time.monotonic() + 15
+        while True:
+            state = ui.action("settingsFit")
+            if state["ok"] and predicate(state):
+                assert not state["outside"], (why, state)
+                return state
+            assert time.monotonic() < deadline, (why, state)
+            time.sleep(0.1)
+
+    assert ui.action("openSettings", tab="Autonomy")["ok"]
+    tall = ui.state()["windows"]["settings"]["height"] + 300  # the host's report loaded above it: Agent stuck, the form's last row, is below the fold at its top
+    st = fit("Autonomy with away hours", lambda s: s["tab"] == "Autonomy" and s["awayEnabled"] is True and s["switches"] >= 7 and s["formHeight"] > tall)
+    assert "agent-stuck" not in st["awayKinds"], st
+    assert ui.action("scroll", window="settings", height=1200)["ok"]
+    shot = shot_dir / "settings-away-hours.png"
+    assert ui.screenshot(shot, window="settings")["ok"]
+    assert_png(shot)
+    assert ui.action("scroll", window="settings", height=0)["ok"]
+    press(ui, "click:SettingsSwitch~-1@settings")  # the last switch: Agent stuck
+    fit("Agent stuck always interrupts", lambda s: "agent-stuck" in s["awayKinds"])
+    press(ui, "click:SettingsSwitch~-1@settings")
+    fit("Agent stuck back off", lambda s: "agent-stuck" not in s["awayKinds"])
+    assert ui.action("closeSettings")["ok"]
+    print("ok  Settings › Autonomy › Away hours: a real click on an always-interrupt switch saves it, and again clears it")
+
+
+SEED_BAR_ANSWERS = """import sys, time, decisions
+# Full send questions the writer recommended `tell` for, answered by you: the evidence beside each bar's scope
+with decisions.book() as recs:
+    for i, (kind, conf, took) in enumerate([("agent-waiting", 0.72, True), ("agent-waiting", 0.78, True), ("agent-waiting", 0.85, False),
+                                            ("agent-waiting", 0.86, True), ("review-verdict", 0.8, True), ("agent-waiting", 0.95, True)]):
+        r = decisions.record(f"uitest-bar {i}: what now?", "ping", kind=kind) | {"repo": "acme/web"}
+        r["id"] += f"-bar-{i}"
+        r |= {"acts": [{"id": "tell", "label": "Do it"}, {"id": "leave", "label": "Leave it"}], "shown": ["Do it", "Leave it"], "confidence": conf, "sure": conf,
+              "answer": "Do it" if took else "Leave it", "answered": int(time.time()), "answer_via": "inbox", "picked": 0 if took else 1}
+        recs.append(r)"""
+
+
+def verify_full_send_bar(ui: uitest.UITestSession, shot_dir: Path) -> None:
+    """Settings › Autonomy › Full send answers (#682), by real clicks and pop-up picks on its own controls: the (?) popover opens,
+    Add writes an all-scope bar, a repo and kind picked in the add row write a narrower one ahead of it, the bar pop-up changes it
+    and the trash removes it, each read back from autonomy.json on the host. Screenshots: no entries, one, several, and the popover,
+    in light and dark. The form's key views in reading order (Full Keyboard Access): the (?) first, then each entry's bar and trash,
+    then the add row's repo, kind and Add."""
+    home = str(ui.home)
+    _in_home(home, SEED_BAR_ANSWERS)
+    on_disk = lambda: json.loads((Path(home) / "autonomy.json").read_text()).get("written_bar") if (Path(home) / "autonomy.json").exists() else []  # noqa: E731
+
+    def fit(why, predicate):
+        deadline = time.monotonic() + 20
+        while True:
+            state = ui.action("settingsFit")
+            if state["ok"] and predicate(state):
+                assert not state["outside"], (why, state)
+                return state
+            assert time.monotonic() < deadline, (why, state)
+            time.sleep(0.1)
+
+    def ids(s):
+        return [(b["id"], round(b["min"], 2)) for b in s["bars"]]
+
+    def shots(name, window="settings"):
+        for theme in ("light", "dark"):
+            assert ui.action("setAppearance", to=theme)["ok"]
+            time.sleep(0.3)
+            shot = shot_dir / f"settings-fullsend-bar-{name}-{theme}.png"
+            assert ui.screenshot(shot, window=window)["ok"], (name, theme)
+            assert_png(shot)
+        assert ui.action("setAppearance", to="system")["ok"]
+
+    assert ui.action("openSettings", tab="Autonomy")["ok"]
+    assert ui.action("scroll", window="settings", height=0)["ok"]
+    fit("Full send answers, no entries", lambda s: s["tab"] == "Autonomy" and s["bars"] == [] and s["formKeys"] >= 4)
+    shots("empty")
+
+    press(ui, "click:SettingsForm~0@settings")  # the (?)
+    fit("the (?) popover is up", lambda s: s["barHelpOpen"] is True and s["popoverShown"] is True)
+    shot = shot_dir / "settings-fullsend-bar-help-light.png"
+    assert ui.action("setAppearance", to="light")["ok"]
+    assert ui.screenshot(shot, window="popover")["ok"]
+    assert_png(shot)
+    press(ui, "click:SettingsForm~0@settings")  # the (?) again (Escape to the popover's own window doesn't reach it under --uitest)
+    fit("a second click closes the popover", lambda s: s["barHelpOpen"] is False and s["popoverShown"] is False)
+    assert ui.action("setAppearance", to="dark")["ok"]
+    press(ui, "click:SettingsForm~0@settings")
+    fit("the (?) popover is up again", lambda s: s["barHelpOpen"] is True and s["popoverShown"] is True)
+    shot = shot_dir / "settings-fullsend-bar-help-dark.png"
+    assert ui.screenshot(shot, window="popover")["ok"]
+    assert_png(shot)
+    press(ui, "click:SettingsForm~0@settings")
+    fit("closed", lambda s: s["barHelpOpen"] is False and s["popoverShown"] is False)
+    assert ui.action("setAppearance", to="system")["ok"]
+
+    press(ui, "click:SettingsForm~3@settings")  # Add, with All repos and All questions
+    fit("an all-scope bar at Balanced", lambda s: ids(s) == [("*|*|*", 0.8)])
+    assert on_disk() == [{"min": 0.8}], on_disk()
+    shots("one")
+
+    # with one entry, the keys in reading order: (?) 0, its bar 1 and trash 2, the add row's repo 3, kind 4, Add 5
+    press(ui, "pick:SettingsForm~3=acme/web@settings")
+    fit("the add row's repo", lambda s: s["barDraft"] == ["acme/web", ""])
+    press(ui, "pick:SettingsForm~4=Agent waiting@settings")
+    fit("the add row's kind", lambda s: s["barDraft"] == ["acme/web", "agent-waiting"])
+    press(ui, "click:SettingsForm~5@settings")
+    fit("the narrower bar goes first", lambda s: ids(s) == [("acme/web|agent-waiting|*", 0.8), ("*|*|*", 0.8)])
+    press(ui, "pick:SettingsForm~1=Lenient (0.7)@settings")
+    fit("its bar moves to Lenient", lambda s: ids(s) == [("acme/web|agent-waiting|*", 0.7), ("*|*|*", 0.8)])
+    assert on_disk() == [{"repo": "acme/web", "kinds": ["agent-waiting"], "min": 0.7}, {"min": 0.8}], on_disk()
+    # a third, All repos · Review verdict: (?) 0, bars 1/3, trash 2/4, repo 5, kind 6, Add 7
+    press(ui, "pick:SettingsForm~5=All repos@settings")
+    fit("the add row's repo back to all", lambda s: s["barDraft"] == ["", "agent-waiting"])
+    press(ui, "pick:SettingsForm~6=Review verdict@settings")
+    fit("the add row's new scope", lambda s: s["barDraft"] == ["", "review-verdict"])
+    press(ui, "click:SettingsForm~7@settings")
+    fit("several entries, the new one ahead of the all-scope bar", lambda s: [i for i, _ in ids(s)] == ["acme/web|agent-waiting|*", "*|review-verdict|*", "*|*|*"])
+    shots("several")
+
+    press(ui, "click:SettingsForm~4@settings")  # the second entry's trash
+    fit("the second is removed", lambda s: [i for i, _ in ids(s)] == ["acme/web|agent-waiting|*", "*|*|*"])
+    press(ui, "click:SettingsForm~4@settings", "click:SettingsForm~2@settings")
+    fit("all removed", lambda s: s["bars"] == [])
+    assert on_disk() == [], on_disk()
+
+    # a hand-set 0.9995 is its own Custom item, not Ask me always: picking Ask me always writes 1.0 (presets match exactly)
+    (Path(home) / "autonomy.json").write_text(json.dumps({"written_bar": [{"min": 0.9995}]}))
+    assert ui.action("closeSettings")["ok"]
+    assert ui.action("openSettings", tab="Autonomy")["ok"]
+    fit("the hand-set bar", lambda s: [b["min"] for b in s["bars"] or []] == [0.9995])
+    press(ui, "pick:SettingsForm~1=Ask me always (1.0)@settings")
+    fit("Ask me always picked over 0.9995", lambda s: [b["min"] for b in s["bars"] or []] == [1.0])
+    assert on_disk() == [{"min": 1.0}], on_disk()
+    press(ui, "click:SettingsForm~2@settings")
+    fit("removed", lambda s: s["bars"] == [])
+    assert ui.action("closeSettings")["ok"]
+    print("ok  Settings › Autonomy › Full send answers: (?) popover, add, narrow-first add, bar change, a Custom 0.9995 to Ask me always, "
+          "and remove by real clicks and menu picks, in autonomy.json")
+
+
 def l1_floors(ui1: uitest.UITestSession, lid: int) -> tuple[bool, bool]:
     """(Center, Basement): which of L1 `lid`'s floors is in front."""
     o = next(o for o in ui1.action("l1State")["l1"]["others"] if o["id"] == lid)
@@ -2790,6 +3021,7 @@ def main() -> None:
         verify_composer_keeps_keys(ui1)
         verify_queue_keeps_composer_keys(ui1)
         verify_queue_mid_ride(ui1)
+        verify_away_hours(ui1)
         verify_window_floor_bars(ui1)
         verify_trees_and_ride_queues(ui1)
         verify_native_stats(ui1, shot_dir)
@@ -2865,6 +3097,8 @@ def main() -> None:
         verify_fullsend_panel(ui3, shot_dir)
         verify_sheet_keeps_control(ui3)
         verify_settings_controls(ui3, shot_dir)
+        verify_away_settings(ui3, shot_dir)
+        verify_full_send_bar(ui3, shot_dir)
         assert_clean_web(ui3, "ui3")
         dual_host.result()
 
