@@ -747,6 +747,26 @@ def _seed_ws(home: Path, tmp_path: Path, name: str = "loop-ws", wid: str = "wt-l
     return row
 
 
+def test_loop_breaker_ignores_cli_undos(autonomy_env, tmp_path, monkeypatch, signed_in_agents):
+    row = _seed_ws(autonomy_env, tmp_path, full_send=True)
+    monkeypatch.setattr(autonomy, "model_choice", lambda *a, **k: {"index": 0, "prob": 0.97, "provider": "opus"})
+
+    monkeypatch.setattr("asks._ask_model", lambda *a, **k: None)
+
+    def stuck(n):
+        return greenlight.ping("loop-ws: stuck again.\nOptions: dispatch again | leave it",
+                               key=f"@stuck:loop-ws:{n}", ws=[row["id"]], kind="agent-stuck")
+
+    answers = [stuck(1), stuck(2)]
+    assert autonomy.loop_state("agent-stuck", row=row)["count"] == 2
+    for answer in answers:
+        assert answer["auto"] == "dispatch again"
+        result = _cli("undo", answer["id"])
+        assert result.returncode == 0, result.stderr
+    assert autonomy.loop_state("agent-stuck", row=row, s={"loop_limit": 1}) is None
+    assert stuck(3)["auto"] == "dispatch again"
+
+
 def test_loop_breaker_propose_sequence_and_config(autonomy_env, tmp_path, monkeypatch, signed_in_agents):
     """Issue #639: stuck -> auto -> stuck -> auto -> stuck trips the loop breaker on the 3rd stuck."""
     home = autonomy_env

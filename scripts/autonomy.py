@@ -442,7 +442,7 @@ def _last_loop_reset(recs, wid, ws_name, step, cutoff):
 
 def _auto_dispatch_times(recs, wid, ws_name, step, cutoff, reset_ts=0):
     """Prior auto-answered agent-stuck dispatch records for the same workspace + step within the loop window."""
-    times = []
+    candidates = []
     for r in recs:
         if r.get("answer_via") != "auto" or r.get("kind") != "agent-stuck":
             continue
@@ -453,8 +453,13 @@ def _auto_dispatch_times(recs, wid, ws_name, step, cutoff, reset_ts=0):
         if (step and r_step != step) or (not step and r_step):
             continue
         if _is_dispatch_answer(r):
-            times.append(ts)
-    return times
+            candidates.append((r.get("id"), ts))
+    if not candidates:
+        return []
+    # Plain answers have no queued action, so undo records their withdrawal only in the audit.
+    undone = {e["record"] for e in audit_log() if isinstance(e, dict) and e.get("act") == "auto"
+              and e.get("undone") and isinstance(e.get("record"), str)}
+    return [ts for rid, ts in candidates if rid not in undone]
 
 
 def eligible_dispatch(d, step, row, dispatches):
