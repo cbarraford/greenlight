@@ -1782,7 +1782,15 @@ for st, held in (("opened", True), (None, True), ("merged", False), ("closed", F
             condition = "Pause until !12 merges and deploy to staging succeeds."
             assert greenlight.without_pause(condition, 12) == "Pause until deploy to staging succeeds."
             assert greenlight.evaluate(ws(condition), mr(), None)["step"] == "parked", st
-            for action in ("ship it", "then run the tests", "resume work", "then deploy to staging"):
+            for clause in ("staging.example.com succeeds", "staging.example.com. succeeds", "staging.example.com. SUCCEEDS"):
+                condition = f"Pause until !12 merges and deploy to {clause}."
+                assert greenlight.without_pause(condition, 12) == f"Pause until deploy to {clause}."
+                pending = ws(condition)
+                assert greenlight.evaluate(pending, mr(), None)["step"] == "parked", (st, clause)
+                flags = greenlight.intents(pending, mr())
+                assert flags["is_held"] and flags["is_parked"], (st, clause, flags)
+            for action in ("ship it", "then run the tests", "resume work", "then deploy to staging",
+                           "then deploy to staging.example.com", "deploy to staging.example.com. Then run the tests"):
                 w = ws(f"Pause until !12 merges and {action}.")
                 assert greenlight.evaluate(w, mr(), None)["step"] != "parked", (st, action)
                 flags = greenlight.intents(w, mr())
