@@ -1483,7 +1483,8 @@ def test_loop_new_attempt_supersedes_open_fork(member, gl_home, change):
     assert decisions.load()[0]["closed"] == "superseded"
 
 
-def test_cli_loop_retries_share_one_answer(member, gl_home):
+@pytest.mark.parametrize("retry", ["Stuck?", "CI timed out again"])
+def test_cli_loop_retries_share_one_answer(member, gl_home, retry):
     import autonomy
 
     r, _ = member
@@ -1493,11 +1494,13 @@ def test_cli_loop_retries_share_one_answer(member, gl_home):
         greenlight.ping_cli(["--kind", "agent-stuck", "--ws", r["id"], "--key", key, text])
 
     keys = ["@stuck:footer:3", "@stuck:footer:4"]
-    for key in keys:
-        ping(key, "Stuck?\nOptions: dispatch again | leave it")
+    for key, reason in zip(keys, ["Stuck?", retry], strict=True):
+        ping(key, f"{reason}\nOptions: dispatch again | leave it")
     original, = decisions.load()
     assert len(greenlight.outbox_events()) == 1
     assert len([a for a in autonomy.audit_log() if a.get("act") == "held"]) == 1
+    events = (gl_home / "diag" / "events.jsonl").read_text().splitlines()
+    assert [e["did"] for e in map(json.loads, events) if e.get("guard") == "loop"] == ["held"]
     for _ in range(2):
         assert decisions.deliver(_msg(original, "Park it"))["id"] == original["id"]
     for key in keys:
@@ -1519,14 +1522,16 @@ def test_cli_loop_custom_options_stay_manual(member, gl_home, options):
 @pytest.mark.parametrize("original_first", [True, False])
 def test_loop_retry_takes_over_an_existing_key(member, gl_home, original_first):
     r, _ = member
-    _tripped_loop(r, gl_home)
+    card = _tripped_loop(r, gl_home)
 
     def fork(key, why):
         return _ask(r, f"{why}?\nOptions: dispatch again | leave it", key=key, kind="agent-stuck", ask=True)["asked"]
 
     if original_first:
         original = fork("@one", "Stuck")
+    ws_state.save(card | {"failed_approaches": ["Retrying the same job failed"]})
     other = fork("@two", "Different situation")
+    ws_state.save(card)
     if not original_first:
         original = fork("@one", "Stuck")
     assert fork("@two", "Stuck") == original

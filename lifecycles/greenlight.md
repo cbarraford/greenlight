@@ -32,6 +32,7 @@ Options: `automerge`
 - When fixing a bug that slipped past earlier verification, add a matching trigger to `## Checklist` so that class of bug is caught upstream from then on.
 
 ## Checklist
+- Retry an open loop diagnostic with both a new ping key and a different failure message on the same snapshot. Expect one banner, one held guard event and one held audit entry. Answer Park once and check both keys find that answer.
 - For loop diagnostics, save an inbox reply, change only the head and ask under another key. Check that the newer question stays open. Withdraw a shared question by its second key and check the original banner closes. Switch branches before Park or a fresh launch, with and without a rescan, and check neither action runs.
 - After two automatic retries, repeat the same CLI stuck fork under two different keys before replying. Check for one banner and one hold, replay the original reply and look up the same answer by both keys. On a looping step, send “Push it | Leave it” through the CLI and check both choices stay visible and unanswered.
 - With a loop diagnostic open, park or clear the goal before the first live lookup without refreshing `last.json`. Answer “Try another harness or model” against the original scan. Repeat with the edit between a missing harness and fallback. Expect a stale answer and no launch after the edit.

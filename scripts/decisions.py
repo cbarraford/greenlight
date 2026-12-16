@@ -184,8 +184,8 @@ def _same_ping(old, new):
     if any(old.get(f) != new.get(f) for f in FIELDS):
         return False
     if new.get("loop_snapshot"):
-        # Activity and available providers change the rendering of an outstanding diagnostic.
-        return all(old.get(f) == new.get(f) for f in ("kind", "raw", "loop_snapshot"))
+        # Retry wording and delivery keys can change while the same diagnostic is open.
+        return all(old.get(f) == new.get(f) for f in ("kind", "loop_snapshot"))
     return old["key"] == new["key"] and old["question"] == new["question"] and old["options"] == new["options"]
 
 
