@@ -2325,6 +2325,8 @@ def park(name, on, worktree_id=None, *, expected=None):
         goal = f"{goal} (parked)".strip() if on else goal
         if expected is not None:
             import asks  # noqa: PLC0415
+            if greenlight._branch_name(w) != greenlight._branch_name(expected):
+                raise asks.StaleAnswer("its live branch changed since you were asked")
             asks._still_current(expected)
             if (w.get("comment") or "").strip() != (expected.get("goal") or "").strip():
                 raise asks.StaleAnswer("its live goal changed since you were asked")
@@ -2602,6 +2604,8 @@ def run_fresh(name, prompt, worktree_id, avoid_agent, *, expected=None):
                                   if item["worktreeId"] == worktree_id), (None, None))
             if fresh and expected is not None:
                 # Both live reads can postdate an edit. A backfilled goal can differ from the scanned comment.
+                if greenlight._branch_name(fresh) != greenlight._branch_name(expected):
+                    raise asks.StaleAnswer("its live branch changed since you were asked")
                 scanned = expected.get("comment", expected.get("goal"))
                 if (fresh.get("comment") or "").strip() != (scanned or "").strip():
                     raise asks.StaleAnswer("its live goal changed since you were asked")

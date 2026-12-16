@@ -1044,7 +1044,7 @@ def test_park_answer_parks_the_asked_workspace_when_names_repeat(member, monkeyp
     asks.STATE.joinpath("last.json").write_text(json.dumps({"rows": [twin, r]}))
     q = asks.diagnostic_ask(None, None, "footer: stuck", loop={"count": 2, "limit": 2, "ws": r["name"], "worktree_id": r["id"], "step": "ci_green"}, ws=[r["id"]])
     assert "Add a footer" in q["text"] and "Someone else's goal" not in q["text"]
-    live = {w["id"]: ({"worktreeId": w["id"], "displayName": w["name"], "comment": w["goal"]}, None) for w in (twin, r)}
+    live = {w["id"]: ({"worktreeId": w["id"], "displayName": w["name"], "branch": "refs/heads/" + w["branch"], "comment": w["goal"]}, None) for w in (twin, r)}
     monkeypatch.setattr(dash, "live_agents", lambda: live)
     calls = []
     monkeypatch.setattr(greenlight, "orca", lambda *a: calls.append(a) or {"ok": True})
@@ -1534,3 +1534,78 @@ def test_loop_retry_takes_over_an_existing_key(member, gl_home, original_first):
     assert next(d for d in records if d["id"] == other)["closed"] == "superseded"
     for key in ("@one", "@two"):
         assert orchestrate.fork_record({"ping_key": key}, records)["id"] == original
+
+
+@pytest.mark.parametrize("change", ["withdraw", "head", "branch", "scan", "live"])
+@pytest.mark.parametrize("choice", ["Park it", "Try another harness or model"])
+def test_saved_loop_reply_stays_with_original_situation(member, gl_home, monkeypatch, change, choice):
+    r, _ = member
+    _tripped_loop(r, gl_home)
+
+    def ping(key):
+        greenlight.ping_cli(["--kind", "agent-stuck", "--ws", r["id"], "--key", "@stuck:footer:" + key,
+                             "Stuck?\nOptions: dispatch again | leave it"])
+
+    ping("3")
+    ping("4")
+    original, = decisions.load()
+    reply = _msg(original, choice)
+    if change == "withdraw":
+        greenlight.resolve("@stuck:footer:4", "withdrawn")
+        assert original["key"] not in greenlight.pinged()
+        assert any(e.get("resolve") == original["key"] for e in greenlight.outbox_events())
+        assert decisions.deliver(reply)["did"] == "stale"
+        return
+    if change == "head":
+        r["mr"]["sha"] = "def456"
+        (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+        ping("5")
+        newest = decisions.load()[-1]
+        assert newest["question"] != original["question"]
+        assert decisions.split_options(greenlight.outbox_events()[-1]["text"])[0] == newest["question"]
+    elif change in ("branch", "scan"):
+        (gl_home / "last.json").write_text(json.dumps({"rows": [r | {"branch": "other"}]}))
+        if change == "branch":
+            r["branch"] = "other"
+    live = {"worktreeId": r["id"], "branch": "other" if change == "live" else r["branch"], "comment": r["goal"]}
+    monkeypatch.setattr(dash, "live_agents", lambda: {r["id"]: (live, None)})
+    monkeypatch.setattr(greenlight, "orca", lambda *a: pytest.fail("acted on a stale reply"))
+    monkeypatch.setattr(asks, "_say_back", lambda *a, **kw: None)
+    assert decisions.deliver(reply)["id"] == original["id"]
+    assert asks.run_answers([r]) == []
+    assert decisions.load()[0]["did"] == "stale"
+    if change == "head":
+        assert decisions.is_open(decisions.load()[-1])
+
+
+@pytest.mark.parametrize("failure", ["outbox", "journal"])
+def test_withdraw_after_loop_delivery_recovered_under_alias(member, gl_home, monkeypatch, failure):
+    r, _ = member
+    _tripped_loop(r, gl_home)
+
+    def ping(key):
+        greenlight.ping_cli(["--kind", "agent-stuck", "--ws", r["id"], "--key", key, "Stuck?\nOptions: dispatch again | leave it"])
+
+    ping("@stuck:footer:a")
+    (gl_home / "outbox.jsonl").unlink()  # simulate an interrupted append after recording the question
+    ping("@stuck:footer:b")
+    assert greenlight.outbox_events()[-1]["key"] == "@stuck:footer:b"
+    with decisions.book() as records:
+        records.insert(0, {"via": "chat", "workspace": "footer", "question": "Old journal entry"})
+    with monkeypatch.context() as patch:
+        def interrupted(*args):
+            raise OSError("interrupted")
+
+        if failure == "journal":
+            patch.setattr(decisions.os, "replace", interrupted)
+        else:
+            patch.setattr(greenlight, "outbox", interrupted)
+        with pytest.raises(OSError):
+            greenlight.resolve("@stuck:footer:a", "withdrawn")
+    assert decisions.is_open(decisions.load()[-1])
+    before = len(greenlight.outbox_events())
+    assert "@stuck:footer:b" in greenlight.pinged()
+    greenlight.resolve("@stuck:footer:a", "withdrawn")
+    assert decisions.deliver(_msg(decisions.load()[-1], "Park it"))["did"] == "stale"
+    assert "@stuck:footer:b" not in greenlight.pinged()
+    assert any(e.get("resolve") == "@stuck:footer:b" for e in greenlight.outbox_events()[before:])

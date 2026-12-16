@@ -502,6 +502,8 @@ def _still_current(row):
         raise StaleAnswer("its workspace is no longer in the scan")
     if cur.get("rebase"):
         raise StaleAnswer("a rebase is in progress")
+    if cur.get("branch") != row.get("branch"):
+        raise StaleAnswer("its branch changed since you were asked")
     if cur.get("goal") != row.get("goal"):
         raise StaleAnswer("its goal changed since you were asked")
     if ((cur.get("next") or {}).get("step"), (cur.get("mr") or {}).get("sha")) != ((row.get("next") or {}).get("step"), (row.get("mr") or {}).get("sha")):
@@ -589,7 +591,8 @@ def run_answers(rows):
         mr, late = row.get("mr") or {}, time.time() - (rec.get("answered") or 0) > LATE_SECS
         stale = late or (rec.get("sha"), rec.get("goal")) != (mr.get("sha"), row.get("goal"))
         # a loop breaker's answer is about the step that looped: a step that moved on (CI went green on the same commit) makes it stale
-        stale = stale or bool(rec.get("loop_breaker") and rec.get("step") and rec["step"] != (row.get("next") or {}).get("step"))
+        if rec.get("loop_breaker"):
+            stale = stale or rec.get("branch") != row.get("branch") or bool(rec.get("step") and rec["step"] != (row.get("next") or {}).get("step"))
         with decisions.book() as book:
             mine = next((r for r in book if r["id"] == rec["id"] and not r.get("did")), None)
             if mine:  # before anything runs: a crash here loses the answer, never runs it twice

@@ -5156,6 +5156,9 @@ def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta):
         extra["loop_snapshot"] = q["loop"] | {"say": fresh["say"], "avoid_agent": fresh.get("avoid_agent")}
     rid = decisions_mod.asked(q["text"], "ping", key, decision_ws, kind, extra=extra
                               | ({"confidence": conf, "sure": q.get("sure")} if conf is not None else {}))  # sure None too: this asking's own
+    if extra.get("loop_breaker"):
+        saved = next(r for r in decisions_mod.load() if r["id"] == rid)
+        ev["text"] = saved["question"] + "\nOptions: " + " | ".join(saved["shown"])
     if q.get("loop"):
         if any(e.get("record") == rid for e in outbox_events()):
             return {"asked": rid}
@@ -5407,9 +5410,8 @@ def resolve(key, why):
     _ensure_state_dir()
     with (STATE / "ping.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        outbox({"resolve": key, "why": why})
-        _mod("decisions").quiet("resolve", key, why)
-        pinged({k: t for k, t in pinged().items() if k != key})
+        keys = _mod("decisions").resolve(key, why, lambda delivered: outbox({"resolve": delivered, "why": why}))
+        pinged({k: t for k, t in pinged().items() if k not in keys})
 
 
 def grouped_moot(names, asked, rows):

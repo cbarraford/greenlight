@@ -228,6 +228,9 @@ def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None
                 return r["id"]
             if via == "ping" and ((key and _owns_key(r, key)) or (key is None and r["key"] is None and r["question"] == rec["question"])):
                 r["closed"] = "superseded"
+        # Inbox replies quote the question alone. Leave the original quote bound to its record.
+        if rec.get("loop_breaker") and any(r["question"] == rec["question"] for r in recs):
+            rec["question"] += f'\n\nDiagnostic {rec["id"]}'
         recs.append(rec)
     return rec["id"]
 
@@ -476,12 +479,20 @@ def calibrate(recs=None):
     return out
 
 
-def resolve(key, why):
-    """The question on this key no longer applies (greenlight.py resolve): close it unanswered."""
+def resolve(key, why, withdraw=None):
+    """Close a shared question under the answer lock. A failed withdrawal leaves its keys open for retry."""
+    keys = {key}
     with book() as recs:
         for r in recs:
-            if is_open(r) and r["key"] == key:
+            if "key" in r and "answer" in r and "closed" in r and is_open(r) and _owns_key(r, key):
                 r["closed"] = f"resolved: {why}"
+                keys.update(r.get("loop_keys", ()))
+                if r["key"]:
+                    keys.add(r["key"])
+        if withdraw:
+            for delivered in keys:
+                withdraw(delivered)
+    return keys
 
 
 def forget_chat(chat=None):
