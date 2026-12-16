@@ -32,6 +32,7 @@ Options: `automerge`
 - When fixing a bug that slipped past earlier verification, add a matching trigger to `## Checklist` so that class of bug is caught upstream from then on.
 
 ## Checklist
+- For Full send conflict and publication recovery, leave a resolved commit in a temporary checkout while the forge still reports conflicts. Restart the planner and move the target. Check the audited push, an unavailable judge and a scope refusal separately. Keep one valid question through stage changes. Change either commit, the goal or the handoff and verify the old answer grants no permission.
 - Report a quota loss in a scan before updating the card. Try a queued Park or fresh launch and an old Chief reply, both below the loop threshold and after asking under another key. Only the live diagnostic can act. Recording that same quota loss on the card must keep its question valid.
 - Save a loop diagnostic, change only the PR head and reply with “Narrow the goal” or a typed hint before and after a new ping. Both replies must be stale and the next retry must keep the current diagnostic open without auto-dispatch.
 - Change only the failed approaches (including edits beyond the visible preview) or mark one of four dispatches as quota-lost. Before and after a new ping on another key, check that old Chief replies cannot reset the loop and queued Park or fresh actions never run. Only the newest diagnostic should stay open.

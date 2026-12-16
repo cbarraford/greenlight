@@ -650,3 +650,27 @@ def test_ping_dedupes_legacy_record_and_order_independent_multi_workspace(decisi
     # Adding a workspace changes the fingerprint -> new record
     g3 = greenlight.ping("Merge these?\nOptions: merge | hold", key="@grp-3", ws=["fix-001", "fix-002", "feat-9"], kind="merge-held")
     assert g3 and g3.get("asked") and g3["asked"] != g1["asked"]
+
+
+def test_publish_key_isolated_from_generic_retry_and_bound_to_assignment(decisions_env):
+    import fullsend
+    row = {"id": "pub-1", "name": "pub-ws", "card": "pub-ws", "path": str(decisions_env / "pub-ws"),
+           "forge": "github", "project": "o/r", "branch": "feat", "goal": "Fix builds",
+           "next": {"step": "ci_green", "owner": "agent"}, "mr": {"ref": "#17", "iid": 17, "sha": "aaa111", "target_branch": "main"}}
+    (decisions_env / "last.json").write_text(json.dumps({"rows": [row]}))
+    # A generic retry with the same Push it | Leave it options must not absorb a commit-specific publish key.
+    generic = greenlight.ping("pub-ws: retry?\nOptions: Push it | Leave it", key="@stuck:pub-ws:retry", ws=["pub-1"], kind="agent-stuck")
+    key = fullsend.hold_key(row, "9944", "diverged")
+    pub = greenlight.ping("pub-ws: push?\nOptions: Push it | Leave it", key=key, ws=["pub-1"], kind="agent-stuck")
+    assert pub.get("asked") and pub["asked"] != generic["asked"]
+    # Same publish key across a lifecycle step change dedupes cleanly; changed head or goal creates a fresh record.
+    row["next"]["step"] = "no_conflicts"
+    (decisions_env / "last.json").write_text(json.dumps({"rows": [row]}))
+    greenlight.pinged({})
+    same = greenlight.ping("pub-ws: push?\nOptions: Push it | Leave it", key=key, ws=["pub-1"], kind="agent-stuck")
+    assert same.get("deduped") == pub["asked"]
+    row["goal"] = "Fix tests"
+    (decisions_env / "last.json").write_text(json.dumps({"rows": [row]}))
+    greenlight.pinged({})
+    fresh = greenlight.ping("pub-ws: push?\nOptions: Push it | Leave it", key=key, ws=["pub-1"], kind="agent-stuck")
+    assert fresh.get("asked") and fresh["asked"] != pub["asked"]

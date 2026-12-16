@@ -358,12 +358,13 @@ def index_write_lock():
 
 
 PUBLISH_KEEP = 6  # publish turns the Full send attempt limit counts, kept past the cap so other launches can't evict them
+PUBLICATION = ("publish@", "repair-push@")
 
 
 def _cap_dispatches(ds, n):
     """The newest n dispatches, plus the newest PUBLISH_KEEP publish turns among the rest (in order)."""
     ds = list(ds)
-    keep = {id(d) for d in ds[:n]} | {id(d) for d in [d for d in ds if str(d.get("sig") or "").startswith("publish@")][:PUBLISH_KEEP]}
+    keep = {id(d) for d in ds[:n]} | {id(d) for d in [d for d in ds if str(d.get("sig") or "").startswith(PUBLICATION)][:PUBLISH_KEEP]}
     return [d for d in ds if id(d) in keep]
 
 
@@ -612,7 +613,7 @@ def merge(*lists):
     return list(dict.fromkeys(x for lst in lists for x in lst))
 
 
-ACTIVITY_EXTRA = {"secs": int, "agent": str, "model": str, "effort": str, "subscription": str, "prob": float,  # the Full send log's timing and who/how
+ACTIVITY_EXTRA = {"state": str, "secs": int, "agent": str, "model": str, "effort": str, "subscription": str, "prob": float,
                   "role": str, "handoff_from": str, "routed": str}  # role: verify/push/build; handoff_from/routed: token handoff
 BUILD_KINDS = ("conflicts", "ci", "threads")  # the moves that change the MR's code (not verify, review, or the suggested next step):
 # orchestrate.FIX_KIND's values but "verify" (not imported here: orchestrate imports this module)
@@ -802,6 +803,7 @@ def confirm_drift(name):
 
 
 def _clear_steward_state(c, *, reset_activity=False):
+    c.pop("full_send_wait", None)
     c.pop("rereview_hold", None)
     pk = (c.get("steward_drift") or {}).get("ping_key")
     if pk:
@@ -1175,6 +1177,8 @@ def _restore_mr_archive(c, row, new_key, new_situation, source, sha, now, step_c
 
 
 def _apply_state_reset(c, row, old_situation, new_situation, new_key, source, sha, now, flags):
+    if flags["goal"] or flags["branch"] or flags["mr"]:
+        c.pop("full_send_wait", None)
     if flags["goal"] or flags["branch"] or flags["mr"] or (c.get("rereview_hold") or {}).get("sha") != sha:
         c.pop("rereview_hold", None)
     c["stale_pings"] = merge(c.get("stale_pings", []), [v["ping_key"] for v in c["forks"].values() if v.get("ping_key")])[:40]
@@ -1184,7 +1188,7 @@ def _apply_state_reset(c, row, old_situation, new_situation, new_key, source, sh
             d for d in c["dispatches"]
             if d.get("pending") or (sha and not flags["mr"] and not flags["goal"] and d.get("sig") == f"rereview@{sha}")
             # a publish turn's limit is per commit pair, whatever step the scan shows in between
-            or (not flags["mr"] and not flags["goal"] and not flags["branch"] and str(d.get("sig") or "").startswith("publish@"))
+            or (not flags["mr"] and not flags["goal"] and not flags["branch"] and str(d.get("sig") or "").startswith(PUBLICATION))
         ]
         c["current_hypothesis"] = ""
         c.pop("hypothesis_by", None)
@@ -1811,7 +1815,7 @@ def record_attempt(card_key, *, step, sig="", agent="agent", source="center", ki
     with lock():
         c = load(card_key)
         kept = [d for d in c.get("dispatches") or []
-                if d.get("pending") or ((d.get("step") == step or str(d.get("sig") or "").startswith("publish@"))  # its limit spans steps
+                if d.get("pending") or ((d.get("step") == step or str(d.get("sig") or "").startswith(PUBLICATION))  # its limit spans steps
                                         and (mr_iid is None or d.get("mr_iid") in (None, mr_iid)))]
         c["dispatches"] = [entry] + kept
         label = kind or step.replace("_", " ")

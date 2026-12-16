@@ -981,6 +981,8 @@ def _full_send_status(row, card, agent):
     if gui.get("sha") == mr.get("sha") and time.time() - gui.get("ts", 0) < 300:
         return "Waiting for test Mac · GUI slot busy"
     note = card.get("full_send_wait") or {}
+    if note.get("generation") and note["generation"] != fullsend.generation(row):
+        return ""
     if note.get("sha") == mr.get("sha") and note.get("step") == row["next"]["step"] and agent.get("state") != "working":
         return note.get("why", "")
     return ""
@@ -2421,7 +2423,7 @@ def _check_saved_fix(row, w):
     mr = row.get("mr") or {}
     if not mr.get("sha") or not mr.get("iid") or mr.get("role") != "author":
         return "Refresh the author request before starting a Full send fix."
-    if fullsend.relation(row) in ("dirty", "diverged", "rebase", "unknown"):
+    if fullsend.relation(row) in ("dirty", "diverged", "rebase", "merging", "unknown"):
         return "Inspect local work before starting a Full send fix."
     if row.get("card") and orchestrate.parked(row, {}, ws_state.decision_records()):
         return "Answer the pending decision before starting a Full send fix."

@@ -2418,6 +2418,16 @@ def _save_approval_rules(f, key, entry):
             pass
 
 
+def gh_branch_rules(project, branch):
+    try:
+        pages = gh("api", "--paginate", "--slurp", f"repos/{project}/rules/branches/{urllib.parse.quote(branch, safe='')}?per_page=100")
+        if isinstance(pages, list) and all(isinstance(pg, list) for pg in pages):
+            return [r for pg in pages for r in pg]
+    except Exception:  # noqa: BLE001 - unknown, not zero
+        pass
+    return None
+
+
 def gh_required_approvals(project, branch):
     """Approving reviews GitHub's rulesets require on `branch` (classic protection comes in the PR query):
     an int, cached an hour per repo and branch in approval_rules.json, or None (cached 5 minutes) when GitHub couldn't say."""
@@ -2428,11 +2438,7 @@ def gh_required_approvals(project, branch):
         return hit["n"]
     if "n" in hit and hit["n"] is None and age < APPROVAL_RULES_MISS_TTL:
         return None
-    try:
-        pages = gh("api", "--paginate", "--slurp", f"repos/{project}/rules/branches/{urllib.parse.quote(branch, safe='')}?per_page=100")
-        rules = [r for pg in pages for r in pg] if isinstance(pages, list) and all(isinstance(pg, list) for pg in pages) else None
-    except Exception:  # noqa: BLE001 - unknown, not zero: the PR's reviewDecision still says when one is required
-        rules = None
+    rules = gh_branch_rules(project, branch)
     n = None if not isinstance(rules, list) else max(
         [(r.get("parameters") or {}).get("required_approving_review_count") or 0
          for r in rules if isinstance(r, dict) and r.get("type") == "pull_request"] or [0])
@@ -3444,8 +3450,8 @@ DIRECTIVE_RE = re.compile(r"(?:^|[.!:;]\s+)(?:please|choose|pick|select|decide|c
 LEAD_ASKS_RE = re.compile(r"\?|\b(?:tell me|let me know|your call|you decide|up to you|should I|shall I|do you want|want me to|"
                           r"which (?:one|option|way)|or I can)\b", re.I)
 PUSH_ASK_RE = re.compile(r"(?P<lead>.*[.!:]\s+)?(?:Waiting for confirmation to proceed with the rebased history\.|"
-                         r"(?:Should I|May I|Can I|Do you want me to|Would you like me to) push"
-                         r"(?: (?:it|this|these commits|the commits|the changes|the branch|the rebased branch))?(?: now)?\?)", re.I | re.S)
+                         r"(?:Should I|May I|Can I|Do you want me to|Would you like me to) (?:force-push the rebased branch|push"
+                         r"(?: (?:it|this|these commits|the commits|the changes|the branch|the rebased branch))?)(?: now)?\?)", re.I | re.S)
 
 
 # all a reply may say after its push question: a thank-you, nothing that could be another request
@@ -3479,7 +3485,8 @@ def _full_send_push_question(ws, question):
     if not key:
         return False
     plan = orchestrate._recover_local({**ws, "card": key}, ws_state.load(key))  # a scan keys its rows after this overlay
-    return bool(plan and plan.get("publish") and not (plan.get("fast_forward") and "rebased history" in " ".join(question.lower().split())))
+    rewrite = re.search(r"rebased\s+(?:history|branch)", question, re.I)
+    return bool(plan and plan.get("publish") and not (plan.get("fast_forward") and rewrite))
 
 
 def _rebase_question(row, terminals):
@@ -4526,6 +4533,7 @@ def workspace_row(w, branch, forge, project, backfills):
                   **({"external": True, "since": ext.get("stateStartedAt"), "ext_type": canonical_agent(ext.get("agentType"))}
                      if (ext := next((a for a in w.get("agents") or [] if a.get("external")), None)) else {}),
                   "pane_key": ag.get("paneKey"),
+                  **({"state_since": ag["stateStartedAt"]} if isinstance(ag.get("stateStartedAt"), int) else {}),
                   **({"created": ag["createdAt"]} if isinstance(ag.get("createdAt"), int) else {}),  # its session's start (ms)
                   "last": (ag.get("lastAssistantMessage") or ag.get("said") or "")[-400:],
                   **({"said": ag["said"][-3000:]} if ag.get("said") else {}),  # the native engine's last reply, for reply_ask
@@ -5095,7 +5103,22 @@ def pinged(update=None):
     os.replace(tmp, f)
 
 
-def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False, dedupe=True):
+def _publication_changed(key, binding, reuse, started):
+    """Check the original question after composition, under the same lock as delivery."""
+    book = _mod("decisions")
+    row = next((r for r in book.rows() if r.get("id") == binding["worktree_id"]), None)
+    if not row or not _mod("fullsend").publication_current(row, binding):
+        return True
+    if reuse:
+        # Later attempts append a counter or audit key. Undo must not reopen an older attempt.
+        prefix = re.sub(r":\d+$", "", key)
+        last: dict = next((d for d in reversed(book.load()) if d.get("key") == prefix or str(d.get("key")).startswith(prefix + ":")), {})
+        if last.get("id") != reuse["id"]:
+            return True
+    return bool(stuck_moot(key, {"ts": started} | binding, row, {}))
+
+
+def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False, dedupe=True, publication=None):
     """Serialize the decision, audit and outbox path across concurrent scans. A question about a Full send workspace goes out as
     asks.compose writes it. auto_ok: its first option may be given for you though it's an `ask`. reuse: a record whose answers this repeats.
     never_auto: an `ask` whose written answers are never given for you either (you opened its answer window: asks.write_for).
@@ -5103,6 +5126,7 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
     dedupe: when True (default), collapse repeated pings with the same situation fingerprint into the existing record."""
     ask = ask or never_auto or verbatim
     dedupe = dedupe and not (key or "").startswith("@undo:")
+    started = int(time.time())
     _ensure_state_dir()
     q = None
     if reuse and reuse.get("acts"):
@@ -5110,6 +5134,10 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
         if reuse.get("loop_breaker"):
             q["loop_breaker"] = True
             q["loop_snapshot"] = reuse.get("loop_snapshot", {})
+        if reuse.get("fs_generation") and (key or "").startswith("@undo:") and ":publish@" in (reuse.get("key") or ""):
+            # A corrected publication answer belongs to the original commit and assignment, even during a rescan.
+            key, ws = reuse["key"], [reuse["worktree_id"]]
+            publication = {f: reuse.get(f) for f in (*_mod("decisions").FIELDS, "fs_generation")} | {"undo_of": reuse["id"]}
     elif not verbatim and not proactive and not (key or "").startswith("@undo:") and _full_send_of([*([key] if key and not key.startswith("@") else []), *ws]):
         try:  # before the lock: a model writes it
             q = _mod("asks").compose(text, key, ws, kind, ask, auto_ok, never_auto=never_auto)
@@ -5121,7 +5149,11 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
         fcntl.flock(lock, fcntl.LOCK_EX)
         if reuse and reuse.get("loop_breaker") and not _mod("asks").attempts_current(reuse.get("loop_snapshot", {})):
             return None  # a failed action must not replace a newer diagnostic with its old choices
-        return _ping(text, key, ws, kind, proactive, ask, q, reuse=bool(reuse), never_auto=never_auto or verbatim, dedupe=dedupe)
+        if publication and _publication_changed(key, publication, reuse, started):
+            return {"superseded": True}
+        if publication and q:
+            q["binding"] = publication
+        return _ping(text, key, ws, kind, proactive, ask, q, publication=publication, reuse=bool(reuse), never_auto=never_auto or verbatim, dedupe=dedupe)
 
 
 def _full_send_of(keys, *, generation=False):
@@ -5207,7 +5239,7 @@ def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta
     ev = ({"text": q["text"], "raw": q["raw"]} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {})
           | delivery_meta)
     conf = q.get("confidence")  # the writer's; none on a repeat of an earlier record's answers
-    extra = ({f: q[f] for f in ("options", "shown", "acts", "raw")}
+    extra = ({f: q[f] for f in ("options", "shown", "acts", "raw")} | q.get("binding", {})
              | ({"loop_breaker": True} if q.get("loop") or q.get("loop_breaker") else {})
              | (meta or {}))
     if "loop_snapshot" in q:
@@ -5389,7 +5421,7 @@ def _ping_proposal(q, slug, eff_kind, key, decision_ws, text, reuse, never_auto,
 
 
 def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_ws, decision_ws, kind, ask,
-                          decisions_mod, delivery_meta, trail):
+                          decisions_mod, delivery_meta, trail, publication=None):
     """Dedupe by situation fingerprint when allowed, then deliver the composed or plain question."""
     match = None
     if dedupe and not auto_failed and not (key or "").startswith("@undo:"):
@@ -5397,7 +5429,7 @@ def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_w
         if done is not None:
             return done
     diag.event("ping", **trail)  # one trail event per ping: delivered here, or an early exit's outcome
-    meta = {"repeat": match["repeat"]} if match and match["repeat"] else None
+    meta = ((publication or {}) | ({"repeat": match["repeat"]} if match and match["repeat"] else {})) or None
     if q:  # no tier-1 answer for the caller's own options: the question asks.py wrote (or its plain one)
         return _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, meta=meta)
     if prop and prop["tier"] == 2:
@@ -5405,7 +5437,7 @@ def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_w
     return _deliver(ev, decision_ws, kind, prop, ask, meta=meta)
 
 
-def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, *, reuse=False, never_auto=False, dedupe=True):
+def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, *, publication=None, reuse=False, never_auto=False, dedupe=True):
     """ws: the workspaces (names) it's about; a workspace key counts as one. The app lifts their hexes until it's answered.
     kind: the sort of question, for the decision record (decisions.py); guessed from the key or the lifecycle step when not given.
     A kind autonomy.py knows gets its proposal (tier 1: answered for you and returned as {"auto": option, "id": audit id};
@@ -5450,7 +5482,7 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
         diag.event("ping", **trail)
         return _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta)
     return _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_ws, decision_ws, kind, ask,
-                                 decisions_mod, delivery_meta, trail)
+                                 decisions_mod, delivery_meta, trail, publication=publication)
 
 
 FLAP = 24 * 3600
@@ -5567,10 +5599,15 @@ def stuck_moot(key, rec, row, card):
     working = "an agent is working on it again" if (  # asked only while its agent sat idle: someone set it going again
         ag.get("state") == "working" and screen.get("state") == "working" and isinstance(prob, int | float) and prob >= SURE) else ""
     if ":publish@" in key:  # about one commit in one state; once answered, only a change of either lets it be asked again
-        if working and (not rec.get("answered") or rec.get("answer_via") == "auto"):
+        # A delayed activity sample from before the question isn't a new turn.
+        began = ag.get("state_since")
+        if working and not rec.get("undo_of") and (not isinstance(began, int) or began <= 0 or began // 1000 > since) and (
+                not rec.get("answered") or rec.get("answer_via") == "auto"):
             return working
         import fullsend  # noqa: PLC0415
         import local_gates  # noqa: PLC0415
+        if not fullsend.publication_current(row, rec):
+            return "publication handoff changed"
         if (status := fullsend.relation(row)) in ("", "unknown"):
             return ""
         return "" if key.startswith(fullsend.hold_key(row, local_gates.head_sha(row["path"]), status)) else "its local work changed"
@@ -5986,7 +6023,7 @@ def _held_stuck_agent(row, card, records, steward=False):
     cached = forks.get(orchestrate.sig(row))
     if not (isinstance(cached, dict) and cached.get("done") and cached.get("choice") == orchestrate.FORK[-1]):
         return False
-    if orchestrate.ci_superseded(row, cached, records):  # a CI re-run failed again: the tick judges it afresh
+    if orchestrate.fork_superseded(row, cached, records):
         return False
     pkey = cached.get("ping_key")
     if not pkey:

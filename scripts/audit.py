@@ -2144,7 +2144,40 @@ def _recorded_push_allowed(row, sha, target_oid, *, force=True):
         return False
     return (not orchestrate.target_unconfirmed(current) and not orchestrate.open_question(current)
             and not orchestrate.peer_left_push(current, peers) and not dash._live_goal_guard(row["path"], current, push=True)
+            and not fullsend.publication_undo(current, sha, "diverged" if force else "ahead")
             and not fullsend.left_local(current, sha, "diverged" if force else "ahead"))  # you left it while this worker ran
+
+
+def push_objection(row, sha, target_oid, *, result=None, review=False):
+    """Remember the blocker for recovery only. A push still runs the full gate against live refs."""
+    import fullsend  # noqa: PLC0415
+    path = row["path"]
+    previous = cached(path, sha, action="push_status") or {}
+    if not result and not previous:
+        return None
+    base = git(path, "merge-base", sha, target_oid) if target_oid else None
+    if not base:
+        return None
+    identity = [fullsend.rebase_identity(row), row.get("forge"), ident(row, row.get("mr")), base.strip()]
+    stamp = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    if review and not previous.get("review") and (result.get("ok") or previous.get("stamp") == stamp and previous.get("blocked")):
+        return None  # A pre-PR review cannot clear a push-gate refusal.
+    if result is not None:
+        contracts = {f.get("contract") for f in result.get("failed") or []}
+        blocked = [CONTRACTS[k][0] for k in MERGE_CHECKS if CONTRACTS[k][0] in contracts]
+        if result.get("local"):
+            blocked = ["Local checks"]
+        elif str(result.get("error") or "").startswith("unclosed private-key"):
+            blocked = ["SafeToPublish"]
+        elif not blocked and (result.get("error") or result.get("unverified")):
+            blocked = ["Audit unavailable"]
+        tree = git(path, "rev-parse", f"{sha}^{{tree}}")
+        previous = save(path, sha, {"stamp": stamp, "tree": (tree or "").strip(), "blocked": blocked, "review": review,
+                                    "error": blocked == ["Audit unavailable"]},
+                        action="push_status")
+    if previous.get("stamp") == stamp and previous.get("blocked"):
+        return previous
+    return None
 
 
 def _cmd_gate_push(path, requested_target, execute, force, recorded=False, expected=None):
@@ -2173,17 +2206,24 @@ def _cmd_gate_push(path, requested_target, execute, force, recorded=False, expec
         source_branch = mr.get("source_branch") or (row.get("branch") if not mr else None)
         goal = goal_of(row) + baseline_note(path, target, sha)
         state = {"cwd": path, "action": "push"}
-        res = contracts(state, MERGE_CHECKS, goal=goal, full_send=bool(handoff),
-                        diff=diff, outbound="\n".join((messages, history, source_branch or "", target)))
-        res = scope_rejudge(state, row, res, goal, diff, handoff, sha=sha, target=target,
-                            target_oid=target_oid, gates=gates)
+        try:
+            res = contracts(state, MERGE_CHECKS, goal=goal, full_send=bool(handoff),
+                            diff=diff, outbound="\n".join((messages, history, source_branch or "", target)))
+            res = scope_rejudge(state, row, res, goal, diff, handoff, sha=sha, target=target,
+                                target_oid=target_oid, gates=gates)
+        except Exception as e:  # noqa: BLE001 - a thrown audit error blocks the same way as an unavailable verdict
+            res = {"ok": False, "error": type(e).__name__}
         _verify_post_audit_push_refs(path, row, mr, scoped, refs, destination, target, target_oid, sha, source_branch, execute)
     except LocalGateFailed as e:
+        if execute and scoped and handoff and handoff == fullsend.generation(row):
+            push_objection(row, sha, target_oid, result={"local": True})
         print("\n".join(local_gates.report(e.res)) + "\nfix it, commit, and run the push gate again: don't push")
         return 3
     except Exception as e:  # noqa: BLE001
         print(f"AUDIT ERROR {type(e).__name__}: {e}: don't push")
         return 4
+    if execute and scoped and handoff and handoff == fullsend.generation(row):
+        push_objection(row, sha, target_oid, result=res)
     if res.get("error"):
         print(f"AUDIT ERROR {res['error']}: don't push")
         return 4
@@ -2343,6 +2383,20 @@ def _cmd_publish(file_arg):
     return 0 if res["ok"] else 3
 
 
+def _review_subject(path, target):
+    """A worker can stop on pre-PR review before it reaches gate push. Track only the same published assignment."""
+    import fullsend  # noqa: PLC0415
+    row = row_for(path)
+    mr = (row or {}).get("mr") or {}
+    if (not row or unread_row(row) or mr.get("role") != "author" or not mr.get("sha")
+            or mr.get("target_branch") != target or not fullsend.is_member(row)):
+        return None
+    oid = (git(path, "rev-parse", "--verify", f"refs/remotes/origin/{target}") or "").strip()
+    if oid and (git(path, "branch", "--show-current") or "").strip() == row.get("branch"):
+        return row, (oid, fullsend.rebase_identity(row), row.get("forge"), ident(row, mr))
+    return None
+
+
 def _cmd_review(path, requested_target, det_only):
     root = Path(path or ".").resolve()
     errs = []
@@ -2367,11 +2421,14 @@ def _cmd_review(path, requested_target, det_only):
     try:
         tgt = requested_target or default_target(str(root))
         sha = (git(str(root), "rev-parse", "HEAD") or "").strip()
+        subject = _review_subject(str(root), tgt)
         diff = branch_diff(str(root), tgt, sha) if tgt and sha else None
         if diff is None:
             print(f"AUDIT ERROR could not compute branch diff against target {tgt!r}")
             return 4
         res = contracts({"action": "review", "target": tgt}, ("tests_not_weakened", "no_secrets_or_pii"), diff=diff)
+        if subject and (live := _review_subject(str(root), tgt)) and live[1] == subject[1]:
+            push_objection(live[0], sha, live[1][0], result=res, review=True)
     except Exception as e:  # noqa: BLE001
         print(f"AUDIT ERROR {type(e).__name__}: {e}")
         return 4

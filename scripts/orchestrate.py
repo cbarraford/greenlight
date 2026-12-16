@@ -370,13 +370,23 @@ def ci_superseded(r, f, records):
     return bool((c := ci_jobs(r)) and c != f["ci"])  # f is keyed by sig(r): a ci_green verdict
 
 
+def fork_superseded(r, f, records, *, allow_conflict_reset=True):
+    if f and f.get("conflict_target") and _conflict_turn(r) and fullsend.is_member(r):
+        if not allow_conflict_reset:
+            return False
+        target = fullsend.conflict_target(r)
+        return bool(target and target != f["conflict_target"] and not _human_verdict(f, records))
+    return ci_superseded(r, f, records)
+
+
 def drop_superseded(r, s, f, card):
-    """A superseded CI verdict: close its question, then drop it. False, keeping the verdict for the next tick, when the user
+    """A superseded verdict: close its question, then drop it. False, keeping the verdict for the next tick, when the user
     answered its question since the tick read the journal (checked after the close, which never closes an answered one), the card changed,
     or a write failed."""
     try:
         if f.get("ping_key") in greenlight.pinged():
-            greenlight.resolve(f["ping_key"], "the CI run it asked about was re-run and failed again: a new situation")
+            reason = "the conflict target changed" if f.get("conflict_target") else "the CI run it asked about was re-run and failed again: a new situation"
+            greenlight.resolve(f["ping_key"], reason)
         if _human_verdict(f, ws_state.decision_records()):
             return False
         return set_fork(r["card"], s, None, ws_state.fork_token(card))
@@ -426,7 +436,7 @@ def _repair_brief(r, card, handoff):
             " Keep your fix local and report it. Do not push.")
     return (f"/goal Repair the diff for {mr.get('web_url') or ref_of(r)} at {mr['sha']} as the builder.\n"
             f"Original goal: {r.get('goal') or mr.get('title') or ''}\n"
-            f"Diff re-review evidence: {repair['summary']}\n{instruction}{push}\n"
+            f"{repair.get('source', 'Diff re-review')} evidence: {repair['summary']}\n{instruction}{push}\n"
             "Stop after this repair. Do not record a verification verdict or merge. Independent verification follows.\n"
             f"Follow {_lifecycle_ref(doc)} and the repository rules.\n{doc.get('rules') or ''}\n"
             f"{handoff}\n{ws_state.brief(card)}" + _lost_question(r))
@@ -548,6 +558,21 @@ NO_PUSH_LINES = (("Don't push, post, resolve or retry anything until I say so.",
                  ("When I say so: run", "Skip any step below the note above rules out (it wins over this paragraph): run"))
 
 
+def _repeat_conflict_prompt(r, text):
+    generation = r.get("_fs_generation") or fullsend.generation(r)
+    target = r["mr"]["target_branch"]
+    command = ("python3 ~/.claude/skills/greenlight/scripts/fullsend.py integrate "
+               f"--full-send-generation {shlex.quote(generation)} --head {shlex.quote(r['mr']['sha'])}")
+    text = text.replace("OK to git push --force-with-lease", "Use the audited push gate")
+    text = text.replace(f"Rebase onto origin/{target}. Merge instead if this repo's rules say so.", f"Run `{command}`.")
+    text = text.replace("gate push --execute --force-with-lease", "gate push --execute")
+    return (text + f"\nConflicts recurred. For the integration step use only `{command}` once after fetching. "
+            "It merges the target when allowed, otherwise uses the managed rebase or stops. Respect stricter repository rules. "
+            "On a merge conflict preserve both histories, resolve and commit the merge normally. Push it without force flags. "
+            "Only for a managed rebase use fullsend.py rebase --continue, then add --force-with-lease --recorded-rebase "
+            "to the push gate. Stop on a policy, audit or lease failure. Never discard local work or skip commits.")
+
+
 def _fix_prompt(r, m):
     """A fix move's prompt for an unattended dispatch: the Auto-run gate the user picked for it (even "Stop before push"),
     else Auto-run's push gate, unless the goal says hold. The bundled prompt's own "don't push until I say so" lines
@@ -570,6 +595,8 @@ def _fix_prompt(r, m):
     for old, new in NO_PUSH_LINES if g else ():
         text = text.replace(old, new)
     if member and not r.get("next", {}).get("cascade"):
+        if m["kind"] == "conflicts" and r.get("card") and fullsend.conflict_history(r, ws_state.load(r["card"]))["attempts"]:
+            return _pin_push(r, _repeat_conflict_prompt(r, text))
         text += ("\nFull send authorizes audited pushes to this PR without asking for push approval. "
                  "If rebasing, use the installed `python3 ~/.claude/skills/greenlight/scripts/fullsend.py rebase` "
                  "and the same command with --continue after resolving each conflict. Never skip commits. "
@@ -1656,7 +1683,7 @@ def _rereview_dispatch_fix(r, name, sha, target, summary, peers):
     prior = [d for d in card["dispatches"] if d.get("sig") == fix_sig
              and not ws_state.died_on_quota(d, r, card["dispatches"])]
     allowed = (r.get("mr") or {}).get("role") == "author" and may_push(r) and not held(r)
-    if fullsend.is_member(r) and fullsend.relation(r) in ("dirty", "diverged", "rebase"):
+    if fullsend.is_member(r) and fullsend.relation(r) in ("dirty", "diverged", "rebase", "merging"):
         return _rereview_fail_closed(r, name, sha, target, summary, "Inspect local work before re-review repair")
     ahead = local_ahead(r) if allowed else None
     if ahead and not ahead[1]:
@@ -1919,9 +1946,9 @@ def _record_attempt(r, card, pending):
         _record_conflict(r, card, pending)
 
 
-def _retry_limit(r, s, cached, answered, attempts):
+def _retry_limit(r, s, cached, answered, attempts, repeated=None):
     """A human can release the pause once. A model, new ping key, or completion event cannot renew the budget."""
-    if attempts < MAX_AUTO_ATTEMPTS:
+    if not repeated and attempts < MAX_AUTO_ATTEMPTS:
         return None
     if cached and (cached["choice"] == FORK[-1] or not cached.get("done")):
         if answered and answered.get("answer_via") != "auto":
@@ -1929,7 +1956,12 @@ def _retry_limit(r, s, cached, answered, attempts):
         if cached.get("human_only") and not answered and cached["choice"] == FORK[-1]:
             return None
     why = f"{attempts} attempts at {s} left the same failure. Automatic retries are paused until new evidence arrives"
-    return {"choice": FORK[-1], "provider": "rule", "why": why, "human_only": True, "ts": int(time.time()), **ci_mark(r)}
+    if repeated:
+        tried = "a managed rebase" if repeated["attempts"] == 1 else "a rebase and policy-checked integration"
+        why = (f"Conflict recovery tried {tried} without publishing. The PR and target are unchanged. "
+               "Inspect the unresolved edits or authorize one retry with new instructions")
+    return {"choice": FORK[-1], "provider": "rule", "why": why, "human_only": True, "ts": int(time.time()), **ci_mark(r),
+            **({"conflict_target": repeated["onto"]} if repeated else {})}
 
 
 def stale_for_full_send(r, cached, answered):
@@ -2012,6 +2044,7 @@ def plan_tick(rows, cards, judge=True, peers=None):
     _TICK_RECORDS.append(recs)
     try:
         acts = plan(ordered, cards, judge)
+        _describe_plan(rows, acts)
         if judge and conflict_radar.options(greenlight.CONFIG)["defer"]:
             _remember_turns(rows, cards, acts)
         return conflict_radar.order_acts(acts, rows)
@@ -2045,6 +2078,8 @@ def _priority_blocked(r, card, generation, records, at_capacity):
     """A queued step waiting for a person, an audit or fresh evidence has nothing to protect."""
     mr, nxt = r.get("mr") or {}, r["next"]
     wait = card.get("full_send_wait") or {}
+    if wait.get("generation", generation) != generation:
+        wait = {}
     cached_wait = wait.get("state") in ("human", "approval", "audit") or str(wait.get("why")).startswith("Decision required")
     if nxt["owner"] != "working" and cached_wait and (wait.get("sha"), wait.get("step")) == (mr.get("sha"), nxt["step"]):
         return True
@@ -2117,6 +2152,22 @@ def _plan_pending_interrupted(r, card, pending):
     return {"do": "fork", "sig": s, "why": why, "pending_sig": pending["sig"], "verdict": verdict}
 
 
+def _before_nonagent(r, card, nxt, records):
+    """A stopped builder can leave commits while the old published head moves through CI to merge."""
+    if nxt["owner"] not in ("ci", "greenlight") or nxt["step"] not in ("ci_green", "ready", "merge", "verified"):
+        return None, records
+    if (r.get("agent") or {}).get("state") == "working":
+        return {"do": "skip", "why": "Agent is still working"}, records
+    if records is None:
+        records = ws_state.decision_records()
+    if _agent_waits(r) or parked(r, {r["card"]: card}, records) or open_question(r):
+        return waiting_publish(r, card, parked_row=True) or {"do": "skip", "why": "Waiting for your answer", "state": "human"}, records
+    recovery = _recover_local(r, card)
+    if recovery and recovery["do"] == "dispatch" and r.get("_deferred"):
+        return {"do": "skip", "why": r["_deferred"]}, records
+    return recovery, records
+
+
 def _plan_nonagent(r, card, nxt, records):
     """Plan a non-agent step: check awaiting-nonagent interrupted forks and mechanical greenlight cmds."""
     prior_question = card.get("forks", {}).get(sig(r)) or {}
@@ -2129,6 +2180,10 @@ def _plan_nonagent(r, card, nxt, records):
             return {"do": "skip", "why": "interrupted launch needs the user's answer"}, records
         if answered.get("choice") != 0:
             return {"do": "skip", "why": "the user left the interrupted launch parked"}, records
+    if fullsend.is_member(r):
+        recovery, records = _before_nonagent(r, card, nxt, records)
+        if recovery:
+            return recovery, records
     if nxt["owner"] != "greenlight" or not (cmd := nxt.get("cmd")):
         return None, records
     checked_merge = isinstance(cmd, list) and len(cmd) > 2 and cmd[:3] == [
@@ -2153,7 +2208,8 @@ def _plan_agent_fork(r, card, nxt, s, why, judge, records, attempts, generation)
     answered = fork_answer(cached, records or []) if cached else None
     if cached and not cached.get("done") and cached.get("ping_key") and cached.get("provider") in ("auto", "user"):
         cached = cached | {"choice": FORK[-1], "done": True}  # interrupted between planning a retry and launching
-    if limit := _retry_limit(r, s, cached, answered, attempts):
+    repeated = _same_conflict(r, card) if generation else None
+    if limit := _retry_limit(r, s, cached, answered, attempts, repeated):
         return {"do": "fork", "sig": s, "why": limit["why"], "verdict": limit}, False, records
     if cached and cached["choice"] == FORK[-1] and answered and answered.get("choice") == 0:
         provider = "auto" if answered.get("answer_via") == "auto" else "user"
@@ -2219,14 +2275,34 @@ def _judge_new_fork(r, card, nxt, s, why, stale, generation):
     return cached, None
 
 
+def _same_conflict(r, card):
+    if _conflict_turn(r):
+        prior = fullsend.conflict_history(r, card)
+        target = fullsend.conflict_target(r)
+        if prior["attempts"] and prior["sha"] == r["mr"]["sha"] and (not target or not prior["onto"] or prior["onto"] == target):
+            return prior
+    return None
+
+
+def _waiting_for_slot(recovery, why):
+    """Keep the publication status without giving a skipped action any dispatch authority."""
+    wait = {"do": "skip", "why": why}
+    if recovery and recovery.get("publish"):
+        wait["waiting_commit"] = recovery["publish"]
+    elif recovery and (note := _publication_wait({}, recovery)):
+        wait.update(state=note[0], status=note[1] + " · " + why)
+    return wait
+
+
 def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
     """Plan an agent-owned step: CI superseding, pending launch, settling, fleet cap, or fork."""
     s, why = sig(r), fork(r, card)
+    attempts = _attempts(r, card, s, generation)
     if (f := card["forks"].get(s)) and (generation or f.get("ci")) and f.get("ping_key") and records is None:
         records = ws_state.decision_records()
-    if ci_superseded(r, f, records or []):
+    if fork_superseded(r, f, records or [], allow_conflict_reset=attempts < MAX_AUTO_ATTEMPTS):
         if judge and not drop_superseded(r, s, f, card):
-            return {"do": "skip", "why": "the old CI run's question was just answered, or its verdict couldn't be dropped; the next tick looks again"}, False, records
+            return {"do": "skip", "why": "the prior decision changed or could not be retired, check again next tick"}, False, records
         card = {**card, "forks": {k: v for k, v in card["forks"].items() if k != s}}
     if pending := next((d for d in card["dispatches"] if d.get("pending")), None):
         return _plan_pending_interrupted(r, card, pending), False, records
@@ -2247,19 +2323,25 @@ def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
     latest = next((d for d in card["dispatches"] if d.get("sig") == s), None)
     if latest and time.time() - latest.get("ts", 0) < 120 and not latest.get("judged") and not (
             "out of tokens" in nxt["action"] and nxt.get("agent") and nxt["agent"] != latest.get("agent")):
-        return {"do": "skip", "why": "recent dispatch still settling"}, False, records
+        return _waiting_for_slot(recovery, "recent dispatch still settling"), False, records
     if r.get("_deferred"):
         return {"do": "skip", "why": r["_deferred"]}, False, records
     if recovery:
         if recovery["do"] == "dispatch" and n >= limit:
-            return {"do": "skip", "why": limit_why}, False, records
+            return _waiting_for_slot(recovery, limit_why), False, records
         return recovery, recovery["do"] == "dispatch", records
+    if generation and _conflict_turn(r):
+        if r.get("_unpublished") or open_question(r):
+            return {"do": "skip", "state": "human", "why": "Waiting for your answer before touching local work"}, False, records
+        if _same_conflict(r, card):
+            return _plan_agent_fork(r, card, nxt, s, why, judge, records, max(attempts, 1), generation)
+        if not card["forks"].get(s) and fullsend.conflict_history(r, card)["attempts"] and attempts < MAX_AUTO_ATTEMPTS:
+            return ({"do": "skip", "why": limit_why}, False, records) if n >= limit else ({"do": "dispatch", "sig": s}, True, records)
     token_switch = (
         latest and "out of tokens" in nxt["action"] and nxt.get("agent")
         and nxt["agent"] not in {d.get("agent") for d in card["dispatches"] if d.get("sig") == s}
         and not (card["forks"].get(s) and card["forks"][s]["choice"] == FORK[-1])
     )
-    attempts = _attempts(r, card, s, generation)
     if token_switch and attempts < MAX_AUTO_ATTEMPTS:
         return ({"do": "skip", "why": limit_why}, False, records) if n >= limit else ({"do": "dispatch", "sig": s}, True, records)
     if not why and (card["forks"].get(s) or attempts):
@@ -2310,6 +2392,11 @@ def plan(rows, cards, judge=True):
                 records = ws_state.decision_records() if records is None else records
                 res = waiting_publish(r, card, "asked" in nxt or parked(r, cards, records))
             if res is not None:
+                if res["do"] == "dispatch":
+                    if n >= limit:
+                        res = _waiting_for_slot(res, limit_why)
+                    else:
+                        n += 1
                 act(**res)
         else:
             res, consumed, records = _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation)
@@ -2323,7 +2410,7 @@ def plan(rows, cards, judge=True):
 def _mark_publish_quota(r, c):
     """A recovery turn out of quota is marked as soon as a scan says so, not only once failed_dispatches judges it (after
     120 s): a moved target sends a fallback sooner, and the "out of tokens" handoff it reads is gone after that."""
-    dead = [d for d in c["dispatches"] if (d.get("previous_conflict") or str(d.get("sig") or "").startswith("publish@")) and not d.get("quota")
+    dead = [d for d in c["dispatches"] if (d.get("previous_conflict") or str(d.get("sig") or "").startswith(ws_state.PUBLICATION)) and not d.get("quota")
             and not d.get("judged") and ws_state.died_on_quota(d, r, c["dispatches"])]
     if not dead:
         return c
@@ -2614,6 +2701,9 @@ def _guard_merge_prechecks(r, sha, peers, *, merging, readying):
         return "left full send since the scan: the merge is the user's again"
     if merging and peers and fullsend.is_member(r) and (why := _deferrals(peers, {})[0].get(r.get("id"))):
         return why
+    if (merging or readying) and fullsend.is_member(r) and (r.get("mr") or {}).get("role") == "author" and (
+            fullsend.relation(r) not in ("synchronized", "behind")):
+        return "check for unpublished local work before advancing this PR"
     if merging and (steward_err := _guard_steward_merge(r, sha)):
         return steward_err
     return None
@@ -2823,6 +2913,10 @@ def phase_cards(rows):
             for k in keys:
                 if k in open_pings:
                     try:
+                        if k.startswith(stuck_key(r, "") + "publish@"):
+                            rec = next((d for d in reversed(candidates) if d.get("key") == k), None)
+                            if rec and not greenlight.stuck_moot(k, rec, r, c):
+                                continue
                         greenlight.resolve(k, f"situation changed: {r['next']['step']}")
                     except Exception:
                         retry.append(k)
@@ -3119,7 +3213,7 @@ def act(rows, cards, acts):
         exhausted = exhausted_of(r) if r["next"].get("agent") and "out of tokens" in r["next"]["action"] else ()
         # A passing audit needs no builder. A failed one checks quota in _rereview_dispatch_fix.
         if launch_action and a["do"] != "rereview" and (
-                hold := launch_hold(as_push_turn(r, 1) if a.get("publish") else r,  # the builder publishes, at any step
+                hold := launch_hold(as_push_turn(r, 1) if a.get("publish") else _repair_row(r) if a.get("repair_push") else r,
                                     cards.get(r["card"]) or ws_state.load(r["card"]), exhausted=exhausted)):
             done.append(f"left {name}: {hold}")
             continue
@@ -3396,22 +3490,61 @@ def _check_dispatch_newly_linked(r, name, live):
     return None
 
 
+def _blocked_push(r, card, status, head, block, tried, ask):
+    """One local repair for this diff and gate. Never offer push approval as an audit override."""
+    import audit  # noqa: PLC0415
+    contracts = ", ".join(block["blocked"])
+    why = f"Publication blocked by {contracts}"
+    if block["error"]:
+        if tried < MAX_AUTO_ATTEMPTS:
+            if not audit.fresh(block):
+                return None  # a fresh audit only, with all the usual publication guards
+            return {"do": "skip", "state": "audit", "why": "Publication audit unavailable · Retry after backoff",
+                    "recheck_at": block["ts"] + audit.RETRY + 1}
+        why = "Publication audit unavailable · Restore access and retry the audit"
+    else:
+        # A changed commit message or empty commit does not change the rejected files.
+        prefix = f"repair-push@{block['stamp']}:"
+        token = f"{prefix}{block.get('tree', '')}:{contracts}"
+        repairs = [d for d in card["dispatches"] if str(d.get("sig")).startswith(prefix)
+                   and not (d.get("quota") or (not d.get("judged") and ws_state.died_on_quota(d, r, card["dispatches"])))]
+        latest = next((d for d in repairs if d.get("sig") == token), None)
+        if latest and not latest.get("judged") and time.time() - latest.get("ts", 0) < 120:
+            return {"do": "skip", "state": "audit", "why": f"{why} · Recent local repair still settling"}
+        sent = [d["sig"] for d in repairs]
+        if token not in sent and len(sent) < MAX_AUTO_ATTEMPTS:
+            if not ask and may_push(r) and not held(r) and not open_question(r):
+                return {"do": "dispatch", "sig": token, "repair_push": head, "objection": contracts}
+            return {"do": "skip", "state": "audit", "why": f"{why} · Awaiting a local repair"}
+        why += " · Inspect the failed local repair"
+    return {"do": "skip", "state": "audit", "why": why,
+            "local_hold": fullsend.hold_key(r, head, status) + f":audit:{block['stamp'][:16]}",
+            "hold": {"status": status, "head": head, "audit": contracts, "unavailable": block["error"], "human": True}}
+
+
 def _recover_local(r, card, ask=False):
     """What to do with local work the PR doesn't have: a push dispatch, a hold (its question), a skip, or None.
     ask: its agent waits on you or its row is parked: only your "Push it" launches; a push Full send would make by itself is
     asked about instead (issue 665)."""
     mr = r.get("mr") or {}
     if (not fullsend.is_member(r) or mr.get("role") != "author" or not mr.get("sha")
-            or r["next"]["step"] not in ("ci_green", "no_conflicts", "reviewed", "verified", "threads")):
+            or r["next"]["step"] not in ("ci_green", "no_conflicts", "reviewed", "verified", "threads", "ready", "merge")):
         return None
     status = fullsend.relation(r)
-    if status not in ("dirty", "diverged", "rebase", "ahead"):
+    r["_unpublished"] = status in LOCAL_HOLDS if status not in ("", "unknown") else None
+    if status == "unknown" and (Path(r["path"]) / ".git").exists():
+        return {"do": "skip", "why": "Cannot compare with the PR head · Fetch the PR branch and rescan", "checkout_wait": True}
+    if status not in LOCAL_HOLDS:
         return None
+    import audit  # noqa: PLC0415
     import local_gates  # noqa: PLC0415
     head = local_gates.head_sha(r["path"])
     target = (local_gates._git(r["path"], "rev-parse", "--verify", f"refs/remotes/origin/{mr.get('target_branch')}") or "").strip()
     situation = f"publish@{head}:{mr['sha']}"
     token = f"{situation}:{target}"
+    if undo := fullsend.publication_undo(r, head, status):
+        return {"do": "skip", "state": "approval", "why": "Decision required · Your push answer was withdrawn",
+                "local_hold": undo["key"], "hold": {"status": status, "head": head, "human": True, "tried": 0, "undo_of": undo["undo_of"]}}
     sent = [d for d in card["dispatches"] if d.get("sig") == token]
     if sent and time.time() - sent[0].get("ts", 0) < 120:
         return {"do": "skip", "why": "recent push still settling"}
@@ -3423,7 +3556,10 @@ def _recover_local(r, card, ask=False):
              and not (d.get("quota") or (not d.get("judged") and ws_state.died_on_quota(d, r, card["dispatches"])))]
     here = any(d.get("sig") == token for d in spent)
     tried, ok = len(spent), bool(head) and may_push(r) and not held(r)
-    fresh = ok and not here and tried < MAX_AUTO_ATTEMPTS
+    block = status in ("ahead", "diverged") and head and audit.push_objection(r, head, target)
+    if block and (blocked := _blocked_push(r, card, status, head, block, tried, ask)):
+        return blocked
+    fresh = ok and (not here or bool(block)) and tried < MAX_AUTO_ATTEMPTS
     key = fullsend.hold_key(r, head, status) + (f":{tried}" if tried else "")  # each push that didn't land is asked about afresh
     if ok and fresh and not ask and status == "ahead":
         return None if open_question(r) else {"do": "dispatch", "sig": token, "publish": head, "fast_forward": True}
@@ -3435,7 +3571,8 @@ def _recover_local(r, card, ask=False):
         return {"do": "skip", "why": LOCAL_HOLDS[status], "local_hold": key,
                 "hold": {"status": status, "head": head, "tried": tried, "review_target": target}}
     waiting = ask and fresh and not yes and (status == "ahead" or fullsend.rebase_matches(r, head, target))
-    return {"do": "skip", "why": LOCAL_HOLDS[status], "local_hold": key, "hold": {"status": status, "head": head, "tried": tried, "waiting": waiting}}
+    return {"do": "skip", "why": LOCAL_HOLDS[status], "local_hold": key,
+            "hold": {"status": status, "head": head, "tried": tried, "waiting": waiting, "human": status == "merging"}}
 
 
 def waiting_publish(r, card, parked_row=False):
@@ -3545,7 +3682,7 @@ def _publish_instead(r, cards, live_snapshot):
 
 
 LOCAL_HOLDS = {"diverged": "Push the local branch? It and the PR have diverged", "ahead": "Push the commits made here? The PR doesn't have them yet", "dirty": "Commit or undo the uncommitted changes in its worktree",
-               "rebase": "Finish or abort the rebase left halfway"}
+               "rebase": "Finish or abort the rebase left halfway", "merging": "Inspect and finish the merge in progress"}
 
 
 def _ask_local_hold(r, a):
@@ -3553,6 +3690,10 @@ def _ask_local_hold(r, a):
     open_keys = greenlight.pinged()
     if a["local_hold"] in open_keys or (r.get("agent") or {}).get("state") == "working":  # mid-work its tree is its own business
         return
+    sit = greenlight.decisions.situation(r)
+    publication = {f: sit.get(f) for f in greenlight.decisions.FIELDS} | {"fs_generation": a.get("generation") or fullsend.generation(r)}
+    if a["hold"].get("undo_of"):
+        publication["undo_of"] = a["hold"]["undo_of"]
     blocked = ("The goal says hold." if held(r) else "" if may_push(r) else "The goal says hold or parked."
                if fullsend.is_member(r) and greenlight.publish_stop(r) else "This repo's Auto-run is set to stop before a push.")
     findings = None
@@ -3564,14 +3705,21 @@ def _ask_local_hold(r, a):
         if findings is True:
             fullsend.wake(r)  # re-plan against a fresh scan before dispatching
             return
-    text = fullsend.hold_question(r, a["hold"]["status"], a["hold"]["head"], a["hold"]["tried"], blocked, a["hold"].get("waiting", False))
+    if objection := a["hold"].get("audit"):
+        action = ("The audit still could not get a verdict after retrying. Restore provider access and rerun the push audit."
+                  if a["hold"].get("unavailable") else "A repair left the same commit. Inspect the findings, commit a correction within the goal and rerun the push audit.")
+        text = (f"{r['name']}: {objection} blocked publication of {a['hold']['head'][:12]}. {action} "
+                "The existing PR and local work are intact. Keep this commit local?\nOptions: I'll fix it locally | Leave it")
+    else:
+        text = fullsend.hold_question(r, a["hold"]["status"], a["hold"]["head"], a["hold"]["tried"], blocked, a["hold"].get("waiting", False))
     for old in [k for k in open_keys if k.startswith(f"@stuck:{r['card']}:publish@")]:
         greenlight.resolve(old, "its local work changed")
     if findings:
         first, rest = text.split("\n", 1)
         text = f"{first}\n\nIndependent review\n{findings}\n{rest}"
     human = bool(findings or a["hold"].get("human"))  # a parked row: only your own answer un-parks it, so no model answers for you
-    greenlight.ping(text, key=a["local_hold"], ws=[r["id"]], kind="agent-stuck", ask=True, auto_ok=not human, never_auto=human, verbatim=bool(findings))
+    greenlight.ping(text, key=a["local_hold"], ws=[r["id"]], kind="agent-stuck", ask=True, auto_ok=not human, never_auto=human,
+                    verbatim=bool(findings or objection or a["hold"]["status"] == "merging"), publication=publication)
     diag.event("guard", guard="recovery", did="ask")
 
 
@@ -3758,13 +3906,21 @@ def _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers):
         return err_out
     if left_it(v):
         return [f"left {name}: the user left it"]
-    if a.get("publish"):
-        planned = {k: a[k] for k in ("do", "sig", "publish", "fast_forward") if k in a}
+    if a.get("publish") or a.get("repair_push"):
+        planned = {k: a[k] for k in ("do", "sig", "publish", "fast_forward", "repair_push", "objection") if k in a}
         if _recover_local(r, card) != planned or parked(r, {key: card}, ws_state.decision_records()):
             return [f"left {name}: local publication evidence changed"]
-        field = "_publish_head" if a.get("fast_forward") else "_publish_rebase"
-        r = {**as_push_turn(r, 1), field: a["publish"], "_publish_from": {"next": r["next"], "mr": r["mr"]}}
+        before = {"next": r["next"], "mr": r["mr"]}
+        if a.get("repair_push"):
+            summary = f"{a['objection']} blocked local commit {a['repair_push']}. Preserve its history. Do not rebase or expand scope."
+            r = {**_repair_row(r), "_repair": {"source": "Push gate", "summary": summary, "may_push": False, "push_only": False}}
+        else:
+            field = "_publish_head" if a.get("fast_forward") else "_publish_rebase"
+            r = {**as_push_turn(r, 1), field: a["publish"]}
+        r["_publish_from"] = before
         return _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, rate_limit_handoff, None, [], supersede_peers, peers)
+    if a.get("generation") and _conflict_turn(r) and fullsend.relation(r) not in ("synchronized", "behind"):
+        return [f"left {name}: local work changed before conflict recovery"]
     r, gate, tryout_failed, early = _prepare_verified_turn(r, name, key, ref, v)
     if early:
         return early
@@ -3818,26 +3974,94 @@ def _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, r
     return _dispatch_failure(launch_row, name, err[:150])
 
 
-def _record_wait(r, a):
-    why = ""
+def _publication_wait(r, a):
+    if a.get("state") == "approval":
+        return "approval", a["why"]
+    if a.get("repair_push"):
+        return "audit", f"Publication blocked by {a['objection']} · Repair the local commit"
+    if a.get("state") == "audit":
+        return "audit", a["why"]
     if a.get("local_hold"):
-        why = "Decision required · " + a["why"]
-    elif a.get("checkout_wait"):
-        why = a["why"]
-    elif a.get("publish"):
-        why = "Ready to publish · Awaiting audited push"
-    elif a.get("do") == "ci_hold":
-        why = "CI outage · " + a["why"]
-    elif r.get("_deferred"):
-        why = "Waiting on sibling · " + r["_deferred"].removeprefix("deferred: ")
+        status = (a.get("hold") or {}).get("status")
+        return "approval" if status in ("ahead", "diverged") else "human", "Decision required · " + a["why"]
+    if a.get("left"):
+        return "human", "Left local · Waiting for your changes"
+    if a.get("checkout_wait"):
+        return "other", a["why"]
+    if a.get("publish") or a.get("waiting_commit") or a.get("why") == "recent push still settling":
+        prefix = "Resolved locally" if r.get("_resolved_locally") else "Ready to publish"
+        if a.get("waiting_commit"):
+            return "publish", prefix + " · " + a["why"]
+        return "publish", prefix + " · Awaiting audited push"
+    return None
+
+
+def _wait_state(r, a):
+    nxt, mr = r["next"], r.get("mr") or {}
+    if nxt["owner"] in ("parked", "done"):
+        return nxt["owner"], ""
+    if wait := _publication_wait(r, a):
+        return wait
+    if a.get("ask_review") or str(a.get("why")).startswith("diff re-review"):
+        return "audit", "Audit blocked · " + (a.get("why") or "Review the findings")
+    if a.get("do") == "rereview":
+        return "audit", "Checking published changes · Awaiting the audit"
+    if a.get("do") == "ci_hold":
+        return "ci", "CI outage · " + a["why"]
+    if (r.get("agent") or {}).get("state") == "working":
+        return "working", ""
+    if r.get("_deferred") and a.get("why") == r["_deferred"]:
+        return "sibling", "Waiting on sibling · " + r["_deferred"].removeprefix("deferred: ")
+    if (a.get("state") == "human" or nxt["owner"] in ("me", "reviewers") or _agent_waits(r) or a.get("do") == "drift"
+            or (a.get("verdict") or {}).get("choice") == FORK[-1]):
+        return "human", "Decision required · " + (a.get("why") or nxt["action"])
+    if r.get("_mr_inconclusive") or r.get("_stale_forge") or r.get("_card_error"):
+        return "other", a.get("why", "")
+    if nxt["owner"] == "ci":
+        return ("ci", "Waiting on CI · " + nxt["action"]) if nxt["step"] == "ci_green" else ("other", nxt["action"])
+    if nxt["step"] == "no_conflicts" and mr.get("conflicts"):
+        return "conflicts", "Merge conflicts · Resolve against the target branch"
+    if nxt["step"] == "verified":
+        return "verify", "Waiting for verification · " + nxt["action"]
+    return "other", ""
+
+
+def _describe_plan(rows, acts):
+    """Waiting rows need a clock transition even when this tick has no work to dispatch."""
+    by = {a["id"]: a for a in acts}
+    members = fullsend.members()
+    for r in rows:
+        if not (gen := fullsend.generation(r, snapshot=members)):
+            continue
+        a = by.get(r["id"])
+        if a is None:
+            if r["next"]["owner"] == "working":
+                continue
+            a = {"ws": r["name"], "id": r["id"], "do": "skip", "generation": gen}
+            acts.append(a)
+        if "status" in a:
+            continue
+        commit = a.get("publish") or a.get("waiting_commit")
+        if commit and (r.get("mr") or {}).get("conflicts"):
+            import local_gates  # noqa: PLC0415
+            tip = fullsend.conflict_target(r)
+            r["_resolved_locally"] = bool(tip and local_gates._git(r["path"], "merge-base", "--is-ancestor", tip, commit) is not None)
+        state, why = _wait_state(r, a)
+        a["state"], a["status"] = state, why
+        a.setdefault("why", why or r["next"]["action"])
+
+
+def _record_wait(r, a):
+    state, why = (a["state"], a["status"]) if "status" in a else _wait_state(r, a)
     mr = r.get("mr") or {}
-    note = {"sha": mr.get("sha"), "step": r["next"]["step"], "why": why} if why else {}
+    note = {"sha": mr.get("sha"), "step": r["next"]["step"], "why": why, "state": state,
+            "generation": a.get("generation") or fullsend.generation(r)} if why else {}
     with ws_state.lock():
         card = ws_state.load(r["card"])
         if (card.get("full_send_wait") or {}) != note:
             card["full_send_wait"] = note
             if why:
-                ws_state.append_activity(card, why, kind="full_send", sha=mr.get("sha"))
+                ws_state.append_activity(card, why, kind="full_send", sha=mr.get("sha"), state=state)
             ws_state.save(card)
 
 
@@ -3847,7 +4071,8 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
         return [f"left {name}: Full send handoff changed before acting"]
     if a.get("generation"):
         r = {**r, "_fs_generation": a["generation"]}
-        _record_wait(r, a)
+        if a["do"] != "goal":
+            _record_wait(r, a)
     if a["do"] == "confirm_drift":
         return _act_confirm_drift(r, name)
     if a["do"] == "drift":

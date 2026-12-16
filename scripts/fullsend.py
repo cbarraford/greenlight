@@ -6,6 +6,7 @@ you held, a forge or repo that requires a human approval, a call Chief isn't sur
     fullsend.py on <workspace>             hand a workspace to Chief (name, card key or worktree path)
     fullsend.py off <workspace>            give it back: Chief stops driving it; its agent and work stay
     fullsend.py list [--json]              the workspaces in full send
+    fullsend.py integrate --full-send-generation G --head SHA   update a repeatedly conflicting branch under forge policy
     fullsend.py config [--model M] [--effort E]   print (or change) the full-send model, as JSON
 
 $GREENLIGHT_HOME/fullsend.json: {"members": {<worktree path>: {"name", "card", "since", "prev_steward"}}}.
@@ -235,7 +236,7 @@ def prune(rows):
     return gone
 
 
-def interrupted(path, wid=None, snapshot=None):
+def interrupted(path, wid=None, snapshot=None, *, include_merge=False):
     """Only a member's own rebase may stand in for a missing branch."""
     m = member(path, wid=wid, snapshot=snapshot)
     if not m or not m.get("branch"):
@@ -244,6 +245,8 @@ def interrupted(path, wid=None, snapshot=None):
     gitdir = local_gates._git(path, "rev-parse", "--absolute-git-dir")
     if not gitdir:
         return None
+    if include_merge and (Path(gitdir.strip()) / "MERGE_HEAD").exists():
+        return {"merge": True}  # a resolved merge can have an empty index
     for backend in ("rebase-merge", "rebase-apply"):
         folder = Path(gitdir.strip()) / backend
         try:
@@ -262,8 +265,8 @@ def relation(row):
     path, sha = row.get("path"), (row.get("mr") or {}).get("sha")
     if not path or not sha or not os.path.isdir(path):
         return ""
-    if interrupted(path, row.get("id")):
-        return "rebase"
+    if operation := interrupted(path, row.get("id"), include_merge=True):
+        return "merging" if operation.get("merge") else "rebase"
     counts = (local_gates._git(path, "rev-list", "--left-right", "--count", f"{sha}...HEAD") or "").split()
     if len(counts) != 2:
         return "unknown"
@@ -360,6 +363,12 @@ def rebase_matches(row, sha, target_oid):
                                         or rewrite_review.matches(row, sha, target_oid)))
 
 
+def _includes_onto(path, target, onto):
+    """Keep the original rebase base through fast-forwards. Publication still audits the live target."""
+    import local_gates  # noqa: PLC0415
+    return bool(onto and target and (onto == target or local_gates._git(path, "merge-base", "--is-ancestor", onto, target) is not None))
+
+
 def _proven(row, sha, target_oid):
     member_entry = entry(row)
     record = (member_entry or {}).get("rebase") or {}
@@ -371,11 +380,8 @@ def _proven(row, sha, target_oid):
     if (not sha or not result or not target_oid or not onto or not record.get("assignment") or not record.get("original")
             or record.get("identity") != rebase_identity(row)):
         return False
-    if onto != target_oid:
-        import local_gates  # noqa: PLC0415
-        # A fast-forward of the target does not change the source lease. Audit against the new target.
-        if local_gates._git(row["path"], "merge-base", "--is-ancestor", onto, target_oid) is None:
-            return False
+    if not _includes_onto(row["path"], target_oid, onto):
+        return False
     return result == sha or _trace_branch(row["path"], _branch(row), sha, result)
 
 
@@ -385,6 +391,17 @@ PUSH_IT, LEAVE_IT = "Push it", "Leave it"
 def hold_key(row, head, status):
     """The key of the question about local work that can't go out by itself: this commit, over this PR head, in this state."""
     return f"@stuck:{row.get('card')}:publish@{head}:{(row.get('mr') or {}).get('sha')}:{status}"
+
+
+def publication_current(row, rec):
+    """The key binds both heads. A new handoff in the same second must also invalidate the old question."""
+    mr = row.get("mr") or {}
+    if (rec.get("worktree_id"), rec.get("goal"), rec.get("target_branch")) != (
+            row.get("id"), row.get("goal"), mr.get("target_branch")):
+        return False
+    return bool(rec.get("fs_generation") and rec["fs_generation"] == generation(row) and
+                (rec.get("repo"), rec.get("forge"), rec.get("branch"), rec.get("mr"), rec.get("sha")) ==
+                (row.get("project"), row.get("forge"), row.get("branch"), mr.get("ref"), mr.get("sha")))
 
 
 def push_approval(row, sha):
@@ -400,9 +417,9 @@ def push_approval(row, sha):
     # exactly a rewritten branch's question for some head over this PR head, or a later attempt's (":1"): nothing else
     pre, post = hold_key(row, "\0", "diverged").split("\0")  # the head's slot alone: a card name may hold any text
     asked = re.compile(re.escape(pre) + "([0-9a-f]+)" + re.escape(post) + r"(?::\d+)?")
-    hit = next(((d, k) for d in reversed(decisions.load()) if d.get("answer") is not None and d.get("did") != "undone"
+    hit = next(((d, k) for d in reversed(decisions.load()) if (d.get("answer") is not None or d.get("undo_of"))
                 and (k := asked.fullmatch(str(d.get("key") or "")))), None)
-    if not hit:
+    if not hit or hit[0].get("did") == "undone" or hit[0].get("undone"):
         return None
     rec, head = hit[0], hit[1][1]
     act = asks.chosen(rec) or {}
@@ -412,8 +429,18 @@ def push_approval(row, sha):
     # its own "auto" only from asks.compose: the Full send model judged this very branch and was sure
     via = rec.get("answer_via") in decisions.REPLY or rec.get("answer_via") == "auto" and rec.get("acts")
     ok = (covers and via and (rec.get("answered") or 0) >= (m.get("since") or 0)
-          and (rec.get("worktree_id"), rec.get("goal"), rec.get("target_branch")) == (row.get("id"), row.get("goal"), mr.get("target_branch")))
+          and publication_current(row, rec))
     return rec if ok else None
+
+
+def publication_undo(row, sha, status):
+    """A withdrawal blocks in-flight pushes until answered, even when the checkout temporarily changes."""
+    import decisions  # noqa: PLC0415
+    key = hold_key(row, sha, status)
+    rec = next((d for d in reversed(decisions.load()) if str(d.get("key") or "").startswith(key)), None)
+    if rec and rec.get("undo_of") and rec.get("answer") is None and publication_current(row, rec):
+        return rec
+    return None
 
 
 def left_local(row, sha, status):
@@ -426,14 +453,15 @@ def left_local(row, sha, status):
     m, prefix = entry(row), hold_key(row, sha, status)
     if not m or not sha:
         return False
-    rec = next((d for d in reversed(decisions.load()) if d.get("answer") is not None and d.get("did") != "undone"
+    rec = next((d for d in reversed(decisions.load()) if d.get("answer") is not None and d.get("did") != "undone" and not d.get("undone")
                 and str(d.get("key") or "").startswith(prefix)), None)
     said = " ".join(str((rec or {}).get("answer") or "").split()).lower()
     pushes = bool(rec and (said == PUSH_IT.lower()
                            or rec.get("choice") == 0 and (rec.get("options") or [""])[0] == PUSH_IT
                            or (asks.chosen(rec) or {}).get("pushes")))
     return bool(rec and said and not pushes and rec.get("answer_via") in decisions.REPLY
-                and (rec.get("answered") or 0) >= (m.get("since") or 0) and rec.get("worktree_id") in (None, row.get("id")))
+                and (rec.get("answered") or 0) >= (m.get("since") or 0) and rec.get("worktree_id") in (None, row.get("id"))
+                and ("fs_generation" not in rec or publication_current(row, rec)))
 
 
 WAITING = "Its agent is waiting on you, or its workspace waits on your answer, so Full send doesn't push it by itself."
@@ -485,6 +513,10 @@ def hold_question(row, status, head, tried=0, blocked="", waiting=False):
                  f"{ref} doesn't have them yet:{_listed(mine)}",
                  "Why you: " + (blocked or (WAITING if waiting and not tried else "Full send's push of them didn't land."))]
         options = f"I'll push them myself | {LEAVE_IT}"
+    elif status == "merging":
+        parts = [f"{name}: finish the merge left in progress?",
+                 f"Git still has a merge open for {ref}. Inspect the resolution, run the checks and commit the merge before publishing."]
+        options = f"I'll finish it | {LEAVE_IT}"
     elif status == "dirty":
         files = [x[3:] for x in git("status", "--porcelain")]
         parts = [f"{name}: commit or undo the changes left in its worktree?",
@@ -531,7 +563,92 @@ def conflict_target(row):
     return (local_gates._git(row["path"], "rev-parse", "--verify", f"refs/remotes/origin/{mr['target_branch']}") or "").strip()
 
 
-def managed_rebase(resume=False):
+def _github_integration_policy(project, target):
+    """Read both classic protection and active rulesets at integration time."""
+    import greenlight  # noqa: PLC0415
+    owner, _, name = project.partition("/")
+    query = ("query($owner:String!,$name:String!){repository(owner:$owner,name:$name){"
+             "viewerPermission mergeCommitAllowed squashMergeAllowed defaultBranchRef{name branchProtectionRule{requiresLinearHistory}}}}")
+    data = greenlight.gh("api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}")
+    repo = (data.get("data") or {}).get("repository") or {}
+    ref = repo.get("defaultBranchRef") or {}
+    if data.get("errors") or not ref.get("name"):
+        raise ValueError("Cannot confirm the default branch")
+    classic = ref.get("branchProtectionRule", {})
+    rules = greenlight.gh_branch_rules(project, target)
+    non_rebase = repo.get("mergeCommitAllowed") is not False or repo.get("squashMergeAllowed") is not False
+    allowed = (repo.get("viewerPermission") == "ADMIN" and non_rebase and (classic is None or classic.get("requiresLinearHistory") is False)
+               and rules is not None and all(isinstance(r, dict) and r.get("type") and r["type"] != "required_linear_history" for r in rules))
+    return ref["name"], allowed
+
+
+def _integration_method(row):
+    """Only a same-repo, unprotected PR branch targeting the default branch may take a merge commit."""
+    import urllib.parse  # noqa: PLC0415
+    import greenlight  # noqa: PLC0415
+    mr, project = row["mr"], row["project"]
+    target, source = mr["target_branch"], mr["source_branch"]
+    if mr.get("fork") or source == target or (row.get("next") or {}).get("cascade"):
+        raise ValueError("Cannot integrate a fork, protected target or stack cascade")
+    branch = urllib.parse.quote(source, safe="")
+    if row["forge"] == "github":
+        src = greenlight.gh("api", f"repos/{project}/branches/{branch}")
+        if src.get("protected") is not False or (src.get("commit") or {}).get("sha") != mr["sha"]:
+            raise ValueError("Source branch protected or changed")
+        default, allowed = _github_integration_policy(project, target)
+    elif row["forge"] == "gitlab":
+        path = "projects/" + urllib.parse.quote(project, safe="")
+        repo = greenlight.gl(path)
+        src = greenlight.gl(f"{path}/repository/branches/{branch}")
+        if src.get("protected") is not False or (src.get("commit") or {}).get("id") != mr["sha"]:
+            raise ValueError("Source branch protected or changed")
+        default, allowed = repo.get("default_branch"), repo.get("merge_method") == "merge"
+    else:
+        raise ValueError("Cannot confirm repository policy")
+    if not default or source == default:
+        raise ValueError("Cannot confirm a non-default source branch")
+    if (not allowed or greenlight.repo_merge_method(project) == "rebase"
+            or target != default or bool(row.get("stack"))):
+        return "rebase"
+    return "merge"
+
+
+def integrate(expected, head):
+    """A repeated conflict can retain both parents. This command only updates the local PR checkout."""
+    import subprocess  # noqa: PLC0415
+    import audit  # noqa: PLC0415
+    import dash  # noqa: PLC0415
+    import local_gates  # noqa: PLC0415
+    import orchestrate  # noqa: PLC0415
+    import ws_state  # noqa: PLC0415
+    path = os.getcwd()
+    row = audit.row_for(path) or {}
+    mr = row.get("mr") or {}
+    if (not expected or generation(row) != expected or audit.unread_row(row) or row.get("_mr_inconclusive")
+            or mr.get("sha") != head or not mr.get("conflicts") or not orchestrate.may_push(row)
+            or conflict_history(row, ws_state.load(row["card"]))["attempts"] < 2):
+        raise ValueError("Need a current, unheld Full send assignment with a recurring conflict")
+    target = mr["target_branch"]
+    oid = conflict_target(row)
+    method = _integration_method(row)
+    if (not oid or not audit.source_is_origin(row["project"], mr["iid"], row["forge"])
+            or audit.forge_refs(row["project"], mr["iid"], row["forge"]) != (head, target, oid)
+            or (local_gates._git(path, "rev-parse", "--verify", f"refs/remotes/origin/{target}") or "").strip() != oid):
+        raise ValueError("Source or target changed, fetch and rescan before integrating")
+    if (dash._live_goal_guard(path, row, push=True) or orchestrate.held(row) or orchestrate.open_question(row)
+            or orchestrate.parked(row, {}, ws_state.decision_records()) or generation(row) != expected
+            or (local_gates._git(path, "branch", "--show-current") or "").strip() != mr["source_branch"]
+            or relation(row) != "synchronized"):
+        raise ValueError("Assignment changed or local work needs publication first")
+    if method == "rebase":
+        print("Repository policy requires a managed rebase")
+        return managed_rebase(expected=expected, head=head, onto=oid)
+    print("Merging target into PR branch. Use the ordinary audited push after resolving and testing.")
+    with diag.span("merge_target"):
+        return subprocess.run(["git", "merge", "--no-ff", "--no-edit", "--no-rerere-autoupdate", oid]).returncode
+
+
+def managed_rebase(resume=False, *, expected=None, head=None, onto=None):
     """Record both ends of the actual Git operation. Never adopt an unrelated detached checkout."""
     import subprocess  # noqa: PLC0415
     import audit  # noqa: PLC0415
@@ -550,10 +667,12 @@ def managed_rebase(resume=False):
     target = (git(path, "rev-parse", "--verify", f"refs/remotes/origin/{identity['target']}^{{commit}}") or "").strip()
     if not target:
         raise ValueError("Fetch the target branch first")
+    if expected and (identity["generation"], identity["remote"], target) != (expected, head, onto):
+        raise ValueError("Full send assignment changed before rebase")
     record = (entry(row) or {}).get("rebase") or {}
     if resume:
         if (not interrupted(path, row["id"]) or record.get("identity") != identity or record.get("result")
-                or record.get("onto") != target or not _same_rebase(path, record)):
+                or not _same_rebase(path, record) or not _includes_onto(path, target, record.get("onto"))):
             raise ValueError("Cannot resume an unrecorded or changed rebase")
     else:
         original = local_gates.head_sha(path)
@@ -701,14 +820,19 @@ def main(argv=None):
         sub.add_parser(c).add_argument("workspace")
     sub.add_parser("list").add_argument("--json", action="store_true")
     sub.add_parser("rebase").add_argument("--continue", dest="resume", action="store_true")
+    update = sub.add_parser("integrate")
+    update.add_argument("--full-send-generation", required=True)
+    update.add_argument("--head", required=True)
     cp = sub.add_parser("config")
     cp.add_argument("--model")
     cp.add_argument("--effort", choices=EFFORTS)
     a = ap.parse_args(argv)
-    if a.cmd == "rebase":
+    if a.cmd in ("rebase", "integrate"):
         try:
+            if a.cmd == "integrate":
+                return integrate(a.full_send_generation, a.head)
             return managed_rebase(a.resume)
-        except ValueError as e:
+        except (ValueError, RuntimeError, OSError) as e:
             print(str(e), file=sys.stderr)
             return 1
     if a.cmd == "config":

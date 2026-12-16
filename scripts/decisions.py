@@ -185,9 +185,12 @@ def norm_options(options):
     return tuple(" ".join(str(o).lower().split()) for o in (options or ()) if str(o).strip())
 
 
+PUBLISH_KEY = re.compile(r":publish@[^:]+:[^:]+:")
+
+
 def situation_fingerprint(rec, ws=()):
     """Stable hash of a ping's situation: kind, worktree id(s), lifecycle step, and normalised options.
-    Leaves out commit sha, card generation, and ephemeral ping keys."""
+    Leaves out commit sha, card generation, and ephemeral ping keys except for publication gates."""
     kind = slug(rec.get("kind") or "") or "other"
     if rec.get("workspaces"):
         target: tuple = ("ws", tuple(sorted(str(w.get("worktree_id") or w.get("workspace") or "") for w in rec["workspaces"])))
@@ -204,13 +207,19 @@ def situation_fingerprint(rec, ws=()):
     else:
         target = ("q", " ".join(str(rec.get("question") or "").lower().split()))
     step = str(rec.get("step") or "")
+    key = str(rec.get("key") or "")
+    if PUBLISH_KEY.search(key):
+        # The push gate consumes this exact key, even when the PR changes lifecycle steps.
+        target = ("publish", key, *(rec.get(f) for f in ("worktree_id", "forge", "repo", "branch", "mr", "goal", "target_branch", "sha", "fs_generation")))
+        step = ""
     opts = norm_options(rec.get("options"))
     raw = json.dumps([kind, target, step, opts], separators=(",", ":"))
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
 def _matching_pings(recs, fp):
-    return [r for r in recs if r.get("via") == "ping" and (r.get("situation") or situation_fingerprint(r)) == fp]
+    return [r for r in recs if r.get("via") == "ping" and (
+        situation_fingerprint(r) if PUBLISH_KEY.search(str(r.get("key") or "")) else (r.get("situation") or situation_fingerprint(r))) == fp]
 
 
 def _user_answered_streak(matching):
@@ -278,6 +287,9 @@ def record(text, via, key=None, ws=(), kind=None, also="", infer_ws=True):
            "question": question, "options": options}
     # one workspace: its situation. Several: what they share (the repo, the step), and each one's own under "workspaces"
     rec |= {f: (v.pop() if len(v := {s[f] for s in sits}) == 1 else None) for f in FIELDS}
+    if ":publish@" in (key or "") and rec.get("worktree_id"):
+        import fullsend  # noqa: PLC0415
+        rec["fs_generation"] = fullsend.generation({"id": rec["worktree_id"], "branch": rec.get("branch")})
     if len(sits) > 1:
         rec["workspaces"] = sits
     return rec | {"answer": None, "answered": None, "answer_via": None, "choice": None, "closed": None}
@@ -296,7 +308,7 @@ def _same_ping(old, new, *, held=None):
             new = new | {"owner": "agent"}
         elif old.get("owner") == "me" and new.get("owner") == "agent" and (not held or _owns_key(old, held)):
             new = new | {"owner": "me"}
-    if any(old.get(f) != new.get(f) for f in FIELDS):
+    if any(old.get(f) != new.get(f) for f in (*FIELDS, "fs_generation")):
         return False
     if new.get("loop_snapshot"):
         # Retry wording and delivery keys can change while the same diagnostic is open.
