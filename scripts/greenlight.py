@@ -4115,8 +4115,8 @@ def _retryable_forge_error(e):
 
 def _sync_forge_outage_pings(pairs, failed):
     """Send one keyed ping (@gitlab-down / @github-down) when every project on a forge fails to list in a full scan,
-    and resolve it on the first full scan where that forge responds again. Uses ask=True + pinged() check so a second
-    outage within 24h after recovery is never muted by FLAP."""
+    and resolve it on the first full scan where that forge responds again. Uses ask=True, dedupe=False + pinged() check
+    so a second outage within 24h after recovery is never muted by situation dedupe."""
     by_forge: dict = {}
     for forge, proj in pairs:
         by_forge.setdefault(forge, []).append((forge, proj))
@@ -4134,7 +4134,7 @@ def _sync_forge_outage_pings(pairs, failed):
                 fix = SCAN_FIX_AUTH.get(tool, "") if cls == "auth" else SCAN_FIX_CLASS.get(cls, "check your connection, then ↻")
                 text = f"{label} {why}: {fix}.\nOptions: Fixed it — rescan | Ignore for now"
                 with contextlib.suppress(Exception):
-                    ping(text, key=key, kind="forge-outage", ask=True)
+                    ping(text, key=key, kind="forge-outage", ask=True, dedupe=False)
         elif key in open_pings and answered:  # busy slots, a missing glab or a local crash alone prove nothing
             with contextlib.suppress(Exception):
                 resolve(key, f"{label} is responding again")
@@ -5094,12 +5094,14 @@ def pinged(update=None):
     os.replace(tmp, f)
 
 
-def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False):
+def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False, dedupe=True):
     """Serialize the decision, audit and outbox path across concurrent scans. A question about a Full send workspace goes out as
     asks.compose writes it. auto_ok: its first option may be given for you though it's an `ask`. reuse: a record whose answers this repeats.
     never_auto: an `ask` whose written answers are never given for you either (you opened its answer window: asks.write_for).
-    verbatim: ask the original question directly so a model cannot paraphrase or omit findings."""
+    verbatim: ask the original question directly so a model cannot paraphrase or omit findings.
+    dedupe: when True (default), collapse repeated pings with the same situation fingerprint into the existing record."""
     ask = ask or never_auto or verbatim
+    dedupe = dedupe and not (key or "").startswith("@undo:")
     _ensure_state_dir()
     q = None
     if reuse and reuse.get("acts"):
@@ -5118,7 +5120,7 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
         fcntl.flock(lock, fcntl.LOCK_EX)
         if reuse and reuse.get("loop_breaker") and not _mod("asks").attempts_current(reuse.get("loop_snapshot", {})):
             return None  # a failed action must not replace a newer diagnostic with its old choices
-        return _ping(text, key, ws, kind, proactive, ask, q, reuse=bool(reuse), never_auto=never_auto or verbatim)
+        return _ping(text, key, ws, kind, proactive, ask, q, reuse=bool(reuse), never_auto=never_auto or verbatim, dedupe=dedupe)
 
 
 def _full_send_of(keys, *, generation=False):
@@ -5178,14 +5180,42 @@ def delivery_policy(kind, cfg=None):
     return _mod("autonomy").delivery_policy(kind, cfg=cfg, state=STATE)
 
 
-def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta):
+def _dedupe_ping(text, key, display_ws, decision_ws, kind, decisions_mod, delivery_meta, trail):
+    """Dedupe pings by situation fingerprint (kind, worktree, step, normalised options). trail: the ping's diag fields, logged
+    once here with outcome="deduped" in place of the delivered event (#654).
+    Returns (deduped_result, match_info). When deduped_result is not None, no new record or banner is sent."""
+    try:
+        match = decisions_mod.match_ping(text, key=key, ws=decision_ws, kind=kind, window=FLAP)
+    except OSError:
+        return None, None
+    if not match["deduped"]:
+        return None, match
+    live_key = match.get("key")
+    if match["open"] and live_key:
+        cur = pinged()
+        drop = match.get("old_key") if match.get("reopened") and match.get("old_key") != live_key else None
+        if live_key not in cur or (drop and drop in cur):
+            cur.pop(drop, None)
+            pinged(cur | {live_key: int(time.time())})
+    if match.get("reopened"):  # sync the app's inbox quietly without sending a second banner
+        outbox({"reopen": match.get("old_key") or live_key or "", "record": match["id"],
+                "question": match["question"], "options": match["options"]}
+               | ({"key": live_key} if live_key else {}) | ({"ws": display_ws} if display_ws else {}) | delivery_meta)
+    diag.event("ping", **trail, outcome="deduped", n=match["asked"])
+    print(f"skipped: situation {match['fp']} already asked ({match['asked']}x)")
+    return {"deduped": match["id"], "count": match["asked"], "open": match["open"], "key": live_key}, match
+
+
+def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta=None):
     """Record and deliver asks.compose's question, or the answer it gives itself. An answer that is the caller's own option comes
     back as {"auto": option}, for the caller to act on; any other is carried out by asks.run_answers."""
     decisions_mod = _mod("decisions")
     ev = ({"text": q["text"], "raw": q["raw"]} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {})
           | delivery_meta)
     conf = q.get("confidence")  # the writer's; none on a repeat of an earlier record's answers
-    extra = {f: q[f] for f in ("options", "shown", "acts", "raw")} | ({"loop_breaker": True} if q.get("loop") or q.get("loop_breaker") else {})
+    extra = ({f: q[f] for f in ("options", "shown", "acts", "raw")}
+             | ({"loop_breaker": True} if q.get("loop") or q.get("loop_breaker") else {})
+             | (meta or {}))
     if "loop_snapshot" in q:
         extra["loop_snapshot"] = q["loop_snapshot"]
     rid = decisions_mod.asked(q["text"], "ping", key, decision_ws, kind, extra=extra
@@ -5238,8 +5268,6 @@ def _recover_auto(text, key, decisions_mod, autonomy_mod):
 
 def _asked_lately(text, key):
     """Why a keyed question isn't sent again now, or ""."""
-    if key.startswith("@") and key in recent_keys():  # puck blocks flap in and out of its list (an undo asks regardless)
-        return f"{key} was pinged in the last {FLAP // 3600}h"
     # A scan may ask the same workspace question again; don't repeatedly answer it for the user.
     if any(e.get("key") == key and e.get("raw", e.get("text")) == text and e.get("auto") and e.get("ts", 0) > time.time() - FLAP
            for e in outbox_events()):
@@ -5282,11 +5310,11 @@ def _answer_for_you(ev, prop, fs, slug, kind, decision_ws):
     return {"auto": prop["choice"], "id": a["id"]}
 
 
-def _deliver(ev, decision_ws, kind, prop, ask):
+def _deliver(ev, decision_ws, kind, prop, ask, *, meta=None):
     """Record the question and send it to the app."""
     key, text = ev.get("key"), ev["text"]
     # Undo must be able to link the user's eventual answer before the app sees this re-ask.
-    rid = _mod("decisions").asked(text, "ping", key, decision_ws, kind, proposal=prop)
+    rid = _mod("decisions").asked(text, "ping", key, decision_ws, kind, proposal=prop, extra=meta)
     # a crash after this exact decision was already delivered: only its key is missing
     sent = not ask and key and not key.startswith("@") and any(
         e.get("record") == rid and e.get("key") == key and e.get("text") == text and e.get("ts", 0) > time.time() - FLAP for e in outbox_events())
@@ -5338,7 +5366,38 @@ def _checked_loop(prop, q, *args):
         return None, None, None
 
 
-def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, *, reuse=False, never_auto=False):
+def _ping_proposal(q, slug, eff_kind, key, decision_ws, text, reuse, never_auto, autonomy_mod, ask):
+    """Resolve loop hold, autonomy proposal, and Full send context for a ping."""
+    if q and (q.get("loop") or ask or not slug):
+        loop = q.get("loop") or (_loop_for_ping(None, slug, key, decision_ws, text, reuse, never_auto, autonomy_mod, ask)
+                                 if q.get("auto") is not None else None)
+        if loop:
+            return loop, None, None, q if q.get("loop") else None
+        return None, None, None, _drop_looped_auto(q, eff_kind, decision_ws, text, autonomy_mod)
+    fs = _full_send_of(decision_ws, generation=True) if slug and not ask else None
+    prop = None if ask or not slug else autonomy_mod.quiet_propose(slug, text, full_send=fs and fs[1], ws=decision_ws)
+    loop, prop, q = _checked_loop(prop, q, slug, key, decision_ws, text, reuse, never_auto, autonomy_mod, ask)
+    return loop, fs, prop, q
+
+
+def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_ws, decision_ws, kind, ask,
+                          decisions_mod, delivery_meta, trail):
+    """Dedupe by situation fingerprint when allowed, then deliver the composed or plain question."""
+    match = None
+    if dedupe and not auto_failed and not (key or "").startswith("@undo:"):
+        done, match = _dedupe_ping(text, key, display_ws, decision_ws, kind, decisions_mod, delivery_meta, trail)
+        if done is not None:
+            return done
+    diag.event("ping", **trail)  # one trail event per ping: delivered here, or an early exit's outcome
+    meta = {"repeat": match["repeat"]} if match and match["repeat"] else None
+    if q:  # no tier-1 answer for the caller's own options: the question asks.py wrote (or its plain one)
+        return _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, meta=meta)
+    if prop and prop["tier"] == 2:
+        ev["suggest"] = {f: prop[f] for f in ("choice", "index", "prob", "count", "agree")}
+    return _deliver(ev, decision_ws, kind, prop, ask, meta=meta)
+
+
+def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, *, reuse=False, never_auto=False, dedupe=True):
     """ws: the workspaces (names) it's about; a workspace key counts as one. The app lifts their hexes until it's answered.
     kind: the sort of question, for the decision record (decisions.py); guessed from the key or the lifecycle step when not given.
     A kind autonomy.py knows gets its proposal (tier 1: answered for you and returned as {"auto": option, "id": audit id};
@@ -5366,27 +5425,24 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
     eff_kind = slug or decisions_mod.kind_of(kind, key, decisions_mod.situations(decision_ws, text))
     policy = delivery_policy(eff_kind)
     ping_kind = _outbox_kind(kind, key, decision_ws, text, decisions_mod, resolved=eff_kind)
-    diag.event("ping", ping_kind=ping_kind, ws_n=len(ws or ()), proactive=proactive, ask=ask, delivery=policy)
+    trail = {"ping_kind": ping_kind, "ws_n": len(ws or ()), "proactive": proactive, "ask": ask, "delivery": policy}
     delivery_meta = {"delivery": policy, "ping_kind": ping_kind} | ({"kind": eff_kind} if eff_kind else {})
-    if q and (q.get("loop") or ask or not slug):
-        if loop := (q.get("loop") or (_loop_for_ping(None, slug, key, decision_ws, text, reuse, never_auto, autonomy_mod, ask) if q.get("auto") is not None else None)):
-            return _send_loop_hold(loop, q if q.get("loop") else None, text, key, display_ws, decision_ws, slug, kind, autonomy_mod, delivery_meta)
-        return _send_composed(_drop_looped_auto(q, eff_kind, decision_ws, text, autonomy_mod), key, display_ws, decision_ws, kind, delivery_meta)
-    fs = _full_send_of(decision_ws, generation=True) if slug and not ask else None
-    prop = None if ask or not slug else autonomy_mod.quiet_propose(slug, text, full_send=fs and fs[1], ws=decision_ws)
-    loop, prop, q = _checked_loop(prop, q, slug, key, decision_ws, text, reuse, never_auto, autonomy_mod, ask)
-    if loop:
-        return _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, autonomy_mod, delivery_meta)
     ev = {"text": text} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {}) | delivery_meta
+    loop, fs, prop, q = _ping_proposal(q, slug, eff_kind, key, decision_ws, text, reuse, never_auto, autonomy_mod, ask)
+    if loop:
+        diag.event("ping", **trail)
+        return _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, autonomy_mod, delivery_meta)
+    auto_failed = False
     if prop and prop["tier"] == 1:
         if done := _answer_for_you(ev, prop, fs, slug, kind, decision_ws):
+            diag.event("ping", **trail)
             return done
-        prop = None
-    if q:  # no tier-1 answer for the caller's own options: the question asks.py wrote (or its plain one)
+        prop, auto_failed = None, True
+    if q and q["auto"] is not None:
+        diag.event("ping", **trail)
         return _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta)
-    if prop and prop["tier"] == 2:
-        ev["suggest"] = {f: prop[f] for f in ("choice", "index", "prob", "count", "agree")}
-    return _deliver(ev, decision_ws, kind, prop, ask)
+    return _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_ws, decision_ws, kind, ask,
+                                 decisions_mod, delivery_meta, trail)
 
 
 FLAP = 24 * 3600
@@ -5399,13 +5455,6 @@ def outbox_events():
         with contextlib.suppress(ValueError):
             events.append(json.loads(line))
     return events
-
-
-def recent_keys():
-    """Keys pinged within FLAP, read from the outbox itself."""
-    cut = time.time() - FLAP
-    return {e["key"] for e in outbox_events()
-            if "text" in e and e.get("key") and e["ts"] > cut}
 
 
 def scanned_names():

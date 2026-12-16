@@ -1049,6 +1049,15 @@ class SessionTrustTests(unittest.TestCase):
 
             greenlight.close_stale([row_working], scan_started=ping_ts + 5)
             self.assertNotIn(key, greenlight.pinged())
+
+            # 7. The next trust prompt on the same workspace (same situation, resolved) is a new banner, not a silent reopen (#638)
+            ade_basement.surface_trust_prompt(review_wt, "codex", res["asking"], session=res["terminal"]["session"], wid=review_wt)
+            banners = [e for e in greenlight.outbox_events() if e.get("key") == key and e.get("text")]
+            self.assertEqual(len(banners), 2)
+            self.assertIn("codex", banners[-1]["text"])
+            self.assertFalse([e for e in greenlight.outbox_events() if e.get("reopen") == key])
+            self.assertIn(key, greenlight.pinged())
+            greenlight.resolve(key, "trust prompt no longer active")
         finally:
             hook_relay.close(sock)
 

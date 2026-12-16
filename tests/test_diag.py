@@ -841,9 +841,19 @@ def test_outbox_carries_privacy_safe_kind(diag_env, monkeypatch):
     greenlight.ping("Explicit custom kind\nOptions: go | wait", key="ws-secret2", kind="deploy_secret_corp")
     trail = [e for e in diag.read(0) if e.get("kind") == "ping"]
     assert [e.get("ping_kind") for e in trail[-5:]] == ["agent-stuck", "held-merges", "custom", "custom", "custom"], trail[-5:]
+    # the repeat of ws-secret2's situation logs one event: its "deduped" exit (#638), never a delivered one too
+    assert [e.get("outcome") for e in trail[-5:]] == [None, None, None, None, "deduped"], trail[-5:]
     assert "deploy_secret_corp" not in json.dumps(trail) and "deploy-secret-corp" not in json.dumps(trail)
-    # an @-key repeat takes the early "skipped" exit, whose trail event is sanitized too
+    # an @-key repeat of the same situation takes the early "deduped" exit (#638), whose trail event is sanitized too
     greenlight.ping("Custom repeat\nOptions: go | wait", key="@deploy_secret_corp", kind="deploy_secret_corp")
+    again = greenlight.ping("Custom repeat again\nOptions: go | wait", key="@deploy_secret_corp", kind="deploy_secret_corp")
+    assert again and again.get("deduped") and not again.get("asked"), again
+    deduped = [e for e in diag.read(0) if e.get("kind") == "ping" and e.get("outcome") == "deduped"]
+    assert [e.get("ping_kind") for e in deduped] == ["custom", "custom"], deduped
+    assert "deploy_secret_corp" not in json.dumps(deduped) and "deploy-secret-corp" not in json.dumps(deduped)
+    # the early "skipped" exit is now an @-key repeat answered for you within 24 h (the flap skip became the dedupe above);
+    # its trail event is sanitized too
+    greenlight.outbox({"text": "Custom repeat again\nOptions: go | wait", "key": "@deploy_secret_corp", "auto": {"id": "a1", "choice": "go"}})
     assert greenlight.ping("Custom repeat again\nOptions: go | wait", key="@deploy_secret_corp", kind="deploy_secret_corp") is None
     skipped = [e for e in diag.read(0) if e.get("kind") == "ping" and e.get("outcome") == "skipped"]
     assert [e.get("ping_kind") for e in skipped] == ["custom"], skipped

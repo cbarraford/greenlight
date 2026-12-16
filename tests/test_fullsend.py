@@ -2682,7 +2682,7 @@ def test_a_live_push_prompt_gets_its_ping_back_once_you_said_push_it(waiting, mo
     assert [d["key"] for d in _asks()] == [fullsend.hold_key(r, head, "diverged")]
     _reply("Push it")
     scan(agent=prompt, screen=LIVE)
-    assert orchestrate.phase_me([r], {}) == [r["name"]] and _open(r["id"])
+    assert orchestrate.phase_me([r], {}) == [] and len(_open(r["id"])) == 1 and _open(r["id"])[0]["asked"] == 2
     assert audit._recorded_push_allowed(r, head, target)
 
 
@@ -2701,7 +2701,8 @@ def test_other_waits_keep_their_own_ping(waiting):
     allow = {"state": "waiting", "type": "claude", "terminal": "%7", "said": "", "last": "",
              "asking": {"agent": "claude", "kind": "permission", "text": "Allow Bash: rm -rf build?", "cmd": "rm -rf build"}}
     scan(agent=allow, screen=LIVE)
-    assert not orchestrate._waits_on_push(r) and orchestrate.phase_me([r], {}) == [r["name"]]
+    assert not orchestrate._waits_on_push(r) and orchestrate.phase_me([r], {}) == []
+    assert len(_open(r["id"])) == 1 and _open(r["id"])[0]["asked"] == 2
     greenlight.resolve(r["id"], "test")
     scan()
     assert orchestrate._waits_on_push(r)
@@ -3033,7 +3034,7 @@ def test_leave_it_stays_left_and_a_changed_branch_asks_afresh(rewritten):
     _reply("Leave it")
     greenlight.close_stale([busy])
     greenlight.close_stale([r])  # an answered question about this very commit isn't reopened by a scan
-    assert tick()["do"] == "skip" and len(_asks()) == 2
+    assert tick()["do"] == "skip" and len(_asks()) == 1 and _asks()[0]["asked"] == 2
     (Path(r["path"]) / "scratch").write_text("x")
     greenlight.close_stale([r])
     assert not [k for k in greenlight.pinged() if k.startswith("@stuck:")]  # its state changed: the old question goes

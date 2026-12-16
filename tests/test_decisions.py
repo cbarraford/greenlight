@@ -5,6 +5,7 @@ import os
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -447,3 +448,205 @@ def test_the_same_open_ping_asked_again_takes_its_new_answers_but_keeps_its_firs
     rec = next(r for r in decisions.load() if r["id"] == rid)
     assert again == rid and rec["acts"] == [{"id": "tell", "say": "Push."}] and rec["confidence"] == 0.95
     assert rec["raw"] == "fix-002: stuck"  # orchestrate._open_question_matches compares the first caller's text
+
+
+def test_ping_dedupes_stuck_situation_across_shas_and_card_generations(gl_home):
+    """Issue #638 Done-when: same stuck situation at three different shas yields one record with asked=3 and one banner."""
+    row = _row("stuck-ws", "ci_green", "agent", "!77")
+    row["mr"]["sha"] = "aaa111111111"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+
+    # First ping at sha1
+    first = greenlight.ping(
+        "stuck-ws: CI still failing at aaa111.\nOptions: dispatch again | leave it",
+        key="@stuck:card-gen1:aaa111",
+        ws=["stuck-ws-id"],
+        kind="agent-stuck",
+    )
+    assert first and first.get("asked")
+
+    # Second ping at sha2 (different key/card generation, option casing/whitespace differs, old key resolved in between)
+    greenlight.resolve("@stuck:card-gen1:aaa111", "situation changed: new head bbb222222222")
+    row["mr"]["sha"] = "bbb222222222"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    second = greenlight.ping(
+        "stuck-ws: CI still failing at bbb222.\nOptions:  Dispatch   Again | LEAVE IT ",
+        key="@stuck:card-gen2:bbb222",
+        ws=["stuck-ws-id"],
+        kind="agent-stuck",
+    )
+    assert second == {"deduped": first["asked"], "count": 2, "open": True, "key": "@stuck:card-gen2:bbb222"}
+    reopens = [e for e in greenlight.outbox_events() if e.get("reopen") == "@stuck:card-gen1:aaa111"]
+    assert len(reopens) == 1 and reopens[0]["key"] == "@stuck:card-gen2:bbb222" and "text" not in reopens[0]
+    # the app rebuilds a reopened item it no longer holds with the ping's own delivery policy (#636)
+    assert reopens[0]["delivery"] == greenlight.delivery_policy("agent-stuck") and reopens[0]["ping_kind"] == "agent-stuck"
+
+    # Third ping at sha3 (still open from re-open at sha2; refreshes sha so close_stale keeps it open)
+    row["mr"]["sha"] = "ccc333333333"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    third = greenlight.ping(
+        "stuck-ws: CI still failing at ccc333.\nOptions: dispatch again | leave it",
+        key="@stuck:card-gen3:ccc333",
+        ws=["stuck-ws-id"],
+        kind="agent-stuck",
+    )
+    assert third == {"deduped": first["asked"], "count": 3, "open": True, "key": "@stuck:card-gen2:bbb222"}
+    greenlight.close_stale([row])
+    assert "@stuck:card-gen2:bbb222" in greenlight.pinged()
+
+    recs = decisions.load()
+    banners = [e for e in greenlight.outbox_events() if "text" in e]
+    assert len(recs) == 1 and recs[0]["asked"] == 3 and recs[0]["repeat"] == 0 and recs[0]["sha"] == "ccc333333333"
+    assert recs[0]["last_ts"] >= recs[0]["ts"] and recs[0]["situation"]
+    assert len(banners) == 1
+
+
+def test_ping_reasks_on_fingerprint_change_or_after_user_answer_and_counts_repeats(gl_home):
+    row = _row("loop-ws", "ci_green", "agent", "!88")
+    row["mr"]["sha"] = "sha-1"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+
+    # 1. Initial ask
+    r1 = greenlight.ping("loop-ws: stuck.\nOptions: dispatch again | leave it", key="@stuck:loop:1", ws=["loop-ws-id"], kind="agent-stuck")
+    assert r1 and r1.get("asked")
+
+    # 2. User answers -> same situation coming back re-asks and increments repeat (loop signal)
+    decisions.heard('(Replying to your question: "loop-ws: stuck.")\ndispatch again')
+    row["mr"]["sha"] = "sha-2"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    r2 = greenlight.ping("loop-ws: stuck again.\nOptions: dispatch again | leave it", key="@stuck:loop:2", ws=["loop-ws-id"], kind="agent-stuck")
+    assert r2 and r2.get("asked") and r2["asked"] != r1["asked"]
+    assert decisions.load()[-1]["repeat"] == 1 and decisions.load()[-1]["asked"] == 1
+
+    # Unanswered repeat on r2 dedupes into r2 without changing repeat count
+    r2_dup = greenlight.ping("loop-ws: stuck again.\nOptions: dispatch again | leave it", key="@stuck:loop:3", ws=["loop-ws-id"], kind="agent-stuck")
+    assert r2_dup == {"deduped": r2["asked"], "count": 2, "open": True, "key": "@stuck:loop:2"}
+    assert decisions.load()[-1]["repeat"] == 1 and decisions.load()[-1]["asked"] == 2
+
+    # Second user answer -> comes back a second time -> repeat == 2
+    decisions.heard('(Replying to your question: "loop-ws: stuck again.")\ndispatch again')
+    r3 = greenlight.ping("loop-ws: stuck third time.\nOptions: dispatch again | leave it", key="@stuck:loop:4", ws=["loop-ws-id"], kind="agent-stuck")
+    assert r3 and r3.get("asked") and decisions.load()[-1]["repeat"] == 2
+
+    # 3. Fingerprint changes (step, kind, options, or workspace) -> fresh record with repeat == 0
+    row["next"]["step"] = "threads"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    r_step = greenlight.ping("loop-ws: stuck on threads.\nOptions: dispatch again | leave it", key="@stuck:loop:5", ws=["loop-ws-id"], kind="agent-stuck")
+    assert r_step and r_step.get("asked") and decisions.load()[-1]["repeat"] == 0
+
+    r_opts = greenlight.ping("loop-ws: paused.\nOptions: continue | leave it", key="@stuck:loop:6", ws=["loop-ws-id"], kind="agent-stuck")
+    assert r_opts and r_opts.get("asked") and decisions.load()[-1]["repeat"] == 0
+
+    r_kind = greenlight.ping("loop-ws: hold.\nOptions: continue | leave it", key="@stuck:loop:7", ws=["loop-ws-id"], kind="merge-held")
+    assert r_kind and r_kind.get("asked") and decisions.load()[-1]["repeat"] == 0
+
+
+def test_ping_dismissed_stays_muted_for_24h_then_expires_without_sliding_window(gl_home):
+    row = _row("quiet-ws", "ci_green", "agent", "!99")
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+
+    r1 = greenlight.ping("quiet-ws: stuck.\nOptions: dispatch again | leave it", key="@stuck:q:1", ws=["quiet-ws-id"], kind="agent-stuck")
+    assert r1 and r1.get("asked")
+    decisions.dismiss("quiet-ws: stuck.", key="@stuck:q:1")
+    assert decisions.load()[0]["closed"] == "dismissed"
+
+    # Within 24h: dedupes and stays dismissed (not re-opened, no new banner)
+    d2 = greenlight.ping("quiet-ws: stuck.\nOptions: dispatch again | leave it", key="@stuck:q:2", ws=["quiet-ws-id"], kind="agent-stuck")
+    assert d2 == {"deduped": r1["asked"], "count": 2, "open": False, "key": "@stuck:q:1"}
+    rec = decisions.load()[0]
+    assert rec["closed"] == "dismissed" and rec["asked"] == 2 and "@stuck:q:2" not in greenlight.pinged()
+
+    # After 24h since closed_ts (even though last_ts was updated later): expires and re-asks
+    with decisions.book() as recs:
+        recs[0]["closed_ts"] = recs[0]["ts"] - greenlight.FLAP - 60
+        recs[0]["ts"] = recs[0]["closed_ts"] - 60
+    r2 = greenlight.ping("quiet-ws: stuck.\nOptions: dispatch again | leave it", key="@stuck:q:3", ws=["quiet-ws-id"], kind="agent-stuck")
+    assert r2 and r2.get("asked") and r2["asked"] != r1["asked"]
+    assert len(decisions.load()) == 2 and decisions.is_open(decisions.load()[-1]) and decisions.load()[-1]["repeat"] == 0
+
+
+def test_ping_superseded_does_not_mute_and_expired_after_dismiss_resets_repeat_streak(gl_home, monkeypatch):
+    import autonomy
+    import orchestrate
+
+    row = _row("flip-ws", "merge", "me", "!10")
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+
+    # A -> B (supersedes A on same key) -> A must re-ask A, never mute it
+    a1 = greenlight.ping("flip-ws: merge?\nOptions: merge | hold", key="flip-ws-id", ws=["flip-ws-id"], kind="merge-held")
+    b1 = greenlight.ping("flip-ws: stuck?\nOptions: dispatch again | leave it", key="flip-ws-id", ws=["flip-ws-id"], kind="agent-stuck")
+    assert decisions.load()[0]["closed"] == "superseded" and b1.get("asked")
+    a2 = greenlight.ping("flip-ws: merge?\nOptions: merge | hold", key="flip-ws-id", ws=["flip-ws-id"], kind="merge-held")
+    assert a2 and a2.get("asked") and a2["asked"] != a1["asked"] and decisions.is_open(decisions.load()[-1])
+
+    # Trailing streak: answered -> re-asked & dismissed -> expired (>24h) -> next ask has repeat == 0
+    decisions.heard('(Replying to your question: "flip-ws: merge?")\nhold')
+    a3 = greenlight.ping("flip-ws: merge again?\nOptions: merge | hold", key="flip-ws-id", ws=["flip-ws-id"], kind="merge-held")
+    assert decisions.load()[-1]["repeat"] == 1
+    decisions.dismiss("flip-ws: merge again?", key="flip-ws-id")
+    with decisions.book() as recs:
+        recs[-1]["closed_ts"] = recs[-1]["ts"] - greenlight.FLAP - 60
+        recs[-1]["ts"] = recs[-1]["closed_ts"] - 60
+    a4 = greenlight.ping("flip-ws: merge later?\nOptions: merge | hold", key="flip-ws-id", ws=["flip-ws-id"], kind="merge-held")
+    assert a4 and a4.get("asked") and a4["asked"] != a3["asked"] and decisions.load()[-1]["repeat"] == 0
+
+    # Proactive gate runs before dedupe so a resolved proactive ping never bypasses the gate
+    p1 = greenlight.ping("Check in?\nOptions: yes | no", key="@ci-gate", kind="check-in")
+    greenlight.resolve("@ci-gate", "moot")
+    monkeypatch.setattr(autonomy, "gate", lambda *a, **k: {"ok": False, "kind": "check-in", "score": 0.1, "threshold": 0.5, "acted": 0, "dismissed": 3, "waiting": 0})
+    held = greenlight.ping("Check in?\nOptions: yes | no", key="@ci-gate", kind="check-in")
+    assert held and held.get("held") and next(r for r in decisions.load() if r["id"] == p1["asked"])["asked"] == 1
+
+    # phase_me on a dismissed (muted) ping must not write marker_file or suppress stale-repo siblings, and must re-ask after 24h
+    s1 = {"id": "s1-id", "name": "s1", "card": "s1", "project": "acme/down", "forge": "gitlab", "mr": None,
+          "next": {"step": "error", "owner": "me", "action": "repo listing failed"}, "_stale_forge": True, "_stale_repo": True, "_stale_lasting": True}
+    s2 = s1 | {"id": "s2-id", "name": "s2", "card": "s2"}
+    (gl_home / "last.json").write_text(json.dumps({"rows": [s1, s2]}))
+    monkeypatch.setattr(greenlight, "orca", lambda *a: {"worktrees": []})
+    monkeypatch.setattr(orchestrate, "_me_live_ok", lambda *a: True)
+    assert orchestrate.phase_me([s1, s2], {}) == ["s1"]
+    s1_rec = next(r for r in reversed(decisions.load()) if r.get("worktree_id") == "s1-id")
+    decisions.dismiss(s1_rec["question"], key="s1-id")
+    greenlight.pinged({k: v for k, v in greenlight.pinged().items() if k != "s1-id"})
+    s1["next"]["action"] = "repo listing still failing"
+    # s1 dedupes into its dismissed record (muted), so it must not claim asked_repos and suppress sibling s2
+    assert orchestrate.phase_me([s1, s2], {}) == ["s2"]
+    with decisions.book() as recs:
+        target = next(r for r in recs if r["id"] == s1_rec["id"])
+        target["closed_ts"] = target["ts"] - greenlight.FLAP - 60
+        target["ts"] = target["closed_ts"] - 60
+    assert orchestrate.phase_me([s1], {}) == ["s1"]
+
+
+def test_ping_dedupes_legacy_record_and_order_independent_multi_workspace(decisions_env):
+    # Legacy record written before situation/asked/repeat fields existed
+    legacy = {
+        "id": "legacy-1",
+        "ts": int(time.time()) - 10,
+        "via": "ping",
+        "key": "@stuck:legacy:old",
+        "kind": "agent-stuck",
+        "question": "fix-001: old stuck",
+        "options": ["dispatch again", "leave it"],
+        "workspace": "fix-001",
+        "worktree_id": "fix-001-id",
+        "step": "merge",
+        "answer": None,
+        "answered": None,
+        "answer_via": None,
+        "choice": None,
+        "closed": None,
+    }
+    with decisions.book() as recs:
+        recs.append(legacy)
+    dup = greenlight.ping("fix-001: new stuck\nOptions: Dispatch Again | Leave It", key="@stuck:legacy:new", ws=["fix-001"], kind="agent-stuck")
+    assert dup == {"deduped": "legacy-1", "count": 2, "open": True, "key": "@stuck:legacy:old"}
+    assert decisions.load()[0]["asked"] == 2 and decisions.load()[0]["situation"]
+
+    # Multi-workspace ping dedupes regardless of workspace list ordering
+    g1 = greenlight.ping("Merge these?\nOptions: merge | hold", key="@grp-1", ws=["fix-001", "fix-002"], kind="merge-held")
+    g2 = greenlight.ping("Merge these?\nOptions: merge | hold", key="@grp-2", ws=["fix-002", "fix-001"], kind="merge-held")
+    assert g2 == {"deduped": g1["asked"], "count": 2, "open": True, "key": "@grp-1"}
+    # Adding a workspace changes the fingerprint -> new record
+    g3 = greenlight.ping("Merge these?\nOptions: merge | hold", key="@grp-3", ws=["fix-001", "fix-002", "feat-9"], kind="merge-held")
+    assert g3 and g3.get("asked") and g3["asked"] != g1["asked"]

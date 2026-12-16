@@ -324,7 +324,11 @@ def test_phase_me_asks_again_when_the_situation_changes_at_the_same_commit(membe
     first = decisions.load()[-1]
     assert orchestrate.decisions_raw(first) == orchestrate._me_question_text(r).strip()  # the caller's words, not the longer one sent
     r["next"]["action"] = "verification failed: the footer now hides two rows"
-    assert orchestrate.phase_me([r], cards) == ["footer"]
+    assert orchestrate.phase_me([r], cards) == []  # same situation fingerprint: deduped in place, keeps open question
+    assert len(decisions.load()) == 1 and decisions.load()[0]["asked"] == 2 and decisions.is_open(decisions.load()[0])
+    r["next"].update(step="merge", action="mergeable, held by goal")
+    (asks.STATE / "last.json").write_text(json.dumps({"rows": [r]}))
+    assert orchestrate.phase_me([r], cards) == ["footer"]  # step/options changed at same commit: supersedes and asks afresh
     assert not decisions.is_open(next(d for d in decisions.load() if d["id"] == first["id"])) and decisions.is_open(decisions.load()[-1])
 
 
@@ -682,7 +686,7 @@ def test_a_filtered_first_choice_lends_its_confidence_to_no_other_answer(member,
         _ask(r, "footer: waiting on you", kind="agent-waiting")
         assert decisions.load()[-1]["answer_via"] is None
     autonomy.save_settings(autonomy.settings() | {"written_bar": [BAR]})
-    res = _ask(r, "footer: waiting on you", kind="agent-waiting")
+    res = _ask(r, "footer: waiting on you", kind="agent-waiting", dedupe=False)
     rec = next(d for d in decisions.load() if d["id"] == res["asked"])  # this ask's own record, not the cached run's
     assert len(say["prompts"]) == 1 and rec["shown"][0] == "Pin the footer"
     assert rec["confidence"] == 0.72 and rec["answer_via"] is None and rec["answer"] is None, rec  # kept for calibration, not acted on
@@ -713,7 +717,7 @@ def test_a_reply_cached_without_the_first_choice_mark_is_never_given_for_you(mem
     _ask(r, "footer: waiting on you", kind="agent-waiting")  # cached while the bar is empty, as the old parser wrote it
     monkeypatch.setattr(asks, "_parse", parse)
     autonomy.save_settings(autonomy.settings() | {"written_bar": [BAR]})
-    res = _ask(r, "footer: waiting on you", kind="agent-waiting")
+    res = _ask(r, "footer: waiting on you", kind="agent-waiting", dedupe=False)
     rec = next(d for d in decisions.load() if d["id"] == res["asked"])
     assert len(say["prompts"]) == 1 and rec["confidence"] == 0.72 and rec["answer_via"] is None, rec
     assert "Wait before editing." not in rec["question"] and not [a for a in autonomy.audit_log() if a.get("act") == "auto"]
@@ -1185,10 +1189,10 @@ def test_loop_found_under_the_ping_lock_drops_a_composed_auto_answer(member, gl_
     sent = _ask(r, push, key="@stuck:footer:publish@race", kind="agent-stuck", ask=True, auto_ok=True)
     rec = decisions.load()[-1]
     assert sent.get("asked") and "auto" not in sent and decisions.is_open(rec) and not rec.get("loop_breaker")
-    sent = _ask(r, push, key="@publish", kind="agent-stuck")
+    sent = _ask(r, push, key="@publish", kind="agent-stuck", dedupe=False)
     assert sent.get("asked") and decisions.is_open(decisions.load()[-1]) and greenlight.outbox_events()[-1]["text"] == push
     # no kind given: the one inferred from the @agent-stuck key is the one checked
-    sent = _ask(r, push, key="@agent-stuck:footer:publish@race2", kind=None, ask=True, auto_ok=True)
+    sent = _ask(r, push, key="@agent-stuck:footer:publish@race2", kind=None, ask=True, auto_ok=True, dedupe=False)
     assert sent.get("asked") and "auto" not in sent
     assert not [e for e in autonomy.audit_log() if e.get("act") == "auto"]
 

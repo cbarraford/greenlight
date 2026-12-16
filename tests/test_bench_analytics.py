@@ -304,3 +304,52 @@ def test_bench_main_cli(home, capsys):
     bench.main(["--since", "1d"])
     out = json.loads(capsys.readouterr().out)
     assert out["spend"]["claude_cost_n"] == 1
+
+
+def test_bench_reports_repeats_per_kind_and_stays_private(home, capsys, monkeypatch):
+    """Issue #638 Done-when: diag.py bench reports repeats per kind, covering both deduped pings and post-answer loops."""
+    import greenlight
+
+    monkeypatch.setattr(decisions_mod, "STATE", home)
+    monkeypatch.setattr(greenlight, "STATE", home)
+    row = {"id": "wt-rep", "name": "rep-ws", "project": "acme/widgets",
+           "mr": {"ref": "!5", "role": "author", "sha": "sha1"}, "next": {"step": "ci_green", "owner": "agent", "action": "fix ci"}}
+    (home / "last.json").write_text(json.dumps({"rows": [row]}))
+
+    # 3 pings at 3 shas -> 1 record with asked=3 (2 deduped)
+    greenlight.ping("rep-ws: stuck 1\nOptions: dispatch again | leave it", key="@stuck:r:1", ws=["wt-rep"], kind="agent-stuck")
+    row["mr"]["sha"] = "sha2"
+    (home / "last.json").write_text(json.dumps({"rows": [row]}))
+    greenlight.ping("rep-ws: stuck 2\nOptions: dispatch again | leave it", key="@stuck:r:2", ws=["wt-rep"], kind="agent-stuck")
+    row["mr"]["sha"] = "sha3"
+    (home / "last.json").write_text(json.dumps({"rows": [row]}))
+    greenlight.ping("rep-ws: stuck 3\nOptions: dispatch again | leave it", key="@stuck:r:3", ws=["wt-rep"], kind="agent-stuck")
+
+    # User answers -> situation comes back -> re-asked with repeat=1 (1 reasked)
+    decisions_mod.heard('(Replying to your question: "rep-ws: stuck 1")\ndispatch again')
+    greenlight.ping("rep-ws: stuck 4\nOptions: dispatch again | leave it", key="@stuck:r:4", ws=["wt-rep"], kind="agent-stuck")
+
+    # Another kind with 1 dedupe, and a third kind with 0 repeats (excluded from repeats list)
+    greenlight.ping("rep-ws: merge?\nOptions: merge | hold", key="@merge:1", ws=["wt-rep"], kind="merge-held")
+    greenlight.ping("rep-ws: merge?\nOptions: merge | hold", key="@merge:2", ws=["wt-rep"], kind="merge-held")
+    greenlight.ping("rep-ws: ready?\nOptions: mark ready | keep draft", key="@draft:1", ws=["wt-rep"], kind="keep-draft")
+
+    # Inject a non-token kind, malformed numeric fields, and an older record deduped inside the window (`last_ts`)
+    now = int(time.time())
+    with (home / "decisions.jsonl").open("a") as fh:
+        fh.write(json.dumps({"id": "bad", "ts": now, "kind": "secret free text", "asked": 2, "repeat": 1}) + "\n")
+        fh.write(json.dumps({"id": "bad2", "ts": now, "kind": "keep-draft", "asked": -5, "repeat": True}) + "\n")
+        fh.write(json.dumps({"id": "old-deduped", "ts": now - 5 * DAY, "last_ts": now, "step": "threads",
+                             "kind": "review-verdict", "asked": 4, "repeat": 0}) + "\n")
+
+    capsys.readouterr()
+    diag.main(["bench", "--since", "1d", "--json"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["repeats"] == [
+        {"kind": "agent-stuck", "asks": 2, "deduped": 2, "reasked": 1, "repeats": 3, "max_asked": 3, "max_repeat": 1},
+        {"kind": "review-verdict", "asks": 1, "deduped": 3, "reasked": 0, "repeats": 3, "max_asked": 4, "max_repeat": 0},
+        {"kind": "unknown", "asks": 1, "deduped": 1, "reasked": 1, "repeats": 2, "max_asked": 2, "max_repeat": 1},
+        {"kind": "merge-held", "asks": 1, "deduped": 1, "reasked": 0, "repeats": 1, "max_asked": 2, "max_repeat": 0},
+    ]
+    assert not any(s["step"] == "threads" for s in out["dwell"]["steps"])  # old record touched by last_ts doesn't skew dwell
+    assert "secret free text" not in json.dumps(out)

@@ -1144,3 +1144,39 @@ def test_rereview_inconclusive_preserves_evidenced_findings_in_ping_and_note(
     assert out and expected_secret in out[0] and expected_scope in out[0], out
     assert pings[0].index(expected_secret) < pings[0].index(expected_scope), pings
     assert "(diff_matches_goal," not in pings[0] and ".; " not in pings[0] and ".)." not in pings[0], pings
+
+
+def test_rereview_fail_closed_dedupes_by_situation_and_stays_open(pending_repair, monkeypatch):
+    """Issue #638: an unanswered fail-closed retry question at a new head updates the open record in place
+    (one record, asked=2) and the hold adopts its live key, instead of asking again per sha."""
+    row, _, _, _ = pending_repair
+    monkeypatch.setattr(asks, "compose", lambda *a, **kw: {"text": "q\nOptions: retry on next tick | leave it", "raw": "q",
+                                                         "options": ["retry on next tick", "leave it"], "shown": ["retry on next tick", "leave it"],
+                                                         "acts": [], "auto": None})
+    first_sha, second_sha = row["mr"]["sha"], "f" * 40
+    assert "fail-closed" in orchestrate._rereview_fail_closed(row, row["name"], first_sha, "main", "boom", "Diff re-review error")[0]
+    recs = decisions.load()
+    assert len(recs) == 1 and decisions.is_open(recs[0]) and recs[0].get("answer_via") is None
+    first_key = recs[0]["key"]
+    row["mr"]["sha"] = second_sha
+    card = ws_state.load(row["card"])
+    card.update(steward_pending_rereview_sha=second_sha)
+    ws_state.save(card)
+    assert "fail-closed" in orchestrate._rereview_fail_closed(row, row["name"], second_sha, "main", "boom", "Diff re-review error")[0]
+    recs = decisions.load()
+    assert len(recs) == 1 and recs[0]["asked"] == 2 and decisions.is_open(recs[0])
+    assert recs[0].get("answer") is None and recs[0].get("answer_via") is None
+    assert ws_state.load(row["card"])["rereview_hold"]["ping_key"] == first_key
+
+
+def test_write_for_reasks_are_never_deduped(gl_home, monkeypatch):
+    """asks.write_for opens an answer window: its re-ask of an open record must go out as a fresh written ask, not dedupe away."""
+    calls = []
+    monkeypatch.setattr(greenlight, "ping", lambda *a, **kw: calls.append(kw) or None)
+    row = _make_row(23, step="verified", owner="me", action="Decide")
+    _write_last(gl_home, [row])
+    ws_state.observe(row)
+    dash.fullsend_op("on", row["card"])
+    monkeypatch.setattr(decisions, "rows", lambda: [row])
+    asks.write_for(row["name"])
+    assert calls and all(kw.get("never_auto") and kw.get("dedupe") is False for kw in calls)

@@ -2052,6 +2052,30 @@ final class Core: ObservableObject {
             }
             return
         }
+        if let oldKey = j["reopen"] as? String {  // situation dedupe reopened an auto-resolved ping quietly (no new banner)
+            let newKey = (j["key"] as? String) ?? (oldKey.isEmpty ? nil : oldKey)
+            let ts = (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()
+            if let i = questions.lastIndex(where: { mine($0) && ($0.answer?.hasPrefix("(resolved:") == true)
+                && ($0.key == oldKey || (newKey != nil && $0.key == newKey)) }) {
+                questions[i].answer = nil
+                questions[i].key = newKey
+                questions[i].ts = ts
+                if let d = j["delivery"] as? String { questions[i].delivery = normalizeDelivery(d) }  // today's policy for its kind (#636)
+                if let pk = j["ping_kind"] as? String { questions[i].kind = Self.normalizePingKind(pk, key: newKey) }
+                if questions[i].ws?.isEmpty ?? true, let w = (j["ws"] as? [String])?.filter({ !$0.isEmpty }), !w.isEmpty {
+                    questions[i].ws = w  // a board ping lives on its cards; never move one that already names its own
+                }
+            } else if let text = j["question"] as? String, !text.isEmpty,
+                      !questions.contains(where: { mine($0) && $0.answer == nil && newKey != nil && $0.key == newKey }) {
+                let ws = (j["ws"] as? [String])?.filter { !$0.isEmpty }
+                var q = Question(text: text, options: j["options"] as? [String] ?? [], ping: true, ts: ts, key: newKey,
+                                 ws: ws?.isEmpty == false ? ws : nil, delivery: normalizeDelivery(j["delivery"] as? String),
+                                 kind: Self.normalizePingKind(j["ping_kind"] as? String, key: newKey))
+                q.host = h
+                questions.append(q)
+            }
+            return
+        }
         guard let raw = j["text"] as? String else { return }
         let (text, options) = splitOptions(raw)  // pings live in the bell inbox + banner only, not the chat
         let key = j["key"] as? String

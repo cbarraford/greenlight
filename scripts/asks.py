@@ -468,11 +468,11 @@ def write_for(name):
     if rec:
         # without answers of its own, the caller's options go out again: its reader takes `choice` from them
         opts = "" if rec.get("acts") or not rec.get("options") else f"\nOptions: {' | '.join(rec['options'])}"
-        sent = greenlight.ping(rec["question"] + opts, rec["key"], [row["id"]], rec.get("kind"), ask=True, reuse=rec, never_auto=True)
+        sent = greenlight.ping(rec["question"] + opts, rec["key"], [row["id"]], rec.get("kind"), ask=True, reuse=rec, never_auto=True, dedupe=False)
     else:
         what = nx.get("action") or "it needs you"
         sent = greenlight.ping(f"{row['name']}: {what[0].upper()}{what[1:]}. What should happen next?", key=row["id"], ws=[row["id"]], kind="asked", ask=True,
-                               never_auto=True)
+                               never_auto=True, dedupe=False)
     if why := _not_written(sent, row, greenlight.outbox_events()):
         return {"name": name, "error": why}
     return {"name": name, "kind": "written"}
@@ -596,9 +596,9 @@ def _say_back(rec, row, act, why, fresh=False):
         if rec.get("loop_breaker") and not attempts_current(rec.get("loop_snapshot", {})):
             return None  # the next attempt owns its own question
         return greenlight.ping(f"{row['name']}: couldn't do “{act['label']}”: {why}. {row['next'].get('action') or ''}".strip(), rec.get("key"), [row["id"]],
-                               rec.get("kind"), ask=True)
+                               rec.get("kind"), ask=True, dedupe=False)
     return greenlight.ping(f"{row['name']}: couldn't do “{act['label']}”: {why}.\n\n{rec['question']}", rec.get("key"), [row["id"]], rec.get("kind"),
-                           ask=True, reuse=rec)
+                           ask=True, reuse=rec, dedupe=False)
 
 
 def run_answers(rows):

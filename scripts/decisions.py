@@ -23,6 +23,7 @@ Stdlib only, and it never imports greenlight.py (whose import reads config and m
 """
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -166,6 +167,95 @@ def choice(options, answer):
     return low.index(a) if a in low else None
 
 
+def norm_options(options):
+    """Normalised option labels for situation fingerprinting: lowercased, collapsed whitespace."""
+    return tuple(" ".join(str(o).lower().split()) for o in (options or ()) if str(o).strip())
+
+
+def situation_fingerprint(rec, ws=()):
+    """Stable hash of a ping's situation: kind, worktree id(s), lifecycle step, and normalised options.
+    Leaves out commit sha, card generation, and ephemeral ping keys."""
+    kind = slug(rec.get("kind") or "") or "other"
+    if rec.get("workspaces"):
+        target: tuple = ("ws", tuple(sorted(str(w.get("worktree_id") or w.get("workspace") or "") for w in rec["workspaces"])))
+    elif rec.get("worktree_id"):
+        target = ("ws", (str(rec["worktree_id"]),))
+    elif rec.get("workspace"):
+        target = ("ws", (str(rec["workspace"]),))
+    elif ws:
+        target = ("ws", tuple(sorted(str(w) for w in ws if w)))
+    elif rec.get("key") and not str(rec["key"]).startswith("@"):
+        target = ("ws", (str(rec["key"]),))
+    elif rec.get("key"):
+        target = ("key", str(rec["key"]))
+    else:
+        target = ("q", " ".join(str(rec.get("question") or "").lower().split()))
+    step = str(rec.get("step") or "")
+    opts = norm_options(rec.get("options"))
+    raw = json.dumps([kind, target, step, opts], separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def _matching_pings(recs, fp):
+    return [r for r in recs if r.get("via") == "ping" and (r.get("situation") or situation_fingerprint(r)) == fp]
+
+
+def _user_answered_streak(matching):
+    """Consecutive user-answered records ending at the newest match (0 if the latest was unanswered or auto)."""
+    n = 0
+    for r in reversed(matching):
+        if r.get("answer") is not None and r.get("answer_via") != "auto":
+            n += 1
+        else:
+            break
+    return n
+
+
+def _dedupable(r, cut):
+    """True when an existing ping record should absorb a repeat instead of creating a new record/banner."""
+    return (bool(r) and r.get("answer") is None and r.get("closed") != "superseded"
+            and (is_open(r) or (r.get("closed_ts") or r.get("ts") or 0) > cut))
+
+
+def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None):
+    """Match a ping against prior records by situation fingerprint.
+
+    If the newest matching record is open or closed within `window` seconds without a user answer (and not
+    superseded), update it in place (`asked` count, `last_ts`) and return {"deduped": True, ...}. A record
+    auto-closed by `resolve` (not dismissed/cleared by the user) is re-opened in place so it stays answerable
+    without sending a new banner. Otherwise return {"deduped": False, "repeat": <trailing user-answered streak>, "fp": <fingerprint>}."""
+    cand = record(text, "ping", key, ws, kind)
+    fp = situation_fingerprint(cand, ws=ws)
+    now_ts = time.time() if now is None else now
+    cut = now_ts - window
+    snap = _matching_pings(load(), fp)
+    if not snap or not _dedupable(snap[-1], cut):
+        return {"deduped": False, "repeat": _user_answered_streak(snap), "fp": fp}
+    with book() as recs:
+        matching = _matching_pings(recs, fp)
+        latest = matching[-1] if matching else None
+        if latest is not None and _dedupable(latest, cut):
+            still_open = is_open(latest)
+            latest["asked"] = (latest.get("asked") or 1) + 1
+            latest["last_ts"] = int(now_ts)
+            latest.setdefault("situation", fp)
+            old_key = latest.get("key")
+            reopened = not still_open and str(latest.get("closed") or "").startswith("resolved:")
+            if reopened:
+                latest["closed"] = None
+                latest.pop("closed_ts", None)
+                if key:
+                    latest["key"] = key
+            if (still_open or reopened) and cand.get("sha"):
+                latest["sha"] = cand["sha"]
+            return {"deduped": True, "id": latest["id"], "asked": latest["asked"],
+                    "open": still_open or reopened, "reopened": reopened,
+                    "old_key": old_key, "key": latest.get("key"), "fp": fp,
+                    "question": latest.get("question") or cand["question"],
+                    "options": latest.get("shown") or latest.get("options") or cand["options"]}
+        return {"deduped": False, "repeat": _user_answered_streak(matching), "fp": fp}
+
+
 def record(text, via, key=None, ws=(), kind=None, also="", infer_ws=True):
     """An unanswered record for a question just asked (not yet saved). also: more text that may name its workspaces."""
     question, options = split_options(text)
@@ -222,6 +312,11 @@ def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None
     chat questions remain independently answerable. The same open ping asked again isn't recorded twice.
     chat: which chat asked (chat.py's CHAT_DIR name, a second L1 window's); None: the main one."""
     rec = record(text, via, key, ws, kind, infer_ws=infer_ws) | ({"chat": chat} if chat else {}) | ({"proposal": proposal} if proposal else {}) | (extra or {})
+    if via == "ping":
+        rec.setdefault("situation", situation_fingerprint(rec, ws=ws))
+        rec.setdefault("asked", 1)
+        rec.setdefault("last_ts", rec["ts"])
+        rec.setdefault("repeat", 0)
     with book() as recs:
         for r in recs:
             if not is_open(r) or r["via"] != via:
@@ -240,6 +335,7 @@ def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None
                 return r["id"]
             if via == "ping" and (_new_attempt(r, rec) or (key and _owns_key(r, key)) or (key is None and r["key"] is None and r["question"] == rec["question"])):
                 r["closed"] = "superseded"
+                r["closed_ts"] = int(time.time())
         # Inbox replies quote the question alone. Leave the original quote bound to its record.
         if rec.get("loop_breaker") and any(r["question"] == rec["question"] for r in recs):
             rec["question"] += f'\n\nDiagnostic {rec["id"]}'
@@ -465,6 +561,7 @@ def dismiss(text, key=None, ping=True, chat=None, reason="dismissed", decision_i
                   else matches[-1] if matches and not ordinal else None)
         if target:
             target["closed"] = reason
+            target["closed_ts"] = int(time.time())
             return target
     return None
 
@@ -519,6 +616,7 @@ def resolve(key, why, withdraw=None):
         for r in recs:
             if "key" in r and "answer" in r and "closed" in r and is_open(r) and _owns_key(r, key):
                 r["closed"] = f"resolved: {why}"
+                r["closed_ts"] = int(time.time())
                 keys.update(r.get("loop_keys", ()))
                 if r["key"]:
                     keys.add(r["key"])

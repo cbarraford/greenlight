@@ -1214,7 +1214,7 @@ def surface_trust_prompt(path, agent, ask, *, session=None, name=None, wid=None)
         if key not in greenlight.pinged():
             text = f"{ws_label}: {agent} is waiting on a trust prompt — open its terminal to confirm or decline."
             ws_arg = [ws_id] if ws_id in names else [ws_label]
-            greenlight.ping(text, key=key, ws=ws_arg, kind="trust-prompt", ask=True)
+            greenlight.ping(text, key=key, ws=ws_arg, kind="trust-prompt", ask=True, dedupe=False)  # a new prompt: banner again (#638)
     except Exception as e:  # noqa: BLE001 - surfacing never breaks launch()
         diag.event("trust_surface", op="ping", **diag.failure(e))
     if session and path:

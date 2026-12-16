@@ -1128,6 +1128,32 @@ func runInboxUnitTests(_ c: Core, check: (String, Bool) -> Void) {
     check("inbox: asked list carries workspace names", c.asked.count == 1 && (c.asked[0]["ws"] as? [String]) == ["feat-3", "fix-1"])
     c.ping(#"{"resolve": "@lift", "why": "shipped"}"#)
     check("inbox: resolve empties asked", c.asked.isEmpty)
+    // silent reopen restores a resolved ping under its new key without firing a second banner
+    c.lastBanner = nil
+    c.ping(#"{"reopen": "@lift", "key": "@lift-2", "question": "3.22 ship?", "options": ["ship", "hold"], "ws": ["feat-3", "fix-1"]}"#)
+    check("inbox: reopen restores resolved ping quietly with new key",
+          c.waiting.contains(where: { $0.key == "@lift-2" && $0.text == "3.22 ship?" }) && c.lastBanner == nil)
+    c.ping(#"{"resolve": "@lift-2", "why": "done"}"#)
+    check("inbox: resolve on reopened key closes it", c.waiting.allSatisfy { $0.key != "@lift-2" })
+    // an in-place reopen takes the reopen's delivery policy and kind: a kind moved to the board since stays off the queue (#636)
+    c.ping(#"{"text": "ws-z: inferred?\nOptions: a | b", "key": "@lone"}"#)
+    c.ping(#"{"resolve": "@lone", "why": "moved"}"#)
+    c.lastBanner = nil  // its first ask's banner; the reopen must not fire another
+    c.ping(#"{"reopen": "@lone", "question": "ws-z: inferred?", "options": ["a", "b"], "ws": ["ws-z"], "delivery": "board", "ping_kind": "merge-held"}"#)
+    check("inbox: in-place reopen onto the board takes the reopen's workspaces, so its card still shows it",
+          c.openQuestions.contains { $0.key == "@lone" && $0.deliveryPolicy == "board" && $0.ws == ["ws-z"] } && c.lastBanner == nil)
+    c.ping(#"{"resolve": "@lone", "why": "done"}"#)
+    c.ping(#"{"reopen": "@lift-2", "question": "3.22 ship?", "options": ["ship", "hold"], "delivery": "board", "ping_kind": "merge-held"}"#)
+    check("inbox: in-place reopen applies the reopen's delivery and kind",
+          c.openQuestions.contains { $0.key == "@lift-2" && $0.deliveryPolicy == "board" && $0.kind == "merge-held" }
+          && !c.waiting.contains { $0.key == "@lift-2" } && c.lastBanner == nil)
+    c.ping(#"{"resolve": "@lift-2", "why": "done"}"#)
+    // a reopen with no resolved item to restore (the app restarted) rebuilds it with the ping's own delivery policy (#636)
+    c.ping(#"{"reopen": "@hold", "key": "@hold", "question": "ws-r: board reopen?", "options": ["retry", "leave"], "delivery": "board", "ping_kind": "agent-stuck"}"#)
+    check("inbox: reopen fallback keeps a board ping on the board, quietly",
+          c.openQuestions.contains { $0.key == "@hold" && $0.deliveryPolicy == "board" && $0.kind == "agent-stuck" }
+          && !c.waiting.contains { $0.key == "@hold" } && c.lastBanner == nil)
+    c.ping(#"{"resolve": "@hold", "why": "done"}"#)
     // a second outbox (this Mac's beside the server's): its own `seen`, its pings answer here, and each host's resolve closes only its own
     ud.removeObject(forKey: "seen-\(hostNorm(host))"); ud.set(9, forKey: "seen")
     check("inbox: the count from before per-host keys still holds for `host`", c.seen() == 9)

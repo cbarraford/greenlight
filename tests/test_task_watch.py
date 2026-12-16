@@ -1076,7 +1076,7 @@ def test_a_suppressed_reminder_keeps_tick_json_stdout_clean(gl_home, capsys):
     tasks.reopen(t["id"])
     assert orchestrate.phase_tasks([], [], None) == {"ok": True, "done": []}
     out = capsys.readouterr()
-    assert out.out == "" and f"skipped: @task:{t['id']}:due was pinged" in out.err, out
+    assert out.out == "" and "skipped: situation " in out.err and "already asked (2x)" in out.err, out
     assert tasks.show(t["id"])["status"] == "open"
 
 

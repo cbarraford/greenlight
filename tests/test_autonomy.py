@@ -808,9 +808,10 @@ def test_loop_breaker_propose_sequence_and_config(autonomy_env, tmp_path, monkey
     held_logs = [e for e in autonomy.audit_log() if e.get("act") == "held" and e.get("why") == "loop"]
     assert len(held_logs) == 1 and held_logs[0]["kind"] == "agent-stuck" and held_logs[0]["step"] == "ci_green"
 
-    # Duplicate ping on the same key is skipped without emitting a second held event or ask
+    # Duplicate ping on the same key reuses the open diagnostic without emitting a second held event or ask
     with contextlib.redirect_stdout(io.StringIO()):
-        assert greenlight.ping(q_text, key="@stuck:loop-ws:3", ws=[row["id"]], kind="agent-stuck") is None
+        assert greenlight.ping(q_text, key="@stuck:loop-ws:3", ws=[row["id"]], kind="agent-stuck") == r3
+    assert len([e for e in _outbox(home) if e.get("key") == "@stuck:loop-ws:3"]) == 1
     assert len([e for e in _diag_events(home) if e.get("kind") == "guard" and e.get("guard") == "loop"]) == 1
     assert len([e for e in autonomy.audit_log() if e.get("act") == "held" and e.get("why") == "loop"]) == 1
 

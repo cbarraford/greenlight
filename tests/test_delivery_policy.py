@@ -255,10 +255,25 @@ def test_ping_diag_emitted_on_early_exit_paths(gl_home, monkeypatch):
     assert res and "held" in res
     assert any(k == "ping" and kw.get("outcome") == "held" for k, kw in events)
 
-    # Flap-skipped keyed ping emits diag event with outcome="skipped"
+    # A keyed repeat of the same situation dedupes into the open record (#638) and emits diag event with outcome="deduped"
     events.clear()
     greenlight.ping("first?\nOptions: A | B", key="@flap-1", kind="review-verdict")
     assert any(k == "ping" and kw.get("delivery") == "desk" for k, kw in events)
+    events.clear()
+    again = greenlight.ping("second?\nOptions: A | B", key="@flap-1", kind="review-verdict")
+    assert again and again.get("deduped") and again.get("open") and again.get("key") == "@flap-1"
+    # one trail event for the repeat: its "deduped" exit with the delivered event's fields, never a phantom delivery too
+    assert [kw for k, kw in events if k == "ping"] == [{"ping_kind": "review-verdict", "ws_n": 0, "proactive": False, "ask": False,
+                                                        "delivery": "desk", "outcome": "deduped", "n": 2}]
+    # an inferred kind (no kind= passed) keeps its resolved token on the deduped event
+    greenlight.ping("Held merges waiting\nOptions: merge | keep", key="@held-merges")
+    events.clear()
+    greenlight.ping("Held merges waiting\nOptions: merge | keep", key="@held-merges")
+    assert [kw.get("ping_kind") for k, kw in events if k == "ping"] == ["held-merges"] and events[0][1]["outcome"] == "deduped"
+
+    # Skipped keyed ping emits diag event with outcome="skipped": the early exit is now a repeat answered for you within
+    # 24 h (#638 turned the @-key flap skip into the dedupe above)
+    greenlight.outbox({"text": "second?\nOptions: A | B", "key": "@flap-1", "auto": {"id": "a1", "choice": "A"}})
     events.clear()
     assert greenlight.ping("second?\nOptions: A | B", key="@flap-1", kind="review-verdict") is None
     assert any(k == "ping" and kw.get("outcome") == "skipped" for k, kw in events)

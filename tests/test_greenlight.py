@@ -197,18 +197,29 @@ assert [o.get("key") for o in out[:5]] == ["ws-a", "ws-b", "ws-c", None, "@revie
 assert {o["resolve"]: o["why"] for o in out[5:]} == {"ws-a": "now ci: x", "ws-c": "workspace removed"}
 assert set(greenlight.pinged()) == {"ws-b", "@review-x!147"}
 greenlight.resolve("@review-x!147", "no longer blocking")
-greenlight.ping("blocking: review again?", "@review-x!147")  # back within a day: a flap, not news
-greenlight.ping("ws-b: changed again", "ws-b")  # workspace keys always ping: the app replaces the open one
+greenlight.ping("blocking: review again?", "@review-x!147")  # back within a day: deduped into existing record, no new banner
+greenlight.ping("ws-b: changed again", "ws-b")  # same situation fingerprint: deduped, no new banner
+greenlight.ping("ws-b: merge now?\nOptions: merge | hold", "ws-b", kind="merge-held")  # different kind/options: new banner
 out = [json.loads(l) for l in (greenlight.STATE / "outbox.jsonl").read_text().splitlines()]
-assert [o.get("text") for o in out[-2:]] == [None, "ws-b: changed again"]
+assert [o.get("text") for o in out[-2:]] == [None, "ws-b: merge now?\nOptions: merge | hold"]
 greenlight.ping("ws-dup: merge?", "ws-dup")
 before = len((greenlight.STATE / "outbox.jsonl").read_text().splitlines())
 greenlight.pinged({k: v for k, v in greenlight.pinged().items() if k != "ws-dup"})  # crash after outbox, before key write
 greenlight.ping("ws-dup: merge?", "ws-dup")
 assert len((greenlight.STATE / "outbox.jsonl").read_text().splitlines()) == before and "ws-dup" in greenlight.pinged()
 greenlight.resolve("ws-dup", "question resolved")
-greenlight.ping("ws-dup: merge?", "ws-dup")
-assert len((greenlight.STATE / "outbox.jsonl").read_text().splitlines()) == before + 2  # resolve plus a new ask
+greenlight.ping("ws-dup: merge?", "ws-dup")  # recently resolved without answer: silently reopens record in place, no new banner
+dup_banners = [e for e in greenlight.outbox_events() if e.get("key") == "ws-dup" and "text" in e]
+dup_reopens = [e for e in greenlight.outbox_events() if e.get("reopen") == "ws-dup"]
+assert len((greenlight.STATE / "outbox.jsonl").read_text().splitlines()) == before + 2  # resolve + silent reopen
+assert len(dup_banners) == 1 and len(dup_reopens) == 1
+dup_rec = next(r for r in reversed(greenlight.decisions.load()) if r.get("key") == "ws-dup")
+assert dup_rec["asked"] == 3 and greenlight.decisions.is_open(dup_rec)
+greenlight.decisions.heard('(Replying to your question: "ws-dup: merge?")\nyes')
+greenlight.ping("ws-dup: merge?", "ws-dup")  # answered and came back: re-asks and counts repeat
+assert len((greenlight.STATE / "outbox.jsonl").read_text().splitlines()) == before + 3
+assert len([e for e in greenlight.outbox_events() if e.get("key") == "ws-dup" and "text" in e]) == 2
+assert [r for r in greenlight.decisions.load() if r.get("key") == "ws-dup"][-1]["repeat"] == 1
 head_row = row("head-dup", "me") | {"project": "octo/app", "mr": {"ref": "#42", "sha": "head-a"}}
 (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [head_row]}))
 greenlight.ping("head-dup: merge #42?", "head-dup")
@@ -216,8 +227,12 @@ head_row["mr"]["sha"] = "head-b"
 (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [head_row]}))
 greenlight.pinged({k: v for k, v in greenlight.pinged().items() if k != "head-dup"})
 greenlight.ping("head-dup: merge #42?", "head-dup")
+head_row["mr"]["sha"] = "head-c"
+(greenlight.STATE / "last.json").write_text(json.dumps({"rows": [head_row]}))
+greenlight.ping("head-dup: merge #42?", "head-dup")
 head_events = [e for e in greenlight.outbox_events() if e.get("key") == "head-dup" and e.get("text")]
-assert len(head_events) == 2 and head_events[0]["record"] != head_events[1]["record"]
+head_recs = [r for r in greenlight.decisions.load() if r.get("key") == "head-dup"]
+assert len(head_events) == 1 and len(head_recs) == 1 and head_recs[0]["asked"] == 3
 
 # ping --ws: the workspaces a ping is about (the app lifts their hexes); names or ids, checked against the last scan
 from unittest import mock
@@ -238,7 +253,7 @@ code, out = cli("--key", "@t2", "--ws", "feat-025", "--ws", "nope", "x" + O)
 assert code and "nope" in str(code) and out == [] and "@t2" not in greenlight.pinged()  # unknown: nothing sent, nothing recorded
 code, out = cli("--key", "fix-018", "y" + O)
 assert code == 0 and out[0]["ws"] == ["fix-018"] and out[0]["key"] == "fix-018"
-code, out = cli("--key", "fix-018-id", "--ws", "fix-018", "y2" + O)  # an id key stays the key; its ws entry is the name, once
+code, out = cli("--key", "fix-018-id", "--ws", "fix-018", "y2\nOptions: c | d")  # different options avoid deduping against fix-018 above; id key stays the key
 assert out[0]["ws"] == ["fix-018"] and out[0]["key"] == "fix-018-id"
 code, out = cli("--ws", "fix-001", "--key", "@t3", "two words" + O)  # flags in any order before the text
 assert out[0]["ws"] == ["fix-001"] and out[0]["key"] == "@t3" and out[0]["text"] == "two words" + O

@@ -16,6 +16,7 @@ and returns, all hashed or enum-like, every rate and average beside its sample c
     steps       per (harness, step, repo_h): dispatches, retries, audits, verify grades
     dwell       per step: p50 / p95 seconds a workspace sat there before moving on, and how many questions it raised
     hotspots    where the same step was dispatched again on the same workspace, most retries first
+    repeats     per ping kind: deduped repeats and post-answer re-asks (decisions.jsonl)
 
 Attribution: an audit names its harness from the agent CLI's environment, else the worktree's latest dispatch (wt_h);
 a verify event goes to the MR's latest dispatch (mrid_h); a workspace that reached `done` counts its dispatches as rounds
@@ -64,13 +65,24 @@ def automation_runs(after):
 
 
 def decision_records(after):
-    """Only what bench needs from decisions.jsonl: when, the step (a token) and the repo (hashed). Never the text."""
+    """Only what bench needs from decisions.jsonl: when, the step and kind (tokens), the repo (hashed), wait time,
+    and repeat/asked counts. Includes older records deduped inside the window (`last_ts >= after`). Never the text."""
     out = []
-    for r in _jsonl(diag.home() / "decisions.jsonl", after):
+    for r in _jsonl(diag.home() / "decisions.jsonl", 0):
+        last_ts = _num(r.get("last_ts"))
+        latest = max(r["ts"], last_ts) if last_ts is not None else r["ts"]
+        if latest < after:
+            continue
         step, _ = diag.step_token(r.get("step") if isinstance(r.get("step"), str) else None)
+        kind = _tok(r.get("kind"), "unknown")
         answered = _num(r.get("answered"))
-        out.append({"ts": r["ts"], "step": step, "repo_h": diag.h(r.get("repo")) if isinstance(r.get("repo"), str) else None,
-                    "wait": answered - r["ts"] if answered is not None and answered >= r["ts"] else None})
+        asked = _num(r.get("asked"))
+        rep = _num(r.get("repeat"))
+        out.append({"ts": r["ts"], "in_window": r["ts"] >= after, "step": step, "kind": kind,
+                    "repo_h": diag.h(r.get("repo")) if isinstance(r.get("repo"), str) else None,
+                    "wait": answered - r["ts"] if answered is not None and answered >= r["ts"] else None,
+                    "asked": max(1, int(asked)) if asked is not None else 1,
+                    "repeat": max(0, int(rep)) if rep is not None else 0})
     return out
 
 
@@ -333,6 +345,8 @@ def dwell(events, decisions):
             secs.setdefault(e["step"], []).append(s)
             by_repo.setdefault((e["step"], e.get("repo_h")), []).append(s)
     for d in decisions:
+        if not d.get("in_window", True):
+            continue
         k = d["step"] or "unknown"
         asks[k] = asks.get(k, 0) + 1
         if d["wait"] is not None:
@@ -361,6 +375,25 @@ def hotspots(ds):
     return sorted(spots.values(), key=lambda s: (-s["retries"], -s["worst"], s["step"]))[:TOP]
 
 
+def repeats(decisions):
+    """Per kind: pings deduped into an existing record (`deduped`) and situations that came back after an answer (`reasked`).
+    Sorted most repeats first."""
+    by: dict[str, dict[str, Any]] = {}
+    for d in decisions:
+        k = d["kind"]
+        row = by.setdefault(k, {"kind": k, "asks": 0, "deduped": 0, "reasked": 0, "repeats": 0, "max_asked": 1, "max_repeat": 0})
+        row["asks"] += 1
+        deduped = max(0, d["asked"] - 1)
+        reasked = 1 if d["repeat"] > 0 else 0
+        row["deduped"] += deduped
+        row["reasked"] += reasked
+        row["repeats"] += deduped + reasked
+        row["max_asked"] = max(row["max_asked"], d["asked"])
+        row["max_repeat"] = max(row["max_repeat"], d["repeat"])
+    return sorted((r for r in by.values() if r["repeats"] > 0),
+                  key=lambda r: (-r["repeats"], -r["reasked"], -r["deduped"], r["kind"]))
+
+
 def compute(after, now=None):
     """The whole bench payload since `after` (epoch seconds). Hashed and enum-like only, like the trail it reads."""
     now = time.time() if now is None else now
@@ -370,8 +403,9 @@ def compute(after, now=None):
     sp = spend(events, runs)
     cards, steps = scorecard(events, ds, sp["rows"])
     return {"since": round(after), "until": round(now), "days": round((now - after) / 86400, 1) if after else None,
-            "sources": {"events": len(events), "runs": len(runs), "decisions": len(decisions), "dispatches": len(ds)},
+            "sources": {"events": len(events), "runs": len(runs), "decisions": sum(d["in_window"] for d in decisions), "dispatches": len(ds)},
             "spend": sp, "scorecard": cards, "steps": steps, "dwell": dwell(events, decisions), "hotspots": hotspots(ds),
+            "repeats": repeats(decisions),
             "notes": {"cost": "cost_cents is the harness's own figure, reported by Claude only; other harnesses show tokens, never a price",
                       "n": "every rate and average sits beside its sample count; read a small n as a hint, not a result"}}
 

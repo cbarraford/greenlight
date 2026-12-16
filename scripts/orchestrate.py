@@ -1607,8 +1607,10 @@ def _rereview_fail_closed(r, name, sha, target, summary, reason):
         sent = _ask_review_retry(r, name, hold, reason)
         if not sent:
             return [f"left {name}: diff re-review failed closed, retry question could not be delivered"]
-        if aid := _auto_answer_id(sent.get("asked")):
+        if isinstance(sent, dict) and (aid := _auto_answer_id(sent.get("asked"))):
             hold["auto_id"] = aid  # its Undo re-asks under @undo:<aid>: fork_record reads that answer too
+        if isinstance(sent, dict) and sent.get("deduped") and sent.get("open") and sent.get("key"):
+            hold["ping_key"] = sent["key"]
     with ws_state.lock():
         c = ws_state.load(key)
         if _review_assignment_matches(r, c):
@@ -2996,6 +2998,16 @@ def _me_prompt(row, question):
     return kind, question + (f"\nOptions: {options}" if options else "")
 
 
+def _same_open_situation(r, text, kind, decs):
+    """True when `r`'s open ping already has the same situation fingerprint, so resolving it would orphan the inbox."""
+    cur = next((q for q in reversed(decs) if q.get("key") == r["id"] and greenlight.decisions.is_open(q)), None)
+    if not cur:
+        return False
+    cur_fp = cur.get("situation") or greenlight.decisions.situation_fingerprint(cur)
+    cand = greenlight.decisions.record(text, "ping", r["id"], [r["id"]], kind)
+    return cur_fp == greenlight.decisions.situation_fingerprint(cand, ws=[r["id"]])
+
+
 def phase_me(rows, cards):
     """Notify once for each new user-owned situation during an unattended tick."""
     sent: list = []
@@ -3034,31 +3046,41 @@ def phase_me(rows, cards):
         if not _me_live_ok(r, live_snapshot):
             continue
         question_text = _me_question_text(r)
+        step = r["next"]["step"]
+        kind, text = _me_prompt(r, question_text)
         if r["id"] in open_keys:
-            if _open_question_matches(r, question_text, generated_file, load_decisions()):
+            decs = load_decisions()
+            if _open_question_matches(r, question_text, generated_file, decs):
                 marker_file.parent.mkdir(parents=True, exist_ok=True)
                 with marker_file.open("a") as fh:
                     fh.write(marker + "\n")
                 continue  # a more specific manual question already asks about this situation
-            greenlight.resolve(r["id"], f"superseded by {r['next']['step']}/me")
-            all_decisions = None
-            marker_file.unlink(missing_ok=True)  # the old question was closed; clear its marker so recovery re-asks it
-            generated_file.unlink(missing_ok=True)
-            if repo in asked_repos:
-                continue  # a sibling already holds the repo's error question; don't ping a second time
-        step = r["next"]["step"]
-        kind, text = _me_prompt(r, question_text)
+            if not _same_open_situation(r, text, kind, decs):
+                greenlight.resolve(r["id"], f"superseded by {step}/me")
+                all_decisions = None
+                marker_file.unlink(missing_ok=True)  # the old question was closed; clear its marker so recovery re-asks it
+                generated_file.unlink(missing_ok=True)
+                if repo in asked_repos:
+                    continue  # a sibling already holds the repo's error question; don't ping a second time
         sent_ping = greenlight.ping(text, r["id"], [r["id"]], kind)
         if sent_ping is None:
+            continue
+        if isinstance(sent_ping, dict) and sent_ping.get("deduped"):
+            if sent_ping.get("open"):
+                marker_file.parent.mkdir(parents=True, exist_ok=True)
+                with marker_file.open("a") as fh:
+                    fh.write(marker + "\n")
+                if repo:
+                    asked_repos.add(repo)
             continue
         marker_file.parent.mkdir(parents=True, exist_ok=True)
         with marker_file.open("a") as fh:
             fh.write(marker + "\n")
         generated_file.write_text(question_text.strip())
-        greenlight.note(r["name"], f"{marker} {step}/me pinged by orchestrator")
-        sent.append(r["name"])
         if repo:
             asked_repos.add(repo)
+        greenlight.note(r["name"], f"{marker} {step}/me pinged by orchestrator")
+        sent.append(r["name"])
     return sent
 
 
@@ -3280,6 +3302,8 @@ def _act_fork_ask_user(r, name, a, key, ref, v, expected):
     )
     if sent_ping is None and ping_key not in greenlight.pinged():
         return [f"left {name}: stuck question was not published; pending launch remains unresolved"]
+    if isinstance(sent_ping, dict) and sent_ping.get("deduped") and sent_ping.get("open") and sent_ping.get("key"):
+        ping_key = sent_ping["key"]
     if isinstance(sent_ping, dict) and sent_ping.get("auto") and sent_ping.get("id"):
         v = v | {"auto_id": sent_ping["id"]}
     if any(d.get("sig") == (a.get("pending_sig") or a["sig"]) and d.get("pending") for d in card["dispatches"]):
@@ -3961,7 +3985,7 @@ def _act_ci_hold(r, name, a, peers=()):
             fullsend.wake(r, time.time() + ci_intel.TARGET_TTL)
     if group and a["group"] not in greenlight.pinged():
         sent = greenlight.ping(ci_intel.ping_text(group), key=a["group"], ws=group["ws"], kind="ci-outage")
-        if sent is not None:
+        if sent is not None and not (isinstance(sent, dict) and sent.get("deduped")):
             log({"ws": name, "did": "ci-outage-ping", "step": "ci_green", "key": a["group"], "n": len(group["ws"]), "class": a["class"]})
             return [f"held {name}: {a['why']} (pinged once for {len(group['ws'])} workspace(s))"]
     return [f"held {name}: {a['why']}"]
@@ -4019,7 +4043,7 @@ def phase_auth(now=None):
                     f"`decide.py test` there shows which provider fails. This clears itself once a call answers again "
                     f"(`decide.py test` counts), or after 2 h with no failure.\n"
                     f"Options: Done | Leave it", key=cur, kind="auth-outage")
-    return "pinged" if sent else None
+    return "pinged" if sent and not (isinstance(sent, dict) and sent.get("deduped")) else None
 
 
 def _scan_tick(out, workspace, generation):
