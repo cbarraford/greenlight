@@ -248,6 +248,13 @@ def test_ade_basement_uses_osc7501_sidecar():
             ):
                 assert ade_basement.pane_states()["mc-err"]["state"] == want, (screen, want)
 
+        # A finished turn can end on a question. An active turn still owns the pane.
+        for status, want in (("done", "waiting"), ("idle", "waiting"), ("working", "working")):
+            osc.save_session_state("mc-err", {"status": {"state": status, "app": "codex"}}, home=home)
+            with (mock.patch.object(ade_basement, "HOME", home),
+                  mock.patch.object(ade_basement, "tmux", return_value="• Should I push?\n\n› \n")):
+                assert ade_basement.pane_states(err_pane)["mc-err"]["state"] == want, status
+
 
 if __name__ == "__main__":
     test_osc7501_parse_and_format()

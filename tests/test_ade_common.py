@@ -1387,7 +1387,10 @@ def test_final_question_survives_the_reply_bullet_wrap_and_turn_time(gl_home):
         box = {"codex": "›", "claude": "❯", "agy": ">"}[agent]
         for end in ([box], footer):
             for reply in (["Ready for me to push?"], ["Push now?"], ["Okay to proceed?"], ["Any objections?"],
+                          ["Push `main`?"], ["Okay to proceed", "  (yes/no)?"], ["Run “make test”?"], ["The pattern is correct?"],
+                          ["This glob is okay?"], ["The glob is", "  valid?"], ["The file pattern is correct?"], ["Confirm the pattern is valid?"],
                           ["Should I push?"], ["Rebased.", "  Should I push?"], ["Done. Should I push?"], ["Want me to push?"], ["Want me", "  to push?"],
+                          ["Done. Want", "  me", "  to push?"], ["Done. Want", "  me", "  to run `make test`?"],
                           ["Which version should I keep", "  for the last change in the", "  client before the next build,",
                            "  the old one or the new", "  version?"], ["Rebased.", "  Should I", "  push?"]):
                 pane = [lead + reply[0], *reply[1:], *end]
@@ -1407,12 +1410,14 @@ def test_final_question_survives_the_reply_bullet_wrap_and_turn_time(gl_home):
                   ["• The tests passed and I fixed the issue. Want me", "to push?"],
                   ["• The tests passed and I fixed the issue. Sho", "uld I push?"]):
         assert _native_reply("codex", [*split, "› "], "finished")[0] == "waiting", split
+    assert ade_common.screen_state(["Want", " me", " to?", "›"])["state"] == "waiting_for_user"
     # A redrawn composer can be wider than the reply above it after a resize.
     resized = ["• The tests passed. Sho", "uld I push?", "› Ask Codex to do anything"]
     assert _native_reply("codex", resized, "finished")[0] == "waiting"
     assert greenlight._final_message({"type": "codex"}, resized) == ["• The tests passed. Should I push?"]
     for end in (["✻ Churned for 14m 30s · done", "  3:09 PM", RULE, "❯", *CLAUDE_FOOTER],
                 ["✻ Churned for 14m 30s · done 3:0", "9 PM", RULE, "❯", *CLAUDE_FOOTER],
+                ["✻ Brewed for 1m · done 6:45 PM · 1 shell still running", RULE, "❯", *CLAUDE_FOOTER],
                 ["  Next: none", *codex], ["  Worked for 1h 12m 34s •", "  12:52 PM", "›"]):
         assert ade_common.screen_state(["● Should I push?", *end])["state"] == "waiting_for_user"
 
@@ -1424,7 +1429,9 @@ def test_codex_hard_wrap_inside_a_push_question_keeps_the_lead_intact():
 
     assert greenlight.push_only(reply("• The tests passed. Sho", "uld I push?"))
     assert greenlight.push_only(reply("• All checks passed. Should I pu", "sh?", "  Next: none"))
+    assert greenlight.push_only(reply("• All checks passed. Should I pu", "sh?", "  Worked for 1h 12m 34s •", "  12:52 PM", "⚠ Quota notice"))
     assert greenlight.push_only(reply("• The tests passed with the new code. W", "ould you like me to push the rebased br", "anch now?"))
+    assert not greenlight.push_only(reply("• Should I push?", "  Next: none", "⚠ Do not push."))
     assert not greenlight.push_only(reply("• Please approve first. Sho", "uld I push?"))
     assert reply("• The tests passed. Please", "approve. Should I push?") == "The tests passed. Please approve. Should I push?"
 
@@ -1435,14 +1442,24 @@ def test_a_question_in_history_tool_output_or_a_draft_is_not_a_reply():
         (["• Should I push?", "usage: example --help | -?", "›"], "finished"),
         (["• The filename glob is file?", "›"], "finished"),
         (["• Done.", "  Pattern: file?", "›"], "finished"),
+        (["• The filename glob is", "  file?", "›"], "finished"),
+        (["• pattern=file?", "›"], "finished"),
+        (["• glob:file?", "›"], "finished"),
+        (["• Which pattern is active?", "›"], "waiting_for_user"),
         (["> Please repeat", "  Should I push?", ">"], "finished"),
         (["> Please repeat", "  Should I", "  push?", "", RULE, ">", RULE, AGY_BAR], "finished"),
         (["> Please repeat", "", "  Should I", "  push?", "", RULE, ">", RULE, AGY_BAR], "waiting_for_user"),
         (["› Done. Should I push?", "›"], "finished"),
         (["› A user message that wraps.", "  Should I push?", "›"], "finished"),
+        (["> A user message that wraps.", "  Should I push?", ">"], "finished"),
+        (["> /plan Repeat this:", "  Which version should I keep?", "", "  usage: example --help | -?", "", RULE, ">", RULE, AGY_BAR], "finished"),
+        (["• Updated the CLI parser so it", "  can print usage: foo --help | -?", "›"], "finished"),
+        (["• What changed: updated CLI help", "  to show usage: foo --help | -?", "›"], "finished"),
         (["• Should I push?", "› Hold my draft. Should I push?", "", CODEX_STATUS], "unsent_draft"),
         (["• Should I push?", "›", "  Please keep my draft", "", CODEX_STATUS, CODEX_HINT], "unsent_draft"),
         (["• Should I push?", "›", "  └ Tip: keep it"], "unsent_draft"),
+        (["› Please repeat", "  • Should I push?", "›"], "finished"),
+        (["• Ran tests", "  └ Example output", "    • Should I push?", "›"], "finished"),
         (["• Ran tests", "  └ Example. Should I push?", "›"], "finished"),
         (["• Ran tests", "  └ Example output", "    Should I push?", "›"], "finished"),
         (["  Should I push?", "  > "], "waiting_for_user"),
@@ -1473,10 +1490,21 @@ def test_claude_suggesting_a_next_step_is_not_asking_for_one(gl_home):
         assert "asking" not in ws["agent"]
     for reply in (["⏺ Fixed the build. Next: you can run the tests."], ["⏺ Fixed your build. Next: run the tests."], ["⏺ Fixed the build. Next: run your tests."],
                   ["● Done. Next: run the tests."], ["⏺ Tests passed", "  Next: run a smoke test."],
+                  ["⏺ Fixed the build. Next: you", "  can run your tests."],
+                  ["● Fixed the parser per your instructions.", "  Next: run the tests."],
+                  ["● Fixed the parser per", "  your instructions.", "  Next: run the tests."],
+                  ["● Done. Addressed your review comments.", "  Next: run a smoke test."],
+                  ["⏺ Done. Addressed your", "  review comments.", "  Next: run the tests."],
+                  ["⏺ Done. Applied your preference.", "  Next: run the tests."],
+                  ["⏺ Done. Used your selection.", "  Next: run the tests."],
+                  ["⏺ Done. Addressed your feedback.", "  Next: run the tests."],
+                  ["⏺ I pushed. Next: run the tests."], ["● Checks passed. Next: run the tests."],
                   [CLAUDE_IDLE[0], "  Next: run a smoke test."], ["⏺ All checks passed.", "  I recommend a smoke test."]):
         assert _native_reply("claude", [*reply, *footer], "waiting_for_user")[1]["next"]["owner"] == "agent"
     for lead in ("Your selection first.", "Your vote first.", "Your decision first.", "Your input before proceeding.",
-                 "Your input is required.", "You must act first.", "Your feedback first.",
+                 "I followed your instructions. Your review first.",
+                 "Your reply first.", "Your green light first.", "Your review first.", "Your preference first.", "Your instructions first.",
+                 "Your input is required.", "You must act first.", "Your feedback first.", "I need your review.", "I await your review.", "Your review before continuing.",
                  "Which version should I keep?", "Please approve the migration first.", "I need your decision.",
                  "Waiting for permission.", "The gate is blocked.", "Please choose a target.",
                  "Authorization required before publishing.", "Paused until explicit consent.", "I require a decision before continuing."):
@@ -1487,14 +1515,19 @@ def test_claude_suggesting_a_next_step_is_not_asking_for_one(gl_home):
                      "Next: hold until the release is cleared.", "Next: stop here until QA signs off.",
                      "Next: access must be granted by the owner.", "Next: wait until the owner has signed off.",
                      "Next: click Yes to continue.", "Next: accept the request in the browser.",
-                     "Next: authorize the release.", "Next: run checks. Do not merge.",
+                     "Next: authorize the release.", "Next: run checks. Do not merge.", "Next: run tests. I have to wait for a go-ahead.",
+                     "Next: run checks\n  ⚠ Please approve the change", "Next: run checks\n  ⚠ Do not merge",
                      "Next: /goal Run checks\n  Proceed [Y/n]", "Next: /goal Run checks\n  Allow this change",
                      "Next: /goal Run checks\n  Please choose a branch.", "Next: /goal Fix the verifier's defects on PR #7."):
         pane = ["⏺ Fixed the build.", *("  " + followup).splitlines(), "❯ "]
         assert _native_reply("claude", pane, "waiting_for_user")[1]["next"]["owner"] == "me", followup
     pane = ["⏺ Fixed the build.", "  Next: /goal Verify the changes.", *footer]
+    for wrapped in (["⏺ Please approve the migration. I", "fixed the build. Next: run tests.", "❯"],
+                    ["⏺ Fixed the build", "  Do", "  not merge", "  Next: run tests.", "❯"]):
+        assert _native_reply("claude", wrapped, "waiting_for_user")[1]["next"]["owner"] == "me"
     for change in ({"shells": True}, {"asking": {"kind": "permission"}}, {"external": True},
-                   {"said": "Which version should I keep?"}, {"said": "Please confirm."}):
+                   {"said": "Which version should I keep?"}, {"said": "Please confirm."},
+                   {"said": "Fixed the build\nDo not merge."}, {"said": "Fixed the build\n  Please choose a branch."}):
         ws = _ws("done")
         ws["agent"].update(type="claude", **change)
         assert not greenlight._completed_handoff(ws, [*pane[:2], "❯"]), change

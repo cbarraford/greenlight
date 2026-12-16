@@ -3320,19 +3320,32 @@ CODEX_TOOL_ROW = re.compile(r"• (?:Ran|Explored|Edited|Read|Searched|Called|Wa
 COMPLETE_RE = re.compile(r"^(?:I )?(?:Done|Fixed|Added|Updated|Implemented|Completed|Resolved|Built|Verified|Repaired|Refactored|Wrote|Ran|Finished|Changes complete|Tests passed|"
                          r"(?:The (?:fix|changes|work|task)|Everything) (?:is|are) (?:in place|done|complete|ready))\b", re.I)
 SUGGESTION_RE = re.compile(r"(?:^|[.!]\s+)(?:(?:Suggested\s+next\s+step|Next):|I\s+(?:suggest|recommend))\s+\S", re.I | re.M)
-HANDOFF_HOLD_RE = re.compile(r"\b(?:blocked|paused|waiting|awaiting|needs?|permission|approval|sign(?:s|ed)?[ -]?off|"
-                             r"you(?! can\b)|your (?:action|response|choice|turn|consent|help|feedback|selection|preference|vote|review|instructions)|"
-                             r"authori[sz](?:e|ation)|consent|confirmation|require[ds]?|must be granted)\b|"
-                             r"(?:^|[.!:;]\s+)(?:hold|allow|grant|accept|click|tap|paste|enter|type|press|send|provide|do(?: not|n['’]t))\b", re.I)
+HANDOFF_HOLD_RE = re.compile(r"\b(?:blocked|paused|a?wait(?:ing)?|needs?|permission|approval|sign(?:s|ed)?[ -]?off|"
+                             r"authori[sz](?:e|ation)|consent|confirmation|require[ds]?|must be granted|do(?:\s+not|n['’]t))\b|"
+                             r"(?:^|[.!:;]\s+)(?:hold|allow|grant|accept|click|tap|paste|enter|type|press|send|provide|"
+                             r"your (?:action|response|choice|turn|consent|help|feedback|selection|preference|vote|review|instructions|reply|green light))\b", re.I)
+
+
+def _handoff_request(text):
+    # A wrap in “per your instructions” or “your review comments” doesn't start a directive.
+    text = re.sub(r"\b(per|your)\s*\n\s*(?=(?:your|review)\b)", r"\1 ", text, flags=re.I)
+    rows = [line.strip().lstrip("⚠️ ") for line in text.splitlines()]
+    report = " ".join(rows)
+    # “You can” may wrap. A directive can also start on its own row without punctuation above it.
+    return (re.search(r"\byou\b(?!\s+can\b)", report, re.I)
+            or any(REPLY_ASKS_RE.search(x) or DIRECTIVE_RE.search(x) or HANDOFF_HOLD_RE.search(x) or ade_common.ASK_RE.search(x)
+                   for x in [report, *rows]))
 
 
 def _final_message(ag, visible):
     """The rows of the agent's last message above its input box (visible[-1]), without the rows printed after it
     (Claude's "· done" line; Codex's work time and quota notices). [] when the last thing shown isn't a message."""
-    rows = visible[:ade_common.reply_end(visible, len(visible) - 1)]
+    rows = list(visible[:-1])
     while rows and (not rows[-1].strip() or re.match(r"\s*(?:Worked for\b|⚠)", rows[-1])
                     or (ag.get("type") == "claude" and " · done " in rows[-1])):
-        rows.pop()
+        if _handoff_request(rows.pop()):  # a warning can itself require input
+            return []
+    rows = rows[:ade_common.reply_end(rows, len(rows))]
     if ag.get("type") == "codex":
         start = max((i for i, x in enumerate(rows) if x.startswith("• ")), default=None)
         if start is None or any(x.startswith(("›", "■")) for x in rows[start:]):  # you wrote, or stopped it, since
@@ -3358,7 +3371,7 @@ def _final_message(ag, visible):
         return msg
     out: list[str] = []
     for line in reversed(rows):
-        out.insert(0, line.removeprefix("● "))
+        out.insert(0, line)
         if not line.startswith("  "):
             break  # the message's first row
     return out
@@ -3369,22 +3382,25 @@ def _completed_handoff(ws, visible):
     ag, nxt, mr = ws["agent"], ws["next"], ws.get("mr") or {}
     if nxt.get("owner") != "agent" or ag.get("state") != "done" or ag.get("asking") or ag.get("shells") or ag.get("external"):
         return False
+    raw = _final_message(ag, visible)
+    if ag.get("type") == "codex" and len(raw) >= 2 and raw[-1].strip() == "Next: none":
+        # The ADE keeps no transcript for Codex: its last message on screen is the whole reply.
+        text = " ".join(x.strip().removeprefix("• ") for x in raw[:-1] if x.strip())
+        return _full_send_push_question(ws, text)
     reply = (ag.get("said") or "").strip()
     if ag.get("type") == "claude" and nxt.get("step") != "verified":
-        msg = [x.strip().removeprefix("⏺ ") for x in _final_message(ag, visible)]
+        if not raw or not raw[0].startswith(("⏺ ", "● ")):  # a hard wrap can hide a request above the last row
+            return False
+        msg = [x.strip() for x in raw]
+        msg[0] = msg[0][2:].lstrip()
         text = " ".join(msg)
-        completed = COMPLETE_RE.match(text) or re.match(r"(?:Pushed|All (?:tests|checks) passed)\b", text, re.I)
+        completed = COMPLETE_RE.match(text) or re.match(r"(?:(?:I )?pushed|(?:All )?(?:tests|checks) passed)\b", text, re.I)
         # A suggested follow-up can't dismiss a request in the report or the transcript.
-        return bool(completed and SUGGESTION_RE.search("\n".join(msg)) and "/goal Fix the verifier's defects" not in text
-                    and not any(REPLY_ASKS_RE.search(x) or DIRECTIVE_RE.search(x) or HANDOFF_HOLD_RE.search(x) or ade_common.ASK_RE.search(x)
-                                for x in [*msg, text, reply]))
+        report = "\n".join(msg)
+        return bool(completed and SUGGESTION_RE.search(report) and "/goal Fix the verifier's defects" not in text
+                    and not _handoff_request(report) and not _handoff_request(reply))
     shown = ag.get("type") == "codex" or (ag.get("type") == "claude" and len(visible) >= 3 and " · done " in visible[-2])
-    raw = _final_message(ag, visible) if shown else []
-    msg = [x.strip().removeprefix("• ") for x in raw]
-    if ag.get("type") == "codex" and len(msg) >= 2 and msg[-1] == "Next: none":
-        # The ADE keeps no transcript for Codex: its last message on screen is the whole reply.
-        text = " ".join(x for x in msg[:-1] if x)
-        return push_only(text) and _full_send_push_question(ws, text)
+    msg = [x.removeprefix("● ").strip().removeprefix("• ") for x in raw] if shown else []
     v = mr.get("verify") or {}
     marker = rf"Next: /goal Fix the verifier's defects on PR #{re.escape(str(mr.get('iid')))}\b"
     at = next((i for i in range(len(msg) - 1, -1, -1) if msg[i].startswith("Next:")), len(msg))
@@ -3540,7 +3556,7 @@ def screen(ws, terminals):
             (inner[:1] in "❯›>" and not ade_common.OPTION_RE.match(inner) and not ade_common.draft(shown)))
         if (seen["state"] == "waiting_for_user" and seen.get("provider") != "local" and not seen.get("ask") and idle_prompt
                 and (prompt in ("❯", "›") or inner[:1] in "❯›" and ade_common.PLACEHOLDER_RE.match(inner[1:].strip()))
-                and _completed_handoff(ws, visible)):  # an empty box, or Codex's placeholder in it
+                and _completed_handoff(ws, visible)):
             seen["state"] = "finished"
         seen["idle_prompt"] = bool(idle_prompt)
         if agent_type == "codex" and idle_prompt and not seen.get("ask"):
@@ -3972,7 +3988,7 @@ def agent_overlay(ws, terminals):
         state = None  # its verdict is in for this head: a model's "working" alone (no spinner, shells) doesn't hold the next step
     if (ag["state"] in ("waiting", "done") and nxt["owner"] == "agent" and state == "waiting_for_user" and seen.get("reply")
             and not seen.get("ask") and not ag.get("asking") and not ag.get("said")):
-        # Native inventory drops blank lines and can call the same Codex reply waiting or done. Recover it so a
+        # Inventory can call the same Codex reply waiting or done. Recover it so a
         # push question in it is a reply's, and your "Push it" hands the step back like a structured reply's (issue 665)
         ag.update(state="done", said=seen["reply"], last=seen["reply"][-400:])
     if ag["state"] == "waiting" and _waiting_agent(ws, state):

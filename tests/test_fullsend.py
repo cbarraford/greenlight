@@ -4001,6 +4001,8 @@ def test_a_members_lost_step_question_is_not_asked_again(gl_home: Path, tmp_path
 
 
 CODEX_PUSH = ["• Rebased onto main.", "", "  Should I push?", ""]
+CODEX_REPLIES = [CODEX_PUSH, ["• Should I push?", "", "  Worked for 4s • 6:37 PM", ""],
+                 ["• All checks passed. Should I pu", "sh?", "  Next: none", "", "  Worked for 4s • 6:37 PM", ""]]
 CODEX_BOXES = {"empty": ["› "], "placeholder": ["› Ask Codex to do anything", "", "  ? for shortcuts                       100% context left"],
                "footer": ["› ", "", "  ? for shortcuts                       100% context left"]}
 CODEX_RUN = ["  Would you like to run the following command?", "", "  $ git push --force-with-lease", "",
@@ -4047,7 +4049,7 @@ def _tick(r):
 
 @pytest.mark.parametrize("box", list(CODEX_BOXES))
 @pytest.mark.parametrize("park", [False, True])
-@pytest.mark.parametrize("reply", [CODEX_PUSH, ["• Should I push?", "", "  Worked for 4s • 6:37 PM", ""]])
+@pytest.mark.parametrize("reply", CODEX_REPLIES)
 def test_a_native_codex_push_reply_asks_once_and_push_it_launches_once(rewritten, monkeypatch, box, park, reply):
     """Issue 665 (verify of 6838a517): a native Codex pane that ended its turn on "Should I push?" over an empty box (its
     placeholder, its hint row) has no transcript, so the ADE reports waiting or done with nothing said. Its reply is read off the
@@ -4068,6 +4070,7 @@ def test_a_native_codex_push_reply_asks_once_and_push_it_launches_once(rewritten
         _park(r)
     for _ in range(2):
         scan(reply + CODEX_BOXES[box])
+        assert orchestrate.live_worktree(r)["agents"][0]["state"] == "waiting"
         assert r["next"]["owner"] == "me" and r["agent"]["asking"]["kind"] == "reply" and orchestrate._waits_on_push(r)
         _tick(r)
         publish = [d for d in decisions.load() if decisions.is_open(d)]
@@ -4086,11 +4089,12 @@ def test_a_native_codex_push_reply_asks_once_and_push_it_launches_once(rewritten
     assert audit._recorded_push_allowed(r, head, target)
 
 
-@pytest.mark.parametrize("change", ["session", "permission", "working", "reply", "closed", "replaced"])
+@pytest.mark.parametrize("change", ["session", "waiting-session", "permission", "working", "reply", "closed", "replaced"])
 def test_native_publish_rechecks_the_turn_before_launch(rewritten, monkeypatch, change):
     r, _, _ = rewritten
     scan = _native(r, monkeypatch)
-    rows = CODEX_PUSH + CODEX_BOXES["footer" if change == "session" else "empty"]
+    session = change in ("session", "waiting-session")
+    rows = CODEX_PUSH + CODEX_BOXES["footer" if session else "empty"]
     prior = ["• Rebased onto main.", "", *CODEX_BOXES["footer"]] if change == "session" else None
     scan(rows, prior=prior)
     _tick(r)
@@ -4105,7 +4109,7 @@ def test_native_publish_rechecks_the_turn_before_launch(rewritten, monkeypatch, 
     def reread(row):
         reads.append(row)
         if len(reads) == 2:
-            if change == "session":
+            if session:
                 agent["createdAt"] += 5000
             elif change == "closed":
                 live["agents"].clear()
@@ -4124,7 +4128,8 @@ def test_native_publish_rechecks_the_turn_before_launch(rewritten, monkeypatch, 
     assert len(reads) == 2 and not _publishes(r)
 
 
-def test_done_codex_keeps_an_unrelated_question_after_publish_approval(rewritten, monkeypatch):
+@pytest.mark.parametrize("prior", [["• Rebased onto main.", "", *CODEX_BOXES["footer"]], None])
+def test_done_codex_keeps_an_unrelated_question_after_publish_approval(rewritten, monkeypatch, prior):
     r, git, _ = rewritten
     scan = _native(r, monkeypatch)
     rows = ["• Rebased onto main.", "", "  Should I keep the retries?", ""] + CODEX_BOXES["footer"]
@@ -4133,15 +4138,16 @@ def test_done_codex_keeps_an_unrelated_question_after_publish_approval(rewritten
         if approved:
             _reply("Push it")
             assert fullsend.push_approval(r, git("rev-parse", "HEAD"))
-        scan(rows, prior=["• Rebased onto main.", "", *CODEX_BOXES["footer"]])
-        assert orchestrate.live_worktree(r)["agents"][0]["state"] == "done"
+        scan(rows, prior=prior)
+        assert orchestrate.live_worktree(r)["agents"][0]["state"] == ("done" if prior else "waiting")
         assert r["agent"]["asking"]["text"] == "Rebased onto main. Should I keep the retries?"
         _tick(r)
         assert [d["kind"] for d in _open(r["id"])] == ["agent-waiting"] and not _publishes(r)
 
 
 @pytest.mark.parametrize("park", [False, True])
-def test_native_codex_ahead_retains_fast_forward_rules(rewritten, monkeypatch, park):
+@pytest.mark.parametrize("reply", CODEX_REPLIES)
+def test_native_codex_ahead_retains_fast_forward_rules(rewritten, monkeypatch, park, reply):
     r, git, _ = rewritten
     r["mr"]["sha"] = git("rev-parse", "HEAD^")
     head = git("rev-parse", "HEAD")
@@ -4155,10 +4161,10 @@ def test_native_codex_ahead_retains_fast_forward_rules(rewritten, monkeypatch, p
     monkeypatch.setattr(orchestrate, "dispatch", launch)
     if park:
         _park(r)
-    scan()
+    scan(reply + CODEX_BOXES["empty"])
     _tick(r)
     assert not _open(r["id"])
-    scan()
+    scan(reply + CODEX_BOXES["empty"])
     _tick(r)
     if park:
         ask, = [d for d in _asks() if "publish@" in d["key"]]

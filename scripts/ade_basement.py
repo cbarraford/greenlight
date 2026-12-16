@@ -361,6 +361,8 @@ def _osc_status_for(session, osc_states, *, cmd="", detected_agent=None):
 def _osc_or_screen(osc_st, osc_raw, det_s):
     """The OSC 7501 state over the screen's, but an error report (Codex out of quota) asks nothing the screen doesn't
     show: over a finished screen it's done, and the scan reads which it is (rate_limited, logged_out)."""
+    if osc_st == "done" and det_s == "waiting":
+        return "waiting"  # a turn can finish on a question
     return "done" if (osc_raw or {}).get("state") == "error" and det_s == "done" else osc_st or det_s
 
 

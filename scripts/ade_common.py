@@ -759,6 +759,7 @@ TURN_TIME_RE = re.compile(r"(?:Worked|[·✢✳✶✻✽∗*]\w+)for\d+[hms](?:\
                           r"(?:[•·](?:done)?\d{1,2}:\d{2}(?:[AP]M)?(?:·\d+shells?stillrunning)?)?")
 REPLY_QUESTION_RE = re.compile(r"(?:^|[.!?:]\s+)(?:Which|What|Who|When|Where|Why|How|Should|Shall|May|Would|Could|Can|"
                                r"Do|Does|Did|Is|Are|Have|Has|Want me to|(?:Please\s+)?(?:Choose|Select|Specify|Confirm|Provide))\b", re.I)
+GLOB_DECLARATION_RE = re.compile(r"(?:^|[.!]\s+)(?:(?:the )?filename glob is\s+|(?:glob|pattern)\s*[:=]\s*)\S+\?$", re.I)
 
 
 def reply_end(rows, end):
@@ -769,56 +770,42 @@ def reply_end(rows, end):
     return end
 
 
-def _ends_in_question(rows, prompt, passive, physical):
-    end = prompt
-    while end and passive(rows[end - 1]):
+def _ends_in_question(rows, prompt, passive):
+    # Keep the blank row between agy's indented user turn and its indented reply.
+    end = max((i for i, row in enumerate(rows) if row == prompt), default=0)
+    while end and (not rows[end - 1] or passive(rows[end - 1])):
         end -= 1
     end = reply_end(rows, end)
-    if end and rows[end - 1].strip() == "Next: none":
+    while end and rows[end - 1].strip() in ("", "Next: none"):
         end -= 1
-    if not end or not rows[end - 1].endswith("?"):
+    if not end or not rows[end - 1].endswith("?") or rows[end - 1].endswith("-?"):
         return False
     # Harnesses indent a continuation. The terminal itself can split a word at the right edge.
-    # Native bullets and indents also introduce short questions without a question word ("Push now?").
-    # A glob declaration can end in a literal single-character wildcard.
-    literal = re.search(r"\b(?:glob|pattern)(?: is|:| =)\s+\S+\?$", rows[end - 1], re.I)
-    prose = not literal and bool(re.search(r"\w\?$", rows[end - 1]))
     found, width, rest = False, pane_width(rows[:end]), ""
     for i in range(end - 1, -1, -1):
         line = rows[i].strip()
-        if line.startswith(("└", "⎿", "›", "❯", "$ ", "■")):  # wrapped tool output or user input
+        if line.startswith(("└", "⎿", "›", "❯", ">", "$ ", "■")):  # wrapped tool output or user input
             return False
-        if line.startswith(">"):
-            # A wrapped user turn has no blank separator before the question, unlike an agy reply.
-            last = next((j for j in reversed(range(len(physical))) if physical[j] == rows[end - 1]), 0)
-            for row in reversed(physical[:last]):
-                if not row.strip():
-                    return found
-                if row.strip().startswith(">"):
-                    return False
-            return False
-        bullet = line.startswith(("• ", "⏺ ", "● "))
-        if prose and (bullet or (i == end - 1 and rows[i].startswith("  "))):
+        bullet = rows[i].startswith(("• ", "⏺ ", "● "))
+        if bullet:
+            line = line[2:].lstrip()
+        # An indented row can still belong to a tool or user. Trace it back before accepting it.
+        indented = rows[i].startswith("  ")
+        if bullet or indented or REPLY_QUESTION_RE.search(line + rest) or (rest and REPLY_QUESTION_RE.search(f"{line} {rest}")):
             found = True
-        text = line[2:].lstrip() if bullet else line
-        # A hard wrap can cut a word or drop the space between two words.
-        if REPLY_QUESTION_RE.search(text + rest) or (rest and REPLY_QUESTION_RE.search(f"{text} {rest}")):
-            found = True
-        if not i or bullet or not (rows[i].startswith("  ") or wrapped_rest(rows[i - 1], rows[i], width)):
+        rest = f"{line} {rest}".rstrip()
+        if not i or bullet or not rows[i - 1] or not (indented or wrapped_rest(rows[i - 1], rows[i], width)):
             break
-        rest = line
-    return found
+    return found and not GLOB_DECLARATION_RE.search(rest)  # a literal ? can belong to a wrapped pattern
 
 
-def _find_ask(nonblank, prompt, idle, passive, ask, physical):
+def _find_ask(nonblank, passive, ask):
     for i, line in enumerate(nonblank[:-2]):
         if (re.match(r"^\s*(?:Choose|Select|Pick)\b[^:]*:\s*$", line, re.I)
                 and re.match(r"^\s*1\.\s+\S", nonblank[i + 1])
                 and re.match(r"^\s*2\.\s+\S", nonblank[i + 2])
                 and all(passive(x) for x in nonblank[i + 3:])):
             ask = max(ask, i)
-    if idle and _ends_in_question(nonblank, prompt, passive, physical):
-        return prompt  # the final question follows even a "Done." on the same row
     return ask
 
 
@@ -910,7 +897,9 @@ def screen_state(lines, _ask_checked=False):
                                           r"\b(?:failed|denied|unauthorized|quota)\b", x, re.I))
     error_live = lambda i: i >= 0 and (i >= len(nonblank) - 8 or all(diagnostic(x) for x in nonblank[i + 1:] if not passive(x)))
     typed = draft(ls)
-    ask = _find_ask(nonblank, prompt, idle and not typed, passive, at(ASK_RE), ls)
+    ask = _find_ask(nonblank, passive, at(ASK_RE))
+    if idle and not typed and _ends_in_question(ls, nonblank[prompt], passive):
+        ask = prompt  # the final question follows even a "Done." on the same row
     answered = at(ANSWERED_RE)
     typed_at = max((i for i, x in enumerate(nonblank) if typed and
                     (x.strip()[:1] in "❯›>" or (BOX_RE.search(x.strip()) and BOX_RE.sub("", x.strip()).strip().startswith(">")))), default=-1)
