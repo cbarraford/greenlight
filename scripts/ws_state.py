@@ -58,6 +58,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
+import fullsend  # noqa: E402
 
 STATE = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
 DIR = STATE / "state"
@@ -815,14 +816,164 @@ def _clear_steward_state(c, *, reset_activity=False):
         c["activity"] = []
 
 
+def _flow_state(row, state):
+    if row.get("_flow_launch"):
+        return "working"
+    if state not in ("done", "parked", "human", "approval") and (row.get("agent") or {}).get("state") == "working":
+        return "working"
+    if state == "ci":
+        state = (row.get("mr") or {}).get("ci_phase") or "ci"
+    return state if state in diag.FLOW_STATES else "other"
+
+
+def _flow_edge(flow, row, state, now):
+    """A harness can date the change of working spell between two scans, including a pause for input."""
+    agent = row.get("agent") or {}
+    since = agent.get("state_since")
+    if (not row.get("_flow_launch") and "working" in (state, flow["state"])
+            and (agent.get("state") == "working") == (state == "working")
+            and isinstance(since, int) and flow["at"] <= since // 1000 <= now):
+        return since // 1000
+    return None
+
+
+def _publication_time(row, prior):
+    """The first push is keyed by its own SHA, subsequent pushes by the previous remote tip."""
+    import audit  # noqa: PLC0415
+    mr = row["mr"]
+    if row.get("path") and row.get("project") and row.get("branch"):
+        with contextlib.suppress(OSError):
+            receipt = audit.cached(row["path"], prior or mr["sha"], action="push") or {}
+            if (receipt.get("new_sha") == mr["sha"] and receipt.get("iid") in (None, mr.get("iid"))
+                    and receipt.get("source") == row["branch"] and receipt.get("target") == mr.get("target_branch")
+                    and receipt.get("project") == row["project"] and receipt.get("forge") == row.get("forge")):
+                return receipt.get("ts")
+    return None
+
+
+def _flow_publication(card, flow, row, now):
+    """Only an audited receipt or an observed head change dates a publication. Unpublished work can span several waits."""
+    mr = row.get("mr") or {}
+    sha = mr.get("sha")
+    changed = sha and flow.get("sha") and sha != flow["sha"]
+    receipt = _publication_time(row, flow.get("sha")) if sha and sha != flow.get("sha") else None
+    lower = flow["at"] if changed else 1
+    published = int(receipt) if isinstance(receipt, int | float) and lower <= receipt <= now else None
+    if sha:
+        flow["sha"] = sha
+        if changed:
+            flow["published"] = now
+            append_activity(card, "Published a new head", kind="published", sha=sha, target=mr.get("target_branch"))
+        if published:
+            flow["published"] = published
+    local = row.get("_unpublished")
+    cutoff = published if published and published >= flow.get("unpublished_since", now) else None
+    until = cutoff or now
+    elapsed = max(0, until - max(flow["at"], flow.get("unpublished_since", now)))
+    flow["unpublished_secs"] += elapsed
+    if local is False or cutoff or changed:
+        flow.pop("unpublished_since", None)
+    if local is True:
+        flow.setdefault("unpublished_since", now)
+    return elapsed
+
+
+def _verify_reason(mr):
+    v = mr.get("verify") or {}
+    if not v:
+        return "initial"
+    if v.get("pins_changed"):
+        return "new_scenarios"
+    if v.get("verdict") in ("fail", "uncertain") and v.get("stale"):
+        return "after_fix"
+    return "new_head" if v.get("stale") else "same_head"
+
+
+def _flow_attempts(card, row, flow):
+    """Carry earlier turns across goal changes, but charge each live attempt once, including quota refunds."""
+    import conflict_radar  # noqa: PLC0415
+    recovery = card.get("conflict_recovery") or {}
+    if recovery and recovery.get("key") == conflict_radar.assignment(row, flow["generation"]):
+        last = flow.get("recovery") or {}
+        if last.get("key") != recovery["key"]:
+            last = {}
+        for key in ("attempts", "repeats"):
+            flow[key] += recovery[key] - last.get(key, 0)
+        flow["recovery"] = {k: recovery[k] for k in ("key", "attempts", "repeats")}
+
+
+def record_flow(card, row, state, now):
+    """Under the card lock, charge each second to one observed Full send state. Rescans never replay the prior interval."""
+    generation = row.get("_fs_generation")
+    mr = row.get("mr") or {}
+    iid = mr.get("iid")
+    state = _flow_state(row, state)
+    flow = card.get("flow") or {}
+    if not generation:
+        return False
+    if generation != flow.get("generation") or (iid and flow.get("iid") not in (iid, None)):
+        if flow.get("generation") and flow.get("state") not in (None, "done"):
+            record_flow(card, {"_fs_generation": flow["generation"], "_unpublished": False}, "done", max(now, flow["at"]))
+        flow = {"generation": generation, "start": now, "at": now, "state": state, "seconds": {}, "unpublished_secs": 0,
+                "attempts": 0, "repeats": 0, "rounds": {}, "windows": [[now, state]]}
+    elif now < flow["at"] or flow["state"] == "done":
+        return False
+    before = flow.copy()
+    flow["iid"] = iid or flow.get("iid")
+    old, at = flow["state"], flow["at"]
+    since = _flow_edge(flow, row, state, now)
+    edge = now if since is None else since
+    if old == state == "working" and since is not None and at < since:
+        # A new spell started between samples. The end of the old spell is unknown.
+        old = "other"
+        if flow["windows"][-1][0] == at:
+            flow["windows"].pop()
+        flow["windows"].append([at, old])
+    if state != old:
+        flow["windows"] = [*flow["windows"], [edge, state]][-CAPS["activity"]:]
+    for owner, elapsed in ((old, edge - at), (state, now - edge)):
+        if elapsed:
+            flow["seconds"][owner] = flow["seconds"].get(owner, 0) + elapsed
+    local_secs = _flow_publication(card, flow, row, now)
+    reason = None
+    if row.get("_flow_launch"):
+        flow["work_base"] = flow["seconds"].get("working", 0)
+        if row["_flow_launch"] == "verify":
+            reason = _verify_reason(mr)
+            flow["rounds"][reason] = flow["rounds"].get(reason, 0) + 1
+    _flow_attempts(card, row, flow)
+    flow.update(at=now, state=state)
+    if before == flow and not reason:
+        return False
+    card["flow"] = flow
+    diag.event("flow", ts=now, ws_h=diag.h(card["ws"]), state=old, to=state, secs=now - at, tail_secs=now - edge,
+               recovery_h=diag.h((flow.get("recovery") or {}).get("key")), local="unpublished_since" in flow,
+               live=state != "done" and (state != "working" or (row.get("agent") or {}).get("state") == "working"),
+               unpublished_secs=local_secs, publication_age=now - flow["published"] if "published" in flow else None,
+               attempts=flow["attempts"] - before.get("attempts", 0), repeats=flow["repeats"] - before.get("repeats", 0),
+               reason=reason)
+    return True
+
+
 def _note_agent_done(c, row, sha, target):
-    """The Full send log's 'an agent finished' line: which agent and model, and how long since it was dispatched."""
+    """Charge only work since this turn's launch or the previous completion, including the last unrecorded interval."""
     d = next((x for x in c.get("dispatches") or [] if not x.get("pending")), None) or {}
-    started = d.get("ts")
+    last = next((e.get("ts", 0) for e in c.get("activity") or [] if e.get("kind") == "agent_done"), 0)
+    if not isinstance(d.get("ts"), int | float) or d["ts"] <= last:
+        d = {}
+    now = int(time.time())
+    secs = now - d["ts"] if d else None
+    flow = c.get("flow") or {}
+    if flow and flow["generation"] == (row.get("_fs_generation") or fullsend.generation(row)):
+        total = flow["seconds"].get("working", 0)
+        if flow["state"] == "working":
+            total += max(0, (_flow_edge(flow, row, "other", now) or now) - flow["at"])
+        secs = total - flow.get("work_base", 0)
+        flow["work_base"] = total
     agent = d.get("agent") or (row.get("agent") or {}).get("type") or "agent"
     append_activity(c, f"{agent} finished {d.get('step') or 'its turn'}", kind="agent_done", step=d.get("step") or "",
                     sha=sha, target=target or "", agent=agent, model=d.get("model"), effort=d.get("effort"),
-                    secs=int(time.time()) - started if isinstance(started, int | float) else None)
+                    secs=secs)
 
 
 def _observe_steward(c, row, old_mr, new_mr, sha, target):
@@ -846,6 +997,10 @@ def _observe_steward(c, row, old_mr, new_mr, sha, target):
     if target and not c.get("steward_target"):
         c["steward_target"] = target
     ag_state = (row.get("agent") or {}).get("state") or "none"
+    if ag_state in ("working", "waiting") or (c.get("flow") or {}).get("state") == "working" or c.get("steward_last_agent_state") == "working":
+        if gen := fullsend.generation(row):
+            state = {"working": "working", "waiting": "human"}.get(ag_state, "other")
+            record_flow(c, {**row, "_fs_generation": gen}, state, int(time.time()))
     if ag_state in ("working", "waiting"):
         if ag_state == "working":
             c["steward_last_agent_state"] = "working"

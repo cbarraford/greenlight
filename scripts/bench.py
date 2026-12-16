@@ -16,6 +16,7 @@ and returns, all hashed or enum-like, every rate and average beside its sample c
     scorecard   per (harness, model): dispatches, retries, first-pass audit rate, verify grade, rounds to merge, tokens
     steps       per (harness, step, repo_h): dispatches, retries, audits, verify grades
     dwell       per step: p50 / p95 seconds a workspace sat there before moving on, and how many questions it raised
+    full_send   observed seconds per state, publication age, conflict attempts and verification reasons
     hotspots    where the same step was dispatched again on the same workspace, most retries first
     repeats     per ping kind: deduped repeats and post-answer re-asks (decisions.jsonl)
     outcomes    per decision kind and per harness: the +24 h outcome rate (advanced + merged over known outcomes)
@@ -33,6 +34,7 @@ import math
 import os
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -466,10 +468,60 @@ def outcomes(after, ds):
     return {"by_kind": done(by_kind), "by_harness": done(by_harness)}
 
 
+def _flow_spans(events, after, now):
+    """Carry an open wait across the left edge and project it once, even if no tick ran in the window."""
+    latest = {}
+    for e in events:
+        if e.get("kind") != "flow" or e["ts"] > now:
+            continue
+        if ws := _tok(e.get("ws_h")):
+            latest[ws] = e
+        if e["ts"] >= after:
+            yield e
+    for ws, e in latest.items():
+        if e.get("to") == "done" or not e.get("live"):
+            continue
+        elapsed = now - e["ts"]
+        age = _num(e.get("publication_age"))
+        yield {"ts": now, "ws_h": ws, "state": e.get("to"), "secs": elapsed,
+               "unpublished_secs": elapsed if e.get("local") else 0, "publication_age": None if age is None else age + elapsed}
+
+
+def full_send(events, after, now):
+    """Split the first observed interval at the window boundary. A job can remain unpublished while it waits."""
+    seconds: dict[str, float] = {}
+    rounds: dict[str, int] = {}
+    ages = {}
+    attempts: Counter = Counter()
+    repeats: Counter = Counter()
+    unpublished = 0
+    for e in _flow_spans(events, after, now):
+        elapsed = max(0, _num(e.get("secs")) or 0)
+        span = max(0, min(elapsed, e["ts"] - after))
+        tail = min(span, max(0, _num(e.get("tail_secs")) or 0))
+        for owner, secs in ((e.get("state"), span - tail), (e.get("to"), tail)):
+            if secs and _tok(owner) in diag.FLOW_STATES:
+                seconds[owner] = seconds.get(owner, 0) + secs
+        unpublished += max(0, (_num(e.get("unpublished_secs")) or 0) - (elapsed - span))
+        # A refund may belong to a launch before the reporting window.
+        key = (_tok(e.get("ws_h")), _tok(e.get("recovery_h")))
+        attempts[key] += _num(e.get("attempts")) or 0
+        repeats[key] += _num(e.get("repeats")) or 0
+        if reason := _tok(e.get("reason")):
+            rounds[reason] = rounds.get(reason, 0) + 1
+        if ws := _tok(e.get("ws_h")):
+            ages[ws] = _num(e.get("publication_age"))
+    return {"workspaces": len(ages), "elapsed_secs": sum(seconds.values()), "seconds": seconds, "unpublished_secs": unpublished,
+            "decision_secs": seconds.get("human", 0) + seconds.get("approval", 0),
+            "attempts": sum((+attempts).values()), "repeats": sum((+repeats).values()),
+            "rounds": rounds, "publication_age_secs": _spread([age for age in ages.values() if age is not None])}
+
+
 def compute(after, now=None):
     """The whole bench payload since `after` (epoch seconds). Hashed and enum-like only, like the trail it reads."""
     now = time.time() if now is None else now
-    events = [e for e in diag.read(after) if _num(e.get("ts")) is not None]
+    trail = [e for e in diag.read(after, include_flow=True) if _num(e.get("ts")) is not None]
+    events = [e for e in trail if e["ts"] >= after]
     runs, decisions = automation_runs(after), decision_records(after)
     ds = dispatches(events)
     sp = spend(events, runs)
@@ -479,6 +531,7 @@ def compute(after, now=None):
             "spend": sp, "scorecard": cards, "steps": steps, "dwell": dwell(events, decisions), "hotspots": hotspots(ds),
             "repeats": repeats(decisions),
             "outcomes": outcomes(after, ds),
+            "full_send": full_send(trail, after, now),
             "notes": {"cost": "cost_cents is the harness's own figure, reported by Claude only; other harnesses show tokens, never a price",
                       "n": "every rate and average sits beside its sample count; read a small n as a hint, not a result"}}
 

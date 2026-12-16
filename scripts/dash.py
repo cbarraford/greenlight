@@ -994,7 +994,7 @@ def _dashboard_puck(r, w, frame, hosts, members, card):
     state, why = state_of(r, blk)
     stages = _display_stages(r, frame.checklists)
     prog, steps, idx = progress(r, stages)
-    membership = _full_send_fields(r, members)
+    membership = _full_send_fields(r, members, card)
     if membership["full_send"]:
         membership["full_send_status"] = _full_send_status(r, card, r["agent"])
     step_meta = {s["key"]: {k: s[k] for k in ("req", "done", "run", "owner", "phase") if s.get(k)}
@@ -4339,10 +4339,15 @@ def _max_concurrent_agents():
     return cap if isinstance(cap, int) and not isinstance(cap, bool) and cap >= 0 else None
 
 
-def _full_send_fields(r, members=None):
-    """A puck's full-send flag and since-when (scripts/fullsend.py), for the Full send tab."""
+def _full_send_fields(r, members=None, card=None):
+    """Show the clock only for the handoff and PR it measured."""
     m = fullsend.member(r.get("path"), r.get("card"), r.get("id"), fullsend._branch(r), snapshot=members)
-    return {"full_send": bool(m), "full_send_since": (m or {}).get("since")}
+    fields = {"full_send": bool(m), "full_send_since": (m or {}).get("since")}
+    flow = (card or {}).get("flow") or {}
+    if m and flow.get("generation") == fullsend.generation(r, snapshot=members) and flow.get("iid") == (r.get("mr") or {}).get("iid"):
+        fields["full_send_flow"] = {k: flow[k] for k in ("start", "at", "state", "seconds", "windows", "rounds", "attempts", "repeats",
+                                                        "published", "unpublished_secs", "unpublished_since") if k in flow}
+    return fields
 
 
 def fullsend_op(op, arg):

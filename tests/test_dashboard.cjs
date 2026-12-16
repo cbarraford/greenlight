@@ -1387,6 +1387,21 @@ const fsSnap = (over = {}) => {  // plan-a needs you, plan-b works, plan-c is Ch
   s.pucks.push({...puck("plan-c", "Gamma", "working"), full_send: true, full_send_since: Math.floor(Date.now() / 1000) - 7200});
   return Object.assign(s, over);
 };
+test("full send: count the first finish when a stale dispatch finishes twice (#651)", async page => {
+  const start = Math.floor(Date.now() / 1000) - 12000, s = fsSnap(), p = s.pucks[2];
+  p.agent.state = "done";
+  p.full_send_since = start;
+  p.activity = [
+    {kind: "agent_done", ts: start + 11869, secs: 11869, summary: "Later update"},
+    {kind: "agent_done", ts: start + 9110, secs: 9110, summary: "Finished"},
+    {kind: "dispatch", ts: start, summary: "Dispatched agent"},
+  ];
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  await page.click(".fsrow[data-fs='plan-c']");
+  assert.match(await page.textContent("#fs-sum"), /^agents working 2h 32m · 1 run ·/);
+  assert.deepEqual(page._errs, []);
+});
+
 test("full send: recovery status is visible in the row and log as plain text", async page => {
   const s = fsSnap(), p = s.pucks.at(-1);
   p.full_send_status = "Rebase interrupted · 2 unresolved files · <img src=x>";
@@ -2039,6 +2054,116 @@ test("full send: step times and their baseline exclude holds without double coun
     return [median, fsOff(acts, sp, {no_conflicts: 600}).length, fsUsual(Array(5).fill({activity}), now).no_conflicts, fsUsual(even, now).no_conflicts];
   });
   assert.deepEqual(timing, [240, 0, 600, 150]);
+});
+test("full send: a locally resolved PR leaves the conflict group before its forge head changes", async page => {
+  const now = Math.floor(Date.now() / 1000), s = fsSnap(), p = s.pucks[2];
+  Object.assign(p, {step: "no_conflicts", steps: ["mr_open", "no_conflicts", "verified"], step_index: 1, owner: "agent"});
+  p.agent.state = "done";
+  p.full_send_flow = {start: now, at: now, state: "conflicts", windows: [[now, "conflicts"]]};
+  p.full_send_status = "Merge conflicts · Resolve against the target branch";
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  const group = () => page.locator(".fssec:has(#fs-plan-c)").getAttribute("aria-label");
+  assert.equal(await group(), "Conflicts");
+  for (const [state, label, status] of [["publish", "Awaiting publication", "Resolved locally · Awaiting audited push"],
+    ["audit", "Audit", "Publication blocked by NoScopeCreep · Repair the local commit"],
+    ["sibling", "Sibling hold", "Waiting on sibling · Resume after verification"]]) {
+    p.full_send_flow.state = state;
+    p.full_send_status = status;
+    await page.evaluate(s => mc.update(s), s);
+    assert.equal(await group(), label);
+    assert.equal(await page.getAttribute("#fs-plan-c .fsgl svg", "data-icon"), "waiting");
+    assert.match(await page.textContent("#fs-plan-c .fslc small"), new RegExp(label));
+    assert.equal(await page.textContent("#fs-plan-c .fsnow"), status);
+  }
+  p.state = "raised";
+  p.full_send_flow.state = "approval";
+  p.full_send_status = "Decision required · Approve the local commit";
+  await page.evaluate(s => mc.update(s), s);
+  assert.equal(await group(), "Needs you");
+  assert.match(await page.textContent("#fs-plan-c .fsact"), /Answer/);
+  await resizeTo(page, 1280, 900);
+  const heading = page.locator(".fssec:has(#fs-plan-c) .fscols b").filter({hasText: "Conflicts"});
+  assert.ok(await heading.evaluate(el => el.clientWidth > 0 && el.scrollWidth <= el.clientWidth));
+  await page.click("#fs-plan-c");
+  assert.equal(await page.getAttribute(".fsask svg", "data-icon"), "needs-fill");
+  assert.equal(await page.getAttribute("#fs-plan-c .fsgl svg", "data-icon"), "needs-fill");
+  assert.deepEqual(page._errs, []);
+});
+test("full send: distinguish CI queue, running and scan failure even on a narrow high-contrast board", async page => {
+  const now = Math.floor(Date.now() / 1000), s = fsSnap({ts: now, scanned: now - 77}), p = s.pucks[2];
+  Object.assign(p, {step: "ci_green", owner: "ci", full_send_status: "Waiting on CI · Test suite"});
+  p.agent.state = "done";
+  p.full_send_flow = {start: now - 600, at: now, state: "ci_queued", windows: [[now - 600, "ci_queued"]]};
+  await resizeTo(page, 480, 900);
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  const held = page.locator(".fsfl[data-fs=plan-c] .fsbar.q").first();
+  assert.equal(await held.evaluate(el => getComputedStyle(el).borderBottomStyle), "dashed");
+  await page.emulateMedia({contrast: "more"});
+  const row = page.locator("#fs-plan-c");
+  await row.focus();
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("ArrowDown");
+  await row.focus();
+  assert.equal(await row.evaluate(el => getComputedStyle(el).outlineWidth), "3px");
+  assert.equal(await row.locator(".fsgl svg").getAttribute("data-icon"), "queued");
+  assert.match(await row.locator(".fslc small").textContent(), /CI queued/);
+  assert.equal(await held.evaluate(el => getComputedStyle(el).borderBottomStyle), "none");
+  assert.equal(await held.evaluate(el => getComputedStyle(el).outlineStyle), "dashed");
+  await row.click();
+  assert.equal(await page.getAttribute(".fsask svg", "data-icon"), "info");
+  assert.ok(await page.locator(".fsask.info").isVisible());
+  p.full_send_flow.state = "ci_running";
+  s.scan_error = {msg: "Scan unavailable", fix: "Reconnect and try again", ts: now};
+  await page.evaluate(s => mc.update(s), s);
+  assert.equal(await row.locator(".fsgl svg").getAttribute("data-icon"), "working");
+  assert.match(await row.locator(".fslc small").textContent(), /CI running/);
+  assert.ok(await page.isVisible("#foot [data-icon=crashed-fill]"));
+  assert.equal(await page.locator("#foot .live").count(), 0);
+  const retry = page.locator("#foot button[aria-label='Retry scan']");
+  assert.equal(await retry.textContent(), "Retry");
+  await retry.click();
+  assert.equal((await posts(page, "rescan")).length, 1);
+  assert.deepEqual(page._errs, []);
+});
+test("full send: charge overlapping legacy turns once and show the observed split on a current handoff", async page => {
+  const now = Math.floor(Date.now() / 1000), s = fsSnap(), p = s.pucks[2];
+  p.agent.run_since = (now - 2400) * 1000;
+  p.agent.since = (now - 300) * 1000;
+  p.activity = [
+    {kind: "agent_done", ts: now - 60, secs: 1740, summary: "Repeated finish"},
+    {kind: "agent_done", ts: now - 600, secs: 1200, summary: "Second finish"},
+    {kind: "agent_done", ts: now - 1200, secs: 1200, summary: "First finish"},
+    {kind: "dispatch", ts: now - 2400, summary: "Dispatched agent"},
+  ];
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  assert.match(await page.textContent(".fsfl[data-fs='plan-c'] .fsfnow"), / · 5m$/, "a resume starts a new working spell");
+  await page.click(".fsrow[data-fs='plan-c']");
+  assert.match(await page.textContent("#fs-sum"), /^agents working 30m ·/);
+  assert.equal(await page.locator("#fs-flow").count(), 0);
+  p.full_send_flow = {start: now - 3600, at: now - 60, state: "working", published: now - 135947,
+    unpublished_since: now - 1500, unpublished_secs: 1440, attempts: 3, repeats: 2,
+    seconds: {working: 540, sibling: 1800, approval: 120, human: 180, ci_queued: 300, ci_running: 600},
+    windows: [[now - 3600, "sibling"], [now - 1800, "working"], [now - 1500, "approval"], [now - 1380, "ci_queued"],
+      [now - 1080, "ci_running"], [now - 480, "human"], [now - 300, "working"]],
+    rounds: {initial: 1, after_fix: 1}};
+  await page.evaluate(s => mc.update(s), s);
+  await page.click("#fsw-all");
+  assert.match(await page.textContent("#fs-sum"), /^agents working 10m ·/);
+  assert.deepEqual(await page.locator(".fsl[data-lane=agents] .fsbar").allTextContents(), ["Working · 5m", "Working · 5m"]);
+  assert.deepEqual(await page.locator(".fsl[data-lane=chief] .fsbar").allTextContents(), ["Sibling hold · 30m"]);
+  assert.deepEqual(await page.locator(".fsl[data-lane=ci] .fsbar").allTextContents(), ["CI queued · 5m", "CI running · 10m"]);
+  assert.deepEqual(await page.locator(".fsl[data-lane=you] .fsbar").allTextContents(), ["Approval · 2m", "Decision · 3m"]);
+  const metrics = await page.locator("#fs-flow span").allTextContents();
+  for (const expected of ["Published 37h 46m ago", "Unpublished 25m", "3 conflict attempts · 2 repeats", "Decisions 5m",
+    "Sibling hold 30m", "CI queued 5m", "CI running 10m", "2 verification rounds · 1 initial, 1 after fix"]) {
+    assert(metrics.includes(expected), JSON.stringify(metrics));
+  }
+  await resizeTo(page, 480, 900);
+  assert(await page.$eval("#fs-flow", el => el.scrollWidth <= el.clientWidth), "the timing details should wrap");
+  await page.click("#fs-close");
+  assert.equal(await page.locator(".fsfl[data-fs=plan-c] .fsbar[title^='Sibling hold']").count(), 1);
+  assert.equal(await page.locator(".fsfl[data-fs=plan-c] .fsbar[title^='Working']").count(), 2);
+  assert.deepEqual(page._errs, []);
 });
 // A synthetic replay of a full-send log with five things off (issue 606): back to Conflicts twice, a slow CI run, the wrong agent twice, a flapping test Mac wait
 function swimLog(now){

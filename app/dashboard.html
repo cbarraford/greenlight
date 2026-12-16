@@ -531,6 +531,7 @@ main.fsmode{overflow:hidden}
 .fsrow{display:grid;grid-template-columns:16px minmax(96px,180px) minmax(0,1fr) 112px 32px 128px;gap:var(--sp-4);align-items:center;padding:var(--sp-2);border-radius:var(--ds-radius-sm)}  /* a flat row (§10.8), never a card */
 .fsrow:hover{background:var(--ds-element-rest)} .fsrow.sel{background:var(--ds-element-active)}
 .fsrow:focus-visible{outline:2px solid var(--ds-accent-ring);outline-offset:-2px;box-shadow:none}
+@media (prefers-contrast: more){.fsrow:focus-visible{outline-width:3px;outline-offset:-3px}}
 .fsgl{display:flex;color:var(--ds-fg-muted)} .fsgl.s-needs{color:var(--ds-status-needs-solid)} .fsgl.s-crashed{color:var(--ds-status-crashed-solid)}
 .fsgl.s-working{color:var(--ds-status-working-fg)} .fsgl.s-your-move{color:var(--ds-status-your-move-fg)}
 .fsws{display:flex;flex-direction:column;gap:2px;min-width:0}
@@ -556,7 +557,7 @@ main.fsmode{overflow:hidden}
 @container (max-width:480px){.fsrow{grid-template-columns:16px minmax(0,1fr) 72px 128px} .fsage{display:none}}
 .fscols,.fsghn{display:none}  /* narrow: a group's name alone, each row keeps its bar */
 @container (min-width:880px){  /* wide: the stage matrix. Each lifecycle's steps are columns; a row's bar becomes a rail with a dot per step */
-  .fsrow,.fsgh{grid-template-columns:16px minmax(128px,220px) minmax(min(calc(var(--fsn) * 32px),340px),calc(var(--fsn) * 48px)) minmax(120px,1fr) 32px 128px}
+  .fsrow,.fsgh{grid-template-columns:16px minmax(128px,220px) minmax(min(calc(var(--fsn) * 32px),340px),calc(var(--fsn) * 56px)) minmax(120px,1fr) 32px 128px}
   .fsgh{display:grid;gap:var(--sp-4);align-items:end;padding:0 var(--sp-2) var(--sp-1);position:sticky;top:0;z-index:1;background:var(--ds-bg-canvas)}
   .fssec .fsgh h3{grid-column:1 / 3;display:flex;margin:0;min-width:0}
   .fstw{scroll-padding-top:calc(var(--ds-space-32) + var(--ds-space-4))}  /* 36: the tallest group head (34) and the gap. A row focused from below stops under its sticky head, not beneath it, and at .fstw's 94 the tallest row (58) still fits whole under that */
@@ -603,15 +604,18 @@ body.fsrsz,body.fsrsz *{cursor:row-resize;-webkit-user-select:none;user-select:n
 .fsask{display:flex;gap:var(--sp-2);padding:var(--sp-3);border-radius:var(--ds-radius-md);background:var(--ds-status-needs-bg);font:var(--ds-type-body-copy);color:var(--ds-fg-default);overflow-wrap:anywhere}  /* a banner (§10.21) */
 .fsans{flex-shrink:0}  /* its agent's question, answered here: it scrolls with the log under it */
 .fsask .ic{flex-shrink:0;margin-top:2px;color:var(--ds-status-needs-fg)}
+.fsask.info{background:var(--ds-element-rest)} .fsask.info .ic{color:var(--ds-fg-muted)}
+.fsask.your-move{background:var(--ds-status-your-move-bg)} .fsask.your-move .ic{color:var(--ds-status-your-move-fg)}
+.fsask.crashed{background:var(--ds-status-crashed-bg)} .fsask.crashed .ic{color:var(--ds-status-crashed-fg)}
 .fsstat{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-3) var(--sp-5)}  /* the list's filter, over the log it narrows */
 .fskept{margin:calc(-1 * var(--sp-2)) 0 0;font:var(--ds-type-caption);color:var(--ds-fg-muted)}
 /* swimlanes (issue 606): the whole run as a strip, the window as lanes on one clock, then a card for each thing that's off. Off is the needs colours in one place: .fsx */
 .fslog{--off-bg:var(--ds-status-needs-bg);--off-fg:var(--ds-status-needs-fg)}
 .fswh{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 var(--sp-2);font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums} .fswh b{font:var(--ds-type-strong);color:var(--ds-fg-default)} .fswh .r{margin-left:auto;white-space:nowrap}
 .fsstrip{position:relative;height:24px;margin-top:var(--sp-1);border-radius:var(--ds-radius-xs);background:var(--ds-element-rest);overflow:hidden}
-.fsstrip .on{position:absolute;top:0;bottom:0;min-width:1px;background:var(--ds-element-active)}
+.fsstrip .on{position:absolute;top:0;bottom:0;min-width:1px;background:var(--ds-fg-muted)}
 .fsstrip .tk{position:absolute;top:0;bottom:0;width:2px;background:var(--off-fg)}
-.fsstrip .br{position:absolute;top:0;bottom:0;min-width:2px;border:1px solid var(--ds-fg-muted);border-radius:var(--ds-radius-xs);box-sizing:border-box}
+.fsstrip .br{position:absolute;top:0;bottom:0;min-width:2px;border:1px solid var(--ds-fg-default);border-radius:var(--ds-radius-xs);box-sizing:border-box}
 .fsstripc{display:flex;justify-content:space-between;margin-top:2px;font:var(--ds-type-caption);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
 .fslanes{display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-3) var(--sp-4);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface);border:1px solid var(--ds-border-subtle)}
 .fslh{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2) var(--sp-3)} .fslh h4{margin:0;font:var(--ds-type-strong);color:var(--ds-fg-default);font-variant-numeric:tabular-nums}
@@ -624,13 +628,19 @@ body.fsrsz,body.fsrsz *{cursor:row-resize;-webkit-user-select:none;user-select:n
 .fsax{position:absolute;top:0;transform:translateX(-50%);font:var(--ds-type-caption);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
 .fsbar{position:absolute;top:8px;height:16px;min-width:2px;box-sizing:border-box;padding:0 var(--sp-1);border-radius:var(--ds-radius-xs);background:var(--ds-element-active);font:var(--ds-type-caption);line-height:16px;color:var(--ds-fg-default);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .fsbar.q{background:var(--ds-element-rest);color:var(--ds-fg-muted)}  /* held, fixing, or a wait */
+.fsbar.q:not(.off),.fsleg i.q{border-bottom:1px dashed var(--ds-fg-muted)}
+@media (prefers-contrast: more){
+  .fsbar:not(.off,.open,.cut),.fsleg i:not(.off,.nw){outline:1px solid var(--ds-fg-muted);outline-offset:-1px}
+  .fsbar.q:not(.off,.open,.cut),.fsleg i.q{border-bottom:0;outline-style:dashed}
+}
 .fsbar.thin{top:13px;height:6px;padding:0}
 .fsbar.open{background:none;border:1px dashed var(--ds-fg-faint);color:var(--ds-fg-muted)}  /* an agent run with no finish logged */
 .fsbar.cut{background:none;border:1px dashed var(--ds-border-default);border-right:0;border-top-right-radius:0;border-bottom-right-radius:0}  /* history cut short at the kept-move cap */
 .fsbar.off{background:var(--off-bg);color:var(--off-fg)}
 .fsbar.pins{display:flex;align-items:center;gap:var(--sp-1);min-width:0;padding:0;overflow:visible;z-index:1} .fsbar.pins.end{justify-content:flex-end} .fsbar.pins.end::after{content:"";flex:none;width:var(--sp-1)}
 .fsbar.pins .fslabel{flex:1;min-width:0;container-type:inline-size;overflow:hidden;text-overflow:ellipsis}
-@container (max-width:48px){.fslabel>.fsname{display:none}}
+.fsbar:not(.pins){container-type:inline-size}
+@container (max-width:48px){.fslabel>.fsname,.fsbar>.fsname{display:none}}
 .fsfleet .fsbar.pins .fspin{margin:0;box-shadow:0 0 0 1px var(--ds-bg-surface);width:var(--sp-4);height:var(--sp-4)}
 .fsmk{position:absolute;top:8px;transform:translateX(-8px);display:flex;color:var(--ds-fg-muted)} .fsmk.needs{color:var(--ds-status-needs-solid)}
 .fsnowl{position:absolute;top:0;bottom:0;width:1px;background:var(--ds-fg-default)}
@@ -641,7 +651,7 @@ body.fsrsz,body.fsrsz *{cursor:row-resize;-webkit-user-select:none;user-select:n
 .fsoff.fsfc{cursor:pointer} .fsoff.fsfc:hover{background:var(--ds-element-hover)}
 .fsoff>div{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px} .fsoff b{font:var(--ds-type-strong);color:var(--ds-fg-default)} .fsoff span{font:var(--ds-type-label);color:var(--ds-fg-muted);overflow-wrap:anywhere}
 .fsoff>.btn{flex-shrink:0}
-.fsleg{display:flex;flex-wrap:wrap;gap:var(--sp-1) var(--sp-4);font:var(--ds-type-caption);color:var(--ds-fg-muted)} .fsleg i{display:inline-block;width:12px;height:8px;margin-right:var(--sp-1);box-sizing:border-box;border-radius:var(--ds-radius-xs);background:var(--ds-element-active)}
+.fsleg{display:flex;flex-wrap:wrap;gap:var(--sp-1) var(--sp-4);font:var(--ds-type-caption);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums} .fsleg i{display:inline-block;width:12px;height:8px;margin-right:var(--sp-1);box-sizing:border-box;border-radius:var(--ds-radius-xs);background:var(--ds-element-active)}
 .fsleg i.q{background:var(--ds-element-rest)} .fsleg i.off{background:var(--off-bg);border:1px solid var(--off-fg)} .fsleg i.nw{width:1px;background:var(--ds-fg-default)}
 .fsnoff{margin:0;font:var(--ds-type-caption);color:var(--ds-fg-muted)}
 /* fleet lanes (issue 616): no workspace picked, one row per workspace on one clock */
@@ -777,7 +787,7 @@ body.hasdock:not(.nohex) .empty{right:var(--dock-w)}
 @keyframes spin{to{transform:rotate(360deg)}}
 svg[data-icon="working"]{animation:spin .9s linear infinite}
 body.gl-hidden *,body.paused *{animation-play-state:paused !important}
-.rescan{margin-left:calc(-1 * var(--sp-2));border:0;background:none;color:inherit;font:inherit;padding:0 var(--sp-1);border-radius:var(--r-0);opacity:.8}
+.rescan{display:inline-flex;align-items:center;gap:var(--sp-1);margin-left:calc(-1 * var(--sp-2));border:0;background:none;color:inherit;font:inherit;padding:0 var(--sp-1);border-radius:var(--r-0);opacity:.8}
 .rescan:hover{opacity:1;background:var(--fill)}.rescan.on{animation:spin .9s linear infinite;cursor:default}
 
 /* shelf: waiting on others and done, neutral chips under the board */
@@ -2841,7 +2851,9 @@ function footer(){
   const hs = ui.snap ? halves(ui.snap) : [], two = hs.length > 1, old = oldest(hs, "ts");  // the stalest host: a frozen stream can't hide behind the other's Live
   const age = old && old.ts ? Math.round((Date.now() / 1000 - old.ts)) : NaN;
   const live = ui.snap && age < 45, from = two ?` from ${old.label}` : "";
-  kids.push(h("span", {class: "live" + (live ? "" : " off") + (!ui.snap ? CONN.failed ? " bad" : " connecting" : "")}, !ui.snap ? (CONN.failed ? "Update timed out" : "Connecting…") : live ? "Live" : isFinite(age) ? `Last update${from} ${ago(age / 3600)} ago` : "No update time"));
+  const stale = ui.view === "fullsend" && !ui.page && !ui.rescan && (ui.snap?.scan_error || ui.rescanErr);
+  if (live && stale) kids.push(h("span", {class: "fsgl s-crashed", role: "img", "aria-label": "Connected, but the scan failed", title: "Connected, but the scan failed"}, icon("crashed-fill", 14)));
+  else kids.push(h("span", {class: "live" + (live ? "" : " off") + (!ui.snap ? CONN.failed ? " bad" : " connecting" : "")}, !ui.snap ? (CONN.failed ? "Update timed out" : "Connecting…") : live ? "Live" : isFinite(age) ? `Last update${from} ${ago(age / 3600)} ago` : "No update time"));
   if (!ui.snap && CONN.failed) kids.push(h("span", {}, "Last attempt at " + new Date(CONN.last).toLocaleTimeString([], {hour:"numeric", minute:"2-digit"})));
   const todo = ui.snap ? ui.snap.pucks.filter(p => !p.built && p.state !== "done").length : 0, nb = ui.builds ? ui.builds.building.length : 0;
   if (todo || nb) kids.push(h("span", {title: ui.builds ? ui.builds.building.join("\n") : ""},
@@ -2853,8 +2865,8 @@ function footer(){
     kids.push(h("span", {class: "scan", style: hrs > 2 ? `color:${ink("--red")}` : hrs > .75 ? `color:${ink("--orange")}` : null,
       title: "When greenlight last checked GitLab, GitHub and Orca for every workspace. It rescans when Greenlight opens and on the scan interval in Settings." + each},
       ui.rescan ? "Refreshing…" : !isFinite(hrs) ? "Not scanned yet" : hrs < 1 / 60 ? "Scanned just now" : `Scanned ${ago(hrs)} ago${on}`),
-      h("button", {class: "rescan" + (ui.rescan ? " on" : ""), title: "Refresh now (~40s)", "aria-label": "Refresh now", disabled: !!ui.rescan,
-        onclick: () => { ui.rescanFail = 0; ui.rescanErr = null; rescanFor(); footer() }}, icon("refresh", 13)));
+      h("button", {class: "rescan" + (ui.rescan ? " on" : ""), title: stale ? "Retry scan (~40s)" : "Refresh now (~40s)", "aria-label": stale ? "Retry scan" : "Refresh now", disabled: !!ui.rescan,
+        onclick: () => { ui.rescanFail = 0; ui.rescanErr = null; rescanFor(); footer() }}, icon("refresh", 13), stale ? "Retry" : null));
     const sErr = ui.snap.scan_error, rErr = ui.rescanErr;  // the newest scan died (greenlight.py's scan_error.json, or SSH exit 255): pick whichever is newer
     const se = sErr && rErr ? (rErr.ts > sErr.ts ? rErr : sErr) : (sErr || rErr);
     if (se && !ui.rescan) {
@@ -3287,10 +3299,13 @@ function fsSelect(name, opts = {}){  // open a workspace's log (from the top, or
   document.getElementById("fs-" + cssId(name))?.focus({preventScroll: true});
 }
 function fsGlyph(p){  // its state as glyph and colour together (§2.4): [icon, class, label]
-  if (asking(p) || p.state === "needs") return ["needs-fill", "needs", "Needs you"];
+  if (asking(p) || p.state === "needs" || (p.state === "raised" && ["approval", "human"].includes(p.full_send_flow?.state))) return ["needs-fill", "needs", "Needs you"];
   if (p.state === "crashed") return ["crashed-fill", "crashed", "Crashed"];
   if (p.state === "raised") return ["your-move", "your-move", "Your move"];
   if (p.state === "done") return ["done", "done", "Done"];
+  if (fsRecovery(p) === "ci_queued") return ["queued", "queued", "CI queued"];
+  if (fsRecovery(p) === "ci_running") return ["working", "working", "CI running"];
+  if (fsRecovery(p)) return ["waiting", "waiting", "Waiting"];
   if (p.state === "working" || p.agent.state === "working") return ["working", "working", "Working"];
   return p.state === "queued" ? ["queued", "queued", "Queued"] : ["waiting", "waiting", "Waiting"];
 }
@@ -3339,9 +3354,13 @@ function fsStepOrder(ps){
   }
   return order;
 }
-function fsStage(p){  // a row's one group: waiting on you wins over its stage; then done; else the step its dot is at (off its lifecycle, the step it says)
+const fsRecovery = p => p.full_send_status && p.agent?.state !== "working" &&
+  ["publish", "approval", "audit", "sibling", "ci_queued", "ci_running"].includes(p.full_send_flow?.state) ? p.full_send_flow.state : "";
+const fsStepNow = p => FS_PHASE[fsRecovery(p)] || fsStepName(p.step);
+function fsStage(p){  // the next action can differ from the published PR's lifecycle dot
   if (fsNeeds(p)) return "needs";
   if (p.state === "done") return "done";
+  if (fsRecovery(p)) return "flow:" + fsRecovery(p);
   const {steps, n, cur, off} = fsCur(p), st = String(p.step || "");
   if (n && (!off || st === "done")) return "step:" + steps[cur];  // past its end, not done yet: at its last step
   return "step:" + (!n && ["", "goal", "done"].includes(st) ? "freeform" : st);  // no lifecycle steps: its goal is its one stage, set or reached
@@ -3351,7 +3370,8 @@ function fsStages(ps){  // [{key, title, rows}]: needs you on top, then the life
   const by = new Map();
   for (const p of ps) { const k = fsStage(p); by.has(k) || by.set(k, []); by.get(k).push(p) }
   const order = fsStepOrder(ps), rank = k => k === "needs" ? -2 : k === "done" ? 1e9 : k === "step:" ? order.length + 1 : (i => i >= 0 ? i : order.length)(order.indexOf(k.slice(5)));  // a step nobody lists: after the known ones, then Other
-  return [...by.entries()].map(([key, rows]) => ({key, rows, title: key === "needs" ? "Needs you" : key === "done" ? "Done" : key === "step:" ? "Other" : fsStepName(key.slice(5))}))
+  return [...by.entries()].map(([key, rows]) => ({key, rows, title: key === "needs" ? "Needs you" : key === "done" ? "Done" :
+    key === "step:" ? "Other" : key.startsWith("flow:") ? FS_PHASE[key.slice(5)] : fsStepName(key.slice(5))}))
     .sort((a, b) => rank(a.key) - rank(b.key) || (a.key < b.key ? -1 : 1));  // steps nobody lists by name: the snapshot's order never moves a group
 }
 function fsStageOf(name){ const p = fsPucks().find(q => q.name === name); return p ? fsStage(p) : "" }
@@ -3379,7 +3399,7 @@ function fsGroup(g){  // one stage's rows. One lifecycle among them: its steps h
 }
 function fsRow(p, primary){
   const sel = ui.fsSel === p.name, {steps, n, done, cur, off} = fsCur(p), g = fsGlyph(p), now = fsNow(p);
-  const step = done ? "Done" : fsStepName(p.step);
+  const step = done ? "Done" : fsStepNow(p);
   const since = num(p.full_send_since) ? ago(Math.max(0, Date.now() / 1000 - num(p.full_send_since)) / 3600) : "";
   const nav = e => {  // ↑/↓ between rows (across the sections), Return or Space opens its log
     if (e.target !== e.currentTarget) return;
@@ -3497,7 +3517,8 @@ function fsSpans(acts, now){  // acts oldest first → stage spans (owner change
     } else if (e.kind === "full_send" && fsRep(e)) {  // "Waiting on sibling · …": held until Chief's next move
       const end = later.find(x => x.kind !== "verify" && !fsRevisionOnly(x)), t1 = end ? num(end.ts) : now;
       holds.push({e, t0: t, t1});
-      if (["Waiting on sibling", "Decision required", "CI outage"].includes(fsRep(e))) heldUntil = t1;
+      if (["approval", "audit", "sibling", "human", "publish"].includes(e.state) ||
+          ["Waiting on sibling", "Decision required", "CI outage"].includes(fsRep(e))) heldUntil = t1;
     } else if (e.kind === "verify" && fsRep(e)) {
       const end = later.find(x => !fsRevisionOnly(x)), t1 = Math.min(end ? num(end.ts) : now, t + 600);
       waits.push({e, t0: t, t1});
@@ -3579,7 +3600,7 @@ function fsFolds(acts){  // acts oldest first → runs of one repeated wait, eac
   const gs = [];
   for (const e of acts) {
     const g = gs[gs.length - 1], k = fsRep(e);
-    if (k && g && g[0].kind === e.kind && fsRep(g[0]) === k && num(e.ts) - num(g[0].ts) <= 300) g.push(e);
+    if (k && g && g[0].kind === e.kind && g[0].state === e.state && fsRep(g[0]) === k && num(e.ts) - num(g[0].ts) <= 300) g.push(e);
     else gs.push([e]);
   }
   return gs.filter(g => fsRep(g[0]));
@@ -3588,11 +3609,58 @@ function fsFoldList(items){  // newest first: a repeated wait reads as one row, 
   const out = [];
   for (const e of items) {
     const g = out[out.length - 1], k = fsRep(e);
-    if (k && g && g.kind === e.kind && g._k === k && num(g._ts0) - num(e.ts) <= 300) {
+    if (k && g && g.kind === e.kind && g.state === e.state && g._k === k && num(g._ts0) - num(e.ts) <= 300) {
       g._es.push(e); g.summary = `${k} ×${g._es.length}`; g.detail = g._es.slice().reverse().map(x => String(x.summary).slice(k.length + 3)).join(" ⇄ ");
     } else out.push({...e, _k: k, _ts0: e.ts, _es: [e]});
   }
   return out;
+}
+function fsLegacyWork(acts, from, now){  // A stale dispatch produced several finishes with the same start. Union the rest.
+  const intervals = [], seen = new Set();
+  for (const e of acts) {
+    if (fsStart(e)) seen.clear();
+    if (e.kind !== "agent_done" || !num(e.secs)) continue;
+    const start = num(e.ts) - num(e.secs);
+    if (!seen.has(start)) intervals.push([start, Math.min(now, num(e.ts))]);
+    seen.add(start);
+  }
+  let end = from, total = 0;
+  for (const [a, b] of intervals.sort((x, y) => x[0] - y[0])) {
+    total += Math.max(0, b - Math.max(a, end));
+    end = Math.max(b, end);
+  }
+  return total;
+}
+const FS_PHASE = {conflicts: "Merge conflicts", publish: "Awaiting publication", approval: "Approval", audit: "Audit",
+  human: "Decision", sibling: "Sibling hold", ci_queued: "CI queued", ci_running: "CI running", ci: "CI", verify: "Awaiting verification",
+  parked: "Parked", working: "Working", other: "Other"};
+function fsObserved(p, now){
+  const f = p.full_send_flow;
+  if (!f) return null;
+  const skew = hostSkewMs(p) / 1000, t = now - skew, active = f.state === "working";
+  const live = f.state === "done" || active && p.agent?.state !== "working" ? 0 : Math.max(0, t - num(f.at));
+  const windows = arr(f.windows).filter(Array.isArray);
+  const spans = windows.map(([t0, state], i) => ({t0: num(t0) + skew, state, t1: num(windows[i + 1]?.[0] ?? num(f.at) + live) + skew}));
+  return {f, t, live, spans};
+}
+function fsTiming(p, now){
+  const observed = fsObserved(p, now);
+  if (!observed) return null;
+  const {f, t, live, spans} = observed;
+  const seconds = k => num(f.seconds?.[k]) + (f.state === k ? live : 0);
+  const parts = [f.published ? `Published ${dur(t - f.published)} ago` : "Publication time unknown"];
+  const current = f.unpublished_since ? num(f.at) - f.unpublished_since : 0;
+  if (f.unpublished_since) parts.push("Unpublished " + dur(current + live));
+  if (f.unpublished_secs > current) parts.push("Total unpublished " + dur(f.unpublished_secs + (f.unpublished_since ? live : 0)));
+  if (f.attempts) parts.push(`${fsN(f.attempts, "conflict attempt")} · ${fsN(num(f.repeats), "repeat")}`);
+  const decisions = seconds("approval") + seconds("human");
+  if (decisions) parts.push("Decisions " + dur(decisions));
+  for (const [k, label] of Object.entries(FS_PHASE))
+    if (!["human", "approval", "working"].includes(k) && seconds(k)) parts.push((k === "ci" ? "CI unspecified" : label) + " " + dur(seconds(k)));
+  const rounds = Object.entries(f.rounds || {}), count = rounds.reduce((n, [, v]) => n + num(v), 0);
+  if (count) parts.push(fsN(count, "verification round") + " · " + rounds.map(([reason, n]) => num(n) + " " + reason.replaceAll("_", " ")).join(", "));
+  return {working: seconds("working"), elapsed: num(f.at) - num(f.start) + live, spans,
+    details: h("div", {id: "fs-flow", class: "fsleg", role: "group", "aria-label": "Full send timing"}, parts.map(text => h("span", {}, text)))};
 }
 function fsSwim(p, acts, all){  // the strip, the lanes and the cards over a workspace's log (acts oldest first)
   const now = Date.now() / 1000, full = arr(p.activity).length >= FS_KEPT, since = num(p.full_send_since);
@@ -3608,31 +3676,44 @@ function fsSwim(p, acts, all){  // the strip, the lanes and the cards over a wor
   const pinEl = (o, cls) => h("button", {type: "button", class: "fspin" + (cls || ""), style: cls ? null : fsPinAt(pos(o.at, w0, w1)), "aria-label": `Off ${pin.get(o)}: ${o.title}`, title: o.title, onclick: () => goPin(pin.get(o))}, String(pin.get(o)));
   const barred = new Set(), offOf = s => inWin.find(o => o.span === s || o.es.includes(s.e));
   const bar = (s, label, cls, tip) => { const o = offOf(s), pinned = o && label && pos(s.t1, w0, w1) - pos(s.t0, w0, w1) >= 10 && !barred.has(o) && barred.add(o);  // a thin bar clips its pin, so put it beside
-    return h("span", {class: "fsbar" + (cls ? " " + cls : "") + (o ? " off" : ""), style: box(s.t0, s.t1), title: tip || label}, pinned ? pinEl(o, " in") : null, label) };
+    return h("span", {class: "fsbar" + (cls ? " " + cls : "") + (o ? " off" : ""), style: box(s.t0, s.t1), title: tip || label}, pinned ? pinEl(o, " in") : null, h("span", {class: "fsname"}, label)) };
   const mark = (e, g, cls) => h("span", {class: "fsmk" + (cls ? " " + cls : ""), style: `left:${pos(num(e.ts), w0, w1)}%`, title: `${fsClock(num(e.ts))} · ${short(e.summary || e.kind, 200)}`}, icon(g, 16, ""));
   const tip = (e, t0, t1, more) => [short(e.summary || e.kind, 200), e.detail ? short(e.detail, 200) : "", [e.agent && fsWho(e.agent), e.model && modelLabel(e.model), e.effort].filter(Boolean).join(" · "),
     `${fsClock(t0)} to ${t1 >= now - 1 ? "now" : fsClock(t1)} · ${dur(t1 - t0)}` + (more || "")].filter(Boolean).join("\n");
   const inW = e => num(e.ts) >= w0 && num(e.ts) <= w1;
+  // Keep older bars before observation began. Inside it a pause for input splits an agent's run into working spells.
+  const timing = fsTiming(p, now), spans = timing?.spans || [], first = spans[0]?.t0 ?? Infinity;
+  const earlier = bars => bars.filter(s => s.t0 < first).map(s => s.t1 > first ? {...s, t1: first} : s);
+  const work = earlier(sp.runs).concat(spans.filter(s => s.state === "working" && s.t1 > s.t0).map(s => {
+    const run = sp.runs.find(r => r.t0 <= s.t0 + 1 && r.t1 > s.t0);
+    return {...s, done: s.t1 < now - 1, e: run?.e.agent ? run.e : {summary: "Working"}};
+  }));
+  const measured = (...states) => spans.filter(s => seen(s) && s.t1 > s.t0 && states.includes(s.state)).map(s =>
+    bar(s, FS_PHASE[s.state] + " · " + dur(s.t1 - s.t0), s.state === "ci_running" ? "" : "q"));
   const lanes = {
     stage: sp.stages.filter(s => seen(s)).map(s => bar(s, fsStageLabel(s), s.step === "no_conflicts" ? "q" : "", `${fsStepName(s.step)} · ${fsClock(s.t0)} to ${s.open ? "now" : fsClock(s.t1)} · ${dur(s.t1 - s.t0)}`)),
-    chief: [...sp.holds.filter(s => seen(s)).map(s => bar(s, `${fsRep(s.e)} · ${dur(s.t1 - s.t0)}`, "q", tip(s.e, s.t0, s.t1))),
+    chief: [...earlier(sp.holds).filter(s => seen(s)).map(s => bar(s, `${fsRep(s.e)} · ${dur(s.t1 - s.t0)}`, "q", tip(s.e, s.t0, s.t1))),
+      ...measured("conflicts", "publish", "audit", "sibling", "verify", "parked"),
       ...acts.filter(e => inW(e) && (e.kind === "decided" && !/ask the user/i.test(String(e.summary)) || e.kind === "full_send" && !fsRep(e))).map(e => mark(e, e.kind === "decided" ? "spark" : "bolt"))],
-    agents: sp.runs.filter(s => seen(s)).map(s => bar(s, `${s.e.agent ? fsWho(s.e.agent) : short(s.e.summary, 40)} · ${dur(s.t1 - s.t0)}`, s.done ? "" : "open",
+    agents: work.filter(s => seen(s)).map(s => bar(s, `${s.e.agent ? fsWho(s.e.agent) : short(s.e.summary, 40)} · ${dur(s.t1 - s.t0)}`, s.done ? "" : "open",
       tip(s.e, s.t0, s.t1, s.done ? "" : " · no finish logged"))),
-    ci: [...sp.stages.filter(s => s.step === "ci_green" && seen(s)).map(s => bar(s, `CI · ${dur(s.t1 - s.t0)}`, "", `CI · ${fsClock(s.t0)} to ${s.open ? "now" : fsClock(s.t1)} · ${dur(s.t1 - s.t0)}`)),
+    ci: [...earlier(sp.stages).filter(s => s.step === "ci_green" && seen(s)).map(s => bar(s, `CI · ${dur(s.t1 - s.t0)}`, "", `CI · ${fsClock(s.t0)} to ${s.open ? "now" : fsClock(s.t1)} · ${dur(s.t1 - s.t0)}`)),
+      ...measured("ci", "ci_queued", "ci_running"),
       ...sp.waits.filter(s => seen(s)).map(s => bar(s, "", "q thin", tip(s.e, s.t0, s.t1)))],
-    you: [...acts.filter(e => inW(e) && e.kind === "decided" && /ask the user/i.test(String(e.summary))).map(e => mark(e, "needs-fill", "needs")),
+    you: [...measured("human", "approval"),
+      ...acts.filter(e => inW(e) && e.kind === "decided" && /ask the user/i.test(String(e.summary))).map(e => mark(e, "needs-fill", "needs")),
       asking(p) || p.asked ? h("span", {class: "fsmk needs", style: "left:100%", title: short(asking(p) ? agentAsk(p) || p.why : p.why, 200) || "Waiting on you"}, icon("needs-fill", 16, "")) : null]};
   const span = w1 - w0, step = [300, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400].find(s => span / s <= 6) || 86400, ticks = [];
   for (let t = Math.ceil(w0 / step) * step; t < w1 - span * .1; t += step) ticks.push(t);
   const lane = (k, label) => h("div", {class: "fsl", "data-lane": k}, h("span", {}, label), h("div", {class: "fslt"}, ...lanes[k],
     ...inWin.filter(o => o.lane === k && !barred.has(o)).map(o => pinEl(o)), h("i", {class: "fsnowl", style: "left:calc(100% - 1px)", "aria-hidden": "true"})));
   const runs = acts.filter(fsStart).length, wa = acts.filter(inW);
-  const working = acts.filter(e => e.kind === "agent_done").reduce((n, e) => n + num(e.secs), 0);
+  const working = timing?.working ?? fsLegacyWork(acts, since || r0, now);
   return [h("section", {class: "fsx", "aria-label": "Timeline"},
-    h("div", {class: "fswh"}, h("b", {}, full ? `${dur(now - r0)} in the last ${FS_KEPT} moves` : `${dur(now - r0)} in full send`),
+    h("div", {class: "fswh"}, h("b", {}, timing ? `${dur(timing.elapsed)} observed` : full ? `${dur(now - r0)} in the last ${FS_KEPT} moves` : `${dur(now - r0)} in full send`),
       h("span", {class: "r", id: "fs-sum"}, `agents working ${dur(working)} · ${fsN(runs, "run")} · ${offs.length} off`)),
-    h("div", {class: "fsstrip", "aria-hidden": "true"}, ...sp.runs.map(s => h("span", {class: "on", style: box(s.t0, s.t1, r0, now)})),
+    timing?.details,
+    h("div", {class: "fsstrip", "aria-hidden": "true"}, ...work.map(s => h("span", {class: "on", style: box(s.t0, s.t1, r0, now)})),
       ...offs.map(o => h("span", {class: "tk", style: `left:${pos(o.at, r0, now)}%`})), h("span", {class: "br", style: box(Math.max(w0, r0), w1, r0, now)})),
     h("div", {class: "fsstripc", "aria-hidden": "true"}, h("span", {}, fsClock(r0)), h("span", {}, "now")),
     h("div", {class: "fslanes"},
@@ -3672,7 +3753,7 @@ function fsAskSecs(p, sp, acts, now){  // how long a workspace has waited on you
 function fsNowText(p, sp, now, wait){  // the fleet row's Now: who's on it this minute and for how long
   if (fsAsks(p)) return [wait != null ? (wait < 60 ? "Asked you just now" : `Asked you ${dur(wait)} ago`) : "Asked you", "ask"];
   if (p.state === "done") { const m = newest(arr(p.activity)).find(e => e.kind === "merge"); return [m ? `Merged ${fsClock(num(m.ts))}` : "Done", ""] }
-  if (p.agent.state === "working") { const t = since(p.agent.run_since) ?? since(p.agent.since); return [`${fsWho(p.agent.type)}${t ? " · " + dur(Math.max(0, now - (t + hostSkewMs(p)) / 1000)) : ""}`, ""] }  // this working spell, on our clock
+  if (p.agent.state === "working") { const t = since(p.agent.since) ?? since(p.agent.run_since); return [`${fsWho(p.agent.type)}${t ? " · " + dur(Math.max(0, now - (t + hostSkewMs(p)) / 1000)) : ""}`, ""] }  // this working spell, on our clock
   if (p.full_send_status) return [String(p.full_send_status).split(" · ")[0], ""];
   if (fsChecking(p)) return ["Checking conflicts", ""];
   const st = sp.stages[sp.stages.length - 1];
@@ -3694,15 +3775,19 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
   const span = now - w0, step = [600, 1800, 3600, 7200, 10800, 21600].find(x => span / x <= 6) || 21600, ticks = [];
   for (let t = Math.ceil((w0 + span * .08) / step) * step; t < now - span * .08; t += step) ticks.push(t);
   const lane = r => {  // each off rides in the bar it happened in (its own span, else the stage it fell in), so a pin never lands on another bar's label
-    const shown = r.sp.stages.filter(s => s.t1 >= w0), at = new Map(), loose = [];
+    const spans = fsObserved(r.p, now)?.spans || [], start = spans[0]?.t0 ?? Infinity;
+    const prior = r.sp.stages.filter(s => s.t0 < start).map(s => s.t1 > start ? {...s, t1: start, open: false} : s);
+    const shown = prior.concat(spans.filter(s => s.t1 > s.t0 && Object.hasOwn(FS_PHASE, s.state))).filter(s => s.t1 >= w0), at = new Map(), loose = [];
     for (const o of r.offs) { const s = o.span && shown.includes(o.span) ? o.span : shown.find(x => o.at >= x.t0 && o.at <= x.t1); s ? at.set(s, [...(at.get(s) || []), o]) : loose.push(o) }
     const firstT0 = Math.min(num(r.acts[0]?.ts) || now, shown[0]?.t0 ?? now);
     const cut = r.acts.length >= FS_KEPT && firstT0 > w0 + 60 ? h("span", {class: "fsbar cut", style: box(w0, firstT0), title: `From the last ${FS_KEPT} moves`}) : null;
     const bars = shown.map(s => { const os = at.get(s) || [], w = pos(s.t1) - pos(s.t0);
       const label = w >= 4 + 2 * os.length, pins = os.length ? (pos(s.t0) > 50 ? " pins end" : " pins") : "";
-      return h("span", {class: "fsbar" + (FS_IDLE.has(s.own) || s.step === "no_conflicts" ? " q" : "") + (os.length ? " off" : "") + pins, style: box(s.t0, s.t1),
-        title: [`${fsStepName(s.step)} · ${fsClock(s.t0)} to ${s.open ? "now" : fsClock(s.t1)} · ${dur(s.t1 - s.t0)}`, ...os.map(o => `Off ${pin.get(o)}: ${o.title}`)].join("\n")},
-        ...os.map(o => h("span", {class: "fspin", "aria-hidden": "true"}, String(pin.get(o)))), label ? h("span", {class: "fslabel"}, h("span", {class: "fsname"}, fsStageLabel(s))) : "") });  // too short to read: its title says it
+      const idle = s.state ? !["working", "ci_running"].includes(s.state) : FS_IDLE.has(s.own) || s.step === "no_conflicts";
+      const phase = s.state && FS_PHASE[s.state];
+      return h("span", {class: "fsbar" + (idle ? " q" : "") + (os.length ? " off" : "") + pins, style: box(s.t0, s.t1),
+        title: [`${phase || fsStepName(s.step)} · ${fsClock(s.t0)} to ${(s.open || (s.state && s.t1 >= now - 1)) ? "now" : fsClock(s.t1)} · ${dur(s.t1 - s.t0)}`, ...os.map(o => `Off ${pin.get(o)}: ${o.title}`)].join("\n")},
+        ...os.map(o => h("span", {class: "fspin", "aria-hidden": "true"}, String(pin.get(o)))), label ? h("span", {class: "fslabel"}, h("span", {class: "fsname"}, phase || fsStageLabel(s))) : "") });  // too short to read: its title says it
     return [cut, ...bars, ...loose.map(o => h("span", {class: "fspin", style: fsPinAt(pos(o.at)), title: `Off ${pin.get(o)}: ${o.title}`}, String(pin.get(o)))),
       h("i", {class: "fsnowl", style: "left:calc(100% - 1px)", "aria-hidden": "true"})] };
   const heads = ["Needs you", "Off", "Moving", "Done"];
@@ -3710,7 +3795,7 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
     return [i && grp(rows[i - 1]) === g ? null : h("h4", {class: "fsfh"}, heads[g]),
       h("div", {class: "fsfl", "data-fs": r.p.name, onclick: e => e.target.closest("button") || fsSelect(r.p.name)},
         h("button", {type: "button", class: "fsfn", title: `Show ${r.p.name}'s log`, onclick: () => fsSelect(r.p.name)}, h("span", {class: "fsgl s-" + gc, role: "img", "aria-label": gn, title: gn}, icon(gl, 16, "")), h("span", {}, h("b", {}, r.p.name),
-          h("small", {}, [r.p.mr?.ref, fsStepName(r.p.step)].filter(Boolean).join(" · ")))),
+          h("small", {}, [r.p.mr?.ref, fsStepNow(r.p)].filter(Boolean).join(" · ")))),
         h("div", {class: "fslt"}, ...lane(r)), h("span", {class: "fsfnow" + (nowC ? " " + nowC : "")}, nowT))] });
   return [
     ask && !ui.answering ? h("div", {class: "fsfask", role: "status"}, icon("needs-fill", 16), h("span", {}, h("b", {}, ask.name), ` is waiting on you: ${short(asking(ask) ? agentAsk(ask) || ask.why : ask.why || ask.full_send_status, 200) || "it has a question"}`,
@@ -3741,11 +3826,12 @@ function fsPanel(all){  // the selected workspace's log, or every workspace's la
   const since = num(p.full_send_since) ? ago(Math.max(0, Date.now() / 1000 - num(p.full_send_since)) / 3600) : "";
   const meta = [fsWhere(p), since === "now" ? "in full send since just now" : since ? `in full send for ${since}` : "in full send"].filter(Boolean).join(" · ");
   const ask = !asking(p) && p.asked ? p.why : "";  // Chief's own question; its agent's comes in full, with its answers, below
+  const [glyph, tone] = fsNeeds(p) ? fsGlyph(p) : ["info", "info"];
   const f = Object.hasOwn(FS_FILTER, ui.fsFilter) ? ui.fsFilter : "all", [swim, {pins, w0}] = fsSwim(p, fsAsc(acts), all);
   return fsLog(`${p.name} log`, p.name, [h("span", {class: "muted", title: meta}, meta),
       h("button", {type: "button", id: "fs-pret", class: "btn quiet sm", onclick: () => fullSend([p.name], false, [p])}, icon("undo", 14), "Return to the board"),
       h("button", {type: "button", id: "fs-close", class: "btn ico", "aria-label": "Close the log", title: "Close the log", onclick: () => { ui.fsSel = null; ui.fsCardWin = null; renderMain() }}, icon("close", 16))], [
-    p.full_send_status ? h("div", {class: "fsask"}, icon(fsNeeds(p) ? fsGlyph(p)[0] : "info", 16), h("span", {}, p.full_send_status)) : null,
+    p.full_send_status ? h("div", {class: "fsask" + (tone && tone !== "needs" ? " " + tone : "")}, icon(glyph, 16), h("span", {}, p.full_send_status)) : null,
     ask && ui.answering ? h("div", {class: "fsask"}, icon("needs-fill", 16), h("span", {}, short(ask, 400))) : null,  // the box below says it in full
     (asking(p) || p.asked) && !ui.answering ? h("section", {class: "needs fsans"}, pingAsks(p) ? pingBox(p.asked, p.name) : answerBox(p, true)) : null,  // the sheet, open on any workspace, is the one box: never two with the same ids
       swim,

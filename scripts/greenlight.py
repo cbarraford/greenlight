@@ -2503,9 +2503,12 @@ def gh_pr(project, number):
         status = "ci_must_pass" if pipeline == "failed" else "blocked_status"
     else:  # UNKNOWN: GitHub computes mergeability lazily
         status = "checking"
+    contexts = (roll or {}).get("contexts", {}).get("nodes", [])
     checks = [{"name": c.get("name") or c.get("context"), "status": gh_check_status(c), "url": c.get("detailsUrl") or c.get("targetUrl"),
                "stage": ((((c.get("checkSuite") or {}).get("workflowRun") or {}).get("workflow") or {}).get("name") or "checks")}
-              for c in (roll or {}).get("contexts", {}).get("nodes", [])]
+              for c in contexts]
+    # PENDING alone (e.g. a legacy status context) doesn't tell whether a runner started.
+    statuses = {c.get("status") for c in contexts}
     return {
         "iid": p["number"], "web_url": p["url"], "title": p["title"], "description": p.get("body"), "state": GH_STATE[p["state"]], "draft": p["isDraft"],
         "author": user(p["author"]), "has_conflicts": conflicts,
@@ -2528,6 +2531,7 @@ def gh_pr(project, number):
                                if (r.get("author") or {}).get("login") == me and r.get("commit")), None),
         "_default_branch": (repo["defaultBranchRef"] or {}).get("name"),
         "_checks": checks, "_failed_jobs": [c for c in checks if c["status"] == "failed"],
+        "_ci_phase": "ci_running" if "IN_PROGRESS" in statuses else "ci_queued" if "QUEUED" in statuses else None,
         "_forge": "github",
     }
 
@@ -4615,6 +4619,9 @@ def _face(u):
 
 def mr_summary(r, mr):
     """last.json's projection of a forge MR (the raw `_discussions` etc. stay out of it)."""
+    pipeline = (mr.get("head_pipeline") or {}).get("status")
+    phase = mr.get("_ci_phase") if r["forge"] == "github" else {
+        "running": "ci_running", "created": "ci_queued", "pending": "ci_queued", "waiting_for_resource": "ci_queued"}.get(pipeline or "")
     return {k: mr.get(k) for k in ("iid", "web_url", "title", "state", "draft", "created_at", "updated_at", "merged_at")} | {
         "ref": ref(r["forge"], mr["iid"]), "forge": r["forge"],
         "author": mr["author"].get("login") or mr["author"]["username"], "role": "author" if mr["author"]["username"] == _me() else "review",
@@ -4623,7 +4630,7 @@ def mr_summary(r, mr):
         # Basement card byline: forge avatars, username on hover
         "by": _face(mr["author"]), "assignees": [_face(a) for a in mr.get("assignees") or []],
         # hex signals (dashboard): as of this scan
-        "pipeline": (mr.get("head_pipeline") or {}).get("status"), "conflicts": mr.get("has_conflicts", False),
+        "pipeline": pipeline, "ci_phase": phase, "conflicts": mr.get("has_conflicts", False),
         "target_oid": mr.get("target_oid"),
         "threads": len(unresolved(mr)), "approvals": len(mr.get("_approved_by", [])),
         "threads_fingerprint": hashlib.sha1(json.dumps(sorted(thread_line(d) for d in unresolved(mr))).encode()).hexdigest()[:12],

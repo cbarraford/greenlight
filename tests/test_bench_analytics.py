@@ -6,10 +6,13 @@ import time
 
 import pytest
 
+import audit
 import bench
+import conflict_radar
 import dash
 import decisions as decisions_mod
 import diag
+import fullsend
 import orchestrate
 import ws_state
 
@@ -246,6 +249,239 @@ def test_step_move_event(home):
     assert "acme" not in diag.path().read_text()
 
 
+def test_full_send_flow_reconciles_one_clock_through_restarts(home, monkeypatch):
+    """Replay #651's conflict-stage and published-head durations. The split into waits and work is synthetic."""
+    row: dict = {"name": "private-card", "project": "private-repo", "path": str(home), "_fs_generation": "private-handoff",
+                 "mr": {"iid": 7, "sha": "private-head", "target_branch": "private-target"}, "agent": {"state": "done"}}
+    card = ws_state.blank(row["name"])
+    row.update(branch="private-branch", forge="github")
+    card["conflict_recovery"] = {"key": conflict_radar.assignment(row, row["_fs_generation"]), "attempts": 2, "repeats": 1}
+    start = int(NOW) - 38 * 3600
+    t = start
+
+    def tick(elapsed, state, **extra):
+        nonlocal card, t
+        t = start + elapsed
+        monkeypatch.setattr(time, "time", lambda: t)
+        ws_state.record_flow(card, {**row, **extra}, state, t)
+        ws_state.save(card)
+        card = ws_state.load(row["name"])
+
+    def publish(at, previous, head, iid=None):
+        monkeypatch.setattr(time, "time", lambda: at)
+        audit.save(row["path"], previous, {"new_sha": head, "iid": iid, "project": row["project"], "forge": row["forge"],
+                                            "source": row["branch"], "target": row["mr"]["target_branch"]}, action="push")
+
+    publish(start - (135947 - 124825), "private-head", "private-head")
+    tick(0, "conflicts")
+    tick(60, "working", _flow_launch="build")
+    tick(100, "publish", _unpublished=True, agent={"state": "done", "state_since": (start + 90) * 1000})
+    tick(180, "audit")
+    tick(220, "approval")
+    tick(220, "approval")  # repeated scans, one observation
+    tick(400, "sibling")
+    tick(124745, "working", _flow_launch="push")
+    assert start + 124825 - card["flow"]["published"] == 135947
+    publish(start + 124825, "private-head", "another-head", 7)
+    row["mr"].update(sha="another-head", ci_phase="ci_queued")
+    tick(124845, "ci")
+    row["mr"]["ci_phase"] = "ci_running"
+    tick(125045, "ci")
+    tick(125645, "verify")
+    tick(125745, "working", _flow_launch="verify")
+    tick(125945, "human")
+    row["mr"]["verify"] = {"verdict": "fail", "phase": "verify", "stale": True}
+    tick(126545, "working", _flow_launch="verify")
+    tick(126845, "done")
+    result = compute()["full_send"]
+    flow = card["flow"]
+    assert flow["seconds"] == result["seconds"] == {
+        "conflicts": 60, "working": 630, "publish": 90, "audit": 40, "approval": 180, "sibling": 124345,
+        "ci_queued": 200, "ci_running": 600, "verify": 100, "human": 600,
+    }
+    assert sum(flow["seconds"].values()) == result["elapsed_secs"] == t - start
+    assert result["unpublished_secs"] == flow["unpublished_secs"] == 124725
+    assert result["decision_secs"] == 780 and result["workspaces"] == 1
+    assert result["publication_age_secs"] == {"n": 1, "p50": 2020, "p95": 2020}
+    assert result["attempts"] == 2 and result["repeats"] == 1
+    assert flow["rounds"] == result["rounds"] == {"initial": 1, "after_fix": 1}
+    assert flow["published"] == start + 124825 and not flow.get("unpublished_since")
+    assert all(word not in diag.path().read_text() for word in ("private", "another-head", str(home), "dropped"))
+    assert len([e for e in card["activity"] if e["kind"] == "published"]) == 1
+    assert bench.compute(t - 600, now=t)["full_send"]["seconds"] == {"human": 300, "working": 300}
+    tick(126910, "done")  # completed work stops accruing time
+    assert sum(card["flow"]["seconds"].values()) == 126845
+    tick(126920, "verify", _fs_generation="another-handoff")
+    assert card["flow"]["seconds"] == {} and not card["flow"].get("published")
+    assert card["flow"]["attempts"] == card["flow"]["repeats"] == 0
+
+
+@pytest.mark.parametrize("ending", ["merged", "closed", "withdrawn", "replaced", "removed"])
+def test_end_handoff_closes_work_even_if_steward_stays_on(home, monkeypatch, ending):
+    row = {"path": str(home), "id": "wt", "name": "one", "card": "one", "mr": {"iid": 3, "sha": "tip"},
+           "agent": {"state": "working"}}
+    card = ws_state.blank("one") | {"id": "wt", "steward": True}
+    monkeypatch.setattr(time, "time", lambda: 1000)
+    entry, _ = fullsend.set_member(row["path"], "one", "one", True, prev_steward=True, wid="wt")
+    ws_state._observe_steward(card, row, 3, 3, "tip", "main")
+    ws_state.save(card)
+    monkeypatch.setattr(time, "time", lambda: 1075)
+    if ending == "withdrawn":
+        fullsend.set_member(row["path"], "one", "one", False)
+    elif ending == "replaced":
+        fullsend.set_member(row["path"], "one", "one", True, wid="new-wt")
+    elif ending == "removed":
+        assert fullsend.remove_if_same(row["path"], entry)
+    else:
+        row["mr"]["state"] = ending
+        assert fullsend.prune([row])
+    saved = ws_state.load("one")
+    assert saved["steward"] and saved["flow"]["state"] == "done"
+    assert saved["flow"]["seconds"] == {"working": 75}
+    assert bench.compute(0, now=1200)["full_send"]["elapsed_secs"] == 75
+
+
+def test_full_send_agent_completion_excludes_waiting_and_stale_dispatch(home, monkeypatch):
+    row: dict = {"name": "held", "project": "widgets", "path": str(home), "mr": {"iid": 2, "sha": "abc"},
+                 "_fs_generation": "same", "agent": {"state": "working"}}
+    card = ws_state.blank("held")
+    card.update(steward=True, dispatches=[{"ts": 100, "agent": "claude", "step": "verified"}])
+    for t, agent, state in [(100, "working", "working"), (170, "waiting", "human"), (230, "working", "working"),
+                            (310, "done", "verify"), (710, "working", "working"), (715, "done", "verify")]:
+        monkeypatch.setattr(time, "time", lambda t=t: t)
+        row["agent"]["state"] = agent
+        ws_state._observe_steward(card, row, 2, 2, "abc", "main")
+        ws_state.record_flow(card, row, state, t)
+    assert [e["secs"] for e in card["activity"] if e["kind"] == "agent_done"] == [5, 150]
+    assert card["flow"]["seconds"]["working"] == 155
+    assert card["flow"]["windows"] == [[100, "working"], [170, "human"], [230, "working"], [310, "verify"],
+                                        [710, "working"], [715, "verify"]]
+    row["mr"]["sha"] = "changed"
+    ws_state.record_flow(card, row, "other", 730)
+    assert card["flow"]["published"] == 730
+
+
+def test_scans_without_planner_stop_agent_time_and_restore_after_idle(home, monkeypatch):
+    row = {"path": str(home), "id": "wt", "name": "x", "mr": {"iid": 2, "sha": "abc"}}
+    fullsend.set_member(row["path"], "x", "x", True, wid="wt")
+    card = ws_state.blank("x") | {"steward": True}
+    # A scan can land well before the next planner tick, or be the only observation before restart.
+    for t, agent, since in [(100, "working", 98), (180, "waiting", 170), (240, "working", 230),
+                            (325, "done", 310), (720, "working", 710), (800, "done", 740)]:
+        monkeypatch.setattr(time, "time", lambda t=t: t)
+        row["agent"] = {"state": agent, "state_since": since * 1000}
+        ws_state._observe_steward(card, row, 2, 2, "abc", "main")
+        ws_state.save(card)
+        card = ws_state.load("x")
+    assert [e["secs"] for e in card["activity"] if e["kind"] == "agent_done"] == [30, 150]
+    assert card["flow"]["seconds"] == {"working": 180, "human": 60, "other": 460}
+    assert bench.compute(0, now=800)["full_send"]["seconds"] == card["flow"]["seconds"]
+
+
+def test_full_send_dashboard_scopes_flow_to_handoff_and_pr(home):
+    row = {"path": str(home), "name": "one", "id": "wt", "mr": {"iid": 2, "sha": "private"}}
+    card = ws_state.blank("one")
+    member, _ = fullsend.set_member(str(home), "one", "one", True, wid="wt")
+    ws_state.record_flow(card, row | {"_fs_generation": member["generation"]}, "ci", 800)
+    projected = dash._full_send_fields(row, fullsend.members(), card)["full_send_flow"]
+    assert projected["state"] == "ci" and not {"sha", "generation", "work_base"}.intersection(projected)
+    assert projected["windows"] == [[800, "ci"]]
+    assert "full_send_flow" not in dash._full_send_fields(row | {"mr": {"iid": 9}}, fullsend.members(), card)
+    fullsend.set_member(str(home), "one", "one", False)
+    fullsend.set_member(str(home), "one", "one", True, wid="wt")
+    assert "full_send_flow" not in dash._full_send_fields(row, fullsend.members(), card)
+
+
+def test_verifier_timing_uses_accepted_dispatch_and_last_working_spell(home, monkeypatch):
+    row = {"path": str(home), "name": "sample", "card": "sample", "id": "wt",
+           "next": {"step": "verified", "owner": "agent", "action": "verify"},
+           "mr": {"iid": 1, "sha": "a"}, "agent": {"state": "done"}}
+    fullsend.set_member(row["path"], "sample", "sample", True, wid="wt")
+    ws_state.save(ws_state.blank("sample") | {"id": "wt", "steward": True})
+    t = 100
+    monkeypatch.setattr(time, "time", lambda: t)
+    sig = orchestrate.sig(row)
+    assignment = orchestrate.record_dispatch(row, sig)
+    assert not ws_state.load("sample").get("flow")
+    assert orchestrate.record_dispatch(row, sig, "codex", expected=assignment)
+    assert ws_state.load("sample")["flow"]["rounds"] == {"initial": 1}
+    for t, state, since in [(200, "working", 190), (215, "done", 210)]:
+        row["agent"] = {"state": state, "state_since": since * 1000 + 375}
+        card = ws_state.load("sample")
+        ws_state._observe_steward(card, row, 1, 1, "a", "main")
+        ws_state.save(card)
+    assert card["flow"]["windows"] == [[100, "other"], [190, "working"], [210, "other"]]
+    assert [e["secs"] for e in card["activity"] if e["kind"] == "agent_done"] == [20]
+    assert bench.compute(0, now=t)["full_send"]["seconds"] == card["flow"]["seconds"] == {"other": 95, "working": 20}
+
+
+def test_planner_clock_resists_stale_handoff_and_reports_open_wait(home, monkeypatch):
+    row = {"path": str(home), "name": "one", "card": "one", "id": "wt", "_deferred": "deferred: sibling",
+           "next": {"step": "ci_green", "owner": "ci", "action": "wait"}, "mr": {"iid": 1, "sha": "a"}}
+    t = 90
+    monkeypatch.setattr(time, "time", lambda: t)
+    first, _ = fullsend.set_member(str(home), "one", "one", True, wid="wt")
+    sig = orchestrate.sig(row)
+    assignment = orchestrate.record_dispatch(row, sig)
+    fullsend.set_member(str(home), "one", "one", False)
+    member, _ = fullsend.set_member(str(home), "one", "one", True, wid="wt")
+    t = 100
+    action = {"do": "skip", "why": row["_deferred"], "generation": member["generation"]}
+    orchestrate.act_one(row, "one", action, {})
+    assert ws_state.load("one")["flow"]["state"] == "sibling"
+    assert bench.compute(0, now=160)["full_send"]["seconds"] == {"sibling": 60}
+    assert bench.compute(140, now=160)["full_send"]["seconds"] == {"sibling": 20}
+    t = 200
+    orchestrate.act_one(row, "one", action, {})
+    t = 201
+    orchestrate._record_wait(row | {"_fs_generation": first["generation"]}, {"do": "skip"})
+    orchestrate.record_dispatch(row, sig, "codex", expected=assignment)
+    card = ws_state.load("one")
+    assert card["flow"]["generation"] == member["generation"]
+    assert card["flow"]["seconds"] == {"sibling": 100} and card["full_send_wait"]["state"] == "sibling"
+
+
+def test_bench_refunds_never_cancel_another_workspace(home):
+    events = [{"kind": "flow", "ws_h": ws, "ts": ts, "attempts": n, "repeats": n, "to": "done"}
+              for ws, ts, n in ((WS1, 9, 1), (WS2, 11, 1), (WS1, 12, -1))]
+    write(diag.path(), events)
+    for start in (0, 10):
+        result = bench.compute(start, now=13)["full_send"]
+        assert result["attempts"] == result["repeats"] == 1
+
+
+def test_publication_receipt_must_be_newer_than_last_observed_head(home, monkeypatch):
+    row = {"path": str(home), "branch": "topic", "forge": "github", "project": "example", "_fs_generation": "g",
+           "mr": {"iid": 3, "sha": "a", "target_branch": "main"}}
+    card = ws_state.blank("sample")
+    ws_state.record_flow(card, row, "audit", 100)
+    monkeypatch.setattr(time, "time", lambda: 150)
+    audit.save(str(home), "a", {"new_sha": "b", "iid": 3, "source": "topic", "forge": "github",
+                              "project": "example", "target": "main"}, action="push")
+    row["mr"]["sha"] = "b"
+    ws_state.record_flow(card, row, "ci", 200)
+    assert bench.compute(0, now=250)["full_send"]["publication_age_secs"]["p50"] == 100
+    row["mr"]["sha"] = "a"
+    ws_state.record_flow(card, row | {"_unpublished": True}, "publish", 300)
+    row["mr"]["sha"] = "b"
+    ws_state.record_flow(card, row | {"_unpublished": False}, "ci", 400)
+    assert card["flow"]["published"] == 400 and card["flow"]["unpublished_secs"] == 100
+
+
+def test_first_receipt_closes_only_observed_unpublished_seconds(home, monkeypatch):
+    row = {"path": str(home), "branch": "topic", "forge": "github", "project": "example", "_fs_generation": "g"}
+    card = ws_state.blank("sample")
+    ws_state.record_flow(card, row | {"_unpublished": True}, "publish", 100)
+    assert bench.compute(110, now=120)["full_send"]["unpublished_secs"] == 10
+    monkeypatch.setattr(time, "time", lambda: 130)
+    audit.save(str(home), "tip", {"new_sha": "tip", "source": "topic", "forge": "github",
+                                   "project": "example", "target": "main"}, action="push")
+    ws_state.record_flow(card, row | {"mr": {"iid": 3, "sha": "tip", "target_branch": "main"}}, "ci", 200)
+    assert "unpublished_since" not in card["flow"]
+    assert card["flow"]["unpublished_secs"] == bench.compute(0, now=210)["full_send"]["unpublished_secs"] == 30
+    assert bench.compute(110, now=210)["full_send"]["unpublished_secs"] == 20
+
+
 def test_dispatch_diag_attribution(home):
     row = {"project": "acme/widgets", "path": str(home), "mr": {"iid": 7}}
     d = orchestrate._dispatch_diag({"did": "dispatched codex (rereview)", "model": "openai/gpt-5.5"}, row)
@@ -353,3 +589,38 @@ def test_bench_reports_repeats_per_kind_and_stays_private(home, capsys, monkeypa
     ]
     assert not any(s["step"] == "threads" for s in out["dwell"]["steps"])  # old record touched by last_ts doesn't skew dwell
     assert "secret free text" not in json.dumps(out)
+
+
+def test_flow_review_edge_cases(home, monkeypatch):
+    # 1. _restore_steward closes open flow even when card["id"] is unset or replaced.
+    t = 100
+    monkeypatch.setattr(time, "time", lambda: t)
+    member, _ = fullsend.set_member(str(home), "ws-idless", "ws-idless", True, wid="wt-old")
+    card = ws_state.blank("ws-idless") | {"steward": True}
+    ws_state.record_flow(card, {"_fs_generation": member["generation"], "_unpublished": True}, "publish", 100)
+    ws_state.save(card)
+    t = 160
+    fullsend._restore_steward(member, automatic=True)
+    saved = ws_state.load("ws-idless")
+    assert saved["flow"]["state"] == "done" and saved["flow"]["seconds"] == {"publish": 60}
+    assert saved["steward"] is True  # Steward untouched when card["id"] doesn't match entry["id"]
+    assert bench.compute(0, now=500)["full_send"]["seconds"] == {"publish": 60}
+
+    # 2. record_flow closes the prior open flow before resetting on iid or generation change.
+    card2 = ws_state.blank("ws-switch")
+    ws_state.record_flow(card2, {"_fs_generation": "g1", "mr": {"iid": 1, "sha": "a"}}, "ci", 200)
+    ws_state.record_flow(card2, {"_fs_generation": "g1", "mr": {"iid": 2, "sha": "b"}}, "working", 245)
+    assert card2["flow"]["iid"] == 2 and card2["flow"]["state"] == "working"
+    assert bench.compute(0, now=245)["full_send"]["seconds"]["ci"] == 45
+
+    # 3. A new published head without a receipt clears unpublished_since when _unpublished is None.
+    card3 = ws_state.blank("ws-pub")
+    row = {"path": str(home), "branch": "feat", "forge": "github", "project": "o/r", "_fs_generation": "g3",
+           "mr": {"iid": 9, "sha": "s1", "target_branch": "main"}}
+    ws_state.record_flow(card3, row | {"_unpublished": True}, "publish", 300)
+    assert card3["flow"]["unpublished_since"] == 300
+    row["mr"]["sha"] = "s2"
+    ws_state.record_flow(card3, row, "ci", 350)  # _unpublished omitted (None), manual push (no receipt)
+    assert "unpublished_since" not in card3["flow"] and card3["flow"]["unpublished_secs"] == 50
+    ws_state.record_flow(card3, row, "ci", 450)
+    assert card3["flow"]["unpublished_secs"] == 50

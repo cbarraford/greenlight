@@ -2466,7 +2466,10 @@ def record_dispatch(r, s, agent=None, verdict=None, expected=None, role=None):
             pending.update(agent=agent, pending=False, **{k: v for k, v in LAST_LAUNCH.items() if v})
             if s.startswith("rereview@"):
                 c.pop("rereview_hold", None)
-            _record_attempt(r, c, pending)
+            if pending.get("generation") and pending["generation"] == fullsend.generation(r):
+                _record_attempt(r, c, pending)
+                ws_state.record_flow(c, {**r, "_fs_generation": pending["generation"], "_flow_launch": pending["role"]},
+                                     "working", int(time.time()))
             if c.get("steward"):
                 c["steward_expecting_from_sha"] = (r.get("mr") or {}).get("sha") or c.get("sha") or ""
                 c["steward_last_agent_state"] = "working"
@@ -4057,22 +4060,29 @@ def _record_wait(r, a):
     note = {"sha": mr.get("sha"), "step": r["next"]["step"], "why": why, "state": state,
             "generation": a.get("generation") or fullsend.generation(r)} if why else {}
     with ws_state.lock():
+        if r.get("_fs_generation") and fullsend.generation(r) != r["_fs_generation"]:
+            return False
         card = ws_state.load(r["card"])
+        changed = ws_state.record_flow(card, r, state, int(time.time()))
         if (card.get("full_send_wait") or {}) != note:
             card["full_send_wait"] = note
             if why:
                 ws_state.append_activity(card, why, kind="full_send", sha=mr.get("sha"), state=state)
+            changed = True
+        if changed:
             ws_state.save(card)
+    return True
 
 
 def act_one(r, name, a, cards, snapshot=None, peers=()):
     key, ref = r["card"], ref_of(r)
-    if a.get("generation") and fullsend.generation(r) != a["generation"]:
-        return [f"left {name}: Full send handoff changed before acting"]
     if a.get("generation"):
         r = {**r, "_fs_generation": a["generation"]}
-        if a["do"] != "goal":
-            _record_wait(r, a)
+        if a["do"] == "goal":
+            if fullsend.generation(r) != a["generation"]:
+                return [f"left {name}: Full send handoff changed before acting"]
+        elif not _record_wait(r, a):
+            return [f"left {name}: Full send handoff changed before acting"]
     if a["do"] == "confirm_drift":
         return _act_confirm_drift(r, name)
     if a["do"] == "drift":

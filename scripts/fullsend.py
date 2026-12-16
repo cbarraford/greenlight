@@ -141,6 +141,7 @@ def set_member(path, name, card, on, prev_steward=False, wid="", branch="", *, j
         m = data["members"]
         key = norm(path) if path and norm(path) in m else next((k for k, v in m.items() if card and v.get("card") == card), None)
         cur = m.get(key) if key else None
+        previous = cur
         if on:
             if cur and _same(cur, wid, branch):
                 return cur, False
@@ -160,6 +161,8 @@ def set_member(path, name, card, on, prev_steward=False, wid="", branch="", *, j
                 return None, False
             del m[key]
         _write(FILE, data)
+        if previous:
+            _restore_steward(previous, automatic=False)
     diag.event("full_send", did="on" if on else "off", ws_h=diag.h(name))
     return cur, True
 
@@ -184,16 +187,21 @@ def finish_join(row, expected):
         return repaired
 
 
-def _restore_steward(entry):
-    """Called under the membership lock. Only undo Steward on the original, still-owned card."""
-    if entry.get("prev_steward") or not entry.get("card") or not entry.get("id"):
+def _restore_steward(entry, *, automatic=True):
+    """Close this handoff's clock even when Steward was already on. Manual toggles restore Steward separately."""
+    if not entry.get("card"):
         return
     import ws_state  # noqa: PLC0415
     with ws_state.lock():
         card = ws_state.load(entry["card"])
-        if card.get("id") == entry["id"] and card.get("steward"):
+        gen = entry.get("generation") or str(entry.get("since") or "legacy")
+        closing = (card.get("flow") or {}).get("generation") == gen
+        changed = closing and ws_state.record_flow(card, {"_fs_generation": gen, "_unpublished": False}, "done", int(time.time()))
+        if automatic and entry.get("id") and card.get("id") == entry["id"] and not entry.get("prev_steward") and card.get("steward"):
             ws_state._clear_steward_state(card)
             ws_state.append_activity(card, "Steward mode disabled after leaving Full send", kind="steward")
+            changed = True
+        if changed:
             ws_state.save(card)
 
 

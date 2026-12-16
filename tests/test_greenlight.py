@@ -667,6 +667,14 @@ assert p["_approved_by"] == ["alice"] and {"username": "alice"} in p["reviewers"
 
 # lifecycle on GitHub: gh commands, solo repo asks me to merge, stacked PRs never auto-merge into their base
 gws = lambda goal="Merge MR for #20", project="octo/greenlight": {"project": project, "forge": "github", "goal": goal, "branch": "b"}
+for checks, phase in [
+    ([run_("unit", "QUEUED")], "ci_queued"),
+    ([run_("unit", "QUEUED"), run_("lint", "IN_PROGRESS")], "ci_running"),
+    ([{"__typename": "StatusContext", "state": "PENDING", "context": "external"}], None),
+]:
+    assert greenlight.mr_summary(gws(), gh_pr(commits=roll("PENDING", *checks)))["ci_phase"] == phase
+for _status, _phase in [("pending", "ci_queued"), ("running", "ci_running"), ("failed", None)]:
+    assert greenlight.mr_summary(gws() | {"forge": "gitlab"}, gh_pr() | {"head_pipeline": {"status": _status}})["ci_phase"] == _phase
 ev = lambda m, w=None: greenlight.evaluate(w or gws(), m, None)
 # greenlight.md puts reviewed before verified (review fixes are commits, which would void a passed verify's SHA pin):
 # an unreviewed PR stops at reviewed, a reviewed one without a SHA-pinned verify pass at verified

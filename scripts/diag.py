@@ -61,6 +61,8 @@ KEYS = {"kind", "comp", "v", "run", "tool", "sub", "sub_h", "err", "msg_class", 
 STEPS = frozenset({"mr_open", "ci_green", "no_conflicts", "verified", "review_bot", "milestone", "ready", "threads",
                    "approved", "merge", "plan", "parked", "automation", "goal", "freeform", "review", "done", "error",
                    "custom", "ci", "conflicts", "draft"})
+FLOW_STATES = frozenset({"conflicts", "publish", "approval", "audit", "sibling", "ci", "ci_queued", "ci_running",
+                         "verify", "human", "working", "parked", "done", "other"})
 CLASSES = (  # first match wins: classify()
     ("rate_limit", r"rate.?limit|\b429\b|too many requests|usage limit|limit reached|out of (?:extra )?usage"),
     ("auth", r"\b401\b|\b403\b|unauthori[sz]ed|forbidden|authenticat|not logged in|log ?in|credential|token|publickey|invalid_grant|\boauth"),
@@ -375,7 +377,7 @@ def since(s):
     return time.time() - int(m[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m[2]]
 
 
-def read(after=0):
+def read(after=0, *, include_flow=False):
     """Every event, backend and (when it's on this machine) app, oldest first."""
     out = []
     for base in (path(), app_path()):
@@ -384,7 +386,8 @@ def read(after=0):
                 for line in f.read_text(errors="replace").splitlines():
                     with contextlib.suppress(ValueError):
                         e = json.loads(line)
-                        if isinstance(e, dict) and isinstance(e.get("ts", 0), (int, float)) and e.get("ts", 0) >= after:
+                        if (isinstance(e, dict) and isinstance(e.get("ts", 0), int | float)
+                                and (e.get("ts", 0) >= after or include_flow and e.get("kind") == "flow")):
                             out.append(e)
     return sorted(out, key=lambda e: e.get("ts", 0))
 
