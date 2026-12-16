@@ -1,4 +1,5 @@
 """Independent Full send rewrite review. Only the orchestrator requests a review. The push gate only verifies."""
+import hashlib
 import hmac
 import json
 import os
@@ -33,8 +34,9 @@ def _binding(row, head, target):
     return {**identity, "head": head, "onto": target, "builder": harness.canonical(builder)}
 
 
-def _file(head):
-    return fullsend.STATE / "rewrite-reviews" / f"{head}.json"
+def _file(binding):
+    digest = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+    return fullsend.STATE / "rewrite-reviews" / f"{digest}.json"
 
 
 def _mac(binding, reviewer, key):
@@ -56,8 +58,10 @@ def _key(create=False):
 def matches(row, head, target):
     if not re.fullmatch("[0-9a-f]{40}", head or ""):
         return False
-    receipt = state_io.read_json(_file(head))
-    if not isinstance(receipt, dict) or not (binding := _binding(row, head, target)):
+    if not (binding := _binding(row, head, target)):
+        return False
+    receipt = state_io.read_json(_file(binding))
+    if not isinstance(receipt, dict):
         return False
     reviewer = receipt.get("reviewer")
     if not isinstance(reviewer, str) or reviewer not in harness.H or reviewer == binding["builder"]:
@@ -75,9 +79,12 @@ def _prompt(path, binding):
     before, after = f"{target}..{old}", f"{target}..{head}"
     if audit.git(path, "rev-list", "--merges", before) != "" or audit.git(path, "rev-list", "--merges", after) != "":
         return None
-    evidence = {"goal": binding["goal"], "range-diff": audit.git(path, "range-diff", "--no-color", before, after)}
+    # range-diff uses git log internally. Override the local preference there too.
+    ranges = audit.git(path, "-c", "diff.ignoreSubmodules=none", "range-diff", "--no-color", before, after)
+    evidence = {"goal": binding["goal"], "range-diff": ranges}
     for label, rev in (("old PR", f"{target}...{old}"), ("new PR", after), ("tree diff", f"{old}..{head}")):
-        evidence[label] = audit.git(path, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--full-index", rev)
+        evidence[label] = audit.git(path, "diff", "--no-color", "--no-ext-diff", "--no-textconv",
+                                    "--full-index", "--ignore-submodules=none", "--submodule=short", rev)
     if evidence["tree diff"] == "":
         evidence["tree diff"] = "Identical trees"
     data = json.dumps(evidence, ensure_ascii=False)
@@ -125,7 +132,7 @@ def review(row, head, target):
         if binding != _binding(row, head, target):
             return None
         receipt = {"binding": binding, "reviewer": reviewer, "mac": _mac(binding, reviewer, _key(create=True))}
-        state_io.write_json_atomic(_file(head), receipt, mode=0o600)
+        state_io.write_json_atomic(_file(binding), receipt, mode=0o600)
         return True
     except (OSError, ValueError, subprocess.SubprocessError):
         return None

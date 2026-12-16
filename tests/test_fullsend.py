@@ -4304,7 +4304,10 @@ def test_rewrite_review_binding_and_signature(rewrite_review_case, gl_home):
     assert not fullsend.rebase_matches({**r, "goal": "new goal"}, head, target)
     assert not fullsend.rebase_matches({**r, "mr": {**r["mr"], "sha": target}}, head, target)
     assert not fullsend.rebase_matches({**r, "agent": {"type": "claude"}}, head, target)
-    path = gl_home / "rewrite-reviews" / f"{head}.json"
+    path, = (gl_home / "rewrite-reviews").glob("*.json")
+    other = {**r, "goal": "Squash the fixes for another goal"}
+    assert rewrite_review.review(other, head, target)
+    assert fullsend.rebase_matches(r, head, target) and fullsend.rebase_matches(other, head, target)
     receipt = json.loads(path.read_text())
     for change in ({"reviewer": "codex"}, {"reviewer": "agy"}, {"mac": "edited"}):
         path.write_text(json.dumps({**receipt, **change}))
@@ -4314,19 +4317,34 @@ def test_rewrite_review_binding_and_signature(rewrite_review_case, gl_home):
     assert not fullsend.rebase_matches(r, head, target)
 
 
-def test_reviewed_squash_push_keeps_backup_and_lease(rewrite_review_case, monkeypatch, git_repo):
+@pytest.mark.parametrize("conflict", [False, True], ids=["squash", "conflict"])
+def test_reviewed_push_keeps_backup_and_lease(rewrite_review_case, monkeypatch, git_repo, conflict, gl_home):
     import audit
     import local_gates
-    r, git, tick, _, _ = rewrite_review_case
+    r, git, tick, _, calls = rewrite_review_case
     old, target = r["mr"]["sha"], git("rev-parse", "origin/main")
-    git("reset", "--hard", target)
-    git("merge", "--squash", old)
-    git("commit", "-m", "Both fixes")
+    if conflict:
+        r["goal"] = "Rebase and keep both routes"
+        (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+        target = git("rev-parse", "HEAD")
+        git("update-ref", "refs/remotes/origin/main", target)
+        git("reset", "--hard", old)
+        git("rebase", target)
+        assert git("status", "--short") == "AA feature"
+        (Path(r["path"]) / "feature").write_text("two and one\n")
+        git("add", "feature")
+        git("-c", "core.editor=true", "rebase", "--continue")
+        assert git("show", "HEAD:flake") == "fix"
+    else:
+        git("reset", "--hard", target)
+        git("merge", "--squash", old)
+        git("commit", "-m", "Both fixes")
     head = git("rev-parse", "HEAD")
+    assert not fullsend.rebase_matches(r, head, target)
     remote = str(git_repo("remote", bare=True, commit=False))
     git("push", remote, f"{old}:refs/heads/b7")
     tick()
-    assert tick()["publish"] == head
+    assert len(calls) == 1 and tick()["publish"] == head
     monkeypatch.setattr(audit, "refresh_stale_scan", lambda *a: r)
     monkeypatch.setattr(audit, "forge_refs", lambda *a: (old, "main", target))
     monkeypatch.setattr(audit, "source_is_origin", lambda *a: True)
@@ -4383,3 +4401,23 @@ def test_rewrite_review_ambiguous_verdict_asks_owner(rewrite_review_case, raw, e
     question, = _asks()
     assert expected in question["question"] and decisions.is_open(question)
     assert not fullsend.rebase_matches(r, git("rev-parse", "HEAD"), git("rev-parse", "origin/main"))
+
+
+def test_rewrite_review_exposes_ignored_gitlink(rewrite_review_case):
+    r, git, tick, reply, calls = rewrite_review_case
+    old = r["mr"]["sha"]
+    base = git("merge-base", old, "origin/main")
+    git("update-ref", "refs/remotes/origin/main", base)
+    git("reset", "--hard", old)
+    git("update-index", "--add", "--cacheinfo", f"160000,{base},dep")
+    git("commit", "--amend", "--no-edit")
+    r["mr"]["sha"] = git("rev-parse", "HEAD")
+    git("update-ref", "refs/remotes/origin/b7", "HEAD")
+    git("reset", "--hard", old)
+    git("config", "diff.ignoreSubmodules", "all")
+    reply.update(approve=False, findings="Dropped dep")
+    tick()
+    evidence = json.loads(calls[0].splitlines()[-1])
+    assert any(marker in evidence["range-diff"] for marker in (" < ", " ! "))
+    assert f"+Subproject commit {base}" in evidence["old PR"]
+    assert f"-Subproject commit {base}" in evidence["tree diff"]
