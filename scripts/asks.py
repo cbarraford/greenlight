@@ -359,8 +359,7 @@ def diagnostic_ask(row=None, card=None, raw="", *, loop=None, ws=()):
     failed_block = "\n".join(f"- {x}" for x in failed) or "- (none recorded)"
     fresh_say = (f"This workspace has re-stuck {count} times on step {step or 'current'} in 24h. "
                  f"Take a fresh approach instead of repeating what already failed.\n\n"
-                 f"Failed approaches so far:\n{failed_block}\n\n"
-                 f"Next step: {(row.get('next') or {}).get('action') or 'move the workspace past this step'}")
+                 f"Failed approaches so far:\n{failed_block}")
     answers = [
         {"id": "fresh", "label": fresh_label, "does": fresh_does, "say": fresh_say,
          **({"avoid_agent": prev} if prev else {})},
@@ -381,6 +380,8 @@ def diagnostic_ask(row=None, card=None, raw="", *, loop=None, ws=()):
     body = _text(row, f, q)
     shown = [a["label"] for a in answers]
     return {"text": body + f"\nOptions: {' | '.join(shown)}", "options": shown, "shown": shown, "acts": answers,
+            # run_fresh reads the current action at launch. Pipeline links can change between retries.
+            "loop_snapshot": loop | {"failed": failed, "avoid_agent": prev},
             "raw": raw, "auto": None, "written": False, "loop": loop, "defer": not any_ready}
 
 
@@ -508,6 +509,7 @@ def _still_current(row):
         raise StaleAnswer("its goal changed since you were asked")
     if ((cur.get("next") or {}).get("step"), (cur.get("mr") or {}).get("sha")) != ((row.get("next") or {}).get("step"), (row.get("mr") or {}).get("sha")):
         raise StaleAnswer("its PR or step changed since you were asked")
+    return cur
 
 
 def _do(row, act, by):

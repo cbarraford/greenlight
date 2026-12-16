@@ -980,9 +980,16 @@ def test_fresh_option_keeps_runs_fallback_and_rebase_guards_and_logs_history(mem
     assert calls == []
 
     live["ag"] = None
-    monkeypatch.setattr(dash, "_launch_with_login", lambda launch_fn, agent, pick, **kw: (launch_fn(agent, None, None, retry=False), (agent, {"ok": True}, "default"))[1])
+
+    def launch_after_scan(launch_fn, agent, pick, **kw):
+        r["next"]["action"] = "Fix the new pipeline"
+        (asks.STATE / "last.json").write_text(json.dumps({"rows": [r]}))
+        return agent, launch_fn(agent, None, None, retry=False), "default"
+
+    monkeypatch.setattr(dash, "_launch_with_login", launch_after_scan)
     assert dash.run_fresh(r["name"], "Take a fresh approach", r["id"], "claude") == {"ok": True, "agent": "codex"}
     assert len(calls) == 1
+    assert "Next step: Fix the new pipeline" in calls[0][calls[0].index("--prompt") + 1]
     hist = greenlight.history_file(r["name"]).read_text()
     assert "#7 loop breaker → launched codex (not claude): Take a fresh approach" in hist
 
@@ -1067,7 +1074,7 @@ def test_fresh_option_avoids_the_full_send_model_and_refuses_a_busy_agent(member
     monkeypatch.setattr(dash, "_clear_suggest_cache", lambda *a: None)
     assert dash.run_fresh(r["name"], "Take a fresh approach", r["id"], "claude") == {"ok": True, "agent": "codex"}
     assert len(calls) == 1 and calls[0][calls[0].index("--agent") + 1] == "codex"
-    assert calls[0][calls[0].index("--prompt") + 1] == "Take a fresh approach" + dash.PUSH_RULE
+    assert calls[0][calls[0].index("--prompt") + 1] == "Take a fresh approach\n\nNext step: verification failed 3/3 rounds" + dash.PUSH_RULE
     for state in ("working", "waiting"):
         agent["state"] = state
         assert state in dash.run_fresh(r["name"], "x", r["id"], "claude")["error"]
@@ -1484,7 +1491,7 @@ def test_loop_new_attempt_supersedes_open_fork(member, gl_home, change):
 
 
 @pytest.mark.parametrize("retry", ["Stuck?", "CI timed out again"])
-def test_cli_loop_retries_share_one_answer(member, gl_home, retry):
+def test_cli_loop_retries_share_one_answer(member, gl_home, retry, monkeypatch):
     import autonomy
 
     r, _ = member
@@ -1493,10 +1500,17 @@ def test_cli_loop_retries_share_one_answer(member, gl_home, retry):
     def ping(key, text):
         greenlight.ping_cli(["--kind", "agent-stuck", "--ws", r["id"], "--key", key, text])
 
+    r["next"]["action"] = "Fix CI (pipeline failed: https://ci.example.com/1)"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
     keys = ["@stuck:footer:3", "@stuck:footer:4"]
     for key, reason in zip(keys, ["Stuck?", retry], strict=True):
         ping(key, f"{reason}\nOptions: dispatch again | leave it")
+    r["next"]["action"] = "Fix CI (pipeline failed: https://ci.example.com/2)"
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+    keys.append("@stuck:footer:5")
+    ping(keys[-1], f"{retry}\nOptions: dispatch again | leave it")
     original, = decisions.load()
+    assert "https://ci.example.com/" not in original["acts"][0]["say"]
     assert len(greenlight.outbox_events()) == 1
     assert len([a for a in autonomy.audit_log() if a.get("act") == "held"]) == 1
     events = (gl_home / "diag" / "events.jsonl").read_text().splitlines()
@@ -1505,6 +1519,13 @@ def test_cli_loop_retries_share_one_answer(member, gl_home, retry):
         assert decisions.deliver(_msg(original, "Park it"))["id"] == original["id"]
     for key in keys:
         assert orchestrate.fork_answer({"ping_key": key}, ws_state.decision_records())["id"] == original["id"]
+    live = {"worktreeId": r["id"], "displayName": r["name"], "branch": r["branch"], "comment": r["goal"]}
+    monkeypatch.setattr(dash, "live_agents", lambda: {r["id"]: (live, None)})
+    writes = []
+    monkeypatch.setattr(greenlight, "orca", lambda *args: writes.append(args) or {"ok": True})
+    assert asks.run_answers([r]) == ["footer: Park it"]
+    assert asks.run_answers([r]) == []
+    assert writes == [("worktree", "set", "--worktree", f"id:{r['id']}", "--comment", "Add a footer (parked)")]
     assert len(decisions.load()) == 1
 
 

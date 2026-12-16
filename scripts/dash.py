@@ -2612,9 +2612,10 @@ def run_fresh(name, prompt, worktree_id, avoid_agent, *, expected=None):
             if (not fresh or any(fresh.get(k) != w.get(k) for k in ("branch", "comment", "linkedPR", "linkedGitLabMR"))
                     or (active or {}).get("state") in ("working", "waiting")):
                 raise RuntimeError("The workspace changed before the fallback could start" if retry else "The workspace changed before launch")
-            asks._still_current(expected if expected is not None else row)
+            current = asks._still_current(expected if expected is not None else row)
+            action = (current.get("next") or {}).get("action") or "move the workspace past this step"
             return greenlight.orca("agent", "launch", "--agent", engine, "--worktree", f"id:{worktree_id}",
-                                   "--prompt", prompt + PUSH_RULE, *launch_flags((engine, model, effort)),
+                                   "--prompt", prompt + f"\n\nNext step: {action}" + PUSH_RULE, *launch_flags((engine, model, effort)),
                                    *(["--subscription", subscription] if subscription else []))
     a, result, sub = _launch_with_login(launch, order[0], None, fallback_order=order, defer_agent=builder or avoid,
                                         verifier=verifier, local=greenlight.is_local(w))
