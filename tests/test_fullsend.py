@@ -4056,13 +4056,19 @@ def test_codex_push_reply_cannot_erase_a_live_command_request(rewritten, monkeyp
     overlay = greenlight.agent_overlay
 
     def with_request(row, terms):
-        ask = {"kind": "command", "text": "Would you like to run the following command?", "cmd": "make lint"}
+        ask = greenlight.ade_common.prompt_ask(CODEX_RUN)
         live["agents"][0]["asking"] = row["agent"]["asking"] = ask
         overlay(row, terms)
 
     monkeypatch.setattr(greenlight, "agent_overlay", with_request)
-    scan()
+    scan(prior=CODEX_RUN)
     assert r["agent"]["asking"]["kind"] == "command" and r["next"]["owner"] == "me"
+    assert r["agent"]["asking"]["cmd"] == "git push --force-with-lease"
+    assert "git push --force-with-lease" in r["next"]["action"]
+
+    scan(["• Which branch should I use?", "", "› "], prior=CODEX_RUN)
+    assert r["agent"]["asking"]["text"] == "Which branch should I use?"
+    assert "git push" not in r["next"]["action"]
 
 
 @pytest.mark.parametrize("box", list(CODEX_BOXES))

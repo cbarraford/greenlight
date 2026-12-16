@@ -3338,12 +3338,13 @@ def _handoff_request(text):
     text = re.sub(r"\bdo\s+not\b", "do not", text, flags=re.I)
     rows = [line.strip().lstrip("⚠️ ") for line in text.splitlines()]
     report = " ".join(rows)
-    # A hard wrap can split an approval request inside a word.
+    # A hard wrap can split a word. Keep the surrounding rows for phrases like "must be granted".
     joined = [a + b for a, b in zip(rows, rows[1:])]
+    contextual = [" ".join([*rows[:i], pair, *rows[i + 2:]]) for i, pair in enumerate(joined)]
     # “You can” may wrap. A directive can also start on its own row without punctuation above it.
     return (re.search(r"\byou\b(?!\s+can\b)", report, re.I)
             or any(REPLY_ASKS_RE.search(x) or DIRECTIVE_RE.search(x) or HANDOFF_HOLD_RE.search(x) or ade_common.ASK_RE.search(x)
-                   for x in [report, *rows, *joined]))
+                   for x in [report, *rows, *joined, *contextual]))
 
 
 def _final_message(ag, visible):
@@ -3581,10 +3582,12 @@ def screen(ws, terminals):
                    session=terms[0].get("session"))
     if seen.get("ask"):
         ws["agent"]["asking"] = seen["ask"]
-    elif not (ws["agent"].get("state") == "waiting" and ((ws["agent"].get("asking") or {}).get("kind") == "question"
-              or agent_type == "codex" and seen["state"] == "waiting_for_user" and seen.get("idle_prompt"))):
-        # A question or a still-waiting Codex pane cannot clear a recorded prompt.
-        ws["agent"].pop("asking", None)
+    else:
+        # A push reply cannot supersede a pending command. Other replies can replace stale commands.
+        kind = (ws["agent"].get("asking") or {}).get("kind")
+        keep_command = kind == "command" and seen["state"] == "waiting_for_user" and push_only(seen.get("reply"))
+        if ws["agent"].get("state") != "waiting" or not (kind == "question" or keep_command):
+            ws["agent"].pop("asking", None)
     return seen
 
 
