@@ -1185,3 +1185,190 @@ def test_draft_after_merge_on_a_real_tmux_pane_genuinely_quiet_past_active_minut
         assert (r := scan())["verdict"] == "skip" and r["reason"] == "MR #326 closed, but its agent holds text you haven't sent"
     finally:
         subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True)
+
+
+def _gh_repo(project="octo/app"):
+    r = _repo(project)
+    r.host, r.base, r.default = "github.com", "origin/main", "main"
+    return r
+
+
+def _gh_world(prs, timeline_pages=None, objects=None, graphql_fn=None):
+    """Fake GitHub PR + GraphQL + git world routed through cleanup.run()."""
+    world = World()
+    base_run = world.run
+    timeline_pages = timeline_pages or {}  # (pr_number, after_cursor) -> payload dict or Exception
+    objects = objects or {}  # oid -> {"__typename": "Commit", "oid": oid} | None | Exception
+
+    def gh_run(cmd, cwd=None, timeout=60, check=True):
+        if cmd[0] != "gh":
+            return base_run(cmd, cwd=cwd, timeout=timeout, check=check)
+        world.calls.append(cmd)
+        if cmd[:3] == ["gh", "pr", "view"]:
+            pr = next(p for p in prs if str(p["number"]) == cmd[3])
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(pr), "")
+        if cmd[:3] == ["gh", "pr", "list"]:
+            head = cmd[cmd.index("--head") + 1]
+            return subprocess.CompletedProcess(cmd, 0, json.dumps([p for p in prs if p["headRefName"] == head]), "")
+        if cmd[:3] == ["gh", "api", "graphql"]:
+            if graphql_fn is not None:
+                res = graphql_fn(cmd)
+                if isinstance(res, Exception):
+                    raise res
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(res), "")
+            params = {}
+            for i, tok in enumerate(cmd):
+                if tok in ("-f", "-F") and i + 1 < len(cmd) and "=" in cmd[i + 1]:
+                    k, v = cmd[i + 1].split("=", 1)
+                    params[k] = v
+            if "oid" in params:
+                val = objects.get(params["oid"])
+                if isinstance(val, Exception):
+                    raise val
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"repository": {"object": val}}}), "")
+            res = timeline_pages.get((int(params["n"]), params.get("after")))
+            if isinstance(res, Exception):
+                raise res
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(res), "")
+        raise AssertionError(cmd)
+
+    world.run = gh_run
+    return world
+
+
+def _gh_pr(number, state="MERGED", branch="fix/force-push", head_oid="aa782128" * 5):
+    return {
+        "number": number,
+        "state": state,
+        "headRefOid": head_oid,
+        "headRefName": branch,
+        "author": {"login": "octocat"},
+        "latestReviews": [],
+        "mergedAt": "2026-01-01T00:00:00Z" if state == "MERGED" else None,
+        "baseRefName": "main",
+    }
+
+
+def _tl_page(nodes, has_next=False, cursor=None):
+    return {
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "timelineItems": {
+                        "pageInfo": {"hasNextPage": has_next, "endCursor": cursor},
+                        "nodes": nodes,
+                    }
+                }
+            }
+        }
+    }
+
+
+def test_github_force_push_verified_head_on_later_page(gl_home):
+    prev_oid = "b7d5a670c13a2a601c9b6a1f8c4e8932b28fdefb"
+    final_oid = "aa7821286ad3d26134f6b7e6e4e3baf95dafd156"
+    world = _gh_world(
+        [_gh_pr(610, "MERGED", "codex-limit", head_oid=final_oid)],
+        timeline_pages={
+            (610, None): _tl_page(
+                [{"beforeCommit": {"oid": "1" * 40}, "afterCommit": {"oid": "2" * 40}}],
+                has_next=True,
+                cursor="cur-page-1",
+            ),
+            (610, "cur-page-1"): _tl_page(
+                [{"beforeCommit": {"oid": prev_oid}, "afterCommit": {"oid": final_oid}}],
+                has_next=False,
+                cursor="cur-page-2",
+            ),
+        },
+        objects={prev_oid: {"__typename": "Commit", "oid": prev_oid}},
+    )
+    wt = {"path": "/w/codex-limit", "branch": "refs/heads/codex-limit", "linkedPR": 610}
+    world.tree("/w/codex-limit", tip=prev_oid, merge="codex-limit", unpushed=True)
+    assert _evaluate(world, wt, _gh_repo()) == ("candidate", "MR #610 merged")
+    graphql_calls = [c for c in world.calls if c[:3] == ["gh", "api", "graphql"]]
+    assert any("after=cur-page-1" in c for c in graphql_calls)
+
+    # existing safety checks still apply when the previous head is verified
+    world.tree("/w/codex-limit", tip=prev_oid, merge="codex-limit", unpushed=True, dirty=True)
+    assert _evaluate(world, wt, _gh_repo()) == ("skip", "MR #610 merged, but has uncommitted/untracked changes")
+
+    # cheap head match short-circuits before any GraphQL call
+    world.calls.clear()
+    world.tree("/w/codex-limit", tip=final_oid, merge="codex-limit")
+    assert _evaluate(world, wt, _gh_repo()) == ("candidate", "MR #610 merged")
+    assert not any(c[:3] == ["gh", "api", "graphql"] for c in world.calls)
+
+
+def test_github_force_push_skips_unrelated_unpublished_commit(gl_home):
+    prev_oid = "b7d5a670c13a2a601c9b6a1f8c4e8932b28fdefb"
+    final_oid = "aa7821286ad3d26134f6b7e6e4e3baf95dafd156"
+    local_oid = "deadbeef" * 5
+    world = _gh_world(
+        [_gh_pr(610, "MERGED", "codex-limit", head_oid=final_oid)],
+        timeline_pages={(610, None): _tl_page([{"beforeCommit": {"oid": prev_oid}, "afterCommit": {"oid": final_oid}}])},
+        objects={local_oid: {"__typename": "Commit", "oid": local_oid}},
+    )
+    wt = {"path": "/w/codex-limit", "branch": "refs/heads/codex-limit", "linkedPR": 610}
+    # neither an unrelated commit nor a mere ancestor matches (exact commit ID required)
+    world.tree("/w/codex-limit", tip=local_oid, merge="codex-limit", unpushed=True, ancestors=[(local_oid, prev_oid)])
+    assert _evaluate(world, wt, _gh_repo()) == ("skip", "MR #610 merged, but local commits aren't in the MR head or any remote")
+    assert not any("oid=" in tok for c in world.calls for tok in c)
+
+
+def test_github_force_push_skips_missing_or_unavailable_timeline(gl_home):
+    prev_oid = "b7d5a670c13a2a601c9b6a1f8c4e8932b28fdefb"
+    final_oid = "aa7821286ad3d26134f6b7e6e4e3baf95dafd156"
+    wt = {"path": "/w/codex-limit", "branch": "refs/heads/codex-limit", "linkedPR": 610}
+    expected = ("skip", "MR #610 merged, but local commits aren't in the MR head or any remote")
+
+    for pages in (
+        {(610, None): RuntimeError("gh api graphql: 502 Bad Gateway")},
+        {(610, None): {"errors": [{"message": "API rate limit exceeded"}]}},
+        {(610, None): {"data": {"repository": {"pullRequest": None}}}},
+        {(610, None): _tl_page([{"beforeCommit": None, "afterCommit": {"oid": final_oid}}])},
+        {
+            (610, None): _tl_page([{"beforeCommit": {"oid": prev_oid}}], has_next=True, cursor="c1"),
+            (610, "c1"): RuntimeError("gh api graphql: timeout on page 2"),
+        },
+        {(610, None): _tl_page([{"beforeCommit": {"oid": prev_oid}}], has_next=True, cursor="")},
+    ):
+        world = _gh_world(
+            [_gh_pr(610, "MERGED", "codex-limit", head_oid=final_oid)],
+            timeline_pages=pages,
+            objects={prev_oid: {"__typename": "Commit", "oid": prev_oid}},
+        )
+        world.tree("/w/codex-limit", tip=prev_oid, merge="codex-limit", unpushed=True)
+        assert _evaluate(world, wt, _gh_repo()) == expected
+
+
+def test_github_force_push_skips_when_recoverability_is_uncertain(gl_home):
+    prev_oid = "b7d5a670c13a2a601c9b6a1f8c4e8932b28fdefb"
+    final_oid = "aa7821286ad3d26134f6b7e6e4e3baf95dafd156"
+    wt = {"path": "/w/codex-limit", "branch": "refs/heads/codex-limit", "linkedPR": 610}
+    timeline = {(610, None): _tl_page([{"beforeCommit": {"oid": prev_oid}, "afterCommit": {"oid": final_oid}}])}
+    merged_skip = ("skip", "MR #610 merged, but local commits aren't in the MR head or any remote")
+
+    # commit object missing (GC'd / deleted fork), GraphQL error, wrong type, or mismatched oid -> skip
+    for obj in (
+        None,
+        RuntimeError("gh api graphql: 503 Service Unavailable"),
+        {"__typename": "Blob", "oid": prev_oid},
+        {"__typename": "Commit", "oid": "0" * 40},
+    ):
+        world = _gh_world([_gh_pr(610, "MERGED", "codex-limit", head_oid=final_oid)], timeline_pages=timeline, objects={prev_oid: obj})
+        world.tree("/w/codex-limit", tip=prev_oid, merge="codex-limit", unpushed=True)
+        assert _evaluate(world, wt, _gh_repo()) == merged_skip
+
+    # closed (unmerged) PR: force-pushed commit neither landed nor has a ref -> skip without trusting timeline
+    closed_world = _gh_world(
+        [_gh_pr(610, "CLOSED", "codex-limit", head_oid=final_oid)],
+        timeline_pages=timeline,
+        objects={prev_oid: {"__typename": "Commit", "oid": prev_oid}},
+    )
+    closed_world.tree("/w/codex-limit", tip=prev_oid, merge="codex-limit", unpushed=True)
+    assert _evaluate(closed_world, wt, _gh_repo()) == (
+        "skip",
+        "MR #610 closed, but local commits aren't in the MR head or any remote",
+    )
+    assert not any(c[:3] == ["gh", "api", "graphql"] for c in closed_world.calls)

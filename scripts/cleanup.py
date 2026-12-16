@@ -67,6 +67,19 @@ LOG = greenlight.STATE / "log.jsonl"
 NOW_MS = time.time() * 1000
 MR_REF = re.compile(r"^(?:Review|Merge) [!#](\d+)\b")  # greenlight's workspace comments: "Review !1768: ..." / "Merge #12: ..."
 MR_BRANCH = re.compile(r"^mr-(\d+)$")  # review checkouts of someone else's MR: `mr-1768`
+GH_FORCE_PUSH_QUERY = (
+    "query($owner:String!,$name:String!,$n:Int!,$after:String){"
+    "repository(owner:$owner,name:$name){"
+    "pullRequest(number:$n){"
+    "timelineItems(first:100,after:$after,itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]){"
+    "pageInfo{hasNextPage endCursor}"
+    "nodes{... on HeadRefForcePushedEvent{beforeCommit{oid} afterCommit{oid}}}"
+    "}}}}"
+)
+GH_COMMIT_QUERY = (
+    "query($owner:String!,$name:String!,$oid:GitObjectID!){"
+    "repository(owner:$owner,name:$name){object(oid:$oid){__typename oid}}}"
+)
 
 _CACHE_LOCK = threading.Lock()
 _GH_ME_LOCK = threading.Lock()
@@ -192,14 +205,95 @@ class Repo:
                              else p["state"].lower()} for p in reversed(ps)}
         return sorted(out.values(), key=lambda m: -m["iid"])
 
+    def _gh_graphql(self, query, fields=(), raw=()):
+        """Run a read-only GitHub GraphQL query for this repo; returns `data` dict or None on any failure."""
+        if self.host != "github.com" or "/" not in self.project:
+            return None
+        owner, name = self.project.split("/", 1)
+        cmd = ["gh", "api", "graphql", "-f", f"owner={owner}", "-f", f"name={name}", "-f", f"query={query}"]
+        for k, v in fields:
+            cmd += ["-F", f"{k}={v}"]
+        for k, v in raw:
+            cmd += ["-f", f"{k}={v}"]
+        try:
+            payload = json.loads(run(cmd).stdout)
+        except (RuntimeError, ValueError, TypeError):
+            return None
+        if not isinstance(payload, dict) or payload.get("errors"):
+            return None
+        data = payload.get("data")
+        return data if isinstance(data, dict) else None
+
+    def _gh_pushed_heads(self, iid):
+        """Paginate a GitHub PR's force-push timeline; fail closed ([]) on missing or incomplete evidence."""
+        heads: list[str] = []
+        seen: set[str] = set()
+        seen_cursors: set[str] = set()
+        after: str | None = None
+        while True:
+            raw = [("after", after)] if after is not None else []
+            data = self._gh_graphql(GH_FORCE_PUSH_QUERY, fields=[("n", iid)], raw=raw)
+            timeline = (((data or {}).get("repository") or {}).get("pullRequest") or {}).get("timelineItems")
+            if not isinstance(timeline, dict) or not isinstance(timeline.get("nodes"), list):
+                return []
+            for oid in _force_push_oids(timeline["nodes"]):
+                if oid not in seen:
+                    seen.add(oid)
+                    heads.append(oid)
+            page_info = timeline.get("pageInfo")
+            if not isinstance(page_info, dict):
+                return []
+            if not page_info.get("hasNextPage"):
+                return heads
+            cursor = page_info.get("endCursor")
+            if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+                return []
+            seen_cursors.add(cursor)
+            after = cursor
+
     def pushed_heads(self, iid):
-        """Every head the MR has had (GitLab diff versions). GitLab rebases an MR before merging and then
-        deletes its branch, so a checkout of an earlier push is in neither the final head nor any remote."""
-        if self.host != "gitlab.com":
-            return []
-        pid = urllib.parse.quote(self.project, safe="")
-        vs = json.loads(run(["glab", "api", f"projects/{pid}/merge_requests/{iid}/versions?per_page=100"]).stdout)
-        return [v["head_commit_sha"] for v in vs if v.get("head_commit_sha")]
+        """Every head the MR/PR has had: GitLab diff versions, or GitHub force-push timeline commits.
+        GitLab rebases an MR before merging and deletes its branch; GitHub force-pushes replace the PR head."""
+        if self.host == "gitlab.com":
+            pid = urllib.parse.quote(self.project, safe="")
+            vs = json.loads(run(["glab", "api", f"projects/{pid}/merge_requests/{iid}/versions?per_page=100"]).stdout)
+            return [v["head_commit_sha"] for v in vs if v.get("head_commit_sha")]
+        if self.host == "github.com":
+            return self._gh_pushed_heads(iid)
+        return []
+
+    def commit_recoverable(self, sha):
+        """Whether `sha` currently resolves as a Commit object in this GitHub repository."""
+        if not sha or self.host != "github.com":
+            return False
+        data = self._gh_graphql(GH_COMMIT_QUERY, raw=[("oid", sha)])
+        obj = ((data or {}).get("repository") or {}).get("object")
+        return isinstance(obj, dict) and obj.get("__typename") == "Commit" and obj.get("oid") == sha
+
+
+def _force_push_oids(nodes):
+    """Extract non-empty commit OIDs from GitHub HeadRefForcePushedEvent nodes."""
+    oids = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        for key in ("beforeCommit", "afterCommit"):
+            commit = node.get(key)
+            oid = commit.get("oid") if isinstance(commit, dict) else None
+            if isinstance(oid, str) and oid:
+                oids.append(oid)
+    return oids
+
+
+def _pushed_head_safe(repo, tip, finished, contains):
+    """Whether `tip` matches an earlier pushed head of a finished MR/PR.
+    GitLab keeps permanent diff versions (ancestry is safe). GitHub force-push commits have no ref and
+    prove neither that changes landed on a closed PR nor that the commit wasn't GC'd, so require a
+    merged or approved-by-me PR, an exact commit ID match, and a live Commit object in the repository."""
+    if repo.host == "github.com":
+        eligible = [m for m in finished if m["state"] in ("merged", "approved by me")]
+        return any(tip in repo.pushed_heads(m["iid"]) for m in eligible) and repo.commit_recoverable(tip)
+    return any(contains(sha) for m in finished for sha in repo.pushed_heads(m["iid"]))
 
 
 def _ms(iso):
@@ -436,7 +530,7 @@ def evaluate(wt, repo, busy):
         safe = (any(contains(m["sha"]) for m in finished)
                 or not git(path, "rev-list", "-1", tip, "--not", "--remotes")
                 or (newest["state"] == "merged" and squash_landed(path, tip, base))
-                or any(contains(sha) for m in finished for sha in repo.pushed_heads(m["iid"])))
+                or _pushed_head_safe(repo, tip, finished, contains))
         if not safe:
             return "skip", f"{reason}, but local commits aren't in the MR head or any remote"
     elif not branch:
