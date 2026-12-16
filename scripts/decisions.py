@@ -208,7 +208,7 @@ def _reuse_loop(recs, rec, key):
 def _new_attempt(old, new):
     before, after = old.get("loop_snapshot"), new.get("loop_snapshot")
     return (before and after and old.get("worktree_id") and old["worktree_id"] == new.get("worktree_id")
-            and before.get("attempts") != after.get("attempts"))
+            and any(before.get(k) != after.get(k) for k in ("attempts", "failed")))
 
 
 def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None, infer_ws=True, extra=None):

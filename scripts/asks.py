@@ -330,8 +330,13 @@ def _loop_tried(card):
 
 def _attempts(card):
     """Dispatch identity survives scan activity, progress updates and changing pipeline links."""
-    return [[d.get(k) for k in ("ts", "step", "sig", "agent", "source", "subscription", "pending")]
+    return [[d.get(k) for k in ("ts", "step", "sig", "agent", "source", "subscription", "pending", "quota")]
             for d in card.get("dispatches") or [] if isinstance(d, dict)]
+
+
+def _failure_digest(card):
+    """Include failures beyond the clipped preview without copying full logs into the decision."""
+    return hashlib.sha256(json.dumps(card.get("failed_approaches") or []).encode()).hexdigest()
 
 
 def attempts_current(snapshot):
@@ -339,7 +344,9 @@ def attempts_current(snapshot):
     if not snapshot.get("card"):
         return False
     card = ws_state.load(snapshot["card"])
-    return (not card.get("id") or card["id"] == snapshot.get("worktree_id")) and _attempts(card) == snapshot.get("attempts")
+    return ((not card.get("id") or card["id"] == snapshot.get("worktree_id"))
+            and _attempts(card) == snapshot.get("attempts")
+            and _failure_digest(card) == snapshot.get("failed"))
 
 
 def diagnostic_ask(row=None, card=None, raw="", *, loop=None, ws=()):
@@ -395,7 +402,7 @@ def diagnostic_ask(row=None, card=None, raw="", *, loop=None, ws=()):
     shown = [a["label"] for a in answers]
     return {"text": body + f"\nOptions: {' | '.join(shown)}", "options": shown, "shown": shown, "acts": answers,
             # run_fresh reads the current action at launch. Pipeline links can change between retries.
-            "loop_snapshot": loop | {"attempts": _attempts(card), "failed": failed, "avoid_agent": prev},
+            "loop_snapshot": loop | {"attempts": _attempts(card), "failed": _failure_digest(card), "avoid_agent": prev},
             "raw": raw, "auto": None, "written": False, "loop": loop, "defer": not any_ready}
 
 

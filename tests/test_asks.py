@@ -1570,16 +1570,15 @@ def test_cli_loop_custom_options_stay_manual(member, gl_home, options):
 @pytest.mark.usefixtures("signed_in_agents")
 def test_loop_retry_takes_over_an_existing_key(member, gl_home, original_first):
     r, _ = member
-    card = _tripped_loop(r, gl_home)
+    _tripped_loop(r, gl_home)
 
     def fork(key, why):
         return _ask(r, f"{why}?\nOptions: dispatch again | leave it", key=key, kind="agent-stuck", ask=True)["asked"]
 
     if original_first:
         original = fork("@one", "Stuck")
-    ws_state.save(card | {"failed_approaches": ["Retrying the same job failed"]})
-    other = fork("@two", "Different situation")
-    ws_state.save(card)
+    # A separate question owns the second key until the diagnostic takes it over.
+    other = _ask(r, "Publish commits?\nOptions: Push it | Leave it", key="@two", kind="agent-stuck", ask=True)["asked"]
     if not original_first:
         original = fork("@one", "Stuck")
     assert fork("@two", "Stuck") == original
@@ -1666,12 +1665,31 @@ def test_withdraw_after_loop_delivery_recovered_under_alias(member, gl_home, mon
     assert any(e.get("resolve") == "@stuck:footer:b" for e in greenlight.outbox_events()[before:])
 
 
+def _loop_with_spare_dispatch(r, gl_home):
+    # Keep the loop tripped even when one launch is later attributed to quota.
+    card = _tripped_loop(r, gl_home)
+    card["dispatches"].insert(0, card["dispatches"][0] | {"ts": int(time.time()), "sig": "ci@4"})
+    ws_state.save(card)
+    return card
+
+
+def _change_evidence(card, change):
+    if change == "failed":
+        card["failed_approaches"] = ["Retrying the job failed"]
+    elif change == "clipped":
+        card["failed_approaches"] = ["x" * 300 + "second failure"]
+    else:
+        card["dispatches"][0]["quota"] = True
+    ws_state.save(card)
+
+
+@pytest.mark.parametrize("change", ["dispatch", "failed", "quota"])
 @pytest.mark.parametrize("when", ["open", "queued", "before_ping", "live"])
 @pytest.mark.parametrize("choice", ["Park it", "Try another harness or model"])
 @pytest.mark.usefixtures("signed_in_agents")
-def test_loop_dispatch_invalidates_old_actions_across_keys(member, gl_home, monkeypatch, when, choice):
+def test_loop_dispatch_invalidates_old_actions_across_keys(member, gl_home, monkeypatch, when, choice, change):
     r, _ = member
-    card = _tripped_loop(r, gl_home)
+    card = _tripped_loop(r, gl_home) if change == "dispatch" else _loop_with_spare_dispatch(r, gl_home)
 
     def ping(key):
         greenlight.ping_cli(["--kind", "agent-stuck", "--ws", r["id"], "--key", "@stuck:footer:" + key,
@@ -1684,6 +1702,8 @@ def test_loop_dispatch_invalidates_old_actions_across_keys(member, gl_home, monk
         assert decisions.deliver(reply)["did"] == "tick"
 
     def advance():
+        if change != "dispatch":
+            return _change_evidence(card, change)
         dispatches = card["dispatches"]
         dispatches.insert(0, dispatches[0] | {"agent": "codex", "ts": int(time.time())})
         if when != "open":
@@ -1736,16 +1756,19 @@ def test_failed_loop_action_keeps_dispatch_history_on_retry(member, gl_home, mon
 
 @pytest.mark.usefixtures("signed_in_agents")
 @pytest.mark.parametrize("answer", ["Narrow the goal", "Check the footer bounds"])
-@pytest.mark.parametrize("change", ["sha", "goal", "step", "branch", "attempt", "none"])
+@pytest.mark.parametrize("change", ["sha", "goal", "step", "branch", "attempt", "failed", "quota", "clipped", "none"])
 def test_loop_chief_reply_requires_current_situation(member, gl_home, answer, change):
     import autonomy
 
     r, _ = member
-    card = _tripped_loop(r, gl_home)
+    card = _loop_with_spare_dispatch(r, gl_home) if change == "quota" else _tripped_loop(r, gl_home)
 
     def ping(key):
         return _ask(r, "Stuck?\nOptions: dispatch again | leave it", key="@stuck:" + key, kind="agent-stuck")
 
+    if change == "clipped":
+        card["failed_approaches"] = ["x" * 300 + "first failure"]
+        ws_state.save(card)
     ping("A")
     old, = decisions.load()
     reply = _msg(old, answer)
@@ -1753,7 +1776,9 @@ def test_loop_chief_reply_requires_current_situation(member, gl_home, answer, ch
         assert decisions.deliver(reply)["did"] == "chief"
         assert autonomy.loop_state("agent-stuck", row=r) is None
         return
-    if change == "attempt":
+    if change in ("failed", "quota", "clipped"):
+        _change_evidence(card, change)
+    elif change == "attempt":
         card["dispatches"][0]["agent"] = "codex"
         ws_state.save(card)
     else:
@@ -1766,6 +1791,8 @@ def test_loop_chief_reply_requires_current_situation(member, gl_home, answer, ch
         return
     ping("B")
     current = decisions.load()[-1]
+    if change in ("failed", "quota", "clipped"):
+        assert decisions.load()[0]["closed"] == "superseded"
     assert current["id"] != old["id"] and decisions.is_open(current)
     assert decisions.deliver(reply)["did"] == "stale"
     assert autonomy.loop_state("agent-stuck", row=r)["count"] == 2

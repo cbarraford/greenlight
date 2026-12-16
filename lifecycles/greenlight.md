@@ -33,6 +33,7 @@ Options: `automerge`
 
 ## Checklist
 - Save a loop diagnostic, change only the PR head and reply with “Narrow the goal” or a typed hint before and after a new ping. Both replies must be stale and the next retry must keep the current diagnostic open without auto-dispatch.
+- Change only the failed approaches (including edits beyond the visible preview) or mark one of four dispatches as quota-lost. Before and after a new ping on another key, check that old Chief replies cannot reset the loop and queued Park or fresh actions never run. Only the newest diagnostic should stay open.
 - After another dispatch on a different harness, ask under a new key and answer the earlier diagnostic. Repeat with Park and fresh launch queued before dispatch, including a dispatch during live lookup. Only the new question should remain actionable.
 - Retry an open loop diagnostic with both a new ping key and a different failure message on the same snapshot. Before answering, change only the pipeline URL in next.action and retry under a third key with the same dispatches. Expect one banner, one held guard event and one held audit entry. Answer Park once and check all three keys find that answer.
 - For loop diagnostics, save an inbox reply, change only the head and ask under another key. Check that the newer question stays open. Withdraw a shared question by its second key and check the original banner closes. Switch branches before Park or a fresh launch, with and without a rescan, and check neither action runs.
