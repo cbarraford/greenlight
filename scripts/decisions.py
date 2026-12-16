@@ -4,9 +4,9 @@
 One JSON object per line in ~/.greenlight/decisions.jsonl. The answer is written into the question's own record:
 
     {"id", "ts", "via": "ping" | "chat" | "ask", "key", "kind", "question", "options": [...],
-     "workspace", "repo", "role", "step", "owner", "mr",    # the workspace it's about, as of the last scan
+     "workspace", "repo", "role", "step", "owner", "mr", "mr_host",  # the workspace it's about, as of the last scan
      "workspaces": [{...}, ...],                           # only when it's about several: the fields above then hold what they share
-     "answer", "answered", "answer_via", "choice",         # choice: the option picked (its index), None for a typed answer
+     "answer", "answered", "answered_ns", "answer_via", "choice",  # choice: the option picked (its index), None if typed
      "closed",                                             # ended with no answer: "superseded", "dismissed" (the inbox's ✕) or "resolved: <why>"
      "proposal"}                                           # autonomy.py's guess before it was asked: {choice, index, prob, tier, provider}; pings of a known kind only
 
@@ -29,13 +29,14 @@ import re
 import sys
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 
 STATE = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
-FIELDS = ("workspace", "worktree_id", "repo", "forge", "branch", "role", "step", "owner", "mr", "goal", "sha", "target_branch")
+FIELDS = ("workspace", "worktree_id", "repo", "forge", "branch", "role", "step", "owner", "mr", "mr_host", "_stale_forge", "goal", "sha", "target_branch")
 # what the app sends for an answer to a ping: Greenlight.swift answer() and reply(to:)
 REPLY = {"inbox": '(Replying to your question: "', "notification": '(Replying to your notification: "'}
 REPLY_RE = re.compile(r'\(Replying to your (?:question|notification): "(.*)"\)\n(.*)', re.S)
@@ -124,7 +125,12 @@ def rows():
 def situation(r):
     """A scan row as the situation a question was asked in."""
     mr, nxt = r.get("mr") or {}, r.get("next") or {}
-    return {"workspace": r["name"], "worktree_id": r["id"], "repo": r.get("project"), "role": mr.get("role"), "step": nxt.get("step"),
+    try:
+        host = urllib.parse.urlsplit(str(mr.get("web_url") or "").strip()).hostname or ""
+    except ValueError:
+        host = ""
+    return {"_stale_forge": bool(r.get("_stale_forge")), "mr_host": host,
+            "workspace": r["name"], "worktree_id": r["id"], "repo": r.get("project"), "role": mr.get("role"), "step": nxt.get("step"),
             "owner": nxt.get("owner"), "mr": mr.get("ref"), "goal": r.get("goal"), "sha": mr.get("sha"),
             "target_branch": mr.get("target_branch"), "forge": r.get("forge"), "branch": r.get("branch")}
 
@@ -268,7 +274,10 @@ def _pick(r, text):
 
 def settle(r, text, via, now=False):
     """Record the answer. now: its workspace's micro-tick is due at once (deliver: the tick carries it out), not debounced."""
-    r.update(answer=text, answered=int(time.time()), answer_via=via, choice=choice(r["options"], text), closed=None)
+    t = time.time()  # answered_ns orders answers within one second (tasks.py: an answer just after a task starts)
+    ns = int(t) * 1_000_000_000 + round((t - int(t)) * 1_000_000_000)
+    r.update(answer=text, answered=ns // 1_000_000_000, answered_ns=ns, answer_via=via, choice=choice(r["options"], text),
+             closed=None)
     _pick(r, text)
     with contextlib.suppress(Exception):  # an answer moves its workspace within a minute, not at the next scheduled tick
         import microtick  # noqa: PLC0415 - stdlib + diag only, like this module

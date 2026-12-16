@@ -548,7 +548,7 @@ def ci_reruns(card, within, now=None):
     """{job id: when} the forge accepted a retry of it, for those in the last `within` s (card "ci_rerun")."""
     now = time.time() if now is None else now
     rec = card.get("ci_rerun")
-    return {k: t for k, t in rec.items() if isinstance(t, (int, float)) and now - t < within} if isinstance(rec, dict) else {}
+    return {k: t for k, t in rec.items() if isinstance(t, int | float) and now - t < within} if isinstance(rec, dict) else {}
 
 
 def start_ci_job(name, jid, jobs, charged, cap):
@@ -954,6 +954,11 @@ def answered(recs, row, since=0, allow_untagged=True):
     """The user's answers about this workspace, newest first: 'question → answer'."""
     out = []
     for r in recs:
+        at = r.get("answered")
+        if at is None or (at == 0 and at is not False):
+            at = r.get("ts", 0)  # legacy answers can have a zero timestamp
+        if isinstance(at, bool) or not isinstance(at, int | float) or not 0 <= at < 10**11:
+            continue  # malformed epoch seconds cannot order answers or establish recency
         targets = [r] + (r.get("workspaces") or [])
         mr_ref = (row.get("mr") or {}).get("ref")
         matched = False
@@ -972,13 +977,13 @@ def answered(recs, row, since=0, allow_untagged=True):
                 continue  # an unscoped historical approval cannot authorize a different target
             if mr_ref is None and t.get("branch", r.get("branch")) != row.get("branch"):
                 continue  # a free-form answer belongs to the branch on which it was asked
-            if goal_tag is None and (not allow_untagged or (r.get("answered") or r.get("ts") or 0) < since):
+            if goal_tag is None and (not allow_untagged or at < since):
                 continue
             matched = True
             break
         if r.get("answer") and matched:
             q = " ".join((r.get("question") or "").split())
-            out.append((r.get("answered") or r.get("ts") or 0, f"{q[:140]} → {' '.join(str(r['answer']).split())[:120]}"))
+            out.append((at, f"{q[:140]} → {' '.join(str(r['answer']).split())[:120]}"))
     return [t for _, t in sorted(out, reverse=True)]
 
 
@@ -1024,7 +1029,7 @@ def emit_step_move(row, transitions, old_stage, new_stage, now):
         diag.event("step_move", ws_h=diag.h(row.get("name")), repo_h=diag.h(row.get("project")),
                    wt_h=diag.h(os.path.realpath(path)) if path else None,
                    step=step_tok, step_h=step_h, to=diag.step_token(new)[0],
-                   secs=max(0, now - since) if isinstance(since, (int, float)) else None)
+                   secs=max(0, now - since) if isinstance(since, int | float) else None)
     except Exception:  # noqa: BLE001 - the trail never breaks the card
         pass
 

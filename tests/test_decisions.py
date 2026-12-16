@@ -67,6 +67,8 @@ def test_ping_inbox_answer_and_inferred_kinds(decisions_env):
         "step": "merge",
         "owner": "me",
         "mr": "!101",
+        "mr_host": "",
+        "_stale_forge": False,
         "goal": None,
         "sha": None,
         "target_branch": None,

@@ -4067,6 +4067,40 @@ def _scan_tick(out, workspace, generation):
     return rows, peers
 
 
+def task_forge_state(kind, project, number, forge):
+    """'closed' or 'opened' for an MR ("mr") or issue a Chief task links (tasks.forge_evidence), ("merged", its merge time)
+    for a merged MR, None when unknown."""
+    try:
+        if forge == "github":
+            got = json.loads(greenlight.run(["gh", "api", f"repos/{project}/{'pulls' if kind == 'mr' else 'issues'}/{number}"],
+                                            timeout=45, tries=2))
+            if kind == "mr" and got.get("merged_at"):
+                return "merged", got["merged_at"]
+            return {"open": "opened"}.get(got.get("state"), got.get("state"))
+        got = greenlight.gl(f"projects/{greenlight.pid(project)}/{'merge_requests' if kind == 'mr' else 'issues'}/{number}")
+        return ("merged", got.get("merged_at")) if got.get("state") == "merged" else got.get("state")
+    except Exception:  # noqa: BLE001 - a lookup that fails only means the task is checked again next hour
+        return None
+
+
+def task_judge(state, question):
+    import decide  # noqa: PLC0415 - System One, only for a `manual` task's daily recheck
+    return decide.bool(state, question)
+
+
+def phase_tasks(peers, rows, workspace=None):
+    """Chief's task watch (tasks.check): close done tasks with evidence, one ping per stall. A micro-tick looks only at its
+    workspace's tasks and never decides a workspace is gone (its scan is one row)."""
+    import tasks  # noqa: PLC0415
+    try:
+        with contextlib.redirect_stdout(sys.stderr):  # a ping's "skipped: …" line never lands in tick --json's stdout
+            done = tasks.check(peers, full=not workspace, only=rows if workspace else None, ping=greenlight.ping,
+                               forge=task_forge_state, judge=task_judge, resolve=greenlight.resolve)
+        return {"ok": True, "done": done}
+    except Exception as e:  # noqa: BLE001 - the task watch never stops the tick
+        return {"ok": False, "error": str(e)[:200]}
+
+
 def tick(workspace=None, generation=None):
     """One orchestrator run. A micro-tick only acts on its workspace and runs cleanup if it finished."""
     global _gate_deadline
@@ -4104,6 +4138,7 @@ def tick(workspace=None, generation=None):
     done = act(peers, cards, acts)
     failures = [d for d in done if d.startswith("FAILED ") or " failed on " in d]
     out["phases"]["act"] = {"ok": not failures, "done": done}
+    out["phases"]["tasks"] = phase_tasks(peers, rows, workspace)  # after the plan acted, before cleanup drops a merged row
     code = 0
     if not workspace or (any(r["next"]["owner"] == "done" for r in rows) and not cleanup_ran_lately()):
         code, text = script("cleanup.py", "apply")
@@ -4150,6 +4185,7 @@ def show(out):
     lines += ph.get("fs_bases", {}).get("joined", [])
     lines += ph.get("watchdog", {}).get("done", [])
     lines += ph.get("act", {}).get("done", [])
+    lines += ph.get("tasks", {}).get("done", [])
     lines += [f"deleted {l[4:]}" for l in (ph.get("cleanup", {}).get("out") or "").splitlines() if l.startswith("- ✓")]
     moved = ph.get("cards", {}).get("moved", [])
     new = [m for m in moved if ": (new) → " in m]

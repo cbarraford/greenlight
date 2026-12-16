@@ -582,6 +582,12 @@ assert p["target_branch"] == "main" and p["_default_branch"] == "main" and p["la
 assert p["reviewers"] == [{"username": "bob"}]
 assert gh_pr(isDraft=True)["detailed_merge_status"] == "draft_status"
 assert gh_pr(state="MERGED")["state"] == "merged" and gh_pr(state="CLOSED")["state"] == "closed"
+# the merge time rides into last.json's row (tasks.py's mr_merged evidence names it), for both forges; open: None
+assert "mergedAt" in greenlight.GH_PR_QUERY and p["merged_at"] is None
+_merged = gh_pr(state="MERGED", mergedAt="2026-12-14T19:48:17Z")
+assert greenlight.mr_summary({"forge": "github", "project": "octo/greenlight"}, _merged)["merged_at"] == "2026-12-14T19:48:17Z"
+assert greenlight.mr_summary({"forge": "gitlab", "project": "g/p"}, {"iid": 1, "state": "merged", "merged_at": "2026-12-14T10:00:00Z",
+                              "author": {"username": "x"}})["merged_at"] == "2026-12-14T10:00:00Z"
 assert gh_pr(mergeable="CONFLICTING", mergeStateStatus="DIRTY")["has_conflicts"]
 assert gh_pr(mergeable="UNKNOWN", mergeStateStatus="UNKNOWN")["detailed_merge_status"] == "checking"
 assert gh_pr(reviewDecision="REVIEW_REQUIRED", mergeStateStatus="BLOCKED")["_approvals_left"] == 1

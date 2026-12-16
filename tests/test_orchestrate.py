@@ -1062,6 +1062,7 @@ seq.clear()
 orchestrate.script = lambda name, *a, timeout=0: (seq.append(name), (0, "- ✓ gone [b] — merged" if name == "cleanup.py" else ""))[1]
 out = orchestrate.tick()
 assert seq == ["adopt.py", "greenlight.py", "cleanup.py"] and out["owners"] == {"greenlight": 1}, (seq, out)
+assert out["phases"]["tasks"] == {"ok": True, "done": []}, out  # Chief's task watch runs each tick; no tasks: nothing to do
 orchestrate.script = lambda name, *a, timeout=0: (1, "cleanup broke") if name == "cleanup.py" else (0, "")
 assert orchestrate.tick()["error"] == "cleanup failed"  # the scheduler must report a failed run
 orchestrate.script = lambda name, *a, timeout=0: (1, "adopt broke") if name == "adopt.py" else (0, "")

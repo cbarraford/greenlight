@@ -4,10 +4,11 @@
 Stored privately in $GREENLIGHT_HOME/tasks.json (0600, like decisions.jsonl: never in
 diag, bug reports, or commits). Each task is:
 
-    {id, ts, source: chat|voice|reply|promise, text,
+    {id, ts, ts_ns (when not a whole second), source: chat|voice|reply|promise, text,
      status: open|waiting|blocked|done|dropped,
      links: {workspaces, mr, issue, chat},
-     done_when, next_check, due, evidence, history: [{ts, note}]}
+     done_when, next_check, due, evidence, history: [{ts, note} (a reopen's also ts_ns)],
+     watch: {sig, moved_at, since_ns, stalled_at, due_pinged, gone_at, judged_at, paths, project, project_forge, issue_project, issue_forge, mr, mr_forge, mr_host, asked}}   # check()'s own bookkeeping
 
 `done_when` is machine-checkable where possible:
     mr_merged | ci_green | step_reached:<step> | workspace_removed |
@@ -24,17 +25,23 @@ CLI:
     tasks.py drop <id> [--reason TEXT] [--json]
     tasks.py note <id> <text> [--status S] [--next-check TS|ISO] [--json]
 
+orchestrate.tick calls check(rows) after its plan: it closes tasks whose done_when holds (with evidence), notes
+movement, and raises one `task-stalled` ping per stall (or one ask when a task's workspaces are gone); a `time:` task
+pings its reminder (`task-due`) at its time.
+
 Stdlib only, and never imports greenlight.py.
 """
 import argparse
 import contextlib
 import fcntl
 import json
+import math
 import os
 import re
 import secrets
 import sys
 import time
+import urllib.parse
 from collections.abc import Iterable, Iterator
 from datetime import datetime
 from pathlib import Path
@@ -50,7 +57,7 @@ ACTIVE_STATUSES = ("open", "waiting", "blocked")
 SIMPLE_DONE_WHEN = frozenset({
     "mr_merged", "ci_green", "workspace_removed", "issue_closed", "answer_given", "manual",
 })
-DIAG_OPS = frozenset({"add", "close", "reopen", "drop"})
+DIAG_OPS = frozenset({"add", "close", "reopen", "drop", "stall", "gone"})
 
 STEP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}\Z")
 ISO_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?\Z", re.I)
@@ -100,7 +107,7 @@ def parse_when(value: str | int | float | None) -> int | None:
         return None
     if isinstance(value, bool):
         raise ValueError("timestamp cannot be a bool")
-    if isinstance(value, (int, float)):
+    if isinstance(value, int | float):
         return int(value)
     raw = str(value).strip()
     if not raw:
@@ -232,6 +239,21 @@ def _classify_link_token(
     return "ws", t
 
 
+def _url_issue_forge(raw: str | Iterable[str] | dict[str, Any] | None, issue: str | None) -> dict[str, str] | None:
+    """The forge of the issue URL parse_links read the task's 'project#N' issue from ('#' alone doesn't tell GitHub's
+    issues from GitLab's), as the watch's issue_forge; None when the issue didn't come from such a URL."""
+    if not issue or raw is None or isinstance(raw, dict):
+        return None
+    for tok in _split_csv_links(raw) if isinstance(raw, str) else [str(p) for p in raw]:
+        t = tok.strip().strip("`")
+        if md := _MD_LINK_RE.fullmatch(t):
+            t = md.group(2).strip()
+        for rx, forge in ((_GH_ISSUE_RE, "github"), (_GL_ISSUE_RE, "gitlab")):
+            if (m := rx.fullmatch(t)) and f"{m.group(1)}#{m.group(2)}" == issue:
+                return {"project": m.group(1).lower(), "forge": forge}
+    return None
+
+
 def _merge_link_dict(out: dict[str, Any], raw: dict[str, Any]) -> None:
     out["workspaces"].extend(w.strip() for w in (raw.get("workspaces") or ()) if isinstance(w, str) and w.strip())
     for key in ("mr", "issue", "chat"):
@@ -323,7 +345,10 @@ def _parse_marker_body(body: str, board_rows: list[dict[str, Any]] | None = None
         except ValueError:
             return None
     links = parse_links(fields.get("links"), done_when=done_when, board_rows=board_rows)
-    return {"text": title, "done_when": done_when, "links": links, "source": source, "status": status, "due": due}
+    spec = {"text": title, "done_when": done_when, "links": links, "source": source, "status": status, "due": due}
+    if held := _url_issue_forge(fields.get("links"), links.get("issue")):
+        spec["issue_forge"] = held  # the URL's forge, for capture_reply's task
+    return spec
 
 
 def parse_markers(reply: str | None, *, board_rows: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
@@ -467,6 +492,7 @@ def _build_task(
     next_check: str | int | float | None,
     note: str | None,
     now: int | float | None,
+    issue_forge: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     clean_text = _clean(text)
     if not clean_text:
@@ -481,16 +507,18 @@ def _build_task(
     dw_time = done_when_time(norm_done_when)
     if norm_due is None and dw_time is not None:
         norm_due = dw_time[0]
-    ts = int(time.time() if now is None else now)
+    ts, ts_ns = _clock(now)
     if next_check is not None:
         norm_next = parse_when(next_check)
     elif status in ACTIVE_STATUSES:
         norm_next = dw_time[1] if dw_time is not None else ts
     else:
         norm_next = None
+    if links is not None and not isinstance(links, str | dict):
+        links = list(links)  # read twice: parse_links, then _url_issue_forge
     norm_links = parse_links(links, done_when=norm_done_when, workspaces=workspaces, mr=mr, issue=issue, chat=chat)
     init_note = _clean(note) or "created"
-    return {
+    task: dict[str, Any] = {
         "id": _new_id(recs),
         "ts": ts,
         "source": source,
@@ -503,6 +531,11 @@ def _build_task(
         "evidence": None,
         "history": [{"ts": ts, "note": init_note}],
     }
+    if ts_ns % 1_000_000_000:  # orders an answer given within the same second (decisions.jsonl's answered_ns); a
+        task["ts_ns"] = ts_ns  # whole-second time has nothing to add, so its order in that second stays unknown
+    if held := issue_forge or _url_issue_forge(links, norm_links.get("issue")):
+        task["watch"] = {"issue_forge": held}  # forge_evidence asks the URL's forge, never a namesake project's
+    return task
 
 
 def add(
@@ -555,7 +588,7 @@ def capture_reply(
             task = _build_task(
                 recs, spec["text"], source=spec["source"] or src_fallback, status=spec["status"],
                 done_when=spec["done_when"], links=links, workspaces=(), mr=None, issue=None,
-                chat=None, due=spec["due"], next_check=None, note=None, now=now,
+                chat=None, due=spec["due"], next_check=None, note=None, now=now, issue_forge=spec.get("issue_forge"),
             )
             key = _task_dedupe_key(task)
             if key in active_keys:
@@ -648,20 +681,26 @@ def reopen(
     """Reopen a closed or dropped task."""
     if status not in ACTIVE_STATUSES:
         raise ValueError(f"reopen status must be one of {ACTIVE_STATUSES}")
-    ts = int(time.time() if now is None else now)
+    ts, ts_ns = _clock(now)
     nt = _clean(note)
     with _book() as recs:
         task = recs[_find_index(recs, task_id)]
         prev = task.get("status")
         task["status"] = status
         task["evidence"] = None
+        # a new run: the old stall, due and gone marks don't carry over; its idle and judge clocks start now ("asked"
+        # stays: those questions are still to settle when it closes)
+        watch = task["watch"] if isinstance(task.get("watch"), dict) else {}
+        for k in ("stalled_at", "due_pinged", "gone_at"):
+            watch.pop(k, None)
+        task["watch"] = watch | {"moved_at": ts, "judged_at": ts, "since_ns": ts_ns}  # since_ns: _since, even with no note
         if next_check is not None:
             task["next_check"] = parse_when(next_check)
         else:
             dw_time = done_when_time(str(task.get("done_when") or ""))
             task["next_check"] = dw_time[1] if dw_time is not None else ts
         if prev not in ACTIVE_STATUSES or prev != status or nt is not None:
-            task.setdefault("history", []).append({"ts": ts, "note": f"reopened: {nt}" if nt else "reopened"})
+            task.setdefault("history", []).append({"ts": ts, "ts_ns": ts_ns, "note": f"reopened: {nt}" if nt else "reopened"})
         out = dict(task)
     if prev not in ACTIVE_STATUSES:
         _emit_diag("reopen", str(out.get("source") or "chat"), status)
@@ -713,6 +752,863 @@ def add_note(
             task["next_check"] = parse_when(next_check)
         task.setdefault("history", []).append({"ts": ts, "note": clean})
         return dict(task)
+
+
+# ---- The watch (#641): orchestrate.tick calls check() after its plan has run ----------------------------------------
+
+STALL_AFTER = 24 * 3600  # no movement on a task's linked workspaces this long (or past `due`): one task-stalled ping
+RECHECK = 3600           # a checked task's next full check: forge lookups and stall/gone pings at most hourly
+JUDGE_EVERY = 24 * 3600  # a `manual` task's System One recheck, at most daily
+JUDGE_P = 0.8            # how sure System One must be that a `manual` task is done before Chief closes it
+STALL_KIND, DUE_KIND = "task-stalled", "task-due"
+
+
+def ping_key(task: dict[str, Any], what: str = "") -> str:
+    """A task's ping key: '@'-prefixed so it names no workspace. The gone ask has its own (a day's dedupe per key)."""
+    return f"@task:{task['id']}" + (f":{what}" if what else "")
+
+
+def _links(task: dict[str, Any]) -> dict[str, Any]:
+    links = task.get("links")
+    return links if isinstance(links, dict) else {}
+
+
+def _find_ws(ws: str, rows: list[dict[str, Any]], seen: str | None = None) -> dict[str, Any] | None:
+    """The row a workspace link names: its id or path, else its name, else its branch; a path link names only that
+    folder, and a bare name may last match a unique folder name. seen: the folder the watch saw it in, which then pins it
+    (once its workspace is gone, another one with that name or branch is not it)."""
+    if seen:
+        return next((r for r in rows if seen in (str(r.get("id") or "").rstrip("/"), str(r.get("path") or "").rstrip("/"))), None)
+    ws = ws.rstrip("/") if ws.startswith("/") and len(ws) > 1 else ws
+    for keys in (("id", "path"), ("name",), ("branch",)):
+        hits = [r for r in rows if any(str(r.get(k) or "").rstrip("/") == ws for k in keys)]
+        if len(hits) == 1 or (hits and keys[0] == "id"):
+            return hits[0]
+        if hits:  # a name or branch two workspaces share: not resolved (never pinned to whichever the scan listed first)
+            return None
+    if "/" in ws:
+        return None
+    base = os.path.basename(ws.rstrip("/"))
+    by_base = [r for r in rows if os.path.basename(str(r.get("path") or "").rstrip("/")) == base]
+    return by_base[0] if len(by_base) == 1 else None
+
+
+_PUBLIC_HOST = {"#": "github.com", "!": "gitlab.com"}  # where a qualified project#N / project!N lives
+
+
+def _mr_matches(row: dict[str, Any], ref: str, projects: set[str] | None, *, any_host: bool = False) -> bool:
+    """Does row carry the MR ref? A bare #N/!N only in a linked workspace's project (None: any project). A qualified
+    project#N / project!N is on github.com / gitlab.com, never a self-hosted row with that path (any_host: a pin the
+    watch took from the row itself, whose forge the caller checks)."""
+    mr = row.get("mr") or {}
+    own = mr.get("ref")
+    if not isinstance(own, str) or not own:
+        return False
+    if ref == own:
+        return projects is None or row.get("project") in projects
+    label, url = f"{row.get('project')}{own}".lower(), str(mr.get("web_url") or "")
+    if not ref.strip().lower().startswith(("http://", "https://")):  # project#N / project!N in any case ('#' ≠ '!')
+        return ref.strip().lower() == label and (any_host or _on_public_host(row, own[0]))
+    key = _norm_mr(ref)
+    if key == ref.strip():  # a URL on another host: that exact URL
+        return ref.strip() == url
+    # a github.com / gitlab.com URL, any case, query or fragment: the row's project ref, on that host
+    return key.lower() == label and (not url or _host(url) == _host(ref))
+
+
+def _canonical_host(host: str) -> str:
+    return host.removeprefix("www.") if host in ("www.github.com", "www.gitlab.com") else host
+
+
+def _host(url: str) -> str:
+    return _canonical_host(urllib.parse.urlsplit(url.strip()).hostname or "")
+
+
+def _row_host(row: dict[str, Any]) -> str:
+    """The host of a row's MR web_url ("" with none, or a malformed one)."""
+    try:
+        return _host(str((row.get("mr") or {}).get("web_url") or ""))
+    except ValueError:
+        return ""
+
+
+def _on_seen_host(row: dict[str, Any], w: dict[str, Any], *, unknown: bool = False) -> bool:
+    """Is the row's MR on the host the watch saw the task's bare #N/!N on (any, before it recorded one)? unknown: a row
+    with no host (no web_url) counts too (ci_green: its pipeline can still hold a close back)."""
+    host = _row_host(row)
+    return not w.get("mr_host") or host == w["mr_host"] or (unknown and not host)
+
+
+def _public_lookup(w: dict[str, Any]) -> bool:
+    """Can the forge lookup (github.com / gitlab.com only) reach the MR the watch saw? Not one seen on another host."""
+    return not w.get("mr_host") or w["mr_host"] in _PUBLIC_HOST.values()
+
+
+def _on_public_host(row: dict[str, Any], sep: str) -> bool:
+    """Is the row's MR on the public host its ref kind names (its web_url's host; with no web_url, its forge)?"""
+    url = str((row.get("mr") or {}).get("web_url") or "")
+    if url:
+        try:
+            return _host(url) == _PUBLIC_HOST.get(sep)
+        except ValueError:  # a malformed web_url names no host
+            return False
+    return ((row.get("mr") or {}).get("forge") or row.get("forge")) == ("gitlab" if sep == "!" else "github")
+
+
+def linked_rows(task: dict[str, Any], rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
+    """(scan rows a task's workspaces name, the names no row matched). A row also counts when it carries the linked MR."""
+    links = _links(task)
+    found: dict[str, dict[str, Any]] = {}
+    missing: list[str] = []
+    paths = (task.get("watch") or {}).get("paths") or {}
+    for ws in links.get("workspaces") or ():
+        if hit := _find_ws(str(ws), rows, paths.get(str(ws))):
+            found.setdefault(str(hit.get("id") or hit.get("name")), hit)
+        else:
+            missing.append(str(ws))
+    if mr := links.get("mr"):
+        seen_mr = (task.get("watch") or {}).get("mr")
+        pinned = bool(seen_mr and re.fullmatch(r"[#!]\d+", str(mr).strip()) and str(seen_mr).endswith(str(mr).strip()))
+        if pinned:
+            mr = str(seen_mr)  # a bare #N the watch saw on a workspace: that project's, nobody else's (on whatever host)
+        w = task.get("watch") or {}
+        want = "gitlab" if str(links["mr"]).strip().startswith("!") else "github"  # a bare ref's forge
+        seen_project = None if w.get("project_stale") or w.get("project_forge") != want else w.get("project")
+        known = {str(r["project"]) for r in found.values() if r.get("project") and r.get("forge") == want and not r.get("_stale_forge")}
+        known |= {str(seen_project)} if seen_project else set()  # a stale row's, or another forge's: never a bare MR's
+        projects: set[str] | None = known if known or links.get("workspaces") else None  # a bare ref: where it was seen
+        hits = [r for r in rows if _mr_matches(r, mr, projects, any_host=pinned) and (not pinned or _on_seen_host(r, w, unknown=True))]
+        bare = re.fullmatch(r"[#!]\d+", str(mr).strip())
+        if projects is not None or not bare or len({r.get("project") for r in hits}) == 1:  # bare, no workspace: one project
+            for r in hits:
+                found.setdefault(str(r.get("id") or r.get("name")), r)
+    return list(found.values()), missing
+
+
+def _mr_rows(task: dict[str, Any], found: list[dict[str, Any]], *, stale: bool = False) -> list[dict[str, Any]]:
+    """The found rows whose MR is the task's: the linked MR's when one is linked, else every found row with an MR. A row
+    whose forge read failed (_stale_forge: the last good scan's MR, maybe another PR's) counts only with stale=True
+    (ci_green: so its old pipeline still holds a close back). A bare #N/!N is the
+    one the watch pinned (the project and forge it was first seen in), never another linked project's namesake."""
+    ref = _links(task).get("mr")
+    with_mr = [r for r in found if (r.get("mr") or {}).get("ref") and (stale or not r.get("_stale_forge"))]
+    if not ref:
+        return with_mr
+    w = task.get("watch") or {}
+    if re.fullmatch(r"[#!]\d+", str(ref).strip()) and w.get("mr") and str(w["mr"]).endswith(str(ref).strip()):
+        on = w.get("mr_forge")
+        return [r for r in with_mr if _mr_matches(r, str(w["mr"]), None, any_host=True) and _on_seen_host(r, w, unknown=stale)
+                and (not on or ((r.get("mr") or {}).get("forge") or r.get("forge") or on) == on)]
+    return [r for r in with_mr if _mr_matches(r, ref, None)]
+
+
+def _step_rows(task: dict[str, Any], found: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The found rows whose step speaks for the task: never one whose forge read failed (its step and MR state are the
+    last good scan's, maybe another PR's), and when the task links an MR, only rows carrying that MR (a row with
+    another MR, or none: mid-rebase or its branch deleted, says nothing about it)."""
+    if _links(task).get("mr"):
+        return _mr_rows(task, found)
+    return [r for r in found if not r.get("_stale_forge")]
+
+
+def _mr_label(row: dict[str, Any]) -> str:
+    mr = row.get("mr") or {}
+    return f"{row.get('project') or ''}{mr.get('ref') or ''}" or str(row.get("name") or "the MR")
+
+
+def _gone(task: dict[str, Any], missing: list[str]) -> list[str]:
+    """The missing workspaces whose folder is gone too (a detached or mid-rebase worktree leaves the scan, not the disk).
+    A name the watch never saw a folder for (a typo, or off the scan since the task was made) never counts as gone."""
+    if os.environ.get("ORCA_ENVIRONMENT"):  # the scan is a paired runtime's: its folders aren't on this disk
+        return []
+    paths = (task.get("watch") or {}).get("paths") or {}
+    out = []
+    for ws in missing:
+        path = paths.get(ws) or (ws if ws.startswith("/") else None)
+        if path and not os.path.exists(path):
+            out.append(ws)
+    return out
+
+
+def _all_gone(task: dict[str, Any], missing: list[str]) -> bool:
+    """Every linked workspace left the scan and its folder too (a row that only carries the linked MR doesn't count)."""
+    return bool(missing) and len(missing) == len(_links(task).get("workspaces") or ()) and len(_gone(task, missing)) == len(missing)
+
+
+_MAX_EPOCH = 10**11  # seconds: past it (or before 1970) a recorded time is malformed, not a time
+
+
+def _secs(t: Any) -> int | float | None:
+    """A recorded epoch in seconds (an int, a float, or a numeric string from a hand edit), else None."""
+    if isinstance(t, str):
+        with contextlib.suppress(ValueError):
+            t = float(t) if t.strip() else None
+    if not isinstance(t, int | float) or isinstance(t, bool):
+        return None
+    return t if 0 <= t < _MAX_EPOCH else None  # inf and NaN fail it; an int compares exactly (no float overflow)
+
+
+def _to_ns(t: Any) -> int | None:
+    """An epoch in seconds as nanoseconds, without float rounding of the whole value; None if not a time."""
+    if (t := _secs(t)) is None:
+        return None
+    if isinstance(t, int):
+        return t * 1_000_000_000
+    whole = math.floor(t)
+    return int(whole) * 1_000_000_000 + round((t - whole) * 1_000_000_000)
+
+
+def _clock(now: int | float | None) -> tuple[int, int]:
+    """(seconds, nanoseconds) of now, or of the given time: one reading, so both name the same instant (time.time: what
+    decisions.settle reads too). A given time that isn't one raises ValueError, before anything is written."""
+    ns = _to_ns(time.time() if now is None else now)
+    if ns is None:
+        raise ValueError(f"invalid time {now!r}")
+    return ns // 1_000_000_000, ns
+
+
+def _ns(v: Any) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < _MAX_EPOCH * 1_000_000_000 else None
+
+
+def _since(task: dict[str, Any]) -> tuple[int, int | None] | None:
+    """When the task last (re)started, as (seconds, nanoseconds): its ts, its last reopen (a history note other than its
+    creation entry, or the watch's since_ns, which every reopen sets). Nanoseconds None when a start in that second
+    didn't record them (which came first can't be told). None when a recorded start isn't a time (a hand edit, a
+    millisecond ts): then no answer can be placed after it."""
+    history = [h for h in task.get("history") or () if isinstance(h, dict)]
+    if history and history[0].get("ts") == task.get("ts"):  # its creation entry, whatever its note says (a reopen in
+        history = history[1:]  # that same second starts nothing later); a ledger missing it keeps its first reopen
+    starts = [(task.get("ts"), task.get("ts_ns"))] + [
+        (h.get("ts"), h.get("ts_ns")) for h in history if str(h.get("note") or "").startswith("reopened")]
+    w = task.get("watch") or {}
+    if w.get("since_ns") is not None:
+        if (wns := _ns(w["since_ns"])) is None:
+            return None
+        starts.append((wns // 1_000_000_000, wns))
+    secs: list[tuple[int, int | None]] = []
+    for s, ns in starts:
+        if (t := _secs(s)) is None:
+            return None
+        n = _ns(ns)
+        secs.append((int(t), n if n is not None and n // 1_000_000_000 == int(t) else None))
+    top = max(s for s, _ in secs)
+    tied = [ns for s, ns in secs if s == top]
+    return top, None if any(ns is None for ns in tied) else max(n for n in tied if n is not None)
+
+
+def _answered_after(rec: dict[str, Any], since: tuple[int, int | None] | None) -> bool:
+    """Was the record answered after the task (re)started? Within the same second, only when both sides carry
+    nanoseconds (answered_ns agreeing with answered, or a fractional answered) and the answer's are later: an answer in
+    that second whose order can't be told never counts."""
+    raw, answer = rec.get("answered"), rec.get("answer")
+    if not isinstance(raw, int | float) or not isinstance(answer, str) or not answer.strip():  # a bool: _secs's
+        return False  # no answer text (null, empty) or a time that isn't a number (a string, a hand edit): no answer
+    answered = _secs(raw)
+    at = _to_ns(answered) if answered else None  # None: unanswered, or no time
+    if at is None or answered is None or since is None:
+        return False
+    ns = _ns(rec.get("answered_ns"))
+    if ns is not None and ns // 1_000_000_000 != at // 1_000_000_000:
+        ns = None  # nanoseconds that disagree with the recorded second: only the second is trusted
+    if ns is None and isinstance(answered, float) and not answered.is_integer():
+        ns = at
+    secs = at // 1_000_000_000
+    if secs != since[0]:
+        return secs > since[0]
+    return since[1] is not None and ns is not None and ns > since[1]
+
+
+def _url_mr(url: str) -> str | None:
+    """A self-hosted MR/PR URL's ref, #N or !N, from the last merge_requests/pull segment of its path (a .diff or .patch
+    view too); None if it has none."""
+    try:
+        path = urllib.parse.urlsplit(url).path
+    except ValueError:  # a malformed URL
+        return None
+    hits = re.findall(r"/(merge_requests|pulls?)/(\d+)(?:\.[A-Za-z]+)?(?=/|$)", path)
+    return ("!" if hits[-1][0] == "merge_requests" else "#") + hits[-1][1] if hits else None
+
+
+def _url_project(url: str) -> str | None:
+    """A self-hosted MR/PR URL's project: its path before the last merge_requests/pull segment (lowercase); None if none."""
+    try:
+        path = urllib.parse.urlsplit(url).path
+    except ValueError:
+        return None
+    m = re.fullmatch(r"/(.+)/(merge_requests|pulls?)/\d+(?:\.[A-Za-z]+)?(?:/.*)?", path)
+    if not m:
+        return None
+    project = m.group(1).removesuffix("/-") if m.group(2) == "merge_requests" else m.group(1)  # GitLab's /-/ separator
+    return project.strip("/").lower() or None
+
+
+# (the projects it may be in, lowercase: empty for any; its ref #N/!N, "" when the link can't be read)
+MrPin = tuple[set[str], str]
+
+
+def _mr_pin(task: dict[str, Any], found: list[dict[str, Any]]) -> MrPin | None:
+    """The linked MR a decision record must name; None when the task links no MR (a workspace-only task follows whatever
+    its workspace carries). A link that can't be read pins nothing a record could name. A qualified link is its own
+    project; a self-hosted URL or a bare ref is where the watch saw it, else a URL's own path, else a bare ref's linked
+    workspaces fresh on its forge (any of them), else the project the watch remembers on that forge. No project: no
+    record naming an MR is it."""
+    link = _links(task).get("mr")
+    if not link:
+        return None
+    w = task.get("watch") or {}
+    ref = _norm_mr(str(link))
+    num = _url_mr(ref) if "://" in ref else (m.group(1) if (m := re.search(r"([#!]\d+)$", ref)) else None)
+    if num is None:
+        return set(), ""
+    forge = "gitlab" if num.startswith("!") else "github"  # a bare ref's workspaces count only on its forge
+    if "://" not in ref and (project := ref[: -len(num)]):
+        return {project.lower()}, num
+    seen = re.fullmatch(r"(.+?)([#!]\d+)", str(w.get("mr") or ""))
+    if seen and seen.group(2) == num:  # where the watch saw it: _mr_rows only ever pins the linked MR
+        return {seen.group(1).lower()}, num
+    if "://" in ref:  # never seen: the project its URL's path names (none: no record can name it)
+        return ({p} if (p := _url_project(ref)) else set()), num
+    projects = {str(r["project"]).lower() for r in found
+                if r.get("project") and r.get("forge") == forge and not r.get("_stale_forge")}
+    remembered = w.get("project") and w.get("project_forge") == forge and not w.get("project_stale")  # fresh, its forge
+    return projects or ({str(w["project"]).lower()} if remembered else set()), num
+
+
+def _names_other_mr(subject: dict[str, Any], pin: MrPin | None) -> bool:
+    """Does a decision record (or one of its workspaces) name an MR other than the task's linked one (_mr_pin)? A record
+    naming an MR must name the pinned one in a pinned project: with no project to hold it to, or no repo, it's not it. One
+    with no MR must not name another repo (or forge); one naming neither (a legacy record) speaks for its workspace."""
+    if pin is None:
+        return False
+    mr, repo, forge = subject.get("mr"), str(subject.get("repo") or "").lower(), subject.get("forge")
+    if forge and pin[1] and forge != ("gitlab" if pin[1].startswith("!") else "github"):
+        return True  # another forge's namesake project
+    if not isinstance(mr, str) or not mr:  # no MR: its repo (when it names one) must be the pinned one
+        return bool(repo) and repo not in pin[0]
+    return mr != pin[1] or not repo or repo not in pin[0]
+
+
+def _norm_mr(ref: str) -> str:
+    """A PR/MR URL as project#N (GitHub) or project!N (GitLab); any other ref as it is."""
+    for rx, sep in ((_GH_PR_RE, "#"), (_GL_MR_RE, "!")):
+        if m := rx.fullmatch(ref.strip()):
+            return f"{m.group(1)}{sep}{m.group(2)}"
+    return ref.strip()
+
+
+def _answer_host(task: dict[str, Any]) -> str:
+    """A URL fixes its own host, a qualified ref the public one, a bare ref the host seen by the watch."""
+    ref = str(_links(task).get("mr") or "").strip()
+    if "://" in ref:
+        try:
+            return _host(ref)
+        except ValueError:
+            return ""
+    if match := re.fullmatch(r".+([#!])\d+", ref):
+        return _PUBLIC_HOST[match.group(1)]
+    return (task.get("watch") or {}).get("mr_host") or ""
+
+
+def _answer_subjects(rec: dict[str, Any], host: str) -> list[dict[str, Any]]:
+    """A group's shared fields can hide different hosts. Match only individual situations."""
+    subjects = [s for s in rec.get("workspaces") or () if isinstance(s, dict)] or [rec]
+    # Legacy records have no host. New MR situations carry "" if the scan URL was unreadable.
+    return [s for s in subjects if not s.get("_stale_forge") and (
+        not host or not s.get("mr") or s.get("mr_host") is None or _canonical_host(s["mr_host"]) == host)]
+
+
+def _answered_since(task: dict[str, Any], found: list[dict[str, Any]], decisions_recs: list[dict[str, Any]],
+                    rows: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
+    """The first decision answered after the task (re)started, about one of its workspaces, or in its chat when it names
+    no workspace (the main chat's records carry no chat id). Never an answer to the task's own pings."""
+    links = _links(task)
+    paths = (task.get("watch") or {}).get("paths") or {}
+    ids: set[Any] = set()
+    names: set[str] = set()
+    for ws in links.get("workspaces") or ():  # each link by its row's id; one off the scan by its folder, else its name
+        row = _find_ws(str(ws), found, paths.get(str(ws)))
+        if row is not None:
+            ids.add(row.get("id"))
+        elif paths.get(str(ws)) or str(ws).startswith("/"):
+            ids.add(paths.get(str(ws)) or str(ws).rstrip("/"))
+        elif sum(r.get("name") == ws for r in rows or ()) < 2:  # a name two scanned workspaces share says neither
+            names.add(str(ws))
+    ids |= {r.get("id") for r in found}
+    ids.discard(None)
+    mr_ref = _norm_mr(str((task.get("watch") or {}).get("mr") or links.get("mr") or ""))
+    carriers = {r.get("project") for r in rows or () if (r.get("mr") or {}).get("ref") == mr_ref}
+    chat = links.get("chat")
+    chat = None if chat == "main" else chat
+    since, own, pin = _since(task), (ping_key(task), ping_key(task, "gone")), _mr_pin(task, found)
+    host = _answer_host(task) if pin else ""
+    for rec in decisions_recs:
+        if not isinstance(rec, dict) or not _answered_after(rec, since) or rec.get("key") in own:
+            continue
+        subjects = _answer_subjects(rec, host)
+        if links.get("workspaces"):
+            if any((s.get("worktree_id") in ids or s.get("workspace") in names) and not _names_other_mr(s, pin)
+                   for s in subjects):
+                return rec
+        elif mr_ref:
+            if pin and pin[0] and any(s.get("mr") == pin[1] and not _names_other_mr(s, pin) for s in subjects):
+                return rec
+            if mr_ref.startswith(("#", "!")) and any(s.get("mr") == mr_ref and carriers <= {s.get("repo")} for s in subjects):
+                return rec  # a bare ref: only when the scan doesn't put it in another project
+        elif links.get("chat") and rec.get("via") == "chat" and rec.get("chat") == chat:
+            return rec
+    return None
+
+
+def _past_step(r: dict[str, Any], step: str) -> bool:
+    """At the step, or finished by a merge (a closed MR, a deleted branch or a met goal is done too, but past nothing)."""
+    nxt = r.get("next") or {}
+    return nxt.get("step") == step or (nxt.get("owner") == "done" and (r.get("mr") or {}).get("state") == "merged")
+
+
+def row_evidence(
+    task: dict[str, Any],
+    found: list[dict[str, Any]],
+    missing: list[str],
+    *,
+    full: bool,
+    decisions_recs: list[dict[str, Any]] | None = None,
+    rows: list[dict[str, Any]] | None = None,
+) -> str | None:
+    """Evidence that a task's done_when holds, from the scan rows (and decisions.jsonl) alone, else None. No forge or model."""
+    dw = str(task.get("done_when") or "")
+    mr_rows = _mr_rows(task, found, stale=dw == "ci_green")
+    merged = [r for r in mr_rows if (r.get("mr") or {}).get("state") == "merged" and r["mr"].get("merged_at")]
+    if dw == "mr_merged" and merged:  # a merged row with no merge time (a scan from before it kept one): the forge's check
+        return f"{_mr_label(merged[0])} merged at {merged[0]['mr']['merged_at']}"
+    if dw == "ci_green" and mr_rows and all((r["mr"].get("pipeline") == "success" and not r.get("_stale_forge")) for r in mr_rows) \
+            and any(_on_seen_host(r, task.get("watch") or {}) for r in mr_rows):  # a row with no host only vetoes
+        # every row on the MR agrees (a micro-tick refreshes one row; another may still hold an older head), and none
+        # carries a pipeline over a forge outage
+        mr = mr_rows[0]["mr"]
+        return f"CI green on {_mr_label(mr_rows[0])} at {str(mr.get('sha') or '')[:8] or 'its head'}"
+    if dw.startswith("step_reached:"):
+        step = dw.split(":", 1)[1]
+        for r in _step_rows(task, found):
+            if _past_step(r, step):
+                return f"{r.get('name')} reached {step}" if (r.get("next") or {}).get("step") == step else f"{r.get('name')} finished, past {step}"
+    if dw == "workspace_removed" and full and _all_gone(task, missing):
+        return f"workspace removed: {', '.join(missing)}"
+    if dw == "answer_given" and decisions_recs is not None:
+        rec = _answered_since(task, found, decisions_recs, rows)
+        if rec:
+            at = datetime.fromtimestamp(_secs(rec['answered']) or 0).isoformat(timespec='minutes')
+            return f"answered at {at}: {str(rec.get('answer'))[:80]}"
+    return None
+
+
+def _ref_parts(ref: str, found: list[dict[str, Any]], rows: list[dict[str, Any]], seen_project: str | None = None,
+               kind: str = "issue", seen_forge: str | None = None) -> tuple[str, str, str | None] | None:
+    """(project, number, forge) for an MR/issue ref or URL; a bare #N/!N takes its linked workspace's project. The forge is
+    the URL's, a scanned row's for that project, or GitLab for '!'; None when it can't be told (no lookup then). A bare
+    MR ref (#N: GitHub, !N: GitLab) takes a project only from a fresh row on its forge, or one the watch saw there
+    (seen_project on seen_forge): never a GitLab workspace's for a GitHub #N, nor a row whose forge read failed."""
+    for rx, forge_name in ((_GH_PR_RE, "github"), (_GH_ISSUE_RE, "github"), (_GL_MR_RE, "gitlab"), (_GL_ISSUE_RE, "gitlab")):
+        if m := rx.fullmatch(ref.strip()):
+            return m.group(1), m.group(2), forge_name
+    m = re.fullmatch(r"(.*?)([#!])(\d+)", ref.strip())
+    if not m:
+        return None
+    want = "gitlab" if m.group(2) == "!" else "github" if kind == "mr" else None  # an issue's #N: either forge
+    project = m.group(1) or next((str(r["project"]) for r in found if r.get("project") and (
+        want is None or (r.get("forge") == want and not r.get("_stale_forge")))), "") or (
+        seen_project if want is None or seen_forge == want else "") or ""
+    if not project:
+        return None
+    if m.group(2) == "!":
+        return project, m.group(3), "gitlab"
+    if kind == "mr":  # a '#' MR is a GitHub PR (GitLab's are '!')
+        return project, m.group(3), "github"
+    # its own workspaces': spelled the same first, then in any case (paths ignore case)
+    return project, m.group(3), _project_forge(project, found, exact=True) or _project_forge(project, found, exact=False)
+
+
+def _project_forge(project: str, rows: list[dict[str, Any]], *, exact: bool) -> str | None:
+    """The forge of a scanned row in that project (spelled exactly so, or in any case)."""
+    key = project if exact else project.lower()
+    return next((str(r["forge"]) for r in rows
+                 if (r.get("project") if exact else str(r.get("project") or "").lower()) == key and r.get("forge")), None)
+
+
+def forge_evidence(
+    task: dict[str, Any],
+    found: list[dict[str, Any]],
+    rows: list[dict[str, Any]],
+    forge: Any,
+) -> str | None:
+    """Evidence from one forge lookup the scan can't give: an issue's state, or an MR no scanned workspace carries any more
+    (the linked one, else the one the task's workspace carried when the watch last saw it)."""
+    dw, links = str(task.get("done_when") or ""), _links(task)
+    seen_mr = (task.get("watch") or {}).get("mr")
+    if dw == "issue_closed" and links.get("issue"):
+        kind, ref = "issue", links["issue"]
+    elif dw == "mr_merged" and (links.get("mr") or seen_mr) and not _mr_rows(task, found):
+        bare = not links.get("mr") or re.fullmatch(r"[#!]\d+", str(links["mr"]).strip())
+        kind, ref = "mr", (seen_mr if bare and seen_mr else links.get("mr"))  # a bare #N: the project it was seen in
+    else:
+        return None
+    watch: dict[str, Any] = task["watch"] if isinstance(task.get("watch"), dict) else {}
+    pinned = watch.get("issue_project") if kind == "issue" and re.fullmatch(r"[#!]\d+", str(ref).strip()) else None
+    seen_project = None if kind == "mr" and watch.get("project_stale") else watch.get("project")  # an MR: a fresh row's
+    parts = _ref_parts(f"{pinned}{ref}" if pinned else str(ref), found, rows, seen_project, kind, watch.get("project_forge"))
+    if parts and not parts[2] and parts[0].lower() == str(watch.get("project") or "").lower() and watch.get("project_forge"):
+        parts = (parts[0], parts[1], watch["project_forge"])  # the forge its workspace was on (any case), after cleanup
+    if parts and not parts[2]:  # another scanned workspace's: spelled the same first, then in any case (paths ignore case)
+        on = _project_forge(parts[0], rows, exact=True) or _project_forge(parts[0], rows, exact=False)
+        parts = (parts[0], parts[1], on)
+    held = watch.get("issue_forge") if kind == "issue" and "://" not in str(ref) else None
+    if parts and isinstance(held, dict) and str(held.get("project")) == parts[0].lower() and held.get("forge"):
+        parts = (parts[0], parts[1], str(held["forge"]))  # the forge its first answered lookup used, from then on
+    if parts and parts[2] and kind == "issue" and re.fullmatch(r"[#!]\d+", str(ref).strip()):
+        watch["issue_project"] = parts[0]  # a bare #N is the project its first lookup used, from then on
+    seen_forge = (task.get("watch") or {}).get("mr_forge")
+    if parts and seen_forge and kind == "mr" and "!" not in str(ref):  # the forge its workspace was on, over a namesake's
+        parts = (parts[0], parts[1], seen_forge)
+    if parts and kind == "mr" and ref == seen_mr and not _public_lookup(watch):
+        parts = None  # seen on a self-hosted host: a github.com / gitlab.com namesake isn't it
+    state = forge(kind, *parts) if parts and parts[2] else None
+    if parts and kind == "issue" and state is not None and "://" not in str(ref):
+        watch["issue_forge"] = {"project": parts[0].lower(), "forge": parts[2]}
+    state, at = state if isinstance(state, tuple) else (state, None)  # a merged MR: ("merged", its merge time)
+    if kind == "issue" and state == "closed":
+        return f"issue {ref} closed"
+    if kind == "mr" and state == "merged":
+        return f"{ref} merged at {at}" if at else f"{ref} merged (its merge time unknown)"
+    return None
+
+
+def untimed_merge_evidence(task: dict[str, Any], found: list[dict[str, Any]], forge: Any) -> str | None:
+    """A scanned row shows the task's MR merged without its merge time (a last.json from before rows kept one): the forge
+    is asked for that row's MR every tick until it answers (never the row's updated_at as the time). Only this lookup:
+    the task's schedule and stall check stay as they are."""
+    if task.get("done_when") != "mr_merged" or forge is None:
+        return None
+    for r in _mr_rows(task, found):
+        mr = r.get("mr") or {}
+        if mr.get("state") != "merged" or mr.get("merged_at") or not r.get("project"):
+            continue
+        ref = str(mr["ref"])
+        on = mr.get("forge") or r.get("forge") or ("gitlab" if ref.startswith("!") else "github")  # the MR's own forge first
+        if not _public_lookup({"mr_host": _row_host(r)}):
+            continue  # a self-hosted row: the public lookup would ask a namesake
+        got = forge("mr", str(r["project"]), ref.lstrip("#!"), on)
+        state, at = got if isinstance(got, tuple) else (got, None)
+        if state == "merged":
+            return f"{_mr_label(r)} merged at {at}" if at else f"{_mr_label(r)} merged (its merge time unknown)"
+    return None
+
+
+def signature(found: list[dict[str, Any]]) -> str:
+    """What counts as movement on a task's workspaces: step, owner, MR state, head SHA and CI per row."""
+    parts = sorted(
+        (str(r.get("name")), str((r.get("next") or {}).get("step")), str((r.get("next") or {}).get("owner")),
+         str((r.get("mr") or {}).get("state")), str((r.get("mr") or {}).get("sha")), str((r.get("mr") or {}).get("pipeline")))
+        for r in found
+    )
+    return json.dumps(parts)
+
+
+def _situation(found: list[dict[str, Any]], missing: list[str]) -> str:
+    """One line per linked workspace for a ping or System One: where it is and what the tick does about it."""
+    lines = [f"{r.get('name')} at {(r.get('next') or {}).get('step')}: {str((r.get('next') or {}).get('action') or '')[:160]}"
+             for r in found]
+    lines += [f"{name}: no longer scanned" for name in missing]
+    return "\n".join(lines)
+
+
+def _send(ping: Any, task: dict[str, Any], text: str, key: str, kind: str) -> bool:
+    """One task ping, only for a task still active right now. ws stays empty: a Full send workspace's question would go
+    through asks.compose, which may rewrite it or answer it for you; the text names the workspaces instead."""
+    if ping is None or not any(t.get("id") == task["id"] and _unchanged(t, task) for t in load()):
+        return False
+    try:
+        res = ping(text, key, [], kind)
+    except Exception as exc:  # noqa: BLE001 - an outbox that can't be written: retried at the next check
+        diag.event("dash_error", comp="tasks", err=type(exc).__name__, msg_class=diag.classify(str(exc)))
+        return False
+    return isinstance(res, dict) and ("asked" in res or "auto" in res)  # not skipped (a day's dedupe) or held by a gate
+
+
+def _unchanged(fresh: dict[str, Any], seen: dict[str, Any]) -> bool:
+    """The task as the watch read it: still active, same next_check and history (nobody postponed, noted or reopened it)."""
+    return fresh.get("status") in ACTIVE_STATUSES and all(
+        fresh.get(k) == seen.get(k) for k in ("status", "next_check", "history"))
+
+
+def _apply(seen: dict[str, Any], fn: Any) -> dict[str, Any] | None:
+    """Run fn under the ledger lock on the task as the watch read it; None when chat or the CLI changed it meanwhile
+    (the next tick looks again)."""
+    with _book() as recs:
+        try:
+            task = recs[_find_index(recs, seen["id"])]
+        except (KeyError, ValueError):
+            return None
+        if not _unchanged(task, seen):
+            return None
+        fn(task)
+        return dict(task)
+
+
+def _end(task: dict[str, Any], now: int, evidence: str, resolve: Any) -> str | None:
+    """Close a task the watch looked at, only if it is still active, and settle any question it had asked about it."""
+    def fn(t: dict[str, Any]) -> None:
+        t.update(status="done", next_check=None, evidence=evidence)
+        if isinstance(task.get("watch"), dict):
+            t["watch"] = task["watch"]
+        t.setdefault("history", []).append({"ts": now, "note": f"closed: {evidence}"})
+    if _apply(task, fn) is None:
+        return None
+    _emit_diag("close", str(task.get("source") or "chat"), "done")
+    for key in (task.get("watch") or {}).get("asked") or () if resolve is not None else ():
+        with contextlib.suppress(Exception):  # the task is closed; an open question about it only lingers
+            resolve(key, f"task done: {evidence}")
+    return f"task {task['id']}: closed ({evidence})"
+
+
+def _remind(task: dict[str, Any], at: tuple[str, int], ping: Any, now: int) -> str | None:
+    """A time:<iso> task at its time: one reminder ping, then the task is done (the reminder was the outcome)."""
+    if now < at[1] or not _send(ping, task, f"Reminder from Chief: {task['text']} (you asked for {at[0]}).",
+                                ping_key(task, "due"), DUE_KIND):
+        return None
+    ev = f"reminded at {datetime.fromtimestamp(now).isoformat(timespec='minutes')}"
+    return f"task {task['id']}: reminded" if _end(task, now, ev, None) else None
+
+
+def _judge(task: dict[str, Any], found: list[dict[str, Any]], missing: list[str], judge: Any, now: int) -> tuple[str | None, bool]:
+    """(evidence, asked) for a `manual` task: one System One yes/no on its linked state, a day after it was made and at most
+    daily after that, only with something to see."""
+    w = task.get("watch") or {}
+    if judge is None or not (found or missing) or now - int(w.get("judged_at") or task.get("ts") or now) < JUDGE_EVERY:
+        return None, False
+    ans = judge(_situation(found, missing), f"Is this task the user handed Chief done? Task: {task['text']}") or {}
+    prob = ans.get("prob")
+    if ans.get("value") and isinstance(prob, int | float) and prob >= JUDGE_P:
+        return f"System One judged it done (P {prob:.2f}) from: {_situation(found, missing)[:200]}", True
+    return None, True
+
+
+def _stall_why(task: dict[str, Any], w: dict[str, Any], now: int) -> tuple[str, str] | None:
+    """(why, which) when the task is stalled, at most one ping per stall: 'due' once per due date, else 'idle'."""
+    due = task.get("due")
+    with contextlib.suppress(ValueError):
+        if due and not w.get("stalled_at") and w.get("due_pinged") != due and parse_iso(str(due))[1] < now:
+            return f"It was due {due}", "due"
+    after = task.get("stall_after")
+    limit = int(after) if isinstance(after, int | float) and not isinstance(after, bool) and after > 0 else STALL_AFTER
+    moved_at = int(w.get("moved_at") or task.get("ts") or now)
+    if not w.get("stalled_at") and now - moved_at >= limit:
+        idle = now - moved_at
+        span = f"{idle // 3600} h" if idle >= 3600 else f"{idle // 60} min" if idle >= 60 else f"{idle} s"
+        return f"Nothing moved for {span}", "idle"
+    return None
+
+
+def _stall_or_gone(task: dict[str, Any], found: list[dict[str, Any]], missing: list[str], w: dict[str, Any], *,
+                   full: bool, ping: Any, now: int) -> str | None:
+    """One ask when every linked workspace is gone, else one task-stalled ping per stall. Updates w; returns the line."""
+    tried = "; ".join(str(h.get("note")) for h in (task.get("history") or [])[-3:] if isinstance(h, dict))
+    source, status = str(task.get("source") or "chat"), str(task.get("status"))
+    if full and task.get("done_when") != "workspace_removed" and _all_gone(task, missing) and not found:
+        if w.get("gone_at") or not _send(ping, task, f"Chief's task lost its workspaces before it was done: {task['text']}\n"
+                                         f"{_situation(found, missing)}\nLast notes: {tried}\nOptions: Drop the task | Redo it",
+                                         ping_key(task, "gone"), STALL_KIND):
+            return None
+        w["gone_at"] = now
+        w["asked"] = sorted({*(w.get("asked") or ()), ping_key(task, "gone")})
+        _emit_diag("gone", source, status)
+        return f"task {task['id']}: asked (workspaces gone)"
+    stall = _stall_why(task, w, now)
+    if not stall or not _send(ping, task, f"Chief's task stalled: {task['text']}. {stall[0]}.\n"
+                              f"{_situation(found, missing) or 'No linked workspace to watch.'}\nLast notes: {tried}\n"
+                              "Options: Keep waiting | Drop the task | Tell Chief what to do", ping_key(task), STALL_KIND):
+        return None
+    w["stalled_at"] = now
+    w["asked"] = sorted({*(w.get("asked") or ()), ping_key(task)})
+    if stall[1] == "due":
+        w["due_pinged"] = task.get("due")
+    _emit_diag("stall", source, status)
+    return f"task {task['id']}: stalled ({stall[0].lower()})"
+
+
+def _progress(task: dict[str, Any], found: list[dict[str, Any]], rows: list[dict[str, Any]], now: int) -> tuple[dict[str, Any], str | None]:
+    """(the task's new watch state, a history note when its workspaces moved since the last look). It also remembers each
+    workspace's folder and the MR it carried, for after the scan stops listing them."""
+    w = dict(task.get("watch") or {})
+    sig = signature(found)
+    note = None
+    if "sig" not in w:
+        w["moved_at"] = int(w.get("moved_at") or task.get("ts") or now)  # a reopen before its first look set it
+    elif w["sig"] != sig:
+        w["moved_at"] = now
+        w.pop("stalled_at", None)
+        if any(_find_ws(str(ws), found, (w.get("paths") or {}).get(str(ws))) for ws in _links(task).get("workspaces") or ()):
+            w.pop("gone_at", None)  # a linked workspace came back (not just a row carrying its MR)
+        note = "moved: " + ("; ".join(f"{r.get('name')} at {(r.get('next') or {}).get('step')}" for r in found) or "its workspaces left the scan")
+    w["sig"] = sig
+    _remember_paths(task, rows, w)
+    _remember_project(task, found, w)
+    carried = _mr_rows(task, [r for r in found if r.get("project")])
+    if carried:
+        before, w["mr"] = w.get("mr"), f"{carried[0]['project']}{carried[0]['mr']['ref']}"
+        if carried[0].get("forge"):
+            w["mr_forge"] = str(carried[0]["forge"])
+        if host := next((h for r in carried if r["project"] == carried[0]["project"] and (h := _row_host(r))), ""):
+            w["mr_host"] = host  # a self-hosted row's: no public row or lookup stands in for it
+        elif w["mr"] != before:
+            w.pop("mr_host", None)  # another MR's host never pins this one (no row shows one: kept as it was)
+    return w, note
+
+
+def _remember_paths(task: dict[str, Any], rows: list[dict[str, Any]], w: dict[str, Any]) -> None:
+    """Remember each linked workspace's folder, as linked_rows resolved it, for after the scan stops listing it."""
+    paths = dict(w.get("paths") or {})
+    for ws in _links(task).get("workspaces") or ():
+        if (r := _find_ws(str(ws), rows, paths.get(str(ws)))) and r.get("path"):
+            paths[str(ws)] = str(r["path"])
+    if paths:
+        w["paths"] = paths
+
+
+def _remember_project(task: dict[str, Any], found: list[dict[str, Any]], w: dict[str, Any]) -> None:
+    """Remember where a bare #N link lives (_home_row's project and forge), for after its workspace leaves the scan. A
+    stale row naming the project and forge a fresh row showed leaves that fresh memory as it is; one naming another
+    project (its remote changed) replaces it, marked project_stale."""
+    first = _home_row(task, found)
+    if not first:
+        return
+    if first.get("_stale_forge") and not w.get("project_stale") and w.get("project") == str(first["project"]) \
+            and w.get("project_forge") == (str(first["forge"]) if first.get("forge") else w.get("project_forge")):
+        return  # the same project a fresh row showed: that stands
+    if w.get("project") != str(first["project"]):
+        w.pop("project_forge", None)  # never another project's forge
+    w["project"] = str(first["project"])
+    if first.get("forge"):
+        w["project_forge"] = str(first["forge"])
+    if first.get("_stale_forge"):
+        w["project_stale"] = True  # an issue may still look it up; a bare MR ref never borrows it
+    else:
+        w.pop("project_stale", None)
+
+
+def _home_row(task: dict[str, Any], found: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The row whose project the watch remembers: the linked MR's carrier, else a fresh row on a bare MR link's forge (not
+    for an issue task), else any fresh row, else one whose forge read failed (kept for an issue's lookup, marked
+    project_stale; it never downgrades the same project a fresh row showed)."""
+    with_project = [r for r in found if r.get("project")]
+    link = str(_links(task).get("mr") or "").strip()
+    bare_mr = re.fullmatch(r"[#!]\d+", link) and task.get("done_when") != "issue_closed"  # an issue: either forge
+    want = ("gitlab" if link.startswith("!") else "github") if bare_mr else None
+    fresh = [r for r in with_project if not r.get("_stale_forge")]
+    order = [*_mr_rows(task, with_project), *(r for r in fresh if want and r.get("forge") == want), *fresh, *with_project]
+    return order[0] if order else None
+
+
+def _save(task: dict[str, Any], w: dict[str, Any], note: str | None, next_check: int | None, now: int) -> None:
+    """Write the watch state and its movement note while the task is active (a ping it records was sent), unless a
+    reopen reset the watch meanwhile; its next_check only when nobody postponed the task meanwhile."""
+    with _book() as recs:
+        try:
+            t = recs[_find_index(recs, task["id"])]
+        except (KeyError, ValueError):
+            return
+        if t.get("status") not in ACTIVE_STATUSES or t.get("watch") != task.get("watch"):  # a reopen reset it: that stands
+            return
+        unchanged = _unchanged(t, task)  # before its own note: changed meanwhile (a ping held back) → look again next tick
+        t["watch"] = w
+        if note:
+            t.setdefault("history", []).append({"ts": now, "note": note})
+        if next_check is not None and unchanged:
+            t["next_check"] = next_check
+
+
+def _check_due(task: dict[str, Any], found: list[dict[str, Any]], missing: list[str], rows: list[dict[str, Any]],
+               w: dict[str, Any], note: str | None, *, full: bool, hooks: dict[str, Any], now: int) -> str | None:
+    """The full check of a task whose next_check has passed: forge, System One, then a stall or gone ask."""
+    if at := done_when_time(str(task.get("done_when") or "")):
+        return _remind(task, at, hooks.get("ping"), now)
+    watched = task | {"watch": w}
+    ev = forge_evidence(watched, found, rows, hooks["forge"]) if hooks.get("forge") is not None else None
+    if ev is None and task.get("done_when") == "manual":
+        ev, judged = _judge(watched, found, missing, hooks.get("judge"), now)
+        if judged:
+            w["judged_at"] = now
+    if ev:
+        return _end(watched, now, ev, hooks.get("resolve"))
+    line = _stall_or_gone(watched, found, missing, w, full=full, ping=hooks.get("ping"), now=now)
+    _save(task, w, note, now + RECHECK, now)
+    return line
+
+
+def _check_task(task: dict[str, Any], rows: list[dict[str, Any]], *, full: bool, hooks: dict[str, Any],
+                now: int, decisions_recs: list[dict[str, Any]] | None) -> str | None:
+    found, missing = linked_rows(task, rows)
+    w, note = _progress(task, found, rows, now)
+    if ev := row_evidence(task | {"watch": w}, found, missing, full=full, decisions_recs=decisions_recs, rows=rows):
+        return _end(task | {"watch": w}, now, ev, hooks.get("resolve"))
+    if ev := untimed_merge_evidence(task | {"watch": w}, found, hooks.get("forge")):
+        return _end(task | {"watch": w}, now, ev, hooks.get("resolve"))
+    nc = task.get("next_check")
+    if isinstance(nc, int | float) and nc > now:  # movement is seen every tick, not only at the hourly check
+        if w != (task.get("watch") or {}):
+            _save(task, w, note, None, now)
+        return f"task {task['id']}: {note}" if note else None
+    line = _check_due(task, found, missing, rows, w, note, full=full, hooks=hooks, now=now)
+    return line or (f"task {task['id']}: {note}" if note else None)
+
+
+def _about(task: dict[str, Any], rows: list[dict[str, Any]], only: list[dict[str, Any]]) -> bool:
+    """Is the task about one of a micro-tick's rows (its links resolved over the whole scan, as the check will)?"""
+    mine = {id(r) for r in only} | {r.get("id") for r in only}
+    try:
+        return any(id(r) in mine or r.get("id") in mine for r in linked_rows(task, rows)[0])
+    except Exception:  # noqa: BLE001 - a malformed task is the full tick's to report
+        return False
+
+
+def check(
+    rows: list[dict[str, Any]],
+    *,
+    full: bool = True,
+    only: list[dict[str, Any]] | None = None,
+    ping: Any = None,
+    forge: Any = None,
+    judge: Any = None,
+    resolve: Any = None,
+    now: int | float | None = None,
+) -> list[str]:
+    """Watch every active task against the scan rows; one line per thing done. No active task: no reads past tasks.json.
+
+    rows: the whole scan (last.json's rows). full: a full tick (a micro-tick never decides a workspace is gone).
+    only: a micro-tick's own rows: only tasks about them are looked at. Every looked-at task's done_when and movement are
+    tested on the rows each tick (free); a task whose next_check passed also gets forge lookups, System One (`manual`,
+    daily) and the stall/gone check. ping(text, key, ws, kind), forge(kind, project, number, forge) -> state,
+    judge(state, question) -> {value, prob} and resolve(key, why) come from orchestrate.py (left out: that part is skipped)."""
+    active = [t for t in load() if t.get("status") in ACTIVE_STATUSES]
+    if only is not None:
+        active = [t for t in active if _about(t, rows, only)]
+    if not active:
+        return []
+    ts = int(time.time() if now is None else now)
+    recs = None
+    if any(t.get("done_when") == "answer_given" for t in active):
+        import decisions  # noqa: PLC0415 - stdlib + diag only, and only read when a task waits on an answer
+        recs = decisions.load()
+    hooks = {"ping": ping, "forge": forge, "judge": judge, "resolve": resolve}
+    out: list[str] = []
+    for task in active:
+        try:
+            line = _check_task(task, rows, full=full, hooks=hooks, now=ts, decisions_recs=recs)
+        except Exception as exc:  # noqa: BLE001 - one task that can't be checked never stops the others or the tick
+            diag.event("dash_error", comp="tasks", err=type(exc).__name__, msg_class=diag.classify(str(exc)))
+            continue
+        if line:
+            out.append(line)
+    return out
 
 
 def _format_links(links: dict[str, Any]) -> str:
