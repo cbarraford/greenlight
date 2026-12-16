@@ -45,6 +45,7 @@ RUN_OK = {
     "placement.py": (("list",),),
     "ws_state.py": (("show",), ("brief",), ("top",), ("steward",)),
     "orchestrate.py": ((),),
+    "cleanup.py": (("apply", "--rescan"),),
 }
 
 
@@ -107,6 +108,21 @@ def remote(script, args):
     only = os.environ.get("GREENLIGHT_ONLY") if (script, args[0] if args else "") in SCOPED_RUNS else None
     env = f"GREENLIGHT_ONLY={shlex.quote(only)} " if only else ""
     return REMOTE_PATH + env + " ".join(["python3", f"{REMOTE_SCRIPTS}/{script}", *map(shlex.quote, args)])
+
+
+def poke_cleanup():
+    """Fire-and-forget `cleanup.py apply --rescan` on each configured peer right after a merge.
+    Never blocks the caller; a peer already running a tick skips via rescan_lock()."""
+    poked = []
+    for host in peers():
+        with contextlib.suppress(OSError):
+            subprocess.Popen(
+                [*SSH, host, remote("cleanup.py", ["apply", "--rescan"])],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            poked.append(host)
+    return poked
 
 
 def _rows(data):

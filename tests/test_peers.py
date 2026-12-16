@@ -270,3 +270,19 @@ def test_dash_board_lists_peers_and_board_json(net, gl_home, monkeypatch, capfd)
     monkeypatch.setattr(sys, "argv", ["dash.py", "board", "--all", "--json"])
     dash.main()
     assert json.loads(capfd.readouterr().out)["rows"][0]["name"] == "q"
+
+
+def test_poke_cleanup_spawns_rescan_on_peers(gl_home, monkeypatch):
+    assert ("apply", "--rescan") in peers.RUN_OK["cleanup.py"]
+    monkeypatch.setattr(peers, "peers", lambda: ["buildbox", "macmini"])
+    launched = []
+
+    def fake_popen(cmd, **kw):
+        launched.append((cmd, kw))
+        return mock.Mock()
+
+    monkeypatch.setattr(peers.subprocess, "Popen", fake_popen)
+    assert peers.poke_cleanup() == ["buildbox", "macmini"]
+    assert len(launched) == 2
+    assert launched[0][0][-2] == "buildbox" and "cleanup.py apply --rescan" in launched[0][0][-1]
+    assert launched[0][1].get("start_new_session") is True

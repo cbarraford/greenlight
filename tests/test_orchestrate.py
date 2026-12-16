@@ -1923,4 +1923,74 @@ with mock.patch.object(orchestrate, "guard_merge", lambda r, cmd, snap, peers: (
         assert {k: _ml_e.get(k) for k in _ml_want} == _ml_want, _ml_e
         assert decisions._row_ok(_ml_e) is _ml_ok, _ml_e
 
+# Immediate post-merge cleanup on single-workspace micro-ticks + peer poke + pre-merge agent interrupt
+assert orchestrate._is_merge_cmd(["gh", "pr", "merge", "7"])
+assert orchestrate._is_merge_cmd(["python3", "/x/audit.py", "checked-merge", "github", "o/r", "7"])
+assert not orchestrate._is_merge_cmd(["gh", "pr", "ready", "7"])
+
+import fullsend as _fs_mod  # noqa: E402
+_mc_scripts = []
+_mc_poked = []
+_mc_wt = greenlight.STATE / "merge-microtick"
+_mc_wt.mkdir()
+_fs_mod.set_member(str(_mc_wt), "merge-mt", "merge-mt", True, prev_steward=False, wid=str(_mc_wt), branch="fix-mt")
+_mc_row = {
+    "id": str(_mc_wt), "name": "merge-mt", "path": str(_mc_wt), "project": "acme/widgets",
+    "forge": "github", "branch": "fix-mt", "goal": "Merge #99",
+    "mr": {"iid": 99, "ref": "#99", "state": "open", "sha": "abc123", "target_branch": "main"},
+    "next": {"step": "merge", "owner": "agent", "action": "merge #99", "cmd": ["gh", "pr", "merge", "99"]},
+}
+(greenlight.STATE / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": [_mc_row]}))
+
+
+def _mc_script(name, *args):
+    _mc_scripts.append((name, args))
+    return 0, "ok"
+
+
+import peers as _peers_mod  # noqa: E402
+with mock.patch.object(orchestrate, "script", side_effect=_mc_script), \
+        mock.patch.object(orchestrate, "plan_tick", lambda rows, cards, peers=None: [{"do": "cmd", "id": str(_mc_wt), "ws": "merge-mt", "cmd": ["gh", "pr", "merge", "99"], "action": "merge #99"}]), \
+        mock.patch.object(orchestrate, "guard_merge", lambda r, cmd, snap, peers: (cmd, None)), \
+        mock.patch.object(orchestrate, "run_cmd", lambda cmd: (True, "merged")), \
+        mock.patch.object(orchestrate, "cleanup_ran_lately", lambda: True), \
+        mock.patch.object(orchestrate, "phase_me", lambda rows, cards: []), \
+        mock.patch.object(orchestrate, "phase_ci", lambda rows, cards, **kw: {"ok": True}), \
+        mock.patch.object(orchestrate, "phase_tasks", lambda *a, **kw: {"ok": True}), \
+        mock.patch.object(orchestrate, "_stop_merged_agents", lambda rows: []), \
+        mock.patch.object(_peers_mod, "poke_cleanup", side_effect=lambda: (_mc_poked.append(1), ["horcrux"])[1]), \
+        mock.patch.object(greenlight, "note", lambda *a, **k: None):
+    _mc_out = orchestrate.tick(workspace=str(_mc_wt))
+assert ("cleanup.py", ("apply",)) in _mc_scripts, _mc_scripts
+assert _mc_poked == [1] and _mc_out["phases"]["peer_cleanup"] == {"ok": True, "n": 1}, _mc_out
+assert _fs_mod.member(str(_mc_wt)) is None
+
+# _stop_merged_agents interrupts detached Greenlight-launched pre-merge agents only
+import ade_basement as _ab_mod  # noqa: E402
+_sm_sent = []
+
+
+def _sm_tmux(*args):
+    if args[:1] == ("display-message",):
+        return {"%10": "mc-a1b2c3d4\t0", "%11": "mc-a1b2c3d5\t1", "%12": "mc-mxuser123456\t0"}[args[3]]
+    if args[:1] == ("send-keys",):
+        _sm_sent.append(args)
+        return ""
+    return ""
+
+
+_sm_rows = [
+    {"name": "pre-detached", "mr": {"state": "merged", "ref": "#1", "merged_at": "2026-12-16T20:00:00Z"},
+     "agent": {"state": "working", "terminal": "%10", "created": 1797450000000}},  # before 20:00Z
+    {"name": "pre-attached", "mr": {"state": "merged", "ref": "#2", "merged_at": "2026-12-16T20:00:00Z"},
+     "agent": {"state": "working", "terminal": "%11", "created": 1797450000000}},  # attached -> skip
+    {"name": "pre-user", "mr": {"state": "merged", "ref": "#3", "merged_at": "2026-12-16T20:00:00Z"},
+     "agent": {"state": "working", "terminal": "%12", "created": 1797450000000}},  # user tab -> skip
+    {"name": "post-merge", "mr": {"state": "merged", "ref": "#4", "merged_at": "2026-12-16T20:00:00Z"},
+     "agent": {"state": "working", "terminal": "%10", "created": 1797460000000}},  # after 20:00Z -> skip
+]
+with mock.patch.object(_ab_mod, "tmux", side_effect=_sm_tmux):
+    assert orchestrate._stop_merged_agents(_sm_rows) == ["pre-detached"]
+assert _sm_sent == [("send-keys", "-t", "%10", "Escape")], _sm_sent
+
 print("test_orchestrate ok")

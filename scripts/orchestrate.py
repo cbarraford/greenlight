@@ -3435,16 +3435,25 @@ def _act_goal(r, name, a, ref, snapshot):
         return [f"goal backfill failed on {name}: {str(e)[:150]}"]
 
 
+def _is_merge_cmd(cmd):
+    return any(tok in ("merge", "checked-merge") for tok in (cmd or ()))
+
+
 def _act_cmd(r, name, a, key, ref, snapshot, peers):
     cmd, why = guard_merge(r, a["cmd"], snapshot, peers)
     if why:
         greenlight.note(name, f"{ref} {a['action']} → not run: {why} (orchestrator)")
         return [f"left {name}: {why}"]
     ok, out = run_cmd(cmd)
-    if ok and "merge" in a["cmd"] and r.get("path"):
-        import campaigns  # noqa: PLC0415
-        with contextlib.suppress(Exception):
-            campaigns.record_merged_path(r["path"])
+    if ok and _is_merge_cmd(a["cmd"]):
+        r["_merged_now"] = True
+        if r.get("path"):
+            import campaigns  # noqa: PLC0415
+            with contextlib.suppress(Exception):
+                campaigns.record_merged_path(r["path"])
+            with contextlib.suppress(Exception):
+                if cur := fullsend.member(r["path"], wid=r.get("id")):
+                    fullsend.remove_if_same(r["path"], cur)
     # the checkout and project too: the outcome ledger credits this merge to the decision about it alone (decisions.py)
     log({"ws": name, "mr": _merge_ref(ref, cmd), "did": f"ran {' '.join(a['cmd'][:4])}", "ok": ok}
         | {k: v for k, v in (("path", r.get("path") or greenlight.decisions.worktree_path(r.get("id"))), ("id", r.get("id")), ("repo", r.get("project")),
@@ -4468,6 +4477,36 @@ def phase_tasks(peers, rows, workspace=None):
         return {"ok": False, "error": str(e)[:200]}
 
 
+def _stop_merged_agents(rows):
+    """Interrupt detached Greenlight-launched agents started before their PR merged so they don't make orphaned post-merge commits."""
+    import ade_basement  # noqa: PLC0415
+    import cleanup  # noqa: PLC0415
+    import session_reaper  # noqa: PLC0415
+
+    stopped = []
+    for r in rows:
+        mr = r.get("mr") or {}
+        if mr.get("state") != "merged":
+            continue
+        ag = r.get("agent") or {}
+        handle = ag.get("terminal")
+        created = ag.get("created")
+        merged_ms = cleanup._ms(mr.get("merged_at") or mr.get("updated_at"))
+        if ag.get("state") != "working" or not handle or not created or not merged_ms or created >= merged_ms:
+            continue
+        try:
+            info = ade_basement.tmux("display-message", "-p", "-t", handle, "#{session_name}\t#{session_attached}").strip()
+            sess, attached = (info.split("\t", 1) + [""])[:2]
+            if not session_reaper.LAUNCHED_SESSION_RE.fullmatch(sess) or attached != "0":
+                continue
+            ade_basement.tmux("send-keys", "-t", handle, "Escape")
+            log({"ws": r.get("name"), "mr": mr.get("ref"), "did": "interrupted pre-merge agent", "session": sess})
+            stopped.append(r.get("name") or sess)
+        except Exception:  # noqa: BLE001 - best-effort interrupt never fails a tick
+            continue
+    return stopped
+
+
 def tick(workspace=None, generation=None):
     """One orchestrator run. A micro-tick only acts on its workspace and runs cleanup if it finished."""
     global _gate_deadline
@@ -4506,10 +4545,19 @@ def tick(workspace=None, generation=None):
     failures = [d for d in done if d.startswith("FAILED ") or " failed on " in d]
     out["phases"]["act"] = {"ok": not failures, "done": done}
     out["phases"]["tasks"] = phase_tasks(peers, rows, workspace)  # after the plan acted, before cleanup drops a merged row
+    with contextlib.suppress(Exception):
+        if stopped := _stop_merged_agents(rows):
+            out["phases"]["stop_merged"] = {"ok": True, "stopped": stopped}
+    merged_now = any(r.get("_merged_now") for r in rows)
     code = 0
-    if not workspace or (any(r["next"]["owner"] == "done" for r in rows) and not cleanup_ran_lately()):
+    if not workspace or merged_now or (any(r["next"]["owner"] == "done" for r in rows) and not cleanup_ran_lately()):
         code, text = script("cleanup.py", "apply")
         out["phases"]["cleanup"] = {"ok": code == 0, "out": text[-1500:]}
+    if merged_now:
+        with contextlib.suppress(Exception):
+            import peers as _peers  # noqa: PLC0415
+            if poked := _peers.poke_cleanup():
+                out["phases"]["peer_cleanup"] = {"ok": True, "n": len(poked)}
     if not workspace:
         try:  # after cleanup: last.json is this tick's scan, so a workspace gone from it was removed
             out["phases"]["outcomes"] = {"ok": True, "done": [f"{o['kind'] or '-'} {o['outcome']}" for o in greenlight.decisions.record_outcomes()]}
