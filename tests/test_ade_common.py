@@ -1422,8 +1422,12 @@ def test_final_question_survives_the_reply_bullet_wrap_and_turn_time(gl_home):
                   ["• The tests passed and I fixed the issue. Sho", "uld I push?"]):
         assert _native_reply("codex", [*split, "› "], "finished")[0] == "waiting", split
     assert ade_common.screen_state(["Want", " me", " to?", "›"])["state"] == "waiting_for_user"
-    for question in ("What should we pick: red or blue?", "How do we proceed: stage or prod?", "What changed: should I push?"):
+    for question in ("What should we pick: red or blue?", "How do we proceed: stage or prod?", "How to proceed: stage or prod?", "What changed: should I push?"):
         assert ade_common.screen_state([question, "›"])["state"] == "waiting_for_user", question
+    assert ade_common.screen_state(["• Updated the parser", "", "  Should I use -?", "›"])["state"] == "waiting_for_user"
+    for adjective in ("acceptable", "supported", "case-sensitive"):
+        rows = ["• The filename pattern is", f"  {adjective}?", "›"]
+        assert ade_common.screen_state(rows)["state"] == "waiting_for_user", rows
     # A redrawn composer can be wider than the reply above it after a resize.
     resized = ["• The tests passed. Sho", "uld I push?", "› Ask Codex to do anything"]
     assert _native_reply("codex", resized, "finished")[0] == "waiting"
@@ -1562,6 +1566,8 @@ def test_claude_suggesting_a_next_step_is_not_asking_for_one(gl_home):
         assert _native_reply("claude", [*reply, *footer], "waiting_for_user")[1]["next"]["owner"] == "agent"
     for lead in ("Your selection first.", "Your vote first.", "Your decision first.", "Your input before proceeding.",
                  "I followed your instructions. Your review first.",
+                 "I can proceed only after your review.", "I’ll proceed after your review.",
+                 "Pending your review before proceeding.", "Pending your selection.",
                  "Your reply first.", "Your green light first.", "Your review first.", "Your preference first.", "Your instructions first.",
                  "Your input is required.", "You must act first.", "Your feedback first.", "I need your review.", "I await your review.", "Your review before continuing.",
                  "Which version should I keep?", "Please approve the migration first.", "I need your decision.",

@@ -762,7 +762,7 @@ TURN_TIME_RE = re.compile(r"(?:Worked|[·✢✳✶✻✽∗*]\w+)for\d+[hms](?:\
                           r"(?:[•·](?:done)?\d{1,2}:\d{2}(?:[AP]M)?(?:·\d+shells?stillrunning)?)?")
 REPLY_QUESTION_RE = re.compile(r"(?:^|[.!?:]\s+)(?:Which|What|Who|When|Where|Why|How|Should|Shall|May|Would|Could|Can|"
                                r"Do|Does|Did|Is|Are|Have|Has|Want me to|(?:Please\s+)?(?:Choose|Select|Specify|Confirm|Provide))\b", re.I)
-GLOB_DECLARATION_RE = re.compile(r"\b(?:glob|pattern)(?:\s*[:=]\s*| is (?!(?:ok(?:ay)?|right|correct|valid|safe)\?$))\S+\?$", re.I)
+GLOB_DECLARATION_RE = re.compile(r"\b(?:glob|pattern)(?:\s*[:=]\s*| is (?!(?:ok(?:ay)?|right|correct|valid|safe|acceptable|supported|case-sensitive)\?$))\S+\?$", re.I)
 REPLY_NOTICE_RE = re.compile(r"⚠\ufe0f?(?:Quotanotice|Youhave(?:[1-9]\d?|100)%ofyour(?:weekly|daily|5-?h(?:our)?)(?:limit|quota)left\.)", re.I)
 
 
@@ -795,6 +795,8 @@ def _ends_in_question(rows, prompt, passive):
         if not line:
             if prompt.lstrip().startswith(">"):  # agy separates the user's input from its reply
                 break
+            # Preserve the paragraph boundary while tracing back to the author.
+            rest, spaced = "\n" + rest, "\n" + spaced
             continue
         if line.startswith(("└", "⎿", "›", "❯", ">", "$ ", "■")):
             return False
@@ -813,9 +815,10 @@ def _ends_in_question(rows, prompt, passive):
         if not wrap or wrap[:1].isspace():
             rest = " " + rest
     # tmux drops a space at the right edge, so either reading can be the original text.
-    forms = [rest.lstrip(), spaced]
+    forms = [s.rsplit("\n", 1)[-1].strip() for s in (rest, spaced)]
     # A report heading can introduce CLI usage, a filename pattern or an actual question.
     if any(re.search(r"(?:^|[.!]\s*)(?:What changed|How to [^:?]+):", s, re.I) for s in forms):
+        native = True  # the heading itself can ask for a choice
         forms = [s.partition(":")[2].lstrip() for s in forms]
     if any(REPLY_QUESTION_RE.search(s) for s in forms):
         return True
