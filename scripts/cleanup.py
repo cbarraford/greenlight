@@ -76,6 +76,15 @@ GH_FORCE_PUSH_QUERY = (
     "nodes{... on HeadRefForcePushedEvent{beforeCommit{oid} afterCommit{oid}}}"
     "}}}}"
 )
+GH_PR_COMMITS_QUERY = (
+    "query($owner:String!,$name:String!,$n:Int!,$after:String){"
+    "repository(owner:$owner,name:$name){"
+    "pullRequest(number:$n){"
+    "commits(first:100,after:$after){"
+    "pageInfo{hasNextPage endCursor}"
+    "nodes{commit{oid}}"
+    "}}}}"
+)
 GH_COMMIT_QUERY = (
     "query($owner:String!,$name:String!,$oid:GitObjectID!){"
     "repository(owner:$owner,name:$name){object(oid:$oid){__typename oid}}}"
@@ -252,6 +261,35 @@ class Repo:
             seen_cursors.add(cursor)
             after = cursor
 
+    def _gh_pr_commits(self, iid):
+        """Paginate a GitHub PR's commits; fail closed ([]) on missing or incomplete evidence."""
+        oids: list[str] = []
+        seen: set[str] = set()
+        seen_cursors: set[str] = set()
+        after: str | None = None
+        while True:
+            raw = [("after", after)] if after is not None else []
+            data = self._gh_graphql(GH_PR_COMMITS_QUERY, fields=[("n", iid)], raw=raw)
+            commits = (((data or {}).get("repository") or {}).get("pullRequest") or {}).get("commits")
+            if not isinstance(commits, dict) or not isinstance(commits.get("nodes"), list):
+                return []
+            for node in commits["nodes"]:
+                commit = node.get("commit") if isinstance(node, dict) else None
+                oid = commit.get("oid") if isinstance(commit, dict) else None
+                if isinstance(oid, str) and oid and oid not in seen:
+                    seen.add(oid)
+                    oids.append(oid)
+            page_info = commits.get("pageInfo")
+            if not isinstance(page_info, dict) or not isinstance(page_info.get("hasNextPage"), bool):
+                return []
+            if not page_info["hasNextPage"]:
+                return oids
+            cursor = page_info.get("endCursor")
+            if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+                return []
+            seen_cursors.add(cursor)
+            after = cursor
+
     def pushed_heads(self, iid):
         """Every head the MR/PR has had: GitLab diff versions, or GitHub force-push timeline commits.
         GitLab rebases an MR before merging and deletes its branch; GitHub force-pushes replace the PR head."""
@@ -287,13 +325,16 @@ def _force_push_oids(nodes):
 
 
 def _pushed_head_safe(repo, tip, finished, contains):
-    """Whether `tip` matches an earlier pushed head of a finished MR/PR.
-    GitLab keeps permanent diff versions (ancestry is safe). GitHub force-push commits have no ref and
-    prove neither that changes landed on a closed PR nor that the commit wasn't GC'd, so require a
-    merged or approved-by-me PR, an exact commit ID match, and a live Commit object in the repository."""
+    """Whether `tip` matches an earlier pushed head or commit of a finished MR/PR.
+    GitLab keeps permanent diff versions (ancestry is safe). GitHub force-push and squash-merged PR commits
+    have no ref after branch deletion and prove neither that changes landed on a closed PR nor that the commit
+    wasn't GC'd, so require a merged or approved-by-me PR, an exact commit ID match, and a live Commit object."""
     if repo.host == "github.com":
         eligible = [m for m in finished if m["state"] in ("merged", "approved by me")]
-        return any(tip in repo.pushed_heads(m["iid"]) for m in eligible) and repo.commit_recoverable(tip)
+        return (
+            any(tip in repo.pushed_heads(m["iid"]) or tip in repo._gh_pr_commits(m["iid"]) for m in eligible)
+            and repo.commit_recoverable(tip)
+        )
     return any(contains(sha) for m in finished for sha in repo.pushed_heads(m["iid"]))
 
 
@@ -425,6 +466,8 @@ def in_use(wt, busy, merged_ms=None):
     if (not ags or wt.get("shell_busy") or any(a.get("agentType") not in TRANSCRIPTS for a in ags)
             or (last := last_turn_ms(wt["path"])) is None):
         return True
+    if merged_ms and last <= merged_ms and all(a.get("state") == "done" for a in ags):
+        return False
     if last > NOW_MS - ACTIVE_MINUTES * 60_000:
         return True
     if merged_ms:

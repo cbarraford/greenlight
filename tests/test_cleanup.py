@@ -1193,11 +1193,12 @@ def _gh_repo(project="octo/app"):
     return r
 
 
-def _gh_world(prs, timeline_pages=None, objects=None):
+def _gh_world(prs, timeline_pages=None, objects=None, commit_pages=None):
     """Fake GitHub PR + GraphQL + git world routed through cleanup.run()."""
     world = World()
     base_run = world.run
     timeline_pages = timeline_pages or {}  # (pr_number, after_cursor) -> payload dict or Exception
+    commit_pages = commit_pages or {}  # (pr_number, after_cursor) -> payload dict or Exception
     objects = objects or {}  # oid -> {"__typename": "Commit", "oid": oid} | None | Exception
 
     def gh_run(cmd, cwd=None, timeout=60, check=True):
@@ -1223,7 +1224,8 @@ def _gh_world(prs, timeline_pages=None, objects=None):
                 if isinstance(val, Exception):
                     raise val
                 return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"repository": {"object": val}}}), "")
-            res = timeline_pages.get((int(params["n"]), params.get("after")))
+            pages = commit_pages if "commits(" in params.get("query", "") else timeline_pages
+            res = pages.get((int(params["n"]), params.get("after")))
             if isinstance(res, Exception):
                 raise res
             return subprocess.CompletedProcess(cmd, 0, json.dumps(res), "")
@@ -1385,3 +1387,63 @@ def test_github_force_push_skips_when_recoverability_is_uncertain(gl_home):
         "MR #610 closed, but local commits aren't in the MR head or any remote",
     )
     assert not any(c[:3] == ["gh", "api", "graphql"] for c in closed_world.calls)
+
+
+def test_github_merged_pr_earlier_commit_is_candidate(gl_home):
+    first_oid = "521c7afa61f5a7370555e37fadc70bcf047ec3e9"
+    final_oid = "6947995637dbdb0cb3838d7d7d8f5fd0a25b4d17"
+    commits = {
+        (627, None): {
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "commits": {
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            "nodes": [{"commit": {"oid": first_oid}}, {"commit": {"oid": final_oid}}],
+                        }
+                    }
+                }
+            }
+        }
+    }
+    world = _gh_world(
+        [_gh_pr(627, "MERGED", "audit-inconclusive-evidence", head_oid=final_oid)],
+        timeline_pages={(627, None): _tl_page([])},
+        commit_pages=commits,
+        objects={first_oid: {"__typename": "Commit", "oid": first_oid}},
+    )
+    wt = {"path": "/w/audit-inconclusive", "branch": "refs/heads/audit-inconclusive-evidence", "linkedPR": 627}
+    world.tree("/w/audit-inconclusive", tip=first_oid, merge="audit-inconclusive-evidence", unpushed=True)
+    assert _evaluate(world, wt, _gh_repo()) == ("candidate", "MR #627 merged")
+
+    # unrecoverable commit still skips
+    gone_world = _gh_world(
+        [_gh_pr(627, "MERGED", "audit-inconclusive-evidence", head_oid=final_oid)],
+        timeline_pages={(627, None): _tl_page([])},
+        commit_pages=commits,
+        objects={first_oid: None},
+    )
+    gone_world.tree("/w/audit-inconclusive", tip=first_oid, merge="audit-inconclusive-evidence", unpushed=True)
+    assert _evaluate(gone_world, wt, _gh_repo()) == (
+        "skip",
+        "MR #627 merged, but local commits aren't in the MR head or any remote",
+    )
+
+
+def test_merged_done_agent_with_premerge_turn_is_not_held_30m(gl_home, monkeypatch):
+    merged_ms = cleanup.NOW_MS - 10 * 60_000  # merged 10m ago (< ACTIVE_MINUTES)
+    merged = datetime.datetime.fromtimestamp(merged_ms / 1000, datetime.UTC).isoformat()
+    world = World([{**_mr(710, "merged", "fix/y", sha="t710"), "merged_at": merged}])
+    world.tree("/w/y", tip="t710", merge="fix/y")
+    done_agy = {"state": "done", "agentType": "agy", "updatedAt": cleanup.NOW_MS}
+    w = {"id": "/w/y", "path": "/w/y", "branch": "refs/heads/fix/y", "agents": [done_agy]}
+    turn = {"at": merged_ms - 5 * 60_000}  # finished 5m before merge (15m ago)
+    monkeypatch.setattr(cleanup, "last_turn_ms", lambda path: turn["at"])
+    assert _evaluate(world, w, busy=["/w/y"]) == ("candidate", "MR !710 merged")
+    # a turn written AFTER merge within ACTIVE_MINUTES is still kept
+    turn["at"] = merged_ms + 2 * 60_000
+    assert _evaluate(world, w, busy=["/w/y"])[0] == "skip"
+    # a working agent within ACTIVE_MINUTES (even with a pre-merge turn) is still kept
+    turn["at"] = merged_ms - 5 * 60_000
+    working_agy = {**done_agy, "state": "working"}
+    assert _evaluate(world, {**w, "agents": [working_agy]}, busy=["/w/y"])[0] == "skip"

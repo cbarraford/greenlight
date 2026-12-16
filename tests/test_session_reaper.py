@@ -1023,3 +1023,58 @@ def test_idle_codex_status_line_is_footer(monkeypatch):
     # a typed draft in the box still keeps the session
     monkeypatch.setattr(ade_basement, "tmux", lambda *a: IDLE_CODEX_SCREEN.replace("Ask Codex to do anything", "fix the flaky test"))
     assert sr.screen_safe_to_close("%1", "codex", "codex")[0] is False
+
+
+def test_codex_idle_helpers_node_repl_and_code_mode_host():
+    procs = {
+        100: {"ppid": 1, "sid": 100, "tty": "ttys001", "state": "S", "comm": "zsh", "argv": ["zsh", "-c", "codex"]},
+        101: {"ppid": 100, "sid": 100, "tty": "ttys001", "state": "S", "comm": "codex", "argv": ["codex"]},
+        102: {"ppid": 101, "sid": 100, "tty": "ttys001", "state": "S", "comm": "node_repl",
+              "argv": ["/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"]},
+        103: {"ppid": 101, "sid": 100, "tty": "ttys001", "state": "S", "comm": "codex-code-mode-host",
+              "argv": ["/opt/homebrew/bin/codex-code-mode-host"]},
+    }
+    assert sr.has_background_tasks(100, "codex", procs=procs, listeners=set()) == (False, "")
+
+
+def test_orphan_waiting_or_rate_limited_is_reaped_and_empty_ansi_frames_ignored(gl_home, tmp_path, monkeypatch):
+    log_dir = gl_home / "pane-logs"
+    now_ms = 1_800_000_000_000.0
+    now_s = int(now_ms / 1000)
+
+    # Stale orphaned pane (> idle_minutes) in deleted worktree stuck on a question / waiting OSC is a candidate
+    orphan_pane = _pane("mc-44444444", "%4", "/repo/.git/wt/trash/repo.old-123 (deleted)", at=now_s - 1, pid=400, created=now_s - 7200)
+    _write_log(log_dir, "mc-44444444", int(now_ms - 300 * 60_000), keepalive_ts=int(now_ms - 1000))
+    procs = _idle_procs(400, 402, "agy")
+    monkeypatch.setattr(ade_basement, "tmux", lambda *a: "Should I proceed?\n1. Yes\n2. No\n>")
+    row = sr.evaluate_pane(
+        orphan_pane, owner=None, kind="agy", superseded=False, cfg=sr.opts({}),
+        osc_states={"mc-44444444": {"status": {"state": "waiting", "app": "agy"}}}, procs=procs, listeners=set(),
+        last_rows={}, open_pings={}, now_ms=now_ms, log_dir=log_dir,
+    )
+    assert row["verdict"] == "candidate" and row["category"] == "orphan"
+
+    # An orphan actively working (OSC working or spinner) is still protected
+    row_working = sr.evaluate_pane(
+        orphan_pane, owner=None, kind="agy", superseded=False, cfg=sr.opts({}),
+        osc_states={"mc-44444444": {"status": {"state": "working", "app": "agy"}}}, procs=procs, listeners=set(),
+        last_rows={}, open_pings={}, now_ms=now_ms, log_dir=log_dir,
+    )
+    assert row_working["verdict"] == "keep" and "working" in row_working["reason"]
+
+    # _activity_advanced ignores pure-ANSI non_ka_ts frames when vis_ts has not moved
+    ansi_session = "mc-517fa1a8"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    scan_ms = now_ms - 5_000
+    (log_dir / f"{ansi_session}.jsonl").write_text(
+        json.dumps({"ts": int(now_ms - 60 * 60_000), "d": "done\r\n"}) + "\n"
+        + json.dumps({"ts": int(now_ms - 1_000), "d": "\x1b[?2026h\x1b[39m\x1b[49m\x1b[0m\x1b[57;3H\x1b[?25h\x1b[?2026l"}) + "\n"
+    )
+    live = {"session": ansi_session, "at": now_s}
+    assert sr._activity_advanced({"category": "superseded", "owner": None, "harness": "codex"}, live, log_dir, scan_ms) is None
+    # New actual visible output after scan still blocks
+    with (log_dir / f"{ansi_session}.jsonl").open("a") as fh:
+        fh.write(json.dumps({"ts": int(now_ms), "d": "hello"}) + "\n")
+    assert sr._activity_advanced({"category": "superseded", "owner": None, "harness": "codex"}, live, log_dir, scan_ms) == (
+        "new visible output appeared since scan"
+    )

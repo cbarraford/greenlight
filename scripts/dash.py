@@ -2333,6 +2333,8 @@ def park(name, on, worktree_id=None, *, expected=None):
             if (w.get("comment") or "").strip() != (expected.get("goal") or "").strip():
                 raise asks.StaleAnswer("its live goal changed since you were asked")
         greenlight.orca("worktree", "set", "--worktree", f"id:{w['worktreeId']}", "--comment", goal)
+    if on and w.get("path"):
+        fullsend.set_member(w["path"], name, "", False)
     hf = greenlight.history_file(name)
     hf.parent.mkdir(parents=True, exist_ok=True)
     with hf.open("a") as h:

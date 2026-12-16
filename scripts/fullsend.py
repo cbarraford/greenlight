@@ -225,12 +225,18 @@ def prune(rows):
     """Drop members whose work is over: its scan row shows the MR merged or closed, another worktree or branch now at its path,
     or (a worktree on this Mac's disk) the folder gone. A member on another host is never dropped for missing from one scan
     (an offline host, a detached HEAD). Returns the dropped keys."""
+    import greenlight  # noqa: PLC0415
+
     by_path = {norm(r.get("path")): r for r in rows if r.get("path")}
 
     def over(k, v):
         r = by_path.get(k)
         if r is not None:
-            return (r.get("mr") or {}).get("state") in ("merged", "closed") or not _same(v, r.get("id"), _branch(r))
+            return (
+                (r.get("mr") or {}).get("state") in ("merged", "closed")
+                or bool(greenlight.PARKED_RE.search(r.get("goal") or r.get("comment") or ""))
+                or not _same(v, r.get("id"), _branch(r))
+            )
         return bool(v.get("local", True)) and not os.path.exists(k)
 
     with _lock():

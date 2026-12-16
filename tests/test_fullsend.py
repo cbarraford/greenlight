@@ -5290,3 +5290,19 @@ def test_publication_ping_checks_agent_started_during_compose(rewritten, gl_home
     monkeypatch.setattr(asks, "compose", compose)
     res = greenlight.ping("Push?\nOptions: Push it | Leave it", key=key, ws=[r["id"]], kind="agent-stuck", ask=True, publication=pub)
     assert res == {"superseded": True}
+
+
+def test_prune_drops_hand_parked_member_and_park_on_leaves_fullsend(gl_home, tmp_path, monkeypatch):
+    wt = tmp_path / "wt-parked"
+    wt.mkdir()
+    fullsend.set_member(str(wt), "ws-parked", "ws-parked", True, wid="wt-p", branch="b-p")
+    assert fullsend.prune([{"path": str(wt), "id": "wt-p", "branch": "b-p", "goal": "Fix it (parked)"}]) == [str(wt)]
+    assert fullsend.member(str(wt)) is None
+
+    fullsend.set_member(str(wt), "ws-parked", "ws-parked", True, wid="wt-p", branch="b-p")
+    w = {"worktreeId": "wt-p", "displayName": "ws-parked", "path": str(wt), "comment": "Fix it", "branch": "b-p"}
+    monkeypatch.setattr(dash, "live_agents", lambda: {str(wt): (w, None)})
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: {})
+    res = dash.park("ws-parked", True)
+    assert res["ok"] is True and "(parked)" in res["goal"]
+    assert fullsend.member(str(wt)) is None
