@@ -640,6 +640,7 @@ def test_target_updates_and_fresh_competitors_cannot_keep_the_same_pr_waiting(re
     other = repo("replacement")
     edit(other, 11, 13)
     b = merge_row("replacement", 4) | {"path": str(other)}
+    b["mr"]["sha"] = git(other, "rev-parse", "HEAD").strip()
     _join(b)
     cr.annotate([a, b, c])
     assert orchestrate.plan_tick([b], {}, peers=[b, c, a])[0]["do"] == "skip"
@@ -823,6 +824,7 @@ def test_three_merges_rotate_even_past_the_display_cap(repo, gl_home, monkeypatc
         tree = repo(name)
         edit(tree, 10, 12)
         rows.append(merge_row(name, iid) | {"path": str(tree)})
+        rows[-1]["mr"]["sha"] = git(tree, "rev-parse", "HEAD").strip()
     _join(*rows)
     cr.annotate(rows)
     assert rows[0]["overlaps"][1]["files"] == []
