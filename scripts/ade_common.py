@@ -244,8 +244,8 @@ _LIMIT_LEFT = r"(?:weekly|5-?hour|5h|daily)(?:(?: usage)? limit:)?[ \t]*(?:only[
 _HEADS_UP = re.compile(r"^\s*⚠\ufe0f?\s*Heads up, you have less than \d+% of your [\w-]+ limit left\.(?: Run /status for a breakdown\.)?\s*$", re.I)
 _LIMIT_NOTICE = re.compile(rf"^\s*⚠\ufe0f?\s*{_LIMIT_LEFT}(?:\s*· resets at [^·]+(?:· /status)?)?\s*$", re.I)
 LIMIT_RE = re.compile(r"^\s*\W{0,3}\s*(?:(?:API )?Error:?\s*)?"
-                      rf"(?!{_LIMIT_LEFT})(?:(?:You['’]ve hit your )?(?:(?:5-?hour|weekly|daily) )?usage limit"
-                      r"|limit reached|5-hour limit|weekly limit|out of (?:extra )?usage"
+                      rf"(?!{_LIMIT_LEFT})(?:(?:You['’]ve hit your )?(?:(?:5-?hour|weekly|daily)(?: usage)?|usage) limit"
+                      r"|limit reached|(?:You['’]re )?out of (?:extra )?usage"
                       r"|(?:weekly|5-?hour|5h|daily)(?:(?: usage)? limit:)?[ \t]*(?:only[ \t]+)?0% left\b"  # a cut notice at none left
                       r"|exceeded your current quota|insufficient_quota|(?:Individual |Team |Daily |Weekly )?quota reached"
                       r"|(?:You have )?exhausted your daily quota|(?:Your )?quota will reset after)", re.I | re.M)  # a bare RESOURCE_EXHAUSTED is any gRPC error
@@ -311,6 +311,61 @@ HOOK_COUNT_RE = re.compile(r"^(\d+) hooks?\b", re.I)  # the rest of the sentence
 HOOK_OPTIONS = ("Review hooks", "Trust all and continue", "Continue without trusting (hooks won't run)")
 _CLAUDE_NO_CMD_RE = re.compile(r"Do you want to (?:make this edit|create)\b", re.I)
 _GEMINI_CMD_RE = re.compile(r"Allow execution of:?\s*(.+?)\??$", re.I)
+_LIMIT_MENU_HEAD_RE = re.compile(
+    r"^\s*(?:What (?:do you want|would you like) to do\??|How would you like to proceed\??|"
+    r"Choose an option:?|Select an option:?|Enter to confirm.*|Esc to cancel|"
+    r"Use (?:arrow|↑|↓).*(?:select|navigate).*|Resets?\b.*|Switch to\b.*)\s*$", re.I,
+)
+_LIMIT_MENU_OPT_RE = re.compile(
+    r"\b(?:wait for (?:limit|reset)|stop and wait|extra usage|switch to (?:extra|api|pay)|"
+    r"upgrade(?:\s+your)?\s+plan|add more (?:extra )?usage|billing|usage limit|limit to reset|"
+    r"continue with extra|purchase more credits)\b", re.I,
+)
+
+
+def _is_limit_menu(nonblank, limited, passive):
+    """True when lines after `limited` are a harness usage-limit menu rather than a genuine question or approval."""
+    if limited < 0 or limited < len(nonblank) - 18:
+        return False
+    tail = [x for x in nonblank[limited + 1:] if not passive(x)]
+    if not tail:
+        return False
+    if any(OUTPUT_RE.match(x) or ANSWERED_RE.search(x) or CMD_RE.match(x) or CMD_HEAD_RE.match(x) for x in tail):
+        return False
+    opts, seen_opt = [], False
+    for x in tail:
+        if m := OPTION_RE.match(x):
+            opts.append(m[2])
+            seen_opt = True
+        elif (_LIMIT_MENU_HEAD_RE.match(x) or LIMIT_RE.search(x)
+              or (seen_opt and x[:1].isspace() and len(x.strip()) < 100)):
+            continue
+        else:
+            return False
+    if not opts:
+        return False
+    return any(_LIMIT_MENU_OPT_RE.search(o) for o in opts) or not any(
+        rx.search(x) for x in tail for _, _, rx in PROMPT_RES
+    )
+
+
+def extract_last_user_reply(lines):
+    """Return the user's latest prompt line printed above a usage-limit notice, or ''."""
+    ls = _trim_tail(lines)
+    nonblank = [x.rstrip() for x in ls if x.strip()]
+    limited = max((i for i, x in enumerate(nonblank) if LIMIT_RE.search(x)), default=-1)
+    if limited <= 0:
+        return ""
+    for line in reversed(nonblank[:limited]):
+        s = line.strip()
+        if OPTION_RE.match(s) or _empty_prompt(s):
+            continue
+        inner = BOX_RE.sub("", s).strip() if BOX_RE.search(s) else s
+        if inner[:1] in "❯›>":
+            text = inner[1:].strip()
+            if text and not PLACEHOLDER_RE.match(text):
+                return clean_prompt_str(text)[:400]
+    return ""
 
 
 def clean_prompt_str(s):
@@ -549,6 +604,9 @@ def prompt_ask(lines):
     if not hits:
         return None
     start_i, end_i, agent, kind, raw_text = hits[-1]
+    lim_i = max((j for j in range(lo, start_i + 1) if LIMIT_RE.search(rows[j])), default=-1)
+    if lim_i >= 0 and _is_limit_menu(rows[:last + 1], lim_i, lambda _: False):
+        return None  # a usage-limit menu is rate_limited, never a genuine approval/plan prompt
     if end_i < last and (any(OUTPUT_RE.match(x) for x in rows[end_i + 1:last]) or _menu_restarts(rows, end_i + 1, last)):
         return None  # output or a restarted numbered list after the question: it was answered
     prev_bound = max((j for j in range(lo, start_i) if OUTPUT_RE.match(rows[j]) or OPTION_RE.match(rows[j])), default=-1)
@@ -933,11 +991,13 @@ def screen_state(lines, _ask_checked=False):
                     (x.strip()[:1] in "❯›>" or (BOX_RE.search(x.strip()) and BOX_RE.sub("", x.strip()).strip().startswith(">")))), default=-1)
     menu_tail = lambda x: bool(passive(x) or re.match(r"^\s*\d+\.\s+\S", x) or re.fullmatch(r"Esc to cancel", x.strip(), re.I))
     ask_live = ask >= 0 and ask > answered and ask >= len(nonblank) - 15 and all(menu_tail(x) for x in nonblank[ask + 1:])
+    limit_menu = _is_limit_menu(nonblank, limited, passive)
     if busy >= 0 and all(busy_tail(x) for x in nonblank[_busy_tail_start(nonblank, busy, pane_width(ls)):]) and busy > max(dead, limited):
         label = "working"
     elif error_live(dead) and dead > max(recovered, ask, typed_at, limited):
         label = "logged_out"
-    elif error_live(limited) and limited > max(recovered, ask, typed_at, dead):
+    elif (error_live(limited) and limited > max(recovered, ask, typed_at, dead)) or (
+            limit_menu and limited > max(recovered, typed_at, dead)):
         label = "rate_limited"
     elif typed_at > ask:
         label = "unsent_draft"

@@ -3252,6 +3252,7 @@ def _agy_answer(name, w, ag, h, tail, text, pick, chat):
         return {"error": err}
     import decisions
     decisions.quiet("workspace_answers", name, [(q["question"], list(opts.values()), opts.get(text, text))])
+    greenlight.remember_ask(w.get("worktreeId"), None, ag.get("createdAt"), finished=True)
     _note_answer(name, "answered the agent", text)
     return {"ok": True, "since": ag.get("stateStartedAt")}
 
@@ -3280,6 +3281,7 @@ def answer_batch(name, answers):
             return {"error": "the agent is asking something else now; open it again to answer that"}
         sent, err = _agy_press(h, answers)
         if sent:
+            greenlight.remember_ask(w.get("worktreeId"), None, ag.get("createdAt"), finished=True)
             _note_answer(name, "answered the agent", batch_text(answers[:sent]))
             _record_batch(name, answers[:sent], shown)
         return {"error": err} if err else {"ok": True, "since": ag.get("stateStartedAt"), "via": "keys"}
@@ -3288,6 +3290,7 @@ def answer_batch(name, answers):
     if pressed is not None:  # a key went in: never a second answer by text on top
         if not pressed:
             return {"error": "the agent's picker didn't take every answer; check it in its workspace"}
+        greenlight.remember_ask(w.get("worktreeId"), None, ag.get("createdAt"), finished=True)
         _note_answer(name, "answered the agent", batch_text(answers))
         _record_batch(name, answers, shown)
         return {"ok": True, "since": ag.get("stateStartedAt"), "via": "keys"}
@@ -3425,6 +3428,8 @@ def answer(name, text, chat=False, pick=False, batch_term=None):
         greenlight.orca("terminal", "send", "--terminal", h, "--text", text, "--enter")
     if not chat and not batch_term:
         _record_choice(name, ag, asking, tail, opts, text, question)
+    if not chat:
+        greenlight.remember_ask(w.get("worktreeId"), None, ag.get("createdAt"), finished=True)
     _note_answer(name, "asked the agent about its question" if chat else "answered the agent", text)
     return {"ok": True, "since": ag.get("stateStartedAt")}
 

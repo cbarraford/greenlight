@@ -3592,6 +3592,12 @@ def screen(ws, terminals):
         note_limit(agent_type or terms[0].get("agentIdentity"), lines, terms[0].get("lastOutputAt"),
                    terms[0].get("handle") or "", model=ws["agent"].get("model"), subscription=terms[0].get("subscription"),
                    session=terms[0].get("session"))
+        if user_reply := ade_common.extract_last_user_reply(lines):
+            ws["agent"]["user_reply"] = user_reply
+        else:
+            ws["agent"].pop("user_reply", None)
+    else:
+        ws["agent"].pop("user_reply", None)
     if seen.get("ask"):
         ws["agent"]["asking"] = seen["ask"]
     else:
@@ -3866,9 +3872,9 @@ def _waiting_agent(ws, state):
     elif state == "logged_out":
         nxt.update(owner="me", action=f"agent logged out: /login in {ag['terminal']}, then greenlight re-dispatches")
     elif state in ("finished", "rate_limited") and nxt["owner"] == "agent":
-        if state == "finished":
-            ag["state"] = "done"
-            _forget_ask(ws, finished=True)
+        ag["state"] = "done"
+        ag.pop("asking", None)
+        _forget_ask(ws, finished=True)
         return False
     else:
         where = f" in {ag['terminal']}" if ag.get("terminal") else ""
@@ -3920,6 +3926,7 @@ def _mechanical_step(ws, state, idle):
 
 
 def _rate_limited_agent(nxt, ag):
+    import harness  # noqa: PLC0415 - it imports this module
     cur_type = canonical_agent(ag.get("type"))
     nxt["quota_agent"] = cur_type  # asking_holds replaces the handoff text before saving the scan
     now = next((a for a in CONFIG["agents"] if canonical_agent(a) == cur_type), None) or (  # its config name (antigravity: agy)
@@ -3927,7 +3934,12 @@ def _rate_limited_agent(nxt, ag):
     if nxt_agent := handoff_agent(now):
         nxt["agent"] = nxt_agent
         nxt["action"] += f" [{now} out of tokens: dispatch with {nxt['agent']}]"
+        if harness.is_capped(nxt_agent):
+            nxt["quota_blocked"] = True
+        else:
+            nxt.pop("quota_blocked", None)
     else:
+        nxt["quota_blocked"] = True
         nxt.update(owner="me", action=f"{now} out of tokens in {ag['terminal']}: wait for reset or configure another agent")
 
 
@@ -3951,6 +3963,8 @@ def _dispatch_step(ws, state, idle, at_prompt=False):
     elif state == "logged_out":
         nxt.update(owner="me", action=f"agent logged out: /login in {h}, then greenlight re-dispatches")
     elif state == "rate_limited":
+        ag["state"] = "done"
+        ag.pop("asking", None)
         _rate_limited_agent(nxt, ag)
     elif state == "stuck_looping":
         nxt.update(owner="me", action=f"agent looks stuck in a loop in {h}: look at it, then stop or redirect it")
@@ -3997,9 +4011,15 @@ def agent_overlay(ws, terminals):
     nxt, ag = ws["next"], ws["agent"]
     q = reply_ask(ag) if ag.get("state") == "done" else ""
     push = bool(q) and _full_send_push_question(ws, q)
+    seen = None
     if q and not push:
-        _hold_reply(ws, q)
-        return
+        # After a user replies to a question, Claude can hit its usage limit before emitting a new assistant reply:
+        # check the terminal once before holding on the stale reply question.
+        seen = screen(ws, terminals) if terminals.get(ws.get("id")) else None
+        if not (seen and seen["state"] == "rate_limited" and seen["prob"] >= SURE):
+            _hold_reply(ws, q)
+            return
+        _forget_ask(ws, finished=True)
     if ag.get("state") == "done":  # it finished a turn after asking (a prompt is "waiting"): the answer came
         _forget_ask(ws, finished=True)
     if ag.get("external") and nxt["owner"] in ("agent", "greenlight"):
@@ -4009,7 +4029,8 @@ def agent_overlay(ws, terminals):
     mechanical = nxt["owner"] == "greenlight" and ag["state"] in ("working", "done")
     if ag["state"] != "waiting" and nxt["owner"] != "agent" and not mechanical:
         return
-    seen = screen(ws, terminals)
+    if seen is None:
+        seen = screen(ws, terminals)
     state = seen["state"] if seen and seen["prob"] >= SURE else None
     if state == "working" and seen.get("provider") != "local" and not seen.get("spinner") and _verdict_in_session(ws):
         state = None  # its verdict is in for this head: a model's "working" alone (no spinner, shells) doesn't hold the next step

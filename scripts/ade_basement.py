@@ -311,6 +311,8 @@ def _state(title, tail=None, cmd="", _ask_checked=False):
         if g == "✳":
             picks = any(MENU_ITEM_RE.search(x.strip()) for x in raw_lines[-_MENU_WINDOW:])
             if picks and _claude_prompt_index(raw_lines) < 0:  # its input box shows: a "● 1." in its reply is no picker
+                if screen_state(raw_lines, _ask_checked=True)["state"] in ("rate_limited", "logged_out"):
+                    return "done", False
                 return "waiting", False
             return ("working", True) if bg_shells(raw_lines) else ("done", False)  # an ended turn whose background shells still run
     seen = screen_state(tail or [], _ask_checked=True)["state"]
@@ -1105,7 +1107,8 @@ def _pane_agent_status(p, owner=None, recs=None, now_ms=None):
     if ask := prompt_ask(tail or []):  # the pane's own agent names it: Gemini 0.72's trust question is word for word Claude's
         return kind, "waiting", {**ask, "agent": kind}, False, False
     s, shells = _state(title, tail, kind, _ask_checked=True)
-    if s == "done" and fresh_rec and rec is not None and last_agent.cmd(p) in last_agent.CMDS.get(rec["harness"], ()):
+    if (s == "done" and fresh_rec and rec is not None and last_agent.cmd(p) in last_agent.CMDS.get(rec["harness"], ())
+            and screen_state(tail or [], _ask_checked=True)["state"] not in ("rate_limited", "logged_out")):
         s = "working"
     if s == "done" and kind == "claude" and _live_shells(p["handle"], p.get("pid")):  # a narrow pane can hide every shell marker
         s, shells = "working", True

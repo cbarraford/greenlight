@@ -73,8 +73,14 @@ def state_of(r, blk=None):
     if nxt.get("action") == NEXT_SCAN:
         return "queued", NEXT_SCAN
     if nxt["owner"] == "me":
+        if "out of tokens" in nxt.get("action", ""):
+            return "raised", nxt["action"]
         return "raised", "your move"
     if nxt["owner"] in ("greenlight", "agent"):
+        if nxt.get("quota_blocked"):
+            return "queued", f"{nxt.get('quota_agent') or 'agent'} out of quota; waiting for reset"
+        if m := greenlight.OUT_OF_TOKENS_RE.search(nxt.get("action") or ""):
+            return "queued", f"{m[1]} out of quota; handing off to {m[2]}"
         return "queued", "greenlight dispatches next"
     if nxt["owner"] == "done":
         return "done", "goal reached"
@@ -255,14 +261,26 @@ def update_agent(r, w, ag, now, full):
     agent = r["agent"]
     reply = scanned_reply(agent)
     scanned_ask, scanned_menu = agent.get("asking"), agent.get("menu_h")
+    scanned_rate_limited = (
+        (agent.get("screen") or {}).get("state") == "rate_limited"
+        and bool((r.get("next") or {}).get("quota_agent"))
+    )
     if ag:
-        agent.update(state=live_state(agent, ag, w), type=greenlight.canonical_agent(ag.get("agentType")) or agent["type"],
+        state = live_state(agent, ag, w)
+        if (scanned_rate_limited and state == "waiting"
+                and (not agent.get("pane_key") or ag.get("paneKey") == agent.get("pane_key"))
+                and (agent.get("out_at") is None or w.get("lastOutputAt") == agent.get("out_at"))):
+            state = "done"  # same exhausted pane whose menu native inventory still calls waiting
+        agent.update(state=state, type=greenlight.canonical_agent(ag.get("agentType")) or agent["type"],
                      last=(ag.get("lastAssistantMessage") or ag.get("said") or agent["last"] or "")[-(20000 if full else 400):],
                      task=(ag.get("taskTitle") or ag.get("prompt") or "")[:160], tool=ag.get("toolName") or "",
                      input=(ag.get("toolInput") or "")[:160], since=ag.get("stateStartedAt"), run_since=ag.get("runStartedAt"))
     elif isinstance(w.get("agents"), list):
         agent.update(state="none", since=None, run_since=None)
-    live_asking(agent, ag)
+    if scanned_rate_limited and agent.get("state") == "done":
+        agent.pop("asking", None)
+    else:
+        live_asking(agent, ag)
     if ag and ag.get("menu_h"):
         agent["menu_h"] = ag["menu_h"]
     else:
