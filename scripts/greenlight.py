@@ -2665,7 +2665,10 @@ def without_pause(text, n):
             return m[0]
         # "Pause until !12 merges and QA signs off" still says "Pause until QA signs off".
         # An explicit next action ("and ship it") is a continuation, not another condition.
-        if m[3] and not re.match(r"\s+(?:then\s+)?(?:(?:ship|merge|push|deploy) (?:it|this)|run the tests|resume work)\b", text[m.end():], re.I):
+        # A destination can also be part of a condition ("deploy to staging succeeds").
+        action = (r"\s+(?:then\s+)?(?:(?:ship|merge|push|deploy)\s+(?:it|this|to\s+[\w/-]+(?=\s*(?:[.!?,;]|$)))"
+                  r"|run the tests|resume work)\b")
+        if m[3] and not re.match(action, text[m.end():], re.I):
             return m[1]
         return " "
 

@@ -1775,13 +1775,18 @@ for st, held in (("opened", True), (None, True), ("merged", False), ("closed", F
         for confidence in (1.0, 0.5):  # even an uncertain confirmation cannot dismiss an independent park
             greenlight.decide.batch = lambda text, asked, confidence=confidence: {
                 k: {"provider": "anthropic", "prob": confidence if k == "independent_park" else
-                    float(k.startswith("is_parked") and "Pause until" in text)} for k in asked}
+                    float(k.startswith(("is_parked", "is_held")) and "Pause until" in text)} for k in asked}
             for goal in ("Pause until !12 merges and QA signs off.", "Pause until QA signs off. Pause until !12 merges."):
                 assert greenlight.without_pause(goal, 12) == "Pause until QA signs off."
                 assert greenlight.evaluate(ws(goal), mr(), None)["step"] == "parked", (st, goal)
-            for action in ("ship it", "then run the tests", "resume work"):
+            condition = "Pause until !12 merges and deploy to staging succeeds."
+            assert greenlight.without_pause(condition, 12) == "Pause until deploy to staging succeeds."
+            assert greenlight.evaluate(ws(condition), mr(), None)["step"] == "parked", st
+            for action in ("ship it", "then run the tests", "resume work", "then deploy to staging"):
                 w = ws(f"Pause until !12 merges and {action}.")
                 assert greenlight.evaluate(w, mr(), None)["step"] != "parked", (st, action)
+                flags = greenlight.intents(w, mr())
+                assert not flags["is_held"] and not flags["is_parked"], (st, action, flags)
                 assert greenlight.without_pause(w["goal"], 12) == f"{action}."
     greenlight.decide.batch = pause_model
 greenlight.decide.configured = lambda: "local"  # patterns alone: the same
