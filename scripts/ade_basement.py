@@ -849,7 +849,7 @@ def _collect_repo_paths(ps, *, display=False):
 
 
 def _build_worktree_agents(path, mine, status_by_handle, osc_states, ext_list, before, run_before,
-                           now_ms, kept, working, seen_runs, gone_handles):
+                           now_ms, kept, working, seen_runs, gone_handles, *, defer_agy_said=False):
     """Assemble agent dicts for one worktree from precomputed pane statuses and external agents."""
     live_mine, ags = [], []
     for p in mine:
@@ -893,6 +893,8 @@ def _build_worktree_agents(path, mine, status_by_handle, osc_states, ext_list, b
         ext_start = e["start"] * 1000 if e.get("start") else None
         ags.append({"state": ext_state, "agentType": e["agent"], "external": True, "pid": e["pid"], "updatedAt": 0,
                     "stateStartedAt": ext_start, "runStartedAt": ext_start if ext_state == "working" else None})
+    if not defer_agy_said:
+        _attach_agy_said({"path": path, "agents": ags})
     return ags, live_mine
 
 
@@ -972,7 +974,7 @@ def _worktrees(target=None, *, display=False):
     for path in scan_paths:
         ags, live_mine = _build_worktree_agents(
             path, owned.get(path, []), status_by_handle, osc_states, ext.get(path, []),
-            before, run_before, now_ms, kept, working, seen_runs, gone_handles,
+            before, run_before, now_ms, kept, working, seen_runs, gone_handles, defer_agy_said=True,
         )
         out.append({**infos[path], "id": path, "worktreeId": path, "displayName": Path(path).name, "comment": g.get(path, ""),
                     "isPinned": False, "linkedGitLabMR": None, "agents": ags,
@@ -1005,17 +1007,13 @@ def _attach_agy_said(row):
     if not path or not agy_ags:
         return
     all_sids = {a["sessionId"] for a in agy_ags if a.get("sessionId")}
-    has_unidentified_active = any(
-        a.get("state") in ("working", "waiting") and not a.get("sessionId")
-        for a in agy_ags
-    )
     for ag in agy_ags:
         if ag.get("state") not in ("waiting", "done"):
             continue
         sid = ag.get("sessionId")
         if sid:
             said = ade_common.agent_said("agy", path, since_ms=ag.get("createdAt"), session_id=sid)
-        elif has_unidentified_active:
+        elif any(other is not ag and other.get("state") in ("working", "waiting") and not other.get("sessionId") for other in agy_ags):
             continue
         else:
             said = ade_common.agent_said("agy", path, since_ms=ag.get("createdAt"), exclude_sids=all_sids)
@@ -1077,7 +1075,7 @@ def show(worktree_id):
     gone_handles: set = set()
     ags, live_mine = _build_worktree_agents(
         target, mine, status_by_handle, osc_states, ext.get(target.rstrip("/"), []),
-        before, run_before, now_ms, kept, working, seen_runs, gone_handles,
+        before, run_before, now_ms, kept, working, seen_runs, gone_handles, defer_agy_said=True,
     )
     row = {**info, "path": target, "id": target, "worktreeId": target, "displayName": Path(target).name, "comment": g.get(target, ""),
            "isPinned": False, "linkedGitLabMR": None, "agents": ags,
