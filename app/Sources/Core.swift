@@ -2565,8 +2565,9 @@ final class Core: ObservableObject {
             ($0.ping || source == nil) && (!$0.ping || !$0.options.isEmpty)
                 && anyScopeMatchesPing(ws: $0.targetWorkspaces, pingHost: pingSource.askedOn($0), in: scopes, pucks: pingSource.pucks, trees: trees)
         }.count
+        let ownTrees = source == nil ? [] : treesProvider()
         let ownPings = source == nil ? 0 : waiting.filter {
-            !$0.ping && anyScopeMatchesPing(ws: $0.targetWorkspaces, pingHost: askedOn($0), in: scopes, pucks: pucks, trees: treesProvider())
+            !$0.ping && anyScopeMatchesPing(ws: $0.targetWorkspaces, pingHost: askedOn($0), in: scopes, pucks: pucks, trees: ownTrees)
         }.count
         let actionablePings = outboxPings + ownPings
         let openApprovals = msgs.filter {

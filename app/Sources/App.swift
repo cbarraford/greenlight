@@ -1528,14 +1528,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var currentTrees: [[String: Any]] { (lastTreesObj?["trees"] as? [[String: Any]]) ?? [] }
     /// Effective project filter for a window's raw `only` pick (#664). Falls back to `savedProjects` before trees load so narrowed windows stay scoped at launch.
     func projectScope(for only: [String]?) -> ProjectScope {
-        let list = effectiveProjList()
-        guard !list.isEmpty, let o = livePick(only, known: list.compactMap { $0["id"] as? String }) else { return .all }
-        let ps = o.compactMap { id in list.first { $0["id"] as? String == id } }
-        let paths = Set(ps.flatMap { ($0["paths"] as? [String] ?? []).map(wsPath) })
-        let repos = Set(ps.flatMap { $0["repos"] as? [String] ?? [] })
-        let dirs = Array(Set(ps.flatMap { ($0["dirs"] as? [String] ?? []).map(wsPath) }.filter { !$0.isEmpty })).sorted()
-        if projList.isEmpty && (o.contains("") || (paths.isEmpty && repos.isEmpty && dirs.isEmpty)) { return .all }
-        return ProjectScope(paths: paths, repos: repos, dirs: dirs)
+        let hostsPending = lastTreesObj?["hostsPending"] as? Bool ?? false
+        return resolveProjectScope(only: only, projList: effectiveProjList(), savedProjects: savedProjects,
+                                   treesLoaded: lastTreesObj != nil, hostsPending: hostsPending)
     }
     var mainCenterOpenBeforeHide = false
     var mainBasementOpenBeforeHide = false
@@ -1553,12 +1548,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if l1s.values.contains(where: { $0.only != nil || ($0.down && $0.tid.flatMap(termOnly) != nil) }) { return true }
         return termWins.keys.contains { !closingTermWins.contains($0) && termOnly($0) != nil }
     }
-    /// True once project lists and board/tree facts are loaded for every active host (or no window is narrowed), preventing cold-start away-hours leaks (#664).
+    /// True once project lists and board/tree facts are loaded for every active host (or no window is narrowed / wait timed out), preventing cold-start away-hours leaks (#664).
     var isScopeReady: Bool {
-        guard hasNarrowedOpenWindow else { return true }
-        let serverReady = serverSnapObj != nil || serverTreesObj != nil || initialServerTreesDone
-        let localReady = !macSide || localSnapObj != nil || localTreesObj != nil || initialLocalTreesDone
-        return projectsLoaded && serverReady && localReady
+        scopeInputsReady(hasNarrowed: hasNarrowedOpenWindow, projectsLoaded: projectsLoaded, macSide: macSide,
+                         serverBoard: serverSnapObj != nil, serverTrees: serverTreesObj != nil, serverTreesDone: initialServerTreesDone,
+                         localBoard: localSnapObj != nil, localTrees: localTreesObj != nil, localTreesDone: initialLocalTreesDone,
+                         timedOut: Date().timeIntervalSince(greenlight.deskSince) >= Core.deskReadyWait)
     }
     /// Every currently open window and its project scope (for app-wide banners, menu bar count, glance, and click routing; #664).
     /// When no window is visible at all (menu-bar-only mode), falls back to the main Center's selection so All-projects behaviour stays unchanged.

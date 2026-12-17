@@ -423,6 +423,47 @@ struct ProjectScope: Equatable {
     }
 }
 
+/// Builds a window's `ProjectScope` from its raw `only` pick, `projList`, and `savedProjects` (#664).
+/// Unions configured `savedProjects` repos/dirs so a pending host never wipes a saved project's scope, and falls open to
+/// `.all` while trees are unloaded/incomplete for No Man's Land (`""`) or entries whose paths/repos/dirs are still empty.
+func resolveProjectScope(only: [String]?, projList: [[String: Any]], savedProjects: [[String: Any]] = [],
+                         treesLoaded: Bool, hostsPending: Bool = false) -> ProjectScope {
+    guard !projList.isEmpty, let o = livePick(only, known: projList.compactMap { $0["id"] as? String }) else { return .all }
+    let ps = o.compactMap { id in projList.first { $0["id"] as? String == id } }
+    var savedByID = [String: [String: Any]]()
+    for p in savedProjects {
+        if let id = p["id"] as? String, !id.isEmpty, savedByID[id] == nil { savedByID[id] = p }
+    }
+    let paths = Set(ps.flatMap { ($0["paths"] as? [String] ?? []).map(wsPath) })
+    var repos = Set(ps.flatMap { $0["repos"] as? [String] ?? [] })
+    var dirSet = Set(ps.flatMap { ($0["dirs"] as? [String] ?? []).map(wsPath) }.filter { !$0.isEmpty })
+    for id in o where !id.isEmpty {
+        guard let sp = savedByID[id] else { continue }
+        for r in sp["repos"] as? [String] ?? [] where !r.isEmpty { repos.insert(r) }
+        for d in sp["dirs"] as? [String] ?? [] {
+            let nd = wsPath(d)
+            if !nd.isEmpty { dirSet.insert(nd) }
+        }
+    }
+    let dirs = dirSet.sorted()
+    let treesIncomplete = !treesLoaded || hostsPending
+    if treesIncomplete && (o.contains("") || (paths.isEmpty && repos.isEmpty && dirs.isEmpty)) { return .all }
+    return ProjectScope(paths: paths, repos: repos, dirs: dirs)
+}
+
+/// True once every active host has loaded board/tree facts (or the startup wait timed out),
+/// preventing cold-start away-hours leaks and premature suppression without deadlocking on an offline host (#664).
+func scopeInputsReady(hasNarrowed: Bool, projectsLoaded: Bool, macSide: Bool,
+                      serverBoard: Bool, serverTrees: Bool, serverTreesDone: Bool,
+                      localBoard: Bool, localTrees: Bool, localTreesDone: Bool,
+                      timedOut: Bool = false) -> Bool {
+    guard hasNarrowed else { return true }
+    if timedOut { return true }
+    let serverReady = serverTrees || (serverBoard && serverTreesDone)
+    let localReady = !macSide || localTrees || (localBoard && localTreesDone)
+    return projectsLoaded && serverReady && localReady
+}
+
 /// An open window and its project scope, used to decide whether app-wide banners post and which window opens on click.
 struct OpenWindowScope: Equatable {
     enum Target: Equatable {

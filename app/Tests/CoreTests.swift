@@ -4962,14 +4962,16 @@ func runProjectNotificationTests(check: (String, Bool) -> Void) {
     chatQ.host = host; c.questions.append(chatQ)
     let prevSsh = sshOverride
     var freeformCalls = 0
-    sshOverride = { _, _, _, onLine, onExit in
-        freeformCalls += 1
-        onLine(#"{"e":"done","ok":true,"text":"Done."}"#)
-        onExit(0)
-        return Process()
+    do {
+        defer { sshOverride = prevSsh }
+        sshOverride = { _, _, _, onLine, onExit in
+            freeformCalls += 1
+            onLine(#"{"e":"done","ok":true,"text":"Done."}"#)
+            onExit(0)
+            return Process()
+        }
+        c.reply(to: "Main Chief asks?", "A", questionID: chatQ.id, freeform: true, replyTo: l1)
     }
-    c.reply(to: "Main Chief asks?", "A", questionID: chatQ.id, freeform: true, replyTo: l1)
-    sshOverride = prevSsh
     c.run = nil; c.queue = []
     check("cross-Core reply: freeform Main Chief reply stays on Main and never routes to L1",
           l1.msgs.count == l1BeforeFree && freeformCalls == 1 && c.questions.first { $0.id == chatQ.id }?.answer == "A")
@@ -4988,4 +4990,37 @@ func runProjectNotificationTests(check: (String, Bool) -> Void) {
     let hostFiltered = appScopedPucks(samePathPucks, scopes: [authScope], trees: samePathTrees, defaultHost: "devbox")
     check("pucksRev & host-keyed treeRepoMap: pucksRev bumps on update and identical paths on two hosts stay distinct",
           c.pucksRev == rev0 + 1 && hostFiltered.compactMap { $0["name"] as? String } == ["same-a"])
+
+    // 10. Cold-start resolveProjectScope (NML fallback, dual-host hostsPending, savedProjects union, dir order) & scopeInputsReady
+    let savedP: [[String: Any]] = [
+        ["id": "pAuth", "name": "Auth", "repos": ["auth"], "dirs": ["/wt/b", "/wt/a"]],
+        ["id": "pServer", "name": "Server", "repos": ["backend"], "dirs": []],
+    ]
+    let fallbackList: [[String: Any]] = [
+        ["id": "pAuth", "repos": ["auth"], "dirs": ["/wt/b", "/wt/a"], "paths": []],
+        ["id": "pServer", "repos": ["backend"], "dirs": [], "paths": []],
+        ["id": "", "repos": [], "dirs": [], "paths": []],  // No Man's Land appended by buildProjectList even with fallback=true
+    ]
+    let partialList: [[String: Any]] = [
+        ["id": "pAuth", "repos": ["auth"], "dirs": ["/wt/a", "/wt/b"], "paths": ["/wt/a/x"]],
+        ["id": "pServer", "repos": [], "dirs": [], "paths": []],  // local trees arrived before server trees
+        ["id": "", "repos": [], "dirs": [], "paths": []],
+    ]
+    check("resolveProjectScope: post-fallback treesLoaded=false keeps NML open (.all) and saved projects scoped; dirs equality is order-insensitive",
+          resolveProjectScope(only: [""], projList: fallbackList, savedProjects: savedP, treesLoaded: false) == .all
+          && resolveProjectScope(only: ["pAuth", ""], projList: fallbackList, savedProjects: savedP, treesLoaded: false) == .all
+          && resolveProjectScope(only: ["pAuth"], projList: fallbackList, savedProjects: savedP, treesLoaded: false).matches(path: nil, repo: "auth")
+          && resolveProjectScope(only: ["pAuth"], projList: fallbackList, savedProjects: savedP, treesLoaded: true).dirs
+             == resolveProjectScope(only: ["pAuth"], projList: partialList, savedProjects: savedP, treesLoaded: true).dirs)
+    check("resolveProjectScope: dual-host hostsPending=true preserves saved repos for pending server project and keeps NML open",
+          resolveProjectScope(only: ["pServer"], projList: partialList, savedProjects: savedP, treesLoaded: true, hostsPending: true).matches(path: nil, repo: "backend")
+          && resolveProjectScope(only: [""], projList: partialList, savedProjects: savedP, treesLoaded: true, hostsPending: true) == .all
+          && resolveProjectScope(only: [""], projList: partialList, savedProjects: savedP, treesLoaded: true, hostsPending: false) != .all)
+    check("scopeInputsReady: blocks failed-trees-without-snapshot & partial macSide; allows 0-tree payload, broken-trees+snap, and timeout",
+          !scopeInputsReady(hasNarrowed: true, projectsLoaded: true, macSide: false, serverBoard: false, serverTrees: false, serverTreesDone: true, localBoard: false, localTrees: false, localTreesDone: true)
+          && scopeInputsReady(hasNarrowed: true, projectsLoaded: true, macSide: false, serverBoard: false, serverTrees: true, serverTreesDone: true, localBoard: false, localTrees: false, localTreesDone: true)
+          && scopeInputsReady(hasNarrowed: true, projectsLoaded: true, macSide: false, serverBoard: true, serverTrees: false, serverTreesDone: true, localBoard: false, localTrees: false, localTreesDone: true)
+          && !scopeInputsReady(hasNarrowed: true, projectsLoaded: true, macSide: true, serverBoard: true, serverTrees: false, serverTreesDone: false, localBoard: true, localTrees: true, localTreesDone: true)
+          && scopeInputsReady(hasNarrowed: true, projectsLoaded: true, macSide: true, serverBoard: true, serverTrees: false, serverTreesDone: true, localBoard: true, localTrees: true, localTreesDone: true)
+          && scopeInputsReady(hasNarrowed: true, projectsLoaded: false, macSide: true, serverBoard: false, serverTrees: false, serverTreesDone: false, localBoard: false, localTrees: false, localTreesDone: false, timedOut: true))
 }
