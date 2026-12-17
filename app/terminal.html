@@ -3316,9 +3316,9 @@ function renderPreview(o){
 
 // the sidebar: Local, then each project's workspaces (from every installed ADE), each with its open terminals under it
 const wsInfo = ws => treesByPath.get(ws);
-// For non-native rows _runHost identifies the reporter, not the checkout's host.
-const wsHost = w => w && w.nativeHost !== false && w._runHost ? w._runHost : "";
 const HOST = q.get("host") || "local";  // GREENLIGHT_HOST: shells (and the home group) live there, over ssh
+// Untagged native rows come from this page's HOST; for non-native rows _runHost identifies the reporter, not the checkout's host.
+const wsHost = w => w && w.nativeHost !== false ? (w._runHost || (w.ade ? HOST : "")) : "";
 // the Hosts rows: "" is GREENLIGHT_HOST's home (where workspaces live), "@name" another host's home (~/.ssh/config, from the app)
 const hostOf = ws => ws?.[0] === "@" ? ws.slice(1) : HOST;
 let uses = {};  // how many shells each Hosts row has opened: the Hosts sort
@@ -3826,9 +3826,9 @@ function renderSide(){
     const menuForRow = e => { e.preventDefault(); wsMenu(e, ws, w) };
     // Host rows get extra controls below. For workspace rows, only rebuild when
     // visible data changes, but always give the menu the latest action targets.
-    const hostKey = wsHost(w);
+    const runHost = wsHost(w);
     const sig = w && JSON.stringify([ws === curWs, wsName(ws), ades, bell, bd, w.main, w.ade,
-      w.agent, w.state, w.why, hostKey, w.branch, w.mr, w.steward, w.steward_drift]);
+      w.agent, w.state, w.why, runHost, w.branch, w.mr, w.steward, w.steward_drift]);
     const old = prior.get("w" + ws);
     prior.delete("w" + ws);
     if (sig && old?._rowSig === sig) {
@@ -3848,10 +3848,10 @@ function renderSide(){
     if (bell) l1.insertAdjacentHTML("beforeend", I.bell(12));
     l1.append(iconBtn("ib", I.plus(13), "New set of tabs here", () => newTab(ws, undefined, true)));
     r.append(l1);
-    if (hostKey || w?.branch || w?.mr) {
+    if (runHost || w?.branch || w?.mr) {
       const meta = el("span", "l2", `<span class="br">${w.branch ? g16(G.branch) + `<span>${esc(w.branch)}</span>` : ""}</span><span class="chips">${w.mr ? chips(w.mr, w) : ""}</span>`);
-      if (hostKey) {
-        const local = hostKey === "local", name = local ? "Mac" : hostKey;
+      if (runHost) {
+        const local = runHost === "local", name = local ? "Mac" : runHost;
         const host = el("span", "ws-host", g16(local ? "laptop" : "server") + `<span>${esc(name)}</span>`);
         host.title = name; meta.prepend(host);
       }
