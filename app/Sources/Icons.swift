@@ -31,7 +31,6 @@ enum DSIcons {
         "clear": (16, true, "<circle cx=\"8\" cy=\"8\" r=\"6.25\"/><path d=\"M6 6l4 4M10 6l-4 4\"/>"),
         "close": (16, true, "<path d=\"M4 4l8 8M12 4l-8 8\"/>"),
         "collapse": (16, true, "<path d=\"M13.5 6.5h-4v-4M9.5 6.5l4-4M2.5 9.5h4v4M6.5 9.5l-4 4\"/>"),
-        "compose": (16, true, "<path d=\"M13.5 9v3.5a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1H7M11.5 1.75l2.75 2.75L9 9.75H6.25V7z\"/>"),
         "conflict": (16, true, "<circle cx=\"4.5\" cy=\"3.5\" r=\"1.5\"/><circle cx=\"4.5\" cy=\"12.5\" r=\"1.5\"/><path d=\"M4.5 5v6M9.5 6.5l4 4M13.5 6.5l-4 4\"/>"),
         "contrast": (16, true, "<circle cx=\"8\" cy=\"8\" r=\"6.25\"/><path d=\"M8 1.75v12.5M8 4.5h4.75M8 8h6.25M8 11.5h4.75\"/>"),
         "copy": (16, true, "<rect x=\"5.5\" y=\"5.5\" width=\"8\" height=\"8\" rx=\"1.5\"/><path d=\"M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5\"/>"),

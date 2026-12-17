@@ -506,26 +506,81 @@ def palette_over_chat(ui, a, was):
     settle(ui, was, f"the palette's Go to Greenlight Center over L1 {a}'s chat: up to L1 {a}")
 
 
+def _clear_button_pixels(shot, capture):
+    """Crop the footer's Clear button, anchored at the right edge right of Context, from a window PNG."""
+    data = shot.read_bytes()
+    assert data.startswith(b"\x89PNG")
+    width, height = int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+    assert width >= 320 and height >= 60, (width, height)
+    scale_x, scale_y = width / capture["width"], height / capture["height"]
+    assert abs(scale_x - scale_y) < 0.01, (width, height, capture)
+    crop_h, crop_w = round(30 * scale_y), round(100 * scale_x)
+    crop = shot.with_name(f"{shot.stem}-clear.png")
+    subprocess.run(["sips", "-c", str(crop_h), str(crop_w),
+                    "--cropOffset", str(height - crop_h), str(width - crop_w),
+                    str(shot), "--out", str(crop)], check=True, capture_output=True)
+    return crop.read_bytes()
+
+
+def _capture_clear_hover(ui, a, shots, prefix, chats, check_contrast=False):
+    """Capture rest and hover screenshots of L1 a's chat footer and prove Clear's pixels change on hover."""
+    assert ui.action("previewChatHover", window=f"l1:{a}", on=False)["ok"]
+    time.sleep(0.4)  # SwiftUI repaints its footer after an appearance or mode change
+    if check_contrast and os.environ.get("UITEST_REQUIRE_CONTRAST") == "1":
+        assert chats()[1]["increaseContrast"] and chats()[1]["reduceTransparency"], (
+            "macOS accessibility settings changed before the native footer capture", prefix, chats()[1])
+    contrast = "-contrast" if check_contrast and chats()[1]["increaseContrast"] else ""
+    shot = shots / f"{prefix}{contrast}.png"
+    rest = ui.screenshot(shot, window=f"l1:{a}")
+    assert rest["ok"] and shot.read_bytes().startswith(b"\x89PNG"), shot
+    rest_pixels = _clear_button_pixels(shot, rest)
+    hover = shots / f"{prefix}{contrast}-hover.png"
+    for _ in range(3):  # a background Mac window can lose its preview hint before the frame is captured
+        assert ui.action("previewChatHover", window=f"l1:{a}", on=True)["ok"]
+        preview = ui.screenshot(hover, window=f"l1:{a}")
+        assert preview["ok"] and hover.read_bytes().startswith(b"\x89PNG"), hover
+        if _clear_button_pixels(hover, preview) != rest_pixels:
+            break
+    assert hover.read_bytes() != shot.read_bytes(), f"{prefix}: the hovered chat window rendered the same pixels as at rest"
+    assert _clear_button_pixels(hover, preview) != rest_pixels, f"{prefix}: Clear rendered the same pixels as at rest"
+    assert ui.action("previewChatHover", window=f"l1:{a}", on=False)["ok"]
+
+
+def _assert_footer_order(who, c):
+    """Assert footer has model, Context, and Clear (rightmost), fitting with no overlap."""
+    assert c["footerControls"] == 3, ("model, Context and Clear in the footer", who, c)
+    assert c["footerFits"], ("footer controls fit without clipping or overlap", who, c)
+    frames = c["footerFrames"]
+    assert len(frames) == 3 and frames[0][0] < frames[1][0] < frames[2][0], ("model < Context < Clear", who, frames)
+    clear_right = frames[2][0] + frames[2][2]
+    assert c["chatWidth"] - clear_right <= 18, ("Clear sits at the right edge of the footer", who, c["chatWidth"], frames)
+
+
+def _assert_footer_actions(ui, a, chats, label):
+    """Real AppKit clicks on Context (~-2) and Clear (~-1) in L1 a's footer."""
+    main_before, mine_before = chats()
+    assert ui.action("press", steps=[f"click:ChatView~-2@l1:{a}"])["ok"]  # real AppKit click on Context, left of Clear
+    wait(lambda: chats()[1]["ctxOpen"], what=f"{label}: Context button (~-2) opens its popover")
+    assert chats()[1]["chatEpoch"] == mine_before["chatEpoch"], f"{label}: clicking Context cleared the chat"
+    assert ui.action("press", steps=[f"click:ChatView~-2@l1:{a}"])["ok"]
+    wait(lambda: not chats()[1]["ctxOpen"], what=f"{label}: Context popover closes")
+    assert ui.action("press", steps=[f"click:ChatView~-1@l1:{a}"])["ok"]  # real AppKit click on Clear, right of Context
+    wait(lambda: chats()[1]["chatEpoch"] == mine_before["chatEpoch"] + 1 and chats()[1]["resetComplete"],
+         what=f"{label}: Clear (~-1) in L1's footer clears its context and starts a new session")
+    assert chats()[0]["chatEpoch"] == main_before["chatEpoch"] and not chats()[0]["resetComplete"], (
+        f"{label}: Clear in L1's footer cleared the main chat too")
+
+
 def chat_pane(ui, a, shots):
-    """Issue 455: L1 a's chat pane is the main window's: its left edge, the chat filling the pane (nothing past its right
-    wall), the header's style, voice and pop-out knobs, and a chat toggle and pop-out that work, by real clicks."""
+    """Issue 455 / #604 / #633: L1 a's chat pane matches main's, its shared footer puts Clear right of Context across
+    typed and live views in Default and Phosphor, and header knobs, chat toggle and pop-out work by real clicks."""
     def chats():
         st = l1(ui)
         return st["main"]["chat"], other(st, a)["chat"]
 
-    def start_over_pixels(shot, capture):
-        """Crop the footer's Start over button, anchored just left of Context, from a window PNG."""
-        data = shot.read_bytes()
-        assert data.startswith(b"\x89PNG")
-        width, height = int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
-        assert width >= 320 and height >= 60, (width, height)
-        scale_x, scale_y = width / capture["width"], height / capture["height"]
-        assert abs(scale_x - scale_y) < 0.01, (width, height, capture)
-        crop = shot.with_name(f"{shot.stem}-start-over.png")
-        subprocess.run(["sips", "-c", str(round(30 * scale_y)), str(round(130 * scale_x)),
-                        "--cropOffset", str(height - round(44 * scale_y)), str(width - round(210 * scale_x)),
-                        str(shot), "--out", str(crop)], check=True, capture_output=True)
-        return crop.read_bytes()
+    def knob(back):
+        return f"click:ChatView~{chats()[1]['headerKnobs'] - back}@l1:{a}"
+
     main, mine = chats()
     if os.environ.get("UITEST_REQUIRE_CONTRAST") == "1":
         assert mine["increaseContrast"], "macOS Increase Contrast was not enabled for the chat footer capture"
@@ -533,49 +588,56 @@ def chat_pane(ui, a, shots):
     for who, c in (("main", main), (f"l1:{a}", mine)):
         assert c["inPane"] and not c["paneHidden"] and not c["out"] and c["edgeWidth"] == 1, (who, c)
         assert c["paneWidth"] >= 320 and c["chatWidth"] == c["paneWidth"], ("the chat fills its pane, no wider", who, c)
-        assert c["footerControls"] == 3, ("model, Start over and Context in the footer", who, c)
-        assert c["footerFits"], ("footer controls fit without clipping or overlap", who, c)
+        _assert_footer_order(who, c)
     assert mine["headerKnobs"] == main["headerKnobs"] >= 4, ("style, voice and pop-out in L1's header too", main, mine)
     knobs = mine["headerKnobs"]
     print(f"ok  L1 {a}'s chat pane matches the main one's: 1px edge, chat {mine['chatWidth']}pt in a {mine['paneWidth']}pt pane, {knobs} header controls")
-    assert ui.action("press", steps=[f"click:ChatView~-2@l1:{a}"])["ok"]  # real AppKit click on Start over, beside Context
-    wait(lambda: chats()[1]["resetComplete"], what="Start over in L1's footer clears its context and starts a new session")
-    assert not chats()[0]["resetComplete"], "Start over in L1's footer cleared the main chat too"
-    for look in ("light", "dark"):
-        assert ui.action("setAppearance", mode=look)["ok"]
-        assert ui.action("previewChatHover", window=f"l1:{a}", on=False)["ok"]
-        time.sleep(0.4)  # SwiftUI repaints its footer after the appearance change
-        if os.environ.get("UITEST_REQUIRE_CONTRAST") == "1":
-            assert chats()[1]["increaseContrast"] and chats()[1]["reduceTransparency"], (
-                "macOS accessibility settings changed before the native footer capture", look, chats()[1])
-        contrast = "-contrast" if chats()[1]["increaseContrast"] else ""
-        shot = shots / f"l1-chat-footer-{look}{contrast}.png"
-        rest = ui.screenshot(shot, window=f"l1:{a}")
-        assert rest["ok"] and shot.read_bytes().startswith(b"\x89PNG"), shot
-        rest_pixels = start_over_pixels(shot, rest)
-        hover = shots / f"l1-chat-footer-{look}{contrast}-hover.png"
-        for _ in range(3):  # a background Mac window can lose its preview hint before the frame is captured
-            assert ui.action("previewChatHover", window=f"l1:{a}", on=True)["ok"]
-            preview = ui.screenshot(hover, window=f"l1:{a}")
-            assert preview["ok"] and hover.read_bytes().startswith(b"\x89PNG"), hover
-            if start_over_pixels(hover, preview) != rest_pixels:
-                break
-        assert hover.read_bytes() != shot.read_bytes(), "the hovered chat window rendered the same pixels as at rest"
-        assert start_over_pixels(hover, preview) != rest_pixels, "Start over rendered the same pixels as at rest"
-    assert ui.action("previewChatHover", window=f"l1:{a}", on=False)["ok"]
-    assert ui.action("setAppearance", mode="system")["ok"]
+    typed_default_frames = mine["footerFrames"]
+    _assert_footer_actions(ui, a, chats, "typed chat")
+    for mode in ("light", "dark"):
+        assert ui.action("setAppearance", mode=mode)["ok"]
+        _capture_clear_hover(ui, a, shots, f"l1-chat-footer-{mode}", chats, check_contrast=True)
 
-    # the header's knobs, by real clicks; counted from the end of its row each time (the style changes what's left of them):
-    # style, voice, pop-out. Voice isn't pressed: the test Mac has no microphone grant.
-    def knob(back):
-        return f"click:ChatView~{chats()[1]['headerKnobs'] - back}@l1:{a}"
+    # Phosphor look (typed chat): rest + hover, then live voice view sharing the exact same footer
+    base_look = chats()[1]["look"]
+    assert ui.action("press", steps=[knob(3)])["ok"]
+    wait(lambda: chats()[1]["look"] != base_look and chats()[0]["look"] == chats()[1]["look"], what="switch to Phosphor look")
+    typed_phosphor_frames = chats()[1]["footerFrames"]
+    _assert_footer_order(f"l1:{a}:phosphor", chats()[1])
+    _capture_clear_hover(ui, a, shots, "l1-chat-footer-phosphor", chats)
 
-    look = mine["look"]
-    for want in ("other", look):  # one style for every window's chat: the main one follows
+    # Live voice view (#633): keeps StageQuickBar above the exact same shared footer in Phosphor and Default
+    assert ui.action("previewVoiceStage", window=f"l1:{a}", on=True)["ok"]
+    try:
+        wait(lambda: chats()[1]["voiceOn"], what="L1 a switched into live voice stage preview")
+        time.sleep(0.3)
+        live_phosphor = chats()[1]
+        _assert_footer_order(f"l1:{a}:live-phosphor", live_phosphor)
+        assert live_phosphor["footerFrames"] == typed_phosphor_frames, (
+            "live voice Phosphor footer drifted from typed chat", live_phosphor["footerFrames"], typed_phosphor_frames)
+        _capture_clear_hover(ui, a, shots, "l1-live-footer-phosphor", chats)
+
         assert ui.action("press", steps=[knob(3)])["ok"]
-        wait(lambda want=want: (chats()[1]["look"] != look if want == "other" else chats()[1]["look"] == look) and chats()[0]["look"] == chats()[1]["look"],
-             what=f"the style knob ({want}), in both windows")
-    print(f"ok  L1 {a}'s style knob restyles every chat, the main one's too")
+        wait(lambda: chats()[1]["look"] == base_look and chats()[0]["look"] == base_look, what="switch back to Default look in live view")
+        time.sleep(0.3)
+        live_default = chats()[1]
+        _assert_footer_order(f"l1:{a}:live-default", live_default)
+        assert live_default["footerFrames"] == typed_default_frames, (
+            "live voice Default footer drifted from typed chat", live_default["footerFrames"], typed_default_frames)
+        _assert_footer_actions(ui, a, chats, "live voice view")
+        for mode in ("light", "dark"):
+            assert ui.action("setAppearance", mode=mode)["ok"]
+            _capture_clear_hover(ui, a, shots, f"l1-live-footer-{mode}", chats, check_contrast=True)
+    finally:
+        assert ui.action("previewVoiceStage", window=f"l1:{a}", on=False)["ok"]
+        wait(lambda: not chats()[1]["voiceOn"], what="L1 a restored to typed chat")
+        if chats()[1]["look"] != base_look:
+            assert ui.action("press", steps=[knob(3)])["ok"]
+            wait(lambda: chats()[1]["look"] == base_look, what="restored Default look")
+        assert ui.action("previewChatHover", window=f"l1:{a}", on=False)["ok"]
+        assert ui.action("setAppearance", mode="system")["ok"]
+    print(f"ok  L1 {a}'s shared footer (model, Context, Clear) matches across typed and live views in Default (light/dark) and Phosphor")
+
     caps = chats()[1]["captions"]
     for want in (not caps, caps):  # the main chat's captions knob: every window's voice follows (each window's Voice keeps its own copy)
         assert ui.action("voiceCaptions")["ok"]

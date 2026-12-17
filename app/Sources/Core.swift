@@ -1690,7 +1690,7 @@ final class Core: ObservableObject {
     @Published private var clearingByHost = [String: Int]()  // per-host `chat.py new`s in flight: an offline old host never blocks the new one
     var clearing: Int { clearingCount(on: chatHost) }
     func clearingCount(on targetHost: String) -> Int { clearingByHost[hostNorm(targetHost)] ?? 0 }
-    private var chatEpoch = 0  // bumped on clear/switchProject so late DWIM replies don't land in the new chat
+    private(set) var chatEpoch = 0  // bumped on clear/switchProject so late DWIM replies don't land in the new chat
 
     private func resetLocalState(keepQueue: Bool, clearAttached: Bool, note: String) {
         chatEpoch += 1
